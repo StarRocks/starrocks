@@ -55,10 +55,10 @@ public interface ScanStatsSources {
 
     /**
      * The scan row count estimated from the per-partition ANALYZE rows of the partition source columns, given the
-     * whole-table statistics; NaN when those rows cannot answer for the scan predicate. The ranges are read only
-     * when the rows can be used.
+     * whole-table statistics, with the conjuncts it accounts for; null when those rows cannot answer for the scan
+     * predicate. The ranges are read only when the rows can be used.
      */
-    double analyzedPartitionRows(ScanStatsRequest request, Statistics analyzed,
+    PartitionRowsEstimate analyzedPartitionRows(ScanStatsRequest request, Statistics analyzed,
                                  Supplier<Map<String, Pair<Double, Double>>> partitionSourceColumnRanges);
 
     /**

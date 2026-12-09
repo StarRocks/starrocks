@@ -622,8 +622,10 @@ public class StatisticsCalculatorTest {
         ScalarOperator other = new BinaryPredicateOperator(BinaryType.GT, icebergColumn(scan, "id"),
                 ConstantOperator.createInt(1));
         StatisticsCalculator calculator = new StatisticsCalculator();
+        // the source reports the conjunct its per-partition rows applied
         Statistics partitionRows = Statistics.builder()
-                .setStatsSource(Statistics.StatsSource.ANALYZE_PARTITIONS).build();
+                .setStatsSource(Statistics.StatsSource.ANALYZE_PARTITIONS).setAppliedConjuncts(List.of(equality))
+                .build();
 
         Assertions.assertEquals(ConstantOperator.TRUE,
                 calculator.removePartitionPredicate(equality, scan, partitionRows));
@@ -801,7 +803,8 @@ public class StatisticsCalculatorTest {
                                                  long limit, TvrVersionRange version) {
                 // the per-partition ANALYZE rows of the two days, over the whole-table column statistics
                 Statistics.Builder builder = Statistics.builder().setOutputRowCount(100)
-                        .setStatsSource(Statistics.StatsSource.ANALYZE_PARTITIONS);
+                        .setStatsSource(Statistics.StatsSource.ANALYZE_PARTITIONS)
+                        .setAppliedConjuncts(List.of(finalScan.getPredicate()));
                 finalScan.getOutputColumns().forEach(col -> builder.addColumnStatistic(col,
                         new ColumnStatistic(Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, 0.0, 10.0, 10000)));
                 return builder.build();
@@ -836,8 +839,10 @@ public class StatisticsCalculatorTest {
                                                  Map<ColumnRefOperator, Column> columns,
                                                  List<PartitionKey> partitionKeys, ScalarOperator predicate,
                                                  long limit, TvrVersionRange version) {
+                // the equality is the conjunct the per-partition rows applied; IS NOT NULL is not one they handle
                 Statistics.Builder builder = Statistics.builder().setOutputRowCount(100)
-                        .setStatsSource(Statistics.StatsSource.ANALYZE_PARTITIONS);
+                        .setStatsSource(Statistics.StatsSource.ANALYZE_PARTITIONS)
+                        .setAppliedConjuncts(List.of(Utils.extractConjuncts(finalScan.getPredicate()).get(0)));
                 finalScan.getOutputColumns().forEach(col -> builder.addColumnStatistic(col,
                         new ColumnStatistic(Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, 0.99, 10.0, 10000)));
                 return builder.build();

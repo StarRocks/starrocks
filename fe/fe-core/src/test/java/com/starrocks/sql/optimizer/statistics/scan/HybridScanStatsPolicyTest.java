@@ -105,6 +105,8 @@ public class HybridScanStatsPolicyTest {
 
         // what the per-partition ANALYZE rows estimate for the predicate, NaN when they cannot
         double partitionRows = Double.NaN;
+        // the conjuncts the per-partition rows applied; null for every conjunct of the predicate
+        List<ScalarOperator> partitionApplied;
 
         FakeSources(Statistics metadata) {
             this.metadata = metadata;
@@ -133,9 +135,14 @@ public class HybridScanStatsPolicyTest {
         }
 
         @Override
-        public double analyzedPartitionRows(ScanStatsRequest request, Statistics analyzed,
-                                            Supplier<Map<String, Pair<Double, Double>>> ranges) {
-            return partitionRows;
+        public PartitionRowsEstimate analyzedPartitionRows(ScanStatsRequest request, Statistics analyzed,
+                                                           Supplier<Map<String, Pair<Double, Double>>> ranges) {
+            if (Double.isNaN(partitionRows)) {
+                return null;
+            }
+            List<ScalarOperator> applied = partitionApplied != null ? partitionApplied
+                    : Utils.extractConjuncts(request.predicate());
+            return new PartitionRowsEstimate(partitionRows, applied, Set.of("ts"), false);
         }
 
         @Override
@@ -170,6 +177,7 @@ public class HybridScanStatsPolicyTest {
         Mockito.when(table.isIcebergTable()).thenReturn(iceberg);
         Mockito.when(table.getName()).thenReturn("t1");
         Mockito.when(table.getPartitionSourceColumnNames()).thenReturn(Set.of("ts"));
+        Mockito.when(table.getPartitionColumnGranules()).thenReturn(Map.of("ts", identity ? 0.0 : 86400.0));
         OptimizerContext session = OptimizerFactory.mockContext(new ColumnRefFactory());
         // a two-table query: single-table queries keep the default without metadata
         session.getSessionVariable().setDisableTableStatsFromMetadataForSingleTable(false);
@@ -205,9 +213,9 @@ public class HybridScanStatsPolicyTest {
             }
 
             @Override
-            public double analyzedPartitionRows(ScanStatsRequest request, Statistics analyzed,
-                                                Supplier<Map<String, Pair<Double, Double>>> r) {
-                return Double.NaN;
+            public PartitionRowsEstimate analyzedPartitionRows(ScanStatsRequest request, Statistics analyzed,
+                                                               Supplier<Map<String, Pair<Double, Double>>> r) {
+                return null;
             }
 
             @Override
@@ -353,6 +361,16 @@ public class HybridScanStatsPolicyTest {
         assertEquals(5000, result.scanStatistics().getOutputRowCount(), 0.001);
         assertEquals(Statistics.StatsSource.TABLE_METADATA, result.scanStatistics().getStatsSource());
         assertEquals(1, calls[0]);
+
+        // rows that apply only some of the partition conjuncts cannot estimate the partly kept partitions: the
+        // interpolated count is absorbed
+        sources = new FakeSources(metadata(false));
+        sources.partitionRows = 25;
+        sources.partitionApplied = List.of();
+        sources.partitionPlan = plan;
+        result = new HybridScanStatsPolicy().estimate(request(true, tsGe, false), sources);
+        assertEquals(5000, result.scanStatistics().getOutputRowCount(), 0.001);
+        assertEquals(Statistics.StatsSource.TABLE_METADATA, result.scanStatistics().getStatsSource());
 
         // a count that is exact anyway stands either way
         sources = new FakeSources(metadata(false));

@@ -176,12 +176,13 @@ public final class ScanStatsCombiner {
 
     /**
      * The whole-table ANALYZE statistics with the scan row count taken from the per-partition ANALYZE rows
-     * ({@link Statistics.StatsSource#ANALYZE_PARTITIONS}): the other columns then hold no more distinct values than
-     * the rows the scan keeps, as estimating the conjuncts those rows applied would have made them.
+     * ({@link Statistics.StatsSource#ANALYZE_PARTITIONS}) and the conjuncts they applied: the other columns then hold
+     * no more distinct values than the rows the scan keeps, as estimating those conjuncts would have made them.
      */
-    public static Statistics withAnalyzedPartitionRows(Statistics analyzed, double rows) {
-        Statistics refined = Statistics.buildFrom(analyzed).setOutputRowCount(rows)
-                .setStatsSource(Statistics.StatsSource.ANALYZE_PARTITIONS).build();
-        return StatisticsEstimateUtils.adjustStatisticsByRowCount(refined, rows);
+    public static Statistics withAnalyzedPartitionRows(Statistics analyzed, PartitionRowsEstimate estimate) {
+        Statistics refined = Statistics.buildFrom(analyzed).setOutputRowCount(estimate.rows())
+                .setStatsSource(Statistics.StatsSource.ANALYZE_PARTITIONS)
+                .setAppliedConjuncts(estimate.appliedConjuncts()).setEstimatedConjuncts(List.of()).build();
+        return StatisticsEstimateUtils.adjustStatisticsByRowCount(refined, estimate.rows());
     }
 }

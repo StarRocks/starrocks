@@ -27,6 +27,7 @@ import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.Statistics;
+import com.starrocks.sql.optimizer.statistics.scan.PartitionRowsEstimate;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsSources;
@@ -94,13 +95,14 @@ class MetadataScanStatsSources implements ScanStatsSources {
 
     // A table takes part by returning its partition columns from getPartitionColumnGranules.
     @Override
-    public double analyzedPartitionRows(ScanStatsRequest request, Statistics analyzed,
-                                        Supplier<Map<String, Pair<Double, Double>>> partitionSourceColumnRanges) {
+    public PartitionRowsEstimate analyzedPartitionRows(
+            ScanStatsRequest request, Statistics analyzed,
+            Supplier<Map<String, Pair<Double, Double>>> partitionSourceColumnRanges) {
         Table table = request.table();
         // ANALYZE statistics are those of the main branch's latest data: a Paimon read of another snapshot or branch
         // (any range other than the latest snapshot) may hold other rows in the same partitions
         if (table.isPaimonTable() && !(request.versionRange() instanceof TvrTableSnapshot)) {
-            return Double.NaN;
+            return null;
         }
         try {
             Map<String, Double> granules = table.getPartitionColumnGranules();
@@ -108,41 +110,42 @@ class MetadataScanStatsSources implements ScanStatsSources {
             List<ScalarOperator> conjuncts = Utils.extractConjuncts(request.predicate());
             if (partitionColumns.isEmpty()
                     || conjuncts.stream().noneMatch(c -> PartitionAnalyzedRows.isHandled(c, partitionColumns))) {
-                return Double.NaN;
+                return null;
             }
             List<String> columnNames = request.columns().values().stream().map(Column::getName)
                     .filter(name -> partitionColumns.contains(name.toLowerCase(Locale.ROOT)))
                     .distinct().collect(Collectors.toList());
             List<ConnectorTableColumnStats> columnStats = GlobalStateMgr.getCurrentState().getStatisticStorage()
                     .getConnectorTableStatistics(table, columnNames, request.isQueryTriggerAnalyzeEnabled());
+            // the scanned partition columns with a summary; the estimate uses those that agree, and a conjunct on
+            // another one is left to the optimizer
             Map<String, ConnectorTableColumnStats> statsByColumn = new HashMap<>();
             for (int i = 0; i < columnNames.size() && i < columnStats.size(); i++) {
-                if (!columnStats.get(i).isUnknown()) {
+                if (!columnStats.get(i).isUnknown() && columnStats.get(i).getPartitionSummary() != null) {
                     statsByColumn.put(columnNames.get(i).toLowerCase(Locale.ROOT), columnStats.get(i));
                 }
             }
-            // without a summary for every scanned partition column there is nothing to estimate from
-            if (statsByColumn.size() < columnNames.size()
-                    || statsByColumn.values().stream().anyMatch(stats -> stats.getPartitionSummary() == null)) {
-                return Double.NaN;
+            if (statsByColumn.isEmpty()) {
+                return null;
             }
             Map<String, Pair<Double, Double>> ranges = partitionSourceColumnRanges.get();
             if (ranges == null) {
-                return Double.NaN;
+                return null;
             }
             return PartitionAnalyzedRows.estimate(conjuncts, partitionColumns, statsByColumn, ranges, granules,
-                    analyzed.getOutputRowCount(), changesSinceAnalyze(request, columnNames, statsByColumn));
+                    analyzed.getOutputRowCount(),
+                    covered -> changesSinceAnalyze(request, List.copyOf(covered), statsByColumn));
         } catch (Exception e) {
             LOG.warn("Failed to estimate the rows of {}.{} from its analyzed partitions", request.catalogName(),
                     table.getName(), e);
-            return Double.NaN;
+            return null;
         }
     }
 
     // What the table version holds beyond the table as ANALYZE saw it. The time comes from the cached statistics
     // themselves (the latest update_time of the rows they were loaded from), not from the statistics metadata: a newer
     // ANALYZE publishes its metadata before the cache reloads, and its time would date summaries it did not collect.
-    // The earliest over the scanned partition columns is taken.
+    // The earliest over the partition columns the estimate uses is taken.
     private TableChangesSince changesSinceAnalyze(ScanStatsRequest request, List<String> columnNames,
                                                   Map<String, ConnectorTableColumnStats> statsByColumn) {
         long analyzedAtMillis = Long.MAX_VALUE;
@@ -165,7 +168,7 @@ class MetadataScanStatsSources implements ScanStatsSources {
                 .orElse(TableChangesSince.UNKNOWN);
     }
 
-    // The partitions ANALYZE wrote statistics for, when every scanned partition column's summary covers the same ones
+    // The partitions ANALYZE wrote statistics for, when the summaries of the columns used cover the same ones
     private static long[] analyzedPartitionNameHashes(List<String> columnNames,
                                                       Map<String, ConnectorTableColumnStats> statsByColumn) {
         long[] hashes = null;

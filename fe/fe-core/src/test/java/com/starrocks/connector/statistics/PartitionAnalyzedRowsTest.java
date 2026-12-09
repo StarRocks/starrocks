@@ -23,6 +23,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
+import com.starrocks.sql.optimizer.statistics.scan.PartitionRowsEstimate;
 import com.starrocks.type.DateType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.VarcharType;
@@ -37,6 +38,8 @@ import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class PartitionAnalyzedRowsTest {
@@ -49,6 +52,12 @@ public class PartitionAnalyzedRowsTest {
     // Columns missing from ranges get the analyzed partitions' bounds: the table holds no partition ANALYZE missed.
     private static double est(List<ScalarOperator> conjuncts, Map<String, ConnectorTableColumnStats> stats,
                               Map<String, Pair<Double, Double>> ranges) {
+        return rows(PartitionAnalyzedRows.estimate(conjuncts, PARTITION_COLUMNS, stats, current(stats, ranges),
+                Map.of("event_ts", DAY), Double.NaN));
+    }
+
+    private static Map<String, Pair<Double, Double>> current(Map<String, ConnectorTableColumnStats> stats,
+                                                             Map<String, Pair<Double, Double>> ranges) {
         Map<String, Pair<Double, Double>> current = new HashMap<>(ranges);
         stats.forEach((column, columnStats) -> {
             ConnectorPartitionSummary summary = columnStats.getPartitionSummary();
@@ -67,8 +76,32 @@ public class PartitionAnalyzedRowsTest {
                 current.put(column, Pair.create(lo, hi));
             }
         });
-        return PartitionAnalyzedRows.estimate(conjuncts, PARTITION_COLUMNS, stats, current,
-                Map.of("event_ts", DAY), Double.NaN);
+        return current;
+    }
+
+    private static PartitionRowsEstimate estimate(List<ScalarOperator> conjuncts,
+                                                  Map<String, ConnectorTableColumnStats> stats) {
+        PartitionRowsEstimate estimate = PartitionAnalyzedRows.estimate(conjuncts, PARTITION_COLUMNS, stats,
+                current(stats, Map.of()), Map.of("event_ts", DAY), Double.NaN);
+        if (estimate != null) {
+            assertContract(conjuncts, estimate);
+        }
+        return estimate;
+    }
+
+    private static double rows(PartitionRowsEstimate estimate) {
+        return estimate == null ? Double.NaN : estimate.rows();
+    }
+
+    // What lets the optimizer skip exactly the applied conjuncts: each is a conjunct of the predicate (the same
+    // object), one the estimate handles, on a partition column whose rows it used.
+    private static void assertContract(List<ScalarOperator> conjuncts, PartitionRowsEstimate estimate) {
+        for (ScalarOperator applied : estimate.appliedConjuncts()) {
+            assertTrue(conjuncts.stream().anyMatch(conjunct -> conjunct == applied));
+            assertTrue(PartitionAnalyzedRows.isHandled(applied, PARTITION_COLUMNS));
+            assertTrue(estimate.coveredPartitionColumns().contains(
+                    ((ColumnRefOperator) applied.getChild(0)).getName().toLowerCase()));
+        }
     }
 
     private static double seconds(String dateTime) {
@@ -140,12 +173,12 @@ public class PartitionAnalyzedRowsTest {
     public void testRangePastAnalyzedPartitionsNeedsTableBounds() {
         // without the table's current bounds a partition added after ANALYZE could sit past the analyzed ones
         Map<String, ConnectorTableColumnStats> stats = byColumn("event_ts", dayStats(1000, 1000, 100));
-        double inside = PartitionAnalyzedRows.estimate(
+        double inside = rows(PartitionAnalyzedRows.estimate(
                 List.of(ge(TS, "2026-10-02T00:00:00"), lt(TS, "2026-10-03T00:00:00")), PARTITION_COLUMNS, stats,
-                Map.of(), Map.of("event_ts", DAY), Double.NaN);
+                Map.of(), Map.of("event_ts", DAY), Double.NaN));
         assertEquals(1000, inside, 2.0);
-        assertTrue(Double.isNaN(PartitionAnalyzedRows.estimate(List.of(ge(TS, "2026-10-03T00:00:00")),
-                PARTITION_COLUMNS, stats, Map.of(), Map.of("event_ts", DAY), Double.NaN)));
+        assertNull(PartitionAnalyzedRows.estimate(List.of(ge(TS, "2026-10-03T00:00:00")),
+                PARTITION_COLUMNS, stats, Map.of(), Map.of("event_ts", DAY), Double.NaN));
     }
 
     @Test
@@ -192,11 +225,45 @@ public class PartitionAnalyzedRowsTest {
         stats.put("tenant_id", stats(tenant, 840));
         assertEquals(500, est(
                 List.of(eq(TENANT, 50), ge(TS, "2026-10-02T00:00:00")), stats, Map.of()), 0.5);
-        // summaries of different partition sets do not line up
+        // summaries of different partition sets do not line up: one column's rows answer for its own conjunct only,
+        // the other conjunct is left to the optimizer
         stats.put("tenant_id", stats(new ConnectorPartitionSummary(rows, new long[3], new double[] {1, 1, 1},
                 new double[] {50, 50, 7}, new double[] {50, 50, 7}, null, null, 10), 840));
-        assertTrue(Double.isNaN(est(
-                List.of(eq(TENANT, 50), ge(TS, "2026-10-02T00:00:00")), stats, Map.of())));
+        ScalarOperator tenant50 = eq(TENANT, 50);
+        ScalarOperator fromDay1 = ge(TS, "2026-10-02T00:00:00");
+        PartitionRowsEstimate estimate = estimate(List.of(tenant50, fromDay1), stats);
+        assertEquals(540, estimate.rows(), 0.5);
+        assertEquals(List.of(fromDay1), estimate.appliedConjuncts());
+        assertEquals(Set.of("event_ts"), estimate.coveredPartitionColumns());
+    }
+
+    @Test
+    public void testFullSummaryAnswersBesideASampledOne() {
+        // an identity column collected from the partition metadata over every partition, a transformed column
+        // sampled over two of them: the tenant's own rows answer for its equality, the day range is left to the
+        // optimizer's selectivity
+        double day0 = seconds("2026-10-01T00:00:00");
+        ConnectorPartitionSummary tenant = new ConnectorPartitionSummary(new long[] {300, 500, 40}, new long[3],
+                new double[] {1, 1, 1}, new double[] {50, 50, 7}, new double[] {50, 50, 7}, null, null, 9);
+        double[] sampledMin = {day0, day0 + DAY};
+        double[] sampledMax = {day0 + DAY - 1, day0 + 2 * DAY - 1};
+        ConnectorPartitionSummary sampledTs = new ConnectorPartitionSummary(new long[] {300, 40}, new long[2],
+                new double[] {300, 40}, sampledMin, sampledMax, null, null, 4);
+        Map<String, ConnectorTableColumnStats> stats = new HashMap<>();
+        stats.put("tenant_id", stats(tenant, 840));
+        // a SAMPLE analysis scales the column's row count, so its summary does not add up to it
+        stats.put("event_ts", stats(sampledTs, 840));
+        ScalarOperator tenant50 = eq(TENANT, 50);
+        ScalarOperator fromDay1 = ge(TS, "2026-10-02T00:00:00");
+        PartitionRowsEstimate estimate = estimate(List.of(fromDay1, tenant50), stats);
+        assertEquals(800, estimate.rows(), 0.5);
+        assertEquals(List.of(tenant50), estimate.appliedConjuncts());
+        assertSame(tenant50, estimate.appliedConjuncts().get(0));
+        assertEquals(Set.of("tenant_id"), estimate.coveredPartitionColumns());
+        // a column that agrees with more partitions wins a tie in the number of columns
+        stats.put("event_ts", stats(sampledTs, 340));
+        estimate = estimate(List.of(fromDay1, tenant50), stats);
+        assertEquals(Set.of("tenant_id"), estimate.coveredPartitionColumns());
     }
 
     @Test
@@ -293,9 +360,9 @@ public class PartitionAnalyzedRowsTest {
         assertEquals(30, est(List.of(bigint(BinaryType.GE, 1), bigint(BinaryType.LE, 2)),
                 byColumn("tenant_id", stats(adjacent, 30)), Map.of()), 0.5);
         // the scan already knows more rows than the summary holds (a column analyzed later)
-        assertTrue(Double.isNaN(PartitionAnalyzedRows.estimate(
+        assertNull(PartitionAnalyzedRows.estimate(
                 List.of(bigint(BinaryType.GE, 1), bigint(BinaryType.LE, 2)), PARTITION_COLUMNS,
-                byColumn("tenant_id", stats(adjacent, 30)), Map.of(), Map.of(), 1000)));
+                byColumn("tenant_id", stats(adjacent, 30)), Map.of(), Map.of(), 1000));
     }
 
     @Test
@@ -321,8 +388,8 @@ public class PartitionAnalyzedRowsTest {
     private static double estSince(List<ScalarOperator> conjuncts, Map<String, ConnectorTableColumnStats> stats,
                                    Map<String, Pair<Double, Double>> ranges, Map<String, Double> granules,
                                    TableChangesSince changes) {
-        return PartitionAnalyzedRows.estimate(conjuncts, PARTITION_COLUMNS, stats, ranges, granules, Double.NaN,
-                changes);
+        return rows(PartitionAnalyzedRows.estimate(conjuncts, PARTITION_COLUMNS, stats, ranges, granules, Double.NaN,
+                columns -> changes));
     }
 
     @Test
@@ -372,6 +439,12 @@ public class PartitionAnalyzedRowsTest {
         // an overwrite, a delete or no history: no answer
         assertTrue(Double.isNaN(estSince(List.of(ge(TS, "2026-10-03T00:00:00")), stats, grown, granules,
                 TableChangesSince.UNKNOWN)));
+        // the appended rows are not filtered by the applied conjuncts: the count as a whole is an estimate
+        assertTrue(PartitionAnalyzedRows.estimate(List.of(ge(TS, "2026-10-03T00:00:00")), PARTITION_COLUMNS, stats,
+                grown, granules, Double.NaN, columns -> appended).rowsEstimated());
+        assertFalse(PartitionAnalyzedRows.estimate(List.of(ge(TS, "2026-10-02T00:00:00"),
+                lt(TS, "2026-10-03T00:00:00")), PARTITION_COLUMNS, stats, grown, granules, Double.NaN,
+                columns -> appended).rowsEstimated());
     }
 
     @Test
@@ -448,11 +521,14 @@ public class PartitionAnalyzedRowsTest {
     }
 
     @Test
-    public void testConjunctOnColumnWithoutSummaryFallsBack() {
-        // c1 and c2 are both partition columns but only one has statistics: the other's conjunct would be dropped
-        // from the selectivity without being estimated
+    public void testConjunctOnColumnWithoutSummaryIsNotApplied() {
+        // both are partition columns but only one has statistics: the other's conjunct is not in the applied ones,
+        // so the optimizer still estimates its selectivity
         Map<String, ConnectorTableColumnStats> stats = byColumn("event_ts", dayStats(100, 100, 100));
-        assertTrue(Double.isNaN(est(List.of(ge(TS, "2026-10-02T00:00:00"), eq(TENANT, 50)), stats, Map.of())));
+        ScalarOperator fromDay1 = ge(TS, "2026-10-02T00:00:00");
+        PartitionRowsEstimate estimate = estimate(List.of(fromDay1, eq(TENANT, 50)), stats);
+        assertEquals(200, estimate.rows(), 1.0);
+        assertEquals(List.of(fromDay1), estimate.appliedConjuncts());
     }
 
     @Test
@@ -489,8 +565,16 @@ public class PartitionAnalyzedRowsTest {
         Map<String, ConnectorTableColumnStats> stats = new HashMap<>();
         stats.put("event_ts", stats(ts, 1000001));
         stats.put("tenant_id", stats(tenant, 1000001));
-        assertTrue(Double.isNaN(est(List.of(eq(TENANT, 50), ge(TS, "2026-10-01T00:00:00")), stats, Map.of())));
-        assertTrue(Double.isNaN(est(List.of(ge(TS, "2026-10-01T00:00:00"), eq(TENANT, 50)), stats, Map.of())));
+        // the two cannot be combined partition by partition: one column answers for its own conjunct only, whatever
+        // the order of the conjuncts
+        for (List<ScalarOperator> conjuncts : List.of(
+                List.of(eq(TENANT, 50), ge(TS, "2026-10-01T00:00:00")),
+                List.of(ge(TS, "2026-10-01T00:00:00"), eq(TENANT, 50)))) {
+            PartitionRowsEstimate estimate = estimate(conjuncts, stats);
+            assertEquals(1, estimate.coveredPartitionColumns().size());
+            assertEquals(1, estimate.appliedConjuncts().size());
+            assertEquals(1000001, estimate.rows(), 0.5);
+        }
     }
 
     @Test
