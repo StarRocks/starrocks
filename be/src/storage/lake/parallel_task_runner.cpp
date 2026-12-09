@@ -15,6 +15,7 @@
 #include "storage/lake/parallel_task_runner.h"
 
 #include <memory>
+#include <new>
 #include <utility>
 
 #include "base/debug/trace.h"
@@ -30,7 +31,7 @@ ParallelTaskRunner::ParallelTaskRunner(ThreadPoolToken* token)
 ParallelTaskRunner::~ParallelTaskRunner() {
     // A task still in flight would write into _mutex / _status as they are destroyed. wait() rather than
     // join(): join() copies the status it reports, which allocates when it is an error, and a destructor must
-    // not throw.
+    // not throw; wait() does not throw.
     wait();
 }
 
@@ -63,7 +64,15 @@ void ParallelTaskRunner::wait() {
         // Cheap on an already-idle token, so no need to track whether we have waited before; that also
         // keeps a runner reusable across two phases sharing one token. The caller only needs the tasks gone,
         // so the dropped-task error is join()'s to report.
-        (void)_token->wait();
+        //
+        // That error is built only after the wait has finished, and building it allocates. This runs in the
+        // destructor and in unwind guards, where a std::bad_alloc would terminate the process, so it is
+        // swallowed: the tasks are gone either way.
+        try {
+            (void)_token->wait();
+        } catch (const std::bad_alloc&) {
+            // Nothing to do: see above.
+        }
     }
 }
 
