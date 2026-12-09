@@ -2169,9 +2169,9 @@ inline Status SegmentIterator::_try_to_update_ranges_by_runtime_filter(bool forc
     if (LIKELY(!_opts.runtime_range_pruner.has_runtime_filters())) {
         return Status::OK();
     }
-    return _opts.runtime_range_pruner.update_range_if_arrived(
+    return _opts.runtime_range_pruner.update_range_if_arrived_with_feedback(
             _opts.global_dictmaps,
-            [this](auto cid, const PredicateList& predicates) {
+            [this](auto cid, const PredicateList& predicates) -> StatusOr<bool> {
                 const ColumnPredicate* del_pred;
                 auto iter = _del_predicates.find(cid);
                 del_pred = iter != _del_predicates.end() ? &(iter->second) : nullptr;
@@ -2188,7 +2188,9 @@ inline Status SegmentIterator::_try_to_update_ranges_by_runtime_filter(bool forc
                 if (!_inited) {
                     size_t prev_size = _scan_range.span_size();
                     _scan_range = _scan_range.intersection(r);
-                    _opts.stats->runtime_stats_filtered += (prev_size - _scan_range.span_size());
+                    size_t filtered = prev_size - _scan_range.span_size();
+                    _opts.stats->runtime_stats_filtered += filtered;
+                    return prev_size == 0 || filtered * 10 >= prev_size;
                 } else {
                     size_t prev_size = _range_iter.remaining_rows();
                     SparseRange<> res;
@@ -2196,8 +2198,9 @@ inline Status SegmentIterator::_try_to_update_ranges_by_runtime_filter(bool forc
                     _range_iter = _range_iter.intersection(r, &res);
                     std::swap(res, _scan_range);
                     _range_iter.set_range(&_scan_range);
-                    _opts.stats->runtime_stats_filtered += (prev_size - _range_iter.remaining_rows());
-                    if (_prefetch_window != nullptr) {
+                    size_t filtered = prev_size - _range_iter.remaining_rows();
+                    _opts.stats->runtime_stats_filtered += filtered;
+                    if (_prefetch_window != nullptr && filtered > 0) {
                         // The window walks the scan range it was built on; restart it on the narrowed one, or drop it
                         // when the filter left no row to read.
                         if (_range_iter.has_more()) {
@@ -2206,8 +2209,8 @@ inline Status SegmentIterator::_try_to_update_ranges_by_runtime_filter(bool forc
                             _reset_prefetch_window();
                         }
                     }
+                    return prev_size == 0 || filtered * 10 >= prev_size;
                 }
-                return Status::OK();
             },
             force, _opts.stats->raw_rows_read);
 }
