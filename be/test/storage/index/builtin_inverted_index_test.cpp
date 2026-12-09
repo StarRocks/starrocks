@@ -1739,6 +1739,9 @@ TEST_F(BuiltinInvertedIndexTest, wildcard_query_asks_for_the_ngram_bitmap_and_di
     const auto dict_pages = pages_of(*bitmap_index->_dict_column_reader, candidate_ordinals);
     ASSERT_GT(ngram_bitmap_pages.size(), 1);
     ASSERT_GT(dict_pages.size(), 1);
+    // Within the caps of a wildcard lookup, past which it would ask for the first pages only, or none.
+    ASSERT_LE(ngram_bitmap_pages.size(), SegmentBitmapIndexIterator::kMaxPrefetchWildcardPages);
+    ASSERT_LE(dict_pages.size(), SegmentBitmapIndexIterator::kMaxPrefetchWildcardPages);
 
     auto query = [&](bool prefetch) {
         _opts.prefetch_bitmap_index_pages = prefetch;

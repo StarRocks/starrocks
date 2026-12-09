@@ -1074,6 +1074,38 @@ TEST_F(BitmapIndexTest, prefetch_caps_distinct_bitmap_pages) {
     EXPECT_EQ(static_cast<int64_t>(last_page[0].offset), stream->events[1].second);
 }
 
+// A step that would ask for more pages than its cap asks for none of them when it is all or nothing, as the lookup of
+// the candidate terms of a wildcard pattern is, and for its first pages otherwise.
+TEST_F(BitmapIndexTest, prefetch_asks_for_none_past_an_all_or_nothing_cap) {
+    ColumnIndexMetaPB meta;
+    std::unique_ptr<RecordingBitmapInputStream> stream;
+    BitmapIndexReader reader;
+    open_prefetch_index("prefetch_all_or_nothing", &meta, &stream, &reader);
+    SegmentBitmapIndexIterator* raw = nullptr;
+    ASSERT_OK(reader.new_iterator(_opts, &raw));
+    std::unique_ptr<SegmentBitmapIndexIterator> iter(raw);
+
+    // Three ordinals on three different pages.
+    const std::vector<rowid_t> rows{0, kPrefetchRows / 2, kPrefetchRows - 1};
+    std::set<uint64_t> offsets;
+    SparseRange<> ordinals;
+    for (rowid_t row : rows) {
+        offsets.insert(reader_bitmap_page(reader, row));
+        ordinals.add(Range<>(row, row + 1));
+    }
+    ASSERT_EQ(size_t{3}, offsets.size());
+    const auto& column = *reader._bitmap_column_reader;
+
+    iter->_prefetch_pages_of_ordinals(column, ordinals, 1, 2, true);
+    EXPECT_EQ(size_t{0}, stream->count('w'));
+    iter->_prefetch_pages_of_ordinals(column, ordinals, 1, 2, false);
+    EXPECT_EQ(size_t{2}, stream->count('w'));
+    stream->events.clear();
+    iter->_prefetch_pages_of_ordinals(column, ordinals, 1, 3, true);
+    // The two pages asked for above are not asked for again.
+    EXPECT_EQ(size_t{1}, stream->count('w'));
+}
+
 // A file that cannot fill its cache in the background is asked once; the lookups and their results are unchanged.
 TEST_F(BitmapIndexTest, prefetch_stops_when_the_file_cannot_fill_in_the_background) {
     ColumnIndexMetaPB meta;

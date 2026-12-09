@@ -261,21 +261,29 @@ private:
     // Bitmap pages asked for at most per prefetch_bitmap_pages() call: a long ordinal range is read one page after
     // another anyway, and its first pages are what the read waits for first.
     static constexpr size_t kMaxPrefetchBitmapPages = 64;
+    // Pages a wildcard lookup asks for at most per step (the ngram dictionary, the ngram bitmaps, the dictionary of the
+    // candidate terms). The prefetches are urgent, so they go ahead of the scan's own reads: a pattern whose candidate
+    // terms span more dictionary pages than this matches many terms, reads them one after another anyway, and asks for
+    // none of them.
+    static constexpr size_t kMaxPrefetchWildcardPages = 8;
 
     // const, as are the lookups that ask for pages through it (seek_dict_by_ngram(), filter_dict_by_predicate()): the
     // prefetch state below is mutable.
     void _prefetch_page(const PagePointer& page) const;
 
-    // Asks for the data pages of |column| that hold its entries at |ordinals|, at most _max_prefetch_bitmap_pages of
-    // them, if there are |min_pages| or more of them: fewer pages leave no read to overlap with.
-    void _prefetch_pages_of_ordinals(const IndexedColumnReader& column, const SparseRange<>& ordinals,
-                                     size_t min_pages) const;
+    // Asks for the data pages of |column| that hold its entries at |ordinals| if there are |min_pages| or more of them
+    // (fewer pages leave no read to overlap with): the first |max_pages| of them, or none if there are more and
+    // |none_if_more| is set.
+    void _prefetch_pages_of_ordinals(const IndexedColumnReader& column, const SparseRange<>& ordinals, size_t min_pages,
+                                     size_t max_pages, bool none_if_more) const;
 
     // Loads the ngram index of the reader and creates the ngram iterators, once. Fails if the index has none.
     Status _init_ngram_iterators() const;
 
     // kMaxPrefetchBitmapPages; tests lower it, since an index with that many bitmap pages is too large for them.
     size_t _max_prefetch_bitmap_pages = kMaxPrefetchBitmapPages;
+    // kMaxPrefetchWildcardPages; tests lower it.
+    size_t _max_prefetch_wildcard_pages = kMaxPrefetchWildcardPages;
 
     BitmapIndexReader* _reader;
     IndexReadOptions _opts;

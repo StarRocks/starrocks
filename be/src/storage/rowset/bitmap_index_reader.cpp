@@ -220,7 +220,8 @@ Status SegmentBitmapIndexIterator::seek_dict_by_ngram(const void* value, roaring
         std::vector<PagePointer> pages;
         for (const auto& ngram : ngrams) {
             PagePointer page;
-            if (_reader->_ngram_dict_column_reader->data_page_at_or_after(&ngram, &page) &&
+            if (pages.size() < _max_prefetch_wildcard_pages &&
+                _reader->_ngram_dict_column_reader->data_page_at_or_after(&ngram, &page) &&
                 (pages.empty() || pages.back().offset != page.offset)) {
                 pages.push_back(page);
             }
@@ -252,7 +253,9 @@ Status SegmentBitmapIndexIterator::seek_dict_by_ngram(const void* value, roaring
         for (rowid_t ordinal : ordinals) {
             ranges.add(Range<>(ordinal, ordinal + 1));
         }
-        _prefetch_pages_of_ordinals(*_reader->_ngram_bitmap_column_reader, ranges, 2);
+        // Their bitmaps are all read unless an intersection empties: the first pages are asked for.
+        _prefetch_pages_of_ordinals(*_reader->_ngram_bitmap_column_reader, ranges, 2, _max_prefetch_wildcard_pages,
+                                    false);
     }
 
     bool first = true;
@@ -333,7 +336,7 @@ StatusOr<Buffer<rowid_t>> SegmentBitmapIndexIterator::filter_dict_by_predicate(
             while (range_it.next_range(max_range, &from, &to)) {
                 ranges.add(Range<>(from, to));
             }
-            _prefetch_pages_of_ordinals(*_reader->_dict_column_reader, ranges, 2);
+            _prefetch_pages_of_ordinals(*_reader->_dict_column_reader, ranges, 2, _max_prefetch_wildcard_pages, true);
         }
         BitmapRangeIterator it(*rowids);
         while (it.next_range(max_range, &from, &to)) {
@@ -500,30 +503,32 @@ void SegmentBitmapIndexIterator::prefetch_bitmap_pages(const SparseRange<>& ordi
     if (_prefetch_file == nullptr || _prefetch_disabled) {
         return;
     }
-    _prefetch_pages_of_ordinals(*_reader->_bitmap_column_reader, ordinals, 1);
+    _prefetch_pages_of_ordinals(*_reader->_bitmap_column_reader, ordinals, 1, _max_prefetch_bitmap_pages, false);
 }
 
 void SegmentBitmapIndexIterator::_prefetch_pages_of_ordinals(const IndexedColumnReader& column,
-                                                             const SparseRange<>& ordinals, size_t min_pages) const {
+                                                             const SparseRange<>& ordinals, size_t min_pages,
+                                                             size_t max_pages, bool none_if_more) const {
     if (_prefetch_disabled) {
         return;
     }
     // Distinct pages, in order: ranges in ascending order that share a page list it one after another, and only the
     // first page of a range can be the last page of the range before it. The cap counts distinct pages, so that many
     // ranges on one page do not use it up.
+    // With |none_if_more|, one page past the cap is collected to tell that there are more.
+    const size_t limit = none_if_more ? max_pages + 1 : max_pages;
     std::vector<PagePointer> pages;
     std::vector<PagePointer> range_pages;
-    for (size_t i = 0; i < ordinals.size() && pages.size() < _max_prefetch_bitmap_pages; i++) { // NOLINT
+    for (size_t i = 0; i < ordinals.size() && pages.size() < limit; i++) { // NOLINT
         range_pages.clear();
-        column.data_pages_of_ordinals(ordinals[i].begin(), ordinals[i].end(),
-                                      _max_prefetch_bitmap_pages - pages.size() + 1, &range_pages);
+        column.data_pages_of_ordinals(ordinals[i].begin(), ordinals[i].end(), limit - pages.size() + 1, &range_pages);
         for (const auto& page : range_pages) {
-            if (pages.size() < _max_prefetch_bitmap_pages && (pages.empty() || pages.back().offset != page.offset)) {
+            if (pages.size() < limit && (pages.empty() || pages.back().offset != page.offset)) {
                 pages.push_back(page);
             }
         }
     }
-    if (pages.size() < min_pages) {
+    if (pages.size() < min_pages || pages.size() > max_pages) {
         return;
     }
     for (const auto& page : pages) {
