@@ -1,0 +1,88 @@
+// Copyright 2021-present StarRocks, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package com.starrocks.sql.plan;
+
+import com.starrocks.sql.analyzer.SemanticException;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+
+/**
+ * A MATCH carries the GIN index properties of its column to the BE, so a MATCH the scan cannot answer from
+ * the index (above a join, in a projection, ...) is evaluated row by row there instead of failing.
+ */
+public class MatchGinPropertiesTest extends PlanTestBase {
+    @BeforeAll
+    public static void beforeClass() throws Exception {
+        PlanTestBase.beforeClass();
+        starRocksAssert.withTable("CREATE TABLE gin_docs (k INT, content VARCHAR(200), plain VARCHAR(200), " +
+                "INDEX gin_content(content) USING GIN(\"parser\"=\"english\",\"imp_lib\"=\"builtin\")) " +
+                "DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES(\"replication_num\"=\"1\")");
+        starRocksAssert.withTable("CREATE TABLE gin_tags (k INT, tag INT) " +
+                "DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES(\"replication_num\"=\"1\")");
+    }
+
+    private static int count(String haystack, String needle) {
+        int n = 0;
+        for (int i = haystack.indexOf(needle); i >= 0; i = haystack.indexOf(needle, i + 1)) {
+            n++;
+        }
+        return n;
+    }
+
+    @Test
+    public void testMatchInProjectionCarriesGinProperties() throws Exception {
+        String plan = getThriftPlan("SELECT k, content MATCH 'fox', " +
+                "CASE WHEN content MATCH_ANY 'fox dog' THEN 1 ELSE 0 END FROM gin_docs");
+        Assertions.assertTrue(count(plan, "match_gin_properties:") >= 2, plan);
+        Assertions.assertTrue(plan.contains("parser=english"), plan);
+        Assertions.assertTrue(plan.contains("imp_lib=builtin"), plan);
+    }
+
+    @Test
+    public void testMatchAboveJoinCarriesGinProperties() throws Exception {
+        String sql = "SELECT d.k FROM gin_docs d JOIN gin_tags t ON d.k = t.k " +
+                "WHERE d.content MATCH 'fox' OR t.tag = 20";
+        String plan = getFragmentPlan(sql);
+        assertContains(plan, "MATCH 'fox'");
+        String thrift = getThriftPlan(sql);
+        Assertions.assertTrue(count(thrift, "match_gin_properties:") >= 1, thrift);
+    }
+
+    @Test
+    public void testMatchPushedToScanCarriesGinProperties() throws Exception {
+        String thrift = getThriftPlan("SELECT k FROM gin_docs WHERE content MATCH_ALL 'quick fox'");
+        Assertions.assertTrue(thrift.contains("match_gin_properties:"), thrift);
+    }
+
+    @Test
+    public void testMatchOnColumnWithoutGinIsRejected() {
+        SemanticException e = Assertions.assertThrows(SemanticException.class,
+                () -> getFragmentPlan("SELECT k FROM gin_docs WHERE plain MATCH 'fox'"));
+        Assertions.assertTrue(e.getMessage().contains("MATCH requires a GIN index on column 'plain'"), e.getMessage());
+
+        e = Assertions.assertThrows(SemanticException.class,
+                () -> getFragmentPlan("SELECT k, plain MATCH_ANY 'fox' FROM gin_docs"));
+        Assertions.assertTrue(e.getMessage().contains("MATCH requires a GIN index on column 'plain'"), e.getMessage());
+    }
+
+    @Test
+    public void testMatchOnDerivedColumnIsLeftToTheIndex() throws Exception {
+        // An aggregate output is not a base column: no properties are attached and nothing is rejected here.
+        String thrift = getThriftPlan("SELECT * FROM (SELECT k, max(content) AS c FROM gin_docs GROUP BY k) t " +
+                "WHERE c MATCH 'fox'");
+        Assertions.assertFalse(thrift.contains("match_gin_properties:"), thrift);
+    }
+}

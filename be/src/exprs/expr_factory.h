@@ -34,6 +34,12 @@ public:
     // Hook for non-core expr creation that should run after core FUNCTION_CALL dispatch.
     static void set_non_core_create_post_hook(ExprCreateHook hook);
 
+    // Builds a MATCH_EXPR that carries match_gin_properties, so it can be evaluated outside the GIN index.
+    // Registered by the extension that owns the row-by-row MATCH evaluation; without one, MATCH stays the
+    // core MatchExpr, which only the index can answer.
+    using MatchExprCreator = Expr* (*)(ObjectPool* pool, const TExprNode& texpr_node);
+    static void set_match_expr_creator(MatchExprCreator creator);
+
     static Status create_expr_tree(ObjectPool* pool, const TExpr& texpr, Expr** root_expr, RuntimeState* state,
                                    bool can_jit = false);
 

@@ -20,7 +20,7 @@
 #include <vector>
 
 #include "base/string/slice.h"
-#include "storage/index/inverted/builtin/builtin_simple_analyzer.h"
+#include "storage/index/inverted/builtin/builtin_gin_tokenizer.h"
 #include "storage/index/inverted/inverted_index_iterator.h"
 #include "storage/rowset/bitmap_index_reader.h"
 
@@ -43,18 +43,12 @@ public:
     Status read_null(const std::string_view column_name, roaring::Roaring* bit_map) override;
 
 private:
-    Status _tokenize_query_by_parser(const Slice& query, std::vector<std::string>* tokens);
-
     Status _equal_query(const Slice* search_query, roaring::Roaring* bit_map);
 
     Status _wildcard_query(const Slice* search_query, roaring::Roaring* bit_map);
 
-    // Reused CLucene analyzer for parser=standard/chinese query tokenization.
-    std::unique_ptr<lucene::analysis::Analyzer> _query_analyzer;
-    // Reused input buffer paired with _query_analyzer to avoid per-query allocations.
-    std::unique_ptr<lucene::util::StringReader> _query_string_reader;
-    // Reused builtin analyzer for parser=english query tokenization.
-    std::unique_ptr<SimpleAnalyzer> _builtin_query_analyzer;
+    // Reused tokenizer for MATCH_ANY / MATCH_ALL queries, the one the writer splits values with.
+    BuiltinGinTokenizer _query_tokenizer;
     std::unique_ptr<SegmentBitmapIndexIterator> _bitmap_itr;
     size_t _segment_rows;
 };
