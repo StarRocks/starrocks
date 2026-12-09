@@ -1517,7 +1517,15 @@ void TabletReader::warm_index_pages(PreparedTabletReadState* state, const Tablet
     // The columns whose builtin inverted index a predicate is answered by: a MATCH (an expression predicate) on a
     // column with one, or any predicate on one that is not tokenized, as SegmentIterator::_apply_inverted_index uses.
     std::vector<ColumnId> gin_cids;
-    if (options.enable_gin_filter) {
+    // Most tables have no builtin inverted index: one pass over the schema's indexes spares them the lookup of each
+    // predicate column below.
+    const auto* schema_indexes = options.tablet_schema->indexes();
+    const bool has_builtin_gin =
+            options.enable_gin_filter &&
+            std::any_of(schema_indexes->begin(), schema_indexes->end(), [](const TabletIndex& index) {
+                return index.index_type() == GIN && is_builtin_inverted_index(index);
+            });
+    if (has_builtin_gin) {
         for (const auto& [cid, preds] : options.pred_tree.get_all_column_predicate_map()) {
             if (cid >= options.tablet_schema->num_columns()) {
                 continue;
