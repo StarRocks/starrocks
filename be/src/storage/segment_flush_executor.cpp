@@ -209,8 +209,10 @@ void SegmentFlushToken::shutdown() {
 }
 
 Status SegmentFlushToken::wait() {
-    _flush_token->wait();
-    return status();
+    // A flush task that a shutdown dropped never ran and set no status, so the error has to come from the token.
+    Status dropped = _flush_token->wait();
+    RETURN_IF_ERROR(status());
+    return dropped;
 }
 
 Status SegmentFlushExecutor::init(const std::vector<DataDir*>& data_dirs) {

@@ -731,7 +731,8 @@ Status OlapTableSink::_send_chunk(RuntimeState* state, Chunk* chunk, bool nonblo
                         _has_automatic_partition = true;
                         return Status::EAgain("");
                     } else {
-                        _automatic_partition_token->wait();
+                        // A shutdown that dropped the task leaves _automatic_partition_status untouched.
+                        RETURN_IF_ERROR(_automatic_partition_token->wait());
                         RETURN_IF_ERROR(this->_automatic_partition_status);
                         // after the partition is created, go through the data again
                         RETURN_IF_ERROR(_vectorized_partition->find_tablets(chunk, &_partitions, &_record_hashes,
