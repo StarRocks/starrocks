@@ -1386,6 +1386,31 @@ public class GlobalTransactionMgr implements MemoryTrackable {
         }
     }
 
+    /**
+     * A coordinate BE that restarts faster than it is found dead never gets abortTxnWhenCoordinateBeDown, and the
+     * loads that its old process coordinated would hold their transactions and labels until the transaction timeout.
+     * Abort the PREPARE transactions that the old process began, told by its process uid. The transactions of the new
+     * process carry another uid.
+     */
+    public void abortTxnWhenCoordinateBeRestart(long backendId, String host, TUniqueId oldProcessUid) {
+        for (DatabaseTransactionMgr dbTransactionMgr : dbIdToDatabaseTransactionMgrs.values()) {
+            List<Long> txnIds = dbTransactionMgr.getPrepareTxnIdsByCoordinateProcess(backendId, oldProcessUid);
+            if (txnIds.isEmpty()) {
+                continue;
+            }
+            LOG.info("coordinate BE {} (id {}) restarted, abort the transactions of its old process: {}",
+                    host, backendId, txnIds);
+            for (Long txnId : txnIds) {
+                try {
+                    dbTransactionMgr.abortTransaction(txnId, false, "coordinate BE restarted", null,
+                            Collections.emptyList(), Collections.emptyList());
+                } catch (StarRocksException e) {
+                    LOG.warn("Abort txn {} on restarted coordinate BE {} failed, msg={}", txnId, host, e.getMessage());
+                }
+            }
+        }
+    }
+
     public void saveTransactionStateV2(ImageWriter imageWriter) throws IOException, SRMetaBlockException {
         int txnNum = getTransactionNum();
         final int cnt = 2 + txnNum;
