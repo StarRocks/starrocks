@@ -2274,4 +2274,17 @@ public class ExpressionTest extends PlanTestBase {
             starRocksAssert.dropTable("rc_t2");
         }
     }
+
+    @Test
+    public void testFoldVarbinaryComparison() throws Exception {
+        // Comparisons of two VARBINARY constants folded as if the left side were smaller
+        String plan = getFragmentPlan("select X'01' = X'01', X'01' != X'01', X'01' < X'01', X'02' > X'01', " +
+                "X'01' <=> X'01', X'01' in (X'01'), cast('a' as varbinary) = cast('a' as varbinary)");
+        assertContains(plan, "<slot 2> : TRUE", "<slot 3> : FALSE", "<slot 4> : FALSE", "<slot 5> : TRUE",
+                "<slot 6> : TRUE", "<slot 7> : TRUE", "<slot 8> : TRUE");
+        // folded to TRUE: the same plan as WHERE 1 = 1, not an EMPTYSET
+        plan = getFragmentPlan("select count(*) from t0 where X'01' = X'01'");
+        assertNotContains(plan, "EMPTYSET");
+        Assertions.assertEquals(getFragmentPlan("select count(*) from t0 where 1 = 1"), plan);
+    }
 }

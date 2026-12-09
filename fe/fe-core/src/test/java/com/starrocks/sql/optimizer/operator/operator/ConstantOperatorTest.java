@@ -553,4 +553,21 @@ public class ConstantOperatorTest {
         Assertions.assertEquals(0,
                 ConstantOperator.createDouble(1.5).compareTo(ConstantOperator.createDouble(1.5)));
     }
+
+    @Test
+    public void testCompareBinary() {
+        // BINARY / VARBINARY had no branch and compared as "less" whatever the bytes
+        ConstantOperator a = ConstantOperator.createBinary(new byte[] {0x01}, VarbinaryType.VARBINARY);
+        ConstantOperator a2 = ConstantOperator.createBinary(new byte[] {0x01}, VarbinaryType.VARBINARY);
+        ConstantOperator b = ConstantOperator.createBinary(new byte[] {0x02}, VarbinaryType.VARBINARY);
+        ConstantOperator ab = ConstantOperator.createBinary(new byte[] {0x01, 0x00}, VarbinaryType.VARBINARY);
+        ConstantOperator high = ConstantOperator.createBinary(new byte[] {(byte) 0xff}, VarbinaryType.VARBINARY);
+        Assertions.assertEquals(0, a.compareTo(a2));
+        Assertions.assertTrue(a.compareTo(b) < 0);
+        Assertions.assertTrue(b.compareTo(a) > 0);
+        // a prefix is smaller
+        Assertions.assertTrue(a.compareTo(ab) < 0);
+        // bytes compare unsigned, as in the BE
+        Assertions.assertTrue(high.compareTo(a) > 0);
+    }
 }
