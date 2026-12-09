@@ -833,6 +833,9 @@ public class CatalogRecycleBin extends FrontendDaemon implements Writable, Memor
 
             Table table = tableInfo.getTable();
             db.registerTableUnlocked(table);
+            if (table instanceof OlapTable olapTable) {
+                olapTable.analyzeRollupIndexMetasBestEffort();
+            }
             LOG.info("Recovered table '{}' to database '{}'. tableId: {} dbId: {}", table.getName(),
                     db.getOriginName(), table.getId(), dbId);
             iterator.remove();
@@ -878,7 +881,19 @@ public class CatalogRecycleBin extends FrontendDaemon implements Writable, Memor
 
         // log
         RecoverInfo recoverInfo = new RecoverInfo(dbId, table.getId(), -1L);
+<<<<<<< HEAD
         GlobalStateMgr.getCurrentState().getEditLog().logRecoverTable(recoverInfo);
+=======
+        GlobalStateMgr.getCurrentState().getEditLog().logRecoverTable(recoverInfo, wal -> {
+            db.registerTableUnlocked(table);
+            if (table instanceof OlapTable olapTable) {
+                olapTable.analyzeRollupIndexMetasBestEffort();
+            }
+            nameToTableInfoDbLevel.remove(tableName);
+            idToTableInfo.row(dbId).remove(table.getId());
+            removeRecycleMarkers(table.getId());
+        });
+>>>>>>> 51d8106 ([BugFix] Analyze sync MV definitions after journal replay, restore and recover (#82421))
         LOG.info("recover db[{}] with table[{}]: {}", dbId, table.getId(), table.getName());
         return true;
     }
@@ -891,6 +906,9 @@ public class CatalogRecycleBin extends FrontendDaemon implements Writable, Memor
         Preconditions.checkState(tableInfo.getDbId() == db.getId());
         Table table = tableInfo.getTable();
         db.registerTableUnlocked(table);
+        if (table instanceof OlapTable olapTable) {
+            olapTable.analyzeRollupIndexMetasBestEffort();
+        }
         nameToTableInfo.row(dbId).remove(table.getName());
         idToTableInfoDbLevel.remove(tableId);
         idToRecycleTime.remove(tableInfo.getTable().getId());

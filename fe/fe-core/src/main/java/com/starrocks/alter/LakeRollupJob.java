@@ -43,6 +43,12 @@ import com.starrocks.common.util.concurrent.lock.AutoCloseableLock;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.lake.LakeTableHelper;
 import com.starrocks.lake.Utils;
+<<<<<<< HEAD
+=======
+import com.starrocks.lake.vector.VectorIndexBuildScheduler;
+import com.starrocks.persist.OriginStatementInfo;
+import com.starrocks.persist.gson.GsonPostProcessable;
+>>>>>>> 51d8106 ([BugFix] Analyze sync MV definitions after journal replay, restore and recover (#82421))
 import com.starrocks.proto.AggregatePublishVersionRequest;
 import com.starrocks.proto.TxnInfoPB;
 import com.starrocks.proto.TxnTypePB;
@@ -72,7 +78,7 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import javax.validation.constraints.NotNull;
 
-public class LakeRollupJob extends LakeTableSchemaChangeJobBase {
+public class LakeRollupJob extends LakeTableSchemaChangeJobBase implements GsonPostProcessable {
     private static final Logger LOG = LogManager.getLogger(LakeRollupJob.class);
 
     @SerializedName(value = "commitVersionMap")
@@ -121,6 +127,23 @@ public class LakeRollupJob extends LakeTableSchemaChangeJobBase {
     // save all create rollup tasks
     protected AgentBatchTask rollupBatchTask = new AgentBatchTask();
 
+<<<<<<< HEAD
+=======
+    @Override
+    protected void resetTransientState() {
+        // WAITING_TXN -> RUNNING is deliberately not journaled; map it back so the re-elected
+        // leader re-enters runWaitingTxnJob and re-sends the tasks.
+        if (jobState == JobState.RUNNING) {
+            jobState = JobState.WAITING_TXN;
+        }
+        // Same normalization replay() performs: start from an empty batch - runWaitingTxnJob
+        // appends directly to the field (double-add hazard). No AgentTaskQueue cleanup needed:
+        // the demotion drain (abandonInFlightAgentTasks) already emptied the queue.
+        rollupBatchTask = new AgentBatchTask();
+        // Keep the existing in-memory predicate; completed jobs do not need their definition restored.
+    }
+
+>>>>>>> 51d8106 ([BugFix] Analyze sync MV definitions after journal replay, restore and recover (#82421))
     public LakeRollupJob(long jobId, long dbId, long tableId, String tableName, long timeoutMs,
                          long baseIndexId, long rollupIndexId, String baseIndexName, String rollupIndexName,
                          int rollupSchemaVersion, List<Column> rollupSchema, Expr whereClause, int baseSchemaHash,
@@ -502,6 +525,17 @@ public class LakeRollupJob extends LakeTableSchemaChangeJobBase {
     }
 
     @Override
+    public void gsonPostProcess() {
+        if (origStmt != null && (jobState == JobState.PENDING || jobState == JobState.WAITING_TXN)) {
+            try {
+                whereClause = RollupJobV2.restoreDefineExpressions(origStmt, rollupSchema);
+            } catch (Exception e) {
+                LOG.warn("Restore lake rollup definition failed, job: {}, index: {}", jobId, rollupIndexMetaId, e);
+            }
+        }
+    }
+
+    @Override
     public void replay(AlterJobV2 lakeRollupJob) {
         LakeRollupJob other = (LakeRollupJob) lakeRollupJob;
 
@@ -548,9 +582,20 @@ public class LakeRollupJob extends LakeTableSchemaChangeJobBase {
 
             if (jobState == JobState.PENDING) {
                 addTabletToInvertedIndex(table);
+                // A replayed PENDING job may be resumed by the leader before WAITING_TXN is replayed.
+                MaterializedIndexMeta indexMeta = new MaterializedIndexMeta(rollupIndexMetaId, rollupSchema,
+                        rollupSchemaVersion, rollupSchemaHash, rollupShortKeyColumnCount,
+                        TStorageType.COLUMN, rollupKeysType, origStmt);
+                indexMeta.setWhereClause(whereClause);
+                table.analyzeRollupIndexMetaBestEffort(indexMeta);
                 table.setState(OlapTable.OlapTableState.ROLLUP);
             } else if (jobState == JobState.WAITING_TXN) {
+<<<<<<< HEAD
                 addRollIndexToCatalog(table);
+=======
+                addRollupIndexToCatalog(table);
+                table.analyzeRollupIndexMetaBestEffort(table.getIndexMetaByMetaId(rollupIndexMetaId));
+>>>>>>> 51d8106 ([BugFix] Analyze sync MV definitions after journal replay, restore and recover (#82421))
             } else if (jobState == JobState.RUNNING) {
                     // do nothing
             } else if (jobState == JobState.FINISHED_REWRITING) {

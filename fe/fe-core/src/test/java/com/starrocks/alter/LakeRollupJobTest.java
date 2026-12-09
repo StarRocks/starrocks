@@ -29,6 +29,16 @@ import com.starrocks.common.NoAliveBackendException;
 import com.starrocks.common.proc.RollupProcDir;
 import com.starrocks.common.util.concurrent.lock.LockHoldDepth;
 import com.starrocks.lake.Utils;
+<<<<<<< HEAD
+=======
+import com.starrocks.lake.compaction.CompactionMgr;
+import com.starrocks.lake.compaction.PartitionIdentifier;
+import com.starrocks.lake.compaction.Quantiles;
+import com.starrocks.persist.OperationType;
+import com.starrocks.persist.OriginStatementInfo;
+import com.starrocks.persist.metablock.SRMetaBlockReader;
+import com.starrocks.persist.metablock.SRMetaBlockReaderV2;
+>>>>>>> 51d8106 ([BugFix] Analyze sync MV definitions after journal replay, restore and recover (#82421))
 import com.starrocks.proto.AggregatePublishVersionRequest;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.rpc.RpcException;
@@ -38,6 +48,8 @@ import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.ast.CancelAlterTableStmt;
 import com.starrocks.sql.ast.CreateMaterializedViewStmt;
 import com.starrocks.sql.ast.StatementBase;
+import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.task.AgentBatchTask;
 import com.starrocks.task.AlterReplicaTask;
 import com.starrocks.thrift.TAlterTabletReqV2;
@@ -53,6 +65,8 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -482,4 +496,370 @@ public class LakeRollupJobTest {
             rollupHandler.clearJobs();
         }
     }
+<<<<<<< HEAD
 }
+=======
+
+    @Test
+    public void testLeaderPrunesFinishedJob() throws Exception {
+        completeTasksAndPublishOnSend();
+        createBaseTable("base_table_prune_finished");
+        UtFrameUtils.PseudoJournalReplayer.resetFollowerJournalQueue();
+        LakeRollupJob job = createJob(
+                "create materialized view mv_prune_finished as select k2, k1 from base_table_prune_finished order by k2;");
+        Assertions.assertFalse(job.physicalPartitionIdToRollupIndex.isEmpty());
+
+        runToFinished(job);
+
+        assertPruned(job);
+        List<LakeRollupJob> entries = readJournaledEntries(job.getJobId());
+        for (LakeRollupJob entry : entries) {
+            Assertions.assertFalse(entry.physicalPartitionIdToRollupIndex.isEmpty());
+        }
+        LakeRollupJob finishedEntry = entries.get(entries.size() - 1);
+        Assertions.assertEquals(AlterJobV2.JobState.FINISHED, finishedEntry.getJobState());
+        List<List<Comparable>> rowBefore = new ArrayList<>();
+        finishedEntry.getInfo(rowBefore);
+        finishedEntry.pruneMeta();
+        assertPruned(finishedEntry);
+        List<List<Comparable>> rowAfter = new ArrayList<>();
+        finishedEntry.getInfo(rowAfter);
+        Assertions.assertEquals(rowBefore, rowAfter);
+    }
+
+    @Test
+    public void testLeaderPrunesCancelledJob() throws Exception {
+        new MockUp<LakeRollupJob>() {
+            @Mock
+            public void sendAgentTask(AgentBatchTask batchTask) {
+            }
+        };
+        OlapTable baseTable = createBaseTable("base_table_prune_cancelled");
+        LakeRollupJob job = createJob(
+                "create materialized view mv_prune_cancelled as select k2, k1 from base_table_prune_cancelled order by k2;");
+        job.runPendingJob();
+        job.runWaitingTxnJob();
+        Assertions.assertEquals(AlterJobV2.JobState.RUNNING, job.getJobState());
+        Assertions.assertTrue(job.rollupBatchTask.getTaskNum() > 0);
+
+        PhysicalPartition partition = baseTable.getPhysicalPartitions().iterator().next();
+        Assertions.assertEquals(partition.getVisibleVersion(), partition.getMinRetainVersion());
+        Assertions.assertTrue(job.cancel("cancel"));
+        Assertions.assertEquals(0, partition.getMinRetainVersion());
+
+        Assertions.assertEquals(AlterJobV2.JobState.CANCELLED, job.getJobState());
+        assertPruned(job);
+        Assertions.assertFalse(baseTable.hasMaterializedIndex("mv_prune_cancelled"));
+    }
+
+    @Test
+    public void testFollowerReplayPrunesFinishedJob() throws Exception {
+        completeTasksAndPublishOnSend();
+        OlapTable baseTable = createBaseTable("base_table_prune_follower");
+        // The follower starts from the catalog as it was before the rollup.
+        UtFrameUtils.PseudoJournalReplayer.resetFollowerJournalQueue();
+        UtFrameUtils.PseudoImage initialImage = new UtFrameUtils.PseudoImage();
+        GlobalStateMgr.getCurrentState().getLocalMetastore().save(initialImage.getImageWriter());
+
+        LakeRollupJob job = createJob(
+                "create materialized view mv_prune_follower as select k2, k1 from base_table_prune_follower order by k2;");
+        runToFinished(job);
+        List<LakeRollupJob> entries = readJournaledEntries(job.getJobId());
+
+        LocalMetastore followerMetastore = new LocalMetastore(GlobalStateMgr.getCurrentState(), null, null);
+        SRMetaBlockReader blockReader = new SRMetaBlockReaderV2(initialImage.getJsonReader());
+        followerMetastore.load(blockReader);
+        blockReader.close();
+        MaterializedViewHandler followerHandler = new MaterializedViewHandler();
+        LocalMetastore leaderMetastore = GlobalStateMgr.getCurrentState().getLocalMetastore();
+        try {
+            GlobalStateMgr.getCurrentState().setLocalMetastore(followerMetastore);
+            for (LakeRollupJob entry : entries) {
+                followerHandler.replayAlterJobV2(entry);
+            }
+        } finally {
+            GlobalStateMgr.getCurrentState().setLocalMetastore(leaderMetastore);
+        }
+
+        // The handler keeps the first replayed entry and copies the data of each later one into it.
+        LakeRollupJob retained = entries.get(0);
+        Assertions.assertSame(retained, followerHandler.getAlterJobsV2().get(job.getJobId()));
+        Assertions.assertEquals(AlterJobV2.JobState.FINISHED, retained.getJobState());
+        assertPruned(retained);
+        for (LakeRollupJob entry : entries.subList(1, entries.size())) {
+            Assertions.assertFalse(entry.physicalPartitionIdToRollupIndex.isEmpty());
+        }
+        OlapTable followerTable = (OlapTable) followerMetastore.getTable(DB, baseTable.getName());
+        Assertions.assertEquals(OlapTable.OlapTableState.NORMAL, followerTable.getState());
+        long rollupIndexMetaId = followerTable.getIndexMetaIdByName("mv_prune_follower");
+        for (PhysicalPartition physicalPartition : followerTable.getAllPhysicalPartitions()) {
+            MaterializedIndex rollupIndex = physicalPartition.getLatestIndex(rollupIndexMetaId);
+            Assertions.assertNotNull(rollupIndex);
+            Assertions.assertEquals(MaterializedIndex.IndexState.NORMAL, rollupIndex.getState());
+        }
+    }
+
+    /**
+     * A load that commits while the job builds the rollup takes a version below the one the job commits, so the
+     * gtid that labels the job's version must be drawn after the load's: when the job reserves the version, and
+     * journaled with the reservation so that a new leader publishes the same gtid. The WAITING_TXN entry carries
+     * a gtid as well, so that an older FE resuming the job from it still publishes a positive one.
+     */
+    @Test
+    public void testCommitVersionGtid() throws Exception {
+        new MockUp<LakeRollupJob>() {
+            @Mock
+            public void sendAgentTask(AgentBatchTask batchTask) {
+                batchTask.getAllTasks().forEach(t -> t.setFinished(true));
+            }
+        };
+        List<TxnInfoPB> publishedTxns = new CopyOnWriteArrayList<>();
+        List<Long> publishedVersions = new CopyOnWriteArrayList<>();
+        new MockUp<Utils>() {
+            @Mock
+            public void publishVersion(List<Tablet> tablets, TxnInfoPB txnInfo, long baseVersion, long newVersion,
+                                       ComputeResource computeResource, boolean useAggregatePublish,
+                                       boolean isRetryPublish) {
+                publishedTxns.add(txnInfo);
+                publishedVersions.add(newVersion);
+            }
+        };
+        ConcurrentLoad.holdPublishDaemon();
+        starRocksAssert.withTable("CREATE TABLE base_table_gtid (k1 date, k2 int, k3 int) "
+                + "DISTRIBUTED BY HASH(k2) BUCKETS 3 PROPERTIES('file_bundling' = 'false')");
+        OlapTable baseTable = (OlapTable) db.getTable("base_table_gtid");
+        UtFrameUtils.PseudoJournalReplayer.resetFollowerJournalQueue();
+        LakeRollupJob job = createJob("create materialized view mv_gtid as select k2, k1 from base_table_gtid order by k2;");
+
+        job.runPendingJob();
+        job.runWaitingTxnJob();
+        Assertions.assertEquals(AlterJobV2.JobState.RUNNING, job.getJobState());
+        TransactionState load = ConcurrentLoad.commit(db, baseTable);
+        job.runRunningJob();
+        Assertions.assertEquals(AlterJobV2.JobState.FINISHED_REWRITING, job.getJobState());
+        ConcurrentLoad.makeVisible(db, load);
+        runToFinished(job);
+
+        long loadVersion = ConcurrentLoad.versionIn(load, baseTable,
+                baseTable.getAllPhysicalPartitions().iterator().next().getId());
+        Assertions.assertFalse(publishedTxns.isEmpty());
+        Assertions.assertEquals(Set.of(loadVersion + 1), Set.copyOf(publishedVersions));
+        // The rollup tablets and the base tablets advance to the same version under one gtid.
+        Set<Long> publishedGtids = publishedTxns.stream().map(txn -> txn.gtid).collect(Collectors.toSet());
+        Assertions.assertEquals(1, publishedGtids.size(), publishedGtids.toString());
+        long commitGtid = publishedGtids.iterator().next();
+        Assertions.assertTrue(load.getGlobalTransactionId() > 0);
+        Assertions.assertTrue(commitGtid > load.getGlobalTransactionId(),
+                "commit version gtid " + commitGtid + " is not after the gtid " + load.getGlobalTransactionId()
+                        + " of the load committed below it");
+
+        List<LakeRollupJob> entries = readJournaledEntries(job.getJobId());
+        LakeRollupJob waitingTxnEntry = entries.stream()
+                .filter(entry -> entry.getJobState() == AlterJobV2.JobState.WAITING_TXN).findFirst().orElseThrow();
+        Assertions.assertTrue(waitingTxnEntry.commitGtid > 0);
+        LakeRollupJob finishedRewritingEntry = entries.stream()
+                .filter(entry -> entry.getJobState() == AlterJobV2.JobState.FINISHED_REWRITING)
+                .findFirst().orElseThrow();
+        Assertions.assertEquals(commitGtid, finishedRewritingEntry.commitGtid);
+    }
+
+    @Test
+    public void testFailedAddRollupRemovesTabletsOfBuiltClauses() throws Exception {
+        OlapTable baseTable = createBaseTable("base_table_add_rollup_fails");
+        TabletInvertedIndex invertedIndex = GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
+        long tabletCountBefore = invertedIndex.getTabletCount();
+
+        // r1 is built (its shadow tablets are registered in the inverted index) before r2 fails.
+        Exception e = Assertions.assertThrows(Exception.class, () -> starRocksAssert.alterTable(
+                "ALTER TABLE base_table_add_rollup_fails ADD ROLLUP r1(k2, k1), r2(k2, no_such_col)"));
+        Assertions.assertTrue(e.getMessage().contains("no_such_col"), e.getMessage());
+
+        Assertions.assertEquals(tabletCountBefore, invertedIndex.getTabletCount());
+        Assertions.assertEquals(OlapTable.OlapTableState.NORMAL, baseTable.getState());
+    }
+
+    @Test
+    public void testPublishRetrySetsIsRetryPublishPerPartition() throws Exception {
+        createBaseTable("base_table_publish_retry");
+        LakeRollupJob job = createJob("create materialized view mv_publish_retry as "
+                + "select k2, k1 from base_table_publish_retry order by k2;");
+        new MockUp<LakeRollupJob>() {
+            @Mock
+            public void sendAgentTask(AgentBatchTask batchTask) {
+                batchTask.getAllTasks().forEach(t -> t.setFinished(true));
+            }
+        };
+        job.runPendingJob();
+        job.runWaitingTxnJob();
+        job.runRunningJob();
+        Assertions.assertEquals(AlterJobV2.JobState.FINISHED_REWRITING, job.getJobState());
+
+        // The table has two partitions. The first attempt fails on the first partition's request, so the second
+        // partition is never sent: the next attempt is a retry for the first partition only.
+        List<Boolean> flags = new ArrayList<>();
+        AtomicBoolean failSend = new AtomicBoolean(true);
+        new MockUp<Utils>() {
+            @Mock
+            public void createSubRequestForAggregatePublish(List<com.starrocks.catalog.Tablet> tablets,
+                    List<com.starrocks.proto.TxnInfoPB> txnInfos, long baseVersion, long newVersion,
+                    Map<com.starrocks.system.ComputeNode, List<Long>> nodeToTablets, ComputeResource computeResource,
+                    AggregatePublishVersionRequest request, boolean preferSharedInitialMetadata,
+                    boolean isRetryPublish) {
+                flags.add(isRetryPublish);
+            }
+
+            @Mock
+            public void sendAggregatePublishVersionRequest(AggregatePublishVersionRequest request,
+                    long baseVersion, ComputeResource computeResource,
+                    Map<Long, Double> compactionScores,
+                    Map<Long, com.starrocks.proto.TabletStatPB> tabletStats,
+                    java.util.List<com.starrocks.proto.VectorIndexBuildInfoPB> vectorIndexBuildInfos) {
+                if (failSend.getAndSet(false)) {
+                    throw new RuntimeException("injected publish failure");
+                }
+            }
+        };
+        Assertions.assertFalse(job.lakePublishVersion());
+        Assertions.assertTrue(job.lakePublishVersion());
+        // Rollup tablets then origin tablets of each partition.
+        Assertions.assertEquals(List.of(false, false, true, true, false, false), flags);
+    }
+
+    @Test
+    public void testFinishInvalidatesPlansBeforeExposingTheRollup() throws Exception {
+        completeTasksAndPublishOnSend();
+        OlapTable baseTable = createBaseTable("base_table_invalidate_before_flip");
+        LakeRollupJob job = createJob("create materialized view mv_invalidate_before_flip as "
+                + "select k2, k1 from base_table_invalidate_before_flip order by k2;");
+        job.runPendingJob();
+        job.runWaitingTxnJob();
+        job.runRunningJob();
+        Assertions.assertEquals(AlterJobV2.JobState.FINISHED_REWRITING, job.getJobState());
+
+        // A lock-free plan reads the versions its table copy recorded and the layout later: the invalidation has to be
+        // in place when each rollup index is exposed, not only once the flip is done.
+        long beforeFlip = baseTable.lastSchemaUpdateTime.get();
+        List<Long> invalidationAtExposure = new CopyOnWriteArrayList<>();
+        new MockUp<PhysicalPartition>() {
+            @Mock
+            public boolean visualiseShadowIndex(Invocation invocation, long shadowIndexId, boolean isBaseIndex) {
+                invalidationAtExposure.add(baseTable.lastSchemaUpdateTime.get());
+                return invocation.proceed(shadowIndexId, isBaseIndex);
+            }
+        };
+        long deadlineMs = System.currentTimeMillis() + 60_000L;
+        while (job.getJobState() != AlterJobV2.JobState.FINISHED) {
+            Assertions.assertTrue(System.currentTimeMillis() < deadlineMs, "job is still " + job.getJobState());
+            job.runFinishedRewritingJob();
+            Thread.sleep(100);
+        }
+
+        Assertions.assertFalse(invalidationAtExposure.isEmpty(), "the flip exposed no rollup index");
+        Assertions.assertTrue(invalidationAtExposure.stream().allMatch(time -> time > beforeFlip),
+                "plans must be invalidated before the rollup index is exposed (before=" + beforeFlip
+                        + ", at exposure=" + invalidationAtExposure + ")");
+    }
+
+    private static OlapTable createBaseTable(String tableName) throws Exception {
+        starRocksAssert.withTable("CREATE TABLE " + tableName + "\n" +
+                "(\n" +
+                "    k1 date,\n" +
+                "    k2 int,\n" +
+                "    k3 int\n" +
+                ")\n" +
+                "PARTITION BY RANGE(k1)\n" +
+                "(\n" +
+                "    PARTITION p1 values [('2022-02-01'),('2022-02-16')),\n" +
+                "    PARTITION p2 values [('2022-02-16'),('2022-03-01'))\n" +
+                ")\n" +
+                "DISTRIBUTED BY HASH(k2) BUCKETS 3\n" +
+                "PROPERTIES(\n" +
+                "    \"file_bundling\" = \"true\"\n" +
+                ");");
+        return (OlapTable) db.getTable(tableName);
+    }
+
+    /**
+     * Marks every rollup task finished as soon as it is sent, and lets the publish succeed without reaching a node.
+     */
+    private static void completeTasksAndPublishOnSend() {
+        new MockUp<LakeRollupJob>() {
+            @Mock
+            public void sendAgentTask(AgentBatchTask batchTask) {
+                batchTask.getAllTasks().forEach(t -> t.setFinished(true));
+            }
+        };
+        new MockUp<Utils>() {
+            @Mock
+            public static void sendAggregatePublishVersionRequest(AggregatePublishVersionRequest request,
+                    long baseVersion, ComputeResource computeResource,
+                    Map<Long, Double> compactionScores,
+                    Map<Long, com.starrocks.proto.TabletStatPB> tabletStats,
+                    java.util.List<com.starrocks.proto.VectorIndexBuildInfoPB> vectorIndexBuildInfos) {
+            }
+        };
+    }
+
+    @ParameterizedTest
+    @CsvSource(value = {
+            "add; id, id + 1 v;",
+            "length; id, length(txt) v;",
+            "bitmap; id, bitmap_union(to_bitmap(x)) v; GROUP BY id",
+            "hll; id, hll_union(hll_hash(x)) v; GROUP BY id",
+            "slot; id, x;",
+            "predicate; id, txt; WHERE txt || 'x' = 'ax'",
+            "pending; id, length(txt) v;",
+            "legacy; id, length(txt) v;"
+    }, delimiter = ';')
+    public void testJournalReplayAnalyzesSyncMv(String name, String projection, String groupBy) throws Exception {
+        completeTasksAndPublishOnSend();
+        List<OriginStatementInfo> parsed = new ArrayList<>();
+        if (name.equals("legacy")) {
+            new MockUp<MetaUtils>() {
+                @Mock
+                public Map<String, Expr> parseColumnNameToDefineExpr(OriginStatementInfo stmt) {
+                    parsed.add(stmt);
+                    throw new IllegalArgumentException("legacy definition");
+                }
+            };
+        }
+        long sqlMode = connectContext.getSessionVariable().getSqlMode();
+        RollupJobV2Test.assertSyncMvReplay(starRocksAssert, name, projection, groupBy);
+        Assertions.assertEquals(sqlMode, connectContext.getSessionVariable().getSqlMode());
+        if (name.equals("legacy")) {
+            Assertions.assertEquals(2, parsed.size());
+        }
+    }
+
+    private static void runToFinished(AlterJobV2 job) throws Exception {
+        long deadlineMs = System.currentTimeMillis() + 60_000L;
+        while (!job.isDone()) {
+            Assertions.assertTrue(System.currentTimeMillis() < deadlineMs, "job is still " + job.getJobState());
+            job.run();
+            Thread.sleep(100);
+        }
+        Assertions.assertEquals(AlterJobV2.JobState.FINISHED, job.getJobState(), job.errMsg);
+    }
+
+    /**
+     * Reads the journal entries of the job, from the one that submitted it to the one of its final state.
+     */
+    private static List<LakeRollupJob> readJournaledEntries(long jobId) throws Exception {
+        List<LakeRollupJob> entries = new ArrayList<>();
+        AlterJobV2 entry;
+        do {
+            entry = (AlterJobV2) UtFrameUtils.PseudoJournalReplayer.replayNextJournal(OperationType.OP_ALTER_JOB_V2);
+            Assertions.assertEquals(jobId, entry.getJobId());
+            entries.add((LakeRollupJob) entry);
+        } while (!entry.isDone());
+        Assertions.assertEquals(AlterJobV2.JobState.PENDING, entries.get(0).getJobState());
+        return entries;
+    }
+
+    private static void assertPruned(LakeRollupJob job) {
+        Assertions.assertTrue(job.physicalPartitionIdToRollupIndex.isEmpty());
+        Assertions.assertTrue(job.physicalPartitionIdToBaseRollupTabletIdMap.isEmpty());
+        Assertions.assertEquals(0, job.rollupBatchTask.getTaskNum());
+    }
+}
+>>>>>>> 51d8106 ([BugFix] Analyze sync MV definitions after journal replay, restore and recover (#82421))
