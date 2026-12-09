@@ -48,7 +48,11 @@ import java.util.Set;
 // The statistics file iterator stops at its deadline even while the files it reads yield nothing to return (empty
 // batches, or files a partition residual rejects), instead of only between the files it returns.
 public class DeltaLakeStatisticsDeadlineTest {
-    private static final int BATCHES = 1000;
+    // Enough batches that one pass over them would take far longer than the deadline below.
+    private static final int BATCHES = 5000;
+    // A whole pass takes about 10 s; the budget leaves room for a slow runner to spend tens of
+    // milliseconds before the first batch is read and still stop well inside the pass.
+    private static final double DEADLINE_MILLIS = 500;
 
     // BATCHES empty batches, each taking a few milliseconds to read
     private static final class SlowEmptyBatches implements CloseableIterator<FilteredColumnarBatch> {
@@ -135,9 +139,9 @@ public class DeltaLakeStatisticsDeadlineTest {
         @SuppressWarnings("unchecked")
         CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> iterator =
                 (CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>>) build.invoke(metadata, table,
-                        ConstantOperator.TRUE, false, ScanStatsDeadline.afterMillis(50));
+                        ConstantOperator.TRUE, false, ScanStatsDeadline.afterMillis(DEADLINE_MILLIS));
 
-        // reading every batch takes about 2 s; the iterator gives up at the deadline instead, inside one hasNext()
+        // The iterator gives up at the deadline instead of reading every batch, inside one hasNext()
         RuntimeException e = Assertions.assertThrows(RuntimeException.class, iterator::hasNext);
         Assertions.assertEquals("DeadlinePassed", e.getClass().getSimpleName());
         Assertions.assertTrue(batches.read < BATCHES / 2, "read " + batches.read + " batches");
