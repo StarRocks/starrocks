@@ -234,6 +234,9 @@ private:
     size_t _plain_run_length(bool in_enclose) {
         const size_t pos = _buff.position_offset();
         const size_t limit = _buff.limit_offset();
+        if (pos < _scalar_until) {
+            return 0;
+        }
         // In short columns the next byte, or the one after it, is special already. A few compares
         // settle that for less than a look at the window costs.
         const auto is_special = [&](char c) {
