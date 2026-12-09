@@ -32,6 +32,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsDeadline;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
@@ -391,6 +392,82 @@ public class IcebergFileStatsSourceTest {
                 new IcebergStatisticProvider(), fieldIds -> Set.of());
         assertEquals(false, plan.work().decodesBounds());
         assertEquals(true, plan.collect().apply(ScanStatsDeadline.NONE).getColumnStatistic(tenant).isUnknown());
+    }
+
+    @Test
+    public void testPredicateColumnBoundsOfTheCountedFiles() {
+        // partitioned by tenant only: ts is an ordinary column, and each tenant writes its own time range
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).identity("tenant").build();
+        org.apache.iceberg.Table table = new HadoopTables(new Configuration()).create(SCHEMA, spec,
+                Map.of("format-version", "2"), tempDir.resolve("predicate-bounds").toString());
+        java.time.LocalDateTime day10 = java.time.LocalDateTime.of(2026, 10, 10, 0, 10);
+        table.newFastAppend().appendFile(withTsBounds(spec, "tenant=1", 2000, day10, day10.plusHours(1)))
+                .appendFile(withTsBounds(spec, "tenant=2", 100000, day10.minusDays(9), day10.plusHours(1)))
+                .commit();
+        ScanStatsRequest tenantOnly = request(table, table.currentSnapshot().snapshotId());
+        ColumnRefOperator tenant = tenantOnly.columns().keySet().iterator().next();
+        ColumnRefOperator ts = new ColumnRefOperator(2, DateType.DATETIME, "ts", true);
+        Map<ColumnRefOperator, Column> columns = new HashMap<>(tenantOnly.columns());
+        columns.put(ts, new Column("ts", DateType.DATETIME));
+        ScalarOperator tsRange = new BinaryPredicateOperator(BinaryType.GE, ts,
+                ConstantOperator.createDatetime(day10.withHour(0).withMinute(0)));
+        ScanStatsRequest request = new ScanStatsRequest(tenantOnly.session(), tenantOnly.catalogName(),
+                tenantOnly.table(), columns, tenantOnly.partitionKeys(),
+                com.starrocks.sql.optimizer.Utils.compoundAnd(tenantOnly.predicate(), tsRange), -1,
+                tenantOnly.versionRange());
+        IcebergCatalog catalog = mock(IcebergCatalog.class);
+
+        // not asked for: rows only
+        ScanStatsPlan rowsOnly = plan(request, catalog);
+        assertEquals(false, rowsOnly.work().decodesBounds());
+        assertEquals(true, rowsOnly.collect().apply(ScanStatsDeadline.NONE).getColumnStatistic(ts).isUnknown());
+
+        // asked for: the bounds of ts over the counted files of tenant 1, the other columns stay unknown
+        ScanStatsPlan bounds = plan(request.withPredicateColumnBounds(), catalog);
+        assertEquals(true, bounds.work().decodesBounds());
+        assertNotEquals(rowsOnly.cacheKey(), bounds.cacheKey());
+        Statistics statistics = bounds.collect().apply(ScanStatsDeadline.NONE);
+        assertEquals(2000, statistics.getOutputRowCount());
+        assertEquals(List.of(tenantOnly.predicate()), statistics.getAppliedConjuncts());
+        ColumnStatistic tsStatistic = statistics.getColumnStatistic(ts);
+        assertEquals(false, tsStatistic.isUnknown());
+        assertEquals(3600, tsStatistic.getMaxValue() - tsStatistic.getMinValue());
+        assertEquals(true, statistics.getColumnStatistic(tenant).isUnknown());
+
+        // nothing pruned: the counted rows are the whole table, whose distribution ANALYZE already describes
+        ScanStatsRequest tsOnly = new ScanStatsRequest(request.session(), request.catalogName(), request.table(),
+                columns, request.partitionKeys(), tsRange, -1, request.versionRange());
+        assertEquals(false, plan(tsOnly.withPredicateColumnBounds(), catalog).work().decodesBounds());
+
+        // only the asked columns' bounds are decoded, whatever else an entry keeps
+        DataFile both = DataFiles.builder(spec).withPath("/data/both.parquet").withFileSizeInBytes(100)
+                .withPartitionPath("tenant=1")
+                .withMetrics(new Metrics(10L, Map.of(1, 40L, 2, 80L), Map.of(1, 10L, 2, 10L), Map.of(1, 0L, 2, 0L), null,
+                        Map.of(1, Conversions.toByteBuffer(Types.IntegerType.get(), 1),
+                                2, Conversions.toByteBuffer(Types.TimestampType.withoutZone(), micros(day10))),
+                        Map.of(1, Conversions.toByteBuffer(Types.IntegerType.get(), 1),
+                                2, Conversions.toByteBuffer(Types.TimestampType.withoutZone(), micros(day10)))))
+                .build();
+        IcebergFileStatsSource.BoundsAccumulator accumulator = new IcebergFileStatsSource.BoundsAccumulator(table,
+                new IcebergStatisticProvider(), 0, false, Set.of(2));
+        accumulator.add(both);
+        assertEquals(Set.of(2), accumulator.stats().getMinValues().keySet());
+        assertEquals(Set.of(2), accumulator.stats().getMaxValues().keySet());
+    }
+
+    // A file whose ts column (field 2) holds values in [min, max].
+    private static DataFile withTsBounds(PartitionSpec spec, String partition, long rows,
+                                         java.time.LocalDateTime min, java.time.LocalDateTime max) {
+        return DataFiles.builder(spec).withPath("/data/ts-" + rows + ".parquet").withFileSizeInBytes(100)
+                .withPartitionPath(partition)
+                .withMetrics(new Metrics(rows, Map.of(2, 80L), Map.of(2, rows), Map.of(2, 0L), null,
+                        Map.of(2, Conversions.toByteBuffer(Types.TimestampType.withoutZone(), micros(min))),
+                        Map.of(2, Conversions.toByteBuffer(Types.TimestampType.withoutZone(), micros(max)))))
+                .build();
+    }
+
+    private static long micros(java.time.LocalDateTime time) {
+        return time.toEpochSecond(java.time.ZoneOffset.UTC) * 1_000_000L;
     }
 
     @Test

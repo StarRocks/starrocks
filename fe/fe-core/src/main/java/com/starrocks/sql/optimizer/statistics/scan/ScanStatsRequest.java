@@ -29,6 +29,12 @@ import java.util.Map;
 /**
  * What the statistics of one external table scan are asked for: the table version read, the columns, and the scan
  * predicate and limit. Built once per scan and handed to the policy and the sources unchanged.
+ *
+ * @param predicateColumnBounds whether a file-level source that counts the rows of the partitions the predicate keeps
+ *                              should also aggregate, over the counted files, the bounds of the columns its other
+ *                              conjuncts use: a policy that pairs that row count with a whole-table distribution asks
+ *                              for them, since the whole table's range of such a column (a time column of a table
+ *                              partitioned by tenant) describes rows other than those counted
  */
 public record ScanStatsRequest(OptimizerContext session,
                                String catalogName,
@@ -37,7 +43,22 @@ public record ScanStatsRequest(OptimizerContext session,
                                List<PartitionKey> partitionKeys,
                                ScalarOperator predicate,
                                long limit,
-                               TvrVersionRange versionRange) {
+                               TvrVersionRange versionRange,
+                               boolean predicateColumnBounds) {
+
+    public ScanStatsRequest(OptimizerContext session, String catalogName, Table table,
+                            Map<ColumnRefOperator, Column> columns, List<PartitionKey> partitionKeys,
+                            ScalarOperator predicate, long limit, TvrVersionRange versionRange) {
+        this(session, catalogName, table, columns, partitionKeys, predicate, limit, versionRange, false);
+    }
+
+    /**
+     * This request, asking a file-level source for the bounds of the columns of the conjuncts it does not apply.
+     */
+    public ScanStatsRequest withPredicateColumnBounds() {
+        return predicateColumnBounds ? this : new ScanStatsRequest(session, catalogName, table, columns,
+                partitionKeys, predicate, limit, versionRange, true);
+    }
 
     /**
      * An incremental read of the rows added between two snapshots: whole-table statistics do not describe it.
