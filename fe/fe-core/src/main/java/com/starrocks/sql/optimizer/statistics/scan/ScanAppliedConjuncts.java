@@ -53,7 +53,8 @@ import java.util.function.Predicate;
  *   <li>an OLAP list-partitioned table: the row count is the sum of the selected partitions, so every prunable
  *       partition conjunct;</li>
  *   <li>statistics that report their applied conjuncts ({@link Statistics#getAppliedConjuncts()}): the prunable
- *       partition conjuncts among them;</li>
+ *       partition conjuncts among them, including those the row count includes as an estimate
+ *       ({@link Statistics#getEstimatedConjuncts()}), whose selectivity is in the row count all the same;</li>
  *   <li>statistics from table metadata ({@link Statistics.StatsSource#TABLE_METADATA}) of an external table: the
  *       prunable partition conjuncts that the table format's {@link AppliedConjunctResolver} accepts;</li>
  *   <li>anything else (ANALYZE whole-table or default statistics): none.</li>
