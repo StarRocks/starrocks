@@ -23,6 +23,7 @@ import com.starrocks.common.Pair;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.sql.ast.HintNode;
 import com.starrocks.sql.ast.JoinOperator;
+import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.common.TypeManager;
 import com.starrocks.sql.optimizer.JoinHelper;
@@ -183,10 +184,19 @@ public class SkewJoinOptimizeRule extends TransformationRule {
             if (!skewInfoOpt.get().isSkewed()) {
                 return false;
             }
+<<<<<<< HEAD
             final var leftCol = (ColumnRefOperator) equalConj.getChild(0);
             final var rightCol = (ColumnRefOperator) equalConj.getChild(1);
             final var otherColumn = columnOpt.get().equals(leftCol) ? rightCol : leftCol;
             skewedPredicates.add(new PredicateSkewInfo(columnOpt.get(), otherColumn, skewInfoOpt.get()));
+=======
+            if (isNullSafeEqual(equalConj)) {
+                // A NULL key must match NULL on the other side of a null-safe join, but the salting gives NULL a
+                // random salt on the skew side and 0 on the other side, so salting this key would lose NULL rows.
+                continue;
+            }
+            skewedPredicates.add(new PredicateSkewInfo(columnOpt.get(), skewInfoOpt.get()));
+>>>>>>> 6fff2e0 ([BugFix] Do not salt a null-safe join key in the skew join rewrite (backport #86402) (#86425))
         }
 
         for (final var skewPredicate : skewedPredicates) {
@@ -247,6 +257,7 @@ public class SkewJoinOptimizeRule extends TransformationRule {
 
         ScalarOperator skewColumn = oldJoinOperator.getSkewColumn();
         ScalarOperator otherSideSkewColumn = null;
+        BinaryPredicateOperator skewConj = null;
 
         List<BinaryPredicateOperator> equalConjs = JoinHelper.
                 getEqualsPredicate(leftOutputColumns, rightOutputColumns,
@@ -257,9 +268,11 @@ public class SkewJoinOptimizeRule extends TransformationRule {
             // skew column may be left or right column of the equal predicate
             if (skewColumn.equals(child0)) {
                 otherSideSkewColumn = child1;
+                skewConj = equalConj;
                 break;
             } else if (skewColumn.equals(child1)) {
                 otherSideSkewColumn = child0;
+                skewConj = equalConj;
                 break;
             } else {
                 // find the skew column in the left/right child project map
@@ -285,9 +298,14 @@ public class SkewJoinOptimizeRule extends TransformationRule {
                 }
 
                 if (otherSideSkewColumn != null) {
+                    skewConj = equalConj;
                     break;
                 }
             }
+        }
+        if (skewConj != null && isNullSafeEqual(skewConj)) {
+            // see check(): salting a null-safe key loses the rows whose key is NULL, so keep the join as it is
+            return Lists.newArrayList();
         }
         // when use hint, we should check the skew column, and throw exception if not found
         if (otherSideSkewColumn == null && oldJoinOperator.getJoinHint().equals(HintNode.HINT_JOIN_SKEW)) {
@@ -355,6 +373,10 @@ public class SkewJoinOptimizeRule extends TransformationRule {
 
         OptExpression joinExpression = OptExpression.create(newJoinOperator, newLeftChild, newRightChild);
         return Lists.newArrayList(joinExpression);
+    }
+
+    private static boolean isNullSafeEqual(BinaryPredicateOperator predicate) {
+        return predicate.getBinaryType() == BinaryType.EQ_FOR_NULL;
     }
 
     private OptExpression addSaltForSkewChild(OptExpression input, ScalarOperator skewColumn,
