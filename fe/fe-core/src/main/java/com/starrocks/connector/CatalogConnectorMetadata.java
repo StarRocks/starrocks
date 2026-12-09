@@ -289,6 +289,12 @@ public class CatalogConnectorMetadata implements ConnectorMetadata, DelegatingCo
     }
 
     @Override
+    public TableChangesSince getChangesSinceAnalyze(Table table, TvrVersionRange version, long analyzedAtMillis,
+                                                    long[] analyzedPartitionNameHashes) {
+        return normal.getChangesSinceAnalyze(table, version, analyzedAtMillis, analyzedPartitionNameHashes);
+    }
+
+    @Override
     public Set<DeleteFile> getDeleteFiles(IcebergTable table, Long snapshotId, ScalarOperator predicate, FileContent content) {
         return normal.getDeleteFiles(table, snapshotId, predicate, content);
     }

@@ -922,8 +922,11 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
                     PartitionUtil.getPartitionKeys(table);
 
             String catalogName = (table).getCatalogName();
+            // The predicate is applied by visitOperator below. The metadata statistics count the selected partitions
+            // and ignore it; ANALYZE statistics apply its partition conjuncts from the per-partition rows when they
+            // can, and leave them out of that selectivity (ScanAppliedConjuncts).
             Statistics statistics = GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
-                    optimizerContext, catalogName, table, colRefToColumnMetaMap, partitionKeys, null);
+                    optimizerContext, catalogName, table, colRefToColumnMetaMap, partitionKeys, node.getPredicate());
             context.setStatistics(statistics);
 
             if (node.isLogical()) {

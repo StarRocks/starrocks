@@ -18,7 +18,9 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.Pair;
+import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.util.TimeUtils;
+import com.starrocks.connector.statistics.ConnectorPartitionSummary;
 import com.starrocks.connector.statistics.ConnectorTableColumnStats;
 import com.starrocks.connector.statistics.PartitionAnalyzedRows;
 import com.starrocks.connector.statistics.TableChangesSince;
@@ -95,6 +97,11 @@ class MetadataScanStatsSources implements ScanStatsSources {
     public double analyzedPartitionRows(ScanStatsRequest request, Statistics analyzed,
                                         Supplier<Map<String, Pair<Double, Double>>> partitionSourceColumnRanges) {
         Table table = request.table();
+        // ANALYZE statistics are those of the main branch's latest data: a Paimon read of another snapshot or branch
+        // (any range other than the latest snapshot) may hold other rows in the same partitions
+        if (table.isPaimonTable() && !(request.versionRange() instanceof TvrTableSnapshot)) {
+            return Double.NaN;
+        }
         try {
             Map<String, Double> granules = table.getPartitionColumnGranules();
             Set<String> partitionColumns = granules.keySet();
@@ -151,9 +158,28 @@ class MetadataScanStatsSources implements ScanStatsSources {
             return TableChangesSince.UNKNOWN;
         }
         long at = analyzedAtMillis;
+        long[] nameHashes = analyzedPartitionNameHashes(columnNames, statsByColumn);
         return metadataMgr.getOptionalMetadata(request.catalogName())
-                .map(metadata -> metadata.getChangesSinceAnalyze(request.table(), request.versionRange(), at))
+                .map(metadata -> metadata.getChangesSinceAnalyze(request.table(), request.versionRange(), at,
+                        nameHashes))
                 .orElse(TableChangesSince.UNKNOWN);
+    }
+
+    // The partitions ANALYZE wrote statistics for, when every scanned partition column's summary covers the same ones
+    private static long[] analyzedPartitionNameHashes(List<String> columnNames,
+                                                      Map<String, ConnectorTableColumnStats> statsByColumn) {
+        long[] hashes = null;
+        Long fingerprint = null;
+        for (String column : columnNames) {
+            ConnectorPartitionSummary summary = statsByColumn.get(column.toLowerCase(Locale.ROOT)).getPartitionSummary();
+            if (summary.getPartitionNameHashes() == null
+                    || (fingerprint != null && fingerprint != summary.getFingerprint())) {
+                return null;
+            }
+            fingerprint = summary.getFingerprint();
+            hashes = summary.getPartitionNameHashes();
+        }
+        return hashes;
     }
 
     // update_time is written by now() in the statistics session, which takes the global time_zone

@@ -323,6 +323,13 @@ public class UnifiedMetadata implements ConnectorMetadata, DelegatingConnectorMe
     }
 
     @Override
+    public TableChangesSince getChangesSinceAnalyze(Table table, TvrVersionRange version, long analyzedAtMillis,
+                                                    long[] analyzedPartitionNameHashes) {
+        return metadataOfTable(table).getChangesSinceAnalyze(table, version, analyzedAtMillis,
+                analyzedPartitionNameHashes);
+    }
+
+    @Override
     public void clear() {
         metadataMap.forEach((k, v) -> v.clear());
     }
