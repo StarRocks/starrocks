@@ -1802,13 +1802,12 @@ public class IcebergMetadata implements ConnectorMetadata {
                 maybeApplyScanBudget(
                         buildFileScanTaskIterator(table, icebergPredicate, key, ConnectContext.get()),
                         params);
+        // The file format a DELETE needs is checked by the scan range source on the files left after the partition
+        // residual (filterByPartitionResidual), not here: a file the residual drops is never read.
         return new RemoteFileInfoSource() {
             @Override
             public RemoteFileInfo getOutput() {
-                FileScanTask fileScanTask = iterator.next();
-                // the scan range source repeats the check knowing whether the scan reads row lineage
-                checkFileFormatSupportedDelete(fileScanTask, params.usedForDelete(), false);
-                return new IcebergRemoteFileInfo(fileScanTask);
+                return new IcebergRemoteFileInfo(iterator.next());
             }
 
             @Override
@@ -2703,7 +2702,11 @@ public class IcebergMetadata implements ConnectorMetadata {
         try (IcebergPlanningIoStats.Scope ignored = enterTableIo(table)) {
             statistics = getTableStatisticsInternal(session, table, columns, partitionKeys, predicate, limit, version);
         }
-        return withAppliedConjuncts((IcebergTable) table, predicate, statistics);
+        // The manifest-list estimate reports its applied conjuncts itself (getStatisticsFromManifest).
+        if (statistics != null && statistics.getAppliedConjuncts() != null) {
+            return statistics;
+        }
+        return withAppliedConjuncts((IcebergTable) table, predicate, statistics, Set.of());
     }
 
     @Override
@@ -2751,12 +2754,13 @@ public class IcebergMetadata implements ConnectorMetadata {
     // statistics this connector computed, so a caller that merges in statistics from elsewhere (ANALYZE column
     // statistics) cannot change the answer.
     private static Statistics withAppliedConjuncts(IcebergTable table, ScalarOperator predicate,
-                                                   Statistics statistics) {
+                                                   Statistics statistics, Set<String> multiValuedIdentityColumns) {
         if (predicate == null || statistics == null
                 || statistics.getStatsSource() != Statistics.StatsSource.TABLE_METADATA) {
             return statistics;
         }
-        Predicate<ScalarOperator> applied = IcebergAppliedConjunctResolver.appliedBy(table, statistics);
+        Predicate<ScalarOperator> applied =
+                IcebergAppliedConjunctResolver.appliedBy(table, statistics, multiValuedIdentityColumns);
         List<ScalarOperator> conjuncts = applied == null ? List.of()
                 : Utils.extractConjuncts(predicate).stream()
                 .filter(conjunct -> ListPartitionPruner.canPruneWithConjunct(conjunct) && applied.test(conjunct))
@@ -2823,16 +2827,28 @@ public class IcebergMetadata implements ConnectorMetadata {
                                                   long limit,
                                                   TvrVersionRange version) {
         try (Timer ignored = Tracers.watchScope(EXTERNAL, "ICEBERG.calculateCardinality")) {
-            long rowCount = getManifestPrunedRowCount(icebergTable, predicate, version);
+            ManifestRowCount manifestRowCount = getManifestPrunedRowCount(icebergTable, predicate, version);
+            long rowCount = manifestRowCount.rows();
             if (rowCount < 0) {
                 // Manifest row-count metadata incomplete (v1 manifest lists): planning every file to count them would
                 // take planning time without bound, so leave the row count to ANALYZE or the defaults.
                 Tracers.record(EXTERNAL, "ICEBERG.manifestStats", "manifest row counts missing");
                 return StatisticsUtils.buildDefaultStatistics(columns.keySet());
             }
-            return Statistics.buildFrom(statisticProvider.buildRowCountStatistics(columns, rowCount))
+            Statistics statistics = Statistics.buildFrom(statisticProvider.buildRowCountStatistics(columns, rowCount))
                     .setRowCountGranularity(Statistics.RowCountGranularity.MANIFEST).build();
+            // A kept manifest is counted whole: an identity conjunct is in the count only when every counted manifest
+            // holds one value of its column, otherwise its selectivity is still to be applied.
+            Statistics withApplied = withAppliedConjuncts(icebergTable, predicate, statistics,
+                    manifestRowCount.multiValuedIdentityColumns());
+            return withApplied.getAppliedConjuncts() != null ? withApplied
+                    : Statistics.buildFrom(withApplied).setAppliedConjuncts(List.of()).build();
         }
+    }
+
+    // The manifest-pruned row count (negative when it cannot be counted), and the identity partition columns
+    // (lower-cased) of which some counted manifest holds more than one value.
+    private record ManifestRowCount(long rows, Set<String> multiValuedIdentityColumns) {
     }
 
     // -------------------------------------------------------------------------
@@ -2924,14 +2940,15 @@ public class IcebergMetadata implements ConnectorMetadata {
                 snapshot.dataManifests(nativeTable.io()));
     }
 
-    private long getManifestPrunedRowCount(IcebergTable icebergTable, ScalarOperator predicate, TvrVersionRange version) {
+    private ManifestRowCount getManifestPrunedRowCount(IcebergTable icebergTable, ScalarOperator predicate,
+                                                       TvrVersionRange version) {
         org.apache.iceberg.Table nativeTbl = icebergTable.getNativeTable();
         if (!version.end().isPresent()) {
-            return 1;
+            return new ManifestRowCount(1, Set.of());
         }
         Snapshot snapshot = nativeTbl.snapshot(version.end().get());
         if (snapshot == null) {
-            return 1;
+            return new ManifestRowCount(1, Set.of());
         }
 
         // Cast-on-string-partition conjuncts (e.g. CAST(c AS DATETIME) = <ts> against a 'yyyy-MM-dd' partition)
@@ -2950,18 +2967,55 @@ public class IcebergMetadata implements ConnectorMetadata {
         List<ManifestFile> matchingManifests = filterManifests(dataManifests, nativeTbl, icebergPredicate);
 
         long rowCount = 0;
+        Set<String> multiValuedIdentityColumns = new HashSet<>();
         for (ManifestFile manifest : matchingManifests) {
             if (residual.hasResidual() && !PartitionCastPredicatePruner.rangeMayMatch(
                     residual.residual, manifestPartitionDateRanges(manifest, icebergTable, stringPartitionColumns))) {
                 continue;
             }
             if (!canCountRowsFromManifest(manifest)) {
-                return -1;
+                return new ManifestRowCount(-1, Set.of());
             }
+            addMultiValuedIdentityColumns(manifest, icebergTable, multiValuedIdentityColumns);
             rowCount += orZeroRows(manifest.addedRowsCount()) + orZeroRows(manifest.existingRowsCount());
         }
         // Delete files are not read here (only the manifest list is): the count is an upper bound of the live rows.
-        return Math.max(rowCount, 1);
+        return new ManifestRowCount(Math.max(rowCount, 1), multiValuedIdentityColumns);
+    }
+
+    // Adds the identity partition columns (lower-cased) the manifest's partition summary does not prove to hold one
+    // value: a summary that is neither a single non-null, non-NaN value nor only NULL, or no summary at all.
+    @VisibleForTesting
+    static void addMultiValuedIdentityColumns(ManifestFile manifest, IcebergTable table, Set<String> result) {
+        org.apache.iceberg.Table nativeTable = table.getNativeTable();
+        PartitionSpec spec = nativeTable.specs().get(manifest.partitionSpecId());
+        if (spec == null) {
+            return;
+        }
+        List<ManifestFile.PartitionFieldSummary> summaries = manifest.partitions();
+        List<PartitionField> fields = spec.fields();
+        for (int i = 0; i < fields.size(); i++) {
+            PartitionField field = fields.get(i);
+            if (!field.transform().isIdentity()) {
+                continue;
+            }
+            String name = table.getPartitionSourceName(nativeTable.schema(), field);
+            if (name == null) {
+                continue;
+            }
+            ManifestFile.PartitionFieldSummary summary =
+                    summaries == null || i >= summaries.size() ? null : summaries.get(i);
+            // one non-null value, or only NULL (no bounds): p IS NULL keeps exactly those rows
+            boolean onlyNull = summary != null && summary.lowerBound() == null && summary.upperBound() == null
+                    && Boolean.TRUE.equals(summary.containsNull()) && !Boolean.TRUE.equals(summary.containsNaN());
+            boolean singleValue = onlyNull || (summary != null && summary.lowerBound() != null
+                    && summary.lowerBound().equals(summary.upperBound())
+                    && Boolean.FALSE.equals(summary.containsNull())
+                    && !Boolean.TRUE.equals(summary.containsNaN()));
+            if (!singleValue) {
+                result.add(name.toLowerCase(Locale.ROOT));
+            }
+        }
     }
 
     // Per identity string partition column, the manifest's [min, max] partition value parsed into the DATETIME
