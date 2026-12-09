@@ -2595,10 +2595,52 @@ TEST_P(LakePrimaryKeyCompactionTest, test_concurrent_compaction_and_publish) {
     EXPECT_EQ(100, task_context2->progress.value());
     // publish task-1
     ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id));
-    // task-2 publish should fail
-    ASSERT_ERROR(publish_single_version(tablet_id, version + 2, txn_id2));
     version++;
+    ASSIGN_OR_ABORT(auto task1_metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+    // Task-1 replaced every input rowset of task-2, so task-2 publishes as a no-op and its output files are deleted.
+    // Unload the index first, as a full replication does: the no-op publish still loads it at the new version.
+    ASSERT_TRUE(_primary_key_mgr->try_remove_primary_index_cache(tablet_id));
+    ASSIGN_OR_ABORT(auto task2_log, _tablet_mgr->get_txn_log(tablet_id, txn_id2));
+    ASSIGN_OR_ABORT(auto task2_metadata, publish_single_version(tablet_id, version + 1, txn_id2));
+    version++;
+    ASSERT_EQ(version, _primary_key_mgr->get_primary_index_data_version(tablet_id));
+    ASSERT_EQ(task1_metadata->rowsets_size(), task2_metadata->rowsets_size());
+    ASSERT_EQ(task1_metadata->rowsets(0).id(), task2_metadata->rowsets(0).id());
     ASSERT_EQ(kChunkSize, read(version));
+
+    // So does a parallel compaction over the same inputs.
+    auto txn_id3 = next_id();
+    auto task3_log = std::make_shared<TxnLog>();
+    task3_log->set_tablet_id(tablet_id);
+    task3_log->set_txn_id(txn_id3);
+    auto* subtask = task3_log->mutable_op_parallel_compaction()->add_subtask_compactions();
+    for (const auto& rowset : new_tablet_metadata1->rowsets()) {
+        subtask->add_input_rowsets(rowset.id());
+    }
+    subtask->mutable_output_rowset()->add_segment_metas()->set_filename(gen_segment_filename(txn_id3));
+    subtask->mutable_lcrm_file()->set_name(gen_lcrm_filename(txn_id3));
+    const std::vector<std::string> task3_outputs = {
+            _tablet_mgr->segment_location(tablet_id, subtask->output_rowset().segment_metas(0).filename()),
+            _tablet_mgr->lcrm_location(tablet_id, subtask->lcrm_file().name())};
+    for (const auto& path : task3_outputs) {
+        ASSIGN_OR_ABORT(auto file, fs::new_writable_file(path));
+        ASSERT_OK(file->append("x"));
+        ASSERT_OK(file->close());
+    }
+    ASSERT_OK(_tablet_mgr->put_txn_log(task3_log));
+    ASSIGN_OR_ABORT(auto task3_metadata, publish_single_version(tablet_id, version + 1, txn_id3));
+    version++;
+    ASSERT_EQ(task1_metadata->rowsets_size(), task3_metadata->rowsets_size());
+    ASSERT_EQ(task1_metadata->rowsets(0).id(), task3_metadata->rowsets(0).id());
+    ASSERT_EQ(kChunkSize, read(version));
+
+    StorageEngine::instance()->wait_storage_cleanup_tasks();
+    for (const auto& segment : task2_log->op_compaction().output_rowset().segment_metas()) {
+        EXPECT_FALSE(fs::path_exist(_tablet_mgr->segment_location(tablet_id, segment.filename())));
+    }
+    for (const auto& path : task3_outputs) {
+        EXPECT_FALSE(fs::path_exist(path)) << path;
+    }
 }
 
 TEST_P(LakePrimaryKeyCompactionTest, test_publish_compaction_with_invalid_rowset_id) {
