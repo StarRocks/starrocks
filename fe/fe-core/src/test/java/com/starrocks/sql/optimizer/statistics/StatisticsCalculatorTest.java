@@ -1287,12 +1287,7 @@ public class StatisticsCalculatorTest {
             connectContext.getSessionVariable().setCboDeriveRangeJoinPredicate(true);
             Statistics joined = estimateJoin(joinType, equality, left, right);
             // Repeated matches avoid input-statistic restoration by the nullable-side padding loop.
-            // On this branch a FULL OUTER JOIN's output is max(1, L + R - inner), and both of its padding passes
-            // scale the preserved null fraction by (L + R) / inner, so do not check its output row count.
-            double outerRows = joinType.isFullOuterJoin() ? 20_000 : 10_000;
-            if (!joinType.isFullOuterJoin()) {
-                Assertions.assertEquals(72_000, joined.getOutputRowCount(), 0.001);
-            }
+            Assertions.assertEquals(72_000, joined.getOutputRowCount(), 0.001);
             for (ColumnRefOperator key : List.of(leftKey, rightKey)) {
                 ColumnStatistic original = key == leftKey ? leftStatistic : rightStatistic;
                 ColumnStatistic actual = joined.getColumnStatistic(key);
@@ -1300,7 +1295,7 @@ public class StatisticsCalculatorTest {
                         (joinType.isLeftOuterJoin() ? key == leftKey : key == rightKey);
                 Assertions.assertEquals(preserved ? original.getMinString() : null, actual.getMinString());
                 Assertions.assertEquals(preserved ? original.getMaxString() : null, actual.getMaxString());
-                Assertions.assertEquals(preserved ? original.getNullsFraction() * outerRows / 72_000 : 0,
+                Assertions.assertEquals(preserved ? original.getNullsFraction() * 10_000 / 72_000 : 0,
                         actual.getNullsFraction(), 0.000001);
             }
             Statistics innerJoined = estimateJoin(JoinOperator.INNER_JOIN, equality, left, right);
@@ -1354,12 +1349,8 @@ public class StatisticsCalculatorTest {
                 new ColumnStatistic(500, 1500, 0.2, 8, 1000)));
         Statistics joined = estimateJoin(JoinOperator.FULL_OUTER_JOIN,
                 new BinaryPredicateOperator(BinaryType.EQ, leftKey, rightKey), left, right);
-        // On this branch a FULL OUTER JOIN's output is max(1, L + R - inner), and both of its padding passes
-        // scale the preserved null fraction by (L + R) / inner, so check the matches on the inner join instead.
-        double innerRows = estimateJoin(JoinOperator.INNER_JOIN,
-                new BinaryPredicateOperator(BinaryType.EQ, leftKey, rightKey), left, right).getOutputRowCount();
 
-        Assertions.assertTrue(innerRows > 20_000);
+        Assertions.assertTrue(joined.getOutputRowCount() > 10_000);
         ColumnStatistic leftStat = joined.getColumnStatistic(leftKey);
         ColumnStatistic rightStat = joined.getColumnStatistic(rightKey);
         Assertions.assertEquals(1000, leftStat.getDistinctValuesCount(), 0.001);
@@ -1368,8 +1359,8 @@ public class StatisticsCalculatorTest {
         Assertions.assertEquals(1000, rightStat.getDistinctValuesCount(), 0.001);
         Assertions.assertEquals(500, rightStat.getMinValue(), 0.001);
         Assertions.assertEquals(1500, rightStat.getMaxValue(), 0.001);
-        Assertions.assertEquals(0.1 * 20_000 / innerRows, leftStat.getNullsFraction(), 0.000001);
-        Assertions.assertEquals(0.2 * 20_000 / innerRows, rightStat.getNullsFraction(), 0.000001);
+        Assertions.assertEquals(1000.0 / joined.getOutputRowCount(), leftStat.getNullsFraction(), 0.000001);
+        Assertions.assertEquals(2000.0 / joined.getOutputRowCount(), rightStat.getNullsFraction(), 0.000001);
     }
 
     @ParameterizedTest
