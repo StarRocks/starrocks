@@ -1062,4 +1062,59 @@ public class GroupingSetsTest extends PlanTestBase {
             connectContext.getSessionVariable().setCboPushDownGroupingSet(false);
         }
     }
+
+    @Test
+    public void testVarBinaryLiteralGroupingSets() throws Exception {
+        // Regression test for issue 84424: VarBinaryLiteral.hashCode() previously hashed the byte[]
+        // by identity while equalsWithoutChild() compared by content, causing ExpressionMapping lookups
+        // for repeated x'..' literals to miss.
+        // Expected plan matches the equivalent VARCHAR literal grouping-sets query: the top projection
+        // must output the repeat/aggregate grouping column (4: expr) so the () set nulls it out,
+        // rather than re-translating the select-list x'41' as a standalone constant ('41').
+        String sql1 = "SELECT x'41', SUM(2) FROM t0 GROUP BY GROUPING SETS ((x'41'), ())";
+        String plan1 = getVerboseExplain(sql1);
+        assertContains(plan1, "Output Exprs:4: expr | 5: sum");
+        assertContains(plan1, "  6:Project\n" +
+                "  |  output columns:\n" +
+                "  |  4 <-> [4: expr, VARBINARY, false]\n" +
+                "  |  5 <-> [5: sum, BIGINT, true]");
+        assertContains(plan1, "  2:REPEAT_NODE\n" +
+                "  |  repeat: repeat 1 lines [[4], []]");
+
+        // When x'41' appears in multiple grouping sets, QueryTransformer.aggregate() must resolve
+        // every occurrence to the same grouping ColumnRefOperator instead of falling back to a
+        // ConstantOperator and throwing ClassCastException.
+        String sql2 = "SELECT x'41', v1, SUM(2) FROM t0 GROUP BY GROUPING SETS ((x'41', v1), (x'41'), ())";
+        String plan2 = getVerboseExplain(sql2);
+        assertContains(plan2, "Output Exprs:4: expr | 1: v1 | 5: sum");
+        assertContains(plan2, "  6:Project\n" +
+                "  |  output columns:\n" +
+                "  |  1 <-> [1: v1, BIGINT, true]\n" +
+                "  |  4 <-> [4: expr, VARBINARY, false]\n" +
+                "  |  5 <-> [5: sum, BIGINT, true]");
+        assertContains(plan2, "  2:REPEAT_NODE\n" +
+                "  |  repeat: repeat 2 lines [[1, 4], [4], []]");
+
+        // Same repeated x'41' grouping-set key with an always-false EXISTS predicate in WHERE
+        // (third reproducer from issue 84424): relation transformation must succeed before
+        // optimizer pruning turns the plan into EMPTYSET.
+        String sql3 = "SELECT x'41', v1, SUM(2) FROM t0 "
+                + "WHERE EXISTS (SELECT 1 FROM t0 t2 WHERE t2.v1 IN (NULL)) "
+                + "GROUP BY GROUPING SETS ((x'41', v1), (x'41'), ())";
+        String plan3 = getVerboseExplain(sql3);
+        assertContains(plan3, "0:EMPTYSET");
+
+        // GROUPING(x'41') also resolves its argument through ExpressionMapping and casts to
+        // ColumnRefOperator in QueryTransformer.aggregate().
+        String sql4 = "SELECT x'41', GROUPING(x'41'), SUM(2) FROM t0 GROUP BY GROUPING SETS ((x'41'), ())";
+        String plan4 = getVerboseExplain(sql4);
+        assertContains(plan4, "Output Exprs:4: expr | 7: GROUPING | 5: sum");
+        assertContains(plan4, "  6:Project\n" +
+                "  |  output columns:\n" +
+                "  |  4 <-> [4: expr, VARBINARY, false]\n" +
+                "  |  5 <-> [5: sum, BIGINT, true]\n" +
+                "  |  7 <-> [7: GROUPING, BIGINT, false]");
+        assertContains(plan4, "  2:REPEAT_NODE\n" +
+                "  |  repeat: repeat 1 lines [[4], []]");
+    }
 }
