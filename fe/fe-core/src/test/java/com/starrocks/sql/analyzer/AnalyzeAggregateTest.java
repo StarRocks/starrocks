@@ -451,4 +451,15 @@ public class AnalyzeAggregateTest {
         analyzeSuccess("select count(distinct b1) from test_object");
         analyzeSuccess("select count(distinct h1) from test_object");
     }
+
+    @Test
+    public void testMultiColumnInSubqueryInAggregateQuery() {
+        // (a, b) IN (subquery) follows the same grouping rules as a single-column IN.
+        analyzeSuccess("select v1 from t0 group by v1 having (v1, v1) in (select v4, v5 from t1)");
+        analyzeSuccess("select v1 from t0 group by v1 having (v1, sum(v2)) in (select v4, v5 from t1)");
+        analyzeSuccess("select v1 from t0 group by v1 having (v1, v1) not in (select v4, v5 from t1)");
+        analyzeSuccess("select v1, v2 from t0 group by v1, v2 having (v1, v2) in (select v4, v5 from t1)");
+        analyzeFail("select v1 from t0 group by v1 having (v1, v2) in (select v4, v5 from t1)",
+                "GROUP BY clause");
+    }
 }

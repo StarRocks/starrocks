@@ -37,6 +37,7 @@ import com.starrocks.analysis.IsNullPredicate;
 import com.starrocks.analysis.LikePredicate;
 import com.starrocks.analysis.LiteralExpr;
 import com.starrocks.analysis.MatchExpr;
+import com.starrocks.analysis.MultiInPredicate;
 import com.starrocks.analysis.OrderByElement;
 import com.starrocks.analysis.Parameter;
 import com.starrocks.analysis.ParseNode;
@@ -304,6 +305,13 @@ public class AggregationAnalyzer {
 
         @Override
         public Boolean visitInPredicate(InPredicate node, Void context) {
+            return node.getChildren().stream().allMatch(this::visit);
+        }
+
+        // (a, b) IN (subquery): the compared expressions are checked like the operand of a single-column IN, and
+        // the subquery like any other subquery.
+        @Override
+        public Boolean visitMultiInPredicate(MultiInPredicate node, Void context) {
             return node.getChildren().stream().allMatch(this::visit);
         }
 
