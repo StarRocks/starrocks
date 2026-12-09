@@ -277,14 +277,19 @@ StatusOr<bool> AsyncCompactCB::wait_for(int timeout_ms) {
         return true;
     }
     bool succ = true;
+    // Aborted when a shutdown dropped tasks: their output is missing, so the result must not be applied.
+    Status dropped;
     if (timeout_ms < 0) {
-        _thread_pool_token->wait();
+        dropped = _thread_pool_token->wait();
     } else {
-        succ = _thread_pool_token->wait_for(MonoDelta::FromMilliseconds(timeout_ms));
+        auto waited = _thread_pool_token->wait_for(MonoDelta::FromMilliseconds(timeout_ms));
+        succ = waited.idle;
+        dropped = std::move(waited.status);
     }
     if (succ) {
         ADOPT_TRACE(_trace_guard.get());
         RETURN_IF_ERROR(_status);
+        RETURN_IF_ERROR(dropped);
         std::sort(_output_sstables.begin(), _output_sstables.end(),
                   [&](const PersistentIndexSstablePB& a, const PersistentIndexSstablePB& b) {
                       return comparator->Compare(Slice(a.range().start_key()), Slice(b.range().start_key())) < 0;

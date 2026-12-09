@@ -255,9 +255,12 @@ void ReplicateToken::shutdown() {
 }
 
 Status ReplicateToken::wait() {
-    _replicate_token->wait();
+    // A replicate task that a shutdown dropped never ran and set no status, so the error has to come from the
+    // token.
+    Status dropped = _replicate_token->wait();
     std::lock_guard l(_status_lock);
-    return _status;
+    RETURN_IF_ERROR(_status);
+    return dropped;
 }
 
 Status ReplicateToken::get_replica_status(int64_t node_id) const {
