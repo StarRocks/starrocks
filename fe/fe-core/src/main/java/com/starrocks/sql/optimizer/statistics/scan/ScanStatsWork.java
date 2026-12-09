@@ -24,12 +24,14 @@ package com.starrocks.sql.optimizer.statistics.scan;
  * @param decodesBounds whether each entry's column statistics are aggregated too, not only its partition and rows
  */
 public record ScanStatsWork(long coldManifests, long coldEntries, long cachedEntries, boolean decodesBounds) {
-    // Measured: an entry read from storage for its partition and row count, and about twice that with its column
-    // statistics; an entry in memory is visited many times faster; opening a manifest waits on the object store.
+    // Measured: an entry read from storage for its partition and row count; an entry in memory is visited many times
+    // faster (122,883 cached entries took 241-274 ms); opening a manifest waits on the object store. Aggregating the
+    // column statistics too adds about 10% whatever the number of columns (1 column 245-291 ms, 29 columns 263-284
+    // ms over the same entries): the cost is in visiting the entry, not in its bounds.
     static final double ENTRY_MICROS = 20.0;
     static final double CACHED_ENTRY_MICROS = 2.0;
     static final double MANIFEST_OPEN_MILLIS = 20.0;
-    static final double BOUNDS_FACTOR = 2.0;
+    static final double BOUNDS_FACTOR = 1.25;
 
     /** Work on manifests none of which is in memory. */
     public ScanStatsWork(long coldManifests, long coldEntries, boolean decodesBounds) {
