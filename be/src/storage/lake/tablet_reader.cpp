@@ -1497,14 +1497,6 @@ void TabletReader::warm_index_pages(PreparedTabletReadState* state, const Tablet
             read_cids.push_back(field->id());
         }
     }
-    // Most tables have no builtin inverted index: one pass over the schema's indexes spares them the lookup of the
-    // index of each predicate column below.
-    const auto* schema_indexes = options.tablet_schema->indexes();
-    const bool has_builtin_gin =
-            options.enable_gin_filter &&
-            std::any_of(schema_indexes->begin(), schema_indexes->end(), [](const TabletIndex& index) {
-                return index.index_type() == GIN && is_builtin_inverted_index(index);
-            });
     // The indexes a predicate can use, for those of them ADD INDEX added as IDG .idx files: the scan does not open
     // a .idx file for any other.
     std::vector<std::pair<ColumnId, IndexType>> idg_indexes;
@@ -1524,7 +1516,9 @@ void TabletReader::warm_index_pages(PreparedTabletReadState* state, const Tablet
                 idg_indexes.emplace_back(cid, IndexType::NGRAMBF);
             }
         }
-        if (has_builtin_gin && cid < options.tablet_schema->num_columns()) {
+        // has_index() is a hash lookup: the index definition is fetched only for a column that has a GIN.
+        if (options.enable_gin_filter && cid < options.tablet_schema->num_columns() &&
+            options.tablet_schema->has_index(options.tablet_schema->column(cid).unique_id(), GIN)) {
             std::shared_ptr<TabletIndex> index_meta;
             const auto uid = options.tablet_schema->column(cid).unique_id();
             if (options.tablet_schema->get_indexes_for_column(uid, GIN, index_meta).ok() && index_meta != nullptr &&
