@@ -258,7 +258,8 @@ public final class BrokerLoadPreSplitHook {
                     sumFileBytes(fileStatuses),
                     computeResource,
                     secondaryIndexSpecs,
-                    preSplitEnabled);
+                    preSplitEnabled,
+                    /*estimateMayBeStale*/ false);
             PreSplitFlow.dispatch(database, targetTable, prepared, LoadKind.BROKER_LOAD, shouldAbort, context,
                     partitionScope);
         }
