@@ -270,8 +270,8 @@ int CpuInfo::get_current_core() {
 
 void CpuInfo::_get_cache_info(long cache_sizes[NUM_CACHE_LEVELS], long cache_line_sizes[NUM_CACHE_LEVELS]) {
     // Call sysconf to query for the cache sizes
-    // Note: on some systems (e.g. RHEL 5 on AWS EC2), this returns 0 instead of the
-    // actual cache line size.
+    // Note: on some systems (e.g. RHEL 5 on AWS EC2, or glibc on ARM64 Linux where
+    // sysconf(_SC_LEVEL*_CACHE_SIZE) is unimplemented), this returns 0 or -1.
     cache_sizes[L1_CACHE] = sysconf(_SC_LEVEL1_DCACHE_SIZE);
     cache_sizes[L2_CACHE] = sysconf(_SC_LEVEL2_CACHE_SIZE);
     cache_sizes[L3_CACHE] = sysconf(_SC_LEVEL3_CACHE_SIZE);
@@ -279,6 +279,17 @@ void CpuInfo::_get_cache_info(long cache_sizes[NUM_CACHE_LEVELS], long cache_lin
     cache_line_sizes[L1_CACHE] = sysconf(_SC_LEVEL1_DCACHE_LINESIZE);
     cache_line_sizes[L2_CACHE] = sysconf(_SC_LEVEL2_CACHE_LINESIZE);
     cache_line_sizes[L3_CACHE] = sysconf(_SC_LEVEL3_CACHE_LINESIZE);
+
+    bool missing_cache_info = false;
+    for (int i = 0; i < NUM_CACHE_LEVELS; ++i) {
+        if (cache_sizes[i] <= 0 || cache_line_sizes[i] <= 0) {
+            missing_cache_info = true;
+            break;
+        }
+    }
+    if (missing_cache_info) {
+        _parse_sysfs_cache_info("/sys/devices/system/cpu/cpu0/cache", cache_sizes, cache_line_sizes);
+    }
 }
 
 } // namespace starrocks

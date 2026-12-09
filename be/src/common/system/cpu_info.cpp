@@ -19,6 +19,11 @@
 
 #include <algorithm>
 #include <boost/algorithm/string.hpp>
+#include <charconv>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <optional>
 #include <sstream>
 #include <string_view>
 
@@ -192,6 +197,113 @@ void CpuInfo::_init_numa_node_to_cores() {
         std::vector<int>* cores_of_node = &numa_node_to_cores_[core_to_numa_node_[core]];
         numa_node_core_idx_[core] = cores_of_node->size();
         cores_of_node->push_back(core);
+    }
+}
+
+namespace {
+
+std::optional<std::string> read_trimmed_sysfs_file(const std::filesystem::path& path) {
+    std::ifstream ifs(path);
+    if (!ifs.is_open()) {
+        return std::nullopt;
+    }
+    std::string line;
+    if (!std::getline(ifs, line)) {
+        return std::nullopt;
+    }
+    trim(line);
+    if (line.empty()) {
+        return std::nullopt;
+    }
+    return line;
+}
+
+std::optional<long> parse_positive_long(std::string_view sv) {
+    if (sv.empty()) {
+        return std::nullopt;
+    }
+    long value = 0;
+    const char* end = sv.data() + sv.size();
+    auto res = std::from_chars(sv.data(), end, value);
+    if (res.ec != std::errc() || res.ptr != end || value <= 0) {
+        return std::nullopt;
+    }
+    return value;
+}
+
+std::optional<long> parse_sysfs_size_bytes(std::string_view sv) {
+    if (sv.empty()) {
+        return std::nullopt;
+    }
+    long multiplier = 1;
+    const char last = sv.back();
+    if (last == 'K' || last == 'k') {
+        multiplier = 1024L;
+        sv.remove_suffix(1);
+    } else if (last == 'M' || last == 'm') {
+        multiplier = 1024L * 1024L;
+        sv.remove_suffix(1);
+    } else if (last == 'G' || last == 'g') {
+        multiplier = 1024L * 1024L * 1024L;
+        sv.remove_suffix(1);
+    }
+    auto num = parse_positive_long(sv);
+    if (!num.has_value() || *num > std::numeric_limits<long>::max() / multiplier) {
+        return std::nullopt;
+    }
+    return *num * multiplier;
+}
+
+} // namespace
+
+void CpuInfo::_parse_sysfs_cache_info(const std::string& sysfs_cache_root, long cache_sizes[NUM_CACHE_LEVELS],
+                                      long cache_line_sizes[NUM_CACHE_LEVELS]) {
+    std::error_code ec;
+    std::filesystem::directory_iterator it(sysfs_cache_root, ec);
+    if (ec) {
+        return;
+    }
+
+    for (const auto& entry : it) {
+        std::error_code entry_ec;
+        if (!entry.is_directory(entry_ec) || entry_ec) {
+            continue;
+        }
+        const std::string name = entry.path().filename().string();
+        if (name.rfind("index", 0) != 0) {
+            continue;
+        }
+
+        const auto level_str = read_trimmed_sysfs_file(entry.path() / "level");
+        const auto type_str = read_trimmed_sysfs_file(entry.path() / "type");
+        if (!level_str.has_value() || !type_str.has_value()) {
+            continue;
+        }
+
+        const auto level = parse_positive_long(*level_str);
+        if (!level.has_value() || *level < 1 || *level > NUM_CACHE_LEVELS) {
+            continue;
+        }
+        if (*type_str != "Data" && *type_str != "Unified") {
+            continue;
+        }
+
+        const int idx = static_cast<int>(*level - 1);
+        if (cache_sizes[idx] <= 0) {
+            if (const auto size_str = read_trimmed_sysfs_file(entry.path() / "size"); size_str.has_value()) {
+                if (const auto bytes = parse_sysfs_size_bytes(*size_str); bytes.has_value()) {
+                    cache_sizes[idx] = *bytes;
+                }
+            }
+        }
+        if (cache_line_sizes[idx] <= 0) {
+            if (const auto line_str = read_trimmed_sysfs_file(entry.path() / "coherency_line_size");
+                line_str.has_value()) {
+                if (const auto line_bytes = parse_positive_long(*line_str); line_bytes.has_value()) {
+                    cache_line_sizes[idx] = *line_bytes;
+                }
+            }
+        }
     }
 }
 

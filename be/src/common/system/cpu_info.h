@@ -104,6 +104,7 @@ public:
     static std::string debug_string();
 
     static const std::vector<long>& get_cache_sizes() { return cache_sizes; }
+    static const std::vector<long>& get_cache_line_sizes() { return cache_line_sizes; }
 
     static long get_l2_cache_size() {
         const auto& cache_sizes = CpuInfo::get_cache_sizes();
@@ -162,6 +163,10 @@ public:
         return _resolve_arm_flags(aux_available, aux_flags, procfs_flags);
     }
     static bool TEST_hwcap_available(unsigned long hwcap) { return _hwcap_available(hwcap); }
+    static void TEST_parse_sysfs_cache_info(const std::string& sysfs_cache_root, long cache_sizes[NUM_CACHE_LEVELS],
+                                            long cache_line_sizes[NUM_CACHE_LEVELS]) {
+        _parse_sysfs_cache_info(sysfs_cache_root, cache_sizes, cache_line_sizes);
+    }
 
 private:
     // OS probes and architecture decoding are supplied by the selected source files.
@@ -212,6 +217,8 @@ private:
     /// The values returned are not reliable in some environments, e.g. RHEL5 on EC2, so
     /// so we will keep this as a private method.
     static void _get_cache_info(long cache_sizes[NUM_CACHE_LEVELS], long cache_line_sizes[NUM_CACHE_LEVELS]);
+    static void _parse_sysfs_cache_info(const std::string& sysfs_cache_root, long cache_sizes[NUM_CACHE_LEVELS],
+                                        long cache_line_sizes[NUM_CACHE_LEVELS]);
     static void _init_cache_info();
 
     static bool initialized_;
