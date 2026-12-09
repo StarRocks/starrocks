@@ -19,11 +19,8 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.EsTable;
-<<<<<<< HEAD
-import com.starrocks.catalog.IcebergTable;
-=======
 import com.starrocks.catalog.FunctionSet;
->>>>>>> 78d8cc3 ([Enhancement] Implement statistics propagation for row_number (#77415))
+import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.KuduTable;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
@@ -59,11 +56,8 @@ import com.starrocks.sql.optimizer.operator.logical.LogicalKuduScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalProjectOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalUnionOperator;
-<<<<<<< HEAD
 import com.starrocks.sql.optimizer.operator.logical.LogicalValuesOperator;
-=======
 import com.starrocks.sql.optimizer.operator.logical.LogicalWindowOperator;
->>>>>>> 78d8cc3 ([Enhancement] Implement statistics propagation for row_number (#77415))
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;

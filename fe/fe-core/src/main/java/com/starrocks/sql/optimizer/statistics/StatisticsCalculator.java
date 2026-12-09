@@ -25,11 +25,8 @@ import com.google.common.collect.Sets;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.DeltaLakeTable;
 import com.starrocks.catalog.FileTable;
-<<<<<<< HEAD
-import com.starrocks.catalog.IcebergTable;
-=======
 import com.starrocks.catalog.FunctionSet;
->>>>>>> 78d8cc3 ([Enhancement] Implement statistics propagation for row_number (#77415))
+import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.ListPartitionInfo;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.OlapTable;
