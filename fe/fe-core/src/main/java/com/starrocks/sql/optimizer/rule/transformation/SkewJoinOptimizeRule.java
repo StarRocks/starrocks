@@ -184,19 +184,12 @@ public class SkewJoinOptimizeRule extends TransformationRule {
             if (!skewInfoOpt.get().isSkewed()) {
                 return false;
             }
-<<<<<<< HEAD
-            skewedPredicates.add(new PredicateSkewInfo(columnOpt.get(), skewInfoOpt.get()));
-=======
             if (isNullSafeEqual(equalConj)) {
                 // A NULL key must match NULL on the other side of a null-safe join, but the salting gives NULL a
                 // random salt on the skew side and 0 on the other side, so salting this key would lose NULL rows.
                 continue;
             }
-            final var leftCol = (ColumnRefOperator) equalConj.getChild(0);
-            final var rightCol = (ColumnRefOperator) equalConj.getChild(1);
-            final var otherColumn = columnOpt.get().equals(leftCol) ? rightCol : leftCol;
-            skewedPredicates.add(new PredicateSkewInfo(columnOpt.get(), otherColumn, skewInfoOpt.get()));
->>>>>>> ade312c ([BugFix] Do not salt a null-safe join key in the skew join rewrite (#86402))
+            skewedPredicates.add(new PredicateSkewInfo(columnOpt.get(), skewInfoOpt.get()));
         }
 
         for (final var skewPredicate : skewedPredicates) {

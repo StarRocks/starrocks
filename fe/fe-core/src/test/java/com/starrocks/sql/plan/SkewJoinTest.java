@@ -396,57 +396,6 @@ public class SkewJoinTest extends PlanTestBase {
     }
 
     @Test
-    void testSkewJoinWithNullOnlySkewAndMcvSkew() throws Exception {
-        final var oldStatisticsStorage = connectContext.getGlobalStateMgr().getStatisticStorage();
-        final double oldThreshold = connectContext.getSessionVariable().getSkewJoinDataSkewThreshold();
-<<<<<<< HEAD
-=======
-        final boolean oldEnableStats = connectContext.getSessionVariable().isEnableStatsToOptimizeSkewJoin();
-        final boolean oldEnableRewrite = connectContext.getSessionVariable().isEnableOptimizerSkewJoinOptimizeV1();
-        try {
-            final var emptyStatisticsStorage = new EmptyStatisticStorage() {
-                @Override
-                public ColumnStatistic getColumnStatistic(Table table, String column) {
-                    if (table.getName().equalsIgnoreCase("t0") && column.equalsIgnoreCase("v1")) {
-                        return ColumnStatistic.builder() //
-                                .setNullsFraction(0.01) //
-                                .setHistogram(new Histogram(List.of(), Map.of("11", 400L, "22", 200L))) // MCV skew
-                                .build();
-                    }
-
-                    return ColumnStatistic.builder() //
-                            .setNullsFraction(0.0) //
-                            .build();
-                }
-            };
-            setTableStatistics(getOlapTable("t0"), 1337);
-            setTableStatistics(getOlapTable("t1"), 1337);
-            connectContext.getGlobalStateMgr().setStatisticStorage(emptyStatisticsStorage);
-            connectContext.getSessionVariable().setSkewJoinDataSkewThreshold(0.1);
-            connectContext.getSessionVariable().setEnableStatsToOptimizeSkewJoin(true);
-            connectContext.getSessionVariable().setEnableOptimizerSkewJoinOptimizeV1(true);
-
-            // LEFT JOIN here to keep consistent with sibling tests; Only MCVs are skewed
-            String sql = "select * from t0 left join t1 on t0.v1 = t1.v4";
-            String plan = getFragmentPlan(sql);
-
-            // Rewrite should add rand_col equality and build skew value salt infra
-            assertCContains(plan, "rand_col = ");
-            assertCContains(plan, "unnest");
-            assertCContains(plan, "generate_serials");
-            // MCV-only
-            assertCContains(plan, """
-                      |  <slot 9> : [11,22]
-                    """);
-        } finally {
-            connectContext.getSessionVariable().setSkewJoinDataSkewThreshold(oldThreshold);
-            connectContext.getSessionVariable().setEnableStatsToOptimizeSkewJoin(oldEnableStats);
-            connectContext.getSessionVariable().setEnableOptimizerSkewJoinOptimizeV1(oldEnableRewrite);
-            connectContext.getGlobalStateMgr().setStatisticStorage(oldStatisticsStorage);
-        }
-    }
-
-    @Test
     void testSkewJoinDoesNotSaltNullSafeKey() throws Exception {
         // A NULL key gets a random salt on the skew side but 0 on the other side, so salting a null-safe
         // (<=>) key loses the NULL-keyed rows the join must return
@@ -478,7 +427,7 @@ public class SkewJoinTest extends PlanTestBase {
             connectContext.getSessionVariable().setEnableStatsToOptimizeSkewJoin(true);
             connectContext.getSessionVariable().setEnableOptimizerSkewJoinOptimizeV1(true);
 
-            // the same join with = is salted (see testSkewJoinWithMcvOnlySkewByStats)
+            // the same join with = is salted (see testSkewJoinWithNullOnlySkewAndMcvSkew)
             String plan = getFragmentPlan("select * from t0 join t1 on t0.v1 <=> t1.v4");
             assertNotContains(plan, "rand_col");
             assertContains(plan, "equal join conjunct: 1: v1 <=> 4: v4");
@@ -502,12 +451,9 @@ public class SkewJoinTest extends PlanTestBase {
     }
 
     @Test
-    void testSkewJoinWithNullAndMcvSkewByStats() throws Exception {
+    void testSkewJoinWithNullOnlySkewAndMcvSkew() throws Exception {
         final var oldStatisticsStorage = connectContext.getGlobalStateMgr().getStatisticStorage();
         final double oldThreshold = connectContext.getSessionVariable().getSkewJoinDataSkewThreshold();
-        final boolean oldEnableStats = connectContext.getSessionVariable().isEnableStatsToOptimizeSkewJoin();
-        final boolean oldEnableRewrite = connectContext.getSessionVariable().isEnableOptimizerSkewJoinOptimizeV1();
->>>>>>> ade312c ([BugFix] Do not salt a null-safe join key in the skew join rewrite (#86402))
         try {
             final var emptyStatisticsStorage = new EmptyStatisticStorage() {
                 @Override
