@@ -26,6 +26,7 @@
 #include <random>
 #include <thread>
 
+#include "base/concurrency/await.h"
 #include "base/concurrency/countdown_latch.h"
 #include "base/failpoint/fail_point.h"
 #include "base/testutil/assert.h"
@@ -652,6 +653,50 @@ TEST(LakeReplicationTaskRunnerTest, test_execute_file_copy_tasks_shares_global_p
     ASSERT_OK(second_status);
     EXPECT_EQ(3, max_active.load());
     pool->shutdown();
+}
+
+// A pool shutdown that drops every worker leaves all files uncopied, while their results still hold the OK they start
+// with. The copy must fail instead of passing as complete.
+TEST(LakeReplicationTaskRunnerTest, test_execute_file_copy_tasks_fails_when_pool_shutdown_drops_workers) {
+    std::unique_ptr<ThreadPool> pool;
+    ASSERT_OK(ThreadPoolBuilder("lake_repl_dropped")
+                      .set_min_threads(1)
+                      .set_max_threads(1)
+                      .set_max_queue_size(8)
+                      .build(&pool));
+
+    // Holds the only thread, so both copy workers below stay queued.
+    CountDownLatch blocker_started(1);
+    CountDownLatch release_blocker(1);
+    ASSERT_OK(pool->submit_func([&]() {
+        blocker_started.count_down();
+        release_blocker.wait();
+    }));
+    blocker_started.wait();
+
+    std::atomic<int> copied{0};
+    std::vector<LakeReplicationTxnManager::ReplicationTask> tasks;
+    for (int i = 0; i < 4; ++i) {
+        tasks.emplace_back([&]() {
+            copied.fetch_add(1, std::memory_order_relaxed);
+            return Status::OK();
+        });
+    }
+    Status copy_status;
+    std::thread copier([&]() {
+        copy_status = LakeReplicationTxnManager::execute_file_copy_tasks(std::move(tasks), pool.get(), 2);
+    });
+    // EXPECT, not ASSERT, from here on: the blocker still has to be released and the threads joined.
+    EXPECT_TRUE(Awaitility().timeout(10 * 1000 * 1000).until([&]() { return pool->num_queued_tasks() == 2; }));
+
+    // shutdown() drops the queued workers and ends the copier's wait at once, then waits for the blocker.
+    std::thread stopper([&]() { pool->shutdown(); });
+    copier.join();
+    release_blocker.count_down();
+    stopper.join();
+
+    EXPECT_TRUE(copy_status.is_aborted()) << copy_status;
+    EXPECT_EQ(0, copied.load());
 }
 
 // Regression test for the self-deadlock fix: an outer task running on one pool must be

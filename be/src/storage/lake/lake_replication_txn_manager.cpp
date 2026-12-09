@@ -848,8 +848,11 @@ Status LakeReplicationTxnManager::execute_file_copy_tasks(std::vector<Replicatio
             submit_status = std::move(st);
         }
     }
-    token->wait();
+    // A worker that a pool shutdown dropped can leave tasks that no worker ran, and their results still hold the
+    // OK they start with. Fail rather than count those files as copied.
+    Status dropped = token->wait();
     RETURN_IF_ERROR(submit_status);
+    RETURN_IF_ERROR(dropped);
     for (const auto& result : task_results) {
         RETURN_IF_ERROR(result);
     }
