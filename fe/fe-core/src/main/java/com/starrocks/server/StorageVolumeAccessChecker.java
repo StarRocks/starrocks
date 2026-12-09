@@ -47,15 +47,19 @@ public final class StorageVolumeAccessChecker {
             try {
                 HdfsUtil.writeFile(new byte[0], tempPath, new HashMap<>(params));
             } catch (StarRocksException e) {
-                throw checkFailed(svName, svType, location, rootCauseMessage(e));
+                throw accessCheckFailure(svName, svType, location, rootCauseMessage(e));
             }
             // Loads, queries and compaction do not delete objects, but vacuum, DROP TABLE / PARTITION and shard
             // cleanup do. A credential that cannot delete would pass every load and query while garbage and the
             // data of dropped tables pile up in the location forever, so a failed delete fails the check.
             try {
                 HdfsUtil.deletePath(tempPath, new HashMap<>(params));
+                // deletePath() drops the boolean of FileSystem.delete(), so confirm the file is gone.
+                if (HdfsUtil.checkPathExist(tempPath, new HashMap<>(params))) {
+                    throw new StarRocksException("the file still exists after the delete");
+                }
             } catch (StarRocksException e) {
-                throw checkFailed(svName, svType, location, String.format(
+                throw accessCheckFailure(svName, svType, location, String.format(
                         "cannot delete objects, temp file '%s' is left behind: %s. Without delete permission, " +
                                 "compaction garbage and the data of dropped tables and partitions are never reclaimed",
                         tempPath, rootCauseMessage(e)));
@@ -69,7 +73,7 @@ public final class StorageVolumeAccessChecker {
         return Strings.isNullOrEmpty(message) ? cause.toString() : message;
     }
 
-    private static DdlException checkFailed(String svName, String svType, String location, String error) {
+    private static DdlException accessCheckFailure(String svName, String svType, String location, String error) {
         return new DdlException(String.format(
                 "Storage volume accessibility check failed. storage volume: '%s', type: '%s', location: '%s', error: %s",
                 svName, svType, location, error));

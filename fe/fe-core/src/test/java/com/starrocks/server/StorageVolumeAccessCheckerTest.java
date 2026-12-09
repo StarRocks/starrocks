@@ -44,6 +44,7 @@ public class StorageVolumeAccessCheckerTest {
 
         List<String> writtenPaths = new ArrayList<>();
         List<String> deletedPaths = new ArrayList<>();
+        List<String> checkedPaths = new ArrayList<>();
         new MockUp<HdfsUtil>() {
             @Mock
             public void writeFile(byte[] data, String destFilePath, Map<String, String> properties)
@@ -54,6 +55,12 @@ public class StorageVolumeAccessCheckerTest {
             @Mock
             public void deletePath(String path, Map<String, String> properties) throws StarRocksException {
                 deletedPaths.add(path);
+            }
+
+            @Mock
+            public boolean checkPathExist(String remotePath, Map<String, String> properties) throws StarRocksException {
+                checkedPaths.add(remotePath);
+                return false;
             }
         };
 
@@ -68,6 +75,8 @@ public class StorageVolumeAccessCheckerTest {
         Assertions.assertTrue(writtenPaths.get(1).startsWith("s3://bucket/path2/" +
                 StorageVolumeAccessChecker.TEMP_FILE_PREFIX), writtenPaths.get(1));
         Assertions.assertEquals(writtenPaths, deletedPaths);
+        // After each delete the checker confirms that the temp file is gone.
+        Assertions.assertEquals(writtenPaths, checkedPaths);
     }
 
     @Test
@@ -197,6 +206,11 @@ public class StorageVolumeAccessCheckerTest {
             public void deletePath(String path, Map<String, String> properties) throws StarRocksException {
                 // success
             }
+
+            @Mock
+            public boolean checkPathExist(String remotePath, Map<String, String> properties) throws StarRocksException {
+                return false;
+            }
         };
 
         DdlException ex = Assertions.assertThrows(DdlException.class,
@@ -237,6 +251,11 @@ public class StorageVolumeAccessCheckerTest {
             @Mock
             public void deletePath(String path, Map<String, String> properties) throws StarRocksException {
                 // success
+            }
+
+            @Mock
+            public boolean checkPathExist(String remotePath, Map<String, String> properties) throws StarRocksException {
+                return false;
             }
         };
 
@@ -392,6 +411,47 @@ public class StorageVolumeAccessCheckerTest {
     }
 
     /**
+     * deletePath() ignores the result of FileSystem.delete(), so a delete that returns without removing the file
+     * must still fail the check.
+     */
+    @Test
+    public void testFileStillExistsAfterDeleteFailsCheck() {
+        String svName = "test_sv";
+        String svType = "HDFS";
+        List<String> locations = Collections.singletonList("oss://bucket/path");
+        Map<String, String> params = new HashMap<>();
+
+        List<String> writtenPaths = new ArrayList<>();
+        new MockUp<HdfsUtil>() {
+            @Mock
+            public void writeFile(byte[] data, String destFilePath, Map<String, String> properties)
+                    throws StarRocksException {
+                writtenPaths.add(destFilePath);
+            }
+
+            @Mock
+            public void deletePath(String path, Map<String, String> properties) throws StarRocksException {
+                // returns normally, but the file is not removed
+            }
+
+            @Mock
+            public boolean checkPathExist(String remotePath, Map<String, String> properties) throws StarRocksException {
+                return true;
+            }
+        };
+
+        DdlException ex = Assertions.assertThrows(DdlException.class,
+                () -> StorageVolumeAccessChecker.check(svName, svType, locations, params));
+
+        String message = ex.getMessage();
+        Assertions.assertTrue(message.contains("'oss://bucket/path'"), message);
+        Assertions.assertTrue(message.contains("cannot delete objects"), message);
+        Assertions.assertTrue(message.contains("the file still exists after the delete"), message);
+        Assertions.assertEquals(1, writtenPaths.size());
+        Assertions.assertTrue(message.contains("temp file '" + writtenPaths.get(0) + "' is left behind"), message);
+    }
+
+    /**
      * A delete failure without a message falls back to the exception itself.
      */
     @Test
@@ -451,6 +511,11 @@ public class StorageVolumeAccessCheckerTest {
             @Mock
             public void deletePath(String path, Map<String, String> properties) throws StarRocksException {
                 // success
+            }
+
+            @Mock
+            public boolean checkPathExist(String remotePath, Map<String, String> properties) throws StarRocksException {
+                return false;
             }
         };
 
