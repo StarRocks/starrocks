@@ -559,13 +559,8 @@ private:
     int _active_threads;
 
     // Number of queued tasks that a shutdown of the pool or of this token discarded without running them.
-<<<<<<< HEAD:be/src/util/threadpool.h
-    // Updated in the same critical section that quiesces the token, so it is final when wait() returns.
-    int64_t _num_dropped_tasks = 0;
-=======
     // Updated in the same critical section that quiesces the token, so it is final when a wait ends.
-    int64_t _num_dropped_tasks{0};
->>>>>>> b0a2175 ([BugFix] Make ThreadPoolToken::wait() report tasks dropped by a shutdown (#86326)):be/src/common/thread/threadpool.h
+    int64_t _num_dropped_tasks = 0;
 
     ThreadPoolToken(const ThreadPoolToken&) = delete;
     const ThreadPoolToken& operator=(const ThreadPoolToken&) = delete;

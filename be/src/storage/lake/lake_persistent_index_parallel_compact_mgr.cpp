@@ -277,8 +277,7 @@ StatusOr<bool> AsyncCompactCB::wait_for(int timeout_ms) {
         return true;
     }
     bool succ = true;
-    // Aborted when a shutdown dropped tasks. The status their cancellation sets and the counts below already catch
-    // those tasks with more precise messages, so this only takes effect if they do not.
+    // Aborted when a shutdown dropped tasks: their output is missing, so the result must not be applied.
     Status dropped;
     if (timeout_ms < 0) {
         dropped = _thread_pool_token->wait();
@@ -289,30 +288,8 @@ StatusOr<bool> AsyncCompactCB::wait_for(int timeout_ms) {
     }
     if (succ) {
         ADOPT_TRACE(_trace_guard.get());
-<<<<<<< HEAD
         RETURN_IF_ERROR(_status);
-=======
-        Status status;
-        {
-            std::lock_guard<std::mutex> lg(_mutex);
-            if (_num_threw > 0) {
-                _status.update(Status::InternalError(strings::Substitute(
-                        "$0 of $1 parallel compaction tasks threw an exception", _num_threw, _num_submitted)));
-            }
-            if (_num_done < _num_submitted) {
-                // The token is idle but some tasks neither ran nor were cancelled yet: ThreadPool::shutdown() took
-                // them off the queue, and it wakes this waiter before it cancels them. Their output is missing, so
-                // the result must not be applied.
-                _status.update(Status::Aborted(
-                        strings::Substitute("$0 of $1 parallel compaction tasks did not run, the thread pool was shut "
-                                            "down",
-                                            _num_submitted - _num_done, _num_submitted)));
-            }
-            _status.update(dropped);
-            status = _status;
-        }
-        RETURN_IF_ERROR(status);
->>>>>>> b0a2175 ([BugFix] Make ThreadPoolToken::wait() report tasks dropped by a shutdown (#86326))
+        RETURN_IF_ERROR(dropped);
         std::sort(_output_sstables.begin(), _output_sstables.end(),
                   [&](const PersistentIndexSstablePB& a, const PersistentIndexSstablePB& b) {
                       return comparator->Compare(Slice(a.range().start_key()), Slice(b.range().start_key())) < 0;

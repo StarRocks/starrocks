@@ -26,23 +26,14 @@
 #include <random>
 #include <thread>
 
-<<<<<<< HEAD
 #include "agent/master_info.h"
 #include "testutil/assert.h"
 #include "testutil/id_generator.h"
 #include "testutil/sync_point.h"
+#include "util/await.h"
 #include "util/countdown_latch.h"
 #include "util/failpoint/fail_point.h"
 #include "util/threadpool.h"
-=======
-#include "base/concurrency/await.h"
-#include "base/concurrency/countdown_latch.h"
-#include "base/failpoint/fail_point.h"
-#include "base/testutil/assert.h"
-#include "base/testutil/id_generator.h"
-#include "base/testutil/sync_point.h"
-#include "common/system/master_info.h"
->>>>>>> b0a2175 ([BugFix] Make ThreadPoolToken::wait() report tasks dropped by a shutdown (#86326))
 #ifdef USE_STAROS
 #include <fslib/file.h>
 #include <fslib/file_system.h>
