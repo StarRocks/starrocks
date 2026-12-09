@@ -947,6 +947,9 @@ public class CatalogRecycleBin extends FrontendDaemon implements Writable, Memor
 
             Table table = tableInfo.getTable();
             db.registerTableUnlocked(table);
+            if (table instanceof OlapTable olapTable) {
+                olapTable.analyzeRollupIndexMetasBestEffort();
+            }
             LOG.info("Recovered table '{}' to database '{}'. tableId: {} dbId: {}", table.getName(),
                     db.getOriginName(), table.getId(), dbId);
             iterator.remove();
@@ -990,6 +993,9 @@ public class CatalogRecycleBin extends FrontendDaemon implements Writable, Memor
         RecoverInfo recoverInfo = new RecoverInfo(dbId, table.getId(), -1L);
         GlobalStateMgr.getCurrentState().getEditLog().logRecoverTable(recoverInfo, wal -> {
             db.registerTableUnlocked(table);
+            if (table instanceof OlapTable olapTable) {
+                olapTable.analyzeRollupIndexMetasBestEffort();
+            }
             nameToTableInfoDbLevel.remove(tableName);
             idToTableInfo.row(dbId).remove(table.getId());
             removeRecycleMarkers(table.getId());
@@ -1006,6 +1012,9 @@ public class CatalogRecycleBin extends FrontendDaemon implements Writable, Memor
         Preconditions.checkState(tableInfo.getDbId() == db.getId());
         Table table = tableInfo.getTable();
         db.registerTableUnlocked(table);
+        if (table instanceof OlapTable olapTable) {
+            olapTable.analyzeRollupIndexMetasBestEffort();
+        }
         nameToTableInfo.row(dbId).remove(table.getName());
         idToTableInfoDbLevel.remove(tableId);
         idToRecycleTime.remove(tableInfo.getTable().getId());

@@ -2989,6 +2989,7 @@ public class OlapTable extends Table {
             if (indexMeta.getIndexMetaId() == baseIndexMetaId) {
                 continue;
             }
+<<<<<<< HEAD
             List<Column> columns = indexMeta.getSchema();
             // Note: Add this try-catch block to avoid the failure of analyzing rollup index meta since this
             // method will be called in replay method.
@@ -2999,6 +3000,73 @@ public class OlapTable extends Table {
                     Expr definedExpr = column.getDefineExpr();
                     if (definedExpr == null) {
                         continue;
+=======
+            if (indexMeta.getSyncMvDefinition() != null) {
+                try {
+                    analyzeRollupIndexMeta(indexMeta);
+                } catch (SemanticException e) {
+                    // Only authoritative catalog reload failures are fatal at image startup.
+                    // The shared analyzer also serves detached live/replay job validation.
+                    throw new SyncMaterializedViewRecoveryException(getName(), indexMeta.getIndexMetaId(), e);
+                }
+            } else {
+                try {
+                    analyzeRollupIndexMeta(indexMeta);
+                } catch (Exception e) {
+                    LOG.warn("Analyze rollup index meta failed, index id: {}, table:{}",
+                            indexMeta.getIndexMetaId(), getName(), e);
+                }
+            }
+        }
+    }
+
+    public void analyzeRollupIndexMetasBestEffort() {
+        indexMetaIdToMeta.values().forEach(this::analyzeRollupIndexMetaBestEffort);
+    }
+
+    /** Recover a journaled rollup without preventing replay of the remaining metadata. */
+    public void analyzeRollupIndexMetaBestEffort(MaterializedIndexMeta indexMeta) {
+        if (indexMeta.getIndexMetaId() == baseIndexMetaId) {
+            return;
+        }
+        try {
+            analyzeRollupIndexMeta(indexMeta);
+        } catch (Exception e) {
+            LOG.warn("Analyze rollup index meta failed, index id: {}, table:{}",
+                    indexMeta.getIndexMetaId(), getName(), e);
+        }
+    }
+
+    /** Strictly recover and analyze a particular rollup against the registered base schema. */
+    public void analyzeRollupIndexMeta(MaterializedIndexMeta indexMeta) {
+        analyzeRollupIndexMeta(indexMeta, null);
+    }
+
+    /** Analyze detached metadata against a proposed source schema without changing the catalog. */
+    public void analyzeRollupIndexMeta(MaterializedIndexMeta indexMeta, List<Column> sourceSchema) {
+        try {
+            if (indexMeta.getSyncMvDefinition() != null) {
+                indexMeta.setWhereClause(indexMeta.getSyncMvDefinition().restore(indexMeta.getSchema()));
+            }
+            TableName tableName = new TableName(null, getName());
+            ConnectContext session = ConnectContext.buildInner();
+            if (sourceSchema == null) {
+                sourceSchema = getBaseSchema();
+                String indexName = getIndexNameByMetaId(indexMeta.getIndexMetaId());
+                // Original/visible indexes must keep the visible base's bindings while ALTER shadows coexist.
+                // Only a registered ALTER target with a durable definition uses the registered base-shadow schema.
+                // Legacy recovery keeps its original visible-base scope.
+                if (indexMeta.getSyncMvDefinition() != null && indexName != null &&
+                        !Column.removeNamePrefix(indexName).equals(indexName)) {
+                    String baseIndexName = getIndexNameByMetaId(baseIndexMetaId);
+                    for (Map.Entry<Long, MaterializedIndexMeta> entry : indexMetaIdToMeta.entrySet()) {
+                        String name = getIndexNameByMetaId(entry.getKey());
+                        if (name != null && !name.equals(baseIndexName) &&
+                                Column.removeNamePrefix(name).equalsIgnoreCase(baseIndexName)) {
+                            sourceSchema = entry.getValue().getSchema();
+                            break;
+                        }
+>>>>>>> 51d8106 ([BugFix] Analyze sync MV definitions after journal replay, restore and recover (#82421))
                     }
                     if (visitorOpt.isEmpty()) {
                         SelectAnalyzer.SlotRefTableNameCleaner visitor = MVUtils.buildSlotRefTableNameCleaner(

@@ -855,6 +855,12 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
         try (AutoCloseableLock ignore = new AutoCloseableLock(new Locker(), db.getId(), Lists.newArrayList(tbl.getId()),
                 LockType.WRITE)) {
             addTabletToInvertedIndex(tbl);
+            // A replayed PENDING job may be resumed by the leader before WAITING_TXN is replayed.
+            MaterializedIndexMeta indexMeta = new MaterializedIndexMeta(rollupIndexMetaId, rollupSchema,
+                    rollupSchemaVersion, rollupSchemaHash, rollupShortKeyColumnCount,
+                    TStorageType.COLUMN, rollupKeysType, origStmt);
+            indexMeta.setWhereClause(whereClause);
+            tbl.analyzeRollupIndexMetaBestEffort(indexMeta);
         }
 
         // to make sure that this job will run runPendingJob() again to create the rollup replicas
@@ -903,6 +909,7 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
         try (AutoCloseableLock ignore =
                 new AutoCloseableLock(new Locker(), db.getId(), Lists.newArrayList(tbl.getId()), LockType.WRITE)) {
             addRollupIndexToCatalog(tbl);
+            tbl.analyzeRollupIndexMetaBestEffort(tbl.getIndexMetaByMetaId(rollupIndexMetaId));
         }
 
         // should still be in WAITING_TXN state, so that the alter tasks will be resend again
@@ -1011,7 +1018,24 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
         return physicalPartitionIdToRollupIndex;
     }
 
+<<<<<<< HEAD
     private void setColumnsDefineExpr(Map<String, Expr> columnNameToDefineExpr) {
+=======
+    /**
+     * Drops the per-tablet data of a done job, which stays in memory only for SHOW ALTER. getInfo reads none of it.
+     */
+    @Override
+    public void pruneMeta() {
+        physicalPartitionIdToRollupIndex = Maps.newHashMap();
+        physicalPartitionIdToBaseRollupTabletIdMap = Maps.newHashMap();
+        rollupBatchTask = new AgentBatchTask();
+        // A cancel in PENDING or a replica creation timeout leaves a mark for every replica not created.
+        createReplicaLatch = null;
+    }
+
+    static Expr restoreDefineExpressions(OriginStatementInfo origStmt, List<Column> rollupSchema) {
+        Map<String, Expr> columnNameToDefineExpr = MetaUtils.parseColumnNameToDefineExpr(origStmt);
+>>>>>>> 51d8106 ([BugFix] Analyze sync MV definitions after journal replay, restore and recover (#82421))
         for (Map.Entry<String, Expr> entry : columnNameToDefineExpr.entrySet()) {
             for (Column column : rollupSchema) {
                 if (column.getName().equalsIgnoreCase(entry.getKey())) {
@@ -1020,6 +1044,7 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
                 }
             }
         }
+        return columnNameToDefineExpr.get(CreateSyncMVStmt.WHERE_PREDICATE_COLUMN_NAME);
     }
 
     @Override
@@ -1037,11 +1062,15 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
             return;
         }
 
+<<<<<<< HEAD
         Map<String, Expr> columnNameToDefineExpr = MetaUtils.parseColumnNameToDefineExpr(origStmt);
         if (columnNameToDefineExpr.containsKey(CreateMaterializedViewStmt.WHERE_PREDICATE_COLUMN_NAME)) {
             whereClause = columnNameToDefineExpr.get(CreateMaterializedViewStmt.WHERE_PREDICATE_COLUMN_NAME);
         }
         setColumnsDefineExpr(columnNameToDefineExpr);
+=======
+        whereClause = restoreDefineExpressions(origStmt, rollupSchema);
+>>>>>>> 51d8106 ([BugFix] Analyze sync MV definitions after journal replay, restore and recover (#82421))
     }
 
     @Override

@@ -28,6 +28,16 @@ import com.starrocks.common.FeConstants;
 import com.starrocks.common.NoAliveBackendException;
 import com.starrocks.common.proc.RollupProcDir;
 import com.starrocks.lake.Utils;
+<<<<<<< HEAD
+=======
+import com.starrocks.lake.compaction.CompactionMgr;
+import com.starrocks.lake.compaction.PartitionIdentifier;
+import com.starrocks.lake.compaction.Quantiles;
+import com.starrocks.persist.OperationType;
+import com.starrocks.persist.OriginStatementInfo;
+import com.starrocks.persist.metablock.SRMetaBlockReader;
+import com.starrocks.persist.metablock.SRMetaBlockReaderV2;
+>>>>>>> 51d8106 ([BugFix] Analyze sync MV definitions after journal replay, restore and recover (#82421))
 import com.starrocks.proto.AggregatePublishVersionRequest;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.rpc.RpcException;
@@ -37,6 +47,8 @@ import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.ast.CancelAlterTableStmt;
 import com.starrocks.sql.ast.CreateMaterializedViewStmt;
 import com.starrocks.sql.ast.StatementBase;
+import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.task.AgentBatchTask;
 import com.starrocks.task.AlterReplicaTask;
 import com.starrocks.thrift.TAlterTabletReqV2;
@@ -53,6 +65,8 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -510,4 +524,91 @@ public class LakeRollupJobTest {
                 ");");
         return (OlapTable) db.getTable(tableName);
     }
+<<<<<<< HEAD
 }
+=======
+
+    /**
+     * Marks every rollup task finished as soon as it is sent, and lets the publish succeed without reaching a node.
+     */
+    private static void completeTasksAndPublishOnSend() {
+        new MockUp<LakeRollupJob>() {
+            @Mock
+            public void sendAgentTask(AgentBatchTask batchTask) {
+                batchTask.getAllTasks().forEach(t -> t.setFinished(true));
+            }
+        };
+        new MockUp<Utils>() {
+            @Mock
+            public static void sendAggregatePublishVersionRequest(AggregatePublishVersionRequest request,
+                    long baseVersion, ComputeResource computeResource,
+                    Map<Long, Double> compactionScores,
+                    Map<Long, com.starrocks.proto.TabletStatPB> tabletStats,
+                    java.util.List<com.starrocks.proto.VectorIndexBuildInfoPB> vectorIndexBuildInfos) {
+            }
+        };
+    }
+
+    @ParameterizedTest
+    @CsvSource(value = {
+            "add; id, id + 1 v;",
+            "length; id, length(txt) v;",
+            "bitmap; id, bitmap_union(to_bitmap(x)) v; GROUP BY id",
+            "hll; id, hll_union(hll_hash(x)) v; GROUP BY id",
+            "slot; id, x;",
+            "predicate; id, txt; WHERE txt || 'x' = 'ax'",
+            "pending; id, length(txt) v;",
+            "legacy; id, length(txt) v;"
+    }, delimiter = ';')
+    public void testJournalReplayAnalyzesSyncMv(String name, String projection, String groupBy) throws Exception {
+        completeTasksAndPublishOnSend();
+        List<OriginStatementInfo> parsed = new ArrayList<>();
+        if (name.equals("legacy")) {
+            new MockUp<MetaUtils>() {
+                @Mock
+                public Map<String, Expr> parseColumnNameToDefineExpr(OriginStatementInfo stmt) {
+                    parsed.add(stmt);
+                    throw new IllegalArgumentException("legacy definition");
+                }
+            };
+        }
+        long sqlMode = connectContext.getSessionVariable().getSqlMode();
+        RollupJobV2Test.assertSyncMvReplay(starRocksAssert, name, projection, groupBy);
+        Assertions.assertEquals(sqlMode, connectContext.getSessionVariable().getSqlMode());
+        if (name.equals("legacy")) {
+            Assertions.assertEquals(2, parsed.size());
+        }
+    }
+
+    private static void runToFinished(AlterJobV2 job) throws Exception {
+        long deadlineMs = System.currentTimeMillis() + 60_000L;
+        while (!job.isDone()) {
+            Assertions.assertTrue(System.currentTimeMillis() < deadlineMs, "job is still " + job.getJobState());
+            job.run();
+            Thread.sleep(100);
+        }
+        Assertions.assertEquals(AlterJobV2.JobState.FINISHED, job.getJobState(), job.errMsg);
+    }
+
+    /**
+     * Reads the journal entries of the job, from the one that submitted it to the one of its final state.
+     */
+    private static List<LakeRollupJob> readJournaledEntries(long jobId) throws Exception {
+        List<LakeRollupJob> entries = new ArrayList<>();
+        AlterJobV2 entry;
+        do {
+            entry = (AlterJobV2) UtFrameUtils.PseudoJournalReplayer.replayNextJournal(OperationType.OP_ALTER_JOB_V2);
+            Assertions.assertEquals(jobId, entry.getJobId());
+            entries.add((LakeRollupJob) entry);
+        } while (!entry.isDone());
+        Assertions.assertEquals(AlterJobV2.JobState.PENDING, entries.get(0).getJobState());
+        return entries;
+    }
+
+    private static void assertPruned(LakeRollupJob job) {
+        Assertions.assertTrue(job.physicalPartitionIdToRollupIndex.isEmpty());
+        Assertions.assertTrue(job.physicalPartitionIdToBaseRollupTabletIdMap.isEmpty());
+        Assertions.assertEquals(0, job.rollupBatchTask.getTaskNum());
+    }
+}
+>>>>>>> 51d8106 ([BugFix] Analyze sync MV definitions after journal replay, restore and recover (#82421))
