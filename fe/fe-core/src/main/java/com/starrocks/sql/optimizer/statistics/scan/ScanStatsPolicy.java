@@ -23,6 +23,7 @@ import com.starrocks.sql.optimizer.statistics.Statistics;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 
 /**
@@ -52,6 +53,16 @@ public interface ScanStatsPolicy {
      */
     static Statistics fileMetadata(ScanStatsRequest request, ScanStatsSources sources,
                                    Predicate<List<ScalarOperator>> usable) {
+        return fileMetadata(request, sources, usable, () -> true);
+    }
+
+    /**
+     * Like {@link #fileMetadata(ScanStatsRequest, ScanStatsSources, Predicate)}; {@code interpolate} says, asked only
+     * when the source may count a partly kept partition as an estimate, whether the caller would use such an estimate.
+     * When not, the source counts exactly or declines at the first partly kept partition.
+     */
+    static Statistics fileMetadata(ScanStatsRequest request, ScanStatsSources sources,
+                                   Predicate<List<ScalarOperator>> usable, BooleanSupplier interpolate) {
         // 0 turns the source off; a negative budget sets no limit (tests that want the file-level statistics always)
         long budget = Config.external_scan_stats_planning_budget_ms;
         if (budget == 0 || request.limit() >= 0 || request.isIncrementalRead()) {
@@ -70,13 +81,20 @@ public interface ScanStatsPolicy {
             Tracers.record(Tracers.Module.EXTERNAL, TRACE, "declined: predicate not absorbed");
             return null;
         }
+        boolean exact = plan.interpolableConjuncts() != null && !plan.interpolableConjuncts().isEmpty()
+                && !interpolate.getAsBoolean();
+        if (exact) {
+            Tracers.record(Tracers.Module.EXTERNAL, TRACE, "exact count asked: an estimate would not be used");
+        }
+        // the exact collection may decline where the estimating one answers: they are cached apart
+        String cacheKey = exact && plan.cacheKey() != null ? plan.cacheKey() + "|exact" : plan.cacheKey();
         ExternalScanStatsCache cache = queryCache(request);
-        Statistics collected = cache.collected(plan.cacheKey());
+        Statistics collected = cache.collected(cacheKey);
         if (collected != null) {
             Tracers.record(Tracers.Module.EXTERNAL, TRACE, "reused");
             return collected;
         }
-        if (cache.timedOut(plan.cacheKey(), budget)) {
+        if (cache.timedOut(cacheKey, budget)) {
             // the same scan derived again in this query: it would run out of time again
             Tracers.record(Tracers.Module.EXTERNAL, TRACE, "declined: timed out earlier in the query");
             return null;
@@ -89,12 +107,13 @@ public interface ScanStatsPolicy {
             Tracers.record(Tracers.Module.EXTERNAL, TRACE, "declined: over budget");
             return null;
         }
-        Statistics statistics = deadline.passed() ? null : plan.collect().apply(deadline);
+        Statistics statistics = deadline.passed() ? null
+                : (exact ? plan.collectExact() : plan.collect()).apply(deadline);
         Tracers.record(Tracers.Module.EXTERNAL, TRACE + ".actualMs",
                 String.valueOf(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)));
         if (deadline.passed()) {
             // a result finished past the deadline is dropped too, so the budget bounds what is published
-            cache.rememberTimedOut(plan.cacheKey(), budget);
+            cache.rememberTimedOut(cacheKey, budget);
             Tracers.record(Tracers.Module.EXTERNAL, TRACE, "declined: deadline");
             return null;
         }
@@ -103,7 +122,7 @@ public interface ScanStatsPolicy {
             return null;
         }
         Tracers.record(Tracers.Module.EXTERNAL, TRACE, "collected");
-        cache.remember(plan.cacheKey(), statistics);
+        cache.remember(cacheKey, statistics);
         return statistics;
     }
 

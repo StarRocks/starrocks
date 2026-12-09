@@ -31,7 +31,20 @@ import java.util.function.Function;
  * @param work             what collect will read, for the cost model
  * @param appliedConjuncts the conjuncts a collected row count will report as applied, known before collection so a
  *                         policy that would not use the result can skip it
+ * @param interpolableConjuncts the applied conjuncts that may keep a partition only in part, so that collect counts
+ *                         them as an estimate (see {@link Statistics#getEstimatedConjuncts()}); empty when every
+ *                         applied conjunct is counted exactly
+ * @param collect          the collection, estimating a partly kept partition where it can
+ * @param collectExact     the collection that declines at the first partly kept partition instead, for a policy that
+ *                         would not use an estimate: it does not read on past that point
  */
 public record ScanStatsPlan(String cacheKey, ScanStatsWork work, List<ScalarOperator> appliedConjuncts,
-                            Function<ScanStatsDeadline, Statistics> collect) {
+                            List<ScalarOperator> interpolableConjuncts,
+                            Function<ScanStatsDeadline, Statistics> collect,
+                            Function<ScanStatsDeadline, Statistics> collectExact) {
+    /** A plan whose applied conjuncts are all counted exactly. */
+    public ScanStatsPlan(String cacheKey, ScanStatsWork work, List<ScalarOperator> appliedConjuncts,
+                         Function<ScanStatsDeadline, Statistics> collect) {
+        this(cacheKey, work, appliedConjuncts, List.of(), collect, collect);
+    }
 }
