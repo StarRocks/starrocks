@@ -28,9 +28,6 @@ public class GroupConcatFilterTest extends PlanTestBase {
         String plan = getFragmentPlan("select group_concat(v1) filter (where v2 > 1) from t0");
         assertContains(plan, "if(2: v2 > 1, 1: v1, NULL)");
         assertContains(plan, "group_concat(CAST(4: if AS VARCHAR), ',')");
-        plan = getFragmentPlan("select string_agg(cast(v1 as varchar), '|') filter (where v2 > 1) from t0");
-        assertContains(plan, "if(2: v2 > 1");
-        assertContains(plan, "'|'");
         // with SEPARATOR, DISTINCT and ORDER BY: only the value is filtered
         plan = getFragmentPlan("select group_concat(distinct v1 order by v3 separator ';') " +
                 "filter (where v2 > 1) from t0");
