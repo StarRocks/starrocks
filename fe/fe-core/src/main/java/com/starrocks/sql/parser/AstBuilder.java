@@ -5918,12 +5918,22 @@ public class AstBuilder extends StarRocksBaseVisitor<ParseNode> {
 
     @Override
     public ParseNode visitRollup(StarRocksParser.RollupContext context) {
+        if (context.expressionList() == null) {
+            // the grammar accepts an empty list, but ROLLUP needs at least one grouping column
+            throw new ParsingException("ROLLUP () needs at least one expression",
+                    createPos(context));
+        }
         List<Expr> groupingExprs = visit(context.expressionList().expression(), Expr.class);
         return new GroupByClause(new ArrayList<>(groupingExprs), GroupByClause.GroupingType.ROLLUP, createPos(context));
     }
 
     @Override
     public ParseNode visitCube(StarRocksParser.CubeContext context) {
+        if (context.expressionList() == null) {
+            // the grammar accepts an empty list, but CUBE needs at least one grouping column
+            throw new ParsingException("CUBE () needs at least one expression",
+                    createPos(context));
+        }
         List<Expr> groupingExprs = visit(context.expressionList().expression(), Expr.class);
         return new GroupByClause(new ArrayList<>(groupingExprs), GroupByClause.GroupingType.CUBE, createPos(context));
     }
@@ -8493,6 +8503,10 @@ public class AstBuilder extends StarRocksBaseVisitor<ParseNode> {
                         "expressions, but there are " + exprs.size());
             }
             expr = new MapExpr(Type.ANY_MAP, exprs); // key expr, value expr.
+        }
+        if (expr == null) {
+            // the grammar accepts an empty lambda body, as in (x) -> ()
+            throw new ParsingException("The body of a lambda function cannot be empty", createPos(context));
         }
         arguments.add(expr); // put lambda body to the first argument
         for (int i = 0; i < names.size(); ++i) {
