@@ -300,17 +300,6 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
                         unionOp.getOutputColumnRefOp(), unionOp.getChildOutputColumns(), encodedUnionColumns);
         List<List<ColumnRefOperator>> newChildOutputColumns = Lists.newArrayList();
         for (int i = 0; i < optExpression.arity(); ++i) {
-<<<<<<< HEAD
-            Map<ColumnRefOperator, ConstantOperator> constantMapping = constantMappings.get(i);
-            HashMap<ColumnRefOperator, ColumnRefOperator> columnMapping = Maps.newHashMap();
-            constantMapping.forEach((key, value) ->
-                    columnMapping.put(key, factory.create(value, value.getType(), value.isNullable())));
-            unionOp.getChildOutputColumns().get(i).forEach(c -> columnMapping.putIfAbsent(c,
-                    finalInfo.inputStringColumns.contains(c.getId()) ? context.stringRefToDictRefMap.getOrDefault(c, c) : c)
-            );
-            newChildOutputColumns.add(unionOp.getChildOutputColumns().get(i).stream().map(columnMapping::get).toList());
-            if (constantMapping.isEmpty()) {
-=======
             Map<Integer, ConstantOperator> constantMapping = constantMappings.get(i);
             List<ColumnRefOperator> children = unionOp.getChildOutputColumns().get(i);
             List<ColumnRefOperator> newChildren = Lists.newArrayList();
@@ -336,7 +325,6 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
             }
             newChildOutputColumns.add(newChildren);
             if (!needsProjection) {
->>>>>>> 7871a73 ([BugFix] Making union all constant mapping positional (#76746))
                 continue;
             }
             PhysicalProjectOperator projectOp = new PhysicalProjectOperator(projectionColumnMapping, Map.of());
