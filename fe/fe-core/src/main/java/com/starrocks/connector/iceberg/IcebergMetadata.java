@@ -2976,17 +2976,8 @@ public class IcebergMetadata implements ConnectorMetadata {
             if (!canCountRowsFromManifest(manifest)) {
                 return new ManifestRowCount(-1, Set.of());
             }
-<<<<<<< HEAD
-            rowCount += orZeroRows(manifest.addedRowsCount()) + orZeroRows(manifest.existingRowsCount());
-=======
             addMultiValuedIdentityColumns(manifest, icebergTable, multiValuedIdentityColumns);
-            long manifestRows = orZeroRows(manifest.addedRowsCount()) + orZeroRows(manifest.existingRowsCount());
-            double fraction = rowFraction.fraction(manifest);
-            if (fraction < 1.0) {
-                manifestRows = (long) Math.ceil(manifestRows * fraction);
-            }
-            rowCount += manifestRows;
->>>>>>> c72a0f4 ([BugFix] Close small precision gaps of Iceberg metadata statistics (#86299))
+            rowCount += orZeroRows(manifest.addedRowsCount()) + orZeroRows(manifest.existingRowsCount());
         }
         // Delete files are not read here (only the manifest list is): the count is an upper bound of the live rows.
         return new ManifestRowCount(Math.max(rowCount, 1), multiValuedIdentityColumns);
