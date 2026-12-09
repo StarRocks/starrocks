@@ -90,7 +90,8 @@ public class EnumeratePlan {
             planCountOfKGroupExpression += groupExpression.getOutputPropertyPlanCount(outputProperty);
         }
 
-        Preconditions.checkState(chooseGroupExpression != null);
+        Preconditions.checkState(chooseGroupExpression != null,
+                "group %s has no plan %s for property %s", group.getId(), nthExecPlan, outputProperty);
         // 2. compute the local-rank in the chooseGroupExpression.
         int localRankOfGroupExpression = nthExecPlan - planCountOfKGroupExpression;
         // 3. compute use which output/input properties
