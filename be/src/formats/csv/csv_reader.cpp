@@ -239,10 +239,12 @@ size_t CSVReader::_plain_run_length_slow(bool in_enclose) {
 // that iteration. Delimiters of several characters are left to those checks, which may have to
 // read more data. Otherwise the plain bytes that _plain_run_length() vouches for are skipped:
 // each of them would take the "ordinary byte" branch of the ORDINARY case, which does nothing
-// but step over it. The macro leaves the switch with `break`: use it only directly in a case of
-// the switch in _more_rows(), never inside a loop there. `if constexpr`, here and at the other
-// SIMD skips, keeps all of it out of the copy without SIMD: a plain `if` on a constant is removed
-// too, but only after it has changed how the compiler lays out the rest of the function.
+// but step over it. A delimiter that is taken goes straight to the code of its state, which the
+// top of the loop would have dispatched to without reading more data; otherwise the macro leaves
+// the switch with `break`. Use it only directly in a case of the switch in _more_rows(), never
+// inside a loop there. `if constexpr`, here and at the other SIMD skips, keeps all of it out of
+// the copy without SIMD: a plain `if` on a constant is removed too, but only after it has changed
+// how the compiler lays out the rest of the function.
 #define AFTER_ORDINARY_BYTE()                                                                  \
     if constexpr (kSimd) {                                                                     \
         if (_buff.available() >= 1) {                                                          \
@@ -250,13 +252,13 @@ size_t CSVReader::_plain_run_length_slow(bool in_enclose) {
             if (_row_delimiter_length == 1 && next == _parse_options.row_delimiter[0]) {       \
                 _buff.skip(1);                                                                 \
                 curState = NEWROW;                                                             \
-                break;                                                                         \
+                goto newrow_label;                                                             \
             }                                                                                  \
             if (_column_delimiter_length == 1 && next == _parse_options.column_delimiter[0] && \
                 next != _parse_options.row_delimiter[0]) {                                     \
                 _buff.skip(1);                                                                 \
                 curState = COLUMN_DELIMITER;                                                   \
-                break;                                                                         \
+                goto column_delimiter_label;                                                   \
             }                                                                                  \
         }                                                                                      \
         _buff.skip(_plain_run_length(false));                                                  \
@@ -309,6 +311,7 @@ Status CSVReader::_more_rows() {
         }
         // Advance to the next state each time based on the current state + the current character stream.
         switch (curState) {
+        start_label:
         case START:
             // Trim space is enabled and the leading space is skipped in the START state
             if (UNLIKELY(_parse_options.trim_space)) {
@@ -507,6 +510,7 @@ Status CSVReader::_more_rows() {
             AFTER_ORDINARY_BYTE()
             break;
 
+        column_delimiter_label:
         case COLUMN_DELIMITER:
             if (UNLIKELY(_parse_options.trim_space && white_space_start != std::string::npos)) {
                 column_end = white_space_start;
@@ -547,6 +551,12 @@ Status CSVReader::_more_rows() {
             curState = START;
             is_enclose_column = false;
             white_space_start = std::string::npos;
+            if constexpr (kSimd) {
+                // What the top of the loop does for START, without the dispatch through the switch: in
+                // short columns that jump is taken once a column and its target is hard to predict.
+                READ_MORE()
+                goto start_label;
+            }
             break;
 
         newrow_label:
