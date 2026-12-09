@@ -940,7 +940,9 @@ CONF_mBool(enable_lake_segment_metadata_filter, "true");
 // index roots of the predicate columns and the ordinal index roots of the read columns -- asynchronously, without
 // waiting for them. The reads then join those fills instead of fetching one page after another. The bitmap index
 // lookups of EQ and IN predicates likewise ask for the dictionary pages of all their values at once, and then for the
-// pages of all the bitmaps they selected, before reading them. Takes effect only for queries and only while the remote
+// pages of all the bitmaps they selected, before reading them. A query that loads a vector index (.vi) file, which it
+// reads whole unless the index is an IVFPQ index in block cache mode (enable_vector_index_block_cache), keeps the fills
+// of the file started up to 64 MB ahead of its reads. Takes effect only for queries and only while the remote
 // I/O scheduler is enabled and initialized (remote_io_scheduler_enable); otherwise, and when a file cannot be warmed,
 // the scan reads its index pages as before. Independent of lake_scan_parallel_segment_open.
 CONF_mBool(lake_scan_warm_index, "true");

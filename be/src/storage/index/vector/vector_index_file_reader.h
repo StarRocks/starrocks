@@ -18,9 +18,11 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "common/statusor.h"
 #include "fs/fs.h"
+#include "io/seekable_input_stream.h"
 #include "tenann/store/index_file_reader.h"
 
 namespace starrocks {
@@ -51,6 +53,13 @@ public:
     // Used only during the initial index load.
     int64_t Read(void* data, int64_t count) override;
 
+    // The initial load reads the whole file front to back, often in thousands of small reads (an IVFPQ index reads
+    // every inverted list on its own), so on a remote file each new cache block costs a round trip after the last.
+    // Once this is called, Read() keeps cache fills started up to kLoadReadAheadBytes ahead of what it reads,
+    // through the remote I/O scheduler, and the reads join them. The fills are only a hint: if the file cannot warm,
+    // Read() stops starting them and reads as before.
+    void enable_load_read_ahead() { _load_read_ahead = true; }
+
     // Positioned reads for different inverted lists may run concurrently.
     int64_t ReadAt(int64_t offset, void* data, int64_t count) override;
 
@@ -61,9 +70,16 @@ public:
     const std::string& filename() const override { return _filename; }
 
     // Block reads open independent files, so the load stream can be released afterward.
-    void release_load_file() { _load_file.reset(); }
+    void release_load_file() {
+        _load_warm_handles.clear();
+        _load_file.reset();
+    }
+
+    static constexpr int64_t kLoadReadAheadBytes = 64L * 1024 * 1024;
 
 private:
+    void _read_ahead(int64_t count);
+
     std::unique_ptr<RandomAccessFile> _load_file;
     // Retains the FileSystem and resolved size for future block-cache misses.
     FileInfo _file_info;
@@ -72,6 +88,10 @@ private:
     int64_t _file_size = 0;
     int64_t _position = 0;
     std::string _filename;
+    bool _load_read_ahead = false;
+    // Fills of the load stream were started for [0, _warmed_end).
+    int64_t _warmed_end = 0;
+    std::vector<std::shared_ptr<io::CacheWarmHandle>> _load_warm_handles;
 };
 
 } // namespace starrocks

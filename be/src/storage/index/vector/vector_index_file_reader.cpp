@@ -16,6 +16,7 @@
 
 #include "storage/index/vector/vector_index_file_reader.h"
 
+#include <algorithm>
 #include <memory>
 #include <utility>
 
@@ -47,11 +48,31 @@ StatusOr<std::unique_ptr<VectorIndexFileReader>> VectorIndexFileReader::open(con
                                                    std::move(block_read_opts), file_size);
 }
 
+void VectorIndexFileReader::_read_ahead(int64_t count) {
+    // Started half a window at least at a time, so a run of small reads does not start a fill each.
+    if (_position + count + kLoadReadAheadBytes / 2 <= _warmed_end || _warmed_end >= _file_size) {
+        return;
+    }
+    const int64_t begin = std::max(_warmed_end, _position);
+    const int64_t end = std::min(_file_size, _position + count + kLoadReadAheadBytes);
+    auto handle_or = _load_file->warm_cache_async(begin, static_cast<size_t>(end - begin), true /* urgent */);
+    if (!handle_or.ok()) {
+        VLOG(2) << "stop reading ahead the vector index file " << _file_info.path << ": " << handle_or.status();
+        _load_read_ahead = false;
+        return;
+    }
+    _load_warm_handles.emplace_back(std::move(handle_or).value());
+    _warmed_end = end;
+}
+
 int64_t VectorIndexFileReader::Read(void* data, int64_t count) {
     if (_load_file == nullptr) {
         LOG(WARNING) << "sequential read on a released vector index load stream, path=" << _file_info.path
                      << ", position=" << _position << ", count=" << count;
         return -1;
+    }
+    if (_load_read_ahead) {
+        _read_ahead(count);
     }
     auto st = _load_file->read_at_fully(_position, data, count);
     if (!st.ok()) {

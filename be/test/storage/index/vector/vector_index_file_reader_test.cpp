@@ -42,6 +42,18 @@ namespace {
 
 class ProbeFileSystem;
 
+// Counts how many of the handles a warm_cache_async() call returned are still held.
+class ProbeWarmHandle final : public io::CacheWarmHandle {
+public:
+    explicit ProbeWarmHandle(std::atomic<int>* live) : _live(live) { _live->fetch_add(1); }
+    ~ProbeWarmHandle() override { _live->fetch_sub(1); }
+    size_t submitted_blocks() const override { return 0; }
+    size_t pending_blocks() const override { return 0; }
+
+private:
+    std::atomic<int>* _live;
+};
+
 // A stream that is stateful in exactly the way every real StarRocks leaf stream is:
 // seek() only records the offset and read() serves from the recorded offset. That is
 // what makes the default SeekableInputStream::read_at_fully() (seek + read_fully) unsafe
@@ -66,6 +78,9 @@ public:
         _offset += count;
         return Status::OK();
     }
+
+    StatusOr<std::shared_ptr<io::CacheWarmHandle>> warm_cache_async(int64_t offset, size_t length,
+                                                                    bool urgent) override;
 
 private:
     ProbeFileSystem* _owner;
@@ -136,6 +151,12 @@ public:
     std::atomic<bool> fail_open{false};
     std::atomic<bool> fail_read{false};
     std::atomic<int64_t> read_delay_ms{0};
+    // Without it the streams do not support warm_cache_async(), like the default stream.
+    std::atomic<bool> support_warm{false};
+    // The (offset, length) of every warm_cache_async() call, and the handles of them still held.
+    std::vector<std::pair<int64_t, size_t>> warm_calls;
+    std::atomic<int> live_warm_handles{0};
+    std::atomic<int> warm_attempts{0};
 
 private:
     std::string _payload;
@@ -168,6 +189,17 @@ StatusOr<int64_t> StatefulProbeStream::read(void* data, int64_t count) {
     _offset += n;
     _owner->leave_read();
     return n;
+}
+
+StatusOr<std::shared_ptr<io::CacheWarmHandle>> StatefulProbeStream::warm_cache_async(int64_t offset, size_t length,
+                                                                                     bool urgent) {
+    _owner->warm_attempts.fetch_add(1);
+    if (!_owner->support_warm.load()) {
+        return Status::NotSupported("warm_cache_async");
+    }
+    EXPECT_TRUE(urgent);
+    _owner->warm_calls.emplace_back(offset, length);
+    return std::make_shared<ProbeWarmHandle>(&_owner->live_warm_handles);
 }
 
 // Each block gets its own byte so a read that lands on the wrong offset is visible.
@@ -307,6 +339,92 @@ TEST(VectorIndexFileReaderTest, OpenAndReadFailuresBothReturnMinusOne) {
     fs->fail_read.store(false);
 
     EXPECT_EQ(16, reader->ReadAt(0, buf.data(), 16));
+}
+
+// Reads the whole file front to back in |chunk| byte reads and checks every byte.
+void read_through(VectorIndexFileReader* reader, std::string_view payload, int64_t chunk) {
+    std::string buf;
+    for (int64_t pos = 0; pos < static_cast<int64_t>(payload.size()); pos += chunk) {
+        const int64_t n = std::min<int64_t>(chunk, payload.size() - pos);
+        buf.resize(n);
+        ASSERT_EQ(n, reader->Read(buf.data(), n));
+        ASSERT_TRUE(buf == payload.substr(pos, n)) << "at " << pos;
+    }
+}
+
+// The initial load reads the file front to back in small reads. With read-ahead on, Read() keeps fills started a
+// window ahead of its position, half a window at a time, and the fills together cover the file once.
+TEST(VectorIndexFileReaderTest, LoadReadAheadKeepsFillsAhead) {
+    constexpr int64_t kWindow = VectorIndexFileReader::kLoadReadAheadBytes;
+    constexpr int kBlockSize = 1024 * 1024;
+    const int blocks = static_cast<int>(kWindow * 3 / 2 / kBlockSize);
+    auto fs = std::make_shared<ProbeFileSystem>(make_payload(blocks, kBlockSize));
+    fs->support_warm.store(true);
+    ASSIGN_OR_ABORT(auto reader, VectorIndexFileReader::open(FileInfo{.path = "/probe/index.vi", .fs = fs}));
+    reader->enable_load_read_ahead();
+    const int64_t size = reader->GetSize();
+
+    // The first read starts the first window.
+    std::string head(8, '\0');
+    ASSERT_EQ(8, reader->Read(head.data(), 8));
+    ASSERT_EQ(1u, fs->warm_calls.size());
+    EXPECT_EQ(0, fs->warm_calls[0].first);
+    EXPECT_EQ(static_cast<size_t>(8 + kWindow), fs->warm_calls[0].second);
+
+    reader->Seek(0);
+    read_through(reader.get(), fs->payload(), 64 * 1024);
+    // One more fill, started once the reads came within half a window of the end of the first, reaches the end.
+    ASSERT_EQ(2u, fs->warm_calls.size());
+    EXPECT_EQ(static_cast<int64_t>(fs->warm_calls[0].second), fs->warm_calls[1].first);
+    EXPECT_EQ(size, fs->warm_calls[1].first + static_cast<int64_t>(fs->warm_calls[1].second));
+    EXPECT_EQ(2, fs->live_warm_handles.load());
+
+    // The load is done: the fills are no longer wanted.
+    reader->release_load_file();
+    EXPECT_EQ(0, fs->live_warm_handles.load());
+}
+
+// A read larger than the window starts a fill for all of it and a window beyond.
+TEST(VectorIndexFileReaderTest, LoadReadAheadCoversALargeRead) {
+    constexpr int64_t kWindow = VectorIndexFileReader::kLoadReadAheadBytes;
+    constexpr int kBlockSize = 1024 * 1024;
+    const int blocks = static_cast<int>(kWindow * 3 / kBlockSize);
+    auto fs = std::make_shared<ProbeFileSystem>(make_payload(blocks, kBlockSize));
+    fs->support_warm.store(true);
+    ASSIGN_OR_ABORT(auto reader, VectorIndexFileReader::open(FileInfo{.path = "/probe/index.vi", .fs = fs}));
+    reader->enable_load_read_ahead();
+
+    std::string buf(16, '\0');
+    ASSERT_EQ(16, reader->Read(buf.data(), 16));
+    buf.resize(kWindow + kWindow / 2);
+    ASSERT_EQ(static_cast<int64_t>(buf.size()), reader->Read(buf.data(), buf.size()));
+    ASSERT_TRUE(buf == fs->payload().substr(16, buf.size()));
+    ASSERT_EQ(2u, fs->warm_calls.size());
+    EXPECT_EQ(16 + kWindow, fs->warm_calls[1].first);
+    EXPECT_EQ(16 + static_cast<int64_t>(buf.size()) + kWindow,
+              fs->warm_calls[1].first + static_cast<int64_t>(fs->warm_calls[1].second));
+}
+
+// Read-ahead is off unless the loader asks for it, and a file that cannot warm is read as before, without asking
+// again on every read.
+TEST(VectorIndexFileReaderTest, LoadReadAheadIsOnlyAHint) {
+    auto fs = std::make_shared<ProbeFileSystem>(make_payload(4, 4096));
+    fs->support_warm.store(true);
+    {
+        ASSIGN_OR_ABORT(auto reader, VectorIndexFileReader::open(FileInfo{.path = "/probe/index.vi", .fs = fs}));
+        read_through(reader.get(), fs->payload(), 100);
+        EXPECT_TRUE(fs->warm_calls.empty());
+    }
+
+    fs->support_warm.store(false);
+    ASSIGN_OR_ABORT(auto reader, VectorIndexFileReader::open(FileInfo{.path = "/probe/index.vi", .fs = fs}));
+    reader->enable_load_read_ahead();
+    const int reads_before = fs->read_count();
+    read_through(reader.get(), fs->payload(), 100);
+    EXPECT_GT(fs->read_count(), reads_before);
+    EXPECT_EQ(1, fs->warm_attempts.load());
+    EXPECT_TRUE(fs->warm_calls.empty());
+    EXPECT_EQ(0, fs->live_warm_handles.load());
 }
 
 // The factory normally hands the size down, but it skips opening the file on a cache hit;

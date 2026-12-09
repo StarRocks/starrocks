@@ -40,11 +40,13 @@
 #include <stdexcept>
 
 #include "base/utility/defer_op.h"
+#include "common/config_lake_fwd.h"
 #include "common/config_vector_index_fwd.h"
 #include "common/runtime_profile.h"
 #include "common/status.h"
 #include "common/statusor.h"
 #include "fs/fs.h"
+#include "fs/remote_read_context.h"
 #include "runtime/current_thread.h"
 #include "runtime/mem_tracker.h"
 #include "runtime/runtime_env.h"
@@ -77,6 +79,14 @@ void apply_index_reader_cache_options(tenann::IndexMeta* meta) {
     }
 }
 
+// An IVFPQ index in block-cache mode reads only its head when it loads, and its inverted lists when a search needs
+// them; every other index reads the whole file.
+bool load_reads_whole_file(const tenann::IndexMeta& meta) {
+    const auto& options = meta.index_reader_options();
+    const auto& key = tenann::IndexReaderOptions::cache_index_block_key;
+    return !(options.is_object() && options.contains(key) && options[key].is_boolean() && options[key].get<bool>());
+}
+
 StatusOr<tenann::IndexRef> load_vector_index(const tenann::IndexMeta& meta, const FileInfo& vi_file,
                                              VectorIndexCache& vector_index_cache, MemTracker* tracker,
                                              OlapReaderStatistics& stats) {
@@ -92,6 +102,9 @@ StatusOr<tenann::IndexRef> load_vector_index(const tenann::IndexMeta& meta, cons
                 return opened_or.status();
             }
             external_file_reader = std::shared_ptr<VectorIndexFileReader>(opened_or.value().release());
+            if (config::lake_scan_warm_index && remote_io_scheduler_enabled() && load_reads_whole_file(meta)) {
+                external_file_reader->enable_load_read_ahead();
+            }
         }
 
         auto reader = tenann::IndexFactory::CreateReaderFromMeta(meta);
