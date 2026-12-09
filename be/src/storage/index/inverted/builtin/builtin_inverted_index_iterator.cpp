@@ -267,7 +267,6 @@ Status BuiltinInvertedIndexIterator::_wildcard_query(const Slice* search_query, 
 
         Buffer<rowid_t> hit_rowids(upper.first - lower.first);
         std::iota(hit_rowids.begin(), hit_rowids.end(), lower.first);
-        _prefetch_bitmaps(hit_rowids);
         RETURN_IF_ERROR(_bitmap_itr->read_union_bitmap(hit_rowids, bitmap));
         return Status::OK();
     }
@@ -382,7 +381,8 @@ Status BuiltinInvertedIndexIterator::_wildcard_query(const Slice* search_query, 
         ASSIGN_OR_RETURN(hit_rowids, _bitmap_itr->filter_dict_by_predicate(&filtered_key_words, predicate));
         _stats->gin_predicate_dict_filtered = filtered_key_words.cardinality() - hit_rowids.size();
     }
-    _prefetch_bitmaps(hit_rowids);
+    // The bitmaps of a wildcard are not asked for ahead: a pattern can match many terms, and their pages, asked for
+    // at once ahead of the scan's own reads, delayed those reads more than they shortened the lookup.
     return _bitmap_itr->read_union_bitmap(hit_rowids, bitmap);
 }
 
