@@ -382,6 +382,9 @@ private:
                 }
             }
             inverted_index_iterators.clear();
+            // Filled by the inverted-index stage from the predicates it erased. A reused scan that skips that
+            // stage keeps the full predicate tree, so it must not prune those predicates' columns.
+            prune_cols_candidate_by_inverted_index.clear();
             has_fallback_predicates = false;
             has_inverted_index = false;
         }
@@ -1417,6 +1420,9 @@ Status SegmentIterator::_init_reused_scan() {
     if (_inverted_index_ctx) {
         _inverted_index_ctx->cleanup();
     }
+    // Describes the previous scan's predicate tree. A reused scan that reruns the inverted index sets it
+    // again; one that applies a prepared scan range skips that stage and must not inherit it.
+    _gin_resolved_predicates = false;
     // Rebuilt from the reuse-time delete predicates by _get_row_ranges_by_zone_map; that population uses
     // map::insert (no overwrite), so a stale entry would make _apply_del_predicate's prune use the old
     // predicate values. Clear it so the reused scan re-groups against the current predicates.
