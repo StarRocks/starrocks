@@ -26,7 +26,6 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsDeadline;
 import com.starrocks.type.IntegerType;
 import io.delta.kernel.data.FilteredColumnarBatch;
-import io.delta.kernel.data.Row;
 import io.delta.kernel.engine.Engine;
 import io.delta.kernel.internal.ScanBuilderImpl;
 import io.delta.kernel.internal.ScanImpl;
@@ -89,7 +88,7 @@ public class DeltaLakeStatisticsDeadlineTest {
         }
     }
 
-    private static CloseableIterator<Row> noRows() {
+    private static <T> CloseableIterator<T> empty() {
         return new CloseableIterator<>() {
             @Override
             public boolean hasNext() {
@@ -97,7 +96,7 @@ public class DeltaLakeStatisticsDeadlineTest {
             }
 
             @Override
-            public Row next() {
+            public T next() {
                 throw new NoSuchElementException();
             }
 
@@ -129,13 +128,22 @@ public class DeltaLakeStatisticsDeadlineTest {
         Mockito.when(scanBuilder.withFilter(Mockito.any())).thenReturn(scanBuilder);
         Mockito.when(scanBuilder.build()).thenReturn(scan);
         FilteredColumnarBatch batch = Mockito.mock(FilteredColumnarBatch.class);
-        Mockito.when(batch.getRows()).thenAnswer(invocation -> noRows());
+        Mockito.when(batch.getRows()).thenAnswer(invocation -> empty());
         SlowEmptyBatches batches = new SlowEmptyBatches(batch);
-        Mockito.when(scan.getScanFiles(engine, true)).thenReturn(batches);
+        // the first scan, with no batches, only warms up
+        Mockito.when(scan.getScanFiles(engine, true)).thenReturn(empty(), batches);
 
         Method build = DeltaLakeMetadata.class.getDeclaredMethod("buildFileScanTaskIterator", Table.class,
                 ScalarOperator.class, boolean.class, ScanStatsDeadline.class);
         build.setAccessible(true);
+        // A cold first pass (class loading, the Hadoop filesystem access setup) can outlast a 50 ms deadline before
+        // the iterator opens the batches at all, so it would throw without ever reading or closing them. Run that
+        // pass once without a deadline first.
+        try (CloseableIterator<?> warmUp = (CloseableIterator<?>) build.invoke(metadata, table,
+                ConstantOperator.TRUE, false, ScanStatsDeadline.NONE)) {
+            Assertions.assertFalse(warmUp.hasNext());
+        }
+
         @SuppressWarnings("unchecked")
         CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> iterator =
                 (CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>>) build.invoke(metadata, table,
