@@ -23,14 +23,11 @@
 #include <string>
 #include <vector>
 
-<<<<<<< HEAD
-=======
 #include "column/column_helper.h"
 #include "column/variant_column.h"
-#include "column/variant_encoder.h"
-#include "common/config_exec_fwd.h"
->>>>>>> 3b8d616 ([BugFix] Register max_by / min_by with a VARIANT value (#86040))
 #include "exprs/agg/base_aggregate_test.h"
+#include "util/json.h"
+#include "util/variant_encoder.h"
 
 namespace starrocks {
 // adaptor to TypeDescriptor
@@ -548,7 +545,9 @@ static void test_max_min_by_variant_helper(FunctionContext* ctx, const char* nam
     std::vector<std::string> jsons{R"({"a": 1, "b": "x"})", R"("text")", R"([1, 2, null])"};
     std::vector<VariantRowValue> rows;
     for (const auto& json : jsons) {
-        auto row = VariantEncoder::encode_json_text_to_variant(json);
+        auto parsed = JsonValue::parse(json);
+        ASSERT_TRUE(parsed.ok());
+        auto row = VariantEncoder::encode_json_to_variant(parsed.value());
         ASSERT_TRUE(row.ok());
         rows.emplace_back(std::move(row.value()));
     }
@@ -566,8 +565,7 @@ static void test_max_min_by_variant_helper(FunctionContext* ctx, const char* nam
     ASSERT_TRUE(expected_json.ok());
     auto check = [&](const VariantColumn* result) {
         ASSERT_EQ(1, result->size());
-        VariantRowValue buffer;
-        const VariantRowValue* value = result->get_row_value(0, &buffer);
+        const VariantRowValue* value = result->get_object(0);
         ASSERT_NE(nullptr, value);
         auto json = value->to_json();
         ASSERT_TRUE(json.ok());
