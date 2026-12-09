@@ -16,6 +16,7 @@ package com.starrocks.sql.optimizer.rule.transformation;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.starrocks.analysis.BinaryType;
 import com.starrocks.analysis.Expr;
 import com.starrocks.analysis.HintNode;
 import com.starrocks.analysis.JoinOperator;
@@ -27,16 +28,8 @@ import com.starrocks.catalog.TableFunction;
 import com.starrocks.catalog.Type;
 import com.starrocks.common.Pair;
 import com.starrocks.connector.exception.StarRocksConnectorException;
-<<<<<<< HEAD
 import com.starrocks.sql.common.ErrorType;
 import com.starrocks.sql.common.StarRocksPlannerException;
-=======
-import com.starrocks.sql.ast.HintNode;
-import com.starrocks.sql.ast.JoinOperator;
-import com.starrocks.sql.ast.expression.BinaryType;
-import com.starrocks.sql.ast.expression.ExprUtils;
-import com.starrocks.sql.common.TypeManager;
->>>>>>> ade312c ([BugFix] Do not salt a null-safe join key in the skew join rewrite (#86402))
 import com.starrocks.sql.optimizer.JoinHelper;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
@@ -157,30 +150,13 @@ public class SkewJoinOptimizeRule extends TransformationRule {
             } else {
                 skewJoinColumn = rightColumn;
             }
-<<<<<<< HEAD
-            if (!leftChildStats.getColumnStatistics().containsKey(skewJoinColumn)) {
-                continue;
-=======
             if (isNullSafeEqual(equalConj)) {
                 // A NULL key must match NULL on the other side of a null-safe join, but the salting gives NULL a
                 // random salt on the skew side and 0 on the other side, so salting this key would lose NULL rows.
                 continue;
             }
-            final var leftCol = (ColumnRefOperator) equalConj.getChild(0);
-            final var rightCol = (ColumnRefOperator) equalConj.getChild(1);
-            final var otherColumn = columnOpt.get().equals(leftCol) ? rightCol : leftCol;
-            skewedPredicates.add(new PredicateSkewInfo(columnOpt.get(), otherColumn, skewInfoOpt.get()));
-        }
-
-        for (final var skewPredicate : skewedPredicates) {
-            final var skewJoinColumn = skewPredicate.column();
-            final var skewInfo = skewPredicate.skewInfo();
-
-            List<ScalarOperator> skewValues = Lists.newArrayList();
-            if (skewInfo.hasNullSkew()) {
-                // Add a special skew value for NULLs
-                skewValues.add(ConstantOperator.createNull(skewJoinColumn.getType()));
->>>>>>> ade312c ([BugFix] Do not salt a null-safe join key in the skew join rewrite (#86402))
+            if (!leftChildStats.getColumnStatistics().containsKey(skewJoinColumn)) {
+                continue;
             }
             final var skewColumnStats = leftChildStats.getColumnStatistic(skewJoinColumn);
 
