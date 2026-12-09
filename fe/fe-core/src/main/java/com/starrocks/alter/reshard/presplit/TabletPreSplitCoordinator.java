@@ -418,13 +418,9 @@ public final class TabletPreSplitCoordinator {
      * the inner helper still updates the latency histogram and bumps the
      * hard-cap counter on timeout.
      *
-     * <p>Used by both load-kind hooks ({@link InsertPreSplitHook} for INSERT and
-     * {@link BrokerLoadPreSplitHook} for Broker Load). Sync-await is deadlock-safe in both
-     * cases — INSERT runs the hook before {@code StatementPlanner.plan()}
-     * begins the load txn; Broker Load defers {@code BrokerLoadJob.beginTxn}
-     * until after the hook returns. In neither case can the reshard daemon's
-     * cleanup-phase {@code isPreviousTransactionsFinished} wait include the
-     * not-yet-allocated load txn.
+     * <p>Used by the INSERT hook ({@link InsertPreSplitHook}), which runs before
+     * {@code StatementPlanner.plan()} begins the load txn. Broker Load waits only for the
+     * layout, through {@link #awaitCombinedJobLayoutReadyAllowingFallback}.
      *
      * @param loadKind      which integration path is calling — supplies the
      *                      operator-facing display name for log messages.
@@ -485,10 +481,12 @@ public final class TabletPreSplitCoordinator {
     }
 
     /**
-     * Dynamic overwrite already owns a transaction. Wait only for its durable writable layout,
-     * so callers on disjoint partitions cannot wait for each other's idle transaction in CLEANING.
+     * Wait only for the job's durable writable layout, not for the end of CLEANING. Dynamic overwrite
+     * calls it because it already owns a transaction, so callers on disjoint partitions cannot wait for
+     * each other's idle transaction in CLEANING. Broker Load calls it because it begins its transaction
+     * only after this returns, and needs nothing from CLEANING.
      * The lease must be the original submitted job's admission lease, never one captured at wait start.
-     * Every exit revokes the idle transaction's cleanup exclusion before the caller replans and writes.
+     * Every exit revokes the idle transaction's cleanup exclusion (if any) before the caller replans and writes.
      */
     public static void awaitCombinedJobLayoutReadyAllowingFallback(
             LoadKind loadKind, OlapTable olapTable, TabletReshardJob combinedJob,

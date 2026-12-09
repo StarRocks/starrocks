@@ -56,15 +56,13 @@ import java.util.function.BooleanSupplier;
  * the INSERT hook ({@link InsertPreSplitHook}).
  *
  * <p>The hook resolves the Broker Load source into a {@link PreSplitFlow.Prepared}
- * bundle and hands control to {@link PreSplitFlow#dispatch}, which sync-awaits the
- * reshard daemon's {@code FINISHED} transition on both the single-partition and
- * multi-partition paths. Both are fail-safe: on timeout / abort / wait failure the
- * flow logs and proceeds against whatever tablet layout is currently visible — never
- * aborts the triggering load. Sync-await is deadlock-safe here specifically
- * because {@code BrokerLoadJob.unprotectedExecute()} defers {@code beginTxn}
- * until <b>after</b> the hook returns, so the reshard daemon's cleanup-phase
- * {@code isPreviousTransactionsFinished(endTransactionId, ...)} wait cannot
- * include the not-yet-allocated {@code T_load}.
+ * bundle and hands control to {@link PreSplitFlow#dispatch}, which waits on both the
+ * single-partition and multi-partition paths until the reshard job's new layout is
+ * installed, not until the job finishes (see {@code PreSplitFlow.waitsOnlyForLayout}).
+ * The wait is fail-safe: on timeout / abort / wait failure the flow logs and the
+ * load proceeds against whatever tablet layout is currently visible — never aborts
+ * the triggering load. If this FE loses its leader lease during the wait, the load
+ * begins no transaction and stays PENDING for the next leader.
  *
  * <p>Sampler-executor selection is delegated to
  * {@link DefaultPreSplitPipeline#forLoadKind}: meta tier uses

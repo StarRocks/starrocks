@@ -352,10 +352,29 @@ final class PreSplitFlow {
         if (outcome instanceof PreSplitOutcome.Submitted submitted) {
             if (submitted.preparedJob().payload() instanceof TabletReshardJob reshardJob) {
                 PreSplitProfile.recordReshardJobId(reshardJob.getJobId());
+                if (waitsOnlyForLayout(loadKind)) {
+                    TabletPreSplitCoordinator.awaitCombinedJobLayoutReadyAllowingFallback(
+                            loadKind, gateTarget.olapTable(), reshardJob, shouldAbort,
+                            reshardJob.getAdmissionLease());
+                    return;
+                }
             }
             TabletPreSplitCoordinator.awaitFinishedAllowingFallback(
                     loadKind, gateTarget.olapTable(), pipeline, submitted.preparedJob(), shouldAbort);
         }
+    }
+
+    /**
+     * Whether the load needs only the new layout of the partitions it splits, rather than the end of the job.
+     *
+     * <p>After a successful wait, the new layout of those partitions is installed and journaled. Broker Load begins
+     * its transaction only after the hook returns and plans under a fresh database READ lock, so for those partitions
+     * it writes only the new tablets. It does not need the end of CLEANING, which waits for every earlier
+     * transaction on the table, including long loads into other partitions. INSERT also begins its transaction after
+     * the hook, but keeps waiting for the end of the job here.
+     */
+    private static boolean waitsOnlyForLayout(LoadKind loadKind) {
+        return loadKind == LoadKind.BROKER_LOAD;
     }
 
     private static void runMultiPartitionFlow(
@@ -418,7 +437,7 @@ final class PreSplitFlow {
         PreSplitProfile.recordOutcome(outcome);
         if (outcome instanceof PreSplitOutcome.SubmittedCombined submittedCombined) {
             PreSplitProfile.recordReshardJobId(submittedCombined.combinedJob().getJobId());
-            if (overwriteTransactionId > 0) {
+            if (overwriteTransactionId > 0 || waitsOnlyForLayout(loadKind)) {
                 TabletPreSplitCoordinator.awaitCombinedJobLayoutReadyAllowingFallback(
                         loadKind, table, submittedCombined.combinedJob(), shouldAbort,
                         submittedCombined.combinedJob().getAdmissionLease());
