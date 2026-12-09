@@ -1,17 +1,17 @@
 -- name: test_nested_geo_sync_mv @native
-CREATE TABLE src(id INT NOT NULL, wkt VARCHAR(80))
+CREATE TABLE src_${uuid0}(id INT NOT NULL, wkt VARCHAR(80))
 DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1');
-INSERT INTO src VALUES (1, 'POINT (1 2)');
+INSERT INTO src_${uuid0} VALUES (1, 'POINT (1 2)');
 
 CREATE MATERIALIZED VIEW mv_geo_len AS
-SELECT id, length(ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1])) AS n FROM src;
+SELECT id, length(ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1])) AS n FROM src_${uuid0};
 function: wait_table_rollup_finish()
-INSERT INTO src VALUES (2, 'POINT (123 45)');
+INSERT INTO src_${uuid0} VALUES (2, 'POINT (123 45)');
 
-function: assert_explain_contains("SELECT id, length(ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1])) AS n FROM src ORDER BY id", "rollup: mv_geo_len")
-SELECT id, length(ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1])) AS n FROM src ORDER BY id;
+function: assert_explain_contains("SELECT id, length(ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1])) AS n FROM src_${uuid0} ORDER BY id", "rollup: mv_geo_len")
+SELECT id, length(ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1])) AS n FROM src_${uuid0} ORDER BY id;
 SET enable_materialized_view_rewrite = false;
 SET enable_sync_materialized_view_rewrite = false;
-function: assert_explain_contains("SELECT id, length(ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1])) AS n FROM src ORDER BY id", "rollup: src")
-SELECT id, length(ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1])) AS n FROM src ORDER BY id;
-DROP TABLE src;
+function: assert_explain_contains("SELECT id, length(ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1])) AS n FROM src_${uuid0} ORDER BY id", "rollup: src_${uuid0}")
+SELECT id, length(ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1])) AS n FROM src_${uuid0} ORDER BY id;
+DROP TABLE src_${uuid0};
