@@ -2359,6 +2359,9 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
 
     // The row count already reflects the removed partition conjuncts, but their columns still get the refinement the
     // conjuncts imply (an IN list caps the NDV, a range narrows min/max), as estimated with the whole predicate.
+    // A range does not cap the NDV: the estimate fits it to the rows the range keeps of the column's whole range
+    // (ANALYZE's table-wide range, or the bounds of a partly kept partition), which the row count already applied, so
+    // such a column keeps the NDV the kept conjuncts leave it, capped at the scan's rows.
     private Statistics keepRemovedPredicateColumnStatistics(ScalarOperator predicate, ScalarOperator kept,
                                                             Statistics scanStatistics, Statistics estimated) {
         List<ScalarOperator> keptConjuncts = Utils.extractConjuncts(kept);
@@ -2374,13 +2377,27 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         Statistics filtered = estimateStatistics(ImmutableList.of(predicate), scanStatistics);
         Statistics.Builder builder = Statistics.buildFrom(estimated);
         for (Map.Entry<ColumnRefOperator, ColumnStatistic> entry : filtered.getColumnStatistics().entrySet()) {
-            if (removedColumns.contains(entry.getKey())) {
-                builder.addColumnStatistic(entry.getKey(), entry.getValue());
+            if (!removedColumns.contains(entry.getKey())) {
+                continue;
             }
+            ColumnStatistic narrowed = entry.getValue();
+            ColumnStatistic keptColumn = estimated.getColumnStatistics().get(entry.getKey());
+            if (keptColumn != null && !keptColumn.isUnknown() && !narrowed.isUnknown()
+                    && onlyRangesRemoved(predicate, keptConjuncts, entry.getKey())) {
+                // a range narrowed to a single value leaves one distinct value (a string column's min/max are a
+                // placeholder, not its range)
+                double ndv = !entry.getKey().getType().isStringType()
+                        && narrowed.getMinValue() == narrowed.getMaxValue()
+                        && Double.isFinite(narrowed.getMinValue()) ? 1
+                        : Math.max(1, Math.min(keptColumn.getDistinctValuesCount(), estimated.getOutputRowCount()));
+                narrowed = ColumnStatistic.buildFrom(narrowed).setDistinctValuesCount(ndv).build();
+            }
+            builder.addColumnStatistic(entry.getKey(), narrowed);
         }
         return builder.build();
     }
 
+<<<<<<< HEAD
     // Iceberg prunes by partition transform: a conjunct on the source column of a bucket / truncate / time transform
     // only narrows the row count to whole transformed partitions (a range on a bucket column does not prune at all),
     // so only conjuncts on columns that are identity-partitioned in every partition spec are removed. Conjuncts the
@@ -2396,6 +2413,34 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
             nativeTable = table.getNativeTable();
         } catch (Exception e) {
             return null;
+=======
+    // Whether every removed conjunct on `column` is a range comparison of it (`<`, `<=`, `>`, `>=`).
+    private static boolean onlyRangesRemoved(ScalarOperator predicate, List<ScalarOperator> keptConjuncts,
+                                             ColumnRefOperator column) {
+        boolean any = false;
+        for (ScalarOperator conjunct : Utils.extractConjuncts(predicate)) {
+            if (keptConjuncts.contains(conjunct) || !conjunct.getUsedColumns().contains(column)) {
+                continue;
+            }
+            if (!(conjunct instanceof BinaryPredicateOperator binary) || !binary.getBinaryType().isRange()) {
+                return false;
+            }
+            any = true;
+        }
+        return any;
+    }
+
+    // The scan statistics with the columns of the conjuncts the per-partition ANALYZE rows handled narrowed to what
+    // those conjuncts select, without filtering the rows again: their range, no NULL (a comparison or IN drops it),
+    // NDV capped at the rows and at the values an equality or IN allows, and no whole-table histogram, which would
+    // apply table-wide fractions to the already filtered rows when the kept conjuncts are estimated.
+    private Statistics narrowRemovedPredicateColumns(ScalarOperator predicate, ScalarOperator kept,
+                                                     Statistics scanStatistics) {
+        List<ScalarOperator> keptConjuncts = Utils.extractConjuncts(kept);
+        ColumnRefSet removedColumns = removedColumns(predicate, keptConjuncts);
+        if (removedColumns.isEmpty()) {
+            return scanStatistics;
+>>>>>>> e48b338 ([BugFix] Keep the NDV of a partition column whose range the scan row count already applied (#86323))
         }
         if (nativeTable == null) {
             return null;
