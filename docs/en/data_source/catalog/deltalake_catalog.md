@@ -145,6 +145,7 @@ StarRocks maps the warehouse directory to databases and tables as follows. This 
 - Directories whose names start with `_` or `.` are ignored.
 - Tables are not discovered recursively. A Delta Lake table that is nested deeper, or that sits directly under the warehouse, is not visible.
 - Database and table names are the directory names, and are case-sensitive.
+- Directory names are used as-is. In the default Spark warehouse layout (`<warehouse>/<database>.db/<table>/`), a database appears with the `.db` suffix, for example `sales.db`. Enclose such names in backticks in SQL statements, for example ``SELECT * FROM delta_fs.`sales.db`.orders``.
 
 For example, with `"deltalake.catalog.warehouse" = "s3://bucket/warehouse"`:
 
@@ -152,6 +153,7 @@ For example, with `"deltalake.catalog.warehouse" = "s3://bucket/warehouse"`:
 | ------------------------------------------- | -------------------------- |
 | `s3://bucket/warehouse/sales/`              | Database `sales`           |
 | `s3://bucket/warehouse/sales/orders/_delta_log/` | Table `sales.orders`  |
+| `s3://bucket/warehouse/sales.db/orders/_delta_log/` | Table `` `sales.db`.orders `` |
 | `s3://bucket/warehouse/sales/raw/region/orders/_delta_log/` | Not visible (nested too deep) |
 | `s3://bucket/warehouse/orders/_delta_log/`  | Not visible (no database)  |
 
