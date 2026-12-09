@@ -32,6 +32,7 @@
 
 #include <benchmark/benchmark.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <random>
@@ -41,6 +42,7 @@
 #include <immintrin.h>
 #endif
 
+#include "base/simd/filter.h"
 #include "base/simd/simd.h"
 #include "base/simd/simd_utils.h"
 
@@ -367,6 +369,187 @@ BENCHMARK_TEMPLATE(do_FillDefault, int64_t, fill_default_hoist<int64_t>)
         ->Arg(10)
         ->Arg(50)
         ->Arg(90);
+
+// ---- SIMD::Filter::filter_range stream compaction ---------------------------------------
+// Pre-generate a ring of 16 distinct 4096-row selector arrays (64 KB total = 65,536 rows)
+// and rotate across iterations so the CPU branch predictor cannot memorize a single 4096-row pattern.
+constexpr size_t kSelectorRingSize = 16;
+
+static std::vector<std::vector<uint8_t>> make_filter_selector_ring(size_t n, int keep_pct, int cluster, uint64_t seed) {
+    std::vector<std::vector<uint8_t>> ring(kSelectorRingSize, std::vector<uint8_t>(n));
+    const size_t run = cluster > 0 ? static_cast<size_t>(cluster) : 1;
+    for (size_t r = 0; r < kSelectorRingSize; ++r) {
+        std::mt19937_64 rng(seed + r * 10007);
+        std::uniform_int_distribution<int> dist(0, 99);
+        for (size_t i = 0; i < n; i += run) {
+            const uint8_t keep = dist(rng) < keep_pct ? 1 : 0;
+            const size_t len = std::min(run, n - i);
+            std::fill_n(&ring[r][i], len, keep);
+        }
+    }
+    return ring;
+}
+
+template <typename T, bool InPlace>
+static void run_filter_range_bench(benchmark::State& state) {
+    const int keep_pct = static_cast<int>(state.range(0));
+    const int cluster = static_cast<int>(state.range(1));
+    std::vector<T> src(kChunk);
+    for (size_t i = 0; i < kChunk; ++i) src[i] = static_cast<T>(i * 2654435761ull + 1);
+    std::vector<T> dst;
+    if constexpr (!InPlace) {
+        dst.resize(kChunk);
+    }
+    const auto sel_ring = make_filter_selector_ring(kChunk, keep_pct, cluster, 42);
+    size_t idx = 0;
+    for (auto _ : state) {
+        const auto& sel = sel_ring[(idx++) & (kSelectorRingSize - 1)];
+        T* dst_ptr = InPlace ? src.data() : dst.data();
+        size_t n = SIMD::Filter::filter_range(dst_ptr, src.data(), sel.data(), 0, kChunk);
+        benchmark::DoNotOptimize(n);
+        benchmark::DoNotOptimize(dst_ptr);
+        benchmark::ClobberMemory();
+    }
+    state.SetItemsProcessed(state.iterations() * kChunk);
+    state.SetBytesProcessed(state.iterations() * kChunk * sizeof(T));
+}
+
+template <typename T>
+static void BM_SimdFilterRange(benchmark::State& state) {
+    run_filter_range_bench<T, false>(state);
+}
+
+template <typename T>
+static void BM_SimdFilterRange_InPlace(benchmark::State& state) {
+    run_filter_range_bench<T, true>(state);
+}
+
+BENCHMARK_TEMPLATE(BM_SimdFilterRange, uint32_t)->ArgsProduct({{0, 1, 5, 10, 25, 50, 75, 90, 99, 100}, {0, 16, 32}});
+BENCHMARK_TEMPLATE(BM_SimdFilterRange, uint64_t)->ArgsProduct({{0, 1, 5, 10, 25, 50, 75, 90, 99, 100}, {0, 16, 32}});
+BENCHMARK_TEMPLATE(BM_SimdFilterRange_InPlace, uint32_t)->ArgsProduct({{0, 1, 5, 10, 50, 90, 100}, {0, 16}});
+BENCHMARK_TEMPLATE(BM_SimdFilterRange_InPlace, uint64_t)->ArgsProduct({{0, 1, 5, 10, 50, 90, 100}, {0, 16}});
+
+#if defined(__ARM_NEON) && defined(__aarch64__)
+template <typename T, size_t (*Kernel)(T*, const T*, const uint8_t*, size_t, size_t)>
+static void BM_SimdFilterKernel(benchmark::State& state) {
+    const int keep_pct = static_cast<int>(state.range(0));
+    const int cluster = static_cast<int>(state.range(1));
+    std::vector<T> src(kChunk), dst(kChunk);
+    for (size_t i = 0; i < kChunk; ++i) src[i] = static_cast<T>(i * 2654435761ull + 1);
+    const auto sel_ring = make_filter_selector_ring(kChunk, keep_pct, cluster, 42);
+    size_t idx = 0;
+    for (auto _ : state) {
+        const auto& sel = sel_ring[(idx++) & (kSelectorRingSize - 1)];
+        size_t n = Kernel(dst.data(), src.data(), sel.data(), 0, kChunk);
+        benchmark::DoNotOptimize(n);
+        benchmark::DoNotOptimize(dst.data());
+        benchmark::ClobberMemory();
+    }
+    state.SetItemsProcessed(state.iterations() * kChunk);
+    state.SetBytesProcessed(state.iterations() * kChunk * sizeof(T));
+}
+
+BENCHMARK_TEMPLATE(BM_SimdFilterKernel, uint32_t, SIMD::Filter::detail::compress_neon_w4)
+        ->ArgsProduct({{0, 1, 5, 10, 25, 50, 75, 90, 99, 100}, {0, 16, 32}});
+BENCHMARK_TEMPLATE(BM_SimdFilterKernel, uint64_t, SIMD::Filter::detail::compress_neon_w8)
+        ->ArgsProduct({{0, 1, 5, 10, 25, 50, 75, 90, 99, 100}, {0, 16, 32}});
+#endif
+
+#if defined(__x86_64__)
+template <typename T, size_t (*Kernel)(T*, const T*, const uint8_t*, size_t, size_t)>
+static void BM_SimdFilterKernelAvx2(benchmark::State& state) {
+    if (!__builtin_cpu_supports("avx2")) {
+        state.SkipWithError("AVX2 is not supported on this CPU");
+        return;
+    }
+    const int selectivity = static_cast<int>(state.range(0));
+    const int cluster = static_cast<int>(state.range(1));
+
+    auto ring = make_filter_selector_ring(kChunk, selectivity, cluster, 0x12345678ULL);
+
+    std::vector<T> src(kChunk);
+    for (size_t i = 0; i < kChunk; ++i) {
+        src[i] = static_cast<T>(i * 31 + 7);
+    }
+    std::vector<T> dst(kChunk, 0);
+
+    size_t ring_idx = 0;
+    size_t total_retained = 0;
+    for (auto _ : state) {
+        const uint8_t* selector = ring[ring_idx].data();
+        size_t retained = Kernel(dst.data(), src.data(), selector, 0, kChunk);
+        total_retained += retained;
+        benchmark::DoNotOptimize(dst.data());
+        ring_idx = (ring_idx + 1) & (kSelectorRingSize - 1);
+    }
+    benchmark::DoNotOptimize(total_retained);
+    state.SetBytesProcessed(int64_t(state.iterations()) * int64_t(kChunk * sizeof(T)));
+    state.SetItemsProcessed(int64_t(state.iterations()) * int64_t(kChunk));
+}
+
+static void SimdFilterKernelArgs(benchmark::Benchmark* b) {
+    // cluster = 0 is random per-element; 7, 13, and 16 test clustered runs that cross 4/8-lane sub-group
+    // and 32-row batch boundaries (avoiding cluster = 32 aligned to from = 0, where every 32-row batch is
+    // trivially all-zero or all-one).
+    for (int cluster : {0, 7, 13, 16}) {
+        for (int sel : {0, 1, 5, 10, 20, 25, 30, 40, 50, 60, 70, 75, 80, 90, 99, 100}) {
+            b->Args({sel, cluster});
+        }
+    }
+}
+
+BENCHMARK_TEMPLATE(BM_SimdFilterKernelAvx2, uint32_t, SIMD::Filter::detail::scan_avx2_baseline_w4)
+        ->Name("BM_SimdFilterKernel_scan_avx2_baseline_w4")
+        ->Apply(SimdFilterKernelArgs);
+
+BENCHMARK_TEMPLATE(BM_SimdFilterKernelAvx2, uint32_t, SIMD::Filter::detail::compress_avx2_w4)
+        ->Name("BM_SimdFilterKernel_compress_avx2_w4")
+        ->Apply(SimdFilterKernelArgs);
+
+BENCHMARK_TEMPLATE(BM_SimdFilterKernelAvx2, uint64_t, SIMD::Filter::detail::scan_avx2_baseline_w8)
+        ->Name("BM_SimdFilterKernel_scan_avx2_baseline_w8")
+        ->Apply(SimdFilterKernelArgs);
+
+BENCHMARK_TEMPLATE(BM_SimdFilterKernelAvx2, uint64_t, SIMD::Filter::detail::compress_avx2_w8)
+        ->Name("BM_SimdFilterKernel_compress_avx2_w8")
+        ->Apply(SimdFilterKernelArgs);
+
+template <typename T>
+static void BM_SimdFilterRangeAvx2(benchmark::State& state) {
+    if (!__builtin_cpu_supports("avx2")) {
+        state.SkipWithError("AVX2 is not supported on this CPU");
+        return;
+    }
+    const int selectivity = static_cast<int>(state.range(0));
+    const int cluster = static_cast<int>(state.range(1));
+
+    auto ring = make_filter_selector_ring(kChunk, selectivity, cluster, 0x12345678ULL);
+
+    std::vector<T> src(kChunk);
+    for (size_t i = 0; i < kChunk; ++i) {
+        src[i] = static_cast<T>(i * 31 + 7);
+    }
+    std::vector<T> dst(kChunk, 0);
+
+    size_t ring_idx = 0;
+    size_t total_retained = 0;
+    for (auto _ : state) {
+        const uint8_t* selector = ring[ring_idx].data();
+        size_t retained =
+                SIMD::Filter::detail::filter_range_avx2(dst.data(), src.data(), sizeof(T), selector, 0, kChunk);
+        total_retained += retained;
+        benchmark::DoNotOptimize(dst.data());
+        ring_idx = (ring_idx + 1) & (kSelectorRingSize - 1);
+    }
+    benchmark::DoNotOptimize(total_retained);
+    state.SetBytesProcessed(int64_t(state.iterations()) * int64_t(kChunk * sizeof(T)));
+    state.SetItemsProcessed(int64_t(state.iterations()) * int64_t(kChunk));
+}
+
+BENCHMARK_TEMPLATE(BM_SimdFilterRangeAvx2, uint32_t)->Name("BM_SimdFilterRangeAvx2_w4")->Apply(SimdFilterKernelArgs);
+
+BENCHMARK_TEMPLATE(BM_SimdFilterRangeAvx2, uint64_t)->Name("BM_SimdFilterRangeAvx2_w8")->Apply(SimdFilterKernelArgs);
+#endif // __x86_64__
 
 } // namespace starrocks
 
