@@ -382,6 +382,9 @@ private:
                 }
             }
             inverted_index_iterators.clear();
+            // Filled by the inverted-index stage from the predicates it erased. A reused scan that skips that
+            // stage keeps the full predicate tree, so it must not prune those predicates' columns.
+            prune_cols_candidate_by_inverted_index.clear();
             has_fallback_predicates = false;
             has_inverted_index = false;
         }
