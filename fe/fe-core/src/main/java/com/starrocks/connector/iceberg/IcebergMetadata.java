@@ -111,6 +111,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates;
 import com.starrocks.sql.optimizer.rule.transformation.ListPartitionPruner;
 import com.starrocks.sql.optimizer.statistics.Statistics;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsDeadline;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.statistic.AnalyzeMgr;
@@ -224,6 +225,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
@@ -2725,19 +2727,27 @@ public class IcebergMetadata implements ConnectorMetadata {
             if (plan == null) {
                 return null;
             }
-            return new ScanStatsPlan(plan.cacheKey(), plan.work(), plan.appliedConjuncts(), deadline -> {
-                try (IcebergPlanningIoStats.Scope scope = enterTableIo(request.table());
-                        Timer timer = Tracers.watchScope(EXTERNAL, "ICEBERG.fileStats")) {
-                    return plan.collect().apply(deadline);
-                } catch (RuntimeException e) {
-                    LOG.warn("Failed to collect Iceberg file-level statistics; using the cheaper statistics sources", e);
-                    return null;
-                }
-            });
+            return new ScanStatsPlan(plan.cacheKey(), plan.work(), plan.appliedConjuncts(),
+                    plan.interpolableConjuncts(), guardedCollect(request, plan.collect()),
+                    guardedCollect(request, plan.collectExact()));
         } catch (RuntimeException e) {
             LOG.warn("Failed to plan Iceberg file-level statistics; using the cheaper statistics sources", e);
             return null;
         }
+    }
+
+    // A file-level statistics collection under the table's planning I/O and trace, failing into "not collected".
+    private Function<ScanStatsDeadline, Statistics> guardedCollect(ScanStatsRequest request,
+                                                                  Function<ScanStatsDeadline, Statistics> collect) {
+        return deadline -> {
+            try (IcebergPlanningIoStats.Scope scope = enterTableIo(request.table());
+                    Timer timer = Tracers.watchScope(EXTERNAL, "ICEBERG.fileStats")) {
+                return collect.apply(deadline);
+            } catch (RuntimeException e) {
+                LOG.warn("Failed to collect Iceberg file-level statistics; using the cheaper statistics sources", e);
+                return null;
+            }
+        };
     }
 
     // The columns of `fieldIds` whose statistics every manifest entry the file-level statistics read keeps: all of
