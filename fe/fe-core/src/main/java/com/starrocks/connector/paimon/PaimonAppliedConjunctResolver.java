@@ -27,9 +27,11 @@ import org.apache.paimon.types.RowType;
 import java.util.function.Predicate;
 
 /**
- * Without column statistics, Paimon statistics count the rows of the splits planned with the scan predicate, and
- * Paimon prunes whole partitions with the converted conjuncts on partition columns. With Paimon column statistics on,
- * the row count is the whole table's merged record count, so no conjunct is applied. A TIMESTAMP WITH LOCAL TIME ZONE
+ * Paimon statistics without the table's column statistics count the rows of the splits planned with the scan
+ * predicate, and Paimon prunes whole partitions with the converted conjuncts on partition columns. Statistics from the
+ * table's column statistics count the whole table and report that they apply no conjunct
+ * ({@link Statistics#getAppliedConjuncts()}), so this resolver is not asked for them; with the session switch on but
+ * no column statistics in the table, the split-planned count is used and is resolved here. A TIMESTAMP WITH LOCAL TIME ZONE
  * column is excluded: the converter passes the session wall clock as the instant, which is not the BE filter (off by
  * the zone offset, and ambiguous in a DST overlap or gap), so its pruning is not the conjunct's.
  */
@@ -37,9 +39,6 @@ public class PaimonAppliedConjunctResolver implements AppliedConjunctResolver {
     @Override
     public Predicate<ScalarOperator> resolve(LogicalScanOperator scan, Statistics scanStatistics,
                                              SessionVariable sessionVariable) {
-        if (sessionVariable == null || sessionVariable.enablePaimonColumnStatistics()) {
-            return null;
-        }
         org.apache.paimon.table.Table nativeTable = ((PaimonTable) scan.getTable()).getNativeTable();
         if (nativeTable == null) {
             return null;

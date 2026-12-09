@@ -673,6 +673,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 表达式中允许的最大子表达式数量。
 - 引入版本: -
 
+### `delta_lake_scan_stats_planning_budget_ms`
+
+- 默认值: -1
+- 类型: Long
+- 单位: 毫秒
+- 是否可变: Yes
+- 描述: 表没有 ANALYZE 统计信息时，一个 Delta Lake 扫描为获取统计信息（行数；打开会话变量 `enable_delta_lake_column_statistics` 时还包括聚合后的列统计信息）读取其 snapshot 的 add-file 可花费的规划时间。文件以流式读取，只保留聚合结果，不保留文件列表。实际收集超过预算的 1.5 倍时放弃，扫描使用默认统计信息。预算在读取的文件和批次之间检查，不会打断单次读取：尚未进入元数据缓存的 checkpoint 或日志文件会先被完整读取，因此一次较慢的读取可能超出预算。设置为负值（如 `-1`）表示不限时；设置为 `0` 关闭该统计信息。
+- 引入版本: -
+
 ### `external_scan_stats_planning_budget_ms`
 
 - 默认值: 500

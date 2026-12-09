@@ -674,6 +674,15 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Description: The maximum number of child expressions allowed in an expression.
 - Introduced in: -
 
+### `delta_lake_scan_stats_planning_budget_ms`
+
+- Default: -1
+- Type: Long
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: The planning time one Delta Lake scan may spend reading the add-files of its snapshot for its statistics (row count and, with the session variable `enable_delta_lake_column_statistics`, the aggregated column statistics) when the table has no ANALYZE statistics. The files are read as a stream and only their aggregate is kept, not the file list. A collection running past the budget by half again gives up and the scan is planned with the default statistics. The budget is checked between the files and batches read, not inside one read: a checkpoint or log file that is not yet in the metadata cache is read in full first, so a single slow read can exceed the budget. A negative value such as `-1` sets no limit; `0` turns these statistics off.
+- Introduced in: -
+
 ### `external_scan_stats_planning_budget_ms`
 
 - Default: 500

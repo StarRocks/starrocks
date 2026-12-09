@@ -217,11 +217,26 @@ public class RemoveHmsPaimonPartitionPredicateTest {
     public void testPaimonWholeTableStatisticsKeepPredicate() {
         ScalarOperator dtRange = ge(dt, ConstantOperator.createVarchar("2026-10-01"));
         // with column statistics the row count is the whole table's merged record count
+        Statistics wholeTable = Statistics.builder().setStatsSource(Statistics.StatsSource.TABLE_METADATA)
+                .setAppliedConjuncts(List.of()).build();
         Assertions.assertEquals(dtRange,
-                calculator(true).removePartitionPredicate(dtRange, paimonScan(dtRange), TABLE_METADATA));
+                calculator(true).removePartitionPredicate(dtRange, paimonScan(dtRange), wholeTable));
+        Assertions.assertEquals(dtRange,
+                calculator(false).removePartitionPredicate(dtRange, paimonScan(dtRange), wholeTable));
         Assertions.assertEquals(dtRange,
                 calculator(false).removePartitionPredicate(dtRange, paimonScan(dtRange), ANALYZE));
         Assertions.assertEquals(dtRange,
                 calculator(false).removePartitionPredicate(dtRange, paimonScan(dtRange), NONE));
+    }
+
+    @Test
+    public void testPaimonColumnStatisticsMissingRemovesPrunedConjuncts() {
+        // column statistics asked for but missing in the table: the row count is planned from the splits the scan
+        // predicate pruned, so its partition conjuncts are not applied again
+        ScalarOperator dtRange = ge(dt, ConstantOperator.createVarchar("2026-10-01"));
+        ScalarOperator idEq = eq(id, ConstantOperator.createInt(1));
+        ScalarOperator predicate = Utils.compoundAnd(dtRange, idEq);
+        Assertions.assertEquals(idEq,
+                calculator(true).removePartitionPredicate(predicate, paimonScan(predicate), TABLE_METADATA));
     }
 }
