@@ -74,20 +74,14 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
         if (analyzed == null || analyzed.getColumnStatistics().values().stream().allMatch(ColumnStatistic::isUnknown)) {
             return fallback.estimate(request, sources);
         }
-<<<<<<< HEAD
-        // A partition count the check below would reject is not worth reading the manifests for. The bounds of the
-        // other conjuncts' columns over the counted files narrow the ANALYZE distribution to the counted rows.
-        Statistics metadata = ScanStatsPolicy.fileMetadata(request.withPredicateColumnBounds(), sources,
-                applied -> !hasPartitionConjunctNotAbsorbed(request, applied, true));
-=======
         PartitionRanges ranges = new PartitionRanges(request, sources);
         PartitionRows partitionRows = new PartitionRows(request, sources, analyzed, ranges);
         // A partition count the check below would reject is not worth reading the manifests for. An estimate for a
-        // partly kept partition is only wanted when the per-partition ANALYZE rows cannot estimate it.
-        Statistics metadata = ScanStatsPolicy.fileMetadata(request, sources,
+        // partly kept partition is only wanted when the per-partition ANALYZE rows cannot estimate it. The bounds of
+        // the other conjuncts' columns over the counted files narrow the ANALYZE distribution to the counted rows.
+        Statistics metadata = ScanStatsPolicy.fileMetadata(request.withPredicateColumnBounds(), sources,
                 applied -> !hasPartitionConjunctNotAbsorbed(request, applied, true),
                 partitionRows::cannotAnswer);
->>>>>>> 73c52cc7e4a... [Enhancement][RB-1306] Interpolate partly matched partitions and match deletion vectors to live files in Iceberg file-level stats (#72842)
         if (metadata == null) {
             metadata = sources.connectorMetadata(request);
         }

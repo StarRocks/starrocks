@@ -653,8 +653,8 @@ public class IcebergFileStatsSourceTest {
                                 2, Conversions.toByteBuffer(Types.TimestampType.withoutZone(), micros(day10)))))
                 .build();
         IcebergFileStatsSource.BoundsAccumulator accumulator = new IcebergFileStatsSource.BoundsAccumulator(table,
-                new IcebergStatisticProvider(), 0, false, Set.of(2));
-        accumulator.add(both);
+                new IcebergStatisticProvider(), false, Set.of(2));
+        accumulator.add(both, 0, 1, Set.of());
         assertEquals(Set.of(2), accumulator.stats().getMinValues().keySet());
         assertEquals(Set.of(2), accumulator.stats().getMaxValues().keySet());
     }
