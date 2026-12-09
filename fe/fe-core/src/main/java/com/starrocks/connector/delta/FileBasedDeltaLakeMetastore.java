@@ -60,6 +60,11 @@ public class FileBasedDeltaLakeMetastore extends DeltaLakeMetastore {
                 hdfsConfiguration, properties);
     }
 
+    /**
+     * Returns the table location without reading the Delta log, so {@code createTime} is 0 and the
+     * identifier is a placeholder. Callers that need the creation time or table identity must use
+     * {@link #getLatestSnapshot} or {@link #getTable}, which take both from the Delta metadata.
+     */
     @Override
     public MetastoreTable getMetastoreTable(String dbName, String tableName) {
         return this.delegate.getMetastoreTable(dbName, tableName);
@@ -70,9 +75,13 @@ public class FileBasedDeltaLakeMetastore extends DeltaLakeMetastore {
         DeltaLakeSnapshot snapshot = super.getLatestSnapshot(dbName, tableName);
         Metadata metadata = snapshot.getSnapshot().getMetadata();
         MetastoreTable table = snapshot.getMetastoreTable();
-        // createdTime is optional in Delta metadata; its required ID remains stable even when it is absent.
+        // The Delta metadata id identifies the table across log cleanup and writes, and changes when the table
+        // is recreated. Nothing in the read path guarantees it is present, so fall back to the location, which
+        // is also stable per table; createTime would make a recreated table look the same.
+        String identifier = metadata.getId() != null ? metadata.getId() : table.getTableLocation();
+        // createdTime is optional in Delta metadata.
         MetastoreTable snapshotTable = new MetastoreTable(dbName, tableName, table.getTableLocation(),
-                metadata.getCreatedTime().orElse(0L) / 1000, table.getCloudConfiguration(), metadata.getId());
+                metadata.getCreatedTime().orElse(0L) / 1000, table.getCloudConfiguration(), identifier);
         return new DeltaLakeSnapshot(dbName, tableName, snapshot.getDeltaLakeEngine(), snapshot.getSnapshot(), snapshotTable);
     }
 
@@ -185,6 +194,13 @@ public class FileBasedDeltaLakeMetastore extends DeltaLakeMetastore {
             return new Database(CONNECTOR_ID_GENERATOR.getNextId().asLong(), dbName, dbPath.toString());
         }
 
+        /**
+         * Resolves the table location only. The returned {@link MetastoreTable} has {@code createTime} 0 and
+         * a placeholder identifier; {@link FileBasedDeltaLakeMetastore#getLatestSnapshot} replaces both with
+         * the values from the Delta metadata.
+         *
+         * @throws DeltaLakeTableNotFoundException if the name does not resolve to a Delta table
+         */
         @Override
         public MetastoreTable getMetastoreTable(String dbName, String tableName) {
             Path tablePath = resolveTablePath(dbName, tableName);

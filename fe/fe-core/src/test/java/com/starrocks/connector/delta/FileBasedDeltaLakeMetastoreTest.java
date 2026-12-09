@@ -106,7 +106,8 @@ public class FileBasedDeltaLakeMetastoreTest {
         String schema = "{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"long\","
                 + "\"nullable\":true,\"metadata\":{}}]}";
         String contents = "{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":2}}\n"
-                + "{\"metaData\":{\"id\":\"" + tableId + "\",\"format\":{\"provider\":\"parquet\",\"options\":{}},"
+                + "{\"metaData\":{" + (tableId == null ? "" : "\"id\":\"" + tableId + "\",")
+                + "\"format\":{\"provider\":\"parquet\",\"options\":{}},"
                 + "\"schemaString\":" + new ObjectMapper().writeValueAsString(schema)
                 + ",\"partitionColumns\":[],\"configuration\":{}"
                 + (createdTime == null ? "" : ",\"createdTime\":" + createdTime) + "}}\n";
@@ -301,6 +302,22 @@ public class FileBasedDeltaLakeMetastoreTest {
             DeltaLakeTable replacement = storage.getTable("sales", "orders");
             Assertions.assertEquals(original.getCreateTime(), replacement.getCreateTime());
             Assertions.assertNotEquals(original.getUUID(), replacement.getUUID());
+        } finally {
+            storage.invalidateAll();
+        }
+    }
+
+    @Test
+    public void testMissingDeltaIdIsRejectedOnRead() throws IOException {
+        // Delta Kernel rejects a metaData action without the required id while parsing the log, so getUUID()
+        // never sees a null id; getLatestSnapshot still falls back to the location defensively.
+        writeDeltaTable(warehouse.resolve("sales/no_id"), null, null);
+        FileBasedDeltaLakeMetastore storage = new FileBasedDeltaLakeMetastore("delta0",
+                warehouse.toUri().toString(), new Configuration(), new DeltaLakeCatalogProperties(new HashMap<>()));
+        try {
+            StarRocksConnectorException e = Assertions.assertThrows(StarRocksConnectorException.class,
+                    () -> storage.getTable("sales", "no_id"));
+            Assertions.assertTrue(e.getMessage().contains("delta0.sales.no_id"), e.getMessage());
         } finally {
             storage.invalidateAll();
         }
