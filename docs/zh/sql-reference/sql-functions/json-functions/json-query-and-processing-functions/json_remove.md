@@ -30,6 +30,7 @@ json_remove(json_object_expr, json_path[, json_path] ...)
 > - 如果路径在JSON文档中不存在，则会被忽略。
 > - 如果提供了无效路径，则会被忽略。
 > - 如果所有路径都无效或不存在，则返回未更改的原始JSON文档。
+> - 如果JSON文档或任一路径为NULL，则返回NULL。
 
 ## 示例
 
