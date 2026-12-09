@@ -95,12 +95,13 @@ public class AnalyzeScanStatsPolicy implements ScanStatsPolicy {
                 || request.isIncrementalRead()) {
             return statistics;
         }
-        double rows = sources.analyzedPartitionRows(request, statistics, ranges);
-        if (Double.isNaN(rows)) {
+        PartitionRowsEstimate estimate = sources.analyzedPartitionRows(request, statistics, ranges);
+        if (estimate == null) {
             return statistics;
         }
-        decisions.add("row count from the per-partition ANALYZE rows");
-        return ScanStatsCombiner.withAnalyzedPartitionRows(statistics, rows);
+        decisions.add("row count from the per-partition ANALYZE rows of " + estimate.coveredPartitionColumns()
+                + (estimate.rowsEstimated() ? ", with the rows appended since ANALYZE" : ""));
+        return ScanStatsCombiner.withAnalyzedPartitionRows(statistics, estimate);
     }
 
     // The partition source column ranges, read at most once per scan and only when a step needs them. A failed read

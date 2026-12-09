@@ -20,7 +20,6 @@ import com.starrocks.connector.delta.DeltaLakeAppliedConjunctResolver;
 import com.starrocks.connector.hive.HmsAppliedConjunctResolver;
 import com.starrocks.connector.iceberg.IcebergAppliedConjunctResolver;
 import com.starrocks.connector.paimon.PaimonAppliedConjunctResolver;
-import com.starrocks.connector.statistics.AnalyzedPartitionAppliedConjunctResolver;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.Operator;
@@ -49,7 +48,7 @@ import java.util.function.Predicate;
  * applied twice. The decision is made per scan from that scan's own statistics:
  * <ul>
  *   <li>statistics from per-partition ANALYZE rows ({@link Statistics.StatsSource#ANALYZE_PARTITIONS}): the
- *       conjuncts those rows were filtered with;</li>
+ *       conjuncts those rows were filtered with, as they report them ({@link Statistics#getAppliedConjuncts()});</li>
  *   <li>an OLAP list-partitioned table: the row count is the sum of the selected partitions, so every prunable
  *       partition conjunct;</li>
  *   <li>statistics that report their applied conjuncts ({@link Statistics#getAppliedConjuncts()}): the prunable
@@ -69,8 +68,6 @@ public final class ScanAppliedConjuncts {
                     Pair.create(LogicalHudiScanOperator.class, new HmsAppliedConjunctResolver()),
                     Pair.create(LogicalPaimonScanOperator.class, new PaimonAppliedConjunctResolver()));
 
-    private static final AppliedConjunctResolver ANALYZED_PARTITIONS = new AnalyzedPartitionAppliedConjunctResolver();
-
     private ScanAppliedConjuncts() {
     }
 
@@ -84,9 +81,11 @@ public final class ScanAppliedConjuncts {
             return List.of();
         }
         List<ScalarOperator> conjuncts = Utils.extractConjuncts(predicate);
+        // Per-partition ANALYZE rows report the conjuncts they were filtered with, on the partition columns whose rows
+        // they used; a conjunct on another partition column stays in the estimate.
         if (scanStatistics != null && scanStatistics.getStatsSource() == Statistics.StatsSource.ANALYZE_PARTITIONS) {
-            Predicate<ScalarOperator> applied = ANALYZED_PARTITIONS.resolve(scan, scanStatistics, sessionVariable);
-            return applied == null ? List.of() : conjuncts.stream().filter(applied).toList();
+            List<ScalarOperator> applied = scanStatistics.getAppliedConjuncts();
+            return applied == null ? List.of() : conjuncts.stream().filter(applied::contains).toList();
         }
         // A source that reports the conjuncts its row count includes is taken at its word (within the prunable
         // partition conjuncts); the format's resolver only stands in for sources that do not report them.

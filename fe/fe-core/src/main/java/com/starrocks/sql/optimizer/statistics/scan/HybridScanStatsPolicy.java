@@ -16,6 +16,7 @@ package com.starrocks.sql.optimizer.statistics.scan;
 
 import com.starrocks.catalog.Column;
 import com.starrocks.common.Pair;
+import com.starrocks.connector.statistics.PartitionAnalyzedRows;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
@@ -153,7 +154,9 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
         }
     }
 
-    // Whether the per-partition ANALYZE rows can estimate the scan predicate, asked at most once per scan.
+    // Whether the per-partition ANALYZE rows can estimate every partition conjunct of the scan predicate they handle,
+    // asked at most once per scan. Rows that use only some partition columns (the others' summaries sampled) leave a
+    // partly kept partition of the other columns to the metadata's interpolation.
     private static final class PartitionRows {
         private final ScanStatsRequest request;
         private final ScanStatsSources sources;
@@ -171,10 +174,18 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
 
         boolean cannotAnswer() {
             if (cannotAnswer == null) {
-                cannotAnswer = request.predicate() == null
-                        || Double.isNaN(sources.analyzedPartitionRows(request, analyzed, ranges));
+                PartitionRowsEstimate estimate = request.predicate() == null ? null
+                        : sources.analyzedPartitionRows(request, analyzed, ranges);
+                cannotAnswer = estimate == null || !coversEveryHandledConjunct(request, estimate);
             }
             return cannotAnswer;
+        }
+
+        private static boolean coversEveryHandledConjunct(ScanStatsRequest request, PartitionRowsEstimate estimate) {
+            Set<String> partitionColumns = request.table().getPartitionColumnGranules().keySet();
+            return Utils.extractConjuncts(request.predicate()).stream()
+                    .filter(conjunct -> PartitionAnalyzedRows.isHandled(conjunct, partitionColumns))
+                    .allMatch(conjunct -> estimate.appliedConjuncts().stream().anyMatch(applied -> applied == conjunct));
         }
     }
 
