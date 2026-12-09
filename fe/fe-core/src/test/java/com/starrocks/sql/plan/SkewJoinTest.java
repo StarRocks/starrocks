@@ -420,8 +420,8 @@ public class SkewJoinTest extends PlanTestBase {
                             .build();
                 }
             };
+            // leave t1's row count as set up: the other tests here depend on it and none of them restores it
             setTableStatistics(getOlapTable("t0"), 1337);
-            setTableStatistics(getOlapTable("t1"), 1337);
             connectContext.getGlobalStateMgr().setStatisticStorage(emptyStatisticsStorage);
             connectContext.getSessionVariable().setSkewJoinDataSkewThreshold(0.1);
             connectContext.getSessionVariable().setEnableStatsToOptimizeSkewJoin(true);
