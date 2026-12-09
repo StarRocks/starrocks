@@ -559,3 +559,77 @@ select count(*) from t_gin_del_prune_${uuid0};
 DROP TABLE t_gin_del_prune_${uuid0};
 -- result:
 -- !result
+
+-- name: test_gin_or_match_union
+CREATE TABLE `t_gin_or_match_${uuid0}` (
+  `id` bigint NOT NULL,
+  `k`  bigint NOT NULL,
+  `v`  varchar(255) NULL,
+  INDEX gin_v (`v`) USING GIN ("imp_lib" = "builtin", "parser" = "english")
+) ENGINE=OLAP
+DUPLICATE KEY(`id`)
+DISTRIBUTED BY HASH(`id`) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+insert into t_gin_or_match_${uuid0} values
+  (1, 0, "error failed order"), (2, 1, "error charge card"), (3, 0, "payment failed"),
+  (4, 1, "all good"), (5, 1, NULL), (6, 0, "charge pending");
+-- result:
+-- !result
+select id from t_gin_or_match_${uuid0} where v match_all 'error failed' or v match_all 'error charge' order by id;
+-- result:
+1
+2
+-- !result
+select id from t_gin_or_match_${uuid0} where v match_all 'error failed' or v match 'charge' order by id;
+-- result:
+1
+2
+6
+-- !result
+select id from t_gin_or_match_${uuid0} where (v match 'error' and v match 'failed') or v match 'pending' order by id;
+-- result:
+1
+6
+-- !result
+select id from t_gin_or_match_${uuid0} where v not match 'error' or v match 'charge' order by id;
+-- result:
+2
+3
+4
+6
+-- !result
+select count(*) from t_gin_or_match_${uuid0} where v match 'failed' or v match 'charge';
+-- result:
+4
+-- !result
+select id, v from t_gin_or_match_${uuid0} where v match 'failed' or v match 'charge' order by id;
+-- result:
+1	error failed order
+2	error charge card
+3	payment failed
+6	charge pending
+-- !result
+select id from t_gin_or_match_${uuid0} where k = 0 and (v match 'failed' or v match 'charge') order by id;
+-- result:
+1
+3
+6
+-- !result
+select id from t_gin_or_match_${uuid0} where v match 'failed' or k = 1 order by id;
+-- result:
+1
+2
+3
+4
+5
+-- !result
+select id from t_gin_or_match_${uuid0} where (v match 'error' and k = 1) or v match 'pending' order by id;
+-- result:
+2
+6
+-- !result
+DROP TABLE t_gin_or_match_${uuid0};
+-- result:
+-- !result
