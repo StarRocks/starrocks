@@ -2180,6 +2180,8 @@ public class PaimonMetadataTest {
                 metadata.getTableStatistics(optimizerContext, paimonTable, colRefToColumnMetaMap,
                         null, null, -1, null);
         assertEquals(tableStatistics.getColumnStatistics().size(), colRefToColumnMetaMap.size());
+        // the whole table's record count: none of the scan predicate is in it
+        assertEquals(List.of(), tableStatistics.getAppliedConjuncts());
     }
 
     @Test
