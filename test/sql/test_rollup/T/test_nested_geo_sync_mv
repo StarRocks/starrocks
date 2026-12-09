@@ -1,4 +1,4 @@
--- name: test_nested_geo_sync_mv @native
+-- name: test_nested_geo_sync_mv
 CREATE TABLE src_${uuid0}(id INT NOT NULL, wkt VARCHAR(80))
 DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1');
 INSERT INTO src_${uuid0} VALUES (1, 'POINT (1 2)');
