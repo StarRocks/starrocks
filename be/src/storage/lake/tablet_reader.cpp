@@ -38,6 +38,7 @@
 #include "exec_primitive/pipeline/scan/scan_morsel.h"
 #include "fs/fs_factory.h"
 #include "fs/remote_read_context.h"
+#include "gutil/casts.h"
 #include "gutil/stl_util.h"
 #include "platform/key_cache.h"
 #include "runtime/current_thread.h"
@@ -71,6 +72,7 @@
 #include "storage/tablet_schema_map.h"
 #include "storage/types.h"
 #include "storage_primitive/aggregate_iterator.h"
+#include "storage_primitive/column_expr_predicate.h"
 #include "storage_primitive/conjunctive_predicates.h"
 #include "storage_primitive/empty_iterator.h"
 #include "storage_primitive/merge_iterator.h"
@@ -692,7 +694,7 @@ static void warm_idg_indexes(PreparedTabletReadState* state, const TabletSchema&
 // segment without sort key bounds, is warmed as before.
 static void warm_prepared_indexes(PreparedTabletReadState* state, const TabletSchema& tablet_schema,
                                   const TabletMetadataPtr& tablet_metadata, const std::vector<ColumnId>& predicate_cids,
-                                  const std::vector<ColumnId>& gin_cids,
+                                  const std::vector<ColumnId>& gin_cids, const std::vector<ColumnId>& gin_ngram_cids,
                                   const std::vector<std::pair<ColumnId, IndexType>>& idg_indexes,
                                   const std::vector<ColumnId>& read_cids, const PredicateTree* prune_tree,
                                   const LakeIOOptions& query_io_opts, const std::atomic<bool>* is_cancelled,
@@ -795,6 +797,19 @@ static void warm_prepared_indexes(PreparedTabletReadState* state, const TabletSc
                     add_gin_root(roots.gin_dict_value, roots.gin_dict_value_root_is_data);
                     add_gin_root(roots.gin_dict_ordinal, roots.gin_dict_ordinal_root_is_data);
                     add_gin_root(roots.gin_bitmap_ordinal, roots.gin_bitmap_ordinal_root_is_data);
+                }
+            }
+            for (ColumnId cid : gin_ngram_cids) {
+                if (const auto* reader = reader_of(cid); reader != nullptr) {
+                    // The wildcard lookups of each segment load these roots before they look up any ngram.
+                    const auto& roots = reader->index_root_pages();
+                    const bool loaded = reader->has_loaded_gin_ngram_index();
+                    auto add_ngram_root = [&](const PagePointer& pp, bool root_is_data) {
+                        add_unloaded(pp, loaded && !root_is_data, false);
+                    };
+                    add_ngram_root(roots.gin_ngram_dict_value, roots.gin_ngram_dict_value_root_is_data);
+                    add_ngram_root(roots.gin_ngram_dict_ordinal, roots.gin_ngram_dict_ordinal_root_is_data);
+                    add_ngram_root(roots.gin_ngram_bitmap_ordinal, roots.gin_ngram_bitmap_ordinal_root_is_data);
                 }
             }
             for (ColumnId cid : read_cids) {
@@ -1503,6 +1518,8 @@ void TabletReader::warm_index_pages(PreparedTabletReadState* state, const Tablet
     // The columns whose builtin inverted index a predicate is answered by: a MATCH (an expression predicate) on a
     // column with one, or any predicate on one that is not tokenized, as SegmentIterator::_apply_inverted_index uses.
     std::vector<ColumnId> gin_cids;
+    // Those of them whose index a predicate looks up with a wildcard pattern that reads the ngram index.
+    std::vector<ColumnId> gin_ngram_cids;
     for (const auto& [cid, preds] : options.pred_tree.get_all_column_predicate_map()) {
         auto any = [&](auto&& supports) { return std::any_of(preds.begin(), preds.end(), supports); };
         if (config::enable_index_bitmap_filter && any([](const auto* p) { return p->support_bitmap_filter(); })) {
@@ -1526,11 +1543,17 @@ void TabletReader::warm_index_pages(PreparedTabletReadState* state, const Tablet
                 (!is_tokenized_from_properties(index_meta->index_properties()) ||
                  any([](const auto* p) { return p->type() == PredicateType::kExpr; }))) {
                 gin_cids.push_back(cid);
+                if (any([](const auto* p) {
+                        return p->type() == PredicateType::kExpr &&
+                               down_cast<const ColumnExprPredicate*>(p)->may_read_ngram_index();
+                    })) {
+                    gin_ngram_cids.push_back(cid);
+                }
             }
         }
     }
-    warm_prepared_indexes(state, *options.tablet_schema, _tablet_metadata, predicate_cids, gin_cids, idg_indexes,
-                          read_cids, SegmentMetadataFilter::filter_tree(options), lake_io_opts,
+    warm_prepared_indexes(state, *options.tablet_schema, _tablet_metadata, predicate_cids, gin_cids, gin_ngram_cids,
+                          idg_indexes, read_cids, SegmentMetadataFilter::filter_tree(options), lake_io_opts,
                           params.runtime_state != nullptr ? &params.runtime_state->cancelled_ref() : nullptr, &_stats);
 }
 

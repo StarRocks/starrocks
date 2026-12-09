@@ -263,6 +263,26 @@ Status ColumnReader::_init(ColumnMetaPB* meta, const TabletColumn* column) {
                     _index_root_pages.gin_dict_ordinal_root_is_data = gin_roots.bitmap_dict_ordinal_root_is_data;
                     _index_root_pages.gin_bitmap_ordinal = gin_roots.bitmap_ordinal;
                     _index_root_pages.gin_bitmap_ordinal_root_is_data = gin_roots.bitmap_ordinal_root_is_data;
+                    const auto& bitmap_meta = _builtin_inverted_index_meta->bitmap_index();
+                    if (bitmap_meta.has_ngram_dict_column() && bitmap_meta.has_ngram_bitmap_column()) {
+                        auto& roots = _index_root_pages;
+                        const auto& ngram_dict = bitmap_meta.ngram_dict_column();
+                        const auto& ngram_bitmap = bitmap_meta.ngram_bitmap_column();
+                        if (ngram_dict.has_value_index_meta()) {
+                            roots.gin_ngram_dict_value = PagePointer(ngram_dict.value_index_meta().root_page());
+                            roots.gin_ngram_dict_value_root_is_data = ngram_dict.value_index_meta().is_root_data_page();
+                        }
+                        if (ngram_dict.has_ordinal_index_meta()) {
+                            roots.gin_ngram_dict_ordinal = PagePointer(ngram_dict.ordinal_index_meta().root_page());
+                            roots.gin_ngram_dict_ordinal_root_is_data =
+                                    ngram_dict.ordinal_index_meta().is_root_data_page();
+                        }
+                        if (ngram_bitmap.has_ordinal_index_meta()) {
+                            roots.gin_ngram_bitmap_ordinal = PagePointer(ngram_bitmap.ordinal_index_meta().root_page());
+                            roots.gin_ngram_bitmap_ordinal_root_is_data =
+                                    ngram_bitmap.ordinal_index_meta().is_root_data_page();
+                        }
+                    }
                 }
                 MEM_TRACKER_SAFE_CONSUME(RuntimeEnv::GetInstance()->builtin_inverted_index_mem_tracker(),
                                          _builtin_inverted_index_meta->SpaceUsedLong());
@@ -968,8 +988,10 @@ Status ColumnReader::_load_inverted_index(const std::shared_ptr<TabletIndex>& in
                            _builtin_inverted_index_meta.reset();
                            _update_mem_usage_after_load(meta_bytes, builtin_inverted_index->mem_usage());
                            // The ngram index is loaded later, by the first wildcard query.
-                           builtin_inverted_index->set_ngram_load_callback(
-                                   [this](size_t bytes) { _update_mem_usage_after_load(0, bytes); });
+                           builtin_inverted_index->set_ngram_load_callback([this](size_t bytes) {
+                               _update_mem_usage_after_load(0, bytes);
+                               _gin_ngram_loaded.store(true, std::memory_order_release);
+                           });
                        }
                        return Status::OK();
                    })

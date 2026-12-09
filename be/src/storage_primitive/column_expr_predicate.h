@@ -71,6 +71,11 @@ public:
 
     const std::vector<ExprContext*>& get_expr_ctxs() const { return _expr_ctxs; }
 
+    // Whether the builtin inverted index lookup of this predicate may read the ngram index: that of a (NOT) LIKE or
+    // MATCH whose pattern has a '%' before its last character does. A prefix such as 'abc%' is looked up in the
+    // dictionary only.
+    bool may_read_ngram_index() const;
+
 private:
     ColumnExprPredicate(TypeInfoPtr type_info, ColumnId column_id, RuntimeState* state,
                         const SlotDescriptor* slot_desc);
@@ -99,6 +104,10 @@ private:
 
 std::optional<InvertedIndexQueryType> choose_inverted_index_query_type(bool valid_like, bool valid_match,
                                                                        TExprOpcode::type op, std::string_view pattern);
+
+// Whether the builtin inverted index answers a lookup of |query_type| for |pattern| from its ngram index: a wildcard
+// pattern does unless its only '%' ends it, a prefix that the dictionary answers.
+bool inverted_index_lookup_reads_ngram(std::optional<InvertedIndexQueryType> query_type, std::string_view pattern);
 
 class ColumnTruePredicate final : public ColumnPredicate {
 public:

@@ -181,13 +181,19 @@ public:
         PagePointer bitmap_ordinal;
         bool bitmap_ordinal_root_is_data = true;
         // The builtin inverted index (GIN) is a bitmap index over the tokens: its load reads the same three roots.
-        // Its ngram columns are loaded only by a wildcard query, so their roots are not listed.
         PagePointer gin_dict_value;
         bool gin_dict_value_root_is_data = true;
         PagePointer gin_dict_ordinal;
         bool gin_dict_ordinal_root_is_data = true;
         PagePointer gin_bitmap_ordinal;
         bool gin_bitmap_ordinal_root_is_data = true;
+        // The same roots of its ngram dictionary and of the ngram bitmaps, which only a wildcard query loads.
+        PagePointer gin_ngram_dict_value;
+        bool gin_ngram_dict_value_root_is_data = true;
+        PagePointer gin_ngram_dict_ordinal;
+        bool gin_ngram_dict_ordinal_root_is_data = true;
+        PagePointer gin_ngram_bitmap_ordinal;
+        bool gin_ngram_bitmap_ordinal_root_is_data = true;
     };
     const IndexRootPages& index_root_pages() const { return _index_root_pages; }
     // Sets the bitmap index roots of |roots| from |meta|, which may also come from an IDG .idx file. The page
@@ -200,6 +206,8 @@ public:
     bool has_loaded_zone_map_index() const;
     bool has_loaded_bitmap_index() const;
     bool has_loaded_inverted_index() const { return _inverted_index_loaded(); }
+    // Whether the ngram index of the builtin inverted index has been loaded, which only a wildcard query does.
+    bool has_loaded_gin_ngram_index() const { return _gin_ngram_loaded.load(std::memory_order_acquire); }
 
     PagePointer get_dict_page_pointer() const { return _dict_page_pointer; }
     LogicalType column_type() const { return _column_type; }
@@ -395,6 +403,7 @@ private:
     std::unique_ptr<BitmapIndexReader> _bitmap_index;
     std::unique_ptr<BloomFilterIndexReader> _bloom_filter_index;
     std::unique_ptr<InvertedReader> _inverted_index;
+    std::atomic<bool> _gin_ngram_loaded{false};
 
     std::unique_ptr<ZoneMapPB> _segment_zone_map;
 

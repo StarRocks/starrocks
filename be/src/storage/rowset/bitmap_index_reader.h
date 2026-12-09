@@ -262,7 +262,14 @@ private:
     // another anyway, and its first pages are what the read waits for first.
     static constexpr size_t kMaxPrefetchBitmapPages = 64;
 
-    void _prefetch_page(const PagePointer& page);
+    // const, as are the lookups that ask for pages through it (seek_dict_by_ngram(), filter_dict_by_predicate()): the
+    // prefetch state below is mutable.
+    void _prefetch_page(const PagePointer& page) const;
+
+    // Asks for the data pages of |column| that hold its entries at |ordinals|, at most _max_prefetch_bitmap_pages of
+    // them, if there are |min_pages| or more of them: fewer pages leave no read to overlap with.
+    void _prefetch_pages_of_ordinals(const IndexedColumnReader& column, const SparseRange<>& ordinals,
+                                     size_t min_pages) const;
 
     // Loads the ngram index of the reader and creates the ngram iterators, once. Fails if the index has none.
     Status _init_ngram_iterators() const;
@@ -286,10 +293,10 @@ private:
     bool _prefetch_use_page_cache = false;
     OlapReaderStatistics* _prefetch_stats = nullptr;
     // Set once the file refuses to fill its cache in the background: it will not start to.
-    bool _prefetch_disabled = false;
+    mutable bool _prefetch_disabled = false;
     // Offsets of the pages already asked for: lookups of nearby values or ordinals often share a page.
-    std::unordered_set<uint64_t> _prefetched_pages;
-    std::vector<std::shared_ptr<io::CacheWarmHandle>> _prefetch_handles;
+    mutable std::unordered_set<uint64_t> _prefetched_pages;
+    mutable std::vector<std::shared_ptr<io::CacheWarmHandle>> _prefetch_handles;
 };
 
 } // namespace starrocks

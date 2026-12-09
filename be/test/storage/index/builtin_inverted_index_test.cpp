@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -1653,6 +1654,123 @@ TEST_F(BuiltinInvertedIndexTest, match_asks_for_the_pages_of_all_terms_before_re
         EXPECT_LT(stream.first('w', bitmap_page), stream.first('r', bitmap_page));
         EXPECT_LT(stream.first('r', bitmap_page), stream.events.size());
     }
+}
+
+// A wildcard query that is not a prefix looks up all the ngrams of its keyword before it reads any of their bitmaps,
+// asking for the pages of those bitmaps at once, and asks for the dictionary pages of all the candidate terms before
+// it checks any of them. Without that, it reads each of those pages only when it gets to it, one after another.
+TEST_F(BuiltinInvertedIndexTest, wildcard_query_asks_for_the_ngram_bitmap_and_dictionary_pages_before_reading_them) {
+    // The dictionary and the ngram bitmaps are IndexedColumns of 1 MB data pages: enough random 12-letter terms span
+    // several pages of each. One row in 1000 has a term with the keyword in it, at a random place in the dictionary.
+    const std::string keyword = "zqxkv";
+    const int num_rows = 200000;
+    uint64_t seed = 42;
+    auto next_letter = [&seed]() {
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<char>('a' + (seed >> 33) % 26);
+    };
+    auto random_letters = [&](int n) {
+        std::string s;
+        for (int i = 0; i < n; i++) s.push_back(next_letter());
+        return s;
+    };
+    std::vector<std::string> values;
+    values.reserve(num_rows);
+    for (int row = 0; row < num_rows; row++) {
+        values.push_back(row % 1000 == 0 ? random_letters(3) + keyword + random_letters(4) : random_letters(12));
+    }
+    TabletIndex tablet_index;
+    ColumnMetaPB meta;
+    const std::string file_name = kTestDir + "/wildcard_prefetch";
+    write_english_gin(_fs.get(), file_name, values, 3, &tablet_index, &meta);
+
+    // What the lookup of "%zqxkv%" reads: the bitmaps of the ngrams of the keyword, then the terms that have all of
+    // them, by their ordinals in the sorted ngram dictionary and term dictionary.
+    std::set<std::string> terms(values.begin(), values.end());
+    std::set<std::string> all_ngrams;
+    for (const auto& term : terms) {
+        for (size_t i = 0; i + 3 <= term.size(); i++) all_ngrams.insert(term.substr(i, 3));
+    }
+    std::vector<std::string> keyword_ngrams;
+    for (size_t i = 0; i + 3 <= keyword.size(); i++) keyword_ngrams.push_back(keyword.substr(i, 3));
+    std::vector<ordinal_t> ngram_ordinals;
+    for (const auto& ngram : keyword_ngrams) {
+        ngram_ordinals.push_back(std::distance(all_ngrams.begin(), all_ngrams.find(ngram)));
+    }
+    std::vector<ordinal_t> candidate_ordinals;
+    roaring::Roaring expected;
+    {
+        ordinal_t ordinal = 0;
+        for (const auto& term : terms) {
+            if (std::all_of(keyword_ngrams.begin(), keyword_ngrams.end(),
+                            [&](const auto& ngram) { return term.find(ngram) != std::string::npos; })) {
+                candidate_ordinals.push_back(ordinal);
+            }
+            ordinal++;
+        }
+        for (int row = 0; row < num_rows; row++) {
+            if (values[row].find(keyword) != std::string::npos) expected.add(row);
+        }
+    }
+
+    ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(file_name));
+    RecordingGinInputStream stream(rfile->stream());
+    _opts.read_file = &stream;
+    _opts.use_page_cache = false;
+    _opts.segment_rows = num_rows;
+    auto tablet_index_sp = std::make_shared<TabletIndex>(tablet_index);
+    std::unique_ptr<InvertedReader> reader;
+    ASSERT_OK(BuiltinInvertedReader::create(tablet_index_sp, TYPE_VARCHAR, &reader));
+    BuiltinInvertedIndexPB builtin_meta = meta.indexes(0).builtin_inverted_index();
+    ASSERT_OK(reader->load(_opts, &builtin_meta));
+    BitmapIndexReader* bitmap_index = static_cast<BuiltinInvertedReader*>(reader.get())->_bitmap_index.get();
+    ASSERT_OK(bitmap_index->load_ngram(_opts));
+
+    auto pages_of = [](const IndexedColumnReader& column, const std::vector<ordinal_t>& ordinals) {
+        std::vector<PagePointer> pages;
+        for (ordinal_t ordinal : ordinals) {
+            EXPECT_TRUE(column.data_pages_of_ordinals(ordinal, ordinal + 1, 1, &pages));
+        }
+        std::set<int64_t> offsets;
+        for (const auto& page : pages) offsets.insert(page.offset);
+        return offsets;
+    };
+    const auto ngram_bitmap_pages = pages_of(*bitmap_index->_ngram_bitmap_column_reader, ngram_ordinals);
+    const auto dict_pages = pages_of(*bitmap_index->_dict_column_reader, candidate_ordinals);
+    ASSERT_GT(ngram_bitmap_pages.size(), 1);
+    ASSERT_GT(dict_pages.size(), 1);
+
+    auto query = [&](bool prefetch) {
+        _opts.prefetch_bitmap_index_pages = prefetch;
+        InvertedIndexIterator* raw = nullptr;
+        EXPECT_OK(reader->new_iterator(tablet_index_sp, &raw, _opts));
+        std::unique_ptr<InvertedIndexIterator> iter(raw);
+        stream.events.clear();
+        roaring::Roaring bitmap;
+        std::string pattern = "%" + keyword + "%";
+        Slice s(pattern);
+        EXPECT_OK(iter->read_from_inverted_index("c0", &s, InvertedIndexQueryType::MATCH_WILDCARD_QUERY, &bitmap));
+        EXPECT_EQ(expected, bitmap);
+    };
+    // Each page of |pages| is read, and asked for before the first of them is read.
+    auto asked_for_before_reading = [&](const std::set<int64_t>& pages) {
+        size_t last_asked = 0;
+        size_t first_read = stream.events.size();
+        for (int64_t page : pages) {
+            EXPECT_LT(stream.first('r', page), stream.events.size()) << page;
+            last_asked = std::max(last_asked, stream.first('w', page));
+            first_read = std::min(first_read, stream.first('r', page));
+        }
+        return last_asked < first_read;
+    };
+
+    query(true);
+    EXPECT_TRUE(asked_for_before_reading(ngram_bitmap_pages));
+    EXPECT_TRUE(asked_for_before_reading(dict_pages));
+
+    // Without prefetch the results are the same, and nothing is asked for.
+    query(false);
+    EXPECT_EQ(0, stream.count('w'));
 }
 
 } // namespace starrocks

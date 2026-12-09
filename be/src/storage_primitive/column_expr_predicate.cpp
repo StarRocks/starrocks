@@ -41,6 +41,12 @@ std::optional<InvertedIndexQueryType> choose_inverted_index_query_type(bool vali
     return has_wildcard ? InvertedIndexQueryType::MATCH_WILDCARD_QUERY : InvertedIndexQueryType::EQUAL_QUERY;
 }
 
+bool inverted_index_lookup_reads_ngram(std::optional<InvertedIndexQueryType> query_type, std::string_view pattern) {
+    // BuiltinInvertedIndexIterator::_wildcard_query() answers a pattern whose first '%' is its last character from the
+    // dictionary, and any other wildcard pattern from the ngram index.
+    return query_type == InvertedIndexQueryType::MATCH_WILDCARD_QUERY && pattern.find('%') + 1 < pattern.size();
+}
+
 ColumnExprPredicate::ColumnExprPredicate(TypeInfoPtr type_info, ColumnId column_id, RuntimeState* state,
                                          const SlotDescriptor* slot_desc)
         : ColumnPredicate(std::move(type_info), column_id), _state(state), _slot_desc(slot_desc) {
@@ -380,6 +386,37 @@ StatusOr<std::optional<roaring::Roaring>> ColumnExprPredicate::read_inverted_ind
 #else
     return Status::NotSupported("Inverted index is not supported on Apple");
 #endif
+}
+
+bool ColumnExprPredicate::may_read_ngram_index() const {
+    if (_expr_ctxs.empty()) {
+        return false;
+    }
+    // The (NOT) LIKE/MATCH forms read_inverted_index() accepts.
+    Expr* expr = _expr_ctxs[0]->root();
+    if (expr->node_type() == TExprNodeType::COMPOUND_PRED && expr->op() == TExprOpcode::COMPOUND_NOT &&
+        expr->get_num_children() == 1) {
+        expr = expr->get_child(0);
+    }
+    const bool is_like = expr->node_type() == TExprNodeType::FUNCTION_CALL &&
+                         LIKE_FN_NAME == boost::to_lower_copy(expr->fn().name.function_name);
+    const bool is_match = expr->node_type() == TExprNodeType::MATCH_EXPR;
+    if ((!is_like && !is_match) || expr->get_num_children() != 2 ||
+        expr->get_child(0)->node_type() != TExprNodeType::SLOT_REF ||
+        expr->get_child(1)->node_type() != TExprNodeType::STRING_LITERAL) {
+        return false;
+    }
+    auto* literal = dynamic_cast<VectorizedLiteral*>(expr->get_child(1));
+    if (literal == nullptr) {
+        return false;
+    }
+    auto literal_col = literal->evaluate_checked(_expr_ctxs[0], nullptr);
+    if (!literal_col.ok()) {
+        return false;
+    }
+    const std::string_view pattern((*literal_col)->get(0).get_slice());
+    return inverted_index_lookup_reads_ngram(choose_inverted_index_query_type(is_like, is_match, expr->op(), pattern),
+                                             pattern);
 }
 
 Status ColumnExprPredicate::seek_inverted_index(const std::string& column_name, InvertedIndexIterator* iterator,

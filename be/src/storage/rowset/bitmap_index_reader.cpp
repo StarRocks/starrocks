@@ -36,6 +36,7 @@
 
 #include <bthread/sys_futex.h>
 
+#include <algorithm>
 #include <memory>
 
 #include "base/string/utf8.h"
@@ -208,10 +209,33 @@ Status SegmentBitmapIndexIterator::seek_dict_by_ngram(const void* value, roaring
         ngrams.emplace_back(cur_ngram);
     }
     std::ranges::sort(ngrams);
+    // A repeated ngram selects nothing more.
+    ngrams.erase(std::unique(ngrams.begin(), ngrams.end()), ngrams.end());
 
-    bool first = true;
+    // All the ngrams are looked up before any of their bitmaps is read, so that a cold lookup waits for one round of
+    // dictionary page reads and one round of bitmap page reads (if the iterator prefetches), not for two reads per
+    // ngram one after another.
+    const bool prefetch = ngrams.size() > 1 && prefetch_enabled();
+    if (prefetch) {
+        std::vector<PagePointer> pages;
+        for (const auto& ngram : ngrams) {
+            PagePointer page;
+            if (_reader->_ngram_dict_column_reader->data_page_at_or_after(&ngram, &page) &&
+                (pages.empty() || pages.back().offset != page.offset)) {
+                pages.push_back(page);
+            }
+        }
+        // The ngrams are sorted, so their pages are too. A small ngram dictionary has a single page, which the first
+        // seek reads right away: there is nothing to overlap its read with.
+        if (pages.size() > 1) {
+            for (const auto& page : pages) {
+                _prefetch_page(page);
+            }
+        }
+    }
+    std::vector<rowid_t> ordinals;
+    ordinals.reserve(ngrams.size());
     for (const auto& cur_ngram : ngrams) {
-        // search in order.
         bool match = false;
         RETURN_IF_ERROR(_ngram_dict_column_iter->seek_at_or_after(&cur_ngram, &match));
         if (!match) {
@@ -220,8 +244,20 @@ Status SegmentBitmapIndexIterator::seek_dict_by_ngram(const void* value, roaring
             roaring->clear();
             return Status::OK();
         }
+        ordinals.push_back(_ngram_dict_column_iter->get_current_ordinal());
+    }
+    if (prefetch) {
+        // The ngrams are distinct and sorted, and so are their ordinals.
+        SparseRange<> ranges;
+        for (rowid_t ordinal : ordinals) {
+            ranges.add(Range<>(ordinal, ordinal + 1));
+        }
+        _prefetch_pages_of_ordinals(*_reader->_ngram_bitmap_column_reader, ranges, 2);
+    }
 
-        RETURN_IF_ERROR(_ngram_bitmap_column_iter->seek_to_ordinal(_ngram_dict_column_iter->get_current_ordinal()));
+    bool first = true;
+    for (rowid_t ordinal : ordinals) {
+        RETURN_IF_ERROR(_ngram_bitmap_column_iter->seek_to_ordinal(ordinal));
         size_t num_to_read = 1;
         size_t num_read = num_to_read;
         auto column = ChunkFactory::column_from_field_type(TYPE_VARCHAR, false);
@@ -288,9 +324,18 @@ StatusOr<Buffer<rowid_t>> SegmentBitmapIndexIterator::filter_dict_by_predicate(
         }
     } else {
         // Fast path: use seek_to_ordinal for indexes with ordinal index
-        BitmapRangeIterator it(*rowids);
         uint32_t from, to;
         const auto max_range = rowids->cardinality();
+        if (prefetch_enabled()) {
+            // The ranges are read one after another: their dictionary pages are asked for at once first.
+            SparseRange<> ranges;
+            BitmapRangeIterator range_it(*rowids);
+            while (range_it.next_range(max_range, &from, &to)) {
+                ranges.add(Range<>(from, to));
+            }
+            _prefetch_pages_of_ordinals(*_reader->_dict_column_reader, ranges, 2);
+        }
+        BitmapRangeIterator it(*rowids);
         while (it.next_range(max_range, &from, &to)) {
             auto col = ChunkFactory::column_from_field_type(TYPE_VARCHAR, false);
             RETURN_IF_ERROR(_dict_column_iter->seek_to_ordinal(from));
@@ -455,17 +500,32 @@ void SegmentBitmapIndexIterator::prefetch_bitmap_pages(const SparseRange<>& ordi
     if (_prefetch_file == nullptr || _prefetch_disabled) {
         return;
     }
+    _prefetch_pages_of_ordinals(*_reader->_bitmap_column_reader, ordinals, 1);
+}
+
+void SegmentBitmapIndexIterator::_prefetch_pages_of_ordinals(const IndexedColumnReader& column,
+                                                             const SparseRange<>& ordinals, size_t min_pages) const {
+    if (_prefetch_disabled) {
+        return;
+    }
     std::vector<PagePointer> pages;
     for (size_t i = 0; i < ordinals.size() && pages.size() < _max_prefetch_bitmap_pages; i++) { // NOLINT
-        _reader->_bitmap_column_reader->data_pages_of_ordinals(ordinals[i].begin(), ordinals[i].end(),
-                                                               _max_prefetch_bitmap_pages - pages.size(), &pages);
+        column.data_pages_of_ordinals(ordinals[i].begin(), ordinals[i].end(), _max_prefetch_bitmap_pages - pages.size(),
+                                      &pages);
+    }
+    // Ranges in ascending order that share a page list it one after another.
+    pages.erase(std::unique(pages.begin(), pages.end(),
+                            [](const PagePointer& a, const PagePointer& b) { return a.offset == b.offset; }),
+                pages.end());
+    if (pages.size() < min_pages) {
+        return;
     }
     for (const auto& page : pages) {
         _prefetch_page(page);
     }
 }
 
-void SegmentBitmapIndexIterator::_prefetch_page(const PagePointer& page) {
+void SegmentBitmapIndexIterator::_prefetch_page(const PagePointer& page) const {
     if (_prefetch_disabled || page.size == 0 || !_prefetched_pages.insert(page.offset).second) {
         return;
     }

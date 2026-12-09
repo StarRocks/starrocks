@@ -361,6 +361,26 @@ TEST(ChooseInvertedIndexQueryTypeTest, all_branches) {
     EXPECT_EQ(QT::EQUAL_QUERY, choose_inverted_index_query_type(true, false, IGN, "foobar").value());
 }
 
+// Which lookups the scan warms the ngram index roots for: those of a wildcard pattern that is not a prefix.
+TEST(ChooseInvertedIndexQueryTypeTest, lookups_that_read_the_ngram_index) {
+    auto reads_ngram = [](bool like, TExprOpcode::type op, std::string_view pattern) {
+        return inverted_index_lookup_reads_ngram(choose_inverted_index_query_type(like, !like, op, pattern), pattern);
+    };
+    const auto MATCH = TExprOpcode::MATCH;
+    EXPECT_TRUE(reads_ngram(false, MATCH, "%tion"));
+    EXPECT_TRUE(reads_ngram(false, MATCH, "%nnec%"));
+    EXPECT_TRUE(reads_ngram(false, MATCH, "c%che"));
+    EXPECT_TRUE(reads_ngram(true, MATCH, "%conn%"));
+    // A prefix is looked up in the dictionary, as is a pattern of '%' alone.
+    EXPECT_FALSE(reads_ngram(false, MATCH, "conn%"));
+    EXPECT_FALSE(reads_ngram(false, MATCH, "%"));
+    // Neither a term nor a LIKE that is not pushed down reads it.
+    EXPECT_FALSE(reads_ngram(false, MATCH, "error"));
+    EXPECT_FALSE(reads_ngram(false, TExprOpcode::MATCH_ANY, "%tion"));
+    EXPECT_FALSE(reads_ngram(false, TExprOpcode::MATCH_ALL, "%tion"));
+    EXPECT_FALSE(reads_ngram(true, MATCH, "%a_b%"));
+}
+
 namespace {
 
 PredicateTree make_or_tree(const std::vector<const ColumnPredicate*>& predicates) {
