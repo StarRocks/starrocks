@@ -84,9 +84,7 @@ public:
                 __m256i selected_vec = all_zero_vec;
                 // load select vector
                 for (int i = 0; i < select_vec_size; ++i) {
-                    loaded_masks[i] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(handle_select_vec[i]));
-                    loaded_masks[i] = ~_mm256_cmpeq_epi8(loaded_masks[i], all_zero_vec);
-                    loaded_masks_value[i] = static_cast<uint32_t>(_mm256_movemask_epi8(loaded_masks[i]));
+                    loaded_masks[i] = SIMDUtils::load_selector_mask(handle_select_vec[i], &loaded_masks_value[i]);
                 }
 
                 // Zero-initialise the ELSE slot before loading so an early all-true WHEN break never leaves it uninitialised.
@@ -150,24 +148,6 @@ public:
             constexpr uint32_t kSubMask = (1u << kLanes) - 1u;
             const __m256i all_zero_vec = _mm256_setzero_si256();
 
-            auto expand_sub_mask = [&](uint32_t sub_mask) -> __m256i {
-                if constexpr (data_size == 2) {
-                    const __m256i data_mask =
-                            _mm256_setr_epi16(0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x100, 0x200, 0x400,
-                                              0x800, 0x1000, 0x2000, 0x4000, static_cast<int16_t>(0x8000u));
-                    __m256i expand_mask = _mm256_set1_epi16(static_cast<int16_t>(sub_mask)) & data_mask;
-                    return _mm256_cmpeq_epi16(expand_mask, data_mask);
-                } else if constexpr (data_size == 4) {
-                    const __m256i data_mask = _mm256_setr_epi32(0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80);
-                    __m256i expand_mask = _mm256_set1_epi32(static_cast<int32_t>(sub_mask)) & data_mask;
-                    return _mm256_cmpeq_epi32(expand_mask, data_mask);
-                } else {
-                    const __m256i data_mask = _mm256_setr_epi64x(0x01, 0x02, 0x04, 0x08);
-                    __m256i expand_mask = _mm256_set1_epi64x(static_cast<int64_t>(sub_mask)) & data_mask;
-                    return _mm256_cmpeq_epi64(expand_mask, data_mask);
-                }
-            };
-
             // Disjoint32 optimisation: resolve mutually disjoint 32-row winner masks once per batch
             // and lazily load only active branches per YMM sub-chunk.
             __m256i const_vecs[select_list_size];
@@ -223,7 +203,7 @@ public:
                         if (resolved == 0) {
                             acc = d_vec;
                         } else {
-                            acc = _mm256_blendv_epi8(acc, d_vec, expand_sub_mask(w_sub));
+                            acc = _mm256_blendv_epi8(acc, d_vec, SIMDUtils::expand_sub_mask<data_size>(w_sub));
                         }
                         resolved |= w_sub;
                         if (resolved == kSubMask) {
