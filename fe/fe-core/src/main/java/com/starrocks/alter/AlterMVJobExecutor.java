@@ -572,7 +572,8 @@ public class AlterMVJobExecutor extends AlterJobExecutor {
             SystemVariable variable = new SystemVariable(varKey, new StringLiteral(entry.getValue()));
             try {
                 GlobalStateMgr.getCurrentState().getVariableMgr().checkSystemVariableExist(variable);
-            } catch (DdlException e) {
+                PropertyAnalyzer.checkMVSessionVariableApplies(variable);
+            } catch (DdlException | AnalysisException e) {
                 throw new SemanticException(e.getMessage());
             }
             setListItems.add(variable);
