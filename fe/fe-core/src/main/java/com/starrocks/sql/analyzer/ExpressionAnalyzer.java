@@ -1605,6 +1605,18 @@ public class ExpressionAnalyzer {
             }
             node.getPartitionExprs().forEach(e -> visit(e, context));
             node.getOrderByElements().stream().map(OrderByElement::getExpr).forEach(e -> visit(e, context));
+<<<<<<< HEAD
+=======
+            if (node.getSkewColumn() != null) {
+                // Same rule as the join skew hint: the skew column is not a child of the AnalyticExpr, so an
+                // expression here would only have its top node visited and reach the planner half-analyzed.
+                if (!(node.getSkewColumn() instanceof SlotRef)) {
+                    throw new SemanticException("Window skew column must be a column reference",
+                            node.getSkewColumn().getPos());
+                }
+                visit(node.getSkewColumn(), context);
+            }
+>>>>>>> cbe2d16 ([BugFix] Require a column reference as the window skew column (#86360))
             verifyAnalyticExpression(node);
             return null;
         }
