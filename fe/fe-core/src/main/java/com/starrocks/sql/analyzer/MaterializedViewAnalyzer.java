@@ -192,6 +192,13 @@ public class MaterializedViewAnalyzer {
         }
     }
 
+    public static void validateGeoOutputColumn(Type type, String columnName) {
+        if (type.isGeoType() || type.hasNestedGeoType()) {
+            throw new SemanticException(
+                    "GEOGRAPHY/GEOMETRY types are not supported as materialized view columns: column '%s'", columnName);
+        }
+    }
+
     public static Set<BaseTableInfo> getBaseTableInfos(QueryStatement queryStatement) {
         return getBaseTableInfos(AnalyzerUtils.collectAllConnectorTableAndViewWithViewDefinition(queryStatement));
     }
@@ -426,7 +433,6 @@ public class MaterializedViewAnalyzer {
 
             // analyze query statement, can check whether tables and columns exist in catalog
             Analyzer.analyze(queryStatement, context);
-            SavedSqlGeoValidator.validate(queryStatement);
             AnalyzerUtils.checkNondeterministicFunction(queryStatement);
             AnalyzerUtils.prohibitTimeTravelQuery(queryStatement, "create materialized view");
 
@@ -727,12 +733,14 @@ public class MaterializedViewAnalyzer {
             }
             List<Column> mvColumns = Lists.newArrayList();
             for (int i = 0; i < relationFields.size(); ++i) {
-                Type type = AnalyzerUtils.transformTableColumnType(relationFields.get(i).getType(), false);
+                Type outputType = relationFields.get(i).getType();
                 String colName = columnNames.get(i);
                 boolean colNullable = relationFields.get(i).isNullable();
                 if (colWithComments != null) {
                     colName = colWithComments.get(i).getColName();
                 }
+                validateGeoOutputColumn(outputType, colName);
+                Type type = AnalyzerUtils.transformTableColumnType(outputType, false);
                 // A materialized view is stored as a native OLAP table. VARIANT (and complex types that
                 // nest it) has no native storage write path, so a generated MV column carrying VARIANT
                 // would abort the BE on refresh (the storage LogicalType dispatch hits its default
