@@ -181,10 +181,10 @@ class SavedSqlGeoValidatorTest {
             analyze("CREATE MATERIALIZED VIEW sync_nested AS " + nested);
             sql.ddl("CREATE OR REPLACE FUNCTION f_nested(wkt STRING) RETURNS " + expr);
             analyze("SELECT f_nested(wkt)" + BASE);
-            reject(CREATE_TABLE.formatted("bad_gc", "v " + generated) + TABLE_OPTIONS);
-            reject("ALTER TABLE " + table + " ADD COLUMN added " + generated);
-            reject("ALTER TABLE " + table + " ADD COLUMN (added " + generated + ")");
-            reject("ALTER TABLE " + table + " MODIFY COLUMN v " + generated);
+            analyze(CREATE_TABLE.formatted("nested_gc", "v " + generated) + TABLE_OPTIONS);
+            analyze("ALTER TABLE " + table + " ADD COLUMN added " + generated);
+            analyze("ALTER TABLE " + table + " ADD COLUMN (added " + generated + ")");
+            analyze("ALTER TABLE " + table + " MODIFY COLUMN v " + generated);
             reject("CREATE BASELINE USING " + nested);
             reject("CREATE BASELINE ON " + nested + " USING " + query);
             reject(PIPE + expr.replace("wkt", "col_string") + " IS NOT NULL");
@@ -215,6 +215,20 @@ class SavedSqlGeoValidatorTest {
                 () -> roundTrip(pipe.getInsertStmt()),
                 () -> roundTrip(query),
                 () -> roundTrip(savedMv));
+    }
+
+    @Test
+    void restoresGeneratedColumnGeoExpressionFromCatalog() throws Exception {
+        String tableName = "gc_geo_descriptor";
+        sql.ddl(CREATE_TABLE.formatted(tableName,
+                "v VARCHAR(128) AS (ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1]))") + TABLE_OPTIONS);
+        Table table = context.getGlobalStateMgr().getLocalMetastore().getTable("saved_geo", tableName);
+        Column restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(table.getColumn("v")), Column.class);
+        Expr expression = restored.getGeneratedColumnExpr(table.getIdToColumn());
+        Scope scope = new Scope(RelationId.anonymous(), new RelationFields(table.getBaseSchema().stream()
+                .map(column -> new Field(column.getName(), column.getType(), null, null)).toList()));
+        ExpressionAnalyzer.analyzeExpression(expression, new AnalyzeState(), scope, context);
+        assertGeometryDescriptor(expression);
     }
 
     private static void assertMaterializedViewArrayDescriptor(MaterializedView mv, GeoTypeDescriptor descriptor)
