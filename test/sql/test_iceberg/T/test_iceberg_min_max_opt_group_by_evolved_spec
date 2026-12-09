@@ -1,0 +1,43 @@
+-- name: test_iceberg_min_max_opt_group_by_evolved_spec
+
+create external catalog iceberg_sql_test_${uuid0} PROPERTIES ("type"="iceberg", "iceberg.catalog.type"="hive", "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}","enable_iceberg_metadata_cache"="true");
+
+create database iceberg_sql_test_${uuid0}.iceberg_db_${uuid0} properties ("location" = "oss://${oss_bucket}/test_iceberg_min_max_opt_group_by_evolved_spec/${uuid0}/iceberg_db_${uuid0}");
+set catalog iceberg_sql_test_${uuid0};
+use iceberg_sql_test_${uuid0}.iceberg_db_${uuid0};
+
+-- month(ts) evolved to identity(ts): the read spec groups by an identity column, but the files written under
+-- month(ts) still hold many ts values, so a GROUP BY ts must not be answered from file min/max.
+create external table t1_${uuid0} (
+    v int,
+    ts datetime
+) partition by (month(ts));
+
+insert into t1_${uuid0} values (1, '2025-06-01 00:00:00'), (2, '2025-06-15 00:00:00'), (3, '2025-06-29 00:00:00');
+alter table t1_${uuid0} drop partition column month(ts);
+alter table t1_${uuid0} add partition column ts;
+insert into t1_${uuid0} values (4, '2025-06-15 00:00:00');
+
+set enable_min_max_optimization = true;
+select ts, min(v), max(v) from t1_${uuid0} group by ts order by ts;
+
+set enable_min_max_optimization = false;
+select ts, min(v), max(v) from t1_${uuid0} group by ts order by ts;
+
+-- identity(c) in every spec: still answered from file min/max.
+create external table t2_${uuid0} (
+    v int,
+    c string
+) partition by (c);
+
+insert into t2_${uuid0} values (1, 'a'), (2, 'a'), (3, 'b');
+
+set enable_min_max_optimization = true;
+select c, min(v), max(v) from t2_${uuid0} group by c order by c;
+
+drop table t1_${uuid0} force;
+drop table t2_${uuid0} force;
+
+drop database iceberg_sql_test_${uuid0}.iceberg_db_${uuid0};
+set catalog default_catalog;
+drop catalog iceberg_sql_test_${uuid0};
