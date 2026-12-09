@@ -1776,4 +1776,37 @@ TEST_F(ParquetFileWriterTest, TestWriteTimestamptzAdjustedToUtc) {
     parquet::Utils::assert_equal_chunk(chunk.get(), read_chunk.get());
 }
 
+// Parquet drops an over-long min/max from its row group; merging the other row groups' bounds would then give bounds
+// that do not cover the file, so such a column reports none.
+TEST_F(ParquetFileWriterTest, TestRowGroupWithoutBoundsDropsTheColumnsBounds) {
+    _writer_options->column_ids = std::vector<FileColumnId>{FileColumnId{1, {}}, FileColumnId{2, {}}};
+    _writer_options->rowgroup_size = 1;
+    std::vector type_descs{TYPE_VARCHAR_DESC, TYPE_INT_DESC};
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs));
+    const std::string long_value(5000, 'z');
+    auto first = std::make_shared<Chunk>();
+    first->append_column(ColumnTestHelper::build_nullable_column<Slice>({"a", "b"}, {0, 0}), 0);
+    first->append_column(ColumnTestHelper::build_nullable_column<int32_t>({10, 20}, {0, 0}), 1);
+    auto second = std::make_shared<Chunk>();
+    second->append_column(ColumnTestHelper::build_nullable_column<Slice>({Slice(long_value)}, {0}), 0);
+    second->append_column(ColumnTestHelper::build_nullable_column<int32_t>({50}, {0}), 1);
+    ASSERT_OK(writer->write(first.get()));
+    ASSERT_OK(writer->write(second.get()));
+    auto result = writer->close();
+    ASSERT_OK(result.io_status);
+
+    const auto& stats = result.file_statistics;
+    ASSERT_EQ(2U, stats.split_offsets->size());
+    ASSERT_EQ(0, stats.lower_bounds->count(1));
+    ASSERT_EQ(0, stats.upper_bounds->count(1));
+    int32_t lower = 0;
+    int32_t upper = 0;
+    memcpy(&lower, stats.lower_bounds->at(2).data(), sizeof(lower));
+    memcpy(&upper, stats.upper_bounds->at(2).data(), sizeof(upper));
+    ASSERT_EQ(10, lower);
+    ASSERT_EQ(50, upper);
+    // The null count does not depend on the dropped bounds.
+    ASSERT_EQ(0, stats.null_value_counts->at(1));
+}
+
 } // namespace starrocks::formats
