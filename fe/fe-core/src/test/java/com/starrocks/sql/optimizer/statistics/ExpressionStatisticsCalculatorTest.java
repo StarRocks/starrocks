@@ -527,25 +527,6 @@ public class ExpressionStatisticsCalculatorTest {
     }
 
     @Test
-<<<<<<< HEAD
-=======
-    public void testHash32DistinctValuesCap() {
-        double uint32Cardinality = 4294967296.0;
-        double rowCount = uint32Cardinality + 1024;
-        ColumnRefOperator columnRefOperator = new ColumnRefOperator(0, VarcharType.VARCHAR, "name", true);
-        Statistics statistics = Statistics.builder()
-                .setOutputRowCount(rowCount)
-                .addColumnStatistic(columnRefOperator, new ColumnStatistic(0, 100, 0, 0, rowCount))
-                .build();
-
-        CallOperator callOperator = new CallOperator(FunctionSet.XX_HASH32, IntegerType.INT,
-                Lists.newArrayList(columnRefOperator));
-        ColumnStatistic columnStatistic = ExpressionStatisticCalculator.calculate(callOperator, statistics);
-        Assertions.assertEquals(uint32Cardinality, columnStatistic.getDistinctValuesCount(), 0.001);
-
-    }
-
-    @Test
     public void testSqrtFunctionCall() {
         ColumnRefOperator columnRefOperator = new ColumnRefOperator(0, FloatType.DOUBLE, "id", true);
         // sqrt and dsqrt are the same backend function, so they must derive identical statistics.
@@ -643,7 +624,6 @@ public class ExpressionStatisticsCalculatorTest {
     }
 
     @Test
->>>>>>> 9a5c851 ([Enhancement] Add statistics to dsqrt (#79216))
     public void testBinaryFunctionCall() {
         ColumnRefOperator left = new ColumnRefOperator(0, IntegerType.INT, "left", true);
         ColumnRefOperator right = new ColumnRefOperator(1, IntegerType.INT, "right", true);
