@@ -319,6 +319,51 @@ public class HybridScanStatsPolicyTest {
     }
 
     @Test
+    public void testInterpolatedPartitionConjunctIsLeftToThePartitionRowsWhenTheyAnswer() {
+        // a range on day(ts) that may keep a day in part. The exact collection declines at the partly kept day; the
+        // estimating one interpolates it.
+        ScalarOperator tsGe = new BinaryPredicateOperator(BinaryType.GE, TS, ConstantOperator.createInt(10));
+        Statistics interpolated = Statistics.buildFrom(metadata(false, List.of(tsGe)))
+                .setEstimatedConjuncts(List.of(tsGe))
+                .setRowCountGranularity(Statistics.RowCountGranularity.PARTITION).build();
+        int[] calls = new int[2];
+        ScanStatsPlan plan = new ScanStatsPlan("key", new ScanStatsWork(0, 1, false), List.of(tsGe), List.of(tsGe),
+                deadline -> {
+                    calls[0]++;
+                    return interpolated;
+                },
+                deadline -> {
+                    calls[1]++;
+                    return null;
+                });
+
+        // the per-partition ANALYZE rows answer: only the exact count is asked for, and they estimate the range
+        FakeSources sources = new FakeSources(metadata(false));
+        sources.partitionRows = 25;
+        sources.partitionPlan = plan;
+        ScanStatsResult result = new HybridScanStatsPolicy().estimate(request(true, tsGe, false), sources);
+        assertEquals(25, result.scanStatistics().getOutputRowCount(), 0.001);
+        assertEquals(0, calls[0]);
+        assertEquals(1, calls[1]);
+
+        // they cannot answer (a bound they do not resolve): the interpolated count is absorbed
+        sources = new FakeSources(metadata(false));
+        sources.partitionPlan = plan;
+        result = new HybridScanStatsPolicy().estimate(request(true, tsGe, false), sources);
+        assertEquals(5000, result.scanStatistics().getOutputRowCount(), 0.001);
+        assertEquals(Statistics.StatsSource.TABLE_METADATA, result.scanStatistics().getStatsSource());
+        assertEquals(1, calls[0]);
+
+        // a count that is exact anyway stands either way
+        sources = new FakeSources(metadata(false));
+        sources.partitionRows = 25;
+        sources.partitionPlan = plan(1, () -> Statistics.buildFrom(metadata(false, List.of(tsGe)))
+                .setRowCountGranularity(Statistics.RowCountGranularity.PARTITION).build());
+        result = new HybridScanStatsPolicy().estimate(request(true, tsGe, false), sources);
+        assertEquals(5000, result.scanStatistics().getOutputRowCount(), 0.001);
+    }
+
+    @Test
     public void testZeroBudgetDoesNotPrepareFileSource() {
         Config.external_scan_stats_planning_budget_ms = 0;
         ScanStatsSources sources = Mockito.mock(ScanStatsSources.class);

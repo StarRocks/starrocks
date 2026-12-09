@@ -54,6 +54,9 @@ public class Statistics {
     // The conjuncts of the scan predicate the row count already includes, as reported by the source that computed
     // the statistics; null when the source does not report them (see ScanAppliedConjuncts).
     private final List<ScalarOperator> appliedConjuncts;
+    // The applied conjuncts whose selectivity the row count includes as an estimate rather than exactly: a partition
+    // conjunct that keeps some partitions only in part, counted by the share of their range it covers. Never null.
+    private final List<ScalarOperator> estimatedConjuncts;
     public enum RowCountGranularity {
         TABLE, MANIFEST, PARTITION, FILE
     }
@@ -80,6 +83,7 @@ public class Statistics {
         this.shadowColumns = Collections.unmodifiableCollection(builder.shadowColumns);
         this.statsSource = builder.statsSource;
         this.appliedConjuncts = builder.appliedConjuncts;
+        this.estimatedConjuncts = builder.estimatedConjuncts;
         this.rowCountGranularity = builder.rowCountGranularity;
         this.multiColumnCombinedStats = Collections.unmodifiableMap(builder.multiColumnCombinedStats);
     }
@@ -90,6 +94,7 @@ public class Statistics {
                        Collection<ColumnRefOperator> shadowColumns,
                        StatsSource statsSource,
                        List<ScalarOperator> appliedConjuncts,
+                       List<ScalarOperator> estimatedConjuncts,
                        RowCountGranularity rowCountGranularity,
                        Map<Set<ColumnRefOperator>, MultiColumnCombinedStats> multiColumnCombinedStats) {
         this.outputRowCount = outputRowCount;
@@ -98,6 +103,7 @@ public class Statistics {
         this.shadowColumns = Collections.unmodifiableCollection(shadowColumns);
         this.statsSource = statsSource;
         this.appliedConjuncts = appliedConjuncts;
+        this.estimatedConjuncts = estimatedConjuncts;
         this.rowCountGranularity = rowCountGranularity;
         this.multiColumnCombinedStats = Collections.unmodifiableMap(multiColumnCombinedStats);
     }
@@ -112,7 +118,7 @@ public class Statistics {
             return this;
         }
         return new Statistics(clamped, columnStatistics, tableRowCountMayInaccurate, shadowColumns, statsSource,
-                appliedConjuncts, rowCountGranularity, multiColumnCombinedStats);
+                appliedConjuncts, estimatedConjuncts, rowCountGranularity, multiColumnCombinedStats);
     }
 
     public double getOutputSize(ColumnRefSet outputColumns) {
@@ -193,6 +199,14 @@ public class Statistics {
      */
     public List<ScalarOperator> getAppliedConjuncts() {
         return appliedConjuncts;
+    }
+
+    /**
+     * The applied conjuncts whose selectivity the row count includes as an estimate (a partition conjunct matching
+     * some partitions only in part) rather than exactly; empty when none.
+     */
+    public List<ScalarOperator> getEstimatedConjuncts() {
+        return estimatedConjuncts;
     }
 
     /**
@@ -285,6 +299,7 @@ public class Statistics {
                 other.shadowColumns,
                 other.statsSource,
                 other.appliedConjuncts,
+                other.estimatedConjuncts,
                 other.rowCountGranularity,
                 other.multiColumnCombinedStats);
     }
@@ -302,6 +317,7 @@ public class Statistics {
         private Collection<ColumnRefOperator> shadowColumns;
         private StatsSource statsSource = StatsSource.NONE;
         private List<ScalarOperator> appliedConjuncts;
+        private List<ScalarOperator> estimatedConjuncts = List.of();
         private RowCountGranularity rowCountGranularity;
         private final Map<Set<ColumnRefOperator>, MultiColumnCombinedStats> multiColumnCombinedStats;
 
@@ -313,6 +329,7 @@ public class Statistics {
         private Builder(double outputRowCount, Map<ColumnRefOperator, ColumnStatistic> columnStatistics,
                         boolean tableRowCountMayInaccurate, Collection<ColumnRefOperator> shadowColumns,
                         StatsSource statsSource, List<ScalarOperator> appliedConjuncts,
+                        List<ScalarOperator> estimatedConjuncts,
                         RowCountGranularity rowCountGranularity,
                         Map<Set<ColumnRefOperator>, MultiColumnCombinedStats> multiColumnCombinedStats) {
             this.outputRowCount = outputRowCount;
@@ -321,6 +338,7 @@ public class Statistics {
             this.shadowColumns = shadowColumns;
             this.statsSource = statsSource;
             this.appliedConjuncts = appliedConjuncts;
+            this.estimatedConjuncts = estimatedConjuncts;
             this.rowCountGranularity = rowCountGranularity;
             this.multiColumnCombinedStats = (multiColumnCombinedStats == null || multiColumnCombinedStats.isEmpty()) ?
                     new HashMap<>() : new HashMap<>(multiColumnCombinedStats);
@@ -329,7 +347,7 @@ public class Statistics {
         private Builder(double outputRowCount, Map<ColumnRefOperator, ColumnStatistic> columnStatistics,
                         boolean tableRowCountMayInaccurate) {
             this(outputRowCount, columnStatistics, tableRowCountMayInaccurate, Lists.newArrayList(),
-                    StatsSource.NONE, null, RowCountGranularity.TABLE, new HashMap<>());
+                    StatsSource.NONE, null, List.of(), RowCountGranularity.TABLE, new HashMap<>());
         }
 
         public Builder setOutputRowCount(double outputRowCount) {
@@ -396,6 +414,12 @@ public class Statistics {
 
         public Builder setAppliedConjuncts(List<ScalarOperator> appliedConjuncts) {
             this.appliedConjuncts = appliedConjuncts == null ? null : List.copyOf(appliedConjuncts);
+            return this;
+        }
+
+        /** The applied conjuncts (see {@link #setAppliedConjuncts}) the row count includes only as an estimate. */
+        public Builder setEstimatedConjuncts(List<ScalarOperator> estimatedConjuncts) {
+            this.estimatedConjuncts = estimatedConjuncts == null ? List.of() : List.copyOf(estimatedConjuncts);
             return this;
         }
 

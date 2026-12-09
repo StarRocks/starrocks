@@ -228,11 +228,11 @@ public class IcebergFileStatsSourceTest {
         PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).identity("tenant").build();
         List<DataFile> files = List.of(file(spec, "tenant=1", 7), file(spec, "tenant=2", 9000),
                 file(spec, "tenant=1", 13));
-        assertEquals(20, IcebergFileStatsSource.countRows(files,
+        assertEquals(20, IcebergFileStatsSource.countRows(files, spec,
                 ResidualEvaluator.of(spec, Expressions.equal("tenant", 1), true)));
-        assertEquals(9000, IcebergFileStatsSource.countRows(files,
+        assertEquals(9000, IcebergFileStatsSource.countRows(files, spec,
                 ResidualEvaluator.of(spec, Expressions.equal("tenant", 2), true)));
-        assertEquals(0, IcebergFileStatsSource.countRows(files,
+        assertEquals(0, IcebergFileStatsSource.countRows(files, spec,
                 ResidualEvaluator.of(spec, Expressions.equal("tenant", 3), true)));
     }
 
@@ -241,10 +241,214 @@ public class IcebergFileStatsSourceTest {
         PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).day("ts").build();
         List<DataFile> files = List.of(file(spec, "ts_day=2026-12-01", 10),
                 file(spec, "ts_day=2026-12-02", 1000));
-        assertEquals(1000, IcebergFileStatsSource.countRows(files, ResidualEvaluator.of(spec,
+        assertEquals(1000, IcebergFileStatsSource.countRows(files, spec, ResidualEvaluator.of(spec,
                 Expressions.greaterThanOrEqual("ts", "2026-12-02T00:00:00"), true)));
-        assertEquals(-1, IcebergFileStatsSource.countRows(files, ResidualEvaluator.of(spec,
+        // 20 of the day's 24 hours
+        assertEquals(833, IcebergFileStatsSource.countRows(files, spec, ResidualEvaluator.of(spec,
                 Expressions.greaterThanOrEqual("ts", "2026-12-02T04:00:00"), true)));
+        // [04:00, 10:00) of 2026-12-01 and [00:00, 10:00) of 2026-12-02
+        assertEquals(Math.round(10 * 20 / 24.0 + 1000 * 10 / 24.0), IcebergFileStatsSource.countRows(files, spec,
+                ResidualEvaluator.of(spec, Expressions.and(
+                        Expressions.greaterThanOrEqual("ts", "2026-12-01T04:00:00"),
+                        Expressions.lessThan("ts", "2026-12-02T10:00:00")), true)));
+        // A file's column bounds narrow its range within the partition: [02:00, 06:00) of [00:00, 08:00]
+        DataFile bounded = DataFiles.builder(spec).withPath("/data/bounded.parquet").withFileSizeInBytes(100)
+                .withPartitionPath("ts_day=2026-12-02")
+                .withMetrics(new Metrics(800L, null, null, null, null,
+                        Map.of(2, Conversions.toByteBuffer(Types.TimestampType.withoutZone(), micros("2026-12-02T00:00:00"))),
+                        Map.of(2, Conversions.toByteBuffer(Types.TimestampType.withoutZone(),
+                                micros("2026-12-02T08:00:00") - 1))))
+                .build();
+        assertEquals(400, IcebergFileStatsSource.countRows(List.of(bounded), spec, ResidualEvaluator.of(spec,
+                Expressions.and(Expressions.greaterThanOrEqual("ts", "2026-12-02T02:00:00"),
+                        Expressions.lessThan("ts", "2026-12-02T06:00:00")), true)));
+        // a writer's null count for the column is not in the range: half the file NULL halves the share
+        DataFile withNulls = DataFiles.builder(spec).withPath("/data/nulls.parquet").withFileSizeInBytes(100)
+                .withPartitionPath("ts_day=2026-12-02")
+                .withMetrics(new Metrics(800L, null, null, Map.of(2, 400L), null,
+                        Map.of(2, Conversions.toByteBuffer(Types.TimestampType.withoutZone(), micros("2026-12-02T00:00:00"))),
+                        Map.of(2, Conversions.toByteBuffer(Types.TimestampType.withoutZone(),
+                                micros("2026-12-02T08:00:00") - 1))))
+                .build();
+        assertEquals(200, IcebergFileStatsSource.countRows(List.of(withNulls), spec, ResidualEvaluator.of(spec,
+                Expressions.and(Expressions.greaterThanOrEqual("ts", "2026-12-02T02:00:00"),
+                        Expressions.lessThan("ts", "2026-12-02T06:00:00")), true)));
+        // OR is not a range to interpolate
+        assertEquals(-1, IcebergFileStatsSource.countRows(files, spec, ResidualEvaluator.of(spec,
+                Expressions.or(Expressions.lessThan("ts", "2026-12-02T02:00:00"),
+                        Expressions.greaterThan("ts", "2026-12-02T06:00:00")), true)));
+    }
+
+    @Test
+    public void testPartialMatchOfAnOrderlessTransformDeclines() {
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).bucket("tenant", 4).build();
+        List<DataFile> files = List.of(file(spec, "tenant_bucket=1", 10));
+        assertEquals(-1, IcebergFileStatsSource.countRows(files, spec, ResidualEvaluator.of(spec,
+                Expressions.greaterThan("tenant", 3), true)));
+        // month and year ranges are calendar months and years
+        PartitionSpec months = PartitionSpec.builderFor(SCHEMA).month("ts").build();
+        assertEquals(Math.round(310 * 21 / 31.0), IcebergFileStatsSource.countRows(
+                List.of(file(months, "ts_month=" + ((2026 - 1970) * 12 + 11), 310)), months, ResidualEvaluator.of(months,
+                        Expressions.lessThan("ts", "2026-12-22T00:00:00"), true)));
+    }
+
+    @Test
+    public void testEstimatesThatCannotBeTrustedDecline() {
+        // A file written before the column was partitioned leaves IS NOT NULL in its residual: its NULL rows are not
+        // known apart, even with bounds for the column.
+        PartitionSpec unpartitioned = PartitionSpec.builderFor(SCHEMA).withSpecId(0).build();
+        PartitionSpec days = PartitionSpec.builderFor(SCHEMA).withSpecId(1).day("ts").build();
+        DataFile old = DataFiles.builder(unpartitioned).withPath("/data/old.parquet").withFileSizeInBytes(100)
+                .withMetrics(new Metrics(100L, null, null, Map.of(2, 90L), null,
+                        Map.of(2, Conversions.toByteBuffer(Types.TimestampType.withoutZone(),
+                                micros("2026-12-02T00:00:00"))),
+                        Map.of(2, Conversions.toByteBuffer(Types.TimestampType.withoutZone(),
+                                micros("2026-12-03T00:00:00")))))
+                .build();
+        assertEquals(-1, IcebergFileStatsSource.countRows(List.of(old), unpartitioned,
+                ResidualEvaluator.of(unpartitioned, Expressions.notNull("ts"), true)));
+        assertEquals(-1, IcebergFileStatsSource.countRows(List.of(old), unpartitioned,
+                ResidualEvaluator.of(unpartitioned, Expressions.and(Expressions.notNull("ts"),
+                        Expressions.greaterThanOrEqual("ts", "2026-12-02T12:00:00")), true)));
+        // without the leftover IS NOT NULL, the same range interpolates over the day partition
+        assertEquals(50, IcebergFileStatsSource.countRows(List.of(file(days, "ts_day=2026-12-02", 100)), days,
+                ResidualEvaluator.of(days, Expressions.and(Expressions.notNull("ts"),
+                        Expressions.greaterThanOrEqual("ts", "2026-12-02T12:00:00")), true)));
+
+        // A BIGINT beyond 2^53 has no unit step as a double.
+        Schema longs = new Schema(Types.NestedField.optional(1, "id", Types.LongType.get()));
+        PartitionSpec truncated = PartitionSpec.builderFor(longs).truncate("id", 10).build();
+        DataFile huge = DataFiles.builder(truncated).withPath("/data/huge.parquet").withFileSizeInBytes(100)
+                .withRecordCount(100).withPartitionPath("id_trunc=9007199254741000").build();
+        assertEquals(-1, IcebergFileStatsSource.countRows(List.of(huge), truncated, ResidualEvaluator.of(truncated,
+                Expressions.equal("id", 9007199254741004L), true)));
+        DataFile small = DataFiles.builder(truncated).withPath("/data/small.parquet").withFileSizeInBytes(100)
+                .withRecordCount(100).withPartitionPath("id_trunc=1000").build();
+        assertEquals(10, IcebergFileStatsSource.countRows(List.of(small), truncated, ResidualEvaluator.of(truncated,
+                Expressions.equal("id", 1004L), true)));
+    }
+
+    @Test
+    public void testPartlyKeptFileCountsItsShareOfColumnStatistics() {
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).day("ts").build();
+        org.apache.iceberg.Table table = new HadoopTables(new Configuration()).create(SCHEMA, spec,
+                Map.of("format-version", "2"), tempDir.resolve("scaled").toString());
+        // tenant is never NULL on the first day and always NULL on the second
+        java.nio.ByteBuffer one = Conversions.toByteBuffer(Types.IntegerType.get(), 1);
+        DataFile first = DataFiles.builder(spec).withPath("/data/first.parquet").withFileSizeInBytes(100)
+                .withPartitionPath("ts_day=2026-12-01")
+                .withMetrics(new Metrics(1000L, Map.of(1, 4000L), Map.of(1, 1000L), Map.of(1, 0L), null,
+                        Map.of(1, one), Map.of(1, one))).build();
+        // all NULL: no bounds for tenant, those of ts only
+        java.nio.ByteBuffer dayStart = Conversions.toByteBuffer(Types.TimestampType.withoutZone(),
+                micros("2026-12-02T00:00:00"));
+        java.nio.ByteBuffer dayEnd = Conversions.toByteBuffer(Types.TimestampType.withoutZone(),
+                micros("2026-12-03T00:00:00") - 1);
+        DataFile second = DataFiles.builder(spec).withPath("/data/second.parquet").withFileSizeInBytes(100)
+                .withPartitionPath("ts_day=2026-12-02")
+                .withMetrics(new Metrics(1000L, Map.of(1, 4000L), Map.of(1, 1000L), Map.of(1, 1000L, 2, 500L), null,
+                        Map.of(2, dayStart), Map.of(2, dayEnd))).build();
+        IcebergFileStatsSource.BoundsAccumulator accumulator =
+                new IcebergFileStatsSource.BoundsAccumulator(table, new IcebergStatisticProvider(), false);
+        IcebergFileStatsSource.RowCount count = new IcebergFileStatsSource.RowCount(Map.of(), true);
+        // the whole first day and a tenth of the second's non-NULL ts values (half of them NULL): 5% of its rows
+        assertEquals(IcebergFileStatsSource.CountResult.OK, IcebergFileStatsSource.countRows(List.of(first, second),
+                -1, spec, ResidualEvaluator.of(spec, Expressions.lessThan("ts", "2026-12-02T02:24:00"), true), null,
+                accumulator, count));
+        assertEquals(1050, Math.round(count.rows));
+        assertEquals(1050, accumulator.stats().getRecordCount());
+        assertEquals(50, accumulator.stats().getNullCounts().get(1));
+        // the kept rows of the interpolated column are not NULL
+        assertEquals(0, accumulator.stats().getNullCounts().getOrDefault(2, 0L));
+        // byte sizes scale with the share, not capped at its rows
+        assertEquals(4200, accumulator.stats().getColumnSizes().get(1));
+    }
+
+    @Test
+    public void testSingleValueFileKeepsComparisonEnds() {
+        // a decimal file whose bounds are both 12.34, in the truncate[10] partition 12.30: <= keeps it, > does not
+        Schema decimals = new Schema(Types.NestedField.optional(1, "d", Types.DecimalType.of(10, 2)));
+        PartitionSpec truncated = PartitionSpec.builderFor(decimals).truncate("d", 10).build();
+        java.nio.ByteBuffer point = Conversions.toByteBuffer(Types.DecimalType.of(10, 2),
+                new java.math.BigDecimal("12.34"));
+        DataFile single = DataFiles.builder(truncated).withPath("/data/single.parquet").withFileSizeInBytes(100)
+                .withPartitionPath("d_trunc=12.30")
+                .withMetrics(new Metrics(100L, null, null, null, null, Map.of(1, point), Map.of(1, point)))
+                .build();
+        List<DataFile> files = List.of(single);
+        java.math.BigDecimal value = new java.math.BigDecimal("12.34");
+        assertEquals(100, IcebergFileStatsSource.countRows(files, truncated,
+                ResidualEvaluator.of(truncated, Expressions.lessThanOrEqual("d", value), true)));
+        assertEquals(0, IcebergFileStatsSource.countRows(files, truncated,
+                ResidualEvaluator.of(truncated, Expressions.greaterThan("d", value), true)));
+        assertEquals(100, IcebergFileStatsSource.countRows(files, truncated,
+                ResidualEvaluator.of(truncated, Expressions.greaterThanOrEqual("d", value), true)));
+        assertEquals(0, IcebergFileStatsSource.countRows(files, truncated,
+                ResidualEvaluator.of(truncated, Expressions.lessThan("d", value), true)));
+    }
+
+    private static long micros(String timestamp) {
+        return java.time.LocalDateTime.parse(timestamp).toEpochSecond(java.time.ZoneOffset.UTC) * 1_000_000L;
+    }
+
+    @Test
+    public void testPartiallyMatchedPartitionIsInterpolatedAndApplied() {
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).day("ts").build();
+        org.apache.iceberg.Table table = new HadoopTables(new Configuration()).create(SCHEMA, spec,
+                Map.of("format-version", "3"), tempDir.resolve("day").toString());
+        DataFile first = file(spec, "ts_day=2026-12-01", 10);
+        DataFile last = file(spec, "ts_day=2026-12-02", 1000);
+        table.newFastAppend().appendFile(first).appendFile(last).commit();
+        // a deletion vector of the partly matched file counts by the same share
+        table.newRowDelta().addDeletes(dv(spec, "ts_day=2026-12-02", last, 240)).commit();
+        IcebergTable icebergTable = mock(IcebergTable.class);
+        when(icebergTable.getNativeTable()).thenReturn(table);
+        when(icebergTable.getReadSchema()).thenAnswer(invocation -> table.schema());
+        when(icebergTable.getPartitionSourceColumnNames()).thenReturn(Set.of("ts"));
+        when(icebergTable.getPartitionColumnNames()).thenReturn(List.of("ts"));
+        ColumnRefOperator ts = new ColumnRefOperator(2, DateType.DATETIME, "ts", true);
+        ScalarOperator predicate = new BinaryPredicateOperator(BinaryType.GE, ts,
+                ConstantOperator.createDatetime(java.time.LocalDateTime.parse("2026-12-02T18:00:00")));
+        ScanStatsRequest request = new ScanStatsRequest(OptimizerFactory.mockContext(new ColumnRefFactory()),
+                "catalog", icebergTable, Map.of(ts, new Column("ts", DateType.DATETIME)), List.of(), predicate, -1,
+                TvrTableSnapshot.of(Optional.of(table.currentSnapshot().snapshotId())));
+        ScanStatsPlan plan = plan(request, mock(IcebergCatalog.class));
+        assertNotNull(plan);
+        assertEquals(List.of(predicate), plan.appliedConjuncts());
+        Statistics statistics = plan.collect().apply(ScanStatsDeadline.NONE);
+        // a quarter of the last day: (1000 - 240) / 4
+        assertEquals(190, statistics.getOutputRowCount());
+        assertEquals(List.of(predicate), statistics.getAppliedConjuncts());
+        // applied as an estimate, told apart from the exact ones
+        assertEquals(List.of(predicate), statistics.getEstimatedConjuncts());
+        // aligned with the day: exact
+        ScalarOperator aligned = new BinaryPredicateOperator(BinaryType.GE, ts,
+                ConstantOperator.createDatetime(java.time.LocalDateTime.parse("2026-12-02T00:00:00")));
+        Statistics exact = plan(withPredicate(request, aligned, -1), mock(IcebergCatalog.class)).collect()
+                .apply(ScanStatsDeadline.NONE);
+        assertEquals(760, exact.getOutputRowCount());
+        assertEquals(List.of(aligned), exact.getAppliedConjuncts());
+        assertEquals(List.of(), exact.getEstimatedConjuncts());
+        // the predicate may keep a day in part; asked for an exact count, the partly kept day declines it
+        assertEquals(List.of(predicate), plan.interpolableConjuncts());
+        assertNull(plan.collectExact().apply(ScanStatsDeadline.NONE));
+        assertEquals(760, plan(withPredicate(request, aligned, -1), mock(IcebergCatalog.class)).collectExact()
+                .apply(ScanStatsDeadline.NONE).getOutputRowCount());
+    }
+
+    @Test
+    public void testDeletionVectorOfARemovedDataFileSubtractsNothing() {
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).identity("tenant").build();
+        org.apache.iceberg.Table table = new HadoopTables(new Configuration()).create(SCHEMA, spec,
+                Map.of("format-version", "3"), tempDir.resolve("dangling-dv").toString());
+        DataFile kept = file(spec, "tenant=1", 7);
+        table.newFastAppend().appendFile(kept).commit();
+        // a vector whose data file is gone, as some writers leave it behind when they rewrite the file
+        DataFile gone = file(spec, "tenant=1", 13);
+        table.newRowDelta().addDeletes(dv(spec, "tenant=1", kept, 2)).addDeletes(dv(spec, "tenant=1", gone, 5))
+                .commit();
+        ScanStatsPlan plan = plan(request(table, table.currentSnapshot().snapshotId()), mock(IcebergCatalog.class));
+        assertEquals(5, plan.collect().apply(ScanStatsDeadline.NONE).getOutputRowCount());
     }
 
     @Test
@@ -449,8 +653,8 @@ public class IcebergFileStatsSourceTest {
                                 2, Conversions.toByteBuffer(Types.TimestampType.withoutZone(), micros(day10)))))
                 .build();
         IcebergFileStatsSource.BoundsAccumulator accumulator = new IcebergFileStatsSource.BoundsAccumulator(table,
-                new IcebergStatisticProvider(), 0, false, Set.of(2));
-        accumulator.add(both);
+                new IcebergStatisticProvider(), false, Set.of(2));
+        accumulator.add(both, 0, 1, Set.of());
         assertEquals(Set.of(2), accumulator.stats().getMinValues().keySet());
         assertEquals(Set.of(2), accumulator.stats().getMaxValues().keySet());
     }

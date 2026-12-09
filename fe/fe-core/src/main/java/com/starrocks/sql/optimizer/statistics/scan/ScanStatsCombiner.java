@@ -55,7 +55,8 @@ public final class ScanStatsCombiner {
         return Statistics.builder().addColumnStatistics(combined)
                 .setOutputRowCount(metadata.getOutputRowCount())
                 .setStatsSource(Statistics.StatsSource.TABLE_METADATA)
-                .setAppliedConjuncts(metadata.getAppliedConjuncts()).build();
+                .setAppliedConjuncts(metadata.getAppliedConjuncts())
+                .setEstimatedConjuncts(metadata.getEstimatedConjuncts()).build();
     }
 
     /**
