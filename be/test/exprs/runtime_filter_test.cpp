@@ -21,20 +21,11 @@
 #include <random>
 #include <utility>
 
-<<<<<<< HEAD
-#include "column/column_helper.h"
-#include "exprs/runtime_filter_bank.h"
-#include "simd/simd.h"
-=======
-#include "base/simd/simd.h"
 #include "column/chunk.h"
 #include "column/column_helper.h"
-#include "exec/runtime_filter_compat/runtime_filter_merger.h"
-#include "exec/runtime_filter_compat/runtime_filter_serde.h"
-#include "exec_primitive/runtime_filter/runtime_filter_helper.h"
 #include "exprs/expr.h"
-#include "runtime/runtime_filter_factory.h"
->>>>>>> 13e62bc ([BugFix] Keep NaN out of the min/max runtime filter bounds (#86274))
+#include "exprs/runtime_filter_bank.h"
+#include "simd/simd.h"
 #include "testutil/column_test_helper.h"
 #include "types/logical_type.h"
 
@@ -1515,57 +1506,6 @@ TEST_F(RuntimeMembershipFilterTest, TestEvaluateBitsetFilter) {
     }
 }
 
-<<<<<<< HEAD
-=======
-TEST_F(RuntimeFilterTest, TestMergerMaxSizeNonPositiveMeansNoLimit) {
-    TRuntimeFilterParams params;
-    EXPECT_EQ(std::numeric_limits<size_t>::max(), RuntimeFilterMerger::resolve_max_size(params));
-
-    params.__set_runtime_filter_max_size(0);
-    EXPECT_EQ(std::numeric_limits<size_t>::max(), RuntimeFilterMerger::resolve_max_size(params));
-
-    params.__set_runtime_filter_max_size(-1);
-    EXPECT_EQ(std::numeric_limits<size_t>::max(), RuntimeFilterMerger::resolve_max_size(params));
-
-    params.__set_runtime_filter_max_size(64L * 1024 * 1024);
-    EXPECT_EQ(64UL * 1024 * 1024, RuntimeFilterMerger::resolve_max_size(params));
-}
-
-TEST_F(RuntimeMembershipFilterTest, TestBitsetSizeDoesNotWrap) {
-    EXPECT_EQ(1, Bitset<TYPE_BIGINT>::num_bytes_for_span(0));
-    EXPECT_EQ(1, Bitset<TYPE_BIGINT>::num_bytes_for_span(7));
-    EXPECT_EQ(2, Bitset<TYPE_BIGINT>::num_bytes_for_span(8));
-    EXPECT_EQ(size_t{1} << 61, Bitset<TYPE_BIGINT>::num_bytes_for_span(std::numeric_limits<size_t>::max()));
-}
-
-// A BIGINT key whose max - min is in [2^64 - 8, 2^64 - 2] used to size the bitset as 0 bytes, so the
-// filter was always preferred over the bloom filter and the first insert wrote through a null pointer.
-TEST_F(RuntimeMembershipFilterTest, TestNoBitsetFilterForNearFullBigintRange) {
-    constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
-    constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
-    ObjectPool pool;
-    for (int64_t lo_offset : {0, 1, 2, 7, 8}) {
-        Columns columns{ColumnTestHelper::build_column<int64_t>({kMin + lo_offset, kMax})};
-        EXPECT_EQ(nullptr, RuntimeFilterFactory::try_create_bitset_filter(&pool, TYPE_BIGINT, columns, 0, 2))
-                << "lo_offset=" << lo_offset;
-    }
-
-    Columns columns{ColumnTestHelper::build_column<int64_t>({kMax - 20, kMax - 3, kMax})};
-    auto* rf = RuntimeFilterFactory::try_create_bitset_filter(&pool, TYPE_BIGINT, columns, 0, 3);
-    ASSERT_NE(nullptr, rf);
-    auto* bitset_rf = down_cast<ComposedRuntimeBitsetFilter<TYPE_BIGINT>*>(rf);
-    bitset_rf->membership_filter().init(3);
-    EXPECT_EQ(3, bitset_rf->membership_filter().bitset().size());
-    for (int64_t v : {kMax - 20, kMax - 3, kMax}) {
-        bitset_rf->insert(v);
-    }
-    const auto probe = ColumnTestHelper::build_column<int64_t>({kMax - 20, kMax - 19, kMax});
-    RuntimeFilter::RunningContext ctx;
-    ctx.use_merged_selection = false;
-    bitset_rf->evaluate(probe.get(), &ctx);
-    _check_equal(ctx.selection, {1, 0, 1});
-}
-
 template <typename LTConstant>
 class MinMaxFilterNaNTest : public ::testing::Test {
 protected:
@@ -1676,15 +1616,15 @@ TYPED_TEST(MinMaxFilterNaNTest, infinities_are_ordinary_keys) {
 // that counts.
 template <typename T>
 static RuntimeFilter* receive_filter_with_bounds(ObjectPool* pool, LogicalType type, T min, T max) {
-    RuntimeFilter* sent = RuntimeFilterFactory::create_empty_filter(pool, type, TJoinDistributionMode::NONE);
-    std::vector<uint8_t> buffer(RuntimeFilterSerde::max_size(RF_VERSION_V3, sent));
-    buffer.resize(RuntimeFilterSerde::serialize(RF_VERSION_V3, sent, buffer.data()));
+    RuntimeFilter* sent = RuntimeFilterHelper::create_runtime_empty_filter(pool, type, TJoinDistributionMode::NONE);
+    std::vector<uint8_t> buffer(RuntimeFilterHelper::max_runtime_filter_serialized_size(RF_VERSION_V3, sent));
+    buffer.resize(RuntimeFilterHelper::serialize_runtime_filter(RF_VERSION_V3, sent, buffer.data()));
     const T bounds[2] = {min, max};
     // min and max are the last two serialized fields.
     memcpy(buffer.data() + buffer.size() - sizeof(bounds), bounds, sizeof(bounds));
 
     RuntimeFilter* received = nullptr;
-    RuntimeFilterSerde::deserialize(pool, &received, buffer.data(), buffer.size());
+    RuntimeFilterHelper::deserialize_runtime_filter(pool, &received, buffer.data(), buffer.size());
     return received;
 }
 
@@ -1752,7 +1692,6 @@ TYPED_TEST(MinMaxFilterNaNTest, topn_filter_keeps_infinities_and_nan) {
     EXPECT_EQ((std::vector<uint8_t>{1, 1, 0}), this->evaluate(*agg, {inf, 2, 1}));
 }
 
->>>>>>> 13e62bc ([BugFix] Keep NaN out of the min/max runtime filter bounds (#86274))
 INSTANTIATE_TEST_SUITE_P(RuntimeFilterTest, RuntimeFilterTestFixture, ::testing::Values(RF_VERSION_V2, RF_VERSION_V3));
 INSTANTIATE_TEST_SUITE_P(RuntimeFilterTest, RuntimeMembershipFilterTestFixture,
                          ::testing::Values(RF_VERSION_V2, RF_VERSION_V3));
