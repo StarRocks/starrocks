@@ -2326,6 +2326,8 @@ Status SegmentIterator::_init_column_iterator_by_cid(const ColumnId cid, const C
     iter_opts.segment_id = _opts.rowset_id + segment_id();
     iter_opts.query_version = _opts.version;
     iter_opts.col_unique_id = ucid;
+    // The filter pages the bloom filter reads, like the pages of a bitmap index lookup, depend on the predicate.
+    iter_opts.prefetch_bloom_filter_pages = _should_prefetch_bitmap_index_pages();
 
     RandomAccessFileOptions opts{.skip_fill_local_cache = !_opts.lake_io_opts.fill_data_cache,
                                  .buffer_size = _opts.lake_io_opts.buffer_size,

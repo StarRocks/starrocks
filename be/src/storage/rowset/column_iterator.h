@@ -75,6 +75,9 @@ struct ColumnIteratorOptions {
     // check whether column pages are all dictionary encoding.
     bool check_dict_encoding = false;
 
+    // Mirrors IndexReadOptions::prefetch_bloom_filter_pages for get_row_ranges_by_bloom_filter().
+    bool prefetch_bloom_filter_pages = false;
+
     void sanity_check() const {
         CHECK_NOTNULL(read_file);
         CHECK_NOTNULL(stats);

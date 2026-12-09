@@ -38,6 +38,7 @@
 #include "common/bloom_filter.h"
 #include "common/logging.h"
 #include "fs/fs_memory.h"
+#include "io/seekable_input_stream.h"
 #include "runtime/mem_tracker.h"
 #include "storage/olap_common.h"
 #include "storage/rowset/bloom_filter_index_reader.h"
@@ -48,6 +49,55 @@
 namespace starrocks {
 
 const std::string kTestDir = "/bloom_filter_index_reader_writer_test";
+
+class FakeBloomFilterWarmHandle final : public io::CacheWarmHandle {
+public:
+    size_t submitted_blocks() const override { return 1; }
+    size_t pending_blocks() const override { return 0; }
+};
+
+// Records, in order, the page reads ('r', offset) and the background fill requests ('w', offset, length) of a file.
+class RecordingBloomFilterInputStream final : public io::SeekableInputStreamWrapper {
+public:
+    struct Event {
+        char kind;
+        int64_t offset;
+        int64_t length;
+    };
+
+    explicit RecordingBloomFilterInputStream(std::shared_ptr<io::SeekableInputStream> stream)
+            : SeekableInputStreamWrapper(stream.get(), kDontTakeOwnership), _stream(std::move(stream)) {}
+
+    Status read_at_fully(int64_t offset, void* out, int64_t count) override {
+        events.push_back({'r', offset, count});
+        return SeekableInputStreamWrapper::read_at_fully(offset, out, count);
+    }
+
+    StatusOr<std::shared_ptr<io::CacheWarmHandle>> warm_cache_async(int64_t offset, size_t length,
+                                                                    bool urgent) override {
+        events.push_back({'w', offset, static_cast<int64_t>(length)});
+        EXPECT_TRUE(urgent);
+        EXPECT_GT(length, 0);
+        if (!warm_supported) {
+            return Status::NotSupported("test: no background cache fill");
+        }
+        return std::make_shared<FakeBloomFilterWarmHandle>();
+    }
+
+    std::vector<Event> of(char kind) const {
+        std::vector<Event> result;
+        for (const auto& e : events) {
+            if (e.kind == kind) result.push_back(e);
+        }
+        return result;
+    }
+
+    std::vector<Event> events;
+    bool warm_supported = true;
+
+private:
+    std::shared_ptr<io::SeekableInputStream> _stream;
+};
 
 class BloomFilterIndexReaderWriterTest : public testing::Test {
 protected:
@@ -163,6 +213,71 @@ protected:
     std::shared_ptr<MemoryFileSystem> _fs = nullptr;
     IndexReadOptions _opts;
     OlapReaderStatistics _stats;
+
+    // An INT bloom filter index of kPrefetchFilters filters of kPrefetchValues values each, read through |stream| with
+    // prefetching allowed (|prefetch|). A filter page holds about 1 MB of filters; these take 128 KB each, so the
+    // index has about 8 filters per page.
+    static constexpr int kPrefetchFilters = 64;
+    static constexpr int kPrefetchValues = 32768;
+    void open_prefetch_index(const std::string& file_name, bool prefetch,
+                             std::unique_ptr<RecordingBloomFilterInputStream>* stream,
+                             std::unique_ptr<BloomFilterIndexReader>* reader,
+                             std::unique_ptr<BloomFilterIndexIterator>* iter) {
+        ColumnIndexMetaPB meta;
+        {
+            ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(kTestDir + "/" + file_name));
+            std::unique_ptr<BloomFilterIndexWriter> writer;
+            BloomFilterOptions bf_options;
+            bf_options.fpp = 0.0001;
+            BloomFilterIndexWriter::create(bf_options, get_type_info(TYPE_INT), &writer);
+            std::vector<int32_t> values(kPrefetchValues);
+            for (int f = 0; f < kPrefetchFilters; f++) {
+                for (int i = 0; i < kPrefetchValues; i++) {
+                    values[i] = f * kPrefetchValues + i;
+                }
+                writer->add_values(values.data(), values.size());
+                ASSERT_OK(writer->flush());
+            }
+            ASSERT_OK(writer->finish(wfile.get(), &meta));
+            ASSERT_OK(wfile->close());
+        }
+        ASSERT_FALSE(meta.bloom_filter_index().bloom_filter().ordinal_index_meta().is_root_data_page());
+
+        ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(kTestDir + "/" + file_name));
+        *stream = std::make_unique<RecordingBloomFilterInputStream>(rfile->stream());
+        _opts.read_file = stream->get();
+        _opts.use_page_cache = false;
+        _opts.prefetch_bloom_filter_pages = prefetch;
+        *reader = std::make_unique<BloomFilterIndexReader>();
+        ASSIGN_OR_ABORT(auto first_load, (*reader)->load(_opts, meta.bloom_filter_index()));
+        ASSERT_TRUE(first_load);
+        ASSERT_OK((*reader)->new_iterator(_opts, iter));
+        (*stream)->events.clear();
+    }
+
+    // The offsets of the filter pages that hold the filters of |ordinals|.
+    static std::set<int64_t> filter_pages(const BloomFilterIndexReader& reader, const std::set<int32_t>& ordinals) {
+        std::set<int64_t> result;
+        for (int32_t ordinal : ordinals) {
+            std::vector<PagePointer> pages;
+            EXPECT_TRUE(reader._bloom_filter_reader->data_pages_of_ordinals(ordinal, ordinal + 1, 1, &pages));
+            for (const auto& page : pages) {
+                result.insert(static_cast<int64_t>(page.offset));
+            }
+        }
+        return result;
+    }
+
+    // Reads the filters of |ordinals| and checks that each one holds its own values.
+    static void read_filters(BloomFilterIndexIterator* iter, const std::set<int32_t>& ordinals) {
+        for (int32_t ordinal : ordinals) {
+            std::unique_ptr<BloomFilter> bf;
+            ASSERT_OK(iter->read_bloom_filter(ordinal, &bf));
+            for (int32_t value : {ordinal * kPrefetchValues, ordinal * kPrefetchValues + kPrefetchValues - 1}) {
+                ASSERT_TRUE(bf->test_bytes(reinterpret_cast<const char*>(&value), sizeof(value)));
+            }
+        }
+    }
 };
 
 TEST_F(BloomFilterIndexReaderWriterTest, test_ngram_zero_gram_num_is_rejected) {
@@ -518,6 +633,149 @@ TEST_F(BloomFilterIndexReaderWriterTest, test_ngram_utf8_case_insensitive_length
     EXPECT_FALSE(bf->test_bytes("\x61\x69\xcc\x87", 4));
 
     delete reader;
+}
+
+// Without prefetching, which is how the filter read before, every filter page is fetched by the read that needs it, one
+// after another: a cold read waits for each of them in turn.
+TEST_F(BloomFilterIndexReaderWriterTest, without_prefetch_each_filter_page_is_fetched_by_its_read) {
+    std::unique_ptr<RecordingBloomFilterInputStream> stream;
+    std::unique_ptr<BloomFilterIndexReader> reader;
+    std::unique_ptr<BloomFilterIndexIterator> iter;
+    open_prefetch_index("prefetch_off", false, &stream, &reader, &iter);
+
+    std::set<int32_t> ordinals;
+    for (int32_t i = 0; i < kPrefetchFilters; i++) ordinals.insert(i);
+    const auto pages = filter_pages(*reader, ordinals);
+    ASSERT_GT(pages.size(), 4);
+
+    iter->prefetch_bloom_filters(ordinals);
+    EXPECT_TRUE(stream->events.empty());
+    read_filters(iter.get(), ordinals);
+    EXPECT_TRUE(stream->of('w').empty());
+    std::set<int64_t> read_pages;
+    for (const auto& e : stream->of('r')) read_pages.insert(e.offset);
+    EXPECT_EQ(pages, read_pages);
+    EXPECT_EQ(0, _stats.bloom_filter_index_prefetch_pages);
+}
+
+// prefetch_bloom_filters() asks, without any read, for exactly the pages the reads that follow read: runs of pages next
+// to each other in the file in one request each, and a page shared by two runs once.
+TEST_F(BloomFilterIndexReaderWriterTest, prefetch_asks_for_exactly_the_filter_pages_the_reads_read) {
+    std::unique_ptr<RecordingBloomFilterInputStream> stream;
+    std::unique_ptr<BloomFilterIndexReader> reader;
+    std::unique_ptr<BloomFilterIndexIterator> iter;
+    open_prefetch_index("prefetch_exact", true, &stream, &reader, &iter);
+
+    // Two long runs far apart, and single filters in between.
+    std::set<int32_t> ordinals;
+    for (int32_t i = 0; i < 20; i++) ordinals.insert(i);
+    for (int32_t i : {30, 31, 40}) ordinals.insert(i);
+    for (int32_t i = 50; i < kPrefetchFilters; i++) ordinals.insert(i);
+    const auto pages = filter_pages(*reader, ordinals);
+
+    iter->prefetch_bloom_filters(ordinals);
+    EXPECT_TRUE(stream->of('r').empty());
+    const auto warms = stream->of('w');
+    ASSERT_FALSE(warms.empty());
+    // Fewer requests than pages: the pages of a run are asked for together.
+    EXPECT_LT(warms.size(), pages.size());
+    // The requests do not overlap, and cover exactly the pages to read.
+    std::set<int64_t> covered;
+    for (size_t i = 0; i < warms.size(); i++) {
+        if (i > 0) {
+            EXPECT_GE(warms[i].offset, warms[i - 1].offset + warms[i - 1].length);
+        }
+    }
+    std::set<int32_t> all;
+    for (int32_t i = 0; i < kPrefetchFilters; i++) all.insert(i);
+    for (int64_t page : filter_pages(*reader, all)) {
+        for (const auto& w : warms) {
+            if (page >= w.offset && page < w.offset + w.length) covered.insert(page);
+        }
+    }
+    EXPECT_EQ(pages, covered);
+    EXPECT_EQ(static_cast<int64_t>(pages.size()), _stats.bloom_filter_index_prefetch_pages);
+    EXPECT_EQ(static_cast<int64_t>(warms.size()), _stats.bloom_filter_index_prefetch_blocks);
+
+    stream->events.clear();
+    read_filters(iter.get(), ordinals);
+    std::set<int64_t> read_pages;
+    for (const auto& e : stream->of('r')) read_pages.insert(e.offset);
+    EXPECT_EQ(pages, read_pages);
+}
+
+// The filters of a single page gain nothing from a request ahead of their read, which fetches the page at once.
+TEST_F(BloomFilterIndexReaderWriterTest, prefetch_skips_a_single_filter_page) {
+    std::unique_ptr<RecordingBloomFilterInputStream> stream;
+    std::unique_ptr<BloomFilterIndexReader> reader;
+    std::unique_ptr<BloomFilterIndexIterator> iter;
+    open_prefetch_index("prefetch_single", true, &stream, &reader, &iter);
+
+    const std::set<int32_t> ordinals{5};
+    ASSERT_EQ(1, filter_pages(*reader, ordinals).size());
+    iter->prefetch_bloom_filters(ordinals);
+    EXPECT_TRUE(stream->events.empty());
+}
+
+// A file that cannot fill its cache in the background is asked once; the reads and the filters are unchanged.
+TEST_F(BloomFilterIndexReaderWriterTest, prefetch_stops_when_the_file_cannot_fill_in_the_background) {
+    std::unique_ptr<RecordingBloomFilterInputStream> stream;
+    std::unique_ptr<BloomFilterIndexReader> reader;
+    std::unique_ptr<BloomFilterIndexIterator> iter;
+    open_prefetch_index("prefetch_unsupported", true, &stream, &reader, &iter);
+    stream->warm_supported = false;
+
+    // Pages far apart, so that a working file would get more than one request.
+    const std::set<int32_t> ordinals{0, 30, kPrefetchFilters - 1};
+    ASSERT_EQ(3, filter_pages(*reader, ordinals).size());
+    iter->prefetch_bloom_filters(ordinals);
+    EXPECT_EQ(1, stream->of('w').size());
+    EXPECT_EQ(0, _stats.bloom_filter_index_prefetch_pages);
+    EXPECT_EQ(0, _stats.bloom_filter_index_prefetch_blocks);
+    read_filters(iter.get(), ordinals);
+}
+
+// At most _max_prefetch_pages pages are asked for ahead of the page being read: prefetch_bloom_filters() asks for the
+// first ones, and each read asks for the pages that keep the window full. Every page is still asked for, once.
+TEST_F(BloomFilterIndexReaderWriterTest, prefetch_keeps_a_bounded_window_ahead_of_the_reads) {
+    std::unique_ptr<RecordingBloomFilterInputStream> stream;
+    std::unique_ptr<BloomFilterIndexReader> reader;
+    std::unique_ptr<BloomFilterIndexIterator> iter;
+    open_prefetch_index("prefetch_window", true, &stream, &reader, &iter);
+    iter->_max_prefetch_pages = 2;
+
+    std::set<int32_t> ordinals;
+    for (int32_t i = 0; i < kPrefetchFilters; i++) ordinals.insert(i);
+    std::set<int32_t> all = ordinals;
+    const auto pages = filter_pages(*reader, all);
+    ASSERT_GT(pages.size(), 4);
+    const std::vector<int64_t> page_list(pages.begin(), pages.end());
+
+    // The pages asked for so far, by the requests recorded in |stream|.
+    auto asked = [&]() {
+        std::set<int64_t> result;
+        for (const auto& w : stream->of('w')) {
+            for (int64_t page : pages) {
+                if (page >= w.offset && page < w.offset + w.length) result.insert(page);
+            }
+        }
+        return result;
+    };
+
+    iter->prefetch_bloom_filters(ordinals);
+    EXPECT_EQ(std::set<int64_t>(page_list.begin(), page_list.begin() + 2), asked());
+
+    for (int32_t ordinal : ordinals) {
+        std::unique_ptr<BloomFilter> bf;
+        ASSERT_OK(iter->read_bloom_filter(ordinal, &bf));
+        // The page being read and at most one page after it.
+        const auto read_page = *filter_pages(*reader, {ordinal}).begin();
+        const auto pos = std::find(page_list.begin(), page_list.end(), read_page) - page_list.begin();
+        const auto window_end = std::min<size_t>(page_list.size(), pos + 2);
+        EXPECT_EQ(std::set<int64_t>(page_list.begin(), page_list.begin() + window_end), asked()) << ordinal;
+    }
+    EXPECT_EQ(pages, asked());
+    EXPECT_EQ(static_cast<int64_t>(pages.size()), _stats.bloom_filter_index_prefetch_pages);
 }
 
 } // namespace starrocks

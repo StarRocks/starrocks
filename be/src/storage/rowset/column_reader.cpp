@@ -809,6 +809,8 @@ Status ColumnReader::bloom_filter(const std::vector<const ColumnPredicate*>& pre
             iter.next();
         }
     }
+    // Cold, each filter page the loop below reads waits for a fetch of its own: ask for all of them at once first.
+    bf_iter->prefetch_bloom_filters(page_ids);
 
     for (const auto& pid : page_ids) {
         std::unique_ptr<BloomFilter> bf;

@@ -1444,6 +1444,11 @@ void LakeDataSource::init_counter(RuntimeState* state) {
     _zone_map_filter_timer = ADD_CHILD_TIMER(_runtime_profile, "ZoneMapIndexFilter", segment_init_name);
     _rows_key_range_filter_timer = ADD_CHILD_TIMER(_runtime_profile, "ShortKeyFilter", segment_init_name);
     _bf_filter_timer = ADD_CHILD_TIMER(_runtime_profile, "BloomFilterFilter", segment_init_name);
+    // lake_scan_warm_index: the bloom filter index pages the filter asked for all at once ahead of reading them.
+    _bf_prefetch_pages_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "BloomFilterIndexPrefetchPages", TUnit::UNIT, "BloomFilterFilter");
+    _bf_prefetch_blocks_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "BloomFilterIndexPrefetchBlocks", TUnit::UNIT, "BloomFilterFilter");
 
     const std::string vector_index_name = "VectorIndex";
     const std::string vector_index_load_name = "VectorIndexLoad";
@@ -1723,6 +1728,8 @@ void LakeDataSource::update_counter(RuntimeState* state) {
     COUNTER_UPDATE(_zone_map_filter_timer, reader_stats.zone_map_filter_ns);
     COUNTER_UPDATE(_rows_key_range_filter_timer, reader_stats.rows_key_range_filter_ns);
     COUNTER_UPDATE(_bf_filter_timer, reader_stats.bf_filter_ns);
+    COUNTER_UPDATE(_bf_prefetch_pages_counter, reader_stats.bloom_filter_index_prefetch_pages);
+    COUNTER_UPDATE(_bf_prefetch_blocks_counter, reader_stats.bloom_filter_index_prefetch_blocks);
     COUNTER_UPDATE(_read_pk_index_timer, reader_stats.read_pk_index_ns);
 
     COUNTER_UPDATE(_raw_rows_counter, reader_stats.raw_rows_read);

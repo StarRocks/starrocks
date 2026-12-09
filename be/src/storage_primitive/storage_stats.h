@@ -144,6 +144,10 @@ struct OlapReaderStatistics {
     // cache blocks those requests newly queued or joined.
     int64_t bitmap_index_prefetch_pages = 0;
     int64_t bitmap_index_prefetch_blocks = 0;
+    // lake_scan_warm_index: the bloom filter (and ngram bloom filter) index pages the filter asked for all at once
+    // ahead of reading them, and the cache blocks those requests newly queued or joined.
+    int64_t bloom_filter_index_prefetch_pages = 0;
+    int64_t bloom_filter_index_prefetch_blocks = 0;
     int64_t vector_index_load_ns = 0;
     int64_t get_row_ranges_by_vector_index_timer = 0;
     int64_t vector_index_cache_lookup_ns = 0;
@@ -512,6 +516,10 @@ struct OlapReaderStatistics {
         rows_del_filtered_after_read += current.rows_del_filtered_after_read - previous.rows_del_filtered_after_read;
         bitmap_index_prefetch_pages += current.bitmap_index_prefetch_pages - previous.bitmap_index_prefetch_pages;
         bitmap_index_prefetch_blocks += current.bitmap_index_prefetch_blocks - previous.bitmap_index_prefetch_blocks;
+        bloom_filter_index_prefetch_pages +=
+                current.bloom_filter_index_prefetch_pages - previous.bloom_filter_index_prefetch_pages;
+        bloom_filter_index_prefetch_blocks +=
+                current.bloom_filter_index_prefetch_blocks - previous.bloom_filter_index_prefetch_blocks;
         remote_io_queue_wait_ns += current.remote_io_queue_wait_ns - previous.remote_io_queue_wait_ns;
         remote_io_fill_wait_ns += current.remote_io_fill_wait_ns - previous.remote_io_fill_wait_ns;
         remote_io_fill_joins += current.remote_io_fill_joins - previous.remote_io_fill_joins;
@@ -621,6 +629,8 @@ struct OlapReaderStatistics {
         bitmap_index_filter_timer += other.bitmap_index_filter_timer;
         bitmap_index_prefetch_pages += other.bitmap_index_prefetch_pages;
         bitmap_index_prefetch_blocks += other.bitmap_index_prefetch_blocks;
+        bloom_filter_index_prefetch_pages += other.bloom_filter_index_prefetch_pages;
+        bloom_filter_index_prefetch_blocks += other.bloom_filter_index_prefetch_blocks;
         vector_index_load_ns += other.vector_index_load_ns;
         get_row_ranges_by_vector_index_timer += other.get_row_ranges_by_vector_index_timer;
         vector_index_cache_lookup_ns += other.vector_index_cache_lookup_ns;

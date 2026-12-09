@@ -36,10 +36,13 @@
 
 #include <map>
 #include <memory>
+#include <set>
+#include <vector>
 
 #include "base/concurrency/once.h"
 #include "common/status.h"
 #include "gen_cpp/segment.pb.h"
+#include "io/seekable_input_stream.h"
 #include "storage/rowset/indexed_column_reader.h"
 #include "storage_primitive/rowid_types.h"
 
@@ -52,6 +55,7 @@ class FileSystem;
 class IndexedColumnReader;
 class IndexedColumnIterator;
 class BloomFilter;
+struct OlapReaderStatistics;
 
 class BloomFilterIndexReader {
     friend class BloomFilterIndexIterator;
@@ -103,12 +107,51 @@ public:
     // Read bloom filter at the given ordinal into `bf`.
     Status read_bloom_filter(rowid_t ordinal, std::unique_ptr<BloomFilter>* bf);
 
+    // Asks the file the iterator reads to fetch, in the background, the filter pages that hold the bloom filters of
+    // |ordinals|, so that the read_bloom_filter() calls that follow, in ordinal order, join those fetches instead of
+    // waiting for one page after another. At most kMaxPrefetchBloomFilterPages pages are asked for ahead of the page
+    // being read: each read_bloom_filter() asks for the pages that keep that many ahead. Pages next to each other in the
+    // file are asked for together, a page the memory page cache holds is not asked for, and filters that all sit in
+    // one page are not prefetched. Nothing here is required for correctness: the reads fetch whatever was not
+    // prefetched. Does nothing unless IndexReadOptions::prefetch_bloom_filter_pages was set (lake_scan_warm_index).
+    void prefetch_bloom_filters(const std::set<int32_t>& ordinals);
+
 private:
     BloomFilterIndexIterator(BloomFilterIndexReader* reader, std::unique_ptr<IndexedColumnIterator> bf_iter)
             : _reader(reader), _bloom_filter_iter(std::move(bf_iter)) {}
 
+    void enable_prefetch(io::SeekableInputStream* file, bool use_page_cache, OlapReaderStatistics* stats) {
+        _prefetch_file = file;
+        _prefetch_use_page_cache = use_page_cache;
+        _prefetch_stats = stats;
+    }
+    // Filter pages asked for at most ahead of the page being read. A filter page is about 1 MB, a cache block: this
+    // bounds the urgent cache fills one filter has in flight, so that they do not hold up the reads of the data pages.
+    static constexpr size_t kMaxPrefetchBloomFilterPages = 16;
+
+    // Asks for the pages of _prefetch_pages up to, but not including, |end|.
+    void _prefetch_until(size_t end);
+    // Starts filling [offset, offset + length), which holds |pages| filter pages. Returns false if the file refuses to
+    // fill in the background.
+    bool _prefetch_range(uint64_t offset, uint64_t length, int64_t pages);
+
     BloomFilterIndexReader* _reader;
     std::unique_ptr<IndexedColumnIterator> _bloom_filter_iter;
+
+    io::SeekableInputStream* _prefetch_file = nullptr;
+    bool _prefetch_use_page_cache = false;
+    OlapReaderStatistics* _prefetch_stats = nullptr;
+    // kMaxPrefetchBloomFilterPages; tests lower it.
+    size_t _max_prefetch_pages = kMaxPrefetchBloomFilterPages;
+    // The pages to read, in file order; the first _prefetch_next of them were asked for, and the one at _prefetch_read
+    // is the page being read. Empty once the file refused to fill in the background.
+    std::vector<PagePointer> _prefetch_pages;
+    size_t _prefetch_next = 0;
+    size_t _prefetch_read = 0;
+    // Scratch for the page of the filter read_bloom_filter() reads.
+    std::vector<PagePointer> _page_of_ordinal;
+    // Kept until the iterator goes: dropping a handle withdraws the interest in a fill not started yet.
+    std::vector<std::shared_ptr<io::CacheWarmHandle>> _prefetch_handles;
 };
 
 } // namespace starrocks

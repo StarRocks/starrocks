@@ -75,6 +75,9 @@ public:
     // Whether a bitmap index iterator may ask |read_file| to fetch the pages its lookups read next in the background,
     // ahead of the reads (lake_scan_warm_index).
     bool prefetch_bitmap_index_pages = false;
+    // Whether a bloom filter index iterator may ask |read_file| to fetch the filter pages the filter reads in the
+    // background, ahead of the reads (lake_scan_warm_index).
+    bool prefetch_bloom_filter_pages = false;
 
     // ============================================================
     // Index Delta Group context (lake-only).

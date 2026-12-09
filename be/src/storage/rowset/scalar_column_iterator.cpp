@@ -579,6 +579,7 @@ Status ScalarColumnIterator::get_row_ranges_by_bloom_filter(const std::vector<co
     opts.lake_io_opts = _opts.lake_io_opts;
     opts.read_file = _opts.read_file;
     opts.stats = _opts.stats;
+    opts.prefetch_bloom_filter_pages = _opts.prefetch_bloom_filter_pages;
     // Thread IDG context into IndexReadOptions so ColumnReader::ngram_bloom_filter
     // can pick up the sidecar .idx file when the footer does not carry the
     // NGRAMBF payload. Leaving these at their defaults (nullptr loader) keeps
