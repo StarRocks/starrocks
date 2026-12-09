@@ -550,41 +550,6 @@ class DecodeContext {
                     stringRefToDictRefMap.getOrDefault(variable, variable) : variable;
         }
 
-<<<<<<< HEAD
-        AggregateFunction buildAggregateFunction(AggregateFunction fn, List<ScalarOperator> newChildren,
-                                                 List<ScalarOperator> originalChildren) {
-            final List<Type> argTypes;
-            final Type intermediateType;
-            final Type returnType;
-            if (FunctionSet.ARRAY_AGG.equals(fn.functionName())) {
-                ScalarOperator child = originalChildren.get(0);
-                if (child.getType().matchesType(fn.getReturnType())
-                        || child.getType().matchesType(fn.getIntermediateTypeOrReturnType())) {
-                    argTypes = Lists.newArrayList();
-                    Map<String, ColumnRefOperator> fieldMapping = getFieldUseStringRefMap(originalChildren.get(0));
-                    Preconditions.checkNotNull(fieldMapping);
-                    for (int i = 0; i < fn.getNumArgs(); ++i) {
-                        argTypes.add(fieldMapping.containsKey("col" + (i + 1)) ? getDictifiedType(fn.getArgs()[i])
-                                : fn.getArgs()[i]);
-                    }
-                } else {
-                    argTypes = newChildren.stream().map(ScalarOperator::getType).toList();
-                }
-                intermediateType = new StructType(argTypes.stream().map(t -> (Type) new ArrayType(t)).toList());
-                returnType = new ArrayType(argTypes.get(0));
-            } else if (FunctionSet.ANY_VALUE.equals(fn.functionName())) {
-                returnType = intermediateType = newChildren.get(0).getType();
-                argTypes = List.of(newChildren.get(0).getType());
-            } else {
-                argTypes = List.of(getDictifiedType(fn.getArgs()[0]));
-                returnType = getDictifiedType(fn.getReturnType());
-                intermediateType = getDictifiedType(fn.getIntermediateType());
-            }
-            AggregateFunction newFn = (AggregateFunction) fn.copy();
-            newFn.setArgsType(argTypes.subList(0, fn.getNumArgs()).toArray(Type[]::new));
-            newFn.setIntermediateType(intermediateType);
-            newFn.setRetType(returnType);
-=======
         AggregateFunction buildAggregateFunction(AggregateFunction fn, List<ScalarOperator> newChildren) {
             Preconditions.checkState(fn.getNumArgs() <= newChildren.size());
             final List<Type> argTypes =
@@ -602,7 +567,6 @@ class DecodeContext {
             newFn.setArgsType(argTypes.toArray(Type[]::new));
             newFn.setIntermediateType(typeInfo.intermediateType);
             newFn.setRetType(typeInfo.returnType);
->>>>>>> 02eace8 ([Refactor][BugFix] Refactor low cardinality aggregation logic and output handling (#74970))
             return newFn;
         }
 
