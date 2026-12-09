@@ -30,6 +30,7 @@ import com.starrocks.catalog.Table;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.tvr.TvrVersionRange;
+import com.starrocks.connector.statistics.ConnectorPartitionSummary;
 import com.starrocks.connector.statistics.ConnectorTableColumnStats;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
@@ -57,6 +58,7 @@ import com.starrocks.sql.optimizer.operator.Projection;
 import com.starrocks.sql.optimizer.operator.UKFKConstraints;
 import com.starrocks.sql.optimizer.operator.logical.LogicalAggregationOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalEsScanOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalHiveScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalIcebergScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalJoinOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalKuduScanOperator;
@@ -870,6 +872,65 @@ public class StatisticsCalculatorTest {
         } finally {
             connectContext.setDumpInfo(previous);
         }
+    }
+
+    @Test
+    public void testHiveScanFromAnalyzedPartitionRows() {
+        // ANALYZE statistics of a Hive table partitioned by a DATE column, with its three partitions' rows: an equality
+        // on the partition column is estimated as the rows of the partition it selects, not by the whole-table
+        // selectivity of the value
+        Table hiveTable = connectContext.getGlobalStateMgr().getMetadataMgr()
+                .getTable(connectContext, "hive0", "partitioned_db", "lineitem_par");
+        Map<ColumnRefOperator, Column> refToColumn = Maps.newHashMap();
+        Map<Column, ColumnRefOperator> columnToRef = Maps.newHashMap();
+        ColumnRefOperator shipDate = null;
+        List<Column> columns = hiveTable.getColumns();
+        for (int i = 0; i < columns.size(); i++) {
+            ColumnRefOperator ref = new ColumnRefOperator(i, columns.get(i).getType(), columns.get(i).getName(), true);
+            refToColumn.put(ref, columns.get(i));
+            columnToRef.put(columns.get(i), ref);
+            if (columns.get(i).getName().equals("l_shipdate")) {
+                shipDate = ref;
+            }
+        }
+        Assertions.assertEquals(Map.of("l_shipdate", 0.0), hiveTable.getPartitionColumnGranules());
+
+        double[] days = new double[3];
+        for (int i = 0; i < 3; i++) {
+            days[i] = Utils.getLongFromDateTime(LocalDateTime.of(1998, 1, 1 + i, 0, 0));
+        }
+        ConnectorPartitionSummary summary = new ConnectorPartitionSummary(new long[] {100, 50, 150}, new long[3],
+                new double[] {1, 1, 1}, days, days, null, null, 7);
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public Statistics getTableStatisticsFromInternalStatistics(Table table, Map<ColumnRefOperator,
+                    Column> cols, boolean queryTriggerAnalyzeEnabled) {
+                Statistics.Builder builder = Statistics.builder();
+                cols.keySet().forEach(col -> builder.addColumnStatistic(col,
+                        new ColumnStatistic(days[0], days[2], 0.0, 4.0, 3)));
+                return builder.setOutputRowCount(300).setStatsSource(Statistics.StatsSource.ANALYZE).build();
+            }
+        };
+        new MockUp<CachedStatisticStorage>() {
+            @Mock
+            public List<ConnectorTableColumnStats> getConnectorTableStatistics(Table table, List<String> cols,
+                                                                               boolean queryTriggerAnalyzeEnabled) {
+                return cols.stream().map(c -> c.equals("l_shipdate")
+                        ? new ConnectorTableColumnStats(new ColumnStatistic(days[0], days[2], 0.0, 4.0, 3), 300L,
+                        "2026-12-08 00:00:00").withPartitionSummary(summary)
+                        : ConnectorTableColumnStats.unknown()).collect(Collectors.toList());
+            }
+        };
+
+        ScalarOperator predicate = new BinaryPredicateOperator(BinaryType.EQ, shipDate,
+                ConstantOperator.createDate(LocalDateTime.of(1998, 1, 2, 0, 0)));
+        LogicalHiveScanOperator scan = new LogicalHiveScanOperator(hiveTable, refToColumn, columnToRef, -1,
+                predicate);
+        GroupExpression groupExpression = new GroupExpression(scan, Lists.newArrayList());
+        groupExpression.setGroup(new Group(0));
+        ExpressionContext expressionContext = new ExpressionContext(groupExpression);
+        new StatisticsCalculator(expressionContext, columnRefFactory, optimizerContext).estimatorStats();
+        Assertions.assertEquals(50, expressionContext.getStatistics().getOutputRowCount(), 0.001);
     }
 
     private void estimateIcebergScan(Table icebergTable, Map<ColumnRefOperator, Column> refToColumn,

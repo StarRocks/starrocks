@@ -53,6 +53,7 @@ import com.starrocks.connector.paimon.PaimonGlobalIndexPlanInfo.Reason;
 import com.starrocks.connector.paimon.PaimonGlobalIndexPlanInfo.Result;
 import com.starrocks.connector.statistics.ConnectorNdvEstimator;
 import com.starrocks.connector.statistics.StatisticsUtils;
+import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SimpleExecutor;
@@ -116,6 +117,7 @@ import org.apache.paimon.utils.TagManager;
 import org.apache.paimon.view.View;
 import org.apache.paimon.view.ViewImpl;
 
+import java.io.FileNotFoundException;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -672,6 +674,66 @@ public class PaimonMetadata implements ConnectorMetadata {
         } else {
             TvrVersionRange range = TvrTableDelta.of(start, end);
             return DEFAULT_MAIN_BRANCH.equals(branch) ? range : new PaimonVersionRange(range, branch);
+        }
+    }
+
+    // Snapshots read on the planning thread at most: a longer history since ANALYZE is not told.
+    static final int MAX_SNAPSHOTS_SINCE_ANALYZE = 100;
+
+    // From the latest snapshot of the main branch back to the one before it, the snapshots committed after ANALYZE
+    // wrote its statistics. Only an append-only table without deletion vectors tells its writes apart: there an APPEND
+    // commit adds its delta records and nothing else, while ANALYZE commits and its compactions leave the rows
+    // unchanged. In a primary-key table an APPEND commit may update rows it does not add and a compaction may drop
+    // expired records, and deletion vectors delete rows in APPEND commits and apply them in compactions; those, an
+    // OVERWRITE, a read of another snapshot or branch, a snapshot no longer kept before reaching that time, or a
+    // history longer than MAX_SNAPSHOTS_SINCE_ANALYZE cannot be told.
+    @Override
+    public TableChangesSince getChangesSinceAnalyze(Table table, TvrVersionRange version, long analyzedAtMillis) {
+        // a plain read of the table resolves to its latest snapshot (getTableVersionRange); a version or branch the
+        // query names comes as another range
+        if (!(table instanceof PaimonTable paimonTable) || !(version instanceof TvrTableSnapshot)
+                || version.isEmpty() || !version.end().isPresent() || version.end().get() < 0) {
+            return TableChangesSince.UNKNOWN;
+        }
+        try {
+            org.apache.paimon.table.Table nativeTable = paimonTable.getNativeTable();
+            if (!(nativeTable instanceof DataTable dataTable)) {
+                return TableChangesSince.UNKNOWN;
+            }
+            boolean appendOnly = nativeTable.primaryKeys().isEmpty()
+                    && !CoreOptions.fromMap(nativeTable.options()).deletionVectorsEnabled();
+            SnapshotManager snapshotManager = dataTable.snapshotManager();
+            long appended = 0;
+            long id = version.end().get();
+            for (int read = 0; ; read++) {
+                Snapshot snapshot;
+                try {
+                    snapshot = read < MAX_SNAPSHOTS_SINCE_ANALYZE ? snapshotManager.tryGetSnapshot(id) : null;
+                } catch (FileNotFoundException e) {
+                    snapshot = null;
+                }
+                if (snapshot == null) {
+                    // the history ran out (or is too long to read) before reaching ANALYZE
+                    return TableChangesSince.UNKNOWN;
+                }
+                if (snapshot.timeMillis() <= analyzedAtMillis) {
+                    return TableChangesSince.appended(appended);
+                }
+                Snapshot.CommitKind kind = snapshot.commitKind();
+                if (kind == Snapshot.CommitKind.APPEND) {
+                    if (!appendOnly || snapshot.deltaRecordCount() <= 0) {
+                        return TableChangesSince.UNKNOWN;
+                    }
+                    appended += snapshot.deltaRecordCount();
+                } else if (!(kind == Snapshot.CommitKind.COMPACT && appendOnly)
+                        && kind != Snapshot.CommitKind.ANALYZE) {
+                    return TableChangesSince.UNKNOWN;
+                }
+                id--;
+            }
+        } catch (Exception e) {
+            LOG.debug("Failed to read the changes of {} since ANALYZE", table.getName(), e);
+            return TableChangesSince.UNKNOWN;
         }
     }
 

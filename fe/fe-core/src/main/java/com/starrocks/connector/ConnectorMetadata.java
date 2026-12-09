@@ -312,6 +312,17 @@ public interface ConnectorMetadata {
         return TableChangesSince.UNKNOWN;
     }
 
+    /**
+     * {@link #getChangesSinceAnalyze(Table, TvrVersionRange, long)} for a format without a history of its own: it may
+     * tell what was added since ANALYZE by the partitions ANALYZE did not see. {@code analyzedPartitionNameHashes}
+     * holds {@link com.starrocks.connector.statistics.ConnectorPartitionSummary#hashPartitionName} of every partition
+     * ANALYZE wrote statistics for, or is null when they are not known.
+     */
+    default TableChangesSince getChangesSinceAnalyze(Table table, TvrVersionRange tableVersionRange,
+                                                     long analyzedAtMillis, long[] analyzedPartitionNameHashes) {
+        return getChangesSinceAnalyze(table, tableVersionRange, analyzedAtMillis);
+    }
+
     // return true if the connector has self info schema
     default boolean hasSelfInfoSchema() {
         return false;
