@@ -24,6 +24,7 @@ import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.common.profile.Timer;
 import com.starrocks.common.profile.Tracers;
+import com.starrocks.common.tvr.TvrTableDelta;
 import com.starrocks.common.tvr.TvrVersionRange;
 import com.starrocks.connector.ConnectorMetadata;
 import com.starrocks.connector.ConnectorMetadataRequestContext;
@@ -36,6 +37,7 @@ import com.starrocks.connector.RemoteFileInfo;
 import com.starrocks.connector.RemoteFileInfoSource;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.statistics.StatisticsUtils;
+import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.ExpressionPrinter;
@@ -556,6 +558,25 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         deltaOps.invalidateTable(dbName, tableName);
         if (cacheUpdateProcessor != null) {
             cacheUpdateProcessor.invalidateTable(dbName, tableName);
+        }
+    }
+
+    // From the commit files the table's snapshot was built from (those after its last checkpoint): see
+    // DeltaLakeChangesSinceAnalyze. The scan reads the table's own snapshot, so an incremental read is not told.
+    @Override
+    public TableChangesSince getChangesSinceAnalyze(Table table, TvrVersionRange version, long analyzedAtMillis) {
+        if (!(table instanceof DeltaLakeTable deltaTable)
+                || (version instanceof TvrTableDelta && version.start() != null && version.start().isPresent())
+                || !(deltaTable.getDeltaSnapshot() instanceof SnapshotImpl snapshot)
+                || deltaTable.getDeltaEngine() == null) {
+            return TableChangesSince.UNKNOWN;
+        }
+        try {
+            return DeltaLakeChangesSinceAnalyze.since(deltaTable.getDeltaEngine(),
+                    snapshot.getLogSegment().getDeltas(), analyzedAtMillis);
+        } catch (Exception e) {
+            LOG.debug("Failed to read the changes of {} since ANALYZE", table.getName(), e);
+            return TableChangesSince.UNKNOWN;
         }
     }
 
