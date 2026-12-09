@@ -6382,15 +6382,19 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
         Relation from = null;
         List<SelectListItem> selectItems = visit(context.selectItem(), SelectListItem.class);
 
-        if (context.fromClause() instanceof com.starrocks.sql.parser.StarRocksParser.DualContext) {
+        com.starrocks.sql.parser.StarRocksParser.FromContext fromContext =
+                context.fromClause() instanceof com.starrocks.sql.parser.StarRocksParser.FromContext
+                        ? (com.starrocks.sql.parser.StarRocksParser.FromContext) context.fromClause() : null;
+        // SELECT * reads the columns of a FROM clause: without one (FROM DUAL or no FROM at all) it would
+        // expand to the hidden column of the single dual row and return a made-up NULL
+        if (fromContext == null || fromContext.relations() == null) {
             for (SelectListItem item : selectItems) {
                 if (item.isStar()) {
                     throw new ParsingException(PARSER_ERROR_MSG.noTableUsed(), item.getPos());
                 }
             }
-        } else {
-            com.starrocks.sql.parser.StarRocksParser.FromContext fromContext =
-                    (com.starrocks.sql.parser.StarRocksParser.FromContext) context.fromClause();
+        }
+        if (fromContext != null) {
             if (fromContext.relations() != null) {
                 List<Relation> relations = visit(fromContext.relations().relation(), Relation.class);
                 Iterator<Relation> iterator = relations.iterator();
