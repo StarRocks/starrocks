@@ -143,7 +143,8 @@ public final class ConnectorPartitionSummaryLoader {
     }
 
     // null when the column's min / max cannot be compared reliably, the estimate then keeps the table-wide statistics
-    private static ConnectorPartitionSummary buildColumn(Type type, List<Row> rows) {
+    @VisibleForTesting
+    static ConnectorPartitionSummary buildColumn(Type type, List<Row> rows) {
         // a double tells wide decimals apart no better than it does big integers
         if (type.isDecimalOfAnyVersion() && type.getPrecision() > 15) {
             return null;
@@ -169,13 +170,13 @@ public final class ConnectorPartitionSummaryLoader {
             nullCounts[i] = row.nullCount();
             distinctCounts[i] = row.distinctCount();
             if (isString) {
-                // an empty bound is either an empty string value or a missing one, and the two cannot be told apart
-                if (row.rowCount() > row.nullCount()
-                        && ((row.min() == null || row.min().isEmpty()) || (row.max() == null || row.max().isEmpty()))) {
-                    return null;
-                }
-                stringMins[i] = emptyToNull(row.min());
-                stringMaxs[i] = emptyToNull(row.max());
+                // ANALYZE writes a missing bound as '' (IFNULL(MIN(..), '')). With a non-empty max, an empty min is
+                // the empty string itself, the smallest string; an empty max leaves the partition's bounds unknown
+                // (null), which keeps the partition in every estimate and out of the covered spans.
+                boolean knownBounds = row.rowCount() > row.nullCount() && row.min() != null
+                        && row.max() != null && !row.max().isEmpty();
+                stringMins[i] = knownBounds ? row.min() : null;
+                stringMaxs[i] = knownBounds ? row.max() : null;
             } else {
                 mins[i] = toDouble(type, row.min());
                 maxs[i] = toDouble(type, row.max());
@@ -206,10 +207,6 @@ public final class ConnectorPartitionSummaryLoader {
     private static boolean hasFraction(String value) {
         int dot = value == null ? -1 : value.indexOf('.');
         return dot >= 0 && value.substring(dot + 1).chars().anyMatch(ch -> ch >= '1' && ch <= '9');
-    }
-
-    private static String emptyToNull(String value) {
-        return value == null || value.isEmpty() ? null : value;
     }
 
     private static String string(JsonArray data, int i) {

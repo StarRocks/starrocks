@@ -62,6 +62,16 @@ public class IcebergAppliedConjunctResolver implements AppliedConjunctResolver {
      * already includes, or null when it includes none.
      */
     public static Predicate<ScalarOperator> appliedBy(IcebergTable table, Statistics scanStatistics) {
+        return appliedBy(table, scanStatistics, Set.of());
+    }
+
+    /**
+     * As {@link #appliedBy(IcebergTable, Statistics)}, for a row count that keeps whole manifests: a conjunct on an
+     * identity partition column in {@code multiValuedIdentityColumns} (lower-cased; some counted manifest holds
+     * more than one value of it) is not applied, the manifest it keeps holds rows of other partitions too.
+     */
+    public static Predicate<ScalarOperator> appliedBy(IcebergTable table, Statistics scanStatistics,
+                                                      Set<String> multiValuedIdentityColumns) {
         org.apache.iceberg.Table nativeTable;
         try {
             nativeTable = table.getNativeTable();
@@ -121,6 +131,9 @@ public class IcebergAppliedConjunctResolver implements AppliedConjunctResolver {
                         && (columnStatistic == null || columnStatistic.isUnknown())
                         && IcebergManifestRowFraction.isRangeComparison(conjunct)
                         && converter.convertStrict(List.of(conjunct), context) != null;
+            }
+            if (multiValuedIdentityColumns.contains(name)) {
+                return false;
             }
             if (ExternalScanPredicates.containsStringToTemporalCast(conjunct)) {
                 // the cast column is the identity partition column checked above, the other side a constant
