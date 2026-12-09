@@ -47,31 +47,50 @@ concept HashFunctionConcept = requires(HashFunction h, const void* data, int32_t
 
 // Hash function type tags
 struct FNVHash {
-    [[always_inline]] static uint32_t hash(const void* data, int32_t bytes, uint32_t seed) {
+    ALWAYS_INLINE static uint32_t hash(const void* data, int32_t bytes, uint32_t seed) {
         return HashUtil::fnv_hash(data, bytes, seed);
     }
 };
 
 struct CRC32Hash {
-    [[always_inline]] static uint32_t hash(const void* data, int32_t bytes, uint32_t seed) {
+    ALWAYS_INLINE static uint32_t hash(const void* data, int32_t bytes, uint32_t seed) {
         return HashUtil::zlib_crc_hash(data, bytes, seed);
     }
 };
 
 struct MurmurHash3Hash {
-    [[always_inline]] static uint32_t hash(const void* data, int32_t bytes, uint32_t seed) {
+    ALWAYS_INLINE static uint32_t hash(const void* data, int32_t bytes, uint32_t seed) {
         return HashUtil::murmur_hash3_32(data, bytes, seed);
     }
 };
 
 struct XXHash3 {
-    // Call the header-inlined XXH3 directly instead of HashUtil::xx_hash3_64, which is an out-of-line
-    // function. For fixed-length columns `bytes` is a compile-time constant here, so the compiler drops
-    // XXH3's length dispatch and inlines the 4-8 byte (or 16 byte) path into the row loop. The result
-    // is bit-identical to HashUtil::xx_hash3_64, so exchange routing and partitioned runtime filters
-    // stay consistent across BE versions.
-    [[always_inline]] static uint32_t hash(const void* data, int32_t bytes, uint32_t seed) {
-        return static_cast<uint32_t>(XXH3_64bits_withSeed(data, static_cast<size_t>(bytes), seed));
+    ALWAYS_INLINE static uint32_t hash(const void* data, int32_t bytes, uint32_t seed) {
+        if (bytes >= 4 && bytes <= 8) {
+            uint64_t h =
+                    XXH3_len_4to8_64b(static_cast<const xxh_u8*>(data), static_cast<size_t>(bytes), XXH3_kSecret, seed);
+#if !defined(__AVX512DQ__)
+            XXH_COMPILER_GUARD(h);
+#endif
+            return static_cast<uint32_t>(h);
+        }
+        if (bytes >= 9 && bytes <= 16) {
+            uint64_t h = XXH3_len_9to16_64b(static_cast<const xxh_u8*>(data), static_cast<size_t>(bytes), XXH3_kSecret,
+                                            seed);
+#if !defined(__AVX512DQ__)
+            XXH_COMPILER_GUARD(h);
+#endif
+            return static_cast<uint32_t>(h);
+        }
+        if (bytes >= 1 && bytes <= 3) {
+            uint64_t h =
+                    XXH3_len_1to3_64b(static_cast<const xxh_u8*>(data), static_cast<size_t>(bytes), XXH3_kSecret, seed);
+#if !defined(__AVX512DQ__)
+            XXH_COMPILER_GUARD(h);
+#endif
+            return static_cast<uint32_t>(h);
+        }
+        return static_cast<uint32_t>(HashUtil::xx_hash3_64(data, UNLIKELY(bytes <= 0) ? 0 : bytes, seed));
     }
 };
 
@@ -441,7 +460,7 @@ public:
     }
 
 private:
-    [[always_inline]] uint32_t* slot(uint32_t idx) const {
+    ALWAYS_INLINE uint32_t* slot(uint32_t idx) const {
         if constexpr (std::is_same_v<SelectorType, SelectorSingle>) {
             return _hashes;
         } else if constexpr (std::is_same_v<SelectorType, SelectorRangeRebased>) {
