@@ -357,8 +357,14 @@ public class StatisticExecutor {
     }
 
     public boolean dropExternalHistogramRawColumn(ConnectContext statsConnectCtx, String rawTableUUID, String columnName) {
-<<<<<<< HEAD
-        List<String> columnNames = Lists.newArrayList(columnName);
+        return dropExternalHistogramRawColumns(statsConnectCtx, rawTableUUID, Lists.newArrayList(columnName));
+    }
+
+    public boolean dropExternalHistogramRawColumns(ConnectContext statsConnectCtx, String rawTableUUID,
+                                                   List<String> columnNames) {
+        if (CollectionUtils.isEmpty(columnNames)) {
+            return true;
+        }
         String existsSql = StatisticSQLBuilder.buildExistsExternalHistogramRawColumnsSQL(rawTableUUID, columnNames);
         Optional<Boolean> exists = rawKeyedRowExists(statsConnectCtx, existsSql);
         if (exists.isEmpty()) {
@@ -368,13 +374,6 @@ public class StatisticExecutor {
             LOG.debug("No stale raw-keyed external histogram rows, skip cleanup: {}", existsSql);
             return true;
         }
-=======
-        return dropExternalHistogramRawColumns(statsConnectCtx, rawTableUUID, Lists.newArrayList(columnName));
-    }
-
-    public boolean dropExternalHistogramRawColumns(ConnectContext statsConnectCtx, String rawTableUUID,
-                                                   List<String> columnNames) {
->>>>>>> 7c7c6e0 ([Enhancement] Batch insert histogram statistics (#76912))
         String sql = StatisticSQLBuilder.buildDropExternalHistogramSQLForRawUuid(rawTableUUID, columnNames);
         LOG.debug("Cleanup stale raw-keyed external histogram row SQL: {}", sql);
         return executeRawKeyedCleanupDML(statsConnectCtx, sql);
