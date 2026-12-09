@@ -50,6 +50,7 @@
 
 #include "base/bthreads/semaphore.h"
 #include "common/status.h"
+#include "common/statusor.h"
 #include "gutil/ref_counted.h"
 // resolve `barrier` macro conflicts with boost/thread.hpp header file
 #undef barrier
@@ -484,19 +485,17 @@ public:
 
     // Waits until all the tasks submitted via this token are completed.
     //
-    // Also returns once the pool or this token is shut down, and a shutdown discards the queued tasks without
-    // running them. A caller that uses the results of its tasks should call wait_and_check_dropped() instead.
-    void wait();
+    // A shutdown of the pool or of this token discards the queued tasks without running them and also ends the
+    // wait. wait() then returns Aborted, so a caller never mistakes tasks that never ran for completed ones; it
+    // keeps returning Aborted afterwards. A caller that only needs the tasks to be gone, such as a destructor,
+    // may ignore the status. A non-OK status allocates, which only happens after such a shutdown.
+    Status wait();
 
-    // Like wait(), but returns Aborted if a shutdown of the pool or of this token discarded any task queued
-    // on this token without running it.
-    Status wait_and_check_dropped();
-
-    // Waits for all submissions using this token are complete, or until 'delta'
-    // time elapses.
+    // Like wait(), but gives up once 'delta' time elapses.
     //
-    // Returns true if all submissions are complete, false otherwise.
-    [[nodiscard]] bool wait_for(const MonoDelta& delta);
+    // Returns true if all submissions are complete, false if the time ran out, and the error wait() would
+    // return if they are complete but a shutdown discarded some of them.
+    [[nodiscard]] StatusOr<bool> wait_for(const MonoDelta& delta);
 
 private:
     // All possible token states. Legal state transitions:
@@ -541,6 +540,9 @@ private:
     // Changes this token's state to 'new_state' taking actions as needed.
     void transition(State new_state);
 
+    // What a finished wait reports when a shutdown discarded 'num_dropped_tasks' queued tasks.
+    static Status dropped_tasks_status(int64_t num_dropped_tasks);
+
     // Returns true if this token has a task queued and ready to run, or if a
     // task belonging to this token is already running.
     bool is_active() const { return _state == State::RUNNING || _state == State::QUIESCING; }
@@ -572,7 +574,7 @@ private:
     int _active_threads{0};
 
     // Number of queued tasks that a shutdown of the pool or of this token discarded without running them.
-    // Updated in the same critical section that quiesces the token, so it is final when wait() returns.
+    // Updated in the same critical section that quiesces the token, so it is final when a wait ends.
     int64_t _num_dropped_tasks{0};
 
     // Whether ThreadPool::new_token() added this token to its pool's set. Set under the pool lock before the token is

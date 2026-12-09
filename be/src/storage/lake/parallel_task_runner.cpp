@@ -29,7 +29,8 @@ ParallelTaskRunner::ParallelTaskRunner(ThreadPoolToken* token)
 
 ParallelTaskRunner::~ParallelTaskRunner() {
     // A task still in flight would write into _mutex / _status as they are destroyed. wait() rather than
-    // join(): join() allocates the status it reports, and a destructor must not throw.
+    // join(): join() copies the status it reports, which allocates when it is an error, and a destructor must
+    // not throw.
     wait();
 }
 
@@ -60,19 +61,20 @@ void ParallelTaskRunner::run(std::function<Status()> task) {
 void ParallelTaskRunner::wait() {
     if (_token != nullptr) {
         // Cheap on an already-idle token, so no need to track whether we have waited before; that also
-        // keeps a runner reusable across two phases sharing one token.
-        _token->wait();
+        // keeps a runner reusable across two phases sharing one token. The caller only needs the tasks gone,
+        // so the dropped-task error is join()'s to report.
+        (void)_token->wait();
     }
 }
 
 Status ParallelTaskRunner::join() {
     Status dropped;
     if (_token != nullptr) {
-        // A plain wait() also returns once a shutdown has dropped queued tasks without running them.
-        // Returning OK then would hand the caller results that were never computed: a null sstable that
+        // The wait also ends once a shutdown has dropped queued tasks without running them. Returning OK
+        // then would hand the caller results that were never computed: a null sstable that
         // LakePersistentIndex::init dereferences, or a PK index rebuilt without the rows of the dropped
         // segment scans, which then lets a publish commit duplicate keys.
-        dropped = _token->wait_and_check_dropped();
+        dropped = _token->wait();
     }
     std::lock_guard<std::mutex> l(_mutex);
     _status.update(dropped);

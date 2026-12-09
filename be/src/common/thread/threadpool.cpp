@@ -250,28 +250,38 @@ void ThreadPoolToken::shutdown() {
     }
 }
 
-void ThreadPoolToken::wait() {
-    std::unique_lock l(_pool->_lock);
-    _pool->check_not_pool_thread_unlocked();
-    _not_running_cond.wait(l, [&]() { return !is_active(); });
+Status ThreadPoolToken::wait() {
+    int64_t num_dropped_tasks = 0;
+    {
+        std::unique_lock l(_pool->_lock);
+        _pool->check_not_pool_thread_unlocked();
+        _not_running_cond.wait(l, [&]() { return !is_active(); });
+        num_dropped_tasks = _num_dropped_tasks;
+    }
+    return dropped_tasks_status(num_dropped_tasks);
 }
 
-Status ThreadPoolToken::wait_and_check_dropped() {
-    std::unique_lock l(_pool->_lock);
-    _pool->check_not_pool_thread_unlocked();
-    _not_running_cond.wait(l, [&]() { return !is_active(); });
-    if (_num_dropped_tasks > 0) {
+StatusOr<bool> ThreadPoolToken::wait_for(const MonoDelta& delta) {
+    int64_t num_dropped_tasks = 0;
+    {
+        std::unique_lock l(_pool->_lock);
+        _pool->check_not_pool_thread_unlocked();
+        if (!_not_running_cond.wait_for(l, std::chrono::nanoseconds(delta.ToNanoseconds()),
+                                        [&]() { return !is_active(); })) {
+            return false;
+        }
+        num_dropped_tasks = _num_dropped_tasks;
+    }
+    RETURN_IF_ERROR(dropped_tasks_status(num_dropped_tasks));
+    return true;
+}
+
+Status ThreadPoolToken::dropped_tasks_status(int64_t num_dropped_tasks) {
+    if (num_dropped_tasks > 0) {
         return Status::Aborted(Substitute("$0 queued tasks were dropped by a thread pool shutdown without running",
-                                          _num_dropped_tasks));
+                                          num_dropped_tasks));
     }
     return Status::OK();
-}
-
-bool ThreadPoolToken::wait_for(const MonoDelta& delta) {
-    std::unique_lock l(_pool->_lock);
-    _pool->check_not_pool_thread_unlocked();
-    return _not_running_cond.wait_for(l, std::chrono::nanoseconds(delta.ToNanoseconds()),
-                                      [&]() { return !is_active(); });
 }
 
 void ThreadPoolToken::transition(State new_state) {

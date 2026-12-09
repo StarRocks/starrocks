@@ -176,8 +176,7 @@ Status SpillPartitionChunkWriter::flush() {
 }
 
 Status SpillPartitionChunkWriter::wait_flush() {
-    _chunk_spill_token->wait();
-    return Status::OK();
+    return _chunk_spill_token->wait();
 }
 
 Status SpillPartitionChunkWriter::finish() {
@@ -207,14 +206,25 @@ Status SpillPartitionChunkWriter::finish() {
 const int64_t SpillPartitionChunkWriter::kWaitMilliseconds = 10;
 
 bool SpillPartitionChunkWriter::is_finished() {
-    bool finished = _chunk_spill_token->wait_for(MonoDelta::FromMilliseconds(kWaitMilliseconds)) &&
-                    _block_merge_token->wait_for(MonoDelta::FromMilliseconds(kWaitMilliseconds));
-    return finished;
+    for (auto* token : {_chunk_spill_token.get(), _block_merge_token.get()}) {
+        auto finished = token->wait_for(MonoDelta::FromMilliseconds(kWaitMilliseconds));
+        if (!finished.ok()) {
+            // A shutdown dropped spill or merge tasks, so the written data is incomplete. Nothing is left to
+            // wait for; report the error and finish.
+            _handle_err(finished.status());
+            return true;
+        }
+        if (!finished.value()) {
+            return false;
+        }
+    }
+    return true;
 }
 
 Status SpillPartitionChunkWriter::merge_blocks() {
     SCOPED_TIMER(_sink_profile ? _sink_profile->merge_blocks_timer : nullptr);
-    _chunk_spill_token->wait();
+    // Merging without the spill tasks a shutdown dropped would lose their chunks.
+    RETURN_IF_ERROR(_chunk_spill_token->wait());
     auto write_func = [this](Chunk* chunk) { return _flush_chunk(chunk, false); };
     auto flush_func = [this]() {
         // Commit file after each merge function to ensure the data written to one file is ordered,

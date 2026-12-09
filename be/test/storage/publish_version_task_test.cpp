@@ -508,8 +508,10 @@ TEST_F(PublishVersionTaskTest, test_publish_version_cancellation) {
 
     // Shutdown the pool in a separate thread, then release the blocker so shutdown can complete
     std::thread shutdown_th([&]() { pool->shutdown(); });
-    // Wait until the token has been shutdown
-    ASSERT_TRUE(token->wait_for(MonoDelta::FromSeconds(60)));
+    // Wait until the shutdown has dropped the queued publish task, which the token reports. EXPECT, not ASSERT: the
+    // blocker still has to be released for the shutdown thread to finish.
+    auto finished = token->wait_for(MonoDelta::FromSeconds(60));
+    EXPECT_TRUE(finished.status().is_aborted()) << finished.status();
     {
         std::lock_guard<std::mutex> lk(mu);
         release_blocker = true;

@@ -50,9 +50,8 @@ namespace starrocks::lake {
 // rather than an error.
 //
 // A task the token accepted but never ran fails join(). ThreadPool::shutdown() and
-// ThreadPoolToken::shutdown() discard queued tasks without running them and still let the token's
-// wait() return; the token counts those tasks, and join() waits with wait_and_check_dropped(), the
-// same check the hand-written waits on branch-4.1 use.
+// ThreadPoolToken::shutdown() discard queued tasks without running them and end the token's wait;
+// the token counts those tasks and its wait() then returns Aborted, which join() reports.
 //
 // A task that fails does not cancel the tasks after it: several callers depend on side effects --
 // releasing per-segment state, accumulating IO stats -- that must still happen on a publish that is
@@ -83,9 +82,10 @@ public:
     // Aborted when a shutdown of the pool or the token dropped a queued task without running it.
     Status join();
 
-    // Wait for every task submitted so far, and nothing else: it builds no status, so it does not
-    // allocate. For cleanup that only needs the tasks gone before their captured state is destroyed
-    // (the destructor, scope guards that run while unwinding); callers that use the results call join().
+    // Wait for every task submitted so far, and nothing else: it ignores the dropped-task error and does
+    // not copy the first error, so it allocates only after a shutdown dropped tasks. For cleanup that only
+    // needs the tasks gone before their captured state is destroyed (the destructor, scope guards that run
+    // while unwinding); callers that use the results call join().
     void wait();
 
 private:

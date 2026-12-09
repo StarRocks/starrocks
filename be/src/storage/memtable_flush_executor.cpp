@@ -141,9 +141,12 @@ void FlushToken::cancel(const Status& st) {
 }
 
 Status FlushToken::wait() {
-    _flush_token->wait();
+    // A flush task that a shutdown dropped never ran and set no status, so its memtable is lost unless the
+    // token reports it.
+    Status dropped = _flush_token->wait();
     std::lock_guard l(_status_lock);
-    return _status;
+    RETURN_IF_ERROR(_status);
+    return dropped;
 }
 
 // Wait for all flush tasks to complete with a timeout.
@@ -153,9 +156,9 @@ Status FlushToken::wait() {
 // @return StatusOr<bool>:
 //   - Returns true if all tasks completed within the timeout
 //   - Returns false if timeout occurred but tasks are still running
-//   - Returns error Status if any flush task failed
+//   - Returns error Status if any flush task failed, or if a shutdown dropped one before it ran
 StatusOr<bool> FlushToken::wait_for(int64_t timeout_ms) {
-    bool completed = _flush_token->wait_for(MonoDelta::FromMilliseconds(timeout_ms));
+    StatusOr<bool> completed = _flush_token->wait_for(MonoDelta::FromMilliseconds(timeout_ms));
     std::lock_guard l(_status_lock);
     RETURN_IF_ERROR(_status);
     return completed;
