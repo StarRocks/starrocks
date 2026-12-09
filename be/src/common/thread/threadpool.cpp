@@ -56,51 +56,6 @@ namespace starrocks {
 
 namespace {
 bvar::Adder<int64_t> g_threadpool_task_exception_total("threadpool_task_exception_total");
-<<<<<<< HEAD
-=======
-
-// Logs a thread that failed to start after do_submit() accepted the task it was for, so it must not throw. The usual
-// line needs memory (the Status as text, a stack trace), and memory may be what ran out: then a line made only of
-// what is already in memory goes out instead, and only if that fails too is the failure left unlogged. 'status' is
-// null when not even the Status describing the failure could be built.
-void log_create_thread_failure(const std::string& pool_name, const Status* status) noexcept {
-    if (status != nullptr) {
-        try {
-            // Lets a test throw here, which is what running out of memory while logging looks like.
-            TEST_SYNC_POINT("ThreadPool::do_submit:log_create_thread_failure");
-            const std::string reason = status->to_string();
-            const std::string stack = get_stack_trace();
-            LOG(ERROR) << "Thread pool failed to create thread: " << reason << "\n" << stack;
-            return;
-        } catch (...) {
-        }
-    }
-    try {
-        const std::string_view reason = status != nullptr ? status->message() : std::string_view("out of memory");
-        LOG(ERROR) << "Thread pool failed to create thread: " << reason << ", pool=" << pool_name;
-    } catch (...) {
-    }
-}
-
-// Logs an exception thrown by a task when the pool carries on after it (enable_threadpool_catch_task_exception). It
-// must not throw: the stack trace needs memory, which may be what ran out, and a second exception would leave the
-// worker before its bookkeeping and end the process. 'what' is null for an exception of an unknown type.
-void log_task_exception(const std::string& pool_name, const char* kind, const char* what) noexcept {
-    try {
-        // Lets a test throw here, which is what running out of memory while logging looks like.
-        TEST_SYNC_POINT("ThreadPool::dispatch_thread:log_task_exception");
-        // Built before the log message: glog still writes out a message that an exception destroys, and an exception
-        // from writing it while this one is in flight would end the process.
-        const std::string stack = get_stack_trace();
-        if (what != nullptr) {
-            LOG(ERROR) << "Thread pool task failed with " << kind << " in pool '" << pool_name << "': " << what << "\n"
-                       << stack;
-        } else {
-            LOG(ERROR) << "Thread pool task failed with " << kind << " in pool '" << pool_name << "'\n" << stack;
-        }
-    } catch (...) {
-    }
-}
 
 // What a finished wait reports when a shutdown discarded 'num_dropped_tasks' queued tasks. Built after the pool lock
 // is released, since a non-OK status allocates.
@@ -111,7 +66,6 @@ Status dropped_tasks_status(int64_t num_dropped_tasks) {
     }
     return Status::OK();
 }
->>>>>>> b0a2175 ([BugFix] Make ThreadPoolToken::wait() report tasks dropped by a shutdown (#86326))
 } // namespace
 
 using std::string;
