@@ -176,7 +176,11 @@ Status SpillPartitionChunkWriter::flush() {
 }
 
 Status SpillPartitionChunkWriter::wait_flush() {
-    return _chunk_spill_token->wait();
+    // A spill that a shutdown dropped lost its chunks. Report it through the error handler, like the merge does, so
+    // that the sink fails while finish() still runs and closes the output stream: returning the error here would
+    // skip finish() and leave the driver waiting on a stream nobody closes.
+    _handle_err(_chunk_spill_token->wait());
+    return Status::OK();
 }
 
 Status SpillPartitionChunkWriter::finish() {
