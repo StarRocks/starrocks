@@ -394,7 +394,6 @@ public class SplitMultiPhaseAggRule extends SplitAggregateRule {
         return elseOperator;
     }
 
-<<<<<<< HEAD
     /**
      * The builtin if(BOOLEAN, DECIMAL, DECIMAL) signatures declare a wildcard decimal return type,
      * so taking it as-is yields an expression typed DECIMAL(-1,-1). Both branches built above carry
@@ -411,14 +410,9 @@ public class SplitMultiPhaseAggRule extends SplitAggregateRule {
         return newFn;
     }
 
-    private boolean isThreeStageMoreEfficient(ConnectContext connectContext, OptExpression input,
-                                              List<ColumnRefOperator> groupKeys,
-                                              List<ColumnRefOperator> partitionByColumns) {
-=======
     static boolean isThreeStageMoreEfficient(ConnectContext connectContext, OptExpression input,
                                              List<ColumnRefOperator> groupKeys,
                                              List<ColumnRefOperator> partitionByColumns) {
->>>>>>> ccaa6d6 ([Enhancement] Avoid group by skew optimization when high distinct NDV (#74167))
         final SessionVariable sv = connectContext.getSessionVariable();
         if (sv.getNewPlannerAggStage() == FOUR_STAGE.ordinal()) {
             return false;
