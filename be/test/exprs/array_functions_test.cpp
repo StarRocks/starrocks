@@ -23,13 +23,7 @@
 #include "column/array_column.h"
 #include "column/const_column.h"
 #include "column/map_column.h"
-<<<<<<< HEAD
-=======
-#include "column/nullable_column.h"
-#include "column/variant_column.h"
-#include "column/variant_encoder.h"
 #include "exprs/array_size_limit.h"
->>>>>>> ebd6d67 ([Enhancement] Add max_array_length session variable (#77913))
 #include "exprs/builtin_functions.h"
 #include "exprs/mock_vectorized_expr.h"
 #include "testutil/assert.h"

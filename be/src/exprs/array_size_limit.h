@@ -18,8 +18,8 @@
 
 #include <string_view>
 
+#include "common/compiler_util.h"
 #include "exprs/function_context.h"
-#include "gutil/compiler_util.h"
 
 namespace starrocks {
 
