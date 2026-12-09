@@ -357,7 +357,14 @@ public class StatisticExecutor {
     }
 
     public boolean dropExternalHistogramRawColumn(ConnectContext statsConnectCtx, String rawTableUUID, String columnName) {
-        List<String> columnNames = Lists.newArrayList(columnName);
+        return dropExternalHistogramRawColumns(statsConnectCtx, rawTableUUID, Lists.newArrayList(columnName));
+    }
+
+    public boolean dropExternalHistogramRawColumns(ConnectContext statsConnectCtx, String rawTableUUID,
+                                                   List<String> columnNames) {
+        if (CollectionUtils.isEmpty(columnNames)) {
+            return true;
+        }
         String existsSql = StatisticSQLBuilder.buildExistsExternalHistogramRawColumnsSQL(rawTableUUID, columnNames);
         Optional<Boolean> exists = rawKeyedRowExists(statsConnectCtx, existsSql);
         if (exists.isEmpty()) {
