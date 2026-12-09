@@ -21,12 +21,14 @@ import com.starrocks.common.Pair;
 import com.starrocks.common.tvr.TvrTableDelta;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.tvr.TvrVersionRange;
+import com.starrocks.connector.RemoteFileInfo;
 import com.starrocks.connector.delta.DeltaConnectorScanRangeSource;
 import com.starrocks.connector.delta.DeltaLakeAddFileStatsSerDe;
 import com.starrocks.connector.delta.DeltaLakeCatalogProperties;
 import com.starrocks.connector.delta.DeltaLakeEngine;
 import com.starrocks.connector.delta.DeltaLakeMetadata;
 import com.starrocks.connector.delta.DeltaMetastoreOperations;
+import com.starrocks.connector.delta.DeltaRemoteFileInfo;
 import com.starrocks.connector.delta.DeltaStatisticProvider;
 import com.starrocks.connector.delta.ScanFileUtils;
 import com.starrocks.connector.exception.StarRocksConnectorException;
@@ -419,7 +421,8 @@ public class ExternalResourceCleanupTest {
         TestBatchIterator batchIter = new TestBatchIterator(batch);
         Mockito.when(scan.getScanFiles(engine, true)).thenReturn(batchIter);
 
-        FileScanTask fileTask = Mockito.mock(FileScanTask.class);
+        com.starrocks.connector.delta.FileScanTask fileTask =
+                Mockito.mock(com.starrocks.connector.delta.FileScanTask.class);
         DeltaLakeAddFileStatsSerDe serDe = Mockito.mock(DeltaLakeAddFileStatsSerDe.class);
 
         try (MockedStatic<InternalScanFileUtils> internalMock = Mockito.mockStatic(InternalScanFileUtils.class);
@@ -437,38 +440,32 @@ public class ExternalResourceCleanupTest {
                     com.starrocks.sql.optimizer.operator.scalar.ScalarOperator.class, boolean.class);
             iteratorMethod.setAccessible(true);
             @SuppressWarnings("unchecked")
-            CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> iterator =
-                    (CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>>)
+            CloseableIterator<Pair<com.starrocks.connector.delta.FileScanTask, DeltaLakeAddFileStatsSerDe>> iterator =
+                    (CloseableIterator<Pair<com.starrocks.connector.delta.FileScanTask, DeltaLakeAddFileStatsSerDe>>)
                             iteratorMethod.invoke(metadata, table, ConstantOperator.TRUE, false);
 
             Assertions.assertTrue(iterator.hasNext());
-            Pair<FileScanTask, DeltaLakeAddFileStatsSerDe> pair = iterator.next();
+            Pair<com.starrocks.connector.delta.FileScanTask, DeltaLakeAddFileStatsSerDe> pair = iterator.next();
             Assertions.assertEquals(fileTask, pair.first);
             Assertions.assertFalse(iterator.hasNext());
             iterator.close();
             Assertions.assertTrue(rowIter.closed);
             Assertions.assertTrue(batchIter.closed);
 
-            // trigger collectDeltaLakePlanFiles to populate splitTasks
+            // a listing enumerates the files again and keeps none of them
+            TestRowIterator listedRows = new TestRowIterator(row);
+            TestBatchIterator listedBatches = new TestBatchIterator(batch);
+            Mockito.when(batch.getRows()).thenReturn(listedRows);
+            Mockito.when(scan.getScanFiles(engine, true)).thenReturn(listedBatches);
             GetRemoteFilesParams params = GetRemoteFilesParams.newBuilder()
                     .setPredicate(ConstantOperator.TRUE)
                     .setTableVersionRange(TvrTableSnapshot.of(Optional.of(1L)))
                     .build();
-            PredicateSearchKey key = PredicateSearchKey.of("db", "tbl", params);
-
-            Method collectMethod = DeltaLakeMetadata.class.getDeclaredMethod(
-                    "collectDeltaLakePlanFiles", PredicateSearchKey.class, com.starrocks.catalog.Table.class,
-                    com.starrocks.sql.optimizer.operator.scalar.ScalarOperator.class,
-                    com.starrocks.qe.ConnectContext.class, List.class);
-            collectMethod.setAccessible(true);
-            collectMethod.invoke(metadata, key, table, ConstantOperator.TRUE, null, List.of("c1"));
-
-            Field splitField = DeltaLakeMetadata.class.getDeclaredField("splitTasks");
-            splitField.setAccessible(true);
-            @SuppressWarnings("unchecked")
-            Map<PredicateSearchKey, List<FileScanTask>> splits =
-                    (Map<PredicateSearchKey, List<FileScanTask>>) splitField.get(metadata);
-            Assertions.assertTrue(splits.containsKey(key));
+            List<RemoteFileInfo> files = metadata.getRemoteFiles(table, params);
+            Assertions.assertEquals(1, files.size());
+            Assertions.assertInstanceOf(DeltaRemoteFileInfo.class, files.get(0));
+            Assertions.assertTrue(listedRows.closed);
+            Assertions.assertTrue(listedBatches.closed);
         }
     }
 
@@ -780,21 +777,13 @@ public class ExternalResourceCleanupTest {
         };
         Mockito.when(scan.getScanFiles(engine, true)).thenReturn(emptyIter);
 
-        Method collectMethod = DeltaLakeMetadata.class.getDeclaredMethod(
-                "collectDeltaLakePlanFiles", PredicateSearchKey.class, com.starrocks.catalog.Table.class,
-                com.starrocks.sql.optimizer.operator.scalar.ScalarOperator.class,
-                com.starrocks.qe.ConnectContext.class, List.class);
-        collectMethod.setAccessible(true);
         GetRemoteFilesParams params = GetRemoteFilesParams.newBuilder()
                 .setPredicate(ConstantOperator.TRUE)
                 .setTableVersionRange(TvrTableSnapshot.of(Optional.of(1L)))
                 .build();
-        PredicateSearchKey key = PredicateSearchKey.of("db", "tbl", params);
 
-        java.lang.reflect.InvocationTargetException ex = Assertions.assertThrows(
-                java.lang.reflect.InvocationTargetException.class,
-                () -> collectMethod.invoke(metadata, key, table, ConstantOperator.TRUE, null, List.of("c1")));
-        Assertions.assertInstanceOf(StarRocksConnectorException.class, ex.getCause());
-        Assertions.assertTrue(ex.getCause().getMessage().contains("Failed to get delta lake scan files"));
+        StarRocksConnectorException ex = Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> metadata.getRemoteFiles(table, params));
+        Assertions.assertTrue(ex.getMessage().contains("Failed to get delta lake scan files"));
     }
 }
