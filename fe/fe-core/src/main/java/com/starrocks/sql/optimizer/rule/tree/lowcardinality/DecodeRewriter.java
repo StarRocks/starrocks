@@ -287,9 +287,6 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
     @Override
     public OptExpression visitPhysicalUnion(OptExpression optExpression, ColumnRefSet fragmentUseDictExprs) {
         PhysicalUnionOperator unionOp = optExpression.getOp().cast();
-<<<<<<< HEAD
-        DecodeInfo info = context.operatorDecodeInfo.getOrDefault(unionOp, DecodeInfo.empty());
-=======
         DecodeInfo info = context.operatorDecodeInfo.get(unionOp);
         if (info == null) {
             info = DecodeInfo.empty();
@@ -298,7 +295,6 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
         final DecodeInfo finalInfo = info;
         encodedUnionColumns.union(unionOp.getOutputColumnRefOp().stream().filter(
                 c -> finalInfo.outputStringColumns.contains(c) || finalInfo.usedStringColumns.contains(c)).toList());
->>>>>>> 1c756ce ([BugFix] Refactoring  UNION ALL dictification to work correctly with SplitWindowSkewToUnion rewrite. (#74977))
         List<Map<ColumnRefOperator, ConstantOperator>> constantMappings =
                 context.unionDictionaryManager.generateConstantEncodingMap(
                         unionOp.getOutputColumnRefOp(), unionOp.getChildOutputColumns(), encodedUnionColumns);
@@ -309,7 +305,7 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
             constantMapping.forEach((key, value) ->
                     columnMapping.put(key, factory.create(value, value.getType(), value.isNullable())));
             unionOp.getChildOutputColumns().get(i).forEach(c -> columnMapping.putIfAbsent(c,
-                    info.inputStringColumns.contains(c.getId()) ? context.stringRefToDictRefMap.getOrDefault(c, c) : c)
+                    finalInfo.inputStringColumns.contains(c.getId()) ? context.stringRefToDictRefMap.getOrDefault(c, c) : c)
             );
             newChildOutputColumns.add(unionOp.getChildOutputColumns().get(i).stream().map(columnMapping::get).toList());
             if (constantMapping.isEmpty()) {
@@ -330,22 +326,13 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
         List<ColumnRefOperator> newColumnRefOp = unionOp.getOutputColumnRefOp().stream().map(
                 c -> encodedUnionColumns.contains(c) ? context.stringRefToDictRefMap.get(c) : c).toList();
 
-<<<<<<< HEAD
-        ColumnRefSet inputColumns = new ColumnRefSet();
-        inputColumns.union(info.inputStringColumns);
-        unionOp.getOutputColumnRefOp().stream().map(ColumnRefOperator::getId).filter(context.allStringColumns::contains)
-                .forEach(inputColumns::union);
-        ScalarOperator newPredicate = rewritePredicate(unionOp.getPredicate(), inputColumns);
-        Projection newProjection = rewriteProjection(unionOp.getProjection(), inputColumns);
-=======
         ScalarOperator newPredicate = rewritePredicate(unionOp.getPredicate(), encodedUnionColumns);
         Projection newProjection = rewriteProjection(unionOp.getProjection(), encodedUnionColumns);
->>>>>>> 1c756ce ([BugFix] Refactoring  UNION ALL dictification to work correctly with SplitWindowSkewToUnion rewrite. (#74977))
 
         PhysicalUnionOperator newUnionOp = new PhysicalUnionOperator(newColumnRefOp, newChildOutputColumns,
                 unionOp.isUnionAll(), unionOp.getLimit(), newPredicate, newProjection,
                 unionOp.isFromIcebergEqualityDeleteRewrite());
-        return rewriteOptExpression(optExpression, newUnionOp, info.outputStringColumns);
+        return rewriteOptExpression(optExpression, newUnionOp, finalInfo.outputStringColumns);
     }
 
 
