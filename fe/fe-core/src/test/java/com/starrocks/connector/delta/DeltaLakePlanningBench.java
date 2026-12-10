@@ -44,7 +44,6 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.optimizer.statistics.scan.AnalyzeScanStatsPolicy;
-import com.starrocks.sql.optimizer.statistics.scan.PartitionRowsEstimate;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsSources;
@@ -262,9 +261,9 @@ public class DeltaLakePlanningBench {
         }
 
         @Override
-        public PartitionRowsEstimate analyzedPartitionRows(ScanStatsRequest request, Statistics analyzed,
-                                                           Supplier<Map<String, Pair<Double, Double>>> ranges) {
-            return null;
+        public double analyzedPartitionRows(ScanStatsRequest request, Statistics analyzed,
+                                            Supplier<Map<String, Pair<Double, Double>>> ranges) {
+            return Double.NaN;
         }
 
         @Override

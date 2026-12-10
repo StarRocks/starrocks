@@ -16,14 +16,11 @@ package com.starrocks.connector.iceberg;
 
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.sql.optimizer.Utils;
-<<<<<<< HEAD
-=======
-import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
->>>>>>> 8bdde48 ([Refactor] Unify external scan statistics planning across Iceberg and Delta (#86540))
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rule.transformation.ListPartitionPruner;
+import org.apache.commons.lang3.StringUtils;
 
 import java.util.Locale;
 import java.util.Set;
@@ -51,8 +48,7 @@ public final class IcebergPartitionPredicates {
      * reads these facts from here, then applies its own rule for what it counts exactly:
      * <ul>
      *   <li>the file-level source needs {@link #onSourceColumns()} and {@link #resolvedByPartitionValues()};</li>
-     *   <li>the applied conjuncts of a manifest-level row count need {@link #identityInEverySpec()} or
-     *       {@link #orderedInEverySpec()} together with {@link #rangeComparison()}.</li>
+     *   <li>the applied conjuncts of a manifest-level row count need {@link #identityInEverySpec()}.</li>
      * </ul>
      *
      * @param column       the source column the conjunct names, directly or through a cast; null when it names none
@@ -64,21 +60,19 @@ public final class IcebergPartitionPredicates {
      *                     it, as the optimizer's applied-conjunct contract needs (compound predicates and function
      *                     or cast operands may be converted by Iceberg, but would stay in its selectivity)
      * @param identityInEverySpec the source column is identity-partitioned in every spec
-     * @param orderedInEverySpec  the source column is time-transform partitioned in every spec
-     * @param rangeComparison     a range comparison of a bare column (see {@link #isRangeComparison})
      */
     public record PartitionConjunct(ColumnRefOperator column, String name, boolean bareColumn,
                                     boolean onSourceColumns, boolean prunable, boolean resolvedByPartitionValues,
-                                    boolean identityInEverySpec, boolean orderedInEverySpec,
-                                    boolean rangeComparison) {
+                                    boolean identityInEverySpec) {
     }
 
     /**
-     * The facts of one conjunct, with the spec-shared columns computed by the caller; {@code everySpec} may be null
-     * when the caller does not need them.
+     * The facts of one conjunct, with the identity-partitioned-in-every-spec columns computed by the caller;
+     * {@code identityInEverySpecColumns} may be null when the caller does not need them.
      */
     public static PartitionConjunct classify(ScalarOperator conjunct, IcebergTable table,
-                                             ColumnsInEverySpec everySpec, Set<String> partitionSourceColumns) {
+                                             Set<String> identityInEverySpecColumns,
+                                             Set<String> partitionSourceColumns) {
         ColumnRefOperator column = sourceColumn(conjunct);
         String name = column == null ? null : StringUtils.lowerCase(column.getName());
         boolean bareColumn = !conjunct.getChildren().isEmpty() && conjunct.getChild(0).isColumnRef();
@@ -87,15 +81,13 @@ public final class IcebergPartitionPredicates {
                 .anyMatch(partition -> partition.equalsIgnoreCase(column.getName()));
         return new PartitionConjunct(column, name, bareColumn,
                 onPartitionSourceColumns(conjunct, partitionSourceColumns), prunable, resolved,
-                everySpec != null && name != null && everySpec.identity().contains(name),
-                everySpec != null && name != null && everySpec.ordered().contains(name),
-                isRangeComparison(conjunct));
+                identityInEverySpecColumns != null && name != null && identityInEverySpecColumns.contains(name));
     }
 
-    /** As {@link #classify(ScalarOperator, IcebergTable, ColumnsInEverySpec, Set)}, reading the source columns. */
+    /** As {@link #classify(ScalarOperator, IcebergTable, Set, Set)}, reading the source columns. */
     public static PartitionConjunct classify(ScalarOperator conjunct, IcebergTable table,
-                                             ColumnsInEverySpec everySpec) {
-        return classify(conjunct, table, everySpec, table.getPartitionSourceColumnNames());
+                                             Set<String> identityInEverySpecColumns) {
+        return classify(conjunct, table, identityInEverySpecColumns, table.getPartitionSourceColumnNames());
     }
 
     // The source column a comparison names, directly or through a cast; null for anything else (a leaf, a function).

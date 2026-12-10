@@ -24,8 +24,10 @@ import com.starrocks.type.IntegerType;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import java.util.List;
 import java.util.Set;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -51,35 +53,26 @@ public class IcebergPartitionPredicatesTest {
     @Test
     public void testClassifyPartitionConjunct() {
         IcebergTable table = Mockito.mock(IcebergTable.class);
-        Mockito.when(table.getPartitionSourceColumnNames()).thenReturn(Set.of("tenant", "ts"));
+        Mockito.when(table.getPartitionSourceColumnNames()).thenReturn(Set.of("tenant"));
         Mockito.when(table.getPartitionColumnNames()).thenReturn(List.of("tenant"));
-        IcebergPartitionPredicates.ColumnsInEverySpec everySpec =
-                new IcebergPartitionPredicates.ColumnsInEverySpec(Set.of("tenant"), Set.of("ts"));
+        Set<String> identityInEverySpec = Set.of("tenant");
         ColumnRefOperator tenant = new ColumnRefOperator(1, IntegerType.INT, "Tenant", true);
-        ColumnRefOperator ts = new ColumnRefOperator(2, IntegerType.INT, "ts", true);
-        ColumnRefOperator v = new ColumnRefOperator(3, IntegerType.INT, "v", true);
+        ColumnRefOperator v = new ColumnRefOperator(2, IntegerType.INT, "v", true);
 
         IcebergPartitionPredicates.PartitionConjunct identity = IcebergPartitionPredicates.classify(
-                new BinaryPredicateOperator(BinaryType.EQ, tenant, ConstantOperator.createInt(1)), table, everySpec);
+                new BinaryPredicateOperator(BinaryType.EQ, tenant, ConstantOperator.createInt(1)), table,
+                identityInEverySpec);
         assertEquals("tenant", identity.name());
         assertTrue(identity.bareColumn());
         assertTrue(identity.onSourceColumns());
         assertTrue(identity.prunable());
         assertTrue(identity.resolvedByPartitionValues());
         assertTrue(identity.identityInEverySpec());
-        assertFalse(identity.orderedInEverySpec());
-
-        IcebergPartitionPredicates.PartitionConjunct ordered = IcebergPartitionPredicates.classify(
-                new BinaryPredicateOperator(BinaryType.GE, ts, ConstantOperator.createInt(1)), table, everySpec);
-        assertFalse(ordered.identityInEverySpec());
-        assertTrue(ordered.orderedInEverySpec());
-        assertTrue(ordered.rangeComparison());
-        assertFalse(ordered.resolvedByPartitionValues());
 
         // a cast names the same source column but the partition values do not decide the conjunct
         IcebergPartitionPredicates.PartitionConjunct cast = IcebergPartitionPredicates.classify(
                 new BinaryPredicateOperator(BinaryType.EQ, new CastOperator(IntegerType.BIGINT, tenant),
-                        ConstantOperator.createInt(1)), table, everySpec);
+                        ConstantOperator.createInt(1)), table, identityInEverySpec);
         assertEquals("tenant", cast.name());
         assertFalse(cast.bareColumn());
         assertTrue(cast.onSourceColumns());
@@ -87,10 +80,11 @@ public class IcebergPartitionPredicatesTest {
         assertTrue(cast.identityInEverySpec());
 
         assertFalse(IcebergPartitionPredicates.classify(
-                new BinaryPredicateOperator(BinaryType.EQ, v, ConstantOperator.createInt(1)), table, everySpec)
+                new BinaryPredicateOperator(BinaryType.EQ, v, ConstantOperator.createInt(1)), table,
+                identityInEverySpec)
                 .onSourceColumns());
         IcebergPartitionPredicates.PartitionConjunct leaf =
-                IcebergPartitionPredicates.classify(ConstantOperator.TRUE, table, everySpec);
+                IcebergPartitionPredicates.classify(ConstantOperator.TRUE, table, identityInEverySpec);
         assertNull(leaf.column());
         assertNull(leaf.name());
     }
