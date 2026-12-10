@@ -3498,6 +3498,18 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
     }
 
     @Test
+    public void testDropTaskStatement() throws Exception {
+        ctxToTestUser();
+        verifyGrantRevoke(
+                "drop task if exists not_exist_task",
+                "grant DROP TASK on system to test",
+                "revoke DROP TASK on system from test",
+                "Access denied; you need (at least one of) the DROP TASK privilege(s) on SYSTEM for this operation");
+    }
+
+    // Gap: the CREATE TASK check shares checkTaskSystemPrivilege with DROP TASK, so it is not tested separately.
+
+    @Test
     public void testStorageVolumeStatement() throws Exception {
         String createSql = "create storage volume local type = s3 " +
                 "locations = ('s3://starrocks-cloud-data-zhangjiakou/luzijie/') comment 'comment' properties " +

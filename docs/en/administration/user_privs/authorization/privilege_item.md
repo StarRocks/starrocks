@@ -37,6 +37,8 @@ This section describes privileges that are available on different objects.
 | OPERATE                 | Manages replicas, configuration items, variables, and transactions. |
 | CREATE GLOBAL FUNCTION  | Creates a global UDF.                                        |
 | CREATE STORAGE VOLUME   | Creates a storage volume for a remote storage system.        |
+| CREATE TASK             | Creates (submits) a task.                                    |
+| DROP TASK               | Drops a task.                                                |
 | SECURITY                | Creates or manages security integrations and group providers. |
 
 ### AI FUNCTION / AI PROVIDER {/* #ai-function-privileges */}
