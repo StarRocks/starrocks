@@ -27,11 +27,6 @@ import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.Statistics;
-<<<<<<< HEAD
-=======
-import com.starrocks.sql.optimizer.statistics.scan.DeclineReason;
-import com.starrocks.sql.optimizer.statistics.scan.PartitionRowsEstimate;
->>>>>>> 37e9c71 ([Refactor] Restructure the external table scan statistics code (#86468))
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsSources;
@@ -105,27 +100,15 @@ class MetadataScanStatsSources implements ScanStatsSources {
         // ANALYZE statistics are those of the main branch's latest data: a Paimon read of another snapshot or branch
         // (any range other than the latest snapshot) may hold other rows in the same partitions
         if (table.isPaimonTable() && !(request.versionRange() instanceof TvrTableSnapshot)) {
-<<<<<<< HEAD
             return Double.NaN;
-=======
-            return PartitionRowsEstimate.declined(DeclineReason.NOT_APPLICABLE);
->>>>>>> 37e9c71 ([Refactor] Restructure the external table scan statistics code (#86468))
         }
         try {
             Map<String, Double> granules = table.getPartitionColumnGranules();
             Set<String> partitionColumns = granules.keySet();
             List<ScalarOperator> conjuncts = Utils.extractConjuncts(request.predicate());
-<<<<<<< HEAD
             if (partitionColumns.isEmpty()
                     || conjuncts.stream().noneMatch(c -> PartitionAnalyzedRows.isHandled(c, partitionColumns))) {
                 return Double.NaN;
-=======
-            if (partitionColumns.isEmpty()) {
-                return PartitionRowsEstimate.declined(DeclineReason.NO_PARTITION_COLUMNS);
-            }
-            if (conjuncts.stream().noneMatch(c -> PartitionAnalyzedRows.isHandled(c, partitionColumns))) {
-                return PartitionRowsEstimate.declined(DeclineReason.NOT_APPLICABLE);
->>>>>>> 37e9c71 ([Refactor] Restructure the external table scan statistics code (#86468))
             }
             List<String> columnNames = request.columns().values().stream().map(Column::getName)
                     .filter(name -> partitionColumns.contains(name.toLowerCase(Locale.ROOT)))
@@ -138,7 +121,6 @@ class MetadataScanStatsSources implements ScanStatsSources {
                     statsByColumn.put(columnNames.get(i).toLowerCase(Locale.ROOT), columnStats.get(i));
                 }
             }
-<<<<<<< HEAD
             // without a summary for every scanned partition column there is nothing to estimate from
             if (statsByColumn.size() < columnNames.size()
                     || statsByColumn.values().stream().anyMatch(stats -> stats.getPartitionSummary() == null)) {
@@ -147,26 +129,13 @@ class MetadataScanStatsSources implements ScanStatsSources {
             Map<String, Pair<Double, Double>> ranges = partitionSourceColumnRanges.get();
             if (ranges == null) {
                 return Double.NaN;
-=======
-            if (statsByColumn.isEmpty()) {
-                return PartitionRowsEstimate.declined(DeclineReason.NO_PARTITION_SUMMARY);
-            }
-            Map<String, Pair<Double, Double>> ranges = partitionSourceColumnRanges.get();
-            if (ranges == null) {
-                // reading them failed
-                return PartitionRowsEstimate.declined(DeclineReason.ERROR);
->>>>>>> 37e9c71 ([Refactor] Restructure the external table scan statistics code (#86468))
             }
             return PartitionAnalyzedRows.estimate(conjuncts, partitionColumns, statsByColumn, ranges, granules,
                     analyzed.getOutputRowCount(), changesSinceAnalyze(request, columnNames, statsByColumn));
         } catch (Exception e) {
             LOG.warn("Failed to estimate the rows of {}.{} from its analyzed partitions", request.catalogName(),
                     table.getName(), e);
-<<<<<<< HEAD
             return Double.NaN;
-=======
-            return PartitionRowsEstimate.declined(DeclineReason.ERROR);
->>>>>>> 37e9c71 ([Refactor] Restructure the external table scan statistics code (#86468))
         }
     }
 

@@ -25,7 +25,10 @@ import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.optimizer.statistics.scan.AppliedConjunctResolver;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.iceberg.PartitionField;
+import org.apache.iceberg.PartitionSpec;
 
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Predicate;
@@ -72,7 +75,6 @@ public class IcebergAppliedConjunctResolver implements AppliedConjunctResolver {
             return null;
         }
         org.apache.iceberg.Schema schema = nativeTable.schema();
-<<<<<<< HEAD
         Set<String> identityColumns = null;
         for (PartitionSpec spec : nativeTable.specs().values()) {
             Set<String> specIdentityColumns = new HashSet<>();
@@ -95,15 +97,6 @@ public class IcebergAppliedConjunctResolver implements AppliedConjunctResolver {
             return null;
         }
         Set<String> identityPartitionColumns = identityColumns;
-=======
-        IcebergPartitionPredicates.ColumnsInEverySpec everySpec =
-                IcebergPartitionPredicates.columnsInEverySpec(nativeTable, schema);
-        if (everySpec == null || everySpec.isEmpty()) {
-            return null;
-        }
-        Set<String> identityPartitionColumns = everySpec.identity();
-        Set<String> orderedPartitionColumns = everySpec.ordered();
->>>>>>> 37e9c71 ([Refactor] Restructure the external table scan statistics code (#86468))
         boolean castResidualPrunes = !table.hasPartitionTransformedEvolution();
         ScalarOperatorToIcebergExpr.IcebergContext context =
                 new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct());
@@ -118,15 +111,7 @@ public class IcebergAppliedConjunctResolver implements AppliedConjunctResolver {
             ColumnRefOperator ref = column.isColumnRef() ? (ColumnRefOperator) column : column.getChild(0).cast();
             String name = StringUtils.lowerCase(ref.getName());
             if (!identityPartitionColumns.contains(name)) {
-<<<<<<< HEAD
                 return false;
-=======
-                ColumnStatistic columnStatistic = scanStatistics.getColumnStatistics().get(ref);
-                return orderedPartitionColumns.contains(name) && column.isColumnRef()
-                        && (columnStatistic == null || columnStatistic.isUnknown())
-                        && IcebergPartitionPredicates.isRangeComparison(conjunct)
-                        && converter.convertStrict(List.of(conjunct), context) != null;
->>>>>>> 37e9c71 ([Refactor] Restructure the external table scan statistics code (#86468))
             }
             if (multiValuedIdentityColumns.contains(name)) {
                 return false;

@@ -15,7 +15,6 @@
 package com.starrocks.sql.optimizer.statistics.scan;
 
 import com.starrocks.common.Pair;
-import com.starrocks.common.profile.Tracers;
 import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
@@ -36,7 +35,6 @@ import java.util.Map;
  * </ol>
  */
 public class AnalyzeScanStatsPolicy implements ScanStatsPolicy {
-    static final String PARTITION_ROWS_TRACE = "ScanStats.partitionRows";
 
     @Override
     public ScanStatsResult estimate(ScanStatsRequest request, ScanStatsSources sources) {
@@ -97,18 +95,8 @@ public class AnalyzeScanStatsPolicy implements ScanStatsPolicy {
                 || switches.incrementalRead()) {
             return statistics;
         }
-<<<<<<< HEAD
         double rows = sources.analyzedPartitionRows(request, statistics, ranges);
         if (Double.isNaN(rows)) {
-=======
-        PartitionRowsEstimate estimate =
-                CollectedFreshnessRule.apply(sources.analyzedPartitionRows(request, statistics, ranges));
-        if (!PartitionRowsEstimate.answers(estimate)) {
-            if (estimate != null) {
-                decisions.add("per-partition ANALYZE rows declined: " + estimate.declinedReason());
-                Tracers.record(Tracers.Module.EXTERNAL, PARTITION_ROWS_TRACE, "declined: " + estimate.declinedReason());
-            }
->>>>>>> 37e9c71 ([Refactor] Restructure the external table scan statistics code (#86468))
             return statistics;
         }
         decisions.add("row count from the per-partition ANALYZE rows");

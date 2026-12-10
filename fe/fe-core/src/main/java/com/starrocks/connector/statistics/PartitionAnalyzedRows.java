@@ -22,12 +22,6 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
-<<<<<<< HEAD
-=======
-import com.starrocks.sql.optimizer.statistics.scan.CollectedFreshnessRule;
-import com.starrocks.sql.optimizer.statistics.scan.DeclineReason;
-import com.starrocks.sql.optimizer.statistics.scan.PartitionRowsEstimate;
->>>>>>> 37e9c71 ([Refactor] Restructure the external table scan statistics code (#86468))
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -226,16 +220,10 @@ public final class PartitionAnalyzedRows {
     }
 
     /**
-<<<<<<< HEAD
      * The rows the handled conjuncts leave, or NaN when the per-partition rows cannot answer: no conjunct is
      * handled, a handled column has no summary, the summaries do not cover the same partitions or do not add up to
      * the column's row count (a SAMPLE analysis, or rows collected at different times), a bound reaches into
      * partitions the table has but ANALYZE has not seen, or no analyzed partition matches.
-=======
-     * The rows the handled conjuncts leave, or a declined estimate when the per-partition rows cannot answer: no
-     * conjunct is handled, no handled column has a usable summary, a bound reaches into partitions the table has but
-     * ANALYZE has not seen, or no analyzed partition matches.
->>>>>>> 37e9c71 ([Refactor] Restructure the external table scan statistics code (#86468))
      *
      * @param partitionColumns every column the table is partitioned by (lower-cased): a conjunct on any of them is
      *                         accounted for, so each needs a summary in {@code stats}
@@ -254,7 +242,6 @@ public final class PartitionAnalyzedRows {
     }
 
     /**
-<<<<<<< HEAD
      * {@link #estimate(List, Set, Map, Map, Map, double)} that also knows what the table version holds beyond the
      * version ANALYZE read, as the table format tells it.
      * <ul>
@@ -265,14 +252,6 @@ public final class PartitionAnalyzedRows {
      *       and still meets the table's current range, adds the appended rows (an upper bound of what it can select
      *       there) to the analyzed partitions' share.</li>
      * </ul>
-=======
-     * {@link #estimate(List, Set, Map, Map, Map, double)} that also reports what the table version holds beyond the
-     * version ANALYZE read, as the table format tells it for the columns used. The rows are those of the analyzed
-     * partitions only: what to make of the rows written since is {@link CollectedFreshnessRule}'s to decide, from the
-     * {@link PartitionRowsEstimate.AnalyzedPartitionFreshness} reported with them.
-     *
-     * @param changesSince what the table holds beyond the ANALYZE of the given (lower-cased) columns
->>>>>>> 37e9c71 ([Refactor] Restructure the external table scan statistics code (#86468))
      */
     public static double estimate(List<ScalarOperator> conjuncts, Set<String> partitionColumns,
                                   Map<String, ConnectorTableColumnStats> stats,
@@ -286,7 +265,6 @@ public final class PartitionAnalyzedRows {
             }
         }
         if (constraints.isEmpty()) {
-<<<<<<< HEAD
             return Double.NaN;
         }
         constraints = mergeConstraints(constraints);
@@ -326,17 +304,6 @@ public final class PartitionAnalyzedRows {
             if (!isComparable(constraint, summaries.get(constraint.column))) {
                 return Double.NaN;
             }
-=======
-            return PartitionRowsEstimate.declined(DeclineReason.NOT_APPLICABLE);
-        }
-        constraints = mergeConstraints(constraints);
-        if (constraints == null) {
-            return PartitionRowsEstimate.declined(DeclineReason.NOT_APPLICABLE);
-        }
-        Map<String, ConnectorPartitionSummary> summaries = usableSummaries(constraints, stats, scanRowCount);
-        if (summaries.isEmpty()) {
-            return PartitionRowsEstimate.declined(DeclineReason.NO_PARTITION_SUMMARY);
->>>>>>> 37e9c71 ([Refactor] Restructure the external table scan statistics code (#86468))
         }
 
         // every point is looked up in every partition: bound the work of a long IN list over many partitions
@@ -347,23 +314,13 @@ public final class PartitionAnalyzedRows {
             work += (long) points * summaries.get(constraint.column).size();
         }
         if (work > MAX_POINT_PARTITION_COMPARISONS) {
-<<<<<<< HEAD
             return Double.NaN;
-=======
-            return PartitionRowsEstimate.declined(DeclineReason.OVER_BUDGET);
->>>>>>> 37e9c71 ([Refactor] Restructure the external table scan statistics code (#86468))
         }
         boolean unchanged = changes.isUnchanged();
+        long addedRows = changes.appendedRows();
         // one granule per column the table is partitioned by
-<<<<<<< HEAD
         if (granules.size() > 1 && !unchanged) {
             return Double.NaN;
-=======
-        boolean severalPartitionColumns = granules.size() > 1;
-        DeclineReason stale = CollectedFreshnessRule.declineReason(changes, severalPartitionColumns, false);
-        if (stale != null) {
-            return PartitionRowsEstimate.declined(stale);
->>>>>>> 37e9c71 ([Refactor] Restructure the external table scan statistics code (#86468))
         }
         boolean reachesUnanalyzed = false;
         if (!unchanged) {
@@ -376,19 +333,9 @@ public final class PartitionAnalyzedRows {
                     reachesUnanalyzed = true;
                 }
             }
-<<<<<<< HEAD
             // rows appended since can only be selected by a predicate that still meets the table's current range
             if (reachesUnanalyzed && (addedRows <= 0 || !meetsTableRanges(constraints, tableRanges))) {
                 return Double.NaN;
-=======
-            stale = CollectedFreshnessRule.declineReason(changes, severalPartitionColumns, reachesUnanalyzed);
-            if (stale != null) {
-                return PartitionRowsEstimate.declined(stale);
-            }
-            // rows written since can only be selected by a predicate that still meets the table's current range
-            if (reachesUnanalyzed && !meetsTableRanges(constraints, tableRanges)) {
-                return PartitionRowsEstimate.declined(DeclineReason.NO_MATCH);
->>>>>>> 37e9c71 ([Refactor] Restructure the external table scan statistics code (#86468))
             }
         }
 
@@ -415,7 +362,6 @@ public final class PartitionAnalyzedRows {
                 total += Math.max(rows, 1);
             }
         }
-<<<<<<< HEAD
         if (reachesUnanalyzed) {
             total += addedRows;
         }
@@ -424,72 +370,6 @@ public final class PartitionAnalyzedRows {
         }
         // no analyzed partition matches: with no write since ANALYZE, nothing else can either
         return unchanged ? 1 : Double.NaN;
-=======
-        return new PartitionRowsEstimate(total, applied, covered, false,
-                new PartitionRowsEstimate.AnalyzedPartitionFreshness(changes, reachesUnanalyzed,
-                        severalPartitionColumns));
-    }
-
-    /**
-     * The summaries of the handled columns the estimate uses, by column: those of the right kind that add up to the
-     * column's row count and compare exactly with the constraint, and of these the largest group over the same
-     * partitions (the one over more partitions first, then by column name). Empty when no column can be used.
-     */
-    private static Map<String, ConnectorPartitionSummary> usableSummaries(List<Constraint> constraints,
-                                                                          Map<String, ConnectorTableColumnStats> stats,
-                                                                          double scanRowCount) {
-        Map<String, ConnectorPartitionSummary> usable = new TreeMap<>();
-        for (Constraint constraint : constraints) {
-            ConnectorTableColumnStats columnStats = stats.get(constraint.column);
-            ConnectorPartitionSummary summary = columnStats == null ? null : columnStats.getPartitionSummary();
-            if (summary != null && summary.isString() == constraint.isString
-                    && summary.totalRowCount() == columnStats.getRowCount()
-                    && !(summary.totalRowCount() < scanRowCount)
-                    && isComparable(constraint, summary)) {
-                usable.put(constraint.column, summary);
-            }
-        }
-        Map<String, ConnectorPartitionSummary> best = Map.of();
-        for (ConnectorPartitionSummary reference : usable.values()) {
-            Map<String, ConnectorPartitionSummary> group = new TreeMap<>();
-            usable.forEach((column, summary) -> {
-                if (samePartitions(summary, reference)) {
-                    group.put(column, summary);
-                }
-            });
-            if (group.size() > best.size() || (group.size() == best.size() && !best.isEmpty()
-                    && reference.size() > best.values().iterator().next().size())) {
-                best = group;
-            }
-        }
-        return best;
-    }
-
-    private static int indexOf(List<ScalarOperator> conjuncts, ScalarOperator conjunct) {
-        for (int i = 0; i < conjuncts.size(); i++) {
-            if (conjuncts.get(i) == conjunct) {
-                return i;
-            }
-        }
-        return conjuncts.size();
-    }
-
-    // Summaries loaded at different times (a column analyzed again alone) can cover the same partitions with
-    // different row counts, and the row count of each partition comes from one of them.
-    private static boolean samePartitions(ConnectorPartitionSummary summary, ConnectorPartitionSummary reference) {
-        if (summary == reference) {
-            return true;
-        }
-        if (summary.size() != reference.size() || summary.getFingerprint() != reference.getFingerprint()) {
-            return false;
-        }
-        for (int i = 0; i < reference.size(); i++) {
-            if (summary.rowCount(i) != reference.rowCount(i)) {
-                return false;
-            }
-        }
-        return true;
->>>>>>> 37e9c71 ([Refactor] Restructure the external table scan statistics code (#86468))
     }
 
     // Whether every numeric constraint can select a value inside the table's current range of its column (a column

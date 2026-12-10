@@ -89,6 +89,8 @@ public class HybridScanStatsPolicyTest {
         long planningMillis;
         // the request the file-level source was last asked with
         ScanStatsRequest fileRequest;
+        // run when the policy looks up the ANALYZE statistics
+        Runnable onAnalyzed = () -> { };
 
         @Override
         public ScanStatsPlan fileMetadata(ScanStatsRequest request) {
@@ -109,9 +111,6 @@ public class HybridScanStatsPolicyTest {
         FakeSources(Statistics metadata) {
             this.metadata = metadata;
         }
-
-        // run when the policy looks up the ANALYZE statistics
-        Runnable onAnalyzed = () -> { };
 
         @Override
         public Statistics analyzed(ScanStatsRequest request) {
@@ -137,20 +136,9 @@ public class HybridScanStatsPolicyTest {
         }
 
         @Override
-<<<<<<< HEAD
         public double analyzedPartitionRows(ScanStatsRequest request, Statistics analyzed,
                                             Supplier<Map<String, Pair<Double, Double>>> ranges) {
             return partitionRows;
-=======
-        public PartitionRowsEstimate analyzedPartitionRows(ScanStatsRequest request, Statistics analyzed,
-                                                           Supplier<Map<String, Pair<Double, Double>>> ranges) {
-            if (Double.isNaN(partitionRows)) {
-                return null;
-            }
-            List<ScalarOperator> applied = partitionApplied != null ? partitionApplied
-                    : Utils.extractConjuncts(request.predicate());
-            return new PartitionRowsEstimate(partitionRows, applied, Set.of("ts"));
->>>>>>> 37e9c71 ([Refactor] Restructure the external table scan statistics code (#86468))
         }
 
         @Override
@@ -310,31 +298,6 @@ public class HybridScanStatsPolicyTest {
         assertEquals(100, result.scanStatistics().getOutputRowCount(), 0.001);
     }
     @Test
-    public void testBudgetIsReadWhenTheFileSourceStarts() {
-        // the budget is read when the collection starts, after the ANALYZE statistics are looked up
-        ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(1));
-        FakeSources sources = new FakeSources(metadata(false));
-        sources.partitionPlan = plan(1, () -> {
-            sources.partitionCollectCalls++;
-            return Statistics.buildFrom(metadata(false, List.of(eq)))
-                    .setRowCountGranularity(Statistics.RowCountGranularity.PARTITION).build();
-        });
-        Config.external_scan_stats_planning_budget_ms = 0;
-        sources.onAnalyzed = () -> Config.external_scan_stats_planning_budget_ms = 1000;
-        new HybridScanStatsPolicy().estimate(request(true, eq), sources);
-        assertEquals(1, sources.partitionCollectCalls);
-
-        FakeSources off = new FakeSources(metadata(false));
-        off.partitionPlan = plan(1, () -> {
-            throw new AssertionError("the file-level source was turned off before it started");
-        });
-        Config.external_scan_stats_planning_budget_ms = 1000;
-        off.onAnalyzed = () -> Config.external_scan_stats_planning_budget_ms = 0;
-        new HybridScanStatsPolicy().estimate(request(true, eq), off);
-        assertEquals(null, off.fileRequest);
-    }
-
-    @Test
     public void testFileSourceBudgetAndAnalyzedDistribution() {
         ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(1));
         FakeSources sources = new FakeSources(metadata(false));
@@ -430,6 +393,31 @@ public class HybridScanStatsPolicyTest {
         Statistics whole = metadata(false);
         sources.partitionPlan = plan(1, () -> whole);
         assertEquals(whole, new StatsCollectionRunner(request(true), sources).fileMetadata());
+    }
+
+    @Test
+    public void testBudgetIsReadWhenTheFileSourceStarts() {
+        // the budget is read when the collection starts, after the ANALYZE statistics are looked up
+        ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(1));
+        FakeSources sources = new FakeSources(metadata(false));
+        sources.partitionPlan = plan(1, () -> {
+            sources.partitionCollectCalls++;
+            return Statistics.buildFrom(metadata(false, List.of(eq)))
+                    .setRowCountGranularity(Statistics.RowCountGranularity.PARTITION).build();
+        });
+        Config.external_scan_stats_planning_budget_ms = 0;
+        sources.onAnalyzed = () -> Config.external_scan_stats_planning_budget_ms = 1000;
+        new HybridScanStatsPolicy().estimate(request(true, eq), sources);
+        assertEquals(1, sources.partitionCollectCalls);
+
+        FakeSources off = new FakeSources(metadata(false));
+        off.partitionPlan = plan(1, () -> {
+            throw new AssertionError("the file-level source was turned off before it started");
+        });
+        Config.external_scan_stats_planning_budget_ms = 1000;
+        off.onAnalyzed = () -> Config.external_scan_stats_planning_budget_ms = 0;
+        new HybridScanStatsPolicy().estimate(request(true, eq), off);
+        assertEquals(null, off.fileRequest);
     }
 
     @Test

@@ -118,41 +118,7 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
                 metadata.getRowCountGranularity() == Statistics.RowCountGranularity.PARTITION);
     }
 
-<<<<<<< HEAD
-    // The partition source column ranges, read at most once per scan; null when the read failed.
-    private static final class PartitionRanges implements Supplier<Map<String, Pair<Double, Double>>> {
-        private final ScanStatsRequest request;
-        private final ScanStatsSources sources;
-        private boolean read;
-        private Map<String, Pair<Double, Double>> ranges;
-
-        PartitionRanges(ScanStatsRequest request, ScanStatsSources sources) {
-            this.request = request;
-            this.sources = sources;
-        }
-
-        @Override
-        public Map<String, Pair<Double, Double>> get() {
-            if (!read) {
-                read = true;
-                try {
-                    ranges = sources.partitionSourceColumnRanges(request);
-                } catch (Exception e) {
-                    LOG.warn("Failed to get partition source column ranges of {}.{}", request.catalogName(),
-                            request.table().getName(), e);
-                    ranges = null;
-                }
-            }
-            return ranges;
-        }
-    }
-
     // Whether the per-partition ANALYZE rows can estimate the scan predicate, asked at most once per scan.
-=======
-    // Whether the per-partition ANALYZE rows can estimate every partition conjunct of the scan predicate they handle,
-    // asked at most once per scan. Rows that use only some partition columns (the others' summaries sampled) leave a
-    // partly kept partition of the other columns to the metadata's interpolation.
->>>>>>> 37e9c71 ([Refactor] Restructure the external table scan statistics code (#86468))
     private static final class PartitionRows {
         private final ScanStatsRequest request;
         private final ScanStatsSources sources;
@@ -170,14 +136,8 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
 
         boolean cannotAnswer() {
             if (cannotAnswer == null) {
-<<<<<<< HEAD
                 cannotAnswer = request.predicate() == null
                         || Double.isNaN(sources.analyzedPartitionRows(request, analyzed, ranges));
-=======
-                PartitionRowsEstimate estimate = request.predicate() == null ? null
-                        : CollectedFreshnessRule.apply(sources.analyzedPartitionRows(request, analyzed, ranges));
-                cannotAnswer = !PartitionRowsEstimate.answers(estimate) || !coversEveryHandledConjunct(request, estimate);
->>>>>>> 37e9c71 ([Refactor] Restructure the external table scan statistics code (#86468))
             }
             return cannotAnswer;
         }

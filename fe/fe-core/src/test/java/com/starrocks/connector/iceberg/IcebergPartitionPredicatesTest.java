@@ -19,38 +19,14 @@ import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.type.IntegerType;
-import org.apache.iceberg.PartitionSpec;
-import org.apache.iceberg.Schema;
-import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 
-import java.util.List;
 import java.util.Set;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class IcebergPartitionPredicatesTest {
-    private static final Schema SCHEMA = new Schema(
-            Types.NestedField.required(1, "ts", Types.TimestampType.withoutZone()),
-            Types.NestedField.required(2, "tenant", Types.IntegerType.get()),
-            Types.NestedField.required(3, "v", Types.IntegerType.get()));
-
-    @Test
-    public void testOrderedSourcesInEverySpec() {
-        PartitionSpec dayAndTenant = PartitionSpec.builderFor(SCHEMA).day("ts").identity("tenant").build();
-        PartitionSpec hourOnly = PartitionSpec.builderFor(SCHEMA).hour("ts").withSpecId(1).build();
-        PartitionSpec bucketOnly = PartitionSpec.builderFor(SCHEMA).bucket("ts", 4).withSpecId(2).build();
-        assertEquals(Set.of(1), IcebergPartitionPredicates.orderedSourcesInEverySpec(List.of(dayAndTenant, hourOnly)));
-        assertEquals(Set.of(),
-                IcebergPartitionPredicates.orderedSourcesInEverySpec(List.of(dayAndTenant, bucketOnly)));
-        assertEquals(Set.of(), IcebergPartitionPredicates.orderedSourcesInEverySpec(List.of()));
-        assertTrue(IcebergPartitionPredicates.isOrderedField(dayAndTenant.fields().get(0)));
-        assertFalse(IcebergPartitionPredicates.isOrderedField(dayAndTenant.fields().get(1)));
-        assertFalse(IcebergPartitionPredicates.isOrderedField(bucketOnly.fields().get(0)));
-    }
-
     @Test
     public void testOnPartitionSourceColumns() {
         ColumnRefOperator tenant = new ColumnRefOperator(1, IntegerType.INT, "Tenant", true);
