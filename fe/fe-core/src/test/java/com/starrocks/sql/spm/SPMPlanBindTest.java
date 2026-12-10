@@ -15,6 +15,8 @@
 package com.starrocks.sql.spm;
 
 import com.google.common.base.Preconditions;
+import com.starrocks.common.jmockit.Deencapsulation;
+import com.starrocks.qe.SimpleExecutor;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.analyzer.ShowStmtAnalyzer;
 import com.starrocks.sql.ast.StatementBase;
@@ -23,11 +25,14 @@ import com.starrocks.sql.ast.spm.ShowBaselinePlanStmt;
 import com.starrocks.sql.common.UnsupportedException;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.sql.plan.PlanTestBase;
+import com.starrocks.statistic.StatisticUtils;
+import com.starrocks.statistic.StatsConstants;
 import com.starrocks.utframe.AIProviderTestUtil;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import java.util.List;
 
@@ -672,6 +677,28 @@ public class SPMPlanBindTest extends PlanTestBase {
         var stmt = createShowBaselinePlan("SHOW BASELINE WHERE planSQL = 'SELECT ''x'''");
         String sql = new SQLPlanGlobalStorage().generateQuerySql(stmt.getWhere()).orElseThrow();
         Assertions.assertTrue(sql.endsWith("WHERE plan_sql = 'SELECT ''x'''"), sql);
+    }
+
+    @Test
+    public void testGlobalShowBaselineWithNumericId() {
+        var stmt = createShowBaselinePlan("SHOW BASELINE WHERE id = 42");
+        String sql = new SQLPlanGlobalStorage().generateQuerySql(stmt.getWhere()).orElseThrow();
+        Assertions.assertEquals("SELECT * FROM spm_baselines  WHERE id = 42", sql);
+    }
+
+    @Test
+    public void testQueryGlobalBaselineWithQuotedSourceAndDigest() {
+        var storage = new SQLPlanGlobalStorage();
+        var executor = Mockito.mock(SimpleExecutor.class);
+        Deencapsulation.setField(storage, "executor", executor);
+        try (var statistics = Mockito.mockStatic(StatisticUtils.class)) {
+            statistics.when(() -> StatisticUtils.checkStatisticTables(List.of(StatsConstants.SPM_BASELINE_TABLE_NAME)))
+                    .thenReturn(true);
+            storage.queryBaselinePlan(List.of("SELECT 1", "SELECT 'x'"), "owner's baseline");
+        }
+
+        Mockito.verify(executor).executeDQL("SELECT * FROM spm_baselines WHERE source = 'owner''s baseline'"
+                + " and bind_sql_digest IN ('SELECT 1','SELECT ''x''')");
     }
 
     @Test
