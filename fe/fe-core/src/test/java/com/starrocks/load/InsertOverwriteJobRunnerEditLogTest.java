@@ -24,6 +24,7 @@ import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PartitionInfo;
+import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Replica;
 import com.starrocks.catalog.SinglePartitionInfo;
 import com.starrocks.catalog.TableProperty;
@@ -41,6 +42,9 @@ import com.starrocks.sql.ast.KeysType;
 import com.starrocks.sql.common.DmlException;
 import com.starrocks.thrift.TStorageMedium;
 import com.starrocks.thrift.TStorageType;
+import com.starrocks.transaction.GlobalTransactionMgr;
+import com.starrocks.transaction.PartitionCommitInfo;
+import com.starrocks.transaction.TableCommitInfo;
 import com.starrocks.transaction.TransactionState;
 import com.starrocks.transaction.TransactionStatus;
 import com.starrocks.type.IntegerType;
@@ -140,6 +144,69 @@ public class InsertOverwriteJobRunnerEditLogTest {
         Assertions.assertNotNull(replayed);
         Assertions.assertEquals(tempPartitionId, replayed.getId());
         Assertions.assertFalse(table.existTempPartitions());
+    }
+
+    @Test
+    public void testDoCommitRejectsUnpublishedDataOnNonDefaultTempPhysicalPartition() {
+        Partition tempPartition = addUnpublishedWriteToTempPhysicalPartition();
+        InsertOverwriteJob job = new InsertOverwriteJob(2103L, dbId, tableId, List.of(sourcePartitionId), false);
+        job.setJobState(InsertOverwriteJobState.OVERWRITE_RUNNING);
+        job.setTmpPartitionIds(List.of(tempPartitionId));
+        job.setSourcePartitionNames(List.of(TABLE_NAME));
+        InsertOverwriteJobRunner runner = new InsertOverwriteJobRunner(job);
+
+        DmlException ex = Assertions.assertThrows(DmlException.class, () -> runner.testDoCommit(false));
+        Assertions.assertTrue(ex.getMessage().contains(
+                "temp partition " + tempPartition.getName() + " still has committed transactions not visible"));
+        Assertions.assertEquals(sourcePartitionId, table.getPartition(TABLE_NAME).getId());
+        Assertions.assertSame(tempPartition, table.getPartition(TABLE_NAME + "_tmp", true));
+    }
+
+    @Test
+    public void testReplayPreviouslyAcceptedOverwriteWithUnpublishedTempPhysicalPartition() throws Exception {
+        Partition tempPartition = addUnpublishedWriteToTempPhysicalPartition();
+        InsertOverwriteJob job = new InsertOverwriteJob(2104L, dbId, tableId, List.of(sourcePartitionId), false);
+        job.setJobState(InsertOverwriteJobState.OVERWRITE_RUNNING);
+        job.setSourcePartitionNames(List.of(TABLE_NAME));
+
+        // An older FE could journal this swap while the transaction was still COMMITTED.
+        InsertOverwriteStateChangeInfo recordedSwap = new InsertOverwriteStateChangeInfo(job.getJobId(),
+                InsertOverwriteJobState.OVERWRITE_RUNNING, InsertOverwriteJobState.OVERWRITE_SUCCESS,
+                List.of(sourcePartitionId), List.of(TABLE_NAME), List.of(tempPartitionId), job.getTxnId());
+        GlobalStateMgr.getCurrentState().getEditLog().logInsertOverwriteStateChange(recordedSwap);
+        InsertOverwriteStateChangeInfo replayedSwap = (InsertOverwriteStateChangeInfo) UtFrameUtils.PseudoJournalReplayer
+                .replayNextJournal(OperationType.OP_INSERT_OVERWRITE_STATE_CHANGE);
+        new InsertOverwriteJobRunner(job).replayStateChange(replayedSwap);
+
+        Assertions.assertSame(tempPartition, table.getPartition(TABLE_NAME));
+        Assertions.assertFalse(table.existTempPartitions());
+    }
+
+    private Partition addUnpublishedWriteToTempPhysicalPartition() {
+        Partition tempPartition = table.getPartition(TABLE_NAME + "_tmp", true);
+        long secondPhysicalPartitionId = GlobalStateMgr.getCurrentState().getNextId();
+        PhysicalPartition secondPhysicalPartition = new PhysicalPartition(secondPhysicalPartitionId, tempPartitionId,
+                new MaterializedIndex(INDEX_ID, MaterializedIndex.IndexState.NORMAL));
+        tempPartition.addSubPartition(secondPhysicalPartition);
+        table.addPhysicalPartition(secondPhysicalPartition);
+        Assertions.assertEquals(tempPhysicalPartitionId, tempPartition.getDefaultPhysicalPartition().getId());
+
+        long txnId = GlobalStateMgr.getCurrentState().getNextId();
+        TransactionState txnState = new TransactionState(dbId, List.of(tableId), txnId, "overwrite_temp_load", null,
+                TransactionState.LoadJobSourceType.INSERT_STREAMING,
+                new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, "127.0.0.1"), -1L, 600_000L);
+        TableCommitInfo tableCommitInfo = new TableCommitInfo(tableId);
+        tableCommitInfo.addPartitionCommitInfo(
+                new PartitionCommitInfo(secondPhysicalPartitionId, secondPhysicalPartition.getNextVersion(), 0L));
+        txnState.putIdToTableCommitInfo(tableId, tableCommitInfo);
+        txnState.setCommitTime(System.currentTimeMillis());
+        txnState.setTransactionStatus(TransactionStatus.COMMITTED);
+        GlobalTransactionMgr txnMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+        txnMgr.replayUpsertTransactionState(txnState);
+        Assertions.assertTrue(txnMgr.existCommittedTxns(dbId, tableId, secondPhysicalPartitionId));
+        Assertions.assertFalse(txnMgr.existCommittedTxns(dbId, tableId, tempPartitionId));
+        Assertions.assertFalse(txnMgr.existCommittedTxns(dbId, tableId, tempPhysicalPartitionId));
+        return tempPartition;
     }
 
     @Test
