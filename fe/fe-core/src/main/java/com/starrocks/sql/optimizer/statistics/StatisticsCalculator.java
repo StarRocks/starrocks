@@ -162,12 +162,10 @@ import com.starrocks.sql.optimizer.operator.physical.PhysicalWindowOperator;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
-import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
-import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.PredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.SubfieldOperator;
-import com.starrocks.sql.optimizer.statistics.scan.ScanAppliedConjuncts;
+import com.starrocks.sql.optimizer.statistics.scan.ScanPredicateStatistics;
 import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.statistic.columns.PredicateColumnsMgr;
 import com.starrocks.thrift.TBrokerFileStatus;
@@ -283,25 +281,9 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         PredicateColumnsMgr.getInstance().recordPredicateColumns(predicate, optimizerContext.getColumnRefFactory(),
                 context.getOptExpression());
 
-        Statistics statistics = context.getStatistics();
-        ScalarOperator selectivityPredicate = removePartitionPredicate(predicate, node, statistics);
-        if (null != selectivityPredicate && !selectivityPredicate.isNotEvalEstimate()
-                && !(predicateEstimated && selectivityPredicate.isConstantTrue())) {
-            Statistics scanStatistics = statistics;
-            if (selectivityPredicate != predicate
-                    && scanStatistics.getStatsSource() == Statistics.StatsSource.ANALYZE_PARTITIONS) {
-                // the per-partition ANALYZE rows already applied the removed conjuncts: estimate the rest over
-                // statistics that already reflect them
-                statistics = estimateStatistics(ImmutableList.of(selectivityPredicate),
-                        narrowRemovedPredicateColumns(predicate, selectivityPredicate, scanStatistics));
-            } else {
-                statistics = estimateStatistics(ImmutableList.of(selectivityPredicate), scanStatistics);
-                if (selectivityPredicate != predicate) {
-                    statistics = keepRemovedPredicateColumnStatistics(predicate, selectivityPredicate,
-                            scanStatistics, statistics);
-                }
-            }
-        }
+        // a scan's statistics may already include some conjuncts of its predicate (ScanPredicateStatistics)
+        Statistics statistics = scanPredicateStatistics().estimate(predicate, node, context.getStatistics(),
+                predicateEstimated);
 
         Statistics.Builder statisticsBuilder = Statistics.buildFrom(statistics);
         if (limit != Operator.DEFAULT_LIMIT && limit < statistics.getOutputRowCount()) {
@@ -2632,136 +2614,17 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         return visitOperator(node, context);
     }
 
-    // The scan predicate without the conjuncts whose selectivity the scan's row count already includes, so a partition
-    // conjunct is not applied twice. Which conjuncts those are is decided in one place, ScanAppliedConjuncts, per scan
-    // from its own statistics and by the table format's own resolver.
+    // The scan predicate without the conjuncts whose selectivity the scan's row count already includes
+    // (ScanPredicateStatistics).
     @VisibleForTesting
     public ScalarOperator removePartitionPredicate(ScalarOperator predicate, Operator operator,
                                                    Statistics scanStatistics) {
-        if (predicate == null) {
-            return null;
-        }
-        SessionVariable sessionVariable = optimizerContext == null ? null : optimizerContext.getSessionVariable();
-        List<ScalarOperator> applied =
-                ScanAppliedConjuncts.resolve(operator, predicate, scanStatistics, sessionVariable);
-        if (applied.isEmpty()) {
-            return predicate;
-        }
-        List<ScalarOperator> kept = Utils.extractConjuncts(predicate).stream()
-                .filter(conjunct -> !applied.contains(conjunct)).collect(Collectors.toList());
-        return kept.isEmpty() ? ConstantOperator.TRUE : Utils.compoundAnd(kept);
+        return scanPredicateStatistics().selectivityPredicate(predicate, operator, scanStatistics);
     }
 
-    // The row count already reflects the removed partition conjuncts, but their columns still get the refinement the
-    // conjuncts imply (an IN list caps the NDV, a range narrows min/max), as estimated with the whole predicate.
-    // A range does not cap the NDV: the estimate fits it to the rows the range keeps of the column's whole range
-    // (ANALYZE's table-wide range, or the bounds of a partly kept partition), which the row count already applied, so
-    // such a column keeps the NDV the kept conjuncts leave it, capped at the scan's rows.
-    private Statistics keepRemovedPredicateColumnStatistics(ScalarOperator predicate, ScalarOperator kept,
-                                                            Statistics scanStatistics, Statistics estimated) {
-        List<ScalarOperator> keptConjuncts = Utils.extractConjuncts(kept);
-        ColumnRefSet removedColumns = removedColumns(predicate, keptConjuncts);
-        if (removedColumns.isEmpty()) {
-            return estimated;
-        }
-        Statistics filtered = estimateStatistics(ImmutableList.of(predicate), scanStatistics);
-        Statistics.Builder builder = Statistics.buildFrom(estimated);
-        for (Map.Entry<ColumnRefOperator, ColumnStatistic> entry : filtered.getColumnStatistics().entrySet()) {
-            if (!removedColumns.contains(entry.getKey())) {
-                continue;
-            }
-            ColumnStatistic narrowed = entry.getValue();
-            ColumnStatistic keptColumn = estimated.getColumnStatistics().get(entry.getKey());
-            if (keptColumn != null && !keptColumn.isUnknown() && !narrowed.isUnknown()
-                    && onlyRangesRemoved(predicate, keptConjuncts, entry.getKey())) {
-                // a range narrowed to a single value leaves one distinct value (a string column's min/max are a
-                // placeholder, not its range)
-                double ndv = !entry.getKey().getType().isStringType()
-                        && narrowed.getMinValue() == narrowed.getMaxValue()
-                        && Double.isFinite(narrowed.getMinValue()) ? 1
-                        : Math.max(1, Math.min(keptColumn.getDistinctValuesCount(), estimated.getOutputRowCount()));
-                narrowed = ColumnStatistic.buildFrom(narrowed).setDistinctValuesCount(ndv).build();
-            }
-            builder.addColumnStatistic(entry.getKey(), narrowed);
-        }
-        return builder.build();
-    }
-
-    // Whether every removed conjunct on `column` is a range comparison of it (`<`, `<=`, `>`, `>=`).
-    private static boolean onlyRangesRemoved(ScalarOperator predicate, List<ScalarOperator> keptConjuncts,
-                                             ColumnRefOperator column) {
-        boolean any = false;
-        for (ScalarOperator conjunct : Utils.extractConjuncts(predicate)) {
-            if (keptConjuncts.contains(conjunct) || !conjunct.getUsedColumns().contains(column)) {
-                continue;
-            }
-            if (!(conjunct instanceof BinaryPredicateOperator binary) || !binary.getBinaryType().isRange()) {
-                return false;
-            }
-            any = true;
-        }
-        return any;
-    }
-
-    // The scan statistics with the columns of the conjuncts the per-partition ANALYZE rows handled narrowed to what
-    // those conjuncts select, without filtering the rows again: their range, no NULL (a comparison or IN drops it),
-    // NDV capped at the rows and at the values an equality or IN allows, and no whole-table histogram, which would
-    // apply table-wide fractions to the already filtered rows when the kept conjuncts are estimated.
-    private Statistics narrowRemovedPredicateColumns(ScalarOperator predicate, ScalarOperator kept,
-                                                     Statistics scanStatistics) {
-        List<ScalarOperator> keptConjuncts = Utils.extractConjuncts(kept);
-        ColumnRefSet removedColumns = removedColumns(predicate, keptConjuncts);
-        if (removedColumns.isEmpty()) {
-            return scanStatistics;
-        }
-        List<ScalarOperator> removed = Utils.extractConjuncts(predicate).stream()
-                .filter(conjunct -> !keptConjuncts.contains(conjunct)).collect(Collectors.toList());
-        Statistics filtered = estimateStatistics(ImmutableList.of(Utils.compoundAnd(removed)), scanStatistics);
-        Statistics.Builder builder = Statistics.buildFrom(scanStatistics);
-        for (Map.Entry<ColumnRefOperator, ColumnStatistic> entry : filtered.getColumnStatistics().entrySet()) {
-            ColumnStatistic scanColumn = scanStatistics.getColumnStatistics().get(entry.getKey());
-            if (!removedColumns.contains(entry.getKey()) || scanColumn == null || scanColumn.isUnknown()) {
-                continue;
-            }
-            builder.addColumnStatistic(entry.getKey(), ColumnStatistic.buildFrom(scanColumn)
-                    .setHistogram(null)
-                    .setMinValue(entry.getValue().getMinValue())
-                    .setMaxValue(entry.getValue().getMaxValue())
-                    .setNullsFraction(0)
-                    .setDistinctValuesCount(Math.min(Math.min(scanColumn.getDistinctValuesCount(),
-                            Math.max(1, scanStatistics.getOutputRowCount())),
-                            removedPointCount(predicate, keptConjuncts, entry.getKey())))
-                    .build());
-        }
-        return builder.build();
-    }
-
-    private static ColumnRefSet removedColumns(ScalarOperator predicate, List<ScalarOperator> keptConjuncts) {
-        ColumnRefSet removedColumns = new ColumnRefSet();
-        for (ScalarOperator conjunct : Utils.extractConjuncts(predicate)) {
-            if (!keptConjuncts.contains(conjunct)) {
-                removedColumns.union(conjunct.getUsedColumns());
-            }
-        }
-        return removedColumns;
-    }
-
-    // The fewest values an equality or IN among the removed conjuncts allows the column (infinity when none does).
-    private static double removedPointCount(ScalarOperator predicate, List<ScalarOperator> keptConjuncts,
-                                            ColumnRefOperator column) {
-        double count = Double.POSITIVE_INFINITY;
-        for (ScalarOperator conjunct : Utils.extractConjuncts(predicate)) {
-            if (keptConjuncts.contains(conjunct) || conjunct.getChildren().isEmpty()
-                    || !column.equals(conjunct.getChild(0))) {
-                continue;
-            }
-            if (conjunct instanceof BinaryPredicateOperator binary && binary.getBinaryType() == BinaryType.EQ) {
-                count = Math.min(count, 1);
-            } else if (conjunct instanceof InPredicateOperator in && !in.isNotIn()) {
-                count = Math.min(count, in.getListChildren().size());
-            }
-        }
-        return count;
+    private ScanPredicateStatistics scanPredicateStatistics() {
+        return new ScanPredicateStatistics(this::estimateStatistics,
+                optimizerContext == null ? null : optimizerContext.getSessionVariable());
     }
 
     private long extractDistinctPartitionValues(ListPartitionInfo listPartitionInfo, Collection<Long> selectedPartitionId,

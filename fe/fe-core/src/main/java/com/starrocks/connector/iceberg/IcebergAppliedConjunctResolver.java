@@ -43,7 +43,13 @@ import java.util.function.Predicate;
  * manifest and the file path: the CAST(c AS DATETIME) &lt;op&gt; &lt;temporal const&gt; shape the manifest range
  * check handles, on a table without partition transform evolution (whose file partition values are not read).
  */
-public class IcebergAppliedConjunctResolver implements AppliedConjunctResolver {
+public final class IcebergAppliedConjunctResolver implements AppliedConjunctResolver {
+    // stateless: one instance serves every scan
+    public static final IcebergAppliedConjunctResolver INSTANCE = new IcebergAppliedConjunctResolver();
+
+    private IcebergAppliedConjunctResolver() {
+    }
+
     @Override
     public Predicate<ScalarOperator> resolve(LogicalScanOperator scan, Statistics scanStatistics,
                                              SessionVariable sessionVariable) {
