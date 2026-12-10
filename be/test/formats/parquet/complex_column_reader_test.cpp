@@ -1166,8 +1166,8 @@ static bool variant_zone_map_skips_over(
     ColumnReaderOptions opts;
     opts.file_meta_data = file_meta.get();
     ParquetField root_field;
-    auto reader_or = make_shredded_decimal_stats_reader(rg, opts, root_field, leaf_precision, leaf_scale, stats_min,
-                                                        stats_max);
+    auto reader_or =
+            make_shredded_decimal_stats_reader(rg, opts, root_field, leaf_precision, leaf_scale, stats_min, stats_max);
     EXPECT_TRUE(reader_or.ok()) << reader_or.status().to_string();
     if (!reader_or.ok()) return false;
     auto* vr = down_cast<VariantColumnReader*>(reader_or.value().get());
