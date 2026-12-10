@@ -15,16 +15,14 @@
 package com.starrocks.sql.optimizer.statistics.scan;
 
 import com.starrocks.common.Pair;
+import com.starrocks.common.profile.Tracers;
 import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.function.Supplier;
 
 /**
  * The default way to pick the statistics of an external table scan:
@@ -38,25 +36,28 @@ import java.util.function.Supplier;
  * </ol>
  */
 public class AnalyzeScanStatsPolicy implements ScanStatsPolicy {
-    private static final Logger LOG = LogManager.getLogger(AnalyzeScanStatsPolicy.class);
+    static final String PARTITION_ROWS_TRACE = "ScanStats.partitionRows";
 
     @Override
     public ScanStatsResult estimate(ScanStatsRequest request, ScanStatsSources sources) {
+        return estimate(request, sources, ScanStatsSwitches.read(request, sources));
+    }
+
+    ScanStatsResult estimate(ScanStatsRequest request, ScanStatsSources sources, ScanStatsSwitches switches) {
         List<String> decisions = new ArrayList<>();
-        PartitionRanges ranges = new PartitionRanges(request, sources);
+        PartitionSourceRanges ranges = new PartitionSourceRanges(request, sources);
         Statistics analyzed = sources.analyzed(request);
         boolean usedAnalyze = false;
         Statistics table;
         if (analyzed == null || analyzed.getColumnStatistics().values().stream().allMatch(ColumnStatistic::isUnknown)) {
-            if (sources.isMetadataStatisticsBlocked(request)) {
+            if (switches.metadataBlocked()) {
                 decisions.add("metadata statistics blocked: ANALYZE only");
                 table = analyzed;
-            } else if (request.session().getSessionVariable().disableTableStatsFromMetadataForSingleTable()
-                    && request.session().getSourceTablesCount() == 1) {
+            } else if (switches.singleTableDefault()) {
                 decisions.add("single-table query: default statistics");
                 table = StatisticsUtils.buildDefaultStatistics(request.columns().keySet());
             } else {
-                Statistics metadata = ScanStatsPolicy.fileMetadata(request, sources);
+                Statistics metadata = new StatsCollectionRunner(request, sources, switches).fileMetadata();
                 if (metadata != null) {
                     decisions.add("row count from the file-level metadata");
                 } else {
@@ -80,7 +81,8 @@ public class AnalyzeScanStatsPolicy implements ScanStatsPolicy {
             table = widenTo == null ? analyzed
                     : ScanStatsCombiner.widenColumnRanges(analyzed, request.columns(), widenTo);
         }
-        return new ScanStatsResult(table, refineWithAnalyzedPartitionRows(request, sources, table, ranges, decisions),
+        return new ScanStatsResult(table,
+                refineWithAnalyzedPartitionRows(request, sources, switches, table, ranges, decisions),
                 usedAnalyze, decisions);
     }
 
@@ -88,48 +90,28 @@ public class AnalyzeScanStatsPolicy implements ScanStatsPolicy {
     // column would be estimated over the table's value range whatever the sizes of the partitions it selects. The
     // per-partition ANALYZE rows answer it instead when they can; otherwise the aggregate plans the scan.
     private static Statistics refineWithAnalyzedPartitionRows(ScanStatsRequest request, ScanStatsSources sources,
-                                                              Statistics statistics, PartitionRanges ranges,
-                                                              List<String> decisions) {
+                                                              ScanStatsSwitches switches, Statistics statistics,
+                                                              PartitionSourceRanges ranges, List<String> decisions) {
         if (request.predicate() == null || statistics == null
                 || statistics.getStatsSource() != Statistics.StatsSource.ANALYZE
-                || request.isIncrementalRead()) {
+                || switches.incrementalRead()) {
             return statistics;
         }
+<<<<<<< HEAD
         double rows = sources.analyzedPartitionRows(request, statistics, ranges);
         if (Double.isNaN(rows)) {
+=======
+        PartitionRowsEstimate estimate =
+                CollectedFreshnessRule.apply(sources.analyzedPartitionRows(request, statistics, ranges));
+        if (!PartitionRowsEstimate.answers(estimate)) {
+            if (estimate != null) {
+                decisions.add("per-partition ANALYZE rows declined: " + estimate.declinedReason());
+                Tracers.record(Tracers.Module.EXTERNAL, PARTITION_ROWS_TRACE, "declined: " + estimate.declinedReason());
+            }
+>>>>>>> 37e9c71 ([Refactor] Restructure the external table scan statistics code (#86468))
             return statistics;
         }
         decisions.add("row count from the per-partition ANALYZE rows");
         return ScanStatsCombiner.withAnalyzedPartitionRows(statistics, rows);
-    }
-
-    // The partition source column ranges, read at most once per scan and only when a step needs them. A failed read
-    // is logged once and leaves every step that needs the ranges unchanged.
-    private static final class PartitionRanges implements Supplier<Map<String, Pair<Double, Double>>> {
-        private final ScanStatsRequest request;
-        private final ScanStatsSources sources;
-        private boolean read;
-        private Map<String, Pair<Double, Double>> ranges;
-
-        PartitionRanges(ScanStatsRequest request, ScanStatsSources sources) {
-            this.request = request;
-            this.sources = sources;
-        }
-
-        // null when the read failed
-        @Override
-        public Map<String, Pair<Double, Double>> get() {
-            if (!read) {
-                read = true;
-                try {
-                    ranges = sources.partitionSourceColumnRanges(request);
-                } catch (Exception e) {
-                    LOG.warn("Failed to get partition source column ranges of {}.{}", request.catalogName(),
-                            request.table().getName(), e);
-                    ranges = null;
-                }
-            }
-            return ranges;
-        }
     }
 }

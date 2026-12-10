@@ -55,8 +55,15 @@ public interface ScanStatsSources {
 
     /**
      * The scan row count estimated from the per-partition ANALYZE rows of the partition source columns, given the
+<<<<<<< HEAD
      * whole-table statistics; NaN when those rows cannot answer for the scan predicate. The ranges are read only
      * when the rows can be used.
+=======
+     * whole-table statistics, with the conjuncts it accounts for; declined ({@link PartitionRowsEstimate#declined})
+     * with the reason when those rows cannot answer for the scan predicate. The count covers the analyzed
+     * partitions only, with what was written since reported for {@link CollectedFreshnessRule}. The ranges are read
+     * only when the rows can be used.
+>>>>>>> 37e9c71 ([Refactor] Restructure the external table scan statistics code (#86468))
      */
     double analyzedPartitionRows(ScanStatsRequest request, Statistics analyzed,
                                  Supplier<Map<String, Pair<Double, Double>>> partitionSourceColumnRanges);
