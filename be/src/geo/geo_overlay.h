@@ -26,7 +26,6 @@ enum class GeoOverlayKind { UNION, DIFFERENCE, SYMMETRIC_DIFFERENCE, INTERSECTIO
 // Fixed scalar limits bound validation and candidate work, not elapsed time or peak bytes.
 inline constexpr size_t kGeoOverlayMaxCoordinates = 5'000;
 inline constexpr size_t kGeoOverlayMaxWork = 25'000'000;
-inline constexpr size_t kGeoOverlayMaxOutputCoordinates = 5'000;
 
 class PreparedGeoPolygon {
 public:

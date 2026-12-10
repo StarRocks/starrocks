@@ -235,36 +235,6 @@ TEST(GeoOverlayCoreTest, CoordinateAndPairWorkLimits) {
     EXPECT_FALSE(PreparedGeoPolygon::prepare(Slice(oversized)).ok());
 }
 
-TEST(GeoOverlayCoreTest, OutputCoordinateLimitDoesNotTruncate) {
-    auto stripes = [](bool vertical) {
-        WkbGeometry geometry;
-        geometry.type = WkbGeometryType::MULTIPOLYGON;
-        for (size_t i = 0; i < 40; ++i) {
-            WkbGeometry polygon;
-            polygon.type = WkbGeometryType::POLYGON;
-            const double start = i;
-            if (vertical)
-                polygon.rings = {{{start, 0}, {start + 0.4, 0}, {start + 0.4, 40}, {start, 40}, {start, 0}}};
-            else
-                polygon.rings = {{{0, start}, {40, start}, {40, start + 0.4}, {0, start + 0.4}, {0, start}}};
-            geometry.children.push_back(std::move(polygon));
-        }
-        std::string wkb;
-        EXPECT_TRUE(WkbCodec::to_wkb(geometry, &wkb, WkbCoordinateSemantics::GEOMETRY_CARTESIAN).ok());
-        return PreparedGeoPolygon::prepare(Slice(wkb));
-    };
-    auto a = stripes(true), b = stripes(false);
-    ASSERT_TRUE(a.ok()) << a.status();
-    ASSERT_TRUE(b.ok()) << b.status();
-    auto result = (*a)->overlay(**b, GeoOverlayKind::UNION);
-    ASSERT_FALSE(result.ok());
-    EXPECT_TRUE(result.status().is_invalid_argument());
-    EXPECT_NE(std::string::npos, result.status().to_string().find("result exceeds coordinate limit"));
-    auto symmetric = (*a)->overlay(**b, GeoOverlayKind::SYMMETRIC_DIFFERENCE);
-    ASSERT_FALSE(symmetric.ok());
-    EXPECT_NE(std::string::npos, symmetric.status().to_string().find("intermediate exceeds coordinate limit"));
-}
-
 TEST(GeoOverlayCoreTest, RejectsTopologyLossFromCommonOriginTranslation) {
     const char* remote =
             "POLYGON ((100000000000000000000 0,100000000000000100000 0,"

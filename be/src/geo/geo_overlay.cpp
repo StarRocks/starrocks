@@ -95,10 +95,6 @@ StatusOr<WkbGeometry> intersection_contacts(WkbGeometry area, const OverlayMulti
     for (auto& line : lines) line.erase(std::unique(line.begin(), line.end(), same_point), line.end());
     lines.erase(std::remove_if(lines.begin(), lines.end(), [](const auto& line) { return line.size() < 2; }),
                 lines.end());
-    const auto non_point_coordinates = bg::num_points(lines) + coordinate_count(area);
-    if (non_point_coordinates > kGeoOverlayMaxOutputCoordinates) {
-        return Status::InvalidArgument("Polygon intersection result exceeds coordinate limit");
-    }
     OverlayMultiPoint points;
     bg::intersection(a, b, points);
     std::sort(points.begin(), points.end(), [](const auto& x, const auto& y) {
@@ -156,9 +152,6 @@ StatusOr<WkbGeometry> intersection_contacts(WkbGeometry area, const OverlayMulti
             if ((!rounded_areas.empty() && bg::covered_by(rounded, rounded_areas)) ||
                 (!lines.empty() && bg::covered_by(rounded, lines))) {
                 continue;
-            }
-            if (non_point_coordinates + children.size() >= kGeoOverlayMaxOutputCoordinates) {
-                return Status::InvalidArgument("Polygon intersection result exceeds coordinate limit");
             }
             WkbGeometry child;
             child.type = WkbGeometryType::POINT;
@@ -262,22 +255,15 @@ StatusOr<WkbGeometry> PreparedGeoPolygon::overlay(const PreparedGeoPolygon& righ
             // Use those public primitives explicitly to bound the intermediate pair.
             OverlayMultiPolygon left_only, right_only;
             bg::difference(_impl->polygons, right_model, left_only);
-            const auto left_count = bg::num_points(left_only);
-            if (left_count > kGeoOverlayMaxOutputCoordinates) {
-                return Status::InvalidArgument("Polygon overlay intermediate exceeds coordinate limit");
-            }
             bg::difference(right_model, _impl->polygons, right_only);
+            const auto left_count = bg::num_points(left_only);
             const auto right_count = bg::num_points(right_only);
-            if (right_count > kGeoOverlayMaxOutputCoordinates ||
-                left_count * left_count + right_count * right_count + left_count * right_count > kGeoOverlayMaxWork) {
-                return Status::InvalidArgument("Polygon overlay intermediate exceeds coordinate/work limit");
+            if (left_count * left_count + right_count * right_count + left_count * right_count > kGeoOverlayMaxWork) {
+                return Status::InvalidArgument("Polygon overlay intermediate exceeds work limit");
             }
             bg::union_(left_only, right_only, output);
             break;
         }
-        }
-        if (bg::num_points(output) > kGeoOverlayMaxOutputCoordinates) {
-            return Status::InvalidArgument("Polygon overlay result exceeds coordinate limit");
         }
         if (!valid(output)) return Status::InvalidArgument("Polygon overlay produced invalid topology");
 
