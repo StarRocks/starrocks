@@ -220,12 +220,23 @@ public class ExprExplainVisitor implements AstVisitorExtendInterface<String, Voi
     @Override
     public String visitArithmeticExpr(ArithmeticExpr node, Void context) {
         if (node.getChildren().size() == 1) {
-            return node.getOp().toString() + " " + node.getChild(0).accept(this, context);
+            return node.getOp().toString() + " " + printArithmeticOperand(node, 0, context);
         } else {
-            String left = node.getChild(0).accept(this, context);
-            String right = node.getChild(1).accept(this, context);
+            String left = printArithmeticOperand(node, 0, context);
+            String right = printArithmeticOperand(node, 1, context);
             return left + " " + node.getOp().toString() + " " + right;
         }
+    }
+
+    // Keeps the grouping of a nested arithmetic operand, e.g. (a + 1) * 2 or a - (b - 1).
+    private String printArithmeticOperand(ArithmeticExpr node, int index, Void context) {
+        Expr operand = node.getChild(index);
+        String sql = operand.accept(this, context);
+        if (operand instanceof ArithmeticExpr arithmetic
+                && ArithmeticExpr.operandNeedsParentheses(node.getOp(), arithmetic.getOp(), index == 1)) {
+            return "(" + sql + ")";
+        }
+        return sql;
     }
 
     @Override

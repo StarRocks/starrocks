@@ -65,6 +65,26 @@ public class ExpressionTest extends PlanTestBase {
                 + "  |  <slot 8> : 7: add + 3: v3\n"));
     }
 
+    // A nested operand that the grammar would regroup is parenthesized; one that already reads right is not.
+    @Test
+    public void testExplainKeepsArithmeticGrouping() throws Exception {
+        String sql = "select (v1 + 1) * 2, v1 * 2 + 1, v1 - (v2 - v3), v1 - v2 - v3, v1 + (v2 + v3) from t0";
+        String plan = getFragmentPlan(sql);
+        assertContains(plan, "<slot 4> : (1: v1 + 1) * 2");
+        assertContains(plan, "<slot 5> : 1: v1 * 2 + 1");
+        assertContains(plan, "<slot 6> : 1: v1 - (2: v2 - 3: v3)");
+        assertContains(plan, "<slot 7> : 1: v1 - 2: v2 - 3: v3");
+        assertContains(plan, "<slot 8> : 1: v1 + (2: v2 + 3: v3)");
+
+        ExecPlan execPlan = getExecPlan(sql);
+        String logicalPlan = Explain.toString(execPlan.getPhysicalPlan(), execPlan.getOutputColumns());
+        assertContains(logicalPlan, "4:expr := (1:v1 + 1) * 2");
+        assertContains(logicalPlan, "5:expr := 1:v1 * 2 + 1");
+        assertContains(logicalPlan, "6:expr := 1:v1 - (2:v2 - 3:v3)");
+        assertContains(logicalPlan, "7:expr := 1:v1 - 2:v2 - 3:v3");
+        assertContains(logicalPlan, "8:expr := 1:v1 + (2:v2 + 3:v3)");
+    }
+
     // Different select-list items that translate to equal scalar operators share one output column
     // (QueryTransformer.getOrCreateColumnRefOperator). Repeats of one Expr are already merged by ExpressionMapping,
     // so they do not test it.

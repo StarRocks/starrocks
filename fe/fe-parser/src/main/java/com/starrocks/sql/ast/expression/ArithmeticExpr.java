@@ -182,6 +182,42 @@ public class ArithmeticExpr extends Expr {
         public boolean isMultiplyOrDivide() {
             return this == Operator.MULTIPLY || this == Operator.DIVIDE;
         }
+
+        /**
+         * How tightly the operator binds: a larger value binds tighter. Binary operators follow the order of
+         * the valueExpression alternatives in StarRocks.g4. A unary operator takes a primary expression, so it
+         * binds tighter than every binary operator.
+         */
+        public int getPrecedence() {
+            return switch (this) {
+                case BITNOT, FACTORIAL -> 9;
+                case BITXOR -> 8;
+                case MULTIPLY, DIVIDE, MOD, INT_DIVIDE -> 7;
+                case ADD, SUBTRACT -> 6;
+                case BITAND -> 5;
+                case BITOR -> 4;
+                case BIT_SHIFT_LEFT -> 3;
+                case BIT_SHIFT_RIGHT -> 2;
+                case BIT_SHIFT_RIGHT_LOGICAL -> 1;
+            };
+        }
+    }
+
+    /**
+     * Whether an arithmetic operand needs parentheses when its parent is printed in operator form, so that
+     * reading the text back with the grammar's precedence gives the same tree. Binary operators are
+     * left-associative, so a right operand at the parent's level needs them too: {@code a - (b - c)}.
+     */
+    public static boolean operandNeedsParentheses(Operator parent, Operator operand, boolean isRightOperand) {
+        if (!operand.isBinary()) {
+            return false;
+        }
+        if (!parent.isBinary()) {
+            return true;
+        }
+        int parentPrecedence = parent.getPrecedence();
+        int operandPrecedence = operand.getPrecedence();
+        return operandPrecedence < parentPrecedence || (isRightOperand && operandPrecedence == parentPrecedence);
     }
 
     public static class TypeTriple {

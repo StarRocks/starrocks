@@ -474,11 +474,22 @@ public class ExecExprExplain implements ExecExprVisitor<String, Void> {
     public String visitExecArithmetic(ExecArithmetic expr, Void context) {
         ArithmeticExpr.Operator op = expr.getOp();
         if (expr.getNumChildren() == 1) {
-            return op.toString() + " " + expr.getChild(0).accept(this, context);
+            return op.toString() + " " + printArithmeticOperand(expr, 0, context);
         }
-        String left = expr.getChild(0).accept(this, context);
-        String right = expr.getChild(1).accept(this, context);
+        String left = printArithmeticOperand(expr, 0, context);
+        String right = printArithmeticOperand(expr, 1, context);
         return left + " " + op.toString() + " " + right;
+    }
+
+    // Keeps the grouping of a nested arithmetic operand, e.g. (a + 1) * 2 or a - (b - 1).
+    private String printArithmeticOperand(ExecArithmetic expr, int index, Void context) {
+        ExecExpr operand = expr.getChild(index);
+        String sql = operand.accept(this, context);
+        if (operand instanceof ExecArithmetic arithmetic
+                && ArithmeticExpr.operandNeedsParentheses(expr.getOp(), arithmetic.getOp(), index == 1)) {
+            return "(" + sql + ")";
+        }
+        return sql;
     }
 
     @Override
