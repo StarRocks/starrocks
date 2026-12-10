@@ -17,7 +17,6 @@
 #include <memory>
 #include <mutex>
 
-#include "util/format.h"
 #include "column/chunk.h"
 #include "column/column.h"
 #include "column/column_helper.h"
@@ -27,6 +26,7 @@
 #include "runtime/current_thread.h"
 #include "runtime/user_function_cache.h"
 #include "udf/python/callstub.h"
+#include "util/format.h"
 #include "util/phmap/phmap.h"
 
 namespace starrocks {

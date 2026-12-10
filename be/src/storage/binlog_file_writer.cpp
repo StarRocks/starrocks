@@ -14,11 +14,11 @@
 
 #include "storage/binlog_file_writer.h"
 
-#include "util/format.h"
 #include "storage/binlog_util.h"
 #include "storage/rowset/page_io.h"
 #include "util/crc32c.h"
 #include "util/filesystem_util.h"
+#include "util/format.h"
 
 namespace starrocks {
 

@@ -41,7 +41,6 @@
 #include <ios>
 #include <sstream>
 
-#include "util/format.h"
 #include "common/object_pool.h"
 #include "common/status.h"
 #include "exprs/base64.h"
@@ -51,6 +50,7 @@
 #include "gen_cpp/descriptors.pb.h"
 #include "runtime/runtime_state.h"
 #include "util/compression/block_compression.h"
+#include "util/format.h"
 #include "util/thrift_util.h"
 
 namespace starrocks {

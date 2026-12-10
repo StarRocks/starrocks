@@ -37,7 +37,6 @@
 #include <memory>
 #include <sstream>
 
-#include "util/format.h"
 #include "runtime/exec_env.h"
 #include "runtime/mem_tracker.h"
 #include "storage/metadata_util.h"
@@ -48,6 +47,7 @@
 #include "storage/tablet_schema_map.h"
 #include "storage/tablet_updates.h"
 #include "storage/utils.h"
+#include "util/format.h"
 #include "util/uid_util.h"
 
 namespace starrocks {

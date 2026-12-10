@@ -41,7 +41,6 @@
 #include <type_traits>
 #include <utility>
 
-#include "util/format.h"
 #include "column/column.h"
 #include "column/column_viewer.h"
 #include "column/const_column.h"
@@ -56,6 +55,7 @@
 #include "runtime/runtime_state.h"
 #include "types/large_int_value.h"
 #include "types/logical_type.h"
+#include "util/format.h"
 #include "util/runtime_profile.h"
 
 namespace starrocks {

@@ -42,7 +42,6 @@
 #include <vector>
 
 #include "common/config.h"
-#include "util/format.h"
 #include "common/status.h"
 #include "fmt/compile.h"
 #include "fs/fs.h"
@@ -50,6 +49,7 @@
 #include "gutil/strings/split.h"
 #include "util/download_util.h"
 #include "util/dynamic_util.h"
+#include "util/format.h"
 #include "util/spinlock.h"
 
 namespace starrocks {

@@ -21,13 +21,13 @@
 #include <boost/tokenizer.hpp>
 #include <memory>
 
-#include "util/format.h"
 #include "column/column_viewer.h"
 #include "common/compiler_util.h"
 #include "common/status.h"
 #include "glog/logging.h"
 #include "gutil/strings/split.h"
 #include "gutil/strings/substitute.h"
+#include "util/format.h"
 #include "util/json.h"
 #include "velocypack/vpack.h"
 

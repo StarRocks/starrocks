@@ -42,7 +42,6 @@
 #include <memory>
 
 #include "common/config.h"
-#include "util/format.h"
 #include "exec/schema_scanner/schema_be_tablets_scanner.h"
 #include "fs/fs.h"
 #include "fs/fs_util.h"
@@ -64,6 +63,7 @@
 #include "storage/update_manager.h"
 #include "storage/utils.h"
 #include "testutil/sync_point.h"
+#include "util/format.h"
 #include "util/path_util.h"
 #include "util/starrocks_metrics.h"
 

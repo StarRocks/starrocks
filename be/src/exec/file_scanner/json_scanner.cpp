@@ -20,7 +20,6 @@
 #include <sstream>
 #include <utility>
 
-#include "util/format.h"
 #include "column/adaptive_nullable_column.h"
 #include "column/chunk.h"
 #include "column/column_helper.h"
@@ -37,6 +36,7 @@
 #include "gutil/strings/substitute.h"
 #include "runtime/runtime_state.h"
 #include "runtime/types.h"
+#include "util/format.h"
 #include "util/runtime_profile.h"
 #include "util/simdjson_util.h"
 

@@ -19,10 +19,10 @@
 #ifndef __APPLE__
 #include "fs/azure/fs_azblob.h"
 #endif
-#include "util/format.h"
 #include "fs/bundle_file.h"
 #include "fs/encrypt_file.h"
 #include "fs/fs_posix.h"
+#include "util/format.h"
 #ifndef __APPLE__
 #include "fs/fs_s3.h"
 #endif

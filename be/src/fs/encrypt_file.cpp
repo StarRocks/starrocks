@@ -27,11 +27,11 @@
 #endif
 
 #include "fmt/format.h"
-#include "util/format.h"
 #include "fs/encrypt_file.h"
 #include "gutil/endian.h"
 #include "io/input_stream.h"
 #include "util/defer_op.h"
+#include "util/format.h"
 
 namespace starrocks {
 
