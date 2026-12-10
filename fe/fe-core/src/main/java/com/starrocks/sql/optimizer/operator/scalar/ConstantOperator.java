@@ -434,7 +434,8 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
 
     @Override
     public int hashCodeSelf() {
-        return Objects.hash(value, type.getPrimitiveType(), isNull);
+        // deepHashCode hashes an array value (a binary value is a byte[]) by its contents
+        return Arrays.deepHashCode(new Object[] {value, type.getPrimitiveType(), isNull});
     }
 
     @Override
@@ -446,8 +447,9 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
             return false;
         }
         ConstantOperator that = (ConstantOperator) obj;
+        // deepEquals compares an array value (a binary value is a byte[]) by its contents
         return isNull == that.isNull &&
-                Objects.equals(value, that.value) &&
+                Objects.deepEquals(value, that.value) &&
                 type.matchesType(that.getType());
     }
 
