@@ -256,7 +256,7 @@ If the full-text inverted index does not tokenize the indexed column, that is, `
 
 ## Verify whether a query is accelerated by the full-text inverted index
 
-After executing the query, you can view the detailed metrics `GinFilterRows` and `GinFilter` in the scan node of the Query Profile to see the number of rows filtered and the filtering time using the full-text inverted index.
+After executing the query, you can view the detailed metrics `GinFilterRows` and `GinFilter` in the scan node of the Query Profile to see the number of rows filtered and the filtering time using the full-text inverted index. `GinSkippedNum` counts the `LIKE` lookups on a built-in index that were skipped because they would cost more than the scan (see the BE parameter `gin_like_max_dict_entries_ratio`).
 
 ## Built-in inverted index
 

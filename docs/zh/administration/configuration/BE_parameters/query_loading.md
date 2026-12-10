@@ -388,6 +388,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 描述：最小查询线程数。
 - 引入版本：-
 
+### gin_like_max_dict_entries_ratio
+
+- 默认值：1.0
+- 类型：Double
+- 单位：-
+- 是否动态：是
+- 描述：对使用 Builtin 倒排索引（`"imp_lib" = "builtin"`）且 `"parser" = "none"` 的 `LIKE` 谓词进行代价检查。`LIKE` 查找会逐个检查字典项，再读取每个匹配项的行，其代价可能高于直接在列上计算 `LIKE`。如果经过 n-gram 过滤（`dict_gram_num`）后仍需检查的字典项数超过该比例乘以 Segment 中尚需扫描的行数，则该 Segment 的该谓词不使用索引，由扫描计算 `LIKE`。两种方式的结果相同。Profile 指标 `GinSkippedNum` 记录跳过的查找次数。前缀模式（`'abc%'`，不检查字典项）和 `MATCH` 不受该检查影响。设置为负数时关闭该检查。默认值 `1.0` 表示仅当需要检查的字典项多于尚需扫描的行数时才跳过索引。
+- 引入版本：-
+
 ### hdfs_client_enable_hedged_read
 
 - 默认值：false

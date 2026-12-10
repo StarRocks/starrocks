@@ -257,7 +257,7 @@ ALTER TABLE t DROP index idx;
 
 ## 如何验证全文倒排索引是否加速查询
 
-执行查询后，可以在 Query Profile 的扫描节点中查看详细指标 `GinFilterRows` 和 `GinFilter`，以查看使用全文倒排索引过滤的行数和过滤时间。
+执行查询后，可以在 Query Profile 的扫描节点中查看详细指标 `GinFilterRows` 和 `GinFilter`，以查看使用全文倒排索引过滤的行数和过滤时间。`GinSkippedNum` 表示因代价高于扫描而跳过的 Builtin 倒排索引 `LIKE` 查找次数（参见 BE 参数 `gin_like_max_dict_entries_ratio`）。
 
 ## Builtin 倒排索引
 
