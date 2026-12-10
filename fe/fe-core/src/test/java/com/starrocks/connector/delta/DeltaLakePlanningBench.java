@@ -268,11 +268,6 @@ public class DeltaLakePlanningBench {
         }
 
         @Override
-        public boolean isMetadataStatisticsBlocked(ScanStatsRequest request) {
-            return false;
-        }
-
-        @Override
         public long fileSourceBudgetMs(ScanStatsRequest request) {
             return Config.delta_lake_scan_stats_planning_budget_ms;
         }
@@ -282,7 +277,8 @@ public class DeltaLakePlanningBench {
                                         Map<ColumnRefOperator, Column> columns, ScalarOperator predicate) {
         ScanStatsRequest request = new ScanStatsRequest(oc, env.table.getCatalogName(), env.table, columns,
                 null, predicate, -1, TvrTableSnapshot.of(env.table.getDeltaSnapshot().getVersion()));
-        return new AnalyzeScanStatsPolicy().estimate(request, new DeltaScanStatsSources(metadata)).scanStatistics();
+        return new AnalyzeScanStatsPolicy().estimate(request, new DeltaScanStatsSources(metadata), false)
+                .scanStatistics();
     }
 
     private static void bench(String label, long startNs, String extra) {

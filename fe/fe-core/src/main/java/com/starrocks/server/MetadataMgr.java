@@ -91,6 +91,7 @@ import com.starrocks.sql.optimizer.statistics.scan.HybridScanStatsPolicy;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPolicy;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsResult;
+import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.thrift.TSinkCommitInfo;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
@@ -773,7 +774,8 @@ public class MetadataMgr {
         long estimateId = estimateId();
         ScanStatsRequest request = new ScanStatsRequest(session, catalogName, table, columns, partitionKeys,
                 predicate, limit, versionRange).withEstimateId(estimateId);
-        ScanStatsResult result = scanStatsPolicy.estimate(request, new MetadataScanStatsSources(this));
+        ScanStatsResult result = scanStatsPolicy.estimate(request, new MetadataScanStatsSources(this),
+                StatisticUtils.statisticTableBlackListCheck(table.getId()));
         if (!result.decisions().isEmpty()) {
             recordDecisions(estimateId, catalogName, table, result.decisions());
         }
