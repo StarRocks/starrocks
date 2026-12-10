@@ -840,33 +840,63 @@ protected:
 };
 } // namespace
 
-// LIMIT finishes the sibling driver before its split source reaches EOS. Its set_finishing() wakes the other drivers
-// while has_more_from_split still holds them; its close() then reports the split source and clears it. The parked
-// driver's scan is finished from then on, so close() must wake it, or the query waits until it times out.
-TEST_F(ConnectorInputScopeTest, ClosingLastSplitSourceWakesParkedSibling) {
-    init(false, false, true);
-    ASSERT_FALSE(HasFatalFailure());
-    queues->add_split_source_morsels(1);
-    ASSERT_FALSE(op->is_finished());
+class SplitSourceSiblingTest : public ConnectorInputScopeTest {
+protected:
+    // A sibling driver (sequence 0) holding one split source that has not reached EOS.
+    void init_sibling() {
+        init(false, false, true);
+        ASSERT_FALSE(HasFatalFailure());
+        queues->add_split_source_morsels(1);
+        ASSERT_FALSE(op->is_finished());
+        sibling = std::static_pointer_cast<pipeline::ConnectorScanOperator>(factory->create(2, 0));
+        sibling->add_morsel_queue(queues->create(0));
+        sibling->set_scan_executor(executor.get());
+        sibling->set_query_ctx(query);
+        ASSERT_OK(sibling->prepare(state.get()));
+        sibling->_chunk_sources[0] = std::make_shared<ReportOnCloseSplitSource>(
+                sibling.get(), sibling->_unique_metrics.get(), factory->get_chunk_buffer());
+        state->set_enable_event_scheduler(true);
+        factory->observes().add_observer(state.get(), &parked);
+    }
+    void TearDown() override {
+        if (factory != nullptr) factory->observes().detach_observers();
+        ConnectorInputScopeTest::TearDown();
+    }
 
-    auto sibling = std::static_pointer_cast<pipeline::ConnectorScanOperator>(factory->create(2, 0));
-    sibling->add_morsel_queue(queues->create(0));
-    sibling->set_scan_executor(executor.get());
-    sibling->set_query_ctx(query);
-    ASSERT_OK(sibling->prepare(state.get()));
-    sibling->_chunk_sources[0] = std::make_shared<ReportOnCloseSplitSource>(
-            sibling.get(), sibling->_unique_metrics.get(), factory->get_chunk_buffer());
+    std::shared_ptr<pipeline::ConnectorScanOperator> sibling;
+    CountingSourceObserver parked;
+};
+
+// LIMIT finishes the sibling driver while an IO task still runs on its split source, so set_finishing() leaves the
+// source open and wakes the other drivers while has_more_from_split still holds them. The source reports itself when
+// the IO task ends and closes it; the parked driver's scan is finished from then on and must be woken.
+TEST_F(SplitSourceSiblingTest, ReportAfterSetFinishingWakesParkedSibling) {
+    init_sibling();
+    ASSERT_FALSE(HasFatalFailure());
+    sibling->_is_io_task_running[0] = true;
     ASSERT_OK(sibling->set_finishing(state.get()));
     ASSERT_FALSE(op->is_finished());
+    ASSERT_EQ(0, parked.source_triggers);
 
-    CountingSourceObserver parked;
-    state->set_enable_event_scheduler(true);
-    factory->observes().add_observer(state.get(), &parked);
-    DeferOp detach([&] { factory->observes().detach_observers(); });
+    sibling->_is_io_task_running[0] = false;
+    sibling->_close_chunk_source(state.get(), 0);
+    EXPECT_TRUE(op->is_finished());
+    EXPECT_EQ(1, parked.source_triggers);
     sibling->close(state.get());
+}
+
+// LIMIT finishes the sibling driver while its split source is idle. The sibling then waits in PENDING_FINISH for the
+// parked driver's EOS and never reaches close(), so set_finishing() itself must report the source, or both drivers
+// wait for each other until the query times out, with or without the event scheduler.
+TEST_F(SplitSourceSiblingTest, SetFinishingReportsIdleSplitSource) {
+    init_sibling();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_OK(sibling->set_finishing(state.get()));
 
     EXPECT_TRUE(op->is_finished());
     EXPECT_EQ(1, parked.source_triggers);
+    EXPECT_EQ(nullptr, sibling->_chunk_sources[0]);
+    sibling->close(state.get());
 }
 
 TEST_F(ConnectorInputScopeTest, UnknownQueueFactoryWaitsForForeignSource) {
