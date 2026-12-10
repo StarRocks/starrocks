@@ -75,6 +75,8 @@ CREATE BASELINE ON SELECT t1.v2, t2.v3 FROM t1, t2 WHERE t1.v2 = t2.v2 AND t1.v2
 USING SELECT t1.v2, t2.v3 FROM t1 JOIN[BROADCAST] t2 on t1.v2 = t2.v2 where t1.v2 > 100;
 ```
 
+`BindSQL` and `PlanSQL` can use `GEOGRAPHY` and `GEOMETRY` inside arrays, map values, and struct fields. For example, `ST_AsText` can return the WKT of a geometry selected from an array.
+
 ### Show Baseline
 
 **Syntax**:

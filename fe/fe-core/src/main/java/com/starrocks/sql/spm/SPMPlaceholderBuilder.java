@@ -17,6 +17,7 @@ package com.starrocks.sql.spm;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
+import com.starrocks.catalog.FunctionSet;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.ParseNode;
 import com.starrocks.sql.ast.QueryRelation;
@@ -30,10 +31,12 @@ import com.starrocks.sql.ast.expression.InPredicate;
 import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.sql.ast.expression.LargeInPredicate;
 import com.starrocks.sql.ast.expression.LiteralExpr;
+import com.starrocks.sql.ast.expression.MapExpr;
 import com.starrocks.sql.ast.expression.Subquery;
 import org.apache.commons.collections4.CollectionUtils;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -120,6 +123,22 @@ public class SPMPlaceholderBuilder {
             }
             return super.visitFunctionCall(node, context);
         }
+    }
+
+    private static boolean keepLiteral(Expr expr, int index) {
+        if (expr instanceof MapExpr && expr.getType().hasNestedGeoType()) {
+            // A typed MAP casts the placeholder's NULL type to the key type during reanalysis.
+            return index % 2 == 0 && expr.getChild(index) instanceof LiteralExpr;
+        }
+        if (!(expr instanceof FunctionCallExpr call)) {
+            return false;
+        }
+        return switch (call.getFunctionName().toLowerCase(Locale.ROOT)) {
+            case FunctionSet.ST_GEOMFROMTEXT, FunctionSet.ST_GEOMFROMWKB, FunctionSet.ST_SETSRID,
+                    FunctionSet.ST_TRANSFORM -> index == 1;
+            case FunctionSet.NAMED_STRUCT -> call.getType().hasNestedGeoType() && index % 2 == 0;
+            default -> false;
+        };
     }
 
     private class PlaceholderInserter extends SPMUpdateExprVisitor<Expr> {
@@ -224,8 +243,10 @@ public class SPMPlaceholderBuilder {
             }
             if (node.getChildren() != null && !node.getChildren().isEmpty()) {
                 for (int i = 0; i < node.getChildren().size(); i++) {
-                    // must clone root node, because node will update
-                    node.setChild(i, visitExpr(node.getChild(i), root == null ? node.clone() : root));
+                    if (!keepLiteral(node, i)) {
+                        // must clone root node, because node will update
+                        node.setChild(i, visitExpr(node.getChild(i), root == null ? node.clone() : root));
+                    }
                 }
             }
             return node;

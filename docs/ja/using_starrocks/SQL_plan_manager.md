@@ -75,6 +75,8 @@ CREATE BASELINE ON SELECT t1.v2, t2.v3 FROM t1, t2 WHERE t1.v2 = t2.v2 AND t1.v2
 USING SELECT t1.v2, t2.v3 FROM t1 JOIN[BROADCAST] t2 on t1.v2 = t2.v2 where t1.v2 > 100;
 ```
 
+`BindSQL` と `PlanSQL` では、配列の要素、MAP の値、STRUCT のフィールドに `GEOGRAPHY` と `GEOMETRY` を使用できます。たとえば、配列から取り出したジオメトリの WKT を `ST_AsText` で返せます。
+
 ### ベースラインの表示
 
 **構文**:

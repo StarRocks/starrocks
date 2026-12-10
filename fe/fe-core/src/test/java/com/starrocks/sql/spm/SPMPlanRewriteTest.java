@@ -21,12 +21,18 @@ import com.starrocks.metric.Metric;
 import com.starrocks.metric.MetricLabel;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.analyzer.Analyzer;
 import com.starrocks.sql.analyzer.AstToSQLBuilder;
+import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.StatementBase;
+import com.starrocks.sql.ast.expression.CollectionElementExpr;
 import com.starrocks.sql.ast.spm.CreateBaselinePlanStmt;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.sql.plan.PlanTestBase;
 import com.starrocks.thrift.TResultSinkType;
+import com.starrocks.type.ArrayType;
+import com.starrocks.type.GeoType;
+import com.starrocks.type.GeoTypeDescriptor;
 import com.starrocks.utframe.AIProviderTestUtil;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
@@ -149,6 +155,58 @@ public class SPMPlanRewriteTest extends PlanTestBase {
         } finally {
             defaults.setEnableSPMRewrite(previous);
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testNestedGeometryRewritePreservesDescriptor(boolean explicitBind) {
+        String sql = "SELECT ST_AsText([ST_GeomFromText(t1a, 'EPSG:03857')][t1c]) AS wkt "
+                + "FROM test_all_type WHERE t1b <= %d";
+        String definition = sql.formatted(1);
+        String create = "CREATE BASELINE " + (explicitBind ? "ON " + definition + " " : "") + "USING " + definition;
+        var vars = connectContext.getSessionVariable();
+        boolean printParams = SPMFunctions.enableSPMParamsPrint;
+        SPMFunctions.enableSPMParamsPrint = false;
+        try {
+            var stmt = (CreateBaselinePlanStmt) SqlParser.parseSingleStatement(create, vars.getSqlMode());
+            BaselinePlan saved = SPMStmtExecutor.execute(connectContext, stmt);
+            assertContains(saved.getBindSql(), "'EPSG:03857'");
+            assertContains(saved.getPlanSql(), "GEOMETRY('EPSG:03857')");
+            assertContains(saved.getPlanSql(), "[t1c]");
+
+            var query = SqlParser.parseSingleStatement(sql.formatted(2), vars.getSqlMode());
+            var planner = new SPMPlanner(connectContext);
+            var rewritten = Assertions.assertInstanceOf(QueryStatement.class, planner.plan(query));
+            Assertions.assertNotSame(query, rewritten, saved.getPlanSql());
+            Assertions.assertEquals(saved.getId(), planner.getBaseline().getId());
+            Analyzer.analyze(rewritten, connectContext);
+            assertContains(AstToSQLBuilder.toSQL(rewritten), "<= 2");
+
+            var output = rewritten.getQueryRelation().getOutputExpression().get(0);
+            var element = Assertions.assertInstanceOf(CollectionElementExpr.class, output.getChild(0));
+            var array = Assertions.assertInstanceOf(ArrayType.class, element.getChild(0).getType());
+            var expected = new GeoTypeDescriptor(GeoTypeDescriptor.LogicalType.GEOMETRY,
+                    GeoTypeDescriptor.EdgeAlgorithm.PLANAR, "EPSG:03857", 3857);
+            Assertions.assertEquals(expected,
+                    Assertions.assertInstanceOf(GeoType.class, array.getItemType()).getGeoDescriptor());
+            Assertions.assertEquals(expected,
+                    Assertions.assertInstanceOf(GeoType.class, element.getType()).getGeoDescriptor());
+        } finally {
+            SPMFunctions.enableSPMParamsPrint = printParams;
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ST_GeogFromText(t1a)", "ST_GeomFromText(t1a, 'EPSG:03857')"})
+    public void testNestedGeoMapRewrite(String geo) {
+        String sql = "SELECT ST_AsText(MAP{1:" + geo + "}[t1c]) AS wkt FROM test_all_type";
+        BaselinePlan saved = SPMStmtExecutor.execute(connectContext, createBaselinePlanStmt(sql));
+        var query = SqlParser.parseSingleStatement(sql, connectContext.getSessionVariable().getSqlMode());
+        var planner = new SPMPlanner(connectContext);
+        var rewritten = planner.plan(query);
+        Assertions.assertNotSame(query, rewritten, saved.getBindSql());
+        Assertions.assertEquals(saved.getId(), planner.getBaseline().getId());
+        Analyzer.analyze(rewritten, connectContext);
     }
 
     @Test

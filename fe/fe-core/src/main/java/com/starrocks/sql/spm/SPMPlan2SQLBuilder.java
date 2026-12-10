@@ -17,6 +17,7 @@ package com.starrocks.sql.spm;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.starrocks.common.util.ParseUtil;
 import com.starrocks.sql.Expr2SQLPrinter;
 import com.starrocks.sql.ast.HintNode;
 import com.starrocks.sql.ast.expression.AnalyticWindow;
@@ -45,10 +46,13 @@ import com.starrocks.sql.optimizer.operator.physical.PhysicalTableFunctionOperat
 import com.starrocks.sql.optimizer.operator.physical.PhysicalTopNOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalValuesOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalWindowOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ArrayOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CollectionElementOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.MapOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.operator.scalar.SubfieldOperator;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.tuple.Pair;
@@ -56,6 +60,7 @@ import org.apache.commons.lang3.tuple.Pair;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.StringJoiner;
 import java.util.stream.Collectors;
 
 // translate physical tree plan to SQL
@@ -756,6 +761,36 @@ public class SPMPlan2SQLBuilder {
         @Override
         public String visitVariableReference(ColumnRefOperator variable, SQLRelation context) {
             return context.columnNames.get(variable.getId());
+        }
+
+        @Override
+        public String visitArray(ArrayOperator array, SQLRelation context) {
+            if (!array.getType().hasNestedGeoType()) {
+                return super.visitArray(array, context);
+            }
+            return array.getType().toSql() + "[" + array.getChildren().stream()
+                    .map(child -> print(child, context)).collect(Collectors.joining(", ")) + "]";
+        }
+
+        @Override
+        public String visitMap(MapOperator map, SQLRelation context) {
+            if (!map.getType().hasNestedGeoType()) {
+                return super.visitMap(map, context);
+            }
+            StringJoiner entries = new StringJoiner(", ", map.getType().toSql() + "{", "}");
+            for (int i = 0; i < map.getChildren().size(); i += 2) {
+                entries.add(print(map.getChild(i), context) + ":" + print(map.getChild(i + 1), context));
+            }
+            return entries.toString();
+        }
+
+        @Override
+        public String visitSubfield(SubfieldOperator subfield, SQLRelation context) {
+            if (!subfield.getChild(0).getType().hasNestedGeoType()) {
+                return super.visitSubfield(subfield, context);
+            }
+            return "(" + print(subfield.getChild(0), context) + ")."
+                    + subfield.getFieldNames().stream().map(ParseUtil::backquote).collect(Collectors.joining("."));
         }
 
         @Override

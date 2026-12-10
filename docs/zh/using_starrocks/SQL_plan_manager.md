@@ -75,6 +75,8 @@ CREATE BASELINE ON SELECT t1.v2, t2.v3 FROM t1, t2 WHERE t1.v2 = t2.v2 AND t1.v2
 USING SELECT t1.v2, t2.v3 FROM t1 JOIN[BROADCAST] t2 on t1.v2 = t2.v2 where t1.v2 > 100;
 ```
 
+`BindSQL` 和 `PlanSQL` 支持在数组元素、MAP 值和 STRUCT 字段中使用 `GEOGRAPHY` 和 `GEOMETRY`。例如，可以使用 `ST_AsText` 返回从数组中选取的几何对象的 WKT。
+
 ### 查看 Baseline
 
 **语法**：
