@@ -2286,6 +2286,10 @@ StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
         if (num_ranges > 0) {
             load_rows(0);
         }
+        // get(), not wait(): an exception a task threw is rethrown here, as the serial reads let it through.
+        for (auto& future : futures) {
+            future.get();
+        }
     }
 
     int64_t num_table_rows = 0;

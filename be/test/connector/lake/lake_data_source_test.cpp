@@ -1165,6 +1165,27 @@ TEST_F(LakeTabletRowCountReadTest, other_read_failure_keeps_its_status) {
     ASSERT_FALSE(could.status().is_lake_meta_version_not_found());
 }
 
+// An exception a pool task throws reaches the caller, as it did when the tablets were read on the calling thread,
+// instead of leaving that tablet counted as an empty one.
+TEST_F(LakeTabletRowCountReadTest, exception_of_a_pool_read_reaches_the_caller) {
+    std::vector<std::unique_ptr<TabletMetadata>> tablets;
+    std::vector<TabletMetadata*> metas;
+    for (int i = 0; i < 9; ++i) {
+        tablets.push_back(make_tablet(10));
+        metas.push_back(tablets.back().get());
+    }
+    auto scan_ranges = create_scan_ranges(metas);
+    const auto caller = std::this_thread::get_id();
+    SyncPoint::GetInstance()->EnableProcessing();
+    SyncPoint::GetInstance()->SetCallBack("TabletManager::get_tablet_metadata", [caller](void*) {
+        if (std::this_thread::get_id() != caller) {
+            throw std::bad_alloc();
+        }
+    });
+
+    EXPECT_THROW((void)could_split(scan_ranges), std::bad_alloc);
+}
+
 TEST_F(LakeDataSourceTest, get_tablet_schema) {
     SyncPoint::GetInstance()->EnableProcessing();
     DeferOp defer([&]() {
