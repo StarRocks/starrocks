@@ -930,6 +930,8 @@ Status NativeLookUpTask::_read_row_locator(RuntimeState* state, GlobalLateMateri
     });
 
     ASSIGN_OR_RETURN(auto iterator, adaptor->get_iterator(rssid, row_id_ranges));
+    // The iterator adds the IO of its column files to the stats when it closes: close it before they are reported.
+    DeferOp close_iterator([&iterator]() { iterator->close(); });
     do {
         ChunkPtr chunk(ChunkFactory::new_chunk_pooled(iterator->output_schema(), row_id_ranges.span_size()));
         auto status = iterator->get_next(chunk.get());

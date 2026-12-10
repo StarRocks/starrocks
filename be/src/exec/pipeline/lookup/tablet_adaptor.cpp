@@ -30,6 +30,8 @@
 #include "exec/pipeline/fragment_context.h"
 #include "exec/pipeline/scan/glm_manager.h"
 #include "exprs/column_access_path_resolver.h"
+#include "runtime/current_thread.h"
+#include "runtime/mem_tracker.h"
 #include "runtime/runtime_state.h"
 #include "storage/chunk_helper.h"
 #include "storage/extends_column_utils.h"
@@ -390,6 +392,10 @@ auto LakeScanTabletAdaptor::get_iterator(int64_t rssid, SparseRange<rowid_t> row
             return Status::InternalError(
                     fmt::format("invalid segment index:{} for lake rssid:{}", target_segment_idx, rssid));
         }
+#if !defined(BE_TEST)
+        // Rowset::load_segments() checks the memory limit before it opens segments; so does this path.
+        RETURN_IF_ERROR(tls_thread_status.mem_tracker()->check_mem_limit("LoadSegments"));
+#endif
         segments.resize(target->num_segments());
         ASSIGN_OR_RETURN(segments[target_segment_idx],
                          target->load_segment_at(target_segment_idx, _lake_io_opts, &_stats));
