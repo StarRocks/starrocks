@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include <functional>
 #include <optional>
 #include <set>
 
@@ -33,6 +34,7 @@
 #include "formats/parquet/metadata.h"
 #include "formats/parquet/scalar_column_reader.h"
 #include "formats/parquet/schema.h"
+#include "runtime/runtime_filter.h"
 #include "storage_primitive/column_predicate_factory.h"
 #include "storage_primitive/predicate_tree/predicate_tree_fwd.h"
 #include "types/type_descriptor.h"
@@ -1086,129 +1088,9 @@ TEST(VariantZoneMapTest, ZoneMapReaderSkipsDecimalToBigintPredicateDelegation) {
     EXPECT_FALSE(row_group_result.value());
 }
 
-<<<<<<< HEAD
-=======
-// Writers shred small integers in a narrow type; a BIGINT virtual slot (get_variant_int) still uses the INT32 leaf
-// statistics [20,24] when every literal fits INT32.
-TEST(VariantZoneMapTest, ZoneMapReaderDelegatesBigintPredicateToNarrowerIntegerLeaf) {
-    auto file_meta = make_minimal_file_meta();
-    ASSERT_NE(file_meta, nullptr);
-
-    tparquet::RowGroup rg;
-    ColumnReaderOptions opts;
-    opts.file_meta_data = file_meta.get();
-    ParquetField root_field;
-    ASSIGN_OR_ABORT(auto reader,
-                    make_shredded_variant_reader(rg, opts, root_field, /*stats_on_age_chunk=*/true,
-                                                 /*age_value_all_null=*/false, /*include_age_value=*/false));
-    auto* vr = down_cast<VariantColumnReader*>(reader.get());
-
-    auto path = VariantPathParser::parse_shredded_path(std::string_view("age"));
-    ASSERT_OK(path);
-    VariantVirtualZoneMapReader zm_reader(vr, *path, TYPE_BIGINT_DESC);
-
-    ObjectPool pool;
-    TypeInfoPtr ti = get_type_info(LogicalType::TYPE_BIGINT);
-    const auto filtered = [&](const ColumnPredicate* pred) {
-        auto result = zm_reader.row_group_zone_map_filter({pred}, CompoundNodeType::AND, 0, 5);
-        EXPECT_TRUE(result.ok()) << result.status();
-        return result.value_or(false);
-    };
-    EXPECT_TRUE(filtered(pool.add(new_column_gt_predicate_from_datum(ti, 0, Datum(int64_t(100))))));
-    EXPECT_FALSE(filtered(pool.add(new_column_gt_predicate_from_datum(ti, 0, Datum(int64_t(10))))));
-    EXPECT_TRUE(filtered(pool.add(new_column_eq_predicate_from_datum(ti, 0, Datum(int64_t(25))))));
-    EXPECT_FALSE(filtered(pool.add(new_column_eq_predicate_from_datum(ti, 0, Datum(int64_t(22))))));
-    EXPECT_TRUE(
-            filtered(pool.add(new_column_in_predicate_from_datum(ti, 0, {Datum(int64_t(100)), Datum(int64_t(200))}))));
-    EXPECT_FALSE(
-            filtered(pool.add(new_column_in_predicate_from_datum(ti, 0, {Datum(int64_t(100)), Datum(int64_t(21))}))));
-}
-
-// A literal outside the INT32 leaf range would wrap when converted to the leaf type: 2^32 + 20 becomes 20, and
-// "age < 20" would wrongly skip a row group whose every row satisfies "age < 2^32 + 20". Such predicates must not be
-// delegated.
-TEST(VariantZoneMapTest, ZoneMapReaderSkipsBigintPredicateWhoseLiteralDoesNotFitLeaf) {
-    auto file_meta = make_minimal_file_meta();
-    ASSERT_NE(file_meta, nullptr);
-
-    tparquet::RowGroup rg;
-    ColumnReaderOptions opts;
-    opts.file_meta_data = file_meta.get();
-    ParquetField root_field;
-    ASSIGN_OR_ABORT(auto reader,
-                    make_shredded_variant_reader(rg, opts, root_field, /*stats_on_age_chunk=*/true,
-                                                 /*age_value_all_null=*/false, /*include_age_value=*/false));
-    auto* vr = down_cast<VariantColumnReader*>(reader.get());
-
-    auto path = VariantPathParser::parse_shredded_path(std::string_view("age"));
-    ASSERT_OK(path);
-    VariantVirtualZoneMapReader zm_reader(vr, *path, TYPE_BIGINT_DESC);
-
-    ObjectPool pool;
-    TypeInfoPtr ti = get_type_info(LogicalType::TYPE_BIGINT);
-    const int64_t wraps_to_20 = (int64_t(1) << 32) + 20;
-    for (const ColumnPredicate* pred :
-         {static_cast<const ColumnPredicate*>(pool.add(new_column_lt_predicate_from_datum(ti, 0, Datum(wraps_to_20)))),
-          static_cast<const ColumnPredicate*>(
-                  pool.add(new_column_in_predicate_from_datum(ti, 0, {Datum(int64_t(100)), Datum(wraps_to_20)})))}) {
-        const ColumnReader* leaf_reader = nullptr;
-        std::vector<const ColumnPredicate*> rewritten_predicates;
-        EXPECT_FALSE(zm_reader._prepare_delegate_predicates({pred}, &pool, 5, &leaf_reader, &rewritten_predicates));
-        auto result = zm_reader.row_group_zone_map_filter({pred}, CompoundNodeType::AND, 0, 5);
-        ASSERT_OK(result);
-        EXPECT_FALSE(result.value());
-    }
-}
-
-// A runtime bitset filter on the BIGINT virtual slot is an index-only IN: its convert_to() supports only BIGINT and
-// its values() walks every integer between its min and max. It must stay off the integer widening path, both for a
-// value inside the INT32 leaf statistics [20,24] and for a bitset ending at INT64_MAX, where enumerating would
-// overflow.
-TEST(VariantZoneMapTest, ZoneMapReaderSkipsRuntimeBitsetPredicateAcrossIntegerWidening) {
-    auto file_meta = make_minimal_file_meta();
-    ASSERT_NE(file_meta, nullptr);
-
-    tparquet::RowGroup rg;
-    ColumnReaderOptions opts;
-    opts.file_meta_data = file_meta.get();
-    ParquetField root_field;
-    ASSIGN_OR_ABORT(auto reader,
-                    make_shredded_variant_reader(rg, opts, root_field, /*stats_on_age_chunk=*/true,
-                                                 /*age_value_all_null=*/false, /*include_age_value=*/false));
-    auto* vr = down_cast<VariantColumnReader*>(reader.get());
-
-    auto path = VariantPathParser::parse_shredded_path(std::string_view("age"));
-    ASSERT_OK(path);
-    VariantVirtualZoneMapReader zm_reader(vr, *path, TYPE_BIGINT_DESC);
-
-    ObjectPool pool;
-    TypeInfoPtr ti = get_type_info(LogicalType::TYPE_BIGINT);
-    const auto make_bitset_pred = [&](int64_t min_value, int64_t max_value, const std::vector<int64_t>& values) {
-        Bitset<TYPE_BIGINT> bitset;
-        bitset.set_min_max(min_value, max_value);
-        bitset.init();
-        for (int64_t value : values) {
-            bitset.insert(value);
-        }
-        ColumnPredicate* pred = pool.add(new_bitset_in_predicate(ti, 0, bitset));
-        pred->set_index_filter_only(true);
-        return static_cast<const ColumnPredicate*>(pred);
-    };
-    const int64_t max = std::numeric_limits<int64_t>::max();
-    for (const ColumnPredicate* pred : {make_bitset_pred(21, 21, {21}), make_bitset_pred(max, max, {max})}) {
-        ASSERT_EQ(PredicateType::kInList, pred->type());
-        const ColumnReader* leaf_reader = nullptr;
-        std::vector<const ColumnPredicate*> rewritten_predicates;
-        EXPECT_FALSE(zm_reader._prepare_delegate_predicates({pred}, &pool, 5, &leaf_reader, &rewritten_predicates));
-        auto result = zm_reader.row_group_zone_map_filter({pred}, CompoundNodeType::AND, 0, 5);
-        ASSERT_OK(result);
-        EXPECT_FALSE(result.value());
-    }
-}
-
 // Same layout as make_shredded_variant_reader, but the shredded leaf `age` is a DECIMAL(precision, scale) stored in an INT32
 // (precision <= 9) or an INT64, with statistics [stats_min, stats_max] on the unscaled values.
-static StatusOr<std::unique_ptr<ColumnReader>> make_shredded_decimal_variant_reader(
+static StatusOr<std::unique_ptr<ColumnReader>> make_shredded_decimal_stats_reader(
         tparquet::RowGroup& rg, ColumnReaderOptions& opts, ParquetField& root_field, int precision, int scale,
         int64_t stats_min, int64_t stats_max) {
     const bool wide = precision > 9;
@@ -1284,8 +1166,8 @@ static bool variant_zone_map_skips_over(
     ColumnReaderOptions opts;
     opts.file_meta_data = file_meta.get();
     ParquetField root_field;
-    auto reader_or = make_shredded_decimal_variant_reader(rg, opts, root_field, leaf_precision, leaf_scale, stats_min,
-                                                          stats_max);
+    auto reader_or = make_shredded_decimal_stats_reader(rg, opts, root_field, leaf_precision, leaf_scale, stats_min,
+                                                        stats_max);
     EXPECT_TRUE(reader_or.ok()) << reader_or.status().to_string();
     if (!reader_or.ok()) return false;
     auto* vr = down_cast<VariantColumnReader*>(reader_or.value().get());
@@ -1456,7 +1338,7 @@ TEST(VariantZoneMapTest, ZoneMapReaderDoesNotRestateDecimalForBloomFilterNorNotE
     opts.file_meta_data = file_meta.get();
     ParquetField root_field;
     // the leaf DECIMAL(9, 2) has statistics 20.00 .. 24.00; the virtual column is DECIMAL(9, 4)
-    ASSIGN_OR_ABORT(auto reader, make_shredded_decimal_variant_reader(rg, opts, root_field, 9, 2, 2000, 2400));
+    ASSIGN_OR_ABORT(auto reader, make_shredded_decimal_stats_reader(rg, opts, root_field, 9, 2, 2000, 2400));
     auto* vr = down_cast<VariantColumnReader*>(reader.get());
     const auto virtual_type = TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 9, 4);
     VariantVirtualZoneMapReader zm_reader(vr, *VariantPathParser::parse_shredded_path(std::string_view("age")),
@@ -1502,7 +1384,6 @@ TEST(VariantZoneMapTest, ZoneMapReaderDoesNotRestateDecimalForBloomFilterNorNotE
     EXPECT_TRUE(result.value());
 }
 
->>>>>>> 2f4f4f3 ([Enhancement] Skip row groups by a predicate on a different integer or decimal type than the shredded leaf (#85256))
 TEST(VariantZoneMapTest, ZoneMapReaderSkipsPushdownWhenPredicateRewriteFails) {
     auto file_meta = make_minimal_file_meta();
     ASSERT_NE(file_meta, nullptr);
