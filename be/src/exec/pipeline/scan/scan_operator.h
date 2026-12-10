@@ -194,6 +194,9 @@ protected:
     // This method is only invoked when current morsel is reached eof
     // and all cached chunk of this morsel has benn read out
     virtual Status _pickup_morsel(RuntimeState* state, int chunk_source_index);
+    // Called by set_finishing() for the morsels this operator never picked up: a split source among them reports
+    // itself, since it will produce no more split tasks.
+    virtual void _report_unpicked_split_sources() {}
     Status _trigger_next_scan(RuntimeState* state, int chunk_source_index);
     Status _try_to_trigger_next_scan(RuntimeState* state);
     virtual void _close_chunk_source_unlocked(RuntimeState* state, int index);

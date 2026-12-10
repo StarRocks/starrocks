@@ -460,6 +460,9 @@ Status ScanOperator::set_finishing(RuntimeState* state) {
             _chunk_sources[i]->report_split_source_finished();
         }
     }
+    // The queue counts its morsels as split sources from the start, so one that this driver never picked up, e.g.
+    // because LIMIT was reached before this driver ran, must report too.
+    _report_unpicked_split_sources();
     _detach_chunk_sources();
     set_buffer_finished();
     return Status::OK();

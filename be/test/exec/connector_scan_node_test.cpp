@@ -850,8 +850,9 @@ protected:
 
 class SplitSourceSiblingTest : public ConnectorInputScopeTest {
 protected:
-    // A sibling driver (sequence 0) holding one split source that has not reached EOS.
-    void init_sibling() {
+    // A sibling driver (sequence 0) and one split source that has not reached EOS: open in the sibling's chunk
+    // source, or still a morsel in the sibling's queue.
+    void init_sibling(bool open_source = true) {
         init(false, false, true);
         ASSERT_FALSE(HasFatalFailure());
         queues->add_split_source_morsels(1);
@@ -861,8 +862,14 @@ protected:
         sibling->set_scan_executor(executor.get());
         sibling->set_query_ctx(query);
         ASSERT_OK(sibling->prepare(state.get()));
-        sibling->_chunk_sources[0] = std::make_shared<ReportOnCloseSplitSource>(
-                sibling.get(), sibling->_unique_metrics.get(), factory->get_chunk_buffer());
+        if (open_source) {
+            sibling->_chunk_sources[0] = std::make_shared<ReportOnCloseSplitSource>(
+                    sibling.get(), sibling->_unique_metrics.get(), factory->get_chunk_buffer());
+        } else {
+            pipeline::Morsels morsels;
+            morsels.emplace_back(std::make_unique<pipeline::ScanMorsel>(1, TScanRange()));
+            ASSERT_OK(queues->create(0)->append_morsels(std::move(morsels)));
+        }
         state->set_enable_event_scheduler(true);
         factory->observes().add_observer(state.get(), &parked);
     }
@@ -909,6 +916,21 @@ TEST_F(SplitSourceSiblingTest, SetFinishingReportsIdleSplitSource) {
     EXPECT_NE(nullptr, sibling->_chunk_sources[0]);
     sibling->close(state.get());
     EXPECT_EQ(1, parked.source_triggers);
+}
+
+// LIMIT is reached before the sibling driver picks up its split-source morsel, so the morsel is still in its queue
+// when set_finishing() runs. The queue counted it from the start, so the sibling must report it, or the parked
+// driver waits for it until the query times out.
+TEST_F(SplitSourceSiblingTest, SetFinishingReportsUnpickedSplitSourceMorsel) {
+    init_sibling(false);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_FALSE(queues->create(0)->empty());
+    ASSERT_OK(sibling->set_finishing(state.get()));
+
+    EXPECT_TRUE(queues->create(0)->empty());
+    EXPECT_TRUE(op->is_finished());
+    EXPECT_EQ(1, parked.source_triggers);
+    sibling->close(state.get());
 }
 
 TEST_F(ConnectorInputScopeTest, UnknownQueueFactoryWaitsForForeignSource) {

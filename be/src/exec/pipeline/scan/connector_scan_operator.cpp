@@ -783,6 +783,24 @@ Status ConnectorScanOperator::mark_split_source_morsel_finished() {
     return Status::OK();
 }
 
+void ConnectorScanOperator::_report_unpicked_split_sources() {
+    auto* morsel_queue_factory = _source_factory()->morsel_queue_factory();
+    // Only a queue of this driver alone: the morsels of a shared queue still feed the other drivers.
+    if (morsel_queue_factory == nullptr || !morsel_queue_factory->enable_random_append_split_morsel()) {
+        return;
+    }
+    while (true) {
+        auto morsel = _morsel_queue->try_get();
+        if (!morsel.ok() || morsel.value() == nullptr) {
+            return;
+        }
+        if (can_generate_split_tasks(down_cast<ScanMorsel*>(morsel.value().get()), _morsel_queue)) {
+            Status status = mark_split_source_morsel_finished();
+            LOG_IF(WARNING, !status.ok()) << "mark split source morsel finished failed, error=" << status.to_string();
+        }
+    }
+}
+
 int64_t ConnectorScanOperator::get_scan_table_id() const {
     auto* scan_node = down_cast<ConnectorScanNode*>(_scan_node);
 
