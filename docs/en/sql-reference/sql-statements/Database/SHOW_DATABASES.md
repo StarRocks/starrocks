@@ -8,6 +8,10 @@ products: [oss, enterprise, cloud, anywhere]
 
 SHOW DATABASES lists databases in your current StarRocks cluster or an external data source. StarRocks supports viewing databases of an external data source from v2.3 onwards.
 
+> **NOTE**
+>
+> From v4.2 onwards, running SHOW DATABASES on an external catalog requires any privilege on that catalog, such as USAGE. This is the same requirement as [SET CATALOG](../Catalog/SET_CATALOG.md). If you have privileges only on databases or tables in the catalog, the statement returns an Access denied error at execution because you have no privilege on the catalog itself.
+
 ## Syntax
 
 ```SQL
