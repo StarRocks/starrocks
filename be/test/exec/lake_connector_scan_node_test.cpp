@@ -166,27 +166,28 @@ TEST_F(LakeScanNodeTest, test_could_split) {
 
     config::tablet_internal_parallel_max_splitted_scan_bytes = 32;
     config::tablet_internal_parallel_min_splitted_scan_rows = 4;
-    // dop is 1: the only driver gets one tablet big enough to split, so it is split for its io tasks
-    int pipeline_dop = 1;
     auto tablet_metas = std::vector<TabletMetadata*>();
     tablet_metas.emplace_back(_tablet_metadata.get());
     auto scan_ranges = create_scan_ranges_cloud(tablet_metas);
-    ASSIGN_OR_ABORT(auto morsel_queue_factory,
-                    scan_node->convert_scan_range_to_morsel_queue_factory(
-                            scan_ranges, no_scan_ranges_per_driver_seq, scan_node->id(), pipeline_dop, false,
-                            enable_tablet_internal_parallel, tablet_internal_parallel_mode));
-    ASSERT_TRUE(data_source_provider->could_split());
-    ASSERT_TRUE(data_source_provider->could_split_physically());
 
-    // dop is 100
-    pipeline_dop = 100;
+    // dop is 100. Checked first: the provider only updates could_split_physically() when it splits.
+    int pipeline_dop = 100;
     config::tablet_internal_parallel_min_scan_dop = 10;
-    ASSIGN_OR_ABORT(morsel_queue_factory,
+    ASSIGN_OR_ABORT(auto morsel_queue_factory,
                     scan_node->convert_scan_range_to_morsel_queue_factory(
                             scan_ranges, no_scan_ranges_per_driver_seq, scan_node->id(), pipeline_dop, false,
                             enable_tablet_internal_parallel, tablet_internal_parallel_mode));
     ASSERT_FALSE(data_source_provider->could_split());
     ASSERT_FALSE(data_source_provider->could_split_physically());
+
+    // dop is 1: the only driver gets one tablet big enough to split, so it is split for its io tasks
+    pipeline_dop = 1;
+    ASSIGN_OR_ABORT(morsel_queue_factory,
+                    scan_node->convert_scan_range_to_morsel_queue_factory(
+                            scan_ranges, no_scan_ranges_per_driver_seq, scan_node->id(), pipeline_dop, false,
+                            enable_tablet_internal_parallel, tablet_internal_parallel_mode));
+    ASSERT_TRUE(data_source_provider->could_split());
+    ASSERT_TRUE(data_source_provider->could_split_physically());
 
     // dop is 2
     pipeline_dop = 2;
