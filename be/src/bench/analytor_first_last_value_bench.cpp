@@ -38,7 +38,6 @@
 #include <optional>
 #include <string>
 
-#include "util/defer_op.h"
 #include "bench/thrift_bench_util.h"
 #include "column/chunk.h"
 #include "column/nullable_column.h"
@@ -50,6 +49,7 @@
 #include "runtime/runtime_state.h"
 #include "types/logical_type.h"
 #include "util/cpu_info.h"
+#include "util/defer_op.h"
 #include "util/runtime_profile.h"
 
 namespace starrocks {

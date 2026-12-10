@@ -23,7 +23,6 @@
 #include <utility>
 #include <vector>
 
-#include "testutil/assert.h"
 #include "column/chunk.h"
 #include "column/fixed_length_column.h"
 #include "column/nullable_column.h"
@@ -31,6 +30,7 @@
 #include "gen_cpp/PlanNodes_types.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/runtime_state.h"
+#include "testutil/assert.h"
 #include "util/runtime_profile.h"
 
 namespace starrocks {
