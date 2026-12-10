@@ -149,6 +149,8 @@ public:
 
     StatusOr<ChunkIteratorPtr> get_iterator(int64_t rssid, SparseRange<rowid_t> row_id_range) override;
 
+    const OlapReaderStatistics& stats() const override { return _stats; }
+
 private:
     TabletSharedPtr _tablet;
     TabletSchemaCSPtr _tablet_schema;
@@ -182,6 +184,8 @@ public:
     Status init_read_columns(const std::vector<SlotDescriptor*>& slots) override;
 
     StatusOr<ChunkIteratorPtr> get_iterator(int64_t rssid, SparseRange<rowid_t> row_id_range) override;
+
+    const OlapReaderStatistics& stats() const override { return _stats; }
 
 private:
     lake::VersionedTablet _tablet;

@@ -46,6 +46,7 @@
 #include "runtime/runtime_env.h"
 #include "runtime/runtime_state.h"
 #include "storage_primitive/range.h"
+#include "storage_primitive/storage_stats.h"
 
 namespace starrocks::pipeline {
 
@@ -867,12 +868,17 @@ auto NativeLookUpTask::_late_materialize_by_row_locators(RuntimeState* state, co
     // (segment footers, the ordinal index of each fetched column, the data pages), so reading the locators one
     // after another adds those chains up. Read them in parallel and keep their order for the permutation.
     std::vector<std::vector<ChunkPtr>> locator_chunks(row_locators.size());
+    auto* parent = _ctx->parent;
+    if (parent != nullptr) {
+        COUNTER_UPDATE(parent->_row_locator_counter, row_locators.size());
+    }
+    SCOPED_TIMER(parent != nullptr ? parent->_read_row_locators_timer : nullptr);
     if (_row_pos_type == RowPositionDescriptor::Type::LAKE_SCAN && row_locators.size() > 1) {
         RETURN_IF_ERROR(_read_row_locators_in_parallel(state, glm_ctx, slots, row_locators, &locator_chunks));
     } else {
         for (size_t i = 0; i < row_locators.size(); i++) {
-            RETURN_IF_ERROR(_read_row_locator(state, glm_ctx, _tablet_adaptor.get(), &obj_pool, slots,
-                                              row_locators[i], &locator_chunks[i]));
+            RETURN_IF_ERROR(_read_row_locator(state, glm_ctx, _tablet_adaptor.get(), &obj_pool, slots, row_locators[i],
+                                              &locator_chunks[i]));
         }
     }
     for (auto& chunks : locator_chunks) {
@@ -899,8 +905,8 @@ auto NativeLookUpTask::_late_materialize_by_row_locators(RuntimeState* state, co
 
 Status NativeLookUpTask::_read_row_locator(RuntimeState* state, GlobalLateMaterilizationContext* glm_ctx,
                                            LookUpTabletAdaptor* adaptor, ObjectPool* pool,
-                                           const std::vector<SlotDescriptor*>& slots, const RowLocatorTuple& row_locator,
-                                           std::vector<ChunkPtr>* chunks) {
+                                           const std::vector<SlotDescriptor*>& slots,
+                                           const RowLocatorTuple& row_locator, std::vector<ChunkPtr>* chunks) {
     const auto& [tablet_id, rssid, row_id_ranges] = row_locator;
     RETURN_IF_ERROR(adaptor->capture(glm_ctx));
     RETURN_IF_ERROR(adaptor->init(tablet_id));
@@ -908,6 +914,20 @@ Status NativeLookUpTask::_read_row_locator(RuntimeState* state, GlobalLateMateri
     RETURN_IF_ERROR(adaptor->init_access_path(state, pool));
     RETURN_IF_ERROR(adaptor->init_global_dicts(state, pool, slots));
     RETURN_IF_ERROR(adaptor->init_read_columns(slots));
+
+    // The adaptor's stats add up over its reads, so report what this read added.
+    const OlapReaderStatistics& stats = adaptor->stats();
+    const int64_t io_ns = stats.io_ns;
+    const int64_t io_count_remote = stats.io_count_remote;
+    const int64_t bytes_read_remote = stats.compressed_bytes_read_remote;
+    DeferOp report_stats([&]() {
+        if (auto* parent = _ctx->parent; parent != nullptr) {
+            COUNTER_UPDATE(parent->_row_locator_io_timer, stats.io_ns - io_ns);
+            COUNTER_UPDATE(parent->_row_locator_remote_io_counter, stats.io_count_remote - io_count_remote);
+            COUNTER_UPDATE(parent->_row_locator_remote_bytes_counter,
+                           stats.compressed_bytes_read_remote - bytes_read_remote);
+        }
+    });
 
     ASSIGN_OR_RETURN(auto iterator, adaptor->get_iterator(rssid, row_id_ranges));
     do {
