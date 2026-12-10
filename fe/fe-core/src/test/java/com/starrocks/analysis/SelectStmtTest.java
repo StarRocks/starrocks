@@ -586,7 +586,7 @@ public class SelectStmtTest {
                     "  1:Project\n" +
                     "  |  output columns:\n" +
                     "  |  1 <-> [1: c0, VARCHAR, false]\n" +
-                    "  |  4 <-> [3: c2, DECIMAL128(24,2), false] / 1 + [2: c1, DECIMAL128(24,5), false]\n" +
+                    "  |  4 <-> [3: c2, DECIMAL128(24,2), false] / (1 + [2: c1, DECIMAL128(24,5), false])\n" +
                     "  |  cardinality: 1"), plan);
         }
 

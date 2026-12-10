@@ -481,12 +481,11 @@ public class ExecExprExplain implements ExecExprVisitor<String, Void> {
         return left + " " + op.toString() + " " + right;
     }
 
-    // Keeps the grouping of a nested arithmetic operand, e.g. (a + 1) * 2 or a - (b - 1).
+    // Groups a nested binary arithmetic operand, as MySQL does: (a + 1) * 2, (a + b) + c, a - (b - 1).
     private String printArithmeticOperand(ExecArithmetic expr, int index, Void context) {
         ExecExpr operand = expr.getChild(index);
         String sql = operand.accept(this, context);
-        if (operand instanceof ExecArithmetic arithmetic
-                && ArithmeticExpr.operandNeedsParentheses(expr.getOp(), arithmetic.getOp(), index == 1)) {
+        if (operand instanceof ExecArithmetic arithmetic && arithmetic.getOp().isBinary()) {
             return "(" + sql + ")";
         }
         return sql;

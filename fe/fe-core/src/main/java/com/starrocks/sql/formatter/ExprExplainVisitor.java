@@ -228,12 +228,11 @@ public class ExprExplainVisitor implements AstVisitorExtendInterface<String, Voi
         }
     }
 
-    // Keeps the grouping of a nested arithmetic operand, e.g. (a + 1) * 2 or a - (b - 1).
+    // Groups a nested binary arithmetic operand, as MySQL does: (a + 1) * 2, (a + b) + c, a - (b - 1).
     private String printArithmeticOperand(ArithmeticExpr node, int index, Void context) {
         Expr operand = node.getChild(index);
         String sql = operand.accept(this, context);
-        if (operand instanceof ArithmeticExpr arithmetic
-                && ArithmeticExpr.operandNeedsParentheses(node.getOp(), arithmetic.getOp(), index == 1)) {
+        if (operand instanceof ArithmeticExpr arithmetic && arithmetic.getOp().isBinary()) {
             return "(" + sql + ")";
         }
         return sql;

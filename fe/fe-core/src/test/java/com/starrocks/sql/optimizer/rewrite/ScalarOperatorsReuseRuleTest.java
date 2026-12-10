@@ -143,8 +143,8 @@ public class ScalarOperatorsReuseRuleTest extends PlanTestBase {
                 + "z -> abs(x) + abs(x) + abs(y) + abs(y) + z, v3), v3), v3) from tarray";
         String plan = getFragmentPlan(query);
         PlanTestBase.assertContains(plan, "  1:Project\n" +
-                "  |  <slot 7> : array_map(<slot 4> -> array_map(<slot 5> -> array_map(<slot 6> -> <slot 9> + " +
-                "<slot 9> + <slot 10> + <slot 10> + CAST(<slot 6> AS LARGEINT)\n" +
+                "  |  <slot 7> : array_map(<slot 4> -> array_map(<slot 5> -> array_map(<slot 6> -> " +
+                "(((<slot 9> + <slot 9>) + <slot 10>) + <slot 10>) + CAST(<slot 6> AS LARGEINT)\n" +
                 "        lambda common expressions:{<slot 9> <-> abs(<slot 4>)}{<slot 10> <-> abs(<slot 5>)}\n" +
                 "        , 3: v3), 3: v3), 3: v3)");
     }
