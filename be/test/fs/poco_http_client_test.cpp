@@ -27,7 +27,9 @@
 #include <aws/s3/S3Client.h>
 #include <aws/s3/model/DeleteObjectRequest.h>
 #include <aws/s3/model/PutObjectRequest.h>
+#include <fcntl.h>
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <chrono>
@@ -471,6 +473,26 @@ TEST(PocoSessionPoolTest, KeepsALiveIdleSession) {
     auto session = makeHTTPSession(server.uri(), kTimeouts, false);
     EXPECT_TRUE(session->connected());
     EXPECT_FALSE(is_peer_closed_while_idle(*session));
+}
+
+// A pooled socket that cannot even be polled is no use to the next request either: it counts as closed, so checking
+// it out resets the session instead of throwing out of the request.
+TEST(PocoSessionPoolTest, SessionWhoseSocketCannotBePolledCountsAsClosed) {
+    // A connected session with no HTTP exchange, thread or blocking read: the kernel completes the handshake from
+    // the listen backlog, and the check under test only polls the socket.
+    Poco::Net::ServerSocket listener(Poco::Net::SocketAddress("127.0.0.1", 0));
+    Poco::Net::HTTPClientSession session;
+    session.socket().connect(listener.address(), Poco::Timespan(3, 0));
+    ASSERT_TRUE(session.connected());
+
+    // Swap the connection's descriptor for /dev/null, which epoll (Poco's poll() on Linux) refuses, so poll() throws.
+    // The session still owns, and closes when destroyed, a valid descriptor.
+    const int devnull = ::open("/dev/null", O_RDONLY);
+    ASSERT_GE(devnull, 0);
+    ASSERT_GE(::dup2(devnull, session.socket().impl()->sockfd()), 0);
+    ::close(devnull);
+
+    EXPECT_TRUE(is_peer_closed_while_idle(session));
 }
 
 } // namespace starrocks::poco
