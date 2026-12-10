@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "base/string/slice.h"
+#include "base/string/string_searcher.h"
 
 namespace starrocks {
 
@@ -43,7 +44,9 @@ public:
 
 private:
     std::vector<std::string> _keywords;
-    std::vector<std::vector<size_t>> _next;
+    // One SSE substring searcher per keyword, built once per pattern: dictionary terms can be long (a whole value on
+    // an untokenized index), and a byte-by-byte search costs as much as reading them. Each points into its keyword.
+    std::vector<StringSearcher> _searchers;
     bool _starts_with_wildcard = false;
     bool _ends_with_wildcard = false;
 };

@@ -44,47 +44,40 @@ BuiltinGinWildcardPattern::BuiltinGinWildcardPattern(const Slice& pattern) {
         _keywords.emplace_back(pattern.data + left, right - left);
         left = right;
     }
-    _next.reserve(_keywords.size());
+    _searchers.reserve(_keywords.size());
     for (const auto& keyword : _keywords) {
-        _next.emplace_back(Slice(keyword).build_next());
+        _searchers.emplace_back(keyword.data(), keyword.size());
     }
 }
 
 bool BuiltinGinWildcardPattern::matches(const Slice& term) const {
-    if (_keywords.empty()) {
-        return true;
-    }
-
     // Find each keyword in order, checking the start/end anchors.
-    int64_t last_pos = 0;
+    const char* pos = term.data;
+    const char* const end = term.data + term.size;
     for (size_t i = 0; i < _keywords.size(); ++i) {
-        Slice keyword(_keywords[i]);
+        const Slice keyword(_keywords[i]);
 
         if (i == _keywords.size() - 1 && !_ends_with_wildcard) {
             // The last keyword must align to the end. Use the last possible position instead of the first
             // occurrence to avoid rejecting cases like "a%c" on "acc".
-            if (!term.ends_with(keyword)) {
+            return term.ends_with(keyword) && end - keyword.size >= pos;
+        }
+        if (i == 0 && !_starts_with_wildcard) {
+            // The first keyword must be at the start when the pattern does not start with '%'.
+            if (!term.starts_with(keyword)) {
                 return false;
             }
-            auto required_pos = static_cast<int64_t>(term.get_size() - keyword.get_size());
-            if (required_pos < last_pos) {
-                return false;
-            }
-            last_pos = required_pos + keyword.get_size();
+            pos += keyword.size;
             continue;
         }
 
-        last_pos = term.find(keyword, _next[i], last_pos);
-        if (last_pos == -1) {
+        // StringSearcher compares bytes as uint8_t (UTF-8 bytes >= 0x80 included)
+        const auto* haystack_end = reinterpret_cast<const uint8_t*>(end);
+        const auto* found = _searchers[i].search(reinterpret_cast<const uint8_t*>(pos), haystack_end);
+        if (found == haystack_end) {
             return false;
         }
-
-        // The first keyword must be at the start when the pattern does not start with '%'.
-        if (i == 0 && !_starts_with_wildcard && last_pos != 0) {
-            return false;
-        }
-
-        last_pos += keyword.get_size();
+        pos = reinterpret_cast<const char*>(found) + keyword.size;
     }
     return true;
 }
