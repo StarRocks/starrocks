@@ -23,6 +23,7 @@
 #include <memory>
 #include <vector>
 
+#include "base/string/string_searcher.h"
 #include "column/chunk_factory.h"
 #include "common/runtime_profile.h"
 #include "exprs/function_context.h"
@@ -197,7 +198,7 @@ Status BuiltinInvertedIndexIterator::_wildcard_query(const Slice* search_query, 
     roaring::Roaring filtered_key_words;
     filtered_key_words.addRange(0, _bitmap_itr->num_dictionaries());
 
-    std::vector<std::pair<Slice, std::vector<size_t>>> keywords;
+    std::vector<Slice> keywords;
 
     _stats->gin_dict_count = _bitmap_itr->num_dictionaries();
     _stats->gin_ngram_dict_count = _bitmap_itr->ngram_bitmap_nums();
@@ -223,7 +224,7 @@ Status BuiltinInvertedIndexIterator::_wildcard_query(const Slice* search_query, 
 
             auto sub_query = left != -1 ? Slice(search_query->data + right, left - right)
                                         : Slice(search_query->data + right, search_query->get_size() - right);
-            keywords.emplace_back(sub_query, sub_query.build_next());
+            keywords.emplace_back(sub_query);
 
             if (_bitmap_itr->ngram_bitmap_nums() == 0) {
                 continue;
@@ -262,42 +263,43 @@ Status BuiltinInvertedIndexIterator::_wildcard_query(const Slice* search_query, 
         bool pattern_starts_with_wildcard = (*search_query)[0] == '%';
         bool pattern_ends_with_wildcard = (*search_query)[search_query->get_size() - 1] == '%';
 
-        auto predicate = [&keywords, pattern_starts_with_wildcard,
-                          pattern_ends_with_wildcard](const Slice* dict) -> bool {
-            if (keywords.empty()) {
-                return true;
-            }
+        // One SSE substring searcher per keyword, built once per query: the dictionary entries can be long, and a
+        // byte-by-byte search costs as much as reading them.
+        std::vector<StringSearcher> searchers;
+        searchers.reserve(keywords.size());
+        for (const auto& keyword : keywords) {
+            searchers.emplace_back(keyword.data, keyword.size);
+        }
 
+        auto predicate = [&keywords, &searchers, pattern_starts_with_wildcard,
+                          pattern_ends_with_wildcard](const Slice* dict) -> bool {
             // Find each keyword in order, checking start/end constraints
-            int64_t last_pos = 0;
+            const char* pos = dict->data;
+            const char* const end = dict->data + dict->size;
             for (size_t i = 0; i < keywords.size(); ++i) {
-                const auto& [keyword, next_array] = keywords[i];
+                const Slice& keyword = keywords[i];
 
                 if (i == keywords.size() - 1 && !pattern_ends_with_wildcard) {
                     // The last keyword must align to the end. Use the last possible position instead of
                     // the first occurrence to avoid rejecting cases like "a%c" on "acc".
-                    if (!dict->ends_with(keyword)) {
+                    return dict->ends_with(keyword) && end - keyword.size >= pos;
+                }
+                if (i == 0 && !pattern_starts_with_wildcard) {
+                    // First keyword must be at start if pattern doesn't start with '%'
+                    if (!dict->starts_with(keyword)) {
                         return false;
                     }
-                    int64_t required_pos = dict->get_size() - keyword.get_size();
-                    if (required_pos < last_pos) {
-                        return false;
-                    }
-                    last_pos = required_pos + keyword.get_size();
+                    pos += keyword.size;
                     continue;
                 }
 
-                last_pos = dict->find(keyword, next_array, last_pos);
-                if (last_pos == -1) {
+                // StringSearcher compares bytes as uint8_t (UTF-8 bytes >= 0x80 included)
+                const auto* haystack_end = reinterpret_cast<const uint8_t*>(end);
+                const auto* found = searchers[i].search(reinterpret_cast<const uint8_t*>(pos), haystack_end);
+                if (found == haystack_end) {
                     return false;
                 }
-
-                // First keyword must be at start if pattern doesn't start with '%'
-                if (i == 0 && !pattern_starts_with_wildcard && last_pos != 0) {
-                    return false;
-                }
-
-                last_pos += keyword.get_size();
+                pos = reinterpret_cast<const char*>(found) + keyword.size;
             }
             return true;
         };
