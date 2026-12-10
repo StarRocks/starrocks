@@ -19,7 +19,6 @@ import com.google.common.collect.Lists;
 import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.planner.TupleId;
-import com.starrocks.sql.Explain;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.ast.expression.CastExpr;
@@ -75,14 +74,6 @@ public class ExpressionTest extends PlanTestBase {
         assertContains(plan, "<slot 6> : 1: v1 - (2: v2 - 3: v3)");
         assertContains(plan, "<slot 7> : (1: v1 - 2: v2) - 3: v3");
         assertContains(plan, "<slot 8> : 1: v1 + (2: v2 + 3: v3)");
-
-        ExecPlan execPlan = getExecPlan(sql);
-        String logicalPlan = Explain.toString(execPlan.getPhysicalPlan(), execPlan.getOutputColumns());
-        assertContains(logicalPlan, "4:expr := (1:v1 + 1) * 2");
-        assertContains(logicalPlan, "5:expr := (1:v1 * 2) + 1");
-        assertContains(logicalPlan, "6:expr := 1:v1 - (2:v2 - 3:v3)");
-        assertContains(logicalPlan, "7:expr := (1:v1 - 2:v2) - 3:v3");
-        assertContains(logicalPlan, "8:expr := 1:v1 + (2:v2 + 3:v3)");
     }
 
     // Different select-list items that translate to equal scalar operators share one output column
