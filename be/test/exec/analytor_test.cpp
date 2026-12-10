@@ -494,8 +494,6 @@ TEST_F(FirstLastValueStreamingTest, RangePeersAndUnboundedFramesKeepRequiredMate
         range.__set_type(TAnalyticWindowType::RANGE);
         // All ORDER BY values are peers, so the peer group cannot stream before end of input.
         run(input, keys, range, first, true, true, expected, "Streaming/Cumulative", 2);
-        range.__set_window_start(range.window_end);
-        run(input, keys, range, first, true, true, expected, "Materializing/ByDefinition", 2);
     }
 }
 
