@@ -609,12 +609,7 @@ struct ZoneMapUselessChecker {
         if (expr_pred->is_match_expr()) {
             return true;
         }
-        if (expr_pred->is_monotonic()) {
-            return false;
-        }
-        std::vector<const ColumnExprPredicate*> rewritten;
-        ObjectPool scratch;
-        return expr_pred->try_to_rewrite_for_zone_map_filter(&scratch, &rewritten).ok() && rewritten.empty();
+        return !expr_pred->is_monotonic() && !expr_pred->has_zone_map_rewrite();
     }
     bool operator()(const PredicateAndNode& node) const {
         return std::all_of(node.children().begin(), node.children().end(),

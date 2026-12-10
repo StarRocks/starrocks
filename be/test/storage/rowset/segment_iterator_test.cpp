@@ -1612,15 +1612,20 @@ public:
     }
 
 protected:
-    // `c<cid> = value` as an expression predicate. Not monotonic, it has no rewrite for zone maps.
+    // `c<cid> = value` as an expression predicate. With monotonic operands it has a zone map rewrite (`>=` and `<=`)
+    // even if the `=` itself is not monotonic.
     const ColumnPredicate* int_eq_expr(ColumnId cid, int32_t value, bool monotonic) {
+        return int_eq_expr(cid, value, monotonic, monotonic);
+    }
+    const ColumnPredicate* int_eq_expr(ColumnId cid, int32_t value, bool monotonic, bool operands_monotonic) {
         TExpr t_expr;
         t_expr.nodes.emplace_back(ExprsTestHelper::create_binary_pred_node(TPrimitiveType::INT, TExprOpcode::EQ));
         t_expr.nodes.emplace_back(ExprsTestHelper::create_slot_expr_node_t<TYPE_INT>(0, _slots[cid]->id(), false));
         t_expr.nodes.emplace_back(ExprsTestHelper::create_literal<TYPE_INT, int32_t>(value, false));
         for (auto& node : t_expr.nodes) {
-            node.__set_is_monotonic(monotonic);
+            node.__set_is_monotonic(operands_monotonic);
         }
+        t_expr.nodes[0].__set_is_monotonic(monotonic);
         return make_expr_pred(t_expr, TYPE_INT, cid);
     }
 
@@ -1699,15 +1704,23 @@ TEST_F(ZoneMapTreeTest, AndDropsLeavesNoZoneMapCanFilter) {
     EXPECT_EQ(1, zm_tree.size());
 }
 
-// A monotonic expression is kept (rewritten into `>=` and `<=`): a zone map can drop pages for it.
+// A monotonic expression, or a non-monotonic `=` with monotonic operands, is kept (rewritten into `>=` and `<=`): a zone
+// map can drop pages for it.
 TEST_F(ZoneMapTreeTest, KeepsExpressionsAZoneMapCanFilter) {
-    PredicateAndNode root;
-    root.add_child(PredicateColumnNode{int_eq_expr(1, 5, /*monotonic=*/true)});
-    auto tree = PredicateTree::create(std::move(root));
+    for (bool monotonic : {true, false}) {
+        const auto* eq =
+                down_cast<const ColumnExprPredicate*>(int_eq_expr(1, 5, monotonic, /*operands_monotonic=*/true));
+        EXPECT_TRUE(eq->has_zone_map_rewrite());
+        PredicateAndNode root;
+        root.add_child(PredicateColumnNode{eq});
+        auto tree = PredicateTree::create(std::move(root));
 
-    auto zm_tree = zone_map_tree(tree);
-    EXPECT_EQ((std::unordered_set<ColumnId>{1}), zm_tree.column_ids());
-    EXPECT_EQ(2, zm_tree.size());
+        auto zm_tree = zone_map_tree(tree);
+        EXPECT_EQ((std::unordered_set<ColumnId>{1}), zm_tree.column_ids());
+        EXPECT_EQ(2, zm_tree.size());
+    }
+    EXPECT_FALSE(down_cast<const ColumnExprPredicate*>(int_eq_expr(1, 5, /*monotonic=*/false))->has_zone_map_rewrite());
+    EXPECT_FALSE(down_cast<const ColumnExprPredicate*>(match_expr(true))->has_zone_map_rewrite());
 }
 
 // An OR holding a MATCH keeps every page, so it is dropped whole. Dropping only the MATCH would leave `c1 = 5`, which
