@@ -47,7 +47,13 @@ import java.util.function.Predicate;
  * partition it falls in. With a known column statistic (Iceberg column statistics on) the range is not applied: its
  * min/max still narrows the rows inside the kept partitions.
  */
-public class IcebergAppliedConjunctResolver implements AppliedConjunctResolver {
+public final class IcebergAppliedConjunctResolver implements AppliedConjunctResolver {
+    // stateless: one instance serves every scan
+    public static final IcebergAppliedConjunctResolver INSTANCE = new IcebergAppliedConjunctResolver();
+
+    private IcebergAppliedConjunctResolver() {
+    }
+
     @Override
     public Predicate<ScalarOperator> resolve(LogicalScanOperator scan, Statistics scanStatistics,
                                              SessionVariable sessionVariable) {

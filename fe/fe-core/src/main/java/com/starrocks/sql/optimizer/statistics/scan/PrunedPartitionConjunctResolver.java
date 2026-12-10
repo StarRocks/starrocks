@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package com.starrocks.connector.hive;
+package com.starrocks.sql.optimizer.statistics.scan;
 
 import com.starrocks.common.AnalysisException;
 import com.starrocks.qe.SessionVariable;
@@ -20,17 +20,21 @@ import com.starrocks.sql.optimizer.operator.ScanOperatorPredicates;
 import com.starrocks.sql.optimizer.operator.logical.LogicalScanOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.Statistics;
-import com.starrocks.sql.optimizer.statistics.scan.AppliedConjunctResolver;
 
 import java.util.List;
 import java.util.function.Predicate;
 
 /**
- * Hive / Hudi metadata statistics count the rows of the selected partitions (the statistics calculator passes their
- * keys once the scan is partition-pruned), so a partition conjunct the pruner evaluated is already in the row count.
- * Conjuncts the pruner could not evaluate (noEvalPartitionConjuncts) are not.
+ * The generic rule for metadata statistics that count the rows of the partitions the scan keeps (the statistics
+ * calculator passes their keys once the scan is partition-pruned): a partition conjunct the pruner evaluated is already
+ * in the row count. Conjuncts the pruner could not evaluate (noEvalPartitionConjuncts) are not. Hive and Hudi use it.
  */
-public class HmsAppliedConjunctResolver implements AppliedConjunctResolver {
+public final class PrunedPartitionConjunctResolver implements AppliedConjunctResolver {
+    public static final PrunedPartitionConjunctResolver INSTANCE = new PrunedPartitionConjunctResolver();
+
+    private PrunedPartitionConjunctResolver() {
+    }
+
     @Override
     public Predicate<ScalarOperator> resolve(LogicalScanOperator scan, Statistics scanStatistics,
                                              SessionVariable sessionVariable) {

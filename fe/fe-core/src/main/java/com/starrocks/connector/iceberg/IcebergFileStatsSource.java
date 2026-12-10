@@ -344,12 +344,10 @@ final class IcebergFileStatsSource {
                     return field != null && rangePartitioned.contains(field.fieldId());
                 })
                 .collect(Collectors.toList());
-        Function<Boolean, Function<ScanStatsDeadline, Statistics>> collector = interpolate -> deadline ->
+        return new ScanStatsPlan(cacheKey, work, appliedConjuncts, interpolable, (deadline, interpolate) ->
                 collect(request, table, dataManifests, deleteManifests, partitionFilter, appliedConjuncts,
                         readsStorage ? ManifestEntries.orRead(cachedEntries, nativeTable, collectedFieldIds, deadline)
-                                : cachedEntries, provider, collectedFieldIds, unknownFieldIds, interpolate, deadline);
-        return new ScanStatsPlan(cacheKey, work, appliedConjuncts, interpolable, collector.apply(true),
-                collector.apply(false));
+                                : cachedEntries, provider, collectedFieldIds, unknownFieldIds, interpolate, deadline));
     }
 
     // The column of an applied conjunct (a comparison of a column with constants), or null.
