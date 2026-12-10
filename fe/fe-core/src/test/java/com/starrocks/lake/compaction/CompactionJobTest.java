@@ -20,13 +20,16 @@ import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Table;
 import com.starrocks.proto.CompactStat;
 import com.starrocks.warehouse.cngroup.ComputeResource;
+import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 
@@ -209,6 +212,44 @@ public class CompactionJobTest {
         CompactionJob job = new CompactionJob(db, table, partition, 1L, true, null, "wh", null);
         job.setJobType(CompactionJob.JobType.PUBLISH_ONLY);
         Assertions.assertEquals(CompactionJob.JobType.PUBLISH_ONLY, job.getJobType());
+    }
+
+    @Test
+    public void testHasCollectedResults() {
+        Database db = new Database();
+        Table table = new Table(Table.TableType.CLOUD_NATIVE);
+        PhysicalPartition partition = new PhysicalPartition(0, 1, new MaterializedIndex());
+        CompactionJob job = new CompactionJob(db, table, partition, 10010, true, null, "", null);
+        job.setJobType(CompactionJob.JobType.PUBLISH_ONLY);
+
+        // Node 100 has not answered, node 101 merged no result, node 102 merged two results of a tablet.
+        Map<Long, List<CompactStat>> statsByNode = new HashMap<>();
+        statsByNode.put(100L, null);
+        CompactStat noCount = new CompactStat();
+        CompactStat zeroCount = new CompactStat();
+        zeroCount.subTaskCount = 0;
+        statsByNode.put(101L, List.of(noCount, zeroCount));
+        CompactStat merged = new CompactStat();
+        merged.subTaskCount = 2;
+        statsByNode.put(102L, List.of(merged));
+        new MockUp<CompactionTask>() {
+            @Mock
+            public List<CompactStat> getCompactStats(Invocation invocation) {
+                CompactionTask task = invocation.getInvokedInstance();
+                return statsByNode.get(task.getNodeId());
+            }
+        };
+
+        List<CompactionTask> tasks = new ArrayList<>();
+        tasks.add(new CompactionTask(100));
+        tasks.add(new CompactionTask(101));
+        job.setTasks(tasks);
+        Assertions.assertFalse(job.hasCollectedResults());
+
+        tasks = new ArrayList<>(tasks);
+        tasks.add(new CompactionTask(102));
+        job.setTasks(tasks);
+        Assertions.assertTrue(job.hasCollectedResults());
     }
 
     @Test
