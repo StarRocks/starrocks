@@ -3328,20 +3328,29 @@ out.append("${{dictMgr.NO_DICT_STRING_COLUMNS.contains(cid)}}")
                 return ""
             time.sleep(1)
 
-    def wait_submit_task_ready(self, task_name):
+    def wait_submit_task_ready(self, task_name, timeout=300):
         """
-        wait submit task ready
+        wait until the run of a submitted task reaches a finish state
+
+        information_schema.task_runs can briefly return no row for a run that exists: the FE collects
+        pending, running and history runs one after another without a lock, and the scheduler moves a
+        run from pending to running (and the executor from running to history) as two separate steps.
+        A query that lands between them sees none of the three, so an empty result means "look again",
+        not "finished".
         """
-        status = ""
-        while True:
-            sql = "select STATE from information_schema.task_runs where TASK_NAME = '%s'" % task_name
+        sql = "select STATE from information_schema.task_runs where TASK_NAME = '%s'" % task_name
+        deadline = time.monotonic() + timeout
+        state = None
+        while time.monotonic() < deadline:
             res = self.execute_sql(sql, True)
             if not res["status"]:
-                tools.assert_true(False, "acquire task state error")
-            state = res["result"][0][0]
-            if state != "RUNNING" and state != "PENDING" and state != "SUBMITTED":
-                return ""
+                tools.assert_true(False, "acquire task state error: %s" % res["msg"])
+            if len(res["result"]) > 0:
+                state = res["result"][0][0]
+                if state not in ("RUNNING", "PENDING", "SUBMITTED"):
+                    return ""
             time.sleep(1)
+        tools.assert_true(False, "task %s not finished in %ss, last state: %s" % (task_name, timeout, state))
 
     def wait_until_has_queries(self, timeout_sec=60):
         """
