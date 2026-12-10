@@ -41,6 +41,7 @@
 
 #include "base/compression/compression_utils.h"
 #include "base/simd/simd.h"
+#include "base/testutil/sync_point.h"
 #include "base/uid_util.h"
 #include "base/utility/defer_op.h"
 #include "column/binary_column.h"
@@ -60,6 +61,7 @@
 #include "compute_env/load/stream_load_metrics.h"
 #include "compute_env/load_path/load_path_state_helper.h"
 #include "compute_env/query/query_runtime_state.h"
+#include "data_sink/tablet/leader_rpc_retry.h"
 #include "data_sink/tablet/range_tablet_sink_sender.h"
 #include "data_sink/tablet/tablet_sink_colocate_sender.h"
 #include "exprs/expr.h"
@@ -92,6 +94,14 @@ OlapTableSink::OlapTableSink(ObjectPool* pool, const std::vector<TExpr>& texprs,
         : _pool(pool), _rpc_http_min_size(state->get_rpc_http_min_size()) {
     if (!texprs.empty()) {
         *status = ExprFactory::create_expr_trees(_pool, texprs, &_output_expr_ctxs, state);
+    }
+}
+
+OlapTableSink::~OlapTableSink() {
+    // A partition request still running writes this sink's members: wait for it before they go away. The fragment
+    // destroys its sinks before its RuntimeState, which the request reads.
+    if (_automatic_partition_token != nullptr) {
+        _automatic_partition_token->shutdown();
     }
 }
 
@@ -177,10 +187,11 @@ Status OlapTableSink::init(const TDataSink& t_sink, RuntimeState* state) {
         _ignore_out_of_partition = table_sink.ignore_out_of_partition;
     }
     _enable_automatic_partition = _vectorized_partition->enable_automatic_partition();
-    if (_enable_automatic_partition) {
+    if (_enable_automatic_partition || _automatic_bucket_size > 0) {
         auto* query_execution_services = state->query_execution_services();
+        // Serial: a partition creation and an immutable update both change the routing, so they never run at once.
         _automatic_partition_token = query_execution_services->execution->automatic_partition_pool->new_token(
-                ThreadPool::ExecutionMode::CONCURRENT);
+                ThreadPool::ExecutionMode::SERIAL);
     }
     // init _colocate_mv_index: Only use colocate mv when both FE/BE's config are set true.
     if (table_sink.__isset.enable_colocate_mv_index) {
@@ -567,8 +578,38 @@ bool OlapTableSink::is_full() {
     if (!_is_initialized) {
         return false;
     }
-    return _is_automatic_partition_running.load(std::memory_order_acquire) || _tablet_sink_sender->is_full();
+    return _is_partition_request_running() || _tablet_sink_sender->is_full();
 }
+
+namespace {
+// Calls the leader FE with half the query timeout as its budget. With retry, calls it again while it answers
+// LEADER_TRANSFERRED or SERVICE_UNAVAILABLE, and a retry goes to the leader address known at that time. Without, it
+// calls once, as a pipeline thread must: the retries would wait on it.
+template <typename Result, typename Invoke>
+Status call_leader(RuntimeState* state, const PUniqueId& load_id, int64_t txn_id, const char* rpc_name,
+                   const Invoke& invoke, Result* result, bool retry = true) {
+    int64_t budget_ms = static_cast<int64_t>(state->query_options().query_timeout) * 1000 / 2;
+    int attempt = 0;
+    auto call = [&](const TNetworkAddress& addr, int timeout_ms, Result* res) {
+        if (++attempt > 1) {
+            VLOG(2) << "load_id=" << print_id(load_id) << ", txn_id: " << std::to_string(txn_id) << " " << rpc_name
+                    << " rpc retry " << attempt << " to " << addr.hostname << ":" << addr.port;
+        }
+        Status st = ThriftRpcHelper::rpc<FrontendServiceClient>(
+                addr.hostname, addr.port, [&](FrontendServiceConnection& client) { invoke(client, res); }, timeout_ms);
+#ifdef BE_TEST
+        std::pair<Status*, Result*> answer{&st, res};
+        TEST_SYNC_POINT_CALLBACK("OlapTableSink::call_leader:attempt", &answer);
+#endif
+        return st;
+    };
+    if (!retry) {
+        return call(get_master_address(), static_cast<int>(std::min<int64_t>(budget_ms, INT32_MAX)), result);
+    }
+    return call_leader_within_budget<Result>([] { return get_master_address(); }, call, budget_ms, result, {},
+                                             [state] { return state->is_cancelled(); });
+}
+} // namespace
 
 Status OlapTableSink::_automatic_create_partition() {
     TCreatePartitionRequest request;
@@ -583,23 +624,12 @@ Status OlapTableSink::_automatic_create_partition() {
 
     LOG(INFO) << "load_id=" << print_id(_load_id) << ", txn_id: " << std::to_string(_txn_id)
               << " automatic partition rpc begin request " << request;
-    TNetworkAddress master_addr = get_master_address();
-    auto timeout_ms = _runtime_state->query_options().query_timeout * 1000 / 2;
-    int retry_times = 0;
-    int64_t start_ts = butil::gettimeofday_s();
-
-    do {
-        if (retry_times++ > 1) {
-            SleepFor(MonoDelta::FromMilliseconds(std::min(5000, timeout_ms)));
-            VLOG(2) << "load_id=" << print_id(_load_id) << ", txn_id: " << std::to_string(_txn_id)
-                    << " automatic partition rpc retry " << retry_times;
-        }
-        RETURN_IF_ERROR(ThriftRpcHelper::rpc<FrontendServiceClient>(
-                master_addr.hostname, master_addr.port,
-                [&request, &result](FrontendServiceConnection& client) { client->createPartition(result, request); },
-                timeout_ms));
-    } while (result.status.status_code == TStatusCode::SERVICE_UNAVAILABLE &&
-             butil::gettimeofday_s() - start_ts < timeout_ms / 1000);
+    RETURN_IF_ERROR(call_leader(
+            _runtime_state, _load_id, _txn_id, "automatic partition",
+            [&request](FrontendServiceConnection& client, TCreatePartitionResult* res) {
+                client->createPartition(*res, request);
+            },
+            &result));
 
     LOG(INFO) << "load_id=" << print_id(_load_id) << ", txn_id: " << std::to_string(_txn_id)
               << " automatic partition rpc end response " << result;
@@ -620,26 +650,86 @@ Status OlapTableSink::_automatic_create_partition() {
     return Status(result.status);
 }
 
-Status OlapTableSink::_update_immutable_partition(const std::set<int64_t>& partition_ids) {
-    std::set<int64_t> partition_ids_to_be_updated;
-    for (auto partition_id : partition_ids) {
-        if (!_immutable_partition_ids.contains(partition_id)) {
-            _immutable_partition_ids.insert(partition_id);
-            partition_ids_to_be_updated.insert(partition_id);
+// Runs a request to the leader FE on the automatic partition token, so that no pipeline thread waits while it
+// retries the FE. *running stays true until the request is done, and *status then holds its outcome. Returns the
+// token's refusal, if any, and leaves *running false and *status OK then.
+template <typename Request>
+Status OlapTableSink::_submit_partition_request(std::atomic<bool>* running, Status* status, Request request) {
+    MemTracker* mem_tracker = _runtime_state->instance_mem_tracker();
+    // The outcome if no other is published.
+    *status = Status::InternalError("partition request did not finish");
+    running->store(true, std::memory_order_release);
+    // Unless the token takes the request, both are reset on the way out.
+    CancelableDefer reset_unless_queued([running, status] {
+        *status = Status::OK();
+        running->store(false, std::memory_order_release);
+    });
+    Status st;
+    try {
+        st = _automatic_partition_token->submit_func([running, status, mem_tracker, request = std::move(request)] {
+            // Charged to the load, as on the pipeline thread: FE's answer, and the partitions and channels it adds.
+            SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(mem_tracker);
+            // Cleared on the way out, also if building the failure throws; *status then keeps the outcome set above.
+            DeferOp clear_running([running] { running->store(false, std::memory_order_release); });
+            TRY_CATCH_ALL(*status, request());
+        });
+    } catch (const std::exception& e) {
+        // The token did not take the request. The exception must not escape the pipeline poller, which resends the
+        // last chunk and has no exception handler.
+        st = Status::InternalError(fmt::format("Failed to submit the partition request: {}", e.what()));
+    }
+    if (st.ok()) {
+        reset_unless_queued.cancel();
+    }
+    return st;
+}
+
+// The physical partitions writers reported full since the last call, without those taken before, and the ones an
+// update the pool had no room for left. Writers report a partition once one of its tablets outgrows the automatic
+// bucket size.
+std::set<int64_t> OlapTableSink::_take_new_immutable_partition_ids() {
+    std::set<int64_t> reported_partition_ids;
+    std::set<int64_t> partition_ids = std::move(_immutable_partition_ids_to_update);
+    _immutable_partition_ids_to_update.clear();
+    if (_tablet_sink_sender->get_immutable_partition_ids(&reported_partition_ids)) {
+        for (int64_t partition_id : reported_partition_ids) {
+            if (_immutable_partition_ids.insert(partition_id).second) {
+                partition_ids.insert(partition_id);
+            }
         }
     }
+    return partition_ids;
+}
 
-    if (partition_ids_to_be_updated.empty()) {
-        return Status::OK();
+// Asks the leader FE, on the automatic partition token, to mark the partitions writers reported full immutable and
+// to give the rows to come new ones; is_full() holds input until the update is done. Returns whether the token took
+// it. When the pool has no room, the partitions wait for the next fresh send and the chunk goes to the partitions
+// known so far.
+StatusOr<bool> OlapTableSink::_start_immutable_partition_update(std::set<int64_t> partition_ids) {
+    Status st = _submit_partition_request(
+            &_is_immutable_partition_update_running, &_immutable_partition_update_status, [this, partition_ids] {
+                Status st = _update_immutable_partition(partition_ids, true);
+                LOG_IF(WARNING, !st.ok()) << "Failed to update immutable partition, err=" << st;
+                return st;
+            });
+    if (st.is_service_unavailable()) {
+        LOG(WARNING) << "load_id=" << print_id(_load_id) << ", txn_id: " << _txn_id
+                     << " immutable partition update deferred to the next send: " << st;
+        _immutable_partition_ids_to_update = std::move(partition_ids);
+        return false;
     }
+    RETURN_IF_ERROR(st);
+    return true;
+}
 
+Status OlapTableSink::_update_immutable_partition(const std::set<int64_t>& partition_ids, bool retry) {
     TImmutablePartitionRequest request;
     TImmutablePartitionResult result;
     request.__set_txn_id(_txn_id);
     request.__set_db_id(_vectorized_partition->db_id());
     request.__set_table_id(_vectorized_partition->table_id());
     request.__isset.partition_ids = true;
-    for (auto partition_id : partition_ids_to_be_updated) {
+    for (auto partition_id : partition_ids) {
         request.partition_ids.push_back(partition_id);
     }
     auto backend_id = get_backend_id();
@@ -650,14 +740,17 @@ Status OlapTableSink::_update_immutable_partition(const std::set<int64_t>& parti
     RETURN_IF_ERROR(_vectorized_partition->remove_partitions(request.partition_ids));
 
     LOG(INFO) << "immutable partition rpc begin request " << request;
-    TNetworkAddress master_addr = get_master_address();
-    auto timeout_ms = _runtime_state->query_options().query_timeout * 1000 / 2;
-    RETURN_IF_ERROR(ThriftRpcHelper::rpc<FrontendServiceClient>(
-            master_addr.hostname, master_addr.port,
-            [&request, &result](FrontendServiceConnection& client) {
-                client->updateImmutablePartition(result, request);
+    Status rpc_status = call_leader(
+            _runtime_state, _load_id, _txn_id, "immutable partition",
+            [&request](FrontendServiceConnection& client, TImmutablePartitionResult* res) {
+                client->updateImmutablePartition(*res, request);
             },
-            timeout_ms));
+            &result, retry);
+#ifdef BE_TEST
+    std::pair<Status*, TImmutablePartitionResult*> answer{&rpc_status, &result};
+    TEST_SYNC_POINT_CALLBACK("OlapTableSink::_update_immutable_partition:answer", &answer);
+#endif
+    RETURN_IF_ERROR(rpc_status);
     LOG(INFO) << "immutable partition rpc end response " << result;
     if (result.status.status_code == TStatusCode::OK) {
         // add new created partitions
@@ -823,10 +916,19 @@ Status OlapTableSink::_send_chunk(RuntimeState* state, Chunk* chunk, bool nonblo
             uint32_t num_rows_after_validate = SIMD::count_nonzero(_validate_selection);
             std::vector<int> invalid_row_indexs;
 
-            // automatic bucket
-            std::set<int64_t> immutable_partition_ids;
-            if (_tablet_sink_sender->get_immutable_partition_ids(&immutable_partition_ids)) {
-                RETURN_IF_ERROR(_update_immutable_partition(immutable_partition_ids));
+            // Automatic bucket: writers report partitions full in their responses, and FE gives the rows to come new
+            // ones. A fresh send asks FE for the partitions reported since the last one before it routes its chunk.
+            // A blocking send waits for the answer. A nonblocking send asks on the automatic partition token and
+            // returns EAgain, as it does for a partition the table lacks: the resend then routes the chunk on the
+            // partitions FE gave. A sink of a double write waits as a blocking send does, but calls FE once, as a
+            // pipeline thread must.
+            std::set<int64_t> full_partition_ids;
+            if (_automatic_bucket_size > 0 && !resend) {
+                full_partition_ids = _take_new_immutable_partition_ids();
+                if ((!nonblocking || _update_immutable_partitions_inline) && !full_partition_ids.empty()) {
+                    RETURN_IF_ERROR(_update_immutable_partition(full_partition_ids, !nonblocking));
+                    full_partition_ids.clear();
+                }
             }
 
             // _enable_automatic_partition is true means destination table using automatic partition
@@ -840,22 +942,21 @@ Status OlapTableSink::_send_chunk(RuntimeState* state, Chunk* chunk, bool nonblo
                                                                     &_partition_not_exist_row_values));
 
                 if (_partition_not_exist_row_values.size() > 0 && !_partition_not_exist_row_values[0].empty()) {
-                    _is_automatic_partition_running.store(true, std::memory_order_release);
-                    RETURN_IF_ERROR(_automatic_partition_token->submit_func([this] {
-                        this->_automatic_partition_status = this->_automatic_create_partition();
-                        if (!this->_automatic_partition_status.ok()) {
-                            LOG(WARNING) << "Failed to automatic create partition, err="
-                                         << this->_automatic_partition_status;
-                        }
-                        _is_automatic_partition_running.store(false, std::memory_order_release);
-                    }));
+                    RETURN_IF_ERROR(_submit_partition_request(
+                            &_is_automatic_partition_running, &_automatic_partition_status, [this] {
+                                Status st = _automatic_create_partition();
+                                LOG_IF(WARNING, !st.ok()) << "Failed to automatic create partition, err=" << st;
+                                return st;
+                            }));
 
                     if (nonblocking) {
                         _has_automatic_partition = true;
-                        return Status::EAgain("");
                     } else {
-                        // A shutdown that dropped the task leaves _automatic_partition_status untouched.
-                        RETURN_IF_ERROR(_automatic_partition_token->wait());
+                        // The wait reports a request the pool dropped when it shut down. That request never ran,
+                        // so the flag it left set must not hold up the close.
+                        Status waited = _automatic_partition_token->wait();
+                        _is_automatic_partition_running.store(false, std::memory_order_release);
+                        RETURN_IF_ERROR(waited);
                         RETURN_IF_ERROR(this->_automatic_partition_status);
                         // after the partition is created, go through the data again
                         RETURN_IF_ERROR(_vectorized_partition->find_tablets(chunk, &_partitions, &_record_hashes,
@@ -865,10 +966,30 @@ Status OlapTableSink::_send_chunk(RuntimeState* state, Chunk* chunk, bool nonblo
                 }
             } else {
                 RETURN_IF_ERROR(this->_automatic_partition_status);
-                RETURN_IF_ERROR(_vectorized_partition->find_tablets(chunk, &_partitions, &_record_hashes,
-                                                                    &_validate_selection, &invalid_row_indexs, _txn_id,
-                                                                    nullptr));
-                _has_automatic_partition = false;
+                RETURN_IF_ERROR(_immutable_partition_update_status);
+                // Ask before this lookup, which filters out the rows no partition takes: the resend would find them
+                // filtered already, and log none of them.
+                bool updating = false;
+                if (!full_partition_ids.empty()) {
+                    ASSIGN_OR_RETURN(updating, _start_immutable_partition_update(std::move(full_partition_ids)));
+                    full_partition_ids.clear();
+                }
+                if (!updating) {
+                    RETURN_IF_ERROR(_vectorized_partition->find_tablets(chunk, &_partitions, &_record_hashes,
+                                                                        &_validate_selection, &invalid_row_indexs,
+                                                                        _txn_id, nullptr));
+                }
+                _has_automatic_partition = updating;
+            }
+            if (!full_partition_ids.empty()) {
+                // After the lookup for partitions the table lacks, which filters out no row, and queued behind the
+                // creation this send started, if any: the token is serial.
+                ASSIGN_OR_RETURN(bool started, _start_immutable_partition_update(std::move(full_partition_ids)));
+                full_partition_ids.clear();
+                _has_automatic_partition |= started;
+            }
+            if (_has_automatic_partition) {
+                return Status::EAgain("");
             }
             // Note: must padding char column after find_tablets.
             _padding_char_column(chunk);
@@ -1015,9 +1136,28 @@ Status OlapTableSink::_fill_auto_increment_id_internal(Chunk* chunk, SlotDescrip
     return Status::OK();
 }
 
+Status OlapTableSink::try_close(RuntimeState* state) {
+    // Partition requests go first: both change the routing and open channels. is_close_done() stays false while one
+    // runs, so the caller calls again. A failed request fails the load, as it fails the resend. The partitions found
+    // full after the last fresh send do not go to FE: no row of this load is left for the partitions FE would give in
+    // their place, and a later load that writes to them reports them again.
+    if (_is_partition_request_running()) {
+        return Status::OK();
+    }
+    if (!_close_status_after_request.ok()) {
+        return close_wait(state, _close_status_after_request);
+    }
+    RETURN_IF_ERROR(_automatic_partition_status);
+    RETURN_IF_ERROR(_immutable_partition_update_status);
+    return _is_initialized && _tablet_sink_sender != nullptr ? _tablet_sink_sender->try_close(state) : Status::OK();
+}
+
 bool OlapTableSink::is_close_done() {
     if (!_is_initialized || _tablet_sink_sender == nullptr) {
         return true;
+    }
+    if (_is_partition_request_running()) {
+        return false;
     }
     return _tablet_sink_sender->is_close_done();
 }
@@ -1025,6 +1165,13 @@ bool OlapTableSink::is_close_done() {
 Status OlapTableSink::close(RuntimeState* state, const Status& close_status) {
     if (!_is_initialized) {
         return close_wait(state, close_status);
+    }
+    // A cancellation, which the pipeline poller can deliver. A partition request may still be opening channels on
+    // the token, so the channels cannot be cancelled yet, and the poller must not wait. is_close_done() stays false
+    // until the request is done, and the operator calls try_close() then, which cancels them.
+    if (!close_status.ok() && _is_partition_request_running()) {
+        _close_status_after_request = close_status;
+        return close_status;
     }
 
     Status mutable_close_status = close_status;
