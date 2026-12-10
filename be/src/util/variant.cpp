@@ -860,6 +860,36 @@ Status VariantUtil::variant_to_json(const VariantMetadata& metadata, const Varia
         append_quoted_string(json_str, timestamp_str);
         break;
     }
+<<<<<<< HEAD:be/src/util/variant.cpp
+=======
+    case VariantType::TIMESTAMP_TZ_NANOS: {
+        ASSIGN_OR_RETURN(const int64_t timestamp_nanos, variant.get_timestamp_nanos_tz());
+        append_quoted_string(json_str, format_timestamp_nanos(timestamp_nanos, "%Y-%m-%d %H:%M:%E*S%Ez", timezone));
+        break;
+    }
+    case VariantType::TIMESTAMP_NTZ_NANOS: {
+        ASSIGN_OR_RETURN(const int64_t timestamp_nanos, variant.get_timestamp_nanos_ntz());
+        append_quoted_string(json_str,
+                             format_timestamp_nanos(timestamp_nanos, "%Y-%m-%d %H:%M:%E*S", cctz::utc_time_zone()));
+        break;
+    }
+    case VariantType::TIME_NTZ: {
+        ASSIGN_OR_RETURN(const int64_t time_micros, variant.get_time_micros_ntz());
+        if (time_micros < 0 || time_micros >= 86400LL * 1000000) {
+            return Status::VariantError("Variant TIME is out of range: " + std::to_string(time_micros));
+        }
+        const int64_t seconds = time_micros / 1000000;
+        std::string time_str = fmt::format("{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60);
+        if (const int64_t micros = time_micros % 1000000; micros != 0) {
+            // the fraction keeps up to six digits, without trailing zeros
+            std::string fraction = fmt::format("{:06}", micros);
+            fraction.erase(fraction.find_last_not_of('0') + 1);
+            time_str += "." + fraction;
+        }
+        append_quoted_string(json_str, time_str);
+        break;
+    }
+>>>>>>> 900ee14 ([BugFix] Print a TIME value of a VARIANT in its JSON text (#85037)):be/src/types/variant.cpp
     case VariantType::OBJECT: {
         auto info = variant.get_object_info();
         if (!info.ok()) {
