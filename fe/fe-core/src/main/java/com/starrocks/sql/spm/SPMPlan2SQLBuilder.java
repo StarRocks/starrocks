@@ -46,6 +46,7 @@ import com.starrocks.sql.optimizer.operator.physical.PhysicalTopNOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalValuesOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalWindowOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CollectionElementOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import org.apache.commons.collections4.CollectionUtils;
@@ -758,6 +759,11 @@ public class SPMPlan2SQLBuilder {
         @Override
         public String visitVariableReference(ColumnRefOperator variable, SQLRelation context) {
             return context.columnNames.get(variable.getId());
+        }
+
+        @Override
+        public String visitCollectionElement(CollectionElementOperator element, SQLRelation context) {
+            return print(element.getChild(0), context) + "[" + print(element.getChild(1), context) + "]";
         }
 
         @Override
