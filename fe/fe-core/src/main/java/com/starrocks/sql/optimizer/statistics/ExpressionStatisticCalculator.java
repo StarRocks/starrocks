@@ -31,6 +31,7 @@ import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.LambdaFunctionOperator;
 import com.starrocks.sql.optimizer.operator.scalar.MatchExprOperator;
@@ -336,7 +337,6 @@ public class ExpressionStatisticCalculator {
             if (!mcvs.isEmpty()) {
                 builder.setHistogram(new Histogram(Collections.emptyList(), mcvs));
             }
-
             return builder.build();
         }
 
@@ -410,6 +410,69 @@ public class ExpressionStatisticCalculator {
                     .setAverageRowSize(caseWhenOperator.getType().getTypeSize())
                     .setDistinctValuesCount(distinctValues)
                     .build();
+        }
+
+        private ScalarOperator getChildForCastOperator(ScalarOperator operator) {
+            if (operator instanceof CastOperator) {
+                operator = getChildForCastOperator(operator.getChild(0));
+            }
+            return operator;
+        }
+
+        @Override
+        public ColumnStatistic visitInPredicate(InPredicateOperator operator, Void context) {
+            final var inputColumnStatistics = operator.getChild(0).accept(this, context);
+            final var matchList = operator
+                    .getChildren()
+                    .stream()
+                    .skip(1)
+                    .map(this::getChildForCastOperator)
+                    .distinct()
+                    .toList();
+            final var constantOperatorMatchList = matchList.stream()
+                    .filter(ConstantOperator.class::isInstance)
+                    .map(ConstantOperator.class::cast)
+                    .toList();
+            final boolean allValuesAreConstants = matchList.size() == constantOperatorMatchList.size();
+
+            if (!allValuesAreConstants) {
+                // Subqueries and column references are not supported for statistics propagation with InPredicate yet and return the current statistic
+                return super.visitInPredicate(operator, context);
+            }
+
+            final var resultBuilder = ColumnStatistic.builder()
+                    .setMinValue(0)
+                    .setMaxValue(1)
+                    .setDistinctValuesCount(2)
+                    .setAverageRowSize(operator.getType().getTypeSize());
+
+            final boolean matchListContainsNull = constantOperatorMatchList.stream().anyMatch(ConstantOperator::isNull);
+            if (matchListContainsNull) {
+                if (operator.isNotIn()) {
+                    // The matchlist contains NULL, and the operator is negated, therefore the possible values are FALSE, NULL.
+                    resultBuilder.setMaxValue(0);
+                } else {
+                    // The matchlist contains NULL, and the operator is not negated, therefore the possible values are TRUE, NULL.
+                    resultBuilder.setMinValue(1);
+                }
+                resultBuilder.setDistinctValuesCount(1);
+                if (constantOperatorMatchList.size() == 1) {
+                    // If only NULL is in the matchlist, we know that all values are NULL. No further propagation of the histogram is needed.
+                    resultBuilder.setNullsFraction(1);
+                    return resultBuilder.build();
+                }
+            }
+
+            if (inputColumnStatistics.isUnknown()) {
+                return resultBuilder.build();
+            }
+
+            final var inputNullsFraction = inputColumnStatistics.getNullsFraction();
+            if (!matchListContainsNull) {
+                resultBuilder.setNullsFraction(inputNullsFraction);
+            }
+
+            return resultBuilder.build();
         }
 
         @Override
