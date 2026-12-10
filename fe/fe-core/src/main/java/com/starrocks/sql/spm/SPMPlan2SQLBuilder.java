@@ -17,6 +17,7 @@ package com.starrocks.sql.spm;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.starrocks.catalog.FunctionSet;
 import com.starrocks.sql.Expr2SQLPrinter;
 import com.starrocks.sql.ast.HintNode;
 import com.starrocks.sql.ast.expression.AnalyticWindow;
@@ -739,6 +740,18 @@ public class SPMPlan2SQLBuilder {
     }
 
     private static class ExprSQLBuilder extends Expr2SQLPrinter<SQLRelation> {
+        // The shared printer emits infix arithmetic without preserving nested grouping.
+        private static final ExprSQLBuilder SUBSCRIPT_SQL_BUILDER = new ExprSQLBuilder() {
+            @Override
+            public String visitCall(CallOperator call, SQLRelation context) {
+                String sql = super.visitCall(call, context);
+                return switch (call.getFnName()) {
+                    case FunctionSet.ADD, FunctionSet.SUBTRACT, FunctionSet.MULTIPLY, FunctionSet.DIVIDE -> "(" + sql + ")";
+                    default -> sql;
+                };
+            }
+        };
+
         @Override
         public String print(ScalarOperator scalarOperator) {
             UnsupportedException.unsupportedException("SQLPlanManager doesn't support: " + scalarOperator);
@@ -760,7 +773,8 @@ public class SPMPlan2SQLBuilder {
 
         @Override
         public String visitCollectionElement(CollectionElementOperator element, SQLRelation context) {
-            return print(element.getChild(0), context) + "[" + print(element.getChild(1), context) + "]";
+            return print(element.getChild(0), context)
+                    + "[" + SUBSCRIPT_SQL_BUILDER.print(element.getChild(1), context) + "]";
         }
 
         @Override

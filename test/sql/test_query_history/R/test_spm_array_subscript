@@ -9,7 +9,7 @@ CREATE TABLE spm_arr_${uuid0} (id INT NOT NULL, i INT, arr ARRAY<INT>)
 DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num' = '1');
 -- result:
 -- !result
-INSERT INTO spm_arr_${uuid0} VALUES (1, 1, [11, 12]), (2, 2, [21, 22]);
+INSERT INTO spm_arr_${uuid0} VALUES (1, 1, [11, 12, 13, 14]), (2, 2, [21, 22]);
 -- result:
 -- !result
 SET enable_spm_rewrite = false;
@@ -35,4 +35,30 @@ SELECT arr[i] AS n FROM spm_arr_${uuid0} ORDER BY id;
 -- result:
 11
 22
+-- !result
+SET enable_spm_rewrite = false;
+-- result:
+-- !result
+SELECT arr[(i + 1) * 2] AS n FROM spm_arr_${uuid0} WHERE id = 1;
+-- result:
+14
+-- !result
+SELECT arr[i + 1 * 2] AS n FROM spm_arr_${uuid0} WHERE id = 1;
+-- result:
+13
+-- !result
+CREATE BASELINE USING SELECT arr[(i + 1) * 2] AS n FROM spm_arr_${uuid0} WHERE id = 1;
+-- result:
+-- !result
+[UC]function: grouped_baseline_id=execute_sql("SHOW BASELINE ON SELECT arr[(i + 1) * 2] AS n FROM spm_arr_${uuid0} WHERE id = 1", True)["result"][0][0]
+SET enable_spm_rewrite = true;
+-- result:
+-- !result
+function: assert_query_contains("EXPLAIN SELECT arr[(i + 1) * 2] AS n FROM spm_arr_${uuid0} WHERE id = 1", "Using baseline plan[${grouped_baseline_id}]")
+-- result:
+None
+-- !result
+SELECT arr[(i + 1) * 2] AS n FROM spm_arr_${uuid0} WHERE id = 1;
+-- result:
+14
 -- !result

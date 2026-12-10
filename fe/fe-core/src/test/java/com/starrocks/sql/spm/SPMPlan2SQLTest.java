@@ -15,7 +15,13 @@
 package com.starrocks.sql.spm;
 
 import com.starrocks.sql.analyzer.SemanticException;
+import com.starrocks.sql.ast.QueryStatement;
+import com.starrocks.sql.ast.SelectRelation;
+import com.starrocks.sql.ast.expression.ArithmeticExpr;
+import com.starrocks.sql.ast.expression.CastExpr;
+import com.starrocks.sql.ast.expression.CollectionElementExpr;
 import com.starrocks.sql.common.UnsupportedException;
+import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.sql.plan.PlanTestBase;
 import com.starrocks.thrift.TExplainLevel;
@@ -31,6 +37,22 @@ public class SPMPlan2SQLTest extends PlanTestBase {
         String savedSql = new SPMPlan2SQLBuilder().toSQL(List.of(), plan.getPhysicalPlan(), plan.getOutputColumns());
         assertContains(savedSql, "v3[");
         assertContains(getFragmentPlan(savedSql), "v3[");
+    }
+
+    @Test
+    public void testArraySubscriptPreservesArithmeticGrouping() throws Exception {
+        ExecPlan plan = getExecPlan("select v3[(v1 + 1) * 2] from tarray");
+        String savedSql = new SPMPlan2SQLBuilder().toSQL(List.of(), plan.getPhysicalPlan(), plan.getOutputColumns());
+        var query = (QueryStatement) SqlParser.parseSingleStatement(savedSql,
+                connectContext.getSessionVariable().getSqlMode());
+        var select = (SelectRelation) query.getQueryRelation();
+        var subscript = Assertions.assertInstanceOf(CollectionElementExpr.class,
+                select.getSelectList().getItems().get(0).getExpr());
+        var index = Assertions.assertInstanceOf(CastExpr.class, subscript.getChild(1));
+        var product = Assertions.assertInstanceOf(ArithmeticExpr.class, index.getChild(0));
+        Assertions.assertEquals(ArithmeticExpr.Operator.MULTIPLY, product.getOp(), savedSql);
+        var sum = Assertions.assertInstanceOf(ArithmeticExpr.class, product.getChild(0));
+        Assertions.assertEquals(ArithmeticExpr.Operator.ADD, sum.getOp(), savedSql);
     }
 
     @Test
