@@ -333,13 +333,9 @@ public class HybridScanStatsPolicyTest {
                 .setRowCountGranularity(Statistics.RowCountGranularity.PARTITION).build();
         int[] calls = new int[2];
         ScanStatsPlan plan = new ScanStatsPlan("key", new ScanStatsWork(0, 1, false), List.of(tsGe), List.of(tsGe),
-                deadline -> {
-                    calls[0]++;
-                    return interpolated;
-                },
-                deadline -> {
-                    calls[1]++;
-                    return null;
+                (deadline, interpolate) -> {
+                    calls[interpolate ? 0 : 1]++;
+                    return interpolate ? interpolated : null;
                 });
 
         // the per-partition ANALYZE rows answer: only the exact count is asked for, and they estimate the range

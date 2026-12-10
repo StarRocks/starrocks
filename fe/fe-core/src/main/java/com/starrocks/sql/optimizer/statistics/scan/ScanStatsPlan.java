@@ -34,17 +34,35 @@ import java.util.function.Function;
  * @param interpolableConjuncts the applied conjuncts that may keep a partition only in part, so that collect counts
  *                         them as an estimate (see {@link Statistics#getEstimatedConjuncts()}); empty when every
  *                         applied conjunct is counted exactly
- * @param collect          the collection, estimating a partly kept partition where it can
- * @param collectExact     the collection that declines at the first partly kept partition instead, for a policy that
- *                         would not use an estimate: it does not read on past that point
+ * @param collector        reads the metadata (see {@link Collector})
  */
 public record ScanStatsPlan(String cacheKey, ScanStatsWork work, List<ScalarOperator> appliedConjuncts,
-                            List<ScalarOperator> interpolableConjuncts,
-                            Function<ScanStatsDeadline, Statistics> collect,
-                            Function<ScanStatsDeadline, Statistics> collectExact) {
+                            List<ScalarOperator> interpolableConjuncts, Collector collector) {
+    /** The reading half of a plan: what the policy invokes once the plan's predicted work fits the budget. */
+    @FunctionalInterface
+    public interface Collector {
+        /**
+         * @param interpolate estimate a partly kept partition where the source can; when false, decline at the first
+         *                    partly kept partition instead, for a policy that would not use an estimate: the source
+         *                    does not read on past that point
+         * @return the collected statistics, or null when the deadline passed or the scan cannot be answered
+         */
+        Statistics collect(ScanStatsDeadline deadline, boolean interpolate);
+    }
+
     /** A plan whose applied conjuncts are all counted exactly. */
     public ScanStatsPlan(String cacheKey, ScanStatsWork work, List<ScalarOperator> appliedConjuncts,
                          Function<ScanStatsDeadline, Statistics> collect) {
-        this(cacheKey, work, appliedConjuncts, List.of(), collect, collect);
+        this(cacheKey, work, appliedConjuncts, List.of(), (deadline, interpolate) -> collect.apply(deadline));
+    }
+
+    /** Collects, estimating a partly kept partition where the source can. */
+    public Statistics collect(ScanStatsDeadline deadline) {
+        return collector.collect(deadline, true);
+    }
+
+    /** Collects, declining at the first partly kept partition. */
+    public Statistics collectExact(ScanStatsDeadline deadline) {
+        return collector.collect(deadline, false);
     }
 }
