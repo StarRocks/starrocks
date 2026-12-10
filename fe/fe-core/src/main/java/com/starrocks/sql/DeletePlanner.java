@@ -20,12 +20,16 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.TableName;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.connector.ConnectorMetadata;
+import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.iceberg.IcebergMetadata;
+import com.starrocks.connector.paimon.PaimonSinkExtra;
+import com.starrocks.connector.paimon.PaimonUtils;
 import com.starrocks.load.Load;
 import com.starrocks.planner.DataPartition;
 import com.starrocks.planner.DataSink;
@@ -33,6 +37,8 @@ import com.starrocks.planner.DescriptorTable;
 import com.starrocks.planner.IcebergDeleteSink;
 import com.starrocks.planner.IcebergMetadataDeleteNode;
 import com.starrocks.planner.OlapTableSink;
+import com.starrocks.planner.PaimonMetadataDeleteNode;
+import com.starrocks.planner.PaimonTableSink;
 import com.starrocks.planner.PlanFragment;
 import com.starrocks.planner.PlanFragmentId;
 import com.starrocks.planner.PlanNodeId;
@@ -51,10 +57,12 @@ import com.starrocks.sql.optimizer.Optimizer;
 import com.starrocks.sql.optimizer.OptimizerFactory;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
 import com.starrocks.sql.optimizer.base.ColumnRefSet;
+import com.starrocks.sql.optimizer.base.ConnectorSinkShuffleSpec;
 import com.starrocks.sql.optimizer.base.PhysicalPropertySet;
 import com.starrocks.sql.optimizer.operator.Operator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalFilterOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalIcebergScanOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalPaimonScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalProjectOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
@@ -62,11 +70,14 @@ import com.starrocks.sql.optimizer.transformer.LogicalPlan;
 import com.starrocks.sql.optimizer.transformer.RelationTransformer;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.sql.plan.PlanFragmentBuilder;
+import com.starrocks.thrift.TPaimonDmlType;
+import com.starrocks.thrift.TPaimonOverwriteMode;
 import com.starrocks.thrift.TResultSinkType;
 import com.starrocks.type.IntegerType;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.Consumer;
@@ -138,6 +149,28 @@ public class DeletePlanner {
             // For Iceberg, create shuffled property based on partitioning
             List<ColumnRefOperator> outputColumns = logicalPlan.getOutputColumn();
             requiredProperty = IcebergPlannerUtils.createShuffleProperty(icebergTable, outputColumns);
+        } else if (table instanceof PaimonTable paimonTable) {
+            PaimonUtils.validateWriteTarget(paimonTable);
+            Optional<ConnectorMetadata> connectorMetadata = GlobalStateMgr.getCurrentState()
+                    .getMetadataMgr().getOptionalMetadata(paimonTable.getCatalogName());
+            boolean singleRelation = deleteStatement.getUsingRelations() == null
+                    && deleteStatement.getCommonTableExpressions() == null
+                    && deleteStatement.getTargetBranch() == null;
+            if (singleRelation && connectorMetadata.isPresent()) {
+                ConnectorMetadata metadata = connectorMetadata.get();
+                if (deleteStatement.getWherePredicate() == null) {
+                    if (metadata.canDeleteUsingMetadata(paimonTable, null)) {
+                        return createPaimonMetadataDeletePlan(paimonTable, null);
+                    }
+                } else {
+                    ScalarOperator predicate = extractPredicateFromOptExpression(
+                            logicalPlan.getRoot(), LogicalPaimonScanOperator.class);
+                    if (predicate != null && metadata.canDeleteUsingMetadata(paimonTable, predicate)) {
+                        return createPaimonMetadataDeletePlan(paimonTable, predicate);
+                    }
+                }
+            }
+            requiredProperty = new PhysicalPropertySet();
         } else {
             // For other tables, use default empty property
             requiredProperty = new PhysicalPropertySet();
@@ -163,8 +196,13 @@ public class DeletePlanner {
      * delete falls back to row-level.
      */
     private ScalarOperator extractPredicateFromOptExpression(OptExpression expr) {
+        return extractPredicateFromOptExpression(expr, LogicalIcebergScanOperator.class);
+    }
+
+    private ScalarOperator extractPredicateFromOptExpression(OptExpression expr,
+                                                             Class<? extends Operator> scanOperatorClass) {
         ScalarOperator predicate = null;
-        while (!(expr.getOp() instanceof LogicalIcebergScanOperator)) {
+        while (!scanOperatorClass.isInstance(expr.getOp())) {
             Operator op = expr.getOp();
             if (expr.getInputs().size() != 1 || op.hasLimit()) {
                 return null;
@@ -195,6 +233,9 @@ public class DeletePlanner {
         // TODO: remove forceDisablePipeline when all the operators support pipeline engine.
         boolean isEnablePipeline = session.getSessionVariable().isEnablePipelineEngine();
         boolean canUsePipeline = isEnablePipeline && DataSink.canTableSinkUsePipeline(table);
+        if (table instanceof PaimonTable && !canUsePipeline) {
+            throw new SemanticException("Paimon writes require the pipeline engine");
+        }
         boolean forceDisablePipeline = isEnablePipeline && !canUsePipeline;
         if (table instanceof IcebergTable && canUsePipeline) {
             // Before planning, so the optimizer and the fragments see spill on.
@@ -222,6 +263,9 @@ public class DeletePlanner {
                 setupIcebergDeleteSink(execPlan, colNames, (IcebergTable) table, deleteStatement.getTargetBranch(),
                         session);
                 configureIcebergTableSinkPipeline(execPlan, session, canUsePipeline);
+            } else if (table instanceof PaimonTable paimonTable) {
+                setupPaimonDeleteSink(execPlan, paimonTable, session);
+                configurePaimonTableSinkPipeline(execPlan, session, canUsePipeline);
             } else if (table instanceof OlapTable) {
                 setupOlapTableSink(execPlan, deleteStatement, session);
                 configureOlapTableSinkPipeline(execPlan, session, canUsePipeline);
@@ -256,6 +300,14 @@ public class DeletePlanner {
                 DataPartition.UNPARTITIONED
         );
 
+        plan.getFragments().add(fragment);
+        return plan;
+    }
+
+    private ExecPlan createPaimonMetadataDeletePlan(PaimonTable table, ScalarOperator predicate) {
+        ExecPlan plan = new ExecPlan();
+        PaimonMetadataDeleteNode node = new PaimonMetadataDeleteNode(new PlanNodeId(0), table, predicate);
+        PlanFragment fragment = new PlanFragment(new PlanFragmentId(0), node, DataPartition.UNPARTITIONED);
         plan.getFragments().add(fragment);
         return plan;
     }
@@ -359,6 +411,40 @@ public class DeletePlanner {
         dataSink.setSinkExtraInfo(icebergSinkExtra);
 
         execPlan.getFragments().get(0).setSink(dataSink);
+    }
+
+    private void setupPaimonDeleteSink(ExecPlan execPlan, PaimonTable paimonTable, ConnectContext session) {
+        DescriptorTable descriptorTable = execPlan.getDescTbl();
+        TupleDescriptor tupleDesc = descriptorTable.createTupleDescriptor();
+        for (Column column : paimonTable.getFullSchema()) {
+            SlotDescriptor slotDescriptor = descriptorTable.addSlotDescriptor(tupleDesc);
+            slotDescriptor.setIsMaterialized(true);
+            slotDescriptor.setType(column.getType());
+            slotDescriptor.setColumn(column);
+            slotDescriptor.setIsNullable(PaimonUtils.isWriteColumnNullable(paimonTable, column.getName()));
+        }
+        tupleDesc.computeMemLayout();
+
+        DataSink dataSink;
+        try {
+            PaimonSinkExtra extra = PaimonSinkExtra.from(paimonTable, TPaimonOverwriteMode.APPEND,
+                    TPaimonDmlType.DELETE, Collections.emptyMap(), PaimonUtils.getWriteOperationId(session),
+                    session.getSessionVariable().getTimeZone());
+            dataSink = new PaimonTableSink(paimonTable, tupleDesc, extra);
+        } catch (StarRocksConnectorException e) {
+            throw new SemanticException(e.getMessage());
+        }
+        ConnectorSinkShuffleSpec.forTable(paimonTable).ifPresent(spec -> spec.applyToExecPlan(execPlan, dataSink));
+        execPlan.getFragments().get(0).setSink(dataSink);
+    }
+
+    private void configurePaimonTableSinkPipeline(ExecPlan execPlan, ConnectContext session, boolean canUsePipeline) {
+        if (!canUsePipeline) {
+            execPlan.getFragments().get(0).setPipelineDop(1);
+            return;
+        }
+        PlanFragment sinkFragment = execPlan.getFragments().get(0);
+        configureCommonSinkPipeline(sinkFragment, session, PlanFragment::setHasPaimonTableSink);
     }
 
     /**

@@ -18,9 +18,11 @@ import com.starrocks.catalog.PaimonTable;
 import com.starrocks.common.profile.Tracers;
 import com.starrocks.common.util.RuntimeProfile;
 import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.thrift.TPaimonDmlType;
 import com.starrocks.thrift.TPaimonOverwriteMode;
 import com.starrocks.thrift.TSinkCommitInfo;
 import com.starrocks.thrift.TUniqueId;
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
@@ -52,6 +54,7 @@ public final class PaimonSinkExtra {
     private final Map<String, String> options;
     private final String operationId;
     private final TPaimonOverwriteMode overwriteMode;
+    private final TPaimonDmlType dmlType;
     private final Map<String, String> staticPartition;
     private final String timeZone;
     private final String commitUser;
@@ -61,7 +64,8 @@ public final class PaimonSinkExtra {
     private Long loadedRows;
 
     private PaimonSinkExtra(FileStoreTable table, String tableIdentity, TPaimonOverwriteMode mode,
-                           Map<String, String> staticPartition, String operationId, String timeZone) {
+                            TPaimonDmlType dmlType, Map<String, String> staticPartition, String operationId,
+                            String timeZone) {
         this.tracers = Tracers.get();
         TableSchema schema = table.schema();
         this.location = table.location().toString();
@@ -77,6 +81,7 @@ public final class PaimonSinkExtra {
         this.options = Collections.unmodifiableMap(canonicalOptions(table));
         this.operationId = operationId;
         this.overwriteMode = mode;
+        this.dmlType = dmlType;
         this.staticPartition = Collections.unmodifiableMap(new LinkedHashMap<>(staticPartition));
         this.timeZone = Objects.requireNonNull(timeZone, "timeZone");
         this.commitUser = "starrocks-" + operationId;
@@ -86,6 +91,11 @@ public final class PaimonSinkExtra {
 
     public static PaimonSinkExtra from(PaimonTable table, TPaimonOverwriteMode mode, Map<String, String> staticPartition,
                                        String operationId, String timeZone) {
+        return from(table, mode, TPaimonDmlType.INSERT, staticPartition, operationId, timeZone);
+    }
+
+    public static PaimonSinkExtra from(PaimonTable table, TPaimonOverwriteMode mode, TPaimonDmlType dmlType,
+                                       Map<String, String> staticPartition, String operationId, String timeZone) {
         if (!(table.getNativeTable() instanceof FileStoreTable nativeTable)) {
             throw new StarRocksConnectorException("Paimon writes require a file-store table");
         }
@@ -96,14 +106,33 @@ public final class PaimonSinkExtra {
         if (mode == null) {
             throw new StarRocksConnectorException("Unsupported Paimon overwrite mode");
         }
+        if (dmlType == null) {
+            throw new StarRocksConnectorException("Unsupported Paimon DML type");
+        }
         Map<String, String> partition = staticPartition == null ? Map.of() : staticPartition;
+        if (dmlType != TPaimonDmlType.INSERT) {
+            if (nativeTable.primaryKeys().isEmpty()) {
+                throw new StarRocksConnectorException("Paimon %s requires a primary-key table", dmlType);
+            }
+            if (mode != TPaimonOverwriteMode.APPEND) {
+                throw new StarRocksConnectorException("Paimon %s requires APPEND write mode", dmlType);
+            }
+            if (!partition.isEmpty()) {
+                throw new StarRocksConnectorException("Paimon %s does not support static partition target", dmlType);
+            }
+            if (dmlType == TPaimonDmlType.DELETE && new CoreOptions(nativeTable.options()).ignoreDelete()) {
+                throw new StarRocksConnectorException(
+                        "Paimon DELETE is not supported when table option 'ignore-delete' is true");
+            }
+        }
         if (!nativeTable.partitionKeys().containsAll(partition.keySet())) {
             throw new StarRocksConnectorException("Paimon static partition contains an unknown column");
         }
         if (mode == TPaimonOverwriteMode.STATIC && partition.isEmpty()) {
             throw new StarRocksConnectorException("Paimon static overwrite requires a partition target");
         }
-        return new PaimonSinkExtra(nativeTable, table.getNativeWriteIdentity(), mode, partition, operationId, timeZone);
+        return new PaimonSinkExtra(nativeTable, table.getNativeWriteIdentity(), mode, dmlType, partition, operationId,
+                timeZone);
     }
 
     public static String canonicalSchemaJson(FileStoreTable table) {
@@ -224,6 +253,10 @@ public final class PaimonSinkExtra {
 
     public TPaimonOverwriteMode getOverwriteMode() {
         return overwriteMode;
+    }
+
+    public TPaimonDmlType getDmlType() {
+        return dmlType;
     }
 
     public Map<String, String> getStaticPartition() {
