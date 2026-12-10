@@ -425,14 +425,15 @@ public class CostModel {
                     result = CostEstimate.of(outputSize * execNodeNumber,
                             outputSize * beNum,
                             Math.max(outputSize * beNum, 1));
+                    long broadcastMemThreshold = sessionVariable.getBroadcastMemThreshold();
                     double broadcastMemExceededPenaltyFactor =
                             sessionVariable.getBroadcastMemExceededPenaltyFactor();
-                    if (outputSize > sessionVariable.getMaxExecMemByte()) {
+                    if (outputSize > broadcastMemThreshold) {
                         result = result.multiplyBy(broadcastMemExceededPenaltyFactor);
                     }
-                    LOG.debug("beNum: {}, execNodeNumber: {}, outputSize: {}, execMemLimit: {}, " +
+                    LOG.debug("beNum: {}, execNodeNumber: {}, outputSize: {}, broadcastMemThreshold: {}, " +
                                     "broadcastMemExceededPenaltyFactor: {}.",
-                            beNum, execNodeNumber, outputSize, sessionVariable.getMaxExecMemByte(),
+                            beNum, execNodeNumber, outputSize, broadcastMemThreshold,
                             broadcastMemExceededPenaltyFactor);
                     break;
                 case SHUFFLE:
