@@ -361,7 +361,13 @@ StatusOr<std::optional<roaring::Roaring>> ColumnExprPredicate::read_inverted_ind
         std::stringstream ss;
         ss << "Not supported function call in inverted index, expr predicate: "
            << (_expr_ctxs[0]->root() != nullptr ? _expr_ctxs[0]->root()->debug_string() : "");
-        LOG(WARNING) << ss.str();
+        if (expr->node_type() == TExprNodeType::MATCH_EXPR) {
+            // MATCH cannot be evaluated without the index, so the query fails: keep the reason in the log.
+            LOG(WARNING) << ss.str();
+        } else {
+            // the scan evaluates the predicate
+            VLOG(2) << ss.str();
+        }
         return Status::NotSupported(ss.str());
     }
 
@@ -384,7 +390,13 @@ StatusOr<std::optional<roaring::Roaring>> ColumnExprPredicate::read_inverted_ind
     InvertedIndexQueryType query_type = *query_type_opt;
 
     roaring::Roaring roaring;
-    RETURN_IF_ERROR(iterator->read_from_inverted_index(column_name, &padded_value, query_type, &roaring));
+    Status st = iterator->read_from_inverted_index(column_name, &padded_value, query_type, &roaring);
+    if (st.is_not_supported() && valid_match) {
+        // MATCH cannot be evaluated without the index, so the query fails: keep the reason in the log (the caller
+        // logs other errors).
+        LOG(WARNING) << "Inverted index cannot answer MATCH on column " << column_name << ": " << st;
+    }
+    RETURN_IF_ERROR(st);
     return roaring;
 #else
     return Status::NotSupported("Inverted index is not supported on Apple");

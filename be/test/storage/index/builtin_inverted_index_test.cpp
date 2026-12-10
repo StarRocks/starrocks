@@ -740,6 +740,14 @@ TEST_F(BuiltinInvertedIndexTest, test_iterator_unsupported_ops) {
     ASSERT_TRUE(iter->read_from_inverted_index("c0", &query, static_cast<InvertedIndexQueryType>(-1), &bitmap)
                         .is_invalid_argument());
 
+    // Valid query types that the builtin index does not implement are declined with NotSupported, which the
+    // segment iterator treats as "evaluate the predicate without the index" without logging a warning.
+    for (auto type : {InvertedIndexQueryType::LESS_THAN_QUERY, InvertedIndexQueryType::LESS_EQUAL_QUERY,
+                      InvertedIndexQueryType::GREATER_THAN_QUERY, InvertedIndexQueryType::GREATER_EQUAL_QUERY,
+                      InvertedIndexQueryType::MATCH_FUZZY_QUERY, InvertedIndexQueryType::MATCH_PHRASE_QUERY}) {
+        ASSERT_TRUE(iter->read_from_inverted_index("c0", &query, type, &bitmap).is_not_supported());
+    }
+
     delete iter;
 }
 

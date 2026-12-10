@@ -349,6 +349,14 @@ Status BuiltinInvertedIndexIterator::read_from_inverted_index(const std::string_
         }
         break;
     }
+    case InvertedIndexQueryType::LESS_THAN_QUERY:
+    case InvertedIndexQueryType::LESS_EQUAL_QUERY:
+    case InvertedIndexQueryType::GREATER_THAN_QUERY:
+    case InvertedIndexQueryType::GREATER_EQUAL_QUERY:
+    case InvertedIndexQueryType::MATCH_FUZZY_QUERY:
+    case InvertedIndexQueryType::MATCH_PHRASE_QUERY:
+        // Valid query types this index does not implement: the caller evaluates the predicate without it.
+        return Status::NotSupported("builtin inverted index does not support this query type");
     default:
         return Status::InvalidArgument("do not support query type");
     }
