@@ -3743,14 +3743,29 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true)
     public static int iceberg_metadata_table_payload_mode = 1;
 
+    /** The default of {@link #iceberg_scan_stats_planning_budget_ms}, and the value that makes the legacy
+     * {@link #external_scan_stats_planning_budget_ms} apply. */
+    public static final long DEFAULT_ICEBERG_SCAN_STATS_BUDGET_MS = 500L;
+
     /**
-     * The planning time, in milliseconds, one external table scan may spend reading table metadata for its file-level
-     * statistics (the manifest entries of an Iceberg snapshot). The time is predicted before anything is read, from
-     * the manifests to open and the entries to decode: a scan predicted above it keeps the cheaper estimates (manifest
+     * The planning time, in milliseconds, one Iceberg scan may spend reading table metadata for its file-level
+     * statistics (the manifest entries of a snapshot). The time is predicted before anything is read, from the
+     * manifests to open and the entries to decode: a scan predicted above it keeps the cheaper estimates (manifest
      * list, ANALYZE, defaults), and a collection running past it by half again gives up. Only the manifest entries the
      * scan planner keeps in memory are read, so a scan whose manifests are not in memory keeps the cheaper estimates
      * until a query has cached them. 0 turns file-level statistics off; a negative value sets no limit and reads the
      * manifests not in memory too (for tests that want stable file-level statistics).
+     * <p>
+     * It takes precedence over the legacy {@link #external_scan_stats_planning_budget_ms}, which still applies while
+     * this one is left at its default.
+     */
+    @ConfField(mutable = true)
+    public static long iceberg_scan_stats_planning_budget_ms = DEFAULT_ICEBERG_SCAN_STATS_BUDGET_MS;
+
+    /**
+     * Deprecated: use {@link #iceberg_scan_stats_planning_budget_ms}. Kept for compatibility: a value set here still
+     * applies to Iceberg scans while the Iceberg-specific budget is left at its default, so existing configurations
+     * keep their meaning. It is also the default budget of any other format's file-level source.
      */
     @ConfField(mutable = true)
     public static long external_scan_stats_planning_budget_ms = 500L;
