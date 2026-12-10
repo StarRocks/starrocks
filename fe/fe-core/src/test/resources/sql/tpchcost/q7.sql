@@ -66,7 +66,7 @@ OutPut Exchange Id: 21
 |  46 <-> [46: N_NAME, VARCHAR, false]
 |  51 <-> [51: N_NAME, VARCHAR, false]
 |  55 <-> year[([19: L_SHIPDATE, DATE, false]); args: DATE; result: SMALLINT; args nullable: false; result nullable: false]
-|  56 <-> [14: L_EXTENDEDPRICE, DOUBLE, false] * 1.0 - [15: L_DISCOUNT, DOUBLE, false]
+|  56 <-> [14: L_EXTENDEDPRICE, DOUBLE, false] * (1.0 - [15: L_DISCOUNT, DOUBLE, false])
 |  cardinality: 554645
 |  column statistics:
 |  * N_NAME-->[-Infinity, Infinity, 0.0, 25.0, 25.0] ESTIMATE

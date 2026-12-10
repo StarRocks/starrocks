@@ -196,7 +196,7 @@ OutPut Exchange Id: 09
 7:Project
 |  output columns:
 |  30 <-> [30: L_SUPPKEY, INT, false]
-|  45 <-> [33: L_EXTENDEDPRICE, DOUBLE, false] * 1.0 - [34: L_DISCOUNT, DOUBLE, false]
+|  45 <-> [33: L_EXTENDEDPRICE, DOUBLE, false] * (1.0 - [34: L_DISCOUNT, DOUBLE, false])
 |  cardinality: 21861386
 |  column statistics:
 |  * L_SUPPKEY-->[1.0, 1000000.0, 0.0, 4.0, 1000000.0] ESTIMATE
@@ -234,7 +234,7 @@ OutPut Exchange Id: 04
 2:Project
 |  output columns:
 |  11 <-> [11: L_SUPPKEY, INT, false]
-|  26 <-> [14: L_EXTENDEDPRICE, DOUBLE, false] * 1.0 - [15: L_DISCOUNT, DOUBLE, false]
+|  26 <-> [14: L_EXTENDEDPRICE, DOUBLE, false] * (1.0 - [15: L_DISCOUNT, DOUBLE, false])
 |  cardinality: 21861386
 |  column statistics:
 |  * L_SUPPKEY-->[1.0, 1000000.0, 0.0, 4.0, 1000000.0] ESTIMATE

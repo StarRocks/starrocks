@@ -15,6 +15,7 @@
 package com.starrocks.sql;
 
 import com.starrocks.catalog.FunctionSet;
+import com.starrocks.sql.ast.expression.ArithmeticExpr;
 import com.starrocks.sql.optimizer.operator.scalar.ArrayOperator;
 import com.starrocks.sql.optimizer.operator.scalar.BetweenPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
@@ -102,13 +103,13 @@ public class ExpressionPrinter<C> extends ScalarOperatorVisitor<String, C> {
 
         switch (fnName) {
             case FunctionSet.ADD:
-                return print(call.getChild(0), context) + " + " + print(call.getChild(1), context);
+                return printArithmeticOperand(call, 0, context) + " + " + printArithmeticOperand(call, 1, context);
             case FunctionSet.SUBTRACT:
-                return print(call.getChild(0), context) + " - " + print(call.getChild(1), context);
+                return printArithmeticOperand(call, 0, context) + " - " + printArithmeticOperand(call, 1, context);
             case FunctionSet.MULTIPLY:
-                return print(call.getChild(0), context) + " * " + print(call.getChild(1), context);
+                return printArithmeticOperand(call, 0, context) + " * " + printArithmeticOperand(call, 1, context);
             case FunctionSet.DIVIDE:
-                return print(call.getChild(0), context) + " / " + print(call.getChild(1), context);
+                return printArithmeticOperand(call, 0, context) + " / " + printArithmeticOperand(call, 1, context);
         }
 
         int argumentCount = call.getChildren().size();
@@ -117,6 +118,25 @@ public class ExpressionPrinter<C> extends ScalarOperatorVisitor<String, C> {
         }
         return fnName + "(" + call.getChildren().subList(0, argumentCount).stream()
                 .map(p -> print(p, context)).collect(Collectors.joining(", ")) + ")";
+    }
+
+    // Keeps the grouping of a nested + - * / operand, e.g. (a + 1) * 2 or a - (b - 1).
+    private String printArithmeticOperand(CallOperator call, int index, C context) {
+        ScalarOperator operand = call.getChild(index);
+        String sql = print(operand, context);
+        if (operand instanceof CallOperator child && isInfixArithmetic(child.getFnName())
+                && ArithmeticExpr.operandNeedsParentheses(ArithmeticExpr.getArithmeticOperator(call.getFnName()),
+                        ArithmeticExpr.getArithmeticOperator(child.getFnName()), index == 1)) {
+            return "(" + sql + ")";
+        }
+        return sql;
+    }
+
+    private static boolean isInfixArithmetic(String fnName) {
+        return switch (fnName) {
+            case FunctionSet.ADD, FunctionSet.SUBTRACT, FunctionSet.MULTIPLY, FunctionSet.DIVIDE -> true;
+            default -> false;
+        };
     }
 
     @Override

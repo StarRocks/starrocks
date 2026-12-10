@@ -33,7 +33,7 @@ UNPARTITIONED
 |  <slot 6> : 6: C_ACCTBAL
 |  <slot 8> : 8: C_COMMENT
 |  <slot 38> : 38: N_NAME
-|  <slot 42> : 25: L_EXTENDEDPRICE * 1.0 - 26: L_DISCOUNT
+|  <slot 42> : 25: L_EXTENDEDPRICE * (1.0 - 26: L_DISCOUNT)
 |
 13:HASH JOIN
 |  join op: INNER JOIN (BROADCAST)

@@ -46,7 +46,7 @@ OutPut Exchange Id: 13
 |  14 <-> [14: O_ORDERDATE, DATE, false]
 |  17 <-> [17: O_SHIPPRIORITY, INT, false]
 |  20 <-> [20: L_ORDERKEY, INT, false]
-|  37 <-> [25: L_EXTENDEDPRICE, DOUBLE, false] * 1.0 - [26: L_DISCOUNT, DOUBLE, false]
+|  37 <-> [25: L_EXTENDEDPRICE, DOUBLE, false] * (1.0 - [26: L_DISCOUNT, DOUBLE, false])
 |  cardinality: 46999957
 |  column statistics:
 |  * O_ORDERDATE-->[6.941952E8, 7.948512E8, 0.0, 4.0, 2406.0] ESTIMATE
