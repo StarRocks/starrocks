@@ -191,8 +191,7 @@ Status BuiltinInvertedIndexIterator::_wildcard_query(const Slice* search_query, 
 
         Buffer<rowid_t> hit_rowids(upper.first - lower.first);
         std::iota(hit_rowids.begin(), hit_rowids.end(), lower.first);
-        RETURN_IF_ERROR(_bitmap_itr->read_union_bitmap(hit_rowids, bitmap));
-        return Status::OK();
+        return _read_rows_of_entries(hit_rowids, bitmap);
     }
 
     roaring::Roaring filtered_key_words;
@@ -306,7 +305,39 @@ Status BuiltinInvertedIndexIterator::_wildcard_query(const Slice* search_query, 
         ASSIGN_OR_RETURN(hit_rowids, _bitmap_itr->filter_dict_by_predicate(&filtered_key_words, predicate));
         _stats->gin_predicate_dict_filtered = filtered_key_words.cardinality() - hit_rowids.size();
     }
-    return _bitmap_itr->read_union_bitmap(hit_rowids, bitmap);
+    return _read_rows_of_entries(hit_rowids, bitmap);
+}
+
+Status BuiltinInvertedIndexIterator::_read_rows_of_entries(const Buffer<rowid_t>& entries, roaring::Roaring* bitmap) {
+    const rowid_t num_entries = _bitmap_itr->num_dictionaries();
+    if (_analyser_type != InvertedIndexParserType::PARSER_NONE || entries.size() * 2 <= num_entries) {
+        return _bitmap_itr->read_union_bitmap(entries, bitmap);
+    }
+    // Untokenized: every non-NULL row is in the posting list of exactly one entry. When most entries match, union
+    // the posting lists of the others and take the complement among the non-NULL rows: far fewer bitmaps to read.
+    DCHECK(std::is_sorted(entries.begin(), entries.end()));
+    Buffer<rowid_t> other_entries;
+    other_entries.reserve(num_entries - entries.size());
+    size_t next = 0;
+    for (rowid_t entry = 0; entry < num_entries; ++entry) {
+        if (next < entries.size() && entries[next] == entry) {
+            ++next;
+        } else {
+            other_entries.push_back(entry);
+        }
+    }
+    roaring::Roaring other_rows;
+    RETURN_IF_ERROR(_bitmap_itr->read_union_bitmap(other_entries, &other_rows));
+    roaring::Roaring null_rows; // NULL rows are in no entry
+    RETURN_IF_ERROR(_bitmap_itr->read_null_bitmap(&null_rows));
+    DCHECK(other_rows.isEmpty() || other_rows.maximum() < _segment_rows);
+    DCHECK(null_rows.isEmpty() || null_rows.maximum() < _segment_rows);
+    roaring::Roaring rows;
+    rows.addRange(0, _segment_rows);
+    rows -= other_rows;
+    rows -= null_rows;
+    *bitmap |= rows;
+    return Status::OK();
 }
 
 Status BuiltinInvertedIndexIterator::read_from_inverted_index(const std::string_view column_name,

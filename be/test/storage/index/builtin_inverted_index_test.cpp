@@ -584,7 +584,7 @@ TEST_F(BuiltinInvertedIndexTest, test_wildcard_query_with_nulls) {
 
     ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(file_name));
     _opts.read_file = rfile.get();
-    _opts.segment_rows = slices.size();
+    _opts.segment_rows = 5; // 3 values and 2 NULLs
     auto tablet_index_sp = std::make_shared<TabletIndex>(tablet_index);
     std::unique_ptr<InvertedReader> reader;
     ASSERT_OK(BuiltinInvertedReader::create(tablet_index_sp, TYPE_VARCHAR, &reader));
@@ -662,7 +662,7 @@ TEST_F(BuiltinInvertedIndexTest, test_prefix_overflow_query_with_nulls) {
 
     ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(file_name));
     _opts.read_file = rfile.get();
-    _opts.segment_rows = slices.size();
+    _opts.segment_rows = 6; // 4 values and 2 NULLs
     auto tablet_index_sp = std::make_shared<TabletIndex>(tablet_index);
     std::unique_ptr<InvertedReader> reader;
     ASSERT_OK(BuiltinInvertedReader::create(tablet_index_sp, TYPE_VARCHAR, &reader));
@@ -1486,6 +1486,61 @@ TEST_F(BuiltinInvertedIndexTest, test_wildcard_matches_like) {
                                                       &bitmap));
             ASSERT_EQ(like_rows(rows, pattern), bitmap) << "pattern " << pattern << ", gram_num " << gram_num;
         }
+    }
+}
+
+// When most dictionary entries match, an untokenized index takes the complement of the other entries' rows among the
+// non-NULL rows. A tokenized index, where a row has several entries, must keep the plain union.
+TEST_F(BuiltinInvertedIndexTest, test_wildcard_complement_of_other_entries) {
+    std::vector<std::optional<std::string>> rows;
+    for (int i = 0; i < 50; ++i) {
+        rows.emplace_back("match " + std::to_string(i));
+        if (i % 7 == 0) rows.emplace_back(std::nullopt);
+        if (i % 5 == 0) rows.emplace_back("other");
+        if (i % 9 == 0) rows.emplace_back("");
+    }
+    ASSERT_NO_FATAL_FAILURE(build_parser_none_index("complement", rows, 2));
+    for (const std::string pattern : {"%match%", "match%", "%atch 1%", "%a%", "%", "%h %"}) {
+        roaring::Roaring bitmap;
+        Slice query(pattern);
+        ASSERT_OK(_iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_WILDCARD_QUERY, &bitmap));
+        ASSERT_EQ(like_rows(rows, pattern), bitmap) << pattern;
+    }
+
+    // english parser: rows 0 and 3 have two tokens each; 'aa%' matches 3 of the 4 tokens
+    TabletIndex tablet_index;
+    tablet_index.add_index_properties(INVERTED_INDEX_PARSER_KEY, INVERTED_INDEX_PARSER_ENGLISH);
+    std::vector<std::string> values = {"aa1 dd", "aa2", "dd", "aa3 dd"};
+    std::string file_name = kTestDir + "/complement_tokenized";
+    ColumnMetaPB meta;
+    {
+        ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(file_name));
+        std::unique_ptr<InvertedWriter> writer;
+        ASSERT_OK(BuiltinInvertedWriter::create(get_type_info(TYPE_VARCHAR), &tablet_index, &writer));
+        ASSERT_OK(writer->init());
+        for (const auto& v : values) {
+            Slice value(v);
+            writer->add_values(&value, 1);
+        }
+        ASSERT_OK(writer->finish(wfile.get(), &meta));
+        ASSERT_OK(wfile->close());
+    }
+    ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(file_name));
+    _opts.read_file = rfile.get();
+    _opts.segment_rows = values.size();
+    auto tablet_index_sp = std::make_shared<TabletIndex>(tablet_index);
+    std::unique_ptr<InvertedReader> reader;
+    ASSERT_OK(BuiltinInvertedReader::create(tablet_index_sp, TYPE_VARCHAR, &reader));
+    BuiltinInvertedIndexPB builtin_meta = meta.indexes(0).builtin_inverted_index();
+    ASSERT_OK(reader->load(_opts, &builtin_meta));
+    InvertedIndexIterator* raw_iter = nullptr;
+    ASSERT_OK(reader->new_iterator(tablet_index_sp, &raw_iter, _opts));
+    std::unique_ptr<InvertedIndexIterator> iter(raw_iter);
+    for (const std::string pattern : {"aa%", "%a%"}) {
+        roaring::Roaring bitmap;
+        Slice query(pattern);
+        ASSERT_OK(iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_WILDCARD_QUERY, &bitmap));
+        ASSERT_EQ(roaring::Roaring({0, 1, 3}), bitmap) << pattern;
     }
 }
 
