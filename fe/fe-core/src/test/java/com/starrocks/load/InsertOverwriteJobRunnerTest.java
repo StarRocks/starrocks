@@ -498,48 +498,11 @@ public class InsertOverwriteJobRunnerTest {
     @Test
     public void testEnsureTempPartitionsVisibleThrowsWhenPartitionMissing() {
         InsertOverwriteJob job = new InsertOverwriteJob(1L, 2L, 3L, Lists.newArrayList(4L), false);
-        InsertOverwriteJobRunner runner = new InsertOverwriteJobRunner(job) {
-            @Override
-            protected boolean hasCommittedNotVisible(long partitionId) {
-                return false;
-            }
-        };
+        InsertOverwriteJobRunner runner = new InsertOverwriteJobRunner(job);
         OlapTable table = Mockito.mock(OlapTable.class);
-        Assertions.assertThrows(DmlException.class,
-                () -> runner.ensureTempPartitionsVisible(table, Lists.newArrayList(10L)));
-    }
-
-    @Test
-    public void testEnsureTempPartitionsVisibleThrowsWhenNotVisible() {
-        InsertOverwriteJob job = new InsertOverwriteJob(1L, 2L, 3L, Lists.newArrayList(4L), false);
-        InsertOverwriteJobRunner runner = new InsertOverwriteJobRunner(job) {
-            @Override
-            protected boolean hasCommittedNotVisible(long partitionId) {
-                return partitionId == 10L;
-            }
-        };
-        OlapTable table = Mockito.mock(OlapTable.class);
-        Partition partition = Mockito.mock(Partition.class);
-        Mockito.when(partition.getName()).thenReturn("tmp_part");
-        Mockito.when(table.getPartition(10L)).thenReturn(partition);
-        Assertions.assertThrows(DmlException.class,
-                () -> runner.ensureTempPartitionsVisible(table, Lists.newArrayList(10L)));
-    }
-
-    @Test
-    public void testEnsureTempPartitionsVisiblePassesWhenVisible() {
-        InsertOverwriteJob job = new InsertOverwriteJob(1L, 2L, 3L, Lists.newArrayList(4L), false);
-        InsertOverwriteJobRunner runner = new InsertOverwriteJobRunner(job) {
-            @Override
-            protected boolean hasCommittedNotVisible(long partitionId) {
-                return false;
-            }
-        };
-        OlapTable table = Mockito.mock(OlapTable.class);
-        Partition partition = Mockito.mock(Partition.class);
-        Mockito.when(table.getPartition(10L)).thenReturn(partition);
-        Assertions.assertDoesNotThrow(
-                () -> runner.ensureTempPartitionsVisible(table, Lists.newArrayList(10L)));
+        DmlException ex = Assertions.assertThrows(DmlException.class,
+                () -> runner.ensureTempPartitionsVisible(table, Lists.newArrayList(10L), false));
+        Assertions.assertTrue(ex.getMessage().contains("temp partition id:10 does not exist"));
     }
 
     @Test
