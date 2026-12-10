@@ -71,17 +71,10 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
         PartitionSourceRanges ranges = new PartitionSourceRanges(request, sources);
         PartitionRows partitionRows = new PartitionRows(request, sources, analyzed, ranges);
         // A partition count the check below would reject is not worth reading the manifests for. An estimate for a
-<<<<<<< HEAD
-        // partly kept partition is only wanted when the per-partition ANALYZE rows cannot estimate it. The bounds of
-        // the other conjuncts' columns over the counted files narrow the ANALYZE distribution to the counted rows.
-        Statistics metadata = ScanStatsPolicy.fileMetadata(request.withPredicateColumnBounds(), sources,
-                applied -> !hasPartitionConjunctNotAbsorbed(request, applied, true),
-=======
         // partly kept partition is only wanted when the per-partition ANALYZE rows cannot estimate it. The bounds of the
         // other conjuncts' columns over the counted files narrow the ANALYZE distribution to the counted rows.
         Statistics metadata = new StatsCollectionRunner(request.withPredicateColumnBounds(), sources, switches)
                 .fileMetadata(applied -> !hasPartitionConjunctNotAbsorbed(request, applied, true),
->>>>>>> 89db0c95b11... [Refactor][RB-1306] Restructure the external table scan statistics code (#73201)
                 partitionRows::cannotAnswer);
         if (metadata == null) {
             metadata = sources.connectorMetadata(request);
