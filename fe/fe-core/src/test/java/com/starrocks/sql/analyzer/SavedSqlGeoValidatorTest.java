@@ -156,6 +156,9 @@ class SavedSqlGeoValidatorTest {
                 + "SELECT id," + scalar + " AS keep_value,wkt AS removable" + BASE);
         analyze("CREATE MATERIALIZED VIEW sync_scalar AS " + query);
         analyze("CREATE FUNCTION f_scalar(wkt STRING) RETURNS " + scalar);
+        analyze("CREATE FUNCTION f_geo(wkt STRING) RETURNS " + geo);
+        reject("CREATE FUNCTION f_geo_array(wkt STRING) RETURNS [" + geo + "]");
+        reject("CREATE FUNCTION f_geo_subscript(wkt STRING) RETURNS [" + geo + "][1]");
         sql.ddl(CREATE_TABLE.formatted(table, column) + TABLE_OPTIONS);
         analyze("ALTER TABLE " + table + " MODIFY COLUMN " + column);
         analyze("ALTER TABLE " + table + " ADD COLUMN " + column.replace("v VARCHAR", "v1 VARCHAR"));
@@ -176,7 +179,8 @@ class SavedSqlGeoValidatorTest {
             sql.ddl("CREATE OR REPLACE VIEW " + nestedView + " AS " + nested);
             analyze("SELECT v FROM " + nestedView);
             analyze("CREATE MATERIALIZED VIEW sync_nested AS " + nested);
-            reject("CREATE FUNCTION bad_f(wkt STRING) RETURNS " + expr);
+            sql.ddl("CREATE OR REPLACE FUNCTION f_nested(wkt STRING) RETURNS " + expr);
+            analyze("SELECT f_nested(wkt)" + BASE);
             reject(CREATE_TABLE.formatted("bad_gc", "v " + generated) + TABLE_OPTIONS);
             reject("ALTER TABLE " + table + " ADD COLUMN added " + generated);
             reject("ALTER TABLE " + table + " ADD COLUMN (added " + generated + ")");
