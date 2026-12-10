@@ -55,7 +55,7 @@ class ChooseCase(object):
             self.sql: List = sql
             self.ori_sql: List = copy.deepcopy(sql)
             self.result: List = result
-            # custom cleanup commands
+            # CLEANUP statements as written, ${uuidN} not replaced; tearDown runs the replaced ones (see _init_data)
             self.cleanup: List = cleanup or []
             # case tags (e.g., @arrow_flight_sql, @sequential)
             self.tags: List = tags or []
