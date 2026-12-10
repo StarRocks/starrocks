@@ -16,6 +16,7 @@
 
 #include <memory>
 
+#include "base/hs_platform.h"
 #include "base/string/volnitsky.h"
 #include "base/utility/defer_op.h"
 #include "exprs/binary_function.h"
@@ -52,7 +53,7 @@ bool LikePredicate::hs_compile_database(const std::string& pattern, LikePredicat
                                         const Slice& slice) {
     hs_database_t* database = nullptr;
     if (hs_compile(pattern.c_str(), HS_FLAG_ALLOWEMPTY | HS_FLAG_DOTALL | HS_FLAG_UTF8 | HS_FLAG_SINGLEMATCH,
-                   HS_MODE_BLOCK, nullptr, &database, &state->compile_err) != HS_SUCCESS) {
+                   HS_MODE_BLOCK, hs_per_row_platform(), &database, &state->compile_err) != HS_SUCCESS) {
         std::stringstream error;
         auto chopped_size = std::min<size_t>(slice.size, 64);
         auto ellipsis = (chopped_size < slice.size) ? "..." : "";
