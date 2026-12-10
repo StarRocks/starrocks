@@ -391,6 +391,15 @@ This topic introduces the following types of BE configurations:
 - Description: The minimum number of threads used for query.
 - Introduced in: -
 
+### gin_like_max_dict_entries_ratio
+
+- Default: 1.0
+- Type: Double
+- Unit: -
+- Is mutable: Yes
+- Description: Cost check for `LIKE` predicates that use a built-in inverted index (`"imp_lib" = "builtin"`) with `"parser" = "none"`. A `LIKE` lookup tests dictionary entries one by one and then reads the rows of every match, which can cost more than evaluating `LIKE` on the column. If the dictionary entries left to test after the n-gram filter (`dict_gram_num`) exceed this ratio times the number of rows the segment still has to scan, the index is not used for this predicate in this segment, and the scan evaluates `LIKE`. The results are the same either way. The `GinSkippedNum` profile counter counts the skipped lookups. Prefix patterns (`'abc%'`), which test no dictionary entry, and `MATCH` are not checked. A negative value turns the check off. With the default, `1.0`, the index is skipped only when there are more dictionary entries to test than rows left to scan.
+- Introduced in: -
+
 ### hdfs_client_enable_hedged_read
 
 - Default: false
