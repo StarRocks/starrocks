@@ -34,12 +34,18 @@
 #include "common/config_rowset_fwd.h"
 #include "common/config_scan_io_fwd.h"
 #include "common/object_pool.h"
+#include "exprs/expr_context.h"
+#include "exprs/expr_executor.h"
+#include "exprs/expr_factory.h"
 #include "fs/fs.h"
 #include "fs/fs_factory.h"
 #include "fs/fs_memory.h"
 #include "fs/remote_read_context.h"
 #include "gen_cpp/tablet_schema.pb.h"
 #include "gtest/gtest.h"
+#include "runtime/descriptor_helper.h"
+#include "runtime/descriptors.h"
+#include "runtime/runtime_state.h"
 #include "storage/chunk_helper.h"
 #include "storage/column_predicate_rewriter.h"
 #include "storage/delta_column_group.h"
@@ -55,6 +61,9 @@
 #include "storage/seek_range.h"
 #include "storage/seek_tuple.h"
 #include "storage/tablet_schema_helper.h"
+#include "storage_primitive/column_expr_predicate.h"
+#include "storage_primitive/zone_map_detail.h"
+#include "testutil/exprs_test_helper.h"
 #include "types/logical_type.h"
 
 namespace starrocks {
@@ -1582,6 +1591,258 @@ TEST_F(SegmentIteratorTest, testCharToVarcharZoneMapFilter) {
 // (c1 = 1 AND (c2 IN (1, 2))) OR (c1 = 2 AND c2 = 3), with bitmap indexes on c1 and c2. The inner OR fails the
 // bitmap selectivity gate (2 of 10 c2 values) while both AND chains pass it, so the outer OR is used and the second
 // chain is fully erased. The residual must still keep that chain, or row 3001 (c1 = 2, c2 = 3) is lost.
+// Expression predicates over (c0 INT, c1 INT, c2 VARCHAR) for the zone map tree that ZonemapPredicatesRewriter builds.
+class ZoneMapTreeTest : public SegmentIteratorTest {
+public:
+    void SetUp() override {
+        SegmentIteratorTest::SetUp();
+        _state.init_instance_mem_tracker();
+        TDescriptorTableBuilder table_builder;
+        TTupleDescriptorBuilder tuple_builder;
+        tuple_builder.add_slot(
+                TSlotDescriptorBuilder().type(TYPE_INT).column_name("c0").column_pos(0).nullable(false).build());
+        tuple_builder.add_slot(
+                TSlotDescriptorBuilder().type(TYPE_INT).column_name("c1").column_pos(1).nullable(false).build());
+        tuple_builder.add_slot(
+                TSlotDescriptorBuilder().string_type(64).column_name("c2").column_pos(2).nullable(false).build());
+        tuple_builder.build(&table_builder);
+        DescriptorTbl* tbl = nullptr;
+        ASSERT_OK(DescriptorTbl::create(&_state, &_pool, table_builder.desc_tbl(), &tbl, /*chunk_size=*/4096));
+        _slots = tbl->get_tuple_descriptor(0)->slots();
+    }
+
+protected:
+    // `c<cid> = value` as an expression predicate. Not monotonic, it has no rewrite for zone maps.
+    const ColumnPredicate* int_eq_expr(ColumnId cid, int32_t value, bool monotonic) {
+        TExpr t_expr;
+        t_expr.nodes.emplace_back(ExprsTestHelper::create_binary_pred_node(TPrimitiveType::INT, TExprOpcode::EQ));
+        t_expr.nodes.emplace_back(ExprsTestHelper::create_slot_expr_node_t<TYPE_INT>(0, _slots[cid]->id(), false));
+        t_expr.nodes.emplace_back(ExprsTestHelper::create_literal<TYPE_INT, int32_t>(value, false));
+        for (auto& node : t_expr.nodes) {
+            node.__set_is_monotonic(monotonic);
+        }
+        return make_expr_pred(t_expr, TYPE_INT, cid);
+    }
+
+    // `c2 MATCH 'error'`.
+    const ColumnPredicate* match_expr(bool monotonic) {
+        TExprNode match;
+        match.node_type = TExprNodeType::MATCH_EXPR;
+        match.__set_opcode(TExprOpcode::MATCH);
+        match.type = gen_type_desc(TPrimitiveType::BOOLEAN);
+        match.num_children = 2;
+        match.is_nullable = false;
+        TExprNode literal;
+        literal.node_type = TExprNodeType::STRING_LITERAL;
+        literal.type = gen_type_desc(TPrimitiveType::VARCHAR);
+        literal.num_children = 0;
+        TStringLiteral string_literal;
+        string_literal.value = "error";
+        literal.__set_string_literal(string_literal);
+        literal.is_nullable = false;
+        TExpr t_expr;
+        t_expr.nodes.emplace_back(match);
+        t_expr.nodes.emplace_back(ExprsTestHelper::create_slot_expr_node_t<TYPE_VARCHAR>(0, _slots[2]->id(), false));
+        t_expr.nodes.emplace_back(literal);
+        for (auto& node : t_expr.nodes) {
+            node.__set_is_monotonic(monotonic);
+        }
+        return make_expr_pred(t_expr, TYPE_VARCHAR, 2);
+    }
+
+    const ColumnPredicate* make_expr_pred(const TExpr& t_expr, LogicalType type, ColumnId cid) {
+        std::vector<ExprContext*> ctxs;
+        CHECK_OK(ExprFactory::create_expr_trees(&_pool, std::vector<TExpr>{t_expr}, &ctxs, &_state));
+        CHECK_OK(ExprExecutor::prepare(ctxs, &_state));
+        CHECK_OK(ExprExecutor::open(ctxs, &_state));
+        ASSIGN_OR_ABORT(ColumnExprPredicate * pred, ColumnExprPredicate::make_column_expr_predicate(
+                                                            get_type_info(type), cid, &_state, ctxs[0], _slots[cid]));
+        return _pool.add(pred);
+    }
+
+    const ColumnPredicate* int_pred(ColumnPredicate* pred) { return _pool.add(pred); }
+
+    PredicateTree zone_map_tree(const PredicateTree& tree) {
+        PredicateTree zone_map_tree;
+        CHECK_OK(ZonemapPredicatesRewriter::rewrite_predicate_tree(&_pool, tree, zone_map_tree));
+        return zone_map_tree;
+    }
+
+    RuntimeState _state;
+    ObjectPool _pool;
+    std::vector<SlotDescriptor*> _slots;
+};
+
+// A MATCH keeps every page whatever the zone map holds: not monotonic, it is not evaluated; monotonic, evaluating it
+// on min/max fails. So leaving it out of the zone map tree changes no result.
+TEST_F(ZoneMapTreeTest, MatchKeepsEveryPage) {
+    for (bool monotonic : {false, true}) {
+        const auto* match = match_expr(monotonic);
+        ASSERT_TRUE(down_cast<const ColumnExprPredicate*>(match)->is_match_expr());
+        EXPECT_TRUE(match->zone_map_filter(ZoneMapDetail(Datum(Slice("a")), Datum(Slice("b")))));
+        EXPECT_TRUE(match->zone_map_filter(ZoneMapDetail(Datum(Slice("x")), Datum(Slice("z")))));
+    }
+}
+
+// Under an AND, a MATCH and a non-monotonic expression without a rewrite are dropped; the rest stay.
+TEST_F(ZoneMapTreeTest, AndDropsLeavesNoZoneMapCanFilter) {
+    const auto type_int = get_type_info(TYPE_INT);
+    PredicateAndNode root;
+    root.add_child(PredicateColumnNode{int_pred(new_column_ge_predicate(type_int, 0, "1"))});
+    root.add_child(PredicateColumnNode{match_expr(false)});
+    root.add_child(PredicateColumnNode{match_expr(true)});
+    root.add_child(PredicateColumnNode{int_eq_expr(1, 5, /*monotonic=*/false)});
+    auto tree = PredicateTree::create(std::move(root));
+
+    auto zm_tree = zone_map_tree(tree);
+    EXPECT_EQ((std::unordered_set<ColumnId>{0}), zm_tree.column_ids());
+    EXPECT_EQ(1, zm_tree.size());
+}
+
+// A monotonic expression is kept (rewritten into `>=` and `<=`): a zone map can drop pages for it.
+TEST_F(ZoneMapTreeTest, KeepsExpressionsAZoneMapCanFilter) {
+    PredicateAndNode root;
+    root.add_child(PredicateColumnNode{int_eq_expr(1, 5, /*monotonic=*/true)});
+    auto tree = PredicateTree::create(std::move(root));
+
+    auto zm_tree = zone_map_tree(tree);
+    EXPECT_EQ((std::unordered_set<ColumnId>{1}), zm_tree.column_ids());
+    EXPECT_EQ(2, zm_tree.size());
+}
+
+// An OR holding a MATCH keeps every page, so it is dropped whole. Dropping only the MATCH would leave `c1 = 5`, which
+// would wrongly drop the pages where only the MATCH holds.
+TEST_F(ZoneMapTreeTest, OrHoldingMatchIsDroppedWhole) {
+    const auto type_int = get_type_info(TYPE_INT);
+    PredicateOrNode match_or;
+    match_or.add_child(PredicateColumnNode{match_expr(false)});
+    match_or.add_child(PredicateColumnNode{int_pred(new_column_eq_predicate(type_int, 1, "5"))});
+    PredicateOrNode plain_or;
+    plain_or.add_child(PredicateColumnNode{int_pred(new_column_eq_predicate(type_int, 1, "6"))});
+    plain_or.add_child(PredicateColumnNode{int_pred(new_column_eq_predicate(type_int, 1, "7"))});
+    PredicateAndNode root;
+    root.add_child(PredicateColumnNode{int_pred(new_column_ge_predicate(type_int, 0, "1"))});
+    root.add_child(std::move(match_or));
+    root.add_child(std::move(plain_or));
+    auto tree = PredicateTree::create(std::move(root));
+
+    auto zm_tree = zone_map_tree(tree);
+    EXPECT_EQ((std::unordered_set<ColumnId>{0, 1}), zm_tree.column_ids());
+    // c0 >= 1, and c1 = 6 OR c1 = 7.
+    EXPECT_EQ(3, zm_tree.size());
+    ASSERT_EQ(1, zm_tree.root().compound_children().size());
+    EXPECT_EQ(2, zm_tree.root().compound_children()[0].num_children());
+}
+
+// Nesting: an AND keeps every page only if all its children do, and an OR if any child does.
+TEST_F(ZoneMapTreeTest, NestedAndOr) {
+    const auto type_int = get_type_info(TYPE_INT);
+    {
+        // OR(AND(MATCH, non-monotonic), c0 = 1): the inner AND keeps every page, so the OR does too.
+        PredicateAndNode useless_and;
+        useless_and.add_child(PredicateColumnNode{match_expr(false)});
+        useless_and.add_child(PredicateColumnNode{int_eq_expr(1, 5, /*monotonic=*/false)});
+        PredicateOrNode outer_or;
+        outer_or.add_child(std::move(useless_and));
+        outer_or.add_child(PredicateColumnNode{int_pred(new_column_eq_predicate(type_int, 0, "1"))});
+        PredicateAndNode root;
+        root.add_child(std::move(outer_or));
+        auto tree = PredicateTree::create(std::move(root));
+
+        EXPECT_TRUE(zone_map_tree(tree).empty());
+    }
+    {
+        // OR(AND(MATCH, c1 = 5), c0 = 1): `c1 = 5` can drop a page for the inner AND, so the OR stays, without the MATCH.
+        PredicateAndNode inner_and;
+        inner_and.add_child(PredicateColumnNode{match_expr(false)});
+        inner_and.add_child(PredicateColumnNode{int_pred(new_column_eq_predicate(type_int, 1, "5"))});
+        PredicateOrNode outer_or;
+        outer_or.add_child(std::move(inner_and));
+        outer_or.add_child(PredicateColumnNode{int_pred(new_column_eq_predicate(type_int, 0, "1"))});
+        PredicateAndNode root;
+        root.add_child(std::move(outer_or));
+        auto tree = PredicateTree::create(std::move(root));
+
+        auto zm_tree = zone_map_tree(tree);
+        EXPECT_EQ((std::unordered_set<ColumnId>{0, 1}), zm_tree.column_ids());
+        EXPECT_EQ(2, zm_tree.size());
+    }
+    {
+        // A root that keeps every page leaves an empty tree.
+        PredicateAndNode root;
+        root.add_child(PredicateColumnNode{match_expr(true)});
+        auto tree = PredicateTree::create(std::move(root));
+
+        EXPECT_TRUE(zone_map_tree(tree).empty());
+    }
+}
+
+// Reading a segment with the zone map tree returns the same rows as reading without one: the dropped OR never dropped a
+// page, and `c0 >= 2048` still drops the first two pages.
+TEST_F(ZoneMapTreeTest, DroppedOrKeepsScanResult) {
+    using namespace starrocks::test;
+
+    std::shared_ptr<TabletSchema> tablet_schema =
+            TabletSchemaBuilder().create(0, false, TYPE_INT, true).create(1, false, TYPE_INT, false).build();
+    auto chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(tablet_schema), 4096);
+    for (int32_t i = 0; i < 4096; i++) {
+        chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(i));
+        chunk->get_column_by_index(1)->as_mutable_ptr()->append_datum(Datum(i % 1024));
+    }
+    auto segment = write_and_open_segment(_fs, kSegmentDir + "/zone_map_tree_dropped_or", tablet_schema, *chunk, 1024);
+    auto vec_schema = VecSchemaBuilder().add(0, "c0", TYPE_INT).add(1, "c1", TYPE_INT).build();
+
+    auto make_tree = [&]() {
+        const auto type_int = get_type_info(TYPE_INT);
+        // c0 >= 2048 AND (c1 = 5 [not monotonic] OR c0 = 3000)
+        PredicateOrNode or_node;
+        or_node.add_child(PredicateColumnNode{int_eq_expr(1, 5, /*monotonic=*/false)});
+        or_node.add_child(PredicateColumnNode{int_pred(new_column_eq_predicate(type_int, 0, "3000"))});
+        PredicateAndNode root;
+        root.add_child(PredicateColumnNode{int_pred(new_column_ge_predicate(type_int, 0, "2048"))});
+        root.add_child(std::move(or_node));
+        return PredicateTree::create(std::move(root));
+    };
+
+    auto scan = [&](bool use_zone_map, OlapReaderStatistics* stats) {
+        SegmentReadOptions seg_opts;
+        seg_opts.fs = _fs;
+        seg_opts.stats = stats;
+        seg_opts.tablet_schema = tablet_schema;
+        seg_opts.pred_tree = make_tree();
+        if (use_zone_map) {
+            seg_opts.pred_tree_for_zone_map = zone_map_tree(seg_opts.pred_tree);
+            EXPECT_EQ((std::unordered_set<ColumnId>{0}), seg_opts.pred_tree_for_zone_map.column_ids());
+        }
+        auto chunk_iter = new_segment_iterator(segment, vec_schema, seg_opts);
+        CHECK_OK(chunk_iter->init_encoded_schema(EMPTY_GLOBAL_DICTMAPS));
+        CHECK_OK(chunk_iter->init_output_schema(std::unordered_set<uint32_t>()));
+        std::vector<int32_t> ids;
+        auto res_chunk = ChunkFactory::new_chunk(chunk_iter->output_schema(), config::vector_chunk_size);
+        while (true) {
+            res_chunk->reset();
+            auto st = chunk_iter->get_next(res_chunk.get());
+            if (st.is_end_of_file()) {
+                break;
+            }
+            CHECK_OK(st);
+            auto id_col = ColumnHelper::cast_to_raw<TYPE_INT>(res_chunk->get_column_by_index(0));
+            for (size_t i = 0; i < res_chunk->num_rows(); i++) {
+                ids.push_back(id_col->get_data()[i]);
+            }
+        }
+        return ids;
+    };
+
+    const std::vector<int32_t> expected{2053, 3000, 3077};
+    OlapReaderStatistics no_zone_map_stats;
+    EXPECT_EQ(expected, scan(false, &no_zone_map_stats));
+    EXPECT_EQ(0, no_zone_map_stats.rows_stats_filtered);
+    OlapReaderStatistics zone_map_stats;
+    EXPECT_EQ(expected, scan(true, &zone_map_stats));
+    EXPECT_EQ(2048, zone_map_stats.rows_stats_filtered);
+}
+
 TEST_F(SegmentIteratorTest, BitmapIndexKeepsPartiallyErasedOr) {
     using namespace starrocks::test;
 

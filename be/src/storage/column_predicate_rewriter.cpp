@@ -595,14 +595,51 @@ Status GlobalDictPredicatesRewriter::rewrite_predicate(ObjectPool* pool, Predica
 // ZonemapPredicatesRewriter
 // ------------------------------------------------------------------------------------
 
+// Whether a zone map can never drop a page for this node: a MATCH, or an expression that is not monotonic and has no
+// rewrite for zone maps, keeps every page (ColumnExprPredicate::zone_map_filter), and so do an AND of such nodes only
+// and an OR holding one. Such a node is left out of the zone map tree: it filters nothing there, and keeping it makes
+// the scan load the column's zone map index, a remote read per segment on shared-data.
+struct ZoneMapUselessChecker {
+    bool operator()(const PredicateColumnNode& node) const {
+        const auto* pred = node.col_pred();
+        if (!pred->is_expr_predicate()) {
+            return false;
+        }
+        const auto* expr_pred = down_cast<const ColumnExprPredicate*>(pred);
+        if (expr_pred->is_match_expr()) {
+            return true;
+        }
+        if (expr_pred->is_monotonic()) {
+            return false;
+        }
+        std::vector<const ColumnExprPredicate*> rewritten;
+        ObjectPool scratch;
+        return expr_pred->try_to_rewrite_for_zone_map_filter(&scratch, &rewritten).ok() && rewritten.empty();
+    }
+    bool operator()(const PredicateAndNode& node) const {
+        return std::all_of(node.children().begin(), node.children().end(),
+                           [this](const auto& child) { return child.visit(*this); });
+    }
+    bool operator()(const PredicateOrNode& node) const {
+        return std::any_of(node.children().begin(), node.children().end(),
+                           [this](const auto& child) { return child.visit(*this); });
+    }
+};
+
 struct ZonemapPredicatesRewriterVisitor {
     template <CompoundNodeType ParentType>
     Status operator()(const PredicateColumnNode& node, PredicateCompoundNode<ParentType>& parent) const {
+        if (ZoneMapUselessChecker{}(node)) {
+            return Status::OK();
+        }
         return ZonemapPredicatesRewriter::_rewrite_predicate(pool, node.col_pred(), parent);
     }
 
     template <CompoundNodeType Type, CompoundNodeType ParentType>
     Status operator()(const PredicateCompoundNode<Type>& node, PredicateCompoundNode<ParentType>& parent) const {
+        if (ZoneMapUselessChecker{}(node)) {
+            return Status::OK();
+        }
         PredicateCompoundNode<Type> new_node;
         for (const auto& child : node.children()) {
             RETURN_IF_ERROR(child.visit(*this, new_node));
