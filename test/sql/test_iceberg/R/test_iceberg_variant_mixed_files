@@ -374,19 +374,19 @@ select count(*), min(id), max(id) from prune where concat(get_variant_string(v, 
 -- !result
 select count(*), min(id), max(id) from prune where get_variant_string(v, '$.s') like 's0029\\%';
 -- result:
-0	NULL	NULL
+0	None	None
 -- !result
 select count(*), min(id), max(id) from prune where concat(get_variant_string(v, '$.s'), '') like 's0029\\%';
 -- result:
-0	NULL	NULL
+0	None	None
 -- !result
 select count(*), min(id), max(id) from prune where get_variant_string(v, '$.s') like 'x%';
 -- result:
-0	NULL	NULL
+0	None	None
 -- !result
 select count(*), min(id), max(id) from prune where concat(get_variant_string(v, '$.s'), '') like 'x%';
 -- result:
-0	NULL	NULL
+0	None	None
 -- !result
 select count(*), min(id), max(id) from prune where get_variant_string(v, '$.s') like '%99';
 -- result:
