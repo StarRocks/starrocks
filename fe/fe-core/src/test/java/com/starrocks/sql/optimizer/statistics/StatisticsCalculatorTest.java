@@ -46,6 +46,7 @@ import com.starrocks.sql.optimizer.base.ColumnRefFactory;
 import com.starrocks.sql.optimizer.base.ColumnRefSet;
 import com.starrocks.sql.optimizer.base.LogicalProperty;
 import com.starrocks.sql.optimizer.operator.AggType;
+import com.starrocks.sql.optimizer.operator.Operator;
 import com.starrocks.sql.optimizer.operator.Projection;
 import com.starrocks.sql.optimizer.operator.logical.LogicalAggregationOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalEsScanOperator;
@@ -704,9 +705,184 @@ public class StatisticsCalculatorTest {
         new StatisticsCalculator(expressionContext, columnRefFactory, optimizerContext).estimatorStats();
 
         // the range leaves a single value: one distinct value
+<<<<<<< HEAD
         ColumnStatistic dateStatistic = expressionContext.getStatistics().getColumnStatistic(date);
         Assertions.assertEquals(lastSeconds, dateStatistic.getMinValue(), 0.001);
         Assertions.assertEquals(1, dateStatistic.getDistinctValuesCount(), 0.001);
+=======
+        ColumnStatistic tsStatistic = expressionContext.getStatistics().getColumnStatistic(ts);
+        Assertions.assertEquals(lastSeconds, tsStatistic.getMinValue(), 0.001);
+        Assertions.assertEquals(1, tsStatistic.getDistinctValuesCount(), 0.001);
+    }
+
+    @Test
+    public void testRemovedRangePartitionPredicateKeepsNdvOfKeptConjuncts() {
+        LogicalIcebergScanOperator scan = icebergScan("partitioned_transforms_db", "t0_day");
+        ColumnRefOperator ts = icebergColumn(scan, "ts");
+        ScalarOperator range = new BinaryPredicateOperator(BinaryType.GE, ts,
+                ConstantOperator.createDatetime(LocalDateTime.of(2024, 1, 1, 0, 0)));
+        ScalarOperator in = new InPredicateOperator(false, ts,
+                ConstantOperator.createDatetime(LocalDateTime.of(2024, 1, 2, 0, 0)),
+                ConstantOperator.createDatetime(LocalDateTime.of(2024, 1, 3, 0, 0)),
+                ConstantOperator.createDatetime(LocalDateTime.of(2024, 1, 4, 0, 0)));
+        ScalarOperator predicate = Utils.compoundAnd(List.of(range, in));
+        scan = new LogicalIcebergScanOperator(scan.getTable(), scan.getColRefToColumnMetaMap(),
+                scan.getColumnMetaToColRefMap(), -1, predicate, TvrTableSnapshot.empty());
+        LogicalIcebergScanOperator finalScan = scan;
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public Statistics getTableStatistics(OptimizerContext session, String catalogName, Table table,
+                                                 Map<ColumnRefOperator, Column> columns,
+                                                 List<PartitionKey> partitionKeys, ScalarOperator predicate,
+                                                 long limit, TvrVersionRange version) {
+                // the row count applies the range only: the IN list stays in the estimate
+                Statistics.Builder builder = Statistics.builder().setOutputRowCount(100000)
+                        .setStatsSource(Statistics.StatsSource.TABLE_METADATA)
+                        .setAppliedConjuncts(List.of(range));
+                finalScan.getOutputColumns().forEach(col -> builder.addColumnStatistic(col,
+                        new ColumnStatistic(1.6e9, 1.71e9, 0.0, 8.0, 1000)));
+                return builder.build();
+            }
+        };
+        GroupExpression groupExpression = new GroupExpression(scan, Lists.newArrayList());
+        groupExpression.setGroup(new Group(0));
+        ExpressionContext expressionContext = new ExpressionContext(groupExpression);
+        new StatisticsCalculator(expressionContext, columnRefFactory, optimizerContext).estimatorStats();
+
+        // the IN list the estimate kept still caps the NDV the removed range leaves
+        Assertions.assertEquals(3, expressionContext.getStatistics().getColumnStatistic(ts).getDistinctValuesCount(),
+                0.001);
+    }
+
+    @Test
+    public void testAnalyzedPartitionRowsDoNotFilterRemovedColumnsTwice() {
+        LogicalIcebergScanOperator scan = icebergScan("partitioned_db", "t1");
+        ColumnRefOperator date = icebergColumn(scan, "date");
+        ScalarOperator predicate = new InPredicateOperator(false, date, ConstantOperator.createVarchar("2020-01-01"),
+                ConstantOperator.createVarchar("2020-01-02"));
+        scan = new LogicalIcebergScanOperator(scan.getTable(), scan.getColRefToColumnMetaMap(),
+                scan.getColumnMetaToColRefMap(), -1, predicate, TvrTableSnapshot.empty());
+        LogicalIcebergScanOperator finalScan = scan;
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public Statistics getTableStatistics(OptimizerContext session, String catalogName, Table table,
+                                                 Map<ColumnRefOperator, Column> columns,
+                                                 List<PartitionKey> partitionKeys, ScalarOperator predicate,
+                                                 long limit, TvrVersionRange version) {
+                // the per-partition ANALYZE rows of the two days, over the whole-table column statistics
+                Statistics.Builder builder = Statistics.builder().setOutputRowCount(100)
+                        .setStatsSource(Statistics.StatsSource.ANALYZE_PARTITIONS)
+                        .setAppliedConjuncts(List.of(finalScan.getPredicate()));
+                finalScan.getOutputColumns().forEach(col -> builder.addColumnStatistic(col,
+                        new ColumnStatistic(Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, 0.0, 10.0, 10000)));
+                return builder.build();
+            }
+        };
+        GroupExpression groupExpression = new GroupExpression(scan, Lists.newArrayList());
+        groupExpression.setGroup(new Group(0));
+        ExpressionContext expressionContext = new ExpressionContext(groupExpression);
+        new StatisticsCalculator(expressionContext, columnRefFactory, optimizerContext).estimatorStats();
+
+        Statistics statistics = expressionContext.getStatistics();
+        // the IN list is not applied to the row count again, and its column keeps the two values it allows
+        Assertions.assertEquals(100, statistics.getOutputRowCount(), 0.001);
+        Assertions.assertEquals(2, statistics.getColumnStatistic(date).getDistinctValuesCount(), 0.001);
+    }
+
+    @Test
+    public void testListPartitionEstimateDoesNotMarkSharedTrue() throws Exception {
+        // A list partition scan whose predicate is only partition conjuncts leaves ConstantOperator.TRUE once they are
+        // removed. Its per-partition estimate must not mark the shared TRUE as estimated: the mark would make a later
+        // scan with an already-applied predicate skip its column refinement.
+        starRocksAssert.withTable("CREATE TABLE `test_list_partition_true` (\n" +
+                "  `k1` int NOT NULL,\n" +
+                "  `v1` int NULL\n" +
+                ") ENGINE=OLAP\n" +
+                "DUPLICATE KEY(`k1`)\n" +
+                "PARTITION BY LIST (k1) (\n" +
+                "PARTITION p1 VALUES IN (\"1\"),\n" +
+                "PARTITION p2 VALUES IN (\"2\"),\n" +
+                "PARTITION p3 VALUES IN (\"3\"),\n" +
+                "PARTITION p4 VALUES IN (\"4\")\n" +
+                ")\n" +
+                "DISTRIBUTED BY HASH(`k1`) BUCKETS 1\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+        OlapTable table = (OlapTable) connectContext.getGlobalStateMgr().getLocalMetastore()
+                .getDb("statistics_test").getTable("test_list_partition_true");
+        table.getPartitions().forEach(partition ->
+                partition.getDefaultPhysicalPartition().getLatestBaseIndex().setRowCount(1000));
+        Partition p1 = table.getPartition("p1");
+        ColumnRefOperator k1 = columnRefFactory.create("k1", IntegerType.INT, false);
+        Column k1Column = table.getColumn("k1");
+        new MockUp<StatisticsCalcUtils>() {
+            @Mock
+            public Map<Long, Statistics> getPartitionStatistics(Operator node, OlapTable olapTable,
+                                                                Map<ColumnRefOperator, Column> columns,
+                                                                Statistics.Builder statistics) {
+                return Map.of(p1.getId(), Statistics.builder().setOutputRowCount(100)
+                        .addColumnStatistic(k1, new ColumnStatistic(1, 1, 0, 4, 1)).build());
+            }
+        };
+        LogicalOlapScanOperator olapScan = new LogicalOlapScanOperator(table, ImmutableMap.of(k1, k1Column),
+                ImmutableMap.of(k1Column, k1), null, -1,
+                new BinaryPredicateOperator(BinaryType.EQ, k1, ConstantOperator.createInt(1)),
+                table.getBaseIndexMetaId(), List.of(p1.getId()), null, false, Lists.newArrayList(),
+                Lists.newArrayList(), Lists.newArrayList(), false);
+        try {
+            GroupExpression groupExpression = new GroupExpression(olapScan, Lists.newArrayList());
+            groupExpression.setGroup(new Group(0));
+            ExpressionContext expressionContext = new ExpressionContext(groupExpression);
+            new StatisticsCalculator(expressionContext, columnRefFactory, optimizerContext).estimatorStats();
+
+            Statistics statistics = expressionContext.getStatistics();
+            Assertions.assertEquals(100, statistics.getOutputRowCount(), 0.001);
+            Assertions.assertEquals(1, statistics.getColumnStatistic(k1).getDistinctValuesCount(), 0.001);
+            Assertions.assertFalse(ConstantOperator.TRUE.isNotEvalEstimate());
+
+            // a later scan whose predicate is TRUE once its applied conjuncts are removed still refines their columns
+            testAnalyzedPartitionRowsDoNotFilterRemovedColumnsTwice();
+        } finally {
+            ConstantOperator.TRUE.setNotEvalEstimate(false);
+        }
+    }
+
+    @Test
+    public void testAnalyzedPartitionRowsAlreadyDropNulls() {
+        LogicalIcebergScanOperator scan = icebergScan("partitioned_db", "t1");
+        ColumnRefOperator date = icebergColumn(scan, "date");
+        // the partition rows of `date = ...` hold no NULL: a kept `date IS NOT NULL` must not apply the
+        // whole-table NULL fraction to them again
+        ScalarOperator predicate = Utils.compoundAnd(
+                new BinaryPredicateOperator(BinaryType.EQ, date, ConstantOperator.createVarchar("2020-01-01")),
+                new IsNullPredicateOperator(true, date));
+        scan = new LogicalIcebergScanOperator(scan.getTable(), scan.getColRefToColumnMetaMap(),
+                scan.getColumnMetaToColRefMap(), -1, predicate, TvrTableSnapshot.empty());
+        LogicalIcebergScanOperator finalScan = scan;
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public Statistics getTableStatistics(OptimizerContext session, String catalogName, Table table,
+                                                 Map<ColumnRefOperator, Column> columns,
+                                                 List<PartitionKey> partitionKeys, ScalarOperator predicate,
+                                                 long limit, TvrVersionRange version) {
+                // the equality is the conjunct the per-partition rows applied; IS NOT NULL is not one they handle
+                Statistics.Builder builder = Statistics.builder().setOutputRowCount(100)
+                        .setStatsSource(Statistics.StatsSource.ANALYZE_PARTITIONS)
+                        .setAppliedConjuncts(List.of(Utils.extractConjuncts(finalScan.getPredicate()).get(0)));
+                finalScan.getOutputColumns().forEach(col -> builder.addColumnStatistic(col,
+                        new ColumnStatistic(Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, 0.99, 10.0, 10000)));
+                return builder.build();
+            }
+        };
+        GroupExpression groupExpression = new GroupExpression(scan, Lists.newArrayList());
+        groupExpression.setGroup(new Group(0));
+        ExpressionContext expressionContext = new ExpressionContext(groupExpression);
+        new StatisticsCalculator(expressionContext, columnRefFactory, optimizerContext).estimatorStats();
+
+        Statistics statistics = expressionContext.getStatistics();
+        Assertions.assertEquals(100, statistics.getOutputRowCount(), 0.001);
+        Assertions.assertEquals(0, statistics.getColumnStatistic(date).getNullsFraction(), 0.001);
+        Assertions.assertEquals(1, statistics.getColumnStatistic(date).getDistinctValuesCount(), 0.001);
+>>>>>>> e7bee3a ([BugFix] Do not mark the shared TRUE constant as estimated in list partition cardinality estimation (#86467))
     }
 
     @Test
