@@ -2063,17 +2063,127 @@ public class ExpressionStatisticsCalculatorTest {
                 .build();
 
         final var in = new InPredicateOperator(col, new ConstantOperator(5, IntegerType.INT));
-        final var notIn = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.NOT, in);
+        final var compoundNotIn = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.NOT, in);
 
-        final var resultIn = ExpressionStatisticCalculator.calculate(in, stats);
-        final var resultNotIn = ExpressionStatisticCalculator.calculate(notIn, stats);
+        final var resultCompoundNotIn = ExpressionStatisticCalculator.calculate(compoundNotIn, stats);
 
-        Assertions.assertTrue(resultIn.getHistogram() == null || resultIn.getHistogram().getMCV().isEmpty());
-        Assertions.assertNotNull(resultNotIn.getHistogram());
-        long trueRows = resultNotIn.getHistogram().getMCV().getOrDefault("1", 0L);
-        long falseRows = resultNotIn.getHistogram().getMCV().getOrDefault("0", 0L);
-        Assertions.assertTrue(trueRows >= 990L);
-        Assertions.assertTrue(falseRows <= 10L);
+        {
+            Assertions.assertNotNull(resultCompoundNotIn.getHistogram());
+            long trueRows = resultCompoundNotIn.getHistogram().getMCV().getOrDefault("1", 0L);
+            long falseRows = resultCompoundNotIn.getHistogram().getMCV().getOrDefault("0", 0L);
+            Assertions.assertTrue(trueRows >= 990L);
+            Assertions.assertTrue(falseRows <= 10L);
+        }
+    }
+
+    @Test
+    public void testInPredicateStatisticsWithNoNulls() {
+        // GIVEN
+        final var col = new ColumnRefOperator(0, IntegerType.BIGINT, "col", true);
+        final var inputNullsFraction = 0;
+        final var colStat = ColumnStatistic.builder() //
+                .setMinValue(0) //
+                .setMaxValue(999_999) //
+                .setDistinctValuesCount(1_000_237) //
+                .setNullsFraction(inputNullsFraction) //
+                .setAverageRowSize(8) //
+                .build();
+        final var statistics = Statistics.builder() //
+                .setOutputRowCount(1_000_000) //
+                .addColumnStatistic(col, colStat) //
+                .build();
+
+
+        final var in = new InPredicateOperator(col, new ConstantOperator(5, IntegerType.INT));
+
+        // WHEN
+        final var inStat = ExpressionStatisticCalculator.calculate(in, statistics);
+
+        // THEN
+        Assertions.assertFalse(inStat.isUnknown());
+        Assertions.assertEquals(0, inStat.getMinValue(), 0.001);
+        Assertions.assertEquals(1, inStat.getMaxValue(), 0.001);
+        Assertions.assertEquals(inputNullsFraction, inStat.getNullsFraction(), 0.001);
+        Assertions.assertEquals(2, inStat.getDistinctValuesCount(), 0.001);
+        Assertions.assertTrue(inStat.getHistogram() == null);
+    }
+
+    @Test
+    public void testInPredicateStatisticsWithNulls() {
+        // GIVEN
+        final var col = new ColumnRefOperator(1, IntegerType.BIGINT, "col", true);
+        final var inputNullsFraction = 0.3;
+        final var colStat = ColumnStatistic.builder() //
+                .setMinValue(0) //
+                .setMaxValue(999_999) //
+                .setDistinctValuesCount(700_000) //
+                .setNullsFraction(inputNullsFraction) //
+                .setAverageRowSize(8) //
+                .build();
+        final var stats = Statistics.builder() //
+                .setOutputRowCount(1_000_000) //
+                .addColumnStatistic(col, colStat) //
+                .build();
+        final var in = new InPredicateOperator(col, new ConstantOperator(5, IntegerType.INT));
+
+        // WHEN
+        final var inStat = ExpressionStatisticCalculator.calculate(in, stats);
+
+        // THEN
+        Assertions.assertFalse(inStat.isUnknown());
+        Assertions.assertEquals(2, inStat.getDistinctValuesCount(), 0.001);
+        Assertions.assertTrue(inStat.getHistogram() == null);
+        Assertions.assertEquals(inputNullsFraction, inStat.getNullsFraction(), 0.001);
+    }
+
+    @Test
+    public void testInPredicateStatisticsWithNullInMatchList() {
+        // GIVEN
+        final var col = new ColumnRefOperator(1, IntegerType.BIGINT, "col", true);
+        final var inputNullsFraction = 0.3;
+        final var colStat = ColumnStatistic.builder() //
+                .setMinValue(0) //
+                .setMaxValue(999_999) //
+                .setDistinctValuesCount(700_000) //
+                .setNullsFraction(inputNullsFraction) //
+                .setAverageRowSize(8) //
+                .build();
+        final var stats = Statistics.builder() //
+                .setOutputRowCount(1_000_000) //
+                .addColumnStatistic(col, colStat) //
+                .build();
+        final var in = new InPredicateOperator(col, ConstantOperator.NULL);
+
+        // WHEN
+        final var inStat = ExpressionStatisticCalculator.calculate(in, stats);
+
+        // THEN
+        Assertions.assertFalse(inStat.isUnknown());
+        Assertions.assertEquals(1, inStat.getDistinctValuesCount(), 0.001);
+        Assertions.assertTrue(inStat.getHistogram() == null);
+        Assertions.assertEquals(1, inStat.getNullsFraction(), 0.001);
+    }
+
+    @Test
+    public void testInPredicateStatisticsWithUnknownStatistics() {
+        // GIVEN
+        final var col = new ColumnRefOperator(1, IntegerType.BIGINT, "col", true);
+        final var colStat = ColumnStatistic.builder().setType(ColumnStatistic.StatisticType.UNKNOWN).build();
+        final var stats = Statistics.builder() //
+                .setOutputRowCount(1_000_000) //
+                .addColumnStatistic(col, colStat) //
+                .build();
+        final var in = new InPredicateOperator(col, new ConstantOperator(5, IntegerType.INT));
+
+        // WHEN
+        final var inStat = ExpressionStatisticCalculator.calculate(in, stats);
+
+        // THEN
+        Assertions.assertFalse(inStat.isUnknown());
+        Assertions.assertEquals(2, inStat.getDistinctValuesCount(), 0.001);
+        Assertions.assertEquals(0, inStat.getMinValue(), 0.001);
+        Assertions.assertEquals(1, inStat.getMaxValue(), 0.001);
+        Assertions.assertTrue(inStat.getHistogram() == null);
     }
 
     @Test
