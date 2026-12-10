@@ -172,9 +172,11 @@ public abstract class SplitAggregateRule extends TransformationRule {
     private boolean canGenerateTwoStageAggregate(CallOperator distinctCall) {
         List<ColumnRefOperator> distinctCols = distinctCall.getColumnRefs();
         List<ScalarOperator> children = distinctCall.getChildren();
-        // 1. multiple cols distinct is not support two stage aggregate
+        // 1. multiple cols distinct is not support two stage aggregate. This also holds for multiple
+        //    arguments that read one column, like count(distinct v, NULL): the multi_distinct_* function of
+        //    the two stage aggregate reads only the first argument.
         // 2. array type col is not support two stage aggregate
-        if (distinctCols.size() > 1 || children.get(0).getType().isComplexType()) {
+        if (distinctCols.size() > 1 || children.size() > 1 || children.get(0).getType().isComplexType()) {
             return false;
         }
 

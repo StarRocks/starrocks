@@ -170,12 +170,24 @@ public class Locker {
     }
 
     /**
+     * Convert a (timeout, unit) pair into the millisecond timeout {@link LockManager#lock} expects.
+     * A positive timeout never rounds down to 0, which {@link LockManager} reads as "wait forever";
+     * 0 and negative values are passed through unchanged so their existing meaning is kept.
+     */
+    private static long toLockTimeoutMs(long timeout, TimeUnit unit) {
+        if (timeout <= 0) {
+            return timeout;
+        }
+        return Math.max(1L, unit.toMillis(timeout));
+    }
+
+    /**
      * Try to acquire the database lock of the given type through {@link LockManager} within the timeout.
      */
     public boolean tryLockDatabase(Long dbId, LockType lockType, long timeout, TimeUnit unit) {
         Preconditions.checkState(dbId != null);
         try {
-            lock(dbId, lockType, timeout);
+            lock(dbId, lockType, toLockTimeoutMs(timeout, unit));
             return true;
         } catch (LockTimeoutException e) {
             return false;
@@ -288,13 +300,14 @@ public class Locker {
         boolean dbLockHeld = false;
         List<Long> ridLockedList = new ArrayList<>();
         boolean success = false;
+        long timeoutMs = toLockTimeoutMs(timeout, unit);
         try {
-            this.lock(dbId, intentionType, timeout);
+            this.lock(dbId, intentionType, timeoutMs);
             dbLockHeld = true;
 
             Collections.sort(tableListClone);
             for (Long rid : tableListClone) {
-                this.lock(rid, lockType, timeout);
+                this.lock(rid, lockType, timeoutMs);
                 ridLockedList.add(rid);
             }
             success = true;

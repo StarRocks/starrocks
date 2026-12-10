@@ -1,0 +1,59 @@
+-- name: test_datetime_partition_predicate_last_second
+CREATE DATABASE db_dt_last_second_${uuid0};
+-- result:
+-- !result
+USE db_dt_last_second_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t_hour_${uuid0} (k INT NOT NULL, ts DATETIME NOT NULL) DUPLICATE KEY(k, ts) PARTITION BY date_trunc('hour', ts) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t_hour_${uuid0} VALUES (1, '2026-02-01 03:00:00'), (2, '2026-02-01 03:59:59'), (3, '2026-02-01 03:59:59.700000'), (4, '2026-02-01 04:00:00');
+-- result:
+-- !result
+SELECT k FROM t_hour_${uuid0} WHERE ts <= '2026-02-01 03:59:59' ORDER BY k;
+-- result:
+1
+2
+-- !result
+SELECT k FROM t_hour_${uuid0} WHERE ts < '2026-02-01 03:59:59.5' ORDER BY k;
+-- result:
+1
+2
+-- !result
+SELECT k FROM t_hour_${uuid0} WHERE ts <= '2026-02-01 03:59:59.999999' ORDER BY k;
+-- result:
+1
+2
+3
+-- !result
+SELECT k FROM t_hour_${uuid0} WHERE ts < '2026-02-01 04:00:00' ORDER BY k;
+-- result:
+1
+2
+3
+-- !result
+SELECT k FROM t_hour_${uuid0} WHERE ts >= '2026-02-01 03:00:00' AND ts <= '2026-02-01 03:59:59' ORDER BY k;
+-- result:
+1
+2
+-- !result
+CREATE TABLE t_range_${uuid0} (k INT NOT NULL, ts DATETIME NOT NULL) DUPLICATE KEY(k) PARTITION BY RANGE(ts) (PARTITION p03 VALUES [('2026-02-01 03:00:00'), ('2026-02-01 04:00:00')), PARTITION p04 VALUES [('2026-02-01 04:00:00'), ('2026-02-01 05:00:00'))) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t_range_${uuid0} VALUES (1, '2026-02-01 03:00:00'), (2, '2026-02-01 03:59:59'), (3, '2026-02-01 03:59:59.700000'), (4, '2026-02-01 04:00:00');
+-- result:
+-- !result
+SELECT k FROM t_range_${uuid0} WHERE ts <= '2026-02-01 03:59:59' ORDER BY k;
+-- result:
+1
+2
+-- !result
+SELECT k FROM t_range_${uuid0} WHERE ts < '2026-02-01 03:59:59.5' ORDER BY k;
+-- result:
+1
+2
+-- !result
+DROP DATABASE db_dt_last_second_${uuid0} FORCE;
+-- result:
+-- !result

@@ -48,7 +48,9 @@ import com.starrocks.connector.RemoteFileInfoSource;
 import com.starrocks.connector.RemoteFileOperations;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.hive.PartitionUpdate.UpdateMode;
+import com.starrocks.connector.statistics.ConnectorPartitionSummary;
 import com.starrocks.connector.statistics.StatisticsUtils;
+import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.metric.ConnectorMetricsMgr;
 import com.starrocks.qe.ConnectContext;
@@ -85,10 +87,12 @@ import org.apache.logging.log4j.Logger;
 
 import java.net.URI;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.stream.Collectors;
 
@@ -232,8 +236,30 @@ public class HiveMetadata implements ConnectorMetadata {
             });
         }
 
-        fileOps.truncateLocations(locations);
-        refreshTable(dbName, hiveTable, null, true);
+        try {
+            fileOps.truncateLocations(locations);
+            refreshTable(dbName, hiveTable, null, true);
+        } finally {
+            // Deleted files are not restored on failure: the other FEs must drop the table either way
+            notifyOthersFeTableChanged(hiveTable);
+        }
+    }
+
+    // A Hive write or DDL (DROP TABLE, ADD PARTITION) logs no edit log entry, so the journal wait of a forwarded
+    // statement does nothing for it: dispatch the asynchronous refresh of the other FEs, which also reaches an FE of
+    // an earlier version, and make them drop the pre-change table before the statement returns, so that a read on
+    // any FE sees the change. An empty partition list refreshes the whole table. Never throws.
+    private void notifyOthersFeTableChanged(HiveTable table, List<String> partitionNames) {
+        // The metastore names, which the other FEs' cache keys use
+        TableName tableName = new TableName(catalogName, table.getCatalogDBName(), table.getCatalogTableName());
+        LOG.info("Tell the other FEs that hive table {}.{}.{} changed, partitions {}", tableName.getCatalog(),
+                tableName.getDb(), tableName.getTbl(), partitionNames);
+        GlobalStateMgr.getCurrentState().notifyOthersFeTableChanged(tableName, partitionNames,
+                Config.external_table_commit_invalidate_other_fe_timeout_ms);
+    }
+
+    private void notifyOthersFeTableChanged(HiveTable table) {
+        notifyOthersFeTableChanged(table, new ArrayList<>());
     }
 
     private List<String> filterTruncatePartitions(TruncateTablePartitionStmt stmt, HiveTable table,
@@ -303,7 +329,17 @@ public class HiveMetadata implements ConnectorMetadata {
             }
 
             hmsOps.dropTable(dbName, tableName);
-            StatisticUtils.dropStatisticsAfterDropTable(hiveTable);
+            try {
+                // The metastore drop only clears this FE's metastore cache: a table re-created at the same location
+                // would otherwise be planned with the dropped table's file lists
+                invalidateTableForRead(dbName, hiveTable);
+                // Before the wait below: the statistics are keyed by name, and a table re-created meanwhile must keep
+                // its own
+                StatisticUtils.dropStatisticsAfterDropTable(hiveTable);
+            } finally {
+                // Otherwise the other FEs keep serving the dropped table, and a table re-created under its name
+                notifyOthersFeTableChanged(hiveTable);
+            }
         }
     }
 
@@ -541,6 +577,77 @@ public class HiveMetadata implements ConnectorMetadata {
         return statistics;
     }
 
+    // Partitions added since ANALYZE read from the metastore on the planning thread at most.
+    static final int MAX_PARTITIONS_ADDED_SINCE_ANALYZE = 100;
+    // Analyzed partitions a table may have for its partition names to be listed on the planning thread: a pruned
+    // scan lists only the names its partition values select, and this lists them all.
+    static final int MAX_ANALYZED_PARTITIONS = 1000;
+
+    // Hive keeps no history, so only partitions added since ANALYZE are told apart: the partitions it did not see,
+    // when the metastore created every one of them after it, add the rows their statistics record. Writes to a
+    // partition ANALYZE saw cannot be told (its modification time also moves for writes that do not change it, and
+    // stays still for files written past the metastore), so the table is never reported unchanged: with no partition
+    // added, or a partition dropped since, an older partition it did not see, or a new one without a row count, the
+    // changes are unknown. The partition names are listed only for a table with at most MAX_ANALYZED_PARTITIONS
+    // analyzed partitions, and only up to MAX_PARTITIONS_ADDED_SINCE_ANALYZE new partitions are read.
+    @Override
+    public TableChangesSince getChangesSinceAnalyze(Table table, TvrVersionRange version, long analyzedAtMillis,
+                                                    long[] analyzedPartitionNameHashes) {
+        if (analyzedPartitionNameHashes == null || !(table instanceof HiveTable) || table.isUnPartitioned()
+                || analyzedPartitionNameHashes.length > MAX_ANALYZED_PARTITIONS) {
+            return TableChangesSince.UNKNOWN;
+        }
+        try {
+            Set<Long> analyzed = new HashSet<>();
+            for (long hash : analyzedPartitionNameHashes) {
+                analyzed.add(hash);
+            }
+            Set<Long> present = new HashSet<>();
+            List<String> added = new ArrayList<>();
+            for (String name : hmsOps.getPartitionKeys(table.getCatalogDBName(), table.getCatalogTableName())) {
+                // ANALYZE names a NULL partition value NULL (ExternalFullStatisticsCollectJob.partitionNameLiteral);
+                // the metastore is still read by its own name
+                String analyzedName = name.contains(HiveMetaClient.PARTITION_NULL_VALUE)
+                        ? PartitionUtil.normalizePartitionName(name, table.getPartitionColumnNames(),
+                                List.of(HiveMetaClient.PARTITION_NULL_VALUE))
+                        : name;
+                long hash = ConnectorPartitionSummary.hashPartitionName(analyzedName);
+                present.add(hash);
+                if (!analyzed.contains(hash)) {
+                    added.add(name);
+                }
+            }
+            if (!present.containsAll(analyzed)) {
+                return TableChangesSince.UNKNOWN;
+            }
+            // with no partition added nothing is told; with too many the metastore is not read on the planning thread
+            if (added.isEmpty() || added.size() > MAX_PARTITIONS_ADDED_SINCE_ANALYZE) {
+                return TableChangesSince.UNKNOWN;
+            }
+            Map<String, Partition> partitions = hmsOps.getPartitionByNames(table, added);
+            long rows = 0;
+            for (String name : added) {
+                Partition partition = partitions.get(name);
+                if (partition == null || partition.getCreateTime() <= 0
+                        || partition.getCreateTime() * 1000 <= analyzedAtMillis) {
+                    return TableChangesSince.UNKNOWN;
+                }
+                // the row count the partition's own parameters record; its column statistics are not needed
+                long partitionRows = partition.getParameters() == null ? -1
+                        : HiveMetastoreApiConverter.toHiveCommonStats(partition.getParameters()).getRowNums();
+                // 0 is also what the metastore keeps for a partition added empty and filled past it
+                if (partitionRows <= 0) {
+                    return TableChangesSince.UNKNOWN;
+                }
+                rows += partitionRows;
+            }
+            return TableChangesSince.appended(rows);
+        } catch (Exception e) {
+            LOG.debug("Failed to read the changes of {} since ANALYZE", table.getName(), e);
+            return TableChangesSince.UNKNOWN;
+        }
+    }
+
     @Override
     public void refreshTable(String srDbName, Table table, List<String> partitionNames, boolean onlyCachedPartitions) {
         if (partitionNames != null && partitionNames.size() > 0) {
@@ -564,6 +671,11 @@ public class HiveMetadata implements ConnectorMetadata {
         }
         hmsOps.invalidateTable(table.getCatalogDBName(), table.getCatalogTableName());
         cacheUpdateProcessor.ifPresent(processor -> processor.invalidateTableForRead(table));
+    }
+
+    @Override
+    public void invalidateCachedTable(String dbName, String tableName) {
+        cacheUpdateProcessor.ifPresent(processor -> processor.invalidateCachedTable(dbName, tableName));
     }
 
     @Override
@@ -608,7 +720,14 @@ public class HiveMetadata implements ConnectorMetadata {
         String writeType = isOverwrite ? "overwrite" : "insert";
         long startMs = System.currentTimeMillis();
         try (Timer ignored = Tracers.watchScope(EXTERNAL, "HIVE.SINK.commit")) {
-            committer.commit(partitionUpdates);
+            try {
+                committer.commit(partitionUpdates);
+            } finally {
+                // Also when the cleanup after the commit fails: the change is published by then
+                if (committer.isCommitted()) {
+                    notifyOthersFeTableChanged(table, committer.getPartitionNamesToRefresh(partitionUpdates));
+                }
+            }
             long totalRows = partitionUpdates.stream().mapToLong(PartitionUpdate::getRowCount).sum();
             long totalBytes = partitionUpdates.stream().mapToLong(PartitionUpdate::getTotalSizeInBytes).sum();
             long totalFiles = partitionUpdates.stream().mapToLong(PartitionUpdate::getFileCount).sum();
@@ -702,6 +821,8 @@ public class HiveMetadata implements ConnectorMetadata {
         HivePartitionWithStats partitionWithStats =
                 new HivePartitionWithStats(partitionString, hivePartition, HivePartitionStats.empty());
         hmsOps.addPartitions(table.getCatalogDBName(), table.getCatalogTableName(), Lists.newArrayList(partitionWithStats));
+        // Otherwise the other FEs keep the cached partition list without the new partition
+        notifyOthersFeTableChanged(table);
     }
 
     public static boolean useMetadataCache() {

@@ -49,7 +49,6 @@ import com.starrocks.type.MapType;
 import com.starrocks.type.StringType;
 import com.starrocks.type.StructField;
 import com.starrocks.type.StructType;
-import com.starrocks.type.UnknownType;
 import com.starrocks.type.VarcharType;
 import com.starrocks.type.VariantType;
 import org.apache.commons.collections4.map.CaseInsensitiveMap;
@@ -89,6 +88,9 @@ public class MockIcebergMetadata implements ConnectorMetadata {
     public static final String MOCKED_UNPARTITIONED_TABLE_NAME0 = "t0";
     public static final String MOCKED_UNPARTITIONED_V2_TABLE_NAME = "t0_v2";
     public static final String MOCKED_UNPARTITIONED_VARIANT_TABLE_NAME = "variant_t0";
+    // A VARIANT column whose name carries a "." -- legal in an Iceberg schema, and the shape that the
+    // extended column's flat identity cannot round trip.
+    public static final String MOCKED_UNPARTITIONED_VARIANT_DOTTED_TABLE_NAME = "variant_dotted_t0";
     public static final String MOCKED_UNPARTITIONED_TABLE_NUMERIC = "t_numeric";
     public static final String MOCKED_UNPARTITIONED_COMPLEX_TABLE_NAME = "t_complex";
     public static final String MOCKED_UNKNOWN_TYPE_TABLE_NAME = "t_unknown_types";
@@ -117,6 +119,8 @@ public class MockIcebergMetadata implements ConnectorMetadata {
     public static final String MOCKED_PARTITIONED_HOUR_TZ_TABLE_NAME = "t0_hour_tz";
     // partition table with partition evolutions
     public static final String MOCKED_PARTITIONED_EVOLUTION_DATE_MONTH_IDENTITY_TABLE_NAME = "t0_date_month_identity_evolution";
+    // like the one above, but identity(ts) is the current spec: files of the month(ts) spec remain
+    public static final String MOCKED_PARTITIONED_EVOLUTION_MONTH_TO_IDENTITY_TABLE_NAME = "t0_month_to_identity_evolution";
 
     private static final List<String> PARTITION_TABLE_NAMES = ImmutableList.of(MOCKED_PARTITIONED_TABLE_NAME1,
             MOCKED_PARTITIONED_V2_TABLE_NAME,
@@ -134,7 +138,8 @@ public class MockIcebergMetadata implements ConnectorMetadata {
                     MOCKED_PARTITIONED_TRUNCATE_TABLE_NAME,
                     MOCKED_PARTITIONED_YEAR_TZ_TABLE_NAME, MOCKED_PARTITIONED_MONTH_TZ_TABLE_NAME,
                     MOCKED_PARTITIONED_DAY_TZ_TABLE_NAME, MOCKED_PARTITIONED_HOUR_TZ_TABLE_NAME,
-                    MOCKED_PARTITIONED_EVOLUTION_DATE_MONTH_IDENTITY_TABLE_NAME);
+                    MOCKED_PARTITIONED_EVOLUTION_DATE_MONTH_IDENTITY_TABLE_NAME,
+                    MOCKED_PARTITIONED_EVOLUTION_MONTH_TO_IDENTITY_TABLE_NAME);
 
     private static final List<String> PARTITION_NAMES_0 = Lists.newArrayList("date=2020-01-01",
             "date=2020-01-02",
@@ -205,6 +210,12 @@ public class MockIcebergMetadata implements ConnectorMetadata {
                 new Schema(required(3, "id", Types.IntegerType.get()),
                         required(4, "v", Types.VariantType.get())),
                 3);
+        registerUnpartitionedTable(icebergTableInfoMap, MOCKED_UNPARTITIONED_VARIANT_DOTTED_TABLE_NAME,
+                ImmutableList.of(new Column("id", IntegerType.INT, true),
+                        new Column("v.a", VariantType.VARIANT, true)),
+                new Schema(required(9, "id", Types.IntegerType.get()),
+                        required(10, "v.a", Types.VariantType.get())),
+                3);
         registerUnpartitionedTable(icebergTableInfoMap, MOCKED_UNPARTITIONED_TABLE_NUMERIC,
                 ImmutableList.of(new Column("id", IntegerType.INT, true),
                         new Column("c1", IntegerType.INT, true),
@@ -267,20 +278,28 @@ public class MockIcebergMetadata implements ConnectorMetadata {
         MOCK_TABLE_MAP.putIfAbsent(MOCKED_UNPARTITIONED_DB_NAME, new CaseInsensitiveMap<>());
         Map<String, IcebergTableInfo> icebergTableInfoMap = MOCK_TABLE_MAP.get(MOCKED_UNPARTITIONED_DB_NAME);
 
-        List<Column> schemas = ImmutableList.of(
-                new Column("id", IntegerType.INT, true),
-                new Column("data", StringType.STRING, true),
-                new Column("geo_col", UnknownType.UNKNOWN_TYPE, true),
-                new Column("geography_col", UnknownType.UNKNOWN_TYPE, true),
-                new Column("ts_nano_col", UnknownType.UNKNOWN_TYPE, true));
-        schemas = addMetaColumns(schemas);
-
         Schema schema = new Schema(
-                required(3, "id", Types.IntegerType.get()),
-                required(4, "data", Types.StringType.get()),
-                required(5, "geo_col", Types.GeometryType.crs84()),
-                required(7, "geography_col", Types.GeographyType.crs84()),
-                required(6, "ts_nano_col", Types.StringType.get()));
+                Types.NestedField.optional(3, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(4, "data", Types.StringType.get()),
+                Types.NestedField.optional(5, "geo_col", Types.GeometryType.of("IGNF:ATI")),
+                Types.NestedField.optional(7, "geography_col", Types.GeographyType.crs84()),
+                Types.NestedField.optional(6, "ts_nano_col", Types.TimestampNanoType.withoutZone()),
+                Types.NestedField.optional(8, "locations", Types.ListType.ofOptional(9, Types.StructType.of(
+                        Types.NestedField.optional(10, "shape", Types.GeographyType.crs84()),
+                        Types.NestedField.optional(11, "label", Types.StringType.get())))),
+                Types.NestedField.optional(12, "geom_scalar", Types.GeometryType.crs84()),
+                Types.NestedField.optional(13, "geom_array", Types.ListType.ofOptional(14, Types.GeometryType.crs84())),
+                Types.NestedField.optional(15, "geom_map",
+                        Types.MapType.ofOptional(16, 17, Types.IntegerType.get(), Types.GeometryType.of("EPSG:3857"))),
+                Types.NestedField.optional(18, "geom_struct", Types.StructType.of(
+                        Types.NestedField.optional(19, "shape", Types.GeometryType.of("EPSG:3857")),
+                        Types.NestedField.optional(20, "label", Types.StringType.get()))),
+                Types.NestedField.optional(21, "geom_locations", Types.ListType.ofOptional(22, Types.StructType.of(
+                        Types.NestedField.optional(23, "shape", Types.GeometryType.crs84()),
+                        Types.NestedField.optional(24, "label", Types.StringType.get())))),
+                Types.NestedField.optional(25, "bad_geom_array",
+                        Types.ListType.ofOptional(26, Types.GeometryType.of("IGNF:ATI"))));
+        List<Column> schemas = addMetaColumns(IcebergApiConverter.toFullSchemas(schema));
         PartitionSpec spec = PartitionSpec.builderFor(schema).build();
         TestTables.TestTable baseTable = TestTables.create(
                 new File(getStarRocksHome() + "/" + MOCKED_UNPARTITIONED_DB_NAME + "/" +
@@ -540,6 +559,24 @@ public class MockIcebergMetadata implements ConnectorMetadata {
                 table.ops().commit(table.ops().current(), evolutionMetaData);
                 return table;
             }
+            case MOCKED_PARTITIONED_EVOLUTION_MONTH_TO_IDENTITY_TABLE_NAME: {
+                PartitionSpec spec =
+                        PartitionSpec.builderFor(schema).month("ts").build();
+                File file = new File(getStarRocksHome() + "/" + MOCKED_PARTITIONED_TRANSFORMS_DB_NAME + "/"
+                        + MOCKED_PARTITIONED_EVOLUTION_MONTH_TO_IDENTITY_TABLE_NAME);
+
+                TestTables.TestTable table = TestTables.create(
+                        file,
+                        MOCKED_PARTITIONED_EVOLUTION_MONTH_TO_IDENTITY_TABLE_NAME,
+                        schema, spec, 1);
+                TableMetadata evolutionMetaData = TableMetadata.buildFrom(table.ops().current())
+                        .setDefaultPartitionSpec(
+                                PartitionSpec.builderFor(table.ops().current().schema()).identity("ts").build())
+                        .build();
+
+                table.ops().commit(table.ops().current(), evolutionMetaData);
+                return table;
+            }
             default: {
                 if (MOCKED_ICEBERG_TABLES.containsKey(tblName)) {
                     MIcebergTable table = MOCKED_ICEBERG_TABLES.get(tblName);
@@ -578,6 +615,7 @@ public class MockIcebergMetadata implements ConnectorMetadata {
                 return Lists.newArrayList("data_trunc=aaaaa", "data_trunc=bbbbb",
                         "data_trunc=ccccc", "data_trunc=ddddd", "data_trunc=eeeee");
             case MOCKED_PARTITIONED_EVOLUTION_DATE_MONTH_IDENTITY_TABLE_NAME:
+            case MOCKED_PARTITIONED_EVOLUTION_MONTH_TO_IDENTITY_TABLE_NAME:
                 return Lists.newArrayList("ts=2024-01-01", "ts_month=2024-01",
                         "ts=2024-02", "ts=2024-03");
             default: {
@@ -841,6 +879,23 @@ public class MockIcebergMetadata implements ConnectorMetadata {
             return new IcebergView(1, MOCKED_ICEBERG_CATALOG_NAME, dbName, viewName, schema,
                     "SELECT 1 as id, 'data' as data, CAST('2024-01-01' as DATE) as date", MOCKED_ICEBERG_CATALOG_NAME, dbName,
                     "view_location", Maps.newHashMap());
+        }
+        // A view defined by Spark/Trino whose body refers to one relation alias with different cases.
+        if (dbName.equalsIgnoreCase("view_db") && viewName.equalsIgnoreCase("mixed_case_alias_view")) {
+            List<Column> schema = Lists.newArrayList(
+                    new Column("id", IntegerType.INT),
+                    new Column("data", StringType.STRING));
+            String def = "SELECT t.id, T.data FROM " + MOCKED_ICEBERG_CATALOG_NAME + "."
+                    + MOCKED_UNPARTITIONED_DB_NAME + "." + MOCKED_UNPARTITIONED_TABLE_NAME0 + " T";
+            return new IcebergView(1, MOCKED_ICEBERG_CATALOG_NAME, dbName, viewName, schema,
+                    def, MOCKED_ICEBERG_CATALOG_NAME, dbName, "view_location", Maps.newHashMap());
+        }
+        // A view that reads a StarRocks native view, see IcebergViewCaseInsensitiveAliasTest.
+        if (dbName.equalsIgnoreCase("view_db") && viewName.equalsIgnoreCase("native_view_reader")) {
+            List<Column> schema = Lists.newArrayList(new Column("v1", IntegerType.BIGINT));
+            return new IcebergView(1, MOCKED_ICEBERG_CATALOG_NAME, dbName, viewName, schema,
+                    "SELECT v1 FROM default_catalog.test.case_sensitive_alias_view",
+                    MOCKED_ICEBERG_CATALOG_NAME, dbName, "view_location", Maps.newHashMap());
         }
         // A pair of mutually-referencing views (cyc_a -> cyc_b -> cyc_a) used to verify cyclic
         // connector-view detection. Each lookup mints a *fresh* id, mirroring

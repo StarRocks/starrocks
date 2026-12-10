@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 description: "提取 FILE 值的 size 字段。"
 sidebar_position: 50
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 import Experimental from '../../../_assets/commonMarkdown/_experimental.mdx'
@@ -11,6 +12,8 @@ import Experimental from '../../../_assets/commonMarkdown/_experimental.mdx'
 <Experimental />
 
 提取 [FILE](../../data-types/other-data-types/FILE.md) 值的 `size` 字段。
+
+该函数自 v4.2.1 起支持。
 
 ## 语法
 

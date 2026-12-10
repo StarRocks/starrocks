@@ -3,11 +3,11 @@ sidebar_position: 70
 displayed_sidebar: docs
 keywords: ['iceberg', 'procedures', 'fast forward', 'cherry pick', 'expire snapshots', 'rewrite data files', 'add files', 'register table', 'rollback to snapshot', 'remove orphan files']
 description: "Iceberg catalog procedures in StarRocks for snapshot management, branch management, data maintenance, and metadata operations."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # Iceberg Procedures
 
-import AutoMetaMaintenance from '../../../_assets/commonMarkdown/auto_meta_maintenance.mdx'
 
 StarRocks Iceberg Catalog supports a variety of procedures for managing Iceberg tables, including snapshot management, branch management, data maintenance, metadata management, and table management.
 
@@ -41,6 +41,8 @@ EXECUTE rollback_to_snapshot(98765);
 
 ### Rollback to timestamp
 
+This procedure is supported from v4.2.1 onwards.
+
 Rolls back the table to the latest snapshot that was committed before the specified timestamp. The timestamp is interpreted in the session time zone.
 
 #### `rollback_to_timestamp` Syntax
@@ -64,6 +66,8 @@ EXECUTE rollback_to_timestamp('2025-01-01 00:00:00');
 ```
 
 ### Set current snapshot
+
+This procedure is supported from v4.2.1 onwards.
 
 Sets the table's current snapshot to the specified snapshot ID. Unlike `rollback_to_snapshot`, the snapshot does not need to be an ancestor of the current snapshot, so you can use it to move the table forward again to a snapshot that was rolled back.
 
@@ -189,6 +193,7 @@ EXECUTE rewrite_data_files
 - Unit: -
 - Type: Double
 - Default: 0.3
+- Introduced in: v4.2.1
 
 ###### `delete_file_threshold`
 
@@ -196,6 +201,7 @@ EXECUTE rewrite_data_files
 - Unit: -
 - Type: Int
 - Default: No limit
+- Introduced in: v4.2.1
 
 ##### `WHERE` clause
 
@@ -316,8 +322,6 @@ Rewrite the data manifests of the current snapshot:
 ALTER TABLE iceberg.sales.order
 EXECUTE rewrite_manifests()
 ```
-
-<AutoMetaMaintenance />
 
 ## Table management
 

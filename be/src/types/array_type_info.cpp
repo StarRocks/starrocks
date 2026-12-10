@@ -28,10 +28,6 @@ public:
 
     ~ArrayTypeInfo() override = default;
 
-    void shallow_copy(void* dest, const void* src) const override {
-        unaligned_store<Collection>(dest, unaligned_load<Collection>(src));
-    }
-
     void deep_copy(void* dest, const void* src, const TypeInfoAllocator* allocator) const override {
         DCHECK_NE(allocator, nullptr);
         Collection dest_value;
@@ -106,8 +102,8 @@ protected:
     }
 
 private:
-    TypeInfoPtr _item_type_info;
-    size_t _item_size;
+    const TypeInfoPtr _item_type_info;
+    const size_t _item_size;
 };
 
 TypeInfoPtr get_array_type_info(const TypeInfoPtr& item_type) {

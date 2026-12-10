@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 hide_table_of_contents: true
 description: "Alphabetical t - z"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # Metrics t through z
@@ -43,6 +44,7 @@ description: "Alphabetical t - z"
 
 - Unit: Count
 - Description: Cumulative number of tablet merge computations on this BE that dropped every primary key index SST of the source tablets, so the merged tablet rebuilds its primary key index from its rowsets on first load. A merge normally carries the source SSTs; it rebuilds only when they cannot be translated into the merged tablet, and the BE then logs an INFO line that names the source tablet, the SST when one is at fault, and the reason. A publish retry that recomputes such a merge counts again.
+- Introduced in: v4.2.1
 
 ## `tablet_reshard_merge_rejected_total`
 

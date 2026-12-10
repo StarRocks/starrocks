@@ -19,17 +19,14 @@ import com.google.common.collect.ImmutableSet;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.common.InternalErrorCode;
-import com.starrocks.common.Pair;
 import com.starrocks.common.QueryDumpLog;
 import com.starrocks.common.QueryPlanLog;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.profile.Tracers;
 import com.starrocks.common.util.DebugUtil;
-import com.starrocks.common.util.SqlCredentialRedactor;
+import com.starrocks.common.util.LogUtil;
 import com.starrocks.connector.ConnectorMetadata;
-import com.starrocks.connector.exception.GlobalDictNotMatchException;
 import com.starrocks.connector.exception.RemoteFileNotFoundException;
-import com.starrocks.connector.statistics.ConnectorTableColumnKey;
 import com.starrocks.lake.LakeMetaVersionNotFoundException;
 import com.starrocks.planner.DeltaLakeScanNode;
 import com.starrocks.planner.HdfsScanNode;
@@ -38,7 +35,6 @@ import com.starrocks.planner.IcebergScanNode;
 import com.starrocks.planner.OlapScanNode;
 import com.starrocks.planner.RangeColocateUnalignedException;
 import com.starrocks.planner.ScanNode;
-import com.starrocks.planner.SlotId;
 import com.starrocks.rpc.RpcException;
 import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
@@ -49,7 +45,6 @@ import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.optimizer.dump.DumpInfo;
 import com.starrocks.sql.optimizer.dump.QueryDumpInfo;
 import com.starrocks.sql.optimizer.dump.QueryDumper;
-import com.starrocks.sql.optimizer.statistics.IRelaxDictManager;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.thrift.TExplainLevel;
@@ -60,7 +55,6 @@ import org.apache.logging.log4j.Logger;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 
@@ -77,8 +71,6 @@ public class ExecuteExceptionHandler {
             handleRpcException((RpcException) e, context);
         } else if (e instanceof StarRocksException) {
             handleUserException((StarRocksException) e, context);
-        } else if (e instanceof GlobalDictNotMatchException) {
-            handleGlobalDictNotMatchException((GlobalDictNotMatchException) e, context);
         } else if (e instanceof LakeMetaVersionNotFoundException) {
             handleLakeMetaVersionNotFound((LakeMetaVersionNotFoundException) e, context);
         } else if (e instanceof RangeColocateUnalignedException) {
@@ -118,10 +110,11 @@ public class ExecuteExceptionHandler {
             try {
                 String sql = originStmt != null ? originStmt.originStmt : "";
                 String queryId = DebugUtil.printId(connectContext.getQueryId());
-                String plan = execPlan.getExplainString(TExplainLevel.COSTS);
+                String plan = execPlan.getExplainStringForLog(TExplainLevel.COSTS);
                 QueryPlanLog.getQueryPlan().log(String.format(
                         "Query failed. queryId=%s, errType=%s, error=%s, sql=%s\n%s",
-                        queryId, errType, errorMsg, SqlCredentialRedactor.redact(sql), plan));
+                        queryId, errType, LogUtil.desensitizeText(errorMsg),
+                        LogUtil.redactSqlForLog(sql, null), plan));
             } catch (Exception e) {
                 LOG.warn("Failed to write plan to fe.plan.log", e);
             }
@@ -214,7 +207,6 @@ public class ExecuteExceptionHandler {
     public static boolean isRetryableStatus(TStatusCode statusCode) {
         return statusCode == TStatusCode.REMOTE_FILE_NOT_FOUND
                 || statusCode == TStatusCode.THRIFT_RPC_ERROR
-                || statusCode == TStatusCode.GLOBAL_DICT_NOT_MATCH
                 || statusCode == TStatusCode.LAKE_META_VERSION_NOT_FOUND;
     }
 
@@ -264,36 +256,6 @@ public class ExecuteExceptionHandler {
         // clear query level metadata cache
         metadata.clear();
         return true;
-    }
-
-    private static void tryTriggerRefreshDictAsync(GlobalDictNotMatchException e, RetryContext context) {
-        Pair<Optional<Integer>, Optional<String>> err = e.extract();
-        if (err.first.isEmpty()) {
-            return;
-        }
-        SlotId slotId = new SlotId(err.first.get());
-        for (ScanNode scanNode : context.execPlan.getScanNodes()) {
-            if (scanNode.getDesc().getSlots().stream().anyMatch(x -> x.getId().equals(slotId))) {
-                String columnName = scanNode.getDesc().getSlot(slotId.asInt()).getColumn().getName();
-                String tableUUID = scanNode.getDesc().getTable().getUUID();
-                IRelaxDictManager.getInstance().invalidTemporarily(tableUUID, columnName);
-                GlobalStateMgr.getCurrentState().getConnectorTableTriggerAnalyzeMgr().
-                        addDictUpdateTask(new ConnectorTableColumnKey(tableUUID, columnName), err.second);
-                return;
-            }
-        }
-    }
-
-    private static void handleGlobalDictNotMatchException(GlobalDictNotMatchException e, RetryContext context)
-            throws Exception {
-        // trigger async collect dict
-        tryTriggerRefreshDictAsync(e, context);
-
-        // rerun without low cardinality optimization
-        ConnectContext connectContext = context.connectContext;
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeOnLake(false);
-        rebuildExecPlan(e, context);
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeOnLake(true);
     }
 
     /**
@@ -383,8 +345,10 @@ public class ExecuteExceptionHandler {
         if (context.retryTime == 0) {
             LOG.warn("Query cancelled by crash of backends or RpcException, [QueryId={}] [SQL={}]",
                     DebugUtil.printId(connectContext.getExecutionId()),
-                    context.parsedStmt.getOrigStmt() == null ? "" : context.parsedStmt.getOrigStmt().originStmt,
-                    e);
+                    LogUtil.desensitizeSql(
+                            context.parsedStmt.getOrigStmt() == null ? "" : context.parsedStmt.getOrigStmt().originStmt,
+                            context.parsedStmt),
+                    LogUtil.desensitize(e));
             logFailedQueryPlan(context.execPlan, connectContext,
                     context.parsedStmt.getOrigStmt(), e.getMessage(), QueryState.ErrType.INTERNAL_ERR);
         }

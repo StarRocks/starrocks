@@ -811,6 +811,9 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
     }
 
     private void onFinished(OlapTable tbl) {
+        // Invalidate lock-free plans first: they read the versions their copies recorded and resolve the layout later,
+        // so a plan that finds the new index has to fail validation and be planned again.
+        tbl.lastSchemaUpdateTime.set(System.nanoTime());
         for (Partition partition : tbl.getPartitions()) {
             for (PhysicalPartition physicalPartition : partition.getSubPartitions()) {
                 MaterializedIndex rollupIndex = physicalPartition.getLatestIndex(rollupIndexMetaId);
@@ -824,7 +827,6 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
             }
         }
         tbl.rebuildFullSchema();
-        tbl.lastSchemaUpdateTime.set(System.nanoTime());
     }
 
     @Override
@@ -920,6 +922,12 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
         try (AutoCloseableLock ignore = new AutoCloseableLock(new Locker(), db.getId(), Lists.newArrayList(tbl.getId()),
                 LockType.WRITE)) {
             addTabletToInvertedIndex(tbl);
+            // A replayed PENDING job may be resumed by the leader before WAITING_TXN is replayed.
+            MaterializedIndexMeta indexMeta = new MaterializedIndexMeta(rollupIndexMetaId, rollupSchema,
+                    rollupSchemaVersion, rollupSchemaHash, rollupShortKeyColumnCount,
+                    TStorageType.COLUMN, rollupKeysType, origStmt);
+            indexMeta.setWhereClause(whereClause);
+            tbl.analyzeRollupIndexMetaBestEffort(indexMeta);
         }
 
         // to make sure that this job will run runPendingJob() again to create the rollup replicas
@@ -968,6 +976,7 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
         try (AutoCloseableLock ignore =
                 new AutoCloseableLock(new Locker(), db.getId(), Lists.newArrayList(tbl.getId()), LockType.WRITE)) {
             addRollupIndexToCatalog(tbl);
+            tbl.analyzeRollupIndexMetaBestEffort(tbl.getIndexMetaByMetaId(rollupIndexMetaId));
         }
 
         // should still be in WAITING_TXN state, so that the alter tasks will be resend again
@@ -1089,7 +1098,8 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
         createReplicaLatch = null;
     }
 
-    private void setColumnsDefineExpr(Map<String, Expr> columnNameToDefineExpr) {
+    static Expr restoreDefineExpressions(OriginStatementInfo origStmt, List<Column> rollupSchema) {
+        Map<String, Expr> columnNameToDefineExpr = MetaUtils.parseColumnNameToDefineExpr(origStmt);
         for (Map.Entry<String, Expr> entry : columnNameToDefineExpr.entrySet()) {
             for (Column column : rollupSchema) {
                 if (column.getName().equalsIgnoreCase(entry.getKey())) {
@@ -1098,6 +1108,7 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
                 }
             }
         }
+        return columnNameToDefineExpr.get(CreateSyncMVStmt.WHERE_PREDICATE_COLUMN_NAME);
     }
 
     @Override
@@ -1115,11 +1126,7 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
             return;
         }
 
-        Map<String, Expr> columnNameToDefineExpr = MetaUtils.parseColumnNameToDefineExpr(origStmt);
-        if (columnNameToDefineExpr.containsKey(CreateSyncMVStmt.WHERE_PREDICATE_COLUMN_NAME)) {
-            whereClause = columnNameToDefineExpr.get(CreateSyncMVStmt.WHERE_PREDICATE_COLUMN_NAME);
-        }
-        setColumnsDefineExpr(columnNameToDefineExpr);
+        whereClause = restoreDefineExpressions(origStmt, rollupSchema);
     }
 
     @Override

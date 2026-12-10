@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 hide_table_of_contents: true
 description: "Alphabetical t - z"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # メトリクス t から z
@@ -43,6 +44,7 @@ description: "Alphabetical t - z"
 
 - 単位: カウント
 - 説明: この BE で、ソースタブレットのプライマリキーインデックス SST をすべて破棄したタブレットマージ処理の累計回数。破棄された場合、マージ後のタブレットは初回ロード時に rowset からプライマリキーインデックスを再構築します。マージは通常ソースの SST を引き継ぎ、それらをマージ後のタブレットに変換できない場合にのみ再構築します。その際 BE は、対象のソースタブレット、問題のある SST（ある場合）、および理由を示す INFO ログを出力します。publish のリトライでこのようなマージが再実行されると、再度カウントされます。
+- 導入バージョン: v4.2.1
 
 ## `tablet_reshard_merge_rejected_total`
 

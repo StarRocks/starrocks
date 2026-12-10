@@ -18,6 +18,7 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.IcebergTable;
+import com.starrocks.common.Config;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.connector.ConnectorProperties;
 import com.starrocks.connector.ConnectorType;
@@ -34,6 +35,8 @@ import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsDeadline;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
@@ -134,9 +137,17 @@ public class IcebergFormatV4ReadTest extends TableTestBase {
                                               boolean columnStatistics) {
         OptimizerContext context = OptimizerFactory.mockContext(new ColumnRefFactory());
         context.getSessionVariable().setEnableIcebergColumnStatistics(columnStatistics);
-        return metadata.getTableStatistics(context, icebergTable(table),
-                Map.of(K1, new Column("k1", INT), K2, new Column("k2", VARCHAR)), null, null, -1,
+        ScanStatsRequest request = new ScanStatsRequest(context, "catalog", icebergTable(table),
+                Map.of(K1, new Column("k1", INT), K2, new Column("k2", VARCHAR)), List.of(), null, -1,
                 TvrTableSnapshot.of(Optional.of(table.currentSnapshot().snapshotId())));
+        // the file-level source; no limit, as these manifests are in no cache
+        long budget = Config.external_scan_stats_planning_budget_ms;
+        Config.external_scan_stats_planning_budget_ms = -1;
+        try {
+            return metadata.planFileStatistics(request).collect(ScanStatsDeadline.NONE);
+        } finally {
+            Config.external_scan_stats_planning_budget_ms = budget;
+        }
     }
 
     private static boolean allManifestsHaveFormat(TestTables.TestTable table, FileFormat format) {
@@ -177,9 +188,9 @@ public class IcebergFormatV4ReadTest extends TableTestBase {
     public void testRowCountFromParquetManifests() {
         TestTables.TestTable table = tableWithDv("tv4_rows", 4);
         IcebergMetadata metadata = newMetadata();
-        // 10 + 6 rows on both statistics paths; the row-count estimate sums data file records and ignores deletes.
-        Assertions.assertEquals(16.0, tableStatistics(metadata, table, false).getOutputRowCount(), 0.001);
-        Assertions.assertEquals(16.0, tableStatistics(metadata, table, true).getOutputRowCount(), 0.001);
+        // 10 + 6 rows on both statistics paths, minus the 4 rows the deletion vector deletes.
+        Assertions.assertEquals(12.0, tableStatistics(metadata, table, false).getOutputRowCount(), 0.001);
+        Assertions.assertEquals(12.0, tableStatistics(metadata, table, true).getOutputRowCount(), 0.001);
     }
 
     @Test
@@ -212,9 +223,9 @@ public class IcebergFormatV4ReadTest extends TableTestBase {
                 f0614, List.of(f0614 + "-dv.puffin"),
                 "/path/to/tv3_to_v4-0615.parquet", List.of(),
                 f0616.location(), List.of(f0616.location() + "-dv.puffin")), plannedFiles(metadata, table, null));
-        // 10 + 6 + 5 rows; the row-count estimate ignores deletes.
-        Assertions.assertEquals(21.0, tableStatistics(metadata, table, false).getOutputRowCount(), 0.001);
-        Assertions.assertEquals(21.0, tableStatistics(metadata, table, true).getOutputRowCount(), 0.001);
+        // 10 + 6 + 5 rows, minus the 5 rows the two deletion vectors delete.
+        Assertions.assertEquals(16.0, tableStatistics(metadata, table, false).getOutputRowCount(), 0.001);
+        Assertions.assertEquals(16.0, tableStatistics(metadata, table, true).getOutputRowCount(), 0.001);
     }
 
     @Test

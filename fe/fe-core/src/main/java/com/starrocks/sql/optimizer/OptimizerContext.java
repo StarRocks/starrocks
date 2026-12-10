@@ -30,6 +30,7 @@ import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.rule.RuleSet;
 import com.starrocks.sql.optimizer.rule.RuleType;
 import com.starrocks.sql.optimizer.rule.tvr.common.TvrOptContext;
+import com.starrocks.sql.optimizer.statistics.scan.ExternalScanStatsCache;
 import com.starrocks.sql.optimizer.task.TaskContext;
 import com.starrocks.sql.optimizer.task.TaskScheduler;
 import com.starrocks.sql.optimizer.transformer.MVTransformerContext;
@@ -88,8 +89,11 @@ public class OptimizerContext {
 
     // source tables count in the query
     private int sourceTablesCount = 0;
+    private boolean materializedViewRefresh = false;
     // see JoinKeyContainmentBound: column id -> upper bound on its distinct values, for join keys unknown on both sides
     private Map<Integer, Double> joinKeyNdvBounds = Map.of();
+    // planning time this query spends reading table metadata for external scan statistics
+    private final ExternalScanStatsCache externalScanStatsCache = new ExternalScanStatsCache();
 
     OptimizerContext(ConnectContext context) {
         this.connectContext = context;
@@ -248,12 +252,24 @@ public class OptimizerContext {
         return tvrOptContext;
     }
 
+    public ExternalScanStatsCache getExternalScanStatsCache() {
+        return externalScanStatsCache;
+    }
+
     public int getSourceTablesCount() {
         return this.sourceTablesCount;
     }
 
     public void setSourceTablesCount(int count) {
         this.sourceTablesCount = count;
+    }
+
+    public boolean isMaterializedViewRefresh() {
+        return materializedViewRefresh;
+    }
+
+    public void setMaterializedViewRefresh(boolean materializedViewRefresh) {
+        this.materializedViewRefresh = materializedViewRefresh;
     }
 
     /**

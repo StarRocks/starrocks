@@ -50,6 +50,7 @@ public abstract class BatchWriteTestBase {
     protected static final String DB_NAME_1 = "batch_write_load_db_1";
     protected static final String TABLE_NAME_1_1 = "batch_write_load_tbl_1_1";
     protected static final String TABLE_NAME_1_2 = "batch_write_load_tbl_1_2";
+    protected static final String TABLE_NAME_1_3 = "batch_write_load_tbl_1_3";
     protected static final String DB_NAME_2 = "batch_write_load_db_2";
     protected static final String TABLE_NAME_2_1 = "batch_write_load_tbl_2_1";
     protected static final String TABLE_NAME_2_2 = "batch_write_load_tbl_2_2";
@@ -77,7 +78,8 @@ public abstract class BatchWriteTestBase {
         starRocksAssert.withDatabase(DB_NAME_1)
                 .useDatabase(DB_NAME_1)
                 .withTable(new MTable(TABLE_NAME_1_1, Arrays.asList("c0 INT", "c1 STRING")))
-                .withTable(new MTable(TABLE_NAME_1_2, Arrays.asList("c0 INT")));
+                .withTable(new MTable(TABLE_NAME_1_2, Arrays.asList("c0 INT")))
+                .withTable(new MTable(TABLE_NAME_1_3, Arrays.asList("c0 INT", "c1 DATETIME DEFAULT CURRENT_TIMESTAMP")));
         starRocksAssert.withDatabase(DB_NAME_2)
                 .useDatabase(DB_NAME_2)
                 .withTable(new MTable(TABLE_NAME_2_1, Arrays.asList("c0 INT", "c1 STRING")))

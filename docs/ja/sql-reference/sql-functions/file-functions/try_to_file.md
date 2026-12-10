@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 description: "STRUCT 式から FILE 値を構築し、フィールド値が無効な行には NULL を返します。"
 sidebar_position: 20
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 import Experimental from '../../../_assets/commonMarkdown/_experimental.mdx'
@@ -11,6 +12,8 @@ import Experimental from '../../../_assets/commonMarkdown/_experimental.mdx'
 <Experimental />
 
 [to_file](to_file.md) と同じフィールド、型、検証ルールを使用して一時的な FILE を構築します。フィールド値が無効な行だけが NULL になり、他の行には影響しません。
+
+この関数は v4.2.1 以降でサポートされています。
 
 ## 構文
 

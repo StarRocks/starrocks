@@ -3,6 +3,7 @@ sidebar_position: 100
 displayed_sidebar: docs
 toc_max_heading_level: 5
 description: "StarRocks supports Paimon catalogs from v3.1 onwards."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 import Beta from '../../_assets/commonMarkdown/_beta.mdx'
@@ -24,7 +25,7 @@ To ensure successful SQL workloads on your Paimon cluster, your StarRocks cluste
 
 ## Usage notes
 
-You can use Paimon catalogs to query data and create or drop Paimon databases and tables. Writing data with INSERT, UPDATE, or DELETE, and creating tables with CREATE TABLE LIKE or CREATE TABLE AS SELECT are not supported.
+You can use Paimon catalogs to query data. From v4.2.1 onwards, you can also create or drop Paimon databases and tables, and write data with INSERT INTO, INSERT OVERWRITE, or CREATE TABLE AS SELECT. UPDATE, DELETE, and CREATE TABLE LIKE are not supported.
 
 ## Paimon to StarRocks data types
 
@@ -702,6 +703,8 @@ DROP Catalog paimon_catalog_fs;
 
 ## Create and drop Paimon databases and tables
 
+This feature is supported from v4.2.1 onwards.
+
 These operations create or drop native Paimon objects. The examples use an existing `paimon_catalog_fs` catalog with its warehouse and storage credentials configured.
 
 ### CREATE DATABASE
@@ -791,7 +794,21 @@ Alternatively, omit the `PRIMARY KEY (id, dt)` clause and add `"primary-key" = "
 
 - `DISTRIBUTED BY`, `ORDER BY`, `ROLLUP`, generated columns, aggregate columns, and `AUTO_INCREMENT` are not supported.
 - Non-NULL column defaults are not supported.
-- `CREATE TABLE LIKE`, `CREATE TABLE AS SELECT`, and writing data with `INSERT`, `UPDATE`, or `DELETE` are not supported.
+- `CREATE TABLE LIKE` and writing data with `UPDATE` or `DELETE` are not supported.
+
+### CREATE TABLE AS SELECT
+
+[CREATE TABLE AS SELECT](../../sql-reference/sql-statements/table_bucket_part_index/CREATE_TABLE_AS_SELECT.md) infers the target columns from the query, creates a Paimon table, and writes the query results using the same rules as `INSERT INTO`. Declare the target partition columns, primary key, and table properties in the statement when needed.
+
+Use a Paimon catalog for the target table. StarRocks rejects a Unified Catalog target before creating the table.
+
+```SQL
+CREATE TABLE paimon_catalog.write_db.orders_copy
+PROPERTIES ("bucket" = "-1", "file.format" = "parquet")
+AS SELECT id, amount FROM paimon_catalog.write_db.orders;
+```
+
+Table creation and snapshot publication are separate operations. If the write fails after creation, StarRocks attempts to drop the target table. With `IF NOT EXISTS`, an existing target is left unchanged. Run Paimon CTAS outside an explicit transaction.
 
 ### DROP TABLE
 
@@ -827,6 +844,43 @@ After dropping the tables in the database, drop the database:
 ```SQL
 DROP DATABASE IF EXISTS paimon_catalog_fs.ddl_demo;
 ```
+
+## Write data to Paimon
+
+This feature is supported from v4.2.1 onwards.
+
+Use `INSERT INTO ... VALUES` or `INSERT INTO ... SELECT` to write to a native file-store table in a Paimon catalog. Append-only tables support `bucket = -1` or a positive fixed bucket count. Primary-key tables require a positive fixed bucket count and the `deduplicate` merge engine. Inserting an existing primary key performs a full-row upsert; it is not a partial update.
+
+```sql
+CREATE DATABASE IF NOT EXISTS paimon_catalog_fs.ddl_demo;
+CREATE TABLE paimon_catalog_fs.ddl_demo.write_demo (
+    id INT NOT NULL,
+    p VARCHAR(32),
+    value VARCHAR(64)
+)
+PARTITION BY (p)
+PROPERTIES ('bucket' = '-1', 'file.format' = 'parquet');
+
+INSERT INTO paimon_catalog_fs.ddl_demo.write_demo VALUES (1, 'a', 'one');
+INSERT INTO paimon_catalog_fs.ddl_demo.write_demo PARTITION (p = 'b')
+SELECT 2, 'two';
+```
+
+An explicit column list and `BY NAME` are supported. For a static partition, omit the partition columns from the input; their position in the native schema does not matter. Omitted nullable columns receive NULL. Required columns must be supplied. If a column has a native Paimon default value, provide its value explicitly: omitting it or using `DEFAULT` is not supported.
+
+`INSERT OVERWRITE` replaces the entire table by default. An explicit `PARTITION` replaces only that partition. With `dynamic_overwrite = true`, an overwrite without an explicit partition replaces only partitions present in the input. An empty full or static overwrite clears its target; an empty dynamic overwrite is a no-op.
+
+:::warning
+
+Avoid specifying the table's reserved NULL partition name as a string in `PARTITION (...)`. Paimon treats the value of `partition.default-name` (`__DEFAULT_PARTITION__` by default) as NULL when resolving the overwrite target. For example, an overwrite with `PARTITION (p = '__DEFAULT_PARTITION__')` and zero input rows can clear the NULL partition. To intentionally overwrite the NULL partition, use `PARTITION (p = NULL)`.
+
+:::
+
+Writes require Parquet data files, and matching FE/BE versions with the native Paimon writer installed. The writer uses the catalog storage credentials. `paimon_reader_mode` selects a reader and does not change the write implementation. Explicit transactions, partial updates, dynamic primary-key buckets, cross-partition primary-key updates, data evolution, row tracking, global indexes, and external data paths are not supported.
+
+Partition columns support boolean, integer, string, and date types. When writing rows, StarRocks rejects partition strings that are empty, contain only whitespace, or match the reserved default partition name. The native SDK cannot preserve these values separately from NULL. Each sink driver defaults to at most 64 active partition/bucket writers and a 256 MiB native/Arrow allocation budget; exceeding a bound fails the statement before publication. The table options `starrocks.paimon.max-active-writers` (1–4096) and `starrocks.paimon.max-writer-memory-bytes` (2 MiB–4 GiB, in bytes) control these bounds. The query memory limit also applies.
+
+Data becomes visible after the FE publishes the native Paimon snapshot. An empty INSERT INTO is a no-op. If the client receives a Paimon commit-outcome-unknown error, reconcile the operation before retrying: the snapshot may already have been published, and retrying an append can duplicate rows. The query profile exposes `PaimonOperationId` and `PaimonPublicationState` for this purpose.
 
 ## View the schema of a Paimon table
 
@@ -875,6 +929,79 @@ You can use one of the following syntaxes to view the schema of a Paimon table:
    ```SQL
    SELECT count(*) FROM <table_name> LIMIT 10;
    ```
+
+### Inspect the planned scan size
+
+This feature is supported from v4.2.1 onwards.
+
+`EXPLAIN VERBOSE` and `EXPLAIN COSTS` include candidate file metrics for each
+Paimon scan node. Plain `EXPLAIN` omits this block:
+
+```text
+0:PaimonScanNode
+   ...
+   avgRowSize=2.0
+   Paimon Scan Metrics:
+     splits=2
+     data_files=3
+     data_file_bytes=12000000000
+     data_file_rows=9000000000
+   limit: 10
+   cardinality: 10
+```
+
+These metrics summarize the splits selected by Paimon's planner, after its
+partition/file pruning and any planning-time limit pruning. They use file
+metadata already loaded for the scan and are independent of reader selection.
+Splitting a file into multiple scan ranges does not multiply its file count,
+bytes, or rows. For global-index splits, the metrics describe the underlying
+candidate files, before applying the index's row ranges.
+
+| Field | Meaning |
+| --- | --- |
+| `splits` | Number of Paimon input splits, before scan-range splitting. |
+| `data_files` | Number of data-file entries across the selected splits. |
+| `data_file_bytes` | Sum of those data files' on-storage sizes, in bytes. |
+| `data_file_rows` | Sum of their metadata record counts, before residual filters, deletion-vector filtering, or primary-key merging. |
+
+An empty scan reports zero. If any split lacks data-file metadata, as can happen
+for system tables, the three file metrics are `-1` (unavailable), rather than
+zero or a partial total. The metrics block is absent before scan planning.
+
+`cardinality` remains the optimizer's estimated output row count, which can be
+reduced by predicates and `LIMIT`. `data_file_rows` is not capped to that output
+estimate. The byte count describes whole candidate data files, excludes
+deletion/index files, and does not account for column projection, page pruning,
+cache hits, or execution stopping early. It is a scan-size signal, not measured
+I/O, output size, or an execution limit. In particular, a small `LIMIT` can still
+select large files.
+
+### Inspect Global Index decisions
+
+This feature is supported from v4.2.1 onwards.
+
+Physical `EXPLAIN` shows the configured Global Index mode, the selected path,
+and the result for each Paimon data scan. For a distributed index that was
+applied, `EXPLAIN VERBOSE` and `EXPLAIN COSTS` include the index details.
+
+```text
+0:PaimonScanNode
+   Paimon Global Index: mode=auto, path=distributed, result=applied
+     index_type=btree, indexed_columns=[id], snapshot_id=5
+     shards=3/3, candidate_row_ids=1
+```
+
+`shards` reports the number of validated shard results and the expected number.
+`candidate_row_ids` counts distinct row IDs returned by the distributed index,
+before residual filters. An empty index result can be `applied` with zero
+candidates. `Paimon Scan Metrics` shows the metadata totals of candidate files.
+
+`sdk_managed` delegates index selection to the Paimon SDK in `local` mode.
+`skipped` means the scan proceeded without a distributed request. In `auto`
+mode, `fallback` means a distributed attempt failed and ordinary Paimon split
+planning succeeded with SDK index evaluation disabled. The detailed plan shows
+the reason for a skip or fallback, and `TRACE VALUES EXTERNAL` provides more
+information about the underlying error.
 
 ## Load data from Paimon
 

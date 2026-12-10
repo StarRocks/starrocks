@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 description: "Extracts the size field of a FILE value."
 sidebar_position: 50
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 import Experimental from '../../../_assets/commonMarkdown/_experimental.mdx'
@@ -11,6 +12,8 @@ import Experimental from '../../../_assets/commonMarkdown/_experimental.mdx'
 <Experimental />
 
 Extracts the `size` field of a [FILE](../../data-types/other-data-types/FILE.md) value.
+
+This function is supported from v4.2.1 onwards.
 
 ## Syntax
 

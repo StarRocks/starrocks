@@ -1,0 +1,245 @@
+// Copyright 2021-present StarRocks, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package com.starrocks.connector.delta;
+
+import com.starrocks.catalog.Column;
+import com.starrocks.common.Config;
+import com.starrocks.common.tvr.TvrTableSnapshot;
+import com.starrocks.connector.GetRemoteFilesParams;
+import com.starrocks.connector.RemoteFileInfo;
+import com.starrocks.connector.RemoteFileInfoSource;
+import com.starrocks.qe.ConnectContext;
+import com.starrocks.sql.optimizer.OptimizerContext;
+import com.starrocks.sql.optimizer.OptimizerFactory;
+import com.starrocks.sql.optimizer.base.ColumnRefFactory;
+import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.statistics.Statistics;
+import com.starrocks.type.IntegerType;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+// The statistics read the add-files of a Delta table as a stream and keep only their aggregate, which a scan derived
+// again in the same query reuses; the scan lists its files on its own, whatever the incremental scan range setting.
+public class DeltaLakeStatisticsEnumerationTest {
+    // 120 adds over 4 commits, a checkpoint, then 3 tail commits of 100 adds
+    private static final int FILES = 120 + 300;
+    private static String path;
+
+    private ConnectContext ctx;
+    private long budget;
+
+    @BeforeAll
+    public static void buildTable() throws Exception {
+        path = DeltaLakePlanningBench.buildTable(120, 7, 30, 3);
+    }
+
+    @BeforeEach
+    public void saveBudget() {
+        budget = Config.delta_lake_scan_stats_planning_budget_ms;
+    }
+
+    @AfterEach
+    public void tearDown() {
+        ConnectContext.remove();
+        Config.delta_lake_scan_stats_planning_budget_ms = budget;
+    }
+
+    private OptimizerContext optimizerContext(boolean incremental) {
+        ctx = new ConnectContext();
+        ctx.setThreadLocalInfo();
+        ctx.getSessionVariable().setEnableConnectorIncrementalScanRanges(incremental);
+        return OptimizerFactory.mockContext(ctx, new ColumnRefFactory());
+    }
+
+    private static Map<ColumnRefOperator, Column> columns(DeltaLakePlanningBench.Env env, OptimizerContext oc) {
+        Map<ColumnRefOperator, Column> columns = new HashMap<>();
+        for (Column c : env.table.getFullSchema()) {
+            columns.put(oc.getColumnRefFactory().create(c.getName(), c.getType(), c.isAllowNull()), c);
+        }
+        return columns;
+    }
+
+    private static Statistics stats(DeltaLakeMetadata metadata, DeltaLakePlanningBench.Env env, OptimizerContext oc,
+                                    Map<ColumnRefOperator, Column> columns) {
+        return metadata.getTableStatistics(oc, env.table, columns, null, null, -1,
+                TvrTableSnapshot.of(env.table.getDeltaSnapshot().getVersion()));
+    }
+
+    private static Statistics stats(DeltaLakeMetadata metadata, DeltaLakePlanningBench.Env env, OptimizerContext oc,
+                                    Map<ColumnRefOperator, Column> columns, ScalarOperator predicate) {
+        return metadata.getTableStatistics(oc, env.table, columns, null, predicate, -1,
+                TvrTableSnapshot.of(env.table.getDeltaSnapshot().getVersion()));
+    }
+
+    private static GetRemoteFilesParams scanParams(DeltaLakePlanningBench.Env env) {
+        return GetRemoteFilesParams.newBuilder()
+                .setTableVersionRange(TvrTableSnapshot.of(env.table.getDeltaSnapshot().getVersion())).build();
+    }
+
+    private static long rowsOf(List<RemoteFileInfo> files) {
+        return files.stream().mapToLong(f -> ((DeltaRemoteFileInfo) f).getFileScanTask().getRecords()).sum();
+    }
+
+    @Test
+    public void testScanListsItsOwnFiles() throws Exception {
+        for (boolean incremental : Arrays.asList(true, false)) {
+            OptimizerContext oc = optimizerContext(incremental);
+            DeltaLakePlanningBench.Env env = DeltaLakePlanningBench.openTable(path);
+            Map<ColumnRefOperator, Column> columns = columns(env, oc);
+            DeltaLakeMetadata metadata = DeltaLakePlanningBench.newMetadata();
+
+            Statistics first = stats(metadata, env, oc, columns);
+
+            RemoteFileInfoSource source = metadata.getRemoteFilesAsync(env.table, scanParams(env));
+            int n = 0;
+            long rows = 0;
+            while (source.hasMoreOutput()) {
+                rows += ((DeltaRemoteFileInfo) source.getOutput()).getFileScanTask().getRecords();
+                n++;
+            }
+            source.close();
+            Assertions.assertEquals(FILES, n);
+            Assertions.assertEquals(rows, (long) first.getOutputRowCount());
+
+            // every listing enumerates again, and returns the same files
+            for (int i = 0; i < 2; i++) {
+                List<RemoteFileInfo> files = metadata.getRemoteFiles(env.table, scanParams(env));
+                Assertions.assertEquals(FILES, files.size());
+                Assertions.assertEquals(rows, rowsOf(files));
+            }
+            ConnectContext.remove();
+        }
+    }
+
+    @Test
+    public void testStatisticsReusedInQuery() throws Exception {
+        OptimizerContext oc = optimizerContext(true);
+        DeltaLakePlanningBench.Env env = DeltaLakePlanningBench.openTable(path);
+        Map<ColumnRefOperator, Column> columns = columns(env, oc);
+        DeltaLakeMetadata metadata = DeltaLakePlanningBench.newMetadata();
+
+        Statistics first = stats(metadata, env, oc, columns);
+        Assertions.assertEquals(Statistics.StatsSource.TABLE_METADATA, first.getStatsSource());
+        // from here on a scan that is not served from the query's statistics gets the defaults
+        Config.delta_lake_scan_stats_planning_budget_ms = 0;
+        // the same scan derived again in the query
+        Statistics again = stats(metadata, env, oc, columns);
+        Assertions.assertEquals(Statistics.StatsSource.TABLE_METADATA, again.getStatsSource());
+        Assertions.assertEquals(first.getOutputRowCount(), again.getOutputRowCount());
+        // another scan of the same snapshot (a self-join without a filter): the same collection, on its own references
+        Map<ColumnRefOperator, Column> other = columns(env, oc);
+        Statistics otherStats = stats(metadata, env, oc, other);
+        Assertions.assertEquals(Statistics.StatsSource.TABLE_METADATA, otherStats.getStatsSource());
+        Assertions.assertEquals(first.getOutputRowCount(), otherStats.getOutputRowCount());
+        Assertions.assertEquals(other.keySet(), otherStats.getColumnStatistics().keySet());
+        // another query is planned from scratch
+        OptimizerContext next = OptimizerFactory.mockContext(ctx, new ColumnRefFactory());
+        Assertions.assertEquals(Statistics.StatsSource.NONE,
+                stats(metadata, env, next, columns(env, next)).getStatsSource());
+    }
+
+    @Test
+    public void testPredicateGroupingKeepsStatisticsApart() throws Exception {
+        OptimizerContext oc = optimizerContext(true);
+        DeltaLakePlanningBench.Env env = DeltaLakePlanningBench.openTable(path);
+        Map<ColumnRefOperator, Column> columns = columns(env, oc);
+        DeltaLakeMetadata metadata = DeltaLakePlanningBench.newMetadata();
+        List<ColumnRefOperator> refs = new ArrayList<>(columns.keySet());
+        ScalarOperator p = new IsNullPredicateOperator(refs.get(0));
+        ScalarOperator q = new IsNullPredicateOperator(refs.get(1));
+        ScalarOperator r = new IsNullPredicateOperator(refs.get(2));
+        // (p OR q) AND r and p OR (q AND r) print alike without their grouping
+        ScalarOperator orFirst = CompoundPredicateOperator.and(CompoundPredicateOperator.or(p, q), r);
+        ScalarOperator andFirst = CompoundPredicateOperator.or(p, CompoundPredicateOperator.and(q, r));
+        Assertions.assertEquals(orFirst.toString(), andFirst.toString());
+
+        Assertions.assertEquals(Statistics.StatsSource.TABLE_METADATA,
+                stats(metadata, env, oc, columns, orFirst).getStatsSource());
+        // from here on a scan that is not served from the query's statistics gets the defaults
+        Config.delta_lake_scan_stats_planning_budget_ms = 0;
+        Assertions.assertEquals(Statistics.StatsSource.TABLE_METADATA,
+                stats(metadata, env, oc, columns, orFirst).getStatsSource());
+        Assertions.assertEquals(Statistics.StatsSource.NONE,
+                stats(metadata, env, oc, columns, andFirst).getStatsSource());
+    }
+
+    @Test
+    public void testRowCountReusedAcrossProjections() throws Exception {
+        OptimizerContext oc = optimizerContext(true);
+        oc.getSessionVariable().setEnableDeltaLakeColumnStatistics(false);
+        DeltaLakePlanningBench.Env env = DeltaLakePlanningBench.openTable(path);
+        DeltaLakeMetadata metadata = DeltaLakePlanningBench.newMetadata();
+        List<Map.Entry<ColumnRefOperator, Column>> all = new ArrayList<>(columns(env, oc).entrySet());
+        Map<ColumnRefOperator, Column> first = Map.of(all.get(0).getKey(), all.get(0).getValue());
+        Map<ColumnRefOperator, Column> second = Map.of(all.get(1).getKey(), all.get(1).getValue());
+
+        Statistics firstStats = stats(metadata, env, oc, first);
+        Assertions.assertEquals(Statistics.StatsSource.TABLE_METADATA, firstStats.getStatsSource());
+        // from here on a scan that is not served from the query's statistics gets the defaults
+        Config.delta_lake_scan_stats_planning_budget_ms = 0;
+        // another projection of the same snapshot (SELECT a ... UNION ALL SELECT b ...): the same row count
+        Statistics secondStats = stats(metadata, env, oc, second);
+        Assertions.assertEquals(Statistics.StatsSource.TABLE_METADATA, secondStats.getStatsSource());
+        Assertions.assertEquals(firstStats.getOutputRowCount(), secondStats.getOutputRowCount());
+        Assertions.assertEquals(second.keySet(), secondStats.getColumnStatistics().keySet());
+    }
+
+    @Test
+    public void testCacheKeyTellsColumnSetsApart() throws Exception {
+        DeltaLakePlanningBench.Env env = DeltaLakePlanningBench.openTable(path);
+        List<Column> joined = List.of(new Column("a,b", IntegerType.INT));
+        List<Column> split = List.of(new Column("a", IntegerType.INT), new Column("b", IntegerType.INT));
+        Assertions.assertNotEquals(DeltaLakeMetadata.statisticsCacheKey(env.table, 1, null, joined, true),
+                DeltaLakeMetadata.statisticsCacheKey(env.table, 1, null, split, true));
+        // without column statistics only the row count is collected: the columns do not matter
+        Assertions.assertEquals(DeltaLakeMetadata.statisticsCacheKey(env.table, 1, null, joined, false),
+                DeltaLakeMetadata.statisticsCacheKey(env.table, 1, null, split, false));
+    }
+
+    @Test
+    public void testBudget() throws Exception {
+        OptimizerContext oc = optimizerContext(true);
+        DeltaLakePlanningBench.Env env = DeltaLakePlanningBench.openTable(path);
+        Map<ColumnRefOperator, Column> columns = columns(env, oc);
+        DeltaLakeMetadata metadata = DeltaLakePlanningBench.newMetadata();
+
+        Config.delta_lake_scan_stats_planning_budget_ms = 0;
+        Assertions.assertEquals(Statistics.StatsSource.NONE, stats(metadata, env, oc, columns).getStatsSource());
+
+        // reading the snapshot's log and checkpoint takes longer than 1.5 ms: the collection gives up
+        Config.delta_lake_scan_stats_planning_budget_ms = 1;
+        Statistics timedOut = stats(metadata, env, oc, columns);
+        Assertions.assertEquals(Statistics.StatsSource.NONE, timedOut.getStatsSource());
+
+        // without a limit the same scan is read in full
+        Config.delta_lake_scan_stats_planning_budget_ms = -1;
+        Statistics full = stats(metadata, env, oc, columns);
+        Assertions.assertEquals(Statistics.StatsSource.TABLE_METADATA, full.getStatsSource());
+        Assertions.assertEquals(rowsOf(metadata.getRemoteFiles(env.table, scanParams(env))),
+                (long) full.getOutputRowCount());
+    }
+}

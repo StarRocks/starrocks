@@ -91,6 +91,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 /**
@@ -131,7 +132,15 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
     private List<Pair<Integer, Long>> customeKafkaPartitionOffsets = null;
     boolean useDefaultGroupId = true;
 
-    private Map<Integer, Long> latestPartitionOffsets = Maps.newHashMap();
+    // written by the scheduler threads that check new data, and read by the rounds and SHOW
+    private Map<Integer, Long> latestPartitionOffsets = Maps.newConcurrentMap();
+    // see calculateCurrentConcurrentTaskNum
+    private int coordinatedInitialParallelism = 1;
+    // Whether a coordinated round of the job asks the source for its latest offsets, of which one runs at a time, see
+    // CoordinatedRoundExecutor.queryLatestOffsets; and what commits the consumer group offsets of the rounds. Runtime
+    // only.
+    private final AtomicBoolean latestOffsetsQueryRunning = new AtomicBoolean();
+    private final ConsumerGroupOffsetCommitter consumerGroupOffsetCommitter = new ConsumerGroupOffsetCommitter();
 
     public KafkaRoutineLoadJob() {
         // for serialization, id is dummy
@@ -291,19 +300,24 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
         writeLock();
         try {
             if (state == JobState.NEED_SCHEDULE) {
+                // A coordinated job runs one task per round over all partitions; it splits the partitions into
+                // instances when the round is scheduled. Its first round starts at once and waits for data there.
+                boolean coordinated = getExecutionMode() == RoutineLoadExecutionMode.COORDINATED;
+                int taskNum = coordinated ? Math.min(currentConcurrentTaskNum, 1) : currentConcurrentTaskNum;
+                long taskScheduleIntervalMs = coordinated ? getLoadIntervalMs() : getClassicTaskSchedIntervalMs();
                 // divide kafkaPartitions into tasks
-                for (int i = 0; i < currentConcurrentTaskNum; i++) {
+                for (int i = 0; i < taskNum; i++) {
                     Map<Integer, Long> taskKafkaProgress = Maps.newHashMap();
                     for (int j = 0; j < currentKafkaPartitions.size(); j++) {
-                        if (j % currentConcurrentTaskNum == i) {
+                        if (j % taskNum == i) {
                             int kafkaPartition = currentKafkaPartitions.get(j);
                             taskKafkaProgress.put(kafkaPartition,
                                     ((KafkaProgress) progress).getOffsetByPartition(kafkaPartition));
                         }
                     }
-                    long timeToExecuteMs = System.currentTimeMillis() + taskSchedIntervalS * 1000;
+                    long timeToExecuteMs = System.currentTimeMillis() + (coordinated ? 0 : taskScheduleIntervalMs);
                     KafkaTaskInfo kafkaTaskInfo = new KafkaTaskInfo(UUIDUtil.genUUID(), this,
-                            taskSchedIntervalS * 1000,
+                            taskScheduleIntervalMs,
                             timeToExecuteMs, taskKafkaProgress, taskTimeoutSecond * 1000);
                     kafkaTaskInfo.setComputeResource(computeResource);
                     routineLoadTaskInfoList.add(kafkaTaskInfo);
@@ -360,9 +374,106 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
         LOG.debug("current concurrent task number is min"
                         + "(partition num: {}, desire task concurrent num: {}, alive be num: {}, config: {})",
                 partitionNum, desireTaskConcurrentNum, aliveNodeNum, Config.max_routine_load_task_concurrent_num);
-        currentTaskConcurrentNum = Math.min(Math.min(partitionNum, Math.min(desireTaskConcurrentNum, aliveNodeNum)),
+        int taskNum = Math.min(Math.min(partitionNum, Math.min(desireTaskConcurrentNum, aliveNodeNum)),
                 Config.max_routine_load_task_concurrent_num);
+        // A coordinated job has one task per round. Its first round splits the partitions into this many instances.
+        coordinatedInitialParallelism = Math.max(taskNum, 1);
+        currentTaskConcurrentNum = getExecutionMode() == RoutineLoadExecutionMode.COORDINATED
+                ? Math.min(taskNum, 1) : taskNum;
         return currentTaskConcurrentNum;
+    }
+
+    // the number of instances the first coordinated round splits the partitions into
+    int getCoordinatedInitialParallelism() {
+        return coordinatedInitialParallelism;
+    }
+
+    /**
+     * Returns the most instances a coordinated round may have: one per partition at most, and no more than the job's
+     * max_concurrency and the task slots of the nodes. A job that sets no max_concurrency gets the per-job limit
+     * max_routine_load_task_concurrent_num, but that limit does not cap a max_concurrency the job sets: a classic job
+     * runs at most one task per node anyway, while a single coordinated job is meant to use the whole cluster when it
+     * is told to, each instance taking a task slot.
+     */
+    int getCoordinatedMaxParallelism(int nodeNum) {
+        int desired = desireTaskConcurrentNum > 0 ? desireTaskConcurrentNum : Config.max_routine_load_task_concurrent_num;
+        long slots = (long) nodeNum * Config.max_routine_load_task_num_per_be;
+        return (int) Math.max(1, Math.min(Math.min(currentKafkaPartitions.size(), desired), slots));
+    }
+
+    /**
+     * Returns the partitions of {@code beginOffsets} that have messages to consume according to the cached latest
+     * offsets; a partition whose latest offset is not known yet is assumed to have some.
+     */
+    List<Integer> getPartitionsWithNewData(Map<Integer, Long> beginOffsets) {
+        List<Integer> partitions = new ArrayList<>();
+        for (Map.Entry<Integer, Long> entry : beginOffsets.entrySet()) {
+            Long latest = latestPartitionOffsets.get(entry.getKey());
+            if (latest == null || latest > entry.getValue()) {
+                partitions.add(entry.getKey());
+            }
+        }
+        return partitions;
+    }
+
+    // starts a query of the latest offsets for a coordinated round, unless one of the job runs already
+    boolean tryStartLatestOffsetsQuery() {
+        return latestOffsetsQueryRunning.compareAndSet(false, true);
+    }
+
+    void endLatestOffsetsQuery() {
+        latestOffsetsQueryRunning.set(false);
+    }
+
+    ConsumerGroupOffsetCommitter getConsumerGroupOffsetCommitter() {
+        return consumerGroupOffsetCommitter;
+    }
+
+    // the messages beyond {@code beginOffsets} in the cached latest offsets
+    long getCachedLag(Map<Integer, Long> beginOffsets) {
+        long lag = 0;
+        for (Map.Entry<Integer, Long> entry : beginOffsets.entrySet()) {
+            Long latest = latestPartitionOffsets.get(entry.getKey());
+            if (latest != null && latest > entry.getValue()) {
+                lag += latest - entry.getValue();
+            }
+        }
+        return lag;
+    }
+
+    // Whether the cached latest offsets are beyond the progress, so the next round can start at once. It runs in the
+    // commit of a round, under the table lock, so it looks up each partition once and stops at the first one behind.
+    @Override
+    boolean hasMoreDataToConsume() {
+        KafkaProgress kafkaProgress = (KafkaProgress) progress;
+        for (Integer partition : currentKafkaPartitions) {
+            Long offset = kafkaProgress.getOffsetByPartition(partition);
+            Long latest = latestPartitionOffsets.get(partition);
+            if (offset != null && latest != null && latest > offset) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // The BE of a task that ran in the classic way commits the task's consumer group offsets itself once its txn
+    // committed. The coordinated rounds before it hand theirs to the committer only after their own commits, which may
+    // come later, and a commit of theirs on its way may reach the group after the BE's: either would move the group
+    // back past the task's offsets, the last consumed ones of its partitions.
+    @Override
+    void onClassicTaskCommitted(TransactionState txnState) {
+        if (!(txnState.getTxnCommitAttachment() instanceof RLTaskTxnCommitAttachment attachment)
+                || !(attachment.getProgress() instanceof KafkaProgress kafkaProgress)) {
+            return;
+        }
+        try {
+            consumerGroupOffsetCommitter.onOffsetsCommittedByNode(new ConsumerGroupOffsetCommitter.Source(brokerList,
+                            topic, snapshotConvertedCustomProperties()), txnState.getTransactionId(),
+                    kafkaProgress.getPartitionIdToOffset());
+        } catch (DdlException e) {
+            LOG.warn("failed to record the consumer group offsets committed by the task of txn {} of routine load "
+                    + "job {}: {}", txnState.getTransactionId(), name, e.getMessage());
+        }
     }
 
     // Through the transaction status and attachment information, to determine whether the progress needs to be updated.
@@ -426,6 +537,36 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
         // add new task
         routineLoadTaskInfoList.add(kafkaTaskInfo);
         return kafkaTaskInfo;
+    }
+
+    @Override
+    RoutineLoadTaskInfo unprotectStartNextRound(long timeToExecuteMs, RoutineLoadTaskInfo round,
+                                                Map<Integer, Long> nextOffsets) {
+        KafkaTaskInfo current = (KafkaTaskInfo) round;
+        KafkaTaskInfo next = new KafkaTaskInfo(timeToExecuteMs, current, nextRoundOffsets(current, nextOffsets),
+                current.getTimeoutMs());
+        next.setComputeResource(round.getComputeResource());
+        round.linkNextRound(next);
+        routineLoadTaskInfoList.add(next);
+        return next;
+    }
+
+    @Override
+    RoutineLoadTaskInfo unprotectRetryRound(long timeToExecuteMs, RoutineLoadTaskInfo previous,
+                                            RoutineLoadTaskInfo aborted) {
+        return unprotectStartNextRound(timeToExecuteMs, previous, ((KafkaTaskInfo) aborted).getPartitionIdToOffset());
+    }
+
+    @Override
+    boolean hasMoreDataBeyond(RoutineLoadTaskInfo round, Map<Integer, Long> nextOffsets) {
+        return getCachedLag(nextRoundOffsets((KafkaTaskInfo) round, nextOffsets)) > 0;
+    }
+
+    // the offsets of every partition of the round where the round after it starts
+    private static Map<Integer, Long> nextRoundOffsets(KafkaTaskInfo round, Map<Integer, Long> nextOffsets) {
+        Map<Integer, Long> offsets = new HashMap<>(round.getPartitionIdToOffset());
+        offsets.putAll(nextOffsets);
+        return offsets;
     }
 
     @Override
@@ -668,6 +809,19 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
         summary.put("committedTaskNum", Long.valueOf(committedTaskNum));
         summary.put("abortedTaskNum", Long.valueOf(abortedTaskNum));
         summary.put("partitionLagTime", new HashMap<>(getRoutineLoadLagTime()));
+        // the mode the job is set to and the way its last round ran, which tells "set" from "really used"
+        CoordinatedRoundState roundState = getCoordinatedRoundState();
+        summary.put("executionMode", getExecutionMode().toPropertyValue());
+        RoutineLoadExecutionMode executionPath = roundState.getLastExecutionPath();
+        if (executionPath != null) {
+            summary.put("executionPath", executionPath.toPropertyValue());
+            summary.put("currentParallelism", roundState.getLastInstanceNum());
+        }
+        if (getExecutionMode() == RoutineLoadExecutionMode.COORDINATED) {
+            summary.put("effectiveLoadIntervalMs",
+                    roundState.getEffectiveIntervalMs(getLoadIntervalMs(), getMaxConsumeDurationMs()));
+            summary.put("consecutiveFailures", roundState.getConsecutiveFailures());
+        }
         Gson gson = new GsonBuilder().disableHtmlEscaping().create();
         return gson.toJson(summary);
     }
@@ -683,7 +837,7 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
     // convertCustomProperties(true) under the same monitor) cannot rebuild the backing HashMap
     // mid-iteration. All RPC paths that need the converted-properties map must go through this
     // helper - direct ImmutableMap.copyOf(convertedCustomProperties) is racy outside the monitor.
-    private ImmutableMap<String, String> snapshotConvertedCustomProperties() throws DdlException {
+    ImmutableMap<String, String> snapshotConvertedCustomProperties() throws DdlException {
         synchronized (this) {
             convertCustomProperties(false);
             return ImmutableMap.copyOf(convertedCustomProperties);

@@ -247,7 +247,9 @@ public final class TabletPreSplitCoordinator {
      * <p>Failures are mapped to {@link PreSplitOutcome.Skipped} with a specific
      * {@link SkipReason} so the load proceeds against the original single tablet:
      * {@link SkipReason#TIMEOUT_PRE_SUBMIT}, {@link SkipReason#SAMPLE_FAILED},
-     * {@link SkipReason#NO_USEFUL_CUTS}, {@link SkipReason#SUBMIT_FAILED}.
+     * {@link SkipReason#NO_USEFUL_CUTS}, {@link SkipReason#SUBMIT_FAILED}. An input smaller than
+     * twice the smaller of {@code tablet_reshard_min_split_size} and the pre-split target size
+     * is skipped as {@link SkipReason#INPUT_TOO_SMALL}.
      *
      * @param activeComputeNodeCount total provisioned compute nodes in the load's warehouse
      *                               (passed to the pipeline's internal tablet-count selector).
@@ -288,6 +290,10 @@ public final class TabletPreSplitCoordinator {
             LOG.info("Pre-split skipped for table {}: pre-submit phase exceeded {}s — {}",
                     table.getName(), preSubmitTimeout.toSeconds(), timeout.getMessage());
             return skipPostEligibility(SkipReason.TIMEOUT_PRE_SUBMIT);
+        } catch (PreSplitSourceUnsupportedException unsupported) {
+            LOG.info("Pre-split skipped for table {}: source unsupported — {}",
+                    table.getName(), unsupported.getMessage());
+            return skipEligibility(unsupported.reason());
         } catch (StarRocksException sampleFailure) {
             LOG.warn("Pre-split skipped for table {}: sampling/planning failed — {}",
                     table.getName(), sampleFailure.getMessage());
@@ -414,13 +420,9 @@ public final class TabletPreSplitCoordinator {
      * the inner helper still updates the latency histogram and bumps the
      * hard-cap counter on timeout.
      *
-     * <p>Used by both load-kind hooks ({@link InsertPreSplitHook} for INSERT and
-     * {@link BrokerLoadPreSplitHook} for Broker Load). Sync-await is deadlock-safe in both
-     * cases — INSERT runs the hook before {@code StatementPlanner.plan()}
-     * begins the load txn; Broker Load defers {@code BrokerLoadJob.beginTxn}
-     * until after the hook returns. In neither case can the reshard daemon's
-     * cleanup-phase {@code isPreviousTransactionsFinished} wait include the
-     * not-yet-allocated load txn.
+     * <p>Used by the INSERT hook ({@link InsertPreSplitHook}), which runs before
+     * {@code StatementPlanner.plan()} begins the load txn. Broker Load waits only for the
+     * layout, through {@link #awaitCombinedJobLayoutReadyAllowingFallback}.
      *
      * @param loadKind      which integration path is calling — supplies the
      *                      operator-facing display name for log messages.
@@ -481,10 +483,12 @@ public final class TabletPreSplitCoordinator {
     }
 
     /**
-     * Dynamic overwrite already owns a transaction. Wait only for its durable writable layout,
-     * so callers on disjoint partitions cannot wait for each other's idle transaction in CLEANING.
+     * Wait only for the job's durable writable layout, not for the end of CLEANING. Dynamic overwrite
+     * calls it because it already owns a transaction, so callers on disjoint partitions cannot wait for
+     * each other's idle transaction in CLEANING. Broker Load calls it because it begins its transaction
+     * only after this returns, and needs nothing from CLEANING.
      * The lease must be the original submitted job's admission lease, never one captured at wait start.
-     * Every exit revokes the idle transaction's cleanup exclusion before the caller replans and writes.
+     * Every exit revokes the idle transaction's cleanup exclusion (if any) before the caller replans and writes.
      */
     public static void awaitCombinedJobLayoutReadyAllowingFallback(
             LoadKind loadKind, OlapTable olapTable, TabletReshardJob combinedJob,
@@ -631,6 +635,39 @@ public final class TabletPreSplitCoordinator {
     }
 
     /**
+     * The input a load needs before pre-split is worth doing: enough to fill two tablets of the size the
+     * sizer aligns to ({@code effectiveMinSize}), that is twice the smaller of
+     * {@code tablet_reshard_min_split_size} and {@link #preSplitTargetSize}. Returns 0 when that size is not
+     * positive, which turns the check off, and saturates at {@code Long.MAX_VALUE}.
+     */
+    @VisibleForTesting
+    static long preSplitFloorBytes(OlapTable table) {
+        long smaller = Math.min(Config.tablet_reshard_min_split_size, preSplitTargetSize(table));
+        if (smaller <= 0) {
+            return 0L;
+        }
+        return smaller > Long.MAX_VALUE / 2 ? Long.MAX_VALUE : 2 * smaller;
+    }
+
+    /**
+     * Whether {@code estimatedBytes} is known and below {@link #preSplitFloorBytes}. An estimate of 0 means
+     * unknown and never skips. When it returns true the skip has already been recorded in the metrics, the
+     * profile and the log.
+     */
+    static boolean skipBelowPreSplitFloor(OlapTable table, long estimatedBytes, String scope) {
+        long floor = preSplitFloorBytes(table);
+        if (floor <= 0 || estimatedBytes <= 0 || estimatedBytes >= floor) {
+            return false;
+        }
+        PreSplitMetrics.recordEligibilitySkip(SkipReason.INPUT_TOO_SMALL);
+        PreSplitProfile.recordOutcome("SKIPPED: " + SkipReason.INPUT_TOO_SMALL);
+        PreSplitProfile.recordEstimatedInputBytes(estimatedBytes);
+        LOG.info("Sample-Based Tablet Pre-Split skipped for table {} ({}): estimated input of {} bytes is below "
+                + "the pre-split floor of {} bytes", table.getName(), scope, estimatedBytes, floor);
+        return true;
+    }
+
+    /**
      * Choose how many tablets to split into, sized against a caller-supplied target-size snapshot:
      * load-time pre-split passes {@link #preSplitTargetSize(OlapTable)} through
      * {@link #selectPreSplitTabletCount}, and the non-load callers that reshape an index outside a load
@@ -720,6 +757,11 @@ public final class TabletPreSplitCoordinator {
      *
      * <p>For each {@link PartitionSamples} entry:
      * <ul>
+     *   <li>If the partition's estimated input is positive but below the floor (twice the smaller of
+     *       {@code tablet_reshard_min_split_size} and the pre-split target size), it is skipped as
+     *       {@link SkipReason#INPUT_TOO_SMALL} before pre-create, unless the estimate may be stale
+     *       ({@link PartitionSamples#estimateMayBeStale}). A load whose every partition is below the floor
+     *       ends as {@link SkipReason#INPUT_TOO_SMALL}.</li>
      *   <li>If {@code !existsInCatalog}, call
      *       {@link com.starrocks.server.LocalMetastore#addPartitions} to
      *       pre-create. If the partition raced into the catalog after the
@@ -841,7 +883,10 @@ public final class TabletPreSplitCoordinator {
         }
 
         if (oldTabletIdToRanges.isEmpty()) {
-            return new PreSplitOutcome.Skipped(SkipReason.NO_USEFUL_CUTS);
+            boolean allBelowFloor = !perPartitionResults.isEmpty() && perPartitionResults.stream().allMatch(
+                    result -> result instanceof PreSplitOutcome.Skipped skipped
+                            && skipped.reason() == SkipReason.INPUT_TOO_SMALL);
+            return new PreSplitOutcome.Skipped(allBelowFloor ? SkipReason.INPUT_TOO_SMALL : SkipReason.NO_USEFUL_CUTS);
         }
 
         // Phase 3: single combined submit. Any synchronous failure here surfaces as
@@ -911,6 +956,10 @@ public final class TabletPreSplitCoordinator {
             boolean temporaryPartition,
             Map<Long, List<TabletRange>> oldTabletIdToRanges) {
         try {
+            if (!entry.estimateMayBeStale()
+                    && skipBelowPreSplitFloor(table, entry.estimatedBytes(), "partition " + entry.partitionName())) {
+                return new PreSplitOutcome.Skipped(SkipReason.INPUT_TOO_SMALL);
+            }
             if (!entry.existsInCatalog()) {
                 // Cheap pre-check: if the partition raced into the catalog since the grouper
                 // snapshot, skip the addPartitions call and record ALREADY_EXISTS. addPartitions

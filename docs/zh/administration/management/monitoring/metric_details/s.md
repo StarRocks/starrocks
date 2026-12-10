@@ -2,9 +2,16 @@
 displayed_sidebar: docs
 hide_table_of_contents: true
 description: "Alphabetical s"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # 指标 s
+
+## `scheduled_tablet_num`
+
+- 单位：计数
+- 类型：瞬时
+- 描述：Leader FE 的 Tablet 调度器正在调度的 Tablet 数量，即处于 Pending 和 Running 状态的 Tablet 总数，包括 BALANCE 和 REPAIR 类型。非 Leader FE 上该指标为 `0`。
 
 ## `schema_change_mem_bytes`
 
@@ -689,7 +696,7 @@ description: "Alphabetical s"
 - 单位：计数
 - 类型：累计
 - 标签：`reason`，跳过原因，取值见下方各表。表中的采样列指目标表的分区列和排序键列。
-- 描述：基于采样的 Tablet 预分裂（Sample-Based Tablet Pre-Split）在 FE 端被资格门拒绝、采样器尚未启动的总次数，按拒绝原因细分。运维可据此一眼定位"预分裂没跑"是哪条具体分支造成的。多分区路径下，本计数器同时记录 grouper 与逐分区复解析阶段抛出的逐分区跳过原因。推导层的跳过同样记在本计数器上，而不是 `tablet_pre_split_sampler_failed`：推导层完全不读取数据，因此采样器从未运行 —— `derivation_failed` 也是如此。
+- 描述：基于采样的 Tablet 预分裂（Sample-Based Tablet Pre-Split）因采样器失败以外的原因被跳过的总次数，按原因细分。大多数原因在采样器启动前记录；逐分区原因和 `input_too_small` 也可能在采样之后记录。运维可据此一眼定位"预分裂没跑"是哪条具体分支造成的。多分区路径下，本计数器同时记录 grouper 与逐分区复解析阶段抛出的逐分区跳过原因。推导层的跳过同样记在本计数器上，而不是 `tablet_pre_split_sampler_failed`：推导层完全不读取数据，因此采样器从未运行 —— `derivation_failed` 也是如此。采样器启动后才发现无法读取的 Broker Load 源文件，也记在本计数器上，原因为 `unsupported_load_source`。
 
 所有导入都可能记录的取值：
 
@@ -704,9 +711,13 @@ description: "Alphabetical s"
 | `metadata_not_resolved` | 找不到目标分区或它的基础索引，通常是导入期间有 ALTER 在执行。 |
 | `multiple_base_index_tablets` | 分区的基础索引已有多个 tablet，重复导入同一分区时很常见。 |
 | `partition_not_empty` | 分区中已有数据。 |
-| `source_missing_sampled_column` | 导入中没有某个采样列对应的源列或字面量，例如 `FILES()` 的文件里没有该列，或 INSERT 的目标列清单省略了它。 |
-| `unsupported_sampled_projection` | 某个采样列来自采样器无法重现的表达式（如 `from_unixtime(ts)` 或 NULL），或来自类型下推时按其他列类型读取的 `FILES()` 列。 |
+| `source_missing_sampled_column` | 导入中没有某个采样列对应的源列或字面量，例如 `FILES()` 的文件里没有该列，INSERT 的目标列清单省略了它，或 Broker Load 没有导入某个无默认值的 NOT NULL 列。 |
+| `unsupported_sampled_projection` | 某个采样列来自采样器无法重现的表达式（如 `from_unixtime(ts)` 或 NULL），来自类型下推时按其他列类型读取的 `FILES()` 列，或来自列名中含有反引号的源列。Broker Load 在以下情况也会记录该原因：采样列由 `SET` 表达式计算，或被 `SET` 表达式读取；同一采样列在一个 `data_desc` 中导入，在另一个中取默认值；某个采样列未导入，而本次导入是部分更新，或该列是自增列、默认值是 `now()` 这类表达式，或是没有默认值的可空分区列。 |
 | `unsupported_generated_column` | 某个采样列是采样器无法计算的生成列。FE 日志会记录列名和具体原因。 |
+| `unsupported_source_shape` | INSERT 已开启预分裂（会话变量 `enable_tablet_pre_split` 已开启，且 FE 参数 `enable_tablet_pre_split_for_insert_from_files` 和 `enable_tablet_pre_split_for_insert_from_table` 至少开启一个）且目标表符合条件，但采样器无法读取该 INSERT 的查询。向非分区表或手动 Range 分区表执行普通 INSERT 时，还要求本次可写入的分区中至少有一个没有数据且只有一个 tablet；对非分区表执行 INSERT OVERWRITE 时，要求其临时分区满足这一条件。不满足时改为计入对应的分区原因（如 `partition_not_empty`）。预分裂本就不会处理的语句不计入此项：写入手动 List 分区表或按表达式手动创建 Range 分区的表的 INSERT、对非分区表指定分区的普通 INSERT，以及目标列清单省略了排序键中某个非生成列的 INSERT。采样器只支持直接从 `FILES()` 或单张表读数据的单个简单 SELECT，带 UNION、JOIN、CTE、FROM 子查询、DISTINCT、GROUP BY、HAVING、ORDER BY、LIMIT 等的查询，以及整体加了括号的查询，都计入此项。物化视图刷新时执行的 INSERT OVERWRITE 按同样的规则计入，增量物化视图除外。不计入的情况：`INSERT ... VALUES`、不带 FROM 的 SELECT，以及只由这些构成的子查询或集合运算（如 UNION ALL）。在 FROM 中读取 CTE 的查询，即使 CTE 里只有这类数据，也会计入。 |
+| `unsupported_load_filter` | Broker Load 的 `WHERE` 条件在采样时无法得到与导入相同的结果，例如条件中引用了由 `SET` 计算的列或取默认值的列，引用了同时被 `SET` 表达式读取的列，含有 DATE、DATETIME 或二进制字面量（例如 `DATE '2026-01-01'`），含有转换为 DECIMALV2 等类型的 `CAST`（采样时会被读成另一种类型），在开启 `enable_large_in_predicate` 时 `IN` 列表的值个数达到提交导入的会话或内部采样查询的 `large_in_predicate_threshold`（采样查询使用全局值，除非 warehouse 或 `root` 用户另有设置），某个 `data_desc` 的 `WHERE` 条件不是 BOOLEAN 表达式，或结果取决于当前时间或会话设置（例如调用 `current_date()`、`upper()`，把 TIME 值转换为日期，用 `=`、`!=` 或 `IN` 比较字符串和数值，比较字符串和 DECIMAL 或浮点数值，对 DECIMAL 值做算术运算，或读取 STRUCT 值）。 |
+| `unsupported_load_source` | 采样器无法像导入那样读取 Broker Load 的源文件。在采样开始前记录的情况：同一张表既有不指定分区的 `data_desc`，又有指定分区的 `data_desc`。在 `data_tier` 准备采样查询时记录的情况：导入通过 Broker 读取文件；`data_desc` 未指定 `FORMAT AS`；文件格式不是 Parquet、ORC 或 CSV；文件扩展名使导入按声明以外的格式读取该文件；各 `data_desc` 的格式、`COLUMNS FROM PATH` 或 CSV 解析参数不一致，或采样读取的某个 Parquet、ORC 列在各 `data_desc` 中大小写写法不同；`COLUMNS FROM PATH` 的列名含有逗号，或以空格开头或结尾；文件路径无法原样交给 `FILES()` 读取，例如含有逗号、`*` 或 `?`；`WITH BROKER` 中某个属性与 `FILES()` 用来决定读取哪些文件、行或列的参数同名（不区分大小写），例如 `path`、`format` 或 `list_files_only`，或其中有两个属性的名称只有大小写不同；排序键列，或作为排序键的生成列所引用的列，取自文件路径，而采样只读取部分文件（List 分区表中每个分区只列一个值时，其分区列除外）；某个采样查询读取的排序键列和分区列都取自文件路径或默认值，没有一列从文件中读取（只被 `WHERE` 条件读取的列不计在内）；导入从文件读取的列中，有的列名含有反引号；采样用到的列是 DECIMALV2 等类型，按其 SQL 写法读回时会变成另一种类型。只有 `meta_tier` 无法根据 Parquet、ORC row-group 统计完成采样时（例如带有 `WHERE` 条件、通过 Broker 读取文件，或排序键列取自文件路径或默认值），才会使用 `data_tier`；由 `meta_tier` 完成采样的导入不会记录这些原因。 |
+| `input_too_small` | 预估输入量低于阈值，即 `tablet_reshard_min_split_size` 与预分裂目标 tablet 大小（见 `tablet_pre_split_target_size`）中较小值的两倍。此时跳过预分裂，导入照常进行。采样前先按整次导入的预估量判断。非分区表在数据层采样后，还会按基础索引的采样估算再判断一次。分区表按每个目标分区的预估量逐个判断，语句显式指定分区时也是如此，只有低于阈值的分区跳过预分裂。预估值为 0 表示数据量未知，不会被判为低于阈值。`INSERT INTO ... SELECT` 读取内表时，如果该表的数据量统计尚未包含最近一次导入的数据，也不按阈值判断。推导分裂点的物化视图刷新不做这项判断。 |
 
 一次导入写多个分区时，逐分区记录的取值：
 
@@ -742,7 +753,7 @@ description: "Alphabetical s"
 - 单位：计数
 - 类型：累计
 - 标签：`reason` — 资格门通过后的失败类别（SkipReason 的小写形式），取值之一：`sample_failed`（采样执行器抛错）、`timeout_pre_submit`（采样 + 规划 + 构建阶段超出 `tablet_pre_split_pre_submit_timeout_seconds`）、`submit_failed`（`TabletReshardJobMgr` 拒绝接纳 —— 仅限采样层；推导层的同一次拒绝记在 `tablet_pre_split_eligibility_skipped` 下，因为采样器从未运行）、`pre_create_failed`（多分区路径：`LocalMetastore.addPartitions` 在预建目标分区时抛错 —— 该单个分区会被踢出合并提交并回退到 BE 运行时自动建分区，同载入中的其他分区继续推进，同时计入 `tablet_pre_split_sampler_failed{reason=pre_create_failed}`）。
-- 描述：采样器尝试但未能产出已接纳的 reshard 作业的总次数，按原因细分。与 `tablet_pre_split_eligibility_skipped`（采样器从未运行）以及 `tablet_pre_split_tier_used`（记录成功生成边界的层级）相区分。meta-tier → data-tier 回退本身不算失败，由 `tablet_pre_split_tier_used{tier=data_tier}` 跟踪。
+- 描述：采样器尝试但未能产出已接纳的 reshard 作业的总次数，按原因细分。与 `tablet_pre_split_eligibility_skipped`（记录采样器失败以外的跳过原因，采样前、采样后和推导层都可能记录）以及 `tablet_pre_split_tier_used`（记录成功生成边界的层级）相区分。meta-tier → data-tier 回退本身不算失败，由 `tablet_pre_split_tier_used{tier=data_tier}` 跟踪。
 
 ## `starrocks_fe_tablet_pre_split_tier_used`
 
@@ -786,13 +797,13 @@ description: "Alphabetical s"
 
 - 单位：毫秒
 - 类型：直方图
-- 描述：协调器等待已提交的预分裂 reshard 作业到达 `FINISHED` 状态所耗费的墙钟时间。在所有生产导入类型上均触发 —— INSERT-from-FILES 与 INSERT-from-table（均经由 `InsertPreSplitHook`，在 `StmtExecutor` 中、`StatementPlanner.plan` 打开导入 txn 之前调用）、Broker Load（经由 `BrokerLoadPreSplitHook`，在 `BrokerLoadJob.createLoadingTask` 中、`beginTxn` 打开 `T_load` 之前调用），以及 Range 分布增量物化视图的刷新（经由 `InsertPreSplitHook`，作用于该次覆盖写的替换分区），均通过共享的 `PreSplitFlow` 同步等待；测试用的 `runPreSplit` 同步包装路径也触发。所有路径下触发导入本身均按分裂后的 tablet 布局做计划。
+- 描述：协调器等待已提交的预分裂 reshard 作业所耗费的墙钟时间，不论等待以何种结果结束。Broker Load 和按动态覆盖执行的 `INSERT OVERWRITE` 只等作业装好新的 Tablet 布局，其他导入等作业到达 `FINISHED`。在所有生产导入类型上均触发 —— INSERT-from-FILES 与 INSERT-from-table（均经由 `InsertPreSplitHook`，在 `StmtExecutor` 中、`StatementPlanner.plan` 打开导入 txn 之前调用）、Broker Load（经由 `BrokerLoadPreSplitHook`，在 `BrokerLoadJob.createLoadingTask` 中、`beginTxn` 打开 `T_load` 之前调用），以及 Range 分布增量物化视图的刷新（经由 `InsertPreSplitHook`，作用于该次覆盖写的替换分区），均通过共享的 `PreSplitFlow` 同步等待；测试用的 `runPreSplit` 同步包装路径也触发。等待成功时，触发导入本身按分裂后的 tablet 布局做计划。
 
 ## `starrocks_fe_tablet_pre_split_post_submit_hard_cap`
 
 - 单位：计数
 - 类型：累计
-- 描述：基于采样的 Tablet 预分裂触发提交后硬上限的事件总数。已提交的 reshard 作业未能在 `tablet_pre_split_post_submit_wait_seconds` 内到达 `FINISHED` 时递增。所有生产导入类型超时后均会触发 —— INSERT-from-FILES、INSERT-from-table、Broker Load 与 Range 分布增量物化视图的刷新（均通过共享的 `PreSplitFlow` 同步等待）；测试用的 `runPreSplit` 同步包装路径也会触发。导入此时**不中止地继续执行**，按当时可见的 Tablet 布局做计划（守护线程还未推进则仍为原单 tablet 布局，若守护线程在放弃等待之后才完成则可能已部分／完全分裂）；**不**递增 `tablet_pre_split_load_abort`，因为导入本身未被中止。
+- 描述：基于采样的 Tablet 预分裂触发提交后硬上限的事件总数。已提交的 reshard 作业未能在 `tablet_pre_split_post_submit_wait_seconds` 内达到导入所等的状态（`FINISHED`；Broker Load 和按动态覆盖执行的 `INSERT OVERWRITE` 为装好新的 Tablet 布局）时递增。所有生产导入类型超时后均会触发 —— INSERT-from-FILES、INSERT-from-table、Broker Load 与 Range 分布增量物化视图的刷新（均通过共享的 `PreSplitFlow` 同步等待）；测试用的 `runPreSplit` 同步包装路径也会触发。导入此时**不中止地继续执行**，按当时可见的 Tablet 布局做计划（守护线程还未推进则仍为原单 tablet 布局，若守护线程在放弃等待之后才完成则可能已部分／完全分裂）；**不**递增 `tablet_pre_split_load_abort`，因为导入本身未被中止。
 
   但对以替换分区收尾的两条路径 —— INSERT OVERWRITE 与增量物化视图刷新 —— 继续执行并不等于最终成功：它们只在表处于 `NORMAL` 状态时才做分区替换，因此提交前会等待 reshard 作业结束，若在语句剩余超时内仍未结束则该语句失败。因此这两条路径上本计数器持续增长值得排查，而不应忽略。
 
@@ -839,7 +850,7 @@ description: "Alphabetical s"
 
 - 单位：计数
 - 类型：瞬时
-- 描述：表示每个 BE 节点上的最高 Compaction Score。
+- 描述：表示每个 BE 节点上的最高 Compaction Score，即 `tablet_base_max_compaction_score` 和 `tablet_cumulative_max_compaction_score` 中的较大值。不包含主键表的 Compaction Score（`tablet_update_max_compaction_score`）。
 
 ## `starrocks_fe_tablet_num`
 

@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 description: "FILE 値の checksum フィールドを取得します。"
 sidebar_position: 70
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 import Experimental from '../../../_assets/commonMarkdown/_experimental.mdx'
@@ -11,6 +12,8 @@ import Experimental from '../../../_assets/commonMarkdown/_experimental.mdx'
 <Experimental />
 
 [FILE](../../data-types/other-data-types/FILE.md) 値の `checksum` フィールドを取得します。
+
+この関数は v4.2.1 以降でサポートされています。
 
 ## 構文
 

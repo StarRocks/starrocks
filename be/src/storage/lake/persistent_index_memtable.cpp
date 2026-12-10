@@ -199,9 +199,10 @@ Status PersistentIndexMemtable::get(const Slice* keys, IndexValue* values, const
 
 size_t PersistentIndexMemtable::memory_usage() const {
     // _keys_heap_size is the memory usage of std::string which are heap allocated.
-    // _map.bytes_used() is the memory usage of the btree.
+    // sizeof(_map) + _node_bytes is the memory usage of the btree, the same as _map.bytes_used(), which would walk
+    // every node on each call.
     // The total memory usage is the sum of these two.
-    return _keys_heap_size + _map.bytes_used();
+    return _keys_heap_size + sizeof(_map) + _node_bytes;
 }
 
 Status PersistentIndexMemtable::flush(WritableFile* wf, uint64_t* filesize, PersistentIndexSstableRangePB* range_pb) {
@@ -242,10 +243,11 @@ Status PersistentIndexMemtable::flush() {
 
     auto sstable = std::make_unique<PersistentIndexSstable>();
     RandomAccessFileOptions opts;
+    opts.remote_read = ScopedRemoteReadContext::current_or_load();
     if (!encryption_meta.empty()) {
         opts.encryption_info = wopts.encryption_info;
     }
-    ASSIGN_OR_RETURN(auto rf, fs::new_random_access_file(opts, location));
+    ASSIGN_OR_RETURN(auto rf, PersistentIndexSstable::open_sstable_file(opts, location, filesize));
     PersistentIndexSstablePB sstable_pb;
     sstable_pb.set_filename(filename);
     sstable_pb.set_filesize(filesize);
@@ -272,6 +274,7 @@ void PersistentIndexMemtable::clear() {
 }
 
 void PersistentIndexMemtable::run() {
+    ScopedRemoteReadContext remote_read_scope(_flush_remote_read);
     auto st = flush();
     if (!st.ok()) {
         LOG(ERROR) << "PersistentIndexMemtable flush failed for tablet " << _tablet_id << ": " << st;

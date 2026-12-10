@@ -48,11 +48,13 @@ IcebergDeleteSink::IcebergDeleteSink(std::vector<std::string> partition_columns,
                                      std::vector<std::string> transform_exprs,
                                      std::vector<std::unique_ptr<ColumnEvaluator>>&& partition_column_evaluators,
                                      std::unique_ptr<PartitionChunkWriterFactory> partition_chunk_writer_factory,
-                                     RuntimeState* state, std::unordered_map<std::string, TExprNode> column_slot_map)
+                                     RuntimeState* state, std::unordered_map<std::string, TExprNode> column_slot_map,
+                                     bool count_loaded_rows)
         : PartitionedConnectorChunkSink(std::move(partition_columns), std::move(partition_column_evaluators),
                                         std::move(partition_chunk_writer_factory), state, true),
           _transform_exprs(std::move(transform_exprs)),
-          _column_slot_map(std::move(column_slot_map)) {}
+          _column_slot_map(std::move(column_slot_map)),
+          _count_loaded_rows(count_loaded_rows) {}
 
 IcebergDeleteSinkProvider::IcebergDeleteSinkProvider(std::shared_ptr<IcebergDeleteSinkContext> ctx)
         : _ctx(std::move(ctx)) {}
@@ -61,7 +63,9 @@ IcebergDeleteSinkProvider::IcebergDeleteSinkProvider(std::shared_ptr<IcebergDele
 void IcebergDeleteSink::callback_on_commit(const CommitResult& result) {
     push_rollback_action(result.file_result.rollback_action);
     if (result.file_result.io_status.ok()) {
-        _state->update_num_rows_load_sink(result.file_result.file_statistics.record_count);
+        if (_count_loaded_rows) {
+            _state->update_num_rows_load_sink(result.file_result.file_statistics.record_count);
+        }
 
         TIcebergColumnStats iceberg_column_stats;
         if (result.file_result.file_statistics.column_sizes.has_value()) {
@@ -340,12 +344,12 @@ StatusOr<std::unique_ptr<ConnectorSink>> IcebergDeleteSinkProvider::create_sink(
 
     auto sink = std::make_unique<IcebergDeleteSink>(
             ctx->partition_column_names, ctx->transform_exprs, ColumnEvaluator::clone(ctx->partition_evaluators),
-            std::move(partition_chunk_writer_factory), runtime_state, ctx->column_slot_map);
+            std::move(partition_chunk_writer_factory), runtime_state, ctx->column_slot_map, ctx->count_loaded_rows);
     return sink;
 }
 
 // Writes a chunk to the file-level delete file for a specific source data file.
-// Creates a writer for (partition, file_path) if one doesn't exist.
+// Creates a writer for file_path if one doesn't exist.
 //
 // Parameters:
 //   partition - The partition name
@@ -357,16 +361,13 @@ StatusOr<std::unique_ptr<ConnectorSink>> IcebergDeleteSinkProvider::create_sink(
 Status IcebergDeleteSink::write_file_level_chunk(const std::string& partition,
                                                  const std::vector<int8_t>& partition_field_null_list,
                                                  const ChunkPtr& chunk, const std::string& file_path) {
-    // Key: (partition, file_path)
-    auto key = std::make_pair(partition, file_path);
-
     // Check if writer already exists for this file
-    auto it = _file_writers.find(key);
+    auto it = _file_writers.find(file_path);
     if (it != _file_writers.end()) {
         return it->second->write(chunk);
     }
 
-    // Create new writer for this (partition, file_path)
+    // Create new writer for this file_path
     auto writer = _partition_chunk_writer_factory->create(partition, partition_field_null_list);
 
     // Set up callbacks - capture file_path to set referenced_data_file in result
@@ -383,7 +384,7 @@ Status IcebergDeleteSink::write_file_level_chunk(const std::string& partition,
     // Initialize and cache the writer
     RETURN_IF_ERROR(writer->init());
 
-    _file_writers[key] = writer;
+    _file_writers[file_path] = writer;
     _writers.push_back(writer);
     return writer->write(chunk);
 }

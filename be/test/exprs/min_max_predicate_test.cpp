@@ -219,6 +219,40 @@ TEST_F(MinMaxPredicateTest, clone) {
               "node-type=RUNTIME_FILTER_MIN_MAX_EXPR codegen=false))");
 }
 
+template <LogicalType LT>
+static void check_nan_build_and_probe() {
+    using T = RunTimeCppType<LT>;
+    const T nan = std::numeric_limits<T>::quiet_NaN();
+    ComposedRuntimeBloomFilter<LT> rf;
+    rf.membership_filter().init(100);
+    for (T key : {T(-1), nan, T(5)}) {
+        rf.insert(key);
+    }
+    ObjectPool pool;
+    const SlotId slot_id = 1;
+    Expr* expr = MinMaxPredicateBuilder(&pool, slot_id, &rf).operator()<LT>();
+
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(ColumnTestHelper::build_column<T>({nan, 0, 6, -1, 5}), slot_id);
+    auto st = expr->evaluate_checked(nullptr, chunk.get());
+    ASSERT_TRUE(st.ok());
+    ASSERT_EQ(st.value()->debug_string(), "[1, 1, 0, 1, 1]");
+
+    auto const_chunk = std::make_shared<Chunk>();
+    const_chunk->append_column(ColumnHelper::create_const_column<LT>(nan, 3), slot_id);
+    st = expr->evaluate_checked(nullptr, const_chunk.get());
+    ASSERT_TRUE(st.ok());
+    ASSERT_EQ(st.value()->debug_string(), "[1, 1, 1]");
+}
+
+TEST_F(MinMaxPredicateTest, float_nan_build_and_probe) {
+    check_nan_build_and_probe<TYPE_FLOAT>();
+}
+
+TEST_F(MinMaxPredicateTest, double_nan_build_and_probe) {
+    check_nan_build_and_probe<TYPE_DOUBLE>();
+}
+
 TEST_F(MinMaxPredicateTest, other) {
     auto* expr1 = reinterpret_cast<MinMaxPredicate<TYPE_INT>*>(
             MinMaxPredicateBuilder(&_pool, _slot_id, &_rf).operator()<TYPE_INT>());

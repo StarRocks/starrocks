@@ -98,11 +98,15 @@ import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -130,9 +134,14 @@ public class IcebergApiConverter {
     private static final Logger LOG = LogManager.getLogger(IcebergApiConverter.class);
     private static final ObjectMapper NAME_MAPPING_READER = new ObjectMapper();
     public static final String PARTITION_NULL_VALUE = "null";
+    public static final String IDENTIFIER_FIELDS = "identifier-fields";
     private static final Pattern ICEBERG_BUCKET_PATTERN = Pattern.compile("bucket\\[(\\d+)]");
     private static final Pattern ICEBERG_TRUNCATE_PATTERN = Pattern.compile("truncate\\[(\\d+)]");
     private static final int FAKE_FIELD_ID = -1;
+    private static final List<String> DATA_FILE_FORMATS = List.of("parquet", "orc", "avro");
+    // the names Iceberg's parquet writer parses; SR's own aliases zlib and none are not among them
+    private static final List<String> PARQUET_CODECS =
+            List.of("uncompressed", "snappy", "gzip", "lzo", "brotli", "lz4", "zstd", "lz4_raw");
 
     public static IcebergTable toIcebergTable(Table nativeTbl, String catalogName, String remoteDbName,
                                               String remoteTableName, String nativeCatalogType) {
@@ -181,6 +190,54 @@ public class IcebergApiConverter {
         AtomicInteger nextFieldId = new AtomicInteger(1);
         icebergSchema = TypeUtil.assignFreshIds(icebergSchema, nextFieldId::getAndIncrement);
         return new Schema(icebergSchema.asStructType().fields());
+    }
+
+    // Resolves comma-separated top-level column names into the schema's identifier fields; Iceberg validates each.
+    public static Schema withIdentifierFields(Schema schema, String identifierFields) throws DdlException {
+        Set<Integer> fieldIds = resolveIdentifierFieldIds(schema, identifierFields);
+        try {
+            return new Schema(schema.columns(), fieldIds);
+        } catch (IllegalArgumentException e) {
+            throw new DdlException(e.getMessage(), e);
+        }
+    }
+
+    private static Set<Integer> resolveIdentifierFieldIds(Schema schema, String identifierFields) throws DdlException {
+        Set<Integer> fieldIds = new LinkedHashSet<>();
+        for (String name : identifierFields.split(",")) {
+            String colName = name.trim();
+            if (colName.isEmpty()) {
+                continue;
+            }
+            Types.NestedField field = schema.columns().stream()
+                    .filter(f -> f.name().equalsIgnoreCase(colName)).findFirst().orElse(null);
+            if (field == null) {
+                throw new DdlException("Unknown column '" + colName + "' in property " + IDENTIFIER_FIELDS);
+            }
+            if (!fieldIds.add(field.fieldId())) {
+                throw new DdlException("Duplicate column '" + colName + "' in property " + IDENTIFIER_FIELDS);
+            }
+        }
+        if (fieldIds.isEmpty()) {
+            throw new DdlException("Property " + IDENTIFIER_FIELDS + " must name at least one column");
+        }
+        return fieldIds;
+    }
+
+    // Inverse of withIdentifierFields, for SHOW CREATE TABLE. Null when there are none, or when the property would
+    // not resolve back to the same fields (nested identifiers set by other engines, names with commas, padding or
+    // case collisions), so replaying the DDL never fails or picks other columns.
+    public static String toIdentifierFieldsProperty(Schema schema) {
+        Set<Integer> ids = schema.identifierFieldIds();
+        if (ids.isEmpty()) {
+            return null;
+        }
+        String property = ids.stream().sorted().map(schema::findColumnName).collect(Collectors.joining(","));
+        try {
+            return resolveIdentifierFieldIds(schema, property).equals(ids) ? property : null;
+        } catch (DdlException e) {
+            return null;
+        }
     }
 
     public static SortOrder toIcebergSortOrder(Schema schema, List<OrderByElement> orderByElements) throws DdlException {
@@ -426,17 +483,73 @@ public class IcebergApiConverter {
     }
 
     public static String getWriteDefaultValue(Schema schema, String columnName) {
-        Types.NestedField field = schema.findField(columnName);
-        if (field == null) {
-            field = schema.columns().stream()
-                    .filter(col -> col.name().equalsIgnoreCase(columnName))
-                    .findFirst()
-                    .orElse(null);
-        }
+        Types.NestedField field = findFieldIgnoreCase(schema, columnName);
         if (field == null) {
             return null;
         }
         return toWriteDefaultValueString(field);
+    }
+
+    public static String resolveInsertDefaultValue(com.starrocks.catalog.Table targetTable,
+                                                   Column targetColumn,
+                                                   ConnectContext session) {
+        if (targetTable instanceof IcebergTable icebergTable && targetColumn.getType().isDatetime()
+                && icebergTable.getNativeTable() != null && icebergTable.getNativeTable().schema() != null) {
+            ZoneId zoneId = session != null && session.getSessionVariable() != null
+                    ? TimeUtils.getOrSystemTimeZone(session.getSessionVariable().getTimeZone()).toZoneId()
+                    : TimeUtils.getTimeZone().toZoneId();
+            String sessionWriteDefault = getSessionTimestamptzWriteDefaultValue(
+                    icebergTable.getNativeTable().schema(), targetColumn.getName(), zoneId);
+            if (sessionWriteDefault != null) {
+                return sessionWriteDefault;
+            }
+        }
+        return targetColumn.calculatedDefaultValue();
+    }
+
+    // Returns the write-default for a TIMESTAMPTZ column formatted in the session time zone at plan time,
+    // or null if the column is not a TIMESTAMPTZ with a write-default. BE converts TIMESTAMPTZ values from
+    // the session time zone to UTC on write, so plan-time defaults must be in session local time without
+    // mutating the session-independent cached schema.
+    public static String getSessionTimestamptzWriteDefaultValue(Schema schema, String columnName, ZoneId sessionZoneId) {
+        if (schema == null || columnName == null || sessionZoneId == null) {
+            return null;
+        }
+        Types.NestedField field = findFieldIgnoreCase(schema, columnName);
+        if (field == null || !(field.type() instanceof Types.TimestampType timestampType) ||
+                !timestampType.shouldAdjustToUTC() || field.writeDefault() == null) {
+            return null;
+        }
+        long micros = ((Number) field.writeDefault()).longValue();
+        ZonedDateTime sessionTime = DateTimeUtil.timestamptzFromMicros(micros).atZoneSameInstant(sessionZoneId);
+        int year = sessionTime.getYear();
+        if (year < 0 || year > 9999) {
+            throw new SemanticException(String.format(
+                    "Cannot materialize Iceberg timestamptz write-default '%s' for column '%s' in session " +
+                            "time zone '%s' because it falls outside StarRocks DATETIME range",
+                    DateTimeUtil.timestamptzFromMicros(micros), columnName, sessionZoneId.getId()));
+        }
+        // StarRocks DATETIME carries no timezone offset, and the BE Parquet writer resolves repeated
+        // DST-overlap civil times to their earlier ("pre") instant. Reject a default whose original instant
+        // was the later overlap occurrence rather than silently shifting it on write.
+        if (!sessionTime.withEarlierOffsetAtOverlap().equals(sessionTime)) {
+            throw new SemanticException(String.format(
+                    "Cannot materialize Iceberg timestamptz write-default '%s' for column '%s' in session " +
+                            "time zone '%s' because it falls in the second occurrence of a DST fall-back overlap",
+                    DateTimeUtil.timestamptzFromMicros(micros), columnName, sessionZoneId.getId()));
+        }
+        return sessionTime.format(READ_DEFAULT_DATETIME_FORMATTER);
+    }
+
+    private static Types.NestedField findFieldIgnoreCase(Schema schema, String columnName) {
+        Types.NestedField field = schema.findField(columnName);
+        if (field != null) {
+            return field;
+        }
+        return schema.columns().stream()
+                .filter(col -> col.name().equalsIgnoreCase(columnName))
+                .findFirst()
+                .orElse(null);
     }
 
     public static Literal<?> toIcebergDefaultLiteral(Column column, org.apache.iceberg.types.Type icebergType) {
@@ -661,6 +774,12 @@ public class IcebergApiConverter {
         String initialDefault = toReadInitialDefaultValueString(nestedField);
         if (initialDefault != null) {
             tIcebergSchemaField.setInitial_default(initialDefault);
+        }
+        if (nestedField.type().typeId() == org.apache.iceberg.types.Type.TypeID.TIMESTAMP) {
+            Types.TimestampType timestampType = (Types.TimestampType) nestedField.type();
+            if (timestampType.shouldAdjustToUTC()) {
+                tIcebergSchemaField.setIs_adjusted_to_utc(true);
+            }
         }
         // Preserve external semantics independently of SQL type conversion.
         // Do not infer these parameters from WKB or map these fields to VARBINARY.
@@ -892,10 +1011,46 @@ public class IcebergApiConverter {
         }
     }
 
+    // These values are stored in the table metadata for every engine, so they must be ones Iceberg itself accepts.
+    public static void checkWriteProperty(String key, String value) {
+        switch (key) {
+            case TableProperties.DEFAULT_FILE_FORMAT:
+                checkOneOf(key, value, DATA_FILE_FORMATS);
+                break;
+            case TableProperties.PARQUET_COMPRESSION:
+            case TableProperties.DELETE_PARQUET_COMPRESSION:
+                checkOneOf(key, value, PARQUET_CODECS);
+                break;
+            case TableProperties.WRITE_TARGET_FILE_SIZE_BYTES:
+                // parsed as Iceberg's PropertyUtil.propertyAsLong does, without trimming
+                long size;
+                try {
+                    size = Long.parseLong(value);
+                } catch (NumberFormatException e) {
+                    size = 0;
+                }
+                if (size <= 0) {
+                    throw new StarRocksConnectorException("Invalid value '%s' for property '%s', expected a positive integer",
+                            value, key);
+                }
+                break;
+            default:
+        }
+    }
+
+    private static void checkOneOf(String key, String value, List<String> allowed) {
+        if (!allowed.contains(value.toLowerCase(Locale.ROOT))) {
+            throw new StarRocksConnectorException("Unsupported value '%s' for property '%s', supported: %s",
+                    value, key, String.join(", ", allowed));
+        }
+    }
+
     public static Map<String, String> rebuildCreateTableProperties(Map<String, String> createProperties) {
         ImmutableMap.Builder<String, String> tableProperties = ImmutableMap.builder();
         createProperties.entrySet().forEach(tableProperties::put);
-        String fileFormat = createProperties.getOrDefault(FILE_FORMAT, TableProperties.DEFAULT_FILE_FORMAT_DEFAULT);
+        // the alias codec follows the alias format, else the native default format
+        String fileFormat = createProperties.getOrDefault(FILE_FORMAT, createProperties.getOrDefault(
+                TableProperties.DEFAULT_FILE_FORMAT, TableProperties.DEFAULT_FILE_FORMAT_DEFAULT));
         String compressionCodec = createProperties.get(COMPRESSION_CODEC);
 
         if (!createProperties.containsKey(TableProperties.DEFAULT_FILE_FORMAT)) {
@@ -958,11 +1113,13 @@ public class IcebergApiConverter {
         List<Column> columns = toFullSchemas(icebergView.schema());
         ViewVersion currentVersion = icebergView.currentVersion();
         String defaultCatalogName = currentVersion.defaultCatalog();
-        String defaultDbName = currentVersion.defaultNamespace().level(0);
+        Namespace defaultNamespace = currentVersion.defaultNamespace();
+        String defaultDbName = defaultNamespace == null || defaultNamespace.isEmpty()
+                ? dbName : defaultNamespace.level(0);
         String viewName = icebergView.name();
         String location = icebergView.location();
         IcebergView view = new IcebergView(CONNECTOR_ID_GENERATOR.getNextId().asLong(), catalogName, dbName, viewName,
-                columns, sqlView.sql(), defaultCatalogName, defaultDbName, location, icebergView.properties());
+                columns, sqlView.sql(), defaultCatalogName, defaultDbName, location, new HashMap<>(icebergView.properties()));
         view.setComment(comment);
         return view;
     }
@@ -1071,21 +1228,25 @@ public class IcebergApiConverter {
         String escapedName =  "`" + name + "`";
         String transform = field.transform().toString();
         String prefix = withTransfomPrefix ? FeConstants.ICEBERG_TRANSFORM_EXPRESSION_PREFIX : "";
+        boolean isTimestampWithZone = withTransfomPrefix &&
+                Types.TimestampType.withZone().equals(schema.findType(field.sourceId()));
+        String tzPrefix = isTimestampWithZone ? "timestamptz_" : "";
 
         switch (transform) {
             case "identity":
-                return escapedName;
+                return isTimestampWithZone ? prefix + format("timestamptz_identity(%s)", escapedName) : escapedName;
             case "year":
             case "month":
             case "day":
             case "hour":
+                return prefix + format("%s%s(%s)", tzPrefix, transform, escapedName);
             case "void":
                 return prefix + format("%s(%s)", transform, escapedName);
         }
 
         Matcher matcher = ICEBERG_BUCKET_PATTERN.matcher(transform);
         if (matcher.matches()) {
-            return prefix + format("bucket(%s, %s)", escapedName, matcher.group(1));
+            return prefix + format("%sbucket(%s, %s)", tzPrefix, escapedName, matcher.group(1));
         }
 
         matcher = ICEBERG_TRUNCATE_PATTERN.matcher(transform);

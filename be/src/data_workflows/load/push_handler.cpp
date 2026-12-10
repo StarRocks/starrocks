@@ -79,6 +79,16 @@ Status PushHandler::_do_streaming_ingestion(TabletSharedPtr tablet, const TPushR
         return Status::InternalError("tablet is migrating or has been migrated");
     }
 
+    if (request.__isset.columns_desc && !request.columns_desc.empty() && request.columns_desc[0].col_unique_id >= 0) {
+        for (auto& tablet_var : *tablet_vars) {
+            if (tablet_var.tablet == nullptr) {
+                continue;
+            }
+            ASSIGN_OR_RETURN(tablet_var.request_schema,
+                             TabletSchema::copy(*tablet_var.tablet->tablet_schema(), request.columns_desc));
+        }
+    }
+
     Status res = Status::OK();
     PUniqueId load_id;
     load_id.set_hi(0);
@@ -105,13 +115,8 @@ Status PushHandler::_do_streaming_ingestion(TabletSharedPtr tablet, const TPushR
             DeletePredicatePB del_pred;
             DeleteConditionHandler del_cond_handler;
             tablet_var.tablet->obtain_header_rdlock();
-            TabletSchemaCSPtr tablet_schema;
-            if (request.__isset.columns_desc && !request.columns_desc.empty() &&
-                request.columns_desc[0].col_unique_id >= 0) {
-                tablet_schema = TabletSchema::copy(*tablet_var.tablet->tablet_schema(), request.columns_desc);
-            } else {
-                tablet_schema = tablet_var.tablet->tablet_schema();
-            }
+            auto tablet_schema =
+                    tablet_var.request_schema ? tablet_var.request_schema : tablet_var.tablet->tablet_schema();
             res = del_cond_handler.generate_delete_predicate(*tablet_schema, request.delete_conditions, &del_pred);
             del_preds.push(del_pred);
             tablet_var.tablet->release_header_lock();
@@ -123,12 +128,8 @@ Status PushHandler::_do_streaming_ingestion(TabletSharedPtr tablet, const TPushR
         }
     }
 
-    TabletSchemaCSPtr tablet_schema;
-    if (request.__isset.columns_desc && !request.columns_desc.empty() && request.columns_desc[0].col_unique_id >= 0) {
-        tablet_schema = TabletSchema::copy(*tablet_vars->at(0).tablet->tablet_schema(), request.columns_desc);
-    } else {
-        tablet_schema = tablet_vars->at(0).tablet->tablet_schema();
-    }
+    const auto& request_schema = tablet_vars->at(0).request_schema;
+    auto tablet_schema = request_schema ? request_schema : tablet->tablet_schema();
 
     Status st = Status::OK();
     if (push_type == PUSH_NORMAL_V2) {
@@ -274,6 +275,9 @@ Status PushHandler::_load_convert(const TabletSharedPtr& cur_tablet, RowsetShare
     context.tablet_schema_hash = cur_tablet->schema_hash();
     context.rowset_path_prefix = cur_tablet->schema_hash_path();
     context.tablet_schema = tablet_schema;
+    // The destination tablet is unambiguous here: this converts an external push load's data into
+    // rowsets of cur_tablet itself, so its own table-level config applies.
+    context.flat_json_config = cur_tablet->flat_json_config();
     context.rowset_state = PREPARED;
     context.txn_id = _request.transaction_id;
     context.load_id = load_id;

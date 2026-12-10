@@ -1,0 +1,276 @@
+-- name: test_flat_json_root_null
+create table flat_${uuid0} (id int, j json, nn json not null) duplicate key(id)
+distributed by hash(id) buckets 1 properties("replication_num"="1", "flat_json.enable"="true");
+-- result:
+-- !result
+create table plain_${uuid0} (id int, j json, nn json not null) duplicate key(id)
+distributed by hash(id) buckets 1 properties("replication_num"="1", "flat_json.enable"="false");
+-- result:
+-- !result
+insert into flat_${uuid0}
+select n, v, v from (select n, parse_json(if(n<=8, concat('{"payload":{"a":',n,'}}'), '{"payload":null}'))->'$.payload' v
+from table(generate_series(1,10)) g(n)) s;
+-- result:
+-- !result
+insert into plain_${uuid0}
+select n, v, v from (select n, parse_json(if(n<=8, concat('{"payload":{"a":',n,'}}'), '{"payload":null}'))->'$.payload' v
+from table(generate_series(1,10)) g(n)) s;
+-- result:
+-- !result
+select flat_json_meta(j), flat_json_meta(nn) from flat_${uuid0} [_META_];
+-- result:
+["nulls(TINYINT), a(BIGINT), remain(JSON)"]	["a(BIGINT), remain(JSON)"]
+-- !result
+select flat_json_meta(j), flat_json_meta(nn) from plain_${uuid0} [_META_];
+-- result:
+[]	[]
+-- !result
+set cbo_json_v2_rewrite = true;
+-- result:
+-- !result
+set cbo_prune_json_subfield = true;
+-- result:
+-- !result
+select id, j, nn, j is null, nn is null from flat_${uuid0} where id>=9 order by id;
+-- result:
+9	null	null	1	1
+10	null	null	1	1
+-- !result
+select id, j, nn, j is null, nn is null from plain_${uuid0} where id>=9 order by id;
+-- result:
+9	null	null	1	1
+10	null	null	1	1
+-- !result
+select count(*), count(j), count(nn), count(get_json_int(j,'$.a')) from flat_${uuid0};
+-- result:
+10	10	10	8
+-- !result
+select count(*) from flat_${uuid0} where j is null;
+-- result:
+2
+-- !result
+select count(*) from flat_${uuid0} where nn is null;
+-- result:
+2
+-- !result
+set cbo_prune_json_subfield = false;
+-- result:
+-- !result
+select id, j, nn, j is null, nn is null from flat_${uuid0} where id>=9 order by id;
+-- result:
+9	null	null	1	1
+10	null	null	1	1
+-- !result
+select count(*) from flat_${uuid0} where j is null;
+-- result:
+2
+-- !result
+set cbo_json_v2_rewrite = false;
+-- result:
+-- !result
+set cbo_prune_json_subfield = true;
+-- result:
+-- !result
+select id, j, nn, j is null, nn is null from flat_${uuid0} where id>=9 order by id;
+-- result:
+9	null	null	1	1
+10	null	null	1	1
+-- !result
+select count(*) from flat_${uuid0} where j is null;
+-- result:
+2
+-- !result
+set cbo_prune_json_subfield = false;
+-- result:
+-- !result
+select id, j, nn, j is null, nn is null from flat_${uuid0} where id>=9 order by id;
+-- result:
+9	null	null	1	1
+10	null	null	1	1
+-- !result
+select count(*) from flat_${uuid0} where j is null;
+-- result:
+2
+-- !result
+insert into flat_${uuid0}
+select n+10, v, v from (select n, parse_json(if(n<=8, concat('{"payload":{"a":',n,'}}'), '{"payload":null}'))->'$.payload' v
+from table(generate_series(1,10)) g(n)) s;
+-- result:
+-- !result
+insert into plain_${uuid0}
+select n+10, v, v from (select n, parse_json(if(n<=8, concat('{"payload":{"a":',n,'}}'), '{"payload":null}'))->'$.payload' v
+from table(generate_series(1,10)) g(n)) s;
+-- result:
+-- !result
+alter table flat_${uuid0} compact;
+-- result:
+-- !result
+function: wait_compaction_finish("flat_${uuid0}", 1)
+-- result:
+None
+-- !result
+select flat_json_meta(j), flat_json_meta(nn) from flat_${uuid0} [_META_];
+-- result:
+["nulls(TINYINT), a(BIGINT), remain(JSON)"]	["a(BIGINT), remain(JSON)"]
+-- !result
+select id, j, nn, j is null, nn is null from flat_${uuid0} where id in (9,10,19,20) order by id;
+-- result:
+9	null	null	1	1
+10	null	null	1	1
+19	null	null	1	1
+20	null	null	1	1
+-- !result
+insert into flat_${uuid0}
+select n+20, v, v from (select n, parse_json(if(n<=8, concat('{"payload":{"b":',n,'}}'), '{"payload":null}'))->'$.payload' v
+from table(generate_series(1,10)) g(n)) s;
+-- result:
+-- !result
+insert into plain_${uuid0}
+select n+20, v, v from (select n, parse_json(if(n<=8, concat('{"payload":{"b":',n,'}}'), '{"payload":null}'))->'$.payload' v
+from table(generate_series(1,10)) g(n)) s;
+-- result:
+-- !result
+select count(*) from flat_${uuid0} f join plain_${uuid0} p on f.id=p.id
+where not (json_string(f.j) <=> json_string(p.j)) or not (json_string(f.nn) <=> json_string(p.nn));
+-- result:
+0
+-- !result
+alter table flat_${uuid0} compact;
+-- result:
+-- !result
+function: wait_compaction_finish("flat_${uuid0}", 1)
+-- result:
+None
+-- !result
+select count(*), count(j), count(nn) from flat_${uuid0};
+-- result:
+30	30	30
+-- !result
+select id, j, nn, j is null, nn is null from flat_${uuid0} where id in (9,10,19,20,29,30) order by id;
+-- result:
+9	null	null	1	1
+10	null	null	1	1
+19	null	null	1	1
+20	null	null	1	1
+29	null	null	1	1
+30	null	null	1	1
+-- !result
+select count(*) from flat_${uuid0} f join plain_${uuid0} p on f.id=p.id
+where not (json_string(f.j) <=> json_string(p.j)) or not (json_string(f.nn) <=> json_string(p.nn));
+-- result:
+0
+-- !result
+set cbo_json_v2_rewrite = true;
+-- result:
+-- !result
+set cbo_prune_json_subfield = true;
+-- result:
+-- !result
+select count(*) from flat_${uuid0} where j is null;
+-- result:
+6
+-- !result
+select count(*) from flat_${uuid0} where nn is null;
+-- result:
+6
+-- !result
+select count(get_json_int(j,'$.a')), count(get_json_int(j,'$.b')) from flat_${uuid0};
+-- result:
+16	8
+-- !result
+drop table flat_${uuid0};
+-- result:
+-- !result
+drop table plain_${uuid0};
+-- result:
+-- !result
+-- name: test_flat_json_root_null_controls
+create table flat_${uuid0} (id int, j json) duplicate key(id)
+distributed by hash(id) buckets 1 properties("replication_num"="1", "flat_json.enable"="true");
+-- result:
+-- !result
+create table plain_${uuid0} (id int, j json) duplicate key(id)
+distributed by hash(id) buckets 1 properties("replication_num"="1", "flat_json.enable"="false");
+-- result:
+-- !result
+insert into flat_${uuid0}
+select n, case n
+when 13 then parse_json('{"v":null}')->'$.v'
+when 14 then NULL
+when 15 then parse_json('{"other":1}')->'$.missing'
+when 16 then parse_json('{}')
+when 17 then parse_json('{"v":"null"}')->'$.v'
+when 18 then parse_json('[1,null]')
+when 19 then parse_json('{"v":7}')->'$.v'
+when 20 then parse_json('{"other":20}')
+else parse_json(concat('{"a":',n,'}')) end
+from table(generate_series(1,20)) g(n);
+-- result:
+-- !result
+insert into plain_${uuid0}
+select n, case n
+when 13 then parse_json('{"v":null}')->'$.v'
+when 14 then NULL
+when 15 then parse_json('{"other":1}')->'$.missing'
+when 16 then parse_json('{}')
+when 17 then parse_json('{"v":"null"}')->'$.v'
+when 18 then parse_json('[1,null]')
+when 19 then parse_json('{"v":7}')->'$.v'
+when 20 then parse_json('{"other":20}')
+else parse_json(concat('{"a":',n,'}')) end
+from table(generate_series(1,20)) g(n);
+-- result:
+-- !result
+select flat_json_meta(j) from flat_${uuid0} [_META_];
+-- result:
+["nulls(TINYINT), a(BIGINT), remain(JSON)"]
+-- !result
+select id, json_string(j), j is null, j->'$.a' from flat_${uuid0} where id>=13 order by id;
+-- result:
+13	null	1	None
+14	None	1	None
+15	None	1	None
+16	{}	0	None
+17	"null"	0	None
+18	[1, null]	0	None
+19	7	0	None
+20	{"other": 20}	0	None
+-- !result
+select id, json_string(j), j is null, j->'$.a' from plain_${uuid0} where id>=13 order by id;
+-- result:
+13	null	1	None
+14	None	1	None
+15	None	1	None
+16	{}	0	None
+17	"null"	0	None
+18	[1, null]	0	None
+19	7	0	None
+20	{"other": 20}	0	None
+-- !result
+select count(*), count(j), count(get_json_int(j,'$.a')) from flat_${uuid0};
+-- result:
+20	18	12
+-- !result
+select count(*), count(j), count(get_json_int(j,'$.a')) from plain_${uuid0};
+-- result:
+20	18	12
+-- !result
+select count(*) from flat_${uuid0} where j is null;
+-- result:
+3
+-- !result
+select count(*) from plain_${uuid0} where j is null;
+-- result:
+3
+-- !result
+select count(*) from flat_${uuid0} f join plain_${uuid0} p on f.id=p.id
+where not (json_string(f.j) <=> json_string(p.j));
+-- result:
+0
+-- !result
+drop table flat_${uuid0};
+-- result:
+-- !result
+drop table plain_${uuid0};
+-- result:
+-- !result

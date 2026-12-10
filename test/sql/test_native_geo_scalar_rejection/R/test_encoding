@@ -37,35 +37,35 @@ function: assert_query_error_contains("SELECT encode_fingerprint_sha256_v2(g) FR
 -- result:
 None
 -- !result
-function: assert_query_error_contains("SELECT encode_sort_key(g) FROM (SELECT id, ST_GeomFromText(wkt, 'EPSG:3857') g FROM geo_encoding_${uuid0}) t", "encode_sort_key does not support geo arguments: GEOMETRY")
+function: assert_query_error_contains("SELECT encode_sort_key(g) FROM (SELECT id, ST_GeomFromText(wkt, 'EPSG:3857') g FROM geo_encoding_${uuid0}) t", "encode_sort_key does not support geo arguments: GEOMETRY('EPSG:3857')")
 -- result:
 None
 -- !result
-function: assert_query_error_contains("SELECT encode_sort_key(id, NULL, g) FROM (SELECT id, ST_GeomFromText(wkt, 'EPSG:3857') g FROM geo_encoding_${uuid0}) t", "encode_sort_key does not support geo arguments: GEOMETRY")
+function: assert_query_error_contains("SELECT encode_sort_key(id, NULL, g) FROM (SELECT id, ST_GeomFromText(wkt, 'EPSG:3857') g FROM geo_encoding_${uuid0}) t", "encode_sort_key does not support geo arguments: GEOMETRY('EPSG:3857')")
 -- result:
 None
 -- !result
-function: assert_query_error_contains("SELECT encode_fingerprint_sha256(g) FROM (SELECT id, ST_GeomFromText(wkt, 'EPSG:3857') g FROM geo_encoding_${uuid0}) t", "encode_fingerprint_sha256 does not support geo arguments: GEOMETRY")
+function: assert_query_error_contains("SELECT encode_fingerprint_sha256(g) FROM (SELECT id, ST_GeomFromText(wkt, 'EPSG:3857') g FROM geo_encoding_${uuid0}) t", "encode_fingerprint_sha256 does not support geo arguments: GEOMETRY('EPSG:3857')")
 -- result:
 None
 -- !result
-function: assert_query_error_contains("SELECT encode_fingerprint_sha256(id, NULL, g) FROM (SELECT id, ST_GeomFromText(wkt, 'EPSG:3857') g FROM geo_encoding_${uuid0}) t", "encode_fingerprint_sha256 does not support geo arguments: GEOMETRY")
+function: assert_query_error_contains("SELECT encode_fingerprint_sha256(id, NULL, g) FROM (SELECT id, ST_GeomFromText(wkt, 'EPSG:3857') g FROM geo_encoding_${uuid0}) t", "encode_fingerprint_sha256 does not support geo arguments: GEOMETRY('EPSG:3857')")
 -- result:
 None
 -- !result
-function: assert_query_error_contains("SELECT encode_fingerprint_sha256(g) FROM (SELECT id, ST_GeomFromText(wkt, 'EPSG:3857') g FROM geo_encoding_${uuid0}) t WHERE id=2", "encode_fingerprint_sha256 does not support geo arguments: GEOMETRY")
+function: assert_query_error_contains("SELECT encode_fingerprint_sha256(g) FROM (SELECT id, ST_GeomFromText(wkt, 'EPSG:3857') g FROM geo_encoding_${uuid0}) t WHERE id=2", "encode_fingerprint_sha256 does not support geo arguments: GEOMETRY('EPSG:3857')")
 -- result:
 None
 -- !result
-function: assert_query_error_contains("SELECT encode_fingerprint_sha256_v2(g) FROM (SELECT id, ST_GeomFromText(wkt, 'EPSG:3857') g FROM geo_encoding_${uuid0}) t", "encode_fingerprint_sha256_v2 does not support geo arguments: GEOMETRY")
+function: assert_query_error_contains("SELECT encode_fingerprint_sha256_v2(g) FROM (SELECT id, ST_GeomFromText(wkt, 'EPSG:3857') g FROM geo_encoding_${uuid0}) t", "encode_fingerprint_sha256_v2 does not support geo arguments: GEOMETRY('EPSG:3857')")
 -- result:
 None
 -- !result
-function: assert_query_error_contains("SELECT encode_fingerprint_sha256_v2(id, NULL, g) FROM (SELECT id, ST_GeomFromText(wkt, 'EPSG:3857') g FROM geo_encoding_${uuid0}) t", "encode_fingerprint_sha256_v2 does not support geo arguments: GEOMETRY")
+function: assert_query_error_contains("SELECT encode_fingerprint_sha256_v2(id, NULL, g) FROM (SELECT id, ST_GeomFromText(wkt, 'EPSG:3857') g FROM geo_encoding_${uuid0}) t", "encode_fingerprint_sha256_v2 does not support geo arguments: GEOMETRY('EPSG:3857')")
 -- result:
 None
 -- !result
-function: assert_query_error_contains("SELECT encode_fingerprint_sha256_v2(g) FROM (SELECT id, ST_GeomFromText(wkt, 'EPSG:3857') g FROM geo_encoding_${uuid0}) t WHERE id=2", "encode_fingerprint_sha256_v2 does not support geo arguments: GEOMETRY")
+function: assert_query_error_contains("SELECT encode_fingerprint_sha256_v2(g) FROM (SELECT id, ST_GeomFromText(wkt, 'EPSG:3857') g FROM geo_encoding_${uuid0}) t WHERE id=2", "encode_fingerprint_sha256_v2 does not support geo arguments: GEOMETRY('EPSG:3857')")
 -- result:
 None
 -- !result

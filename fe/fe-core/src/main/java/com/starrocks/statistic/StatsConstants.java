@@ -107,6 +107,11 @@ public class StatsConstants {
     public static final String EXTERNAL_ANALYZE_SCAN_BYTES_CAP = "scan_bytes_cap";
     public static final String EXTERNAL_ANALYZE_SCAN_FILES_CAP = "scan_files_cap";
     public static final String EXTERNAL_ANALYZE_SCAN_ROWS_CAP = "scan_rows_cap";
+    // Reported in SHOW ANALYZE STATUS properties when the scan budget truncated the sample.
+    public static final String EXTERNAL_ANALYZE_SCAN_TRUNCATED_PARTITIONS = "scan_truncated_partitions";
+    public static final String EXTERNAL_ANALYZE_SCANNED_ROWS = "scanned_rows";
+    public static final String EXTERNAL_ANALYZE_TRUNCATED_TOTAL_ROWS = "truncated_partitions_total_rows";
+    public static final String EXTERNAL_ANALYZE_SCAN_RATIO = "scan_ratio";
 
     // Histogram Statistics properties
     public static final String HISTOGRAM_BUCKET_NUM = "histogram_bucket_num";

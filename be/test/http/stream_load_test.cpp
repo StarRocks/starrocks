@@ -41,7 +41,9 @@
 #include <rapidjson/document.h>
 
 #include <cstring>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include "base/concurrency/concurrent_limiter.h"
 #include "base/metrics.h"
@@ -181,6 +183,30 @@ public:
         }
     }
 
+    // One partial_update_mode header probe. `partial_update` / `format` are the sibling headers the
+    // parser consults for the auto token; nullptr leaves the header out of the request.
+    struct PartialUpdateModeCase {
+        const char* mode;
+        const char* partial_update;
+        const char* format;
+        bool expect_ok;
+        bool expect_mode_set;
+        TPartialUpdateMode::type expect_mode;
+        bool expect_flexible;
+        // Substring of the failure message, only when !expect_ok.
+        const char* expect_message;
+    };
+    void run_partial_update_mode_case(const PartialUpdateModeCase& tc);
+    // Makes the mocked FE return a plan whose table sink is marked flexible, as a flexible-aware FE does.
+    static void mark_plan_flexible(TStreamLoadPutResult* result) {
+        auto& sink = result->params.fragment.output_sink.olap_table_sink;
+        sink.__set_flexible_partial_update(true);
+        result->params.fragment.output_sink.__isset.olap_table_sink = true;
+        result->params.fragment.__isset.output_sink = true;
+        result->params.__isset.fragment = true;
+        result->__isset.params = true;
+    }
+
 private:
     ExecEnv _env;
     ComputeEnv _compute_env;
@@ -192,6 +218,67 @@ private:
     MetricRegistry _metrics{"stream_load_action_test"};
     bool _owns_platform_env = false;
 };
+
+void StreamLoadActionTest::run_partial_update_mode_case(const PartialUpdateModeCase& tc) {
+    k_response_str = "";
+    k_stream_load_put_result = TStreamLoadPutResult();
+    if (tc.expect_flexible) {
+        mark_plan_flexible(&k_stream_load_put_result);
+    }
+    StreamLoadAction action(&_env, &_stream_load_orchestrator, _stream_load_executor.get(), _limiter.get(),
+                            _batch_write_mgr.get());
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp defer([]() {
+        SyncPoint::GetInstance()->ClearCallBack("StreamLoadAction::_process_put::rpc_timeout");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+
+    // Fires right before the plan request goes to FE, i.e. only after every header was accepted.
+    bool captured = false;
+    TStreamLoadPutRequest put_request;
+    SyncPoint::GetInstance()->SetCallBack("StreamLoadAction::_process_put::rpc_timeout", [&](void* arg) {
+        put_request = *static_cast<TStreamLoadPutRequest*>(arg);
+        captured = true;
+    });
+
+    HttpRequest request(_evhttp_req);
+    request._params.emplace(HTTP_DB_KEY, "db");
+    request._params.emplace(HTTP_TABLE_KEY, "tbl");
+    request._headers.emplace(HttpHeaders::AUTHORIZATION, "Basic cm9vdDo=");
+    request._headers.emplace(HttpHeaders::CONTENT_LENGTH, "0");
+    request._headers.emplace(HTTP_PARTIAL_UPDATE_MODE, tc.mode);
+    if (tc.partial_update != nullptr) {
+        request._headers.emplace(HTTP_PARTIAL_UPDATE, tc.partial_update);
+    }
+    if (tc.format != nullptr) {
+        request._headers.emplace(HTTP_FORMAT_KEY, tc.format);
+    }
+    request.set_handler(&action);
+
+    if (!tc.expect_ok) {
+        ASSERT_EQ(-1, action.on_header(&request)) << tc.mode;
+        // Rejected while parsing headers, before the plan request was built.
+        ASSERT_FALSE(captured) << tc.mode;
+        rapidjson::Document doc;
+        doc.Parse(k_response_str.c_str());
+        ASSERT_STREQ("Fail", doc["Status"].GetString()) << tc.mode;
+        ASSERT_NE(nullptr, std::strstr(doc["Message"].GetString(), tc.expect_message))
+                << tc.mode << " -> " << doc["Message"].GetString();
+        return;
+    }
+
+    ASSERT_EQ(0, action.on_header(&request)) << tc.mode << " -> " << k_response_str;
+    action.handle(&request);
+    ASSERT_TRUE(captured) << tc.mode;
+    EXPECT_EQ(tc.expect_mode_set, put_request.__isset.partial_update_mode) << tc.mode;
+    if (tc.expect_mode_set) {
+        EXPECT_EQ(tc.expect_mode, put_request.partial_update_mode) << tc.mode;
+    }
+    EXPECT_EQ(tc.expect_flexible, put_request.__isset.flexible_partial_update) << tc.mode;
+    if (tc.expect_flexible) {
+        EXPECT_TRUE(put_request.flexible_partial_update) << tc.mode;
+    }
+}
 
 TEST_F(StreamLoadActionTest, no_auth) {
     StreamLoadAction action(&_env, &_stream_load_orchestrator, _stream_load_executor.get(), _limiter.get(),
@@ -802,6 +889,118 @@ TEST_F(StreamLoadActionTest, enable_batch_write_wrong_argument) {
     ASSERT_NE(nullptr, std::strstr(doc["Message"].GetString(), "Invalid parameter enable_merge_commit"));
 }
 
+// Merge commit loads the requests of a merge window as one file, so it cannot skip the header rows of each request:
+// a CSV request that asks for it is refused instead of having its header rows loaded as data. The value is checked as
+// for the classic Stream Load. on_header returning -1 makes the HTTP server reply at once, without receiving the body
+// or calling handle, so the request never reaches a merge window.
+TEST_F(StreamLoadActionTest, merge_commit_rejects_skip_header) {
+    struct Case {
+        std::string format; // empty: no format header, which is CSV
+        std::string skip_header;
+        std::string message;
+    };
+    const std::string not_supported = "skip_header is not supported by merge commit";
+    const std::vector<Case> cases = {{"", "1", not_supported},
+                                     {"csv", "1", not_supported},
+                                     {"CSV", "2", not_supported},
+                                     {"gzip", "1", not_supported},
+                                     {"bzip2", "1", not_supported},
+                                     {"lz4", "1", not_supported},
+                                     {"deflate", "1", not_supported},
+                                     {"zstd", "1", not_supported},
+                                     {"csv", "-1", "skip_header must be equal or greater than 0"},
+                                     {"csv", "abc", "Invalid parameter skip_header"}};
+    for (const auto& c : cases) {
+        // So that each case reads its own reply.
+        k_response_str.clear();
+        StreamLoadAction action(&_env, &_stream_load_orchestrator, _stream_load_executor.get(), _limiter.get(),
+                                _batch_write_mgr.get());
+
+        HttpRequest request(_evhttp_req);
+        request._params.emplace(HTTP_DB_KEY, "db");
+        request._params.emplace(HTTP_TABLE_KEY, "tbl");
+        request._headers.emplace(HttpHeaders::AUTHORIZATION, "Basic cm9vdDo=");
+        request._headers.emplace(HttpHeaders::CONTENT_LENGTH, "0");
+        request._headers.emplace(HTTP_ENABLE_MERGE_COMMIT, "true");
+        request._headers.emplace(HTTP_MERGE_COMMIT_INTERVAL_MS, "1000");
+        request._headers.emplace(HTTP_MERGE_COMMIT_PARALLEL, "1");
+        if (!c.format.empty()) {
+            request._headers.emplace(HTTP_FORMAT_KEY, c.format);
+        }
+        request._headers.emplace(HTTP_SKIP_HEADER, c.skip_header);
+        request.set_handler(&action);
+
+        ASSERT_EQ(-1, action.on_header(&request)) << "format '" << c.format << "', skip_header " << c.skip_header;
+
+        // The reply on_header sent.
+        rapidjson::Document doc;
+        doc.Parse(k_response_str.c_str());
+        ASSERT_STREQ("Fail", doc["Status"].GetString()) << c.format;
+        ASSERT_NE(nullptr, std::strstr(doc["Message"].GetString(), c.message.c_str()))
+                << "format '" << c.format << "', skip_header " << c.skip_header << ": " << doc["Message"].GetString();
+    }
+}
+
+// skip_header: 0 skips nothing, and skip_header means nothing outside CSV on any load path: neither is refused.
+TEST_F(StreamLoadActionTest, merge_commit_accepts_skip_header_that_skips_nothing) {
+    for (const auto& [format, skip_header] :
+         std::vector<std::pair<std::string, std::string>>{{"csv", "0"}, {"json", "1"}}) {
+        StreamLoadAction action(&_env, &_stream_load_orchestrator, _stream_load_executor.get(), _limiter.get(),
+                                _batch_write_mgr.get());
+
+        HttpRequest request(_evhttp_req);
+        request._params.emplace(HTTP_DB_KEY, "db");
+        request._params.emplace(HTTP_TABLE_KEY, "tbl");
+        request._headers.emplace(HttpHeaders::AUTHORIZATION, "Basic cm9vdDo=");
+        request._headers.emplace(HttpHeaders::CONTENT_LENGTH, "0");
+        request._headers.emplace(HTTP_ENABLE_MERGE_COMMIT, "true");
+        request._headers.emplace(HTTP_MERGE_COMMIT_INTERVAL_MS, "1000");
+        request._headers.emplace(HTTP_MERGE_COMMIT_PARALLEL, "1");
+        request._headers.emplace(HTTP_FORMAT_KEY, format);
+        request._headers.emplace(HTTP_SKIP_HEADER, skip_header);
+        request.set_handler(&action);
+
+        ASSERT_EQ(0, action.on_header(&request)) << format << ", skip_header " << skip_header;
+        auto* ctx = static_cast<StreamLoadContext*>(request._handler_ctx);
+        ASSERT_NE(nullptr, ctx);
+        ASSERT_TRUE(ctx->status.ok()) << ctx->status;
+        ASSERT_TRUE(ctx->enable_batch_write);
+    }
+}
+
+// Merge commit loads the requests of a merge window as one file, and the Arrow scanner reads only the first request's
+// IPC stream of it, so the other requests would be reported as loaded with none of their rows. A merge commit request
+// in the arrow format, in any case, is refused before its body is received. Without merge commit the format is
+// accepted, as format_arrow checks.
+TEST_F(StreamLoadActionTest, merge_commit_rejects_arrow) {
+    for (const char* format : {"arrow", "ARROW", "Arrow"}) {
+        // So that each case reads its own reply.
+        k_response_str.clear();
+        StreamLoadAction action(&_env, &_stream_load_orchestrator, _stream_load_executor.get(), _limiter.get(),
+                                _batch_write_mgr.get());
+
+        HttpRequest request(_evhttp_req);
+        request._params.emplace(HTTP_DB_KEY, "db");
+        request._params.emplace(HTTP_TABLE_KEY, "tbl");
+        request._headers.emplace(HttpHeaders::AUTHORIZATION, "Basic cm9vdDo=");
+        request._headers.emplace(HttpHeaders::CONTENT_LENGTH, "0");
+        request._headers.emplace(HTTP_ENABLE_MERGE_COMMIT, "true");
+        request._headers.emplace(HTTP_MERGE_COMMIT_INTERVAL_MS, "1000");
+        request._headers.emplace(HTTP_MERGE_COMMIT_PARALLEL, "1");
+        request._headers.emplace(HTTP_FORMAT_KEY, format);
+        request.set_handler(&action);
+
+        ASSERT_EQ(-1, action.on_header(&request)) << format;
+
+        // The reply on_header sent.
+        rapidjson::Document doc;
+        doc.Parse(k_response_str.c_str());
+        ASSERT_STREQ("Fail", doc["Status"].GetString()) << format;
+        ASSERT_NE(nullptr, std::strstr(doc["Message"].GetString(), "The arrow format is not supported by merge commit"))
+                << format << ": " << doc["Message"].GetString();
+    }
+}
+
 TEST_F(StreamLoadActionTest, merge_commit_response) {
     // success
     {
@@ -1140,6 +1339,97 @@ TEST_F(StreamLoadActionTest, numeric_headers_accepted) {
     ASSERT_NE(nullptr, ctx);
     EXPECT_EQ(6, ctx->body_bytes);
     EXPECT_EQ(2097152, ctx->put_result.params.query_options.mem_limit);
+}
+
+// partial_update_mode keeps matching the tokens exactly (case-sensitive), and an unknown value is still
+// ignored. The flexible_row token is refused while enable_flexible_partial_update is off rather than ignored:
+// ignored, a load whose rows each declare other columns would run as a plain partial update of the union of
+// the columns and overwrite the columns a row omits with NULL. The flexible token (column mode) is refused
+// as not supported yet, whatever the config.
+TEST_F(StreamLoadActionTest, partial_update_mode_flexible_disabled) {
+    const bool saved = config::enable_flexible_partial_update;
+    config::enable_flexible_partial_update = false;
+    DeferOp restore([saved]() { config::enable_flexible_partial_update = saved; });
+
+    PartialUpdateModeCase test_cases[] = {
+            {"row", "true", "json", true, true, TPartialUpdateMode::ROW_MODE, false, nullptr},
+            {"column", "true", "json", true, true, TPartialUpdateMode::COLUMN_UPSERT_MODE, false, nullptr},
+            {"auto", "true", "json", true, true, TPartialUpdateMode::AUTO_MODE, false, nullptr},
+            {"unknown_mode", "true", "json", true, false, TPartialUpdateMode::UNKNOWN_MODE, false, nullptr},
+            {"Flexible", "true", "json", true, false, TPartialUpdateMode::UNKNOWN_MODE, false, nullptr},
+            {"flexible", "true", "json", false, false, TPartialUpdateMode::UNKNOWN_MODE, false,
+             "partial_update_mode=flexible (flexible partial update in column mode) is not supported yet"},
+            {"flexible_row", "true", "json", false, false, TPartialUpdateMode::UNKNOWN_MODE, false,
+             "partial_update_mode=flexible_row requires enable_flexible_partial_update"},
+    };
+    for (const auto& tc : test_cases) {
+        ASSERT_NO_FATAL_FAILURE(run_partial_update_mode_case(tc)) << tc.mode;
+    }
+}
+
+// With enable_flexible_partial_update on: flexible_row is row mode plus the flexible bit, flexible (column
+// mode) is still refused as not supported yet, and every other token behaves as before.
+TEST_F(StreamLoadActionTest, partial_update_mode_flexible_enabled) {
+    const bool saved = config::enable_flexible_partial_update;
+    config::enable_flexible_partial_update = true;
+    DeferOp restore([saved]() { config::enable_flexible_partial_update = saved; });
+
+    PartialUpdateModeCase test_cases[] = {
+            {"flexible_row", "true", "json", true, true, TPartialUpdateMode::ROW_MODE, true, nullptr},
+            {"flexible", "true", "json", false, false, TPartialUpdateMode::UNKNOWN_MODE, false,
+             "partial_update_mode=flexible (flexible partial update in column mode) is not supported yet"},
+            {"row", "true", "json", true, true, TPartialUpdateMode::ROW_MODE, false, nullptr},
+            {"column", "true", "json", true, true, TPartialUpdateMode::COLUMN_UPSERT_MODE, false, nullptr},
+            // auto never gets the flexible bit.
+            {"auto", "true", "json", true, true, TPartialUpdateMode::AUTO_MODE, false, nullptr},
+            {"unknown_mode", "true", "json", true, false, TPartialUpdateMode::UNKNOWN_MODE, false, nullptr},
+            {"Flexible", "true", "json", true, false, TPartialUpdateMode::UNKNOWN_MODE, false, nullptr},
+    };
+    for (const auto& tc : test_cases) {
+        ASSERT_NO_FATAL_FAILURE(run_partial_update_mode_case(tc)) << tc.mode;
+    }
+}
+
+// An FE that does not know about flexible partial update ignores the flexible bit and returns a plain partial
+// update plan, which would overwrite the columns a row omits with NULL. The load is refused unless the plan's
+// table sink says it is flexible.
+TEST_F(StreamLoadActionTest, flexible_partial_update_requires_a_flexible_plan) {
+    const bool saved = config::enable_flexible_partial_update;
+    config::enable_flexible_partial_update = true;
+    DeferOp restore([saved]() { config::enable_flexible_partial_update = saved; });
+    constexpr const char* kRefused = "the FE did not plan this load as a flexible partial update";
+
+    for (bool flexible_plan : {false, true}) {
+        k_stream_load_put_result = TStreamLoadPutResult();
+        if (flexible_plan) {
+            mark_plan_flexible(&k_stream_load_put_result);
+        }
+        k_response_str = "";
+        StreamLoadAction action(&_env, &_stream_load_orchestrator, _stream_load_executor.get(), _limiter.get(),
+                                _batch_write_mgr.get());
+        HttpRequest request(_evhttp_req);
+        request._params.emplace(HTTP_DB_KEY, "db");
+        request._params.emplace(HTTP_TABLE_KEY, "tbl");
+        request._headers.emplace(HttpHeaders::AUTHORIZATION, "Basic cm9vdDo=");
+        request._headers.emplace(HttpHeaders::CONTENT_LENGTH, "0");
+        request._headers.emplace(HTTP_PARTIAL_UPDATE_MODE, "flexible_row");
+        request._headers.emplace(HTTP_PARTIAL_UPDATE, "true");
+        request._headers.emplace(HTTP_FORMAT_KEY, "json");
+        request.set_handler(&action);
+        // The plan is requested while the headers are processed, so a refused plan fails on_header.
+        EXPECT_EQ(flexible_plan ? 0 : -1, action.on_header(&request)) << k_response_str;
+        if (flexible_plan) {
+            action.handle(&request);
+        }
+        rapidjson::Document doc;
+        doc.Parse(k_response_str.c_str());
+        ASSERT_TRUE(doc.HasMember("Message")) << k_response_str;
+        const bool refused = std::strstr(doc["Message"].GetString(), kRefused) != nullptr;
+        EXPECT_EQ(!flexible_plan, refused) << "flexible_plan=" << flexible_plan << " -> " << k_response_str;
+        if (!flexible_plan) {
+            EXPECT_STREQ("Fail", doc["Status"].GetString());
+        }
+    }
 }
 
 } // namespace starrocks

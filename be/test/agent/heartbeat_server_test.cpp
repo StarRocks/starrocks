@@ -16,6 +16,7 @@
 
 #include "common/process_exit.h"
 #include "common/system/backend_options.h"
+#include "common/system/master_info.h"
 #include "gen_cpp/Types_types.h"
 #include "gtest/gtest.h"
 
@@ -109,6 +110,34 @@ TEST(HeartbeatServerTest, test_unmatched_node_type_heartbeat) {
     EXPECT_EQ(TStatusCode::INTERNAL_ERROR, res.status().code());
     EXPECT_TRUE(res.status().message().find("Unmatched node type"));
     EXPECT_TRUE(res.status().message().find("actually BE"));
+}
+
+// FE sends the lake ADD/DROP INDEX fast path only to nodes that report it: a node that predates the fast
+// path would run the request as a regular schema change of the tablet into itself and duplicate its rows.
+TEST(HeartbeatServerTest, test_report_lake_index_fast_path) {
+    HeartbeatServer server;
+    THeartbeatResult result;
+    TMasterInfo info;
+    server.heartbeat(result, info);
+    ASSERT_EQ(TStatusCode::OK, result.status.status_code);
+    ASSERT_TRUE(result.backend_info.__isset.support_lake_index_fast_path);
+    EXPECT_TRUE(result.backend_info.support_lake_index_fast_path);
+}
+
+// FE aborts the stream load transactions of a node's old process when the node reports a new process uid, so the
+// uid must stay the same for the life of the process.
+TEST(HeartbeatServerTest, test_report_process_uid) {
+    HeartbeatServer server;
+    THeartbeatResult first;
+    THeartbeatResult second;
+    TMasterInfo info;
+    server.heartbeat(first, info);
+    server.heartbeat(second, info);
+    ASSERT_EQ(TStatusCode::OK, first.status.status_code);
+    ASSERT_TRUE(first.backend_info.__isset.process_uid);
+    ASSERT_TRUE(second.backend_info.__isset.process_uid);
+    EXPECT_EQ(first.backend_info.process_uid, second.backend_info.process_uid);
+    EXPECT_EQ(get_process_uid(), first.backend_info.process_uid);
 }
 
 TEST(HeartbeatServerTest, test_frontend_aware_of_exit) {

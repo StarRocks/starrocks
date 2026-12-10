@@ -56,15 +56,9 @@ select count(1) from t_or_bitmap where (a = 1 and b = 2) or (a = 2 and b = 3);
 -- result:
 2
 -- !result
-update information_schema.be_configs set value="true" where name= "enable_index_segment_level_zonemap_filter";
--- result:
--- !result
-update information_schema.be_configs set value="true" where name= "enable_index_page_level_zonemap_filter";
--- result:
--- !result
-update information_schema.be_configs set value="true" where name= "enable_index_bloom_filter";
--- result:
--- !result
-update information_schema.be_configs set value="true" where name= "enable_index_bitmap_filter";
--- result:
--- !result
+CLEANUP {
+  update information_schema.be_configs set value="true" where name= "enable_index_segment_level_zonemap_filter";
+  update information_schema.be_configs set value="true" where name= "enable_index_page_level_zonemap_filter";
+  update information_schema.be_configs set value="true" where name= "enable_index_bloom_filter";
+  update information_schema.be_configs set value="true" where name= "enable_index_bitmap_filter";
+} END CLEANUP

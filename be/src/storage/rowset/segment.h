@@ -34,6 +34,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -215,6 +216,9 @@ public:
 
     uint32_t num_rows() const { return _num_rows; }
 
+    // The short key index page, as the footer gives it. Set when the segment is opened.
+    const PagePointer& short_key_index_page() const { return _short_key_index_page; }
+
     // True when the segment footer explicitly marks no .vi file for this segment
     // (e.g. the writer's vector index build threshold was not met). The
     // SegmentIterator uses this to skip opening the .vi file and go straight to
@@ -226,6 +230,8 @@ public:
     // If |stats| is not null, the read of the index page is added to it; only the call that loads counts.
     Status load_index(const LakeIOOptions& lake_io_opts = {}, OlapReaderStatistics* stats = nullptr);
     bool has_loaded_index() const;
+    // True only after a successful footer open; a metadata cache entry may still be opening.
+    bool has_opened() const { return invoked(_open_once); }
 
     Status new_inverted_index_iterator(uint32_t cid, InvertedIndexIterator** iter, const SegmentReadOptions& opts,
                                        const IndexReadOptions& index_opt);
@@ -244,6 +250,13 @@ public:
     // Update the cloud-native segment cache charge. For share-nothing rowsets,
     // mark the segment dirty when its memory usage may have changed.
     void update_cache_size();
+
+    // A column reader of this segment, sub-column readers included, calls this when its mem_usage()
+    // changes by |delta| bytes after the segment took it, e.g. when it loads an index. mem_usage() adds
+    // up these reports instead of walking every column reader on each call.
+    void add_column_reader_mem_usage(int64_t delta) {
+        _column_readers_mem_usage.fetch_add(delta, std::memory_order_relaxed);
+    }
 
     bool is_default_column(const TabletColumn& column) { return !_column_readers.contains(column.unique_id()); }
 
@@ -346,6 +359,10 @@ private:
     // This means that this segment has no data for that column, which may be added
     // after this segment is generated.
     std::map<int32_t, std::unique_ptr<ColumnReader>> _column_readers;
+    // Sum of mem_usage() over _column_readers: each reader is added when the segment takes it, and
+    // add_column_reader_mem_usage() applies every later change. Signed, because a reader the segment
+    // never took (only unit tests create one) still reports its changes here.
+    std::atomic<int64_t> _column_readers_mem_usage{0};
 
     // used to guarantee that short key index will be loaded at most once in a thread-safe way
     OnceFlag _load_index_once;

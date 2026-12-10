@@ -22,8 +22,6 @@
 #include "storage/lake/meta_file.h"
 #include "storage/lake/primary_key_manager.h"
 #include "storage/lake/tablet.h"
-#include "storage/storage_engine.h"
-#include "storage/tablet_meta_manager.h"
 #include "storage_primitive/primary_key_encoder.h"
 
 namespace starrocks::lake {
@@ -77,14 +75,6 @@ Status LakePrimaryKeyRecover::pre_cleanup() {
     _builder->reset_delvecs_for_recover();
     // 2. reset primary index
     RETURN_ERROR_IF_FALSE(_tablet->primary_key_mgr()->try_remove_primary_index_cache(_tablet->id()));
-    DataDir* data_dir = StorageEngine::instance()->get_persistent_index_store(_tablet->id());
-    if (data_dir != nullptr) {
-        // clear local persistent index's index meta from rocksdb, and index files.
-        RETURN_IF_ERROR(TabletMetaManager::remove_tablet_persistent_index_meta(data_dir, _tablet->id()));
-        std::string tablet_pk_path =
-                strings::Substitute("$0/$1/", data_dir->get_persistent_index_path(), _tablet->id());
-        RETURN_IF_ERROR(fs::remove_all(tablet_pk_path));
-    }
     return Status::OK();
 }
 

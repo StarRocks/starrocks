@@ -1,0 +1,742 @@
+-- name: test_flexible_partial_update_disabled @cloud @sequential
+create database test_flex_pu_off_${uuid0};
+-- result:
+-- !result
+use test_flex_pu_off_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t (pk BIGINT NOT NULL, c1 BIGINT, c2 BIGINT, c3 BIGINT DEFAULT "7")
+PRIMARY KEY(pk) DISTRIBUTED BY HASH(pk) BUCKETS 1 PROPERTIES("replication_num" = "1");
+-- result:
+-- !result
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "column_separator:," -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_base.csv ${url}/api/test_flex_pu_off_${uuid0}/t/_stream_load
+-- result:
+0
+{
+    "Status": "Success",
+    "Message": "OK"
+}
+-- !result
+sync;
+-- result:
+-- !result
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update.json ${url}/api/test_flex_pu_off_${uuid0}/t/_stream_load
+-- result:
+0
+{
+    "Status": "Fail",
+    "Message": "partial_update_mode=flexible_row requires enable_flexible_partial_update to be enabled on the BE and the FE"
+}
+-- !result
+update information_schema.be_configs set value = "true" where name = "enable_flexible_partial_update";
+-- result:
+-- !result
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update.json ${url}/api/test_flex_pu_off_${uuid0}/t/_stream_load
+-- result:
+0
+{
+    "Status": "Fail",
+    "Message": "Flexible partial update (partial_update_mode=flexible_row) requires enable_flexible_partial_update to be enabled on the FE and the BE"
+}
+-- !result
+update information_schema.be_configs set value = "false" where name = "enable_flexible_partial_update";
+-- result:
+-- !result
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "column_separator:," -H "partial_update:true" -H "partial_update_mode:column" -H "columns:pk,c1" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.csv ${url}/api/test_flex_pu_off_${uuid0}/t/_stream_load
+-- result:
+0
+{
+    "Status": "Success",
+    "Message": "OK"
+}
+-- !result
+sync;
+-- result:
+-- !result
+select * from t order by pk;
+-- result:
+1	999	10	10
+2	20	20	20
+3	30	30	30
+4	40	40	40
+5	50	50	50
+-- !result
+drop database test_flex_pu_off_${uuid0} force;
+-- result:
+-- !result
+-- name: test_flexible_partial_update @cloud @sequential
+create database test_flex_pu_${uuid0};
+-- result:
+-- !result
+use test_flex_pu_${uuid0};
+-- result:
+-- !result
+admin set frontend config ("enable_flexible_partial_update" = "true");
+-- result:
+-- !result
+update information_schema.be_configs set value = "true" where name = "enable_flexible_partial_update";
+-- result:
+-- !result
+CREATE TABLE t_row (pk BIGINT NOT NULL, c1 BIGINT, c2 BIGINT, c3 BIGINT DEFAULT "7")
+PRIMARY KEY(pk) DISTRIBUTED BY HASH(pk) BUCKETS 1 PROPERTIES("replication_num" = "1");
+-- result:
+-- !result
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "column_separator:," -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_base.csv ${url}/api/test_flex_pu_${uuid0}/t_row/_stream_load
+-- result:
+0
+{
+    "Status": "Success",
+    "Message": "OK"
+}
+-- !result
+sync;
+-- result:
+-- !result
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update.json ${url}/api/test_flex_pu_${uuid0}/t_row/_stream_load
+-- result:
+0
+{
+    "Status": "Success",
+    "Message": "OK"
+}
+-- !result
+sync;
+-- result:
+-- !result
+select * from t_row order by pk;
+-- result:
+1	999	10	10
+2	20	888	None
+3	777	30	777
+5	50	50	50
+6	None	666	7
+7	None	None	7
+-- !result
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_second.json ${url}/api/test_flex_pu_${uuid0}/t_row/_stream_load
+-- result:
+0
+{
+    "Status": "Success",
+    "Message": "OK"
+}
+-- !result
+sync;
+-- result:
+-- !result
+select * from t_row order by pk;
+-- result:
+1	999	111	10
+2	20	888	None
+3	777	30	777
+5	50	50	50
+6	61	666	7
+7	None	None	7
+-- !result
+admin set frontend config ("enable_flexible_partial_update" = "false");
+-- result:
+-- !result
+update information_schema.be_configs set value = "false" where name = "enable_flexible_partial_update";
+-- result:
+-- !result
+drop database test_flex_pu_${uuid0} force;
+-- result:
+-- !result
+-- name: test_flexible_partial_update_rejected @cloud @sequential
+create database test_flex_pu_reject_${uuid0};
+-- result:
+-- !result
+use test_flex_pu_reject_${uuid0};
+-- result:
+-- !result
+admin set frontend config ("enable_flexible_partial_update" = "true");
+-- result:
+-- !result
+update information_schema.be_configs set value = "true" where name = "enable_flexible_partial_update";
+-- result:
+-- !result
+CREATE TABLE t (pk BIGINT NOT NULL, c1 BIGINT, c2 BIGINT, c3 BIGINT)
+PRIMARY KEY(pk) DISTRIBUTED BY HASH(pk) BUCKETS 1 PROPERTIES("replication_num" = "1");
+-- result:
+-- !result
+CREATE TABLE t_ai (pk BIGINT NOT NULL, ai BIGINT NOT NULL AUTO_INCREMENT, c1 BIGINT, c2 BIGINT)
+PRIMARY KEY(pk) DISTRIBUTED BY HASH(pk) BUCKETS 1 PROPERTIES("replication_num" = "1");
+-- result:
+-- !result
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "merge_condition:c1" -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_reject_${uuid0}/t/_stream_load
+-- result:
+0
+{
+    "Status": "Fail",
+    "Message": "Flexible partial update combined with merge_condition is not supported"
+}
+-- !result
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2=c1+1" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_reject_${uuid0}/t/_stream_load
+-- result:
+0
+{
+    "Status": "Fail",
+    "Message": "Flexible partial update does not support column mappings or expressions (column 'c2'): a row's column set is derived from the columns present in that row, so a derived column would never be applied"
+}
+-- !result
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "column_separator:," -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.csv ${url}/api/test_flex_pu_reject_${uuid0}/t/_stream_load
+-- result:
+0
+{
+    "Status": "Fail",
+    "Message": "flexible partial update is only supported for json format load"
+}
+-- !result
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_reject_${uuid0}/t/_stream_load
+-- result:
+0
+{
+    "Status": "Fail",
+    "Message": "flexible partial update requires partial_update=true"
+}
+-- !result
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_reject_${uuid0}/t_ai/_stream_load
+-- result:
+0
+{
+    "Status": "Fail",
+    "Message": "Flexible partial update is not supported on a table with an auto-increment column"
+}
+-- !result
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible" -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_reject_${uuid0}/t/_stream_load
+-- result:
+0
+{
+    "Status": "Fail",
+    "Message": "partial_update_mode=flexible (flexible partial update in column mode) is not supported yet; use partial_update_mode=flexible_row"
+}
+-- !result
+select count(*) from t;
+-- result:
+0
+-- !result
+select count(*) from t_ai;
+-- result:
+0
+-- !result
+admin set frontend config ("enable_flexible_partial_update" = "false");
+-- result:
+-- !result
+update information_schema.be_configs set value = "false" where name = "enable_flexible_partial_update";
+-- result:
+-- !result
+drop database test_flex_pu_reject_${uuid0} force;
+-- result:
+-- !result
+-- name: test_flexible_partial_update_renamed_column @cloud @sequential
+create database test_flex_pu_rename_${uuid0};
+-- result:
+-- !result
+use test_flex_pu_rename_${uuid0};
+-- result:
+-- !result
+admin set frontend config ("enable_flexible_partial_update" = "true");
+-- result:
+-- !result
+update information_schema.be_configs set value = "true" where name = "enable_flexible_partial_update";
+-- result:
+-- !result
+CREATE TABLE t (pk BIGINT NOT NULL, c1 BIGINT, c2 BIGINT, c3 BIGINT DEFAULT "7")
+PRIMARY KEY(pk) DISTRIBUTED BY HASH(pk) BUCKETS 1 PROPERTIES("replication_num" = "1");
+-- result:
+-- !result
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "column_separator:," -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_base.csv ${url}/api/test_flex_pu_rename_${uuid0}/t/_stream_load
+-- result:
+0
+{
+    "Status": "Success",
+    "Message": "OK"
+}
+-- !result
+sync;
+-- result:
+-- !result
+ALTER TABLE t RENAME COLUMN c1 TO c_tmp;
+-- result:
+-- !result
+ALTER TABLE t RENAME COLUMN c2 TO c1;
+-- result:
+-- !result
+ALTER TABLE t RENAME COLUMN c_tmp TO c2;
+-- result:
+-- !result
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_rename_${uuid0}/t/_stream_load
+-- result:
+0
+{
+    "Status": "Success",
+    "Message": "OK"
+}
+-- !result
+sync;
+-- result:
+-- !result
+select pk, c1, c2, c3 from t order by pk;
+-- result:
+1	999	10	10
+2	20	20	20
+3	30	30	30
+4	40	40	40
+5	50	50	50
+-- !result
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_second.json ${url}/api/test_flex_pu_rename_${uuid0}/t/_stream_load
+-- result:
+0
+{
+    "Status": "Success",
+    "Message": "OK"
+}
+-- !result
+sync;
+-- result:
+-- !result
+select pk, c1, c2, c3 from t order by pk;
+-- result:
+1	999	111	10
+2	20	20	20
+3	30	30	30
+4	40	40	40
+5	50	50	50
+6	61	None	7
+-- !result
+admin set frontend config ("enable_flexible_partial_update" = "false");
+-- result:
+-- !result
+update information_schema.be_configs set value = "false" where name = "enable_flexible_partial_update";
+-- result:
+-- !result
+drop database test_flex_pu_rename_${uuid0} force;
+-- result:
+-- !result
+-- name: test_flexible_partial_update_not_null @cloud @sequential
+create database test_flex_pu_not_null_${uuid0};
+-- result:
+-- !result
+use test_flex_pu_not_null_${uuid0};
+-- result:
+-- !result
+admin set frontend config ("enable_flexible_partial_update" = "true");
+-- result:
+-- !result
+update information_schema.be_configs set value = "true" where name = "enable_flexible_partial_update";
+-- result:
+-- !result
+CREATE TABLE t (pk BIGINT NOT NULL, c1 BIGINT NOT NULL, c2 BIGINT NOT NULL DEFAULT "7", c3 BIGINT)
+PRIMARY KEY(pk) DISTRIBUTED BY HASH(pk) BUCKETS 1 PROPERTIES("replication_num" = "1");
+-- result:
+-- !result
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "column_separator:," -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_base.csv ${url}/api/test_flex_pu_not_null_${uuid0}/t/_stream_load
+-- result:
+0
+{
+    "Status": "Success",
+    "Message": "OK"
+}
+-- !result
+sync;
+-- result:
+-- !result
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_not_null.json ${url}/api/test_flex_pu_not_null_${uuid0}/t/_stream_load
+-- result:
+0
+{
+    "Status": "Success",
+    "Message": "OK"
+}
+-- !result
+sync;
+-- result:
+-- !result
+select * from t order by pk;
+-- result:
+1	10	10	111
+2	222	20	20
+3	30	30	30
+5	50	50	50
+6	0	7	666
+-- !result
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "max_filter_ratio:0.5" -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_not_null_explicit.json ${url}/api/test_flex_pu_not_null_${uuid0}/t/_stream_load
+-- result:
+0
+{
+    "Status": "Success",
+    "Message": "OK"
+}
+-- !result
+sync;
+-- result:
+-- !result
+select * from t order by pk;
+-- result:
+1	10	10	111
+2	222	20	20
+3	30	30	30
+5	50	555	50
+6	0	7	666
+-- !result
+admin set frontend config ("enable_flexible_partial_update" = "false");
+-- result:
+-- !result
+update information_schema.be_configs set value = "false" where name = "enable_flexible_partial_update";
+-- result:
+-- !result
+drop database test_flex_pu_not_null_${uuid0} force;
+-- result:
+-- !result
+
+-- name: test_flexible_partial_update_key_sort_key @cloud @sequential
+create database test_flex_pu_sort_key_${uuid0};
+-- result:
+-- !result
+use test_flex_pu_sort_key_${uuid0};
+-- result:
+-- !result
+admin set frontend config ("enable_flexible_partial_update" = "true");
+-- result:
+-- !result
+update information_schema.be_configs set value = "true" where name = "enable_flexible_partial_update";
+-- result:
+-- !result
+CREATE TABLE t (pk BIGINT NOT NULL, pk2 BIGINT NOT NULL, c1 BIGINT, c2 BIGINT, c3 BIGINT DEFAULT "7")
+PRIMARY KEY(pk, pk2) DISTRIBUTED BY HASH(pk) BUCKETS 1 ORDER BY (pk2, pk) PROPERTIES("replication_num" = "1");
+-- result:
+-- !result
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "column_separator:," -H "columns:pk,pk2,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_sort_key_base.csv ${url}/api/test_flex_pu_sort_key_${uuid0}/t/_stream_load
+-- result:
+0
+{
+    "Status": "Success",
+    "Message": "OK"
+}
+-- !result
+sync;
+-- result:
+-- !result
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,pk2,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_sort_key.json ${url}/api/test_flex_pu_sort_key_${uuid0}/t/_stream_load
+-- result:
+0
+{
+    "Status": "Success",
+    "Message": "OK"
+}
+-- !result
+sync;
+-- result:
+-- !result
+select * from t order by pk;
+-- result:
+1	10	999	10	10
+2	20	20	888	None
+4	40	40	40	444
+5	5	None	555	7
+-- !result
+select pk, c2 from t where pk2 = 5;
+-- result:
+5	555
+-- !result
+CLEANUP {
+admin set frontend config ("enable_flexible_partial_update" = "false");
+update information_schema.be_configs set value = "false" where name = "enable_flexible_partial_update";
+drop database if exists test_flex_pu_sort_key_${uuid0} force;
+} END CLEANUP
+-- name: test_flexible_partial_update_value_sort_key @cloud @sequential
+create database test_flex_pu_value_sort_key_${uuid0};
+-- result:
+-- !result
+use test_flex_pu_value_sort_key_${uuid0};
+-- result:
+-- !result
+admin set frontend config ("enable_flexible_partial_update" = "true");
+-- result:
+-- !result
+update information_schema.be_configs set value = "true" where name = "enable_flexible_partial_update";
+-- result:
+-- !result
+CREATE TABLE t (pk BIGINT NOT NULL, s BIGINT, c1 BIGINT, c2 BIGINT DEFAULT "7")
+PRIMARY KEY(pk) DISTRIBUTED BY HASH(pk) BUCKETS 1 ORDER BY (s, pk) PROPERTIES("replication_num" = "1");
+-- result:
+-- !result
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "column_separator:," -H "columns:pk,s,c1,c2" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_value_sort_key_base.csv ${url}/api/test_flex_pu_value_sort_key_${uuid0}/t/_stream_load
+-- result:
+0
+{
+    "Status": "Success",
+    "Message": "OK"
+}
+-- !result
+sync;
+-- result:
+-- !result
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,s,c1,c2,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_value_sort_key.json ${url}/api/test_flex_pu_value_sort_key_${uuid0}/t/_stream_load
+-- result:
+0
+{
+    "Status": "Success",
+    "Message": "OK"
+}
+-- !result
+sync;
+-- result:
+-- !result
+select * from t order by pk;
+-- result:
+1	10	111	1000
+2	55	200	None
+4	None	444	4000
+5	15	501	502
+6	60	600	6000
+7	35	None	7
+8	25	800	7
+-- !result
+select pk, s from t where s = 15;
+-- result:
+5	15
+-- !result
+select pk, s from t where s = 20;
+-- result:
+-- !result
+select pk, s from t where s between 10 and 30 order by pk;
+-- result:
+1	10
+5	15
+8	25
+-- !result
+select pk, s from t where s > 30 order by pk;
+-- result:
+2	55
+6	60
+7	35
+-- !result
+select pk, s from t where s < 20 order by pk;
+-- result:
+1	10
+5	15
+-- !result
+select pk, s from t where s in (5, 50, 55) order by pk;
+-- result:
+2	55
+-- !result
+select pk from t where s is null;
+-- result:
+4
+-- !result
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,s,c1,c2" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_value_sort_key_missing.json ${url}/api/test_flex_pu_value_sort_key_${uuid0}/t/_stream_load 2>/dev/null | grep -oE '"Status": *"Fail"|a row omits sort key column .s.'
+-- result:
+0
+"Status": "Fail"
+a row omits sort key column 's'
+-- !result
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_value_sort_key_${uuid0}/t/_stream_load 2>/dev/null | grep -oE '"Status": *"Fail"|partial update on table with sort key must provide all sort key columns'
+-- result:
+0
+"Status": "Fail"
+partial update on table with sort key must provide all sort key columns
+-- !result
+sync;
+-- result:
+-- !result
+select * from t order by pk;
+-- result:
+1	10	111	1000
+2	55	200	None
+4	None	444	4000
+5	15	501	502
+6	60	600	6000
+7	35	None	7
+8	25	800	7
+-- !result
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,s,c1,c2,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_value_sort_key_delete.json ${url}/api/test_flex_pu_value_sort_key_${uuid0}/t/_stream_load
+-- result:
+0
+{
+    "Status": "Success",
+    "Message": "OK"
+}
+-- !result
+sync;
+-- result:
+-- !result
+select * from t order by pk;
+-- result:
+1	12	111	1
+2	55	200	None
+4	None	444	4000
+5	15	501	502
+7	35	None	7
+-- !result
+select pk, s from t where s between 0 and 100 order by pk;
+-- result:
+1	12
+2	55
+5	15
+7	35
+-- !result
+select pk, s from t where s = 10;
+-- result:
+-- !result
+CLEANUP {
+admin set frontend config ("enable_flexible_partial_update" = "false");
+update information_schema.be_configs set value = "false" where name = "enable_flexible_partial_update";
+drop database if exists test_flex_pu_value_sort_key_${uuid0} force;
+} END CLEANUP
+-- name: test_flexible_partial_update_transaction @cloud @sequential
+create database test_flex_pu_txn_${uuid0};
+-- result:
+-- !result
+use test_flex_pu_txn_${uuid0};
+-- result:
+-- !result
+admin set frontend config ("enable_flexible_partial_update" = "true");
+-- result:
+-- !result
+update information_schema.be_configs set value = "true" where name = "enable_flexible_partial_update";
+-- result:
+-- !result
+CREATE TABLE t (pk BIGINT NOT NULL, c1 BIGINT, c2 BIGINT, c3 BIGINT DEFAULT "7")
+PRIMARY KEY(pk) DISTRIBUTED BY HASH(pk) BUCKETS 1 PROPERTIES("replication_num" = "1");
+-- result:
+-- !result
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "column_separator:," -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_base.csv ${url}/api/test_flex_pu_txn_${uuid0}/t/_stream_load
+-- result:
+0
+{
+    "Status": "Success",
+    "Message": "OK"
+}
+-- !result
+sync;
+-- result:
+-- !result
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_rollback_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -XPOST ${url}/api/transaction/begin | jq -r '.Status'
+-- result:
+0
+OK
+-- !result
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_rollback_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update.json -XPUT ${url}/api/transaction/load | jq -r '.Status'
+-- result:
+0
+OK
+-- !result
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_rollback_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -XPOST ${url}/api/transaction/rollback | jq -r '.Status'
+-- result:
+0
+OK
+-- !result
+select * from t order by pk;
+-- result:
+1	10	10	10
+2	20	20	20
+3	30	30	30
+4	40	40	40
+5	50	50	50
+-- !result
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_mode_change_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -XPOST ${url}/api/transaction/begin | jq -r '.Status'
+-- result:
+0
+OK
+-- !result
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_mode_change_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json -XPUT ${url}/api/transaction/load | jq -r '.Status'
+-- result:
+0
+OK
+-- !result
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_mode_change_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json -XPUT ${url}/api/transaction/load | jq -r '.Status'
+-- result:
+0
+INTERNAL_ERROR
+-- !result
+shell: curl -s --location-trusted -u root: "${url}/api/test_flex_pu_txn_${uuid0}/get_load_state?label=flex_txn_mode_change_${uuid0}" | jq -r '.state'
+-- result:
+0
+ABORTED
+-- !result
+select * from t order by pk;
+-- result:
+1	10	10	10
+2	20	20	20
+3	30	30	30
+4	40	40	40
+5	50	50	50
+-- !result
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_channel_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "channel_id:0" -H "channel_num:1" -XPOST ${url}/api/transaction/begin | jq -r '.Status'
+-- result:
+0
+OK
+-- !result
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_channel_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "channel_id:0" -H "channel_num:1" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json -XPUT ${url}/api/transaction/load | jq -r '.Status'
+-- result:
+0
+FAILED
+-- !result
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_multi_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "transaction_type:multi" -XPOST ${url}/api/transaction/begin | jq -r '.Status'
+-- result:
+0
+OK
+-- !result
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_multi_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "transaction_type:multi" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json -XPUT ${url}/api/transaction/load | jq -r '.Status'
+-- result:
+0
+FAILED
+-- !result
+select * from t order by pk;
+-- result:
+1	10	10	10
+2	20	20	20
+3	30	30	30
+4	40	40	40
+5	50	50	50
+-- !result
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_commit_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -XPOST ${url}/api/transaction/begin | jq -r '.Status'
+-- result:
+0
+OK
+-- !result
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_commit_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update.json -XPUT ${url}/api/transaction/load | jq -r '.Status'
+-- result:
+0
+OK
+-- !result
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_commit_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_second.json -XPUT ${url}/api/transaction/load | jq -r '.Status'
+-- result:
+0
+OK
+-- !result
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_commit_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -XPOST ${url}/api/transaction/prepare | jq -r '.Status'
+-- result:
+0
+OK
+-- !result
+select * from t order by pk;
+-- result:
+1	10	10	10
+2	20	20	20
+3	30	30	30
+4	40	40	40
+5	50	50	50
+-- !result
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_commit_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -XPOST ${url}/api/transaction/commit | jq -r '.Status'
+-- result:
+0
+OK
+-- !result
+sync;
+-- result:
+-- !result
+select * from t order by pk;
+-- result:
+1	999	111	10
+2	20	888	None
+3	777	30	777
+5	50	50	50
+6	61	666	7
+7	None	None	7
+-- !result
+CLEANUP {
+admin set frontend config ("enable_flexible_partial_update" = "false");
+update information_schema.be_configs set value = "false" where name = "enable_flexible_partial_update";
+drop database if exists test_flex_pu_txn_${uuid0} force;
+} END CLEANUP
