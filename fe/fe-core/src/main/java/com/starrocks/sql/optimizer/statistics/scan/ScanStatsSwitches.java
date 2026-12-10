@@ -37,13 +37,13 @@ public record ScanStatsSwitches(boolean incrementalRead,
                                 boolean singleTableDefault,
                                 boolean limited) {
 
-    static ScanStatsSwitches read(ScanStatsRequest request, ScanStatsSources sources) {
+    static ScanStatsSwitches read(ScanStatsRequest request, boolean metadataBlocked) {
         // read for every scan, also where a policy did not look at it before: a context without a session (or
         // without its variables) has none of its switches set
         OptimizerContext session = request.session();
         SessionVariable variables = session == null ? null : session.getSessionVariable();
         return new ScanStatsSwitches(request.isIncrementalRead(),
-                sources.isMetadataStatisticsBlocked(request),
+                metadataBlocked,
                 variables != null && variables.disableTableStatsFromMetadataForSingleTable()
                         && session.getSourceTablesCount() == 1,
                 request.limit() >= 0);

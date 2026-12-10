@@ -24,59 +24,47 @@ import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 /**
  * Runs one file-level metadata statistics collection of a scan: the planning budget, the deadline, the per-query
  * cache and the trace. The policy decides whether the source should run and the source does the reading; this class
  * owns only the budget mechanics every file-level source shares.
  */
-final class StatsCollectionRunner {
+final class FileStatsCollectionRunner {
     static final String TRACE = "ScanStats.fileSource";
 
     private final ScanStatsRequest request;
-    private final ScanStatsSources sources;
     private final ScanStatsSwitches switches;
     private final long budgetMillis;
     // One key per collection attempt: the source's table and the attempt's number in the query, so the scans of one
     // query (a join of two formats, the same table twice) do not overwrite each other's trace.
     private final String traceKey;
 
-    StatsCollectionRunner(ScanStatsRequest request, ScanStatsSources sources) {
-        this(request, sources, ScanStatsSwitches.read(request, sources));
-    }
-
-    StatsCollectionRunner(ScanStatsRequest request, ScanStatsSources sources, ScanStatsSwitches switches) {
-        this(request, sources, switches, sources.fileSourceBudgetMs(request));
-    }
-
-    StatsCollectionRunner(ScanStatsRequest request, ScanStatsSources sources, ScanStatsSwitches switches,
-                          long budgetMillis) {
+    FileStatsCollectionRunner(ScanStatsRequest request, ScanStatsSwitches switches, long budgetMillis) {
         this.request = request;
-        this.sources = sources;
         this.switches = switches;
         this.budgetMillis = budgetMillis;
         this.traceKey = TRACE + "." + request.table().getName()
                 + (request.estimateId() > 0 ? "." + request.estimateId() : "");
     }
 
-    /** The file-level metadata statistics of the scan, within the planning budget; null when not collected. */
-    Statistics fileMetadata() {
-        return fileMetadata(applied -> true);
+    /**
+     * The file-level metadata statistics of the scan, within the planning budget; null when not collected. The plan
+     * is asked for only once the collection starts, so a scan that skips it does not prepare one.
+     */
+    Statistics collect(Supplier<ScanStatsPlan> plans) {
+        return collect(plans, applied -> true, () -> true);
     }
 
     /**
-     * Skips the collection when the caller would not use a row count that applies exactly these conjuncts.
+     * {@code usable} says whether the caller would use a row count that applies exactly these conjuncts (the
+     * collection is skipped otherwise); {@code interpolate} says, asked only when the source may count a partly kept
+     * partition as an estimate, whether the caller would use such an estimate. When not, the source counts exactly or
+     * declines at the first partly kept partition.
      */
-    Statistics fileMetadata(Predicate<List<ScalarOperator>> usable) {
-        return fileMetadata(usable, () -> true);
-    }
-
-    /**
-     * {@code interpolate} says, asked only when the source may count a partly kept partition as an estimate, whether
-     * the caller would use such an estimate. When not, the source counts exactly or declines at the first partly kept
-     * partition.
-     */
-    Statistics fileMetadata(Predicate<List<ScalarOperator>> usable, BooleanSupplier interpolate) {
+    Statistics collect(Supplier<ScanStatsPlan> plans, Predicate<List<ScalarOperator>> usable,
+                       BooleanSupplier interpolate) {
         // 0 turns the source off; a negative budget sets no limit (tests that want the file-level statistics always)
         long budget = budgetMillis;
         if (budget == 0 || switches.fileSourceOff()) {
@@ -90,7 +78,7 @@ final class StatsCollectionRunner {
         // One deadline from here: planning the source (listing and filtering the manifests) counts too.
         long start = System.nanoTime();
         ScanStatsDeadline deadline = ScanStatsDeadline.forBudget(budget);
-        ScanStatsPlan plan = sources.fileMetadata(request);
+        ScanStatsPlan plan = plans.get();
         if (plan == null) {
             // the source records why it cannot answer
             return null;
