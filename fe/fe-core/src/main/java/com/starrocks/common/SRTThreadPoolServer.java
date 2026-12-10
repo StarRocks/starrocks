@@ -257,20 +257,34 @@ public class SRTThreadPoolServer extends TServer {
 
     protected void execute() {
         while (!stopped_) {
+            TTransport client = null;
             try {
                 // Deliberately not stamped before accept(): a failing accept() (EMFILE, a closed
                 // server socket) spins this loop, and stamping here would report a healthy acceptor
                 // through exactly the outage the heartbeat exists to expose.
-                TTransport client = serverTransport_.accept();
+                client = serverTransport_.accept();
                 markAcceptorProgress();
                 reportRejectedConnections(false);
-                submitClient(client);
+                TTransport accepted = client;
+                client = null;
+                submitClient(accepted);
             } catch (TTransportException ttx) {
+                closeQuietly(client);
                 if (!stopped_) {
-                    LOG.warn("Transport error occurred during acceptance of message.", ttx);
+                    warnSafely("Transport error occurred during acceptance of message.", ttx);
                 }
             } catch (Throwable t) {
-                LOG.warn("Error occurred during acceptance of message.", t);
+                closeQuietly(client);
+                warnSafely("Error occurred during acceptance of message.", t);
+                if (t instanceof OutOfMemoryError && !stopped_) {
+                    try {
+                        Thread.sleep(100);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    } catch (OutOfMemoryError ignored) {
+                        // Ignore secondary OOM while backing off.
+                    }
+                }
             }
         }
         // The acceptor is the only reporter, so flush what the open window still holds.
@@ -278,17 +292,43 @@ public class SRTThreadPoolServer extends TServer {
         reportRejectedConnections(true);
     }
 
+    private static void closeQuietly(TTransport client) {
+        if (client == null) {
+            return;
+        }
+        try {
+            client.close();
+        } catch (Throwable ignored) {
+            // Best-effort close.
+        }
+    }
+
+    private static void warnSafely(String msg, Throwable t) {
+        try {
+            LOG.warn(msg, t);
+        } catch (OutOfMemoryError ignored) {
+            // Keep the thrift accept loop alive when logging itself runs out of heap.
+        }
+    }
+
     @VisibleForTesting
     void submitClient(TTransport client) {
-        SRTThreadPoolServer.WorkerProcess worker = new SRTThreadPoolServer.WorkerProcess(client);
         try {
+            SRTThreadPoolServer.WorkerProcess worker = new SRTThreadPoolServer.WorkerProcess(client);
             executorService.execute(worker);
         } catch (RejectedExecutionException e) {
-            recordRejectedConnection(client);
-            client.close();
+            try {
+                recordRejectedConnection(client);
+            } finally {
+                closeQuietly(client);
+            }
         } catch (Throwable t) {
-            client.close();
-            LOG.error("ExecutorService threw error: " + t, t);
+            closeQuietly(client);
+            try {
+                LOG.error("ExecutorService threw error: {}", t.getMessage(), t);
+            } catch (OutOfMemoryError ignored) {
+                // Keep the thrift accept loop alive when logging itself runs out of heap.
+            }
         }
     }
 

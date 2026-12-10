@@ -19,6 +19,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.starrocks.catalog.Column;
+import com.starrocks.catalog.IcebergView;
 import com.starrocks.common.DdlException;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.hive.RemoteFileInputFormat;
@@ -65,6 +66,9 @@ import org.apache.iceberg.types.EdgeAlgorithm;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.DateTimeUtil;
 import org.apache.iceberg.util.StructProjection;
+import org.apache.iceberg.view.SQLViewRepresentation;
+import org.apache.iceberg.view.View;
+import org.apache.iceberg.view.ViewVersion;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
@@ -100,6 +104,30 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 public class IcebergApiConverterTest {
+
+    @Test
+    public void testToViewCopiesPropertiesForEachWrapper() {
+        View source = mock(View.class);
+        ViewVersion version = mock(ViewVersion.class);
+        SQLViewRepresentation sql = mock(SQLViewRepresentation.class);
+        Map<String, String> properties = Map.of("comment", "original");
+        when(source.name()).thenReturn("v");
+        when(source.properties()).thenReturn(properties);
+        when(source.schema()).thenReturn(new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get())));
+        when(source.currentVersion()).thenReturn(version);
+        when(source.sqlFor("starrocks")).thenReturn(sql);
+        when(sql.sql()).thenReturn("SELECT 1 AS id");
+        when(version.defaultNamespace()).thenReturn(Namespace.of("db"));
+
+        IcebergView first = IcebergApiConverter.toView("catalog", "db", source);
+        IcebergView second = IcebergApiConverter.toView("catalog", "db", source);
+        first.getProperties().put("comment", "wrapper-only");
+        first.getFullSchema().get(0).setName("wrapper-only");
+        assertEquals("original", second.getProperties().get("comment"));
+        assertEquals("original", second.getComment());
+        assertEquals("original", source.properties().get("comment"));
+        assertEquals("id", second.getFullSchema().get(0).getName());
+    }
 
     @Test
     public void testGetHdfsFileFormat() {

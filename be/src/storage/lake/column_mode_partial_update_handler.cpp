@@ -62,6 +62,7 @@
 #include "storage/lake/meta_file.h"
 #include "storage/lake/parallel_task_runner.h"
 #include "storage/lake/primary_key_manager.h"
+#include "storage/lake/rowset_update_state.h"
 #include "storage/pk_vector_chunk_size.h"
 #include "storage/rowset/column_iterator.h"
 #include "storage/rowset/column_reader.h"
@@ -216,11 +217,7 @@ StatusOr<std::unique_ptr<SegmentWriter>> ColumnModePartialUpdateHandler::_prepar
     WritableFileOptions opts{.sync_on_close = true, .mode = FileSystem::CREATE_OR_OPEN_WITH_TRUNCATE};
     SegmentWriterOptions writer_options;
 
-    if (auto metadata = params.tablet->tablet_mgr()->get_latest_cached_tablet_metadata(params.tablet->id());
-        metadata && metadata->has_flat_json_config()) {
-        writer_options.flat_json_config = std::make_shared<FlatJsonConfig>();
-        writer_options.flat_json_config->update(metadata->flat_json_config());
-    }
+    writer_options.flat_json_config = publish_flat_json_config(params);
 
     if (config::enable_transparent_data_encryption) {
         ASSIGN_OR_RETURN(auto pair, KeyCache::instance().create_encryption_meta_pair_using_current_kek());
@@ -1506,6 +1503,13 @@ Status ColumnModePartialUpdateHandler::execute(const RowsetUpdateStateParams& pa
     TRACE_COUNTER_SCOPE_LATENCY_US("pcu_execute_us");
     // 1. load update state first
     RETURN_IF_ERROR(_load_update_state(params));
+
+    // A flexible partial update is applied in row mode only (partial_update_mode=flexible_row), and the
+    // writer refuses one in column mode. Merged here, the NULL placeholders its update files hold in every
+    // cell a row did not declare would overwrite those columns.
+    if (params.op_write.has_txn_meta() && params.op_write.txn_meta().flexible_partial_update()) {
+        return Status::NotSupported("flexible partial update is not supported in column mode");
+    }
 
     const auto& txn_meta = params.op_write.txn_meta();
 

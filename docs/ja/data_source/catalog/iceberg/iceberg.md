@@ -45,7 +45,9 @@ Parquet データファイルを使用するフォーマットバージョン 3 
 
 ネストされた値を返すには、末端の値を取り出して明示的にシリアライズします。例えば、配列には `ST_AsText(places[1])`、マップには `ST_AsText(places_by_id[42])`、構造体には `ST_AsBinary(location.shape)` を使用します。GEO フィールドを含むコンテナを直接出力することはできません。
 
-いずれかの階層に GEO 型のマップキーがある場合や、未対応の地理空間メタデータがある場合は、コンテナ全体が `UNKNOWN_TYPE` にマッピングされます。GEO の比較、グループ化、並べ替え、空間境界によるプルーニング、ネストされた GEO を含む SQL 定義の保存、これらのコンテナのネイティブテーブルへの格納には引き続き対応していません。
+いずれかの階層に GEO 型のマップキーがある場合や、未対応の地理空間メタデータがある場合は、コンテナ全体が `UNKNOWN_TYPE` にマッピングされます。GEO の比較、グループ化、並べ替え、空間境界によるプルーニング、これらのコンテナのネイティブテーブルへの格納には引き続き対応していません。
+
+内部カタログのビュー定義では、ネストされた GEO 式を使用できます。マテリアライズドビューやその他の保存 SQL 定義では、ネストされた GEO は引き続き使用できません。
 
 ローリングアップグレードでは、まずすべての BE と CN ノードを Parquet 内の該当するネストされた GEO 型の読み取りに対応するバージョンにアップグレードしてください。その後、FE ノードを SQL での読み取りを有効にするバージョンにアップグレードしてください。
 
@@ -343,6 +345,8 @@ REST catalog 用の `MetastoreParams`:
 - `iceberg.catalog.rest.view-endpoints-enabled`
   - 必須: いいえ
   - 説明: ビュー関連の操作をサポートするためにビューエンドポイントを有効にするかどうか。`false`に設定すると、`getView`などのビュー操作が無効になります。デフォルト：`true`。
+
+SELECT クエリの計画時には、同じクエリの ConnectorMetadata に読み込み済みの SDK ビューメタデータを、Iceberg ビューの繰り返し参照で再利用します。各参照は独立した StarRocks ビューを作成し、解析と意味解析も個別に実行します。この再利用はネイティブテーブルのメタデータと同じクエリ単位のライフサイクルに従い、後続のクエリでは Catalog のメタデータを再度読み込みます。同時にキャッシュミスした場合、ビューを複数回読み込むことがあります。リモートで DDL 変更が同時に行われる場合、このキャッシュは単一のビューバージョンの使用を保証しません。
 
 次の例は、Tabular をメタストアとして使用する Iceberg catalog `tabular` を作成します。
 
@@ -852,7 +856,7 @@ v3.3.3 以降、StarRocks は [定期的なメタデータリフレッシュ戦�
 | :-------------------------------------------- | :-------------------- | :----------------------------------------------------------- |
 | enable_iceberg_metadata_cache                 | true                  | Iceberg 関連のメタデータ（Table Cache、Partition Name Cache、Manifest 内の Data File Cache および Delete Data File Cache を含む）をキャッシュするかどうか。 |
 | iceberg_manifest_cache_with_column_statistics | true                  | 列の統計をキャッシュするかどうか。有効にすると、パーティションソース列、ソートキー列、identifier 列の統計は常にキャッシュされ、その他の列も合計 `iceberg_manifest_cache_statistics_max_columns` 列までキャッシュされます。これにより、キャッシュがウォームな状態でもファイルレベルの min/max プルーニングが機能します。 |
-| iceberg_manifest_cache_statistics_max_columns | 100                   | `iceberg_manifest_cache_with_column_statistics` が有効な場合に、Manifest ごとに統計をキャッシュする列の最大数。パーティションソース列、ソートキー列、identifier 列は常にキャッシュされ、残りの枠は、まずメトリクスモードが min/max の上限・下限を書き込む列（`truncate(N)` または `full`）に割り当てられ、その中でも `write.metadata.metrics.column.<col>` で明示的に設定された列が優先されます。その後に `counts` のみの列に割り当てられます。各グループ内では、トップレベルのプリミティブ列にフィールド ID 順に割り当てられ、次に struct 内のプリミティブフィールドに割り当てられます。配列や map 内のフィールドはプルーニングに使えないため、キャッシュされません。統計は列ごとに格納され、データファイル 1 つあたり 1 列につき約 25 バイトです。STRING 列と BINARY 列の 16 文字（バイト）を超える上限・下限は、Iceberg のデフォルトの `truncate(16)` メトリクスモードと同様にキャッシュ内で切り詰められます。プルーニング結果が誤ることはなく、まれにプルーニングされるファイルが少なくなるだけです。`0` に設定するとパーティションソース列、ソートキー列、identifier 列のみをキャッシュします。負の値は `0` として扱われます。 |
+| iceberg_manifest_cache_statistics_max_columns | 100                   | `iceberg_manifest_cache_with_column_statistics` が有効な場合に、Manifest ごとに統計をキャッシュする列の最大数。パーティションソース列、ソートキー列、identifier 列は常にキャッシュされ、残りの枠は、まずメトリクスモードが min/max の上限・下限を書き込む列（`truncate(N)` または `full`）に割り当てられ、その中でも `write.metadata.metrics.column.<col>` で明示的に設定された列が優先されます。その後に `counts` のみの列に割り当てられます。各グループ内では、トップレベルのプリミティブ列にフィールド ID 順に割り当てられ、次に struct 内のプリミティブフィールドに割り当てられます。配列や map 内のフィールドはプルーニングに使えないため、キャッシュされません。統計は列ごとに格納され、データファイル 1 つあたり 1 列につき約 25 バイトです。STRING 列と BINARY 列の 16 文字（バイト）を超える上限・下限は、Iceberg のデフォルトの `truncate(16)` メトリクスモードと同様にキャッシュ内で切り詰められます。プルーニング結果が誤ることはなく、まれにプルーニングされるファイルが少なくなるだけです。`0` に設定するとパーティションソース列、ソートキー列、identifier 列のみをキャッシュします。負の値は `0` として扱われます。v4.2.1 以降でサポートされています。 |
 | refresh_iceberg_manifest_min_length           | 2 * 1024 * 1024       | Data File Cache のリフレッシュをトリガーする最小の Manifest ファイル長。 |
 | iceberg_data_file_cache_memory_usage_ratio    | 0.1                   | Data File Manifest キャッシュの最大メモリ使用率。FE 設定項目 `iceberg_data_file_cache_global_memory_ratio` が `0` より大きい場合は無視されます。v3.5.6 以降でサポートされています。 |
 | iceberg_delete_file_cache_memory_usage_ratio  | 0.1                   | Delete File Manifest キャッシュの最大メモリ使用率。FE 設定項目 `iceberg_delete_file_cache_global_memory_ratio` が `0` より大きい場合は無視されます。v3.5.6 以降でサポートされています。 |
@@ -1538,19 +1542,19 @@ v3.3.3 以降、StarRocks は [定期的なメタデータリフレッシュ戦�
 
 - 単位: -
 - デフォルト値: true
-- 説明: 定期的な Iceberg メタデータキャッシュのリフレッシュを有効にするかどうか。これが有効になると、StarRocks は Iceberg クラスターのメタストア（Hive Metastore または AWS Glue）をポーリングし、頻繁にアクセスされる Iceberg catalog のキャッシュされたメタデータをリフレッシュしてデータの変更を認識します。`true` は Iceberg メタデータキャッシュのリフレッシュを有効にし、`false` はそれを無効にします。
+- 説明: 外部カタログのキャッシュ済みメタデータを定期的にバックグラウンド更新するかどうか。有効にすると、StarRocks は最近アクセスされた Iceberg テーブルのキャッシュ済みメタデータを更新します。テーブルメタデータは、その Iceberg カタログに設定されたカタログサービス（Hive Metastore、AWS Glue、REST、Hadoop、または JDBC）から読み取ります。そのメタデータが変わった場合、StarRocks はキャッシュ済みのマニフェストとデータファイルも更新します。`true` は更新を有効にし、`false` は無効にします。
 
 ##### background_refresh_metadata_interval_millis
 
 - 単位: ミリ秒
 - デフォルト値: 600000
-- 説明: 2 つの連続した Iceberg メタデータキャッシュリフレッシュの間隔。- 単位: ミリ秒。
+- 説明: 外部カタログのキャッシュ済みメタデータを連続してバックグラウンド更新する間隔。
 
-##### background_refresh_metadata_time_secs_since_last_access_sec
+##### background_refresh_metadata_time_secs_since_last_access_secs
 
 - 単位: 秒
 - デフォルト値: 86400
-- 説明: Iceberg メタデータキャッシュリフレッシュタスクの有効期限。アクセスされた Iceberg catalog に対して、指定された時間を超えてアクセスされていない場合、StarRocks はそのキャッシュされたメタデータのリフレッシュを停止します。アクセスされていない Iceberg catalog に対して、StarRocks はそのキャッシュされたメタデータをリフレッシュしません。
+- 説明: Iceberg テーブルが最後にアクセスされてから、StarRocks がそのテーブルのキャッシュ済みメタデータの更新を続ける時間。StarRocks はテーブルごとに判断します。アクセスされていないテーブルは更新されません。
 
 ## 付録 A: 定期的なメタデータリフレッシュ戦略
 

@@ -14,7 +14,7 @@ products: [oss, enterprise, cloud, anywhere]
 すべてのユーザーは自分自身の認証情報を表示する権限を持っています。`user_admin` ロールを持つユーザーのみが、すべてのユーザーまたは指定されたユーザーの認証情報を表示できます。
 :::
 
-security integration を通じてログインするユーザーは StarRocks 内に作成されません。StarRocks はそのセッション用に仮想ユーザーを作成します。このようなユーザーは、`FOR` を指定しない `SHOW AUTHENTICATION` で自分の認証情報を表示できます。`FOR USERNAME` には StarRocks 内に作成されたユーザーのみ指定できるため、このようなユーザーは指定できず、`SHOW ALL AUTHENTICATION` でも返されません。
+security integration を通じてログインするユーザーは StarRocks 内に作成されません。StarRocks はそのセッション用に仮想ユーザーを作成します。v4.2.1 以降、このようなユーザーは、`FOR` を指定しない `SHOW AUTHENTICATION` で自分の認証情報を表示できます。`FOR USERNAME` には StarRocks 内に作成されたユーザーのみ指定できるため、このようなユーザーは指定できず、`SHOW ALL AUTHENTICATION` でも返されません。
 
 ## 構文
 

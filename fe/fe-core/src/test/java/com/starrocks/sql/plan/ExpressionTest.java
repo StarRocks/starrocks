@@ -68,6 +68,20 @@ public class ExpressionTest extends PlanTestBase {
     // (QueryTransformer.getOrCreateColumnRefOperator). Repeats of one Expr are already merged by ExpressionMapping,
     // so they do not test it.
     @Test
+    public void testIntegerToBooleanCastIsKept() throws Exception {
+        // x -> boolean maps every non-zero value to 1, so the boolean cast must not be removed (RB-1115, RB-1524)
+        String plan = getFragmentPlan("select v1 from t0 where cast(v2 as boolean) = 1");
+        assertContains(plan, "CAST(CAST(2: v2 AS BOOLEAN) AS TINYINT) = 1");
+
+        plan = getFragmentPlan("select cast(cast(v2 as boolean) as int) from t0");
+        assertContains(plan, "CAST(CAST(2: v2 AS BOOLEAN) AS INT)");
+
+        plan = getFragmentPlan("select cast(cast(2 as boolean) as int), cast(cast(-128 as boolean) as int)");
+        assertContains(plan, "CAST(CAST(2 AS BOOLEAN) AS INT)");
+        assertContains(plan, "CAST(CAST(-128 AS BOOLEAN) AS INT)");
+    }
+
+    @Test
     public void testEqualSelectExpressionsShareOneColumn() throws Exception {
         // project(): one pattern is a CHAR(4) constant, the other a VARCHAR one; they are equal through matchesType()
         assertContains(getFragmentPlan("select t1a like cast('abc%' as char(4)), t1a like 'abc%' from test_all_type"),
@@ -2259,5 +2273,18 @@ public class ExpressionTest extends PlanTestBase {
             starRocksAssert.dropTable("rc_t");
             starRocksAssert.dropTable("rc_t2");
         }
+    }
+
+    @Test
+    public void testFoldVarbinaryComparison() throws Exception {
+        // Comparisons of two VARBINARY constants folded as if the left side were smaller
+        String plan = getFragmentPlan("select X'01' = X'01', X'01' != X'01', X'01' < X'01', X'02' > X'01', " +
+                "X'01' <=> X'01', X'01' in (X'01'), cast('a' as varbinary) = cast('a' as varbinary)");
+        assertContains(plan, "<slot 2> : TRUE", "<slot 3> : FALSE", "<slot 4> : FALSE", "<slot 5> : TRUE",
+                "<slot 6> : TRUE", "<slot 7> : TRUE", "<slot 8> : TRUE");
+        // folded to TRUE: the same plan as WHERE 1 = 1, not an EMPTYSET
+        plan = getFragmentPlan("select count(*) from t0 where X'01' = X'01'");
+        assertNotContains(plan, "EMPTYSET");
+        Assertions.assertEquals(getFragmentPlan("select count(*) from t0 where 1 = 1"), plan);
     }
 }

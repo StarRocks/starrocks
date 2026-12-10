@@ -3,20 +3,20 @@ PLAN FRAGMENT 0(F10)
   DOP: 16
   INSTANCES
     INSTANCE(0-F10#0)
-      BE: 10003
+      BE: 10001
 
 PLAN FRAGMENT 1(F09)
   DOP: 16
   INSTANCES
     INSTANCE(1-F09#0)
       DESTINATIONS: 0-F10#0
-      BE: 10001
+      BE: 10003
     INSTANCE(2-F09#1)
       DESTINATIONS: 0-F10#0
-      BE: 10003
+      BE: 10002
     INSTANCE(3-F09#2)
       DESTINATIONS: 0-F10#0
-      BE: 10002
+      BE: 10001
 
 PLAN FRAGMENT 2(F00)
   DOP: 16
@@ -78,7 +78,7 @@ PLAN FRAGMENT 4(F01)
           5. partitionID=1001,tabletID=1028
           6. partitionID=1001,tabletID=1034
           7. partitionID=1001,tabletID=1040
-        8:OlapScanNode
+        3:OlapScanNode
           1. partitionID=1001,tabletID=1004
           2. partitionID=1001,tabletID=1010
           3. partitionID=1001,tabletID=1016
@@ -107,7 +107,7 @@ PLAN FRAGMENT 4(F01)
           5. partitionID=1001,tabletID=1030
           6. partitionID=1001,tabletID=1036
           7. partitionID=1001,tabletID=1042
-        8:OlapScanNode
+        3:OlapScanNode
           1. partitionID=1001,tabletID=1006
           2. partitionID=1001,tabletID=1012
           3. partitionID=1001,tabletID=1018
@@ -135,7 +135,7 @@ PLAN FRAGMENT 4(F01)
           4. partitionID=1001,tabletID=1026
           5. partitionID=1001,tabletID=1032
           6. partitionID=1001,tabletID=1038
-        8:OlapScanNode
+        3:OlapScanNode
           1. partitionID=1001,tabletID=1008
           2. partitionID=1001,tabletID=1014
           3. partitionID=1001,tabletID=1020
@@ -150,36 +150,36 @@ PLAN FRAGMENT 4(F01)
           5. partitionID=1001,tabletID=1032
           6. partitionID=1001,tabletID=1038
 
-PLAN FRAGMENT 5(F02)
+PLAN FRAGMENT 5(F03)
   DOP: 16
   INSTANCES
-    INSTANCE(11-F02#0)
+    INSTANCE(11-F03#0)
       DESTINATIONS: 8-F01#0,9-F01#1,10-F01#2,8-F01#0,9-F01#1,10-F01#2,8-F01#0,9-F01#1,10-F01#2,8-F01#0,9-F01#1,10-F01#2,8-F01#0,9-F01#1,10-F01#2,8-F01#0,9-F01#1,10-F01#2,8-F01#0,9-F01#1
       BE: 10001
       SCAN RANGES
-        3:OlapScanNode
+        6:OlapScanNode
           1. partitionID=1362,tabletID=1367
           2. partitionID=1362,tabletID=1373
           3. partitionID=1362,tabletID=1379
           4. partitionID=1362,tabletID=1385
           5. partitionID=1362,tabletID=1391
           6. partitionID=1362,tabletID=1397
-    INSTANCE(12-F02#1)
+    INSTANCE(12-F03#1)
       DESTINATIONS: 8-F01#0,9-F01#1,10-F01#2,8-F01#0,9-F01#1,10-F01#2,8-F01#0,9-F01#1,10-F01#2,8-F01#0,9-F01#1,10-F01#2,8-F01#0,9-F01#1,10-F01#2,8-F01#0,9-F01#1,10-F01#2,8-F01#0,9-F01#1
       BE: 10002
       SCAN RANGES
-        3:OlapScanNode
+        6:OlapScanNode
           1. partitionID=1362,tabletID=1369
           2. partitionID=1362,tabletID=1375
           3. partitionID=1362,tabletID=1381
           4. partitionID=1362,tabletID=1387
           5. partitionID=1362,tabletID=1393
           6. partitionID=1362,tabletID=1399
-    INSTANCE(13-F02#2)
+    INSTANCE(13-F03#2)
       DESTINATIONS: 8-F01#0,9-F01#1,10-F01#2,8-F01#0,9-F01#1,10-F01#2,8-F01#0,9-F01#1,10-F01#2,8-F01#0,9-F01#1,10-F01#2,8-F01#0,9-F01#1,10-F01#2,8-F01#0,9-F01#1,10-F01#2,8-F01#0,9-F01#1
       BE: 10003
       SCAN RANGES
-        3:OlapScanNode
+        6:OlapScanNode
           1. partitionID=1362,tabletID=1365
           2. partitionID=1362,tabletID=1371
           3. partitionID=1362,tabletID=1377
@@ -256,7 +256,6 @@ PLAN FRAGMENT 2
      partitions=1/1
      rollup: supplier
      tabletRatio=12/12
-     tabletList=1487,1489,1491,1493,1495,1497,1499,1501,1503,1505 ...
      cardinality=1
      avgRowSize=33.0
 
@@ -278,7 +277,6 @@ PLAN FRAGMENT 3
      partitions=1/1
      rollup: nation
      tabletRatio=1/1
-     tabletList=1360
      cardinality=1
      avgRowSize=29.0
 
@@ -310,7 +308,6 @@ PLAN FRAGMENT 4
   |       partitions=1/1
   |       rollup: lineitem
   |       tabletRatio=20/20
-  |       tabletList=1004,1006,1008,1010,1012,1014,1016,1018,1020,1022 ...
   |       cardinality=1
   |       avgRowSize=20.0
   |    
@@ -319,31 +316,30 @@ PLAN FRAGMENT 4
   |  <slot 10> : 10: L_SUPPKEY
   |  
   9:HASH JOIN
+  |  join op: INNER JOIN (BUCKET_SHUFFLE)
+  |  colocate: false, reason: 
+  |  equal join conjunct: 8: L_ORDERKEY = 25: o_orderkey
+  |  
+  |----8:EXCHANGE
+  |    
+  5:Project
+  |  <slot 8> : 8: L_ORDERKEY
+  |  <slot 10> : 10: L_SUPPKEY
+  |  
+  4:HASH JOIN
   |  join op: LEFT SEMI JOIN (COLOCATE)
   |  colocate: true
   |  equal join conjunct: 8: L_ORDERKEY = 38: L_ORDERKEY
   |  other join predicates: 40: L_SUPPKEY != 10: L_SUPPKEY
   |  
-  |----8:OlapScanNode
+  |----3:OlapScanNode
   |       TABLE: lineitem
   |       PREAGGREGATION: ON
   |       partitions=1/1
   |       rollup: lineitem
   |       tabletRatio=20/20
-  |       tabletList=1004,1006,1008,1010,1012,1014,1016,1018,1020,1022 ...
   |       cardinality=1
   |       avgRowSize=12.0
-  |    
-  7:Project
-  |  <slot 8> : 8: L_ORDERKEY
-  |  <slot 10> : 10: L_SUPPKEY
-  |  
-  6:HASH JOIN
-  |  join op: INNER JOIN (BUCKET_SHUFFLE)
-  |  colocate: false, reason: 
-  |  equal join conjunct: 8: L_ORDERKEY = 25: o_orderkey
-  |  
-  |----5:EXCHANGE
   |    
   2:Project
   |  <slot 8> : 8: L_ORDERKEY
@@ -356,7 +352,6 @@ PLAN FRAGMENT 4
      partitions=1/1
      rollup: lineitem
      tabletRatio=20/20
-     tabletList=1004,1006,1008,1010,1012,1014,1016,1018,1020,1022 ...
      cardinality=1
      avgRowSize=20.0
 
@@ -365,20 +360,20 @@ PLAN FRAGMENT 5
   PARTITION: RANDOM
 
   STREAM DATA SINK
-    EXCHANGE ID: 05
+    EXCHANGE ID: 08
     BUCKET_SHUFFLE_HASH_PARTITIONED: 25: o_orderkey
 
-  4:Project
+  7:Project
   |  <slot 25> : 25: o_orderkey
   |  
-  3:OlapScanNode
+  6:OlapScanNode
      TABLE: orders
      PREAGGREGATION: ON
      PREDICATES: 28: o_orderstatus = 'F'
      partitions=1/1
      rollup: orders
      tabletRatio=18/18
-     tabletList=1365,1367,1369,1371,1373,1375,1377,1379,1381,1383 ...
      cardinality=1
      avgRowSize=9.0
 [end]
+

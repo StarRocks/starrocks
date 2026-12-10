@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -141,6 +142,40 @@ TEST(SegmentTaskRunnerTest, destructor_handles_pending_tasks_safely) {
         // Intentionally do NOT call wait(): exercise the dtor's shutdown path.
     }
     SUCCEED();
+}
+
+// A pool shutdown drops the queued tasks without running them, so they record no error. wait() must still fail
+// rather than report the work as done.
+TEST(SegmentTaskRunnerTest, wait_fails_when_pool_shutdown_drops_queued_tasks) {
+    auto pool = make_pool(1);
+    // Holds the only worker, so the runner's tasks stay queued.
+    std::promise<void> blocker_started;
+    std::promise<void> release_blocker;
+    std::shared_future<void> released = release_blocker.get_future().share();
+    ASSERT_OK(pool->submit_func([&blocker_started, released] {
+        blocker_started.set_value();
+        released.wait();
+    }));
+    blocker_started.get_future().wait();
+
+    std::atomic<int> ran{0};
+    SegmentTaskRunner runner(pool.get(), /*max_concurrency=*/1);
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_OK(runner.submit([&] {
+            ran.fetch_add(1, std::memory_order_relaxed);
+            return Status::OK();
+        }));
+    }
+
+    // shutdown() drops the queued tasks and ends the wait at once, then waits for the blocker.
+    std::thread stopper([&pool] { pool->shutdown(); });
+    Status st = runner.wait();
+    release_blocker.set_value();
+    stopper.join();
+
+    EXPECT_TRUE(st.is_aborted()) << st;
+    EXPECT_NE(std::string::npos, st.to_string().find("3 queued tasks were dropped")) << st;
+    EXPECT_EQ(0, ran.load());
 }
 
 // max_concurrency <= 0 is clamped to 1; the runner must still accept work.

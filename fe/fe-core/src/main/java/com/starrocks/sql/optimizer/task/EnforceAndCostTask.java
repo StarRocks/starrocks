@@ -364,7 +364,8 @@ public class EnforceAndCostTask extends OptimizerTask implements Cloneable {
         if (!satisfyOrderProperty || !satisfyDistributionProperty) {
             // Enforce the property to meet the required property
             PhysicalPropertySet enforcedProperty =
-                    enforceProperty(outputProperty, requiredProperty, satisfyOrderProperty, satisfyDistributionProperty);
+                    enforceProperty(outputProperty, requiredProperty, satisfyOrderProperty, satisfyDistributionProperty,
+                            childrenOutputProperties);
 
             // enforcedProperty is superset of requiredProperty
             if (!enforcedProperty.equals(requiredProperty)) {
@@ -488,7 +489,8 @@ public class EnforceAndCostTask extends OptimizerTask implements Cloneable {
     private PhysicalPropertySet enforceProperty(PhysicalPropertySet outputProperty,
                                                 PhysicalPropertySet requiredProperty,
                                                 boolean satisfyOrderProperty,
-                                                boolean satisfyDistributionProperty) {
+                                                boolean satisfyDistributionProperty,
+                                                List<PhysicalPropertySet> childrenOutputProperties) {
         PhysicalPropertySet enforcedProperty = null;
         if (!satisfyDistributionProperty && satisfyOrderProperty) {
             if (requiredProperty.getSortProperty().isEmpty()) {
@@ -509,6 +511,9 @@ public class EnforceAndCostTask extends OptimizerTask implements Cloneable {
                                 outputProperty.getCteProperty());
                 groupExpression.getGroup().replaceBestExpressionProperty(outputProperty, newProperty,
                         groupExpression.getCost(outputProperty));
+                // The enforcers below take newProperty as their child property, so the plan enumeration
+                // (cbo_use_nth_exec_plan) must also know that this group expression provides it (RB-1237)
+                recordPlanEnumInfo(groupExpression, newProperty, childrenOutputProperties);
                 enforcedProperty = enforceSortAndDistribute(newProperty, requiredProperty);
             }
         } else if (satisfyDistributionProperty && !satisfyOrderProperty) {

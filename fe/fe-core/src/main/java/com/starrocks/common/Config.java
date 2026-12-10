@@ -1090,7 +1090,13 @@ public class Config extends ConfigBase {
      * DNS cache TTL (Time-To-Live) in seconds for successful DNS lookups.
      * This sets the Java security property 'networkaddress.cache.ttl' which controls
      * how long the JVM caches successful DNS lookups.
+     * The FE also keeps the last resolved IP of each node hostname (see DnsCache) and re-resolves it in the
+     * background once it is older than this TTL; a failed re-resolution keeps the last resolved IP.
      * Default is 60 seconds. Set to -1 to cache forever, 0 to disable caching.
+     * With -1, a node whose IP changes keeps being reached at its old IP until the FE restarts.
+     * With 0, every use waits for DNS: a slow or unreachable DNS server delays loads and queries, and a load
+     * that waits while holding a table lock also blocks other operations on that table, such as DDL and
+     * compaction.
      * Note: This is a static configuration and requires FE restart to take effect.
      */
     @ConfField
@@ -2546,6 +2552,15 @@ public class Config extends ConfigBase {
     public static long routine_load_task_timeout_second = 60;
 
     /**
+     * The execution mode of a new Kafka routine load job that does not set execution_mode. "coordinated" loads each
+     * round of the job as one transaction planned and committed by FE and executed on several nodes; "classic" loads
+     * each task on one BE. Changing it does not affect existing jobs.
+     */
+    @ConfField(mutable = true, comment = "The execution mode of a new Kafka routine load job that does not set " +
+            "execution_mode: coordinated or classic")
+    public static String routine_load_default_execution_mode = "classic";
+
+    /**
      * The upper bound of the retry wait of a coordinated routine load job after consecutive failed rounds. The wait
      * doubles from 1s with each failure. While the failed rounds all ran out of time, the wait stays within the job's
      * max_consume_duration, or 1s if that is shorter. The next round starts after this wait or the job's load_interval,
@@ -3091,9 +3106,6 @@ public class Config extends ConfigBase {
     public static String dict_collect_reject_policy = "ignore";
 
     @ConfField
-    public static int dict_collect_thread_pool_for_lake_size = 4;
-
-    @ConfField
     public static int low_cardinality_threshold = 255;
 
     // Global-dictionary thrash guard.
@@ -3366,6 +3378,33 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true, comment = "Per statistics-scan estimated-row budget for external-table analyze; " +
             "<= 0 means unlimited. Auxiliary soft budget only (row counts are estimated).")
     public static long connector_table_analyze_scan_rows_cap = 10000000; // 10M
+
+    // A statistics scan cut by the caps above picks its files by hash over every file it could read, which means
+    // listing them all; this bounds that listing to this many times the files cap, so FE planning work stays
+    // bounded on a table with very many files. Past it the sample is picked among the files listed so far. A
+    // ratio rather than a count keeps the share of listed files that is read the same when the files cap moves.
+    @ConfField(mutable = true, comment = "A capped external-table statistics scan lists at most this many times " +
+            "connector_table_analyze_scan_files_cap files to pick its sample from; past that the sample is picked " +
+            "among the files listed so far. <= 0, or no files cap, means unlimited.")
+    public static long connector_table_analyze_sample_enumeration_ratio = 100;
+
+    // Small partitions are collected several to one query (grouped by partition) instead of one query each,
+    // as long as their metadata row counts fit the rows cap together. Iceberg only; 1 turns it off.
+    @ConfField(mutable = true, comment = "Max partitions collected by one external-table analyze query; " +
+            "1 means one query per partition.")
+    public static int connector_table_analyze_partitions_per_query = 16;
+
+    // "cte": one scan shared by one aggregation per column; "agg": one aggregation for all columns, unpivoted.
+    @ConfField(mutable = true, comment = "SQL shape of external-table analyze collection queries: cte or agg.")
+    public static String connector_table_analyze_collect_sql_shape = "agg";
+
+    // ANALYZE SAMPLE reads partitions holding a partition column's null value, and those much larger than the
+    // rest, as a stratum of their own. The null-value ones are always read; the large ones add at most this share
+    // to what the sample reads. 0 turns stratification off.
+    @ConfField(mutable = true, comment = "Share of the sampled read that ANALYZE SAMPLE may add to read partitions " +
+            "much larger than the rest as their own stratum (null-value partitions are always read); " +
+            "0 disables stratified sampling.")
+    public static double connector_table_analyze_sample_outlier_budget_ratio = 0.05;
 
     // A collection query reads one partition under the scan caps above into constant-size sketches and in
     // practice returns in well under a second. Without a ceiling of its own each one inherits whatever is
@@ -3654,6 +3693,17 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true)
     public static boolean enable_refresh_hive_partitions_statistics = true;
 
+    @ConfField(mutable = true, comment = "Max number of partitions in one partition column statistics request " +
+            "to the hive metastore. A request for many partitions can be slow (e.g. AWS Glue serves it one " +
+            "partition at a time) and time out as a whole, so the partitions are fetched in batches of this size.")
+    public static int hive_partition_stats_rpc_batch_size = 100;
+
+    @ConfField(mutable = true, comment = "How many times a partition column statistics batch that fails with a " +
+            "transport error (e.g. a read timeout) is split in half and retried. Also applies to fetching " +
+            "partitions by names, which is split at least down to single partitions because it must return all of " +
+            "them. 0 disables the retry for both.")
+    public static int hive_partition_stats_rpc_max_split_depth = 3;
+
     /**
      * Enable reuse spark column statistics.
      */
@@ -3692,6 +3742,29 @@ public class Config extends ConfigBase {
      */
     @ConfField(mutable = true)
     public static int iceberg_metadata_table_payload_mode = 1;
+
+    /**
+     * The planning time, in milliseconds, one external table scan may spend reading table metadata for its file-level
+     * statistics (the manifest entries of an Iceberg snapshot). The time is predicted before anything is read, from
+     * the manifests to open and the entries to decode: a scan predicted above it keeps the cheaper estimates (manifest
+     * list, ANALYZE, defaults), and a collection running past it by half again gives up. Only the manifest entries the
+     * scan planner keeps in memory are read, so a scan whose manifests are not in memory keeps the cheaper estimates
+     * until a query has cached them. 0 turns file-level statistics off; a negative value sets no limit and reads the
+     * manifests not in memory too (for tests that want stable file-level statistics).
+     */
+    @ConfField(mutable = true)
+    public static long external_scan_stats_planning_budget_ms = 500L;
+
+    /**
+     * The planning time, in milliseconds, one Delta Lake scan may spend reading the add-files of its snapshot for its
+     * statistics when the table has no ANALYZE statistics. The files are read as a stream and only their aggregate is
+     * kept; a collection running past the budget by half again gives up and the scan is planned with the default
+     * statistics. The budget is checked between the files and batches read, not inside one read: a checkpoint or log
+     * file not yet in the metadata cache is read whole first. A negative value sets no limit; 0 turns these statistics
+     * off.
+     */
+    @ConfField(mutable = true)
+    public static long delta_lake_scan_stats_planning_budget_ms = -1L;
 
     /**
      * iceberg metadata cache dir
@@ -4210,6 +4283,17 @@ public class Config extends ConfigBase {
 
     @ConfField(mutable = true)
     public static boolean enable_experimental_rowstore = false;
+
+    /**
+     * Experimental. Plan JSON stream loads with partial_update_mode=flexible_row as flexible partial updates:
+     * each row updates only the columns present in it and the omitted columns keep their current value.
+     * Shared-data primary key tables only; the BE config of the same name must be enabled too. Enable it only
+     * after every BE/CN of the cluster runs a version that supports it: a node that does not understand the
+     * per-row column sets would apply such a load as a plain partial update and overwrite the omitted columns
+     * with NULL.
+     */
+    @ConfField(mutable = true)
+    public static boolean enable_flexible_partial_update = false;
 
     @ConfField(mutable = true)
     public static boolean enable_experimental_mv = true;
@@ -5761,8 +5845,11 @@ public class Config extends ConfigBase {
     public static long tablet_pre_split_pre_submit_timeout_seconds = 300L;
 
     @ConfField(mutable = true, comment = "Maximum time the coordinator will wait for an admitted "
-            + "Sample-Based Tablet Pre-Split reshard job to reach FINISHED. Both INSERT-from-FILES "
-            + "and Broker Load synchronously wait and on expiry proceed without abort — the load "
+            + "Sample-Based Tablet Pre-Split reshard job. Broker Load and an INSERT OVERWRITE that "
+            + "runs as a dynamic overwrite wait only until the job's new tablet layout is installed; "
+            + "other "
+            + "loads wait for it to reach FINISHED. All wait synchronously and on expiry proceed "
+            + "without abort — the load "
             + "then plans against the currently visible tablet layout (still the original layout "
             + "if the daemon has not yet transitioned, or partially / fully post-split if the "
             + "daemon raced past the wait), and the hard-cap counter records the timeout. The "

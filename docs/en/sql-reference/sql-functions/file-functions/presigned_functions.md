@@ -12,6 +12,8 @@ import Experimental from '../../../_assets/commonMarkdown/_experimental.mdx'
 
 Generate presigned HTTP GET URLs for objects in object storage, allowing clients such as model services to download objects during the validity period without providing an access key (AK) or secret key (SK).
 
+These functions are supported from v4.2.1 onwards.
+
 Currently, only S3-compatible object storage, such as OSS, is supported.
 
 | Function | Input | Return type |

@@ -36,8 +36,9 @@ set new_planner_optimize_timeout = 30000;
 select count(*), count(distinct _row_id), min(_row_id), max(_row_id) from rowid_multi_rg;
 select id, _row_id from rowid_multi_rg where id in (0, 99, 100, 101, 1499, 1500, 1599, 1600, 2999) order by id;
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_row_id_multi_row_group/${uuid0}/ > /dev/null
-
+-- Cleanup: drop the table before removing its storage. The hadoop catalog keeps the metadata under the
+-- warehouse, so a drop after the removal fails once the table is no longer cached in the FE.
 drop table rowid_multi_rg force;
+shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_row_id_multi_row_group/${uuid0}/ > /dev/null
 set catalog default_catalog;
 drop catalog iceberg_rowid_${uuid0};

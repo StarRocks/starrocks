@@ -277,11 +277,7 @@ public class TransactionStmtExecutor {
         ExplicitTxnState explicitTxnState = globalTransactionMgr.getExplicitTxnState(context.getTxnId());
         if (explicitTxnState == null) {
             if (context.getTxnId() != 0) {
-                // Transaction state was lost (e.g., FE leader switch). Report error instead of silent success.
-                LOG.warn("explicit transaction state not found for txn {}, possibly lost due to FE leader switch",
-                        context.getTxnId());
-                context.setTxnId(0);
-                context.getState().setError("Transaction state not found, possibly lost due to FE leader switch");
+                reportExplicitTxnStateNotFound(context);
                 return;
             }
             // commit statement not after begin, do nothing
@@ -405,11 +401,7 @@ public class TransactionStmtExecutor {
         ExplicitTxnState explicitTxnState = globalTransactionMgr.getExplicitTxnState(context.getTxnId());
         if (explicitTxnState == null) {
             if (context.getTxnId() != 0) {
-                // Transaction state was lost (e.g., FE leader switch). Report error instead of silent success.
-                LOG.warn("explicit transaction state not found for txn {}, possibly lost due to FE leader switch",
-                        context.getTxnId());
-                context.setTxnId(0);
-                context.getState().setError("Transaction state not found, possibly lost due to FE leader switch");
+                reportExplicitTxnStateNotFound(context);
                 return;
             }
             // rollback statement not after begin, do nothing
@@ -472,8 +464,7 @@ public class TransactionStmtExecutor {
 
             for (ExplicitTxnState.ExplicitTxnStateItem item : explicitTxnStateItems) {
                 if (item.getInsertLoadJobId() != -1) {
-                    loadMgr.recordFinishedOrCancelledLoadJob(
-                            item.getInsertLoadJobId(), EtlJobType.INSERT, USER_ROLLBACK_REASON, "");
+                    recordRolledBackLoadJob(loadMgr, item.getInsertLoadJobId());
                 }
             }
 
@@ -489,6 +480,41 @@ public class TransactionStmtExecutor {
             globalTransactionMgr.clearExplicitTxnState(context.getTxnId());
             context.setTxnId(0);
         }
+    }
+
+    /**
+     * Record the final state of a load job of the transaction that this ROLLBACK has aborted. While the ROLLBACK runs,
+     * the transaction timeout checker may drop the explicit state of a transaction past its timeout, and the residual
+     * cleanup then ends the jobs of the aborted transaction (LoadMgr.endResidualInsertJobs), possibly at the same time.
+     * Such a job ended with the abort of this ROLLBACK, and may even have been removed since, so it is not ended again
+     * and the ROLLBACK still succeeds.
+     */
+    private static void recordRolledBackLoadJob(LoadMgr loadMgr, long jobId) {
+        if (!loadMgr.tryRecordFinishedOrCancelledInsertJob(jobId, USER_ROLLBACK_REASON, "")) {
+            LOG.info("load job {} already ended before rollback recorded it", jobId);
+        }
+    }
+
+    /**
+     * Report a COMMIT or ROLLBACK whose explicit transaction state is gone as an error instead of a silent success.
+     * The transaction timeout checker aborts a transaction that timed out and drops its explicit state, so while the
+     * transaction manager still has the aborted transaction, the error names its abort reason. A transaction that no
+     * statement registered with a database, or whose state was lost on an FE leader switch, is not found there.
+     */
+    private static void reportExplicitTxnStateNotFound(ConnectContext context) {
+        long txnId = context.getTxnId();
+        String error = "Transaction state not found, possibly timed out or lost due to FE leader switch";
+        for (DatabaseTransactionMgr dbTxnMgr :
+                GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getAllDatabaseTransactionMgrs().values()) {
+            TransactionState txnState = dbTxnMgr.getTransactionState(txnId);
+            if (txnState != null && txnState.getTransactionStatus() == TransactionStatus.ABORTED) {
+                error = "Transaction " + txnId + " has been aborted: " + txnState.getReason();
+                break;
+            }
+        }
+        LOG.warn("explicit transaction state not found for txn {}: {}", txnId, error);
+        context.setTxnId(0);
+        context.getState().setError(error);
     }
 
     /**
@@ -547,6 +573,7 @@ public class TransactionStmtExecutor {
             ConnectContext context,
             Coordinator coord) throws StarRocksException, InterruptedException, RpcException {
         long jobId = -1;
+        InsertLoadJob loadJob = null;
         try {
             GlobalTransactionMgr transactionMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
 
@@ -576,7 +603,7 @@ public class TransactionStmtExecutor {
 
             InsertLoadTxnCallback insertLoadTxnCallback =
                     InsertLoadTxnCallbackFactory.of(context, database.getId(), targetTable);
-            InsertLoadJob loadJob = context.getGlobalStateMgr().getLoadMgr().registerInsertLoadJob(
+            loadJob = context.getGlobalStateMgr().getLoadMgr().registerInsertLoadJob(
                     label,
                     database.getFullName(),
                     targetTable.getId(),
@@ -690,6 +717,14 @@ public class TransactionStmtExecutor {
             throw e;
         } finally {
             QeProcessorImpl.INSTANCE.unregisterQuery(context.getExecutionId());
+            if (loadJob != null) {
+                // Only now, once the statement has returned, is the job left to the COMMIT or ROLLBACK of the
+                // transaction, or to the residual cleanup (LoadMgr.endResidualInsertJobs). Until then the cleanup
+                // leaves it alone, so a statement that fails records its own error and tracking URL above. Marking it
+                // here rather than on success also covers a statement that ends with an unexpected exception, which
+                // records nothing.
+                loadJob.markOfExplicitTransaction();
+            }
         }
     }
 

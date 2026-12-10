@@ -538,6 +538,80 @@ TEST_F(TestRle, TestGetBatchWithDictOutOfRange) {
 
 // GetBitBatchAsBytes decodes exactly what GetBatch does for 1-bit RLE data: repeated and literal runs, batch
 // sizes that cut runs anywhere, mixing with GetBatch on one stream, and a truncated stream.
+// Skip jumps over whole runs on the bytes and over literal values without decoding them. Wherever it starts
+// (between runs or inside one) and lands, it must reach the same value and count the same non-zero values as
+// reading the values one by one.
+template <typename T>
+static void check_skip_matches_reading(int bit_width) {
+    const uint64_t mask = bit_width == 64 ? ~0ULL : (1ULL << bit_width) - 1;
+    for (int pattern = 0; pattern < 3; pattern++) {
+        std::mt19937_64 rng(bit_width * 10 + pattern);
+        std::vector<T> values;
+        faststring buffer;
+        RleEncoder<T> encoder(&buffer, bit_width);
+        while (values.size() < 50000) {
+            T v;
+            if (pattern == 0) { // random: mostly literal runs
+                v = static_cast<T>(rng() & mask);
+            } else if (pattern == 1) { // sparse non-zero: short repeated runs between literal groups
+                v = static_cast<T>(rng() % 20 == 0 ? rng() & mask : 0);
+            } else { // long repeated runs
+                v = static_cast<T>((values.size() / 700) % 2 == 0 ? 0 : mask);
+            }
+            size_t run = rng() % 4 == 0 ? 1 + rng() % 30 : 1;
+            for (size_t i = 0; i < run; i++) {
+                encoder.Put(v);
+                values.push_back(v);
+            }
+        }
+        encoder.Flush();
+        std::vector<size_t> non_zero_before(values.size() + 1, 0);
+        for (size_t i = 0; i < values.size(); i++) {
+            non_zero_before[i + 1] = non_zero_before[i] + (values[i] != 0);
+        }
+
+        for (int t = 0; t < 300; t++) {
+            size_t target = rng() % values.size();
+            size_t first = rng() % (target + 1);
+            RleDecoder<T> decoder(buffer.data(), static_cast<int>(buffer.size()), bit_width);
+            size_t non_zero = 0;
+            ASSERT_TRUE(decoder.Skip(first, &non_zero));
+            ASSERT_EQ(non_zero_before[first], non_zero) << "width " << bit_width << " pattern " << pattern;
+            ASSERT_TRUE(decoder.Skip(target - first));
+            // read a few values, then skip again from inside a run
+            size_t pos = target;
+            for (int k = 0; k < 3 && pos < values.size(); k++, pos++) {
+                T got;
+                ASSERT_TRUE(decoder.Get(&got));
+                ASSERT_EQ(values[pos], got) << "width " << bit_width << " pattern " << pattern << " pos " << pos;
+            }
+            if (pos < values.size()) {
+                size_t more = rng() % (values.size() - pos);
+                non_zero = 0;
+                ASSERT_TRUE(decoder.Skip(more, &non_zero));
+                ASSERT_EQ(non_zero_before[pos + more] - non_zero_before[pos], non_zero);
+                T got;
+                ASSERT_TRUE(decoder.Get(&got));
+                ASSERT_EQ(values[pos + more], got) << "width " << bit_width << " pattern " << pattern;
+            }
+        }
+
+        RleDecoder<T> decoder(buffer.data(), static_cast<int>(buffer.size()), bit_width);
+        ASSERT_TRUE(decoder.Skip(values.size()));
+        RleDecoder<T> cut(buffer.data(), static_cast<int>(buffer.size() / 2), bit_width);
+        ASSERT_FALSE(cut.Skip(values.size()));
+    }
+}
+
+TEST(Rle, SkipMatchesReading) {
+    check_skip_matches_reading<bool>(1);
+    check_skip_matches_reading<uint8_t>(3);
+    check_skip_matches_reading<uint8_t>(8);
+    check_skip_matches_reading<uint16_t>(13);
+    check_skip_matches_reading<uint32_t>(32);
+    check_skip_matches_reading<uint64_t>(64);
+}
+
 TEST(Rle, GetBitBatchAsBytesMatchesGetBatch) {
     std::mt19937 rng(53);
     for (int pattern = 0; pattern < 4; pattern++) {

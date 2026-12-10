@@ -158,6 +158,15 @@ RETURNS concat(year(dt), '-', lpad(month(dt), 2, '0'));
 SELECT get_year_month(create_time) as ym FROM events GROUP BY ym;
 ```
 
+Nested `GEOGRAPHY` and `GEOMETRY` values can be used inside a SQL UDF body that returns a value without GEO. For example, the body can read a `GEOMETRY` element from an array and return its WKT as a string.
+
+```SQL
+CREATE FUNCTION geo_wkt(wkt STRING)
+RETURNS ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1]);
+
+SELECT geo_wkt('POINT (1 2)');
+```
+
 ## Viewing and Managing
 
 ### Showing All Functions

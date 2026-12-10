@@ -1136,7 +1136,10 @@ TEST_F(TabletReshardHelperTest, test_collect_compaction_output_files_parallel_wi
     auto* op_parallel_compaction = log.mutable_op_parallel_compaction();
     auto* subtask = op_parallel_compaction->add_subtask_compactions();
     auto* output_rowset = subtask->mutable_output_rowset();
-    output_rowset->add_segment_metas()->set_filename("parallel_new_0.dat");
+    auto* indexed_segment = output_rowset->add_segment_metas();
+    indexed_segment->set_filename("parallel_new_0.dat");
+    indexed_segment->add_vector_index_ids(7);
+    indexed_segment->set_segment_vector_index_uid(8001);
     output_rowset->add_segment_metas()->set_filename("parallel_new_1.dat");
     // Intentionally NOT setting new_segment_offset/new_segment_count to
     // reproduce the shape produced by the parallel-compaction manager.
@@ -1144,6 +1147,7 @@ TEST_F(TabletReshardHelperTest, test_collect_compaction_output_files_parallel_wi
     auto paths = collect_compaction_output_files(log, &tablet_manager);
     EXPECT_THAT(paths,
                 ::testing::UnorderedElementsAre(tablet_manager.segment_location(tablet_id, "parallel_new_0.dat"),
+                                                tablet_manager.segment_location(tablet_id, "parallel_new_0_8001_7.vi"),
                                                 tablet_manager.segment_location(tablet_id, "parallel_new_1.dat")));
 }
 
@@ -1162,18 +1166,25 @@ TEST_F(TabletReshardHelperTest, test_collect_compaction_output_files_partial_com
     auto* op_compaction = log.mutable_op_compaction();
     auto* output_rowset = op_compaction->mutable_output_rowset();
     // [reused_0, reused_1, new_0, new_1] — only new_0/new_1 are newly written.
-    output_rowset->add_segment_metas()->set_filename("reused_0.dat");
+    auto* reused_segment = output_rowset->add_segment_metas();
+    reused_segment->set_filename("reused_0.dat");
+    reused_segment->add_vector_index_ids(7);
+    reused_segment->set_segment_vector_index_uid(8001);
     output_rowset->add_segment_metas()->set_filename("reused_1.dat");
-    output_rowset->add_segment_metas()->set_filename("new_0.dat");
+    auto* new_segment = output_rowset->add_segment_metas();
+    new_segment->set_filename("new_0.dat");
+    new_segment->add_vector_index_ids(7);
+    new_segment->add_vector_index_ids(8);
+    new_segment->set_segment_vector_index_uid(8002);
     output_rowset->add_segment_metas()->set_filename("new_1.dat");
     op_compaction->set_new_segment_offset(2);
     op_compaction->set_new_segment_count(2);
 
     auto paths = collect_compaction_output_files(log, &tablet_manager);
     EXPECT_THAT(paths, ::testing::UnorderedElementsAre(tablet_manager.segment_location(tablet_id, "new_0.dat"),
+                                                       tablet_manager.segment_location(tablet_id, "new_0_8002_7.vi"),
+                                                       tablet_manager.segment_location(tablet_id, "new_0_8002_8.vi"),
                                                        tablet_manager.segment_location(tablet_id, "new_1.dat")));
-    EXPECT_THAT(paths, ::testing::Not(::testing::Contains(tablet_manager.segment_location(tablet_id, "reused_0.dat"))));
-    EXPECT_THAT(paths, ::testing::Not(::testing::Contains(tablet_manager.segment_location(tablet_id, "reused_1.dat"))));
 }
 
 // Verifies that collect_compaction_output_files() collects files of every

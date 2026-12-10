@@ -1119,7 +1119,7 @@ public class IcebergApiConverter {
         String viewName = icebergView.name();
         String location = icebergView.location();
         IcebergView view = new IcebergView(CONNECTOR_ID_GENERATOR.getNextId().asLong(), catalogName, dbName, viewName,
-                columns, sqlView.sql(), defaultCatalogName, defaultDbName, location, icebergView.properties());
+                columns, sqlView.sql(), defaultCatalogName, defaultDbName, location, new HashMap<>(icebergView.properties()));
         view.setComment(comment);
         return view;
     }

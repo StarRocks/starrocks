@@ -59,10 +59,10 @@ let
       md5 = "ae8c55b23c157771922b5ddca3803055";
       sha256 = "0a3vahwmr2210vvyxjwrjzjm5m58mxb68xyi6b9z28hq4gchr55i";
     };
-    "brotli-1.0.9.tar.gz" = {
-      url = "https://github.com/google/brotli/archive/v1.0.9.tar.gz";
-      md5 = "c2274f0c7af8470ad514637c35bcee7d";
-      sha256 = "0ipyyv6sjsns62czjpq9774kiy2l6cmg96jjh78ndfh50hfxis7r";
+    "brotli-1.2.1.tar.gz" = {
+      url = "https://github.com/google/brotli/archive/v1.2.1.tar.gz";
+      md5 = "960bffba8ce7a63451cd700b8f0aaa10";
+      sha256 = "13vypxkiyqxqjz30sz16r1wgywrzixsc643xpfp57i4dlw8mvlwq";
     };
     "brpc-1.18.0.tar.gz" = {
       url = "https://github.com/apache/brpc/archive/refs/tags/1.18.0.tar.gz";
@@ -497,7 +497,7 @@ let
       "pulsar-client-3.3.0.tar.gz"
       "flatbuffers-v1.10.0.tar.gz"
       "arrow-apache-arrow-24.0.0.tar.gz"
-      "brotli-1.0.9.tar.gz"
+      "brotli-1.2.1.tar.gz"
       "zstd-1.6.0.tar.gz"
       "s2geometry-0.9.0.tar.gz"
       "h3-4.5.0-1b536c34225191ba24a75a840f634d4a48c3b206.tar.gz"
@@ -572,7 +572,7 @@ let
       "pulsar-client-3.3.0.tar.gz"
       "flatbuffers-v1.10.0.tar.gz"
       "arrow-apache-arrow-24.0.0.tar.gz"
-      "brotli-1.0.9.tar.gz"
+      "brotli-1.2.1.tar.gz"
       "zstd-1.6.0.tar.gz"
       "s2geometry-0.9.0.tar.gz"
       "h3-4.5.0-1b536c34225191ba24a75a840f634d4a48c3b206.tar.gz"
@@ -646,7 +646,7 @@ let
       "pulsar-client-3.3.0.tar.gz"
       "flatbuffers-v1.10.0.tar.gz"
       "arrow-apache-arrow-24.0.0.tar.gz"
-      "brotli-1.0.9.tar.gz"
+      "brotli-1.2.1.tar.gz"
       "zstd-1.6.0.tar.gz"
       "s2geometry-0.9.0.tar.gz"
       "h3-4.5.0-1b536c34225191ba24a75a840f634d4a48c3b206.tar.gz"

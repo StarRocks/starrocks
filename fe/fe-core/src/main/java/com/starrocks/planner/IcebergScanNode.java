@@ -162,6 +162,18 @@ public class IcebergScanNode extends ScanNode {
         scanRangeSource = null;
     }
 
+    /**
+     * Starts the file planning of an incremental scan on another thread, so that the scans of a query plan their
+     * files at the same time while the coordinator assigns their first scan ranges one after another. Not for an
+     * equality-delete split: its sources share one trigger and must be pulled by one thread.
+     */
+    public void startPlanningAhead() {
+        if (enableIncrementalScanRanges && morParams == IcebergMORParams.EMPTY && scanRangeSource != null
+                && tvrVersionRange != null && !tvrVersionRange.isEmpty()) {
+            scanRangeSource.startPlanningAhead();
+        }
+    }
+
     @Override
     public List<TScanRangeLocations> getScanRangeLocations(long maxScanRangeLength) {
         if (tvrVersionRange.isEmpty() || scanRangeSource == null) {

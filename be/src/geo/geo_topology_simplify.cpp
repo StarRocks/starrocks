@@ -72,21 +72,6 @@ bool less(WkbCoordinate a, WkbCoordinate b) {
 struct Stop {
     Status status;
 };
-class Budget {
-public:
-    explicit Budget(size_t limit, size_t used = 0) : _limit(limit), _used(used) {}
-    void charge(size_t count = 1) {
-        if (_used > _limit || count > _limit - _used) {
-            throw Stop{Status::InvalidArgument("ST_SimplifyPreserveTopology exceeds work limit")};
-        }
-        _used += count;
-    }
-    size_t used() const { return _used; }
-
-private:
-    size_t _limit;
-    size_t _used;
-};
 
 enum class PathKind { POINT, LINE, RING };
 struct Path {
@@ -109,11 +94,10 @@ Retained all_vertices(const std::vector<Path>& paths) {
     }
     return result;
 }
-Integer ring_area(const Path& path, const std::vector<uint32_t>& kept, Budget& budget) {
+Integer ring_area(const Path& path, const std::vector<uint32_t>& kept) {
     Integer area = 0;
     const auto& origin = path.points[kept.front()];
     for (size_t i = 1; i < kept.size(); ++i) {
-        budget.charge();
         area += orientation(origin, path.points[kept[i - 1]], path.points[kept[i]]);
     }
     return area;
@@ -143,8 +127,7 @@ struct Contact {
     ContactKind kind = ContactKind::NONE;
     WkbCoordinate point;
 };
-Contact contact(const Segment& first, const Segment& second, Budget& budget) {
-    budget.charge();
+Contact contact(const Segment& first, const Segment& second) {
     const int a = sign(orientation(first.a, first.b, second.a));
     const int b = sign(orientation(first.a, first.b, second.b));
     const int c = sign(orientation(second.a, second.b, first.a));
@@ -181,7 +164,7 @@ struct Index {
     std::vector<Edge> edges;
     std::vector<size_t> counts;
     Tree tree;
-    void rebuild(const std::vector<Path>& paths, const Retained& kept, Budget& budget) {
+    void rebuild(const std::vector<Path>& paths, const Retained& kept) {
         edges.clear();
         tree.clear();
         counts.assign(paths.size(), 0);
@@ -195,7 +178,6 @@ struct Index {
                 edges.push_back({i, kept[i][0], kept[i][0], counts[i]++});
             }
         }
-        budget.charge(edges.size());
         for (size_t i = 0; i < edges.size(); ++i) {
             auto s = segment(edges[i], paths);
             tree.insert({bounds(s.raw_a, s.raw_b), i});
@@ -259,9 +241,7 @@ struct Index {
         items[id] = {bounds((*paths[path].raw)[a], (*paths[path].raw)[c]), id};
         tree.insert(items[id]);
     }
-    std::vector<Item> query(const Box& box, Budget& budget) const {
-        // Charge live leaves, including an empty result, rather than inactive slots.
-        budget.charge(tree.size());
+    std::vector<Item> query(const Box& box) const {
         std::vector<Item> result;
         tree.query(bgi::intersects(box), std::back_inserter(result));
         return result;
@@ -282,11 +262,9 @@ struct Index {
 // A midpoint is represented doubled, so even subnormal input edges get an
 // exact test point; no rounded midpoint or arbitrary epsilon enters topology.
 // -1 outside, 0 boundary, 1 inside.
-int location(const ExactPoint& sample, int factor, const Path& ring, const std::vector<uint32_t>& kept,
-             Budget& budget) {
+int location(const ExactPoint& sample, int factor, const Path& ring, const std::vector<uint32_t>& kept) {
     bool inside = false;
     for (size_t i = 1; i < kept.size(); ++i) {
-        budget.charge();
         const auto& a = ring.points[kept[i - 1]];
         const auto& b = ring.points[kept[i]];
         const Integer x = sample.x - a.x * factor, y = sample.y - a.y * factor;
@@ -301,14 +279,13 @@ int location(const ExactPoint& sample, int factor, const Path& ring, const std::
     }
     return inside ? 1 : -1;
 }
-int ring_relation(const Path& a, const std::vector<uint32_t>& ka, const Path& b, const std::vector<uint32_t>& kb,
-                  Budget& budget) {
+int ring_relation(const Path& a, const std::vector<uint32_t>& ka, const Path& b, const std::vector<uint32_t>& kb) {
     int result = 0;
     for (size_t i = 1; i < ka.size(); ++i) {
         auto& p = a.points[ka[i - 1]];
         auto& q = a.points[ka[i]];
         if ((*a.raw)[ka[i - 1]] == (*a.raw)[ka[i]]) continue;
-        const int next = location({p.x + q.x, p.y + q.y}, 2, b, kb, budget);
+        const int next = location({p.x + q.x, p.y + q.y}, 2, b, kb);
         if (next == 0) continue;
         if (result != 0 && result != next) {
             throw Stop{Status::InvalidArgument("ST_SimplifyPreserveTopology polygon rings cross")};
@@ -357,13 +334,13 @@ bool polygon_pair(const Path& a, const Path& b) {
     return a.kind == PathKind::RING && b.kind == PathKind::RING &&
            (a.polygon == b.polygon || (a.group >= 0 && a.group == b.group));
 }
-void validate_paths(const std::vector<Path>& paths, const Retained& kept, const Index& index, Budget& budget,
+void validate_paths(const std::vector<Path>& paths, const Retained& kept, const Index& index,
                     std::vector<Path>* pin_target = nullptr) {
     RingContacts graph(paths.size());
     for (size_t i = 0; i < paths.size(); ++i) {
         const auto& p = paths[i];
         if (p.kind == PathKind::RING) {
-            if (kept[i].size() < 4 || ring_area(p, kept[i], budget) == 0) {
+            if (kept[i].size() < 4 || ring_area(p, kept[i]) == 0) {
                 throw Stop{Status::InvalidArgument("ST_SimplifyPreserveTopology polygon ring is degenerate")};
             }
         } else if (p.kind == PathKind::LINE && index.counts[i] == 0) {
@@ -373,10 +350,10 @@ void validate_paths(const std::vector<Path>& paths, const Retained& kept, const 
     for (size_t i = index.first_edge(); i != Index::none; i = index.next_edge(i)) {
         const auto& a = index.edges[i];
         auto sa = segment(a, paths);
-        for (const auto& item : index.query(bounds(sa.raw_a, sa.raw_b), budget)) {
+        for (const auto& item : index.query(bounds(sa.raw_a, sa.raw_b))) {
             if (item.second <= i) continue;
             const auto& b = index.edges[item.second];
-            const auto hit = contact(sa, segment(b, paths), budget);
+            const auto hit = contact(sa, segment(b, paths));
             if (hit.kind == ContactKind::NONE) continue;
             if (hit.kind == ContactKind::POINT && index.adjacent(a, b, paths)) continue;
             const auto& pa = paths[a.path];
@@ -406,8 +383,8 @@ void validate_paths(const std::vector<Path>& paths, const Retained& kept, const 
         for (size_t j = i + 1; j < paths.size(); ++j) {
             const auto& b = paths[j];
             if (!polygon_pair(a, b)) continue;
-            const int ab = ring_relation(a, kept[i], b, kept[j], budget);
-            const int ba = ring_relation(b, kept[j], a, kept[i], budget);
+            const int ab = ring_relation(a, kept[i], b, kept[j]);
+            const int ba = ring_relation(b, kept[j], a, kept[i]);
             if (a.polygon == b.polygon) {
                 const bool valid = a.ring == 0 ? (ab == -1 && ba == 1)
                                                : b.ring == 0 ? (ab == 1 && ba == -1) : (ab == -1 && ba == -1);
@@ -429,11 +406,11 @@ void validate_paths(const std::vector<Path>& paths, const Retained& kept, const 
                 auto& q = a.points[kept[i][k]];
                 if ((*a.raw)[kept[i][k - 1]] == (*a.raw)[kept[i][k]]) continue;
                 ExactPoint sample{p.x + q.x, p.y + q.y};
-                if (location(sample, 2, b, kept[j], budget) != 1) continue;
+                if (location(sample, 2, b, kept[j]) != 1) continue;
                 bool in_hole = false;
                 for (size_t h = 0; h < paths.size(); ++h) {
                     if (paths[h].polygon == b.polygon && paths[h].ring > 0 &&
-                        location(sample, 2, paths[h], kept[h], budget) >= 0) {
+                        location(sample, 2, paths[h], kept[h]) >= 0) {
                         in_hole = true;
                         break;
                     }
@@ -467,11 +444,10 @@ Integer divide_power_of_two(const Integer& value, unsigned shift) {
     // Checked signed integers forbid bitwise shifts of a negative magnitude.
     return value < 0 ? -((-value) >> shift) : value >> shift;
 }
-unsigned common_scale(std::vector<Path>& paths, Budget& budget) {
+unsigned common_scale(std::vector<Path>& paths) {
     unsigned shift = 2098;
     for (const auto& path : paths) {
         for (const auto& p : path.points) {
-            budget.charge();
             for (const auto* value : {&p.x, &p.y}) {
                 if (*value != 0)
                     shift = std::min<unsigned>(shift, boost::multiprecision::lsb(*value < 0 ? -*value : *value));
@@ -495,8 +471,7 @@ bool in_triangle(const ExactPoint& p, const ExactPoint& a, const ExactPoint& b, 
 }
 
 void append_paths(const WkbGeometry& geometry, int group, int& next_polygon, int& next_group, size_t& components,
-                  size_t& coordinates, std::vector<Path>& paths, Budget& budget) {
-    budget.charge();
+                  size_t& coordinates, std::vector<Path>& paths) {
     if (++components > kGeoTopologySimplifyMaxComponents) {
         throw Stop{Status::InvalidArgument("ST_SimplifyPreserveTopology exceeds component limit")};
     }
@@ -516,7 +491,6 @@ void append_paths(const WkbGeometry& geometry, int group, int& next_polygon, int
         path.points.reserve(raw.size());
         path.pinned.assign(raw.size(), false);
         for (const auto p : raw) {
-            budget.charge();
             path.points.push_back(exact(p));
         }
         paths.emplace_back(std::move(path));
@@ -534,7 +508,7 @@ void append_paths(const WkbGeometry& geometry, int group, int& next_polygon, int
     } else {
         const int child_group = geometry.type == WkbGeometryType::MULTIPOLYGON ? next_group++ : -1;
         for (const auto& child : geometry.children) {
-            append_paths(child, child_group, next_polygon, next_group, components, coordinates, paths, budget);
+            append_paths(child, child_group, next_polygon, next_group, components, coordinates, paths);
         }
     }
 }
@@ -559,7 +533,7 @@ void reconstruct(WkbGeometry& output, const std::vector<Path>& paths, const Reta
 }
 
 bool removable(const std::vector<Path>& paths, const Index& index, Retained& retained, std::vector<Integer>& areas,
-               size_t path_id, size_t position, const Integer& tolerance2, unsigned distance_shift, Budget& budget) {
+               size_t path_id, size_t position, const Integer& tolerance2, unsigned distance_shift) {
     const auto& path = paths[path_id];
     auto& kept = retained[path_id];
     const auto a = kept[position - 1], b = kept[position], c = kept[position + 1];
@@ -568,7 +542,6 @@ bool removable(const std::vector<Path>& paths, const Index& index, Retained& ret
     const auto& B = path.points[b];
     const auto& C = path.points[c];
     for (size_t i = a; i <= c; ++i) {
-        budget.charge();
         if (!within_distance(path.points[i], A, C, tolerance2, distance_shift)) return false;
     }
     // The closed A-B-C triangle is the swept region of this local deformation.
@@ -588,11 +561,11 @@ bool removable(const std::vector<Path>& paths, const Index& index, Retained& ret
     Segment chord{A, C, (*path.raw)[a], (*path.raw)[c]};
     Box box = bounds(chord.raw_a, chord.raw_b);
     bg::expand(box, BoxPoint((*path.raw)[b].x, (*path.raw)[b].y));
-    for (const auto& item : index.query(box, budget)) {
+    for (const auto& item : index.query(box)) {
         const auto& e = index.edges[item.second];
         if (e.path == path_id && ((e.a == a && e.b == b) || (e.a == b && e.b == c))) continue;
         auto other = segment(e, paths);
-        const auto hit = contact(chord, other, budget);
+        const auto hit = contact(chord, other);
         if (hit.kind != ContactKind::NONE &&
             (hit.kind != ContactKind::POINT || !(hit.point == chord.raw_a || hit.point == chord.raw_b))) {
             return false;
@@ -600,7 +573,6 @@ bool removable(const std::vector<Path>& paths, const Index& index, Retained& ret
         if (sweep_area != 0) {
             for (const auto vertex : {e.a, e.b}) {
                 const auto raw = (*paths[e.path].raw)[vertex];
-                budget.charge();
                 if (!(raw == chord.raw_a || raw == chord.raw_b) && in_triangle(paths[e.path].points[vertex], A, B, C)) {
                     return false;
                 }
@@ -622,24 +594,18 @@ struct PreparedGeoTopologySimplify::Impl {
     // ring/contact incidence graph is a forest (a cycle is rejected immediately),
     // hence has O(rings) nodes/links, not a quadratic allocation of all contacts.
     // No all-pairs contact matrix or tolerance-dependent result cache is kept.
-    // Standard allocator bytes are charged by BE memory hooks. Work units bound
-    // these loops, not wall-clock time or Boost internals' instruction count.
+    // Standard allocator bytes are charged by BE memory hooks.
     std::string wkb;
     WkbGeometry geometry;
     std::vector<Path> paths;
-    size_t preparation_work = 0;
-    size_t work_limit = kGeoTopologySimplifyMaxWork;
     unsigned coordinate_shift = 0;
 };
 
 PreparedGeoTopologySimplify::PreparedGeoTopologySimplify(std::unique_ptr<Impl> impl) : _impl(std::move(impl)) {}
 PreparedGeoTopologySimplify::~PreparedGeoTopologySimplify() = default;
 
-StatusOr<std::unique_ptr<PreparedGeoTopologySimplify>> PreparedGeoTopologySimplify::prepare(Slice wkb,
-                                                                                            size_t work_limit) {
+StatusOr<std::unique_ptr<PreparedGeoTopologySimplify>> PreparedGeoTopologySimplify::prepare(Slice wkb) {
     try {
-        Budget budget(std::min(work_limit, kGeoTopologySimplifyMaxWork));
-        budget.charge(wkb.size);
         if (wkb.size > kGeoTopologySimplifyMaxBytes) {
             return Status::InvalidArgument("ST_SimplifyPreserveTopology input exceeds 256 KiB");
         }
@@ -649,21 +615,19 @@ StatusOr<std::unique_ptr<PreparedGeoTopologySimplify>> PreparedGeoTopologySimpli
                 wkb, &impl->geometry, kGeoTopologySimplifyMaxCoordinates + kGeoTopologySimplifyMaxComponents,
                 kCartesian));
         impl->wkb.assign(wkb.data, wkb.size);
-        impl->work_limit = std::min(work_limit, kGeoTopologySimplifyMaxWork);
         size_t components = 0, coordinates = 0;
         int polygon = 0, group = 0;
-        append_paths(impl->geometry, -1, polygon, group, components, coordinates, impl->paths, budget);
-        impl->coordinate_shift = common_scale(impl->paths, budget);
+        append_paths(impl->geometry, -1, polygon, group, components, coordinates, impl->paths);
+        impl->coordinate_shift = common_scale(impl->paths);
         const auto retained = all_vertices(impl->paths);
         Index index;
-        index.rebuild(impl->paths, retained, budget);
-        validate_paths(impl->paths, retained, index, budget, &impl->paths);
+        index.rebuild(impl->paths, retained);
+        validate_paths(impl->paths, retained, index, &impl->paths);
         for (size_t i = 0; i < impl->paths.size(); ++i) {
             if (impl->paths[i].kind == PathKind::RING) {
-                impl->paths[i].area2 = ring_area(impl->paths[i], retained[i], budget);
+                impl->paths[i].area2 = ring_area(impl->paths[i], retained[i]);
             }
         }
-        impl->preparation_work = budget.used();
         return std::unique_ptr<PreparedGeoTopologySimplify>(new PreparedGeoTopologySimplify(std::move(impl)));
     } catch (const Stop& stop) {
         return stop.status;
@@ -676,7 +640,6 @@ StatusOr<std::unique_ptr<PreparedGeoTopologySimplify>> PreparedGeoTopologySimpli
 
 StatusOr<std::string> PreparedGeoTopologySimplify::simplify(double tolerance) const {
     try {
-        Budget budget(_impl->work_limit, _impl->preparation_work);
         if (!std::isfinite(tolerance) || tolerance < 0) {
             return Status::InvalidArgument("ST_SimplifyPreserveTopology requires a finite nonnegative tolerance");
         }
@@ -691,7 +654,7 @@ StatusOr<std::string> PreparedGeoTopologySimplify::simplify(double tolerance) co
         areas.reserve(_impl->paths.size());
         for (const auto& path : _impl->paths) areas.push_back(path.area2);
         Index index;
-        index.rebuild(_impl->paths, retained, budget);
+        index.rebuild(_impl->paths, retained);
         bool changed;
         do {
             changed = false;
@@ -699,10 +662,9 @@ StatusOr<std::string> PreparedGeoTopologySimplify::simplify(double tolerance) co
                 const auto& path = _impl->paths[i];
                 if (path.kind == PathKind::POINT) continue;
                 for (size_t j = 1; j + 1 < retained[i].size();) {
-                    budget.charge();
                     if (path.closed && retained[i].size() <= 4) break;
                     const auto a = retained[i][j - 1], b = retained[i][j], c = retained[i][j + 1];
-                    if (removable(_impl->paths, index, retained, areas, i, j, tolerance2, distance_shift, budget)) {
+                    if (removable(_impl->paths, index, retained, areas, i, j, tolerance2, distance_shift)) {
                         changed = true;
                         index.replace(i, a, b, c, _impl->paths);
                     } else {
@@ -713,7 +675,7 @@ StatusOr<std::string> PreparedGeoTopologySimplify::simplify(double tolerance) co
         } while (changed);
         // The same exact validator checks emitted paths, without floating repair.
         const auto& paths = _impl->paths;
-        validate_paths(paths, retained, index, budget);
+        validate_paths(paths, retained, index);
         WkbGeometry output = _impl->geometry;
         size_t next = 0;
         reconstruct(output, paths, retained, next);

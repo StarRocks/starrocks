@@ -19,6 +19,7 @@
 #include "column/array_column.h"
 #include "column/column_builder.h"
 #include "column/column_visitor_adapter.h"
+#include "column/const_column.h"
 #include "column/json_column.h"
 #include "column/map_column.h"
 #include "column/runtime_type_traits.h"
@@ -141,8 +142,17 @@ public:
         const auto& val_col = col.values_column();
 
         auto key_col = col.keys_column();
+        // The keys column is shared by every row of the chunk, so the null check must be scoped to
+        // the keys of this row, i.e. [map_start, map_start + map_size). Testing the whole column
+        // would let a single row with a null key turn every other row of the same chunk into NULL,
+        // which makes the result of a row depend on which other rows happen to be scanned with it.
+        // has_null() is only used as a cheap column-wide shortcut for the common no-null case.
         if (key_col->has_null()) {
-            return Status::NotSupported("key of Map should not be null");
+            for (size_t i = map_start; i < map_start + map_size; i++) {
+                if (key_col->is_null(i)) {
+                    return Status::NotSupported("key of Map should not be null");
+                }
+            }
         }
         if (key_col->is_nullable()) {
             key_col = ColumnHelper::as_column<NullableColumn>(key_col)->data_column();
@@ -190,6 +200,14 @@ public:
         }
 
         return {};
+    }
+
+    Status do_visit(const ConstColumn& col) {
+        // A constant column keeps a single physical row that stands for every logical row, so the
+        // payload of row `_row` always lives at index 0 of the wrapped data column. Without this
+        // overload the visit falls through to the NotSupported template below, which cast_nested_to_json
+        // silently turns into a NULL unless ALLOW_THROW_EXCEPTION is set.
+        return cast_datum_to_json(col.data_column(), 0, _field_name, _builder, _unindexed_struct);
     }
 
     Status do_visit(const NullableColumn& col) {

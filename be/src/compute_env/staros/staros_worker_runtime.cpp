@@ -33,6 +33,7 @@
 #include "common/system/cpu_info.h"
 #include "common/thread/threadpool.h"
 #include "common/util/table_metrics.h"
+#include "compute_env/staros/cache_fill_fault_injector.h"
 #include "compute_env/staros/staros_status.h"
 #include "compute_env/staros/staros_worker.h"
 #include "fs/remote_read_context.h"
@@ -321,6 +322,9 @@ Status enable_remote_io_scheduler() {
     }
     RETURN_IF_ERROR(validate_remote_io_scheduler_config());
     fslib::RemoteReadSchedulerOptions opts = remote_read_scheduler_options();
+#if defined(FIU_ENABLE) && defined(STARLET_HAS_CACHE_FILL_FAULT_INJECTOR)
+    fslib::set_cache_fill_fault_injector(&inject_cache_fill_fault);
+#endif
     // The IO threads live in a StarRocks ThreadPool: it reports a thread that cannot start, and resizes at run time.
     ASSIGN_OR_RETURN(opts.executor, new_remote_read_executor(opts.io_threads));
     // Installed before the scheduler exists, so that no fill buffer is ever allocated with another allocator.

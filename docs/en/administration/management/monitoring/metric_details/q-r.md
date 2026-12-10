@@ -206,12 +206,14 @@ products: [oss, enterprise, cloud, anywhere]
 - Unit: Count
 - Type: Counter
 - Description: Total number of failed rounds of Routine Load jobs in the `coordinated` execution mode that wait for a backoff before they retry. FE metric.
+- Introduced in: v4.2.1
 
 ## `routine_load_rounds`
 
 - Unit: Count
 - Type: Counter
 - Description: Total number of rounds (tasks) of Routine Load jobs that started, by the way they ran. Label `execution_path`: `coordinated` or `classic`. Its rate is the round frequency of the cluster. FE metric.
+- Introduced in: v4.2.1
 
 ## `routine_load_task_count`
 

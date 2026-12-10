@@ -74,6 +74,7 @@ import com.starrocks.qe.QeProcessorImpl;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.qe.scheduler.Coordinator;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.LeaderLease;
 import com.starrocks.service.FrontendOptions;
 import com.starrocks.sql.ast.AlterLoadStmt;
 import com.starrocks.sql.ast.BrokerDesc;
@@ -98,8 +99,10 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.BooleanSupplier;
 
 /**
@@ -271,6 +274,16 @@ public class BrokerLoadJob extends BulkLoadJob {
                 return;
             }
 
+            // A retry clears idToTasks and registers a new pending task. A pending task of the replaced attempt
+            // that finishes afterwards must neither count toward the new attempt nor build loading tasks for it.
+            if (!idToTasks.containsKey(attachment.getTaskId())) {
+                LOG.warn(new LogBuilder(LogKey.LOAD_JOB, id)
+                        .add("task_id", attachment.getTaskId())
+                        .add("error_msg", "ignore the pending task of a previous attempt")
+                        .build());
+                return;
+            }
+
             // add task id into finishedTaskIds
             finishedTaskIds.add(attachment.getTaskId());
         } finally {
@@ -285,8 +298,30 @@ public class BrokerLoadJob extends BulkLoadJob {
                     .add("database_id", dbId)
                     .add("error_msg", "Failed to divide job into loading task.")
                     .build(), e);
-            cancelJobWithoutCheck(new FailMsg(FailMsg.CancelType.ETL_RUN_FAIL, e.getMessage()), true);
-            return;
+            cancelAttemptOfPendingTask(attachment.getTaskId(),
+                    new FailMsg(FailMsg.CancelType.ETL_RUN_FAIL, e.getMessage()));
+        }
+    }
+
+    /**
+     * Cancel the job for a failure of the attempt that pending task {@code pendingTaskId} started. A retry replaces
+     * the pending task, so if it is no longer registered, the failure belongs to a replaced attempt and says nothing
+     * about the current one: it is only logged.
+     */
+    private void cancelAttemptOfPendingTask(long pendingTaskId, FailMsg failMsg) {
+        writeLock();
+        try {
+            if (isTxnDone() || !idToTasks.containsKey(pendingTaskId)) {
+                LOG.warn(new LogBuilder(LogKey.LOAD_JOB, id)
+                        .add("task_id", pendingTaskId)
+                        .add("state", state)
+                        .add("error_msg", "ignore the failure of a previous attempt: " + failMsg.getMsg())
+                        .build());
+                return;
+            }
+            unprotectedExecuteCancel(failMsg, true, true);
+        } finally {
+            writeUnlock();
         }
     }
 
@@ -308,15 +343,39 @@ public class BrokerLoadJob extends BulkLoadJob {
         // shouldAbort = this::isTxnDone: if the job goes terminal during the wait
         // (processTimeout, user cancel), the hook releases the pending-task scheduler
         // slot promptly instead of holding it until the post-submit deadline expires.
+        LeaderLease leaderLease = GlobalStateMgr.getCurrentState().captureLeaderLease();
         firePreSplitHooks(context, db, brokerDesc, computeResource, perTableInputs, sessionVariables,
-                this::isTxnDone, currentPreSplitProfile);
-
-        if (!beginTransaction()) {
+                this::isTxnDone, currentPreSplitProfile, partialUpdate);
+        // The pre-split wait returns as soon as this FE loses its leader lease, which can be before demotion stops
+        // the load executors. Begin no transaction then; the job stays PENDING for the next leader.
+        if (!GlobalStateMgr.getCurrentState().isLeaderLeaseValid(leaderLease)) {
+            LOG.info(new LogBuilder(LogKey.LOAD_JOB, id)
+                    .add("msg", "this FE lost its leader lease during the pre-split hook; skip beginTxn")
+                    .build());
             return;
         }
-        buildLoadingTasksUnderReadLock(db, perTableInputs, brokerDesc, currentPreSplitProfile);
-        // Submit outside the DB lock; submit() can block when the loading-task scheduler queue is full.
-        for (LoadTask loadTask : newLoadingTasks) {
+
+        long attemptTxnId = beginTransaction(attachment.getTaskId());
+        if (attemptTxnId == 0L) {
+            return;
+        }
+        List<LoadLoadingTask> attemptTasks =
+                buildLoadingTasksUnderReadLock(db, perTableInputs, brokerDesc, currentPreSplitProfile, attemptTxnId);
+        if (!registerLoadingTasks(attemptTxnId, attemptTasks)) {
+            return;
+        }
+        // Submit outside the DB lock; submit() can block when the loading-task scheduler queue is full. Submit this
+        // attempt's own tasks: newLoadingTasks is shared with any retry that replaces this attempt meanwhile.
+        for (LoadTask loadTask : attemptTasks) {
+            // A retry can replace this attempt while submit() blocks. Its remaining tasks would run against the
+            // aborted transaction, and the retry, which cancels the registered tasks, can no longer reach them.
+            if (!isCurrentAttempt(attemptTxnId)) {
+                LOG.warn(new LogBuilder(LogKey.LOAD_JOB, id)
+                        .add("txn_id", attemptTxnId)
+                        .add("error_msg", "stop submitting the loading tasks of a previous attempt")
+                        .build());
+                return;
+            }
             submitTask(GlobalStateMgr.getCurrentState().getLoadingLoadTaskScheduler(), loadTask);
         }
     }
@@ -405,19 +464,23 @@ public class BrokerLoadJob extends BulkLoadJob {
 
     /**
      * Call {@link #beginTxn()} and transition {@code PENDING → LOADING}
-     * atomically under the job write lock. Returns {@code false} when:
+     * atomically under the job write lock, for the attempt whose pending task
+     * {@code pendingTaskId} finished. Returns the transaction id, or {@code 0}
+     * when:
      * <ul>
      *   <li>the job is no longer {@code PENDING} (a concurrent timeout or user
      *       cancel reached a final state while we waited on the pre-split hook
      *       — beginning a txn at that point would leak it because the GTM
      *       callback was already deregistered);</li>
+     *   <li>the pending task is no longer registered: a retry replaced its
+     *       attempt, and the job is {@code PENDING} again for the next one;</li>
      *   <li>{@code beginTxn} rejects the load (label collision, quota, etc.)
      *       — the job is cancelled before returning.</li>
      * </ul>
-     * Caller must stop processing when this returns {@code false}. See
+     * Caller must stop processing when this returns {@code 0}. See
      * {@link #unprotectedExecute()} for the deferred-{@code beginTxn} rationale.
      */
-    private boolean beginTransaction() {
+    private long beginTransaction(long pendingTaskId) {
         writeLock();
         try {
             if (state != JobState.PENDING) {
@@ -426,11 +489,18 @@ public class BrokerLoadJob extends BulkLoadJob {
                         .add("msg", "broker load job is no longer PENDING after pre-split hook; "
                                 + "skip beginTxn and transition")
                         .build());
-                return false;
+                return 0L;
+            }
+            if (!idToTasks.containsKey(pendingTaskId)) {
+                LOG.warn(new LogBuilder(LogKey.LOAD_JOB, id)
+                        .add("task_id", pendingTaskId)
+                        .add("error_msg", "the pending task belongs to a previous attempt; skip beginTxn")
+                        .build());
+                return 0L;
             }
             beginTxn();
             unprotectedUpdateState(JobState.LOADING);
-            return true;
+            return transactionId;
         } catch (LabelAlreadyUsedException | RunningTxnExceedException | AnalysisException
                 | DuplicatedRequestException transactionFailure) {
             LOG.warn(new LogBuilder(LogKey.LOAD_JOB, id)
@@ -442,7 +512,7 @@ public class BrokerLoadJob extends BulkLoadJob {
             unprotectedExecuteCancel(
                     new FailMsg(FailMsg.CancelType.LOAD_RUN_FAIL, transactionFailure.getMessage()),
                     true, true);
-            return false;
+            return 0L;
         } finally {
             writeUnlock();
         }
@@ -471,11 +541,15 @@ public class BrokerLoadJob extends BulkLoadJob {
      * the freshly-acquired READ lock and identity-check against the snapshot —
      * if the table was dropped or replaced by DROP/CREATE under the same id,
      * fail the load cleanly rather than planning against the wrong object.
+     *
+     * <p>The tasks are built for {@code attemptTxnId} and returned, not
+     * registered: {@link #registerLoadingTasks} registers them as one step.
      */
-    private void buildLoadingTasksUnderReadLock(
+    private List<LoadLoadingTask> buildLoadingTasksUnderReadLock(
             Database db, List<PreSplitHookInput> perTableInputs, BrokerDesc brokerDesc,
-            PreSplitProfile currentPreSplitProfile) throws StarRocksException {
+            PreSplitProfile currentPreSplitProfile, long attemptTxnId) throws StarRocksException {
         TPartialUpdateMode partialUpdateThriftMode = resolvePartialUpdateThriftMode(partialUpdateMode);
+        List<LoadLoadingTask> tasks = Lists.newArrayList();
         Locker locker = new Locker();
         locker.lockDatabase(db.getId(), LockType.READ);
         try {
@@ -499,7 +573,7 @@ public class BrokerLoadJob extends BulkLoadJob {
                         .setJobDeadlineMs(getDeadlineMs())
                         .setExecMemLimit(loadMemLimit)
                         .setStrictMode(strictMode)
-                        .setTxnId(transactionId)
+                        .setTxnId(attemptTxnId)
                         .setCallback(this)
                         .setTimezone(timezone).setTimeoutS(timeoutSecond)
                         .setCreateTimestamp(createTimestamp)
@@ -521,13 +595,40 @@ public class BrokerLoadJob extends BulkLoadJob {
                         .build();
 
                 task.prepare();
-
-                idToTasks.put(task.getSignature(), task);
-                loadIds.add(DebugUtil.printId(loadId));
-                newLoadingTasks.add(task);
+                tasks.add(task);
             }
         } finally {
             locker.unLockDatabase(db.getId(), LockType.READ);
+        }
+        return tasks;
+    }
+
+    /**
+     * Register the loading tasks built for transaction {@code attemptTxnId}, all at once under the job write lock,
+     * if the job is still loading in that transaction. Building runs without the job lock and a retry can replace
+     * the attempt meanwhile. Registering then would let a previous attempt's tasks count toward the next attempt,
+     * and registering one task at a time would let the first of them finish, and complete the attempt, before the
+     * rest are registered. Returns {@code false} when the attempt was replaced; its tasks must not be submitted.
+     */
+    private boolean registerLoadingTasks(long attemptTxnId, List<LoadLoadingTask> tasks) {
+        writeLock();
+        try {
+            if (transactionId != attemptTxnId || state != JobState.LOADING) {
+                LOG.warn(new LogBuilder(LogKey.LOAD_JOB, id)
+                        .add("txn_id", attemptTxnId)
+                        .add("state", state)
+                        .add("error_msg", "discard the loading tasks of a previous attempt")
+                        .build());
+                return false;
+            }
+            for (LoadLoadingTask task : tasks) {
+                idToTasks.put(task.getSignature(), task);
+                loadIds.add(DebugUtil.printId(task.getLoadId()));
+                newLoadingTasks.add(task);
+            }
+            return true;
+        } finally {
+            writeUnlock();
         }
     }
 
@@ -540,7 +641,7 @@ public class BrokerLoadJob extends BulkLoadJob {
 
     /**
      * Fire the Sample-Based Tablet Pre-Split hook for each per-table input
-     * snapshot. The hook sync-awaits the reshard daemon's FINISHED transition
+     * snapshot. The hook waits until the reshard job's new layout is installed
      * (single- and multi-partition paths) — see
      * {@link BrokerLoadPreSplitHook}. We bind the job's {@link ConnectContext}
      * so everything below reads the load's session, not whatever stale
@@ -562,6 +663,11 @@ public class BrokerLoadJob extends BulkLoadJob {
      * fires (the current table's hook already obeys {@code shouldAbort}
      * inside its await).
      *
+     * <p>A table that one input loads whole while another names some of its partitions is handed to
+     * the hook once, flagged as overlapping so that the hook records the skip, and its other inputs are
+     * not: the unrestricted loading task writes every partition, so sampling each input apart would cut
+     * the same partitions twice. Every input still gets its loading task.
+     *
      * <p>Package-private so {@code BrokerLoadJobPreSplitFiringTest} can drive
      * it directly without standing up the full {@code createLoadingTask}
      * fixture.
@@ -569,10 +675,12 @@ public class BrokerLoadJob extends BulkLoadJob {
     static void firePreSplitHooks(
             ConnectContext context, Database db, BrokerDesc brokerDesc, ComputeResource computeResource,
             List<PreSplitHookInput> preSplitInputs, Map<String, String> sessionVariables,
-            BooleanSupplier shouldAbort, PreSplitProfile preSplitProfile) {
+            BooleanSupplier shouldAbort, PreSplitProfile preSplitProfile, boolean partialUpdate) {
         if (preSplitInputs.isEmpty()) {
             return;
         }
+        Set<Long> overlappingTableIds = tablesWithOverlappingWriteScopes(preSplitInputs);
+        Set<Long> handedOverlappingTableIds = new HashSet<>();
         // Null when the map has no entry for the key -- a job persisted before it existed, or one
         // created outside a session -- which leaves the hook reading the session it runs under,
         // the behaviour such a job has always had.
@@ -583,12 +691,36 @@ public class BrokerLoadJob extends BulkLoadJob {
                 if (shouldAbort.getAsBoolean()) {
                     return;
                 }
+                long tableId = input.targetTable().getId();
+                boolean overlappingWriteScopes = overlappingTableIds.contains(tableId);
+                if (overlappingWriteScopes && !handedOverlappingTableIds.add(tableId)) {
+                    continue;
+                }
                 BrokerLoadPreSplitHook.maybeRunPreSplit(
                         context, db, input.targetTable(), brokerDesc,
                         input.fileGroups(), input.fileStatuses(), computeResource, shouldAbort, preSplitProfile,
-                        sessionPreSplitEnabled);
+                        sessionPreSplitEnabled, partialUpdate, overlappingWriteScopes);
             }
         }
+    }
+
+    /**
+     * The tables that have both an input naming no partition and one naming some. The file groups of
+     * one input share its partition list, so the first group stands for all of them.
+     */
+    private static Set<Long> tablesWithOverlappingWriteScopes(List<PreSplitHookInput> preSplitInputs) {
+        Set<Long> unrestricted = new HashSet<>();
+        Set<Long> partitionNamed = new HashSet<>();
+        for (PreSplitHookInput input : preSplitInputs) {
+            List<Long> partitionIds = input.fileGroups().isEmpty() ? null : input.fileGroups().get(0).getPartitionIds();
+            if (partitionIds == null || partitionIds.isEmpty()) {
+                unrestricted.add(input.targetTable().getId());
+            } else {
+                partitionNamed.add(input.targetTable().getId());
+            }
+        }
+        unrestricted.retainAll(partitionNamed);
+        return unrestricted;
     }
 
     /** Per-table inputs captured under the DB read lock so the pre-split hook can fire outside it. */
@@ -716,6 +848,15 @@ public class BrokerLoadJob extends BulkLoadJob {
                 coordinator.cancel(failMsg.getMsg());
             }
         }
+    }
+
+    /**
+     * A retry clears idToTasks and registers the next attempt's tasks, both under the job write lock, so a task
+     * that is not registered belongs to an attempt that a retry has replaced. A cancel clears idToTasks as well.
+     */
+    @Override
+    public boolean isTaskOfCurrentAttempt(long taskId) {
+        return idToTasks.containsKey(taskId);
     }
 
     /**

@@ -19,12 +19,14 @@ import com.starrocks.planner.ScanNode;
 import com.starrocks.thrift.TAccessPathType;
 import com.starrocks.thrift.TColumnAccessPath;
 import com.starrocks.thrift.TPlan;
+import com.starrocks.type.TypeFactory;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
 
 public class IcebergVariantSubfieldPrunePlanTest extends ConnectorPlanTestBase {
+    private static final int MAX_LEN = TypeFactory.getOlapMaxVarcharLength();
 
     @Test
     public void testVariantColumnAccessPathInExplainAndThrift() throws Exception {
@@ -34,7 +36,7 @@ public class IcebergVariantSubfieldPrunePlanTest extends ConnectorPlanTestBase {
                 "from iceberg0.unpartitioned_db.variant_t0";
 
         String plan = getVerboseExplain(sql);
-        assertContains(plan, "ColumnAccessPath: [/v/a/b(bigint(20)), /v/profile/department(varchar)]");
+        assertContains(plan, "ColumnAccessPath: [/v/a/b(bigint(20)), /v/profile/department(varchar(" + MAX_LEN + "))]");
 
         ExecPlan execPlan = getExecPlan(sql);
         List<ScanNode> scanNodes = execPlan.getScanNodes();
@@ -45,7 +47,8 @@ public class IcebergVariantSubfieldPrunePlanTest extends ConnectorPlanTestBase {
         Assertions.assertNotNull(scanNode.getColumnAccessPaths());
         Assertions.assertFalse(scanNode.getColumnAccessPaths().isEmpty());
         Assertions.assertTrue(scanNode.getColumnAccessPaths().stream()
-                .anyMatch(path -> "/v/a/b(bigint(20)), /v/profile/department(varchar)".equals(path.explain())));
+                .anyMatch(path -> ("/v/a/b(bigint(20)), /v/profile/department(varchar(" + MAX_LEN + "))")
+                        .equals(path.explain())));
 
         TPlan thrift = scanNode.treeToThrift();
         Assertions.assertTrue(thrift.getNodes().get(0).getHdfs_scan_node().isSetColumn_access_paths());
@@ -63,7 +66,8 @@ public class IcebergVariantSubfieldPrunePlanTest extends ConnectorPlanTestBase {
 
         String plan = getVerboseExplain(sql);
         assertContains(plan,
-                "ColumnAccessPath: [/v/\"profile.name\"/first(varchar), /v/a/b(bigint(20)), /v/mixed/path(variant)]");
+                "ColumnAccessPath: [/v/\"profile.name\"/first(varchar(" + MAX_LEN
+                        + ")), /v/a/b(bigint(20)), /v/mixed/path(variant)]");
 
         ExecPlan execPlan = getExecPlan(sql);
         List<ScanNode> scanNodes = execPlan.getScanNodes();
@@ -73,7 +77,7 @@ public class IcebergVariantSubfieldPrunePlanTest extends ConnectorPlanTestBase {
         IcebergScanNode scanNode = (IcebergScanNode) scanNodes.get(0);
         Assertions.assertNotNull(scanNode.getColumnAccessPaths());
         Assertions.assertEquals(1, scanNode.getColumnAccessPaths().size());
-        Assertions.assertEquals("/v/\"profile.name\"/first(varchar), /v/a/b(bigint(20)), /v/mixed/path(variant)",
+        Assertions.assertEquals("/v/\"profile.name\"/first(varchar(" + MAX_LEN + ")), /v/a/b(bigint(20)), /v/mixed/path(variant)",
                 scanNode.getColumnAccessPaths().get(0).explain());
 
         TPlan thrift = scanNode.treeToThrift();

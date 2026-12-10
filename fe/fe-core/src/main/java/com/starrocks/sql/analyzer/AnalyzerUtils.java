@@ -962,6 +962,28 @@ public class AnalyzerUtils {
             }
         }
 
+        /**
+         * In {@code WITH w AS (...) (SELECT ...)} the parser puts the with clause on the parenthesized query, a
+         * subquery, and the analyzer reads it there as on any query. {@link AstTraverser} walks only the subquery's
+         * query, so walk its CTEs here, in a scope of their own: their tables are read whether or not the query uses
+         * them, and a name the query reads that they define is a CTE, not a table.
+         */
+        @Override
+        public Void visitSubqueryRelation(SubqueryRelation node, Void context) {
+            if (!node.hasWithClause()) {
+                return super.visitSubqueryRelation(node, context);
+            }
+            cteNameScopes.push(new HashSet<>());
+            recursiveCteScopes.push(node.isHasRecursiveCTE());
+            try {
+                node.getCteRelations().forEach(cte -> visit(cte, context));
+                return super.visitSubqueryRelation(node, context);
+            } finally {
+                recursiveCteScopes.pop();
+                cteNameScopes.pop();
+            }
+        }
+
         // ------------------------------------------- DML Statement -------------------------------------------------------
 
         @Override
@@ -2399,6 +2421,28 @@ public class AnalyzerUtils {
         return Arrays.stream(types).map(type -> replaceNullType2Boolean(type)).toArray(Type[]::new);
     }
 
+    /**
+     * Returns true if the type is NULL or contains NULL inside an ARRAY/MAP/STRUCT. Such a type was inferred
+     * from the context rather than declared, and NULL has no SQL spelling.
+     */
+    public static boolean containsNullType(Type type) {
+        if (type.isNull()) {
+            return true;
+        } else if (type.isArrayType()) {
+            return containsNullType(((ArrayType) type).getItemType());
+        } else if (type.isMapType()) {
+            MapType mapType = (MapType) type;
+            return containsNullType(mapType.getKeyType()) || containsNullType(mapType.getValueType());
+        } else if (type.isStructType()) {
+            for (StructField field : ((StructType) type).getFields()) {
+                if (containsNullType(field.getType())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     public static Type replaceNullType2Boolean(Type type) {
         if (type.isNull()) {
             return BooleanType.BOOLEAN;
@@ -2519,6 +2563,11 @@ public class AnalyzerUtils {
         private boolean containsNonDeterministicFunction(FunctionCallExpr expr) {
             String functionName = expr.getFunctionName();
             if (functionName == null) {
+                return false;
+            }
+            // With a consistent session timezone, unix_timestamp(x) only converts its input.
+            // Keep visiting the arguments so unix_timestamp(now()) is still rejected.
+            if (FunctionSet.UNIX_TIMESTAMP.equals(functionName) && !expr.getChildren().isEmpty()) {
                 return false;
             }
             return FunctionSet.allNonDeterministicFunctions.contains(functionName);

@@ -21,9 +21,11 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.common.hash.Hashing;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.IcebergTable;
+import com.starrocks.catalog.IcebergView;
 import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
@@ -59,7 +61,6 @@ import com.starrocks.connector.DatabaseTableName;
 import com.starrocks.connector.DelegatingConnectorMetadata;
 import com.starrocks.connector.GetRemoteFilesParams;
 import com.starrocks.connector.HdfsEnvironment;
-import com.starrocks.connector.MetaPreparationItem;
 import com.starrocks.connector.PartitionCastPredicatePruner;
 import com.starrocks.connector.PartitionInfo;
 import com.starrocks.connector.PartitionUtil;
@@ -75,6 +76,7 @@ import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.iceberg.cost.IcebergMetricsReporter;
 import com.starrocks.connector.iceberg.cost.IcebergStatisticProvider;
 import com.starrocks.connector.iceberg.io.IcebergCachingFileIO;
+import com.starrocks.connector.iceberg.io.IcebergFairPlanningExecutor;
 import com.starrocks.connector.iceberg.io.IcebergPlanningIoStats;
 import com.starrocks.connector.iceberg.procedure.IcebergProcedureRegistry;
 import com.starrocks.connector.iceberg.procedure.RewriteDataFilesProcedure;
@@ -82,6 +84,7 @@ import com.starrocks.connector.metadata.MetadataTableType;
 import com.starrocks.connector.share.iceberg.IcebergTablePayload;
 import com.starrocks.connector.share.iceberg.SerializableTable;
 import com.starrocks.connector.statistics.StatisticsUtils;
+import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.metric.ConnectorMetricsMgr;
 import com.starrocks.metric.MetricRepo;
@@ -97,6 +100,8 @@ import com.starrocks.sql.ast.CreateViewStmt;
 import com.starrocks.sql.ast.DropTableStmt;
 import com.starrocks.sql.ast.ListPartitionDesc;
 import com.starrocks.sql.ast.PartitionDesc;
+import com.starrocks.sql.ast.QueryStatement;
+import com.starrocks.sql.ast.TableRenameClause;
 import com.starrocks.sql.ast.TruncateTablePartitionStmt;
 import com.starrocks.sql.ast.TruncateTableStmt;
 import com.starrocks.sql.optimizer.OptimizerContext;
@@ -105,7 +110,10 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates;
+import com.starrocks.sql.optimizer.rule.transformation.ListPartitionPruner;
 import com.starrocks.sql.optimizer.statistics.Statistics;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.statistic.AnalyzeMgr;
 import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.system.ComputeNode;
@@ -115,6 +123,7 @@ import com.starrocks.thrift.TSinkCommitInfo;
 import com.starrocks.type.DateType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.VarcharType;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.BaseFileScanTask;
 import org.apache.iceberg.BaseTable;
@@ -127,6 +136,7 @@ import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.FileScanTask;
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.HistoryEntry;
 import org.apache.iceberg.IncrementalAppendScan;
 import org.apache.iceberg.IsolationLevel;
@@ -153,6 +163,7 @@ import org.apache.iceberg.SnapshotUpdate;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.StarRocksIcebergTableScan;
 import org.apache.iceberg.StructLike;
+import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableScan;
 import org.apache.iceberg.Transaction;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -163,7 +174,6 @@ import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.exceptions.ValidationException;
-import org.apache.iceberg.expressions.Binder;
 import org.apache.iceberg.expressions.Evaluator;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.ExpressionParser;
@@ -197,8 +207,8 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -210,6 +220,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -218,9 +229,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
-import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.starrocks.catalog.Table.TableType.ICEBERG;
 import static com.starrocks.common.profile.Tracers.Module.EXTERNAL;
 import static com.starrocks.connector.ColumnTypeConverter.fromIcebergType;
@@ -272,10 +283,12 @@ public class IcebergMetadata implements ConnectorMetadata {
     private final IcebergStatisticProvider statisticProvider = new IcebergStatisticProvider();
 
     private final Map<TableIdentifier, org.apache.iceberg.Table> tables = new ConcurrentHashMap<>();
+    // Owned by MetadataMgr's per-query ConnectorMetadata; removeQueryMetadata invokes clear at planning/execution end.
+    private final Map<TableIdentifier, View> views = new ConcurrentHashMap<>();
     private final Map<String, Database> databases = new ConcurrentHashMap<>();
-    private final Map<PredicateSearchKey, List<FileScanTask>> splitTasks = new ConcurrentHashMap<>();
-    private final Set<PredicateSearchKey> scannedTables = new HashSet<>();
-    private final Set<PredicateSearchKey> preparedTables = ConcurrentHashMap.newKeySet();
+    // Per query: the statistics of one scan are derived several times while planning, and each would
+    // otherwise re-read the same snapshot's delete manifests. Key: "<table uuid>@<snapshot id>".
+
 
     private final Map<IcebergRemoteFileInfoSourceKey, RemoteFileInfoSource> remoteFileInfoSources = new ConcurrentHashMap<>();
 
@@ -483,24 +496,58 @@ public class IcebergMetadata implements ConnectorMetadata {
         }
 
         IcebergAlterTableExecutor executor = new IcebergAlterTableExecutor(stmt, table, icebergCatalog, context, hdfsEnvironment);
-        ShowResultSet resultSet = executor.execute();
+        // A rename drops the old name, and the new one too: this FE or a peer may still cache a table that had it
+        // before, dropped by another engine
+        Optional<String> newTableName = renamedTo(stmt);
+        ShowResultSet resultSet;
+        try {
+            resultSet = executor.execute();
+        } catch (Exception e) {
+            // The change may have been applied although the statement fails: when the commit state is unknown, as in
+            // truncateTable, and after any failed rename, which is no commit and is never reported as unknown (a REST
+            // catalog that applied it and answered 5xx fails the call with a RESTException). indexOfType, unlike
+            // Throwables.getCausalChain, does not throw on a cause loop and replace e.
+            if (newTableName.isPresent() || ExceptionUtils.indexOfType(e, CommitStateUnknownException.class) >= 0) {
+                LOG.warn("ALTER TABLE {}.{}.{} failed but may have been applied, dropping the cached table",
+                        catalogName, dbName, tableName, e);
+                invalidateCachedTableEverywhere(dbName, tableName);
+                newTableName.ifPresent(name -> invalidateCachedTableEverywhere(dbName, name));
+            }
+            throw e;
+        }
 
         synchronized (this) {
             tables.remove(TableIdentifier.of(dbName, tableName));
+            newTableName.ifPresent(name -> tables.remove(TableIdentifier.of(dbName, name)));
             try {
                 icebergCatalog.refreshTable(dbName, tableName, context, jobPlanningExecutor);
             } catch (Exception exception) {
                 LOG.error("Failed to refresh caching iceberg table.");
                 icebergCatalog.invalidateCache(dbName, tableName);
             }
-            asyncRefreshOthersFeMetadataCache(dbName, tableName);
         }
         // Schema and property changes, branches and tags, and the table procedures (rollback, cherry-pick,
-        // expire snapshots, ...) all commit new table metadata. A rename drops the old name.
-        if (!commitsOnlyThroughSink(stmt)) {
-            invalidateOthersFeTable(dbName, tableName);
-        }
+        // expire snapshots, ...) all commit new table metadata.
+        notifyOthersFeTableAltered(stmt, dbName, tableName);
+        newTableName.ifPresent(name -> notifyOthersFeTableAltered(stmt, dbName, name));
         return resultSet;
+    }
+
+    // The background refresh always, as the fallback for a peer the wait misses or skips (a timeout of 0 or less),
+    // and the wait for the other FEs, unless the statement committed only through finishSink, which already waited
+    private void notifyOthersFeTableAltered(AlterTableStmt stmt, String dbName, String tableName) {
+        if (commitsOnlyThroughSink(stmt)) {
+            asyncRefreshOthersFeMetadataCache(dbName, tableName);
+        } else {
+            notifyOthersFeTableChanged(dbName, tableName);
+        }
+    }
+
+    private static Optional<String> renamedTo(AlterTableStmt stmt) {
+        return stmt.getAlterClauseList().stream()
+                .filter(TableRenameClause.class::isInstance)
+                .map(clause -> ((TableRenameClause) clause).getNewTableName())
+                .findFirst();
     }
 
     // rewrite_data_files commits through finishSink, which has already told the other FEs: do not wait for them twice
@@ -815,14 +862,14 @@ public class IcebergMetadata implements ConnectorMetadata {
                     System.currentTimeMillis() - startMs, deleteType);
             // After the duration is recorded, as on success: the wait for the other FEs is not part of the delete
             if (commitStateUnknown) {
-                invalidateCachesAfterDelete(dbName, tableName);
+                invalidateCachedTableEverywhere(dbName, tableName);
             }
         }
 
-        invalidateCachesAfterDelete(dbName, tableName);
+        invalidateCachedTableEverywhere(dbName, tableName);
     }
 
-    private void invalidateCachesAfterDelete(String dbName, String tableName) {
+    private void invalidateCachedTableEverywhere(String dbName, String tableName) {
         invalidateCacheAfterCommit(dbName, tableName);
         notifyOthersFeTableChanged(dbName, tableName);
     }
@@ -949,9 +996,13 @@ public class IcebergMetadata implements ConnectorMetadata {
             if (tables.containsKey(identifier)) {
                 icebergTable = tables.get(identifier);
             } else {
+                if (!views.isEmpty() && canReuseView(context) && views.containsKey(identifier)) {
+                    return getView(context, dbName, tblName, identifier);
+                }
                 // Loading reads the table metadata file: storage I/O of this table, given to its first scan.
                 try (IcebergPlanningIoStats.Scope ignored =
-                        enterTableIo(normalizedDbName, normalizedTblName, IO_PHASE_TABLE_LOAD)) {
+                        enterTableIo(normalizedDbName, normalizedTblName, IO_PHASE_TABLE_LOAD);
+                        Timer ignoredTimer = Tracers.watchScope(EXTERNAL, "ICEBERG.loadTable")) {
                     icebergTable = icebergCatalog.getTable(context, dbName, tblName);
                 }
             }
@@ -1116,21 +1167,52 @@ public class IcebergMetadata implements ConnectorMetadata {
     }
 
     public Table getView(ConnectContext context, String dbName, String viewName) {
+        return getView(context, dbName, viewName,
+                canReuseView(context) ? TableIdentifier.of(dbName, viewName) : null);
+    }
+
+    private static boolean canReuseView(ConnectContext context) {
+        if (context == null || context.getQueryId() == null) {
+            return false;
+        }
+        var executor = context.getExecutor();
+        return executor != null && executor.getParsedStmt() instanceof QueryStatement;
+    }
+
+    private Table getView(ConnectContext context, String dbName, String viewName, TableIdentifier identifier) {
         try {
-            View icebergView = icebergCatalog.getView(context, dbName, viewName);
-            return IcebergApiConverter.toView(catalogName, dbName, icebergView);
+            View icebergView = identifier == null ? null : views.get(identifier);
+            boolean cacheHit = icebergView != null;
+            if (!cacheHit) {
+                icebergView = loadView(context, dbName, viewName);
+            }
+            IcebergView view;
+            try (Timer ignored = Tracers.watchScope(EXTERNAL, "ICEBERG.convertView")) {
+                view = IcebergApiConverter.toView(catalogName, dbName, icebergView);
+            }
+            if (identifier != null && !cacheHit) {
+                views.put(identifier, icebergView);
+            }
+            if (cacheHit) {
+                Tracers.count(EXTERNAL, "ICEBERG.viewMetadataCacheHit", 1);
+            }
+            return view;
         } catch (Exception e) {
             LOG.error("Failed to get iceberg view {}.{}", dbName, viewName, e);
             return null;
         }
     }
 
+    private View loadView(ConnectContext context, String dbName, String viewName) {
+        try (Timer ignored = Tracers.watchScope(EXTERNAL, "ICEBERG.loadView")) {
+            return icebergCatalog.getView(context, dbName, viewName);
+        }
+    }
+
     @Override
     public TvrTableSnapshot getCurrentTvrSnapshot(String dbName, Table table) {
         IcebergTable icebergTable = (IcebergTable) table;
-        Optional<Long> snapshotId = Optional.ofNullable(icebergTable.getNativeTable().currentSnapshot())
-                .map(Snapshot::snapshotId);
-        return TvrTableSnapshot.of(snapshotId);
+        return TvrTableSnapshot.of(Optional.ofNullable(currentSnapshotOrFail(icebergTable)).map(Snapshot::snapshotId));
     }
 
     @Override
@@ -1208,12 +1290,26 @@ public class IcebergMetadata implements ConnectorMetadata {
         Optional<Long> start = startVersion.map(v -> getSnapshotIdFromVersion(icebergTable.getNativeTable(), v));
         Optional<Long> end = endVersion.map(v -> getSnapshotIdFromVersion(icebergTable.getNativeTable(), v));
         if (start.isEmpty() && end.isEmpty()) {
-            Optional<Long> snapshotId = Optional.ofNullable(icebergTable.getNativeTable().currentSnapshot())
-                    .map(Snapshot::snapshotId);
-            return TvrTableSnapshot.of(snapshotId);
+            return TvrTableSnapshot.of(Optional.ofNullable(currentSnapshotOrFail(icebergTable)).map(Snapshot::snapshotId));
         } else {
             return TvrTableDelta.of(start, end);
         }
+    }
+
+    // The current snapshot, or null for a table without one. Read it once and check that same read: a failed lazy
+    // snapshot load in another query can lose it between two reads of the shared table, and treating a lost current
+    // snapshot as an empty table returns wrong results without an error.
+    private static Snapshot currentSnapshotOrFail(IcebergTable icebergTable) {
+        org.apache.iceberg.Table nativeTable = icebergTable.getNativeTable();
+        TableMetadata metadata = nativeTable instanceof HasTableOperations hasOps && hasOps.operations() != null
+                ? hasOps.operations().current() : null;
+        Snapshot current = metadata != null ? metadata.currentSnapshot() : nativeTable.currentSnapshot();
+        if (current == null && metadata != null && metadata.ref(SnapshotRef.MAIN_BRANCH) != null) {
+            throw new StarRocksConnectorException("Iceberg table %s.%s.%s lost its current snapshot after a " +
+                    "failed snapshot load, please retry", icebergTable.getCatalogName(),
+                    icebergTable.getCatalogDBName(), icebergTable.getCatalogTableName());
+        }
+        return current;
     }
 
     @Override
@@ -1236,24 +1332,13 @@ public class IcebergMetadata implements ConnectorMetadata {
 
         PredicateSearchKey key = PredicateSearchKey.of(dbName, tableName, params);
 
-        // Bounded-cost statistics scan (design 2.4): the split cache key ignores the scan caps, so we must
-        // neither read it (a cached full split list would defeat early stop) nor write it (a truncated list
-        // must never leak into an ordinary query and corrupt its result). Plan a fresh, budget-limited list.
-        if (params.hasScanBudget()) {
-            List<FileScanTask> boundedTasks = planIcebergScanTasks(key, table, ConnectContext.get(), true);
-            return boundedTasks.stream().map(IcebergRemoteFileInfo::new).collect(Collectors.toList());
+        // The files are planned for this call and not kept: a scan planned again plans them again. A bounded-cost
+        // statistics scan (design 2.4) stops early at its caps.
+        List<FileScanTask> icebergScanTasks = planIcebergScanTasks(key, table, ConnectContext.get(),
+                params.hasScanBudget());
+        if (!params.hasScanBudget()) {
+            publishCachedScanIo(dbName, tableName, params);
         }
-
-        triggerIcebergPlanFilesIfNeeded(key, table);
-        // Planned now or earlier (statistics may have planned the same request first): record what this scan read.
-        publishCachedScanIo(dbName, tableName, params);
-
-        List<FileScanTask> icebergScanTasks = splitTasks.get(key);
-        if (icebergScanTasks == null) {
-            throw new StarRocksConnectorException("Missing iceberg split task for table:[{}.{}]. predicate:[{}]",
-                    dbName, tableName, params.getPredicate());
-        }
-
         return icebergScanTasks.stream().map(IcebergRemoteFileInfo::new).collect(Collectors.toList());
     }
 
@@ -1271,50 +1356,6 @@ public class IcebergMetadata implements ConnectorMetadata {
         List<Partition> ans =
                 icebergCatalog.getPartitionsByNames((IcebergTable) table, snapshotId, null, partitionNames);
         return new ArrayList<>(ans);
-    }
-
-    @Override
-    public boolean prepareMetadata(MetaPreparationItem item, Tracers tracers, ConnectContext connectContext) {
-        try (IcebergPlanningIoStats.Scope ignored = enterTableIo(item.getTable())) {
-            return prepareMetadataInternal(item, tracers, connectContext);
-        }
-    }
-
-    private boolean prepareMetadataInternal(MetaPreparationItem item, Tracers tracers, ConnectContext connectContext) {
-        IcebergTable icebergTable;
-        icebergTable = (IcebergTable) item.getTable();
-        String dbName = icebergTable.getCatalogDBName();
-        String tableName = icebergTable.getCatalogTableName();
-        TvrVersionRange versionRange = item.getVersion();
-        if (versionRange == null || versionRange.isEmpty()) {
-            return true;
-        }
-
-        GetRemoteFilesParams params = GetRemoteFilesParams.newBuilder()
-                .setPredicate(item.getPredicate())
-                .setLimit(item.getLimit())
-                .setTableVersionRange(versionRange)
-                .build();
-
-        PredicateSearchKey key = PredicateSearchKey.of(dbName, tableName, params);
-        if (!preparedTables.add(key)) {
-            return true;
-        }
-
-        // metadata collect has been triggered by other rules or process if contains
-        if (!scannedTables.contains(key)) {
-            synchronized (this) {
-                try (Timer ignored = Tracers.watchScope(tracers, EXTERNAL, "ICEBERG.prepareTablesNum")) {
-                    // Only record the number of tables that need to be prepared in parallel
-                }
-            }
-        }
-        if (connectContext == null) {
-            connectContext = ConnectContext.get();
-        }
-
-        triggerIcebergPlanFilesIfNeeded(key, icebergTable, tracers, connectContext);
-        return true;
     }
 
     @Override
@@ -1336,13 +1377,13 @@ public class IcebergMetadata implements ConnectorMetadata {
                 || metadataTableType == MetadataTableType.ALL_MANIFESTS
                 || metadataTableType == MetadataTableType.ALL_ENTRIES;
         if (snapshotId == -1) {
-            Snapshot currentSnapshot = nativeTable.currentSnapshot();
+            Snapshot currentSnapshot = currentSnapshotOrFail(icebergTable);
             if (currentSnapshot == null) {
                 if (!allSnapshots) {
                     return IcebergMetaSpec.EMPTY;
                 }
             } else {
-                snapshotId = nativeTable.currentSnapshot().snapshotId();
+                snapshotId = currentSnapshot.snapshotId();
             }
         }
         Snapshot snapshot = nativeTable.snapshot(snapshotId);
@@ -1449,20 +1490,6 @@ public class IcebergMetadata implements ConnectorMetadata {
                 .anyMatch(node -> !build.equals(node.getVersion()));
     }
 
-    private void triggerIcebergPlanFilesIfNeeded(PredicateSearchKey key, Table table) {
-        triggerIcebergPlanFilesIfNeeded(key, table, null, ConnectContext.get());
-    }
-
-    private void triggerIcebergPlanFilesIfNeeded(PredicateSearchKey key, Table table,
-                                                 Tracers tracers, ConnectContext connectContext) {
-        if (!scannedTables.contains(key)) {
-            tracers = tracers == null ? Tracers.get() : tracers;
-            try (Timer ignored = Tracers.watchScope(tracers, EXTERNAL, "ICEBERG.processSplit." + key)) {
-                collectTableStatisticsAndCacheIcebergSplit(key, table, tracers, connectContext);
-            }
-        }
-    }
-
     public List<PartitionKey> getPrunedPartitions(Table table, ScalarOperator predicate, long limit, TvrVersionRange version) {
         IcebergTable icebergTable = (IcebergTable) table;
         String dbName = icebergTable.getCatalogDBName();
@@ -1478,14 +1505,9 @@ public class IcebergMetadata implements ConnectorMetadata {
                 .build();
 
         PredicateSearchKey key = PredicateSearchKey.of(dbName, tableName, params);
-        triggerIcebergPlanFilesIfNeeded(key, icebergTable);
+        List<FileScanTask> icebergSplitTasks = planIcebergScanTasks(key, icebergTable, ConnectContext.get(), false);
 
         List<PartitionKey> partitionKeys = new ArrayList<>();
-        List<FileScanTask> icebergSplitTasks = splitTasks.get(key);
-        if (icebergSplitTasks == null) {
-            throw new StarRocksConnectorException("Missing iceberg split task for table:[{}.{}]. predicate:[{}]",
-                    dbName, tableName, predicate);
-        }
 
         Set<List<String>> scannedPartitions = new HashSet<>();
         // Use the read spec so the extracted values, the partition columns, and the evolution check
@@ -1546,23 +1568,9 @@ public class IcebergMetadata implements ConnectorMetadata {
         return partitionKeys;
     }
 
-    private void collectTableStatisticsAndCacheIcebergSplit(PredicateSearchKey key, Table table, Tracers tracers,
-                                                            ConnectContext connectContext) {
-        TvrVersionRange tvrVersionRange = key.getVersion();
-        // empty table
-        if (tvrVersionRange == null || tvrVersionRange.isEmpty()) {
-            return;
-        }
-
-        List<FileScanTask> icebergScanTasks = planIcebergScanTasks(key, table, connectContext, false);
-        splitTasks.put(key, icebergScanTasks);
-        scannedTables.add(key);
-    }
-
-    // Plans the split list for (predicate, version) once. When applyScanBudget is true the file-scan-task
-    // iterator is wrapped with a bounded-cost budget (design 2.4): it stops early once a scan cap is reached,
-    // and the caller must NOT cache the (possibly truncated) result. When false this is the ordinary full
-    // planning used by the split cache.
+    // Plans the split list for (predicate, version). When applyScanBudget is true the file-scan-task iterator is
+    // wrapped with a bounded-cost budget (design 2.4): it stops early once a scan cap is reached. When false this
+    // is the ordinary full planning.
     private List<FileScanTask> planIcebergScanTasks(PredicateSearchKey key, Table table,
                                                     ConnectContext connectContext, boolean applyScanBudget) {
         IcebergTable icebergTable = (IcebergTable) table;
@@ -1575,7 +1583,6 @@ public class IcebergMetadata implements ConnectorMetadata {
         // Optional statistics are for the scan ranges only: keep them on the tasks, and collect no table statistics.
         boolean enableCollectColumnStatistics = params.isEnableColumnStats() && !params.isOptionalColumnStats();
 
-        org.apache.iceberg.Table nativeTbl = icebergTable.getNativeTable();
         List<ScalarOperator> scalarOperators = Utils.extractConjuncts(params.getPredicate());
         // Cast-on-string-partition-column conjuncts (e.g. CAST(c AS DATETIME) = <ts>) are pruned unsoundly
         // by Iceberg's native string comparison, so keep them out of the pushed predicate and evaluate them
@@ -1602,26 +1609,6 @@ public class IcebergMetadata implements ConnectorMetadata {
                     try (Timer ignored = Tracers.watchScope(EXTERNAL, "ICEBERG.buildSplitScanTask")) {
                         icebergSplitScanTask = buildIcebergSplitScanTask(scanTask, icebergPredicate, key);
                     }
-
-                    List<Types.NestedField> fullColumns = nativeTbl.schema().columns();
-                    Map<Integer, Type.PrimitiveType> idToTypeMapping = fullColumns.stream()
-                            .filter(column -> column.type().isPrimitiveType())
-                            .collect(Collectors.toMap(Types.NestedField::fieldId, column -> column.type().asPrimitiveType()));
-
-                    Set<Integer> identityPartitionIds = nativeTbl.spec().fields().stream()
-                            .filter(x -> x.transform().isIdentity())
-                            .map(PartitionField::sourceId)
-                            .collect(Collectors.toSet());
-
-                    List<Types.NestedField> nonPartitionPrimitiveColumns = fullColumns.stream()
-                            .filter(column -> !identityPartitionIds.contains(column.fieldId()) &&
-                                    column.type().isPrimitiveType())
-                            .collect(toImmutableList());
-
-                    try (Timer ignored = Tracers.watchScope(EXTERNAL, "ICEBERG.updateIcebergFileStats")) {
-                        statisticProvider.updateIcebergFileStats(
-                                icebergTable, scanTask, idToTypeMapping, nonPartitionPrimitiveColumns, key);
-                    }
                 }
                 icebergScanTasks.add(icebergSplitScanTask);
             }
@@ -1639,52 +1626,66 @@ public class IcebergMetadata implements ConnectorMetadata {
         if (params == null || !params.hasScanBudget()) {
             return delegate;
         }
-        return boundedFileScanTaskIterator(delegate, params.getScanBytesCap(), params.getScanFilesCap(),
-                params.getScanRowsCap());
+        long filesCap = params.getScanFilesCap();
+        return boundedFileScanTaskIterator(delegate, params.getScanBytesCap(), filesCap, params.getScanRowsCap(),
+                maxEnumeratedFiles(filesCap, Config.connector_table_analyze_sample_enumeration_ratio));
     }
 
-    // Package-private for unit testing. Wraps a delegate iterator so it stops early once any positive cap is
-    // reached (soft cap - the task that trips the cap is still returned; see design 2.2), closing the delegate
-    // promptly so upstream planning halts.
+    // How many tasks a capped statistics scan lists: `ratio` times the files cap, so the share of listed files
+    // that is read stays the same when the cap moves. 0 (no limit) without a files cap or a positive ratio.
+    static long maxEnumeratedFiles(long filesCap, long ratio) {
+        if (filesCap <= 0 || ratio <= 0) {
+            return 0;
+        }
+        return filesCap > Long.MAX_VALUE / ratio ? 0 : filesCap * ratio;
+    }
+
+    // Package-private for unit testing. Picks the statistics sample under the bounded-cost scan budget (design
+    // 2.2): of every task the planner lists, keep the ones with the smallest file-path hash, just enough to reach
+    // the first positive cap (soft cap - the task that trips it is kept). Ranking by hash rather than by listing
+    // order spreads the sample over the whole table: listing order follows write order, so a prefix of it is one
+    // narrow slice of a table that was written sorted or clustered by some column, and its statistics would be
+    // stored as the whole table's. The hash makes the pick repeatable across runs and independent of listing
+    // order. The planner is drained - manifests only, no data - and only the kept tasks are held.
     static CloseableIterator<FileScanTask> boundedFileScanTaskIterator(CloseableIterator<FileScanTask> delegate,
                                                                        long bytesCap, long filesCap, long rowsCap) {
+        return boundedFileScanTaskIterator(delegate, bytesCap, filesCap, rowsCap, 0);
+    }
+
+    // `maxEnumerated` (> 0) bounds the drain: past that many tasks the planner is closed and the sample is
+    // picked among the tasks listed so far, so FE planning work stays bounded on a table with very many files,
+    // at the price of a sample spread over a listing prefix instead of the whole scope.
+    static CloseableIterator<FileScanTask> boundedFileScanTaskIterator(CloseableIterator<FileScanTask> delegate,
+                                                                       long bytesCap, long filesCap, long rowsCap,
+                                                                       long maxEnumerated) {
         return new CloseableIterator<>() {
-            private long bytes = 0;
-            private long files = 0;
-            private long rows = 0;
-            private boolean stopped = false;
+            private Iterator<FileScanTask> picked = null;
             private boolean closed = false;
 
             @Override
             public boolean hasNext() {
-                return !stopped && delegate.hasNext();
+                return pick().hasNext();
             }
 
             @Override
             public FileScanTask next() {
-                FileScanTask task = delegate.next();
-                // Soft cap: account for the task first, then decide - so the accumulated amount may overshoot
-                // by at most one task, but the scan is guaranteed to have an upper bound.
-                bytes += task.length();
-                files += 1;
-                rows += estimateTaskRows(task);
-                if ((bytesCap > 0 && bytes >= bytesCap)
-                        || (filesCap > 0 && files >= filesCap)
-                        || (rowsCap > 0 && rows >= rowsCap)) {
-                    stopped = true;
-                    // Close the underlying planner promptly so we stop listing manifests/files early - the
-                    // whole point of the budget. close() is idempotent, so the caller's later close() is safe.
-                    closeDelegate();
-                }
-                return task;
+                return pick().next();
             }
 
+            private Iterator<FileScanTask> pick() {
+                if (picked == null) {
+                    try {
+                        picked = pickSampleTasks(delegate, bytesCap, filesCap, rowsCap, maxEnumerated).iterator();
+                    } finally {
+                        close();
+                    }
+                }
+                return picked;
+            }
+
+            // Idempotent: the planner is closed as soon as it has been drained, and again by the caller.
             @Override
             public void close() {
-                closeDelegate();
-            }
-
-            private void closeDelegate() {
                 if (closed) {
                     return;
                 }
@@ -1696,6 +1697,77 @@ public class IcebergMetadata implements ConnectorMetadata {
                 }
             }
         };
+    }
+
+    private static final class RankedTask {
+        final FileScanTask task;
+        final long hash;
+        final long seq;
+        final long rows;
+
+        RankedTask(FileScanTask task, long hash, long seq) {
+            this.task = task;
+            this.hash = hash;
+            this.seq = seq;
+            this.rows = estimateTaskRows(task);
+        }
+    }
+
+    // Bottom-k by hash: a max-heap holds the smallest-hash tasks seen so far, and its largest is dropped whenever
+    // the rest still reach a cap, so the heap is always the shortest hash-ordered run that reaches one. A task
+    // with a larger hash than everything kept is dropped right away once a cap is reached. Returned in listing
+    // order. Stops listing after `maxEnumerated` tasks when it is positive.
+    static List<FileScanTask> pickSampleTasks(Iterator<FileScanTask> tasks, long bytesCap, long filesCap,
+                                              long rowsCap, long maxEnumerated) {
+        PriorityQueue<RankedTask> heap = new PriorityQueue<>(
+                Comparator.comparingLong((RankedTask t) -> t.hash).thenComparingLong(t -> t.seq).reversed());
+        long bytes = 0;
+        long rows = 0;
+        long seq = 0;
+        while (tasks.hasNext()) {
+            if (maxEnumerated > 0 && seq >= maxEnumerated) {
+                LOG.info("[ExternalStats] statistics sample stopped listing files after {} tasks " +
+                        "(connector_table_analyze_sample_enumeration_ratio); picked among those", seq);
+                break;
+            }
+            FileScanTask task = tasks.next();
+            RankedTask ranked = new RankedTask(task, sampleHash(task), seq++);
+            heap.add(ranked);
+            bytes += task.length();
+            rows += ranked.rows;
+            while (heap.size() > 1) {
+                RankedTask top = heap.peek();
+                if (!capReached(bytes - top.task.length(), heap.size() - 1, rows - top.rows,
+                        bytesCap, filesCap, rowsCap)) {
+                    break;
+                }
+                heap.poll();
+                bytes -= top.task.length();
+                rows -= top.rows;
+            }
+        }
+        List<RankedTask> kept = new ArrayList<>(heap);
+        kept.sort(Comparator.comparingLong(t -> t.seq));
+        List<FileScanTask> out = new ArrayList<>(kept.size());
+        for (RankedTask t : kept) {
+            out.add(t.task);
+        }
+        return out;
+    }
+
+    private static boolean capReached(long bytes, long files, long rows, long bytesCap, long filesCap,
+                                      long rowsCap) {
+        return (bytesCap > 0 && bytes >= bytesCap) || (filesCap > 0 && files >= filesCap)
+                || (rowsCap > 0 && rows >= rowsCap);
+    }
+
+    // Hash of where the task reads, so a file split into several tasks gives each split its own rank.
+    static long sampleHash(FileScanTask task) {
+        String location = task.file() == null ? null : task.file().location();
+        return Hashing.murmur3_128().newHasher()
+                .putUnencodedChars(Strings.nullToEmpty(location))
+                .putLong(task.start())
+                .hash().asLong();
     }
 
     // Best-effort row estimate for one split. Precise when the task spans the whole file (task.length() ==
@@ -1727,23 +1799,16 @@ public class IcebergMetadata implements ConnectorMetadata {
         String tableName = table.getCatalogTableName();
         PredicateSearchKey predicateSearchKey = PredicateSearchKey.of(dbName, tableName, params);
         RemoteFileInfoSource baseSource;
-        // Bounded-cost statistics scan (design 2.4): never read a cached split list (it may be a full,
-        // non-budgeted list) - always build a fresh, budget-limited source below.
-        if (!params.hasScanBudget() && splitTasks.containsKey(predicateSearchKey)) {
-            baseSource = buildRemoteInfoSource(splitTasks.get(predicateSearchKey), params);
-            publishCachedScanIo(dbName, tableName, params);
-        } else {
-            List<ScalarOperator> scalarOperators = Utils.extractConjuncts(params.getPredicate());
-            // See collectTableStatisticsAndCacheIcebergSplit: keep cast-on-string-partition conjuncts out of the
-            // pushed predicate and evaluate them here so pruning stays consistent with the backend filter.
-            ExternalScanPredicates.PartitionResidual residual = ExternalScanPredicates.splitStringPartitionCast(
-                    scalarOperators, identityStringPartitionColumns(icebergTable));
-            Expression icebergPredicate = convertPredicate(icebergTable, residual.pushable);
-            baseSource = buildRemoteInfoSource(icebergTable, icebergPredicate, predicateSearchKey);
-            if (residual.hasResidual()) {
-                baseSource = filterByPartitionResidual(baseSource, residual.residual, icebergTable,
-                        icebergTable.hasPartitionTransformedEvolution());
-            }
+        List<ScalarOperator> scalarOperators = Utils.extractConjuncts(params.getPredicate());
+        // See planIcebergScanTasks: keep cast-on-string-partition conjuncts out of the pushed predicate and evaluate
+        // them here so pruning stays consistent with the backend filter.
+        ExternalScanPredicates.PartitionResidual residual = ExternalScanPredicates.splitStringPartitionCast(
+                scalarOperators, identityStringPartitionColumns(icebergTable));
+        Expression icebergPredicate = convertPredicate(icebergTable, residual.pushable);
+        baseSource = buildRemoteInfoSource(icebergTable, icebergPredicate, predicateSearchKey);
+        if (residual.hasResidual()) {
+            baseSource = filterByPartitionResidual(baseSource, residual.residual, icebergTable,
+                    icebergTable.hasPartitionTransformedEvolution());
         }
 
         IcebergTableMORParams tableFullMORParams = param.getTableFullMORParams();
@@ -1786,13 +1851,12 @@ public class IcebergMetadata implements ConnectorMetadata {
                 maybeApplyScanBudget(
                         buildFileScanTaskIterator(table, icebergPredicate, key, ConnectContext.get()),
                         params);
+        // The file format a DELETE needs is checked by the scan range source on the files left after the partition
+        // residual (filterByPartitionResidual), not here: a file the residual drops is never read.
         return new RemoteFileInfoSource() {
             @Override
             public RemoteFileInfo getOutput() {
-                FileScanTask fileScanTask = iterator.next();
-                // the scan range source repeats the check knowing whether the scan reads row lineage
-                checkFileFormatSupportedDelete(fileScanTask, params.usedForDelete(), false);
-                return new IcebergRemoteFileInfo(fileScanTask);
+                return new IcebergRemoteFileInfo(iterator.next());
             }
 
             @Override
@@ -1963,59 +2027,6 @@ public class IcebergMetadata implements ConnectorMetadata {
         return icebergCatalog.getTableScan(nativeTbl, scanContext).useSnapshot(snapshotId);
     }
 
-    // The columns whose file statistics the column-statistics path requests: the estimated top-level primitive
-    // columns, plus the fields the pushed-down predicate prunes files on, when the manifest cache keeps all of their
-    // statistics, so the path is served from the cache and prunes the same files. Otherwise null (all columns, read
-    // past the cache as before), which also keeps one planning per table and predicate however many column sets
-    // the optimizer estimates.
-    @VisibleForTesting
-    Set<String> statsColumnNamesServedFromCache(IcebergTable icebergTable, Collection<Column> columns,
-                                                ScalarOperator predicate, TvrVersionRange version,
-                                                ConnectContext connectContext) {
-        if (version.isEmpty() || !version.end().isPresent() ||
-                (version instanceof TvrTableDelta && version.start() != null && version.start().isPresent())) {
-            // incremental scans never use the manifest cache
-            return null;
-        }
-        TableScan scan = newSnapshotTableScan(icebergTable, version.end().get(), connectContext);
-        if (!(scan instanceof StarRocksIcebergTableScan)) {
-            return null;
-        }
-        Schema schema = scan.schema();
-        Set<String> names = new HashSet<>();
-        for (Column column : columns) {
-            Types.NestedField field = schema.caseInsensitiveFindField(column.getName());
-            // the provider estimates top-level primitive columns only; the others need no file statistics
-            if (field != null && field.type().isPrimitiveType() &&
-                    schema.asStruct().field(field.fieldId()) != null) {
-                names.add(field.name());
-            }
-        }
-        if (names.isEmpty()) {
-            return null;
-        }
-        if (predicate != null) {
-            // e.g. a struct subfield, which no estimated column covers
-            Expression icebergPredicate = convertPredicate(icebergTable, predicate);
-            if (icebergPredicate.op() != Expression.Operation.TRUE) {
-                try {
-                    for (Integer fieldId : Binder.boundReferences(schema.asStruct(), List.of(icebergPredicate),
-                            false)) {
-                        String name = schema.findColumnName(fieldId);
-                        if (name == null) {
-                            return null;
-                        }
-                        names.add(name);
-                    }
-                } catch (ValidationException e) {
-                    return null;
-                }
-            }
-        }
-        boolean covered = ((StarRocksIcebergTableScan) scan.includeColumnStats(names)).statsServedFromCache();
-        return covered ? names : null;
-    }
-
     // Plans the files of `key`: its version, column statistics (the stats columns) and projected field names.
     // `icebergPredicate` is the key's predicate converted for Iceberg, which callers may have narrowed.
     private CloseableIterator<FileScanTask> buildFileScanTaskIterator(IcebergTable icebergTable,
@@ -2061,7 +2072,9 @@ public class IcebergMetadata implements ConnectorMetadata {
         // The references are kept here: the planning can outlive the query metadata, cleared when the plan is done.
         ScanIo scanIo = scanNodeId >= 0 ? claimScanIo(dbName, tableName, scanNodeId) : null;
         IcebergPlanningIoStats ioStats = scanIo != null ? scanIo.planning : tableIo(dbName, tableName, IO_PHASE_OPTIMIZER);
-        ExecutorService planningExecutor = ioStats.wrap(jobPlanningExecutor);
+        ExecutorService planningExecutor = ioStats.wrap(jobPlanningExecutor,
+                connectContext != null ? IcebergFairPlanningExecutor.keyOf(connectContext)
+                        : IcebergFairPlanningExecutor.currentKey());
         IcebergMetricsReporter metricsReporter = icebergTable.getIcebergMetricsReporter();
         if (metricsReporter == null) {
             throw new StarRocksConnectorException("IcebergMetricsReporter is null for table: " +
@@ -2331,18 +2344,19 @@ public class IcebergMetadata implements ConnectorMetadata {
     }
 
     private void recordScanMetrics(Scan tableScan, String dbName, String tableName, int scanNodeId) {
-        if (!(tableScan instanceof StarRocksIcebergTableScan)) {
+        if (!(tableScan instanceof StarRocksIcebergTableScan icebergScan)) {
             return;
         }
 
-        IcebergMetricsReporter metricsReporter = ((StarRocksIcebergTableScan) tableScan).getMetricsReporter();
+        IcebergMetricsReporter metricsReporter = icebergScan.getMetricsReporter();
         if (metricsReporter.getScanReport() == null) {
             return;
         }
 
         // One group per scan, a field per line, under the same group name as PlanningIO.
         String prefix = "ICEBERG.ScanMetrics." + scanProfileGroup(catalogName, dbName, tableName, scanNodeId) + ".";
-        scanMetricsFields(metricsReporter.getScanReport())
+        scanMetricsFields(metricsReporter.getScanReport(), icebergScan.getCachedDataManifests(),
+                icebergScan.getCachedDataFileEntries())
                 .forEach((field, value) -> Tracers.record(EXTERNAL, prefix + field, value));
     }
 
@@ -2357,7 +2371,8 @@ public class IcebergMetadata implements ConnectorMetadata {
 
     // An Iceberg scan report as profile fields, in reading order. Counters the scan did not report are left out.
     @VisibleForTesting
-    static Map<String, String> scanMetricsFields(ScanReport report) {
+    static Map<String, String> scanMetricsFields(
+            ScanReport report, int cachedDataManifests, long cachedDataFileEntries) {
         Map<String, String> fields = new LinkedHashMap<>();
         fields.put("Table", report.tableName());
         fields.put("SnapshotId", String.valueOf(report.snapshotId()));
@@ -2376,6 +2391,8 @@ public class IcebergMetadata implements ConnectorMetadata {
         putCounter(fields, "TotalDataManifests", metrics.totalDataManifests());
         putCounter(fields, "ScannedDataManifests", metrics.scannedDataManifests());
         putCounter(fields, "SkippedDataManifests", metrics.skippedDataManifests());
+        fields.put("CachedDataManifests", String.valueOf(cachedDataManifests));
+        fields.put("CachedDataFileEntries", String.valueOf(cachedDataFileEntries));
         putCounter(fields, "TotalDeleteManifests", metrics.totalDeleteManifests());
         putCounter(fields, "ScannedDeleteManifests", metrics.scannedDeleteManifests());
         putCounter(fields, "SkippedDeleteManifests", metrics.skippedDeleteManifests());
@@ -2730,9 +2747,80 @@ public class IcebergMetadata implements ConnectorMetadata {
                                          long limit,
                                          TvrVersionRange version) {
         // Statistics read manifests in the optimizer, before any scan plans: the I/O goes to the table.
+        Statistics statistics;
         try (IcebergPlanningIoStats.Scope ignored = enterTableIo(table)) {
-            return getTableStatisticsInternal(session, table, columns, partitionKeys, predicate, limit, version);
+            statistics = getTableStatisticsInternal(session, table, columns, partitionKeys, predicate, limit, version);
         }
+        // The manifest-list estimate reports its applied conjuncts itself (getStatisticsFromManifest).
+        if (statistics != null && statistics.getAppliedConjuncts() != null) {
+            return statistics;
+        }
+        return withAppliedConjuncts((IcebergTable) table, predicate, statistics, Set.of());
+    }
+
+    @Override
+    public ScanStatsPlan planFileStatistics(ScanStatsRequest request) {
+        if (!properties.enableGetTableStatsFromExternalMetadata() || request.versionRange() == null
+                || request.versionRange().isEmpty() || !request.versionRange().end().isPresent()
+                || request.isIncrementalRead() || request.limit() >= 0) {
+            return null;
+        }
+        try (IcebergPlanningIoStats.Scope ignored = enterTableIo(request.table())) {
+            IcebergTable icebergTable = (IcebergTable) request.table();
+            long snapshotId = request.versionRange().end().get();
+            ScanStatsPlan plan = IcebergFileStatsSource.plan(request,
+                    IcebergFileStatsSource.ManifestEntries.of(icebergCatalog), statisticProvider,
+                    fieldIds -> statsKeptByManifestCache(icebergTable, snapshotId, fieldIds));
+            if (plan == null) {
+                return null;
+            }
+            return new ScanStatsPlan(plan.cacheKey(), plan.work(), plan.appliedConjuncts(),
+                    plan.interpolableConjuncts(), guardedCollect(request, plan.collector()));
+        } catch (RuntimeException e) {
+            LOG.warn("Failed to plan Iceberg file-level statistics; using the cheaper statistics sources", e);
+            return null;
+        }
+    }
+
+    // A file-level statistics collection under the table's planning I/O and trace, failing into "not collected".
+    private ScanStatsPlan.Collector guardedCollect(ScanStatsRequest request, ScanStatsPlan.Collector collector) {
+        return (deadline, interpolate) -> {
+            try (IcebergPlanningIoStats.Scope scope = enterTableIo(request.table());
+                    Timer timer = Tracers.watchScope(EXTERNAL, "ICEBERG.fileStats")) {
+                return collector.collect(deadline, interpolate);
+            } catch (RuntimeException e) {
+                LOG.warn("Failed to collect Iceberg file-level statistics; using the cheaper statistics sources", e);
+                return null;
+            }
+        };
+    }
+
+    // The columns of `fieldIds` whose statistics every manifest entry the file-level statistics read keeps: all of
+    // them without a manifest cache, as every manifest is then read from storage.
+    private Set<Integer> statsKeptByManifestCache(IcebergTable icebergTable, long snapshotId, Set<Integer> fieldIds) {
+        TableScan scan = newSnapshotTableScan(icebergTable, snapshotId, ConnectContext.get());
+        if (!(scan instanceof StarRocksIcebergTableScan starRocksScan)) {
+            return fieldIds;
+        }
+        return starRocksScan.statsColumnIdsServedFromCache(fieldIds);
+    }
+
+    // Report, with the statistics, the conjuncts their row count already includes. They are decided here, from the
+    // statistics this connector computed, so a caller that merges in statistics from elsewhere (ANALYZE column
+    // statistics) cannot change the answer.
+    private static Statistics withAppliedConjuncts(IcebergTable table, ScalarOperator predicate,
+                                                   Statistics statistics, Set<String> multiValuedIdentityColumns) {
+        if (predicate == null || statistics == null
+                || statistics.getStatsSource() != Statistics.StatsSource.TABLE_METADATA) {
+            return statistics;
+        }
+        Predicate<ScalarOperator> applied =
+                IcebergAppliedConjunctResolver.appliedBy(table, statistics, multiValuedIdentityColumns);
+        List<ScalarOperator> conjuncts = applied == null ? List.of()
+                : Utils.extractConjuncts(predicate).stream()
+                .filter(conjunct -> ListPartitionPruner.canPruneWithConjunct(conjunct) && applied.test(conjunct))
+                .collect(Collectors.toList());
+        return Statistics.buildFrom(statistics).setAppliedConjuncts(conjuncts).build();
     }
 
     private Statistics getTableStatisticsInternal(OptimizerContext session,
@@ -2750,28 +2838,20 @@ public class IcebergMetadata implements ConnectorMetadata {
             return StatisticsUtils.buildDefaultStatistics(columns.keySet());
         }
 
-        boolean enableColumnStats = session.getSessionVariable().enableIcebergColumnStatistics();
         boolean isIncrementalDelta = version instanceof TvrTableDelta &&
                 version.start() != null && version.start().isPresent();
 
         // -------- path selection --------
-        // Three paths with different accuracy/cost trade-offs:
+        // The file-level statistics of a whole-table snapshot (manifest entries, within the planning budget, with
+        // column bounds under enable_iceberg_column_statistics) are a separate source the scan statistics policy tries
+        // first (planFileStatistics). This connector-level estimate is what remains when that source cannot answer:
         //
-        // A. Column-statistics enabled (opt-in, default OFF):
-        //    Must scan files for per-column bounds and Puffin NDV. buildFileScanTaskIterator
-        //    handles both full-table and delta internally.  Cost: O(files) planFiles + per-column
-        //    metadata collection.  Accuracy: best (NDV + min/max).
-        if (enableColumnStats) {
-            return getFullTableStatisticsFromPlanFiles(icebergTable, columns, session, predicate, limit, version);
-        }
-        //
-        // B. Incremental delta (append-only, column-stats off):
-        //    Requires datafile-level precision (added_snapshot_id) because MergeAppend/compaction
-        //    rewrites manifests and merges old + new records, making manifest-level addedRows
-        //    / existingRows unreliable for a snapshot range. Delta files are few by definition,
-        //    so O(files) plan cost is acceptable; accuracy is required.
+        // B. Incremental delta: the delta's own rows need its data files (a merged or compacted manifest mixes old and
+        //    new entries), and planning them is not bounded nor kept out of memory. Leave it to ANALYZE or the
+        //    defaults.
         if (isIncrementalDelta) {
-            return getCardinalityFromPlanFiles(icebergTable, columns, predicate, limit, version);
+            Tracers.record(EXTERNAL, "ICEBERG.manifestStats", "incremental read: not estimated from metadata");
+            return StatisticsUtils.buildDefaultStatistics(columns.keySet());
         }
         //
         // C. Whole-table snapshot (default, column-stats off, non-delta):
@@ -2779,100 +2859,51 @@ public class IcebergMetadata implements ConnectorMetadata {
         //    write style.  In the vast majority of cases (all modern Iceberg writers: StarRocks,
         //    Spark, Trino, Flink) manifests carry the row-count fields needed; partition-aware
         //    pruning via filterManifests at manifest-granularity yields a safe over-estimate.
-        //    Cost: O(manifests), ZERO manifest-file opens, ZERO DataFile enumeration — splitTasks
-        //    never populated, incremental scan range delivery stays unlocked.
-        //    Rare fallback: if a matching manifest is missing row-count metadata (v1 manifest list
-        //    or pre-0.10 Iceberg), we fall through to Path B for exact cardinality via planFiles.
+        //    Cost: O(manifests), ZERO data or delete manifest opens, ZERO DataFile enumeration.
+        //    A matching manifest missing row-count metadata (v1 manifest list or pre-0.10 Iceberg) gives
+        //    the default statistics: counting its files would plan them without a bound.
         return getStatisticsFromManifest(icebergTable, columns, predicate, limit, version);
     }
 
     // -------------------------------------------------------------------------
-    // Path A: whole-table snapshot, manifest-pruned (default, column-stats off, non-delta).
+    // Path C: whole-table snapshot, manifest-pruned (the connector estimate when the file-level source cannot answer).
     //
     // Trade-off: manifest-level partition pruning (filterManifests) is coarser than file-level
     // — a matching manifest contributes its FULL row count even if the predicate doesn't match
     // every file within it. Typical over-estimate: <5x (safe direction for CBO).  Cost is
-    // O(manifests) with ZERO manifest-file opens and ZERO DataFile enumeration, so splitTasks is
-    // never populated and incremental scan range delivery stays lazy/streaming.
+    // O(manifests) with ZERO data or delete manifest opens and ZERO DataFile enumeration.
     //
-    // Fallback: if any matching manifest has files but is missing both addedRowsCount and
-    // existingRowsCount (e.g. older or upgraded Iceberg metadata with v1 manifest list), the
-    // manifest-pruned count would be incomplete — fall back to planFiles for exact cardinality.
+    // If any matching manifest has files but is missing both addedRowsCount and existingRowsCount
+    // (e.g. older or upgraded Iceberg metadata with v1 manifest list), the manifest-pruned count
+    // would be incomplete: the default statistics are returned instead.
     private Statistics getStatisticsFromManifest(IcebergTable icebergTable,
                                                   Map<ColumnRefOperator, Column> columns,
                                                   ScalarOperator predicate,
                                                   long limit,
                                                   TvrVersionRange version) {
         try (Timer ignored = Tracers.watchScope(EXTERNAL, "ICEBERG.calculateCardinality")) {
-            long rowCount = getManifestPrunedRowCount(icebergTable, predicate, version);
+            ManifestRowCount manifestRowCount = getManifestPrunedRowCount(icebergTable, predicate, version);
+            long rowCount = manifestRowCount.rows();
             if (rowCount < 0) {
-                // Manifest row-count metadata incomplete → fall back to planFiles.
-                return getCardinalityFromPlanFiles(icebergTable, columns, predicate, limit, version);
+                // Manifest row-count metadata incomplete (v1 manifest lists): planning every file to count them would
+                // take planning time without bound, so leave the row count to ANALYZE or the defaults.
+                Tracers.record(EXTERNAL, "ICEBERG.manifestStats", "manifest row counts missing");
+                return StatisticsUtils.buildDefaultStatistics(columns.keySet());
             }
-            return statisticProvider.buildRowCountStatistics(columns, rowCount);
+            Statistics statistics = Statistics.buildFrom(statisticProvider.buildRowCountStatistics(columns, rowCount))
+                    .setRowCountGranularity(Statistics.RowCountGranularity.MANIFEST).build();
+            // A kept manifest is counted whole: an identity conjunct is in the count only when every counted manifest
+            // holds one value of its column, otherwise its selectivity is still to be applied.
+            Statistics withApplied = withAppliedConjuncts(icebergTable, predicate, statistics,
+                    manifestRowCount.multiValuedIdentityColumns());
+            return withApplied.getAppliedConjuncts() != null ? withApplied
+                    : Statistics.buildFrom(withApplied).setAppliedConjuncts(List.of()).build();
         }
     }
 
-    // -------------------------------------------------------------------------
-    // Path B: incremental delta (append-only) and fallback — column-stats off.
-    //
-    // Used for two cases:
-    //   1. Incremental delta: requires datafile-level precision (added_snapshot_id on each DataFile)
-    //      because MergeAppend/compaction merges old + new records into the same manifest, making
-    //      manifest-level addedRows/existingRows unreliable for snapshot ranges. Delta files are
-    //      few, so O(files) is acceptable; accuracy is required.
-    //   2. Fallback from manifest-pruned: when a matching manifest has live files but is missing
-    //      addedRowsCount / existingRowsCount (e.g. v1 manifest list or pre-0.10 Iceberg metadata),
-    //      the manifest-pruned count would be incomplete. planFiles gets exact cardinality every
-    //      time because DataFile.recordCount() is a required field.
-    private Statistics getCardinalityFromPlanFiles(IcebergTable icebergTable,
-                                                               Map<ColumnRefOperator, Column> columns,
-                                                               ScalarOperator predicate, long limit,
-                                                               TvrVersionRange version) {
-        GetRemoteFilesParams params = GetRemoteFilesParams.newBuilder()
-                .setPredicate(predicate)
-                .setLimit(limit)
-                .setTableVersionRange(version)
-                .setEnableColumnStats(false)
-                .build();
-        PredicateSearchKey key = PredicateSearchKey.of(
-                icebergTable.getCatalogDBName(), icebergTable.getCatalogTableName(), params);
-        triggerIcebergPlanFilesIfNeeded(key, icebergTable);
-        // buildFileScanTaskIterator detects TvrTableDelta internally → IncrementalAppendScan.
-        List<FileScanTask> icebergScanTasks = splitTasks.get(key);
-        if (icebergScanTasks == null) {
-            throw new StarRocksConnectorException("Missing iceberg split task for table:[{}.{}]. predicate:[{}]",
-                    icebergTable.getCatalogDBName(), icebergTable.getCatalogTableName(), predicate);
-        }
-        try (Timer ignored = Tracers.watchScope(EXTERNAL, "ICEBERG.calculateCardinality" + key)) {
-            return statisticProvider.getCardinalityStats(columns, icebergScanTasks);
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // Path C: column-statistics enabled (opt-in, default OFF).
-    //
-    // Trade-off: full file enumeration to collect per-column lowerBounds / upperBounds /
-    // nullCounts / columnSizes and (when available) Puffin NDV.  Highest front-end cost
-    // (O(files) planFiles + per-column metadata) but richest statistics (NDV + min/max).
-    // buildFileScanTaskIterator handles both full-table and delta internally.
-    private Statistics getFullTableStatisticsFromPlanFiles(IcebergTable icebergTable,
-                                                            Map<ColumnRefOperator, Column> columns,
-                                                            OptimizerContext session,
-                                                            ScalarOperator predicate, long limit,
-                                                            TvrVersionRange version) {
-        GetRemoteFilesParams params = GetRemoteFilesParams.newBuilder()
-                .setPredicate(predicate)
-                .setLimit(limit)
-                .setTableVersionRange(version)
-                .setEnableColumnStats(true)
-                .setStatsColumnNames(statsColumnNamesServedFromCache(
-                        icebergTable, columns.values(), predicate, version, ConnectContext.get()))
-                .build();
-        PredicateSearchKey key = PredicateSearchKey.of(
-                icebergTable.getCatalogDBName(), icebergTable.getCatalogTableName(), params);
-        triggerIcebergPlanFilesIfNeeded(key, icebergTable);
-        return statisticProvider.getTableStatistics(icebergTable, columns, session, params);
+    // The manifest-pruned row count (negative when it cannot be counted), and the identity partition columns
+    // (lower-cased) of which some counted manifest holds more than one value.
+    private record ManifestRowCount(long rows, Set<String> multiValuedIdentityColumns) {
     }
 
     // -------------------------------------------------------------------------
@@ -2882,8 +2913,8 @@ public class IcebergMetadata implements ConnectorMetadata {
     // Accuracy: for a whole-table snapshot, the sum of (addedRowsCount + existingRowsCount)
     // across all matching data manifests is EXACTLY the total live file row count — regardless
     // of write style (fastAppend / MergeAppend / compaction / MOR). The manifest list is a
-    // complete, consistent catalogue of all live data files at that snapshot. Delete files are
-    // ignored (over-count not undercount; consistent with getCardinalityStats).
+    // complete, consistent catalogue of all live data files at that snapshot. Delete files are not
+    // read, so their rows stay counted (over-count, not undercount).
     //
     // Partition pruning: filterManifests uses ManifestEvaluator against inline manifest partition
     // summaries (from the manifest LIST; no manifest-file open). A matching manifest contributes
@@ -2894,7 +2925,7 @@ public class IcebergMetadata implements ConnectorMetadata {
     //
     // Returns a negative value when any matching manifest has files but is missing both
     // addedRowsCount and existingRowsCount (e.g. v1 manifest list or upgraded metadata) —
-    // callers must fall back to planFiles for exact cardinality.
+    // callers then give the default statistics.
     // Read from the snapshot's manifest list only (memoized on the Snapshot, scan planning reads it anyway). An
     // incremental (delta) version reads part of the table, so it gets no range.
     @Override
@@ -2904,6 +2935,46 @@ public class IcebergMetadata implements ConnectorMetadata {
         }
         try (IcebergPlanningIoStats.Scope ignored = enterTableIo(table)) {
             return getPartitionSourceColumnRangesInternal(table, version);
+        }
+    }
+
+    // From the snapshot read back along its parents, the snapshots committed after ANALYZE wrote its statistics: appends
+    // (rows: their added records) and file rewrites (compaction, rows unchanged) are told apart; any other operation, or
+    // a parent no longer in the metadata before reaching that time, cannot be told.
+    //
+    // ANALYZE is not taken to have read one snapshot: one running across commits, or a snapshot committed just before
+    // it finished, makes its statistics a little older or newer than the history assumes. That skews the estimate by
+    // at most the rows those commits changed, as any statistics of a table written since are skewed.
+    @Override
+    public TableChangesSince getChangesSinceAnalyze(Table table, TvrVersionRange version, long analyzedAtMillis) {
+        if (!(table instanceof IcebergTable icebergTable) || version == null || version.isEmpty()
+                || !version.end().isPresent()
+                || (version instanceof TvrTableDelta && version.start() != null && version.start().isPresent())) {
+            return TableChangesSince.UNKNOWN;
+        }
+        try {
+            org.apache.iceberg.Table nativeTable = icebergTable.getNativeTable();
+            long appended = 0;
+            Snapshot snapshot = nativeTable.snapshot(version.end().get());
+            while (snapshot != null && snapshot.timestampMillis() > analyzedAtMillis) {
+                String operation = snapshot.operation();
+                if (DataOperations.APPEND.equals(operation)) {
+                    String added = snapshot.summary() == null ? null
+                            : snapshot.summary().get(SnapshotSummary.ADDED_RECORDS_PROP);
+                    if (added == null) {
+                        return TableChangesSince.UNKNOWN;
+                    }
+                    appended += Long.parseLong(added);
+                } else if (!DataOperations.REPLACE.equals(operation)) {
+                    return TableChangesSince.UNKNOWN;
+                }
+                snapshot = snapshot.parentId() == null ? null : nativeTable.snapshot(snapshot.parentId());
+            }
+            // the history ran out before reaching ANALYZE: what was written in between is not known
+            return snapshot == null ? TableChangesSince.UNKNOWN : TableChangesSince.appended(appended);
+        } catch (Exception e) {
+            LOG.debug("Failed to read the changes of {} since ANALYZE", table.getName(), e);
+            return TableChangesSince.UNKNOWN;
         }
     }
 
@@ -2924,14 +2995,15 @@ public class IcebergMetadata implements ConnectorMetadata {
                 snapshot.dataManifests(nativeTable.io()));
     }
 
-    private long getManifestPrunedRowCount(IcebergTable icebergTable, ScalarOperator predicate, TvrVersionRange version) {
+    private ManifestRowCount getManifestPrunedRowCount(IcebergTable icebergTable, ScalarOperator predicate,
+                                                       TvrVersionRange version) {
         org.apache.iceberg.Table nativeTbl = icebergTable.getNativeTable();
         if (!version.end().isPresent()) {
-            return 1;
+            return new ManifestRowCount(1, Set.of());
         }
         Snapshot snapshot = nativeTbl.snapshot(version.end().get());
         if (snapshot == null) {
-            return 1;
+            return new ManifestRowCount(1, Set.of());
         }
 
         // Cast-on-string-partition conjuncts (e.g. CAST(c AS DATETIME) = <ts> against a 'yyyy-MM-dd' partition)
@@ -2948,19 +3020,67 @@ public class IcebergMetadata implements ConnectorMetadata {
 
         List<ManifestFile> dataManifests = snapshot.dataManifests(nativeTbl.io());
         List<ManifestFile> matchingManifests = filterManifests(dataManifests, nativeTbl, icebergPredicate);
+        // A kept manifest contributes the share of its partition range the predicate selects, not all its rows.
+        // Only the range comparisons the optimizer drops from its selectivity are extrapolated: any other conjunct
+        // (an equality, a function such as year(ts) = 2025) still applies its own selectivity.
+        IcebergManifestRowFraction rowFraction = new IcebergManifestRowFraction(nativeTbl.specs(),
+                IcebergManifestRowFraction.extrapolatedFilter(residual.pushable, icebergContext));
 
         long rowCount = 0;
+        Set<String> multiValuedIdentityColumns = new HashSet<>();
         for (ManifestFile manifest : matchingManifests) {
             if (residual.hasResidual() && !PartitionCastPredicatePruner.rangeMayMatch(
                     residual.residual, manifestPartitionDateRanges(manifest, icebergTable, stringPartitionColumns))) {
                 continue;
             }
             if (!canCountRowsFromManifest(manifest)) {
-                return -1;
+                return new ManifestRowCount(-1, Set.of());
             }
-            rowCount += orZeroRows(manifest.addedRowsCount()) + orZeroRows(manifest.existingRowsCount());
+            addMultiValuedIdentityColumns(manifest, icebergTable, multiValuedIdentityColumns);
+            long manifestRows = orZeroRows(manifest.addedRowsCount()) + orZeroRows(manifest.existingRowsCount());
+            double fraction = rowFraction.fraction(manifest);
+            if (fraction < 1.0) {
+                manifestRows = (long) Math.ceil(manifestRows * fraction);
+            }
+            rowCount += manifestRows;
         }
-        return Math.max(rowCount, 1);
+        // Delete files are not read here (only the manifest list is): the count is an upper bound of the live rows.
+        return new ManifestRowCount(Math.max(rowCount, 1), multiValuedIdentityColumns);
+    }
+
+    // Adds the identity partition columns (lower-cased) the manifest's partition summary does not prove to hold one
+    // value: a summary that is neither a single non-null, non-NaN value nor only NULL, or no summary at all.
+    @VisibleForTesting
+    static void addMultiValuedIdentityColumns(ManifestFile manifest, IcebergTable table, Set<String> result) {
+        org.apache.iceberg.Table nativeTable = table.getNativeTable();
+        PartitionSpec spec = nativeTable.specs().get(manifest.partitionSpecId());
+        if (spec == null) {
+            return;
+        }
+        List<ManifestFile.PartitionFieldSummary> summaries = manifest.partitions();
+        List<PartitionField> fields = spec.fields();
+        for (int i = 0; i < fields.size(); i++) {
+            PartitionField field = fields.get(i);
+            if (!field.transform().isIdentity()) {
+                continue;
+            }
+            String name = table.getPartitionSourceName(nativeTable.schema(), field);
+            if (name == null) {
+                continue;
+            }
+            ManifestFile.PartitionFieldSummary summary =
+                    summaries == null || i >= summaries.size() ? null : summaries.get(i);
+            // one non-null value, or only NULL (no bounds): p IS NULL keeps exactly those rows
+            boolean onlyNull = summary != null && summary.lowerBound() == null && summary.upperBound() == null
+                    && Boolean.TRUE.equals(summary.containsNull()) && !Boolean.TRUE.equals(summary.containsNaN());
+            boolean singleValue = onlyNull || (summary != null && summary.lowerBound() != null
+                    && summary.lowerBound().equals(summary.upperBound())
+                    && Boolean.FALSE.equals(summary.containsNull())
+                    && !Boolean.TRUE.equals(summary.containsNaN()));
+            if (!singleValue) {
+                result.add(name.toLowerCase(Locale.ROOT));
+            }
+        }
     }
 
     // Per identity string partition column, the manifest's [min, max] partition value parsed into the DATETIME
@@ -4148,10 +4268,9 @@ public class IcebergMetadata implements ConnectorMetadata {
 
     @Override
     public void clear() {
-        splitTasks.clear();
+        views.clear();
         databases.clear();
         tables.clear();
-        scannedTables.clear();
     }
 
     public interface BatchWrite {

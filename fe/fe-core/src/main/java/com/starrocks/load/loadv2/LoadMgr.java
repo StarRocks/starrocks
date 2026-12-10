@@ -249,6 +249,20 @@ public class LoadMgr implements MemoryTrackable {
         }
     }
 
+    /**
+     * Records the final state of an INSERT job like {@link #recordFinishedOrCancelledLoadJob}, unless the job has
+     * already ended or is gone: a job is removed only after it ended. The check and the write are made under the job's
+     * lock, so of two callers that end a job at the same time, such as a ROLLBACK and {@link #endResidualInsertJobs},
+     * only the first records its final state.
+     *
+     * @return whether this call recorded the final state
+     */
+    public boolean tryRecordFinishedOrCancelledInsertJob(long jobId, String failMsg, String trackingUrl) {
+        LoadJob loadJob = getLoadJob(jobId);
+        return loadJob instanceof InsertLoadJob
+                && ((InsertLoadJob) loadJob).trySetLoadFinishOrCancel(failMsg, trackingUrl);
+    }
+
     public static class EstimateStats {
         long estimateScanRows;
         int estimateFileNum;
@@ -437,7 +451,8 @@ public class LoadMgr implements MemoryTrackable {
 
     /**
      * Ends the INSERT jobs whose statements will not record their final state, for example because the FE running a
-     * statement stopped being the leader in the middle of it. Each such job ends the way its transaction did.
+     * statement stopped being the leader in the middle of it, or because the explicit transaction of a job was aborted
+     * and its state dropped. Each such job ends the way its transaction did.
      */
     public void endResidualInsertJobs() {
         readLock();
@@ -487,19 +502,35 @@ public class LoadMgr implements MemoryTrackable {
             // The statement that runs a job on this FE records the final state itself, with the load statistics and
             // the tracking URL, possibly after the jobs were listed. A transaction is dropped long after it is
             // aborted, so a statement that has not recorded the final state when its transaction is gone never will.
-            if ((txnStatus != TransactionStatus.UNKNOWN && insertJob.hasRunningStatement()) || job.isCompleted()) {
+            if ((txnStatus != TransactionStatus.UNKNOWN && insertJob.hasRunningStatement()
+                    && !isAbandonedByExplicitTransaction(insertJob, txnStatus, txnMgr)) || job.isCompleted()) {
                 continue;
             }
 
-            try {
-                recordFinishedOrCancelledLoadJob(job.getId(), EtlJobType.INSERT, failMsg, "");
+            // A statement can end the job at the same time, for example a ROLLBACK whose explicit state the transaction
+            // timeout checker has just dropped. Only one of them records the final state.
+            if (tryRecordFinishedOrCancelledInsertJob(job.getId(), failMsg, "")) {
                 LOG.warn("end residual insert job: {}-{}, transaction {} {}, {}", job.getLabel(), job.getId(),
                         job.getTransactionId(), txnState == null ? "not found" : "is " + txnStatus,
                         failMsg.isEmpty() ? "finished" : failMsg);
-            } catch (StarRocksException e) {
-                LOG.warn("failed to end residual insert job: {}", job.getLabel(), e);
             }
         }
+    }
+
+    /**
+     * Whether no statement will end this job of an aborted explicit transaction. The COMMIT or ROLLBACK of an explicit
+     * transaction records the final state of the jobs of its succeeded statements through the transaction's explicit
+     * state, which the transaction timeout checker, a closing session or a failed COMMIT drops. The job keeps its
+     * coordinator after that. A job is marked only once its statement has returned: a statement that is still running
+     * records its own failure, with its error and tracking URL. Only an aborted transaction counts: a COMMIT can still
+     * be waiting for its transaction to become visible when the timeout checker drops the state, and it records the
+     * final state itself. A ROLLBACK that has aborted the transaction can still be recording the final state when the
+     * timeout checker drops the state; it accepts a job that this cleanup ended.
+     */
+    private static boolean isAbandonedByExplicitTransaction(InsertLoadJob job, TransactionStatus txnStatus,
+                                                            GlobalTransactionMgr txnMgr) {
+        return txnStatus == TransactionStatus.ABORTED && job.isOfExplicitTransaction()
+                && txnMgr.getExplicitTxnState(job.getTransactionId()) == null;
     }
 
     public void removeOldLoadJob() {

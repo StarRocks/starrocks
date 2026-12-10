@@ -635,7 +635,7 @@ Status OlapChunkSource::_init_olap_reader(RuntimeState* runtime_state) {
                 LOG(WARNING) << "Failed to preprocess default_expr in olap_chunk_source: "
                              << preprocess_status.to_string();
             }
-            _tablet_schema = TabletSchema::copy(*_tablet->tablet_schema(), columns_desc_copy);
+            ASSIGN_OR_RETURN(_tablet_schema, TabletSchema::copy(*_tablet->tablet_schema(), columns_desc_copy));
         } else {
             _tablet_schema = _tablet->tablet_schema();
         }

@@ -14,7 +14,7 @@ Routine Load ジョブの実行情報を表示します。
 
 <RoutineLoadPrivNote />
 
-SHOW ROUTINE LOAD は、ロード先テーブルに対して少なくとも 1 つの権限を持つ場合、または OPERATE 権限を持つ場合に、Routine Load ジョブを表示します。ロード先テーブルに対する SELECT 権限がない場合、`JobProperties`、`DataSourceProperties`、`CustomProperties`、`ErrorLogUrls`、`TrackingSQL`、`OtherMsg` は NULL になり、`ReasonOfStateChanged` はエラーコードのみを保持します。`root` ユーザーはすべての Routine Load ジョブの完全な情報を参照できます。ロード先テーブルが削除された Routine Load ジョブは、`root` ユーザーにのみ完全な情報が表示され、OPERATE 権限を持つユーザーには上記のフィールドを除いた情報が表示されます。
+v4.2.1 以降、SHOW ROUTINE LOAD は、ロード先テーブルに対して少なくとも 1 つの権限を持つ場合、または OPERATE 権限を持つ場合に、Routine Load ジョブを表示します。ロード先テーブルに対する SELECT 権限がない場合、`JobProperties`、`DataSourceProperties`、`CustomProperties`、`ErrorLogUrls`、`TrackingSQL`、`OtherMsg` は NULL になり、`ReasonOfStateChanged` はエラーコードのみを保持します。`root` ユーザーはすべての Routine Load ジョブの完全な情報を参照できます。ロード先テーブルが削除された Routine Load ジョブは、`root` ユーザーにのみ完全な情報が表示され、OPERATE 権限を持つユーザーには上記のフィールドを除いた情報が表示されます。
 
 ## 構文
 
@@ -60,7 +60,7 @@ SHOW [ALL] ROUTINE LOAD [ FOR [<db_name>.]<job_name> | FROM <db_name> ]
 | JobProperties        | ロードジョブのプロパティ。消費されるパーティションやカラムマッピングなど。 |
 | DataSourceProperties | データソースのプロパティ。トピックや Kafka クラスター内のブローカーのアドレスとポートのリストなど。 |
 | CustomProperties     | ロードジョブで定義された追加のデータソース関連プロパティ。 |
-| Statistic            | データロードの統計情報。成功した行数、総行数、受信データ量など。 |
+| Statistic            | データロードの統計情報。成功した行数、総行数、受信データ量など。Kafka ジョブでは `executionMode`（ジョブの実行モード）、`executionPath`（最後のラウンドが実際に使用した方法）、`currentParallelism`（最後のラウンドのインスタンス数）も表示されます。`coordinated` 実行モードでは `effectiveLoadIntervalMs`（失敗後の再試行待機を含む現在の有効な間隔）と `consecutiveFailures`（連続失敗回数）も表示されます。 |
 | Progress             | トピックのパーティション内のメッセージ消費の進捗（オフセットで測定）。 |
 | TimestampProgress    | トピックのパーティション内のメッセージ消費の進捗（タイムスタンプで測定）。 |
 | ReasonOfStateChanged | ロードジョブが `CANCELLED` または `PAUSED` 状態になった理由。 |

@@ -100,6 +100,12 @@ public class FragmentInstanceExecState {
     private final long lastMissingHeartbeatTime;
     private final long lastStartTime;
 
+    // Whether the deployment failed without an answer from the worker: the RPC failed, timed out or was interrupted
+    // after the request had been sent. The worker may then run the instance although its state is FAILED.
+    private boolean deploymentOutcomeUnknown = false;
+    // Whether the worker reported the final status of an instance whose deployment outcome was unknown.
+    private boolean doneReportedAfterUnknownDeployment = false;
+
     private FragmentInstance fragmentInstance;
 
     /**
@@ -326,7 +332,9 @@ public class FragmentInstanceExecState {
             transitionState(State.DEPLOYING, State.EXECUTING);
         } else {
             MetricRepo.COUNTER_BRPC_EXEC_PLAN_FRAGMENT_ERROR.increase(1L);
-            transitionState(State.DEPLOYING, State.FAILED);
+            // A failure means no answer from the worker, which may have started the instance anyway. Without a
+            // failure, the worker answered with an error, or the request could not be sent.
+            failDeployment(failure != null);
 
             if (errMsg == null) {
                 errMsg = "exec rpc error.";
@@ -370,9 +378,14 @@ public class FragmentInstanceExecState {
      */
     public synchronized boolean updateExecStatus(TReportExecStatusParams params) {
         switch (state) {
+            case FAILED:
+                if (deploymentOutcomeUnknown && params.isDone()) {
+                    // the worker had started the instance after all, and has stopped it now
+                    doneReportedAfterUnknownDeployment = true;
+                }
+                return false;
             case CREATED:
             case FINISHED: // duplicate packet
-            case FAILED:
                 return false;
             case DEPLOYING:
             case EXECUTING:
@@ -434,6 +447,45 @@ public class FragmentInstanceExecState {
         }
 
         return true;
+    }
+
+    /**
+     * Ask the worker to stop this instance if its deployment failed without an answer: the worker may have started
+     * it, and {@link #cancelFragmentInstance} sends nothing for a FAILED instance.
+     */
+    public void cancelAfterUnknownDeployment(PPlanFragmentCancelReason cancelReason, String errorMessage) {
+        synchronized (this) {
+            if (!deploymentOutcomeUnknown || doneReportedAfterUnknownDeployment) {
+                return;
+            }
+        }
+        TNetworkAddress brpcAddress = worker.getBrpcAddress();
+        try {
+            BackendServiceClient.getInstance().cancelPlanFragmentAsync(brpcAddress,
+                    jobSpec.getQueryId(), instanceId, cancelReason,
+                    jobSpec.isEnablePipeline(), errorMessage);
+        } catch (RpcException e) {
+            LOG.warn("cancel plan fragment get a exception, address={}:{}", brpcAddress.getHostname(),
+                    brpcAddress.getPort(), e);
+        }
+    }
+
+    /**
+     * Whether this instance can no longer run on its worker: it was never deployed, its deployment could not be sent
+     * or got an error as the answer, or the worker reported its final status. Neither missed heartbeats nor a new
+     * start time of the worker prove that it stopped: a worker may still write behind a network partition, and a
+     * worker that restarted right before the deployment may run the instance in its new process.
+     */
+    public synchronized boolean hasStopped() {
+        switch (state) {
+            case CREATED:
+            case FINISHED:
+                return true;
+            case FAILED:
+                return !deploymentOutcomeUnknown || doneReportedAfterUnknownDeployment;
+            default:
+                return false;
+        }
     }
 
     public boolean hasBeenDeployed() {
@@ -533,6 +585,13 @@ public class FragmentInstanceExecState {
     private synchronized void transitionState(State from, State to) {
         if (state == from) {
             state = to;
+        }
+    }
+
+    private synchronized void failDeployment(boolean outcomeUnknown) {
+        if (state == State.DEPLOYING) {
+            state = State.FAILED;
+            deploymentOutcomeUnknown = outcomeUnknown;
         }
     }
 

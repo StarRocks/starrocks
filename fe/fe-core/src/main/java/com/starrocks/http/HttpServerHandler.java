@@ -37,6 +37,7 @@ package com.starrocks.http;
 import com.starrocks.common.Config;
 import com.starrocks.http.action.IndexAction;
 import com.starrocks.http.action.NotFoundAction;
+import com.starrocks.qe.ConnectScheduler;
 import com.starrocks.service.ExecuteEnv;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFutureListener;
@@ -279,7 +280,11 @@ public class HttpServerHandler extends ChannelInboundHandlerAdapter {
             // gone. unregisterConnection is safe to call with a never-registered
             // context because it uses an identity-aware remove — it will only drop
             // the entry if the mapping at our connectionId is actually this context.
-            ExecuteEnv.getInstance().getScheduler().unregisterConnection(context);
+            // The scheduler is null only when ExecuteEnv.setup() never ran (unit tests).
+            ConnectScheduler scheduler = ExecuteEnv.getInstance().getScheduler();
+            if (scheduler != null) {
+                scheduler.unregisterConnection(context);
+            }
         }
         super.channelInactive(ctx);
     }

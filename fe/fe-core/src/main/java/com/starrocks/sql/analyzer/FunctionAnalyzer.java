@@ -1093,7 +1093,22 @@ public class FunctionAnalyzer {
                                                         List<Type> newArgumentTypes) {
         Function fn = null;
         String fnName = node.getFunctionName();
-        if (fnName.equalsIgnoreCase("typeof") && argumentTypes.length == 1) {
+        if (FunctionSet.FROM_UTF8.equalsIgnoreCase(fnName) && argumentTypes.length == 2) {
+            // Resolve on the original types before generic coercion can turn a binary,
+            // fractional or numeric-looking string replacement into a different overload.
+            Type input = argumentTypes[0];
+            Type replacement = argumentTypes[1];
+            boolean integral = replacement.isTinyint() || replacement.isSmallint()
+                    || replacement.isInt() || replacement.isBigint();
+            if ((!input.isBinaryType() && !input.isNull())
+                    || (!replacement.isStringType() && !replacement.isNull() && !integral)) {
+                throw new SemanticException("from_utf8 requires VARBINARY input and a BIGINT or VARCHAR replacement",
+                        node.getPos());
+            }
+            argumentTypes[0] = VarbinaryType.VARBINARY;
+            argumentTypes[1] = replacement.isStringType() ? VarcharType.VARCHAR : IntegerType.BIGINT;
+            fn = ExprUtils.getBuiltinFunction(fnName, argumentTypes, Function.CompareMode.IS_IDENTICAL);
+        } else if (fnName.equalsIgnoreCase("typeof") && argumentTypes.length == 1) {
             // For the typeof function, the parameter type of the function is the result of this function.
             // At this time, the parameter type has been obtained. You can directly replace the current
             // function with StringLiteral. However, since the parent node of the current node in ast

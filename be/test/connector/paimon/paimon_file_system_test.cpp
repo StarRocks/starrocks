@@ -315,52 +315,71 @@ TEST_F(PaimonFileSystemTest, GetStatusListAndExists) {
     auto file_status_result = file_system.GetFileStatus(_data_path);
     ASSERT_TRUE(file_status_result.ok()) << file_status_result.status().ToString();
     auto file_status = std::move(file_status_result).value();
-    EXPECT_EQ(_data_path, file_status->GetPath());
-    EXPECT_FALSE(file_status->IsDir());
-    EXPECT_EQ(_content.size(), file_status->GetLen());
+    EXPECT_EQ(_data_path, file_status.GetPath());
+    EXPECT_FALSE(file_status.IsDir());
+    EXPECT_EQ(_content.size(), file_status.GetLen());
     ASSIGN_OR_ABORT(auto starrocks_modification_time, _local_fs->get_file_modified_time(_data_path));
     // StarRocks reports seconds, paimon::FileStatus carries milliseconds.
-    EXPECT_EQ(starrocks_modification_time * 1000, file_status->GetModificationTime());
+    EXPECT_EQ(starrocks_modification_time * 1000, file_status.GetModificationTime());
+
+    // Open(const FileStatus&) default overload must remain visible and work via using declaration.
+    auto status_opened = file_system.Open(file_status);
+    ASSERT_TRUE(status_opened.ok()) << status_opened.status().ToString();
+    std::string status_read_buf(_content.size(), '\0');
+    ASSERT_TRUE(status_opened.value()->Read(status_read_buf.data(), status_read_buf.size()).ok());
+    EXPECT_EQ(_content, status_read_buf);
+    ASSERT_TRUE(status_opened.value()->Close().ok());
 
     auto directory_status_result = file_system.GetFileStatus(_child_dir);
     ASSERT_TRUE(directory_status_result.ok()) << directory_status_result.status().ToString();
     auto directory_status = std::move(directory_status_result).value();
-    EXPECT_EQ(_child_dir, directory_status->GetPath());
-    EXPECT_TRUE(directory_status->IsDir());
+    EXPECT_EQ(_child_dir, directory_status.GetPath());
+    EXPECT_TRUE(directory_status.IsDir());
 
     auto missing_status_result = file_system.GetFileStatus(_root + "/missing");
     EXPECT_FALSE(missing_status_result.ok());
     EXPECT_TRUE(missing_status_result.status().IsNotExist()) << missing_status_result.status().ToString();
 
-    std::vector<std::unique_ptr<paimon::BasicFileStatus>> basic_statuses;
+    std::vector<paimon::BasicFileStatus> basic_statuses;
     auto list_status = file_system.ListDir(_root, &basic_statuses);
     ASSERT_TRUE(list_status.ok()) << list_status.ToString();
     std::sort(basic_statuses.begin(), basic_statuses.end(),
-              [](const auto& lhs, const auto& rhs) { return lhs->GetPath() < rhs->GetPath(); });
+              [](const auto& lhs, const auto& rhs) { return lhs.GetPath() < rhs.GetPath(); });
     ASSERT_EQ(2, basic_statuses.size());
-    EXPECT_EQ(_child_dir, basic_statuses[0]->GetPath());
-    EXPECT_TRUE(basic_statuses[0]->IsDir());
-    EXPECT_EQ(_data_path, basic_statuses[1]->GetPath());
-    EXPECT_FALSE(basic_statuses[1]->IsDir());
+    EXPECT_EQ(_child_dir, basic_statuses[0].GetPath());
+    EXPECT_TRUE(basic_statuses[0].IsDir());
+    EXPECT_EQ(_data_path, basic_statuses[1].GetPath());
+    EXPECT_FALSE(basic_statuses[1].IsDir());
 
-    std::vector<std::unique_ptr<paimon::FileStatus>> detailed_statuses;
+    std::vector<paimon::FileStatus> detailed_statuses;
     list_status = file_system.ListFileStatus(_root, &detailed_statuses);
     ASSERT_TRUE(list_status.ok()) << list_status.ToString();
     std::sort(detailed_statuses.begin(), detailed_statuses.end(),
-              [](const auto& lhs, const auto& rhs) { return lhs->GetPath() < rhs->GetPath(); });
+              [](const auto& lhs, const auto& rhs) { return lhs.GetPath() < rhs.GetPath(); });
     ASSERT_EQ(2, detailed_statuses.size());
-    EXPECT_EQ(_child_dir, detailed_statuses[0]->GetPath());
-    EXPECT_TRUE(detailed_statuses[0]->IsDir());
-    EXPECT_EQ(_data_path, detailed_statuses[1]->GetPath());
-    EXPECT_FALSE(detailed_statuses[1]->IsDir());
-    EXPECT_EQ(_content.size(), detailed_statuses[1]->GetLen());
+    EXPECT_EQ(_child_dir, detailed_statuses[0].GetPath());
+    EXPECT_TRUE(detailed_statuses[0].IsDir());
+    EXPECT_EQ(_data_path, detailed_statuses[1].GetPath());
+    EXPECT_FALSE(detailed_statuses[1].IsDir());
+    EXPECT_EQ(_content.size(), detailed_statuses[1].GetLen());
 
     detailed_statuses.clear();
     list_status = file_system.ListFileStatus(_data_path, &detailed_statuses);
     ASSERT_TRUE(list_status.ok()) << list_status.ToString();
     ASSERT_EQ(1, detailed_statuses.size());
-    EXPECT_EQ(_data_path, detailed_statuses[0]->GetPath());
-    EXPECT_EQ(_content.size(), detailed_statuses[0]->GetLen());
+    EXPECT_EQ(_data_path, detailed_statuses[0].GetPath());
+    EXPECT_EQ(_content.size(), detailed_statuses[0].GetLen());
+
+    // 0.4.0 contract: missing directories return OK with empty results for SchemaManager/SnapshotManager.
+    basic_statuses.clear();
+    list_status = file_system.ListDir(_root + "/missing", &basic_statuses);
+    EXPECT_TRUE(list_status.ok()) << list_status.ToString();
+    EXPECT_TRUE(basic_statuses.empty());
+
+    detailed_statuses.clear();
+    list_status = file_system.ListFileStatus(_root + "/missing", &detailed_statuses);
+    EXPECT_TRUE(list_status.ok()) << list_status.ToString();
+    EXPECT_TRUE(detailed_statuses.empty());
 
     EXPECT_TRUE(file_system.ListDir(_root, nullptr).IsInvalid());
     EXPECT_TRUE(file_system.ListFileStatus(_root, nullptr).IsInvalid());
@@ -438,6 +457,29 @@ TEST(PaimonFileSystemStatsTest, AccumulatesFinalizedStreamStats) {
     EXPECT_EQ(100, snapshot.shared_buffered.direct_io_bytes);
 }
 
+void expect_v9_split_round_trip(const std::shared_ptr<paimon::Split>& split,
+                                const std::shared_ptr<paimon::MemoryPool>& memory_pool, int32_t expected_bucket,
+                                int64_t expected_file_size) {
+    // paimon-cpp 0.4.0 decodes Java 2.0.0 v8 DataSplits and serializes them at v9.
+    // Verify canonical v9 serialization round-trips cleanly without changing any split fields.
+    auto serialize_result = paimon::Split::Serialize(split, memory_pool);
+    ASSERT_TRUE(serialize_result.ok()) << serialize_result.status().ToString();
+
+    auto round_trip_result =
+            paimon::Split::Deserialize(serialize_result.value().data(), serialize_result.value().size(), memory_pool);
+    ASSERT_TRUE(round_trip_result.ok()) << round_trip_result.status().ToString();
+    auto round_trip_data_split = std::dynamic_pointer_cast<paimon::DataSplit>(round_trip_result.value());
+    ASSERT_NE(nullptr, round_trip_data_split);
+    EXPECT_EQ(expected_bucket, round_trip_data_split->Bucket());
+    const auto round_trip_files = round_trip_data_split->GetFileList();
+    ASSERT_EQ(1, round_trip_files.size());
+    EXPECT_EQ(expected_file_size, round_trip_files[0].file_size);
+
+    auto reserialize_result = paimon::Split::Serialize(round_trip_result.value(), memory_pool);
+    ASSERT_TRUE(reserialize_result.ok()) << reserialize_result.status().ToString();
+    EXPECT_EQ(serialize_result.value(), reserialize_result.value());
+}
+
 TEST(PaimonSplitCompatibilityTest, DeserializeJavaVersion8DataSplit) {
     // Generated by paimon-java and kept in paimon-cpp's version-8 DataSplit
     // compatibility corpus. This guards the FE DataSplit.serialize() -> BE
@@ -470,9 +512,7 @@ TEST(PaimonSplitCompatibilityTest, DeserializeJavaVersion8DataSplit) {
     ASSERT_EQ(1, files.size());
     EXPECT_EQ(961, files[0].file_size);
 
-    auto serialize_result = paimon::Split::Serialize(split_result.value(), memory_pool);
-    ASSERT_TRUE(serialize_result.ok()) << serialize_result.status().ToString();
-    EXPECT_EQ(serialized_split, serialize_result.value());
+    expect_v9_split_round_trip(split_result.value(), memory_pool, 1, 961);
 }
 
 TEST(PaimonSplitCompatibilityTest, DeserializePaimonJava200DataSplit) {
@@ -502,9 +542,7 @@ TEST(PaimonSplitCompatibilityTest, DeserializePaimonJava200DataSplit) {
     ASSERT_EQ(1, files.size());
     EXPECT_EQ(1211, files[0].file_size);
 
-    auto serialize_result = paimon::Split::Serialize(split_result.value(), memory_pool);
-    ASSERT_TRUE(serialize_result.ok()) << serialize_result.status().ToString();
-    EXPECT_EQ(serialized_split, serialize_result.value());
+    expect_v9_split_round_trip(split_result.value(), memory_pool, 0, 1211);
 }
 
 TEST_F(PaimonFileSystemTest, CancellationStopsReadsAndMetadataOperations) {
@@ -543,8 +581,8 @@ TEST_F(PaimonFileSystemTest, CancellationStopsReadsAndMetadataOperations) {
         EXPECT_TRUE(file_system.Open("/cancelled.bin").status().IsCancelled());
         EXPECT_TRUE(file_system.Exists("/cancelled.bin").status().IsCancelled());
         EXPECT_TRUE(file_system.GetFileStatus("/cancelled.bin").status().IsCancelled());
-        std::vector<std::unique_ptr<paimon::BasicFileStatus>> basic;
-        std::vector<std::unique_ptr<paimon::FileStatus>> detailed;
+        std::vector<paimon::BasicFileStatus> basic;
+        std::vector<paimon::FileStatus> detailed;
         EXPECT_TRUE(file_system.ListDir("/", &basic).IsCancelled());
         EXPECT_TRUE(file_system.ListFileStatus("/", &detailed).IsCancelled());
         EXPECT_EQ(before.app_io_count(), file_system.get_stats().app_io_count());

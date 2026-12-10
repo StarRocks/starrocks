@@ -16,7 +16,6 @@ package com.starrocks.connector.delta;
 
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.DeltaLakeTable;
-import com.starrocks.connector.PredicateSearchKey;
 import com.starrocks.connector.statistics.ConnectorNdvEstimator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
@@ -27,62 +26,40 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 
+/**
+ * Builds the statistics of a Delta Lake scan from its planned add-files. It keeps nothing between calls: the caller
+ * folds the files into one {@link DeltaLakeFileStats} with {@link #accumulate} while it reads them, so neither the
+ * files nor their statistics stay in memory once the scan's statistics are built.
+ */
 public class DeltaStatisticProvider {
-    private final Map<PredicateSearchKey, DeltaLakeFileStats> deltaLakeFileStatsMap = new HashMap<>();
-
     public DeltaStatisticProvider() {}
 
-    public Statistics getCardinalityStats(StructType schema,
-                                          PredicateSearchKey key,
-                                          Map<ColumnRefOperator, Column> columnRefOperatorColumnMap) {
-        Statistics.Builder builder = Statistics.builder();
-
-        DeltaLakeFileStats deltaLakeFileStats;
-        if (deltaLakeFileStatsMap.containsKey(key)) {
-            deltaLakeFileStats = deltaLakeFileStatsMap.get(key);
-        } else {
-            deltaLakeFileStats = new DeltaLakeFileStats(0);
+    /**
+     * Adds one planned file to {@code stats}; starts the aggregate when {@code stats} is null.
+     *
+     * @return the aggregate including the file
+     */
+    public DeltaLakeFileStats accumulate(DeltaLakeFileStats stats, DeltaLakeTable table, FileScanTask file,
+                                         DeltaLakeAddFileStatsSerDe fileStatsSerDe,
+                                         Set<String> nonPartitionPrimitiveColumns,
+                                         Set<String> partitionPrimitiveColumns) {
+        if (stats == null) {
+            return new DeltaLakeFileStats(table.getDeltaMetadata().getSchema(), nonPartitionPrimitiveColumns,
+                    partitionPrimitiveColumns, fileStatsSerDe, file.getPartitionValues(), file.getRecords(),
+                    file.getFileSize());
         }
-
-        builder.setOutputRowCount(deltaLakeFileStats.getRecordCount());
-        builder.addColumnStatistics(buildColumnStatistics(schema, columnRefOperatorColumnMap, deltaLakeFileStats));
-        builder.setStatsSource(Statistics.StatsSource.TABLE_METADATA);
-
-        return builder.build();
+        stats.update(fileStatsSerDe, file.getPartitionValues(), file.getRecords(), file.getFileSize());
+        return stats;
     }
 
-    public void updateFileStats(DeltaLakeTable table, PredicateSearchKey key, FileScanTask file,
-                                DeltaLakeAddFileStatsSerDe fileStatsSerDe, Set<String> nonPartitionPrimitiveColumn,
-                                Set<String> partitionPrimitiveColumns) {
-        StructType schema = table.getDeltaMetadata().getSchema();
-
-        DeltaLakeFileStats fileStats;
-        if (deltaLakeFileStatsMap.containsKey(key)) {
-            fileStats = deltaLakeFileStatsMap.get(key);
-            fileStats.update(fileStatsSerDe, file.getPartitionValues(), file.getRecords(), file.getFileSize());
-        } else {
-            fileStats = new DeltaLakeFileStats(schema, nonPartitionPrimitiveColumn, partitionPrimitiveColumns,
-                    fileStatsSerDe, file.getPartitionValues(), file.getRecords(), file.getFileSize());
-            deltaLakeFileStatsMap.put(key, fileStats);
-        }
-    }
-
-    public Statistics getTableStatistics(StructType schema,
-                                         PredicateSearchKey key,
+    /** The statistics of the scan whose planned files were aggregated into {@code stats} (null: no file matched). */
+    public Statistics getTableStatistics(StructType schema, DeltaLakeFileStats stats,
                                          Map<ColumnRefOperator, Column> columnRefOperatorColumnMap) {
+        DeltaLakeFileStats deltaLakeFileStats = stats == null ? new DeltaLakeFileStats(0) : stats;
         Statistics.Builder builder = Statistics.builder();
-
-        DeltaLakeFileStats deltaLakeFileStats;
-        if (deltaLakeFileStatsMap.containsKey(key)) {
-            deltaLakeFileStats = deltaLakeFileStatsMap.get(key);
-        } else {
-            deltaLakeFileStats = new DeltaLakeFileStats(0);
-        }
-
         builder.setOutputRowCount(deltaLakeFileStats.getRecordCount());
         builder.addColumnStatistics(buildColumnStatistics(schema, columnRefOperatorColumnMap, deltaLakeFileStats));
         builder.setStatsSource(Statistics.StatsSource.TABLE_METADATA);
-
         return builder.build();
     }
 

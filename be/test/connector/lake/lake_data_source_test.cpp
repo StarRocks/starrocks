@@ -17,7 +17,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <map>
+#include <mutex>
 #include <sstream>
+#include <string>
 #include <vector>
 
 #include "base/testutil/assert.h"
@@ -27,6 +30,7 @@
 #include "column/chunk.h"
 #include "column/chunk_factory.h"
 #include "column/fixed_length_column.h"
+#include "column/json_column.h"
 #include "column/schema.h"
 #include "column/vectorized_fwd.h"
 #include "common/config_exec_fwd.h"
@@ -59,6 +63,7 @@
 #include "storage/lake/primary_key_manager.h"
 #include "storage/lake/rowset.h"
 #include "storage/lake/tablet_manager.h"
+#include "storage/lake/tablet_reader.h"
 #include "storage/lake/tablet_writer.h"
 #include "storage/query/split_scan_morsel.h"
 #include "storage/rowset/base_rowset.h"
@@ -68,9 +73,12 @@
 #include "storage/rowset/short_key_range_option.h"
 #include "storage/tablet_schema.h"
 #include "storage_primitive/vector_search_option.h"
+#include "types/json_value.h"
+#include "types/type_descriptor.h"
 
 // Query-local range task validation.
 #include "storage/query/range_group_task.h"
+#include "testutil/exprs_test_helper.h"
 
 namespace starrocks::lake {
 
@@ -1072,14 +1080,14 @@ TEST_F(LakeDataSourceTest, get_tablet_schema) {
 
         TColumn c0;
         c0.__set_column_name("c0");
-        c0.column_type.__set_type(TPrimitiveType::INT);
+        c0.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::INT));
         c0.__set_is_key(true);
         c0.__set_is_allow_null(false);
         t_schema.columns.push_back(c0);
 
         TColumn c1;
         c1.__set_column_name("c1");
-        c1.column_type.__set_type(TPrimitiveType::INT);
+        c1.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::INT));
         c1.__set_is_key(false);
         c1.__set_is_allow_null(false);
         t_schema.columns.push_back(c1);
@@ -1121,6 +1129,79 @@ TEST_F(LakeDataSourceTest, get_tablet_schema) {
     auto tablet_schema = ds.TEST_tablet_schema();
     ASSERT_TRUE(tablet_schema != nullptr);
     ASSERT_EQ(schema_id, tablet_schema->id());
+}
+
+TEST_F(LakeDataSourceTest, open_preserves_historical_geo_schema_without_schema_key) {
+    auto metadata = *_tablet_metadata;
+    create_rowsets_for_testing(&metadata, 2);
+    auto historical = metadata.schema();
+    historical.set_id(next_id());
+    historical.set_schema_version(1);
+    metadata.mutable_schema()->set_id(next_id());
+    metadata.mutable_schema()->set_schema_version(2);
+    const auto historical_id = historical.id();
+    auto* array = historical.add_column();
+    array->set_unique_id(next_id());
+    array->set_name("historical_shapes");
+    array->set_type("ARRAY");
+    array->set_is_nullable(true);
+    auto* leaf = array->add_children_columns();
+    leaf->set_unique_id(next_id());
+    leaf->set_name("historical_geo");
+    leaf->set_type("GEOMETRY");
+    const GeoTypeDescriptor descriptor{GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "EPSG:03857", 3857};
+    *leaf->mutable_geo() = descriptor.to_protobuf();
+    const auto rowset_id = metadata.rowsets(0).id();
+    (*metadata.mutable_rowset_to_schema())[rowset_id] = historical_id;
+    (*metadata.mutable_historical_schemas())[historical_id] = std::move(historical);
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(metadata));
+    _tablet_mgr->prune_metacache();
+
+    auto state = create_runtime_state_for_test();
+    TDescriptorTableBuilder desc_builder;
+    TTupleDescriptorBuilder tuple_builder;
+    TSlotDescriptorBuilder slot_builder;
+    tuple_builder.add_slot(slot_builder.type(TYPE_INT).column_name("c0").column_pos(0).nullable(false).build());
+    tuple_builder.build(&desc_builder);
+    DescriptorTbl* desc = nullptr;
+    ASSERT_OK(DescriptorTbl::create(state.get(), state->obj_pool(), desc_builder.desc_tbl(), &desc,
+                                    config::vector_chunk_size));
+    state->set_desc_tbl(desc);
+    TTableDescriptor table;
+    table.__set_id(0);
+    table.__set_tableType(TTableType::OLAP_TABLE);
+    table.__set_tableName("test_table");
+    table.__set_dbName("test_db");
+    desc->get_tuple_descriptor(0)->set_table_desc(state->obj_pool()->add(new OlapTableDescriptor(table)));
+
+    const auto plan = create_lake_plan_node();
+    ASSERT_FALSE(plan.lake_scan_node.__isset.schema_key);
+    connector::LakeDataSourceProvider provider(plan);
+    provider.set_lake_tablet_manager(_tablet_mgr);
+
+    const auto range = create_scan_ranges({&metadata}).front().scan_range;
+    pipeline::ScanMorsel morsel(plan.node_id, range);
+    RuntimeProfile profile("LakeDataSourceTest");
+    connector::LakeDataSource source(&provider, range);
+    source.set_runtime_profile(&profile);
+    source.set_morsel(&morsel);
+    DeferOp close([&] { source.close(state.get()); });
+
+    ASSERT_OK(source.open(state.get()));
+    EXPECT_EQ(2, source.TEST_tablet_schema()->num_columns());
+    EXPECT_EQ(2, source.TEST_tablet_schema()->schema_version());
+    ASSERT_EQ(1, source._reader->_rowsets.size());
+    const auto schema = source._reader->_rowsets.front()->tablet_schema();
+    EXPECT_EQ(historical_id, schema->id());
+    EXPECT_EQ(1, schema->schema_version());
+    const auto& geo_column = schema->column(2).subcolumn(0);
+    EXPECT_EQ(TYPE_GEOMETRY, geo_column.type());
+    ASSERT_NE(nullptr, geo_column.geo_descriptor());
+    EXPECT_EQ(descriptor, *geo_column.geo_descriptor());
+    ChunkPtr chunk;
+    ASSERT_OK(source.get_next(state.get(), &chunk));
+    ASSERT_NE(nullptr, chunk);
+    EXPECT_GT(chunk->num_rows(), 0);
 }
 
 TEST_F(LakeDataSourceTest, propagate_sample_options) {
@@ -1326,14 +1407,14 @@ TEST_F(LakeDataSourceTest, open_with_vector_search_options) {
 
         TColumn c0;
         c0.__set_column_name("c0");
-        c0.column_type.__set_type(TPrimitiveType::INT);
+        c0.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::INT));
         c0.__set_is_key(true);
         c0.__set_is_allow_null(false);
         t_schema.columns.push_back(c0);
 
         TColumn c1;
         c1.__set_column_name("c1");
-        c1.column_type.__set_type(TPrimitiveType::INT);
+        c1.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::INT));
         c1.__set_is_key(false);
         c1.__set_is_allow_null(false);
         t_schema.columns.push_back(c1);
@@ -2482,6 +2563,255 @@ TEST_F(LakeDataSourceTest, no_glm_context_when_late_materialization_disabled) {
 
     // get_ctx() DCHECKs on an unknown scan node id, so assert on the map itself.
     EXPECT_TRUE(glm_mgr._ctx_map.empty());
+}
+
+namespace {
+
+// The name of one node of a column access path, as the FE sends it: a VARCHAR string literal.
+TExpr access_path_name(const std::string& name) {
+    TExprNode node;
+    node.node_type = TExprNodeType::STRING_LITERAL;
+    node.type = TYPE_VARCHAR_DESC.to_thrift();
+    node.num_children = 0;
+    node.__set_is_nullable(false);
+    TStringLiteral literal;
+    literal.value = name;
+    node.__set_string_literal(literal);
+    TExpr expr;
+    expr.nodes.emplace_back(std::move(node));
+    return expr;
+}
+
+// The access path of the JSON subfield `column`.`field`: a ROOT node named after the column with one FIELD child.
+// With `extended` set it is the path of an extended column, the one JsonPathRewriteRule emits for
+// get_json_int(column, '$.field'); without it, an ordinary subfield path.
+TColumnAccessPath json_subfield_access_path(const std::string& column, const std::string& field,
+                                            const TypeDescriptor& value_type, bool extended) {
+    TColumnAccessPath leaf;
+    leaf.__set_type(TAccessPathType::FIELD);
+    leaf.__set_path(access_path_name(field));
+    leaf.__set_from_predicate(false);
+    leaf.__set_extended(false);
+    leaf.__set_type_desc(value_type.to_thrift());
+
+    TColumnAccessPath root;
+    root.__set_type(TAccessPathType::ROOT);
+    root.__set_path(access_path_name(column));
+    root.__set_from_predicate(false);
+    root.__set_extended(extended);
+    root.__set_type_desc(value_type.to_thrift());
+    root.__set_children({leaf});
+    return root;
+}
+
+// Keeps the text of every glog message logged while it is alive.
+class ScopedLogCapture final : public google::LogSink {
+public:
+    ScopedLogCapture() { google::AddLogSink(this); }
+    ~ScopedLogCapture() override { google::RemoveLogSink(this); }
+
+    void send(google::LogSeverity, const char*, const char*, int, const google::LogMessageTime&, const char* message,
+              size_t message_len) override {
+        std::lock_guard lock(_mutex);
+        _messages.emplace_back(message, message_len);
+    }
+
+    size_t count(const std::string& message) const {
+        std::lock_guard lock(_mutex);
+        return static_cast<size_t>(std::count(_messages.begin(), _messages.end(), message));
+    }
+
+private:
+    mutable std::mutex _mutex;
+    std::vector<std::string> _messages;
+};
+
+} // namespace
+
+// SELECT get_json_int(j, '$.a'), get_json_int(j, '$.b') FROM t reads the extended columns j.a and j.b that the FE
+// rewrote the functions into, but not the JSON column j itself, so j is not in the read schema. The extended paths
+// must still be kept for their columns, without logging "failed to find column in schema: j" for each of them on
+// every tablet: 105K lines for one query with 2,194 such columns over 24 tablets. An ordinary path of a column the
+// scan does not read is still logged.
+TEST_F(LakeDataSourceTest, extended_paths_of_unread_json_column_are_kept_without_warning) {
+    // 1) A tablet | c0 INT key | j JSON | k JSON |, one segment.
+    auto json_metadata = std::make_unique<TabletMetadata>();
+    json_metadata->set_id(next_id());
+    json_metadata->set_version(1);
+    auto* schema_pb = json_metadata->mutable_schema();
+    schema_pb->set_id(next_id());
+    schema_pb->set_num_short_key_columns(1);
+    schema_pb->set_keys_type(DUP_KEYS);
+    schema_pb->set_num_rows_per_row_block(65535);
+    const std::vector<std::pair<std::string, std::string>> columns = {{"c0", "INT"}, {"j", "JSON"}, {"k", "JSON"}};
+    for (size_t i = 0; i < columns.size(); i++) {
+        auto* column = schema_pb->add_column();
+        column->set_unique_id(next_id());
+        column->set_name(columns[i].first);
+        column->set_type(columns[i].second);
+        column->set_is_key(i == 0);
+        column->set_is_nullable(false);
+        if (i > 0) {
+            column->set_aggregation("NONE");
+        }
+    }
+    CHECK_OK(_tablet_mgr->put_tablet_metadata(*json_metadata));
+
+    constexpr int kNumRows = 16;
+    {
+        auto c0 = Int32Column::create();
+        auto j = JsonColumn::create();
+        auto k = JsonColumn::create();
+        for (int i = 0; i < kNumRows; i++) {
+            c0->append(i);
+            ASSIGN_OR_ABORT(auto j_value, JsonValue::parse("{\"a\": " + std::to_string(i) +
+                                                           ", \"b\": " + std::to_string(i * 3) + "}"));
+            j->append(&j_value);
+            ASSIGN_OR_ABORT(auto k_value, JsonValue::parse("{\"x\": " + std::to_string(i) + "}"));
+            k->append(&k_value);
+        }
+        Columns cols;
+        cols.emplace_back(std::move(c0));
+        cols.emplace_back(std::move(j));
+        cols.emplace_back(std::move(k));
+        auto chunk_schema = std::make_shared<Schema>(ChunkHelper::convert_schema(TabletSchema::create(*schema_pb)));
+        Chunk chunk(std::move(cols), chunk_schema);
+
+        ASSIGN_OR_ABORT(auto tablet, _tablet_mgr->get_tablet(json_metadata->id()));
+        ASSIGN_OR_ABORT(auto writer, tablet.new_writer(kHorizontal, next_id()));
+        ASSERT_OK(writer->open());
+        ASSERT_OK(writer->write(chunk));
+        ASSERT_OK(writer->finish());
+        auto* rowset = json_metadata->add_rowsets();
+        rowset->set_overlapped(false);
+        rowset->set_id(1);
+        rowset->set_num_rows(kNumRows);
+        for (const auto& file : writer->segments()) {
+            rowset->add_segment_metas()->set_filename(file.path);
+        }
+        writer->close();
+    }
+    json_metadata->set_version(2);
+    CHECK_OK(_tablet_mgr->put_tablet_metadata(*json_metadata));
+
+    // 2) The scan reads c0, j.a and j.b. The FE sends an extended path for each of j.a and j.b, and an ordinary path
+    //    of k, which the scan does not read either.
+    TLakeScanNode lake_scan_node;
+    lake_scan_node.__set_tuple_id(0);
+    lake_scan_node.__set_is_preaggregation(true);
+    lake_scan_node.__set_column_access_paths({
+            json_subfield_access_path("j", "a", TYPE_BIGINT_DESC, true),
+            json_subfield_access_path("j", "b", TYPE_BIGINT_DESC, true),
+            json_subfield_access_path("k", "x", TYPE_BIGINT_DESC, false),
+    });
+    TPlanNode plan_node;
+    plan_node.__set_node_id(0);
+    plan_node.__set_lake_scan_node(lake_scan_node);
+
+    auto runtime_state = create_runtime_state_for_test();
+    TDescriptorTableBuilder desc_tbl_builder;
+    TTupleDescriptorBuilder tuple_desc_builder;
+    tuple_desc_builder.add_slot(TSlotDescriptorBuilder()
+                                        .id(0)
+                                        .type(LogicalType::TYPE_INT)
+                                        .column_name("c0")
+                                        .column_pos(0)
+                                        .nullable(false)
+                                        .build());
+    // An extended column is named after its path, and the scan binds its slot by that name.
+    tuple_desc_builder.add_slot(TSlotDescriptorBuilder()
+                                        .id(1)
+                                        .type(LogicalType::TYPE_BIGINT)
+                                        .column_name("j.a")
+                                        .column_pos(1)
+                                        .nullable(true)
+                                        .build());
+    tuple_desc_builder.add_slot(TSlotDescriptorBuilder()
+                                        .id(2)
+                                        .type(LogicalType::TYPE_BIGINT)
+                                        .column_name("j.b")
+                                        .column_pos(2)
+                                        .nullable(true)
+                                        .build());
+    tuple_desc_builder.build(&desc_tbl_builder);
+    DescriptorTbl* desc_tbl = nullptr;
+    ASSERT_OK(DescriptorTbl::create(runtime_state.get(), runtime_state->obj_pool(), desc_tbl_builder.desc_tbl(),
+                                    &desc_tbl, config::vector_chunk_size));
+    runtime_state->set_desc_tbl(desc_tbl);
+
+    TTableDescriptor table_descriptor;
+    table_descriptor.__set_id(0);
+    table_descriptor.__set_tableType(TTableType::OLAP_TABLE);
+    table_descriptor.__set_tableName("json_table");
+    table_descriptor.__set_dbName("test_db");
+    auto* table_desc = runtime_state->obj_pool()->add(new OlapTableDescriptor(table_descriptor));
+    desc_tbl->get_tuple_descriptor(0)->set_table_desc(table_desc);
+
+    connector::LakeDataSourceProvider provider(plan_node);
+    provider.set_lake_tablet_manager(_tablet_mgr);
+
+    TInternalScanRange internal_scan_range;
+    internal_scan_range.__set_tablet_id(json_metadata->id());
+    internal_scan_range.__set_version(std::to_string(json_metadata->version()));
+    TScanRange scan_range;
+    scan_range.__set_internal_scan_range(internal_scan_range);
+
+    ASSIGN_OR_ABORT(auto tablet, _tablet_mgr->get_tablet(json_metadata->id(), json_metadata->version()));
+    std::vector<BaseRowsetSharedPtr> base_rowsets;
+    for (auto& rowset : tablet.get_rowsets()) {
+        base_rowsets.emplace_back(rowset);
+    }
+    pipeline::ScanMorsel morsel(plan_node.node_id, scan_range);
+    morsel.set_rowsets(base_rowsets);
+
+    connector::LakeDataSource ds(&provider, scan_range);
+    RuntimeProfile profile("LakeDataSourceTest");
+    ds.set_runtime_profile(&profile);
+    ds.set_morsel(&morsel);
+    DeferOp close_guard([&] { ds.close(runtime_state.get()); });
+
+    // 3) open() builds the reader. Each extended path used to be logged by both init_column_access_paths and
+    //    prune_schema_by_access_paths: four lines for this one tablet.
+    {
+        ScopedLogCapture logs;
+        ASSERT_OK(ds.open(runtime_state.get()));
+        EXPECT_EQ(0u, logs.count("failed to find column in schema: j"));
+        EXPECT_EQ(1u, logs.count("failed to find column in schema: k"));
+    }
+
+    // 4) Both extended paths are kept for their columns; the ordinary path of k is dropped.
+    const auto* kept_paths = ds.TEST_params().column_access_paths;
+    ASSERT_NE(nullptr, kept_paths);
+    std::vector<std::string> kept;
+    for (const auto& path : *kept_paths) {
+        kept.emplace_back(path->linear_path());
+    }
+    std::sort(kept.begin(), kept.end());
+    EXPECT_EQ((std::vector<std::string>{"j.a", "j.b"}), kept);
+
+    // 5) The extended columns are read out of j although j itself is not read.
+    std::map<int32_t, std::pair<int64_t, int64_t>> values;
+    while (true) {
+        ChunkPtr chunk;
+        auto st = ds.get_next(runtime_state.get(), &chunk);
+        if (st.is_end_of_file()) {
+            break;
+        }
+        ASSERT_OK(st);
+        const auto& c0 = chunk->get_column_by_slot_id(0);
+        const auto& a = chunk->get_column_by_slot_id(1);
+        const auto& b = chunk->get_column_by_slot_id(2);
+        for (size_t i = 0; i < chunk->num_rows(); ++i) {
+            ASSERT_FALSE(a->is_null(i));
+            ASSERT_FALSE(b->is_null(i));
+            values[c0->get(i).get_int32()] = {a->get(i).get_int64(), b->get(i).get_int64()};
+        }
+    }
+    ASSERT_EQ(static_cast<size_t>(kNumRows), values.size());
+    for (const auto& [key, value] : values) {
+        EXPECT_EQ(key, value.first);
+        EXPECT_EQ(key * 3, value.second);
+    }
 }
 
 } // namespace starrocks::lake
