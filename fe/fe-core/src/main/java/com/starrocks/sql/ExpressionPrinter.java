@@ -102,13 +102,13 @@ public class ExpressionPrinter<C> extends ScalarOperatorVisitor<String, C> {
 
         switch (fnName) {
             case FunctionSet.ADD:
-                return printArithmeticOperand(call, 0, context) + " + " + printArithmeticOperand(call, 1, context);
+                return print(call.getChild(0), context) + " + " + print(call.getChild(1), context);
             case FunctionSet.SUBTRACT:
-                return printArithmeticOperand(call, 0, context) + " - " + printArithmeticOperand(call, 1, context);
+                return print(call.getChild(0), context) + " - " + print(call.getChild(1), context);
             case FunctionSet.MULTIPLY:
-                return printArithmeticOperand(call, 0, context) + " * " + printArithmeticOperand(call, 1, context);
+                return print(call.getChild(0), context) + " * " + print(call.getChild(1), context);
             case FunctionSet.DIVIDE:
-                return printArithmeticOperand(call, 0, context) + " / " + printArithmeticOperand(call, 1, context);
+                return print(call.getChild(0), context) + " / " + print(call.getChild(1), context);
         }
 
         int argumentCount = call.getChildren().size();
@@ -117,23 +117,6 @@ public class ExpressionPrinter<C> extends ScalarOperatorVisitor<String, C> {
         }
         return fnName + "(" + call.getChildren().subList(0, argumentCount).stream()
                 .map(p -> print(p, context)).collect(Collectors.joining(", ")) + ")";
-    }
-
-    // Groups a nested + - * / operand, as MySQL does: (a + 1) * 2, (a + b) + c, a - (b - 1).
-    private String printArithmeticOperand(CallOperator call, int index, C context) {
-        ScalarOperator operand = call.getChild(index);
-        String sql = print(operand, context);
-        if (operand instanceof CallOperator child && isInfixArithmetic(child.getFnName())) {
-            return "(" + sql + ")";
-        }
-        return sql;
-    }
-
-    private static boolean isInfixArithmetic(String fnName) {
-        return switch (fnName) {
-            case FunctionSet.ADD, FunctionSet.SUBTRACT, FunctionSet.MULTIPLY, FunctionSet.DIVIDE -> true;
-            default -> false;
-        };
     }
 
     @Override
