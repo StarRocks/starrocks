@@ -23,6 +23,7 @@ using ::testing::Return;
 using ::testing::AtLeast;
 using ::testing::DoAll;
 using ::testing::SetArgPointee;
+using ::testing::Invoke;
 
 namespace starrocks {
 
@@ -36,6 +37,7 @@ public:
     MOCK_METHOD(Status, open, (RuntimeState * state), (override));
     MOCK_METHOD(Status, send_chunk_nonblocking, (RuntimeState * state, Chunk* chunk), (override));
     MOCK_METHOD(Status, close, (RuntimeState * state, const Status& close_status), (override));
+    MOCK_METHOD(Status, try_close, (RuntimeState * state), (override));
     // Add other methods as needed for your tests
 };
 
@@ -80,6 +82,21 @@ TEST_F(MultiOlapTableSinkTest, PreparationSuccess) {
     }
 
     EXPECT_TRUE(multi_sink->prepare(&state).ok());
+}
+
+// The operator sends a deferred chunk again to every sink, from the pipeline poller when it is the last chunk, so no
+// sink defers a chunk to update immutable partitions.
+TEST_F(MultiOlapTableSinkTest, EverySinkUpdatesImmutablePartitionsInline) {
+    addMockSinks(3);
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_CALL(*(static_cast<MockOlapTableSink*>(multi_sink->get_olap_table_sink(i).get())), prepare(_))
+                .WillOnce(Return(Status::OK()));
+    }
+
+    ASSERT_TRUE(multi_sink->prepare(&state).ok());
+    EXPECT_TRUE(multi_sink->get_olap_table_sink(0)->_update_immutable_partitions_inline);
+    EXPECT_TRUE(multi_sink->get_olap_table_sink(1)->_update_immutable_partitions_inline);
+    EXPECT_TRUE(multi_sink->get_olap_table_sink(2)->_update_immutable_partitions_inline);
 }
 
 TEST_F(MultiOlapTableSinkTest, OpenSuccess) {
@@ -141,6 +158,37 @@ TEST_F(MultiOlapTableSinkTest, SendChunkPartialFailure) {
             .WillOnce(Return(Status::InternalError("Send chunk failed")));
 
     EXPECT_FALSE(multi_sink->send_chunk_nonblocking(&state, &chunk).ok());
+}
+
+// A sink that fails its close, or returns a cancellation it has yet to finish, does not keep the sinks after it from
+// being closed: they get its error, and cancel their channels.
+TEST_F(MultiOlapTableSinkTest, CloseReachesEverySinkAfterAFailure) {
+    addMockSinks(2);
+    EXPECT_CALL(*(static_cast<MockOlapTableSink*>(multi_sink->get_olap_table_sink(0).get())), close(_, _))
+            .WillOnce(Return(Status::Cancelled("cancelled")));
+    EXPECT_CALL(*(static_cast<MockOlapTableSink*>(multi_sink->get_olap_table_sink(1).get())),
+                close(_, ::testing::Truly([](const Status& st) { return st.is_cancelled(); })))
+            .WillOnce(Return(Status::Cancelled("cancelled")));
+
+    EXPECT_TRUE(multi_sink->close(&state, Status::OK()).is_cancelled());
+}
+
+// A cancellation came while the second sink ran a partition request, so that sink cancels its channels only in a later
+// try_close(). The failure of the first sink must not end the close before then, nor keep the second from being called.
+TEST_F(MultiOlapTableSinkTest, TryCloseWaitsForADeferredCancellation) {
+    addMockSinks(2);
+    auto* first = static_cast<MockOlapTableSink*>(multi_sink->get_olap_table_sink(0).get());
+    auto* second = static_cast<MockOlapTableSink*>(multi_sink->get_olap_table_sink(1).get());
+    second->_close_status_after_request = Status::Cancelled("cancelled");
+    EXPECT_CALL(*first, try_close(_)).WillRepeatedly(Return(Status::Cancelled("cancelled")));
+    EXPECT_CALL(*second, try_close(_)).WillOnce(Return(Status::OK())).WillOnce(Invoke([&](RuntimeState*) {
+        // The request is done, and the second sink cancels its channels.
+        second->_close_wait_done = true;
+        return Status::Cancelled("cancelled");
+    }));
+
+    EXPECT_TRUE(multi_sink->try_close(&state).ok());
+    EXPECT_TRUE(multi_sink->try_close(&state).is_cancelled());
 }
 
 TEST_F(MultiOlapTableSinkTest, ClosePartialFailure) {
