@@ -501,6 +501,9 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
             return getDecimal().compareTo(o.getDecimal());
         } else if (t == PrimitiveType.CHAR || t == PrimitiveType.VARCHAR) {
             return getVarchar().compareTo(o.getVarchar());
+        } else if (t == PrimitiveType.BINARY || t == PrimitiveType.VARBINARY) {
+            // unsigned bytewise, a prefix first, as the BE compares the Slices
+            return Arrays.compareUnsigned(getBinary(), o.getBinary());
         }
 
         return -1;
