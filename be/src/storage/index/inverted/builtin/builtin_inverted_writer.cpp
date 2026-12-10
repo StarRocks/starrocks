@@ -92,6 +92,8 @@ void BuiltinInvertedWriterImpl<field_type>::add_values(const void* values, size_
         const char* s = val->data;
         size_t size = val->size;
         if (_parser_type == InvertedIndexParserType::PARSER_NONE) {
+            // Exactly one dictionary entry per non-NULL row (the empty string included): wildcard lookups rely on it
+            // to take the complement of the non-matching entries (BuiltinInvertedIndexIterator).
             _builtin_writer->add_value_with_current_rowid((void*)val);
         } else if (_parser_type == InvertedIndexParserType::PARSER_ENGLISH) {
             std::string mutable_text(val->data, val->size);
