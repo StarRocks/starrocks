@@ -112,7 +112,7 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
     // that path. A conjunct derived only to help pruning is never estimated, so it does not count.
     static boolean hasPartitionConjunctNotAbsorbed(ScanStatsRequest request, Statistics metadata,
                                                    boolean absorbEstimated) {
-        List<ScalarOperator> applied = metadata.getAppliedConjuncts() == null ? List.of()
+        List<ScalarOperator> applied = !metadata.hasReportedAppliedConjuncts() ? List.of()
                 : metadata.getAppliedConjuncts().stream()
                 .filter(conjunct -> absorbEstimated || !metadata.getEstimatedConjuncts().contains(conjunct)).toList();
         return hasPartitionConjunctNotAbsorbed(request, applied,
