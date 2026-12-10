@@ -14,12 +14,8 @@
 
 #pragma once
 
-<<<<<<< HEAD
-=======
 #include <fmt/format.h>
 
-#include "base/compression/block_compression.h"
->>>>>>> e6401c5 ([Refactor] Introduce custom fmt formatters as preparation for fmt version bump (#72144))
 #include "fs/fs.h"
 #include "gen_cpp/binlog.pb.h"
 #include "storage/binlog_util.h"

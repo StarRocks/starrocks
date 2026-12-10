@@ -16,14 +16,7 @@
 
 #include <cstdint>
 
-<<<<<<< HEAD
-=======
-#include "base/bit/bit_util.h"
-#include "base/format.h"
-#include "base/simd/byte_stream_split.h"
-#include "base/string/faststring.h"
-#include "base/string/slice.h"
->>>>>>> e6401c5 ([Refactor] Introduce custom fmt formatters as preparation for fmt version bump (#72144))
+#include "util/format.h"
 #include "column/column.h"
 #include "column/column_helper.h"
 #include "common/status.h"

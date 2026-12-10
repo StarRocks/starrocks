@@ -21,7 +21,7 @@
 #include <boost/tokenizer.hpp>
 #include <memory>
 
-#include "base/format.h"
+#include "util/format.h"
 #include "column/column_viewer.h"
 #include "common/compiler_util.h"
 #include "common/status.h"

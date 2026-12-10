@@ -26,12 +26,8 @@
 #include <cpuid.h>
 #endif
 
-<<<<<<< HEAD
 #include "fmt/format.h"
-=======
-#include "base/format.h"
-#include "base/utility/defer_op.h"
->>>>>>> e6401c5 ([Refactor] Introduce custom fmt formatters as preparation for fmt version bump (#72144))
+#include "util/format.h"
 #include "fs/encrypt_file.h"
 #include "gutil/endian.h"
 #include "io/input_stream.h"

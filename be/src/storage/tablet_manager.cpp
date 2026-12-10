@@ -41,15 +41,8 @@
 #include <ctime>
 #include <memory>
 
-<<<<<<< HEAD
 #include "common/config.h"
-=======
-#include "base/format.h"
-#include "base/path/path_util.h"
-#include "base/testutil/sync_point.h"
-#include "common/config_compaction_fwd.h"
-#include "common/config_storage_fwd.h"
->>>>>>> e6401c5 ([Refactor] Introduce custom fmt formatters as preparation for fmt version bump (#72144))
+#include "util/format.h"
 #include "exec/schema_scanner/schema_be_tablets_scanner.h"
 #include "fs/fs.h"
 #include "fs/fs_util.h"

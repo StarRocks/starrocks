@@ -43,15 +43,8 @@
 #include <memory>
 #include <optional>
 
-<<<<<<< HEAD:be/src/util/compression/stream_decompressor.cpp
 #include "fmt/compile.h"
-=======
-#include "base/coding.h"
-#include "base/compression/compression_context_pool_singletons.h"
-#include "base/compression/compression_headers.h"
-#include "base/compression/lzo_decompressor_registry.h"
-#include "base/format.h"
->>>>>>> e6401c5 ([Refactor] Introduce custom fmt formatters as preparation for fmt version bump (#72144)):be/src/base/compression/stream_decompressor.cpp
+#include "util/format.h"
 #include "gutil/strings/substitute.h"
 #include "util/coding.h"
 #include "util/compression/compression_context_pool_singletons.h"

@@ -16,7 +16,7 @@
 
 #include <fmt/format.h>
 
-#include "base/format.h"
+#include "util/format.h"
 
 namespace starrocks {
 

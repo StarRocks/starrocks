@@ -19,13 +19,7 @@
 #include <unordered_map>
 #include <utility>
 
-<<<<<<< HEAD
-=======
-#include "base/format.h"
-#include "base/simd/simd.h"
-#include "base/utility/defer_op.h"
-#include "column/array_column.h"
->>>>>>> e6401c5 ([Refactor] Introduce custom fmt formatters as preparation for fmt version bump (#72144))
+#include "util/format.h"
 #include "column/chunk.h"
 #include "column/column_helper.h"
 #include "column/datum_tuple.h"

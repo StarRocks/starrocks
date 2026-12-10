@@ -41,7 +41,7 @@
 #include <ios>
 #include <sstream>
 
-#include "base/format.h"
+#include "util/format.h"
 #include "common/object_pool.h"
 #include "common/status.h"
 #include "exprs/base64.h"

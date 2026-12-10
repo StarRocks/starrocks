@@ -16,14 +16,10 @@
 
 #include <fmt/format.h>
 
-<<<<<<< HEAD
 #ifndef __APPLE__
 #include "fs/azure/fs_azblob.h"
 #endif
-=======
-#include "base/format.h"
-#include "common/config_local_io_fwd.h"
->>>>>>> e6401c5 ([Refactor] Introduce custom fmt formatters as preparation for fmt version bump (#72144))
+#include "util/format.h"
 #include "fs/bundle_file.h"
 #include "fs/encrypt_file.h"
 #include "fs/fs_posix.h"

@@ -14,13 +14,7 @@
 
 #include "storage/binlog_file_writer.h"
 
-<<<<<<< HEAD
-=======
-#include "base/format.h"
-#include "base/hash/crc32c.h"
-#include "base/path/filesystem_util.h"
-#include "fs/fs_factory.h"
->>>>>>> e6401c5 ([Refactor] Introduce custom fmt formatters as preparation for fmt version bump (#72144))
+#include "util/format.h"
 #include "storage/binlog_util.h"
 #include "storage/rowset/page_io.h"
 #include "util/crc32c.h"

@@ -39,14 +39,7 @@
 #include <cstddef>
 #include <memory>
 
-<<<<<<< HEAD
-=======
-#include "base/bit/rle_encoding.h"
-#include "base/compression/block_compression.h"
-#include "base/format.h"
-#include "base/simd/simd.h"
-#include "base/string/faststring.h"
->>>>>>> e6401c5 ([Refactor] Introduce custom fmt formatters as preparation for fmt version bump (#72144))
+#include "util/format.h"
 #include "column/append_with_mask.h"
 #include "column/nullable_column.h"
 #include "common/status.h"

@@ -14,13 +14,9 @@
 
 #pragma once
 
-<<<<<<< HEAD
-#include <iostream>
-=======
 #include <fmt/format.h>
 
-#include <ostream>
->>>>>>> e6401c5 ([Refactor] Introduce custom fmt formatters as preparation for fmt version bump (#72144))
+#include <iostream>
 
 #include "common/logging.h"
 #include "gen_cpp/Opcodes_types.h"
