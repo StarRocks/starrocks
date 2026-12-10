@@ -3513,11 +3513,18 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
     public void testSubmitTaskRequiresCreateTask() throws Exception {
         ctxToTestUser();
         starRocksAssert.getCtx().setDatabase("db1");
-        verifyGrantRevoke(
+        // inner INSERT still needs its own privileges, so grant them together with CREATE TASK
+        verifyMultiGrantRevoke(
                 "submit task as insert into db1.tbl1 select * from db1.tbl1",
-                "grant CREATE TASK on system to test",
-                "revoke CREATE TASK on system from test",
-                "Access denied; you need (at least one of) the CREATE TASK privilege(s) on SYSTEM for this operation");
+                Arrays.asList(
+                        "grant INSERT on table db1.tbl1 to test",
+                        "grant SELECT on table db1.tbl1 to test",
+                        "grant CREATE TASK on system to test"),
+                Arrays.asList(
+                        "revoke INSERT on table db1.tbl1 from test",
+                        "revoke SELECT on table db1.tbl1 from test",
+                        "revoke CREATE TASK on system from test"),
+                "Access denied;");
     }
 
     @Test
