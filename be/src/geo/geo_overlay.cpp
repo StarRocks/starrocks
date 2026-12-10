@@ -42,13 +42,6 @@ using OverlayMultiPolygon = PlanarModels<long double>::MultiPolygon;
 constexpr auto kSemantics = WkbCoordinateSemantics::GEOMETRY_CARTESIAN;
 constexpr size_t kMaxInputBytes = 256 * 1024;
 
-size_t coordinate_count(const WkbGeometry& geometry) {
-    size_t count = geometry.coordinates.size();
-    for (const auto& ring : geometry.rings) count += ring.size();
-    for (const auto& child : geometry.children) count += coordinate_count(child);
-    return count;
-}
-
 OverlayMultiPolygon to_overlay_model(const WkbGeometry& geometry, WkbCoordinate origin) {
     OverlayMultiPolygon result;
     if (geometry.type == WkbGeometryType::POLYGON) {
@@ -180,7 +173,6 @@ StatusOr<WkbGeometry> intersection_contacts(WkbGeometry area, const OverlayMulti
 struct PreparedGeoPolygon::Impl {
     OverlayMultiPolygon polygons;
     WkbCoordinate origin;
-    size_t coordinates = 0;
 };
 
 PreparedGeoPolygon::PreparedGeoPolygon(std::unique_ptr<Impl> impl) : _impl(std::move(impl)) {}
@@ -195,10 +187,6 @@ StatusOr<std::unique_ptr<PreparedGeoPolygon>> PreparedGeoPolygon::prepare(Slice 
             return Status::InvalidArgument("Polygon overlay requires POLYGON or MULTIPOLYGON inputs");
         }
         auto impl = std::make_unique<Impl>();
-        impl->coordinates = coordinate_count(geometry);
-        if (impl->coordinates > kGeoOverlayMaxCoordinates) {
-            return Status::InvalidArgument("Polygon overlay input exceeds coordinate limit");
-        }
         if (!geometry.rings.empty()) impl->origin = geometry.rings.front().front();
         for (const auto& child : geometry.children) {
             if (!child.empty) {
