@@ -1500,7 +1500,7 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         }
         // Restore stats for outer joins after the residual ON predicates are evaluated
         if (joinType.isOuterJoin()) {
-            estimateStatistics = restorePreservedColumnsStats(estimateStatistics, rawCrossJoinStats,
+            estimateStatistics = restorePreservedColumnsStats(estimateStatistics, crossJoinStats,
                     preservedColumns);
         }
 
