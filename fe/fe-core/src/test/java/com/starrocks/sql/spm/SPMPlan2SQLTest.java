@@ -26,6 +26,14 @@ import java.util.List;
 
 public class SPMPlan2SQLTest extends PlanTestBase {
     @Test
+    public void testArraySubscript() throws Exception {
+        ExecPlan plan = getExecPlan("select v3[v1] from tarray order by v2");
+        String savedSql = new SPMPlan2SQLBuilder().toSQL(List.of(), plan.getPhysicalPlan(), plan.getOutputColumns());
+        assertContains(savedSql, "v3[");
+        assertContains(getFragmentPlan(savedSql), "v3[");
+    }
+
+    @Test
     public void testPrintQuantifiedSubquery() throws Exception {
         String sql = "select * from t0 " +
                 "join t1 on " +
