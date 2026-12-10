@@ -1027,9 +1027,8 @@ public class LoadTest {
                 () -> Load.checkFlexiblePartialUpdate(cnAi, null, plain));
         ExceptionChecker.expectThrowsWithMsg(DdlException.class, Load.LOAD_CSET_COLUMN,
                 () -> Load.checkFlexiblePartialUpdate(cnCset, null, plain));
-        // A row that omits a value column of the sort key would be placed by its NULL placeholder.
-        ExceptionChecker.expectThrowsWithMsg(DdlException.class, "sort key",
-                () -> Load.checkFlexiblePartialUpdate(cnSortKey, null, plain));
+        // A sort key that holds a value column is accepted: the BE checks each upsert row for the sort key columns.
+        ExceptionChecker.expectThrowsNoException(() -> Load.checkFlexiblePartialUpdate(cnSortKey, null, plain));
         ExceptionChecker.expectThrowsNoException(() -> Load.checkFlexiblePartialUpdate(cnPkSortKey, null, plain));
     }
 

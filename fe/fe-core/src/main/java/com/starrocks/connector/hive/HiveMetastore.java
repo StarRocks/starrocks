@@ -208,7 +208,8 @@ public class HiveMetastore implements IHiveMetastore {
         Map<List<String>, Partition> partitionValuesToPartition = partitions.stream()
                 .collect(Collectors.toMap(
                         org.apache.hadoop.hive.metastore.api.Partition::getValues,
-                        partition -> HiveMetastoreApiConverter.toPartition(partition.getSd(), partition.getParameters())));
+                        partition -> HiveMetastoreApiConverter.toPartition(partition.getSd(), partition.getParameters(),
+                                partition.getCreateTime())));
 
         ImmutableMap.Builder<String, Partition> resultBuilder = ImmutableMap.builder();
         for (Map.Entry<String, List<String>> entry : partitionNameToPartitionValues.entrySet()) {

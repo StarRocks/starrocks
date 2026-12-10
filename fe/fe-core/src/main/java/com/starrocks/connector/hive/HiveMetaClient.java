@@ -324,42 +324,43 @@ public class HiveMetaClient {
      * when querying too many partitions at present. Due to statistics don't affect accuracy, user could adjust
      * session variable 'hive_partition_stats_sample_size' to ensure 'getPartitionColumnStat' normal return.
      * But "getPartitionsByNames" interface must return the full contents due to the need to get partition file information.
-     * So we resend request "getPartitionsByNames" when an exception occurs.
+     * So a request that fails with a transport error is split in half and retried (see {@link #callInBatches}),
+     * down to single partitions if needed: with 'hive.metastore.try.direct.sql' false, the hive metastore can throw
+     * StackOverflow on many partitions. Partitions already fetched are not fetched again.
+     *
+     * @throws StarRocksConnectorException if a request still fails, including one for a single partition, which
+     *                                     points at a problem in the user's hive metastore.
      */
     public List<Partition> getPartitionsByNames(String dbName, String tblName, List<String> partitionNames) {
         int size = partitionNames.size();
-        List<Partition> partitions;
         Tracers.record(EXTERNAL, "HMS.PARTITIONS.getPartitionsByNames." + tblName, size + " partitions");
         try (Timer ignored = Tracers.watchScope(EXTERNAL, "HMS.getPartitionsByNames")) {
-            RecyclableClient client = null;
-            StarRocksConnectorException connectionException = null;
-            try {
-                client = getClient();
-                partitions = client.hiveClient.getPartitionsByNames(dbName, tblName, partitionNames);
-                if (partitions.size() != partitionNames.size()) {
-                    LOG.warn("Expect to fetch {} partition on [{}.{}], but actually fetched {} partition",
-                            partitionNames.size(), dbName, tblName, partitions.size());
-                }
-            } catch (TTransportException te) {
-                partitions = getPartitionsWithRetry(dbName, tblName, partitionNames, 1);
-            } catch (Exception e) {
-                LOG.error("Failed to get partitions on {}.{}", dbName, tblName, e);
-                connectionException = new StarRocksConnectorException("Failed to get partitions on [%s.%s] from meta store: %s",
-                        dbName, tblName, e.getMessage());
-                throw connectionException;
-            } finally {
-                if (client == null && connectionException != null) {
-                    LOG.error("Failed to get hive client. {}", connectionException.getMessage());
-                } else if (connectionException != null) {
-                    LOG.error("An exception occurred when using the current long link " +
-                            "to access metastore. msg: {}", connectionException.getMessage());
-                    client.close();
-                } else if (client != null) {
-                    client.finish();
-                }
+            List<Partition> partitions = Lists.newArrayList();
+            callInBatches("getPartitionsByNames", dbName, tblName, partitionNames, Math.max(1, size),
+                    partitionsMaxSplitDepth(size), true,
+                    (client, parts) -> partitions.addAll(client.hiveClient.getPartitionsByNames(dbName, tblName, parts)),
+                    (failedBatch, pending, cause) -> {
+                        LOG.error("Failed to get partitions on {}.{}", dbName, tblName, cause);
+                        return new StarRocksConnectorException("Failed to get partitions on [%s.%s] from meta store: %s",
+                                dbName, tblName, cause.getMessage());
+                    });
+            if (partitions.size() != partitionNames.size()) {
+                LOG.warn("Expect to fetch {} partition on [{}.{}], but actually fetched {} partition",
+                        partitionNames.size(), dbName, tblName, partitions.size());
             }
+            return partitions;
         }
-        return partitions;
+    }
+
+    // How many times a failing partition request may be split: deep enough to reach single partitions, as the
+    // request must return everything, unless hive_partition_stats_rpc_max_split_depth is 0 (splitting disabled).
+    private static int partitionsMaxSplitDepth(int partitionCount) {
+        int configured = Math.max(0, Config.hive_partition_stats_rpc_max_split_depth);
+        if (configured == 0) {
+            return 0;
+        }
+        int toSinglePartitions = partitionCount <= 1 ? 0 : 32 - Integer.numberOfLeadingZeros(partitionCount - 1);
+        return Math.max(configured, toSinglePartitions);
     }
 
     public List<ColumnStatisticsObj> getTableColumnStats(String dbName, String tableName, List<String> columns) {
@@ -367,55 +368,6 @@ public class HiveMetaClient {
             return callRPC("getTableColumnStatistics",
                     String.format("Failed to get table column statistics on [%s.%s]", dbName, tableName),
                     dbName, tableName, columns);
-        }
-    }
-
-    /**
-     * When the query scans many partitions in the table or the 'hive.metastore.try.direct.sql' in
-     * hive metastore is false. The hive metastore will throw StackOverFlow exception.
-     * We solve this problem by get partitions information multiple times.
-     * Each retry reduces the number of partitions fetched by half until only one partition is fetched at a time.
-     *
-     * @return Hive table partitions
-     * @throws StarRocksConnectorException If there is an exception with only one partition at a time when get partition,
-     *                                     then we determine that there is a bug with the user's hive metastore.
-     */
-    private List<Partition> getPartitionsWithRetry(String dbName, String tableName,
-                                                   List<String> partNames, int retryNum) throws StarRocksConnectorException {
-        int subListSize = (int) Math.pow(2, retryNum);
-        int subListNum = partNames.size() / subListSize;
-        if (subListNum == 0) {
-            subListNum = 1;
-        }
-        List<List<String>> partNamesList = Lists.partition(partNames, subListNum);
-        List<Partition> partitions = Lists.newArrayList();
-
-        LOG.warn("Execute getPartitionsByNames on [{}.{}] with {} times retry, slice size is {}, partName size is {}",
-                dbName, tableName, retryNum, subListSize, partNames.size());
-
-        RecyclableClient client = null;
-        try {
-            client = getClient();
-            for (List<String> parts : partNamesList) {
-                partitions.addAll(client.hiveClient.getPartitionsByNames(dbName, tableName, parts));
-            }
-            LOG.info("Succeed to getPartitionByName on [{}.{}] with {} times retry, slice size is {}, partName size is {}",
-                    dbName, tableName, retryNum, subListSize, partNames.size());
-            return partitions;
-        } catch (TTransportException te) {
-            if (subListNum > 1) {
-                return getPartitionsWithRetry(dbName, tableName, partNames, retryNum + 1);
-            } else {
-                throw new StarRocksConnectorException("Failed to getPartitionsByNames on [%s.%s] with slice size is %d",
-                        dbName, tableName, subListNum);
-            }
-        } catch (Exception e) {
-            throw new StarRocksConnectorException("Failed to getPartitionsNames on [%s.%s], msg: %s",
-                    dbName, tableName, e.getMessage());
-        } finally {
-            if (client != null) {
-                client.close();
-            }
         }
     }
 
@@ -448,15 +400,49 @@ public class HiveMetaClient {
                                                                                    String tableName,
                                                                                    List<String> partNames,
                                                                                    List<String> columnNames) {
-        int batchSize = Math.max(1, Config.hive_partition_stats_rpc_batch_size);
-        int maxSplitDepth = Math.max(0, Config.hive_partition_stats_rpc_max_split_depth);
+        Map<String, List<ColumnStatisticsObj>> partitionStats = new HashMap<>();
+        callInBatches("getPartitionColumnStatistics", dbName, tableName, partNames,
+                Math.max(1, Config.hive_partition_stats_rpc_batch_size),
+                Math.max(0, Config.hive_partition_stats_rpc_max_split_depth), false,
+                (client, parts) -> partitionStats.putAll(
+                        client.hiveClient.getPartitionColumnStatistics(dbName, tableName, parts, columnNames)),
+                (failedBatch, pending, cause) -> partitionColumnStatsFailure(dbName, tableName, partNames, failedBatch,
+                        pending, partitionStats, cause));
+        return partitionStats;
+    }
+
+    /** One metastore call for a batch of partition names; adds its result to the caller's accumulator. */
+    @FunctionalInterface
+    private interface BatchCall {
+        void call(RecyclableClient client, List<String> partNames) throws Exception;
+    }
+
+    /** Builds the exception thrown when a batch still fails; the batches not yet fetched are in {@code pending}. */
+    @FunctionalInterface
+    private interface BatchFailure {
+        RuntimeException fail(List<String> failedBatch, Deque<Pair<List<String>, Integer>> pending, Exception cause);
+    }
+
+    /**
+     * Calls the metastore for {@code partNames} in batches of {@code batchSize}. A batch that fails with a
+     * transport error (e.g. a read timeout) is split in half and retried, at most {@code maxSplitDepth} times;
+     * batches already fetched are not fetched again. Any other error, or a batch that still fails, stops the
+     * calls with the exception from {@code onFailure}. A client that failed is closed, not returned to the pool,
+     * and at most one client is in use at a time.
+     *
+     * <p>{@code retrySinglePartitionOnce}: a request for a single partition cannot be split, so when the whole
+     * request is one partition it is retried once on a new client instead (retry enabled, i.e. maxSplitDepth > 0).
+     */
+    private void callInBatches(String rpcName, String dbName, String tableName, List<String> partNames,
+                               int batchSize, int maxSplitDepth, boolean retrySinglePartitionOnce,
+                               BatchCall call, BatchFailure onFailure) {
+        boolean singlePartitionRetry = retrySinglePartitionOnce && maxSplitDepth > 0 && partNames.size() == 1;
         // Each element is a batch of partition names and the number of times it has been split.
         Deque<Pair<List<String>, Integer>> pending = new ArrayDeque<>();
         for (List<String> batch : Lists.partition(partNames, batchSize)) {
             pending.addLast(Pair.create(batch, 0));
         }
 
-        Map<String, List<ColumnStatisticsObj>> partitionStats = new HashMap<>();
         int splitCount = 0;
         while (!pending.isEmpty()) {
             Pair<List<String>, Integer> batch = pending.pollFirst();
@@ -466,22 +452,29 @@ public class HiveMetaClient {
             boolean succeeded = false;
             try {
                 client = getClient();
-                partitionStats.putAll(client.hiveClient.getPartitionColumnStatistics(dbName, tableName, parts, columnNames));
+                call.call(client, parts);
                 succeeded = true;
             } catch (TTransportException te) {
                 if (parts.size() > 1 && depth < maxSplitDepth) {
                     splitCount++;
-                    LOG.warn("Failed to getPartitionColumnStatistics on [{}.{}] for {} partitions, split it in half " +
-                                    "and retry ({} of {} splits), msg: {}", dbName, tableName, parts.size(),
+                    LOG.warn("Failed to {} on [{}.{}] for {} partitions, split it in half and retry " +
+                                    "({} of {} splits), msg: {}", rpcName, dbName, tableName, parts.size(),
                             depth + 1, maxSplitDepth, te.getMessage());
                     int mid = parts.size() / 2;
                     pending.addFirst(Pair.create(parts.subList(mid, parts.size()), depth + 1));
                     pending.addFirst(Pair.create(parts.subList(0, mid), depth + 1));
                     continue;
                 }
-                throw partitionColumnStatsFailure(dbName, tableName, partNames, parts, pending, partitionStats, te);
+                if (singlePartitionRetry) {
+                    singlePartitionRetry = false;
+                    LOG.warn("Failed to {} on [{}.{}] for 1 partition, retry once on a new client, msg: {}",
+                            rpcName, dbName, tableName, te.getMessage());
+                    pending.addFirst(batch);
+                    continue;
+                }
+                throw onFailure.fail(parts, pending, te);
             } catch (Exception e) {
-                throw partitionColumnStatsFailure(dbName, tableName, partNames, parts, pending, partitionStats, e);
+                throw onFailure.fail(parts, pending, e);
             } finally {
                 if (client != null) {
                     if (succeeded) {
@@ -494,10 +487,9 @@ public class HiveMetaClient {
             }
         }
         if (splitCount > 0) {
-            LOG.info("Succeed to getPartitionColumnStatistics on [{}.{}] for {} partitions after {} splits",
-                    dbName, tableName, partNames.size(), splitCount);
+            LOG.info("Succeed to {} on [{}.{}] for {} partitions after {} splits",
+                    rpcName, dbName, tableName, partNames.size(), splitCount);
         }
-        return partitionStats;
     }
 
     private PartitionColumnStatsException partitionColumnStatsFailure(String dbName, String tableName,

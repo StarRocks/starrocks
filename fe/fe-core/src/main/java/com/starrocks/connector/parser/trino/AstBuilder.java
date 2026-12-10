@@ -1277,7 +1277,7 @@ public class AstBuilder extends AstVisitor<ParseNode, ParseTreeContext> {
         return new com.starrocks.sql.ast.expression.LikePredicate(
                 com.starrocks.sql.ast.expression.LikePredicate.Operator.LIKE,
                 (Expr) visit(node.getValue(), context),
-                (Expr) visit(node.getPattern(), context));
+                (Expr) visit(node.getPattern(), context), NodePosition.ZERO, node.getEscape().isPresent());
     }
 
     @Override

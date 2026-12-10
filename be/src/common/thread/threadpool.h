@@ -482,14 +482,26 @@ public:
     // on their completion before returning.
     void shutdown();
 
-    // Waits until all the tasks submitted via this token are completed.
-    void wait();
-
-    // Waits for all submissions using this token are complete, or until 'delta'
-    // time elapses.
+    // Blocks until the token is idle: no task submitted through it is queued or running. That always happens, so
+    // the wait itself cannot fail.
     //
-    // Returns true if all submissions are complete, false otherwise.
-    [[nodiscard]] bool wait_for(const MonoDelta& delta);
+    // The status says whether every task submitted through the token ran: Aborted if a shutdown of the pool or of
+    // this token discarded queued tasks without running them, OK otherwise. That is a fact about the token's past,
+    // so every later call returns it too. A caller that only needs the tasks to be gone, such as a destructor, may
+    // ignore it. A non-OK status allocates, which only happens after such a shutdown.
+    Status wait();
+
+    // What wait_for() found.
+    struct [[nodiscard]] WaitResult {
+        // Whether the token became idle before the time ran out.
+        bool idle = false;
+        // What wait() would return. Always OK while the token is not idle: until then a task may still be running,
+        // and it may use what a caller would release on an error.
+        Status status;
+    };
+
+    // Like wait(), but gives up once 'delta' time elapses.
+    WaitResult wait_for(const MonoDelta& delta);
 
 private:
     // All possible token states. Legal state transitions:
@@ -563,6 +575,10 @@ private:
     // Number of worker threads currently executing tasks belonging to this
     // token.
     int _active_threads{0};
+
+    // Number of queued tasks that a shutdown of the pool or of this token discarded without running them.
+    // Updated in the same critical section that quiesces the token, so it is final when a wait ends.
+    int64_t _num_dropped_tasks{0};
 
     // Whether ThreadPool::new_token() added this token to its pool's set. Set under the pool lock before the token is
     // handed out; a token that failed to register is destroyed without being removed from the set.

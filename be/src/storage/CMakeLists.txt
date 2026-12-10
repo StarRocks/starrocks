@@ -94,6 +94,7 @@ set(STORAGE_FILES
     rowset/binary_plain_page.cpp
     rowset/bitmap_index_reader.cpp
     rowset/bitmap_index_writer.cpp
+    rowset/bitshuffle_block_decoder.cpp
     rowset/bitshuffle_page.cpp
     rowset/bitshuffle_wrapper.cpp
     rowset/column_iterator.cpp

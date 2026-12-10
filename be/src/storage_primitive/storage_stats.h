@@ -295,8 +295,8 @@ struct OlapReaderStatistics {
     int64_t lake_prepared_tablet_warm_index_ranges = 0;
     int64_t lake_prepared_tablet_warm_index_blocks = 0;
     int64_t lake_prepared_tablet_warm_index_skipped = 0;
-    // Segments the segment metadata filter excludes from the scan, so they were not warmed, nor, when the non-split
-    // path opened the segments in parallel, opened.
+    // Segments the segment metadata filter excludes from the scan, so they were not warmed, nor, when the scan opened
+    // the segments up front, opened.
     int64_t lake_prepared_tablet_warm_index_pruned_segments = 0;
     // Rowsets of a non-split query scan whose iterators were built inline instead of on the rowset thread pool,
     // because every segment of the tablet was already open in the metadata cache.

@@ -43,6 +43,13 @@ public final class PaimonCommitCodec {
     private static final int MAX_MESSAGES = 100_000;
     private static final int MAX_PRODUCERS = 100_000;
 
+    // Compatibility bridge while Java Paimon stays on 2.0.0 (v12) and paimon-cpp is 0.4.0 (v13):
+    // v13 only appends nullable field #20 (`column_max_sequence_numbers`) to DataFileMeta's
+    // BinaryRow, which paimon-cpp 0.4.0 writes as null and Java 2.0.0's v12 reader safely skips.
+    private static final int JAVA_20_COMMIT_VERSION = 12;
+    private static final int NATIVE_04_COMMIT_VERSION = 13;
+    private static final Set<Integer> JAVA_20_COMPAT_NATIVE_VERSIONS = Set.of(NATIVE_04_COMMIT_VERSION);
+
     private PaimonCommitCodec() {
     }
 
@@ -87,11 +94,19 @@ public final class PaimonCommitCodec {
         }
     }
 
+    private static int resolveDecodeVersion(int wireVersion, int javaVersion) {
+        if (wireVersion == javaVersion) {
+            return wireVersion;
+        }
+        if (javaVersion == JAVA_20_COMMIT_VERSION && JAVA_20_COMPAT_NATIVE_VERSIONS.contains(wireVersion)) {
+            return javaVersion;
+        }
+        throw new StarRocksConnectorException("Unsupported Paimon native commit serializer version: %s", wireVersion);
+    }
+
     public static List<CommitMessage> decode(int version, byte[] payload) {
         CommitMessageSerializer serializer = new CommitMessageSerializer();
-        if (version != serializer.getVersion()) {
-            throw new StarRocksConnectorException("Unsupported Paimon native commit serializer version: %s", version);
-        }
+        int decodeVersion = resolveDecodeVersion(version, serializer.getVersion());
         if (payload == null || payload.length < Integer.BYTES || payload.length > MAX_PAYLOAD_BYTES) {
             throw new StarRocksConnectorException("Invalid Paimon native commit payload size");
         }
@@ -101,7 +116,7 @@ public final class PaimonCommitCodec {
         }
         try {
             DataInputDeserializer input = new DataInputDeserializer(payload);
-            List<CommitMessage> messages = serializer.deserializeList(version, input);
+            List<CommitMessage> messages = serializer.deserializeList(decodeVersion, input);
             if (messages.size() != count || input.available() != 0) {
                 throw new StarRocksConnectorException("Paimon native commit payload has trailing or missing data");
             }

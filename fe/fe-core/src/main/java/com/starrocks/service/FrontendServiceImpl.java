@@ -693,7 +693,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             row.setDatabase_name(databaseName);
             row.setState(pipe.getState().toString());
             row.setTable_name(Optional.ofNullable(pipe.getTargetTable()).map(TableName::toString).orElse(""));
-            row.setLast_error(pipe.getLastErrorInfo().toJson());
+            row.setLast_error(pipe.getLastErrorJson());
             row.setCreated_time(pipe.getCreatedTime());
 
             row.setLoad_status(pipe.getLoadStatus().toJson());
@@ -1524,7 +1524,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         TransactionResult resp = new TransactionResult();
         StreamLoadMgr streamLoadManager = GlobalStateMgr.getCurrentState().getStreamLoadMgr();
         streamLoadManager.beginLoadTaskFromBackend(dbName, table.getName(), request.getLabel(), request.getRequest_id(),
-                loadUser, clientIp, timeoutSecond * 1000, resp, false, computeResource, backendId);
+                loadUser, clientIp, timeoutSecond * 1000, resp, false, computeResource, backendId,
+                request.isSetProcess_uid() ? request.getProcess_uid() : null);
         if (!resp.stateOK()) {
             LOG.warn(resp.msg);
             throw resp.getException();

@@ -19,6 +19,7 @@ import com.starrocks.catalog.Table;
 import com.starrocks.common.FeConstants;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.StatisticStorage;
+import com.starrocks.type.TypeFactory;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -36,6 +37,7 @@ import java.util.stream.Stream;
 import static java.util.stream.Stream.of;
 
 public class JsonPathRewriteTest extends PlanTestBase {
+    private static final int MAX_LEN = TypeFactory.getOlapMaxVarcharLength();
 
     @BeforeAll
     public static void beforeAll() throws Exception {
@@ -71,19 +73,21 @@ public class JsonPathRewriteTest extends PlanTestBase {
                 Arguments.of(
                         "select get_json_string(c2, 'f2') as f2_str from extend_predicate",
                         "  1:Project\n  |  <slot 3> : 4: c2.f2\n",
-                        "ExtendedColumnAccessPath: [/c2(varchar)/f2(varchar)]"
+                        "ExtendedColumnAccessPath: [/c2(varchar(" + MAX_LEN + "))/f2(varchar(" + MAX_LEN + "))]"
                 ),
                 // [2]
                 Arguments.of(
                         "select get_json_string(c2, '$.f2.f3') as f2_str from extend_predicate",
                         "  1:Project\n  |  <slot 3> : 4: c2.f2.f3\n",
-                        "ExtendedColumnAccessPath: [/c2(varchar)/f2(varchar)/f3(varchar)]"
+                        "ExtendedColumnAccessPath: [/c2(varchar(" + MAX_LEN
+                                + "))/f2(varchar(" + MAX_LEN + "))/f3(varchar(" + MAX_LEN + "))]"
                 ),
                 // [3]
                 Arguments.of(
                         "select get_json_string(c2, 'f1.f2.f3') as f2_str from extend_predicate",
                         "  1:Project\n  |  <slot 3> : 4: c2.f1.f2.f3\n",
-                        "ExtendedColumnAccessPath: [/c2(varchar)/f1(varchar)/f2(varchar)/f3(varchar)]"
+                        "ExtendedColumnAccessPath: [/c2(varchar(" + MAX_LEN + "))/f1(varchar(" + MAX_LEN + "))"
+                                + "/f2(varchar(" + MAX_LEN + "))/f3(varchar(" + MAX_LEN + "))]"
                 ),
                 // [4]
                 Arguments.of(
@@ -146,7 +150,7 @@ public class JsonPathRewriteTest extends PlanTestBase {
                         "  3:Project\n" +
                                 "  |  <slot 3> : 3: c1\n" +
                                 "  |  <slot 8> : 9: c2.f8\n",
-                        "ExtendedColumnAccessPath: [/c2(varchar)/f8(varchar)]"
+                        "ExtendedColumnAccessPath: [/c2(varchar(" + MAX_LEN + "))/f8(varchar(" + MAX_LEN + "))]"
                 ),
                 // [12] Join: self-join with JSON predicate pushdown
                 Arguments.of(
@@ -197,7 +201,8 @@ public class JsonPathRewriteTest extends PlanTestBase {
                         "select * from extend_predicate where get_json_int(c2, 'f10') = 1 or get_json_string(c2, " +
                                 "'f11') = 'abc'",
                         "PREDICATES: (3: c2.f10 = 1) OR (4: c2.f11 = 'abc')",
-                        " ExtendedColumnAccessPath: [/c2(bigint(20))/f10(bigint(20)), /c2(varchar)/f11(varchar)]"
+                        " ExtendedColumnAccessPath: [/c2(bigint(20))/f10(bigint(20)), "
+                                + "/c2(varchar(" + MAX_LEN + "))/f11(varchar(" + MAX_LEN + "))]"
                 ),
                 // [17] JSON expression in nested function
                 Arguments.of(
@@ -224,7 +229,7 @@ public class JsonPathRewriteTest extends PlanTestBase {
                         "0:MetaScan\n" +
                                 "     Table: extend_predicate\n" +
                                 "     <id 6> : dict_merge_c2.f1\n",
-                        "     ExtendedColumnAccessPath: [/c2(varchar)/f1(varchar)]\n"
+                        "     ExtendedColumnAccessPath: [/c2(varchar(" + MAX_LEN + "))/f1(varchar(" + MAX_LEN + "))]\n"
                 ),
                 // [21] Test parameter type validation - get_json_string(string, string) should not be rewritten
                 Arguments.of(
@@ -344,6 +349,73 @@ public class JsonPathRewriteTest extends PlanTestBase {
     }
 
     /*
+     * CAST(c2->'$.k' AS CHAR) is normalized to a CHAR get_json_string, and the v2 rewrite replaces that by the
+     * VARCHAR extended column, so a CHAR output column is assigned a VARCHAR column that has a global dict. The CHAR
+     * output became a dict column, which DecodeContext does not handle: one that decodes VARCHAR dict columns only
+     * failed the plan, and one that decodes any column ref rewrote an expression over the column onto its codes,
+     * so upper() and concat() crashed the CN, a LIKE above a TopN dropped rows and max(upper()) failed the plan.
+     * The CHAR output is decoded in the projection now, and the sub-column still reads through its dict.
+     */
+    @ParameterizedTest
+    @MethodSource("charCastOfJsonPathCases")
+    public void testCharCastOfJsonPathWithGlobalDict(String sql) throws Exception {
+        connectContext.getSessionVariable().setEnableJSONV2Rewrite(true);
+        connectContext.getSessionVariable().setEnableJSONV2DictOpt(true);
+        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
+        connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
+        String plan = getFragmentPlan(sql);
+        assertContains(plan, "c2.f30", "DictDecode(");
+        assertNotContains(plan, "DictDefine(");
+    }
+
+    private static Stream<Arguments> charCastOfJsonPathCases() {
+        return of(
+                Arguments.of("select cast(c2->'$.f30' as char) s from extend_predicate2 order by s"),
+                Arguments.of("select cast(c2->'$.f30' as char) s, count(*) from extend_predicate2 group by s"),
+                Arguments.of("select min(cast(c2->'$.f30' as char)), max(cast(c2->'$.f30' as char)) " +
+                        "from extend_predicate2"),
+                Arguments.of("select c1, cast(c2->'$.f30' as char) s from extend_predicate2 order by c1"),
+                Arguments.of("select upper(s) from (select cast(c2->'$.f30' as char) s from extend_predicate2 " +
+                        "group by s) x"),
+                Arguments.of("select concat(s, '_x'), length(s) from (select cast(c2->'$.f30' as char) s " +
+                        "from extend_predicate2 group by s) x"),
+                Arguments.of("select s from (select cast(c2->'$.f30' as char) s from extend_predicate2 order by s " +
+                        "limit 5) x where s like 'a%'"),
+                Arguments.of("select s, case when s = 'x' then 1 else 0 end from (select cast(c2->'$.f30' as char) s " +
+                        "from extend_predicate2 group by s) x"),
+                Arguments.of("select max(upper(s)) from (select cast(c2->'$.f30' as char) s from extend_predicate2 " +
+                        "group by s) x")
+        );
+    }
+
+    /*
+     * The same cast as a struct field: named_struct('k', CAST(c2->'$.k' AS CHAR)) gets the VARCHAR sub-column as the
+     * argument of a CHAR field. The struct used to be encoded with that field as an INT code, and BE then wrote the
+     * codes into the CHAR field when it rebuilt the struct. The argument is decoded before the struct is built now.
+     */
+    @ParameterizedTest
+    @MethodSource("charCastOfJsonPathInStructCases")
+    public void testCharCastOfJsonPathInStructWithGlobalDict(String sql, String encodedStructType) throws Exception {
+        connectContext.getSessionVariable().setEnableJSONV2Rewrite(true);
+        connectContext.getSessionVariable().setEnableJSONV2DictOpt(true);
+        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
+        connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
+        connectContext.getSessionVariable().setEnableStructLowCardinalityOptimize(true);
+        String plan = getVerboseExplain(sql);
+        assertContains(plan, "c2.f30", "DictDecode(");
+        assertNotContains(plan, encodedStructType);
+    }
+
+    private static Stream<Arguments> charCastOfJsonPathInStructCases() {
+        return of(
+                Arguments.of("select named_struct('k', cast(c2->'$.f30' as char)) from extend_predicate2",
+                        "struct<`k` int(11)>"),
+                Arguments.of("select row(cast(c2->'$.f30' as char), c1) from extend_predicate2",
+                        "struct<`col1` int(11)")
+        );
+    }
+
+    /*
      * @see https://github.com/StarRocks/starrocks/issues/64124
      * Test case for issue: transparent_mv_rewrite_mode conflicts with cbo_json_v2_rewrite
      * This reproduces the bug where JsonPathRewriteRule creates extended columns based on
@@ -414,7 +486,7 @@ public class JsonPathRewriteTest extends PlanTestBase {
             String sql = "select get_json_string(j_new, 'f1') from json_rename";
             String verbosePlan = getVerboseExplain(sql);
             // The ExtendedColumnAccessPath should still be rooted at the original ColumnId "j"
-            assertContains(verbosePlan, "ExtendedColumnAccessPath: [/j(varchar)/f1(varchar)]");
+            assertContains(verbosePlan, "ExtendedColumnAccessPath: [/j(varchar(" + MAX_LEN + "))/f1(varchar(" + MAX_LEN + "))]");
         } finally {
             starRocksAssert.dropTable("json_rename");
         }
@@ -459,7 +531,8 @@ public class JsonPathRewriteTest extends PlanTestBase {
             String okSql =
                     "select get_json_string(j, 'Campaign') a, get_json_string(j, 'title') b from json_case_collision";
             String okPlan = getVerboseExplain(okSql);
-            assertContains(okPlan, "ExtendedColumnAccessPath: [/j(varchar)/Campaign(varchar), /j(varchar)/title(varchar)]");
+            assertContains(okPlan, "ExtendedColumnAccessPath: [/j(varchar(" + MAX_LEN + "))/Campaign(varchar(" + MAX_LEN + ")), "
+                    + "/j(varchar(" + MAX_LEN + "))/title(varchar(" + MAX_LEN + "))]");
         } finally {
             starRocksAssert.dropTable("json_case_collision");
         }
@@ -558,7 +631,7 @@ public class JsonPathRewriteTest extends PlanTestBase {
                             + "where get_json_int(a.j, '$.x') = 1 and get_json_string(b.j, '$.x') = '2'");
             // Each side keeps the type its own expression asked for.
             assertContains(plan, "ExtendedColumnAccessPath: [/j(bigint(20))/x(bigint(20))]");
-            assertContains(plan, "ExtendedColumnAccessPath: [/j(varchar)/x(varchar)]");
+            assertContains(plan, "ExtendedColumnAccessPath: [/j(varchar(" + MAX_LEN + "))/x(varchar(" + MAX_LEN + "))]");
         } finally {
             starRocksAssert.dropTable("json_cross_scan");
             connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
@@ -585,7 +658,7 @@ public class JsonPathRewriteTest extends PlanTestBase {
                             + "select count(*) from c c1 join c c2 on c1.k = c2.k "
                             + "where get_json_int(c1.j, '$.x') = 1 and get_json_string(c2.j, '$.x') = '2'");
             assertContains(plan, "ExtendedColumnAccessPath: [/j(bigint(20))/x(bigint(20))]");
-            assertContains(plan, "ExtendedColumnAccessPath: [/j(varchar)/x(varchar)]");
+            assertContains(plan, "ExtendedColumnAccessPath: [/j(varchar(" + MAX_LEN + "))/x(varchar(" + MAX_LEN + "))]");
         } finally {
             starRocksAssert.dropTable("json_cte_scan");
             connectContext.getSessionVariable().setCboCteReuse(cteReuse);

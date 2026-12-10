@@ -116,10 +116,6 @@ public class ThreadPoolManager {
             ThreadPoolManager.newCollectThreadPool(Config.dict_collect_thread_pool_size, "cache-stats"
             );
 
-    private static final ThreadPoolExecutor STATS_CACHE_THREAD_POOL_FOR_LAKE =
-            ThreadPoolManager.newCollectThreadPool(Config.dict_collect_thread_pool_for_lake_size,
-                    "cache-stats-lake");
-
     private static ThreadPoolExecutor newCollectThreadPool(int maxNumThread, String poolName) {
         if (Config.dict_collect_reject_policy.equals("ignore")) {
             return newDaemonCacheThreadPool(maxNumThread, poolName, false);
@@ -132,10 +128,6 @@ public class ThreadPoolManager {
 
     public static ThreadPoolExecutor getStatsCacheThread() {
         return STATS_CACHE_THREAD_POOL;
-    }
-
-    public static ThreadPoolExecutor getStatsCacheThreadPoolForLake() {
-        return STATS_CACHE_THREAD_POOL_FOR_LAKE;
     }
 
     public static void registerAllThreadPoolMetric() {

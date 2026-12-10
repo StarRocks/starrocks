@@ -921,7 +921,7 @@ This topic introduces the following types of FE configurations:
 - Type: Int
 - Unit: Seconds
 - Is mutable: No
-- Description: DNS cache TTL (Time-To-Live) in seconds for successful DNS lookups. This sets the Java security property `networkaddress.cache.ttl` which controls how long the JVM caches successful DNS lookups. Set this item to `-1` to allow the system to always cache the infomration, or `0` to disable caching. This is particularly useful in environments where IP addresses change frequently, such as Kubernetes deployments or when dynamic DNS is used.
+- Description: DNS cache TTL (Time-To-Live) in seconds for successful DNS lookups. This sets the Java security property `networkaddress.cache.ttl` which controls how long the JVM caches successful DNS lookups. Set this item to `-1` to allow the system to always cache the infomration, or `0` to disable caching. This is particularly useful in environments where IP addresses change frequently, such as Kubernetes deployments or when dynamic DNS is used. The FE also keeps the last resolved IP address of the hostname of each BE and CN node, so that requests use it without waiting on DNS. Once that address is older than this TTL, the FE re-resolves the hostname in the background, and keeps the last resolved address if the lookup fails. With `-1`, each hostname is resolved only once, so the FE keeps using the old address of a node whose IP address changes until the FE restarts. With `0`, the hostname is resolved every time it is used and each use waits for DNS: a slow or unreachable DNS server then delays loads and queries, and a load that waits while holding a table lock also blocks other operations on that table, such as DDL and compaction. How long a single DNS lookup can wait is set by the resolver of the operating system, not by this item. On Linux, it is the `timeout` resolver option (5 seconds by default) multiplied by the `attempts` option (2 by default), and longer when `/etc/resolv.conf` lists several name servers or the hostname is tried with several `search` domains. To shorten it, lower these options in `/etc/resolv.conf` on the FE host. To lower them for the FE process only, add a line such as `RES_OPTIONS="timeout:1 attempts:2"` to **fe.conf**; the FE startup script passes it to the FE process as an environment variable. With a shorter timeout, lookups that a slow DNS server would have answered fail instead.
 - Introduced in: v3.5.11, v4.0.4
 
 ### `enable_http_async_handler`
@@ -1460,7 +1460,7 @@ This topic introduces the following types of FE configurations:
 - Type: Int
 - Unit: Milliseconds
 - Is mutable: Yes
-- Description: The interval between two consecutive Hive metadata cache refreshes.
+- Description: The interval between two consecutive background refreshes of cached external catalog metadata. A background task on each FE uses this interval to refresh cached metadata for Hive, Iceberg, Delta Lake, Paimon, and MaxCompute catalogs, so that StarRocks can perceive data changes in the external data source. This is an FE-level setting that applies to all such catalogs. The interval cannot be set per catalog. The refresh is enabled by `enable_background_refresh_connector_metadata`. For Hive, Iceberg, Delta Lake, and Paimon, a table that has not been accessed for longer than `background_refresh_metadata_time_secs_since_last_access_secs` is no longer refreshed.
 - Introduced in: v2.5.5
 
 ### `background_refresh_metadata_time_secs_since_last_access_secs`
@@ -1469,7 +1469,7 @@ This topic introduces the following types of FE configurations:
 - Type: Long
 - Unit: Seconds
 - Is mutable: Yes
-- Description: The expiration time of a Hive metadata cache refresh task. For the Hive catalog that has been accessed, if it has not been accessed for more than the specified time, StarRocks stops refreshing its cached metadata. For the Hive catalog that has not been accessed, StarRocks will not refresh its cached metadata.
+- Description: How long StarRocks keeps refreshing a table after that table was last accessed. This cutoff is applied per table, but only when its last access time is recorded. For Hive, Iceberg, Delta Lake, and Paimon tables with a recorded last access time, StarRocks stops refreshing cached metadata when the time since the last access exceeds this value. A table that has not been accessed is not refreshed. MaxCompute catalogs that use the same background refresh do not apply this cutoff.
 - Introduced in: v2.5.5
 
 ### `bdbje_cleaner_threads`
@@ -1667,7 +1667,7 @@ This topic introduces the following types of FE configurations:
 - Type: Boolean
 - Unit: -
 - Is mutable: Yes
-- Description: Whether to enable the periodic Hive metadata cache refresh. After it is enabled, StarRocks polls the metastore (Hive Metastore or AWS Glue) of your Hive cluster, and refreshes the cached metadata of the frequently accessed Hive catalogs to perceive data changes. `true` indicates to enable the Hive metadata cache refresh, and `false` indicates to disable it.
+- Description: Whether to enable the periodic background refresh of cached external catalog metadata. When enabled, a background task on each FE periodically refreshes cached metadata for Hive, Iceberg, Delta Lake, Paimon, and MaxCompute catalogs so that StarRocks can perceive data changes. The actual refresh behavior depends on each catalog's caching configuration. Hive metadata is read from Hive Metastore or AWS Glue. Iceberg catalogs, including Iceberg REST catalogs, are read from the configured catalog service (Hive Metastore, AWS Glue, REST, Hadoop, or JDBC). The refresh reloads table metadata and, when that metadata changes, the cached manifests and data files. `true` enables the refresh, and `false` disables it.
 - Introduced in: v2.5.5
 
 ### `refresh_other_fe_dispatch_executor_thread_num`

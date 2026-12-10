@@ -1005,15 +1005,24 @@ StatusOr<std::vector<ChunkIteratorPtr>> Rowset::get_each_segment_iterator_with_s
 
 StatusOr<std::vector<int16_t>> Rowset::read_column_set_ids(int index) {
     // The delta writer stores the per-row set-id as a SMALLINT column under a reserved unique id that the
-    // tablet schema does not have, so read it through a one-column schema that has it. TabletSchema::copy
-    // keeps the tablet schema's short key count, which a schema without key columns must not carry.
+    // tablet schema does not have, so read it through a one-column schema that has it. The schema keeps the
+    // tablet schema's properties but none of what names its columns: no other column, no sort key, no short
+    // key and no index. TabletSchema::copy(schema, columns) is not usable here: it keeps the sort key, and the
+    // sort key of a table with an explicit ORDER BY names its columns by unique id, so resolving it in a
+    // schema without them throws std::out_of_range, which aborts the node during the publish.
     TabletColumn cset_col(STORAGE_AGGREGATE_REPLACE, TYPE_SMALLINT, /*is_nullable=*/false, kCsetReservedColumnUid,
                           sizeof(int16_t));
     cset_col.set_name(LOAD_CSET_COLUMN);
-    std::vector<TabletColumn> cset_cols;
-    cset_cols.emplace_back(std::move(cset_col));
-    auto cset_tschema = TabletSchema::copy(*tablet_schema(), cset_cols);
-    cset_tschema->set_num_short_key_columns(0);
+    TabletSchemaPB cset_schema_pb;
+    tablet_schema()->to_schema_pb(&cset_schema_pb);
+    cset_schema_pb.clear_column();
+    cset_schema_pb.clear_sort_key_idxes();
+    cset_schema_pb.clear_sort_key_unique_ids();
+    cset_schema_pb.clear_table_indices();
+    cset_schema_pb.clear_dropped_table_indices();
+    cset_schema_pb.set_num_short_key_columns(0);
+    cset_col.to_schema_pb(cset_schema_pb.add_column());
+    auto cset_tschema = TabletSchema::create(cset_schema_pb);
     Schema cset_schema = ChunkHelper::convert_schema(cset_tschema);
 
     OlapReaderStatistics stats;

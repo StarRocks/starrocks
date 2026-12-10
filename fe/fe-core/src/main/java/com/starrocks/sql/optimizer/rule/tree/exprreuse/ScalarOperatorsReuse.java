@@ -300,9 +300,8 @@ public class ScalarOperatorsReuse {
 
         @Override
         public ScalarOperator visitLikePredicateOperator(LikePredicateOperator predicate, Void context) {
-            ScalarOperator operator = new LikePredicateOperator(predicate.getLikeType(),
-                    predicate.getChildren().stream().map(argument -> argument.accept(this, null))
-                            .toArray(ScalarOperator[]::new));
+            ScalarOperator operator = predicate.withChildren(predicate.getChildren().stream()
+                    .map(argument -> argument.accept(this, null)).toList());
             return tryRewrite(operator);
         }
 

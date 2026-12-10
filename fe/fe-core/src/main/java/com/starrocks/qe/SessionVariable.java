@@ -2103,6 +2103,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VariableMgr.VarAttr(name = ALWAYS_COLLECT_LOW_CARD_DICT, flag = VariableMgr.INVISIBLE)
     private boolean alwaysCollectDict = false;
 
+    // Deprecated: global dict on lake was removed. Kept as a no-op so existing SET statements still work.
     @VariableMgr.VarAttr(name = ALWAYS_COLLECT_LOW_CARD_DICT_ON_LAKE, flag = VariableMgr.INVISIBLE)
     private boolean alwaysCollectDictOnLake = false;
 
@@ -2118,7 +2119,8 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VariableMgr.VarAttr(name = LOW_CARDINALITY_OPTIMIZE_V2)
     private boolean useLowCardinalityOptimizeV2 = true;
 
-    @VariableMgr.VarAttr(name = LOW_CARDINALITY_OPTIMIZE_ON_LAKE)
+    // Deprecated: global dict on lake was removed. Kept as a no-op so existing SET statements still work.
+    @VariableMgr.VarAttr(name = LOW_CARDINALITY_OPTIMIZE_ON_LAKE, flag = VariableMgr.INVISIBLE)
     private boolean useLowCardinalityOptimizeOnLake = false;
 
     @VarAttr(name = ARRAY_LOW_CARDINALITY_OPTIMIZE)
@@ -3537,10 +3539,12 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = CROSS_JOIN_COST_PENALTY, flag = VariableMgr.INVISIBLE)
     private long crossJoinCostPenalty = 1000000;
 
-    @VarAttr(name = CBO_PREPARE_METADATA_THREAD_POOL_SIZE)
+    // Deprecated: parallel metadata preparation was removed. Kept as no-ops so existing SET statements and
+    // SET_VAR hints still work.
+    @VarAttr(name = CBO_PREPARE_METADATA_THREAD_POOL_SIZE, flag = VariableMgr.INVISIBLE)
     private int prepareMetadataPoolSize = 16;
 
-    @VarAttr(name = CBO_ENABLE_PARALLEL_PREPARE_METADATA)
+    @VarAttr(name = CBO_ENABLE_PARALLEL_PREPARE_METADATA, flag = VariableMgr.INVISIBLE)
     private boolean enableParallelPrepareMetadata = false;
 
     // The percentage of rows that need to be contained in MCVs so that MCV propagation through operators is enabled
@@ -3572,22 +3576,6 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnableVectorIndexRefine(boolean enableVectorIndexRefine) {
         this.enableVectorIndexRefine = enableVectorIndexRefine;
-    }
-
-    public int getPrepareMetadataPoolSize() {
-        return prepareMetadataPoolSize;
-    }
-
-    public void setPrepareMetadataPoolSize(int prepareMetadataPoolSize) {
-        this.prepareMetadataPoolSize = prepareMetadataPoolSize;
-    }
-
-    public boolean enableParallelPrepareMetadata() {
-        return enableParallelPrepareMetadata;
-    }
-
-    public void setEnableParallelPrepareMetadata(boolean enableParallelPrepareMetadata) {
-        this.enableParallelPrepareMetadata = enableParallelPrepareMetadata;
     }
 
     public void setAnnParams(String annParams) {
@@ -5591,10 +5579,6 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         return alwaysCollectDict;
     }
 
-    public boolean isAlwaysCollectDictOnLake() {
-        return alwaysCollectDictOnLake;
-    }
-
     public boolean isEnableLowCardinalityOptimize() {
         return enableLowCardinalityOptimize;
     }
@@ -5617,14 +5601,6 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setUseLowCardinalityOptimizeV2(boolean useLowCardinalityOptimizeV2) {
         this.useLowCardinalityOptimizeV2 = useLowCardinalityOptimizeV2;
-    }
-
-    public boolean isUseLowCardinalityOptimizeOnLake() {
-        return useLowCardinalityOptimizeOnLake;
-    }
-
-    public void setUseLowCardinalityOptimizeOnLake(boolean useLowCardinalityOptimizeOnLake) {
-        this.useLowCardinalityOptimizeOnLake = useLowCardinalityOptimizeOnLake;
     }
 
     public boolean isEnableRewriteGroupingsetsToUnionAll() {

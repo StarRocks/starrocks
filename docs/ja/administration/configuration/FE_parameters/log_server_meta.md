@@ -903,7 +903,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Int
 - 単位：Seconds
 - 変更可能：No
-- 説明：成功した DNS ルックアップの DNS キャッシュ TTL (Time-To-Live) (秒単位)。これにより、JVM が成功した DNS ルックアップをキャッシュする期間を制御する Java セキュリティプロパティ `networkaddress.cache.ttl` が設定されます。システムが常に情報をキャッシュできるようにするにはこの項目を `-1` に設定し、キャッシュを無効にするには `0` に設定します。これは、Kubernetes デプロイメントや動的 DNS が使用されている場合など、IP アドレスが頻繁に変更される環境で特に役立ちます。
+- 説明：成功した DNS ルックアップの DNS キャッシュ TTL (Time-To-Live) (秒単位)。これにより、JVM が成功した DNS ルックアップをキャッシュする期間を制御する Java セキュリティプロパティ `networkaddress.cache.ttl` が設定されます。システムが常に情報をキャッシュできるようにするにはこの項目を `-1` に設定し、キャッシュを無効にするには `0` に設定します。これは、Kubernetes デプロイメントや動的 DNS が使用されている場合など、IP アドレスが頻繁に変更される環境で特に役立ちます。さらに FE は、各 BE ノードおよび CN ノードのホスト名について最後に解決した IP アドレスを保持し、リクエストは DNS の応答を待たずにそのアドレスを使用します。保持しているアドレスがこの TTL を過ぎると、FE はバックグラウンドでホスト名を再解決し、解決に失敗した場合は最後に解決できたアドレスを引き続き使用します。`-1` の場合、各ホスト名は一度だけ解決されるため、ノードの IP アドレスが変わっても、FE は再起動するまで古いアドレスを使い続けます。`0` の場合、ホスト名を使用するたびに DNS の応答を待ちます。DNS サーバーの応答が遅い、または到達できない場合はロードとクエリが遅延し、テーブルロックを保持したまま DNS を待つロードは、DDL や Compaction など、そのテーブルに対する他の操作もブロックします。1 回の DNS ルックアップの最大待ち時間は、この項目ではなく OS の DNS リゾルバーによって決まります。Linux では、リゾルバーオプション `timeout`（デフォルト 5 秒）に `attempts`（デフォルト 2 回）を掛けた時間で、`/etc/resolv.conf` に複数のネームサーバーが設定されている場合や、ホスト名に複数の `search` ドメインを付けて問い合わせる場合は、さらに長くなります。この時間を短くするには、FE ホストの `/etc/resolv.conf` でこれらのオプションを小さくします。FE プロセスだけに適用する場合は、**fe.conf** に `RES_OPTIONS="timeout:1 attempts:2"` のような行を追加します。FE の起動スクリプトは、この行を環境変数として FE プロセスに渡します。なお、タイムアウトを短くすると、DNS サーバーの応答が遅い場合に、本来は成功するルックアップも失敗するようになります。
 - 導入時期：v3.5.11, v4.0.4
 
 ### `enable_http_async_handler`
@@ -1442,7 +1442,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Int
 - 単位：Milliseconds
 - 変更可能：Yes
-- 説明：連続する 2 回の Hive メタデータ キャッシュ更新の間隔。
+- 説明：外部カタログのキャッシュ済みメタデータを連続してバックグラウンド更新する間隔。各 FE のバックグラウンドタスクは、この間隔で Hive、Iceberg、Delta Lake、Paimon、MaxCompute カタログのキャッシュ済みメタデータを更新し、外部データソースのデータ変更を検知します。これは FE レベルの設定であり、対象となるすべてのカタログに適用されます。間隔はカタログごとに指定できません。更新は `enable_background_refresh_connector_metadata` で有効になります。Hive、Iceberg、Delta Lake、Paimon では、テーブルが最後にアクセスされてから `background_refresh_metadata_time_secs_since_last_access_secs` を超えると、そのテーブルは更新されなくなります。
 - 導入時期：v2.5.5
 
 ### `background_refresh_metadata_time_secs_since_last_access_secs`
@@ -1451,7 +1451,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Long
 - 単位：Seconds
 - 変更可能：Yes
-- 説明：Hive メタデータキャッシュ更新タスクの有効期限。アクセスされた Hive カタログの場合、指定された時間以上アクセスされていない場合、StarRocks はそのキャッシュされたメタデータの更新を停止します。アクセスされていない Hive カタログの場合、StarRocks はそのキャッシュされたメタデータを更新しません。
+- 説明：テーブルが最後にアクセスされてから、StarRocks がそのテーブルのキャッシュ済みメタデータの更新を続ける時間。この打ち切りはテーブルごとに適用されますが、最終アクセス時刻が記録されている場合に限ります。最終アクセス時刻が記録されている Hive、Iceberg、Delta Lake、Paimon のテーブルでは、最終アクセスからの経過時間がこの値を超えると、StarRocks はキャッシュ済みメタデータの更新を停止します。アクセスされていないテーブルは更新されません。同じバックグラウンド更新に参加する MaxCompute カタログは、この打ち切り時間を使いません。
 - 導入時期：v2.5.5
 
 ### `bdbje_cleaner_threads`
@@ -1649,7 +1649,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Boolean
 - 単位：-
 - 変更可能：Yes
-- 説明：定期的な Hive メタデータキャッシュ更新を有効にするかどうか。有効にすると、StarRocks は Hive クラスターのメタストア (Hive Metastore または AWS Glue) をポーリングし、頻繁にアクセスされる Hive カタログのキャッシュされたメタデータを更新してデータ変更を認識します。`true` は Hive メタデータキャッシュ更新を有効にすることを示し、`false` は無効にすることを示します。
+- 説明：外部カタログのキャッシュ済みメタデータを定期的にバックグラウンド更新するかどうか。有効にすると、各 FE のバックグラウンドタスクが Hive、Iceberg、Delta Lake、Paimon、MaxCompute カタログのキャッシュ済みメタデータを定期的に更新し、データ変更を検知します。実際の更新動作は各カタログのキャッシュ設定に依存します。Hive のメタデータは Hive Metastore または AWS Glue から読み取ります。Iceberg REST カタログを含む Iceberg カタログは、設定されたカタログサービス（Hive Metastore、AWS Glue、REST、Hadoop、または JDBC）から読み取ります。更新ではテーブルメタデータを再取得し、そのメタデータが変わった場合はキャッシュ済みのマニフェストとデータファイルも更新します。`true` は更新を有効にし、`false` は無効にします。
 - 導入時期：v2.5.5
 
 ### `refresh_other_fe_dispatch_executor_thread_num`

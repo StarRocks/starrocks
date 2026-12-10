@@ -62,6 +62,7 @@
 #include "storage/tablet_schema.h"
 #include "storage/tablet_updates.h"
 #include "storage/utils.h"
+#include "storage_primitive/flat_json_config.h"
 #include "storage_primitive/primary_key_encoder.h"
 
 namespace starrocks::lake {
@@ -985,6 +986,13 @@ Status PrimaryKeyManager::_handle_column_upsert_mode(const TxnLogPB_OpWrite& op_
                 static_cast<size_t>(std::max<int32_t>(1, config::column_mode_partial_update_insert_batch_size));
 
         SegmentWriterOptions wopts;
+        // The inserted rows are written as a full-schema segment (writer.init() below takes every
+        // column), so a JSON column's physical form is re-derived here. |metadata| is the
+        // version-pinned publish metadata, so this is the table's own config, not a cache probe.
+        if (metadata->has_flat_json_config()) {
+            wopts.flat_json_config = std::make_shared<FlatJsonConfig>();
+            wopts.flat_json_config->update(metadata->flat_json_config());
+        }
         WritableFileOptions fopts{.sync_on_close = true, .mode = FileSystem::CREATE_OR_OPEN_WITH_TRUNCATE};
         if (config::enable_transparent_data_encryption) {
             ASSIGN_OR_RETURN(auto pair, KeyCache::instance().create_encryption_meta_pair_using_current_kek());
@@ -1657,10 +1665,11 @@ Status PrimaryKeyManager::_do_update_with_condition(const RowsetUpdateStateParam
         // One slot per upserted chunk; each owns the compacted key bytes its deferred lookup reads,
         // so they all have to stay alive until the join below.
         std::vector<std::unique_ptr<ParallelPublishSlot>> slots;
-        // Join before unwinding: the deferred lookups point into `slots` and `upsert_ctx`, which are
-        // destroyed before `upsert_runner` on scope exit, so its own destructor would join too late.
-        // Declared last so it runs first. Covers the RETURN_IF_ERROR inside the loop.
-        DeferOp join_before_unwind([&] { (void)upsert_runner.join(); });
+        // Wait before unwinding: the deferred lookups point into `slots` and `upsert_ctx`, which are
+        // destroyed before `upsert_runner` on scope exit, so its own destructor would wait too late.
+        // Declared last so it runs first. Covers the RETURN_IF_ERROR inside the loop. wait(), not
+        // join(): this may run while unwinding, where building join()'s status could throw.
+        DeferOp wait_before_unwind([&] { upsert_runner.wait(); });
         for (const auto& result : chunk_results) {
             // pk_column is guaranteed non-null when the compare task returned OK; if any task
             // had failed we would have bailed at the RETURN_IF_ERROR(status) above the barrier.

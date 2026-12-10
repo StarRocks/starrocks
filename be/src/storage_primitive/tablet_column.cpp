@@ -188,10 +188,8 @@ void TabletColumn::init_from_pb(const ColumnPB& column) {
 }
 
 Status TabletColumn::init_from_thrift(const TColumn& tcolumn) {
-    auto column_desc = tcolumn;
-    convert_to_new_version(&column_desc);
     ColumnPB column_pb;
-    RETURN_IF_ERROR(t_column_to_pb_column(tcolumn.col_unique_id, column_desc, &column_pb));
+    RETURN_IF_ERROR(t_column_to_pb_column(tcolumn.col_unique_id, tcolumn, &column_pb));
     init_from_pb(column_pb);
     return Status::OK();
 }

@@ -1206,7 +1206,8 @@ public class MergeCommitTask extends AbstractStreamLoadTask implements Runnable 
     }
 
     @Override
-    public void beginTxnFromBackend(TUniqueId requestId, String clientIp, long backendId, TransactionResult resp) {
+    public void beginTxnFromBackend(TUniqueId requestId, String clientIp, long backendId, TUniqueId processUid,
+                                    TransactionResult resp) {
         throw new UnsupportedOperationException("MergeCommitTask uses run() method instead");
     }
 

@@ -18,9 +18,8 @@
 --
 -- Every assertion below is "the same correct value on every row"; the broken values were
 -- uninitialized memory and differed from run to run.
-drop database if exists test_json_cast_const_to_struct_row_count;
-CREATE DATABASE test_json_cast_const_to_struct_row_count;
-USE test_json_cast_const_to_struct_row_count;
+CREATE DATABASE test_db_${uuid0};
+USE test_db_${uuid0};
 
 CREATE TABLE t (
   id int,
@@ -110,4 +109,4 @@ select to_json(cast(parse_json('{"c":7}') as map<varchar, int>)) as v;
 select id, to_json(cast(parse_json('{"c":7}') as map<varchar, int>)) as v from t order by id;
 select id, cast(map('c', 7) as map<varchar, int>)['c'] as v from t order by id;
 
-drop database test_json_cast_const_to_struct_row_count;
+drop database test_db_${uuid0};

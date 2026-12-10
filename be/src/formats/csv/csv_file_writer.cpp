@@ -291,9 +291,11 @@ Status CSVFileWriterFactory::init() {
 }
 
 StatusOr<WriterAndStream> CSVFileWriterFactory::create(const std::string& path) const {
-    ASSIGN_OR_RETURN(auto file,
-                     _fs->new_writable_file(
-                             WritableFileOptions{.direct_write = true, .content_type = http::ContentType::CSV}, path));
+    auto mode = overwrite_existing() ? FileSystem::CREATE_OR_OPEN_WITH_TRUNCATE : FileSystem::MUST_CREATE;
+    ASSIGN_OR_RETURN(auto file, _fs->new_writable_file(WritableFileOptions{.direct_write = true,
+                                                                           .mode = mode,
+                                                                           .content_type = http::ContentType::CSV},
+                                                       path));
     auto rollback_action = [fs = _fs, path = path]() {
         WARN_IF_ERROR(ignore_not_found(fs->delete_file(path)), "fail to delete file");
     };

@@ -920,7 +920,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Int
 - 单位: 秒
 - 是否可变: No
-- 描述: 成功 DNS 查找的 DNS 缓存 TTL（存活时间，Time-To-Live），单位为秒。这设置了 Java 安全属性 `networkaddress.cache.ttl`，它控制 JVM 缓存成功 DNS 查找的时间。将此项设置为 `-1` 以允许系统始终缓存信息，或设置为 `0` 以禁用缓存。这在 IP 地址经常变化的环境中特别有用，例如 Kubernetes 部署或使用动态 DNS 时。
+- 描述: 成功 DNS 查找的 DNS 缓存 TTL（存活时间，Time-To-Live），单位为秒。这设置了 Java 安全属性 `networkaddress.cache.ttl`，它控制 JVM 缓存成功 DNS 查找的时间。将此项设置为 `-1` 以允许系统始终缓存信息，或设置为 `0` 以禁用缓存。这在 IP 地址经常变化的环境中特别有用，例如 Kubernetes 部署或使用动态 DNS 时。此外，FE 会为每个 BE 和 CN 节点的主机名保存最近一次解析得到的 IP 地址，请求直接使用该地址，无需等待 DNS 解析。地址保存时间超过该 TTL 后，FE 会在后台重新解析主机名；解析失败时，继续使用上一次解析成功的地址。设置为 `-1` 时，每个主机名只解析一次，节点 IP 地址变化后，FE 仍会使用旧地址，直到 FE 重启。设置为 `0` 时，每次使用主机名都要等待 DNS 解析完成：DNS 服务器响应慢或不可达时，导入和查询会随之变慢；导入若在持有表锁期间等待 DNS，还会阻塞该表上的其他操作，例如 DDL 和 Compaction。单次 DNS 查询最长等待多久，由操作系统的 DNS 解析器决定，与本参数无关。在 Linux 上，最长等待时间为解析器选项 `timeout`（默认 5 秒）乘以 `attempts`（默认 2 次）；如果 `/etc/resolv.conf` 中配置了多个域名服务器，或者主机名需要依次拼接多个 `search` 域名进行查询，等待时间还会更长。如需缩短，可以在 FE 所在主机的 `/etc/resolv.conf` 中调小这两个选项；如果只想对 FE 进程生效，可以在 **fe.conf** 中添加一行 `RES_OPTIONS="timeout:1 attempts:2"`，FE 启动脚本会将其作为环境变量传给 FE 进程。注意，超时时间缩短后，如果 DNS 服务器响应较慢，原本能够成功的查询也会失败。
 - 引入版本: v3.5.11, v4.0.4
 
 ### `enable_http_async_handler`
@@ -1459,7 +1459,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Int
 - 单位: 毫秒
 - 是否可变: Yes
-- 描述: 两次 Hive 元数据缓存刷新之间的间隔。
+- 描述: 两次外部 catalog 缓存元数据后台刷新之间的间隔。每个 FE 上的后台任务按该间隔刷新 Hive、Iceberg、Delta Lake、Paimon 和 MaxCompute catalog 的缓存元数据，以便 StarRocks 感知外部数据源中的数据变化。这是 FE 级配置，作用于上述所有 catalog，刷新间隔不能按 catalog 分别设置。刷新由 `enable_background_refresh_connector_metadata` 开启。对于 Hive、Iceberg、Delta Lake 和 Paimon，某张表自上次访问起超过 `background_refresh_metadata_time_secs_since_last_access_secs` 后不再刷新。
 - 引入版本: v2.5.5
 
 ### `background_refresh_metadata_time_secs_since_last_access_secs`
@@ -1468,7 +1468,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Long
 - 单位: 秒
 - 是否可变: Yes
-- 描述: Hive 元数据缓存刷新任务的过期时间。对于已访问的 Hive Catalog，如果超过指定时间未访问，StarRocks 将停止刷新其缓存的元数据。对于未访问的 Hive Catalog，StarRocks 不会刷新其缓存的元数据。
+- 描述: 一张表自上次访问后，StarRocks 继续刷新该表缓存元数据的时长。该截止时间按表应用，但仅在记录了上次访问时间时生效。对于已记录上次访问时间的 Hive、Iceberg、Delta Lake 和 Paimon 表，自上次访问起超过该值后，StarRocks 停止刷新其缓存元数据。未被访问过的表不会被刷新。参与同一后台刷新的 MaxCompute catalog 不使用该截止时间。
 - 引入版本: v2.5.5
 
 ### `bdbje_cleaner_threads`
@@ -1666,7 +1666,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Boolean
 - 单位: -
 - 是否可变: Yes
-- 描述: 是否启用周期性 Hive 元数据缓存刷新。启用后，StarRocks 会轮询 Hive 集群的 metastore（Hive Metastore 或 AWS Glue），并刷新频繁访问的 Hive Catalog 的缓存元数据，以感知数据变化。`true` 表示启用 Hive 元数据缓存刷新，`false` 表示禁用。
+- 描述: 是否启用外部 catalog 缓存元数据的周期性后台刷新。启用后，每个 FE 上的后台任务会周期性刷新 Hive、Iceberg、Delta Lake、Paimon 和 MaxCompute catalog 的缓存元数据，以便感知数据变化。实际刷新行为取决于各 catalog 的缓存配置。Hive 元数据从 Hive Metastore 或 AWS Glue 读取。Iceberg catalog（包括 Iceberg REST catalog）从其配置的 catalog 服务读取，服务类型可以是 Hive Metastore、AWS Glue、REST、Hadoop 或 JDBC。刷新会重新加载表元数据，并在表元数据发生变化时刷新已缓存的 manifest 和数据文件。`true` 表示启用，`false` 表示禁用。
 - 引入版本: v2.5.5
 
 ### `refresh_other_fe_dispatch_executor_thread_num`

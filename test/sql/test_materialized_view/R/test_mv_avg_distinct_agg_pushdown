@@ -1,0 +1,41 @@
+-- name: test_mv_avg_distinct_agg_pushdown
+create table t1 (k int, v int) duplicate key(k) distributed by hash(k) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into t1 values (1, 2), (1, 2), (2, 2), (2, 4), (3, 10);
+-- result:
+-- !result
+create materialized view mv1 distributed by hash(k) buckets 1 refresh deferred manual properties ("replication_num" = "1") as select k, sum(v) as sum_v, count(v) as cnt_v from t1 group by k;
+-- result:
+-- !result
+refresh materialized view mv1 with sync mode;
+set enable_materialized_view_agg_pushdown_rewrite = true;
+-- result:
+-- !result
+select avg(distinct v) from t1;
+-- result:
+5.333333333333333
+-- !result
+select avg(distinct v) from t1 union all select avg(distinct v) from t1;
+-- result:
+5.333333333333333
+5.333333333333333
+-- !result
+select c1 from (select avg(distinct v) from t1) s(c1) where c1 is null union all select c1 from (select avg(distinct v) from t1) s(c1) where not (c1 is null);
+-- result:
+5.333333333333333
+-- !result
+select * from (select avg(v) from t1 union all select avg(distinct v) from t1) u order by 1;
+-- result:
+4.0
+5.333333333333333
+-- !result
+select k, avg(distinct v) from t1 group by k union all select k, avg(distinct v) from t1 group by k order by 1, 2;
+-- result:
+1	2.0
+1	2.0
+2	3.0
+2	3.0
+3	10.0
+3	10.0
+-- !result

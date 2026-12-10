@@ -19,6 +19,7 @@ import com.google.common.collect.Lists;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.Function;
 import com.starrocks.catalog.InternalCatalog;
+import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
 import com.starrocks.catalog.UserIdentity;
 import com.starrocks.common.ErrorCode;
@@ -467,12 +468,43 @@ public class NativeAccessController implements AccessController {
      * regardless of whether the cluster runs the native access controller,
      * Ranger-StarRocks, or Ranger-Hive. Returns {@code null} for tables
      * that are not the system table so user-defined RLS is unaffected.
+     *
+     * <p>{@link #checkTableAction} and {@link #checkMaterializedViewAction} look the object up by name and return
+     * without a verdict when it is not found, so the policy confirms each grant they let through on the table or
+     * materialized view the policy enumerated, by its ids.
      */
     @Override
     public Expr getRowAccessPolicy(ConnectContext currentUser, TableName tableName) {
         if (!RejectedRecordsRowAccessPolicy.matches(tableName)) {
             return null;
         }
-        return RejectedRecordsRowAccessPolicy.buildPolicy(currentUser, tableName);
+        return RejectedRecordsRowAccessPolicy.buildPolicy(currentUser, tableName,
+                (context, db, table) -> checkActionByIds(context, db, table, PrivilegeType.SELECT));
+    }
+
+    /**
+     * Throws unless the current user of {@code context} holds {@code privilegeType} on {@code table} of {@code db}:
+     * the MATERIALIZED VIEW privilege for a materialized view, the TABLE privilege otherwise. Unlike
+     * {@link #checkTableAction} and {@link #checkMaterializedViewAction}, nothing is looked up by name: a table that
+     * is gone gets a verdict too. Package-private for tests.
+     */
+    static void checkActionByIds(ConnectContext context, Database db, Table table, PrivilegeType privilegeType)
+            throws AccessDeniedException {
+        ObjectType type = table.isMaterializedView() ? ObjectType.MATERIALIZED_VIEW : ObjectType.TABLE;
+        PEntryObject object = table.isMaterializedView()
+                ? new MaterializedViewPEntryObject(db.getUUID(), table.getUUID())
+                : new TablePEntryObject(db.getUUID(), table.getUUID());
+        AuthorizationMgr manager = GlobalStateMgr.getCurrentState().getAuthorizationMgr();
+        try {
+            PrivilegeCollectionV2 collection = manager.mergePrivilegeCollection(
+                    context.getCurrentUserIdentity(), context.getGroups(), context.getCurrentRoleIds());
+            if (!manager.provider.check(type, privilegeType, object, collection)) {
+                throw new AccessDeniedException();
+            }
+        } catch (PrivilegeException e) {
+            LOG.warn("caught exception when checking action[{}] on {} {}.{}",
+                    privilegeType, type, db.getFullName(), table.getName(), e);
+            throw new AccessDeniedException();
+        }
     }
 }

@@ -310,7 +310,8 @@ Status ScalarColumnIterator::null_count(size_t* count) {
     }
     bool eos = false;
     while (!eos) {
-        *count += _page->read_null_count();
+        ASSIGN_OR_RETURN(size_t page_null_count, _page->read_null_count());
+        *count += page_null_count;
         _current_ordinal += _page->num_rows();
         RETURN_IF_ERROR(_load_next_page(&eos));
         if (eos) {

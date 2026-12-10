@@ -516,10 +516,10 @@ BENCHGEN_MD5SUM="fd97eb82eb4c629d7916b6d012c7e81d"
 # paimon-cpp
 # NOTE: all its third-party deps are BUNDLED and downloaded by its own cmake
 # at build time (network required when building this package)
-PAIMON_CPP_DOWNLOAD="https://github.com/apache/paimon-cpp/releases/download/v0.3.0/apache-paimon-cpp-0.3.0-src.tgz"
-PAIMON_CPP_NAME="apache-paimon-cpp-0.3.0-src.tgz"
-PAIMON_CPP_SOURCE="paimon-cpp-0.3.0"
-PAIMON_CPP_MD5SUM="e82940588fa423926cb47b2617cf21dc"
+PAIMON_CPP_DOWNLOAD="https://archive.apache.org/dist/paimon/paimon-cpp-0.4.0/apache-paimon-cpp-0.4.0-src.tgz"
+PAIMON_CPP_NAME="apache-paimon-cpp-0.4.0-src.tgz"
+PAIMON_CPP_SOURCE="paimon-cpp-0.4.0"
+PAIMON_CPP_MD5SUM="f62b384ccb9ad325acf5f248c2fe7877"
 
 # nsjail, the sandbox a deployment can launch Python UDF workers under (see the
 # PyWorkerManager launch hook in be/src/exprs/udf/python/env.h)

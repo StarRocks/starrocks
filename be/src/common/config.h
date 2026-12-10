@@ -65,6 +65,25 @@ CONF_String(ssl_private_key_path, "");
 // The max number of single connections maintained by the brpc client and each server.
 // These connections are created during the first few access and will be used thereafter
 CONF_Int32(brpc_max_connections_per_server, "1");
+// How an exchange sink picks the bRPC stub (connection) that sends each RPC to a peer. "round_robin" sends every
+// RPC of a channel on the stub the channel got when it was created; BrpcStubCache hands stubs out in round-robin
+// order. "least_loaded" sends each RPC on the stub of the peer with the fewest RPCs and bytes in flight, and
+// creates another stub while all of them are busy, up to brpc_max_connections_per_server; it only takes effect
+// when brpc_connection_type is "single" and brpc_max_connections_per_server is greater than 1, and is
+// "round_robin" otherwise. Read when a query's exchange sink is created, so a change applies to queries started
+// afterwards.
+// Known bad case of "least_loaded": a channel is not tied to one stub, and brpc_max_stubs_per_exchange_channel limits
+// how many stubs it uses. When the number of concurrent large queries times that limit reaches
+// brpc_max_connections_per_server, they keep every connection busy, and a small query finds no lightly loaded
+// connection and can be slower than with "round_robin".
+CONF_mString_enum(brpc_stub_selection_policy, "round_robin", "round_robin,least_loaded");
+// Under the "least_loaded" policy, the most stubs one exchange channel (a sink's destination fragment instance) sends
+// its RPCs on. A channel uses an idle stub of its own first, takes another one from the peer's pool only while all of
+// its own are busy, and once it holds this many, sends on the least-loaded one of its own. This keeps a large exchange
+// on a few connections of the peer, so that the other connections stay free for small queries. 0 means no limit: every
+// RPC goes to the least-loaded stub of the whole pool, which spreads a large exchange over all connections of the peer.
+// Read when a query's exchange sink is created.
+CONF_mInt32(brpc_max_stubs_per_exchange_channel, "2");
 // BRPC stub cache expire configurations
 // The expire time of BRPC stub cache, default 60 minutes.
 CONF_mInt32(brpc_stub_expire_s, "3600"); // 60 minutes
@@ -1433,10 +1452,6 @@ CONF_Int32(pipeline_analytic_max_buffer_size, "128");
 CONF_Int32(pipeline_analytic_removable_chunk_num, "128");
 CONF_Bool(pipeline_analytic_enable_streaming_process, "true");
 CONF_mBool(pipeline_analytic_enable_removable_cumulative_process, "true");
-// `window_fun(... ) IGNORE NULLS` can be evaluated in streaming mode with
-// watermark-based eviction of the input buffer instead of materializing the whole partition.
-// Set to false to fall back to the legacy whole-partition materializing behavior.
-CONF_mBool(pipeline_analytic_enable_ignore_nulls_streaming, "true");
 CONF_Int32(pipline_limit_max_delivery, "4096");
 
 // only used in DCHECK
@@ -1637,6 +1652,17 @@ CONF_Bool(enable_poco_client_for_aws_sdk, "false");
 // client that does it at startup whenever the AWS SDK uses its curl client; while this is false, that client sends
 // every request as the SDK's own client does. It has no effect when enable_poco_client_for_aws_sdk is true.
 CONF_mBool(enable_object_storage_fast_retry, "false");
+
+// Whether the curl HTTP clients of object storage share one DNS cache in the process. Each connection handle of
+// the AWS SDK's curl client otherwise keeps a DNS cache of its own, so every new connection looks the endpoint up
+// again, and the burst of lookups when the connection pools fill up after a restart can lose a query, which glibc
+// sends again only after 5 seconds. With the shared cache, the sends take 8 cache shards in turn: a host is looked
+// up once per shard and the answer serves the connections of that shard for 60 seconds, so new connections still
+// spread over the endpoint's addresses. Until a host has been looked up once in a shard, one request looks it up and
+// the other requests of the shard wait for the answer. A and AAAA queries are sent as before, so IPv4 and IPv6 both work.
+// Can be changed at runtime and applies to the requests sent after the change. It has no effect when
+// enable_poco_client_for_aws_sdk is true.
+CONF_mBool(enable_object_storage_shared_dns_cache, "true");
 // Short timeout of a PutObject whose body is at most object_storage_fast_retry_put_max_bytes. It covers the
 // whole request: connection setup, TLS, waiting for 100 Continue, sending the body and waiting for the response.
 // 0 turns fast retry off for PutObject.
@@ -1664,12 +1690,24 @@ CONF_mInt32(object_storage_fast_retry_get_short_attempts, "1");
 CONF_mInt64(object_storage_fast_retry_get_max_bytes, "1048576");
 // Upper bound of the extra requests that fast retry sends, in percent of the requests of each class on each
 // client. When sends that time out use up this budget, requests go without the short timeout until enough
-// requests complete normally. Each client starts with 100 tokens per class and holds at most 100. A request takes a
-// token before it is sent with the short timeout and gives it back unless that send times out, so concurrent
-// requests cannot exceed the budget; a request that finds no token goes without the short timeout. A GetObject takes
-// its token only when its idle limit runs out, to abort the send, and without one it is not aborted. 0 turns fast
-// retry off.
+// requests complete normally. Each client starts with object_storage_fast_retry_budget_max_tokens tokens per class,
+// and the tokens left never exceed that many. A request takes a token before it is sent with the short timeout and
+// gives it back unless that send times out, so concurrent requests cannot overdraw the budget; a request that finds
+// no token goes without the short timeout. Requests that complete normally earn tokens also while other sends hold
+// tokens, so the sends that hold a token at the same time can outnumber object_storage_fast_retry_budget_max_tokens.
+// A GetObject takes its token only when its idle limit runs out, to abort the send, and without one it is not
+// aborted. 0 turns fast retry off.
 CONF_mInt32(object_storage_fast_retry_budget_percent, "2");
+// Most tokens that the fast retry budget of each class holds on each client, and the tokens that each client starts
+// with. It bounds the extra requests that a burst of timeouts sends before object_storage_fast_retry_budget_percent
+// takes over. A PutObject or a HeadObject holds its token while its send carries the short timeout, so many such
+// sends in flight on one client can use up the tokens; the next ones then go without the short timeout until tokens
+// are given back or earned again. A change applies to the requests sent after it, also on the clients that exist
+// already; requests already in flight keep the value they started with. The tokens left are the value that a
+// request reads when it starts minus the tokens in use, that is taken and not yet given back or earned again, and
+// never less than 0. A change does not clear the tokens in use: with 10 of them, a value of 5 or 8 leaves no token,
+// 12 leaves 2 and 100 leaves 90. 0 turns fast retry off.
+CONF_mInt32(object_storage_fast_retry_budget_max_tokens, "100");
 
 // default: 16MB
 CONF_mInt64(experimental_s3_max_single_part_size, "16777216");
@@ -1774,7 +1812,7 @@ CONF_Int32(starlet_s3_client_num_instances_per_cache, "1");
 CONF_mBool(starlet_fs_read_prefetch_enable, "false");
 // prefetch threadpool size
 CONF_mInt32(starlet_fs_read_prefetch_threadpool_size, "128");
-// Remote I/O scheduler for shared-data reads (off by default). When enabled, every GET that a lake read issues to the
+// Remote I/O scheduler for shared-data reads (on by default). When enabled, every GET that a lake read issues to the
 // object store after a local cache miss is queued in one process-wide scheduler, which hands out the IOs -- one IO is a
 // GET of a cache block -- by weight: queries, loads, compaction and other background work share by
 // remote_read_*_weight, the resource groups of the queries share by their cpu_weight, and the queries of a group share
@@ -1784,7 +1822,7 @@ CONF_mInt32(starlet_fs_read_prefetch_threadpool_size, "128");
 // logs a warning and the remote reads keep their old paths. While enabled, io_coalesce_lake_read_enable is set to false
 // at startup and starlet_fs_read_prefetch_enable is forced off without changing its value; be.conf is not changed, so
 // a restart with the scheduler disabled restores both. Read once at startup.
-CONF_Bool(remote_io_scheduler_enable, "false");
+CONF_Bool(remote_io_scheduler_enable, "true");
 // Threads that run the scheduled remote GETs. The pool size caps how many GETs are in flight on the node. 0 (the
 // default) means as many as the lake scan threads (pipeline_connector_scan_thread_num_per_cpu x cores), following an
 // update of that config too, which must then leave at least one thread. Only used when remote_io_scheduler_enable is true. Like the other remote_read_* configs it

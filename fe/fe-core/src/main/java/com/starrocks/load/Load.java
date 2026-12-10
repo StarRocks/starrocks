@@ -44,7 +44,6 @@ import com.starrocks.authorization.PrivilegeBuiltinConstants;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.FunctionSet;
-import com.starrocks.catalog.MaterializedIndexMeta;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
@@ -789,6 +788,11 @@ public class Load {
      * the constant delete: a row may omit it even when the columns header names it, and a new key would then get
      * an empty vector, which the vector index rejects at publish.</li>
      * </ul>
+     * <p>A table whose sort key (ORDER BY) holds value columns is accepted. The BE orders the rows of a segment by
+     * their sort key before the publish fills in the columns a row omits, so a row that omitted a sort key
+     * column would be placed by its NULL placeholder and leave the segment out of order for its short key
+     * index. The BE therefore fails the load when an upsert row omits a sort key column; a delete row needs
+     * only the primary key.
      */
     public static void checkFlexiblePartialUpdate(Table tbl, String mergeCondition,
                                                   List<ImportColumnDesc> columnExprDescs) throws DdlException {
@@ -799,22 +803,6 @@ public class Load {
         OlapTable olapTable = (OlapTable) tbl;
         if (olapTable.isRangeDistribution()) {
             throw new DdlException("Flexible partial update is not supported on range-distributed tables");
-        }
-        // A row that omits a sort key column carries a NULL placeholder in it, and the BE orders the rows of a
-        // segment by their sort key values before the publish supplies the current value: the rewritten rows
-        // would leave a segment that is not sorted by its sort key, whose short key index then prunes wrongly. A sort key made only of primary key columns is fine: every
-        // row carries the whole primary key.
-        MaterializedIndexMeta baseIndexMeta = olapTable.getIndexMetaByMetaId(olapTable.getBaseIndexMetaId());
-        if (baseIndexMeta != null && baseIndexMeta.getSortKeyIdxes() != null) {
-            List<Column> indexSchema = baseIndexMeta.getSchema();
-            for (Integer sortKeyIdx : baseIndexMeta.getSortKeyIdxes()) {
-                if (sortKeyIdx != null && sortKeyIdx >= 0 && sortKeyIdx < indexSchema.size()
-                        && !indexSchema.get(sortKeyIdx).isKey()) {
-                    throw new DdlException("Flexible partial update is not supported on a table whose sort key"
-                            + " (ORDER BY) contains a non-primary-key column (column '"
-                            + indexSchema.get(sortKeyIdx).getName() + "')");
-                }
-            }
         }
         if (mergeCondition != null && !mergeCondition.isEmpty()) {
             throw new DdlException("Flexible partial update combined with merge_condition is not supported");

@@ -131,7 +131,7 @@ CONF_mBool(starlet_fs_read_prefetch_enable, "false");
 // prefetch threadpool size
 CONF_mInt32(starlet_fs_read_prefetch_threadpool_size, "128");
 
-// Remote I/O scheduler for shared-data reads (off by default). When enabled, every GET that a lake read issues to the
+// Remote I/O scheduler for shared-data reads (on by default). When enabled, every GET that a lake read issues to the
 // object store after a local cache miss is queued in one process-wide scheduler, which hands out the IOs -- one IO is a
 // GET of a cache block -- by weight: queries, loads, compaction and other background work share by
 // remote_read_*_weight, the resource groups of the queries share by their cpu_weight, and the queries of a group share
@@ -141,7 +141,7 @@ CONF_mInt32(starlet_fs_read_prefetch_threadpool_size, "128");
 // logs a warning and the remote reads keep their old paths. While enabled, io_coalesce_lake_read_enable is set to false
 // at startup and starlet_fs_read_prefetch_enable is forced off without changing its value; be.conf is not changed, so
 // a restart with the scheduler disabled restores both. Read once at startup.
-CONF_Bool(remote_io_scheduler_enable, "false");
+CONF_Bool(remote_io_scheduler_enable, "true");
 
 // Threads that run the scheduled remote GETs. The pool size caps how many GETs are in flight on the node. 0 (the
 // default) means as many as the lake scan threads (pipeline_connector_scan_thread_num_per_cpu x cores), following an

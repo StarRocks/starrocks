@@ -45,6 +45,12 @@ class Schema;
 // writer keeps its own dictionary over the columns of its memtable schema, merge() rewrites every row's
 // set id into an id of that dictionary, and the writer records it in the rowset.
 //
+// A sort key (ORDER BY) may hold value columns. The memtable orders the merged rows of a segment by the
+// sort key, and the publish keeps that row order when it fills in the columns a row omits, so a row that
+// omitted a sort key column would be ordered by the placeholder it carries in the column. The writer
+// therefore fails the load when a row other than a delete omits one (see first_omitted_sort_key_column()).
+// When every such row declares the whole sort key, so does every merged row.
+//
 // Thread-safe.
 class FlexibleRowMerger {
 public:
@@ -59,6 +65,15 @@ public:
     // This writer's dictionary, index == set id: for every set, the memtable columns it declares.
     std::vector<std::vector<uint32_t>> column_sets() const;
 
+    // Whether the sort key of the memtable schema holds a value column. Every row carries the whole
+    // primary key, so only a value column of the sort key can be missing from a row.
+    bool sort_key_has_value_columns() const { return !_sort_key_value_fields.empty(); }
+
+    // The first value column of the sort key (a memtable column) that the load's set `load_set_id` does
+    // not declare, or -1 when the set declares all of them. It enters the set into this writer's dictionary
+    // as merge() does, so the set is decoded once.
+    StatusOr<int> first_omitted_sort_key_column(int16_t load_set_id);
+
 private:
     using Members = std::vector<uint8_t>;
 
@@ -66,8 +81,11 @@ private:
 
     // Maps the load's set ids of `ids` to this writer's set ids.
     Status _to_local_ids(const int16_t* ids, size_t n, std::vector<ColumnSetId>* local_ids);
-    // Takes a new snapshot of the load's dictionary, which must hold at least `min_size` sets.
+    // Copies the sets of the load's dictionary that this writer does not hold yet. The dictionary must hold at
+    // least `min_size` sets.
     Status _refresh_load_sets(size_t min_size);
+    // The memtable columns that the load's set `load_id` declares.
+    Members _members_of_load_set(size_t load_id) const;
     // Interns the load's set `load_id` into this writer's dictionary.
     StatusOr<ColumnSetId> _resolve(size_t load_id);
     StatusOr<ColumnSetId> _intern(const Members& members);
@@ -77,9 +95,11 @@ private:
     const size_t _num_key_fields;
     const int _cset_column;
     const int _op_column;
+    // The value columns of the sort key of the memtable schema, in sort key order.
+    std::vector<uint32_t> _sort_key_value_fields;
 
     mutable std::mutex _mu;
-    // The last snapshot of the load's dictionary: set id -> column names.
+    // The sets of the load's dictionary copied so far: set id -> column names.
     std::vector<std::vector<std::string>> _load_sets;
     // The load's set id -> this writer's set id, or kUnresolved while no row used it.
     std::vector<int32_t> _local_of_load;

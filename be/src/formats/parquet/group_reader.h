@@ -82,7 +82,7 @@ struct GroupReaderParam {
 
     // Non-owning pointer to the scanner context. Provides access to all
     // context-derived fields (partition columns, not-existed slots, options,
-    // global dicts, etc.) without copying them into every GroupReaderParam.
+    // etc.) without copying them into every GroupReaderParam.
     // Always non-null when used from FileReader; may be null in unit tests.
     // Non-const because unit tests need to populate the context fields after
     // construction; GroupReader treats it as read-only by convention.
@@ -248,8 +248,6 @@ private:
     ColumnReaderOptions _column_reader_opts;
 
     int64_t _end_offset = 0;
-
-    bool _global_dict_applied_in_group = false;
 
     SparseRange<uint64_t> _range;
     SparseRangeIterator<uint64_t> _range_iter;

@@ -171,7 +171,7 @@ public class IcebergConnector implements Connector {
     @Override
     public void shutdown() {
         GlobalStateMgr.getCurrentState().getConnectorTableMetadataProcessor()
-                .unRegisterCachingIcebergCatalog(catalogName);
+                .unRegisterCachingIcebergCatalog(catalogName, icebergNativeCatalog);
         if (icebergJobPlanningExecutor != null) {
             icebergJobPlanningExecutor.shutdown();
         }
