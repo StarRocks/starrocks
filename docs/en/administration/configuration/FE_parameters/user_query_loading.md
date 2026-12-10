@@ -674,6 +674,24 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Description: The maximum number of child expressions allowed in an expression.
 - Introduced in: -
 
+### `delta_lake_scan_stats_planning_budget_ms`
+
+- Default: -1
+- Type: Long
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: The planning time one Delta Lake scan may spend reading the add-files of its snapshot for its statistics (row count and, with the session variable `enable_delta_lake_column_statistics`, the aggregated column statistics) when the table has no ANALYZE statistics. The files are read as a stream and only their aggregate is kept, not the file list. A collection running past the budget by half again gives up and the scan is planned with the default statistics. The budget is checked between the files and batches read, not inside one read: a checkpoint or log file that is not yet in the metadata cache is read in full first, so a single slow read can exceed the budget. A negative value such as `-1` sets no limit; `0` turns these statistics off.
+- Introduced in: -
+
+### `external_scan_stats_planning_budget_ms`
+
+- Default: 500
+- Type: Long
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: The planning time one external table scan may spend reading table metadata for its file-level statistics (currently the manifest entries of an Iceberg snapshot: the row count of the selected partitions with deletion vectors subtracted and, with the session variable `enable_iceberg_column_statistics`, the aggregated column bounds). Only the manifest entries the scan planner keeps in memory are read: a scan whose manifests are not in memory keeps the cheaper estimates, so the first query on a table may not get file-level statistics until a query has cached its manifests. The time is predicted before anything is read, from the manifests to open and the entries to decode; a scan predicted above the budget keeps the cheaper estimates (manifest list, ANALYZE statistics, or defaults), and a collection running past the budget by half again gives up. The entries are read as a stream and no file list is kept, so the scan's incremental scan range delivery is not affected. Incremental reads and scans with LIMIT do not use it. `0` turns file-level statistics off; a negative value such as `-1` sets no limit and also reads the manifests not in memory (for tests that need stable file-level statistics).
+- Introduced in: -
+
 ### `histogram_batch_insert_buffer_size`
 
 - Default: 20971520
@@ -1593,6 +1611,15 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Is mutable: Yes
 - Description: Number of daily partitions to keep in the internal `_statistics_.rejected_records` system table. The value is passed to `TableKeeper` (clamped to a minimum of 1) and reconciled into the target table's `partition_live_number` property on every keeper tick. Adjust this value when you need rejected row history beyond the default week (for audit or longer replay windows) or when storage budgets are tight. The value only affects new daily partitions and the keeper's TTL reconciliation; it does not retroactively restore already-dropped partitions.
 - Introduced in: v4.2.0
+
+### `routine_load_default_execution_mode`
+
+- Default: classic
+- Type: String
+- Unit: -
+- Is mutable: Yes
+- Description: The execution mode of a new Kafka Routine Load job that does not set the job property `execution_mode`. Valid values: `coordinated` and `classic`. In `coordinated` mode, each round of the job loads the partitions with new data in one transaction, executed on several nodes and committed by the FE. In `classic` mode, each task of the job loads some of the partitions on one BE. Changing this value does not affect existing jobs. Jobs created before this parameter existed run in `classic` mode.
+- Introduced in: -
 
 ### `routine_load_max_backoff_interval_second`
 

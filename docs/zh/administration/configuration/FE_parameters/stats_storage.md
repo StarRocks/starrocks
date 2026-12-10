@@ -163,14 +163,6 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 用于响应外部表谓词列查询（例如自动 ANALYZE 选列时）的内存缓存的 TTL。值越小，新记录的使用信息越快可见，但会增加对底层存储表的查询压力；值越大则降低该压力，但会增加数据的陈旧程度。
 - 引入版本: v4.1.4
 
-### `external_analyzed_partition_stats_max_partitions`
-
-- 默认值: 100000
-- 类型: Long
-- 是否可变: Yes
-- 描述: FE 在外部表的列统计旁保存的、由 ANALYZE 收集的分区级行数和取值范围所覆盖的最大分区数，用于估算分区列上的谓词所选中的行数。目前对 Iceberg 表生效。已分析的分区数超过该值的表，或使用 SAMPLE 分析的列，按整表统计信息进行规划。设置为 `0` 可关闭分区级估算。
-- 引入版本: -
-
 ### `enable_temporary_table_statistic_collect`
 
 - 默认值: true
@@ -805,7 +797,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Long
 - 单位: Seconds
 - 是否可变: Yes
-- 描述: 基于采样的 Tablet 预分裂协调器等待已提交 reshard 作业到达 `FINISHED` 的最长时间。INSERT-from-FILES 与 Broker Load 均同步等待，超时后 **不中止地继续执行** —— 导入随后按当时可见的 Tablet 布局做计划（守护线程还未推进则仍为原单 tablet 布局；若守护线程在我们放弃等待之后才完成则可能已部分／完全分裂）；`tablet_pre_split_post_submit_hard_cap` 计数器记录超时事件。测试使用的严格 `runPreSplit` 包装路径在超时后抛出 `PreSplitPostSubmitTimeoutException` 中止调用方的导入。Broker Load 路径上，等待发生在 broker pending task 解析完文件列表之后、`beginTxn` 打开 `T_load` 之前 —— 每个表最多占用一个 `pending_load_task_scheduler` 线程达此秒数，当大量并发 Broker Load 命中可预分裂的目标表时，请相应调整 `max_broker_load_job_concurrency`。**运维提示：** 等待期间该 Broker Load 在 `SHOW LOAD` 中仍显示为 `PENDING`，且仍受 Load 自身 `timeoutSecond` 约束 —— 应将该值设置为远小于常规 Broker Load 超时时间的最小值。
+- 描述: 基于采样的 Tablet 预分裂协调器等待已提交 reshard 作业的最长时间。Broker Load 和按动态覆盖执行的 `INSERT OVERWRITE` 只等作业装好新的 Tablet 布局，其他导入等作业到达 `FINISHED`。各类导入均同步等待，超时后 **不中止地继续执行** —— 导入随后按当时可见的 Tablet 布局做计划（守护线程还未推进则仍为原单 tablet 布局；若守护线程在我们放弃等待之后才完成则可能已部分／完全分裂）；`tablet_pre_split_post_submit_hard_cap` 计数器记录超时事件。测试使用的严格 `runPreSplit` 包装路径在超时后抛出 `PreSplitPostSubmitTimeoutException` 中止调用方的导入。Broker Load 路径上，等待发生在 broker pending task 解析完文件列表之后、`beginTxn` 打开 `T_load` 之前 —— 每个表最多占用一个 `pending_load_task_scheduler` 线程达此秒数，当大量并发 Broker Load 命中可预分裂的目标表时，请相应调整 `max_broker_load_job_concurrency`。**运维提示：** 等待期间该 Broker Load 在 `SHOW LOAD` 中仍显示为 `PENDING`，且仍受 Load 自身 `timeoutSecond` 约束 —— 应将该值设置为远小于常规 Broker Load 超时时间的最小值。
 - 引入版本: v4.1.0
 
 ### `tablet_pre_split_sample_byte_limit`
@@ -874,7 +866,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Long
 - 单位: Bytes
 - 是否可变: Yes
-- 描述: 基于采样的 Tablet 预分裂计算分裂数量时使用的目标 Tablet 大小。默认值 `0` 表示沿用 `tablet_reshard_target_size`。在 FE 配置项 `tablet_reshard_target_size` 为正数时，设置了同名表属性的 Range 分布表按该属性值预分裂。优先级从高到低依次为：表属性 `tablet_reshard_target_size`、本参数（大于 `0` 时）、FE 配置项 `tablet_reshard_target_size`。调小该值可以让单次导入获得更高的写并行度，同时不会缩小集群中其他 Tablet：后台 Tablet 分裂/合并守护线程仍然按 `tablet_reshard_target_size` 判定，会在导入结束后把这些较小的 Tablet 重新合并回去。该配置对写入全新 Range 分布分区的导入最为关键（例如 `INSERT OVERWRITE` 的替换分区），这类分区初始只有一个覆盖全域的 Tablet，否则只能由单个 BE 节点写入。
+- 描述: 基于采样的 Tablet 预分裂计算分裂数量时使用的目标 Tablet 大小。默认值 `0` 表示沿用 `tablet_reshard_target_size`。在 FE 配置项 `tablet_reshard_target_size` 为正数时，设置了同名表属性的 Range 分布表按该属性值预分裂。优先级从高到低依次为：表属性 `tablet_reshard_target_size`、本参数（大于 `0` 时）、FE 配置项 `tablet_reshard_target_size`。调小该值可以让单次导入获得更高的写并行度，同时不会缩小集群中其他 Tablet：后台 Tablet 分裂/合并守护线程仍然按 `tablet_reshard_target_size` 判定，会在导入结束后把这些较小的 Tablet 重新合并回去。该配置对写入全新 Range 分布分区的导入最为关键（例如 `INSERT OVERWRITE` 的替换分区），这类分区初始只有一个覆盖全域的 Tablet，否则只能由单个 BE 节点写入。预估输入量低于生效的目标 Tablet 大小与 `tablet_reshard_min_split_size` 中较小值的两倍时，跳过采样预分裂，导入照常进行。先按整次导入判断；之后，非分区表在数据层采样后按基础索引的采样估算再判断一次，分区表按每个目标分区的预估量逐个判断。预估值为 0 表示数据量未知，不会因此跳过。`INSERT INTO ... SELECT` 读取内表时，如果该表的数据量统计尚未包含最近一次导入的数据，也不按阈值跳过。
 
 #### 回滚基于采样的 Tablet 预分裂
 

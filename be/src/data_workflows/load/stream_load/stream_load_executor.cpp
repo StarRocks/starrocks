@@ -81,6 +81,7 @@ Status StreamLoadExecutor::begin_txn(StreamLoadContext* ctx) {
     if (backend_id.has_value()) {
         request.__set_backend_id(backend_id.value());
     }
+    request.__set_process_uid(get_process_uid());
 
     // set timestamp
     request.__set_timestamp(GetCurrentTimeMicros());

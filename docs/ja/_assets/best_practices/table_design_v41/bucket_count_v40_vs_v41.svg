@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="250" viewBox="0 0 900 250" font-family="'Helvetica Neue', Arial, 'PingFang SC', 'Hiragino Sans', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif">
+<rect width="900" height="250" fill="#ffffff"/>
+<defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#5f6b7a"/></marker></defs>
+<text x="20" y="40" font-size="16" fill="#5f6b7a" text-anchor="start" font-weight="bold">v4.0</text>
+<rect x="20" y="55" width="250" height="50" rx="6" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.5"/>
+<text x="145" y="86" font-size="14" fill="#1f2933" text-anchor="middle" font-weight="normal">パーティションのデータ量</text>
+<line x1="275" y1="80" x2="365" y2="80" stroke="#5f6b7a" stroke-width="2" marker-end="url(#ah)"/>
+<text x="320" y="70" font-size="13" fill="#5f6b7a" text-anchor="middle" font-weight="normal">÷ 約 1 GB</text>
+<rect x="370" y="55" width="160" height="50" rx="6" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.5"/>
+<text x="450" y="86" font-size="14" fill="#1f2933" text-anchor="middle" font-weight="bold">バケット数</text>
+<text x="20" y="150" font-size="16" fill="#2f6fd6" text-anchor="start" font-weight="bold">v4.1 以降</text>
+<rect x="20" y="165" width="250" height="60" rx="6" fill="#dbe7fb" stroke="#2f6fd6" stroke-width="1.5"/>
+<text x="145" y="200" font-size="13" fill="#1f2933" text-anchor="middle" font-weight="normal">CN 数（増設予定を含む）</text>
+<line x1="275" y1="195" x2="365" y2="195" stroke="#2f6fd6" stroke-width="2" marker-end="url(#ah)"/>
+<text x="320" y="185" font-size="13" fill="#2f6fd6" text-anchor="middle" font-weight="normal">× 2 以上</text>
+<rect x="370" y="170" width="160" height="50" rx="6" fill="#dbe7fb" stroke="#2f6fd6" stroke-width="1.5"/>
+<text x="450" y="201" font-size="14" fill="#1f2933" text-anchor="middle" font-weight="bold">バケット数</text>
+<line x1="535" y1="195" x2="585" y2="195" stroke="#2f6fd6" stroke-width="2" marker-end="url(#ah)"/>
+<rect x="590" y="170" width="290" height="50" rx="6" fill="#dff3e6" stroke="#2e9d5b" stroke-width="1.5"/>
+<text x="735" y="201" font-size="13" fill="#1f2933" text-anchor="middle" font-weight="normal">タブレットサイズ：10–50 GB、最大 100 GB</text>
+</svg>

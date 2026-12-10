@@ -374,7 +374,15 @@ final class SamplingPredicateGate {
      * ({@link #restoredBy}).
      */
     static boolean literalReadBackDifferently(Expr expr, ConnectContext context) {
-        return readBackDifferently(expr, /*parent*/ null, /*childIndex*/ -1, context.getSessionVariable().getSqlMode());
+        return literalReadBackDifferently(expr, context.getSessionVariable().getSqlMode());
+    }
+
+    /**
+     * {@link #literalReadBackDifferently(Expr, ConnectContext)} for a sampler that parses in {@code sqlMode} rather than
+     * in the sql_mode a live session holds now.
+     */
+    static boolean literalReadBackDifferently(Expr expr, long sqlMode) {
+        return readBackDifferently(expr, /*parent*/ null, /*childIndex*/ -1, sqlMode);
     }
 
     private static boolean readBackDifferently(Expr expr, Expr parent, int childIndex, long sqlMode) {
@@ -459,9 +467,19 @@ final class SamplingPredicateGate {
      * Renders the predicate to re-parseable SQL.
      *
      * <p>Callers should only invoke this after {@link #isDeterministicAndSafe} has returned
-     * {@code true}.
+     * {@code true}. No caller hands it a column name holding a backtick
+     * ({@link #readsBackAsAnotherName}).
      */
     static String toSql(Expr wherePredicate) {
         return AstToSQLBuilder.toSQL(wherePredicate);
+    }
+
+    /**
+     * Whether {@code columnName} cannot be spelled in the SQL the sampler re-parses. The parser drops every
+     * backtick of a quoted identifier, doubled or not, so a name holding one would bind to another column or
+     * to none. A route declines a column whose name this accepts instead of rendering it.
+     */
+    static boolean readsBackAsAnotherName(String columnName) {
+        return columnName.indexOf('`') >= 0;
     }
 }

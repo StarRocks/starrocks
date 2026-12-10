@@ -382,6 +382,9 @@ private:
                 }
             }
             inverted_index_iterators.clear();
+            // Filled by the inverted-index stage from the predicates it erased. A reused scan that skips that
+            // stage keeps the full predicate tree, so it must not prune those predicates' columns.
+            prune_cols_candidate_by_inverted_index.clear();
             has_fallback_predicates = false;
             has_inverted_index = false;
         }
@@ -391,6 +394,8 @@ private:
     Status _init_internal();
     Status _init_reused_scan();
     Status _init_scan_range_and_context();
+    Status _init_key_scan_range();
+    Status _filter_scan_range_and_init_context();
     Status _try_to_update_ranges_by_runtime_filter();
     Status _do_get_next(Chunk* result, vector<rowid_t>* rowid);
 
@@ -503,10 +508,14 @@ private:
     Status _init_inverted_index_iterators();
 
     Status _apply_inverted_index();
-    // Wrap MATCH predicates living inside OR subtrees of the predicate tree
-    // with `InvertedIndexFallbackPredicate`, so OR evaluation can fall back to
-    // a per-row bitmap lookup using the rowid captured during scan.
-    Status _wrap_or_match_predicates_for_fallback();
+    // Answer the OR subtrees of the predicate tree with the inverted index. Each
+    // MATCH inside an OR subtree is wrapped with `InvertedIndexFallbackPredicate`,
+    // which carries its row bitmap. A subtree whose leaves are all such MATCHes is
+    // resolved by combining the bitmaps: `row_bitmap` is narrowed to its rows and
+    // the subtree is dropped. A subtree mixing in other predicates narrows
+    // `row_bitmap` where it can and stays in the tree; its MATCH leaves then look
+    // up their bitmaps per row through the rowid captured during scan.
+    Status _apply_inverted_index_to_or_predicates(roaring::Roaring* row_bitmap);
 
     Status _read(Chunk* chunk, vector<rowid_t>* rowid, size_t n, bool predicate_col_late_materialize_read);
 
@@ -620,6 +629,10 @@ private:
     BitmapIndexEvaluator _bitmap_index_evaluator;
     // delete predicates
     std::map<ColumnId, ColumnOrPredicate> _del_predicates;
+    // True once the inverted index has answered some predicates and erased them from the tree: _scan_range
+    // then carries their filtering, so the vector stage must treat it as pre-narrowed even when no residual
+    // predicate is left.
+    bool _gin_resolved_predicates = false;
     // True for a vector (ANN) query on a table carrying non-PK delete predicates: the delete survivors are
     // folded into _scan_range up front by _apply_del_predicate, so the ANN search, the PRE gates and the
     // exact rescan see live rows only. It also tells the read loop to skip its (now redundant) per-chunk
@@ -1139,23 +1152,41 @@ Status SegmentIterator::_init_internal() {
     _init_column_access_paths();
     RETURN_IF_ERROR(_init_ann_reader());
     RETURN_IF_ERROR(_check_low_cardinality_optimization());
+    // The rowid and key ranges need only the key columns. A lookup by key finds no rows in most of the segments it
+    // opens, so such a segment ends here, before the iterators of the other columns are opened and the read buffers
+    // are allocated. CACHE SELECT reads a segment even without rows, to warm the primary key index of the tablet,
+    // and a vector search has already set up its index reader above.
+    RETURN_IF_ERROR(_init_key_scan_range());
+    if (_scan_range.empty() && !_opts.lake_io_opts.cache_file_only && _vector_index_ctx == nullptr) {
+        return Status::EndOfFile("no rows in the key ranges");
+    }
     RETURN_IF_ERROR(_init_column_iterators<true>(_schema));
-    RETURN_IF_ERROR(_init_scan_range_and_context());
+    RETURN_IF_ERROR(_filter_scan_range_and_init_context());
 
     _one_time_setup_done = true;
     return Status::OK();
 }
 
 Status SegmentIterator::_init_scan_range_and_context() {
+    RETURN_IF_ERROR(_init_key_scan_range());
+    return _filter_scan_range_and_init_context();
+}
+
+// Narrows the scan range to the rowid range and the key ranges of the read, or to the prepared range.
+Status SegmentIterator::_init_key_scan_range() {
     // Use indexes and predicates to filter some data page.
     RETURN_IF_ERROR(_get_row_ranges_by_rowid_range());
     if (_opts.read_state_cache.scan_range != nullptr) {
         // The seed already folded every page filter into the prepared range; just apply it.
-        RETURN_IF_ERROR(_apply_precomputed_scan_range());
-    } else {
-        RETURN_IF_ERROR(_get_row_ranges_by_keys());
-        RETURN_IF_ERROR(_apply_tablet_range());
-        RETURN_IF_ERROR(_apply_task_range());
+        return _apply_precomputed_scan_range();
+    }
+    RETURN_IF_ERROR(_get_row_ranges_by_keys());
+    RETURN_IF_ERROR(_apply_tablet_range());
+    return _apply_task_range();
+}
+
+Status SegmentIterator::_filter_scan_range_and_init_context() {
+    if (_opts.read_state_cache.scan_range == nullptr) {
         bool apply_del_vec_after_all_index_filter = config::apply_del_vec_after_all_index_filter;
         if (!apply_del_vec_after_all_index_filter) {
             RETURN_IF_ERROR(_apply_del_vector());
@@ -1395,6 +1426,9 @@ Status SegmentIterator::_init_reused_scan() {
     if (_inverted_index_ctx) {
         _inverted_index_ctx->cleanup();
     }
+    // Describes the previous scan's predicate tree. A reused scan that reruns the inverted index sets it
+    // again; one that applies a prepared scan range skips that stage and must not inherit it.
+    _gin_resolved_predicates = false;
     // Rebuilt from the reuse-time delete predicates by _get_row_ranges_by_zone_map; that population uses
     // map::insert (no overwrite), so a stale entry would make _apply_del_predicate's prune use the old
     // predicate values. Clear it so the reused scan re-groups against the current predicates.
@@ -1680,10 +1714,11 @@ Status SegmentIterator::_get_row_ranges_by_vector_index() {
         matched_cardinality = matched.cardinality();
         RETURN_IF(_scan_range.empty(), Status::OK());
         pre_narrowed = true;
-    } else if (_del_predicate_preapplied) {
-        // Deletes already folded into _scan_range by _apply_del_predicate. Treat the live set as
-        // pre-narrowed so the short-circuit / count gates still guard a filtered-HNSW under-return on a
-        // small or sparse live set. (With a residual, the branch above already ran over the live range.)
+    } else if (_del_predicate_preapplied || _gin_resolved_predicates) {
+        // Deletes already folded into _scan_range by _apply_del_predicate, or the inverted index already
+        // narrowed _scan_range to the rows its erased predicates select. Treat the range as pre-narrowed so
+        // the short-circuit / count gates still guard a filtered-HNSW under-return on a small or sparse
+        // candidate set. (With a residual, the branch above already ran over the narrowed range.)
         matched = range2roaring(_scan_range);
         matched_cardinality = matched.cardinality();
         pre_narrowed = true;
@@ -2448,10 +2483,20 @@ Status SegmentIterator::_init_column_iterators(const Schema& schema) {
     }
 
     bool has_predicate = !_opts.pred_tree.empty();
-    _predicate_need_rewrite.resize(n, false);
+    // Never shrink it: the key columns are opened before the other columns, after the low cardinality check has
+    // sized it to the whole schema.
+    if (_predicate_need_rewrite.size() < n) {
+        _predicate_need_rewrite.resize(n, false);
+    }
     for (const FieldPtr& f : schema.fields()) {
         const ColumnId cid = f->id();
-        if (_column_iterators[cid] == nullptr) {
+        const bool open_iterator = _column_iterators[cid] == nullptr;
+        bool init_decoder = false;
+        if constexpr (check_global_dict) {
+            // A key column is already open, without a decoder, once the scan range has been narrowed by keys.
+            init_decoder = !_column_decoders[cid].has_iterator();
+        }
+        if (open_iterator) {
             bool check_dict_enc;
             if (_opts.global_dictmaps->count(cid)) {
                 // if cid has global dict encode
@@ -2470,11 +2515,13 @@ Status SegmentIterator::_init_column_iterators(const Schema& schema) {
             } else {
                 RETURN_IF_ERROR(_init_column_iterator_by_cid(cid, f->uid(), check_dict_enc));
             }
+        }
 
-            bool all_page_dict_encoded = _column_iterators[cid]->all_page_dict_encoded();
-            FAIL_POINT_TRIGGER_EXECUTE(segment_iterator_force_global_dict_encode, { all_page_dict_encoded = false; });
+        bool all_page_dict_encoded = _column_iterators[cid]->all_page_dict_encoded();
+        FAIL_POINT_TRIGGER_EXECUTE(segment_iterator_force_global_dict_encode, { all_page_dict_encoded = false; });
 
-            if constexpr (check_global_dict) {
+        if constexpr (check_global_dict) {
+            if (init_decoder) {
                 _column_decoders[cid].set_iterator(_column_iterators[cid].get());
                 _column_decoders[cid].set_all_page_dict_encoded(all_page_dict_encoded);
                 if (_opts.global_dictmaps->count(cid)) {
@@ -2482,10 +2529,11 @@ Status SegmentIterator::_init_column_iterators(const Schema& schema) {
                     _column_decoders[cid].check_global_dict();
                 }
             }
-
-            // turn off low cardinality if not all data pages are dict-encoded.
-            _predicate_need_rewrite[cid] &= all_page_dict_encoded;
         }
+
+        // turn off low cardinality if not all data pages are dict-encoded. A column opened by an earlier scan is checked
+        // again: a reused iterator whose last scan ended after the key lookup sets the flags again.
+        _predicate_need_rewrite[cid] &= all_page_dict_encoded;
     }
     VLOG(2) << fmt::format("init_column_iterators schema={}", schema.to_string());
     VLOG(2) << fmt::format("init_column_iterators predicate_need_rewrite: {}", fmt::join(_predicate_need_rewrite, ","));
@@ -5118,21 +5166,46 @@ Status SegmentIterator::_init_inverted_index_iterators() {
     return Status::OK();
 }
 
-Status SegmentIterator::_wrap_or_match_predicates_for_fallback() {
-    // Only OR subtrees need the per-row fallback. Immediate AND-children of the
-    // root keep the normal inverted-index filtering path.
+Status SegmentIterator::_apply_inverted_index_to_or_predicates(roaring::Roaring* row_bitmap) {
+    // Immediate AND-children of the root keep the normal inverted-index filtering path.
     if (!_opts.pred_tree.has_or_predicate()) {
         return Status::OK();
     }
 
-    OrMatchFallbackVisitor visitor{_inverted_index_ctx->inverted_index_iterators, _obj_pool,
-                                   &_inverted_index_ctx->rowid_buffer, &_inverted_index_ctx->has_fallback_predicates,
-                                   num_rows()};
+    const auto& iterators = _inverted_index_ctx->inverted_index_iterators;
+    std::unordered_set<ColumnId> erased_col_ids;
     auto root = _opts.pred_tree.release_root();
-    for (auto& or_child : root.compound_children()) {
-        RETURN_IF_ERROR(or_child.visit(visitor));
+    auto& or_children = root.compound_children();
+    for (auto it = or_children.begin(); it != or_children.end();) {
+        // Load the bitmap of every MATCH in this OR subtree from the inverted index.
+        bool child_has_fallback = false;
+        OrMatchFallbackVisitor visitor{iterators, _obj_pool, &_inverted_index_ctx->rowid_buffer, &child_has_fallback,
+                                       num_rows()};
+        RETURN_IF_ERROR(it->visit(visitor));
+
+        // Combine the bitmaps: union for OR, intersection for AND.
+        auto result = it->visit(OrMatchIndexEvaluator{});
+        if (result.rows.has_value()) {
+            *row_bitmap &= *result.rows;
+        }
+        if (result.exact) {
+            // The index answered the whole subtree; no row needs to evaluate it again.
+            it->visit(PredicateColumnIdCollector{&erased_col_ids});
+            it = or_children.erase(it);
+            _gin_resolved_predicates = true;
+            continue;
+        }
+        // Some leaf needs the column data: evaluate the subtree per row, the MATCH leaves
+        // reading their pre-loaded bitmaps.
+        _inverted_index_ctx->has_fallback_predicates |= child_has_fallback;
+        ++it;
     }
     _opts.pred_tree = PredicateTree::create(std::move(root));
+    for (ColumnId cid : erased_col_ids) {
+        if (!remaining_predicates_require_column(_opts.pred_tree, cid)) {
+            _inverted_index_ctx->prune_cols_candidate_by_inverted_index.insert(cid);
+        }
+    }
     return Status::OK();
 }
 
@@ -5146,10 +5219,9 @@ Status SegmentIterator::_apply_inverted_index() {
     }
     SCOPED_RAW_TIMER(&_opts.stats->gin_index_filter_ns);
 
-    RETURN_IF_ERROR(_wrap_or_match_predicates_for_fallback());
-
     roaring::Roaring row_bitmap = range2roaring(_scan_range);
     size_t input_rows = row_bitmap.cardinality();
+    RETURN_IF_ERROR(_apply_inverted_index_to_or_predicates(&row_bitmap));
     std::unordered_set<const ColumnPredicate*> erased_preds;
     std::unordered_set<ColumnId> erased_pred_col_ids;
 
@@ -5190,6 +5262,7 @@ Status SegmentIterator::_apply_inverted_index() {
     // ---------------------------------------------------------
     if (!erased_preds.empty()) {
         erase_column_pred_from_pred_tree(_opts.pred_tree, erased_preds);
+        _gin_resolved_predicates = true;
 
         for (const auto& cid : erased_pred_col_ids) {
             if (!remaining_predicates_require_column(_opts.pred_tree, cid)) {

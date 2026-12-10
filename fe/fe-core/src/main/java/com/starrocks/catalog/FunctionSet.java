@@ -1130,7 +1130,8 @@ public class FunctionSet {
             functionSet.addBuiltin(ScalarFunction.createBuiltinOperator(
                     ArithmeticExpr.Operator.INT_DIVIDE.getName(), Lists.newArrayList(t, t), t));
         }
-        for (Type t : Arrays.asList(DecimalType.DECIMAL32, DecimalType.DECIMAL64, DecimalType.DECIMAL128)) {
+        for (Type t : Arrays.asList(DecimalType.DECIMAL32, DecimalType.DECIMAL64, DecimalType.DECIMAL128,
+                DecimalType.DECIMAL256)) {
             functionSet.addBuiltin(ScalarFunction.createBuiltinOperator(
                     ArithmeticExpr.Operator.INT_DIVIDE.getName(), Lists.newArrayList(t, t), IntegerType.BIGINT));
         }

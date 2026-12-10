@@ -14,7 +14,6 @@
 
 package com.starrocks.connector.iceberg;
 
-import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.starrocks.catalog.Column;
@@ -36,10 +35,11 @@ import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
-import com.starrocks.sql.optimizer.operator.scalar.SubfieldOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
-import com.starrocks.type.AnyStructType;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsDeadline;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.type.Type;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.AppendFiles;
@@ -63,7 +63,9 @@ import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.ParallelIterable;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
@@ -94,6 +96,20 @@ public class IcebergManifestCacheStatsTest extends TableTestBase {
     private static final String DB_NAME = "db";
     private static final String TABLE_NAME = "ta";
     private static final int FILES = 8;
+
+    private long previousBudget;
+
+    // No limit: a manifest not in the cache is read from storage, so the non-caching catalog serves as the oracle.
+    @BeforeEach
+    public void readManifestsFromStorage() {
+        previousBudget = Config.external_scan_stats_planning_budget_ms;
+        Config.external_scan_stats_planning_budget_ms = -1;
+    }
+
+    @AfterEach
+    public void restoreBudget() {
+        Config.external_scan_stats_planning_budget_ms = previousBudget;
+    }
 
     private CachingIcebergCatalog newCatalog(Map<String, String> extraProperties) {
         Map<String, String> properties = new HashMap<>(DEFAULT_CONFIG);
@@ -646,8 +662,13 @@ public class IcebergManifestCacheStatsTest extends TableTestBase {
         context.setThreadLocalInfo();
         try {
             OptimizerContext optimizerContext = OptimizerFactory.mockContext(context, new ColumnRefFactory());
-            Statistics statistics = metadata.getTableStatistics(optimizerContext, table, columns, null, predicate, -1,
-                    TvrTableSnapshot.of(Optional.of(table.getNativeTable().currentSnapshot().snapshotId())));
+            ScanStatsRequest request = new ScanStatsRequest(optimizerContext, CATALOG_NAME, table, columns, List.of(),
+                    predicate, -1, TvrTableSnapshot.of(Optional.of(table.getNativeTable().currentSnapshot().snapshotId())));
+            ScanStatsPlan plan = metadata.planFileStatistics(request);
+            Statistics statistics = plan == null ? null : plan.collect().apply(ScanStatsDeadline.NONE);
+            if (statistics == null) {
+                throw new IllegalStateException("file-level statistics not collected");
+            }
             List<Object> result = new ArrayList<>();
             result.add(statistics.getOutputRowCount());
             columns.keySet().stream().sorted(Comparator.comparing(ColumnRefOperator::getName)).forEach(ref -> {
@@ -661,6 +682,22 @@ public class IcebergManifestCacheStatsTest extends TableTestBase {
         } finally {
             ConnectContext.remove();
         }
+    }
+
+    // Plans a scan of the table asking for the statistics of `statsColumns`: it fills the manifest cache, which the
+    // statistics path only reads.
+    private static void planScan(IcebergMetadata metadata, IcebergTable table, Set<String> statsColumns) {
+        IcebergGetRemoteFilesParams params = (IcebergGetRemoteFilesParams) IcebergGetRemoteFilesParams.newBuilder()
+                .setAllParams(IcebergTableMORParams.EMPTY)
+                .setParams(IcebergMORParams.EMPTY)
+                .setTableVersionRange(TvrTableSnapshot.of(
+                        Optional.of(table.getNativeTable().currentSnapshot().snapshotId())))
+                .setPredicate(ConstantOperator.TRUE)
+                .setEnableColumnStats(true)
+                .setFieldNames(new ArrayList<>(statsColumns))
+                .setStatsColumnNames(statsColumns)
+                .build();
+        metadata.getRemoteFiles(table, params);
     }
 
     private static Map<ColumnRefOperator, Column> columnRefs(String... names) {
@@ -690,24 +727,19 @@ public class IcebergManifestCacheStatsTest extends TableTestBase {
         CachingIcebergCatalog catalog = newCatalog(Map.of());
         IcebergHiveCatalog nonCaching = new IcebergHiveCatalog(CATALOG_NAME, new Configuration(), DEFAULT_CONFIG);
 
-        TvrTableSnapshot version = TvrTableSnapshot.of(Optional.of(table.currentSnapshot().snapshotId()));
-        Assertions.assertEquals(Set.of("a", "b", "s", "d"), statsMetadata(catalog).statsColumnNamesServedFromCache(
-                icebergTable, columns.values(), null, version, null));
-        Assertions.assertNull(statsMetadata(nonCaching).statsColumnNamesServedFromCache(
-                icebergTable, columns.values(), null, version, null));
-
         List<ScalarOperator> predicates = Arrays.asList(null, greaterEqual(columns, "a", 10));
         List<List<Object>> expected = new ArrayList<>();
         for (ScalarOperator predicate : predicates) {
             expected.add(columnStatistics(statsMetadata(nonCaching), icebergTable, columns, predicate, true));
         }
-        // a >= 10 keeps files 5..7 only
-        Assertions.assertEquals(30.0, expected.get(1).get(0));
+        // a >= 10 is on a column, not a partition: it is left to the selectivity of all the counted rows
+        Assertions.assertEquals(80.0, expected.get(1).get(0));
         for (int i = 0; i < predicates.size(); i++) {
             Assertions.assertEquals(expected.get(i),
                     columnStatistics(statsMetadata(catalog), icebergTable, columns, predicates.get(i), true));
         }
-        // With the manifests gone, only the cache can serve the statistics.
+        // Once a scan has filled the cache, it serves the statistics: the manifests are not read again.
+        planScan(statsMetadata(catalog), icebergTable, Set.of("a", "b", "s", "d"));
         for (ManifestFile manifest : table.currentSnapshot().allManifests(table.io())) {
             table.io().deleteFile(manifest.path());
         }
@@ -729,10 +761,10 @@ public class IcebergManifestCacheStatsTest extends TableTestBase {
         Assertions.assertEquals(List.of("s0", "s7z"), ((List<?>) all.get(5)).subList(3, 5));
     }
 
-    // A column the cache does not keep in every manifest sends the path past the cache, requesting all columns as
-    // before; the statistics do not change.
+    // A column the cache does not keep in every manifest sends the statistics past the cache, to the manifests; the
+    // statistics do not change.
     @Test
-    public void testColumnStatisticsNotKeptByCacheUseNonCachePath() {
+    public void testColumnStatisticsNotKeptByCacheStayUnknown() {
         String name = "t_colstats_limit";
         Table table = columnStatsTable(name);
         Map<ColumnRefOperator, Column> columns = columnRefs("a", "c");
@@ -740,25 +772,22 @@ public class IcebergManifestCacheStatsTest extends TableTestBase {
         CachingIcebergCatalog catalog = newCatalog(
                 Map.of(IcebergCatalogProperties.ICEBERG_MANIFEST_CACHE_STATISTICS_MAX_COLUMNS, "2"));
         IcebergHiveCatalog nonCaching = new IcebergHiveCatalog(CATALOG_NAME, new Configuration(), DEFAULT_CONFIG);
-        TvrTableSnapshot version = TvrTableSnapshot.of(Optional.of(table.currentSnapshot().snapshotId()));
-
-        Assertions.assertEquals(Set.of("a"), statsMetadata(catalog).statsColumnNamesServedFromCache(
-                icebergTable, columnRefs("a").values(), null, version, null));
-        Assertions.assertNull(statsMetadata(catalog).statsColumnNamesServedFromCache(
-                icebergTable, columns.values(), null, version, null));
-        Assertions.assertEquals(columnStatistics(statsMetadata(nonCaching), icebergTable, columns, null, true),
-                columnStatistics(statsMetadata(catalog), icebergTable, columns, null, true));
-
-        // it reads the manifests even with a warm cache, so it fails without them, while a covered column set is
-        // still served from the cache
+        // a scan of a covered column set fills the cache
+        planScan(statsMetadata(catalog), icebergTable, Set.of("a"));
         List<Object> onlyA = columnStatistics(statsMetadata(catalog), icebergTable, columnRefs("a"), null, true);
+        Assertions.assertEquals(onlyA,
+                columnStatistics(statsMetadata(nonCaching), icebergTable, columnRefs("a"), null, true));
+
+        // a keeps its bounds from the cache; c, whose statistics the cache does not keep, stays unknown
+        List<Object> both = columnStatistics(statsMetadata(catalog), icebergTable, columns, null, true);
+        Assertions.assertEquals(onlyA.get(1), both.get(1));
+        Assertions.assertEquals(ColumnStatistic.StatisticType.UNKNOWN, ((List<?>) both.get(2)).get(8));
+
+        // served from the cache alone: the manifests are not read
         for (ManifestFile manifest : table.currentSnapshot().allManifests(table.io())) {
             table.io().deleteFile(manifest.path());
         }
-        Assertions.assertThrows(Exception.class,
-                () -> columnStatistics(statsMetadata(catalog), icebergTable, columns, null, true));
-        Assertions.assertEquals(onlyA,
-                columnStatistics(statsMetadata(catalog), icebergTable, columnRefs("a"), null, true));
+        Assertions.assertEquals(both, columnStatistics(statsMetadata(catalog), icebergTable, columns, null, true));
     }
 
     // A partitioned table: the bucket source is in the cache keep-set, id ranks within the limit.
@@ -770,9 +799,7 @@ public class IcebergManifestCacheStatsTest extends TableTestBase {
         CachingIcebergCatalog catalog = newCatalog(Map.of());
         IcebergHiveCatalog nonCaching = new IcebergHiveCatalog(CATALOG_NAME, new Configuration(), DEFAULT_CONFIG);
 
-        Assertions.assertEquals(Set.of("id", "data"), statsMetadata(catalog).statsColumnNamesServedFromCache(
-                icebergTable, columns.values(), null,
-                TvrTableSnapshot.of(Optional.of(mockedNativeTableA.currentSnapshot().snapshotId())), null));
+        planScan(statsMetadata(catalog), icebergTable, Set.of("id", "data"));
         List<Object> expected = columnStatistics(statsMetadata(nonCaching), icebergTable, columns, null, true);
         for (int round = 0; round < 2; round++) {
             Assertions.assertEquals(expected, columnStatistics(statsMetadata(catalog), icebergTable, columns, null, true));
@@ -780,69 +807,17 @@ public class IcebergManifestCacheStatsTest extends TableTestBase {
         Assertions.assertEquals(List.of("id", 0.0, 79.0), ((List<?>) expected.get(2)).subList(0, 3));
     }
 
-    // With the switch off (the default) and the table above the small-table limit, the columns stay UNKNOWN and
-    // nothing is planned for statistics.
+    // With the switch off (the default) the file-level statistics count the rows only: the columns stay UNKNOWN.
     @Test
     public void testColumnStatisticsOffKeepsColumnsUnknown() {
-        long saved = Config.iceberg_column_statistics_auto_max_data_files;
-        Config.iceberg_column_statistics_auto_max_data_files = 0;
-        try {
-            String name = "t_colstats_off";
-            Table table = columnStatsTable(name);
-            Map<ColumnRefOperator, Column> columns = columnRefs("a");
-            IcebergTable icebergTable = srTable(table, name, new ArrayList<>(columns.values()));
-            List<Object> stats =
-                    columnStatistics(statsMetadata(newCatalog(Map.of())), icebergTable, columns, null, false);
-            Assertions.assertEquals(80.0, stats.get(0));
-            Assertions.assertEquals(ColumnStatistic.StatisticType.UNKNOWN, ((List<?>) stats.get(1)).get(8));
-        } finally {
-            Config.iceberg_column_statistics_auto_max_data_files = saved;
-        }
-    }
-
-    // The fields a pushed-down predicate prunes files on count toward the cache coverage: a struct subfield that the
-    // cache does not keep sends the path past the cache, so it prunes the same files as before.
-    @Test
-    public void testPredicateFieldsCountTowardCacheCoverage() {
-        String name = "t_nested";
-        Schema schema = new Schema(List.of(
-                Types.NestedField.optional(1, "a", Types.IntegerType.get()),
-                Types.NestedField.optional(2, "st", Types.StructType.of(
-                        Types.NestedField.optional(3, "x", Types.IntegerType.get())))));
-        Table table = create(schema, PartitionSpec.unpartitioned(), name, 2);
-        AppendFiles append = table.newAppend();
-        for (int i = 0; i < FILES; i++) {
-            append.appendFile(DataFiles.builder(PartitionSpec.unpartitioned())
-                    .withPath("/path/to/" + name + "-" + i + ".parquet")
-                    .withFileSizeInBytes(10)
-                    .withRecordCount(10)
-                    .withMetrics(new Metrics(10L, null, Map.of(1, 10L, 3, 10L), Map.of(1, 0L, 3, 0L), null,
-                            Map.of(1, id(i), 3, id(10 * i)), Map.of(1, id(i), 3, id(10 * i + 9))))
-                    .build());
-        }
-        append.commit();
+        String name = "t_colstats_off";
+        Table table = columnStatsTable(name);
         Map<ColumnRefOperator, Column> columns = columnRefs("a");
         IcebergTable icebergTable = srTable(table, name, new ArrayList<>(columns.values()));
-        // the cache keeps the statistics of one column: a
-        CachingIcebergCatalog catalog = newCatalog(
-                Map.of(IcebergCatalogProperties.ICEBERG_MANIFEST_CACHE_STATISTICS_MAX_COLUMNS, "1"));
-        IcebergHiveCatalog nonCaching = new IcebergHiveCatalog(CATALOG_NAME, new Configuration(), DEFAULT_CONFIG);
-        TvrTableSnapshot version = TvrTableSnapshot.of(Optional.of(table.currentSnapshot().snapshotId()));
-        ColumnRefOperator st = new ColumnRefOperator(10, AnyStructType.ANY_STRUCT, "st", true);
-        ScalarOperator onSubfield = new BinaryPredicateOperator(BinaryType.EQ,
-                new SubfieldOperator(st, INT, ImmutableList.of("x")), ConstantOperator.createInt(25));
-
-        Assertions.assertEquals(Set.of("a"), statsMetadata(catalog).statsColumnNamesServedFromCache(
-                icebergTable, columns.values(), greaterEqual(columns, "a", 2), version, null));
-        Assertions.assertNull(statsMetadata(catalog).statsColumnNamesServedFromCache(
-                icebergTable, columns.values(), onSubfield, version, null));
-        List<Object> expected = columnStatistics(statsMetadata(nonCaching), icebergTable, columns, onSubfield, true);
-        // st.x = 25 keeps file 2 only
-        Assertions.assertEquals(10.0, expected.get(0));
-        for (int round = 0; round < 2; round++) {
-            Assertions.assertEquals(expected,
-                    columnStatistics(statsMetadata(catalog), icebergTable, columns, onSubfield, true));
-        }
+        List<Object> stats =
+                columnStatistics(statsMetadata(newCatalog(Map.of())), icebergTable, columns, null, false);
+        Assertions.assertEquals(80.0, stats.get(0));
+        Assertions.assertEquals(ColumnStatistic.StatisticType.UNKNOWN, ((List<?>) stats.get(1)).get(8));
     }
 
     // The cache truncates STRING bounds to 16 characters, as Iceberg's default metrics mode does. Longer bounds (a
@@ -869,8 +844,8 @@ public class IcebergManifestCacheStatsTest extends TableTestBase {
 
         List<?> exact = (List<?>) columnStatistics(statsMetadata(nonCaching), icebergTable, columns, null, true).get(1);
         Assertions.assertEquals(List.of(longMin, longMax), exact.subList(3, 5));
-        // the first query fills the cache, the second one is served from it
-        columnStatistics(statsMetadata(catalog), icebergTable, columns, null, true);
+        // a scan fills the cache, the statistics are served from it
+        planScan(statsMetadata(catalog), icebergTable, Set.of("s"));
         List<Object> cached = columnStatistics(statsMetadata(catalog), icebergTable, columns, null, true);
         List<?> truncated = (List<?>) cached.get(1);
         Assertions.assertEquals(longMin.substring(0, 16), truncated.get(3));
@@ -879,10 +854,10 @@ public class IcebergManifestCacheStatsTest extends TableTestBase {
         Assertions.assertEquals(exact.subList(5, 9), truncated.subList(5, 9));
     }
 
-    // The CBO statistics request and the min/max scan of `SELECT max(id)` share a planning key; when the statistics
-    // request plans first, the min/max scan reuses its tasks, which must keep the file statistics it needs.
+    // The statistics request plans no files: the min/max scan of `SELECT max(id)` planned after it plans its own
+    // tasks, with the file statistics it needs.
     @Test
-    public void testMinMaxScanReusingStatisticsTasksKeepsFileStats() {
+    public void testMinMaxScanAfterStatisticsKeepsFileStats() {
         appendFiles(mockedNativeTableA);
         Map<ColumnRefOperator, Column> columns = columnRefs("id");
         IcebergTable icebergTable = srTable(mockedNativeTableA, TABLE_NAME, new ArrayList<>(columns.values()));
@@ -905,8 +880,6 @@ public class IcebergManifestCacheStatsTest extends TableTestBase {
             tasks.add(((IcebergRemoteFileInfo) source.getOutput()).getFileScanTask());
         }
         Assertions.assertEquals(FILES, tasks.size());
-        // reused from the statistics request
-        tasks.forEach(task -> Assertions.assertInstanceOf(IcebergSplitScanTask.class, task));
         Assertions.assertEquals(List.of(Map.of(1, id(70)), Map.of(1, id(79))),
                 statsByFile(tasks).get("/path/to/data-id-7.parquet").subList(0, 2));
     }

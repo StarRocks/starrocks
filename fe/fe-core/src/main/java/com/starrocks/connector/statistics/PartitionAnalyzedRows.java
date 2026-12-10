@@ -22,9 +22,11 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.statistics.scan.PartitionRowsEstimate;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -32,6 +34,10 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.OptionalDouble;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
 /**
  * The rows a scan of a partitioned external table reads, estimated from the ANALYZE rows of its partitions instead
@@ -54,9 +60,9 @@ public final class PartitionAnalyzedRows {
     }
 
     /**
-     * Whether {@link #estimate} accounts for this conjunct in its row count, so the optimizer must not apply its
-     * selectivity again: a comparison (<, <=, >, >=, =) or an IN list of constants on a partition source column.
-     * A string column is handled for = and IN only.
+     * Whether {@link #estimate} can account for this conjunct in its row count: a comparison (<, <=, >, >=, =) or an
+     * IN list of constants on a partition source column. A string column is handled for = and IN only. Whether it
+     * does is told by the estimate's applied conjuncts.
      */
     public static boolean isHandled(ScalarOperator conjunct, Set<String> partitionColumns) {
         return constraintOf(conjunct, partitionColumns) != null;
@@ -220,71 +226,80 @@ public final class PartitionAnalyzedRows {
     }
 
     /**
-     * The rows the handled conjuncts leave, or NaN when the per-partition rows cannot answer: no conjunct is
-     * handled, a handled column has no summary, the summaries do not cover the same partitions or do not add up to
-     * the column's row count (a SAMPLE analysis, or rows collected at different times), a bound reaches into
-     * partitions the table has but ANALYZE has not seen, or no analyzed partition matches.
+     * The rows the handled conjuncts leave, or null when the per-partition rows cannot answer: no conjunct is
+     * handled, no handled column has a usable summary, a bound reaches into partitions the table has but ANALYZE has
+     * not seen, or no analyzed partition matches.
      *
-     * @param partitionColumns every column the table is partitioned by (lower-cased): a conjunct on any of them is
-     *                         accounted for, so each needs a summary in {@code stats}
+     * <p>A handled column is used only when its summary covers the analyzed partitions in full (it adds up to the
+     * column's row count, which a SAMPLE analysis of a column's values does not) and covers the same partitions as
+     * the other columns used. When the handled columns' summaries disagree (an identity column collected from the
+     * partition metadata over every partition, a transformed one sampled over a few), the largest group of columns
+     * that agree is used, the one over more partitions first; the conjuncts on the other columns are not in the
+     * estimate's applied conjuncts, and the optimizer estimates their selectivity as without per-partition rows.
+     *
+     * @param partitionColumns every column the table is partitioned by (lower-cased)
      * @param stats the cached statistics of the partition columns that have some, by lower-cased column name
      * @param tableRanges the value range the table's current partitions cover, by lower-cased column name
      * @param granules {@link com.starrocks.catalog.Table#getPartitionColumnGranules}
      * @param scanRowCount the row count the scan would be planned with, NaN when unknown: a summary that adds up
      *                     to less was collected before rows the scan's statistics already know about
      */
-    public static double estimate(List<ScalarOperator> conjuncts, Set<String> partitionColumns,
-                                  Map<String, ConnectorTableColumnStats> stats,
-                                  Map<String, Pair<Double, Double>> tableRanges, Map<String, Double> granules,
-                                  double scanRowCount) {
+    public static PartitionRowsEstimate estimate(List<ScalarOperator> conjuncts, Set<String> partitionColumns,
+                                                 Map<String, ConnectorTableColumnStats> stats,
+                                                 Map<String, Pair<Double, Double>> tableRanges,
+                                                 Map<String, Double> granules, double scanRowCount) {
+        return estimate(conjuncts, partitionColumns, stats, tableRanges, granules, scanRowCount,
+                columns -> TableChangesSince.UNKNOWN);
+    }
+
+    /**
+     * {@link #estimate(List, Set, Map, Map, Map, double)} that also knows what the table version holds beyond the
+     * version ANALYZE read, as the table format tells it for the columns used.
+     * <ul>
+     *   <li>{@link TableChangesSince#isUnchanged() unchanged}: no partition was added since ANALYZE, so a bound past
+     *       or between the analyzed partitions selects nothing more, and a table partitioned by several columns can
+     *       be answered (otherwise a partition added inside every column's analyzed values would go unnoticed).</li>
+     *   <li>{@link TableChangesSince#appendedRows() appended}: a bound that may reach a partition ANALYZE has not seen,
+     *       and still meets the table's current range, adds the appended rows (an upper bound of what it can select
+     *       there) to the analyzed partitions' share.</li>
+     * </ul>
+     *
+     * @param changesSince what the table holds beyond the ANALYZE of the given (lower-cased) columns
+     */
+    public static PartitionRowsEstimate estimate(List<ScalarOperator> conjuncts, Set<String> partitionColumns,
+                                                 Map<String, ConnectorTableColumnStats> stats,
+                                                 Map<String, Pair<Double, Double>> tableRanges,
+                                                 Map<String, Double> granules, double scanRowCount,
+                                                 Function<Set<String>, TableChangesSince> changesSince) {
         List<Constraint> constraints = new ArrayList<>();
+        Map<String, List<ScalarOperator>> handledByColumn = new HashMap<>();
         for (ScalarOperator conjunct : conjuncts) {
             Constraint constraint = constraintOf(conjunct, partitionColumns);
             if (constraint != null) {
                 constraints.add(constraint);
+                handledByColumn.computeIfAbsent(constraint.column, column -> new ArrayList<>()).add(conjunct);
             }
         }
         if (constraints.isEmpty()) {
-            return Double.NaN;
+            return null;
         }
         constraints = mergeConstraints(constraints);
         if (constraints == null) {
-            return Double.NaN;
+            return null;
         }
-
-        // every handled column needs a summary of the right kind, over the same partitions
-        Map<String, ConnectorPartitionSummary> summaries = new java.util.HashMap<>();
-        ConnectorPartitionSummary reference = null;
-        for (Constraint constraint : constraints) {
-            ConnectorTableColumnStats columnStats = stats.get(constraint.column);
-            ConnectorPartitionSummary summary = columnStats == null ? null : columnStats.getPartitionSummary();
-            if (summary == null || summary.isString() != constraint.isString
-                    || summary.totalRowCount() != columnStats.getRowCount()
-                    || summary.totalRowCount() < scanRowCount) {
-                return Double.NaN;
-            }
-            if (reference == null) {
-                reference = summary;
-            } else if (summary.size() != reference.size() || summary.getFingerprint() != reference.getFingerprint()) {
-                return Double.NaN;
-            }
-            summaries.put(constraint.column, summary);
+        Map<String, ConnectorPartitionSummary> summaries = usableSummaries(constraints, stats, scanRowCount);
+        if (summaries.isEmpty()) {
+            return null;
         }
-
-        // summaries loaded at different times (a column analyzed again alone) can cover the same partitions with
-        // different row counts, and the row count of each partition comes from one of them
-        for (ConnectorPartitionSummary summary : summaries.values()) {
-            for (int i = 0; i < reference.size(); i++) {
-                if (summary.rowCount(i) != reference.rowCount(i)) {
-                    return Double.NaN;
-                }
-            }
-        }
-        for (Constraint constraint : constraints) {
-            if (!isComparable(constraint, summaries.get(constraint.column))) {
-                return Double.NaN;
-            }
-        }
+        constraints = constraints.stream().filter(constraint -> summaries.containsKey(constraint.column))
+                .collect(Collectors.toList());
+        ConnectorPartitionSummary reference = summaries.get(constraints.get(0).column);
+        Set<String> covered = new TreeSet<>(summaries.keySet());
+        // the conjuncts themselves, in predicate order: only those on the columns used are in the row count
+        List<ScalarOperator> applied = new ArrayList<>();
+        covered.forEach(column -> applied.addAll(handledByColumn.get(column)));
+        applied.sort(Comparator.comparingInt(conjunct -> indexOf(conjuncts, conjunct)));
+        TableChangesSince changes = changesSince.apply(covered);
 
         // every point is looked up in every partition: bound the work of a long IN list over many partitions
         long work = 0;
@@ -294,15 +309,28 @@ public final class PartitionAnalyzedRows {
             work += (long) points * summaries.get(constraint.column).size();
         }
         if (work > MAX_POINT_PARTITION_COMPARISONS) {
-            return Double.NaN;
+            return null;
         }
-        for (Constraint constraint : constraints) {
-            ConnectorPartitionSummary summary = summaries.get(constraint.column);
-            double granule = granules.getOrDefault(constraint.column, 0.0);
-            if (constraint.isString ? !stringPointsCovered(constraint, summary)
-                    : !numericCovered(constraint, summary.spans(granule, constraint.isDate, constraint.isIntegral),
-                            tableRanges.get(constraint.column))) {
-                return Double.NaN;
+        boolean unchanged = changes.isUnchanged();
+        long addedRows = changes.appendedRows();
+        // one granule per column the table is partitioned by
+        if (granules.size() > 1 && !unchanged) {
+            return null;
+        }
+        boolean reachesUnanalyzed = false;
+        if (!unchanged) {
+            for (Constraint constraint : constraints) {
+                ConnectorPartitionSummary summary = summaries.get(constraint.column);
+                double granule = granules.getOrDefault(constraint.column, 0.0);
+                if (constraint.isString ? !stringPointsCovered(constraint, summary)
+                        : !numericCovered(constraint, summary.spans(granule, constraint.isDate, constraint.isIntegral),
+                                tableRanges.get(constraint.column))) {
+                    reachesUnanalyzed = true;
+                }
+            }
+            // rows appended since can only be selected by a predicate that still meets the table's current range
+            if (reachesUnanalyzed && (addedRows <= 0 || !meetsTableRanges(constraints, tableRanges))) {
+                return null;
             }
         }
 
@@ -329,7 +357,95 @@ public final class PartitionAnalyzedRows {
                 total += Math.max(rows, 1);
             }
         }
-        return total > 0 ? total : Double.NaN;
+        if (reachesUnanalyzed) {
+            total += addedRows;
+        }
+        if (total > 0) {
+            return new PartitionRowsEstimate(total, applied, covered, reachesUnanalyzed);
+        }
+        // no analyzed partition matches: with no write since ANALYZE, nothing else can either
+        return unchanged ? new PartitionRowsEstimate(1, applied, covered, false) : null;
+    }
+
+    /**
+     * The summaries of the handled columns the estimate uses, by column: those of the right kind that add up to the
+     * column's row count and compare exactly with the constraint, and of these the largest group over the same
+     * partitions (the one over more partitions first, then by column name). Empty when no column can be used.
+     */
+    private static Map<String, ConnectorPartitionSummary> usableSummaries(List<Constraint> constraints,
+                                                                          Map<String, ConnectorTableColumnStats> stats,
+                                                                          double scanRowCount) {
+        Map<String, ConnectorPartitionSummary> usable = new TreeMap<>();
+        for (Constraint constraint : constraints) {
+            ConnectorTableColumnStats columnStats = stats.get(constraint.column);
+            ConnectorPartitionSummary summary = columnStats == null ? null : columnStats.getPartitionSummary();
+            if (summary != null && summary.isString() == constraint.isString
+                    && summary.totalRowCount() == columnStats.getRowCount()
+                    && !(summary.totalRowCount() < scanRowCount)
+                    && isComparable(constraint, summary)) {
+                usable.put(constraint.column, summary);
+            }
+        }
+        Map<String, ConnectorPartitionSummary> best = Map.of();
+        for (ConnectorPartitionSummary reference : usable.values()) {
+            Map<String, ConnectorPartitionSummary> group = new TreeMap<>();
+            usable.forEach((column, summary) -> {
+                if (samePartitions(summary, reference)) {
+                    group.put(column, summary);
+                }
+            });
+            if (group.size() > best.size() || (group.size() == best.size() && !best.isEmpty()
+                    && reference.size() > best.values().iterator().next().size())) {
+                best = group;
+            }
+        }
+        return best;
+    }
+
+    private static int indexOf(List<ScalarOperator> conjuncts, ScalarOperator conjunct) {
+        for (int i = 0; i < conjuncts.size(); i++) {
+            if (conjuncts.get(i) == conjunct) {
+                return i;
+            }
+        }
+        return conjuncts.size();
+    }
+
+    // Summaries loaded at different times (a column analyzed again alone) can cover the same partitions with
+    // different row counts, and the row count of each partition comes from one of them.
+    private static boolean samePartitions(ConnectorPartitionSummary summary, ConnectorPartitionSummary reference) {
+        if (summary == reference) {
+            return true;
+        }
+        if (summary.size() != reference.size() || summary.getFingerprint() != reference.getFingerprint()) {
+            return false;
+        }
+        for (int i = 0; i < reference.size(); i++) {
+            if (summary.rowCount(i) != reference.rowCount(i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Whether every numeric constraint can select a value inside the table's current range of its column (a column
+    // without a known range can). A string constraint has no range to check.
+    private static boolean meetsTableRanges(List<Constraint> constraints, Map<String, Pair<Double, Double>> ranges) {
+        for (Constraint constraint : constraints) {
+            Pair<Double, Double> range = ranges.get(constraint.column);
+            if (constraint.isString || range == null) {
+                continue;
+            }
+            if (constraint.points != null) {
+                if (Arrays.stream(constraint.points).noneMatch(p -> p >= range.first && p <= range.second)) {
+                    return false;
+                }
+            } else if ((constraint.loOpen ? constraint.lo >= range.second : constraint.lo > range.second)
+                    || (constraint.hiOpen ? constraint.hi <= range.first : constraint.hi < range.first)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // A double tells integers apart up to 2^53, and ANALYZE keeps a character column's min / max cut to a prefix:

@@ -57,7 +57,9 @@ public final class IcebergPartitionSourceRanges {
 
     // Per partition source column (lower-cased), the width in seconds of its finest partition in any spec: hour 3600,
     // day 86400, month 28 days, year 365 days (the shortest each can be); 0 for an identity or truncate field, whose
-    // partition values are exact. Empty unless every spec partitions by the same single column without a bucket.
+    // partition values are exact. Empty when any spec still read has a bucket field. With more than one column (several
+    // fields in a spec, or specs on different columns) the per-column ranges cannot see a partition added inside every
+    // column's analyzed values: PartitionAnalyzedRows then answers only for a version without rows added since ANALYZE.
     public static Map<String, Double> granules(IcebergTable icebergTable) {
         try {
             if (icebergTable.isUnPartitioned()) {
@@ -68,11 +70,6 @@ public final class IcebergPartitionSourceRanges {
             Map<String, Double> granules = new HashMap<>();
             Set<String> bucketed = new HashSet<>();
             for (PartitionSpec spec : nativeTable.specs().values()) {
-                // Several partition dimensions combine into partitions the per-column ranges cannot see: a new
-                // (tenant, day) inside both columns' analyzed values would go unnoticed. Only one is supported.
-                if (spec.fields().stream().filter(f -> !f.transform().isVoid()).count() > 1) {
-                    return Map.of();
-                }
                 for (PartitionField field : spec.fields()) {
                     String name = schema.findColumnName(field.sourceId());
                     if (name == null || name.contains(".") || field.transform().isVoid()) {
@@ -86,8 +83,8 @@ public final class IcebergPartitionSourceRanges {
                 }
             }
             // A bucket in any spec still being read holds values from the whole source range: its min / max cannot
-            // tell partitions apart. Specs partitioned by different columns are several dimensions over time.
-            return bucketed.isEmpty() && granules.size() == 1 ? granules : Map.of();
+            // tell partitions apart.
+            return bucketed.isEmpty() ? granules : Map.of();
         } catch (Exception e) {
             LOG.debug("failed to read the partition columns of {}", icebergTable.getName(), e);
             return Map.of();

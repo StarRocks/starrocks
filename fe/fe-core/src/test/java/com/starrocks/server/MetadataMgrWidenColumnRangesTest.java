@@ -25,6 +25,7 @@ import com.starrocks.sql.optimizer.OptimizerOptions;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsCombiner;
 import com.starrocks.type.DateType;
 import com.starrocks.type.IntegerType;
 import org.junit.jupiter.api.Test;
@@ -63,7 +64,7 @@ public class MetadataMgrWidenColumnRangesTest {
                 .addColumnStatistic(id, stat(0, 50))
                 .addColumnStatistic(v, ColumnStatistic.unknown())
                 .setStatsSource(Statistics.StatsSource.ANALYZE).build();
-        Statistics widened = MetadataMgr.widenColumnRanges(statistics, columns, Map.of(
+        Statistics widened = ScanStatsCombiner.widenColumnRanges(statistics, columns, Map.of(
                 "ts", Pair.create(150.0, 300.0),   // newer partitions: max widens, min never narrows
                 "id", Pair.create(10.0, 20.0),     // inside ANALYZE range: unchanged
                 "v", Pair.create(0.0, 1.0)));      // no ANALYZE statistics: left unknown
@@ -83,8 +84,8 @@ public class MetadataMgrWidenColumnRangesTest {
     public void testNothingToWidenReturnsSameStatistics() {
         Statistics statistics = Statistics.builder().setOutputRowCount(10)
                 .addColumnStatistic(id, stat(0, 50)).build();
-        assertSame(statistics, MetadataMgr.widenColumnRanges(statistics, columns, Map.of()));
-        assertSame(statistics, MetadataMgr.widenColumnRanges(statistics, columns, Map.of("id", Pair.create(1.0, 2.0))));
+        assertSame(statistics, ScanStatsCombiner.widenColumnRanges(statistics, columns, Map.of()));
+        assertSame(statistics, ScanStatsCombiner.widenColumnRanges(statistics, columns, Map.of("id", Pair.create(1.0, 2.0))));
     }
 
     // End to end through MetadataMgr.getTableStatistics: the ANALYZE branch (skipped in unit tests by default) asks the

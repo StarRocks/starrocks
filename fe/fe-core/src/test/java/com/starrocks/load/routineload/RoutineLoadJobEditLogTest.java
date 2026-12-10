@@ -65,6 +65,11 @@ public class RoutineLoadJobEditLogTest {
     }
 
 
+    // ALTER ROUTINE LOAD modifies only a paused job
+    private static void pauseForAlter(RoutineLoadJob job) {
+        Deencapsulation.setField(job, "state", RoutineLoadJob.JobState.PAUSED);
+    }
+
     // Helper method to create a RoutineLoadJob for testing
     private RoutineLoadJob createRoutineLoadJob(long jobId, String jobName, long dbId, long tableId) {
         String brokerList = "localhost:9092";
@@ -601,6 +606,7 @@ public class RoutineLoadJobEditLogTest {
 
         OriginStatementInfo originStatement = new OriginStatementInfo(
                 "ALTER ROUTINE LOAD " + jobName + " PROPERTIES (\"desired_concurrent_number\"=\"5\")", 0);
+        pauseForAlter(job);
         job.modifyJob(null, jobProperties, null, originStatement);
 
         // 3. Verify master state
@@ -662,6 +668,7 @@ public class RoutineLoadJobEditLogTest {
 
         OriginStatementInfo originStatement = new OriginStatementInfo(
                 "ALTER ROUTINE LOAD " + jobName + " FROM KAFKA (\"kafka_default_offset\"=\"OFFSET_BEGINNING\")", 0);
+        pauseForAlter(job);
         job.modifyJob(null, null, dataSourceProperties, originStatement);
 
         // 3. Verify master state
@@ -714,6 +721,7 @@ public class RoutineLoadJobEditLogTest {
 
         OriginStatementInfo originStatement = new OriginStatementInfo(
                 "ALTER ROUTINE LOAD FOR " + dbName + "." + jobName + " COLUMNS TERMINATED BY ','", 0);
+        pauseForAlter(job);
         job.modifyJob(routineLoadDesc, null, null, originStatement);
 
         // 3. Verify master state
@@ -773,6 +781,7 @@ public class RoutineLoadJobEditLogTest {
                 "ALTER ROUTINE LOAD " + jobName + " PROPERTIES (\"desired_concurrent_number\"=\"invalid_number\")", 0);
 
         // 3. Expect DdlException or NumberFormatException
+        pauseForAlter(finalJob);
         Assertions.assertThrows(Exception.class, () -> {
             finalJob.modifyJob(null, jobProperties, null, originStatement);
         });
@@ -815,6 +824,7 @@ public class RoutineLoadJobEditLogTest {
                 "ALTER ROUTINE LOAD " + jobName + " FROM KAFKA (\"kafka_default_offset\"=\"INVALID_OFFSET\")", 0);
 
         // 3. Expect DdlException - the validation happens in checkDataSourceProperties when getKafkaOffset is called
+        pauseForAlter(finalJob);
         Assertions.assertThrows(Exception.class, () -> {
             finalJob.modifyJob(null, null, dataSourceProperties, originStatement);
         });
@@ -861,6 +871,7 @@ public class RoutineLoadJobEditLogTest {
         OriginStatementInfo originStatement = new OriginStatementInfo(
                 "ALTER ROUTINE LOAD " + jobName + " PROPERTIES (\"desired_concurrent_number\"=\"5\")", 0);
 
+        pauseForAlter(finalJob);
         RuntimeException exception = Assertions.assertThrows(RuntimeException.class, () -> {
             finalJob.modifyJob(null, jobProperties, null, originStatement);
         });
@@ -899,6 +910,7 @@ public class RoutineLoadJobEditLogTest {
 
         OriginStatementInfo originStatement = new OriginStatementInfo(
                 "ALTER ROUTINE LOAD " + jobName + " PROPERTIES (\"desired_concurrent_number\"=\"5\")", 0);
+        pauseForAlter(job);
         job.modifyJob(null, jobProperties, null, originStatement);
 
         // 3. Verify master state
@@ -960,6 +972,7 @@ public class RoutineLoadJobEditLogTest {
         OriginStatementInfo originStatement = new OriginStatementInfo(
                 "ALTER ROUTINE LOAD " + jobName +
                         " FROM PULSAR (\"pulsar_default_initial_position\"=\"POSITION_EARLIEST\")", 0);
+        pauseForAlter(job);
         job.modifyJob(null, null, dataSourceProperties, originStatement);
 
         // 3. Verify master state
@@ -1015,6 +1028,7 @@ public class RoutineLoadJobEditLogTest {
 
         OriginStatementInfo originStatement = new OriginStatementInfo(
                 "ALTER ROUTINE LOAD FOR " + dbName + "." + jobName + " COLUMNS TERMINATED BY '|'", 0);
+        pauseForAlter(job);
         job.modifyJob(routineLoadDesc, null, null, originStatement);
 
         // 3. Verify master state
@@ -1079,6 +1093,7 @@ public class RoutineLoadJobEditLogTest {
                         " FROM PULSAR (\"pulsar_default_initial_position\"=\"INVALID_POSITION\")", 0);
 
         // 3. Expect DdlException - the validation happens in checkDataSourceProperties when getPulsarPosition is called
+        pauseForAlter(finalJob);
         Assertions.assertThrows(Exception.class, () -> {
             finalJob.modifyJob(null, null, dataSourceProperties, originStatement);
         });
@@ -1124,6 +1139,7 @@ public class RoutineLoadJobEditLogTest {
         OriginStatementInfo originStatement = new OriginStatementInfo(
                 "ALTER ROUTINE LOAD " + jobName + " PROPERTIES (\"desired_concurrent_number\"=\"5\")", 0);
 
+        pauseForAlter(finalJob);
         RuntimeException exception = Assertions.assertThrows(RuntimeException.class, () -> {
             finalJob.modifyJob(null, jobProperties, null, originStatement);
         });
@@ -1163,6 +1179,7 @@ public class RoutineLoadJobEditLogTest {
                 "ALTER ROUTINE LOAD " + jobName + " PROPERTIES (\"max_error_number\"=\"invalid_long\")", 0);
 
         // 3. Expect NumberFormatException wrapped in DdlException
+        pauseForAlter(finalJob);
         Assertions.assertThrows(Exception.class, () -> {
             finalJob.modifyJob(null, jobProperties, null, originStatement);
         });
@@ -1200,6 +1217,7 @@ public class RoutineLoadJobEditLogTest {
                 "ALTER ROUTINE LOAD " + jobName + " PROPERTIES (\"max_filter_ratio\"=\"invalid_double\")", 0);
 
         // 3. Expect NumberFormatException wrapped in DdlException
+        pauseForAlter(finalJob);
         Assertions.assertThrows(Exception.class, () -> {
             finalJob.modifyJob(null, jobProperties, null, originStatement);
         });
@@ -1253,6 +1271,7 @@ public class RoutineLoadJobEditLogTest {
         OriginStatementInfo originStatement = new OriginStatementInfo(
                 "ALTER ROUTINE LOAD FOR " + dbName + "." + jobName + 
                 " FROM KAFKA (\"kafka_partitions\"=\"0,1\", \"kafka_offsets\"=\"1000,2000\")", 0);
+        pauseForAlter(job);
         job.modifyJob(null, null, dataSourceProperties, originStatement);
 
         // 3. Verify master state - check that offsets were modified
@@ -1342,6 +1361,7 @@ public class RoutineLoadJobEditLogTest {
         OriginStatementInfo originStatement = new OriginStatementInfo(
                 "ALTER ROUTINE LOAD FOR " + dbName + "." + jobName + 
                 " FROM KAFKA (\"kafka_partitions\"=\"0,1\", \"kafka_offsets\"=\"1000,2000\")", 0);
+        pauseForAlter(job);
         job.modifyJob(null, null, dataSourceProperties, originStatement);
 
         // 3. Verify master state
@@ -1423,6 +1443,7 @@ public class RoutineLoadJobEditLogTest {
                 " FROM KAFKA (\"kafka_partitions\"=\"0,2\", \"kafka_offsets\"=\"1000,2000\")", 0);
 
         // 3. Expect DdlException - partition 2 is not in custom partitions
+        pauseForAlter(job);
         Assertions.assertThrows(Exception.class, () -> {
             job.modifyJob(null, null, dataSourceProperties, originStatement);
         });
@@ -1473,6 +1494,7 @@ public class RoutineLoadJobEditLogTest {
         OriginStatementInfo originStatement = new OriginStatementInfo(
                 "ALTER ROUTINE LOAD FOR " + dbName + "." + jobName + 
                 " FROM KAFKA (\"property.test.key\"=\"FILE:" + fileName + "\")", 0);
+        pauseForAlter(job);
         job.modifyJob(null, null, dataSourceProperties, originStatement);
 
         // 3. Verify master state
@@ -1541,6 +1563,7 @@ public class RoutineLoadJobEditLogTest {
                 " FROM KAFKA (\"property.test.key\"=\"FILE:" + nonExistentFileName + "\")", 0);
 
         // 3. Expect DdlException - file does not exist
+        pauseForAlter(job);
         Assertions.assertThrows(Exception.class, () -> {
             job.modifyJob(null, null, dataSourceProperties, originStatement);
         });
@@ -1599,6 +1622,7 @@ public class RoutineLoadJobEditLogTest {
                 "ALTER ROUTINE LOAD FOR " + dbName + "." + jobName + 
                 " FROM PULSAR (\"pulsar_partitions\"=\"partition-0,partition-1\", \"pulsar_initial_positions\"=\"" +
                 PulsarRoutineLoadJob.POSITION_EARLIEST_VAL + "," + PulsarRoutineLoadJob.POSITION_LATEST_VAL + "\")", 0);
+        pauseForAlter(job);
         job.modifyJob(null, null, dataSourceProperties, originStatement);
 
         // 3. Verify master state - check that positions were modified
@@ -1684,6 +1708,7 @@ public class RoutineLoadJobEditLogTest {
                 PulsarRoutineLoadJob.POSITION_EARLIEST_VAL + "\")", 0);
 
         // 3. Expect DdlException - partition is not specified in the create statement
+        pauseForAlter(job);
         Assertions.assertThrows(Exception.class, () -> {
             job.modifyJob(null, null, dataSourceProperties, originStatement);
         });
@@ -1741,6 +1766,7 @@ public class RoutineLoadJobEditLogTest {
                 PulsarRoutineLoadJob.POSITION_EARLIEST_VAL + "," + PulsarRoutineLoadJob.POSITION_LATEST_VAL + "\")", 0);
 
         // 3. Expect DdlException - partition-2 is not in custom partitions
+        pauseForAlter(job);
         Assertions.assertThrows(Exception.class, () -> {
             job.modifyJob(null, null, dataSourceProperties, originStatement);
         });
@@ -1791,6 +1817,7 @@ public class RoutineLoadJobEditLogTest {
         OriginStatementInfo originStatement = new OriginStatementInfo(
                 "ALTER ROUTINE LOAD FOR " + dbName + "." + jobName + 
                 " FROM PULSAR (\"property.test.key\"=\"FILE:" + fileName + "\")", 0);
+        pauseForAlter(job);
         job.modifyJob(null, null, dataSourceProperties, originStatement);
 
         // 3. Verify master state
@@ -1859,6 +1886,7 @@ public class RoutineLoadJobEditLogTest {
                 " FROM PULSAR (\"property.test.key\"=\"FILE:" + nonExistentFileName + "\")", 0);
 
         // 3. Expect DdlException - file does not exist
+        pauseForAlter(job);
         Assertions.assertThrows(Exception.class, () -> {
             job.modifyJob(null, null, dataSourceProperties, originStatement);
         });

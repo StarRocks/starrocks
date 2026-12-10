@@ -1188,7 +1188,9 @@ Status LakeDataSource::init_column_access_paths(Schema* schema) {
             } else {
                 LOG(WARNING) << "failed to convert column access path: " << res.status();
             }
-        } else {
+        } else if (!path->is_extended()) {
+            // The root of an extended path is in the schema only when the query reads the root column itself as well;
+            // the extended paths are kept below. Logging each of them for every tablet wrote 100K lines per query.
             LOG(WARNING) << "failed to find column in schema: " << root;
         }
     }
@@ -1273,7 +1275,8 @@ Status LakeDataSource::prune_schema_by_access_paths(Schema* schema) {
         auto& root = path->path();
         auto field = schema->get_field_by_name(root);
         if (field == nullptr) {
-            LOG(WARNING) << "failed to find column in schema: " << root;
+            // The root of an extended path is in the schema only when the query reads the root column itself as well.
+            LOG_IF(WARNING, !path->is_extended()) << "failed to find column in schema: " << root;
             continue;
         }
         // field maybe modified, so we need to deep copy

@@ -14,6 +14,10 @@
 
 package com.starrocks.connector.statistics;
 
+import com.google.common.hash.Hashing;
+
+import java.nio.charset.StandardCharsets;
+
 /**
  * What the ANALYZE rows behind one column's aggregate said about each partition, kept in the order of
  * partition_name so the summaries of two columns of the same table line up position by position.
@@ -36,12 +40,20 @@ public final class ConnectorPartitionSummary {
     private final String[] stringMaxs;
     // Identifies the ordered set of partition names, so two summaries cover the same partitions.
     private final long fingerprint;
+    // hashPartitionName of each partition, in the order of the other arrays; null when not known.
+    private final long[] partitionNameHashes;
     // Computed on first use and kept with the cached summary: planning only reads it.
     private volatile PartitionSpans spans;
 
     public ConnectorPartitionSummary(long[] rowCounts, long[] nullCounts, double[] distinctCounts,
                                      double[] mins, double[] maxs, String[] stringMins, String[] stringMaxs,
                                      long fingerprint) {
+        this(rowCounts, nullCounts, distinctCounts, mins, maxs, stringMins, stringMaxs, fingerprint, null);
+    }
+
+    public ConnectorPartitionSummary(long[] rowCounts, long[] nullCounts, double[] distinctCounts,
+                                     double[] mins, double[] maxs, String[] stringMins, String[] stringMaxs,
+                                     long fingerprint, long[] partitionNameHashes) {
         this.rowCounts = rowCounts;
         this.nullCounts = nullCounts;
         this.distinctCounts = distinctCounts;
@@ -50,6 +62,17 @@ public final class ConnectorPartitionSummary {
         this.stringMins = stringMins;
         this.stringMaxs = stringMaxs;
         this.fingerprint = fingerprint;
+        this.partitionNameHashes = partitionNameHashes;
+    }
+
+    // A partition name's identity in a summary: 8 bytes kept per partition instead of the name.
+    public static long hashPartitionName(String partitionName) {
+        return Hashing.murmur3_128().hashString(partitionName, StandardCharsets.UTF_8).asLong();
+    }
+
+    // null when not known
+    public long[] getPartitionNameHashes() {
+        return partitionNameHashes;
     }
 
     public int size() {
@@ -90,7 +113,7 @@ public final class ConnectorPartitionSummary {
 
     // A rough heap size, for weighing the summary in the statistics cache.
     public long estimatedBytes() {
-        long bytes = 16L + (long) rowCounts.length * 24;
+        long bytes = 16L + (long) rowCounts.length * (partitionNameHashes == null ? 24 : 32);
         if (mins != null) {
             bytes += (long) mins.length * 16;
         } else {

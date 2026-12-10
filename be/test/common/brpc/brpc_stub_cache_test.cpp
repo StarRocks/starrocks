@@ -24,12 +24,17 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <mutex>
 #include <thread>
+#include <unordered_set>
 
 #include "base/concurrency/countdown_latch.h"
 #include "base/failpoint/fail_point.h"
 #include "base/utility/defer_op.h"
+#include "common/config_exec_flow_fwd.h"
 #include "common/config_network_fwd.h"
 
 namespace starrocks {
@@ -388,12 +393,20 @@ TEST_F(BrpcStubCacheTest, test_reset_failed_channels_during_stub_creation) {
         });
         reset_started.wait();
 
+        // Keep each selected stub busy so least-loaded selection creates a new stub rather than reusing an idle one.
+        std::vector<BrpcConnectionLoadGuard> busy;
         for (int stub_index = 0; stub_index < connection_limit; ++stub_index) {
             for (size_t pool_index = 0; pool_index < pools.size(); ++pool_index) {
                 const auto& [endpoint, pool] = pools[pool_index];
-                auto stub =
-                        (pool_index + stub_index) % 2 == 0 ? cache.get_stub(endpoint) : pool->get_or_create(endpoint);
-                ASSERT_NE(nullptr, stub);
+                if ((pool_index + stub_index) % 2 == 0) {
+                    auto stub = cache.get_stub(endpoint);
+                    ASSERT_NE(nullptr, stub);
+                    busy.emplace_back(stub->reserve_for_test());
+                } else {
+                    auto selection = pool->acquire_least_loaded(endpoint);
+                    ASSERT_OK(selection.status());
+                    busy.emplace_back(selection.value()->reserve_for_test());
+                }
             }
         }
 
@@ -403,6 +416,7 @@ TEST_F(BrpcStubCacheTest, test_reset_failed_channels_during_stub_creation) {
             for (const auto& stub : stubs) {
                 ASSERT_NE(nullptr, stub);
                 ASSERT_EQ(endpoint, stub->endpoint());
+                ASSERT_EQ(1, stub->num_in_flight_rpcs());
             }
         }
     }
@@ -509,6 +523,193 @@ TEST_F(BrpcStubCacheTest, lake_singleton_reinitialize_rebinds_pipeline_timer) {
     ASSERT_EQ(nullptr, cache->_channel_reset_task);
 }
 #endif
+
+TEST_F(BrpcStubCacheTest, acquire_least_loaded_stub) {
+    config::brpc_max_connections_per_server = 3;
+    BrpcStubCache cache(_timer.get());
+    TNetworkAddress address;
+    address.hostname = "127.0.0.1";
+    address.port = 123;
+
+    auto stub0 = cache.get_stub(address);
+    ASSERT_NE(nullptr, stub0);
+    const auto endpoint = stub0->endpoint();
+    auto pool = cache.get_or_create_pool(endpoint);
+
+    // The idle stub is selected first.
+    ASSIGN_OR_ABORT(auto first, cache.acquire_least_loaded_stub(endpoint));
+    ASSERT_EQ(stub0.get(), first.get());
+    ASSERT_EQ(1, pool->snapshot_stubs().size());
+    auto first_busy = first->reserve_for_test();
+
+    // While every stub is busy and the pool is below the limit, a new stub is created.
+    ASSIGN_OR_ABORT(auto second, cache.acquire_least_loaded_stub(endpoint));
+    ASSERT_NE(stub0.get(), second.get());
+    ASSERT_EQ(0, second->num_in_flight_rpcs());
+    ASSERT_EQ(2, pool->snapshot_stubs().size());
+    auto second_busy = second->reserve_for_test();
+
+    ASSIGN_OR_ABORT(auto third, cache.acquire_least_loaded_stub(endpoint));
+    ASSERT_NE(stub0.get(), third.get());
+    ASSERT_NE(second.get(), third.get());
+    ASSERT_EQ(0, third->num_in_flight_rpcs());
+    ASSERT_EQ(3, pool->snapshot_stubs().size());
+    auto third_busy = third->reserve_for_test();
+
+    // At the limit, the least-loaded busy stub is reused and no stub is created.
+    ASSIGN_OR_ABORT(auto least_loaded, cache.acquire_least_loaded_stub(endpoint));
+    ASSERT_EQ(stub0.get(), least_loaded.get());
+    ASSERT_EQ(3, pool->snapshot_stubs().size());
+}
+
+// Least-loaded selection and get_or_create() round-robin keep independent cursors, so an exchange sink's
+// acquire_least_loaded_stub() calls must not perturb the even distribution get_stub() callers rely on.
+TEST_F(BrpcStubCacheTest, acquire_least_loaded_does_not_perturb_round_robin) {
+    config::brpc_max_connections_per_server = 3;
+    BrpcStubCache cache(_timer.get());
+    TNetworkAddress address;
+    address.hostname = "127.0.0.1";
+    address.port = 123;
+
+    // Fill the pool; the round-robin cursor now points at stub0 (the last stub returned).
+    auto stub0 = cache.get_stub(address);
+    auto stub1 = cache.get_stub(address);
+    auto stub2 = cache.get_stub(address);
+    ASSERT_NE(nullptr, stub0);
+    ASSERT_NE(stub0.get(), stub1.get());
+    ASSERT_NE(stub1.get(), stub2.get());
+    ASSERT_EQ(stub0.get(), cache.get_stub(address).get());
+
+    // Make stub0 and stub1 busy so least-loaded selection picks the idle stub2, which sits at a
+    // different index than the round-robin cursor. A shared cursor would be dragged to stub2 here.
+    auto busy0 = stub0->reserve_for_test();
+    auto busy1 = stub1->reserve_for_test();
+    ASSIGN_OR_ABORT(auto selected, cache.acquire_least_loaded_stub(stub0->endpoint()));
+    ASSERT_EQ(stub2.get(), selected.get());
+
+    // Round-robin must resume from where it left off (stub1, then stub2), unaffected by the
+    // least-loaded selection above.
+    ASSERT_EQ(stub1.get(), cache.get_stub(address).get());
+    ASSERT_EQ(stub2.get(), cache.get_stub(address).get());
+}
+
+TEST_F(BrpcStubCacheTest, acquire_least_loaded_creates_first_stub) {
+    BrpcStubCache cache(_timer.get());
+    butil::EndPoint endpoint;
+    ASSERT_EQ(0, butil::str2endpoint("127.0.0.1", 123, &endpoint));
+
+    auto pool = cache.get_or_create_pool(endpoint);
+    ASSERT_NE(nullptr, pool);
+    ASSERT_TRUE(pool->_stubs.empty());
+
+    ASSIGN_OR_ABORT(auto selected, pool->acquire_least_loaded(endpoint));
+    ASSERT_NE(nullptr, selected);
+    ASSERT_EQ(1, pool->snapshot_stubs().size());
+}
+
+TEST_F(BrpcStubCacheTest, stub_creation_failure_reuses_existing_stub) {
+#ifdef FIU_ENABLE
+    config::brpc_max_connections_per_server = 2;
+    BrpcStubCache cache(_timer.get());
+    TNetworkAddress address;
+    address.hostname = "127.0.0.1";
+    address.port = 123;
+
+    auto stub = cache.get_stub(address);
+    ASSERT_NE(nullptr, stub);
+    auto busy = stub->reserve_for_test();
+
+    auto* failpoint = failpoint::FailPointRegistry::GetInstance()->get("brpc_stub_cache_create_stub_failed");
+    ASSERT_NE(nullptr, failpoint);
+    PFailPointTriggerMode mode;
+    mode.set_mode(FailPointTriggerModeType::ENABLE);
+    failpoint->setMode(mode);
+    DeferOp disable_failpoint([&] {
+        mode.set_mode(FailPointTriggerModeType::DISABLE);
+        failpoint->setMode(mode);
+    });
+
+    // The pool is below the limit but cannot grow, so the busy stub is reused.
+    ASSIGN_OR_ABORT(auto selected, cache.acquire_least_loaded_stub(stub->endpoint()));
+    ASSERT_EQ(stub.get(), selected.get());
+    ASSERT_EQ(1, cache.get_or_create_pool(stub->endpoint())->snapshot_stubs().size());
+#else
+    GTEST_SKIP() << "requires FIU_ENABLE to inject stub creation failure";
+#endif
+}
+
+TEST_F(BrpcStubCacheTest, acquire_least_loaded_stub_prefers_lower_payload_load) {
+    config::brpc_max_connections_per_server = 2;
+    BrpcStubCache cache(_timer.get());
+    TNetworkAddress address;
+    address.hostname = "127.0.0.1";
+    address.port = 123;
+
+    auto stub0 = cache.get_stub(address);
+    ASSERT_NE(nullptr, stub0);
+    const int64_t batch_bytes = std::max<int64_t>(config::max_transmit_batched_bytes, 1);
+
+    ASSIGN_OR_ABORT(auto first, cache.acquire_least_loaded_stub(stub0->endpoint()));
+    ASSERT_EQ(stub0.get(), first.get());
+    auto first_busy = first->reserve_for_test(2 * batch_bytes);
+
+    ASSIGN_OR_ABORT(auto second, cache.acquire_least_loaded_stub(stub0->endpoint()));
+    ASSERT_NE(stub0.get(), second.get());
+    auto second_busy = second->reserve_for_test(batch_bytes);
+
+    // Both stubs have one RPC in flight and the pool is at the limit; the one with fewer payload bytes wins.
+    ASSIGN_OR_ABORT(auto selected, cache.acquire_least_loaded_stub(stub0->endpoint()));
+    ASSERT_EQ(second.get(), selected.get());
+}
+
+TEST_F(BrpcStubCacheTest, concurrent_acquire_does_not_exceed_limit) {
+    config::brpc_max_connections_per_server = 4;
+    BrpcStubCache cache(_timer.get());
+    TNetworkAddress address;
+    address.hostname = "127.0.0.1";
+    address.port = 123;
+
+    auto initial_stub = cache.get_stub(address);
+    ASSERT_NE(nullptr, initial_stub);
+    auto initial_busy = initial_stub->reserve_for_test();
+
+    // Each thread keeps its selected stub busy, as an in-flight RPC would. Selection and counting are separate
+    // steps, so how many stubs get created depends on timing, but never exceeds the connection limit.
+    std::atomic<bool> succeeded = true;
+    std::mutex selections_mutex;
+    std::vector<std::shared_ptr<PInternalService_RecoverableStub>> selections;
+    std::vector<BrpcConnectionLoadGuard> busy;
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 16; ++i) {
+        threads.emplace_back([&]() {
+            auto result = cache.acquire_least_loaded_stub(initial_stub->endpoint());
+            if (!result.ok()) {
+                succeeded = false;
+                return;
+            }
+            auto guard = result.value()->reserve_for_test();
+            std::lock_guard lock(selections_mutex);
+            busy.emplace_back(std::move(guard));
+            selections.emplace_back(std::move(result).value());
+        });
+    }
+    for (auto& thread : threads) {
+        thread.join();
+    }
+
+    ASSERT_TRUE(succeeded);
+    ASSERT_EQ(16, selections.size());
+    std::unordered_set<PInternalService_RecoverableStub*> selected_stubs{initial_stub.get()};
+    for (const auto& selection : selections) {
+        selected_stubs.insert(selection.get());
+    }
+    // At least one stub was created, and never past the limit.
+    const auto pool_size = cache.get_or_create_pool(initial_stub->endpoint())->snapshot_stubs().size();
+    ASSERT_GE(pool_size, 2u);
+    ASSERT_LE(pool_size, 4u);
+    // Every created stub was selected by the thread that created it.
+    ASSERT_EQ(pool_size, selected_stubs.size());
+}
 
 TEST_F(BrpcStubCacheTest, get_or_create_pool_returns_stable_pool) {
     BrpcStubCache cache(_timer.get());

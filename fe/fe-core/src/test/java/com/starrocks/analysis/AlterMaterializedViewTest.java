@@ -91,6 +91,13 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 public class AlterMaterializedViewTest extends MVTestBase  {
     private static GlobalStateMgr currentState;
 
+    // Unparsable, rejected by the variable's own check, read-only, global-only.
+    private static final List<Map.Entry<String, String>> SESSION_VALUES_A_REFRESH_SKIPS = List.of(
+            Map.entry("enable_spill", "abc"), Map.entry("enable_spill", ""), Map.entry("enable_spill", "yes"),
+            Map.entry("pipeline_dop", "abc"), Map.entry("pipeline_dop", ""), Map.entry("pipeline_dop", "1.5"),
+            Map.entry("insert_max_filter_ratio", "2"), Map.entry("insert_max_filter_ratio", "-1"),
+            Map.entry("version", "1.0"), Map.entry("query_cache_size", "1024"));
+
     @BeforeAll
     public static void beforeClass() throws Exception {
         AnalyzeTestUtil.init();
@@ -227,6 +234,76 @@ public class AlterMaterializedViewTest extends MVTestBase  {
             }
             Assertions.assertEquals(taskDefinition, mv.getTaskDefinition());
         }
+    }
+
+    @Test
+    public void testAlterRejectsSessionPropertyValuesARefreshCannotApply() throws Exception {
+        starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW mv_session_value DISTRIBUTED BY HASH(v1) "
+                + "BUCKETS 1 REFRESH DEFERRED MANUAL PROPERTIES ('replication_num' = '1', 'session.enable_spill' = 'false') "
+                + "AS SELECT v1, v2 FROM t0");
+        try {
+            Map<String, String> properties = starRocksAssert.getMv("test", "mv_session_value")
+                    .getTableProperty().getProperties();
+            Map<String, String> storedProperties = Maps.newHashMap(properties);
+            for (Map.Entry<String, String> rejected : SESSION_VALUES_A_REFRESH_SKIPS) {
+                Exception e = assertThrows(SemanticException.class, () -> starRocksAssert.alterMvProperties(
+                        String.format("ALTER MATERIALIZED VIEW mv_session_value SET ('session.%s' = '%s')",
+                                rejected.getKey(), rejected.getValue())));
+                assertRejectsSessionValue(e, rejected);
+                Assertions.assertEquals(storedProperties, properties);
+            }
+
+            for (String value : List.of("true", "FALSE", "On", "off", "1", "0")) {
+                starRocksAssert.alterMvProperties(
+                        "ALTER MATERIALIZED VIEW mv_session_value SET ('session.enable_spill' = '" + value + "')");
+                Assertions.assertEquals(value, properties.get("session.enable_spill"));
+            }
+            starRocksAssert.alterMvProperties("ALTER MATERIALIZED VIEW mv_session_value SET ('session.pipeline_dop' = '4')");
+            Assertions.assertEquals("4", properties.get("session.pipeline_dop"));
+            starRocksAssert.alterMvProperties(
+                    "ALTER MATERIALIZED VIEW mv_session_value SET ('session.insert_max_filter_ratio' = '0.5')");
+            Assertions.assertEquals("0.5", properties.get("session.insert_max_filter_ratio"));
+            for (String value : List.of("not_an_mv", "")) {
+                starRocksAssert.alterMvProperties(
+                        "ALTER MATERIALIZED VIEW mv_session_value SET ('session.query_excluding_mv_names' = '" + value + "')");
+                Assertions.assertEquals(value, properties.get("session.query_excluding_mv_names"));
+            }
+        } finally {
+            starRocksAssert.dropMaterializedView("mv_session_value");
+        }
+    }
+
+    @Test
+    public void testCreateRejectsSessionPropertyValuesARefreshCannotApply() throws Exception {
+        String create = "CREATE MATERIALIZED VIEW mv_session_value DISTRIBUTED BY HASH(v1) BUCKETS 1 "
+                + "REFRESH DEFERRED MANUAL PROPERTIES ('replication_num' = '1', %s) AS SELECT v1, v2 FROM t0";
+        for (Map.Entry<String, String> rejected : SESSION_VALUES_A_REFRESH_SKIPS) {
+            Exception e = assertThrows(Exception.class, () -> starRocksAssert.withMaterializedView(String.format(create,
+                    String.format("'session.%s' = '%s'", rejected.getKey(), rejected.getValue()))));
+            assertRejectsSessionValue(e, rejected);
+            Assertions.assertNull(GlobalStateMgr.getCurrentState().getLocalMetastore()
+                    .getTable("test", "mv_session_value"));
+        }
+
+        starRocksAssert.withMaterializedView(String.format(create, "'session.enable_spill' = 'ON', "
+                + "'session.pipeline_dop' = '2', 'session.insert_max_filter_ratio' = '0.5', "
+                + "'session.query_excluding_mv_names' = ''"));
+        try {
+            Map<String, String> properties = starRocksAssert.getMv("test", "mv_session_value")
+                    .getTableProperty().getProperties();
+            Assertions.assertEquals("ON", properties.get("session.enable_spill"));
+            Assertions.assertEquals("2", properties.get("session.pipeline_dop"));
+            Assertions.assertEquals("0.5", properties.get("session.insert_max_filter_ratio"));
+            Assertions.assertEquals("", properties.get("session.query_excluding_mv_names"));
+        } finally {
+            starRocksAssert.dropMaterializedView("mv_session_value");
+        }
+    }
+
+    private static void assertRejectsSessionValue(Exception e, Map.Entry<String, String> rejected) {
+        String expected = String.format("Invalid value '%s' for materialized view property 'session.%s'",
+                rejected.getValue(), rejected.getKey());
+        Assertions.assertTrue(e.getMessage().contains(expected), e.getMessage());
     }
 
     @Test
