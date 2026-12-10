@@ -69,6 +69,11 @@ public:
                                                       const TabletSchemaCSPtr& tablet_schema, MemPool* mem_pool,
                                                       const TabletSchemaCSPtr& current_schema = nullptr);
 
+    // Whether create_seek_range_from(tablet_range_pb, tablet_schema, ...) reads `current_schema`: true when a
+    // present bound has more values than `tablet_schema`'s sort key. A caller can skip looking the current
+    // schema up when this is false.
+    static bool needs_current_schema(const TabletRangePB& tablet_range_pb, const TabletSchema& tablet_schema);
+
     static StatusOr<SstSeekRange> create_sst_seek_range_from(const TabletRangePB& tablet_range_pb,
                                                              const TabletSchemaCSPtr& tablet_schema);
 

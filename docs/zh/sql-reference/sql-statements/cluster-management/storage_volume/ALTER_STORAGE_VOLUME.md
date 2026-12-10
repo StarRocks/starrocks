@@ -16,7 +16,7 @@ products: [oss, enterprise, cloud, anywhere]
 > - 仅拥有特定存储卷 ALTER 权限的用户可以执行该操作。
 > - 已有存储卷的 `TYPE`、`LOCATIONS` 以及属性 `aws.s3.enable_partitioned_prefix` 和 `aws.s3.num_partitioned_prefix` 无法更改。StarRocks 不会阻止更改 Endpoint、Region 等其他属性，新值会作用于所有使用该存储卷的已有数据库和表。仅应在访问同一存储时更改这些属性，例如轮换认证信息。如果新值指向其他存储，已有数据库和表的数据将无法访问。
 > - `enabled` 为 `false` 的存储卷无法被引用。
-> - 在 shared_data 模式下，执行 `ALTER STORAGE VOLUME` 时默认会进行存储可访问性校验；该行为受 FE 配置项 `enable_storage_volume_access_check` 控制，可通过关闭该配置禁用校验。如果更新后的凭证或端点无法访问远端存储，语句会失败。
+> - 在 shared_data 模式下，执行 `ALTER STORAGE VOLUME` 时默认会进行存储可访问性校验；该行为受 FE 配置项 `enable_storage_volume_access_check` 控制，可通过关闭该配置禁用校验。如果更新后的凭证或端点无法访问远端存储，语句会失败。校验会在每个存储路径下写入一个临时文件再将其删除，因此如果更新后的凭证可以写入对象但无法删除对象，语句同样会失败。
 
 ## 语法
 

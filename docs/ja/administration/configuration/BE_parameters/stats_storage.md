@@ -906,7 +906,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: 行
 - 変更可能: はい
 - 説明: 共有データクラスタの主キーテーブルに適用されます。ロードで生成された削除ファイルの行数がこの値以上の場合、システムはロード時にそのファイルの PK インデックスファイルも構築します。ロードの公開時には、削除された各キーをメモリ上の PK インデックスに書き込む代わりに、そのファイルを直接取り込みます。この条件は `pk_index_eager_build_threshold_bytes` と併せて機能し、削除ファイルがいずれかの条件を満たすとインデックスファイルが構築されます。`0` 以下に設定するとこの条件は無効になります。
-- 導入バージョン: -
+- 導入バージョン: v4.2.1
 
 ### pk_vector_chunk_size
 
@@ -915,7 +915,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: 行
 - 変更可能: はい
 - 説明: 主キーテーブルが apply フェーズ（ロードまたはコンパクションの結果の適用）でセグメントからデータを読み取る際の、1 バッチあたりの行数。共有なしクラスタと共有データクラスタの両方に適用され、ロードされたデータの主キー、部分更新で読み取る列、コンパクション出力の主キーの読み取りが対象です。この項目は `vector_chunk_size` とは独立しているため、クエリ実行に影響を与えずに調整できます。値を小さくすると各バッチが保持するメモリが減り、値を大きくすると読み取り回数が減ります。`0` 以下の値は `4096` として、`65535` を超える値は `65535` として扱われます。セグメントから主キーインデックスを再構築する処理では、この項目は使用されません。
-- 導入バージョン: -
+- 導入バージョン: v4.2.1
 
 ### primary_key_limit_size
 
@@ -1059,7 +1059,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: -
 - 変更可能: はい
 - 説明: ストレージファイルをクリーンアップするために使用されるスレッドの数。`0` はノード内の CPU コアの半数を示します。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### storage_flood_stage_left_capacity_bytes
 
@@ -1215,7 +1215,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: ミリ秒
 - 変更可能: はい
 - 説明: shared-nothing クラスターのセカンダリ BE が segment 複製リクエストを受信する際の、ロック待機時間の合計上限です。`0` 以下の値は `be_exit_after_disk_write_hang_second` をミリ秒に換算した値を使用し、正の値はその上限を上書きします。LoadChannel のミューテックスと LocalTabletsChannel の共有ロックは、BRPC リクエストハンドラーの開始時に一度だけ計算した同じ期限を使用します。いずれかのロック待機がタイムアウトすると、segment の書き込みを投入する前に RPC がタイムアウトエラーを返します。RPC タイムアウトとは独立しており、その後の segment flush や commit の処理時間は制限しません。segment 複製の受信経路にのみ適用されます。writer のハングによる終了判定とは計測開始時点が異なるため、BE 終了前のロックタイムアウトを保証するものではありません。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### transaction_apply_worker_count
 

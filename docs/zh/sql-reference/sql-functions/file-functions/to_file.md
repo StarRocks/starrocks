@@ -13,6 +13,8 @@ import Experimental from '../../../_assets/commonMarkdown/_experimental.mdx'
 
 根据 STRUCT 表达式构造临时 [FILE](../../data-types/other-data-types/FILE.md) 值，支持 `named_struct(...)` 和 STRUCT 列。本函数不访问存储，也不推断元信息。
 
+该函数自 v4.2.1 起支持。
+
 ## 语法
 
 ```sql

@@ -46,8 +46,11 @@ import java.util.stream.Collectors;
  * normalize expression to ColumnAccessPath
  */
 public class SubfieldAccessPathNormalizer {
-    // simple json patten, same as BE's JsonPathPiece, match: abc[1][2], group: (abc)([1][2])
-    private static final Pattern JSON_ARRAY_PATTEN = Pattern.compile("^([\\w#.]+)((?:\\[[\\d:*]+])*)");
+    // simple json patten, match: abc[1][2], group: (abc)([1][2]). BE's JsonPathPiece takes any key character but
+    // quotes and brackets; '-' is common in key names (counter names such as pmEbsnMacDrbThpUlDistr_Qos6-129) and
+    // is accepted here too, as JsonPathRewriteRule does: a key that fails the pattern turns its path into the whole
+    // column, which drops the pruning of every other path read from that column.
+    private static final Pattern JSON_ARRAY_PATTEN = Pattern.compile("^([\\w#.-]+)((?:\\[[\\d:*]+])*)");
 
     private final Deque<AccessPath> allAccessPaths = Lists.newLinkedList();
 
@@ -81,7 +84,12 @@ public class SubfieldAccessPathNormalizer {
         }
 
         public void setValueType(Type valueType) {
-            this.valueType = valueType;
+            // Normalize on the way in, on the same terms as ColumnAccessPath. normalizePath()
+            // compares a ColumnAccessPath's (already normalized) value type against this one, so
+            // leaving CHAR here would make the two differ by primitive type and send every
+            // repeated CHAR read of a subfield -- a projection plus a predicate, say -- down
+            // deriveCompatibleValueType's JSON branch, losing the sub-column read entirely.
+            this.valueType = ColumnAccessPath.normalizeStorageValueType(valueType);
         }
     }
 

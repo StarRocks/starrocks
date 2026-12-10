@@ -16,7 +16,10 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "base/testutil/assert.h"
 #include "base/uid_util.h"
@@ -107,5 +110,77 @@ TEST(HttpResultWriterTest, BasicJsonFormat) {
         EXPECT_EQ(1L, resultPtrs[0]->result_batch.rows.size());
         EXPECT_EQ("{\"data\":[10,10]}\n", resultPtrs[0]->result_batch.rows[0]);
     }
+}
+
+// Writes one chunk of BIGINT values through a JSON writer with the given batch limit and returns the rows of each
+// batch it produces.
+static std::vector<std::vector<std::string>> write_bigint_chunk(const std::vector<int64_t>& values,
+                                                                size_t max_row_buffer_size) {
+    RuntimeState state;
+    ColumnRef ref(TYPE_BIGINT_DESC, 0);
+    ExprContext ctx(&ref);
+    std::vector<ExprContext*> ctxs{&ctx};
+    EXPECT_OK(ExprExecutor::prepare(ctxs, &state));
+    EXPECT_OK(ExprExecutor::open(ctxs, &state));
+
+    RuntimeProfile profile{"dummy"};
+    auto sinker = std::make_unique<BufferControlBlock>(TUniqueId(generate_uuid()), 100 * 1024);
+    HttpResultWriter writer(sinker.get(), ctxs, &profile, TResultSinkFormatType::type::JSON, max_row_buffer_size);
+    EXPECT_OK(writer.init(&state));
+
+    auto column = Int64Column::create();
+    column->append_numbers(values.data(), values.size() * sizeof(int64_t));
+    Chunk chunk;
+    chunk.append_column(std::move(column), 0);
+
+    std::vector<std::vector<std::string>> batches;
+    auto result = writer.process_chunk(&chunk);
+    EXPECT_TRUE(result.ok()) << result.status();
+    if (result.ok()) {
+        for (const auto& batch : result.value()) {
+            batches.push_back(batch->result_batch.rows);
+        }
+    }
+    return batches;
+}
+
+static std::string json_row(int64_t value) {
+    return "{\"data\":[" + std::to_string(value) + "]}\n";
+}
+
+TEST(HttpResultWriterTest, RolloverKeepsEveryRowInOrder) {
+    const std::vector<int64_t> values{1, 2, 3, 4, 5, 6, 7};
+    std::vector<std::string> expected;
+    for (int64_t value : values) {
+        expected.push_back(json_row(value));
+    }
+    // Each row is 13 bytes, so a 39-byte limit closes every batch before its third row.
+    auto batches = write_bigint_chunk(values, 39);
+
+    std::vector<size_t> batch_sizes;
+    std::vector<std::string> rows;
+    for (const auto& batch : batches) {
+        batch_sizes.push_back(batch.size());
+        rows.insert(rows.end(), batch.begin(), batch.end());
+    }
+    EXPECT_EQ((std::vector<size_t>{2, 2, 2, 1}), batch_sizes);
+    EXPECT_EQ(expected, rows);
+}
+
+TEST(HttpResultWriterTest, OversizedRowFormsItsOwnBatch) {
+    // A row larger than the limit is kept whole in a single batch, with no empty batch around it.
+    auto batches = write_bigint_chunk({5}, 10);
+    ASSERT_EQ(1, batches.size());
+    EXPECT_EQ(std::vector<std::string>{json_row(5)}, batches[0]);
+}
+
+TEST(HttpResultWriterTest, OversizedRowBetweenSmallerRows) {
+    // Small rows are 13 bytes and the minimum BIGINT row is 32, so with a 30-byte limit two small rows share a
+    // batch, a third takes it past the limit, and the large row is alone between its neighbours.
+    const int64_t large = std::numeric_limits<int64_t>::min();
+    auto batches = write_bigint_chunk({1, 2, large, 3, 4, 5, 6}, 30);
+    const std::vector<std::vector<std::string>> expected{
+            {json_row(1), json_row(2)}, {json_row(large)}, {json_row(3), json_row(4)}, {json_row(5), json_row(6)}};
+    EXPECT_EQ(expected, batches);
 }
 } // namespace starrocks

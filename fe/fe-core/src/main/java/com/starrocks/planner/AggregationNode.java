@@ -556,6 +556,10 @@ public class AggregationNode extends PlanNode implements RuntimeFilterBuildNode 
         aggrNode.setAgg_func_set_version(FeConstants.AGG_FUNC_VERSION);
         planNode.setNode_type(TPlanNodeType.AGGREGATION_NODE);
         planNode.setAgg_node(aggrNode);
+        // The local limit is kept out of PlanNode.limit, but it cuts the per-tablet results that are cached.
+        if (localLimit > 0) {
+            planNode.setLimit(localLimit);
+        }
         normalizeConjuncts(normalizer, planNode, conjuncts);
     }
 

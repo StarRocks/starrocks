@@ -42,9 +42,9 @@ set enable_profile=true;
 set plan_mode=local;
 -- result:
 -- !result
-function: assert_trace_values_contains("select * from iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.ice_tbl_${uuid0} where id=1;", "resultDataFiles=CounterResult{unit=COUNT, value=1}")
+trace values select * from iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.ice_tbl_${uuid0} where id=1;
 -- result:
-None
+[REGEX](?m)^.*ICEBERG\.ScanMetrics\..*\.ResultDataFiles: 1$
 -- !result
 drop table iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.ice_tbl_${uuid0} force;
 -- result:

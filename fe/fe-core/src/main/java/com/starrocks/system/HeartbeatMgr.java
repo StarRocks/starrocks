@@ -68,6 +68,7 @@ import com.starrocks.thrift.TMasterInfo;
 import com.starrocks.thrift.TNetworkAddress;
 import com.starrocks.thrift.TNodeType;
 import com.starrocks.thrift.TStatusCode;
+import com.starrocks.thrift.TUniqueId;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -92,6 +93,9 @@ public class HeartbeatMgr extends LeaderDaemon {
     // Package-private so same-package tests can swap in a stuck pool to exercise the
     // restart guard without reflection.
     volatile ExecutorService executor;
+    // Aborts the transactions that a restarted node's old process left behind, off the heartbeat thread.
+    // Package-private so same-package tests can run it in place.
+    final AtomicReference<ExecutorService> restartAbortExecutor = new AtomicReference<>();
 
     public HeartbeatMgr(boolean needRegisterMetric) {
         super("heartbeat-mgr", Config.heartbeat_timeout_second * 1000L);
@@ -107,6 +111,12 @@ public class HeartbeatMgr extends LeaderDaemon {
             executor = ThreadPoolManager.newDaemonFixedThreadPool(Config.heartbeat_mgr_threads_num,
                     Config.heartbeat_mgr_blocking_queue_size, "heartbeat-mgr-pool", needRegisterMetric);
         }
+        ExecutorService abortPool = restartAbortExecutor.get();
+        if (abortPool == null || abortPool.isShutdown()) {
+            // Unbounded, so that the heartbeat thread never waits for it. A task is a node and a process uid.
+            restartAbortExecutor.set(ThreadPoolManager.newDaemonFixedThreadPoolWithUnboundedQueue(1,
+                    "coordinator-restart-abort", false));
+        }
         super.start();
     }
 
@@ -118,6 +128,7 @@ public class HeartbeatMgr extends LeaderDaemon {
         shutdownNowAndAwaitTermination("HeartbeatMgr.executor", executor);
         // Null for consistency with the other pool-owning daemons; start() lazily rebuilds either way.
         executor = null;
+        shutdownNowAndAwaitTermination("HeartbeatMgr.restartAbortExecutor", restartAbortExecutor.getAndSet(null));
     }
 
     public void setLeader(int clusterId, String token, long epoch) {
@@ -267,6 +278,9 @@ public class HeartbeatMgr extends LeaderDaemon {
                                     .abortTxnWhenCoordinateBeDown(computeNode.getHost(), 100);
                         }
                     } else {
+                        if (!isReplay) {
+                            abortTxnsOfGoneProcess(computeNode, hbResponse.getProcessUid());
+                        }
                         if (RunMode.isSharedDataMode() && !isReplay) {
                             // addWorker
                             int starletPort = computeNode.getStarletPort();
@@ -301,6 +315,32 @@ public class HeartbeatMgr extends LeaderDaemon {
                 break;
         }
         return false;
+    }
+
+    // A node that restarts within the heartbeat retry window is never found dead, so the transactions that its old
+    // process coordinated would stay until their timeout. When the node answers with another process uid than before,
+    // abort the transactions of the old process. A transaction of the new process carries the new uid and never
+    // matches. A node not seen since this FE started, or that does not send a process uid, is left alone.
+    private void abortTxnsOfGoneProcess(ComputeNode node, TUniqueId processUid) {
+        if (processUid == null) {
+            return;
+        }
+        TUniqueId oldProcessUid = node.getProcessUid();
+        node.setProcessUid(processUid);
+        ExecutorService pool = restartAbortExecutor.get();
+        if (oldProcessUid == null || oldProcessUid.equals(processUid) || pool == null) {
+            return;
+        }
+        long backendId = node.getId();
+        String host = node.getHost();
+        pool.execute(() -> {
+            try {
+                GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
+                        .abortTxnWhenCoordinateBeRestart(backendId, host, oldProcessUid);
+            } catch (Exception e) {
+                LOG.warn("failed to abort the transactions of the old process of restarted coordinate BE {}", host, e);
+            }
+        });
     }
 
     // backend heartbeat
@@ -373,6 +413,12 @@ public class HeartbeatMgr extends LeaderDaemon {
                             arrowPort);
                     if (tBackendInfo.isSetReboot_time()) {
                         backendHbResponse.setRebootTime(tBackendInfo.getReboot_time());
+                    }
+                    if (tBackendInfo.isSetProcess_uid()) {
+                        backendHbResponse.setProcessUid(tBackendInfo.getProcess_uid());
+                    }
+                    if (tBackendInfo.isSetKafka_scan_range_supported()) {
+                        backendHbResponse.setKafkaScanRangeSupported(tBackendInfo.isKafka_scan_range_supported());
                     }
                     backendHbResponse.setSupportLakeIndexFastPath(tBackendInfo.isSetSupport_lake_index_fast_path()
                             && tBackendInfo.isSupport_lake_index_fast_path());

@@ -45,6 +45,7 @@ import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReport;
+import com.starrocks.common.FeConstants;
 import com.starrocks.common.Pair;
 import com.starrocks.common.profile.Timer;
 import com.starrocks.common.profile.Tracers;
@@ -548,9 +549,14 @@ public class QueryAnalyzer {
                 return false;
             }
             QueryRelation anchor = unionRelation.getRelations().get(0);
+            // The UNION's own WITH clause (WITH x AS (...) SELECT ... UNION ALL ...) is visible to every member,
+            // as it is when the definition is analyzed as an ordinary CTE. Analyze it into a child scope first,
+            // otherwise a member would resolve x to a same-named table (or fail) and the WITH body would stay
+            // unanalyzed. The recursive CTE itself is registered on cteScope, which the child scope can see.
+            Scope memberScope = analyzeCTE(unionRelation, cteScope);
             // process is like union operator
             // analyze cte anchor
-            Scope anchorScope = process(anchor, cteScope);
+            Scope anchorScope = process(anchor, memberScope);
             Type[] outputTypes = anchorScope.getRelationFields().getAllFields().stream().map(Field::getType).toArray(Type[]::new);
 
             if (withQuery.getColumnOutputNames() == null) {
@@ -585,7 +591,7 @@ public class QueryAnalyzer {
             boolean addedToPath = recursiveCteAnalysisPath().add(withQuery);
             try {
                 for (int i = 1; i < unionRelation.getRelations().size(); ++i) {
-                    Scope relation = process(unionRelation.getRelations().get(i), cteScope);
+                    Scope relation = process(unionRelation.getRelations().get(i), memberScope);
                     if (relation.getRelationFields().size() != outputSize) {
                         throw new SemanticException("Operands have unequal number of columns");
                     }
@@ -2011,7 +2017,12 @@ public class QueryAnalyzer {
             Set<String> usedColumns = node.getUsedColumns().keySet();
             ImmutableList.Builder<Field> outputFields = ImmutableList.builder();
             for (Field field : queryFields) {
-                if (!usedColumns.contains(field.getName())) {
+                // Only the columns SELECT * expands to are the input's columns. Hidden ones, such as the virtual
+                // _row_id_, the columns of a synchronous MV or the generated column of an expression partition, would
+                // split the rows into extra groups, and an MV column does not exist in the base index the scan reads
+                // (RB-1425).
+                if (field.isVisible() && !field.getName().startsWith(FeConstants.GENERATED_PARTITION_COLUMN_PREFIX) &&
+                        !usedColumns.contains(field.getName())) {
                     outputFields.add(field);
                     Expr expr = new SlotRef(field.getRelationAlias(), field.getName());
                     analyzeExpression(expr, analyzeState, queryScope);
@@ -2262,6 +2273,21 @@ public class QueryAnalyzer {
             return null;
         }
 
+        /**
+         * In {@code WITH x AS (...) (SELECT ...)} the parser puts the with clause on the parenthesized query, a
+         * subquery, and the analyzer reads it there as on any query. {@link AstTraverser} walks only the subquery's
+         * query, so walk its CTEs here: an external table they read is fetched whether or not the query uses them,
+         * and a name the query reads that they define is a CTE, not a table to look up in the current catalog.
+         */
+        @Override
+        public Void visitSubqueryRelation(SubqueryRelation node, Void context) {
+            inWithClauseOf(node, () -> {
+                node.getCteRelations().forEach(cte -> visit(cte, context));
+                super.visitSubqueryRelation(node, context);
+            });
+            return null;
+        }
+
         /** Run {@code body} in the scope of the with clause of {@code node}, which {@link #visitCTE} fills. */
         private void inWithClauseOf(QueryRelation node, Runnable body) {
             boolean scoped = node.hasWithClause();
@@ -2300,25 +2326,33 @@ public class QueryAnalyzer {
                 declareCte(node);
                 return null;
             }
-            if (union.hasWithClause()) {
-                // The union's own with clause is not in scope for its operands here, but the analyzer reads its
-                // CTEs when it falls back to a CTE that is not recursive. Walk them in a scope of their own.
-                inWithClauseOf(union, () -> union.getCteRelations().forEach(cte -> visit(cte, context)));
-            }
-            // The anchor, the first operand, comes before the name; the recursive members after it.
+            // The union's own with clause is in scope for all its operands, as the analyzer has it, so a name an
+            // operand reads that the clause defines is that CTE: looking it up in the current catalog would be a
+            // connector round trip for a table the statement does not read. The recursive CTE's own name belongs to
+            // the enclosing with clause, which has to keep it once the union's scope is left.
+            Set<String> enclosingScope = cteNameStack.peek();
             List<QueryRelation> operands = union.getRelations();
-            visit(operands.get(0), context);
-            declareCte(node);
-            for (QueryRelation member : operands.subList(1, operands.size())) {
-                visit(member, context);
-            }
+            inWithClauseOf(union, () -> {
+                union.getCteRelations().forEach(cte -> visit(cte, context));
+                // The anchor, the first operand, comes before the name; the recursive members after it.
+                visit(operands.get(0), context);
+                declareCte(enclosingScope, node);
+                for (QueryRelation member : operands.subList(1, operands.size())) {
+                    visit(member, context);
+                }
+            });
             return null;
         }
 
         /** Bring the name of {@code cte} into scope in the with clause being walked. */
         private void declareCte(CTERelation cte) {
-            if (!cteNameStack.isEmpty() && cte.getName() != null) {
-                cteNameStack.peek().add(cte.getName());
+            declareCte(cteNameStack.peek(), cte);
+        }
+
+        /** Bring the name of {@code cte} into {@code scope}, a with clause's scope; none when null. */
+        private void declareCte(Set<String> scope, CTERelation cte) {
+            if (scope != null && cte.getName() != null) {
+                scope.add(cte.getName());
             }
         }
 
@@ -2889,6 +2923,13 @@ public class QueryAnalyzer {
             PartitionRef partitionNamesObject = tableRelation.getPartitionNames();
             if (table.isExternalTableWithFileSystem() && partitionNamesObject != null) {
                 throw unsupportedException("Unsupported table type for partition clause, type: " + table.getType());
+            }
+            // PARTITION (col = value) keeps the value apart from the partition names, and no read path resolves it,
+            // so it would read no partition of a partitioned table and every row of an unpartitioned one.
+            if (partitionNamesObject != null && partitionNamesObject.isKeyPartitionNames()) {
+                throw unsupportedException(String.format("PARTITION (column = value) is not supported when reading "
+                        + "table '%s'; specify partition names, as in PARTITION (p1), or filter the rows with WHERE",
+                        table.getName()));
             }
 
             if (partitionNamesObject != null && table.isNativeTable()) {

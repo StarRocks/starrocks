@@ -155,16 +155,16 @@ ORDER BY vid;
 1003
 1004
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_parquet_lazy_materialization/${uuid0}/ > /dev/null
--- result:
-0
-
--- !result
 drop table test_shredding force;
 -- result:
 -- !result
 drop table test_noshredding force;
 -- result:
+-- !result
+shell: ossutil64 rm -rf oss://${oss_bucket}/test_parquet_lazy_materialization/${uuid0}/ > /dev/null
+-- result:
+0
+
 -- !result
 set catalog default_catalog;
 -- result:

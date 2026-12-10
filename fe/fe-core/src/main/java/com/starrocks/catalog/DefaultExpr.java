@@ -18,6 +18,7 @@ import com.google.common.collect.Lists;
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.persist.gson.GsonPostProcessable;
 import com.starrocks.persist.gson.GsonPreProcessable;
+import com.starrocks.persist.proto.DefaultExprPB;
 import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.sql.ast.expression.ArrayExpr;
 import com.starrocks.sql.ast.expression.CastExpr;
@@ -57,6 +58,9 @@ public class DefaultExpr implements GsonPreProcessable, GsonPostProcessable {
     private String serializedExpr;
 
     private Expr exprObject;
+
+    private DefaultExpr() {
+    }
 
     public DefaultExpr(String expr, boolean hasArguments) {
         this.expr = expr;
@@ -104,13 +108,7 @@ public class DefaultExpr implements GsonPreProcessable, GsonPostProcessable {
 
     @Override
     public void gsonPostProcess() throws IOException {
-        if (serializedExpr != null && !serializedExpr.isEmpty()) {
-            try {
-                exprObject = SqlParser.parseSqlToExpr(serializedExpr, SqlModeHelper.MODE_DEFAULT);
-            } catch (Exception e) {
-                LOG.warn("Failed to restore expr object from SQL: {}", serializedExpr, e);
-            }
-        }
+        restoreExprObject();
         // Backfill hasArguments for columns persisted before the @SerializedName annotation existed:
         // the field deserialized to the primitive default false. The argument list is observable from
         // the expr string itself - a valid time-function default with a non-empty paren means args.
@@ -120,6 +118,45 @@ public class DefaultExpr implements GsonPreProcessable, GsonPostProcessable {
                 hasArguments = true;
             }
         }
+    }
+
+    /** Re-parses the persisted SQL into the expression object. Shared by the GSON hook and {@link #fromProto}. */
+    private void restoreExprObject() {
+        if (serializedExpr != null && !serializedExpr.isEmpty()) {
+            try {
+                exprObject = SqlParser.parseSqlToExpr(serializedExpr, SqlModeHelper.MODE_DEFAULT);
+            } catch (Exception e) {
+                LOG.warn("Failed to restore expr object from SQL: {}", serializedExpr, e);
+            }
+        }
+    }
+
+    public DefaultExprPB toProto() {
+        DefaultExprPB.Builder builder = DefaultExprPB.newBuilder().setHasArguments(hasArguments);
+        if (expr != null) {
+            builder.setExpr(expr);
+        }
+        // Same rule as gsonPreProcess: the live expression object wins over the SQL it was loaded from.
+        String sql = exprObject != null ? ExprToSql.toSql(exprObject) : serializedExpr;
+        if (sql != null) {
+            builder.setSerializedExpr(sql);
+        }
+        return builder.build();
+    }
+
+    public static DefaultExpr fromProto(DefaultExprPB pb) {
+        DefaultExpr defaultExpr = new DefaultExpr();
+        if (pb.hasExpr()) {
+            defaultExpr.expr = pb.getExpr();
+        }
+        if (pb.hasHasArguments()) {
+            defaultExpr.hasArguments = pb.getHasArguments();
+        }
+        if (pb.hasSerializedExpr()) {
+            defaultExpr.serializedExpr = pb.getSerializedExpr();
+        }
+        defaultExpr.restoreExprObject();
+        return defaultExpr;
     }
 
     public static boolean isValidDefaultFunction(String expr) {

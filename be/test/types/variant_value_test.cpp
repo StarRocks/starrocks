@@ -358,6 +358,24 @@ TEST(VariantMetadataTest, GetKeyRejectsTruncatedOffsetTable) {
     EXPECT_EQ("extra", key.value());
 }
 
+TEST(VariantRowValueTest, ToJsonTime) {
+    const auto to_json = [](int64_t micros) -> StatusOr<std::string> {
+        std::string bytes(1 + sizeof(int64_t), '\0');
+        bytes[0] = static_cast<char>(static_cast<uint8_t>(VariantType::TIME_NTZ) << 2);
+        micros = arrow::bit_util::ToLittleEndian(micros);
+        memcpy(bytes.data() + 1, &micros, sizeof(micros));
+        VariantRowValue row(VariantMetadata::kEmptyMetadata, bytes);
+        return row.to_json(cctz::utc_time_zone());
+    };
+    constexpr int64_t kHour = 3600LL * 1000000;
+    EXPECT_EQ(R"("00:00:00")", to_json(0).value_or(""));
+    EXPECT_EQ(R"("12:34:56")", to_json(12 * kHour + 34 * 60 * 1000000LL + 56 * 1000000LL).value_or(""));
+    EXPECT_EQ(R"("01:02:03.5")", to_json(kHour + 2 * 60 * 1000000LL + 3 * 1000000LL + 500000).value_or(""));
+    EXPECT_EQ(R"("23:59:59.999999")", to_json(24 * kHour - 1).value_or(""));
+    EXPECT_FALSE(to_json(-1).ok());
+    EXPECT_FALSE(to_json(24 * kHour).ok());
+}
+
 TEST(VariantRowValueTest, CompareFallbackToRawWhenToJsonFails) {
     // Valid metadata + unsupported variant type tag in value: to_json should fail
     // and compare should fallback to deterministic raw ordering.

@@ -125,23 +125,43 @@ TEST(PaimonGlobalIndexReaderTest, ForwardsAllScalarOperationsToEverySegment) {
 }
 
 TEST(PaimonGlobalIndexReaderTest, PreservesReaderOffsetAndUnionFailures) {
-    for (int fault = 0; fault < 4; ++fault) {
+    for (const auto& [fault, expected] :
+         {std::pair{0, "reader failure"}, std::pair{2, "offset failure"}, std::pair{3, "union failure"}}) {
         SCOPED_TRACE(fault);
         auto first = std::make_shared<FakeGlobalIndexReader>(std::make_shared<FailingIndexResult>(fault == 2));
         if (fault == 0) first->fail_with(paimon::Status::IOError("injected reader failure"));
-        if (fault == 1) first->set_return_null(true);
         auto second = std::make_shared<FakeGlobalIndexReader>(result_from_ranges({{0, 0}}));
         SegmentedIndexReader reader;
         reader.add(first, 100);
         reader.add(second, 200);
         auto result = reader.VisitIsNull();
         ASSERT_FALSE(result.ok());
-        const char* reason[] = {"reader failure", "null result", "offset failure", "union failure"};
-        EXPECT_NE(std::string::npos, result.status().ToString().find(reason[fault]));
+        EXPECT_NE(std::string::npos, result.status().ToString().find(expected));
         if (fault < 3) {
             EXPECT_TRUE(second->last_operation().empty());
         }
     }
+}
+
+TEST(PaimonGlobalIndexReaderTest, PropagatesNullResultWhenSegmentSkipsPruning) {
+    auto skipped = std::make_shared<FakeGlobalIndexReader>(result_from_ranges({{0, 0}}));
+    skipped->set_return_null(true);
+    auto following = std::make_shared<FakeGlobalIndexReader>(result_from_ranges({{0, 0}}));
+    SegmentedIndexReader reader;
+    reader.add(skipped, 100);
+    reader.add(following, 200);
+    auto result = reader.VisitGreaterThan(paimon::Literal(10));
+    ASSERT_TRUE(result.ok()) << result.status().ToString();
+    EXPECT_EQ(nullptr, result.value());
+    EXPECT_TRUE(following->last_operation().empty());
+
+    SegmentedIndexReader second_skipped;
+    auto first = std::make_shared<FakeGlobalIndexReader>(result_from_ranges({{0, 1}}));
+    second_skipped.add(first, 100);
+    second_skipped.add(skipped, 200);
+    auto second_result = second_skipped.VisitLessThan(paimon::Literal(10));
+    ASSERT_TRUE(second_result.ok()) << second_result.status().ToString();
+    EXPECT_EQ(nullptr, second_result.value());
 }
 
 TEST(PaimonGlobalIndexReaderTest, RejectsTruncatedNegativeAndOversizedMetadataLengths) {
@@ -236,8 +256,8 @@ TEST(PaimonGlobalIndexReaderTest, ReadsAllSupportedNativeKeyTypesAndNullBounds) 
             ASSERT_NE(nullptr, meta.metadata);
             EXPECT_TRUE(valid_btree_metadata(std::string_view(meta.metadata->data(), meta.metadata->size())));
         }
-        auto reader =
-                create_segment_reader(*indexer.value(), "k", c.type, files, metas.value(), paimon::GetDefaultPool());
+        auto reader = create_segment_reader(*indexer.value(), "k", c.type, files, metas.value(), c.values->length(),
+                                            paimon::GetDefaultPool());
         ASSERT_TRUE(reader.ok()) << reader.status().ToString();
         auto match = reader.value()->VisitEqual(c.match);
         ASSERT_TRUE(match.ok()) << match.status().ToString();
@@ -245,8 +265,26 @@ TEST(PaimonGlobalIndexReaderTest, ReadsAllSupportedNativeKeyTypesAndNullBounds) 
         auto nulls = reader.value()->VisitIsNull();
         ASSERT_TRUE(nulls.ok()) << nulls.status().ToString();
         expect_ranges(nulls.value(), {{2, 2}});
-        auto unsupported =
-                create_segment_reader(*indexer.value(), "k", "decimal", files, metas.value(), paimon::GetDefaultPool());
+        auto not_nulls = reader.value()->VisitIsNotNull();
+        ASSERT_TRUE(not_nulls.ok()) << not_nulls.status().ToString();
+        expect_ranges(not_nulls.value(), {{0, 1}});
+        auto not_match = reader.value()->VisitNotEqual(c.match);
+        ASSERT_TRUE(not_match.ok()) << not_match.status().ToString();
+        expect_ranges(not_match.value(), {{0, 0}});
+        // Mirrors FE->BE shard metadata where per-file GlobalIndexIOMeta.row_count is omitted (-1).
+        std::vector<paimon::GlobalIndexIOMeta> metas_without_row_count;
+        for (const auto& m : metas.value()) {
+            metas_without_row_count.emplace_back(m.file_path, m.file_size, -1, m.metadata);
+        }
+        auto reader_without_meta_count =
+                create_segment_reader(*indexer.value(), "k", c.type, files, metas_without_row_count, c.values->length(),
+                                      paimon::GetDefaultPool());
+        ASSERT_TRUE(reader_without_meta_count.ok()) << reader_without_meta_count.status().ToString();
+        auto not_match_without_meta = reader_without_meta_count.value()->VisitNotEqual(c.match);
+        ASSERT_TRUE(not_match_without_meta.ok()) << not_match_without_meta.status().ToString();
+        expect_ranges(not_match_without_meta.value(), {{0, 0}});
+        auto unsupported = create_segment_reader(*indexer.value(), "k", "decimal", files, metas.value(),
+                                                 c.values->length(), paimon::GetDefaultPool());
         EXPECT_TRUE(unsupported.status().IsInvalid());
     }
 }

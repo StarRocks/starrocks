@@ -771,7 +771,16 @@ Status ConnectorScanOperator::append_morsels(std::vector<MorselPtr>&& morsels) {
 
 Status ConnectorScanOperator::mark_split_source_morsel_finished() {
     auto* factory = down_cast<ConnectorScanOperatorFactory*>(_factory);
-    return factory->mark_split_source_morsel_finished();
+    const bool had_more_from_split = _morsel_queue->has_more_from_split();
+    RETURN_IF_ERROR(factory->mark_split_source_morsel_finished());
+    // The last report clears has_more_from_split of every queue, which finishes the scan of a sibling driver that
+    // only waited for it. When LIMIT finishes this driver, set_finishing() detaches its split sources and sends its
+    // wake-up before they report on close or at the end of a running IO task, so nothing else wakes a sibling that
+    // is parked in the event scheduler.
+    if (had_more_from_split && !_morsel_queue->has_more_from_split() && !_destroying) {
+        _source_factory()->observes().notify_source_observers();
+    }
+    return Status::OK();
 }
 
 int64_t ConnectorScanOperator::get_scan_table_id() const {

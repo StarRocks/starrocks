@@ -146,6 +146,14 @@ public class LakeTablet extends Tablet {
         return rowCountVersion > 0 && rowCountVersion == version ? rowCount : -1L;
     }
 
+    /**
+     * The tablet version the last collected row count and data size describe; 0 when unknown, as after an FE
+     * restart. Both writers set the data size just before this version.
+     */
+    public long getRowCountVersion() {
+        return rowCountVersion;
+    }
+
     public long getMinVersion() {
         return minVersion;
     }

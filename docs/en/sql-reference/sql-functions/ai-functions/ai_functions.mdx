@@ -135,6 +135,8 @@ SELECT ai_complete(
 
 ### Embed a video from object storage {/* #video-embedding */}
 
+This feature is supported from v4.2.1 onwards.
+
 Create `vision_embedding` with the native DashScope multimodal embedding endpoint. This example uses an S3 storage volume named `media_volume`. You need USAGE on the volume to call [get_presigned_file](../file-functions/presigned_functions.md#get_presigned_file). Replace the object URI with an MP4 video the volume can read. The model service must be able to reach the signed URL.
 
 ```sql
@@ -210,6 +212,8 @@ Each call accepts at most one [FILE](../../data-types/other-data-types/FILE.md).
 | `ai_embed` | `openai` compatible Embeddings | Yes | No | No |
 | `ai_embed` | `dashscope` native text embedding | Yes | No | No |
 | `ai_embed` | `dashscope` native multimodal embedding | Yes | Inline or URL | URL only |
+
+The `dashscope` rows are supported from v4.2.1 onwards. In v4.2.0, only the `openai` rows apply.
 
 For video input, use a native `dashscope` multimodal endpoint. The FILE overloads do not support audio or PDF files.
 

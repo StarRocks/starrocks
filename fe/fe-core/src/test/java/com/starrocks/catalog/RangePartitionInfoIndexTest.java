@@ -35,6 +35,7 @@ import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.ScalarType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 
 import java.time.LocalDate;
 import java.util.ArrayList;
@@ -68,9 +69,11 @@ public class RangePartitionInfoIndexTest {
     static void assertIndexMatches(RangePartitionInfo info, boolean isTemp) {
         List<Map.Entry<Long, Range<PartitionKey>>> expected = Lists.newArrayList(info.getIdToRange(isTemp).entrySet());
         // RANGE_MAP_ENTRY_COMPARATOR only looks at the lower endpoint, which leaves the order of an empty shadow
-        // range and the partition starting at the same key undefined. Break that tie the way the index does.
+        // range and the partition starting at the same key undefined, and so that of temporary partitions holding
+        // one range. Break those ties the way the index does.
         expected.sort(RangeUtils.RANGE_MAP_ENTRY_COMPARATOR
-                .thenComparing(e -> e.getValue().isEmpty(), Comparator.reverseOrder()));
+                .thenComparing(e -> e.getValue().isEmpty(), Comparator.reverseOrder())
+                .thenComparing(e -> e.getKey()));
         List<Map.Entry<Long, Range<PartitionKey>>> actual = info.getSortedRangeMap(isTemp);
         Assertions.assertEquals(expected.size(), actual.size(), "index size, temp=" + isTemp);
         for (int i = 0; i < expected.size(); i++) {
@@ -122,6 +125,130 @@ public class RangePartitionInfoIndexTest {
         // dropping an unknown id is a no-op
         info.dropPartition(999L);
         assertBothIndexesMatch(info);
+    }
+
+    @Test
+    public void testTemporaryPartitionsMayShareARange() throws Exception {
+        // Concurrent INSERT OVERWRITE of one partition each hold a temporary partition of its range.
+        List<Column> cols = intColumns();
+        RangePartitionInfo info = new RangePartitionInfo(cols);
+        info.addPartition(1L, false, intRange(cols, 10, 20), null, (short) 1, null);
+        info.addPartition(13L, true, intRange(cols, 10, 20), null, (short) 1, null);
+        info.addPartition(11L, true, intRange(cols, 10, 20), null, (short) 1, null);
+        info.addPartition(12L, true, intRange(cols, 20, 30), null, (short) 1, null);
+        assertBothIndexesMatch(info);
+        Assertions.assertEquals(Lists.newArrayList(11L, 13L, 12L), tempPartitionIds(info));
+
+        // copies keep all of them
+        assertBothIndexesMatch(new RangePartitionInfo(info));
+        assertBothIndexesMatch((RangePartitionInfo) info.clone());
+        RangePartitionInfo loaded = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(info), RangePartitionInfo.class);
+        assertBothIndexesMatch(loaded);
+        Assertions.assertEquals(Lists.newArrayList(11L, 13L, 12L), tempPartitionIds(loaded));
+
+        // swapping one in (REPLACE drops the formal partition first) leaves the other one of its range indexed
+        info.dropPartition(1L);
+        info.moveRangeFromTempToFormal(13L);
+        assertBothIndexesMatch(info);
+        Assertions.assertEquals(Lists.newArrayList(11L, 12L), tempPartitionIds(info));
+
+        // re-setting or dropping one moves or removes only that one
+        info.setRange(11L, true, intRange(cols, 20, 30));
+        assertBothIndexesMatch(info);
+        Assertions.assertEquals(Lists.newArrayList(11L, 12L), tempPartitionIds(info));
+        info.dropPartition(12L);
+        assertBothIndexesMatch(info);
+        Assertions.assertEquals(Lists.newArrayList(11L), tempPartitionIds(info));
+    }
+
+    @Test
+    public void testDynamicOverwriteTempPartitionSharesOnlyAnEqualRange() throws Exception {
+        List<Column> cols = intColumns();
+        Map<ColumnId, Column> schema = MetaUtils.buildIdToColumn(cols);
+        RangePartitionInfo info = new RangePartitionInfo(cols);
+        info.addPartition(11L, true, intRange(cols, 10, 20), null, (short) 1, null);
+        info.addPartition(12L, true, intRange(cols, 30, 40), null, (short) 1, null);
+
+        // A dynamic overwrite's temporary partition (a system desc named txn<id>_<name>) may hold exactly the range of
+        // another one ...
+        Assertions.assertEquals(intRange(cols, 10, 20),
+                info.checkAndCreateRange(schema, overwrite("txn2_p10", cols, "10", "20"), true));
+        Assertions.assertEquals(intRange(cols, 20, 30),
+                info.checkAndCreateRange(schema, overwrite("txn2_p20", cols, "20", "30"), true));
+        // ... but not overlap one otherwise: those belong to jobs that change the partition boundaries
+        assertIntersects(() -> info.checkAndCreateRange(schema, overwrite("txn2_p15", cols, "15", "25"), true));
+        assertIntersects(() -> info.checkAndCreateRange(schema, overwrite("txn2_p05", cols, "5", "15"), true));
+        assertIntersects(() -> info.checkAndCreateRange(schema, overwrite("txn2_p10", cols, "10", "40"), true));
+        // Other temporary partitions (a partition merge, ADD TEMPORARY PARTITION) may not share a range: a system desc
+        // without a transaction prefix, or one added by hand, even when its name looks like an overwrite's.
+        assertIntersects(() -> info.checkAndCreateRange(schema, overwrite("tp10", cols, "10", "20"), true));
+        assertIntersects(() -> info.checkAndCreateRange(schema, overwrite("txn_p10", cols, "10", "20"), true));
+        assertIntersects(() -> info.checkAndCreateRange(schema, fixed("txn1002_tmp_b", cols, "10", "20"), true));
+        // Temporary partitions never restrict formal ones.
+        Assertions.assertEquals(intRange(cols, 10, 20),
+                info.checkAndCreateRange(schema, overwrite("txn2_p10", cols, "10", "20"), false));
+
+        // The same holds in a batch, whose later partitions also see the earlier ones.
+        Map<Long, Range<PartitionKey>> ranges = info.checkNewRangePartitionDescs(schema, Lists.newArrayList(
+                partitionAndDesc(1001L, overwrite("txn2_p10", cols, "10", "20")),
+                partitionAndDesc(1002L, overwrite("txn3_p10", cols, "10", "20")),
+                partitionAndDesc(1003L, overwrite("txn2_p20", cols, "20", "30"))), true);
+        Assertions.assertEquals(intRange(cols, 10, 20), ranges.get(1001L));
+        Assertions.assertEquals(intRange(cols, 10, 20), ranges.get(1002L));
+        Assertions.assertEquals(intRange(cols, 20, 30), ranges.get(1003L));
+        assertIntersects(() -> info.checkNewRangePartitionDescs(schema, Lists.newArrayList(
+                partitionAndDesc(1001L, overwrite("txn2_p20", cols, "20", "30")),
+                partitionAndDesc(1002L, overwrite("txn2_p25", cols, "25", "35"))), true));
+        assertIntersects(() -> info.checkNewRangePartitionDescs(schema, Lists.newArrayList(
+                partitionAndDesc(1001L, overwrite("tp10", cols, "10", "20"))), true));
+        assertIntersects(() -> info.checkNewRangePartitionDescs(schema, Lists.newArrayList(
+                partitionAndDesc(1001L, fixed("txn1002_tmp_b", cols, "10", "20"))), true));
+        assertBothIndexesMatch(info); // checking must not mutate the index
+    }
+
+    @Test
+    public void testTemporaryPartitionsStartingAtOneKeyAreKeyedByTheWidest() throws Exception {
+        // A static overwrite copies its source partition's range without a check, so temporary partitions may start at
+        // one key and end at different ones. The index keeps them all under the widest range, which a new temporary
+        // partition must not overlap.
+        List<Column> cols = intColumns();
+        Map<ColumnId, Column> schema = MetaUtils.buildIdToColumn(cols);
+        RangePartitionInfo info = new RangePartitionInfo(cols);
+        info.addPartition(21L, true, intRange(cols, 10, 20), null, (short) 1, null);
+        info.addPartition(22L, true, intRange(cols, 10, 30), null, (short) 1, null);
+        assertBothIndexesMatch(info);
+        Assertions.assertEquals(Lists.newArrayList(21L, 22L), tempPartitionIds(info));
+        assertIntersects(() -> info.checkAndCreateRange(schema, overwrite("txn2_p20", cols, "20", "25"), true));
+        // equal to the narrower one, but a partial overlap of the wider one
+        assertIntersects(() -> info.checkAndCreateRange(schema, overwrite("txn2_p10", cols, "10", "20"), true));
+
+        // once the wider one is gone, the remaining range is the key again
+        info.dropPartition(22L);
+        assertBothIndexesMatch(info);
+        Assertions.assertEquals(Lists.newArrayList(21L), tempPartitionIds(info));
+        Assertions.assertEquals(intRange(cols, 20, 25),
+                info.checkAndCreateRange(schema, overwrite("txn2_p20", cols, "20", "25"), true));
+        Assertions.assertEquals(intRange(cols, 10, 20),
+                info.checkAndCreateRange(schema, overwrite("txn2_p10", cols, "10", "20"), true));
+
+        // and a wider one added later takes the key over
+        info.addPartition(23L, true, intRange(cols, 10, 30), null, (short) 1, null);
+        assertBothIndexesMatch(info);
+        Assertions.assertEquals(Lists.newArrayList(21L, 23L), tempPartitionIds(info));
+        assertIntersects(() -> info.checkAndCreateRange(schema, overwrite("txn2_p20", cols, "20", "25"), true));
+    }
+
+    private static List<Long> tempPartitionIds(RangePartitionInfo info) {
+        return info.getSortedRangeMap(true).stream().map(Map.Entry::getKey).collect(Collectors.toList());
+    }
+
+    private static Pair<Partition, PartitionDesc> partitionAndDesc(long id, SingleRangePartitionDesc desc) {
+        return Pair.create(new Partition(id, desc.getPartitionName(), null), desc);
+    }
+
+    private static void assertIntersects(Executable check) {
+        DdlException e = Assertions.assertThrows(DdlException.class, check);
+        Assertions.assertTrue(e.getMessage().contains("is intersected with range"), e.getMessage());
     }
 
     @Test
@@ -491,7 +618,20 @@ public class RangePartitionInfoIndexTest {
     }
 
     private static SingleRangePartitionDesc fixed(List<Column> cols, String lo, String hi) throws AnalysisException {
-        SingleRangePartitionDesc d = new SingleRangePartitionDesc(false, "p_new",
+        return fixed("p_new", cols, lo, hi);
+    }
+
+    // What a dynamic overwrite asks for: a desc the FE generates (a system desc), named by its caller.
+    private static SingleRangePartitionDesc overwrite(String name, List<Column> cols, String lo, String hi)
+            throws AnalysisException {
+        SingleRangePartitionDesc d = fixed(name, cols, lo, hi);
+        d.setSystem(true);
+        return d;
+    }
+
+    private static SingleRangePartitionDesc fixed(String name, List<Column> cols, String lo, String hi)
+            throws AnalysisException {
+        SingleRangePartitionDesc d = new SingleRangePartitionDesc(false, name,
                 new PartitionKeyDesc(Lists.newArrayList(new PartitionValue(lo)),
                         Lists.newArrayList(new PartitionValue(hi))), null);
         PartitionDescAnalyzer.analyzeSingleRangePartitionDesc(d, cols.size(), null);

@@ -15,19 +15,28 @@
 package com.starrocks.sql.spm;
 
 import com.google.common.base.Preconditions;
+import com.starrocks.common.jmockit.Deencapsulation;
+import com.starrocks.qe.SimpleExecutor;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.analyzer.ShowStmtAnalyzer;
+import com.starrocks.sql.ast.QueryStatement;
+import com.starrocks.sql.ast.SelectRelation;
 import com.starrocks.sql.ast.StatementBase;
+import com.starrocks.sql.ast.expression.FunctionCallExpr;
+import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.sql.ast.spm.CreateBaselinePlanStmt;
 import com.starrocks.sql.ast.spm.ShowBaselinePlanStmt;
 import com.starrocks.sql.common.UnsupportedException;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.sql.plan.PlanTestBase;
+import com.starrocks.statistic.StatisticUtils;
+import com.starrocks.statistic.StatsConstants;
 import com.starrocks.utframe.AIProviderTestUtil;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import java.util.List;
 
@@ -70,7 +79,7 @@ public class SPMPlanBindTest extends PlanTestBase {
             CreateBaselinePlanStmt geomStmt = createBaselinePlanStmt(sql.formatted(geometry, geometry));
             Assertions.assertEquals(error + "GEOGRAPHY", Assertions.assertThrows(SemanticException.class,
                     () -> new SPMPlanBuilder(connectContext, geogStmt).execute()).getDetailMsg());
-            Assertions.assertEquals(error + "GEOMETRY", Assertions.assertThrows(SemanticException.class,
+            Assertions.assertEquals(error + "GEOMETRY('EPSG:3857')", Assertions.assertThrows(SemanticException.class,
                     () -> new SPMPlanBuilder(connectContext, geomStmt).execute()).getDetailMsg());
 
             for (String value : List.of("PARSE_JSON('1')", "TO_BITMAP(1)", "HLL_HASH('a')")) {
@@ -665,6 +674,55 @@ public class SPMPlanBindTest extends PlanTestBase {
         ShowBaselinePlanStmt s = (ShowBaselinePlanStmt) statements.get(0);
         ShowStmtAnalyzer.analyze(s, connectContext);
         return s;
+    }
+
+    @Test
+    public void testStringEnumPlanSqlRoundTrip() {
+        var stmt = createBaselinePlanStmt(
+                "SELECT t1a FROM test_all_type WHERE t1a = _spm_const_enum(1, 'O''Brien', '')");
+        BaselinePlan baseline = SPMStmtExecutor.execute(connectContext, stmt);
+        try {
+            var saved = executeShowBaselinePlan("SHOW BASELINE WHERE id = " + baseline.getId());
+            Assertions.assertEquals(1, saved.size());
+            var query = Assertions.assertInstanceOf(QueryStatement.class,
+                    SqlParser.parse(saved.get(0).getPlanSql(), connectContext.getSessionVariable()).get(0));
+            var select = Assertions.assertInstanceOf(SelectRelation.class, query.getQueryRelation());
+            var call = Assertions.assertInstanceOf(FunctionCallExpr.class, select.getWhereClause().getChild(1));
+            Assertions.assertEquals(SPMFunctions.CONST_ENUM_FUNC, call.getFnName().toString());
+            Assertions.assertEquals("O'Brien", Assertions.assertInstanceOf(StringLiteral.class, call.getChild(1)).getValue());
+            Assertions.assertEquals("", Assertions.assertInstanceOf(StringLiteral.class, call.getChild(2)).getValue());
+        } finally {
+            connectContext.getSqlPlanStorage().dropBaselinePlan(List.of(baseline.getId()));
+        }
+    }
+
+    @Test
+    public void testGlobalShowBaselineWithQuotedSql() {
+        var stmt = createShowBaselinePlan("SHOW BASELINE WHERE planSQL = 'SELECT ''x'''");
+        String sql = new SQLPlanGlobalStorage().generateQuerySql(stmt.getWhere()).orElseThrow();
+        Assertions.assertTrue(sql.endsWith("WHERE plan_sql = 'SELECT ''x'''"), sql);
+    }
+
+    @Test
+    public void testGlobalShowBaselineWithNumericId() {
+        var stmt = createShowBaselinePlan("SHOW BASELINE WHERE id = 42");
+        String sql = new SQLPlanGlobalStorage().generateQuerySql(stmt.getWhere()).orElseThrow();
+        Assertions.assertEquals("SELECT * FROM spm_baselines  WHERE id = 42", sql);
+    }
+
+    @Test
+    public void testQueryGlobalBaselineWithQuotedSourceAndDigest() {
+        var storage = new SQLPlanGlobalStorage();
+        var executor = Mockito.mock(SimpleExecutor.class);
+        Deencapsulation.setField(storage, "executor", executor);
+        try (var statistics = Mockito.mockStatic(StatisticUtils.class)) {
+            statistics.when(() -> StatisticUtils.checkStatisticTables(List.of(StatsConstants.SPM_BASELINE_TABLE_NAME)))
+                    .thenReturn(true);
+            storage.queryBaselinePlan(List.of("SELECT 1", "SELECT 'x'"), "owner's baseline");
+        }
+
+        Mockito.verify(executor).executeDQL("SELECT * FROM spm_baselines WHERE source = 'owner''s baseline'"
+                + " and bind_sql_digest IN ('SELECT 1','SELECT ''x''')");
     }
 
     @Test

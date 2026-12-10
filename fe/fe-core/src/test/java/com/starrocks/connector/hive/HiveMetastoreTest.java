@@ -44,6 +44,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static com.starrocks.connector.hive.RemoteFileInputFormat.ORC;
 import static org.apache.hadoop.hive.common.StatsSetupConst.NUM_FILES;
@@ -302,6 +303,36 @@ public class HiveMetastoreTest {
         HivePartitionStats stats2 = statistics.get("col1=2");
         Assertions.assertEquals(50, stats2.getCommonStats().getRowNums());
         Assertions.assertTrue(stats2.getColumnStats().isEmpty());
+        Assertions.assertTrue(stats1.isColumnStatsFetchFailed());
+        Assertions.assertTrue(stats2.isColumnStatsFetchFailed());
+    }
+
+    @Test
+    public void testGetPartitionStatisticsKeepsFetchedColumnStatsOnPartialFailure() {
+        HiveMetaClient client = new MockedHiveMetaClient() {
+            @Override
+            public Map<String, List<ColumnStatisticsObj>> getPartitionColumnStats(String dbName, String tableName,
+                                                                                   List<String> partitionNames,
+                                                                                   List<String> columns) {
+                Map<String, List<ColumnStatisticsObj>> fetched =
+                        super.getPartitionColumnStats(dbName, tableName, partitionNames, columns);
+                fetched.remove("col1=2");
+                throw new HiveMetaClient.PartitionColumnStatsException("timed out", null, fetched, Set.of("col1=2"));
+            }
+        };
+        HiveMetastore metastore = new HiveMetastore(client, "hive_catalog", MetastoreType.HMS);
+        com.starrocks.catalog.Table hiveTable = metastore.getTable("db1", "table1");
+        Map<String, HivePartitionStats> statistics =
+                metastore.getPartitionStatistics(hiveTable, Lists.newArrayList("col1=1", "col1=2"));
+
+        HivePartitionStats stats1 = statistics.get("col1=1");
+        Assertions.assertFalse(stats1.getColumnStats().isEmpty());
+        Assertions.assertFalse(stats1.isColumnStatsFetchFailed());
+
+        HivePartitionStats stats2 = statistics.get("col1=2");
+        Assertions.assertEquals(50, stats2.getCommonStats().getRowNums());
+        Assertions.assertTrue(stats2.getColumnStats().isEmpty());
+        Assertions.assertTrue(stats2.isColumnStatsFetchFailed());
     }
 
     @Test

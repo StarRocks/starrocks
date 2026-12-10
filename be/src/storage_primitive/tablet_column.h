@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "base/status.h"
 #include "base/string/c_string.h"
 #include "column/column_access_path.h"
 #include "gen_cpp/olap_file.pb.h"
@@ -66,7 +67,6 @@ public:
 
     TabletColumn();
     TabletColumn(const ColumnPB& column);
-    TabletColumn(const TColumn& column);
     TabletColumn(StorageAggregateType agg, LogicalType type);
     TabletColumn(StorageAggregateType agg, LogicalType type, bool is_nullable);
     TabletColumn(StorageAggregateType agg, LogicalType type, bool is_nullable, int32_t unique_id, size_t length);
@@ -82,7 +82,7 @@ public:
     void swap(TabletColumn* rhs);
 
     void init_from_pb(const ColumnPB& column);
-    void init_from_thrift(const TColumn& column);
+    Status init_from_thrift(const TColumn& column);
     void to_schema_pb(ColumnPB* column) const;
 
     ColumnUID unique_id() const { return _unique_id; }
@@ -94,7 +94,7 @@ public:
     LogicalType type() const { return _type; }
     void set_type(LogicalType type) { _type = type; }
 
-    // In-memory metadata for scalar GEO columns. ColumnPB cannot carry this descriptor yet.
+    // Descriptor for scalar GEO columns, persisted in ColumnPB.geo.
     void set_geo_descriptor(GeoTypeDescriptor descriptor) {
         _get_or_alloc_extra_fields()->geo_descriptor = std::make_shared<const GeoTypeDescriptor>(std::move(descriptor));
     }

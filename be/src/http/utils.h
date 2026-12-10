@@ -26,6 +26,8 @@
 namespace starrocks {
 
 class HttpRequest;
+class TExecPlanFragmentParams;
+class TStreamLoadPutRequest;
 
 void do_file_response(const std::string& dir_path, HttpRequest* req);
 
@@ -54,4 +56,11 @@ std::string get_content_type(const std::string& file_name);
 Status parse_int64_param(const std::string& name, const std::string& value, int64_t* result,
                          int64_t min = std::numeric_limits<int64_t>::min(),
                          int64_t max = std::numeric_limits<int64_t>::max());
+
+// Refuses a load that asked for a flexible partial update when the FE did not plan it as one. An FE that does not
+// know about flexible partial update ignores the flexible bit of the request and plans a plain partial update of the
+// union of the columns, which would overwrite the columns a row omits with NULL. A flexible plan always marks its
+// table sink.
+Status check_planned_as_flexible_partial_update(const TStreamLoadPutRequest& request,
+                                                const TExecPlanFragmentParams& plan);
 } // namespace starrocks

@@ -51,8 +51,8 @@ under the License.
         <unboundid.ldapsdk.version>7.0.5</unboundid.ldapsdk.version>
         <jprotobuf-starrocks.version>1.0.0</jprotobuf-starrocks.version>
         <log4j.version>2.19.0</log4j.version>
-        <jackson.version>2.21.7</jackson.version>
-        <!-- jackson-annotations doesn't have 2.21.7 version released -->
+        <jackson.version>2.21.8</jackson.version>
+        <!-- jackson-annotations doesn't have 2.21.8 version released -->
         <jackson-annotations.version>2.21</jackson-annotations.version>
         <spark.version>3.5.7</spark.version>
         <parquet.version>1.18.1</parquet.version>
@@ -85,7 +85,7 @@ under the License.
         <fluss.version>1.0.0</fluss.version>
         <delta-kernel.version>4.3.0</delta-kernel.version>
         <iceberg.version>1.12.0</iceberg.version>
-        <staros.version>4.3-rc2</staros.version>
+        <staros.version>4.3-rc3</staros.version>
         <!-- hadoop-azure requires no more than jetty10+ -->
         <!-- https://stackoverflow.com/questions/66713254/spark-wasb-and-jetty-11 -->
         <jetty.version>9.4.58.v20250814</jetty.version>
