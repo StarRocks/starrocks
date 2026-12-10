@@ -65,14 +65,4 @@ public record ScanStatsPlan(String cacheKey, ScanStatsWork work, List<ScalarOper
         this(cacheKey, work, appliedConjuncts, List.of(),
                 (deadline, interpolate) -> collect.apply(deadline), Function.identity());
     }
-
-    /** Collects, estimating a partly kept partition where the source can. */
-    public Statistics collect(ScanStatsDeadline deadline) {
-        return collector.collect(deadline, true);
-    }
-
-    /** Collects, declining at the first partly kept partition. */
-    public Statistics collectExact(ScanStatsDeadline deadline) {
-        return collector.collect(deadline, false);
-    }
 }

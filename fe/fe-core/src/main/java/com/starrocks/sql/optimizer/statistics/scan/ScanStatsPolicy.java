@@ -22,5 +22,9 @@ package com.starrocks.sql.optimizer.statistics.scan;
  * within the budget, before anything is read.
  */
 public interface ScanStatsPolicy {
-    ScanStatsResult estimate(ScanStatsRequest request, ScanStatsSources sources);
+    /**
+     * @param metadataBlocked whether the table is on the statistics blacklist, read by the caller from the statistics
+     *                        storage: its statistics must come from ANALYZE only
+     */
+    ScanStatsResult estimate(ScanStatsRequest request, ScanStatsSources sources, boolean metadataBlocked);
 }
