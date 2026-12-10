@@ -88,7 +88,7 @@ public class TrinoQueryTest extends TrinoTestBase {
         assertPlanContains(sql, "<slot 4> : CAST(1: v1 AS DECIMAL128(22,0)) + 1.234");
 
         sql = "select v1 - v2 * 10 / 5 from t0";
-        assertPlanContains(sql, "<slot 4> : CAST(1: v1 AS DOUBLE) - CAST(2: v2 * 10 AS DOUBLE) / 5.0");
+        assertPlanContains(sql, "<slot 4> : CAST(1: v1 AS DOUBLE) - (CAST(2: v2 * 10 AS DOUBLE) / 5.0)");
     }
 
     @Test

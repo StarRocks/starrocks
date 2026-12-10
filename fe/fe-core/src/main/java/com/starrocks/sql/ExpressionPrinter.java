@@ -15,7 +15,6 @@
 package com.starrocks.sql;
 
 import com.starrocks.catalog.FunctionSet;
-import com.starrocks.sql.ast.expression.ArithmeticExpr;
 import com.starrocks.sql.optimizer.operator.scalar.ArrayOperator;
 import com.starrocks.sql.optimizer.operator.scalar.BetweenPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
@@ -120,13 +119,11 @@ public class ExpressionPrinter<C> extends ScalarOperatorVisitor<String, C> {
                 .map(p -> print(p, context)).collect(Collectors.joining(", ")) + ")";
     }
 
-    // Keeps the grouping of a nested + - * / operand, e.g. (a + 1) * 2 or a - (b - 1).
+    // Groups a nested + - * / operand, as MySQL does: (a + 1) * 2, (a + b) + c, a - (b - 1).
     private String printArithmeticOperand(CallOperator call, int index, C context) {
         ScalarOperator operand = call.getChild(index);
         String sql = print(operand, context);
-        if (operand instanceof CallOperator child && isInfixArithmetic(child.getFnName())
-                && ArithmeticExpr.operandNeedsParentheses(ArithmeticExpr.getArithmeticOperator(call.getFnName()),
-                        ArithmeticExpr.getArithmeticOperator(child.getFnName()), index == 1)) {
+        if (operand instanceof CallOperator child && isInfixArithmetic(child.getFnName())) {
             return "(" + sql + ")";
         }
         return sql;

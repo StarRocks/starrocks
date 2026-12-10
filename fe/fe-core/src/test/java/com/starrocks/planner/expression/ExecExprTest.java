@@ -879,13 +879,13 @@ public class ExecExprTest {
         assertEquals("(<slot 1> + 1) * 2", ExecExprExplain.explain(
                 arithmetic(ArithmeticExpr.Operator.MULTIPLY,
                         arithmetic(ArithmeticExpr.Operator.ADD, a, makeIntLiteral(1)), makeIntLiteral(2))));
-        assertEquals("<slot 1> * 2 + 1", ExecExprExplain.explain(
+        assertEquals("(<slot 1> * 2) + 1", ExecExprExplain.explain(
                 arithmetic(ArithmeticExpr.Operator.ADD,
                         arithmetic(ArithmeticExpr.Operator.MULTIPLY, a, makeIntLiteral(2)), makeIntLiteral(1))));
         assertEquals("<slot 1> - (<slot 2> - 1)", ExecExprExplain.explain(
                 arithmetic(ArithmeticExpr.Operator.SUBTRACT, a,
                         arithmetic(ArithmeticExpr.Operator.SUBTRACT, b, makeIntLiteral(1)))));
-        assertEquals("<slot 1> - <slot 2> - 1", ExecExprExplain.explain(
+        assertEquals("(<slot 1> - <slot 2>) - 1", ExecExprExplain.explain(
                 arithmetic(ArithmeticExpr.Operator.SUBTRACT,
                         arithmetic(ArithmeticExpr.Operator.SUBTRACT, a, b), makeIntLiteral(1))));
         assertEquals("<slot 1> & (<slot 2> | 1)", ExecExprExplain.explain(
