@@ -185,7 +185,7 @@ public abstract class DeltaLakeMetastore implements IDeltaLakeMetastore {
         DeltaLakeEngine deltaEngine = (DeltaLakeEngine) deltaLakeTable.getDeltaEngine();
         List<String> partitionColumnNames = deltaLakeTable.getPartitionColumnNames();
 
-        ScanBuilder scanBuilder = deltaLakeTable.getDeltaSnapshot().getScanBuilder(deltaEngine);
+        ScanBuilder scanBuilder = deltaLakeTable.getDeltaSnapshot().getScanBuilder();
         Scan scan = scanBuilder.build();
         try (FileSystemAccess access = deltaEngine.acquireFileSystemAccess();
                 CloseableIterator<FilteredColumnarBatch> scanFilesAsBatches = scan.getScanFiles(deltaEngine)) {

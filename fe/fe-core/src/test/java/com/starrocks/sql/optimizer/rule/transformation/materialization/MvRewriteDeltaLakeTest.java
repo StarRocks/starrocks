@@ -86,7 +86,7 @@ public class MvRewriteDeltaLakeTest extends MVTestBase {
 
         long[] version = {7};
         SnapshotImpl snapshot = Mockito.mock(SnapshotImpl.class);
-        Mockito.when(snapshot.getVersion(Mockito.any())).thenAnswer(invocation -> version[0]);
+        Mockito.when(snapshot.getVersion()).thenAnswer(invocation -> version[0]);
         new MockUp<DeltaLakeTable>() {
             @Mock
             public Snapshot getDeltaSnapshot() {
