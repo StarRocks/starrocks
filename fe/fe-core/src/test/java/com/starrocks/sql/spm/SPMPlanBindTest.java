@@ -19,7 +19,11 @@ import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.qe.SimpleExecutor;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.analyzer.ShowStmtAnalyzer;
+import com.starrocks.sql.ast.QueryStatement;
+import com.starrocks.sql.ast.SelectRelation;
 import com.starrocks.sql.ast.StatementBase;
+import com.starrocks.sql.ast.expression.FunctionCallExpr;
+import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.sql.ast.spm.CreateBaselinePlanStmt;
 import com.starrocks.sql.ast.spm.ShowBaselinePlanStmt;
 import com.starrocks.sql.common.UnsupportedException;
@@ -670,6 +674,26 @@ public class SPMPlanBindTest extends PlanTestBase {
         ShowBaselinePlanStmt s = (ShowBaselinePlanStmt) statements.get(0);
         ShowStmtAnalyzer.analyze(s, connectContext);
         return s;
+    }
+
+    @Test
+    public void testStringEnumPlanSqlRoundTrip() {
+        var stmt = createBaselinePlanStmt(
+                "SELECT t1a FROM test_all_type WHERE t1a = _spm_const_enum(1, 'O''Brien', '')");
+        BaselinePlan baseline = SPMStmtExecutor.execute(connectContext, stmt);
+        try {
+            var saved = executeShowBaselinePlan("SHOW BASELINE WHERE id = " + baseline.getId());
+            Assertions.assertEquals(1, saved.size());
+            var query = Assertions.assertInstanceOf(QueryStatement.class,
+                    SqlParser.parse(saved.get(0).getPlanSql(), connectContext.getSessionVariable()).get(0));
+            var select = Assertions.assertInstanceOf(SelectRelation.class, query.getQueryRelation());
+            var call = Assertions.assertInstanceOf(FunctionCallExpr.class, select.getWhereClause().getChild(1));
+            Assertions.assertEquals(SPMFunctions.CONST_ENUM_FUNC, call.getFnName().toString());
+            Assertions.assertEquals("O'Brien", Assertions.assertInstanceOf(StringLiteral.class, call.getChild(1)).getValue());
+            Assertions.assertEquals("", Assertions.assertInstanceOf(StringLiteral.class, call.getChild(2)).getValue());
+        } finally {
+            connectContext.getSqlPlanStorage().dropBaselinePlan(List.of(baseline.getId()));
+        }
     }
 
     @Test

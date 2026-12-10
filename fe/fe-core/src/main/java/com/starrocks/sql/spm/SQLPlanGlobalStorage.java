@@ -134,15 +134,7 @@ class SQLPlanGlobalStorage implements SQLPlanStorage {
             ScalarOperatorRewriter re = new ScalarOperatorRewriter();
             ScalarOperator result = re.rewrite(p, ScalarOperatorRewriter.DEFAULT_REWRITE_RULES);
             if (!result.isConstantRef()) {
-                Expr2SQLPrinter<Void> print = new Expr2SQLPrinter<>() {
-                    @Override
-                    public String visitConstant(ConstantOperator literal, Void context) {
-                        if (!literal.isNull() && literal.getType().isStringType()) {
-                            return quote(literal.getVarchar());
-                        }
-                        return super.visitConstant(literal, context);
-                    }
-                };
+                Expr2SQLPrinter<Void> print = new Expr2SQLPrinter<>();
                 sql += " WHERE " + print.print(result);
             } else if (result.isConstantNullOrFalse()) {
                 return Optional.empty();

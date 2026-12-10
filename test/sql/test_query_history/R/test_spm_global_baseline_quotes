@@ -23,7 +23,11 @@ otherx
 CREATE GLOBAL BASELINE USING SELECT concat(tag, 'x') FROM spm_quotes_${uuid0} ORDER BY id;
 -- result:
 -- !result
-[UC]function: baseline_id=execute_sql("SHOW BASELINE ON SELECT concat(tag, 'x') FROM spm_quotes_${uuid0} ORDER BY id", True)["result"][0][0]
+[UC]function: baseline_id=execute_sql("SELECT id FROM _statistics_.spm_baselines WHERE LOCATE('spm_quotes_${uuid0}', bind_sql) > 0", True)["result"][0][0]
+function: print_query_columns("SHOW BASELINE ON SELECT concat(tag, 'x') FROM spm_quotes_${uuid0} ORDER BY id", "Id") == "${baseline_id}"
+-- result:
+True
+-- !result
 SET enable_spm_rewrite = true;
 -- result:
 -- !result
