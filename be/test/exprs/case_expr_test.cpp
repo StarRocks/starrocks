@@ -172,7 +172,7 @@ TEST_F(VectorizedCaseExprTest, whenArrayMapCase) {
     expr_node.case_expr.has_case_expr = true;
     expr_node.case_expr.has_else_expr = false;
 
-    std::unique_ptr<Expr> expr(VectorizedCaseExprFactory::from_thrift(expr_node, TYPE_ARRAY, TYPE_MAP));
+    std::unique_ptr<Expr> expr(VectorizedCaseExprFactory::from_thrift(expr_node, TYPE_MAP, TYPE_ARRAY));
 
     auto array0 = ColumnHelper::create_column(TYPE_ARRAY_INT_DESC, true);
     array0->append_datum(DatumArray{Datum((int32_t)1), Datum((int32_t)4)}); // [1,4]
@@ -216,16 +216,70 @@ TEST_F(VectorizedCaseExprTest, whenArrayMapCase) {
     {
         Chunk chunk;
         ColumnPtr ptr = expr->evaluate(nullptr, &chunk);
-        if (ptr->is_nullable()) {
-            ptr = down_cast<const NullableColumn*>(ptr.get())->data_column();
-        }
-        ASSERT_TRUE(ptr->is_map());
         ASSERT_EQ(ptr->size(), 3);
-
-        for (int j = 0; j < ptr->size(); ++j) {
-            ASSERT_TRUE(ptr->equals(j, *map_column_not_nullable, j));
-        }
+        // [1,4] matches itself in the second WHEN. A NULL element makes v = w NULL, so [NULL, NULL] and [NULL, 12]
+        // match no WHEN, not even the same value, as in CASE WHEN v = w.
+        ASSERT_FALSE(ptr->is_null(0));
+        ASSERT_TRUE(ptr->is_null(1));
+        ASSERT_TRUE(ptr->is_null(2));
+        const Column* data = ColumnHelper::get_data_column(ptr.get());
+        ASSERT_TRUE(data->is_map());
+        ASSERT_TRUE(data->equals(0, *map_column_not_nullable, 0));
     }
+}
+
+TEST_F(VectorizedCaseExprTest, complexCaseValueTypeFromChildTypeDesc) {
+    expr_node.case_expr.has_case_expr = true;
+    expr_node.case_expr.has_else_expr = false;
+    expr_node.__isset.case_expr = true;
+    expr_node.type = gen_type_desc(TPrimitiveType::VARCHAR);
+
+    // child_type has no value for ARRAY: an FE that does not send child_type_desc leaves it INVALID_TYPE
+    expr_node.child_type = TPrimitiveType::INVALID_TYPE;
+    std::unique_ptr<Expr> legacy(VectorizedCaseExprFactory::from_thrift(expr_node));
+    ASSERT_EQ(nullptr, legacy);
+
+    expr_node.__set_child_type_desc(TYPE_ARRAY_INT_DESC.to_thrift());
+    std::unique_ptr<Expr> expr(VectorizedCaseExprFactory::from_thrift(expr_node));
+    ASSERT_NE(nullptr, expr);
+
+    auto case_column = ColumnHelper::create_column(TYPE_ARRAY_INT_DESC, true);
+    case_column->append_datum(DatumArray{Datum((int32_t)1), Datum((int32_t)2)}); // [1,2]
+    case_column->append_datum(DatumArray{Datum((int32_t)3)});                    // [3]
+    case_column->append_datum(DatumArray{Datum((int32_t)1), Datum()});           // [1,NULL]
+    case_column->append_nulls(1);                                                // NULL
+    auto case_expr = MockExpr(TYPE_ARRAY_INT_DESC, std::move(case_column));
+
+    auto when_column = ColumnHelper::create_column(TYPE_ARRAY_INT_DESC, false);
+    for (int i = 0; i < 4; ++i) {
+        when_column->append_datum(DatumArray{Datum((int32_t)1), Datum((int32_t)2)}); // [1,2]
+    }
+    auto when_expr = MockExpr(TYPE_ARRAY_INT_DESC, std::move(when_column));
+    auto when_self = MockExpr(TYPE_ARRAY_INT_DESC, case_expr.evaluate(nullptr, nullptr)->clone()); // the value itself
+
+    const TypeDescriptor varchar_desc = TypeDescriptor::create_varchar_type(10);
+    auto then_x_column = ColumnHelper::create_column(varchar_desc, false);
+    auto then_self_column = ColumnHelper::create_column(varchar_desc, false);
+    for (int i = 0; i < 4; ++i) {
+        then_x_column->append_datum(Datum(Slice("x")));
+        then_self_column->append_datum(Datum(Slice("self")));
+    }
+    auto then_x = MockExpr(varchar_desc, std::move(then_x_column));
+    auto then_self = MockExpr(varchar_desc, std::move(then_self_column));
+
+    expr->_children.push_back(&case_expr);
+    expr->_children.push_back(&when_expr);
+    expr->_children.push_back(&then_x);
+    expr->_children.push_back(&when_self);
+    expr->_children.push_back(&then_self);
+
+    Chunk chunk;
+    ColumnPtr ptr = expr->evaluate(nullptr, &chunk);
+    ASSERT_EQ(4, ptr->size());
+    ASSERT_EQ("x", ptr->get(0).get_slice().to_string());
+    ASSERT_EQ("self", ptr->get(1).get_slice().to_string());
+    ASSERT_TRUE(ptr->is_null(2));
+    ASSERT_TRUE(ptr->is_null(3));
 }
 
 // old tests also test _evaluate_complex()
