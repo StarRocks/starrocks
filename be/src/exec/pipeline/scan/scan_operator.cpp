@@ -448,19 +448,16 @@ Status ScanOperator::set_finishing(RuntimeState* state) {
                                                                           : "");
     }
     std::lock_guard guard(_task_mutex);
-    // Set before closing the chunk sources below: the last split source to report wakes every source observer,
-    // this driver's too, while _task_mutex is held, and has_output() returns early once _is_finished is set
-    // instead of taking _task_mutex.
+    // Set before the reports below: the last split source to report wakes every source observer, this driver's too,
+    // while _task_mutex is held, and has_output() returns early once _is_finished is set instead of taking it.
     _is_finished = true;
-    // Close the chunk sources that run no IO task now, so that a split source reports itself before it is detached.
-    // A sibling driver whose scan waits for that report cannot wait for close(): when this driver stays in
-    // PENDING_FINISH until the sibling sends EOS, close() never comes. A running IO task closes its chunk source
-    // when it ends.
-    if (state != nullptr) {
-        for (size_t i = 0; i < _chunk_sources.size(); i++) {
-            if (!_is_io_task_running[i]) {
-                _close_chunk_source_unlocked(state, i);
-            }
+    // A split source that runs no IO task reports itself now instead of in close(), before it is detached. A sibling
+    // driver whose scan waits for that report cannot wait for close(): when this driver stays in PENDING_FINISH until
+    // the sibling sends EOS, close() never comes. The sources stay open until close(), since closing a reader can
+    // block, and the poller may call set_finishing() while holding its lock. A running IO task reports when it ends.
+    for (size_t i = 0; i < _chunk_sources.size(); i++) {
+        if (!_is_io_task_running[i] && _chunk_sources[i] != nullptr) {
+            _chunk_sources[i]->report_split_source_finished();
         }
     }
     _detach_chunk_sources();

@@ -937,6 +937,11 @@ ConnectorScanOperatorIOTasksMemLimiter* ConnectorChunkSource::_get_io_tasks_mem_
     return f->_io_tasks_mem_limiter;
 }
 
+void ConnectorChunkSource::report_split_source_finished() {
+    Status status = _report_split_source_morsel_finished_once();
+    LOG_IF(WARNING, !status.ok()) << "mark split source morsel finished failed, error=" << status.to_string();
+}
+
 Status ConnectorChunkSource::_report_split_source_morsel_finished_once() {
     if (!_is_split_source_morsel || _split_source_morsel_reported) {
         return Status::OK();

@@ -97,6 +97,9 @@ public:
         return Status::NotSupported("chunk source reuse is not supported");
     }
     virtual void release_for_reuse(RuntimeState* state) { close(state); }
+    // Called while the scan is set finishing, on a source that runs no IO task: a split source reports itself to
+    // the morsel queues now, since it will produce no more split tasks, instead of waiting for close().
+    virtual void report_split_source_finished() {}
     // Used to print custom error msg in be.out when coredmp
     // Don't do heavey work, it calls frequently
     virtual const std::string get_custom_coredump_msg() const { return ""; }

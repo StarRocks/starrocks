@@ -152,6 +152,7 @@ public:
 
     Status prepare(RuntimeState* state) override;
     void close(RuntimeState* state) override;
+    void report_split_source_finished() override;
     const std::string get_custom_coredump_msg() const override;
 
     bool reach_limit() override { return _limit != -1 && _reach_limit.load(); }

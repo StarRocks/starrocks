@@ -826,14 +826,22 @@ public:
     int source_triggers = 0;
 };
 
-// A split source that has not reached EOS: it reports itself to the morsel queues only when closed.
+// A split source that has not reached EOS: it reports itself to the morsel queues once, when the scan is set
+// finishing or when it is closed.
 class ReportOnCloseSplitSource final : public pipeline::ChunkSource {
 public:
     ReportOnCloseSplitSource(pipeline::ScanOperator* op, RuntimeProfile* profile, pipeline::BalancedChunkBuffer& buffer)
             : pipeline::ChunkSource(op, profile, nullptr, buffer) {}
-    void close(RuntimeState* state) override {
-        ASSERT_OK(down_cast<pipeline::ConnectorScanOperator*>(_scan_op)->mark_split_source_morsel_finished());
+    void close(RuntimeState* state) override { report_split_source_finished(); }
+    void report_split_source_finished() override {
+        if (!_reported) {
+            _reported = true;
+            ASSERT_OK(down_cast<pipeline::ConnectorScanOperator*>(_scan_op)->mark_split_source_morsel_finished());
+        }
     }
+
+private:
+    bool _reported = false;
 
 protected:
     Status _read_chunk(RuntimeState* state, ChunkPtr* chunk) override { return Status::EndOfFile(""); }
@@ -897,8 +905,10 @@ TEST_F(SplitSourceSiblingTest, SetFinishingReportsIdleSplitSource) {
 
     EXPECT_TRUE(op->is_finished());
     EXPECT_EQ(1, parked.source_triggers);
-    EXPECT_EQ(nullptr, sibling->_chunk_sources[0]);
+    // The source reported without being closed: closing a reader can block, so close() still does it.
+    EXPECT_NE(nullptr, sibling->_chunk_sources[0]);
     sibling->close(state.get());
+    EXPECT_EQ(1, parked.source_triggers);
 }
 
 TEST_F(ConnectorInputScopeTest, UnknownQueueFactoryWaitsForForeignSource) {
