@@ -1,0 +1,41 @@
+-- name: test_spm_global_baseline_quotes
+CREATE DATABASE spm_quotes_db_${uuid0};
+-- result:
+-- !result
+USE spm_quotes_db_${uuid0};
+-- result:
+-- !result
+CREATE TABLE spm_quotes_${uuid0} (id INT NOT NULL, tag VARCHAR(20))
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num' = '1');
+-- result:
+-- !result
+INSERT INTO spm_quotes_${uuid0} VALUES (1, 'match'), (2, 'other');
+-- result:
+-- !result
+SET enable_spm_rewrite = false;
+-- result:
+-- !result
+SELECT concat(tag, 'x') FROM spm_quotes_${uuid0} ORDER BY id;
+-- result:
+matchx
+otherx
+-- !result
+CREATE GLOBAL BASELINE USING SELECT concat(tag, 'x') FROM spm_quotes_${uuid0} ORDER BY id;
+-- result:
+-- !result
+[UC]function: baseline_id=execute_sql("SHOW BASELINE ON SELECT concat(tag, 'x') FROM spm_quotes_${uuid0} ORDER BY id", True)["result"][0][0]
+SET enable_spm_rewrite = true;
+-- result:
+-- !result
+function: assert_query_contains("EXPLAIN SELECT concat(tag, 'x') FROM spm_quotes_${uuid0} ORDER BY id", "Using baseline plan[${baseline_id}]")
+-- result:
+None
+-- !result
+SELECT concat(tag, 'x') FROM spm_quotes_${uuid0} ORDER BY id;
+-- result:
+matchx
+otherx
+-- !result
+CLEANUP {
+    DROP BASELINE ${baseline_id};
+} END CLEANUP

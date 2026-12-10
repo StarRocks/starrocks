@@ -38,6 +38,7 @@ import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.statistic.StatsConstants;
 import com.starrocks.thrift.TResultBatch;
 import com.starrocks.thrift.TResultSinkType;
+import com.starrocks.type.SqlStringEscaper;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import org.apache.commons.collections4.ListUtils;
@@ -115,6 +116,10 @@ class SQLPlanGlobalStorage implements SQLPlanStorage {
         hasInit = true;
     }
 
+    private static String quote(String value) {
+        return "'" + SqlStringEscaper.escapeSingleQuoted(value) + "'";
+    }
+
     protected Optional<String> generateQuerySql(Expr where) {
         String sql = QUERY_SQL;
         if (where != null) {
@@ -129,7 +134,15 @@ class SQLPlanGlobalStorage implements SQLPlanStorage {
             ScalarOperatorRewriter re = new ScalarOperatorRewriter();
             ScalarOperator result = re.rewrite(p, ScalarOperatorRewriter.DEFAULT_REWRITE_RULES);
             if (!result.isConstantRef()) {
-                Expr2SQLPrinter<Void> print = new Expr2SQLPrinter<>();
+                Expr2SQLPrinter<Void> print = new Expr2SQLPrinter<>() {
+                    @Override
+                    public String visitConstant(ConstantOperator literal, Void context) {
+                        if (!literal.isNull() && literal.getType().isStringType()) {
+                            return quote(literal.getVarchar());
+                        }
+                        return super.visitConstant(literal, context);
+                    }
+                };
                 sql += " WHERE " + print.print(result);
             } else if (result.isConstantNullOrFalse()) {
                 return Optional.empty();
@@ -173,13 +186,13 @@ class SQLPlanGlobalStorage implements SQLPlanStorage {
                 List<String> values = Lists.newArrayList();
                 values.add(String.valueOf(plan.getId()));
                 values.add(plan.isEnable() ? "true" : "false");
-                values.add("'" + plan.getBindSql() + "'");
-                values.add("'" + plan.getBindSqlDigest() + "'");
+                values.add(quote(plan.getBindSql()));
+                values.add(quote(plan.getBindSqlDigest()));
                 values.add(String.valueOf(plan.getBindSqlHash()));
-                values.add("'" + plan.getPlanSql() + "'");
+                values.add(quote(plan.getPlanSql()));
                 values.add(String.valueOf(plan.getCosts()));
                 values.add(String.valueOf(plan.getQueryMs()));
-                values.add("'" + plan.getSource() + "'");
+                values.add(quote(plan.getSource()));
                 values.add("'" + DateUtils.formatDateTimeUnix(plan.getUpdateTime()) + "'");
                 sb.append("(").append(String.join(",", values)).append("),");
             }
@@ -327,10 +340,10 @@ class SQLPlanGlobalStorage implements SQLPlanStorage {
         StringBuilder sql = new StringBuilder(QUERY_SQL);
         sql.append("WHERE ");
         sql.append("source = ");
-        sql.append("'").append(source).append("'");
+        sql.append(quote(source));
 
         sql.append(" and bind_sql_digest IN (");
-        sqlDigest.forEach(digest -> sql.append("'").append(digest).append("',"));
+        sqlDigest.forEach(digest -> sql.append(quote(digest)).append(","));
         sql.setLength(sql.length() - 1);
         sql.append(")");
 

@@ -668,6 +668,13 @@ public class SPMPlanBindTest extends PlanTestBase {
     }
 
     @Test
+    public void testGlobalShowBaselineWithQuotedSql() {
+        var stmt = createShowBaselinePlan("SHOW BASELINE WHERE planSQL = 'SELECT ''x'''");
+        String sql = new SQLPlanGlobalStorage().generateQuerySql(stmt.getWhere()).orElseThrow();
+        Assertions.assertTrue(sql.endsWith("WHERE plan_sql = 'SELECT ''x'''"), sql);
+    }
+
+    @Test
     public void testGlobalShowBaselineStmt() {
         SQLPlanGlobalStorage storage = new SQLPlanGlobalStorage();
         {
