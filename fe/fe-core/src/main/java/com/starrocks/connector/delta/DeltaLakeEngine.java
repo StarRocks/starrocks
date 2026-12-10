@@ -42,15 +42,9 @@ public class DeltaLakeEngine extends DefaultEngine {
     private final Cache<DeltaLakeFileStatus, List<JsonNode>> jsonCache;
 
     protected DeltaLakeEngine(Configuration hadoopConf, DeltaLakeCatalogProperties properties,
-<<<<<<< HEAD
                               Cache<Pair<DeltaLakeFileStatus, StructType>, List<ColumnarBatch>> checkpointCache,
                               Cache<DeltaLakeFileStatus, List<JsonNode>> jsonCache) {
-        super(hadoopConf);
-=======
-                              LoadingCache<Pair<DeltaLakeFileStatus, StructType>, List<ColumnarBatch>> checkpointCache,
-                              LoadingCache<DeltaLakeFileStatus, List<JsonNode>> jsonCache) {
         super(new HadoopFileIO(hadoopConf));
->>>>>>> 9476d44 ([Enhancement] Bump delta kernel version to 4.2 (#74384))
         this.hadoopConf = hadoopConf;
         this.properties = properties;
         this.checkpointCache = checkpointCache;

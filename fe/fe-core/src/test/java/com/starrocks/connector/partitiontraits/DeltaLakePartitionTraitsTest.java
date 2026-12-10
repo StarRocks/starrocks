@@ -27,15 +27,12 @@ import com.starrocks.type.StringType;
 import io.delta.kernel.engine.Engine;
 import io.delta.kernel.internal.SnapshotImpl;
 import io.delta.kernel.internal.actions.Metadata;
-import io.delta.kernel.internal.fs.Path;
-import io.delta.kernel.internal.snapshot.LogSegment;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -60,9 +57,8 @@ public class DeltaLakePartitionTraitsTest {
         Mockito.when(metadata.getId()).thenReturn(deltaTableId);
         SnapshotImpl snapshot = Mockito.mock(SnapshotImpl.class);
         Mockito.when(snapshot.getMetadata()).thenReturn(metadata);
-        Mockito.when(snapshot.getVersion(Mockito.any())).thenReturn(version);
-        Mockito.when(snapshot.getLogSegment()).thenReturn(new LogSegment(new Path("/tmp/_delta_log"), version,
-                List.of(), List.of(), Optional.empty(), COMMIT_TIME));
+        Mockito.when(snapshot.getVersion()).thenReturn(version);
+        Mockito.when(snapshot.getTimestamp(Mockito.any())).thenReturn(COMMIT_TIME);
         return new DeltaLakeTable(1L, CATALOG, db, TBL,
                 List.of(new Column("col1", IntegerType.INT), new Column("p", StringType.STRING)),
                 partitionColumnNames, snapshot, Mockito.mock(Engine.class), new MetastoreTable(db, TBL, "", 0L));

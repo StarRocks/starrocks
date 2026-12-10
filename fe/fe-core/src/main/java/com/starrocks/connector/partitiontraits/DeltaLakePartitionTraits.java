@@ -26,7 +26,6 @@ import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.Table;
 import com.starrocks.connector.PartitionInfo;
 import io.delta.kernel.Snapshot;
-import io.delta.kernel.internal.SnapshotImpl;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -69,7 +68,7 @@ public class DeltaLakePartitionTraits extends DefaultTraits {
         }
         DeltaLakeTable deltaLakeTable = (DeltaLakeTable) table;
         Snapshot snapshot = deltaLakeTable.getDeltaSnapshot();
-        return snapshot == null ? -1 : snapshot.getVersion(deltaLakeTable.getDeltaEngine());
+        return snapshot == null ? -1 : snapshot.getVersion();
     }
 
     /**
@@ -165,8 +164,7 @@ public class DeltaLakePartitionTraits extends DefaultTraits {
 
         private long readCommitTime() {
             try {
-                // delta-kernel 4.0.0rc1 has no Snapshot#getTimestamp: read the last commit timestamp of the log segment
-                return ((SnapshotImpl) table.getDeltaSnapshot()).getLogSegment().lastCommitTimestamp;
+                return table.getDeltaSnapshot().getTimestamp(table.getDeltaEngine());
             } catch (Exception e) {
                 LOG.warn("Failed to get the commit time of version {} of Delta table {}.{}", getVersion(),
                         table.getCatalogDBName(), table.getCatalogTableName(), e);

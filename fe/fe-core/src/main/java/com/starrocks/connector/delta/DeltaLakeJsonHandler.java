@@ -61,13 +61,8 @@ public class DeltaLakeJsonHandler extends DefaultJsonHandler {
     private final int maxBatchSize;
     private final Cache<DeltaLakeFileStatus, List<JsonNode>> jsonCache;
 
-<<<<<<< HEAD
     public DeltaLakeJsonHandler(Configuration hadoopConf, Cache<DeltaLakeFileStatus, List<JsonNode>> jsonCache) {
-        super(hadoopConf);
-=======
-    public DeltaLakeJsonHandler(Configuration hadoopConf, LoadingCache<DeltaLakeFileStatus, List<JsonNode>> jsonCache) {
         super(new HadoopFileIO(hadoopConf));
->>>>>>> 9476d44 ([Enhancement] Bump delta kernel version to 4.2 (#74384))
         this.hadoopConf = hadoopConf;
         this.maxBatchSize = hadoopConf.getInt("delta.kernel.default.json.reader.batch-size", 1024);
         this.jsonCache = jsonCache;
