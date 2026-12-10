@@ -1,0 +1,45 @@
+-- name: test_bitmap_index_range_page_gap_${uuid0}
+CREATE DATABASE test_bitmap_index_range_page_gap_${uuid0};
+-- result:
+-- !result
+USE test_bitmap_index_range_page_gap_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t_bitmap_page_gap (
+  id bigint(20) NOT NULL COMMENT "",
+  c bigint(20) NOT NULL COMMENT "",
+  INDEX idx_c (c) USING BITMAP COMMENT ''
+) ENGINE=OLAP DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ("replication_num"="1");
+-- result:
+-- !result
+INSERT INTO t_bitmap_page_gap SELECT g, g * 1000 FROM TABLE(generate_series(0, 999999)) AS s(g);
+-- result:
+-- !result
+SELECT count(*) FROM t_bitmap_page_gap WHERE c >= 789631500;
+-- result:
+210368
+-- !result
+SELECT count(*) FROM t_bitmap_page_gap WHERE c > 789631500;
+-- result:
+210368
+-- !result
+SELECT count(*) FROM t_bitmap_page_gap WHERE c < 789631500;
+-- result:
+789632
+-- !result
+SELECT count(*) FROM t_bitmap_page_gap WHERE c <= 789631500;
+-- result:
+789632
+-- !result
+SELECT count(*), min(id), max(id) FROM t_bitmap_page_gap WHERE c >= 789631500 AND c < 789681000;
+-- result:
+49	789632	789680
+-- !result
+SELECT count(*), min(id), max(id) FROM t_bitmap_page_gap WHERE c >= 789624500 AND c < 789674000;
+-- result:
+49	789625	789673
+-- !result
+DROP DATABASE test_bitmap_index_range_page_gap_${uuid0};
+-- result:
+-- !result
