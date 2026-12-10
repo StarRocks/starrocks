@@ -860,6 +860,8 @@ protected:
     }
     void TearDown() override {
         if (factory != nullptr) factory->observes().detach_observers();
+        // ~ScanOperator reads its factory, which the base teardown resets.
+        sibling.reset();
         ConnectorInputScopeTest::TearDown();
     }
 
