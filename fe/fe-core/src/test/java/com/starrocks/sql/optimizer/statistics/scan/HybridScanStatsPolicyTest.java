@@ -299,34 +299,6 @@ public class HybridScanStatsPolicyTest {
         assertEquals(100, result.scanStatistics().getOutputRowCount(), 0.001);
     }
     @Test
-<<<<<<< HEAD
-=======
-    public void testBudgetIsReadWhenTheFileSourceStarts() {
-        // the budget is read when the collection starts, after the ANALYZE statistics are looked up
-        ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(1));
-        FakeSources sources = new FakeSources(metadata(false));
-        sources.partitionPlan = plan(1, () -> {
-            sources.partitionCollectCalls++;
-            return Statistics.buildFrom(metadata(false, List.of(eq)))
-                    .setRowCountGranularity(Statistics.RowCountGranularity.PARTITION).build();
-        });
-        Config.external_scan_stats_planning_budget_ms = 0;
-        sources.onAnalyzed = () -> Config.external_scan_stats_planning_budget_ms = 1000;
-        estimate(request(true, eq), sources);
-        assertEquals(1, sources.partitionCollectCalls);
-
-        FakeSources off = new FakeSources(metadata(false));
-        off.partitionPlan = plan(1, () -> {
-            throw new AssertionError("the file-level source was turned off before it started");
-        });
-        Config.external_scan_stats_planning_budget_ms = 1000;
-        off.onAnalyzed = () -> Config.external_scan_stats_planning_budget_ms = 0;
-        estimate(request(true, eq), off);
-        assertEquals(null, off.fileRequest);
-    }
-
-    @Test
->>>>>>> 0427191 ([Refactor] Rename the file-level stats runner and drop the dead scan-stats API (#86588))
     public void testFileSourceBudgetAndAnalyzedDistribution() {
         ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(1));
         FakeSources sources = new FakeSources(metadata(false));
@@ -384,19 +356,6 @@ public class HybridScanStatsPolicyTest {
         assertEquals(Statistics.StatsSource.TABLE_METADATA, result.scanStatistics().getStatsSource());
         assertEquals(1, calls[0]);
 
-<<<<<<< HEAD
-=======
-        // rows that apply only some of the partition conjuncts cannot estimate the partly kept partitions: the
-        // interpolated count is absorbed
-        sources = new FakeSources(metadata(false));
-        sources.partitionRows = 25;
-        sources.partitionApplied = List.of();
-        sources.partitionPlan = plan;
-        result = estimate(request(true, tsGe, false), sources);
-        assertEquals(5000, result.scanStatistics().getOutputRowCount(), 0.001);
-        assertEquals(Statistics.StatsSource.TABLE_METADATA, result.scanStatistics().getStatsSource());
-
->>>>>>> 0427191 ([Refactor] Rename the file-level stats runner and drop the dead scan-stats API (#86588))
         // a count that is exact anyway stands either way
         sources = new FakeSources(metadata(false));
         sources.partitionRows = 25;
@@ -445,7 +404,7 @@ public class HybridScanStatsPolicyTest {
         });
         Config.external_scan_stats_planning_budget_ms = 0;
         sources.onAnalyzed = () -> Config.external_scan_stats_planning_budget_ms = 1000;
-        new HybridScanStatsPolicy().estimate(request(true, eq), sources);
+        estimate(request(true, eq), sources);
         assertEquals(1, sources.partitionCollectCalls);
 
         FakeSources off = new FakeSources(metadata(false));
@@ -454,7 +413,7 @@ public class HybridScanStatsPolicyTest {
         });
         Config.external_scan_stats_planning_budget_ms = 1000;
         off.onAnalyzed = () -> Config.external_scan_stats_planning_budget_ms = 0;
-        new HybridScanStatsPolicy().estimate(request(true, eq), off);
+        estimate(request(true, eq), off);
         assertEquals(null, off.fileRequest);
     }
 
