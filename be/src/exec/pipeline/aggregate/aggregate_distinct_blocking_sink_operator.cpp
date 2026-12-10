@@ -31,6 +31,11 @@ bool AggregateDistinctBlockingSinkOperator::_shared_limit_reached() const {
            _shared_limit_countdown.load(std::memory_order_relaxed) <= 0;
 }
 
+bool AggregateDistinctBlockingSinkOperator::_spilled() const {
+    const auto& spiller = _aggregator->spiller();
+    return spiller != nullptr && spiller->spilled();
+}
+
 Status AggregateDistinctBlockingSinkOperator::prepare_local_state(RuntimeState* state) {
     RETURN_IF_ERROR(Operator::prepare_local_state(state));
     RETURN_IF_ERROR(_aggregator->prepare(state, _unique_metrics.get()));
@@ -113,7 +118,13 @@ Status AggregateDistinctBlockingSinkOperator::push_chunk(RuntimeState* state, co
 
     // Finish as soon as this chunk fills the LIMIT, not when the next one arrives: the upstream exchange may send
     // nothing more until every sender has read all of its input.
-    if (reached_limit()) {
+    //
+    // Not once the aggregation has spilled: its source then restores keys from the spill only, and the keys of this
+    // chunk are spilled by the caller after push_chunk returns (the push_chunk of
+    // SpillableAggregateDistinctBlockingSinkOperator and SpillablePartitionWiseDistinctSinkOperator), and not at all
+    // once the sink is finished. Finishing here would drop them, so a spilled sink keeps reading to the end of its
+    // input, as before.
+    if (reached_limit() && !_spilled()) {
         return set_finishing(state);
     }
     return Status::OK();

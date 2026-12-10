@@ -21,6 +21,9 @@
 #include "column/chunk.h"
 #include "column/column_helper.h"
 #include "common/object_pool.h"
+#include "compute_env/spill/options.h"
+#include "compute_env/spill/spiller.h"
+#include "compute_env/spill/spiller_factory.h"
 #include "exec/aggregator.h"
 #include "exec/pipeline/aggregate/aggregate_distinct_blocking_sink_operator.h"
 #include "exec/pipeline/aggregate/aggregate_distinct_streaming_sink_operator.h"
@@ -39,8 +42,8 @@ namespace starrocks::pipeline {
 // moment a chunk brings the set up to the LIMIT. It used to compare the set size with the LIMIT only *before*
 // inserting a chunk, so after the chunk that filled the LIMIT it waited for one more non-empty chunk, or for the end
 // of input. With a selective filter over many files that next chunk may never come, and the query read every
-// remaining file: a SELECT DISTINCT k ... WHERE <selective predicate> LIMIT 1 over many thousands of data files found its
-// value in the first files and still scanned all the others.
+// remaining file: a SELECT DISTINCT k ... WHERE <selective predicate> LIMIT 1 over many thousands of data files
+// found its value in the first files and still scanned all the others.
 class AggregateDistinctLimitTest : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -113,6 +116,15 @@ protected:
 
     OperatorPtr blocking_sink(int64_t limit) { return prepared(blocking_sink_factory(limit, false)->create(1, 0)); }
 
+    // Gives the aggregation of driver 0 the spiller a spillable sink has, reporting `spilled_rows` rows written out.
+    // Nothing here reads or writes the spill.
+    static void attach_spiller(const OpFactoryPtr& factory, size_t spilled_rows) {
+        auto spiller = spill::make_spilled_factory()->create(spill::SpilledOptions());
+        spiller->mutable_spilled_append_rows() = spilled_rows;
+        auto blocking = std::static_pointer_cast<AggregateDistinctBlockingSinkOperatorFactory>(factory);
+        blocking->aggregator_factory()->get_or_create(0)->set_spiller(std::move(spiller));
+    }
+
     OperatorPtr prepared(OperatorPtr op) {
         // The order a pipeline driver uses: operator-level prepare, then the per-driver local state.
         EXPECT_OK(op->prepare(_state));
@@ -184,6 +196,30 @@ TEST_F(AggregateDistinctLimitTest, WithoutLimitNoChunkFinishesTheSink) {
             ASSERT_OK(sink->push_chunk(_state, chunk_of(key, 100)));
         }
         EXPECT_FALSE(sink->is_finished());
+    }
+}
+
+// With spilling, the source of a spilled aggregation restores its keys from the spill only, and a spillable sink
+// spills the keys of a chunk after push_chunk returns, which it skips once the sink is finished. So once the
+// aggregation has spilled, the chunk that fills the LIMIT must not finish the sink: its keys would never be spilled,
+// and with LIMIT 2, spilling {7} and then pushing {7, 8} would return {7} only. Before anything is spilled, the source
+// reads the hash set, and the sink finishes on that chunk as usual.
+TEST_F(AggregateDistinctLimitTest, BlockingSinkFinishesOnTheChunkThatFillsTheLimitOnlyBeforeItHasSpilled) {
+    for (size_t spilled_rows : {size_t{0}, size_t{1}}) {
+        SCOPED_TRACE(spilled_rows > 0 ? "spilled" : "not spilled yet");
+        auto factory = blocking_sink_factory(/*limit=*/2, /*share_limit=*/false);
+        attach_spiller(factory, spilled_rows);
+        auto sink = prepared(factory->create(/*dop=*/1, /*driver_sequence=*/0));
+
+        ASSERT_OK(sink->push_chunk(_state, chunk_of(7, 10)));
+        ASSERT_OK(sink->push_chunk(_state, chunk_of(8, 10)));
+
+        if (spilled_rows > 0) {
+            EXPECT_FALSE(sink->is_finished()) << "finishing now would drop the keys of this chunk";
+            EXPECT_TRUE(sink->need_input());
+        } else {
+            EXPECT_TRUE(sink->is_finished());
+        }
     }
 }
 

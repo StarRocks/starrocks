@@ -68,6 +68,8 @@ private:
     // Whether the sinks of this aggregation together already hold as many keys as the LIMIT needs. The input of a
     // blocking distinct sink is partitioned by key, so a key is counted by one sink only.
     bool _shared_limit_reached() const;
+    // Whether this aggregation has written keys to its spiller (only spillable sinks have one).
+    bool _spilled() const;
 
     DECLARE_ONCE_DETECTOR(_set_finishing_once)
     // Whether prev operator has no output
