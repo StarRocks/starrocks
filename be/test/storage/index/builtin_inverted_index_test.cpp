@@ -56,10 +56,81 @@ protected:
 
     void TearDown() override {}
 
+    // Writes a parser=none builtin index over `rows` (std::nullopt is a NULL row), with an n-gram dictionary of
+    // `gram_num` grams (0: none), and opens _reader and _iter on it. Call it with ASSERT_NO_FATAL_FAILURE.
+    void build_parser_none_index(const std::string& name, const std::vector<std::optional<std::string>>& rows,
+                                 int gram_num) {
+        _iter.reset();
+        _reader.reset();
+        TabletIndex tablet_index;
+        tablet_index.add_index_properties(INVERTED_INDEX_PARSER_KEY, INVERTED_INDEX_PARSER_NONE);
+        if (gram_num > 0) {
+            tablet_index.add_index_properties(INVERTED_INDEX_DICT_GRAM_NUM_KEY, std::to_string(gram_num));
+        }
+        std::string file_name = kTestDir + "/" + name;
+        ColumnMetaPB meta;
+        {
+            ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(file_name));
+            std::unique_ptr<InvertedWriter> writer;
+            ASSERT_OK(BuiltinInvertedWriter::create(get_type_info(TYPE_VARCHAR), &tablet_index, &writer));
+            ASSERT_OK(writer->init());
+            for (const auto& row : rows) {
+                if (row.has_value()) {
+                    Slice value(*row);
+                    writer->add_values(&value, 1);
+                } else {
+                    writer->add_nulls(1);
+                }
+            }
+            ASSERT_OK(writer->finish(wfile.get(), &meta));
+            ASSERT_OK(wfile->close());
+        }
+        ASSIGN_OR_ABORT(_rfile, _fs->new_random_access_file(file_name));
+        _opts.read_file = _rfile.get();
+        _opts.segment_rows = rows.size();
+        _tablet_index = std::make_shared<TabletIndex>(tablet_index);
+        ASSERT_OK(BuiltinInvertedReader::create(_tablet_index, TYPE_VARCHAR, &_reader));
+        BuiltinInvertedIndexPB builtin_meta = meta.indexes(0).builtin_inverted_index();
+        ASSERT_OK(_reader->load(_opts, &builtin_meta));
+        InvertedIndexIterator* iter = nullptr;
+        ASSERT_OK(_reader->new_iterator(_tablet_index, &iter, _opts));
+        _iter.reset(iter);
+    }
+
+    // The rows of `rows` that `pattern` matches under SQL LIKE semantics ('%' only), computed without the index.
+    static roaring::Roaring like_rows(const std::vector<std::optional<std::string>>& rows, const std::string& pattern) {
+        roaring::Roaring expected;
+        for (uint32_t i = 0; i < rows.size(); ++i) {
+            if (rows[i].has_value() && like_match(*rows[i], 0, pattern, 0)) {
+                expected.add(i);
+            }
+        }
+        return expected;
+    }
+
+    static bool like_match(const std::string& s, size_t si, const std::string& p, size_t pi) {
+        if (pi == p.size()) {
+            return si == s.size();
+        }
+        if (p[pi] == '%') {
+            for (size_t k = si; k <= s.size(); ++k) {
+                if (like_match(s, k, p, pi + 1)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return si < s.size() && s[si] == p[pi] && like_match(s, si + 1, p, pi + 1);
+    }
+
 protected:
     std::shared_ptr<MemoryFileSystem> _fs;
     IndexReadOptions _opts;
     OlapReaderStatistics _stats;
+    std::unique_ptr<RandomAccessFile> _rfile;
+    std::shared_ptr<TabletIndex> _tablet_index;
+    std::unique_ptr<InvertedReader> _reader;
+    std::unique_ptr<InvertedIndexIterator> _iter;
 };
 
 // Basic sanity test for parser=none: builtin inverted index should behave like a normal
@@ -1276,6 +1347,23 @@ TEST_F(BuiltinInvertedIndexTest, test_mem_tracker_english_parser) {
     }
     if (tracker != nullptr) {
         ASSERT_EQ(tracker->consumption(), baseline);
+    }
+}
+
+// The GIN dictionary counters add up over the segments a scan reads (one OlapReaderStatistics per tablet reader).
+TEST_F(BuiltinInvertedIndexTest, test_wildcard_counters_accumulate) {
+    std::vector<std::optional<std::string>> rows = {"alpha one", "alpha two", "beta one", std::nullopt, "gamma"};
+    ASSERT_NO_FATAL_FAILURE(build_parser_none_index("counters_accumulate", rows, 2));
+    for (int i = 1; i <= 2; ++i) {
+        roaring::Roaring bitmap;
+        Slice query("%one%");
+        ASSERT_OK(_iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_WILDCARD_QUERY, &bitmap));
+        ASSERT_EQ(like_rows(rows, "%one%"), bitmap);
+        ASSERT_EQ(4 * i, _stats.gin_dict_count);
+        ASSERT_GT(_stats.gin_ngram_dict_count, 0);
+        // the 2-gram filter drops the two entries without "on" and "ne"; both remaining entries match
+        ASSERT_EQ(2 * i, _stats.gin_ngram_dict_filtered);
+        ASSERT_EQ(0, _stats.gin_predicate_dict_filtered);
     }
 }
 
