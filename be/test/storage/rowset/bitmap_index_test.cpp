@@ -738,6 +738,73 @@ TEST_F(BitmapIndexTest, test_seek_dictionary_by_predicate) {
     }
 }
 
+// The dictionary of long values spans several data pages (1 MB each). A key just after a value is found at the next
+// value, also when the two are on different pages (the value index keys each page by its first value), instead of
+// NotFound ("past the last value"), which range predicates on the index read as an empty or a full range. With an
+// ordinal index (gram_num > 0, as a builtin inverted index writes it), reads by ordinal after a seek past the last
+// value return the right values.
+TEST_F(BitmapIndexTest, test_seek_dictionary_between_pages) {
+    std::vector<std::string> values;
+    for (int i = 0; i < 600; ++i) {
+        char key[8];
+        snprintf(key, sizeof(key), "k%03d", i);
+        values.emplace_back(std::string(key) + std::string(10000, static_cast<char>('a' + i % 26)));
+    }
+    std::vector<Slice> slices(values.begin(), values.end());
+
+    for (int32_t gram_num : {-1, 3}) {
+        std::string file_name = kTestDir + "/seek_between_pages_" + std::to_string(gram_num);
+        ColumnIndexMetaPB meta;
+        if (gram_num > 0) {
+            ASSERT_NO_FATAL_FAILURE(write_index_file_use_by_gin(gram_num, file_name, values, &meta));
+        } else {
+            ASSERT_NO_FATAL_FAILURE(write_index_file<TYPE_VARCHAR>(file_name, slices.data(), slices.size(), 0, &meta));
+        }
+        BitmapIndexReader* reader = nullptr;
+        SegmentBitmapIndexIterator* iter = nullptr;
+        ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(file_name));
+        ASSERT_NO_FATAL_FAILURE(get_bitmap_reader_iter(rfile.get(), meta, &reader, &iter, gram_num));
+        std::unique_ptr<BitmapIndexReader> reader_guard(reader);
+        std::unique_ptr<SegmentBitmapIndexIterator> iter_guard(iter);
+
+        for (int i = 0; i < 600; ++i) {
+            // values[i] followed by '\0' sorts after values[i] and before values[i + 1], wherever the pages end
+            std::string key = values[i] + std::string(1, '\0');
+            Slice key_slice(key);
+            bool exact_match = true;
+            Status st = iter->seek_dictionary(&key_slice, &exact_match);
+            if (i + 1 < 600) {
+                ASSERT_TRUE(st.ok()) << i << ", gram_num " << gram_num << ": " << st;
+                ASSERT_FALSE(exact_match) << i;
+                ASSERT_EQ(i + 1, iter->current_ordinal()) << i << ", gram_num " << gram_num;
+            } else {
+                ASSERT_TRUE(st.is_not_found()) << st;
+            }
+            // an exact key is found where it is
+            Slice value_slice(values[i]);
+            ASSERT_TRUE(iter->seek_dictionary(&value_slice, &exact_match).ok()) << i;
+            ASSERT_TRUE(exact_match) << i;
+            ASSERT_EQ(i, iter->current_ordinal()) << i;
+        }
+        if (gram_num <= 0) {
+            continue; // no ordinal index on the dictionary
+        }
+        // A failed seek must not leave a page whose position no longer matches its decoder.
+        std::string past_end = "z";
+        Slice past_end_slice(past_end);
+        for (int ordinal : {599, 598, 597, 0, 300, 599}) {
+            bool exact_match = true;
+            ASSERT_TRUE(iter->seek_dictionary(&past_end_slice, &exact_match).is_not_found());
+            ASSERT_OK(iter->_dict_column_iter->seek_to_ordinal(ordinal));
+            auto column = BinaryColumn::create();
+            size_t n = 1;
+            ASSERT_OK(iter->_dict_column_iter->next_batch(&n, column.get()));
+            ASSERT_EQ(1, n);
+            ASSERT_EQ(values[ordinal], column->get_slice(0).to_string()) << ordinal;
+        }
+    }
+}
+
 TEST_F(BitmapIndexTest, test_reader_load_twice) {
     size_t num_rows = 10;
     int* val = new int[num_rows];

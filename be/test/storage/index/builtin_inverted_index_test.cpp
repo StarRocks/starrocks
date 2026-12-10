@@ -56,10 +56,81 @@ protected:
 
     void TearDown() override {}
 
+    // Writes a parser=none builtin index over `rows` (std::nullopt is a NULL row), with an n-gram dictionary of
+    // `gram_num` grams (0: none), and opens _reader and _iter on it. Call it with ASSERT_NO_FATAL_FAILURE.
+    void build_parser_none_index(const std::string& name, const std::vector<std::optional<std::string>>& rows,
+                                 int gram_num) {
+        _iter.reset();
+        _reader.reset();
+        TabletIndex tablet_index;
+        tablet_index.add_index_properties(INVERTED_INDEX_PARSER_KEY, INVERTED_INDEX_PARSER_NONE);
+        if (gram_num > 0) {
+            tablet_index.add_index_properties(INVERTED_INDEX_DICT_GRAM_NUM_KEY, std::to_string(gram_num));
+        }
+        std::string file_name = kTestDir + "/" + name;
+        ColumnMetaPB meta;
+        {
+            ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(file_name));
+            std::unique_ptr<InvertedWriter> writer;
+            ASSERT_OK(BuiltinInvertedWriter::create(get_type_info(TYPE_VARCHAR), &tablet_index, &writer));
+            ASSERT_OK(writer->init());
+            for (const auto& row : rows) {
+                if (row.has_value()) {
+                    Slice value(*row);
+                    writer->add_values(&value, 1);
+                } else {
+                    writer->add_nulls(1);
+                }
+            }
+            ASSERT_OK(writer->finish(wfile.get(), &meta));
+            ASSERT_OK(wfile->close());
+        }
+        ASSIGN_OR_ABORT(_rfile, _fs->new_random_access_file(file_name));
+        _opts.read_file = _rfile.get();
+        _opts.segment_rows = rows.size();
+        _tablet_index = std::make_shared<TabletIndex>(tablet_index);
+        ASSERT_OK(BuiltinInvertedReader::create(_tablet_index, TYPE_VARCHAR, &_reader));
+        BuiltinInvertedIndexPB builtin_meta = meta.indexes(0).builtin_inverted_index();
+        ASSERT_OK(_reader->load(_opts, &builtin_meta));
+        InvertedIndexIterator* iter = nullptr;
+        ASSERT_OK(_reader->new_iterator(_tablet_index, &iter, _opts));
+        _iter.reset(iter);
+    }
+
+    // The rows of `rows` that `pattern` matches under SQL LIKE semantics ('%' only), computed without the index.
+    static roaring::Roaring like_rows(const std::vector<std::optional<std::string>>& rows, const std::string& pattern) {
+        roaring::Roaring expected;
+        for (uint32_t i = 0; i < rows.size(); ++i) {
+            if (rows[i].has_value() && like_match(*rows[i], 0, pattern, 0)) {
+                expected.add(i);
+            }
+        }
+        return expected;
+    }
+
+    static bool like_match(const std::string& s, size_t si, const std::string& p, size_t pi) {
+        if (pi == p.size()) {
+            return si == s.size();
+        }
+        if (p[pi] == '%') {
+            for (size_t k = si; k <= s.size(); ++k) {
+                if (like_match(s, k, p, pi + 1)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return si < s.size() && s[si] == p[pi] && like_match(s, si + 1, p, pi + 1);
+    }
+
 protected:
     std::shared_ptr<MemoryFileSystem> _fs;
     IndexReadOptions _opts;
     OlapReaderStatistics _stats;
+    std::unique_ptr<RandomAccessFile> _rfile;
+    std::shared_ptr<TabletIndex> _tablet_index;
+    std::unique_ptr<InvertedReader> _reader;
+    std::unique_ptr<InvertedIndexIterator> _iter;
 };
 
 // Basic sanity test for parser=none: builtin inverted index should behave like a normal
@@ -1451,6 +1522,93 @@ TEST_F(BuiltinInvertedIndexTest, test_numeric_ne_and_not_in_seek_drop_null_rows)
     preds.emplace_back(new_column_not_in_predicate(type_info, 0, {"9"}));
     for (const auto& pred : preds) {
         expect_seek_keeps_evaluated_rows(*pred, *column, &iter);
+    }
+}
+
+// The dictionary of long values spans several data pages (1 MB each, about 100 of these values). A prefix bound that
+// falls between the last value of one page and the first value of the next ("k137" after "k136...", before
+// "k137...") must find the next page's first value, not NotFound (which the prefix lookup reads as "past the end of
+// the dictionary").
+TEST_F(BuiltinInvertedIndexTest, test_prefix_bound_between_dictionary_pages) {
+    std::vector<std::optional<std::string>> rows;
+    for (int i = 0; i < 600; ++i) {
+        char key[8];
+        snprintf(key, sizeof(key), "k%03d", i);
+        rows.emplace_back(std::string(key) + std::string(10000, static_cast<char>('a' + i % 26)));
+        if (i % 50 == 0) {
+            rows.emplace_back(std::nullopt);
+        }
+    }
+    // the expected rows, computed directly (like_rows() walks every position of these long values)
+    auto expected_rows = [&rows](const std::string& needle, bool prefix) {
+        roaring::Roaring expected;
+        for (uint32_t r = 0; r < rows.size(); ++r) {
+            if (rows[r].has_value() && (prefix ? rows[r]->compare(0, needle.size(), needle) == 0
+                                               : rows[r]->find(needle) != std::string::npos)) {
+                expected.add(r);
+            }
+        }
+        return expected;
+    };
+    for (int gram_num : {0, 3}) {
+        ASSERT_NO_FATAL_FAILURE(build_parser_none_index("page_bounds_" + std::to_string(gram_num), rows, gram_num));
+        for (int i = 0; i < 600; ++i) {
+            char key[8];
+            snprintf(key, sizeof(key), "k%03d", i);
+            const std::string prefix(key);
+            std::vector<std::pair<std::string, roaring::Roaring>> cases;
+            cases.emplace_back(prefix + "%", expected_rows(prefix, true));
+            cases.emplace_back(prefix.substr(0, 3) + "%", expected_rows(prefix.substr(0, 3), true));
+            cases.emplace_back(prefix + "a%", expected_rows(prefix + "a", true));
+            if (i % 60 == 0) {
+                cases.emplace_back("%" + prefix + "%", expected_rows(prefix, false));
+            }
+            for (const auto& [pattern, expected] : cases) {
+                roaring::Roaring bitmap;
+                Slice query(pattern);
+                ASSERT_OK(_iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_WILDCARD_QUERY,
+                                                          &bitmap));
+                ASSERT_EQ(expected, bitmap) << pattern << ", gram_num " << gram_num;
+            }
+        }
+    }
+}
+
+// A failed value seek must not leave the page at a stale position. The upper bound of 'zz%' ("z{") sorts after the
+// last dictionary entry, so its seek fails at the end of the page, after the lower bound's read has left the page
+// right after "zz alpha". The n-gram candidate of '%beta%' on the same iterator is "zz beta", the next entry, and
+// reading it must not start where the failed search left the page's decoder.
+TEST_F(BuiltinInvertedIndexTest, test_wildcard_after_failed_prefix_seek) {
+    std::vector<std::optional<std::string>> rows;
+    for (int i = 0; i < 2200; ++i) {
+        if (i % 22 < 10) {
+            rows.emplace_back("common prefix " + std::to_string(i) + " tail");
+        } else if (i % 22 < 18) {
+            rows.emplace_back("repeated value");
+        } else if (i % 22 < 20) {
+            // the last three dictionary entries
+            rows.emplace_back(std::string("zz ") + (i % 3 == 0 ? "alpha" : (i % 3 == 1 ? "beta" : "gamma")));
+        } else if (i % 22 == 20) {
+            rows.emplace_back(std::nullopt);
+        } else {
+            rows.emplace_back("rare " + std::to_string(i));
+        }
+    }
+    const std::vector<std::pair<std::string, std::string>> pairs = {
+            {"zz%", "%beta%"}, {"zz%", "%z beta"}, {"z%", "%beta%"}};
+    for (int gram_num : {3, 0}) {
+        for (size_t p = 0; p < pairs.size(); ++p) {
+            ASSERT_NO_FATAL_FAILURE(build_parser_none_index(
+                    "failed_seek_" + std::to_string(gram_num) + "_" + std::to_string(p), rows, gram_num));
+            for (const std::string& pattern : {pairs[p].first, pairs[p].second}) {
+                roaring::Roaring bitmap;
+                Slice query(pattern);
+                ASSERT_OK(_iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_WILDCARD_QUERY,
+                                                          &bitmap));
+                ASSERT_EQ(like_rows(rows, pattern), bitmap)
+                        << pairs[p].first << " then " << pattern << ", gram_num " << gram_num;
+            }
+        }
     }
 }
 
