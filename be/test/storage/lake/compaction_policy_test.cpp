@@ -782,7 +782,7 @@ TEST_F(LakeCompactionPolicyTest, test_pick_rowsets_with_limit_no_constraints) {
     _tablet_metadata->set_version(2);
     for (int i = 1; i < 6; ++i) {
         auto* rs = _tablet_metadata->mutable_rowsets()->Add();
-        rs->mutable_segments()->Add("file");
+        rs->add_segment_metas()->set_filename("file");
         rs->set_overlapped(i > 3);
         rs->set_id(i);
         rs->set_data_size(100);
@@ -802,7 +802,7 @@ TEST_F(LakeCompactionPolicyTest, test_pick_rowsets_with_limit_excludes_rowsets) 
     _tablet_metadata->set_version(2);
     for (int i = 1; i < 6; ++i) {
         auto* rs = _tablet_metadata->mutable_rowsets()->Add();
-        rs->mutable_segments()->Add("file");
+        rs->add_segment_metas()->set_filename("file");
         rs->set_overlapped(i > 3);
         rs->set_id(i);
         rs->set_data_size(100);
@@ -827,7 +827,7 @@ TEST_F(LakeCompactionPolicyTest, test_pick_rowsets_with_limit_caps_total_bytes) 
     _tablet_metadata->set_version(2);
     for (int i = 1; i < 6; ++i) {
         auto* rs = _tablet_metadata->mutable_rowsets()->Add();
-        rs->mutable_segments()->Add("file");
+        rs->add_segment_metas()->set_filename("file");
         rs->set_overlapped(i > 3);
         rs->set_id(i);
         rs->set_data_size(100);
@@ -850,7 +850,7 @@ TEST_F(LakeCompactionPolicyTest, test_pick_rowsets_with_limit_first_rowset_alway
     _tablet_metadata->set_version(2);
     for (int i = 1; i < 6; ++i) {
         auto* rs = _tablet_metadata->mutable_rowsets()->Add();
-        rs->mutable_segments()->Add("file");
+        rs->add_segment_metas()->set_filename("file");
         rs->set_overlapped(i > 3);
         rs->set_id(i);
         rs->set_data_size(1000);
