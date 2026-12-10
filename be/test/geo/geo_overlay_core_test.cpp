@@ -215,22 +215,21 @@ TEST(GeoOverlayCoreTest, MultiComponentsAndTinyHoles) {
                     "POLYGON ((0 0,2 0,2 1.0000000001,1 1,0 1,0 0))", 1e-14);
 }
 
-TEST(GeoOverlayCoreTest, CoordinateAndPairWorkLimits) {
+TEST(GeoOverlayCoreTest, InputCoordinateAndSizeLimits) {
     WkbGeometry polygon;
     polygon.type = WkbGeometryType::POLYGON;
     auto& ring = polygon.rings.emplace_back();
-    for (size_t i = 0; i < 4000; ++i) {
-        const double angle = 2 * 3.14159265358979323846 * i / 4000;
+    for (size_t i = 0; i < kGeoOverlayMaxCoordinates; ++i) {
+        const double angle = 2 * 3.14159265358979323846 * i / kGeoOverlayMaxCoordinates;
         ring.push_back({std::cos(angle), std::sin(angle)});
     }
     ring.push_back(ring.front());
     std::string wkb;
     ASSERT_TRUE(WkbCodec::to_wkb(polygon, &wkb, WkbCoordinateSemantics::GEOMETRY_CARTESIAN).ok());
     auto prepared = PreparedGeoPolygon::prepare(Slice(wkb));
-    ASSERT_TRUE(prepared.ok()) << prepared.status();
-    auto result = (*prepared)->overlay(**prepared, GeoOverlayKind::UNION);
-    ASSERT_FALSE(result.ok());
-    EXPECT_TRUE(result.status().is_invalid_argument());
+    ASSERT_FALSE(prepared.ok());
+    EXPECT_TRUE(prepared.status().is_invalid_argument());
+    EXPECT_NE(std::string::npos, prepared.status().to_string().find("input exceeds coordinate limit"));
     std::string oversized(256 * 1024 + 1, 'x');
     EXPECT_FALSE(PreparedGeoPolygon::prepare(Slice(oversized)).ok());
 }

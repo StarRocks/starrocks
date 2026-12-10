@@ -196,9 +196,8 @@ StatusOr<std::unique_ptr<PreparedGeoPolygon>> PreparedGeoPolygon::prepare(Slice 
         }
         auto impl = std::make_unique<Impl>();
         impl->coordinates = coordinate_count(geometry);
-        if (impl->coordinates > kGeoOverlayMaxCoordinates ||
-            impl->coordinates * impl->coordinates > kGeoOverlayMaxWork) {
-            return Status::InvalidArgument("Polygon overlay input exceeds coordinate/work limit");
+        if (impl->coordinates > kGeoOverlayMaxCoordinates) {
+            return Status::InvalidArgument("Polygon overlay input exceeds coordinate limit");
         }
         if (!geometry.rings.empty()) impl->origin = geometry.rings.front().front();
         for (const auto& child : geometry.children) {
@@ -219,11 +218,6 @@ StatusOr<std::unique_ptr<PreparedGeoPolygon>> PreparedGeoPolygon::prepare(Slice 
 
 StatusOr<WkbGeometry> PreparedGeoPolygon::overlay(const PreparedGeoPolygon& right, GeoOverlayKind kind) const {
     try {
-        const auto n = _impl->coordinates;
-        const auto m = right._impl->coordinates;
-        if (n * n + m * m + n * m > kGeoOverlayMaxWork) {
-            return Status::InvalidArgument("Polygon overlay pair exceeds work limit");
-        }
         // Prepared models remain immutable. Only the other operand needs translation
         // into this operand's local coordinate system; all Boost scratch is call-local.
         auto right_model = right._impl->polygons;
@@ -252,15 +246,10 @@ StatusOr<WkbGeometry> PreparedGeoPolygon::overlay(const PreparedGeoPolygon& righ
             break;
         case GeoOverlayKind::SYMMETRIC_DIFFERENCE: {
             // Boost 1.80 sym_difference computes two differences followed by a union.
-            // Use those public primitives explicitly to bound the intermediate pair.
+            // Use those public primitives explicitly.
             OverlayMultiPolygon left_only, right_only;
             bg::difference(_impl->polygons, right_model, left_only);
             bg::difference(right_model, _impl->polygons, right_only);
-            const auto left_count = bg::num_points(left_only);
-            const auto right_count = bg::num_points(right_only);
-            if (left_count * left_count + right_count * right_count + left_count * right_count > kGeoOverlayMaxWork) {
-                return Status::InvalidArgument("Polygon overlay intermediate exceeds work limit");
-            }
             bg::union_(left_only, right_only, output);
             break;
         }
