@@ -32,6 +32,7 @@ import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.sql.ast.expression.LargeInPredicate;
 import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.MapExpr;
+import com.starrocks.sql.ast.expression.NullLiteral;
 import com.starrocks.sql.ast.expression.Subquery;
 import org.apache.commons.collections4.CollectionUtils;
 
@@ -126,9 +127,14 @@ public class SPMPlaceholderBuilder {
     }
 
     private static boolean keepLiteral(Expr expr, int index) {
+        Expr child = expr.getChild(index);
+        if (child instanceof NullLiteral && child.getType().isGeoType()) {
+            // A placeholder would reanalyze as a CAST instead of a typed GEO NULL literal.
+            return true;
+        }
         if (expr instanceof MapExpr && expr.getType().hasNestedGeoType()) {
             // A typed MAP casts the placeholder's NULL type to the key type during reanalysis.
-            return index % 2 == 0 && expr.getChild(index) instanceof LiteralExpr;
+            return index % 2 == 0 && child instanceof LiteralExpr;
         }
         if (!(expr instanceof FunctionCallExpr call)) {
             return false;

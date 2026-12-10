@@ -19,6 +19,7 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.starrocks.common.util.ParseUtil;
 import com.starrocks.sql.Expr2SQLPrinter;
+import com.starrocks.sql.analyzer.AnalyzerUtils;
 import com.starrocks.sql.ast.HintNode;
 import com.starrocks.sql.ast.expression.AnalyticWindow;
 import com.starrocks.sql.ast.expression.ExprToSql;
@@ -768,7 +769,8 @@ public class SPMPlan2SQLBuilder {
             if (!array.getType().hasNestedGeoType()) {
                 return super.visitArray(array, context);
             }
-            return array.getType().toSql() + "[" + array.getChildren().stream()
+            String prefix = AnalyzerUtils.containsNullType(array.getType()) ? "" : array.getType().toSql();
+            return prefix + "[" + array.getChildren().stream()
                     .map(child -> print(child, context)).collect(Collectors.joining(", ")) + "]";
         }
 
@@ -777,7 +779,8 @@ public class SPMPlan2SQLBuilder {
             if (!map.getType().hasNestedGeoType()) {
                 return super.visitMap(map, context);
             }
-            StringJoiner entries = new StringJoiner(", ", map.getType().toSql() + "{", "}");
+            String prefix = AnalyzerUtils.containsNullType(map.getType()) ? "MAP" : map.getType().toSql();
+            StringJoiner entries = new StringJoiner(", ", prefix + "{", "}");
             for (int i = 0; i < map.getChildren().size(); i += 2) {
                 entries.add(print(map.getChild(i), context) + ":" + print(map.getChild(i + 1), context));
             }

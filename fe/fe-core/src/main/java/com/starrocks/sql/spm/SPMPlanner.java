@@ -23,17 +23,20 @@ import com.starrocks.common.profile.Tracers;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.Analyzer;
+import com.starrocks.sql.analyzer.AnalyzerUtils;
 import com.starrocks.sql.analyzer.PlannerMetaLocker;
 import com.starrocks.sql.analyzer.ResolvedAIFunctionDetector;
 import com.starrocks.sql.ast.ParseNode;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.expression.ArithmeticExpr;
+import com.starrocks.sql.ast.expression.CastExpr;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.sql.ast.expression.InPredicate;
 import com.starrocks.sql.ast.expression.IntLiteral;
+import com.starrocks.sql.ast.expression.MapExpr;
 import com.starrocks.sql.ast.expression.TimestampArithmeticExpr;
 import com.starrocks.sql.common.ErrorType;
 import com.starrocks.sql.common.StarRocksPlannerException;
@@ -220,6 +223,31 @@ public class SPMPlanner {
             return check(node.getChildren(), ((Expr) node2).getChildren());
         }
         // ----------------- end -----------------
+
+        @Override
+        public Boolean visitMapExpr(MapExpr node, ParseNode node2) {
+            if (!node.getType().hasNestedGeoType() || !AnalyzerUtils.containsNullType(node.getType())) {
+                return super.visitMapExpr(node, node2);
+            }
+
+            MapExpr other = cast(node2);
+            if (node.getChildren().size() != other.getChildren().size()) {
+                return false;
+            }
+            for (int i = 0; i < node.getChildren().size(); i++) {
+                Expr child = node.getChild(i);
+                Expr otherChild = other.getChild(i);
+                // The SQL formatter wraps keys in a CAST when the MAP type cannot be printed.
+                if (i % 2 == 0 && child instanceof CastExpr cast && cast.getType().equals(cast.getChild(0).getType())
+                        && cast.getType().equals(otherChild.getType())) {
+                    child = cast.getChild(0);
+                }
+                if (!check(child, otherChild)) {
+                    return false;
+                }
+            }
+            return true;
+        }
 
         @Override
         public Boolean visitInPredicate(InPredicate node, ParseNode context) {

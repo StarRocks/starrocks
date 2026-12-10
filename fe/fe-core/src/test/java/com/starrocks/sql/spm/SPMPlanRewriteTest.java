@@ -26,6 +26,7 @@ import com.starrocks.sql.analyzer.AstToSQLBuilder;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.expression.CollectionElementExpr;
+import com.starrocks.sql.ast.expression.NullLiteral;
 import com.starrocks.sql.ast.spm.CreateBaselinePlanStmt;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.sql.plan.PlanTestBase;
@@ -207,6 +208,57 @@ public class SPMPlanRewriteTest extends PlanTestBase {
         Assertions.assertNotSame(query, rewritten, saved.getBindSql());
         Assertions.assertEquals(saved.getId(), planner.getBaseline().getId());
         Analyzer.analyze(rewritten, connectContext);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "MAP{1: ST_GeogFromText(t1a), 2: NULL}",
+            "[ST_GeogFromText(t1a), NULL]"
+    })
+    public void testNestedGeoRewritePreservesTypedNull(String containerSql) {
+        SPMFunctions.enableSPMParamsPrint = false;
+        String sql = "SELECT ST_AsText(" + containerSql + "[t1c]) AS wkt FROM test_all_type WHERE t1b <= %d";
+        long sqlMode = connectContext.getSessionVariable().getSqlMode();
+        BaselinePlan saved = SPMStmtExecutor.execute(connectContext, createBaselinePlanStmt(sql.formatted(1)));
+
+        var original = (QueryStatement) SqlParser.parseSingleStatement(sql.formatted(2), sqlMode);
+        Analyzer.analyze(original, connectContext);
+        var originalContainer = original.getQueryRelation().getOutputExpression().get(0).getChild(0).getChild(0);
+        var originalNull = Assertions.assertInstanceOf(NullLiteral.class,
+                originalContainer.getChild(originalContainer.getChildren().size() - 1));
+        Assertions.assertTrue(originalNull.getType().isGeoType());
+
+        var bind = (QueryStatement) SqlParser.parseSingleStatement(saved.getBindSql(), sqlMode);
+        Analyzer.analyze(bind, connectContext);
+        var bindContainer = bind.getQueryRelation().getOutputExpression().get(0).getChild(0).getChild(0);
+        var bindNull = Assertions.assertInstanceOf(NullLiteral.class,
+                bindContainer.getChild(bindContainer.getChildren().size() - 1), saved.getBindSql());
+        Assertions.assertEquals(originalNull.getType(), bindNull.getType());
+        assertContains(saved.getBindSql(), "<= _spm_const_var(");
+        assertContains(AstToSQLBuilder.toSQL(assertGeoBaselineRewritten(sql.formatted(2), saved)), "<= 2");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "([named_struct('g', ST_GeogFromText(t1a), 'n', NULL)][t1c]).g",
+            "(MAP{1: named_struct('g', ST_GeogFromText(t1a), 'n', NULL)}[t1c]).g"
+    })
+    public void testNestedGeoRewriteInfersNullFieldType(String geo) {
+        SPMFunctions.enableSPMParamsPrint = false;
+        String sql = "SELECT ST_AsText(" + geo + ") AS wkt FROM test_all_type";
+        BaselinePlan saved = SPMStmtExecutor.execute(connectContext, createBaselinePlanStmt(sql));
+        SqlParser.parseSingleStatement(saved.getPlanSql(), connectContext.getSessionVariable().getSqlMode());
+        assertGeoBaselineRewritten(sql, saved);
+    }
+
+    private QueryStatement assertGeoBaselineRewritten(String sql, BaselinePlan saved) {
+        var query = SqlParser.parseSingleStatement(sql, connectContext.getSessionVariable().getSqlMode());
+        var planner = new SPMPlanner(connectContext);
+        var rewritten = Assertions.assertInstanceOf(QueryStatement.class, planner.plan(query));
+        Assertions.assertNotSame(query, rewritten, saved.getPlanSql());
+        Assertions.assertEquals(saved.getId(), planner.getBaseline().getId());
+        Analyzer.analyze(rewritten, connectContext);
+        return rewritten;
     }
 
     @Test
