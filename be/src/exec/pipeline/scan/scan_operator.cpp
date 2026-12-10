@@ -448,6 +448,10 @@ Status ScanOperator::set_finishing(RuntimeState* state) {
                                                                           : "");
     }
     std::lock_guard guard(_task_mutex);
+    // Set before closing the chunk sources below: the last split source to report wakes every source observer,
+    // this driver's too, while _task_mutex is held, and has_output() returns early once _is_finished is set
+    // instead of taking _task_mutex.
+    _is_finished = true;
     // Close the chunk sources that run no IO task now, so that a split source reports itself before it is detached.
     // A sibling driver whose scan waits for that report cannot wait for close(): when this driver stays in
     // PENDING_FINISH until the sibling sends EOS, close() never comes. A running IO task closes its chunk source
@@ -461,7 +465,6 @@ Status ScanOperator::set_finishing(RuntimeState* state) {
     }
     _detach_chunk_sources();
     set_buffer_finished();
-    _is_finished = true;
     return Status::OK();
 }
 
