@@ -36,7 +36,9 @@
 
 #include <bthread/sys_futex.h>
 
+#include <algorithm>
 #include <memory>
+#include <vector>
 
 #include "base/string/utf8.h"
 #include "cache/mem_cache/page_cache.h"
@@ -379,31 +381,100 @@ Status SegmentBitmapIndexIterator::read_bitmap(rowid_t ordinal, Roaring* result)
     return Status::OK();
 }
 
+namespace {
+
+// Unions many serialized bitmaps into `result`. They are read in batches of consecutive ordinals, with one seek and
+// one next_batch() per batch, and each batch is merged with one Roaring::fastunion() and then one in-place union into
+// the result: reading and merging them one at a time costs a seek, a new column and an in-place union per bitmap,
+// which dominates when a dictionary has many entries with small bitmaps (mostly distinct values).
+class BitmapUnion {
+public:
+    static constexpr size_t kBatchSize = 4096;
+
+    BitmapUnion(IndexedColumnIterator* iter, Roaring* result)
+            : _iter(iter), _result(result), _column(ChunkFactory::column_from_field_type(TYPE_VARCHAR, false)) {}
+
+    // Adds the bitmaps of ordinals [from, to).
+    Status add_range(rowid_t from, rowid_t to) {
+        auto* values = down_cast<BinaryColumn*>(_column.get());
+        while (from < to) {
+            const size_t num_to_read = std::min<size_t>(kBatchSize - _bitmaps.size(), to - from);
+            size_t num_read = num_to_read;
+            _column->reset_column();
+            RETURN_IF_ERROR(_iter->seek_to_ordinal(from));
+            RETURN_IF_ERROR(_iter->next_batch(&num_read, _column.get()));
+            if (num_read != num_to_read) {
+                return Status::InternalError(fmt::format("read bitmap column failed, expect {} rows, but got {} rows.",
+                                                         num_to_read, num_read));
+            }
+            for (size_t i = 0; i < num_read; ++i) {
+                _bitmaps.emplace_back(Roaring::read(values->get_slice(i).data, false));
+            }
+            if (_bitmaps.size() == kBatchSize) {
+                _merge();
+            }
+            from += num_read;
+        }
+        return Status::OK();
+    }
+
+    void finish() { _merge(); }
+
+private:
+    void _merge() {
+        if (_bitmaps.empty()) {
+            return;
+        }
+        _inputs.clear();
+        for (const auto& bitmap : _bitmaps) {
+            _inputs.push_back(&bitmap);
+        }
+        *_result |= Roaring::fastunion(_inputs.size(), _inputs.data());
+        _bitmaps.clear();
+    }
+
+    IndexedColumnIterator* _iter;
+    Roaring* _result;
+    MutableColumnPtr _column;
+    std::vector<Roaring> _bitmaps;
+    std::vector<const Roaring*> _inputs;
+};
+
+} // namespace
+
 Status SegmentBitmapIndexIterator::read_union_bitmap(rowid_t from, rowid_t to, Roaring* result) {
     DCHECK(0 <= from && from <= to && to <= _reader->bitmap_nums());
 
-    for (rowid_t pos = from; pos < to; pos++) {
-        Roaring bitmap;
-        RETURN_IF_ERROR(read_bitmap(pos, &bitmap));
-        *result |= bitmap;
-    }
+    BitmapUnion bitmap_union(_bitmap_column_iter.get(), result);
+    RETURN_IF_ERROR(bitmap_union.add_range(from, to));
+    bitmap_union.finish();
     return Status::OK();
 }
 
 Status SegmentBitmapIndexIterator::read_union_bitmap(const SparseRange<>& range, Roaring* result) {
+    BitmapUnion bitmap_union(_bitmap_column_iter.get(), result);
     for (size_t i = 0; i < range.size(); i++) { // NOLINT
         const Range<>& r = range[i];
-        RETURN_IF_ERROR(read_union_bitmap(r.begin(), r.end(), result));
+        DCHECK(r.end() <= _reader->bitmap_nums());
+        RETURN_IF_ERROR(bitmap_union.add_range(r.begin(), r.end()));
     }
+    bitmap_union.finish();
     return Status::OK();
 }
 
 Status SegmentBitmapIndexIterator::read_union_bitmap(const Buffer<rowid_t>& rowids, Roaring* result) {
-    for (const auto& rowid : rowids) {
-        Roaring bitmap;
-        RETURN_IF_ERROR(read_bitmap(rowid, &bitmap));
-        *result |= bitmap;
+    BitmapUnion bitmap_union(_bitmap_column_iter.get(), result);
+    for (size_t i = 0; i < rowids.size();) {
+        // a run of consecutive ordinals is read in one batch
+        size_t j = i + 1;
+        while (j < rowids.size() && rowids[j] == rowids[j - 1] + 1) {
+            ++j;
+        }
+        DCHECK(rowids[j - 1] < _reader->bitmap_nums());
+        RETURN_IF_ERROR(bitmap_union.add_range(rowids[i], rowids[j - 1] + 1));
+        i = j;
     }
+    bitmap_union.finish();
     return Status::OK();
 }
 
