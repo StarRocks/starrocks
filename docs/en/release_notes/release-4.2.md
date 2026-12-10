@@ -15,7 +15,7 @@ products: [oss]
 
 **Downgrade Notes**
 
-- TBD: the earliest version that a v4.2 cluster can be downgraded to.
+- After upgrading StarRocks to v4.2, you can downgrade it only to v4.1.9 or later. DO NOT downgrade it to any v4.1 version earlier than v4.1.9.
 - If you set the BE configuration item `enable_binary_plain_delta_offset` to `true` (default `false`), segments written with the delta-offset encoding cannot be read after a downgrade to a version earlier than v4.2. Keep it `false` until you no longer plan to downgrade.
 
 :::
