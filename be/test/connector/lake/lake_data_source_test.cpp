@@ -21,6 +21,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "base/testutil/assert.h"
@@ -39,6 +40,7 @@
 #include "common/logging.h"
 #include "common/object_pool.h"
 #include "common/runtime_profile.h"
+#include "common/thread/threadpool.h"
 #include "compute_env/global_dict/fragment_dict_state.h"
 #include "compute_env/query/fragment_runtime_state.h"
 #include "compute_env/query/global_late_materialization_context.h"
@@ -49,10 +51,12 @@
 #include "exec_primitive/runtime_filter/runtime_filter_probe.h"
 #include "fs/fs_factory.h"
 #include "fs/fs_util.h"
+#include "runtime/current_thread.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
 #include "runtime/descriptors_ext.h"
 #include "runtime/mem_tracker.h"
+#include "runtime/runtime_env.h"
 #include "runtime/runtime_filter.h"
 #include "runtime/runtime_state.h"
 #include "storage/chunk_helper.h"
@@ -985,6 +989,180 @@ TEST_F(LakeDataSourceTest, could_tablet_internal_parallel_skew_gate) {
                     provider._could_tablet_internal_parallel(low_ranges, low_dop, low_ranges.size(), mode,
                                                              &scan_parallelism, &splitted_scan_rows));
     EXPECT_FALSE(could_off_lowdop);
+}
+
+// _could_tablet_internal_parallel reads the row counts of its tablets on the load segment pool. This binary does not
+// initialize RuntimeEnv, so give it a pool for the test; without one the reads all run on the calling thread.
+class ScopedLoadSegmentPool {
+public:
+    ScopedLoadSegmentPool() {
+        auto& pool = RuntimeEnv::GetInstance()->_thread_pools._load_segment_thread_pool;
+        if (pool == nullptr) {
+            CHECK_OK(ThreadPoolBuilder("ut_load_segment").set_min_threads(0).set_max_threads(4).build(&pool));
+            _installed = true;
+        }
+    }
+    ~ScopedLoadSegmentPool() {
+        if (_installed) {
+            auto& pool = RuntimeEnv::GetInstance()->_thread_pools._load_segment_thread_pool;
+            pool->shutdown();
+            pool.reset();
+        }
+    }
+
+private:
+    bool _installed = false;
+};
+
+class LakeTabletRowCountReadTest : public LakeDataSourceTest {
+protected:
+    void SetUp() override {
+        LakeDataSourceTest::SetUp();
+        // Small split granularity: splitted_scan_rows = 32 bytes / 4 bytes per row = 8, so scan_parallelism
+        // (total rows / 8) tells whether every tablet's rows were counted.
+        _saved_min_rows = config::tablet_internal_parallel_min_splitted_scan_rows;
+        _saved_bytes = config::tablet_internal_parallel_max_splitted_scan_bytes;
+        config::tablet_internal_parallel_min_splitted_scan_rows = 1;
+        config::tablet_internal_parallel_max_splitted_scan_bytes = 32;
+        _runtime_state = create_runtime_state_for_test();
+        _plan_node = create_lake_plan_node();
+        _provider = std::make_unique<connector::LakeDataSourceProvider>(_plan_node);
+        _provider->set_lake_tablet_manager(_tablet_mgr);
+        _provider->set_estimated_scan_row_bytes(sizeof(int32_t));
+        _provider->_runtime_state = _runtime_state.get();
+        _provider->_enable_lake_prepared_physical_split_scan = false;
+    }
+
+    void TearDown() override {
+        SyncPoint::GetInstance()->ClearAllCallBacks();
+        SyncPoint::GetInstance()->DisableProcessing();
+        config::tablet_internal_parallel_min_splitted_scan_rows = _saved_min_rows;
+        config::tablet_internal_parallel_max_splitted_scan_bytes = _saved_bytes;
+        LakeDataSourceTest::TearDown();
+    }
+
+    // A tablet whose metadata holds one rowset of `num_rows` rows; get_tablet_num_rows only sums num_rows.
+    std::unique_ptr<TabletMetadata> make_tablet(int64_t num_rows) {
+        auto meta = std::make_unique<TabletMetadata>();
+        meta->set_id(next_id());
+        meta->set_version(2);
+        *meta->mutable_schema() = _tablet_metadata->schema();
+        auto* rowset = meta->add_rowsets();
+        rowset->set_id(1);
+        rowset->set_overlapped(false);
+        rowset->set_num_rows(num_rows);
+        CHECK_OK(_tablet_mgr->put_tablet_metadata(*meta));
+        return meta;
+    }
+
+    // The thread and mem tracker of every tablet metadata read.
+    void record_metadata_reads() {
+        SyncPoint::GetInstance()->EnableProcessing();
+        SyncPoint::GetInstance()->SetCallBack("TabletManager::get_tablet_metadata", [this](void*) {
+            std::lock_guard<std::mutex> l(_reads_mutex);
+            _read_threads.push_back(std::this_thread::get_id());
+            _read_trackers.push_back(CurrentThread::mem_tracker());
+        });
+    }
+
+    StatusOr<bool> could_split(const std::vector<TScanRangeParams>& scan_ranges) {
+        return _provider->_could_tablet_internal_parallel(scan_ranges, /*pipeline_dop=*/2, scan_ranges.size(),
+                                                          TTabletInternalParallelMode::type::FORCE_SPLIT,
+                                                          &_scan_parallelism, &_splitted_scan_rows);
+    }
+
+    ScopedLoadSegmentPool _pool;
+    int64_t _saved_min_rows = 0;
+    int64_t _saved_bytes = 0;
+    std::shared_ptr<RuntimeState> _runtime_state;
+    TPlanNode _plan_node;
+    std::unique_ptr<connector::LakeDataSourceProvider> _provider;
+    int64_t _scan_parallelism = 0;
+    int64_t _splitted_scan_rows = 0;
+    std::mutex _reads_mutex;
+    std::vector<std::thread::id> _read_threads;
+    std::vector<MemTracker*> _read_trackers;
+};
+
+TEST_F(LakeTabletRowCountReadTest, many_tablets_are_read_on_the_pool_with_the_query_tracker) {
+    std::vector<std::unique_ptr<TabletMetadata>> tablets;
+    std::vector<TabletMetadata*> metas;
+    int64_t total_rows = 0;
+    for (int i = 1; i <= 9; ++i) {
+        tablets.push_back(make_tablet(i * 10));
+        metas.push_back(tablets.back().get());
+        total_rows += i * 10;
+    }
+    auto scan_ranges = create_scan_ranges(metas);
+    record_metadata_reads();
+
+    MemTracker query_tracker(-1, "query");
+    {
+        SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(&query_tracker);
+        ASSIGN_OR_ABORT(auto could, could_split(scan_ranges));
+        EXPECT_TRUE(could);
+    }
+    ASSERT_EQ(8, _splitted_scan_rows);
+    EXPECT_EQ(total_rows / 8, _scan_parallelism);
+
+    ASSERT_EQ(9, _read_threads.size());
+    // The first tablet is read by the caller, the others by the pool.
+    EXPECT_EQ(8, std::count_if(_read_threads.begin(), _read_threads.end(),
+                               [](const auto& id) { return id != std::this_thread::get_id(); }));
+    for (auto* tracker : _read_trackers) {
+        EXPECT_EQ(&query_tracker, tracker);
+    }
+}
+
+TEST_F(LakeTabletRowCountReadTest, single_tablet_is_read_by_the_caller) {
+    auto tablet = make_tablet(40);
+    auto scan_ranges = create_scan_ranges({tablet.get()});
+    record_metadata_reads();
+
+    ASSIGN_OR_ABORT(auto could, could_split(scan_ranges));
+    EXPECT_TRUE(could);
+    EXPECT_EQ(40 / 8, _scan_parallelism);
+    ASSERT_EQ(1, _read_threads.size());
+    EXPECT_EQ(std::this_thread::get_id(), _read_threads[0]);
+}
+
+// As when the tablets were read one after another: the failure of the first failing tablet in scan range order,
+// a missing version relabelled with that tablet's id and version.
+TEST_F(LakeTabletRowCountReadTest, missing_version_reports_the_first_failing_tablet) {
+    std::vector<std::unique_ptr<TabletMetadata>> tablets;
+    std::vector<TabletMetadata*> metas;
+    for (int i = 0; i < 9; ++i) {
+        tablets.push_back(make_tablet(10));
+        metas.push_back(tablets.back().get());
+    }
+    auto scan_ranges = create_scan_ranges(metas);
+    const int64_t missing_version = 100;
+    scan_ranges[3].scan_range.internal_scan_range.__set_version(std::to_string(missing_version));
+    scan_ranges[6].scan_range.internal_scan_range.__set_version(std::to_string(missing_version));
+
+    auto could = could_split(scan_ranges);
+    ASSERT_TRUE(could.status().is_lake_meta_version_not_found()) << could.status().to_string();
+    auto message = std::string(could.status().message());
+    EXPECT_NE(std::string::npos, message.find("tablet_id=" + std::to_string(tablets[3]->id()))) << message;
+    EXPECT_NE(std::string::npos, message.find("version=" + std::to_string(missing_version))) << message;
+}
+
+TEST_F(LakeTabletRowCountReadTest, other_read_failure_keeps_its_status) {
+    std::vector<std::unique_ptr<TabletMetadata>> tablets;
+    std::vector<TabletMetadata*> metas;
+    for (int i = 0; i < 9; ++i) {
+        tablets.push_back(make_tablet(10));
+        metas.push_back(tablets.back().get());
+    }
+    auto scan_ranges = create_scan_ranges(metas);
+    SyncPoint::GetInstance()->EnableProcessing();
+    SyncPoint::GetInstance()->SetCallBack("TabletManager::get_tablet_metadata", [](void* arg) {
+        *static_cast<Status*>(arg) = Status::Corruption("bad tablet metadata");
+    });
+
+    auto could = could_split(scan_ranges);
+    ASSERT_TRUE(could.status().is_corruption()) << could.status().to_string();
+    ASSERT_FALSE(could.status().is_lake_meta_version_not_found());
 }
 
 TEST_F(LakeDataSourceTest, get_tablet_schema) {
