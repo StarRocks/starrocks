@@ -257,6 +257,96 @@ function: assert_equal_result("select id from evo where get_variant_double(v, '$
 -- result:
 None
 -- !result
+set cbo_variant_path_rewrite = true;
+-- result:
+-- !result
+function: assert_explain_verbose_contains("select cast(variant_query(v, '$.c') as decimal(27, 9)) from evo where cast(variant_query(v, '$.c') as decimal(27, 9)) > 2099.4", "/v(decimal(27, 9))/c(decimal(27, 9))")
+-- result:
+None
+-- !result
+function: assert_explain_verbose_contains("select get_variant_int(v, '$.a') from evo where get_variant_int(v, '$.a') > 5", "/v(bigint(20))/a(bigint(20))")
+-- result:
+None
+-- !result
+select id, cast(variant_query(v, '$.c') as decimal(27, 9)) from evo where cast(variant_query(v, '$.c') as decimal(27, 9)) > 2099.4 order by id;
+-- result:
+2099	2099.500000000
+-- !result
+select count(*), min(id), max(id) from evo where cast(variant_query(v, '$.c') as decimal(27, 9)) >= 2050;
+-- result:
+50	2050	2099
+-- !result
+select count(*) from evo where cast(variant_query(v, '$.c') as decimal(27, 9)) = 2050.25;
+-- result:
+0
+-- !result
+select id from evo where get_variant_int(v, '$.a') = 9007199254742993 order by id;
+-- result:
+2000
+-- !result
+select id from evo where get_variant_int(v, '$.a') >= 9007199254743092 order by id;
+-- result:
+2099
+-- !result
+select count(*) from evo where get_variant_int(v, '$.a') > 9007199254743092;
+-- result:
+0
+-- !result
+function: assert_equal_result("select id from evo where cast(variant_query(v, '$.c') as decimal(27, 9)) > 2099.5 order by id", "select id from evo_plain where cast(variant_query(v, '$.c') as decimal(27, 9)) > 2099.5 order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo where cast(variant_query(v, '$.c') as decimal(27, 9)) > 2099.4 order by id", "select id from evo_plain where cast(variant_query(v, '$.c') as decimal(27, 9)) > 2099.4 order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo where cast(variant_query(v, '$.c') as decimal(27, 9)) < 2000.5 order by id", "select id from evo_plain where cast(variant_query(v, '$.c') as decimal(27, 9)) < 2000.5 order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo where cast(variant_query(v, '$.c') as decimal(27, 9)) <= 2000.5 order by id", "select id from evo_plain where cast(variant_query(v, '$.c') as decimal(27, 9)) <= 2000.5 order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo where cast(variant_query(v, '$.c') as decimal(27, 9)) = 2050.5 order by id", "select id from evo_plain where cast(variant_query(v, '$.c') as decimal(27, 9)) = 2050.5 order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo where cast(variant_query(v, '$.c') as decimal(27, 9)) = 2050.25 order by id", "select id from evo_plain where cast(variant_query(v, '$.c') as decimal(27, 9)) = 2050.25 order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo where cast(variant_query(v, '$.c') as decimal(27, 9)) >= 2050 order by id", "select id from evo_plain where cast(variant_query(v, '$.c') as decimal(27, 9)) >= 2050 order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo where cast(variant_query(v, '$.c') as decimal(27, 9)) = 3000 order by id", "select id from evo_plain where cast(variant_query(v, '$.c') as decimal(27, 9)) = 3000 order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo where get_variant_int(v, '$.a') > 9007199254743092 order by id", "select id from evo_plain where get_variant_int(v, '$.a') > 9007199254743092 order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo where get_variant_int(v, '$.a') >= 9007199254743092 order by id", "select id from evo_plain where get_variant_int(v, '$.a') >= 9007199254743092 order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo where get_variant_int(v, '$.a') = 9007199254742993 order by id", "select id from evo_plain where get_variant_int(v, '$.a') = 9007199254742993 order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo where get_variant_int(v, '$.a') = 9007199254742992 order by id", "select id from evo_plain where get_variant_int(v, '$.a') = 9007199254742992 order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo where get_variant_int(v, '$.a') between 9007199254742993 and 9007199254742995 order by id", "select id from evo_plain where get_variant_int(v, '$.a') between 9007199254742993 and 9007199254742995 order by id")
+-- result:
+None
+-- !result
+set cbo_variant_path_rewrite = false;
+-- result:
+-- !result
 function: assert_equal_result("select id from evo where get_variant_string(v, '$.a') in ('a5001', 'a7001') order by id", "select id from evo_plain where get_variant_string(v, '$.a') in ('a5001', 'a7001') order by id")
 -- result:
 None
