@@ -23,21 +23,15 @@
 #include <utility>
 #include <vector>
 
-#include "base/testutil/assert.h"
+#include "testutil/assert.h"
 #include "column/chunk.h"
 #include "column/fixed_length_column.h"
-<<<<<<< HEAD
-#include "gen_cpp/PlanNodes_types.h"
-#include "util/runtime_profile.h"
-=======
 #include "column/nullable_column.h"
-#include "common/config_exec_flow_fwd.h"
-#include "common/config_exec_fwd.h"
-#include "common/runtime_profile.h"
+#include "common/config.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/runtime_state.h"
->>>>>>> a19e24e ([Enhancement] Implement streaming for first_value and last_value operators (backport #80728) (#84731))
+#include "util/runtime_profile.h"
 
 namespace starrocks {
 class AnalytorTest : public ::testing::Test {
@@ -387,9 +381,12 @@ protected:
         plan.__set_limit(-1);
         plan.__set_analytic_node(node);
         RuntimeProfile profile("FirstLastValueStreamingTest");
-        Analytor analytor(plan, out_tuple, false);
+        RowDescriptor child_row_desc(*desc_tbl, {in_tuple->id()});
+        Analytor analytor(plan, child_row_desc, out_tuple, false);
         ASSERT_OK(analytor.prepare(&state, &pool, &profile));
-        ASSERT_EQ(profile.get_info_string("ProcessMode"), std::optional<std::string>(expected_mode));
+        const auto* process_mode = profile.get_info_string("ProcessMode");
+        ASSERT_NE(process_mode, nullptr);
+        ASSERT_EQ(*process_mode, expected_mode);
         ASSERT_OK(analytor.open(&state));
         std::vector<Value> result;
         auto drain = [&]() {

@@ -38,20 +38,19 @@
 #include <optional>
 #include <string>
 
-#include "base/utility/defer_op.h"
+#include "util/defer_op.h"
 #include "bench/thrift_bench_util.h"
 #include "column/chunk.h"
 #include "column/nullable_column.h"
 #include "column/vectorized_fwd.h"
-#include "common/config_exec_flow_fwd.h"
-#include "common/config_exec_fwd.h"
-#include "common/runtime_profile.h"
-#include "common/system/cpu_info.h"
+#include "common/config.h"
 #include "exec/analytor.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
 #include "types/logical_type.h"
+#include "util/cpu_info.h"
+#include "util/runtime_profile.h"
 
 namespace starrocks {
 namespace {
@@ -154,13 +153,14 @@ void BM_FirstLastValueIgnoreNulls(benchmark::State& bstate, Fn fn, Pattern patte
         const auto* result_tuple = desc_tbl->get_tuple_descriptor(1);
         const TPlanNode plan = make_first_last_value_plan(fn, frame, 0, value_slot);
         RuntimeProfile profile("Analytor");
-        Analytor analytor(plan, result_tuple, false);
+        RowDescriptor child_row_desc(*desc_tbl, {desc_tbl->get_tuple_descriptor(0)->id()});
+        Analytor analytor(plan, child_row_desc, result_tuple, false);
         CHECK(analytor.prepare(&state, &pool, &profile).ok());
         const bool expect_streaming = streaming && frame != UNBOUNDED;
         const std::string expected_mode = std::string(expect_streaming ? "Streaming/" : "Materializing/") +
                                           (frame == PRECEDING || frame == FOLLOWING ? "ByDefinition" : "Cumulative");
-        const auto process_mode = profile.get_info_string("ProcessMode");
-        CHECK(process_mode.has_value() && *process_mode == expected_mode) << "Expected " << expected_mode;
+        const auto* process_mode = profile.get_info_string("ProcessMode");
+        CHECK(process_mode != nullptr && *process_mode == expected_mode) << "Expected " << expected_mode;
         CHECK(analytor.open(&state).ok());
 
         int64_t output_rows = 0;
