@@ -12,6 +12,7 @@
     <artifactId>odps-reader</artifactId>
 
     <properties>
+        <dependency.output.dirname>odps-reader-lib</dependency.output.dirname>
         <java-extensions.home>${basedir}/../</java-extensions.home>
         <odps.version>0.48.7-public</odps.version>
     </properties>
@@ -144,6 +145,11 @@
     <build>
         <finalName>starrocks-odps-reader</finalName>
         <plugins>
+            <!-- empties the copy-dependencies output dir before it is filled, see java-extensions/pom.xml -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-antrun-plugin</artifactId>
+            </plugin>
             <!-- copy all dependency libs to target lib dir -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
@@ -157,7 +163,7 @@
                             <goal>copy-dependencies</goal>
                         </goals>
                         <configuration>
-                            <outputDirectory>${project.build.directory}/odps-reader-lib</outputDirectory>
+                            <outputDirectory>${project.build.directory}/${dependency.output.dirname}</outputDirectory>
                             <overWriteIfNewer>true</overWriteIfNewer>
                         </configuration>
                     </execution>
