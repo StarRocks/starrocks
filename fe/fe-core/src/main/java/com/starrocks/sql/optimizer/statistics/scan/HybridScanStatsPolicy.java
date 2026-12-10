@@ -21,15 +21,12 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.Supplier;
 
 /**
  * Plans the row count of a scan from the table version's own metadata even when the table has ANALYZE statistics,
@@ -57,30 +54,26 @@ import java.util.function.Supplier;
  * their range) is absorbed like an exact count instead of falling back to a whole-table selectivity.
  */
 public class HybridScanStatsPolicy implements ScanStatsPolicy {
-    private static final Logger LOG = LogManager.getLogger(HybridScanStatsPolicy.class);
-
-    private final ScanStatsPolicy fallback = new AnalyzeScanStatsPolicy();
+    private final AnalyzeScanStatsPolicy fallback = new AnalyzeScanStatsPolicy();
 
     @Override
     public ScanStatsResult estimate(ScanStatsRequest request, ScanStatsSources sources) {
         // Only Iceberg reports a per-file row count; another format's metadata would be read and thrown away.
-        if (!request.table().isIcebergTable() || request.isIncrementalRead()
-                || sources.isMetadataStatisticsBlocked(request)
-                || (request.session().getSessionVariable().disableTableStatsFromMetadataForSingleTable()
-                && request.session().getSourceTablesCount() == 1)) {
-            return fallback.estimate(request, sources);
+        ScanStatsSwitches switches = ScanStatsSwitches.read(request, sources);
+        if (!request.table().isIcebergTable() || switches.incrementalRead() || !switches.metadataAllowed()) {
+            return fallback.estimate(request, sources, switches);
         }
         Statistics analyzed = sources.analyzed(request);
         if (analyzed == null || analyzed.getColumnStatistics().values().stream().allMatch(ColumnStatistic::isUnknown)) {
-            return fallback.estimate(request, sources);
+            return fallback.estimate(request, sources, switches);
         }
-        PartitionRanges ranges = new PartitionRanges(request, sources);
+        PartitionSourceRanges ranges = new PartitionSourceRanges(request, sources);
         PartitionRows partitionRows = new PartitionRows(request, sources, analyzed, ranges);
         // A partition count the check below would reject is not worth reading the manifests for. An estimate for a
-        // partly kept partition is only wanted when the per-partition ANALYZE rows cannot estimate it. The bounds of
-        // the other conjuncts' columns over the counted files narrow the ANALYZE distribution to the counted rows.
-        Statistics metadata = ScanStatsPolicy.fileMetadata(request.withPredicateColumnBounds(), sources,
-                applied -> !hasPartitionConjunctNotAbsorbed(request, applied, true),
+        // partly kept partition is only wanted when the per-partition ANALYZE rows cannot estimate it. The bounds of the
+        // other conjuncts' columns over the counted files narrow the ANALYZE distribution to the counted rows.
+        Statistics metadata = new StatsCollectionRunner(request.withPredicateColumnBounds(), sources, switches)
+                .fileMetadata(applied -> !hasPartitionConjunctNotAbsorbed(request, applied, true),
                 partitionRows::cannotAnswer);
         if (metadata == null) {
             metadata = sources.connectorMetadata(request);
@@ -91,7 +84,7 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
             // A row count of coarser units (whole manifests) cannot tell the partitions inside one unit apart, where
             // the per-partition ANALYZE rows can. Without a predicate it counts the whole snapshot, which is current
             // where the ANALYZE row count is as of its collection.
-            return fallback.estimate(request, sources);
+            return fallback.estimate(request, sources, switches);
         }
         if (hasPartitionConjunctNotAbsorbed(request, metadata,
                 !metadata.getEstimatedConjuncts().isEmpty() && partitionRows.cannotAnswer())) {
@@ -99,7 +92,7 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
             // for IS NULL, a bucket) or only interpolated it where the per-partition ANALYZE rows can estimate it:
             // its selectivity inside the kept partitions is for those rows to estimate, as the analyze policy does.
             // The metadata row count with a whole-table distribution would apply it twice.
-            return fallback.estimate(request, sources);
+            return fallback.estimate(request, sources, switches);
         }
         List<String> decisions = new ArrayList<>();
         decisions.add(metadata.getEstimatedConjuncts().isEmpty()
@@ -125,44 +118,16 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
                 metadata.getRowCountGranularity() == Statistics.RowCountGranularity.PARTITION);
     }
 
-    // The partition source column ranges, read at most once per scan; null when the read failed.
-    private static final class PartitionRanges implements Supplier<Map<String, Pair<Double, Double>>> {
-        private final ScanStatsRequest request;
-        private final ScanStatsSources sources;
-        private boolean read;
-        private Map<String, Pair<Double, Double>> ranges;
-
-        PartitionRanges(ScanStatsRequest request, ScanStatsSources sources) {
-            this.request = request;
-            this.sources = sources;
-        }
-
-        @Override
-        public Map<String, Pair<Double, Double>> get() {
-            if (!read) {
-                read = true;
-                try {
-                    ranges = sources.partitionSourceColumnRanges(request);
-                } catch (Exception e) {
-                    LOG.warn("Failed to get partition source column ranges of {}.{}", request.catalogName(),
-                            request.table().getName(), e);
-                    ranges = null;
-                }
-            }
-            return ranges;
-        }
-    }
-
     // Whether the per-partition ANALYZE rows can estimate the scan predicate, asked at most once per scan.
     private static final class PartitionRows {
         private final ScanStatsRequest request;
         private final ScanStatsSources sources;
         private final Statistics analyzed;
-        private final PartitionRanges ranges;
+        private final PartitionSourceRanges ranges;
         private Boolean cannotAnswer;
 
         PartitionRows(ScanStatsRequest request, ScanStatsSources sources, Statistics analyzed,
-                      PartitionRanges ranges) {
+                      PartitionSourceRanges ranges) {
             this.request = request;
             this.sources = sources;
             this.analyzed = analyzed;
