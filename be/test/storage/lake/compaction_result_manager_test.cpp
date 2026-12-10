@@ -594,10 +594,11 @@ TEST_F(CompactionResultManagerTest, scan_renames_garbage_pb_payload) {
     EXPECT_TRUE(std::filesystem::exists(subdir / "200_5_0.pb.corrupt"));
 }
 
-TEST_F(CompactionResultManagerTest, load_results_returns_corruption_on_mid_flight_garbage) {
+TEST_F(CompactionResultManagerTest, load_results_drops_mid_flight_garbage) {
     // After append_result succeeds, overwrite the on-disk file with garbage.
-    // load_results re-reads from disk (we don't cache the parsed PB) and must
-    // surface Corruption from ParseFromArray (line 249-251).
+    // load_results re-reads from disk (we don't cache the parsed PB), so the
+    // ParseFromArray failure drops the result and frees its inputs instead of
+    // failing the load.
     CompactionResultManager mgr({_root.string()});
     ASSERT_OK(mgr.scan_on_startup());
     ASSERT_OK(mgr.append_result(make_result(900, 5, 0, {1, 2})));
@@ -609,8 +610,12 @@ TEST_F(CompactionResultManagerTest, load_results_returns_corruption_on_mid_fligh
         for (int i = 0; i < 32; ++i) out.put(static_cast<char>(0xFF));
     }
     auto loaded_or = mgr.load_results(900, 10);
-    EXPECT_FALSE(loaded_or.ok()) << loaded_or.status();
-    EXPECT_TRUE(loaded_or.status().is_corruption()) << loaded_or.status();
+    ASSERT_OK(loaded_or.status());
+    EXPECT_TRUE(loaded_or.value().empty());
+    EXPECT_TRUE(mgr.list_results_for_tablet(900).empty());
+    EXPECT_TRUE(mgr.pending_inputs(900).empty());
+    EXPECT_FALSE(std::filesystem::exists(refs[0].file_path));
+    EXPECT_EQ(0, mgr.total_bytes());
 }
 
 TEST_F(CompactionResultManagerTest, total_bytes_uses_cached_size_on_delete) {
