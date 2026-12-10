@@ -21,15 +21,22 @@
 #include "base/testutil/sync_point.h"
 #include "base/utility/defer_op.h"
 #include "column/chunk.h"
+#include "column/chunk_extra_data.h"
 #include "column/column_helper.h"
 #include "column/const_column.h"
+#include "common/config_exec_flow_fwd.h"
+#include "common/object_pool.h"
 #include "exec/chunk_buffer_memory_manager.h"
 #include "exec/exec_env.h"
 #include "exec/pipeline/exchange/local_exchange.h"
 #include "exec/pipeline/exchange/local_exchange_source_operator.h"
 #include "exec/pipeline/query_context.h"
 #include "exec_primitive/pipeline/primitives/pipeline_observer.h"
+#include "exprs/expr_executor.h"
+#include "exprs/expr_factory.h"
 #include "gutil/casts.h"
+#include "testutil/column_test_helper.h"
+#include "testutil/exprs_test_helper.h"
 #include "types/logical_type.h"
 #include "types/type_descriptor.h"
 
@@ -563,6 +570,253 @@ TEST_F(LocalExchangeMemoryTest, sink_woken_when_limit_is_lowered) {
     _source(0)->enter_release_memory_mode();
     ASSERT_FALSE(_memory_manager->is_full());
     EXPECT_GT(observer.not_full_sink_count, 0);
+}
+
+// ConnectorSinkPassthroughExchanger must scale from 1 -> 2 writers when buffered memory exceeds 50% of the
+// *active* writer's per-driver budget (even though global manager utilization across all 4 drivers is still < 50%),
+// and must NOT over-scale to 3 writers while buffered memory remains below 50% of 2 writers' budget.
+TEST_F(LocalExchangeMemoryTest, connector_sink_passthrough_scales_on_active_writer_budget) {
+    const int64_t saved_min_mb = config::writer_scaling_min_size_mb;
+    config::writer_scaling_min_size_mb = 0;
+    DeferOp restore_cfg([saved_min_mb]() { config::writer_scaling_min_size_mb = saved_min_mb; });
+
+    constexpr size_t kDop = 4;
+    constexpr int64_t kPerDriverLimit = 64 * 1024; // 64KB per driver -> 256KB total, 32KB half-full for 1 writer
+    auto mem_mgr = std::make_shared<ChunkBufferMemoryManager>(kDop, kPerDriverLimit);
+    LocalExchangeSourceOperatorFactory source_factory(10, 1, mem_mgr);
+    source_factory.set_runtime_state(_runtime_state.get());
+    std::vector<OperatorPtr> sources;
+    for (size_t i = 0; i < kDop; ++i) {
+        sources.emplace_back(source_factory.create(kDop, i));
+    }
+    auto source_at = [&](size_t idx) { return down_cast<LocalExchangeSourceOperator*>(sources[idx].get()); };
+
+    ConnectorSinkPassthroughExchanger exchanger(mem_mgr, &source_factory);
+
+    // Push chunks until buffered memory exceeds 32KB (50% of 1 writer) while staying well below 128KB (50% of 4).
+    while (mem_mgr->get_memory_usage() < 36 * 1024) {
+        ASSERT_OK(exchanger.accept(_make_int_chunk(1024), 0));
+    }
+    ASSERT_LT(mem_mgr->get_memory_usage(), 64 * 1024); // < 50% of 2 writers (64KB) and < 50% of 4 writers (128KB)
+    EXPECT_FALSE(mem_mgr->is_half_full());
+    EXPECT_TRUE(mem_mgr->is_half_full_for_drivers(1));
+    EXPECT_FALSE(mem_mgr->is_half_full_for_drivers(2));
+
+    // Next two chunks trigger 1 -> 2 writer scaling and round-robin onto source 1, without waking source 2 or 3.
+    ASSERT_OK(exchanger.accept(_make_int_chunk(64), 0));
+    ASSERT_OK(exchanger.accept(_make_int_chunk(64), 0));
+    EXPECT_TRUE(source_at(0)->has_output());
+    EXPECT_TRUE(source_at(1)->has_output());
+    EXPECT_FALSE(source_at(2)->has_output());
+    EXPECT_FALSE(source_at(3)->has_output());
+}
+
+// Verifies KeyPartitionExchanger single-partition & unsorted multi-partition routing (including NULL keys),
+// LocalExchangeSourceOperator batching up to chunk_size, zero-copy single-chunk pull, and clean drain on finish.
+TEST_F(LocalExchangeMemoryTest, key_partition_exchanger_batching_and_single_partition_fast_path) {
+    TQueryOptions query_options;
+    query_options.batch_size = 8;
+    TQueryGlobals query_globals;
+    auto small_batch_state = std::make_shared<RuntimeState>(_fragment_id, query_options, query_globals,
+                                                            &_exec_env->query_execution_services(), _exec_env);
+    _query_context->attach_to_runtime_state(small_batch_state.get());
+    small_batch_state->init_instance_mem_tracker();
+
+    constexpr size_t kDop = 2;
+    auto mem_mgr = std::make_shared<ChunkBufferMemoryManager>(kDop, 10 * 1024 * 1024);
+    LocalExchangeSourceOperatorFactory source_factory(11, 1, mem_mgr);
+    source_factory.set_runtime_state(small_batch_state.get());
+    std::vector<OperatorPtr> sources;
+    for (size_t i = 0; i < kDop; ++i) {
+        sources.emplace_back(source_factory.create(kDop, i));
+    }
+    auto source_at = [&](size_t idx) { return down_cast<LocalExchangeSourceOperator*>(sources[idx].get()); };
+
+    ObjectPool pool;
+    std::vector<TExpr> t_exprs{
+            ExprsTestHelper::create_column_ref_t_expr<TYPE_INT>(/*slot_id=*/1, /*is_nullable=*/true)};
+    std::vector<ExprContext*> expr_ctxs;
+    ASSERT_OK(ExprFactory::create_expr_trees(&pool, t_exprs, &expr_ctxs, nullptr));
+
+    KeyPartitionExchanger exchanger(mem_mgr, &source_factory, expr_ctxs, 1, {});
+    exchanger.incr_sinker();
+    ASSERT_OK(exchanger.prepare(small_batch_state.get()));
+    DeferOp close_exchanger([&]() { exchanger.close(small_batch_state.get()); });
+
+    auto make_kv_chunk = [](const std::vector<int32_t>& keys, const std::vector<uint8_t>& nulls,
+                            const std::vector<int32_t>& vals) {
+        auto chunk = std::make_shared<Chunk>();
+        chunk->append_column(ColumnTestHelper::build_nullable_column<int32_t>(keys, nulls), /*slot_id=*/1);
+        chunk->append_column(ColumnTestHelper::build_column<int32_t>(vals), /*slot_id=*/2);
+        return chunk;
+    };
+
+    // 1) Single-partition 8-row chunk (>= batch_size=8): immediately ready via single-partition & zero-copy pull path.
+    ASSERT_OK(exchanger.accept(
+            make_kv_chunk({100, 100, 100, 100, 100, 100, 100, 100}, {0, 0, 0, 0, 0, 0, 0, 0}, {1, 2, 3, 4, 5, 6, 7, 8}),
+            0));
+    int ready_channel = source_at(0)->has_output() ? 0 : (source_at(1)->has_output() ? 1 : -1);
+    ASSERT_NE(ready_channel, -1);
+    ASSIGN_OR_ABORT(auto single_pulled, source_at(ready_channel)->pull_chunk(small_batch_state.get()));
+    ASSERT_NE(single_pulled, nullptr);
+    EXPECT_EQ(8, single_pulled->num_rows());
+    EXPECT_TRUE(single_pulled->has_extra_data());
+    EXPECT_EQ(0, mem_mgr->get_memory_usage());
+
+    // 2) Unsorted multi-partition chunk [7, 9, 7, 7]: row 0, mid, and end are all 7 while row 1 is 9.
+    //    Must NOT falsely take single-partition fast path, and must wait to batch up to batch_size=8.
+    ASSERT_OK(exchanger.accept(make_kv_chunk({7, 9, 7, 7}, {0, 0, 0, 0}, {10, 20, 11, 12}), 0));
+    EXPECT_FALSE(source_at(0)->has_output());
+    EXPECT_FALSE(source_at(1)->has_output());
+
+    // Push nullable mixed chunk [NULL, 9, NULL, 7] and [7, 7, 7, 7] -> partition 7 reaches 3 + 1 + 4 = 8 rows!
+    ASSERT_OK(exchanger.accept(make_kv_chunk({0, 9, 0, 7}, {1, 0, 1, 0}, {30, 21, 31, 13}), 0));
+    ASSERT_OK(exchanger.accept(make_kv_chunk({7, 7, 7, 7}, {0, 0, 0, 0}, {14, 15, 16, 17}), 0));
+
+    int key7_channel = source_at(0)->has_output() ? 0 : (source_at(1)->has_output() ? 1 : -1);
+    ASSERT_NE(key7_channel, -1);
+    ASSIGN_OR_ABORT(auto key7_pulled, source_at(key7_channel)->pull_chunk(small_batch_state.get()));
+    ASSERT_NE(key7_pulled, nullptr);
+    ASSERT_EQ(8, key7_pulled->num_rows());
+    for (size_t r = 0; r < 8; ++r) {
+        EXPECT_EQ(7, key7_pulled->get_column_by_slot_id(1)->get(r).get_int32());
+        EXPECT_EQ(static_cast<int32_t>(10 + r), key7_pulled->get_column_by_slot_id(2)->get(r).get_int32());
+    }
+
+    // Remaining partial partitions (key=9 with 2 rows, key=NULL with 2 rows) stay buffered until finish().
+    EXPECT_FALSE(source_at(0)->has_output());
+    EXPECT_FALSE(source_at(1)->has_output());
+
+    exchanger.finish(small_batch_state.get());
+    size_t remaining_rows = 0;
+    for (size_t ch = 0; ch < kDop; ++ch) {
+        while (source_at(ch)->has_output()) {
+            ASSIGN_OR_ABORT(auto tail, source_at(ch)->pull_chunk(small_batch_state.get()));
+            ASSERT_NE(tail, nullptr);
+            remaining_rows += tail->num_rows();
+        }
+        EXPECT_TRUE(source_at(ch)->is_finished());
+    }
+    EXPECT_EQ(4, remaining_rows);
+    EXPECT_EQ(0, mem_mgr->get_memory_usage());
+}
+
+// Iceberg "void" transform maps distinct raw column values to the same null partition key; row order must stay intact.
+TEST_F(LocalExchangeMemoryTest, key_partition_iceberg_void_transform_merges_distinct_values_in_order) {
+    auto mem_mgr = std::make_shared<ChunkBufferMemoryManager>(1, 10 * 1024 * 1024);
+    LocalExchangeSourceOperatorFactory source_factory(12, 1, mem_mgr);
+    source_factory.set_runtime_state(_runtime_state.get());
+    auto source_op = source_factory.create(1, 0);
+    auto* source = down_cast<LocalExchangeSourceOperator*>(source_op.get());
+
+    ObjectPool pool;
+    std::vector<TExpr> t_exprs{
+            ExprsTestHelper::create_column_ref_t_expr<TYPE_INT>(/*slot_id=*/1, /*is_nullable=*/false)};
+    std::vector<ExprContext*> expr_ctxs;
+    ASSERT_OK(ExprFactory::create_expr_trees(&pool, t_exprs, &expr_ctxs, nullptr));
+
+    KeyPartitionExchanger exchanger(mem_mgr, &source_factory, expr_ctxs, 1, {"void"});
+    exchanger.incr_sinker();
+    ASSERT_OK(exchanger.prepare(_runtime_state.get()));
+    DeferOp close_exchanger([&]() { exchanger.close(_runtime_state.get()); });
+
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(ColumnTestHelper::build_column<int32_t>({10, 20, 10, 30}), /*slot_id=*/1);
+    ASSERT_OK(exchanger.accept(chunk, 0));
+    exchanger.finish(_runtime_state.get());
+
+    ASSERT_TRUE(source->has_output());
+    ASSIGN_OR_ABORT(auto pulled, source->pull_chunk(_runtime_state.get()));
+    ASSERT_NE(pulled, nullptr);
+    ASSERT_EQ(4, pulled->num_rows());
+    const std::vector<int32_t> expected{10, 20, 10, 30};
+    for (size_t i = 0; i < 4; ++i) {
+        EXPECT_EQ(expected[i], pulled->get_column_by_slot_id(1)->get(i).get_int32());
+    }
+    EXPECT_TRUE(source->is_finished());
+    EXPECT_EQ(0, mem_mgr->get_memory_usage());
+}
+
+// High-cardinality (365 partitions) key-partition buffering must track ready partitions in O(1),
+// flush full batches as individual partitions cross batch_size, and flush largest partial partitions
+// when enter_release_memory_mode() lowers the memory budget.
+TEST_F(LocalExchangeMemoryTest, key_partition_high_cardinality_ready_queue_and_release_memory_flush) {
+    TQueryOptions query_options;
+    query_options.batch_size = 8;
+    TQueryGlobals query_globals;
+    auto small_batch_state = std::make_shared<RuntimeState>(_fragment_id, query_options, query_globals,
+                                                            &_exec_env->query_execution_services(), _exec_env);
+    _query_context->attach_to_runtime_state(small_batch_state.get());
+    small_batch_state->init_instance_mem_tracker();
+
+    auto mem_mgr = std::make_shared<ChunkBufferMemoryManager>(1, 64 * 1024 * 1024);
+    LocalExchangeSourceOperatorFactory source_factory(13, 1, mem_mgr);
+    source_factory.set_runtime_state(small_batch_state.get());
+    auto source_op = source_factory.create(1, 0);
+    auto* source = down_cast<LocalExchangeSourceOperator*>(source_op.get());
+
+    ObjectPool pool;
+    std::vector<TExpr> t_exprs{
+            ExprsTestHelper::create_column_ref_t_expr<TYPE_INT>(/*slot_id=*/1, /*is_nullable=*/false)};
+    std::vector<ExprContext*> expr_ctxs;
+    ASSERT_OK(ExprFactory::create_expr_trees(&pool, t_exprs, &expr_ctxs, nullptr));
+
+    KeyPartitionExchanger exchanger(mem_mgr, &source_factory, expr_ctxs, 1, {});
+    exchanger.incr_sinker();
+    ASSERT_OK(exchanger.prepare(small_batch_state.get()));
+    DeferOp close_exchanger([&]() { exchanger.close(small_batch_state.get()); });
+
+    constexpr int32_t kNumPartitions = 365;
+    // Push 2 rounds of 2 rows for each of 365 partitions (4 rows/partition < batch_size=8): nothing ready yet.
+    for (int round = 0; round < 2; ++round) {
+        std::vector<int32_t> keys;
+        keys.reserve(kNumPartitions * 2);
+        for (int32_t p = 0; p < kNumPartitions; ++p) {
+            keys.push_back(p);
+            keys.push_back(p);
+        }
+        auto chunk = std::make_shared<Chunk>();
+        chunk->append_column(ColumnTestHelper::build_column<int32_t>(keys), /*slot_id=*/1);
+        ASSERT_OK(exchanger.accept(chunk, 0));
+    }
+    EXPECT_FALSE(source->has_output());
+
+    // Push 4 more rows for partitions 42 and 300 -> those two reach 8 rows and enter _ready_key_partitions.
+    {
+        auto chunk = std::make_shared<Chunk>();
+        chunk->append_column(ColumnTestHelper::build_column<int32_t>({42, 300, 42, 300, 42, 300, 42, 300}),
+                             /*slot_id=*/1);
+        ASSERT_OK(exchanger.accept(chunk, 0));
+    }
+    ASSERT_TRUE(source->has_output());
+    std::vector<int32_t> ready_pulled_keys;
+    for (int k = 0; k < 2; ++k) {
+        ASSERT_TRUE(source->has_output());
+        ASSIGN_OR_ABORT(auto pulled, source->pull_chunk(small_batch_state.get()));
+        ASSERT_NE(pulled, nullptr);
+        EXPECT_EQ(8, pulled->num_rows());
+        ready_pulled_keys.push_back(pulled->get_column_by_slot_id(1)->get(0).get_int32());
+    }
+    std::sort(ready_pulled_keys.begin(), ready_pulled_keys.end());
+    EXPECT_EQ((std::vector<int32_t>{42, 300}), ready_pulled_keys);
+    EXPECT_FALSE(source->has_output());
+
+    // Simulate memory pressure (is_half_full): lowering max_memory_usage flips has_output() true for partial chunks.
+    mem_mgr->update_max_memory_usage(static_cast<size_t>(mem_mgr->get_memory_usage()));
+    EXPECT_TRUE(source->has_output());
+
+    // Restore headroom and drain all remaining 363 * 4 = 1452 rows on finish().
+    mem_mgr->update_max_memory_usage(64 * 1024 * 1024);
+    exchanger.finish(small_batch_state.get());
+    size_t drained_rows = 0;
+    while (source->has_output()) {
+        ASSIGN_OR_ABORT(auto pulled, source->pull_chunk(small_batch_state.get()));
+        ASSERT_NE(pulled, nullptr);
+        drained_rows += pulled->num_rows();
+    }
+    EXPECT_EQ(static_cast<size_t>((kNumPartitions - 2) * 4), drained_rows);
+    EXPECT_TRUE(source->is_finished());
+    EXPECT_EQ(0, mem_mgr->get_memory_usage());
 }
 
 } // namespace starrocks::pipeline

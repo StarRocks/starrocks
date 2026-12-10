@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <limits>
@@ -85,6 +86,11 @@ public:
     bool is_full() const { return _memory_usage >= _max_memory_usage || _buffered_num_rows > _max_buffered_rows; }
 
     bool is_half_full() const { return _memory_usage * 2 >= _max_memory_usage; }
+
+    bool is_half_full_for_drivers(size_t active_drivers) const {
+        size_t active_limit = std::min(_max_memory_usage.load(), active_drivers * _max_memory_usage_per_driver);
+        return _memory_usage * 2 >= static_cast<int64_t>(active_limit);
+    }
 
     size_t get_max_input_dop() const { return _max_input_dop; }
 

@@ -18,6 +18,7 @@
 #include <memory>
 #include <unordered_map>
 
+#include "base/phmap/phmap.h"
 #include "base/testutil/sync_point.h"
 #include "base/utility/defer_op.h"
 #include "column/chunk.h"
@@ -377,65 +378,180 @@ Status KeyPartitionExchanger::accept(const ChunkPtr& chunk, const int32_t sink_d
         return Status::OK();
     }
 
+    const size_t num_part_cols = _partition_expr_ctxs.size();
     Columns partition_columns;
-    for (size_t i = 0; i < _partition_expr_ctxs.size(); i++) {
+    partition_columns.reserve(num_part_cols);
+    std::vector<const Column*> non_const_columns;
+    non_const_columns.reserve(num_part_cols);
+    for (size_t i = 0; i < num_part_cols; i++) {
         ASSIGN_OR_RETURN(auto partition_column, _partition_expr_ctxs[i]->evaluate(chunk.get()));
+        if (!partition_column->is_constant() && !partition_column->only_null()) {
+            non_const_columns.push_back(partition_column.get());
+        }
         partition_columns.push_back(std::move(partition_column));
     }
 
-    std::map<std::vector<std::optional<std::string>>, std::vector<uint32_t>> key2indices;
-    std::map<std::vector<std::optional<std::string>>, std::vector<std::pair<TypeDescriptor, ColumnPtr>>> key2datum;
-    for (int i = 0; i < num_rows; i++) {
-        std::vector<std::optional<std::string>> partition_key;
-
-        for (int j = 0; j < partition_columns.size(); j++) {
-            auto type = _partition_expr_ctxs[j]->root()->type();
+    auto format_key_for_row = [&](size_t row, std::vector<std::optional<std::string>>* out_key) -> Status {
+        out_key->clear();
+        out_key->reserve(num_part_cols);
+        for (size_t j = 0; j < num_part_cols; j++) {
+            const auto& type = _partition_expr_ctxs[j]->root()->type();
             int8_t is_null = 0;
             std::string partition_value;
-
-            if (_transform_exprs.size() > 0) {
-                ASSIGN_OR_RETURN(partition_value, connector::IcebergUtils::iceberg_column_value(
-                                                          type, partition_columns[j], i, _transform_exprs[j], is_null));
+            if (!_transform_exprs.empty()) {
+                ASSIGN_OR_RETURN(partition_value,
+                                 connector::IcebergUtils::iceberg_column_value(type, partition_columns[j], row,
+                                                                               _transform_exprs[j], is_null));
             } else {
                 ASSIGN_OR_RETURN(partition_value,
-                                 connector::HivePartitionUtils::column_value(type, partition_columns[j], i));
+                                 connector::HivePartitionUtils::column_value(type, partition_columns[j], row));
             }
-            partition_key.emplace_back(is_null ? std::nullopt : std::make_optional(partition_value));
+            out_key->emplace_back(is_null ? std::nullopt : std::make_optional(std::move(partition_value)));
         }
-        key2indices[partition_key].push_back(i);
-        //record the origin datum of partition key
-        if (key2datum.find(partition_key) == key2datum.end()) {
-            std::vector<std::pair<TypeDescriptor, ColumnPtr>> partition_datum;
-            for (int j = 0; j < partition_columns.size(); j++) {
-                auto column = partition_columns[j]->clone_empty();
-                column->append_datum(partition_columns[j]->get(i));
-                partition_datum.emplace_back(_partition_expr_ctxs[j]->root()->type(), column);
+        return Status::OK();
+    };
+
+    auto make_datum_for_row = [&](size_t row) {
+        std::vector<std::pair<TypeDescriptor, ColumnPtr>> partition_datum;
+        partition_datum.reserve(num_part_cols);
+        for (size_t j = 0; j < num_part_cols; j++) {
+            auto column = partition_columns[j]->clone_empty();
+            column->append_datum(partition_columns[j]->get(row));
+            partition_datum.emplace_back(_partition_expr_ctxs[j]->root()->type(), std::move(column));
+        }
+        return partition_datum;
+    };
+
+    auto rows_equal = [&](size_t lhs, size_t rhs) -> bool {
+        for (const Column* col : non_const_columns) {
+            if (col->compare_at(lhs, rhs, *col, 1) != 0) {
+                return false;
             }
-            key2datum[partition_key] = std::move(partition_datum);
         }
+        return true;
+    };
+
+    const uint32_t hash_seed = (_exchange_hash_function_version == 1) ? HashUtil::XXH3_SEED_32 : HashUtil::FNV_SEED;
+
+    // Fast path 1: 1-row chunk or all partition columns are constant / only-null.
+    if (num_rows == 1 || non_const_columns.empty()) {
+        uint32_t hash0 = hash_seed;
+        if (_exchange_hash_function_version == 1) {
+            for (auto& column : partition_columns) {
+                column->xxh3_hash(&hash0, 0, 1);
+            }
+        } else {
+            for (auto& column : partition_columns) {
+                column->fnv_hash(&hash0, 0, 1);
+            }
+        }
+        std::vector<std::optional<std::string>> partition_key;
+        RETURN_IF_ERROR(format_key_for_row(0, &partition_key));
+        auto partition_datum = make_datum_for_row(0);
+        auto single_chunk = chunk->clone_empty_with_slot(num_rows);
+        single_chunk->append(*chunk, 0, num_rows);
+        return _source->get_sources()[hash0 % source_op_cnt]->add_chunk(partition_key, partition_datum,
+                                                                        std::move(single_chunk));
     }
 
-    std::vector<uint32_t> hash_values(chunk->num_rows(), HashUtil::FNV_SEED);
+    std::vector<uint32_t> hash_values(num_rows, hash_seed);
     if (_exchange_hash_function_version == 1) {
-        // Use xxh3_hash for better performance
-        hash_values.assign(chunk->num_rows(), HashUtil::XXH3_SEED_32);
         for (auto& column : partition_columns) {
             column->xxh3_hash(hash_values.data(), 0, num_rows);
         }
     } else {
-        // Default: use fnv_hash for backward compatibility
-        hash_values.assign(chunk->num_rows(), HashUtil::FNV_SEED);
         for (auto& column : partition_columns) {
             column->fnv_hash(hash_values.data(), 0, num_rows);
         }
     }
 
-    for (auto& [key, indices] : key2indices) {
-        uint32_t shuffle_channel_id = hash_values[indices[0]] % source_op_cnt;
-        auto partial_chunk = chunk->clone_empty_with_slot();
-        partial_chunk->append_selective(*chunk, indices.data(), 0, indices.size());
+    // Fast path 2: all rows in this chunk belong to the same partition as row 0.
+    const uint32_t hash0 = hash_values[0];
+    bool all_same_partition = true;
+    for (size_t i = 1; i < num_rows; ++i) {
+        if (hash_values[i] != hash0 || !rows_equal(0, i)) {
+            all_same_partition = false;
+            break;
+        }
+    }
+    if (all_same_partition) {
+        std::vector<std::optional<std::string>> partition_key;
+        RETURN_IF_ERROR(format_key_for_row(0, &partition_key));
+        auto partition_datum = make_datum_for_row(0);
+        auto single_chunk = chunk->clone_empty_with_slot(num_rows);
+        single_chunk->append(*chunk, 0, num_rows);
+        return _source->get_sources()[hash0 % source_op_cnt]->add_chunk(partition_key, partition_datum,
+                                                                        std::move(single_chunk));
+    }
+
+    // Multi-partition path: group rows by distinct raw partition values using precomputed hash_values
+    // so partition-key string formatting runs once per distinct partition instead of once per row.
+    struct RawPartitionGroup {
+        uint32_t first_row;
+        int32_t next_in_bucket;
+        std::vector<uint32_t> indices;
+    };
+    std::vector<RawPartitionGroup> raw_groups;
+    raw_groups.reserve(16);
+    phmap::flat_hash_map<uint32_t, int32_t> hash_to_group_head;
+    hash_to_group_head.reserve(16);
+
+    int32_t last_gid = -1;
+    for (uint32_t i = 0; i < num_rows; ++i) {
+        const uint32_t h = hash_values[i];
+        if (last_gid >= 0 && hash_values[raw_groups[last_gid].first_row] == h &&
+            rows_equal(raw_groups[last_gid].first_row, i)) {
+            raw_groups[last_gid].indices.push_back(i);
+            continue;
+        }
+        auto [it, inserted] = hash_to_group_head.try_emplace(h, -1);
+        int32_t matched_gid = -1;
+        if (!inserted) {
+            for (int32_t gid = it->second; gid >= 0; gid = raw_groups[gid].next_in_bucket) {
+                if (rows_equal(raw_groups[gid].first_row, i)) {
+                    matched_gid = gid;
+                    break;
+                }
+            }
+        }
+        if (matched_gid >= 0) {
+            raw_groups[matched_gid].indices.push_back(i);
+            last_gid = matched_gid;
+        } else {
+            int32_t new_gid = static_cast<int32_t>(raw_groups.size());
+            raw_groups.push_back(RawPartitionGroup{i, it->second, {i}});
+            it->second = new_gid;
+            last_gid = new_gid;
+        }
+    }
+
+    struct FormattedPartitionGroup {
+        uint32_t first_row;
+        std::vector<uint32_t> indices;
+        std::vector<std::pair<TypeDescriptor, ColumnPtr>> datum;
+    };
+    std::map<std::vector<std::optional<std::string>>, FormattedPartitionGroup> key2group;
+    std::vector<std::optional<std::string>> partition_key;
+    for (auto& raw_group : raw_groups) {
+        RETURN_IF_ERROR(format_key_for_row(raw_group.first_row, &partition_key));
+        auto it = key2group.find(partition_key);
+        if (it == key2group.end()) {
+            key2group.emplace(partition_key, FormattedPartitionGroup{raw_group.first_row, std::move(raw_group.indices),
+                                                                     make_datum_for_row(raw_group.first_row)});
+        } else {
+            auto& dst = it->second.indices;
+            size_t mid = dst.size();
+            dst.insert(dst.end(), raw_group.indices.begin(), raw_group.indices.end());
+            std::inplace_merge(dst.begin(), dst.begin() + mid, dst.end());
+        }
+    }
+
+    for (auto& [key, group] : key2group) {
+        uint32_t shuffle_channel_id = hash_values[group.first_row] % source_op_cnt;
+        auto partial_chunk = chunk->clone_empty_with_slot(group.indices.size());
+        partial_chunk->append_selective(*chunk, group.indices.data(), 0, group.indices.size());
         RETURN_IF_ERROR(
-                _source->get_sources()[shuffle_channel_id]->add_chunk(key, key2datum[key], std::move(partial_chunk)));
+                _source->get_sources()[shuffle_channel_id]->add_chunk(key, group.datum, std::move(partial_chunk)));
     }
 
     return Status::OK();
@@ -471,17 +587,22 @@ Status ConnectorSinkPassthroughExchanger::accept(const ChunkPtr& chunk, const in
     if (sources_num == 1) {
         _source->get_sources()[0]->add_chunk(chunk);
     } else {
-        // Scale up writers when current buffer memory utilization is more than 50% of the maximum and data processed
-        // is greater than current writer count * connector_sink_scaling_min_size. This also mean that we won't scale
-        // local writers if the writing speed can cope up with incoming data. In another word, buffer utilization is
-        // below 50%.
-        if (_writer_count < sources_num && _memory_manager->is_half_full() &&
-            _data_processed > _writer_count * config::writer_scaling_min_size_mb * 1024 * 1024) {
-            _writer_count++;
+        // Scale up writers when current buffer memory utilization exceeds 50% of the active writers' buffer budget
+        // and data processed exceeds current writer count * writer_scaling_min_size_mb. Checking utilization against
+        // active writers (rather than all max_input_dop drivers) allows a saturated single writer to scale promptly
+        // without requiring gigabytes of queued chunks first, while still avoiding over-scaling when active writers
+        // keep up.
+        size_t current_writers = _writer_count.load(std::memory_order_relaxed);
+        const size_t min_scale_bytes =
+                static_cast<size_t>(std::max<int64_t>(0, config::writer_scaling_min_size_mb)) * 1024ULL * 1024ULL;
+        if (current_writers < sources_num && _memory_manager->is_half_full_for_drivers(current_writers) &&
+            _data_processed.load(std::memory_order_relaxed) > current_writers * min_scale_bytes) {
+            if (_writer_count.compare_exchange_strong(current_writers, current_writers + 1)) {
+                ++current_writers;
+            }
         }
-        // Snapshot and clamp locally so the index computation is immune to concurrent increments
-        // that may push _writer_count transiently above sources_num between the clamp write and use.
-        size_t writer_count = std::min(_writer_count.load(), sources_num);
+        // Clamp locally so the index computation remains safe against concurrent increments.
+        size_t writer_count = std::min(current_writers, sources_num);
         _source->get_sources()[(_next_accept_source++) % writer_count]->add_chunk(chunk);
         if (writer_count < sources_num) {
             _data_processed += chunk->bytes_usage();
