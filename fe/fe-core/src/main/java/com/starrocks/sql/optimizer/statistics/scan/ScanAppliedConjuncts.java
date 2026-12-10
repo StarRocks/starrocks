@@ -15,15 +15,7 @@
 package com.starrocks.sql.optimizer.statistics.scan;
 
 import com.starrocks.catalog.OlapTable;
-<<<<<<< HEAD
-import com.starrocks.common.Pair;
-import com.starrocks.connector.delta.DeltaLakeAppliedConjunctResolver;
-import com.starrocks.connector.hive.HmsAppliedConjunctResolver;
-import com.starrocks.connector.iceberg.IcebergAppliedConjunctResolver;
-import com.starrocks.connector.paimon.PaimonAppliedConjunctResolver;
 import com.starrocks.connector.statistics.AnalyzedPartitionAppliedConjunctResolver;
-=======
->>>>>>> 3f836e6 ([Refactor] Move the scan predicate estimation and applied-conjunct resolvers into the scan statistics package (#86473))
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.Operator;
@@ -60,19 +52,8 @@ import java.util.function.Predicate;
  * </ul>
  */
 public final class ScanAppliedConjuncts {
-<<<<<<< HEAD
-    // Statistics from table metadata, by scan type. Each format owns its resolver.
-    private static final List<Pair<Class<? extends LogicalScanOperator>, AppliedConjunctResolver>> METADATA_RESOLVERS =
-            List.of(Pair.create(LogicalIcebergScanOperator.class, new IcebergAppliedConjunctResolver()),
-                    Pair.create(LogicalDeltaLakeScanOperator.class, new DeltaLakeAppliedConjunctResolver()),
-                    Pair.create(LogicalHiveScanOperator.class, new HmsAppliedConjunctResolver()),
-                    Pair.create(LogicalHudiScanOperator.class, new HmsAppliedConjunctResolver()),
-                    Pair.create(LogicalPaimonScanOperator.class, new PaimonAppliedConjunctResolver()));
-
     private static final AppliedConjunctResolver ANALYZED_PARTITIONS = new AnalyzedPartitionAppliedConjunctResolver();
 
-=======
->>>>>>> 3f836e6 ([Refactor] Move the scan predicate estimation and applied-conjunct resolvers into the scan statistics package (#86473))
     private ScanAppliedConjuncts() {
     }
 
