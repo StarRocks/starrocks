@@ -778,15 +778,6 @@ This topic introduces the following types of BE configurations:
 - Description: The time interval at which GC cleans expired data.
 - Introduced in: -
 
-### pipeline_analytic_enable_ignore_nulls_streaming
-
-- Default: true
-- Type: Boolean
-- Unit: -
-- Is mutable: Yes
-- Description: Whether to evaluate window functions with `IGNORE NULLS` in streaming mode. When it is enabled, rows that are no longer needed are released from the input buffer as the computation progresses, instead of keeping the whole partition in memory. Set it to `false` to fall back to materializing the whole partition.
-- Introduced in: v4.2.0
-
 ### pipeline_connector_scan_thread_num_per_cpu
 
 - Default: 8
