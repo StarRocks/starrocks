@@ -34,7 +34,6 @@ import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsSources;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsSwitches;
-import com.starrocks.statistic.StatisticUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -101,11 +100,6 @@ class MetadataScanStatsSources implements ScanStatsSources {
         return metadataMgr.getOptionalMetadata(request.catalogName())
                 .map(metadata -> metadata.getPartitionSourceColumnRanges(request.table(), request.versionRange()))
                 .orElse(Map.of());
-    }
-
-    @Override
-    public boolean isMetadataStatisticsBlocked(ScanStatsRequest request) {
-        return StatisticUtils.statisticTableBlackListCheck(request.table().getId());
     }
 
     // A table takes part by returning its partition columns from getPartitionColumnGranules.

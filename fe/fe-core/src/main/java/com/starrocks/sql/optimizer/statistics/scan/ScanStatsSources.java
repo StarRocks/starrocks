@@ -69,9 +69,4 @@ public interface ScanStatsSources {
      */
     double analyzedPartitionRows(ScanStatsRequest request, Statistics analyzed,
                                  Supplier<Map<String, Pair<Double, Double>>> partitionSourceColumnRanges);
-
-    /**
-     * Whether the table's statistics must come from ANALYZE only (the statistics blacklist).
-     */
-    boolean isMetadataStatisticsBlocked(ScanStatsRequest request);
 }
