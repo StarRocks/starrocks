@@ -103,7 +103,6 @@ OlapTableSink::~OlapTableSink() {
     if (_automatic_partition_token != nullptr) {
         _automatic_partition_token->shutdown();
     }
-    _release_cset_dict();
 }
 
 Status OlapTableSink::init(const TDataSink& t_sink, RuntimeState* state) {
