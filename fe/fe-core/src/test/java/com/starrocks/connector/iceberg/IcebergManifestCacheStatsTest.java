@@ -665,7 +665,7 @@ public class IcebergManifestCacheStatsTest extends TableTestBase {
             ScanStatsRequest request = new ScanStatsRequest(optimizerContext, CATALOG_NAME, table, columns, List.of(),
                     predicate, -1, TvrTableSnapshot.of(Optional.of(table.getNativeTable().currentSnapshot().snapshotId())));
             ScanStatsPlan plan = metadata.planFileStatistics(request);
-            Statistics statistics = plan == null ? null : plan.collect().apply(ScanStatsDeadline.NONE);
+            Statistics statistics = plan == null ? null : plan.collect(ScanStatsDeadline.NONE);
             if (statistics == null) {
                 throw new IllegalStateException("file-level statistics not collected");
             }

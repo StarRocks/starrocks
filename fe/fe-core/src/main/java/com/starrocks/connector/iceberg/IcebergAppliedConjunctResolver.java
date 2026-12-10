@@ -26,10 +26,7 @@ import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.optimizer.statistics.scan.AppliedConjunctResolver;
 import org.apache.commons.lang3.StringUtils;
-import org.apache.iceberg.PartitionField;
-import org.apache.iceberg.PartitionSpec;
 
-import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Predicate;
@@ -50,7 +47,13 @@ import java.util.function.Predicate;
  * partition it falls in. With a known column statistic (Iceberg column statistics on) the range is not applied: its
  * min/max still narrows the rows inside the kept partitions.
  */
-public class IcebergAppliedConjunctResolver implements AppliedConjunctResolver {
+public final class IcebergAppliedConjunctResolver implements AppliedConjunctResolver {
+    // stateless: one instance serves every scan
+    public static final IcebergAppliedConjunctResolver INSTANCE = new IcebergAppliedConjunctResolver();
+
+    private IcebergAppliedConjunctResolver() {
+    }
+
     @Override
     public Predicate<ScalarOperator> resolve(LogicalScanOperator scan, Statistics scanStatistics,
                                              SessionVariable sessionVariable) {
@@ -82,36 +85,13 @@ public class IcebergAppliedConjunctResolver implements AppliedConjunctResolver {
             return null;
         }
         org.apache.iceberg.Schema schema = nativeTable.schema();
-        Set<String> identityColumns = null;
-        Set<String> orderedColumns = null;
-        for (PartitionSpec spec : nativeTable.specs().values()) {
-            Set<String> specIdentityColumns = new HashSet<>();
-            Set<String> specOrderedColumns = new HashSet<>();
-            for (PartitionField field : spec.fields()) {
-                String name = schema.findColumnName(field.sourceId());
-                if (name == null) {
-                    continue;
-                }
-                if (field.transform().isIdentity()) {
-                    specIdentityColumns.add(StringUtils.lowerCase(name));
-                }
-                if (IcebergManifestRowFraction.isOrderedField(field)) {
-                    specOrderedColumns.add(StringUtils.lowerCase(name));
-                }
-            }
-            if (identityColumns == null) {
-                identityColumns = specIdentityColumns;
-                orderedColumns = specOrderedColumns;
-            } else {
-                identityColumns.retainAll(specIdentityColumns);
-                orderedColumns.retainAll(specOrderedColumns);
-            }
-        }
-        if (identityColumns == null || (identityColumns.isEmpty() && orderedColumns.isEmpty())) {
+        IcebergPartitionPredicates.ColumnsInEverySpec everySpec =
+                IcebergPartitionPredicates.columnsInEverySpec(nativeTable, schema);
+        if (everySpec == null || everySpec.isEmpty()) {
             return null;
         }
-        Set<String> identityPartitionColumns = identityColumns;
-        Set<String> orderedPartitionColumns = orderedColumns;
+        Set<String> identityPartitionColumns = everySpec.identity();
+        Set<String> orderedPartitionColumns = everySpec.ordered();
         boolean castResidualPrunes = !table.hasPartitionTransformedEvolution();
         ScalarOperatorToIcebergExpr.IcebergContext context =
                 new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct());
@@ -129,7 +109,7 @@ public class IcebergAppliedConjunctResolver implements AppliedConjunctResolver {
                 ColumnStatistic columnStatistic = scanStatistics.getColumnStatistics().get(ref);
                 return orderedPartitionColumns.contains(name) && column.isColumnRef()
                         && (columnStatistic == null || columnStatistic.isUnknown())
-                        && IcebergManifestRowFraction.isRangeComparison(conjunct)
+                        && IcebergPartitionPredicates.isRangeComparison(conjunct)
                         && converter.convertStrict(List.of(conjunct), context) != null;
             }
             if (multiValuedIdentityColumns.contains(name)) {

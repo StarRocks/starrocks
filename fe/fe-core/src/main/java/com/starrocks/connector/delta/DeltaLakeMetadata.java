@@ -51,7 +51,6 @@ import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.optimizer.statistics.scan.ExternalScanStatsCache;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsDeadline;
-import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPolicy;
 import io.delta.kernel.data.FilteredColumnarBatch;
 import io.delta.kernel.data.Row;
 import io.delta.kernel.expressions.Predicate;
@@ -201,8 +200,7 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
             // the same scan derived again in this query: it would run out of time again
             return StatisticsUtils.buildDefaultStatistics(columns.keySet());
         }
-        ScanStatsDeadline deadline = budget > 0
-                ? ScanStatsDeadline.afterMillis(budget * ScanStatsPolicy.DEADLINE_GRACE) : ScanStatsDeadline.NONE;
+        ScanStatsDeadline deadline = ScanStatsDeadline.forBudget(budget);
 
         String traceLabel = columnStatistics ? "DELTA_LAKE.getTableStatistics." + table.getName()
                 : "DELTA_LAKE.getCardinalityStats." + table.getName();

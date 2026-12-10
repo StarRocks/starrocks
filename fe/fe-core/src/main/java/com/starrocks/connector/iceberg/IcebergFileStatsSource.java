@@ -17,7 +17,6 @@ package com.starrocks.connector.iceberg;
 import com.google.common.collect.Sets;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.IcebergTable;
-import com.starrocks.common.Config;
 import com.starrocks.common.profile.Tracers;
 import com.starrocks.connector.iceberg.cost.IcebergFileStats;
 import com.starrocks.connector.iceberg.cost.IcebergStatisticProvider;
@@ -26,12 +25,13 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
-import com.starrocks.sql.optimizer.rule.transformation.ListPartitionPruner;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
+import com.starrocks.sql.optimizer.statistics.scan.DeclineReason;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsDeadline;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsSwitches;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsWork;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DataFile;
@@ -207,7 +207,7 @@ final class IcebergFileStatsSource {
         org.apache.iceberg.Table nativeTable = table.getNativeTable();
         Snapshot snapshot = nativeTable.snapshot(request.versionRange().end().get());
         if (snapshot == null) {
-            return decline("snapshot not found");
+            return decline(DeclineReason.NO_METADATA, "snapshot not found");
         }
         // A read bound to a historical schema (time travel across a column rename) may name other columns than the
         // current schema the partition specs bind to: its columns resolve by the read schema, but its partition
@@ -222,33 +222,26 @@ final class IcebergFileStatsSource {
         ScalarOperatorToIcebergExpr.IcebergContext context =
                 new ScalarOperatorToIcebergExpr.IcebergContext(nativeTable.schema().asStruct());
         for (ScalarOperator conjunct : Utils.extractConjuncts(request.predicate())) {
-            // A conjunct on other columns is left to the selectivity of the counted rows.
-            if (conjunct.isNotEvalEstimate() || Utils.extractColumnRef(conjunct).isEmpty()
-                    || Utils.extractColumnRef(conjunct).stream()
-                    .anyMatch(ref -> !partitionColumns.contains(ref.getName().toLowerCase(Locale.ROOT)))) {
+            if (!IcebergPartitionPredicates.onPartitionSourceColumns(conjunct, partitionColumns)) {
                 continue;
             }
             if (!currentSchema) {
-                return decline("partition predicate on a historical read schema");
+                return decline(DeclineReason.HISTORICAL_SCHEMA, "partition predicate on a historical read schema");
             }
-            // Match the applied-conjunct contract consumed by StatisticsCalculator. Compound predicates and
-            // function/cast operands can be converted by Iceberg but would remain in optimizer selectivity.
-            if (conjunct.getChildren().isEmpty() || !conjunct.getChild(0).isColumnRef()
-                    || !ListPartitionPruner.canPruneWithConjunct(conjunct)
-                    || !table.getPartitionColumnNames().stream()
-                    .anyMatch(name -> name.equalsIgnoreCase(((ColumnRefOperator) conjunct.getChild(0)).getName()))) {
-                return decline("partition predicate not resolved by partition values");
+            if (!IcebergPartitionPredicates.resolvedByPartitionValues(conjunct, table)) {
+                return decline(DeclineReason.PARTITION_PREDICATE_NOT_CONVERTIBLE,
+                        "partition predicate not resolved by partition values");
             }
             // Every file's partition is checked against the whole filter, so a long IN list costs per file.
             if (conjunct instanceof InPredicateOperator) {
                 inValues += conjunct.getChildren().size() - 1;
                 if (inValues > MAX_IN_VALUES) {
-                    return decline("too many IN values");
+                    return decline(DeclineReason.PARTITION_PREDICATE_NOT_CONVERTIBLE, "too many IN values");
                 }
             }
             Expression converted = converter.convertStrict(List.of(conjunct), context);
             if (converted == null) {
-                return decline("partition predicate not convertible");
+                return decline(DeclineReason.PARTITION_PREDICATE_NOT_CONVERTIBLE, "partition predicate not convertible");
             }
             // SQL never matches NULL with a comparison, but Iceberg's residual comparisons order NULL first, so a
             // NULL partition would pass `p < 2` or `p != 1`. Only IS NULL itself may keep it.
@@ -256,7 +249,7 @@ final class IcebergFileStatsSource {
                 Expression notNull = converter.convertStrict(
                         List.of(new IsNullPredicateOperator(true, conjunct.getChild(0))), context);
                 if (notNull == null) {
-                    return decline("partition predicate not convertible");
+                    return decline(DeclineReason.PARTITION_PREDICATE_NOT_CONVERTIBLE, "partition predicate not convertible");
                 }
                 converted = Expressions.and(converted, notNull);
             }
@@ -270,7 +263,7 @@ final class IcebergFileStatsSource {
                 snapshot.deleteManifests(nativeTable.io()), nativeTable, filter);
         // Only manifests in memory are read: checked per manifest, without visiting its entries, before anything is
         // read. A budget without a limit (tests that want stable statistics) reads the others from storage too.
-        long budget = Config.external_scan_stats_planning_budget_ms;
+        long budget = ScanStatsSwitches.configuredFileSourceBudgetMs();
         long coldManifests = 0;
         long coldEntries = 0;
         long memoryEntries = 0;
@@ -279,12 +272,13 @@ final class IcebergFileStatsSource {
             ManifestFile manifest = data ? dataManifests.get(i) : deleteManifests.get(i - dataManifests.size());
             long entries = manifestEntries(List.of(manifest));
             if (entries < 0) {
-                return decline("manifest file counts missing");
+                return decline(DeclineReason.NO_ROW_COUNTS, "manifest file counts missing");
             }
             if (data ? cached.holdsDataFiles(manifest) : cached.holdsDeleteFiles(manifest)) {
                 memoryEntries += entries;
             } else if (budget > 0) {
-                return decline((data ? "data" : "delete") + " manifest not in memory");
+                return decline(DeclineReason.MANIFEST_NOT_IN_MEMORY,
+                        (data ? "data" : "delete") + " manifest not in memory");
             } else {
                 coldManifests++;
                 coldEntries += entries;
@@ -318,7 +312,7 @@ final class IcebergFileStatsSource {
         Tracers.record(Tracers.Module.EXTERNAL, TRACE + ".plan", work.toString());
         // Known from the manifest list alone, so a scan over the budget reads nothing.
         if (budget > 0 && work.estimateMillis() > budget) {
-            return decline("over the planning budget");
+            return decline(DeclineReason.OVER_BUDGET, "over the planning budget");
         }
 
         // The statistics are those of the request's own column references: another scan of the same table (a
@@ -350,12 +344,10 @@ final class IcebergFileStatsSource {
                     return field != null && rangePartitioned.contains(field.fieldId());
                 })
                 .collect(Collectors.toList());
-        Function<Boolean, Function<ScanStatsDeadline, Statistics>> collector = interpolate -> deadline ->
+        return new ScanStatsPlan(cacheKey, work, appliedConjuncts, interpolable, (deadline, interpolate) ->
                 collect(request, table, dataManifests, deleteManifests, partitionFilter, appliedConjuncts,
                         readsStorage ? ManifestEntries.orRead(cachedEntries, nativeTable, collectedFieldIds, deadline)
-                                : cachedEntries, provider, collectedFieldIds, unknownFieldIds, interpolate, deadline);
-        return new ScanStatsPlan(cacheKey, work, appliedConjuncts, interpolable, collector.apply(true),
-                collector.apply(false));
+                                : cachedEntries, provider, collectedFieldIds, unknownFieldIds, interpolate, deadline));
     }
 
     // The column of an applied conjunct (a comparison of a column with constants), or null.
@@ -401,12 +393,12 @@ final class IcebergFileStatsSource {
         for (ManifestFile manifest : deleteManifests) {
             Set<DeleteFile> deleteFiles = cached.deleteFiles(manifest);
             if (deleteFiles == null) {
-                return declineCollect("delete manifest no longer in memory");
+                return declineCollect(DeclineReason.MANIFEST_NOT_IN_MEMORY, "delete manifest no longer in memory");
             }
             ResidualEvaluator evaluator = ResidualEvaluator.of(specs.get(manifest.partitionSpecId()), filter, true);
             for (DeleteFile deleteFile : deleteFiles) {
                 if (!counter.next()) {
-                    return declineCollect("deadline");
+                    return declineCollect(DeclineReason.DEADLINE, "deadline");
                 }
                 if (evaluator.residualFor(deleteFile.partition()).op() == Expression.Operation.FALSE) {
                     continue;
@@ -432,21 +424,21 @@ final class IcebergFileStatsSource {
         for (ManifestFile manifest : dataManifests) {
             Set<DataFile> files = cached.dataFiles(manifest);
             if (files == null) {
-                return declineCollect("data manifest no longer in memory");
+                return declineCollect(DeclineReason.MANIFEST_NOT_IN_MEMORY, "data manifest no longer in memory");
             }
             PartitionSpec spec = specs.get(manifest.partitionSpecId());
             ResidualEvaluator evaluator = ResidualEvaluator.of(spec, filter, true);
             CountResult result = countRows(files, manifest.partitionSpecId(), spec, evaluator, counter, accumulator,
                     count);
             if (result == CountResult.DEADLINE) {
-                return declineCollect("deadline");
+                return declineCollect(DeclineReason.DEADLINE, "deadline");
             }
             if (result == CountResult.OTHER_SPEC) {
                 // the evaluator is bound to the manifest's spec
-                return declineCollect("a cached file of another partition spec");
+                return declineCollect(DeclineReason.NOT_APPLICABLE, "a cached file of another partition spec");
             }
             if (result == CountResult.UNKNOWN) {
-                return declineCollect(interpolate
+                return declineCollect(DeclineReason.PARTIAL_PARTITION_NOT_INTERPOLABLE, interpolate
                         ? "partition predicate only partly matched by a file's partition, without a range to interpolate"
                         : "partition predicate only partly matched by a file's partition, exact count asked");
             }
@@ -607,13 +599,13 @@ final class IcebergFileStatsSource {
         return fieldIds;
     }
 
-    private static ScanStatsPlan decline(String reason) {
-        Tracers.record(Tracers.Module.EXTERNAL, TRACE + ".declined", reason);
+    private static ScanStatsPlan decline(DeclineReason reason, String detail) {
+        Tracers.record(Tracers.Module.EXTERNAL, TRACE + ".declined", reason + ": " + detail);
         return null;
     }
 
-    private static Statistics declineCollect(String reason) {
-        Tracers.record(Tracers.Module.EXTERNAL, TRACE + ".declined", reason);
+    private static Statistics declineCollect(DeclineReason reason, String detail) {
+        Tracers.record(Tracers.Module.EXTERNAL, TRACE + ".declined", reason + ": " + detail);
         return null;
     }
 

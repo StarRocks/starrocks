@@ -58,7 +58,7 @@ public class Statistics {
     // conjunct that keeps some partitions only in part, counted by the share of their range it covers. Never null.
     private final List<ScalarOperator> estimatedConjuncts;
     public enum RowCountGranularity {
-        TABLE, MANIFEST, PARTITION, FILE
+        TABLE, MANIFEST, PARTITION
     }
 
     private final RowCountGranularity rowCountGranularity;
@@ -209,19 +209,12 @@ public class Statistics {
         return estimatedConjuncts;
     }
 
-    /**
-     * Whether the row count was counted from the individual files the scan reads.
-     */
-    public boolean isFileGranularRowCount() {
-        return rowCountGranularity == RowCountGranularity.FILE;
-    }
-
     public RowCountGranularity getRowCountGranularity() {
         return rowCountGranularity;
     }
 
     public boolean isPartitionGranularRowCount() {
-        return rowCountGranularity == RowCountGranularity.PARTITION || isFileGranularRowCount();
+        return rowCountGranularity == RowCountGranularity.PARTITION;
     }
 
     public ColumnRefSet getUsedColumns() {
@@ -420,11 +413,6 @@ public class Statistics {
         /** The applied conjuncts (see {@link #setAppliedConjuncts}) the row count includes only as an estimate. */
         public Builder setEstimatedConjuncts(List<ScalarOperator> estimatedConjuncts) {
             this.estimatedConjuncts = estimatedConjuncts == null ? List.of() : List.copyOf(estimatedConjuncts);
-            return this;
-        }
-
-        public Builder setFileGranularRowCount(boolean fileGranularRowCount) {
-            this.rowCountGranularity = fileGranularRowCount ? RowCountGranularity.FILE : RowCountGranularity.TABLE;
             return this;
         }
 

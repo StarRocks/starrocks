@@ -325,7 +325,7 @@ public class IcebergMetadataTest extends TableTestBase {
                                              TvrVersionRange version) {
         ScanStatsPlan plan = metadata.planFileStatistics(new ScanStatsRequest(context, CATALOG_NAME, table, columns,
                 List.of(), predicate, -1, version));
-        Statistics statistics = plan == null ? null : plan.collect().apply(ScanStatsDeadline.NONE);
+        Statistics statistics = plan == null ? null : plan.collect(ScanStatsDeadline.NONE);
         return statistics != null ? statistics
                 : metadata.getTableStatistics(context, table, columns, null, predicate, -1, version);
     }
