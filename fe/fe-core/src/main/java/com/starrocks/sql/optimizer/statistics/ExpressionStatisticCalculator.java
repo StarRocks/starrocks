@@ -96,6 +96,17 @@ public class ExpressionStatisticCalculator {
             this.rowCount = Math.max(1.0, rowCount);
         }
 
+        private static Map<String, Long> makeBooleanMCVs(long trueRows, long falseRows) {
+            Map<String, Long> mcvs = new java.util.LinkedHashMap<>();
+            if (trueRows > 0) {
+                mcvs.put(booleanToMcvValue(true), trueRows);
+            }
+            if (falseRows > 0) {
+                mcvs.put(booleanToMcvValue(false), falseRows);
+            }
+            return mcvs;
+        }
+
         @Override
         public ColumnStatistic visit(ScalarOperator operator, Void context) {
             if (operator.getChildren().size() > 1) {
@@ -247,13 +258,7 @@ public class ExpressionStatisticCalculator {
             long trueRows = Math.round(rowCount * pTrue);
             long falseRows = Math.round(rowCount * pFalse);
 
-            Map<String, Long> mcvs = new java.util.LinkedHashMap<>();
-            if (trueRows > 0) {
-                mcvs.put(booleanToMcvValue(true), trueRows);
-            }
-            if (falseRows > 0) {
-                mcvs.put(booleanToMcvValue(false), falseRows);
-            }
+            final var mcvs = makeBooleanMCVs(trueRows, falseRows);
 
             ColumnStatistic.Builder builder = ColumnStatistic.builder()
                     .setMinValue(0)
@@ -325,15 +330,8 @@ public class ExpressionStatisticCalculator {
             long nonNullTrueRows = Math.min(inputRows, Math.round(predicateStatistics.getOutputRowCount()));
             long trueRows = Math.min(Math.max(0L, nonNullTrueRows), nonNullRows);
             long falseRows = nonNullRows - trueRows;
-            Map<String, Long> mcvs = new HashMap<>();
-            if (trueRows > 0) {
-                ConstantOperator.createBoolean(true).castTo(VarcharType.VARCHAR)
-                        .ifPresent(trueOp -> mcvs.put(trueOp.toString(), trueRows));
-            }
-            if (falseRows > 0) {
-                ConstantOperator.createBoolean(false).castTo(VarcharType.VARCHAR)
-                        .ifPresent(falseOp -> mcvs.put(falseOp.toString(), falseRows));
-            }
+
+            final var mcvs = makeBooleanMCVs(trueRows, falseRows);
 
             if (!mcvs.isEmpty()) {
                 builder.setHistogram(new Histogram(Collections.emptyList(), mcvs));
@@ -428,12 +426,7 @@ public class ExpressionStatisticCalculator {
                 long trueRows = operator.isNotNull() ? nonNullRows : nullRows;
                 long falseRows = operator.isNotNull() ? nullRows : nonNullRows;
                 // Add MCV for each branch
-                if (trueRows > 0) {
-                    mcvs.put(booleanToMcvValue(true), trueRows);
-                }
-                if (falseRows > 0) {
-                    mcvs.put(booleanToMcvValue(false), falseRows);
-                }
+                mcvs = makeBooleanMCVs(trueRows, falseRows);
             }
 
             final var builder = ColumnStatistic.builder() //
