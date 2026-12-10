@@ -113,13 +113,16 @@ public class TaskRunCreatorGroupsTest extends MVTestBase {
         executeAsRoot("CREATE ROLE " + GROUP_ROLE);
         executeAsRoot("GRANT SELECT ON TABLE test.group_src TO ROLE " + GROUP_ROLE);
         executeAsRoot("GRANT INSERT ON TABLE test.group_dst TO ROLE " + GROUP_ROLE);
+        executeAsRoot("GRANT CREATE TASK ON SYSTEM TO ROLE " + GROUP_ROLE);
         executeAsRoot("GRANT " + GROUP_ROLE + " TO EXTERNAL GROUP " + GROUP);
         executeAsRoot("CREATE ROLE " + OWN_ROLE);
         executeAsRoot("CREATE USER '" + NATIVE_USER + "' IDENTIFIED BY ''");
+        executeAsRoot("GRANT CREATE TASK ON SYSTEM TO ROLE " + OWN_ROLE);
         executeAsRoot("GRANT " + OWN_ROLE + " TO USER '" + NATIVE_USER + "'");
         executeAsRoot("GRANT CREATE MATERIALIZED VIEW ON DATABASE test TO USER '" + NATIVE_USER + "'");
         executeAsRoot("CREATE USER '" + RANGER_USER + "' IDENTIFIED BY ''");
         executeAsRoot("GRANT INSERT ON TABLE test.ranger_dst TO USER '" + RANGER_USER + "'");
+        executeAsRoot("GRANT CREATE TASK ON SYSTEM TO USER '" + RANGER_USER + "'");
     }
 
     @AfterAll

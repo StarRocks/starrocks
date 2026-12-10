@@ -1261,11 +1261,13 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
                     submitTaskSql,
                     Arrays.asList(
                             "grant create table on database db1 to test",
-                            "grant select on table db1.tbl1 to test"
+                            "grant select on table db1.tbl1 to test",
+                            "grant CREATE TASK on system to test"
                     ),
                     Arrays.asList(
                             "revoke create table on database db1 from test",
-                            "revoke select on table db1.tbl1 from test"
+                            "revoke select on table db1.tbl1 from test",
+                            "revoke CREATE TASK on system from test"
                     ),
                     "Access denied;");
         }
@@ -3507,7 +3509,16 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
                 "Access denied; you need (at least one of) the DROP TASK privilege(s) on SYSTEM for this operation");
     }
 
-    // Gap: the CREATE TASK check shares checkTaskSystemPrivilege with DROP TASK, so it is not tested separately.
+    @Test
+    public void testSubmitTaskRequiresCreateTask() throws Exception {
+        ctxToTestUser();
+        starRocksAssert.getCtx().setDatabase("db1");
+        verifyGrantRevoke(
+                "submit task as insert into db1.tbl1 select * from db1.tbl1",
+                "grant CREATE TASK on system to test",
+                "revoke CREATE TASK on system from test",
+                "Access denied; you need (at least one of) the CREATE TASK privilege(s) on SYSTEM for this operation");
+    }
 
     @Test
     public void testStorageVolumeStatement() throws Exception {
