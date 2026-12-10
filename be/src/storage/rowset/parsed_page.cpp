@@ -53,6 +53,7 @@
 #include "storage/rowset/page_handle_fwd.h"
 #include "util/compression/block_compression.h"
 #include "util/faststring.h"
+#include "util/format.h"
 #include "util/rle_encoding.h"
 
 namespace starrocks {

@@ -50,6 +50,7 @@
 #include "gen_cpp/descriptors.pb.h"
 #include "runtime/runtime_state.h"
 #include "util/compression/block_compression.h"
+#include "util/format.h"
 #include "util/thrift_util.h"
 
 namespace starrocks {
@@ -933,3 +934,10 @@ RowPositionDescriptor* RowPositionDescriptor::from_thrift(const TRowPositionDesc
 }
 
 } // namespace starrocks
+
+auto fmt::formatter<starrocks::RowPositionDescriptor::Type>::format(const starrocks::RowPositionDescriptor::Type value,
+                                                                    format_context& ctx) const
+        -> format_context::iterator {
+    return formatter<std::underlying_type_t<starrocks::RowPositionDescriptor::Type>>::format(
+            starrocks::enum_to_underlying_type(value), ctx);
+}

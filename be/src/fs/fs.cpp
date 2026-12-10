@@ -22,6 +22,7 @@
 #include "fs/bundle_file.h"
 #include "fs/encrypt_file.h"
 #include "fs/fs_posix.h"
+#include "util/format.h"
 #ifndef __APPLE__
 #include "fs/fs_s3.h"
 #endif
@@ -276,3 +277,9 @@ void FileSystem::on_file_write_close(WritableFile* file) {
 }
 
 } // namespace starrocks
+
+auto fmt::formatter<starrocks::FileSystem::OpenMode>::format(const starrocks::FileSystem::OpenMode value,
+                                                             format_context& ctx) const -> format_context::iterator {
+    return formatter<std::underlying_type_t<starrocks::FileSystem::OpenMode>>::format(
+            starrocks::enum_to_underlying_type(value), ctx);
+}

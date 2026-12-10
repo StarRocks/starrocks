@@ -36,6 +36,7 @@
 #include "gutil/strings/substitute.h"
 #include "runtime/runtime_state.h"
 #include "runtime/types.h"
+#include "util/format.h"
 #include "util/runtime_profile.h"
 #include "util/simdjson_util.h"
 

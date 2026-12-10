@@ -68,6 +68,7 @@
 #include "types/array_type_info.h"
 #include "types/logical_type.h"
 #include "util/failpoint/fail_point.h"
+#include "util/format.h"
 #include "util/starrocks_metrics.h"
 
 namespace starrocks {

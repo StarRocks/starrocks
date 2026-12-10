@@ -49,6 +49,7 @@
 #include "gutil/strings/split.h"
 #include "util/download_util.h"
 #include "util/dynamic_util.h"
+#include "util/format.h"
 #include "util/spinlock.h"
 
 namespace starrocks {

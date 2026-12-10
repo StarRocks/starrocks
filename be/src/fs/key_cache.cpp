@@ -21,6 +21,7 @@
 #include "gutil/casts.h"
 #include "runtime/client_cache.h"
 #include "util/defer_op.h"
+#include "util/format.h"
 #include "util/metrics.h"
 #include "util/starrocks_metrics.h"
 #include "util/thrift_rpc_helper.h"

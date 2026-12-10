@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <fmt/format.h>
 #include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/pem.h>
@@ -30,6 +31,7 @@
 #include "gutil/endian.h"
 #include "io/input_stream.h"
 #include "util/defer_op.h"
+#include "util/format.h"
 
 namespace starrocks {
 

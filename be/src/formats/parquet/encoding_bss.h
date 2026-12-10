@@ -24,6 +24,7 @@
 #include "util/bit_util.h"
 #include "util/byte_stream_split.h"
 #include "util/faststring.h"
+#include "util/format.h"
 #include "util/slice.h"
 
 namespace starrocks::parquet {

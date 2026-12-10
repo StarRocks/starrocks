@@ -27,6 +27,7 @@
 #include "glog/logging.h"
 #include "gutil/strings/split.h"
 #include "gutil/strings/substitute.h"
+#include "util/format.h"
 #include "util/json.h"
 #include "velocypack/vpack.h"
 
@@ -350,3 +351,9 @@ StatusOr<JsonPath*> JsonPath::relativize(const JsonPath* other, JsonPath* output
 }
 
 } // namespace starrocks
+
+auto fmt::formatter<starrocks::ArraySelectorType>::format(const starrocks::ArraySelectorType value,
+                                                          format_context& ctx) const -> format_context::iterator {
+    return formatter<std::underlying_type_t<starrocks::ArraySelectorType>>::format(
+            starrocks::enum_to_underlying_type(value), ctx);
+}

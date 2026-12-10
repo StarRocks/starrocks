@@ -60,6 +60,7 @@
 #include "storage/tablet_manager.h"
 #include "storage/tablet_updates.h"
 #include "util/defer_op.h"
+#include "util/format.h"
 #include "util/json_util.h"
 #include "util/starrocks_metrics.h"
 #include "util/time.h"
