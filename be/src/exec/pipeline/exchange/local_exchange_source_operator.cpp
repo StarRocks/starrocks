@@ -68,7 +68,14 @@ Status LocalExchangeSourceOperator::add_chunk(const std::vector<std::optional<st
     if (chunk == nullptr || chunk->num_rows() == 0) {
         return Status::OK();
     }
-    auto notify = defer_notify();
+    bool notify_siblings = false;
+    auto notify = DeferOp([this, &notify_siblings]() {
+        if (notify_siblings) {
+            down_cast<LocalExchangeSourceOperatorFactory*>(_factory)->notify_all_sources();
+        } else {
+            _observable.notify_source_observers();
+        }
+    });
     std::lock_guard<std::mutex> l(_chunk_lock);
     if (_is_finished) {
         return Status::OK();
@@ -77,8 +84,10 @@ Status LocalExchangeSourceOperator::add_chunk(const std::vector<std::optional<st
     // unpack chunk's const column, since Chunk#append_selective cannot be const column
     chunk->unpack_and_duplicate_const_columns();
     auto num_rows = chunk->num_rows();
+    const bool was_half_full = _memory_manager->is_half_full();
     auto memory_entry =
             std::make_shared<ChunkBufferMemoryEntry>(_memory_manager.get(), chunk->memory_usage(), num_rows);
+    notify_siblings = !was_half_full && _memory_manager->is_half_full();
 
     auto [it, inserted] = _partition_key2partial_chunks.try_emplace(partition_key);
     auto& partial = it->second;
@@ -89,7 +98,7 @@ Status LocalExchangeSourceOperator::add_chunk(const std::vector<std::optional<st
     partial.num_rows += num_rows;
     if (!partial.in_ready_queue && partial.num_rows >= static_cast<int64_t>(_target_chunk_size())) {
         partial.in_ready_queue = true;
-        _ready_key_partitions.push(it);
+        _ready_key_partitions.push(&it->first);
     }
     return Status::OK();
 }
@@ -165,9 +174,12 @@ const size_t min_local_memory_limit = 1LL * 1024 * 1024;
 void LocalExchangeSourceOperator::enter_release_memory_mode() {
     // Lowering the limit records a full event (see update_max_memory_usage()); consume it here instead of waiting
     // for the next pull, which may never come once the buffer is drained.
-    auto* exchanger = down_cast<LocalExchangeSourceOperatorFactory*>(_factory)->exchanger();
+    auto* source_factory = down_cast<LocalExchangeSourceOperatorFactory*>(_factory);
+    auto* exchanger = source_factory->exchanger();
     auto notify = exchanger->defer_notify_sink();
-    auto source_notify = defer_notify();
+    // Lowering the shared memory limit can make any parked sibling source holding sub-batch
+    // partitions flip has_output() from false -> true; wake all sibling source observers after updating.
+    DeferOp notify_sources([source_factory]() { source_factory->notify_all_sources(); });
     // limit the memory limit to a very small value so that the upstream will not write new data until all the data has been pushed to the downstream operators
     size_t max_memory_usage = min_local_memory_limit * _memory_manager->get_max_input_dop();
     _memory_manager->update_max_memory_usage(max_memory_usage);
@@ -238,8 +250,10 @@ ChunkPtr LocalExchangeSourceOperator::_pull_key_partition_chunk(RuntimeState* st
         }
         PartitionKeyMap::iterator it;
         if (!_ready_key_partitions.empty()) {
-            it = _ready_key_partitions.front();
+            const PartitionKey* ready_key = _ready_key_partitions.front();
             _ready_key_partitions.pop();
+            it = _partition_key2partial_chunks.find(*ready_key);
+            DCHECK(it != _partition_key2partial_chunks.end());
             it->second.in_ready_queue = false;
         } else if (_is_finished) {
             it = _partition_key2partial_chunks.begin();
@@ -265,7 +279,7 @@ ChunkPtr LocalExchangeSourceOperator::_pull_key_partition_chunk(RuntimeState* st
         } else if (!partial_chunks.in_ready_queue &&
                    partial_chunks.num_rows >= static_cast<int64_t>(_target_chunk_size())) {
             partial_chunks.in_ready_queue = true;
-            _ready_key_partitions.push(it);
+            _ready_key_partitions.push(&it->first);
         }
     }
     Columns partition_key_columns;

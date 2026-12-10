@@ -139,7 +139,9 @@ private:
     mutable std::mutex _chunk_lock;
     const std::shared_ptr<ChunkBufferMemoryManager>& _memory_manager;
     PartitionKeyMap _partition_key2partial_chunks;
-    std::queue<PartitionKeyMap::iterator> _ready_key_partitions;
+    // Stores pointer-stable node keys (&it->first) from std::unordered_map so bucket rehashes
+    // triggered by subsequent try_emplace() calls never invalidate queued ready entries.
+    std::queue<const PartitionKey*> _ready_key_partitions;
 };
 
 class LocalExchangeSourceOperatorFactory final : public SourceOperatorFactory {
@@ -166,6 +168,12 @@ public:
     ChunkBufferMemoryManager* memory_manager() { return _memory_manager.get(); }
 
     std::vector<LocalExchangeSourceOperator*>& get_sources() { return _sources; }
+
+    void notify_all_sources() {
+        for (auto* source : _sources) {
+            auto notify = source->defer_notify();
+        }
+    }
 
 private:
     LocalExchanger* _exchanger = nullptr;

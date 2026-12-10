@@ -20,6 +20,7 @@
 #include "base/testutil/assert.h"
 #include "base/testutil/sync_point.h"
 #include "base/utility/defer_op.h"
+#include "column/binary_column.h"
 #include "column/chunk.h"
 #include "column/chunk_extra_data.h"
 #include "column/column_helper.h"
@@ -817,6 +818,157 @@ TEST_F(LocalExchangeMemoryTest, key_partition_high_cardinality_ready_queue_and_r
     EXPECT_EQ(static_cast<size_t>((kNumPartitions - 2) * 4), drained_rows);
     EXPECT_TRUE(source->is_finished());
     EXPECT_EQ(0, mem_mgr->get_memory_usage());
+}
+
+// Regression test for std::unordered_map rehash safety: after a partition enters _ready_key_partitions,
+// inserting hundreds of new distinct keys forces multiple bucket rehashes before pull_chunk() is called.
+// Queued node-key pointers (&it->first) must remain valid and erase cleanly on pull.
+TEST_F(LocalExchangeMemoryTest, key_partition_ready_queue_survives_unordered_map_rehash) {
+    TQueryOptions query_options;
+    query_options.batch_size = 8;
+    TQueryGlobals query_globals;
+    auto small_batch_state = std::make_shared<RuntimeState>(_fragment_id, query_options, query_globals,
+                                                            &_exec_env->query_execution_services(), _exec_env);
+    _query_context->attach_to_runtime_state(small_batch_state.get());
+    small_batch_state->init_instance_mem_tracker();
+
+    auto mem_mgr = std::make_shared<ChunkBufferMemoryManager>(1, 128 * 1024 * 1024);
+    LocalExchangeSourceOperatorFactory source_factory(14, 1, mem_mgr);
+    source_factory.set_runtime_state(small_batch_state.get());
+    auto source_op = source_factory.create(1, 0);
+    auto* source = down_cast<LocalExchangeSourceOperator*>(source_op.get());
+
+    ObjectPool pool;
+    std::vector<TExpr> t_exprs{
+            ExprsTestHelper::create_column_ref_t_expr<TYPE_INT>(/*slot_id=*/1, /*is_nullable=*/false)};
+    std::vector<ExprContext*> expr_ctxs;
+    ASSERT_OK(ExprFactory::create_expr_trees(&pool, t_exprs, &expr_ctxs, nullptr));
+
+    KeyPartitionExchanger exchanger(mem_mgr, &source_factory, expr_ctxs, 1, {});
+    exchanger.incr_sinker();
+    ASSERT_OK(exchanger.prepare(small_batch_state.get()));
+    DeferOp close_exchanger([&]() { exchanger.close(small_batch_state.get()); });
+
+    // 1) Enqueue key=0 into _ready_key_partitions while map bucket count is minimal (1 entry).
+    {
+        auto ready0 = std::make_shared<Chunk>();
+        ready0->append_column(ColumnTestHelper::build_column<int32_t>({0, 0, 0, 0, 0, 0, 0, 0}), /*slot_id=*/1);
+        ASSERT_OK(exchanger.accept(ready0, 0));
+    }
+    ASSERT_TRUE(source->has_output());
+
+    // 2) Before pulling key=0, insert 1,024 new distinct keys (forcing repeated std::unordered_map rehashes),
+    //    and make key=500 ready midway through growth followed by yet more rehashes.
+    for (int32_t k = 1; k <= 1024; ++k) {
+        auto c = std::make_shared<Chunk>();
+        if (k == 500) {
+            c->append_column(ColumnTestHelper::build_column<int32_t>({500, 500, 500, 500, 500, 500, 500, 500}),
+                             /*slot_id=*/1);
+        } else {
+            c->append_column(ColumnTestHelper::build_column<int32_t>({k}), /*slot_id=*/1);
+        }
+        ASSERT_OK(exchanger.accept(c, 0));
+    }
+
+    // 3) Pull the two ready partitions in FIFO order (key=0 then key=500) and verify clean erasure.
+    ASSIGN_OR_ABORT(auto first_ready, source->pull_chunk(small_batch_state.get()));
+    ASSERT_NE(first_ready, nullptr);
+    ASSERT_EQ(8, first_ready->num_rows());
+    EXPECT_EQ(0, first_ready->get_column_by_slot_id(1)->get(0).get_int32());
+
+    ASSIGN_OR_ABORT(auto second_ready, source->pull_chunk(small_batch_state.get()));
+    ASSERT_NE(second_ready, nullptr);
+    ASSERT_EQ(8, second_ready->num_rows());
+    EXPECT_EQ(500, second_ready->get_column_by_slot_id(1)->get(0).get_int32());
+    EXPECT_FALSE(source->has_output());
+
+    exchanger.finish(small_batch_state.get());
+    size_t tail_rows = 0;
+    while (source->has_output()) {
+        ASSIGN_OR_ABORT(auto tail, source->pull_chunk(small_batch_state.get()));
+        ASSERT_NE(tail, nullptr);
+        tail_rows += tail->num_rows();
+    }
+    EXPECT_EQ(1023U, tail_rows);
+    EXPECT_TRUE(source->is_finished());
+    EXPECT_EQ(0, mem_mgr->get_memory_usage());
+}
+
+// Lowering the shared memory limit via enter_release_memory_mode() on source 0 must notify all sibling
+// source observers so a parked sibling (source 1) holding sub-batch partitions wakes up and drains.
+TEST_F(LocalExchangeMemoryTest, sibling_source_woken_when_limit_is_lowered) {
+    class CountingSourceObserver final : public PipelineObserver {
+    public:
+        void source_trigger() override { ++source_trigger_count; }
+        void sink_trigger() override {}
+        void cancel_trigger() override {}
+        void all_trigger() override { ++source_trigger_count; }
+        void runtime_filter_timeout_trigger() override {}
+        std::string debug_string() const override { return "CountingSourceObserver"; }
+        int source_trigger_count = 0;
+    };
+
+    TQueryOptions query_options;
+    query_options.batch_size = 8;
+    TQueryGlobals query_globals;
+    auto small_batch_state = std::make_shared<RuntimeState>(_fragment_id, query_options, query_globals,
+                                                            &_exec_env->query_execution_services(), _exec_env);
+    _query_context->attach_to_runtime_state(small_batch_state.get());
+    small_batch_state->init_instance_mem_tracker();
+    small_batch_state->set_enable_event_scheduler(true);
+
+    constexpr size_t kDop = 2;
+    auto mem_mgr = std::make_shared<ChunkBufferMemoryManager>(kDop, 64 * 1024 * 1024);
+    LocalExchangeSourceOperatorFactory source_factory(15, 1, mem_mgr);
+    source_factory.set_runtime_state(small_batch_state.get());
+    ASSERT_OK(source_factory.prepare(small_batch_state.get()));
+
+    std::vector<OperatorPtr> sources;
+    CountingSourceObserver obs0;
+    CountingSourceObserver obs1;
+    CountingSourceObserver* observers[kDop] = {&obs0, &obs1};
+    for (size_t i = 0; i < kDop; ++i) {
+        auto op = source_factory.create(kDop, i);
+        op->set_observer(observers[i]);
+        ASSERT_OK(op->prepare(small_batch_state.get()));
+        sources.emplace_back(std::move(op));
+    }
+    auto source_at = [&](size_t idx) { return down_cast<LocalExchangeSourceOperator*>(sources[idx].get()); };
+
+    PassthroughExchanger exchanger(mem_mgr, &source_factory);
+
+    // Park source 1 with a 4-row (< batch_size=8) key-partition chunk carrying > 2 MB payload
+    // (exceeds lowered 1 MB * kDop = 2 MB release-mode limit, but well below initial 64 MB * 2 = 128 MB).
+    auto payload_col = BinaryColumn::create();
+    std::string big_str(600 * 1024, 'p'); // 4 * 600 KB = ~2.4 MB > 2 MB
+    for (int i = 0; i < 4; ++i) {
+        payload_col->append(Slice(big_str));
+    }
+    auto sub_batch = std::make_unique<Chunk>();
+    sub_batch->append_column(std::move(payload_col), /*slot_id=*/1);
+    auto key_col = ColumnTestHelper::build_column<int32_t>({7});
+    ASSERT_OK(source_at(1)->add_chunk({std::make_optional<std::string>("7")}, {{TYPE_INT_DESC, key_col}},
+                                      std::move(sub_batch)));
+    ASSERT_FALSE(source_at(1)->has_output()); // Parked under initial 128 MB budget!
+
+    obs0.source_trigger_count = 0;
+    obs1.source_trigger_count = 0;
+
+    // Trigger release-memory mode on sibling source 0: must lower shared limit to 2 MB AND wake source 1!
+    source_at(0)->enter_release_memory_mode();
+    EXPECT_TRUE(mem_mgr->is_full());
+    EXPECT_TRUE(source_at(1)->has_output());
+    EXPECT_GT(obs1.source_trigger_count, 0);
+
+    ASSIGN_OR_ABORT(auto drained, source_at(1)->pull_chunk(small_batch_state.get()));
+    ASSERT_NE(drained, nullptr);
+    EXPECT_EQ(4, drained->num_rows());
+    EXPECT_EQ(0, mem_mgr->get_memory_usage());
+
+    for (auto& op : sources) {
+        op->close(small_batch_state.get());
+    }
+    source_factory.close(small_batch_state.get());
 }
 
 } // namespace starrocks::pipeline
