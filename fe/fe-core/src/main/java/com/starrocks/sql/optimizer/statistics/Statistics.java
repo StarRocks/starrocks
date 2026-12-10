@@ -202,6 +202,15 @@ public class Statistics {
     }
 
     /**
+     * Whether the source that computed these statistics reported the applied conjuncts. A source that reports none
+     * reports an empty list: that is not the same as not reporting at all, where the connector's resolver still
+     * derives them (see ScanAppliedConjuncts).
+     */
+    public boolean hasReportedAppliedConjuncts() {
+        return appliedConjuncts != null;
+    }
+
+    /**
      * The applied conjuncts whose selectivity the row count includes as an estimate (a partition conjunct matching
      * some partitions only in part) rather than exactly; empty when none.
      */

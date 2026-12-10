@@ -18,12 +18,8 @@ package com.starrocks.sql.optimizer.statistics.scan;
  * Decides where the statistics of an external table scan come from (layer 1). Every gate on that decision (session
  * and catalog switches, the statistics blacklist, incremental reads, the planning budget) is read once into
  * {@link ScanStatsSwitches}, so the sources only read and the combiner only merges. A new estimation strategy is a
- * new policy.
- * <p>
- * The metadata sources are tried from the most precise to the cheapest: the file-level source (the manifest entries
- * kept in memory, within the planning budget, run by {@link StatsCollectionRunner}), then the table format's
- * manifest-level metadata, then ANALYZE, then the defaults.
- * A source that cannot answer, or would not answer within the budget, is skipped before anything is read.
+ * new policy; each implementation owns its source order and skips a source that cannot answer, or would not answer
+ * within the budget, before anything is read.
  */
 public interface ScanStatsPolicy {
     ScanStatsResult estimate(ScanStatsRequest request, ScanStatsSources sources);

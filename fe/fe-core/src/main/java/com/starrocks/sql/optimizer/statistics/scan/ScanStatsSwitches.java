@@ -50,11 +50,22 @@ public record ScanStatsSwitches(boolean incrementalRead,
     }
 
     /**
-     * {@code external_scan_stats_planning_budget_ms}, the planning budget of the file-level metadata source in
+     * {@code external_scan_stats_planning_budget_ms}, the planning budget of a file-level metadata source in
      * milliseconds: 0 turns the source off, a negative value sets no limit.
      */
     public static long configuredFileSourceBudgetMs() {
         return Config.external_scan_stats_planning_budget_ms;
+    }
+
+    /**
+     * {@code iceberg_scan_stats_planning_budget_ms}, the planning budget of the Iceberg file-level metadata source.
+     * The legacy {@code external_scan_stats_planning_budget_ms} still applies while the Iceberg one is at its default,
+     * so a configuration that sets only the old name keeps its meaning.
+     */
+    public static long configuredIcebergFileSourceBudgetMs() {
+        long iceberg = Config.iceberg_scan_stats_planning_budget_ms;
+        return iceberg != Config.DEFAULT_ICEBERG_SCAN_STATS_BUDGET_MS ? iceberg
+                : Config.external_scan_stats_planning_budget_ms;
     }
 
     /** Whether the file-level metadata source must not run for this scan, whatever its budget. */

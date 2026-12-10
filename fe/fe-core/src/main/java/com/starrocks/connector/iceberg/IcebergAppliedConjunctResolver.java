@@ -18,8 +18,6 @@ import com.starrocks.catalog.IcebergTable;
 import com.starrocks.connector.PartitionCastPredicatePruner;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.optimizer.operator.logical.LogicalScanOperator;
-import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
-import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates;
 import com.starrocks.sql.optimizer.statistics.Statistics;
@@ -104,19 +102,20 @@ public final class IcebergAppliedConjunctResolver implements AppliedConjunctReso
         }
         Set<String> identityPartitionColumns = identityColumns;
         boolean castResidualPrunes = !table.hasPartitionTransformedEvolution();
+        Set<String> partitionSourceColumns = table.getPartitionSourceColumnNames();
         ScalarOperatorToIcebergExpr.IcebergContext context =
                 new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct());
         ScalarOperatorToIcebergExpr converter = new ScalarOperatorToIcebergExpr();
         return conjunct -> {
-            // a leaf (TRUE, a bare boolean column) has no operand
-            ScalarOperator column = conjunct.getChildren().isEmpty() ? null : conjunct.getChild(0);
-            if (column == null
-                    || (!column.isColumnRef() && !(column instanceof CastOperator && column.getChild(0).isColumnRef()))) {
+            IcebergPartitionPredicates.PartitionConjunct partitionConjunct =
+                    IcebergPartitionPredicates.classify(conjunct, table, identityPartitionColumns,
+                            partitionSourceColumns);
+            String name = partitionConjunct.name();
+            // a leaf (TRUE, a bare boolean column) names no column
+            if (name == null) {
                 return false;
             }
-            ColumnRefOperator ref = column.isColumnRef() ? (ColumnRefOperator) column : column.getChild(0).cast();
-            String name = StringUtils.lowerCase(ref.getName());
-            if (!identityPartitionColumns.contains(name)) {
+            if (!partitionConjunct.identityInEverySpec()) {
                 return false;
             }
             if (multiValuedIdentityColumns.contains(name)) {

@@ -16,9 +16,11 @@ package com.starrocks.connector.iceberg;
 
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.sql.optimizer.Utils;
+import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rule.transformation.ListPartitionPruner;
+import org.apache.commons.lang3.StringUtils;
 
 import java.util.Locale;
 import java.util.Set;
@@ -42,14 +44,62 @@ public final class IcebergPartitionPredicates {
     }
 
     /**
-     * Whether the partition values of the table decide the conjunct, as the optimizer's applied-conjunct contract
-     * needs it: a prunable comparison of a bare partition column. Compound predicates and function or cast operands
-     * may be converted by Iceberg, but would stay in the optimizer's selectivity.
+     * What the partition definitions say about one conjunct of a scan predicate. Every Iceberg statistics source
+     * reads these facts from here, then applies its own rule for what it counts exactly:
+     * <ul>
+     *   <li>the file-level source needs {@link #onSourceColumns()} and {@link #resolvedByPartitionValues()};</li>
+     *   <li>the applied conjuncts of a manifest-level row count need {@link #identityInEverySpec()}.</li>
+     * </ul>
+     *
+     * @param column       the source column the conjunct names, directly or through a cast; null when it names none
+     * @param name         the lower-cased name of {@code column}; null when there is none
+     * @param bareColumn   the conjunct compares a bare column, not a cast or function of one
+     * @param onSourceColumns every column the conjunct uses is a partition source column
+     * @param prunable     partition pruning can evaluate the conjunct
+     * @param resolvedByPartitionValues a prunable comparison of a bare partition column: the partition values decide
+     *                     it, as the optimizer's applied-conjunct contract needs (compound predicates and function
+     *                     or cast operands may be converted by Iceberg, but would stay in its selectivity)
+     * @param identityInEverySpec the source column is identity-partitioned in every spec
      */
-    public static boolean resolvedByPartitionValues(ScalarOperator conjunct, IcebergTable table) {
-        return !conjunct.getChildren().isEmpty() && conjunct.getChild(0).isColumnRef()
-                && ListPartitionPruner.canPruneWithConjunct(conjunct)
-                && table.getPartitionColumnNames().stream()
-                .anyMatch(name -> name.equalsIgnoreCase(((ColumnRefOperator) conjunct.getChild(0)).getName()));
+    public record PartitionConjunct(ColumnRefOperator column, String name, boolean bareColumn,
+                                    boolean onSourceColumns, boolean prunable, boolean resolvedByPartitionValues,
+                                    boolean identityInEverySpec) {
+    }
+
+    /**
+     * The facts of one conjunct, with the identity-partitioned-in-every-spec columns computed by the caller;
+     * {@code identityInEverySpecColumns} may be null when the caller does not need them.
+     */
+    public static PartitionConjunct classify(ScalarOperator conjunct, IcebergTable table,
+                                             Set<String> identityInEverySpecColumns,
+                                             Set<String> partitionSourceColumns) {
+        ColumnRefOperator column = sourceColumn(conjunct);
+        String name = column == null ? null : StringUtils.lowerCase(column.getName());
+        boolean bareColumn = !conjunct.getChildren().isEmpty() && conjunct.getChild(0).isColumnRef();
+        boolean prunable = ListPartitionPruner.canPruneWithConjunct(conjunct);
+        boolean resolved = bareColumn && prunable && table.getPartitionColumnNames().stream()
+                .anyMatch(partition -> partition.equalsIgnoreCase(column.getName()));
+        return new PartitionConjunct(column, name, bareColumn,
+                onPartitionSourceColumns(conjunct, partitionSourceColumns), prunable, resolved,
+                identityInEverySpecColumns != null && name != null && identityInEverySpecColumns.contains(name));
+    }
+
+    /** As {@link #classify(ScalarOperator, IcebergTable, Set, Set)}, reading the source columns. */
+    public static PartitionConjunct classify(ScalarOperator conjunct, IcebergTable table,
+                                             Set<String> identityInEverySpecColumns) {
+        return classify(conjunct, table, identityInEverySpecColumns, table.getPartitionSourceColumnNames());
+    }
+
+    // The source column a comparison names, directly or through a cast; null for anything else (a leaf, a function).
+    private static ColumnRefOperator sourceColumn(ScalarOperator conjunct) {
+        if (conjunct.getChildren().isEmpty()) {
+            return null;
+        }
+        ScalarOperator operand = conjunct.getChild(0);
+        if (operand.isColumnRef()) {
+            return (ColumnRefOperator) operand;
+        }
+        return operand instanceof CastOperator && operand.getChild(0).isColumnRef()
+                ? (ColumnRefOperator) operand.getChild(0) : null;
     }
 }
