@@ -14,6 +14,7 @@
 
 package com.starrocks.connector.statistics;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -53,6 +54,13 @@ public class ConnectorAnalyzeTask {
     private final Database db;
     private final Table table;
     private Set<String> columns;
+    // The result of this run's freshness check, for the queue to hold later triggers of the table off (see
+    // ConnectorAnalyzeTaskQueue#holdOffUpToDateColumns): the table's last update time as read, and when it
+    // was read. The hold starts at the read, not when the run ends: a run that also collects some columns can
+    // take long, and the table may change meanwhile. Unset (0 / null) when no check ran or the connector gave
+    // no update time.
+    private long checkedAtMs;
+    private LocalDateTime checkedTableUpdateTime;
 
     public ConnectorAnalyzeTask(Triple<String, Database, Table> tableTriple, Set<String> columns) {
         this.catalogName = Preconditions.checkNotNull(tableTriple.getLeft());
@@ -63,6 +71,39 @@ public class ConnectorAnalyzeTask {
 
     public Set<String> getColumns() {
         return columns;
+    }
+
+    public long getCheckedAtMs() {
+        return checkedAtMs;
+    }
+
+    public LocalDateTime getCheckedTableUpdateTime() {
+        return checkedTableUpdateTime;
+    }
+
+    @VisibleForTesting
+    void setCheckResult(long checkedAtMs, LocalDateTime checkedTableUpdateTime) {
+        this.checkedAtMs = checkedAtMs;
+        this.checkedTableUpdateTime = checkedTableUpdateTime;
+    }
+
+    // Whether the column's current statistics need no collection given the table's last update time, as
+    // #needAnalyze would decide. In-memory only: reads the stats meta, never the connector.
+    public boolean isColumnUpToDate(String column, LocalDateTime tableUpdateTime) {
+        ExternalBasicStatsMeta statsMeta = GlobalStateMgr.getCurrentState().getAnalyzeMgr()
+                .getExternalTableBasicStatsMeta(catalogName, db.getFullName(), table.getName());
+        ColumnStatsMeta columnStatsMeta = statsMeta == null ? null : statsMeta.getColumnStatsMeta(column);
+        return columnStatsMeta != null && isUpToDate(columnStatsMeta, tableUpdateTime);
+    }
+
+    // Complete statistics collected after the table's last change: nothing to collect. A previous collection
+    // that left partitions of its own request uncollected is never up to date - nothing about the table
+    // changing will ever finish it, so on a table that is never written again "up to date" would mean
+    // "permanently incomplete".
+    private static boolean isUpToDate(ColumnStatsMeta columnStatsMeta, LocalDateTime tableUpdateTime) {
+        LocalDateTime lastAnalyzedTime = columnStatsMeta.getUpdateTime();
+        return !columnStatsMeta.isCoverageIncomplete() && tableUpdateTime != null && lastAnalyzedTime != null
+                && lastAnalyzedTime.isAfter(tableUpdateTime);
     }
 
     public void mergeTask(ConnectorAnalyzeTask other) {
@@ -77,10 +118,6 @@ public class ConnectorAnalyzeTask {
     // again for every column of a wide table is the same answer fetched thirty times.
     private boolean needAnalyze(ColumnStatsMeta columnStatsMeta, LocalDateTime tableUpdateTime) {
         String column = columnStatsMeta.getColumnName();
-        // A previous collection left partitions of its own request uncollected, so this column's
-        // statistics are built on less than they were meant to be. Nothing about the table changing will
-        // ever fix that - on a table that is never written again, "up to date" would mean "permanently
-        // incomplete" - so finish it regardless of how fresh the metadata looks.
         if (columnStatsMeta.isCoverageIncomplete()) {
             LOG.info("[ExternalStats] trigger resume | catalog={} db={} table={} column={} collected={} requested={}",
                     catalogName, db.getFullName(), table.getName(), column,
@@ -88,15 +125,12 @@ public class ConnectorAnalyzeTask {
                     columnStatsMeta.getRequestedPartitionCount());
             return true;
         }
-        // check table update time is after last analyzed time
-        if (tableUpdateTime != null) {
-            LocalDateTime lastAnalyzedTime = columnStatsMeta.getUpdateTime();
-            if (lastAnalyzedTime.isAfter(tableUpdateTime)) {
-                LOG.info("[ExternalStats] trigger skip | catalog={} db={} table={} column={} reason=col_uptodate " +
-                                "table_update={} last_analyze={}",
-                        catalogName, db.getFullName(), table.getName(), column, tableUpdateTime, lastAnalyzedTime);
-                return false;
-            }
+        if (isUpToDate(columnStatsMeta, tableUpdateTime)) {
+            LOG.info("[ExternalStats] trigger skip | catalog={} db={} table={} column={} reason=col_uptodate " +
+                            "table_update={} last_analyze={}",
+                    catalogName, db.getFullName(), table.getName(), column, tableUpdateTime,
+                    columnStatsMeta.getUpdateTime());
+            return false;
         }
         return true;
     }
@@ -129,7 +163,12 @@ public class ConnectorAnalyzeTask {
             Set<String> needAnalyzeColumns = new HashSet<>(columns);
             // Resolved once for the whole table rather than once per column: it is a connector metadata
             // lookup, and every column of the table gets the same answer.
+            long readAtMs = System.currentTimeMillis();
             LocalDateTime tableUpdateTime = StatisticUtils.getTableLastUpdateTime(table);
+            if (tableUpdateTime != null) {
+                checkedAtMs = readAtMs;
+                checkedTableUpdateTime = tableUpdateTime;
+            }
 
             for (String column : columns) {
                 ColumnStatsMeta columnStatsMeta = columnStatsMetas.get(column);
@@ -174,6 +213,9 @@ public class ConnectorAnalyzeTask {
                 StatisticUtils.getQueryStatisticsColumnType(table, col)).collect(Collectors.toList());
         // init partition names
         List<String> partitionNames = ConnectorPartitionTraits.build(table).getPartitionNames();
+        // kept so the job can tell whether the updated partitions are the whole table (see
+        // ExternalFullStatisticsCollectJob#scansWholeTable) without listing them again
+        List<String> tablePartitionNames = partitionNames;
         Set<String> updatedPartitions = StatisticUtils.getUpdatedPartitionNames(table, lastAnalyzedTime);
         if (updatedPartitions == null) {
             // assume all partitions is updated if updatedPartitions is null
@@ -201,7 +243,7 @@ public class ConnectorAnalyzeTask {
                 StatisticsCollectJobFactory.buildExternalStatisticsCollectJob(
                         catalogName, db, table, partitionNames,
                         columnNames, columnTypes,
-                        analyzeType, StatsConstants.ScheduleType.ONCE, Maps.newHashMap()),
+                        analyzeType, StatsConstants.ScheduleType.ONCE, Maps.newHashMap(), tablePartitionNames),
                 analyzeStatus,
                 false, true /* resetWarehouse */);
     }

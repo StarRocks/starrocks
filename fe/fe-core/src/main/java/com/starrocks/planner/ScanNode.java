@@ -45,6 +45,7 @@ import com.starrocks.common.tvr.TvrVersionRange;
 import com.starrocks.connector.BucketProperty;
 import com.starrocks.connector.RemoteFilesSampleStrategy;
 import com.starrocks.datacache.DataCacheOptions;
+import com.starrocks.proto.PScanRuntimeFilterSummary;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.StmtExecutor;
 import com.starrocks.server.WarehouseManager;
@@ -166,6 +167,10 @@ public abstract class ScanNode extends PlanNode {
     public void setReachLimit() {
     }
 
+    // A complete runtime filter that a BE reports to have arrived at this scan.
+    public void addRuntimeFilterSummary(PScanRuntimeFilterSummary summary) {
+    }
+
     /**
      * Hook for subclasses that hold external resources (scan range sources, iterators, etc.)
      * to release them when query finishes/cancels. Default no-op.
@@ -265,7 +270,7 @@ public abstract class ScanNode extends PlanNode {
         return this instanceof HdfsScanNode || this instanceof IcebergScanNode ||
                 this instanceof HudiScanNode || this instanceof DeltaLakeScanNode ||
                 this instanceof FileTableScanNode || this instanceof PaimonScanNode ||
-                this instanceof OdpsScanNode || this instanceof IcebergMetadataScanNode ||
+                this instanceof OdpsScanNode || this instanceof MetadataScanNode ||
                 this instanceof FlussScanNode || this instanceof LanceScanNode;
     }
 

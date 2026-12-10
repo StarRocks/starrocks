@@ -25,7 +25,6 @@ namespace starrocks {
 inline constexpr size_t kGeoTopologySimplifyMaxCoordinates = 5'000;
 inline constexpr size_t kGeoTopologySimplifyMaxComponents = 1'024;
 inline constexpr size_t kGeoTopologySimplifyMaxBytes = 256 * 1024;
-inline constexpr size_t kGeoTopologySimplifyMaxWork = 20'000'000;
 
 // Owns the original WKB/tree and immutable exact coordinates/contact anchors.
 // Evaluation owns its mutable retained indices and R-tree. It emits only source
@@ -35,8 +34,7 @@ inline constexpr size_t kGeoTopologySimplifyMaxWork = 20'000'000;
 class PreparedGeoTopologySimplify {
 public:
     ~PreparedGeoTopologySimplify();
-    static StatusOr<std::unique_ptr<PreparedGeoTopologySimplify>> prepare(
-            Slice wkb, size_t work_limit = kGeoTopologySimplifyMaxWork);
+    static StatusOr<std::unique_ptr<PreparedGeoTopologySimplify>> prepare(Slice wkb);
     // Zero returns the original bytes after preparation validated every component.
     StatusOr<std::string> simplify(double tolerance) const;
 

@@ -78,11 +78,16 @@ void ColumnMaterializer::rebuild_read_order_ctx() {
 }
 
 void ColumnMaterializer::add_dict_filter_column(int col_idx, std::vector<std::string>& sub_field_path) {
-    _dict_column_indices.emplace_back(col_idx);
-    if (_dict_column_sub_field_paths.find(col_idx) == _dict_column_sub_field_paths.end()) {
-        _dict_column_sub_field_paths.insert({col_idx, std::vector<std::vector<std::string>>({sub_field_path})});
-    } else {
-        _dict_column_sub_field_paths[col_idx].emplace_back(sub_field_path);
+    // The column reader merges every conjunct of one (column, sub field path) into a single
+    // ColumnDictFilterContext, so register each pair only once. Registering it per conjunct makes
+    // the dict predicate rewrite run N^2 times per row group for N conjuncts on the same column.
+    auto [it, inserted] = _dict_column_sub_field_paths.try_emplace(col_idx);
+    if (inserted) {
+        _dict_column_indices.emplace_back(col_idx);
+    }
+    auto& sub_field_paths = it->second;
+    if (std::find(sub_field_paths.begin(), sub_field_paths.end(), sub_field_path) == sub_field_paths.end()) {
+        sub_field_paths.emplace_back(sub_field_path);
     }
 }
 
@@ -277,6 +282,13 @@ Status ColumnMaterializer::fill_dst_column(SlotId slot_id, ColumnPtr& dst, Colum
 void ColumnMaterializer::collect_io_ranges(std::vector<SharedBufferedInputStream::IORange>* ranges, int64_t* end,
                                            ColumnIOTypeFlags types) {
     _read_range_planner->collect_ranges(_active_column_indices, true, ranges, end, types);
+    // Reserved slots are read with the active columns. A physical one (_row_id written by compaction) must join the
+    // coalesced ranges too, or each of its pages becomes a separate direct read.
+    for (const auto* slot : _param.scan_ctx->reserved_field_slots) {
+        if (auto it = _column_readers->find(slot->id()); it != _column_readers->end()) {
+            it->second->collect_column_io_range(ranges, end, types, true);
+        }
+    }
     // Still plan lazy column ranges so that materialize_slot() can read them
     // when triggered during compound OR eval.  Range planning alone does NOT
     // cause IO — only read_range() does.

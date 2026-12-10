@@ -165,6 +165,10 @@ public:
     // Advance the stream by 'num_bits' bits
     bool Advance(int num_bits);
 
+    // Advance the stream by 'num_bits' bits in O(1). Returns false and keeps the position
+    // when fewer than 'num_bits' bits are left.
+    bool SkipBits(int64_t num_bits);
+
     // Seek to a specific bit in the buffer
     bool SeekToBit(uint stream_position);
 

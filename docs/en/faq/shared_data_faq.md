@@ -2,6 +2,7 @@
 sidebar_position: 20
 displayed_sidebar: docs
 description: "FAQ for common StarRocks shared-data cluster questions."
+products: [oss, enterprise]
 ---
 
 # Shared-data
@@ -14,7 +15,7 @@ Check the BE log (`be.INFO`) to identify the exact cause. Common causes include:
 
 - Misconfigured object storage settings (for example, `aws_s3_path`, `endpoint`, `authentication`).
 - Object storage service instability or exceptions.
-- For `CREATE STORAGE VOLUME` or `ALTER STORAGE VOLUME`, StarRocks validates storage accessibility in shared-data mode when the FE configuration `enable_storage_volume_access_check` is enabled (enabled by default). If this check is disabled, validation is skipped. If validation fails, fix credentials, endpoint, or network access first, and then retry.
+- For `CREATE STORAGE VOLUME` or `ALTER STORAGE VOLUME`, StarRocks validates storage accessibility in shared-data mode when the FE configuration `enable_storage_volume_access_check` is enabled (enabled by default). If this check is disabled, validation is skipped. The check writes a temporary file to each location and then deletes it, so the credential needs permission to delete objects as well as to write them. If validation fails, fix credentials, endpoint, or network access first, and then retry.
 
 Other errors:
 
@@ -202,7 +203,7 @@ To clean up stuck compaction tasks, follow these steps:
 
 ## Why is compaction slow in Kubernetes shared-data clusters?
 
-If ingestion happens in one warehouse but compaction runs in another (for example, `default_warehouse`), compaction must pull data across warehouses with no cache, slowing it down.
+If ingestion happens in one warehouse but compaction runs in another (for example, `default_warehouse`), compaction must pull data across warehouses with no cache, slowing it down. This applies only to editions that support multiple warehouses. StarRocks open source has only `default_warehouse`, so ingestion and compaction always run in the same warehouse.
 
 Solution:
 

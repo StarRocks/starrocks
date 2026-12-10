@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "base/hash/hash_util.hpp"
 #include "column/adaptive_nullable_column.h"
 #include "column/binary_column.h"
 #include "column/column_hash/column_hash.h"
@@ -107,7 +108,61 @@ void verify_rebased_matches_absolute(const Column& column, uint32_t from, uint32
     }
 }
 
+// The column xxh3 must stay bit-identical to HashUtil::xx_hash3_64: exchange shuffle and partitioned
+// runtime filters route rows by it, so BEs on different versions have to agree.
+template <typename T>
+void verify_fixed_xxh3_matches_hash_util(const std::vector<T>& values) {
+    auto column = ColumnTestHelper::build_column<T>(values);
+    std::vector<uint32_t> hashes(values.size(), HashUtil::XXH3_SEED_32);
+    xxh3_64_column(*column, hashes.data(), 0, values.size());
+    for (size_t i = 0; i < values.size(); ++i) {
+        uint32_t expected = HashUtil::xx_hash3_64(&values[i], sizeof(T), HashUtil::XXH3_SEED_32);
+        EXPECT_EQ(expected, hashes[i]) << "sizeof " << sizeof(T) << " row " << i;
+    }
+}
+
 } // namespace
+
+TEST(ColumnHashCoreTest, Xxh3MatchesHashUtil) {
+    // 1/2-byte and 4/8-byte keys take different XXH3 length branches.
+    verify_fixed_xxh3_matches_hash_util<int8_t>({0, 1, -1, 42, 127, -128});
+    verify_fixed_xxh3_matches_hash_util<int16_t>({0, 1, -1, 4242, 32767, -32768});
+    verify_fixed_xxh3_matches_hash_util<int32_t>({0, 1, -1, 123456789, INT32_MAX, INT32_MIN});
+    verify_fixed_xxh3_matches_hash_util<int64_t>({0, 1, -1, 1234567890123LL, INT64_MAX, INT64_MIN});
+
+    // Strings from empty to longer than 16 bytes, which also cross XXH3's length branches.
+    std::vector<std::string> strings;
+    for (int len = 0; len <= 40; ++len) {
+        strings.emplace_back(len, static_cast<char>('a' + len % 26));
+    }
+    auto binary = BinaryColumn::create();
+    for (const auto& s : strings) {
+        binary->append(Slice(s));
+    }
+    std::vector<uint32_t> hashes(strings.size(), HashUtil::XXH3_SEED_32);
+    xxh3_64_column(*binary, hashes.data(), 0, strings.size());
+    for (size_t i = 0; i < strings.size(); ++i) {
+        // The binary visitor leaves the seed untouched for an empty string.
+        uint32_t expected = strings[i].empty() ? HashUtil::XXH3_SEED_32
+                                               : HashUtil::xx_hash3_64(strings[i].data(), strings[i].size(),
+                                                                       HashUtil::XXH3_SEED_32);
+        EXPECT_EQ(expected, hashes[i]) << "string length " << strings[i].size();
+    }
+
+    // Multi-column keys chain the previous column's hash in as the seed.
+    std::vector<int32_t> first = {3, 5, 7};
+    std::vector<int64_t> second = {11, 13, 17};
+    auto col1 = ColumnTestHelper::build_column<int32_t>(first);
+    auto col2 = ColumnTestHelper::build_column<int64_t>(second);
+    std::vector<uint32_t> chained(first.size(), HashUtil::XXH3_SEED_32);
+    xxh3_64_column(*col1, chained.data(), 0, first.size());
+    xxh3_64_column(*col2, chained.data(), 0, first.size());
+    for (size_t i = 0; i < first.size(); ++i) {
+        uint32_t seed = HashUtil::xx_hash3_64(&first[i], sizeof(int32_t), HashUtil::XXH3_SEED_32);
+        uint32_t expected = HashUtil::xx_hash3_64(&second[i], sizeof(int64_t), seed);
+        EXPECT_EQ(expected, chained[i]) << "row " << i;
+    }
+}
 
 // The rebased selector carries its own origin because the nullable fast path narrows [from, to) to
 // a run of equal null values and recurses; anchoring the destination to the narrowed `from` would

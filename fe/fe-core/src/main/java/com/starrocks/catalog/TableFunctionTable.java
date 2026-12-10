@@ -79,6 +79,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -86,6 +87,7 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.Future;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -125,6 +127,18 @@ public class TableFunctionTable extends Table {
     public static final String PROPERTY_TARGET_MAX_FILE_SIZE = "target_max_file_size";
     public static final String PROPERTY_SINGLE = "single";
     public static final String PROPERTY_PARTITION_BY = "partition_by";
+    private static final String PROPERTY_FILE_NAME_PREFIX = "file_name_prefix";
+    private static final String PROPERTY_ALLOW_OVERWRITE = "allow_overwrite";
+    // The prefix starts an object key and is matched as a glob before the unload, so it is kept to plain
+    // name characters: no '/', and no glob or URI special characters.
+    private static final Pattern FILE_NAME_PREFIX_PATTERN = Pattern.compile("[A-Za-z0-9._-]+");
+    // The characters that make a glob match something other than themselves. The BE writes to "path" as it is, but
+    // the check for files already named with the prefix matches "path" as a glob.
+    private static final Pattern GLOB_CHARACTERS = Pattern.compile("[*?\\[\\]{}\\\\]");
+    private static final String FILE_SCHEME_PREFIX = "file:";
+    // path -> the unloads with a file_name_prefix on this FE that claimed it and are still writing,
+    // see claimFileNamePrefix
+    private static final Map<String, List<TableFunctionTable>> PREFIX_UNLOADS_IN_PROGRESS = new HashMap<>();
 
     public static final String PROPERTY_COLUMNS_FROM_PATH = "columns_from_path";
     private static final String PROPERTY_STRICT_MODE = LoadStmt.STRICT_MODE;
@@ -151,6 +165,22 @@ public class TableFunctionTable extends Table {
     private static final String PROPERTY_LIST_RECURSIVELY = "list_recursively";
 
     public static final String PROPERTY_SCHEMA = "schema";
+
+    /**
+     * The properties the FILES read path parses to choose the files, rows and columns it returns. Compared
+     * without regard to case, as FILES properties are parsed.
+     */
+    public static final Set<String> SCAN_CONTROL_PROPERTIES;
+
+    static {
+        Set<String> scanControls = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        scanControls.addAll(List.of(PROPERTY_PATH, PROPERTY_LIST_FILES_ONLY, PROPERTY_LIST_RECURSIVELY,
+                PROPERTY_FORMAT, PROPERTY_SCHEMA, PROPERTY_COLUMNS_FROM_PATH, PROPERTY_STRICT_MODE,
+                PROPERTY_AUTO_DETECT_SAMPLE_FILES, PROPERTY_AUTO_DETECT_SAMPLE_ROWS, PROPERTY_AUTO_DETECT_TYPES,
+                PROPERTY_FILL_MISMATCH_COLUMN_WITH, PROPERTY_CSV_COLUMN_SEPARATOR, PROPERTY_CSV_ROW_DELIMITER,
+                PROPERTY_CSV_SKIP_HEADER, PROPERTY_CSV_ENCLOSE, PROPERTY_CSV_ESCAPE, PROPERTY_CSV_TRIM_SPACE));
+        SCAN_CONTROL_PROPERTIES = Collections.unmodifiableSet(scanControls);
+    }
 
     public enum MisMatchFillValue {
         NONE,       // error
@@ -202,6 +232,10 @@ public class TableFunctionTable extends Table {
     private Optional<List<Integer>> partitionColumnIDs = Optional.empty();
     private boolean writeSingleFile;
     private long targetMaxFileSize;
+    // when set, starts the unloaded file names instead of the query id
+    private String fileNamePrefix;
+    // whether the unload may overwrite files that are already named with fileNamePrefix
+    private boolean allowOverwrite = false;
 
     // CSV format options
     private String csvColumnSeparator = "\t";
@@ -420,6 +454,13 @@ public class TableFunctionTable extends Table {
         tTableFunctionTable.setColumns(tColumns);
         tTableFunctionTable.setFile_format(format);
         tTableFunctionTable.setWrite_single_file(writeSingleFile);
+        if (fileNamePrefix != null) {
+            tTableFunctionTable.setFile_name_prefix(fileNamePrefix);
+        }
+        if (allowOverwrite) {
+            // without it the writers open their files with MUST_CREATE, which HDFS and local disks enforce
+            tTableFunctionTable.setAllow_overwrite(true);
+        }
         Preconditions.checkState(CompressionUtils.getConnectorSinkCompressionType(compressionType).isPresent());
         tTableFunctionTable.setCompression_type(CompressionUtils.getConnectorSinkCompressionType(compressionType).get());
         tTableFunctionTable.setTarget_max_file_size(targetMaxFileSize);
@@ -448,6 +489,10 @@ public class TableFunctionTable extends Table {
 
     public String getPath() {
         return path;
+    }
+
+    public String getFileNamePrefix() {
+        return fileNamePrefix;
     }
 
     public void setFilesTableType(FilesTableType filesTableType) {
@@ -904,6 +949,37 @@ public class TableFunctionTable extends Table {
             this.path += "/";
         }
 
+        if (properties.containsKey(PROPERTY_FILE_NAME_PREFIX)) {
+            String prefix = properties.get(PROPERTY_FILE_NAME_PREFIX);
+            if (!FILE_NAME_PREFIX_PATTERN.matcher(prefix).matches()) {
+                throw new SemanticException("got invalid parameter \"file_name_prefix\" = \"%s\", expect a non-empty " +
+                        "string of letters, digits, '_', '-' and '.'. Put directories in \"path\".", prefix);
+            }
+            this.fileNamePrefix = prefix;
+            String directories = directoriesOf(path);
+            if (GLOB_CHARACTERS.matcher(directories).find()) {
+                throw new SemanticException("got invalid parameter \"path\" = \"%s\" for \"file_name_prefix\", " +
+                        "expect directories without any of * ? [ ] { } \\", path);
+            }
+            // The listing that checks for files already named with the prefix drops an empty directory, while the BE
+            // keeps it in an S3 or Azure Blob Storage object key, so the check would look at another directory.
+            if (directories.contains("//")) {
+                throw new SemanticException("got invalid parameter \"path\" = \"%s\" for \"file_name_prefix\", " +
+                        "expect directories without consecutive '/'", path);
+            }
+        }
+
+        String allowOverwrite = properties.getOrDefault(PROPERTY_ALLOW_OVERWRITE, "false");
+        if (!allowOverwrite.equalsIgnoreCase("true") && !allowOverwrite.equalsIgnoreCase("false")) {
+            throw new SemanticException("got invalid parameter \"allow_overwrite\" = \"%s\", " +
+                    "expect a boolean value (true or false).", allowOverwrite);
+        }
+        this.allowOverwrite = allowOverwrite.equalsIgnoreCase("true");
+        if (this.allowOverwrite && fileNamePrefix == null) {
+            throw new SemanticException("\"allow_overwrite\" can only be used with \"file_name_prefix\". " +
+                    "Without a prefix, file names start with the query id and never collide.");
+        }
+
         if (!properties.containsKey(PROPERTY_FORMAT)) {
             throw new SemanticException("format is a mandatory property. " +
                     "Use any of (parquet, orc, csv)");
@@ -996,6 +1072,19 @@ public class TableFunctionTable extends Table {
                 throw new SemanticException("partition column does not support type of " + type);
             }
 
+            if (fileNamePrefix != null) {
+                // The BE writes each partition column as "<name>=<value>/", so a '/' in a name adds a directory
+                // level that the check for files already named with the prefix does not look into.
+                List<String> namesWithSlash = partitionColumnIDs.stream()
+                        .map(columnNames::get)
+                        .filter(name -> name.contains("/"))
+                        .collect(Collectors.toList());
+                if (!namesWithSlash.isEmpty()) {
+                    throw new SemanticException("partition column(s) %s contain '/', which \"file_name_prefix\" " +
+                            "does not support. Rename them in the SELECT list.", namesWithSlash);
+                }
+            }
+
             this.partitionColumnIDs = Optional.of(partitionColumnIDs);
         }
 
@@ -1068,6 +1157,96 @@ public class TableFunctionTable extends Table {
             }
             parquetVersion = versionStr;
         }
+    }
+
+    /**
+     * Prepares an unload with "file_name_prefix" to write. Its file names carry no query id, so another unload to
+     * the same path with an overlapping prefix would replace its files, and if that unload then failed, its cleanup
+     * would delete them by name. So this claims the path and prefix on this FE until releaseFileNamePrefix, failing
+     * while another running unload holds an overlapping claim, and then checks that no file is named with the prefix
+     * yet, unless "allow_overwrite" is set or the path is a file:// one. INSERT statements run on the leader FE, so the
+     * claim covers the cluster. The check lists remote storage, so this runs right before the unload starts instead of
+     * during analysis.
+     *
+     * @return whether a claim was taken, which the caller must release once the unload has finished; false for an
+     * unload without "file_name_prefix"
+     */
+    public boolean claimFileNamePrefix() throws StarRocksException {
+        if (fileNamePrefix == null) {
+            return false;
+        }
+        synchronized (PREFIX_UNLOADS_IN_PROGRESS) {
+            List<TableFunctionTable> unloads = PREFIX_UNLOADS_IN_PROGRESS.computeIfAbsent(path, k -> new ArrayList<>());
+            for (TableFunctionTable unload : unloads) {
+                String prefixInUse = unload.fileNamePrefix;
+                if (prefixInUse.startsWith(fileNamePrefix) || fileNamePrefix.startsWith(prefixInUse)) {
+                    throw new StarRocksException(String.format("another unload is writing under \"%s\" with %s " +
+                                    "\"%s\", which overlaps \"%s\" of this one. Wait for it to finish, or use another " +
+                                    "prefix or path.", path, PROPERTY_FILE_NAME_PREFIX, prefixInUse, fileNamePrefix));
+                }
+            }
+            unloads.add(this);
+        }
+        boolean checked = false;
+        try {
+            checkFileNamePrefixNotUsed();
+            checked = true;
+        } finally {
+            // whatever the listing throws, a failed check must not keep the prefix claimed
+            if (!checked) {
+                releaseFileNamePrefix();
+            }
+        }
+        return true;
+    }
+
+    public void releaseFileNamePrefix() {
+        synchronized (PREFIX_UNLOADS_IN_PROGRESS) {
+            List<TableFunctionTable> unloads = PREFIX_UNLOADS_IN_PROGRESS.get(path);
+            if (unloads != null && unloads.removeIf(unload -> unload == this) && unloads.isEmpty()) {
+                PREFIX_UNLOADS_IN_PROGRESS.remove(path);
+            }
+        }
+    }
+
+    // Fails when files that the unload could overwrite already exist, unless "allow_overwrite" is set.
+    private void checkFileNamePrefixNotUsed() throws StarRocksException {
+        if (allowOverwrite) {
+            return;
+        }
+        // A file:// path is a directory that only the BE and CN nodes have to mount for an unload, so a listing on this
+        // FE would look at another directory. The writers on those nodes still fail on a file of the same name.
+        if (path.regionMatches(true, 0, FILE_SCHEME_PREFIX, 0, FILE_SCHEME_PREFIX.length())) {
+            return;
+        }
+        // with partition_by, the files go one directory level down per partition column
+        String pattern = path + "*/".repeat(partitionColumnIDs.map(List::size).orElse(0)) + fileNamePrefix + "*";
+        List<FileStatus> existingFiles;
+        try {
+            // only files can collide with the names the unload writes: a directory such as "orders_archive/" cannot
+            existingFiles = FileSystem.getFileSystem(pattern, properties).globList(pattern, true);
+        } catch (StarRocksException e) {
+            throw new StarRocksException(String.format("failed to check whether files named with %s \"%s\" " +
+                            "already exist under \"%s\": %s. Set \"%s\" = \"true\" to skip the check and overwrite " +
+                            "such files.", PROPERTY_FILE_NAME_PREFIX, fileNamePrefix, path, e.getMessage(),
+                    PROPERTY_ALLOW_OVERWRITE), e);
+        }
+        if (!existingFiles.isEmpty()) {
+            throw new StarRocksException(String.format("%s \"%s\" is already used under \"%s\", for example by " +
+                            "\"%s\". Remove those files, use another prefix or path, or set \"%s\" = \"true\" to " +
+                            "overwrite them.", PROPERTY_FILE_NAME_PREFIX, fileNamePrefix, path,
+                    existingFiles.get(0).getPath(), PROPERTY_ALLOW_OVERWRITE));
+        }
+    }
+
+    // The directories of a location: what follows "scheme://authority", which may hold brackets for an IPv6 host.
+    private static String directoriesOf(String location) {
+        int schemeEnd = location.indexOf("://");
+        if (schemeEnd < 0) {
+            return location;
+        }
+        int directoriesStart = location.indexOf('/', schemeEnd + 3);
+        return directoriesStart < 0 ? "" : location.substring(directoriesStart);
     }
 
     private static class SchemaBuilder {

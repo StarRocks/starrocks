@@ -231,6 +231,50 @@ public class FrontendServiceImplUpdateImmutablePartitionTest {
                 () -> "unexpected error: " + result.getStatus().getError_msgs());
     }
 
+    @Test
+    public void testRefusesUpdateImmutablePartitionWithoutTheLeaderLease() throws Exception {
+        TImmutablePartitionRequest request = newImmutableRequest(4001L);
+        int subPartitions = subPartitionCount();
+
+        FrontendServiceImplCreatePartitionTest.refuseLeaderLeaseOnThisThread();
+        TImmutablePartitionResult result = new FrontendServiceImpl(executeEnv).updateImmutablePartition(request);
+
+        FrontendServiceImplCreatePartitionTest.assertNotLeaderRefusal(result.getStatus(), 4001L);
+        Assertions.assertFalse(result.isSetPartitions());
+        Assertions.assertEquals(subPartitions, subPartitionCount());
+    }
+
+    private static OlapTable immutableTestTable() {
+        Database database = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("immutable_partition_test");
+        return (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable(database.getFullName(), "site_access_random");
+    }
+
+    // Asks to mark every physical partition of the table immutable for a live transaction, which past the leader check
+    // adds a sub-partition.
+    private static TImmutablePartitionRequest newImmutableRequest(long txnId) {
+        new MockUp<GlobalTransactionMgr>() {
+            @Mock
+            public TransactionState getTransactionState(long databaseId, long transactionId) {
+                TransactionState transactionState = new TransactionState();
+                transactionState.setComputeResource(WarehouseManager.DEFAULT_RESOURCE);
+                return transactionState;
+            }
+        };
+        OlapTable olapTable = immutableTestTable();
+        TImmutablePartitionRequest request = new TImmutablePartitionRequest();
+        request.setDb_id(GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("immutable_partition_test").getId());
+        request.setTable_id(olapTable.getId());
+        request.setTxn_id(txnId);
+        request.setPartition_ids(olapTable.getPhysicalPartitions().stream()
+                .map(p -> p.getId()).collect(Collectors.toList()));
+        return request;
+    }
+
+    private static int subPartitionCount() {
+        return immutableTestTable().getPhysicalPartitions().size();
+    }
+
     private static ComputeResource workerGroupResource(long workerGroupId) {
         return new ComputeResource() {
             @Override

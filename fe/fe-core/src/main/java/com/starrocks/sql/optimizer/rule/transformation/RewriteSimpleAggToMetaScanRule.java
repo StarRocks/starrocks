@@ -78,11 +78,18 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
     }
 
     private List<String> calculatePartitionNames(LogicalOlapScanOperator scanOperator) {
-        Set<String> partitionNames = scanOperator.getPartitionNames() != null ?
-                new HashSet<>(scanOperator.getPartitionNames().getPartitionNames()) : new HashSet<>();
+        // Partition lookup ignores case. One partition must be named once, or MetaScan reads it twice.
+        Set<String> partitionNames = new HashSet<>();
+        Table table = scanOperator.getTable();
+        if (scanOperator.getPartitionNames() != null) {
+            boolean temporary = scanOperator.getPartitionNames().isTemp();
+            for (String requested : scanOperator.getPartitionNames().getPartitionNames()) {
+                Partition partition = table.getPartition(requested, temporary);
+                partitionNames.add(partition != null ? partition.getName() : requested);
+            }
+        }
         List<Long> selectedPartitionIds = scanOperator.getSelectedPartitionId() != null ?
                 scanOperator.getSelectedPartitionId() : new ArrayList<>();
-        Table table = scanOperator.getTable();
         for (Long selectedPartitionId : selectedPartitionIds) {
             String partitionName = table.getPartition(selectedPartitionId).getName();
             partitionNames.add(partitionName);
@@ -300,7 +307,11 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
                                 // count()/count(*)
                                 return true;
                             } else {
-                                return arguments.size() == 1 && !arguments.get(0).isConstantNull();
+                                // Only a literal is known not to be NULL. An argument that reads no column but
+                                // is not a literal, such as nullif(upper('a'), 'A'), can be NULL on every row,
+                                // and the row count would then be wrong.
+                                return arguments.size() == 1 && arguments.get(0) instanceof ConstantOperator &&
+                                        !arguments.get(0).isConstantNull();
                             }
                         }
                         return false;
@@ -354,7 +365,12 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
         long total = 0L;
         for (Partition partition : table.getVisiblePartitions()) {
             for (PhysicalPartition physicalPartition : partition.getSubPartitions()) {
-                long visibleVersion = physicalPartition.getVisibleVersion();
+                // Moved since the planning copy: the recheck may re-read the plan's scans at the new version, which a
+                // folded count would not follow. A meta scan is re-read with them.
+                if (table.isPlanningVisibleVersionMoved(physicalPartition)) {
+                    return Optional.empty();
+                }
+                long visibleVersion = table.getVisibleVersionForQuery(physicalPartition);
                 for (Tablet tablet : physicalPartition.getQueryableBaseIndex().getTablets()) {
                     long rowCount = tablet.getRowCountAtVersion(visibleVersion);
                     if (rowCount < 0) {
@@ -375,6 +391,16 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
         LogicalAggregationOperator aggregationOperator = input.getOp().cast();
         LogicalOlapScanOperator scanOperator = input.inputAt(0).inputAt(0).getOp().cast();
         OlapTable table = (OlapTable) scanOperator.getTable();
+        // The folded constant covers whole partitions, but TABLET(...) reads only some of their tablets.
+        List<Long> hintsTabletIds = scanOperator.getHintsTabletIds();
+        if (hintsTabletIds != null && !hintsTabletIds.isEmpty()) {
+            return Optional.empty();
+        }
+        // Before partition prune, PARTITION(...) leaves selectedPartitionId null, which
+        // containsAllPartitions reads as all partitions.
+        if (scanOperator.getSelectedPartitionId() == null && scanOperator.getPartitionNames() != null) {
+            return Optional.empty();
+        }
         if (!containsAllPartitions(table, scanOperator.getSelectedPartitionId())) {
             return Optional.empty();
         }

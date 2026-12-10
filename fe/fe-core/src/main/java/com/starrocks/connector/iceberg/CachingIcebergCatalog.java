@@ -19,11 +19,15 @@ import com.github.benmanes.caffeine.cache.RemovalCause;
 import com.github.benmanes.caffeine.cache.Weigher;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
+import com.google.common.collect.Interner;
+import com.google.common.collect.Interners;
 import com.google.common.collect.Lists;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.common.Config;
 import com.starrocks.common.MetaNotFoundException;
+import com.starrocks.connector.ConnectorMetadataCache;
+import com.starrocks.connector.ConnectorMetadataCache.Kind;
 import com.starrocks.connector.ConnectorMetadataRequestContext;
 import com.starrocks.connector.ConnectorViewDefinition;
 import com.starrocks.connector.PlanMode;
@@ -33,16 +37,19 @@ import com.starrocks.memory.estimate.Estimator;
 import com.starrocks.mysql.MysqlCommand;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
+import org.apache.iceberg.BaseMetastoreTableOperations;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.DeleteFileIndexCache;
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.SnapshotSummary;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.StarRocksIcebergTableScan;
@@ -55,12 +62,12 @@ import org.apache.iceberg.types.Types;
 import org.apache.iceberg.view.View;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.apache.parquet.Strings;
 
-import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -102,13 +109,33 @@ public class CachingIcebergCatalog implements IcebergCatalog {
     private final com.github.benmanes.caffeine.cache.Cache<String, Set<DataFile>> dataFileCache;
     private final com.github.benmanes.caffeine.cache.Cache<String, Set<DeleteFile>> deleteFileCache;
     private final DeleteFileIndexCache deleteFileIndexCache;
-    private final Map<IcebergTableName, Set<String>> metaFileCacheMap = new ConcurrentHashMap<>(); // table -> metadata file paths
+    private final Map<IcebergTableName, Set<String>> metaFileCacheMap = new ConcurrentHashMap<>(); // table -> cache keys
     private final Map<IcebergTableName, Long> tableLatestAccessTime = new ConcurrentHashMap<>();
     private final Map<IcebergTableName, Long> tableLatestRefreshTime = new ConcurrentHashMap<>();
     // Per-table lock strings: avoids catalog-wide serialization during concurrent refresh of different tables.
     private final ConcurrentHashMap<String, String> tableRefreshLockMap = new ConcurrentHashMap<>();
 
-    private final com.github.benmanes.caffeine.cache.LoadingCache<IcebergTableName, Map<String, Partition>> partitionCache;
+    // this catalog's scope in the metadata caches of manifest files, delete file indexes and partition maps; see
+    // ConnectorMetadataCache. Each kind is in a private store sized by the catalog's ratio property, as before,
+    // unless the kind's global FE ratio is above 0 and so puts it in the store all Iceberg catalogs share.
+    private final String cacheScope;
+    private final ConnectorMetadataCache.Store dataFileStore;
+    private final ConnectorMetadataCache.Store deleteFileStore;
+    private final ConnectorMetadataCache.Store deleteFileIndexStore;
+    private final ConnectorMetadataCache.Store partitionStore;
+    // Per-table locks of the partition maps: a load (miss, load, put) and dropping the table's maps run under it, so
+    // an invalidation never misses a load in flight. The load runs outside the store's compute, so a slow partition
+    // scan does not hold the store's internal locks that other tables and catalogs need.
+    // Weakly interned, so a table's lock lives only while a thread holds or waits for it.
+    private final Interner<String> partitionLocks = Interners.newWeakInterner();
+    // partition maps being warmed up in the background, so concurrent misses submit one load, not one per query
+    private final Set<IcebergTableName> warmingPartitions = ConcurrentHashMap.newKeySet();
+
+    static {
+        ConnectorMetadataCache.registerWeigher(Kind.DATA_FILES, CachingIcebergCatalog::weighContentFiles);
+        ConnectorMetadataCache.registerWeigher(Kind.DELETE_FILES, CachingIcebergCatalog::weighContentFiles);
+        ConnectorMetadataCache.registerWeigher(Kind.PARTITIONS, CachingIcebergCatalog::weighPartitionEntry);
+    }
 
     public CachingIcebergCatalog(String catalogName, IcebergCatalog delegate, IcebergCatalogProperties icebergProperties,
                                  ExecutorService executorService) {
@@ -159,82 +186,21 @@ public class CachingIcebergCatalog implements IcebergCatalog {
                         }
                     }
                 });
-        long partitionCacheSize = Math.round(Runtime.getRuntime().maxMemory() *
-                icebergProperties.getIcebergPartitionCacheMemoryUsageRatio());
-        this.partitionCache = newCacheBuilder(icebergProperties.getIcebergMetaCacheTtlSec(), NEVER_CACHE)
-                .executor(executorService)
-                .maximumWeight(partitionCacheSize)
-                .weigher((Weigher<IcebergTableName, Map<String, Partition>>) this::weighPartitionEntry)
-                .build(
-                    new com.github.benmanes.caffeine.cache.CacheLoader<IcebergTableName, Map<String, Partition>>() {
-                        @Override
-                        public Map<String, Partition> load(IcebergTableName key) throws Exception {
-                            ConnectContext context = new ConnectContext();
-                            context.setOnlyReadIcebergCache(true);
-                            Table nativeTable = getTable(context, key.dbName, key.tableName);
-                            IcebergTable icebergTable =
-                                    IcebergTable.builder()
-                                            .setCatalogDBName(key.dbName)
-                                            .setSrTableName(key.tableName)
-                                            .setCatalogTableName(key.tableName)
-                                            .setNativeTable(nativeTable).build();
-                            Map<String, Partition> partitions =
-                                    delegate.getPartitions(icebergTable, key.snapshotId, null);
-                            if (partitions.size() > PARTITION_LOAD_LOG_THRESHOLD) {
-                                // -1 is used by callers as "use current snapshot" (see IcebergCatalog#getPartitions);
-                                // resolve it here so the summary and logged snapshot id reflect the snapshot actually scanned.
-                                Snapshot snapshot = key.snapshotId == -1
-                                        ? nativeTable.currentSnapshot() : nativeTable.snapshot(key.snapshotId);
-                                long loggedSnapshotId = snapshot != null ? snapshot.snapshotId() : key.snapshotId;
-                                Map<String, String> summary =
-                                        (snapshot != null && snapshot.summary() != null)
-                                                ? snapshot.summary() : Collections.emptyMap();
-                                LOG.info("Loaded large iceberg partition set: catalog={}, table={}.{}, snapshot={}, "
-                                                + "partitions={}, dataFiles={}, deleteFiles={}, specs={}, "
-                                                + "partitionFields={}",
-                                        catalogName, key.dbName, key.tableName, loggedSnapshotId,
-                                        partitions.size(),
-                                        summary.getOrDefault(SnapshotSummary.TOTAL_DATA_FILES_PROP, "?"),
-                                        summary.getOrDefault(SnapshotSummary.TOTAL_DELETE_FILES_PROP, "?"),
-                                        nativeTable.specs().size(),
-                                        nativeTable.spec().fields().size());
-                            }
-                            return partitions;
-                        }
-                    });
-        long dataFileCacheSize = Math.round(Runtime.getRuntime().maxMemory() *
-                icebergProperties.getIcebergDataFileCacheMemoryUsageRatio());
-        long deleteFileCacheSize = Math.round(Runtime.getRuntime().maxMemory() *
-                icebergProperties.getIcebergDeleteFileCacheMemoryUsageRatio());
-
-        this.dataFileCache = Caffeine.newBuilder()
-                .executor(executorService)
-                .expireAfterWrite(icebergProperties.getIcebergMetaCacheTtlSec(), SECONDS)
-                .weigher((Weigher<String, Set<DataFile>>) this::weighContentFiles)
-                .maximumWeight(dataFileCacheSize)
-                .removalListener((String key, Set<DataFile> value, RemovalCause cause) -> {
-                    LOG.debug(String.format("Key=%s, Value.size=%d, Cause=%s",
-                            key,
-                            value != null ? value.size() : 0,
-                            cause));
-                })
-                .build();
-        this.deleteFileCache = Caffeine.newBuilder()
-                .executor(executorService)
-                .expireAfterWrite(icebergProperties.getIcebergMetaCacheTtlSec(), SECONDS)
-                .weigher((Weigher<String, Set<DeleteFile>>) this::weighContentFiles)
-                .maximumWeight(deleteFileCacheSize)
-                .removalListener((String key, Set<DeleteFile> value, RemovalCause cause) -> {
-                    LOG.debug(String.format("Key=%s, Value.size=%d, Cause=%s",
-                            key,
-                            value != null ? value.size() : 0,
-                            cause));
-                })
-                .build();
-        // Same budget as the delete file cache: an index references the cached delete files, and is weighed by
-        // what it would keep alive after the delete file cache evicts them.
-        this.deleteFileIndexCache = new DeleteFileIndexCache(icebergProperties.getIcebergMetaCacheTtlSec(),
-                deleteFileCacheSize, executorService, this::estimateContentFilesSize);
+        this.cacheScope = ConnectorMetadataCache.register(catalogName, icebergProperties.getIcebergMetaCacheTtlSec());
+        this.dataFileStore = storeOf(Kind.DATA_FILES, icebergProperties.getIcebergDataFileCacheMemoryUsageRatio());
+        // the index has the same budget as the delete files, in a store of its own, as before
+        this.deleteFileStore =
+                storeOf(Kind.DELETE_FILES, icebergProperties.getIcebergDeleteFileCacheMemoryUsageRatio());
+        this.deleteFileIndexStore =
+                storeOf(Kind.DELETE_FILE_INDEX, icebergProperties.getIcebergDeleteFileCacheMemoryUsageRatio());
+        this.partitionStore = storeOf(Kind.PARTITIONS, icebergProperties.getIcebergPartitionCacheMemoryUsageRatio());
+        this.dataFileCache = new ConnectorMetadataCache.ScopedCache<>(dataFileStore, cacheScope, Kind.DATA_FILES);
+        this.deleteFileCache =
+                new ConnectorMetadataCache.ScopedCache<>(deleteFileStore, cacheScope, Kind.DELETE_FILES);
+        // an index references the cached delete files, and is weighed by what it would keep alive after the delete
+        // file cache evicts them
+        this.deleteFileIndexCache = new DeleteFileIndexCache(deleteFileIndexStore, cacheScope,
+                CachingIcebergCatalog::estimateContentFilesSize);
 
         this.backgroundExecutor = executorService;
     }
@@ -288,9 +254,16 @@ public class CachingIcebergCatalog implements IcebergCatalog {
             return delegate.getTable(connectContext, dbName, tableName);
         }
 
-        if (ConnectContext.get() == null || ConnectContext.get().getCommand() == MysqlCommand.COM_QUERY) {
+        // The background refresh keeps a table in its round only while this time is within
+        // background_refresh_metadata_time_secs_since_last_access_secs, so every user statement that reads the
+        // table has to record it. That includes a server-side prepared statement, which reaches the FE as
+        // COM_STMT_EXECUTE rather than COM_QUERY.
+        ConnectContext context = ConnectContext.get();
+        if (context == null || context.getCommand() == MysqlCommand.COM_QUERY
+                || context.getCommand() == MysqlCommand.COM_STMT_EXECUTE) {
             tableLatestAccessTime.put(icebergTableName, System.currentTimeMillis());
         }
+        evictIfMetadataLost(icebergTableName);
         try {
             if (shouldOnlyReadCache(connectContext)) {
                 Table cachedTable = tables.getIfPresent(icebergTableName);
@@ -309,10 +282,37 @@ public class CachingIcebergCatalog implements IcebergCatalog {
         }
     }
 
-    // do not cache if jwt or oauth2 is used AND it is a REST Catalog.
+    // A refresh that finds the table dropped clears the shared operations' metadata, and once refreshed again while
+    // the table is still missing, current() stays null for good. Drop such an entry so the table is loaded again.
+    private void evictIfMetadataLost(IcebergTableName key) {
+        Table cachedTable = tables.getIfPresent(key);
+        if (cachedTable instanceof HasTableOperations hasOps
+                && hasOps.operations() instanceof BaseMetastoreTableOperations ops
+                && ops.currentMetadataLocation() == null
+                && tables.asMap().remove(key, cachedTable)) {
+            LOG.warn("Evicted cached iceberg table {}.{}.{}: it lost its metadata to a refresh that did not find it",
+                    catalogName, key.dbName, key.tableName);
+        } else if (hasLostCurrentSnapshot(cachedTable) && tables.asMap().remove(key, cachedTable)) {
+            LOG.warn("Evicted cached iceberg table {}.{}.{}: its current snapshot is gone after a failed lazy " +
+                    "snapshot load", catalogName, key.dbName, key.tableName);
+        }
+    }
+
+    // A REST catalog in snapshot-loading-mode=refs loads the snapshot history on first use. When that load
+    // returns a list without the current snapshot, Iceberg has already replaced the snapshot map before its
+    // validation throws, so the shared metadata keeps a main branch whose snapshot it can no longer resolve.
+    static boolean hasLostCurrentSnapshot(Table table) {
+        if (!(table instanceof HasTableOperations hasOps) || hasOps.operations() == null) {
+            return false;
+        }
+        TableMetadata metadata = hasOps.operations().current();
+        return metadata != null && metadata.ref(SnapshotRef.MAIN_BRANCH) != null && metadata.currentSnapshot() == null;
+    }
+
+    // do not cache if it is a REST Catalog that forwards the session's JWT, as the loaded table is per user.
     private boolean tableCacheAllowed(ConnectContext connectContext) {
         return icebergProperties.isEnableIcebergTableCache() &&
-                (Strings.isNullOrEmpty(connectContext.getAuthToken()) || !(delegate instanceof IcebergRESTCatalog));
+                !(delegate instanceof IcebergRESTCatalog restCatalog && restCatalog.forwardsSessionToken(connectContext));
     }
 
     private Table recordLoadTime(Table table) {
@@ -391,6 +391,8 @@ public class CachingIcebergCatalog implements IcebergCatalog {
             throws StarRocksConnectorException {
         delegate.renameTable(connectContext, dbName, tblName, newTblName);
         invalidateCache(new IcebergTableName(dbName, tblName));
+        // a table that had the new name before, dropped by another engine, may still be cached under it
+        invalidateCache(new IcebergTableName(dbName, newTblName));
     }
 
     @Override
@@ -420,12 +422,93 @@ public class CachingIcebergCatalog implements IcebergCatalog {
         return delegate.getView(connectContext, dbName, viewName);
     }
 
+    // Loads from the caller's table, not from a fresh lookup by name: a background refresh may already have
+    // replaced the cached table with a newer version whose metadata no longer has key's snapshot (expired, or
+    // the table was dropped and re-created), and the planning query would then fail on its own snapshot.
+    private Map<String, Partition> loadPartitions(IcebergTableName key, Table nativeTable) {
+        IcebergTable icebergTable =
+                IcebergTable.builder()
+                        .setCatalogDBName(key.dbName)
+                        .setSrTableName(key.tableName)
+                        .setCatalogTableName(key.tableName)
+                        .setNativeTable(nativeTable).build();
+        Map<String, Partition> partitions =
+                delegate.getPartitions(icebergTable, key.snapshotId, null);
+        if (partitions.size() > PARTITION_LOAD_LOG_THRESHOLD) {
+            // -1 is used by callers as "use current snapshot" (see IcebergCatalog#getPartitions);
+            // resolve it here so the summary and logged snapshot id reflect the snapshot actually scanned.
+            Snapshot snapshot = key.snapshotId == -1
+                    ? nativeTable.currentSnapshot() : nativeTable.snapshot(key.snapshotId);
+            long loggedSnapshotId = snapshot != null ? snapshot.snapshotId() : key.snapshotId;
+            Map<String, String> summary =
+                    (snapshot != null && snapshot.summary() != null)
+                            ? snapshot.summary() : Collections.emptyMap();
+            LOG.info("Loaded large iceberg partition set: catalog={}, table={}.{}, snapshot={}, "
+                            + "partitions={}, dataFiles={}, deleteFiles={}, specs={}, "
+                            + "partitionFields={}",
+                    catalogName, key.dbName, key.tableName, loggedSnapshotId,
+                    partitions.size(),
+                    summary.getOrDefault(SnapshotSummary.TOTAL_DATA_FILES_PROP, "?"),
+                    summary.getOrDefault(SnapshotSummary.TOTAL_DELETE_FILES_PROP, "?"),
+                    nativeTable.specs().size(),
+                    nativeTable.spec().fields().size());
+        }
+        return partitions;
+    }
+
+    private static ConnectorMetadataCache.Store storeOf(Kind kind, double catalogRatio) {
+        return ConnectorMetadataCache.storeOf(kind, catalogRatio);
+    }
+
+    // the distinct stores this catalog's entries are in
+    private static Set<ConnectorMetadataCache.Store> distinct(ConnectorMetadataCache.Store... stores) {
+        Set<ConnectorMetadataCache.Store> result = Collections.newSetFromMap(new IdentityHashMap<>());
+        result.addAll(Arrays.asList(stores));
+        return result;
+    }
+
+    private Set<ConnectorMetadataCache.Store> stores() {
+        return distinct(dataFileStore, deleteFileStore, deleteFileIndexStore, partitionStore);
+    }
+
+    private String partitionLock(IcebergTableName table) {
+        return partitionLocks.intern(
+                table.dbName.toLowerCase(Locale.ROOT) + "." + table.tableName.toLowerCase(Locale.ROOT));
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Partition> getCachedPartitions(IcebergTableName key, Table nativeTable) {
+        Object cached = partitionStore.getIfPresent(cacheScope, Kind.PARTITIONS, key);
+        if (cached != null) {
+            return (Map<String, Partition>) cached;
+        }
+        synchronized (partitionLock(key)) {
+            cached = partitionStore.getIfPresent(cacheScope, Kind.PARTITIONS, key);
+            if (cached == null) {
+                cached = loadPartitions(key, nativeTable);
+                partitionStore.put(cacheScope, Kind.PARTITIONS, key, cached);
+            }
+            return (Map<String, Partition>) cached;
+        }
+    }
+
+    // Drops the cached partition maps of every snapshot of the table, after a load in flight has published its map.
+    private void invalidatePartitions(IcebergTableName table) {
+        synchronized (partitionLock(table)) {
+            partitionStore.invalidateIf(cacheScope, Kind.PARTITIONS, key -> {
+                IcebergTableName cachedKey = (IcebergTableName) key;
+                return cachedKey.dbName.equalsIgnoreCase(table.dbName)
+                        && cachedKey.tableName.equalsIgnoreCase(table.tableName);
+            });
+        }
+    }
+
     @Override
     public Map<String, Partition> getPartitions(IcebergTable icebergTable, long snapshotId,
                                                 ExecutorService executorService) {
         IcebergTableName key =
                 new IcebergTableName(icebergTable.getCatalogDBName(), icebergTable.getCatalogTableName(), snapshotId);
-        return partitionCache.get(key);
+        return getCachedPartitions(key, icebergTable.getNativeTable());
     }
 
     @Override
@@ -439,10 +522,27 @@ public class CachingIcebergCatalog implements IcebergCatalog {
             long snapshotId = requestContext.getSnapshotId();
             IcebergTableName key =
                     new IcebergTableName(icebergTable.getCatalogDBName(), icebergTable.getCatalogTableName(), snapshotId);
-            Map<String, Partition> cacheValue = partitionCache.getIfPresent(key);
+            Object cacheValue = partitionStore.getIfPresent(cacheScope, Kind.PARTITIONS, key);
             if (cacheValue == null) {
                 try {
-                    backgroundExecutor.submit(() -> partitionCache.refresh(key));
+                    if (warmingPartitions.add(key)) {
+                        try {
+                            backgroundExecutor.submit(() -> {
+                                try {
+                                    getCachedPartitions(key, icebergTable.getNativeTable());
+                                } catch (Exception e) {
+                                    // nobody reads the future, so report the failure here
+                                    LOG.warn("Failed to load iceberg partitions of {}.{}.{} at snapshot {} in background",
+                                            catalogName, key.dbName, key.tableName, key.snapshotId, e);
+                                } finally {
+                                    warmingPartitions.remove(key);
+                                }
+                            });
+                        } catch (RejectedExecutionException e) {
+                            warmingPartitions.remove(key);
+                            throw e;
+                        }
+                    }
                     return null;
                 } catch (RejectedExecutionException e) {
                     // The connector was shut down while this query was in flight; load synchronously instead.
@@ -469,9 +569,11 @@ public class CachingIcebergCatalog implements IcebergCatalog {
 
     private void refreshTableUnderLock(String dbName, String tableName, ConnectContext ctx, ExecutorService executorService) {
         IcebergTableName icebergTableName = new IcebergTableName(dbName, tableName);
-        Table cachedTable = tables.getIfPresent(icebergTableName);
+        // Read quietly: on an entry past refreshAfterWrite a plain read starts Caffeine's own reload, which
+        // replaces the entry under this refresh and makes replaceCachedTable drop it from the cache.
+        Table cachedTable = tables.policy().getIfPresentQuietly(icebergTableName);
         if (cachedTable == null) {
-            partitionCache.invalidate(icebergTableName);
+            invalidatePartitions(icebergTableName);
         } else {
             BaseTable currentTable = (BaseTable) cachedTable;
             BaseTable updateTable = (BaseTable) delegate.getTable(ctx, dbName, tableName);
@@ -526,10 +628,31 @@ public class CachingIcebergCatalog implements IcebergCatalog {
         if (tables.asMap().replace(key, currentTable, updatedTable)) {
             return true;
         }
+        // The entry moved on while this refresh loaded the table. If it now holds the metadata this refresh
+        // loaded, hold on to it: a concurrent load (for instance Caffeine's refreshAfterWrite triggered by a
+        // query that started before this refresh) landed on the same state, so the cache is up to date and
+        // invalidating it would drop a table that is in use and make the next query load it again.
+        Table entryNow = tables.policy().getIfPresentQuietly(key);
+        if (entryNow != null && sameMetadataLocation(entryNow, updatedTable)) {
+            return true;
+        }
         tables.invalidate(key);
         LOG.info("Skip refreshing iceberg caching catalog table {}.{}: cache entry was invalidated or " +
                 "replaced concurrently, invalidate it to reload on next access", key.dbName, key.tableName);
         return false;
+    }
+
+    private static boolean sameMetadataLocation(Table a, Table b) {
+        String location = metadataLocation(a);
+        return location != null && location.equals(metadataLocation(b));
+    }
+
+    private static String metadataLocation(Table table) {
+        if (!(table instanceof HasTableOperations hasOps) || hasOps.operations() == null
+                || hasOps.operations().current() == null) {
+            return null;
+        }
+        return hasOps.operations().current().metadataFileLocation();
     }
 
     private boolean refreshTable(BaseTable currentTable, BaseTable updatedTable,
@@ -548,14 +671,16 @@ public class CachingIcebergCatalog implements IcebergCatalog {
             return false;
         }
 
-        partitionCache.invalidate(baseIcebergTableName);
-        partitionCache.get(updatedIcebergTableName);
+        synchronized (partitionLock(baseIcebergTableName)) {
+            partitionStore.invalidate(cacheScope, Kind.PARTITIONS, baseIcebergTableName);
+        }
+        getCachedPartitions(updatedIcebergTableName, updatedTable);
 
         TableMetadata updatedTableMetadata = updatedTable.operations().current();
         List<ManifestFile> manifestFiles = updatedTable.currentSnapshot().dataManifests(updatedTable.io()).stream()
                 .filter(f -> updatedTableMetadata.snapshot(f.snapshotId()) != null)
                 .filter(f -> updatedTableMetadata.snapshot(f.snapshotId()).timestampMillis() > latestRefreshTime)
-                .filter(f -> dataFileCache.getIfPresent(f.path()) == null)
+                .filter(f -> dataFileCache.getIfPresent(StarRocksIcebergTableScan.manifestEntriesCacheKey(f)) == null)
                 .filter(f -> f.hasAddedFiles() || f.hasExistingFiles())
                 .filter(f -> f.length() >= icebergProperties.getRefreshIcebergManifestMinLength())
                 .collect(Collectors.toList());
@@ -601,7 +726,7 @@ public class CachingIcebergCatalog implements IcebergCatalog {
     public void invalidatePartitionCache(String dbName, String tableName) {
         // will invalidate all snapshots of this table
         IcebergTableName key = new IcebergTableName(dbName, tableName);
-        partitionCache.invalidate(key);
+        invalidatePartitions(key);
     }
 
     @Override
@@ -612,6 +737,7 @@ public class CachingIcebergCatalog implements IcebergCatalog {
 
     @Override
     public void shutdown() {
+        ConnectorMetadataCache.unregister(cacheScope, stores());
         delegate.shutdown();
     }
 
@@ -624,7 +750,8 @@ public class CachingIcebergCatalog implements IcebergCatalog {
     private void invalidateCache(IcebergTableName key) {
         tables.invalidate(key);
         // will invalidate all snapshots of this table
-        partitionCache.invalidate(key);
+        invalidatePartitions(key);
+        deleteFileIndexCache.invalidate(key);
         tableLatestAccessTime.remove(key);
         tableLatestRefreshTime.remove(key);
 
@@ -633,7 +760,6 @@ public class CachingIcebergCatalog implements IcebergCatalog {
             dataFileCache.invalidateAll(paths);
             deleteFileCache.invalidateAll(paths);
         }
-        deleteFileIndexCache.invalidate(key);
     }
 
     @VisibleForTesting
@@ -673,13 +799,43 @@ public class CachingIcebergCatalog implements IcebergCatalog {
         return newCacheBuilder(expiresAfterWriteSec, refreshInterval).maximumSize(maximumSize);
     }
 
+    // Read-only view; null unless all live entries are cached under the scan planner's manifest key. In constant
+    // time: the caller checks each file's spec while it counts them, within its deadline.
+    Set<DataFile> cachedPartitionStatsFiles(ManifestFile manifest) {
+        return completeCachedDataFiles(manifest);
+    }
+
+    // Whether all live entries of the data manifest are cached, in constant time.
+    boolean holdsCachedDataFiles(ManifestFile manifest) {
+        return completeCachedDataFiles(manifest) != null;
+    }
+
+    // Read-only view of a delete manifest's cached files; null unless all its live entries are cached.
+    Set<DeleteFile> cachedDeleteFiles(ManifestFile manifest) {
+        return completeCachedFiles(deleteFileCache, manifest);
+    }
+
+    // The cached data files of this manifest, or null unless its live file count is known and matches the entry.
+    private Set<DataFile> completeCachedDataFiles(ManifestFile manifest) {
+        return completeCachedFiles(dataFileCache, manifest);
+    }
+
+    private static <F> Set<F> completeCachedFiles(com.github.benmanes.caffeine.cache.Cache<String, Set<F>> cache,
+                                                  ManifestFile manifest) {
+        Set<F> files = cache.getIfPresent(StarRocksIcebergTableScan.manifestEntriesCacheKey(manifest));
+        Integer added = manifest.addedFilesCount();
+        Integer existing = manifest.existingFilesCount();
+        if (files == null || added == null || existing == null || files.size() != (long) added + existing) {
+            return null;
+        }
+        return files;
+    }
+
     // Returns the cached data files of this manifest whose locations are in `locations`, or null unless the
     // manifest is cached completely (its live file count is known and matches the cached entry).
     public Map<String, DataFile> findCachedDataFiles(ManifestFile manifest, Set<String> locations) {
-        Set<DataFile> files = dataFileCache.getIfPresent(manifest.path());
-        Integer added = manifest.addedFilesCount();
-        Integer existing = manifest.existingFilesCount();
-        if (files == null || added == null || existing == null || files.size() != added + existing) {
+        Set<DataFile> files = completeCachedDataFiles(manifest);
+        if (files == null) {
             return null;
         }
         Map<String, DataFile> found = new HashMap<>();
@@ -747,22 +903,8 @@ public class CachingIcebergCatalog implements IcebergCatalog {
         }
     }
 
-    private List<List<String>> getAllCachedPartitionNames() {
-        List<List<String>> ans = new ArrayList<>();
-        for (Map<String, Partition> kv : partitionCache.asMap().values()) {
-            ans.add(new ArrayList<>(kv.keySet()));
-        }
-        return ans;
-    }
-
-    private int weighContentFiles(String key, Set<? extends ContentFile<?>> files) {
-        long size = Estimator.estimate(key);
-        size += estimateContentFilesSize(files);
-        if (size > Integer.MAX_VALUE) {
-            LOG.warn("ContentFile cache entry size for key {} is too large: {} bytes", key, size);
-            return Integer.MAX_VALUE;
-        }
-        return (int) size;
+    private static long weighContentFiles(Object key, Object files) {
+        return Estimator.estimate(key) + estimateContentFilesSize((Set<? extends ContentFile<?>>) files);
     }
 
 
@@ -811,16 +953,12 @@ public class CachingIcebergCatalog implements IcebergCatalog {
 
     // Each entry holds a whole table's partition map, which is unbounded in bytes (a table can have
     // millions of partitions). Sample the partition values so weighing stays cheap on large maps.
-    private int weighPartitionEntry(IcebergTableName key, Map<String, Partition> partitions) {
-        long size = Estimator.estimate(key) + Estimator.estimate(partitions, 3);
-        if (size > Integer.MAX_VALUE) {
-            LOG.warn("Partition cache entry size for key {} is too large: {} bytes", key, size);
-            return Integer.MAX_VALUE;
-        }
-        return (int) size;
+    private static long weighPartitionEntry(Object key, Object partitions) {
+        return Estimator.estimate(key) + Estimator.estimate(partitions, 3);
     }
 
-    private long estimateContentFilesSize(Set<? extends ContentFile<?>> files) {
+    @SuppressWarnings("unchecked")
+    private static long estimateContentFilesSize(Set<? extends ContentFile<?>> files) {
         if (files == null || files.isEmpty()) {
             return 0L;
         }
@@ -841,26 +979,16 @@ public class CachingIcebergCatalog implements IcebergCatalog {
 
     public Map<String, Long> estimateCount() {
         Map<String, Long> counter = new HashMap<>();
-        List<List<String>> partitionNames = getAllCachedPartitionNames();
         counter.put("Database", databases.estimatedSize());
         counter.put("Table", tables.estimatedSize());
-        counter.put("TableSnapshot", tables.asMap().values()
-                .stream()
-                .mapToLong(this::countSnapshotsSafe)
-                .sum());
-        counter.put("PartitionNames", partitionNames
-                .stream()
-                .mapToLong(List::size)
-                .sum());
-        counter.put("ManifestOfDataFile", dataFileCache.asMap().values()
-                .stream()
-                .mapToLong(Set::size)
-                .sum());
-        counter.put("ManifestOfDeleteFile", deleteFileCache.asMap().values()
-                .stream()
-                .mapToLong(Set::size)
-                .sum());
+        counter.put("PartitionNames", stats(partitionStore, Kind.PARTITIONS).items());
+        counter.put("ManifestOfDataFile", stats(dataFileStore, Kind.DATA_FILES).items());
+        counter.put("ManifestOfDeleteFile", stats(deleteFileStore, Kind.DELETE_FILES).items());
         return counter;
+    }
+
+    private ConnectorMetadataCache.Stats stats(ConnectorMetadataCache.Store store, Kind kind) {
+        return store.stats(cacheScope, kind);
     }
 
     // The partition, data file and delete file caches report their weigher ledger, so sys.fe_memory_usage
@@ -871,9 +999,9 @@ public class CachingIcebergCatalog implements IcebergCatalog {
     @Override
     public long estimateSize() {
         return estimateTableCacheSize() +
-                weightedSize(partitionCache) +
-                weightedSize(dataFileCache) +
-                weightedSize(deleteFileCache) +
+                stats(partitionStore, Kind.PARTITIONS).weight() +
+                stats(dataFileStore, Kind.DATA_FILES).weight() +
+                stats(deleteFileStore, Kind.DELETE_FILES).weight() +
                 Estimator.estimate(databases.asMap(), 10) +
                 Estimator.estimate(metaFileCacheMap, 10) +
                 Estimator.estimate(tableLatestAccessTime, 10) +
@@ -887,23 +1015,5 @@ public class CachingIcebergCatalog implements IcebergCatalog {
             size += Estimator.estimate(entry.getKey()) + weighPrivateTableState(entry.getValue());
         }
         return size;
-    }
-
-    private static long weightedSize(com.github.benmanes.caffeine.cache.Cache<?, ?> cache) {
-        // Weights are applied by Caffeine's maintenance, which may still be queued on the executor.
-        cache.cleanUp();
-        return cache.policy().eviction().map(e -> e.weightedSize().orElse(0L)).orElse(0L);
-    }
-
-    private long countSnapshotsSafe(Table table) {
-        if (!(table instanceof BaseTable)) {
-            return 0;
-        }
-        BaseTable baseTable = (BaseTable) table;
-        TableOperations ops = baseTable.operations();
-        if (ops == null || ops.current() == null || ops.current().snapshots() == null) {
-            return 0;
-        }
-        return ops.current().snapshots().size();
     }
 }

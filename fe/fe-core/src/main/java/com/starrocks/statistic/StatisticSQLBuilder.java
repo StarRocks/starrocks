@@ -337,13 +337,28 @@ public class StatisticSQLBuilder {
         return Joiner.on(" UNION ALL ").join(querySQL);
     }
 
+    // Every (partition, column) row of the given columns, the newest per pair (see the dedup rationale of
+    // QUERY_EXTERNAL_FULL_STATISTIC_V2_TEMPLATE), ordered so that the rows of one column come in partition_name
+    // order. LIMIT bounds what a table with very many partitions sends to the FE.
+    public static String buildQueryExternalPartitionSummarySQL(String tableUUID, List<String> columnNames, long limit) {
+        return "SELECT partition_name, column_name, row_count, null_count, cast(hll_cardinality(ndv) as bigint), min, max"
+                + " FROM (SELECT *, row_number() over ("
+                + " partition by partition_name, column_name order by update_time desc) as rn"
+                + " FROM " + EXTERNAL_FULL_STATISTICS_TABLE_NAME
+                + " WHERE " + buildTableUUIDInPredicate(tableUUID)
+                + " and column_name in (" + quotedInList(columnNames) + ")) dedup_t"
+                + " WHERE rn = 1"
+                + " ORDER BY column_name, partition_name"
+                + " LIMIT " + limit;
+    }
+
     // external_column_statistics / external_histogram_statistics store table_uuid hashed
     // (StatisticUtils.hashTableUuidForPkStorage) to keep the PRIMARY KEY within BE's
     // primary_key_limit_size. Matching on both the hashed and the raw value keeps historical
     // rows (written before this hashing was introduced) visible until they naturally age out.
     // tableUUID is derived from catalog/db/table names (Table.getUUID()), so it must be escaped
     // like any other untrusted value before being embedded into a string literal.
-    private static String buildTableUUIDInPredicate(String tableUUID) {
+    static String buildTableUUIDInPredicate(String tableUUID) {
         String hash = escapeForDoubleQuotedSqlString(StatisticUtils.hashTableUuidForPkStorage(tableUUID));
         String raw = escapeForDoubleQuotedSqlString(tableUUID);
         return "table_uuid in (\"" + hash + "\", \"" + raw + "\")";
@@ -479,6 +494,33 @@ public class StatisticSQLBuilder {
                 .map(c -> "'" + SqlUtils.escapeSqlString(c) + "'").collect(Collectors.joining(", "));
         return "delete from " + StatsConstants.EXTERNAL_HISTOGRAM_STATISTICS_TABLE_NAME +
                 " where table_uuid = '" + SqlUtils.escapeSqlString(rawTableUUID) + "' and column_name in (" + columnsIn + ")";
+    }
+
+    // Existence checks run before the raw-keyed cleanups above, over exactly the same rows. In shared-data mode the
+    // external statistics tables are UNIQUE KEY, where every DELETE adds a delete-predicate rowset to every tablet
+    // whether or not it matches anything, and those rowsets can only be cleared by compacting the tablet from its
+    // base rowset. Issuing the cleanup DELETE after every collection therefore keeps forcing rewrites of the whole
+    // statistics table even once no raw-keyed rows are left, so the DELETE is issued only when one exists.
+    // The filter is on key columns only, led by table_uuid, so the lookup reads very little.
+    public static String buildExistsExternalStatRawPartitionsSQL(String rawTableUUID, List<String> partitionNames,
+                                                                 List<String> columnNames) {
+        String partitionsIn = partitionNames.stream()
+                .map(p -> "'" + SqlUtils.escapeSqlString(p) + "'").collect(Collectors.joining(", "));
+        String columnsIn = columnNames.stream()
+                .map(c -> "'" + SqlUtils.escapeSqlString(c) + "'").collect(Collectors.joining(", "));
+        return "SELECT 1 FROM " + StatsConstants.STATISTICS_DB_NAME + "." + EXTERNAL_FULL_STATISTICS_TABLE_NAME +
+                " WHERE TABLE_UUID = '" + SqlUtils.escapeSqlString(rawTableUUID) + "'" +
+                " AND PARTITION_NAME IN (" + partitionsIn + ")" +
+                " AND COLUMN_NAME IN (" + columnsIn + ") LIMIT 1";
+    }
+
+    public static String buildExistsExternalHistogramRawColumnsSQL(String rawTableUUID, List<String> columnNames) {
+        String columnsIn = columnNames.stream()
+                .map(c -> "'" + SqlUtils.escapeSqlString(c) + "'").collect(Collectors.joining(", "));
+        return "SELECT 1 FROM " + StatsConstants.STATISTICS_DB_NAME + "." +
+                StatsConstants.EXTERNAL_HISTOGRAM_STATISTICS_TABLE_NAME +
+                " WHERE TABLE_UUID = '" + SqlUtils.escapeSqlString(rawTableUUID) + "'" +
+                " AND COLUMN_NAME IN (" + columnsIn + ") LIMIT 1";
     }
 
     public static String buildDropExternalStatSQL(String catalogName, String dbName, String tableName) {

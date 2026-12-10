@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include <stdexcept>
+#include <vector>
 
 #include "column/array_column.h"
 #include "column/column_helper.h"
@@ -31,8 +32,6 @@ namespace {
 GeoColumnDescriptor descriptor(GeoLogicalTypePB kind = GEO_LOGICAL_TYPE_GEOGRAPHY) {
     GeoColumnDescriptor desc;
     desc.type.logical_type = kind;
-    desc.type.coordinate_system =
-            kind == GEO_LOGICAL_TYPE_GEOGRAPHY ? GEO_COORDINATE_SYSTEM_SPHERICAL : GEO_COORDINATE_SYSTEM_CARTESIAN;
     desc.type.edge_algorithm =
             kind == GEO_LOGICAL_TYPE_GEOGRAPHY ? GEO_EDGE_ALGORITHM_SPHERICAL : GEO_EDGE_ALGORITHM_PLANAR;
     desc.type.crs = "OGC:CRS84";
@@ -191,16 +190,19 @@ TEST(GeoColumnTest, InspectionAndDescriptorAfterMutations) {
     EXPECT_EQ(GEO_LOGICAL_TYPE_GEOMETRY, column->descriptor().type.logical_type);
 }
 
-TEST(GeoColumnTest, SelfAppendAndIndependentClone) {
+TEST(GeoColumnTest, AppendFromCloneAndIndependentClone) {
     auto column = GeoColumn::create(descriptor());
     column->append_wkb(Slice(point()));
     column->append_wkb(column->get_wkb(0));
-    column->append(*column);
+    // Appending a column to itself is not supported; go through an independent clone.
+    auto source = column->clone();
+    column->append(*source);
     EXPECT_EQ(4, column->size());
+    source = column->clone();
     const uint32_t indexes[] = {3, 0};
-    column->append_selective(*column, indexes, 0, 2);
+    column->append_selective(*source, indexes, 0, 2);
     EXPECT_EQ(6, column->size());
-    column->append_value_multiple_times(*column, 0, 2);
+    column->append_value_multiple_times(*source, 0, 2);
     auto slice = column->get_wkb(0);
     column->append_value_multiple_times(&slice, 2);
     EXPECT_EQ(10, column->size());
@@ -210,13 +212,28 @@ TEST(GeoColumnTest, SelfAppendAndIndependentClone) {
     EXPECT_EQ(10, copy->size());
 }
 
-TEST(GeoColumnTest, CopyRejectsDescriptorChangesWithoutSqlCoercion) {
+#ifndef NDEBUG
+TEST(GeoColumnDeathTest, CopyRejectsDescriptorChangesWithoutSqlCoercion) {
+    testing::FLAGS_gtest_death_test_style = "threadsafe";
     auto column = GeoColumn::create(descriptor());
     auto other = GeoColumn::create(descriptor(GEO_LOGICAL_TYPE_GEOMETRY));
     other->append_wkb(Slice(point()));
-    EXPECT_THROW(column->append(*other), std::invalid_argument);
+    EXPECT_DEATH(column->append(*other), "descriptor mismatch");
     EXPECT_EQ(0, column->size());
 }
+
+TEST(GeoColumnDeathTest, RejectsSelfAppend) {
+    testing::FLAGS_gtest_death_test_style = "threadsafe";
+    auto column = GeoColumn::create(descriptor());
+    column->append_wkb(Slice(point()));
+    const uint32_t indexes[] = {0};
+    EXPECT_DEATH(column->append(*column), "self append");
+    EXPECT_DEATH(column->append_selective(*column, indexes, 0, 1), "self append");
+    EXPECT_DEATH(column->append_value_multiple_times(*column, 0, 1), "self append");
+    EXPECT_DEATH(column->update_rows(*column, indexes), "self append");
+    EXPECT_EQ(1, column->size());
+}
+#endif
 
 TEST(GeoColumnTest, CopiesCheckSemanticType) {
     auto desc = descriptor(GEO_LOGICAL_TYPE_GEOMETRY);
@@ -247,13 +264,16 @@ TEST(GeoColumnTest, CopiesCheckSemanticType) {
         EXPECT_EQ(point(), destination->get_wkb(destination->size() - 1).to_string());
     }
 
+#ifndef NDEBUG
     // An untyped column must never acquire semantic identity from its input.
+    testing::FLAGS_gtest_death_test_style = "threadsafe";
     auto untyped = GeoColumn::create();
-    EXPECT_THROW(untyped->append(*source), std::invalid_argument);
+    EXPECT_DEATH(untyped->append(*source), "descriptor mismatch");
     auto other_crs = type;
     other_crs.geo_type->crs = "custom:other";
     auto incompatible = GeoColumn::create(other_crs, 0);
-    EXPECT_THROW(incompatible->append(*source), std::invalid_argument);
+    EXPECT_DEATH(incompatible->append(*source), "descriptor mismatch");
+#endif
 
     // Populated destinations of the same type accept further copies.
     auto raw = GeoColumn::create(type, 0);
@@ -263,7 +283,7 @@ TEST(GeoColumnTest, CopiesCheckSemanticType) {
     EXPECT_EQ(2, raw->size());
 }
 
-TEST(GeoColumnTest, ZeroCountCopiesCheckTypeOnly) {
+TEST(GeoColumnTest, ZeroCountCopiesAreNoOps) {
     for (auto kind : {GEO_LOGICAL_TYPE_GEOGRAPHY, GEO_LOGICAL_TYPE_GEOMETRY}) {
         auto desc = descriptor(kind);
         const auto primitive = kind == GEO_LOGICAL_TYPE_GEOGRAPHY ? TYPE_GEOGRAPHY : TYPE_GEOMETRY;
@@ -312,7 +332,8 @@ TEST(GeoColumnTest, ZeroCountCopiesCheckTypeOnly) {
                     else
                         incompatible.type = {};
                     auto target = GeoColumn::create(incompatible);
-                    EXPECT_THROW(copy(*target, *source), std::invalid_argument) << mismatch;
+                    // A zero-count copy returns before looking at the source at all.
+                    copy(*target, *source);
                     EXPECT_EQ(incompatible, target->descriptor());
                     EXPECT_EQ(0, target->size());
                 }
@@ -349,7 +370,78 @@ TEST(GeoColumnTest, UnsupportedPathsDoNotFallBackToBinary) {
     EXPECT_THROW(geometry->put_mysql_row_buffer(nullptr, 0), std::runtime_error);
     auto untyped = GeoColumn::create();
     EXPECT_THROW(untyped->put_mysql_row_buffer(nullptr, 0), std::runtime_error);
-    EXPECT_FALSE(column->append_strings(nullptr, 0));
+}
+
+TEST(GeoColumnTest, AppendStringsTakesRawWkb) {
+    const auto p = point();
+    const auto e = empty_collection();
+    const std::vector<Slice> values = {Slice(p), Slice(e), Slice()};
+
+    auto geo = GeoColumn::create(descriptor(GEO_LOGICAL_TYPE_GEOMETRY));
+    ASSERT_TRUE(geo->append_strings(values.data(), values.size()));
+    // Two adjacent slices over one buffer, as a plain page hands them over.
+    const std::string both = p + e;
+    const Slice continuous[] = {Slice(both.data(), p.size()), Slice(both.data() + p.size(), e.size())};
+    ASSERT_TRUE(geo->append_continuous_strings(continuous, 2));
+    ASSERT_EQ(5, geo->size());
+    EXPECT_EQ(p, geo->get_wkb(0).to_string());
+    EXPECT_EQ(e, geo->get_wkb(1).to_string());
+    EXPECT_EQ(0, geo->get_wkb(2).size);
+    EXPECT_EQ(p, geo->get_wkb(3).to_string());
+    EXPECT_EQ(e, geo->get_wkb(4).to_string());
+    EXPECT_EQ(descriptor(GEO_LOGICAL_TYPE_GEOMETRY), geo->descriptor());
+    EXPECT_TRUE(geo->append_strings(nullptr, 0));
+    EXPECT_TRUE(geo->append_continuous_strings(nullptr, 0));
+    EXPECT_EQ(5, geo->size());
+
+    // Through the generic Column interface, a NullableColumn over a GeoColumn appends non-NULL rows.
+    auto nullable = NullableColumn::create(GeoColumn::create(descriptor()), NullColumn::create());
+    Column& column = *nullable;
+    ASSERT_TRUE(column.append_strings(values));
+    ASSERT_EQ(3, column.size());
+    for (size_t i = 0; i < values.size(); ++i) {
+        EXPECT_FALSE(column.is_null(i));
+    }
+    const auto& data = static_cast<const GeoColumn&>(*nullable->data_column());
+    EXPECT_EQ(p, data.get_wkb(0).to_string());
+    EXPECT_EQ(e, data.get_wkb(1).to_string());
+    EXPECT_EQ(descriptor(), data.descriptor());
+}
+
+TEST(GeoColumnTest, IsGeoAndBuildSlices) {
+    const auto p = point();
+    const auto e = empty_collection();
+    auto geo = GeoColumn::create(descriptor(GEO_LOGICAL_TYPE_GEOMETRY));
+    EXPECT_TRUE(geo->is_geo());
+    EXPECT_FALSE(geo->is_binary());
+    EXPECT_FALSE(BinaryColumn::create()->is_geo());
+
+    Buffer<Slice> slices;
+    geo->build_slices(slices);
+    EXPECT_TRUE(slices.empty());
+
+    geo->append_wkb(Slice(p));
+    geo->append_wkb(Slice(e));
+    geo->append_default();
+    geo->build_slices(slices);
+    ASSERT_EQ(3, slices.size());
+    EXPECT_EQ(p, slices[0].to_string());
+    EXPECT_EQ(e, slices[1].to_string());
+    EXPECT_EQ(0, slices[2].size);
+    for (size_t i = 0; i < geo->size(); ++i) {
+        EXPECT_EQ(geo->get_wkb(i).data, slices[i].data);
+    }
+
+    // The data column of a NullableColumn over a GeoColumn is the GeoColumn. A NULL row keeps its stored bytes.
+    auto nullable = NullableColumn::create(GeoColumn::create(descriptor()), NullColumn::create());
+    nullable->append_datum(Datum(Slice(p)));
+    ASSERT_TRUE(nullable->set_null(0));
+    EXPECT_FALSE(nullable->is_geo());
+    const Column* data = ColumnHelper::get_data_column(nullable.get());
+    ASSERT_TRUE(data->is_geo());
+    down_cast<const GeoColumn*>(data)->build_slices(slices);
+    ASSERT_EQ(1, slices.size());
+    EXPECT_EQ(p, slices[0].to_string());
 }
 
 TEST(GeoColumnTest, MysqlWkbUsesExistingBinaryEncoding) {

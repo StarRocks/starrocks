@@ -26,13 +26,14 @@ import com.starrocks.common.AlreadyExistsException;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.MetaNotFoundException;
+import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
-import com.starrocks.common.profile.Tracers;
 import com.starrocks.common.tvr.TvrTableDeltaTrait;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.tvr.TvrVersionRange;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.metadata.MetadataTableType;
+import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ShowResultSet;
@@ -58,6 +59,8 @@ import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.Statistics;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.thrift.TSinkCommitInfo;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
@@ -256,6 +259,15 @@ public interface ConnectorMetadata {
     }
 
     /**
+     * Prepare the file-level metadata statistics of a scan (manifest entries read as a stream, no file list kept)
+     * without reading them yet; the policy compares the predicted work with the planning budget. Null when the
+     * format has no such source or it cannot answer this scan.
+     */
+    default ScanStatsPlan planFileStatistics(ScanStatsRequest request) {
+        return null;
+    }
+
+    /**
      * Get statistics for the table.
      *
      * @param session           optimizer context
@@ -277,8 +289,38 @@ public interface ConnectorMetadata {
         return Statistics.builder().build();
     }
 
-    default boolean prepareMetadata(MetaPreparationItem item, Tracers tracers, ConnectContext connectContext) {
-        return true;
+    /**
+     * The value range each partition source column covers in the given table version, read from table metadata
+     * without scanning data. Used to widen ANALYZE min/max that predate later ingestion. Values are in the
+     * optimizer's statistics domain (see {@link com.starrocks.statistic.StatisticUtils#convertStatisticsToDouble}).
+     *
+     * @return lower-cased column name to [min, max]; empty when unknown or unsupported
+     */
+    default Map<String, Pair<Double, Double>> getPartitionSourceColumnRanges(Table table,
+                                                                          TvrVersionRange tableVersionRange) {
+        return Map.of();
+    }
+
+    /**
+     * What the table version holds beyond the table as it was when ANALYZE wrote its statistics
+     * ({@code analyzedAtMillis}, epoch milliseconds), from the format's own history and without reading data files.
+     * ANALYZE is not bound to one version (a long one may read across commits), so this only tells the writes after
+     * that time apart; {@link TableChangesSince#UNKNOWN} when the history cannot tell them.
+     */
+    default TableChangesSince getChangesSinceAnalyze(Table table, TvrVersionRange tableVersionRange,
+                                                     long analyzedAtMillis) {
+        return TableChangesSince.UNKNOWN;
+    }
+
+    /**
+     * {@link #getChangesSinceAnalyze(Table, TvrVersionRange, long)} for a format without a history of its own: it may
+     * tell what was added since ANALYZE by the partitions ANALYZE did not see. {@code analyzedPartitionNameHashes}
+     * holds {@link com.starrocks.connector.statistics.ConnectorPartitionSummary#hashPartitionName} of every partition
+     * ANALYZE wrote statistics for, or is null when they are not known.
+     */
+    default TableChangesSince getChangesSinceAnalyze(Table table, TvrVersionRange tableVersionRange,
+                                                     long analyzedAtMillis, long[] analyzedPartitionNameHashes) {
+        return getChangesSinceAnalyze(table, tableVersionRange, analyzedAtMillis);
     }
 
     // return true if the connector has self info schema
@@ -303,6 +345,13 @@ public interface ConnectorMetadata {
      */
     default void invalidateTableForRead(String srDbName, Table table) {
         refreshTable(srDbName, table, new ArrayList<>(), false);
+    }
+
+    /**
+     * Drop what this FE cached about the table, by name and with no remote I/O, so the next read loads it as it
+     * is now. Sent by the FE that committed to the table, so this FE does not keep serving the pre-commit table.
+     */
+    default void invalidateCachedTable(String dbName, String tableName) {
     }
 
     default boolean dbExists(ConnectContext context, String dbName) {
@@ -357,6 +406,11 @@ public interface ConnectorMetadata {
     }
 
     default void abortSink(String dbName, String table, List<TSinkCommitInfo> commitInfos) {
+    }
+
+    default void abortSink(String dbName, String table, List<TSinkCommitInfo> commitInfos,
+                           Object extra, ConnectContext context) {
+        abortSink(dbName, table, commitInfos);
     }
 
     default ShowResultSet alterTable(ConnectContext context, AlterTableStmt stmt) throws StarRocksException {

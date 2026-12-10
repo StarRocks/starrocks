@@ -1022,11 +1022,12 @@ private:
     }
 };
 
-// all/any_match(lambda_func, array1, array2...)-> all/any_match(array_map(lambda_func, array1, array2...))
-// -> all/any_match(bool_array), result is bool type.
-// any_match: if there are true  matched, return true,  else if there are null, return null, otherwise, return false;
-// all_match: if there are false matched, return false, else if there are null, return null, otherwise, return true;
-template <bool isAny>
+// all/any/none_match(lambda_func, array1, array2...)-> all/any/none_match(array_map(lambda_func, array1, array2...))
+// -> all/any/none_match(bool_array), result is bool type.
+// any_match:  if there are true  matched, return true,  else if there are null, return null, otherwise, return false;
+// all_match:  if there are false matched, return false, else if there are null, return null, otherwise, return true;
+// none_match: if there are true  matched, return false, else if there are null, return null, otherwise, return true;
+template <bool isAny, bool negate = false>
 class ArrayMatch {
 public:
     static ColumnPtr process([[maybe_unused]] FunctionContext* ctx, const Columns& columns) {
@@ -1076,7 +1077,7 @@ private:
                     }
                 }
                 dest_null_column->get_data()[i] = res != isAny && has_null;
-                dest_data_column->get_data()[i] = res;
+                dest_data_column->get_data()[i] = negate ? !res : res;
             } else { // array_null_map[i] is null, result is null
                 dest_null_column->get_data()[i] = 1;
                 dest_data_column->get_data()[i] = 0;
@@ -1767,6 +1768,20 @@ static inline Status array_generate_too_many_elements() {
             fmt::format("array_generate would produce more than {} elements", kArrayGenerateMaxElements));
 }
 
+// The next element of a DATE/DATETIME series. DateValue::add returns INVALID_DATE for any result outside
+// [0000-01-01, 9999-12-31], but a series also accepts the zero date 0000-00-00 (is_valid_non_strict), 32 days
+// before 0000-01-01. A DAY or WEEK step that lands exactly on it keeps reaching it, as before the range check.
+template <TimeUnit TIME_UNIT, typename ValueType>
+static inline ValueType array_generate_next(const ValueType& current, int32_t step) {
+    if constexpr (std::is_same_v<ValueType, DateValue> && (TIME_UNIT == TimeUnit::DAY || TIME_UNIT == TimeUnit::WEEK)) {
+        const int64_t days = TIME_UNIT == TimeUnit::WEEK ? 7 * static_cast<int64_t>(step) : step;
+        if (static_cast<int64_t>(current.julian()) + days == date::ZERO_EPOCH_JULIAN) {
+            return DateValue{date::ZERO_EPOCH_JULIAN};
+        }
+    }
+    return current.template add<TIME_UNIT>(step);
+}
+
 #define DEFINE_ARRAY_GENERATE_FN(NAME, TIME_UNIT)                                                                  \
     template <LogicalType LType, LogicalType ResultType>                                                           \
     static StatusOr<ColumnPtr> array_generate_function_##NAME(FunctionContext* ctx, const Columns& columns) {      \
@@ -1859,7 +1874,7 @@ static inline Status array_generate_too_many_elements() {
                 data_column->append_datum(current);                                                                \
                 total_elements_num++;                                                                              \
                                                                                                                    \
-                ValueType next = current.template add<TIME_UNIT>(actual_step);                                     \
+                ValueType next = array_generate_next<TIME_UNIT>(current, actual_step);                             \
                                                                                                                    \
                 if (!next.is_valid_non_strict()) break;                                                            \
                                                                                                                    \
@@ -2559,6 +2574,9 @@ class ArrayContainsAll {
         bool has_null = false;
         // final result, only used when both two inputs are constant
         bool contains = false;
+        // which inputs prepare() saw as constant, i.e. which ones the state was built from
+        bool left_const = false;
+        bool right_const = false;
         std::variant<HashMap, PrefixTable> variant;
     };
 
@@ -2587,6 +2605,8 @@ public:
 
         auto* state = new ArrayContainsAllState();
         context->set_function_state(scope, state);
+        state->left_const = is_left_notnull_const;
+        state->right_const = is_right_notnull_const;
 
         ColumnPtr column;
         if constexpr (ContainsSeq) {
@@ -2651,12 +2671,21 @@ public:
         }
         RETURN_IF_COLUMNS_ONLY_NULL(columns);
 
-        const ColumnPtr& left_column = columns[0];
-        const ColumnPtr& right_column = columns[1];
-        bool is_const_left = left_column->is_constant();
-        bool is_const_right = right_column->is_constant();
         [[maybe_unused]] auto* state =
                 reinterpret_cast<ArrayContainsAllState*>(context->get_function_state(FunctionContext::FRAGMENT_LOCAL));
+        // A computed constant such as `array_sort([2, 1])` is a ConstColumn at runtime, but prepare() did not see
+        // it as constant, so the state was not built from it (and there may be no state at all). Only an input
+        // prepare() saw as constant may use the state; expand any other constant input to a full column.
+        ColumnPtr left_column = columns[0];
+        ColumnPtr right_column = columns[1];
+        if (left_column->is_constant() && (state == nullptr || !state->left_const)) {
+            left_column = ColumnHelper::unpack_and_duplicate_const_column(left_column->size(), left_column);
+        }
+        if (right_column->is_constant() && (state == nullptr || !state->right_const)) {
+            right_column = ColumnHelper::unpack_and_duplicate_const_column(right_column->size(), right_column);
+        }
+        bool is_const_left = left_column->is_constant();
+        bool is_const_right = right_column->is_constant();
 
         if (is_const_left && is_const_right) {
             // if both input columns are constant, return result directly

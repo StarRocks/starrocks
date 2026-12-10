@@ -19,6 +19,8 @@ import com.starrocks.authorization.PrivilegeType;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.IcebergTable;
+import com.starrocks.catalog.MaterializedIndex;
+import com.starrocks.catalog.MaterializedIndex.IndexExtState;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
@@ -26,10 +28,12 @@ import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
+import com.starrocks.catalog.Tablet;
 import com.starrocks.common.Config;
 import com.starrocks.common.tvr.TvrVersionRange;
 import com.starrocks.common.util.SqlUtils;
 import com.starrocks.connector.PartitionUtil;
+import com.starrocks.lake.LakeTablet;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
@@ -50,10 +54,12 @@ import com.starrocks.sql.optimizer.statistics.Statistics;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -157,6 +163,10 @@ final class TablePreSplitSource implements InsertPreSplitSource {
             return null;
         }
         Map<String, String> targetToSource = resolved.targetToSource();
+        // Read before the size: a statistics refresh landing between the two reads then leaves the flag set next to
+        // a fresh size, which only skips the floor, instead of clearing it next to the old size.
+        boolean estimateMayBeStale = resolvedSource.sourceTable() instanceof OlapTable olapSource
+                && sizeMayBeStale(olapSource, partitionNames(sourceRelation));
         // Sized last: for an external source this reads connector metadata, so only a load that
         // passed every other gate -- the SELECT re-check included -- pays for it.
         Estimates estimates = sourceEstimates(resolvedSource.sourceTable(), partitionNames(sourceRelation), context);
@@ -185,7 +195,8 @@ final class TablePreSplitSource implements InsertPreSplitSource {
                 SampleSessionSemantics.capture(context.getSessionVariable()));
         long estimatedBytes = estimates.totalBytes();
         return new PreSplitFlow.Prepared(scanContext, sortKeyColumns, partitionColumns,
-                estimatedBytes, context.getCurrentComputeResource(), secondaryIndexSpecs);
+                estimatedBytes, context.getCurrentComputeResource(), secondaryIndexSpecs,
+                /*sessionPreSplitEnabled*/ null, estimateMayBeStale);
     }
 
     /**
@@ -305,6 +316,42 @@ final class TablePreSplitSource implements InsertPreSplitSource {
             }
         }
         return connectorStatisticsEstimates(sourceTable, context);
+    }
+
+    /**
+     * Whether the size {@link #sourceEstimates} reads for an OLAP source may predate its latest load: some
+     * lake tablet of the scanned partitions was last sized before its physical partition's latest visible
+     * version time, as TabletStatMgr tests, or was sized from a known version other than the visible one. The
+     * version test catches a refresh that collected an older version but finished after a newer one became
+     * visible; an unknown version (0) falls back to the time test alone. TabletStatMgr refreshes a size only
+     * every {@code tablet_stat_update_interval_second}. A tablet that is not a lake tablet counts as current.
+     * Reads the partitions and indexes {@link OlapTable#getDataSize} reads, without a lock as that does.
+     *
+     * @param partitionNames the partitions the scan is restricted to; empty means the whole table
+     */
+    static boolean sizeMayBeStale(OlapTable olapTable, List<String> partitionNames) {
+        Collection<Partition> partitions = partitionNames.isEmpty()
+                ? olapTable.getAllPartitions()
+                : partitionNames.stream().map(name -> olapTable.getPartition(name, false))
+                        .filter(Objects::nonNull).toList();
+        for (Partition partition : partitions) {
+            for (PhysicalPartition physicalPartition : partition.getSubPartitions()) {
+                long visibleVersion = physicalPartition.getVisibleVersion();
+                long visibleVersionTime = physicalPartition.getVisibleVersionTime();
+                for (MaterializedIndex index : physicalPartition.getLatestMaterializedIndices(IndexExtState.VISIBLE)) {
+                    for (Tablet tablet : index.getTablets()) {
+                        if (tablet instanceof LakeTablet lakeTablet) {
+                            long statsVersion = lakeTablet.getRowCountVersion();
+                            if (lakeTablet.getDataSizeUpdateTime() < visibleVersionTime
+                                    || (statsVersion > 0 && statsVersion != visibleVersion)) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     /**
@@ -436,10 +483,12 @@ final class TablePreSplitSource implements InsertPreSplitSource {
             Authorizer.checkTableAction(context, normalized.getCatalog(), normalized.getDb(),
                     normalized.getTbl(), PrivilegeType.SELECT);
         }
-        if (Authorizer.getRowAccessPolicy(context, normalized) != null) {
+        // Only asks whether a policy exists; the statement's own analysis applies it, and that lookup is the
+        // one an auditing controller (Ranger) records.
+        if (Authorizer.getRowAccessPolicyWithoutAudit(context, normalized) != null) {
             return false;
         }
-        Map<String, Expr> masking = Authorizer.getColumnMaskingPolicy(
+        Map<String, Expr> masking = Authorizer.getColumnMaskingPolicyWithoutAudit(
                 context, normalized, source.sourceTable().getBaseSchema());
         return masking == null || masking.isEmpty();
     }

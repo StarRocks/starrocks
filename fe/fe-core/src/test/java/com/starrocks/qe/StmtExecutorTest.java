@@ -20,8 +20,11 @@ import com.starrocks.alter.reshard.presplit.LoadKind;
 import com.starrocks.alter.reshard.presplit.PreSplitProfile;
 import com.starrocks.authorization.AccessDeniedException;
 import com.starrocks.authorization.PrivilegeType;
+import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
+import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
+import com.starrocks.catalog.TableFunctionTable;
 import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.InternalErrorCode;
@@ -35,8 +38,14 @@ import com.starrocks.common.util.ProfileManager;
 import com.starrocks.common.util.ProfilingExecPlan;
 import com.starrocks.common.util.RuntimeProfile;
 import com.starrocks.common.util.UUIDUtil;
+import com.starrocks.fs.HdfsUtil;
 import com.starrocks.lake.LakeMetaVersionNotFoundException;
+import com.starrocks.listener.GlobalLoadJobListenerBus;
 import com.starrocks.load.DeleteMgr;
+import com.starrocks.load.EtlJobType;
+import com.starrocks.load.loadv2.InsertLoadJob;
+import com.starrocks.load.loadv2.InsertLoadTxnCallback;
+import com.starrocks.load.loadv2.LoadMgr;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.metric.WarehouseMetricMgr;
 import com.starrocks.mysql.MysqlSerializer;
@@ -89,7 +98,10 @@ import com.starrocks.transaction.PlainInsertOnEmptyPartitionsConflictException;
 import com.starrocks.transaction.TabletCommitInfo;
 import com.starrocks.transaction.TabletFailInfo;
 import com.starrocks.transaction.TransactionCommitFailedException;
+import com.starrocks.transaction.TransactionState;
 import com.starrocks.transaction.TxnCommitAttachment;
+import com.starrocks.transaction.VisibleStateWaiter;
+import com.starrocks.type.IntegerType;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
 import com.starrocks.warehouse.cngroup.ComputeResource;
@@ -99,17 +111,23 @@ import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
 import mockit.Mocked;
+import org.apache.hadoop.fs.FileStatus;
+import org.apache.hadoop.fs.Path;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
@@ -1250,6 +1268,457 @@ public class StmtExecutorTest {
                 "expected original sink error to propagate, got: " + ex.getMessage());
         // No FE transaction abort must be attempted for a table function (INSERT INTO FILES) sink.
         Assertions.assertEquals(0, abortCount.get());
+    }
+
+    @Test
+    public void testInsertIntoFilesChecksFileNamePrefixBeforeWriting(
+            @Mocked DefaultCoordinator coordinator) throws Exception {
+        // An unload with file_name_prefix writes names without the query id. It must find out that an earlier
+        // unload already wrote files with that prefix, or that another one is still writing them, before any
+        // fragment starts, not after it overwrote them.
+        MetricRepo.init();
+        ConnectContext ctx = UtFrameUtils.createDefaultCtx();
+        ConnectContext.threadLocalInfo.set(ctx);
+        InsertStmt stmt = (InsertStmt) SqlParser.parseSingleStatement(
+                "INSERT INTO t0 SELECT 1", SqlModeHelper.MODE_DEFAULT);
+
+        Map<String, String> properties = new HashMap<>();
+        properties.put("path", "hdfs://127.0.0.1:9000/unload/");
+        properties.put("format", "csv");
+        properties.put("file_name_prefix", "orders_");
+        TableFunctionTable targetTable = new TableFunctionTable(
+                List.of(new Column("k1", IntegerType.INT)), properties, new SessionVariable());
+        new MockUp<InsertStmt>() {
+            @Mock
+            public Table getTargetTable() {
+                return targetTable;
+            }
+        };
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public Database getDb(ConnectContext context, String catalogName, String dbName) {
+                return null;
+            }
+        };
+
+        List<String> listedPatterns = new ArrayList<>();
+        List<FileStatus> existingFiles = new ArrayList<>();
+        new MockUp<HdfsUtil>() {
+            @Mock
+            public List<FileStatus> listFileMeta(String path, Map<String, String> props, boolean skipDir) {
+                listedPatterns.add(path);
+                return existingFiles;
+            }
+        };
+
+        ExecPlan execPlan = buildMinimalExecPlan(1);
+        new MockUp<DefaultCoordinator.Factory>() {
+            @Mock
+            public DefaultCoordinator createInsertScheduler(ConnectContext context, List<PlanFragment> fragments,
+                                                            List<ScanNode> scanNodes,
+                                                            TDescriptorTable descTable, ExecPlan plan) {
+                return coordinator;
+            }
+        };
+        AtomicInteger execCount = new AtomicInteger(0);
+        new MockUp<DefaultCoordinator>() {
+            @Mock
+            public void setLoadJobType(com.starrocks.thrift.TLoadJobType loadJobType) {
+            }
+
+            @Mock
+            public void setLoadJobId(Long jobId) {
+            }
+
+            @Mock
+            public void exec() {
+                execCount.incrementAndGet();
+                throw new RuntimeException("fragments started");
+            }
+
+            @Mock
+            public String getTrackingUrl() {
+                return "";
+            }
+        };
+
+        // an earlier unload left orders_0.csv: the statement fails and no fragment starts
+        existingFiles.add(new FileStatus(10, false, 1, 1024, 0,
+                new Path("hdfs://127.0.0.1:9000/unload/orders_0.csv")));
+        UUID queryId = UUIDUtil.genUUID();
+        ctx.setQueryId(queryId);
+        ctx.setExecutionId(UUIDUtil.toTUniqueId(queryId));
+        Exception ex = Assertions.assertThrows(Exception.class,
+                () -> new StmtExecutor(ctx, stmt).handleDMLStmt(execPlan, stmt));
+        Assertions.assertTrue(ex.getMessage() != null && ex.getMessage().contains(
+                "file_name_prefix \"orders_\" is already used under \"hdfs://127.0.0.1:9000/unload/\""),
+                "expected the prefix check to fail the unload, got: " + ex.getMessage());
+        Assertions.assertEquals(0, execCount.get());
+        Assertions.assertEquals(List.of("hdfs://127.0.0.1:9000/unload/orders_*"), listedPatterns);
+
+        // another unload with the prefix is still writing under the path: no fragment starts
+        existingFiles.clear();
+        TableFunctionTable running = new TableFunctionTable(
+                List.of(new Column("k1", IntegerType.INT)), properties, new SessionVariable());
+        Assertions.assertTrue(running.claimFileNamePrefix());
+        try {
+            queryId = UUIDUtil.genUUID();
+            ctx.setQueryId(queryId);
+            ctx.setExecutionId(UUIDUtil.toTUniqueId(queryId));
+            ex = Assertions.assertThrows(Exception.class,
+                    () -> new StmtExecutor(ctx, stmt).handleDMLStmt(execPlan, stmt));
+            Assertions.assertTrue(ex.getMessage() != null && ex.getMessage().contains(
+                    "another unload is writing under \"hdfs://127.0.0.1:9000/unload/\" with file_name_prefix \"orders_\""),
+                    "expected the running unload to block this one, got: " + ex.getMessage());
+            Assertions.assertEquals(0, execCount.get());
+        } finally {
+            running.releaseFileNamePrefix();
+        }
+
+        // nothing is named with the prefix: the fragments start
+        queryId = UUIDUtil.genUUID();
+        ctx.setQueryId(queryId);
+        ctx.setExecutionId(UUIDUtil.toTUniqueId(queryId));
+        ex = Assertions.assertThrows(Exception.class, () -> new StmtExecutor(ctx, stmt).handleDMLStmt(execPlan, stmt));
+        Assertions.assertTrue(ex.getMessage() != null && ex.getMessage().contains("fragments started"),
+                "expected the unload to reach the coordinator, got: " + ex.getMessage());
+        Assertions.assertEquals(1, execCount.get());
+
+        // whatever the outcome, the statement released its claim on the path and prefix
+        TableFunctionTable next = new TableFunctionTable(
+                List.of(new Column("k1", IntegerType.INT)), properties, new SessionVariable());
+        Assertions.assertTrue(next.claimFileNamePrefix());
+        next.releaseFileNamePrefix();
+    }
+
+    // How the writers of the failed unload in runFailedInsertIntoFilesWithFileNamePrefix answer the wait.
+    private interface WritersStopWait {
+        boolean waitForWritersToStop() throws InterruptedException;
+    }
+
+    @Test
+    public void testInsertIntoFilesKeepsFileNamePrefixUntilWritersStop(
+            @Mocked DefaultCoordinator coordinator) throws Exception {
+        // A failed unload with file_name_prefix has only asked its writers to stop, and they delete the files they
+        // committed by name. Until they report that they stopped, another unload with the prefix must be refused,
+        // not allowed to write files these writers may still delete.
+        runFailedInsertIntoFilesWithFileNamePrefix(coordinator, () -> true);
+    }
+
+    @Test
+    public void testInsertIntoFilesReleasesFileNamePrefixWhenWaitTimesOut(
+            @Mocked DefaultCoordinator coordinator) throws Exception {
+        // the wait is bounded: the statement returns although some writers have not reported, and frees the prefix
+        runFailedInsertIntoFilesWithFileNamePrefix(coordinator, () -> false);
+    }
+
+    @Test
+    public void testInsertIntoFilesReleasesFileNamePrefixWhenWaitIsInterrupted(
+            @Mocked DefaultCoordinator coordinator) throws Exception {
+        try {
+            runFailedInsertIntoFilesWithFileNamePrefix(coordinator, () -> {
+                throw new InterruptedException("interrupted by test");
+            });
+            // the statement frees the prefix and keeps the interrupt for its caller
+            Assertions.assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    private void runFailedInsertIntoFilesWithFileNamePrefix(DefaultCoordinator coordinator,
+                                                             WritersStopWait writersStopWait) throws Exception {
+        MetricRepo.init();
+        ConnectContext ctx = UtFrameUtils.createDefaultCtx();
+        ConnectContext.threadLocalInfo.set(ctx);
+        UUID queryId = UUIDUtil.genUUID();
+        ctx.setQueryId(queryId);
+        ctx.setExecutionId(UUIDUtil.toTUniqueId(queryId));
+        InsertStmt stmt = (InsertStmt) SqlParser.parseSingleStatement(
+                "INSERT INTO t0 SELECT 1", SqlModeHelper.MODE_DEFAULT);
+
+        Map<String, String> properties = new HashMap<>();
+        properties.put("path", "hdfs://127.0.0.1:9000/unload/");
+        properties.put("format", "csv");
+        properties.put("file_name_prefix", "orders_");
+        TableFunctionTable targetTable = new TableFunctionTable(
+                List.of(new Column("k1", IntegerType.INT)), properties, new SessionVariable());
+        new MockUp<InsertStmt>() {
+            @Mock
+            public Table getTargetTable() {
+                return targetTable;
+            }
+        };
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public Database getDb(ConnectContext context, String catalogName, String dbName) {
+                return null;
+            }
+        };
+        new MockUp<HdfsUtil>() {
+            @Mock
+            public List<FileStatus> listFileMeta(String path, Map<String, String> props, boolean skipDir) {
+                return new ArrayList<>();
+            }
+        };
+
+        ExecPlan execPlan = buildMinimalExecPlan(1);
+        new MockUp<DefaultCoordinator.Factory>() {
+            @Mock
+            public DefaultCoordinator createInsertScheduler(ConnectContext context, List<PlanFragment> fragments,
+                                                            List<ScanNode> scanNodes,
+                                                            TDescriptorTable descTable, ExecPlan plan) {
+                return coordinator;
+            }
+        };
+        AtomicLong waitedForMs = new AtomicLong(-1);
+        AtomicReference<String> claimWhileWaiting = new AtomicReference<>();
+        new MockUp<DefaultCoordinator>() {
+            @Mock
+            public void setLoadJobType(com.starrocks.thrift.TLoadJobType loadJobType) {
+            }
+
+            @Mock
+            public void setLoadJobId(Long jobId) {
+            }
+
+            @Mock
+            public void exec() {
+                throw new RuntimeException("a fragment failed");
+            }
+
+            @Mock
+            public boolean waitForTableFunctionTableSinksToStop(long timeoutMs) throws InterruptedException {
+                waitedForMs.set(timeoutMs);
+                TableFunctionTable another = new TableFunctionTable(
+                        List.of(new Column("k1", IntegerType.INT)), properties, new SessionVariable());
+                try {
+                    another.claimFileNamePrefix();
+                    another.releaseFileNamePrefix();
+                    claimWhileWaiting.set("claimed");
+                } catch (StarRocksException e) {
+                    claimWhileWaiting.set(e.getMessage());
+                }
+                return writersStopWait.waitForWritersToStop();
+            }
+
+            @Mock
+            public String getTrackingUrl() {
+                return "";
+            }
+        };
+
+        Exception ex = Assertions.assertThrows(Exception.class,
+                () -> new StmtExecutor(ctx, stmt).handleDMLStmt(execPlan, stmt));
+        Assertions.assertTrue(ex.getMessage() != null && ex.getMessage().contains("a fragment failed"),
+                "expected the fragment error, got: " + ex.getMessage());
+        // the statement waited for its writers while it still held the path and prefix
+        Assertions.assertTrue(waitedForMs.get() > 0, "waited " + waitedForMs.get());
+        Assertions.assertTrue(claimWhileWaiting.get() != null && claimWhileWaiting.get().contains(
+                "another unload is writing under \"hdfs://127.0.0.1:9000/unload/\" with file_name_prefix \"orders_\""),
+                "expected the claim to be held while waiting, got: " + claimWhileWaiting.get());
+
+        // once the statement returned, the path and prefix are free again
+        TableFunctionTable next = new TableFunctionTable(
+                List.of(new Column("k1", IntegerType.INT)), properties, new SessionVariable());
+        Assertions.assertTrue(next.claimFileNamePrefix());
+        next.releaseFileNamePrefix();
+    }
+
+    @Test
+    public void testShadowRewriteWaitsForPublishOnlyForTheVisibleWaitTimeout(
+            @Mocked DefaultCoordinator coordinator, @Mocked InsertLoadJob loadJob) throws Exception {
+        // A shadow rewrite runs on the schema change scheduler thread, and its job waits for a committed rewrite
+        // on later scheduler ticks. A publish that does not finish must not keep that thread, and every other
+        // schema change behind it, until the INSERT deadline, even with sync publish on.
+        AtomicLong requestedWaitMs = new AtomicLong();
+        ConnectContext ctx = runInsertWhosePublishDoesNotFinish(true, coordinator, loadJob, requestedWaitMs);
+
+        Assertions.assertEquals(1000L, requestedWaitMs.get());
+        Assertions.assertEquals(MysqlStateType.OK, ctx.getState().getStateType());
+        Assertions.assertTrue(ctx.getState().getInfoMessage().contains("'status':'COMMITTED'"),
+                ctx.getState().getInfoMessage());
+    }
+
+    @Test
+    public void testInsertWaitsForPublishUntilItsDeadlineWithSyncPublish(
+            @Mocked DefaultCoordinator coordinator, @Mocked InsertLoadJob loadJob) throws Exception {
+        AtomicLong requestedWaitMs = new AtomicLong();
+        ConnectContext ctx = runInsertWhosePublishDoesNotFinish(false, coordinator, loadJob, requestedWaitMs);
+
+        // Sync publish keeps a plain INSERT waiting until its deadline, an hour away, not for the 1s visible wait.
+        Assertions.assertTrue(requestedWaitMs.get() > 3_500_000L, "requested publish wait " + requestedWaitMs.get());
+        Assertions.assertEquals(MysqlStateType.OK, ctx.getState().getStateType());
+    }
+
+    /**
+     * Runs an INSERT into an OLAP table whose transaction commits but never becomes visible, with sync publish on,
+     * an INSERT timeout of an hour and a visible wait timeout of one second. The faked waiter returns at once and
+     * adds every timeout it is asked to wait for to {@code requestedWaitMs}, which is therefore how long the INSERT
+     * would have waited for the publish.
+     */
+    private ConnectContext runInsertWhosePublishDoesNotFinish(boolean shadowRewrite, DefaultCoordinator coordinator,
+                                                              InsertLoadJob loadJob, AtomicLong requestedWaitMs)
+            throws Exception {
+        MetricRepo.init(); // handleDMLStmt bumps MetricRepo counters
+        ConnectContext ctx = UtFrameUtils.createDefaultCtx();
+        ConnectContext.threadLocalInfo.set(ctx);
+        UUID queryId = UUIDUtil.genUUID();
+        ctx.setQueryId(queryId);
+        ctx.setExecutionId(UUIDUtil.toTUniqueId(queryId));
+        ctx.getSessionVariable().setInsertTimeoutS(3600);
+        ctx.getSessionVariable().setTransactionVisibleWaitTimeout(1);
+
+        long dbId = 10002L;
+        long txnId = 10003L;
+        InsertStmt stmt = (InsertStmt) SqlParser.parseSingleStatement(
+                "INSERT INTO t0 SELECT 1", SqlModeHelper.MODE_DEFAULT);
+        stmt.setTxnId(txnId);
+        stmt.setShadowRewrite(shadowRewrite);
+        StmtExecutor executor = new StmtExecutor(ctx, stmt);
+
+        OlapTable targetTable = new OlapTable();
+        new MockUp<InsertStmt>() {
+            @Mock
+            public Table getTargetTable() {
+                return targetTable;
+            }
+        };
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public Database getDb(ConnectContext context, String catalogName, String dbName) {
+                return new Database(dbId, "publish_wait_db");
+            }
+        };
+
+        TransactionState txnState = new TransactionState(dbId, List.of(targetTable.getId()), txnId,
+                "publish_wait_label", null, TransactionState.LoadJobSourceType.INSERT_STREAMING, null, -1L,
+                3600_000L);
+        VisibleStateWaiter waiter = Deencapsulation.newInstance(VisibleStateWaiter.class, txnState);
+        new MockUp<GlobalTransactionMgr>() {
+            @Mock
+            public TransactionState getTransactionState(long dbId, long transactionId) {
+                return txnState;
+            }
+
+            @Mock
+            public VisibleStateWaiter retryCommitOnRateLimitExceeded(Database db, long transactionId,
+                                                                     List<TabletCommitInfo> tabletCommitInfos,
+                                                                     List<TabletFailInfo> tabletFailInfos,
+                                                                     TxnCommitAttachment txnCommitAttachment,
+                                                                     long timeoutMs) {
+                return waiter;
+            }
+
+            @Mock
+            public String getTxnPublishTimeoutDebugInfo(long dbId, long txnId) {
+                return "";
+            }
+        };
+        new MockUp<VisibleStateWaiter>() {
+            @Mock
+            public boolean await(long timeout, TimeUnit unit) {
+                requestedWaitMs.addAndGet(unit.toMillis(timeout));
+                return false;
+            }
+        };
+        // This FE stays the leader while the INSERT waits.
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public boolean shouldStopPublishWaitAfterCommit() {
+                return false;
+            }
+        };
+        new MockUp<LoadMgr>() {
+            @Mock
+            public InsertLoadJob registerInsertLoadJob(String label, String dbName, long tableId, long txnId,
+                                                       String loadId, String user, EtlJobType jobType,
+                                                       long createTimestamp, LoadMgr.EstimateStats estimateStats,
+                                                       long timeout, long warehouseId, Coordinator coordinator,
+                                                       InsertLoadTxnCallback insertLoadTxnCallback) {
+                return loadJob;
+            }
+
+            @Mock
+            public void recordFinishedOrCancelledLoadJob(long jobId, EtlJobType jobType, String failMsg,
+                                                         String trackingUrl) {
+            }
+        };
+        new MockUp<GlobalLoadJobListenerBus>() {
+            @Mock
+            public void onDMLStmtJobTransactionFinish(TransactionState transactionState, Database db, Table table,
+                                                      DmlType dmlType) {
+            }
+        };
+
+        ExecPlan execPlan = buildMinimalExecPlan(1);
+        new MockUp<DefaultCoordinator.Factory>() {
+            @Mock
+            public DefaultCoordinator createInsertScheduler(ConnectContext context, List<PlanFragment> fragments,
+                                                            List<ScanNode> scanNodes,
+                                                            TDescriptorTable descTable, ExecPlan plan) {
+                return coordinator;
+            }
+        };
+        new MockUp<DefaultCoordinator>() {
+            @Mock
+            public void setLoadJobType(com.starrocks.thrift.TLoadJobType loadJobType) {
+            }
+
+            @Mock
+            public void setLoadJobId(Long jobId) {
+            }
+
+            @Mock
+            public void exec() {
+            }
+
+            @Mock
+            public boolean join(int timeoutSecond) {
+                return true;
+            }
+
+            @Mock
+            public boolean isDone() {
+                return true;
+            }
+
+            @Mock
+            public Status getExecStatus() {
+                return new Status();
+            }
+
+            @Mock
+            public java.util.Map<String, String> getLoadCounters() {
+                HashMap<String, String> counters = new HashMap<>();
+                counters.put(LoadEtlTask.DPP_NORMAL_ALL, "1");
+                return counters;
+            }
+
+            @Mock
+            public List<com.starrocks.thrift.TTabletCommitInfo> getCommitInfos() {
+                return Collections.emptyList();
+            }
+
+            @Mock
+            public List<com.starrocks.thrift.TTabletFailInfo> getFailInfos() {
+                return Collections.emptyList();
+            }
+
+            @Mock
+            public String getTrackingUrl() {
+                return "";
+            }
+        };
+
+        boolean syncPublish = Config.enable_sync_publish;
+        Config.enable_sync_publish = true;
+        try {
+            executor.handleDMLStmt(execPlan, stmt);
+        } finally {
+            Config.enable_sync_publish = syncPublish;
+        }
+        return ctx;
     }
 
     @Test

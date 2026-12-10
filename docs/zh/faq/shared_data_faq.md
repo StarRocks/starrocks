@@ -2,6 +2,7 @@
 sidebar_position: 20
 displayed_sidebar: docs
 description: "存算分离集群常见问题解答。"
+products: [oss, enterprise]
 ---
 
 # 存算分离
@@ -14,7 +15,7 @@ description: "存算分离集群常见问题解答。"
 
 - 对象存储设置错误（例如，`aws_s3_path`、`endpoint`、`authentication`）。
 - 对象存储服务不稳定或异常。
-- 对于 `CREATE STORAGE VOLUME` 和 `ALTER STORAGE VOLUME`，shared_data 模式下默认会执行存储可访问性校验；该行为受 FE 配置项 `enable_storage_volume_access_check` 控制，可通过关闭该配置禁用校验。若校验失败，请先修复凭证、端点或网络连通性后再重试。
+- 对于 `CREATE STORAGE VOLUME` 和 `ALTER STORAGE VOLUME`，shared_data 模式下默认会执行存储可访问性校验；该行为受 FE 配置项 `enable_storage_volume_access_check` 控制，可通过关闭该配置禁用校验。校验会在每个存储路径下写入一个临时文件再将其删除，因此凭证需要同时具备写入和删除对象的权限。若校验失败，请先修复凭证、端点或网络连通性后再重试。
 
 其他错误：
 
@@ -202,7 +203,7 @@ StarRocks 序列化事务提交，因此高导入率可能达到限制。
 
 ## 为什么在 Kubernetes 存算分离集群中 Compaction 速度慢？
 
-如果导入发生在一个 Warehouse 中，但 Compaction 在另一个 Warehouse 中运行（例如，`default_warehouse`），则 Compaction 必须跨 Warehouse 拉取数据，没有缓存，从而减慢速度。
+如果导入发生在一个 Warehouse 中，但 Compaction 在另一个 Warehouse 中运行（例如，`default_warehouse`），则 Compaction 必须跨 Warehouse 拉取数据，没有缓存，从而减慢速度。该情况仅适用于支持多 Warehouse 的版本。StarRocks 开源版仅有 `default_warehouse`，导入和 Compaction 始终在同一 Warehouse 中运行。
 
 解决方案：
 

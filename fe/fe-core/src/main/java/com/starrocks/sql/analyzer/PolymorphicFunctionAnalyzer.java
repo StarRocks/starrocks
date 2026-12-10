@@ -25,6 +25,7 @@ import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.ScalarFunction;
 import com.starrocks.catalog.TableFunction;
 import com.starrocks.sql.common.TypeManager;
+import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.type.AnyArrayType;
 import com.starrocks.type.AnyElementType;
 import com.starrocks.type.AnyGeographyType;
@@ -237,7 +238,7 @@ public class PolymorphicFunctionAnalyzer {
             if (!allScalarKv) {
                 throw new SemanticException("sum_map only support scalar KV");
             }
-            if (v.isDecimalOfAnyVersion() || v.isStringType() || v.isDateType()) {
+            if (v.isDecimalOfAnyVersion() || v.isStringType() || v.isDateType() || v.isGeoType()) {
                 throw new SemanticException("sum_map unsupported value type:" + v);
             }
             if (v.isIntegerType() || v.isBoolean()) {
@@ -344,6 +345,8 @@ public class PolymorphicFunctionAnalyzer {
             throw  new SemanticException(errMsg);
         }
 
+        checkMapKeyType(newRetType);
+
         // change null type into boolean type
         resolvedArgTypes = AnalyzerUtils.replaceNullTypes2Booleans(resolvedArgTypes);
         newRetType = replaceNullType2Boolean(newRetType);
@@ -355,6 +358,46 @@ public class PolymorphicFunctionAnalyzer {
             return newAggregateFunction((AggregateFunction) fn, Arrays.asList(resolvedArgTypes), newRetType);
         }
         return null;
+    }
+
+    static void checkMapKeyType(Type type) {
+        checkMapKeyType(type, NodePosition.ZERO);
+    }
+
+    static void checkMapKeyType(Type type, NodePosition pos) {
+        if (type.isMapType()) {
+            MapType map = (MapType) type;
+            if (containsUnsupportedMapKeyType(map.getKeyType())) {
+                throw new SemanticException("Map key doesn't support type: " + map.getKeyType(), pos);
+            }
+            checkMapKeyType(map.getValueType(), pos);
+        } else if (type.isArrayType()) {
+            checkMapKeyType(((ArrayType) type).getItemType(), pos);
+        } else if (type.isStructType()) {
+            for (StructField field : ((StructType) type).getFields()) {
+                checkMapKeyType(field.getType(), pos);
+            }
+        }
+    }
+
+    // MAP keys are hashed and compared for lookups and duplicate-key removal, so every part of a key needs a real
+    // equality. GEO has none. BITMAP, HLL and PERCENTILE columns have no comparison on the BE either: every pair
+    // of values compares equal, so such a key would make lookups and deduplication silently return wrong results.
+    private static boolean containsUnsupportedMapKeyType(Type type) {
+        if (type.isGeoType() || type.isOnlyMetricType()) {
+            return true;
+        }
+        if (type.isArrayType()) {
+            return containsUnsupportedMapKeyType(((ArrayType) type).getItemType());
+        }
+        if (type.isMapType()) {
+            MapType map = (MapType) type;
+            return containsUnsupportedMapKeyType(map.getKeyType()) || containsUnsupportedMapKeyType(map.getValueType());
+        }
+        if (type.isStructType()) {
+            return ((StructType) type).getFields().stream().anyMatch(f -> containsUnsupportedMapKeyType(f.getType()));
+        }
+        return false;
     }
 
     private static Function resolvePolymorphicArrayFunction(Function fn, Type[] inputArgTypes) {

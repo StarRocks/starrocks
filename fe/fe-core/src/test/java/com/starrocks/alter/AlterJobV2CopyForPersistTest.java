@@ -201,7 +201,7 @@ public class AlterJobV2CopyForPersistTest {
                 "tmpPartitionNames");
         assertFieldsEqual(job, copy,
                 "watershedTxnId",
-                "allPartitionOptimized",
+                "updateDefaultDistribution",
                 "distributionInfo",
                 "optimizeOperation");
         assertCollectionsIndependent(AlterJobV2CopyForPersistTest::newOptimizeJobV2,
@@ -298,6 +298,34 @@ public class AlterJobV2CopyForPersistTest {
         LakeTableDropIndexJob dropJob = new LakeTableDropIndexJob();
         setField(dropJob, "commitGtid", 77L);
         assertFieldsEqual(dropJob, dropJob.copyForPersist(), "commitGtid");
+    }
+
+    /** Every journal entry must retain independent catalog definitions and DROP names. */
+    @Test
+    public void testLakeTableIndexFastPathJobsCopySubclassFields() throws Exception {
+        LakeTableAddIndexJob addJob = newLakeTableAddIndexJob();
+        assertCollectionsEqual(addJob, addJob.copyForPersist(),
+                "newIndexes", "addBfColumns", "indexMetaIdToNewSchema");
+        assertCollectionsIndependent(AlterJobV2CopyForPersistTest::newLakeTableAddIndexJob,
+                "newIndexes", "addBfColumns", "indexMetaIdToNewSchema");
+
+        LakeTableDropIndexJob dropJob = newLakeTableDropIndexJob();
+        assertCollectionsEqual(dropJob, dropJob.copyForPersist(),
+                "dropIndexIds", "dropIndexNames", "dropBfColumns");
+        assertCollectionsIndependent(AlterJobV2CopyForPersistTest::newLakeTableDropIndexJob,
+                "dropIndexIds", "dropIndexNames", "dropBfColumns");
+    }
+
+    private static LakeTableAddIndexJob newLakeTableAddIndexJob() {
+        Index index = new Index(-1L, "ix_bm", List.of(ColumnId.create("c1")), IndexDef.IndexType.BITMAP, "",
+                Maps.newHashMap());
+        LakeTableAddIndexJob job = new LakeTableAddIndexJob(1L, 2L, 3L, "tbl", 1000L, List.of(index), List.of("c2"));
+        job.putNewSchema(10L, 100L, 2L);
+        return job;
+    }
+
+    private static LakeTableDropIndexJob newLakeTableDropIndexJob() {
+        return new LakeTableDropIndexJob(1L, 2L, 3L, "tbl", 1000L, List.of(-1L), List.of("ix_bm"), List.of("c2"));
     }
 
     @Test
@@ -486,7 +514,7 @@ public class AlterJobV2CopyForPersistTest {
         setField(job, "sourcePartitionNames", Lists.newArrayList("p1"));
         setField(job, "tmpPartitionNames", Lists.newArrayList("tmp_p1"));
         setField(job, "watershedTxnId", 77L);
-        setField(job, "allPartitionOptimized", true);
+        setField(job, job instanceof OptimizeJobV2 ? "updateDefaultDistribution" : "allPartitionOptimized", true);
         setField(job, "distributionInfo", new RandomDistributionInfo(3));
         setField(job, "optimizeOperation", "TEST");
     }

@@ -25,7 +25,6 @@
 #include "common/config_scan_io_fwd.h"
 #include "common/util/thrift_client_cache.h"
 #include "compute_env/global_dict/fragment_dict_state.h"
-#include "compute_env/global_dict/parser.h"
 #include "compute_env/query/fragment_runtime_state.h"
 #include "compute_env/query/query_runtime_state.h"
 #include "connector/hive/hive_chunk_sink.h"
@@ -194,6 +193,7 @@ Status HiveDataSource::open(RuntimeState* state) {
                 "Invalid table type. Only hive/iceberg/hudi/delta lake/file/paimon/kudu table are supported");
     }
     RETURN_IF_ERROR(_check_all_slots_nullable());
+    RETURN_IF_ERROR(reject_query_global_dicts(state->fragment_dict_state(), _tuple_desc));
     bool enable_cache_select =
             state->query_options().__isset.enable_cache_select && state->query_options().enable_cache_select;
 
@@ -456,6 +456,30 @@ Status HiveDataSource::_init_extended_values() {
     RETURN_IF_ERROR(ExprExecutor::prepare(_scanner_ctx.extended_col_expr_ctxs, _runtime_state));
     RETURN_IF_ERROR(ExprExecutor::open(_scanner_ctx.extended_col_expr_ctxs, _runtime_state));
 
+    // Extended columns (e.g. Iceberg `_file`, `$spec_id`) are constant per scan range and are
+    // appended to the chunk after the file reader runs, so the readers never evaluate the
+    // single-slot conjuncts on them. Evaluate those conjuncts here, the same way identity
+    // partition conjuncts are, and skip the whole scan range when they reject the values.
+    auto extended_chunk = std::make_shared<Chunk>();
+    std::vector<ExprContext*> ctxs;
+    const auto& by_slot = _scanner_ctx.format_scan_context.conjuncts.by_slot;
+    for (size_t i = 0; i < _scanner_ctx.extended_col_slots.size(); i++) {
+        SlotId slot_id = _scanner_ctx.extended_col_slots[i]->id();
+        auto it = by_slot.find(slot_id);
+        if (it == by_slot.end()) continue;
+        int extended_col_idx = _scanner_ctx.index_in_extended_columns[i];
+        ASSIGN_OR_RETURN(auto value_col, _scanner_ctx.extended_col_expr_ctxs[extended_col_idx]->evaluate(nullptr));
+        DCHECK(value_col->is_constant());
+        extended_chunk->append_column(std::move(value_col), slot_id);
+        ctxs.insert(ctxs.end(), it->second.begin(), it->second.end());
+    }
+    if (!ctxs.empty()) {
+        RETURN_IF_ERROR(ChunkPredicateEvaluator::eval_conjuncts(ctxs, extended_chunk.get()));
+        if (!extended_chunk->has_rows()) {
+            _partition_filter.filter_by_eval = true;
+        }
+    }
+
     return Status::OK();
 }
 
@@ -537,6 +561,21 @@ void HiveDataSource::_init_tuples_and_slots(RuntimeState* state) {
     // min/max optimization is active.
     if (hdfs_scan_node.__isset.can_use_any_column) {
         _scanner_ctx.format_scan_context.options.can_use_any_column = hdfs_scan_node.can_use_any_column;
+    }
+    // The placeholder is never a partition column of the FE, so a materialized slot that is the source of an Iceberg
+    // partition transform is a column the query reads (a file stores it as data).
+    if (_scanner_ctx.format_scan_context.options.can_use_any_column) {
+        if (auto* iceberg_table = dynamic_cast<const IcebergTableDescriptor*>(_scanner_ctx.hive_table)) {
+            std::unordered_set<std::string> source_names;
+            for (const auto& name : iceberg_table->partition_source_column_names()) {
+                source_names.insert(_scanner_ctx.formatted_name(name));
+            }
+            for (auto* slot : _scanner_ctx.materialize_slots) {
+                if (source_names.contains(_scanner_ctx.formatted_name(slot->col_name()))) {
+                    _scanner_ctx.format_scan_context.options.any_column_queried_slots.insert(slot->id());
+                }
+            }
+        }
     }
     if (hdfs_scan_node.__isset.can_use_count_opt) {
         _scanner_ctx.format_scan_context.options.use_count_opt = hdfs_scan_node.can_use_count_opt;
@@ -634,11 +673,6 @@ Status HiveDataSource::_decompose_conjunct_ctxs(RuntimeState* state) {
             _scanner_ctx.format_scan_context.conjuncts.by_slot[slot_id].emplace_back(ctx);
         }
     }
-    // rewrite dict
-    auto* fragment_dict_state = state->fragment_dict_state();
-    DCHECK(fragment_dict_state != nullptr);
-    RETURN_IF_ERROR(fragment_dict_state->mutable_dict_optimize_parser()->rewrite_conjuncts(
-            state, &_scanner_ctx.format_scan_context.conjuncts.scanner_ctxs));
     return Status::OK();
 }
 
@@ -803,35 +837,26 @@ void HiveDataSource::_init_runtime_filter_counters() {
     }
 }
 
-Status HiveDataSource::_init_global_dicts(HdfsScannerContext* ctx) {
-    const THdfsScanNode& hdfs_scan_node = _provider->_hdfs_scan_node;
-    const auto* fragment_dict_state = _runtime_state->fragment_dict_state();
-    DCHECK(fragment_dict_state != nullptr);
-    const auto& global_dict_map = fragment_dict_state->query_global_dicts();
-    auto global_dict = _pool.add(new ColumnIdToGlobalDictMap());
-    // mapping column id to storage column ids
-    TupleDescriptor* tuple_desc = _runtime_state->desc_tbl().get_tuple_descriptor(hdfs_scan_node.tuple_id);
-    DictOptimizeParser::rewrite_descriptor(_runtime_state, {}, {}, &tuple_desc->decoded_slots());
-    for (auto slot : tuple_desc->slots()) {
-        if (!slot->is_materialized()) {
-            continue;
-        }
-        auto iter = global_dict_map.find(slot->id());
-        if (iter != global_dict_map.end()) {
-            auto& dict_map = iter->second.first;
-            global_dict->emplace(slot->id(), const_cast<GlobalDictMap*>(&dict_map));
-#ifdef DEBUG
-            std::stringstream ss;
-            ss << "slot_id: " << slot->id() << " global dict: ";
-            for (const auto& kv : dict_map) {
-                ss << "<" << kv.first << " " << kv.second << ">"
-                   << ", ";
-            }
-            LOG(INFO) << ss.str();
-#endif
+// Global dicts are no longer applied to Hive/Iceberg/... file scans. An older FE may still plan a dict-encoded
+// slot for this scan during a rolling upgrade; the scan would then read strings into an INT slot. Return
+// GLOBAL_DICT_NOT_MATCH so that FE re-plans the query without the lake dict optimization. The message carries no
+// "SlotId:" so the old FE skips its async dict refresh. Only slots of this scan are checked: the fragment may also
+// hold dicts for OLAP scans.
+Status HiveDataSource::reject_query_global_dicts(const FragmentDictState* fragment_dict_state,
+                                                 const TupleDescriptor* tuple_desc) {
+    if (fragment_dict_state == nullptr) {
+        return Status::OK();
+    }
+    const auto& global_dicts = fragment_dict_state->query_global_dicts();
+    if (global_dicts.empty()) {
+        return Status::OK();
+    }
+    for (const auto* slot : tuple_desc->slots()) {
+        if (global_dicts.find(slot->id()) != global_dicts.end()) {
+            return Status::GlobalDictNotMatch(
+                    "global dict is not supported on external table scan, re-plan without it");
         }
     }
-    ctx->format_scan_context.global_dictmaps = global_dict;
     return Status::OK();
 }
 
@@ -893,7 +918,6 @@ Status HiveDataSource::_init_scanner(RuntimeState* state) {
             _scanner_ctx.format_scan_context.column_access_paths.clear();
         }
     }
-    RETURN_IF_ERROR(_init_global_dicts(&_scanner_ctx));
     _scanner_ctx.runtime_filter_collector = _runtime_filters;
     // ConnectorChunkSource calls DataSource::set_driver_sequence() in its constructor,
     // well before open() reaches here, so this value is already final.  See
@@ -994,6 +1018,10 @@ Status HiveDataSource::_init_scanner(RuntimeState* state) {
         scanner = new CacheSelectScanner();
     } else if (_scanner_ctx.format_scan_context.options.use_partition_column_value_only) {
         scanner = new HdfsPartitionScanner();
+    } else if (scan_range.__isset.paimon_global_index_scan_range) {
+        // The virtual index table uses the Paimon descriptor for cloud credentials and
+        // table metadata, but has its own result-producing scanner.
+        ASSIGN_OR_RETURN(scanner, create_paimon_global_index_scanner());
     } else if (use_paimon_native_reader) {
         // Loads the paimon-cpp shim on first use; fails the query with an
         // actionable error (suggesting paimon_reader_mode='JNI') when the
@@ -1152,6 +1180,10 @@ int64_t HiveDataSource::num_rows_read() const {
 int64_t HiveDataSource::num_bytes_read() const {
     if (_scanner == nullptr) return 0;
     return _scanner->num_bytes_read();
+}
+ScanAuditCounters HiveDataSource::scan_audit_counters() const {
+    if (_scanner == nullptr) return {};
+    return _scanner->scan_audit_counters();
 }
 int64_t HiveDataSource::cpu_time_spent() const {
     if (_scanner == nullptr) return 0;

@@ -46,6 +46,9 @@ import com.starrocks.persist.ColumnIdExpr;
 import com.starrocks.persist.ExpressionSerializedObject;
 import com.starrocks.persist.gson.GsonPostProcessable;
 import com.starrocks.persist.gson.GsonPreProcessable;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.proto.ColumnListPB;
+import com.starrocks.persist.proto.ColumnPB;
 import com.starrocks.planner.expression.ExprToThrift;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.analyzer.AstToSQLBuilder;
@@ -71,6 +74,7 @@ import com.starrocks.type.NullType;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.ScalarType;
 import com.starrocks.type.Type;
+import com.starrocks.type.TypeProtoConverter;
 import com.starrocks.type.TypeSerializer;
 import org.apache.commons.lang.StringEscapeUtils;
 import org.apache.commons.text.translate.UnicodeUnescaper;
@@ -887,7 +891,7 @@ public class Column implements Writable, GsonPreProcessable, GsonPostProcessable
         if (isGeneratedColumn()) {
             String generatedColumnSql;
             if (idToColumn != null) {
-                generatedColumnSql = ExprToSql.toSql(generatedColumnExpr.convertToColumnNameExpr(idToColumn));
+                generatedColumnSql = AstToSQLBuilder.toSQL(generatedColumnExpr.convertToColumnNameExpr(idToColumn));
             } else {
                 generatedColumnSql = generatedColumnExpr.toSql();
             }
@@ -1099,7 +1103,14 @@ public class Column implements Writable, GsonPreProcessable, GsonPostProcessable
         if (generatedColumnExprSerialized != null && generatedColumnExprSerialized.getExpressionSql() != null) {
             generatedColumnExpr = generatedColumnExprSerialized.deserialize();
         }
+        rebuildTransientState();
+    }
 
+    /**
+     * Derives the in-memory state that is not persisted from the fields that are. Shared by the GSON hook and
+     * {@link #fromProto}.
+     */
+    private void rebuildTransientState() {
         if (columnId == null || Strings.isNullOrEmpty(columnId.getId())) {
             columnId = ColumnId.create(name);
         }
@@ -1122,6 +1133,115 @@ public class Column implements Writable, GsonPreProcessable, GsonPostProcessable
         if (generatedColumnExpr != null) {
             generatedColumnExprSerialized = ExpressionSerializedObject.create(generatedColumnExpr);
         }
+    }
+
+    public ColumnPB toProto() {
+        ColumnPB.Builder builder = ColumnPB.newBuilder()
+                .setUniqueId(uniqueId)
+                .setIsAggregationTypeImplicit(isAggregationTypeImplicit)
+                .setIsKey(isKey)
+                .setIsAllowNull(isAllowNull)
+                .setIsAutoIncrement(isAutoIncrement)
+                .setIsHidden(isHidden)
+                .setCreatedTime(createdTime);
+        if (name != null) {
+            builder.setName(name);
+        }
+        if (type != null) {
+            builder.setType(TypeProtoConverter.toProto(type));
+        }
+        if (columnId != null && columnId.getId() != null) {
+            builder.setColumnId(columnId.getId());
+        }
+        if (aggregationType != null) {
+            builder.setAggregationType(ProtoEnums.toProto(aggregationType, ColumnPB.AggregateType.class));
+        }
+        if (aggStateDesc != null) {
+            builder.setAggStateDesc(TypeProtoConverter.toProto(aggStateDesc));
+        }
+        if (defaultValue != null) {
+            builder.setDefaultValue(defaultValue);
+        }
+        if (defaultExpr != null) {
+            builder.setDefaultExpr(defaultExpr.toProto());
+        }
+        if (comment != null) {
+            builder.setComment(comment);
+        }
+        if (physicalName != null) {
+            builder.setPhysicalName(physicalName);
+        }
+        // Same rule as gsonPreProcess: the live expression wins over the serialized form it was loaded from.
+        ExpressionSerializedObject generated = generatedColumnExpr != null
+                ? ExpressionSerializedObject.create(generatedColumnExpr) : generatedColumnExprSerialized;
+        if (generated != null && generated.getExpressionSql() != null) {
+            builder.setGeneratedColumnExpr(generated.getExpressionSql());
+        }
+        return builder.build();
+    }
+
+    public static Column fromProto(ColumnPB pb) {
+        Column column = new Column();
+        column.name = pb.getName();
+        if (pb.hasColumnId()) {
+            column.columnId = ColumnId.create(pb.getColumnId());
+        }
+        if (pb.hasUniqueId()) {
+            column.uniqueId = pb.getUniqueId();
+        }
+        if (pb.hasType()) {
+            column.type = TypeProtoConverter.fromProto(pb.getType());
+        } else {
+            LOG.warn("Missing type for image column {}", column.name);
+        }
+        if (pb.hasAggregationType()) {
+            column.aggregationType = ProtoEnums.fromProto(pb.getAggregationType(), pb.getAggregationTypeValue(),
+                    AggregateType.class, column.aggregationType);
+        }
+        // A missing column type leaves the shared NullType singleton in place.
+        if (pb.hasType() && pb.hasAggStateDesc()) {
+            column.aggStateDesc = TypeProtoConverter.fromProto(pb.getAggStateDesc());
+        }
+        if (pb.hasIsAggregationTypeImplicit()) {
+            column.isAggregationTypeImplicit = pb.getIsAggregationTypeImplicit();
+        }
+        if (pb.hasIsKey()) {
+            column.isKey = pb.getIsKey();
+        }
+        if (pb.hasIsAllowNull()) {
+            column.isAllowNull = pb.getIsAllowNull();
+        }
+        if (pb.hasIsAutoIncrement()) {
+            column.isAutoIncrement = pb.getIsAutoIncrement();
+        }
+        if (pb.hasDefaultValue()) {
+            column.defaultValue = pb.getDefaultValue();
+        }
+        if (pb.hasDefaultExpr()) {
+            column.defaultExpr = DefaultExpr.fromProto(pb.getDefaultExpr());
+        }
+        if (pb.hasComment()) {
+            column.comment = pb.getComment();
+        }
+        if (pb.hasPhysicalName()) {
+            column.physicalName = pb.getPhysicalName();
+        }
+        if (pb.hasGeneratedColumnExpr()) {
+            column.generatedColumnExprSerialized = new ExpressionSerializedObject(pb.getGeneratedColumnExpr());
+            try {
+                column.generatedColumnExpr = column.generatedColumnExprSerialized.deserialize();
+            } catch (RuntimeException e) {
+                LOG.warn("Failed to restore generated expression for column {}", column.name, e);
+            }
+        }
+        if (pb.hasIsHidden()) {
+            column.isHidden = pb.getIsHidden();
+        }
+        if (pb.hasCreatedTime()) {
+            column.createdTime = pb.getCreatedTime();
+        }
+        column.rebuildTransientState();
+        return column;
     }
 
     public ColumnId getColumnId() {
@@ -1193,5 +1313,22 @@ public class Column implements Writable, GsonPreProcessable, GsonPostProcessable
             return "row".equalsIgnoreCase(functionName);
         }
         return false;
+    }
+
+    /** Image v3 form of a list of columns that can be null: the wrapper keeps the null / empty distinction. */
+    public static ColumnListPB toListProto(List<Column> columns) {
+        ColumnListPB.Builder builder = ColumnListPB.newBuilder();
+        for (Column column : columns) {
+            builder.addColumns(column.toProto());
+        }
+        return builder.build();
+    }
+
+    public static List<Column> fromListProto(ColumnListPB pb) {
+        List<Column> columns = new ArrayList<>(pb.getColumnsCount());
+        for (ColumnPB column : pb.getColumnsList()) {
+            columns.add(fromProto(column));
+        }
+        return columns;
     }
 }

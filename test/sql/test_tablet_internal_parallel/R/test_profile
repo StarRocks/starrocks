@@ -15,6 +15,10 @@ function: update_be_config("tablet_internal_parallel_min_scan_dop", "1")
 -- result:
 None
 -- !result
+function: update_be_config("enable_index_segment_level_zonemap_filter", "true")
+-- result:
+None
+-- !result
 set enable_async_profile=false;
 -- result:
 -- !result
@@ -306,4 +310,5 @@ CLEANUP {
     function: update_be_config("tablet_internal_parallel_max_splitted_scan_rows", "1048576")
     function: update_be_config("tablet_internal_parallel_max_splitted_scan_bytes", "536870912")
     function: update_be_config("tablet_internal_parallel_min_scan_dop", "4")
+    function: update_be_config("enable_index_segment_level_zonemap_filter", "true")
 } END CLEANUP

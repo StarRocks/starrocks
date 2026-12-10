@@ -3,6 +3,7 @@ sidebar_position: 50
 displayed_sidebar: docs
 keywords: ['iceberg', 'ddl', 'create table', 'alter table', 'create database', 'drop table', 'create view', 'alter view']
 description: "StarRocks Iceberg Catalog supports a variety of Data Definition Language (DDL) operations, including creating and managing databases, tables, and views."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # Iceberg DDL operations
@@ -151,7 +152,7 @@ Each `partition_expr` can be:
 - `transform_expr(column_name)`
 - `transform_expr(column_name, parameter)`
 
-StarRocks supports partition transformation expressions defined in the Apache Iceberg specification.
+StarRocks supports the following partition transforms: identity (a column name or `identity()`), `year()`, `month()`, `day()`, `hour()`, `truncate()`, `bucket()`, and `void()`. Other transforms return an error.
 
 :::note
 Partition columns support all data types except FLOAT, DOUBLE, DECIMAL, and DATETIME.
@@ -173,9 +174,10 @@ Key table properties:
 - `file_format`: File format. Only `parquet` (Default) is supported.
 - `compression_codec`: Compression algorithm. Options: SNAPPY, GZIP, ZSTD, LZ4 (Default: `zstd`).
 - `format-version`: Iceberg format version of the table. Options: `1`, `2`, `3`, `4` (Default: `2`). Format version 4 is supported from v26.4 onwards, and StarRocks reads and writes format version 4 tables the same way as format version 3 tables. Iceberg writes the manifests of a format version 4 table as Parquet files. The location of a format version 4 table must include a URI scheme, such as `s3://` or `hdfs://`, so a table whose location has no scheme cannot be upgraded to format version 4.
-- `write.metadata.metrics.default`: Default metrics mode for the column statistics StarRocks writes into data files. Options: `none`, `counts`, `truncate(N)`, `full` (Default: `truncate(16)`). `none` writes no statistics, `counts` writes only value and null counts, `truncate(N)` also writes lower and upper bounds with STRING and BINARY bounds truncated to N characters (bytes), and `full` writes untruncated bounds.
-- `write.metadata.metrics.column.<col>`: Metrics mode for column `<col>`, overriding the default. Options are the same as `write.metadata.metrics.default`.
-- `write.metadata.metrics.max-inferred-column-defaults`: When `write.metadata.metrics.default` is not set, only the first N columns get the default `truncate(16)` and the remaining columns get `none` (Default: `100`).
+- `write.metadata.metrics.default`: Default metrics mode for the column statistics StarRocks writes into data files. Options: `none`, `counts`, `truncate(N)`, `full` (Default: `truncate(16)`). `none` writes no statistics, `counts` writes only value and null counts, `truncate(N)` also writes lower and upper bounds with STRING and BINARY bounds truncated to N characters (bytes), and `full` writes untruncated bounds. This property is supported from v4.2.1 onwards.
+- `write.metadata.metrics.column.<col>`: Metrics mode for column `<col>`, overriding the default. Options are the same as `write.metadata.metrics.default`. This property is supported from v4.2.1 onwards.
+- `write.metadata.metrics.max-inferred-column-defaults`: When `write.metadata.metrics.default` is not set, only the first N columns get the default `truncate(16)` and the remaining columns get `none` (Default: `100`). This property is supported from v4.2.1 onwards.
+- `identifier-fields`: Comma-separated names of the columns that identify a row, stored as the Iceberg schema's identifier fields. Each column must be a top-level `NOT NULL` column of a primitive type other than FLOAT or DOUBLE. This property can only be set in CREATE TABLE. This property is supported from v4.2.1 onwards.
 
 ### Examples
 

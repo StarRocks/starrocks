@@ -46,6 +46,7 @@ import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PartitionInfo;
 import com.starrocks.catalog.PartitionKey;
+import com.starrocks.catalog.SqlFunction;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
 import com.starrocks.catalog.system.SystemTable;
@@ -58,12 +59,15 @@ import com.starrocks.common.Pair;
 import com.starrocks.common.util.DateUtils;
 import com.starrocks.common.util.PartitionTimeUtils;
 import com.starrocks.common.util.TimeUtils;
+import com.starrocks.credential.CloudConfiguration;
+import com.starrocks.credential.CloudType;
 import com.starrocks.lake.LakeMaterializedView;
 import com.starrocks.lake.LakeTable;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
+import com.starrocks.server.StorageVolumeMgr;
 import com.starrocks.service.PartitionMeasure;
 import com.starrocks.sql.ast.AddPartitionClause;
 import com.starrocks.sql.ast.AstTraverser;
@@ -110,6 +114,7 @@ import com.starrocks.sql.ast.expression.CompoundPredicate;
 import com.starrocks.sql.ast.expression.DateLiteral;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.ExprToSql;
+import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.ast.expression.FieldReference;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.sql.ast.expression.GroupingFunctionCallExpr;
@@ -132,6 +137,8 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.sql.parser.ParsingException;
 import com.starrocks.statistic.StatsConstants;
+import com.starrocks.storagevolume.StorageVolume;
+import com.starrocks.thrift.TFunctionBinaryType;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.BooleanType;
 import com.starrocks.type.DateType;
@@ -160,6 +167,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -330,6 +338,127 @@ public class AnalyzerUtils {
             }
         }
         return fn;
+    }
+
+    public static boolean isPresignedBuiltin(Function fn) {
+        return fn != null && fn.getBinaryType() == TFunctionBinaryType.BUILTIN
+                && (FunctionSet.GET_PRESIGNED_URL.equalsIgnoreCase(fn.functionName())
+                || FunctionSet.GET_PRESIGNED_FILE.equalsIgnoreCase(fn.functionName()));
+    }
+
+    public static boolean containsPresignedFunction(ParseNode node) {
+        PresignedFunctionFinder finder = new PresignedFunctionFinder();
+        finder.visit(node);
+        return finder.found;
+    }
+
+    private static class PresignedFunctionFinder extends AstTraverser<Void, Void> {
+        private boolean found;
+
+        @Override
+        public Void visitFunctionCall(FunctionCallExpr expr, Void context) {
+            if (isPresignedBuiltin(expr.getFn())) {
+                found = true;
+            }
+            // SQL UDF bodies are not expression children; inspect them too so cached plans cannot skip
+            // storage volume authorization or retain stale credentials for nested presign calls.
+            if (expr.getFn() instanceof SqlFunction sqlFunction
+                    && sqlFunction.getAnalyzeExpr() != null) {
+                visit(sqlFunction.getAnalyzeExpr(), context);
+            }
+            return super.visitExpression(expr, context);
+        }
+    }
+
+    /**
+     * Looks up the builtin GET_PRESIGNED_URL or GET_PRESIGNED_FILE for a call. Both sign with the credentials of a
+     * storage volume, so, like {@link #getUdfFunction}, the lookup also authorizes: the volume is resolved, the
+     * caller needs USAGE on it, and its cloud configuration is bound to a per-call copy of the function, which
+     * carries it to the BE in {@code TFunction.cloud_configuration}.
+     *
+     * <p>The volume's LOCATIONS are deliberately not consulted: the functions sign any absolute object URI with the
+     * volume's credentials.
+     *
+     * <p>This has to run before the generic builtin lookup, which would return the shared, unbound builtin. The
+     * presign builtins declare no named arguments, so the named-argument lookups cannot resolve them either.
+     *
+     * @return the bound function, or null if the call is not a presign call or matches no presign overload, in
+     * which case a user function that shares the name can still be found
+     */
+    public static Function getPresignedFunction(ConnectContext context, FunctionCallExpr node, Type[] argTypes) {
+        String fnName = node.getFunctionName();
+        if (!FunctionSet.GET_PRESIGNED_URL.equalsIgnoreCase(fnName)
+                && !FunctionSet.GET_PRESIGNED_FILE.equalsIgnoreCase(fnName)) {
+            return null;
+        }
+        Function fn = ExprUtils.getBuiltinFunction(fnName, argTypes, Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF);
+        if (fn == null) {
+            return null;
+        }
+        String displayName = fn.functionName().toUpperCase(Locale.ROOT);
+
+        // The lookup accepts anything that can be cast implicitly; these functions are stricter about it.
+        Type targetType = argTypes[1];
+        if (FunctionSet.GET_PRESIGNED_FILE.equalsIgnoreCase(fnName)) {
+            // GET_PRESIGNED_FILE
+            if (!targetType.isFileType() && !targetType.isNull()) {
+                throw new SemanticException(String.format("%s requires a FILE as its second argument, but got %s",
+                        displayName, targetType.toSql()), node.getPos());
+            }
+        } else {
+            // GET_PREDIGNED_URL
+            if (!targetType.isStringType() && !targetType.isNull()) {
+                throw new SemanticException(String.format("%s requires a string URI as its second argument, but got %s",
+                        displayName, targetType.toSql()), node.getPos());
+            }
+        }
+
+        // check expiration argument
+        if (argTypes.length > 2 && !argTypes[2].isIntegerType() && !argTypes[2].isNull()) {
+            throw new SemanticException(String.format(
+                    "%s requires an integer expiration time in seconds, but got %s; use CAST to convert it",
+                    displayName, argTypes[2].toSql()), node.getPos());
+        }
+
+        Expr volumeExpr = node.getChild(0);
+        if (!(volumeExpr instanceof StringLiteral)) {
+            throw new SemanticException(String.format(
+                    "%s requires the storage volume name to be a non-NULL string literal", displayName),
+                    node.getPos());
+        }
+        String volumeName = ((StringLiteral) volumeExpr).getStringValue();
+
+        StorageVolume volume = GlobalStateMgr.getCurrentState().getStorageVolumeMgr().getStorageVolumeByName(volumeName);
+        if (volume == null) {
+            throw new SemanticException(String.format("%s: storage volume '%s' does not exist",
+                    displayName, volumeName), node.getPos());
+        }
+        if (StorageVolumeMgr.BUILTIN_STORAGE_VOLUME.equals(volumeName)) {
+            throw new SemanticException(String.format("%s cannot use the builtin storage volume '%s'",
+                    displayName, volumeName), node.getPos());
+        }
+        try {
+            Authorizer.checkStorageVolumeAction(context, volumeName, PrivilegeType.USAGE);
+        } catch (AccessDeniedException e) {
+            AccessDeniedException.reportAccessDenied(null, context.getCurrentUserIdentity(), context.getCurrentRoleIds(),
+                    PrivilegeType.USAGE.name(), ObjectType.STORAGE_VOLUME.name(), volumeName);
+        }
+        if (!Boolean.TRUE.equals(volume.getEnabled())) {
+            throw new SemanticException(String.format("%s: storage volume '%s' is disabled",
+                    displayName, volumeName), node.getPos());
+        }
+        CloudConfiguration cloudConfiguration = volume.getCloudConfiguration();
+        if (!StorageVolume.StorageVolumeType.S3.toString().equals(volume.getType()) || cloudConfiguration == null
+                || cloudConfiguration.getCloudType() != CloudType.AWS) {
+            throw new SemanticException(String.format(
+                    "%s only supports S3 storage volumes, but storage volume '%s' has type %s",
+                    displayName, volumeName, volume.getType()), node.getPos());
+        }
+
+        // The builtin is a shared singleton: bind the credentials to a copy that belongs to this call.
+        Function bound = fn.copy();
+        bound.setCloudConfiguration(cloudConfiguration);
+        return bound;
     }
 
     // Get all the db used, the query needs to add locks to them
@@ -833,6 +962,28 @@ public class AnalyzerUtils {
             }
         }
 
+        /**
+         * In {@code WITH w AS (...) (SELECT ...)} the parser puts the with clause on the parenthesized query, a
+         * subquery, and the analyzer reads it there as on any query. {@link AstTraverser} walks only the subquery's
+         * query, so walk its CTEs here, in a scope of their own: their tables are read whether or not the query uses
+         * them, and a name the query reads that they define is a CTE, not a table.
+         */
+        @Override
+        public Void visitSubqueryRelation(SubqueryRelation node, Void context) {
+            if (!node.hasWithClause()) {
+                return super.visitSubqueryRelation(node, context);
+            }
+            cteNameScopes.push(new HashSet<>());
+            recursiveCteScopes.push(node.isHasRecursiveCTE());
+            try {
+                node.getCteRelations().forEach(cte -> visit(cte, context));
+                return super.visitSubqueryRelation(node, context);
+            } finally {
+                recursiveCteScopes.pop();
+                cteNameScopes.pop();
+            }
+        }
+
         // ------------------------------------------- DML Statement -------------------------------------------------------
 
         @Override
@@ -1077,6 +1228,35 @@ public class AnalyzerUtils {
 
     public static void copyOlapTable(StatementBase statementBase, Set<OlapTable> olapTables) {
         new AnalyzerUtils.OlapTableCollector(olapTables, true).visit(statementBase);
+    }
+
+    /**
+     * The union that defines {@code cte}, if its name comes into scope partway through its definition; null if it
+     * comes into scope after the whole definition.
+     *
+     * <p>A CTE is in scope only after its own definition: in {@code WITH t0 AS (SELECT * FROM t0)} the inner
+     * {@code t0} is the table. In a WITH RECURSIVE clause a CTE defined by a union is in scope after its anchor, the
+     * first operand, and before its recursive members, the other operands, as
+     * {@code QueryAnalyzer#tryProcessRecursiveCte} has it: a self-reference there is the CTE, not a table. The
+     * union's own with clause is in scope for all the operands, and comes before the recursive CTE's name, so a
+     * same-named CTE defined there shadows it. When it finds no self-reference, the analyzer analyzes the whole
+     * definition again as a CTE that is not recursive, under the same scoping.
+     *
+     * <p>For the walks that run before analysis, which must agree with the analyzer on what is a table. The
+     * parser does not mark a CTE recursive, so {@code AstTraverser#visitCTE} does not leave the recursive members
+     * out of such a walk.
+     *
+     * @param inRecursiveWithClause whether the with clause that defines {@code cte} is WITH RECURSIVE
+     */
+    public static UnionRelation recursiveCteUnion(CTERelation cte, boolean inRecursiveWithClause) {
+        if (!inRecursiveWithClause || cte.getCteQueryStatement() == null) {
+            return null;
+        }
+        if (cte.getCteQueryStatement().getQueryRelation() instanceof UnionRelation union
+                && !union.getRelations().isEmpty()) {
+            return union;
+        }
+        return null;
     }
 
     /** The olap tables {@link #copyOlapTable} would copy, left in place. */
@@ -2241,6 +2421,28 @@ public class AnalyzerUtils {
         return Arrays.stream(types).map(type -> replaceNullType2Boolean(type)).toArray(Type[]::new);
     }
 
+    /**
+     * Returns true if the type is NULL or contains NULL inside an ARRAY/MAP/STRUCT. Such a type was inferred
+     * from the context rather than declared, and NULL has no SQL spelling.
+     */
+    public static boolean containsNullType(Type type) {
+        if (type.isNull()) {
+            return true;
+        } else if (type.isArrayType()) {
+            return containsNullType(((ArrayType) type).getItemType());
+        } else if (type.isMapType()) {
+            MapType mapType = (MapType) type;
+            return containsNullType(mapType.getKeyType()) || containsNullType(mapType.getValueType());
+        } else if (type.isStructType()) {
+            for (StructField field : ((StructType) type).getFields()) {
+                if (containsNullType(field.getType())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     public static Type replaceNullType2Boolean(Type type) {
         if (type.isNull()) {
             return BooleanType.BOOLEAN;
@@ -2284,12 +2486,45 @@ public class AnalyzerUtils {
     }
 
     public static void checkNondeterministicFunction(ParseNode node) {
+        findFunctionCall(node, FunctionCallExpr::isNondeterministicBuiltinFnName).ifPresent(expr -> {
+            throw new SemanticException("Materialized view query statement select item " +
+                    ExprToSql.toSql(expr) + " not supported nondeterministic function", expr.getPos());
+        });
+    }
+
+    public static Optional<FunctionCallExpr> findCurrentTimeFunction(ParseNode node) {
+        return findFunctionCall(node, AnalyzerUtils::readsCurrentTime);
+    }
+
+    private static boolean readsCurrentTime(FunctionCallExpr expr) {
+        Function fn = expr.getFn();
+        if (fn instanceof SqlFunction sqlFunction) {
+            return sqlFunction.getAnalyzeExpr() != null
+                    && findCurrentTimeFunction(sqlFunction.getAnalyzeExpr()).isPresent();
+        }
+        // A UDF may share a time function's name with another signature.
+        if (fn != null && fn.getBinaryType() != TFunctionBinaryType.BUILTIN) {
+            return false;
+        }
+        String functionName = expr.getFunctionName();
+        if (!FunctionSet.nonDeterministicTimeFunctions.contains(functionName)) {
+            return false;
+        }
+        // unix_timestamp(x) converts its argument; only the no-argument form reads the clock.
+        return !FunctionSet.UNIX_TIMESTAMP.equals(functionName) || expr.getChildren().isEmpty();
+    }
+
+    private static Optional<FunctionCallExpr> findFunctionCall(ParseNode node, Predicate<FunctionCallExpr> predicate) {
+        List<FunctionCallExpr> matches = new ArrayList<>();
         new AstTraverser<Void, Void>() {
             @Override
             public Void visitFunctionCall(FunctionCallExpr expr, Void context) {
-                if (expr.isNondeterministicBuiltinFnName()) {
-                    throw new SemanticException("Materialized view query statement select item " +
-                            ExprToSql.toSql(expr) + " not supported nondeterministic function", expr.getPos());
+                if (!matches.isEmpty()) {
+                    return null;
+                }
+                if (predicate.apply(expr)) {
+                    matches.add(expr);
+                    return null;
                 }
                 return super.visitFunctionCall(expr, context);
             }
@@ -2315,6 +2550,7 @@ public class AnalyzerUtils {
                 return null;
             }
         }.visit(node);
+        return matches.stream().findFirst();
     }
 
     static class NonDeterministicAnalyzeVisitor extends AstTraverser<Void, Void> {
@@ -2327,6 +2563,11 @@ public class AnalyzerUtils {
         private boolean containsNonDeterministicFunction(FunctionCallExpr expr) {
             String functionName = expr.getFunctionName();
             if (functionName == null) {
+                return false;
+            }
+            // With a consistent session timezone, unix_timestamp(x) only converts its input.
+            // Keep visiting the arguments so unix_timestamp(now()) is still rejected.
+            if (FunctionSet.UNIX_TIMESTAMP.equals(functionName) && !expr.getChildren().isEmpty()) {
                 return false;
             }
             return FunctionSet.allNonDeterministicFunctions.contains(functionName);

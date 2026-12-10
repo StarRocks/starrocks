@@ -81,19 +81,45 @@ public class DistinctAggTest extends PlanTestBase {
     }
 
     @Test
+    void testGroupByCountDistinctRewriteKeepsDecimalType() throws Exception {
+        // The distinct column is the distribution key, so GroupByCountDistinctRewriteRule turns
+        // multi_distinct_sum into sum. The sum must keep the analyzed decimal type instead of the
+        // builtin's wildcard DECIMAL128(-1, -1).
+        starRocksAssert.withTable("CREATE TABLE t_distinct_decimal (\n" +
+                "  k int NULL,\n" +
+                "  d decimal(38, 10) NULL\n" +
+                ") DUPLICATE KEY(k)\n" +
+                "DISTRIBUTED BY HASH(d) BUCKETS 3\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+        try {
+            String sql = "select k, multi_distinct_sum(d) from t_distinct_decimal group by k";
+            String plan = getFragmentPlan(sql);
+            assertContains(plan, "output: sum(2: d)");
+            String thrift = getThriftPlan(sql);
+            assertContains(thrift, "fn:TFunction(name:TFunctionName(function_name:sum)");
+            assertContains(thrift, "scalar_type:TScalarType(type:DECIMAL128, precision:38, scale:10)");
+            assertNotContains(thrift, "precision:-1");
+        } finally {
+            starRocksAssert.dropTable("t_distinct_decimal");
+        }
+    }
+
+    @Test
     void testDistinctConstants() throws Exception {
         String sql = "select count(distinct 1, 2, 3, 4), sum(distinct 1), avg(distinct 1), " +
                 "group_concat(distinct 1, 2 order by 1), array_agg(distinct 1 order by 1) from t0 group by v2;";
         String plan = getFragmentPlan(sql);
         assertContains(plan, "1:AGGREGATE (update serialize)\n" +
                 "  |  STREAMING\n" +
-                "  |  output: multi_distinct_count(1, 2, 3, 4), multi_distinct_sum(1), avg(1), " +
+                // A count distinct of constants only is rewritten to one argument: multi_distinct_count reads
+                // only its first one (RB-1124).
+                "  |  output: multi_distinct_count(if(((1 IS NULL) OR (2 IS NULL)) OR ((3 IS NULL) OR (4 IS NULL)), " +
+                "NULL, 1)), multi_distinct_sum(1), avg(1), " +
                 "group_concat(DISTINCT '1', '2', ','), array_agg_distinct(1)");
         sql = "select count(distinct 1, 2, 3, 4) from t0 group by v2";
         plan = getFragmentPlan(sql);
         assertContains(plan, "3:AGGREGATE (merge finalize)\n" +
-                // The aggregated value (the leading constant 1) is not re-appended to the merge args.
-                "  |  output: multi_distinct_count(4: count, 2, 3, 4)");
+                "  |  output: multi_distinct_count(4: count)");
 
         sql = "select count(distinct v3, 1) from t0 group by v2";
         plan = getFragmentPlan(sql);

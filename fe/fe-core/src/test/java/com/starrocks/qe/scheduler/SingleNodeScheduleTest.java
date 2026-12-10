@@ -18,9 +18,13 @@ import com.starrocks.proto.PExecBatchPlanFragmentsResult;
 import com.starrocks.qe.DefaultCoordinator;
 import com.starrocks.qe.SimpleScheduler;
 import com.starrocks.rpc.BackendServiceClient;
+import com.starrocks.rpc.ConfigurableSerDesFactory;
 import com.starrocks.rpc.PExecBatchPlanFragmentsRequest;
 import com.starrocks.rpc.RpcException;
+import com.starrocks.thrift.TExecBatchPlanFragmentsParams;
+import com.starrocks.thrift.TExecPlanFragmentParams;
 import com.starrocks.thrift.TNetworkAddress;
+import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
 import org.junit.jupiter.api.AfterAll;
@@ -30,6 +34,8 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -89,6 +95,40 @@ public class SingleNodeScheduleTest extends SchedulerTestBase {
 
         Assertions.assertTrue(usedBatchInterface.get(),
                 "single node scheduler should call execBatchPlanFragmentsAsync");
+    }
+
+    @Test
+    public void testExecStatsNodeIdsInCommonParamOnly() throws Exception {
+        boolean enablePlanAdvisor = connectContext.getSessionVariable().isEnablePlanAdvisor();
+        connectContext.getSessionVariable().setEnablePlanAdvisor(true);
+        List<TExecBatchPlanFragmentsParams> batches = new ArrayList<>();
+        new MockUp<BackendServiceClient>() {
+            @Mock
+            Future<PExecBatchPlanFragmentsResult> execBatchPlanFragmentsAsync(Invocation inv, TNetworkAddress address,
+                                                                              byte[] serializedRequest, String protocol)
+                    throws Exception {
+                TExecBatchPlanFragmentsParams batch = new TExecBatchPlanFragmentsParams();
+                ConfigurableSerDesFactory.getTDeserializer(protocol).deserialize(batch, serializedRequest);
+                batches.add(batch);
+                return inv.proceed();
+            }
+        };
+        try {
+            String sql = "select * from lineitem l join orders o on l.l_orderkey = o.o_orderkey";
+            DefaultCoordinator coordinator = startScheduling(sql);
+            Assertions.assertTrue(coordinator.getExecStatus().ok());
+        } finally {
+            connectContext.getSessionVariable().setEnablePlanAdvisor(enablePlanAdvisor);
+        }
+
+        Assertions.assertFalse(batches.isEmpty());
+        for (TExecBatchPlanFragmentsParams batch : batches) {
+            List<Integer> ids = batch.getCommon_param().getExec_stats_node_ids();
+            Assertions.assertFalse(ids == null || ids.isEmpty(), "the common param lost the exec stats ids");
+            for (TExecPlanFragmentParams unique : batch.getUnique_param_per_instance()) {
+                Assertions.assertFalse(unique.isSetExec_stats_node_ids());
+            }
+        }
     }
 
     @Test

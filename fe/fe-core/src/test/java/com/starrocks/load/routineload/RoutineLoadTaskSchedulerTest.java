@@ -177,6 +177,9 @@ public class RoutineLoadTaskSchedulerTest {
         KafkaTaskInfo routineLoadTaskInfo1 = new KafkaTaskInfo(new UUID(1, 1), routineLoadJob, 20000,
                 System.currentTimeMillis(), partitionIdToOffset, Config.routine_load_task_timeout_second * 1000);
         routineLoadTaskInfoQueue.add(routineLoadTaskInfo1);
+        // the scheduler hands a slot only to a task that is still in its job
+        routineLoadJob.state = RoutineLoadJob.JobState.RUNNING;
+        routineLoadJob.routineLoadTaskInfoList.add(routineLoadTaskInfo1);
 
         Map<Long, RoutineLoadTaskInfo> idToRoutineLoadTask = Maps.newHashMap();
         idToRoutineLoadTask.put(1L, routineLoadTaskInfo1);
@@ -230,13 +233,10 @@ public class RoutineLoadTaskSchedulerTest {
         RoutineLoadTaskScheduler routineLoadTaskScheduler = new RoutineLoadTaskScheduler();
 
         Deencapsulation.setField(routineLoadTaskScheduler, "needScheduleTasksQueue", routineLoadTaskInfoQueue);
-        try {
-            routineLoadTaskScheduler.scheduleOneTask(routineLoadTaskInfo1);
-        } catch (Exception e) {
-            Assertions.assertTrue(e instanceof StarRocksException);
-            Assertions.assertEquals("txn does not exist: 1", e.getMessage());
-            Assertions.assertEquals(RoutineLoadJob.JobState.PAUSED, routineLoadJob.state);
-        }
+        StarRocksException e = Assertions.assertThrows(StarRocksException.class,
+                () -> routineLoadTaskScheduler.scheduleOneTask(routineLoadTaskInfo1));
+        Assertions.assertEquals("txn does not exist: 1", e.getMessage());
+        Assertions.assertEquals(RoutineLoadJob.JobState.PAUSED, routineLoadJob.state);
     }
 
     @Test
@@ -254,6 +254,9 @@ public class RoutineLoadTaskSchedulerTest {
         KafkaTaskInfo routineLoadTaskInfo1 = new KafkaTaskInfo(new UUID(1, 1), routineLoadJob, 20000,
                 System.currentTimeMillis(), partitionIdToOffset, Config.routine_load_task_timeout_second * 1000);
         routineLoadTaskInfoQueue.add(routineLoadTaskInfo1);
+        // the scheduler hands a slot only to a task that is still in its job
+        routineLoadJob.state = RoutineLoadJob.JobState.RUNNING;
+        routineLoadJob.routineLoadTaskInfoList.add(routineLoadTaskInfo1);
 
         Map<Long, RoutineLoadTaskInfo> idToRoutineLoadTask = Maps.newHashMap();
         idToRoutineLoadTask.put(1L, routineLoadTaskInfo1);
@@ -307,13 +310,10 @@ public class RoutineLoadTaskSchedulerTest {
         RoutineLoadTaskScheduler routineLoadTaskScheduler = new RoutineLoadTaskScheduler();
 
         Deencapsulation.setField(routineLoadTaskScheduler, "needScheduleTasksQueue", routineLoadTaskInfoQueue);
-        try {
-            routineLoadTaskScheduler.scheduleOneTask(routineLoadTaskInfo1);
-        } catch (Exception e) {
-            Assertions.assertTrue(e instanceof MetaNotFoundException);
-            Assertions.assertEquals("database 1 does not exist", e.getMessage());
-            Assertions.assertEquals(RoutineLoadJob.JobState.CANCELLED, routineLoadJob.state);
-        }
+        MetaNotFoundException e = Assertions.assertThrows(MetaNotFoundException.class,
+                () -> routineLoadTaskScheduler.scheduleOneTask(routineLoadTaskInfo1));
+        Assertions.assertEquals("database 1 does not exist", e.getMessage());
+        Assertions.assertEquals(RoutineLoadJob.JobState.CANCELLED, routineLoadJob.state);
     }
 
     @Test

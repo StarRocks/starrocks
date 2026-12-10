@@ -236,6 +236,9 @@ vectorized_functions = [
     [10358, '__iceberg_transform_bucket', True, False, 'INT', ['DECIMAL128', 'INT'], 'MathFunctions::iceberg_bucket_decimal<TYPE_DECIMAL128>'],
 
 
+    [10360, '__paimon_bucket', False, False, 'INT', ['VARCHAR', 'ANY_STRUCT'], 'PaimonFunctions::bucket',
+     'PaimonFunctions::prepare', 'PaimonFunctions::close'],
+
     # 20xxx: bit functions
     [20010, 'bitand', True, False, 'TINYINT', ['TINYINT', 'TINYINT'], "BitFunctions::bitAnd<TYPE_TINYINT>"],
     [20011, 'bitand', True, False, 'SMALLINT', ['SMALLINT', 'SMALLINT'], "BitFunctions::bitAnd<TYPE_SMALLINT>"],
@@ -429,6 +432,7 @@ vectorized_functions = [
     [30420, 'strcmp', True, False, 'INT', ['VARCHAR', 'VARCHAR'], 'StringFunctions::strcmp'],
     [30421, 'url_encode', True, False, 'VARCHAR', ['VARCHAR'], 'StringFunctions::url_encode'],
     [30422, 'url_decode', True, False, 'VARCHAR', ['VARCHAR'], 'StringFunctions::url_decode'],
+    [30423, 'try_url_decode', True, False, 'VARCHAR', ['VARCHAR'], 'StringFunctions::try_url_decode'],
 
     [30430, 'translate', True, False, 'VARCHAR', ['VARCHAR', 'VARCHAR', 'VARCHAR'], 'StringFunctions::translate',
      'StringFunctions::translate_prepare', 'StringFunctions::translate_close'],
@@ -502,6 +506,10 @@ vectorized_functions = [
      'BinaryFunctions::from_binary_prepare', 'BinaryFunctions::from_binary_close'],
     [30603, 'from_binary', True, True, 'VARCHAR', ['VARBINARY'], 'BinaryFunctions::from_binary',
      'BinaryFunctions::from_binary_prepare', 'BinaryFunctions::from_binary_close'],
+
+    # Trino-compatible UTF-8 replacement overloads (single-argument mapping remains from_binary).
+    [30604, 'from_utf8', True, True, 'VARCHAR', ['VARBINARY', 'BIGINT'], 'BinaryFunctions::from_utf8_codepoint'],
+    [30605, 'from_utf8', True, True, 'VARCHAR', ['VARBINARY', 'VARCHAR'], 'BinaryFunctions::from_utf8_string'],
 
     # dict_encode(value, dict_slot_id): translate a constant to its global dictionary code (resolved
     # once from BE runtime state), so a dict-aware comparison can run on codes. BE-only.
@@ -721,6 +729,8 @@ vectorized_functions = [
     [50650, '__iceberg_transform_hour', True, False, 'BIGINT', ['DATETIME'], 'TimeFunctions::iceberg_hours_since_epoch_datetime'],
     [50651, '__iceberg_transform_timestamptz_hour', True, False, 'BIGINT', ['DATETIME'],
      'TimeFunctions::iceberg_timestamptz_hours_since_epoch_datetime'],
+    [50652, '__iceberg_transform_timestamptz_identity', True, False, 'DATETIME', ['DATETIME'],
+     'TimeFunctions::iceberg_timestamptz_identity_datetime'],
 
     # 60xxx: like predicate
     # important ref: LikePredicate.java, must keep name equals LikePredicate.Operator
@@ -1685,6 +1695,7 @@ vectorized_functions = [
     [150300, 'array_filter', True, False, 'ANY_ARRAY', ['ANY_ARRAY', 'ARRAY_BOOLEAN'], 'ArrayFunctions::array_filter'],
     [150301, 'all_match', True, False, 'BOOLEAN', ['ARRAY_BOOLEAN'], 'ArrayFunctions::all_match'],
     [150302, 'any_match', True, False, 'BOOLEAN', ['ARRAY_BOOLEAN'], 'ArrayFunctions::any_match'],
+    [150303, 'none_match', True, False, 'BOOLEAN', ['ARRAY_BOOLEAN'], 'ArrayFunctions::none_match'],
 
     [150311, 'array_sortby', True, False, 'ANY_ARRAY', ['ANY_ARRAY', 'ARRAY_BOOLEAN'],
      'ArrayFunctions::array_sortby<TYPE_BOOLEAN>'],
@@ -1910,4 +1921,26 @@ vectorized_functions = [
          ],
          'ai': ai_metadata('CHAT', 'FILTER', 'BOOLEAN', inputs=('input', 'condition'))
      }],
+
+    # file functions
+    [210000, 'to_file', True, False, 'FILE', ['ANY_STRUCT'], 'FileFunctions::to_file'],
+    # [210001, 'to_file', True, False, 'FILE', ['VARCHAR', 'VARCHAR'], 'FileFunctions::to_file'],
+    [210002, 'try_to_file', True, False, 'FILE', ['ANY_STRUCT'], 'FileFunctions::try_to_file'],
+    # [210003, 'try_to_file', True, False, 'FILE', ['VARCHAR', 'VARCHAR'], 'FileFunctions::try_to_file'],
+    [210010, 'fl_get_uri', True, False, 'VARCHAR', ['FILE'], 'FileFunctions::fl_get_uri'],
+    [210011, 'fl_get_offset', True, False, 'BIGINT', ['FILE'], 'FileFunctions::fl_get_offset'],
+    [210012, 'fl_get_size', True, False, 'BIGINT', ['FILE'], 'FileFunctions::fl_get_size'],
+    [210013, 'fl_get_content_type', True, False, 'VARCHAR', ['FILE'], 'FileFunctions::fl_get_content_type'],
+    [210014, 'fl_get_checksum', True, False, 'VARCHAR', ['FILE'], 'FileFunctions::fl_get_checksum'],
+    [210015, 'fl_get_inline', True, False, 'VARBINARY', ['FILE'], 'FileFunctions::fl_get_inline'],
+    # get_presigned_url(storage_volume, absolute_uri [, expiration_seconds])
+    [210016, 'get_presigned_url', True, False, 'VARCHAR', ['VARCHAR', 'VARCHAR'],
+     'FileFunctions::get_presigned_url'],
+    [210017, 'get_presigned_url', True, False, 'VARCHAR', ['VARCHAR', 'VARCHAR', 'BIGINT'],
+     'FileFunctions::get_presigned_url_with_expiration'],
+    # get_presigned_file(storage_volume, file [, expiration_seconds])
+    [210018, 'get_presigned_file', True, False, 'FILE', ['VARCHAR', 'FILE'],
+     'FileFunctions::get_presigned_file'],
+    [210019, 'get_presigned_file', True, False, 'FILE', ['VARCHAR', 'FILE', 'BIGINT'],
+     'FileFunctions::get_presigned_file_with_expiration'],
 ]

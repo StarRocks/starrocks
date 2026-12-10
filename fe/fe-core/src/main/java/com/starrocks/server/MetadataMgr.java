@@ -24,7 +24,6 @@ import com.google.common.cache.RemovalCause;
 import com.google.common.cache.RemovalListener;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
-import com.google.common.collect.Maps;
 import com.starrocks.catalog.BaseTableInfo;
 import com.starrocks.catalog.BasicTable;
 import com.starrocks.catalog.Column;
@@ -42,7 +41,6 @@ import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReport;
-import com.starrocks.common.FeConstants;
 import com.starrocks.common.MaterializedViewExceptions;
 import com.starrocks.common.MetaNotFoundException;
 import com.starrocks.common.StarRocksException;
@@ -58,7 +56,6 @@ import com.starrocks.connector.ConnectorTableVersion;
 import com.starrocks.connector.ConnectorTblMetaInfoMgr;
 import com.starrocks.connector.DatabaseTableName;
 import com.starrocks.connector.GetRemoteFilesParams;
-import com.starrocks.connector.MetaPreparationItem;
 import com.starrocks.connector.PartitionInfo;
 import com.starrocks.connector.Procedure;
 import com.starrocks.connector.RemoteFileInfo;
@@ -66,11 +63,9 @@ import com.starrocks.connector.RemoteFileInfoDefaultSource;
 import com.starrocks.connector.RemoteFileInfoSource;
 import com.starrocks.connector.SerializedMetaSpec;
 import com.starrocks.connector.exception.StarRocksConnectorException;
-import com.starrocks.connector.iceberg.Partition;
 import com.starrocks.connector.metadata.MetadataTable;
 import com.starrocks.connector.metadata.MetadataTableType;
 import com.starrocks.connector.statistics.ConnectorTableColumnStats;
-import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ShowResultSet;
 import com.starrocks.sql.analyzer.FeNameFormat;
@@ -92,9 +87,11 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Histogram;
 import com.starrocks.sql.optimizer.statistics.Statistics;
-import com.starrocks.statistic.StatisticUtils;
+import com.starrocks.sql.optimizer.statistics.scan.HybridScanStatsPolicy;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPolicy;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsResult;
 import com.starrocks.thrift.TSinkCommitInfo;
-import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
 import org.apache.logging.log4j.LogManager;
@@ -140,6 +137,12 @@ public class MetadataMgr {
 
     private final LocalMetastore localMetastore;
     private final TemporaryTableMgr temporaryTableMgr;
+    // where the statistics of an external table scan come from (see ScanStatsPolicy)
+    private final ScanStatsPolicy scanStatsPolicy = new HybridScanStatsPolicy();
+    // what a query dump records about those statistics (see ExternalScanStatsDump)
+    private final ExternalScanStatsDump scanStatsDump = new ExternalScanStatsDump(this);
+    // the most estimates one statement's profile keeps in detail (see estimateId)
+    private static final long MAX_ESTIMATE_TRACE_ENTRIES = 100;
     private final ConnectorMgr connectorMgr;
     private final ConnectorTblMetaInfoMgr connectorTblMetaInfoMgr;
 
@@ -713,7 +716,8 @@ public class MetadataMgr {
         return ImmutableList.copyOf(partitionNames.build());
     }
 
-    public Statistics getTableStatisticsFromInternalStatistics(Table table, Map<ColumnRefOperator, Column> columns) {
+    public Statistics getTableStatisticsFromInternalStatistics(Table table, Map<ColumnRefOperator, Column> columns,
+                                                               boolean queryTriggerAnalyzeEnabled) {
         Statistics.Builder statistics = Statistics.builder();
 
         List<ColumnRefOperator> requiredColumnRefs = new ArrayList<>();
@@ -727,8 +731,8 @@ public class MetadataMgr {
 
         List<String> columnNames = requiredColumnRefs.stream().map(col -> columns.get(col).getName()).collect(
                 Collectors.toList());
-        List<ConnectorTableColumnStats> columnStatisticList =
-                GlobalStateMgr.getCurrentState().getStatisticStorage().getConnectorTableStatistics(table, columnNames);
+        List<ConnectorTableColumnStats> columnStatisticList = GlobalStateMgr.getCurrentState().getStatisticStorage()
+                .getConnectorTableStatistics(table, columnNames, queryTriggerAnalyzeEnabled);
 
         Map<String, Histogram> histogramStatistics =
                 GlobalStateMgr.getCurrentState().getStatisticStorage().getConnectorHistogramStatistics(table, columnNames);
@@ -758,28 +762,6 @@ public class MetadataMgr {
         return statistics.setStatsSource(Statistics.StatsSource.ANALYZE).build();
     }
 
-    // An external table planned from ANALYZE statistics gets its scan row count from the max of the scanned columns'
-    // own row counts, each SAMPLE-analyzed column extrapolated separately; no single table row count reproduces it,
-    // so a query dump records them per column. They are read from the same (cached) statistics the plan just used.
-    private void captureAnalyzedColumnRowCountsToDump(OptimizerContext session, String catalogName, Table table,
-                                                      Map<ColumnRefOperator, Column> columns) {
-        if (session.getDumpInfo() == null || CatalogMgr.isInternalCatalog(catalogName)) {
-            return;
-        }
-        List<ColumnRefOperator> refs = columns.keySet().stream()
-                .filter(ref -> !FeNameFormat.FORBIDDEN_COLUMN_NAMES.contains(ref.getName()))
-                .collect(Collectors.toList());
-        List<String> columnNames = refs.stream().map(ref -> columns.get(ref).getName()).collect(Collectors.toList());
-        List<ConnectorTableColumnStats> stats =
-                GlobalStateMgr.getCurrentState().getStatisticStorage().getConnectorTableStatistics(table, columnNames);
-        for (int i = 0; i < refs.size() && i < stats.size(); i++) {
-            if (!stats.get(i).isUnknown()) {
-                session.getDumpInfo().addExternalColumnRowCount(table, refs.get(i).getName(),
-                        (long) stats.get(i).getRowCount());
-            }
-        }
-    }
-
     public Statistics getTableStatistics(OptimizerContext session,
                                          String catalogName,
                                          Table table,
@@ -788,128 +770,52 @@ public class MetadataMgr {
                                          ScalarOperator predicate,
                                          long limit,
                                          TvrVersionRange versionRange) {
-        Statistics statistics = computeTableStatistics(session, catalogName, table, columns, partitionKeys,
-                predicate, limit, versionRange);
-        captureExternalTableStatisticsToDump(session, catalogName, table, statistics);
-        return statistics;
+        long estimateId = estimateId();
+        ScanStatsRequest request = new ScanStatsRequest(session, catalogName, table, columns, partitionKeys,
+                predicate, limit, versionRange).withEstimateId(estimateId);
+        ScanStatsResult result = scanStatsPolicy.estimate(request, new MetadataScanStatsSources(this));
+        if (!result.decisions().isEmpty()) {
+            recordDecisions(estimateId, catalogName, table, result.decisions());
+        }
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("statistics of {}.{}: {}", catalogName, table.getName(), result.decisions());
+        }
+        if (result.usedAnalyze()) {
+            scanStatsDump.captureAnalyzedColumnRowCounts(session, catalogName, table, columns);
+        }
+        // The dump records the table version's statistics, not the scan's: statistics refined with the scan's
+        // partition conjuncts would have them applied again by a replay (that plans with the table's row count).
+        scanStatsDump.captureTableStatistics(session, catalogName, table, result.tableStatistics());
+        return result.scanStatistics();
     }
 
-    // Capture external-table statistics into the query dump at this single choke point -- it covers both the
-    // connector branch and the internal/ANALYZE early-return, iceberg and hive alike -- so replay can feed them
-    // back exactly as internal-table statistics are. Only fires while a dump is being taken.
-    private void captureExternalTableStatisticsToDump(OptimizerContext session, String catalogName, Table table,
-                                                      Statistics statistics) {
-        if (statistics == null || session == null || session.getDumpInfo() == null
-                || CatalogMgr.isInternalCatalog(catalogName)) {
+    // A statement-wide number for one estimate, shared by its decisions and its file-source trace. The retries of a
+    // statement keep the tracer, so the number keeps growing instead of reusing the keys of the previous attempt.
+    // Beyond MAX_ESTIMATE_TRACE_ENTRIES the profile keeps no per-estimate detail: the fixed keys are overwritten and
+    // the omitted count grows, so a query planning many scans cannot grow the profile without bound.
+    private static long estimateId() {
+        if (!Tracers.isSetTraceModule(Tracers.Module.EXTERNAL) || !Tracers.isSetTraceMode(Tracers.Mode.VARS)) {
+            return 0;
+        }
+        long id = Tracers.nextStatementSequence();
+        if (id > MAX_ESTIMATE_TRACE_ENTRIES) {
+            Tracers.count(Tracers.Module.EXTERNAL, "ScanStats.estimates.omitted", 1);
+            return 0;
+        }
+        return id;
+    }
+
+    // The same reasons as the debug log, on the query trace. A query can estimate several scans (a join of two
+    // external tables, the same table twice): each decision set goes under its own key, with its table, so one does
+    // not overwrite another.
+    private static void recordDecisions(long estimateId, String catalogName, Table table, List<String> decisions) {
+        if (!Tracers.isSetTraceModule(Tracers.Module.EXTERNAL) || !Tracers.isSetTraceMode(Tracers.Mode.VARS)) {
             return;
         }
-        for (Map.Entry<ColumnRefOperator, ColumnStatistic> e : statistics.getColumnStatistics().entrySet()) {
-            session.getDumpInfo().addTableStatistics(table, e.getKey().getName(), e.getValue());
-        }
-        // Also record the total row count. Iceberg has no hms scanRowCount to carry it, and replay needs it so
-        // column NDVs/cardinality are not clamped by a tiny fallback row count. Zero is a valid finite count
-        // (an empty external table) and must be recorded too, otherwise replay substitutes its nonzero fallback
-        // (100 for iceberg / 1 for hive) and plans an empty table with the wrong cardinality.
-        if (statistics.getOutputRowCount() >= 0 && !Double.isInfinite(statistics.getOutputRowCount())) {
-            session.getDumpInfo().addExternalTableRowCount(table, (long) statistics.getOutputRowCount());
-        }
-        if (table instanceof IcebergTable icebergTable
-                && icebergTable.getNativeTable() instanceof BaseTable) {
-            session.getDumpInfo().addExternalTableFormatVersion(table, icebergTable.getFormatVersion());
-        }
-        // For a partitioned iceberg table also record its partition spec + names + per-partition counts (hive
-        // captures the same via OptExternalPartitionPruner) so replay can reproduce partition pruning.
-        if (table instanceof IcebergTable && !((IcebergTable) table).isUnPartitioned()) {
-            captureIcebergPartitionsToDump(session, catalogName, (IcebergTable) table);
-        }
-    }
-
-    // Record a partitioned iceberg table's partition spec, partition names, and real per-partition record
-    // counts into the dump. Guarded so a metadata hiccup never fails the query being dumped.
-    private void captureIcebergPartitionsToDump(OptimizerContext session, String catalogName, IcebergTable table) {
-        try {
-            List<String> transforms = table.getPartitionColumnNamesWithTransform();
-            List<String> partitionNames = listPartitionNames(catalogName, table.getCatalogDBName(),
-                    table.getCatalogTableName(), ConnectorMetadataRequestContext.DEFAULT);
-            session.getDumpInfo().addExternalTablePartitions(table, transforms, partitionNames);
-            // Real per-partition record count (Iceberg $partitions.record_count, no data scan), reusing the
-            // existing table_row_count section, so replay reconstructs each partition's DataFile with its true
-            // row count instead of an even total/partitionCount split. getPartitions returns infos positionally
-            // aligned to partitionNames.
-            List<PartitionInfo> partitions = getPartitions(catalogName, table, partitionNames);
-            for (int i = 0; i < partitionNames.size() && i < partitions.size(); i++) {
-                if (partitions.get(i) instanceof Partition) {
-                    long recordCount = ((Partition) partitions.get(i)).getRecordCount();
-                    if (recordCount > 0) {
-                        session.getDumpInfo().addPartitionRowCount(table, partitionNames.get(i), recordCount);
-                    }
-                }
-            }
-        } catch (Exception e) {
-            LOG.warn("failed to capture iceberg partitions for dump: {}.{}",
-                    table.getCatalogDBName(), table.getCatalogTableName(), e);
-        }
-    }
-
-    private Statistics computeTableStatistics(OptimizerContext session,
-                                         String catalogName,
-                                         Table table,
-                                         Map<ColumnRefOperator, Column> columns,
-                                         List<PartitionKey> partitionKeys,
-                                         ScalarOperator predicate,
-                                         long limit,
-                                         TvrVersionRange versionRange) {
-        // FIXME: In testing env, `_statistics_.external_column_statistics` is not created, ignore query columns stats from it.
-        // Get basic/histogram stats from internal statistics.
-        Statistics internalStatistics = FeConstants.runningUnitTest ? null :
-                getTableStatisticsFromInternalStatistics(table, columns);
-        if (internalStatistics == null ||
-                internalStatistics.getColumnStatistics().values().stream().allMatch(ColumnStatistic::isUnknown)) {
-            // Get basic stats from connector metadata.
-            session.setObtainedFromInternalStatistics(false);
-            // Avoid `analyze table` to collect table statistics from metadata.
-            if (StatisticUtils.statisticTableBlackListCheck(table.getId())) {
-                return internalStatistics;
-            } else if (session.getSessionVariable().disableTableStatsFromMetadataForSingleTable() &&
-                    session.getSourceTablesCount() == 1) {
-                return StatisticsUtils.buildDefaultStatistics(columns.keySet());
-            } else {
-                Optional<ConnectorMetadata> connectorMetadata = getOptionalMetadata(catalogName);
-                Statistics connectorBasicStats = connectorMetadata.map(metadata -> metadata.getTableStatistics(
-                        session, table, columns, partitionKeys, predicate, limit, versionRange)).orElse(null);
-                if (connectorBasicStats != null && internalStatistics != null &&
-                        internalStatistics.getColumnStatistics().values().stream().anyMatch(
-                                columnStatistic -> columnStatistic.getHistogram() != null)) {
-                    // combine connector metadata basic stats and histogram from internal stats
-                    Map<ColumnRefOperator, ColumnStatistic> internalColumnStatsMap = internalStatistics.getColumnStatistics();
-                    Map<ColumnRefOperator, ColumnStatistic> combinedColumnStatsMap = Maps.newHashMap();
-                    connectorBasicStats.getColumnStatistics().forEach((key, value) -> {
-                        if (internalColumnStatsMap.containsKey(key)) {
-                            combinedColumnStatsMap.put(key, ColumnStatistic.buildFrom(value).
-                                    setHistogram(internalColumnStatsMap.get(key).getHistogram()).build());
-                        } else {
-                            combinedColumnStatsMap.put(key, value);
-                        }
-                    });
-
-                    return Statistics.builder().addColumnStatistics(combinedColumnStatsMap).
-                            setOutputRowCount(connectorBasicStats.getOutputRowCount())
-                            .setStatsSource(Statistics.StatsSource.TABLE_METADATA).build();
-                } else {
-                    // A connector serving ANALYZE statistics (query dump replay) keeps the partition predicate in the
-                    // selectivity, exactly like the internal-statistics branch below.
-                    if (connectorBasicStats != null
-                            && connectorBasicStats.getStatsSource() == Statistics.StatsSource.ANALYZE) {
-                        session.setObtainedFromInternalStatistics(true);
-                    }
-                    return connectorBasicStats;
-                }
-            }
-        } else {
-            session.setObtainedFromInternalStatistics(true);
-            captureAnalyzedColumnRowCountsToDump(session, catalogName, table, columns);
-            return internalStatistics;
-        }
+        String key = estimateId > 0 ? "ScanStats.estimates." + estimateId + ".decisions"
+                : "ScanStats.decisions";
+        Tracers.record(Tracers.Module.EXTERNAL, key,
+                catalogName + "." + table.getName() + ": " + String.join(" | ", decisions));
     }
 
     public Statistics getTableStatistics(OptimizerContext session,
@@ -1005,20 +911,6 @@ public class MetadataMgr {
         return null;
     }
 
-    public boolean prepareMetadata(String queryId, String catalogName, MetaPreparationItem item,
-                                   Tracers tracers, ConnectContext connectContext) {
-        Optional<ConnectorMetadata> connectorMetadata = getOptionalMetadata(Optional.of(queryId), catalogName);
-        if (connectorMetadata.isPresent()) {
-            try {
-                return connectorMetadata.get().prepareMetadata(item, tracers, connectContext);
-            } catch (Exception e) {
-                LOG.error("prepare metadata failed on [{}]", item, e);
-                return true;
-            }
-        }
-        return true;
-    }
-
     public void refreshTable(String catalogName, String srDbName, Table table,
                              List<String> partitionNames, boolean onlyCachedPartitions) {
         Optional<ConnectorMetadata> connectorMetadata = getOptionalMetadata(catalogName);
@@ -1032,6 +924,14 @@ public class MetadataMgr {
     public void invalidateTableForRead(String catalogName, String srDbName, Table table) {
         Optional<ConnectorMetadata> connectorMetadata = getOptionalMetadata(catalogName);
         connectorMetadata.ifPresent(metadata -> metadata.invalidateTableForRead(srDbName, table));
+    }
+
+    /**
+     * See {@link ConnectorMetadata#invalidateCachedTable}.
+     */
+    public void invalidateCachedTable(String catalogName, String dbName, String tableName) {
+        Optional<ConnectorMetadata> connectorMetadata = getOptionalMetadata(catalogName);
+        connectorMetadata.ifPresent(metadata -> metadata.invalidateCachedTable(dbName, tableName));
     }
 
     public void finishSink(String catalogName, String dbName, String tableName,
@@ -1061,7 +961,7 @@ public class MetadataMgr {
                 metadata.finishSink(dbName, tableName, sinkCommitInfos, branch, extra, context);
             } catch (StarRocksConnectorException e) {
                 LOG.error("table sink commit failed", e);
-                throw new StarRocksConnectorException(e.getMessage());
+                throw e;
             }
         });
     }
@@ -1074,6 +974,19 @@ public class MetadataMgr {
             } catch (StarRocksConnectorException e) {
                 LOG.error("table sink abort failed", e);
                 throw new StarRocksConnectorException(e.getMessage());
+            }
+        });
+    }
+
+    public void abortSink(String catalogName, String dbName, String tableName, List<TSinkCommitInfo> sinkCommitInfos,
+                          Object extra, ConnectContext context) {
+        Optional<ConnectorMetadata> connectorMetadata = getOptionalMetadata(catalogName);
+        connectorMetadata.ifPresent(metadata -> {
+            try {
+                metadata.abortSink(dbName, tableName, sinkCommitInfos, extra, context);
+            } catch (StarRocksConnectorException e) {
+                LOG.error("table sink abort failed", e);
+                throw e;
             }
         });
     }

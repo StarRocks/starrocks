@@ -798,6 +798,18 @@ enum FrontendServiceVersion {
   V1
 }
 
+// The consumption of the Kafka scan ranges (PlanNodes.TKafkaScanRange) of one fragment instance
+struct TKafkaScanRangeReport {
+  // partition -> the offset of the last consumed message; a partition with nothing consumed reports its begin offset - 1
+  1: optional map<i32, i64> partition_cmt_offset
+  2: optional map<i32, i64> partition_cmt_offset_timestamp
+  3: optional i64 received_bytes
+  4: optional i64 received_rows
+  // whether every scan range ended with all its partitions at their end; false when one stopped at its consume time
+  // or size limit with data left, and the next round then starts at once
+  5: optional bool reached_end
+}
+
 // The results of an INSERT query, sent to the coordinator as part of
 // TReportExecStatusParams
 struct TReportExecStatusParams {
@@ -870,6 +882,11 @@ struct TReportExecStatusParams {
   28: optional RuntimeProfile.TRuntimeProfileTree load_channel_profile;
 
   29: optional DataCache.TLoadDataCacheMetrics load_datacache_metrics
+
+  // Enterprise-only fields start at 300, reserve some fields for upstream StarRocks so a sync
+  // never collides on ordinals.
+  // what the Kafka scan ranges of this instance consumed, set in the final report
+  300: optional TKafkaScanRangeReport kafka_scan_range_report
 }
 
 struct TBatchReportExecStatusParams {
@@ -890,6 +907,16 @@ struct TAuditStatisticsItem {
     1: optional i64 scan_rows
     2: optional i64 scan_bytes
     3: optional i64 table_id
+}
+
+// Read counters of one scan node. A counter is set only when the scan tracks it.
+struct TAuditPerScanStatsItem {
+    1: optional i32 plan_node_id
+    2: optional i64 physical_rows_read
+    3: optional i64 logical_rows_read
+    4: optional i64 output_rows
+    5: optional i64 remote_bytes
+    6: optional i64 cache_bytes
 }
 
 // Additive observed AI task statistics; token usage counts distinguish unknown from reported zero.
@@ -920,6 +947,7 @@ struct TAuditStatistics {
     11: optional i64 read_local_cnt
     12: optional i64 read_remote_cnt
     13: optional TAIExecutionStatistics ai_statistics
+    14: optional list<TAuditPerScanStatsItem> per_scan_stats_items
 }
 
 struct TReportAuditStatisticsParams {
@@ -1026,6 +1054,8 @@ struct TMasterOpResult {
     // Followers that forward the statement never analyze it locally, so they cannot resolve
     // CTE aliases or qualify names; they reuse this list for the audit log instead.
     12:optional list<string> queried_relations;
+    // ScanStats audit JSON built by the executing FE; a follower that forwarded the statement has no plan of its own.
+    14:optional string audit_scan_stats;
 }
 
 struct TIsMethodSupportedRequest {
@@ -1062,6 +1092,8 @@ struct TLoadTxnBeginRequest {
     // begin from 101, in case of conflict with other's change
     101: optional string warehouse  // deprecated, use backend_id implicitly convey information about the warehouse
     102: optional i64 backend_id
+    // The process of the backend that begins the transaction. See TBackendInfo.process_uid.
+    103: optional Types.TUniqueId process_uid
 }
 
 struct TLoadTxnBeginResult {
@@ -1136,6 +1168,12 @@ struct TStreamLoadPutRequest {
     // begin from 101, in case of conflict with other's change
     101: optional string warehouse  // deprecated, use backend_id implicitly convey information about the warehouse
     102: optional i64 backend_id
+
+    // Enterprise-only fields start at 300, reserve some fields for upstream StarRocks so a sync
+    // never collides on ordinals.
+    // Flexible partial update: set by the BE stream load handler for partial_update_mode=flexible_row.
+    // partial_update_mode carries the storage mode; this bit asks FE to plan per-row column sets.
+    300: optional bool flexible_partial_update
 }
 
 struct TStreamLoadPutResult {
@@ -1346,6 +1384,8 @@ struct TRefreshTableRequest {
   2: optional string table_name
   3: optional list<string> partitions
   4: optional string catalog_name
+  // Only drop the cached table on the receiving FE, without loading it again
+  5: optional bool invalidate_only
 }
 
 struct TRefreshTableResponse {
@@ -2560,6 +2600,22 @@ struct TRefreshScanCredentialsResponse {
     2: optional CloudConfiguration.TCloudConfiguration cloud_configuration;
 }
 
+// Columns of one external table whose statistics a query found missing or expired.
+struct TTriggerExternalAnalyzeTable {
+    1: optional string table_uuid;
+    2: optional list<string> columns;
+}
+
+// Sent by a follower to the leader: query-triggered external table analyze runs only on the leader, because
+// it writes the edit log. Best effort; a dropped request is raised again by the next query.
+struct TTriggerExternalAnalyzeRequest {
+    1: optional list<TTriggerExternalAnalyzeTable> tables;
+}
+
+struct TTriggerExternalAnalyzeResponse {
+    1: optional Status.TStatus status;
+}
+
 service FrontendService {
     TGetDbsResult getDbNames(1:TGetDbsParams params)
     TGetTablesResult getTableNames(1:TGetTablesParams params)
@@ -2726,4 +2782,6 @@ service FrontendService {
     TFeResult checkAuth(1: optional TAuthenticateParams request)
 
     TRefreshScanCredentialsResponse refreshScanCredentials(1: optional TRefreshScanCredentialsRequest request)
+
+    TTriggerExternalAnalyzeResponse triggerExternalAnalyze(1: optional TTriggerExternalAnalyzeRequest request)
 }

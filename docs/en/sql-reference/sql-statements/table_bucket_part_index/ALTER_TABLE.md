@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 keywords: ['alter table']
 description: "Modifies an existing StarRocks table: renaming, partitioning, bucketing, columns, rollup indexes, and table properties."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # ALTER TABLE
@@ -400,11 +401,13 @@ INSERT INTO details (event_time, event_type, user_id, device_code, channel) VALU
 >
 > Although only the number of buckets needs to be modified, the bucketing method still needs to be specified in the command, for example, `HASH(user_id)`.
 
-- Modify the number of buckets for all partitions to 10 from being automatically set by StarRocks.
+- Use the existing hash columns in the same order to change the bucket count to 10 for the whole table. The job rewrites existing partitions with 10 buckets. When the job reaches `FINISHED`, it sets the table default to 10. Partitions whose creation starts after the job finishes inherit 10 buckets when they use the table default.
 
   ```SQL
   ALTER TABLE details DISTRIBUTED BY HASH(user_id) BUCKETS 10;
   ```
+
+  An offline bucket-count change can finish after rewriting some partitions and skipping others. Concurrent loads can cause the job to skip a partition. `SHOW ALTER TABLE OPTIMIZE` reports the job as `FINISHED`. Users with any privilege on the table can see each skipped partition and its reason in `Msg`. Skipped partitions retain their data and bucket counts. If no partition can be replaced, the job is `CANCELLED` and the table keeps its previous default.
 
 - Modify the default number of buckets of the table to 10 from being automatically set by StarRocks **without changing that of existing partitions** (supported from v3.5.8 and v4.0.1 onwards).
 
@@ -416,7 +419,7 @@ INSERT INTO details (event_time, event_type, user_id, device_code, channel) VALU
   >
   > You cannot specify both `partition_names` and `DEFAULT`.
 
-- Modify the number of buckets for specified partitions to 15 from being automatically set by StarRocks.
+- Use `PARTITIONS` to change the bucket count to 15 only for the specified partitions. New partitions continue to use the existing table default.
 
   ```SQL
   ALTER TABLE details PARTITIONS (p20231127, p20231128) DISTRIBUTED BY HASH(user_id) BUCKETS 15 ;
@@ -486,7 +489,7 @@ Parameter:
     - The size of the tablet is **at least** 1.5 times `tablet_reshard_target_size` (that is, `ceil(1.5 × tablet_reshard_target_size)`). With the 10 GB default, a tablet is split once it reaches 15 GB. Both automatic splitting and a manual `ALTER TABLE ... SPLIT` use this threshold: automatic splitting measures against the table's target size, while a manual SPLIT uses the value specified in `PROPERTIES`, or the table's target size if none is specified. This also holds when you specify tablet IDs: a specified tablet below the threshold is not split, and if no tablet qualifies, the statement fails with `No tablets need to split in table ...`.
     - The number of tablets that are running tablet SPLIT or MERGE is less than the FE configuration `tablet_reshard_max_parallel_tablets` (Default: 10240).
 
-  - A tablet is also split before it reaches that threshold if the materialized index it belongs to has fewer tablets than the number of compute nodes in its warehouse -- capped by `tablet_reshard_max_split_count`, so lowering that configuration lowers the tablet count at which this stops -- and the tablet is worth at least two of the target that rule aims at. That target is the size that would give the index one tablet per such slot, no larger than the table's target size and floored at `tablet_reshard_min_split_size`, so with its 2 GB default an index below that floor splits once a tablet reaches 4 GB. This allows a newly created partition to reach cluster-wide write parallelism sooner. This rule applies to automatic splitting and to a manual SPLIT that specifies neither tablet IDs nor `tablet_reshard_target_size`. Specifying either one disables it, leaving only the threshold above. Setting `tablet_reshard_min_split_size` at or above the table's target size disables it for that table. To disable it for the whole cluster, set `tablet_reshard_min_split_size` at or above the FE configuration `tablet_reshard_target_size` and at or above the table property `tablet_reshard_target_size` of every table that has it.
+  - Tablets are also split before they reach that threshold while the materialized index they belong to has fewer tablets than the number of compute nodes in its warehouse -- capped by `tablet_reshard_max_split_count`, so lowering that configuration lowers the tablet count at which this stops -- and holds less data than that many times the table's target size. The free slots go to the tablets the threshold above does not already split, one more tablet at a time and to the largest pieces first, as long as every resulting tablet is at least `tablet_reshard_min_split_size` and no tablet is split into more tablets than one split allows. With `tablet_reshard_min_split_size` at its 2 GB default, a single-tablet index splits once its tablet reaches 4 GB, and on three compute nodes an index that has reached two tablets gets its third once one of them reaches 4 GB. This allows a newly created partition to reach cluster-wide write parallelism sooner. This rule applies to automatic splitting and to a manual SPLIT that specifies neither tablet IDs nor `tablet_reshard_target_size`. Specifying either one disables it, leaving only the threshold above. Setting `tablet_reshard_min_split_size` at or above the table's target size disables it for that table. To disable it for the whole cluster, set `tablet_reshard_min_split_size` at or above the FE configuration `tablet_reshard_target_size` and at or above the table property `tablet_reshard_target_size` of every table that has it.
 
   - MERGE requires the FE configuration `tablet_reshard_enable_tablet_merge` to be `true` (Default: `false`). Otherwise, tablets are never merged automatically, and `ALTER TABLE ... MERGE` is rejected. When it is enabled, tablets are merged as follows:
     - Automatic merging is triggered when the total size of any two adjacent tablets in a materialized index is **smaller** than 80% of `tablet_reshard_target_size` (that is, `ceil(0.8 × tablet_reshard_target_size)`), measured against the table's target size. With the 10 GB default, merging is triggered once two adjacent tablets together are smaller than 8 GB.
@@ -503,9 +506,9 @@ SPLIT is unaffected, and a Primary Key table whose `ORDER BY` is its primary key
 
 :::
 
-For range-distributed tables in shared-data clusters, split and merge jobs on the same table can run concurrently when their target physical partitions do not overlap. Jobs that touch the same physical partition conflict, even if they target different materialized indexes. This also applies to pre-split jobs triggered by concurrent loads into different partitions.
+From v4.2.1 onwards, for range-distributed tables in shared-data clusters, split and merge jobs on the same table can run concurrently when their target physical partitions do not overlap. Jobs that touch the same physical partition conflict, even if they target different materialized indexes. This also applies to pre-split jobs triggered by concurrent loads into different partitions.
 
-A physical partition becomes available for another split or merge when its job finishes or aborts. The table remains in `TABLET_RESHARD` state while any split or merge job is active. In this state, you can still add, drop, and replace partitions (including temporary partitions), truncate partitions, modify partition properties, rename the table, its partitions, rollups, and columns, change the table comment, and swap the table with another table. A partition (other than a temporary partition) that a job is splitting or merging can be dropped only with `DROP PARTITION ... FORCE`, which cannot be recovered. Other ALTER TABLE statements, such as schema changes, are rejected until the jobs finish. To check the status of the jobs, query `information_schema.tablet_reshard_jobs`. The table returns to `NORMAL` after all active split and merge jobs finish or abort.
+A physical partition becomes available for another split or merge when its job finishes or aborts. The table remains in `TABLET_RESHARD` state while any split or merge job is active. From v4.2.1 onwards, in this state, you can still add, drop, and replace partitions (including temporary partitions), truncate partitions, modify partition properties, rename the table, its partitions, rollups, and columns, change the table comment, and swap the table with another table. A partition (other than a temporary partition) that a job is splitting or merging can be dropped only with `DROP PARTITION ... FORCE`, which cannot be recovered. Other ALTER TABLE statements, such as schema changes, are rejected until the jobs finish. To check the status of the jobs, query `information_schema.tablet_reshard_jobs`. The table returns to `NORMAL` after all active split and merge jobs finish or abort.
 
 All participating FEs must support this concurrency policy. Before rolling back to an older FE version, wait for all split and merge jobs to finish or abort.
 
@@ -772,9 +775,9 @@ PROPERTIES: Support setting timeout time and the default timeout time is one day
 `ORDER BY`: defines an independent sort key for the rollup that can differ from the base table's sort key. It is supported only for range-distribution tables in shared-data clusters (from v4.2 onwards), and lets queries that filter or aggregate on the rollup's leading sort-key columns be served by the rollup. The following limitations apply:
 
 - The table must be a Duplicate Key, Aggregate, or Unique Key table. Primary Key tables are not supported.
-- On a table with `colocate_with`, the rollup's `ORDER BY` must start with the colocated columns, in the same order and with the same types.
+- Rollups on a table with `colocate_with` are supported from v4.2.1 onwards. On such a table, the rollup's `ORDER BY` must start with the colocated columns, in the same order and with the same types.
 - A column in the rollup's sort key cannot be dropped, and its type cannot be changed. The only allowed change is increasing the length of a VARCHAR column on its own (without repositioning it or changing another attribute) when it is applied by fast schema evolution. `ORDER BY ... FROM <rollup>` is not supported for such a rollup.
-- Multiple such rollups are supported. Each `ALTER TABLE` statement adds one rollup (add several rollups with separate statements). The rollup is always derived from the base index; `FROM <another_rollup>` is not supported. The table must not carry a synchronous materialized view.
+- Multiple such rollups are supported. Each `ALTER TABLE` statement adds one rollup (add several rollups with separate statements). The rollup is always derived from the base index; `FROM <another_rollup>` is not supported.
 
 Example:
 
@@ -895,7 +898,7 @@ Currently, StarRocks supports modifying the following table properties:
 - `bucket_size` (supported since 3.2)
 - `base_compaction_forbidden_time_ranges` (supported since v3.2.13)
 - `enable_statistic_auto_collect`
-- `tablet_reshard_target_size` (range-distributed tables only; set it to `""` to remove it). See [Modify the tablet size](#modify-the-tablet-size).
+- `tablet_reshard_target_size` (range-distributed tables only; set it to `""` to remove it). See [Modify the tablet size](#modify-the-tablet-size). Supported from v4.2.1 onwards.
 
 :::note
 
@@ -933,9 +936,11 @@ Starting from v3.1, StarRocks offers a SQL interface for users to manually perfo
 
 Shared-data clusters support this feature from v3.3.0 onwards.
 
+Base Compaction for shared-data Primary Key tables is supported from v4.1.4. Use `ALTER TABLE ... COMPACT` to request manual compaction; no additional `BASE` keyword is needed. From v4.1.7, `lake_pk_compaction_base_enable_delete_trigger` only controls automatic triggering: setting it to `false` does not affect manual requests. Manual requests also bypass both delete thresholds. Tablets without deleted rows fall back to ordinary compaction selection. Requests are asynchronous, and a single request does not guarantee a full-tablet merge. See [Base Compaction for Primary Key tables](../../../administration/management/compaction.md#primary-key-base-compaction).
+
 > **NOTE**
 >
-> From v3.2.13 onwards, you can forbid Base Compaction within certain time range using the property [`base_compaction_forbidden_time_ranges`](./CREATE_TABLE.md#forbid-base-compaction).
+> The v3.2.13 support for [`base_compaction_forbidden_time_ranges`](./CREATE_TABLE.md#forbid-base-compaction) applies to shared-nothing non-Primary Key tables. The 4.1 series does not support setting this property on shared-data tables. Time windows and minimum intervals for automatic shared-data Base Compaction are supported from v4.2; manual `ALTER TABLE ... COMPACT` requests bypass these restrictions.
 
 Syntax:
 
@@ -962,7 +967,7 @@ ALTER TABLE <tbl_name> CUMULATIVE COMPACT (<partition1_name>[,<partition2_name>,
 ALTER TABLE <tbl_name> BASE COMPACT (<partition1_name>[,<partition2_name>,...])
 ```
 
-The `be_compactions` table in the `information_schema` database records compaction results. You can run `SELECT * FROM information_schema.be_compactions;` to query data versions after compaction.
+For shared-nothing clusters, query `information_schema.be_compactions` for compaction results. For shared-data clusters, use `SHOW PROC '/compactions'` to inspect task status and `information_schema.be_cloud_native_compactions` for tablet execution details. See [View compaction tasks](../../../administration/management/compaction.md#view-compaction-tasks).
 
 ### Drop Primary Key Persistent Index (From 3.3.9)
 

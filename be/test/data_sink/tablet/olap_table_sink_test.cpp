@@ -16,29 +16,47 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <fstream>
+#include <future>
+#include <new>
 #include <numeric>
 #include <set>
 #include <sstream>
+#include <string>
+#include <thread>
 #include <vector>
 
+#include "base/brpc/ref_count_closure.h"
 #include "base/string/slice.h"
 #include "base/testutil/assert.h"
+#include "base/testutil/sync_point.h"
 #include "base/utility/defer_op.h"
+#include "column/binary_column.h"
+#include "column/chunk.h"
 #include "column/column.h"
+#include "column/column_helper.h"
+#include "column/nullable_column.h"
 #include "column/vectorized_fwd.h"
 #include "common/config_diagnostic_fwd.h"
 #include "common/config_exec_fwd.h"
 #include "common/config_scan_io_fwd.h"
+#include "common/flexible_partial_update.h"
 #include "common/tracer.h"
 #include "compute_env/global_dict/fragment_dict_state.h"
 #include "compute_env/load_path/base_load_path_mgr.h"
+#include "data_sink/tablet/leader_rpc_retry.h"
 #include "exec/exec_env.h"
+#include "exprs/expr_executor.h"
+#include "gen_cpp/internal_service.pb.h"
 #include "runtime/chunk_helper.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
 #include "storage_primitive/tablet_info.h"
+#include "testutil/exprs_test_helper.h"
 #include "types/decimalv2_value.h"
 
 namespace starrocks {
@@ -394,6 +412,1075 @@ TEST_F(OlapTableSinkTest, test_decimalv3_error_log) {
             "Decimal", "out of range");
 }
 
+// Flexible partial update: a row updates only the columns it carries. The json scanner fills the others with a
+// NULL placeholder, which the tablet writers never apply, and records the row's column set in "__cset__". In a
+// NOT NULL value column the placeholder must not fail the row -- an update that leaves the column alone, a delete
+// that carries only the key -- while a NULL the row names, and a key the row omits, still must.
+class OlapTableSinkFlexibleTest : public OlapTableSinkTest {
+public:
+    void SetUp() override {
+        OlapTableSinkTest::SetUp();
+        // Its own entry in the process-wide column-set registry.
+        _txn_id = 6511901;
+        _desc_tbl = _build_flexible_descriptor_table();
+        _data_sink = _build_flexible_data_sink(true);
+    }
+
+    void TearDown() override { FlexiblePartialUpdateRegistry::instance()->erase(_txn_id); }
+
+protected:
+    // Output slot index of each column.
+    enum { kPk = 0, kC1, kC2, kC3, kCset, kOp };
+
+    // pk BIGINT NOT NULL (key), c1 INT NOT NULL, c2 VARCHAR(3) NOT NULL, c3 INT NULL, then the hidden slots.
+    TDescriptorTable _build_flexible_descriptor_table() {
+        TDescriptorTableBuilder dtb;
+        TTupleDescriptorBuilder tuple_builder;
+        tuple_builder.add_slot(
+                TSlotDescriptorBuilder().type(TYPE_BIGINT).column_name("pk").column_pos(0).nullable(false).build());
+        tuple_builder.add_slot(
+                TSlotDescriptorBuilder().type(TYPE_INT).column_name("c1").column_pos(1).nullable(false).build());
+        tuple_builder.add_slot(TSlotDescriptorBuilder()
+                                       .type(TYPE_VARCHAR)
+                                       .length(3)
+                                       .column_name("c2")
+                                       .column_pos(2)
+                                       .nullable(false)
+                                       .build());
+        tuple_builder.add_slot(
+                TSlotDescriptorBuilder().type(TYPE_INT).column_name("c3").column_pos(3).nullable(true).build());
+        tuple_builder.add_slot(TSlotDescriptorBuilder()
+                                       .type(TYPE_SMALLINT)
+                                       .column_name("__cset__")
+                                       .column_pos(4)
+                                       .nullable(false)
+                                       .build());
+        tuple_builder.add_slot(
+                TSlotDescriptorBuilder().type(TYPE_TINYINT).column_name("__op").column_pos(5).nullable(false).build());
+        tuple_builder.build(&dtb);
+        return dtb.desc_tbl();
+    }
+
+    static TColumn _tcolumn(const std::string& name, TPrimitiveType::type type, bool is_key, bool allow_null,
+                            int32_t unique_id) {
+        TColumn column;
+        column.column_name = name;
+        column.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(type, type == TPrimitiveType::VARCHAR ? 3 : 0));
+        column.__set_index_len(0);
+        column.__set_is_key(is_key);
+        column.__set_is_allow_null(allow_null);
+        if (!is_key) {
+            column.__set_aggregation_type(TAggregationType::REPLACE);
+        }
+        column.__set_col_unique_id(unique_id);
+        return column;
+    }
+
+    TDataSink _build_flexible_data_sink(bool flexible) {
+        TDataSink data_sink = _build_data_sink();
+        TOlapTableSink& table_sink = data_sink.olap_table_sink;
+        table_sink.keys_type = TKeysType::PRIMARY_KEYS;
+        if (flexible) {
+            table_sink.__set_flexible_partial_update(true);
+        }
+        TOlapTableSchemaParam& schema = table_sink.schema;
+        schema.indexes[0].columns = {"pk", "c1", "c2", "c3", "__cset__", "__op"};
+        TOlapTableColumnParam column_param;
+        column_param.columns.push_back(_tcolumn("pk", TPrimitiveType::BIGINT, true, false, 0));
+        column_param.columns.push_back(_tcolumn("c1", TPrimitiveType::INT, false, false, 1));
+        column_param.columns.push_back(_tcolumn("c2", TPrimitiveType::VARCHAR, false, false, 2));
+        column_param.columns.push_back(_tcolumn("c3", TPrimitiveType::INT, false, true, 3));
+        column_param.sort_key_uid.push_back(0);
+        column_param.short_key_column_count = 1;
+        schema.indexes[0].__set_column_param(column_param);
+        table_sink.partition.distributed_columns = {"pk"};
+        return data_sink;
+    }
+
+    // The column sets of the rows _build_flexible_chunk makes, interned in this order: set-id == row.
+    static void _intern_column_sets(ColumnSetDict* dict) {
+        ASSERT_EQ(0, dict->intern({"pk", "c1", "c2", "c3"}));
+        ASSERT_EQ(1, dict->intern({"pk", "c3"}));
+        ASSERT_EQ(2, dict->intern({"pk"}));
+        ASSERT_EQ(3, dict->intern({"pk", "c1"}));
+        ASSERT_EQ(4, dict->intern({"c1"}));
+    }
+
+    // What the json scanner hands the sink, every column nullable (FileScanner::materialize):
+    //   row 0: {"pk":1,"c1":10,"c2":"abc","c3":30}  every column
+    //   row 1: {"pk":2,"c3":33}                      c1 and c2 omitted
+    //   row 2: {"pk":3,"__op":1}                     a delete
+    //   row 3: {"pk":4,"c1":null}                    an explicit NULL into NOT NULL c1
+    //   row 4: {"c1":5}                              the key omitted
+    ChunkPtr _build_flexible_chunk(const std::vector<SlotDescriptor*>& slots, const std::vector<int16_t>& set_ids) {
+        auto chunk = std::make_shared<Chunk>();
+        auto pk = ColumnHelper::create_column(slots[kPk]->type(), true);
+        for (int64_t v : {1, 2, 3, 4}) {
+            pk->append_datum(Datum(v));
+        }
+        pk->append_nulls(1);
+        chunk->append_column(std::move(pk), slots[kPk]->id());
+
+        auto c1 = ColumnHelper::create_column(slots[kC1]->type(), true);
+        c1->append_datum(Datum(int32_t(10)));
+        c1->append_nulls(3);
+        c1->append_datum(Datum(int32_t(5)));
+        chunk->append_column(std::move(c1), slots[kC1]->id());
+
+        // Whatever lies under the placeholder is not a value: row 1 hides a string too long for VARCHAR(3),
+        // which must not fail the row either.
+        auto c2_data = BinaryColumn::create();
+        for (const char* v : {"abc", "toolong", "", "", ""}) {
+            c2_data->append(Slice(v));
+        }
+        auto c2_nulls = NullColumn::create();
+        for (uint8_t v : {0, 1, 1, 1, 1}) {
+            c2_nulls->append(v);
+        }
+        chunk->append_column(NullableColumn::create(std::move(c2_data), std::move(c2_nulls)), slots[kC2]->id());
+
+        auto c3 = ColumnHelper::create_column(slots[kC3]->type(), true);
+        c3->append_datum(Datum(int32_t(30)));
+        c3->append_datum(Datum(int32_t(33)));
+        c3->append_nulls(3);
+        chunk->append_column(std::move(c3), slots[kC3]->id());
+
+        auto cset = ColumnHelper::create_column(slots[kCset]->type(), true);
+        for (int16_t v : set_ids) {
+            cset->append_datum(Datum(v));
+        }
+        chunk->append_column(std::move(cset), slots[kCset]->id());
+
+        auto op = ColumnHelper::create_column(slots[kOp]->type(), true);
+        for (int8_t v : {0, 0, 1, 0, 0}) {
+            op->append_datum(Datum(v));
+        }
+        chunk->append_column(std::move(op), slots[kOp]->id());
+        return chunk;
+    }
+};
+
+TEST_F(OlapTableSinkFlexibleTest, omitted_not_null_columns_pass_validation) {
+    bool old_enable_check_string_lengths = config::enable_check_string_lengths;
+    config::enable_check_string_lengths = true;
+    DeferOp defer([&]() { config::enable_check_string_lengths = old_enable_check_string_lengths; });
+
+    std::unique_ptr<RuntimeState> runtime_state;
+    DescriptorTbl* desc_tbl = nullptr;
+    auto sink = _setup_sink(runtime_state, desc_tbl);
+    // prepare() retained the load's dictionary, which the json scanners intern into.
+    auto dict = FlexiblePartialUpdateRegistry::instance()->get(_txn_id);
+    ASSERT_NE(nullptr, dict);
+    _intern_column_sets(dict.get());
+
+    const auto& slots = desc_tbl->get_tuple_descriptor(0)->slots();
+    ChunkPtr chunk = _build_flexible_chunk(slots, {0, 1, 2, 3, 4});
+    (void)sink->send_chunk(runtime_state.get(), chunk.get());
+
+    // The full row, the row that omits c1 and c2, and the delete go on; the explicit NULL in c1 and the row
+    // without a key are filtered, as in any other load.
+    EXPECT_EQ(2, runtime_state->num_rows_load_filtered());
+    EXPECT_EQ(3, runtime_state->num_rows_load_sink());
+    EXPECT_EQ((std::vector<uint16_t>{0, 1, 2}), sink->_validate_select_idx);
+    // The NOT NULL columns still reach the writers unwrapped, as the tablet schema has them.
+    EXPECT_FALSE(chunk->get_column_by_slot_id(slots[kPk]->id())->is_nullable());
+    EXPECT_FALSE(chunk->get_column_by_slot_id(slots[kC1]->id())->is_nullable());
+    EXPECT_FALSE(chunk->get_column_by_slot_id(slots[kC2]->id())->is_nullable());
+    EXPECT_TRUE(chunk->get_column_by_slot_id(slots[kC3]->id())->is_nullable());
+}
+
+// The same chunk in a load that is not flexible: every NULL in a NOT NULL column fails its row, as before.
+TEST_F(OlapTableSinkFlexibleTest, non_flexible_load_rejects_every_null) {
+    _data_sink = _build_flexible_data_sink(false);
+    std::unique_ptr<RuntimeState> runtime_state;
+    DescriptorTbl* desc_tbl = nullptr;
+    auto sink = _setup_sink(runtime_state, desc_tbl);
+    ASSERT_EQ(nullptr, FlexiblePartialUpdateRegistry::instance()->get(_txn_id));
+
+    const auto& slots = desc_tbl->get_tuple_descriptor(0)->slots();
+    ChunkPtr chunk = _build_flexible_chunk(slots, {0, 1, 2, 3, 4});
+    (void)sink->send_chunk(runtime_state.get(), chunk.get());
+
+    EXPECT_EQ(4, runtime_state->num_rows_load_filtered());
+    EXPECT_EQ(1, runtime_state->num_rows_load_sink());
+    EXPECT_EQ((std::vector<uint16_t>{0}), sink->_validate_select_idx);
+}
+
+// A set-id the dictionary does not hold cannot tell an omitted column from a named one: fail the chunk rather
+// than guess.
+TEST_F(OlapTableSinkFlexibleTest, unknown_set_id_fails_the_chunk) {
+    std::unique_ptr<RuntimeState> runtime_state;
+    DescriptorTbl* desc_tbl = nullptr;
+    auto sink = _setup_sink(runtime_state, desc_tbl);
+    auto dict = FlexiblePartialUpdateRegistry::instance()->get(_txn_id);
+    ASSERT_NE(nullptr, dict);
+    _intern_column_sets(dict.get());
+
+    const auto& slots = desc_tbl->get_tuple_descriptor(0)->slots();
+    ChunkPtr chunk = _build_flexible_chunk(slots, {0, 1, 2, 3, 5});
+    Status st = sink->send_chunk(runtime_state.get(), chunk.get());
+    ASSERT_FALSE(st.ok());
+    EXPECT_NE(std::string::npos, st.message().find("not in the column-set dictionary")) << st;
+
+    chunk = _build_flexible_chunk(slots, {0, 1, -1, 3, 4});
+    st = sink->send_chunk(runtime_state.get(), chunk.get());
+    ASSERT_FALSE(st.ok());
+    EXPECT_NE(std::string::npos, st.message().find("invalid set-id")) << st;
+
+    EXPECT_EQ(0, runtime_state->num_rows_load_filtered());
+    EXPECT_EQ(0, runtime_state->num_rows_load_sink());
+}
+
+// Without the column params the sink cannot tell the keys, whose NULL must always fail the row: refuse the load
+// rather than let an omitted key through.
+TEST_F(OlapTableSinkFlexibleTest, prepare_fails_without_column_params) {
+    _data_sink.olap_table_sink.schema.indexes[0].__isset.column_param = false;
+    std::unique_ptr<RuntimeState> runtime_state = _build_runtime_state();
+    DescriptorTbl* desc_tbl = nullptr;
+    ASSERT_OK(DescriptorTbl::create(runtime_state.get(), _object_pool.get(), _desc_tbl, &desc_tbl,
+                                    config::vector_chunk_size));
+    runtime_state->set_desc_tbl(desc_tbl);
+
+    auto sink = std::make_unique<OlapTableSink>(_object_pool.get(), std::vector<TExpr>(), nullptr, runtime_state.get());
+    ASSERT_OK(sink->init(_data_sink, runtime_state.get()));
+    Status st = sink->prepare(runtime_state.get());
+    ASSERT_FALSE(st.ok());
+    EXPECT_NE(std::string::npos, st.message().find("flexible partial update")) << st;
+    EXPECT_STATUS(st, sink->close_wait(runtime_state.get(), st));
+    // close_wait gave back the dictionary prepare() took.
+    EXPECT_EQ(nullptr, FlexiblePartialUpdateRegistry::instance()->get(_txn_id));
+}
+
+// Automatic partition: a chunk with rows whose partition the table lacks makes the nonblocking send request the
+// partition and return EAgain, and OlapTableSinkOperator sends the same chunk again once the partition exists. The
+// first send already validated the chunk, and in doing so replaced the nullable column of each NOT NULL slot with
+// its data column, so the chunk no longer shows which rows held a NULL there.
+class OlapTableSinkAutomaticPartitionTest : public OlapTableSinkTest {
+public:
+    void SetUp() override {
+        OlapTableSinkTest::SetUp();
+        _desc_tbl = _build_automatic_partition_descriptor_table();
+        _data_sink = _build_automatic_partition_data_sink();
+    }
+
+protected:
+    // Output slot index of each column.
+    enum { kK = 0, kP, kV, kS };
+
+    // k BIGINT NOT NULL (the key), p INT NOT NULL (the partition column), v INT NOT NULL, s VARCHAR(3) NULL.
+    static TDescriptorTable _build_automatic_partition_descriptor_table() {
+        TDescriptorTableBuilder dtb;
+        TTupleDescriptorBuilder tuple_builder;
+        tuple_builder.add_slot(
+                TSlotDescriptorBuilder().type(TYPE_BIGINT).column_name("k").column_pos(0).nullable(false).build());
+        tuple_builder.add_slot(
+                TSlotDescriptorBuilder().type(TYPE_INT).column_name("p").column_pos(1).nullable(false).build());
+        tuple_builder.add_slot(
+                TSlotDescriptorBuilder().type(TYPE_INT).column_name("v").column_pos(2).nullable(false).build());
+        tuple_builder.add_slot(TSlotDescriptorBuilder()
+                                       .type(TYPE_VARCHAR)
+                                       .length(3)
+                                       .column_name("s")
+                                       .column_pos(3)
+                                       .nullable(true)
+                                       .build());
+        tuple_builder.build(&dtb);
+        return dtb.desc_tbl();
+    }
+
+    // Range partitioned on p, and no partition yet: FE sends only the shadow partition of automatic partition,
+    // which takes no row.
+    TDataSink _build_automatic_partition_data_sink() {
+        TDataSink data_sink = _build_data_sink();
+        TOlapTableSink& table_sink = data_sink.olap_table_sink;
+        table_sink.keys_type = TKeysType::PRIMARY_KEYS;
+        table_sink.schema.indexes[0].columns = {"k", "p", "v", "s"};
+        TOlapTablePartitionParam& partition = table_sink.partition;
+        partition.distributed_columns = {"k"};
+        partition.__set_partition_columns({"p"});
+        partition.__set_enable_automatic_partition(true);
+        partition.partitions[0].__set_is_shadow_partition(true);
+        return data_sink;
+    }
+
+    static TExprNode _int_literal(int32_t value) {
+        TExprNode node;
+        node.node_type = TExprNodeType::INT_LITERAL;
+        node.num_children = 0;
+        node.type = TypeDescriptor(TYPE_INT).to_thrift();
+        node.__set_is_nullable(false);
+        TIntLiteral literal;
+        literal.value = value;
+        node.__set_int_literal(literal);
+        return node;
+    }
+
+    // The partition FE creates for the request: [0, 100) on p, in the tablet of the shadow partition.
+    TOlapTablePartition _created_partition() const {
+        TOlapTablePartition partition;
+        partition.id = 1;
+        partition.indexes = _data_sink.olap_table_sink.partition.partitions[0].indexes;
+        partition.__set_start_keys({_int_literal(0)});
+        partition.__set_end_keys({_int_literal(100)});
+        return partition;
+    }
+
+    // The chunk the sink is given, every column nullable as the scanner of a load makes them
+    // (FileScanner::materialize). Every row goes to p = 1, which no partition takes yet:
+    //   row 0: (1, 1, 10, "a")
+    //   row 1: (NULL, 1, 20, "b")  a NULL key
+    //   row 2: (3, 1, NULL, "c")   a NULL in NOT NULL v
+    //   row 3: (4, 1, 40, "long")  a string too long for VARCHAR(3)
+    //   row 4: (5, 1, 50, NULL)
+    static ChunkPtr _build_chunk(const std::vector<SlotDescriptor*>& slots) {
+        auto chunk = std::make_shared<Chunk>();
+        auto k = ColumnHelper::create_column(slots[kK]->type(), true);
+        k->append_datum(Datum(int64_t(1)));
+        k->append_nulls(1);
+        for (int64_t v : {3, 4, 5}) {
+            k->append_datum(Datum(v));
+        }
+        chunk->append_column(std::move(k), slots[kK]->id());
+
+        auto p = ColumnHelper::create_column(slots[kP]->type(), true);
+        for (int i = 0; i < 5; ++i) {
+            p->append_datum(Datum(int32_t(1)));
+        }
+        chunk->append_column(std::move(p), slots[kP]->id());
+
+        auto v = ColumnHelper::create_column(slots[kV]->type(), true);
+        v->append_datum(Datum(int32_t(10)));
+        v->append_datum(Datum(int32_t(20)));
+        v->append_nulls(1);
+        v->append_datum(Datum(int32_t(40)));
+        v->append_datum(Datum(int32_t(50)));
+        chunk->append_column(std::move(v), slots[kV]->id());
+
+        auto s = ColumnHelper::create_column(slots[kS]->type(), true);
+        for (const char* value : {"a", "b", "c", "long"}) {
+            s->append_datum(Datum(Slice(value)));
+        }
+        s->append_nulls(1);
+        chunk->append_column(std::move(s), slots[kS]->id());
+        return chunk;
+    }
+
+    // The output exprs of an INSERT plan: slot refs to the columns of the chunk the sink is given. The sink then
+    // validates copies of the columns in a chunk of its own (_output_chunk), and the given chunk keeps its NULLs.
+    std::vector<TExpr> _slot_ref_output_exprs() const {
+        std::vector<TExpr> texprs;
+        for (const auto& slot : _desc_tbl.slotDescriptors) {
+            TExprNode node;
+            node.node_type = TExprNodeType::SLOT_REF;
+            node.type = slot.slotType;
+            node.num_children = 0;
+            TSlotRef slot_ref;
+            slot_ref.slot_id = slot.id;
+            slot_ref.tuple_id = slot.parent;
+            node.__set_slot_ref(slot_ref);
+            node.__set_is_nullable(true);
+            TExpr texpr;
+            texpr.nodes.emplace_back(std::move(node));
+            texprs.emplace_back(std::move(texpr));
+        }
+        return texprs;
+    }
+
+    // Sends the chunk, whose rows need a partition the table lacks: the first send requests it and returns EAgain.
+    // Once the partition exists, the second send of the same chunk must keep what the first send's validation
+    // filtered: the NULL key and the NULL in v, and the long string, whose error is logged once.
+    void _test_resend(bool with_output_exprs) {
+        bool old_enable_check_string_lengths = config::enable_check_string_lengths;
+        config::enable_check_string_lengths = true;
+        DeferOp defer([&]() { config::enable_check_string_lengths = old_enable_check_string_lengths; });
+
+        auto runtime_state = _build_runtime_state();
+        DescriptorTbl* desc_tbl = nullptr;
+        ASSERT_OK(DescriptorTbl::create(runtime_state.get(), _object_pool.get(), _desc_tbl, &desc_tbl,
+                                        config::vector_chunk_size));
+        runtime_state->set_desc_tbl(desc_tbl);
+        Status status;
+        auto sink = std::make_unique<OlapTableSink>(_object_pool.get(),
+                                                    with_output_exprs ? _slot_ref_output_exprs() : std::vector<TExpr>(),
+                                                    &status, runtime_state.get());
+        ASSERT_OK(status);
+        ASSERT_OK(sink->init(_data_sink, runtime_state.get()));
+        ASSERT_OK(sink->prepare(runtime_state.get()));
+        // OlapTableSink::try_open opens the output exprs, but it also opens the node channels.
+        ASSERT_OK(ExprExecutor::open(sink->_output_expr_ctxs, runtime_state.get()));
+        const auto& slots = desc_tbl->get_tuple_descriptor(0)->slots();
+        ChunkPtr chunk = _build_chunk(slots);
+
+        // No partition takes p = 1: the send requests one and returns EAgain to be called again with the same chunk.
+        ASSERT_TRUE(sink->send_chunk_nonblocking(runtime_state.get(), chunk.get()).is_eagain());
+        ASSERT_TRUE(sink->_has_automatic_partition);
+        // Without output exprs the validation unwrapped the NOT NULL columns of the given chunk, NULLs and all.
+        EXPECT_EQ(with_output_exprs, chunk->get_column_by_slot_id(slots[kK]->id())->is_nullable());
+        EXPECT_EQ(with_output_exprs, chunk->get_column_by_slot_id(slots[kV]->id())->is_nullable());
+        EXPECT_EQ(0, runtime_state->num_rows_load_filtered());
+        EXPECT_EQ(0, runtime_state->num_rows_load_sink());
+
+        // Without a FE the request fails at once. Give the sink the partition FE would have created instead.
+        sink->_automatic_partition_token->wait();
+        sink->_automatic_partition_status = Status::OK();
+        ASSERT_OK(sink->_vectorized_partition->add_partitions({_created_partition()}));
+
+        // No node channel is open, so sending fails; the rows are counted before that.
+        (void)sink->send_chunk_nonblocking(runtime_state.get(), chunk.get());
+        EXPECT_FALSE(sink->_has_automatic_partition);
+        EXPECT_EQ(3, runtime_state->num_rows_load_filtered());
+        EXPECT_EQ(2, runtime_state->num_rows_load_sink());
+        EXPECT_EQ((std::vector<uint16_t>{0, 4}), sink->_validate_select_idx);
+
+        ExprExecutor::close(sink->_output_expr_ctxs, runtime_state.get());
+        std::string error_log_path = runtime_state->get_error_log_file_path();
+        ExecEnv* exec_env = runtime_state->exec_env();
+        sink.reset();
+        // The destructor closes and flushes the error log file.
+        runtime_state.reset();
+        std::string error_log = _read_error_log_file(error_log_path, exec_env);
+        size_t long_string_errors = 0;
+        for (size_t pos = error_log.find("is too long"); pos != std::string::npos;
+             pos = error_log.find("is too long", pos + 1)) {
+            ++long_string_errors;
+        }
+        EXPECT_EQ(1, long_string_errors) << error_log;
+    }
+};
+
+// A load plan has no output exprs: the sink validates the given chunk in place, so the resend gets a chunk without
+// the NULLs that failed the first validation.
+TEST_F(OlapTableSinkAutomaticPartitionTest, resend_keeps_the_first_validation) {
+    _test_resend(false);
+}
+
+// An INSERT plan has output exprs: the resend goes on with the chunk the first send built and validated.
+TEST_F(OlapTableSinkAutomaticPartitionTest, resend_with_output_exprs_keeps_the_first_validation) {
+    _test_resend(true);
+}
+
+// With automatic bucket too, a fresh send that needs a new partition also asks FE for the partitions reported full, so
+// that in a load whose every chunk brings a new partition value the rows still move off the full ones. Both requests
+// run off the test thread on the serial token, the creation first, and the resend routes once both are done.
+TEST_F(OlapTableSinkAutomaticPartitionTest, send_that_waits_for_a_partition_also_starts_the_update) {
+    _data_sink.olap_table_sink.__set_automatic_bucket_size(1024);
+    auto runtime_state = _build_runtime_state();
+    DescriptorTbl* desc_tbl = nullptr;
+    ASSERT_OK(DescriptorTbl::create(runtime_state.get(), _object_pool.get(), _desc_tbl, &desc_tbl,
+                                    config::vector_chunk_size));
+    runtime_state->set_desc_tbl(desc_tbl);
+    Status status;
+    auto sink = std::make_unique<OlapTableSink>(_object_pool.get(), std::vector<TExpr>(), &status, runtime_state.get());
+    ASSERT_OK(status);
+    ASSERT_OK(sink->init(_data_sink, runtime_state.get()));
+    ASSERT_OK(sink->prepare(runtime_state.get()));
+    EXPECT_EQ(ThreadPool::ExecutionMode::SERIAL, sink->_automatic_partition_token->mode());
+
+    std::atomic<int> updates = 0;
+    std::atomic<bool> update_on_test_thread = false;
+    std::atomic<bool> creation_running_during_update = true;
+    const std::thread::id test_thread = std::this_thread::get_id();
+    SyncPoint::GetInstance()->SetCallBack("OlapTableSink::_update_immutable_partition:answer", [&](void*) {
+        updates++;
+        update_on_test_thread = std::this_thread::get_id() == test_thread;
+        creation_running_during_update = sink->_is_automatic_partition_running.load();
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp defer([&]() {
+        sink->_automatic_partition_token->wait();
+        SyncPoint::GetInstance()->DisableProcessing();
+        SyncPoint::GetInstance()->ClearCallBack("OlapTableSink::_update_immutable_partition:answer");
+    });
+
+    sink->_immutable_partition_ids_to_update = {7};
+    ChunkPtr chunk = _build_chunk(desc_tbl->get_tuple_descriptor(0)->slots());
+    ASSERT_TRUE(sink->send_chunk_nonblocking(runtime_state.get(), chunk.get()).is_eagain());
+    EXPECT_TRUE(sink->_has_automatic_partition);
+    EXPECT_TRUE(sink->_immutable_partition_ids_to_update.empty());
+    sink->_automatic_partition_token->wait();
+    EXPECT_EQ(1, updates);
+    EXPECT_FALSE(update_on_test_thread);
+    EXPECT_FALSE(creation_running_during_update);
+    EXPECT_FALSE(sink->is_full());
+
+    // Without a FE both requests fail. Let them succeed instead, and give the sink the partition FE would have
+    // created. No node channel is open, so the resend fails, after the routing.
+    sink->_automatic_partition_status = Status::OK();
+    sink->_immutable_partition_update_status = Status::OK();
+    ASSERT_OK(sink->_vectorized_partition->add_partitions({_created_partition()}));
+    (void)sink->send_chunk_nonblocking(runtime_state.get(), chunk.get());
+    EXPECT_FALSE(sink->_has_automatic_partition);
+    EXPECT_EQ(1, updates);
+}
+
+// A blocking send waits on the token for the partition it creates. When the pool shuts down with the BE, it drops the
+// request, which then never runs: the send fails, and an error close still cancels the channels.
+TEST_F(OlapTableSinkAutomaticPartitionTest, blocking_send_whose_creation_the_pool_drops_fails) {
+    auto runtime_state = _build_runtime_state();
+    DescriptorTbl* desc_tbl = nullptr;
+    ASSERT_OK(DescriptorTbl::create(runtime_state.get(), _object_pool.get(), _desc_tbl, &desc_tbl,
+                                    config::vector_chunk_size));
+    runtime_state->set_desc_tbl(desc_tbl);
+    Status status;
+    auto sink = std::make_unique<OlapTableSink>(_object_pool.get(), std::vector<TExpr>(), &status, runtime_state.get());
+    ASSERT_OK(status);
+    ASSERT_OK(sink->init(_data_sink, runtime_state.get()));
+    ASSERT_OK(sink->prepare(runtime_state.get()));
+    ThreadPoolToken* token = sink->_automatic_partition_token.get();
+
+    ChunkPtr chunk = _build_chunk(desc_tbl->get_tuple_descriptor(0)->slots());
+    Status send_status;
+
+    // A task holds the serial token, so the creation waits in its queue.
+    std::promise<void> release_holder;
+    std::shared_future<void> holder_released = release_holder.get_future().share();
+    std::atomic<bool> holding = false;
+    std::thread send;
+    std::thread shutdown;
+    // On every way out, also a failed assertion: the holder, the send and the shutdown end before what they use goes.
+    DeferOp end_threads([&] {
+        if (holder_released.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            release_holder.set_value();
+        }
+        if (shutdown.joinable()) {
+            shutdown.join();
+        }
+        if (send.joinable()) {
+            send.join();
+        }
+    });
+    ASSERT_OK(token->submit_func([&] {
+        holding = true;
+        holder_released.wait_for(std::chrono::seconds(30));
+    }));
+    for (int i = 0; i < 1000 && !holding; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_TRUE(holding);
+
+    send = std::thread([&] { send_status = sink->send_chunk(runtime_state.get(), chunk.get()); });
+    for (int i = 0; i < 1000 && token->_pool->num_queued_tasks() == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_GT(token->_pool->num_queued_tasks(), 0);
+
+    // Shutdown takes the creation off the queue, then waits for the holder. The token refuses new tasks once its
+    // queue is taken.
+    shutdown = std::thread([&] { token->shutdown(); });
+    for (int i = 0; i < 1000 && token->submit_func([] {}).ok(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    release_holder.set_value();
+    shutdown.join();
+    send.join();
+    EXPECT_FALSE(send_status.ok());
+    EXPECT_TRUE(send_status.is_aborted()) << send_status;
+    EXPECT_NE(std::string::npos, send_status.message().find("dropped by a thread pool shutdown")) << send_status;
+    EXPECT_FALSE(sink->_is_automatic_partition_running);
+
+    auto channels_cancelled = [&]() {
+        bool cancelled = false;
+        sink->for_each_index_channel([&cancelled](NodeChannel* ch) { cancelled |= ch->_cancelled; });
+        return cancelled;
+    };
+    EXPECT_FALSE(sink->close(runtime_state.get(), send_status).ok());
+    EXPECT_TRUE(sink->_close_wait_done);
+    EXPECT_TRUE(channels_cancelled());
+}
+
+// Without automatic partition, the lookup filters out the rows no partition takes. A send that starts an update asks
+// before it: the resend then filters the rows and logs them, as a send that starts none does.
+TEST_F(OlapTableSinkAutomaticPartitionTest, update_starts_before_the_lookup_that_filters_rows) {
+    TOlapTablePartitionParam& partition = _data_sink.olap_table_sink.partition;
+    partition.__set_enable_automatic_partition(false);
+    partition.partitions[0].__set_is_shadow_partition(false);
+    partition.partitions[0].__set_start_keys({_int_literal(100)});
+    partition.partitions[0].__set_end_keys({_int_literal(200)});
+    _data_sink.olap_table_sink.__set_automatic_bucket_size(1024);
+    auto runtime_state = _build_runtime_state();
+    DescriptorTbl* desc_tbl = nullptr;
+    ASSERT_OK(DescriptorTbl::create(runtime_state.get(), _object_pool.get(), _desc_tbl, &desc_tbl,
+                                    config::vector_chunk_size));
+    runtime_state->set_desc_tbl(desc_tbl);
+    Status status;
+    auto sink = std::make_unique<OlapTableSink>(_object_pool.get(), std::vector<TExpr>(), &status, runtime_state.get());
+    ASSERT_OK(status);
+    ASSERT_OK(sink->init(_data_sink, runtime_state.get()));
+    ASSERT_OK(sink->prepare(runtime_state.get()));
+
+    // Rows 0 and 4 pass the validation, and no partition takes p = 1 of any row.
+    sink->_immutable_partition_ids_to_update = {7};
+    ChunkPtr chunk = _build_chunk(desc_tbl->get_tuple_descriptor(0)->slots());
+    ASSERT_TRUE(sink->send_chunk_nonblocking(runtime_state.get(), chunk.get()).is_eagain());
+    // No lookup yet: the two rows the validation passed are still selected.
+    EXPECT_EQ(2, std::count_if(sink->_validate_selection.begin(), sink->_validate_selection.end(),
+                               [](uint8_t selected) { return selected != 0; }));
+
+    // Without a FE the update fails. Let it succeed instead.
+    sink->_automatic_partition_token->wait();
+    sink->_immutable_partition_update_status = Status::OK();
+    (void)sink->send_chunk_nonblocking(runtime_state.get(), chunk.get());
+    EXPECT_FALSE(sink->_has_automatic_partition);
+    EXPECT_EQ(5, runtime_state->num_rows_load_filtered());
+    EXPECT_EQ(0, runtime_state->num_rows_load_sink());
+
+    std::string error_log_path = runtime_state->get_error_log_file_path();
+    ExecEnv* exec_env = runtime_state->exec_env();
+    sink.reset();
+    // The destructor closes and flushes the error log file.
+    runtime_state.reset();
+    std::string error_log = _read_error_log_file(error_log_path, exec_env);
+    EXPECT_NE(std::string::npos, error_log.find("out of partition ranges")) << error_log;
+}
+
+// Automatic bucket: a writer reported a partition full, and the leader FE has to give the rows to come a new one. A
+// nonblocking send must not wait for FE on the pipeline thread: it starts the update on the automatic partition token
+// and returns EAgain, as for a partition the table lacks. Until the update is done the sink is full and its close
+// waits. No FE answers here, so the update fails: the resend and the close fail with its error.
+TEST_F(OlapTableSinkTest, immutable_partition_update_runs_on_the_automatic_partition_token) {
+    _data_sink.olap_table_sink.__set_automatic_bucket_size(1024);
+    std::unique_ptr<RuntimeState> runtime_state;
+    DescriptorTbl* desc_tbl = nullptr;
+    auto sink = _setup_sink(runtime_state, desc_tbl);
+    ASSERT_NE(nullptr, sink->_automatic_partition_token);
+
+    std::atomic<int> updates = 0;
+    const std::thread::id test_thread = std::this_thread::get_id();
+    std::thread::id update_thread;
+    std::promise<void> release_update;
+    std::shared_future<void> update_released = release_update.get_future().share();
+    bool released = false;
+    SyncPoint::GetInstance()->SetCallBack("OlapTableSink::_update_immutable_partition:answer", [&](void*) {
+        update_thread = std::this_thread::get_id();
+        updates++;
+        // An update that wrongly runs on the test thread does not wait, and fails the checks below. The wait is
+        // bounded, so that a send that wrongly waits for the update fails the checks instead of hanging.
+        if (update_thread != test_thread) {
+            update_released.wait_for(std::chrono::seconds(30));
+        }
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp defer([&]() {
+        if (!released) {
+            release_update.set_value();
+        }
+        sink->_automatic_partition_token->wait();
+        SyncPoint::GetInstance()->DisableProcessing();
+        SyncPoint::GetInstance()->ClearCallBack("OlapTableSink::_update_immutable_partition:answer");
+    });
+
+    auto report_full = [&](int64_t partition_id) {
+        sink->for_each_index_channel(
+                [partition_id](NodeChannel* ch) { ch->_immutable_partition_ids.insert(partition_id); });
+    };
+    auto set_all_responses_processed = [&](bool processed) {
+        sink->for_each_index_channel([processed](NodeChannel* ch) { ch->_all_response_processed = processed; });
+    };
+    auto channels_closing = [&]() {
+        bool closing = false;
+        sink->for_each_index_channel([&closing](NodeChannel* ch) { closing |= ch->_closed || ch->_cancelled; });
+        return closing;
+    };
+    const auto& slots = desc_tbl->get_tuple_descriptor(0)->slots();
+    ChunkPtr chunk(RuntimeChunkHelper::new_chunk(slots, 1).release());
+    _fill_chunk_base_data(chunk, slots, 1, TYPE_NULL);
+    chunk->materialized_nullable();
+    _setup_chunk_slot_map(chunk, slots);
+
+    report_full(0);
+    // The update is held until the test releases it, so the send returned without waiting for it.
+    ASSERT_TRUE(sink->send_chunk_nonblocking(runtime_state.get(), chunk.get()).is_eagain());
+    EXPECT_TRUE(sink->_has_automatic_partition);
+    for (int i = 0; i < 1000 && updates.load() == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_EQ(1, updates);
+    EXPECT_TRUE(sink->is_full());
+    // Even with every channel done, the sink is not: the update still uses it.
+    set_all_responses_processed(true);
+    EXPECT_FALSE(sink->is_close_done());
+    set_all_responses_processed(false);
+    EXPECT_OK(sink->try_close(runtime_state.get()));
+    EXPECT_FALSE(channels_closing());
+
+    release_update.set_value();
+    released = true;
+    sink->_automatic_partition_token->wait();
+    EXPECT_NE(test_thread, update_thread);
+    EXPECT_FALSE(sink->is_full());
+    Status update_status = sink->_immutable_partition_update_status;
+    EXPECT_FALSE(update_status.ok());
+    // A later response reports the same partition again: it is not sent to FE twice.
+    report_full(0);
+    EXPECT_TRUE(sink->_take_new_immutable_partition_ids().empty());
+
+    // The resend fails with the error of the update, as does the close.
+    Status resend_status = sink->send_chunk_nonblocking(runtime_state.get(), chunk.get());
+    EXPECT_EQ(update_status.code(), resend_status.code());
+    EXPECT_TRUE(resend_status.message().starts_with(update_status.message())) << resend_status;
+    EXPECT_EQ(update_status.code(), sink->try_close(runtime_state.get()).code());
+    EXPECT_FALSE(channels_closing());
+    EXPECT_EQ(1, updates);
+}
+
+// FE answers an update: partition 0 is immutable, and partition 1, with tablet 1 on the same node, takes the rows to
+// come. The update applies the answer before the resend routes, so the resent rows go to partition 1, and tablet 1 is
+// open by then.
+TEST_F(OlapTableSinkTest, resend_routes_to_the_partition_in_the_answer) {
+    _data_sink.olap_table_sink.__set_automatic_bucket_size(1024);
+    std::unique_ptr<RuntimeState> runtime_state;
+    DescriptorTbl* desc_tbl = nullptr;
+    auto sink = _setup_sink(runtime_state, desc_tbl);
+
+    TImmutablePartitionResult fe_answer;
+    fe_answer.status.__set_status_code(TStatusCode::OK);
+    TOlapTablePartition partition;
+    partition.id = 1;
+    partition.indexes.resize(1);
+    partition.indexes[0].index_id = 0;
+    partition.indexes[0].tablet_ids.push_back(1);
+    fe_answer.__set_partitions({partition});
+    TTabletLocation location;
+    location.tablet_id = 1;
+    location.node_ids.push_back(0);
+    fe_answer.__set_tablets({location});
+    fe_answer.__set_nodes(_data_sink.olap_table_sink.nodes_info.nodes);
+
+    std::vector<int64_t> opened_tablet_ids;
+    SyncPoint::GetInstance()->SetCallBack("NodeChannel::rpc::open_send", [&](void* arg) {
+        auto* rpc_pair =
+                static_cast<std::pair<PTabletWriterOpenRequest*, RefCountClosure<PTabletWriterOpenResult>*>*>(arg);
+        EXPECT_TRUE(rpc_pair->first->is_incremental());
+        for (const auto& tablet : rpc_pair->first->tablets()) {
+            opened_tablet_ids.push_back(tablet.tablet_id());
+        }
+        RefCountClosure<PTabletWriterOpenResult>* closure = rpc_pair->second;
+        closure->result.mutable_status()->set_status_code(TStatusCode::OK);
+        closure->Run();
+    });
+    SyncPoint::GetInstance()->SetCallBack("NodeChannel::rpc::open_join", [](void*) {});
+    SyncPoint::GetInstance()->SetCallBack("OlapTableSink::_update_immutable_partition:answer", [&](void* arg) {
+        auto* answer = static_cast<std::pair<Status*, TImmutablePartitionResult*>*>(arg);
+        *answer->first = Status::OK();
+        *answer->second = fe_answer;
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp defer([&]() {
+        sink->_automatic_partition_token->wait();
+        SyncPoint::GetInstance()->DisableProcessing();
+        SyncPoint::GetInstance()->ClearCallBack("NodeChannel::rpc::open_send");
+        SyncPoint::GetInstance()->ClearCallBack("NodeChannel::rpc::open_join");
+        SyncPoint::GetInstance()->ClearCallBack("OlapTableSink::_update_immutable_partition:answer");
+    });
+
+    const auto& slots = desc_tbl->get_tuple_descriptor(0)->slots();
+    auto new_chunk = [&]() {
+        ChunkPtr chunk(RuntimeChunkHelper::new_chunk(slots, 2).release());
+        _fill_chunk_base_data(chunk, slots, 2, TYPE_NULL);
+        chunk->materialized_nullable();
+        _setup_chunk_slot_map(chunk, slots);
+        return chunk;
+    };
+    auto expect_routed_to = [&](int64_t partition_id) {
+        ASSERT_EQ(2, sink->_partitions.size());
+        for (OlapTablePartition* routed : sink->_partitions) {
+            ASSERT_NE(nullptr, routed);
+            EXPECT_EQ(partition_id, routed->id);
+        }
+    };
+
+    ChunkPtr chunk = new_chunk();
+    ASSERT_OK(sink->send_chunk_nonblocking(runtime_state.get(), chunk.get()));
+    expect_routed_to(0);
+
+    sink->for_each_index_channel([](NodeChannel* ch) { ch->_immutable_partition_ids.insert(0); });
+    chunk = new_chunk();
+    ASSERT_TRUE(sink->send_chunk_nonblocking(runtime_state.get(), chunk.get()).is_eagain());
+    sink->_automatic_partition_token->wait();
+    ASSERT_OK(sink->_immutable_partition_update_status);
+    const auto& partitions = sink->_vectorized_partition->get_partitions();
+    EXPECT_EQ(0, partitions.count(0));
+    EXPECT_EQ(1, partitions.count(1));
+    // An incremental open sends every tablet the node channel holds, so the new tablet goes with the old one.
+    EXPECT_EQ((std::vector<int64_t>{0, 1}), opened_tablet_ids);
+
+    ASSERT_OK(sink->send_chunk_nonblocking(runtime_state.get(), chunk.get()));
+    EXPECT_FALSE(sink->_has_automatic_partition);
+    expect_routed_to(1);
+}
+
+// The resend of a chunk may be the last send, from pending_finish() on the pipeline poller. It starts no update for the
+// partitions reported since, which the next fresh send takes, and fails on an update that failed.
+TEST_F(OlapTableSinkTest, resend_starts_no_update) {
+    _data_sink.olap_table_sink.__set_automatic_bucket_size(1024);
+    std::unique_ptr<RuntimeState> runtime_state;
+    DescriptorTbl* desc_tbl = nullptr;
+    auto sink = _setup_sink(runtime_state, desc_tbl);
+
+    std::atomic<int> updates = 0;
+    SyncPoint::GetInstance()->SetCallBack("OlapTableSink::_update_immutable_partition:answer",
+                                          [&](void*) { updates++; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp defer([&]() {
+        sink->_automatic_partition_token->wait();
+        SyncPoint::GetInstance()->DisableProcessing();
+        SyncPoint::GetInstance()->ClearCallBack("OlapTableSink::_update_immutable_partition:answer");
+    });
+
+    const auto& slots = desc_tbl->get_tuple_descriptor(0)->slots();
+    ChunkPtr chunk(RuntimeChunkHelper::new_chunk(slots, 1).release());
+    _fill_chunk_base_data(chunk, slots, 1, TYPE_NULL);
+    chunk->materialized_nullable();
+    _setup_chunk_slot_map(chunk, slots);
+    ASSERT_OK(sink->send_chunk_nonblocking(runtime_state.get(), chunk.get()));
+
+    sink->for_each_index_channel([](NodeChannel* ch) { ch->_immutable_partition_ids.insert(1); });
+    sink->_has_automatic_partition = true;
+    ASSERT_OK(sink->send_chunk_nonblocking(runtime_state.get(), chunk.get()));
+    sink->_automatic_partition_token->wait();
+    EXPECT_EQ(0, updates);
+    EXPECT_FALSE(sink->_has_automatic_partition);
+    EXPECT_EQ(std::set<int64_t>{1}, sink->_take_new_immutable_partition_ids());
+
+    Status failure = Status::InternalError("update failed");
+    sink->_immutable_partition_update_status = failure;
+    sink->_has_automatic_partition = true;
+    EXPECT_EQ(failure.message(), sink->send_chunk_nonblocking(runtime_state.get(), chunk.get()).message());
+    EXPECT_EQ(0, updates);
+}
+
+// Partitions were reported full after the last fresh send, or waited for room in the pool. No row of this load is left
+// for the partitions FE would give in their place, so the close does not ask FE for them and goes on to the channels.
+// A later load that writes to them reports them again.
+TEST_F(OlapTableSinkTest, close_does_not_send_the_partitions_the_last_sends_found_full) {
+    _data_sink.olap_table_sink.__set_automatic_bucket_size(1024);
+    std::unique_ptr<RuntimeState> runtime_state;
+    DescriptorTbl* desc_tbl = nullptr;
+    auto sink = _setup_sink(runtime_state, desc_tbl);
+
+    std::atomic<int> updates = 0;
+    SyncPoint::GetInstance()->SetCallBack("OlapTableSink::_update_immutable_partition:answer",
+                                          [&](void*) { updates++; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp defer([&]() {
+        sink->_automatic_partition_token->wait();
+        SyncPoint::GetInstance()->DisableProcessing();
+        SyncPoint::GetInstance()->ClearCallBack("OlapTableSink::_update_immutable_partition:answer");
+    });
+    auto channels_closing = [&]() {
+        bool closing = false;
+        sink->for_each_index_channel([&closing](NodeChannel* ch) { closing |= ch->_closed || ch->_cancelled; });
+        return closing;
+    };
+
+    sink->_immutable_partition_ids_to_update = {1};
+    sink->for_each_index_channel([](NodeChannel* ch) { ch->_immutable_partition_ids.insert(2); });
+    ASSERT_FALSE(channels_closing());
+    (void)sink->try_close(runtime_state.get());
+    sink->_automatic_partition_token->wait();
+    EXPECT_EQ(0, updates);
+    EXPECT_FALSE(sink->_is_immutable_partition_update_running);
+    EXPECT_TRUE(channels_closing());
+}
+
+// The shared automatic partition pool has no room for an update. That is no reason to fail the load: the send routes
+// its chunk on the partitions known so far, and the next fresh send asks FE again.
+TEST_F(OlapTableSinkTest, update_the_pool_has_no_room_for_waits_for_the_next_send) {
+    _data_sink.olap_table_sink.__set_automatic_bucket_size(1024);
+    std::unique_ptr<RuntimeState> runtime_state;
+    DescriptorTbl* desc_tbl = nullptr;
+    auto sink = _setup_sink(runtime_state, desc_tbl);
+
+    std::atomic<int> updates = 0;
+    std::atomic<bool> pool_full = true;
+    const std::thread::id test_thread = std::this_thread::get_id();
+    SyncPoint::GetInstance()->SetCallBack("ThreadPool::do_submit:1", [&](void* arg) {
+        if (pool_full && std::this_thread::get_id() == test_thread) {
+            *static_cast<int64_t*>(arg) = 0;
+        }
+    });
+    SyncPoint::GetInstance()->SetCallBack("OlapTableSink::_update_immutable_partition:answer",
+                                          [&](void*) { updates++; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp defer([&]() {
+        sink->_automatic_partition_token->wait();
+        SyncPoint::GetInstance()->DisableProcessing();
+        SyncPoint::GetInstance()->ClearCallBack("ThreadPool::do_submit:1");
+        SyncPoint::GetInstance()->ClearCallBack("OlapTableSink::_update_immutable_partition:answer");
+    });
+
+    const auto& slots = desc_tbl->get_tuple_descriptor(0)->slots();
+    auto new_chunk = [&]() {
+        ChunkPtr chunk(RuntimeChunkHelper::new_chunk(slots, 1).release());
+        _fill_chunk_base_data(chunk, slots, 1, TYPE_NULL);
+        chunk->materialized_nullable();
+        _setup_chunk_slot_map(chunk, slots);
+        return chunk;
+    };
+
+    sink->for_each_index_channel([](NodeChannel* ch) { ch->_immutable_partition_ids.insert(0); });
+    ChunkPtr chunk = new_chunk();
+    ASSERT_OK(sink->send_chunk_nonblocking(runtime_state.get(), chunk.get()));
+    EXPECT_FALSE(sink->_has_automatic_partition);
+    EXPECT_FALSE(sink->_is_immutable_partition_update_running);
+    EXPECT_OK(sink->_immutable_partition_update_status);
+    EXPECT_EQ(std::set<int64_t>{0}, sink->_immutable_partition_ids_to_update);
+    EXPECT_EQ(1, sink->_partitions.size());
+
+    pool_full = false;
+    chunk = new_chunk();
+    ASSERT_TRUE(sink->send_chunk_nonblocking(runtime_state.get(), chunk.get()).is_eagain());
+    sink->_automatic_partition_token->wait();
+    EXPECT_EQ(1, updates);
+    EXPECT_TRUE(sink->_immutable_partition_ids_to_update.empty());
+}
+
+// An update whose submission throws must not throw on the pipeline thread, nor keep the sink full: the send fails.
+// A token that shut down refuses as a full pool does, and the partitions wait.
+TEST_F(OlapTableSinkTest, update_that_is_not_queued_leaves_the_sink_free) {
+    _data_sink.olap_table_sink.__set_automatic_bucket_size(1024);
+    std::unique_ptr<RuntimeState> runtime_state;
+    DescriptorTbl* desc_tbl = nullptr;
+    auto sink = _setup_sink(runtime_state, desc_tbl);
+
+    SyncPoint::GetInstance()->SetCallBack("ThreadPool::do_submit:before_push_entry",
+                                          [](void*) { throw std::bad_alloc(); });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp clear_sync_point([]() {
+        SyncPoint::GetInstance()->DisableProcessing();
+        SyncPoint::GetInstance()->ClearCallBack("ThreadPool::do_submit:before_push_entry");
+    });
+    StatusOr<bool> thrown;
+    EXPECT_NO_THROW(thrown = sink->_start_immutable_partition_update({0}));
+    SyncPoint::GetInstance()->DisableProcessing();
+    EXPECT_FALSE(thrown.ok());
+    EXPECT_FALSE(thrown.status().is_service_unavailable()) << thrown.status();
+    EXPECT_FALSE(sink->_is_immutable_partition_update_running);
+    EXPECT_OK(sink->_immutable_partition_update_status);
+    EXPECT_TRUE(sink->_immutable_partition_ids_to_update.empty());
+
+    sink->_automatic_partition_token->shutdown();
+    StatusOr<bool> refused = sink->_start_immutable_partition_update({1});
+    ASSERT_OK(refused.status());
+    EXPECT_FALSE(refused.value());
+    EXPECT_FALSE(sink->_is_immutable_partition_update_running);
+    EXPECT_OK(sink->_immutable_partition_update_status);
+    EXPECT_EQ(std::set<int64_t>{1}, sink->_immutable_partition_ids_to_update);
+}
+
+// A cancellation can come while a partition request opens channels on the token: the pipeline poller delivers it, and
+// must not wait. The close leaves the channels to the request, and the first try_close() after it cancels them.
+TEST_F(OlapTableSinkTest, cancel_waits_for_the_partition_request) {
+    _data_sink.olap_table_sink.__set_automatic_bucket_size(1024);
+    std::unique_ptr<RuntimeState> runtime_state;
+    DescriptorTbl* desc_tbl = nullptr;
+    auto sink = _setup_sink(runtime_state, desc_tbl);
+
+    std::atomic<bool> update_started = false;
+    std::promise<void> release_update;
+    std::shared_future<void> update_released = release_update.get_future().share();
+    bool released = false;
+    SyncPoint::GetInstance()->SetCallBack("OlapTableSink::_update_immutable_partition:answer", [&](void*) {
+        update_started = true;
+        update_released.wait_for(std::chrono::seconds(30));
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp defer([&]() {
+        if (!released) {
+            release_update.set_value();
+        }
+        sink->_automatic_partition_token->wait();
+        SyncPoint::GetInstance()->DisableProcessing();
+        SyncPoint::GetInstance()->ClearCallBack("OlapTableSink::_update_immutable_partition:answer");
+    });
+
+    auto channels_cancelled = [&]() {
+        bool cancelled = false;
+        sink->for_each_index_channel([&cancelled](NodeChannel* ch) { cancelled |= ch->_cancelled; });
+        return cancelled;
+    };
+    const auto& slots = desc_tbl->get_tuple_descriptor(0)->slots();
+    ChunkPtr chunk(RuntimeChunkHelper::new_chunk(slots, 1).release());
+    _fill_chunk_base_data(chunk, slots, 1, TYPE_NULL);
+    chunk->materialized_nullable();
+    _setup_chunk_slot_map(chunk, slots);
+
+    sink->for_each_index_channel([](NodeChannel* ch) { ch->_immutable_partition_ids.insert(0); });
+    ASSERT_TRUE(sink->send_chunk_nonblocking(runtime_state.get(), chunk.get()).is_eagain());
+    for (int i = 0; i < 1000 && !update_started; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_TRUE(update_started);
+
+    EXPECT_TRUE(sink->close(runtime_state.get(), Status::Cancelled("cancelled by the test")).is_cancelled());
+    EXPECT_FALSE(sink->_close_wait_done);
+    EXPECT_FALSE(channels_cancelled());
+    EXPECT_FALSE(sink->is_close_done());
+    EXPECT_OK(sink->try_close(runtime_state.get()));
+    EXPECT_FALSE(sink->_close_wait_done);
+
+    release_update.set_value();
+    released = true;
+    sink->_automatic_partition_token->wait();
+    EXPECT_TRUE(sink->try_close(runtime_state.get()).is_cancelled());
+    EXPECT_TRUE(sink->_close_wait_done);
+    EXPECT_TRUE(channels_cancelled());
+}
+
+// A sink of a double write must not return EAgain to update immutable partitions: the operator would send the chunk
+// again to every sink, from the pipeline poller when it is the last chunk. It asks FE on the sending thread, as a
+// blocking send does, but only once: a retry would wait on the pipeline thread.
+TEST_F(OlapTableSinkTest, double_write_sink_updates_on_the_sending_thread) {
+    _data_sink.olap_table_sink.__set_automatic_bucket_size(1024);
+    std::unique_ptr<RuntimeState> runtime_state;
+    DescriptorTbl* desc_tbl = nullptr;
+    auto sink = _setup_sink(runtime_state, desc_tbl);
+    sink->set_update_immutable_partitions_inline();
+
+    std::atomic<int> updates = 0;
+    std::thread::id update_thread;
+    SyncPoint::GetInstance()->SetCallBack("OlapTableSink::_update_immutable_partition:answer", [&](void*) {
+        updates++;
+        update_thread = std::this_thread::get_id();
+    });
+    // Every attempt reaches an FE that is not the leader.
+    std::atomic<int> attempts = 0;
+    SyncPoint::GetInstance()->SetCallBack("OlapTableSink::call_leader:attempt", [&](void* arg) {
+        auto* answer = static_cast<std::pair<Status*, TImmutablePartitionResult*>*>(arg);
+        *answer->first = Status::OK();
+        answer->second->status.__set_status_code(TStatusCode::LEADER_TRANSFERRED);
+        // A retry would go on until the budget runs out: stop it at the second attempt.
+        if (++attempts >= 2) {
+            runtime_state->set_is_cancelled(true);
+        }
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp defer([&]() {
+        sink->_automatic_partition_token->wait();
+        SyncPoint::GetInstance()->DisableProcessing();
+        SyncPoint::GetInstance()->ClearCallBack("OlapTableSink::_update_immutable_partition:answer");
+        SyncPoint::GetInstance()->ClearCallBack("OlapTableSink::call_leader:attempt");
+    });
+
+    const auto& slots = desc_tbl->get_tuple_descriptor(0)->slots();
+    ChunkPtr chunk(RuntimeChunkHelper::new_chunk(slots, 1).release());
+    _fill_chunk_base_data(chunk, slots, 1, TYPE_NULL);
+    chunk->materialized_nullable();
+    _setup_chunk_slot_map(chunk, slots);
+
+    sink->for_each_index_channel([](NodeChannel* ch) { ch->_immutable_partition_ids.insert(0); });
+    // The refusal fails the update, and the send with it.
+    Status st = sink->send_chunk_nonblocking(runtime_state.get(), chunk.get());
+    EXPECT_FALSE(st.ok());
+    EXPECT_FALSE(st.is_eagain()) << st;
+    EXPECT_FALSE(st.is_cancelled()) << st;
+    EXPECT_EQ(1, attempts);
+    EXPECT_EQ(1, updates);
+    EXPECT_EQ(std::this_thread::get_id(), update_thread);
+    EXPECT_FALSE(sink->_has_automatic_partition);
+    EXPECT_FALSE(sink->_is_immutable_partition_update_running);
+}
+
 // A schema change renames the columns it rewrites to `__starrocks_shadow_<name>` (FE's
 // SchemaChangeHandler.SHADOW_NAME_PREFIX) by setting the NAME only, leaving the ColumnId alone. FE
 // then emits the slot list under the shadow name and TColumn.column_name under the plain ColumnId,
@@ -459,6 +1546,367 @@ TEST(MultiNodeWriteNodeSlotTest, same_key_always_picks_the_same_writer) {
             EXPECT_LT(static_cast<size_t>(multi_node_write_node_slot(h, n)), n);
         }
     }
+}
+
+// A fake clock and recorders for call_leader_with_retry. Nothing reads the real clock, so every assertion is exact.
+struct LeaderRpcRetryRecorder {
+    int64_t t = 0;
+    std::vector<int64_t> sleeps;
+    std::vector<std::string> hosts;
+    std::vector<int> timeouts;
+
+    LeaderRpcClock clock() {
+        return LeaderRpcClock{[this] { return t; },
+                              [this](int64_t ms) {
+                                  sleeps.push_back(ms);
+                                  t += ms;
+                              }};
+    }
+
+    void record(const TNetworkAddress& address, int timeout_ms) {
+        hosts.push_back(address.hostname);
+        timeouts.push_back(timeout_ms);
+    }
+};
+
+static TNetworkAddress leader_rpc_address(const std::string& host) {
+    TNetworkAddress address;
+    address.__set_hostname(host);
+    address.__set_port(9020);
+    return address;
+}
+
+static void set_answer(TCreatePartitionResult* result, TStatusCode::type code, const std::string& message = "") {
+    TStatus status;
+    status.__set_status_code(code);
+    if (!message.empty()) {
+        status.__set_error_msgs({message});
+    }
+    result->__set_status(status);
+}
+
+TEST(LeaderRpcRetryTest, follows_the_address_read_on_each_attempt) {
+    LeaderRpcRetryRecorder rec;
+    int lookups = 0;
+    TCreatePartitionResult result;
+    Status st = call_leader_with_retry<TCreatePartitionResult>(
+            [&] { return leader_rpc_address(lookups++ == 0 ? "A" : "B"); },
+            [&](const TNetworkAddress& address, int timeout_ms, TCreatePartitionResult* res) {
+                rec.record(address, timeout_ms);
+                set_answer(res, address.hostname == "A" ? TStatusCode::LEADER_TRANSFERRED : TStatusCode::OK);
+                return Status::OK();
+            },
+            300, &result, rec.clock());
+    ASSERT_OK(st);
+    EXPECT_EQ((std::vector<std::string>{"A", "B"}), rec.hosts);
+    EXPECT_EQ((std::vector<int>{300, 300}), rec.timeouts);
+    EXPECT_TRUE(rec.sleeps.empty());
+    EXPECT_EQ(TStatusCode::OK, result.status.status_code);
+}
+
+TEST(LeaderRpcRetryTest, keeps_no_field_of_a_refused_attempt) {
+    LeaderRpcRetryRecorder rec;
+    int attempts = 0;
+    TCreatePartitionResult result;
+    Status st = call_leader_with_retry<TCreatePartitionResult>(
+            [] { return leader_rpc_address("A"); },
+            [&](const TNetworkAddress& address, int timeout_ms, TCreatePartitionResult* res) {
+                rec.record(address, timeout_ms);
+                if (attempts++ == 0) {
+                    set_answer(res, TStatusCode::LEADER_TRANSFERRED, "this FE is not the leader");
+                } else {
+                    // A Thrift read sets only the fields the answer carries and leaves the others as they were.
+                    res->status.status_code = TStatusCode::OK;
+                }
+                return Status::OK();
+            },
+            300, &result, rec.clock());
+    ASSERT_OK(st);
+    EXPECT_EQ(2, attempts);
+    EXPECT_EQ(TStatusCode::OK, result.status.status_code);
+    EXPECT_FALSE(result.status.__isset.error_msgs);
+    EXPECT_TRUE(result.status.error_msgs.empty());
+}
+
+TEST(LeaderRpcRetryTest, gives_up_when_the_deadline_passes) {
+    LeaderRpcRetryRecorder rec;
+    TCreatePartitionResult result;
+    Status st = call_leader_with_retry<TCreatePartitionResult>(
+            [] { return leader_rpc_address("A"); },
+            [&](const TNetworkAddress& address, int timeout_ms, TCreatePartitionResult* res) {
+                rec.record(address, timeout_ms);
+                rec.t += 50;
+                set_answer(res, TStatusCode::SERVICE_UNAVAILABLE);
+                return Status::OK();
+            },
+            300, &result, rec.clock());
+    ASSERT_OK(st);
+    // Each backoff takes half the time left, so an attempt follows it. The last one starts before the deadline and
+    // runs to its own end.
+    EXPECT_EQ((std::vector<int>{300, 250, 100, 25}), rec.timeouts);
+    EXPECT_EQ((std::vector<int64_t>{100, 25}), rec.sleeps);
+    EXPECT_EQ(TStatusCode::SERVICE_UNAVAILABLE, result.status.status_code);
+    EXPECT_EQ(325, rec.t);
+}
+
+// Two quick refusals on a short budget: the backoff leaves time for a third attempt, which the leader answers.
+TEST(LeaderRpcRetryTest, attempts_again_after_a_backoff_on_a_short_budget) {
+    LeaderRpcRetryRecorder rec;
+    TCreatePartitionResult result;
+    Status st = call_leader_with_retry<TCreatePartitionResult>(
+            [] { return leader_rpc_address("A"); },
+            [&](const TNetworkAddress& address, int timeout_ms, TCreatePartitionResult* res) {
+                rec.record(address, timeout_ms);
+                set_answer(res, rec.hosts.size() <= 2 ? TStatusCode::SERVICE_UNAVAILABLE : TStatusCode::OK);
+                return Status::OK();
+            },
+            4000, &result, rec.clock());
+    ASSERT_OK(st);
+    EXPECT_EQ((std::vector<int>{4000, 4000, 2000}), rec.timeouts);
+    EXPECT_EQ((std::vector<int64_t>{2000}), rec.sleeps);
+    EXPECT_EQ(TStatusCode::OK, result.status.status_code);
+}
+
+TEST(LeaderRpcRetryTest, stops_when_a_slow_call_uses_up_the_budget) {
+    LeaderRpcRetryRecorder rec;
+    TCreatePartitionResult result;
+    Status st = call_leader_with_retry<TCreatePartitionResult>(
+            [] { return leader_rpc_address("A"); },
+            [&](const TNetworkAddress& address, int timeout_ms, TCreatePartitionResult* res) {
+                rec.record(address, timeout_ms);
+                rec.t += timeout_ms;
+                set_answer(res, TStatusCode::SERVICE_UNAVAILABLE);
+                return Status::OK();
+            },
+            300, &result, rec.clock());
+    ASSERT_OK(st);
+    EXPECT_EQ((std::vector<int>{300}), rec.timeouts);
+    EXPECT_TRUE(rec.sleeps.empty());
+    EXPECT_EQ(TStatusCode::SERVICE_UNAVAILABLE, result.status.status_code);
+    EXPECT_EQ(300, rec.t);
+}
+
+TEST(LeaderRpcRetryTest, stops_when_the_address_lookup_uses_up_the_budget) {
+    LeaderRpcRetryRecorder rec;
+    int lookups = 0;
+    TCreatePartitionResult result;
+    Status st = call_leader_with_retry<TCreatePartitionResult>(
+            [&] {
+                if (lookups++ > 0) {
+                    rec.t += 400;
+                }
+                return leader_rpc_address("A");
+            },
+            [&](const TNetworkAddress& address, int timeout_ms, TCreatePartitionResult* res) {
+                rec.record(address, timeout_ms);
+                set_answer(res, TStatusCode::SERVICE_UNAVAILABLE);
+                return Status::OK();
+            },
+            300, &result, rec.clock());
+    ASSERT_OK(st);
+    EXPECT_EQ((std::vector<int>{300}), rec.timeouts);
+    EXPECT_TRUE(rec.sleeps.empty());
+    EXPECT_EQ(TStatusCode::SERVICE_UNAVAILABLE, result.status.status_code);
+}
+
+TEST(LeaderRpcRetryTest, starts_no_attempt_when_the_first_lookup_uses_up_the_budget) {
+    LeaderRpcRetryRecorder rec;
+    TCreatePartitionResult result;
+    Status st = call_leader_with_retry<TCreatePartitionResult>(
+            [&] {
+                rec.t += 400;
+                return leader_rpc_address("A");
+            },
+            [&](const TNetworkAddress& address, int timeout_ms, TCreatePartitionResult* res) {
+                rec.record(address, timeout_ms);
+                set_answer(res, TStatusCode::OK);
+                return Status::OK();
+            },
+            300, &result, rec.clock());
+    EXPECT_TRUE(st.is_time_out()) << st;
+    EXPECT_TRUE(rec.timeouts.empty());
+    EXPECT_TRUE(rec.sleeps.empty());
+}
+
+TEST(LeaderRpcRetryTest, returns_a_non_retryable_answer_at_once) {
+    {
+        LeaderRpcRetryRecorder rec;
+        TCreatePartitionResult result;
+        Status st = call_leader_with_retry<TCreatePartitionResult>(
+                [] { return leader_rpc_address("A"); },
+                [&](const TNetworkAddress& address, int timeout_ms, TCreatePartitionResult* res) {
+                    rec.record(address, timeout_ms);
+                    set_answer(res, TStatusCode::RUNTIME_ERROR, "txn 1 does not exist");
+                    return Status::OK();
+                },
+                300, &result, rec.clock());
+        ASSERT_OK(st);
+        EXPECT_EQ(1u, rec.timeouts.size());
+        EXPECT_TRUE(rec.sleeps.empty());
+        EXPECT_EQ(TStatusCode::RUNTIME_ERROR, result.status.status_code);
+        EXPECT_EQ((std::vector<std::string>{"txn 1 does not exist"}), result.status.error_msgs);
+    }
+    {
+        LeaderRpcRetryRecorder rec;
+        TCreatePartitionResult result;
+        Status st = call_leader_with_retry<TCreatePartitionResult>(
+                [] { return leader_rpc_address("A"); },
+                [&](const TNetworkAddress& address, int timeout_ms, TCreatePartitionResult* res) {
+                    rec.record(address, timeout_ms);
+                    rec.t += 100;
+                    return Status::ThriftRpcError("connection refused");
+                },
+                300, &result, rec.clock());
+        EXPECT_TRUE(st.is_thrift_rpc_error()) << st;
+        EXPECT_EQ(1u, rec.timeouts.size());
+        EXPECT_TRUE(rec.sleeps.empty());
+    }
+}
+
+TEST(LeaderRpcRetryTest, returns_ok_on_the_first_attempt) {
+    LeaderRpcRetryRecorder rec;
+    TCreatePartitionResult result;
+    Status st = call_leader_with_retry<TCreatePartitionResult>(
+            [] { return leader_rpc_address("A"); },
+            [&](const TNetworkAddress& address, int timeout_ms, TCreatePartitionResult* res) {
+                rec.record(address, timeout_ms);
+                set_answer(res, TStatusCode::OK);
+                return Status::OK();
+            },
+            300, &result, rec.clock());
+    ASSERT_OK(st);
+    EXPECT_EQ((std::vector<int>{300}), rec.timeouts);
+    EXPECT_TRUE(rec.sleeps.empty());
+    EXPECT_EQ(TStatusCode::OK, result.status.status_code);
+}
+
+TEST(LeaderRpcRetryTest, retries_an_old_frontend_throttle_as_before) {
+    LeaderRpcRetryRecorder rec;
+    TCreatePartitionResult result;
+    Status st = call_leader_with_retry<TCreatePartitionResult>(
+            [] { return leader_rpc_address("A"); },
+            [&](const TNetworkAddress& address, int timeout_ms, TCreatePartitionResult* res) {
+                rec.record(address, timeout_ms);
+                if (rec.hosts.size() <= 2) {
+                    set_answer(res, TStatusCode::SERVICE_UNAVAILABLE,
+                               "Too many create partition requests, please try again later txn_id=1");
+                } else {
+                    set_answer(res, TStatusCode::OK);
+                }
+                return Status::OK();
+            },
+            60000, &result, rec.clock());
+    ASSERT_OK(st);
+    EXPECT_EQ((std::vector<std::string>{"A", "A", "A"}), rec.hosts);
+    EXPECT_EQ((std::vector<int64_t>{5000}), rec.sleeps);
+    EXPECT_EQ(TStatusCode::OK, result.status.status_code);
+}
+
+// Cancelled while the second call was refused: no backoff, no third call
+TEST(LeaderRpcRetryTest, skips_the_backoff_once_the_load_is_cancelled) {
+    LeaderRpcRetryRecorder rec;
+    TCreatePartitionResult result;
+    Status st = call_leader_with_retry<TCreatePartitionResult>(
+            [] { return leader_rpc_address("A"); },
+            [&](const TNetworkAddress& address, int timeout_ms, TCreatePartitionResult* res) {
+                rec.record(address, timeout_ms);
+                set_answer(res, TStatusCode::SERVICE_UNAVAILABLE);
+                return Status::OK();
+            },
+            60000, &result, rec.clock(), [&] { return rec.hosts.size() >= 2; });
+    EXPECT_TRUE(st.is_cancelled()) << st;
+    EXPECT_EQ((std::vector<std::string>{"A", "A"}), rec.hosts);
+    EXPECT_TRUE(rec.sleeps.empty());
+}
+
+// Cancelled during the backoff: no call after it
+TEST(LeaderRpcRetryTest, starts_no_attempt_after_a_backoff_once_the_load_is_cancelled) {
+    LeaderRpcRetryRecorder rec;
+    TCreatePartitionResult result;
+    Status st = call_leader_with_retry<TCreatePartitionResult>(
+            [] { return leader_rpc_address("A"); },
+            [&](const TNetworkAddress& address, int timeout_ms, TCreatePartitionResult* res) {
+                rec.record(address, timeout_ms);
+                set_answer(res, TStatusCode::SERVICE_UNAVAILABLE);
+                return Status::OK();
+            },
+            60000, &result, rec.clock(), [&] { return !rec.sleeps.empty(); });
+    EXPECT_TRUE(st.is_cancelled()) << st;
+    EXPECT_EQ((std::vector<std::string>{"A", "A"}), rec.hosts);
+    EXPECT_EQ((std::vector<int64_t>{5000}), rec.sleeps);
+}
+
+TEST(LeaderRpcRetryTest, sends_nothing_without_budget_once_the_load_is_cancelled) {
+    LeaderRpcRetryRecorder rec;
+    TCreatePartitionResult result;
+    Status st = call_leader_within_budget<TCreatePartitionResult>(
+            [] { return leader_rpc_address("A"); },
+            [&](const TNetworkAddress& address, int timeout_ms, TCreatePartitionResult* res) {
+                rec.record(address, timeout_ms);
+                set_answer(res, TStatusCode::OK);
+                return Status::OK();
+            },
+            0, &result, rec.clock(), [] { return true; });
+    EXPECT_TRUE(st.is_cancelled()) << st;
+    EXPECT_TRUE(rec.hosts.empty());
+}
+
+TEST(LeaderRpcRetryTest, sends_once_when_the_query_timeout_leaves_no_budget) {
+    LeaderRpcRetryRecorder rec;
+    rec.t = 1000;
+    TCreatePartitionResult result;
+    Status st = call_leader_within_budget<TCreatePartitionResult>(
+            [] { return leader_rpc_address("A"); },
+            [&](const TNetworkAddress& address, int timeout_ms, TCreatePartitionResult* res) {
+                rec.record(address, timeout_ms);
+                set_answer(res, TStatusCode::SERVICE_UNAVAILABLE);
+                return Status::OK();
+            },
+            0, &result, rec.clock());
+    ASSERT_OK(st);
+    EXPECT_EQ((std::vector<int>{0}), rec.timeouts);
+    EXPECT_TRUE(rec.sleeps.empty());
+    EXPECT_EQ(TStatusCode::SERVICE_UNAVAILABLE, result.status.status_code);
+}
+
+TEST(LeaderRpcRetryTest, counts_a_positive_budget_from_now) {
+    LeaderRpcRetryRecorder rec;
+    rec.t = 1000;
+    TCreatePartitionResult result;
+    Status st = call_leader_within_budget<TCreatePartitionResult>(
+            [] { return leader_rpc_address("A"); },
+            [&](const TNetworkAddress& address, int timeout_ms, TCreatePartitionResult* res) {
+                rec.record(address, timeout_ms);
+                rec.t += 50;
+                set_answer(res, TStatusCode::SERVICE_UNAVAILABLE);
+                return Status::OK();
+            },
+            300, &result, rec.clock());
+    ASSERT_OK(st);
+    EXPECT_EQ((std::vector<int>{300, 250, 100, 25}), rec.timeouts);
+    EXPECT_EQ((std::vector<int64_t>{100, 25}), rec.sleeps);
+    EXPECT_EQ(TStatusCode::SERVICE_UNAVAILABLE, result.status.status_code);
+    EXPECT_EQ(1325, rec.t);
+}
+
+// Production passes no clock: the default one reads the monotonic time and sleeps for real, so the refused calls go on
+// until the budget is spent.
+TEST(LeaderRpcRetryTest, backs_off_on_the_default_clock_within_the_budget) {
+    int attempts = 0;
+    TCreatePartitionResult result;
+    int64_t start_ms = MonotonicMillis();
+    Status st = call_leader_within_budget<TCreatePartitionResult>(
+            [] { return leader_rpc_address("A"); },
+            [&](const TNetworkAddress&, int, TCreatePartitionResult* res) {
+                ++attempts;
+                set_answer(res, TStatusCode::SERVICE_UNAVAILABLE);
+                return Status::OK();
+            },
+            200, &result);
+    ASSERT_OK(st);
+    EXPECT_GE(attempts, 3);
+    EXPECT_GE(MonotonicMillis() - start_ms, 200);
+    EXPECT_EQ(TStatusCode::SERVICE_UNAVAILABLE, result.status.status_code);
 }
 
 } // namespace starrocks

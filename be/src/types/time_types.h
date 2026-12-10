@@ -17,6 +17,7 @@
 #include <cctz/time_zone.h>
 
 #include <cstdint>
+#include <limits>
 #include <string>
 
 #include "base/container/raw_container.h"
@@ -132,6 +133,8 @@ public:
 
     static JulianDate from_mysql_date(uint32_t mysql_date);
 
+    // Returns INVALID_DATE when the result falls outside [MIN_DATE, MAX_DATE]. The arithmetic is 64-bit,
+    // so no INT count can overflow it.
     template <TimeUnit UNIT>
     static JulianDate add(JulianDate date, int count);
 
@@ -223,11 +226,13 @@ public:
     inline static int get_timezone_offset_by_timestamp(Timestamp timestamp, const cctz::time_zone& ctz);
     inline static int get_timezone_offset_by_epoch_seconds(int64_t seconds_from_epoch, const cctz::time_zone& ctz);
 
+    // count is 64-bit: callers pass the negation of an INT and int64_t time zone offsets. A count that cannot
+    // keep the date inside [MIN_DATE, MAX_DATE] is rejected before any arithmetic, so no count overflows.
     template <TimeUnit UNIT>
-    static Timestamp add(Timestamp timestamp, int count);
+    static Timestamp add(Timestamp timestamp, int64_t count);
 
     template <TimeUnit UNIT>
-    static Timestamp sub(Timestamp timestamp, int count);
+    static Timestamp sub(Timestamp timestamp, int64_t count);
 
     template <bool use_iso8601_format = false, bool igonre_microsecond = false>
     static std::string to_string(Timestamp timestamp);
@@ -262,44 +267,42 @@ public:
 
 // ========================== date inline function ===============================
 
+// All arithmetic is 64-bit and every result is range-checked. Without the check, a month count past
+// 9999-12 overflows inside from_date() and a 32-bit 7 * count wraps, and either can land back inside
+// [0000-01-01, 9999-12-31] as a plausible but wrong date.
 template <TimeUnit UNIT>
 JulianDate date::add(JulianDate date, int count) {
-    if constexpr (UNIT == TimeUnit::DAY) {
-        return date + count;
-    } else if constexpr (UNIT == TimeUnit::WEEK) {
-        return date + 7 * count;
+    if constexpr (UNIT == TimeUnit::DAY || UNIT == TimeUnit::WEEK) {
+        const int64_t julian =
+                static_cast<int64_t>(date) + (UNIT == TimeUnit::WEEK ? 7 * static_cast<int64_t>(count) : count);
+        if (julian < date::MIN_DATE || julian > date::MAX_DATE) {
+            return date::INVALID_DATE;
+        }
+        return static_cast<JulianDate>(julian);
     } else if constexpr (UNIT == TimeUnit::MONTH || UNIT == TimeUnit::QUARTER) {
         int year, month, day;
         to_date_with_cache(date, &year, &month, &day);
 
-        if (UNIT == TimeUnit::QUARTER) {
-            count = 3 * count;
-        }
-        int months = year * 12 + month - 1 + count;
-        if (months < 0) {
-            // @INFO: NOT SUPPORT BCE
+        const int64_t delta = UNIT == TimeUnit::QUARTER ? 3 * static_cast<int64_t>(count) : count;
+        const int64_t months = static_cast<int64_t>(year) * 12 + month - 1 + delta;
+        // @INFO: NOT SUPPORT BCE
+        if (months < 0 || months > 9999 * 12 + 11) {
             return date::INVALID_DATE;
-        } else {
-            year = months / 12;
-            month = (months % 12) + 1;
-            int max_day = DAYS_IN_MONTH[is_leap(year)][month];
-            day = day > max_day ? max_day : day;
-            return from_date(year, month, day);
         }
+        year = static_cast<int>(months / 12);
+        month = static_cast<int>(months % 12) + 1;
+        int max_day = DAYS_IN_MONTH[is_leap(year)][month];
+        day = day > max_day ? max_day : day;
+        return from_date(year, month, day);
     } else {
         int year, month, day;
         to_date_with_cache(date, &year, &month, &day);
 
-        year += count;
-        // year must satisfy condition: 0 <= year <= 9999
-        // because original year must satify this condition,
-        // so count must satify: -year <= count <= (9999 - year)
-        // when year and count all signed int, we can replace
-        // it with "static_cast<unsigned int>(count + year) <= 9999"
-        // to reduce one compare, so we use updated year here.
-        if (static_cast<unsigned int>(year) > 9999) {
+        const int64_t new_year = static_cast<int64_t>(year) + count;
+        if (new_year < 0 || new_year > 9999) {
             return date::INVALID_DATE;
         }
+        year = static_cast<int>(new_year);
 
         if (month == 2 && day == 29 && !is_leap(year)) {
             day = 28;
@@ -410,9 +413,13 @@ inline void timestamp::to_time(Timestamp timestamp, int* hour, int* minute, int*
 }
 
 template <TimeUnit UNIT>
-Timestamp timestamp::add(Timestamp timestamp, int count) {
+Timestamp timestamp::add(Timestamp timestamp, int64_t count) {
     if constexpr (static_cast<int>(UNIT) > static_cast<int>(TimeUnit::HOUR)) {
-        JulianDate julian = date::add<UNIT>(to_julian(timestamp), count);
+        // date::add takes an INT. A day, week, month, quarter or year count outside INT moves any date out of
+        // [0000-01-01, 9999-12-31], so it is rejected rather than narrowed.
+        const bool fits_int = count >= std::numeric_limits<int>::min() && count <= std::numeric_limits<int>::max();
+        JulianDate julian =
+                fits_int ? date::add<UNIT>(to_julian(timestamp), static_cast<int>(count)) : date::INVALID_DATE;
 
         if (julian > date::MAX_DATE || julian < date::MIN_DATE) {
             julian = date::INVALID_DATE;
@@ -420,6 +427,14 @@ Timestamp timestamp::add(Timestamp timestamp, int count) {
 
         return date::to_timestamp(julian) | timestamp::to_time(timestamp);
     } else {
+        // Reject a count whose microseconds would overflow int64_t before multiplying. Every INT count passes
+        // (2^31 hours is about 7.7e18 us), so only a 64-bit caller can get this INVALID_DATE.
+        constexpr int64_t max_count =
+                (std::numeric_limits<int64_t>::max() - USECS_PER_DAY) / USECS_PER_UNIT[static_cast<int>(UNIT)];
+        if (count > max_count || count < -max_count) {
+            return date::to_timestamp(date::INVALID_DATE);
+        }
+
         JulianDate days = timestamp::to_julian(timestamp);
         Timestamp microseconds = timestamp::to_time(timestamp) + USECS_PER_UNIT[static_cast<int>(UNIT)] * count;
 
@@ -436,8 +451,10 @@ Timestamp timestamp::add(Timestamp timestamp, int count) {
 }
 
 template <TimeUnit UNIT>
-Timestamp timestamp::sub(Timestamp timestamp, int count) {
-    return timestamp::add<UNIT>(timestamp, -count);
+Timestamp timestamp::sub(Timestamp timestamp, int64_t count) {
+    // -INT64_MIN does not fit in int64_t. INT64_MAX is just as far out of range, and add() rejects both.
+    const int64_t negated = count == std::numeric_limits<int64_t>::min() ? std::numeric_limits<int64_t>::max() : -count;
+    return timestamp::add<UNIT>(timestamp, negated);
 }
 
 double timestamp::time_to_literal(double time) {
@@ -587,9 +604,10 @@ std::string timestamp::to_string_with_timezone(Timestamp timestamp, const cctz::
     int64_t unix_seconds = (julian - date::UNIX_EPOCH_JULIAN) * SECS_PER_DAY + time_microseconds / USECS_PER_SEC;
     int64_t microseconds = time_microseconds % USECS_PER_SEC;
 
-    // Convert to time_point
-    auto time_point = std::chrono::system_clock::from_time_t(unix_seconds);
-    time_point += std::chrono::microseconds(microseconds);
+    // Convert to a time_point in microseconds: the clock's own resolution (nanoseconds on Linux) overflows outside of
+    // the years 1677 to 2262, which a timestamp can have.
+    const std::chrono::time_point<std::chrono::system_clock, std::chrono::microseconds> time_point{
+            std::chrono::microseconds(unix_seconds * USECS_PER_SEC + microseconds)};
 
     // Format the timestamp with timezone using cctz
     constexpr const char* base_format = use_iso8601_format ? "%Y-%m-%dT%H:%M:" : "%Y-%m-%d %H:%M:";

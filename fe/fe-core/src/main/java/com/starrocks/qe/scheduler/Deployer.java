@@ -514,10 +514,18 @@ public class Deployer {
         // 1. create a common param with desc table, it will prepare first to create query context and desc table
         TExecPlanFragmentParams commonParam = requestsToDeploy.get(0).deepCopy();
         commonParam.setDesc_tbl(jobSpec.getDescTable());
+        // the query-level exec stats ids travel with the desc table, which the first request may not carry
+        requestsToDeploy.stream()
+                .filter(TExecPlanFragmentParams::isSetExec_stats_node_ids)
+                .findFirst()
+                .ifPresent(request -> commonParam.setExec_stats_node_ids(request.getExec_stats_node_ids()));
         tRequest.setCommon_param(commonParam);
 
-        // 2. clear unique param's desc table, so fragment instances can prepare parallelly
-        tRequest.getUnique_param_per_instance().forEach(instance -> instance.setDesc_tbl(emptyDescTable));
+        // 2. clear unique param's desc table and exec stats ids, so fragment instances can prepare parallelly
+        tRequest.getUnique_param_per_instance().forEach(instance -> {
+            instance.setDesc_tbl(emptyDescTable);
+            instance.unsetExec_stats_node_ids();
+        });
 
         try {
             // Todo: consider parallel serialize if this become bottleneck

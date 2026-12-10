@@ -3,6 +3,7 @@ displayed_sidebar: docs
 description: "How to create and use full-text inverted indexes in StarRocks to accelerate text keyword searches by indexing individual words."
 toc_max_heading_level: 4
 sidebar_position: 50
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 import Beta from '../../_assets/commonMarkdown/_beta.mdx'
@@ -29,7 +30,7 @@ StarRocks 将其底层数据存储在按列组织的数据文件中。每个数�
 
 ### 创建全文倒排索引
 
-在创建全文倒排索引之前，需要启用 FE 配置项 `enable_experimental_gin`。
+在 v4.2.0 中，创建全文倒排索引之前，需要启用 FE 配置项 `enable_experimental_gin`。自 v4.2.1 起，该配置项已移除，无需此步骤。
 
 ```sql
 ADMIN SET FRONTEND CONFIG ("enable_experimental_gin" = "true");

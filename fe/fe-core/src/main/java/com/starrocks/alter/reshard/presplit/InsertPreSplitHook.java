@@ -25,19 +25,26 @@ import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
 import com.starrocks.common.Config;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.analyzer.AnalyzerUtils;
 import com.starrocks.sql.analyzer.Authorizer;
 import com.starrocks.sql.ast.DmlStmt;
+import com.starrocks.sql.ast.FileTableFunctionRelation;
 import com.starrocks.sql.ast.InsertStmt;
 import com.starrocks.sql.ast.QueryRelation;
+import com.starrocks.sql.ast.Relation;
 import com.starrocks.sql.ast.SelectList;
 import com.starrocks.sql.ast.SelectListItem;
 import com.starrocks.sql.ast.SelectRelation;
+import com.starrocks.sql.ast.SetOperationRelation;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.StatementBase.ExplainLevel;
+import com.starrocks.sql.ast.SubqueryRelation;
 import com.starrocks.sql.ast.TableRef;
+import com.starrocks.sql.ast.TableRelation;
+import com.starrocks.sql.ast.ValuesRelation;
 import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.warehouse.Warehouse;
 import org.apache.logging.log4j.LogManager;
@@ -47,6 +54,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * Single {@code StmtExecutor} &rarr; {@link PreSplitFlow} bridge for Sample-Based
@@ -103,7 +111,7 @@ public final class InsertPreSplitHook {
                 return;
             }
             tryRunEligibleInsert(insertStmt, context, overwriteTransactionId,
-                    PreSplitPartitionScope.unrestricted(), false);
+                    PreSplitPartitionScope.unrestricted(), false, () -> lookUpInternalTarget(insertStmt, context));
         } catch (Throwable unexpected) {
             PreSplitProfile.recordOutcome("FAILED_FALLBACK");
             LOG.warn("Sample-Based Tablet Pre-Split (dynamic INSERT OVERWRITE) hook failed; "
@@ -130,10 +138,10 @@ public final class InsertPreSplitHook {
             }
             PreSplitPartitionScope partitionScope =
                     PreSplitPartitionScope.staticOverwrite(sourcePartitionNames, temporaryPartitionNames);
-            // Classify the target BEFORE tryRunEligibleInsert, which returns on a set-operation or CTE
-            // query shape before it ever looks at the target. An incremental view refreshed by one of
-            // those shapes would otherwise be dropped with nothing recorded, even though the derived
-            // tier does not care what the refresh query looks like.
+            // Classify the target BEFORE tryRunEligibleInsert, which does not route a set-operation or
+            // CTE query shape any further (it records at most an unsupported-shape skip). If this ran
+            // after it, an incremental view refreshed by one of those shapes would never reach the
+            // derived tier, which does not care what the refresh query looks like.
             ResolvedTable resolvedTable = resolveTarget(insertStmt, context);
             // An incremental view goes to the derived tier; a view without a row id falls through to the
             // sampled route, where resolveEligibleTable decides (see there for why only the system
@@ -160,7 +168,7 @@ public final class InsertPreSplitHook {
                     return;
                 }
             }
-            tryRunEligibleInsert(insertStmt, context, -1L, partitionScope, true);
+            tryRunEligibleInsert(insertStmt, context, -1L, partitionScope, true, () -> resolvedTable);
         } catch (Throwable unexpected) {
             PreSplitProfile.recordOutcome("FAILED_FALLBACK");
             LOG.warn("Sample-Based Tablet Pre-Split (static INSERT OVERWRITE) hook failed; "
@@ -214,19 +222,30 @@ public final class InsertPreSplitHook {
             return;
         }
         tryRunEligibleInsert(insertStmt, context, -1L,
-                PreSplitPartitionScope.fromInsert(insertStmt), false);
+                PreSplitPartitionScope.fromInsert(insertStmt), false, () -> lookUpInternalTarget(insertStmt, context));
     }
 
+    /**
+     * @param unsupportedShapeTarget supplies the target for the unsupported-shape record only; the static
+     *                               overwrite route passes the result of its own lookup, null included, so
+     *                               the target is never looked up twice
+     */
     private static void tryRunEligibleInsert(
             InsertStmt insertStmt, ConnectContext context, long overwriteTransactionId,
-            PreSplitPartitionScope partitionScope, boolean staticOverwrite)
+            PreSplitPartitionScope partitionScope, boolean staticOverwrite,
+            Supplier<ResolvedTable> unsupportedShapeTarget)
             throws AccessDeniedException {
+        boolean admitPctView = staticOverwrite && insertStmt.isSystem();
         SelectRelation selectRelation = extractSelectRelation(insertStmt);
         if (selectRelation == null) {
+            recordUnsupportedSourceShape(insertStmt, context, overwriteTransactionId, partitionScope, staticOverwrite,
+                    admitPctView, unsupportedShapeTarget);
             return;
         }
         InsertPreSplitSource source = selectSource(insertStmt, selectRelation);
         if (source == null) {
+            recordUnsupportedSourceShape(insertStmt, context, overwriteTransactionId, partitionScope, staticOverwrite,
+                    admitPctView, unsupportedShapeTarget);
             return;
         }
         // Config gate AFTER candidate identification: only a real candidate whose path flag is off
@@ -239,7 +258,6 @@ public final class InsertPreSplitHook {
             return;
         }
         try (PreSplitProfile.Scope ignored = PreSplitProfile.startAttempt(context, source.loadKind())) {
-            boolean admitPctView = staticOverwrite && insertStmt.isSystem();
             ResolvedTable resolvedTable = resolveEligibleTable(insertStmt, context, admitPctView);
             if (resolvedTable == null) {
                 PreSplitProfile.recordOutcome("SKIPPED: TARGET_NOT_ELIGIBLE");
@@ -506,6 +524,182 @@ public final class InsertPreSplitHook {
         return queryRelation instanceof SelectRelation selectRelation ? selectRelation : null;
     }
 
+    /**
+     * Records {@link SkipReason#UNSUPPORTED_SOURCE_SHAPE} for an INSERT whose query no source matched,
+     * but only when the target is one the sampled routes would otherwise accept, so statements that were
+     * never candidates (other tables, disabled features, session opt-out, a target column list
+     * {@link #targetColumnListIsPreSplitSafe} declines) add nothing. Cheapest gates first; the target is
+     * never looked up in an external catalog. The partition checks the statement's
+     * flow makes before sampling run last, and one that fails records that flow's reason instead, so a
+     * repeated load into a table that already holds rows is not reported as a query worth rewriting.
+     */
+    private static void recordUnsupportedSourceShape(
+            InsertStmt insertStmt, ConnectContext context, long overwriteTransactionId,
+            PreSplitPartitionScope partitionScope, boolean staticOverwrite, boolean admitPctView,
+            Supplier<ResolvedTable> target) {
+        if (SOURCES.stream().noneMatch(InsertPreSplitSource::configEnabled)) {
+            return;
+        }
+        if (!context.getSessionVariable().isEnableTabletPreSplit()) {
+            return;
+        }
+        QueryRelation queryRelation =
+                insertStmt.getQueryStatement() == null ? null : insertStmt.getQueryStatement().getQueryRelation();
+        if (queryRelation == null || readsNoSource(queryRelation)) {
+            return;
+        }
+        ResolvedTable resolvedTable = target.get();
+        if (resolvedTable == null || isDeclinedView(resolvedTable.olapTable(), admitPctView)
+                || PreSplitTargets.findEligibleTable(resolvedTable.database(), resolvedTable.olapTable()) != null
+                || !targetColumnListIsPreSplitSafe(insertStmt, resolvedTable.olapTable(),
+                        MetaUtils.getRangeDistributionColumns(resolvedTable.olapTable()))
+                || !passesPartitionChecks(resolvedTable, overwriteTransactionId, partitionScope, staticOverwrite)) {
+            return;
+        }
+        PreSplitMetrics.recordEligibilitySkip(SkipReason.UNSUPPORTED_SOURCE_SHAPE);
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("Sample-Based Tablet Pre-Split (INSERT): skipping table {}.{}: the sampler cannot read a {} query",
+                    resolvedTable.database().getFullName(), resolvedTable.olapTable().getName(),
+                    describeSourceShape(queryRelation));
+        }
+    }
+
+    /**
+     * Whether the flow {@link #tryRunEligibleInsert} picks for this statement would go on to sample the target,
+     * judged by the partition checks that flow makes before sampling. A failing check records the reason the
+     * flow records for it, if the flow records one. The flow itself is not called: it would go on to sample.
+     * The checks are best-effort reads of metadata that can change concurrently: a reshard that starts between
+     * the resolver and the emptiness re-read can be counted under the source shape.
+     */
+    private static boolean passesPartitionChecks(ResolvedTable resolvedTable, long overwriteTransactionId,
+                                                 PreSplitPartitionScope partitionScope, boolean staticOverwrite) {
+        Database database = resolvedTable.database();
+        OlapTable table = resolvedTable.olapTable();
+        boolean partitioned = table.getPartitionInfo().isPartitioned();
+        boolean automatic = Boolean.TRUE.equals(table.supportedAutomaticPartition());
+        // Rows of an automatic-partition target can land in partitions created at run time, so no existing
+        // partition decides whether one gets pre-split.
+        if (overwriteTransactionId > 0) {
+            // PreSplitFlow#runDynamicOverwriteFlow
+            return partitioned && automatic;
+        }
+        if (staticOverwrite) {
+            // PreSplitFlow#runStaticOverwriteFlow; the scope always names the temporary partitions written.
+            if (partitioned) {
+                return automatic || PartitionSampleGrouper.isManualRangePartitioned(table);
+            }
+            List<String> temporaryPartitionNames = partitionScope.catalogPartitionNames();
+            return temporaryPartitionNames.size() == 1 && passesSinglePartitionChecks(
+                    PreSplitTargets.findEligibleTemporaryTarget(database, table, temporaryPartitionNames.get(0)));
+        }
+        // PreSplitFlow#dispatch
+        if (partitioned) {
+            if (automatic) {
+                return true;
+            }
+            if (!PartitionSampleGrouper.isManualRangePartitioned(table)) {
+                return false;
+            }
+            if (!PartitionSampleGrouper.hasEmptySingleTabletPartition(database.getId(), table, partitionScope)) {
+                PreSplitMetrics.recordEligibilitySkip(SkipReason.PARTITION_NOT_EMPTY);
+                return false;
+            }
+            return true;
+        }
+        return !partitionScope.isSpecified()
+                && passesSinglePartitionChecks(PreSplitTargets.findEligibleTarget(database, table));
+    }
+
+    /**
+     * The single-partition flow's checks once its resolver ran (a resolver that returns null has recorded its
+     * reason): the coordinator's gate then requires the partition to be empty.
+     */
+    private static boolean passesSinglePartitionChecks(PreSplitTargets.EligibleTarget target) {
+        if (target == null) {
+            return false;
+        }
+        SkipReason notEmptyReason = PreSplitTargets.checkStillEmpty(target);
+        if (notEmptyReason != null) {
+            PreSplitMetrics.recordEligibilitySkip(notEmptyReason);
+            return false;
+        }
+        return true;
+    }
+
+    /** The INSERT's target, never looked up in an external catalog. */
+    private static ResolvedTable lookUpInternalTarget(InsertStmt insertStmt, ConnectContext context) {
+        TableRef normalizedTableRef = normalizeTableRefOrNull(insertStmt, context);
+        if (normalizedTableRef == null || !CatalogMgr.isInternalCatalog(normalizedTableRef.getCatalogName())) {
+            return null;
+        }
+        return resolveTargetFrom(normalizedTableRef, context);
+    }
+
+    /**
+     * Whether every row is written in the statement itself, so there is nothing to sample:
+     * {@code INSERT ... VALUES}, a {@code SELECT} without FROM, or a set operation of such queries. A
+     * branch without a FROM source yields at most one row even when its select list holds a scalar
+     * subquery. Parentheses are unwrapped ({@code INSERT INTO t (SELECT 1)} parses to a root
+     * {@link SubqueryRelation}). CTE references are not followed, so a query that reads a CTE in FROM
+     * is counted even when the CTE's rows are inline.
+     */
+    private static boolean readsNoSource(QueryRelation queryRelation) {
+        queryRelation = unwrapParentheses(queryRelation);
+        if (isInlineRows(queryRelation)) {
+            return true;
+        }
+        if (queryRelation instanceof SetOperationRelation setOperation) {
+            return setOperation.getRelations().stream().allMatch(InsertPreSplitHook::readsNoSource);
+        }
+        if (queryRelation instanceof SelectRelation selectRelation) {
+            Relation from = selectRelation.getRelation();
+            if (from instanceof SubqueryRelation subquery) {
+                return readsNoSource(subquery.getQueryStatement().getQueryRelation());
+            }
+            return isInlineRows(from);
+        }
+        return false;
+    }
+
+    /**
+     * SQL {@code VALUES} or the dual row of a SELECT without FROM. The overwrite pass sees the analyzed
+     * query, where a {@code FILES()} listing ({@code list_files_only}) has become a {@link ValuesRelation}
+     * too; only that one carries explicit column types, and its rows come from storage, not the statement.
+     */
+    private static boolean isInlineRows(Relation relation) {
+        return relation instanceof ValuesRelation values && values.getOutputColumnTypes().isEmpty();
+    }
+
+    private static QueryRelation unwrapParentheses(QueryRelation queryRelation) {
+        while (queryRelation instanceof SubqueryRelation subquery) {
+            queryRelation = subquery.getQueryStatement().getQueryRelation();
+        }
+        return queryRelation;
+    }
+
+    private static String describeSourceShape(QueryRelation root) {
+        QueryRelation queryRelation = unwrapParentheses(root);
+        if (!queryRelation.getCteRelations().isEmpty()) {
+            return queryRelation.getClass().getSimpleName() + " with CTE";
+        }
+        if (queryRelation instanceof SelectRelation selectRelation) {
+            Relation from = selectRelation.getRelation();
+            if (from instanceof TableRelation || from instanceof FileTableFunctionRelation) {
+                // Root parentheses alone block the sampler, so a plain SELECT is not blamed on its projection.
+                return queryRelation == root
+                        ? "SELECT over " + from.getClass().getSimpleName()
+                                + " with an unsupported projection or table modifier"
+                        : "query wrapped in parentheses";
+            }
+            return wrapped(root, queryRelation, "SelectRelation over " + from.getClass().getSimpleName());
+        }
+        return wrapped(root, queryRelation, queryRelation.getClass().getSimpleName());
+    }
+
+    private static String wrapped(QueryRelation root, QueryRelation unwrapped, String description) {
+        return root == unwrapped ? description : "query wrapped in parentheses (" + description + ")";
+    }
+
     private static InsertPreSplitSource selectSource(InsertStmt insertStmt, SelectRelation selectRelation) {
         for (InsertPreSplitSource source : SOURCES) {
             if (source.matches(insertStmt, selectRelation)) {
@@ -525,6 +719,10 @@ public final class InsertPreSplitHook {
         if (normalizedTableRef == null) {
             return null;
         }
+        return resolveTargetFrom(normalizedTableRef, context);
+    }
+
+    private static ResolvedTable resolveTargetFrom(TableRef normalizedTableRef, ConnectContext context) {
         Database database = resolveDatabase(normalizedTableRef, context);
         if (database == null) {
             return null;
@@ -550,8 +748,7 @@ public final class InsertPreSplitHook {
         // without going through this resolver. A PCT view refreshed by the system (admitPctView: the
         // static-overwrite route of a system statement) is keyed by ordinary columns and is sampled
         // like a table.
-        if (olapTable instanceof MaterializedView materializedView
-                && !(admitPctView && materializedView.getRowIdStrategy() == null)) {
+        if (isDeclinedView(olapTable, admitPctView)) {
             PreSplitMetrics.recordEligibilitySkip(SkipReason.MATERIALIZED_VIEW_TARGET);
             return null;
         }
@@ -561,6 +758,11 @@ public final class InsertPreSplitHook {
             return null;
         }
         return resolvedTable;
+    }
+
+    private static boolean isDeclinedView(OlapTable olapTable, boolean admitPctView) {
+        return olapTable instanceof MaterializedView materializedView
+                && !(admitPctView && materializedView.getRowIdStrategy() == null);
     }
 
     private static void authorizeTargetSideEffects(ResolvedTable resolvedTable, ConnectContext context)

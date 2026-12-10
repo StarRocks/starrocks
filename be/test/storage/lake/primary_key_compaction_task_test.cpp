@@ -15,7 +15,9 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <map>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <set>
 
@@ -49,6 +51,7 @@
 #include "storage/lake/primary_key_compaction_policy.h"
 #include "storage/lake/tablet_manager.h"
 #include "storage/lake/tablet_reader.h"
+#include "storage/lake/tablet_reshard.h"
 #include "storage/lake/test_util.h"
 #include "storage/lake/vertical_compaction_task.h"
 #include "storage/rows_mapper.h"
@@ -87,6 +90,7 @@ public:
         config::l0_max_mem_usage = _l0_max_mem_usage;
         config::lake_publish_version_slow_log_ms = _publish_slow_log_ms;
         config::primary_key_compaction_replace_batch_rows = _replace_batch_rows;
+        config::enable_compaction_parallel_merge_init = _parallel_merge_init;
     }
 
 private:
@@ -110,6 +114,7 @@ private:
     int64_t _l0_max_mem_usage = config::l0_max_mem_usage;
     int64_t _publish_slow_log_ms = config::lake_publish_version_slow_log_ms;
     int32_t _replace_batch_rows = config::primary_key_compaction_replace_batch_rows;
+    bool _parallel_merge_init = config::enable_compaction_parallel_merge_init;
 };
 
 class LakePrimaryKeyCompactionTest : public TestBase, public testing::WithParamInterface<CompactionParam> {
@@ -231,6 +236,68 @@ protected:
         }
     }
 
+    void test_compaction_with_overwritten_rows();
+
+    Chunk single_row(int key, int value) {
+        auto c0 = Int32Column::create();
+        auto c1 = Int32Column::create();
+        c0->append(key);
+        c1->append(value);
+        return Chunk({std::move(c0), std::move(c1)}, _schema);
+    }
+
+    // Writes |chunk| as one load into the fixture's tablet and returns the txn id, unpublished.
+    int64_t write_txn(const Chunk& chunk) { return write_txn(chunk, _tablet_metadata->id()); }
+
+    // Writes |chunk| as one load into |tablet_id| and returns the txn id, unpublished.
+    int64_t write_txn(const Chunk& chunk, int64_t tablet_id) {
+        std::vector<uint32_t> indexes(chunk.num_rows());
+        std::iota(indexes.begin(), indexes.end(), 0);
+        const int64_t txn_id = next_id();
+        auto delta_writer = DeltaWriterBuilder()
+                                    .set_tablet_manager(_tablet_mgr.get())
+                                    .set_tablet_id(tablet_id)
+                                    .set_txn_id(txn_id)
+                                    .set_partition_id(_partition_id)
+                                    .set_mem_tracker(_mem_tracker.get())
+                                    .set_schema_id(_tablet_schema->id())
+                                    .set_profile(&_dummy_runtime_profile)
+                                    .build();
+        CHECK_OK(delta_writer.status());
+        CHECK_OK((*delta_writer)->open());
+        CHECK_OK((*delta_writer)->write(chunk, indexes.data(), indexes.size()));
+        CHECK_OK((*delta_writer)->finish_with_txnlog());
+        (*delta_writer)->close();
+        return txn_id;
+    }
+
+    std::map<int, int> read_key_values(int64_t version) {
+        ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(_tablet_metadata->id(), version));
+        return read_key_values(metadata);
+    }
+
+    // The rows of |metadata| by key. A primary key table holds each key once, so a key read twice fails the test.
+    std::map<int, int> read_key_values(const TabletMetadataPtr& metadata) {
+        auto reader = std::make_shared<TabletReader>(_tablet_mgr.get(), metadata, *_schema);
+        CHECK_OK(reader->prepare());
+        CHECK_OK(reader->open(TabletReaderParams()));
+        auto chunk = ChunkFactory::new_chunk(*_schema, 128);
+        std::map<int, int> rows;
+        while (true) {
+            auto st = reader->get_next(chunk.get());
+            if (st.is_end_of_file()) {
+                break;
+            }
+            CHECK_OK(st);
+            for (size_t i = 0; i < chunk->num_rows(); i++) {
+                const int key = chunk->columns()[0]->get(i).get_int32();
+                EXPECT_TRUE(rows.emplace(key, chunk->columns()[1]->get(i).get_int32()).second) << key;
+            }
+            chunk->reset();
+        }
+        return rows;
+    }
+
     std::shared_ptr<TabletMetadata> _tablet_metadata;
     std::shared_ptr<TabletSchema> _tablet_schema;
     std::shared_ptr<Schema> _schema;
@@ -243,7 +310,7 @@ protected:
 };
 
 // each time overwrite last rows
-TEST_P(LakePrimaryKeyCompactionTest, test1) {
+void LakePrimaryKeyCompactionTest::test_compaction_with_overwritten_rows() {
     // Prepare data for writing
     auto chunk0 = generate_data(kChunkSize, 0);
     auto indexes = std::vector<uint32_t>(kChunkSize);
@@ -303,6 +370,77 @@ TEST_P(LakePrimaryKeyCompactionTest, test1) {
     EXPECT_EQ(3, new_tablet_metadata2->compaction_inputs_size());
     EXPECT_FALSE(new_tablet_metadata2->has_prev_garbage_version());
     EXPECT_EQ(new_tablet_metadata2->rowsets(0).num_dels(), 0);
+}
+
+TEST_P(LakePrimaryKeyCompactionTest, test1) {
+    test_compaction_with_overwritten_rows();
+}
+
+TEST_P(LakePrimaryKeyCompactionTest, test_parallel_prefill_skips_fully_deleted_segments) {
+    config::enable_compaction_parallel_merge_init = true;
+    test_compaction_with_overwritten_rows();
+}
+
+// A compaction that was running when a tablet split left its tablet in place -- an identical tablet, the same
+// rowsets under a new id -- still publishes: the cross-publish keeps the op_compaction, applies it to the new
+// tablet and resolves the compaction's rows mapper there. Tablet reshard cleaning relies on this to let such a
+// compaction finish rather than abort it.
+TEST_P(LakePrimaryKeyCompactionTest, test_compaction_publishes_through_identical_tablet) {
+    const int64_t tablet_id = _tablet_metadata->id();
+    int64_t version = 1;
+    for (int i = 0; i < 3; i++) {
+        ASSERT_OK(publish_single_version(tablet_id, version + 1, write_txn(generate_data(kChunkSize, i))).status());
+        version++;
+    }
+    // Overwrite some keys so the compaction has deleted rows to drop and a rows mapper to resolve.
+    ASSERT_OK(publish_single_version(tablet_id, version + 1, write_txn(single_row(0, 1000))).status());
+    version++;
+    const std::map<int, int> expected = read_key_values(version);
+    ASSERT_EQ(3 * kChunkSize, expected.size());
+
+    const int64_t compaction_txn_id = next_id();
+    auto task_context =
+            std::make_unique<CompactionTaskContext>(compaction_txn_id, tablet_id, version, false, false, nullptr);
+    ASSIGN_OR_ABORT(auto task, _tablet_mgr->compact(task_context.get()));
+    check_task(task);
+    ASSERT_OK(task->execute(CompactionTask::kNoCancelFn));
+    ASSIGN_OR_ABORT(auto compaction_log, _tablet_mgr->get_txn_log(tablet_id, compaction_txn_id));
+    const int input_rowsets = compaction_log->op_compaction().input_rowsets_size();
+    ASSERT_GT(input_rowsets, 1);
+
+    // The split leaves the tablet as it is, under a new id.
+    const int64_t new_tablet_id = next_id();
+    ReshardingTabletInfoPB identical;
+    identical.mutable_identical_tablet_info()->set_old_tablet_id(tablet_id);
+    identical.mutable_identical_tablet_info()->set_new_tablet_id(new_tablet_id);
+    TxnInfoPB reshard_txn;
+    reshard_txn.set_txn_id(next_id());
+    reshard_txn.set_commit_time(1);
+    reshard_txn.set_gtid(1);
+    std::unordered_map<int64_t, TabletMetadataPtr> published;
+    std::unordered_map<int64_t, TabletRangePB> ranges;
+    ASSERT_OK(publish_resharding_tablet(_tablet_mgr.get(), identical, version, version + 1, reshard_txn, false,
+                                        published, ranges));
+    ASSERT_TRUE(published.contains(new_tablet_id));
+    version++;
+
+    // The compaction's txn log names the old tablet; it is published onto the new one.
+    auto compaction_txns = std::vector<TxnInfoPB>{TEST_txn_info(compaction_txn_id, time(nullptr), false)};
+    ASSIGN_OR_ABORT(auto compacted,
+                    publish_version(_tablet_mgr.get(),
+                                    PublishTabletInfo(PublishTabletInfo::IDENTICAL_TABLET, tablet_id, new_tablet_id),
+                                    version, version + 1, compaction_txns, false));
+    version++;
+    EXPECT_EQ(new_tablet_id, compacted->id());
+    EXPECT_EQ(input_rowsets, compacted->compaction_inputs_size());
+    EXPECT_EQ(expected, read_key_values(compacted));
+
+    // The new tablet keeps taking loads on top of the compacted output: key 1 is overwritten, not duplicated.
+    ASSIGN_OR_ABORT(auto after_load,
+                    publish_single_version(new_tablet_id, version + 1, write_txn(single_row(1, 2000), new_tablet_id)));
+    auto expected_after_load = expected;
+    expected_after_load[1] = 2000;
+    EXPECT_EQ(expected_after_load, read_key_values(after_load));
 }
 
 // test write 3 diff chunk
@@ -2344,10 +2482,52 @@ TEST_P(LakePrimaryKeyCompactionTest, test_concurrent_compaction_and_publish) {
     EXPECT_EQ(100, task_context2->progress.value());
     // publish task-1
     ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id));
-    // task-2 publish should fail
-    ASSERT_ERROR(publish_single_version(tablet_id, version + 2, txn_id2));
     version++;
+    ASSIGN_OR_ABORT(auto task1_metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+    // Task-1 replaced every input rowset of task-2, so task-2 publishes as a no-op and its output files are deleted.
+    // Unload the index first, as a full replication does: the no-op publish still loads it at the new version.
+    ASSERT_TRUE(_primary_key_mgr->try_remove_primary_index_cache(tablet_id));
+    ASSIGN_OR_ABORT(auto task2_log, _tablet_mgr->get_txn_log(tablet_id, txn_id2));
+    ASSIGN_OR_ABORT(auto task2_metadata, publish_single_version(tablet_id, version + 1, txn_id2));
+    version++;
+    ASSERT_EQ(version, _primary_key_mgr->get_primary_index_data_version(tablet_id));
+    ASSERT_EQ(task1_metadata->rowsets_size(), task2_metadata->rowsets_size());
+    ASSERT_EQ(task1_metadata->rowsets(0).id(), task2_metadata->rowsets(0).id());
     ASSERT_EQ(kChunkSize, read(version));
+
+    // So does a parallel compaction over the same inputs.
+    auto txn_id3 = next_id();
+    auto task3_log = std::make_shared<TxnLog>();
+    task3_log->set_tablet_id(tablet_id);
+    task3_log->set_txn_id(txn_id3);
+    auto* subtask = task3_log->mutable_op_parallel_compaction()->add_subtask_compactions();
+    for (const auto& rowset : new_tablet_metadata1->rowsets()) {
+        subtask->add_input_rowsets(rowset.id());
+    }
+    subtask->mutable_output_rowset()->add_segment_metas()->set_filename(gen_segment_filename(txn_id3));
+    subtask->mutable_lcrm_file()->set_name(gen_lcrm_filename(txn_id3));
+    const std::vector<std::string> task3_outputs = {
+            _tablet_mgr->segment_location(tablet_id, subtask->output_rowset().segment_metas(0).filename()),
+            _tablet_mgr->lcrm_location(tablet_id, subtask->lcrm_file().name())};
+    for (const auto& path : task3_outputs) {
+        ASSIGN_OR_ABORT(auto file, fs::new_writable_file(path));
+        ASSERT_OK(file->append("x"));
+        ASSERT_OK(file->close());
+    }
+    ASSERT_OK(_tablet_mgr->put_txn_log(task3_log));
+    ASSIGN_OR_ABORT(auto task3_metadata, publish_single_version(tablet_id, version + 1, txn_id3));
+    version++;
+    ASSERT_EQ(task1_metadata->rowsets_size(), task3_metadata->rowsets_size());
+    ASSERT_EQ(task1_metadata->rowsets(0).id(), task3_metadata->rowsets(0).id());
+    ASSERT_EQ(kChunkSize, read(version));
+
+    StorageEngine::instance()->wait_storage_cleanup_tasks();
+    for (const auto& segment : task2_log->op_compaction().output_rowset().segment_metas()) {
+        EXPECT_FALSE(fs::path_exist(_tablet_mgr->segment_location(tablet_id, segment.filename())));
+    }
+    for (const auto& path : task3_outputs) {
+        EXPECT_FALSE(fs::path_exist(path)) << path;
+    }
 }
 
 TEST_P(LakePrimaryKeyCompactionTest, test_publish_compaction_with_invalid_rowset_id) {
@@ -2476,14 +2656,14 @@ TEST_P(LakePrimaryKeyCompactionTest, test_replace_batch_rows_correctness) {
         return;
     }
     const int32_t saved_batch_rows = config::primary_key_compaction_replace_batch_rows;
-    const int32_t saved_chunk_size = config::vector_chunk_size;
+    const int32_t saved_chunk_size = config::pk_vector_chunk_size;
     DeferOp restore_config([&]() {
         config::primary_key_compaction_replace_batch_rows = saved_batch_rows;
-        config::vector_chunk_size = saved_chunk_size;
+        config::pk_vector_chunk_size = saved_chunk_size;
     });
     // Force the resolver to read multiple chunks per segment so we exercise both
     // the mid-loop flush and the trailing flush paths. kChunkSize (12) / 4 = 3 chunks.
-    config::vector_chunk_size = 4;
+    config::pk_vector_chunk_size = 4;
 
     auto chunk0 = generate_data(kChunkSize, 0);
     auto indexes = std::vector<uint32_t>(kChunkSize);

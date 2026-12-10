@@ -37,11 +37,9 @@ protected:
     static TypeDescriptor geo_type(LogicalType primitive) {
         const bool geography = primitive == TYPE_GEOGRAPHY;
         return TypeDescriptor::create_geo_type(
-                primitive,
-                GeoTypeDescriptor{geography ? GEO_LOGICAL_TYPE_GEOGRAPHY : GEO_LOGICAL_TYPE_GEOMETRY,
-                                  geography ? GEO_COORDINATE_SYSTEM_SPHERICAL : GEO_COORDINATE_SYSTEM_CARTESIAN,
-                                  geography ? GEO_EDGE_ALGORITHM_KARNEY : GEO_EDGE_ALGORITHM_PLANAR, "custom:geo-crs",
-                                  4326});
+                primitive, GeoTypeDescriptor{geography ? GEO_LOGICAL_TYPE_GEOGRAPHY : GEO_LOGICAL_TYPE_GEOMETRY,
+                                             geography ? GEO_EDGE_ALGORITHM_KARNEY : GEO_EDGE_ALGORITHM_PLANAR,
+                                             "custom:geo-crs", 4326});
     }
 
     MutableColumnPtr create_column() {
@@ -68,6 +66,30 @@ protected:
         return builder.build(true);
     }
 };
+
+// A const column may report size 1 for a chunk of N rows; the row count comes from a non-const column (RB-1379).
+TEST_F(ColumnHelperTest, num_packed_rows_with_size_one_const) {
+    auto const_data = Int32Column::create();
+    const_data->append(7);
+    ColumnPtr const_column = ConstColumn::create(std::move(const_data), 1);
+    auto vector_data = Int32Column::create();
+    for (int32_t v : {1, 2, 3, 4}) {
+        vector_data->append(v);
+    }
+    ColumnPtr vector_column = std::move(vector_data);
+
+    auto [all_const, num_rows] = ColumnHelper::num_packed_rows(Columns{const_column, vector_column});
+    ASSERT_FALSE(all_const);
+    ASSERT_EQ(4, num_rows);
+
+    std::tie(all_const, num_rows) = ColumnHelper::num_packed_rows(Columns{vector_column, const_column});
+    ASSERT_FALSE(all_const);
+    ASSERT_EQ(4, num_rows);
+
+    std::tie(all_const, num_rows) = ColumnHelper::num_packed_rows(Columns{const_column, const_column});
+    ASSERT_TRUE(all_const);
+    ASSERT_EQ(1, num_rows);
+}
 
 TEST_F(ColumnHelperTest, mark_binary_columns_skips_const_null) {
     const auto binary_type = TYPE_VARBINARY_DESC;
@@ -388,6 +410,20 @@ TEST_F(ColumnHelperTest, update_nested_has_null_struct) {
     EXPECT_FALSE(b_col->has_null());
 }
 
+#ifndef NDEBUG
+TEST(ColumnHelperDeathTest, create_geo_requires_descriptor) {
+    testing::FLAGS_gtest_death_test_style = "threadsafe";
+    for (const auto primitive : {TYPE_GEOGRAPHY, TYPE_GEOMETRY}) {
+        EXPECT_DEATH((void)ColumnHelper::create_column(TypeDescriptor(primitive), false), "geo_type");
+        TypeDescriptor mismatched(primitive);
+        mismatched.geo_type = GeoTypeDescriptor{};
+        mismatched.geo_type->logical_type =
+                primitive == TYPE_GEOGRAPHY ? GEO_LOGICAL_TYPE_GEOMETRY : GEO_LOGICAL_TYPE_GEOGRAPHY;
+        EXPECT_DEATH((void)ColumnHelper::create_column(mismatched, false), "Check failed");
+    }
+}
+#endif
+
 TEST_F(ColumnHelperTest, create_geo_placeholder_and_copy) {
     for (const auto primitive : {TYPE_GEOGRAPHY, TYPE_GEOMETRY}) {
         const auto type = geo_type(primitive);
@@ -416,28 +452,6 @@ TEST_F(ColumnHelperTest, create_geo_placeholder_and_copy) {
         ASSERT_NE(nullptr, destination_geo);
         EXPECT_EQ(geo->descriptor(), destination_geo->descriptor());
         EXPECT_EQ("payload", destination_geo->get_wkb(0).to_string());
-    }
-}
-
-TEST_F(ColumnHelperTest, create_geo_does_not_infer_metadata) {
-    for (const auto primitive : {TYPE_GEOGRAPHY, TYPE_GEOMETRY}) {
-        TypeDescriptor type(primitive);
-        auto absent = ColumnHelper::create_column(type, false);
-        const auto* absent_geo = dynamic_cast<const GeoColumn*>(absent.get());
-        ASSERT_NE(nullptr, absent_geo);
-        const auto& descriptor = absent_geo->descriptor().type;
-        EXPECT_EQ(GEO_LOGICAL_TYPE_UNKNOWN, descriptor.logical_type);
-        EXPECT_EQ(GEO_COORDINATE_SYSTEM_UNKNOWN, descriptor.coordinate_system);
-        EXPECT_EQ(GEO_EDGE_ALGORITHM_UNKNOWN, descriptor.edge_algorithm);
-        EXPECT_TRUE(descriptor.crs.empty());
-        EXPECT_FALSE(descriptor.srid.has_value());
-
-        type.geo_type = GeoTypeDescriptor{};
-        auto empty = ColumnHelper::create_column(type, false);
-        const auto* empty_geo = dynamic_cast<const GeoColumn*>(empty.get());
-        ASSERT_NE(nullptr, empty_geo);
-        EXPECT_EQ(*type.geo_type, empty_geo->descriptor().type);
-        EXPECT_EQ(GEO_LOGICAL_TYPE_UNKNOWN, empty_geo->descriptor().type.logical_type);
     }
 }
 
@@ -517,6 +531,47 @@ TEST_F(ColumnHelperTest, create_nested_geo_columns) {
         ASSERT_NE(nullptr, map_geo);
         EXPECT_EQ(direct->descriptor(), map_geo->descriptor());
         column->check_or_die();
+    }
+}
+
+TEST_F(ColumnHelperTest, merge_nullable_filter_preserves_non_canonical_truthy_bytes) {
+    const std::vector<uint8_t> raw_bytes = {0x00, 0x01, 0x02, 0x7f, 0x80, 0xff};
+
+    // Case 1: NullableColumn with has_null() == false (all nulls == 0).
+    {
+        auto data_col = BooleanColumn::create();
+        data_col->get_data().assign(raw_bytes.begin(), raw_bytes.end());
+        auto null_col = NullColumn::create(raw_bytes.size(), 0);
+        auto nullable_col = NullableColumn::create(std::move(data_col), std::move(null_col));
+        ASSERT_FALSE(nullable_col->has_null());
+
+        Filter& merged = ColumnHelper::merge_nullable_filter(nullable_col.get());
+        ASSERT_EQ(raw_bytes.size(), merged.size());
+        EXPECT_EQ(0u, merged[0]);
+        for (size_t i = 1; i < raw_bytes.size(); ++i) {
+            EXPECT_NE(0u, merged[i]) << "i=" << i << " byte=" << static_cast<int>(raw_bytes[i]);
+        }
+    }
+
+    // Case 2: NullableColumn with has_null() == true (null on selected indices, non-null on others).
+    {
+        auto data_col = BooleanColumn::create();
+        data_col->get_data().assign(raw_bytes.begin(), raw_bytes.end());
+        auto null_col = NullColumn::create(raw_bytes.size(), 0);
+        null_col->get_data()[2] = 1; // null out 0x02 at index 2
+        null_col->get_data()[5] = 1; // null out 0xff at index 5
+        auto nullable_col = NullableColumn::create(std::move(data_col), std::move(null_col));
+        nullable_col->update_has_null();
+        ASSERT_TRUE(nullable_col->has_null());
+
+        Filter& merged = ColumnHelper::merge_nullable_filter(nullable_col.get());
+        ASSERT_EQ(raw_bytes.size(), merged.size());
+        EXPECT_EQ(0u, merged[0]);
+        EXPECT_NE(0u, merged[1]); // 0x01 not null -> truthy
+        EXPECT_EQ(0u, merged[2]); // 0x02 is null  -> 0
+        EXPECT_NE(0u, merged[3]); // 0x7f not null -> truthy
+        EXPECT_NE(0u, merged[4]); // 0x80 not null -> truthy
+        EXPECT_EQ(0u, merged[5]); // 0xff is null  -> 0
     }
 }
 

@@ -43,6 +43,8 @@ import com.starrocks.common.Pair;
 import com.starrocks.common.util.NetUtils;
 import com.starrocks.persist.ModifyBrokerInfo;
 import com.starrocks.persist.gson.GsonPostProcessable;
+import com.starrocks.persist.proto.BrokerGroupPB;
+import com.starrocks.persist.proto.BrokerMgrPB;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.SemanticException;
 
@@ -305,8 +307,18 @@ public class BrokerMgr implements GsonPostProcessable {
         }
     }
 
+    /**
+     * @deprecated only reached when a v2 (GSON) image is loaded: this object is never deserialized
+     *             from the edit log. Remove together with the v2 image format; the v3 path calls
+     *             {@link #rebuildBrokersMap()} directly.
+     */
     @Override
     public void gsonPostProcess() throws IOException {
+        rebuildBrokersMap();
+    }
+
+    /** Rebuilds the address-keyed view from the persisted broker lists; runs after either image format is loaded. */
+    private void rebuildBrokersMap() {
         for (Map.Entry<String, List<FsBroker>> brokers : brokerListMap.entrySet()) {
             String name = brokers.getKey();
             ArrayListMultimap<String, FsBroker> brokerAddrsMap = brokersMap.get(name);
@@ -319,5 +331,39 @@ public class BrokerMgr implements GsonPostProcessable {
             }
         }
     }
-}
 
+
+    // ---- image v3 -------------------------------------------------------------------------------
+
+    public BrokerMgrPB toProto() {
+        BrokerMgrPB.Builder builder = BrokerMgrPB.newBuilder();
+        for (Map.Entry<String, List<FsBroker>> entry : brokerListMap.entrySet()) {
+            BrokerGroupPB.Builder group = BrokerGroupPB.newBuilder();
+            if (entry.getKey() != null) {
+                group.setName(entry.getKey());
+            }
+            if (entry.getValue() != null) {
+                for (FsBroker broker : entry.getValue()) {
+                    if (broker != null) {
+                        group.addBrokers(broker.toProto());
+                    }
+                }
+            }
+            builder.addGroups(group);
+        }
+        return builder.build();
+    }
+
+    public static BrokerMgr fromProto(BrokerMgrPB pb) {
+        BrokerMgr brokerMgr = new BrokerMgr();
+        for (BrokerGroupPB group : pb.getGroupsList()) {
+            List<FsBroker> brokers = Lists.newArrayList();
+            for (int i = 0; i < group.getBrokersCount(); i++) {
+                brokers.add(FsBroker.fromProto(group.getBrokers(i)));
+            }
+            brokerMgr.brokerListMap.put(group.getName(), brokers);
+        }
+        brokerMgr.rebuildBrokersMap();
+        return brokerMgr;
+    }
+}

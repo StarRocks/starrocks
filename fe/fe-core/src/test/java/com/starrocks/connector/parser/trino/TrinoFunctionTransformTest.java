@@ -14,6 +14,8 @@
 
 package com.starrocks.connector.parser.trino;
 
+import com.starrocks.sql.analyzer.SemanticException;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
@@ -21,6 +23,69 @@ public class TrinoFunctionTransformTest extends TrinoTestBase {
     @BeforeAll
     public static void beforeClass() throws Exception {
         TrinoTestBase.beforeClass();
+    }
+
+    @Test
+    public void testFromUtf8Replacement() throws Exception {
+        assertPlanContains("select from_utf8(to_utf8(cast(v1 as varchar)), 0x3F) from t0",
+                "from_utf8", "to_binary");
+        assertPlanContains("select from_utf8(to_utf8(cast(v1 as varchar)), '?') from t0", "from_utf8");
+        assertPlanContains("select from_utf8(to_utf8(cast(v1 as varchar)), v2) from t0", "from_utf8");
+        assertPlanContains("select from_utf8(to_utf8(cast(v1 as varchar))) from t0", "from_binary");
+        assertPlanContains("select from_utf8(to_utf8(replace(cast(max_by(v1, v2) as varchar), 'x', 'y')), 0x3F) from t0",
+                "from_utf8", "max_by");
+    }
+
+    @Test
+    public void testFromUtf8CustomerFullExpression() throws Exception {
+        String sql = "select group_id, from_utf8(to_utf8(replace(replace(replace(max_by(user_agent, log_timestamp), "
+                + "chr(10), ' '), chr(13), ' '), '\"', '')), 0x3F) AS user_agent "
+                + "from (values "
+                + "    (1, 'old', timestamp '2026-11-13 01:00:00'), "
+                + "    (1, concat('a', chr(10), 'b', chr(13), '\"c\"'), timestamp '2026-11-13 02:00:00'), "
+                + "    (2, 'stale', timestamp '2026-11-13 01:00:00'), "
+                + "    (2, concat('\"x\"', chr(13), chr(10), 'y'), timestamp '2026-11-13 03:00:00'), "
+                + "    (3, cast(null as varchar), timestamp '2026-11-13 01:00:00'), "
+                + "    (3, cast(null as varchar), timestamp '2026-11-13 02:00:00'), "
+                + "    (4, 'ignored', cast(null as timestamp)), "
+                + "    (4, '\"valid\"', timestamp '2026-11-13 01:00:00')) t(group_id, user_agent, log_timestamp) "
+                + "group by group_id "
+                + "order by group_id ";
+        assertPlanContains(sql, "from_utf8", "max_by", "replace", "to_binary");
+    }
+
+    @Test
+    public void testFromUtf8SignatureAndNulls() throws Exception {
+        String stringPlan = getFragmentPlan("select from_utf8(to_utf8(cast(v1 as varchar)), '63') from t0");
+        Assertions.assertTrue(stringPlan.contains("'63'"));
+        assertPlanContains("select from_utf8(to_utf8(cast(v1 as varchar)), cast(null as varchar)) from t0", "NULL");
+        assertPlanContains("select from_utf8(to_utf8(cast(v1 as varchar)), null) from t0", "NULL");
+        assertPlanContains("select from_utf8(null, null)", "NULL");
+        assertPlanContains("select from_utf8(to_utf8(cast(v1 as varchar)), cast('?' as char(2))) from t0", "from_utf8");
+        for (String sql : new String[] {
+                "select from_utf8(to_utf8('a'), X'3F')",
+                "select from_utf8('a', '?')",
+                "select from_utf8(to_utf8('a'), 1.5)",
+                "select from_utf8(to_utf8('a'), true)"}) {
+            Assertions.assertThrows(SemanticException.class, () -> getFragmentPlan(sql), sql);
+        }
+    }
+
+    @Test
+    public void testFromUtf8SqlRegressionPlans() {
+        for (String sql : new String[] {
+                "select 0x3F, 0X3f, 0x_3_F, -0x8000000000000000",
+                "select to_hex(to_utf8(from_utf8(X'61C0AFE28241EDA080F49080808081', 0x3F)))",
+                "select from_utf8(X'61FF62', ''), from_utf8(X'61FF62', '?')",
+                "select to_hex(to_utf8(from_utf8(X'FF', 128512))), to_hex(to_utf8(from_utf8(X'FF', 0)))",
+                "select from_utf8(cast(null as varbinary), 1114112), from_utf8(X'FF', cast(null as varchar))",
+                "select id, concat('[', from_utf8(bytes, replacement), ']') from "
+                        + "(values (1, X'61FF', '?'), (2, X'E282', ''), "
+                        + "(3, X'FF', cast(null as varchar))) t(id, bytes, replacement) order by id",
+                "select from_utf8(to_utf8(replace(max_by(v, k), 'x', 'y')), 0x3F) "
+                        + "from (values ('ax', 1), ('bx', 2)) t(v, k)"}) {
+            Assertions.assertDoesNotThrow(() -> getFragmentPlan(sql), sql);
+        }
     }
 
     @Test

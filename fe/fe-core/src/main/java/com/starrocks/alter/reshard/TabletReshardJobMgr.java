@@ -248,8 +248,8 @@ public class TabletReshardJobMgr extends LeaderDaemon implements GsonPostProcess
     // raw configs guarantees an ALTER of the table's tablet_reshard_target_size property or any admin config
     // change re-arms the size-split latch even when calcSplitCount is capped at max_split_count;
     // the computed count also captures a size-band crossing. The adaptive term is folded raw, because
-    // the target it would be counted against is per-index and cannot be rebuilt from one flat number
-    // here -- so a growing tablet moves this fingerprint by every byte, and suppression only settles a
+    // the children it would be cut into depend on each index's free slots and cannot be rebuilt from one
+    // flat number here -- so a growing tablet moves this fingerprint by every byte, and suppression only settles a
     // table whose data has stopped moving. That is the case it exists for. The bound is folded in because the plan
     // depends on it and the signal alone does not carry it: an eight-way attempt that latched after
     // producing an identical tablet would, on a warehouse scaled down to two nodes, become a two-way
@@ -634,7 +634,20 @@ public class TabletReshardJobMgr extends LeaderDaemon implements GsonPostProcess
     // tabletReshardJobs is persistent (@SerializedName, save/load via image) and
     // reshardingTabletInfos is also serialized through writer.writeJson(this), so neither
     // map should be cleared on demotion - the next leader resumes those jobs from the same
-    // maps. Default onStopped() is sufficient.
+    // maps. A job's shard creation in flight belongs to the leader session that submitted
+    // it, so it is forgotten here: when this node is re-elected, the same job objects submit
+    // their own requests instead of waiting on or consuming the request of the session that ended.
+    // A worker still running checks its lease before starting each (partition, index) batch and starts
+    // no further batch once the lease is invalid; a batch already started may finish, including
+    // StarOSAgent's transport retry of the same request.
+    // Runs on the scheduler thread after its loop has exited, so no job runs concurrently.
+    @Override
+    protected void onStopped() {
+        super.onStopped();
+        for (TabletReshardJob job : tabletReshardJobs.values()) {
+            job.resetShardCreation();
+        }
+    }
 
     @Override
     protected void runAfterLeaseValid() {
@@ -759,6 +772,7 @@ public class TabletReshardJobMgr extends LeaderDaemon implements GsonPostProcess
             }
 
             job.registerReshardingTabletsOnRestart();
+            job.addTabletsToInvertedIndexOnRestart();
         }
     }
 
