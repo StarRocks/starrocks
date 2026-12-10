@@ -275,12 +275,10 @@ public class DeltaLakePlanningBench {
             bench(label + " convert to FileScanTask retain=" + retain, t, "files=" + rows + " kept=" + kept.size());
         }
 
-        // the per-file bookkeeping collectDeltaLakePlanFiles adds on top of the conversion
+        // the per-file aggregation the statistics add on top of the conversion
         for (int variant = 0; variant < 3; variant++) {
             DeltaStatisticProvider provider = new DeltaStatisticProvider();
-            com.starrocks.connector.PredicateSearchKey key = com.starrocks.connector.PredicateSearchKey.of("db", "t",
-                    GetRemoteFilesParams.newBuilder().setTableVersionRange(
-                            TvrTableSnapshot.of(env.table.getDeltaSnapshot().getVersion())).build());
+            DeltaLakeFileStats aggregate = null;
             java.util.Set<String> none = new java.util.HashSet<>();
             java.util.Set<String> part = java.util.Set.of("dt");
             t = System.nanoTime();
@@ -289,11 +287,11 @@ public class DeltaLakePlanningBench {
                 while (it.hasNext()) {
                     Pair<FileScanTask, DeltaLakeAddFileStatsSerDe> p = it.next();
                     if (variant == 1) {
-                        provider.updateFileStats(env.table, key, p.first, p.second, none, part);
+                        aggregate = provider.accumulate(aggregate, env.table, p.first, p.second, none, part);
                     } else if (variant == 2) {
                         try (com.starrocks.common.profile.Timer ignored = com.starrocks.common.profile.Tracers.watchScope(
                                 com.starrocks.common.profile.Tracers.Module.EXTERNAL, "DELTA_LAKE.x")) {
-                            provider.updateFileStats(env.table, key, p.first, p.second, none, part);
+                            aggregate = provider.accumulate(aggregate, env.table, p.first, p.second, none, part);
                         }
                     }
                 }
@@ -308,10 +306,9 @@ public class DeltaLakePlanningBench {
             Statistics stats = metadata.getTableStatistics(oc, env.table, columns, null, null, -1,
                     TvrTableSnapshot.of(env.table.getDeltaSnapshot().getVersion()));
             long elapsed = System.nanoTime() - t;
-            Map<?, ?> splitTasks = field(metadata, DeltaLakeMetadata.class, "splitTasks");
             // the JOL walk is slow; it runs after the timing is taken
-            long retained = GraphLayout.parseInstance(splitTasks).totalSize();
-            System.out.printf("BENCH %-34s %8.1f ms rows=%.0f retainedSplitTasks=%dMB%n",
+            long retained = GraphLayout.parseInstance(metadata).totalSize();
+            System.out.printf("BENCH %-34s %8.1f ms rows=%.0f retainedMetadata=%dMB%n",
                     label + " getTableStatistics colStats=" + colStats, elapsed / 1e6, stats.getOutputRowCount(),
                     retained >> 20);
 

@@ -51,6 +51,7 @@
 #include "storage/tablet_manager.h"
 #include "storage/tablet_schema.h"
 #include "storage/txn_manager.h"
+#include "testutil/exprs_test_helper.h"
 
 namespace starrocks {
 
@@ -167,13 +168,13 @@ protected:
         TColumn c0;
         c0.column_name = "c0";
         c0.__set_is_key(true);
-        c0.column_type.type = TPrimitiveType::INT;
+        c0.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.push_back(c0);
 
         TColumn c1;
         c1.column_name = "c1";
         c1.__set_is_key(false);
-        c1.column_type.type = TPrimitiveType::INT;
+        c1.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.push_back(c1);
 
         auto st = StorageEngine::instance()->create_tablet(request);

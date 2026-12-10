@@ -89,11 +89,13 @@ public:
     void clear();
 
 private:
+    // Requires _lock.
     void update_stats_item(int64_t table_id, int64_t scan_rows, int64_t scan_bytes);
 
     // Requires _lock.
     void update_per_scan_stats_item(int32_t plan_node_id, const ScanAuditCounters& counters);
 
+    // Requires _lock.
     void update_exec_stats_item(uint32_t node_id, int64_t push, int64_t pull, int64_t pred_filter, int64_t index_filter,
                                 int64_t rf_filter);
 
@@ -132,10 +134,9 @@ private:
                   rf_filter_rows(rf_filter) {}
     };
     SpinLock _lock;
-    // Protected by _lock; no payload is allocated for queries without AI tasks.
+    // The members below are protected by _lock. No AI payload is allocated for queries without AI tasks.
     std::unique_ptr<AIExecutionStatistics> _ai_statistics;
     std::unordered_map<int64_t, std::shared_ptr<ScanStats>> _stats_items;
-    // Protected by _lock.
     std::unordered_map<int32_t, ScanAuditCounters> _per_scan_stats_items;
     std::unordered_map<uint32_t, std::shared_ptr<NodeExecStats>> _exec_stats_items;
 };

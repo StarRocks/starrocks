@@ -162,6 +162,8 @@ PROPERTIES (
 
 在存算分离集群中，主键表现仅支持云原生持久化索引（`persistent_index_type = CLOUD_NATIVE`）。创建或修改表时，不再支持将 `persistent_index_type` 设置为 `LOCAL`。此前使用 `LOCAL`（或内存）持久化索引的存量表会自动升级为云原生持久化索引。
 
+如果存算分离集群在升级前使用过 `LOCAL` 索引，升级完成后可手动清理各 CN 存储根目录下遗留的 `persistent/<tablet_id>` 索引目录以回收磁盘空间。
+
 :::
 
 </TabItem>

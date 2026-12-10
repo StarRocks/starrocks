@@ -16,16 +16,32 @@ package com.starrocks.server;
 
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
+import com.starrocks.catalog.HashDistributionInfo;
+import com.starrocks.catalog.MaterializedView;
+import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.SinglePartitionInfo;
 import com.starrocks.catalog.View;
 import com.starrocks.common.Config;
 import com.starrocks.common.io.Text;
 import com.starrocks.persist.ImageWriter;
 import com.starrocks.persist.gson.GsonUtils;
+import com.starrocks.qe.ConnectContext;
+import com.starrocks.sql.analyzer.Analyzer;
+import com.starrocks.sql.ast.CreateMaterializedViewStatement;
+import com.starrocks.sql.ast.CreateViewStmt;
+import com.starrocks.sql.ast.KeysType;
+import com.starrocks.sql.ast.QueryStatement;
+import com.starrocks.sql.ast.expression.ArrayExpr;
+import com.starrocks.sql.parser.SqlParser;
+import com.starrocks.thrift.TStorageType;
+import com.starrocks.type.ArrayType;
 import com.starrocks.type.GeoType;
 import com.starrocks.type.GeoTypeDescriptor;
+import com.starrocks.type.IntegerType;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.ScalarType;
 import com.starrocks.type.Type;
+import com.starrocks.type.VarcharType;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -47,6 +63,7 @@ import java.util.zip.CRC32;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -106,6 +123,114 @@ class GeoMetadataImageTest {
         assertEquals(kind, loadedType().getPrimitiveType());
         assertEquals(IMAGE_ID, state.getImageJournalId());
         assertEquals(IMAGE_ID, state.getReplayedJournalId());
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = PrimitiveType.class, names = {"GEOGRAPHY", "GEOMETRY"})
+    void testImageRestoresGeoArrayInViewSql(PrimitiveType kind) throws Exception {
+        boolean geometry = kind == PrimitiveType.GEOMETRY;
+        String constructor = geometry ? "ST_GeomFromText('POINT (1 2)', 'EPSG:03857')"
+                : "ST_GeogFromText('POINT (1 2)')";
+        String expectedSql = geometry
+                ? "SELECT cardinality(ARRAY<GEOMETRY('EPSG:03857')>["
+                        + "st_geomfromtext('POINT (1 2)', 'EPSG:03857')]) AS `n`"
+                : "SELECT cardinality(ARRAY<GEOGRAPHY>[st_geogfromtext('POINT (1 2)')]) AS `n`";
+        GeoTypeDescriptor expected = geometry
+                ? new GeoTypeDescriptor(GeoTypeDescriptor.LogicalType.GEOMETRY,
+                        GeoTypeDescriptor.EdgeAlgorithm.PLANAR, "EPSG:03857", 3857)
+                : new GeoTypeDescriptor(GeoTypeDescriptor.LogicalType.GEOGRAPHY,
+                        GeoTypeDescriptor.EdgeAlgorithm.SPHERICAL, "OGC:CRS84", 4326);
+
+        Database db = new Database(10001, "geo_image");
+        state.getLocalMetastore().unprotectCreateDb(db);
+        ConnectContext context = new ConnectContext(null);
+        context.setGlobalStateMgr(state);
+        context.setDatabase(db.getFullName());
+        long sqlMode = context.getSessionVariable().getSqlMode();
+        CreateViewStmt create = (CreateViewStmt) SqlParser.parseSingleStatement(
+                "CREATE VIEW v_geo AS SELECT cardinality([" + constructor + "]) AS n", sqlMode);
+        Analyzer.analyze(create, context);
+        String savedSql = create.getInlineViewDef();
+        assertEquals(expectedSql, savedSql);
+        View view = new View(10002, "v_geo", create.getColumns());
+        view.setInlineViewDefWithSqlMode(savedSql, sqlMode);
+        db.registerTableUnlocked(view);
+
+        state.saveImage(new ImageWriter(imageDirectory.toString(), IMAGE_ID), imageFile.toFile());
+        assertChecksumMatches();
+        loadIntoFreshState();
+        context.setGlobalStateMgr(state);
+        View loaded = assertInstanceOf(View.class, state.getLocalMetastore().getTable("geo_image", "v_geo"));
+        assertEquals(savedSql, loaded.getInlineViewDef());
+        QueryStatement query = loaded.getQueryStatement();
+        Analyzer.analyze(query, context);
+        ArrayExpr array = assertInstanceOf(ArrayExpr.class, query.getQueryRelation().getOutputExpression().get(0)
+                .getChild(0));
+        GeoType item = assertInstanceOf(GeoType.class, ((ArrayType) array.getType()).getItemType());
+        assertEquals(kind, item.getPrimitiveType());
+        assertEquals(expected, item.getGeoDescriptor());
+        assertEquals(item, array.getChild(0).getType());
+        QueryStatement read = (QueryStatement) SqlParser.parseSingleStatement("SELECT n FROM v_geo", sqlMode);
+        Analyzer.analyze(read, context);
+    }
+
+    @Test
+    void testImageRestoresGeoArrayInMaterializedViewRefreshSql() throws Exception {
+        Database db = new Database(10001, "geo_image");
+        state.getLocalMetastore().unprotectCreateDb(db);
+        Column id = new Column("id", IntegerType.INT, false);
+        id.setIsKey(true);
+        Column wkt = new Column("wkt", new VarcharType(80), true);
+        List<Column> sourceColumns = List.of(id, wkt);
+        var source = new OlapTable(10002, "src", sourceColumns, KeysType.DUP_KEYS,
+                new SinglePartitionInfo(), new HashDistributionInfo(1, List.of(id)));
+        source.setBaseIndexMetaId(10004);
+        source.setIndexMeta(10004, "src", sourceColumns, 0, 0, (short) 1, TStorageType.COLUMN, KeysType.DUP_KEYS);
+        db.registerTableUnlocked(source);
+        ConnectContext context = new ConnectContext(null);
+        context.setGlobalStateMgr(state);
+        context.setDatabase(db.getFullName());
+        long sqlMode = context.getSessionVariable().getSqlMode();
+        String originalSql = "SELECT id, cardinality([ST_GeomFromText(wkt, 'EPSG:03857')]) AS n FROM src";
+        String expectedSql = "SELECT `geo_image`.`src`.`id`, cardinality(ARRAY<GEOMETRY('EPSG:03857')>["
+                + "st_geomfromtext(`geo_image`.`src`.`wkt`, 'EPSG:03857')]) AS `n`\nFROM `geo_image`.`src`";
+        var create = (CreateMaterializedViewStatement) SqlParser.parseSingleStatement(
+                "CREATE MATERIALIZED VIEW mv_geo DISTRIBUTED BY HASH(id) BUCKETS 1 REFRESH DEFERRED MANUAL "
+                        + "PROPERTIES('replication_num'='1') AS " + originalSql, sqlMode);
+        Analyzer.analyze(create, context);
+        List<Column> columns = create.getMvColumnItems();
+        var mv = new MaterializedView(10003, db.getId(), "mv_geo", columns, create.getKeysType(),
+                new SinglePartitionInfo(), new HashDistributionInfo(1, List.of(columns.get(0))),
+                new MaterializedView.MvRefreshScheme());
+        mv.setBaseIndexMetaId(10005);
+        mv.setIndexMeta(10005, "mv_geo", columns, 0, 0, (short) 1, TStorageType.COLUMN, create.getKeysType());
+        mv.setBaseTableInfos(create.getBaseTableInfos());
+        mv.setOriginalDBName(db.getFullName());
+        mv.setViewDefineSql(create.getInlineViewDef());
+        mv.setSimpleDefineSql(create.getSimpleViewDef());
+        mv.setOriginalViewDefineSql(create.getOriginalViewDefineSql());
+        db.registerTableUnlocked(mv);
+
+        state.saveImage(new ImageWriter(imageDirectory.toString(), IMAGE_ID), imageFile.toFile());
+        assertChecksumMatches();
+        loadIntoFreshState();
+        context.setGlobalStateMgr(state);
+
+        MaterializedView loaded = assertInstanceOf(MaterializedView.class,
+                state.getLocalMetastore().getTable("geo_image", "mv_geo"));
+        assertEquals(originalSql, loaded.getOriginalViewDefineSql());
+        assertEquals(create.getSimpleViewDef(), loaded.getSimpleDefineSql());
+        assertEquals(expectedSql, loaded.getViewDefineSql());
+        assertEquals("insert overwrite `mv_geo` " + expectedSql, loaded.getTaskDefinition());
+        QueryStatement query = (QueryStatement) SqlParser.parseSingleStatement(loaded.getViewDefineSql(), sqlMode);
+        Analyzer.analyze(query, context);
+        var cardinality = query.getQueryRelation().getOutputExpression().get(1);
+        ArrayExpr array = assertInstanceOf(ArrayExpr.class, cardinality.getChild(0));
+        GeoType item = assertInstanceOf(GeoType.class, ((ArrayType) array.getType()).getItemType());
+        assertEquals(new GeoTypeDescriptor(GeoTypeDescriptor.LogicalType.GEOMETRY,
+                GeoTypeDescriptor.EdgeAlgorithm.PLANAR, "EPSG:03857", 3857), item.getGeoDescriptor());
+        assertEquals(item, array.getChild(0).getType());
+        assertEquals(PrimitiveType.INT, loaded.getColumn("n").getType().getPrimitiveType());
     }
 
     @ParameterizedTest

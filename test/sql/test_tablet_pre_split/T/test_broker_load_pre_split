@@ -15,7 +15,13 @@
 -- minutes cadence and sizes against tablet_reshard_target_size, far above these few megabytes, so
 -- the split seen here is the load's own pre-split. The tablet count follows the compute-node count,
 -- so only the widening is asserted.
+--
+-- Pre-split skips an input smaller than twice the lesser of tablet_reshard_min_split_size and the
+-- pre-split target size. Lowering the former to 64 KiB puts these 1-2 MB files well above that floor.
+[UC]function: original_pre_split_target_size=execute_sql("admin show frontend config like 'tablet_pre_split_target_size'", True)["result"][0][2]
+[UC]function: original_min_split_size=execute_sql("admin show frontend config like 'tablet_reshard_min_split_size'", True)["result"][0][2]
 admin set frontend config ("tablet_pre_split_target_size" = "1048576");
+admin set frontend config ("tablet_reshard_min_split_size" = "65536");
 
 create database db_${uuid0};
 use db_${uuid0};
@@ -112,6 +118,12 @@ select state, error_msg from information_schema.loads where label = "label_parqu
 shell: env mysql_cmd="${mysql_cmd}" database=db_${uuid0} table=t_parquet bash ${root_path}/sql/test_tablet_pre_split/T/check_pre_split_tablets.sh
 select count(*), count(distinct k), min(k), max(k), sum(k), min(v), max(v) from t_parquet;
 
-admin set frontend config ("tablet_pre_split_target_size" = "0");
 shell: ossutil64 rm -rf oss://${oss_bucket}/test_tablet_pre_split/${uuid0} >/dev/null || echo "exit 0" >/dev/null
 drop database db_${uuid0} force;
+
+-- CLEANUP restores the values captured at the top, so they come back even when an assertion above
+-- fails; otherwise the lowered sizes would leak into every later sequential case.
+CLEANUP {
+    admin set frontend config ("tablet_pre_split_target_size" = "${original_pre_split_target_size}");
+    admin set frontend config ("tablet_reshard_min_split_size" = "${original_min_split_size}");
+} END CLEANUP

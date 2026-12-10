@@ -33,27 +33,10 @@
 #include "storage_primitive/tablet_column_type_utils.h"
 #include "types/agg_state_desc.h"
 #include "types/collection.h"
+#include "types/geo_type_descriptor.h"
 
 namespace starrocks {
 
-// Old version StarRocks use `TColumnType` to save type info, convert it into `TTypeDesc`.
-// NOTE: This is only used for some legacy UT
-void convert_to_new_version(TColumn* tcolumn) {
-    if (!tcolumn->__isset.type_desc) {
-        tcolumn->__set_index_len(tcolumn->column_type.index_len);
-
-        TScalarType scalar_type;
-        scalar_type.__set_type(tcolumn->column_type.type);
-        scalar_type.__set_len(tcolumn->column_type.len);
-        scalar_type.__set_precision(tcolumn->column_type.precision);
-        scalar_type.__set_scale(tcolumn->column_type.scale);
-
-        tcolumn->type_desc.types.resize(1);
-        tcolumn->type_desc.types.back().__set_type(TTypeNodeType::SCALAR);
-        tcolumn->type_desc.types.back().__set_scalar_type(scalar_type);
-        tcolumn->__isset.type_desc = true;
-    }
-}
 static StorageAggregateType t_aggregation_type_to_field_aggregation_method(TAggregationType::type agg_type) {
     switch (agg_type) {
     case TAggregationType::NONE:
@@ -94,6 +77,7 @@ static void init_column_pb_for_sub_field(ColumnPB* field) {
 // In thrift, types and index will be used together to present one type.
 // After this function returned, index will point to the next position to be parsed.
 static Status type_desc_to_pb(const std::vector<TTypeNode>& types, int* index, ColumnPB* column_pb) {
+    const bool is_nested = *index != 0;
     const TTypeNode& curr_type_node = types[*index];
     ++(*index);
     switch (curr_type_node.type) {
@@ -102,7 +86,14 @@ static Status type_desc_to_pb(const std::vector<TTypeNode>& types, int* index, C
 
         LogicalType field_type = thrift_to_type(scalar.type);
         if (field_type == TYPE_GEOGRAPHY || field_type == TYPE_GEOMETRY) {
-            return Status::NotSupported("Native geo column persistence is not supported");
+            if (is_nested) {
+                return Status::NotSupported("Nested native geo columns are not supported");
+            }
+            if (!scalar.__isset.geo) {
+                return Status::InvalidArgument("Missing GEO descriptor");
+            }
+            const auto geo = GeoTypeDescriptor::from_thrift(scalar.geo);
+            *column_pb->mutable_geo() = geo.to_protobuf();
         }
         if (field_type == TYPE_FILE) {
             return Status::NotSupported("Native FILE column persistence is not supported");

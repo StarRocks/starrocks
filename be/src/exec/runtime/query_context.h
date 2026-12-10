@@ -83,12 +83,14 @@ public:
     int num_active_fragments() const { return _num_active_fragments.load(); }
     bool has_no_active_instances() { return _num_active_fragments.load() == 0; }
 
-    bool is_cancelled() const { return _is_cancelled; }
+    bool is_cancelled() const { return _is_cancelled.load(std::memory_order_acquire); }
     bool is_cancelled_by_fe() const { return _cancelled_by_fe; }
 
     Status get_cancelled_status() const {
-        auto* status = _cancelled_status.load();
-        return status == nullptr ? Status::Cancelled("Query has been cancelled") : *status;
+        if (is_cancelled() && !_cancel_status.ok()) {
+            return _cancel_status;
+        }
+        return Status::Cancelled("Query has been cancelled");
     }
 
     bool is_dead() const {
@@ -200,8 +202,8 @@ private:
     std::atomic_bool _is_prepared = false;
     std::atomic_bool _is_cancelled = false;
     std::atomic_bool _cancelled_by_fe = false;
-    std::atomic<Status*> _cancelled_status = nullptr;
-    Status _s_status;
+    std::mutex _cancel_mutex;
+    Status _cancel_status;
 
     std::once_flag _init_query_once;
     std::once_flag _init_spill_manager_once;

@@ -22,6 +22,7 @@ import com.starrocks.common.StarRocksException;
 import com.starrocks.common.util.TimeUtils;
 import com.starrocks.common.util.Util;
 import com.starrocks.load.RoutineLoadDesc;
+import com.starrocks.load.routineload.RoutineLoadExecutionMode;
 import com.starrocks.load.routineload.RoutineLoadPropertyNames;
 import com.starrocks.sql.parser.NodePosition;
 
@@ -58,6 +59,7 @@ public class AlterRoutineLoadStmt extends DdlStmt {
             .add(LoadStmt.STRICT_MODE)
             .add(LoadStmt.TIMEZONE)
             .addAll(RoutineLoadPropertyNames.LEGACY_NAMES.keySet())
+            .add(RoutineLoadExecutionMode.PROPERTY)
             .build();
 
     private LabelName labelName;
@@ -132,8 +134,11 @@ public class AlterRoutineLoadStmt extends DdlStmt {
     }
 
     public void checkJobProperties() throws StarRocksException {
-        // The checks below read the legacy names; a descriptive name is resolved into its legacy name first.
-        Map<String, String> jobProperties = RoutineLoadPropertyNames.resolve(this.jobProperties);
+        // The checks below read the legacy names; a descriptive name is resolved into its legacy name first. The
+        // execution mode of the job is not known here, so the load interval gets the lowest minimum of the modes and
+        // the job checks it again against its own mode.
+        Map<String, String> jobProperties =
+                RoutineLoadPropertyNames.resolve(this.jobProperties, RoutineLoadExecutionMode.COORDINATED);
         // Kept beside the legacy values so the job reports the descriptive name. An older FE replaying this change
         // applies the legacy values and keeps these entries as plain job properties.
         analyzedJobProperties.putAll(RoutineLoadPropertyNames.descriptiveValues(jobProperties));
@@ -246,12 +251,20 @@ public class AlterRoutineLoadStmt extends DdlStmt {
         }
 
         if (jobProperties.containsKey(CreateRoutineLoadStmt.MAX_BATCH_INTERVAL_SEC_PROPERTY)) {
+            // the lowest minimum of the execution modes; the job checks the minimum of its own mode
+            long minLoadIntervalSecond = RoutineLoadExecutionMode.COORDINATED.getMinLoadIntervalSecond();
             long maxBatchIntervalS = Util.getLongPropertyOrDefault(
                     jobProperties.get(CreateRoutineLoadStmt.MAX_BATCH_INTERVAL_SEC_PROPERTY),
-                    -1, CreateRoutineLoadStmt.MAX_BATCH_INTERVAL_PRED,
-                    CreateRoutineLoadStmt.MAX_BATCH_INTERVAL_SEC_PROPERTY + " should >= 5");
+                    -1, v -> v >= minLoadIntervalSecond,
+                    CreateRoutineLoadStmt.MAX_BATCH_INTERVAL_SEC_PROPERTY + " should >= " + minLoadIntervalSecond);
             analyzedJobProperties.put(CreateRoutineLoadStmt.MAX_BATCH_INTERVAL_SEC_PROPERTY,
                     String.valueOf(maxBatchIntervalS));
+        }
+
+        if (jobProperties.containsKey(RoutineLoadExecutionMode.PROPERTY)) {
+            analyzedJobProperties.put(RoutineLoadExecutionMode.PROPERTY,
+                    RoutineLoadExecutionMode.parse(jobProperties.get(RoutineLoadExecutionMode.PROPERTY))
+                            .toPropertyValue());
         }
 
         if (jobProperties.containsKey(CreateRoutineLoadStmt.MAX_BATCH_ROWS_PROPERTY)) {

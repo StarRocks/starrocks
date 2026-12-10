@@ -67,9 +67,15 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -91,6 +97,7 @@ import static com.starrocks.thrift.TPaimonOverwriteMode.APPEND;
 import static com.starrocks.thrift.TPaimonOverwriteMode.DYNAMIC;
 import static com.starrocks.thrift.TPaimonOverwriteMode.FULL;
 import static com.starrocks.thrift.TPaimonOverwriteMode.STATIC;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -377,7 +384,8 @@ public class PaimonWriteMetadataTest {
         metadata.finishSink(DB, TABLE, List.of(producer), null, operation, null);
 
         assertEquals(List.of("refresh " + CATALOG + "." + DB + "." + TABLE + "[]",
-                CATALOG + "." + DB + "." + TABLE + "@" + Config.paimon_commit_invalidate_other_fe_timeout_ms), invalidated);
+                CATALOG + "." + DB + "." + TABLE + "@" + Config.external_table_commit_invalidate_other_fe_timeout_ms),
+                invalidated);
         assertEquals(1, snapshotWhenAsked.size());
         assertTrue(snapshotWhenAsked.get(0) > before, "asked before the commit was published");
     }
@@ -567,7 +575,7 @@ public class PaimonWriteMetadataTest {
                 info -> info.setRow_count(-1),
                 info -> info.setRow_count(1),
                 info -> info.setSerializer_version(11),
-                info -> info.setSerializer_version(13),
+                info -> info.setSerializer_version(14),
                 info -> info.setCommit_messages(new byte[3]),
                 info -> info.setCommit_messages(ByteBuffer.allocate(4).putInt(-1).array()),
                 info -> info.setCommit_messages(ByteBuffer.allocate(4).putInt(Integer.MAX_VALUE).array()),
@@ -896,6 +904,127 @@ public class PaimonWriteMetadataTest {
         for (String path : paths) {
             assertEquals(expected, nativeTable().fileIO().exists(new Path(path)), path);
         }
+    }
+
+    @Test
+    public void testRollingUpgradeV13PayloadWithWireVersion12PublishesAndAborts() throws Exception {
+        try (InputStream v12Fixture = getClass().getResourceAsStream("/paimon/public-v0.3.0-commit-v12.base64");
+                InputStream v13Fixture = getClass().getResourceAsStream("/paimon/public-v0.4.0-commit-v13.base64")) {
+            assertNotNull(v12Fixture);
+            assertNotNull(v13Fixture);
+            byte[] v12Single =
+                    Base64.getMimeDecoder().decode(new String(v12Fixture.readAllBytes(), StandardCharsets.US_ASCII));
+            byte[] v13Single =
+                    Base64.getMimeDecoder().decode(new String(v13Fixture.readAllBytes(), StandardCharsets.US_ASCII));
+            assertArrayEquals(v13Single, convertV12SingleMessageToV13(v12Single));
+        }
+
+        createTarget();
+        seed(row(1, "one", 10));
+        long initialSnapshot = latestSnapshot().id();
+
+        PaimonSinkExtra publishOp = operation(APPEND, Map.of(), "rolling_publish");
+        TSinkCommitInfo publishReport = report(publishOp, PRODUCER, prepare(row(2, "two", 20)));
+        publishReport.getPaimon_commit_info().setSerializer_version(12);
+        publishReport.getPaimon_commit_info().setCommit_messages(
+                convertV12MessageListToV13(publishReport.getPaimon_commit_info().getCommit_messages()));
+        completeProducerReports(publishOp, List.of(publishReport));
+        metadata.finishSink(DB, TABLE, List.of(publishReport), null, publishOp, null);
+        assertPublishedAfter(publishOp, initialSnapshot);
+        assertEquals(List.of("1|one|10", "2|two|20"), freshRows());
+
+        long afterPublish = latestSnapshot().id();
+        PaimonSinkExtra abortOp = operation(APPEND, Map.of(), "rolling_abort");
+        TSinkCommitInfo abortReport = report(abortOp, PRODUCER, prepare(row(3, "three", 30)));
+        abortReport.getPaimon_commit_info().setSerializer_version(12);
+        abortReport.getPaimon_commit_info().setCommit_messages(
+                convertV12MessageListToV13(abortReport.getPaimon_commit_info().getCommit_messages()));
+        List<String> abortedFiles = abortReport.getPaimon_commit_info().getOwned_files();
+        assertFilesExist(abortedFiles, true);
+        metadata.abortSink(DB, TABLE, List.of(abortReport), abortOp, null);
+        assertEquals(ABORTED, abortOp.getPublicationState());
+        assertFilesExist(abortedFiles, false);
+        assertEquals(afterPublish, latestSnapshot().id());
+        assertEquals(List.of("1|one|10", "2|two|20"), freshRows());
+    }
+
+    private static byte[] convertV12MessageListToV13(byte[] listBytes) throws IOException {
+        ByteBuffer in = ByteBuffer.wrap(listBytes);
+        int count = in.getInt();
+        ByteArrayOutputStream out = new ByteArrayOutputStream(listBytes.length + 16 * count);
+        out.write(ByteBuffer.allocate(Integer.BYTES).putInt(count).array());
+        assertEquals(1, count);
+        byte[] single = new byte[in.remaining()];
+        in.get(single);
+        out.write(convertV12SingleMessageToV13(single));
+        return out.toByteArray();
+    }
+
+    private static byte[] convertV12SingleMessageToV13(byte[] msg) throws IOException {
+        ByteBuffer in = ByteBuffer.wrap(msg);
+        ByteArrayOutputStream out = new ByteArrayOutputStream(msg.length + 16);
+        int partitionSize = in.getInt();
+        byte[] partitionBytes = new byte[partitionSize];
+        in.get(partitionBytes);
+        int bucket = in.getInt();
+        byte hasTotalBuckets = in.get();
+        Integer totalBuckets = hasTotalBuckets != 0 ? in.getInt() : null;
+
+        out.write(ByteBuffer.allocate(Integer.BYTES).putInt(partitionSize).array());
+        out.write(partitionBytes);
+        out.write(ByteBuffer.allocate(Integer.BYTES).putInt(bucket).array());
+        out.write(hasTotalBuckets);
+        if (totalBuckets != null) {
+            out.write(ByteBuffer.allocate(Integer.BYTES).putInt(totalBuckets).array());
+        }
+
+        // Convert the 6 DataFileMeta lists (newFiles, deletedFiles, changelogFiles, compactBefore,
+        // compactAfter, compactChangelog) interleaved with empty data index lists (slots 3 and 4).
+        for (int listIdx = 0; listIdx < 8; listIdx++) {
+            int cnt = in.getInt();
+            out.write(ByteBuffer.allocate(Integer.BYTES).putInt(cnt).array());
+            if (listIdx == 3 || listIdx == 4) {
+                assertEquals(0, cnt);
+                continue;
+            }
+            for (int i = 0; i < cnt; i++) {
+                int rowLen = in.getInt();
+                byte[] row = new byte[rowLen];
+                in.get(row);
+                byte[] upgraded = appendNullField20ToDataFileMetaRow(row);
+                out.write(ByteBuffer.allocate(Integer.BYTES).putInt(upgraded.length).array());
+                out.write(upgraded);
+            }
+        }
+        byte[] tail = new byte[in.remaining()];
+        in.get(tail);
+        out.write(tail);
+        return out.toByteArray();
+    }
+
+    private static byte[] appendNullField20ToDataFileMetaRow(byte[] row) {
+        final int fixedV12 = 8 + 20 * 8;
+        final int[] varFields = {0, 3, 4, 5, 6, 11, 14, 16, 17, 19};
+        byte[] out = new byte[row.length + 8];
+        System.arraycopy(row, 0, out, 0, fixedV12);
+        Arrays.fill(out, fixedV12, fixedV12 + 8, (byte) 0);
+        System.arraycopy(row, fixedV12, out, fixedV12 + 8, row.length - fixedV12);
+        // Bit 20 + 8 (HEADER_SIZE_IN_BITS=8) = bit 28 => byte 3, bit 4.
+        out[3] |= 0x10;
+        ByteBuffer le = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN);
+        for (int field : varFields) {
+            int byteIdx = (field + 8) / 8;
+            int bitIdx = (field + 8) % 8;
+            if ((out[byteIdx] & (1 << bitIdx)) == 0) {
+                long packed = le.getLong(8 + field * 8);
+                if ((packed & (1L << 63)) == 0) {
+                    long offset = packed >>> 32;
+                    long length = packed & 0xffffffffL;
+                    le.putLong(8 + field * 8, ((offset + 8L) << 32) | length);
+                }
+            }
+        }
+        return out;
     }
 
 

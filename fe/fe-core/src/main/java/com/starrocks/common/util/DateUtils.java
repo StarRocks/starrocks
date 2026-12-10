@@ -131,10 +131,10 @@ public class DateUtils {
      * then the generic MySQL-compatible parser. Constant folding must accept every string the BE
      * accepts, otherwise the cast stays in the plan and partition pruning is lost.
      * <p>
-     * One deliberate difference: the BE silently ignores characters it cannot parse
-     * (e.g. {@code '2026-11-18 12:00:00abc'}, or {@code '2026-11-18X12:00:00'} which it reads as a
-     * date only). This method rejects them, so such a cast is left to the BE instead of being folded.
-     * Fraction digits beyond the sixth are truncated like the BE does.
+     * One deliberate difference: the BE silently ignores some characters it cannot parse
+     * (e.g. {@code '2026-11-18 12:00:00abc'}). This method rejects them, so such a cast is left to the BE
+     * instead of being folded. Strings the BE casts to NULL (see {@link #isDateWithBadTimeSeparatorLikeBE})
+     * are rejected too. Fraction digits beyond the sixth are truncated like the BE does.
      */
     public static LocalDateTime parseDateTimeLikeBE(String str) {
         int begin = 0;
@@ -175,7 +175,7 @@ public class DateUtils {
                 timePos++;
             }
         } else {
-            // The BE returns the date alone here and drops the rest of the string.
+            // The BE returns NULL here, see isDateWithBadTimeSeparatorLikeBE.
             throw parseError(str, begin + 10);
         }
         if (timePos == end) {
@@ -214,6 +214,39 @@ public class DateUtils {
             return parseDateTimeGeneric(str, begin, end);
         }
         return LocalDateTime.of(year, month, day, hour, minute, second, micro * 1000);
+    }
+
+    /**
+     * Whether the BE casts {@code str} to NULL because a valid {@code YYYY-MM-DD} prefix is followed by
+     * something other than {@code 'T'} or spaces, e.g. {@code '2026-11-18X12:00:00'} or {@code '2026-11-18abc'}
+     * ({@code date::from_string_to_datetime} in be/src/types/time_types.cpp).
+     */
+    public static boolean isDateWithBadTimeSeparatorLikeBE(String str) {
+        int begin = 0;
+        int end = str.length();
+        while (begin < end && isSpaceLikeBE(str.charAt(begin))) {
+            begin++;
+        }
+        while (begin < end && isSpaceLikeBE(str.charAt(end - 1))) {
+            end--;
+        }
+        if (end - begin <= 10) {
+            return false;
+        }
+        // The BE reads UTF-8 bytes: positions only match when the prefix up to the separator is ASCII.
+        for (int i = begin; i <= begin + 10; i++) {
+            if (str.charAt(i) >= 128) {
+                return false;
+            }
+        }
+        if (!isDateFastPath(str, begin)) {
+            return false;
+        }
+        if (!isValidDate(digitsValue(str, begin, 4), digitsValue(str, begin + 5, 2), digitsValue(str, begin + 8, 2))) {
+            return false;
+        }
+        char sep = str.charAt(begin + 10);
+        return sep != 'T' && !isSpaceLikeBE(sep);
     }
 
     // Port of BE date::from_string. Fields: year, month, day, hour, minute, second, microsecond.

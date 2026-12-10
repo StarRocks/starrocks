@@ -16,11 +16,11 @@ package com.starrocks.connector.iceberg;
 
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.IcebergTable;
+import com.starrocks.common.Config;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.connector.ConnectorProperties;
 import com.starrocks.connector.ConnectorType;
 import com.starrocks.connector.HdfsEnvironment;
-import com.starrocks.connector.iceberg.cost.IcebergFileStats;
 import com.starrocks.connector.iceberg.hive.IcebergHiveCatalog;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.OptimizerFactory;
@@ -28,7 +28,8 @@ import com.starrocks.sql.optimizer.base.ColumnRefFactory;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
-import org.apache.commons.lang3.reflect.FieldUtils;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsDeadline;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
@@ -100,7 +101,6 @@ class IcebergGeoColumnStatisticsTest {
     void testGeoBounds(Type shapeType, int firstVersion, int secondVersion) throws Exception {
         boolean nested = shapeType.isStructType();
         BaseTable table = writeTable(shapeType, firstVersion, secondVersion);
-        int geoId = table.schema().findField(nested ? "shape.point" : "shape").fieldId();
         List<Column> columns = IcebergApiConverter.toFullSchemas(table.schema());
         IcebergTable srTable = new IcebergTable(1, table.name(), CATALOG, "resource_name", "test_db",
                 table.name(), "", columns, table, new HashMap<>());
@@ -120,7 +120,6 @@ class IcebergGeoColumnStatisticsTest {
                         assertEquals(Double.POSITIVE_INFINITY, geo.getMaxValue());
                         assertEquals(ColumnStatistic.StatisticType.ESTIMATE, geo.getType());
                         assertEquals(nested ? 0.0 : 0.5, geo.getNullsFraction());
-                        assertFileStatistics(metadata, geoId, nested);
                     },
                     // The stats requests for SELECT id and SELECT count(*) omit the geo column.
                     () -> assertIdBounds(planStatistics(newMetadata(executor), srTable, Map.of(id, columns.get(0)))
@@ -138,29 +137,21 @@ class IcebergGeoColumnStatisticsTest {
         assertEquals(0.0, id.getNullsFraction());
     }
 
-    private static void assertFileStatistics(IcebergMetadata metadata, int shapeId, boolean nested)
-            throws IllegalAccessException {
-        // Verify the retained GEO counts and sizes alongside the absence of GEO bounds.
-        Object provider = FieldUtils.readField(metadata, "statisticProvider", true);
-        Map<?, ?> aggregates = (Map<?, ?>) FieldUtils.readField(provider, "icebergFileStatistics", true);
-        assertEquals(1, aggregates.size());
-        IcebergFileStats stats = (IcebergFileStats) aggregates.values().iterator().next();
-        assertFalse(stats.getMinValues().containsKey(shapeId));
-        assertFalse(stats.getMaxValues().containsKey(shapeId));
-        assertEquals(4, stats.getRecordCount());
-        assertEquals(2L, stats.getNullCounts().get(shapeId));
-        if (!nested) {
-            assertEquals(4, stats.getColumnSizeRecordCount(shapeId));
-        }
-        assertTrue(stats.getColumnSizes().get(shapeId) > 0);
-    }
-
     private static Statistics planStatistics(IcebergMetadata metadata, IcebergTable table,
                                              Map<ColumnRefOperator, Column> columns) {
         OptimizerContext context = OptimizerFactory.mockContext(new ColumnRefFactory());
         context.getSessionVariable().setEnableIcebergColumnStatistics(true);
         TvrTableSnapshot snapshot = TvrTableSnapshot.of(Optional.of(table.getNativeTable().currentSnapshot().snapshotId()));
-        Statistics statistics = metadata.getTableStatistics(context, table, columns, null, null, -1, snapshot);
+        // the file-level source; no limit, as these manifests are in no cache
+        long budget = Config.external_scan_stats_planning_budget_ms;
+        Config.external_scan_stats_planning_budget_ms = -1;
+        Statistics statistics;
+        try {
+            statistics = metadata.planFileStatistics(new ScanStatsRequest(context, CATALOG, table, columns, List.of(),
+                    null, -1, snapshot)).collect(ScanStatsDeadline.NONE);
+        } finally {
+            Config.external_scan_stats_planning_budget_ms = budget;
+        }
         assertEquals(4.0, statistics.getOutputRowCount());
         return statistics;
     }

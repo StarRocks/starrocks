@@ -16,6 +16,8 @@ package com.starrocks.catalog;
 
 import com.google.common.collect.Lists;
 import com.starrocks.connector.iceberg.IcebergApiConverter;
+import com.starrocks.qe.SessionVariable;
+import com.starrocks.sql.analyzer.AstToSQLBuilder;
 import com.starrocks.sql.ast.TableRelation;
 import mockit.Expectations;
 import mockit.Mocked;
@@ -33,8 +35,19 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class IcebergViewTest {
+
+    @Test
+    public void testTryUrlDecodeInTrinoDefinition() {
+        SessionVariable session = new SessionVariable();
+        session.setSqlDialect("trino");
+        IcebergView view = new IcebergView(1L, "iceberg_catalog", "sales", "test_view", Collections.emptyList(),
+                "select coalesce(try(url_decode(file_name)), file_name) from files", null, "sales", "test", null);
+        String sql = AstToSQLBuilder.toSQL(view.doGetQueryStatement(session));
+        assertTrue(sql.contains("try_url_decode"), sql);
+    }
 
     private IcebergView newView(String defaultCatalogName, String defaultDbName) {
         return new IcebergView(1L, "iceberg_catalog", "sales", "test_view",

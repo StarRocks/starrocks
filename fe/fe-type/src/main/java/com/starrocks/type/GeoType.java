@@ -41,6 +41,19 @@ public class GeoType extends ScalarType {
         return descriptor;
     }
 
+    @Override
+    public String toSql(int depth) {
+        if (getPrimitiveType() == PrimitiveType.GEOMETRY && descriptor != null) {
+            return "GEOMETRY('" + SqlStringEscaper.escapeSingleQuoted(descriptor.crs()) + "')";
+        }
+        return super.toSql(depth);
+    }
+
+    @Override
+    public String toString() {
+        return toSql();
+    }
+
     /** Creates a GEOGRAPHY type in {@code crs} with spherical edges. */
     public static GeoType createGeographyType(String crs) {
         return new GeoType(PrimitiveType.GEOGRAPHY, GeoTypeDescriptor.geography(crs));

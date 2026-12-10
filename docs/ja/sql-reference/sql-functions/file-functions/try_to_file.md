@@ -13,6 +13,8 @@ import Experimental from '../../../_assets/commonMarkdown/_experimental.mdx'
 
 [to_file](to_file.md) と同じフィールド、型、検証ルールを使用して一時的な FILE を構築します。フィールド値が無効な行だけが NULL になり、他の行には影響しません。
 
+この関数は v4.2.1 以降でサポートされています。
+
 ## 構文
 
 ```sql

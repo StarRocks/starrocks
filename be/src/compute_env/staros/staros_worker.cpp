@@ -107,15 +107,25 @@ absl::Status StarOSWorker::add_shard(const ShardInfo& shard) {
     // Copied before taking the lock, so the lock only covers the map update.
     ShardInfoDetails details(shard);
     absl::Status st;
+    std::optional<int64_t> newer_kept_version;
     const bool inserted = _shards.lazy_emplace_l(
             shard.id,
             [&](ShardInfoDetails& existing) {
                 const auto& old_info = existing.shard_info;
-                if (old_info.path_info.has_fs_info() && shard.path_info.has_fs_info() &&
-                    old_info.path_info.fs_info().version() < shard.path_info.fs_info().version()) {
-                    st = invalidate_fs(old_info);
-                    if (!st.ok()) {
+                if (old_info.path_info.has_fs_info() && shard.path_info.has_fs_info()) {
+                    const int64_t kept_version = old_info.path_info.fs_info().version();
+                    const int64_t version = shard.path_info.fs_info().version();
+                    // The storage version of a shard only goes up, but a delivery built before a storage update can
+                    // arrive after the one built after it. Keep the newer storage.
+                    if (version < kept_version) {
+                        newer_kept_version = kept_version;
                         return;
+                    }
+                    if (kept_version < version) {
+                        st = invalidate_fs(old_info);
+                        if (!st.ok()) {
+                            return;
+                        }
                     }
                 }
                 existing = std::move(details);
@@ -126,6 +136,14 @@ absl::Status StarOSWorker::add_shard(const ShardInfo& shard) {
             });
     if (!st.ok()) {
         return st;
+    }
+    if (newer_kept_version.has_value()) {
+        LOG_EVERY_N(INFO, 100) << "Ignore shard info of shard " << shard.id << " with storage version "
+                               << shard.path_info.fs_info().version() << ", older than the kept version "
+                               << *newer_kept_version;
+        // Nothing changed here; the listener is notified as for any delivery.
+        on_add_shard_event(shard.id);
+        return absl::OkStatus();
     }
     {
         // The owner's copy supersedes any borrowed one.
@@ -482,10 +500,19 @@ absl::StatusOr<std::shared_ptr<fslib::FileSystem>> StarOSWorker::get_shard_files
     if (!fs_or.ok()) {
         return fs_or.status();
     }
+    TEST_SYNC_POINT("StarOSWorker::get_shard_filesystem:built");
     // could be possibly shards removed or fs get created during unlock-lock
+    bool storage_changed = false;
     const bool installed = _shards.modify_if(id, [&](ShardInfoDetails& details) {
         fs = lookup_fs_cache(details.fs_cache_key);
         if (fs != nullptr) {
+            return;
+        }
+        // Attach it only if the shard info still has the storage it was built for. `add_shard` may have replaced the
+        // shard info meanwhile, and a filesystem of the old storage would then be served to every later lookup under
+        // a hash code starmgr finds correct, so nothing would repair it.
+        if (!same_storage(details.shard_info, shard_info)) {
+            storage_changed = true;
             return;
         }
         // A replaced key goes out with `fs_or`, after the lock.
@@ -493,6 +520,13 @@ absl::StatusOr<std::shared_ptr<fslib::FileSystem>> StarOSWorker::get_shard_files
     });
     if (installed && fs != nullptr) {
         return fs;
+    }
+    if (storage_changed) {
+        // Build one for the current storage instead, with the lock released. Let go of the rejected one's cache key
+        // first: unless something else holds it, its cache entry goes with it.
+        fs_or->first.reset();
+        LOG(INFO) << "Storage of shard " << id << " changed while its filesystem was built, rebuild it";
+        return get_shard_filesystem(id, conf);
     }
     return fs_or->second;
 }

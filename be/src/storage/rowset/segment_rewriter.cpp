@@ -2,18 +2,28 @@
 
 #include "segment_rewriter.h"
 
+#include <algorithm>
+
 #include "base/container/raw_container.h"
 #include "base/path/filesystem_util.h"
+#include "base/simd/simd.h"
 #include "base/string/slice.h"
 #include "base/testutil/sync_point.h"
+#include "column/binary_column.h"
 #include "column/chunk.h"
 #include "column/chunk_factory.h"
+#include "column/chunk_schema_helper.h"
 #include "column/column.h"
+#include "column/column_helper.h"
+#include "column/nullable_column.h"
 #include "column/schema.h"
 #include "fs/fs.h"
 #include "fs/fs_factory.h"
 #include "gen_cpp/segment.pb.h"
+#include "gutil/casts.h"
+#include "gutil/strings/fastmem.h"
 #include "platform/key_cache.h"
+#include "runtime/current_thread.h"
 #include "storage/chunk_helper.h"
 #include "storage/lake/types_fwd.h"
 #include "storage/pk_vector_chunk_size.h"
@@ -74,6 +84,7 @@ static void record_rewrite_vector_index_ids(const SegmentWriter& writer, std::ve
 
 Status SegmentRewriter::rewrite_partial_update(const FileInfo& src, FileInfo* dest,
                                                const std::shared_ptr<const TabletSchema>& tschema,
+                                               const std::shared_ptr<FlatJsonConfig>& flat_json_config,
                                                std::vector<uint32_t>& column_ids, MutableColumns& columns,
                                                uint32_t segment_id, const FooterPointerPB& partial_rowset_footer,
                                                SegmentFileMark segment_file_mark,
@@ -117,6 +128,7 @@ Status SegmentRewriter::rewrite_partial_update(const FileInfo& src, FileInfo* de
     RETURN_IF_ERROR(copy_segment_bytes(rfile.get(), wfile.get(), 0, remaining));
 
     SegmentWriterOptions opts;
+    opts.flat_json_config = flat_json_config;
     opts.segment_file_mark = std::move(segment_file_mark);
     // Direct how vector indexes on the rewritten columns are produced. Shared-data sync mode
     // passes location-provider-resolved .vi paths so the SegmentWriter writes them at the
@@ -174,10 +186,10 @@ Filter SegmentRewriter::build_owned_selection(size_t source_row_base, size_t num
 
 Status SegmentRewriter::rewrite_partial_update_owned_only(
         const FileInfo& src, SegmentFileInfo* dest, const std::shared_ptr<const TabletSchema>& tschema,
-        const std::vector<uint32_t>& resolved_column_ids, MutableColumns& resolved_columns, const Filter& owned,
-        uint32_t emitted_rowid_base, uint32_t segment_id, const FooterPointerPB& partial_rowset_footer,
-        SegmentFileMark segment_file_mark, RewriteVectorIndexOptions vector_index_opts,
-        std::vector<int64_t>* out_vector_index_ids) {
+        const std::shared_ptr<FlatJsonConfig>& flat_json_config, const std::vector<uint32_t>& resolved_column_ids,
+        MutableColumns& resolved_columns, const Filter& owned, uint32_t emitted_rowid_base, uint32_t segment_id,
+        const FooterPointerPB& partial_rowset_footer, SegmentFileMark segment_file_mark,
+        RewriteVectorIndexOptions vector_index_opts, std::vector<int64_t>* out_vector_index_ids) {
     RETURN_ERROR_IF_FALSE(resolved_column_ids.size() == resolved_columns.size(),
                           "resolved column ids and columns disagree");
     // An empty mask is legitimate and means the iterator emitted nothing: every row of the source
@@ -274,6 +286,7 @@ Status SegmentRewriter::rewrite_partial_update_owned_only(
 
     ASSIGN_OR_RETURN(auto wfile, fs->new_writable_file(wopts, dest->path));
     SegmentWriterOptions opts;
+    opts.flat_json_config = flat_json_config;
     opts.segment_file_mark = std::move(segment_file_mark);
     opts.vector_index_file_paths = std::move(vector_index_opts.file_paths);
     opts.defer_vector_index_build = vector_index_opts.defer_build;
@@ -305,6 +318,7 @@ Status SegmentRewriter::rewrite_partial_update_owned_only(
 
 Status SegmentRewriter::rewrite_auto_increment(const std::string& src_path, const std::string& dest_path,
                                                const TabletSchemaCSPtr& tschema,
+                                               const std::shared_ptr<FlatJsonConfig>& flat_json_config,
                                                AutoIncrementPartialUpdateState& auto_increment_partial_update_state,
                                                std::vector<uint32_t>& column_ids, MutableColumns* columns,
                                                SegmentFileMark segment_file_mark) {
@@ -390,6 +404,7 @@ Status SegmentRewriter::rewrite_auto_increment(const std::string& src_path, cons
     }
 
     SegmentWriterOptions opts;
+    opts.flat_json_config = flat_json_config;
     opts.segment_file_mark = std::move(segment_file_mark);
     SegmentWriter writer(std::move(wfile), segment_id, tschema, opts);
     RETURN_IF_ERROR(writer.init(full_column_ids, true));
@@ -409,6 +424,7 @@ Status SegmentRewriter::rewrite_auto_increment(const std::string& src_path, cons
 // increment column, and rewrite the full segment file through SegmentWriter.
 Status SegmentRewriter::rewrite_auto_increment_lake(
         const FileInfo& src, SegmentFileInfo* dest, const TabletSchemaCSPtr& tschema,
+        const std::shared_ptr<FlatJsonConfig>& flat_json_config,
         starrocks::lake::AutoIncrementPartialUpdateState& auto_increment_partial_update_state,
         const std::vector<uint32_t>& unmodified_column_ids, MutableColumns* unmodified_column_data,
         const starrocks::lake::Tablet* tablet, RewriteVectorIndexOptions vector_index_opts,
@@ -528,6 +544,7 @@ Status SegmentRewriter::rewrite_auto_increment_lake(
     // column writers here, so unlike rewrite_partial_update the inline (sync) vector index build
     // covers the whole schema; see RewriteVectorIndexOptions for the shared-data/-nothing split.
     SegmentWriterOptions opts;
+    opts.flat_json_config = flat_json_config;
     opts.vector_index_file_paths = std::move(vector_index_opts.file_paths);
     opts.defer_vector_index_build = vector_index_opts.defer_build;
     opts.vector_index_build_threshold = vector_index_opts.build_threshold;
@@ -554,6 +571,185 @@ Status SegmentRewriter::rewrite_auto_increment_lake(
         dest->num_rows = static_cast<int64_t>(num_rows);
         dest->dropped_unowned_rows = true;
     }
+    return Status::OK();
+}
+
+// Zero-pads every non-NULL value of the CHAR column |column| to the column's length and leaves every NULL cell
+// empty. ChunkHelper::padding_char_column() gives a NULL cell the full length too, which no reader needs: the
+// indexes skip a NULL row, and a scan returns NULL whatever bytes the row holds. The merged columns of a segment of
+// new keys hold the NULL cells of a column the load omits in no bytes, so padding them would take length x rows
+// bytes per CHAR column; rewrite_partial_update() writes such cells empty as well.
+static void pad_non_null_char_values(const TabletSchemaCSPtr& tschema, const Field& field, Column* column) {
+    const size_t num_rows = column->size();
+    auto* binary = down_cast<BinaryColumn*>(ColumnHelper::get_data_column(column));
+    const uint8_t* null_data = nullptr;
+    size_t num_nulls = 0;
+    if (field.is_nullable() && column->has_null()) {
+        null_data = down_cast<NullableColumn*>(column)->null_column()->get_data().data();
+        num_nulls = SIMD::count_nonzero(null_data, num_rows);
+    }
+    // Looked up by name, as ChunkHelper::padding_char_column() does.
+    const uint64_t len = tschema->column(tschema->field_index(field.name())).length();
+    const uint64_t final_offset = len * (num_rows - num_nulls);
+
+    auto new_binary = BinaryColumn::create();
+    auto& new_offset = new_binary->get_offset();
+    auto& new_bytes = new_binary->get_bytes();
+    new_offset.resize_uninitialized(num_rows + 1, final_offset);
+    new_bytes.assign(final_offset, 0);
+
+    const auto& bytes = binary->get_bytes();
+    binary->get_offset().visit_storage([&](const auto& offsets) {
+        uint64_t to = 0;
+        for (size_t i = 0; i < num_rows; ++i) {
+            if (null_data != nullptr && null_data[i] != 0) {
+                continue;
+            }
+            const size_t size = std::min<uint64_t>(len, offsets[i + 1] - offsets[i]);
+            strings::memcpy_inlined(new_bytes.data() + to, bytes.data() + offsets[i], size);
+            to += len;
+        }
+    });
+    new_offset.visit_storage([&](auto& offsets) {
+        using OffsetValue = typename std::decay_t<decltype(offsets)>::value_type;
+        uint64_t end = 0;
+        offsets[0] = 0;
+        for (size_t i = 0; i < num_rows; ++i) {
+            if (null_data == nullptr || null_data[i] == 0) {
+                end += len;
+            }
+            offsets[i + 1] = static_cast<OffsetValue>(end);
+        }
+    });
+
+    if (field.is_nullable()) {
+        auto* nullable_column = down_cast<NullableColumn*>(column);
+        auto null_column = NullColumn::static_pointer_cast(std::move(*nullable_column->null_column()).mutate());
+        auto new_column = NullableColumn::create(std::move(new_binary), std::move(null_column));
+        new_column->swap_column(*column);
+    } else {
+        new_binary->swap_column(*column);
+    }
+}
+
+// FLEXIBLE-on-ROW masked full-row rewrite. See the header for the contract. Assembles a COMPLETE
+// chunk = KEY columns (read from the |src| .upt segment) + the caller-merged value columns, and
+// writes a fresh full segment through column writers over the whole schema.
+Status SegmentRewriter::rewrite_full_row_lake(const FileInfo& src, FileInfo* dest, const TabletSchemaCSPtr& tschema,
+                                              const std::shared_ptr<FlatJsonConfig>& flat_json_config,
+                                              const std::vector<uint32_t>& value_column_ids,
+                                              MutableColumns& value_columns, uint32_t segment_id,
+                                              const starrocks::lake::Tablet* tablet,
+                                              RewriteVectorIndexOptions vector_index_opts,
+                                              std::vector<int64_t>* out_vector_index_ids) {
+    if (value_column_ids.size() != value_columns.size()) {
+        return Status::InternalError("rewrite_full_row_lake: value_column_ids/value_columns length mismatch");
+    }
+
+    ASSIGN_OR_RETURN(auto fs, FileSystemFactory::CreateSharedFromString(dest->path));
+
+    // The non-key value columns are supplied by the caller (the masked merge). The complement -- read
+    // from the .upt src segment -- is exactly the KEY columns. (Auto-increment + flexible is rejected
+    // upstream, so there is no auto-increment column to special-case here.)
+    std::set<ColumnId> value_column_id_set(value_column_ids.begin(), value_column_ids.end());
+    std::vector<ColumnId> key_column_ids;
+    for (ColumnId i = 0, sz = tschema->num_columns(); i < sz; ++i) {
+        if (value_column_id_set.count(i) == 0) {
+            key_column_ids.emplace_back(i);
+        }
+    }
+    Schema key_schema = ChunkHelper::convert_schema(tschema, key_column_ids);
+
+    size_t footer_size_hint = 16 * 1024;
+    auto tablet_mgr = tablet->tablet_mgr();
+    // not fill data and meta cache
+    auto fill_cache = false;
+    LakeIOOptions lake_io_opts{.fill_data_cache = fill_cache, .buffer_size = -1};
+    ASSIGN_OR_RETURN(auto segment,
+                     tablet_mgr->load_segment(src, segment_id, &footer_size_hint, lake_io_opts, fill_cache, tschema));
+    uint32_t num_rows = segment->num_rows();
+
+    auto key_chunk_shared_ptr = ChunkFactory::new_chunk(key_schema, num_rows);
+    auto read_chunk = key_chunk_shared_ptr.get();
+
+    SegmentReadOptions seg_options;
+    OlapReaderStatistics stats;
+    seg_options.fs = fs;
+    seg_options.stats = &stats;
+    seg_options.chunk_size = num_rows;
+    seg_options.temporary_data = true;
+
+    // Read the KEY columns from the (partial) .upt segment file generated by this import task.
+    ASSIGN_OR_RETURN(auto itr, segment->new_iterator(key_schema, seg_options));
+    RETURN_IF_ERROR(itr->get_next(read_chunk));
+    if (UNLIKELY(read_chunk->num_rows() != num_rows)) {
+        LOG(ERROR) << "rewrite_full_row_lake: unexpected row number. expected=" << num_rows
+                   << " real=" << read_chunk->num_rows();
+        return Status::InternalError("rewrite_full_row_lake: unexpected row count");
+    }
+    itr->close();
+
+    // The value columns are in upsert/physical row order, the SAME order the .upt key columns were
+    // read in. Assert equal length so a key/value misalignment can never silently corrupt rows.
+    if (!value_columns.empty() && value_columns[0] != nullptr && UNLIKELY(value_columns[0]->size() != num_rows)) {
+        LOG(ERROR) << "rewrite_full_row_lake: value column row count " << value_columns[0]->size()
+                   << " != .upt row count " << num_rows;
+        return Status::InternalError("rewrite_full_row_lake: value/key row count mismatch");
+    }
+
+    WritableFileOptions wopts{.sync_on_close = true, .mode = FileSystem::CREATE_OR_OPEN_WITH_TRUNCATE};
+    if (!src.encryption_meta.empty()) {
+        ASSIGN_OR_RETURN(wopts.encryption_info, KeyCache::instance().unwrap_encryption_meta(src.encryption_meta));
+        dest->encryption_meta = src.encryption_meta;
+    }
+    ASSIGN_OR_RETURN(auto wfile, fs->new_writable_file(wopts, dest->path));
+
+    auto schema = tschema->schema();
+    auto chunk = ChunkFactory::new_chunk(*schema, num_rows);
+
+    // Splice: key columns from the .upt read, value columns from the caller's masked merge.
+    size_t key_column_index = 0;
+    size_t value_column_index = 0;
+    for (ColumnId i = 0, sz = tschema->num_columns(); i < sz; ++i) {
+        if (value_column_id_set.count(i) > 0) {
+            chunk->get_column_by_index(i).reset(std::move(value_columns[value_column_index]));
+            ++value_column_index;
+        } else {
+            chunk->get_column_by_index(i).swap(read_chunk->get_column_by_index(key_column_index));
+            ++key_column_index;
+        }
+    }
+
+    // A CHAR column is stored zero-padded to its length, and a predicate probes the column's bloom filter and
+    // bitmap index with the padded value. The values this load wrote were read back from its .upt segment, whose
+    // decoder strips the padding, so restore it before the column writers build the pages and the indexes. It is
+    // done in place, one column at a time, and only for non-NULL values: see pad_non_null_char_values().
+    for (auto index : ChunkSchemaHelper::get_char_field_indexes(*schema)) {
+        TRY_CATCH_BAD_ALLOC(
+                pad_non_null_char_values(tschema, *schema->field(index), chunk->get_column_raw_ptr_by_index(index)));
+    }
+    TEST_SYNC_POINT_CALLBACK("SegmentRewriter::rewrite_full_row_lake:padded", chunk.get());
+
+    // Write a complete segment file. All columns go through column writers here, so (like
+    // rewrite_auto_increment_lake) the inline (sync) vector index build covers the whole schema, and a
+    // JSON column's physical form is re-derived here from the table's own config.
+    SegmentWriterOptions opts;
+    opts.flat_json_config = flat_json_config;
+    opts.vector_index_file_paths = std::move(vector_index_opts.file_paths);
+    opts.defer_vector_index_build = vector_index_opts.defer_build;
+    opts.vector_index_build_threshold = vector_index_opts.build_threshold;
+    SegmentWriter writer(std::move(wfile), segment_id, tschema, opts);
+    RETURN_IF_ERROR(writer.init());
+
+    uint64_t index_size = 0;
+    uint64_t segment_file_size;
+    RETURN_IF_ERROR(writer.append_chunk(*chunk));
+    RETURN_IF_ERROR(writer.finalize_columns(&index_size));
+    TEST_ERROR_POINT("SegmentRewriter::rewrite_full_row_lake");
+    RETURN_IF_ERROR(writer.finalize_footer(&segment_file_size));
+
+    record_rewrite_vector_index_ids(writer, out_vector_index_ids);
+    dest->size = segment_file_size;
     return Status::OK();
 }
 

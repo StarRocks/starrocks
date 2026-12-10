@@ -294,9 +294,10 @@ class GeoMetadataPersistenceTest {
             assertEquals(decimal, view.getColumn("n").getType());
             assertEquals(expected, queryType("SELECT g FROM v" + i));
             assertCatalogType(expected, view.getColumn("g").getType(), legacy);
-            assertEquals("g", sql.show("DESCRIBE v" + i).get(0).get(0));
-            assertEquals(expected.toSql().toLowerCase(Locale.ROOT),
-                    sql.show("DESCRIBE v" + i).get(0).get(1).toLowerCase(Locale.ROOT));
+            List<String> description = sql.show("DESCRIBE v" + i).get(0);
+            assertEquals("g", description.get(0));
+            String describedType = legacy ? expected.getPrimitiveType().name() : expected.toSql();
+            assertEquals(describedType.toLowerCase(Locale.ROOT), description.get(1).toLowerCase(Locale.ROOT));
             assertTrue(sql.show("SHOW CREATE VIEW v" + i).get(0).get(1).contains(view.getDDLViewDef()));
             for (boolean global : List.of(false, true)) {
                 Function function = function(i, global);

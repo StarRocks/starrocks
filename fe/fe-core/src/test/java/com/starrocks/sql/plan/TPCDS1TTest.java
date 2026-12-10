@@ -268,6 +268,44 @@ public class TPCDS1TTest extends TPCDS1TTestBase {
     }
 
     @Test
+    public void testInnerToSemiKeepsBroadcastOfSmallOutputSide() throws Exception {
+        // item is filtered to a few hundred rows and the fact table is only used to filter it. A semi join would
+        // keep item on the build side, so it could not be broadcast and the fact table would be shuffled; the
+        // inner join broadcasts item and pushes its runtime filter into the fact table scan.
+        String[][] cases = { {Q37, "cs_item_sk"}, {Q82, "ss_item_sk"} };
+        for (String[] c : cases) {
+            String plan = getFragmentPlan(c[0]);
+            Assertions.assertEquals("INNER JOIN (BROADCAST)", joinTypeOf(plan, c[1] + " = 1: i_item_sk"), plan);
+            // date_dim is the small filtering side, so it still becomes a broadcast semi join.
+            Assertions.assertEquals("LEFT SEMI JOIN (BROADCAST)", joinTypeOf(plan, "= 27: d_date_sk"), plan);
+        }
+
+        // When the fact table could be broadcast too, the semi join loses nothing, so the rewrite still applies.
+        long limit = connectContext.getSessionVariable().getBroadcastRowCountLimit();
+        try {
+            connectContext.getSessionVariable().setBroadcastRowCountLimit(10_000_000_000L);
+            String plan = getFragmentPlan(Q37);
+            Assertions.assertTrue(joinTypeOf(plan, "cs_item_sk = 1: i_item_sk").contains("SEMI JOIN"), plan);
+        } finally {
+            connectContext.getSessionVariable().setBroadcastRowCountLimit(limit);
+        }
+    }
+
+    private static String joinTypeOf(String plan, String conjunct) {
+        String[] lines = plan.split("\n");
+        for (int i = 0; i < lines.length; i++) {
+            if (lines[i].contains("equal join conjunct") && lines[i].contains(conjunct)) {
+                for (int j = i - 1; j >= 0; j--) {
+                    if (lines[j].contains("join op: ")) {
+                        return lines[j].substring(lines[j].indexOf("join op: ") + "join op: ".length()).trim();
+                    }
+                }
+            }
+        }
+        return "";
+    }
+
+    @Test
     public void testQ38() throws Exception {
         testAllInlineCTE(Q38);
     }

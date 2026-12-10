@@ -88,6 +88,25 @@ public final class ConnectorMetadataCache {
     private ConnectorMetadataCache() {
     }
 
+    // Planning may observe a miss before another scan publishes a complete entry. Installing a placeholder must
+    // not replace that entry (or a load in flight). These operations also support the plain caches used by tests.
+    public static <K, V> void putIfAbsent(Cache<K, V> cache, K key, V value) {
+        if (cache instanceof ScopedCache<?, ?> scoped) {
+            scoped.store.putIfAbsent(scoped.scope, scoped.kind, key, value);
+        } else {
+            cache.asMap().putIfAbsent(key, value);
+        }
+    }
+
+    // Remove only the exact entry the caller inspected, without comparing or walking its file collection.
+    public static <K, V> void invalidateIfSame(Cache<K, V> cache, K key, V expected) {
+        if (cache instanceof ScopedCache<?, ?> scoped) {
+            scoped.store.invalidateIfSame(scoped.scope, scoped.kind, key, expected);
+        } else {
+            cache.asMap().computeIfPresent(key, (k, current) -> current == expected ? null : current);
+        }
+    }
+
     static double globalRatio(Kind kind) {
         return switch (kind) {
             case DATA_FILES -> Config.iceberg_data_file_cache_global_memory_ratio;
@@ -229,6 +248,21 @@ public final class ConnectorMetadataCache {
 
         public void put(String scope, Kind kind, Object key, Object value) {
             cache.put(new Key(scope, kind, key), value);
+        }
+
+        private void putIfAbsent(String scope, Kind kind, Object key, Object value) {
+            async.asMap().putIfAbsent(new Key(scope, kind, key), CompletableFuture.completedFuture(value));
+        }
+
+        private void invalidateIfSame(String scope, Kind kind, Object key, Object expected) {
+            Key scopedKey = new Key(scope, kind, key);
+            CompletableFuture<Object> future = async.asMap().get(scopedKey);
+            // Never join a load: a completed future's value cannot change, and removing that same future is atomic
+            // with a concurrent publication. CompletableFuture equality is identity, not collection equality.
+            if (future != null && future.isDone() && !future.isCompletedExceptionally()
+                    && future.getNow(null) == expected) {
+                async.asMap().remove(scopedKey, future);
+            }
         }
 
         public void invalidate(String scope, Kind kind, Object key) {

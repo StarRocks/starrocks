@@ -197,20 +197,27 @@ public class ExternalStatsPartialCollectTest extends PlanTestNoneDBBase {
 
     @Test
     public void testColumnGroupsOfOnePartitionFailIndependently() throws Exception {
-        // 4 columns at parallelism 1 split into 2 groups of 2, so each partition is scanned twice. Failing
-        // the second group of the first partition must not evict that partition from the first group's
-        // columns: their rows for it were written and are correct.
-        List<String> columnNames = Lists.newArrayList("c1", "c2", "c3", "par_col");
-        List<Type> types = Lists.newArrayList(com.starrocks.type.IntegerType.INT, com.starrocks.type.StringType.STRING,
-                com.starrocks.type.StringType.STRING, com.starrocks.type.StringType.STRING);
-        RecordingJob job = new RecordingJob(partitions(100), columnNames, types, Set.of(1));
+        // Column groups are a property of the cte shape; the agg shape scans every column at once.
+        String savedShape = Config.connector_table_analyze_collect_sql_shape;
+        Config.connector_table_analyze_collect_sql_shape = "cte";
+        try {
+            // 4 columns at parallelism 1 split into 2 groups of 2, so each partition is scanned twice. Failing
+            // the second group of the first partition must not evict that partition from the first group's
+            // columns: their rows for it were written and are correct.
+            List<String> columnNames = Lists.newArrayList("c1", "c2", "c3", "par_col");
+            List<Type> types = Lists.newArrayList(com.starrocks.type.IntegerType.INT, com.starrocks.type.StringType.STRING,
+                    com.starrocks.type.StringType.STRING, com.starrocks.type.StringType.STRING);
+            RecordingJob job = new RecordingJob(partitions(100), columnNames, types, Set.of(1));
 
-        job.runCollectPhases(connectContext, newAnalyzeStatus(), 1L);
+            job.runCollectPhases(connectContext, newAnalyzeStatus(), 1L);
 
-        Assertions.assertEquals(100, job.getCollectedPartitionsHashByColumn().get("c1").size());
-        Assertions.assertEquals(100, job.getCollectedPartitionsHashByColumn().get("c2").size());
-        Assertions.assertEquals(99, job.getCollectedPartitionsHashByColumn().get("c3").size());
-        Assertions.assertEquals(99, job.getCollectedPartitionsHashByColumn().get("par_col").size());
+            Assertions.assertEquals(100, job.getCollectedPartitionsHashByColumn().get("c1").size());
+            Assertions.assertEquals(100, job.getCollectedPartitionsHashByColumn().get("c2").size());
+            Assertions.assertEquals(99, job.getCollectedPartitionsHashByColumn().get("c3").size());
+            Assertions.assertEquals(99, job.getCollectedPartitionsHashByColumn().get("par_col").size());
+        } finally {
+            Config.connector_table_analyze_collect_sql_shape = savedShape;
+        }
     }
 
     @Test

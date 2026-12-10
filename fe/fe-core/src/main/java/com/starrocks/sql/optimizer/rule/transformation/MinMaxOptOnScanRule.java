@@ -90,6 +90,12 @@ public class MinMaxOptOnScanRule extends TransformationRule {
             if (!(table.isUnPartitioned() || table.isAllPartitionColumnsAlwaysIdentity())) {
                 return false;
             }
+            // The read spec is not enough: files written under an older spec (month(c) before identity(c)) hold
+            // many values of a grouping key.
+            if (!table.isUnPartitioned() && !groupingKeys.stream()
+                    .allMatch(key -> table.isIdentityPartitionColumnInAllSpecs(key.getName()))) {
+                return false;
+            }
         }
 
         // predicate of aggregation may only reference identity partition columns

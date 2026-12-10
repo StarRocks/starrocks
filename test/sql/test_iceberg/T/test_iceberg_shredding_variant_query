@@ -281,10 +281,10 @@ WHERE city IN ('city_1', 'city_3')
   AND get_variant_int(data, '$.profile.metrics.views') > 115
 ORDER BY id;
 
--- Cleanup environment
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_shredding_variant_query/${uuid0}/ > /dev/null
-
+-- Cleanup: drop the tables before removing their storage. The hadoop catalog keeps the metadata under the
+-- warehouse, so a drop after the removal fails once the table is no longer cached in the FE.
 drop table test_shredding_variant force;
 drop table test_noshredding_variant force;
+shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_shredding_variant_query/${uuid0}/ > /dev/null
 set catalog default_catalog;
 drop catalog iceberg_shredding_test_${uuid0};

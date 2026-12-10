@@ -320,7 +320,7 @@ Merge Commit 支持同步和异步两种模式。每种模式都有其优缺点�
 
 - Merge Commit 仅支持将**同质**加载请求合并到单个数据库和表中。“同质”表示 Stream Load 参数相同，包括：通用参数、JSON 格式参数、CSV 格式参数、`opt_properties` 和 Merge Commit 参数。
 - 对于加载 CSV 格式的数据，您必须确保每行以行分隔符结束。不支持 `skip_header`。
-- 不支持 Arrow 格式。开启 Merge Commit 的 Arrow 格式请求会被拒绝。
+- 不支持 Arrow 格式。自 v4.2.1 起，开启 Merge Commit 的 Arrow 格式请求会被拒绝。
 - 服务器会自动生成事务的标签。如果指定，它们将被忽略。
 - Merge Commit 将多个加载请求合并为一个事务。如果一个请求包含数据质量问题，事务中的所有请求都将失败。
 

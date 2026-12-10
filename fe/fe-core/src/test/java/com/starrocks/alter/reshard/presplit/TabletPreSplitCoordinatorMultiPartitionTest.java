@@ -111,6 +111,7 @@ public class TabletPreSplitCoordinatorMultiPartitionTest {
     private long savedConfigReshardTargetSize;
     private int savedConfigReshardMaxSplitCount;
     private long savedConfigReshardMinSplitSize;
+    private long savedConfigPreSplitTargetSize;
 
     @BeforeEach
     public void setUp() {
@@ -118,12 +119,15 @@ public class TabletPreSplitCoordinatorMultiPartitionTest {
         savedConfigReshardTargetSize = Config.tablet_reshard_target_size;
         savedConfigReshardMaxSplitCount = Config.tablet_reshard_max_split_count;
         savedConfigReshardMinSplitSize = Config.tablet_reshard_min_split_size;
+        savedConfigPreSplitTargetSize = Config.tablet_pre_split_target_size;
         Config.tablet_reshard_target_size = 50L * DebugUtil.MEGABYTE;
         Config.tablet_reshard_max_split_count = 1024;
         // These tests exercise per-partition K selection and orchestration at MB scale, not the
         // min-split-size bound (covered in TabletPreSplitCoordinatorTest). Disable it (1 byte) so
         // compute-node alignment still drives K as the assertions below expect.
         Config.tablet_reshard_min_split_size = 1L;
+        // 0 follows tablet_reshard_target_size, so the pre-split floor does not depend on the default.
+        Config.tablet_pre_split_target_size = 0L;
 
         // Wire a fresh PARTITIONS_TOTAL counter; MetricRepo.init() is not run inside unit
         // tests so the static field is otherwise null and a hasInit=true bump would NPE.
@@ -162,6 +166,7 @@ public class TabletPreSplitCoordinatorMultiPartitionTest {
         Config.tablet_reshard_target_size = savedConfigReshardTargetSize;
         Config.tablet_reshard_max_split_count = savedConfigReshardMaxSplitCount;
         Config.tablet_reshard_min_split_size = savedConfigReshardMinSplitSize;
+        Config.tablet_pre_split_target_size = savedConfigPreSplitTargetSize;
     }
 
     @ParameterizedTest
@@ -567,6 +572,107 @@ public class TabletPreSplitCoordinatorMultiPartitionTest {
             assertSkippedReason(outcome, SkipReason.TABLE_NOT_NORMAL);
             factory.verify(() -> SplitTabletJobFactory.forExternalBoundaries(any(), any(), any()),
                     never());
+        }
+    }
+
+    @Test
+    public void aPartitionBelowTheFloorIsSkippedBeforePreCreate() throws Exception {
+        Config.tablet_reshard_min_split_size = 20L * DebugUtil.MEGABYTE;
+        long floor = TabletPreSplitCoordinator.preSplitFloorBytes(table);
+        Assertions.assertEquals(40L * DebugUtil.MEGABYTE, floor);
+        installExistingPartition("pFloor", 11_001L, 21_001L, 0L);
+        installExistingPartition("pUnknown", 11_002L, 21_002L, 0L);
+
+        List<PartitionSamples> entries = List.of(
+                missingEntry("pSmall", mock(AddPartitionClause.class), 100, floor - 1),
+                existingEntry("pFloor", 11_001L, 21_001L, 100, floor),
+                existingEntry("pUnknown", 11_002L, 21_002L, 100, 0L));
+
+        TabletReshardJob combinedJob = mock(TabletReshardJob.class);
+        AtomicInteger addPartitionsCalls = new AtomicInteger();
+
+        try (MockedStatic<GlobalStateMgr> gsm = mockGlobalStateMgrWithCustomMetastore(
+                (db, name, c) -> addPartitionsCalls.incrementAndGet());
+                MockedStatic<SplitTabletJobFactory> factory = Mockito.mockStatic(SplitTabletJobFactory.class);
+                MockedConstruction<Locker> ignored = noopLockerCtor()) {
+            ArgumentCaptor<Map<Long, List<TabletRange>>> mapCaptor = mapCaptor();
+            factory.when(() -> SplitTabletJobFactory.forExternalBoundaries(
+                    eq(database), eq(table), mapCaptor.capture())).thenReturn(combinedJob);
+
+            PreSplitOutcome outcome = TabletPreSplitCoordinator.submitForPartitionsCombined(
+                    database, table, entries, 3, freshConnectContext(), null, Set.of());
+
+            PreSplitOutcome.SubmittedCombined combined =
+                    Assertions.assertInstanceOf(PreSplitOutcome.SubmittedCombined.class, outcome);
+            Assertions.assertEquals(0, addPartitionsCalls.get());
+            Assertions.assertEquals(Set.of(21_001L, 21_002L), mapCaptor.getValue().keySet());
+            Assertions.assertEquals(3, combined.perPartitionResults().size());
+            assertSkippedReason(combined.perPartitionResults().get(0), SkipReason.INPUT_TOO_SMALL);
+            Assertions.assertInstanceOf(PreSplitOutcome.Submitted.class, combined.perPartitionResults().get(1));
+            Assertions.assertInstanceOf(PreSplitOutcome.Submitted.class, combined.perPartitionResults().get(2));
+        }
+    }
+
+    @Test
+    public void everyPartitionBelowTheFloorSkipsTheLoadAsInputTooSmall() throws Exception {
+        Config.tablet_reshard_min_split_size = 20L * DebugUtil.MEGABYTE;
+        long floor = TabletPreSplitCoordinator.preSplitFloorBytes(table);
+        MetricRepo.hasInit = true;
+        long baseline = MetricRepo.COUNTER_TABLET_PRE_SPLIT_ELIGIBILITY_SKIPPED
+                .getMetric("input_too_small").getValue();
+        installExistingPartition("p1", 11_001L, 21_001L, 0L);
+        installExistingPartition("p2", 11_002L, 21_002L, 0L);
+
+        List<PartitionSamples> entries = List.of(
+                existingEntry("p1", 11_001L, 21_001L, 100, floor - 1),
+                existingEntry("p2", 11_002L, 21_002L, 100, floor - 1));
+
+        try (MockedStatic<GlobalStateMgr> gsm = mockGlobalStateMgrWithMgrs(null);
+                MockedStatic<SplitTabletJobFactory> factory = Mockito.mockStatic(SplitTabletJobFactory.class);
+                MockedConstruction<Locker> ignored = noopLockerCtor()) {
+            PreSplitOutcome outcome = TabletPreSplitCoordinator.submitForPartitionsCombined(
+                    database, table, entries, 3, freshConnectContext(), null, Set.of());
+
+            assertSkippedReason(outcome, SkipReason.INPUT_TOO_SMALL);
+            factory.verify(() -> SplitTabletJobFactory.forExternalBoundaries(any(), any(), any()), never());
+            Assertions.assertEquals(baseline + 2L, MetricRepo.COUNTER_TABLET_PRE_SPLIT_ELIGIBILITY_SKIPPED
+                    .getMetric("input_too_small").getValue().longValue());
+        }
+    }
+
+    @Test
+    public void aStaleEstimateBelowTheFloorIsStillPlanned() throws Exception {
+        // Both partitions estimate one byte under the floor. Only pStale's estimate is marked as possibly
+        // older than its source's latest load, so only pStale is planned.
+        Config.tablet_reshard_min_split_size = 20L * DebugUtil.MEGABYTE;
+        long floor = TabletPreSplitCoordinator.preSplitFloorBytes(table);
+        MetricRepo.hasInit = true;
+        long baseline = MetricRepo.COUNTER_TABLET_PRE_SPLIT_ELIGIBILITY_SKIPPED
+                .getMetric("input_too_small").getValue();
+        installExistingPartition("pStale", 11_001L, 21_001L, 0L);
+        installExistingPartition("pCurrent", 11_002L, 21_002L, 0L);
+
+        List<PartitionSamples> entries = List.of(
+                existingEntry("pStale", 11_001L, 21_001L, 100, floor - 1).withEstimateMayBeStale(),
+                existingEntry("pCurrent", 11_002L, 21_002L, 100, floor - 1));
+
+        try (MockedStatic<GlobalStateMgr> gsm = mockGlobalStateMgrWithMgrs(null);
+                MockedStatic<SplitTabletJobFactory> factory = Mockito.mockStatic(SplitTabletJobFactory.class);
+                MockedConstruction<Locker> ignored = noopLockerCtor()) {
+            ArgumentCaptor<Map<Long, List<TabletRange>>> mapCaptor = mapCaptor();
+            factory.when(() -> SplitTabletJobFactory.forExternalBoundaries(
+                    eq(database), eq(table), mapCaptor.capture())).thenReturn(mock(TabletReshardJob.class));
+
+            PreSplitOutcome outcome = TabletPreSplitCoordinator.submitForPartitionsCombined(
+                    database, table, entries, 3, freshConnectContext(), null, Set.of());
+
+            PreSplitOutcome.SubmittedCombined combined =
+                    Assertions.assertInstanceOf(PreSplitOutcome.SubmittedCombined.class, outcome);
+            Assertions.assertEquals(Set.of(21_001L), mapCaptor.getValue().keySet());
+            Assertions.assertInstanceOf(PreSplitOutcome.Submitted.class, combined.perPartitionResults().get(0));
+            assertSkippedReason(combined.perPartitionResults().get(1), SkipReason.INPUT_TOO_SMALL);
+            Assertions.assertEquals(baseline + 1L, MetricRepo.COUNTER_TABLET_PRE_SPLIT_ELIGIBILITY_SKIPPED
+                    .getMetric("input_too_small").getValue().longValue());
         }
     }
 

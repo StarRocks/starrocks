@@ -472,9 +472,13 @@ std::pair<bool, bool> date::from_string_to_datetime(const char* date_str, size_t
         }
     }
 
-    // If no valid separator or not enough chars for time part
-    if (time_ptr == nullptr || (end - time_ptr) == 0) {
-        // Return date-only when no time separator exists or separator has no following characters
+    // Anything other than 'T' or spaces after the date is not a datetime. Treating it as date-only
+    // would silently drop the time part, e.g. '2026-11-18X12:00:00' -> '2026-11-18 00:00:00'.
+    if (time_ptr == nullptr) {
+        return {false, false};
+    }
+    if ((end - time_ptr) == 0) {
+        // Return date-only when the separator has no following characters, e.g. '2026-11-18T'
         return {true, true};
     } else if ((end - time_ptr) < 8) {
         // try to parse with generic parser

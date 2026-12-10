@@ -129,9 +129,10 @@ FROM test_noshredding
 WHERE get_variant_int(data, '$.id') > 1000
 ORDER BY vid;
 
--- Cleanup
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_parquet_lazy_materialization/${uuid0}/ > /dev/null
+-- Cleanup: drop the tables before removing their storage. The hadoop catalog keeps the metadata under the
+-- warehouse, so a drop after the removal fails once the table is no longer cached in the FE.
 drop table test_shredding force;
 drop table test_noshredding force;
+shell: ossutil64 rm -rf oss://${oss_bucket}/test_parquet_lazy_materialization/${uuid0}/ > /dev/null
 set catalog default_catalog;
 drop catalog iceberg_lazy_test_${uuid0};

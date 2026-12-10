@@ -346,16 +346,16 @@ ORDER BY id;
 -- result:
 1003	city_3	130
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_shredding_variant_query/${uuid0}/ > /dev/null
--- result:
-0
-
--- !result
 drop table test_shredding_variant force;
 -- result:
 -- !result
 drop table test_noshredding_variant force;
 -- result:
+-- !result
+shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_shredding_variant_query/${uuid0}/ > /dev/null
+-- result:
+0
+
 -- !result
 set catalog default_catalog;
 -- result:
