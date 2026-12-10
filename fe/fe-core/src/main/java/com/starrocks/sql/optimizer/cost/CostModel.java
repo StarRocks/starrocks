@@ -431,15 +431,9 @@ public class CostModel {
                     if (outputSize > broadcastMemThreshold) {
                         result = result.multiplyBy(broadcastMemExceededPenaltyFactor);
                     }
-<<<<<<< HEAD
-                    LOG.debug("beNum: {}, execNodeNumber: {}, outputSize: {}, execMemLimit: {}, " +
+                    LOG.debug("beNum: {}, execNodeNumber: {}, outputSize: {}, broadcastMemThreshold: {}, " +
                                     "broadcastMemExceededPenaltyFactor: {}.",
-                            beNum, execNodeNumber, outputSize, sessionVariable.getMaxExecMemByte(),
-=======
-                    LOG.debug("beNum: {}, aliveBeNum: {}, outputSize: {}, broadcastMemThreshold: {}, " +
-                                    "broadcastMemExceededPenaltyFactor: {}.",
-                            beNum, aliveBackendNumber, outputSize, broadcastMemThreshold,
->>>>>>> 4256d45 ([Enhancement] Decouple broadcast penalty from `exec_mem_limit` (#80856))
+                            beNum, execNodeNumber, outputSize, broadcastMemThreshold,
                             broadcastMemExceededPenaltyFactor);
                     break;
                 case SHUFFLE:
