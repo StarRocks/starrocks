@@ -264,6 +264,9 @@ OLAP_SCAN Operator 负责从 StarRocks 内表中读取数据。
 | RuntimeFilterEvalTime | 在 Parquet Reader 内部对已解码数据行求值 Join Runtime Filter 所花费的时间。 |
 | RuntimeFilterInputRows | 进入 Parquet Reader Join Runtime Filter 求值的行数。 |
 | RuntimeFilterOutputRows | 通过 Parquet Reader Join Runtime Filter 求值的行数。与 `RuntimeFilterInputRows` 差距越大，说明在物化 Lazy 列之前过滤掉的行越多。 |
+| ParquetVariantTypedOnlyRows | 通过仅读取 typed_value 的快速路径读取的 VARIANT 列行数。该路径只读取所请求的 Shredded 字段，不读取 metadata 和基础 payload。直接从 Shredded 字段读取的虚拟列（typed leaf 直读）不计入该值。 |
+| ParquetVariantFastPathFallbackRows | 在所请求的 Shredded 字段中发现 fallback 值，因而需要连同 metadata 和基础 payload 重新读取的批次所含的 VARIANT 列行数。此类批次只计入该指标，不计入 `ParquetVariantBasePayloadRows`。 |
+| ParquetVariantBasePayloadRows | 因快速路径不适用于当前查询（例如读取整个 VARIANT 值）而连同 metadata 和基础 payload 一起读取的 VARIANT 列行数。 |
 | ScanRangesPrunedByPartitionValue | 因 identity 分区值被谓词或已到达的 Join Runtime Filter 过滤，而在读取前被跳过的 Scan Range 数量。 |
 | ScanRangesPrunedByFileStats | 根据 Iceberg Manifest 中的文件级 min/max 值判断没有任何行能满足谓词或已到达的 Runtime Filter（Join 或 Top-N），而在打开数据文件前被跳过的 Scan Range 数量。仅适用于 Parquet 和 ORC 文件。自 v4.2.1 起支持。 |
 | PaimonFSAppIOCount | Paimon 文件系统适配层收到的有效读请求次数，为顺序读、位置读和异步读次数之和。 |
