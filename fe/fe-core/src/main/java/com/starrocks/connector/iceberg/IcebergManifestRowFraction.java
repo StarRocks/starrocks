@@ -14,7 +14,6 @@
 
 package com.starrocks.connector.iceberg;
 
-import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.PartitionField;
@@ -25,14 +24,12 @@ import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.expressions.NamedReference;
 import org.apache.iceberg.expressions.Projections;
 import org.apache.iceberg.expressions.UnboundPredicate;
-import org.apache.iceberg.transforms.Transform;
 import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -49,10 +46,10 @@ import java.util.Set;
  * in full, and a field the predicate does not bound, or a manifest without usable summaries, keeps a fraction of 1:
  * the estimate only moves towards the rows the predicate can select, never below them for an evenly spread table.
  *
- * <p>The filter is only the range comparisons the optimizer drops from its selectivity ({@link #isRangeComparison}),
- * on a source column that is ordered in every spec, so a comparison is accounted for exactly once. Several fields of
- * one source column (year(ts) and day(ts)) bound the same rows, so a source column contributes its narrowest share;
- * shares of different columns multiply.
+ * <p>The filter is only the range comparisons the optimizer drops from its selectivity
+ * ({@link IcebergPartitionPredicates#isRangeComparison}), on a source column that is ordered in every spec, so a
+ * comparison is accounted for exactly once. Several fields of one source column (year(ts) and day(ts)) bound the
+ * same rows, so a source column contributes its narrowest share; shares of different columns multiply.
  */
 public final class IcebergManifestRowFraction {
     // Per spec id, the projected [lower, upper] bound per partition field position, in the partition value domain.
@@ -64,7 +61,7 @@ public final class IcebergManifestRowFraction {
         if (filter == null || filter.op() == Expression.Operation.TRUE) {
             return;
         }
-        Set<Integer> orderedSources = orderedSourcesInEverySpec(specs.values());
+        Set<Integer> orderedSources = IcebergPartitionPredicates.orderedSourcesInEverySpec(specs.values());
         for (Map.Entry<Integer, PartitionSpec> entry : specs.entrySet()) {
             Map<Integer, long[]> bounds = projectedBounds(entry.getValue(), filter, orderedSources);
             if (!bounds.isEmpty()) {
@@ -114,33 +111,6 @@ public final class IcebergManifestRowFraction {
         return fraction;
     }
 
-    /** Whether a range on this field's source column narrows the extrapolated share: a time transform field. */
-    public static boolean isOrderedField(PartitionField field) {
-        Transform<?, ?> transform = field.transform();
-        if (transform.isIdentity()) {
-            return false;
-        }
-        String name = transform.toString();
-        return name.equals("year") || name.equals("month") || name.equals("day") || name.equals("hour");
-    }
-
-    /** A comparison the optimizer drops from its selectivity: a bare column {@code <, <=, >, >=} a constant. */
-    public static boolean isRangeComparison(ScalarOperator conjunct) {
-        if (!(conjunct instanceof BinaryPredicateOperator binary) || !binary.getChild(0).isColumnRef()
-                || !binary.getChild(1).isConstant()) {
-            return false;
-        }
-        switch (binary.getBinaryType()) {
-            case LT:
-            case LE:
-            case GT:
-            case GE:
-                return true;
-            default:
-                return false;
-        }
-    }
-
     /**
      * The filter to extrapolate from: the range comparisons among the conjuncts, each converted strictly as the
      * optimizer does when it decides to drop it from its selectivity (an ambiguous bound, such as a local time in a
@@ -151,7 +121,7 @@ public final class IcebergManifestRowFraction {
         ScalarOperatorToIcebergExpr converter = new ScalarOperatorToIcebergExpr();
         Expression filter = null;
         for (ScalarOperator conjunct : conjuncts) {
-            if (!isRangeComparison(conjunct)) {
+            if (!IcebergPartitionPredicates.isRangeComparison(conjunct)) {
                 continue;
             }
             Expression converted = converter.convertStrict(List.of(conjunct), context);
@@ -160,24 +130,6 @@ public final class IcebergManifestRowFraction {
             }
         }
         return filter;
-    }
-
-    private static Set<Integer> orderedSourcesInEverySpec(Iterable<PartitionSpec> specs) {
-        Set<Integer> result = null;
-        for (PartitionSpec spec : specs) {
-            Set<Integer> sources = new HashSet<>();
-            for (PartitionField field : spec.fields()) {
-                if (isOrderedField(field)) {
-                    sources.add(field.sourceId());
-                }
-            }
-            if (result == null) {
-                result = sources;
-            } else {
-                result.retainAll(sources);
-            }
-        }
-        return result == null ? Set.of() : result;
     }
 
     private static Map<Integer, long[]> projectedBounds(PartitionSpec spec, Expression filter,
@@ -195,7 +147,8 @@ public final class IcebergManifestRowFraction {
         Map<String, Integer> positions = new HashMap<>();
         List<PartitionField> fields = spec.fields();
         for (int i = 0; i < fields.size(); i++) {
-            if (isOrderedField(fields.get(i)) && orderedSources.contains(fields.get(i).sourceId())) {
+            if (IcebergPartitionPredicates.isOrderedField(fields.get(i))
+                    && orderedSources.contains(fields.get(i).sourceId())) {
                 positions.put(fields.get(i).name(), i);
             }
         }

@@ -195,14 +195,14 @@ public class IcebergManifestRowFractionTest {
         ColumnRefOperator id = new ColumnRefOperator(1, IntegerType.INT, "id", true);
         ConstantOperator seven = ConstantOperator.createInt(7);
         for (BinaryType type : List.of(BinaryType.LT, BinaryType.LE, BinaryType.GT, BinaryType.GE)) {
-            Assertions.assertTrue(IcebergManifestRowFraction.isRangeComparison(
+            Assertions.assertTrue(IcebergPartitionPredicates.isRangeComparison(
                     new BinaryPredicateOperator(type, id, seven)), type.toString());
         }
-        Assertions.assertFalse(IcebergManifestRowFraction.isRangeComparison(
+        Assertions.assertFalse(IcebergPartitionPredicates.isRangeComparison(
                 new BinaryPredicateOperator(BinaryType.EQ, id, seven)));
         // a function of the column, e.g. year(ts) = 2025, keeps its own selectivity
         CallOperator year = new CallOperator("year", IntegerType.INT, List.of(id));
-        Assertions.assertFalse(IcebergManifestRowFraction.isRangeComparison(
+        Assertions.assertFalse(IcebergPartitionPredicates.isRangeComparison(
                 new BinaryPredicateOperator(BinaryType.GE, year, seven)));
     }
 

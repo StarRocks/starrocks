@@ -22,6 +22,8 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.statistics.scan.CollectedFreshnessRule;
+import com.starrocks.sql.optimizer.statistics.scan.DeclineReason;
 import com.starrocks.sql.optimizer.statistics.scan.PartitionRowsEstimate;
 
 import java.util.ArrayList;
@@ -226,9 +228,9 @@ public final class PartitionAnalyzedRows {
     }
 
     /**
-     * The rows the handled conjuncts leave, or null when the per-partition rows cannot answer: no conjunct is
-     * handled, no handled column has a usable summary, a bound reaches into partitions the table has but ANALYZE has
-     * not seen, or no analyzed partition matches.
+     * The rows the handled conjuncts leave, or a declined estimate when the per-partition rows cannot answer: no
+     * conjunct is handled, no handled column has a usable summary, a bound reaches into partitions the table has but
+     * ANALYZE has not seen, or no analyzed partition matches.
      *
      * <p>A handled column is used only when its summary covers the analyzed partitions in full (it adds up to the
      * column's row count, which a SAMPLE analysis of a column's values does not) and covers the same partitions as
@@ -253,16 +255,10 @@ public final class PartitionAnalyzedRows {
     }
 
     /**
-     * {@link #estimate(List, Set, Map, Map, Map, double)} that also knows what the table version holds beyond the
-     * version ANALYZE read, as the table format tells it for the columns used.
-     * <ul>
-     *   <li>{@link TableChangesSince#isUnchanged() unchanged}: no partition was added since ANALYZE, so a bound past
-     *       or between the analyzed partitions selects nothing more, and a table partitioned by several columns can
-     *       be answered (otherwise a partition added inside every column's analyzed values would go unnoticed).</li>
-     *   <li>{@link TableChangesSince#appendedRows() appended}: a bound that may reach a partition ANALYZE has not seen,
-     *       and still meets the table's current range, adds the appended rows (an upper bound of what it can select
-     *       there) to the analyzed partitions' share.</li>
-     * </ul>
+     * {@link #estimate(List, Set, Map, Map, Map, double)} that also reports what the table version holds beyond the
+     * version ANALYZE read, as the table format tells it for the columns used. The rows are those of the analyzed
+     * partitions only: what to make of the rows written since is {@link CollectedFreshnessRule}'s to decide, from the
+     * {@link PartitionRowsEstimate.AnalyzedPartitionFreshness} reported with them.
      *
      * @param changesSince what the table holds beyond the ANALYZE of the given (lower-cased) columns
      */
@@ -281,15 +277,15 @@ public final class PartitionAnalyzedRows {
             }
         }
         if (constraints.isEmpty()) {
-            return null;
+            return PartitionRowsEstimate.declined(DeclineReason.NOT_APPLICABLE);
         }
         constraints = mergeConstraints(constraints);
         if (constraints == null) {
-            return null;
+            return PartitionRowsEstimate.declined(DeclineReason.NOT_APPLICABLE);
         }
         Map<String, ConnectorPartitionSummary> summaries = usableSummaries(constraints, stats, scanRowCount);
         if (summaries.isEmpty()) {
-            return null;
+            return PartitionRowsEstimate.declined(DeclineReason.NO_PARTITION_SUMMARY);
         }
         constraints = constraints.stream().filter(constraint -> summaries.containsKey(constraint.column))
                 .collect(Collectors.toList());
@@ -309,13 +305,14 @@ public final class PartitionAnalyzedRows {
             work += (long) points * summaries.get(constraint.column).size();
         }
         if (work > MAX_POINT_PARTITION_COMPARISONS) {
-            return null;
+            return PartitionRowsEstimate.declined(DeclineReason.OVER_BUDGET);
         }
         boolean unchanged = changes.isUnchanged();
-        long addedRows = changes.appendedRows();
         // one granule per column the table is partitioned by
-        if (granules.size() > 1 && !unchanged) {
-            return null;
+        boolean severalPartitionColumns = granules.size() > 1;
+        DeclineReason stale = CollectedFreshnessRule.declineReason(changes, severalPartitionColumns, false);
+        if (stale != null) {
+            return PartitionRowsEstimate.declined(stale);
         }
         boolean reachesUnanalyzed = false;
         if (!unchanged) {
@@ -328,9 +325,13 @@ public final class PartitionAnalyzedRows {
                     reachesUnanalyzed = true;
                 }
             }
-            // rows appended since can only be selected by a predicate that still meets the table's current range
-            if (reachesUnanalyzed && (addedRows <= 0 || !meetsTableRanges(constraints, tableRanges))) {
-                return null;
+            stale = CollectedFreshnessRule.declineReason(changes, severalPartitionColumns, reachesUnanalyzed);
+            if (stale != null) {
+                return PartitionRowsEstimate.declined(stale);
+            }
+            // rows written since can only be selected by a predicate that still meets the table's current range
+            if (reachesUnanalyzed && !meetsTableRanges(constraints, tableRanges)) {
+                return PartitionRowsEstimate.declined(DeclineReason.NO_MATCH);
             }
         }
 
@@ -357,14 +358,9 @@ public final class PartitionAnalyzedRows {
                 total += Math.max(rows, 1);
             }
         }
-        if (reachesUnanalyzed) {
-            total += addedRows;
-        }
-        if (total > 0) {
-            return new PartitionRowsEstimate(total, applied, covered, reachesUnanalyzed);
-        }
-        // no analyzed partition matches: with no write since ANALYZE, nothing else can either
-        return unchanged ? new PartitionRowsEstimate(1, applied, covered, false) : null;
+        return new PartitionRowsEstimate(total, applied, covered, false,
+                new PartitionRowsEstimate.AnalyzedPartitionFreshness(changes, reachesUnanalyzed,
+                        severalPartitionColumns));
     }
 
     /**

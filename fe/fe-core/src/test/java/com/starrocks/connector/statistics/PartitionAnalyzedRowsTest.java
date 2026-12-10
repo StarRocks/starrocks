@@ -23,6 +23,8 @@ import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
+import com.starrocks.sql.optimizer.statistics.scan.CollectedFreshnessRule;
+import com.starrocks.sql.optimizer.statistics.scan.DeclineReason;
 import com.starrocks.sql.optimizer.statistics.scan.PartitionRowsEstimate;
 import com.starrocks.type.DateType;
 import com.starrocks.type.IntegerType;
@@ -38,7 +40,6 @@ import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -86,11 +87,13 @@ public class PartitionAnalyzedRowsTest {
         if (estimate != null) {
             assertContract(conjuncts, estimate);
         }
-        return estimate;
+        return CollectedFreshnessRule.apply(estimate);
     }
 
+    // the rows as the policies take them: after what was written since ANALYZE is accounted for
     private static double rows(PartitionRowsEstimate estimate) {
-        return estimate == null ? Double.NaN : estimate.rows();
+        PartitionRowsEstimate fresh = CollectedFreshnessRule.apply(estimate);
+        return fresh == null ? Double.NaN : fresh.rows();
     }
 
     // What lets the optimizer skip exactly the applied conjuncts: each is a conjunct of the predicate (the same
@@ -177,8 +180,9 @@ public class PartitionAnalyzedRowsTest {
                 List.of(ge(TS, "2026-10-02T00:00:00"), lt(TS, "2026-10-03T00:00:00")), PARTITION_COLUMNS, stats,
                 Map.of(), Map.of("event_ts", DAY), Double.NaN));
         assertEquals(1000, inside, 2.0);
-        assertNull(PartitionAnalyzedRows.estimate(List.of(ge(TS, "2026-10-03T00:00:00")),
-                PARTITION_COLUMNS, stats, Map.of(), Map.of("event_ts", DAY), Double.NaN));
+        assertFalse(PartitionRowsEstimate.answers(CollectedFreshnessRule.apply(PartitionAnalyzedRows.estimate(
+                List.of(ge(TS, "2026-10-03T00:00:00")), PARTITION_COLUMNS, stats, Map.of(), Map.of("event_ts", DAY),
+                Double.NaN))));
     }
 
     @Test
@@ -360,9 +364,9 @@ public class PartitionAnalyzedRowsTest {
         assertEquals(30, est(List.of(bigint(BinaryType.GE, 1), bigint(BinaryType.LE, 2)),
                 byColumn("tenant_id", stats(adjacent, 30)), Map.of()), 0.5);
         // the scan already knows more rows than the summary holds (a column analyzed later)
-        assertNull(PartitionAnalyzedRows.estimate(
+        assertEquals(DeclineReason.NO_PARTITION_SUMMARY, CollectedFreshnessRule.apply(PartitionAnalyzedRows.estimate(
                 List.of(bigint(BinaryType.GE, 1), bigint(BinaryType.LE, 2)), PARTITION_COLUMNS,
-                byColumn("tenant_id", stats(adjacent, 30)), Map.of(), Map.of(), 1000));
+                byColumn("tenant_id", stats(adjacent, 30)), Map.of(), Map.of(), 1000)).declinedReason());
     }
 
     @Test
@@ -439,12 +443,19 @@ public class PartitionAnalyzedRowsTest {
         // an overwrite, a delete or no history: no answer
         assertTrue(Double.isNaN(estSince(List.of(ge(TS, "2026-10-03T00:00:00")), stats, grown, granules,
                 TableChangesSince.UNKNOWN)));
+        // and the source declines it before counting anything
+        assertEquals(DeclineReason.STALE_UNKNOWN, PartitionAnalyzedRows.estimate(List.of(ge(TS, "2026-10-03T00:00:00")),
+                PARTITION_COLUMNS, stats, grown, granules, Double.NaN, columns -> TableChangesSince.UNKNOWN)
+                .declinedReason());
         // the appended rows are not filtered by the applied conjuncts: the count as a whole is an estimate
-        assertTrue(PartitionAnalyzedRows.estimate(List.of(ge(TS, "2026-10-03T00:00:00")), PARTITION_COLUMNS, stats,
+        assertTrue(CollectedFreshnessRule.apply(PartitionAnalyzedRows.estimate(List.of(ge(TS, "2026-10-03T00:00:00")),
+                PARTITION_COLUMNS, stats, grown, granules, Double.NaN, columns -> appended)).rowsEstimated());
+        // the source itself never accounts for them
+        assertFalse(PartitionAnalyzedRows.estimate(List.of(ge(TS, "2026-10-03T00:00:00")), PARTITION_COLUMNS, stats,
                 grown, granules, Double.NaN, columns -> appended).rowsEstimated());
-        assertFalse(PartitionAnalyzedRows.estimate(List.of(ge(TS, "2026-10-02T00:00:00"),
+        assertFalse(CollectedFreshnessRule.apply(PartitionAnalyzedRows.estimate(List.of(ge(TS, "2026-10-02T00:00:00"),
                 lt(TS, "2026-10-03T00:00:00")), PARTITION_COLUMNS, stats, grown, granules, Double.NaN,
-                columns -> appended).rowsEstimated());
+                columns -> appended)).rowsEstimated());
     }
 
     @Test
@@ -466,6 +477,10 @@ public class PartitionAnalyzedRowsTest {
                 TableChangesSince.UNCHANGED), 0.5);
         // a (tenant, day) appended since may lie inside both columns' analyzed values: no answer
         assertTrue(Double.isNaN(estSince(tenant50, stats, Map.of(), granules, TableChangesSince.appended(60))));
+        // and the source does not count anything for a change the rule declines
+        assertEquals(DeclineReason.STALE_PARTITIONS, PartitionAnalyzedRows.estimate(tenant50, PARTITION_COLUMNS, stats,
+                Map.of(), granules, Double.NaN, columns -> TableChangesSince.appended(60)).declinedReason());
+        // anything else written since: a (tenant, day) may have been added inside both columns' analyzed values
         assertTrue(Double.isNaN(estSince(tenant50, stats, Map.of(), granules, TableChangesSince.UNKNOWN)));
     }
 

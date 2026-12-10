@@ -27,6 +27,7 @@ import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.Statistics;
+import com.starrocks.sql.optimizer.statistics.scan.DeclineReason;
 import com.starrocks.sql.optimizer.statistics.scan.PartitionRowsEstimate;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
@@ -102,15 +103,17 @@ class MetadataScanStatsSources implements ScanStatsSources {
         // ANALYZE statistics are those of the main branch's latest data: a Paimon read of another snapshot or branch
         // (any range other than the latest snapshot) may hold other rows in the same partitions
         if (table.isPaimonTable() && !(request.versionRange() instanceof TvrTableSnapshot)) {
-            return null;
+            return PartitionRowsEstimate.declined(DeclineReason.NOT_APPLICABLE);
         }
         try {
             Map<String, Double> granules = table.getPartitionColumnGranules();
             Set<String> partitionColumns = granules.keySet();
             List<ScalarOperator> conjuncts = Utils.extractConjuncts(request.predicate());
-            if (partitionColumns.isEmpty()
-                    || conjuncts.stream().noneMatch(c -> PartitionAnalyzedRows.isHandled(c, partitionColumns))) {
-                return null;
+            if (partitionColumns.isEmpty()) {
+                return PartitionRowsEstimate.declined(DeclineReason.NO_PARTITION_COLUMNS);
+            }
+            if (conjuncts.stream().noneMatch(c -> PartitionAnalyzedRows.isHandled(c, partitionColumns))) {
+                return PartitionRowsEstimate.declined(DeclineReason.NOT_APPLICABLE);
             }
             List<String> columnNames = request.columns().values().stream().map(Column::getName)
                     .filter(name -> partitionColumns.contains(name.toLowerCase(Locale.ROOT)))
@@ -126,11 +129,12 @@ class MetadataScanStatsSources implements ScanStatsSources {
                 }
             }
             if (statsByColumn.isEmpty()) {
-                return null;
+                return PartitionRowsEstimate.declined(DeclineReason.NO_PARTITION_SUMMARY);
             }
             Map<String, Pair<Double, Double>> ranges = partitionSourceColumnRanges.get();
             if (ranges == null) {
-                return null;
+                // reading them failed
+                return PartitionRowsEstimate.declined(DeclineReason.ERROR);
             }
             return PartitionAnalyzedRows.estimate(conjuncts, partitionColumns, statsByColumn, ranges, granules,
                     analyzed.getOutputRowCount(),
@@ -138,7 +142,7 @@ class MetadataScanStatsSources implements ScanStatsSources {
         } catch (Exception e) {
             LOG.warn("Failed to estimate the rows of {}.{} from its analyzed partitions", request.catalogName(),
                     table.getName(), e);
-            return null;
+            return PartitionRowsEstimate.declined(DeclineReason.ERROR);
         }
     }
 
