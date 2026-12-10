@@ -139,14 +139,9 @@ class TestSQLCases(sr_sql_lib.StarrocksSQLApiLib):
 
         log.info("[TearDown begin]: %s" % self.case_info.name)
 
-        # run custom cleanup (always)
+        # run custom cleanup (always, unless the case was skipped for want of a second FE)
         try:
-            if hasattr(self.case_info, "cleanup"):
-                for stmt in self.case_info.cleanup:
-                    try:
-                        self.execute_single_statement(stmt, -1, False)
-                    except Exception as e:
-                        log.warning(f"cleanup stmt error: {e}")
+            self.run_case_cleanup(getattr(self.case_info, "cleanup", None))
         except Exception as e:
             log.warning(f"cleanup error: {e}")
 

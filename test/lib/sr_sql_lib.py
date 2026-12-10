@@ -749,19 +749,37 @@ class StarrocksSQLApiLib(object):
         except OSError:
             return host
 
-    def _is_case_fe(self, fe) -> bool:
-        """Whether a SHOW FRONTENDS row is the FE the case connects to ([cluster] host and port)."""
-        return str(fe["port"]) == str(self.mysql_port) and \
-            self._resolve_host(fe["host"]) == self._resolve_host(self.mysql_host)
+    def _same_address(self, fe, other) -> bool:
+        """Whether two SHOW FRONTENDS rows give the same query address."""
+        return str(fe["port"]) == str(other["port"]) and \
+            self._resolve_host(fe["host"]) == self._resolve_host(other["host"])
+
+    def _frontend_of_case(self, frontends) -> Dict:
+        """The SHOW FRONTENDS row of the FE the case's own connection is on.
+
+        Asked on the connection itself, not matched by the [cluster] address: an address can reach
+        another FE than the one registered under it (a VIP, a proxy, a stale DNS name). An Arrow Flight
+        case asks over a MySQL connection to the same address.
+        """
+        if self.mysql_lib is self.starrocks_sql_lib:
+            return self._frontend_of_connection(self.mysql_lib, frontends)
+        probe = MysqlLib()
+        probe.connect({"host": self.mysql_host, "port": self.mysql_port, "user": self.mysql_user,
+                       "password": self.mysql_password})
+        try:
+            return self._frontend_of_connection(probe, frontends)
+        finally:
+            probe.close()
 
     def connect_other_fe(self):
         """Open the connection other_fe: statements run on; one per case, closed in tearDown.
 
-        The FE is an alive non-leader other than the case's own: writes run on the leader, so only a
-        non-leader read shows another FE's stale state. A cluster with one FE skips the case. A cluster
-        that lists more than one FE but has no other alive, or whose only other alive FE is the leader,
-        fails it. Once connected, the FE the connection actually landed on is checked the same way, so
-        a wrong pick fails the case instead of reading on the leader and passing.
+        The FE is an alive non-leader other than the one the case's connection is on: writes run on the
+        leader, so only a non-leader read shows another FE's stale state. A cluster with one FE skips
+        the case. A cluster that lists more than one FE but has no other alive, or whose only other
+        alive FE is the leader, fails it. Once connected, the FE the connection actually landed on is
+        checked the same way, so a wrong pick fails the case instead of passing on a read that never
+        left the leader or the case's own FE.
         """
         if self.other_fe_lib is not None:
             return
@@ -771,21 +789,19 @@ class StarrocksSQLApiLib(object):
             self.other_fe_skipped = True
             raise SkipTest("other_fe: needs a second FE, the cluster has one")
 
-        mine = [fe for fe in frontends if self._is_case_fe(fe)]
-        others = [fe for fe in frontends if not self._is_case_fe(fe)]
-        # Without knowing which listed FE the case is on, the "other" one could be the same FE.
-        tools.assert_true(len(mine) > 0, "other_fe: none of the FEs SHOW FRONTENDS lists is %s:%s, the FE "
-                          "the case connects to (registered under another address?): %s"
-                          % (self.mysql_host, self.mysql_port, frontends))
-        if not others:
-            # SHOW FRONTENDS gives every FE on the connected FE's host that FE's query port.
+        mine = self._frontend_of_case(frontends)
+        others = [fe for fe in frontends if fe["name"] != mine["name"]]
+        # SHOW FRONTENDS gives every FE on the leader's host the leader's query port: such an FE
+        # cannot be reached at the address its row gives.
+        reachable = [fe for fe in others if not self._same_address(fe, mine)]
+        if not reachable:
             self.other_fe_skipped = True
-            raise SkipTest("other_fe: every FE SHOW FRONTENDS lists looks like %s:%s; FEs sharing an IP "
-                           "cannot be told apart" % (self.mysql_host, self.mysql_port))
+            raise SkipTest("other_fe: every other FE SHOW FRONTENDS lists looks like %s:%s; FEs sharing an IP "
+                           "cannot be told apart" % (mine["host"], mine["port"]))
 
-        alive = [fe for fe in others if fe["alive"]]
-        tools.assert_true(len(alive) > 0, "other_fe: no FE other than %s:%s is alive: %s"
-                          % (self.mysql_host, self.mysql_port, others))
+        alive = [fe for fe in reachable if fe["alive"]]
+        tools.assert_true(len(alive) > 0, "other_fe: no FE other than %s (the case's) is alive: %s"
+                          % (mine["name"], others))
         candidates = sorted((fe for fe in alive if fe["role"] != "LEADER"),
                             key=lambda fe: (fe["host"], int(fe["port"])))
         tools.assert_true(len(candidates) > 0, "other_fe: the only other alive FE is the leader, a read there "
@@ -799,8 +815,8 @@ class StarrocksSQLApiLib(object):
             landed = self._frontend_of_connection(lib, frontends)
             tools.assert_true(landed["role"] != "LEADER", "other_fe: the connection to %s:%s landed on the "
                               "leader %s" % (target["host"], target["port"], landed["name"]))
-            tools.assert_true(landed["name"] not in [fe["name"] for fe in mine], "other_fe: the connection to "
-                              "%s:%s landed on the case's own FE %s" % (target["host"], target["port"], landed["name"]))
+            tools.assert_true(landed["name"] != mine["name"], "other_fe: the connection to %s:%s landed on the "
+                              "case's own FE %s" % (target["host"], target["port"], landed["name"]))
             for variable in DEFAULT_SESSION_VARIABLES:
                 self.execute_sql("SET %s" % variable, lib=lib)
         except Exception:
@@ -808,8 +824,24 @@ class StarrocksSQLApiLib(object):
             raise
 
         self.other_fe_lib, self.other_fe_endpoint, self._other_fe_session = lib, landed, None
-        self_print("[OTHER_FE] %s:%s (%s, %s)" % (landed["host"], landed["port"], landed["role"], landed["name"]),
+        self_print("[OTHER_FE] %s:%s (%s, %s); the case is on %s (%s)"
+                   % (landed["host"], landed["port"], landed["role"], landed["name"], mine["name"], mine["role"]),
                    color=ColorEnum.CYAN, logout=True)
+
+    def run_case_cleanup(self, statements):
+        """Run a case's CLEANUP statements, each on its own; an error is logged, not raised.
+
+        Not for a case skipped for want of a second FE: it ran nothing, so its CLEANUP would undo a
+        setup that never happened (e.g. restore an FE config another case may be relying on).
+        """
+        if self.other_fe_skipped:
+            log.info("CLEANUP not run: the case was skipped for want of a second FE")
+            return
+        for stmt in statements or []:
+            try:
+                self.execute_single_statement(stmt, -1, False)
+            except Exception as e:
+                log.warning(f"cleanup stmt error: {e}")
 
     def _frontend_of_connection(self, lib, frontends) -> Dict:
         """The SHOW FRONTENDS row of the FE a connection is on, found by its id in SHOW PROCESSLIST.

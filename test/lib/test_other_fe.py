@@ -39,8 +39,8 @@ DESC = [("Role",), ("Alive",), ("Name",), ("QueryPort",), ("IP",)]
 PROCESSLIST_DESC = [("ServerName",), ("Id",), ("Command",), ("Info",)]
 
 
-def fe(host, role, alive=True, port=9030):
-    return (role, "true" if alive else "false", name_of(host, port), str(port), host)
+def fe(host, role, alive=True, port=9030, name=None):
+    return (role, "true" if alive else "false", name or name_of(host, port), str(port), host)
 
 
 def name_of(host, port=9030):
@@ -50,12 +50,15 @@ def name_of(host, port=9030):
 class FakeLib(StarrocksSQLApiLib):
     """The lib without its __init__ (which reads conf/sr.conf); SQL goes to `answer`.
 
-    On the other FE's connection, SHOW PROCESSLIST puts the connection (id 7) on the FE it was opened
-    to, unless `processlist` gives the rows.
+    SHOW PROCESSLIST puts the case's connection (id 5) on the FE registered at [cluster], unless
+    `case_on` names another, and the other FE's connection (id 7) on the FE it was opened to, unless
+    `processlist` gives the rows.
     """
 
-    def __init__(self, frontends, host="10.0.0.1", port="9030", answer=None, processlist=None):
+    def __init__(self, frontends, host="10.0.0.1", port="9030", answer=None, processlist=None, case_on=None):
         self.mysql_host, self.mysql_port = host, port
+        self.starrocks_sql_lib = self.mysql_lib = mock.Mock(name="case_connection")
+        self.case_on = case_on
         self.mysql_user, self.mysql_password = "root", ""
         self.other_fe_lib = None
         self.other_fe_endpoint = None
@@ -71,7 +74,13 @@ class FakeLib(StarrocksSQLApiLib):
         if sql.startswith("show frontends"):
             return {"status": True, "result": self.frontends, "desc": DESC, "msg": ""}
         if sql == "select connection_id()":
-            return {"status": True, "result": ((7,),), "msg": ""}
+            return {"status": True, "result": ((5 if lib is self.mysql_lib else 7,),), "msg": ""}
+        if sql == "show processlist" and lib is self.mysql_lib:
+            name = self.case_on or next(
+                (row[2] for row in self.frontends if row[3] == str(self.mysql_port)
+                 and self._resolve_host(row[4]) == self._resolve_host(self.mysql_host)), "unregistered")
+            return {"status": True, "result": [(name, 5, "Query", "show processlist")],
+                    "desc": PROCESSLIST_DESC, "msg": ""}
         if sql == "show processlist":
             rows = self.processlist
             if rows is None:
@@ -172,6 +181,19 @@ class PickOtherFeTest(unittest.TestCase):
         self.assertTrue(lib.other_fe_skipped)
         self.assertIsNone(lib.other_fe_lib)
 
+    def test_case_connection_on_another_fe_than_its_address_is_excluded(self):
+        # [cluster] gives the leader's address but the case's connection reaches the observer: the
+        # observer is the case's own FE, so the other one must be the follower.
+        frontends = [fe("10.0.0.1", "LEADER"), fe("10.0.0.2", "OBSERVER"), fe("10.0.0.3", "FOLLOWER")]
+        lib = FakeLib(frontends, case_on=name_of("10.0.0.2"))
+        self.assertEqual("10.0.0.3", self.connect(lib)["host"])
+
+    def test_case_connection_on_another_fe_with_only_the_leader_left_fails(self):
+        lib = FakeLib([fe("10.0.0.1", "LEADER"), fe("10.0.0.2", "OBSERVER")], case_on=name_of("10.0.0.2"))
+        with self.assertRaisesRegex(AssertionError, "only other alive FE is the leader"):
+            self.connect(lib)
+        self.mysql_lib.assert_not_called()
+
     def test_single_fe_registered_under_another_address_skips(self):
         # e.g. an all-in-one container: the FE registers as 127.0.0.1, the case connects to the container IP
         lib = FakeLib([fe("127.0.0.1", "LEADER")], host="10.0.0.31")
@@ -179,16 +201,37 @@ class PickOtherFeTest(unittest.TestCase):
             self.connect(lib)
         self.assertIsNone(lib.other_fe_lib)
 
-    def test_case_fe_not_listed_fails(self):
-        # Behind a VIP or registered under another name: the "other" FE could be the case's own.
+    def test_case_behind_an_unlisted_address_is_found_by_its_connection(self):
+        # e.g. a VIP in front of the leader
+        lib = FakeLib([fe("10.0.0.1", "LEADER"), fe("10.0.0.2", "OBSERVER")], host="10.0.0.99",
+                      case_on=name_of("10.0.0.1"))
+        self.assertEqual("10.0.0.2", self.connect(lib)["host"])
+
+    def test_case_connection_on_an_unlisted_fe_fails(self):
         lib = FakeLib([fe("10.0.0.1", "LEADER"), fe("10.0.0.2", "OBSERVER")], host="10.0.0.99")
-        with self.assertRaisesRegex(AssertionError, "none of the FEs"):
+        with self.assertRaisesRegex(AssertionError, "does not list unregistered"):
             self.connect(lib)
         self.assertIsNone(lib.other_fe_lib)
 
+    def test_arrow_flight_case_is_located_over_mysql(self):
+        # The case talks Arrow Flight; a MySQL connection to the same address says which FE it is on.
+        lib = FakeLib([fe("10.0.0.1", "LEADER"), fe("10.0.0.2", "OBSERVER")])
+        arrow = lib.mysql_lib = mock.Mock(name="arrow_connection")
+        probe, other = mock.Mock(name="probe"), mock.Mock(name="other")
+        with mock.patch.object(sr_sql_lib, "MysqlLib", side_effect=[probe, other]), \
+                mock.patch.object(sr_sql_lib, "self_print"):
+            lib.connect_other_fe()
+        self.assertEqual({"host": "10.0.0.1", "port": "9030", "user": "root", "password": ""},
+                         probe.connect.call_args[0][0])
+        probe.close.assert_called_once_with()
+        self.assertIs(other, lib.other_fe_lib)
+        self.assertEqual(name_of("10.0.0.2"), lib.other_fe_endpoint["name"])
+        self.assertEqual([], [sql for sql, used in lib.calls if used is arrow])
+
     def test_fes_sharing_the_case_fe_address_skip(self):
         # SHOW FRONTENDS gives the FEs on the connected FE's host that FE's query port.
-        lib = FakeLib([fe("10.0.0.1", "LEADER"), fe("10.0.0.1", "OBSERVER")])
+        lib = FakeLib([fe("10.0.0.1", "LEADER"), fe("10.0.0.1", "OBSERVER", name="10.0.0.1_9010_2")],
+                      case_on=name_of("10.0.0.1"))
         with self.assertRaisesRegex(SkipTest, "sharing an IP"):
             self.connect(lib)
         self.assertTrue(lib.other_fe_skipped)
@@ -207,8 +250,7 @@ class PickOtherFeTest(unittest.TestCase):
         self.assertTrue(all(used is lib.other_fe_lib for sql, used in lib.calls if sql.startswith("SET ")))
         # the check of where the connection landed runs on the connection itself
         probes = [used for sql, used in lib.calls if sql in ("select connection_id()", "show processlist")]
-        self.assertEqual(2, len(probes))
-        self.assertTrue(all(used is lib.other_fe_lib for used in probes))
+        self.assertEqual([lib.mysql_lib] * 2 + [lib.other_fe_lib] * 2, probes)
 
     def test_connects_once_per_case(self):
         lib = FakeLib([fe("10.0.0.1", "LEADER"), fe("10.0.0.2", "OBSERVER")])
@@ -216,6 +258,25 @@ class PickOtherFeTest(unittest.TestCase):
         first = lib.other_fe_lib
         lib.connect_other_fe()
         self.assertIs(first, lib.other_fe_lib)
+
+
+class CaseCleanupTest(unittest.TestCase):
+    def make(self, skipped):
+        lib = FakeLib([])
+        lib.other_fe_skipped = skipped
+        lib.execute_single_statement = mock.Mock(side_effect=[None, RuntimeError("boom"), None])
+        return lib
+
+    def test_cleanup_runs_every_statement_despite_errors(self):
+        lib = self.make(skipped=False)
+        lib.run_case_cleanup(["a;", "b;", "c;"])
+        self.assertEqual(["a;", "b;", "c;"], [c[0][0] for c in lib.execute_single_statement.call_args_list])
+
+    def test_cleanup_of_a_case_skipped_for_want_of_a_second_fe_is_not_run(self):
+        # it ran nothing, so its CLEANUP would undo a setup that never happened
+        lib = self.make(skipped=True)
+        lib.run_case_cleanup(["admin set frontend config ('x' = 'false');", "other_fe: select 1;"])
+        lib.execute_single_statement.assert_not_called()
 
 
 class OtherFeExecuteTest(unittest.TestCase):
