@@ -92,6 +92,33 @@ function: assert_equal_result("select id, get_variant_int(v, '$.a'), get_variant
 function: assert_equal_result("select variant_typeof(variant_query(v, '$.a')), count(*), sum(get_variant_int(v, '$.a')) from evo group by 1 order by 1", "select variant_typeof(variant_query(v, '$.a')), count(*), sum(get_variant_int(v, '$.a')) from evo_plain group by 1 order by 1")
 function: assert_equal_result("select id from evo where get_variant_int(v, '$.a') > 50 order by id", "select id from evo_plain where get_variant_int(v, '$.a') > 50 order by id")
 function: assert_equal_result("select id from evo where get_variant_double(v, '$.a') between 3010 and 3020 order by id", "select id from evo_plain where get_variant_double(v, '$.a') between 3010 and 3020 order by id")
+-- A DECIMAL(27, 9) virtual column over the DECIMAL(5, 1) leaf `c` of evo_e2_bigint (2000.5 .. 2099.5, one file) and a
+-- BIGINT virtual column over its INT64 leaf `a` (9007199254742993 .. 9007199254743092, above 2^53). With the path rewrite
+-- on, comparisons that the row group statistics decide and others that they cannot must give the answers of the
+-- unshredded copy.
+set cbo_variant_path_rewrite = true;
+function: assert_explain_verbose_contains("select cast(variant_query(v, '$.c') as decimal(27, 9)) from evo where cast(variant_query(v, '$.c') as decimal(27, 9)) > 2099.4", "/v(decimal(27, 9))/c(decimal(27, 9))")
+function: assert_explain_verbose_contains("select get_variant_int(v, '$.a') from evo where get_variant_int(v, '$.a') > 5", "/v(bigint(20))/a(bigint(20))")
+select id, cast(variant_query(v, '$.c') as decimal(27, 9)) from evo where cast(variant_query(v, '$.c') as decimal(27, 9)) > 2099.4 order by id;
+select count(*), min(id), max(id) from evo where cast(variant_query(v, '$.c') as decimal(27, 9)) >= 2050;
+select count(*) from evo where cast(variant_query(v, '$.c') as decimal(27, 9)) = 2050.25;
+select id from evo where get_variant_int(v, '$.a') = 9007199254742993 order by id;
+select id from evo where get_variant_int(v, '$.a') >= 9007199254743092 order by id;
+select count(*) from evo where get_variant_int(v, '$.a') > 9007199254743092;
+function: assert_equal_result("select id from evo where cast(variant_query(v, '$.c') as decimal(27, 9)) > 2099.5 order by id", "select id from evo_plain where cast(variant_query(v, '$.c') as decimal(27, 9)) > 2099.5 order by id")
+function: assert_equal_result("select id from evo where cast(variant_query(v, '$.c') as decimal(27, 9)) > 2099.4 order by id", "select id from evo_plain where cast(variant_query(v, '$.c') as decimal(27, 9)) > 2099.4 order by id")
+function: assert_equal_result("select id from evo where cast(variant_query(v, '$.c') as decimal(27, 9)) < 2000.5 order by id", "select id from evo_plain where cast(variant_query(v, '$.c') as decimal(27, 9)) < 2000.5 order by id")
+function: assert_equal_result("select id from evo where cast(variant_query(v, '$.c') as decimal(27, 9)) <= 2000.5 order by id", "select id from evo_plain where cast(variant_query(v, '$.c') as decimal(27, 9)) <= 2000.5 order by id")
+function: assert_equal_result("select id from evo where cast(variant_query(v, '$.c') as decimal(27, 9)) = 2050.5 order by id", "select id from evo_plain where cast(variant_query(v, '$.c') as decimal(27, 9)) = 2050.5 order by id")
+function: assert_equal_result("select id from evo where cast(variant_query(v, '$.c') as decimal(27, 9)) = 2050.25 order by id", "select id from evo_plain where cast(variant_query(v, '$.c') as decimal(27, 9)) = 2050.25 order by id")
+function: assert_equal_result("select id from evo where cast(variant_query(v, '$.c') as decimal(27, 9)) >= 2050 order by id", "select id from evo_plain where cast(variant_query(v, '$.c') as decimal(27, 9)) >= 2050 order by id")
+function: assert_equal_result("select id from evo where cast(variant_query(v, '$.c') as decimal(27, 9)) = 3000 order by id", "select id from evo_plain where cast(variant_query(v, '$.c') as decimal(27, 9)) = 3000 order by id")
+function: assert_equal_result("select id from evo where get_variant_int(v, '$.a') > 9007199254743092 order by id", "select id from evo_plain where get_variant_int(v, '$.a') > 9007199254743092 order by id")
+function: assert_equal_result("select id from evo where get_variant_int(v, '$.a') >= 9007199254743092 order by id", "select id from evo_plain where get_variant_int(v, '$.a') >= 9007199254743092 order by id")
+function: assert_equal_result("select id from evo where get_variant_int(v, '$.a') = 9007199254742993 order by id", "select id from evo_plain where get_variant_int(v, '$.a') = 9007199254742993 order by id")
+function: assert_equal_result("select id from evo where get_variant_int(v, '$.a') = 9007199254742992 order by id", "select id from evo_plain where get_variant_int(v, '$.a') = 9007199254742992 order by id")
+function: assert_equal_result("select id from evo where get_variant_int(v, '$.a') between 9007199254742993 and 9007199254742995 order by id", "select id from evo_plain where get_variant_int(v, '$.a') between 9007199254742993 and 9007199254742995 order by id")
+set cbo_variant_path_rewrite = false;
 function: assert_equal_result("select id from evo where get_variant_string(v, '$.a') in ('a5001', 'a7001') order by id", "select id from evo_plain where get_variant_string(v, '$.a') in ('a5001', 'a7001') order by id")
 -- Rows of all files in one chunk, read in an order that interleaves the files.
 function: assert_equal_result("select id, cast(v as string) from evo order by id % 7, id", "select id, cast(v as string) from evo_plain order by id % 7, id")

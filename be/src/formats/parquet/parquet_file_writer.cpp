@@ -167,7 +167,7 @@ FileCommitResult ParquetFileWriter::close() {
 }
 
 int64_t ParquetFileWriter::get_written_bytes() {
-    int n = _output_stream->Tell().MoveValueUnsafe();
+    int64_t n = _output_stream->Tell().MoveValueUnsafe();
     if (_rowgroup_writer != nullptr) {
         n += _rowgroup_writer->estimated_buffered_bytes();
     }

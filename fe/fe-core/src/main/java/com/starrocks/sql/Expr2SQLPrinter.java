@@ -14,6 +14,7 @@
 
 package com.starrocks.sql;
 
+import com.starrocks.common.util.SqlUtils;
 import com.starrocks.sql.optimizer.operator.scalar.ArrayOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
@@ -34,6 +35,9 @@ public class Expr2SQLPrinter<T> extends ExpressionPrinter<T> {
 
     @Override
     public String visitConstant(ConstantOperator literal, T context) {
+        if (!literal.isNull() && literal.getType().isStringType()) {
+            return "'" + SqlUtils.escapeSqlString(literal.getVarchar()) + "'";
+        }
         String x = super.visitConstant(literal, context);
         if (literal.getType().isDateType()) {
             return "'" + x + "'";

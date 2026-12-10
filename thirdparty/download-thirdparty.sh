@@ -1009,3 +1009,22 @@ if [[ -d $TP_SOURCE_DIR/$BOOST_SOURCE ]] ; then
     cd -
     echo "Finished patching $BOOST_SOURCE"
 fi
+
+# vectorscan 5.4.14 patches for the Teddy literal matcher. REGEXP scans each row with its own
+# hs_scan call, so on short values the fixed cost of a scan decides its speed.
+# - inline-teddy-confirm: inline the confirm step of the AVX2 Teddy and of the fat Teddy.
+#   Vectorscan made these confirm functions out of line, while Intel Hyperscan expanded them in
+#   the scan loop.
+# - skip-empty-history-load: in block mode there is no history, yet the AVX-512 Teddy still
+#   issues a 64-byte masked load with an empty mask at the start of every scan. When that load
+#   crosses a cache line, which depends on the start of the value, it costs 10-20 cycles.
+if [[ -d $TP_SOURCE_DIR/$HYPERSCAN_SOURCE ]] ; then
+    cd $TP_SOURCE_DIR/$HYPERSCAN_SOURCE
+    if [ ! -f "$PATCHED_MARK" ] && [[ $HYPERSCAN_SOURCE == "vectorscan-vectorscan-5.4.14" ]] ; then
+        apply_patch -p1 "$TP_PATCH_DIR/vectorscan-5.4.14-inline-teddy-confirm.patch"
+        apply_patch -p1 "$TP_PATCH_DIR/vectorscan-5.4.14-skip-empty-history-load.patch"
+        touch "$PATCHED_MARK"
+    fi
+    cd -
+    echo "Finished patching $HYPERSCAN_SOURCE"
+fi

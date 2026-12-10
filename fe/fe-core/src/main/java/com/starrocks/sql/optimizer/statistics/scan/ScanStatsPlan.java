@@ -35,9 +35,12 @@ import java.util.function.Function;
  *                         them as an estimate (see {@link Statistics#getEstimatedConjuncts()}); empty when every
  *                         applied conjunct is counted exactly
  * @param collector        reads the metadata (see {@link Collector})
+ * @param requestView      maps the collected statistics (the cache's canonical form) onto the request's own column
+ *                         references; identity when the collector already returns them
  */
 public record ScanStatsPlan(String cacheKey, ScanStatsWork work, List<ScalarOperator> appliedConjuncts,
-                            List<ScalarOperator> interpolableConjuncts, Collector collector) {
+                            List<ScalarOperator> interpolableConjuncts, Collector collector,
+                            Function<Statistics, Statistics> requestView) {
     /** The reading half of a plan: what the policy invokes once the plan's predicted work fits the budget. */
     @FunctionalInterface
     public interface Collector {
@@ -50,19 +53,16 @@ public record ScanStatsPlan(String cacheKey, ScanStatsWork work, List<ScalarOper
         Statistics collect(ScanStatsDeadline deadline, boolean interpolate);
     }
 
+    /** A plan whose collected statistics are already on the request's own column references. */
+    public ScanStatsPlan(String cacheKey, ScanStatsWork work, List<ScalarOperator> appliedConjuncts,
+                         List<ScalarOperator> interpolableConjuncts, Collector collector) {
+        this(cacheKey, work, appliedConjuncts, interpolableConjuncts, collector, Function.identity());
+    }
+
     /** A plan whose applied conjuncts are all counted exactly. */
     public ScanStatsPlan(String cacheKey, ScanStatsWork work, List<ScalarOperator> appliedConjuncts,
                          Function<ScanStatsDeadline, Statistics> collect) {
-        this(cacheKey, work, appliedConjuncts, List.of(), (deadline, interpolate) -> collect.apply(deadline));
-    }
-
-    /** Collects, estimating a partly kept partition where the source can. */
-    public Statistics collect(ScanStatsDeadline deadline) {
-        return collector.collect(deadline, true);
-    }
-
-    /** Collects, declining at the first partly kept partition. */
-    public Statistics collectExact(ScanStatsDeadline deadline) {
-        return collector.collect(deadline, false);
+        this(cacheKey, work, appliedConjuncts, List.of(),
+                (deadline, interpolate) -> collect.apply(deadline), Function.identity());
     }
 }

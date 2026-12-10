@@ -18,14 +18,11 @@ import com.starrocks.catalog.IcebergTable;
 import com.starrocks.connector.PartitionCastPredicatePruner;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.optimizer.operator.logical.LogicalScanOperator;
-import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
-import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.optimizer.statistics.scan.AppliedConjunctResolver;
-import org.apache.commons.lang3.StringUtils;
 
 import java.util.List;
 import java.util.Set;
@@ -90,26 +87,25 @@ public final class IcebergAppliedConjunctResolver implements AppliedConjunctReso
         if (everySpec == null || everySpec.isEmpty()) {
             return null;
         }
-        Set<String> identityPartitionColumns = everySpec.identity();
-        Set<String> orderedPartitionColumns = everySpec.ordered();
         boolean castResidualPrunes = !table.hasPartitionTransformedEvolution();
+        Set<String> partitionSourceColumns = table.getPartitionSourceColumnNames();
         ScalarOperatorToIcebergExpr.IcebergContext context =
                 new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct());
         ScalarOperatorToIcebergExpr converter = new ScalarOperatorToIcebergExpr();
         return conjunct -> {
-            // a leaf (TRUE, a bare boolean column) has no operand
-            ScalarOperator column = conjunct.getChildren().isEmpty() ? null : conjunct.getChild(0);
-            if (column == null
-                    || (!column.isColumnRef() && !(column instanceof CastOperator && column.getChild(0).isColumnRef()))) {
+            IcebergPartitionPredicates.PartitionConjunct partitionConjunct =
+                    IcebergPartitionPredicates.classify(conjunct, table, everySpec, partitionSourceColumns);
+            String name = partitionConjunct.name();
+            // a leaf (TRUE, a bare boolean column) names no column
+            if (name == null) {
                 return false;
             }
-            ColumnRefOperator ref = column.isColumnRef() ? (ColumnRefOperator) column : column.getChild(0).cast();
-            String name = StringUtils.lowerCase(ref.getName());
-            if (!identityPartitionColumns.contains(name)) {
-                ColumnStatistic columnStatistic = scanStatistics.getColumnStatistics().get(ref);
-                return orderedPartitionColumns.contains(name) && column.isColumnRef()
+            if (!partitionConjunct.identityInEverySpec()) {
+                ColumnStatistic columnStatistic =
+                        scanStatistics.getColumnStatistics().get(partitionConjunct.column());
+                return partitionConjunct.orderedInEverySpec() && partitionConjunct.bareColumn()
                         && (columnStatistic == null || columnStatistic.isUnknown())
-                        && IcebergPartitionPredicates.isRangeComparison(conjunct)
+                        && partitionConjunct.rangeComparison()
                         && converter.convertStrict(List.of(conjunct), context) != null;
             }
             if (multiValuedIdentityColumns.contains(name)) {

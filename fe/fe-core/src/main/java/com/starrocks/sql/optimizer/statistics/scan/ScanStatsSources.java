@@ -21,9 +21,10 @@ import java.util.Map;
 import java.util.function.Supplier;
 
 /**
- * The places the statistics of an external table scan can come from (layer 2). Each method reads one source and
- * answers only what that source knows; it decides nothing about which source to use (that is the
- * {@link ScanStatsPolicy}) and does not combine sources (that is {@link ScanStatsCombiner}).
+ * The places the statistics of an external table scan can come from (layer 2). Each method reads one source, or
+ * derives one estimate from a source (the per-partition ANALYZE rows), and answers only what that source knows; it
+ * decides nothing about which source to use (that is the {@link ScanStatsPolicy}) and does not combine sources
+ * (that is {@link ScanStatsCombiner}).
  */
 public interface ScanStatsSources {
     /**
@@ -46,6 +47,14 @@ public interface ScanStatsSources {
         return null;
     }
 
+    /**
+     * The planning budget of the scan's file-level metadata source in milliseconds: 0 turns the source off, a
+     * negative value sets no limit. A format with its own configuration overrides this.
+     */
+    default long fileSourceBudgetMs(ScanStatsRequest request) {
+        return ScanStatsSwitches.configuredFileSourceBudgetMs();
+    }
+
 
     /**
      * The value range each partition source column covers in the queried table version, by lower-case column name,
@@ -62,9 +71,4 @@ public interface ScanStatsSources {
      */
     PartitionRowsEstimate analyzedPartitionRows(ScanStatsRequest request, Statistics analyzed,
                                  Supplier<Map<String, Pair<Double, Double>>> partitionSourceColumnRanges);
-
-    /**
-     * Whether the table's statistics must come from ANALYZE only (the statistics blacklist).
-     */
-    boolean isMetadataStatisticsBlocked(ScanStatsRequest request);
 }

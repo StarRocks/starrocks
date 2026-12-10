@@ -834,8 +834,7 @@ public final class TabletPreSplitCoordinator {
      * phase. A load whose transaction opens after this wait times out can therefore still fall below it
      * and be waited on by CLEANING. Excluding that transaction would not be sound — by then it is
      * writing to the very tablets CLEANING is about to unregister, which is why dynamic overwrite
-     * revokes its own exclusion at the same point and shares the same window. See the note on
-     * {@code InsertOverwriteJobRunner#lockForCommitWaitingOutReshard}.
+     * revokes its own exclusion at the same point and shares the same window.
      */
     public static PreSplitOutcome submitForExistingTemporaryPartitionsCombined(
             Database database, OlapTable table, List<PartitionSamples> partitionSamplesList,

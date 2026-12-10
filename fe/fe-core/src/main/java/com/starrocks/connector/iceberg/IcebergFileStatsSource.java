@@ -222,13 +222,15 @@ final class IcebergFileStatsSource {
         ScalarOperatorToIcebergExpr.IcebergContext context =
                 new ScalarOperatorToIcebergExpr.IcebergContext(nativeTable.schema().asStruct());
         for (ScalarOperator conjunct : Utils.extractConjuncts(request.predicate())) {
-            if (!IcebergPartitionPredicates.onPartitionSourceColumns(conjunct, partitionColumns)) {
+            IcebergPartitionPredicates.PartitionConjunct partitionConjunct =
+                    IcebergPartitionPredicates.classify(conjunct, table, null, partitionColumns);
+            if (!partitionConjunct.onSourceColumns()) {
                 continue;
             }
             if (!currentSchema) {
                 return decline(DeclineReason.HISTORICAL_SCHEMA, "partition predicate on a historical read schema");
             }
-            if (!IcebergPartitionPredicates.resolvedByPartitionValues(conjunct, table)) {
+            if (!partitionConjunct.resolvedByPartitionValues()) {
                 return decline(DeclineReason.PARTITION_PREDICATE_NOT_CONVERTIBLE,
                         "partition predicate not resolved by partition values");
             }
@@ -263,7 +265,7 @@ final class IcebergFileStatsSource {
                 snapshot.deleteManifests(nativeTable.io()), nativeTable, filter);
         // Only manifests in memory are read: checked per manifest, without visiting its entries, before anything is
         // read. A budget without a limit (tests that want stable statistics) reads the others from storage too.
-        long budget = ScanStatsSwitches.configuredFileSourceBudgetMs();
+        long budget = ScanStatsSwitches.configuredIcebergFileSourceBudgetMs();
         long coldManifests = 0;
         long coldEntries = 0;
         long memoryEntries = 0;
