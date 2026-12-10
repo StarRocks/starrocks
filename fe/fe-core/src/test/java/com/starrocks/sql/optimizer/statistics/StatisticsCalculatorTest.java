@@ -54,6 +54,7 @@ import com.starrocks.sql.optimizer.dump.DumpInfo;
 import com.starrocks.sql.optimizer.dump.MockDumpInfo;
 import com.starrocks.sql.optimizer.dump.QueryDumpInfo;
 import com.starrocks.sql.optimizer.operator.AggType;
+import com.starrocks.sql.optimizer.operator.Operator;
 import com.starrocks.sql.optimizer.operator.Projection;
 import com.starrocks.sql.optimizer.operator.UKFKConstraints;
 import com.starrocks.sql.optimizer.operator.logical.LogicalAggregationOperator;
@@ -816,6 +817,63 @@ public class StatisticsCalculatorTest {
         // the IN list is not applied to the row count again, and its column keeps the two values it allows
         Assertions.assertEquals(100, statistics.getOutputRowCount(), 0.001);
         Assertions.assertEquals(2, statistics.getColumnStatistic(date).getDistinctValuesCount(), 0.001);
+    }
+
+    @Test
+    public void testListPartitionEstimateDoesNotMarkSharedTrue() throws Exception {
+        // A list partition scan whose predicate is only partition conjuncts leaves ConstantOperator.TRUE once they are
+        // removed. Its per-partition estimate must not mark the shared TRUE as estimated: the mark would make a later
+        // scan with an already-applied predicate skip its column refinement.
+        starRocksAssert.withTable("CREATE TABLE `test_list_partition_true` (\n" +
+                "  `k1` int NOT NULL,\n" +
+                "  `v1` int NULL\n" +
+                ") ENGINE=OLAP\n" +
+                "DUPLICATE KEY(`k1`)\n" +
+                "PARTITION BY LIST (k1) (\n" +
+                "PARTITION p1 VALUES IN (\"1\"),\n" +
+                "PARTITION p2 VALUES IN (\"2\"),\n" +
+                "PARTITION p3 VALUES IN (\"3\"),\n" +
+                "PARTITION p4 VALUES IN (\"4\")\n" +
+                ")\n" +
+                "DISTRIBUTED BY HASH(`k1`) BUCKETS 1\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+        OlapTable table = (OlapTable) connectContext.getGlobalStateMgr().getLocalMetastore()
+                .getDb("statistics_test").getTable("test_list_partition_true");
+        table.getPartitions().forEach(partition ->
+                partition.getDefaultPhysicalPartition().getLatestBaseIndex().setRowCount(1000));
+        Partition p1 = table.getPartition("p1");
+        ColumnRefOperator k1 = columnRefFactory.create("k1", IntegerType.INT, false);
+        Column k1Column = table.getColumn("k1");
+        new MockUp<StatisticsCalcUtils>() {
+            @Mock
+            public Map<Long, Statistics> getPartitionStatistics(Operator node, OlapTable olapTable,
+                                                                Map<ColumnRefOperator, Column> columns,
+                                                                Statistics.Builder statistics) {
+                return Map.of(p1.getId(), Statistics.builder().setOutputRowCount(100)
+                        .addColumnStatistic(k1, new ColumnStatistic(1, 1, 0, 4, 1)).build());
+            }
+        };
+        LogicalOlapScanOperator olapScan = new LogicalOlapScanOperator(table, ImmutableMap.of(k1, k1Column),
+                ImmutableMap.of(k1Column, k1), null, -1,
+                new BinaryPredicateOperator(BinaryType.EQ, k1, ConstantOperator.createInt(1)),
+                table.getBaseIndexMetaId(), List.of(p1.getId()), null, false, Lists.newArrayList(),
+                Lists.newArrayList(), Lists.newArrayList(), false);
+        try {
+            GroupExpression groupExpression = new GroupExpression(olapScan, Lists.newArrayList());
+            groupExpression.setGroup(new Group(0));
+            ExpressionContext expressionContext = new ExpressionContext(groupExpression);
+            new StatisticsCalculator(expressionContext, columnRefFactory, optimizerContext).estimatorStats();
+
+            Statistics statistics = expressionContext.getStatistics();
+            Assertions.assertEquals(100, statistics.getOutputRowCount(), 0.001);
+            Assertions.assertEquals(1, statistics.getColumnStatistic(k1).getDistinctValuesCount(), 0.001);
+            Assertions.assertFalse(ConstantOperator.TRUE.isNotEvalEstimate());
+
+            // a later scan whose predicate is TRUE once its applied conjuncts are removed still refines their columns
+            testAnalyzedPartitionRowsDoNotFilterRemovedColumnsTwice();
+        } finally {
+            ConstantOperator.TRUE.setNotEvalEstimate(false);
+        }
     }
 
     @Test
