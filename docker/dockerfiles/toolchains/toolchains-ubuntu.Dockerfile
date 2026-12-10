@@ -1,19 +1,5 @@
 # Build toolchains on ubuntu22.04, dev-env image can be built based on this image for ubuntu22
 #  DOCKER_BUILDKIT=1 docker build --rm=true -f docker/dockerfiles/toolchains/toolchains-ubuntu.Dockerfile -t toolchains-ubuntu:latest docker/dockerfiles/toolchains/
-<<<<<<< HEAD
-=======
-#
-# Key toolchain versions:
-#   gcc           14.3.0   built from source, pinned via GCC_DOWNLOAD_URL
-#   jdk           21       apt openjdk-21-jdk (currently 21.0.11)
-#   cmake         3.31.9   pinned, downloaded from cmake.org
-#   maven         3.8.7    apt maven
-#   lld           18.1.3   apt lld (STARROCKS_LINKER=lld)
-#   clang-format  18.1.3   apt clang-format (rocky9 ships 21; ubuntu24.04 has no clang-format-21)
-#   clangd        18.1.3   apt clangd (LSP server /usr/bin/clangd)
-#   binutils      2.42     apt binutils (as/ld)
-#   glibc         2.39     apt libc6
->>>>>>> e5040c2 ([Tool] Add clangd to dev container (#80608))
 
 ARG GCC_INSTALL_HOME=/opt/gcc-toolset-14
 ARG GCC_WORK_DIR=/workspace/gcc-14
@@ -50,13 +36,8 @@ LABEL com.starrocks.commit=${COMMIT_ID}
 # Install common libraries and tools that are needed for dev environment
 RUN apt-get update -y && \
     apt-get install --no-install-recommends -y \
-<<<<<<< HEAD
-    automake bison byacc ccache flex libiberty-dev libtool maven zip python3 python-is-python3 make openjdk-17-jdk git patch lld bzip2 \
+    automake bison byacc ccache flex libiberty-dev libtool maven zip python3 python-is-python3 make openjdk-17-jdk git patch lld clangd bzip2 \
     wget unzip curl vim tree net-tools openssh-client xz-utils gh locales && \
-=======
-    automake bison byacc ccache flex binutils libtool maven zip python3 python-is-python3 make openjdk-21-jdk git patch lld clang-format clangd bzip2 pigz \
-    wget unzip curl vim tree net-tools openssh-client xz-utils gh locales less && \
->>>>>>> e5040c2 ([Tool] Add clangd to dev container (#80608))
     DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC apt-get -y install tzdata && \
     locale-gen en_US.UTF-8 && \
     rm -rf /var/lib/apt/lists/*
