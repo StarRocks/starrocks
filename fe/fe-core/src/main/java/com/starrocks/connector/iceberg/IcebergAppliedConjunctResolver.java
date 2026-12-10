@@ -18,15 +18,16 @@ import com.starrocks.catalog.IcebergTable;
 import com.starrocks.connector.PartitionCastPredicatePruner;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.optimizer.operator.logical.LogicalScanOperator;
-import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
-import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.optimizer.statistics.scan.AppliedConjunctResolver;
+<<<<<<< HEAD
 import org.apache.commons.lang3.StringUtils;
 import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
+=======
+>>>>>>> 8bdde48 ([Refactor] Unify external scan statistics planning across Iceberg and Delta (#86540))
 
 import java.util.HashSet;
 import java.util.List;
@@ -102,22 +103,37 @@ public final class IcebergAppliedConjunctResolver implements AppliedConjunctReso
         if (identityColumns == null || identityColumns.isEmpty()) {
             return null;
         }
+<<<<<<< HEAD
         Set<String> identityPartitionColumns = identityColumns;
+=======
+>>>>>>> 8bdde48 ([Refactor] Unify external scan statistics planning across Iceberg and Delta (#86540))
         boolean castResidualPrunes = !table.hasPartitionTransformedEvolution();
+        Set<String> partitionSourceColumns = table.getPartitionSourceColumnNames();
         ScalarOperatorToIcebergExpr.IcebergContext context =
                 new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct());
         ScalarOperatorToIcebergExpr converter = new ScalarOperatorToIcebergExpr();
         return conjunct -> {
-            // a leaf (TRUE, a bare boolean column) has no operand
-            ScalarOperator column = conjunct.getChildren().isEmpty() ? null : conjunct.getChild(0);
-            if (column == null
-                    || (!column.isColumnRef() && !(column instanceof CastOperator && column.getChild(0).isColumnRef()))) {
+            IcebergPartitionPredicates.PartitionConjunct partitionConjunct =
+                    IcebergPartitionPredicates.classify(conjunct, table, everySpec, partitionSourceColumns);
+            String name = partitionConjunct.name();
+            // a leaf (TRUE, a bare boolean column) names no column
+            if (name == null) {
                 return false;
             }
+<<<<<<< HEAD
             ColumnRefOperator ref = column.isColumnRef() ? (ColumnRefOperator) column : column.getChild(0).cast();
             String name = StringUtils.lowerCase(ref.getName());
             if (!identityPartitionColumns.contains(name)) {
                 return false;
+=======
+            if (!partitionConjunct.identityInEverySpec()) {
+                ColumnStatistic columnStatistic =
+                        scanStatistics.getColumnStatistics().get(partitionConjunct.column());
+                return partitionConjunct.orderedInEverySpec() && partitionConjunct.bareColumn()
+                        && (columnStatistic == null || columnStatistic.isUnknown())
+                        && partitionConjunct.rangeComparison()
+                        && converter.convertStrict(List.of(conjunct), context) != null;
+>>>>>>> 8bdde48 ([Refactor] Unify external scan statistics planning across Iceberg and Delta (#86540))
             }
             if (multiValuedIdentityColumns.contains(name)) {
                 return false;

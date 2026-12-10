@@ -44,6 +44,7 @@ import com.starrocks.common.ErrorReport;
 import com.starrocks.common.MaterializedViewExceptions;
 import com.starrocks.common.MetaNotFoundException;
 import com.starrocks.common.StarRocksException;
+import com.starrocks.common.profile.Tracers;
 import com.starrocks.common.tvr.TvrTableDeltaTrait;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.tvr.TvrVersionRange;
@@ -62,7 +63,6 @@ import com.starrocks.connector.RemoteFileInfoDefaultSource;
 import com.starrocks.connector.RemoteFileInfoSource;
 import com.starrocks.connector.SerializedMetaSpec;
 import com.starrocks.connector.exception.StarRocksConnectorException;
-import com.starrocks.connector.iceberg.Partition;
 import com.starrocks.connector.metadata.MetadataTable;
 import com.starrocks.connector.metadata.MetadataTableType;
 import com.starrocks.connector.statistics.ConnectorTableColumnStats;
@@ -92,7 +92,6 @@ import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPolicy;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsResult;
 import com.starrocks.thrift.TSinkCommitInfo;
-import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
 import org.apache.logging.log4j.LogManager;
@@ -140,6 +139,10 @@ public class MetadataMgr {
     private final TemporaryTableMgr temporaryTableMgr;
     // where the statistics of an external table scan come from (see ScanStatsPolicy)
     private final ScanStatsPolicy scanStatsPolicy = new HybridScanStatsPolicy();
+    // what a query dump records about those statistics (see ExternalScanStatsDump)
+    private final ExternalScanStatsDump scanStatsDump = new ExternalScanStatsDump(this);
+    // the most estimates one statement's profile keeps in detail (see estimateId)
+    private static final long MAX_ESTIMATE_TRACE_ENTRIES = 100;
     private final ConnectorMgr connectorMgr;
     private final ConnectorTblMetaInfoMgr connectorTblMetaInfoMgr;
 
@@ -759,29 +762,6 @@ public class MetadataMgr {
         return statistics.setStatsSource(Statistics.StatsSource.ANALYZE).build();
     }
 
-    // An external table planned from ANALYZE statistics gets its scan row count from the max of the scanned columns'
-    // own row counts, each SAMPLE-analyzed column extrapolated separately; no single table row count reproduces it,
-    // so a query dump records them per column. They are read from the same (cached) statistics the plan just used.
-    private void captureAnalyzedColumnRowCountsToDump(OptimizerContext session, String catalogName, Table table,
-                                                      Map<ColumnRefOperator, Column> columns) {
-        if (session.getDumpInfo() == null || CatalogMgr.isInternalCatalog(catalogName)) {
-            return;
-        }
-        List<ColumnRefOperator> refs = columns.keySet().stream()
-                .filter(ref -> !FeNameFormat.FORBIDDEN_COLUMN_NAMES.contains(ref.getName()))
-                .collect(Collectors.toList());
-        List<String> columnNames = refs.stream().map(ref -> columns.get(ref).getName()).collect(Collectors.toList());
-        List<ConnectorTableColumnStats> stats = GlobalStateMgr.getCurrentState().getStatisticStorage()
-                .getConnectorTableStatistics(table, columnNames,
-                        session.getOptimizerOptions().isQueryTriggerAnalyzeEnabled());
-        for (int i = 0; i < refs.size() && i < stats.size(); i++) {
-            if (!stats.get(i).isUnknown()) {
-                session.getDumpInfo().addExternalColumnRowCount(table, refs.get(i).getName(),
-                        (long) stats.get(i).getRowCount());
-            }
-        }
-    }
-
     public Statistics getTableStatistics(OptimizerContext session,
                                          String catalogName,
                                          Table table,
@@ -790,76 +770,52 @@ public class MetadataMgr {
                                          ScalarOperator predicate,
                                          long limit,
                                          TvrVersionRange versionRange) {
+        long estimateId = estimateId();
         ScanStatsRequest request = new ScanStatsRequest(session, catalogName, table, columns, partitionKeys,
-                predicate, limit, versionRange);
+                predicate, limit, versionRange).withEstimateId(estimateId);
         ScanStatsResult result = scanStatsPolicy.estimate(request, new MetadataScanStatsSources(this));
+        if (!result.decisions().isEmpty()) {
+            recordDecisions(estimateId, catalogName, table, result.decisions());
+        }
         if (LOG.isDebugEnabled()) {
             LOG.debug("statistics of {}.{}: {}", catalogName, table.getName(), result.decisions());
         }
         if (result.usedAnalyze()) {
-            captureAnalyzedColumnRowCountsToDump(session, catalogName, table, columns);
+            scanStatsDump.captureAnalyzedColumnRowCounts(session, catalogName, table, columns);
         }
         // The dump records the table version's statistics, not the scan's: statistics refined with the scan's
         // partition conjuncts would have them applied again by a replay (that plans with the table's row count).
-        captureExternalTableStatisticsToDump(session, catalogName, table, result.tableStatistics());
+        scanStatsDump.captureTableStatistics(session, catalogName, table, result.tableStatistics());
         return result.scanStatistics();
     }
 
-    // Capture external-table statistics into the query dump at this single choke point -- it covers both the
-    // connector branch and the internal/ANALYZE early-return, iceberg and hive alike -- so replay can feed them
-    // back exactly as internal-table statistics are. Only fires while a dump is being taken.
-    private void captureExternalTableStatisticsToDump(OptimizerContext session, String catalogName, Table table,
-                                                      Statistics statistics) {
-        if (statistics == null || session == null || session.getDumpInfo() == null
-                || CatalogMgr.isInternalCatalog(catalogName)) {
-            return;
+    // A statement-wide number for one estimate, shared by its decisions and its file-source trace. The retries of a
+    // statement keep the tracer, so the number keeps growing instead of reusing the keys of the previous attempt.
+    // Beyond MAX_ESTIMATE_TRACE_ENTRIES the profile keeps no per-estimate detail: the fixed keys are overwritten and
+    // the omitted count grows, so a query planning many scans cannot grow the profile without bound.
+    private static long estimateId() {
+        if (!Tracers.isSetTraceModule(Tracers.Module.EXTERNAL) || !Tracers.isSetTraceMode(Tracers.Mode.VARS)) {
+            return 0;
         }
-        for (Map.Entry<ColumnRefOperator, ColumnStatistic> e : statistics.getColumnStatistics().entrySet()) {
-            session.getDumpInfo().addTableStatistics(table, e.getKey().getName(), e.getValue());
+        long id = Tracers.nextStatementSequence();
+        if (id > MAX_ESTIMATE_TRACE_ENTRIES) {
+            Tracers.count(Tracers.Module.EXTERNAL, "ScanStats.estimates.omitted", 1);
+            return 0;
         }
-        // Also record the total row count. Iceberg has no hms scanRowCount to carry it, and replay needs it so
-        // column NDVs/cardinality are not clamped by a tiny fallback row count. Zero is a valid finite count
-        // (an empty external table) and must be recorded too, otherwise replay substitutes its nonzero fallback
-        // (100 for iceberg / 1 for hive) and plans an empty table with the wrong cardinality.
-        if (statistics.getOutputRowCount() >= 0 && !Double.isInfinite(statistics.getOutputRowCount())) {
-            session.getDumpInfo().addExternalTableRowCount(table, (long) statistics.getOutputRowCount());
-        }
-        if (table instanceof IcebergTable icebergTable
-                && icebergTable.getNativeTable() instanceof BaseTable) {
-            session.getDumpInfo().addExternalTableFormatVersion(table, icebergTable.getFormatVersion());
-        }
-        // For a partitioned iceberg table also record its partition spec + names + per-partition counts (hive
-        // captures the same via OptExternalPartitionPruner) so replay can reproduce partition pruning.
-        if (table instanceof IcebergTable && !((IcebergTable) table).isUnPartitioned()) {
-            captureIcebergPartitionsToDump(session, catalogName, (IcebergTable) table);
-        }
+        return id;
     }
 
-    // Record a partitioned iceberg table's partition spec, partition names, and real per-partition record
-    // counts into the dump. Guarded so a metadata hiccup never fails the query being dumped.
-    private void captureIcebergPartitionsToDump(OptimizerContext session, String catalogName, IcebergTable table) {
-        try {
-            List<String> transforms = table.getPartitionColumnNamesWithTransform();
-            List<String> partitionNames = listPartitionNames(catalogName, table.getCatalogDBName(),
-                    table.getCatalogTableName(), ConnectorMetadataRequestContext.DEFAULT);
-            session.getDumpInfo().addExternalTablePartitions(table, transforms, partitionNames);
-            // Real per-partition record count (Iceberg $partitions.record_count, no data scan), reusing the
-            // existing table_row_count section, so replay reconstructs each partition's DataFile with its true
-            // row count instead of an even total/partitionCount split. getPartitions returns infos positionally
-            // aligned to partitionNames.
-            List<PartitionInfo> partitions = getPartitions(catalogName, table, partitionNames);
-            for (int i = 0; i < partitionNames.size() && i < partitions.size(); i++) {
-                if (partitions.get(i) instanceof Partition) {
-                    long recordCount = ((Partition) partitions.get(i)).getRecordCount();
-                    if (recordCount > 0) {
-                        session.getDumpInfo().addPartitionRowCount(table, partitionNames.get(i), recordCount);
-                    }
-                }
-            }
-        } catch (Exception e) {
-            LOG.warn("failed to capture iceberg partitions for dump: {}.{}",
-                    table.getCatalogDBName(), table.getCatalogTableName(), e);
+    // The same reasons as the debug log, on the query trace. A query can estimate several scans (a join of two
+    // external tables, the same table twice): each decision set goes under its own key, with its table, so one does
+    // not overwrite another.
+    private static void recordDecisions(long estimateId, String catalogName, Table table, List<String> decisions) {
+        if (!Tracers.isSetTraceModule(Tracers.Module.EXTERNAL) || !Tracers.isSetTraceMode(Tracers.Mode.VARS)) {
+            return;
         }
+        String key = estimateId > 0 ? "ScanStats.estimates." + estimateId + ".decisions"
+                : "ScanStats.decisions";
+        Tracers.record(Tracers.Module.EXTERNAL, key,
+                catalogName + "." + table.getName() + ": " + String.join(" | ", decisions));
     }
 
     public Statistics getTableStatistics(OptimizerContext session,

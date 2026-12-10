@@ -21,9 +21,9 @@ import java.util.List;
 /**
  * The statistics a {@link ScanStatsPolicy} chose for a scan.
  *
- * @param tableStatistics the statistics of the table version as read from its sources, before anything specific to
- *                        the scan predicate: what a query dump records, so a replay without table metadata starts
- *                        from the same place
+ * @param tableStatistics the statistics before the policy's refinement from the per-partition ANALYZE rows (see
+ *                        {@link AnalyzeScanStatsPolicy}): what a query dump records. A metadata-first policy has no
+ *                        such refinement, so it records the estimate the scan uses
  * @param scanStatistics  the statistics the scan is planned with (may already include some of its conjuncts, see
  *                        {@link ScanAppliedConjuncts})
  * @param usedAnalyze     whether the statistics come from ANALYZE (the dump then also records their per-column rows)

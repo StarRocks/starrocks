@@ -158,6 +158,33 @@ public class IcebergFileStatsSourceTest {
     }
 
     @Test
+    public void testCollectedStatisticsFollowTheScanStatsContract() {
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).identity("tenant").build();
+        org.apache.iceberg.Table table = new HadoopTables(new Configuration()).create(SCHEMA, spec,
+                Map.of("format-version", "2"), tempDir.resolve("contract").toString());
+        table.newFastAppend().appendFile(file(spec, "tenant=1", 7))
+                .appendFile(file(spec, "tenant=2", 9000)).commit();
+        ScanStatsRequest request = request(table, table.currentSnapshot().snapshotId());
+        ScanStatsPlan plan = plan(request, mock(IcebergCatalog.class));
+        assertNotNull(plan);
+        Statistics statistics = plan.collect(ScanStatsDeadline.NONE);
+        assertNotNull(statistics);
+        // the invariants every source of a scan estimate must keep
+        assertTrue(Double.isFinite(statistics.getOutputRowCount()));
+        assertTrue(statistics.getOutputRowCount() >= 0);
+        assertTrue(statistics.hasReportedAppliedConjuncts());
+        assertEquals(Statistics.RowCountGranularity.PARTITION, statistics.getRowCountGranularity());
+        List<ScalarOperator> predicateConjuncts =
+                com.starrocks.sql.optimizer.Utils.extractConjuncts(request.predicate());
+        for (ScalarOperator applied : statistics.getAppliedConjuncts()) {
+            assertTrue(predicateConjuncts.stream().anyMatch(conjunct -> conjunct == applied));
+        }
+        for (ScalarOperator estimated : statistics.getEstimatedConjuncts()) {
+            assertTrue(statistics.getAppliedConjuncts().stream().anyMatch(conjunct -> conjunct == estimated));
+        }
+    }
+
+    @Test
     public void testCatalogSwitchDisablesPartitionSource() {
         IcebergMetadata metadata = new IcebergMetadata("catalog", null, mock(IcebergCatalog.class), null,
                 new IcebergCatalogProperties(Map.of("iceberg.catalog.type", "hive")),

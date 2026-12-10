@@ -73,7 +73,7 @@ public final class ScanAppliedConjuncts {
         }
         // A source that reports the conjuncts its row count includes is taken at its word (within the prunable
         // partition conjuncts); the format's resolver only stands in for sources that do not report them.
-        Predicate<ScalarOperator> applied = scanStatistics != null && scanStatistics.getAppliedConjuncts() != null
+        Predicate<ScalarOperator> applied = scanStatistics != null && scanStatistics.hasReportedAppliedConjuncts()
                 ? scanStatistics.getAppliedConjuncts()::contains
                 : resolvePrunedPartitionConjuncts(scan, scanStatistics, sessionVariable);
         if (applied == null) {
