@@ -692,8 +692,8 @@ TEST_F(LakeLookUpMultiSegmentTest, OpensOnlyTheTargetSegment) {
     EXPECT_EQ((std::vector<int32_t>{value_of(1, 1), value_of(1, 2)}), values);
 }
 
-// A shared-data lookup reads its locators in parallel off the calling thread, and still returns the rows in
-// locator order, which the permutation built over the locators relies on.
+// A shared-data lookup opens its locators and starts their read-ahead in parallel off the calling thread, then reads
+// them in locator order, which the permutation built over the locators relies on.
 TEST_F(LakeLookUpMultiSegmentTest, ReadsLocatorsInParallelInLocatorOrder) {
     const auto caller = std::this_thread::get_id();
     std::mutex mutex;
@@ -704,6 +704,13 @@ TEST_F(LakeLookUpMultiSegmentTest, ReadsLocatorsInParallelInLocatorOrder) {
         std::lock_guard l(mutex);
         read_threads.insert(std::this_thread::get_id());
         reads++;
+    });
+    std::set<std::thread::id> ready_threads;
+    int readied = 0;
+    SyncPoint::GetInstance()->SetCallBack("SegmentIterator::start_read_ahead::initialized", [&](void*) {
+        std::lock_guard l(mutex);
+        ready_threads.insert(std::this_thread::get_id());
+        readied++;
     });
 
     pipeline::NativeLookUpTask::RowLocators locators;
@@ -730,6 +737,9 @@ TEST_F(LakeLookUpMultiSegmentTest, ReadsLocatorsInParallelInLocatorOrder) {
               read_c1(result));
     EXPECT_EQ(3, reads);
     EXPECT_FALSE(read_threads.contains(caller));
+    // Each locator's segment iterator got ready to read, and started its read-ahead, on the pool.
+    EXPECT_EQ(3, readied);
+    EXPECT_FALSE(ready_threads.contains(caller));
 }
 
 // A locator that fails fails the lookup, after the other locators' reads have finished.

@@ -153,14 +153,26 @@ private:
     StatusOr<ChunkPtr> _late_materialize_by_row_locators(RuntimeState* state, const std::vector<SlotDescriptor*>& slots,
                                                          const RowLocators& row_locators, const ChunkPtr& chunk);
 
-    // Reads the rows of one locator through `adaptor`, appending the chunks to `chunks`. `pool` keeps what the
+    // Prepares `adaptor` for the rows of `row_locator` and returns the iterator over them. `pool` keeps what the
     // adaptor allocates for the read.
+    StatusOr<ChunkIteratorPtr> _open_row_locator(RuntimeState* state, GlobalLateMaterilizationContext* glm_ctx,
+                                                 LookUpTabletAdaptor* adaptor, ObjectPool* pool,
+                                                 const std::vector<SlotDescriptor*>& slots,
+                                                 const RowLocatorTuple& row_locator);
+    // Reads every row of `iterator` into `chunks`, then closes it.
+    Status _drain_row_locator(const ChunkIteratorPtr& iterator, const SparseRange<rowid_t>& row_id_ranges,
+                              std::vector<ChunkPtr>* chunks);
+    // Adds what the reads of a locator added to its adaptor's stats, from `before` to `after`, to the profile.
+    void _report_row_locator_stats(const OlapReaderStatistics& before, const OlapReaderStatistics& after);
+
+    // Reads the rows of one locator through `adaptor`, appending the chunks to `chunks`.
     Status _read_row_locator(RuntimeState* state, GlobalLateMaterilizationContext* glm_ctx,
                              LookUpTabletAdaptor* adaptor, ObjectPool* pool, const std::vector<SlotDescriptor*>& slots,
                              const RowLocatorTuple& row_locator, std::vector<ChunkPtr>* chunks);
 
-    // Reads every locator on the load segment pool, each with its own adaptor, into the slot of `locator_chunks`
-    // at its index; returns the first error in locator order.
+    // Opens every locator on the load segment pool, each with its own adaptor, and starts its read-ahead; then reads
+    // the locators one after another into the slot of `locator_chunks` at their index. Returns the first error in
+    // locator order.
     Status _read_row_locators_in_parallel(RuntimeState* state, GlobalLateMaterilizationContext* glm_ctx,
                                           const std::vector<SlotDescriptor*>& slots, const RowLocators& row_locators,
                                           std::vector<std::vector<ChunkPtr>>* locator_chunks);

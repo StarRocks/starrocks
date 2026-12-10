@@ -175,6 +175,7 @@ void LookUpOperator::_init_counter(RuntimeState* state) {
     _fill_response_timer = ADD_TIMER(_unique_metrics, "FillResponseTime");
     _build_row_id_filter_timer = ADD_TIMER(_unique_metrics, "BuildRowIdFilterTime");
     _row_locator_counter = ADD_COUNTER(_unique_metrics, "RowLocatorCount", TUnit::UNIT);
+    _row_locator_read_ahead_counter = ADD_COUNTER(_unique_metrics, "RowLocatorReadAheadCount", TUnit::UNIT);
     _read_row_locators_timer = ADD_TIMER(_unique_metrics, "ReadRowLocatorsTime");
     _row_locator_io_timer = ADD_TIMER(_unique_metrics, "RowLocatorIOTime");
     _row_locator_remote_io_counter = ADD_COUNTER(_unique_metrics, "RowLocatorRemoteIOCount", TUnit::UNIT);
