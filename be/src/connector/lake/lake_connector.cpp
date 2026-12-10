@@ -2232,9 +2232,16 @@ StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
     // blind to tablet-size skew: a single oversized tablet becomes an un-splittable morsel that one driver
     // scans with a single io task (its sibling io-task slots idle), turning it into a long-tail straggler.
     // Only the lake prepared-physical-split scan can break such a tablet into parallel sub-range morsels,
-    // so the skew override is gated on that optimization; with it off we keep the original count-based gate
-    // verbatim (and pay no extra tablet-metadata lookups).
-    if (!force_split && num_total_scan_ranges >= pipeline_dop && !_enable_lake_prepared_physical_split_scan) {
+    // so the skew override is gated on that optimization; with it off the count-based gate alone decides
+    // (and we pay no extra tablet-metadata lookups).
+    // One tablet per driver is not enough on shared-data: a driver runs its io tasks on different morsels, so a
+    // table of a few big tablets (say 9 tablets of 10 GB for a pipeline_dop of 8) is read by one io task per
+    // tablet, segment after segment, while the cold reads of each segment wait on object storage. Keep tablets
+    // whole only when every driver gets several of them.
+    constexpr size_t kMinTabletsPerDriverToSkipSplit = 4;
+    const bool enough_tablets_per_driver =
+            num_total_scan_ranges >= static_cast<size_t>(pipeline_dop) * kMinTabletsPerDriverToSkipSplit;
+    if (!force_split && enough_tablets_per_driver && !_enable_lake_prepared_physical_split_scan) {
         return false;
     }
 
@@ -2274,7 +2281,7 @@ StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
             max_tablet_rows > ideal_share_rows * _runtime_state->lake_tablet_internal_parallel_skew_split_ratio();
 
     // Count-based gate, now overridable by a skewed big tablet.
-    if (!force_split && num_total_scan_ranges >= pipeline_dop && !has_skewed_big_tablet) {
+    if (!force_split && enough_tablets_per_driver && !has_skewed_big_tablet) {
         return false;
     }
     *scan_parallelism = num_table_rows / *splitted_scan_rows;
