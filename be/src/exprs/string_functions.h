@@ -643,6 +643,9 @@ public:
     DEFINE_VECTORIZED_FN(url_decode);
     static std::string url_decode_func(const std::string& value);
 
+    // Like url_decode, but malformed percent-encoding produces NULL for that row.
+    DEFINE_VECTORIZED_FN(try_url_decode);
+
     static inline char _DUMMY_STRING_FOR_EMPTY_PATTERN = 'A';
 
     DEFINE_VECTORIZED_FN(crc32);

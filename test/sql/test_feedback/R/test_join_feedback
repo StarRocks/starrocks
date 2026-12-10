@@ -1,4 +1,5 @@
--- name: test_join_feedback
+-- name: test_join_feedback @sequential
+-- Plan Advisor state is shared by sessions on the same FE.
 CREATE TABLE `c1_skew` (
   `c0` int(11) NULL COMMENT "",
   `c1` char(50) NULL COMMENT "",

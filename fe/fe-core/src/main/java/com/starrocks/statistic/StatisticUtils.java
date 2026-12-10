@@ -40,6 +40,7 @@ import com.starrocks.common.util.DateUtils;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.connector.ConnectorPartitionTraits;
 import com.starrocks.connector.PartitionInfo;
+import com.starrocks.connector.PartitionUtil;
 import com.starrocks.connector.partitiontraits.DefaultTraits;
 import com.starrocks.http.HttpConnectContext;
 import com.starrocks.qe.ConnectContext;
@@ -80,7 +81,10 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -830,18 +834,140 @@ public class StatisticUtils {
         return Lists.newArrayList(result);
     }
 
+    private static boolean holdsNullValue(String partitionName, Collection<String> nullValues) {
+        try {
+            for (String value : PartitionUtil.toPartitionValues(partitionName)) {
+                if (nullValues.contains(value)) {
+                    return true;
+                }
+            }
+        } catch (Exception e) {
+            // Not a key=value name: nothing to tell, treat it as a regular partition.
+        }
+        return false;
+    }
+
+    // Outlier partitions for a stratified sample: those holding the null value of a partition column, and those
+    // larger than OUTLIER_SIZE_FACTOR times the median partition. Both are rarely like the rest - the writer puts
+    // every row it cannot place into the null partition - so the sample reads them as a stratum of their own
+    // instead of averaging them into the regular partitions. Null-value partitions are always taken (while the
+    // sample has room); the large ones are taken largest first while what they add to the read stays within
+    // `budgetRatio` of what the regular partitions are expected to read (the rest of the sample times their mean
+    // size), each counted at most `readCap` (the per-query scan cap in the unit of `sizes`; <= 0 means none). `sizes` (rows, or bytes when rows are unknown) must cover every partition; empty when there
+    // is nothing to go on.
+    public static final double OUTLIER_SIZE_FACTOR = 8;
+
+    public static List<String> pickOutlierPartitions(List<String> partitions, int sampleSize,
+                                                     Collection<String> nullValues, Map<String, Long> sizes,
+                                                     long readCap, double budgetRatio) {
+        if (sampleSize < 2 || partitions.size() <= sampleSize || sizes.isEmpty() || budgetRatio <= 0) {
+            return Collections.emptyList();
+        }
+        List<Long> sorted = partitions.stream().map(p -> sizes.getOrDefault(p, 0L)).sorted()
+                .collect(Collectors.toList());
+        double median = sorted.get(sorted.size() / 2);
+        List<String> candidates = new ArrayList<>();
+        for (String partition : partitions) {
+            long size = sizes.getOrDefault(partition, 0L);
+            if (size > 0 && (holdsNullValue(partition, nullValues) || size > OUTLIER_SIZE_FACTOR * median)) {
+                candidates.add(partition);
+            }
+        }
+        candidates.sort(Comparator.comparingLong((String p) -> sizes.getOrDefault(p, 0L)).reversed()
+                .thenComparing(Comparator.naturalOrder()));
+        // What the regular sample is expected to read is its partitions' mean size, not the median: sizes are
+        // skewed, and the median sits well below the mean.
+        Set<String> candidateSet = new HashSet<>(candidates);
+        double regularTotal = 0;
+        int regularCount = 0;
+        for (String partition : partitions) {
+            if (!candidateSet.contains(partition)) {
+                regularTotal += sizes.getOrDefault(partition, 0L);
+                regularCount++;
+            }
+        }
+        double mean = regularCount > 0 ? regularTotal / regularCount : median;
+        List<String> outliers = new ArrayList<>();
+        double used = 0;
+        // Null-value partitions first and regardless of the budget: whatever share of the table they hold, their
+        // nulls are not like the rest, and each is one query bounded by the scan cap (a truncated read is scaled
+        // back to the partition's total). The budget bounds the large ones, of which a skewed table can have many.
+        for (String partition : candidates) {
+            if (holdsNullValue(partition, nullValues) && outliers.size() + 1 < sampleSize) {
+                outliers.add(partition);
+            }
+        }
+        for (String partition : candidates) {
+            if (outliers.contains(partition)) {
+                continue;
+            }
+            long size = sizes.get(partition);
+            double read = readCap > 0 ? Math.min(size, readCap) : size;
+            double budget = budgetRatio * (sampleSize - outliers.size() - 1) * mean;
+            if (outliers.size() + 1 >= sampleSize || used + read > budget) {
+                continue;
+            }
+            outliers.add(partition);
+            used += read;
+        }
+        return outliers;
+    }
+
     public static List<String> getLatestPartitionsSample(List<String> partitions, int sampleSize) {
+        return getLatestPartitionsSample(partitions, sampleSize, Collections.emptySet());
+    }
+
+    // Same as above, but a partition holding the null value of some partition column (Iceberg `null`, Hive
+    // `__HIVE_DEFAULT_PARTITION__`; see `nullValues`) is only picked once every other partition is. Its name
+    // compares above every value of the column, so it would always be taken as the "latest" partition, and it is
+    // rarely like the others: rows the writer could not place in a partition all land in it, so it can be many
+    // times a regular partition's size, with a very different null rate in the other columns - and the read path
+    // scales the sampled partitions' average up to the whole table.
+    public static List<String> getLatestPartitionsSample(List<String> partitions, int sampleSize,
+                                                         Collection<String> nullValues) {
+        return getLatestPartitionsSample(partitions, sampleSize, nullValues, false);
+    }
+
+    // `nullAsCandidates`: the null-value partitions stay candidates of the hash stretches instead of being left
+    // out, though never the min/max boundary. A stratified sample needs this for those it could not afford to
+    // read as outliers: the estimate scales to every partition's rows, so none may be ruled out of the pick.
+    public static List<String> getLatestPartitionsSample(List<String> partitions, int sampleSize,
+                                                         Collection<String> nullValues, boolean nullAsCandidates) {
         checkArgument(sampleSize > 0, "sampleSize is expected to be greater than zero");
+        if (!nullValues.isEmpty() && partitions.size() > sampleSize) {
+            List<String> regular = new ArrayList<>();
+            List<String> withNull = new ArrayList<>();
+            for (String partition : partitions) {
+                if (holdsNullValue(partition, nullValues)) {
+                    withNull.add(partition);
+                } else {
+                    regular.add(partition);
+                }
+            }
+            if (!withNull.isEmpty()) {
+                if (regular.size() >= sampleSize) {
+                    return nullAsCandidates ? spreadSample(regular, partitions, sampleSize)
+                            : getLatestPartitionsSample(regular, sampleSize, Collections.emptySet());
+                }
+                List<String> result = new ArrayList<>(regular);
+                withNull.stream().sorted().limit(sampleSize - regular.size()).forEachOrdered(result::add);
+                return result;
+            }
+        }
 
         if (partitions.size() <= sampleSize) {
             return partitions;
         }
+        return spreadSample(partitions, partitions, sampleSize);
+    }
 
+    // max and min of `boundaries`, then one pick per equal stretch of the rest of `partitions`.
+    private static List<String> spreadSample(List<String> boundaries, List<String> partitions, int sampleSize) {
         LinkedHashSet<String> sortedSet = new LinkedHashSet<>();
         int left = sampleSize;
-        String min = partitions.get(0);
-        String max = partitions.get(0);
-        for (String partition : partitions) {
+        String min = boundaries.get(0);
+        String max = boundaries.get(0);
+        for (String partition : boundaries) {
             if (partition.compareTo(min) < 0) {
                 min = partition;
             } else if (partition.compareTo(max) > 0) {
@@ -856,12 +982,38 @@ public class StatisticUtils {
             left--;
         }
 
+        // The rest is spread over the whole range instead of being the latest partitions: the remaining partitions,
+        // in name order, are cut into `left` equal stretches and each gives the one with the smallest hash. The
+        // latest partitions are one stretch of time - a seasonal table makes them larger than the average one,
+        // which the read path scales up to the whole table, and a column whose values change over time (a
+        // versioned dimension key, an id that keeps growing) has values there that older partitions never hold,
+        // which no extrapolation can recover from the sample. A plain hash pick fixes that too but clusters by
+        // chance when the sample is small; one pick per stretch covers the range evenly, and taking the smallest
+        // hash in each keeps the pick stable from one run to the next, where a fixed stride would shift every
+        // pick whenever a partition is added. The max and min above still bound columns that grow with the key.
         if (left > 0) {
-            partitions.stream()
+            HashFunction hashFunction = Hashing.murmur3_128();
+            List<String> rest = partitions.stream()
                     .filter(partition -> !sortedSet.contains(partition))
-                    .sorted(Comparator.reverseOrder())
-                    .limit(left)
-                    .forEachOrdered(sortedSet::add);
+                    .sorted()
+                    .collect(Collectors.toList());
+            int n = rest.size();
+            for (int i = 0; i < left && i < n; i++) {
+                int from = (int) ((long) i * n / left);
+                int to = (int) ((long) (i + 1) * n / left);
+                String pick = null;
+                long pickHash = 0;
+                for (int j = from; j < to; j++) {
+                    long h = hashFunction.hashUnencodedChars(rest.get(j)).asLong();
+                    if (pick == null || h < pickHash || (h == pickHash && rest.get(j).compareTo(pick) < 0)) {
+                        pick = rest.get(j);
+                        pickHash = h;
+                    }
+                }
+                if (pick != null) {
+                    sortedSet.add(pick);
+                }
+            }
         }
 
         return new ArrayList<>(sortedSet);

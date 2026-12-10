@@ -17,12 +17,14 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "base/testutil/assert.h"
+#include "base/testutil/sync_point.h"
 #include "base/utility/defer_op.h"
 #include "common/config_exec_flow_fwd.h"
 #include "common/object_pool.h"
@@ -36,6 +38,7 @@
 #include "exec/runtime/group_execution/execution_group.h"
 #include "exec/runtime/pipeline.h"
 #include "exec/runtime/pipeline_driver.h"
+#include "exec/runtime/query_context.h"
 #include "exec/runtime/schedule/event_scheduler.h"
 #include "exec_primitive/pipeline/operator.h"
 #include "exec_primitive/pipeline/operator_factory.h"
@@ -196,52 +199,135 @@ TEST(FragmentContextManagerExecRuntimeTest, RegisterGetAndUnregisterFragments) {
     EXPECT_EQ(nullptr, manager.get(fragment_id));
 }
 
-TEST(FragmentContextExecRuntimeTest, FailureAuditUsesInjectedExecutionServicesWithoutExecEnv) {
-    CpuInfo::init();
+class FragmentFinalStatusTest : public testing::Test {
+protected:
+    void SetUp() override {
+        CpuInfo::init();
 
-    RecordingDriverExecutor* recording_executor = nullptr;
-    workgroup::PipelineExecutorSetConfig config{
-            1, 1, 1, 1, CpuUtil::CpuIds{}, false, false, PipelineExecutorMetrics::instance()};
-    workgroup::WorkGroupManager manager(
-            config, nullptr, [](DriverQueueMetrics*) { return std::make_unique<NoopDriverQueue>(); },
-            [&recording_executor](const std::string& name, const CpuUtil::CpuIds& cpuids,
-                                  const std::vector<CpuUtil::CpuIds>& borrowed_cpuids, uint32_t num_driver_threads,
-                                  PipelineExecutorMetrics* metrics,
-                                  const workgroup::WorkGroupSchedulePolicy& schedule_policy)
-                    -> StatusOr<std::unique_ptr<DriverExecutor>> {
-                (void)name;
-                (void)cpuids;
-                (void)borrowed_cpuids;
-                (void)num_driver_threads;
-                (void)metrics;
-                (void)schedule_policy;
-                auto executor = std::make_unique<RecordingDriverExecutor>();
-                recording_executor = executor.get();
-                return std::move(executor);
-            });
-    ASSERT_OK(manager.start());
+        workgroup::PipelineExecutorSetConfig config{
+                1, 1, 1, 1, CpuUtil::CpuIds{}, false, false, PipelineExecutorMetrics::instance()};
+        _manager = std::make_unique<workgroup::WorkGroupManager>(
+                config, nullptr, [](DriverQueueMetrics*) { return std::make_unique<NoopDriverQueue>(); },
+                [this](const std::string&, const CpuUtil::CpuIds&, const std::vector<CpuUtil::CpuIds>&, uint32_t,
+                       PipelineExecutorMetrics*,
+                       const workgroup::WorkGroupSchedulePolicy&) -> StatusOr<std::unique_ptr<DriverExecutor>> {
+                    auto executor = std::make_unique<RecordingDriverExecutor>();
+                    _recording_executor = executor.get();
+                    return std::move(executor);
+                });
+        ASSERT_OK(_manager->start());
+        ASSERT_NE(nullptr, _recording_executor);
+        _execution_services.workgroup_manager = _manager.get();
+        _query_execution_services.execution = &_execution_services;
+    }
 
-    ExecutionEnv execution_services;
-    execution_services.workgroup_manager = &manager;
-    QueryExecutionServices query_execution_services;
-    query_execution_services.execution = &execution_services;
+    void TearDown() override { _manager->close(); }
 
+    void attach_runtime_state(FragmentContext& fragment_ctx) {
+        auto runtime_state = std::make_shared<RuntimeState>(TQueryGlobals{});
+        runtime_state->set_query_execution_services(&_query_execution_services);
+        _query_ctx->attach_to_runtime_state(runtime_state.get());
+        fragment_ctx.attach_to_runtime_state(runtime_state.get());
+        runtime_state->set_fragment_dict_state(fragment_ctx.dict_state());
+        fragment_ctx.set_runtime_state(std::move(runtime_state));
+    }
+
+    std::unique_ptr<workgroup::WorkGroupManager> _manager;
+    RecordingDriverExecutor* _recording_executor = nullptr;
+    ExecutionEnv _execution_services;
+    QueryExecutionServices _query_execution_services;
+    QueryContextPtr _query_ctx = QueryContext::create();
+};
+
+TEST_F(FragmentFinalStatusTest, FailureAuditUsesInjectedExecutionServicesWithoutExecEnv) {
     FragmentContext fragment_ctx;
-    auto runtime_state = std::make_shared<RuntimeState>(TQueryGlobals{});
-    runtime_state->set_query_execution_services(&query_execution_services);
-    auto* query_ctx = reinterpret_cast<QueryContext*>(static_cast<uintptr_t>(0x1234));
-    runtime_state->set_query_ctx(query_ctx, nullptr, nullptr);
-    runtime_state->set_fragment_ctx(&fragment_ctx, &fragment_ctx.fragment_runtime_state());
-    runtime_state->set_fragment_dict_state(fragment_ctx.dict_state());
-    fragment_ctx.set_runtime_state(std::move(runtime_state));
+    attach_runtime_state(fragment_ctx);
 
-    fragment_ctx.set_final_status(Status::InternalError("injected failure"));
+    fragment_ctx.cancel(Status::InternalError("injected failure"));
 
-    ASSERT_NE(nullptr, recording_executor);
-    EXPECT_EQ(1, recording_executor->audit_failure_count);
-    EXPECT_EQ(query_ctx, recording_executor->last_query_ctx);
-    EXPECT_EQ(&fragment_ctx, recording_executor->last_fragment_ctx);
-    manager.close();
+    EXPECT_EQ(1, _recording_executor->audit_failure_count);
+    EXPECT_EQ(_query_ctx.get(), _recording_executor->last_query_ctx);
+    EXPECT_EQ(&fragment_ctx, _recording_executor->last_fragment_ctx);
+}
+
+TEST_F(FragmentFinalStatusTest, ConcurrentReaderSeesPublishedStatusBeforeCancellationSideEffects) {
+    FragmentContext fragment_ctx;
+    attach_runtime_state(fragment_ctx);
+    auto* runtime_state = fragment_ctx.runtime_state();
+    EXPECT_TRUE(runtime_state->fragment_runtime_state()->final_status().ok());
+
+    constexpr auto publish_point = "FragmentContext::set_final_status:after_publish";
+    std::promise<void> published;
+    auto published_future = published.get_future();
+    std::promise<void> resume;
+    auto resume_future = resume.get_future();
+
+    auto* sync_point = SyncPoint::GetInstance();
+    sync_point->SetCallBack(publish_point, [&](void*) {
+        published.set_value();
+        EXPECT_EQ(std::future_status::ready, resume_future.wait_for(std::chrono::seconds(10)));
+    });
+    sync_point->EnableProcessing();
+    DeferOp clear_sync_point([&]() {
+        sync_point->DisableProcessing();
+        sync_point->ClearCallBack(publish_point);
+    });
+
+    {
+        std::thread cancel_thread([&]() { fragment_ctx.cancel(Status::Cancelled("UserCancel")); });
+        DeferOp resume_and_join([&]() {
+            resume.set_value();
+            cancel_thread.join();
+        });
+        ASSERT_EQ(std::future_status::ready, published_future.wait_for(std::chrono::seconds(10)));
+
+        EXPECT_TRUE(runtime_state->is_cancelled());
+        // The result sink and fragment reporter may read as soon as the status is published.
+        const auto status = runtime_state->fragment_runtime_state()->final_status();
+        EXPECT_TRUE(status.is_cancelled());
+        EXPECT_EQ("UserCancel", status.detailed_message());
+
+        fragment_ctx.finish();
+        EXPECT_TRUE(fragment_ctx.final_status().is_cancelled());
+    }
+
+    EXPECT_EQ(1, _recording_executor->audit_failure_count);
+    EXPECT_EQ(_query_ctx.get(), _recording_executor->last_query_ctx);
+    EXPECT_EQ(&fragment_ctx, _recording_executor->last_fragment_ctx);
+    EXPECT_EQ("UserCancel", fragment_ctx.final_status().detailed_message());
+}
+
+TEST_F(FragmentFinalStatusTest, FirstStatusDeterminesFailureAudit) {
+    struct TestCase {
+        Status status;
+        int expected_failure_audits;
+    };
+    const TestCase cases[] = {
+            {Status::OK(), 0},
+            {Status::Cancelled("QueryFinished"), 0},
+            {Status::Cancelled("LimitReach"), 0},
+            {Status::Cancelled("TimeOut"), 1},
+            {Status::TimedOut("Query reached its timeout"), 1},
+    };
+    for (const auto& test_case : cases) {
+        SCOPED_TRACE(test_case.status.to_string());
+        FragmentContext fragment_ctx;
+        attach_runtime_state(fragment_ctx);
+        const auto audit_count_before = _recording_executor->audit_failure_count;
+
+        if (test_case.status.ok()) {
+            fragment_ctx.finish();
+        } else {
+            fragment_ctx.cancel(test_case.status);
+        }
+        EXPECT_TRUE(fragment_ctx.runtime_state()->is_cancelled());
+        fragment_ctx.cancel(Status::InternalError("late failure"));
+
+        const auto status = fragment_ctx.final_status();
+        EXPECT_EQ(test_case.status.code(), status.code());
+        EXPECT_EQ(test_case.status.detailed_message(), status.detailed_message());
+        EXPECT_EQ(audit_count_before + test_case.expected_failure_audits, _recording_executor->audit_failure_count);
+    }
 }
 
 // Regression test for the scan-teardown use-after-free that crashed CN nodes:
@@ -335,6 +421,14 @@ void instantiate_test_drivers(FragmentContext* fragment_ctx, QueryRuntimeState* 
     }
 }
 
+Status prepare_test_active_drivers(FragmentContext* fragment_ctx) {
+    // Set up the parent timers that FragmentExecutor::execute() creates before driver preparation.
+    auto* profile = fragment_ctx->runtime_state()->runtime_profile();
+    ADD_TIMER(profile, "FragmentInstancePrepareTime");
+    ADD_CHILD_TIMER_THESHOLD(profile, "prepare-pipeline-driver", "FragmentInstancePrepareTime", 10_ms);
+    return fragment_ctx->prepare_active_drivers();
+}
+
 TEST(FragmentContextExecRuntimeTest, ReportExecStateSkipsUnpublishedAdaptivePipeline) {
     CpuInfo::init();
 
@@ -395,7 +489,7 @@ TEST(FragmentContextExecRuntimeTest, ReportExecStateSkipsUnpublishedAdaptivePipe
     ASSERT_OK(fragment_ctx.prepare_all_pipelines());
     p0->setup_pipeline_profile(state);
     instantiate_test_drivers(&fragment_ctx, &query_runtime_state, p0.get());
-    ASSERT_OK(fragment_ctx.prepare_active_drivers());
+    ASSERT_OK(prepare_test_active_drivers(&fragment_ctx));
 
     EXPECT_TRUE(p0->is_drivers_prepared());
     EXPECT_FALSE(p1->is_drivers_prepared());
@@ -507,7 +601,7 @@ TEST(FragmentContextExecRuntimeTest, ConcurrentAdaptivePublishAndProfileReport) 
         ASSERT_OK(fragment_ctx.prepare_all_pipelines());
         p0->setup_pipeline_profile(state);
         instantiate_test_drivers(&fragment_ctx, &query_runtime_state, p0.get());
-        ASSERT_OK(fragment_ctx.prepare_active_drivers());
+        ASSERT_OK(prepare_test_active_drivers(&fragment_ctx));
 
         ASSERT_NE(nullptr, recording_executor);
         const int base_merges = recording_executor->merged_profile_count.load(std::memory_order_acquire);
@@ -638,7 +732,7 @@ TEST(FragmentContextExecRuntimeTest, CancelDuringAdaptivePrepareWakesDriverOnBlo
     instantiate_test_drivers(&fragment_ctx, &query_runtime_state, p0.get());
     p0->drivers()[0]->set_observer(fragment_ctx.event_scheduler()->create_driver_observer(p0->drivers()[0].get()));
     p0->drivers()[0]->assign_observer();
-    ASSERT_OK(fragment_ctx.prepare_active_drivers());
+    ASSERT_OK(prepare_test_active_drivers(&fragment_ctx));
 
     // Instantiate adaptive pipeline p1 with an observer, then cancel before p1 finishes prepare.
     instantiate_test_drivers(&fragment_ctx, &query_runtime_state, p1.get());

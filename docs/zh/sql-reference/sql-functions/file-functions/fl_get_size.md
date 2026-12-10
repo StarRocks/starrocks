@@ -13,6 +13,8 @@ import Experimental from '../../../_assets/commonMarkdown/_experimental.mdx'
 
 提取 [FILE](../../data-types/other-data-types/FILE.md) 值的 `size` 字段。
 
+该函数自 v4.2.1 起支持。
+
 ## 语法
 
 ```sql

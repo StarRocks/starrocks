@@ -15,11 +15,15 @@
 package com.starrocks.warehouse.cngroup;
 
 import com.starrocks.common.ErrorReportException;
+import com.starrocks.lake.StarOSAgent;
+import com.starrocks.persist.DropComputeNodeLog;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.system.ComputeNode;
 import com.starrocks.warehouse.Warehouse;
 import com.starrocks.warehouse.WarehouseTestBase;
+import mockit.Mock;
+import mockit.MockUp;
 import org.assertj.core.util.Lists;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -96,6 +100,29 @@ public class WarehouseComputeResourceProviderTest extends WarehouseTestBase {
         ComputeResource computeResource = acquireDefaultWarehouseResource();
         List<ComputeNode> result = provider.getAliveComputeNodes(computeResource);
         assertThat(result.isEmpty()).isFalse();
+    }
+
+    @Test
+    public void testProviderGetAliveComputeNodesAfterConcurrentDrop() {
+        // GIVEN
+        final var computeResource = acquireDefaultWarehouseResource();
+        final var nodes = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
+        final var survivor = nodes.getBackendOrComputeNode(10001L);
+        final var dropped = new ComputeNode(10002L, "127.0.0.2", 9050);
+        nodes.addComputeNode(dropped);
+
+        new MockUp<StarOSAgent>() {
+            @Mock
+            public List<Long> getWorkersByWorkerGroup(long workerGroupId) {
+                List<Long> nodeIds = List.of(dropped.getId(), survivor.getId());
+                // Reproduce a follower replaying a drop after IDs are listed, before the provider resolves them.
+                nodes.replayDropComputeNode(new DropComputeNodeLog(dropped.getId()));
+                return nodeIds;
+            }
+        };
+
+        // WHEN / THEN
+        Assertions.assertEquals(List.of(survivor), provider.getAliveComputeNodes(computeResource));
     }
 
     @Test

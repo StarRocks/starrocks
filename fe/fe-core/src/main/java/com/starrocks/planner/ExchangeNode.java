@@ -113,13 +113,13 @@ public class ExchangeNode extends PlanNode {
             if (inputNode instanceof SortNode) {
                 SortNode sortNode = (SortNode) inputNode;
                 if (Objects.equals(TopNType.ROW_NUMBER, sortNode.getTopNType()) &&
-                        CollectionUtils.isEmpty(sortNode.getSortInfo().getPartitionExprs()) && !sortNode.isPerPipeline()) {
-                    limit = inputNode.limit;
+                        CollectionUtils.isEmpty(sortNode.getSortInfo().getPartitionExprs())) {
+                    limit = inputNode.getOutputLimit();
                 } else {
                     unsetLimit();
                 }
             } else {
-                limit = inputNode.limit;
+                limit = inputNode.getOutputLimit();
             }
         }
         computeTupleIds();

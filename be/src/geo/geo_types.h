@@ -179,11 +179,13 @@ public:
     // Uses the same coordinate preparation and S2 topology policy as from_coords.
     static bool is_valid_ring(const GeoCoordinateList& coordinates);
 
-    // Check small rings directly with the same S2 predicates; large rings use is_valid_ring.
+    // Same verdict as is_valid_ring. Rings up to kMaxDirectVertices are checked with a direct
+    // O(V^2) edge-pair scan (no S2Loop/S2Polygon/index construction); larger rings use is_valid_ring.
+    // For a one-ring polygon this equals from_coords(...) == GEO_PARSE_OK; spherical_is_valid uses it.
     static bool is_valid_ring_direct(const GeoCoordinateList& coordinates);
 
-    // Upper bound for the direct O(V^2) ring checks (validation and point relation);
-    // chosen by a paired sweep over 4..512 vertices.
+    // Upper bound for the direct O(V^2) ring checks (validation and point relation). Conservative:
+    // a paired sweep over 4..512 vertices found the direct checks faster at every tested size.
     static constexpr size_t kMaxDirectVertices = 512;
 
     // False means not applicable; the caller must use point_relation on a full polygon.

@@ -57,7 +57,7 @@ public class EliminateNegationsRewriter extends ScalarOperatorVisitor<ScalarOper
 
     @Override
     public ScalarOperator visitInPredicate(InPredicateOperator predicate, Void context) {
-        return new InPredicateOperator(!predicate.isNotIn(), predicate.getChildren());
+        return predicate.withArguments(!predicate.isNotIn(), predicate.getChildren());
     }
 
     @Override

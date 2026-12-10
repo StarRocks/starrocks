@@ -18,7 +18,7 @@ MAP map_from_arrays(ARRAY keys, ARRAY values)
 
 ## Parameters
 
-- `keys`: 結果の MAP のキーを構築するために使用します。キーの要素がユニークであることを確認してください。
+- `keys`: 結果の MAP のキーを構築するために使用します。キーの要素がユニークであることを確認してください。要素は BITMAP、HLL、PERCENTILE 型にすることはできず、これらの型を含むこともできません。
 - `values`: 結果の MAP の値を構築するために使用します。
 
 ## Return value

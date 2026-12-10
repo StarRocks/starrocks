@@ -82,13 +82,15 @@ public class KafkaProgress extends RoutineLoadProgress {
         }
     }
 
+    // The offsets of those of the given partitions that the progress has. Each partition is looked up once: a task that
+    // holds every partition of a job, as a coordinated round does, is renewed in the commit of its txn, under the
+    // table lock.
     public Map<Integer, Long> getPartitionIdToOffset(List<Integer> partitionIds) {
         Map<Integer, Long> result = Maps.newHashMap();
-        for (Map.Entry<Integer, Long> entry : partitionIdToOffset.entrySet()) {
-            for (Integer partitionId : partitionIds) {
-                if (entry.getKey().equals(partitionId)) {
-                    result.put(partitionId, entry.getValue());
-                }
+        for (Integer partitionId : partitionIds) {
+            Long offset = partitionId == null ? null : partitionIdToOffset.get(partitionId);
+            if (offset != null) {
+                result.put(partitionId, offset);
             }
         }
         return result;

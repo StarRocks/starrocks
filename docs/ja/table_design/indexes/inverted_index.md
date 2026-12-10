@@ -30,6 +30,12 @@ StarRocksは、基盤となるデータを列ごとに整理されたデータ�
 
 ### 全文転置インデックスの作成
 
+v4.2.0 では、全文転置インデックスを作成する前に、FE 構成項目 `enable_experimental_gin` を有効にする必要があります。v4.2.1 以降、この構成項目は削除されており、この手順は不要です。
+
+```sql
+ADMIN SET FRONTEND CONFIG ("enable_experimental_gin" = "true");
+```
+
 :::note
 テーブルに全文転置インデックスを作成する場合、`replicated_storage`機能を無効にする必要があります。
 

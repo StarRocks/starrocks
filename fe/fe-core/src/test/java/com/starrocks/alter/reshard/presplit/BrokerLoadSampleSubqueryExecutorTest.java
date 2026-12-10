@@ -17,6 +17,7 @@ package com.starrocks.alter.reshard.presplit;
 import com.google.common.collect.Lists;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.NullVariant;
+import com.starrocks.catalog.TableFunctionTable;
 import com.starrocks.common.Config;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.load.BrokerFileGroup;
@@ -163,11 +164,12 @@ class BrokerLoadSampleSubqueryExecutorTest {
         BrokerLoadSampleSubqueryExecutor executor = new BrokerLoadSampleSubqueryExecutor(
                 /*sampleQueryRunner=*/ (sql, computeResource, ignoredQueryTimeoutSeconds) -> List.of());
 
-        StarRocksException thrown = Assertions.assertThrows(StarRocksException.class,
+        PreSplitSourceUnsupportedException thrown = Assertions.assertThrows(PreSplitSourceUnsupportedException.class,
                 () -> executor.execute(bigintRequest(
                         brokerBacked,
                         List.of(mockFileGroup("parquet")),
                         List.of(List.of(brokerFileStatus("s3://b/x.parquet", 1024L))))));
+        Assertions.assertEquals(SkipReason.UNSUPPORTED_LOAD_SOURCE, thrown.reason());
         Assertions.assertTrue(thrown.getMessage().contains("broker-backed"),
                 "error should call out broker-backed rejection: " + thrown.getMessage());
     }
@@ -177,11 +179,12 @@ class BrokerLoadSampleSubqueryExecutorTest {
         BrokerLoadSampleSubqueryExecutor executor = new BrokerLoadSampleSubqueryExecutor(
                 /*sampleQueryRunner=*/ (sql, computeResource, ignoredQueryTimeoutSeconds) -> List.of());
 
-        Assertions.assertThrows(StarRocksException.class,
+        StarRocksException thrown = Assertions.assertThrows(StarRocksException.class,
                 () -> executor.execute(bigintRequest(
                         /*brokerDesc=*/ null,
                         List.of(mockFileGroup("parquet")),
                         List.of(List.of(brokerFileStatus("s3://b/x.parquet", 1024L))))));
+        Assertions.assertFalse(thrown instanceof PreSplitSourceUnsupportedException);
     }
 
     @Test
@@ -189,11 +192,12 @@ class BrokerLoadSampleSubqueryExecutorTest {
         BrokerLoadSampleSubqueryExecutor executor = new BrokerLoadSampleSubqueryExecutor(
                 /*sampleQueryRunner=*/ (sql, computeResource, ignoredQueryTimeoutSeconds) -> List.of());
 
-        StarRocksException thrown = Assertions.assertThrows(StarRocksException.class,
+        PreSplitSourceUnsupportedException thrown = Assertions.assertThrows(PreSplitSourceUnsupportedException.class,
                 () -> executor.execute(bigintRequest(
                         new BrokerDesc(Map.of()),
                         List.of(mockFileGroup(/*format=*/ null)),
                         List.of(List.of(brokerFileStatus("s3://b/x.parquet", 1024L))))));
+        Assertions.assertEquals(SkipReason.UNSUPPORTED_LOAD_SOURCE, thrown.reason());
         Assertions.assertTrue(thrown.getMessage().contains("no declared format"),
                 "error should call out missing format: " + thrown.getMessage());
     }
@@ -203,13 +207,14 @@ class BrokerLoadSampleSubqueryExecutorTest {
         BrokerLoadSampleSubqueryExecutor executor = new BrokerLoadSampleSubqueryExecutor(
                 /*sampleQueryRunner=*/ (sql, computeResource, ignoredQueryTimeoutSeconds) -> List.of());
 
-        StarRocksException thrown = Assertions.assertThrows(StarRocksException.class,
+        PreSplitSourceUnsupportedException thrown = Assertions.assertThrows(PreSplitSourceUnsupportedException.class,
                 () -> executor.execute(bigintRequest(
                         new BrokerDesc(Map.of()),
                         List.of(mockFileGroup("parquet"), mockFileGroup("orc")),
                         List.of(
                                 List.of(brokerFileStatus("s3://b/x.parquet", 1024L)),
                                 List.of(brokerFileStatus("s3://b/y.orc", 1024L))))));
+        Assertions.assertEquals(SkipReason.UNSUPPORTED_LOAD_SOURCE, thrown.reason());
         Assertions.assertTrue(thrown.getMessage().contains("disagree on format"),
                 "error should call out format mismatch: " + thrown.getMessage());
     }
@@ -219,11 +224,12 @@ class BrokerLoadSampleSubqueryExecutorTest {
         BrokerLoadSampleSubqueryExecutor executor = new BrokerLoadSampleSubqueryExecutor(
                 /*sampleQueryRunner=*/ (sql, computeResource, ignoredQueryTimeoutSeconds) -> List.of());
 
-        StarRocksException thrown = Assertions.assertThrows(StarRocksException.class,
+        PreSplitSourceUnsupportedException thrown = Assertions.assertThrows(PreSplitSourceUnsupportedException.class,
                 () -> executor.execute(bigintRequest(
                         new BrokerDesc(Map.of()),
                         List.of(mockFileGroup("json")),
                         List.of(List.of(brokerFileStatus("s3://b/x.json", 1024L))))));
+        Assertions.assertEquals(SkipReason.UNSUPPORTED_LOAD_SOURCE, thrown.reason());
         Assertions.assertTrue(thrown.getMessage().contains("not yet supported"),
                 "error should call out unsupported format: " + thrown.getMessage());
     }
@@ -273,6 +279,7 @@ class BrokerLoadSampleSubqueryExecutorTest {
                         new BrokerDesc(Map.of()),
                         List.of(mockFileGroup("parquet")),
                         List.of(List.<TBrokerFileStatus>of()))));
+        Assertions.assertFalse(thrown instanceof PreSplitSourceUnsupportedException);
         Assertions.assertTrue(thrown.getMessage().contains("no files to sample"),
                 "error should call out empty resolved file list: " + thrown.getMessage());
     }
@@ -282,45 +289,103 @@ class BrokerLoadSampleSubqueryExecutorTest {
         BrokerLoadSampleSubqueryExecutor executor = new BrokerLoadSampleSubqueryExecutor(
                 /*sampleQueryRunner=*/ (sql, computeResource, ignoredQueryTimeoutSeconds) -> List.of());
 
-        StarRocksException thrown = Assertions.assertThrows(StarRocksException.class,
+        PreSplitSourceUnsupportedException thrown = Assertions.assertThrows(PreSplitSourceUnsupportedException.class,
                 () -> executor.execute(bigintRequest(
                         new BrokerDesc(Map.of()),
                         List.of(mockFileGroup("parquet")),
                         List.of(List.of(brokerFileStatus("s3://b/contains,comma.parquet", 1024L))))));
-        Assertions.assertTrue(thrown.getMessage().contains("path-list separator"),
-                "error should call out comma in path: " + thrown.getMessage());
+        Assertions.assertEquals(SkipReason.UNSUPPORTED_LOAD_SOURCE, thrown.reason());
+        Assertions.assertTrue(thrown.getMessage().contains("would not read as written"),
+                "error should call out the path: " + thrown.getMessage());
+        Assertions.assertFalse(thrown.getMessage().contains("contains,comma"));
     }
 
     @Test
-    void whereClauseOnFileGroupIsRejected() {
-        BrokerFileGroup fileGroup = mockFileGroup("parquet");
-        Mockito.when(fileGroup.getWhereExpr()).thenReturn(Mockito.mock(Expr.class));
-        BrokerLoadSampleSubqueryExecutor executor = new BrokerLoadSampleSubqueryExecutor(
-                /*sampleQueryRunner=*/ (sql, computeResource, ignoredQueryTimeoutSeconds) -> List.of());
+    void pathContainingAGlobCharacterIsRejected() {
+        // FILES globs every path it is given, so a file whose name holds a glob character would pull others in
+        for (String path : List.of("s3://b/part-?.parquet", "s3://b/part-*.parquet")) {
+            BrokerLoadSampleSubqueryExecutor executor = new BrokerLoadSampleSubqueryExecutor(
+                    /*sampleQueryRunner=*/ (sql, computeResource, ignoredQueryTimeoutSeconds) -> List.of());
 
-        StarRocksException thrown = Assertions.assertThrows(StarRocksException.class,
-                () -> executor.execute(bigintRequest(
-                        new BrokerDesc(Map.of()),
-                        List.of(fileGroup),
-                        List.of(List.of(brokerFileStatus("s3://b/x.parquet", 1024L))))));
-        Assertions.assertTrue(thrown.getMessage().contains("WHERE filter"),
-                "error should call out WHERE filter rejection: " + thrown.getMessage());
+            PreSplitSourceUnsupportedException thrown = Assertions.assertThrows(
+                    PreSplitSourceUnsupportedException.class,
+                    () -> executor.execute(bigintRequest(
+                            new BrokerDesc(Map.of()),
+                            List.of(mockFileGroup("parquet")),
+                            List.of(List.of(brokerFileStatus(path, 1024L))))));
+            Assertions.assertEquals(SkipReason.UNSUPPORTED_LOAD_SOURCE, thrown.reason());
+        }
     }
 
     @Test
-    void negativeLoadIsRejected() {
-        BrokerFileGroup fileGroup = mockFileGroup("parquet");
-        Mockito.when(fileGroup.isNegative()).thenReturn(true);
+    void pathColumnNamesFilesWouldNotReadBackAreRejected() {
+        AtomicInteger runnerCalls = new AtomicInteger();
         BrokerLoadSampleSubqueryExecutor executor = new BrokerLoadSampleSubqueryExecutor(
-                /*sampleQueryRunner=*/ (sql, computeResource, ignoredQueryTimeoutSeconds) -> List.of());
+                /*sampleQueryRunner=*/ (sql, computeResource, ignoredQueryTimeoutSeconds) -> {
+                    runnerCalls.incrementAndGet();
+                    return List.of();
+                });
 
-        StarRocksException thrown = Assertions.assertThrows(StarRocksException.class,
+        // FILES would read ["a", "b"], then ["p"], then ["p"]
+        for (String pathName : List.of("a,b", " p", "p ")) {
+            BrokerFileGroup fileGroup = mockFileGroup("parquet");
+            Mockito.when(fileGroup.getColumnsFromPath()).thenReturn(List.of(pathName));
+            Mockito.when(fileGroup.getColumnExprList())
+                    .thenReturn(List.of(identityColumn("sort_key"), identityColumn(pathName)));
+
+            PreSplitSourceUnsupportedException thrown = Assertions.assertThrows(
+                    PreSplitSourceUnsupportedException.class,
+                    () -> executor.execute(bigintRequest(
+                            new BrokerDesc(Map.of()),
+                            List.of(fileGroup),
+                            List.of(List.of(brokerFileStatus("s3://b/x.parquet", 1024L))))));
+            Assertions.assertEquals(SkipReason.UNSUPPORTED_LOAD_SOURCE, thrown.reason());
+        }
+        Assertions.assertEquals(0, runnerCalls.get());
+    }
+
+    @Test
+    void aBrokerPropertyFilesReadsAsAScanControlIsRejected() {
+        AtomicInteger runnerCalls = new AtomicInteger();
+        BrokerLoadSampleSubqueryExecutor executor = new BrokerLoadSampleSubqueryExecutor(
+                /*sampleQueryRunner=*/ (sql, computeResource, ignoredQueryTimeoutSeconds) -> {
+                    runnerCalls.incrementAndGet();
+                    return List.of();
+                });
+
+        for (BrokerDesc brokerDesc : List.of(new BrokerDesc(Map.of("PATH", "s3://other/x.parquet")),
+                new BrokerDesc(Map.of("list_files_only", "true")))) {
+            PreSplitSourceUnsupportedException thrown = Assertions.assertThrows(
+                    PreSplitSourceUnsupportedException.class,
+                    () -> executor.execute(bigintRequest(
+                            brokerDesc,
+                            List.of(mockFileGroup("parquet")),
+                            List.of(List.of(brokerFileStatus("s3://b/x.parquet", 1024L))))));
+            Assertions.assertEquals(SkipReason.UNSUPPORTED_LOAD_SOURCE, thrown.reason());
+            // the key is named, its value is not
+            Assertions.assertFalse(thrown.getMessage().contains("s3://other"));
+        }
+        Assertions.assertEquals(0, runnerCalls.get());
+    }
+
+    @Test
+    void aBrokerMapWithKeysEqualIgnoringCaseIsRejected() {
+        AtomicInteger runnerCalls = new AtomicInteger();
+        BrokerLoadSampleSubqueryExecutor executor = new BrokerLoadSampleSubqueryExecutor(
+                /*sampleQueryRunner=*/ (sql, computeResource, ignoredQueryTimeoutSeconds) -> {
+                    runnerCalls.incrementAndGet();
+                    return List.of();
+                });
+
+        PreSplitSourceUnsupportedException thrown = Assertions.assertThrows(PreSplitSourceUnsupportedException.class,
                 () -> executor.execute(bigintRequest(
-                        new BrokerDesc(Map.of()),
-                        List.of(fileGroup),
-                        List.of(List.of(brokerFileStatus("s3://b/x.parquet", 1024L))))));
-        Assertions.assertTrue(thrown.getMessage().contains("negative-load"),
-                "error should call out negative-load rejection: " + thrown.getMessage());
+                        new BrokerDesc(Map.of("case_sensitive", "false", "CASE_SENSITIVE", "true")),
+                        List.of(mockFileGroup("orc")),
+                        List.of(List.of(brokerFileStatus("s3://b/x.orc", 1024L))))));
+        Assertions.assertEquals(SkipReason.UNSUPPORTED_LOAD_SOURCE, thrown.reason());
+        // keys are named, values are not
+        Assertions.assertFalse(thrown.getMessage().contains("false"));
+        Assertions.assertEquals(0, runnerCalls.get());
     }
 
     @Test
@@ -355,26 +420,6 @@ class BrokerLoadSampleSubqueryExecutorTest {
     }
 
     @Test
-    void columnsFromPathSupplyingAKeyColumnIsRejected() {
-        // Here the path supplies the SORT KEY itself. Its value is in the directory name, not in
-        // the file, so no footer or file scan can reproduce it -- boundaries must not be sampled.
-        BrokerFileGroup fileGroup = mockFileGroup("parquet");
-        Mockito.when(fileGroup.getColumnsFromPath()).thenReturn(List.of("sort_key"));
-        Mockito.when(fileGroup.getColumnExprList()).thenReturn(List.of(identityColumn("sort_key")));
-        BrokerLoadSampleSubqueryExecutor executor = new BrokerLoadSampleSubqueryExecutor(
-                /*sampleQueryRunner=*/ (sql, computeResource, ignoredQueryTimeoutSeconds) -> List.of());
-
-        StarRocksException thrown = Assertions.assertThrows(StarRocksException.class,
-                () -> executor.execute(bigintRequest(
-                        new BrokerDesc(Map.of()),
-                        List.of(fileGroup),
-                        List.of(List.of(brokerFileStatus("s3://b/sort_key=7/x.parquet", 1024L))))));
-        Assertions.assertTrue(thrown.getMessage().contains("columns_from_path")
-                        && thrown.getMessage().contains("sort_key"),
-                "error should name the key column supplied from the path: " + thrown.getMessage());
-    }
-
-    @Test
     void identityColumnListIsAccepted() {
         // A COLUMNS list with no SET clause only NAMES the source fields. Both tiers are
         // Parquet/ORC-only and the BE resolves those by name, so the sampler's by-name SELECT
@@ -392,99 +437,23 @@ class BrokerLoadSampleSubqueryExecutorTest {
     }
 
     @Test
-    void derivedColumnIsRejected() {
-        // SET sort_key = <expr>: the sampler would read the file's raw sort_key while the load
-        // inserts the mapped value.
-        BrokerFileGroup fileGroup = mockFileGroup("parquet");
-        Mockito.when(fileGroup.getColumnExprList()).thenReturn(List.of(
-                new ImportColumnDesc("sort_key", Mockito.mock(Expr.class))));
-        BrokerLoadSampleSubqueryExecutor executor = new BrokerLoadSampleSubqueryExecutor(
-                /*sampleQueryRunner=*/ (sql, computeResource, ignoredQueryTimeoutSeconds) -> List.of());
-
-        StarRocksException thrown = Assertions.assertThrows(StarRocksException.class,
-                () -> executor.execute(bigintRequest(
-                        new BrokerDesc(Map.of()),
-                        List.of(fileGroup),
-                        List.of(List.of(brokerFileStatus("s3://b/x.parquet", 1024L))))));
-        Assertions.assertTrue(thrown.getMessage().contains("derived column"),
-                "error should call out the derived column: " + thrown.getMessage());
-    }
-
-    @Test
-    void columnListOmittingAKeyColumnIsRejected() {
-        // The load never populates sort_key from the source (it stays at its default), but the
-        // sampler would read whatever the file carries under that name.
-        BrokerFileGroup fileGroup = mockFileGroup("parquet");
-        Mockito.when(fileGroup.getColumnExprList()).thenReturn(List.of(identityColumn("payload")));
-        BrokerLoadSampleSubqueryExecutor executor = new BrokerLoadSampleSubqueryExecutor(
-                /*sampleQueryRunner=*/ (sql, computeResource, ignoredQueryTimeoutSeconds) -> List.of());
-
-        StarRocksException thrown = Assertions.assertThrows(StarRocksException.class,
-                () -> executor.execute(bigintRequest(
-                        new BrokerDesc(Map.of()),
-                        List.of(fileGroup),
-                        List.of(List.of(brokerFileStatus("s3://b/x.parquet", 1024L))))));
-        Assertions.assertTrue(thrown.getMessage().contains("does not name key column"),
-                "error should call out the unnamed key column: " + thrown.getMessage());
-    }
-
-    @Test
-    void columnsFromPathSupplyingARollupSortKeyIsRejected() {
-        // The guard spans every sampled key, not just the base sort key. Here the base key
-        // (sort_key) is read from the file and would pass on its own, but a visible rollup sorts by
-        // rollup_key, which the path supplies -- so the rollup's boundaries could not be sampled and
-        // the whole request must be rejected.
-        BrokerFileGroup fileGroup = mockFileGroup("parquet");
-        Mockito.when(fileGroup.getColumnsFromPath()).thenReturn(List.of("rollup_key"));
-        Mockito.when(fileGroup.getColumnExprList())
-                .thenReturn(List.of(identityColumn("sort_key"), identityColumn("rollup_key")));
-        BrokerLoadSampleSubqueryExecutor executor = new BrokerLoadSampleSubqueryExecutor(
-                /*sampleQueryRunner=*/ (sql, computeResource, ignoredQueryTimeoutSeconds) -> List.of());
-
-        StarRocksException thrown = Assertions.assertThrows(StarRocksException.class,
-                () -> executor.execute(rollupRequest(
-                        new BrokerDesc(Map.of()),
-                        List.of(fileGroup),
-                        List.of(List.of(brokerFileStatus("s3://b/rollup_key=7/x.parquet", 1024L))))));
-        Assertions.assertTrue(thrown.getMessage().contains("columns_from_path")
-                        && thrown.getMessage().contains("rollup_key"),
-                "error should name the ROLLUP key column supplied from the path: " + thrown.getMessage());
-    }
-
-    @Test
-    void rollupSortKeyMissingFromColumnListIsRejected() {
-        // Same reach, the other rejection arm: the COLUMNS list names the base key but not the
-        // rollup's, so the load never populates rollup_key from the source.
-        BrokerFileGroup fileGroup = mockFileGroup("parquet");
-        Mockito.when(fileGroup.getColumnExprList()).thenReturn(List.of(identityColumn("sort_key")));
-        BrokerLoadSampleSubqueryExecutor executor = new BrokerLoadSampleSubqueryExecutor(
-                /*sampleQueryRunner=*/ (sql, computeResource, ignoredQueryTimeoutSeconds) -> List.of());
-
-        StarRocksException thrown = Assertions.assertThrows(StarRocksException.class,
-                () -> executor.execute(rollupRequest(
-                        new BrokerDesc(Map.of()),
-                        List.of(fileGroup),
-                        List.of(List.of(brokerFileStatus("s3://b/x.parquet", 1024L))))));
-        Assertions.assertTrue(thrown.getMessage().contains("does not name key column")
-                        && thrown.getMessage().contains("rollup_key"),
-                "error should name the unlisted ROLLUP key column: " + thrown.getMessage());
-    }
-
-    @Test
     void fileGroupsDisagreeingOnColumnsFromPathAreRejected() {
         // One FILES call carries one columns_from_path list.
         BrokerFileGroup withPath = mockFileGroup("parquet");
         Mockito.when(withPath.getColumnsFromPath()).thenReturn(List.of("dt"));
+        Mockito.when(withPath.getColumnExprList())
+                .thenReturn(List.of(identityColumn("sort_key"), identityColumn("dt")));
         BrokerFileGroup withoutPath = mockFileGroup("parquet");
         BrokerLoadSampleSubqueryExecutor executor = new BrokerLoadSampleSubqueryExecutor(
                 /*sampleQueryRunner=*/ (sql, computeResource, ignoredQueryTimeoutSeconds) -> List.of());
 
-        StarRocksException thrown = Assertions.assertThrows(StarRocksException.class,
+        PreSplitSourceUnsupportedException thrown = Assertions.assertThrows(PreSplitSourceUnsupportedException.class,
                 () -> executor.execute(bigintRequest(
                         new BrokerDesc(Map.of()),
                         List.of(withPath, withoutPath),
                         List.of(List.of(brokerFileStatus("s3://b/dt=1/x.parquet", 1024L)),
                                 List.of(brokerFileStatus("s3://b/y.parquet", 1024L))))));
+        Assertions.assertEquals(SkipReason.UNSUPPORTED_LOAD_SOURCE, thrown.reason());
         Assertions.assertTrue(thrown.getMessage().contains("disagree on columns_from_path"),
                 "error should call out the columns_from_path disagreement: " + thrown.getMessage());
     }
@@ -869,12 +838,13 @@ class BrokerLoadSampleSubqueryExecutorTest {
         BrokerLoadSampleSubqueryExecutor executor = new BrokerLoadSampleSubqueryExecutor(
                 /*sampleQueryRunner=*/ (sql, computeResource, ignoredQueryTimeoutSeconds) -> List.of());
 
-        StarRocksException thrown = Assertions.assertThrows(StarRocksException.class,
+        PreSplitSourceUnsupportedException thrown = Assertions.assertThrows(PreSplitSourceUnsupportedException.class,
                 () -> executor.execute(bigintRequest(
                         new BrokerDesc(Map.of()),
                         List.of(first, second),
                         List.of(List.of(brokerFileStatus("s3://b/x.csv", 1024L)),
                                 List.of(brokerFileStatus("s3://b/y.csv", 1024L))))));
+        Assertions.assertEquals(SkipReason.UNSUPPORTED_LOAD_SOURCE, thrown.reason());
         Assertions.assertTrue(thrown.getMessage().contains("disagree on their column layout"),
                 "error should call out the layout disagreement: " + thrown.getMessage());
     }
@@ -892,12 +862,13 @@ class BrokerLoadSampleSubqueryExecutorTest {
         BrokerLoadSampleSubqueryExecutor executor = new BrokerLoadSampleSubqueryExecutor(
                 /*sampleQueryRunner=*/ (sql, computeResource, ignoredQueryTimeoutSeconds) -> List.of());
 
-        StarRocksException thrown = Assertions.assertThrows(StarRocksException.class,
+        PreSplitSourceUnsupportedException thrown = Assertions.assertThrows(PreSplitSourceUnsupportedException.class,
                 () -> executor.execute(bigintRequest(
                         new BrokerDesc(Map.of()),
                         List.of(first, second),
                         List.of(List.of(brokerFileStatus("s3://b/x.csv", 1024L)),
                                 List.of(brokerFileStatus("s3://b/y.csv", 1024L))))));
+        Assertions.assertEquals(SkipReason.UNSUPPORTED_LOAD_SOURCE, thrown.reason());
         Assertions.assertTrue(thrown.getMessage().contains("disagree on their column layout"),
                 "error should call out the layout disagreement: " + thrown.getMessage());
     }
@@ -913,12 +884,13 @@ class BrokerLoadSampleSubqueryExecutorTest {
         BrokerLoadSampleSubqueryExecutor executor = new BrokerLoadSampleSubqueryExecutor(
                 /*sampleQueryRunner=*/ (sql, computeResource, ignoredQueryTimeoutSeconds) -> List.of());
 
-        StarRocksException thrown = Assertions.assertThrows(StarRocksException.class,
+        PreSplitSourceUnsupportedException thrown = Assertions.assertThrows(PreSplitSourceUnsupportedException.class,
                 () -> executor.execute(bigintRequest(
                         new BrokerDesc(Map.of()),
                         List.of(first, second),
                         List.of(List.of(brokerFileStatus("s3://b/x.csv", 1024L)),
                                 List.of(brokerFileStatus("s3://b/y.csv", 1024L))))));
+        Assertions.assertEquals(SkipReason.UNSUPPORTED_LOAD_SOURCE, thrown.reason());
         Assertions.assertTrue(thrown.getMessage().contains("disagree on parsing options"),
                 "error should call out the dialect disagreement: " + thrown.getMessage());
     }
@@ -933,47 +905,14 @@ class BrokerLoadSampleSubqueryExecutorTest {
         BrokerLoadSampleSubqueryExecutor executor = new BrokerLoadSampleSubqueryExecutor(
                 /*sampleQueryRunner=*/ (sql, computeResource, ignoredQueryTimeoutSeconds) -> List.of());
 
-        StarRocksException thrown = Assertions.assertThrows(StarRocksException.class,
+        PreSplitSourceUnsupportedException thrown = Assertions.assertThrows(PreSplitSourceUnsupportedException.class,
                 () -> executor.execute(bigintRequest(
                         new BrokerDesc(Map.of()),
                         List.of(fileGroup),
                         List.of(List.of(brokerFileStatus("s3://b/x.csv", 1024L))))));
+        Assertions.assertEquals(SkipReason.UNSUPPORTED_LOAD_SOURCE, thrown.reason());
         Assertions.assertTrue(thrown.getMessage().contains("outside ASCII"),
                 "error should call out the non-ASCII enclose byte: " + thrown.getMessage());
-    }
-
-    @Test
-    void csvKeepsEveryKeyPerturbingRejection() throws Exception {
-        // Admitting the format must not widen the mapping guard: a SET clause still diverges the
-        // sampled key from the inserted value whatever the format is.
-        BrokerFileGroup derived = csvFileGroup();
-        Mockito.when(derived.getFileFieldNames()).thenReturn(List.of("sort_key"));
-        Mockito.when(derived.getColumnExprList()).thenReturn(List.of(
-                new ImportColumnDesc("sort_key", Mockito.mock(Expr.class))));
-        BrokerLoadSampleSubqueryExecutor executor = new BrokerLoadSampleSubqueryExecutor(
-                /*sampleQueryRunner=*/ (sql, computeResource, ignoredQueryTimeoutSeconds) -> List.of());
-
-        StarRocksException thrown = Assertions.assertThrows(StarRocksException.class,
-                () -> executor.execute(bigintRequest(
-                        new BrokerDesc(Map.of()),
-                        List.of(derived),
-                        List.of(List.of(brokerFileStatus("s3://b/x.csv", 1024L))))));
-        Assertions.assertTrue(thrown.getMessage().contains("derived column"),
-                "error should still call out the derived column: " + thrown.getMessage());
-
-        // ... and the path can still not supply a key column, CSV or not.
-        BrokerFileGroup pathKey = csvFileGroup();
-        Mockito.when(pathKey.getFileFieldNames()).thenReturn(List.of("payload"));
-        Mockito.when(pathKey.getColumnsFromPath()).thenReturn(List.of("sort_key"));
-        Mockito.when(pathKey.getColumnExprList())
-                .thenReturn(List.of(identityColumn("payload"), identityColumn("sort_key")));
-        StarRocksException pathThrown = Assertions.assertThrows(StarRocksException.class,
-                () -> executor.execute(bigintRequest(
-                        new BrokerDesc(Map.of()),
-                        List.of(pathKey),
-                        List.of(List.of(brokerFileStatus("s3://b/sort_key=7/x.csv", 1024L))))));
-        Assertions.assertTrue(pathThrown.getMessage().contains("columns_from_path"),
-                "error should still call out the path-supplied key column: " + pathThrown.getMessage());
     }
 
     @Test
@@ -1112,7 +1051,7 @@ class BrokerLoadSampleSubqueryExecutorTest {
             List<Column> targetBaseSchema) {
         return new BrokerLoadScanContext(new BrokerDesc(Map.of()), fileGroups, fileStatusesPerGroup,
                 Mockito.mock(ComputeResource.class), "UTC", targetBaseSchema, Map.of(), Map.of(), List.of(),
-                SampleSessionSemantics.NONE);
+                SampleSessionSemantics.NONE, null, List.of(), List.of(), null, List.of());
     }
 
     /** An {@code ImportColumnDesc} that only names a source field (expr == null -> isColumn()). */
@@ -1121,13 +1060,9 @@ class BrokerLoadSampleSubqueryExecutorTest {
     }
 
     /** A request carrying one visible rollup that sorts by {@code rollup_key}. */
-    private static SampleRequest rollupRequest(
-            BrokerDesc brokerDesc,
-            List<BrokerFileGroup> fileGroups,
-            List<List<TBrokerFileStatus>> fileStatusesPerGroup) {
+    private static SampleRequest rollupRequest(BrokerLoadScanContext scanContext) {
         return new SampleRequest(
-                new BrokerLoadScanContext(brokerDesc, fileGroups, fileStatusesPerGroup,
-                        Mockito.mock(ComputeResource.class), "UTC"),
+                scanContext,
                 List.of(bigintColumn("sort_key")),
                 List.of(new SecondaryIndexSpec(/*indexMetaId=*/ 1001L,
                         List.of(bigintColumn("rollup_key")))),
@@ -1179,7 +1114,8 @@ class BrokerLoadSampleSubqueryExecutorTest {
             List<Column> targetBaseSchema) {
         return new BrokerLoadScanContext(new BrokerDesc(Map.of()), fileGroups, fileStatusesPerGroup,
                 Mockito.mock(ComputeResource.class), "UTC", targetBaseSchema,
-                Map.of(), Map.of("activity_date_month", MONTH_SQL), List.of(ACTIVITY_DATE), SampleSessionSemantics.NONE);
+                Map.of(), Map.of("activity_date_month", MONTH_SQL), List.of(ACTIVITY_DATE), SampleSessionSemantics.NONE,
+                null, List.of(), List.of(), null, List.of());
     }
 
     /** A sample of one parquet file for the generated-column target, whose scan context carries no base schema. */
@@ -1206,7 +1142,7 @@ class BrokerLoadSampleSubqueryExecutorTest {
         BrokerLoadScanContext scanContext = new BrokerLoadScanContext(new BrokerDesc(Map.of()),
                 List.of(mockFileGroup("parquet")), List.of(List.of(brokerFileStatus("s3://b/x.parquet", 1024L))),
                 Mockito.mock(ComputeResource.class), "Asia/Shanghai", List.of(), Map.of(), Map.of(), List.of(),
-                semantics);
+                semantics, null, List.of(), List.of(), null, List.of());
         PresplitTestSupport.SemanticsRecordingRunner runner = new PresplitTestSupport.SemanticsRecordingRunner();
 
         new BrokerLoadSampleSubqueryExecutor(runner).execute(
@@ -1272,22 +1208,6 @@ class BrokerLoadSampleSubqueryExecutorTest {
     }
 
     @Test
-    void columnsListOmittingAPartitionColumnIsRejected() {
-        // COLUMNS (sort_key) on a table partitioned by tenant_id: the load writes tenant_id's default, while the
-        // sampler would read the file's tenant_id and pre-create partitions the load never writes.
-        BrokerFileGroup fileGroup = mockFileGroup("parquet");
-        Mockito.when(fileGroup.getColumnExprList()).thenReturn(List.of(identityColumn("sort_key")));
-
-        StarRocksException thrown = Assertions.assertThrows(StarRocksException.class, () -> runCapturingSql(
-                new SampleRequest(new BrokerLoadScanContext(new BrokerDesc(Map.of()), List.of(fileGroup),
-                        List.of(List.of(brokerFileStatus("s3://b/x.parquet", 1024L))),
-                        Mockito.mock(ComputeResource.class), "UTC"),
-                        List.of(bigintColumn("sort_key")), List.of(bigintColumn("tenant_id")),
-                        /*sampleByteLimit=*/ Long.MAX_VALUE, /*seed=*/ 0L)));
-        Assertions.assertTrue(thrown.getMessage().contains("partition column \"tenant_id\""), thrown.getMessage());
-    }
-
-    @Test
     void columnsListNamingAPathPartitionColumnIsAccepted() throws Exception {
         // COLUMNS (sort_key, dt) COLUMNS FROM PATH AS (dt): the path column is part of the COLUMNS list.
         BrokerFileGroup fileGroup = mockFileGroup("parquet");
@@ -1301,5 +1221,265 @@ class BrokerLoadSampleSubqueryExecutorTest {
                         Mockito.mock(ComputeResource.class), "UTC"),
                 List.of(bigintColumn("sort_key")), List.of(new Column("dt", VarcharType.VARCHAR)),
                 /*sampleByteLimit=*/ Long.MAX_VALUE, /*seed=*/ 0L)));
+    }
+
+    // ---- the column mapping the hook resolved into the scan context ----
+
+    private static final Column V = bigintColumn("v");
+
+    /** A scan context carrying the mapping the hook resolved: default constants, expressions and the WHERE. */
+    private static BrokerLoadScanContext mappedContext(
+            List<BrokerFileGroup> fileGroups, List<List<TBrokerFileStatus>> fileStatusesPerGroup,
+            Map<String, String> constants, Map<String, String> expressions, String where, List<Column> whereInputColumns) {
+        return mappedContext(fileGroups, fileStatusesPerGroup, constants, expressions, where, whereInputColumns,
+                List.of(), List.of());
+    }
+
+    /** {@link #mappedContext} that also lists the path-fed keys and the sampled columns no file feeds. */
+    private static BrokerLoadScanContext mappedContext(
+            List<BrokerFileGroup> fileGroups, List<List<TBrokerFileStatus>> fileStatusesPerGroup,
+            Map<String, String> constants, Map<String, String> expressions, String where, List<Column> whereInputColumns,
+            List<String> pathKeyColumns, List<String> sampledColumnsNotReadFromFiles) {
+        return new BrokerLoadScanContext(new BrokerDesc(Map.of()), fileGroups, fileStatusesPerGroup,
+                Mockito.mock(ComputeResource.class), "UTC", List.of(), constants, expressions, List.of(),
+                SampleSessionSemantics.NONE, where, whereInputColumns, pathKeyColumns, null,
+                sampledColumnsNotReadFromFiles);
+    }
+
+    private static List<List<TBrokerFileStatus>> oneFile(String path) {
+        return List.of(List.of(brokerFileStatus(path, 1024L)));
+    }
+
+    private static BrokerLoadSampleSubqueryExecutor idleExecutor() {
+        return new BrokerLoadSampleSubqueryExecutor((sql, computeResource, ignoredQueryTimeoutSeconds) -> List.of());
+    }
+
+    @Test
+    void theScanContextsWhereReachesTheSource() throws Exception {
+        SampleRequest request = new SampleRequest(mappedContext(List.of(mockFileGroup("parquet")),
+                oneFile("s3://b/x.parquet"), Map.of(), Map.of(), "`v` > 0", List.of(V)),
+                List.of(bigintColumn("sort_key")), Long.MAX_VALUE, 0L);
+
+        Assertions.assertEquals("`v` > 0", idleExecutor().resolveSource(request).wherePredicateSqlOrNull());
+    }
+
+    @Test
+    void aCarriedFormatDeclineStopsTheDataTierBeforeAnyFilesQuery() {
+        // FORMAT AS 'csv' on a .parquet file: the load reads it as Parquet, which a csv FILES call would not.
+        BrokerLoadScanContext scanContext = new BrokerLoadScanContext(new BrokerDesc(Map.of()), List.of(csvFileGroup()),
+                oneFile("s3://bucket/f.parquet"), Mockito.mock(ComputeResource.class), "UTC",
+                List.of(bigintColumn("sort_key")), Map.of(), Map.of(), List.of(), SampleSessionSemantics.NONE, null,
+                List.of(), List.of(), "files of more than one format", List.of());
+        StringBuilder capturedSql = new StringBuilder();
+        BrokerLoadSampleSubqueryExecutor executor = new BrokerLoadSampleSubqueryExecutor(
+                (sql, computeResource, ignoredQueryTimeoutSeconds) -> {
+                    capturedSql.append(sql);
+                    return List.of();
+                });
+        SampleRequest request = new SampleRequest(scanContext, List.of(bigintColumn("sort_key")), Long.MAX_VALUE, 0L);
+
+        PreSplitSourceUnsupportedException thrown = Assertions.assertThrows(PreSplitSourceUnsupportedException.class,
+                () -> executor.execute(request));
+        Assertions.assertEquals(SkipReason.UNSUPPORTED_LOAD_SOURCE, thrown.reason());
+        Assertions.assertTrue(thrown.getMessage().contains("files of more than one format"), thrown.getMessage());
+        Assertions.assertEquals(0, capturedSql.length(), "no FILES query was built or run");
+    }
+
+    @Test
+    void fileGroupMappingsAreLeftToTheHook() throws Exception {
+        // A group WHERE, a negative load and a SET entry on the sort key: the executor reads none of them from the
+        // group, only what the hook resolved into the scan context, whose WHERE is null here.
+        BrokerFileGroup fileGroup = mockFileGroup("parquet");
+        Mockito.when(fileGroup.getWhereExpr()).thenReturn(Mockito.mock(Expr.class));
+        Mockito.when(fileGroup.isNegative()).thenReturn(true);
+        Mockito.when(fileGroup.getColumnExprList())
+                .thenReturn(List.of(new ImportColumnDesc("sort_key", Mockito.mock(Expr.class))));
+        SampleRequest request = new SampleRequest(mappedContext(List.of(fileGroup), oneFile("s3://b/x.parquet"),
+                Map.of(), Map.of(), null, List.of()), List.of(bigintColumn("sort_key")), Long.MAX_VALUE, 0L);
+
+        Assertions.assertNull(idleExecutor().resolveSource(request).wherePredicateSqlOrNull());
+    }
+
+    @Test
+    void aSortKeyReadFromThePathIsProjectedAsACastOfThePathColumn() throws Exception {
+        // COLUMNS (rollup_key) COLUMNS FROM PATH AS (sort_key): the sample still reads rollup_key from the files.
+        BrokerFileGroup fileGroup = mockFileGroup("parquet");
+        Mockito.when(fileGroup.getColumnsFromPath()).thenReturn(List.of("sort_key"));
+        Mockito.when(fileGroup.getColumnExprList())
+                .thenReturn(List.of(identityColumn("rollup_key"), identityColumn("sort_key")));
+        SampleRequest request = rollupRequest(mappedContext(List.of(fileGroup), oneFile("s3://b/sort_key=7/x.parquet"),
+                Map.of(), Map.of("sort_key", "`sort_key`"), null, List.of()));
+
+        Assertions.assertEquals(List.of("CAST(`sort_key` AS bigint(20))"),
+                idleExecutor().resolveSampleSpec(request).sortKeyProjectionIdents());
+    }
+
+    @Test
+    void aDefaultFilledSortKeyIsProjectedAsItsConstant() throws Exception {
+        // COLUMNS (payload, rollup_key) omits sort_key, which the load fills with its default; the sample still
+        // reads rollup_key from the files.
+        BrokerFileGroup fileGroup = mockFileGroup("parquet");
+        Mockito.when(fileGroup.getColumnExprList())
+                .thenReturn(List.of(identityColumn("payload"), identityColumn("rollup_key")));
+        SampleRequest request = rollupRequest(mappedContext(List.of(fileGroup), oneFile("s3://b/x.parquet"),
+                Map.of("sort_key", "'7'"), Map.of(), null, List.of()));
+
+        Assertions.assertEquals(List.of("CAST('7' AS bigint(20))"),
+                idleExecutor().resolveSampleSpec(request).sortKeyProjectionIdents());
+    }
+
+    @Test
+    void aPartitionColumnTheLoadFillsWithItsDefaultStillSamplesAFileSubset() throws Exception {
+        // A default puts every row in one partition, so the files a subset leaves out cannot hold another one.
+        Config.tablet_pre_split_data_tier_scan_byte_limit = 3 * GIB;
+        Config.tablet_pre_split_data_tier_min_scan_files = 1;
+        List<TBrokerFileStatus> files = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            files.add(brokerFileStatus("s3://bucket/f" + i + ".parquet", GIB));
+        }
+        SampleRequest request = new SampleRequest(mappedContext(List.of(mockFileGroup("parquet")), List.of(files),
+                Map.of("dt", "'a'"), Map.of(), null, List.of()), List.of(bigintColumn("sort_key")),
+                List.of(new Column("dt", VarcharType.VARCHAR)), Long.MAX_VALUE, 0L);
+
+        Assertions.assertEquals("s3://bucket/f2.parquet,s3://bucket/f5.parquet,s3://bucket/f7.parquet",
+                idleExecutor().resolveSource(request).filesProperties().get(TableFunctionTable.PROPERTY_PATH));
+    }
+
+    @Test
+    void aCsvWhereColumnIsDeclaredAtItsTargetType() throws Exception {
+        // COLUMNS (sort_key, v), where v is no key. Declared varchar(65533), v would reach the WHERE as text.
+        BrokerFileGroup fileGroup = csvFileGroup();
+        Mockito.when(fileGroup.getFileFieldNames()).thenReturn(List.of("sort_key", "v"));
+        Mockito.when(fileGroup.getColumnExprList()).thenReturn(List.of(identityColumn("sort_key"), identityColumn("v")));
+        SampleRequest request = new SampleRequest(mappedContext(List.of(fileGroup), oneFile("s3://b/x.csv"),
+                Map.of(), Map.of(), "`v` > 0", List.of(V)), List.of(bigintColumn("sort_key")), Long.MAX_VALUE, 0L);
+
+        Assertions.assertEquals("`sort_key` bigint(20), `v` bigint(20)",
+                idleExecutor().resolveSource(request).filesProperties().get(TableFunctionTable.PROPERTY_SCHEMA));
+    }
+
+    @Test
+    void aRequestWhoseKeysAreNotReadFromTheFilesIsDeclined() throws Exception {
+        // COLUMNS (rollup_key, v) COLUMNS FROM PATH AS (sort_key). Once optimized, the WHERE reads no column of the
+        // files, so it cannot keep one in the scan.
+        BrokerFileGroup fileGroup = mockFileGroup("parquet");
+        Mockito.when(fileGroup.getColumnsFromPath()).thenReturn(List.of("sort_key"));
+        Mockito.when(fileGroup.getColumnExprList())
+                .thenReturn(List.of(identityColumn("rollup_key"), identityColumn("v"), identityColumn("sort_key")));
+        BrokerLoadScanContext scanContext = mappedContext(List.of(fileGroup), oneFile("s3://b/sort_key=7/x.parquet"),
+                Map.of(), Map.of("sort_key", "`sort_key`"), "TRUE OR `v` > 0", List.of(V),
+                List.of("sort_key"), List.of("sort_key"));
+        AtomicInteger runnerCalls = new AtomicInteger();
+        BrokerLoadSampleSubqueryExecutor executor = new BrokerLoadSampleSubqueryExecutor(
+                (sql, computeResource, ignoredQueryTimeoutSeconds) -> {
+                    runnerCalls.incrementAndGet();
+                    return List.of();
+                });
+
+        // The base index's request, as the single-partition pipeline builds one per index.
+        SampleRequest baseRequest = new SampleRequest(scanContext, List.of(bigintColumn("sort_key")), Long.MAX_VALUE, 0L);
+        PreSplitSourceUnsupportedException thrown = Assertions.assertThrows(PreSplitSourceUnsupportedException.class,
+                () -> executor.execute(baseRequest));
+        Assertions.assertEquals(SkipReason.UNSUPPORTED_LOAD_SOURCE, thrown.reason());
+        Assertions.assertEquals(0, runnerCalls.get());
+
+        // The rollup's request reads rollup_key from the files, and so does a request that carries both keys.
+        executor.execute(new SampleRequest(scanContext, List.of(bigintColumn("rollup_key")), Long.MAX_VALUE, 0L));
+        Assertions.assertEquals(1, runnerCalls.get());
+        executor.execute(rollupRequest(scanContext));
+        Assertions.assertEquals(2, runnerCalls.get());
+    }
+
+    @Test
+    void aParquetSampleDeclaresExactlyThePhysicalFieldsItReads() throws Exception {
+        // COLUMNS (Sort_Key, v) COLUMNS FROM PATH AS (p), partitioned by p. The file also holds a physical field p
+        // whose value differs from the path's: FILES must not declare it, or it would reject the duplicate p. The
+        // SELECT still names `sort_key`, which FILES resolves against `Sort_Key` without regard to case.
+        BrokerFileGroup fileGroup = mockFileGroup("parquet");
+        Mockito.when(fileGroup.getColumnsFromPath()).thenReturn(List.of("p"));
+        Mockito.when(fileGroup.getColumnExprList())
+                .thenReturn(List.of(identityColumn("Sort_Key"), identityColumn("v"), identityColumn("p")));
+        SampleRequest request = new SampleRequest(mappedContext(List.of(fileGroup), oneFile("s3://b/p=a/x.parquet"),
+                Map.of(), Map.of(), "`v` > 0", List.of(V)), List.of(bigintColumn("sort_key")),
+                List.of(new Column("p", new VarcharType(16))), Long.MAX_VALUE, 0L);
+
+        Map<String, String> properties = idleExecutor().resolveSource(request).filesProperties();
+        Assertions.assertEquals("`Sort_Key` bigint(20), `v` bigint(20)", properties.get(TableFunctionTable.PROPERTY_SCHEMA));
+        Assertions.assertEquals("p", properties.get(TableFunctionTable.PROPERTY_COLUMNS_FROM_PATH));
+    }
+
+    @Test
+    void aParquetSampleLeavesDefaultFilledAndPathKeysOutOfTheSchema() throws Exception {
+        // Sort key (sort_key, b, p) and COLUMNS (sort_key) COLUMNS FROM PATH AS (p): b takes its default.
+        BrokerFileGroup fileGroup = mockFileGroup("parquet");
+        Mockito.when(fileGroup.getColumnsFromPath()).thenReturn(List.of("p"));
+        Mockito.when(fileGroup.getColumnExprList()).thenReturn(List.of(identityColumn("sort_key"), identityColumn("p")));
+        SampleRequest request = new SampleRequest(mappedContext(List.of(fileGroup), oneFile("s3://b/p=a/x.parquet"),
+                Map.of("b", "'7'"), Map.of("p", "`p`"), null, List.of()),
+                List.of(bigintColumn("sort_key"), bigintColumn("b"), new Column("p", new VarcharType(16))),
+                Long.MAX_VALUE, 0L);
+
+        Assertions.assertEquals("`sort_key` bigint(20)",
+                idleExecutor().resolveSource(request).filesProperties().get(TableFunctionTable.PROPERTY_SCHEMA));
+    }
+
+    /** Fifteen 1 GiB files under p=a and one 64 MiB file under p=b, all under dt=1. */
+    private static List<TBrokerFileStatus> unevenPathLayout() {
+        List<TBrokerFileStatus> files = new ArrayList<>();
+        for (int i = 0; i < 15; i++) {
+            files.add(brokerFileStatus(String.format("s3://b/dt=1/p=a/f%02d.parquet", i), GIB));
+        }
+        files.add(brokerFileStatus("s3://b/dt=1/p=b/f0.parquet", 64L << 20));
+        return files;
+    }
+
+    /** COLUMNS (k) COLUMNS FROM PATH AS (dt, p) into a table partitioned by dt and sorted by (p, k). */
+    private static SampleRequest pathSortKeyRequest(List<String> pathKeyColumns) {
+        BrokerFileGroup fileGroup = mockFileGroup("parquet");
+        Mockito.when(fileGroup.getColumnsFromPath()).thenReturn(List.of("dt", "p"));
+        Mockito.when(fileGroup.getColumnExprList())
+                .thenReturn(List.of(identityColumn("k"), identityColumn("dt"), identityColumn("p")));
+        return new SampleRequest(mappedContext(List.of(fileGroup), List.of(unevenPathLayout()), Map.of(),
+                Map.of("p", "`p`"), null, List.of(), pathKeyColumns, List.of()),
+                List.of(new Column("p", new VarcharType(16)), bigintColumn("k")),
+                List.of(new Column("dt", new VarcharType(8))), Long.MAX_VALUE, 0L);
+    }
+
+    @Test
+    void aPathKeyIsDeclinedWhenOnlyAFileSubsetIsScanned() {
+        Config.tablet_pre_split_data_tier_scan_byte_limit = 4 * GIB;
+        Config.tablet_pre_split_data_tier_min_scan_files = 1;
+
+        PreSplitProfile profile = new PreSplitProfile();
+        try (PreSplitProfile.Scope ignored = PreSplitProfile.startAttempt(profile, LoadKind.BROKER_LOAD)) {
+            PreSplitSourceUnsupportedException thrown = Assertions.assertThrows(
+                    PreSplitSourceUnsupportedException.class,
+                    () -> idleExecutor().resolveSource(pathSortKeyRequest(List.of("p"))));
+            Assertions.assertEquals(SkipReason.UNSUPPORTED_LOAD_SOURCE, thrown.reason());
+        }
+        // The declined subset is never scanned, so the profile lists no file selection for it.
+        Assertions.assertNull(profile.toRuntimeProfile().getInfoString("DataTierFileSelection"));
+    }
+
+    @Test
+    void aPathKeyIsAdmittedWhenEveryFileIsScanned() throws Exception {
+        Config.tablet_pre_split_data_tier_scan_byte_limit = 32 * GIB;
+        Config.tablet_pre_split_data_tier_min_scan_files = 1;
+
+        String paths = idleExecutor().resolveSource(pathSortKeyRequest(List.of("p")))
+                .filesProperties().get(TableFunctionTable.PROPERTY_PATH);
+        Assertions.assertEquals(16, paths.split(",").length, paths);
+    }
+
+    @Test
+    void aFileSubsetIsKeptWhenNoKeyComesFromThePath() throws Exception {
+        // As for a LIST partition on p: each path value is its own partition, so the hook lists no path key.
+        Config.tablet_pre_split_data_tier_scan_byte_limit = 4 * GIB;
+        Config.tablet_pre_split_data_tier_min_scan_files = 1;
+
+        String paths = idleExecutor().resolveSource(pathSortKeyRequest(List.of()))
+                .filesProperties().get(TableFunctionTable.PROPERTY_PATH);
+        Assertions.assertEquals(4, paths.split(",").length, paths);
+        Assertions.assertFalse(paths.contains("/p=b/"), paths);
     }
 }

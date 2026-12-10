@@ -107,6 +107,9 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -1130,6 +1133,104 @@ public class GlobalTransactionMgrTest {
                 Collections.emptyList(), Collections.emptyList(), 10, null));
     }
 
+    // Like retryCommitOnRateLimitExceeded, the interruptible retry commits once the commit rate limit allows it.
+    @Test
+    public void testInterruptibleRetryCommitCommitsAtTheAllowedCommitTime() throws Exception {
+        Database db = new Database(10, "db0");
+        GlobalTransactionMgr globalTransactionMgr = spy(new GlobalTransactionMgr(leaderState(false)));
+        DatabaseTransactionMgr dbTransactionMgr = spy(new DatabaseTransactionMgr(10L, GlobalStateMgr.getCurrentState()));
+        VisibleStateWaiter waiter = new VisibleStateWaiter(new TransactionState());
+        doReturn(new TransactionState()).when(globalTransactionMgr).getTransactionState(db.getId(), 1001L);
+        doReturn(dbTransactionMgr).when(globalTransactionMgr).getDatabaseTransactionMgr(db.getId());
+        doThrow(new CommitRateExceededException(1001L, System.currentTimeMillis() + 50L))
+                .doReturn(waiter)
+                .when(dbTransactionMgr)
+                .commitTransaction(1001L, Collections.emptyList(), Collections.emptyList(), null);
+
+        Assertions.assertSame(waiter, globalTransactionMgr.retryCommitOnRateLimitExceededInterruptibly(db, 1001L,
+                Collections.emptyList(), Collections.emptyList(), null, 10_000L));
+        Mockito.verify(dbTransactionMgr, Mockito.times(2))
+                .commitTransaction(1001L, Collections.emptyList(), Collections.emptyList(), null);
+    }
+
+    // An interrupt, as from the shutdownNow() of a demotion on the pool of a leader daemon, ends the wait for the
+    // allowed commit time at once.
+    @Test
+    public void testInterruptibleRetryCommitStopsWaitingOnInterrupt() throws Exception {
+        Database db = new Database(10, "db0");
+        GlobalTransactionMgr globalTransactionMgr = spy(new GlobalTransactionMgr(leaderState(false)));
+        DatabaseTransactionMgr dbTransactionMgr = spy(new DatabaseTransactionMgr(10L, GlobalStateMgr.getCurrentState()));
+        doReturn(new TransactionState()).when(globalTransactionMgr).getTransactionState(db.getId(), 1001L);
+        doReturn(dbTransactionMgr).when(globalTransactionMgr).getDatabaseTransactionMgr(db.getId());
+        CountDownLatch commitDelayed = new CountDownLatch(1);
+        Mockito.doAnswer(invocation -> {
+            commitDelayed.countDown();
+            throw new CommitRateExceededException(1001L, System.currentTimeMillis() + 60_000L);
+        }).when(dbTransactionMgr).commitTransaction(1001L, Collections.emptyList(), Collections.emptyList(), null);
+
+        AtomicReference<Throwable> thrown = new AtomicReference<>();
+        Thread committer = new Thread(() -> {
+            try {
+                globalTransactionMgr.retryCommitOnRateLimitExceededInterruptibly(db, 1001L, Collections.emptyList(),
+                        Collections.emptyList(), null, 120_000L);
+            } catch (Throwable e) {
+                thrown.set(e);
+            }
+        }, "interruptible-commit");
+        committer.start();
+        Assertions.assertTrue(commitDelayed.await(30, TimeUnit.SECONDS));
+        committer.interrupt();
+        committer.join(10_000L);
+
+        Assertions.assertFalse(committer.isAlive(), "the commit kept waiting for the allowed commit time");
+        Assertions.assertTrue(thrown.get() instanceof InterruptedException, String.valueOf(thrown.get()));
+    }
+
+    // Once this FE is leaving the leader role, the wait for the allowed commit time ends, also without an interrupt.
+    @Test
+    public void testInterruptibleRetryCommitStopsWaitingWhenLeavingTheLeaderRole() throws Exception {
+        Database db = new Database(10, "db0");
+        GlobalTransactionMgr globalTransactionMgr = spy(new GlobalTransactionMgr(leaderState(true)));
+        DatabaseTransactionMgr dbTransactionMgr = spy(new DatabaseTransactionMgr(10L, GlobalStateMgr.getCurrentState()));
+        doReturn(new TransactionState()).when(globalTransactionMgr).getTransactionState(db.getId(), 1001L);
+        doReturn(dbTransactionMgr).when(globalTransactionMgr).getDatabaseTransactionMgr(db.getId());
+        doThrow(new CommitRateExceededException(1001L, System.currentTimeMillis() + 60_000L))
+                .when(dbTransactionMgr)
+                .commitTransaction(1001L, Collections.emptyList(), Collections.emptyList(), null);
+
+        long startMs = System.currentTimeMillis();
+        StarRocksException e = Assertions.assertThrows(StarRocksException.class,
+                () -> globalTransactionMgr.retryCommitOnRateLimitExceededInterruptibly(db, 1001L,
+                        Collections.emptyList(), Collections.emptyList(), null, 120_000L));
+        Assertions.assertTrue(e.getMessage().contains("leaving the leader role"), e.getMessage());
+        Assertions.assertTrue(System.currentTimeMillis() - startMs < 30_000L);
+    }
+
+    // Like retryCommitOnRateLimitExceeded, the interruptible retry fails at once when the commit rate limit allows the
+    // commit only after the timeout.
+    @Test
+    public void testInterruptibleRetryCommitFailsWhenAllowedOnlyAfterTheTimeout() throws Exception {
+        Database db = new Database(10, "db0");
+        GlobalTransactionMgr globalTransactionMgr = spy(new GlobalTransactionMgr(leaderState(false)));
+        DatabaseTransactionMgr dbTransactionMgr = spy(new DatabaseTransactionMgr(10L, GlobalStateMgr.getCurrentState()));
+        doReturn(new TransactionState()).when(globalTransactionMgr).getTransactionState(db.getId(), 1001L);
+        doReturn(dbTransactionMgr).when(globalTransactionMgr).getDatabaseTransactionMgr(db.getId());
+        doThrow(new CommitRateExceededException(1001L, System.currentTimeMillis() + 60_000L))
+                .when(dbTransactionMgr)
+                .commitTransaction(1001L, Collections.emptyList(), Collections.emptyList(), null);
+
+        Assertions.assertThrows(CommitRateExceededException.class,
+                () -> globalTransactionMgr.retryCommitOnRateLimitExceededInterruptibly(db, 1001L,
+                        Collections.emptyList(), Collections.emptyList(), null, 10L));
+    }
+
+    // the state of an FE that is leaving the leader role or not, which the wait for the allowed commit time checks
+    private static GlobalStateMgr leaderState(boolean leaving) {
+        GlobalStateMgr state = Mockito.mock(GlobalStateMgr.class);
+        Mockito.when(state.shouldStopPublishWaitAfterCommit()).thenReturn(leaving);
+        return state;
+    }
+
     @Test
     public void testRetryCommitPreparedOnRateLimitExceeded() throws StarRocksException {
         Database db = new Database(10, "db0");
@@ -1993,5 +2094,59 @@ public class GlobalTransactionMgrTest {
                 Lists.newArrayList(), new InsertTxnCommitAttachment(1));
         assertEquals(TransactionStatus.COMMITTED, fakeEditLog.getTransaction(txn3).getTransactionStatus());
         assertEquals(PhysicalPartition.PARTITION_INIT_VERSION + 3, physicalPartition.getNextVersion());
+    }
+
+    // A coordinator BE that restarts within the heartbeat retry window is never found dead. Its restart aborts the
+    // PREPARE transactions that its old process began, told by the process uid, and only those.
+    @Test
+    public void testAbortTxnWhenCoordinateBeRestart() throws StarRocksException {
+        FakeGlobalStateMgr.setGlobalStateMgr(masterGlobalStateMgr);
+        long backendId = 10001L;
+        String host = "192.168.0.1";
+        TUniqueId oldProcess = new TUniqueId(1L, 1L);
+        TUniqueId newProcess = new TUniqueId(2L, 2L);
+
+        long orphan = beginTxn("orphan", TransactionState.TxnCoordinator.fromBackend(host, backendId, oldProcess));
+        long ofNewProcess = beginTxn("new_process",
+                TransactionState.TxnCoordinator.fromBackend(host, backendId, newProcess));
+        // A backend that sends no process uid, or a transaction replayed from the edit log
+        long withoutProcess = beginTxn("without_process", TransactionState.TxnCoordinator.fromBackend(host, backendId));
+        long ofOtherBackend = beginTxn("other_backend",
+                TransactionState.TxnCoordinator.fromBackend(host, backendId + 1, new TUniqueId(3L, 3L)));
+        long feCoordinated = beginTxn("fe_coordinated",
+                new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, host));
+        long committed = beginTxn("committed", TransactionState.TxnCoordinator.fromBackend(host, backendId, oldProcess));
+        masterTransMgr.commitTransaction(GlobalStateMgrTestUtil.testDbId1, committed, buildTransTablets(),
+                Lists.newArrayList(), null);
+        long prepared = beginTxn("prepared", TransactionState.TxnCoordinator.fromBackend(host, backendId, oldProcess));
+        masterTransMgr.prepareTransaction(GlobalStateMgrTestUtil.testDbId1, prepared, -1, buildTransTablets(),
+                Lists.newArrayList(), null);
+
+        masterTransMgr.abortTxnWhenCoordinateBeRestart(backendId, host, oldProcess);
+
+        TransactionState orphanState = masterTransMgr.getTransactionState(GlobalStateMgrTestUtil.testDbId1, orphan);
+        assertEquals(TransactionStatus.ABORTED, orphanState.getTransactionStatus());
+        assertEquals("coordinate BE restarted", orphanState.getReason());
+        for (long txnId : List.of(ofNewProcess, withoutProcess, ofOtherBackend, feCoordinated)) {
+            TransactionState state = masterTransMgr.getTransactionState(GlobalStateMgrTestUtil.testDbId1, txnId);
+            assertEquals(TransactionStatus.PREPARE, state.getTransactionStatus(), state.getLabel());
+        }
+        assertEquals(TransactionStatus.COMMITTED,
+                masterTransMgr.getTransactionState(GlobalStateMgrTestUtil.testDbId1, committed).getTransactionStatus());
+        assertEquals(TransactionStatus.PREPARED,
+                masterTransMgr.getTransactionState(GlobalStateMgrTestUtil.testDbId1, prepared).getTransactionStatus());
+    }
+
+    private long beginTxn(String label, TransactionState.TxnCoordinator coordinator) throws StarRocksException {
+        return masterTransMgr.beginTransaction(GlobalStateMgrTestUtil.testDbId1,
+                Lists.newArrayList(GlobalStateMgrTestUtil.testTableId1), label, coordinator,
+                LoadJobSourceType.BACKEND_STREAMING, Config.stream_load_default_timeout_second);
+    }
+
+    private static List<TabletCommitInfo> buildTransTablets() {
+        return Lists.newArrayList(
+                new TabletCommitInfo(GlobalStateMgrTestUtil.testTabletId1, GlobalStateMgrTestUtil.testBackendId1),
+                new TabletCommitInfo(GlobalStateMgrTestUtil.testTabletId1, GlobalStateMgrTestUtil.testBackendId2),
+                new TabletCommitInfo(GlobalStateMgrTestUtil.testTabletId1, GlobalStateMgrTestUtil.testBackendId3));
     }
 }

@@ -17,11 +17,8 @@ package com.starrocks.sql.optimizer.rule.tree;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.starrocks.catalog.Column;
-import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.common.Pair;
-import com.starrocks.common.tvr.TvrTableSnapshot;
-import com.starrocks.common.tvr.TvrVersionRange;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.Utils;
@@ -29,7 +26,6 @@ import com.starrocks.sql.optimizer.base.ColumnIdentifier;
 import com.starrocks.sql.optimizer.base.ColumnRefSet;
 import com.starrocks.sql.optimizer.operator.OperatorType;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalHashAggregateOperator;
-import com.starrocks.sql.optimizer.operator.physical.PhysicalIcebergScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalScanOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
@@ -77,35 +73,11 @@ public class ApplyMinMaxStatisticRule implements TreeRewriteRule {
         for (PhysicalOlapScanOperator scan : olapScans) {
             OlapTable table = (OlapTable) scan.getTable();
             Map<Integer, ColumnDict> globalDicts = toGlobalDictMap(scan.getGlobalDicts());
-            // Dict-encoded group-by keys (shared with the iceberg branch below).
+            // Dict-encoded group-by keys.
             collectDictGroupByMinMax(scan, groupByRefSets, globalDicts, infos);
             // Fallback to the internal table-level min/max stats manager for the remaining
             // numeric/date group-by keys that are not dict-encoded.
             for (ColumnRefOperator column : scan.getColRefToColumnMetaMap().keySet()) {
-                if (isUncoveredGroupByKey(column, groupByRefSets, infos) && table.getColumn(column.getName()) != null) {
-                    statsCandidates.union(column);
-                }
-            }
-        }
-
-        // Iceberg scans. After low-cardinality rewrite the varchar group-by becomes TYPE_INT with
-        // codes in [1, dictSize]; the runtime contract is enforced by GlobalDictNotMatch retry on
-        // the BE side. globalDicts is only populated for parquet scans (gated in
-        // DecodeCollector.visitPhysicalIcebergScan), so non-parquet falls through naturally.
-        List<PhysicalIcebergScanOperator> icebergScans = Lists.newArrayList();
-        Utils.extractOperator(root, icebergScans,
-                op -> OperatorType.PHYSICAL_ICEBERG_SCAN.equals(op.getOpType()));
-        for (PhysicalIcebergScanOperator iceberg : icebergScans) {
-            IcebergTable table = (IcebergTable) iceberg.getTable();
-            Map<Integer, ColumnDict> globalDicts = toGlobalDictMap(iceberg.getGlobalDicts());
-            // Dict-encoded group-by keys (shared with the OLAP branch above).
-            collectDictGroupByMinMax(iceberg, groupByRefSets, globalDicts, infos);
-            // The remaining numeric/date group-by keys fall back to IcebergColumnMinMaxMgr, which needs a
-            // single snapshot (see below).
-            if (icebergSnapshotId(iceberg) == null) {
-                continue;
-            }
-            for (ColumnRefOperator column : iceberg.getColRefToColumnMetaMap().keySet()) {
                 if (isUncoveredGroupByKey(column, groupByRefSets, infos) && table.getColumn(column.getName()) != null) {
                     statsCandidates.union(column);
                 }
@@ -145,22 +117,6 @@ public class ApplyMinMaxStatisticRule implements TreeRewriteRule {
                         new StatsVersion(-1, lastUpdateTime));
             }
         }
-        for (PhysicalIcebergScanOperator iceberg : icebergScans) {
-            List<ColumnRefOperator> columns = iceberg.getColRefToColumnMetaMap().keySet().stream()
-                    .filter(statsNeeded::contains).collect(Collectors.toList());
-            if (columns.isEmpty()) {
-                continue;
-            }
-            IcebergTable table = (IcebergTable) iceberg.getTable();
-            Long snapshotId = icebergSnapshotId(iceberg);
-            for (ColumnRefOperator column : columns) {
-                Column c = table.getColumn(column.getName());
-                putStatsMgrMinMax(column, infos, IMinMaxStatsMgr.icebergInstance(),
-                        new ColumnIdentifier(table.getUUID(), c.getColumnId()),
-                        new StatsVersion(-1, snapshotId));
-            }
-        }
-
         for (PhysicalHashAggregateOperator agg : aggLists) {
             List<Pair<ConstantOperator, ConstantOperator>> groupByMinMaxStats = Lists.newArrayList();
             for (ColumnRefOperator groupBy : agg.getGroupBys()) {
@@ -175,14 +131,6 @@ public class ApplyMinMaxStatisticRule implements TreeRewriteRule {
         }
 
         return root;
-    }
-
-    // Take the snapshot from the scan's own TvrVersionRange -- analyzer already pinned it -- so the cache key
-    // matches the exact snapshot BE will read. Null/empty/non-single-snapshot ranges (e.g. TvrTableDelta)
-    // return null and skip the IcebergColumnMinMaxMgr fallback.
-    private static Long icebergSnapshotId(PhysicalIcebergScanOperator iceberg) {
-        TvrVersionRange tvr = iceberg.getTvrVersionRange();
-        return (tvr instanceof TvrTableSnapshot snap && !snap.isEmpty()) ? snap.getSnapshotId() : null;
     }
 
     // Numeric/date columns are the only ones whose dict codes form the contiguous [0, dictSize]
@@ -203,8 +151,7 @@ public class ApplyMinMaxStatisticRule implements TreeRewriteRule {
     }
 
     // Emit min/max for every group-by key on this scan that holds global dict codes: both
-    // the projection's DictDefine mappings and bare scan columns. Shared by the OLAP and
-    // iceberg branches so their dict handling stays identical.
+    // the projection's DictDefine mappings and bare scan columns.
     private static void collectDictGroupByMinMax(PhysicalScanOperator scan, ColumnRefSet groupByRefSets,
             Map<Integer, ColumnDict> globalDicts, Map<Integer, Pair<ConstantOperator, ConstantOperator>> infos) {
         if (scan.getProjection() != null) {

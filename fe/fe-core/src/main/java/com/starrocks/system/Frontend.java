@@ -40,6 +40,8 @@ import com.starrocks.common.Config;
 import com.starrocks.common.io.JsonWriter;
 import com.starrocks.ha.BDBHA;
 import com.starrocks.ha.FrontendNodeType;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.proto.FrontendPB;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.staros.StarMgrServer;
@@ -299,5 +301,46 @@ public class Frontend extends JsonWriter {
         sb.append("name: ").append(nodeName).append(", role: ").append(role.name());
         sb.append(", ").append(host).append(":").append(editLogPort);
         return sb.toString();
+    }
+
+
+    // ---- image v3 -------------------------------------------------------------------------------
+
+    public FrontendPB toProto() {
+        FrontendPB.Builder builder = FrontendPB.newBuilder()
+                .setEditLogPort(editLogPort)
+                .setFid(fid);
+        if (role != null) {
+            builder.setRole(ProtoEnums.toProto(role, FrontendPB.Role.class));
+        }
+        if (nodeName != null) {
+            builder.setNodeName(nodeName);
+        }
+        if (host != null) {
+            builder.setHost(host);
+        }
+        if (macAddress != null) {
+            builder.setMacAddress(macAddress);
+        }
+        return builder.build();
+    }
+
+    public static Frontend fromProto(FrontendPB pb) {
+        Frontend fe = new Frontend();
+        fe.nodeName = pb.getNodeName();
+        fe.host = pb.getHost();
+        if (pb.hasRole()) {
+            fe.role = ProtoEnums.fromProto(pb.getRole(), pb.getRoleValue(), FrontendNodeType.class, FrontendNodeType.UNKNOWN);
+        }
+        if (pb.hasEditLogPort()) {
+            fe.editLogPort = pb.getEditLogPort();
+        }
+        if (pb.hasFid()) {
+            fe.fid = pb.getFid();
+        }
+        if (pb.hasMacAddress()) {
+            fe.macAddress = pb.getMacAddress();
+        }
+        return fe;
     }
 }

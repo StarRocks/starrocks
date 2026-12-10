@@ -183,7 +183,12 @@ public class ReduceCastRule extends TopDownScalarOperatorRewriteRule {
 
     // float -> integral truncates; integral -> float and double -> float round.
     // e.g. cast(cast(100 / 3 as bigint) as varchar) must stay '33', not '33.333333333333336'
+    // x -> boolean maps every non-zero value to 1.
+    // e.g. cast(cast(2 as boolean) as int) must stay 1, not 2
     private static boolean isValueChangingCast(Type from, Type to) {
+        if (to.isBoolean()) {
+            return !from.isBoolean();
+        }
         if (from.isFloatingPointType()) {
             return !to.isFloatingPointType() || mantissaBits(from) > mantissaBits(to);
         }

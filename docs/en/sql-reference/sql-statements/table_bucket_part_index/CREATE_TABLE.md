@@ -1011,6 +1011,8 @@ PROPERTIES (
 
 ### Target tablet size of a range-distributed table
 
+This property is supported from v4.2.1 onwards.
+
 *Available only on range-distributed tables*
 
 You can set the property `tablet_reshard_target_size` to give a range-distributed table its own target tablet size. Automatic tablet split and merge of the table use this value in place of the FE configuration `tablet_reshard_target_size` while that configuration is positive. Unit: bytes. The value must be a positive integer.

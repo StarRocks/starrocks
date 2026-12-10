@@ -49,7 +49,6 @@
 #include "storage/lake/compaction_scheduler.h"
 #include "storage/lake/compaction_task.h"
 #include "storage/lake/lake_proto_normalizer.h"
-#include "storage/lake/local_pk_index_manager.h"
 #include "storage/lake/metacache.h"
 #include "storage/lake/options.h"
 #include "storage/lake/primary_key_manager.h"
@@ -2488,15 +2487,7 @@ Status LakeServiceImpl::_cleanup_before_repair(const ::starrocks::RepairTabletMe
 
         // clear primary key index
         if (metadata_pb.schema().keys_type() == PRIMARY_KEYS) {
-            // remove from memory
             _tablet_mgr->primary_key_mgr()->unload_and_remove_primary_index(tablet_id);
-            auto persistent_index_type = metadata_pb.persistent_index_type();
-
-            // cloud native pk index does not need to rebuild
-            if (persistent_index_type == PersistentIndexTypePB::LOCAL) {
-                st = lake::LocalPkIndexManager::clear_persistent_index(tablet_id);
-                RETURN_IF(!st.ok() && !st.is_not_found(), st);
-            }
         }
     }
 

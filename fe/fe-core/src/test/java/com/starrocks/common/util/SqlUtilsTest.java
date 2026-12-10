@@ -32,6 +32,8 @@ public class SqlUtilsTest {
         Assertions.assertEquals("a\\\\b", SqlUtils.escapeSqlString("a\\b"));
         Assertions.assertEquals("a\\\\''b", SqlUtils.escapeSqlString("a\\'b"));
         Assertions.assertEquals("plain", SqlUtils.escapeSqlString("plain"));
+        Assertions.assertEquals("", SqlUtils.escapeSqlString(""));
+        Assertions.assertThrows(NullPointerException.class, () -> SqlUtils.escapeSqlString(null));
     }
 
     @Test

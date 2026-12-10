@@ -143,6 +143,7 @@ protected:
         _saved_get_short_attempts = config::object_storage_fast_retry_get_short_attempts;
         _saved_get_max_bytes = config::object_storage_fast_retry_get_max_bytes;
         _saved_budget_percent = config::object_storage_fast_retry_budget_percent;
+        _saved_budget_max_tokens = config::object_storage_fast_retry_budget_max_tokens;
 
         config::enable_object_storage_fast_retry = true;
         config::object_storage_fast_retry_put_timeout_ms = 300;
@@ -154,6 +155,7 @@ protected:
         config::object_storage_fast_retry_get_short_attempts = 1;
         config::object_storage_fast_retry_get_max_bytes = 1048576;
         config::object_storage_fast_retry_budget_percent = 2;
+        config::object_storage_fast_retry_budget_max_tokens = 100;
     }
 
     void TearDown() override {
@@ -167,6 +169,7 @@ protected:
         config::object_storage_fast_retry_get_short_attempts = _saved_get_short_attempts;
         config::object_storage_fast_retry_get_max_bytes = _saved_get_max_bytes;
         config::object_storage_fast_retry_budget_percent = _saved_budget_percent;
+        config::object_storage_fast_retry_budget_max_tokens = _saved_budget_max_tokens;
     }
 
     static Aws::SDKOptions sdk_options() {
@@ -235,6 +238,14 @@ protected:
         return client._budgets[static_cast<size_t>(request_class)];
     }
 
+    // Takes tokens from a budget until `left` are left under the configured cap.
+    static void leave_tokens(FastRetryBudget& budget, int64_t left) {
+        const int64_t max_tokens = config::object_storage_fast_retry_budget_max_tokens;
+        while (budget.tokens(max_tokens) > left) {
+            ASSERT_TRUE(budget.try_acquire(max_tokens));
+        }
+    }
+
 private:
     bool _saved_enable = false;
     int64_t _saved_put_timeout_ms = 0;
@@ -246,6 +257,7 @@ private:
     int32_t _saved_get_short_attempts = 0;
     int64_t _saved_get_max_bytes = 0;
     int32_t _saved_budget_percent = 0;
+    int32_t _saved_budget_max_tokens = 0;
 };
 
 TEST_F(ObjectStorageFastRetryTest, classify_requests_by_shape) {
@@ -299,18 +311,21 @@ TEST_F(ObjectStorageFastRetryTest, policy_follows_configs) {
     config::object_storage_fast_retry_head_timeout_ms = 150;
     config::object_storage_fast_retry_head_short_attempts = 3;
     config::object_storage_fast_retry_budget_percent = 5;
+    config::object_storage_fast_retry_budget_max_tokens = 7;
 
     FastRetryPolicy put = fast_retry_policy(FastRetryRequestClass::PUT_OBJECT);
     EXPECT_EQ(250, put.timeout_ms);
     EXPECT_EQ(2, put.short_attempts);
     EXPECT_EQ(4096, put.max_body_bytes);
     EXPECT_EQ(5, put.budget_percent);
+    EXPECT_EQ(7, put.budget_max_tokens);
     EXPECT_TRUE(put.enabled());
 
     FastRetryPolicy head = fast_retry_policy(FastRetryRequestClass::HEAD_OBJECT);
     EXPECT_EQ(150, head.timeout_ms);
     EXPECT_EQ(3, head.short_attempts);
     EXPECT_EQ(0, head.max_body_bytes);
+    EXPECT_EQ(7, head.budget_max_tokens);
     EXPECT_TRUE(head.enabled());
 
     // Out-of-range values are clamped.
@@ -329,37 +344,96 @@ TEST_F(ObjectStorageFastRetryTest, policy_follows_configs) {
     config::object_storage_fast_retry_put_timeout_ms = 300;
     config::object_storage_fast_retry_budget_percent = 0;
     EXPECT_FALSE(fast_retry_policy(FastRetryRequestClass::PUT_OBJECT).enabled());
+
+    // So does a zero or negative cap of the budget.
+    config::object_storage_fast_retry_budget_percent = 2;
+    config::object_storage_fast_retry_budget_max_tokens = 1;
+    EXPECT_TRUE(fast_retry_policy(FastRetryRequestClass::PUT_OBJECT).enabled());
+    EXPECT_TRUE(fast_retry_policy(FastRetryRequestClass::GET_OBJECT).enabled());
+    config::object_storage_fast_retry_budget_max_tokens = 0;
+    EXPECT_FALSE(fast_retry_policy(FastRetryRequestClass::PUT_OBJECT).enabled());
+    EXPECT_FALSE(fast_retry_policy(FastRetryRequestClass::GET_OBJECT).enabled());
+    config::object_storage_fast_retry_budget_max_tokens = -1;
+    EXPECT_EQ(0, fast_retry_policy(FastRetryRequestClass::PUT_OBJECT).budget_max_tokens);
+    EXPECT_FALSE(fast_retry_policy(FastRetryRequestClass::PUT_OBJECT).enabled());
 }
 
 TEST_F(ObjectStorageFastRetryTest, budget_bounds_extra_requests) {
+    constexpr int64_t kMaxTokens = 100;
     FastRetryBudget budget;
-    EXPECT_EQ(FastRetryBudget::kMaxTokens, budget.tokens());
+    EXPECT_EQ(kMaxTokens, budget.tokens(kMaxTokens));
     // Sends whose short timeout expires keep the token they took.
-    for (int64_t i = 0; i < FastRetryBudget::kMaxTokens; ++i) {
-        ASSERT_TRUE(budget.try_acquire());
+    for (int64_t i = 0; i < kMaxTokens; ++i) {
+        ASSERT_TRUE(budget.try_acquire(kMaxTokens));
     }
-    EXPECT_FALSE(budget.try_acquire());
-    EXPECT_EQ(0, budget.tokens());
+    EXPECT_FALSE(budget.try_acquire(kMaxTokens));
+    EXPECT_EQ(0, budget.tokens(kMaxTokens));
 
     // A send whose short timeout did not expire gives its token back.
     budget.release();
-    EXPECT_TRUE(budget.try_acquire());
-    EXPECT_FALSE(budget.try_acquire());
+    EXPECT_TRUE(budget.try_acquire(kMaxTokens));
+    EXPECT_FALSE(budget.try_acquire(kMaxTokens));
 
     // With a budget of 2%, 50 requests that complete normally earn one token.
     for (int i = 0; i < 49; ++i) {
         budget.on_completed(2);
     }
-    EXPECT_FALSE(budget.try_acquire());
+    EXPECT_FALSE(budget.try_acquire(kMaxTokens));
     budget.on_completed(2);
-    EXPECT_TRUE(budget.try_acquire());
+    EXPECT_TRUE(budget.try_acquire(kMaxTokens));
 
     // The tokens are capped, also when sends give theirs back.
     for (int i = 0; i < 1000; ++i) {
         budget.on_completed(100);
         budget.release();
     }
-    EXPECT_EQ(FastRetryBudget::kMaxTokens, budget.tokens());
+    EXPECT_EQ(kMaxTokens, budget.tokens(kMaxTokens));
+}
+
+TEST_F(ObjectStorageFastRetryTest, budget_follows_a_change_of_its_cap) {
+    FastRetryBudget budget;
+    // 10 tokens in use under a cap of 100.
+    for (int i = 0; i < 10; ++i) {
+        ASSERT_TRUE(budget.try_acquire(100));
+    }
+    EXPECT_EQ(90, budget.tokens(100));
+
+    // A larger cap can be used at once.
+    EXPECT_EQ(190, budget.tokens(200));
+
+    // A smaller one applies at once: with 10 tokens in use, a cap of 5 leaves none until 6 of them come back.
+    EXPECT_EQ(0, budget.tokens(5));
+    EXPECT_FALSE(budget.try_acquire(5));
+    for (int i = 0; i < 5; ++i) {
+        budget.release();
+    }
+    EXPECT_FALSE(budget.try_acquire(5));
+    budget.release();
+    EXPECT_TRUE(budget.try_acquire(5));
+    EXPECT_FALSE(budget.try_acquire(5));
+
+    // The tokens left never exceed the cap.
+    for (int i = 0; i < 100; ++i) {
+        budget.release();
+        budget.on_completed(100);
+    }
+    EXPECT_EQ(5, budget.tokens(5));
+    EXPECT_EQ(100, budget.tokens(100));
+}
+
+TEST_F(ObjectStorageFastRetryTest, tokens_earned_while_tokens_are_held_can_be_used) {
+    // The cap bounds the tokens, not the sends that hold one: a request that completes while a send holds the only
+    // token adds its share, and another send can take the token it earned.
+    FastRetryBudget budget;
+    ASSERT_TRUE(budget.try_acquire(1));
+    EXPECT_FALSE(budget.try_acquire(1));
+    budget.on_completed(100);
+    EXPECT_TRUE(budget.try_acquire(1));
+
+    // When both sends give theirs back, the tokens left still do not exceed the cap.
+    budget.release();
+    budget.release();
+    EXPECT_EQ(1, budget.tokens(1));
 }
 
 TEST_F(ObjectStorageFastRetryTest, concurrent_sends_cannot_overdraw_the_budget) {
@@ -374,10 +448,7 @@ TEST_F(ObjectStorageFastRetryTest, concurrent_sends_cannot_overdraw_the_budget) 
     config.maxConnections = 32;
     FastRetryCurlHttpClient client(config);
     // One token left for the requests below.
-    FastRetryBudget& budget = budget_of(client, FastRetryRequestClass::PUT_OBJECT);
-    while (budget.tokens() > 1) {
-        ASSERT_TRUE(budget.try_acquire());
-    }
+    leave_tokens(budget_of(client, FastRetryRequestClass::PUT_OBJECT), 1);
     ResultCounter results(FastRetryRequestClass::PUT_OBJECT);
 
     constexpr int kThreads = 16;
@@ -407,6 +478,55 @@ TEST_F(ObjectStorageFastRetryTest, concurrent_sends_cannot_overdraw_the_budget) 
     EXPECT_EQ(1, results(FastRetryResult::EXPIRED));
     EXPECT_EQ(kThreads - 1, results(FastRetryResult::NO_BUDGET));
     EXPECT_EQ(static_cast<size_t>(kThreads + 1), server.requests().size());
+}
+
+TEST_F(ObjectStorageFastRetryTest, budget_cap_follows_the_config) {
+    // The first send of every key is slower than the short timeout, and its resend is answered at once.
+    std::mutex seen_mutex;
+    std::set<std::string> seen;
+    DelayingHttpServer server([&](size_t, const ReceivedRequest& request) -> int64_t {
+        std::lock_guard lock(seen_mutex);
+        return seen.insert(request.target).second ? 800 : 0;
+    });
+    Aws::Client::ClientConfiguration config = client_config();
+    config.maxConnections = 32;
+    FastRetryCurlHttpClient client(config);
+    ResultCounter results(FastRetryRequestClass::PUT_OBJECT);
+
+    // With a cap of 2 tokens, 2 of the sends that start together carry the short timeout and the others go without
+    // it: none of them completes before all have started, so no token is earned in between.
+    config::object_storage_fast_retry_budget_max_tokens = 2;
+    constexpr int kThreads = 8;
+    std::atomic<int> ready{0};
+    std::atomic<int> failures{0};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < kThreads; ++i) {
+        threads.emplace_back([&, i] {
+            ready.fetch_add(1);
+            while (ready.load() < kThreads) {
+                std::this_thread::yield();
+            }
+            const std::string key = "/bucket/capped-" + std::to_string(i);
+            auto response = client.MakeRequest(put_request(server.url(key), key));
+            if (response->HasClientError() || response->GetResponseCode() != Aws::Http::HttpResponseCode::OK) {
+                failures.fetch_add(1);
+            }
+        });
+    }
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    EXPECT_EQ(0, failures.load());
+    EXPECT_EQ(2, results(FastRetryResult::EXPIRED));
+    EXPECT_EQ(kThreads - 2, results(FastRetryResult::NO_BUDGET));
+    EXPECT_EQ(static_cast<size_t>(kThreads + 2), server.requests().size());
+
+    // A larger cap applies to the next request on the client that exists already: it carries the short timeout.
+    config::object_storage_fast_retry_budget_max_tokens = 100;
+    auto response = client.MakeRequest(put_request(server.url("/bucket/cap-raised"), "payload"));
+    ASSERT_FALSE(response->HasClientError()) << response->GetClientErrorMessage();
+    EXPECT_EQ(3, results(FastRetryResult::EXPIRED));
+    EXPECT_EQ(kThreads - 2, results(FastRetryResult::NO_BUDGET));
 }
 
 TEST_F(ObjectStorageFastRetryTest, metrics_are_registered_per_class_and_result) {
@@ -715,9 +835,7 @@ TEST_F(ObjectStorageFastRetryTest, stalled_get_without_a_token_is_not_aborted) {
     // A GET takes its token only when its idle limit runs out. With none left the send goes on and ends normally.
     DelayingHttpServer server([](size_t, const ReceivedRequest&) { return 1500; });
     FastRetryCurlHttpClient client(client_config());
-    FastRetryBudget& budget = budget_of(client, FastRetryRequestClass::GET_OBJECT);
-    while (budget.try_acquire()) {
-    }
+    leave_tokens(budget_of(client, FastRetryRequestClass::GET_OBJECT), 0);
     ResultCounter results(FastRetryRequestClass::GET_OBJECT);
 
     auto start = std::chrono::steady_clock::now();
@@ -740,9 +858,7 @@ TEST_F(ObjectStorageFastRetryTest, gets_in_flight_hold_no_token) {
     config::object_storage_fast_retry_get_idle_ms = 1500;
     FastRetryCurlHttpClient client(config);
     FastRetryBudget& budget = budget_of(client, FastRetryRequestClass::GET_OBJECT);
-    while (budget.tokens() > 2) {
-        ASSERT_TRUE(budget.try_acquire());
-    }
+    leave_tokens(budget, 2);
     ResultCounter results(FastRetryRequestClass::GET_OBJECT);
 
     std::vector<std::thread> threads;
@@ -759,7 +875,7 @@ TEST_F(ObjectStorageFastRetryTest, gets_in_flight_hold_no_token) {
     EXPECT_EQ(static_cast<size_t>(kGets), server.requests().size());
     EXPECT_EQ(0, results(FastRetryResult::NO_BUDGET));
     EXPECT_EQ(0, results(FastRetryResult::EXPIRED));
-    EXPECT_EQ(2, budget.tokens());
+    EXPECT_EQ(2, budget.tokens(config::object_storage_fast_retry_budget_max_tokens));
 }
 
 TEST_F(ObjectStorageFastRetryTest, idle_watch_does_not_reach_later_requests) {
@@ -838,9 +954,7 @@ TEST_F(ObjectStorageFastRetryTest, body_that_cannot_be_rewound_is_sent_once) {
 TEST_F(ObjectStorageFastRetryTest, no_short_timeout_without_budget) {
     DelayingHttpServer server([](size_t index, const ReceivedRequest&) { return index == 0 ? 800 : 0; });
     FastRetryCurlHttpClient client(client_config());
-    FastRetryBudget& budget = budget_of(client, FastRetryRequestClass::PUT_OBJECT);
-    while (budget.try_acquire()) {
-    }
+    leave_tokens(budget_of(client, FastRetryRequestClass::PUT_OBJECT), 0);
     ResultCounter results(FastRetryRequestClass::PUT_OBJECT);
 
     auto start = std::chrono::steady_clock::now();

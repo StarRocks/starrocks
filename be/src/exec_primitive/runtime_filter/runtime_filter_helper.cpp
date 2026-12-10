@@ -16,11 +16,15 @@
 
 #include "column/column.h"
 #include "column/column_helper.h"
+#include "exec_primitive/runtime_filter/runtime_filter_probe.h"
 #include "exprs/expr_context.h"
 #include "exprs/literal.h"
 #include "exprs/min_max_predicate.h"
+#include "gen_cpp/InternalService_types.h"
 #include "runtime/runtime_filter.h"
+#include "types/date_value.h"
 #include "types/logical_type_infra.h"
+#include "types/timestamp_value.h"
 
 namespace starrocks {
 
@@ -66,6 +70,93 @@ void RuntimeFilterHelper::create_min_max_value_predicate(ObjectPool* pool, SlotI
     if (slot_type == TYPE_CHAR || slot_type == TYPE_VARCHAR) return;
     auto res = type_dispatch_filter(slot_type, (Expr*)nullptr, MinMaxPredicateBuilder(pool, slot_id, filter));
     *min_max_predicate = res;
+}
+
+namespace {
+
+constexpr size_t kMaxReportedStringBytes = 256;
+
+template <LogicalType LT>
+bool fill_min_max_summary(const RuntimeFilter* rf, TScanRuntimeFilterSummary* summary) {
+    const RuntimeFilter* min_max = rf->get_min_max_filter();
+    if (min_max == nullptr) {
+        return false;
+    }
+    const auto* filter = down_cast<const MinMaxRuntimeFilter<LT>*>(min_max);
+    summary->__set_has_null(rf->has_null() || filter->has_null());
+    if (filter->is_empty_range()) {
+        summary->__set_empty(true);
+        return true;
+    }
+    summary->__set_empty(false);
+    ObjectPool pool;
+    auto min = filter->min_value(&pool);
+    auto max = filter->max_value(&pool);
+    if constexpr (LT == TYPE_VARCHAR) {
+        // A max cut short would be below the real one: a filter with a long bound is not reported. This also drops
+        // the sentinel bounds of a filter over every value.
+        if (min.size > kMaxReportedStringBytes || max.size > kMaxReportedStringBytes) {
+            return false;
+        }
+        summary->__set_min_string_value(min.to_string());
+        summary->__set_max_string_value(max.to_string());
+    } else if constexpr (LT == TYPE_DATE) {
+        summary->__set_min_value(min.to_days_since_unix_epoch());
+        summary->__set_max_value(max.to_days_since_unix_epoch());
+    } else if constexpr (LT == TYPE_DATETIME) {
+        summary->__set_min_value(min.to_unix_microsecond());
+        summary->__set_max_value(max.to_unix_microsecond());
+    } else {
+        summary->__set_min_value(static_cast<int64_t>(min));
+        summary->__set_max_value(static_cast<int64_t>(max));
+    }
+    return true;
+}
+
+} // namespace
+
+bool RuntimeFilterHelper::summarize_scan_runtime_filter(const RuntimeFilterProbeDescriptor& desc,
+                                                        TScanRuntimeFilterSummary* summary) {
+    if (desc.is_stream_build_filter() || desc.num_partition_by_exprs() > 0) {
+        return false;
+    }
+    // The FE applies the filter to the files of every instance, so it must hold every build key. Each instance of a
+    // broadcast or replicated join builds the whole build side, so its filter, local or global, does. The filter of
+    // a partitioned, bucket or colocate join may be the local one of this instance (its buckets only) even on a
+    // descriptor that also has remote targets, so it is never reported.
+    if (desc.join_mode() != TRuntimeFilterBuildJoinMode::BROADCAST &&
+        desc.join_mode() != TRuntimeFilterBuildJoinMode::REPLICATED) {
+        return false;
+    }
+    SlotId slot_id;
+    if (!desc.is_probe_slot_ref(&slot_id)) {
+        return false;
+    }
+    const RuntimeFilter* rf = desc.runtime_filter(-1);
+    if (rf == nullptr || rf->is_group_colocate_filter() || rf->num_hash_partitions() > 0 || rf->always_true() ||
+        rf->is_pass_all()) {
+        return false;
+    }
+    summary->__set_filter_id(desc.filter_id());
+    summary->__set_slot_id(slot_id);
+    switch (desc.probe_expr_type()) {
+    case TYPE_TINYINT:
+        return fill_min_max_summary<TYPE_TINYINT>(rf, summary);
+    case TYPE_SMALLINT:
+        return fill_min_max_summary<TYPE_SMALLINT>(rf, summary);
+    case TYPE_INT:
+        return fill_min_max_summary<TYPE_INT>(rf, summary);
+    case TYPE_BIGINT:
+        return fill_min_max_summary<TYPE_BIGINT>(rf, summary);
+    case TYPE_DATE:
+        return fill_min_max_summary<TYPE_DATE>(rf, summary);
+    case TYPE_DATETIME:
+        return fill_min_max_summary<TYPE_DATETIME>(rf, summary);
+    case TYPE_VARCHAR:
+        return fill_min_max_summary<TYPE_VARCHAR>(rf, summary);
+    default:
+        return false;
+    }
 }
 
 } // namespace starrocks

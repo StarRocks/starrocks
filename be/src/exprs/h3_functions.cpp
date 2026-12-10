@@ -659,20 +659,6 @@ bool h3_use_recursive_fill(const H3PolygonComponent& component) {
     return east - west <= kH3RecursiveFillMaxLongitudeSpan;
 }
 
-StatusOr<bool> h3_polygon_is_valid(const WkbGeometry& geometry) {
-    if (geometry.type != WkbGeometryType::POLYGON || geometry.rings.size() != 1) {
-        return spherical_is_valid(geometry);
-    }
-    const auto& ring = geometry.rings.front();
-    GeoCoordinateList coordinates;
-    coordinates.list.reserve(ring.size());
-    for (const auto& coordinate : ring) {
-        coordinates.add({coordinate.x, coordinate.y});
-    }
-    const bool valid = starrocks::GeoPolygon::is_valid_ring(coordinates);
-    return valid;
-}
-
 struct H3PolygonPlan {
     std::vector<H3PolygonComponent> components;
     uint64_t slots = 0;
@@ -776,7 +762,7 @@ StatusOr<ColumnPtr> GeoFunctions::h3_polygon_to_cells(FunctionContext* context, 
             RETURN_IF_ERROR(result.append({}));
             continue;
         }
-        ASSIGN_OR_RETURN(const bool valid, h3_polygon_is_valid(*geometry));
+        ASSIGN_OR_RETURN(const bool valid, spherical_is_valid(*geometry));
         if (!valid) return Status::InvalidArgument("H3_PolygonToCells requires valid spherical GEOGRAPHY topology");
         ASSIGN_OR_RETURN(auto plan, h3_plan_polygon(*geometry, count, res));
         std::vector<H3Index> cells;

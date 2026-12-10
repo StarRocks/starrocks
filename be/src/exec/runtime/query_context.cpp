@@ -135,20 +135,21 @@ void QueryContext::attach_to_runtime_state(RuntimeState* state) {
 }
 
 void QueryContext::cancel(const Status& status, bool cancelled_by_fe) {
-    _is_cancelled = true;
     if (cancelled_by_fe) {
         // only update when confirm cancelled from fe
         set_cancelled_by_fe();
     }
-    if (_cancelled_status.load() != nullptr) {
-        return;
-    }
-    Status* old_status = nullptr;
-    if (_cancelled_status.compare_exchange_strong(old_status, &_s_status)) {
-        _s_status = status;
-        if (!status.ok()) {
-            release_workgroup_token_once();
+    {
+        std::lock_guard lock(_cancel_mutex);
+        if (is_cancelled()) {
+            return;
         }
+        _cancel_status = status;
+        // A fragment that observes cancellation must see the first cancellation cause.
+        _is_cancelled.store(true, std::memory_order_release);
+    }
+    if (!status.ok()) {
+        release_workgroup_token_once();
     }
     _fragment_mgr->cancel(status);
 }

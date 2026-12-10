@@ -13,6 +13,8 @@ import Experimental from '../../../_assets/commonMarkdown/_experimental.mdx'
 
 Constructs a temporary [FILE](../../data-types/other-data-types/FILE.md) value from a STRUCT expression, such as `named_struct(...)` or a STRUCT column. This function does not access storage or infer metadata.
 
+This function is supported from v4.2.1 onwards.
+
 ## Syntax
 
 ```sql
