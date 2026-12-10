@@ -49,26 +49,16 @@
 #include "column/column_helper.h"
 #include "column/nullable_column.h"
 #include "column/vectorized_fwd.h"
-<<<<<<< HEAD:be/src/bench/analytor_lag_bench.cpp
 #include "common/config.h"
-=======
-#include "common/config_exec_flow_fwd.h"
-#include "common/config_exec_fwd.h"
-#include "common/runtime_profile.h"
-#include "common/system/cpu_info.h"
->>>>>>> 177e9bf ([Enhancement] Implement lead operator streaming (#79333)):be/src/bench/analytor_lead_lag_bench.cpp
 #include "exec/analytor.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
 #include "runtime/mem_pool.h"
 #include "runtime/runtime_state.h"
 #include "types/logical_type.h"
-<<<<<<< HEAD:be/src/bench/analytor_lag_bench.cpp
 #include "util/cpu_info.h"
 #include "util/runtime_profile.h"
 #include "util/starrocks_metrics.h"
-=======
->>>>>>> 177e9bf ([Enhancement] Implement lead operator streaming (#79333)):be/src/bench/analytor_lead_lag_bench.cpp
 
 namespace starrocks {
 
