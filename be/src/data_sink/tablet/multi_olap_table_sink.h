@@ -103,6 +103,7 @@ public:
      * 
      * This method is called to send a chunk of data to the sink.
      * if is_full() return false, send_chunk_nonblocking() will not block
+     * The first sink gets the chunk, and the others only the rows it sent (see _send_chunk).
      * 
      * @param state The runtime state.
      * @param chunk The chunk of data to send.
@@ -115,6 +116,7 @@ public:
      *
      * This method is called to send a chunk of data to the sink.
      * send_chunk() will block until the chunk is sent.
+     * The first sink gets the chunk, and the others only the rows it sent (see _send_chunk).
      *
      * @param state The runtime state.
      * @param chunk The chunk of data to send.
@@ -188,6 +190,8 @@ public:
 
 private:
     friend class MultiOlapTableSinkTest;
+
+    Status _send_chunk(RuntimeState* state, Chunk* chunk, bool nonblocking);
 
     // for test
     void add_olap_table_sink(std::unique_ptr<OlapTableSink> sink);
