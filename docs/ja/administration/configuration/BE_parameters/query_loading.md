@@ -752,15 +752,6 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 説明: GCが期限切れのデータをクリーンアップする時間間隔。
 - 導入バージョン: -
 
-### pipeline_analytic_enable_ignore_nulls_streaming
-
-- デフォルト: true
-- タイプ: Boolean
-- 単位: -
-- 変更可能: はい
-- 説明: `IGNORE NULLS` を指定したウィンドウ関数をストリーミング方式で計算するかどうか。有効にすると、不要になった行は計算の進行に合わせて入力バッファから解放され、パーティション全体をメモリに保持しません。`false` に設定すると、パーティション全体をマテリアライズする従来の方式に戻ります。
-- 導入バージョン: v4.2.0
-
 ### pipeline_connector_scan_thread_num_per_cpu
 
 - デフォルト: 8
