@@ -430,14 +430,10 @@ public class CostModel {
                     if (outputSize > sessionVariable.getMaxExecMemByte()) {
                         result = result.multiplyBy(broadcastMemExceededPenaltyFactor);
                     }
-<<<<<<< HEAD
-                    LOG.debug("beNum: {}, execNodeNumber: {}, outputSize: {}.", beNum, execNodeNumber, outputSize);
-=======
-                    LOG.debug("beNum: {}, aliveBeNum: {}, outputSize: {}, execMemLimit: {}, " +
+                    LOG.debug("beNum: {}, execNodeNumber: {}, outputSize: {}, execMemLimit: {}, " +
                                     "broadcastMemExceededPenaltyFactor: {}.",
-                            beNum, aliveBackendNumber, outputSize, sessionVariable.getMaxExecMemByte(),
+                            beNum, execNodeNumber, outputSize, sessionVariable.getMaxExecMemByte(),
                             broadcastMemExceededPenaltyFactor);
->>>>>>> 3a27bd7 ([Enhancement] Make BROADCAST_JOIN_MEM_EXCEED_PENALTY factor configurable through session variables (#80941))
                     break;
                 case SHUFFLE:
                     // This is used to generate "ScanNode->LocalShuffle->OnePhaseLocalAgg" for the single backend,
