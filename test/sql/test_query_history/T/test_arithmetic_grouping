@@ -1,0 +1,22 @@
+-- name: test_spm_arithmetic_grouping
+
+CREATE DATABASE spm_arith_db_${uuid0};
+USE spm_arith_db_${uuid0};
+CREATE TABLE spm_arith_${uuid0} (id INT NOT NULL, x BIGINT, y BIGINT)
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num' = '1');
+INSERT INTO spm_arith_${uuid0} VALUES (1, 5, 3), (2, 10, 4);
+SET enable_spm_rewrite = false;
+SELECT (x + 1) * 2 AS a, x - (y - 1) AS b, x - y - 1 AS c FROM spm_arith_${uuid0} ORDER BY id;
+CREATE BASELINE USING SELECT (x + 1) * 2 AS a, x - (y - 1) AS b, x - y - 1 AS c FROM spm_arith_${uuid0} ORDER BY id;
+[UC]function: baseline_id=execute_sql("SHOW BASELINE ON SELECT (x + 1) * 2 AS a, x - (y - 1) AS b, x - y - 1 AS c FROM spm_arith_${uuid0} ORDER BY id", True)["result"][0][0]
+SET enable_spm_rewrite = true;
+function: assert_query_contains("EXPLAIN SELECT (x + 1) * 2 AS a, x - (y - 1) AS b, x - y - 1 AS c FROM spm_arith_${uuid0} ORDER BY id", "Using baseline plan[${baseline_id}]")
+SELECT (x + 1) * 2 AS a, x - (y - 1) AS b, x - y - 1 AS c FROM spm_arith_${uuid0} ORDER BY id;
+
+-- name: test_explain_logical_arithmetic_grouping
+
+CREATE DATABASE explain_arith_db_${uuid0};
+USE explain_arith_db_${uuid0};
+CREATE TABLE explain_arith_${uuid0} (id INT NOT NULL, x BIGINT, y BIGINT)
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num' = '1');
+function: assert_query_contains("EXPLAIN LOGICAL SELECT (x + 1) * 2 AS a, x - (y - 1) AS b, x - y - 1 AS c FROM explain_arith_${uuid0} ORDER BY id", "(2:x + 1) * 2", "2:x - (3:y - 1)", "(2:x - 3:y) - 1")
