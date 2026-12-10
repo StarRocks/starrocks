@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.common.util.DateUtils;
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.ast.expression.LargeIntLiteral;
 import com.starrocks.sql.optimizer.Utils;
@@ -3646,6 +3647,9 @@ public class ExpressionStatisticsCalculatorTest {
 
     @Test
     public void testLambdaBodyEqualityConjunctsOnMostlyNullArrays() {
+        ConnectContext connectContext = new ConnectContext();
+        connectContext.setThreadLocalInfo();
+
         // Inside a lambda body the row count is 1, so a compound loses its MCV histogram when pTrue and pFalse both
         // round to 0, i.e. when pNull is high. The outer AND then hands the inner AND to PredicateStatisticsCalculator.
         final var arr1 = new ColumnRefOperator(1, ArrayType.ARRAY_BIGINT, "arr1", true);
@@ -3668,6 +3672,10 @@ public class ExpressionStatisticsCalculatorTest {
         final var stats = Statistics.builder().setOutputRowCount(1)
                 .addColumnStatistic(arr1, mostlyNull).addColumnStatistic(arr2, mostlyNull).build();
 
-        Assertions.assertDoesNotThrow(() -> ExpressionStatisticCalculator.calculate(arrayMap, stats));
+        try {
+            Assertions.assertDoesNotThrow(() -> ExpressionStatisticCalculator.calculate(arrayMap, stats));
+        } finally {
+            ConnectContext.remove();
+        }
     }
 }
