@@ -32,6 +32,17 @@ public final class ScanStatsDeadline {
         this.bounded = bounded;
     }
 
+    /**
+     * How far past the planning budget a collection may run before it is dropped: the predicted work is an estimate,
+     * so a collection slightly slower than predicted still publishes its result.
+     */
+    public static final double GRACE = 1.5;
+
+    /** The deadline of a collection started now under {@code budgetMillis}; none for a negative budget. */
+    public static ScanStatsDeadline forBudget(long budgetMillis) {
+        return budgetMillis > 0 ? afterMillis(budgetMillis * GRACE) : NONE;
+    }
+
     public static ScanStatsDeadline afterMillis(double millis) {
         return new ScanStatsDeadline(System.nanoTime() + (long) (millis * TimeUnit.MILLISECONDS.toNanos(1)), true);
     }
