@@ -814,6 +814,61 @@ TEST_F(ConnectorInputScopeTest, RandomSplitRoutingWaitsForForeignSource) {
     check_foreign_source();
 }
 
+namespace {
+class CountingSourceObserver final : public pipeline::PipelineObserver {
+public:
+    void source_trigger() override { ++source_triggers; }
+    void sink_trigger() override {}
+    void cancel_trigger() override {}
+    void all_trigger() override {}
+    void runtime_filter_timeout_trigger() override {}
+    std::string debug_string() const override { return "counting"; }
+    int source_triggers = 0;
+};
+
+// A split source that has not reached EOS: it reports itself to the morsel queues only when closed.
+class ReportOnCloseSplitSource final : public pipeline::ChunkSource {
+public:
+    ReportOnCloseSplitSource(pipeline::ScanOperator* op, RuntimeProfile* profile, pipeline::BalancedChunkBuffer& buffer)
+            : pipeline::ChunkSource(op, profile, nullptr, buffer) {}
+    void close(RuntimeState* state) override {
+        ASSERT_OK(down_cast<pipeline::ConnectorScanOperator*>(_scan_op)->mark_split_source_morsel_finished());
+    }
+
+protected:
+    Status _read_chunk(RuntimeState* state, ChunkPtr* chunk) override { return Status::EndOfFile(""); }
+};
+} // namespace
+
+// LIMIT finishes the sibling driver before its split source reaches EOS. Its set_finishing() wakes the other drivers
+// while has_more_from_split still holds them; its close() then reports the split source and clears it. The parked
+// driver's scan is finished from then on, so close() must wake it, or the query waits until it times out.
+TEST_F(ConnectorInputScopeTest, ClosingLastSplitSourceWakesParkedSibling) {
+    init(false, false, true);
+    ASSERT_FALSE(HasFatalFailure());
+    queues->add_split_source_morsels(1);
+    ASSERT_FALSE(op->is_finished());
+
+    auto sibling = std::static_pointer_cast<pipeline::ConnectorScanOperator>(factory->create(2, 0));
+    sibling->add_morsel_queue(queues->create(0));
+    sibling->set_scan_executor(executor.get());
+    sibling->set_query_ctx(query);
+    ASSERT_OK(sibling->prepare(state.get()));
+    sibling->_chunk_sources[0] = std::make_shared<ReportOnCloseSplitSource>(
+            sibling.get(), sibling->_unique_metrics.get(), factory->get_chunk_buffer());
+    ASSERT_OK(sibling->set_finishing(state.get()));
+    ASSERT_FALSE(op->is_finished());
+
+    CountingSourceObserver parked;
+    state->set_enable_event_scheduler(true);
+    factory->observes().add_observer(state.get(), &parked);
+    DeferOp detach([&] { factory->observes().detach_observers(); });
+    sibling->close(state.get());
+
+    EXPECT_TRUE(op->is_finished());
+    EXPECT_EQ(1, parked.source_triggers);
+}
+
 TEST_F(ConnectorInputScopeTest, UnknownQueueFactoryWaitsForForeignSource) {
     init();
     ASSERT_FALSE(HasFatalFailure());
