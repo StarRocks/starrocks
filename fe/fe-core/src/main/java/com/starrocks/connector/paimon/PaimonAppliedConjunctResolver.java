@@ -35,7 +35,13 @@ import java.util.function.Predicate;
  * column is excluded: the converter passes the session wall clock as the instant, which is not the BE filter (off by
  * the zone offset, and ambiguous in a DST overlap or gap), so its pruning is not the conjunct's.
  */
-public class PaimonAppliedConjunctResolver implements AppliedConjunctResolver {
+public final class PaimonAppliedConjunctResolver implements AppliedConjunctResolver {
+    // stateless: one instance serves every scan
+    public static final PaimonAppliedConjunctResolver INSTANCE = new PaimonAppliedConjunctResolver();
+
+    private PaimonAppliedConjunctResolver() {
+    }
+
     @Override
     public Predicate<ScalarOperator> resolve(LogicalScanOperator scan, Statistics scanStatistics,
                                              SessionVariable sessionVariable) {

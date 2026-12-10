@@ -15,20 +15,10 @@
 package com.starrocks.sql.optimizer.statistics.scan;
 
 import com.starrocks.catalog.OlapTable;
-import com.starrocks.common.Pair;
-import com.starrocks.connector.delta.DeltaLakeAppliedConjunctResolver;
-import com.starrocks.connector.hive.HmsAppliedConjunctResolver;
-import com.starrocks.connector.iceberg.IcebergAppliedConjunctResolver;
-import com.starrocks.connector.paimon.PaimonAppliedConjunctResolver;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.Operator;
-import com.starrocks.sql.optimizer.operator.logical.LogicalDeltaLakeScanOperator;
-import com.starrocks.sql.optimizer.operator.logical.LogicalHiveScanOperator;
-import com.starrocks.sql.optimizer.operator.logical.LogicalHudiScanOperator;
-import com.starrocks.sql.optimizer.operator.logical.LogicalIcebergScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
-import com.starrocks.sql.optimizer.operator.logical.LogicalPaimonScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalScanOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
@@ -55,19 +45,12 @@ import java.util.function.Predicate;
  *       partition conjuncts among them, including those the row count includes as an estimate
  *       ({@link Statistics#getEstimatedConjuncts()}), whose selectivity is in the row count all the same;</li>
  *   <li>statistics from table metadata ({@link Statistics.StatsSource#TABLE_METADATA}) of an external table: the
- *       prunable partition conjuncts that the table format's {@link AppliedConjunctResolver} accepts;</li>
+ *       prunable partition conjuncts that the scan's {@link LogicalScanOperator#appliedConjunctResolver()} accepts:
+ *       the table format's own resolver, the generic {@link PrunedPartitionConjunctResolver}, or none;</li>
  *   <li>anything else (ANALYZE whole-table or default statistics): none.</li>
  * </ul>
  */
 public final class ScanAppliedConjuncts {
-    // Statistics from table metadata, by scan type. Each format owns its resolver.
-    private static final List<Pair<Class<? extends LogicalScanOperator>, AppliedConjunctResolver>> METADATA_RESOLVERS =
-            List.of(Pair.create(LogicalIcebergScanOperator.class, new IcebergAppliedConjunctResolver()),
-                    Pair.create(LogicalDeltaLakeScanOperator.class, new DeltaLakeAppliedConjunctResolver()),
-                    Pair.create(LogicalHiveScanOperator.class, new HmsAppliedConjunctResolver()),
-                    Pair.create(LogicalHudiScanOperator.class, new HmsAppliedConjunctResolver()),
-                    Pair.create(LogicalPaimonScanOperator.class, new PaimonAppliedConjunctResolver()));
-
     private ScanAppliedConjuncts() {
     }
 
@@ -114,12 +97,8 @@ public final class ScanAppliedConjuncts {
         if (scanStatistics == null || scanStatistics.getStatsSource() != Statistics.StatsSource.TABLE_METADATA) {
             return null;
         }
-        for (Pair<Class<? extends LogicalScanOperator>, AppliedConjunctResolver> entry : METADATA_RESOLVERS) {
-            if (entry.first.isInstance(scan)) {
-                return entry.second.resolve(scan, scanStatistics, sessionVariable);
-            }
-        }
-        return null;
+        AppliedConjunctResolver resolver = scan.appliedConjunctResolver();
+        return resolver == null ? null : resolver.resolve(scan, scanStatistics, sessionVariable);
     }
 
     private static Set<String> partitionColumnNames(LogicalScanOperator scan) {

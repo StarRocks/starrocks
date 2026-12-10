@@ -110,7 +110,7 @@ final class StatsCollectionRunner {
             return null;
         }
         Statistics statistics = deadline.passed() ? null
-                : (exact ? plan.collectExact() : plan.collect()).apply(deadline);
+                : plan.collector().collect(deadline, !exact);
         Tracers.record(Tracers.Module.EXTERNAL, TRACE + ".actualMs",
                 String.valueOf(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)));
         if (deadline.passed()) {
