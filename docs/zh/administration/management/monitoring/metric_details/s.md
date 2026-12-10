@@ -805,7 +805,7 @@ products: [oss, enterprise, cloud, anywhere]
 - 类型：累计
 - 描述：基于采样的 Tablet 预分裂触发提交后硬上限的事件总数。已提交的 reshard 作业未能在 `tablet_pre_split_post_submit_wait_seconds` 内达到导入所等的状态（`FINISHED`；Broker Load 和按动态覆盖执行的 `INSERT OVERWRITE` 为装好新的 Tablet 布局）时递增。所有生产导入类型超时后均会触发 —— INSERT-from-FILES、INSERT-from-table、Broker Load 与 Range 分布增量物化视图的刷新（均通过共享的 `PreSplitFlow` 同步等待）；测试用的 `runPreSplit` 同步包装路径也会触发。导入此时**不中止地继续执行**，按当时可见的 Tablet 布局做计划（守护线程还未推进则仍为原单 tablet 布局，若守护线程在放弃等待之后才完成则可能已部分／完全分裂）；**不**递增 `tablet_pre_split_load_abort`，因为导入本身未被中止。
 
-  但对以替换分区收尾的两条路径 —— INSERT OVERWRITE 与增量物化视图刷新 —— 继续执行并不等于最终成功：它们只在表处于 `NORMAL` 状态时才做分区替换，因此提交前会等待 reshard 作业结束，若在语句剩余超时内仍未结束则该语句失败。因此这两条路径上本计数器持续增长值得排查，而不应忽略。
+  该等待超时后，导入使用当时可见的 Tablet 布局，写入并行度可能降低。用于替换的数据可见后，`INSERT OVERWRITE` 和增量物化视图刷新可以在 reshard 作业仍在进行时替换分区。
 
 ## `starrocks_fe_tablet_pre_split_load_abort`
 
