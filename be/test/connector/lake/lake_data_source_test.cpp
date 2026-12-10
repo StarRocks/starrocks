@@ -1005,46 +1005,68 @@ TEST_F(LakeDataSourceTest, could_tablet_internal_parallel_min_tablets_per_driver
     auto saved_min_rows = config::tablet_internal_parallel_min_splitted_scan_rows;
     auto saved_bytes = config::tablet_internal_parallel_max_splitted_scan_bytes;
     config::tablet_internal_parallel_min_splitted_scan_rows = 1;
-    config::tablet_internal_parallel_max_splitted_scan_bytes = 32; // 8 rows of 4 bytes per split
+    // 8 rows of 4 bytes per split, so TabletReader::open splits a tablet of 12 (8 * 1.5) rows or more.
+    config::tablet_internal_parallel_max_splitted_scan_bytes = 32;
     DeferOp restore([&]() {
         config::tablet_internal_parallel_min_splitted_scan_rows = saved_min_rows;
         config::tablet_internal_parallel_max_splitted_scan_bytes = saved_bytes;
     });
 
     auto runtime_state = create_runtime_state_for_test();
-    auto plan_node = create_lake_plan_node();
-    connector::LakeDataSourceProvider provider(plan_node);
-    provider.set_lake_tablet_manager(_tablet_mgr);
-    provider.set_estimated_scan_row_bytes(sizeof(int32_t));
-    provider._runtime_state = runtime_state.get();
+    auto make_provider = [&](bool sorted_by_keys_per_tablet) {
+        auto plan_node = create_lake_plan_node();
+        plan_node.lake_scan_node.__set_sorted_by_keys_per_tablet(sorted_by_keys_per_tablet);
+        auto provider = std::make_unique<connector::LakeDataSourceProvider>(plan_node);
+        provider->set_lake_tablet_manager(_tablet_mgr);
+        provider->set_estimated_scan_row_bytes(sizeof(int32_t));
+        provider->_runtime_state = runtime_state.get();
+        return provider;
+    };
+    auto provider = make_provider(false);
 
-    std::vector<std::unique_ptr<TabletMetadata>> tablets;
-    for (int i = 0; i < 40; ++i) tablets.push_back(create_tablet_with_rows(50));
-    auto could_split = [&](size_t num_tablets, int pipeline_dop, bool prepared_split) {
+    int64_t scan_parallelism = 0;
+    auto could_split = [&](connector::LakeDataSourceProvider* p, const std::vector<int64_t>& tablet_rows,
+                           int pipeline_dop, bool prepared_split) {
+        std::vector<std::unique_ptr<TabletMetadata>> tablets;
         std::vector<TabletMetadata*> metas;
-        for (size_t i = 0; i < num_tablets; ++i) metas.push_back(tablets[i].get());
+        for (int64_t rows : tablet_rows) {
+            tablets.push_back(create_tablet_with_rows(rows));
+            metas.push_back(tablets.back().get());
+        }
         auto ranges = create_scan_ranges(metas);
-        provider._enable_lake_prepared_physical_split_scan = prepared_split;
-        int64_t scan_parallelism = 0;
+        p->_enable_lake_prepared_physical_split_scan = prepared_split;
         int64_t splitted_scan_rows = 0;
-        auto could = provider._could_tablet_internal_parallel(ranges, pipeline_dop, ranges.size(),
-                                                              TTabletInternalParallelMode::type::AUTO,
-                                                              &scan_parallelism, &splitted_scan_rows);
+        auto could = p->_could_tablet_internal_parallel(ranges, pipeline_dop, ranges.size(),
+                                                        TTabletInternalParallelMode::type::AUTO, &scan_parallelism,
+                                                        &splitted_scan_rows);
         CHECK_OK(could.status());
         return could.value();
     };
+    auto uniform = [](size_t num_tablets, int64_t rows) { return std::vector<int64_t>(num_tablets, rows); };
 
     for (bool prepared_split : {false, true}) {
         SCOPED_TRACE(prepared_split);
-        // One or a few uniform tablets per driver: split.
-        EXPECT_TRUE(could_split(2, 2, prepared_split));
-        EXPECT_TRUE(could_split(9, 8, prepared_split));
-        EXPECT_TRUE(could_split(7, 2, prepared_split));
+        // One or a few big tablets per driver: split.
+        EXPECT_TRUE(could_split(provider.get(), uniform(2, 50), 2, prepared_split));
+        EXPECT_TRUE(could_split(provider.get(), uniform(9, 50), 8, prepared_split));
+        EXPECT_TRUE(could_split(provider.get(), uniform(7, 50), 2, prepared_split));
         // Four tablets per driver, or many more: keep them whole.
-        EXPECT_FALSE(could_split(8, 2, prepared_split));
-        EXPECT_FALSE(could_split(32, 8, prepared_split));
-        EXPECT_FALSE(could_split(40, 2, prepared_split));
+        EXPECT_FALSE(could_split(provider.get(), uniform(8, 50), 2, prepared_split));
+        EXPECT_FALSE(could_split(provider.get(), uniform(32, 50), 8, prepared_split));
+        EXPECT_FALSE(could_split(provider.get(), uniform(40, 50), 2, prepared_split));
+        // One tablet per driver, but none big enough for the reader to split: keep them whole.
+        EXPECT_FALSE(could_split(provider.get(), uniform(2, 10), 2, prepared_split));
     }
+
+    // Splitting must not run fewer scan drivers than the 7 unsplit tablets would: the rows (19) give a scan
+    // parallelism of only 2, which reaches pipeline_dop and lets the split through.
+    EXPECT_TRUE(could_split(provider.get(), {13, 1, 1, 1, 1, 1, 1}, 2, false));
+    EXPECT_EQ(7, scan_parallelism);
+
+    // A scan sorted by keys per tablet runs one io task per driver, so one tablet per driver is enough for it.
+    auto sorted_provider = make_provider(true);
+    EXPECT_FALSE(could_split(sorted_provider.get(), uniform(2, 50), 2, false));
+    EXPECT_TRUE(could_split(sorted_provider.get(), uniform(1, 50), 2, false));
 }
 
 TEST_F(LakeDataSourceTest, get_tablet_schema) {

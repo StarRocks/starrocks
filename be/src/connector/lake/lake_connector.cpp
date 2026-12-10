@@ -2237,10 +2237,13 @@ StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
     // One tablet per driver is not enough on shared-data: a driver runs its io tasks on different morsels, so a
     // table of a few big tablets (say 9 tablets of 10 GB for a pipeline_dop of 8) is read by one io task per
     // tablet, segment after segment, while the cold reads of each segment wait on object storage. Keep tablets
-    // whole only when every driver gets several of them.
+    // whole only when every driver gets several of them. A scan sorted by keys per tablet runs one io task per
+    // driver (see ConnectorScanNode::io_tasks_per_scan_operator), so it keeps one tablet per driver as enough.
     constexpr size_t kMinTabletsPerDriverToSkipSplit = 4;
+    const size_t min_tablets_per_driver = sorted_by_keys_per_tablet() ? 1 : kMinTabletsPerDriverToSkipSplit;
+    const bool tablets_fill_dop = num_total_scan_ranges >= static_cast<size_t>(pipeline_dop);
     const bool enough_tablets_per_driver =
-            num_total_scan_ranges >= static_cast<size_t>(pipeline_dop) * kMinTabletsPerDriverToSkipSplit;
+            num_total_scan_ranges >= static_cast<size_t>(pipeline_dop) * min_tablets_per_driver;
     if (!force_split && enough_tablets_per_driver && !_enable_lake_prepared_physical_split_scan) {
         return false;
     }
@@ -2275,13 +2278,15 @@ StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
     // num_total_scan_ranges, so this is unchanged there.
     const int64_t effective_dop = std::max<int64_t>(1, std::min<int64_t>(scan_ranges.size(), pipeline_dop));
     const int64_t ideal_share_rows = num_table_rows / effective_dop;
+    const bool has_tablet_to_split = max_tablet_rows >= *splitted_scan_rows * config::lake_tablet_rows_splitted_ratio;
     const bool has_skewed_big_tablet =
-            _enable_lake_prepared_physical_split_scan &&
-            max_tablet_rows >= *splitted_scan_rows * config::lake_tablet_rows_splitted_ratio &&
+            _enable_lake_prepared_physical_split_scan && has_tablet_to_split &&
             max_tablet_rows > ideal_share_rows * _runtime_state->lake_tablet_internal_parallel_skew_split_ratio();
 
-    // Count-based gate, now overridable by a skewed big tablet.
-    if (!force_split && enough_tablets_per_driver && !has_skewed_big_tablet) {
+    // Count-based gate, now overridable by a skewed big tablet. One or a few tablets per driver are kept whole
+    // too when none of them is big enough for TabletReader::open to split.
+    const bool keep_tablets_whole = enough_tablets_per_driver || (tablets_fill_dop && !has_tablet_to_split);
+    if (!force_split && keep_tablets_whole && !has_skewed_big_tablet) {
         return false;
     }
     *scan_parallelism = num_table_rows / *splitted_scan_rows;
@@ -2298,6 +2303,9 @@ StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
     // which is the same as olap scan
     if (!could) {
         *scan_parallelism = scan_ranges.size();
+    } else if (tablets_fill_dop) {
+        // Never run fewer scan drivers than the unsplit tablets would get.
+        *scan_parallelism = std::max<int64_t>(*scan_parallelism, scan_ranges.size());
     }
 
     return could;
