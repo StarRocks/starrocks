@@ -78,8 +78,8 @@ StatusOr<rowid_t> BuiltinInvertedIndexIterator::_seek_dict_ordinal(const Slice& 
 
 Status BuiltinInvertedIndexIterator::_single_char_wildcard_query(const Slice* search_query, roaring::Roaring* bitmap) {
     const rowid_t num_dicts = _bitmap_itr->num_dictionaries();
-    _stats->gin_dict_count = num_dicts;
-    _stats->gin_ngram_dict_count = _bitmap_itr->ngram_bitmap_nums();
+    _stats->gin_dict_count += num_dicts;
+    _stats->gin_ngram_dict_count += _bitmap_itr->ngram_bitmap_nums();
     size_t prefix_size = 0;
     while (prefix_size < search_query->size && (*search_query)[prefix_size] != '%' &&
            (*search_query)[prefix_size] != '_') {
@@ -134,7 +134,7 @@ Status BuiltinInvertedIndexIterator::_single_char_wildcard_query(const Slice* se
             i = j;
         }
     }
-    _stats->gin_ngram_dict_filtered = num_dicts - candidates.cardinality();
+    _stats->gin_ngram_dict_filtered += num_dicts - candidates.cardinality();
     if (candidates.isEmpty()) {
         // Also covers a dictionary without terms, which filter_dict_by_predicate may not seek.
         return Status::OK();
@@ -146,7 +146,7 @@ Status BuiltinInvertedIndexIterator::_single_char_wildcard_query(const Slice* se
                          _bitmap_itr->filter_dict_by_predicate(&candidates, [search_query](const Slice* term) {
                              return builtin_gin_single_char_match(*term, *search_query);
                          }));
-        _stats->gin_predicate_dict_filtered = candidates.cardinality() - hit_rowids.size();
+        _stats->gin_predicate_dict_filtered += candidates.cardinality() - hit_rowids.size();
     }
     return _bitmap_itr->read_union_bitmap(hit_rowids, bitmap);
 }
@@ -233,8 +233,8 @@ Status BuiltinInvertedIndexIterator::_wildcard_query(const Slice* search_query, 
     // Parse a wildcard query like '%%key%word%%' into ['key', 'word'].
     const BuiltinGinWildcardPattern pattern(*search_query);
 
-    _stats->gin_dict_count = _bitmap_itr->num_dictionaries();
-    _stats->gin_ngram_dict_count = _bitmap_itr->ngram_bitmap_nums();
+    _stats->gin_dict_count += _bitmap_itr->num_dictionaries();
+    _stats->gin_ngram_dict_count += _bitmap_itr->ngram_bitmap_nums();
 
     {
         SCOPED_RAW_TIMER(&_stats->gin_ngram_filter_dict_ns);
@@ -267,7 +267,7 @@ Status BuiltinInvertedIndexIterator::_wildcard_query(const Slice* search_query, 
                 return Status::OK();
             }
         }
-        _stats->gin_ngram_dict_filtered = _bitmap_itr->num_dictionaries() - filtered_key_words.cardinality();
+        _stats->gin_ngram_dict_filtered += _bitmap_itr->num_dictionaries() - filtered_key_words.cardinality();
     }
 
     Buffer<rowid_t> hit_rowids;
@@ -275,7 +275,7 @@ Status BuiltinInvertedIndexIterator::_wildcard_query(const Slice* search_query, 
         SCOPED_RAW_TIMER(&_stats->gin_predicate_filter_dict_ns);
         auto predicate = [&pattern](const Slice* dict) -> bool { return pattern.matches(*dict); };
         ASSIGN_OR_RETURN(hit_rowids, _bitmap_itr->filter_dict_by_predicate(&filtered_key_words, predicate));
-        _stats->gin_predicate_dict_filtered = filtered_key_words.cardinality() - hit_rowids.size();
+        _stats->gin_predicate_dict_filtered += filtered_key_words.cardinality() - hit_rowids.size();
     }
     return _bitmap_itr->read_union_bitmap(hit_rowids, bitmap);
 }
