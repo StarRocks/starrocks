@@ -14,6 +14,7 @@
 
 package com.starrocks.sql.common;
 
+import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 
 import java.util.List;
@@ -32,37 +33,34 @@ import java.util.List;
  * @param <T>
  */
 public class PermutationGenerator<T> {
-    private List<List<T>> lists;
-    private long totalCount = 1;
-    private long iTotal = 0;
-
-    private List<Generator<T>> generators = Lists.newArrayList();
+    // Walked like an odometer, the last list turning fastest, so the next permutation never depends on the number
+    // of permutations: that is the product of the list sizes, which overflows a long (16 lists of 16 candidates is
+    // 2^64) while callers only take the first few.
+    private final List<List<T>> lists;
+    private final int[] indexes;
+    private boolean hasNext;
 
     public PermutationGenerator(List<List<T>> lists) {
         this.lists = lists;
-        for (List<T> list : lists) {
-            totalCount *= list.size();
-        }
-        if (totalCount > 0) {
-            long multiplier = 1;
-            for (List<T> list : lists) {
-                multiplier *= list.size();
-                generators.add(new Generator<T>(list, totalCount, totalCount / multiplier));
-            }
-        }
+        this.indexes = new int[lists.size()];
+        this.hasNext = lists.stream().noneMatch(List::isEmpty);
     }
 
     public boolean hasNext() {
-        return iTotal < totalCount;
+        return hasNext;
     }
 
     public List<T> next() {
-        List<T> n = Lists.newArrayList();
-        for (Generator<T> generator : generators) {
-            assert (generator.hasNext());
-            n.add(generator.next());
+        Preconditions.checkState(hasNext);
+        List<T> n = Lists.newArrayListWithCapacity(lists.size());
+        for (int i = 0; i < lists.size(); i++) {
+            n.add(lists.get(i).get(indexes[i]));
         }
-        iTotal++;
+        int i = lists.size() - 1;
+        while (i >= 0 && ++indexes[i] == lists.get(i).size()) {
+            indexes[i--] = 0;
+        }
+        hasNext = i >= 0;
         return n;
     }
 }

@@ -19,6 +19,7 @@
 #include "exec_primitive/runtime_filter/runtime_filter_probe.h"
 #include "exec_primitive/runtime_filter/runtime_filter_registry.h"
 #include "exprs/column_ref.h"
+#include "gen_cpp/InternalService_types.h"
 #include "runtime/runtime_filter.h"
 #include "runtime/runtime_filter_cache.h"
 #include "runtime/runtime_filter_layout.h"
@@ -242,6 +243,138 @@ TEST_F(RuntimeFilterExecPrimitiveTest, HelperCreatesMinMaxPredicateForNumericBut
     Expr* varchar_predicate = reinterpret_cast<Expr*>(0x1);
     RuntimeFilterHelper::create_min_max_value_predicate(&pool, 2, TYPE_VARCHAR, string_filter, &varchar_predicate);
     EXPECT_EQ(varchar_predicate, nullptr);
+}
+
+// The FE skips the files a reported filter rules out, so only a filter holding every build key may be reported.
+TEST_F(RuntimeFilterExecPrimitiveTest, SummarizeScanRuntimeFilterReportsCompleteMinMax) {
+    RuntimeFilterProbeDescriptor desc;
+    ASSERT_OK(desc.init(&pool, make_probe_desc(43, 11, TRuntimeFilterBuildType::JOIN_FILTER), 11, &runtime_state));
+    TScanRuntimeFilterSummary summary;
+    // not arrived yet
+    EXPECT_FALSE(RuntimeFilterHelper::summarize_scan_runtime_filter(desc, &summary));
+
+    auto* rf = pool.add(new ComposedRuntimeBloomFilter<TYPE_INT>());
+    rf->insert(20);
+    rf->insert(10);
+    desc.set_runtime_filter(rf);
+    ASSERT_TRUE(RuntimeFilterHelper::summarize_scan_runtime_filter(desc, &summary));
+    EXPECT_EQ(summary.filter_id, 43);
+    EXPECT_EQ(summary.slot_id, 9);
+    EXPECT_FALSE(summary.has_null);
+    EXPECT_FALSE(summary.empty);
+    EXPECT_EQ(summary.min_value, 10);
+    EXPECT_EQ(summary.max_value, 20);
+
+    rf->insert_null();
+    ASSERT_TRUE(RuntimeFilterHelper::summarize_scan_runtime_filter(desc, &summary));
+    EXPECT_TRUE(summary.has_null);
+}
+
+TEST_F(RuntimeFilterExecPrimitiveTest, SummarizeScanRuntimeFilterReportsEmptyFilter) {
+    RuntimeFilterProbeDescriptor desc;
+    ASSERT_OK(desc.init(&pool, make_probe_desc(44, 11, TRuntimeFilterBuildType::JOIN_FILTER), 11, &runtime_state));
+    desc.set_runtime_filter(pool.add(new ComposedRuntimeBloomFilter<TYPE_INT>()));
+    TScanRuntimeFilterSummary summary;
+    ASSERT_TRUE(RuntimeFilterHelper::summarize_scan_runtime_filter(desc, &summary));
+    EXPECT_TRUE(summary.empty);
+    EXPECT_FALSE(summary.has_null);
+}
+
+TEST_F(RuntimeFilterExecPrimitiveTest, SummarizeScanRuntimeFilterEncodesDateAsDays) {
+    auto t_desc = make_probe_desc(45, 11, TRuntimeFilterBuildType::JOIN_FILTER);
+    t_desc.__set_plan_node_id_to_target_expr({{11, ExprsTestHelper::create_column_ref_t_expr<TYPE_DATE>(9, true)}});
+    RuntimeFilterProbeDescriptor desc;
+    ASSERT_OK(desc.init(&pool, t_desc, 11, &runtime_state));
+    auto* rf = pool.add(new ComposedRuntimeBloomFilter<TYPE_DATE>());
+    rf->insert(DateValue::create(1970, 1, 11));
+    rf->insert(DateValue::create(2026, 10, 28));
+    desc.set_runtime_filter(rf);
+    TScanRuntimeFilterSummary summary;
+    ASSERT_TRUE(RuntimeFilterHelper::summarize_scan_runtime_filter(desc, &summary));
+    EXPECT_EQ(summary.min_value, 10);
+    EXPECT_EQ(summary.max_value, DateValue::create(2026, 10, 28).to_days_since_unix_epoch());
+}
+
+TEST_F(RuntimeFilterExecPrimitiveTest, SummarizeScanRuntimeFilterSkipsPartialOrUnsupportedFilters) {
+    TScanRuntimeFilterSummary summary;
+    // the local filter of a partitioned join holds the build keys of one instance only
+    auto partitioned = make_probe_desc(46, 11, TRuntimeFilterBuildType::JOIN_FILTER);
+    partitioned.__set_build_join_mode(TRuntimeFilterBuildJoinMode::PARTITIONED);
+    RuntimeFilterProbeDescriptor partitioned_desc;
+    ASSERT_OK(partitioned_desc.init(&pool, partitioned, 11, &runtime_state));
+    auto* int_rf = pool.add(new ComposedRuntimeBloomFilter<TYPE_INT>());
+    int_rf->insert(1);
+    partitioned_desc.set_runtime_filter(int_rf);
+    EXPECT_FALSE(RuntimeFilterHelper::summarize_scan_runtime_filter(partitioned_desc, &summary));
+
+    // nor on a descriptor with remote targets: this instance's local filter may be installed there too
+    for (auto mode : {TRuntimeFilterBuildJoinMode::PARTITIONED, TRuntimeFilterBuildJoinMode::LOCAL_HASH_BUCKET,
+                      TRuntimeFilterBuildJoinMode::COLOCATE, TRuntimeFilterBuildJoinMode::SHUFFLE_HASH_BUCKET}) {
+        auto global = make_probe_desc(46, 11, TRuntimeFilterBuildType::JOIN_FILTER);
+        global.__set_build_join_mode(mode);
+        global.__set_has_remote_targets(true);
+        RuntimeFilterProbeDescriptor global_desc;
+        ASSERT_OK(global_desc.init(&pool, global, 11, &runtime_state));
+        global_desc.set_runtime_filter(int_rf);
+        EXPECT_FALSE(RuntimeFilterHelper::summarize_scan_runtime_filter(global_desc, &summary)) << mode;
+    }
+
+    // a broadcast or replicated join builds every key in every instance
+    for (auto mode : {TRuntimeFilterBuildJoinMode::BROADCAST, TRuntimeFilterBuildJoinMode::REPLICATED}) {
+        for (bool remote : {false, true}) {
+            auto complete = make_probe_desc(46, 11, TRuntimeFilterBuildType::JOIN_FILTER);
+            complete.__set_build_join_mode(mode);
+            complete.__set_has_remote_targets(remote);
+            RuntimeFilterProbeDescriptor complete_desc;
+            ASSERT_OK(complete_desc.init(&pool, complete, 11, &runtime_state));
+            complete_desc.set_runtime_filter(int_rf);
+            EXPECT_TRUE(RuntimeFilterHelper::summarize_scan_runtime_filter(complete_desc, &summary)) << mode;
+        }
+    }
+
+    // a top-n filter changes while the scan runs
+    RuntimeFilterProbeDescriptor topn_desc;
+    ASSERT_OK(topn_desc.init(&pool, make_probe_desc(47, 11, TRuntimeFilterBuildType::TOPN_FILTER), 11, &runtime_state));
+    topn_desc.set_runtime_filter(int_rf);
+    EXPECT_FALSE(RuntimeFilterHelper::summarize_scan_runtime_filter(topn_desc, &summary));
+
+    // a type the scan does not prune files by
+    auto dbl = make_probe_desc(48, 11, TRuntimeFilterBuildType::JOIN_FILTER);
+    dbl.__set_plan_node_id_to_target_expr({{11, ExprsTestHelper::create_column_ref_t_expr<TYPE_DOUBLE>(9, true)}});
+    RuntimeFilterProbeDescriptor double_desc;
+    ASSERT_OK(double_desc.init(&pool, dbl, 11, &runtime_state));
+    auto* double_rf = pool.add(new ComposedRuntimeBloomFilter<TYPE_DOUBLE>());
+    double_rf->insert(1.5);
+    double_desc.set_runtime_filter(double_rf);
+    EXPECT_FALSE(RuntimeFilterHelper::summarize_scan_runtime_filter(double_desc, &summary));
+}
+
+TEST_F(RuntimeFilterExecPrimitiveTest, SummarizeScanRuntimeFilterReportsStringBytes) {
+    auto t_desc = make_probe_desc(49, 11, TRuntimeFilterBuildType::JOIN_FILTER);
+    t_desc.__set_plan_node_id_to_target_expr({{11, ExprsTestHelper::create_column_ref_t_expr<TYPE_VARCHAR>(9, true)}});
+    RuntimeFilterProbeDescriptor desc;
+    ASSERT_OK(desc.init(&pool, t_desc, 11, &runtime_state));
+    auto* rf = pool.add(new ComposedRuntimeBloomFilter<TYPE_VARCHAR>());
+    rf->insert(Slice("tenant_b"));
+    rf->insert(Slice("tenant_a"));
+    desc.set_runtime_filter(rf);
+    TScanRuntimeFilterSummary summary;
+    ASSERT_TRUE(RuntimeFilterHelper::summarize_scan_runtime_filter(desc, &summary));
+    EXPECT_EQ(summary.min_string_value, "tenant_a");
+    EXPECT_EQ(summary.max_string_value, "tenant_b");
+    EXPECT_FALSE(summary.__isset.min_value);
+    EXPECT_FALSE(summary.empty);
+
+    // a bound longer than 256 bytes is not cut short (a shorter max would be below the real one): not reported
+    std::string long_value(257, 'z');
+    RuntimeFilterProbeDescriptor long_desc;
+    ASSERT_OK(long_desc.init(&pool, t_desc, 11, &runtime_state));
+    auto* long_rf = pool.add(new ComposedRuntimeBloomFilter<TYPE_VARCHAR>());
+    long_rf->insert(Slice("a"));
+    long_rf->insert(Slice(long_value));
+    long_desc.set_runtime_filter(long_rf);
+    TScanRuntimeFilterSummary long_summary;
+    EXPECT_FALSE(RuntimeFilterHelper::summarize_scan_runtime_filter(long_desc, &long_summary));
 }
 
 } // namespace starrocks

@@ -20,6 +20,7 @@ set(EXECUTABLE_OUTPUT_PATH "${BUILD_DIR}/src/platform")
 set(PLATFORM_FILES
   aws/aws_sdk_guard.cpp
   aws/object_storage_fast_retry.cpp
+  aws/object_storage_shared_dns.cpp
   aws/poco_common.cpp
   aws/poco_http_client.cpp
   aws/poco_http_client_factory.cpp

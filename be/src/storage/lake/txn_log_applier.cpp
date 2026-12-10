@@ -16,6 +16,7 @@
 
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <climits>
 
 #include "base/debug/trace.h"
@@ -42,6 +43,7 @@
 #include "storage/lake/tablet_range_helper.h"
 #include "storage/lake/tablet_reshard_helper.h"
 #include "storage/lake/tablet_write_log_manager.h"
+#include "storage/lake/vacuum.h"
 #include "storage/tablet_schema.h"
 
 namespace starrocks::lake {
@@ -423,7 +425,53 @@ void collect_idg_orphan_files(const IndexDeltaGroupMetadataPB& old_idg_meta,
     }
 }
 
+// Rowset IDs are allocated in increasing order, so inputs below the ID of every rowset in |metadata| have been
+// replaced, not lost.
+bool input_rowsets_replaced(const TxnLogPB_OpCompaction& op, const TabletMetadataPB& metadata) {
+    if (op.input_rowsets().empty()) {
+        return false;
+    }
+    if (metadata.rowsets().empty()) {
+        return true;
+    }
+    // Fast path for a compaction that still applies, the common case: a rowset whose ID is not above the first input is
+    // not above the largest input either.
+    if (metadata.rowsets(0).id() <= op.input_rowsets(0)) {
+        return false;
+    }
+    const uint32_t max_input_id = *std::max_element(op.input_rowsets().begin(), op.input_rowsets().end());
+    return std::all_of(metadata.rowsets().begin(), metadata.rowsets().end(),
+                       [&](const RowsetMetadataPB& rowset) { return rowset.id() > max_input_id; });
+}
+
 } // namespace
+
+// A full replication from a shared-nothing cluster replaces all rowsets of the tablet with new ones numbered from
+// next_rowset_id. A compaction planned before it finds none of its input rowsets at publish, and can apply neither
+// now nor on a retry. Drop it, as cross-publish drops a compaction it cannot apply: the version publishes as a no-op,
+// and the output files, which only this compaction wrote, are deleted.
+bool TxnLogApplier::drop_compaction_with_replaced_inputs(const Tablet& tablet, const TxnLogPB& log,
+                                                         const TabletMetadataPB& metadata) {
+    bool replaced;
+    if (log.has_op_compaction()) {
+        replaced = input_rowsets_replaced(log.op_compaction(), metadata);
+    } else {
+        const auto& subtasks = log.op_parallel_compaction().subtask_compactions();
+        replaced = !subtasks.empty() && std::all_of(subtasks.begin(), subtasks.end(), [&](const auto& subtask) {
+            return input_rowsets_replaced(subtask, metadata);
+        });
+    }
+    if (!replaced) {
+        return false;
+    }
+    auto output_files = tablet_reshard_helper::collect_compaction_output_files(log, tablet.tablet_mgr());
+    LOG(WARNING) << "Drop compaction whose input rowsets were all replaced, tablet=" << log.tablet_id()
+                 << " txn=" << log.txn_id() << ", delete " << output_files.size() << " output file(s): ["
+                 << JoinStrings(output_files, ", ") << "]";
+    delete_files_async(std::move(output_files));
+    observe_no_op_apply();
+    return true;
+}
 
 class PrimaryKeyTxnLogApplier : public TxnLogApplier {
 public:
@@ -518,7 +566,7 @@ public:
             }
             RETURN_IF_ERROR(check_and_recover([&]() { return apply_write_log(log.op_write(), log.txn_id()); }));
         }
-        if (log.has_op_compaction()) {
+        if (log.has_op_compaction() && !drop_compaction_with_replaced_inputs(_tablet, log, *_metadata)) {
             RETURN_IF_ERROR(
                     check_and_recover([&]() { return apply_compaction_log(log.op_compaction(), log.txn_id()); }));
             if (!log.op_compaction().input_rowsets().empty() && log.op_compaction().base_compaction_time() > 0) {
@@ -526,7 +574,7 @@ public:
                         std::max(_metadata->last_base_compaction_time(), log.op_compaction().base_compaction_time()));
             }
         }
-        if (log.has_op_parallel_compaction()) {
+        if (log.has_op_parallel_compaction() && !drop_compaction_with_replaced_inputs(_tablet, log, *_metadata)) {
             RETURN_IF_ERROR(check_and_recover(
                     [&]() { return apply_parallel_compaction_log(log.op_parallel_compaction(), log.txn_id()); }));
         }
@@ -582,10 +630,6 @@ public:
         }
         RETURN_IF_ERROR(check_rebuild_index());
 
-        // At this point, all logs contain only op_write operations
-        _tablet.primary_key_mgr()->lock_shard_pk_index_shard(_tablet.id());
-        DeferOp defer([&]() { _tablet.primary_key_mgr()->unlock_shard_pk_index_shard(_tablet.id()); });
-
         // The batch's rowset reaches _metadata only in set_final_rowset, after every log is applied, so recover
         // cannot see any part of the batch whichever flag the failure raised. Roll back to the state before the
         // batch, recover from it, and apply the whole batch again. The rollback needs a snapshot because a
@@ -619,9 +663,6 @@ public:
         // persistent index, which had to be loaded so that its index version could be updated -- went
         // away with the LOCAL implementation itself.
         if (_index_entry == nullptr && _has_no_op_apply) {
-            // get lock to avoid gc
-            _tablet.primary_key_mgr()->lock_shard_pk_index_shard(_tablet.id());
-            DeferOp defer([&]() { _tablet.primary_key_mgr()->unlock_shard_pk_index_shard(_tablet.id()); });
             RETURN_IF_ERROR(prepare_primary_index());
         }
 
@@ -719,7 +760,7 @@ private:
         return Status::OK();
     }
 
-    // Apply the op_writes of a multi-statement transaction as one rowset. The caller holds the pk index shard lock.
+    // Apply the op_writes of a multi-statement transaction as one rowset.
     Status batch_apply_write_logs(const TxnLogVector& txn_logs) {
         RETURN_IF_ERROR(prepare_primary_index());
 
@@ -744,10 +785,6 @@ private:
 
     Status apply_write_log(const TxnLogPB_OpWrite& op_write, int64_t txn_id) {
         RETURN_IF_ERROR(update_metadata_schema(op_write, txn_id, _metadata, _tablet.tablet_mgr()));
-        // get lock to avoid gc
-        _tablet.primary_key_mgr()->lock_shard_pk_index_shard(_tablet.id());
-        DeferOp defer([&]() { _tablet.primary_key_mgr()->unlock_shard_pk_index_shard(_tablet.id()); });
-
         // Ask the segments, not just the rowset-level count: a cross publish apportions that count
         // across the siblings, so a rowset whose segments hold this tablet's rows can arrive with
         // num_rows == 0, and skipping on it drops those segments -- the rows are gone while the
@@ -767,10 +804,6 @@ private:
     }
 
     Status apply_compaction_log(const TxnLogPB_OpCompaction& op_compaction, int64_t txn_id) {
-        // get lock to avoid gc
-        _tablet.primary_key_mgr()->lock_shard_pk_index_shard(_tablet.id());
-        DeferOp defer([&]() { _tablet.primary_key_mgr()->unlock_shard_pk_index_shard(_tablet.id()); });
-
         if (op_compaction.input_rowsets().empty()) {
             DCHECK(!op_compaction.has_output_rowset() || op_compaction.output_rowset().num_rows() == 0);
             // Apply the compaction operation to the cloud native pk index.
@@ -794,10 +827,6 @@ private:
     // Each subtask has its own OpCompaction with independent input/output rowsets and lcrm file.
     // Reuses publish_primary_compaction for each subtask, with pre-check to skip failed subtasks.
     Status apply_parallel_compaction_log(const TxnLogPB_OpParallelCompaction& op_parallel, int64_t txn_id) {
-        // get lock to avoid gc
-        _tablet.primary_key_mgr()->lock_shard_pk_index_shard(_tablet.id());
-        DeferOp defer([&]() { _tablet.primary_key_mgr()->unlock_shard_pk_index_shard(_tablet.id()); });
-
         RETURN_IF_ERROR(prepare_primary_index());
 
         bool applied_rowsets = false;
@@ -1139,14 +1168,14 @@ public:
         if (log.has_op_write()) {
             RETURN_IF_ERROR(apply_write_log(log.op_write(), log.txn_id()));
         }
-        if (log.has_op_compaction()) {
+        if (log.has_op_compaction() && !drop_compaction_with_replaced_inputs(_tablet, log, *_metadata)) {
             RETURN_IF_ERROR(apply_compaction_log(log.op_compaction()));
             if (!log.op_compaction().input_rowsets().empty() && log.op_compaction().base_compaction_time() > 0) {
                 _metadata->set_last_base_compaction_time(
                         std::max(_metadata->last_base_compaction_time(), log.op_compaction().base_compaction_time()));
             }
         }
-        if (log.has_op_parallel_compaction()) {
+        if (log.has_op_parallel_compaction() && !drop_compaction_with_replaced_inputs(_tablet, log, *_metadata)) {
             RETURN_IF_ERROR(apply_parallel_compaction_log(log.op_parallel_compaction()));
             if (log.op_parallel_compaction().subtask_compactions_size() > 0 &&
                 log.op_parallel_compaction().base_compaction_time() > 0) {

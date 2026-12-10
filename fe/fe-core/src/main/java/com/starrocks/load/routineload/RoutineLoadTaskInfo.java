@@ -42,6 +42,7 @@ import com.starrocks.common.util.DebugUtil;
 import com.starrocks.common.util.TimeUtils;
 import com.starrocks.load.streamload.StreamLoadTask;
 import com.starrocks.metric.MetricRepo;
+import com.starrocks.qe.scheduler.Coordinator;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
@@ -56,8 +57,10 @@ import com.starrocks.warehouse.cngroup.ComputeResource;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * Routine load task info is the task info include the only id (signature).
@@ -81,8 +84,9 @@ public abstract class RoutineLoadTaskInfo {
     private long executeStartTimeMs = -1L;
 
     // The time when the task should be submitted to executed, this is advise time,
-    // The actual execution time may be later than this time
-    private final long timeToExecuteMs;
+    // The actual execution time may be later than this time. A coordinated round may become due earlier, see
+    // advanceTimeToExecute.
+    private volatile long timeToExecuteMs;
 
     // the be id of previous task
     protected long previousBeId = INVALID_BE_ID;
@@ -107,6 +111,49 @@ public abstract class RoutineLoadTaskInfo {
     protected StreamLoadTask streamLoadTask = null;
 
     protected ComputeResource computeResource = WarehouseManager.DEFAULT_RESOURCE;
+
+    // How the round of this task is executed, set when it is scheduled. A coordinated job's round may run in the
+    // classic way when its nodes cannot run it coordinated.
+    private volatile RoutineLoadExecutionMode executionPath;
+    // a round executed in the coordinated way: the nodes of its instances, and its coordinator while it runs
+    private volatile List<Long> instanceNodeIds = Collections.emptyList();
+    private volatile Coordinator coordinator;
+    // Whether the consumption of a coordinated round ended with every partition at its end. False when it stopped at
+    // its consume time or size limit with data left, and the next round then starts at once.
+    private volatile boolean roundReachedEnd = true;
+    // Whether the job was behind its source when this coordinated round was created: the round then runs as soon as
+    // it is scheduled, even if the source shows no new message at that instant (see readyToSchedule).
+    private volatile boolean behindSource = false;
+    // Whether the job had caught up with its source once this coordinated round finished consuming: what the source
+    // held beyond it would take the round's own rate only a moment to consume. The parallelism follows it; null when
+    // the round did not tell.
+    private volatile Boolean caughtUpAfterRound;
+    // whether the source held more beyond the round than the round consumed, and the rows and bytes per second the round
+    // consumed, which tell how many instances the job needs
+    private volatile boolean farBehindAfterRound;
+    private volatile double roundRowsPerSecond;
+    private volatile double roundBytesPerSecond;
+    // a coordinated round: when its instances started, and how long they consume at most
+    private volatile long roundStartMs = -1L;
+    private volatile long roundConsumeMs = -1L;
+    // whether the round consumed only about as long as a window's data takes, the job being caught up
+    private volatile boolean roundDrainSized = false;
+    // whether the round failed for running out of time, which backs off less, see CoordinatedRoundState.onRoundFailed
+    private volatile boolean roundTimedOut = false;
+    // The rounds of a coordinated job form a chain: a round starts from where the one before it stopped as soon as
+    // that one's data is written, and consumes while that one waits to commit. A round commits only after the one
+    // before it did, and is aborted with it. A round keeps only the commit outcome of the round before it, not that
+    // round: a healthy job links its rounds for as long as it runs, and a link back to each round would keep every round
+    // since the job was scheduled reachable.
+    private volatile CompletableFuture<Boolean> previousRoundCommitted;
+    private volatile RoutineLoadTaskInfo nextRound;
+    // completes with true when the transaction of the round commits, and with false when it aborts
+    private final CompletableFuture<Boolean> roundCommitted = new CompletableFuture<>();
+    // set when the round before it aborted: the round then cannot commit
+    private volatile boolean roundDoomed = false;
+    // Set when an earlier abort took over recovery for this round and every round that depends on it:
+    // the abort of this round then does not start the job over, see RoutineLoadJob.executeTaskOnTxnStatusChanged.
+    private volatile boolean roundSuperseded = false;
 
     public RoutineLoadTaskInfo(UUID id, RoutineLoadJob job, long taskScheduleIntervalMs,
                                long timeToExecuteMs, long taskTimeoutMs) {
@@ -192,6 +239,13 @@ public abstract class RoutineLoadTaskInfo {
         return timeToExecuteMs;
     }
 
+    // makes a task due later due at nowMs; the scheduler checks a coordinated round that is not due yet again soon
+    void advanceTimeToExecute(long nowMs) {
+        if (timeToExecuteMs > nowMs) {
+            timeToExecuteMs = nowMs;
+        }
+    }
+
     public void setMsg(String msg, boolean isError) {
         this.msg = msg;
         if (isError) {
@@ -211,6 +265,169 @@ public abstract class RoutineLoadTaskInfo {
         return computeResource.getWarehouseId();
     }
 
+    // whether the job of this task runs in the coordinated execution mode
+    public boolean isCoordinated() {
+        return false;
+    }
+
+    public RoutineLoadExecutionMode getExecutionPath() {
+        return executionPath;
+    }
+
+    public void setExecutionPath(RoutineLoadExecutionMode executionPath) {
+        this.executionPath = executionPath;
+    }
+
+    // whether this task's round is executed by FE in the coordinated way, which owns its slots and its timeout
+    public boolean isExecutedCoordinated() {
+        return executionPath == RoutineLoadExecutionMode.COORDINATED;
+    }
+
+    public List<Long> getInstanceNodeIds() {
+        return instanceNodeIds;
+    }
+
+    public void setInstanceNodeIds(List<Long> instanceNodeIds) {
+        this.instanceNodeIds = instanceNodeIds;
+    }
+
+    public boolean isRoundReachedEnd() {
+        return roundReachedEnd;
+    }
+
+    public void setRoundReachedEnd(boolean roundReachedEnd) {
+        this.roundReachedEnd = roundReachedEnd;
+    }
+
+    public boolean isBehindSource() {
+        return behindSource;
+    }
+
+    public void setBehindSource(boolean behindSource) {
+        this.behindSource = behindSource;
+    }
+
+    public Boolean getCaughtUpAfterRound() {
+        return caughtUpAfterRound;
+    }
+
+    public void setCaughtUpAfterRound(Boolean caughtUpAfterRound) {
+        this.caughtUpAfterRound = caughtUpAfterRound;
+    }
+
+    public boolean isFarBehindAfterRound() {
+        return farBehindAfterRound;
+    }
+
+    public void setFarBehindAfterRound(boolean farBehindAfterRound) {
+        this.farBehindAfterRound = farBehindAfterRound;
+    }
+
+    public double getRoundRowsPerSecond() {
+        return roundRowsPerSecond;
+    }
+
+    public double getRoundBytesPerSecond() {
+        return roundBytesPerSecond;
+    }
+
+    public void setRoundRates(double rowsPerSecond, double bytesPerSecond) {
+        this.roundRowsPerSecond = rowsPerSecond;
+        this.roundBytesPerSecond = bytesPerSecond;
+    }
+
+    public long getRoundStartMs() {
+        return roundStartMs;
+    }
+
+    public void setRoundStartMs(long roundStartMs) {
+        this.roundStartMs = roundStartMs;
+    }
+
+    public long getRoundConsumeMs() {
+        return roundConsumeMs;
+    }
+
+    public void setRoundConsumeMs(long roundConsumeMs) {
+        this.roundConsumeMs = roundConsumeMs;
+    }
+
+    public boolean isRoundDrainSized() {
+        return roundDrainSized;
+    }
+
+    public void setRoundDrainSized(boolean roundDrainSized) {
+        this.roundDrainSized = roundDrainSized;
+    }
+
+    public boolean isRoundTimedOut() {
+        return roundTimedOut;
+    }
+
+    public void setRoundTimedOut(boolean roundTimedOut) {
+        this.roundTimedOut = roundTimedOut;
+    }
+
+    // completes with true when the round this one starts from commits, and with false when it aborts; null when this
+    // round does not start from another one
+    public CompletableFuture<Boolean> getPreviousRoundCommitted() {
+        return previousRoundCommitted;
+    }
+
+    public RoutineLoadTaskInfo getNextRound() {
+        return nextRound;
+    }
+
+    // links a coordinated round to the round that starts from where it stopped
+    void linkNextRound(RoutineLoadTaskInfo next) {
+        this.nextRound = next;
+        next.previousRoundCommitted = this.roundCommitted;
+    }
+
+    public CompletableFuture<Boolean> getRoundCommitted() {
+        return roundCommitted;
+    }
+
+    // whether the round cannot commit: a round it starts from aborted
+    public boolean isRoundDoomed() {
+        CompletableFuture<Boolean> previous = previousRoundCommitted;
+        return roundDoomed || (previous != null && Boolean.FALSE.equals(previous.getNow(null)));
+    }
+
+    /**
+     * Marks the round as one that must not commit, because a round it starts from aborted, and stops its instances
+     * if they run: what they consumed follows offsets that will not be committed.
+     */
+    void doomRound(String reason) {
+        roundDoomed = true;
+        roundCommitted.complete(false);
+        Coordinator running = coordinator;
+        if (running != null) {
+            try {
+                running.cancel(reason);
+            } catch (Exception e) {
+                LOG.warn("failed to cancel the doomed routine load round {}", DebugUtil.printId(id), e);
+            }
+        }
+    }
+
+    public boolean isRoundSuperseded() {
+        return roundSuperseded;
+    }
+
+    // marks the round as one whose abort only cleans up: an earlier abort already took over recovery
+    void supersedeRound() {
+        roundSuperseded = true;
+    }
+
+    public Coordinator getCoordinator() {
+        return coordinator;
+    }
+
+    public void setCoordinator(Coordinator coordinator) {
+        this.coordinator = coordinator;
+    }
+
     public boolean isRunningTimeout() {
         if (txnStatus == TransactionStatus.COMMITTED || txnStatus == TransactionStatus.VISIBLE) {
             // the corresponding txn is already finished, this task can not be treated as timeout.
@@ -228,6 +445,14 @@ public abstract class RoutineLoadTaskInfo {
     abstract TRoutineLoadTask createRoutineLoadTask() throws StarRocksException;
 
     abstract boolean readyToExecute() throws StarRocksException;
+
+    // Whether the scheduler runs the task now: the source has new data, or the job was behind its source when this
+    // round was created. Under a continuous stream the next messages may just not have arrived at the instant the
+    // round is scheduled, and waiting for the load interval then would delay every round. readyToExecute runs either
+    // way, for the offsets it refreshes and the invalid offsets it reports.
+    boolean readyToSchedule() throws StarRocksException {
+        return readyToExecute() || behindSource;
+    }
 
     public abstract boolean isProgressKeepUp(RoutineLoadProgress progress);
 
@@ -291,7 +516,9 @@ public abstract class RoutineLoadTaskInfo {
             row.add("NULL");
         }
         row.add(String.valueOf(timeoutMs / 1000));
-        row.add(String.valueOf(beId));
+        // a round executed in the coordinated way runs on several nodes; DataSourceProperties lists them all
+        List<Long> nodeIds = instanceNodeIds;
+        row.add(String.valueOf(isExecutedCoordinated() && !nodeIds.isEmpty() ? nodeIds.get(0) : beId));
         row.add(getTaskDataSourceProperties());
         if (msg == null) {
             row.add("NULL");

@@ -48,8 +48,12 @@ import com.starrocks.connector.PointerType;
 import com.starrocks.connector.PredicateSearchKey;
 import com.starrocks.connector.RemoteFileInfo;
 import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.connector.paimon.PaimonGlobalIndexCollectJob.CollectedIndex;
+import com.starrocks.connector.paimon.PaimonGlobalIndexPlanInfo.Reason;
+import com.starrocks.connector.paimon.PaimonGlobalIndexPlanInfo.Result;
 import com.starrocks.connector.statistics.ConnectorNdvEstimator;
 import com.starrocks.connector.statistics.StatisticsUtils;
+import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SimpleExecutor;
@@ -113,6 +117,7 @@ import org.apache.paimon.utils.TagManager;
 import org.apache.paimon.view.View;
 import org.apache.paimon.view.ViewImpl;
 
+import java.io.FileNotFoundException;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -349,7 +354,7 @@ public class PaimonMetadata implements ConnectorMetadata {
     private void notifyOthersFeTableChanged(String dbName, String tableName) {
         LOG.info("Tell the other FEs that paimon table {}.{}.{} changed", catalogName, dbName, tableName);
         GlobalStateMgr.getCurrentState().notifyOthersFeTableChanged(new TableName(catalogName, dbName, tableName),
-                Config.paimon_commit_invalidate_other_fe_timeout_ms);
+                Config.external_table_commit_invalidate_other_fe_timeout_ms);
     }
 
     // Sent by the FE that changed the table. The catalog-level caches are keyed by name and dropping them does no
@@ -672,6 +677,66 @@ public class PaimonMetadata implements ConnectorMetadata {
         }
     }
 
+    // Snapshots read on the planning thread at most: a longer history since ANALYZE is not told.
+    static final int MAX_SNAPSHOTS_SINCE_ANALYZE = 100;
+
+    // From the latest snapshot of the main branch back to the one before it, the snapshots committed after ANALYZE
+    // wrote its statistics. Only an append-only table without deletion vectors tells its writes apart: there an APPEND
+    // commit adds its delta records and nothing else, while ANALYZE commits and its compactions leave the rows
+    // unchanged. In a primary-key table an APPEND commit may update rows it does not add and a compaction may drop
+    // expired records, and deletion vectors delete rows in APPEND commits and apply them in compactions; those, an
+    // OVERWRITE, a read of another snapshot or branch, a snapshot no longer kept before reaching that time, or a
+    // history longer than MAX_SNAPSHOTS_SINCE_ANALYZE cannot be told.
+    @Override
+    public TableChangesSince getChangesSinceAnalyze(Table table, TvrVersionRange version, long analyzedAtMillis) {
+        // a plain read of the table resolves to its latest snapshot (getTableVersionRange); a version or branch the
+        // query names comes as another range
+        if (!(table instanceof PaimonTable paimonTable) || !(version instanceof TvrTableSnapshot)
+                || version.isEmpty() || !version.end().isPresent() || version.end().get() < 0) {
+            return TableChangesSince.UNKNOWN;
+        }
+        try {
+            org.apache.paimon.table.Table nativeTable = paimonTable.getNativeTable();
+            if (!(nativeTable instanceof DataTable dataTable)) {
+                return TableChangesSince.UNKNOWN;
+            }
+            boolean appendOnly = nativeTable.primaryKeys().isEmpty()
+                    && !CoreOptions.fromMap(nativeTable.options()).deletionVectorsEnabled();
+            SnapshotManager snapshotManager = dataTable.snapshotManager();
+            long appended = 0;
+            long id = version.end().get();
+            for (int read = 0; ; read++) {
+                Snapshot snapshot;
+                try {
+                    snapshot = read < MAX_SNAPSHOTS_SINCE_ANALYZE ? snapshotManager.tryGetSnapshot(id) : null;
+                } catch (FileNotFoundException e) {
+                    snapshot = null;
+                }
+                if (snapshot == null) {
+                    // the history ran out (or is too long to read) before reaching ANALYZE
+                    return TableChangesSince.UNKNOWN;
+                }
+                if (snapshot.timeMillis() <= analyzedAtMillis) {
+                    return TableChangesSince.appended(appended);
+                }
+                Snapshot.CommitKind kind = snapshot.commitKind();
+                if (kind == Snapshot.CommitKind.APPEND) {
+                    if (!appendOnly || snapshot.deltaRecordCount() <= 0) {
+                        return TableChangesSince.UNKNOWN;
+                    }
+                    appended += snapshot.deltaRecordCount();
+                } else if (!(kind == Snapshot.CommitKind.COMPACT && appendOnly)
+                        && kind != Snapshot.CommitKind.ANALYZE) {
+                    return TableChangesSince.UNKNOWN;
+                }
+                id--;
+            }
+        } catch (Exception e) {
+            LOG.debug("Failed to read the changes of {} since ANALYZE", table.getName(), e);
+            return TableChangesSince.UNKNOWN;
+        }
+    }
+
     private static String getRequestedBranch(ConnectorTableVersion version) {
         ConstantOperator value = version.getConstantOperator();
         if (version.getPointerType() == PointerType.VERSION && value.getType().isStringType()) {
@@ -964,10 +1029,26 @@ public class PaimonMetadata implements ConnectorMetadata {
                     List.copyOf(params.getFieldNames()), params.getLimit());
             splitsInfo = paimonSplits.computeIfAbsent(splitKey, unused ->
                     planSplits(paimonTable, paimonNativeTable, params, mode, false, snapshotId, caller));
+            if (forScan && fileStore != null) {
+                splitsInfo = splitsInfo.withGlobalIndexPlanInfo(planWithoutDistributedIndex(mode, indexEnabled));
+            }
         }
         remoteFileInfo.setFiles(ImmutableList.of(PaimonRemoteFileDesc.createPaimonRemoteFileDesc(splitsInfo)));
 
         return Lists.newArrayList(remoteFileInfo);
+    }
+
+    private static PaimonGlobalIndexPlanInfo planWithoutDistributedIndex(PaimonGlobalIndexMode mode, boolean indexEnabled) {
+        if (mode == PaimonGlobalIndexMode.OFF) {
+            return new PaimonGlobalIndexPlanInfo(mode, Result.DISABLED, null, null);
+        }
+        if (!indexEnabled) {
+            return new PaimonGlobalIndexPlanInfo(mode, Result.SKIPPED, Reason.TABLE_INDEX_DISABLED, null);
+        }
+        if (mode == PaimonGlobalIndexMode.LOCAL) {
+            return new PaimonGlobalIndexPlanInfo(mode, Result.SDK_MANAGED, null, null);
+        }
+        return new PaimonGlobalIndexPlanInfo(mode, Result.SKIPPED, Reason.UNSUPPORTED_SCAN_SCOPE, null);
     }
 
     private PaimonSplitsInfo planSplits(PaimonTable paimonTable, org.apache.paimon.table.Table paimonNativeTable,
@@ -991,14 +1072,15 @@ public class PaimonMetadata implements ConnectorMetadata {
         PaimonMetricRegistry paimonMetricRegistry = new PaimonMetricRegistry();
         List<Split> splits = null;
         RuntimeException indexFailure = null;
+        CollectedIndex collectedIndex = null;
         if (evaluateIndex && paimonNativeTable instanceof FileStoreTable fileStore) {
             SimpleExecutor.checkInternalQueryState(caller);
             try {
-                GlobalIndexResult result = evaluateGlobalIndex(
+                collectedIndex = evaluateGlobalIndex(
                         paimonTable, fileStore, (PaimonScanRangeParams) params, snapshotId, caller);
-                if (result != null) {
+                if (collectedIndex != null) {
                     SimpleExecutor.checkInternalQueryState(caller);
-                    splits = planDataSplits(readBuilder, paimonMetricRegistry, result);
+                    splits = planDataSplits(readBuilder, paimonMetricRegistry, collectedIndex.result());
                 } else {
                     Tracers.record(EXTERNAL, "PaimonGlobalIndex.Result", "no supported indexed scalar predicate");
                 }
@@ -1015,7 +1097,8 @@ public class PaimonMetadata implements ConnectorMetadata {
                         paimonTable.getCatalogTableName(), e);
             }
         }
-        if (splits != null) {
+        boolean applied = splits != null;
+        if (applied) {
             Tracers.record(EXTERNAL, "PaimonGlobalIndex.Result", "applied");
         } else {
             if (indexFailure != null) {
@@ -1034,17 +1117,27 @@ public class PaimonMetadata implements ConnectorMetadata {
                 throw e;
             }
         }
+        PaimonGlobalIndexPlanInfo planInfo = null;
         if (evaluateIndex) {
             SimpleExecutor.checkInternalQueryState(caller);
+            if (applied) {
+                planInfo = new PaimonGlobalIndexPlanInfo(mode, Result.APPLIED, null, collectedIndex.details());
+            } else if (indexFailure != null) {
+                Reason reason = collectedIndex == null
+                        ? Reason.INDEX_EVALUATION_FAILED : Reason.INDEXED_SPLIT_PLANNING_FAILED;
+                planInfo = new PaimonGlobalIndexPlanInfo(mode, Result.FALLBACK, reason, null);
+            } else {
+                planInfo = new PaimonGlobalIndexPlanInfo(mode, Result.SKIPPED, Reason.NO_INDEX_REQUEST, null);
+            }
         }
         traceScanMetrics(paimonMetricRegistry, splits, paimonTable.getCatalogTableName(), predicates);
 
-        return new PaimonSplitsInfo(predicates, splits, paimonNativeTable);
+        return new PaimonSplitsInfo(predicates, splits, paimonNativeTable, planInfo);
     }
 
-    private static GlobalIndexResult evaluateGlobalIndex(PaimonTable paimonTable, FileStoreTable fileStore,
-                                                         PaimonScanRangeParams params, long snapshotId,
-                                                         ConnectContext caller) {
+    private static CollectedIndex evaluateGlobalIndex(PaimonTable paimonTable, FileStoreTable fileStore,
+                                                      PaimonScanRangeParams params, long snapshotId,
+                                                      ConnectContext caller) {
         try (Timer ignored = Tracers.watchScope(EXTERNAL, "PaimonGlobalIndex.Evaluate")) {
             PaimonGlobalIndexRequest request = PaimonGlobalIndexPlanner.request(
                     fileStore, snapshotId, params.getPredicate(), params.getColumnNames());
@@ -1165,7 +1258,8 @@ public class PaimonMetadata implements ConnectorMetadata {
                 return defaultStatistics(columns, table, predicate, limit, versionRange);
             }
             long rowCount = statistics.get().mergedRecordCount().getAsLong();
-            builder.setOutputRowCount(rowCount);
+            // the whole table's record count: no conjunct of the scan predicate is in it
+            builder.setOutputRowCount(rowCount).setAppliedConjuncts(List.of());
             Map<String, ColStats<?>> colStatsMap = statistics.get().colStats();
             for (ColumnRefOperator column : columns.keySet()) {
                 builder.addColumnStatistic(column, buildColumnStatistic(columns.get(column), colStatsMap, rowCount));

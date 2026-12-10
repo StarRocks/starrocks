@@ -25,10 +25,15 @@ import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.plan.ConnectorPlanTestBase;
 import com.starrocks.statistic.AnalyzeStatus;
+import com.starrocks.statistic.ColumnStatsMeta;
 import com.starrocks.statistic.ExternalAnalyzeStatus;
+import com.starrocks.statistic.ExternalBasicStatsMeta;
+import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.statistic.StatsConstants;
 import com.starrocks.utframe.UtFrameUtils;
 import io.trino.hive.$internal.org.apache.commons.lang3.tuple.Triple;
+import mockit.Mock;
+import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -42,6 +47,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntSupplier;
 
@@ -128,6 +134,21 @@ public class ConnectorAnalyzeTaskQueueTest {
         Assertions.assertEquals(0, queue.getPendingTaskSize());
     }
 
+    private static class InstantTask extends ConnectorAnalyzeTask {
+        private final AtomicInteger runCount;
+
+        InstantTask(Triple<String, Database, Table> tableTriple, Set<String> columns, AtomicInteger runCount) {
+            super(tableTriple, columns);
+            this.runCount = runCount;
+        }
+
+        @Override
+        public Optional<AnalyzeStatus> run() {
+            runCount.incrementAndGet();
+            return Optional.empty();
+        }
+    }
+
     private static class BlockingTask extends ConnectorAnalyzeTask {
         private final CountDownLatch latch = new CountDownLatch(1);
         private final AtomicInteger runCount;
@@ -198,15 +219,90 @@ public class ConnectorAnalyzeTaskQueueTest {
             Assertions.assertEquals(1, runCount.get());
 
             task1.finish();
-            waitUntil(queue::getRunningTaskSize, 0);
-
-            queue.schedulePendingTask();
-            Assertions.assertEquals(0, queue.getPendingTaskSize());
+            // the finishing task starts the pending one itself; no new schedule tick is needed
             waitUntil(runCount::get, 2);
+            Assertions.assertEquals(0, queue.getPendingTaskSize());
             Assertions.assertEquals(1, queue.getRunningTaskSize());
 
             task2.finish();
             waitUntil(queue::getRunningTaskSize, 0);
+        } finally {
+            Config.connector_table_query_trigger_analyze_max_running_task_num = oldLimit;
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testNextPendingTaskStartsWhenOneFinishes() {
+        Triple<String, Database, Table> tableTriple = getOrdersTableTriple();
+        int oldLimit = Config.connector_table_query_trigger_analyze_max_running_task_num;
+        Config.connector_table_query_trigger_analyze_max_running_task_num = 2;
+        ExecutorService pool = ThreadPoolManager.newDaemonFixedThreadPoolWithAbortPolicy(2, 2,
+                "connector-trigger-analyze-test-pool", false);
+        try {
+            ConnectorAnalyzeTaskQueue queue = new ConnectorAnalyzeTaskQueue(pool);
+            AtomicInteger runCount = new AtomicInteger();
+            int tables = 6;
+            for (int i = 0; i < tables; i++) {
+                queue.addPendingTask("uuid-" + i, new InstantTask(tableTriple, Sets.newHashSet("o_orderkey"), runCount));
+            }
+            // one schedule tick only: every task must still run, each one dispatching the next as it finishes
+            queue.schedulePendingTask();
+            waitUntil(runCount::get, tables);
+            waitUntil(queue::getPendingTaskSize, 0);
+            Assertions.assertEquals(tables, runCount.get());
+        } finally {
+            Config.connector_table_query_trigger_analyze_max_running_task_num = oldLimit;
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testNoDispatchFromCompletionAfterLosingLeadership() {
+        Triple<String, Database, Table> tableTriple = getOrdersTableTriple();
+        String tableUUID = tableTriple.getRight().getUUID();
+        int oldLimit = Config.connector_table_query_trigger_analyze_max_running_task_num;
+        Config.connector_table_query_trigger_analyze_max_running_task_num = 2;
+        AtomicBoolean leader = new AtomicBoolean(true);
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public boolean isLeader() {
+                return leader.get();
+            }
+        };
+        ExecutorService pool = ThreadPoolManager.newDaemonFixedThreadPoolWithAbortPolicy(2, 2,
+                "connector-trigger-analyze-test-pool", false);
+        try {
+            ConnectorAnalyzeTaskQueue queue = new ConnectorAnalyzeTaskQueue(pool);
+            AtomicInteger runCount = new AtomicInteger();
+            BlockingTask task1 = new BlockingTask(tableTriple, Sets.newHashSet("o_orderkey"), runCount);
+            queue.addPendingTask(tableUUID, task1);
+            queue.schedulePendingTask();
+            waitUntil(runCount::get, 1);
+
+            // queued while this FE was still the leader
+            queue.addPendingTask("uuid-after-demotion", new InstantTask(tableTriple,
+                    Sets.newHashSet("o_orderkey"), runCount));
+            Assertions.assertEquals(1, queue.getPendingTaskSize());
+
+            // the running collection finishes after demotion: it must not start the pending task, which a
+            // follower would consume with a journal write that the closed WAL rejects
+            leader.set(false);
+            task1.finish();
+            waitUntil(queue::getRunningTaskSize, 0);
+            try {
+                Thread.sleep(300);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            Assertions.assertEquals(1, runCount.get());
+            Assertions.assertEquals(1, queue.getPendingTaskSize());
+
+            // the next periodic tick on the leader dispatches it
+            leader.set(true);
+            queue.schedulePendingTask();
+            waitUntil(runCount::get, 2);
+            waitUntil(queue::getPendingTaskSize, 0);
         } finally {
             Config.connector_table_query_trigger_analyze_max_running_task_num = oldLimit;
             pool.shutdownNow();
@@ -381,6 +477,201 @@ public class ConnectorAnalyzeTaskQueueTest {
             tasks.forEach(BlockingTask::finish);
             Config.connector_table_query_trigger_analyze_max_running_task_num = oldLimit;
             pool.shutdownNow();
+        }
+    }
+
+    // Statistics meta for orders.o_custkey, collected at the given time.
+    private static ExternalBasicStatsMeta putCustkeyStats(String tableUUID, ColumnStatsMeta columnStatsMeta) {
+        ExternalBasicStatsMeta meta = new ExternalBasicStatsMeta("hive0", "partitioned_db", "orders",
+                Lists.newArrayList("o_custkey"), StatsConstants.AnalyzeType.FULL, columnStatsMeta.getUpdateTime(),
+                Maps.newHashMap());
+        meta.setTableUUID(tableUUID);
+        meta.addColumnStatsMeta(columnStatsMeta);
+        GlobalStateMgr.getCurrentState().getAnalyzeMgr().replayAddExternalBasicStatsMeta(meta);
+        return meta;
+    }
+
+    private static ConnectorAnalyzeTask checkedTask(Triple<String, Database, Table> tableTriple, long checkedAtMs,
+                                                    LocalDateTime tableUpdateTime) {
+        ConnectorAnalyzeTask task = new ConnectorAnalyzeTask(tableTriple, Sets.newHashSet("o_custkey"));
+        task.setCheckResult(checkedAtMs, tableUpdateTime);
+        return task;
+    }
+
+    // After a check finds the table unchanged, triggers of columns collected after the table's last change are
+    // held off for the shorter analyze interval: the table is not re-checked (and its metastore not re-read)
+    // on every schedule tick.
+    @Test
+    public void testUpToDateColumnsHeldOff() {
+        Triple<String, Database, Table> tableTriple = getOrdersTableTriple();
+        String tableUUID = tableTriple.getRight().getUUID();
+        LocalDateTime tableUpdate = LocalDateTime.now().minusDays(10).withNano(0);
+        ExternalBasicStatsMeta meta = putCustkeyStats(tableUUID,
+                new ColumnStatsMeta("o_custkey", StatsConstants.AnalyzeType.FULL, tableUpdate.plusDays(7)));
+        try {
+            ConnectorAnalyzeTaskQueue queue = new ConnectorAnalyzeTaskQueue();
+            queue.recordCheck(tableUUID, checkedTask(tableTriple, System.currentTimeMillis(), tableUpdate));
+
+            // held off: nothing left to queue
+            Assertions.assertFalse(queue.addPendingTask(tableUUID,
+                    new ConnectorAnalyzeTask(tableTriple, Sets.newHashSet("o_custkey"))));
+            Assertions.assertEquals(0, queue.getPendingTaskSize());
+
+            // re-collected since the check: still after the table's last change, still held
+            meta.addColumnStatsMeta(new ColumnStatsMeta("o_custkey", StatsConstants.AnalyzeType.FULL,
+                    LocalDateTime.now().withNano(0)));
+            Assertions.assertFalse(queue.addPendingTask(tableUUID,
+                    new ConnectorAnalyzeTask(tableTriple, Sets.newHashSet("o_custkey"))));
+
+            // a column without statistics still goes through
+            ConnectorAnalyzeTask mixed = new ConnectorAnalyzeTask(tableTriple, Sets.newHashSet("o_custkey", "o_orderkey"));
+            Assertions.assertTrue(queue.addPendingTask(tableUUID, mixed));
+            Assertions.assertEquals(Set.of("o_orderkey"), mixed.getColumns());
+        } finally {
+            GlobalStateMgr.getCurrentState().getAnalyzeMgr().removeExternalBasicStatsMeta("hive0",
+                    "partitioned_db", "orders");
+        }
+    }
+
+    // The hold only covers columns the check shows to need no collection, and only for the interval.
+    @Test
+    public void testUpToDateHoldReleased() {
+        Triple<String, Database, Table> tableTriple = getOrdersTableTriple();
+        String tableUUID = tableTriple.getRight().getUUID();
+        LocalDateTime tableUpdate = LocalDateTime.now().minusDays(10).withNano(0);
+        long oldSmall = Config.connector_table_query_trigger_analyze_small_table_interval;
+        try {
+            // collected before the table's last change: due, as the check itself would decide
+            putCustkeyStats(tableUUID,
+                    new ColumnStatsMeta("o_custkey", StatsConstants.AnalyzeType.FULL, tableUpdate.minusHours(1)));
+            ConnectorAnalyzeTaskQueue stale = new ConnectorAnalyzeTaskQueue();
+            stale.recordCheck(tableUUID, checkedTask(tableTriple, System.currentTimeMillis(), tableUpdate));
+            Assertions.assertTrue(stale.addPendingTask(tableUUID,
+                    new ConnectorAnalyzeTask(tableTriple, Sets.newHashSet("o_custkey"))));
+
+            // a previous collection left partitions uncollected: always resumed
+            putCustkeyStats(tableUUID, new ColumnStatsMeta("o_custkey", StatsConstants.AnalyzeType.SAMPLE,
+                    tableUpdate.plusDays(7), Sets.newHashSet(1L), 10, 5));
+            ConnectorAnalyzeTaskQueue incomplete = new ConnectorAnalyzeTaskQueue();
+            incomplete.recordCheck(tableUUID, checkedTask(tableTriple, System.currentTimeMillis(), tableUpdate));
+            Assertions.assertTrue(incomplete.addPendingTask(tableUUID,
+                    new ConnectorAnalyzeTask(tableTriple, Sets.newHashSet("o_custkey"))));
+
+            // up to date, but the check is older than the interval: checked again
+            putCustkeyStats(tableUUID,
+                    new ColumnStatsMeta("o_custkey", StatsConstants.AnalyzeType.FULL, tableUpdate.plusDays(7)));
+            ConnectorAnalyzeTaskQueue checkedLongAgo = new ConnectorAnalyzeTaskQueue();
+            checkedLongAgo.recordCheck(tableUUID, checkedTask(tableTriple,
+                    System.currentTimeMillis() - oldSmall * 1000L - 1000L, tableUpdate));
+            Assertions.assertTrue(checkedLongAgo.addPendingTask(tableUUID,
+                    new ConnectorAnalyzeTask(tableTriple, Sets.newHashSet("o_custkey"))));
+
+            // no update time from the connector: nothing recorded
+            ConnectorAnalyzeTaskQueue noUpdateTime = new ConnectorAnalyzeTaskQueue();
+            noUpdateTime.recordCheck(tableUUID, checkedTask(tableTriple, System.currentTimeMillis(), null));
+            Assertions.assertTrue(noUpdateTime.addPendingTask(tableUUID,
+                    new ConnectorAnalyzeTask(tableTriple, Sets.newHashSet("o_custkey"))));
+
+            // statistics dropped since the check: not held
+            ConnectorAnalyzeTaskQueue dropped = new ConnectorAnalyzeTaskQueue();
+            dropped.recordCheck(tableUUID, checkedTask(tableTriple, System.currentTimeMillis(), tableUpdate));
+            GlobalStateMgr.getCurrentState().getAnalyzeMgr().removeExternalBasicStatsMeta("hive0",
+                    "partitioned_db", "orders");
+            Assertions.assertTrue(dropped.addPendingTask(tableUUID,
+                    new ConnectorAnalyzeTask(tableTriple, Sets.newHashSet("o_custkey"))));
+
+            // hold disabled: every trigger goes through, as before
+            putCustkeyStats(tableUUID,
+                    new ColumnStatsMeta("o_custkey", StatsConstants.AnalyzeType.FULL, tableUpdate.plusDays(7)));
+            Config.connector_table_query_trigger_analyze_small_table_interval = 0;
+            ConnectorAnalyzeTaskQueue disabled = new ConnectorAnalyzeTaskQueue();
+            disabled.recordCheck(tableUUID, checkedTask(tableTriple, System.currentTimeMillis(), tableUpdate));
+            Assertions.assertTrue(disabled.addPendingTask(tableUUID,
+                    new ConnectorAnalyzeTask(tableTriple, Sets.newHashSet("o_custkey"))));
+        } finally {
+            Config.connector_table_query_trigger_analyze_small_table_interval = oldSmall;
+            GlobalStateMgr.getCurrentState().getAnalyzeMgr().removeExternalBasicStatsMeta("hive0",
+                    "partitioned_db", "orders");
+        }
+    }
+
+    // A trigger that was queued before the table's running check recorded its result is filtered again when it
+    // is dispatched, instead of reading the table a second time within the interval.
+    @Test
+    public void testPendingTaskRefilteredAtDispatch() {
+        Triple<String, Database, Table> tableTriple = getOrdersTableTriple();
+        String tableUUID = tableTriple.getRight().getUUID();
+        LocalDateTime tableUpdate = LocalDateTime.now().minusDays(10).withNano(0);
+        putCustkeyStats(tableUUID,
+                new ColumnStatsMeta("o_custkey", StatsConstants.AnalyzeType.FULL, tableUpdate.plusDays(7)));
+        try {
+            AtomicInteger submitted = new AtomicInteger();
+            ConnectorAnalyzeTaskQueue queue = new ConnectorAnalyzeTaskQueue(command -> submitted.incrementAndGet());
+            // queued before any check of the table finished
+            Assertions.assertTrue(queue.addPendingTask(tableUUID,
+                    new ConnectorAnalyzeTask(tableTriple, Sets.newHashSet("o_custkey"))));
+            // then the check that was running records its result
+            queue.recordCheck(tableUUID, checkedTask(tableTriple, System.currentTimeMillis(), tableUpdate));
+
+            queue.schedulePendingTask();
+            Assertions.assertEquals(0, submitted.get());
+            Assertions.assertEquals(0, queue.getPendingTaskSize());
+            Assertions.assertEquals(0, queue.getRunningTaskSize());
+        } finally {
+            GlobalStateMgr.getCurrentState().getAnalyzeMgr().removeExternalBasicStatsMeta("hive0",
+                    "partitioned_db", "orders");
+        }
+    }
+
+    // End to end through the scheduler: a run that finds the table unchanged reads the table's last update time
+    // (every partition, on a partitioned Hive table) once, and the next triggers do not read it again until the
+    // hold expires.
+    @Test
+    public void testUnchangedTableNotRecheckedUntilHoldExpires() throws Exception {
+        Triple<String, Database, Table> tableTriple = getOrdersTableTriple();
+        String tableUUID = tableTriple.getRight().getUUID();
+        // an analyze left running on this table by another test would make the run skip before checking
+        GlobalStateMgr.getCurrentState().getAnalyzeMgr().getAnalyzeStatusMap().clear();
+        AtomicInteger lastUpdateReads = new AtomicInteger();
+        new MockUp<StatisticUtils>() {
+            @Mock
+            public LocalDateTime getTableLastUpdateTime(Table table) {
+                lastUpdateReads.incrementAndGet();
+                return LocalDateTime.now().minusDays(10);
+            }
+        };
+        putCustkeyStats(tableUUID, new ColumnStatsMeta("o_custkey", StatsConstants.AnalyzeType.FULL,
+                LocalDateTime.now().minusDays(3).withNano(0)));
+        long oldSmall = Config.connector_table_query_trigger_analyze_small_table_interval;
+        try {
+            ConnectorAnalyzeTaskQueue queue = new ConnectorAnalyzeTaskQueue(Runnable::run);
+
+            // first trigger: checked once, found up to date, nothing collected
+            Assertions.assertTrue(queue.addPendingTask(tableUUID,
+                    new ConnectorAnalyzeTask(tableTriple, Sets.newHashSet("o_custkey"))));
+            queue.schedulePendingTask();
+            Assertions.assertEquals(1, lastUpdateReads.get());
+            Assertions.assertEquals(0, queue.getRunningTaskSize());
+
+            // queries keep raising it: held off, the table is not read again
+            for (int i = 0; i < 5; i++) {
+                Assertions.assertFalse(queue.addPendingTask(tableUUID,
+                        new ConnectorAnalyzeTask(tableTriple, Sets.newHashSet("o_custkey"))));
+                queue.schedulePendingTask();
+            }
+            Assertions.assertEquals(1, lastUpdateReads.get());
+
+            // once the hold expires the column is checked again
+            Config.connector_table_query_trigger_analyze_small_table_interval = 1;
+            Thread.sleep(1100);
+            Assertions.assertTrue(queue.addPendingTask(tableUUID,
+                    new ConnectorAnalyzeTask(tableTriple, Sets.newHashSet("o_custkey"))));
+            queue.schedulePendingTask();
+            Assertions.assertEquals(2, lastUpdateReads.get());
+        } finally {
+            Config.connector_table_query_trigger_analyze_small_table_interval = oldSmall;
+            GlobalStateMgr.getCurrentState().getAnalyzeMgr().removeExternalBasicStatsMeta("hive0",
+                    "partitioned_db", "orders");
         }
     }
 }

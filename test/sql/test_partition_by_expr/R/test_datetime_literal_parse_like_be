@@ -74,6 +74,17 @@ function: assert_explain_contains("SELECT id FROM events WHERE dt = '2026-11-18 
 -- result:
 None
 -- !result
+
+-- Only 'T' or spaces may follow the date; anything else casts to NULL instead of dropping the time part.
+SELECT id FROM events WHERE dt = CAST('2026-11-18X12:00:00' AS DATETIME);
+-- result:
+-- !result
+SELECT id FROM events WHERE dt = CAST('2026-11-18--12::00::00' AS DATE);
+-- result:
+-- !result
+SELECT id FROM events WHERE dt = '2026-11-18t00:00:00Z';
+-- result:
+-- !result
 CREATE TABLE literals (id INT, value VARCHAR(64))
 DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1');
 -- result:
@@ -133,8 +144,8 @@ SELECT id, value, CAST(value AS DATETIME) FROM literals ORDER BY id;
 20	20261118240000	None
 21	2026-11-31	None
 22	2026111812	None
-23	2026-11-18abc	2026-11-18 00:00:00
-24	2026-11-18X12:00:00	2026-11-18 00:00:00
+23	2026-11-18abc	None
+24	2026-11-18X12:00:00	None
 25	2026-11-18 12:00:00abc	2026-11-18 12:00:00
 26	202611181200001	2026-11-18 12:00:00
 27	2026年11月18	None

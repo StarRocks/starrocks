@@ -320,7 +320,7 @@ Merge Commit supports both synchronous and asynchronous modes. Each mode has adv
 
 - Merge Commit only supports merging **homogeneous** loading requests into a single database and table. "Homogeneous" indicates that the Stream Load parameters are identical, including: common parameters, JSON format parameters, CSV format parameters, `opt_properties`, and Merge Commit parameters.
 - For loading CSV-formatted data, you must ensure that each row ends with a line separator. `skip_header` is not supported.
-- The Arrow format is not supported. A request in this format that enables Merge Commit is rejected.
+- The Arrow format is not supported. From v4.2.1 onwards, a request in this format that enables Merge Commit is rejected.
 - The server automatically generates labels for transactions. They will be ignored if specified.
 - Merge Commit merges multiple loading requests into a single transaction. If one request contains data quality issues, all requests in the transaction will fail.
 

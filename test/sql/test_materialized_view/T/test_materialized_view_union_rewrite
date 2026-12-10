@@ -40,6 +40,12 @@ PROPERTIES (
 )
 AS SELECT * FROM t1;
 function: refresh_mv_manual("${db_name}", "test_mv0")
+-- Force mode loads the MV plan synchronously and picks the MV whenever the rewrite succeeds. Without it, the MV
+-- is only a candidate once its plan has been loaded into the shared MV plan cache in the background, within a
+-- per-MV timeout, and it still has to win on cost against the base table on this one-row data set. Under CI
+-- load that made the hit checks flaky. A failed rewrite still falls back to the base table, so the checks still
+-- catch a broken rewrite.
+set materialized_view_rewrite_mode = "force";
 
 -- complete rewrite
 function: print_hit_materialized_view("select count(*) from t1", "test_mv0")

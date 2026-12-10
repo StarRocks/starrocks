@@ -682,6 +682,56 @@ public class GlobalTransactionMgr implements MemoryTrackable {
     }
 
     /**
+     * The same as {@link #retryCommitOnRateLimitExceeded}, for a caller on the pool of a leader daemon, which a
+     * demotion stops with shutdownNow() and then waits for: the wait for the time the commit rate limit allows the
+     * commit at ends when the thread is interrupted or this FE is leaving the leader role, instead of sleeping through
+     * the interrupt and keeping the daemon from quiescing.
+     *
+     * @throws InterruptedException if the thread is interrupted while it waits for the allowed commit time
+     */
+    @NotNull
+    public VisibleStateWaiter retryCommitOnRateLimitExceededInterruptibly(
+            @NotNull Database db, long transactionId, @NotNull List<TabletCommitInfo> tabletCommitInfos,
+            @NotNull List<TabletFailInfo> tabletFailInfos,
+            @Nullable TxnCommitAttachment txnCommitAttachment,
+            long timeoutMs) throws StarRocksException, LockTimeoutException, InterruptedException {
+        long startTime = System.currentTimeMillis();
+        while (true) {
+            try {
+                return commitTransactionUnderDatabaseWLock(db, transactionId, tabletCommitInfos, tabletFailInfos,
+                        txnCommitAttachment, timeoutMs);
+            } catch (CommitRateExceededException e) {
+                if (timeoutMs != 0 && e.getAllowCommitTime() > startTime + timeoutMs) {
+                    throw e;
+                }
+                waitForAllowedCommitTime(transactionId, e.getAllowCommitTime());
+            } catch (LockTimeoutException e) {
+                throw e;
+            } catch (Exception e) {
+                LOG.warn("fail to commit", e);
+                throw new StarRocksException("fail to execute commit task: " + e.getMessage(), e);
+            }
+        }
+    }
+
+    // Sleeps until allowCommitTimeMs. Every PUBLISH_WAIT_CHECK_INTERVAL_MS it checks whether this FE is leaving the
+    // leader role, which also ends the wait of a thread whose interrupt was cleared before the wait.
+    private void waitForAllowedCommitTime(long transactionId, long allowCommitTimeMs)
+            throws StarRocksException, InterruptedException {
+        while (true) {
+            long leftMs = allowCommitTimeMs - System.currentTimeMillis();
+            if (leftMs <= 0) {
+                return;
+            }
+            if (globalStateMgr.shouldStopPublishWaitAfterCommit()) {
+                throw new StarRocksException("stop waiting to commit txn " + transactionId
+                        + " because this FE is leaving the leader role");
+            }
+            Thread.sleep(Math.min(leftMs, PUBLISH_WAIT_CHECK_INTERVAL_MS));
+        }
+    }
+
+    /**
      * Handles the case when the commit rate exceeds the limit.
      *
      * @param e           The CommitRateExceededException to handle.
@@ -1332,6 +1382,31 @@ public class GlobalTransactionMgr implements MemoryTrackable {
                         Collections.emptyList(), Collections.emptyList());
             } catch (StarRocksException e) {
                 LOG.warn("Abort txn on coordinate BE {} failed, msg={}", coordinateHost, e.getMessage());
+            }
+        }
+    }
+
+    /**
+     * A coordinate BE that restarts faster than it is found dead never gets abortTxnWhenCoordinateBeDown, and the
+     * loads that its old process coordinated would hold their transactions and labels until the transaction timeout.
+     * Abort the PREPARE transactions that the old process began, told by its process uid. The transactions of the new
+     * process carry another uid.
+     */
+    public void abortTxnWhenCoordinateBeRestart(long backendId, String host, TUniqueId oldProcessUid) {
+        for (DatabaseTransactionMgr dbTransactionMgr : dbIdToDatabaseTransactionMgrs.values()) {
+            List<Long> txnIds = dbTransactionMgr.getPrepareTxnIdsByCoordinateProcess(backendId, oldProcessUid);
+            if (txnIds.isEmpty()) {
+                continue;
+            }
+            LOG.info("coordinate BE {} (id {}) restarted, abort the transactions of its old process: {}",
+                    host, backendId, txnIds);
+            for (Long txnId : txnIds) {
+                try {
+                    dbTransactionMgr.abortTransaction(txnId, false, "coordinate BE restarted", null,
+                            Collections.emptyList(), Collections.emptyList());
+                } catch (StarRocksException e) {
+                    LOG.warn("Abort txn {} on restarted coordinate BE {} failed, msg={}", txnId, host, e.getMessage());
+                }
             }
         }
     }

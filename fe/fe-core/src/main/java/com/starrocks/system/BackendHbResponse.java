@@ -37,6 +37,7 @@ package com.starrocks.system;
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.common.io.Writable;
 import com.starrocks.thrift.TStatusCode;
+import com.starrocks.thrift.TUniqueId;
 
 /**
  * Backend heartbeat response contains Backend's be port, http port and brpc port
@@ -69,6 +70,14 @@ public class BackendHbResponse extends HeartbeatResponse implements Writable {
     private TStatusCode statusCode = TStatusCode.OK;
 
     private boolean isSetStoragePath = false;
+
+    // Whether the node can consume Kafka scan ranges of routine load rounds. Only the leader uses it to schedule, so
+    // it is not journaled.
+    private boolean kafkaScanRangeSupported = false;
+
+    // The node's process, a random id that it draws at startup. Only the leader uses it, to tell that the node
+    // restarted, so it is not journaled.
+    private TUniqueId processUid;
 
     // Journaled so that a follower, which may become the leader, knows it before the next heartbeat.
     @SerializedName(value = "supportLakeIndexFastPath")
@@ -157,6 +166,22 @@ public class BackendHbResponse extends HeartbeatResponse implements Writable {
 
     public boolean isSetStoragePath() {
         return isSetStoragePath;
+    }
+
+    public boolean isKafkaScanRangeSupported() {
+        return kafkaScanRangeSupported;
+    }
+
+    public void setKafkaScanRangeSupported(boolean kafkaScanRangeSupported) {
+        this.kafkaScanRangeSupported = kafkaScanRangeSupported;
+    }
+
+    public TUniqueId getProcessUid() {
+        return processUid;
+    }
+
+    public void setProcessUid(TUniqueId processUid) {
+        this.processUid = processUid;
     }
 
     public boolean isSupportLakeIndexFastPath() {

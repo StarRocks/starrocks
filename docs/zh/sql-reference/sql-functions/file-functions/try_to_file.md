@@ -13,6 +13,8 @@ import Experimental from '../../../_assets/commonMarkdown/_experimental.mdx'
 
 使用与 [to_file](to_file.md) 相同的字段、类型和校验规则构造临时 FILE。仅将字段值非法的行置为 NULL，其他行不受影响。
 
+该函数自 v4.2.1 起支持。
+
 ## 语法
 
 ```sql

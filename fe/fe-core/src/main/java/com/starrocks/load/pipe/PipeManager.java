@@ -60,6 +60,7 @@ public class PipeManager {
     private Map<Pair<Long, String>, PipeId> nameToId = new ConcurrentHashMap<>();
 
     private final PipeRepo repo;
+    private final FilePipeScheduleHandler fileScheduleHandler = new FilePipeScheduleHandler(this);
 
     public PipeManager() {
         repo = new PipeRepo(this);
@@ -136,7 +137,7 @@ public class PipeManager {
 
     private void dropPipeImpl(Pipe pipe) {
         pipe.suspend(false);
-        pipe.destroy();
+        pipe.getFileRunner().destroy();
         PipeOpEntry opEntry = new PipeOpEntry();
         opEntry.setPipeOp(PipeOpEntry.PipeOpType.PIPE_OP_DROP);
         opEntry.setPipeJson(pipe.toJson());
@@ -183,7 +184,7 @@ public class PipeManager {
                 }
             } else if (alterClause instanceof AlterPipeClauseRetry) {
                 AlterPipeClauseRetry retry = (AlterPipeClauseRetry) alterClause;
-                pipe.retry(retry);
+                pipe.getFileRunner().retry(retry);
             } else if (alterClause instanceof AlterPipeSetProperty) {
                 AlterPipeSetProperty setProperty = (AlterPipeSetProperty) alterClause;
                 pipe.alterProperties(setProperty.getProperties());
@@ -210,13 +211,29 @@ public class PipeManager {
         return pipeMap.get(pipeId);
     }
 
-    public List<Pipe> getRunnablePipes() {
+    /** What the pipe scheduler runs each round, in this order; the same instances every time. */
+    public List<PipeScheduler.Handler> getScheduleHandlers() {
+        return List.of(fileScheduleHandler);
+    }
+
+    FilePipeScheduleHandler getFileScheduleHandler() {
+        return fileScheduleHandler;
+    }
+
+    /** The loading loops of all file pipes: to recover, and to reset when leadership ends. */
+    public List<FilePipeRunner> getFileRunners() {
         try {
             lock.readLock().lock();
-            return pipeMap.values().stream().filter(Pipe::isRunnable).collect(Collectors.toList());
+            return pipeMap.values().stream().filter(pipe -> pipe.getType() == Pipe.Type.FILE)
+                    .map(Pipe::getFileRunner).collect(Collectors.toList());
         } finally {
             lock.readLock().unlock();
         }
+    }
+
+    /** The loading loops of the file pipes to poll and schedule now. */
+    public List<FilePipeRunner> getRunnableFileRunners() {
+        return getFileRunners().stream().filter(FilePipeRunner::isRunnable).collect(Collectors.toList());
     }
 
     public List<Pipe> getAllPipes() {

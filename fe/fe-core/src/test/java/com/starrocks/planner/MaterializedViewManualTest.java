@@ -489,6 +489,38 @@ public class MaterializedViewManualTest extends MaterializedViewTestBase {
     }
 
     @Test
+    public void testDateTruncMvRewriteKeepsDateBoundInProjection() throws Exception {
+        // RB-1416: `dt <= DATE '2023-04-30'` is rewritten to `ds < '2023-05-01'` over the month MV. The new bound must
+        // stay a DATE: inside a projection no implicit cast is added later, and a DATE column compared with the
+        // DATETIME '2023-05-01 00:00:00' evaluated to false for every row.
+        starRocksAssert.withTable("CREATE TABLE `test_date_trunc_bound_tbl` (\n" +
+                "  `order_id` bigint(20) NOT NULL,\n" +
+                "  `dt` date NOT NULL,\n" +
+                "  `gmv` bigint(20) NULL \n" +
+                ") ENGINE=OLAP\n" +
+                "DUPLICATE KEY(`order_id`, `dt`)\n" +
+                "PARTITION BY date_trunc('day', `dt`)\n" +
+                "DISTRIBUTED BY HASH(`order_id`)");
+        starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW `test_date_trunc_bound_mv`\n" +
+                "PARTITION BY ds \n" +
+                "DISTRIBUTED BY RANDOM \n" +
+                "AS SELECT sum(gmv) AS `sum_gmv`, date_trunc('month', `dt`) AS ds\n" +
+                "FROM `test_date_trunc_bound_tbl`\n" +
+                "group by ds;");
+        try {
+            sql("SELECT min(dt BETWEEN DATE '2023-04-01' AND DATE '2023-04-30') FROM `test_date_trunc_bound_tbl`")
+                    .match("test_date_trunc_bound_mv")
+                    .contains("< '2023-05-01')")
+                    .notContain("2023-05-01 00:00:00");
+            sql("SELECT sum(gmv) FROM `test_date_trunc_bound_tbl` WHERE dt >= '2023-04-01' and dt <= '2023-04-30'")
+                    .match("test_date_trunc_bound_mv");
+        } finally {
+            starRocksAssert.dropMaterializedView("test_date_trunc_bound_mv");
+            starRocksAssert.dropTable("test_date_trunc_bound_tbl");
+        }
+    }
+
+    @Test
     public void testMvRewriteForColumnReorder() throws Exception {
         {
             starRocksAssert.withMaterializedView("create materialized view mv0" +

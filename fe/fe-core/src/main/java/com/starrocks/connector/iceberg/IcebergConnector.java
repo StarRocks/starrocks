@@ -26,6 +26,7 @@ import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.iceberg.glue.IcebergGlueCatalog;
 import com.starrocks.connector.iceberg.hadoop.IcebergHadoopCatalog;
 import com.starrocks.connector.iceberg.hive.IcebergHiveCatalog;
+import com.starrocks.connector.iceberg.io.IcebergFairPlanningExecutor;
 import com.starrocks.connector.iceberg.jdbc.IcebergJdbcCatalog;
 import com.starrocks.connector.iceberg.procedure.IcebergProcedureRegistry;
 import com.starrocks.connector.iceberg.procedure.RegisterTableProcedure;
@@ -148,8 +149,10 @@ public class IcebergConnector implements Connector {
 
     private ExecutorService buildIcebergJobPlanningExecutor() {
         if (icebergJobPlanningExecutor == null) {
-            icebergJobPlanningExecutor = newExitingWorkerPool(catalogName + "-sr-iceberg-worker-pool",
-                    icebergCatalogProperties.getIcebergJobPlanningThreadNum());
+            int threads = icebergCatalogProperties.getIcebergJobPlanningThreadNum();
+            // Queries share the planning threads in turn instead of in submission order.
+            icebergJobPlanningExecutor = new IcebergFairPlanningExecutor(
+                    newExitingWorkerPool(catalogName + "-sr-iceberg-worker-pool", threads), threads);
         }
 
         return icebergJobPlanningExecutor;
@@ -168,7 +171,7 @@ public class IcebergConnector implements Connector {
     @Override
     public void shutdown() {
         GlobalStateMgr.getCurrentState().getConnectorTableMetadataProcessor()
-                .unRegisterCachingIcebergCatalog(catalogName);
+                .unRegisterCachingIcebergCatalog(catalogName, icebergNativeCatalog);
         if (icebergJobPlanningExecutor != null) {
             icebergJobPlanningExecutor.shutdown();
         }

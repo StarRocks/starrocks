@@ -1,0 +1,49 @@
+-- name: test_view_date_literal
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table td (k int, dt date, ts datetime) duplicate key(k) distributed by hash(k) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into td values (1, '2020-02-02', '2020-02-02 01:02:03'), (2, '2020-02-03', '2020-02-03 00:00:00');
+-- result:
+-- !result
+create view v_lit as select DATE '2020-02-02' as d, DATETIME '2020-02-02 01:02:03' as ts;
+-- result:
+-- !result
+select typeof(d), typeof(ts), d, ts from v_lit;
+-- result:
+date	datetime	2020-02-02	2020-02-02 01:02:03
+-- !result
+create view v_interval as select DATE '2020-02-02' + interval 1 day as d;
+-- result:
+-- !result
+select typeof(d) = typeof(DATE '2020-02-02' + interval 1 day) from v_interval;
+-- result:
+1
+-- !result
+create view v_if as select k, if(k > 1, DATE '2020-02-02', NULL) as d from td;
+-- result:
+-- !result
+select k, typeof(d), d from v_if order by k;
+-- result:
+1	date	None
+2	date	2020-02-02
+-- !result
+create view v_where as select k from td where dt = DATE '2020-02-02' and ts < DATETIME '2020-02-03 00:00:00';
+-- result:
+-- !result
+select * from v_where;
+-- result:
+1
+-- !result
+create view v_str as select '2020-02-02' as s;
+-- result:
+-- !result
+select typeof(s), s from v_str;
+-- result:
+varchar	2020-02-02
+-- !result

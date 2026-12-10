@@ -693,7 +693,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             row.setDatabase_name(databaseName);
             row.setState(pipe.getState().toString());
             row.setTable_name(Optional.ofNullable(pipe.getTargetTable()).map(TableName::toString).orElse(""));
-            row.setLast_error(pipe.getLastErrorInfo().toJson());
+            row.setLast_error(pipe.getLastErrorJson());
             row.setCreated_time(pipe.getCreatedTime());
 
             row.setLoad_status(pipe.getLoadStatus().toJson());
@@ -1524,7 +1524,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         TransactionResult resp = new TransactionResult();
         StreamLoadMgr streamLoadManager = GlobalStateMgr.getCurrentState().getStreamLoadMgr();
         streamLoadManager.beginLoadTaskFromBackend(dbName, table.getName(), request.getLabel(), request.getRequest_id(),
-                loadUser, clientIp, timeoutSecond * 1000, resp, false, computeResource, backendId);
+                loadUser, clientIp, timeoutSecond * 1000, resp, false, computeResource, backendId,
+                request.isSetProcess_uid() ? request.getProcess_uid() : null);
         if (!resp.stateOK()) {
             LOG.warn(resp.msg);
             throw resp.getException();
@@ -2313,6 +2314,13 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     public TImmutablePartitionResult updateImmutablePartition(TImmutablePartitionRequest request) throws TException {
         LOG.debug("Receive update immutable partition: {}", request);
 
+        TStatus notLeader = rejectIfNotActiveLeader("updateImmutablePartition", request.getTxn_id());
+        if (notLeader != null) {
+            TImmutablePartitionResult refused = new TImmutablePartitionResult();
+            refused.setStatus(notLeader);
+            return refused;
+        }
+
         TImmutablePartitionResult result;
         try {
             result = updateImmutablePartitionInternal(request);
@@ -2617,6 +2625,13 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
         LOG.info("Receive create partition: {}", request);
 
+        TStatus notLeader = rejectIfNotActiveLeader("createPartition", request.getTxn_id());
+        if (notLeader != null) {
+            TCreatePartitionResult refused = new TCreatePartitionResult();
+            refused.setStatus(notLeader);
+            return refused;
+        }
+
         TCreatePartitionResult result;
         try {
             if (partitionRequestNum.incrementAndGet() >= Config.thrift_server_max_worker_threads / 4) {
@@ -2642,6 +2657,25 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         }
 
         return result;
+    }
+
+    /**
+     * A partition request changes the catalog and the load's transaction state, which only the leader may do. Returns
+     * {@code LEADER_TRANSFERRED} unless this FE holds the active leader lease, so that a follower, or a newly elected
+     * leader that has not opened leader work yet, refuses the request and the BE sends it again to the leader address
+     * it reads then. Returns {@code null} when the request may go on. The check covers admission only: a request
+     * admitted here runs on if this FE loses leadership while it waits.
+     */
+    private static TStatus rejectIfNotActiveLeader(String rpc, long txnId) {
+        GlobalStateMgr state = GlobalStateMgr.getCurrentState();
+        if (state.isLeaderLeaseValid(state.captureLeaderLease())) {
+            return null;
+        }
+        LOG.info("Refuse {} for txn_id={}: this FE is not the leader", rpc, txnId);
+        TStatus status = new TStatus(TStatusCode.LEADER_TRANSFERRED);
+        status.setError_msgs(Lists.newArrayList(
+                String.format("txn_id=%d: this FE is not the leader, please retry against the leader", txnId)));
+        return status;
     }
 
     @NotNull

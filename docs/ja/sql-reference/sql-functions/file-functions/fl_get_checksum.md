@@ -13,6 +13,8 @@ import Experimental from '../../../_assets/commonMarkdown/_experimental.mdx'
 
 [FILE](../../data-types/other-data-types/FILE.md) 値の `checksum` フィールドを取得します。
 
+この関数は v4.2.1 以降でサポートされています。
+
 ## 構文
 
 ```sql

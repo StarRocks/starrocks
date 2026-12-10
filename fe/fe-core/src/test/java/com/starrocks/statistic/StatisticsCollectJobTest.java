@@ -1428,77 +1428,117 @@ public class StatisticsCollectJobTest extends PlanTestNoneDBBase {
         Assertions.assertEquals(50, collectSqlList.size());
     }
 
+    // The aggregate shape collects every column of a partition with one aggregation and unpivots its single
+    // row, so columns are not split by parallelism and there is no per-column fan-out of the scan.
+    @Test
+    public void testExternalFullStatisticsAggregateShape() {
+        String saved = Config.connector_table_analyze_collect_sql_shape;
+        Config.connector_table_analyze_collect_sql_shape = "agg";
+        try {
+            Database database = connectContext.getGlobalStateMgr().getMetadataMgr()
+                    .getDb(connectContext, "hive0", "partitioned_db");
+            Table table = connectContext.getGlobalStateMgr().getMetadataMgr()
+                    .getTable(connectContext, "hive0", "partitioned_db", "t1");
+            ExternalFullStatisticsCollectJob collectJob = (ExternalFullStatisticsCollectJob)
+                    StatisticsCollectJobFactory.buildExternalStatisticsCollectJob("hive0", database, table, null,
+                            Lists.newArrayList("c1", "c2", "c3", "par_col"),
+                            StatsConstants.AnalyzeType.FULL, StatsConstants.ScheduleType.ONCE, Maps.newHashMap());
+            // One query per partition whatever the parallelism: 3 partitions.
+            List<ExternalFullStatisticsCollectJob.CollectTask> tasks = collectJob.buildCollectSQLList(1);
+            Assertions.assertEquals(3, tasks.size());
+            Assertions.assertEquals(3, collectJob.buildCollectSQLList(128).size());
+            for (ExternalFullStatisticsCollectJob.CollectTask task : tasks) {
+                Assertions.assertEquals(List.of("c1", "c2", "c3", "par_col"), task.getColumnNames());
+                assertContains(task.getSql(), "WITH agg_cte AS (SELECT ", "FROM agg_cte", "hll_raw(`c1`)",
+                        "'" + task.getPartitionName() + "', 'c1', c0_0, c0_1, c0_2, c0_3, c0_4, c0_5 FROM agg_cte");
+                Assertions.assertFalse(task.getSql().contains("base_cte_table"));
+                Assertions.assertFalse(task.getSql().contains("GROUP BY"));
+            }
+            assertContains(tasks.toString(), "`par_col` = 0", "`par_col` = 1", "`par_col` = 2");
+        } finally {
+            Config.connector_table_analyze_collect_sql_shape = saved;
+        }
+    }
+
     @Test
     public void testExternalFullStatisticsBuildCollectSQLList() {
-        Database database = connectContext.getGlobalStateMgr().getMetadataMgr().getDb(connectContext, "hive0", "partitioned_db");
-        Table table =
-                connectContext.getGlobalStateMgr().getMetadataMgr().getTable(connectContext, "hive0", "partitioned_db", "t1");
+        // Column groups are a property of the cte shape; the agg shape scans every column at once.
+        String savedShape = Config.connector_table_analyze_collect_sql_shape;
+        Config.connector_table_analyze_collect_sql_shape = "cte";
+        try {
+            Database database = connectContext.getGlobalStateMgr().getMetadataMgr()
+                    .getDb(connectContext, "hive0", "partitioned_db");
+            Table table =
+                    connectContext.getGlobalStateMgr().getMetadataMgr().getTable(connectContext, "hive0", "partitioned_db", "t1");
 
-        ExternalFullStatisticsCollectJob collectJob = (ExternalFullStatisticsCollectJob)
-                StatisticsCollectJobFactory.buildExternalStatisticsCollectJob("hive0",
-                        database,
-                        table, null,
-                        Lists.newArrayList("c1", "c2", "c3", "par_col"),
-                        StatsConstants.AnalyzeType.FULL,
-                        StatsConstants.ScheduleType.ONCE,
-                        Maps.newHashMap());
-        // Columns are split into groups of max(2, parallelism), each group a self-contained single-scan CTE
-        // query, per partition. 4 columns / 2-per-scan = 2 groups x 3 partitions = 6 queries.
-        List<ExternalFullStatisticsCollectJob.CollectTask> collectSqlList = collectJob.buildCollectSQLList(1);
-        Assertions.assertEquals(6, collectSqlList.size());
-        // A large parallelism puts all 4 columns in one scan -> 1 group x 3 partitions = 3 queries.
-        Assertions.assertEquals(3, collectJob.buildCollectSQLList(128).size());
-        // parallelism 3 -> ceil(4/3)=2 groups x 3 partitions = 6 queries.
-        Assertions.assertEquals(6, collectJob.buildCollectSQLList(3).size());
-        for (ExternalFullStatisticsCollectJob.CollectTask task : collectSqlList) {
-            assertContains(task.getSql(), "WITH base_cte_table AS");
-            assertContains(task.getSql(), "FROM base_cte_table");
+            ExternalFullStatisticsCollectJob collectJob = (ExternalFullStatisticsCollectJob)
+                    StatisticsCollectJobFactory.buildExternalStatisticsCollectJob("hive0",
+                            database,
+                            table, null,
+                            Lists.newArrayList("c1", "c2", "c3", "par_col"),
+                            StatsConstants.AnalyzeType.FULL,
+                            StatsConstants.ScheduleType.ONCE,
+                            Maps.newHashMap());
+            // Columns are split into groups of max(2, parallelism), each group a self-contained single-scan CTE
+            // query, per partition. 4 columns / 2-per-scan = 2 groups x 3 partitions = 6 queries.
+            List<ExternalFullStatisticsCollectJob.CollectTask> collectSqlList = collectJob.buildCollectSQLList(1);
+            Assertions.assertEquals(6, collectSqlList.size());
+            // A large parallelism puts all 4 columns in one scan -> 1 group x 3 partitions = 3 queries.
+            Assertions.assertEquals(3, collectJob.buildCollectSQLList(128).size());
+            // parallelism 3 -> ceil(4/3)=2 groups x 3 partitions = 6 queries.
+            Assertions.assertEquals(6, collectJob.buildCollectSQLList(3).size());
+            for (ExternalFullStatisticsCollectJob.CollectTask task : collectSqlList) {
+                assertContains(task.getSql(), "WITH base_cte_table AS");
+                assertContains(task.getSql(), "FROM base_cte_table");
+            }
+            // All columns and all three partition predicates appear across the query list.
+            assertContains(collectSqlList.toString(), "c1", "c2", "c3", "par_col");
+            // An integer partition column compares against an unquoted literal: a quoted one makes this a
+            // string comparison, and the implicit cast resolving it can land on the column, where it defeats
+            // partition pruning and the file min/max filters (see ExternalFullStatisticsCollectJob#partitionEquals).
+            assertContains(collectSqlList.toString(), "`par_col` = 0", "`par_col` = 1", "`par_col` = 2");
+
+            database = connectContext.getGlobalStateMgr().getMetadataMgr().getDb(connectContext, "hive0", "tpch");
+            table = connectContext.getGlobalStateMgr().getMetadataMgr().getTable(connectContext, "hive0", "tpch", "region");
+            collectJob = (ExternalFullStatisticsCollectJob)
+                    StatisticsCollectJobFactory.buildExternalStatisticsCollectJob("hive0",
+                            database,
+                            table, null,
+                            Lists.newArrayList("r_regionkey", "r_name", "r_comment"),
+                            StatsConstants.AnalyzeType.FULL,
+                            StatsConstants.ScheduleType.ONCE,
+                            Maps.newHashMap());
+            // Unpartitioned table (1=1 predicate): 3 columns / 2-per-scan = 2 CTE queries.
+            collectSqlList = collectJob.buildCollectSQLList(1);
+            Assertions.assertEquals(2, collectSqlList.size());
+            // All 3 columns in one scan with a large parallelism.
+            Assertions.assertEquals(1, collectJob.buildCollectSQLList(128).size());
+            assertContains(collectSqlList.toString(), "r_regionkey", "r_name", "r_comment");
+            assertContains(collectSqlList.toString(), "1=1");
+            assertContains(collectSqlList.toString(), "WITH base_cte_table AS");
+
+            database = connectContext.getGlobalStateMgr().getMetadataMgr().getDb(connectContext, "hive0", "partitioned_db");
+            table = connectContext.getGlobalStateMgr().getMetadataMgr()
+                    .getTable(connectContext, "hive0", "partitioned_db", "t1_par_null");
+            collectJob = (ExternalFullStatisticsCollectJob)
+                    StatisticsCollectJobFactory.buildExternalStatisticsCollectJob("hive0",
+                            database,
+                            table, null,
+                            Lists.newArrayList("c1", "c2", "c3", "par_col", "par_date"),
+                            StatsConstants.AnalyzeType.FULL,
+                            StatsConstants.ScheduleType.ONCE,
+                            Maps.newHashMap());
+            // 5 columns / 2-per-scan = ceil(5/2)=3 groups x 6 partitions = 18 queries; all columns in one scan -> 6.
+            collectSqlList = collectJob.buildCollectSQLList(1);
+            Assertions.assertEquals(18, collectSqlList.size());
+            Assertions.assertEquals(6, collectJob.buildCollectSQLList(128).size());
+            assertContains(collectSqlList.toString(), "par_col=1/par_date=NULL");
+            assertContains(collectSqlList.toString(), "`par_col` = 1 AND `par_date` IS NULL");
+            assertContains(collectSqlList.toString(), "par_col=NULL/par_date=2020-01-03");
+            assertContains(collectSqlList.toString(), "`par_col` IS NULL AND `par_date` = '2020-01-03'");
+        } finally {
+            Config.connector_table_analyze_collect_sql_shape = savedShape;
         }
-        // All columns and all three partition predicates appear across the query list.
-        assertContains(collectSqlList.toString(), "c1", "c2", "c3", "par_col");
-        // An integer partition column compares against an unquoted literal: a quoted one makes this a
-        // string comparison, and the implicit cast resolving it can land on the column, where it defeats
-        // partition pruning and the file min/max filters (see ExternalFullStatisticsCollectJob#partitionEquals).
-        assertContains(collectSqlList.toString(), "`par_col` = 0", "`par_col` = 1", "`par_col` = 2");
-
-        database = connectContext.getGlobalStateMgr().getMetadataMgr().getDb(connectContext, "hive0", "tpch");
-        table = connectContext.getGlobalStateMgr().getMetadataMgr().getTable(connectContext, "hive0", "tpch", "region");
-        collectJob = (ExternalFullStatisticsCollectJob)
-                StatisticsCollectJobFactory.buildExternalStatisticsCollectJob("hive0",
-                        database,
-                        table, null,
-                        Lists.newArrayList("r_regionkey", "r_name", "r_comment"),
-                        StatsConstants.AnalyzeType.FULL,
-                        StatsConstants.ScheduleType.ONCE,
-                        Maps.newHashMap());
-        // Unpartitioned table (1=1 predicate): 3 columns / 2-per-scan = 2 CTE queries.
-        collectSqlList = collectJob.buildCollectSQLList(1);
-        Assertions.assertEquals(2, collectSqlList.size());
-        // All 3 columns in one scan with a large parallelism.
-        Assertions.assertEquals(1, collectJob.buildCollectSQLList(128).size());
-        assertContains(collectSqlList.toString(), "r_regionkey", "r_name", "r_comment");
-        assertContains(collectSqlList.toString(), "1=1");
-        assertContains(collectSqlList.toString(), "WITH base_cte_table AS");
-
-        database = connectContext.getGlobalStateMgr().getMetadataMgr().getDb(connectContext, "hive0", "partitioned_db");
-        table = connectContext.getGlobalStateMgr().getMetadataMgr()
-                .getTable(connectContext, "hive0", "partitioned_db", "t1_par_null");
-        collectJob = (ExternalFullStatisticsCollectJob)
-                StatisticsCollectJobFactory.buildExternalStatisticsCollectJob("hive0",
-                        database,
-                        table, null,
-                        Lists.newArrayList("c1", "c2", "c3", "par_col", "par_date"),
-                        StatsConstants.AnalyzeType.FULL,
-                        StatsConstants.ScheduleType.ONCE,
-                        Maps.newHashMap());
-        // 5 columns / 2-per-scan = ceil(5/2)=3 groups x 6 partitions = 18 queries; all columns in one scan -> 6.
-        collectSqlList = collectJob.buildCollectSQLList(1);
-        Assertions.assertEquals(18, collectSqlList.size());
-        Assertions.assertEquals(6, collectJob.buildCollectSQLList(128).size());
-        assertContains(collectSqlList.toString(), "par_col=1/par_date=NULL");
-        assertContains(collectSqlList.toString(), "`par_col` = 1 AND `par_date` IS NULL");
-        assertContains(collectSqlList.toString(), "par_col=NULL/par_date=2020-01-03");
-        assertContains(collectSqlList.toString(), "`par_col` IS NULL AND `par_date` = '2020-01-03'");
     }
 
     @Test
@@ -1775,53 +1815,60 @@ public class StatisticsCollectJobTest extends PlanTestNoneDBBase {
 
     @Test
     public void testExternalPaimonFullStatisticsBuildCollectSQL() {
-        // test partition
-        Database database =
-                connectContext.getGlobalStateMgr().getMetadataMgr().getDb(connectContext, "paimon0", "pmn_db1");
-        Table table =
-                connectContext.getGlobalStateMgr().getMetadataMgr().getTable(connectContext, "paimon0", "pmn_db1",
-                        "partitioned_table");
-        ExternalFullStatisticsCollectJob collectJob = (ExternalFullStatisticsCollectJob)
-                StatisticsCollectJobFactory.buildExternalStatisticsCollectJob("paimon0",
-                        database,
-                        table, null,
-                        Lists.newArrayList("pk", "d", "pt"),
-                        StatsConstants.AnalyzeType.FULL,
-                        StatsConstants.ScheduleType.ONCE,
-                        Maps.newHashMap());
-        // Columns split into groups of max(2, parallelism) per partition: 3 cols / 2-per-scan = 2 groups
-        // x 10 partitions = 20 queries.
-        List<ExternalFullStatisticsCollectJob.CollectTask> lists = collectJob.buildCollectSQLList(1);
-        Assertions.assertEquals(20, lists.size());
+        // Column groups are a property of the cte shape; the agg shape scans every column at once.
+        String savedShape = Config.connector_table_analyze_collect_sql_shape;
+        Config.connector_table_analyze_collect_sql_shape = "cte";
+        try {
+            // test partition
+            Database database =
+                    connectContext.getGlobalStateMgr().getMetadataMgr().getDb(connectContext, "paimon0", "pmn_db1");
+            Table table =
+                    connectContext.getGlobalStateMgr().getMetadataMgr().getTable(connectContext, "paimon0", "pmn_db1",
+                            "partitioned_table");
+            ExternalFullStatisticsCollectJob collectJob = (ExternalFullStatisticsCollectJob)
+                    StatisticsCollectJobFactory.buildExternalStatisticsCollectJob("paimon0",
+                            database,
+                            table, null,
+                            Lists.newArrayList("pk", "d", "pt"),
+                            StatsConstants.AnalyzeType.FULL,
+                            StatsConstants.ScheduleType.ONCE,
+                            Maps.newHashMap());
+            // Columns split into groups of max(2, parallelism) per partition: 3 cols / 2-per-scan = 2 groups
+            // x 10 partitions = 20 queries.
+            List<ExternalFullStatisticsCollectJob.CollectTask> lists = collectJob.buildCollectSQLList(1);
+            Assertions.assertEquals(20, lists.size());
 
-        //test partition is null
-        collectJob = (ExternalFullStatisticsCollectJob)
-                StatisticsCollectJobFactory.buildExternalStatisticsCollectJob("paimon0",
-                        database,
-                        table, Lists.newArrayList("pt=null"),
-                        Lists.newArrayList("pk", "d", "pt"),
-                        StatsConstants.AnalyzeType.FULL,
-                        StatsConstants.ScheduleType.ONCE,
-                        Maps.newHashMap());
-        // Single partition, 3 cols / 2-per-scan = 2 groups.
-        lists = collectJob.buildCollectSQLList(1);
-        Assertions.assertEquals(2, lists.size());
+            //test partition is null
+            collectJob = (ExternalFullStatisticsCollectJob)
+                    StatisticsCollectJobFactory.buildExternalStatisticsCollectJob("paimon0",
+                            database,
+                            table, Lists.newArrayList("pt=null"),
+                            Lists.newArrayList("pk", "d", "pt"),
+                            StatsConstants.AnalyzeType.FULL,
+                            StatsConstants.ScheduleType.ONCE,
+                            Maps.newHashMap());
+            // Single partition, 3 cols / 2-per-scan = 2 groups.
+            lists = collectJob.buildCollectSQLList(1);
+            Assertions.assertEquals(2, lists.size());
 
-        //test unpartitioned table
-        table = connectContext.getGlobalStateMgr().getMetadataMgr().getTable(connectContext, "paimon0", "pmn_db1",
-                "unpartitioned_table");
-        //test partition is null
-        collectJob = (ExternalFullStatisticsCollectJob)
-                StatisticsCollectJobFactory.buildExternalStatisticsCollectJob("paimon0",
-                        database,
-                        table, null,
-                        Lists.newArrayList("pk", "d"),
-                        StatsConstants.AnalyzeType.FULL,
-                        StatsConstants.ScheduleType.ONCE,
-                        Maps.newHashMap());
-        // Unpartitioned, 2 cols / 2-per-scan = 1 group.
-        lists = collectJob.buildCollectSQLList(1);
-        Assertions.assertEquals(1, lists.size());
+            //test unpartitioned table
+            table = connectContext.getGlobalStateMgr().getMetadataMgr().getTable(connectContext, "paimon0", "pmn_db1",
+                    "unpartitioned_table");
+            //test partition is null
+            collectJob = (ExternalFullStatisticsCollectJob)
+                    StatisticsCollectJobFactory.buildExternalStatisticsCollectJob("paimon0",
+                            database,
+                            table, null,
+                            Lists.newArrayList("pk", "d"),
+                            StatsConstants.AnalyzeType.FULL,
+                            StatsConstants.ScheduleType.ONCE,
+                            Maps.newHashMap());
+            // Unpartitioned, 2 cols / 2-per-scan = 1 group.
+            lists = collectJob.buildCollectSQLList(1);
+            Assertions.assertEquals(1, lists.size());
+        } finally {
+            Config.connector_table_analyze_collect_sql_shape = savedShape;
+        }
     }
 
     @Test

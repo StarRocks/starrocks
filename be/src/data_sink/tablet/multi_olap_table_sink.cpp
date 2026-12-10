@@ -33,6 +33,7 @@ Status MultiOlapTableSink::init(const TDataSink& sink, RuntimeState* state) {
 
 Status MultiOlapTableSink::prepare(RuntimeState* state) {
     for (auto& sink : _sinks) {
+        sink->set_update_immutable_partitions_inline();
         RETURN_IF_ERROR(sink->prepare(state));
     }
     return Status::OK();
@@ -93,7 +94,19 @@ bool MultiOlapTableSink::is_full() {
 
 Status MultiOlapTableSink::try_close(RuntimeState* state) {
     for (auto& sink : _sinks) {
-        RETURN_IF_ERROR(sink->try_close(state));
+        Status st = sink->try_close(state);
+        if (!st.ok()) {
+            // A sink that still owes the cancellation of its channels gives it once its partition request is done,
+            // in its try_close(): keep calling it, and keep the operator calling until then.
+            bool deferred = false;
+            for (auto& other : _sinks) {
+                if (other->is_close_deferred()) {
+                    WARN_IF_ERROR(other->try_close(state), "cancel the channels of a double-write sink");
+                    deferred |= other->is_close_deferred();
+                }
+            }
+            return deferred ? Status::OK() : st;
+        }
     }
     return Status::OK();
 }
@@ -115,10 +128,16 @@ bool MultiOlapTableSink::is_close_done() {
 }
 
 Status MultiOlapTableSink::close(RuntimeState* state, const Status& close_status) {
+    // Every sink is closed, so that a cancellation, or the failure of a sink, cancels the channels of all of them. A
+    // sink whose partition request still runs returns the cancellation at once and cancels its channels later.
+    Status first_error;
     for (auto& sink : _sinks) {
-        RETURN_IF_ERROR(sink->close(state, close_status));
+        Status st = sink->close(state, first_error.ok() ? close_status : first_error);
+        if (first_error.ok() && !st.ok()) {
+            first_error = std::move(st);
+        }
     }
-    return Status::OK();
+    return first_error;
 }
 
 RuntimeProfile* MultiOlapTableSink::profile() {

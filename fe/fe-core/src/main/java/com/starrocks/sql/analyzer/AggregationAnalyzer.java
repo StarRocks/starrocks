@@ -48,12 +48,15 @@ import com.starrocks.sql.ast.expression.IsNullPredicate;
 import com.starrocks.sql.ast.expression.LambdaFunctionExpr;
 import com.starrocks.sql.ast.expression.LikePredicate;
 import com.starrocks.sql.ast.expression.LiteralExpr;
+import com.starrocks.sql.ast.expression.MapExpr;
 import com.starrocks.sql.ast.expression.MatchExpr;
+import com.starrocks.sql.ast.expression.MultiInPredicate;
 import com.starrocks.sql.ast.expression.Parameter;
 import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.SubfieldExpr;
 import com.starrocks.sql.ast.expression.Subquery;
 import com.starrocks.sql.ast.expression.TimestampArithmeticExpr;
+import com.starrocks.sql.ast.expression.UserVariableExpr;
 import com.starrocks.sql.ast.expression.VariableExpr;
 
 import java.util.List;
@@ -187,6 +190,11 @@ public class AggregationAnalyzer {
             return node.getChildren().stream().allMatch(this::visit);
         }
 
+        @Override
+        public Boolean visitMapExpr(MapExpr node, Void context) {
+            return node.getChildren().stream().allMatch(this::visit);
+        }
+
         // only check lambda body here.
         @Override
         public Boolean visitLambdaFunctionExpr(LambdaFunctionExpr node, Void context) {
@@ -307,6 +315,13 @@ public class AggregationAnalyzer {
             return node.getChildren().stream().allMatch(this::visit);
         }
 
+        // (a, b) IN (subquery): the compared expressions are checked like the operand of a single-column IN, and
+        // the subquery like any other subquery.
+        @Override
+        public Boolean visitMultiInPredicate(MultiInPredicate node, Void context) {
+            return node.getChildren().stream().allMatch(this::visit);
+        }
+
         @Override
         public Boolean visitIsNullPredicate(IsNullPredicate node, Void context) {
             return visit(node.getChild(0));
@@ -363,6 +378,12 @@ public class AggregationAnalyzer {
 
         @Override
         public Boolean visitVariableExpr(VariableExpr node, Void context) {
+            return true;
+        }
+
+        // A user variable is evaluated once per statement during analysis, so it is a constant for every group.
+        @Override
+        public Boolean visitUserVariableExpr(UserVariableExpr node, Void context) {
             return true;
         }
 

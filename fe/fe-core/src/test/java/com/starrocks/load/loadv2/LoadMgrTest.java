@@ -39,8 +39,10 @@ import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.common.MetaNotFoundException;
 import com.starrocks.common.jmockit.Deencapsulation;
+import com.starrocks.persist.metablock.SRMetaBlockID;
 import com.starrocks.persist.metablock.SRMetaBlockReader;
 import com.starrocks.persist.metablock.SRMetaBlockReaderV2;
+import com.starrocks.persist.metablock.SRMetaBlockWriter;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.ast.BrokerDesc;
@@ -52,10 +54,26 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.io.File;
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadInfo;
+import java.lang.management.ThreadMXBean;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
+import java.util.stream.Collectors;
 
 public class LoadMgrTest {
     private LoadMgr loadManager;
@@ -501,5 +519,409 @@ public class LoadMgrTest {
         Assertions.assertEquals(0, idToLoadJob.size());
         Assertions.assertFalse(dbIdToLabelToLoadJobs.containsKey(dbId2));
         Assertions.assertEquals(0, dbIdToLabelToLoadJobs.size());
+    }
+
+    @Test
+    public void testGetLoadJobsWhileItsLabelGetsAnotherJob() {
+        LoadMgr loadMgr = new LoadMgr(null);
+        loadMgr.addLoadJob(newInsertLoadJob(1L, 100L, "same_label"));
+
+        assertScanSurvivesRegistrationToItsLabel(loadMgr, 100L, "same_label");
+    }
+
+    @Test
+    public void testGetLoadJobsFromImageWhileItsLabelGetsAnotherJob(@Mocked GlobalStateMgr globalStateMgr)
+            throws Exception {
+        LoadMgr source = new LoadMgr(new LoadJobScheduler());
+        LoadJob job = new InsertLoadJob("same_label", 100L, 1L, System.currentTimeMillis(), "", "", null);
+        job.id = 1L;
+        // an unfinished job is saved whatever label_keep_max_second is
+        job.state = JobState.LOADING;
+        source.addLoadJob(job);
+
+        LoadMgr loaded = deserializeFromFile(serializeToFile(source));
+        // the label's list is the one that loading the image made
+        assertJobIds(List.of(1L), loaded.getLoadJobsByDb(100L, "same_label", true));
+
+        assertScanSurvivesRegistrationToItsLabel(loaded, 100L, "same_label");
+    }
+
+    // Adds a job to the label while getLoadJobs is scanning that label's list, as an INSERT that registers without the
+    // write lock does. The label has job 1 only. The scan returns what the list held when it reached it.
+    private static void assertScanSurvivesRegistrationToItsLabel(LoadMgr loadMgr, long dbId, String label) {
+        LabelReadHookJob scanned = new LabelReadHookJob(1001L, dbId, label);
+        LoadJob registered = newInsertLoadJob(1002L, dbId, label);
+        loadMgr.addLoadJob(scanned);
+        scanned.runAtLabelRead(1, () -> loadMgr.addLoadJob(registered));
+
+        assertJobIds(List.of(1L, 1001L), loadMgr.getLoadJobs(label));
+        Assertions.assertTrue(scanned.ran());
+        assertJobIds(List.of(1L, 1001L, 1002L), loadMgr.getLoadJobs(label));
+    }
+
+    @Test
+    public void testAddLoadJobWhileLastJobOfItsDatabaseIsRemovedAtFirstLabelRead() {
+        // addLoadJob reads the label at least once, so this removal runs
+        Assertions.assertTrue(addWhileLastOtherJobOfLabelIsRemoved(1));
+    }
+
+    @Test
+    public void testAddLoadJobWhileLastJobOfItsLabelIsRemovedAtSecondLabelRead() {
+        // The old addLoadJob read the label again between checking that the label had a list and getting the list, and
+        // the removal there made it throw NullPointerException. addLoadJob now reads the label once, so the removal does
+        // not run.
+        addWhileLastOtherJobOfLabelIsRemoved(2);
+    }
+
+    // Removes the label's only other job at the given read of the label by addLoadJob, which drops the label and the
+    // database from dbIdToLabelToLoadJobs while the job is being added. Both indexes then hold the added job, and the
+    // other job only if the removal did not run. Returns whether the removal ran.
+    private static boolean addWhileLastOtherJobOfLabelIsRemoved(int labelRead) {
+        LoadMgr loadMgr = new LoadMgr(null);
+        LoadJob finished = newInsertLoadJob(1L, 100L, "reused_label");
+        finished.state = JobState.FINISHED;
+        loadMgr.addLoadJob(finished);
+
+        LabelReadHookJob added = new LabelReadHookJob(2L, 100L, "reused_label");
+        added.runAtLabelRead(labelRead, () -> removeLoadJob(loadMgr, finished));
+        loadMgr.addLoadJob(added);
+        // a read under the read lock must not run the removal, which takes the write lock
+        added.runAtLabelRead(0, null);
+
+        boolean removed = added.ran();
+        if (removed) {
+            assertListed(loadMgr, 100L, "reused_label", added);
+            Assertions.assertNull(loadMgr.getLoadJob(finished.getId()));
+        } else {
+            assertListed(loadMgr, 100L, "reused_label", finished, added);
+        }
+        return removed;
+    }
+
+    @Test
+    public void testRemoveOldLoadJobWhileAnExpiredJobIsReplayed() throws Exception {
+        // the first job of its database, and a job of a database that another label keeps in dbIdToLabelToLoadJobs
+        removeOldLoadJobOnceReplayedJobIsInIdToLoadJob(false);
+        removeOldLoadJobOnceReplayedJobIsInIdToLoadJob(true);
+    }
+
+    // A finished job, such as one that failover copies from another cluster, is replayed without the write lock and has
+    // expired by then. The cleanup finds the jobs to remove in idToLoadJob, so a cleanup on another thread starts right
+    // after the job goes in there, and the replay goes on once that cleanup has finished or waits for it. The cleanup
+    // removes the job, so the job must be in neither index at the end: a label entry left without the job in idToLoadJob
+    // stays until the FE restarts, since no later cleanup finds it.
+    private static void removeOldLoadJobOnceReplayedJobIsInIdToLoadJob(boolean dbHasAnotherLabel) throws Exception {
+        LoadMgr loadMgr = new LoadMgr(null);
+        PutHookMap idToLoadJob = new PutHookMap();
+        Deencapsulation.setField(loadMgr, "idToLoadJob", idToLoadJob);
+        LoadJob loading = newInsertLoadJob(1L, 100L, "loading_label");
+        loading.state = JobState.LOADING;
+        if (dbHasAnotherLabel) {
+            loadMgr.addLoadJob(loading);
+        }
+
+        LoadJob replayed = newInsertLoadJob(2L, 100L, "expired_label");
+        replayed.state = JobState.FINISHED;
+        replayed.finishTimestamp = System.currentTimeMillis() - (Config.label_keep_max_second + 60) * 1000L;
+        FutureTask<Void> cleanup = new FutureTask<>(loadMgr::removeOldLoadJob, null);
+        Thread cleanupThread = new Thread(cleanup);
+        idToLoadJob.runAfterPut(replayed.getId(), () -> {
+            cleanupThread.start();
+            awaitDoneOrBlockedByCurrentThread(cleanupThread);
+        });
+        loadMgr.replayCreateLoadJob(replayed);
+        Assertions.assertTrue(idToLoadJob.ran());
+        cleanup.get(30, TimeUnit.SECONDS);
+
+        Assertions.assertNull(loadMgr.getLoadJob(replayed.getId()));
+        Assertions.assertTrue(loadMgr.getLoadJobsByDb(100L, "expired_label", true).isEmpty());
+        if (dbHasAnotherLabel) {
+            assertListed(loadMgr, 100L, "loading_label", loading);
+        } else {
+            Map<Long, Map<String, List<LoadJob>>> dbIdToLabelToLoadJobs =
+                    Deencapsulation.getField(loadMgr, "dbIdToLabelToLoadJobs");
+            Assertions.assertFalse(dbIdToLabelToLoadJobs.containsKey(100L));
+        }
+    }
+
+    // Waits until the thread has finished or waits for a lock that the current thread holds, such as the one that
+    // ConcurrentHashMap.compute holds on the entry it computes.
+    private static void awaitDoneOrBlockedByCurrentThread(Thread thread) {
+        ThreadMXBean threads = ManagementFactory.getThreadMXBean();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (thread.getState() != Thread.State.TERMINATED) {
+            ThreadInfo info = threads.getThreadInfo(thread.getId());
+            if (info != null && info.getLockOwnerId() == Thread.currentThread().getId()) {
+                return;
+            }
+            Assertions.assertTrue(System.nanoTime() < deadline, "the cleanup neither finished nor waited for the replay");
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+        }
+    }
+
+    @Test
+    public void testJobListedUnderItsLabelIsFoundById() {
+        LoadMgr loadMgr = new LoadMgr(null);
+        LoadJob first = newInsertLoadJob(1L, 100L, "same_label");
+        loadMgr.addLoadJob(first);
+        // A query can list the jobs of a label and then look one up by its id, as information_schema.loads does for a
+        // JOB_ID. The label's list looks up every job it has each time jobs go into it, which is when a scan can see them.
+        IdCheckingList list = new IdCheckingList(loadMgr, first);
+        Map<Long, Map<String, List<LoadJob>>> dbIdToLabelToLoadJobs =
+                Deencapsulation.getField(loadMgr, "dbIdToLabelToLoadJobs");
+        dbIdToLabelToLoadJobs.get(100L).put("same_label", list);
+
+        LoadJob second = newInsertLoadJob(2L, 100L, "same_label");
+        loadMgr.addLoadJob(second);
+        Assertions.assertEquals(1, list.checks());
+        Assertions.assertEquals(List.of(), list.notFoundById());
+        assertListed(loadMgr, 100L, "same_label", first, second);
+    }
+
+    @Test
+    public void testLoadImageWithSeveralJobsUnderALabel(@Mocked GlobalStateMgr globalStateMgr) throws Exception {
+        // the INSERTs of a transaction under one label, out of id order and with a job of another label between them,
+        // and the same label in another database
+        List<LoadJob> imageJobs = List.of(newLoadingJob(3L, 100L, "txn_label"), newLoadingJob(1L, 100L, "txn_label"),
+                newLoadingJob(4L, 100L, "other_label"), newLoadingJob(2L, 100L, "txn_label"),
+                newLoadingJob(5L, 200L, "txn_label"));
+        // written in this order, as saveLoadJobsV2JsonFormat writes the jobs it saves
+        UtFrameUtils.PseudoImage image = new UtFrameUtils.PseudoImage();
+        SRMetaBlockWriter writer = image.getImageWriter().getBlockWriter(SRMetaBlockID.LOAD_MGR, 1 + imageJobs.size());
+        writer.writeInt(imageJobs.size());
+        for (LoadJob job : imageJobs) {
+            writer.writeJson(job);
+        }
+        writer.close();
+
+        LoadMgr loaded = deserializeFromFile(image);
+        assertListedInOrder(loaded, 100L, "txn_label", 3L, 1L, 2L);
+        assertListedInOrder(loaded, 100L, "other_label", 4L);
+        assertListedInOrder(loaded, 200L, "txn_label", 5L);
+        Map<Long, LoadJob> loadedIdToLoadJob = Deencapsulation.getField(loaded, "idToLoadJob");
+        Assertions.assertEquals(5, loadedIdToLoadJob.size());
+    }
+
+    // an unfinished job, which the image keeps whatever label_keep_max_second is
+    private static LoadJob newLoadingJob(long id, long dbId, String label) throws Exception {
+        LoadJob job = new InsertLoadJob(label, dbId, 1L, System.currentTimeMillis(), "", "", null);
+        job.id = id;
+        job.state = JobState.LOADING;
+        return job;
+    }
+
+    // The label lists the jobs with these ids in this order, and idToLoadJob has the same job objects.
+    private static void assertListedInOrder(LoadMgr loadMgr, long dbId, String label, Long... ids) {
+        List<LoadJob> listed = loadMgr.getLoadJobsByDb(dbId, label, true);
+        Assertions.assertEquals(Arrays.asList(ids), listed.stream().map(LoadJob::getId).collect(Collectors.toList()));
+        for (LoadJob job : listed) {
+            Assertions.assertSame(job, loadMgr.getLoadJob(job.getId()));
+        }
+    }
+
+    @Test
+    public void testConcurrentAddAndRemoveKeepEveryJob() throws Exception {
+        LoadMgr loadMgr = new LoadMgr(null);
+        ExecutorService executor = Executors.newFixedThreadPool(3);
+        try {
+            for (int round = 0; round < 2000; round++) {
+                long dbId = 10_000L + 3L * round;
+                long jobId = 10L * round;
+
+                // two adds to a label while its only job is removed, which empties the label and the database unless an
+                // add gets there first
+                LoadJob finished = newInsertLoadJob(jobId + 1, dbId, "race_label");
+                finished.state = JobState.FINISHED;
+                LoadJob first = newInsertLoadJob(jobId + 2, dbId, "race_label");
+                LoadJob second = newInsertLoadJob(jobId + 3, dbId, "race_label");
+                loadMgr.addLoadJob(finished);
+                runAtOnce(executor, () -> loadMgr.addLoadJob(first), () -> loadMgr.addLoadJob(second),
+                        () -> removeLoadJob(loadMgr, finished));
+                assertListed(loadMgr, dbId, "race_label", first, second);
+                Assertions.assertNull(loadMgr.getLoadJob(finished.getId()));
+
+                // the first two adds to a database, under different labels
+                long emptyDbId = dbId + 1;
+                LoadJob firstOfA = newInsertLoadJob(jobId + 4, emptyDbId, "label_a");
+                LoadJob firstOfB = newInsertLoadJob(jobId + 5, emptyDbId, "label_b");
+                runAtOnce(executor, () -> loadMgr.addLoadJob(firstOfA), () -> loadMgr.addLoadJob(firstOfB));
+                assertListed(loadMgr, emptyDbId, "label_a", firstOfA);
+                assertListed(loadMgr, emptyDbId, "label_b", firstOfB);
+
+                // adds to two labels while the only job of one of them is removed, which empties that label but not the
+                // database
+                long twoLabelDbId = dbId + 2;
+                LoadJob finishedOfA = newInsertLoadJob(jobId + 6, twoLabelDbId, "label_a");
+                finishedOfA.state = JobState.FINISHED;
+                LoadJob keptOfB = newInsertLoadJob(jobId + 7, twoLabelDbId, "label_b");
+                LoadJob addedToA = newInsertLoadJob(jobId + 8, twoLabelDbId, "label_a");
+                LoadJob addedToB = newInsertLoadJob(jobId + 9, twoLabelDbId, "label_b");
+                loadMgr.addLoadJob(finishedOfA);
+                loadMgr.addLoadJob(keptOfB);
+                runAtOnce(executor, () -> loadMgr.addLoadJob(addedToA), () -> loadMgr.addLoadJob(addedToB),
+                        () -> removeLoadJob(loadMgr, finishedOfA));
+                assertListed(loadMgr, twoLabelDbId, "label_a", addedToA);
+                assertListed(loadMgr, twoLabelDbId, "label_b", keptOfB, addedToB);
+                Assertions.assertNull(loadMgr.getLoadJob(finishedOfA.getId()));
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    // Runs the tasks at the same time, each on its own thread, and rethrows what any of them threw, such as a
+    // NullPointerException.
+    private static void runAtOnce(ExecutorService executor, Runnable... tasks) throws Exception {
+        CyclicBarrier start = new CyclicBarrier(tasks.length);
+        List<Future<?>> futures = new ArrayList<>();
+        for (Runnable task : tasks) {
+            futures.add(executor.submit(() -> {
+                start.await();
+                task.run();
+                return null;
+            }));
+        }
+        for (Future<?> future : futures) {
+            future.get(30, TimeUnit.SECONDS);
+        }
+    }
+
+    // The label lists exactly these jobs, and idToLoadJob has each of them.
+    private static void assertListed(LoadMgr loadMgr, long dbId, String label, LoadJob... jobs) {
+        assertJobIds(Arrays.stream(jobs).map(LoadJob::getId).collect(Collectors.toList()),
+                loadMgr.getLoadJobsByDb(dbId, label, true));
+        for (LoadJob job : jobs) {
+            Assertions.assertSame(job, loadMgr.getLoadJob(job.getId()));
+        }
+    }
+
+    // The jobs have exactly the expected ids, each once.
+    private static void assertJobIds(List<Long> expectedIds, List<LoadJob> jobs) {
+        Assertions.assertEquals(expectedIds.stream().sorted().collect(Collectors.toList()),
+                jobs.stream().map(LoadJob::getId).sorted().collect(Collectors.toList()));
+    }
+
+    private static InsertLoadJob newInsertLoadJob(long id, long dbId, String label) {
+        InsertLoadJob job = new InsertLoadJob();
+        job.id = id;
+        job.dbId = dbId;
+        job.label = label;
+        return job;
+    }
+
+    private static void removeLoadJob(LoadMgr loadMgr, LoadJob job) {
+        Deencapsulation.invoke(loadMgr, "writeLock");
+        try {
+            Deencapsulation.invoke(loadMgr, "unprotectedRemoveJobReleatedMeta", job);
+        } finally {
+            Deencapsulation.invoke(loadMgr, "writeUnlock");
+        }
+    }
+
+    // idToLoadJob that runs an action right after a chosen job goes into it
+    private static class PutHookMap extends ConcurrentHashMap<Long, LoadJob> {
+        private long hookedId;
+        private Runnable action;
+        private boolean ran;
+
+        void runAfterPut(long id, Runnable action) {
+            this.hookedId = id;
+            this.action = action;
+        }
+
+        // whether the action has run
+        boolean ran() {
+            return ran;
+        }
+
+        @Override
+        public LoadJob put(Long id, LoadJob job) {
+            LoadJob previous = super.put(id, job);
+            if (action != null && id == hookedId) {
+                Runnable toRun = action;
+                action = null;
+                toRun.run();
+                ran = true;
+            }
+            return previous;
+        }
+    }
+
+    // A label's list that, each time jobs go into it, looks up in idToLoadJob every job it has.
+    private static class IdCheckingList extends CopyOnWriteArrayList<LoadJob> {
+        private final LoadMgr loadMgr;
+        private final List<Long> notFoundById = new ArrayList<>();
+        private int checks;
+
+        IdCheckingList(LoadMgr loadMgr, LoadJob... jobs) {
+            super(jobs);
+            this.loadMgr = loadMgr;
+        }
+
+        @Override
+        public boolean add(LoadJob job) {
+            boolean added = super.add(job);
+            check();
+            return added;
+        }
+
+        @Override
+        public boolean addAll(Collection<? extends LoadJob> jobs) {
+            boolean added = super.addAll(jobs);
+            check();
+            return added;
+        }
+
+        private void check() {
+            checks++;
+            for (LoadJob job : this) {
+                if (loadMgr.getLoadJob(job.getId()) != job) {
+                    notFoundById.add(job.getId());
+                }
+            }
+        }
+
+        int checks() {
+            return checks;
+        }
+
+        // the ids of the jobs it had that idToLoadJob did not have at a check
+        List<Long> notFoundById() {
+            return notFoundById;
+        }
+    }
+
+    // Runs an action at the n-th read of its label, to place the action at a chosen point of an add or a scan.
+    private static class LabelReadHookJob extends InsertLoadJob {
+        private int readsLeft;
+        private Runnable action;
+        private boolean ran;
+
+        LabelReadHookJob(long id, long dbId, String label) {
+            this.id = id;
+            this.dbId = dbId;
+            this.label = label;
+        }
+
+        void runAtLabelRead(int read, Runnable action) {
+            this.readsLeft = read;
+            this.action = action;
+        }
+
+        // whether the action has run
+        boolean ran() {
+            return ran;
+        }
+
+        @Override
+        public String getLabel() {
+            if (action != null && --readsLeft == 0) {
+                Runnable toRun = action;
+                action = null;
+                toRun.run();
+                ran = true;
+            }
+            return label;
+        }
     }
 }

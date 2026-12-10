@@ -59,6 +59,18 @@ public interface TxnStateChangeCallback {
     void beforeAborted(TransactionState txnState) throws TransactionException;
 
     /**
+     * this interface is executed instead of afterCommitted or afterAborted after beforeCommitted or beforeAborted
+     * returned, when the transaction gives up the status change, for example because the edit log could not be
+     * written, or when this callback left the registry while the status changed, as a stopped routine load job does.
+     * A callback that keeps a resource from its before method to its after method must release it here.
+     *
+     * @param txnState
+     * @param targetStatus the status the transaction was changing to, COMMITTED or ABORTED
+     */
+    default void onStateTransformAbandoned(TransactionState txnState, TransactionStatus targetStatus) {
+    }
+
+    /**
      * update globalStateMgr of job which has related txn after transaction has been committed
      *
      * @param txnState

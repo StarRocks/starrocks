@@ -113,4 +113,10 @@ StatusOr<roaring::Roaring> evaluate_delete_survivors_to_bitmap(
         const DisjunctivePredicates& delete_predicates, const Schema& schema,
         const std::vector<std::unique_ptr<ColumnIterator>>& column_iterators_by_cid, const roaring::Roaring& candidate);
 
+// Sorting key of a predicate column when predicate late materialization reorders the columns: the evaluate time
+// per filtered-out row, evaluate_ns / (1 - selectivity). Lower goes first. A cheap predicate that filters a bit less
+// thus goes before an expensive one that filters a bit more, since the first column is evaluated on every row.
+// A predicate that filters nothing goes last.
+double predicate_column_order_score(double evaluate_ns, double selectivity);
+
 } // namespace starrocks

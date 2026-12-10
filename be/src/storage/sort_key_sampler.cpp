@@ -512,9 +512,9 @@ StatusOr<SortKeySamples> sample_sort_key_from_segment_data(Segment& segment, con
             g_sort_key_sampling_data_page_fallback_total << 1;
             return SortKeySamples{};
         }
-        if (sort_key_schema.field(i)->type()->type() == TYPE_CHAR) {
-            ChunkHelper::padding_char_column(segment_schema, *sort_key_schema.field(i), column);
-        }
+        // CHAR values stay as the page decoder returns them, cut at the first NUL. Segment bounds and
+        // tablet range bounds are read back in that form too, so a sample padded to the schema width
+        // would sort after a bound it equals and could become a boundary that collapses once read back.
     }
     chunk->set_num_rows(static_cast<size_t>(num_ordinals));
 
