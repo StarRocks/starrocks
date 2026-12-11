@@ -187,6 +187,13 @@ public:
 
     const RowsetMetaSharedPtr& rowset_meta() const { return _rowset_meta; }
 
+<<<<<<< HEAD
+=======
+    std::shared_ptr<DeltaColumnGroupLoader> new_dcg_loader() const;
+
+    StatusOr<bool> has_delta_column_groups() const;
+
+>>>>>>> approved-change
     std::vector<SegmentSharedPtr>& segments() { return _segments; }
 
     std::vector<SegmentSharedPtr> get_segments() override { return _segments; }

@@ -200,6 +200,30 @@ Status Rowset::init() {
     return Status::OK();
 }
 
+<<<<<<< HEAD
+=======
+std::shared_ptr<DeltaColumnGroupLoader> Rowset::new_dcg_loader() const {
+    return std::make_shared<LocalDeltaColumnGroupLoader>(_kvstore);
+}
+
+StatusOr<bool> Rowset::has_delta_column_groups() const {
+    if (_kvstore == nullptr) return false;
+    for (uint32_t segment_id = 0; segment_id < num_segments(); ++segment_id) {
+        DeltaColumnGroupList dcgs;
+        if (_keys_type == PRIMARY_KEYS) {
+            RETURN_IF_ERROR(TabletMetaManager::scan_delta_column_group(_kvstore, _rowset_meta->tablet_id(),
+                                                                       _rowset_meta->get_rowset_seg_id() + segment_id,
+                                                                       0, INT64_MAX, &dcgs));
+        } else {
+            RETURN_IF_ERROR(TabletMetaManager::scan_delta_column_group(_kvstore, _rowset_meta->tablet_id(), rowset_id(),
+                                                                       segment_id, 0, INT64_MAX, &dcgs));
+        }
+        if (!dcgs.empty()) return true;
+    }
+    return false;
+}
+
+>>>>>>> approved-change
 StatusOr<std::shared_ptr<Segment>> Rowset::_load_segment(int32_t idx, const TabletSchemaCSPtr& schema,
                                                          std::shared_ptr<FileSystem>& fs,
                                                          const FooterPointerPB* partial_rowset_footer,
@@ -874,7 +898,7 @@ Status Rowset::get_segment_iterators(const Schema& schema, const RowsetReadOptio
     seg_options.rowsetid = rowset_meta()->rowset_id();
 
     // Use _kvstore to ensure we access the correct metadata store for this rowset
-    seg_options.dcg_loader = std::make_shared<LocalDeltaColumnGroupLoader>(_kvstore);
+    seg_options.dcg_loader = new_dcg_loader();
     if (options.short_key_ranges_option != nullptr) { // logical split.
         seg_options.short_key_ranges = options.short_key_ranges_option->short_key_ranges;
     }

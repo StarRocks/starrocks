@@ -14,6 +14,12 @@
 
 #include "exec/pipeline/scan/olap_scan_operator.h"
 
+#include <cstdlib>
+#include <map>
+
+#include "base/testutil/assert.h"
+#include "base/utility/defer_op.h"
+#include "column/chunk_factory.h"
 #include "common/util/table_metrics.h"
 #include "compute_env/global_dict/fragment_dict_state.h"
 #include "compute_env/query/fragment_runtime_state.h"
@@ -23,10 +29,19 @@
 #include "exec/pipeline/scan/olap_chunk_source.h"
 #include "exec/pipeline/scan/olap_scan_prepare_operator.h"
 #include "exec_primitive/pipeline/scan/scan_morsel.h"
+#include "exec_primitive/runtime_filter/runtime_filter_probe.h"
 #include "gtest/gtest.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
+#include "storage/chunk_helper.h"
+#include "storage/delta_column_group.h"
+#include "storage/index/inverted/builtin/bm25_scoring.h"
 #include "storage/query/olap_fixed_morsel_queue.h"
+#include "storage/rowset/rowset_factory.h"
+#include "storage/rowset/rowset_writer.h"
+#include "storage/rowset/rowset_writer_context.h"
+#include "storage/storage_engine.h"
+#include "storage/tablet_manager.h"
 #include "storage/tablet_schema_helper.h"
 
 namespace starrocks::pipeline {
@@ -238,6 +253,187 @@ TEST_F(OlapScanOperatorTest, sample_counters_report_their_own_statistic) {
     expect_sample_counter(profile, "SampleBuildHistogramCount", TUnit::UNIT, 555);
 
     scan_node.close(&_runtime_state);
+}
+
+TEST_F(OlapScanOperatorTest, bm25_prepare_uses_visible_primary_key_column) {
+    constexpr int64_t kBaseVersion = 2;
+    constexpr int64_t kUpdatedVersion = 3;
+    constexpr uint32_t kApplyTimeoutMs = 10000;
+    constexpr int32_t kKeyColumn = 0;
+    constexpr int32_t kDocColumn = 1;
+    constexpr int32_t kUntouchedColumn = 2;
+    constexpr SlotId kKeySlot = 0;
+    constexpr SlotId kDocSlot = 1;
+    constexpr SlotId kScoreSlot = 2;
+    auto* engine = StorageEngine::instance();
+    TCreateTabletReq request;
+    request.tablet_id = rand();
+    request.__set_version(1);
+    request.tablet_schema.schema_hash = rand();
+    request.tablet_schema.short_key_column_count = 1;
+    request.tablet_schema.keys_type = TKeysType::PRIMARY_KEYS;
+    request.tablet_schema.storage_type = TStorageType::COLUMN;
+    for (const auto& [name, type] : {std::pair{"pk", TPrimitiveType::BIGINT},
+                                     {"doc", TPrimitiveType::VARCHAR},
+                                     {"untouched", TPrimitiveType::INT}}) {
+        TColumn column;
+        column.column_name = name;
+        column.__set_is_key(column.column_name == "pk");
+        column.column_type.type = type;
+        if (type == TPrimitiveType::VARCHAR) column.column_type.__set_len(255);
+        request.tablet_schema.columns.push_back(column);
+    }
+    TOlapTableIndex index;
+    index.__set_index_id(1);
+    index.__set_index_name("gin_doc");
+    index.__set_columns({"doc"});
+    index.__set_index_type(TIndexType::GIN);
+    index.__set_common_properties({{"imp_lib", "builtin"}});
+    index.__set_index_properties({{"parser", "english"}, {"index_options", "docs_and_freqs"}});
+    request.tablet_schema.__set_indexes({index});
+    ASSERT_OK(engine->create_tablet(request));
+    auto tablet = engine->tablet_manager()->get_tablet(request.tablet_id, false);
+    ASSERT_NE(nullptr, tablet);
+    DeferOp drop_tablet([&] { EXPECT_OK(engine->tablet_manager()->drop_tablet(tablet->tablet_id())); });
+
+    auto write_rowset = [&](const std::vector<std::string>& docs, bool partial) -> StatusOr<RowsetSharedPtr> {
+        RowsetWriterContext context;
+        context.rowset_id = engine->next_rowset_id();
+        context.tablet_id = tablet->tablet_id();
+        context.tablet_schema_hash = tablet->schema_hash();
+        context.rowset_path_prefix = tablet->schema_hash_path();
+        context.rowset_state = COMMITTED;
+        context.segments_overlap = NONOVERLAPPING;
+        context.tablet_schema = tablet->tablet_schema();
+        if (partial) {
+            context.referenced_column_ids = {kKeyColumn, kDocColumn};
+            context.full_tablet_schema = tablet->tablet_schema();
+            context.tablet_schema = TabletSchema::create(context.full_tablet_schema, context.referenced_column_ids);
+            context.is_partial_update = true;
+            context.partial_update_mode = PartialUpdateMode::COLUMN_UPDATE_MODE;
+        }
+        std::unique_ptr<RowsetWriter> writer;
+        RETURN_IF_ERROR(RowsetFactory::create_rowset_writer(context, &writer));
+        auto chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(context.tablet_schema), docs.size());
+        for (size_t row = 0; row < docs.size(); ++row) {
+            chunk->get_column_raw_ptr_by_index(kKeyColumn)->append_datum(Datum(static_cast<int64_t>(row)));
+            chunk->get_column_raw_ptr_by_index(kDocColumn)->append_datum(Datum(Slice(docs[row])));
+            if (!partial) chunk->get_column_raw_ptr_by_index(kUntouchedColumn)->append_datum(Datum(int32_t{0}));
+        }
+        RETURN_IF_ERROR(writer->flush_chunk(*chunk));
+        ASSIGN_OR_RETURN(auto rowset, writer->build());
+        rowset->set_schema(tablet->tablet_schema());
+        return rowset;
+    };
+    const std::vector<std::string> base_docs = {"apple", "banana banana", "cherry"};
+    const std::vector<std::string> updated_docs = {"apple apple apple", "apple", "cherry"};
+    ASSIGN_OR_ABORT(auto base, write_rowset(base_docs, false));
+    ASSERT_OK(tablet->rowset_commit(kBaseVersion, base, kApplyTimeoutMs));
+    ASSIGN_OR_ABORT(auto update, write_rowset({updated_docs[0], updated_docs[1]}, true));
+    ASSERT_OK(tablet->rowset_commit(kUpdatedVersion, update, kApplyTimeoutMs));
+    DeltaColumnGroupList dcgs;
+    ASSERT_OK(base->new_dcg_loader()->load(
+            TabletSegmentId{tablet->tablet_id(), base->rowset_meta()->get_rowset_seg_id()}, kUpdatedVersion, &dcgs));
+    ASSERT_EQ(1, dcgs.size());
+    ASSERT_EQ(kUpdatedVersion, dcgs[0]->version());
+    ASSERT_EQ(1, dcgs[0]->relative_column_files().size());
+    EXPECT_TRUE(dcgs[0]->relative_column_files()[0].ends_with(".cols"));
+    ASSERT_OK(FileSystem::Default()->path_exists(dcgs[0]->column_files(tablet->schema_hash_path())[0]));
+
+    for (const auto& [name, type] :
+         {std::pair{"pk", TYPE_BIGINT}, {"doc", TYPE_VARCHAR}, {"__bm25_score", TYPE_DOUBLE}}) {
+        TSlotDescriptor slot;
+        slot.__set_id(_thrift_tbl.slotDescriptors.size());
+        slot.__set_parent(1);
+        slot.__set_slotType(TypeDescriptor(type).to_thrift());
+        slot.__set_colName(name);
+        slot.__set_isMaterialized(true);
+        slot.__set_isNullable(false);
+        _thrift_tbl.slotDescriptors.push_back(slot);
+    }
+    _thrift_tbl.tupleDescriptors.front().__set_tableId(_thrift_tbl.tableDescriptors.front().id);
+    ASSERT_OK(DescriptorTbl::create(&_runtime_state, &_object_pool, _thrift_tbl, &_tbl, _chunk_size));
+    _runtime_state.set_desc_tbl(_tbl);
+    _runtime_state.set_exec_env(ExecEnv::GetInstance());
+    _runtime_state.set_chunk_size(_chunk_size);
+    _runtime_state.init_instance_mem_tracker();
+    FragmentRuntimeState fragment_runtime_state;
+    _runtime_state.set_fragment_runtime_state(&fragment_runtime_state);
+    _tnode.__set_limit(-1);
+    _tnode.olap_scan_node.__set_tuple_id(1);
+    _tnode.olap_scan_node.__set_is_preaggregation(true);
+    TBM25ColumnQuery column_query;
+    column_query.__set_column_id("doc");
+    column_query.__set_query("apple");
+    TBM25SearchOptions bm25;
+    bm25.__set_enable(true);
+    bm25.__set_columns({column_query});
+    bm25.__set_score_column_name("__bm25_score");
+    bm25.__set_score_slot_id(kScoreSlot);
+    bm25.__set_k1(1.2);
+    bm25.__set_b(0.75);
+    bm25.__set_topk(0);
+    _tnode.olap_scan_node.__set_bm25_search_options(bm25);
+    OlapScanNode scan_node(&_object_pool, _tnode, *_tbl);
+    DeferOp close_node([&] { scan_node.close(&_runtime_state); });
+    auto scan_ctx_factory =
+            std::make_shared<OlapScanContextFactory>(&scan_node, 1, false, false, std::move(_chunk_buffer_limiter));
+    auto scan_ctx = scan_ctx_factory->get_or_create(0);
+    RuntimeFilterProbeCollector runtime_filters;
+    ASSERT_OK(scan_ctx->parse_conjuncts(&_runtime_state, {}, &runtime_filters, 0));
+    OlapScanOperatorFactory scan_operator_factory(1, &scan_node, scan_ctx_factory);
+    auto scan_operator = std::make_shared<OlapScanOperator>(&scan_operator_factory, 1, 0, 1, &scan_node, scan_ctx);
+
+    for (int64_t version : {kBaseVersion, kUpdatedVersion}) {
+        SCOPED_TRACE(version);
+        TScanRange scan_range;
+        scan_range.internal_scan_range.__set_tablet_id(tablet->tablet_id());
+        scan_range.internal_scan_range.__set_schema_hash(std::to_string(tablet->schema_hash()));
+        scan_range.internal_scan_range.__set_version(std::to_string(version));
+        ASSIGN_OR_ABORT(auto rowsets, OlapScanNode::capture_tablet_rowsets(tablet, &scan_range.internal_scan_range));
+        DeferOp release_rowsets([&] { Rowset::release_readers(rowsets); });
+        auto morsel = std::make_unique<ScanMorsel>(1, scan_range);
+        morsel->set_delta_rowsets(std::vector<BaseRowsetSharedPtr>(rowsets.begin(), rowsets.end()));
+        auto chunk_source = scan_operator->create_chunk_source(std::move(morsel), 0);
+        auto* source = down_cast<OlapChunkSource*>(chunk_source.get());
+        DeferOp close_source([&] { source->close(&_runtime_state); });
+        auto* previous_dcg_timer = source->_runtime_profile->get_counter("GetDeltaColumnGroup");
+        const int64_t previous_dcg_ns = previous_dcg_timer == nullptr ? 0 : previous_dcg_timer->value();
+        ASSERT_OK(source->prepare(&_runtime_state));
+        const auto& stats = source->_params.bm25_stats;
+        ASSERT_NE(nullptr, stats);
+        EXPECT_EQ(base_docs.size(), stats->N);
+        EXPECT_EQ(std::vector<std::string>{"apple"}, stats->terms);
+        const bool updated = version == kUpdatedVersion;
+        EXPECT_NEAR(updated ? 5.0 / 3 : 4.0 / 3, stats->avgdl, 1e-9);
+        ASSERT_EQ(1, stats->idf.size());
+        EXPECT_NEAR(bm25_idf(3, updated ? 2 : 1), stats->idf[0], 1e-9);
+        auto* dcg_timer = source->_runtime_profile->get_counter("GetDeltaColumnGroup");
+        ASSERT_NE(nullptr, dcg_timer);
+        EXPECT_EQ(TUnit::TIME_NS, dcg_timer->type());
+        EXPECT_GT(dcg_timer->value(), previous_dcg_ns);
+
+        const auto& expected_docs = updated ? updated_docs : base_docs;
+        std::map<int64_t, double> scores;
+        while (true) {
+            ChunkPtr chunk;
+            auto status = source->_read_chunk(&_runtime_state, &chunk);
+            if (status.is_end_of_file()) break;
+            ASSERT_OK(status);
+            for (size_t row = 0; row < chunk->num_rows(); ++row) {
+                auto key = chunk->get_column_by_slot_id(kKeySlot)->get(row).get_int64();
+                ASSERT_GE(key, 0);
+                ASSERT_LT(static_cast<size_t>(key), expected_docs.size());
+                EXPECT_EQ(expected_docs[key], chunk->get_column_by_slot_id(kDocSlot)->get(row).get_slice().to_string());
+                scores.emplace(key, chunk->get_column_by_slot_id(kScoreSlot)->get(row).get_double());
+            }
+        }
+        ASSERT_EQ(base_docs.size(), scores.size());
+        EXPECT_NEAR(bm25_term(updated ? 3 : 1, updated ? 3 : 1, stats->idf[0], *stats), scores.at(0), 1e-9);
+        EXPECT_NEAR(updated ? bm25_term(1, 1, stats->idf[0], *stats) : 0, scores.at(1), 1e-9);
+        EXPECT_DOUBLE_EQ(0, scores.at(2));
+        EXPECT_GT(scores.at(0), scores.at(1));
+    }
 }
 
 } // namespace starrocks::pipeline

@@ -54,6 +54,16 @@
 #include "storage/chunk_helper.h"
 #include "storage/column_predicate_rewriter.h"
 #include "storage/flat_json_metrics.h"
+<<<<<<< HEAD
+=======
+#include "storage/index/inverted/builtin/bm25_stats_provider.h"
+#include "storage/index/inverted/builtin/builtin_inverted_index_iterator.h"
+#include "storage/index/inverted/builtin/builtin_inverted_reader.h"
+#include "storage/index/inverted/inverted_index_option.h"
+#include "storage/lake/column_mode_partial_update_handler.h"
+#include "storage/lake/direct_read_location_provider.h"
+#include "storage/lake/foreign_id.h"
+>>>>>>> approved-change
 #include "storage/lake/rowset.h"
 #include "storage/lake/table_schema_service.h"
 #include "storage/lake/tablet.h"
@@ -65,6 +75,11 @@
 #include "storage/query/split_morsel_queue_builder.h"
 #include "storage/query/split_scan_morsel.h"
 #include "storage/rowset/rowid_range_option.h"
+<<<<<<< HEAD
+=======
+#include "storage/rowset/segment.h"
+#include "storage/rowset/segment_options.h"
+>>>>>>> approved-change
 #include "storage/rowset/short_key_range_option.h"
 #include "storage/storage_env.h"
 #include "storage/virtual_column_utils.h"
@@ -678,6 +693,44 @@ Status LakeDataSource::init_reader_params(const std::vector<OlapScanRange*>& key
     return Status::OK();
 }
 
+<<<<<<< HEAD
+=======
+Status LakeDataSource::_init_bm25_stats() {
+    if (_params.bm25_search_option == nullptr || !_params.bm25_search_option->enable) {
+        return Status::OK();
+    }
+    // The tablet-local statistics use all rowsets visible at this version, including
+    // column-mode updates, regardless of the morsel's row ID range.
+    OlapReaderStatistics phase1_stats;
+    DeferOp update_dcg_timer(
+            [&] { COUNTER_UPDATE(_get_delta_column_group_timer, phase1_stats.get_delta_column_group_ns); });
+    SegmentReadOptions opts;
+    opts.tablet_schema = _tablet_schema;
+    opts.tablet_id = _tablet.id();
+    opts.version = _tablet.version();
+    opts.lake_io_opts = _params.lake_io_opts;
+    opts.stats = &phase1_stats;
+    opts.is_cancelled = &_runtime_state->cancelled_ref();
+    if (_tablet_schema->keys_type() == PRIMARY_KEYS) {
+        opts.dcg_loader = std::make_shared<lake::LakeDeltaColumnGroupLoader>(_tablet.metadata());
+    }
+    std::vector<SegmentSharedPtr> segments;
+    for (const auto& rowset : lake::Rowset::get_rowsets(_provider->tablet_manager(), _tablet.metadata())) {
+        ASSIGN_OR_RETURN(auto segs, rowset->get_segments_checked(opts.lake_io_opts, opts.stats, opts.is_cancelled));
+        if (opts.dcg_loader) {
+            opts.rowset_id = rowset->id();
+            RETURN_IF_ERROR(resolve_bm25_pk_segments(*_params.bm25_search_option, opts, &segs));
+        }
+        segments.insert(segments.end(), segs.begin(), segs.end());
+    }
+    RETURN_IF_CANCELLED(_runtime_state);
+    ASSIGN_OR_RETURN(_params.bm25_stats,
+                     build_tablet_bm25_stats(*_tablet_schema, *_params.bm25_search_option, segments,
+                                             _params.lake_io_opts, _params.use_page_cache, &phase1_stats));
+    return Status::OK();
+}
+
+>>>>>>> approved-change
 Status LakeDataSource::init_tablet_reader(RuntimeState* runtime_state, bool use_prepared_state) {
     const TLakeScanNode& thrift_lake_scan_node = _provider->_t_lake_scan_node;
     // output columns of `this` OlapScanner, i.e, the final output columns of `get_chunk`.
