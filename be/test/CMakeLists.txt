@@ -170,6 +170,7 @@ set(EXEC_FILES
         ./base/auth/auth_info_test.cpp
         ./service/service_be/http_auth_response_test.cpp
         ./service/service_be/internal_service_test.cpp
+        ./service/service_be/start_failure_test.cpp
         )
 
 if (NOT APPLE)
