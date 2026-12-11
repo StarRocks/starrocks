@@ -246,18 +246,6 @@ void start_be(const std::vector<StorePath>& paths, bool as_cn) {
     EXIT_START_IF_ERROR(init_storage_env(runtime_env, platform_env, compute_env.get()));
     LOG(INFO) << process_name << " start step " << start_step++ << ": storage env init successfully";
 
-<<<<<<< HEAD
-=======
-#ifndef __APPLE__
-    std::unique_ptr<ThreadPool> snapshot_file_syncer_thread_pool;
-    std::unique_ptr<ThreadPool> snapshot_file_reader_thread_pool;
-    EXIT_START_IF_ERROR(init_snapshot_file_syncer_thread_pool(&snapshot_file_syncer_thread_pool,
-                                                              &snapshot_file_reader_thread_pool));
-    LOG(INFO) << process_name << " start step " << start_step++
-              << ": snapshot file syncer thread pool init successfully";
-#endif
-
->>>>>>> 2760de6f070... [BugFix][RB-2523] Exit a failed BE start without running static destructors (#73337)
     auto data_workflows_env = std::make_unique<DataWorkflowsEnv>();
     DataWorkflowsEnvOptions data_workflows_env_options;
     data_workflows_env_options.exec_env = exec_env;
