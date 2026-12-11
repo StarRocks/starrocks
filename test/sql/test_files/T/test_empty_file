@@ -13,30 +13,30 @@ shell: ${storage_cli} cp --force ./sql/test_files/avro_format/primitive_empty.av
 desc files(
     "path" = "${storage_root}/test_files/empty_file/${uuid0}/basic_type_empty.parquet",
     "format" = "parquet",
-    ${storage_props});
+    ${storage_sql_props});
 select * from files(
     "path" = "${storage_root}/test_files/empty_file/${uuid0}/basic_type_empty.parquet",
     "format" = "parquet",
-    ${storage_props});
+    ${storage_sql_props});
 
 -- orc
 desc files(
     "path" = "${storage_root}/test_files/empty_file/${uuid0}/basic_type_empty.orc",
     "format" = "orc",
-    ${storage_props});
+    ${storage_sql_props});
 select * from files(
     "path" = "${storage_root}/test_files/empty_file/${uuid0}/basic_type_empty.orc",
     "format" = "orc",
-    ${storage_props});
+    ${storage_sql_props});
 
 -- avro
 desc files(
     "path" = "${storage_root}/test_files/empty_file/${uuid0}/primitive_empty.avro",
     "format" = "avro",
-    ${storage_props});
+    ${storage_sql_props});
 select * from files(
     "path" = "${storage_root}/test_files/empty_file/${uuid0}/primitive_empty.avro",
     "format" = "avro",
-    ${storage_props});
+    ${storage_sql_props});
 
 shell: ${storage_cli} rm -rf ${storage_root}/test_files/empty_file/${uuid0}/ > /dev/null

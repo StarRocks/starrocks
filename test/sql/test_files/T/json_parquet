@@ -8,19 +8,19 @@ shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/json.parquet ${
 
 select * from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
-    ${storage_props},
+    ${storage_sql_props},
     "format" = "parquet");
 
 create table t1 as select * from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
-    ${storage_props},
+    ${storage_sql_props},
     "format" = "parquet");
 desc t1;
 
 create table t2 (id bigint, array_col array<varchar(100)>);
 insert into t2 select * from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
-    ${storage_props},
+    ${storage_sql_props},
     "format" = "parquet");
 select * from t2;
 

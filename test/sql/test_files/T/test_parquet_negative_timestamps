@@ -14,7 +14,7 @@ set time_zone = "UTC";
 insert into imported select * from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/negative_timestamps.parquet",
     "format" = "parquet",
-    ${storage_props});
+    ${storage_sql_props});
 [ORDER]select * from imported order by id;
 [ORDER]select id, cast(local_ms as date), cast(local_us as date), cast(local_ns as date),
     cast(utc_ms as date), cast(utc_us as date), cast(utc_ns as date) from imported order by id;
@@ -24,7 +24,7 @@ set time_zone = "Asia/Shanghai";
 insert into imported select * from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/negative_timestamps.parquet",
     "format" = "parquet",
-    ${storage_props});
+    ${storage_sql_props});
 [ORDER]select * from imported order by id;
 [ORDER]select id, cast(local_ms as date), cast(local_us as date), cast(local_ns as date),
     cast(utc_ms as date), cast(utc_us as date), cast(utc_ns as date) from imported order by id;
@@ -34,7 +34,7 @@ set time_zone = "America/Los_Angeles";
 insert into imported select * from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/negative_timestamps.parquet",
     "format" = "parquet",
-    ${storage_props});
+    ${storage_sql_props});
 [ORDER]select * from imported order by id;
 [ORDER]select id, cast(local_ms as date), cast(local_us as date), cast(local_ns as date),
     cast(utc_ms as date), cast(utc_us as date), cast(utc_ns as date) from imported order by id;

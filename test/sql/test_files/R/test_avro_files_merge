@@ -20,7 +20,7 @@ shell: ${storage_cli} cp --force ./sql/test_files/avro_format/user2.avro ${stora
 desc files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/user1.avro",
     "format" = "avro",
-    ${storage_props});
+    ${storage_sql_props});
 -- result:
 id	int	YES
 name	varchar(1048576)	YES
@@ -31,7 +31,7 @@ extra	varchar(1048576)	YES
 select * from files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/user1.avro",
     "format" = "avro",
-    ${storage_props});
+    ${storage_sql_props});
 -- result:
 1	Alice	{"address":"123 Main St","email":"alice@example.com"}	VIP user
 2	Charlie	{"address":"456 Elm St","email":"charlie@example.com"}	None
@@ -41,7 +41,7 @@ select * from files(
 desc files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/user2.avro",
     "format" = "avro",
-    ${storage_props});
+    ${storage_sql_props});
 -- result:
 id	bigint	YES
 name	varchar(1048576)	YES
@@ -51,7 +51,7 @@ info	struct<`age` int(11), `email` varchar(1048576)>	YES
 select * from files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/user2.avro",
     "format" = "avro",
-    ${storage_props});
+    ${storage_sql_props});
 -- result:
 3	Bob	{"age":30,"email":"bob@example.com"}
 -- !result
@@ -60,7 +60,7 @@ select * from files(
 desc files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/user*.avro",
     "format" = "avro",
-    ${storage_props});
+    ${storage_sql_props});
 -- result:
 id	bigint	YES
 name	varchar(1048576)	YES
@@ -71,7 +71,7 @@ extra	varchar(1048576)	YES
 select * from files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/user*.avro",
     "format" = "avro",
-    ${storage_props})
+    ${storage_sql_props})
 order by id;
 -- result:
 [REGEX].*Column: extra is not found in file: .*user2.avro.* Consider setting 'fill_mismatch_column_with' = 'null' property.*
@@ -80,7 +80,7 @@ order by id;
 select * from files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/user*.avro",
     "format" = "avro",
-    ${storage_props},
+    ${storage_sql_props},
     "fill_mismatch_column_with" = "null")
 order by id;
 -- result:

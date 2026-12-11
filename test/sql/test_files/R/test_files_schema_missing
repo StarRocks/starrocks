@@ -13,7 +13,7 @@ shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/basic_type.parq
 select k2, nonexistent from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    ${storage_props},
+    ${storage_sql_props},
     "fill_mismatch_column_with" = "null",
     "schema" = "k2 INT, nonexistent VARCHAR(64)")
 order by k2 limit 3;
@@ -24,7 +24,7 @@ order by k2 limit 3;
 select nonexistent from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    ${storage_props},
+    ${storage_sql_props},
     "schema" = "nonexistent VARCHAR(64)");
 -- result:
 [REGEX].*Column: nonexistent is not found.*
@@ -37,7 +37,7 @@ shell: ${storage_cli} cp --force ./sql/test_files/orc_format/struct_mix.snappy.o
 select col_struct.c_int from files(
     "path" = "${storage_root}/test_files/orc_format/${uuid0}/*",
     "format" = "orc",
-    ${storage_props},
+    ${storage_sql_props},
     "schema" = "col_struct STRUCT<c_int INT, c_missing BIGINT>");
 -- result:
 [REGEX].*not found struct subfield c_missing.*

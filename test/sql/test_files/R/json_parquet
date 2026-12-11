@@ -17,7 +17,7 @@ shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/json.parquet ${
 -- !result
 select * from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
-    ${storage_props},
+    ${storage_sql_props},
     "format" = "parquet");
 -- result:
 1	["a", "b"]
@@ -25,7 +25,7 @@ select * from files(
 -- !result
 create table t1 as select * from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
-    ${storage_props},
+    ${storage_sql_props},
     "format" = "parquet");
 -- result:
 -- !result
@@ -39,7 +39,7 @@ create table t2 (id bigint, array_col array<varchar(100)>);
 -- !result
 insert into t2 select * from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
-    ${storage_props},
+    ${storage_sql_props},
     "format" = "parquet");
 -- result:
 -- !result

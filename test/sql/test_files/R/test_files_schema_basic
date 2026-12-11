@@ -13,7 +13,7 @@ shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/basic_type.parq
 select k2, k7 from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    ${storage_props},
+    ${storage_sql_props},
     "schema" = "k2 INT, k7 VARCHAR(64)")
 order by k2 limit 3;
 -- result:
@@ -28,7 +28,7 @@ shell: ${storage_cli} cp --force ./sql/test_files/orc_format/basic_type.orc ${st
 select k2, k7 from files(
     "path" = "${storage_root}/test_files/orc_format/${uuid0}/*",
     "format" = "orc",
-    ${storage_props},
+    ${storage_sql_props},
     "schema" = "k2 BIGINT, k7 STRING")
 order by k2 limit 3;
 -- result:
@@ -43,7 +43,7 @@ shell: ${storage_cli} cp --force ./sql/test_files/avro_format/primitive.avro ${s
 select count(*) from files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
     "format" = "avro",
-    ${storage_props},
+    ${storage_sql_props},
     "schema" = "int_field INT");
 -- result:
 1
@@ -57,7 +57,7 @@ select aaa, bbb from files(
     "path" = "${storage_root}/test_files/csv_format/${uuid0}/*",
     "format" = "csv",
     "csv.column_separator" = ",",
-    ${storage_props},
+    ${storage_sql_props},
     "schema" = "aaa BIGINT, bbb VARCHAR(64)")
 order by aaa limit 3;
 -- result:

@@ -7,15 +7,15 @@ shell: ${storage_cli} cp --force ./sql/test_files/csv_format/basic2.csv ${storag
 select path, size, is_dir from files(
     "path" = "${storage_root}/test_files/list_files/${uuid0}/*",
     "list_files_only" = "true",
-    ${storage_props});
+    ${storage_sql_props});
 select path, size, is_dir from files(
     "path" = "${storage_root}/test_files/list_files/${uuid0}/*/*",
     "list_files_only" = "true",
-    ${storage_props});
+    ${storage_sql_props});
 select path, size, is_dir from files(
     "path" = "${storage_root}/test_files/list_files/${uuid0}/xxxxxx",
     "list_files_only" = "true",
-    ${storage_props});
+    ${storage_sql_props});
 
 -- test list recursively
 shell: ${storage_cli} mkdir ${storage_root}/test_files/list_files/${uuid0}/parquet >/dev/null || echo "exit 0" >/dev/null
@@ -31,42 +31,42 @@ select path, size, is_dir from files(
     "path" = "${storage_root}/test_files/list_files/${uuid0}/",
     "list_files_only" = "true",
     "list_recursively" = "false",
-    ${storage_props});
+    ${storage_sql_props});
 select path, size, is_dir from files(
     "path" = "${storage_root}/test_files/list_files/${uuid0}/",
     "list_files_only" = "true",
     "list_recursively" = "true",
-    ${storage_props});
+    ${storage_sql_props});
 select path, size, is_dir from files(
     "path" = "${storage_root}/test_files/list_files/${uuid0}/*",
     "list_files_only" = "true",
     "list_recursively" = "false",
-    ${storage_props});
+    ${storage_sql_props});
 select path, size, is_dir from files(
     "path" = "${storage_root}/test_files/list_files/${uuid0}/*",
     "list_files_only" = "true",
     "list_recursively" = "true",
-    ${storage_props});
+    ${storage_sql_props});
 select path, size, is_dir from files(
     "path" = "${storage_root}/test_files/list_files/${uuid0}/*/*",
     "list_files_only" = "true",
     "list_recursively" = "false",
-    ${storage_props});
+    ${storage_sql_props});
 select path, size, is_dir from files(
     "path" = "${storage_root}/test_files/list_files/${uuid0}/*/*",
     "list_files_only" = "true",
     "list_recursively" = "true",
-    ${storage_props});
+    ${storage_sql_props});
 select path, size, is_dir from files(
     "path" = "${storage_root}/test_files/list_files/${uuid0}/orc*",
     "list_files_only" = "true",
     "list_recursively" = "false",
-    ${storage_props});
+    ${storage_sql_props});
 select path, size, is_dir from files(
     "path" = "${storage_root}/test_files/list_files/${uuid0}/orc*",
     "list_files_only" = "true",
     "list_recursively" = "true",
-    ${storage_props});
+    ${storage_sql_props});
 
 
 shell: ${storage_cli} rm -rf ${storage_root}/test_files/list_files/${uuid0}/ > /dev/null

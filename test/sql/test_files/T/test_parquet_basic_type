@@ -9,19 +9,19 @@ shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/basic_type.parq
 desc files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    ${storage_props});
+    ${storage_sql_props});
 
 select * from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    ${storage_props});
+    ${storage_sql_props});
 select k2 + 1, k2 + k3 from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    ${storage_props});
+    ${storage_sql_props});
 select K3 * 2, K5 from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    ${storage_props});
+    ${storage_sql_props});
 
 shell: ${storage_cli} rm -rf ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null

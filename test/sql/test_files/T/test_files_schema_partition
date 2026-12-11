@@ -10,7 +10,7 @@ shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/basic_type.parq
 select k2, k7, dt, region from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*/*/*",
     "format" = "parquet",
-    ${storage_props},
+    ${storage_sql_props},
     "columns_from_path" = "dt,region",
     "schema" = "k2 BIGINT, k7 VARCHAR(64)")
 order by k2 limit 3;
@@ -19,7 +19,7 @@ order by k2 limit 3;
 select * from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*/*/*",
     "format" = "parquet",
-    ${storage_props},
+    ${storage_sql_props},
     "columns_from_path" = "dt,region",
     "schema" = "dt BIGINT, k7 VARCHAR(64)");
 

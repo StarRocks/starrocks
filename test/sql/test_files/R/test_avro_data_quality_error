@@ -14,7 +14,7 @@ shell: ${storage_cli} cp --force ./sql/test_files/avro_format/user.avro ${storag
 desc files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
     "format" = "avro",
-    ${storage_props});
+    ${storage_sql_props});
 -- result:
 id	bigint	YES
 name	varchar(1048576)	YES
@@ -23,7 +23,7 @@ name	varchar(1048576)	YES
 select * from files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
     "format" = "avro",
-    ${storage_props});
+    ${storage_sql_props});
 -- result:
 1001	Alice
 2147483648	Bob
@@ -39,7 +39,7 @@ insert into t1
 select * from files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
     "format" = "avro",
-    ${storage_props});
+    ${storage_sql_props});
 -- result:
 [REGEX].*Insert has filtered data.*
 -- !result
@@ -61,7 +61,7 @@ insert into t1 properties("max_filter_ratio" = "1")
 select * from files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
     "format" = "avro",
-    ${storage_props});
+    ${storage_sql_props});
 -- result:
 -- !result
 
@@ -79,7 +79,7 @@ insert into t1 properties("strict_mode" = "false")
 select * from files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
     "format" = "avro",
-    ${storage_props});
+    ${storage_sql_props});
 -- result:
 -- !result
 

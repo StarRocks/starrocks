@@ -18,7 +18,7 @@ shell: ${storage_cli} cp --force ./sql/test_files/avro_format/complex.avro ${sto
 desc files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
     "format" = "avro",
-    ${storage_props});
+    ${storage_sql_props});
 -- result:
 record_field	struct<`id` int(11), `name` varchar(1048576)>	YES
 enum_field	varchar(1048576)	YES
@@ -30,7 +30,7 @@ fixed_field	varbinary(16)	YES
 select * from files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
     "format" = "avro",
-    ${storage_props});
+    ${storage_sql_props});
 -- result:
 {"id":1,"name":"avro"}	HEARTS	["one","two","three"]	{"a":1,"b":2}	100	abababababababab
 -- !result

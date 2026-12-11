@@ -20,10 +20,10 @@ shell: ${storage_cli} cp --force ./sql/test_files/csv_format/basic2.csv ${storag
 0
 
 -- !result
-create table t1 as select * from files("path" = "${storage_root}/test_files/csv_format/${uuid0}/*", ${storage_props}, "format" = "csv", "csv.column_separator" = ",", "csv.row_delimiter" = "\n");
+create table t1 as select * from files("path" = "${storage_root}/test_files/csv_format/${uuid0}/*", ${storage_sql_props}, "format" = "csv", "csv.column_separator" = ",", "csv.row_delimiter" = "\n");
 -- result:
 -- !result
-select * from files("path" = "${storage_root}/test_files/csv_format/${uuid0}/*", ${storage_props}, "format" = "csv", "csv.column_separator" = ",", "csv.row_delimiter" = "\n");
+select * from files("path" = "${storage_root}/test_files/csv_format/${uuid0}/*", ${storage_sql_props}, "format" = "csv", "csv.column_separator" = ",", "csv.row_delimiter" = "\n");
 -- result:
 4	Tom	30.4	1
 5	Jerry	40.8	0
@@ -31,7 +31,7 @@ select * from files("path" = "${storage_root}/test_files/csv_format/${uuid0}/*",
 2	Andy	21.3	0
 3	Joke	22.4	1
 -- !result
-select $3 + 1, $2 from files("path" = "${storage_root}/test_files/csv_format/${uuid0}/*", ${storage_props}, "format" = "csv", "csv.column_separator" = ",", "csv.row_delimiter" = "\n");
+select $3 + 1, $2 from files("path" = "${storage_root}/test_files/csv_format/${uuid0}/*", ${storage_sql_props}, "format" = "csv", "csv.column_separator" = ",", "csv.row_delimiter" = "\n");
 -- result:
 31.4	Tom
 41.8	Jerry
@@ -46,7 +46,7 @@ $2	varchar(1048576)	YES	true	None
 $3	decimal(38,9)	YES	false	None	
 $4	boolean	YES	false	None	
 -- !result
-desc files("path" = "${storage_root}/test_files/csv_format/${uuid0}/*", ${storage_props}, "format" = "csv", "csv.column_separator" = ",", "csv.row_delimiter" = "\n");
+desc files("path" = "${storage_root}/test_files/csv_format/${uuid0}/*", ${storage_sql_props}, "format" = "csv", "csv.column_separator" = ",", "csv.row_delimiter" = "\n");
 -- result:
 $1	bigint	YES
 $2	varchar(1048576)	YES

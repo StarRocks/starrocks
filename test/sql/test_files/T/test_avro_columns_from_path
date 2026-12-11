@@ -10,12 +10,12 @@ shell: ${storage_cli} cp --force ./sql/test_files/avro_format/primitive.avro ${s
 desc files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/*/*",
     "format" = "avro",
-    ${storage_props},
+    ${storage_sql_props},
     "columns_from_path" = "dt");
 select dt, int_field from files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/*/*",
     "format" = "avro",
-    ${storage_props},
+    ${storage_sql_props},
     "columns_from_path" = "dt");
 
 shell: ${storage_cli} rm -rf ${storage_root}/test_files/avro_format/${uuid0}/ > /dev/null

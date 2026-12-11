@@ -9,7 +9,7 @@ select a, b from files(
     "path" = "${storage_root}/test_files/csv_format/${uuid0}/wide/*",
     "format" = "csv",
     "csv.column_separator" = ",",
-    ${storage_props},
+    ${storage_sql_props},
     "schema" = "a BIGINT, b VARCHAR(64)")
 order by a limit 3;
 
@@ -22,7 +22,7 @@ select a, b, c, d, e from files(
     "path" = "${storage_root}/test_files/csv_format/${uuid0}/narrow/*",
     "format" = "csv",
     "csv.column_separator" = ",",
-    ${storage_props},
+    ${storage_sql_props},
     "fill_mismatch_column_with" = "null",
     "schema" = "a BIGINT, b VARCHAR(32), c DOUBLE, d VARCHAR(32), e VARCHAR(32)")
 order by a;
@@ -34,7 +34,7 @@ shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/basic_type.parq
 select `K2` from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    ${storage_props},
+    ${storage_sql_props},
     "fill_mismatch_column_with" = "null",
     "schema" = "`K2` BIGINT")
 limit 3;

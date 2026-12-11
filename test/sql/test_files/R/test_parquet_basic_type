@@ -18,7 +18,7 @@ shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/basic_type.parq
 desc files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    ${storage_props});
+    ${storage_sql_props});
 -- result:
 k1	boolean	YES
 k2	int	YES
@@ -32,7 +32,7 @@ k8	double	YES
 select * from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    ${storage_props});
+    ${storage_sql_props});
 -- result:
 0	1	2	3.20	2024-10-01	2024-10-01 12:12:12	a	4.3
 1	11	12	13.20	2024-10-02	2024-10-02 13:13:13	b	14.3
@@ -40,7 +40,7 @@ select * from files(
 select k2 + 1, k2 + k3 from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    ${storage_props});
+    ${storage_sql_props});
 -- result:
 2	3
 12	23
@@ -48,7 +48,7 @@ select k2 + 1, k2 + k3 from files(
 select K3 * 2, K5 from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    ${storage_props});
+    ${storage_sql_props});
 -- result:
 4	2024-10-01
 24	2024-10-02

@@ -13,28 +13,28 @@ shell: ${storage_cli} mkdir ${storage_root}/test_files/parquet_format/${uuid0} >
 insert into files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/",
     "format" = "parquet",
-    ${storage_props})
+    ${storage_sql_props})
 select cast(1 as bigint) as K1;
 -- result:
 -- !result
 desc files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    ${storage_props});
+    ${storage_sql_props});
 -- result:
 K1	bigint	YES
 -- !result
 select k1 from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    ${storage_props});
+    ${storage_sql_props});
 -- result:
 1
 -- !result
 select K1 from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    ${storage_props});
+    ${storage_sql_props});
 -- result:
 1
 -- !result
@@ -45,7 +45,7 @@ insert into t1
 select k1 from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    ${storage_props});
+    ${storage_sql_props});
 -- result:
 -- !result
 select * from t1;
@@ -59,7 +59,7 @@ insert into t1
 select K1 from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    ${storage_props});
+    ${storage_sql_props});
 -- result:
 -- !result
 select * from t1;

@@ -10,34 +10,34 @@ shell: ${storage_cli} cp --force ./sql/test_files/avro_format/user2.avro ${stora
 desc files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/user1.avro",
     "format" = "avro",
-    ${storage_props});
+    ${storage_sql_props});
 select * from files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/user1.avro",
     "format" = "avro",
-    ${storage_props});
+    ${storage_sql_props});
 
 desc files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/user2.avro",
     "format" = "avro",
-    ${storage_props});
+    ${storage_sql_props});
 select * from files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/user2.avro",
     "format" = "avro",
-    ${storage_props});
+    ${storage_sql_props});
 
 desc files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/user*.avro",
     "format" = "avro",
-    ${storage_props});
+    ${storage_sql_props});
 select * from files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/user*.avro",
     "format" = "avro",
-    ${storage_props})
+    ${storage_sql_props})
 order by id;
 select * from files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/user*.avro",
     "format" = "avro",
-    ${storage_props},
+    ${storage_sql_props},
     "fill_mismatch_column_with" = "null")
 order by id;
 

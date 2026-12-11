@@ -11,39 +11,39 @@ shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/basic_type_k2k5
 desc files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/basic_type.parquet",
     "format" = "parquet",
-    ${storage_props});
+    ${storage_sql_props});
 desc files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/basic_type_k2k5k7.parquet",
     "format" = "parquet",
-    ${storage_props});
+    ${storage_sql_props});
 
 select * from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/basic_type.parquet",
     "format" = "parquet",
-    ${storage_props});
+    ${storage_sql_props});
 select * from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/basic_type_k2k5k7.parquet",
     "format" = "parquet",
-    ${storage_props});
+    ${storage_sql_props});
 
 select * from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
     "fill_mismatch_column_with" = "null",
     "auto_detect_sample_files" = "2",
-    ${storage_props});
+    ${storage_sql_props});
 select k2, k5, k7 from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
     "fill_mismatch_column_with" = "null",
     "auto_detect_sample_files" = "2",
-    ${storage_props});
+    ${storage_sql_props});
 select k1, k3, k8 from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
     "fill_mismatch_column_with" = "null",
     "auto_detect_sample_files" = "2",
-    ${storage_props});
+    ${storage_sql_props});
 
 -- column mismatch
 select * from files(
@@ -51,6 +51,6 @@ select * from files(
     "format" = "parquet",
     "fill_mismatch_column_with" = "none",
     "auto_detect_sample_files" = "2",
-    ${storage_props});
+    ${storage_sql_props});
 
 shell: ${storage_cli} rm -rf ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null

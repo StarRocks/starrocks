@@ -63,7 +63,7 @@ def resolve(backend="oss", bucket="", access_key="", secret_key="", endpoint="",
     if backend == "local":
         root = (root_override or DEFAULT_LOCAL_ROOT).rstrip("/")
         catalog_props = {}
-        # `${storage_props}` is spliced into a property list, so it can never
+        # `${storage_sql_props}` is spliced into a property list, so it can never
         # be empty; a filesystem has no credentials, so use an inert property.
         sql_props = '"aws.s3.use_instance_profile" = "false"'
     else:

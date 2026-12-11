@@ -22,7 +22,7 @@ set time_zone = "UTC";
 insert into imported select * from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/negative_timestamps.parquet",
     "format" = "parquet",
-    ${storage_props});
+    ${storage_sql_props});
 -- result:
 -- !result
 [ORDER]select * from imported order by id;
@@ -61,7 +61,7 @@ set time_zone = "Asia/Shanghai";
 insert into imported select * from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/negative_timestamps.parquet",
     "format" = "parquet",
-    ${storage_props});
+    ${storage_sql_props});
 -- result:
 -- !result
 [ORDER]select * from imported order by id;
@@ -100,7 +100,7 @@ set time_zone = "America/Los_Angeles";
 insert into imported select * from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/negative_timestamps.parquet",
     "format" = "parquet",
-    ${storage_props});
+    ${storage_sql_props});
 -- result:
 -- !result
 [ORDER]select * from imported order by id;

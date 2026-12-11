@@ -18,7 +18,7 @@ shell: ${storage_cli} cp --force ./sql/test_files/avro_format/logical.avro ${sto
 desc files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
     "format" = "avro",
-    ${storage_props});
+    ${storage_sql_props});
 -- result:
 decimal_bytes	decimal(10,2)	YES
 decimal_fixed	decimal(10,2)	YES
@@ -35,7 +35,7 @@ duration	varbinary(12)	YES
 select * from files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
     "format" = "avro",
-    ${storage_props});
+    ${storage_sql_props});
 -- result:
 1234.56	1234.56	61ed1775-2ce2-4f88-8352-1da6847512d6	2025-04-11	55543806	55543806481	2025-04-11 15:25:43.806000	2025-04-11 15:25:43.806481	1744356343806	1744356343806481	b'\x02\x00\x00\x00\x05\x00\x00\x00Na\xbc\x00'
 -- !result

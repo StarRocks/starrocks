@@ -9,11 +9,11 @@ shell: ${storage_cli} cp --force ./sql/test_files/avro_format/user.avro ${storag
 desc files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
     "format" = "avro",
-    ${storage_props});
+    ${storage_sql_props});
 select * from files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
     "format" = "avro",
-    ${storage_props});
+    ${storage_sql_props});
 
 create table t1 (id int, name varchar(5));
 -- result:
@@ -23,7 +23,7 @@ insert into t1
 select * from files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
     "format" = "avro",
-    ${storage_props});
+    ${storage_sql_props});
 [UC]id=select id from information_schema.loads where db_name = "db_${uuid0}";
 select tracking_log from information_schema.load_tracking_logs where job_id = ${id};
 select * from t1;
@@ -32,7 +32,7 @@ insert into t1 properties("max_filter_ratio" = "1")
 select * from files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
     "format" = "avro",
-    ${storage_props});
+    ${storage_sql_props});
 select * from t1;
 truncate table t1;
 
@@ -40,7 +40,7 @@ insert into t1 properties("strict_mode" = "false")
 select * from files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
     "format" = "avro",
-    ${storage_props});
+    ${storage_sql_props});
 select * from t1;
 truncate table t1;
 
