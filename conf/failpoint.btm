@@ -160,3 +160,301 @@ HELPER com.starrocks.failpoint.FailPointHelper
 IF shouldTrigger("colocate_mid_align_table")
 DO return false;
 ENDRULE
+<<<<<<< HEAD
+=======
+
+
+# ============================== Iceberg ==============================
+# Nothing in this file touched the Iceberg connector before. The concurrency bugs that keep
+# showing up there -- commit conflicts, caches handing out paths an external engine already
+# expired, partition-spec evolution racing with DML -- all live in windows a few milliseconds
+# wide, so a random concurrent workload only hits them by luck. These four turn those windows
+# into something a test can stop inside.
+
+# The transaction carries the new snapshot and nothing is published yet: the window a competing
+# commit has to land in to produce "Base metadata location is not same".
+#
+# The site has to be read together with what the callers do. All three of them pass
+# commitWithCleanup a lambda shaped like
+#
+#     rowDelta.commit();              // stages the snapshot into the transaction
+#     publishStagedTransaction(tx);   // publishes it
+#
+# so the entry of commitWithCleanup -- where this rule used to sit -- is *before* the staging,
+# and stopping there exercises a different race than the one described above. The window we want
+# is between those two statements, and publishStagedTransaction exists to give it a name.
+#
+# Deliberately on StarRocks' own method rather than on iceberg's Transaction.commitTransaction,
+# which would be one frame tighter: a rule naming a class that does not resolve, or a signature
+# that drifted with the library version, is silently dead -- ADMIN ENABLE FAILPOINT reports
+# success for a rule that will never fire. Naming the synthetic lambda$...$N that holds the two
+# statements fails the same way on any edit to IcebergMetadata. Only rules over named code in
+# this repo can be kept honest by a compile, and FailPointBtmRuleTest checks this signature.
+RULE iceberg_commit_before_metadata_swap
+CLASS com.starrocks.connector.iceberg.IcebergMetadata
+METHOD publishStagedTransaction(Transaction)
+AT ENTRY
+HELPER com.starrocks.failpoint.FailPointHelper
+IF shouldTrigger("iceberg_commit_before_metadata_swap")
+DO sleep(5000);
+ENDRULE
+
+# The file list is resolved and about to be handed to the backends, but no backend has opened
+# anything yet. Arm this, run an expire/rewrite from another engine inside the pause, and the
+# scan is forced to read a list that no longer matches storage.
+#
+# ONLY FIRES UNDER `set enable_connector_incremental_scan_ranges = false`. That session variable
+# defaults to **true**, and IcebergScanNode.setupScanRangeLocations then calls
+# getRemoteFilesAsync, a separate implementation that does not delegate to this method. Byteman
+# installs this rule either way and ADMIN ENABLE FAILPOINT reports success, so an armed pause
+# that never happens is this variable, not a broken rule. For the default path use
+# iceberg_scan_source_built below -- it is a different window, not this one reached another way.
+RULE iceberg_scan_files_planned
+CLASS com.starrocks.connector.iceberg.IcebergMetadata
+METHOD getRemoteFiles(Table, GetRemoteFilesParams)
+AT EXIT
+HELPER com.starrocks.failpoint.FailPointHelper
+IF shouldTrigger("iceberg_scan_files_planned")
+DO sleep(5000);
+ENDRULE
+
+# The default scan path, because enable_connector_incremental_scan_ranges defaults to true.
+#
+# This is a **different** window from iceberg_scan_files_planned, not the same one reached by
+# another route. The async source is lazy: buildRemoteInfoSource wraps a
+# CloseableIterator<FileScanTask> and produces files one at a time as the backends consume them,
+# so "the whole list is resolved" is a state that never exists here. AT EXIT means: the source is
+# built and not one FileScanTask has been produced. That is enough to race an expire/rewrite
+# against planning, which is the family this exists for -- it is not the stronger guarantee that
+# a complete, already-resolved list is in hand.
+RULE iceberg_scan_source_built
+CLASS com.starrocks.connector.iceberg.IcebergMetadata
+METHOD getRemoteFilesAsync(Table, GetRemoteFilesParams)
+AT EXIT
+HELPER com.starrocks.failpoint.FailPointHelper
+IF shouldTrigger("iceberg_scan_source_built")
+DO sleep(5000);
+ENDRULE
+
+# The cached table is known to be stale (metadata file location differs) and the swap to the
+# new one has not happened yet. Holds the per-table refresh monitor, which is the point: it is
+# what a second refresh of the same table has to contend with.
+RULE iceberg_cache_refresh_before_swap
+CLASS com.starrocks.connector.iceberg.CachingIcebergCatalog
+METHOD refreshTable(BaseTable, BaseTable, String, String, ConnectContext, ExecutorService)
+AT ENTRY
+HELPER com.starrocks.failpoint.FailPointHelper
+IF shouldTrigger("iceberg_cache_refresh_before_swap")
+DO sleep(5000);
+ENDRULE
+
+# Every ALTER clause has been applied to the transaction and the transaction is not committed
+# yet. For Iceberg that means a new PartitionSpec is staged but not published -- the window
+# concurrent DML has to be in to observe a spec that is about to change underneath it.
+# Defined on the shared connector executor, so it fires for any connector ALTER, not only
+# Iceberg; there is no Iceberg-only method at this phase.
+RULE connector_alter_clauses_applied
+CLASS com.starrocks.connector.ConnectorAlterTableExecutor
+METHOD applyClauses()
+AT EXIT
+HELPER com.starrocks.failpoint.FailPointHelper
+IF shouldTrigger("connector_alter_clauses_applied")
+DO sleep(5000);
+ENDRULE
+
+# The other side of the same ALTER: transaction.commitTransaction() has returned, so the new
+# metadata -- a new PartitionSpec, for the evolution case -- is published, and the frontend
+# cache still holds the old table. IcebergMetadata.alterTable does not refresh it until this
+# method returns, so a query planned inside the pause plans against a spec that storage has
+# already moved past. connector_alter_clauses_applied stops before the commit; this one stops
+# after. Between them the spec switch is deterministic instead of a millisecond race.
+#
+# No catalog lock is held: alterTable's synchronized(this) block starts after the executor
+# returns, which is after this rule has already fired.
+#
+# AT EXIT does not fire on the throw path (Byteman triggers on return, not athrow), so an
+# ALTER that failed to commit does not pause -- which is what we want, there is nothing
+# published to be stale against.
+RULE iceberg_alter_published_before_refresh
+CLASS com.starrocks.connector.iceberg.IcebergAlterTableExecutor
+METHOD applyClauses()
+AT EXIT
+HELPER com.starrocks.failpoint.FailPointHelper
+IF shouldTrigger("iceberg_alter_published_before_refresh")
+DO sleep(5000);
+ENDRULE
+
+# HMS 连接池 —— 元数据服务是数据湖的单点依赖,而它"拿不到连接"和"连不上"是两回事:
+# 后者网络层能造,前者只在 FE 进程内部(池满 / 建连被 HMS 拒),外面看不见。
+#
+# 作用域: **只覆盖 Hive connector, 不覆盖 Iceberg**。getClient() 是 HiveMetaClient 内部
+# 所有到 metastore 路径的必经之处(callRPC 和 getPartitionsByNames 两类调用都走它),
+# 但它是 HiveMetaClient 的 private 方法, 调用方全在该类内部。Iceberg Hive catalog
+# 不经过这里: IcebergHiveCatalog 持有 org.apache.iceberg.hive.HiveCatalog 作为 delegate,
+# 元数据操作走 iceberg 自己的 client pool。所以这两条 armed 之后, Iceberg 的表加载与
+# 提交不会被注入 —— 原因见 README 的 "Known gap: Iceberg's own HMS connection acquisition" 一节。
+# ⚠ 危险度最高的两条: 可能持锁 5s, 后果是**导入失败**而不是查询变慢。
+# getClient() 第一句是 BlockingCallValidator.validateNotUnderLock(...), 它是**探测器而非保证**:
+# 只在持锁时上报, 从不阻止调用, Mode.OFF 下连报都不报。它装在这里恰恰说明
+# 这条路径可能在锁下被走—— LockInvariantViolations 写明 blocking-call 规则的违规集
+# "还在收集中"(still collecting), 即已知存在持锁调 HMS 的站点且未全部修复。
+# transaction publish 取表锁用的是 1000ms tryLock, 所以这里 sleep 5s 一旦落在持锁路径上,
+# 等在那把锁上的导入会成批失败(5 倍于 tryLock 预算)。
+#
+# 开之前先查: FE 日志 grep blocking_call_under_lock 且 transport=hive-metastore,
+# 你的负载下为空才说明这条路径当前没在锁下。详见 README 同名小节。
+#
+# 另: 两条都是 AT ENTRY, sleep 在 validator 之前, 所以解释卡顿的
+# LOCK_INVARIANT_VIOLATION 日志会晚 5s 才出现 —— 它是 5 秒前那次卡顿的因, 不是果。
+RULE hms_client_pool_exhausted
+CLASS com.starrocks.connector.hive.HiveMetaClient
+METHOD getClient
+AT ENTRY
+HELPER com.starrocks.failpoint.FailPointHelper
+IF shouldTrigger("hms_client_pool_exhausted")
+DO throw new org.apache.hadoop.hive.metastore.api.MetaException("failpoint: could not connect to meta store, connection pool exhausted");
+ENDRULE
+
+# 建连很慢(HMS 在 GC 停顿 / 排队)。和网络层的延迟注入不同:这条不需要 root,
+# 也只影响 SR 到 HMS 这一段,不碰 BE 之间的 RPC。
+RULE hms_client_acquire_slow
+CLASS com.starrocks.connector.hive.HiveMetaClient
+METHOD getClient
+AT ENTRY
+HELPER com.starrocks.failpoint.FailPointHelper
+IF shouldTrigger("hms_client_acquire_slow")
+DO sleep(5000);
+ENDRULE
+
+# =============================================================================
+# Materialized-view refresh
+#
+# Nothing injectable existed on the refresh path: no backend point names an MV, and no rule here
+# touched scheduler/mv. Each rule below reproduces a failure the code already throws or already
+# handles at that site, so an armed rule drives an existing failure branch rather than inventing
+# one. Error messages carry the rule name ("inject <name>"); MVTaskRunProcessor folds the root
+# cause into information_schema.task_runs.ERROR_MESSAGE, which is how a test proves the rule fired.
+#
+# WITH PAUSE turns the three throwing rules into pure parking points (a released pause never
+# injects), which is how a refresh is held in a given phase while the leader is switched.
+# See "Materialized-view refresh failpoints" in fe-core/.../failpoint/README.md.
+# =============================================================================
+
+# Data is already in the MV (the INSERT OVERWRITE committed), the base-table version map is not
+# updated yet. updatePCTMeta already throws DmlException here when the MV write lock cannot be
+# taken in time; this takes that branch. The window stale-rewrite bugs live in: the MV is newer
+# than its version map, and the next refresh must redo these partitions.
+# AT ENTRY is before the tryLock, so a pause holds no catalog lock.
+RULE mv_refresh_update_meta_fail
+CLASS com.starrocks.scheduler.mv.MVRefreshProcessor
+METHOD updatePCTMeta
+AT ENTRY
+HELPER com.starrocks.failpoint.FailPointHelper
+IF shouldTrigger("mv_refresh_update_meta_fail")
+DO throw new com.starrocks.sql.common.DmlException("inject mv_refresh_update_meta_fail");
+ENDRULE
+
+# The refresh INSERT has not been issued: neither MV data nor version map is touched. The task run
+# goes FAILED through the normal path and counts toward max_task_consecutive_fail_count, so a run of
+# hits deactivates the MV. executePlan already throws here when the task run was killed.
+RULE mv_refresh_exec_fail
+CLASS com.starrocks.scheduler.MVTaskRunProcessor
+METHOD executePlan(com.starrocks.sql.plan.ExecPlan, com.starrocks.sql.ast.InsertStmt)
+AT ENTRY
+HELPER com.starrocks.failpoint.FailPointHelper
+IF shouldTrigger("mv_refresh_exec_fail")
+DO throw new com.starrocks.sql.common.DmlException("inject mv_refresh_exec_fail");
+ENDRULE
+
+# A batched (partition_refresh_number) refresh finished one batch and cannot enqueue the next.
+# Returning false while a next batch is pending makes MVTaskRunProcessor take its existing
+# "refresh incomplete: a pending batch could not be scheduled" branch -- the one a full task-run
+# queue takes. No exception and no rule name in the message: evidence is that sentence.
+# Only multi-batch refreshes reach it, and only asynchronous ones: WITH SYNC MODE does not take the
+# next-batch path, so a synchronous refresh succeeds with this rule armed.
+RULE mv_refresh_next_batch_fail
+CLASS com.starrocks.scheduler.mv.pct.MVPCTRefreshProcessor
+METHOD generateNextTaskRunIfNeeded()
+AT ENTRY
+HELPER com.starrocks.failpoint.FailPointHelper
+IF shouldTrigger("mv_refresh_next_batch_fail")
+DO return false;
+ENDRULE
+
+# INSERT OVERWRITE has written its temporary partitions and has not swapped them in. run() turns
+# the exception into OVERWRITE_FAILED and gc() drops the temporary partitions; what to check is that
+# none are left behind and the target keeps its old data. Under PAUSE plus a leader switch, the new
+# leader's InsertOverwriteJobMgr.cancelRunningJobs has to cancel and clean up the unfinished job.
+# A pause at doCommit entry occurs before it acquires the table WRITE lock.
+# NOT MV-only: this fires for every INSERT OVERWRITE, user statements included. MV refresh is the
+# reason it exists (that is how a partitioned refresh writes), hence the name.
+RULE mv_overwrite_commit_fail
+CLASS com.starrocks.load.InsertOverwriteJobRunner
+METHOD doCommit()
+AT ENTRY
+HELPER com.starrocks.failpoint.FailPointHelper
+IF shouldTrigger("mv_overwrite_commit_fail")
+DO throw new com.starrocks.sql.common.DmlException("inject mv_overwrite_commit_fail");
+ENDRULE
+
+# =============================================================================
+# Partition creation (automatic partitions, dynamic partitions, ALTER TABLE ADD PARTITION)
+#
+# Nothing injectable existed on the partition-creation path: the backend's
+# OlapTableSink::_automatic_create_partition, FrontendServiceImpl.createPartition, the private
+# LocalMetastore.addPartitions that automatic / dynamic / manual creation all go through, and
+# DynamicPartitionScheduler carry no failpoint, and no rule here touched them.
+#
+# Each throwing rule reproduces a failure its site already raises, so an armed rule drives an
+# existing failure branch. Messages carry "inject <name>", and each hit also prints one line
+# "[pr-fp] <name>" to fe.out (traceln): a frontend rule has no hit counter, so that line is how a test
+# proves the rule fired. See "Partition-creation failpoints" in fe-core/.../failpoint/README.md.
+# =============================================================================
+
+# The automatic-partition creator fails before creating anything. The exception is wrapped into
+# "automatic create partition failed. error:inject pr_auto_create_partition_fail" and returned to the
+# backend, which fails the whole load.
+RULE pr_auto_create_partition_fail
+CLASS com.starrocks.service.FrontendServiceImpl
+METHOD createPartitionsIfNeeded
+HELPER com.starrocks.failpoint.FailPointHelper
+IF shouldTrigger("pr_auto_create_partition_fail")
+DO traceln("[pr-fp] pr_auto_create_partition_fail");
+   throw new com.starrocks.common.StarRocksException("inject pr_auto_create_partition_fail");
+ENDRULE
+
+# Tablets are built, the edit log is not written. The private addPartitions calls checkIfMetaChange
+# under the table WRITE lock, inside the try whose finally unlocks, and checkIfMetaChange already
+# throws DdlException there when the schema changed while partitions were being built; this takes that
+# branch. The throw is placed at the callee's entry on purpose: thrown from the callee, the exception
+# leaves through the call site, which the finally covers. A version that threw in place
+# (AT INVOKE EditLog.logAddPartitions inside addPartitions) left the database
+# INTENTION_EXCLUSIVE lock held on the leader. callerEquals keeps the other caller of
+# checkIfMetaChange out.
+# Not only the three creation paths: every caller of LocalMetastore.addPartitions goes through the same
+# private method -- INSERT OVERWRITE's temporary partitions (InsertOverwriteJobRunner), MV refresh
+# (MVPCTRefreshRangePartitioner / MVPCTRefreshListPartitioner), MergePartitionJob and the tablet
+# pre-split coordinator. A one-shot arm can be consumed, and that job failed, by whichever of them
+# creates a partition first; arm with a probability, or while nothing else creates partitions.
+RULE pr_add_partitions_fail
+CLASS com.starrocks.server.LocalMetastore
+METHOD checkIfMetaChange(com.starrocks.catalog.OlapTable, com.starrocks.catalog.OlapTable, java.lang.String)
+AT ENTRY
+HELPER com.starrocks.failpoint.FailPointHelper
+IF callerEquals("addPartitions") AND shouldTrigger("pr_add_partitions_fail")
+DO traceln("[pr-fp] pr_add_partitions_fail");
+   throw new com.starrocks.common.DdlException("inject pr_add_partitions_fail");
+ENDRULE
+
+# The dynamic-partition scheduler does nothing for this table this round. Armed WITH PAUSE it is a
+# parking point (a released pause never injects): the scheduling thread stops at the entry, so a
+# leader switch can be made while dynamic partitioning is mid-round. The method returns boolean
+# ("should remove from the schedule"); false keeps the table scheduled.
+RULE pr_dyn_sched_hold
+CLASS com.starrocks.clone.DynamicPartitionScheduler
+METHOD executeDynamicPartitionForTable(java.lang.Long, java.lang.Long)
+HELPER com.starrocks.failpoint.FailPointHelper
+IF shouldTrigger("pr_dyn_sched_hold")
+DO return false;
+ENDRULE
+>>>>>>> 91c1321849d... [BugFix][RB-96] Allow INSERT OVERWRITE to commit during tablet reshard (#73190)
