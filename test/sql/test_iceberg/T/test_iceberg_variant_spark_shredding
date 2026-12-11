@@ -5,14 +5,9 @@
 -- be/test/formats/parquet/test_data/variant_spark/ (gen_variant_spark.sh); expected_variant_spark.tsv there
 -- holds Spark's answers for the per-path query below. Every query must return the same rows on all tables.
 
-create external catalog iceberg_variant_spark_${uuid0}
-PROPERTIES (
-    "type"="iceberg",
-    "iceberg.catalog.type"="hadoop",
-    "iceberg.catalog.warehouse"="oss://${oss_bucket}/test_iceberg_variant_spark_shredding/${uuid0}/warehouse/"
-);
-shell: ossutil64 mkdir oss://${oss_bucket}/test_iceberg_variant_spark_shredding/${uuid0}/warehouse/db > /dev/null
-shell: ossutil64 cp -r ../be/test/formats/parquet/test_data/variant_spark/ oss://${oss_bucket}/test_iceberg_variant_spark_shredding/${uuid0}/data/ --include "*.parquet" > /dev/null
+function: create_iceberg_catalog("iceberg_variant_spark_${uuid0}", {"iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_spark_shredding/${uuid0}/warehouse/"})
+shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_variant_spark_shredding/${uuid0}/warehouse/db > /dev/null
+shell: ${storage_cli} cp -r ../be/test/formats/parquet/test_data/variant_spark/ ${storage_root}/test_iceberg_variant_spark_shredding/${uuid0}/data/ --include "*.parquet" > /dev/null
 
 use iceberg_variant_spark_${uuid0}.db;
 set time_zone = 'Asia/Shanghai';
@@ -21,24 +16,24 @@ create table shred (id int, v variant) properties ('format-version' = '3');
 create table noshred (id int, v variant) properties ('format-version' = '3');
 create table api_shred (id int, v variant) properties ('format-version' = '3');
 
-alter table shred execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_spark_shredding/${uuid0}/data/shred_01_typed.parquet', file_format='parquet');
-alter table shred execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_spark_shredding/${uuid0}/data/shred_02_conflict.parquet', file_format='parquet');
-alter table shred execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_spark_shredding/${uuid0}/data/shred_03_nulls.parquet', file_format='parquet');
-alter table shred execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_spark_shredding/${uuid0}/data/shred_04_scalars.parquet', file_format='parquet');
-alter table shred execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_spark_shredding/${uuid0}/data/shred_05_inference.parquet', file_format='parquet');
-alter table shred execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_spark_shredding/${uuid0}/data/shred_06_top_int.parquet', file_format='parquet');
-alter table noshred execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_spark_shredding/${uuid0}/data/noshred_01_typed.parquet', file_format='parquet');
-alter table noshred execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_spark_shredding/${uuid0}/data/noshred_02_conflict.parquet', file_format='parquet');
-alter table noshred execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_spark_shredding/${uuid0}/data/noshred_03_nulls.parquet', file_format='parquet');
-alter table noshred execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_spark_shredding/${uuid0}/data/noshred_04_scalars.parquet', file_format='parquet');
-alter table noshred execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_spark_shredding/${uuid0}/data/noshred_05_inference.parquet', file_format='parquet');
-alter table noshred execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_spark_shredding/${uuid0}/data/noshred_06_top_int.parquet', file_format='parquet');
-alter table api_shred execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_spark_shredding/${uuid0}/data/api_shred_01_typed.parquet', file_format='parquet');
-alter table api_shred execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_spark_shredding/${uuid0}/data/api_shred_02_conflict.parquet', file_format='parquet');
-alter table api_shred execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_spark_shredding/${uuid0}/data/api_shred_03_nulls.parquet', file_format='parquet');
-alter table api_shred execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_spark_shredding/${uuid0}/data/api_shred_04_scalars.parquet', file_format='parquet');
-alter table api_shred execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_spark_shredding/${uuid0}/data/api_shred_05_inference.parquet', file_format='parquet');
-alter table api_shred execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_spark_shredding/${uuid0}/data/api_shred_06_top_int.parquet', file_format='parquet');
+alter table shred execute add_files(location='${storage_root}/test_iceberg_variant_spark_shredding/${uuid0}/data/shred_01_typed.parquet', file_format='parquet');
+alter table shred execute add_files(location='${storage_root}/test_iceberg_variant_spark_shredding/${uuid0}/data/shred_02_conflict.parquet', file_format='parquet');
+alter table shred execute add_files(location='${storage_root}/test_iceberg_variant_spark_shredding/${uuid0}/data/shred_03_nulls.parquet', file_format='parquet');
+alter table shred execute add_files(location='${storage_root}/test_iceberg_variant_spark_shredding/${uuid0}/data/shred_04_scalars.parquet', file_format='parquet');
+alter table shred execute add_files(location='${storage_root}/test_iceberg_variant_spark_shredding/${uuid0}/data/shred_05_inference.parquet', file_format='parquet');
+alter table shred execute add_files(location='${storage_root}/test_iceberg_variant_spark_shredding/${uuid0}/data/shred_06_top_int.parquet', file_format='parquet');
+alter table noshred execute add_files(location='${storage_root}/test_iceberg_variant_spark_shredding/${uuid0}/data/noshred_01_typed.parquet', file_format='parquet');
+alter table noshred execute add_files(location='${storage_root}/test_iceberg_variant_spark_shredding/${uuid0}/data/noshred_02_conflict.parquet', file_format='parquet');
+alter table noshred execute add_files(location='${storage_root}/test_iceberg_variant_spark_shredding/${uuid0}/data/noshred_03_nulls.parquet', file_format='parquet');
+alter table noshred execute add_files(location='${storage_root}/test_iceberg_variant_spark_shredding/${uuid0}/data/noshred_04_scalars.parquet', file_format='parquet');
+alter table noshred execute add_files(location='${storage_root}/test_iceberg_variant_spark_shredding/${uuid0}/data/noshred_05_inference.parquet', file_format='parquet');
+alter table noshred execute add_files(location='${storage_root}/test_iceberg_variant_spark_shredding/${uuid0}/data/noshred_06_top_int.parquet', file_format='parquet');
+alter table api_shred execute add_files(location='${storage_root}/test_iceberg_variant_spark_shredding/${uuid0}/data/api_shred_01_typed.parquet', file_format='parquet');
+alter table api_shred execute add_files(location='${storage_root}/test_iceberg_variant_spark_shredding/${uuid0}/data/api_shred_02_conflict.parquet', file_format='parquet');
+alter table api_shred execute add_files(location='${storage_root}/test_iceberg_variant_spark_shredding/${uuid0}/data/api_shred_03_nulls.parquet', file_format='parquet');
+alter table api_shred execute add_files(location='${storage_root}/test_iceberg_variant_spark_shredding/${uuid0}/data/api_shred_04_scalars.parquet', file_format='parquet');
+alter table api_shred execute add_files(location='${storage_root}/test_iceberg_variant_spark_shredding/${uuid0}/data/api_shred_05_inference.parquet', file_format='parquet');
+alter table api_shred execute add_files(location='${storage_root}/test_iceberg_variant_spark_shredding/${uuid0}/data/api_shred_06_top_int.parquet', file_format='parquet');
 
 select count(*), count(v), min(id), max(id) from shred;
 select count(*), count(v), min(id), max(id) from noshred;
@@ -101,4 +96,4 @@ drop table shred force;
 drop table noshred force;
 drop table api_shred force;
 drop catalog iceberg_variant_spark_${uuid0};
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_variant_spark_shredding/${uuid0}/ > /dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_variant_spark_shredding/${uuid0}/ > /dev/null

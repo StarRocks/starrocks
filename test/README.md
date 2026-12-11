@@ -55,6 +55,60 @@ http_port = 8034
 [replace]
 url = http://${mysql-client:host}:${mysql-client:http_port}
 ```
+
+#### Object storage backend
+
+Cases that need an object store use two template variables instead of
+hard-coding OSS:
+
+* `${storage_root}` - `oss://<bucket>`, `s3://<bucket>` or `file://<path>`
+* `${storage_cli}` - `ossutil64` (CI) or `bin/storage-cli`
+
+Catalog creation goes through `create_iceberg_catalog`, which takes the same
+properties a case would have written in `PROPERTIES (...)` and adds the
+backend's credentials in Python:
+
+```sql
+function: create_iceberg_catalog("iceberg_cat_${uuid0}", {"iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/db/warehouse/"})
+```
+
+Select the backend under `[replace]` and keep the credentials in `[env.oss]`:
+
+```ini
+[replace]
+object_store_type = minio   # oss | s3 | minio | local
+#object_store_root = s3://my-bucket/prefix
+
+[env.oss]                   # S3-compatible credential block
+oss_bucket = my-bucket
+oss_ak = minioadmin
+oss_sk = minioadmin
+oss_region = us-east-1
+oss_endpoint = http://127.0.0.1:9000
+```
+
+`bin/storage-cli` implements the ossutil-style `cp/rm/mkdir/cat` commands on top
+of `aws s3` (preferred) or `mc`, so the test statements work unchanged against
+MinIO or S3. CI keeps `object_store_type = oss` and the real `ossutil64`.
+
+For a plain directory (no object store at all), use `object_store_type = local`
+and point `object_store_root` at a path the test runner, FE and BE can all see
+at the same absolute path:
+
+```ini
+[replace]
+object_store_type = local
+object_store_root = file:///tmp/starrocks-sql-test/storage
+# object_store_root is optional; the default is the path above
+
+[env.oss]
+# left empty: local does not use credentials
+```
+
+Cases then use `file://...` paths, and `bin/storage-cli` maps the commands to
+`cp` / `rm` / `mkdir` / `cat`. A local copy creates the destination parent
+first, because unlike S3 a filesystem does not create the prefix implicitly.
+
 ### 5. Test Data
 To use the data `${DATA}` like ssb/tpcds/tpch, you need to download them to the dir: `common/data/[ssb|tpch|tpcds]`. Then you can load them in case like: `function: prepare_data("${DATA}", "${db[0]}")`
 

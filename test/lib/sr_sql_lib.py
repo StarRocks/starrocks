@@ -65,6 +65,7 @@ from timeout_decorator import timeout, TimeoutError
 from dbutils.pooled_db import PooledDB
 
 from lib import skip
+from lib import storage_config
 from lib.result_format import format_cell
 from lib import data_delete_lib
 from lib import data_insert_lib
@@ -228,6 +229,10 @@ T_R_DB = "t_r_db"
 T_R_TABLE = "t_r_table"
 
 SECRET_INFOS = {}
+# Environment exported to every `shell:` command. Populated by
+# StarrocksSQLApiLib._init_storage_config so the storage-cli shim can reach
+# the same backend the tests template their paths against.
+STORAGE_ENV = {}
 TASK_RUN_SUCCESS_STATES = set(["SUCCESS", "MERGED", "SKIPPED"])
 TASK_RUN_FINAL_STATES = set(["SUCCESS", "MERGED", "SKIPPED", "FAILED"])
 
@@ -672,7 +677,50 @@ class StarrocksSQLApiLib(object):
 
                 self.__setattr__(each_env_key, each_env_value)
 
+        # Derive ${storage_root} / ${storage_cli} and the catalog property dict
+        # from the configured backend, instead of hard-coding oss:// in cases.
+        self._init_storage_config()
+
         StarrocksSQLApiLib._instance = True
+
+    def _init_storage_config(self):
+        """Resolve ${storage_root}, ${storage_cli} and the catalog properties.
+
+        CI keeps the historical OSS layout (object_store_type=oss), so the
+        derived values match what the tests used to hard-code. Local runs set
+        object_store_type to s3/minio/local and reuse the same test files; the
+        credential fields are read from [env.oss], the S3-compatible block.
+        create_iceberg_catalog consumes the property dict; cases never see it.
+        """
+        secret_key = getattr(self, "oss_sk", "")
+        config = storage_config.resolve(
+            backend=getattr(self, "object_store_type", ""),
+            bucket=getattr(self, "oss_bucket", ""),
+            access_key=getattr(self, "oss_ak", ""),
+            secret_key=secret_key,
+            endpoint=getattr(self, "oss_endpoint", ""),
+            region=getattr(self, "oss_region", ""),
+            path_style=getattr(self, "object_store_path_style", ""),
+            root_override=getattr(self, "object_store_root", ""),
+        )
+        self.object_store_type = config.backend
+        self.storage_root = config.root
+        self.storage_cli = config.cli
+        self.storage_catalog_props = config.catalog_props
+        STORAGE_ENV.update(config.env)
+        if secret_key:
+            SECRET_INFOS["storage_secret_key"] = secret_key
+        # The templates no longer mention oss_bucket, so tie the derived names to
+        # the OSS component. Without this, a checkout with an unconfigured OSS
+        # selects the case and fails instead of skipping it. Other backends do
+        # not depend on [env.oss], so they are left alone.
+        if config.backend == "oss":
+            oss = self.component_status.setdefault(
+                "oss", {"status": bool(getattr(self, "oss_bucket", "")), "keys": []}
+            )
+            for key in ("storage_root", "storage_cli", "storage_catalog_props"):
+                if key not in oss["keys"]:
+                    oss["keys"].append(key)
 
     def connect_starrocks(self):
         mysql_dict = {
@@ -919,16 +967,26 @@ class StarrocksSQLApiLib(object):
     def use_database(self, db_name):
         return self.execute_sql("use %s" % db_name)
 
-    def create_iceberg_catalog(self, catalog_name, catalog_type):
+    def create_iceberg_catalog(self, catalog_name, catalog_type_or_properties):
         """
-        Create an iceberg external catalog for SQL tests, dispatching to a
-        builder per backend type. Each builder reads its own sr.conf vars
-        and does whatever pre-setup that type needs (e.g. mkdir the
-        hadoop-file warehouse root).
+        Create an iceberg external catalog for SQL tests.
+
+        The preferred form passes a properties dict, mirroring the SQL
+        ``PROPERTIES (...)`` block; the configured object store's credentials
+        are merged in, so a case never writes them:
+
+          create_iceberg_catalog("cat", {"iceberg.catalog.type": "hadoop",
+                                         "iceberg.catalog.warehouse": "..."})
+
+        The legacy string form ("hive" / "hadoop") keeps the older builders
+        that derive their configuration from sr.conf.
 
         :param catalog_name: catalog name (already ${uuid0}-resolved)
-        :param catalog_type: one of {"hive", "hadoop"}
+        :param catalog_type_or_properties: a properties dict, or "hive"/"hadoop"
         """
+        if isinstance(catalog_type_or_properties, dict):
+            return self._create_iceberg_catalog_from_properties(catalog_name, catalog_type_or_properties)
+        catalog_type = catalog_type_or_properties
         builders = {
             "hive": self._create_iceberg_catalog_hive,
             "hadoop": self._create_iceberg_catalog_hadoop,
@@ -936,6 +994,17 @@ class StarrocksSQLApiLib(object):
         builder = builders.get(catalog_type)
         tools.assert_is_not_none(builder, "unknown iceberg catalog type: %s" % catalog_type)
         return builder(catalog_name)
+
+    def _create_iceberg_catalog_from_properties(self, catalog_name, properties):
+        """Create a catalog from the case's property dict plus storage credentials."""
+        merged = {"type": "iceberg"}
+        merged.update(properties)
+        for key, value in self.storage_catalog_props.items():
+            merged.setdefault(key, value)
+        body = ",\n  ".join('"%s" = "%s"' % (key, value) for key, value in merged.items())
+        sql = "create external catalog %s properties (\n  %s\n)" % (catalog_name, body)
+        res = self.execute_sql(sql)
+        tools.assert_true(res["status"], "create iceberg catalog failed: %s" % res.get("msg"))
 
     def _create_iceberg_catalog_hive(self, catalog_name):
         """
@@ -1419,7 +1488,13 @@ class StarrocksSQLApiLib(object):
         log.info("shell cmd: %s" % shell_cmd)
 
         cmd_res = subprocess.run(
-            shell_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", timeout=120, shell=True
+            shell_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+            timeout=120,
+            shell=True,
+            env=dict(os.environ, **STORAGE_ENV),
         )
 
         log.info("shell result: code: %s, stdout: %s" % (cmd_res.returncode, cmd_res.stdout))

@@ -1,15 +1,10 @@
 -- name: test_iceberg_shredding_variant_query
 
 -- Create Hadoop Catalog
-create external catalog iceberg_shredding_test_${uuid0}
-PROPERTIES (
-    "type"="iceberg", 
-    "iceberg.catalog.type"="hadoop", 
-    "iceberg.catalog.warehouse"="oss://${oss_bucket}/test_iceberg_shredding_variant_query/${uuid0}/warehouse/"
-);
+function: create_iceberg_catalog("iceberg_shredding_test_${uuid0}", {"iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_shredding_variant_query/${uuid0}/warehouse/"})
 
 -- Prepare warehouse directory
-shell: ossutil64 mkdir oss://${oss_bucket}/test_iceberg_shredding_variant_query/${uuid0}/warehouse/zya > /dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_shredding_variant_query/${uuid0}/warehouse/zya > /dev/null
 
 use iceberg_shredding_test_${uuid0}.zya;
 
@@ -29,10 +24,10 @@ CREATE TABLE test_shredding_variant (
 );
 
 -- Copy shredded parquet file to OSS
-shell: ossutil64 cp ../be/test/formats/parquet/test_data/variant_shredding.parquet oss://${oss_bucket}/test_iceberg_shredding_variant_query/${uuid0}/data/shredding.parquet > /dev/null
+shell: ${storage_cli} cp ../be/test/formats/parquet/test_data/variant_shredding.parquet ${storage_root}/test_iceberg_shredding_variant_query/${uuid0}/data/shredding.parquet > /dev/null
 
 -- Load files
-alter table test_shredding_variant execute add_files(location='oss://${oss_bucket}/test_iceberg_shredding_variant_query/${uuid0}/data/shredding.parquet', file_format='parquet');
+alter table test_shredding_variant execute add_files(location='${storage_root}/test_iceberg_shredding_variant_query/${uuid0}/data/shredding.parquet', file_format='parquet');
 
 -- 2. Create No-Shredding table and load data
 CREATE TABLE test_noshredding_variant (
@@ -45,10 +40,10 @@ CREATE TABLE test_noshredding_variant (
 );
 
 -- Copy noshredded parquet file to OSS
-shell: ossutil64 cp ../be/test/formats/parquet/test_data/variant_noshredding.parquet oss://${oss_bucket}/test_iceberg_shredding_variant_query/${uuid0}/data/noshredding.parquet > /dev/null
+shell: ${storage_cli} cp ../be/test/formats/parquet/test_data/variant_noshredding.parquet ${storage_root}/test_iceberg_shredding_variant_query/${uuid0}/data/noshredding.parquet > /dev/null
 
 -- Load files
-alter table test_noshredding_variant execute add_files(location='oss://${oss_bucket}/test_iceberg_shredding_variant_query/${uuid0}/data/noshredding.parquet', file_format='parquet');
+alter table test_noshredding_variant execute add_files(location='${storage_root}/test_iceberg_shredding_variant_query/${uuid0}/data/noshredding.parquet', file_format='parquet');
 
 -- ========================================
 -- Query 1: Basic field extraction (Shredded)
@@ -285,6 +280,6 @@ ORDER BY id;
 -- warehouse, so a drop after the removal fails once the table is no longer cached in the FE.
 drop table test_shredding_variant force;
 drop table test_noshredding_variant force;
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_shredding_variant_query/${uuid0}/ > /dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_shredding_variant_query/${uuid0}/ > /dev/null
 set catalog default_catalog;
 drop catalog iceberg_shredding_test_${uuid0};

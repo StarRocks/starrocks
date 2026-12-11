@@ -2,10 +2,9 @@
 
 -- iceberg catalog on hive does not variant yet.
 
-create external catalog iceberg_sql_test_${uuid0}
-PROPERTIES ("type"="iceberg", "iceberg.catalog.type"="hadoop", "iceberg.catalog.warehouse"="oss://${oss_bucket}/test_iceberg_variant_json/${uuid0}/warehouse/");
+function: create_iceberg_catalog("iceberg_sql_test_${uuid0}", {"iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_json/${uuid0}/warehouse/"})
 
-shell: ossutil64 mkdir oss://${oss_bucket}/test_iceberg_variant_json/${uuid0}/warehouse/iceberg_variant_json > /dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_variant_json/${uuid0}/warehouse/iceberg_variant_json > /dev/null
 
 use iceberg_sql_test_${uuid0}.iceberg_variant_json;
 
@@ -138,4 +137,4 @@ drop table variant_json_write force;
 set catalog default_catalog;
 drop catalog iceberg_sql_test_${uuid0};
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_variant_json/${uuid0}/ > /dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_variant_json/${uuid0}/ > /dev/null
