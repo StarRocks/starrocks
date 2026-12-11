@@ -707,6 +707,17 @@ class StarrocksSQLApiLib(object):
         STORAGE_ENV.update(config.env)
         if secret_key:
             SECRET_INFOS["storage_secret_key"] = secret_key
+        # The templates no longer mention oss_bucket, so tie the derived names to
+        # the OSS component. Without this, a checkout with an unconfigured OSS
+        # selects the case and fails instead of skipping it. Other backends do
+        # not depend on [env.oss], so they are left alone.
+        if config.backend == "oss":
+            oss = self.component_status.setdefault(
+                "oss", {"status": bool(getattr(self, "oss_bucket", "")), "keys": []}
+            )
+            for key in ("storage_root", "storage_cli", "storage_catalog_props"):
+                if key not in oss["keys"]:
+                    oss["keys"].append(key)
 
     def connect_starrocks(self):
         mysql_dict = {

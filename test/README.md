@@ -85,6 +85,24 @@ oss_endpoint = http://127.0.0.1:9000
 of `aws s3` (preferred) or `mc`, so the test statements work unchanged against
 MinIO or S3. CI keeps `object_store_type = oss` and the real `ossutil64`.
 
+For a plain directory (no object store at all), use `object_store_type = local`
+and point `object_store_root` at a path the test runner, FE and BE can all see
+at the same absolute path:
+
+```ini
+[replace]
+object_store_type = local
+object_store_root = file:///tmp/starrocks-sql-test/storage
+# object_store_root is optional; the default is the path above
+
+[env.oss]
+# left empty: local does not use credentials
+```
+
+Cases then use `file://...` paths, and `bin/storage-cli` maps the commands to
+`cp` / `rm` / `mkdir` / `cat`. A local copy creates the destination parent
+first, because unlike S3 a filesystem does not create the prefix implicitly.
+
 ### 5. Test Data
 To use the data `${DATA}` like ssb/tpcds/tpch, you need to download them to the dir: `common/data/[ssb|tpch|tpcds]`. Then you can load them in case like: `function: prepare_data("${DATA}", "${db[0]}")`
 

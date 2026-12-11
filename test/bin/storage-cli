@@ -78,11 +78,18 @@ def _main_local(cmd, args):
     if cmd == "rm":
         return _run(["rm", "-rf"] + [_local_path(path) for path in _paths(args)])
     if cmd == "cp":
+        paths = [_local_path(path) for path in _paths(args)]
+        if len(paths) >= 2:
+            # Object stores create the destination prefix implicitly; on a real
+            # filesystem the parent has to exist first.
+            dest = paths[-1]
+            parent = dest if dest.endswith("/") else os.path.dirname(dest)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
         argv = ["cp", "-f"]
         if _is_recursive(args):
             argv.append("-r")
-        argv += [_local_path(path) for path in _paths(args)]
-        return _run(argv)
+        return _run(argv + paths)
     if cmd == "cat":
         for path in _paths(args):
             return _run(["cat", _local_path(path)])
