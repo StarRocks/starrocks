@@ -20,12 +20,8 @@ import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.MvId;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.MaterializedViewExceptions;
-<<<<<<< HEAD
-=======
-import com.starrocks.common.RefreshFailureKind;
 import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.persist.gson.GsonUtils;
->>>>>>> 696565f2600... [BugFix][RB-2462] Keep a restored table's related-MV set concurrent so load triggers don't drop MVs (#73199)
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.LocalMetastore;
 import com.starrocks.sql.ast.PartitionRangeDesc;
@@ -37,12 +33,9 @@ import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
-<<<<<<< HEAD
 import java.util.Collections;
-=======
 import java.util.Iterator;
 import java.util.LinkedHashSet;
->>>>>>> 696565f2600... [BugFix][RB-2462] Keep a restored table's related-MV set concurrent so load triggers don't drop MVs (#73199)
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
