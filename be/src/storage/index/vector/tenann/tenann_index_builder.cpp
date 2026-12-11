@@ -20,6 +20,7 @@
 
 #include <algorithm>
 
+#include "base/failpoint/fail_point.h"
 #include "column/array_column.h"
 #include "column/raw_data_visitor.h"
 #include "common/config_vector_index_fwd.h"
@@ -28,6 +29,13 @@
 #include "tenann/index/index_cache.h"
 
 namespace starrocks {
+
+// Fails building/writing the vector index (HNSW graph build + .vi write happen in Flush()).
+// Reached by synchronous segment writes, the async VectorIndexBuildTask and compaction alike.
+DEFINE_FAIL_POINT(vector_index_build_failed);
+// Reports failure after the .vi file writer has been closed (i.e. the remote object may already
+// exist but finalization is reported as failed), so the caller takes its normal failure path.
+DEFINE_FAIL_POINT(vector_index_file_close_failed);
 
 // =============== TenAnnIndexBuilderProxy =============
 
@@ -126,6 +134,7 @@ Status TenAnnIndexBuilderProxy::add(const Column& array_column, const size_t off
 }
 
 Status TenAnnIndexBuilderProxy::flush() {
+    FAIL_POINT_TRIGGER_RETURN(vector_index_build_failed, Status::InternalError("inject vector_index_build_failed"));
     try {
         _index_builder->Flush();
     } catch (tenann::Error& e) {
@@ -141,10 +150,12 @@ Status TenAnnIndexBuilderProxy::close() const {
     }
     // TenANN's IndexBuilder::Close() does NOT call IndexFileWriter::Close().
     // For S3, objects are only visible after close(), so we must explicitly
-    // close the file writer to finalize the upload. VectorIndexFileWriter::Close()
-    // is idempotent, so the destructor path can safely re-enter.
+    // close the file writer to finalize the upload. Called only after flush():
+    // this commits the .vi.
     if (_file_writer) {
         _file_writer->Close();
+        FAIL_POINT_TRIGGER_RETURN(vector_index_file_close_failed,
+                                  Status::InternalError("inject vector_index_file_close_failed"));
         return _file_writer->status();
     }
     return Status::OK();
