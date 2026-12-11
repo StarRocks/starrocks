@@ -3062,6 +3062,20 @@ public class MaterializedViewTest extends MaterializedViewTestBase {
                 "from user_tags group by user_id;");
     }
 
+    // hll_union(hll_hash(x)) is rewritten to hll_sketch_agg(x) only after materialized view rewrite
+    @Test
+    public void testApproxCountToHLLWithSketchAggRewrite() {
+        boolean enabled = connectContext.getSessionVariable().isEnableRewriteHllUnionToHllSketchAgg();
+        try {
+            connectContext.getSessionVariable().setEnableRewriteHllUnionToHllSketchAgg(true);
+            String mv = "select user_id, time, hll_union(hll_hash(tag_id)) from user_tags group by user_id, time;";
+            testRewriteOK(mv, "select user_id, hll_union(hll_hash(tag_id)) x from user_tags group by user_id;");
+            testRewriteOK(mv, "select user_id, approx_count_distinct(tag_id) x from user_tags group by user_id;");
+        } finally {
+            connectContext.getSessionVariable().setEnableRewriteHllUnionToHllSketchAgg(enabled);
+        }
+    }
+
     @Test
     public void testPercentile1() {
         String mv = "select user_id, percentile_union(percentile_hash(tag_id)) from user_tags group by user_id;";

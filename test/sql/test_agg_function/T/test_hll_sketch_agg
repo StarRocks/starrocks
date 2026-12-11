@@ -1,0 +1,252 @@
+-- name: test_hll_sketch_agg
+CREATE TABLE t1 (
+    k1 int,
+    dt date,
+    user_id varchar(32),
+    v1 int
+)
+DUPLICATE KEY(k1)
+DISTRIBUTED BY HASH(k1) BUCKETS 3
+PROPERTIES ("replication_num" = "1");
+-- groups below, at and just above the 160 values an HLL keeps as an explicit set, two larger groups, NULLs
+INSERT INTO t1 SELECT 1, '2024-01-01', concat('u', generate_series % 100), generate_series FROM TABLE(generate_series(1, 1000));
+INSERT INTO t1 SELECT 2, '2024-01-01', concat('u', generate_series % 160), generate_series FROM TABLE(generate_series(1, 1000));
+INSERT INTO t1 SELECT 3, '2024-01-02', concat('u', generate_series % 161), generate_series FROM TABLE(generate_series(1, 1000));
+INSERT INTO t1 SELECT 4, '2024-01-02', concat('u', generate_series % 3000), generate_series % 50 FROM TABLE(generate_series(1, 6000));
+INSERT INTO t1 SELECT 5, '2024-01-03', concat('u', generate_series), generate_series FROM TABLE(generate_series(1, 50000));
+INSERT INTO t1 VALUES (6, '2024-01-03', NULL, NULL), (6, '2024-01-03', NULL, 1), (7, '2024-01-03', NULL, 2), (7, '2024-01-03', 'u1', 3);
+
+-- hll_sketch_agg(x) builds the same HLL as hll_union(hll_hash(x)) over the same rows in the same order, byte for byte.
+-- The bytes are compared in one-phase aggregations: an explicit set (up to 160 values) is serialized in hash-set
+-- order, and merging partial sets in a merge phase can change that order without changing the set.
+set new_planner_agg_stage = 1;
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+SELECT k1, hll_cardinality(hll_sketch_agg(user_id)), hll_serialize(hll_sketch_agg(user_id)) = hll_serialize(hll_union(hll_hash(user_id))) FROM t1 GROUP BY k1 ORDER BY k1;
+SELECT dt, hll_cardinality(hll_sketch_agg(user_id)), hll_serialize(hll_sketch_agg(user_id)) = hll_serialize(hll_union(hll_hash(user_id))) FROM t1 GROUP BY dt ORDER BY dt;
+SELECT hll_cardinality(hll_sketch_agg(user_id)), hll_serialize(hll_sketch_agg(user_id)) = hll_serialize(hll_union(hll_hash(user_id))) FROM t1;
+-- a non-string argument is cast to VARCHAR, as hll_hash() casts it
+SELECT dt, hll_cardinality(hll_sketch_agg(v1)), hll_serialize(hll_sketch_agg(v1)) = hll_serialize(hll_union(hll_hash(v1))) FROM t1 GROUP BY dt ORDER BY dt;
+set new_planner_agg_stage = 0;
+-- a NULL adds nothing; a group of NULLs gets an empty HLL; no input rows without GROUP BY gives NULL
+SELECT k1, hll_cardinality(hll_sketch_agg(user_id)), hll_cardinality(hll_union(hll_hash(user_id))) FROM t1 WHERE k1 >= 6 GROUP BY k1 ORDER BY k1;
+SELECT hll_serialize(hll_sketch_agg(user_id)) IS NULL, hll_serialize(hll_union(hll_hash(user_id))) IS NULL FROM t1 WHERE k1 < 0;
+
+-- the rewrite is off: plans keep hll_union(hll_hash(x))
+function: assert_explain_not_contains("SELECT k1, hll_union(hll_hash(user_id)) FROM t1 GROUP BY k1", "hll_sketch_agg")
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))), hll_cardinality(hll_raw_agg(hll_hash(user_id))) FROM t1 GROUP BY k1 ORDER BY k1;
+SELECT dt, hll_cardinality(hll_union(hll_hash(v1))), hll_cardinality(hll_union(hll_hash(concat(user_id, '-', dt)))) FROM t1 GROUP BY dt ORDER BY dt;
+
+-- the rewrite is on: the same results
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+function: assert_explain_contains("SELECT k1, hll_union(hll_hash(user_id)) FROM t1 GROUP BY k1", "hll_sketch_agg")
+function: assert_explain_contains("SELECT dt, hll_raw_agg(hll_hash(v1)) FROM t1 GROUP BY dt", "hll_sketch_agg")
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))), hll_cardinality(hll_raw_agg(hll_hash(user_id))) FROM t1 GROUP BY k1 ORDER BY k1;
+SELECT dt, hll_cardinality(hll_union(hll_hash(v1))), hll_cardinality(hll_union(hll_hash(concat(user_id, '-', dt)))) FROM t1 GROUP BY dt ORDER BY dt;
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))) FROM t1 WHERE k1 >= 6 GROUP BY k1 ORDER BY k1;
+SELECT hll_serialize(hll_union(hll_hash(user_id))) IS NULL FROM t1 WHERE k1 < 0;
+
+-- streaming pre-aggregation passes rows through as single-row HLLs, which the merge phase unions
+set streaming_preaggregation_mode = "force_streaming";
+SELECT dt, hll_cardinality(hll_union(hll_hash(user_id))) FROM t1 GROUP BY dt ORDER BY dt;
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+SELECT dt, hll_serialize(hll_sketch_agg(user_id)) = hll_serialize(hll_union(hll_hash(user_id))) FROM t1 GROUP BY dt ORDER BY dt;
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+set streaming_preaggregation_mode = "auto";
+
+-- an aggregate key table: hll_sketch_agg over a key column allows pre-aggregation in the scan
+CREATE TABLE t2 (
+    k1 int,
+    dt date,
+    user_id varchar(32),
+    v1 bigint SUM
+)
+AGGREGATE KEY(k1, dt, user_id)
+DISTRIBUTED BY HASH(k1) BUCKETS 3
+PROPERTIES ("replication_num" = "1");
+INSERT INTO t2 SELECT k1, dt, user_id, v1 FROM t1;
+INSERT INTO t2 SELECT k1, dt, user_id, v1 FROM t1 WHERE k1 <= 4;
+function: assert_explain_contains("SELECT dt, hll_union(hll_hash(user_id)) FROM t2 GROUP BY dt", "PREAGGREGATION: ON")
+SELECT dt, hll_cardinality(hll_union(hll_hash(user_id))) FROM t2 GROUP BY dt ORDER BY dt;
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+SELECT dt, hll_cardinality(hll_union(hll_hash(user_id))) FROM t2 GROUP BY dt ORDER BY dt;
+
+-- the same results with the rewrite on and off, for each aggregation strategy
+set streaming_preaggregation_mode = "force_preaggregation";
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))), hll_cardinality(hll_raw_agg(hll_hash(user_id))) FROM t1 GROUP BY k1 ORDER BY k1;
+SELECT dt, hll_cardinality(hll_union(hll_hash(v1))), hll_union_agg(hll_hash(user_id)) FROM t1 GROUP BY dt ORDER BY dt;
+SELECT hll_cardinality(hll_union(hll_hash(user_id))) FROM t1;
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))), hll_cardinality(hll_raw_agg(hll_hash(user_id))) FROM t1 GROUP BY k1 ORDER BY k1;
+SELECT dt, hll_cardinality(hll_union(hll_hash(v1))), hll_union_agg(hll_hash(user_id)) FROM t1 GROUP BY dt ORDER BY dt;
+SELECT hll_cardinality(hll_union(hll_hash(user_id))) FROM t1;
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+set streaming_preaggregation_mode = "auto";
+set enable_sort_aggregate = true;
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))), hll_cardinality(hll_raw_agg(hll_hash(user_id))) FROM t1 GROUP BY k1 ORDER BY k1;
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))), hll_cardinality(hll_raw_agg(hll_hash(user_id))) FROM t1 GROUP BY k1 ORDER BY k1;
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+set enable_sort_aggregate = false;
+set enable_spill = true;
+set spill_mode = "force";
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))), hll_cardinality(hll_raw_agg(hll_hash(user_id))) FROM t1 GROUP BY k1 ORDER BY k1;
+SELECT dt, hll_cardinality(hll_union(hll_hash(v1))), hll_union_agg(hll_hash(user_id)) FROM t1 GROUP BY dt ORDER BY dt;
+SELECT hll_cardinality(hll_union(hll_hash(user_id))) FROM t1;
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))), hll_cardinality(hll_raw_agg(hll_hash(user_id))) FROM t1 GROUP BY k1 ORDER BY k1;
+SELECT dt, hll_cardinality(hll_union(hll_hash(v1))), hll_union_agg(hll_hash(user_id)) FROM t1 GROUP BY dt ORDER BY dt;
+SELECT hll_cardinality(hll_union(hll_hash(user_id))) FROM t1;
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+set enable_spill = false;
+set new_planner_agg_stage = 1;
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))), hll_cardinality(hll_raw_agg(hll_hash(user_id))) FROM t1 GROUP BY k1 ORDER BY k1;
+SELECT dt, hll_cardinality(hll_union(hll_hash(v1))), hll_union_agg(hll_hash(user_id)) FROM t1 GROUP BY dt ORDER BY dt;
+SELECT hll_cardinality(hll_union(hll_hash(user_id))) FROM t1;
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))), hll_cardinality(hll_raw_agg(hll_hash(user_id))) FROM t1 GROUP BY k1 ORDER BY k1;
+SELECT dt, hll_cardinality(hll_union(hll_hash(v1))), hll_union_agg(hll_hash(user_id)) FROM t1 GROUP BY dt ORDER BY dt;
+SELECT hll_cardinality(hll_union(hll_hash(user_id))) FROM t1;
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+set new_planner_agg_stage = 2;
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))), hll_cardinality(hll_raw_agg(hll_hash(user_id))) FROM t1 GROUP BY k1 ORDER BY k1;
+SELECT dt, hll_cardinality(hll_union(hll_hash(v1))), hll_union_agg(hll_hash(user_id)) FROM t1 GROUP BY dt ORDER BY dt;
+SELECT hll_cardinality(hll_union(hll_hash(user_id))) FROM t1;
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))), hll_cardinality(hll_raw_agg(hll_hash(user_id))) FROM t1 GROUP BY k1 ORDER BY k1;
+SELECT dt, hll_cardinality(hll_union(hll_hash(v1))), hll_union_agg(hll_hash(user_id)) FROM t1 GROUP BY dt ORDER BY dt;
+SELECT hll_cardinality(hll_union(hll_hash(user_id))) FROM t1;
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+set new_planner_agg_stage = 3;
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+SELECT dt, count(DISTINCT k1), hll_cardinality(hll_union(hll_hash(user_id))) FROM t1 GROUP BY dt ORDER BY dt;
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+SELECT dt, count(DISTINCT k1), hll_cardinality(hll_union(hll_hash(user_id))) FROM t1 GROUP BY dt ORDER BY dt;
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+set new_planner_agg_stage = 4;
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+SELECT count(DISTINCT k1), hll_cardinality(hll_union(hll_hash(user_id))) FROM t1;
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+SELECT count(DISTINCT k1), hll_cardinality(hll_union(hll_hash(user_id))) FROM t1;
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+set new_planner_agg_stage = 0;
+
+-- constant and NULL arguments
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+SELECT k1, hll_cardinality(hll_union(hll_hash(CAST(NULL AS VARCHAR)))), hll_cardinality(hll_union(hll_hash('a'))), hll_cardinality(hll_union(hll_hash(NULL))) FROM t1 GROUP BY k1 ORDER BY k1;
+SELECT hll_cardinality(hll_union(hll_hash(CAST(NULL AS INT)))), hll_cardinality(hll_raw_agg(hll_hash(''))) FROM t1;
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+SELECT k1, hll_cardinality(hll_union(hll_hash(CAST(NULL AS VARCHAR)))), hll_cardinality(hll_union(hll_hash('a'))), hll_cardinality(hll_union(hll_hash(NULL))) FROM t1 GROUP BY k1 ORDER BY k1;
+SELECT hll_cardinality(hll_union(hll_hash(CAST(NULL AS INT)))), hll_cardinality(hll_raw_agg(hll_hash(''))) FROM t1;
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+
+CREATE TABLE t0 LIKE t1;
+-- an empty table
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+SELECT hll_serialize(hll_union(hll_hash(user_id))) IS NULL, hll_cardinality(hll_union(hll_hash(user_id))) FROM t0;
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))) FROM t0 GROUP BY k1;
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+SELECT hll_serialize(hll_union(hll_hash(user_id))) IS NULL, hll_cardinality(hll_union(hll_hash(user_id))) FROM t0;
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))) FROM t0 GROUP BY k1;
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+
+-- rollup, union, a reused common table expression
+set cbo_cte_reuse = true;
+set cbo_cte_reuse_rate = 0;
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+SELECT dt, k1, hll_cardinality(hll_union(hll_hash(user_id))) FROM t1 GROUP BY ROLLUP(dt, k1) ORDER BY dt, k1;
+SELECT hll_cardinality(hll_union(hll_hash(u))) FROM (SELECT user_id u FROM t1 WHERE k1 <= 3 UNION ALL SELECT concat(user_id, 'x') FROM t1 WHERE k1 >= 4) t;
+WITH c AS (SELECT dt, hll_union(hll_hash(user_id)) h FROM t1 GROUP BY dt) SELECT x.dt, hll_cardinality(x.h), hll_cardinality(y.h) FROM c x JOIN c y ON x.dt = y.dt ORDER BY x.dt;
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+SELECT dt, k1, hll_cardinality(hll_union(hll_hash(user_id))) FROM t1 GROUP BY ROLLUP(dt, k1) ORDER BY dt, k1;
+SELECT hll_cardinality(hll_union(hll_hash(u))) FROM (SELECT user_id u FROM t1 WHERE k1 <= 3 UNION ALL SELECT concat(user_id, 'x') FROM t1 WHERE k1 >= 4) t;
+WITH c AS (SELECT dt, hll_union(hll_hash(user_id)) h FROM t1 GROUP BY dt) SELECT x.dt, hll_cardinality(x.h), hll_cardinality(y.h) FROM c x JOIN c y ON x.dt = y.dt ORDER BY x.dt;
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+set cbo_cte_reuse_rate = 1.15;
+
+-- a CHAR argument, and a low-cardinality string column with a global dictionary
+CREATE TABLE t3 (
+    k1 int,
+    c1 char(10),
+    c2 varchar(32)
+)
+DUPLICATE KEY(k1)
+DISTRIBUTED BY HASH(k1) BUCKETS 3
+PROPERTIES ("replication_num" = "1");
+INSERT INTO t3 SELECT generate_series % 50, concat('c', generate_series % 300), concat('d', generate_series % 20) FROM TABLE(generate_series(1, 20000));
+SELECT count(DISTINCT c2) FROM t3;
+[UC] analyze full table t3;
+function: wait_global_dict_ready('c2', 't3')
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+SELECT k1 % 5, hll_cardinality(hll_union(hll_hash(c1))), hll_cardinality(hll_union(hll_hash(c2))) FROM t3 GROUP BY 1 ORDER BY 1;
+SELECT c2, hll_cardinality(hll_union(hll_hash(c2))), hll_cardinality(hll_union(hll_hash(c1))) FROM t3 GROUP BY c2 ORDER BY c2;
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+SELECT k1 % 5, hll_cardinality(hll_union(hll_hash(c1))), hll_cardinality(hll_union(hll_hash(c2))) FROM t3 GROUP BY 1 ORDER BY 1;
+SELECT c2, hll_cardinality(hll_union(hll_hash(c2))), hll_cardinality(hll_union(hll_hash(c1))) FROM t3 GROUP BY c2 ORDER BY c2;
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+set new_planner_agg_stage = 1;
+SELECT k1 % 5, hll_serialize(hll_sketch_agg(c1)) = hll_serialize(hll_union(hll_hash(c1))) FROM t3 GROUP BY 1 ORDER BY 1;
+set new_planner_agg_stage = 0;
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+
+-- materialized view rewrite still matches hll_union(hll_hash(x)) with the rewrite on
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+CREATE MATERIALIZED VIEW mv1
+DISTRIBUTED BY HASH(dt) BUCKETS 1
+REFRESH DEFERRED MANUAL
+PROPERTIES ("replication_num" = "1")
+AS SELECT dt, hll_union(hll_hash(user_id)) AS h FROM t1 GROUP BY dt;
+REFRESH MATERIALIZED VIEW mv1 WITH SYNC MODE;
+function: check_hit_materialized_view("SELECT dt, hll_cardinality(hll_union(hll_hash(user_id))) FROM t1 GROUP BY dt", "mv1")
+SELECT dt, hll_cardinality(hll_union(hll_hash(user_id))) FROM t1 GROUP BY dt ORDER BY dt;
+SELECT hll_cardinality(hll_union(hll_hash(user_id))) FROM t1 WHERE dt >= '2024-01-02';
+-- a refresh with the rewrite on stores what a refresh with it off stores
+SELECT dt, hll_cardinality(h) FROM mv1 ORDER BY dt;
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+REFRESH MATERIALIZED VIEW mv1 FORCE WITH SYNC MODE;
+SELECT dt, hll_cardinality(h) FROM mv1 ORDER BY dt;
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+DROP MATERIALIZED VIEW mv1;
+
+-- a join of two scans of the aggregate key table: rewriting one side does not change the other side's results
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+SELECT a.k1, hll_cardinality(a.h), b.s FROM (SELECT k1, hll_union(hll_hash(user_id)) h FROM t2 GROUP BY k1) a JOIN (SELECT k1, sum(v1) s FROM t2 GROUP BY k1) b ON a.k1 = b.k1 ORDER BY a.k1;
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))) FROM t2 GROUP BY k1 UNION ALL SELECT k1, max(v1) FROM t2 GROUP BY k1 ORDER BY 1, 2;
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+SELECT a.k1, hll_cardinality(a.h), b.s FROM (SELECT k1, hll_union(hll_hash(user_id)) h FROM t2 GROUP BY k1) a JOIN (SELECT k1, sum(v1) s FROM t2 GROUP BY k1) b ON a.k1 = b.k1 ORDER BY a.k1;
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))) FROM t2 GROUP BY k1 UNION ALL SELECT k1, max(v1) FROM t2 GROUP BY k1 ORDER BY 1, 2;
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+
+-- a LIMIT or a TOP-N between the aggregation and the scan turns pre-aggregation off: the row versions of a key that are
+-- not merged yet would take the places of other keys in it
+CREATE TABLE t4 (
+    user_id varchar(32),
+    v1 bigint SUM
+)
+AGGREGATE KEY(user_id)
+DISTRIBUTED BY HASH(user_id) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+CREATE TABLE t5 (
+    user_id varchar(32),
+    v1 bigint
+)
+UNIQUE KEY(user_id)
+DISTRIBUTED BY HASH(user_id) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+INSERT INTO t4 VALUES ('a', 10), ('b', 20);
+INSERT INTO t4 VALUES ('a', 1), ('b', 2), ('c', 3), ('d', 4);
+INSERT INTO t5 VALUES ('a', 10), ('b', 20);
+INSERT INTO t5 VALUES ('a', 1), ('b', 2), ('c', 3), ('d', 4);
+function: assert_explain_contains("SELECT hll_union(hll_hash(user_id)) FROM (SELECT user_id FROM t4 LIMIT 4) s", "PREAGGREGATION: OFF")
+SELECT hll_cardinality(hll_union(hll_hash(user_id))) FROM (SELECT user_id FROM t4 LIMIT 4) s;
+SELECT hll_cardinality(hll_union(hll_hash(user_id))) FROM (SELECT user_id FROM t5 LIMIT 4) s;
+SELECT hll_cardinality(hll_union(hll_hash(user_id))) FROM (SELECT user_id FROM t4 ORDER BY user_id LIMIT 2) s;
+SELECT hll_cardinality(hll_union(hll_hash(user_id))) FROM (SELECT user_id FROM t5 ORDER BY user_id LIMIT 2) s;
+function: assert_explain_contains("SELECT hll_union(hll_hash(user_id)) FROM t5", "PREAGGREGATION: ON")
+SELECT hll_cardinality(hll_union(hll_hash(user_id))) FROM t4;
+SELECT hll_cardinality(hll_union(hll_hash(user_id))) FROM t5;

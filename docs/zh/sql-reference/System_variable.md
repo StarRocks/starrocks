@@ -1050,6 +1050,14 @@ FROM test;
 * **数据类型**: boolean
 * **引入版本**: v3.2.0
 
+### enable_rewrite_hll_union_to_hll_sketch_agg
+
+* **描述**: 是否将 `hll_union(hll_hash(expr))` 和 `hll_raw_agg(hll_hash(expr))` 改写为 [`hll_sketch_agg(expr)`](./sql-functions/aggregate-functions/hll_sketch_agg.md)。改写后返回相同的 HLL 值，但不再为每一行输入生成一个 HLL 值。该改写在物化视图改写之后进行，因此使用 `hll_union(hll_hash(expr))` 定义的物化视图仍然可以用于改写查询。对于聚合表，如果 `expr` 是 Key 列，改写后的查询可以在扫描时开启预聚合。
+* **范围**: Session
+* **默认值**: `true`
+* **数据类型**: boolean
+* **引入版本**: v4.3.0
+
 ### enable_runtime_adaptive_dop
 
 * **范围**: Session

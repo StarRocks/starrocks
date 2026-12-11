@@ -1038,6 +1038,14 @@ StarRocks は 2 種類の RF を提供します：ローカル RF とグロー�
 * **タイプ**: boolean
 * **導入バージョン**: v3.2.0
 
+### enable_rewrite_hll_union_to_hll_sketch_agg
+
+* **説明**: `hll_union(hll_hash(expr))` と `hll_raw_agg(hll_hash(expr))` を [`hll_sketch_agg(expr)`](./sql-functions/aggregate-functions/hll_sketch_agg.md) に書き換えるかどうか。書き換え後も同じ HLL 値を返しますが、入力行ごとに HLL 値を作成しません。この書き換えはマテリアライズドビューによるクエリ書き換えの後に適用されるため、`hll_union(hll_hash(expr))` で定義されたマテリアライズドビューは引き続きクエリに使用できます。集計テーブルで `expr` がキー列の場合、書き換え後のクエリはスキャン時に事前集計を使用できます。
+* **スコープ**: Session
+* **デフォルト**: `true`
+* **タイプ**: boolean
+* **導入バージョン**: v4.3.0
+
 ### enable_runtime_adaptive_dop
 
 * **スコープ**: Session

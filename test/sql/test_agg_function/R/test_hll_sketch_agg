@@ -1,0 +1,903 @@
+-- name: test_hll_sketch_agg
+CREATE TABLE t1 (
+    k1 int,
+    dt date,
+    user_id varchar(32),
+    v1 int
+)
+DUPLICATE KEY(k1)
+DISTRIBUTED BY HASH(k1) BUCKETS 3
+PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t1 SELECT 1, '2024-01-01', concat('u', generate_series % 100), generate_series FROM TABLE(generate_series(1, 1000));
+-- result:
+-- !result
+INSERT INTO t1 SELECT 2, '2024-01-01', concat('u', generate_series % 160), generate_series FROM TABLE(generate_series(1, 1000));
+-- result:
+-- !result
+INSERT INTO t1 SELECT 3, '2024-01-02', concat('u', generate_series % 161), generate_series FROM TABLE(generate_series(1, 1000));
+-- result:
+-- !result
+INSERT INTO t1 SELECT 4, '2024-01-02', concat('u', generate_series % 3000), generate_series % 50 FROM TABLE(generate_series(1, 6000));
+-- result:
+-- !result
+INSERT INTO t1 SELECT 5, '2024-01-03', concat('u', generate_series), generate_series FROM TABLE(generate_series(1, 50000));
+-- result:
+-- !result
+INSERT INTO t1 VALUES (6, '2024-01-03', NULL, NULL), (6, '2024-01-03', NULL, 1), (7, '2024-01-03', NULL, 2), (7, '2024-01-03', 'u1', 3);
+-- result:
+-- !result
+set new_planner_agg_stage = 1;
+-- result:
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+-- result:
+-- !result
+SELECT k1, hll_cardinality(hll_sketch_agg(user_id)), hll_serialize(hll_sketch_agg(user_id)) = hll_serialize(hll_union(hll_hash(user_id))) FROM t1 GROUP BY k1 ORDER BY k1;
+-- result:
+1	100	1
+2	160	1
+3	161	1
+4	2986	1
+5	49998	1
+6	0	1
+7	1	1
+-- !result
+SELECT dt, hll_cardinality(hll_sketch_agg(user_id)), hll_serialize(hll_sketch_agg(user_id)) = hll_serialize(hll_union(hll_hash(user_id))) FROM t1 GROUP BY dt ORDER BY dt;
+-- result:
+2024-01-01	160	1
+2024-01-02	2986	1
+2024-01-03	49998	1
+-- !result
+SELECT hll_cardinality(hll_sketch_agg(user_id)), hll_serialize(hll_sketch_agg(user_id)) = hll_serialize(hll_union(hll_hash(user_id))) FROM t1;
+-- result:
+50001	1
+-- !result
+SELECT dt, hll_cardinality(hll_sketch_agg(v1)), hll_serialize(hll_sketch_agg(v1)) = hll_serialize(hll_union(hll_hash(v1))) FROM t1 GROUP BY dt ORDER BY dt;
+-- result:
+2024-01-01	1001	1
+2024-01-02	1002	1
+2024-01-03	50332	1
+-- !result
+set new_planner_agg_stage = 0;
+-- result:
+-- !result
+SELECT k1, hll_cardinality(hll_sketch_agg(user_id)), hll_cardinality(hll_union(hll_hash(user_id))) FROM t1 WHERE k1 >= 6 GROUP BY k1 ORDER BY k1;
+-- result:
+6	0	0
+7	1	1
+-- !result
+SELECT hll_serialize(hll_sketch_agg(user_id)) IS NULL, hll_serialize(hll_union(hll_hash(user_id))) IS NULL FROM t1 WHERE k1 < 0;
+-- result:
+1	1
+-- !result
+function: assert_explain_not_contains("SELECT k1, hll_union(hll_hash(user_id)) FROM t1 GROUP BY k1", "hll_sketch_agg")
+-- result:
+None
+-- !result
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))), hll_cardinality(hll_raw_agg(hll_hash(user_id))) FROM t1 GROUP BY k1 ORDER BY k1;
+-- result:
+1	100	100
+2	160	160
+3	161	161
+4	2986	2986
+5	49998	49998
+6	0	0
+7	1	1
+-- !result
+SELECT dt, hll_cardinality(hll_union(hll_hash(v1))), hll_cardinality(hll_union(hll_hash(concat(user_id, '-', dt)))) FROM t1 GROUP BY dt ORDER BY dt;
+-- result:
+2024-01-01	1001	160
+2024-01-02	1002	2994
+2024-01-03	50332	50642
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+-- result:
+-- !result
+function: assert_explain_contains("SELECT k1, hll_union(hll_hash(user_id)) FROM t1 GROUP BY k1", "hll_sketch_agg")
+-- result:
+None
+-- !result
+function: assert_explain_contains("SELECT dt, hll_raw_agg(hll_hash(v1)) FROM t1 GROUP BY dt", "hll_sketch_agg")
+-- result:
+None
+-- !result
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))), hll_cardinality(hll_raw_agg(hll_hash(user_id))) FROM t1 GROUP BY k1 ORDER BY k1;
+-- result:
+1	100	100
+2	160	160
+3	161	161
+4	2986	2986
+5	49998	49998
+6	0	0
+7	1	1
+-- !result
+SELECT dt, hll_cardinality(hll_union(hll_hash(v1))), hll_cardinality(hll_union(hll_hash(concat(user_id, '-', dt)))) FROM t1 GROUP BY dt ORDER BY dt;
+-- result:
+2024-01-01	1001	160
+2024-01-02	1002	2994
+2024-01-03	50332	50642
+-- !result
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))) FROM t1 WHERE k1 >= 6 GROUP BY k1 ORDER BY k1;
+-- result:
+6	0
+7	1
+-- !result
+SELECT hll_serialize(hll_union(hll_hash(user_id))) IS NULL FROM t1 WHERE k1 < 0;
+-- result:
+1
+-- !result
+set streaming_preaggregation_mode = "force_streaming";
+-- result:
+-- !result
+SELECT dt, hll_cardinality(hll_union(hll_hash(user_id))) FROM t1 GROUP BY dt ORDER BY dt;
+-- result:
+2024-01-01	160
+2024-01-02	2986
+2024-01-03	49998
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+-- result:
+-- !result
+SELECT dt, hll_serialize(hll_sketch_agg(user_id)) = hll_serialize(hll_union(hll_hash(user_id))) FROM t1 GROUP BY dt ORDER BY dt;
+-- result:
+2024-01-01	1
+2024-01-02	1
+2024-01-03	1
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+-- result:
+-- !result
+set streaming_preaggregation_mode = "auto";
+-- result:
+-- !result
+CREATE TABLE t2 (
+    k1 int,
+    dt date,
+    user_id varchar(32),
+    v1 bigint SUM
+)
+AGGREGATE KEY(k1, dt, user_id)
+DISTRIBUTED BY HASH(k1) BUCKETS 3
+PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t2 SELECT k1, dt, user_id, v1 FROM t1;
+-- result:
+-- !result
+INSERT INTO t2 SELECT k1, dt, user_id, v1 FROM t1 WHERE k1 <= 4;
+-- result:
+-- !result
+function: assert_explain_contains("SELECT dt, hll_union(hll_hash(user_id)) FROM t2 GROUP BY dt", "PREAGGREGATION: ON")
+-- result:
+None
+-- !result
+SELECT dt, hll_cardinality(hll_union(hll_hash(user_id))) FROM t2 GROUP BY dt ORDER BY dt;
+-- result:
+2024-01-01	160
+2024-01-02	2986
+2024-01-03	49998
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+-- result:
+-- !result
+SELECT dt, hll_cardinality(hll_union(hll_hash(user_id))) FROM t2 GROUP BY dt ORDER BY dt;
+-- result:
+2024-01-01	160
+2024-01-02	2986
+2024-01-03	49998
+-- !result
+set streaming_preaggregation_mode = "force_preaggregation";
+-- result:
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+-- result:
+-- !result
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))), hll_cardinality(hll_raw_agg(hll_hash(user_id))) FROM t1 GROUP BY k1 ORDER BY k1;
+-- result:
+1	100	100
+2	160	160
+3	161	161
+4	2986	2986
+5	49998	49998
+6	0	0
+7	1	1
+-- !result
+SELECT dt, hll_cardinality(hll_union(hll_hash(v1))), hll_union_agg(hll_hash(user_id)) FROM t1 GROUP BY dt ORDER BY dt;
+-- result:
+2024-01-01	1001	160
+2024-01-02	1002	2986
+2024-01-03	50332	49998
+-- !result
+SELECT hll_cardinality(hll_union(hll_hash(user_id))) FROM t1;
+-- result:
+50001
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+-- result:
+-- !result
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))), hll_cardinality(hll_raw_agg(hll_hash(user_id))) FROM t1 GROUP BY k1 ORDER BY k1;
+-- result:
+1	100	100
+2	160	160
+3	161	161
+4	2986	2986
+5	49998	49998
+6	0	0
+7	1	1
+-- !result
+SELECT dt, hll_cardinality(hll_union(hll_hash(v1))), hll_union_agg(hll_hash(user_id)) FROM t1 GROUP BY dt ORDER BY dt;
+-- result:
+2024-01-01	1001	160
+2024-01-02	1002	2986
+2024-01-03	50332	49998
+-- !result
+SELECT hll_cardinality(hll_union(hll_hash(user_id))) FROM t1;
+-- result:
+50001
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+-- result:
+-- !result
+set streaming_preaggregation_mode = "auto";
+-- result:
+-- !result
+set enable_sort_aggregate = true;
+-- result:
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+-- result:
+-- !result
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))), hll_cardinality(hll_raw_agg(hll_hash(user_id))) FROM t1 GROUP BY k1 ORDER BY k1;
+-- result:
+1	100	100
+2	160	160
+3	161	161
+4	2986	2986
+5	49998	49998
+6	0	0
+7	1	1
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+-- result:
+-- !result
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))), hll_cardinality(hll_raw_agg(hll_hash(user_id))) FROM t1 GROUP BY k1 ORDER BY k1;
+-- result:
+1	100	100
+2	160	160
+3	161	161
+4	2986	2986
+5	49998	49998
+6	0	0
+7	1	1
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+-- result:
+-- !result
+set enable_sort_aggregate = false;
+-- result:
+-- !result
+set enable_spill = true;
+-- result:
+-- !result
+set spill_mode = "force";
+-- result:
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+-- result:
+-- !result
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))), hll_cardinality(hll_raw_agg(hll_hash(user_id))) FROM t1 GROUP BY k1 ORDER BY k1;
+-- result:
+1	100	100
+2	160	160
+3	161	161
+4	2986	2986
+5	49998	49998
+6	0	0
+7	1	1
+-- !result
+SELECT dt, hll_cardinality(hll_union(hll_hash(v1))), hll_union_agg(hll_hash(user_id)) FROM t1 GROUP BY dt ORDER BY dt;
+-- result:
+2024-01-01	1001	160
+2024-01-02	1002	2986
+2024-01-03	50332	49998
+-- !result
+SELECT hll_cardinality(hll_union(hll_hash(user_id))) FROM t1;
+-- result:
+50001
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+-- result:
+-- !result
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))), hll_cardinality(hll_raw_agg(hll_hash(user_id))) FROM t1 GROUP BY k1 ORDER BY k1;
+-- result:
+1	100	100
+2	160	160
+3	161	161
+4	2986	2986
+5	49998	49998
+6	0	0
+7	1	1
+-- !result
+SELECT dt, hll_cardinality(hll_union(hll_hash(v1))), hll_union_agg(hll_hash(user_id)) FROM t1 GROUP BY dt ORDER BY dt;
+-- result:
+2024-01-01	1001	160
+2024-01-02	1002	2986
+2024-01-03	50332	49998
+-- !result
+SELECT hll_cardinality(hll_union(hll_hash(user_id))) FROM t1;
+-- result:
+50001
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+-- result:
+-- !result
+set enable_spill = false;
+-- result:
+-- !result
+set new_planner_agg_stage = 1;
+-- result:
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+-- result:
+-- !result
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))), hll_cardinality(hll_raw_agg(hll_hash(user_id))) FROM t1 GROUP BY k1 ORDER BY k1;
+-- result:
+1	100	100
+2	160	160
+3	161	161
+4	2986	2986
+5	49998	49998
+6	0	0
+7	1	1
+-- !result
+SELECT dt, hll_cardinality(hll_union(hll_hash(v1))), hll_union_agg(hll_hash(user_id)) FROM t1 GROUP BY dt ORDER BY dt;
+-- result:
+2024-01-01	1001	160
+2024-01-02	1002	2986
+2024-01-03	50332	49998
+-- !result
+SELECT hll_cardinality(hll_union(hll_hash(user_id))) FROM t1;
+-- result:
+50001
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+-- result:
+-- !result
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))), hll_cardinality(hll_raw_agg(hll_hash(user_id))) FROM t1 GROUP BY k1 ORDER BY k1;
+-- result:
+1	100	100
+2	160	160
+3	161	161
+4	2986	2986
+5	49998	49998
+6	0	0
+7	1	1
+-- !result
+SELECT dt, hll_cardinality(hll_union(hll_hash(v1))), hll_union_agg(hll_hash(user_id)) FROM t1 GROUP BY dt ORDER BY dt;
+-- result:
+2024-01-01	1001	160
+2024-01-02	1002	2986
+2024-01-03	50332	49998
+-- !result
+SELECT hll_cardinality(hll_union(hll_hash(user_id))) FROM t1;
+-- result:
+50001
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+-- result:
+-- !result
+set new_planner_agg_stage = 2;
+-- result:
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+-- result:
+-- !result
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))), hll_cardinality(hll_raw_agg(hll_hash(user_id))) FROM t1 GROUP BY k1 ORDER BY k1;
+-- result:
+1	100	100
+2	160	160
+3	161	161
+4	2986	2986
+5	49998	49998
+6	0	0
+7	1	1
+-- !result
+SELECT dt, hll_cardinality(hll_union(hll_hash(v1))), hll_union_agg(hll_hash(user_id)) FROM t1 GROUP BY dt ORDER BY dt;
+-- result:
+2024-01-01	1001	160
+2024-01-02	1002	2986
+2024-01-03	50332	49998
+-- !result
+SELECT hll_cardinality(hll_union(hll_hash(user_id))) FROM t1;
+-- result:
+50001
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+-- result:
+-- !result
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))), hll_cardinality(hll_raw_agg(hll_hash(user_id))) FROM t1 GROUP BY k1 ORDER BY k1;
+-- result:
+1	100	100
+2	160	160
+3	161	161
+4	2986	2986
+5	49998	49998
+6	0	0
+7	1	1
+-- !result
+SELECT dt, hll_cardinality(hll_union(hll_hash(v1))), hll_union_agg(hll_hash(user_id)) FROM t1 GROUP BY dt ORDER BY dt;
+-- result:
+2024-01-01	1001	160
+2024-01-02	1002	2986
+2024-01-03	50332	49998
+-- !result
+SELECT hll_cardinality(hll_union(hll_hash(user_id))) FROM t1;
+-- result:
+50001
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+-- result:
+-- !result
+set new_planner_agg_stage = 3;
+-- result:
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+-- result:
+-- !result
+SELECT dt, count(DISTINCT k1), hll_cardinality(hll_union(hll_hash(user_id))) FROM t1 GROUP BY dt ORDER BY dt;
+-- result:
+2024-01-01	2	160
+2024-01-02	2	2986
+2024-01-03	3	49998
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+-- result:
+-- !result
+SELECT dt, count(DISTINCT k1), hll_cardinality(hll_union(hll_hash(user_id))) FROM t1 GROUP BY dt ORDER BY dt;
+-- result:
+2024-01-01	2	160
+2024-01-02	2	2986
+2024-01-03	3	49998
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+-- result:
+-- !result
+set new_planner_agg_stage = 4;
+-- result:
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+-- result:
+-- !result
+SELECT count(DISTINCT k1), hll_cardinality(hll_union(hll_hash(user_id))) FROM t1;
+-- result:
+7	50001
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+-- result:
+-- !result
+SELECT count(DISTINCT k1), hll_cardinality(hll_union(hll_hash(user_id))) FROM t1;
+-- result:
+7	50001
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+-- result:
+-- !result
+set new_planner_agg_stage = 0;
+-- result:
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+-- result:
+-- !result
+SELECT k1, hll_cardinality(hll_union(hll_hash(CAST(NULL AS VARCHAR)))), hll_cardinality(hll_union(hll_hash('a'))), hll_cardinality(hll_union(hll_hash(NULL))) FROM t1 GROUP BY k1 ORDER BY k1;
+-- result:
+1	0	1	0
+2	0	1	0
+3	0	1	0
+4	0	1	0
+5	0	1	0
+6	0	1	0
+7	0	1	0
+-- !result
+SELECT hll_cardinality(hll_union(hll_hash(CAST(NULL AS INT)))), hll_cardinality(hll_raw_agg(hll_hash(''))) FROM t1;
+-- result:
+0	1
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+-- result:
+-- !result
+SELECT k1, hll_cardinality(hll_union(hll_hash(CAST(NULL AS VARCHAR)))), hll_cardinality(hll_union(hll_hash('a'))), hll_cardinality(hll_union(hll_hash(NULL))) FROM t1 GROUP BY k1 ORDER BY k1;
+-- result:
+1	0	1	0
+2	0	1	0
+3	0	1	0
+4	0	1	0
+5	0	1	0
+6	0	1	0
+7	0	1	0
+-- !result
+SELECT hll_cardinality(hll_union(hll_hash(CAST(NULL AS INT)))), hll_cardinality(hll_raw_agg(hll_hash(''))) FROM t1;
+-- result:
+0	1
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+-- result:
+-- !result
+CREATE TABLE t0 LIKE t1;
+-- result:
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+-- result:
+-- !result
+SELECT hll_serialize(hll_union(hll_hash(user_id))) IS NULL, hll_cardinality(hll_union(hll_hash(user_id))) FROM t0;
+-- result:
+1	None
+-- !result
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))) FROM t0 GROUP BY k1;
+-- result:
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+-- result:
+-- !result
+SELECT hll_serialize(hll_union(hll_hash(user_id))) IS NULL, hll_cardinality(hll_union(hll_hash(user_id))) FROM t0;
+-- result:
+1	None
+-- !result
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))) FROM t0 GROUP BY k1;
+-- result:
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+-- result:
+-- !result
+set cbo_cte_reuse = true;
+-- result:
+-- !result
+set cbo_cte_reuse_rate = 0;
+-- result:
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+-- result:
+-- !result
+SELECT dt, k1, hll_cardinality(hll_union(hll_hash(user_id))) FROM t1 GROUP BY ROLLUP(dt, k1) ORDER BY dt, k1;
+-- result:
+None	None	50001
+2024-01-01	None	160
+2024-01-01	1	100
+2024-01-01	2	160
+2024-01-02	None	2986
+2024-01-02	3	161
+2024-01-02	4	2986
+2024-01-03	None	49998
+2024-01-03	5	49998
+2024-01-03	6	0
+2024-01-03	7	1
+-- !result
+SELECT hll_cardinality(hll_union(hll_hash(u))) FROM (SELECT user_id u FROM t1 WHERE k1 <= 3 UNION ALL SELECT concat(user_id, 'x') FROM t1 WHERE k1 >= 4) t;
+-- result:
+50105
+-- !result
+WITH c AS (SELECT dt, hll_union(hll_hash(user_id)) h FROM t1 GROUP BY dt) SELECT x.dt, hll_cardinality(x.h), hll_cardinality(y.h) FROM c x JOIN c y ON x.dt = y.dt ORDER BY x.dt;
+-- result:
+2024-01-01	160	160
+2024-01-02	2986	2986
+2024-01-03	49998	49998
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+-- result:
+-- !result
+SELECT dt, k1, hll_cardinality(hll_union(hll_hash(user_id))) FROM t1 GROUP BY ROLLUP(dt, k1) ORDER BY dt, k1;
+-- result:
+None	None	50001
+2024-01-01	None	160
+2024-01-01	1	100
+2024-01-01	2	160
+2024-01-02	None	2986
+2024-01-02	3	161
+2024-01-02	4	2986
+2024-01-03	None	49998
+2024-01-03	5	49998
+2024-01-03	6	0
+2024-01-03	7	1
+-- !result
+SELECT hll_cardinality(hll_union(hll_hash(u))) FROM (SELECT user_id u FROM t1 WHERE k1 <= 3 UNION ALL SELECT concat(user_id, 'x') FROM t1 WHERE k1 >= 4) t;
+-- result:
+50105
+-- !result
+WITH c AS (SELECT dt, hll_union(hll_hash(user_id)) h FROM t1 GROUP BY dt) SELECT x.dt, hll_cardinality(x.h), hll_cardinality(y.h) FROM c x JOIN c y ON x.dt = y.dt ORDER BY x.dt;
+-- result:
+2024-01-01	160	160
+2024-01-02	2986	2986
+2024-01-03	49998	49998
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+-- result:
+-- !result
+set cbo_cte_reuse_rate = 1.15;
+-- result:
+-- !result
+CREATE TABLE t3 (
+    k1 int,
+    c1 char(10),
+    c2 varchar(32)
+)
+DUPLICATE KEY(k1)
+DISTRIBUTED BY HASH(k1) BUCKETS 3
+PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t3 SELECT generate_series % 50, concat('c', generate_series % 300), concat('d', generate_series % 20) FROM TABLE(generate_series(1, 20000));
+-- result:
+-- !result
+SELECT count(DISTINCT c2) FROM t3;
+-- result:
+20
+-- !result
+[UC] analyze full table t3;
+function: wait_global_dict_ready('c2', 't3')
+-- result:
+
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+-- result:
+-- !result
+SELECT k1 % 5, hll_cardinality(hll_union(hll_hash(c1))), hll_cardinality(hll_union(hll_hash(c2))) FROM t3 GROUP BY 1 ORDER BY 1;
+-- result:
+0	60	4
+1	60	4
+2	60	4
+3	60	4
+4	60	4
+-- !result
+SELECT c2, hll_cardinality(hll_union(hll_hash(c2))), hll_cardinality(hll_union(hll_hash(c1))) FROM t3 GROUP BY c2 ORDER BY c2;
+-- result:
+d0	1	15
+d1	1	15
+d10	1	15
+d11	1	15
+d12	1	15
+d13	1	15
+d14	1	15
+d15	1	15
+d16	1	15
+d17	1	15
+d18	1	15
+d19	1	15
+d2	1	15
+d3	1	15
+d4	1	15
+d5	1	15
+d6	1	15
+d7	1	15
+d8	1	15
+d9	1	15
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+-- result:
+-- !result
+SELECT k1 % 5, hll_cardinality(hll_union(hll_hash(c1))), hll_cardinality(hll_union(hll_hash(c2))) FROM t3 GROUP BY 1 ORDER BY 1;
+-- result:
+0	60	4
+1	60	4
+2	60	4
+3	60	4
+4	60	4
+-- !result
+SELECT c2, hll_cardinality(hll_union(hll_hash(c2))), hll_cardinality(hll_union(hll_hash(c1))) FROM t3 GROUP BY c2 ORDER BY c2;
+-- result:
+d0	1	15
+d1	1	15
+d10	1	15
+d11	1	15
+d12	1	15
+d13	1	15
+d14	1	15
+d15	1	15
+d16	1	15
+d17	1	15
+d18	1	15
+d19	1	15
+d2	1	15
+d3	1	15
+d4	1	15
+d5	1	15
+d6	1	15
+d7	1	15
+d8	1	15
+d9	1	15
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+-- result:
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+-- result:
+-- !result
+set new_planner_agg_stage = 1;
+-- result:
+-- !result
+SELECT k1 % 5, hll_serialize(hll_sketch_agg(c1)) = hll_serialize(hll_union(hll_hash(c1))) FROM t3 GROUP BY 1 ORDER BY 1;
+-- result:
+0	1
+1	1
+2	1
+3	1
+4	1
+-- !result
+set new_planner_agg_stage = 0;
+-- result:
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+-- result:
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+-- result:
+-- !result
+CREATE MATERIALIZED VIEW mv1
+DISTRIBUTED BY HASH(dt) BUCKETS 1
+REFRESH DEFERRED MANUAL
+PROPERTIES ("replication_num" = "1")
+AS SELECT dt, hll_union(hll_hash(user_id)) AS h FROM t1 GROUP BY dt;
+-- result:
+-- !result
+REFRESH MATERIALIZED VIEW mv1 WITH SYNC MODE;
+function: check_hit_materialized_view("SELECT dt, hll_cardinality(hll_union(hll_hash(user_id))) FROM t1 GROUP BY dt", "mv1")
+-- result:
+None
+-- !result
+SELECT dt, hll_cardinality(hll_union(hll_hash(user_id))) FROM t1 GROUP BY dt ORDER BY dt;
+-- result:
+2024-01-01	160
+2024-01-02	2986
+2024-01-03	49998
+-- !result
+SELECT hll_cardinality(hll_union(hll_hash(user_id))) FROM t1 WHERE dt >= '2024-01-02';
+-- result:
+50001
+-- !result
+SELECT dt, hll_cardinality(h) FROM mv1 ORDER BY dt;
+-- result:
+2024-01-01	160
+2024-01-02	2986
+2024-01-03	49998
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+-- result:
+-- !result
+REFRESH MATERIALIZED VIEW mv1 FORCE WITH SYNC MODE;
+SELECT dt, hll_cardinality(h) FROM mv1 ORDER BY dt;
+-- result:
+2024-01-01	160
+2024-01-02	2986
+2024-01-03	49998
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+-- result:
+-- !result
+DROP MATERIALIZED VIEW mv1;
+-- result:
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+-- result:
+-- !result
+SELECT a.k1, hll_cardinality(a.h), b.s FROM (SELECT k1, hll_union(hll_hash(user_id)) h FROM t2 GROUP BY k1) a JOIN (SELECT k1, sum(v1) s FROM t2 GROUP BY k1) b ON a.k1 = b.k1 ORDER BY a.k1;
+-- result:
+1	100	1001000
+2	160	1001000
+3	161	1001000
+4	2986	294000
+5	49998	1250025000
+6	0	1
+7	1	5
+-- !result
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))) FROM t2 GROUP BY k1 UNION ALL SELECT k1, max(v1) FROM t2 GROUP BY k1 ORDER BY 1, 2;
+-- result:
+1	100
+1	11000
+2	160
+2	7280
+3	161
+3	7238
+4	196
+4	2986
+5	49998
+5	50000
+6	0
+6	1
+7	1
+7	3
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = false;
+-- result:
+-- !result
+SELECT a.k1, hll_cardinality(a.h), b.s FROM (SELECT k1, hll_union(hll_hash(user_id)) h FROM t2 GROUP BY k1) a JOIN (SELECT k1, sum(v1) s FROM t2 GROUP BY k1) b ON a.k1 = b.k1 ORDER BY a.k1;
+-- result:
+1	100	1001000
+2	160	1001000
+3	161	1001000
+4	2986	294000
+5	49998	1250025000
+6	0	1
+7	1	5
+-- !result
+SELECT k1, hll_cardinality(hll_union(hll_hash(user_id))) FROM t2 GROUP BY k1 UNION ALL SELECT k1, max(v1) FROM t2 GROUP BY k1 ORDER BY 1, 2;
+-- result:
+1	100
+1	11000
+2	160
+2	7280
+3	161
+3	7238
+4	196
+4	2986
+5	49998
+5	50000
+6	0
+6	1
+7	1
+7	3
+-- !result
+set enable_rewrite_hll_union_to_hll_sketch_agg = true;
+-- result:
+-- !result
+CREATE TABLE t4 (
+    user_id varchar(32),
+    v1 bigint SUM
+)
+AGGREGATE KEY(user_id)
+DISTRIBUTED BY HASH(user_id) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+CREATE TABLE t5 (
+    user_id varchar(32),
+    v1 bigint
+)
+UNIQUE KEY(user_id)
+DISTRIBUTED BY HASH(user_id) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t4 VALUES ('a', 10), ('b', 20);
+-- result:
+-- !result
+INSERT INTO t4 VALUES ('a', 1), ('b', 2), ('c', 3), ('d', 4);
+-- result:
+-- !result
+INSERT INTO t5 VALUES ('a', 10), ('b', 20);
+-- result:
+-- !result
+INSERT INTO t5 VALUES ('a', 1), ('b', 2), ('c', 3), ('d', 4);
+-- result:
+-- !result
+function: assert_explain_contains("SELECT hll_union(hll_hash(user_id)) FROM (SELECT user_id FROM t4 LIMIT 4) s", "PREAGGREGATION: OFF")
+-- result:
+None
+-- !result
+SELECT hll_cardinality(hll_union(hll_hash(user_id))) FROM (SELECT user_id FROM t4 LIMIT 4) s;
+-- result:
+4
+-- !result
+SELECT hll_cardinality(hll_union(hll_hash(user_id))) FROM (SELECT user_id FROM t5 LIMIT 4) s;
+-- result:
+4
+-- !result
+SELECT hll_cardinality(hll_union(hll_hash(user_id))) FROM (SELECT user_id FROM t4 ORDER BY user_id LIMIT 2) s;
+-- result:
+2
+-- !result
+SELECT hll_cardinality(hll_union(hll_hash(user_id))) FROM (SELECT user_id FROM t5 ORDER BY user_id LIMIT 2) s;
+-- result:
+2
+-- !result
+function: assert_explain_contains("SELECT hll_union(hll_hash(user_id)) FROM t5", "PREAGGREGATION: ON")
+-- result:
+None
+-- !result
+SELECT hll_cardinality(hll_union(hll_hash(user_id))) FROM t4;
+-- result:
+4
+-- !result
+SELECT hll_cardinality(hll_union(hll_hash(user_id))) FROM t5;
+-- result:
+4
+-- !result
