@@ -706,8 +706,17 @@ StatusOr<ColumnPtr> HttpRequestFunctions::http_request(FunctionContext* context,
     constexpr int32_t MIN_TIMEOUT_MS = 1;
     constexpr int32_t MAX_TIMEOUT_MS = 300000;
 
+    // Requests are sent one row at a time and each one can block for up to MAX_TIMEOUT_MS, so check
+    // for cancellation before every request. Without this, a query that was killed or timed out kept
+    // sending the requests of the remaining rows.
+    RuntimeState* runtime_state = context->state();
+
     // Process each row
     for (size_t i = 0; i < num_rows; i++) {
+        if (runtime_state != nullptr && runtime_state->is_cancelled()) {
+            return Status::Cancelled("http_request() stopped because the query was cancelled");
+        }
+
         if (url_viewer.is_null(i)) {
             result.append_null();
             continue;

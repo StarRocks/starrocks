@@ -1542,6 +1542,22 @@ TEST_F(HttpRequestIntegrationTest, CustomHeaders) {
     EXPECT_TRUE(response.find("test-value") != std::string::npos);
 }
 
+// No request is sent once the query has been cancelled
+TEST_F(HttpRequestIntegrationTest, CancelledQuerySendsNoRequest) {
+    _runtime_state->set_is_cancelled(true);
+
+    auto columns = make_columns(s_integ_base_url + "/json");
+    auto result = HttpRequestFunctions::http_request(_ctx.get(), columns);
+    ASSERT_FALSE(result.ok());
+    EXPECT_TRUE(result.status().is_cancelled()) << result.status();
+
+    // The same call succeeds when the query is not cancelled
+    _runtime_state->set_is_cancelled(false);
+    result = HttpRequestFunctions::http_request(_ctx.get(), columns);
+    ASSERT_TRUE(result.ok());
+    EXPECT_TRUE(get_response(result.value()).find("\"status\": 200") != std::string::npos);
+}
+
 // HTTP 500 response - covers build_json_response with non-200 status
 TEST_F(HttpRequestIntegrationTest, Http500Response) {
     auto columns = make_columns(s_integ_base_url + "/error500");
