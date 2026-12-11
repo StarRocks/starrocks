@@ -92,6 +92,7 @@ add_executable(connector_hive_test
         ${BE_TEST_MACOS_LINK_STUBS}
         hive/hive_test_main.cpp
         hive/hive_connector_test.cpp
+        hive/delta_lake_chunk_sink_test.cpp
         hive/hive_chunk_sink_test.cpp
         hive/scanner/cache_select_scanner_test.cpp
         hive/scanner/hdfs_scanner_json_test.cpp

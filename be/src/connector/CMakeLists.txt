@@ -45,6 +45,7 @@ target_link_libraries(ConnectorCommon PUBLIC
 
 ADD_BE_LIB(ConnectorHive
         hive/hive_connector.cpp
+        hive/delta_lake_chunk_sink.cpp
         hive/hive_chunk_sink.cpp
         hive/scanner/cache_select_scanner.cpp
         hive/scanner/hdfs_scanner.cpp
