@@ -3,22 +3,18 @@
 create database db_${uuid0};
 use db_${uuid0};
 
-shell: ossutil64 mkdir oss://${oss_bucket}/test_files/csv_format/${uuid0} >/dev/null || echo "exit 0" >/dev/null
-shell: ossutil64 cp --force ./sql/test_files/csv_format/ip.csv oss://${oss_bucket}/test_files/csv_format/${uuid0}/ | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} mkdir ${storage_root}/test_files/csv_format/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} cp --force ./sql/test_files/csv_format/ip.csv ${storage_root}/test_files/csv_format/${uuid0}/ > /dev/null
 
-select * from files("path" = "oss://${oss_bucket}/test_files/csv_format/${uuid0}/*",
-    "fs.oss.endpoint" = "${oss_endpoint}",
-    "fs.oss.accessKeyId" = "${oss_ak}",
-    "fs.oss.accessKeySecret" = "${oss_sk}",
+select * from files("path" = "${storage_root}/test_files/csv_format/${uuid0}/*",
+    ${storage_props},
     "format" = "csv",
     "csv.column_separator" = "|",
     "csv.row_delimiter" = "\n");
-desc files("path" = "oss://${oss_bucket}/test_files/csv_format/${uuid0}/*",
-    "fs.oss.endpoint" = "${oss_endpoint}",
-    "fs.oss.accessKeyId" = "${oss_ak}",
-    "fs.oss.accessKeySecret" = "${oss_sk}",
+desc files("path" = "${storage_root}/test_files/csv_format/${uuid0}/*",
+    ${storage_props},
     "format" = "csv",
     "csv.column_separator" = "|",
     "csv.row_delimiter" = "\n");
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_files/csv_format/${uuid0}/ > /dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/csv_format/${uuid0}/ > /dev/null

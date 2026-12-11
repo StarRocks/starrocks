@@ -3,31 +3,25 @@
 create database db_${uuid0};
 use db_${uuid0};
 
-shell: ossutil64 mkdir oss://${oss_bucket}/test_files/parquet_format/${uuid0} >/dev/null || echo "exit 0" >/dev/null
-shell: ossutil64 cp --force ./sql/test_files/parquet_format/json.parquet oss://${oss_bucket}/test_files/parquet_format/${uuid0}/ | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} mkdir ${storage_root}/test_files/parquet_format/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/json.parquet ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
 
 select * from files(
-    "path" = "oss://${oss_bucket}/test_files/parquet_format/${uuid0}/*",
-    "fs.oss.endpoint" = "${oss_endpoint}",
-    "fs.oss.accessKeyId" = "${oss_ak}",
-    "fs.oss.accessKeySecret" = "${oss_sk}",
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
+    ${storage_props},
     "format" = "parquet");
 
 create table t1 as select * from files(
-    "path" = "oss://${oss_bucket}/test_files/parquet_format/${uuid0}/*",
-    "fs.oss.endpoint" = "${oss_endpoint}",
-    "fs.oss.accessKeyId" = "${oss_ak}",
-    "fs.oss.accessKeySecret" = "${oss_sk}",
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
+    ${storage_props},
     "format" = "parquet");
 desc t1;
 
 create table t2 (id bigint, array_col array<varchar(100)>);
 insert into t2 select * from files(
-    "path" = "oss://${oss_bucket}/test_files/parquet_format/${uuid0}/*",
-    "fs.oss.endpoint" = "${oss_endpoint}",
-    "fs.oss.accessKeyId" = "${oss_ak}",
-    "fs.oss.accessKeySecret" = "${oss_sk}",
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
+    ${storage_props},
     "format" = "parquet");
 select * from t2;
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_files/parquet_format/${uuid0}/ > /dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null

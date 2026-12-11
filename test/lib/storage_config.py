@@ -35,7 +35,9 @@ from collections import namedtuple
 BACKENDS = ("oss", "s3", "minio", "local")
 DEFAULT_LOCAL_ROOT = "file:///tmp/starrocks-sql-test/storage"
 
-StorageConfig = namedtuple("StorageConfig", ["backend", "root", "cli", "catalog_props", "env"])
+StorageConfig = namedtuple(
+    "StorageConfig", ["backend", "root", "cli", "catalog_props", "sql_props", "env"]
+)
 
 
 def _shim_path():
@@ -47,8 +49,10 @@ def resolve(backend="oss", bucket="", access_key="", secret_key="", endpoint="",
     """Return the StorageConfig for one backend.
 
     ``catalog_props`` is a dict of catalog properties (IAM credentials, endpoint
-    and path style) for an object store; it is empty for local disk. ``env`` is
-    exported to every ``shell:`` command.
+    and path style) for an object store; it is empty for local disk.
+    ``sql_props`` is the same list as a comma-separated SQL fragment and is
+    always non-empty, so it can be spliced into a ``files(...)`` property list.
+    ``env`` is exported to every ``shell:`` command.
     """
     backend = (backend or "oss").strip().lower()
     if backend not in BACKENDS:
@@ -57,6 +61,9 @@ def resolve(backend="oss", bucket="", access_key="", secret_key="", endpoint="",
     if backend == "local":
         root = (root_override or DEFAULT_LOCAL_ROOT).rstrip("/")
         catalog_props = {}
+        # `${storage_props}` is spliced into a property list, so it can never
+        # be empty; a filesystem has no credentials, so use an inert property.
+        sql_props = '"aws.s3.use_instance_profile" = "false"'
     else:
         scheme = "oss" if backend == "oss" else "s3"
         root = (root_override or ("%s://%s" % (scheme, bucket))).rstrip("/")
@@ -71,6 +78,7 @@ def resolve(backend="oss", bucket="", access_key="", secret_key="", endpoint="",
         if str(path_style).lower() == "true":
             props["aws.s3.enable_path_style_access"] = "true"
         catalog_props = props
+        sql_props = ", ".join('"%s" = "%s"' % (key, value) for key, value in props.items())
 
     # `${storage_cli}` is interpolated into a `shell:` command, so a checkout
     # path containing spaces has to stay a single shell word.
@@ -84,4 +92,4 @@ def resolve(backend="oss", bucket="", access_key="", secret_key="", endpoint="",
         "STORAGE_ENDPOINT": endpoint,
         "STORAGE_REGION": region,
     }
-    return StorageConfig(backend, root, cli, catalog_props, env)
+    return StorageConfig(backend, root, cli, catalog_props, sql_props, env)

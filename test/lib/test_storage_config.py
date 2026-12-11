@@ -91,6 +91,20 @@ class StorageConfigTest(unittest.TestCase):
         self.assertEqual("SK", cfg.env["STORAGE_SECRET_KEY"])
         self.assertEqual("http://127.0.0.1:39000", cfg.env["STORAGE_ENDPOINT"])
 
+    def test_sql_props_is_a_comma_separated_list(self):
+        cfg = storage_config.resolve(
+            backend="minio", bucket="b", access_key="AK", secret_key="SK",
+            endpoint="http://127.0.0.1:39000",
+        )
+        self.assertIn('"aws.s3.access_key" = "AK"', cfg.sql_props)
+        self.assertIn('"aws.s3.access_key" = "AK", "aws.s3.secret_key" = "SK"', cfg.sql_props)
+        self.assertIn('"aws.s3.enable_path_style_access" = "true"', cfg.sql_props)
+
+    def test_local_sql_props_is_never_empty(self):
+        cfg = storage_config.resolve(backend="local")
+        self.assertTrue(cfg.sql_props)
+        self.assertIn("use_instance_profile", cfg.sql_props)
+
     def test_shim_path_is_shell_quoted(self):
         with mock.patch.object(storage_config, "_shim_path", return_value="/tmp/a b/storage-cli"):
             cfg = storage_config.resolve(backend="minio", bucket="b")

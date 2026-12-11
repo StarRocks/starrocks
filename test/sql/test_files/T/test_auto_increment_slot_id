@@ -12,14 +12,12 @@ PROPERTIES (
 "replication_num" = "1"
 );
 
-shell: ossutil64 mkdir oss://${oss_bucket}/test_files/csv_format/${uuid0} >/dev/null || echo "exit 0" >/dev/null
-shell: ossutil64 cp --force ./sql/test_files/csv_format/test_auto_increment_incorrect_slot_id.csv oss://${oss_bucket}/test_files/csv_format/${uuid0}/ | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} mkdir ${storage_root}/test_files/csv_format/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} cp --force ./sql/test_files/csv_format/test_auto_increment_incorrect_slot_id.csv ${storage_root}/test_files/csv_format/${uuid0}/ > /dev/null
 
 insert into t_incorrect_slot_id(val) SELECT $1 as val FROM FILES(
-    "path"="oss://${oss_bucket}/test_files/csv_format/${uuid0}/test_auto_increment_incorrect_slot_id.csv",
-    "fs.oss.endpoint" = "${oss_endpoint}",
-    "fs.oss.accessKeyId" = "${oss_ak}",
-    "fs.oss.accessKeySecret" = "${oss_sk}",
+    "path"="${storage_root}/test_files/csv_format/${uuid0}/test_auto_increment_incorrect_slot_id.csv",
+    ${storage_props},
     "format"="csv",
     "csv.column_separator"=",",
     "csv.enclose"="\"",
@@ -28,6 +26,6 @@ insert into t_incorrect_slot_id(val) SELECT $1 as val FROM FILES(
 
 select * from t_incorrect_slot_id;
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_files/csv_format/${uuid0}/ > /dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/csv_format/${uuid0}/ > /dev/null
 drop table t_incorrect_slot_id;
 drop database test_incorrect_slot_id;

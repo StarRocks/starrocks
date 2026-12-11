@@ -1,23 +1,24 @@
 -- name: test_avro_complex_type
-
 create database db_${uuid0};
+-- result:
+-- !result
 use db_${uuid0};
-
-shell: ossutil64 mkdir oss://${oss_bucket}/test_files/avro_format/${uuid0} >/dev/null || echo "exit 0" >/dev/null
-
-shell: ossutil64 cp --force ./sql/test_files/avro_format/complex.avro oss://${oss_bucket}/test_files/avro_format/${uuid0}/ | grep -Pv "(average|elapsed)"
+-- result:
+-- !result
+shell: ${storage_cli} mkdir ${storage_root}/test_files/avro_format/${uuid0} >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 
-Succeed: Total num: 1, size: 751. OK num: 1(upload 1 files).
 -- !result
+shell: ${storage_cli} cp --force ./sql/test_files/avro_format/complex.avro ${storage_root}/test_files/avro_format/${uuid0}/ > /dev/null
+-- result:
+0
 
+-- !result
 desc files(
-    "path" = "oss://${oss_bucket}/test_files/avro_format/${uuid0}/*",
+    "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
     "format" = "avro",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}");
+    ${storage_props});
 -- result:
 record_field	struct<`id` int(11), `name` varchar(1048576)>	YES
 enum_field	varchar(1048576)	YES
@@ -26,15 +27,15 @@ map_field	map<varchar(1048576),int>	YES
 union_field	bigint	YES
 fixed_field	varbinary(16)	YES
 -- !result
-
 select * from files(
-    "path" = "oss://${oss_bucket}/test_files/avro_format/${uuid0}/*",
+    "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
     "format" = "avro",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}");
+    ${storage_props});
 -- result:
 {"id":1,"name":"avro"}	HEARTS	["one","two","three"]	{"a":1,"b":2}	100	abababababababab
 -- !result
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/avro_format/${uuid0}/ > /dev/null
+-- result:
+0
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_files/avro_format/${uuid0}/ > /dev/null
+-- !result
