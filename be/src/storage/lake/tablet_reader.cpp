@@ -694,6 +694,7 @@ static void warm_prepared_indexes(PreparedTabletReadState* state, const TabletSc
                                   const TabletMetadataPtr& tablet_metadata, const std::vector<ColumnId>& predicate_cids,
                                   const std::vector<std::pair<ColumnId, IndexType>>& idg_indexes,
                                   const std::vector<ColumnId>& read_cids, const PredicateTree* prune_tree,
+                                  const std::function<bool(const Rowset&, Segment*)>& zone_map_pruned,
                                   const LakeIOOptions& query_io_opts, const std::atomic<bool>* is_cancelled,
                                   OlapReaderStatistics* stats) {
     LakeIOOptions lake_io_opts = query_io_opts;
@@ -726,6 +727,11 @@ static void warm_prepared_indexes(PreparedTabletReadState* state, const TabletSc
                 !SegmentMetadataFilter::may_contain(rowset_meta->segment_metas(static_cast<int>(pos)), *prune_tree,
                                                     tablet_schema)) {
                 stats->lake_prepared_tablet_warm_index_pruned_segments++;
+                continue;
+            }
+            if (zone_map_pruned != nullptr && rowset_idx < state->rowsets.size() &&
+                state->rowsets[rowset_idx] != nullptr && zone_map_pruned(*state->rowsets[rowset_idx], segment.get())) {
+                stats->lake_prepared_tablet_warm_index_zone_map_pruned_segments++;
                 continue;
             }
             if (!idg_indexes.empty() && rowset_idx < state->rowsets.size() && state->rowsets[rowset_idx] != nullptr) {
@@ -1105,8 +1111,9 @@ Status TabletReader::open(const TabletReaderParams& read_params) {
             }
         }
 
-        // A physical split plan does not open a segment that SegmentMetadataFilter excludes, the segments
-        // Rowset::read skips without reading their footers.
+        // The split plans skip the segments the scan reads nothing from, by the tests the read applies: a segment
+        // SegmentMetadataFilter excludes (Rowset::read) is not opened, and a physical split plan does not load the
+        // short key index of a segment whose segment zone maps rule out every row (the segment iterator).
         RowsetReadOptions split_read_options;
         LakeIOOptions split_io_opts;
         RETURN_IF_ERROR(init_rowset_read_options_for_split(read_params, &split_read_options, &split_io_opts));
@@ -1115,6 +1122,7 @@ Status TabletReader::open(const TabletReaderParams& read_params) {
         if (_could_split_physically && read_params.enable_prepared_physical_split_scan) {
             auto prepared_tablet_read_state = std::make_shared<PreparedTabletReadState>();
             OlapReaderStatistics prepare_stats;
+            const int64_t zone_map_filtered_rows = _stats.segment_stats_filtered;
             {
                 // Keep reads already performed even if a later preparation step fails.
                 DeferOp record_prepare_stats([&] { record_tablet_prepare_stats(prepare_stats); });
@@ -1125,6 +1133,8 @@ Status TabletReader::open(const TabletReaderParams& read_params) {
                                                                  prepared_tablet_read_state, &prepare_stats));
             }
             if (_split_tasks.empty()) {
+                // The unsplit read below prunes and counts the segments again.
+                _stats.segment_stats_filtered = zone_map_filtered_rows;
                 _need_split = false;
                 return init_collector(read_params);
             }
@@ -1203,6 +1213,17 @@ Status TabletReader::open(const TabletReaderParams& read_params) {
         split_morsel_queue->set_key_ranges(read_params.range, read_params.end_range, read_params.start_key,
                                            read_params.end_key);
         split_morsel_queue->set_tablet_schema(_tablet_schema);
+        if (config::enable_index_segment_level_zonemap_filter && !split_read_options.pred_tree_for_zone_map.empty()) {
+            // A physical split skips the segment, so it counts the segment's rows for the splits that would have.
+            // Every logical split still reads every segment, and counts it there.
+            const bool count = _could_split_physically;
+            split_morsel_queue->set_segment_pruner([&, count](BaseRowset* rowset, Segment* segment) {
+                return split_pruned_by_segment_zone_map(*down_cast<Rowset*>(rowset), segment, split_read_options,
+                                                        split_io_opts, count);
+            });
+        }
+        // The pruner refers to this frame; the queue outlives it in the split contexts.
+        DeferOp reset_segment_pruner([&] { split_morsel_queue->set_segment_pruner(nullptr); });
 
         while (true) {
             // Every split can load a rowset's segments (PhysicalSplitMorselQueue::_init_segment).
@@ -1506,8 +1527,16 @@ void TabletReader::warm_index_pages(PreparedTabletReadState* state, const Tablet
             }
         }
     }
+    // A segment whose segment zone maps rule out every row is read by no split, and its iterator would prune it
+    // first: do not warm it either.
+    std::function<bool(const Rowset&, Segment*)> zone_map_pruned;
+    if (config::enable_index_segment_level_zonemap_filter && !options.pred_tree_for_zone_map.empty()) {
+        zone_map_pruned = [&](const Rowset& rowset, Segment* segment) {
+            return split_pruned_by_segment_zone_map(rowset, segment, options, lake_io_opts, /*count=*/false);
+        };
+    }
     warm_prepared_indexes(state, *options.tablet_schema, _tablet_metadata, predicate_cids, idg_indexes, read_cids,
-                          SegmentMetadataFilter::filter_tree(options), lake_io_opts,
+                          SegmentMetadataFilter::filter_tree(options), zone_map_pruned, lake_io_opts,
                           params.runtime_state != nullptr ? &params.runtime_state->cancelled_ref() : nullptr, &_stats);
 }
 
@@ -1699,6 +1728,10 @@ Status TabletReader::build_initial_coarse_split_tasks(const TabletReaderParams& 
             if (segment == nullptr || segment->num_rows() == 0) {
                 continue;
             }
+            if (split_pruned_by_segment_zone_map(*rowset, segment.get(), rowset_read_options, lake_io_opts,
+                                                 /*count=*/true)) {
+                continue;
+            }
             const auto& segment_state = segment_states[segment_idx];
             const auto delete_predicates =
                     rowset_read_options.delete_predicates != nullptr
@@ -1756,6 +1789,34 @@ void TabletReader::count_metadata_filtered_segments(const PreparedTabletReadStat
             _stats.segment_metadata_filtered += segment_meta.has_num_rows() ? segment_meta.num_rows() : 0;
         }
     }
+}
+
+bool TabletReader::split_pruned_by_segment_zone_map(const Rowset& rowset, Segment* segment,
+                                                    const RowsetReadOptions& options, const LakeIOOptions& lake_io_opts,
+                                                    bool count) {
+    if (!config::enable_index_segment_level_zonemap_filter || options.pred_tree_for_zone_map.empty() ||
+        segment == nullptr || segment->num_rows() == 0) {
+        return false;
+    }
+    // The options the segment iterator would prune with. Pruning is only an optimization: keep the segment if they
+    // cannot be built, and the read reports the error.
+    const auto delete_predicates = options.delete_predicates != nullptr
+                                           ? options.delete_predicates->get_predicates(rowset.index())
+                                           : DisjunctivePredicates{};
+    SegmentReadOptions segment_read_options;
+    if (!rowset.init_segment_read_options(options, lake_io_opts, delete_predicates, &_stats, &segment_read_options)
+                 .ok()) {
+        return false;
+    }
+    // With |count|, the skipped segment gets no split, so its rows are counted here in place of its first split.
+    segment_read_options.is_first_split_of_segment = count;
+    if (!segment->pruned_by_segment_zone_map(segment_read_options)) {
+        return false;
+    }
+    if (count) {
+        _stats.lake_prepared_tablet_zone_map_pruned_segments++;
+    }
+    return true;
 }
 
 Status TabletReader::refine_initial_coarse_split_and_append_refined_tasks(const TabletReaderParams& params,

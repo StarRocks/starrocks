@@ -391,6 +391,10 @@ Status Segment::_prune_by_segment_zone_map(const SegmentReadOptions& read_option
     return Status::OK();
 }
 
+bool Segment::pruned_by_segment_zone_map(const SegmentReadOptions& read_options) {
+    return !_prune_by_segment_zone_map(read_options).ok();
+}
+
 StatusOr<ChunkIteratorPtr> Segment::_new_iterator(const Schema& schema, const SegmentReadOptions& read_options) {
     DCHECK(read_options.stats != nullptr);
 
