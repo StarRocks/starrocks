@@ -148,7 +148,7 @@ A dictionary of additional table attributes.
 
 #### Column Data Types
 
-Use StarRocks data types (uppercase) from `starrocks` to declare columns. The common scalar types include `TINYINT`, `SMALLINT`, `INT`, `BIGINT`, `LARGEINT`, `FLOAT`, `DOUBLE`, `DECIMAL`, `BOOLEAN`, `CHAR`, `VARCHAR`, `STRING`, `BINARY`, `VARBINARY`, `DATE`, `DATETIME`, `JSON`, `BITMAP`, `HLL`.
+Use StarRocks data types (uppercase) from `starrocks` to declare columns. The common scalar types include `TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT`, `LARGEINT`, `FLOAT`, `DOUBLE`, `DECIMAL`, `BOOLEAN`, `CHAR`, `VARCHAR`, `STRING`, `BINARY`, `VARBINARY`, `DATE`, `DATETIME`, `JSON`, `BITMAP`, `HLL`.
 
 ```python
 from starrocks import INTEGER, VARCHAR, DECIMAL, DATETIME
