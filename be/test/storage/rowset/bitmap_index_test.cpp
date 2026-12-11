@@ -805,6 +805,38 @@ TEST_F(BitmapIndexTest, test_seek_dictionary_between_pages) {
     }
 }
 
+// An IN list seeks the dictionary once per value and goes on after a value past the last entry (NotFound). The
+// dictionary page stays loaded across those misses instead of being read again for every value after one.
+TEST_F(BitmapIndexTest, test_in_list_misses_keep_the_dictionary_page) {
+    std::vector<int32_t> values(1000);
+    std::iota(values.begin(), values.end(), 0);
+    std::string file_name = kTestDir + "/in_list_misses";
+    ColumnIndexMetaPB meta;
+    write_index_file<TYPE_INT>(file_name, values.data(), values.size(), 0, &meta);
+    // one value of the dictionary and 1023 past its last one: the most values an IN list pushes down
+    std::vector<std::string> in_values{"500"};
+    for (int i = 0; i < 1023; ++i) {
+        in_values.push_back(std::to_string(1000 + i));
+    }
+    std::unique_ptr<ColumnPredicate> in(new_column_in_predicate(get_type_info(TYPE_INT), 0, in_values));
+    for (bool use_page_cache : {false, true}) {
+        _opts.use_page_cache = use_page_cache;
+        BitmapIndexReader* reader = nullptr;
+        SegmentBitmapIndexIterator* iter = nullptr;
+        ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(file_name));
+        ASSERT_NO_FATAL_FAILURE(get_bitmap_reader_iter(rfile.get(), meta, &reader, &iter));
+        std::unique_ptr<BitmapIndexReader> reader_guard(reader);
+        std::unique_ptr<SegmentBitmapIndexIterator> iter_guard(iter);
+        const int64_t pages_before = _stats.total_pages_num;
+        SparseRange<> range;
+        ASSERT_OK(in->seek_bitmap_dictionary(iter, &range));
+        ASSERT_EQ(1, range.span_size());
+        ASSERT_EQ(500, range.begin());
+        // the dictionary's one data page, read (or taken from the page cache) once
+        ASSERT_EQ(1, _stats.total_pages_num - pages_before) << "use_page_cache " << use_page_cache;
+    }
+}
+
 TEST_F(BitmapIndexTest, test_reader_load_twice) {
     size_t num_rows = 10;
     int* val = new int[num_rows];
