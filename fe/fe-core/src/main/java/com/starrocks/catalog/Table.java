@@ -1015,6 +1015,14 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
         return false;
     }
 
+    /**
+     * How INSERT planning and execution treat this table. A table class that INSERT treats specially overrides it;
+     * empty by default.
+     */
+    public Set<TableWriteTrait> getWriteTraits() {
+        return Collections.emptySet();
+    }
+
     public boolean isTemporal() {
         return false;
     }
