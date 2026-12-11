@@ -34,6 +34,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.LambdaFunctionOperator;
+import com.starrocks.sql.optimizer.operator.scalar.LargeInPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.MatchExprOperator;
 import com.starrocks.sql.optimizer.operator.scalar.PredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
@@ -507,6 +508,16 @@ public class ExpressionStatisticCalculator {
                         .map(ConstantOperator::toString)
                         .collect(Collectors.toSet());
             }
+        }
+
+        /**
+         * A LargeInPredicateOperator keeps only the first value of its IN list among its children, so
+         * {@link #visitInPredicate} would estimate it as a single-value IN. Fall back to the generic handling instead,
+         * which does not propagate a histogram for the predicate result.
+         */
+        @Override
+        public ColumnStatistic visitLargeInPredicate(LargeInPredicateOperator operator, Void context) {
+            return visit(operator, context);
         }
 
         @Override

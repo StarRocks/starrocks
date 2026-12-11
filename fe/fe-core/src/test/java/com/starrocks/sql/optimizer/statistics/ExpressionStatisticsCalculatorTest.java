@@ -31,6 +31,8 @@ import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.LambdaFunctionOperator;
+import com.starrocks.sql.optimizer.operator.scalar.LargeInPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorFunctions;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.BooleanType;
@@ -2090,6 +2092,39 @@ public class ExpressionStatisticsCalculatorTest {
             long falseRows = resultCompoundNotIn.getHistogram().getMCV().getOrDefault("0", 0L);
             Assertions.assertEquals(1000L, trueRows);
             Assertions.assertEquals(0L, falseRows);
+        }
+    }
+
+    @Test
+    public void testLargeInPredicateFallsBackToGenericStatistics() {
+        // GIVEN
+        final var col = new ColumnRefOperator(0, IntegerType.INT, "flag", true);
+        final var hist = new Histogram(List.of(), Map.of("0", 300L, "1", 700L, "2", 500L));
+        final var colStat = ColumnStatistic.builder()
+                .setMinValue(0).setMaxValue(2).setNullsFraction(0)
+                .setAverageRowSize(4).setDistinctValuesCount(3)
+                .setHistogram(hist).build();
+        final var stats = Statistics.builder()
+                .setOutputRowCount(1_500)
+                .addColumnStatistic(col, colStat)
+                .build();
+        // A LargeInPredicateOperator only keeps the first value of its IN list (here: 1) among its children.
+        final List<ScalarOperator> children = List.of(col, new ConstantOperator(1, IntegerType.INT));
+        final var largeIn = new LargeInPredicateOperator("1, 2", List.of(1L, 2L), 2, false,
+                IntegerType.INT, children);
+        final var largeNotIn = new LargeInPredicateOperator("1, 2", List.of(1L, 2L), 2, true,
+                IntegerType.INT, children);
+
+        for (final var predicate : List.of(largeIn, largeNotIn)) {
+            // WHEN
+            final var result = ExpressionStatisticCalculator.calculate(predicate, stats);
+
+            // THEN: the generic fallback returns the input column statistics without a histogram,
+            // instead of boolean MCVs estimated from the first IN-list value only.
+            Assertions.assertNull(result.getHistogram());
+            Assertions.assertEquals(colStat.getMinValue(), result.getMinValue(), 0.001);
+            Assertions.assertEquals(colStat.getMaxValue(), result.getMaxValue(), 0.001);
+            Assertions.assertEquals(colStat.getDistinctValuesCount(), result.getDistinctValuesCount(), 0.001);
         }
     }
 
