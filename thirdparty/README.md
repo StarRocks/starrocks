@@ -16,11 +16,9 @@ Lance is an optional prebuilt dependency, installed like tenann:
 ./thirdparty/build-thirdparty.sh -j2 lance
 ```
 
-This downloads a versioned archive, verifies its pinned archive checksum and the
-library/header checksums in its manifest, and installs it under
-`thirdparty/installed/lance`. StarRocks does not build Rust or install Cargo.
-The package includes the C ABI header, shared library, relocatable CMake config,
-source/toolchain manifest and native integration-test dataset.
+The standard third-party build verifies the pinned archive checksum and copies
+the prebuilt package to `thirdparty/installed/lance`. The package contains the
+C ABI header, shared library and relocatable CMake config.
 
 The Rust SDK wrapper, locked dependencies, build images and release tests live in
 [StarRocks/starrocks-thirdparties](https://github.com/StarRocks/starrocks-thirdparties/tree/main/lance-ffi).

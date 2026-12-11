@@ -2055,8 +2055,8 @@ build_lance() {
     fi
     check_if_source_exist "${LANCE_SOURCE}"
     echo "${LANCE_SHA256}  ${TP_SOURCE_DIR}/${LANCE_NAME}" | sha256sum --check --status
-    python3 "${TP_DIR}/install-lance.py" --source "${TP_SOURCE_DIR}/${LANCE_SOURCE}" \
-        --prefix "${TP_INSTALL_DIR}/lance"
+    rm -rf "${TP_INSTALL_DIR}/lance"
+    cp -a "${TP_SOURCE_DIR}/${LANCE_SOURCE}" "${TP_INSTALL_DIR}/lance"
 }
 
 # paimon-cpp
