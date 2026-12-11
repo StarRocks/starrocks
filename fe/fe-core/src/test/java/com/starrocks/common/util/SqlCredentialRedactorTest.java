@@ -30,6 +30,41 @@ public class SqlCredentialRedactorTest {
     }
 
     @Test
+    public void testRedactNamedArgumentCredentials() {
+        // http_request(password => '...'): a bare identifier followed by "=>"
+        String sql = "SELECT http_request(url => 'https://api.example.com/v1', method => 'POST', "
+                + "username => 'svc', password => 'SuperSecretPw!', body => '{\"k\": 1}')";
+        Assertions.assertTrue(SqlCredentialRedactor.mayNeedCredentialRedaction(sql));
+        Assertions.assertEquals("SELECT http_request(url => 'https://api.example.com/v1', method => 'POST', "
+                + "username => 'svc', password => '***', body => '{\"k\": 1}')", SqlCredentialRedactor.redact(sql));
+
+        // No spaces, upper case key, double quotes, backquoted key, value spanning lines
+        Assertions.assertEquals("f(PASSWORD=>'***')", SqlCredentialRedactor.redact("f(PASSWORD=>'p1')"));
+        Assertions.assertEquals("f(password => \"***\")", SqlCredentialRedactor.redact("f(password => \"p1\")"));
+        Assertions.assertEquals("f(`password` => '***')", SqlCredentialRedactor.redact("f(`password` => 'p1')"));
+        Assertions.assertEquals("f(password\n  =>\n  '***')",
+                SqlCredentialRedactor.redact("f(password\n  =>\n  'line1\nline2')"));
+
+        // Quotes inside the literal must not end the value early
+        Assertions.assertEquals("f(password => '***', url => 'u')",
+                SqlCredentialRedactor.redact("f(password => 'it''s, a => ''secret', url => 'u')"));
+        Assertions.assertEquals("f(password => '***', url => 'u')",
+                SqlCredentialRedactor.redact("f(password => 'it\\'s secret', url => 'u')"));
+        Assertions.assertEquals("f(password => '***', url => 'u')",
+                SqlCredentialRedactor.redact("f(password => '', url => 'u')"));
+
+        // Other named arguments and non-literal values are left alone
+        String untouched = "SELECT http_request(url => 'https://a.example.com', my_password_hint => 'x', "
+                + "password => pw_col) FROM t";
+        Assertions.assertEquals(untouched, SqlCredentialRedactor.redact(untouched));
+
+        // The quoted key/value form is still redacted next to a named argument
+        String mixed = SqlCredentialRedactor.redact("f(password => 'named-secret') /* 'password' = 'kv-secret' */");
+        Assertions.assertFalse(mixed.contains("named-secret"));
+        Assertions.assertFalse(mixed.contains("kv-secret"));
+    }
+
+    @Test
     public void testRedactAwsCredentials() {
         String sql = "select * from FILES(\n" +
                 "        \"path\" = \"s3://chaoyli/people.parquet\",\n" +

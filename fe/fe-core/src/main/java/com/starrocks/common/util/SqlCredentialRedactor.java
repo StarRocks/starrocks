@@ -158,6 +158,18 @@ public class SqlCredentialRedactor {
             Pattern.CASE_INSENSITIVE | Pattern.DOTALL | Pattern.MULTILINE
     );
 
+    // Named function arguments: key => 'value', for example http_request(password => 'secret').
+    // The key is a bare (or backquoted) identifier followed by "=>", so KEY_VALUE_PATTERN, which
+    // needs a quoted key and "=", does not match it. Only string literals are matched; a doubled
+    // quote ('' or "") inside the literal is part of the value.
+    // Group 1 is the character before the key (re2j has no lookbehind), so that a key such as
+    // my_password is not matched by its suffix.
+    private static final Pattern NAMED_ARGUMENT_PATTERN = Pattern.compile(
+            "(^|[^A-Za-z0-9_$.`])(`?)([A-Za-z_][A-Za-z0-9_]*)(`?)(\\s*=>\\s*)" +
+                    "(?:'((?:[^'\\\\]|\\\\.|'')*)'|\"((?:[^\"\\\\]|\\\\.|\"\")*)\")",
+            Pattern.DOTALL
+    );
+
     private static final String LDAP_SIMPLE_AUTH_PLUGIN = "AUTHENTICATION_LDAP_SIMPLE";
 
     /**
@@ -206,6 +218,7 @@ public class SqlCredentialRedactor {
         }
 
         sql = redactKeyValueCredentials(sql);
+        sql = redactNamedArgumentCredentials(sql);
         sql = redactSqlCredentialClause(sql, IDENTIFIED_BY_PATTERN, 1, 2, 3);
         sql = redactIdentifiedWithClause(sql);
         sql = redactSqlCredentialClause(sql, SET_PASSWORD_PATTERN, 1, 2, 3, 4);
@@ -246,6 +259,29 @@ public class SqlCredentialRedactor {
         }
 
         // Append remaining text
+        result.append(sql, lastEnd, sql.length());
+        return result.toString();
+    }
+
+    private static String redactNamedArgumentCredentials(String sql) {
+        if (!sql.contains("=>")) {
+            return sql;
+        }
+        Matcher matcher = NAMED_ARGUMENT_PATTERN.matcher(sql);
+        StringBuilder result = new StringBuilder(sql.length() + 32);
+        int lastEnd = 0;
+        while (matcher.find()) {
+            if (!isCredentialKey(matcher.group(3))) {
+                continue;
+            }
+            result.append(sql, lastEnd, matcher.start());
+            // prefix character, key (with its backquotes, if any) and the "=>" are kept as written
+            result.append(matcher.group(1)).append(matcher.group(2)).append(matcher.group(3));
+            result.append(matcher.group(4)).append(matcher.group(5));
+            char quote = matcher.group(6) != null ? '\'' : '"';
+            result.append(quote).append(CredentialMask.SHORT).append(quote);
+            lastEnd = matcher.end();
+        }
         result.append(sql, lastEnd, sql.length());
         return result.toString();
     }
