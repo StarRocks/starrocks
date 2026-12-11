@@ -24,7 +24,6 @@ import com.starrocks.catalog.AggregateFunction;
 import com.starrocks.catalog.ColocateTableIndex;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.ColumnAccessPath;
-import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.JDBCTable;
@@ -275,7 +274,6 @@ import java.util.stream.Stream;
 
 import static com.starrocks.catalog.Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF;
 import static com.starrocks.sql.common.ErrorType.INTERNAL_ERROR;
-import static com.starrocks.sql.common.ErrorType.UNSUPPORTED;
 import static com.starrocks.sql.common.UnsupportedException.unsupportedException;
 import static com.starrocks.sql.optimizer.operator.scalar.ScalarOperator.isColumnEqualConstant;
 import static com.starrocks.thrift.PlanNodesConstants.ROW_ID_COLUMN_NAME;
@@ -3064,7 +3062,6 @@ public class PlanFragmentBuilder {
                             new AggregationNode(context.getNextNodeId(), inputFragment.getPlanRoot(),
                                     aggInfo);
                 } else if (!node.isSplit()) {
-                    rewriteAggDistinctFirstStageFunction(aggregateExprList);
                     AggregateInfo aggInfo = AggregateInfo.create(
                             groupingExpressions,
                             aggregateExprList,
@@ -3252,56 +3249,6 @@ public class PlanFragmentBuilder {
                 hasColocateChild |= hasColocateScanChild(child);
             }
             return hasColocateChild;
-        }
-
-        public void rewriteAggDistinctFirstStageFunction(List<FunctionCallExpr> aggregateExprList) {
-            int singleDistinctCount = 0;
-            int singleDistinctIndex = 0;
-            FunctionCallExpr functionCallExpr = null;
-            for (int i = 0; i < aggregateExprList.size(); ++i) {
-                FunctionCallExpr callExpr = aggregateExprList.get(i);
-                if (callExpr.isDistinct()) {
-                    ++singleDistinctCount;
-                    functionCallExpr = callExpr;
-                    singleDistinctIndex = i;
-                }
-            }
-            if (singleDistinctCount == 1) {
-                FunctionCallExpr replaceExpr = null;
-                final String functionName = functionCallExpr.getFunctionName();
-                if (functionName.equalsIgnoreCase(FunctionSet.COUNT)) {
-                    replaceExpr = new FunctionCallExpr(FunctionSet.MULTI_DISTINCT_COUNT, functionCallExpr.getParams());
-                    replaceExpr.setFn(ExprUtils.getBuiltinFunction(FunctionSet.MULTI_DISTINCT_COUNT,
-                            functionCallExpr.getFn().getArgs(),
-                            IS_NONSTRICT_SUPERTYPE_OF));
-                    replaceExpr.getParams().setIsDistinct(false);
-                    replaceExpr.setType(functionCallExpr.getType());
-                } else if (functionName.equalsIgnoreCase(FunctionSet.SUM)) {
-                    replaceExpr = new FunctionCallExpr(FunctionSet.MULTI_DISTINCT_SUM, functionCallExpr.getParams());
-                    Function multiDistinctSum = DecimalV3FunctionAnalyzer.convertSumToMultiDistinctSum(
-                            functionCallExpr.getFn(), functionCallExpr.getChild(0).getType());
-                    replaceExpr.setFn(multiDistinctSum);
-                    replaceExpr.getParams().setIsDistinct(false);
-                    replaceExpr.setType(functionCallExpr.getType());
-                } else if (functionName.equals(FunctionSet.ARRAY_AGG)) {
-                    replaceExpr = new FunctionCallExpr(FunctionSet.ARRAY_AGG_DISTINCT, functionCallExpr.getParams());
-                    AggregateFunction fn = (AggregateFunction) ExprUtils.getArrayAggDistinctFunction(
-                            functionCallExpr.getFn().getArgs());
-                    if (fn == null) {
-                        throw new StarRocksPlannerException(UNSUPPORTED,
-                                "array_agg(distinct) does not support type %s", functionCallExpr.getChild(0).getType());
-                    }
-                    fn = DecimalV3FunctionAnalyzer.rectifyAggregationFunction(
-                            fn, functionCallExpr.getFn().getArgs()[0], functionCallExpr.getFn().getReturnType());
-
-                    replaceExpr.setFn(fn);
-                    replaceExpr.getParams().setIsDistinct(false);
-                    replaceExpr.setType(functionCallExpr.getType());
-                }
-
-                Preconditions.checkState(replaceExpr != null, functionName + " does not support distinct");
-                aggregateExprList.set(singleDistinctIndex, replaceExpr);
-            }
         }
 
         // For SQL: select count(id_int) as a, sum(DISTINCT id_bigint) as b from test_basic group by id_int;
