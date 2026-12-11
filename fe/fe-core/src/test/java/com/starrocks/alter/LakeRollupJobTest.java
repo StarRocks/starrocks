@@ -15,6 +15,7 @@
 package com.starrocks.alter;
 
 import com.staros.proto.ShardGroupInfo;
+import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.OlapTable;
@@ -79,8 +80,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+<<<<<<< HEAD
+=======
+import java.util.UUID;
+import java.util.concurrent.Callable;
+>>>>>>> 97bf797e28b... [BugFix][RB-2565] Keep literal-only arguments bare in stored sync MV definitions (#73487)
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
 
 public class LakeRollupJobTest {
@@ -820,6 +827,195 @@ public class LakeRollupJobTest {
         }
     }
 
+<<<<<<< HEAD
+=======
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testResumedSyncMvRollupRestoresBackfillExpressions(boolean legacy) throws Exception {
+        List<TAlterTabletReqV2> requests = new ArrayList<>();
+        new MockUp<LakeRollupJob>() {
+            @Mock
+            public void sendAgentTask(AgentBatchTask batchTask) {
+                for (AgentTask task : batchTask.getAllTasks()) {
+                    if (task instanceof AlterReplicaTask) {
+                        requests.add(((AlterReplicaTask) task).toThrift());
+                    }
+                    task.setFinished(true);
+                }
+            }
+        };
+        String tableName = "base_table_resume_mv_" + legacy;
+        createBaseTable(tableName);
+        UtFrameUtils.PseudoJournalReplayer.resetFollowerJournalQueue();
+        LakeRollupJob job = createConcatJob("create materialized view mv_resume as "
+                + "select k2, k1, count(k3), bitmap_agg(k3), avg_union(avg_state(k3)) as avg_k3 "
+                + "from " + tableName + " where (cast(k3 as varchar) || cast(k2 as varchar)) = cast(k1 as varchar) "
+                + "group by k2, k1 order by k2, k1;");
+        job.runPendingJob();
+        AlterJobV2 pending = (AlterJobV2) UtFrameUtils.PseudoJournalReplayer.replayNextJournal(
+                OperationType.OP_ALTER_JOB_V2);
+        Assertions.assertEquals(AlterJobV2.JobState.PENDING, pending.getJobState());
+        LakeRollupJob restored = (LakeRollupJob) UtFrameUtils.PseudoJournalReplayer.replayNextJournal(
+                OperationType.OP_ALTER_JOB_V2);
+        if (legacy) {
+            restored = toLegacyJournalEntry(restored);
+        }
+        Assertions.assertEquals(AlterJobV2.JobState.WAITING_TXN, restored.getJobState());
+
+        // A checkpoint can restore the catalog and job independently, without replaying WAITING_TXN.
+        job.runWaitingTxnJob();
+        List<TAlterTabletReqV2> expected = List.copyOf(requests);
+        requests.clear();
+        try {
+            restored.runWaitingTxnJob();
+        } finally {
+            restored.cancelImpl("test cleanup");
+        }
+        Assertions.assertFalse(expected.isEmpty());
+        Assertions.assertEquals(expected.size(), requests.size());
+        for (int i = 0; i < requests.size(); i++) {
+            TAlterTabletReqV2 request = requests.get(i);
+            Assertions.assertTrue(request.isSetWhere_expr());
+            Assertions.assertEquals(expected.get(i).getWhere_expr(), request.getWhere_expr());
+            Assertions.assertEquals(expected.get(i).getMaterialized_view_params(), request.getMaterialized_view_params());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testPipesAsConcatSurvivesSyncMvReplayAndImageReload(boolean legacy) throws Exception {
+        completeTasksAndPublishOnSend();
+        String tableName = "base_table_pipes_" + legacy;
+        String mvName = "mv_pipes_" + legacy;
+        starRocksAssert.withTable("create table " + tableName + " (k int, s1 varchar(10), s2 varchar(10)) "
+                + "duplicate key(k) distributed by hash(k) buckets 1");
+        assertSyncMvSurvivesReplayAndImageReload(tableName, mvName, legacy, "(1, 'a', 'b')",
+                () -> createConcatJob("create materialized view " + mvName + " as select k, s1 || s2 as joined from "
+                        + tableName + " where (s1 || s2) = s1 order by k"),
+                LakeRollupJobTest::assertConcatDefinition);
+    }
+
+    /**
+     * date_trunc accepts only a string literal unit and time_slice only an integer literal interval. truncate
+     * returns a DECIMAL only for an integer literal scale, and DOUBLE otherwise. The follower replays the job and
+     * the image loads with the column's type only if the stored definition keeps those literals bare.
+     */
+    @ParameterizedTest
+    @CsvSource(value = {
+            "date_trunc; date_trunc('day', dt); date_trunc('day'",
+            "time_slice; time_slice(dt, interval 5 minute); INTERVAL 5 minute",
+            "truncate; truncate(dec, 2); truncate(`dec`, 2)"
+    }, delimiter = ';')
+    public void testLiteralOnlyArgumentSurvivesSyncMvReplayAndImageReload(String name, String projection,
+            String expectedProjection) throws Exception {
+        completeTasksAndPublishOnSend();
+        String tableName = "base_table_literal_" + name;
+        String mvName = "mv_literal_" + name;
+        starRocksAssert.withTable("create table " + tableName + " (k int, dt datetime, dec decimal(18,4)) "
+                + "duplicate key(k) distributed by hash(k) buckets 1");
+        assertSyncMvSurvivesReplayAndImageReload(tableName, mvName, false, "(1, '2022-02-01 10:00:00', 1.2345)",
+                () -> createJob("create materialized view " + mvName + " as select k, " + projection + " as v from "
+                        + tableName + " where date_trunc('month', dt) = '2022-02-01' order by k"),
+                (expected, actual) -> {
+                    Assertions.assertNotNull(actual);
+                    Column value = actual.getSchema().get(1);
+                    Assertions.assertEquals(value.getType(), value.getDefineExpr().getType());
+                    assertSameDefinition(expected, actual);
+                    String restored = ExprToSql.toSqlWithoutTbl(value.getDefineExpr());
+                    String filter = ExprToSql.toSqlWithoutTbl(actual.getWhereClause());
+                    Assertions.assertTrue(restored.contains(expectedProjection), restored);
+                    Assertions.assertTrue(filter.contains("date_trunc('month'"), filter);
+                });
+    }
+
+    /**
+     * Builds the synchronous MV on the leader, replays its journal entries on a follower that starts from the image
+     * taken before the job, then saves the follower catalog to an image and loads it again.
+     */
+    private static void assertSyncMvSurvivesReplayAndImageReload(String tableName, String mvName, boolean legacy,
+            String insertValues, Callable<LakeRollupJob> createJob,
+            BiConsumer<MaterializedIndexMeta, MaterializedIndexMeta> assertDefinition) throws Exception {
+        GlobalStateMgr state = GlobalStateMgr.getCurrentState();
+        LocalMetastore leaderMetastore = state.getLocalMetastore();
+        MetadataMgr leaderMetadata = state.getMetadataMgr();
+        UtFrameUtils.PseudoImage initialImage = new UtFrameUtils.PseudoImage();
+        leaderMetastore.save(initialImage.getImageWriter());
+        UtFrameUtils.PseudoJournalReplayer.resetFollowerJournalQueue();
+
+        LakeRollupJob job = createJob.call();
+        runToFinished(job);
+        OlapTable leaderTable = (OlapTable) leaderMetastore.getTable(DB, tableName);
+        long indexId = leaderTable.getIndexMetaIdByName(mvName);
+        MaterializedIndexMeta leaderIndex = leaderTable.getIndexMetaByMetaId(indexId);
+        List<LakeRollupJob> entries = readJournaledEntries(job.getJobId());
+
+        LocalMetastore followerMetastore = new LocalMetastore(state, null, null);
+        SRMetaBlockReader baseReader = initialImage.getMetaBlockReader();
+        followerMetastore.load(baseReader);
+        baseReader.close();
+        MaterializedViewHandler followerHandler = new MaterializedViewHandler();
+        try {
+            state.setLocalMetastore(followerMetastore);
+            state.setMetadataMgr(new MetadataMgr(followerMetastore, state.getTemporaryTableMgr(),
+                    state.getConnectorMgr(), state.getConnectorTblMetaInfoMgr()));
+            for (LakeRollupJob entry : entries) {
+                followerHandler.replayAlterJobV2(legacy ? toLegacyJournalEntry(entry) : entry);
+            }
+            OlapTable followerTable = (OlapTable) followerMetastore.getTable(DB, tableName);
+            MaterializedIndexMeta followerIndex = followerTable.getIndexMetaByMetaId(indexId);
+            assertDefinition.accept(leaderIndex, followerIndex);
+            Assertions.assertEquals(!legacy, followerIndex.getSyncMvDefinition() != null);
+            Assertions.assertNotNull(UtFrameUtils.getPlanAndFragment(connectContext,
+                    "explain insert into " + tableName + " values " + insertValues).second);
+
+            UtFrameUtils.PseudoImage finishedImage = new UtFrameUtils.PseudoImage();
+            followerMetastore.save(finishedImage.getImageWriter());
+            LocalMetastore reloadedMetastore = new LocalMetastore(state, null, null);
+            SRMetaBlockReader finishedReader = finishedImage.getMetaBlockReader();
+            reloadedMetastore.load(finishedReader);
+            finishedReader.close();
+            OlapTable reloadedTable = (OlapTable) reloadedMetastore.getTable(DB, tableName);
+            reloadedTable.onReload();
+            assertDefinition.accept(leaderIndex, reloadedTable.getIndexMetaByMetaId(indexId));
+        } finally {
+            state.setMetadataMgr(leaderMetadata);
+            state.setLocalMetastore(leaderMetastore);
+        }
+    }
+
+    private static void assertConcatDefinition(MaterializedIndexMeta expected, MaterializedIndexMeta actual) {
+        String projection = ExprToSql.toSqlWithoutTbl(expected.getSchema().get(1).getDefineExpr());
+        String filter = ExprToSql.toSqlWithoutTbl(expected.getWhereClause());
+        Assertions.assertTrue(projection.contains("concat("), projection);
+        Assertions.assertTrue(filter.contains("concat("), filter);
+        assertSameDefinition(expected, actual);
+    }
+
+    private static void assertSameDefinition(MaterializedIndexMeta expected, MaterializedIndexMeta actual) {
+        Assertions.assertNotNull(actual);
+        Assertions.assertEquals(ExprToSql.toSqlWithoutTbl(expected.getSchema().get(1).getDefineExpr()),
+                ExprToSql.toSqlWithoutTbl(actual.getSchema().get(1).getDefineExpr()));
+        Assertions.assertEquals(ExprToSql.toSqlWithoutTbl(expected.getWhereClause()),
+                ExprToSql.toSqlWithoutTbl(actual.getWhereClause()));
+    }
+
+    private static LakeRollupJob createConcatJob(String sql) throws Exception {
+        long savedSqlMode = connectContext.getSessionVariable().getSqlMode();
+        try {
+            connectContext.getSessionVariable().setSqlMode(savedSqlMode | SqlModeHelper.MODE_PIPES_AS_CONCAT);
+            return createJob(sql);
+        } finally {
+            connectContext.getSessionVariable().setSqlMode(savedSqlMode);
+        }
+    }
+
+    private static LakeRollupJob toLegacyJournalEntry(LakeRollupJob entry) {
+        JsonObject record = GsonUtils.GSON.toJsonTree(entry, AlterJobV2.class).getAsJsonObject();
+        record.remove("syncMvDefinition");
+        return (LakeRollupJob) GsonUtils.GSON.fromJson(record, AlterJobV2.class);
+    }
+
+>>>>>>> 97bf797e28b... [BugFix][RB-2565] Keep literal-only arguments bare in stored sync MV definitions (#73487)
     /**
      * A load that commits while the job builds the rollup takes a version below the one the job commits, so the
      * gtid that labels the job's version must be drawn after the load's: when the job reserves the version, and
