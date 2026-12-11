@@ -151,15 +151,21 @@ public:
     StatusOr<bool> has_delete_predicates(int64_t version);
 
     StatusOr<bool> has_delete_predicates(const Version& version) override {
-        for (int64_t current_version = version.first; current_version < version.second; current_version++) {
+        if (version.first > version.second) {
+            return false;
+        }
+        for (int64_t current_version = version.first;; ++current_version) {
             ASSIGN_OR_RETURN(auto metadata, get_metadata(current_version));
             for (const auto& rowset : metadata->rowsets()) {
-                if (rowset.has_delete_predicate() && rowset.delete_predicate().version() >= version.first) {
+                // Lake publishes the version on the rowset. Treat an unknown legacy version as a possible delete.
+                if (rowset.has_delete_predicate() && (rowset.version() <= 0 || rowset.version() >= version.first)) {
                     return true;
                 }
             }
-        };
-        return false;
+            if (current_version == version.second) {
+                return false;
+            }
+        }
     }
 
     PrimaryKeyManager* primary_key_mgr() const { return _mgr->primary_key_mgr(); }
