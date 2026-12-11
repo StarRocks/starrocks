@@ -1461,6 +1461,65 @@ TEST_F(BuiltinInvertedIndexTest, test_like_lookup_cost_check) {
     }
 }
 
+// '%' matches every non-NULL row without reading the dictionary. On an untokenized index so do '%%' and '%%%'; on a
+// tokenized one they go through the dictionary, so the values without any term ('', '!!!') stay out of MATCH '%%'.
+TEST_F(BuiltinInvertedIndexTest, test_all_percent_patterns_on_tokenized_index) {
+    std::vector<std::optional<std::string>> rows = {"hello world", "", "!!!", std::nullopt, "other"};
+    auto rows_of = [](std::initializer_list<uint32_t> ids) {
+        roaring::Roaring r;
+        for (uint32_t id : ids) {
+            r.add(id);
+        }
+        return r;
+    };
+    ASSERT_NO_FATAL_FAILURE(build_parser_none_index("all_percent_none", rows, 0));
+    for (const std::string pattern : {"%", "%%", "%%%"}) {
+        roaring::Roaring bitmap;
+        Slice query(pattern);
+        ASSERT_OK(_iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_WILDCARD_QUERY, &bitmap));
+        ASSERT_EQ(rows_of({0, 1, 2, 4}), bitmap) << pattern;
+    }
+
+    TabletIndex tablet_index;
+    tablet_index.add_index_properties(INVERTED_INDEX_PARSER_KEY, INVERTED_INDEX_PARSER_ENGLISH);
+    std::string file_name = kTestDir + "/all_percent_english";
+    ColumnMetaPB meta;
+    {
+        ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(file_name));
+        std::unique_ptr<InvertedWriter> writer;
+        ASSERT_OK(BuiltinInvertedWriter::create(get_type_info(TYPE_VARCHAR), &tablet_index, &writer));
+        ASSERT_OK(writer->init());
+        for (const auto& row : rows) {
+            if (row.has_value()) {
+                Slice value(*row);
+                writer->add_values(&value, 1);
+            } else {
+                writer->add_nulls(1);
+            }
+        }
+        ASSERT_OK(writer->finish(wfile.get(), &meta));
+        ASSERT_OK(wfile->close());
+    }
+    ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(file_name));
+    _opts.read_file = rfile.get();
+    _opts.segment_rows = rows.size();
+    auto tablet_index_sp = std::make_shared<TabletIndex>(tablet_index);
+    std::unique_ptr<InvertedReader> reader;
+    ASSERT_OK(BuiltinInvertedReader::create(tablet_index_sp, TYPE_VARCHAR, &reader));
+    BuiltinInvertedIndexPB builtin_meta = meta.indexes(0).builtin_inverted_index();
+    ASSERT_OK(reader->load(_opts, &builtin_meta));
+    for (const std::string pattern : {"%", "%%", "%%%"}) {
+        InvertedIndexIterator* iter = nullptr;
+        ASSERT_OK(reader->new_iterator(tablet_index_sp, &iter, _opts));
+        std::unique_ptr<InvertedIndexIterator> iter_guard(iter);
+        roaring::Roaring bitmap;
+        Slice query(pattern);
+        ASSERT_OK(iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_WILDCARD_QUERY, &bitmap));
+        // '%' takes every non-NULL row, as it always did; '%%' and '%%%' the rows that have a term
+        ASSERT_EQ(pattern == "%" ? rows_of({0, 1, 2, 4}) : rows_of({0, 4}), bitmap) << pattern;
+    }
+}
+
 TEST_F(BuiltinInvertedIndexTest, test_simple_analyzer) {
     SimpleAnalyzer analyzer(true);
     char text[] = "Hello World 123";

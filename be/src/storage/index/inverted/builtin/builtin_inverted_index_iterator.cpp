@@ -151,8 +151,11 @@ Status BuiltinInvertedIndexIterator::_wildcard_query(const Slice* search_query, 
     }
 
     if (std::all_of(search_query->data, search_query->data + search_query->get_size(),
-                    [](char c) { return c == '%'; })) {
-        // '%', '%%', ...: every non-NULL row matches; no need to read the dictionary.
+                    [](char c) { return c == '%'; }) &&
+        (search_query->get_size() == 1 || is_untokenized())) {
+        // '%' matches every non-NULL row without reading the dictionary, and so do '%%', '%%%', ... on an untokenized
+        // index, where every non-NULL value is a dictionary entry. On a tokenized index they go through the
+        // dictionary, whose terms leave out the values that have none ('', '!!!').
         bitmap->addRange(0, _segment_rows);
         roaring::Roaring null_map;
         RETURN_IF_ERROR(_bitmap_itr->read_null_bitmap(&null_map));
