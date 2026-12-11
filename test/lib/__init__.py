@@ -16,6 +16,7 @@
 # limitations under the License.
 ###########################################################################
 import json
+import re
 from enum import Enum
 
 from cup import log
@@ -64,6 +65,13 @@ MULTI_FE_TAG = "multi_fe"
 # Whether a non-leader FE runs a query itself or forwards it to the leader. The other FE's connection
 # sets it to 'follower', so an other_fe: statement may not set it.
 FOLLOWER_QUERY_FORWARD_MODE = "follower_query_forward_mode"
+# An assignment to it: in a SET statement (`SET [GLOBAL] [@@session.]x = ...`, possibly after other
+# assignments) or in a SET_VAR hint. A statement that only reads or names it does not match.
+_SETS_FORWARD_MODE = (
+    re.compile(r"^\s*set\s.*?(?<![\w.'\"])(?:@@(?:global\.|session\.)?)?%s\s*:?=" % FOLLOWER_QUERY_FORWARD_MODE,
+               re.IGNORECASE | re.DOTALL),
+    re.compile(r"\bset_var\s*\([^)]*?(?<![\w.'\"])%s\s*=" % FOLLOWER_QUERY_FORWARD_MODE, re.IGNORECASE),
+)
 
 
 def other_fe_statements(statements):
@@ -109,7 +117,7 @@ def check_multi_fe_case(file, name, tags, statements):
         raise AssertionError("case %s in %s is tagged @%s but runs no other_fe: statement"
                              % (name, file, MULTI_FE_TAG))
     for stmt in on_other_fe:
-        if FOLLOWER_QUERY_FORWARD_MODE in stmt.lower():
+        if any(pattern.search(stmt) for pattern in _SETS_FORWARD_MODE):
             raise AssertionError("case %s in %s sets %s in an other_fe: statement; the other FE's connection keeps "
                                  "it 'follower' so that its reads are not forwarded to the leader: %s"
                                  % (name, file, FOLLOWER_QUERY_FORWARD_MODE, stmt.strip()))

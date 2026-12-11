@@ -376,9 +376,22 @@ class CheckMultiFeCaseTest(unittest.TestCase):
     def test_other_fe_statement_may_not_set_the_forward_mode(self):
         for stmt in ["other_fe: set follower_query_forward_mode = 'leader';",
                      "[UC]other_fe: SET FOLLOWER_QUERY_FORWARD_MODE = 'default';",
-                     "other_fe: select /*+ SET_VAR(follower_query_forward_mode='leader') */ 1;"]:
+                     "other_fe: set @@session.follower_query_forward_mode='leader';",
+                     "other_fe: set global follower_query_forward_mode = 'leader';",
+                     "other_fe: set enable_sql_transaction = true, follower_query_forward_mode = 'leader';",
+                     "other_fe: select /*+ SET_VAR(follower_query_forward_mode='leader') */ 1;",
+                     "other_fe: select /*+ SET_VAR(query_timeout = 10, follower_query_forward_mode = 'leader') */ 1;"]:
             with self.assertRaisesRegex(AssertionError, "test_x in f sets follower_query_forward_mode"):
                 check_multi_fe_case("f", "test_x", ["multi_fe"], ["other_fe: sync;", stmt])
+
+    def test_other_fe_statement_may_read_the_forward_mode(self):
+        # Only an assignment can send the reads to the leader.
+        check_multi_fe_case("f", "test_x", ["multi_fe"], [
+            "other_fe: select @@session.follower_query_forward_mode;",
+            "other_fe: show variables like 'follower_query_forward_mode';",
+            "other_fe: select 'follower_query_forward_mode = leader';",
+            "other_fe: set new_planner_optimize_timeout = 'follower_query_forward_mode=1';",
+            "other_fe: select /*+ SET_VAR(query_timeout = 10) */ 'follower_query_forward_mode';"])
 
     def test_the_case_fe_may_set_the_forward_mode(self):
         # Only the other FE's connection keeps it 'follower'; the case's own connection is not checked.
