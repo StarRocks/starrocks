@@ -117,6 +117,11 @@ public class FullStatisticsCollectJob extends StatisticsCollectJob {
     }
 
     @Override
+    List<Long> getCollectedPartitionIds() {
+        return partitionIdList;
+    }
+
+    @Override
     public void collect(ConnectContext context, AnalyzeStatus analyzeStatus) throws Exception {
         int parallelism = Math.max(1, context.getSessionVariable().getStatisticCollectParallelism());
         List<List<String>> collectSQLList = buildCollectSQLList(parallelism);

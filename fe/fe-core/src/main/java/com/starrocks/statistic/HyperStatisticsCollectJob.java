@@ -82,6 +82,11 @@ public class HyperStatisticsCollectJob extends StatisticsCollectJob {
     }
 
     @Override
+    List<Long> getCollectedPartitionIds() {
+        return isMultiColumnStatsJob() ? null : partitionIdList;
+    }
+
+    @Override
     public void collect(ConnectContext context, AnalyzeStatus analyzeStatus) throws Exception {
         if (table.isTemporaryTable()) {
             context.setSessionId(((OlapTable) table).getSessionId());
