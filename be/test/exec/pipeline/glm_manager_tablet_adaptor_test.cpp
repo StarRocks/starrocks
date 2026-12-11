@@ -217,6 +217,31 @@ TEST(LookUpTabletAdaptorFactoryTest, CreateByType) {
     ASSERT_NE(nullptr, lake_adaptor.value().get());
 }
 
+// Only a shared-data lookup opens its row locators in parallel, and only as a query scan opens its segments: under
+// lake_scan_parallel_segment_open while the remote I/O scheduler is on.
+TEST(LookUpTabletAdaptorFactoryTest, OpenRowLocatorsInParallel) {
+    const bool saved_scheduler_enabled = g_remote_io_scheduler_enabled.load();
+    const bool saved_parallel_segment_open = config::lake_scan_parallel_segment_open;
+    DeferOp restore([&]() {
+        g_remote_io_scheduler_enabled.store(saved_scheduler_enabled);
+        config::lake_scan_parallel_segment_open = saved_parallel_segment_open;
+    });
+    ASSIGN_OR_ABORT(auto olap_adaptor, create_look_up_tablet_adaptor(RowPositionDescriptor::Type::OLAP_SCAN));
+    ASSIGN_OR_ABORT(auto lake_adaptor, create_look_up_tablet_adaptor(RowPositionDescriptor::Type::LAKE_SCAN));
+
+    g_remote_io_scheduler_enabled.store(true);
+    config::lake_scan_parallel_segment_open = true;
+    EXPECT_FALSE(olap_adaptor->open_row_locators_in_parallel());
+    EXPECT_TRUE(lake_adaptor->open_row_locators_in_parallel());
+
+    config::lake_scan_parallel_segment_open = false;
+    EXPECT_FALSE(lake_adaptor->open_row_locators_in_parallel());
+
+    config::lake_scan_parallel_segment_open = true;
+    g_remote_io_scheduler_enabled.store(false);
+    EXPECT_FALSE(lake_adaptor->open_row_locators_in_parallel());
+}
+
 TEST(LookUpTabletAdaptorFactoryTest, UnsupportedType) {
     auto adaptor = create_look_up_tablet_adaptor(static_cast<RowPositionDescriptor::Type>(-1));
     ASSERT_FALSE(adaptor.ok());

@@ -30,7 +30,6 @@
 #include "column/sorting/sort_permute.h"
 #include "column/sorting/sorting.h"
 #include "column/vectorized_fwd.h"
-#include "common/config_lake_fwd.h"
 #include "common/object_pool.h"
 #include "common/runtime_profile.h"
 #include "compute_env/query/query_remote_read.h"
@@ -874,10 +873,7 @@ auto NativeLookUpTask::_late_materialize_by_row_locators(RuntimeState* state, co
         COUNTER_UPDATE(parent->_row_locator_counter, row_locators.size());
     }
     SCOPED_TIMER(parent != nullptr ? parent->_read_row_locators_timer : nullptr);
-    // Like the segment opens of a query scan, the locators are opened in parallel only under lake_scan_parallel_segment_open
-    // while the remote I/O scheduler is on.
-    if (_row_pos_type == RowPositionDescriptor::Type::LAKE_SCAN && row_locators.size() > 1 &&
-        config::lake_scan_parallel_segment_open && remote_io_scheduler_enabled()) {
+    if (row_locators.size() > 1 && _tablet_adaptor->open_row_locators_in_parallel()) {
         RETURN_IF_ERROR(_read_row_locators_in_parallel(state, glm_ctx, slots, row_locators, &locator_chunks));
     } else {
         for (size_t i = 0; i < row_locators.size(); i++) {

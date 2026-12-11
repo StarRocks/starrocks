@@ -48,6 +48,10 @@ public:
 
     // What the reads through this adaptor have added up so far, over every get_iterator() call.
     virtual const OlapReaderStatistics& stats() const = 0;
+
+    // Whether a lookup of several row locators opens them in parallel, each through an adaptor of its own, and starts
+    // their read-ahead before reading them one after another.
+    virtual bool open_row_locators_in_parallel() const { return false; }
 };
 
 using LookUpTabletAdaptorPtr = std::unique_ptr<LookUpTabletAdaptor>;

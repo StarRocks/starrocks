@@ -30,6 +30,7 @@
 #include "exec/pipeline/fragment_context.h"
 #include "exec/pipeline/scan/glm_manager.h"
 #include "exprs/column_access_path_resolver.h"
+#include "fs/remote_read_context.h"
 #include "runtime/current_thread.h"
 #include "runtime/mem_tracker.h"
 #include "runtime/runtime_state.h"
@@ -188,6 +189,11 @@ public:
     StatusOr<ChunkIteratorPtr> get_iterator(int64_t rssid, SparseRange<rowid_t> row_id_range) override;
 
     const OlapReaderStatistics& stats() const override { return _stats; }
+
+    // Like the segment opens of a query scan: under lake_scan_parallel_segment_open while the remote I/O scheduler is on.
+    bool open_row_locators_in_parallel() const override {
+        return config::lake_scan_parallel_segment_open && remote_io_scheduler_enabled();
+    }
 
 private:
     lake::VersionedTablet _tablet;
