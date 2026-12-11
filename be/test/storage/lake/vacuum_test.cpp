@@ -5193,6 +5193,130 @@ TEST_P(LakeVacuumTest, test_find_orphan_vi_files) {
     EXPECT_EQ(orphan_files.count("00000000000d59e4_aaaa1111-1111-1111-1111-111111111111_5300_999.vi"), 1);
 }
 
+// Test: a segment written before segment_vector_index_uid existed (vector_index_ids, no uid) keeps its
+// .vi under the pre-uid name "<segment_base>_<index_id>.vi". The orphan sweep must treat that file as
+// referenced; naming it by uid 0 would leave the live .vi unprotected and delete it.
+// NOLINTNEXTLINE
+TEST_P(LakeVacuumTest, test_find_orphan_vi_files_keeps_legacy_segment_vi) {
+    create_data_file("00000000000d69e4_aaaa1111-1111-1111-1111-111111111111.dat");
+    create_data_file("00000000000d69e4_aaaa1111-1111-1111-1111-111111111111_500.vi");
+    // Orphan .vi file (not tracked in any segment_metas)
+    create_data_file("00000000000d69e4_aaaa1111-1111-1111-1111-111111111111_999.vi");
+
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(json_to_pb<TabletMetadataPB>(R"DEL(
+        {
+            "id": 5310,
+            "version": 2,
+            "rowsets": [
+                {
+                    "segment_metas": [
+                        {
+                            "filename": "00000000000d69e4_aaaa1111-1111-1111-1111-111111111111.dat",
+                            "vector_index_ids": [
+                                500
+                            ]
+                        }
+                    ]
+                }
+            ],
+            "commit_time": 1
+        }
+        )DEL")));
+
+    ASSIGN_OR_ABORT(auto fs, FileSystemFactory::CreateSharedFromString(kTestDir));
+    auto metadata_root = join_path(kTestDir, kMetadataDirectoryName);
+    std::list<std::string> meta_files;
+    ASSERT_OK(ignore_not_found(fs->iterate_dir(metadata_root, [&](std::string_view name) {
+        if (is_tablet_metadata(name)) {
+            meta_files.emplace_back(name);
+        }
+        return true;
+    })));
+    std::list<std::string> bundle_meta_files;
+
+    ASSIGN_OR_ABORT(auto orphan_files, find_orphan_data_files(fs.get(), kTestDir, 0 /*expired_seconds*/, meta_files,
+                                                              bundle_meta_files, nullptr /*audit_ostream*/));
+
+    EXPECT_EQ(orphan_files.count("00000000000d69e4_aaaa1111-1111-1111-1111-111111111111_500.vi"), 0);
+    EXPECT_EQ(orphan_files.count("00000000000d69e4_aaaa1111-1111-1111-1111-111111111111.dat"), 0);
+    EXPECT_EQ(orphan_files.count("00000000000d69e4_aaaa1111-1111-1111-1111-111111111111_999.vi"), 1);
+}
+
+// Test: once a legacy segment (vector_index_ids, no uid) is compacted away, vacuum deletes its .vi
+// under the pre-uid name, so the file is reclaimed instead of leaking.
+// NOLINTNEXTLINE
+TEST_P(LakeVacuumTest, test_vacuum_vi_files_of_legacy_segment) {
+    create_data_file("00000000000c69f0_dddd0001-0001-0001-0001-000000000001.dat");
+    create_data_file("00000000000c69f1_eeee0002-0002-0002-0002-000000000002.dat");
+    create_data_file("00000000000c69f0_dddd0001-0001-0001-0001-000000000001_100.vi");
+
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(json_to_pb<TabletMetadataPB>(R"DEL(
+        {
+            "id": 6010,
+            "version": 2,
+            "rowsets": [
+                {
+                    "data_size": 4096,
+                    "segment_metas": [
+                        {
+                            "filename": "00000000000c69f0_dddd0001-0001-0001-0001-000000000001.dat",
+                            "vector_index_ids": [100]
+                        }
+                    ]
+                }
+            ],
+            "commit_time": 1
+        }
+        )DEL")));
+
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(json_to_pb<TabletMetadataPB>(R"DEL(
+        {
+            "id": 6010,
+            "version": 3,
+            "rowsets": [
+                {
+                    "data_size": 100,
+                    "segment_metas": [
+                        {
+                            "filename": "00000000000c69f1_eeee0002-0002-0002-0002-000000000002.dat"
+                        }
+                    ]
+                }
+            ],
+            "compaction_inputs": [
+                {
+                    "data_size": 4096,
+                    "segment_metas": [
+                        {
+                            "filename": "00000000000c69f0_dddd0001-0001-0001-0001-000000000001.dat",
+                            "vector_index_ids": [100]
+                        }
+                    ]
+                }
+            ],
+            "prev_garbage_version": 2,
+            "commit_time": 1
+        }
+        )DEL")));
+
+    VacuumRequest request;
+    VacuumResponse response;
+    request.set_delete_txn_log(false);
+    auto* info = request.add_tablet_infos();
+    info->set_tablet_id(6010);
+    info->set_min_version(2);
+    request.set_min_retain_version(3);
+    request.set_grace_timestamp(::time(nullptr) + 10);
+    request.set_min_active_txn_id(99999);
+    vacuum(_tablet_mgr.get(), request, &response);
+    ASSERT_TRUE(response.has_status());
+    EXPECT_EQ(0, response.status().status_code()) << response.status().error_msgs(0);
+
+    EXPECT_FALSE(file_exist("00000000000c69f0_dddd0001-0001-0001-0001-000000000001.dat"));
+    EXPECT_FALSE(file_exist("00000000000c69f0_dddd0001-0001-0001-0001-000000000001_100.vi"));
+    EXPECT_TRUE(file_exist("00000000000c69f1_eeee0002-0002-0002-0002-000000000002.dat"));
+}
+
 // Test: vacuum honours the `i < segment_metas_size()` defensive guard in
 // delete_rowset_vi_files when a rowset has only partial segment_metas
 // (a mix of segments — some with VI tracking, some without). Pre-existing

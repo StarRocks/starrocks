@@ -1594,9 +1594,8 @@ Status SegmentIterator::_init_ann_reader() {
         std::string index_path;
         if (_opts.belonged_to_cloud_native) {
             // Owner tablet id for the .vi name, filled from SegmentMetadataPB by lake Rowset::read()
-            // (the only producer of belonged_to_cloud_native) for every vector-indexed segment.
-            DCHECK_GE(_opts.segment_vector_index_uid, 0)
-                    << "cloud-native ANN read without a resolved .vi owner tablet id";
+            // (the only producer of belonged_to_cloud_native) for every vector-indexed segment;
+            // kLegacyVectorIndexUid for a segment written before the uid existed.
             index_path = lake::gen_vector_index_path_from_segment_path(
                     _segment->file_name(), _opts.segment_vector_index_uid, tablet_index_meta->index_id());
         } else {
