@@ -31,6 +31,7 @@
 #include <charconv>
 #include <future>
 #include <ostream>
+#include <set>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -152,7 +153,13 @@ FileCommitResult ParquetFileWriter::close() {
     }
 
     if (result.io_status.ok()) {
+        // Before _statistics(), which merges into the column chunk statistics of the metadata.
+        std::optional<std::map<std::string, FileColumnStatistics>> by_name;
+        if (_writer_options->collect_column_statistics_by_name) {
+            by_name = _statistics_by_column_name(_writer->metadata().get());
+        }
         result.file_statistics = _statistics(_writer->metadata().get(), _writer_options->column_ids.has_value());
+        result.file_statistics.column_statistics_by_name = std::move(by_name);
         result.file_statistics.file_size = _output_stream->Tell().MoveValueUnsafe();
         // Hand the per-file encryption material to the sink so FE can build the
         // Iceberg key_metadata. Only set when the file was written encrypted.
@@ -292,6 +299,52 @@ FileStatistics ParquetFileWriter::_statistics(const ::parquet::FileMetaData* met
     }
 
     return file_statistics;
+}
+
+std::map<std::string, FileColumnStatistics> ParquetFileWriter::_statistics_by_column_name(
+        const ::parquet::FileMetaData* meta_data) {
+    std::map<std::string, FileColumnStatistics> result;
+    // A column "a.b" and the field b of a struct a share a key. Neither is reported.
+    std::set<std::string> seen;
+    std::set<std::string> ambiguous;
+    for (int col_idx = 0; col_idx < meta_data->num_columns(); col_idx++) {
+        const auto* descr = meta_data->schema()->Column(col_idx);
+        std::string key = descr->path()->ToDotString();
+        if (!seen.insert(key).second) {
+            ambiguous.insert(std::move(key));
+            continue;
+        }
+        // Merge into a fresh object: the statistics in the file metadata stay unchanged.
+        auto merged = ::parquet::Statistics::Make(descr);
+        FileColumnStatistics column_stat;
+        bool complete = true;
+        bool bounds_valid = true;
+        for (int rg_idx = 0; rg_idx < meta_data->num_row_groups(); rg_idx++) {
+            auto chunk = meta_data->RowGroup(rg_idx)->ColumnChunk(col_idx);
+            auto stat = chunk->is_stats_set() ? chunk->statistics() : nullptr;
+            complete = stat != nullptr && stat->HasNullCount();
+            if (!complete) {
+                break;
+            }
+            column_stat.value_count += stat->num_values() + stat->null_count();
+            column_stat.null_count += stat->null_count();
+            // A row group with values but no bounds (e.g. a value over the size limit) voids the merged bounds.
+            bounds_valid &= stat->HasMinMax() || stat->num_values() == 0;
+            merge_stats(merged, stat);
+        }
+        if (!complete) {
+            continue;
+        }
+        if (bounds_valid && merged->HasMinMax()) {
+            column_stat.min_value = merged->EncodeMin();
+            column_stat.max_value = merged->EncodeMax();
+        }
+        result[std::move(key)] = std::move(column_stat);
+    }
+    for (const auto& key : ambiguous) {
+        result.erase(key);
+    }
+    return result;
 }
 
 ParquetFileWriter::ParquetFileWriter(std::string location, std::shared_ptr<arrow::io::OutputStream> output_stream,
@@ -526,6 +579,10 @@ Status ParquetFileWriterFactory::init() {
     if (_options.contains(ParquetWriterOptions::USE_INT96_TIMESTAMP_ENCODING)) {
         _parsed_options->use_int96_timestamp_encoding =
                 boost::iequals(_options[ParquetWriterOptions::USE_INT96_TIMESTAMP_ENCODING], "true");
+    }
+    if (_options.contains(ParquetWriterOptions::COLLECT_COLUMN_STATISTICS_BY_NAME)) {
+        _parsed_options->collect_column_statistics_by_name =
+                boost::iequals(_options[ParquetWriterOptions::COLLECT_COLUMN_STATISTICS_BY_NAME], "true");
     }
     if (_options.contains(ParquetWriterOptions::VERSION)) {
         const std::string& version = _options[ParquetWriterOptions::VERSION];
