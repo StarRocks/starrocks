@@ -20,10 +20,12 @@ import com.starrocks.type.CharType;
 import io.delta.kernel.types.IntegerType;
 import io.delta.kernel.types.StringType;
 import io.delta.kernel.types.StructType;
+import io.delta.kernel.types.TimestampType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.time.Instant;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -168,5 +170,37 @@ public class DeltaLakeFileStatsTest {
         checkStatistic.setMaxString("string_666");
         checkColumnStatisticsEqual(checkStatistic,
                 stats.fillColumnStats(new Column("c_string", com.starrocks.type.StringType.STRING)));
+    }
+
+    // The Delta protocol writes a NULL partition value as null or "".
+    @Test
+    public void testEmptyPartitionValueIsNull() {
+        StructType partitioned = new StructType().add("c_int", IntegerType.INTEGER).add("p", IntegerType.INTEGER);
+        DeltaLakeAddFileStatsSerDe stat = new DeltaLakeAddFileStatsSerDe(10, Map.<String, Object>of("c_int", 1),
+                Map.<String, Object>of("c_int", 9), Map.<String, Object>of("c_int", 0d));
+        DeltaLakeFileStats stats = new DeltaLakeFileStats(partitioned, Set.of("c_int"), Set.of("p"), stat,
+                Map.of("p", ""), 10, 4096);
+        stats.update(stat, Map.of("p", "7"), 10, 4096);
+
+        ColumnStatistic p = stats.fillColumnStats(new Column("p", com.starrocks.type.IntegerType.INT));
+        Assertions.assertEquals(7d, p.getMinValue());
+        Assertions.assertEquals(7d, p.getMaxValue());
+        Assertions.assertEquals(0.5, p.getNullsFraction());
+    }
+
+    // A TIMESTAMP partition value in the standard form is a wall clock read as UTC, one in the ISO-8601 form an
+    // instant; neither depends on the FE's time zone.
+    @Test
+    public void testTimestampPartitionValueStats() {
+        StructType partitioned = new StructType().add("c_int", IntegerType.INTEGER).add("p", TimestampType.TIMESTAMP);
+        DeltaLakeAddFileStatsSerDe stat = new DeltaLakeAddFileStatsSerDe(10, Map.<String, Object>of("c_int", 1),
+                Map.<String, Object>of("c_int", 9), Map.<String, Object>of("c_int", 0d));
+        DeltaLakeFileStats stats = new DeltaLakeFileStats(partitioned, Set.of("c_int"), Set.of("p"), stat,
+                Map.of("p", "2024-03-31T01:30:00.000000Z"), 10, 4096);
+        stats.update(stat, Map.of("p", "2024-03-31 02:30:00"), 10, 4096);
+
+        ColumnStatistic p = stats.fillColumnStats(new Column("p", com.starrocks.type.DateType.DATETIME));
+        Assertions.assertEquals((double) Instant.parse("2024-03-31T01:30:00Z").getEpochSecond(), p.getMinValue());
+        Assertions.assertEquals((double) Instant.parse("2024-03-31T02:30:00Z").getEpochSecond(), p.getMaxValue());
     }
 }
