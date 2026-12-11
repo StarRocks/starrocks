@@ -45,6 +45,7 @@ import io.delta.kernel.expressions.Or;
 import io.delta.kernel.expressions.Predicate;
 import io.delta.kernel.types.StructField;
 
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
@@ -180,8 +181,20 @@ public class ScalarOperationToDeltaLakeExpr {
             boolean isPartitionColumn = context.isPartitionColumn(columnName);
             // The kernel's data skipping does not understand IN, so expand it to an OR of equalities.
             boolean dstAware = resultType == DeltaDataType.TIMESTAMP && !isPartitionColumn;
+            boolean eitherEncoding = resultType == DeltaDataType.TIMESTAMP && isPartitionColumn && !isUtcSession();
+            if (eitherEncoding && insideNot) {
+                return null;
+            }
             List<Predicate> equalities = Lists.newArrayList();
             for (ScalarOperator child : operator.getListChildren()) {
+                if (eitherEncoding) {
+                    Predicate either = eitherTimestampEncoding(column, BinaryType.EQ, child);
+                    if (either == null) {
+                        return null;
+                    }
+                    equalities.add(either);
+                    continue;
+                }
                 if (dstAware) {
                     LocalDateTime local = toLocalDateTime(child);
                     if (local != null && LocalTimeBounds.isAmbiguous(local)) {
@@ -312,6 +325,9 @@ public class ScalarOperationToDeltaLakeExpr {
                     return convertAmbiguous(column, operator.getBinaryType(), local);
                 }
             }
+            if (resultType == DeltaDataType.TIMESTAMP && context.isPartitionColumn(columnName) && !isUtcSession()) {
+                return insideNot ? null : eitherTimestampEncoding(column, operator.getBinaryType(), operator.getChild(1));
+            }
             Literal literal = getLiteral(operator.getChild(1), resultType, context.isPartitionColumn(columnName));
 
             if (literal == null) {
@@ -334,6 +350,52 @@ public class ScalarOperationToDeltaLakeExpr {
                 default:
                     return null;
             }
+        }
+
+        /**
+         * A TIMESTAMP partition value in the standard form ({@code yyyy-MM-dd HH:mm:ss}) is a wall clock, which the
+         * kernel reads as UTC; one in the ISO-8601 form ({@code ...T...Z}) is an instant, which StarRocks shows in the
+         * session zone. Outside UTC the literal is therefore pushed as a predicate that holds for both readings: the
+         * later of the two for {@code <} / {@code <=}, the earlier for {@code >} / {@code >=}, either for {@code =}.
+         * The kernel then skips only files that match in neither reading; StarRocks applies the exact filter. A wall time
+         * skipped or repeated by DST is not pushed down.
+         */
+        private static Predicate eitherTimestampEncoding(Column column, BinaryType op, ScalarOperator constant) {
+            // a wall time skipped or repeated by DST names no single instant
+            LocalDateTime local = toLocalDateTime(constant);
+            if (local == null || LocalTimeBounds.isAmbiguous(local)) {
+                return null;
+            }
+            Literal wallClock = getLiteral(constant, DeltaDataType.TIMESTAMP, true);
+            Literal instant = getLiteral(constant, DeltaDataType.TIMESTAMP, false);
+            if (wallClock == null || instant == null) {
+                return null;
+            }
+            long wall = (Long) wallClock.getValue();
+            long inst = (Long) instant.getValue();
+            Literal earlier = Literal.ofTimestamp(Math.min(wall, inst));
+            Literal later = Literal.ofTimestamp(Math.max(wall, inst));
+            switch (op) {
+                case LT:
+                    return new Predicate("<", column, later);
+                case LE:
+                    return new Predicate("<=", column, later);
+                case GT:
+                    return new Predicate(">", column, earlier);
+                case GE:
+                    return new Predicate(">=", column, earlier);
+                case EQ:
+                    return wall == inst ? new Predicate("=", column, wallClock)
+                            : new Or(new Predicate("=", column, wallClock), new Predicate("=", column, instant));
+                default:
+                    // <>: a value that differs from the literal in one reading can equal it in the other
+                    return null;
+            }
+        }
+
+        private static boolean isUtcSession() {
+            ZoneId zone = TimeUtils.getTimeZone().toZoneId();
+            return zone.getRules().isFixedOffset() && zone.getRules().getOffset(Instant.EPOCH).getTotalSeconds() == 0;
         }
 
         /**

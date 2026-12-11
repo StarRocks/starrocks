@@ -20,7 +20,6 @@ import com.starrocks.common.AnalysisException;
 import com.starrocks.common.profile.Timer;
 import com.starrocks.common.profile.Tracers;
 import com.starrocks.connector.ConnectorScanRangeSource;
-import com.starrocks.connector.PartitionUtil;
 import com.starrocks.connector.RemoteFileInfoSource;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.hive.RemoteFileInputFormat;
@@ -37,8 +36,6 @@ import org.apache.hadoop.fs.Path;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.net.URLDecoder;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -53,6 +50,7 @@ public class DeltaConnectorScanRangeSource extends ConnectorScanRangeSource {
     private final RemoteFileInfoSource remoteFileInfoSource;
     private final RemoteFileInputFormat remoteFileInputFormat;
     private final PartitionIdGenerator partitionIdGenerator;
+    private final DeltaScanFiles scanFiles;
 
     private Map<PartitionKey, Long> partitionKeys = new HashMap<>();
     private Map<Long, DescriptorTable.ReferencedPartitionInfo> referencedPartitions = new HashMap<>();
@@ -64,23 +62,19 @@ public class DeltaConnectorScanRangeSource extends ConnectorScanRangeSource {
         this.remoteFileInfoSource = remoteFileInfoSource;
         this.remoteFileInputFormat = DeltaUtils.getRemoteFileFormat(table.getDeltaMetadata().getFormat().getProvider());
         this.partitionIdGenerator = partitionIdGenerator;
+        this.scanFiles = new DeltaScanFiles(table);
     }
 
     @VisibleForTesting
     public long addPartition(FileScanTask fileScanTask) throws AnalysisException {
-        List<String> partitionValues = new ArrayList<>();
-        table.getPartitionColumnNames().forEach(column -> {
-            partitionValues.add(fileScanTask.getPartitionValues().get(column));
-        });
-        PartitionKey partitionKey = PartitionUtil.createPartitionKey(partitionValues,
-                table.getPartitionColumns(), table);
+        PartitionKey partitionKey = scanFiles.partitionKey(fileScanTask);
         if (partitionKeys.containsKey(partitionKey)) {
             return partitionKeys.get(partitionKey);
         }
 
         long partitionId = partitionIdGenerator.getOrGenerate(partitionKey);
         FileStatus fileStatus = fileScanTask.getFileStatus();
-        Path filePath = new Path(URLDecoder.decode(fileStatus.getPath(), StandardCharsets.UTF_8));
+        Path filePath = new Path(DeltaScanFiles.decodePath(fileStatus.getPath()));
         DescriptorTable.ReferencedPartitionInfo referencedPartitionInfo =
                 new DescriptorTable.ReferencedPartitionInfo(partitionId, partitionKey,
                         filePath.getParent().toString());
@@ -103,10 +97,10 @@ public class DeltaConnectorScanRangeSource extends ConnectorScanRangeSource {
         TScanRangeLocations scanRangeLocations = new TScanRangeLocations();
         THdfsScanRange hdfsScanRange = new THdfsScanRange();
         if (fileStatus.getPath().contains(table.getTableLocation())) {
-            hdfsScanRange.setRelative_path(URLDecoder.decode("/" + Paths.get(table.getTableLocation()).
-                    relativize(Paths.get(fileStatus.getPath())), StandardCharsets.UTF_8));
+            hdfsScanRange.setRelative_path(DeltaScanFiles.decodePath("/" + Paths.get(table.getTableLocation()).
+                    relativize(Paths.get(fileStatus.getPath()))));
         } else {
-            hdfsScanRange.setFull_path(URLDecoder.decode(fileStatus.getPath(), StandardCharsets.UTF_8));
+            hdfsScanRange.setFull_path(DeltaScanFiles.decodePath(fileStatus.getPath()));
         }
         hdfsScanRange.setOffset(0);
         hdfsScanRange.setLength(fileStatus.getSize());
