@@ -12,6 +12,7 @@
     <artifactId>iceberg-metadata-reader</artifactId>
 
     <properties>
+        <dependency.output.dirname>iceberg-reader-lib</dependency.output.dirname>
         <java-extensions.home>${basedir}/../</java-extensions.home>
         <avro.version>1.12.0</avro.version>
     </properties>
@@ -137,6 +138,11 @@
     <build>
         <finalName>starrocks-iceberg-metadata-reader</finalName>
         <plugins>
+            <!-- empties the copy-dependencies output dir before it is filled, see java-extensions/pom.xml -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-antrun-plugin</artifactId>
+            </plugin>
             <!-- copy all dependency libs to target lib dir -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
@@ -150,7 +156,7 @@
                             <goal>copy-dependencies</goal>
                         </goals>
                         <configuration>
-                            <outputDirectory>${project.build.directory}/iceberg-reader-lib</outputDirectory>
+                            <outputDirectory>${project.build.directory}/${dependency.output.dirname}</outputDirectory>
                             <overWriteIfNewer>true</overWriteIfNewer>
                         </configuration>
                     </execution>
