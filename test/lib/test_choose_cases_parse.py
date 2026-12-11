@@ -234,6 +234,78 @@ class ResultTerminatorTest(unittest.TestCase):
         self.assertEqual([name for name, _, _ in parsed], ["test_set_var"])
 
 
+<<<<<<< HEAD
+=======
+class MultiFeTagTest(unittest.TestCase):
+    """A case runs other_fe: statements if and only if it is tagged @multi_fe, and they keep reads on the other FE."""
+
+    def test_tagged_case_with_other_fe_is_read(self):
+        parsed = parse(
+            "-- name: test_cross_fe @multi_fe @sequential\n"
+            "select 1;\n"
+            "[UC]other_fe: sync;\n"
+            "other_fe: select 1;\n"
+            "-- name: test_one_fe\n"
+            "select 2;\n"
+        )
+        self.assertEqual([name for name, _, _ in parsed], ["test_cross_fe", "test_one_fe"])
+
+    def test_other_fe_only_in_cleanup_counts(self):
+        parsed = parse(
+            "-- name: test_cleanup_on_other_fe @multi_fe\n"
+            "select 1;\n"
+            "CLEANUP {\n"
+            "other_fe: select 1;\n"
+            "} END CLEANUP\n"
+        )
+        self.assertEqual([name for name, _, _ in parsed], ["test_cleanup_on_other_fe"])
+
+    def test_other_fe_without_the_tag_fails(self):
+        # the first case of the file: checked when the next case starts
+        with self.assertRaisesRegex(AssertionError, "test_untagged .* not tagged @multi_fe"):
+            parse(
+                "-- name: test_untagged @sequential\n"
+                "other_fe: select 1;\n"
+                "-- name: test_one_fe\n"
+                "select 2;\n"
+            )
+
+    def test_tag_without_other_fe_fails(self):
+        # the last case of the file: checked at the end of the file
+        with self.assertRaisesRegex(AssertionError, "test_tag_only .* runs no other_fe: statement"):
+            parse(
+                "-- name: test_one_fe\n"
+                "select 1;\n"
+                "-- name: test_tag_only @multi_fe\n"
+                "select 2;\n"
+            )
+
+    def test_other_fe_setting_the_forward_mode_fails(self):
+        # The other FE's connection keeps it 'follower'; anything else may send its reads to the leader.
+        with self.assertRaisesRegex(AssertionError, "test_forward .* sets follower_query_forward_mode"):
+            parse(
+                "-- name: test_forward @multi_fe\n"
+                "other_fe: set follower_query_forward_mode = 'leader';\n"
+                "other_fe: select 1;\n"
+            )
+
+    def test_a_case_this_run_does_not_pick_is_checked_too(self):
+        with self.assertRaisesRegex(AssertionError, "not tagged @multi_fe"):
+            parse(
+                "-- name: test_untagged\n"
+                "other_fe: select 1;\n",
+                case_regex="^no_such_case$",
+            )
+
+    def test_other_fe_inside_another_statement_is_not_other_fe(self):
+        parsed = parse(
+            "-- name: test_one_fe\n"
+            "shell: echo 'other_fe: select 1;'\n"
+        )
+        self.assertEqual([name for name, _, _ in parsed], ["test_one_fe"])
+
+
+>>>>>>> 24d103b ([Tool] SQL-tester: keep other_fe: reads on the other FE, run them on a one-FE cluster (#86684))
 class ImportIsolationTest(unittest.TestCase):
     """Importing this module must leave the process able to import the real thing."""
 

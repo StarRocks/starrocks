@@ -16,6 +16,7 @@
 # limitations under the License.
 ###########################################################################
 import json
+import re
 from enum import Enum
 
 from cup import log
@@ -53,6 +54,75 @@ END_CLEANUP_FLAG = "END CLEANUP"
 SET_VAR_FLAG = "SET_VAR"
 END_SET_VAR_FLAG = "END SET_VAR"
 
+<<<<<<< HEAD
+=======
+# Session variables every case connection starts with: not ready for production, useful for testing.
+DEFAULT_SESSION_VARIABLES = [
+    "new_planner_optimize_timeout = 10000",
+]
+# The tag of a case that runs other_fe: statements; only such a case carries it.
+MULTI_FE_TAG = "multi_fe"
+# Whether a non-leader FE runs a query itself or forwards it to the leader. The other FE's connection
+# sets it to 'follower', so an other_fe: statement may not set it.
+FOLLOWER_QUERY_FORWARD_MODE = "follower_query_forward_mode"
+# An assignment to it: in a SET statement (`SET [GLOBAL] [@@session.]x = ...`, possibly after other
+# assignments) or in a SET_VAR hint. A statement that only reads or names it does not match.
+_SETS_FORWARD_MODE = (
+    re.compile(r"^\s*set\s.*?(?<![\w.'\"])(?:@@(?:global\.|session\.)?)?%s\s*:?=" % FOLLOWER_QUERY_FORWARD_MODE,
+               re.IGNORECASE | re.DOTALL),
+    re.compile(r"\bset_var\s*\([^)]*?(?<![\w.'\"])%s\s*=" % FOLLOWER_QUERY_FORWARD_MODE, re.IGNORECASE),
+)
+
+
+def other_fe_statements(statements):
+    """The other_fe: statements of a case, prefix removed, including LOOP/CONCURRENCY/CLEANUP/SET_VAR blocks."""
+    flat = []
+    for each in statements or []:
+        if isinstance(each, str):
+            flat.append(each)
+        elif isinstance(each, dict):
+            flat.extend(each.get("stat", []))
+            flat.extend(each.get("cmd", []))
+            for thread in each.get("thread", []):
+                flat.extend(thread.get("cmd", []))
+    for stmt in flat:
+        if not isinstance(stmt, str):
+            continue
+        stmt = stmt.lstrip()
+        if stmt.startswith(UNCHECK_FLAG):
+            stmt = stmt[len(UNCHECK_FLAG) :]
+        if stmt.startswith(OTHER_FE_FLAG):
+            yield stmt[len(OTHER_FE_FLAG) :]
+
+
+def statements_use_other_fe(statements) -> bool:
+    """Whether any statement of a case, including LOOP/CONCURRENCY/CLEANUP/SET_VAR blocks, is other_fe:."""
+    return any(True for _ in other_fe_statements(statements))
+
+
+def check_multi_fe_case(file, name, tags, statements):
+    """Fail a case that runs other_fe: statements without the @multi_fe tag, or carries the tag without them,
+    or sets follower_query_forward_mode in one.
+
+    Untagged, the case is not picked by `-a multi_fe`; tagged with no other_fe: statement, a one-FE case
+    passes for a cross-FE check. The variable keeps the other FE's reads on it: set to anything else, the
+    FE may forward them to the leader and the case passes without reading on the other FE.
+    """
+    on_other_fe = list(other_fe_statements(statements))
+    tagged = MULTI_FE_TAG in (tags or [])
+    if on_other_fe and not tagged:
+        raise AssertionError("case %s in %s runs other_fe: statements but is not tagged @%s"
+                             % (name, file, MULTI_FE_TAG))
+    if tagged and not on_other_fe:
+        raise AssertionError("case %s in %s is tagged @%s but runs no other_fe: statement"
+                             % (name, file, MULTI_FE_TAG))
+    for stmt in on_other_fe:
+        if any(pattern.search(stmt) for pattern in _SETS_FORWARD_MODE):
+            raise AssertionError("case %s in %s sets %s in an other_fe: statement; the other FE's connection keeps "
+                                 "it 'follower' so that its reads are not forwarded to the leader: %s"
+                                 % (name, file, FOLLOWER_QUERY_FORWARD_MODE, stmt.strip()))
+
+>>>>>>> 24d103b ([Tool] SQL-tester: keep other_fe: reads on the other FE, run them on a one-FE cluster (#86684))
 
 def close_conn(conn, conn_type):
     log.info(f"Try to close {conn_type} connection...")

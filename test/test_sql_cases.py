@@ -101,6 +101,13 @@ class TestSQLCases(sr_sql_lib.StarrocksSQLApiLib):
         self.connect_starrocks()
         self.create_starrocks_conn_pool()
         self.check_cluster_status()
+<<<<<<< HEAD
+=======
+        cleanup = getattr(self.case_info, "cleanup", None) or []
+        if sr_sql_lib.statements_use_other_fe(list(self.case_info.sql) + list(cleanup)):
+            # Before the case changes anything: a cluster whose other FEs are all dead fails it here.
+            self.connect_other_fe()
+>>>>>>> 24d103b ([Tool] SQL-tester: keep other_fe: reads on the other FE, run them on a one-FE cluster (#86684))
         self._init_global_configs()
         self._init_global_session_variables()
 
@@ -138,7 +145,11 @@ class TestSQLCases(sr_sql_lib.StarrocksSQLApiLib):
 
         log.info("[TearDown begin]: %s" % self.case_info.name)
 
+<<<<<<< HEAD
         # run custom cleanup (always)
+=======
+        # run the case's CLEANUP as _init_data left it
+>>>>>>> 24d103b ([Tool] SQL-tester: keep other_fe: reads on the other FE, run them on a one-FE cluster (#86684))
         try:
             if hasattr(self.case_info, "cleanup"):
                 for stmt in self.case_info.cleanup:

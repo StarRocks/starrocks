@@ -254,6 +254,13 @@ class StarrocksSQLApiLib(object):
         self.trino_lib = TrinoLib()
         self.spark_lib = SparkLib()
         self.hive_lib = HiveLib()
+<<<<<<< HEAD
+=======
+        # The connection other_fe: statements run on, opened by connect_other_fe.
+        self.other_fe_lib = None
+        self.other_fe_endpoint = None
+        self._other_fe_session = None
+>>>>>>> 24d103b ([Tool] SQL-tester: keep other_fe: reads on the other FE, run them on a one-FE cluster (#86684))
         self.be_num = 0
         self.mysql_host = ""
         self.mysql_port = ""
@@ -716,6 +723,203 @@ class StarrocksSQLApiLib(object):
     def close_hive(self):
         self.hive_lib.close()
 
+<<<<<<< HEAD
+=======
+    # ------------------------------------------------------------------
+    # other_fe: run a statement on another FE of the cluster
+    # ------------------------------------------------------------------
+    def list_frontends(self) -> List[Dict]:
+        """Every FE SHOW FRONTENDS lists, alive or not: name, host, query port, role, alive."""
+        res = self.execute_sql("show frontends;", ori=True)
+        tools.assert_true(res["status"], "SHOW FRONTENDS failed: %s" % str(res["msg"]))
+        idx = {col[0]: i for i, col in enumerate(res["desc"])}
+        for col in ("Name", "IP", "QueryPort", "Role", "Alive"):
+            tools.assert_in(col, idx, "SHOW FRONTENDS has no %s column" % col)
+        return [
+            {
+                "name": str(row[idx["Name"]]),
+                "host": str(row[idx["IP"]]),
+                "port": str(row[idx["QueryPort"]]),
+                "role": str(row[idx["Role"]]),
+                "alive": str(row[idx["Alive"]]).lower() == "true",
+            }
+            for row in res["result"]
+        ]
+
+    @staticmethod
+    def _resolve_host(host):
+        try:
+            return socket.gethostbyname(host)
+        except OSError:
+            return host
+
+    def _same_address(self, fe, other) -> bool:
+        """Whether two SHOW FRONTENDS rows give the same query address."""
+        return str(fe["port"]) == str(other["port"]) and \
+            self._resolve_host(fe["host"]) == self._resolve_host(other["host"])
+
+    def _frontend_of_case(self, frontends) -> Dict:
+        """The SHOW FRONTENDS row of the FE the case's own connection is on.
+
+        Asked on the connection itself, not matched by the [cluster] address: an address can reach
+        another FE than the one registered under it (a VIP, a proxy, a stale DNS name). An Arrow Flight
+        case asks over a MySQL connection to the same address.
+        """
+        if self.mysql_lib is self.starrocks_sql_lib:
+            return self._frontend_of_connection(self.mysql_lib, frontends)
+        probe = MysqlLib()
+        probe.connect({"host": self.mysql_host, "port": self.mysql_port, "user": self.mysql_user,
+                       "password": self.mysql_password})
+        try:
+            return self._frontend_of_connection(probe, frontends)
+        finally:
+            probe.close()
+
+    def connect_other_fe(self):
+        """Open the connection other_fe: statements run on; one per case, closed in tearDown.
+
+        The FE is an alive non-leader other than the one the case's connection is on: writes run on the
+        leader, so only a non-leader read shows another FE's stale state. A cluster that lists more than one
+        FE but has no other alive, or whose only other alive FE is the leader, fails the case. Once
+        connected, the FE the connection actually landed on is checked the same way, so a wrong pick fails
+        the case instead of passing on a read that never left the leader or the case's own FE.
+
+        With no other FE to reach (one FE, or FEs that SHOW FRONTENDS gives the case FE's address), the
+        statements run on the case's own FE: the case and its R file are still checked, nothing across
+        FEs is, and the log says so.
+        """
+        if self.other_fe_lib is not None:
+            return
+
+        frontends = self.list_frontends()
+        mine = self._frontend_of_case(frontends)
+        others = [fe for fe in frontends if fe["name"] != mine["name"]]
+        # SHOW FRONTENDS gives every FE on the leader's host the leader's query port: such an FE
+        # cannot be reached at the address its row gives.
+        reachable = [fe for fe in others if not self._same_address(fe, mine)]
+        if not reachable:
+            landed = self._open_other_fe(self.mysql_host, self.mysql_port, frontends, mine, own=True)
+            why = "the cluster has one FE" if not others else \
+                "every other FE SHOW FRONTENDS lists looks like %s:%s" % (mine["host"], mine["port"])
+            self_print("[OTHER_FE] none: %s; other_fe: statements run on the case's own FE %s (%s) and check "
+                       "nothing across FEs" % (why, landed["name"], landed["role"]),
+                       color=ColorEnum.YELLOW, logout=True)
+            return
+
+        alive = [fe for fe in reachable if fe["alive"]]
+        tools.assert_true(len(alive) > 0, "other_fe: no FE other than %s (the case's) is alive: %s"
+                          % (mine["name"], others))
+        candidates = sorted((fe for fe in alive if fe["role"] != "LEADER"),
+                            key=lambda fe: (fe["host"], int(fe["port"])))
+        tools.assert_true(len(candidates) > 0, "other_fe: the only other alive FE is the leader, a read there "
+                          "never shows another FE's stale state; point [cluster] at the leader: %s" % frontends)
+        target = candidates[0]
+        landed = self._open_other_fe(target["host"], target["port"], frontends, mine, own=False)
+        self_print("[OTHER_FE] %s:%s (%s, %s); the case is on %s (%s)"
+                   % (landed["host"], landed["port"], landed["role"], landed["name"], mine["name"], mine["role"]),
+                   color=ColorEnum.CYAN, logout=True)
+
+    def _open_other_fe(self, host, port, frontends, mine, own) -> Dict:
+        """Connect other_fe: to host:port and return the SHOW FRONTENDS row of the FE it landed on.
+
+        The FE must be the case's own if `own`, else neither the leader nor the case's own. The
+        connection then keeps its reads there: a non-leader forwards a query to the leader when
+        follower_query_forward_mode is 'leader' (it can be set globally) or when its replay lags behind
+        (GlobalStateMgr.canRead), and the read would pass without running on the FE it is meant for.
+        """
+        lib = MysqlLib()
+        lib.connect({"host": host, "port": port, "user": self.mysql_user, "password": self.mysql_password})
+        try:
+            landed = self._frontend_of_connection(lib, frontends)
+            if own:
+                tools.assert_true(landed["name"] == mine["name"], "other_fe: the connection to %s:%s, the "
+                                  "case's own FE %s, landed on %s" % (host, port, mine["name"], landed["name"]))
+            else:
+                tools.assert_true(landed["role"] != "LEADER", "other_fe: the connection to %s:%s landed on "
+                                  "the leader %s" % (host, port, landed["name"]))
+                tools.assert_true(landed["name"] != mine["name"], "other_fe: the connection to %s:%s landed "
+                                  "on the case's own FE %s" % (host, port, landed["name"]))
+            for variable in DEFAULT_SESSION_VARIABLES:
+                self.execute_sql("SET %s" % variable, lib=lib)
+            res = self.execute_sql("SET %s = 'follower'" % FOLLOWER_QUERY_FORWARD_MODE, lib=lib)
+            tools.assert_true(res["status"], "other_fe: cannot keep reads on %s: %s"
+                              % (landed["name"], str(res["msg"])))
+        except Exception:
+            lib.close()
+            raise
+        self.other_fe_lib, self.other_fe_endpoint, self._other_fe_session = lib, landed, None
+        return landed
+
+    def run_case_cleanup(self, statements):
+        """Run a case's CLEANUP statements, each on its own; an error is logged, not raised."""
+        for stmt in statements or []:
+            try:
+                self.execute_single_statement(stmt, -1, False)
+            except Exception as e:
+                log.warning(f"cleanup stmt error: {e}")
+
+    def _frontend_of_connection(self, lib, frontends) -> Dict:
+        """The SHOW FRONTENDS row of the FE a connection is on, found by its id in SHOW PROCESSLIST.
+
+        SHOW PROCESSLIST runs on the connection's own FE, lists every FE's connections and names the FE
+        of each; SHOW FRONTENDS itself is forwarded to the leader, so it cannot tell.
+        """
+        res = self.execute_sql("select connection_id()", ori=True, lib=lib)
+        tools.assert_true(res["status"], "other_fe: select connection_id() failed: %s" % str(res["msg"]))
+        conn_id = str(res["result"][0][0])
+        res = self.execute_sql("show processlist", ori=True, lib=lib)
+        tools.assert_true(res["status"], "other_fe: SHOW PROCESSLIST failed: %s" % str(res["msg"]))
+        idx = {col[0]: i for i, col in enumerate(res["desc"])}
+        for col in ("ServerName", "Id", "Info"):
+            tools.assert_in(col, idx, "SHOW PROCESSLIST has no %s column" % col)
+        rows = [row for row in res["result"] if str(row[idx["Id"]]) == conn_id]
+        if len({str(row[idx["ServerName"]]) for row in rows}) > 1:
+            # Versions that do not put the FE id into the connection id reuse ids across FEs.
+            rows = [row for row in rows if str(row[idx["Info"]]).strip().lower().startswith("show processlist")]
+        names = {str(row[idx["ServerName"]]) for row in rows}
+        tools.assert_equal(len(names), 1, "other_fe: cannot tell which FE connection %s is on, SHOW PROCESSLIST "
+                           "rows with its id: %s" % (conn_id, rows))
+        name = names.pop()
+        landed = [fe for fe in frontends if fe["name"] == name]
+        tools.assert_true(len(landed) == 1, "other_fe: SHOW FRONTENDS does not list %s, the FE connection %s is "
+                          "on: %s" % (name, conn_id, frontends))
+        return landed[0]
+
+    def close_other_fe(self):
+        if self.other_fe_lib is not None:
+            self.other_fe_lib.close()
+        self.other_fe_lib, self.other_fe_endpoint, self._other_fe_session = None, None, None
+
+    def other_fe_execute_sql(self, sql):
+        """Run sql on the other FE, in the catalog and database the case's connection is in.
+
+        No SYNC: a change the statement returned for must be visible on every FE. A case that needs
+        the other FE to replay metadata first (CREATE CATALOG, internal tables) writes `other_fe: sync;`.
+
+        The case's catalog and database are read again only after a statement that may have switched
+        them (see other_fe_session_changed), not before every statement: a read meant to catch a stale
+        cache has to follow the change at once, without a round trip in between.
+        """
+        self.connect_other_fe()
+        if sql.strip().rstrip(";").strip().lower() == "sync":
+            # Needs no catalog, and must not wait for one: it is what lets the other FE see a new catalog.
+            return self.execute_sql(sql, lib=self.other_fe_lib)
+        if self._other_fe_session is None:
+            current = self.execute_sql("select catalog(), database()", ori=True)
+            tools.assert_true(current["status"], "other_fe: cannot read the current catalog: %s" % str(current["msg"]))
+            catalog, db = current["result"][0]
+            for stmt in ["set catalog `%s`" % catalog] + (["use `%s`" % db] if db else []):
+                res = self.execute_sql(stmt, lib=self.other_fe_lib)
+                tools.assert_true(res["status"], "other_fe: %s failed: %s" % (stmt, str(res["msg"])))
+            self._other_fe_session = (catalog, db)
+        return self.execute_sql(sql, lib=self.other_fe_lib)
+
+    def other_fe_session_changed(self, statement):
+        """Note that a statement run on the case's connection may have switched its catalog or database."""
+        if re.match(r"\s*(use\s|set\s+catalog\b)", statement, re.IGNORECASE):
+            self._other_fe_session = None
+
+>>>>>>> 24d103b ([Tool] SQL-tester: keep other_fe: reads on the other FE, run them on a one-FE cluster (#86684))
     def create_database(self, database_name, tolerate_exist=False):
         """
         create starrocks database if tolerate exist
@@ -1866,6 +2070,16 @@ class StarrocksSQLApiLib(object):
     def save_r_into_file(self, part=False):
         """save r into file from db"""
         self.connect_starrocks()
+<<<<<<< HEAD
+=======
+        exists = self.execute_sql("show databases like '%s'" % T_R_DB, True)
+        if exists["status"] and not exists["result"]:
+            # The first saved case creates the db: none was saved when every case was skipped.
+            # Leave the R files as they are.
+            self_print("No case result was recorded, R files are left unchanged", ColorEnum.YELLOW)
+            self.close_starrocks()
+            return
+>>>>>>> 24d103b ([Tool] SQL-tester: keep other_fe: reads on the other FE, run them on a one-FE cluster (#86684))
         use_res = self.use_database(T_R_DB)
         tools.assert_true(use_res["status"], "use db: [%s] error" % T_R_DB)
 
