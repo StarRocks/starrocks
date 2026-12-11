@@ -96,7 +96,6 @@ Tablet 内部的并行只发生在 Tablet 所在的那台机器上，无法跨�
 
 - **分桶数针对的是单个分区**。分桶数是每个分区各自的 Tablet 数，而导入和查询往往只涉及少数分区（例如最新一天），所以上述规则要按单个分区来满足。同时，表的 Tablet 总数等于分区数乘以分桶数。如果分区数据量普遍很小，导致 Tablet 总数过多，可以考虑调大分区粒度，参见 [分区](./partitioning.md)。
 - **分桶键**：仍需选择基数高、分布均匀的列，避免数据倾斜，参见 [分桶](./bucketing.md)。按分桶键等值过滤的查询只读一个 Tablet，延迟随 Tablet 大小增长。如果这类查询很频繁，可以把该列放在排序键的最前面，或者让 Tablet 大小取推荐区间的下限。
-- **单节点 Tablet 数与扫描并行度**：只有当一个 CN 节点上某个查询要扫描的 Tablet 数少于该查询在这个节点上的并行度时，节点才会把 Tablet 切成更小的扫描任务。并行度由 [`pipeline_dop`](../sql-reference/System_variable.md#pipeline_dop) 控制，默认约为 CPU 核数的一半。否则，每个 Tablet 只由一个线程扫描。如果节点上的 Tablet 数只比并行度多一点，有的线程要扫描两个 Tablet，有的只扫一个，整个查询要等最慢的线程。分桶数最好让每个节点上的 Tablet 数要么少于并行度，要么是它的数倍。
 - **建表时显式指定分桶数**：在 `DISTRIBUTED BY HASH(...) BUCKETS <num>` 中写明按上述方法算出的分桶数。
 - **定期检查**：通过 [SHOW PARTITIONS](../sql-reference/sql-statements/table_bucket_part_index/SHOW_PARTITIONS.md) 查看各分区的 `Buckets` 和 `DataSize`，估算单个 Tablet 的大小。
 - **调整分桶数**：如果集群扩容后分桶数已不足 CN 节点数，或者已有表因 Tablet 过多出现性能问题，可以使用 [ALTER TABLE](../sql-reference/sql-statements/table_bucket_part_index/ALTER_TABLE.md) 修改整张表或指定分区的分桶数，例如：
