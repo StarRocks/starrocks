@@ -244,6 +244,8 @@ class StarrocksSQLApiLib(object):
         self.data_path = common_data_path
         self.db = list()
         self.resource = list()
+        # The case's CLEANUP statements with this run's uuids, set by _init_data; empty until then.
+        self.case_cleanup = list()
         self.arrow_sql_lib = ArrowSqlLib()
         # The alter statement each thread last ran, see _remember_alter.
         self._last_alter_local = threading.local()
@@ -985,7 +987,7 @@ class StarrocksSQLApiLib(object):
 
     def create_paimon_ddl_catalog(self, catalog_name, warehouse_id, catalog_type="filesystem"):
         """Create an isolated Paimon catalog; catalogs in one case share the warehouse."""
-        # CLEANUP runs outside the normal statement UUID substitution.
+        # For CLEANUP blocks that name the warehouse as ${paimon_ddl_warehouse_id}.
         self.paimon_ddl_warehouse_id = warehouse_id
         properties = {"type": "paimon", "paimon.catalog.type": catalog_type}
         if catalog_type == "hive":
