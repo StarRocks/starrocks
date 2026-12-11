@@ -673,6 +673,33 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 表达式中允许的最大子表达式数量。
 - 引入版本: -
 
+### `delta_lake_scan_stats_planning_budget_ms`
+
+- 默认值: -1
+- 类型: Long
+- 单位: 毫秒
+- 是否可变: Yes
+- 描述: 表没有 ANALYZE 统计信息时，一个 Delta Lake 扫描为获取统计信息（行数；打开会话变量 `enable_delta_lake_column_statistics` 时还包括聚合后的列统计信息）读取其 snapshot 的 add-file 可花费的规划时间。文件以流式读取，只保留聚合结果，不保留文件列表。实际收集超过预算的 1.5 倍时放弃，扫描使用默认统计信息。预算在读取的文件和批次之间检查，不会打断单次读取：尚未进入元数据缓存的 checkpoint 或日志文件会先被完整读取，因此一次较慢的读取可能超出预算。设置为负值（如 `-1`）表示不限时；设置为 `0` 关闭该统计信息。
+- 引入版本: -
+
+### `external_scan_stats_planning_budget_ms`
+
+- 默认值: 500
+- 类型: Long
+- 单位: 毫秒
+- 是否可变: Yes
+- 描述: 已废弃，请使用 `iceberg_scan_stats_planning_budget_ms`。当 Iceberg 专用预算保持默认值时，该参数仍对 Iceberg 扫描生效；它也是其他格式文件级源的默认预算。一个外表扫描为获取文件级统计信息读取表元数据可花费的规划时间（目前是 Iceberg snapshot 的 manifest entry：选中分区的行数并扣除 deletion vector；打开会话变量 `enable_iceberg_column_statistics` 时还包括聚合后的列上下界）。只读取扫描在内存中缓存的 manifest entry：manifest 不在内存中的扫描使用开销更小的估算，因此一张表的第一次查询可能要等查询把其 manifest 缓存后才会用上文件级统计信息。读取前根据要打开的 manifest 数和要解码的 entry 数预估耗时；预估超过预算的扫描使用开销更小的估算（manifest list、ANALYZE 统计信息或默认值），实际收集超过预算的 1.5 倍时放弃。entry 以流式读取，不保留文件列表，不影响扫描的增量 scan range 下发。增量读和带 LIMIT 的扫描不使用。设置为 `0` 关闭文件级统计信息；设置为负值（如 `-1`）表示不限时，并且也会读取不在内存中的 manifest（用于需要稳定文件级统计信息的测试）。
+- 引入版本: -
+
+### `iceberg_scan_stats_planning_budget_ms`
+
+- 默认值: 500
+- 类型: Long
+- 单位: 毫秒
+- 是否可变: Yes
+- 描述: 一个 Iceberg 扫描为获取文件级统计信息读取表元数据可花费的规划时间（snapshot 的 manifest entry：选中分区的行数并扣除 deletion vector；打开会话变量 `enable_iceberg_column_statistics` 时还包括聚合后的列上下界）。只读取扫描在内存中缓存的 manifest entry：manifest 不在内存中的扫描使用开销更小的估算，因此一张表的第一次查询可能要等查询把其 manifest 缓存后才会用上文件级统计信息。读取前根据要打开的 manifest 数和要解码的 entry 数预估耗时；预估超过预算的扫描使用开销更小的估算（manifest list、ANALYZE 统计信息或默认值），实际收集超过预算的 1.5 倍时放弃。entry 以流式读取，不保留文件列表，不影响扫描的增量 scan range 下发。增量读和带 LIMIT 的扫描不使用。设置为 `0` 关闭文件级统计信息；设置为负值（如 `-1`）表示不限时，并且也会读取不在内存中的 manifest（用于需要稳定文件级统计信息的测试）。该参数优先于 `external_scan_stats_planning_budget_ms`；后者为兼容保留，在本参数保持默认值时仍然生效。
+- 引入版本: -
+
 ### `histogram_batch_insert_buffer_size`
 
 - 默认值: 20971520
@@ -751,7 +778,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Int
 - 单位: -
 - 是否可变: Yes
-- 描述: `http_request` 函数的 SSRF（服务端请求伪造）防护级别。有效值：`1`（TRUSTED）允许所有请求，包括访问内网 IP 地址的请求。`2`（PUBLIC）拦截内网 IP 地址，允许所有公网主机。`3`（RESTRICTED）只允许访问 `http_request_ip_allowlist` 和 `http_request_host_allowlist_regexp` 设置的白名单中的主机。`4`（PARANOID）拦截所有请求。
+- 描述: `http_request` 函数的 SSRF（服务端请求伪造）防护级别。有效值：`1`（TRUSTED）允许所有请求，包括访问内网 IP 地址的请求。`2`（PUBLIC）拦截内网 IP 地址，允许所有公网主机。`3`（RESTRICTED）只允许访问 `http_request_ip_allowlist` 和 `http_request_host_allowlist_regexp` 设置的白名单中的主机。`4`（PARANOID）拦截所有请求。更多信息，参见 [http_request](../../../sql-reference/sql-functions/scalar-functions/http_request.md#security-configuration)。
 - 引入版本: v4.2.0
 
 ### `http_request_ssl_verification_required`
@@ -760,7 +787,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Boolean
 - 单位: -
 - 是否可变: Yes
-- 描述: 是否强制 `http_request` 函数校验 SSL 证书和主机名。设为 `true` 时，函数的 `ssl_verify` 参数不生效，用户无法关闭校验。
+- 描述: 是否强制 `http_request` 函数校验 SSL 证书和主机名。设为 `true` 时，用户无法关闭校验，调用函数时将 `ssl_verify` 参数设为 `false` 会返回错误响应。
 - 引入版本: v4.2.0
 
 ### `http_slow_request_threshold_ms`
@@ -1592,6 +1619,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 是否可变: Yes
 - 描述: 内部系统表 `_statistics_.rejected_records` 保留的每日分区数。该值会被传递给 `TableKeeper`（下限为 1），并在每次 keeper 调度时被反写到目标表的 `partition_live_number` 属性。当需要将拒绝行历史保留更久（用于审计或更长时间窗口的回放）或存储预算紧张时，可调整此值。该值只影响新建的每日分区及 keeper 的 TTL 对齐，不会使已被清理的分区恢复。
 - 引入版本: v4.2.0
+
+### `routine_load_default_execution_mode`
+
+- 默认值: classic
+- 类型: String
+- 单位: -
+- 是否可变: Yes
+- 描述: 未设置作业属性 `execution_mode` 的新建 Kafka Routine Load 作业所用的执行方式。取值：`coordinated` 和 `classic`。`coordinated` 方式下，作业的每一轮在一个事务中导入有新数据的分区，由多个节点执行、FE 提交；`classic` 方式下，作业的每个任务在一个 BE 上导入部分分区。修改该参数不影响已有作业。该参数出现之前创建的作业按 `classic` 方式运行。
+- 引入版本: -
 
 ### `routine_load_max_backoff_interval_second`
 

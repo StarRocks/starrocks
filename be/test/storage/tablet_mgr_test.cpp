@@ -38,6 +38,7 @@
 
 #include "column/chunk_factory.h"
 #include "common/config_storage_fwd.h"
+#include "common/storage_define.h"
 #include "fs/fs_util.h"
 #include "gtest/gtest.h"
 #include "runtime/mem_tracker.h"
@@ -185,6 +186,30 @@ TEST_F(TabletMgrTest, CreateTabletPropagatesError) {
     ASSERT_TRUE(create_st.is_not_supported()) << create_st;
     ASSERT_NE(std::string_view::npos, create_st.message().find("FILE")) << create_st;
     ASSERT_EQ(nullptr, _tablet_mgr->get_tablet(112));
+}
+
+// A failure that does not depend on the data dir must not be retried on the remaining data dirs.
+TEST_F(TabletMgrTest, CreateTabletDoesNotRetryNonDiskError) {
+    TCreateTabletReq create_tablet_req = get_create_tablet_request(113, 3333);
+    TScalarType scalar_type;
+    scalar_type.__set_type(TPrimitiveType::FILE);
+    TTypeNode node;
+    node.__set_type(TTypeNodeType::SCALAR);
+    node.__set_scalar_type(scalar_type);
+    TTypeDesc type_desc;
+    type_desc.__set_types({node});
+    TColumn file_col;
+    file_col.__set_column_name("file_col");
+    file_col.__set_type_desc(type_desc);
+    file_col.__set_is_key(false);
+    file_col.__set_aggregation_type(TAggregationType::REPLACE);
+    create_tablet_req.tablet_schema.columns.push_back(file_col);
+
+    Status create_st = _tablet_mgr->create_tablet(create_tablet_req, _data_dirs);
+    ASSERT_TRUE(create_st.is_not_supported()) << create_st;
+
+    // The first data dir allocated a shard before the failure; the second one must not be touched.
+    ASSERT_TRUE(std::filesystem::is_empty(_engine_data_paths[1] + DATA_PREFIX));
 }
 
 // The reported stats must say which tablet version they were computed from: without it the FE

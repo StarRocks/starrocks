@@ -174,6 +174,7 @@ set(EXEC_FILES
         ./base/auth/auth_info_test.cpp
         ./service/service_be/http_auth_response_test.cpp
         ./service/service_be/internal_service_test.cpp
+        ./service/service_be/start_failure_test.cpp
         )
 
 if (NOT APPLE)
@@ -390,6 +391,7 @@ SET(DW_TEST_FILES
     ./storage/rowset/binary_plain_page_test.cpp
     ./storage/rowset/binary_prefix_page_test.cpp
     ./storage/rowset/bitmap_index_test.cpp
+    ./storage/rowset/bitshuffle_block_decoder_test.cpp
     ./storage/rowset/bitshuffle_page_test.cpp
     ./storage/rowset/bloom_filter_index_reader_writer_test.cpp
     ./storage/rowset/cast_column_iterator_test.cpp

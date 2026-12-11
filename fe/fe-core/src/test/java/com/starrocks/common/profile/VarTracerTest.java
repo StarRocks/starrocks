@@ -25,6 +25,32 @@ import java.util.stream.Collectors;
 
 public class VarTracerTest {
 
+    // A reused worker registers again for the next statement execution without closing: the estimate sequence must
+    // restart there, and a fork must share the owner's sequence rather than start its own.
+    @Test
+    public void testStatementSequenceRestartsOnRegisterAndIsSharedWithForks() {
+        Tracers.register();
+        try {
+            Assertions.assertEquals(1, Tracers.nextStatementSequence());
+            Assertions.assertEquals(2, Tracers.nextStatementSequence());
+
+            Tracers owner = Tracers.get();
+            Tracers fork = owner.fork(false);
+            Tracers.set(fork);
+            try {
+                Assertions.assertEquals(3, Tracers.nextStatementSequence());
+            } finally {
+                Tracers.set(owner);
+            }
+
+            // the next execution on the same worker: register again, without close
+            Tracers.register();
+            Assertions.assertEquals(1, Tracers.nextStatementSequence());
+        } finally {
+            Tracers.close();
+        }
+    }
+
     @Test
     public void testSameTimePointKeepsRecordOrder() {
         VarTracer tracer = new VarTracer();

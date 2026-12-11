@@ -93,16 +93,19 @@ public class IcebergPartitionSourceRangesTest {
     }
 
     @Test
-    public void testGranulesNeedOneUnbucketedColumnInEverySpec() {
+    public void testGranulesNeedNoBucketInAnySpec() {
         PartitionSpec hour = PartitionSpec.builderFor(SCHEMA).hour("ts").build();
         PartitionSpec day = PartitionSpec.builderFor(SCHEMA).day("ts").build();
         assertEquals(Map.of("ts", 3600.0), granules(hour, day));
         assertEquals(Map.of("dt", 0.0), granules(PartitionSpec.builderFor(SCHEMA).day("dt").build()));
         // a bucket of the column in an older spec
         assertTrue(granules(PartitionSpec.builderFor(SCHEMA).bucket("ts", 8).build(), day).isEmpty());
-        // two dimensions in one spec, or over time
-        assertTrue(granules(PartitionSpec.builderFor(SCHEMA).identity("id").day("ts").build()).isEmpty());
-        assertTrue(granules(PartitionSpec.builderFor(SCHEMA).identity("id").build(), day).isEmpty());
+        // two dimensions in one spec, or over time: every column (PartitionAnalyzedRows restricts their use)
+        assertEquals(Map.of("id", 0.0, "ts", 86400.0),
+                granules(PartitionSpec.builderFor(SCHEMA).identity("id").day("ts").build()));
+        assertEquals(Map.of("id", 0.0, "ts", 86400.0), granules(PartitionSpec.builderFor(SCHEMA).identity("id").build(), day));
+        // a bucket next to another dimension
+        assertTrue(granules(PartitionSpec.builderFor(SCHEMA).identity("id").bucket("ts", 8).build()).isEmpty());
     }
 
     @Test

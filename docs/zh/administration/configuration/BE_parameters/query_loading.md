@@ -766,15 +766,6 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 描述：GC 线程清理过期数据的间隔时间。
 - 引入版本：-
 
-### pipeline_analytic_enable_ignore_nulls_streaming
-
-- 默认值：true
-- 类型：Boolean
-- 单位：-
-- 是否动态：是
-- 描述：是否以流式方式计算带 `IGNORE NULLS` 的窗口函数。开启后，计算过程中不再需要的行会及时从输入缓冲区中释放，而不是将整个分区保存在内存中。设为 `false` 可回退为物化整个分区的方式。
-- 引入版本：v4.2.0
-
 ### pipeline_connector_scan_thread_num_per_cpu
 
 - 默认值：8

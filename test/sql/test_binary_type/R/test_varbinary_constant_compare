@@ -1,0 +1,48 @@
+-- name: test_varbinary_constant_compare
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t_vb (id int not null, vb varbinary) duplicate key(id) distributed by hash(id) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into t_vb values (1, X'01'), (2, X'02'), (3, NULL), (4, X'FF'), (5, X'0100');
+-- result:
+-- !result
+select X'01' = X'01', X'01' != X'01', X'01' < X'01', X'02' > X'01', X'01' <=> X'01', X'01' in (X'01');
+-- result:
+1	0	0	1	1	1
+-- !result
+select X'FF' > X'01', X'01' < X'0100', X'0100' > X'01', X'01' = X'0100', X'' < X'00';
+-- result:
+1	1	1	0	1
+-- !result
+select cast('a' as varbinary) = cast('a' as varbinary), cast('a' as varbinary) < cast('b' as varbinary);
+-- result:
+1	1
+-- !result
+select count(*) from t_vb where X'01' = X'01';
+-- result:
+5
+-- !result
+select count(*) from t_vb where X'01' > X'02';
+-- result:
+0
+-- !result
+select id, vb = X'01', vb > X'01', vb < X'0100' from t_vb order by id;
+-- result:
+1	1	0	1
+2	0	1	0
+3	None	None	None
+4	0	1	0
+5	0	1	0
+-- !result
+select unhex('FF') > unhex('01'), unhex('01') < unhex('0100');
+-- result:
+1	1
+-- !result
+drop database db_${uuid0} force;
+-- result:
+-- !result

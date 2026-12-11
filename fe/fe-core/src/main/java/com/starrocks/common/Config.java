@@ -2552,6 +2552,15 @@ public class Config extends ConfigBase {
     public static long routine_load_task_timeout_second = 60;
 
     /**
+     * The execution mode of a new Kafka routine load job that does not set execution_mode. "coordinated" loads each
+     * round of the job as one transaction planned and committed by FE and executed on several nodes; "classic" loads
+     * each task on one BE. Changing it does not affect existing jobs.
+     */
+    @ConfField(mutable = true, comment = "The execution mode of a new Kafka routine load job that does not set " +
+            "execution_mode: coordinated or classic")
+    public static String routine_load_default_execution_mode = "classic";
+
+    /**
      * The upper bound of the retry wait of a coordinated routine load job after consecutive failed rounds. The wait
      * doubles from 1s with each failure. While the failed rounds all ran out of time, the wait stays within the job's
      * max_consume_duration, or 1s if that is shorter. The next round starts after this wait or the job's load_interval,
@@ -3734,13 +3743,43 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true)
     public static int iceberg_metadata_table_payload_mode = 1;
 
+    /** The default of {@link #iceberg_scan_stats_planning_budget_ms}, and the value that makes the legacy
+     * {@link #external_scan_stats_planning_budget_ms} apply. */
+    public static final long DEFAULT_ICEBERG_SCAN_STATS_BUDGET_MS = 500L;
+
     /**
-     * The most partitions of an external table whose ANALYZE per-partition row counts and value ranges the FE keeps
-     * next to the table's column statistics, to estimate the rows a partition predicate selects. A table with more
-     * analyzed partitions plans from the whole-table aggregate, as before. 0 turns the per-partition estimate off.
+     * The planning time, in milliseconds, one Iceberg scan may spend reading table metadata for its file-level
+     * statistics (the manifest entries of a snapshot). The time is predicted before anything is read, from the
+     * manifests to open and the entries to decode: a scan predicted above it keeps the cheaper estimates (manifest
+     * list, ANALYZE, defaults), and a collection running past it by half again gives up. Only the manifest entries the
+     * scan planner keeps in memory are read, so a scan whose manifests are not in memory keeps the cheaper estimates
+     * until a query has cached them. 0 turns file-level statistics off; a negative value sets no limit and reads the
+     * manifests not in memory too (for tests that want stable file-level statistics).
+     * <p>
+     * It takes precedence over the legacy {@link #external_scan_stats_planning_budget_ms}, which still applies while
+     * this one is left at its default.
      */
     @ConfField(mutable = true)
-    public static long external_analyzed_partition_stats_max_partitions = 100000;
+    public static long iceberg_scan_stats_planning_budget_ms = DEFAULT_ICEBERG_SCAN_STATS_BUDGET_MS;
+
+    /**
+     * Deprecated: use {@link #iceberg_scan_stats_planning_budget_ms}. Kept for compatibility: a value set here still
+     * applies to Iceberg scans while the Iceberg-specific budget is left at its default, so existing configurations
+     * keep their meaning. It is also the default budget of any other format's file-level source.
+     */
+    @ConfField(mutable = true)
+    public static long external_scan_stats_planning_budget_ms = 500L;
+
+    /**
+     * The planning time, in milliseconds, one Delta Lake scan may spend reading the add-files of its snapshot for its
+     * statistics when the table has no ANALYZE statistics. The files are read as a stream and only their aggregate is
+     * kept; a collection running past the budget by half again gives up and the scan is planned with the default
+     * statistics. The budget is checked between the files and batches read, not inside one read: a checkpoint or log
+     * file not yet in the metadata cache is read whole first. A negative value sets no limit; 0 turns these statistics
+     * off.
+     */
+    @ConfField(mutable = true)
+    public static long delta_lake_scan_stats_planning_budget_ms = -1L;
 
     /**
      * iceberg metadata cache dir
@@ -3783,15 +3822,6 @@ public class Config extends ConfigBase {
      */
     @ConfField
     public static long iceberg_metadata_cache_max_entry_size = 0L;
-
-    /**
-     * An Iceberg table whose snapshot lists at most this many data files gets file-level statistics (real row
-     * count and column bounds from the data files) when it has no ANALYZE statistics, even with the session
-     * variable enable_iceberg_column_statistics off. Planning them costs about 12 microseconds per data file on
-     * the planning thread. 0 turns it off.
-     */
-    @ConfField(mutable = true)
-    public static long iceberg_column_statistics_auto_max_data_files = 50000L;
 
     /**
      * Share of the FE heap for one cache of the data files of cached Iceberg manifests, shared by all Iceberg
@@ -5830,8 +5860,11 @@ public class Config extends ConfigBase {
     public static long tablet_pre_split_pre_submit_timeout_seconds = 300L;
 
     @ConfField(mutable = true, comment = "Maximum time the coordinator will wait for an admitted "
-            + "Sample-Based Tablet Pre-Split reshard job to reach FINISHED. Both INSERT-from-FILES "
-            + "and Broker Load synchronously wait and on expiry proceed without abort — the load "
+            + "Sample-Based Tablet Pre-Split reshard job. Broker Load and an INSERT OVERWRITE that "
+            + "runs as a dynamic overwrite wait only until the job's new tablet layout is installed; "
+            + "other "
+            + "loads wait for it to reach FINISHED. All wait synchronously and on expiry proceed "
+            + "without abort — the load "
             + "then plans against the currently visible tablet layout (still the original layout "
             + "if the daemon has not yet transitioned, or partially / fully post-split if the "
             + "daemon raced past the wait), and the hard-cap counter records the timeout. The "

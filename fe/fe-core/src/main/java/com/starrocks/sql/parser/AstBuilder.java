@@ -6382,15 +6382,19 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
         Relation from = null;
         List<SelectListItem> selectItems = visit(context.selectItem(), SelectListItem.class);
 
-        if (context.fromClause() instanceof com.starrocks.sql.parser.StarRocksParser.DualContext) {
+        com.starrocks.sql.parser.StarRocksParser.FromContext fromContext =
+                context.fromClause() instanceof com.starrocks.sql.parser.StarRocksParser.FromContext
+                        ? (com.starrocks.sql.parser.StarRocksParser.FromContext) context.fromClause() : null;
+        // SELECT * reads the columns of a FROM clause: without one (FROM DUAL or no FROM at all) it would
+        // expand to the hidden column of the single dual row and return a made-up NULL
+        if (fromContext == null || fromContext.relations() == null) {
             for (SelectListItem item : selectItems) {
                 if (item.isStar()) {
                     throw new ParsingException(PARSER_ERROR_MSG.noTableUsed(), item.getPos());
                 }
             }
-        } else {
-            com.starrocks.sql.parser.StarRocksParser.FromContext fromContext =
-                    (com.starrocks.sql.parser.StarRocksParser.FromContext) context.fromClause();
+        }
+        if (fromContext != null) {
             if (fromContext.relations() != null) {
                 List<Relation> relations = visit(fromContext.relations().relation(), Relation.class);
                 Iterator<Relation> iterator = relations.iterator();
@@ -6525,12 +6529,22 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
 
     @Override
     public ParseNode visitRollup(com.starrocks.sql.parser.StarRocksParser.RollupContext context) {
+        if (context.expressionList() == null) {
+            // the grammar accepts an empty list, but ROLLUP needs at least one grouping column
+            throw new ParsingException("ROLLUP () needs at least one expression",
+                    createPos(context));
+        }
         List<Expr> groupingExprs = visit(context.expressionList().expression(), Expr.class);
         return new GroupByClause(new ArrayList<>(groupingExprs), GroupByClause.GroupingType.ROLLUP, createPos(context));
     }
 
     @Override
     public ParseNode visitCube(com.starrocks.sql.parser.StarRocksParser.CubeContext context) {
+        if (context.expressionList() == null) {
+            // the grammar accepts an empty list, but CUBE needs at least one grouping column
+            throw new ParsingException("CUBE () needs at least one expression",
+                    createPos(context));
+        }
         List<Expr> groupingExprs = visit(context.expressionList().expression(), Expr.class);
         return new GroupByClause(new ArrayList<>(groupingExprs), GroupByClause.GroupingType.CUBE, createPos(context));
     }
@@ -8657,6 +8671,16 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
                     isStar ? FunctionParams.createStarParam() : new FunctionParams(isDistinct, exprs, orderByElements),
                     pos);
 
+        } else if (isGroupConcat) {
+            // There is no group_concat_if. group_concat drops a row when any of its value arguments is NULL, so
+            // group_concat(x, y) FILTER (WHERE c) is group_concat(if(c, x, NULL), y). Only the first value is
+            // wrapped, so the predicate is evaluated once per row even when it is non-deterministic; the other
+            // values, the separator and the ORDER BY items are kept as they are (RB-1116)
+            Expr booleanExpr = (Expr) visit(context.filter().expression());
+            exprs.set(0, new FunctionCallExpr(FunctionSet.IF,
+                    Lists.newArrayList(booleanExpr, exprs.get(0), new NullLiteral()), pos));
+            functionCallExpr = new FunctionCallExpr(functionName,
+                    new FunctionParams(isDistinct, exprs, orderByElements), pos);
         } else {
             // convert agg filter to agg_if
             boolean isCountFunc = functionName.equalsIgnoreCase(FunctionSet.COUNT);
@@ -9183,6 +9207,10 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
                         "expressions, but there are " + exprs.size());
             }
             expr = new MapExpr(AnyMapType.ANY_MAP, exprs); // key expr, value expr.
+        }
+        if (expr == null) {
+            // the grammar accepts an empty lambda body, as in (x) -> ()
+            throw new ParsingException("The body of a lambda function cannot be empty", createPos(context));
         }
         arguments.add(expr); // put lambda body to the first argument
         for (int i = 0; i < names.size(); ++i) {

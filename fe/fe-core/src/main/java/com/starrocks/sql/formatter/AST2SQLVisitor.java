@@ -37,6 +37,7 @@ import com.starrocks.sql.ast.ViewRelation;
 import com.starrocks.sql.ast.expression.ArrayExpr;
 import com.starrocks.sql.ast.expression.CaseExpr;
 import com.starrocks.sql.ast.expression.CompoundPredicate;
+import com.starrocks.sql.ast.expression.DateLiteral;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.ExprToSql;
 import com.starrocks.sql.ast.expression.ExprUtils;
@@ -48,6 +49,7 @@ import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.MapExpr;
 import com.starrocks.sql.ast.expression.Parameter;
 import com.starrocks.sql.ast.expression.SlotRef;
+import com.starrocks.type.MapType;
 import com.starrocks.type.Type;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
@@ -542,15 +544,13 @@ public class AST2SQLVisitor extends AST2StringVisitor {
         Type nodeType = node.getType();
         // An unanalyzed [...] has no type yet (the parser leaves it null), e.g. a generated column expression
         // rendered by SHOW CREATE TABLE. Print the bare literal and let analysis infer the type on the way back in.
-        if (nodeType != null) {
-            Type type = AnalyzerUtils.replaceNullType2Boolean(nodeType);
-            // The type prefix exists to preserve an element type the literal alone would not reproduce, as in
-            // ARRAY<DATE>['2020-01-01']. When the element type is still NULL the literal never carried a type
-            // of its own -- it was inferred from context -- and printing the BOOLEAN stand-in freezes a type
-            // the original did not have, which changes function overload resolution on the way back in.
-            if (type.equals(nodeType)) {
-                sb.append(type.toString());
-            }
+        // The type prefix exists to preserve an element type the literal alone would not reproduce, as in
+        // ARRAY<DATE>['2020-01-01']. When the element type still contains NULL the literal never carried a type
+        // of its own -- it was inferred from context -- and NULL has no SQL spelling: printing a BOOLEAN stand-in
+        // would freeze a type the original did not have, which changes function overload resolution on the way
+        // back in.
+        if (nodeType != null && !AnalyzerUtils.containsNullType(nodeType)) {
+            sb.append(nodeType.toString());
         }
         sb.append('[');
         sb.append(node.getChildren().stream().map(this::visit).collect(Collectors.joining(", ")));
@@ -562,23 +562,43 @@ public class AST2SQLVisitor extends AST2StringVisitor {
     public String visitMapExpr(MapExpr node, Void context) {
         StringBuilder sb = new StringBuilder();
         Type nodeType = node.getType();
-        if (nodeType != null && nodeType.isMapType()) {
-            sb.append(AnalyzerUtils.replaceNullType2Boolean(nodeType).toString());
+        // An unanalyzed map{...} / map(k, v) only carries the ANY_MAP placeholder from the parser, whose
+        // toString() is not valid SQL. A map whose type still contains NULL, such as an untyped map{}, took
+        // that type from the context, and NULL has no SQL spelling: printing a BOOLEAN stand-in would freeze a
+        // type the original did not have (the same reason visitArrayExpr omits it). In both cases print the
+        // untyped MAP{...} constructor (uppercase, like the other keywords and type names printed here) and let
+        // analysis infer the type.
+        Type keyType = null;
+        Type valueType = null;
+        if (nodeType != null && nodeType.isMapType() && !AnalyzerUtils.containsNullType(nodeType)) {
+            sb.append(nodeType.toString());
         } else {
-            // An unanalyzed map{...} / map(k, v) only carries the ANY_MAP placeholder from the parser, whose
-            // toString() is not valid SQL. Print the untyped MAP{...} constructor (uppercase, like the other
-            // keywords and type names printed here) and let analysis infer the type.
             sb.append("MAP");
+            // Without the prefix, a key or value takes the type its own text implies, which can be narrower than
+            // the type analysis gave it: in map{1:NULL,1.1:NULL} the keys are DECIMAL32(4,1) because 1 is a
+            // TINYINT, but 1 is printed as the decimal 1E0, and 1E0 and 1.1 read back as DECIMAL32(2,1). Cast
+            // every key (or value) to its analyzed type when that type has no NULL in it. The digest leaves the
+            // cast out: it never reads back, and the literal types are not part of a fingerprint.
+            if (nodeType != null && nodeType.isMapType() && !options.isEnableDigest()) {
+                MapType mapType = (MapType) nodeType;
+                keyType = AnalyzerUtils.containsNullType(mapType.getKeyType()) ? null : mapType.getKeyType();
+                valueType = AnalyzerUtils.containsNullType(mapType.getValueType()) ? null : mapType.getValueType();
+            }
         }
         sb.append("{");
         for (int i = 0; i < node.getChildren().size(); i = i + 2) {
             if (i > 0) {
                 sb.append(',');
             }
-            sb.append(visit(node.getChild(i)) + ":" + visit(node.getChild(i + 1)));
+            sb.append(castMapItem(node.getChild(i), keyType)).append(':')
+                    .append(castMapItem(node.getChild(i + 1), valueType));
         }
         sb.append("}");
         return sb.toString();
+    }
+
+    private String castMapItem(Expr item, Type type) {
+        return type == null ? visit(item) : "CAST(" + printWithParentheses(item) + " AS " + type + ")";
     }
 
     @Override
@@ -692,6 +712,20 @@ public class AST2SQLVisitor extends AST2StringVisitor {
             return super.visitLiteral(expr, context);
         }
         return "?";
+    }
+
+    /**
+     * Writes the DATE / DATETIME keyword in front of a date literal. Without it the text reads back as a string
+     * literal, so a view selecting {@code DATE '2020-02-02'} would turn the column into a VARCHAR once its definition
+     * is parsed again. The digest text keeps its historical form, which leaves the keyword out.
+     */
+    @Override
+    public String visitDateLiteral(DateLiteral node, Void context) {
+        String sql = visitLiteral(node, context);
+        if (useLegacyDigestText()) {
+            return sql;
+        }
+        return (node.getType().isDatetime() ? "DATETIME " : "DATE ") + sql;
     }
 
     @Override

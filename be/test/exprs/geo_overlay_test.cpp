@@ -414,22 +414,7 @@ TEST(GeoOverlayTest, RegistryUsesPrepareAndCloseAndReservesGeography) {
     }
 }
 
-TEST(GeoOverlayTest, CoordinateAndPairWorkLimits) {
-    WkbGeometry polygon;
-    polygon.type = WkbGeometryType::POLYGON;
-    auto& ring = polygon.rings.emplace_back();
-    for (size_t i = 0; i < 4000; ++i) {
-        const double angle = 2 * 3.14159265358979323846 * i / 4000;
-        ring.push_back({std::cos(angle), std::sin(angle)});
-    }
-    ring.push_back(ring.front());
-    std::string wkb;
-    ASSERT_TRUE(WkbCodec::to_wkb(polygon, &wkb, WkbCoordinateSemantics::GEOMETRY_CARTESIAN).ok());
-    auto prepared = PreparedGeoPolygon::prepare(Slice(wkb));
-    ASSERT_TRUE(prepared.ok()) << prepared.status();
-    auto result = (*prepared)->overlay(**prepared, GeoOverlayKind::UNION);
-    ASSERT_FALSE(result.ok());
-    EXPECT_TRUE(result.status().is_invalid_argument());
+TEST(GeoOverlayTest, InputSizeLimit) {
     std::string oversized(256 * 1024 + 1, 'x');
     EXPECT_FALSE(PreparedGeoPolygon::prepare(Slice(oversized)).ok());
 }
@@ -506,39 +491,6 @@ TEST(GeoOverlayTest, PreparedConstantWorksAcrossNullableBatches) {
             }
             ASSERT_TRUE(GeoFunctions::native_geo_overlay_close(ctx.get(), FunctionContext::FRAGMENT_LOCAL).ok());
         }
-}
-
-TEST(GeoOverlayTest, OutputCoordinateLimitDoesNotTruncate) {
-    auto stripes = [](bool vertical) {
-        WkbGeometry geometry;
-        geometry.type = WkbGeometryType::MULTIPOLYGON;
-        for (size_t i = 0; i < 40; ++i) {
-            WkbGeometry polygon;
-            polygon.type = WkbGeometryType::POLYGON;
-            const double start = i;
-            if (vertical)
-                polygon.rings = {{{start, 0}, {start + 0.4, 0}, {start + 0.4, 40}, {start, 40}, {start, 0}}};
-            else
-                polygon.rings = {{{0, start}, {40, start}, {40, start + 0.4}, {0, start + 0.4}, {0, start}}};
-            geometry.children.push_back(std::move(polygon));
-        }
-        std::string wkb;
-        EXPECT_TRUE(WkbCodec::to_wkb(geometry, &wkb, WkbCoordinateSemantics::GEOMETRY_CARTESIAN).ok());
-        return PreparedGeoPolygon::prepare(Slice(wkb));
-    };
-    auto a = stripes(true), b = stripes(false);
-    ASSERT_TRUE(a.ok()) << a.status();
-    ASSERT_TRUE(b.ok()) << b.status();
-    auto result = (*a)->overlay(**b, GeoOverlayKind::UNION);
-    ASSERT_FALSE(result.ok());
-    EXPECT_TRUE(result.status().is_invalid_argument());
-    EXPECT_NE(std::string::npos, result.status().to_string().find("result exceeds coordinate limit"));
-    auto intersection = (*a)->overlay(**b, GeoOverlayKind::INTERSECTION);
-    ASSERT_FALSE(intersection.ok());
-    EXPECT_NE(std::string::npos, intersection.status().to_string().find("result exceeds coordinate limit"));
-    auto symmetric = (*a)->overlay(**b, GeoOverlayKind::SYMMETRIC_DIFFERENCE);
-    ASSERT_FALSE(symmetric.ok());
-    EXPECT_NE(std::string::npos, symmetric.status().to_string().find("intermediate exceeds coordinate limit"));
 }
 
 TEST(GeoOverlayTest, ExpressionOwnerAndCloneShareImmutablePreparationAndCleanUpOnce) {

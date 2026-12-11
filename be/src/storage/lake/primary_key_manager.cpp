@@ -1665,10 +1665,11 @@ Status PrimaryKeyManager::_do_update_with_condition(const RowsetUpdateStateParam
         // One slot per upserted chunk; each owns the compacted key bytes its deferred lookup reads,
         // so they all have to stay alive until the join below.
         std::vector<std::unique_ptr<ParallelPublishSlot>> slots;
-        // Join before unwinding: the deferred lookups point into `slots` and `upsert_ctx`, which are
-        // destroyed before `upsert_runner` on scope exit, so its own destructor would join too late.
-        // Declared last so it runs first. Covers the RETURN_IF_ERROR inside the loop.
-        DeferOp join_before_unwind([&] { (void)upsert_runner.join(); });
+        // Wait before unwinding: the deferred lookups point into `slots` and `upsert_ctx`, which are
+        // destroyed before `upsert_runner` on scope exit, so its own destructor would wait too late.
+        // Declared last so it runs first. Covers the RETURN_IF_ERROR inside the loop. wait(), not
+        // join(): this may run while unwinding, where building join()'s status could throw.
+        DeferOp wait_before_unwind([&] { upsert_runner.wait(); });
         for (const auto& result : chunk_results) {
             // pk_column is guaranteed non-null when the compare task returned OK; if any task
             // had failed we would have bailed at the RETURN_IF_ERROR(status) above the barrier.

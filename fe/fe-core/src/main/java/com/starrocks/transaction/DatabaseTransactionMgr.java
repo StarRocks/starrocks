@@ -2432,6 +2432,27 @@ public class DatabaseTransactionMgr {
         return txnInfos;
     }
 
+    // The PREPARE transactions that a process of a backend began, told by its process uid. The uid is not persisted,
+    // so a transaction replayed from the edit log has none and is left out.
+    public List<Long> getPrepareTxnIdsByCoordinateProcess(long backendId, TUniqueId processUid) {
+        List<Long> txnIds = new ArrayList<>();
+        readLock();
+        try {
+            for (TransactionState txn : idToRunningTransactionState.values()) {
+                TransactionState.TxnCoordinator coordinator = txn.getCoordinator();
+                if (txn.getTransactionStatus() == TransactionStatus.PREPARE
+                        && coordinator.sourceType == TransactionState.TxnSourceType.BE
+                        && coordinator.getBackendId() == backendId
+                        && processUid.equals(coordinator.getProcessUid())) {
+                    txnIds.add(txn.getTransactionId());
+                }
+            }
+        } finally {
+            readUnlock();
+        }
+        return txnIds;
+    }
+
     public Long getTransactionNumByCoordinateBe(String coordinateHost) {
         readLock();
         try {

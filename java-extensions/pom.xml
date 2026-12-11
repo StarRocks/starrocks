@@ -50,8 +50,8 @@
         <gcs.connector.version>3.0.13</gcs.connector.version>
         <slf4j.version>1.7.36</slf4j.version>
         <arrow.version>18.0.0</arrow.version>
-        <jackson.version>2.21.7</jackson.version>
-        <!-- jackson-annotations doesn't have 2.21.7 version released -->
+        <jackson.version>2.21.8</jackson.version>
+        <!-- jackson-annotations doesn't have 2.21.8 version released -->
         <jackson-annotations.version>2.21</jackson-annotations.version>
         <guava.version>33.7.2-jre</guava.version>
         <!-- hadoop-azure requires no more than jetty10+ -->
@@ -752,6 +752,45 @@
     </dependencyManagement>
 
     <build>
+        <pluginManagement>
+            <plugins>
+                <!-- Empty a module's copy-dependencies output dir before copy-dependencies fills it, as fe-server does
+                     for its lib dir. copy-dependencies never removes a jar the module no longer depends on, build.sh
+                     builds java-extensions without clean unless asked and copies each such dir whole into be/lib, so
+                     after a dependency upgrade an incremental build shipped both versions (iceberg 1.11.0 next to
+                     1.12.0 in iceberg-reader-lib) and the BE loaded the old one. A module that copies dependencies
+                     sets dependency.output.dirname, copies into ${project.build.directory}/${dependency.output.dirname}
+                     and declares this plugin. The name must be a plain directory name, so only that directory under
+                     target is ever deleted. This runs in prepare-package, before package; maven.clean.skip does not
+                     skip it. -->
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-antrun-plugin</artifactId>
+                    <version>1.8</version>
+                    <executions>
+                        <execution>
+                            <id>clean-dependency-output-dir</id>
+                            <phase>prepare-package</phase>
+                            <goals>
+                                <goal>run</goal>
+                            </goals>
+                            <configuration>
+                                <target>
+                                    <fail message="dependency.output.dirname must name the copy-dependencies output directory under target, got '${dependency.output.dirname}'">
+                                        <condition>
+                                            <not>
+                                                <matches string="${dependency.output.dirname}" pattern="^[A-Za-z0-9_][A-Za-z0-9_.-]*$"/>
+                                            </not>
+                                        </condition>
+                                    </fail>
+                                    <delete dir="${project.build.directory}/${dependency.output.dirname}"/>
+                                </target>
+                            </configuration>
+                        </execution>
+                    </executions>
+                </plugin>
+            </plugins>
+        </pluginManagement>
         <plugins>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>

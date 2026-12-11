@@ -442,7 +442,8 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
     public int hashCodeSelf() {
         // equalsSelf matches CHAR and VARCHAR through matchesType(), so both hash as VARCHAR
         PrimitiveType hashType = type.isStringType() ? PrimitiveType.VARCHAR : type.getPrimitiveType();
-        return Objects.hash(value, hashType, isNull);
+        // deepHashCode hashes an array value (a binary value is a byte[]) by its contents
+        return Arrays.deepHashCode(new Object[] {value, hashType, isNull});
     }
 
     @Override
@@ -454,8 +455,9 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
             return false;
         }
         ConstantOperator that = (ConstantOperator) obj;
+        // deepEquals compares an array value (a binary value is a byte[]) by its contents
         return isNull == that.isNull &&
-                Objects.equals(value, that.value) &&
+                Objects.deepEquals(value, that.value) &&
                 type.matchesType(that.getType());
     }
 
@@ -509,6 +511,9 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
             return getDecimal().compareTo(o.getDecimal());
         } else if (t == PrimitiveType.CHAR || t == PrimitiveType.VARCHAR) {
             return getVarchar().compareTo(o.getVarchar());
+        } else if (t == PrimitiveType.BINARY || t == PrimitiveType.VARBINARY) {
+            // unsigned bytewise, a prefix first, as the BE compares the Slices
+            return Arrays.compareUnsigned(getBinary(), o.getBinary());
         }
 
         return -1;

@@ -1,0 +1,48 @@
+-- name: test_multi_arg_distinct_over_window
+CREATE DATABASE test_multi_arg_distinct_over_window_${uuid0};
+-- result:
+-- !result
+USE test_multi_arg_distinct_over_window_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t (k_int INT NOT NULL, k_varchar VARCHAR(50) NOT NULL, k_date DATE NOT NULL, v INT) DUPLICATE KEY(k_int) DISTRIBUTED BY HASH(k_int) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t VALUES (1, 'a', '2024-01-15', 10), (2, 'b', '2024-01-16', 10), (3, 'b', '2024-01-17', NULL), (4, 'a', '2024-01-15', 20), (5, 'b', '2024-01-16', 10);
+-- result:
+-- !result
+SELECT k_int, COUNT(DISTINCT k_varchar, k_date) OVER (ORDER BY k_int) FROM t ORDER BY k_int;
+-- result:
+E: (1064, 'count(DISTINCT ...) with more than one argument is not supported in this window')
+-- !result
+SELECT k_int, COUNT(DISTINCT k_varchar, v) OVER (PARTITION BY k_varchar ORDER BY k_int) FROM t ORDER BY k_int;
+-- result:
+E: (1064, 'count(DISTINCT ...) with more than one argument is not supported in this window')
+-- !result
+SELECT k_int, COUNT(DISTINCT k_varchar, k_date) OVER () FROM t ORDER BY k_int;
+-- result:
+1	3
+2	3
+3	3
+4	3
+5	3
+-- !result
+SELECT k_int, COUNT(DISTINCT k_date, v) OVER (PARTITION BY k_varchar) FROM t ORDER BY k_int;
+-- result:
+1	2
+2	1
+3	1
+4	2
+5	1
+-- !result
+SELECT k_int, COUNT(DISTINCT v) OVER (ORDER BY k_int), SUM(DISTINCT v) OVER (ORDER BY k_int) FROM t ORDER BY k_int;
+-- result:
+1	1	10
+2	1	10
+3	1	10
+4	2	30
+5	2	30
+-- !result
+DROP DATABASE test_multi_arg_distinct_over_window_${uuid0} FORCE;
+-- result:
+-- !result

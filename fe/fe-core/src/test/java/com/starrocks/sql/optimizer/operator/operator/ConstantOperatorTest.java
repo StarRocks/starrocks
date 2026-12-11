@@ -22,6 +22,8 @@ import com.starrocks.type.DateType;
 import com.starrocks.type.DecimalType;
 import com.starrocks.type.FloatType;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.PrimitiveType;
+import com.starrocks.type.ScalarType;
 import com.starrocks.type.Type;
 import com.starrocks.type.TypeFactory;
 import com.starrocks.type.VarbinaryType;
@@ -33,7 +35,9 @@ import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 
 public class ConstantOperatorTest {
@@ -552,5 +556,47 @@ public class ConstantOperatorTest {
                 ConstantOperator.createDouble(2.0).compareTo(ConstantOperator.createDouble(1.0)) > 0);
         Assertions.assertEquals(0,
                 ConstantOperator.createDouble(1.5).compareTo(ConstantOperator.createDouble(1.5)));
+    }
+
+    @Test
+    public void testCompareBinary() {
+        // BINARY / VARBINARY had no branch and compared as "less" whatever the bytes
+        ConstantOperator a = ConstantOperator.createBinary(new byte[] {0x01}, VarbinaryType.VARBINARY);
+        ConstantOperator a2 = ConstantOperator.createBinary(new byte[] {0x01}, VarbinaryType.VARBINARY);
+        ConstantOperator b = ConstantOperator.createBinary(new byte[] {0x02}, VarbinaryType.VARBINARY);
+        ConstantOperator ab = ConstantOperator.createBinary(new byte[] {0x01, 0x00}, VarbinaryType.VARBINARY);
+        ConstantOperator high = ConstantOperator.createBinary(new byte[] {(byte) 0xff}, VarbinaryType.VARBINARY);
+        Assertions.assertEquals(0, a.compareTo(a2));
+        Assertions.assertTrue(a.compareTo(b) < 0);
+        Assertions.assertTrue(b.compareTo(a) > 0);
+        // a prefix is smaller
+        Assertions.assertTrue(a.compareTo(ab) < 0);
+        // bytes compare unsigned, as in the BE
+        Assertions.assertTrue(high.compareTo(a) > 0);
+    }
+
+    @Test
+    public void testBinaryEqualsAndHashByBytes() {
+        // Two binary constants built from separate arrays with the same bytes are equal and hash alike
+        ConstantOperator a = ConstantOperator.createBinary(new byte[] {0x01, (byte) 0xAB}, VarbinaryType.VARBINARY);
+        ConstantOperator a2 = ConstantOperator.createBinary(new byte[] {0x01, (byte) 0xAB}, VarbinaryType.VARBINARY);
+        ConstantOperator b = ConstantOperator.createBinary(new byte[] {0x01}, VarbinaryType.VARBINARY);
+        ConstantOperator binary = ConstantOperator.createBinary(new byte[] {0x01, (byte) 0xAB},
+                new ScalarType(PrimitiveType.BINARY));
+        Assertions.assertEquals(a, a2);
+        Assertions.assertEquals(a.hashCode(), a2.hashCode());
+        Assertions.assertEquals(1, new HashSet<>(List.of(a, a2)).size());
+        Assertions.assertNotEquals(a, b);
+        Assertions.assertNotEquals(a, binary);
+        // same length, same Arrays.hashCode (992), different bytes
+        ConstantOperator collision1 = ConstantOperator.createBinary(new byte[] {1, 0}, VarbinaryType.VARBINARY);
+        ConstantOperator collision2 = ConstantOperator.createBinary(new byte[] {0, 31}, VarbinaryType.VARBINARY);
+        Assertions.assertEquals(collision1.hashCode(), collision2.hashCode());
+        Assertions.assertNotEquals(collision1, collision2);
+        // a typed NULL is not an empty value
+        Assertions.assertNotEquals(ConstantOperator.createNull(VarbinaryType.VARBINARY),
+                ConstantOperator.createBinary(new byte[0], VarbinaryType.VARBINARY));
+        // other values hash as before
+        Assertions.assertEquals(Objects.hash(7, PrimitiveType.INT, false), ConstantOperator.createInt(7).hashCode());
     }
 }

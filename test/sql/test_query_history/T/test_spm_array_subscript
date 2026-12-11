@@ -1,0 +1,14 @@
+-- name: test_spm_array_subscript
+
+CREATE DATABASE spm_arr_db_${uuid0};
+USE spm_arr_db_${uuid0};
+CREATE TABLE spm_arr_${uuid0} (id INT NOT NULL, i INT, arr ARRAY<INT>)
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num' = '1');
+INSERT INTO spm_arr_${uuid0} VALUES (1, 1, [11, 12]), (2, 2, [21, 22]);
+SET enable_spm_rewrite = false;
+SELECT arr[i] AS n FROM spm_arr_${uuid0} ORDER BY id;
+CREATE BASELINE USING SELECT arr[i] AS n FROM spm_arr_${uuid0} ORDER BY id;
+[UC]function: baseline_id=execute_sql("SHOW BASELINE ON SELECT arr[i] AS n FROM spm_arr_${uuid0} ORDER BY id", True)["result"][0][0]
+SET enable_spm_rewrite = true;
+function: assert_query_contains("EXPLAIN SELECT arr[i] AS n FROM spm_arr_${uuid0} ORDER BY id", "Using baseline plan[${baseline_id}]")
+SELECT arr[i] AS n FROM spm_arr_${uuid0} ORDER BY id;

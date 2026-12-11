@@ -55,7 +55,7 @@ class ChooseCase(object):
             self.sql: List = sql
             self.ori_sql: List = copy.deepcopy(sql)
             self.result: List = result
-            # custom cleanup commands
+            # CLEANUP statements as written, ${uuidN} not replaced; tearDown runs the replaced ones (see _init_data)
             self.cleanup: List = cleanup or []
             # case tags (e.g., @arrow_flight_sql, @sequential)
             self.tags: List = tags or []
@@ -410,6 +410,8 @@ class ChooseCase(object):
 
                 # save previous case
                 if len(tmp_sql) > 0:
+                    # every case read, filtered out or not: a wrong tag must not depend on what this run picks
+                    check_multi_fe_tag(file, name, tags, tmp_sql)
                     if case_regex is not None and not re.compile(case_regex).search(name):
                         # case name don't match regex
                         pass
@@ -668,6 +670,7 @@ class ChooseCase(object):
 
         tools.ok_(not in_loop_flag, "LOOP FORMAT ERROR!")
         if len(tmp_sql) > 0:
+            check_multi_fe_tag(file, name, tags, tmp_sql)
             if case_regex is not None and not re.compile(case_regex).search(name):
                 # case name don't match regex
                 pass

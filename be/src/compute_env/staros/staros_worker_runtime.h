@@ -50,8 +50,8 @@ std::shared_ptr<StarOSWorker> get_staros_worker();
 // any moment, and a raw pointer would dangle across the blocking starmgr RPCs behind these calls.
 std::shared_ptr<staros::starlet::Starlet> get_starlet();
 
-void init_staros_worker(const std::shared_ptr<starcache::StarCache>& star_cache,
-                        TableMetricsManager* table_metrics_mgr = nullptr);
+Status init_staros_worker(const std::shared_ptr<starcache::StarCache>& star_cache,
+                          TableMetricsManager* table_metrics_mgr = nullptr);
 void shutdown_staros_worker();
 void set_starlet_in_shutdown();
 

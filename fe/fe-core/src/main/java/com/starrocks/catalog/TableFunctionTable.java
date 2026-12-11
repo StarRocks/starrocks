@@ -166,6 +166,22 @@ public class TableFunctionTable extends Table {
 
     public static final String PROPERTY_SCHEMA = "schema";
 
+    /**
+     * The properties the FILES read path parses to choose the files, rows and columns it returns. Compared
+     * without regard to case, as FILES properties are parsed.
+     */
+    public static final Set<String> SCAN_CONTROL_PROPERTIES;
+
+    static {
+        Set<String> scanControls = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        scanControls.addAll(List.of(PROPERTY_PATH, PROPERTY_LIST_FILES_ONLY, PROPERTY_LIST_RECURSIVELY,
+                PROPERTY_FORMAT, PROPERTY_SCHEMA, PROPERTY_COLUMNS_FROM_PATH, PROPERTY_STRICT_MODE,
+                PROPERTY_AUTO_DETECT_SAMPLE_FILES, PROPERTY_AUTO_DETECT_SAMPLE_ROWS, PROPERTY_AUTO_DETECT_TYPES,
+                PROPERTY_FILL_MISMATCH_COLUMN_WITH, PROPERTY_CSV_COLUMN_SEPARATOR, PROPERTY_CSV_ROW_DELIMITER,
+                PROPERTY_CSV_SKIP_HEADER, PROPERTY_CSV_ENCLOSE, PROPERTY_CSV_ESCAPE, PROPERTY_CSV_TRIM_SPACE));
+        SCAN_CONTROL_PROPERTIES = Collections.unmodifiableSet(scanControls);
+    }
+
     public enum MisMatchFillValue {
         NONE,       // error
         NULL;

@@ -1,0 +1,51 @@
+-- name: test_window_skew_column_reference
+CREATE TABLE t_ws (
+  k INT NOT NULL,
+  c INT NULL
+) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t_ws VALUES (1, 1), (2, 2), (3, 1), (4, NULL);
+-- result:
+-- !result
+SELECT k, sum(k) OVER ([skew | abs(c) (1)] PARTITION BY c) FROM t_ws ORDER BY k;
+-- result:
+E: (1064, 'Getting analyzing error from line 1, column 31 to line 1, column 36. Detail message: Window skew column must be a column reference.')
+-- !result
+SELECT k, sum(k) OVER ([skew | array_length([c]) (1)] PARTITION BY c) FROM t_ws ORDER BY k;
+-- result:
+E: (1064, 'Getting analyzing error from line 1, column 31 to line 1, column 47. Detail message: Window skew column must be a column reference.')
+-- !result
+SELECT k, sum(k) OVER ([skew | array_map(x -> x + 1, [c]) (1)] PARTITION BY c) FROM t_ws ORDER BY k;
+-- result:
+E: (1064, 'Getting analyzing error from line 1, column 31 to line 1, column 56. Detail message: Window skew column must be a column reference.')
+-- !result
+SELECT k, sum(k) OVER ([skew | !(-c) (1)] PARTITION BY c) FROM t_ws ORDER BY k;
+-- result:
+E: (1064, 'Getting analyzing error from line 1, column 31 to line 1, column 35. Detail message: Window skew column must be a column reference.')
+-- !result
+SELECT k, sum(k) OVER ([skew | ARRAY<VARCHAR>[(NOT c = 1), (c <=> 2)] (1)] PARTITION BY c) FROM t_ws ORDER BY k;
+-- result:
+E: (1064, 'Getting analyzing error from line 1, column 31 to line 1, column 68. Detail message: Window skew column must be a column reference.')
+-- !result
+SELECT k, sum(k) OVER ([skew | (c IN (SELECT k FROM t_ws)) (1)] PARTITION BY c) FROM t_ws ORDER BY k;
+-- result:
+E: (1064, 'Getting analyzing error from line 1, column 34 to line 1, column 56. Detail message: Window skew column must be a column reference.')
+-- !result
+SELECT k, sum(k) OVER ([skew | c (1)] PARTITION BY c) FROM t_ws ORDER BY k;
+-- result:
+1	4
+2	2
+3	4
+4	4
+-- !result
+SELECT k, sum(k) OVER ([skew | t_ws.c (NULL)] PARTITION BY c ORDER BY k) FROM t_ws ORDER BY k;
+-- result:
+1	1
+2	2
+3	4
+4	4
+-- !result
+DROP TABLE t_ws;
+-- result:
+-- !result

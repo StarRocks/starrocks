@@ -91,12 +91,14 @@ final class PreSplitFlow {
      * (rollup) whose sort key the multi-partition data-tier sampler should project alongside
      * the base sort key -- empty for single-index targets; sessionPreSplitEnabled is the
      * enable_tablet_pre_split opt-out the calling load resolved for itself, or null to leave every
-     * gate below reading the session the flow runs under.
+     * gate below reading the session the flow runs under; estimateMayBeStale marks an
+     * estimatedBytes that may predate the source's latest load: it still sizes and seeds the sample,
+     * but no pre-split floor check holds the load, or any estimate derived from it, to the floor.
      */
     record Prepared(ScanContext scanContext, List<Column> sortKeyColumns,
                     List<Column> partitionColumns, long estimatedBytes,
                     ComputeResource computeResource, List<SecondaryIndexSpec> secondaryIndexSpecs,
-                    Boolean sessionPreSplitEnabled) {
+                    Boolean sessionPreSplitEnabled, boolean estimateMayBeStale) {
 
         /**
          * For a caller planning on the very session that decided the opt-out -- every INSERT shape.
@@ -106,7 +108,7 @@ final class PreSplitFlow {
                  List<Column> partitionColumns, long estimatedBytes,
                  ComputeResource computeResource, List<SecondaryIndexSpec> secondaryIndexSpecs) {
             this(scanContext, sortKeyColumns, partitionColumns, estimatedBytes, computeResource,
-                    secondaryIndexSpecs, null);
+                    secondaryIndexSpecs, null, false);
         }
     }
 
@@ -168,11 +170,15 @@ final class PreSplitFlow {
      */
     static void runSinglePartitionFlow(PreSplitTargets.EligibleTarget target, Prepared prepared,
                                        LoadKind loadKind, BooleanSupplier shouldAbort) {
+        if (!prepared.estimateMayBeStale() && TabletPreSplitCoordinator.skipBelowPreSplitFloor(
+                target.olapTable(), prepared.estimatedBytes(), "before sampling")) {
+            return;
+        }
         PreSplitProfile.recordTargetPartitions(1L);
         int activeComputeNodeCount = TabletReshardUtils.computeNodeCount(prepared.computeResource());
         DefaultPreSplitPipeline pipeline = DefaultPreSplitPipeline.forLoadKind(
                 target.database(), target.olapTable(), target.indexTargets(), prepared.estimatedBytes(), loadKind,
-                prepared.computeResource());
+                prepared.computeResource(), prepared.estimateMayBeStale());
         submitAndAwait(target, pipeline, prepared.scanContext(), loadKind,
                 activeComputeNodeCount, shouldAbort, prepared.sessionPreSplitEnabled());
     }
@@ -352,16 +358,39 @@ final class PreSplitFlow {
         if (outcome instanceof PreSplitOutcome.Submitted submitted) {
             if (submitted.preparedJob().payload() instanceof TabletReshardJob reshardJob) {
                 PreSplitProfile.recordReshardJobId(reshardJob.getJobId());
+                if (waitsOnlyForLayout(loadKind)) {
+                    TabletPreSplitCoordinator.awaitCombinedJobLayoutReadyAllowingFallback(
+                            loadKind, gateTarget.olapTable(), reshardJob, shouldAbort,
+                            reshardJob.getAdmissionLease());
+                    return;
+                }
             }
             TabletPreSplitCoordinator.awaitFinishedAllowingFallback(
                     loadKind, gateTarget.olapTable(), pipeline, submitted.preparedJob(), shouldAbort);
         }
     }
 
+    /**
+     * Whether the load needs only the new layout of the partitions it splits, rather than the end of the job.
+     *
+     * <p>After a successful wait, the new layout of those partitions is installed and journaled. Broker Load begins
+     * its transaction only after the hook returns and plans under a fresh database READ lock, so for those partitions
+     * it writes only the new tablets. It does not need the end of CLEANING, which waits for every earlier
+     * transaction on the table, including long loads into other partitions. INSERT also begins its transaction after
+     * the hook, but keeps waiting for the end of the job here.
+     */
+    private static boolean waitsOnlyForLayout(LoadKind loadKind) {
+        return loadKind == LoadKind.BROKER_LOAD;
+    }
+
     private static void runMultiPartitionFlow(
             Database database, OlapTable table, Prepared prepared, LoadKind loadKind,
             BooleanSupplier shouldAbort, ConnectContext context, long overwriteTransactionId,
             PreSplitPartitionScope partitionScope) {
+        if (!prepared.estimateMayBeStale()
+                && TabletPreSplitCoordinator.skipBelowPreSplitFloor(table, prepared.estimatedBytes(), "before sampling")) {
+            return;
+        }
         int activeComputeNodeCount = TabletReshardUtils.computeNodeCount(prepared.computeResource());
         // Try the meta tier first (row-group footer statistics, no data scan), mirroring the
         // single-partition flow's meta-tier-first routing; fall back to the exact data tier for
@@ -375,7 +404,6 @@ final class PreSplitFlow {
             samples = runDataTierSampler(table, prepared, loadKind);
         }
         if (samples == null) {
-            PreSplitProfile.recordOutcome("SKIPPED: SAMPLE_FAILED");
             return;
         }
         // The authoritative secondary index-id set the sampler projected. The grouper drops any
@@ -403,6 +431,9 @@ final class PreSplitFlow {
             PreSplitProfile.recordOutcome("SKIPPED: GROUPER_EMPTY");
             return;
         }
+        if (prepared.estimateMayBeStale()) {
+            groups = groups.stream().map(PartitionSamples::withEstimateMayBeStale).toList();
+        }
         PreSplitOutcome outcome = overwriteTransactionId > 0
                 ? TabletPreSplitCoordinator.submitForTemporaryPartitionsCombined(
                         database, table, groups, activeComputeNodeCount, context, prepared.computeResource(),
@@ -419,7 +450,7 @@ final class PreSplitFlow {
         PreSplitProfile.recordOutcome(outcome);
         if (outcome instanceof PreSplitOutcome.SubmittedCombined submittedCombined) {
             PreSplitProfile.recordReshardJobId(submittedCombined.combinedJob().getJobId());
-            if (overwriteTransactionId > 0) {
+            if (overwriteTransactionId > 0 || waitsOnlyForLayout(loadKind)) {
                 TabletPreSplitCoordinator.awaitCombinedJobLayoutReadyAllowingFallback(
                         loadKind, table, submittedCombined.combinedJob(), shouldAbort,
                         submittedCombined.combinedJob().getAdmissionLease());
@@ -452,15 +483,23 @@ final class PreSplitFlow {
             SampleSet sampleSet = sampler.sample(request);
             PreSplitProfile.recordSample(sampleSet);
             return sampleSet;
+        } catch (PreSplitSourceUnsupportedException unsupported) {
+            LOG.info("Pre-split skipped for table {}: data-tier source unsupported — {}",
+                    table.getName(), unsupported.getMessage());
+            PreSplitMetrics.recordEligibilitySkip(unsupported.reason());
+            PreSplitProfile.recordOutcome("SKIPPED: " + unsupported.reason());
+            return null;
         } catch (StarRocksException sampleFailure) {
             LOG.info("Pre-split skipped for table {}: data-tier sampling failed — {}",
                     table.getName(), sampleFailure.getMessage());
             PreSplitMetrics.recordSamplerFailed(SkipReason.SAMPLE_FAILED);
+            PreSplitProfile.recordOutcome("SKIPPED: SAMPLE_FAILED");
             return null;
         } catch (RuntimeException sampleFailure) {
             LOG.warn("Pre-split skipped for table {}: data-tier sampling errored — {}",
                     table.getName(), sampleFailure.getMessage());
             PreSplitMetrics.recordSamplerFailed(SkipReason.SAMPLE_FAILED);
+            PreSplitProfile.recordOutcome("SKIPPED: SAMPLE_FAILED");
             return null;
         }
     }
@@ -482,8 +521,8 @@ final class PreSplitFlow {
      * <p>Serves both file-backed load kinds, so a Broker Load into a partitioned range-bucket table
      * plans its cuts from footers exactly as the equivalent {@code INSERT INTO ... SELECT FROM FILES()}
      * does. The per-kind provider ({@link DefaultPreSplitPipeline#rowGroupStatisticsProviderFor})
-     * applies its own source guards — Broker Load defers to the data tier for a broker-backed or
-     * non-identity file group — and raises {@link MetaTierUnavailableException}, which this method's
+     * applies its own source guards — Broker Load defers to the data tier for a broker-backed source,
+     * a mapped key column or a WHERE clause — and raises {@link MetaTierUnavailableException}, which this method's
      * catch turns into the same data-tier fallback.
      *
      * <p>Returns {@code null} — the caller then falls back to the exact data tier — for any shape

@@ -41,6 +41,7 @@ public class DnsCacheTest {
 
     private final AtomicLong nanos = new AtomicLong();
     private final AtomicInteger resolveCount = new AtomicInteger();
+    private final AtomicInteger runningTasks = new AtomicInteger();
     private final AtomicReference<DnsCache.Resolver> dns = new AtomicReference<>();
     private int savedTtl;
 
@@ -59,19 +60,40 @@ public class DnsCacheTest {
         DnsCache.useResolver(hostname -> {
             resolveCount.incrementAndGet();
             return dns.get().resolve(hostname);
-        }, nanos::get, resolveExecutor);
+        }, nanos::get, task -> {
+            runningTasks.incrementAndGet();
+            try {
+                resolveExecutor.execute(() -> {
+                    try {
+                        task.run();
+                    } finally {
+                        runningTasks.decrementAndGet();
+                    }
+                });
+            } catch (RuntimeException e) {
+                runningTasks.decrementAndGet();
+                throw e;
+            }
+        });
     }
 
     private void passTtl() {
         nanos.addAndGet(TimeUnit.SECONDS.toNanos(Config.dns_cache_ttl_seconds + 1));
     }
 
-    private static void waitUntilResolvedTo(String ip) throws InterruptedException {
+    // Also waits for the tasks of the resolve executor to finish: Caffeine completes the lookup before it records
+    // the write time of the entry, on the resolve thread, so a test that moves the ticker as soon as the IP shows up
+    // may have the entry written at the new time and see no refresh.
+    private void waitUntilResolvedTo(String ip) throws InterruptedException {
         long deadline = System.currentTimeMillis() + 5000;
-        while (!ip.equals(DnsCache.tryLookup(HOST)) && System.currentTimeMillis() < deadline) {
+        while (System.currentTimeMillis() < deadline) {
+            if (ip.equals(DnsCache.tryLookup(HOST)) && runningTasks.get() == 0) {
+                return;
+            }
             Thread.sleep(10);
         }
         Assertions.assertEquals(ip, DnsCache.tryLookup(HOST));
+        Assertions.fail("resolve tasks still running");
     }
 
     @Test

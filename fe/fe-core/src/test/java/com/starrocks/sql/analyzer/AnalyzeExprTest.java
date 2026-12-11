@@ -27,6 +27,12 @@ import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.transformer.ExpressionMapping;
 import com.starrocks.sql.optimizer.transformer.SqlToScalarOperatorTranslator;
+import com.starrocks.type.ArrayType;
+import com.starrocks.type.BooleanType;
+import com.starrocks.type.IntegerType;
+import com.starrocks.type.MapType;
+import com.starrocks.type.NullType;
+import com.starrocks.type.Type;
 import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
@@ -428,6 +434,42 @@ public class AnalyzeExprTest {
 
 
     @Test
+    public void testEmptyTypedCollectionLiteralKeepsDeclaredType() {
+        // Untyped empty literals keep the NULL placeholder and take their types from the context.
+        Assertions.assertEquals(ArrayType.ARRAY_NULL, firstOutputType("select []"));
+        Assertions.assertEquals(new MapType(NullType.NULL, NullType.NULL), firstOutputType("select map{}"));
+        Assertions.assertEquals(new MapType(NullType.NULL, NullType.NULL), firstOutputType("select map()"));
+        Assertions.assertEquals(new ArrayType(IntegerType.TINYINT), firstOutputType("select [] union all select [1]"));
+
+        // A typed empty literal has the same type as a typed non-empty one, and keeps it after rendering.
+        for (String[] literals : new String[][] {
+                {"ARRAY<INT>[]", "ARRAY<INT>[1]"},
+                {"ARRAY<ARRAY<DATE>>[]", "ARRAY<ARRAY<DATE>>[NULL]"},
+                {"MAP<INT, VARCHAR(10)>{}", "MAP<INT, VARCHAR(10)>{1:'a'}"},
+                {"MAP<VARCHAR(10), ARRAY<BIGINT>>{}", "MAP<VARCHAR(10), ARRAY<BIGINT>>{'a':[1]}"}}) {
+            String emptySql = "select " + literals[0];
+            Type declared = firstOutputType("select " + literals[1]);
+            Assertions.assertEquals(declared, firstOutputType(emptySql), emptySql);
+
+            String rendered = AstToSQLBuilder.toSQL(AnalyzeTestUtil.analyzeWithoutTestView(emptySql));
+            Assertions.assertEquals(declared, firstOutputType(rendered), rendered);
+        }
+
+        // The declared type takes part in common type inference instead of being absorbed by the other side.
+        Assertions.assertEquals(new ArrayType(IntegerType.BIGINT),
+                firstOutputType("select ARRAY<BIGINT>[] union all select [1]"));
+        analyzeFail("select ARRAY<ARRAY<INT>>[] union all select [1]", "Incompatible return types");
+    }
+
+    @Test
+    public void testEmptyCollectionLiteralWithDeclaredBooleanType() {
+        // A declared BOOLEAN type is a real type, unlike the BOOLEAN stand-in once printed for a NULL type.
+        Assertions.assertEquals(new ArrayType(BooleanType.BOOLEAN), firstOutputType("select ARRAY<BOOLEAN>[]"));
+        Assertions.assertEquals(new MapType(IntegerType.INT, BooleanType.BOOLEAN),
+                firstOutputType("select MAP<INT,BOOLEAN>{}"));
+    }
+
+    @Test
     public void testAnalyzeMapFunc() {
         analyzeSuccess("select cardinality(map{1:3,3:5,2:45})");
         analyzeSuccess("select cardinality(map{})");
@@ -598,6 +640,49 @@ public class AnalyzeExprTest {
         analyzeSuccess("select coalesce(struct(to_date(\"2020-02-02 00:00:00\")), NULL)");
         analyzeSuccess("select ifnull(map{to_date(\"2020-02-02 00:00:00\"):1}, map{})");
         analyzeSuccess("select map_from_arrays([1, 2], NULL)");
+    }
+
+    @Test
+    public void testRenderMapLiteralWithNullType() {
+        // A map whose type still contains NULL took that type from the context. It renders without the BOOLEAN
+        // stand-in for NULL, which would otherwise turn into a real declared type on the way back in.
+        for (String sql : new String[] {"select map{}", "select map{1:NULL}", "select map{1:[]}",
+                "select map{DATE '2020-02-02':NULL}", "select map{DATETIME '2020-02-02 01:02:03':NULL}",
+                "select map{DATE '2020-02-02':[]}", "select [map{DATE '2020-02-02':NULL}]",
+                "select map{1:NULL,1.1:NULL}", "select [map{1:NULL,1.1:NULL}]", "select [map{1:NULL}, map{1.1:NULL}]",
+                "select map{1:[],300:[]}"}) {
+            String rendered = AstToSQLBuilder.toSQL(AnalyzeTestUtil.analyzeWithoutTestView(sql));
+            Assertions.assertFalse(rendered.contains("BOOLEAN"), rendered);
+            Assertions.assertEquals(firstOutputType(sql), firstOutputType(rendered), rendered);
+        }
+        // analyzeSuccess analyzes the rendered SQL again: a frozen MAP<TINYINT,BOOLEAN> has no common type with
+        // MAP<TINYINT,DATE>.
+        analyzeSuccess("select coalesce(map{1:to_date('2020-02-02')}, map{1:NULL})");
+
+        // Without the prefix, a key whose type has no NULL in it is cast to that type: 1 is printed as the decimal
+        // 1E0, and 1E0 and 1.1 alone would read back as DECIMAL32(2,1), not the DECIMAL32(4,1) a TINYINT and a
+        // DECIMAL32(2,1) share.
+        String renderedDecimal = AstToSQLBuilder.toSQL(
+                AnalyzeTestUtil.analyzeWithoutTestView("select map{1:NULL,1.1:NULL}"));
+        Assertions.assertTrue(renderedDecimal.startsWith("SELECT MAP{CAST("), renderedDecimal);
+        Assertions.assertTrue(renderedDecimal.contains("AS DECIMAL32(4,1)):NULL"), renderedDecimal);
+        String renderedDate = AstToSQLBuilder.toSQL(
+                AnalyzeTestUtil.analyzeWithoutTestView("select map{DATETIME '2020-02-02 01:02:03':NULL}"));
+        Assertions.assertTrue(renderedDate.contains("MAP{CAST(DATETIME '2020-02-02 01:02:03' AS DATETIME):NULL}"),
+                renderedDate);
+
+        // The digest is a fingerprint and never reads back: it prints neither the BOOLEAN stand-in nor the casts.
+        String digest = AstToSQLBuilder.toDigest(AnalyzeTestUtil.analyzeWithoutTestView("select map{1:NULL,1.1:NULL}"));
+        Assertions.assertTrue(digest.contains("MAP{?:?,?:?}"), digest);
+
+        // A map without NULL in its type keeps rendering its declared type.
+        String rendered = AstToSQLBuilder.toSQL(AnalyzeTestUtil.analyzeWithoutTestView("select MAP<INT,DATE>{1:NULL}"));
+        Assertions.assertTrue(rendered.contains("MAP<INT,DATE>{"), rendered);
+    }
+
+    private static Type firstOutputType(String sql) {
+        StatementBase statement = AnalyzeTestUtil.analyzeWithoutTestView(sql);
+        return ((QueryStatement) statement).getQueryRelation().getRelationFields().getFieldByIndex(0).getType();
     }
 
     @Test

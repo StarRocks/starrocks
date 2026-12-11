@@ -163,14 +163,6 @@ This topic introduces the following types of FE configurations:
 - Description: The TTL of the in-memory cache that serves external table predicate column queries (for example, during automatic ANALYZE column selection). A shorter value makes newly recorded usage visible sooner but increases the query load on the underlying storage table; a longer value reduces that load at the cost of staleness.
 - Introduced in: v4.1.4
 
-### `external_analyzed_partition_stats_max_partitions`
-
-- Default: 100000
-- Type: Long
-- Is mutable: Yes
-- Description: The maximum number of partitions of an external table whose per-partition row counts and value ranges (collected by ANALYZE) the FE keeps next to the table's column statistics, in order to estimate the rows selected by a predicate on a partition column. It currently takes effect for Iceberg tables. A table with more analyzed partitions, or a column analyzed with SAMPLE, is planned from the whole-table statistics. Set to `0` to turn the per-partition estimate off.
-- Introduced in: -
-
 ### `enable_temporary_table_statistic_collect`
 
 - Default: true
@@ -805,7 +797,7 @@ This topic introduces the following types of FE configurations:
 - Type: Long
 - Unit: Seconds
 - Is mutable: Yes
-- Description: Maximum time the coordinator will wait for an admitted Sample-Based Tablet Pre-Split reshard job to reach `FINISHED`. Both INSERT-from-FILES and Broker Load synchronously wait and on expiry **proceed without abort** — the load then plans against the currently visible tablet layout (still the original layout if the daemon hasn't transitioned, or partially / fully post-split if the daemon raced past the wait); the `tablet_pre_split_post_submit_hard_cap` counter records the timeout. The strict `runPreSplit` wrapper used by tests aborts the calling load via `PreSplitPostSubmitTimeoutException`. For Broker Load the wait runs after the broker pending task resolves file statuses but before `beginTxn` opens `T_load` — it occupies a `pending_load_task_scheduler` thread for at most this many seconds per table, so size `max_broker_load_job_concurrency` accordingly when many concurrent Broker Loads target a pre-splittable layout. **Operator note:** the Broker Load remains `PENDING` in `SHOW LOAD` during the wait and is still subject to its own `timeoutSecond` — set this well below the smallest Broker Load timeout in normal use.
+- Description: Maximum time the coordinator will wait for an admitted Sample-Based Tablet Pre-Split reshard job. Broker Load and an `INSERT OVERWRITE` that runs as a dynamic overwrite wait only until the job's new tablet layout is installed; other loads wait for it to reach `FINISHED`. All wait synchronously and on expiry **proceed without abort** — the load then plans against the currently visible tablet layout (still the original layout if the daemon hasn't transitioned, or partially / fully post-split if the daemon raced past the wait); the `tablet_pre_split_post_submit_hard_cap` counter records the timeout. The strict `runPreSplit` wrapper used by tests aborts the calling load via `PreSplitPostSubmitTimeoutException`. For Broker Load the wait runs after the broker pending task resolves file statuses but before `beginTxn` opens `T_load` — it occupies a `pending_load_task_scheduler` thread for at most this many seconds per table, so size `max_broker_load_job_concurrency` accordingly when many concurrent Broker Loads target a pre-splittable layout. **Operator note:** the Broker Load remains `PENDING` in `SHOW LOAD` during the wait and is still subject to its own `timeoutSecond` — set this well below the smallest Broker Load timeout in normal use.
 - Introduced in: v4.1.0
 
 ### `tablet_pre_split_sample_byte_limit`
@@ -874,7 +866,7 @@ This topic introduces the following types of FE configurations:
 - Type: Long
 - Unit: Bytes
 - Is mutable: Yes
-- Description: Target tablet size that Sample-Based Tablet Pre-Split sizes a load's split count against. `0` (the default) inherits `tablet_reshard_target_size`. A range-distributed table with the table property `tablet_reshard_target_size` is pre-split against that property instead while the FE configuration `tablet_reshard_target_size` is positive, so the order is: the table property, then this value if it is greater than `0`, then the FE configuration `tablet_reshard_target_size`. Lower it to give a load more write parallelism without shrinking every tablet in the cluster: the background tablet split/merge daemon keeps measuring against `tablet_reshard_target_size`, so it merges the finer tablets back together after the load finishes. This matters most for a load that writes brand-new range-distributed partitions (for example the replacement partitions of an `INSERT OVERWRITE`), which start from a single catch-all tablet and would otherwise be written by a single backend.
+- Description: Target tablet size that Sample-Based Tablet Pre-Split sizes a load's split count against. `0` (the default) inherits `tablet_reshard_target_size`. A range-distributed table with the table property `tablet_reshard_target_size` is pre-split against that property instead while the FE configuration `tablet_reshard_target_size` is positive, so the order is: the table property, then this value if it is greater than `0`, then the FE configuration `tablet_reshard_target_size`. Lower it to give a load more write parallelism without shrinking every tablet in the cluster: the background tablet split/merge daemon keeps measuring against `tablet_reshard_target_size`, so it merges the finer tablets back together after the load finishes. This matters most for a load that writes brand-new range-distributed partitions (for example the replacement partitions of an `INSERT OVERWRITE`), which start from a single catch-all tablet and would otherwise be written by a single backend. When the estimated input is below twice the smaller of the target size in effect and `tablet_reshard_min_split_size`, sampled pre-split is skipped and the load continues without it. The whole load is checked first; then, for an unpartitioned table, the base index's estimate after the data tier samples it, or, for a partitioned table, each target partition's estimate. An estimate of 0 means the size is unknown and does not cause a skip. Nor is the threshold applied when `INSERT INTO ... SELECT` reads an internal table whose size statistics do not yet reflect its latest load.
 
 #### Rolling back Sample-Based Tablet Pre-Split
 
