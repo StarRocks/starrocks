@@ -67,6 +67,14 @@ public class CTEPlanTest extends PlanTestBase {
         connectContext.getSessionVariable().setCboCTERuseRatio(1.5);
         connectContext.getSessionVariable().setCboCTEForceReuseNodeCount(0);
         connectContext.getSessionVariable().setCboCTEForceReuseLimitWithoutOrderBy(true);
+        connectContext.getSessionVariable().setCboCTEForceReuseByNumReferences(false);
+        connectContext.getSessionVariable().setCboCTEMaxNumReferenceForceReuse(32);
+    }
+
+    @Test
+    public void testCTEReferenceCountReuseDefaults() {
+        Assertions.assertFalse(connectContext.getSessionVariable().isCboCTEForceReuseByNumReferences());
+        Assertions.assertEquals(32, connectContext.getSessionVariable().getCboCTEMaxNumReferenceForceReuse());
     }
 
     @ParameterizedTest
@@ -694,6 +702,43 @@ public class CTEPlanTest extends PlanTestBase {
                 "  0:OlapScanNode");
     }
 
+    @Test
+    public void testForceReuseCTEByReferenceCount() throws Exception {
+        String sql = "WITH x AS (SELECT * FROM t0) " +
+                "SELECT * FROM x UNION ALL SELECT * FROM x UNION ALL SELECT * FROM x";
+        connectContext.getSessionVariable().setCboCTEForceReuseNodeCount(0);
+        connectContext.getSessionVariable().setCboCTERuseRatio(-1);
+        connectContext.getSessionVariable().setCboCTEMaxNumReferenceForceReuse(2);
+        connectContext.getSessionVariable().setCboCTEForceReuseByNumReferences(true);
+
+        String enabledPlan = getFragmentPlan(sql);
+        assertContains(enabledPlan, "MultiCastDataSinks");
+
+        connectContext.getSessionVariable().setCboCTEMaxNumReferenceForceReuse(3);
+        String aboveThresholdPlan = getFragmentPlan(sql);
+        assertNotContains(aboveThresholdPlan, "MultiCastDataSinks");
+
+        connectContext.getSessionVariable().setCboCTEMaxNumReferenceForceReuse(2);
+        connectContext.getSessionVariable().setCboCTEForceReuseByNumReferences(false);
+        String disabledPlan = getFragmentPlan(sql);
+        assertNotContains(disabledPlan, "MultiCastDataSinks");
+        Assertions.assertEquals(3, StringUtils.countMatches(disabledPlan, "TABLE: t0"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {-1, 0, 1})
+    public void testForceReuseCTEByReferenceCountWithAggressiveThreshold(int threshold) throws Exception {
+        String sql = "WITH x AS (SELECT * FROM t0) " +
+                "SELECT * FROM x UNION ALL SELECT * FROM x UNION ALL SELECT * FROM x";
+        connectContext.getSessionVariable().setCboCTEForceReuseNodeCount(0);
+        connectContext.getSessionVariable().setCboCTERuseRatio(-1);
+        connectContext.getSessionVariable().setCboCTEForceReuseByNumReferences(true);
+        connectContext.getSessionVariable().setCboCTEMaxNumReferenceForceReuse(threshold);
+
+        // Thresholds at or below one force reuse for every multiply referenced CTE.
+        assertContains(getFragmentPlan(sql), "MultiCastDataSinks");
+    }
+
     @ParameterizedTest
     @ValueSource(ints = {0})
     public void testCTELimitNumInline(int forceReuseNodeCount) throws Exception {
@@ -1248,6 +1293,8 @@ public class CTEPlanTest extends PlanTestBase {
     @ValueSource(ints = {0, 1})
     public void testCTENotMaterializedHintForcesInline(int forceReuseNodeCount) throws Exception {
         connectContext.getSessionVariable().setCboCTEForceReuseNodeCount(forceReuseNodeCount);
+        connectContext.getSessionVariable().setCboCTEForceReuseByNumReferences(true);
+        connectContext.getSessionVariable().setCboCTEMaxNumReferenceForceReuse(1);
         // @BeforeEach sets setCboCTERuseRatio(0) which means always reuse
 
         // Without hint: CTE is materialized
