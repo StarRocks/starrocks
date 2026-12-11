@@ -1036,6 +1036,368 @@ TEST_F(LakeTabletReaderSpit, test_reader_split) {
     }
 }
 
+<<<<<<< HEAD
+=======
+// A vector-index scan must not be split below a segment boundary. Each split child re-runs the whole
+// ANN search over its own rowid range (SegmentIterator::_get_row_ranges_by_vector_index), so cutting
+// one segment into N children walks the same graph N times and returns N per-slice top-k lists
+// instead of the per-segment top-k the unsplit scan defines.
+TEST_F(LakeTabletReaderSpit, test_reader_splits_at_segment_boundary_for_ann) {
+    constexpr size_t kNumSegments = 3;
+    size_t rows_per_segment = 0;
+    write_two_rowsets_with_three_segments(&rows_per_segment);
+
+    TInternalScanRange internal_scan_range;
+    internal_scan_range.__set_tablet_id(_tablet_metadata->id());
+    internal_scan_range.__set_version(std::to_string(_tablet_metadata->version()));
+    TScanRange scan_range;
+    scan_range.__set_internal_scan_range(internal_scan_range);
+
+    // Baseline: the row-count split cuts inside segments, so it yields more splits than segments.
+    size_t num_row_splits = 0;
+    {
+        auto reader = std::make_shared<TabletReader>(_tablet_mgr.get(), _tablet_metadata, *_schema, true, true);
+        auto params = generate_tablet_reader_params(&scan_range);
+        ASSERT_OK(reader->prepare());
+        ASSERT_OK(reader->open(params));
+        std::vector<pipeline::ScanSplitContextPtr> split_tasks;
+        reader->get_split_tasks(&split_tasks);
+        num_row_splits = split_tasks.size();
+        reader->close();
+    }
+    ASSERT_GT(num_row_splits, kNumSegments);
+
+    auto reader = std::make_shared<TabletReader>(_tablet_mgr.get(), _tablet_metadata, *_schema, true, true);
+    auto params = generate_tablet_reader_params(&scan_range);
+    params.use_vector_index = true;
+    params.split_at_segment_boundary = true;
+    ASSERT_OK(reader->prepare());
+    ASSERT_OK(reader->open(params));
+
+    std::vector<pipeline::ScanSplitContextPtr> split_tasks;
+    reader->get_split_tasks(&split_tasks);
+    ASSERT_EQ(kNumSegments, split_tasks.size());
+
+    std::set<std::pair<RowsetId, uint64_t>> covered_segments;
+    for (const auto& task : split_tasks) {
+        auto* ctx = down_cast<pipeline::LakeSplitContext*>(task.get());
+        ASSERT_NE(nullptr, ctx->rowid_range);
+        ASSERT_EQ(1, ctx->rowid_range->rowid_range_per_segment_per_rowset.size());
+        const auto& [rowset_id, segment_map] = *ctx->rowid_range->rowid_range_per_segment_per_rowset.begin();
+        ASSERT_EQ(1, segment_map.size());
+        const auto& [segment_id, split] = *segment_map.begin();
+        // The whole segment in one piece, and marked first split so the storage layer keeps treating
+        // it as the segment's own scan range.
+        ASSERT_NE(nullptr, split.row_id_range);
+        EXPECT_EQ(rows_per_segment, split.row_id_range->span_size());
+        EXPECT_TRUE(split.is_first_split_of_segment);
+        EXPECT_TRUE(covered_segments.emplace(rowset_id, segment_id).second);
+    }
+    EXPECT_EQ(kNumSegments, covered_segments.size());
+    reader->close();
+}
+
+// A vector-index scan must split a small tablet too. Its unit of work is the per-segment HNSW graph, whose
+// search cost barely depends on the segment's row count, so the tablet-too-small gate in open() (rows below
+// splitted_scan_rows * lake_tablet_rows_splitted_ratio) refuses to split exactly the narrow, well-pruned
+// tablets whose segments would otherwise be searched one after another on a single task. splitted_scan_rows
+// is a million here against a tablet of a few dozen rows, precisely so that gate would say no.
+TEST_F(LakeTabletReaderSpit, test_reader_splits_small_tablet_per_segment_for_ann) {
+    constexpr size_t kNumSegments = 3;
+    size_t rows_per_segment = 0;
+    write_two_rowsets_with_three_segments(&rows_per_segment);
+
+    TInternalScanRange internal_scan_range;
+    internal_scan_range.__set_tablet_id(_tablet_metadata->id());
+    internal_scan_range.__set_version(std::to_string(_tablet_metadata->version()));
+    TScanRange scan_range;
+    scan_range.__set_internal_scan_range(internal_scan_range);
+
+    {
+        auto reader = std::make_shared<TabletReader>(_tablet_mgr.get(), _tablet_metadata, *_schema, true, true);
+        auto params = generate_tablet_reader_params(&scan_range);
+        params.splitted_scan_rows = 1000000;
+        params.use_vector_index = true;
+        params.split_at_segment_boundary = true;
+        ASSERT_OK(reader->prepare());
+        ASSERT_OK(reader->open(params));
+
+        std::vector<pipeline::ScanSplitContextPtr> split_tasks;
+        reader->get_split_tasks(&split_tasks);
+        ASSERT_EQ(kNumSegments, split_tasks.size());
+        for (const auto& task : split_tasks) {
+            auto* ctx = down_cast<pipeline::LakeSplitContext*>(task.get());
+            ASSERT_NE(nullptr, ctx->rowid_range);
+            size_t num_segments_in_split = 0;
+            for (const auto& entry : ctx->rowid_range->rowid_range_per_segment_per_rowset) {
+                num_segments_in_split += entry.second.size();
+            }
+            // One whole segment per split, so no HNSW graph is searched twice.
+            ASSERT_EQ(1, num_segments_in_split);
+        }
+        reader->close();
+    }
+
+    // Not tested here: the same scan with split_at_segment_boundary off. The row-count gate then keeps the
+    // tablet whole, so open() builds the segment iterators on the spot, and a vector-index iterator needs a
+    // real vector_search_option that this fixture has no index for. test_split_at_segment_boundary_can_be_disabled
+    // covers that switch on a tablet big enough to split.
+
+    {
+        // Control: a scan without a vector index keeps the row-count gate and reads the tablet on this pass.
+        auto reader = std::make_shared<TabletReader>(_tablet_mgr.get(), _tablet_metadata, *_schema, true, true);
+        auto params = generate_tablet_reader_params(&scan_range);
+        params.splitted_scan_rows = 1000000;
+        params.use_vector_index = false;
+        ASSERT_OK(reader->prepare());
+        ASSERT_OK(reader->open(params));
+        std::vector<pipeline::ScanSplitContextPtr> split_tasks;
+        reader->get_split_tasks(&split_tasks);
+        ASSERT_EQ(0, split_tasks.size());
+        auto read_chunk_ptr = ChunkFactory::new_chunk(*_schema, 1024);
+        ASSERT_OK(reader->get_next(read_chunk_ptr.get()));
+        ASSERT_GT(read_chunk_ptr->num_rows(), 0);
+        reader->close();
+    }
+}
+
+// The shared-nothing scan node reaches the same queue through make_physical_split_morsel_queue_builder,
+// so the segment-boundary mode has to survive that path as well. splitted_scan_rows is set above the
+// tablet's whole row count on purpose: the queue's outer loop keeps pulling the next segment into the
+// same morsel until that budget is met, so this is what proves a morsel never spans two segments. (The
+// lake reader covers the same budget in test_reader_splits_small_tablet_per_segment_for_ann.)
+TEST_F(LakeTabletReaderSpit, test_physical_split_builder_splits_at_segment_boundary) {
+    constexpr size_t kNumSegments = 3;
+    size_t rows_per_segment = 0;
+    write_two_rowsets_with_three_segments(&rows_per_segment);
+
+    auto tablet = std::make_shared<Tablet>(_tablet_mgr.get(), _tablet_metadata->id());
+    tablet->set_version_hint(_tablet_metadata->version());
+    std::vector<BaseTabletSharedPtr> tablets{tablet};
+    std::vector<std::vector<BaseRowsetSharedPtr>> tablet_rowsets(1);
+    for (auto& rowset : Rowset::get_rowsets(_tablet_mgr.get(), _tablet_metadata)) {
+        tablet_rowsets[0].emplace_back(rowset);
+    }
+
+    TInternalScanRange internal_scan_range;
+    internal_scan_range.__set_tablet_id(_tablet_metadata->id());
+    internal_scan_range.__set_version(std::to_string(_tablet_metadata->version()));
+    TScanRange scan_range;
+    scan_range.__set_internal_scan_range(internal_scan_range);
+
+    pipeline::Morsels morsels;
+    morsels.emplace_back(std::make_unique<pipeline::ScanMorsel>(1, scan_range));
+    const int64_t whole_tablet_rows = static_cast<int64_t>(kNumSegments * rows_per_segment) + 1;
+    auto builder = pipeline::make_physical_split_morsel_queue_builder(std::move(morsels), /*degree_of_parallelism=*/4,
+                                                                      /*splitted_scan_rows=*/whole_tablet_rows,
+                                                                      /*split_at_segment_boundary=*/true);
+    ASSIGN_OR_ABORT(auto queue, builder->build());
+    auto* olap_queue = down_cast<pipeline::OlapMorselQueue*>(queue.get());
+    olap_queue->set_tablets(tablets);
+    olap_queue->set_tablet_rowsets(tablet_rowsets);
+    olap_queue->set_tablet_schema(_tablet_schema);
+
+    size_t num_morsels = 0;
+    while (true) {
+        ASSIGN_OR_ABORT(auto morsel, queue->try_get());
+        if (morsel == nullptr) {
+            break;
+        }
+        auto* physical_split = down_cast<pipeline::PhysicalSplitScanMorsel*>(morsel.get());
+        const auto& per_rowset = physical_split->get_rowid_range_option()->rowid_range_per_segment_per_rowset;
+        ASSERT_EQ(1, per_rowset.size());
+        const auto& segment_map = per_rowset.begin()->second;
+        ASSERT_EQ(1, segment_map.size());
+        EXPECT_EQ(rows_per_segment, segment_map.begin()->second.row_id_range->span_size());
+        ++num_morsels;
+    }
+    EXPECT_EQ(kNumSegments, num_morsels);
+}
+
+// The lake prepared physical split seeds its own per-segment ranges, so it has to honour the segment
+// boundary as well -- otherwise enabling that scan would hand ANN queries back the sub-segment split.
+TEST_F(LakeTabletReaderSpit, test_prepared_physical_split_at_segment_boundary_for_ann) {
+    constexpr size_t kNumSegments = 3;
+    size_t rows_per_segment = 0;
+    write_two_rowsets_with_three_segments(&rows_per_segment);
+
+    TInternalScanRange internal_scan_range;
+    internal_scan_range.__set_tablet_id(_tablet_metadata->id());
+    internal_scan_range.__set_version(std::to_string(_tablet_metadata->version()));
+    TScanRange scan_range;
+    scan_range.__set_internal_scan_range(internal_scan_range);
+
+    // Sums the rows the seed tasks cover, asserting one task per segment along the way.
+    auto seeded_rows = [&](bool split_at_segment_boundary) {
+        auto reader = std::make_shared<TabletReader>(_tablet_mgr.get(), _tablet_metadata, *_schema,
+                                                     /*need_split=*/true, /*could_split_physically=*/true);
+        auto params = generate_tablet_reader_params(&scan_range);
+        params.enable_prepared_physical_split_scan = true;
+        params.use_vector_index = true;
+        params.split_at_segment_boundary = split_at_segment_boundary;
+        CHECK_OK(reader->prepare());
+        CHECK_OK(reader->open(params));
+
+        std::vector<pipeline::ScanSplitContextPtr> split_tasks;
+        reader->get_split_tasks(&split_tasks);
+        EXPECT_EQ(kNumSegments, split_tasks.size());
+
+        size_t total_rows = 0;
+        for (const auto& task : split_tasks) {
+            auto* ctx = down_cast<pipeline::LakeSplitContext*>(task.get());
+            EXPECT_EQ(pipeline::LakeSplitContext::RowidRangeSource::INITIAL_COARSE, ctx->rowid_range_source);
+            const auto& per_rowset = ctx->rowid_range->rowid_range_per_segment_per_rowset;
+            EXPECT_EQ(1, per_rowset.size());
+            const auto& segment_map = per_rowset.begin()->second;
+            EXPECT_EQ(1, segment_map.size());
+            total_rows += segment_map.begin()->second.row_id_range->span_size();
+        }
+        reader->close();
+        return total_rows;
+    };
+
+    // Baseline: a seed only covers splitted_scan_rows of its segment; the rest is refined later.
+    EXPECT_LT(seeded_rows(/*split_at_segment_boundary=*/false), kNumSegments * rows_per_segment);
+    // ANN: the seed already covers its whole segment, so nothing is left to refine.
+    EXPECT_EQ(kNumSegments * rows_per_segment, seeded_rows(/*split_at_segment_boundary=*/true));
+}
+
+// Kill switch: with the segment-boundary split off, an ANN scan falls back to the row-count split on
+// both the plain and the prepared path.
+TEST_F(LakeTabletReaderSpit, test_split_at_segment_boundary_can_be_disabled) {
+    constexpr size_t kNumSegments = 3;
+    size_t rows_per_segment = 0;
+    write_two_rowsets_with_three_segments(&rows_per_segment);
+
+    TInternalScanRange internal_scan_range;
+    internal_scan_range.__set_tablet_id(_tablet_metadata->id());
+    internal_scan_range.__set_version(std::to_string(_tablet_metadata->version()));
+    TScanRange scan_range;
+    scan_range.__set_internal_scan_range(internal_scan_range);
+
+    // Plain split path: back to more morsels than segments.
+    {
+        auto reader = std::make_shared<TabletReader>(_tablet_mgr.get(), _tablet_metadata, *_schema,
+                                                     /*need_split=*/true, /*could_split_physically=*/true);
+        auto params = generate_tablet_reader_params(&scan_range);
+        params.use_vector_index = true;
+        params.split_at_segment_boundary = false;
+        ASSERT_OK(reader->prepare());
+        ASSERT_OK(reader->open(params));
+        std::vector<pipeline::ScanSplitContextPtr> split_tasks;
+        reader->get_split_tasks(&split_tasks);
+        EXPECT_GT(split_tasks.size(), kNumSegments);
+        reader->close();
+    }
+
+    // Prepared split path: back to seeds that cover only part of their segment.
+    {
+        auto reader = std::make_shared<TabletReader>(_tablet_mgr.get(), _tablet_metadata, *_schema,
+                                                     /*need_split=*/true, /*could_split_physically=*/true);
+        auto params = generate_tablet_reader_params(&scan_range);
+        params.enable_prepared_physical_split_scan = true;
+        params.use_vector_index = true;
+        params.split_at_segment_boundary = false;
+        ASSERT_OK(reader->prepare());
+        ASSERT_OK(reader->open(params));
+        std::vector<pipeline::ScanSplitContextPtr> split_tasks;
+        reader->get_split_tasks(&split_tasks);
+        size_t total_rows = 0;
+        for (const auto& task : split_tasks) {
+            auto* ctx = down_cast<pipeline::LakeSplitContext*>(task.get());
+            for (const auto& [rowset_id, segment_map] : ctx->rowid_range->rowid_range_per_segment_per_rowset) {
+                for (const auto& [segment_id, split] : segment_map) {
+                    total_rows += split.row_id_range->span_size();
+                }
+            }
+        }
+        EXPECT_LT(total_rows, kNumSegments * rows_per_segment);
+        reader->close();
+    }
+}
+
+// A scan that pushes down a MATCH has no vector index, yet LakeDataSource sets split_at_segment_boundary for it so
+// that each segment's inverted index lookup runs once. The plain split queue honours the flag on its own; the
+// prepared split and its rows_per_split() still need a vector index.
+TEST_F(LakeTabletReaderSpit, test_split_at_segment_boundary_without_vector_index) {
+    constexpr size_t kNumSegments = 3;
+    size_t rows_per_segment = 0;
+    write_two_rowsets_with_three_segments(&rows_per_segment);
+
+    TInternalScanRange internal_scan_range;
+    internal_scan_range.__set_tablet_id(_tablet_metadata->id());
+    internal_scan_range.__set_version(std::to_string(_tablet_metadata->version()));
+    TScanRange scan_range;
+    scan_range.__set_internal_scan_range(internal_scan_range);
+
+    // Plain split path: one whole segment per split.
+    {
+        auto reader = std::make_shared<TabletReader>(_tablet_mgr.get(), _tablet_metadata, *_schema,
+                                                     /*need_split=*/true, /*could_split_physically=*/true);
+        auto params = generate_tablet_reader_params(&scan_range);
+        params.use_vector_index = false;
+        params.split_at_segment_boundary = true;
+        ASSERT_OK(reader->prepare());
+        ASSERT_OK(reader->open(params));
+        std::vector<pipeline::ScanSplitContextPtr> split_tasks;
+        reader->get_split_tasks(&split_tasks);
+        ASSERT_EQ(kNumSegments, split_tasks.size());
+        std::set<std::pair<RowsetId, uint64_t>> covered_segments;
+        for (const auto& task : split_tasks) {
+            auto* ctx = down_cast<pipeline::LakeSplitContext*>(task.get());
+            ASSERT_NE(nullptr, ctx->rowid_range);
+            ASSERT_EQ(1, ctx->rowid_range->rowid_range_per_segment_per_rowset.size());
+            const auto& [rowset_id, segment_map] = *ctx->rowid_range->rowid_range_per_segment_per_rowset.begin();
+            ASSERT_EQ(1, segment_map.size());
+            const auto& [segment_id, split] = *segment_map.begin();
+            EXPECT_EQ(rows_per_segment, split.row_id_range->span_size());
+            EXPECT_TRUE(covered_segments.emplace(rowset_id, segment_id).second);
+        }
+        reader->close();
+    }
+
+    // Control: without the flag the row-count split still cuts inside segments.
+    {
+        auto reader = std::make_shared<TabletReader>(_tablet_mgr.get(), _tablet_metadata, *_schema,
+                                                     /*need_split=*/true, /*could_split_physically=*/true);
+        auto params = generate_tablet_reader_params(&scan_range);
+        params.use_vector_index = false;
+        params.split_at_segment_boundary = false;
+        ASSERT_OK(reader->prepare());
+        ASSERT_OK(reader->open(params));
+        std::vector<pipeline::ScanSplitContextPtr> split_tasks;
+        reader->get_split_tasks(&split_tasks);
+        EXPECT_GT(split_tasks.size(), kNumSegments);
+        reader->close();
+    }
+
+    // Prepared split path: the seeds still cover only splitted_scan_rows of their segment.
+    {
+        auto reader = std::make_shared<TabletReader>(_tablet_mgr.get(), _tablet_metadata, *_schema,
+                                                     /*need_split=*/true, /*could_split_physically=*/true);
+        auto params = generate_tablet_reader_params(&scan_range);
+        params.enable_prepared_physical_split_scan = true;
+        params.use_vector_index = false;
+        params.split_at_segment_boundary = true;
+        ASSERT_OK(reader->prepare());
+        ASSERT_OK(reader->open(params));
+        std::vector<pipeline::ScanSplitContextPtr> split_tasks;
+        reader->get_split_tasks(&split_tasks);
+        size_t total_rows = 0;
+        for (const auto& task : split_tasks) {
+            auto* ctx = down_cast<pipeline::LakeSplitContext*>(task.get());
+            for (const auto& [rowset_id, segment_map] : ctx->rowid_range->rowid_range_per_segment_per_rowset) {
+                for (const auto& [segment_id, split] : segment_map) {
+                    total_rows += split.row_id_range->span_size();
+                }
+            }
+        }
+        EXPECT_LT(total_rows, kNumSegments * rows_per_segment);
+        reader->close();
+    }
+}
+
+>>>>>>> 1b544819678... [Enhancement][RB-2515] Split a shared-data MATCH scan at segment boundaries when it has no LIMIT or runtime filter (#73297)
 class DISABLED_LakeLoadSegmentParallelTest : public TestBase {
 public:
     DISABLED_LakeLoadSegmentParallelTest() : TestBase(kTestDirectory) {

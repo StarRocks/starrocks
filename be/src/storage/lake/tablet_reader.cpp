@@ -1189,6 +1189,13 @@ Status TabletReader::open(const TabletReaderParams& read_params) {
         if (_could_split_physically) {
             auto physical_split_morsel_queue = std::make_shared<pipeline::PhysicalSplitMorselQueue>(
                     std::move(morsels), read_params.scan_dop, read_params.splitted_scan_rows);
+<<<<<<< HEAD
+=======
+            // A vector-index scan searches the index once per segment, and an inverted index lookup reads a term's
+            // postings for the whole segment, so a sub-segment split would repeat either in every child. Split at
+            // segment boundaries instead. LakeDataSource sets split_at_segment_boundary only for those scans.
+            physical_split_morsel_queue->set_split_at_segment_boundary(read_params.split_at_segment_boundary);
+>>>>>>> 1b544819678... [Enhancement][RB-2515] Split a shared-data MATCH scan at segment boundaries when it has no LIMIT or runtime filter (#73297)
             physical_split_morsel_queue->set_candidate_rowid_ranges(std::move(grouped_candidates));
             split_morsel_queue = std::move(physical_split_morsel_queue);
         } else {

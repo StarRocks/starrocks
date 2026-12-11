@@ -72,6 +72,14 @@
 #include "storage/rowset/segment_options.h"
 #include "storage/rowset/short_key_range_option.h"
 #include "storage/tablet_schema.h"
+<<<<<<< HEAD
+=======
+#include "storage/types.h"
+#include "storage_primitive/bm25_search_option.h"
+#include "storage_primitive/column_expr_predicate.h"
+#include "storage_primitive/column_predicate_factory.h"
+#include "storage_primitive/predicate_tree/predicate_tree.hpp"
+>>>>>>> 1b544819678... [Enhancement][RB-2515] Split a shared-data MATCH scan at segment boundaries when it has no LIMIT or runtime filter (#73297)
 #include "storage_primitive/vector_search_option.h"
 #include "types/json_value.h"
 #include "types/type_descriptor.h"
@@ -2248,6 +2256,134 @@ TEST_F(LakeDataSourceTest, capture_runtime_filter_snapshots_fields) {
     // No runtime filters attached -> empty snapshot map.
     connector::LakeDataSource ds_empty(&provider, scan_range);
     EXPECT_TRUE(ds_empty.capture_runtime_filter_snapshots().empty());
+}
+
+// A pushed-down MATCH keeps each segment in one morsel, so its inverted index lookup runs once per segment instead
+// of once per morsel. A scan that can stop early keeps the fine split: a LIMIT, or a runtime filter (of a TopN or a
+// join) that may prune the morsels not started yet.
+TEST_F(LakeDataSourceTest, split_match_scan_at_segment_boundary) {
+    constexpr ColumnId kK1 = 0;
+    constexpr ColumnId kDoc = 1;
+    constexpr SlotId kDocSlot = 1;
+    RuntimeState runtime_state;
+    runtime_state.init_instance_mem_tracker();
+    ObjectPool pool;
+    TDescriptorTableBuilder table_builder;
+    TTupleDescriptorBuilder tuple_builder;
+    tuple_builder.add_slot(TSlotDescriptorBuilder()
+                                   .string_type(1024)
+                                   .column_name("doc")
+                                   .column_pos(1)
+                                   .nullable(true)
+                                   .id(kDocSlot)
+                                   .build());
+    tuple_builder.build(&table_builder);
+    DescriptorTbl* tbl = nullptr;
+    ASSERT_OK(DescriptorTbl::create(&runtime_state, &pool, table_builder.desc_tbl(), &tbl, 4096));
+    const SlotDescriptor* slot_doc = tbl->get_slot_descriptor(kDocSlot);
+
+    std::vector<std::unique_ptr<ColumnPredicate>> preds;
+    // `[NOT] doc MATCH 'error'`, as the scan builds it.
+    auto match = [&](bool negate) -> ColumnPredicate* {
+        TExpr expr;
+        if (negate) {
+            TExprNode not_node;
+            not_node.__set_node_type(TExprNodeType::COMPOUND_PRED);
+            not_node.__set_opcode(TExprOpcode::COMPOUND_NOT);
+            not_node.__set_child_type(TPrimitiveType::BOOLEAN);
+            not_node.__set_type(TypeDescriptor(TYPE_BOOLEAN).to_thrift());
+            not_node.__set_num_children(1);
+            not_node.__set_is_nullable(true);
+            expr.nodes.push_back(not_node);
+        }
+        TExprNode match_node;
+        match_node.__set_node_type(TExprNodeType::MATCH_EXPR);
+        match_node.__set_opcode(TExprOpcode::MATCH);
+        match_node.__set_type(TypeDescriptor(TYPE_BOOLEAN).to_thrift());
+        match_node.__set_num_children(2);
+        match_node.__set_is_nullable(true);
+        expr.nodes.push_back(match_node);
+        // Built by hand: the VARCHAR helpers of ExprsTestHelper need exprs_test_helper.cpp, which this binary does
+        // not link.
+        const TTypeDesc varchar = TypeDescriptor::create_varchar_type(1024).to_thrift();
+        expr.nodes.push_back(ExprsTestHelper::create_slot_expr_node(0, kDocSlot, varchar, true));
+        TExprNode literal;
+        literal.node_type = TExprNodeType::STRING_LITERAL;
+        literal.type = varchar;
+        literal.num_children = 0;
+        literal.is_nullable = false;
+        TStringLiteral string_literal;
+        string_literal.value = "error";
+        literal.__set_string_literal(string_literal);
+        expr.nodes.push_back(literal);
+        std::vector<TExpr> texprs{expr};
+        std::vector<ExprContext*> ctxs;
+        CHECK_OK(ExprsTestHelper::create_and_open_conjunct_ctxs(&pool, &runtime_state, &texprs, &ctxs));
+        auto pred = ColumnExprPredicate::make_column_expr_predicate(get_type_info(TYPE_VARCHAR), kDoc, &runtime_state,
+                                                                    ctxs[0], slot_doc);
+        CHECK(pred.ok()) << pred.status();
+        preds.emplace_back(pred.value());
+        return pred.value();
+    };
+    auto k1_less_than = [&](int32_t v) -> ColumnPredicate* {
+        preds.emplace_back(
+                new_column_cmp_predicate(PredicateType::kLT, get_type_info(TYPE_INT), kK1, std::to_string(v)));
+        return preds.back().get();
+    };
+    auto and_of = [](const std::vector<ColumnPredicate*>& leaves) {
+        PredicateAndNode root;
+        for (auto* leaf : leaves) {
+            root.add_child(PredicateColumnNode(leaf));
+        }
+        return PredicateTree::create(std::move(root));
+    };
+    // `k1 < 10 AND (k1 < 5 OR <leaf>)`
+    auto under_or = [&](ColumnPredicate* leaf) {
+        PredicateOrNode or_node;
+        or_node.add_child(PredicateColumnNode(k1_less_than(5)));
+        or_node.add_child(PredicateColumnNode(leaf));
+        PredicateAndNode root;
+        root.add_child(PredicateColumnNode(k1_less_than(10)));
+        root.add_child(std::move(or_node));
+        return PredicateTree::create(std::move(root));
+    };
+
+    auto provider = make_split_provider(/*could_split_physically=*/true);
+    TScanRange scan_range;
+
+    {
+        connector::LakeDataSource ds(&provider, scan_range);
+        EXPECT_TRUE(ds.split_match_scan_at_segment_boundary(and_of({match(false)})));
+        EXPECT_TRUE(ds.split_match_scan_at_segment_boundary(and_of({k1_less_than(10), match(true)})));
+        EXPECT_TRUE(ds.split_match_scan_at_segment_boundary(under_or(match(false))));
+        // No MATCH, nothing to repeat: the row-count split stays.
+        EXPECT_FALSE(ds.split_match_scan_at_segment_boundary(and_of({k1_less_than(10)})));
+        EXPECT_FALSE(ds.split_match_scan_at_segment_boundary(under_or(k1_less_than(3))));
+        EXPECT_FALSE(ds.split_match_scan_at_segment_boundary(PredicateTree()));
+    }
+    {
+        // LIMIT: small morsels let the limit end the scan early.
+        connector::LakeDataSource ds(&provider, scan_range);
+        ds.set_read_limit(100);
+        EXPECT_FALSE(ds.split_match_scan_at_segment_boundary(and_of({match(false)})));
+    }
+    {
+        // An empty runtime filter collector has nothing to wait for.
+        RuntimeFilterProbeCollector empty_filters;
+        connector::LakeDataSource ds(&provider, scan_range);
+        ds.set_runtime_filters(&empty_filters);
+        EXPECT_TRUE(ds.split_match_scan_at_segment_boundary(and_of({match(false)})));
+    }
+    {
+        // A runtime filter still to arrive may prune the morsels not started yet.
+        RuntimeFilterProbeCollector filters;
+        auto* desc = pool.add(new RuntimeFilterProbeDescriptor());
+        desc->_filter_id = 1;
+        filters.add_descriptor(desc);
+        connector::LakeDataSource ds(&provider, scan_range);
+        ds.set_runtime_filters(&filters);
+        EXPECT_FALSE(ds.split_match_scan_at_segment_boundary(and_of({match(false)})));
+    }
 }
 
 // The FE flag (session var -> OlapScanNode -> thrift use_prepared_physical_split_scan)

@@ -111,6 +111,8 @@ private:
     Status init_scanner_columns(std::vector<uint32_t>& scanner_columns, std::vector<uint32_t>& reader_columns);
     void decide_chunk_size(bool has_predicate);
     Status init_reader_params(const std::vector<OlapScanRange*>& key_ranges);
+    // Whether to keep every segment in one morsel because the scan pushes down a MATCH; see init_reader_params.
+    bool split_match_scan_at_segment_boundary(const PredicateTree& pushdown_pred_tree) const;
     Status init_tablet_reader(RuntimeState* state, bool use_prepared_state = true);
     Status reopen_reader(RuntimeState* state);
     void apply_child_split_context(const pipeline::LakeSplitContext& split_context, bool use_prepared_state);

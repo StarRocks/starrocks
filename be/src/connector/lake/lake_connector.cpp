@@ -68,6 +68,11 @@
 #include "storage/rowset/short_key_range_option.h"
 #include "storage/storage_env.h"
 #include "storage/virtual_column_utils.h"
+<<<<<<< HEAD
+=======
+#include "storage_primitive/bm25_search_option.h"
+#include "storage_primitive/column_expr_predicate.h"
+>>>>>>> 1b544819678... [Enhancement][RB-2515] Split a shared-data MATCH scan at segment boundaries when it has no LIMIT or runtime filter (#73297)
 #include "storage_primitive/projection_iterator.h"
 #include "storage_primitive/vector_search_option.h"
 
@@ -184,6 +189,35 @@ LakeDataSource::~LakeDataSource() {
 
 std::string LakeDataSource::name() const {
     return "LakeDataSource";
+}
+
+namespace {
+// Finds a MATCH among the leaves of a predicate tree; the segment iterator answers it with the column's inverted index.
+struct PushedDownMatchFinder {
+    bool operator()(const PredicateColumnNode& node) const {
+        const auto* pred = node.col_pred();
+        return pred->type() == PredicateType::kExpr && down_cast<const ColumnExprPredicate*>(pred)->is_match_expr();
+    }
+    template <CompoundNodeType Type>
+    bool operator()(const PredicateCompoundNode<Type>& node) const {
+        for (auto child : node.children()) {
+            if (child.visit(*this)) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+} // namespace
+
+// An inverted index lookup reads a term's postings for the whole segment whatever the row range, so a segment split
+// into several morsels repeats it in every one of them; on a cold cache each repeat waits on the same remote reads.
+// Keep a segment whole when a MATCH is pushed down, as a vector search does. Not when the scan can stop early: under
+// a LIMIT, or with runtime filters (of a TopN or a join) still to arrive, small morsels let the limit end the scan,
+// or the filters prune the morsels not started yet, before most of each segment is read.
+bool LakeDataSource::split_match_scan_at_segment_boundary(const PredicateTree& pushdown_pred_tree) const {
+    const bool may_stop_early = _read_limit != -1 || (_runtime_filters != nullptr && _runtime_filters->size() > 0);
+    return !may_stop_early && pushdown_pred_tree.visit(PushedDownMatchFinder{});
 }
 
 Status LakeDataSource::open(RuntimeState* state) {
@@ -612,6 +646,9 @@ Status LakeDataSource::init_reader_params(const std::vector<OlapScanRange*>& key
                                     &pushdown_pred_root, &non_pushdown_pred_root);
     _params.pred_tree = PredicateTree::create(std::move(pushdown_pred_root));
     _non_pushdown_pred_tree = PredicateTree::create(std::move(non_pushdown_pred_root));
+    if (!_params.split_at_segment_boundary && split_match_scan_at_segment_boundary(_params.pred_tree)) {
+        _params.split_at_segment_boundary = true;
+    }
 
     // The FE marks a column unused when only pushed-down conjuncts read it, but normalizing a conjunct can
     // fold it away without a column predicate (`c NOT IN (.., NULL)` under OR never holds, so the OR drops it).
