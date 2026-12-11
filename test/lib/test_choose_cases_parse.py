@@ -235,7 +235,7 @@ class ResultTerminatorTest(unittest.TestCase):
 
 
 class MultiFeTagTest(unittest.TestCase):
-    """A case runs other_fe: statements if and only if it is tagged @multi_fe."""
+    """A case runs other_fe: statements if and only if it is tagged @multi_fe, and they keep reads on the other FE."""
 
     def test_tagged_case_with_other_fe_is_read(self):
         parsed = parse(
@@ -276,6 +276,15 @@ class MultiFeTagTest(unittest.TestCase):
                 "select 1;\n"
                 "-- name: test_tag_only @multi_fe\n"
                 "select 2;\n"
+            )
+
+    def test_other_fe_setting_the_forward_mode_fails(self):
+        # The other FE's connection keeps it 'follower'; anything else may send its reads to the leader.
+        with self.assertRaisesRegex(AssertionError, "test_forward .* sets follower_query_forward_mode"):
+            parse(
+                "-- name: test_forward @multi_fe\n"
+                "other_fe: set follower_query_forward_mode = 'leader';\n"
+                "other_fe: select 1;\n"
             )
 
     def test_a_case_this_run_does_not_pick_is_checked_too(self):
