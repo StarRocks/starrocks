@@ -744,7 +744,7 @@ TEST_F(LakeLookUpMultiSegmentTest, ReadsLocatorsInParallelInLocatorOrder) {
     pipeline::NativeLookUpTask task(ctx, std::move(adaptor), RowPositionDescriptor::Type::LAKE_SCAN);
     auto request = std::make_shared<Chunk>();
     request->append_column(Int32Column::create(5, 0), 0);
-    ASSIGN_OR_ABORT(auto result, task.TEST_late_materialize_by_row_locators(_state.get(), _slots, locators, request));
+    ASSIGN_OR_ABORT(auto result, task._late_materialize_by_row_locators(_state.get(), _slots, locators, request));
 
     EXPECT_EQ((std::vector<int32_t>{value_of(2, 0), value_of(2, 4), value_of(0, 1), value_of(1, 2), value_of(1, 3)}),
               read_c1(result));
@@ -770,7 +770,7 @@ TEST_F(LakeLookUpMultiSegmentTest, ParallelReadReturnsTheLocatorError) {
     pipeline::NativeLookUpTask task(ctx, std::move(adaptor), RowPositionDescriptor::Type::LAKE_SCAN);
     auto request = std::make_shared<Chunk>();
     request->append_column(Int32Column::create(3, 0), 0);
-    auto result = task.TEST_late_materialize_by_row_locators(_state.get(), _slots, locators, request);
+    auto result = task._late_materialize_by_row_locators(_state.get(), _slots, locators, request);
     ASSERT_FALSE(result.ok());
     EXPECT_TRUE(result.status().is_internal_error()) << result.status();
     EXPECT_NE(std::string::npos, result.status().message().find("not found lake rssid")) << result.status();
@@ -801,7 +801,7 @@ TEST_F(LakeLookUpMultiSegmentTest, ReadsLocatorsSeriallyWithoutParallelSegmentOp
     pipeline::NativeLookUpTask task(ctx, std::move(adaptor), RowPositionDescriptor::Type::LAKE_SCAN);
     auto request = std::make_shared<Chunk>();
     request->append_column(Int32Column::create(2, 0), 0);
-    ASSIGN_OR_ABORT(auto result, task.TEST_late_materialize_by_row_locators(_state.get(), _slots, locators, request));
+    ASSIGN_OR_ABORT(auto result, task._late_materialize_by_row_locators(_state.get(), _slots, locators, request));
 
     EXPECT_EQ((std::vector<int32_t>{value_of(2, 1), value_of(0, 1)}), read_c1(result));
     EXPECT_EQ((std::set<std::thread::id>{caller}), read_threads);

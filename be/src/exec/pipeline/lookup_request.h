@@ -133,18 +133,12 @@ public:
 
     Status process(RuntimeState* state, const ChunkPtr& request_chunk) override;
 
+private:
+    // build rowid range
     // tablet_id, rssid, row_id range
     using RowLocatorTuple = std::tuple<int64_t, uint32_t, SparseRange<rowid_t>>;
     using RowLocators = std::vector<RowLocatorTuple>;
 
-    StatusOr<ChunkPtr> TEST_late_materialize_by_row_locators(RuntimeState* state,
-                                                             const std::vector<SlotDescriptor*>& slots,
-                                                             const RowLocators& row_locators, const ChunkPtr& chunk) {
-        return _late_materialize_by_row_locators(state, slots, row_locators, chunk);
-    }
-
-private:
-    // build rowid range
     StatusOr<RowLocators> _build_row_id_range(RuntimeState* state, const Columns& row_locator,
                                               SmallPermutation* permutation, Buffer<uint32_t>* replicated);
     // fetch data by rowid range
