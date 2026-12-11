@@ -8,12 +8,12 @@ shell: ${storage_cli} cp --force ./sql/test_files/orc_format/tinyint.orc ${stora
 
 select * from files(
     "path" = "${storage_root}/test_files/orc_format/${uuid0}/*",
-    ${storage_sql_props},
+    ${storage_props},
     "format" = "orc");
 
 create table t1 as select * from files(
     "path" = "${storage_root}/test_files/orc_format/${uuid0}/*",
-    ${storage_sql_props},
+    ${storage_props},
     "format" = "orc");
 desc t1;
 

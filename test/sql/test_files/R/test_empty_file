@@ -28,7 +28,7 @@ shell: ${storage_cli} cp --force ./sql/test_files/avro_format/primitive_empty.av
 desc files(
     "path" = "${storage_root}/test_files/empty_file/${uuid0}/basic_type_empty.parquet",
     "format" = "parquet",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 k1	boolean	YES
 k2	int	YES
@@ -42,13 +42,13 @@ k8	double	YES
 select * from files(
     "path" = "${storage_root}/test_files/empty_file/${uuid0}/basic_type_empty.parquet",
     "format" = "parquet",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 -- !result
 desc files(
     "path" = "${storage_root}/test_files/empty_file/${uuid0}/basic_type_empty.orc",
     "format" = "orc",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 k1	boolean	YES
 k2	int	YES
@@ -62,13 +62,13 @@ k8	double	YES
 select * from files(
     "path" = "${storage_root}/test_files/empty_file/${uuid0}/basic_type_empty.orc",
     "format" = "orc",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 -- !result
 desc files(
     "path" = "${storage_root}/test_files/empty_file/${uuid0}/primitive_empty.avro",
     "format" = "avro",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 null_field	varchar(1048576)	YES
 bool_field	boolean	YES
@@ -82,7 +82,7 @@ string_field	varchar(1048576)	YES
 select * from files(
     "path" = "${storage_root}/test_files/empty_file/${uuid0}/primitive_empty.avro",
     "format" = "avro",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 -- !result
 shell: ${storage_cli} rm -rf ${storage_root}/test_files/empty_file/${uuid0}/ > /dev/null

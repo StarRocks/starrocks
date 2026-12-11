@@ -9,7 +9,7 @@ shell: ${storage_cli} mkdir ${storage_root}/test_files/parquet_format/${uuid0} >
 insert into files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/",
     "format" = "parquet",
-    ${storage_sql_props})
+    ${storage_props})
 select "abc" as k2, 1 as k1;
 -- result:
 -- !result
@@ -26,7 +26,7 @@ properties ("enable_push_down_schema" = "true")
 select k3 from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    ${storage_sql_props},
+    ${storage_props},
     "fill_mismatch_column_with" = "null");
 -- result:
 -- !result
@@ -48,7 +48,7 @@ properties ("enable_push_down_schema" = "true")
 select * from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    ${storage_sql_props},
+    ${storage_props},
     "fill_mismatch_column_with" = "null");
 -- result:
 -- !result
@@ -69,7 +69,7 @@ properties ("enable_push_down_schema" = "true")
 select k1, k3 from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    ${storage_sql_props},
+    ${storage_props},
     "fill_mismatch_column_with" = "null");
 -- result:
 -- !result
@@ -89,7 +89,7 @@ properties ("enable_push_down_schema" = "true")
 select k1 as k3 from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 -- !result
 
@@ -110,7 +110,7 @@ properties ("enable_push_down_schema" = "true")
 select cast(k1 as varchar(10)) as k1, k3 from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    ${storage_sql_props},
+    ${storage_props},
     "fill_mismatch_column_with" = "null");
 -- result:
 -- !result
@@ -131,7 +131,7 @@ properties ("enable_push_down_schema" = "true")
 select k2, k1 from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 -- !result
 
@@ -152,7 +152,7 @@ properties ("enable_push_down_schema" = "true")
 select * from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 -- !result
 
@@ -177,7 +177,7 @@ properties ("enable_push_down_schema" = "true")
 select * from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 -- !result
 
@@ -192,7 +192,7 @@ properties ("enable_push_down_schema" = "tru")
 select * from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 [REGEX].*Invalid enable_push_down_schema: 'tru'. Expected values should be 'true' or 'false'.*
 -- !result

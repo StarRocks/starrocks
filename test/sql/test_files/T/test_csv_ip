@@ -7,12 +7,12 @@ shell: ${storage_cli} mkdir ${storage_root}/test_files/csv_format/${uuid0} >/dev
 shell: ${storage_cli} cp --force ./sql/test_files/csv_format/ip.csv ${storage_root}/test_files/csv_format/${uuid0}/ > /dev/null
 
 select * from files("path" = "${storage_root}/test_files/csv_format/${uuid0}/*",
-    ${storage_sql_props},
+    ${storage_props},
     "format" = "csv",
     "csv.column_separator" = "|",
     "csv.row_delimiter" = "\n");
 desc files("path" = "${storage_root}/test_files/csv_format/${uuid0}/*",
-    ${storage_sql_props},
+    ${storage_props},
     "format" = "csv",
     "csv.column_separator" = "|",
     "csv.row_delimiter" = "\n");

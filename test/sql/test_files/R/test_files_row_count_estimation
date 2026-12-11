@@ -10,7 +10,7 @@ shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/basic_type.parq
 0
 
 -- !result
-function: assert_explain_costs_contains('select * from files("path"="${storage_root}/test_files/parquet_format/${uuid0}/*", "format"="parquet", ${storage_sql_props}, "schema"="k2 INT");', "cardinality: 8")
+function: assert_explain_costs_contains('select * from files("path"="${storage_root}/test_files/parquet_format/${uuid0}/*", "format"="parquet", ${storage_props}, "schema"="k2 INT");', "cardinality: 8")
 -- result:
 None
 -- !result

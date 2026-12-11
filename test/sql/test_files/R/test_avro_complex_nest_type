@@ -18,7 +18,7 @@ shell: ${storage_cli} cp --force ./sql/test_files/avro_format/complex_nest.avro 
 desc files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
     "format" = "avro",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 record_of_record	struct<`inner` struct<`val` int(11)>>	YES
 record_of_array	struct<`list` array<int(11)>>	YES
@@ -37,7 +37,7 @@ map_array_record	map<varchar(1048576),array<struct<`score` float>>>	YES
 select * from files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
     "format" = "avro",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 {"inner":{"val":123}}	{"list":[1,2,3]}	{"dict":{"a":"x","b":"y"}}	[{"value":"one"},{"value":"two"}]	[[1,2],[3,4]]	[{"a":1,"b":2},{"c":3}]	{"r1":{"id":10},"r2":{"id":20}}	{"nums":[5,6,7]}	{"outer":{"inner":"val"}}	{"entries":[{"flag":1},{"flag":0}]}	{"entries":[{"x":"1"},{"y":"2"}]}	[{"one":{"ok":1}},{"two":{"ok":0}}]	{"group":[{"score":99.9},{"score":88.8}]}
 -- !result

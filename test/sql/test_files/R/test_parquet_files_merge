@@ -21,7 +21,7 @@ shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/basic_type_k2k5
 desc files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/basic_type.parquet",
     "format" = "parquet",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 k1	boolean	YES
 k2	int	YES
@@ -36,7 +36,7 @@ k8	double	YES
 desc files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/basic_type_k2k5k7.parquet",
     "format" = "parquet",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 k2	int	YES
 k5	date	YES
@@ -47,7 +47,7 @@ k7	varchar(1048576)	YES
 select * from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/basic_type.parquet",
     "format" = "parquet",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 0	1	2	3.20	2024-10-01	2024-10-01 12:12:12	a	4.3
 1	11	12	13.20	2024-10-02	2024-10-02 13:13:13	b	14.3
@@ -56,7 +56,7 @@ select * from files(
 select * from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/basic_type_k2k5k7.parquet",
     "format" = "parquet",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 21	2024-10-03	c
 -- !result
@@ -67,7 +67,7 @@ select * from files(
     "format" = "parquet",
     "fill_mismatch_column_with" = "null",
     "auto_detect_sample_files" = "2",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 None	21	None	None	2024-10-03	None	c	None
 0	1	2	3.20	2024-10-01	2024-10-01 12:12:12	a	4.3
@@ -79,7 +79,7 @@ select k2, k5, k7 from files(
     "format" = "parquet",
     "fill_mismatch_column_with" = "null",
     "auto_detect_sample_files" = "2",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 21	2024-10-03	c
 1	2024-10-01	a
@@ -91,7 +91,7 @@ select k1, k3, k8 from files(
     "format" = "parquet",
     "fill_mismatch_column_with" = "null",
     "auto_detect_sample_files" = "2",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 None	None	None
 0	2	4.3
@@ -104,7 +104,7 @@ select * from files(
     "format" = "parquet",
     "fill_mismatch_column_with" = "none",
     "auto_detect_sample_files" = "2",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 [REGEX].*Column: k1 is not found in file: .*basic_type_k2k5k7.parquet.* Consider setting 'fill_mismatch_column_with' = 'null' property.*
 -- !result

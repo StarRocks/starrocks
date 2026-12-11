@@ -13,7 +13,7 @@ shell: ${storage_cli} cp --force ./sql/test_files/orc_format/struct_mix.snappy.o
 select col_int, col_struct.c_int, col_struct.c_varchar from files(
     "path" = "${storage_root}/test_files/orc_format/${uuid0}/*",
     "format" = "orc",
-    ${storage_sql_props},
+    ${storage_props},
     "schema" = "col_int INT, col_struct STRUCT<c_int INT, c_varchar VARCHAR(1048576)>")
 order by col_int limit 3;
 -- result:

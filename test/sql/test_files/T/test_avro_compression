@@ -10,10 +10,10 @@ shell: ${storage_cli} cp --force ./sql/test_files/avro_format/primitive.snappy.a
 desc files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
     "format" = "avro",
-    ${storage_sql_props});
+    ${storage_props});
 select * from files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
     "format" = "avro",
-    ${storage_sql_props});
+    ${storage_props});
 
 shell: ${storage_cli} rm -rf ${storage_root}/test_files/avro_format/${uuid0}/ > /dev/null

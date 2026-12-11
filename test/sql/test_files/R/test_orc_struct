@@ -16,13 +16,13 @@ shell: ${storage_cli} cp --force ./sql/test_files/orc_format/struct_mix.snappy.o
 
 -- !result
 select count(*) from files("path" = "${storage_root}/test_files/orc_format/${uuid0}/*",
-    ${storage_sql_props},
+    ${storage_props},
     "format" = "orc");
 -- result:
 200
 -- !result
 create table t1 as select col_int, col_struct, col_struct.c_date from files("path" = "${storage_root}/test_files/orc_format/${uuid0}/*",
-    ${storage_sql_props},
+    ${storage_props},
     "format" = "orc");
 -- result:
 -- !result

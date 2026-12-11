@@ -16,7 +16,7 @@ shell: ${storage_cli} cp --force ./sql/test_files/orc_format/map_decimal_date.lz
 
 admin set frontend config ("enable_collect_query_detail_info" = "true");
 select count(*) from files(
-    ${storage_sql_props},
+    ${storage_props},
     "path" = "${storage_root}/test_files/orc_format/${uuid0}/*",
     "format"="orc")
 where map_keys(col_map) != [-99999.99999];

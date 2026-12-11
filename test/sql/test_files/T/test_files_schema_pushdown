@@ -17,7 +17,7 @@ insert into t_sink_big
 select k2 from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    ${storage_sql_props},
+    ${storage_props},
     "schema" = "k2 INT");
 
 select count(*) from t_sink_big;
@@ -27,7 +27,7 @@ insert into t_sink_big properties("enable_push_down_schema" = "true")
 select k2 from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    ${storage_sql_props},
+    ${storage_props},
     "schema" = "k2 INT");
 
 shell: ${storage_cli} rm -rf ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null

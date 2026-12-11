@@ -16,7 +16,7 @@ shell: ${storage_cli} cp --force ./sql/test_files/csv_format/ip.csv ${storage_ro
 
 -- !result
 select * from files("path" = "${storage_root}/test_files/csv_format/${uuid0}/*",
-    ${storage_sql_props},
+    ${storage_props},
     "format" = "csv",
     "csv.column_separator" = "|",
     "csv.row_delimiter" = "\n");
@@ -24,7 +24,7 @@ select * from files("path" = "${storage_root}/test_files/csv_format/${uuid0}/*",
 1	10.11.12.13
 -- !result
 desc files("path" = "${storage_root}/test_files/csv_format/${uuid0}/*",
-    ${storage_sql_props},
+    ${storage_props},
     "format" = "csv",
     "csv.column_separator" = "|",
     "csv.row_delimiter" = "\n");

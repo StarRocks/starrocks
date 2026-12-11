@@ -28,7 +28,7 @@ shell: ${storage_cli} cp --force ./sql/test_files/csv_format/test_auto_increment
 -- !result
 insert into t_incorrect_slot_id(val) SELECT $1 as val FROM FILES(
     "path"="${storage_root}/test_files/csv_format/${uuid0}/test_auto_increment_incorrect_slot_id.csv",
-    ${storage_sql_props},
+    ${storage_props},
     "format"="csv",
     "csv.column_separator"=",",
     "csv.enclose"="\"",

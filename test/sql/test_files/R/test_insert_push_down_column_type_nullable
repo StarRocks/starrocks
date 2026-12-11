@@ -13,7 +13,7 @@ shell: ${storage_cli} mkdir ${storage_root}/test_files/parquet_format/${uuid0} >
 insert into files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/",
     "format" = "parquet",
-    ${storage_sql_props})
+    ${storage_props})
 select 1 as k1, 1 as k2
 union all
 select 1 as k1, 2 as k2;
@@ -25,7 +25,7 @@ create table t1 (k1 int not null, v int);
 insert into t1 select k1, sum(k2) as v from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    ${storage_sql_props})
+    ${storage_props})
 group by k1;
 -- result:
 -- !result

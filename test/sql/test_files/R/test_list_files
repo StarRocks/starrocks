@@ -17,7 +17,7 @@ shell: ${storage_cli} cp --force ./sql/test_files/csv_format/basic2.csv ${storag
 select path, size, is_dir from files(
     "path" = "${storage_root}/test_files/list_files/${uuid0}/*",
     "list_files_only" = "true",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 [REGEX].*basic1.csv	52	0
 .*basic2.csv	34	0
@@ -26,7 +26,7 @@ select path, size, is_dir from files(
 select path, size, is_dir from files(
     "path" = "${storage_root}/test_files/list_files/${uuid0}/*/*",
     "list_files_only" = "true",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 [REGEX].*failed to parse files: No files were found matching the pattern\(s\) or path\(s\).*
 -- !result
@@ -34,7 +34,7 @@ select path, size, is_dir from files(
 select path, size, is_dir from files(
     "path" = "${storage_root}/test_files/list_files/${uuid0}/xxxxxx",
     "list_files_only" = "true",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 [REGEX].*failed to parse files: No files were found matching the pattern\(s\) or path\(s\).*
 -- !result
@@ -69,7 +69,7 @@ select path, size, is_dir from files(
     "path" = "${storage_root}/test_files/list_files/${uuid0}/",
     "list_files_only" = "true",
     "list_recursively" = "false",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 [REGEX].*basic1.csv	52	0
 .*basic2.csv	34	0
@@ -82,7 +82,7 @@ select path, size, is_dir from files(
     "path" = "${storage_root}/test_files/list_files/${uuid0}/",
     "list_files_only" = "true",
     "list_recursively" = "true",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 [REGEX].*	\d+	1
 .*basic1.csv	52	0
@@ -100,7 +100,7 @@ select path, size, is_dir from files(
     "path" = "${storage_root}/test_files/list_files/${uuid0}/*",
     "list_files_only" = "true",
     "list_recursively" = "false",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 [REGEX].*basic1.csv	52	0
 .*basic2.csv	34	0
@@ -113,7 +113,7 @@ select path, size, is_dir from files(
     "path" = "${storage_root}/test_files/list_files/${uuid0}/*",
     "list_files_only" = "true",
     "list_recursively" = "true",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 [REGEX].*basic1.csv	52	0
 .*basic2.csv	34	0
@@ -130,7 +130,7 @@ select path, size, is_dir from files(
     "path" = "${storage_root}/test_files/list_files/${uuid0}/*/*",
     "list_files_only" = "true",
     "list_recursively" = "false",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 [REGEX].*orc0/orc1/basic_type.orc	1027	0
 .*orc1/basic_type.orc	1027	0
@@ -141,7 +141,7 @@ select path, size, is_dir from files(
     "path" = "${storage_root}/test_files/list_files/${uuid0}/*/*",
     "list_files_only" = "true",
     "list_recursively" = "true",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 [REGEX].*orc0/orc1	\d+	1
 .*orc0/orc1/basic_type.orc	1027	0
@@ -153,7 +153,7 @@ select path, size, is_dir from files(
     "path" = "${storage_root}/test_files/list_files/${uuid0}/orc*",
     "list_files_only" = "true",
     "list_recursively" = "false",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 [REGEX].*orc0/orc1	\d+	1
 .*orc1/basic_type.orc	1027	0
@@ -163,7 +163,7 @@ select path, size, is_dir from files(
     "path" = "${storage_root}/test_files/list_files/${uuid0}/orc*",
     "list_files_only" = "true",
     "list_recursively" = "true",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 [REGEX].*orc0	\d+	1
 .*orc0/orc1	\d+	1

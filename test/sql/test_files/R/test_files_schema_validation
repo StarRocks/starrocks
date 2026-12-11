@@ -38,7 +38,7 @@ select count(*) from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "list_files_only" = "true",
     "schema" = "a INT",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 1
 -- !result

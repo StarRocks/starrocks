@@ -13,7 +13,7 @@ insert into t_sink
 select k2, k7 from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    ${storage_sql_props},
+    ${storage_props},
     "schema" = "k2 INT, k7 VARCHAR(64)");
 
 select count(*), min(a), max(a) from t_sink;
@@ -24,7 +24,7 @@ distributed by hash(k2) buckets 1 properties("replication_num" = "1")
 as select * from files(
     "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    ${storage_sql_props},
+    ${storage_props},
     "schema" = "k2 BIGINT, k7 VARCHAR(64)");
 
 desc ctas_target;

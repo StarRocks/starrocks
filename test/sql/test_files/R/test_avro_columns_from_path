@@ -23,7 +23,7 @@ shell: ${storage_cli} cp --force ./sql/test_files/avro_format/primitive.avro ${s
 desc files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/*/*",
     "format" = "avro",
-    ${storage_sql_props},
+    ${storage_props},
     "columns_from_path" = "dt");
 -- result:
 null_field	varchar(1048576)	YES
@@ -39,7 +39,7 @@ dt	varchar(65533)	YES
 select dt, int_field from files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/*/*",
     "format" = "avro",
-    ${storage_sql_props},
+    ${storage_props},
     "columns_from_path" = "dt");
 -- result:
 2025-04-16	123

@@ -23,7 +23,7 @@ shell: ${storage_cli} cp --force ./sql/test_files/avro_format/primitive.snappy.a
 desc files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
     "format" = "avro",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 null_field	varchar(1048576)	YES
 bool_field	boolean	YES
@@ -37,7 +37,7 @@ string_field	varchar(1048576)	YES
 select * from files(
     "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
     "format" = "avro",
-    ${storage_sql_props});
+    ${storage_props});
 -- result:
 None	1	123	1234567890123	3.14	2.7182818284	abc	hello avro
 None	1	123	1234567890123	3.14	2.7182818284	abc	hello avro
