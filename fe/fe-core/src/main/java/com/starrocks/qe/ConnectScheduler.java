@@ -77,6 +77,9 @@ public class ConnectScheduler {
     private final Map<String, ArrowFlightSqlConnectContext> arrowFlightSqlConnectContextMap = Maps.newConcurrentMap();
 
     private final Map<String, AtomicInteger> connCountByUser = Maps.newConcurrentMap();
+    // Tracks the user key each registered connection is currently accounted under in connCountByUser.
+    // Guarded by connStatsLock.
+    private final Map<Long, String> registeredUserByConnId = Maps.newHashMap();
     private final ReentrantLock connStatsLock = new ReentrantLock();
 
     public static final class ConnectionIdExhaustedException extends Exception {
@@ -146,7 +149,8 @@ public class ConnectScheduler {
     public Pair<Boolean, String> registerConnection(ConnectContext ctx) {
         try {
             connStatsLock.lock();
-            ConnectContext existing = connectionMap.get((long) ctx.getConnectionId());
+            long connectionId = ctx.getConnectionId();
+            ConnectContext existing = connectionMap.get(connectionId);
             if (existing != null) {
                 return handleExistingConnection(ctx, existing);
             }
@@ -157,11 +161,12 @@ public class ConnectScheduler {
                         ", node=" + ctx.getGlobalStateMgr().getNodeMgr().getSelfNode());
             }
             // Check user
-            AtomicInteger currentConnAtomic = connCountByUser.get(ctx.getQualifiedUser());
+            String qualifiedUser = ctx.getQualifiedUser();
+            AtomicInteger currentConnAtomic = connCountByUser.get(qualifiedUser);
             int currentConn = currentConnAtomic == null ? 0 : currentConnAtomic.get();
-            long currentUserMaxConn = ctx.getGlobalStateMgr().getAuthenticationMgr().getMaxConn(ctx.getQualifiedUser());
+            long currentUserMaxConn = ctx.getGlobalStateMgr().getAuthenticationMgr().getMaxConn(qualifiedUser);
             if (currentConn >= currentUserMaxConn) {
-                String userErrMsg = "Reach user-level(qualifiedUser: " + ctx.getQualifiedUser() + ") connection limit, " +
+                String userErrMsg = "Reach user-level(qualifiedUser: " + qualifiedUser + ") connection limit, " +
                         "currentUserMaxConn=" + currentUserMaxConn + ", connectionMap.size=" + connectionMap.size() +
                         ", connByUser.totConn=" + connCountByUser.values().stream().mapToInt(AtomicInteger::get).sum() +
                         ", user.currConn=" + currentConn +
@@ -171,11 +176,12 @@ public class ConnectScheduler {
                 return new Pair<>(false, userErrMsg);
             }
 
-            existing = connectionMap.putIfAbsent((long) ctx.getConnectionId(), ctx);
+            existing = connectionMap.putIfAbsent(connectionId, ctx);
             if (existing != null) {
                 return handleExistingConnection(ctx, existing);
             }
-            connCountByUser.computeIfAbsent(ctx.getQualifiedUser(), ignored -> new AtomicInteger()).incrementAndGet();
+            connCountByUser.computeIfAbsent(qualifiedUser, ignored -> new AtomicInteger()).incrementAndGet();
+            registeredUserByConnId.put(connectionId, qualifiedUser);
 
             if (ctx.isArrowFlightSql()) {
                 ArrowFlightSqlConnectContext context = (ArrowFlightSqlConnectContext) ctx;
@@ -198,7 +204,14 @@ public class ConnectScheduler {
     }
 
     public Pair<Boolean, String> onUserChanged(ConnectContext ctx, String oldQualifiedUser, String newQualifiedUser) {
+        long connectionId = ctx.getConnectionId();
         if (Objects.equals(oldQualifiedUser, newQualifiedUser)) {
+            if (connectionMap.get(connectionId) != ctx) {
+                String msg = "Connection " + connectionId + " is no longer registered";
+                LOG.info("Skip user change for {} because connection {} is no longer registered",
+                        newQualifiedUser, connectionId);
+                return new Pair<>(false, msg);
+            }
             return new Pair<>(true, null);
         }
 
@@ -208,8 +221,14 @@ public class ConnectScheduler {
 
         try {
             connStatsLock.lock();
-            AtomicInteger newCounter = connCountByUser.computeIfAbsent(newQualifiedUser, k -> new AtomicInteger(0));
-            int currentNewCount = newCounter.get();
+            if (connectionMap.get(connectionId) != ctx) {
+                String msg = "Connection " + connectionId + " is no longer registered";
+                LOG.info("Skip user change from {} to {} because connection {} is no longer registered",
+                        oldQualifiedUser, newQualifiedUser, connectionId);
+                return new Pair<>(false, msg);
+            }
+            AtomicInteger newCounter = connCountByUser.get(newQualifiedUser);
+            int currentNewCount = newCounter == null ? 0 : newCounter.get();
             long currentUserMaxConn = GlobalStateMgr.getCurrentState().getAuthenticationMgr().getMaxConn(newQualifiedUser);
 
             if (currentNewCount >= currentUserMaxConn) {
@@ -223,7 +242,7 @@ public class ConnectScheduler {
                 return new Pair<>(false, userErrMsg);
             }
 
-            newCounter.incrementAndGet();
+            connCountByUser.computeIfAbsent(newQualifiedUser, k -> new AtomicInteger(0)).incrementAndGet();
 
             if (oldQualifiedUser != null) {
                 AtomicInteger oldCounter = connCountByUser.get(oldQualifiedUser);
@@ -243,6 +262,7 @@ public class ConnectScheduler {
                             oldQualifiedUser, ctx.getConnectionId());
                 }
             }
+            registeredUserByConnId.put(connectionId, newQualifiedUser);
             return new Pair<>(true, null);
         } finally {
             connStatsLock.unlock();
@@ -253,23 +273,31 @@ public class ConnectScheduler {
         boolean removed;
         try {
             connStatsLock.lock();
+            long connectionId = ctx.getConnectionId();
             // Identity-aware remove: only drop the mapping if the entry at this
             // connectionId is this exact context. A context can hold a stale
             // connectionId after a failed registerConnection(), and the 24-bit
             // counter in ConnectionIdGenerator wraps after 2^24 connections, so
             // a blind remove(key) risks evicting a different live session that
             // happens to own the same id.
-            removed = connectionMap.remove((long) ctx.getConnectionId(), ctx);
+            removed = connectionMap.remove(connectionId, ctx);
             if (removed) {
-                AtomicInteger conns = connCountByUser.get(ctx.getQualifiedUser());
+                // Decrement the user bucket this connection is currently counted under, not
+                // ctx.getQualifiedUser(), which may already have been rewritten during an
+                // in-flight authentication or user change before onUserChanged() ran.
+                String countedUser = registeredUserByConnId.remove(connectionId);
+                if (countedUser == null) {
+                    countedUser = ctx.getQualifiedUser();
+                }
+                AtomicInteger conns = countedUser != null ? connCountByUser.get(countedUser) : null;
                 if (conns != null) {
                     if (conns.decrementAndGet() <= 0) {
-                        connCountByUser.remove(ctx.getQualifiedUser());
+                        connCountByUser.remove(countedUser, conns);
                     }
                 }
                 LOG.info("Connection closed. remote={}, connectionId={}, qualifiedUser={}, user.currConn={}",
                         ctx.getMysqlChannel().getRemoteHostPortString(), ctx.getConnectionId(),
-                        ctx.getQualifiedUser(), conns != null ? Integer.toString(conns.get()) : "nil");
+                        countedUser, conns != null ? Integer.toString(conns.get()) : "nil");
             }
 
             if (ctx.isArrowFlightSql()) {

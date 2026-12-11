@@ -34,6 +34,7 @@
 
 package com.starrocks.mysql.nio;
 
+import com.starrocks.common.ErrorCode;
 import com.starrocks.common.Pair;
 import com.starrocks.common.util.LogUtil;
 import com.starrocks.mysql.MysqlProto;
@@ -114,9 +115,27 @@ public class AcceptListener implements ChannelListener<AcceptingChannel<StreamCo
                             throw new AfterConnectedException(registerResult.second);
                         }
 
+                        String loginUser = acceptedContext.getQualifiedUser();
                         result = MysqlProto.authenticate(acceptedContext, result.authPacket());
                         if (result.state() != NegotiateState.OK) {
                             throw new AfterConnectedException(result.state().getMsg());
+                        }
+
+                        // The connection was counted under the login name, but authentication may match an
+                        // account with another name. Move the count so that closing releases the right one.
+                        Pair<Boolean, String> userChangeResult = connectScheduler.onUserChanged(
+                                acceptedContext, loginUser, acceptedContext.getQualifiedUser());
+                        if (!userChangeResult.first) {
+                            if (connectScheduler.getContext(acceptedContext.getConnectionId()) != acceptedContext) {
+                                // The connection was already unregistered while authentication was in flight.
+                                throw new AfterConnectedException(userChangeResult.second);
+                            }
+                            // Keep context aligned with the registered user name until cleanup.
+                            acceptedContext.setQualifiedUser(loginUser);
+                            acceptedContext.getState().setErrorCode(ErrorCode.ERR_TOO_MANY_USER_CONNECTIONS);
+                            acceptedContext.getState().setError(userChangeResult.second);
+                            MysqlProto.sendResponsePacket(acceptedContext);
+                            throw new AfterConnectedException(userChangeResult.second);
                         }
 
                         MysqlProto.sendResponsePacket(acceptedContext);
