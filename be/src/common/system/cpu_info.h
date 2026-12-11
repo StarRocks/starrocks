@@ -45,6 +45,8 @@ public:
     static const int64_t AVX2 = (1LL << 6);
     static const int64_t AVX512F = (1LL << 7);
     static const int64_t AVX512BW = (1LL << 8);
+    static const int64_t AVX512VL = (1LL << 9);
+    static const int64_t AVX512VBMI2 = (1LL << 10);
 #elif defined(__aarch64__)
     // Detected at runtime via /proc/cpuinfo "Features" and getauxval(AT_HWCAP/AT_HWCAP2).
     static const int64_t ARM_NEON = (1LL << 1);  ///< Advanced SIMD (NEON); mandatory on aarch64
@@ -138,6 +140,7 @@ public:
     struct FlagMapping {
         std::string_view name;
         int64_t flag;
+        std::string_view alias = {};
     };
 
     // For TEST only

@@ -59,7 +59,7 @@ int64_t CpuInfo::_parse_flags(const string& values, const std::vector<FlagMappin
     for (StringPiece token : strings::Split(values, " ", strings::SkipWhitespace())) {
         const std::string_view token_view(token.data(), token.size());
         for (const auto& flag_mapping : mappings) {
-            if (token_view == flag_mapping.name) {
+            if (token_view == flag_mapping.name || (!flag_mapping.alias.empty() && token_view == flag_mapping.alias)) {
                 flags |= flag_mapping.flag;
                 break;
             }
