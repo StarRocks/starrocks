@@ -25,6 +25,18 @@
 
 namespace starrocks::formats {
 
+// Statistics of one leaf column over every row group of a file.
+struct FileColumnStatistics {
+    // Non-null values plus nulls.
+    int64_t value_count = 0;
+    int64_t null_count = 0;
+    // The lower and upper bound in the Parquet PLAIN encoding of the column's physical type, the same
+    // bytes as the field-id keyed bounds. Unset when a row group with values has no bounds, so a bound
+    // that is present is never tighter than the data.
+    std::optional<std::string> min_value;
+    std::optional<std::string> max_value;
+};
+
 struct FileStatistics {
     int64_t record_count = 0;
     int64_t file_size = 0;
@@ -34,6 +46,10 @@ struct FileStatistics {
     std::optional<std::map<int32_t, int64_t>> null_value_counts;
     std::optional<std::map<int32_t, std::string>> lower_bounds;
     std::optional<std::map<int32_t, std::string>> upper_bounds;
+    // Keyed by the dot-separated path of each leaf column, for table formats without Parquet field ids.
+    // Set only when the writer was asked for it (ParquetWriterOptions::collect_column_statistics_by_name).
+    // A column is left out when any row group has no statistics or no null count for it.
+    std::optional<std::map<std::string, FileColumnStatistics>> column_statistics_by_name;
 };
 
 struct FileCommitResult {
