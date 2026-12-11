@@ -3788,6 +3788,18 @@ TEST_F(VectorizedCastExprTest, root_typed_only_array_cast_from_variant) {
     ASSERT_EQ("[[1,2], NULL]", result->debug_string());
 }
 
+// The element cast does not take views here, so a rebuilt array row must be expanded and released while it is
+// resolved instead of being retained for the whole batch.
+TEST_F(VectorizedCastExprTest, root_typed_only_array_cast_to_varchar_from_variant) {
+    TypeDescriptor array_type = TypeDescriptor::create_array_type(TYPE_VARCHAR_DESC);
+    auto array_col = ColumnHelper::create_column(array_type, true);
+    array_col->append_datum(Datum(DatumArray{Datum(Slice("aa")), Datum(Slice("bb"))}));
+    array_col->append_nulls(1);
+    auto variant_col = cast_to_variant(array_type, array_col);
+    auto result = cast_from_variant(array_type.to_thrift(), variant_col);
+    ASSERT_EQ("[['aa','bb'], NULL]", result->debug_string());
+}
+
 // An ARRAY<STRUCT<...>> cast over a shredded variant column: the elements are views of the base payload and share
 // its decoded dictionary. (A rebuilt array root cannot carry an object-path overlay, so this path is always
 // borrowed; the rebuilt array path is covered by the root typed-only ARRAY<INT> case.)

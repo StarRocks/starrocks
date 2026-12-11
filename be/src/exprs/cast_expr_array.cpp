@@ -312,6 +312,18 @@ StatusOr<ColumnPtr> CastJsonToArray::evaluate_checked(ExprContext* context, Chun
     return res;
 }
 
+// Elements of an ARRAY<STRUCT> / ARRAY<ARRAY> cast stay views of their parent row. Any other element type keeps the
+// two-pass path: the element cast needs a materialized VARIANT column, or the result (ARRAY<VARIANT>) must own its
+// bytes.
+static bool elements_cast_takes_views(const Expr* element_cast) {
+    const LogicalType element_type = element_cast->type().type;
+    if (element_type == TYPE_VARIANT) {
+        return false;
+    }
+    return dynamic_cast<const CastVariantToStruct*>(element_cast) != nullptr ||
+           dynamic_cast<const CastVariantToArray*>(element_cast) != nullptr;
+}
+
 StatusOr<ColumnPtr> CastVariantToArray::evaluate_checked(ExprContext* context, Chunk* input_chunk) {
     ASSIGN_OR_RETURN(ColumnPtr column, _children[0]->evaluate_checked(context, input_chunk));
     if (column->only_null()) {
@@ -354,8 +366,6 @@ StatusOr<ColumnPtr> CastVariantToArray::evaluate_checked(ExprContext* context, C
             rows.push_back(variant->as_ref());
             continue;
         }
-        // The row is expanded into element views later; keep it whole so the elements share its buffer and its
-        // decoded dictionary instead of owning a dictionary copy each.
         const VariantValue& value = variant->get_value();
         if (value.is_null() || value.type() != VariantType::ARRAY) {
             row_nulls->append(1);
@@ -363,7 +373,20 @@ StatusOr<ColumnPtr> CastVariantToArray::evaluate_checked(ExprContext* context, C
             continue;
         }
         row_nulls->append(0);
-        rows.push_back_owned_row(std::move(variant_buffer));
+        if (elements_cast_takes_views(_cast_elements_expr)) {
+            // The elements stay views of this row; keep it whole so they share one buffer and one decoded
+            // dictionary instead of owning a copy each.
+            rows.push_back_owned_row(std::move(variant_buffer));
+            continue;
+        }
+        // The elements are copied out of the row; expand them now so the rebuilt row is released with
+        // variant_buffer instead of being retained for the whole batch.
+        ASSIGN_OR_RETURN(const auto array_info, value.get_array_info());
+        rows.push_back_rebuilt(array_info.num_elements);
+        for (uint32_t element_idx = 0; element_idx < array_info.num_elements; ++element_idx) {
+            ASSIGN_OR_RETURN(VariantValue element, value.get_element_at_index(variant->get_metadata(), element_idx));
+            rows.set_rebuilt_value(i, element_idx, VariantRowValue::from_variant(variant->get_metadata(), element));
+        }
     }
 
     // A nullable input type keeps a nullable output type even when this batch holds no NULL row.
@@ -382,14 +405,9 @@ StatusOr<ColumnPtr> CastVariantToArray::evaluate_from_rows(ExprContext* context,
     const uint8_t* is_null_row = row_nulls.get_data().data();
     const LogicalType element_type = _cast_elements_expr->type().type;
 
-    // Elements of an ARRAY<STRUCT> / ARRAY<ARRAY> cast stay views of their parent row. Any other element type keeps
-    // the two-pass path: the element cast needs a materialized VARIANT column, or the result (ARRAY<VARIANT>) must
-    // own its bytes.
-    auto* nested_struct_cast =
-            element_type == TYPE_VARIANT ? nullptr : dynamic_cast<CastVariantToStruct*>(_cast_elements_expr);
-    auto* nested_array_cast =
-            element_type == TYPE_VARIANT ? nullptr : dynamic_cast<CastVariantToArray*>(_cast_elements_expr);
-    const bool elements_as_views = nested_struct_cast != nullptr || nested_array_cast != nullptr;
+    auto* nested_struct_cast = dynamic_cast<CastVariantToStruct*>(_cast_elements_expr);
+    auto* nested_array_cast = dynamic_cast<CastVariantToArray*>(_cast_elements_expr);
+    const bool elements_as_views = elements_cast_takes_views(_cast_elements_expr);
 
     UInt32Column::MutablePtr offsets = UInt32Column::create();
     NullColumn::MutablePtr null_column = NullColumn::create();
@@ -410,11 +428,13 @@ StatusOr<ColumnPtr> CastVariantToArray::evaluate_from_rows(ExprContext* context,
         if (rows.is_rebuilt(i)) {
             const size_t num_elements = rows.rebuilt_size(i);
             for (size_t element_idx = 0; element_idx < num_elements; ++element_idx) {
-                const VariantRowValue* element = rows.rebuilt_value(i, element_idx);
                 if (elements_as_views) {
-                    elements.push_back(element->as_ref());
-                } else {
+                    const VariantRowValue* element = rows.rebuilt_value(i, element_idx);
+                    elements.push_back(element != nullptr ? element->as_ref() : VariantRowRef());
+                } else if (const VariantRowValue* element = rows.rebuilt_value(i, element_idx); element != nullptr) {
                     variant_column_builder.append(VariantRowValue(*element));
+                } else {
+                    variant_column_builder.append_null();
                 }
             }
             offset += num_elements;
