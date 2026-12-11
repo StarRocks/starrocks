@@ -640,12 +640,6 @@ Status PrimaryKeyManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_
                 RETURN_IF_ERROR(_do_update_with_condition(params, rowset_id, global_segment_id, condition_column,
                                                           state.upserts(local_id), index, &new_deletes));
             }
-            if (state.auto_increment_deletes(local_id) != nullptr) {
-                RETURN_IF_ERROR(index.erase(*state.auto_increment_deletes(local_id), &new_deletes, del_rebuild_rssid));
-            }
-            update_index_cache_size(index_entry);
-            state.release_segment(local_id);
-            _update_state_cache.update_object_size(state_entry, state.memory_usage());
             if (has_prebuilt_sst(op_write, local_id)) {
                 DelvecPagePB delvec_page_pb = builder->delvec_page(rowset_id + global_segment_id);
                 delvec_page_pb.set_version(metadata->version());
@@ -653,6 +647,20 @@ Status PrimaryKeyManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_
                                                  rowset_id + global_segment_id, metadata->version(), delvec_page_pb,
                                                  dv_generated_during_merge_update));
             }
+            // The keys the auto-increment fill gave a 0 id are erased once this segment's rows are in the index,
+            // so the erase finds them in the ingested sstable as it does in the memtable. The erase is ordered
+            // right after this segment, like a del file that follows it: the tombstone sorts after the
+            // sstable (rowid UINT32_MAX vs UINT32_MAX - 1) and before the next segment. The erase moves the
+            // memtable's max_rss_rowid even with no key to erase, so erasing first, or at the rssid of the last
+            // segment, let the memtable flushed by the next ingest_sst outrank that sstable, and commit failed
+            // with "sstables are not ordered" on every retry.
+            if (state.auto_increment_deletes(local_id) != nullptr) {
+                RETURN_IF_ERROR(index.erase(*state.auto_increment_deletes(local_id), &new_deletes,
+                                            rowset_id + global_segment_id));
+            }
+            update_index_cache_size(index_entry);
+            state.release_segment(local_id);
+            _update_state_cache.update_object_size(state_entry, state.memory_usage());
             // Apply del files that logically follow this segment, right after its index update, so the
             // upsert/delete order within this transaction is preserved.
             if (auto it = del_plan.dels_after_segment.find(global_segment_id);
