@@ -507,6 +507,7 @@ set(EXEC_FILES
         ./service/service_be/backend_service_test.cpp
         ./service/service_be/http_auth_response_test.cpp
         ./service/service_be/internal_service_test.cpp
+        ./service/service_be/start_failure_test.cpp
         ./service/staros_worker_test.cpp
         ./cache/datacache_utils_test.cpp
         ./cache/datacache_metrics_test.cpp

@@ -39,6 +39,7 @@
 #include "service/service_be/arrow_flight_sql_service.h"
 #include "service/service_be/http_service.h"
 #include "service/service_be/internal_service.h"
+#include "service/service_be/start_failure.h"
 #ifndef __APPLE__
 #include "service/service_be/lake_service.h"
 #include "storage/lake/tablet_manager.h"
@@ -46,7 +47,6 @@
 #include "cache/datacache_metrics.h"
 #include "service/staros_worker.h"
 #include "storage/storage_engine.h"
-#include "util/logging.h"
 #include "util/mem_info.h"
 #include "util/thrift_rpc_helper.h"
 #include "util/thrift_server.h"
@@ -75,7 +75,7 @@ StorageEngine* init_storage_engine(GlobalEnv* global_env, std::vector<StorePath>
     options.need_write_cluster_id = !as_cn;
     StorageEngine* engine = nullptr;
 
-    EXIT_IF_ERROR(StorageEngine::open(options, &engine));
+    EXIT_START_IF_ERROR(StorageEngine::open(options, &engine));
 
     return engine;
 }
@@ -85,6 +85,8 @@ extern void shutdown_tracer();
 void start_be(const std::vector<StorePath>& paths, bool as_cn) {
     std::string process_name = as_cn ? "CN" : "BE";
 
+    // A failed start step leaves through exit_on_start_failure() (or EXIT_START_IF_ERROR), never exit(): once the
+    // caches are up, exit() aborts in a static destructor instead of exiting with the error code.
     int start_step = 1;
 
     auto daemon = std::make_unique<Daemon>();
@@ -93,19 +95,20 @@ void start_be(const std::vector<StorePath>& paths, bool as_cn) {
 
 #ifndef __APPLE__
     // init jdbc driver manager
-    EXIT_IF_ERROR(JDBCDriverManager::getInstance()->init(std::string(getenv("STARROCKS_HOME")) + "/lib/jdbc_drivers"));
+    EXIT_START_IF_ERROR(
+            JDBCDriverManager::getInstance()->init(std::string(getenv("STARROCKS_HOME")) + "/lib/jdbc_drivers"));
     LOG(INFO) << process_name << " start step " << start_step++ << ": jdbc driver manager init successfully";
 #endif
 
     // init network option
     if (!BackendOptions::init(as_cn)) {
-        exit(-1);
+        exit_on_start_failure(-1);
     }
     LOG(INFO) << process_name << " start step " << start_step++ << ": backend network options init successfully";
 
     // init global env
     auto* global_env = GlobalEnv::GetInstance();
-    EXIT_IF_ERROR(global_env->init());
+    EXIT_START_IF_ERROR(global_env->init());
     LOG(INFO) << process_name << " start step " << start_step++ << ": global env init successfully";
 
     // make sure global variables are initialized
@@ -117,7 +120,7 @@ void start_be(const std::vector<StorePath>& paths, bool as_cn) {
     // because apply task is triggered in init_storage_engine and needs cache env.
 #ifndef __APPLE__
     auto* cache_env = DataCache::GetInstance();
-    EXIT_IF_ERROR(cache_env->init(paths));
+    EXIT_START_IF_ERROR(cache_env->init(paths));
     LOG(INFO) << process_name << " start step " << start_step++ << ": cache env init successfully";
 #else
     // On macOS, skip DataCache initialization
@@ -128,12 +131,12 @@ void start_be(const std::vector<StorePath>& paths, bool as_cn) {
     LOG(INFO) << process_name << " start step " << start_step++ << ": storage engine init successfully";
 
     auto* exec_env = ExecEnv::GetInstance();
-    EXIT_IF_ERROR(exec_env->init(paths, as_cn));
+    EXIT_START_IF_ERROR(exec_env->init(paths, as_cn));
     LOG(INFO) << process_name << " start step " << start_step++ << ": exec env init successfully";
 
     // Start all background threads of storage engine.
     // SHOULD be called after exec env is initialized.
-    EXIT_IF_ERROR(storage_engine->start_bg_threads());
+    EXIT_START_IF_ERROR(storage_engine->start_bg_threads());
     LOG(INFO) << process_name << " start step " << start_step++ << ": storage engine start bg threads successfully";
 
     [[maybe_unused]] bool use_same_datacache_instance = false;
@@ -173,8 +176,7 @@ void start_be(const std::vector<StorePath>& paths, bool as_cn) {
 
     if (auto status = thrift_server->start(); !status.ok()) {
         LOG(ERROR) << "Fail to start BackendService thrift server on port " << thrift_port << ": " << status;
-        shutdown_logging();
-        exit(1);
+        exit_on_start_failure(1);
     }
     LOG(INFO) << process_name << " start step " << start_step++ << ": start thrift server successfully";
 
@@ -232,14 +234,12 @@ void start_be(const std::vector<StorePath>& paths, bool as_cn) {
     butil::EndPoint point;
     if (butil::str2endpoint(BackendOptions::get_service_bind_address(), brpc_port, &point) < 0) {
         LOG(ERROR) << "Fail to convert address. Please check your backend config.";
-        shutdown_logging();
-        exit(1);
+        exit_on_start_failure(1);
     }
     LOG(INFO) << "BRPC server bind to host: " << BackendOptions::get_service_bind_address() << ", port: " << brpc_port;
     if (auto ret = brpc_server->Start(point, &options); ret != 0) {
         LOG(ERROR) << "BRPC service did not start correctly, exiting errcoe: " << ret;
-        shutdown_logging();
-        exit(1);
+        exit_on_start_failure(1);
     }
     LOG(INFO) << process_name << " start step " << start_step++ << ": start brpc server successfully";
 
@@ -254,8 +254,7 @@ void start_be(const std::vector<StorePath>& paths, bool as_cn) {
 #endif
     if (auto status = http_server->start(); !status.ok()) {
         LOG(ERROR) << process_name << " http server did not start correctly, exiting: " << status.message();
-        shutdown_logging();
-        exit(1);
+        exit_on_start_failure(1);
     }
     LOG(INFO) << process_name << " start step " << start_step++ << ": start http server successfully";
 
@@ -266,8 +265,7 @@ void start_be(const std::vector<StorePath>& paths, bool as_cn) {
         LOG(ERROR) << process_name << " Arrow Flight Sql Server did not start correctly, exiting: " << status.message()
                    << ". Its port might be occupied. You can modify `arrow_flight_port` in `be.conf` to an unused port "
                       "or set it to -1 to disable it.";
-        shutdown_logging();
-        exit(1);
+        exit_on_start_failure(1);
     }
     LOG(INFO) << process_name << " start step " << start_step++ << ": start arrow flight sql server successfully";
 #endif
@@ -278,15 +276,13 @@ void start_be(const std::vector<StorePath>& paths, bool as_cn) {
                                            config::heartbeat_service_thread_count);
         !ret.ok()) {
         LOG(ERROR) << process_name << " heartbeat server did not start correctly, exiting: " << ret.status().message();
-        shutdown_logging();
-        exit(1);
+        exit_on_start_failure(1);
     } else {
         heartbeat_server = std::move(ret.value());
     }
     if (auto status = heartbeat_server->start(); !status.ok()) {
         LOG(ERROR) << process_name << " heartbeat server dint not start correctlr, exiting: " << status.message();
-        shutdown_logging();
-        exit(1);
+        exit_on_start_failure(1);
     }
     LOG(INFO) << process_name << " start step " << start_step++ << ": start heartbeat server successfully";
 
