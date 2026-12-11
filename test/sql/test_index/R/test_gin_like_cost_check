@@ -40,6 +40,10 @@ shell: ${mysql_cmd} -Ne "select value from information_schema.be_configs where n
 0
 saved
 -- !result
+CLEANUP {
+shell: if [ -s /tmp/test_gin_like_cost_check_${uuid0}.ratio ]; then ${mysql_cmd} -e "update information_schema.be_configs set value = '$(cat /tmp/test_gin_like_cost_check_${uuid0}.ratio)' where name = 'gin_like_max_dict_entries_ratio'"; fi; rm -f /tmp/test_gin_like_cost_check_${uuid0}.ratio
+} END CLEANUP
+
 update information_schema.be_configs set value = '0' where name = 'gin_like_max_dict_entries_ratio';
 -- result:
 -- !result
@@ -120,11 +124,6 @@ SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%common%';
 SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%rare%';
 -- result:
 200	200600
--- !result
-shell: ${mysql_cmd} -e "update information_schema.be_configs set value = '$(cat /tmp/test_gin_like_cost_check_${uuid0}.ratio)' where name = 'gin_like_max_dict_entries_ratio'" && rm -f /tmp/test_gin_like_cost_check_${uuid0}.ratio && echo restored
--- result:
-0
-restored
 -- !result
 SET enable_gin_filter = false;
 -- result:

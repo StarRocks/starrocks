@@ -27,8 +27,11 @@ SET cbo_enable_low_cardinality_optimize = false;
 -- profile readable by get_query_profile() as soon as the query returns
 SET enable_profile = true;
 SET enable_async_profile = false;
--- the ratio the cluster has, restored at the end
+-- the ratio the cluster has, restored by the CLEANUP block below, whether the case passes or fails
 shell: ${mysql_cmd} -Ne "select value from information_schema.be_configs where name = 'gin_like_max_dict_entries_ratio' limit 1" > /tmp/test_gin_like_cost_check_${uuid0}.ratio && echo saved
+CLEANUP {
+shell: if [ -s /tmp/test_gin_like_cost_check_${uuid0}.ratio ]; then ${mysql_cmd} -e "update information_schema.be_configs set value = '$(cat /tmp/test_gin_like_cost_check_${uuid0}.ratio)' where name = 'gin_like_max_dict_entries_ratio'"; fi; rm -f /tmp/test_gin_like_cost_check_${uuid0}.ratio
+} END CLEANUP
 
 update information_schema.be_configs set value = '0' where name = 'gin_like_max_dict_entries_ratio';
 SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%common%';
@@ -55,7 +58,6 @@ SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v MATCH '%common%';
 update information_schema.be_configs set value = '0.01' where name = 'gin_like_max_dict_entries_ratio';
 SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%common%';
 SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%rare%';
-shell: ${mysql_cmd} -e "update information_schema.be_configs set value = '$(cat /tmp/test_gin_like_cost_check_${uuid0}.ratio)' where name = 'gin_like_max_dict_entries_ratio'" && rm -f /tmp/test_gin_like_cost_check_${uuid0}.ratio && echo restored
 
 SET enable_gin_filter = false;
 SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%common%';
