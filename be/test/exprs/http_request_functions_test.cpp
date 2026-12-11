@@ -1283,6 +1283,14 @@ TEST_F(HttpRequestFunctionsTest, isValidJsonMalformedTest) {
     EXPECT_FALSE(is_valid_json("{\"x\": 1}, \"status\": 999"));
 }
 
+// Integers beyond 64 bits are valid JSON and are accepted by the JSON type, so such a body stays JSON
+TEST_F(HttpRequestFunctionsTest, isValidJsonBigIntegerTest) {
+    EXPECT_TRUE(is_valid_json("{\"id\": 18446744073709551616, \"ok\": true}"));
+    EXPECT_TRUE(is_valid_json("[-9223372036854775809, 123456789012345678901234567890]"));
+    EXPECT_EQ(R"({"status": 200, "body": {"id": 18446744073709551616, "ok": true}})",
+              build_json_response(200, "{\"id\": 18446744073709551616, \"ok\": true}"));
+}
+
 // A malformed JSON body is returned as an escaped string, so the result stays valid JSON
 TEST_F(HttpRequestFunctionsTest, buildJsonResponseMalformedJsonBodyTest) {
     EXPECT_EQ(R"({"status": 200, "body": "{\"a\": }"})", build_json_response(200, "{\"a\": }"));
