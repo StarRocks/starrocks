@@ -732,9 +732,13 @@ bool VariantValue::get_object_field_values(const VariantMetadata& metadata, cons
         // No fields at all: every key is absent.
         return true;
     }
-    if (info.num_elements <= kSmallObjectScanLimit) {
-        // A tiny object: its field-id list is shorter than the dictionary-sized position table, so reuse the
-        // per-key lookup. It maps missing keys and lookup errors to the same empty value as the batched path.
+    const uint32_t dict_sz = metadata.dict_size();
+    // The position table is sized by the dictionary, so it lives on the stack and stays small. A small object, a
+    // narrow projection, or a large dictionary takes the per-key lookup instead: it maps missing keys and lookup
+    // errors to the same empty value as the batched path.
+    constexpr size_t kMaxStackDictionary = 256;
+    if (info.num_elements <= kSmallObjectScanLimit || num_keys <= kSmallObjectScanLimit ||
+        dict_sz == 0 || dict_sz > kMaxStackDictionary) {
         for (size_t k = 0; k < num_keys; k++) {
             auto value = get_object_by_key(metadata, keys[k]);
             if (value.ok()) {
@@ -743,24 +747,12 @@ bool VariantValue::get_object_field_values(const VariantMetadata& metadata, cons
         }
         return true;
     }
-    const uint32_t dict_sz = metadata.dict_size();
 
     // Map a dictionary index to the first object field that carries it. Scanning the field ids once here replaces a
     // full field-id scan for every key.
     constexpr uint32_t kNoPosition = std::numeric_limits<uint32_t>::max();
-    // A small object (the common case) indexes its field ids on the stack: this runs once per row and a heap
-    // allocation here would dominate narrow struct casts.
-    constexpr size_t kMaxStackDictionary = 256;
-    uint32_t stack_positions[kMaxStackDictionary];
-    std::vector<uint32_t> heap_positions;
-    uint32_t* id_to_position;
-    if (dict_sz <= kMaxStackDictionary) {
-        id_to_position = stack_positions;
-        std::fill(id_to_position, id_to_position + dict_sz, kNoPosition);
-    } else {
-        heap_positions.assign(dict_sz, kNoPosition);
-        id_to_position = heap_positions.data();
-    }
+    uint32_t id_to_position[kMaxStackDictionary];
+    std::fill(id_to_position, id_to_position + dict_sz, kNoPosition);
     {
         const char* id_base = _value.data() + info.id_start_offset;
 #define INDEX_FIELD_IDS(sz)                                                                            \
