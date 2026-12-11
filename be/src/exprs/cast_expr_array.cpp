@@ -354,21 +354,16 @@ StatusOr<ColumnPtr> CastVariantToArray::evaluate_checked(ExprContext* context, C
             rows.push_back(variant->as_ref());
             continue;
         }
-        // A rebuilt row can carry values this cast does not read; keep only the elements so the full row is
-        // released with variant_buffer.
+        // The row is expanded into element views later; keep it whole so the elements share its buffer and its
+        // decoded dictionary instead of owning a dictionary copy each.
         const VariantValue& value = variant->get_value();
         if (value.is_null() || value.type() != VariantType::ARRAY) {
             row_nulls->append(1);
             rows.push_back_placeholder();
             continue;
         }
-        ASSIGN_OR_RETURN(const auto array_info, value.get_array_info());
-        rows.push_back_rebuilt(array_info.num_elements);
-        for (uint32_t element_idx = 0; element_idx < array_info.num_elements; ++element_idx) {
-            ASSIGN_OR_RETURN(VariantValue element, value.get_element_at_index(variant->get_metadata(), element_idx));
-            rows.set_rebuilt_value(i, element_idx, VariantRowValue::from_variant(variant->get_metadata(), element));
-        }
         row_nulls->append(0);
+        rows.push_back_owned_row(std::move(variant_buffer));
     }
 
     // A nullable input type keeps a nullable output type even when this batch holds no NULL row.
@@ -438,6 +433,11 @@ StatusOr<ColumnPtr> CastVariantToArray::evaluate_from_rows(ExprContext* context,
         }
         const VariantMetadata& metadata = row_ref.get_metadata();
         ASSIGN_OR_RETURN(const auto array_info, value.get_array_info());
+        if (elements_as_views && array_info.num_elements > 0) {
+            // Element views copy this metadata; decode its dictionary once so they share the index instead of
+            // every element building its own.
+            (void)metadata.ensure_lookup_index();
+        }
         for (uint32_t j = 0; j < array_info.num_elements; ++j) {
             ASSIGN_OR_RETURN(VariantValue element_variant, value.get_element_at_index(metadata, j));
             if (elements_as_views) {

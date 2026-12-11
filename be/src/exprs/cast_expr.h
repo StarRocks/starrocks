@@ -222,6 +222,7 @@ public:
 
     void reserve(size_t n) {
         _rows.reserve(n);
+        _owned_rows.reserve(n);
         _rebuilt_begin.reserve(n);
         _rebuilt_count.reserve(n);
     }
@@ -235,6 +236,16 @@ public:
 
     void push_back(const VariantRowRef& row) {
         _rows.push_back(row);
+        _rebuilt_begin.push_back(-1);
+        _rebuilt_count.push_back(0);
+    }
+
+    // A rebuilt row kept whole: the cast needs the row's own value (an array it expands into element views), so the
+    // row owns its buffer and `operator[]` exposes a view of it. This is not one of the field-slot rebuilt rows
+    // below.
+    void push_back_owned_row(VariantRowValue&& row) {
+        _owned_rows.push_back(std::make_unique<VariantRowValue>(std::move(row)));
+        _rows.push_back(_owned_rows.back()->as_ref());
         _rebuilt_begin.push_back(-1);
         _rebuilt_count.push_back(0);
     }
@@ -267,6 +278,8 @@ public:
 
 private:
     std::vector<VariantRowRef> _rows;
+    // Stable: unique_ptr keeps an owned whole row in place when the vector grows.
+    std::vector<std::unique_ptr<VariantRowValue>> _owned_rows;
     // Per row: the base slot of its owned sub-values in _rebuilt_values, or -1 for a borrowed row.
     std::vector<int32_t> _rebuilt_begin;
     std::vector<uint32_t> _rebuilt_count;

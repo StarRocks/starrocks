@@ -143,6 +143,9 @@ public:
     // return the field name for the index
     StatusOr<std::string_view> get_key(uint32_t index) const;
 
+    // Decode and cache the dictionary index so copies of this metadata share it instead of each building its own.
+    Status ensure_lookup_index() const { return _build_lookup_index(); }
+
     // return the metadata raw string view
     std::string_view raw() const { return _metadata; }
 

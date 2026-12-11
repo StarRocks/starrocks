@@ -3788,6 +3788,43 @@ TEST_F(VectorizedCastExprTest, root_typed_only_array_cast_from_variant) {
     ASSERT_EQ("[[1,2], NULL]", result->debug_string());
 }
 
+// An ARRAY<STRUCT<...>> cast over a shredded variant column: the elements are views of the base payload and share
+// its decoded dictionary. (A rebuilt array root cannot carry an object-path overlay, so this path is always
+// borrowed; the rebuilt array path is covered by the root typed-only ARRAY<INT> case.)
+TEST_F(VectorizedCastExprTest, variant_cast_shredded_array_of_struct_rows) {
+    const std::vector<std::string> remains = {
+            R"([{"a":1,"b":2},{"a":3,"b":4}])",
+            R"([{"a":5,"b":6}])",
+    };
+    auto metadata = BinaryColumn::create();
+    auto remain = BinaryColumn::create();
+    for (const auto& json : remains) {
+        VariantRowValue row = make_variant_row_from_json(json);
+        auto row_metadata = row.get_metadata().raw();
+        auto row_value = row.get_value().raw();
+        metadata->append(Slice(row_metadata.data(), row_metadata.size()));
+        remain->append(Slice(row_value.data(), row_value.size()));
+    }
+    auto typed_a = NullableColumn::create(Int64Column::create(), NullColumn::create());
+    typed_a->append_nulls(2);
+    MutableColumns typed;
+    typed.emplace_back(std::move(typed_a));
+    auto variants = VariantColumn::create();
+    variants->set_shredded_columns({"a"}, {TYPE_BIGINT_DESC}, std::move(typed), std::move(metadata), std::move(remain));
+
+    VariantRowRef ref;
+    ASSERT_TRUE(variants->try_get_row_ref(0, &ref));
+    ASSERT_TRUE(variants->try_get_row_ref(1, &ref));
+
+    ColumnPtr input = std::move(variants);
+    TypeDescriptor element_type = TypeDescriptor::create_struct_type({"a", "b"}, {TYPE_BIGINT_DESC, TYPE_BIGINT_DESC});
+    TypeDescriptor array_type = TypeDescriptor::create_array_type(element_type);
+    auto result = cast_from_variant(array_type.to_thrift(), input);
+    ASSERT_EQ(2, result->size());
+    EXPECT_EQ("[{a:1,b:2},{a:3,b:4}]", result->debug_item(0));
+    EXPECT_EQ("[{a:5,b:6}]", result->debug_item(1));
+}
+
 // Verifies base_shredded root scalar keeps cast semantics equivalent to typed-only on same/different target types.
 TEST_F(VectorizedCastExprTest, base_shredded_root_scalar_cast_from_variant) {
     auto variant_col = make_base_shredded_root_bigint_variant_column({7, 0, -3}, {0, 1, 0});
