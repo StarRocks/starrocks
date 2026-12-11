@@ -3665,6 +3665,55 @@ TEST_F(VectorizedCastExprTest, variant_cast_shredded_rows_to_struct) {
 }
 
 // In throw mode a field value that cannot be cast fails the struct cast with the generic cast's error.
+// Rebuilt (shredded) rows are released after their selected fields are copied out. Their nested struct and array
+// fields must still be read with the metadata of the owned field value, not with the rebuilt row's empty
+// placeholder metadata.
+TEST_F(VectorizedCastExprTest, variant_cast_shredded_rebuilt_rows_resolve_nested_fields) {
+    const std::string big(64 * 1024, 'x');
+    const std::vector<std::string> remains = {
+            R"({"b":{"x":1},"arr":[{"y":7}],"big":")" + big + R"("})",
+            R"({"b":{"x":2},"arr":[{"y":8}]})",
+            R"({"b":{"x":3},"arr":[{"y":9}]})",
+    };
+    auto metadata = BinaryColumn::create();
+    auto remain = BinaryColumn::create();
+    for (const auto& json : remains) {
+        VariantRowValue row = make_variant_row_from_json(json);
+        auto row_metadata = row.get_metadata().raw();
+        auto row_value = row.get_value().raw();
+        metadata->append(Slice(row_metadata.data(), row_metadata.size()));
+        remain->append(Slice(row_value.data(), row_value.size()));
+    }
+    auto typed_a = NullableColumn::create(Int64Column::create(), NullColumn::create());
+    typed_a->append_datum(Datum(int64_t(10)));
+    typed_a->append_nulls(1);
+    typed_a->append_datum(Datum(int64_t(30)));
+    MutableColumns typed;
+    typed.emplace_back(std::move(typed_a));
+    auto variants = VariantColumn::create();
+    variants->set_shredded_columns({"a"}, {TYPE_BIGINT_DESC}, std::move(typed), std::move(metadata), std::move(remain));
+
+    // Rows 0 and 2 must be rebuilt; row 1 can be viewed in place.
+    VariantRowRef ref;
+    ASSERT_FALSE(variants->try_get_row_ref(0, &ref));
+    ASSERT_TRUE(variants->try_get_row_ref(1, &ref));
+    ASSERT_FALSE(variants->try_get_row_ref(2, &ref));
+
+    ColumnPtr input = std::move(variants);
+    TypeDescriptor type = TypeDescriptor::create_struct_type(
+            {"a", "b", "arr"},
+            {TYPE_BIGINT_DESC, TypeDescriptor::create_struct_type({"x"}, {TYPE_INT_DESC}),
+             TypeDescriptor::create_array_type(TypeDescriptor::create_struct_type({"y"}, {TYPE_INT_DESC}))});
+    auto result = cast_from_variant(type.to_thrift(), input);
+    ASSERT_EQ(3, result->size());
+    for (size_t row = 0; row < 3; ++row) {
+        EXPECT_FALSE(result->is_null(row)) << "row " << row;
+    }
+    EXPECT_EQ("{a:10,b:{x:1},arr:[{y:7}]}", result->debug_item(0));
+    EXPECT_EQ("{a:NULL,b:{x:2},arr:[{y:8}]}", result->debug_item(1));
+    EXPECT_EQ("{a:30,b:{x:3},arr:[{y:9}]}", result->debug_item(2));
+}
+
 TEST_F(VectorizedCastExprTest, variant_cast_to_struct_throw_mode_matches_generic_cast) {
     for (const auto& [type, value] : std::vector<std::pair<TypeDescriptor, std::string>>{
                  {TYPE_INT_DESC, R"("bad")"},

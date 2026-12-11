@@ -165,16 +165,8 @@ struct ResolvedObjectFields {
 
     // Returns false when the object has no such key.
     bool get(size_t row, size_t field_idx, VariantRowRef* out) const {
-        if (!values.empty()) {
-            const VariantValue& value = values[row * field_size + field_idx];
-            if (value.raw().data() == VariantValue::kEmptyValue.data()) {
-                return false;
-            }
-            *out = VariantRowRef::from_variant(rows[row].get_metadata(), value);
-            return true;
-        }
-        // On demand, so a huge element batch does not hold a row x field matrix. A rebuilt row owns the selected
-        // fields it needs; a borrowed row is seeked field by field like the generic cast does.
+        // A rebuilt row has no value of its own: the placeholder in `rows` carries an empty dictionary, so its
+        // selected fields must come from the owned copies, which keep the metadata a nested child cast needs.
         if (rows.is_rebuilt(row)) {
             const VariantRowValue* value = rows.rebuilt_value(row, field_idx);
             if (value == nullptr) {
@@ -183,6 +175,16 @@ struct ResolvedObjectFields {
             *out = value->as_ref();
             return true;
         }
+        if (!values.empty()) {
+            const VariantValue& value = values[row * field_size + field_idx];
+            if (value.raw().data() == VariantValue::kEmptyValue.data()) {
+                return false;
+            }
+            *out = VariantRowRef::from_variant(rows[row].get_metadata(), value);
+            return true;
+        }
+        // On demand, so a huge element batch does not hold a row x field matrix. A borrowed row is seeked field by
+        // field like the generic cast does.
         auto field = VariantPath::seek_view(rows[row], paths[field_idx]);
         if (!field.ok()) {
             return false;
@@ -352,15 +354,8 @@ StatusOr<ColumnPtr> CastVariantToStruct::evaluate_from_rows(ExprContext* context
         const std::vector<std::string_view> field_keys = variant_field_keys(_variant_paths);
         std::vector<VariantValue> row_values;
         for (size_t row = 0; row < num_rows; row++) {
-            if (is_null_row[row]) {
-                continue;
-            }
-            if (rows.is_rebuilt(row)) {
-                for (size_t field_idx = 0; field_idx < field_size; field_idx++) {
-                    if (const VariantRowValue* value = rows.rebuilt_value(row, field_idx); value != nullptr) {
-                        resolved[row * field_size + field_idx] = value->get_value();
-                    }
-                }
+            // A rebuilt row keeps its selected fields as owned values; `get()` reads them before this matrix.
+            if (is_null_row[row] || rows.is_rebuilt(row)) {
                 continue;
             }
             rows[row].get_value().get_object_field_values(rows[row].get_metadata(), field_keys, &row_values);

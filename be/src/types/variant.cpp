@@ -699,6 +699,9 @@ StatusOr<VariantValue> VariantValue::get_object_by_key(const VariantMetadata& me
     return get_object_field_at_index(static_cast<uint32_t>(field_index));
 }
 
+// Objects with at most this many fields are cheaper to look up key by key than to index against the dictionary.
+static constexpr uint32_t kSmallObjectScanLimit = 4;
+
 bool VariantValue::get_object_field_values(const VariantMetadata& metadata, const std::vector<std::string_view>& keys,
                                            std::vector<VariantValue>* values) const {
     const size_t num_keys = keys.size();
@@ -709,6 +712,21 @@ bool VariantValue::get_object_field_values(const VariantMetadata& metadata, cons
         return false;
     }
     const VariantObjectInfo& info = info_status.value();
+    if (info.num_elements == 0) {
+        // No fields at all: every key is absent.
+        return true;
+    }
+    if (info.num_elements <= kSmallObjectScanLimit) {
+        // A tiny object: its field-id list is shorter than the dictionary-sized position table, so reuse the
+        // per-key lookup. It maps missing keys and lookup errors to the same empty value as the batched path.
+        for (size_t k = 0; k < num_keys; k++) {
+            auto value = get_object_by_key(metadata, keys[k]);
+            if (value.ok()) {
+                (*values)[k] = std::move(value).value();
+            }
+        }
+        return true;
+    }
     const uint32_t dict_sz = metadata.dict_size();
 
     // Map a dictionary index to the first object field that carries it. Scanning the field ids once here replaces a
@@ -722,11 +740,11 @@ bool VariantValue::get_object_field_values(const VariantMetadata& metadata, cons
     uint32_t* id_to_position;
     if (dict_sz <= kMaxStackDictionary) {
         id_to_position = stack_positions;
+        std::fill(id_to_position, id_to_position + dict_sz, kNoPosition);
     } else {
         heap_positions.assign(dict_sz, kNoPosition);
         id_to_position = heap_positions.data();
     }
-    std::fill(id_to_position, id_to_position + dict_sz, kNoPosition);
     {
         const char* id_base = _value.data() + info.id_start_offset;
 #define INDEX_FIELD_IDS(sz)                                                                            \
