@@ -5,7 +5,7 @@ create database db_${uuid0};
 use db_${uuid0};
 -- result:
 -- !result
-shell: ${storage_cli} mkdir -p ${storage_root}/test_files/empty_file/${uuid0} > /dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_files/empty_file/${uuid0} > /dev/null
 -- result:
 0
 

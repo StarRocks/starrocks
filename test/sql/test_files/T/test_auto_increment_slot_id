@@ -12,7 +12,7 @@ PROPERTIES (
 "replication_num" = "1"
 );
 
-shell: ${storage_cli} mkdir -p ${storage_root}/test_files/csv_format/${uuid0} > /dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_files/csv_format/${uuid0} > /dev/null
 shell: ${storage_cli} cp --force ./sql/test_files/csv_format/test_auto_increment_incorrect_slot_id.csv ${storage_root}/test_files/csv_format/${uuid0}/ > /dev/null
 
 insert into t_incorrect_slot_id(val) SELECT $1 as val FROM FILES(

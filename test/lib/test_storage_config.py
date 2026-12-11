@@ -36,7 +36,7 @@ class StorageConfigTest(unittest.TestCase):
             endpoint="http://oss.example.com/", region="cn-test",
         )
         self.assertEqual("oss://ci-bucket", cfg.root)
-        self.assertEqual("ossutil64", cfg.cli)
+        self.assertTrue(cfg.cli.endswith(os.path.join("bin", "storage-cli")))
         self.assertEqual("AK", cfg.catalog_props["aws.s3.access_key"])
         self.assertEqual("SK", cfg.catalog_props["aws.s3.secret_key"])
         self.assertEqual("http://oss.example.com/", cfg.catalog_props["aws.s3.endpoint"])

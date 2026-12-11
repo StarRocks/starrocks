@@ -262,6 +262,12 @@ def main(argv):
     if backend == "oss":
         if shutil.which("ossutil64") is None:
             return _die("storage-cli: ossutil64 not found")
+        if argv[0] == "mkdir":
+            # ossutil64 mkdir has no -p and can fail for an existing prefix;
+            # mkdir is best-effort, so drop -p and ignore the exit code.
+            args = [arg for arg in argv[1:] if arg not in ("-p", "--parents")]
+            _run(["ossutil64", "mkdir"] + args)
+            return 0
         return _run(["ossutil64"] + argv)
     if backend == "local":
         return _main_local(argv[0], argv[1:])

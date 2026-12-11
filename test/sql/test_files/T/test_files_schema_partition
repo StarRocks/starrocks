@@ -3,7 +3,7 @@
 create database db_${uuid0};
 use db_${uuid0};
 
-shell: ${storage_cli} mkdir -p ${storage_root}/test_files/parquet_format/${uuid0}/dt=2026-04-21/region=us/ > /dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_files/parquet_format/${uuid0}/dt=2026-04-21/region=us/ > /dev/null
 shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/basic_type.parquet ${storage_root}/test_files/parquet_format/${uuid0}/dt=2026-04-21/region=us/ > /dev/null
 
 -- Compatible case: schema columns lead, path columns trail

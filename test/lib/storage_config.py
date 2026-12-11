@@ -22,7 +22,7 @@ unit-tested without cup, a driver or a cluster.
 
 CI keeps ``object_store_type=oss``:
   ${storage_root} -> oss://<bucket>
-  ${storage_cli}  -> ossutil64
+  ${storage_cli}  -> bin/storage-cli (delegates to ossutil64)
   catalog_props   -> aws.s3.* credentials
 
 Local runs flip it to s3/minio/local and reuse the same test files.
@@ -83,8 +83,10 @@ def resolve(backend="oss", bucket="", access_key="", secret_key="", endpoint="",
         sql_props = ", ".join('"%s" = "%s"' % (key, value) for key, value in props.items())
 
     # `${storage_cli}` is interpolated into a `shell:` command, so a checkout
-    # path containing spaces has to stay a single shell word.
-    cli = "ossutil64" if backend == "oss" else shlex.quote(_shim_path())
+    # path containing spaces has to stay a single shell word. Every backend
+    # goes through the shim; for oss it delegates to ossutil64 and makes
+    # mkdir best-effort, so a case never has to check mkdir's exit code.
+    cli = shlex.quote(_shim_path())
     env = {
         "STORAGE_TYPE": backend,
         "STORAGE_ROOT": root,
