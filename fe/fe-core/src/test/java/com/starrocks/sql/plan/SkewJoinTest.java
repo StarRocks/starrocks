@@ -403,9 +403,6 @@ public class SkewJoinTest extends PlanTestBase {
     }
 
     @Test
-<<<<<<< HEAD
-    void testSkewJoinWithMcvOnlySkewByStats() throws Exception {
-=======
     void testSkewJoinDoesNotSaltNullSafeKey() throws Exception {
         // A NULL key gets a random salt on the skew side but 0 on the other side, so salting a null-safe
         // (<=>) key loses the NULL-keyed rows the join must return
@@ -437,7 +434,7 @@ public class SkewJoinTest extends PlanTestBase {
             connectContext.getSessionVariable().setEnableStatsToOptimizeSkewJoin(true);
             connectContext.getSessionVariable().setEnableOptimizerSkewJoinOptimizeV1(true);
 
-            // the same join with = is salted (see testSkewJoinWithNullOnlySkewAndMcvSkew)
+            // the same join with = is salted (see testSkewJoinWithMcvOnlySkewByStats)
             String plan = getFragmentPlan("select * from t0 join t1 on t0.v1 <=> t1.v4");
             assertNotContains(plan, "rand_col");
             assertContains(plan, "equal join conjunct: 1: v1 <=> 4: v4");
@@ -461,8 +458,7 @@ public class SkewJoinTest extends PlanTestBase {
     }
 
     @Test
-    void testSkewJoinWithNullOnlySkewAndMcvSkew() throws Exception {
->>>>>>> 6fff2e0 ([BugFix] Do not salt a null-safe join key in the skew join rewrite (backport #86402) (#86425))
+    void testSkewJoinWithMcvOnlySkewByStats() throws Exception {
         final var oldStatisticsStorage = connectContext.getGlobalStateMgr().getStatisticStorage();
         final double oldThreshold = connectContext.getSessionVariable().getSkewJoinDataSkewThreshold();
         final boolean oldEnableStats = connectContext.getSessionVariable().isEnableStatsToOptimizeSkewJoin();
