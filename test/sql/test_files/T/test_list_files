@@ -1,6 +1,6 @@
 -- name: test_list_files
 
-shell: ${storage_cli} mkdir ${storage_root}/test_files/list_files/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir -p ${storage_root}/test_files/list_files/${uuid0} > /dev/null
 shell: ${storage_cli} cp --force ./sql/test_files/csv_format/basic1.csv ${storage_root}/test_files/list_files/${uuid0}/ > /dev/null
 shell: ${storage_cli} cp --force ./sql/test_files/csv_format/basic2.csv ${storage_root}/test_files/list_files/${uuid0}/ > /dev/null
 
@@ -18,13 +18,13 @@ select path, size, is_dir from files(
     ${storage_props});
 
 -- test list recursively
-shell: ${storage_cli} mkdir ${storage_root}/test_files/list_files/${uuid0}/parquet >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir -p ${storage_root}/test_files/list_files/${uuid0}/parquet > /dev/null
 shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/basic_type.parquet ${storage_root}/test_files/list_files/${uuid0}/parquet/ > /dev/null
 
-shell: ${storage_cli} mkdir ${storage_root}/test_files/list_files/${uuid0}/orc0 >/dev/null || echo "exit 0" >/dev/null
-shell: ${storage_cli} mkdir ${storage_root}/test_files/list_files/${uuid0}/orc0/orc1 >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir -p ${storage_root}/test_files/list_files/${uuid0}/orc0 > /dev/null
+shell: ${storage_cli} mkdir -p ${storage_root}/test_files/list_files/${uuid0}/orc0/orc1 > /dev/null
 shell: ${storage_cli} cp --force ./sql/test_files/orc_format/basic_type.orc ${storage_root}/test_files/list_files/${uuid0}/orc0/orc1/ > /dev/null
-shell: ${storage_cli} mkdir ${storage_root}/test_files/list_files/${uuid0}/orc1 >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir -p ${storage_root}/test_files/list_files/${uuid0}/orc1 > /dev/null
 shell: ${storage_cli} cp --force ./sql/test_files/orc_format/basic_type.orc ${storage_root}/test_files/list_files/${uuid0}/orc1/ > /dev/null
 
 select path, size, is_dir from files(

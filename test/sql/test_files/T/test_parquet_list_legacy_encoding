@@ -3,7 +3,7 @@
 create database db_${uuid0};
 use db_${uuid0};
 
-shell: ${storage_cli} mkdir ${storage_root}/test_files/parquet_format/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir -p ${storage_root}/test_files/parquet_format/${uuid0} > /dev/null
 shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/list_legacy_encoding.parquet ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
 shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/list_legacy_encoding_nested.parquet ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
 shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/list_legacy_encoding_complex.parquet ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
