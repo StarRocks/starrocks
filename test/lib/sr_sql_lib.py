@@ -259,7 +259,6 @@ class StarrocksSQLApiLib(object):
         # The connection other_fe: statements run on, opened by connect_other_fe.
         self.other_fe_lib = None
         self.other_fe_endpoint = None
-        self.other_fe_skipped = False
         self._other_fe_session = None
         self.be_num = 0
         self.mysql_host = ""
@@ -777,29 +776,32 @@ class StarrocksSQLApiLib(object):
         """Open the connection other_fe: statements run on; one per case, closed in tearDown.
 
         The FE is an alive non-leader other than the one the case's connection is on: writes run on the
-        leader, so only a non-leader read shows another FE's stale state. A cluster with one FE skips
-        the case. A cluster that lists more than one FE but has no other alive, or whose only other
-        alive FE is the leader, fails it. Once connected, the FE the connection actually landed on is
-        checked the same way, so a wrong pick fails the case instead of passing on a read that never
-        left the leader or the case's own FE.
+        leader, so only a non-leader read shows another FE's stale state. A cluster that lists more than one
+        FE but has no other alive, or whose only other alive FE is the leader, fails the case. Once
+        connected, the FE the connection actually landed on is checked the same way, so a wrong pick fails
+        the case instead of passing on a read that never left the leader or the case's own FE.
+
+        With no other FE to reach (one FE, or FEs that SHOW FRONTENDS gives the case FE's address), the
+        statements run on the case's own FE: the case and its R file are still checked, nothing across
+        FEs is, and the log says so.
         """
         if self.other_fe_lib is not None:
             return
 
         frontends = self.list_frontends()
-        if len(frontends) < 2:
-            self.other_fe_skipped = True
-            raise SkipTest("other_fe: needs a second FE, the cluster has one")
-
         mine = self._frontend_of_case(frontends)
         others = [fe for fe in frontends if fe["name"] != mine["name"]]
         # SHOW FRONTENDS gives every FE on the leader's host the leader's query port: such an FE
         # cannot be reached at the address its row gives.
         reachable = [fe for fe in others if not self._same_address(fe, mine)]
         if not reachable:
-            self.other_fe_skipped = True
-            raise SkipTest("other_fe: every other FE SHOW FRONTENDS lists looks like %s:%s; FEs sharing an IP "
-                           "cannot be told apart" % (mine["host"], mine["port"]))
+            landed = self._open_other_fe(self.mysql_host, self.mysql_port, frontends, mine, own=True)
+            why = "the cluster has one FE" if not others else \
+                "every other FE SHOW FRONTENDS lists looks like %s:%s" % (mine["host"], mine["port"])
+            self_print("[OTHER_FE] none: %s; other_fe: statements run on the case's own FE %s (%s) and check "
+                       "nothing across FEs" % (why, landed["name"], landed["role"]),
+                       color=ColorEnum.YELLOW, logout=True)
+            return
 
         alive = [fe for fe in reachable if fe["alive"]]
         tools.assert_true(len(alive) > 0, "other_fe: no FE other than %s (the case's) is alive: %s"
@@ -809,36 +811,44 @@ class StarrocksSQLApiLib(object):
         tools.assert_true(len(candidates) > 0, "other_fe: the only other alive FE is the leader, a read there "
                           "never shows another FE's stale state; point [cluster] at the leader: %s" % frontends)
         target = candidates[0]
-
-        lib = MysqlLib()
-        lib.connect({"host": target["host"], "port": target["port"], "user": self.mysql_user,
-                     "password": self.mysql_password})
-        try:
-            landed = self._frontend_of_connection(lib, frontends)
-            tools.assert_true(landed["role"] != "LEADER", "other_fe: the connection to %s:%s landed on the "
-                              "leader %s" % (target["host"], target["port"], landed["name"]))
-            tools.assert_true(landed["name"] != mine["name"], "other_fe: the connection to %s:%s landed on the "
-                              "case's own FE %s" % (target["host"], target["port"], landed["name"]))
-            for variable in DEFAULT_SESSION_VARIABLES:
-                self.execute_sql("SET %s" % variable, lib=lib)
-        except Exception:
-            lib.close()
-            raise
-
-        self.other_fe_lib, self.other_fe_endpoint, self._other_fe_session = lib, landed, None
+        landed = self._open_other_fe(target["host"], target["port"], frontends, mine, own=False)
         self_print("[OTHER_FE] %s:%s (%s, %s); the case is on %s (%s)"
                    % (landed["host"], landed["port"], landed["role"], landed["name"], mine["name"], mine["role"]),
                    color=ColorEnum.CYAN, logout=True)
 
-    def run_case_cleanup(self, statements):
-        """Run a case's CLEANUP statements, each on its own; an error is logged, not raised.
+    def _open_other_fe(self, host, port, frontends, mine, own) -> Dict:
+        """Connect other_fe: to host:port and return the SHOW FRONTENDS row of the FE it landed on.
 
-        Not for a case skipped for want of a second FE: it ran nothing, so its CLEANUP would undo a
-        setup that never happened (e.g. restore an FE config another case may be relying on).
+        The FE must be the case's own if `own`, else neither the leader nor the case's own. The
+        connection then keeps its reads there: a non-leader forwards a query to the leader when
+        follower_query_forward_mode is 'leader' (it can be set globally) or when its replay lags behind
+        (GlobalStateMgr.canRead), and the read would pass without running on the FE it is meant for.
         """
-        if self.other_fe_skipped:
-            log.info("CLEANUP not run: the case was skipped for want of a second FE")
-            return
+        lib = MysqlLib()
+        lib.connect({"host": host, "port": port, "user": self.mysql_user, "password": self.mysql_password})
+        try:
+            landed = self._frontend_of_connection(lib, frontends)
+            if own:
+                tools.assert_true(landed["name"] == mine["name"], "other_fe: the connection to %s:%s, the "
+                                  "case's own FE %s, landed on %s" % (host, port, mine["name"], landed["name"]))
+            else:
+                tools.assert_true(landed["role"] != "LEADER", "other_fe: the connection to %s:%s landed on "
+                                  "the leader %s" % (host, port, landed["name"]))
+                tools.assert_true(landed["name"] != mine["name"], "other_fe: the connection to %s:%s landed "
+                                  "on the case's own FE %s" % (host, port, landed["name"]))
+            for variable in DEFAULT_SESSION_VARIABLES:
+                self.execute_sql("SET %s" % variable, lib=lib)
+            res = self.execute_sql("SET %s = 'follower'" % FOLLOWER_QUERY_FORWARD_MODE, lib=lib)
+            tools.assert_true(res["status"], "other_fe: cannot keep reads on %s: %s"
+                              % (landed["name"], str(res["msg"])))
+        except Exception:
+            lib.close()
+            raise
+        self.other_fe_lib, self.other_fe_endpoint, self._other_fe_session = lib, landed, None
+        return landed
+
+    def run_case_cleanup(self, statements):
+        """Run a case's CLEANUP statements, each on its own; an error is logged, not raised."""
         for stmt in statements or []:
             try:
                 self.execute_single_statement(stmt, -1, False)
@@ -2098,8 +2108,8 @@ class StarrocksSQLApiLib(object):
         self.connect_starrocks()
         exists = self.execute_sql("show databases like '%s'" % T_R_DB, True)
         if exists["status"] and not exists["result"]:
-            # The first saved case creates the db: none was saved when every case was skipped,
-            # e.g. @multi_fe cases on a cluster with one FE. Leave the R files as they are.
+            # The first saved case creates the db: none was saved when every case was skipped.
+            # Leave the R files as they are.
             self_print("No case result was recorded, R files are left unchanged", ColorEnum.YELLOW)
             self.close_starrocks()
             return

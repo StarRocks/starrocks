@@ -61,10 +61,13 @@ DEFAULT_SESSION_VARIABLES = [
 ]
 # The tag of a case that runs other_fe: statements; only such a case carries it.
 MULTI_FE_TAG = "multi_fe"
+# Whether a non-leader FE runs a query itself or forwards it to the leader. The other FE's connection
+# sets it to 'follower', so an other_fe: statement may not set it.
+FOLLOWER_QUERY_FORWARD_MODE = "follower_query_forward_mode"
 
 
-def statements_use_other_fe(statements) -> bool:
-    """Whether any statement of a case, including LOOP/CONCURRENCY/CLEANUP/SET_VAR blocks, is other_fe:."""
+def other_fe_statements(statements):
+    """The other_fe: statements of a case, prefix removed, including LOOP/CONCURRENCY/CLEANUP/SET_VAR blocks."""
     flat = []
     for each in statements or []:
         if isinstance(each, str):
@@ -81,24 +84,35 @@ def statements_use_other_fe(statements) -> bool:
         if stmt.startswith(UNCHECK_FLAG):
             stmt = stmt[len(UNCHECK_FLAG) :]
         if stmt.startswith(OTHER_FE_FLAG):
-            return True
-    return False
+            yield stmt[len(OTHER_FE_FLAG) :]
 
 
-def check_multi_fe_tag(file, name, tags, statements):
-    """Fail a case that runs other_fe: statements without the @multi_fe tag, or carries the tag without them.
+def statements_use_other_fe(statements) -> bool:
+    """Whether any statement of a case, including LOOP/CONCURRENCY/CLEANUP/SET_VAR blocks, is other_fe:."""
+    return any(True for _ in other_fe_statements(statements))
 
-    Untagged, the case is not picked by `-a multi_fe` and ends up in a file of one-FE cases; tagged with
-    no other_fe: statement, a one-FE case passes for a cross-FE check.
+
+def check_multi_fe_case(file, name, tags, statements):
+    """Fail a case that runs other_fe: statements without the @multi_fe tag, or carries the tag without them,
+    or sets follower_query_forward_mode in one.
+
+    Untagged, the case is not picked by `-a multi_fe`; tagged with no other_fe: statement, a one-FE case
+    passes for a cross-FE check. The variable keeps the other FE's reads on it: set to anything else, the
+    FE may forward them to the leader and the case passes without reading on the other FE.
     """
-    uses = statements_use_other_fe(statements)
+    on_other_fe = list(other_fe_statements(statements))
     tagged = MULTI_FE_TAG in (tags or [])
-    if uses and not tagged:
+    if on_other_fe and not tagged:
         raise AssertionError("case %s in %s runs other_fe: statements but is not tagged @%s"
                              % (name, file, MULTI_FE_TAG))
-    if tagged and not uses:
+    if tagged and not on_other_fe:
         raise AssertionError("case %s in %s is tagged @%s but runs no other_fe: statement"
                              % (name, file, MULTI_FE_TAG))
+    for stmt in on_other_fe:
+        if FOLLOWER_QUERY_FORWARD_MODE in stmt.lower():
+            raise AssertionError("case %s in %s sets %s in an other_fe: statement; the other FE's connection keeps "
+                                 "it 'follower' so that its reads are not forwarded to the leader: %s"
+                                 % (name, file, FOLLOWER_QUERY_FORWARD_MODE, stmt.strip()))
 
 
 def close_conn(conn, conn_type):
