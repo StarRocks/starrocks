@@ -620,11 +620,12 @@ struct ZoneMapUselessChecker {
                            [this](const auto& child) { return child.visit(*this); });
     }
 };
+constexpr ZoneMapUselessChecker is_zone_map_useless{};
 
 struct ZonemapPredicatesRewriterVisitor {
     template <CompoundNodeType ParentType>
     Status operator()(const PredicateColumnNode& node, PredicateCompoundNode<ParentType>& parent) const {
-        if (ZoneMapUselessChecker{}(node)) {
+        if (is_zone_map_useless(node)) {
             return Status::OK();
         }
         return ZonemapPredicatesRewriter::_rewrite_predicate(pool, node.col_pred(), parent);
@@ -632,7 +633,7 @@ struct ZonemapPredicatesRewriterVisitor {
 
     template <CompoundNodeType Type, CompoundNodeType ParentType>
     Status operator()(const PredicateCompoundNode<Type>& node, PredicateCompoundNode<ParentType>& parent) const {
-        if (ZoneMapUselessChecker{}(node)) {
+        if (is_zone_map_useless(node)) {
             return Status::OK();
         }
         PredicateCompoundNode<Type> new_node;
