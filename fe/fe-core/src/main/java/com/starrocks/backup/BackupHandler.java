@@ -117,11 +117,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Collectors;
 
 import static com.starrocks.scheduler.MVActiveChecker.MV_BACKUP_INACTIVE_REASON;
-<<<<<<< HEAD
-=======
 import static com.starrocks.server.CatalogMgr.ResourceMappingCatalog.isResourceMappingCatalog;
-import static com.starrocks.sql.analyzer.BackupRestoreAnalyzer.isIncrementalOrAutoMv;
->>>>>>> b6553ad ([BugFix] Roll back only the catalogs a cancelled restore changed (#86671))
 
 public class BackupHandler extends LeaderDaemon implements Writable, MemoryTrackable {
 
