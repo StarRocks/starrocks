@@ -26,6 +26,7 @@
 
 namespace starrocks {
 
+class ExprContext;
 class RuntimeState;
 class RuntimeProfile;
 
@@ -129,6 +130,12 @@ protected:
     std::atomic<bool> _reach_limit = false;
 
 private:
+    // Runtime IN filters that read a heavy-expression slot. The storage layer cannot evaluate them because
+    // the slot only exists once this ChunkSource has materialized the heavy expressions.
+    std::vector<ExprContext*> _heavy_expr_runtime_in_filters;
+    RuntimeProfile::Counter* _heavy_expr_rf_input_rows = nullptr;
+    RuntimeProfile::Counter* _heavy_expr_rf_output_rows = nullptr;
+
     // _scan_timer = _io_task_wait_timer + _io_task_exec_timer
     RuntimeProfile::Counter* _scan_timer = nullptr;
     RuntimeProfile::Counter* _io_task_wait_timer = nullptr;

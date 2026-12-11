@@ -24,6 +24,7 @@
 #include "exec/pipeline/scan/balanced_chunk_buffer.h"
 #include "exec/pipeline/scan/scan_operator.h"
 #include "exec/scan_node.h"
+#include "exprs/chunk_predicate_evaluator.h"
 #include "gutil/casts.h"
 #include "runtime/runtime_state.h"
 
@@ -43,6 +44,17 @@ Status ChunkSource::prepare(RuntimeState* state) {
     _scan_timer = ADD_TIMER(_runtime_profile, "ScanTime");
     _io_task_wait_timer = ADD_TIMER(_runtime_profile, "IOTaskWaitTime");
     _io_task_exec_timer = ADD_TIMER(_runtime_profile, "IOTaskExecTime");
+
+    auto* scan_node = down_cast<ScanOperatorFactory*>(_scan_op->get_factory())->scan_node();
+    for (auto* filter : _scan_op->runtime_in_filters()) {
+        if (scan_node->uses_heavy_expr_slot(filter)) {
+            _heavy_expr_runtime_in_filters.push_back(filter);
+        }
+    }
+    if (!_heavy_expr_runtime_in_filters.empty()) {
+        _heavy_expr_rf_input_rows = ADD_COUNTER(_runtime_profile, "HeavyExprRuntimeInFilterInputRows", TUnit::UNIT);
+        _heavy_expr_rf_output_rows = ADD_COUNTER(_runtime_profile, "HeavyExprRuntimeInFilterOutputRows", TUnit::UNIT);
+    }
     return Status::OK();
 }
 
@@ -114,6 +126,13 @@ Status ChunkSource::buffer_next_batch_chunks_blocking(RuntimeState* state, size_
                         col = NullableColumn::create(col, NullColumn::create(num_rows, 0));
                     }
                     chunk->append_column(std::move(col), slot_ids[k]);
+                }
+                // The heavy-expression slots exist from here on, so the runtime IN filters kept out of the
+                // storage layer can run now, on the IO thread and before the chunk takes up buffer space.
+                if (!_heavy_expr_runtime_in_filters.empty()) {
+                    COUNTER_UPDATE(_heavy_expr_rf_input_rows, chunk->num_rows());
+                    RETURN_IF_ERROR(ChunkPredicateEvaluator::eval_conjuncts(_heavy_expr_runtime_in_filters, chunk.get()));
+                    COUNTER_UPDATE(_heavy_expr_rf_output_rows, chunk->num_rows());
                 }
             }
             if (!_status.ok()) {
