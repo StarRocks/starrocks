@@ -396,7 +396,7 @@ FROM KAFKA
 
 | Avro    | StarRocks |
 | ------- | --------- |
-| nul     | NULL      |
+| null    | NULL      |
 | boolean | BOOLEAN   |
 | int     | INT       |
 | long    | BIGINT    |
