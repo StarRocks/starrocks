@@ -49,12 +49,12 @@ v4.1 起，存算分离集群支持大容量 Tablet：单个 Tablet 的导入（
 
 Tablet 内部的并行只发生在 Tablet 所在的那台机器上，无法跨机器。即便集群有很多空闲节点，一个 Tablet 的导入、Compaction 和扫描也只能由一个节点承担。由此得出两条约束：
 
-1. **单个 Tablet 不宜过大**：建议不超过 70 GB，否则单台机器会成为瓶颈。
+1. **单个 Tablet 不宜过大**：建议不超过 50 GB，否则单台机器会成为瓶颈。
 2. **Tablet 个数要和节点个数匹配**：Tablet 太少，部分节点无事可做，集群算力用不满。
 
 另一方面，Tablet 过多也有代价：元数据增多，查询、导入和 Compaction 的额外开销变大，延迟也更容易抖动。所以 v4.1 起新建表时，也不再建议沿用 1 GB 左右的分桶。
 
-即使不超过 70 GB，大 Tablet 也有代价，而且 Tablet 越大越明显：
+即使不超过 50 GB，大 Tablet 也有代价，而且 Tablet 越大越明显：
 
 - 大批量导入之后，Compaction 需要更长时间才能完成，因为单个 Tablet 每次 Compaction 要合并的数据更多。
 - 按分桶键过滤的查询只读一个 Tablet，延迟随 Tablet 大小增长。
@@ -62,7 +62,7 @@ Tablet 内部的并行只发生在 Tablet 所在的那台机器上，无法跨�
 
 ![单个 Tablet 大小的推荐区间](../_assets/best_practices/table_design_v41/tablet_size_range.svg)
 
-综合来看，单个 Tablet 一般推荐 **10 GB ~ 20 GB**。这个区间不是硬性要求：只要分桶数满足下文按集群规模的要求，1 GB ~ 10 GB 的 Tablet 也可以接受；20 GB ~ 70 GB 也能正常工作，但要承担上述代价。小于 1 GB 的 Tablet 会让 Tablet 数量过多，超过 70 GB 的 Tablet 会受限于单机，都应尽量避免。
+综合来看，单个 Tablet 一般推荐 **10 GB ~ 20 GB**。这个区间不是硬性要求：只要分桶数满足下文按集群规模的要求，1 GB ~ 10 GB 的 Tablet 也可以接受；20 GB ~ 50 GB 也能正常工作，但要承担上述代价。小于 1 GB 的 Tablet 会让 Tablet 数量过多，超过 50 GB 的 Tablet 会受限于单机，都应尽量避免。
 
 ### 分桶数至少为 CN 节点数的 2 倍
 
@@ -127,7 +127,7 @@ DISTRIBUTED BY HASH(customer_id) BUCKETS 32;
 
 ### Hash 分桶无法消除租户间的数据倾斜
 
-Hash 分桶的 Tablet 大小取决于分桶键取值的分布。在多租户场景中，如果以租户 ID 作为分桶键，同一个租户的数据总是落在同一个 Tablet 中。各租户数据量相差悬殊时，大租户所在的 Tablet 会远大于其他 Tablet：大 Tablet 受限于单机，可能超过 70 GB；小 Tablet 则数量多、数据少。这种倾斜无法通过调整分桶数解决。
+Hash 分桶的 Tablet 大小取决于分桶键取值的分布。在多租户场景中，如果以租户 ID 作为分桶键，同一个租户的数据总是落在同一个 Tablet 中。各租户数据量相差悬殊时，大租户所在的 Tablet 会远大于其他 Tablet：大 Tablet 受限于单机，可能超过 50 GB；小 Tablet 则数量多、数据少。这种倾斜无法通过调整分桶数解决。
 
 ![租户数据倾斜时 Hash 分桶与 Range 分桶的对比](../_assets/best_practices/table_design_v41/hash_vs_range_skew.svg)
 
@@ -205,7 +205,7 @@ DROP TABLE orders_new;
 | ---- | ---- | ---------------------- |
 | 单个 Tablet 的导入、Publish、Compaction | 单线程 | 单机内多线程并行 |
 | 分桶数的确定依据 | 数据量 | 集群规模（CN 节点数及扩容计划） |
-| 推荐的单个 Tablet 大小 | 1 GB 左右 | 10 GB ~ 20 GB（非硬性），1 GB ~ 70 GB 可接受 |
+| 推荐的单个 Tablet 大小 | 1 GB 左右 | 10 GB ~ 20 GB（非硬性），1 GB ~ 50 GB 可接受 |
 | 分桶数下限 | 无 | 至少为 CN 节点数的 2 倍 |
 | 租户数据严重倾斜 | 只能使用 Hash 分桶 | 可使用 Range 分桶自动拆分（v4.1 需手动开启） |
 | 主键表大批量导入的索引构建 | Publish 时逐条写入 | 导入、Compaction 阶段提前生成 SST 文件 |

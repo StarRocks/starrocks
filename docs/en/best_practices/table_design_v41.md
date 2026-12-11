@@ -49,12 +49,12 @@ From v4.1, shared-data clusters support large-capacity tablets. Loading into a s
 
 The parallel work inside a tablet runs only on the node that hosts the tablet. It cannot span nodes. Even if the cluster has idle nodes, the loading, compaction, and scanning of one tablet are handled by one node. This leads to two constraints:
 
-1. **A tablet should not be too large.** Keep each tablet at no more than 70 GB. Beyond that, the single node becomes the bottleneck.
+1. **A tablet should not be too large.** Keep each tablet at no more than 50 GB. Beyond that, the single node becomes the bottleneck.
 2. **The number of tablets should match the number of nodes.** With too few tablets, some nodes have nothing to do and the cluster's compute capacity is not fully used.
 
 On the other hand, too many tablets also come at a cost: more metadata, more overhead for queries, loading, and compaction, and more latency jitter. Therefore, from v4.1 onwards, buckets of about 1 GB are no longer recommended for new tables.
 
-Large tablets have costs even below the 70 GB limit, and these costs grow with the tablet size:
+Large tablets have costs even below the 50 GB limit, and these costs grow with the tablet size:
 
 - After a large batch load, compaction takes longer to finish, because each compaction task of a tablet merges more data.
 - A query that filters on the bucketing key reads only one tablet, so its latency grows with the tablet size.
@@ -62,7 +62,7 @@ Large tablets have costs even below the 70 GB limit, and these costs grow with t
 
 ![Recommended range of tablet size](../_assets/best_practices/table_design_v41/tablet_size_range.svg)
 
-Taken together, a tablet size of **10 GB to 20 GB** is generally recommended. This range is not strict: tablets of 1 GB to 10 GB are acceptable as long as the bucket count meets the cluster-scale rule below, and tablets of 20 GB to 70 GB also work, with the costs above. Avoid tablets smaller than 1 GB, which lead to too many tablets, and tablets larger than 70 GB, which are bound by a single node.
+Taken together, a tablet size of **10 GB to 20 GB** is generally recommended. This range is not strict: tablets of 1 GB to 10 GB are acceptable as long as the bucket count meets the cluster-scale rule below, and tablets of 20 GB to 50 GB also work, with the costs above. Avoid tablets smaller than 1 GB, which lead to too many tablets, and tablets larger than 50 GB, which are bound by a single node.
 
 ### Use at least twice as many buckets as CN nodes
 
@@ -127,7 +127,7 @@ DISTRIBUTED BY HASH(customer_id) BUCKETS 32;
 
 ### Hash bucketing cannot remove skew between tenants
 
-With hash bucketing, the size of each tablet depends on how the values of the bucketing key are distributed. In a multi-tenant scenario where the tenant ID is the bucketing key, all data of a tenant always lands in the same tablet. When tenants differ greatly in data size, the tablet that holds a large tenant becomes much larger than the others: it is bound to one node and may exceed 70 GB, while the remaining tablets are numerous and small. Changing the bucket count does not remove this skew.
+With hash bucketing, the size of each tablet depends on how the values of the bucketing key are distributed. In a multi-tenant scenario where the tenant ID is the bucketing key, all data of a tenant always lands in the same tablet. When tenants differ greatly in data size, the tablet that holds a large tenant becomes much larger than the others: it is bound to one node and may exceed 50 GB, while the remaining tablets are numerous and small. Changing the bucket count does not remove this skew.
 
 ![Hash bucketing and range bucketing with skewed tenants](../_assets/best_practices/table_design_v41/hash_vs_range_skew.svg)
 
@@ -205,7 +205,7 @@ For more information, see [CREATE TABLE LIKE](../sql-reference/sql-statements/ta
 | ---- | ---- | ---------------------------- |
 | Loading, publish, and compaction of a single tablet | Single-threaded | Multi-threaded within one node |
 | Basis of the bucket count | Data size | Cluster scale (number of CN nodes and scale-out plan) |
-| Recommended tablet size | About 1 GB | 10 GB to 20 GB (not strict); 1 GB to 70 GB acceptable |
+| Recommended tablet size | About 1 GB | 10 GB to 20 GB (not strict); 1 GB to 50 GB acceptable |
 | Minimum bucket count | None | At least twice the number of CN nodes |
 | Badly skewed tenant data | Hash bucketing only | Range bucketing with automatic split (must be enabled manually in v4.1) |
 | Index build for large loads into Primary Key tables | Key by key at publish | SST files built during loading and compaction (eager index build) |

@@ -11,7 +11,7 @@
 <text x="430.0" y="115" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="normal">10–20 GB</text>
 <rect x="560" y="60" width="160" height="70" rx="0" fill="#eef6e9" stroke="#8bbf6a" stroke-width="1.5"/>
 <text x="640.0" y="90" font-size="15" fill="#1f2933" text-anchor="middle" font-weight="bold">許容</text>
-<text x="640.0" y="115" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="normal">20–70 GB</text>
+<text x="640.0" y="115" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="normal">20–50 GB</text>
 <rect x="720" y="60" width="140" height="70" rx="0" fill="#f9dddd" stroke="#d64545" stroke-width="1.5"/>
 <text x="790.0" y="90" font-size="15" fill="#1f2933" text-anchor="middle" font-weight="bold">避ける</text>
 <text x="790.0" y="115" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="normal">単一ノードが上限</text>
@@ -22,6 +22,6 @@
 <line x1="560" y1="130" x2="560" y2="145" stroke="#1f2933" stroke-width="1.5"/>
 <text x="560" y="165" font-size="13" fill="#1f2933" text-anchor="middle" font-weight="normal">20 GB</text>
 <line x1="720" y1="130" x2="720" y2="145" stroke="#1f2933" stroke-width="1.5"/>
-<text x="720" y="165" font-size="13" fill="#1f2933" text-anchor="middle" font-weight="normal">70 GB</text>
+<text x="720" y="165" font-size="13" fill="#1f2933" text-anchor="middle" font-weight="normal">50 GB</text>
 <text x="450" y="40" font-size="15" fill="#5f6b7a" text-anchor="middle" font-weight="bold">タブレットあたりのサイズ</text>
 </svg>

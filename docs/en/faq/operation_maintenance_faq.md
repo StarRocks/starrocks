@@ -189,7 +189,7 @@ Check OS file descriptor limits by running `cat /proc/$pid/limits`, and run `lso
 ## Are there limits on partition and bucket numbers?
 
 - For partitions, the default limit `4096` (configurable via the FE configuration `max_partitions_in_one_batch`).
-- For buckets, there is no limit. The recommended size for each bucket is 1 GB. For shared-data clusters of v4.1 or later, which support large-capacity tablets, the recommended size is 10 GB to 20 GB, and no more than 70 GB.
+- For buckets, there is no limit. The recommended size for each bucket is 1 GB. For shared-data clusters of v4.1 or later, which support large-capacity tablets, the recommended size is 10 GB to 20 GB, and no more than 50 GB.
 
 ## How to manually switch FE leader?
 
