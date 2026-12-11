@@ -46,7 +46,9 @@ class RuntimeScanRangePruner {
 public:
     using PredicatesRawPtrs = std::vector<const ColumnPredicate*>;
     using RuntimeFilterArrivedCallBack = std::function<Status(int, const PredicatesRawPtrs&)>;
-    static constexpr auto rf_update_threshold = 4096 * 10;
+    using RuntimeFilterArrivedWithFeedbackCallBack = std::function<StatusOr<bool>(int, const PredicatesRawPtrs&)>;
+    static constexpr size_t rf_update_threshold = 4096 * 10;
+    static constexpr size_t max_rf_update_threshold = rf_update_threshold * 256;
 
     RuntimeScanRangePruner() = default;
     RuntimeScanRangePruner(PredicateParser* parser, const UnarrivedRuntimeFilterList& params) {
@@ -60,6 +62,13 @@ public:
         return _update(global_dictmaps, std::move(updater), force, raw_read_rows);
     }
 
+    Status update_range_if_arrived_with_feedback(const ColumnIdToGlobalDictMap* global_dictmaps,
+                                                 RuntimeFilterArrivedWithFeedbackCallBack&& updater, bool force,
+                                                 size_t raw_read_rows) {
+        if (_arrived_runtime_filters_masks.empty()) return Status::OK();
+        return _update_with_feedback(global_dictmaps, std::move(updater), force, raw_read_rows);
+    }
+
     // True iff this scan has any pushdownable runtime filter registered (arrived or not). Lets the
     // vector stage apply the configured fallback policy when a runtime filter can only be evaluated
     // after the per-segment ANN search.
@@ -71,8 +80,9 @@ private:
     int32_t _driver_sequence = -1;
     std::vector<bool> _arrived_runtime_filters_masks;
     std::vector<size_t> _rf_versions;
+    std::vector<size_t> _rf_update_thresholds;
+    std::vector<size_t> _last_update_raw_read_rows;
     PredicateParser* _parser = nullptr;
-    size_t _raw_read_rows = 0;
 
     // get predicates
     StatusOr<PredicatesRawPtrs> _get_predicates(const ColumnIdToGlobalDictMap* global_dictmaps, size_t idx,
@@ -80,6 +90,9 @@ private:
 
     Status _update(const ColumnIdToGlobalDictMap* global_dictmaps, RuntimeFilterArrivedCallBack&& updater, bool force,
                    size_t raw_read_rows);
+
+    Status _update_with_feedback(const ColumnIdToGlobalDictMap* global_dictmaps,
+                                 RuntimeFilterArrivedWithFeedbackCallBack&& updater, bool force, size_t raw_read_rows);
 
     void _init(const UnarrivedRuntimeFilterList& params);
 };
