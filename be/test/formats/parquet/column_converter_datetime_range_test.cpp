@@ -206,9 +206,9 @@ TEST(ColumnConverterDatetimeRangeTest, StatisticsBoundsOutsideTheRangeFail) {
                                                          "UTC"));
     EXPECT_EQ("2021-06-01 00:00:00", in_range->debug_item(0));
     auto wrapped = ColumnHelper::create_column(type, true);
-    EXPECT_FALSE(StatisticsHelper::decode_value_into_column(wrapped, {encode(year_20000_micros)}, {false}, type, &ntz,
-                                                            "UTC")
-                         .ok());
+    EXPECT_FALSE(
+            StatisticsHelper::decode_value_into_column(wrapped, {encode(year_20000_micros)}, {false}, type, &ntz, "UTC")
+                    .ok());
     // The sentinel is past 9999 in the session zone.
     const ParquetField ltz = timestamp_micros_field(true);
     auto sentinel = ColumnHelper::create_column(type, true);
@@ -224,9 +224,9 @@ TEST(ColumnConverterDatetimeRangeTest, StatisticsBoundsOutsideTheRangeFail) {
     };
     const ParquetField date = date_field();
     auto dates = ColumnHelper::create_column(date_type, true);
-    EXPECT_FALSE(StatisticsHelper::decode_value_into_column(dates, {encode_days(2932897)}, {false}, date_type, &date,
-                                                            "UTC")
-                         .ok());
+    EXPECT_FALSE(
+            StatisticsHelper::decode_value_into_column(dates, {encode_days(2932897)}, {false}, date_type, &date, "UTC")
+                    .ok());
 }
 
 // After type widening, older files of a timestamp_ntz column still hold DATEs.
@@ -272,8 +272,8 @@ TEST(ColumnConverterDatetimeRangeTest, MinMaxBoundsOutsideTheRangeFail) {
     EXPECT_EQ("9999-12-31 23:59:59", max_column->debug_item(0));
     min_column = ColumnHelper::create_column(type, true);
     max_column = ColumnHelper::create_column(type, true);
-    EXPECT_FALSE(StatisticsHelper::decode_min_max_into_columns(min_column, max_column, min_values, max_values,
-                                                               {false}, type, &ltz, "Asia/Shanghai")
+    EXPECT_FALSE(StatisticsHelper::decode_min_max_into_columns(min_column, max_column, min_values, max_values, {false},
+                                                               type, &ltz, "Asia/Shanghai")
                          .ok());
 }
 
