@@ -124,6 +124,76 @@ TEST_F(PersistentIndexSstableTest, test_generate_sst_seek_and_check) {
     delete iter;
 }
 
+// Delta-encoding the index block keeps every lookup result and shrinks the resident index block. The keys share a
+// long prefix, like a composite primary key whose leading columns have few distinct values.
+TEST_F(PersistentIndexSstableTest, test_index_block_restart_interval) {
+    const int N = 50000;
+    auto key_of = [](int i) { return fmt::format("shard07_rev{:08}_type_gamma_event_{:032X}", i / 10, i * 2); };
+    auto build = [&](int restart_interval, const std::string& filename) {
+        sstable::Options options;
+        options.index_block_restart_interval = restart_interval;
+        ASSIGN_OR_ABORT(auto file, fs::new_writable_file(lake::join_path(kTestDir, filename)));
+        sstable::TableBuilder builder(options, file.get());
+        for (int i = 0; i < N; i++) {
+            IndexValue val(i);
+            CHECK_OK(builder.Add(Slice(key_of(i)), Slice(val.v, 8)));
+        }
+        CHECK_OK(builder.Finish());
+        return builder.FileSize();
+    };
+    const uint64_t full_size = build(1, "restart_1.sst");
+    const uint64_t delta_size = build(16, "restart_16.sst");
+    ASSIGN_OR_ABORT(auto full_file, fs::new_random_access_file(lake::join_path(kTestDir, "restart_1.sst")));
+    ASSIGN_OR_ABORT(auto delta_file, fs::new_random_access_file(lake::join_path(kTestDir, "restart_16.sst")));
+    sstable::Options read_options;
+    std::unique_ptr<sstable::Table> full;
+    std::unique_ptr<sstable::Table> delta;
+    ASSERT_OK(sstable::Table::Open(read_options, full_file.get(), full_size, full));
+    ASSERT_OK(sstable::Table::Open(read_options, delta_file.get(), delta_size, delta));
+    EXPECT_LT(delta->index_block_memory_usage() * 2, full->index_block_memory_usage());
+
+    // Every key present, plus a key in each gap and past both ends, which must all miss.
+    std::vector<std::string> keys;
+    for (int i = 0; i < N; i++) {
+        keys.push_back(key_of(i));
+        keys.push_back(fmt::format("shard07_rev{:08}_type_gamma_event_{:032X}", i / 10, i * 2 + 1));
+    }
+    keys.emplace_back("shard06");
+    keys.emplace_back("shard08");
+    std::sort(keys.begin(), keys.end());
+    std::vector<Slice> slices(keys.begin(), keys.end());
+    std::set<size_t> all;
+    for (size_t i = 0; i < keys.size(); i++) {
+        all.insert(i);
+    }
+    std::vector<std::string> full_values(keys.size());
+    std::vector<std::string> delta_values(keys.size());
+    sstable::ReadOptions ropts;
+    ASSERT_OK(full->MultiGet(ropts, slices.data(), all.begin(), all.end(), &full_values));
+    ASSERT_OK(delta->MultiGet(ropts, slices.data(), all.begin(), all.end(), &delta_values));
+    size_t found = 0;
+    for (size_t i = 0; i < keys.size(); i++) {
+        ASSERT_EQ(full_values[i], delta_values[i]) << keys[i];
+        found += !delta_values[i].empty();
+    }
+    ASSERT_EQ(N, found);
+
+    // Seek and a full scan go through the same index block.
+    std::unique_ptr<sstable::Iterator> iter(delta->NewIterator(ropts));
+    for (int i = 0; i < N; i += 997) {
+        iter->Seek(fmt::format("shard07_rev{:08}_type_gamma_event_{:032X}", i / 10, i * 2 - 1));
+        ASSERT_TRUE(iter->Valid());
+        ASSERT_EQ(key_of(i), iter->key().to_string());
+    }
+    int scanned = 0;
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+        ASSERT_EQ(key_of(scanned), iter->key().to_string());
+        scanned++;
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(N, scanned);
+}
+
 TEST_F(PersistentIndexSstableTest, test_sample_data_keys_returns_complete_keys) {
     constexpr int kNumKeys = 10000;
     const std::string filename = "test_sample_data_keys.sst";
