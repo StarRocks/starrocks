@@ -332,10 +332,12 @@ StatusOr<ColumnPtr> CastVariantToStruct::evaluate_from_rows(ExprContext* context
 
         // Nested struct/array fields are cast straight from the parent row views. Materializing the field values
         // into a VARIANT column first would copy the row's metadata dictionary once per element and field.
-        auto* nested_struct_cast =
-                _field_casts[field_idx] == nullptr ? nullptr : dynamic_cast<CastVariantToStruct*>(_field_casts[field_idx]);
-        auto* nested_array_cast =
-                _field_casts[field_idx] == nullptr ? nullptr : dynamic_cast<CastVariantToArray*>(_field_casts[field_idx]);
+        auto* nested_struct_cast = _field_casts[field_idx] == nullptr
+                                           ? nullptr
+                                           : dynamic_cast<CastVariantToStruct*>(_field_casts[field_idx]);
+        auto* nested_array_cast = _field_casts[field_idx] == nullptr
+                                          ? nullptr
+                                          : dynamic_cast<CastVariantToArray*>(_field_casts[field_idx]);
         if (nested_struct_cast != nullptr || nested_array_cast != nullptr) {
             NullColumn::MutablePtr field_nulls = NullColumn::create(num_rows, 0);
             uint8_t* is_null_field = field_nulls->get_data().data();
@@ -350,11 +352,10 @@ StatusOr<ColumnPtr> CastVariantToStruct::evaluate_from_rows(ExprContext* context
                     field_rows.push_back(field);
                 }
             }
-            ASSIGN_OR_RETURN(
-                    ColumnPtr casted_field,
-                    nested_struct_cast != nullptr
-                            ? nested_struct_cast->evaluate_from_rows(context, field_rows, *field_nulls, true)
-                            : nested_array_cast->evaluate_from_rows(context, field_rows, *field_nulls, true));
+            ASSIGN_OR_RETURN(ColumnPtr casted_field,
+                             nested_struct_cast != nullptr
+                                     ? nested_struct_cast->evaluate_from_rows(context, field_rows, *field_nulls, true)
+                                     : nested_array_cast->evaluate_from_rows(context, field_rows, *field_nulls, true));
             casted_fields.emplace_back(std::move(casted_field)->as_mutable_ptr());
             continue;
         }

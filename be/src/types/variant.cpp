@@ -19,7 +19,6 @@
 #include <glog/logging.h>
 
 #include <algorithm>
-
 #include <boost/uuid/uuid.hpp>
 #include <boost/uuid/uuid_io.hpp>
 #include <charconv>
@@ -700,8 +699,7 @@ StatusOr<VariantValue> VariantValue::get_object_by_key(const VariantMetadata& me
     return get_object_field_at_index(static_cast<uint32_t>(field_index));
 }
 
-bool VariantValue::get_object_field_values(const VariantMetadata& metadata,
-                                           const std::vector<std::string_view>& keys,
+bool VariantValue::get_object_field_values(const VariantMetadata& metadata, const std::vector<std::string_view>& keys,
                                            std::vector<VariantValue>* values) const {
     const size_t num_keys = keys.size();
     values->assign(num_keys, VariantValue());
@@ -731,15 +729,15 @@ bool VariantValue::get_object_field_values(const VariantMetadata& metadata,
     std::fill(id_to_position, id_to_position + dict_sz, kNoPosition);
     {
         const char* id_base = _value.data() + info.id_start_offset;
-#define INDEX_FIELD_IDS(sz)                                                                                        \
-    case sz: {                                                                                                     \
-        for (uint32_t i = 0; i < info.num_elements; i++) {                                                         \
-            uint32_t field_id = inline_read_little_endian_unsigned32_fixed_size<sz>(id_base + i * sz);             \
-            if (field_id < dict_sz && id_to_position[field_id] == kNoPosition) {                                   \
-                id_to_position[field_id] = i;                                                                      \
-            }                                                                                                      \
-        }                                                                                                          \
-        break;                                                                                                     \
+#define INDEX_FIELD_IDS(sz)                                                                            \
+    case sz: {                                                                                         \
+        for (uint32_t i = 0; i < info.num_elements; i++) {                                             \
+            uint32_t field_id = inline_read_little_endian_unsigned32_fixed_size<sz>(id_base + i * sz); \
+            if (field_id < dict_sz && id_to_position[field_id] == kNoPosition) {                       \
+                id_to_position[field_id] = i;                                                          \
+            }                                                                                          \
+        }                                                                                              \
+        break;                                                                                         \
     }
         switch (info.id_size) {
             INDEX_FIELD_IDS(1);
