@@ -15,23 +15,23 @@ INSERT INTO spm_pred_${uuid0} VALUES (1, 5, 4), (2, 10, 3);
 SET enable_spm_rewrite = false;
 -- result:
 -- !result
-SELECT (x = 5) = (y > 3) AS a, x + 1 > 7 AS b FROM spm_pred_${uuid0} ORDER BY id;
+SELECT (x = 5) = (y > 3) AS a, x + y > 10 AS b FROM spm_pred_${uuid0} ORDER BY id;
 -- result:
 1	0
 1	1
 -- !result
-CREATE BASELINE USING SELECT (x = 5) = (y > 3) AS a, x + 1 > 7 AS b FROM spm_pred_${uuid0} ORDER BY id;
+CREATE BASELINE USING SELECT (x = 5) = (y > 3) AS a, x + y > 10 AS b FROM spm_pred_${uuid0} ORDER BY id;
 -- result:
 -- !result
-[UC]function: baseline_id=execute_sql("SHOW BASELINE ON SELECT (x = 5) = (y > 3) AS a, x + 1 > 7 AS b FROM spm_pred_${uuid0} ORDER BY id", True)["result"][0][0]
+[UC]function: baseline_id=execute_sql("SHOW BASELINE ON SELECT (x = 5) = (y > 3) AS a, x + y > 10 AS b FROM spm_pred_${uuid0} ORDER BY id", True)["result"][0][0]
 SET enable_spm_rewrite = true;
 -- result:
 -- !result
-function: assert_query_contains("EXPLAIN SELECT (x = 5) = (y > 3) AS a, x + 1 > 7 AS b FROM spm_pred_${uuid0} ORDER BY id", "Using baseline plan[${baseline_id}]")
+function: assert_query_contains("EXPLAIN SELECT (x = 5) = (y > 3) AS a, x + y > 10 AS b FROM spm_pred_${uuid0} ORDER BY id", "Using baseline plan[${baseline_id}]")
 -- result:
 None
 -- !result
-SELECT (x = 5) = (y > 3) AS a, x + 1 > 7 AS b FROM spm_pred_${uuid0} ORDER BY id;
+SELECT (x = 5) = (y > 3) AS a, x + y > 10 AS b FROM spm_pred_${uuid0} ORDER BY id;
 -- result:
 1	0
 1	1

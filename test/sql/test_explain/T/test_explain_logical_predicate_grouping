@@ -5,4 +5,4 @@ USE explain_pred_db_${uuid0};
 CREATE TABLE explain_pred_${uuid0} (id INT NOT NULL, x BIGINT, y BIGINT)
 DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num' = '1');
 INSERT INTO explain_pred_${uuid0} VALUES (1, 5, 4), (2, 10, 3);
-function: assert_query_contains("EXPLAIN LOGICAL SELECT (x = 5) = (y > 3) AS a, x + 1 > 7 AS b FROM explain_pred_${uuid0} ORDER BY id", "(2:x = 5) = (3:y > 3)", "(2:x + 1) > 7")
+function: assert_query_contains("EXPLAIN LOGICAL SELECT (x = 5) = (y > 3) AS a, x + y > 10 AS b FROM explain_pred_${uuid0} ORDER BY id", "(2:x = 5) = (3:y > 3)", "(2:x + 3:y) > 10")
