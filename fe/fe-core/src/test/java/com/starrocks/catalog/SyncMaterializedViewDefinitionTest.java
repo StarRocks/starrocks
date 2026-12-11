@@ -66,11 +66,16 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.regex.Pattern;
 
 public class SyncMaterializedViewDefinitionTest {
+    // A CAST around a string or integer literal, such as CAST('day' AS VARCHAR) or CAST(2 AS TINYINT).
+    private static final Pattern CAST_LITERAL = Pattern.compile("CAST\\((-?[0-9]|')");
+
     private static ConnectContext context;
     private static OlapTable base;
 
@@ -81,7 +86,10 @@ public class SyncMaterializedViewDefinitionTest {
         StarRocksAssert fixtures = new StarRocksAssert(context);
         fixtures.withDatabase("sync_definition").useDatabase("sync_definition")
                 .withTable("CREATE TABLE source (k INT, v BIGINT, d DECIMAL(18,4), mv_real INT) " +
-                        "DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES('replication_num'='1')");
+                        "DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES('replication_num'='1')")
+                .withTable("CREATE TABLE literal_source (id INT NOT NULL, wkt VARCHAR(80), dt DATETIME, d DATE, " +
+                        "dec DECIMAL(18,4), st STRUCT<a INT, b VARCHAR(10)>, j JSON) " +
+                        "DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1')");
         base = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
                 .getDb("sync_definition").getTable("source");
     }
@@ -198,6 +206,31 @@ public class SyncMaterializedViewDefinitionTest {
             Assertions.assertEquals(expr.getType(), restored.getSchema().get(0).getDefineExpr().getType());
             Assertions.assertEquals(original, AstToSQLBuilder.toSQL(expr));
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"date_trunc('day', dt)", "ST_AsText(ST_GeomFromText(wkt, 'EPSG:03857'))",
+            "named_struct('a', id)", "time_slice(dt, interval 5 minute)", "time_slice(dt, interval 2 hour, ceil)",
+            "date_slice(d, interval 2 day)", "concat(wkt, 'x')", "round(dec, 2)", "truncate(dec, 2)", "st[1]",
+            "array_generate(d, d, 1, 'day')", "tokenize('english', wkt)", "date_part('year', dt)", "j->'a'",
+            "wkt LIKE 'a%'", "dt + interval 5 minute"})
+    public void testRestoreLiteralOnlyArguments(String projection) throws Exception {
+        OlapTable source = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getDb("sync_definition").getTable("literal_source");
+        CreateSyncMVStmt stmt = (CreateSyncMVStmt) UtFrameUtils.parseStmtWithNewParser(
+                "CREATE MATERIALIZED VIEW literal_mv AS SELECT id, " + projection + " AS v FROM literal_source",
+                context);
+        List<Column> schema = new ArrayList<>();
+        stmt.getMVColumnItemList().forEach(item -> schema.add(item.toMVColumn(source)));
+        Column value = schema.get(1);
+        Type creationType = value.getDefineExpr().getType();
+        MaterializedIndexMeta captured = definitionMeta(schema);
+        String storedSql = captured.getSyncMvDefinition().projectionSql(value);
+        MaterializedIndexMeta restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(captured),
+                MaterializedIndexMeta.class);
+        source.analyzeRollupIndexMeta(restored);
+        Assertions.assertEquals(creationType, restored.getSchema().get(1).getDefineExpr().getType(), storedSql);
+        Assertions.assertFalse(CAST_LITERAL.matcher(storedSql).find(), storedSql);
     }
 
     @ParameterizedTest
