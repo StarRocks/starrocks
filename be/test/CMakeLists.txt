@@ -507,7 +507,7 @@ set(EXEC_FILES
         ./service/service_be/backend_service_test.cpp
         ./service/service_be/http_auth_response_test.cpp
         ./service/service_be/internal_service_test.cpp
-<<<<<<< HEAD
+        ./service/service_be/start_failure_test.cpp
         ./service/staros_worker_test.cpp
         ./cache/datacache_utils_test.cpp
         ./cache/datacache_metrics_test.cpp
@@ -526,9 +526,6 @@ set(EXEC_FILES
         ./util/jvm_metrics_test.cpp
         ./util/llm_cache_test.cpp
         ./util/llm_query_service_test.cpp
-=======
-        ./service/service_be/start_failure_test.cpp
->>>>>>> 447849c ([BugFix] Exit a failed BE start without running static destructors (#86650))
         )
 
 if (${USE_AVX512})
