@@ -30,7 +30,7 @@ This topic applies only to **shared-data clusters** of v4.1 and later. For share
 The change is possible because, from v4.1 onwards, a single tablet can make full use of the resources of the node it is on.
 
 :::tip Existing tables do not need new bucket counts
-The recommendations in this section are mainly for new tables. After you upgrade to v4.1, existing tables that use buckets of about 1 GB under the earlier rule do not need to be changed to the sizes recommended here. Buckets of about 1 GB perform no worse in v4.1 than in v4.0, so if performance has been fine, keep using them. Consider reducing the bucket count only when too many tablets cause performance problems, for example noticeably higher overhead for queries, loading, or compaction, or latency jitter. For how to change it, see [Other considerations](#other-considerations).
+The recommendations in this section are mainly for new tables. After you upgrade to v4.1, existing tables that use buckets of about 1 GB under the earlier rule do not need to be changed to the sizes recommended here. Buckets of about 1 GB perform no worse in v4.1 than in v4.0, so if performance has been fine, keep using them. Consider reducing the bucket count only when too many tablets cause performance problems, for example noticeably higher overhead for queries, loading, or compaction, or latency jitter. Tables with frequent real-time loads are the most affected: every load writes to and publishes all tablets of the partition, so with buckets of about 1 GB each load takes longer and uses more CPU. For how to change it, see [Other considerations](#other-considerations).
 :::
 
 ### Why v4.0 keeps tablets at about 1 GB
@@ -49,14 +49,20 @@ From v4.1, shared-data clusters support large-capacity tablets. Loading into a s
 
 The parallel work inside a tablet runs only on the node that hosts the tablet. It cannot span nodes. Even if the cluster has idle nodes, the loading, compaction, and scanning of one tablet are handled by one node. This leads to two constraints:
 
-1. **A tablet should not be too large.** Keep each tablet at no more than 70 GB. Beyond that, the single node becomes the bottleneck.
+1. **A tablet should not be too large.** Keep each tablet at no more than 50 GB. Beyond that, the single node becomes the bottleneck.
 2. **The number of tablets should match the number of nodes.** With too few tablets, some nodes have nothing to do and the cluster's compute capacity is not fully used.
 
 On the other hand, too many tablets also come at a cost: more metadata, more overhead for queries, loading, and compaction, and more latency jitter. Therefore, from v4.1 onwards, buckets of about 1 GB are no longer recommended for new tables.
 
+Large tablets have costs even below the 50 GB limit, and these costs grow with the tablet size:
+
+- After a large batch load, compaction takes longer to finish, because each compaction task of a tablet merges more data.
+- A query that filters on the bucketing key reads only one tablet, so its latency grows with the tablet size.
+- In v4.1, a query that reads data not yet in the cache opens the segment files of a tablet one by one, so a larger tablet takes longer to open.
+
 ![Recommended range of tablet size](../_assets/best_practices/table_design_v41/tablet_size_range.svg)
 
-Taken together, a tablet size of **10 GB to 50 GB** is generally recommended. This range is not strict: tablets of 1 GB to 10 GB are acceptable as long as the bucket count meets the cluster-scale rule below, and tablets of 50 GB to 70 GB also work. Avoid tablets smaller than 1 GB, which lead to too many tablets, and tablets larger than 70 GB, which are bound by a single node.
+Taken together, a tablet size of **10 GB to 20 GB** is generally recommended. This range is not strict: tablets of 1 GB to 10 GB are acceptable as long as the bucket count meets the cluster-scale rule below, and tablets of 20 GB to 50 GB also work, with the costs above. Avoid tablets smaller than 1 GB, which lead to too many tablets, and tablets larger than 50 GB, which are bound by a single node.
 
 ### Use at least twice as many buckets as CN nodes
 
@@ -66,28 +72,30 @@ Because a tablet cannot run in parallel across nodes, choose the bucket count by
 
 If you already have a scale-out plan, calculate with the number of CN nodes after scale-out.
 
+Also make the bucket count a multiple of the number of CN nodes. Each tablet is handled by one node, so when the tablets cannot be spread evenly, the nodes that hold more tablets do more work, and every load and query waits for them. For example, with 4 buckets on 3 CN nodes, one node holds half of the data.
+
 ### Steps to choose the bucket count
 
 1. Count the CN nodes `N`. If you plan to scale out, use the node count after scale-out.
 2. Set the bucket count `B = 2 × N`. To spread tablets evenly across nodes, make `B` a multiple of `N`.
 3. Estimate the data size `S` of one partition, and calculate the tablet size `S / B`:
-   - If it is no more than 50 GB, keep `B`.
-   - If it is more than 50 GB, increase `B` until `S / B` falls between 10 GB and 50 GB, and no more than 70 GB.
+   - If it is no more than 20 GB, keep `B`.
+   - If it is more than 20 GB, increase `B` until `S / B` falls between 10 GB and 20 GB.
 
-In short: `B = max(2 × N, S / 50 GB)`, rounded up to a multiple of `N`.
+In short: `B = max(2 × N, S / 20 GB)`, rounded up to a multiple of `N`.
 
 The following examples assume a cluster with 8 CN nodes:
 
 | Data size of one partition | By cluster scale (2 × 8) | Tablet size | Recommended bucket count |
 | -------------------------- | ------------------------ | ----------- | ------------------------ |
 | 50 GB                      | 16                       | About 3 GB  | 16. The tablets are smaller than 10 GB, but every node takes part in the work, so the cluster-scale rule wins. |
-| 400 GB                     | 16                       | 25 GB       | 16 |
-| 3 TB                       | 16                       | About 190 GB, too large | 64 (3 TB / 50 GB = 60, rounded up to a multiple of 8), about 47 GB per tablet |
+| 400 GB                     | 16                       | 25 GB, larger than 20 GB | 24 (400 GB / 20 GB = 20, rounded up to a multiple of 8), about 17 GB per tablet |
+| 3 TB                       | 16                       | About 190 GB, too large | 152 (3 TB / 20 GB = 150, rounded up to a multiple of 8), about 20 GB per tablet |
 
 ### Other considerations \{#other-considerations}
 
 - **The bucket count applies to each partition.** The bucket count is the number of tablets in each partition, and loads and queries often touch only a few partitions (for example, the latest day), so apply the rules above to a single partition. Meanwhile, the total number of tablets of a table is the number of partitions multiplied by the bucket count. If most partitions hold little data and the total number of tablets grows too large, consider a coarser partition granularity. See [Partitioning](./partitioning.md).
-- **Bucketing key**: Still choose a column with high cardinality and even distribution to avoid data skew. See [Bucketing](./bucketing.md).
+- **Bucketing key**: Still choose a column with high cardinality and even distribution to avoid data skew. See [Bucketing](./bucketing.md). A query that filters on the bucketing key with an equality condition reads only one tablet, so its latency grows with the tablet size. If such queries are frequent, also put the key at the front of the sort key, or choose a tablet size at the lower end of the recommended range.
 - **Specify the bucket count explicitly**: Write the bucket count calculated above in `DISTRIBUTED BY HASH(...) BUCKETS <num>` when you create the table.
 - **Check regularly**: Use [SHOW PARTITIONS](../sql-reference/sql-statements/table_bucket_part_index/SHOW_PARTITIONS.md) to view `Buckets` and `DataSize` of each partition, and estimate the tablet size.
 - **Adjust the bucket count**: If the bucket count falls below the number of CN nodes after scale-out, or an existing table has performance problems because of too many tablets, use [ALTER TABLE](../sql-reference/sql-statements/table_bucket_part_index/ALTER_TABLE.md) to change the bucket count of the whole table or of specific partitions. For example:
@@ -119,7 +127,7 @@ DISTRIBUTED BY HASH(customer_id) BUCKETS 32;
 
 ### Hash bucketing cannot remove skew between tenants
 
-With hash bucketing, the size of each tablet depends on how the values of the bucketing key are distributed. In a multi-tenant scenario where the tenant ID is the bucketing key, all data of a tenant always lands in the same tablet. When tenants differ greatly in data size, the tablet that holds a large tenant becomes much larger than the others: it is bound to one node and may exceed 70 GB, while the remaining tablets are numerous and small. Changing the bucket count does not remove this skew.
+With hash bucketing, the size of each tablet depends on how the values of the bucketing key are distributed. In a multi-tenant scenario where the tenant ID is the bucketing key, all data of a tenant always lands in the same tablet. When tenants differ greatly in data size, the tablet that holds a large tenant becomes much larger than the others: it is bound to one node and may exceed 50 GB, while the remaining tablets are numerous and small. Changing the bucket count does not remove this skew.
 
 ![Hash bucketing and range bucketing with skewed tenants](../_assets/best_practices/table_design_v41/hash_vs_range_skew.svg)
 
@@ -197,7 +205,7 @@ For more information, see [CREATE TABLE LIKE](../sql-reference/sql-statements/ta
 | ---- | ---- | ---------------------------- |
 | Loading, publish, and compaction of a single tablet | Single-threaded | Multi-threaded within one node |
 | Basis of the bucket count | Data size | Cluster scale (number of CN nodes and scale-out plan) |
-| Recommended tablet size | About 1 GB | 10 GB to 50 GB (not strict); 1 GB to 70 GB acceptable |
+| Recommended tablet size | About 1 GB | 10 GB to 20 GB (not strict); 1 GB to 50 GB acceptable |
 | Minimum bucket count | None | At least twice the number of CN nodes |
 | Badly skewed tenant data | Hash bucketing only | Range bucketing with automatic split (must be enabled manually in v4.1) |
 | Index build for large loads into Primary Key tables | Key by key at publish | SST files built during loading and compaction (eager index build) |
