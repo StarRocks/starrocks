@@ -105,6 +105,19 @@ class StorageConfigTest(unittest.TestCase):
         self.assertTrue(cfg.sql_props)
         self.assertIn("use_instance_profile", cfg.sql_props)
 
+    def test_sql_props_single_quoted_form(self):
+        cfg = storage_config.resolve(
+            backend="minio", bucket="b", access_key="AK", secret_key="SK",
+            endpoint="http://127.0.0.1:39000",
+        )
+        self.assertIn("'aws.s3.access_key' = 'AK'", cfg.sql_props_sq)
+        self.assertNotIn('"', cfg.sql_props_sq)
+
+    def test_local_sql_props_single_quoted_is_never_empty(self):
+        cfg = storage_config.resolve(backend="local")
+        self.assertTrue(cfg.sql_props_sq)
+        self.assertIn("use_instance_profile", cfg.sql_props_sq)
+
     def test_shim_path_is_shell_quoted(self):
         with mock.patch.object(storage_config, "_shim_path", return_value="/tmp/a b/storage-cli"):
             cfg = storage_config.resolve(backend="minio", bucket="b")
