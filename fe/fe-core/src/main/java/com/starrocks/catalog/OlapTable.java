@@ -149,6 +149,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -3868,6 +3869,15 @@ public class OlapTable extends Table {
     @Override
     public boolean supportInsert() {
         return true;
+    }
+
+    public static final Set<TableWriteTrait> WRITE_TRAITS = Collections.unmodifiableSet(EnumSet.of(
+            TableWriteTrait.PIPELINE_SINK,
+            TableWriteTrait.TABLE_SINK_FRAGMENT));
+
+    @Override
+    public Set<TableWriteTrait> getWriteTraits() {
+        return WRITE_TRAITS;
     }
 
     public boolean hasRowStorageType() {
