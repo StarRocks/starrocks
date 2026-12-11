@@ -655,8 +655,16 @@ Status PrimaryKeyManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_
             // segment, let the memtable flushed by the next ingest_sst outrank that sstable, and commit failed
             // with "sstables are not ordered" on every retry.
             if (state.auto_increment_deletes(local_id) != nullptr) {
-                RETURN_IF_ERROR(index.erase(*state.auto_increment_deletes(local_id), &new_deletes,
-                                            rowset_id + global_segment_id));
+                const auto& auto_increment_deletes = *state.auto_increment_deletes(local_id);
+                RETURN_IF_ERROR(index.erase(auto_increment_deletes, &new_deletes, rowset_id + global_segment_id));
+                // No del file records these deletes, so a cold rebuild gets them back only by replaying the segment
+                // with its delete vector, and it does not replay a segment an sstable already covers (an ingested
+                // one always does). Flush the tombstones now so this publish persists them; otherwise a reload
+                // finds the key again, at the row its delete vector deletes.
+                if (!auto_increment_deletes.empty()) {
+                    RETURN_IF_ERROR(
+                            index.sync_flush_all_memtables(config::pk_index_memtable_max_wait_flush_timeout_ms * 1000));
+                }
             }
             update_index_cache_size(index_entry);
             state.release_segment(local_id);

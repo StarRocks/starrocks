@@ -1976,12 +1976,14 @@ protected:
     static std::string key(int64_t i) { return fmt::format("key_{:10d}", i); }
 
     // Hands out ids from |first_id| on, in place of the interval a load asks FE for.
-    static void start_auto_increment_ids_at(int64_t first_id) {
-        SyncPoint::GetInstance()->SetCallBack("StorageEngine::get_next_increment_id_interval.1", [first_id](void* arg) {
+    void start_auto_increment_ids_at(int64_t first_id) {
+        _next_first_id = first_id;
+        SyncPoint::GetInstance()->SetCallBack("StorageEngine::get_next_increment_id_interval.1", [this](void* arg) {
             auto& meta = *static_cast<std::shared_ptr<AutoIncrementMeta>*>(arg);
-            if (meta->max == 0) {
-                meta->min = first_id;
-                meta->max = first_id + 1000000;
+            if (_next_first_id >= 0) {
+                meta->min = _next_first_id;
+                meta->max = _next_first_id + 1000000;
+                _next_first_id = -1;
             }
         });
         SyncPoint::GetInstance()->EnableProcessing();
@@ -2051,6 +2053,7 @@ protected:
     std::shared_ptr<Schema> _schema;
     int64_t _partition_id = 456;
     int64_t _table_id = next_id();
+    int64_t _next_first_id = -1;
     RuntimeProfile _dummy_runtime_profile{"dummy"};
 };
 
@@ -2126,8 +2129,8 @@ TEST_F(PkTabletSSTAutoIncrementTest, test_publish_prebuilt_ssts_erases_zero_id_k
     }
     ASSIGN_OR_ABORT(auto txn_log, _tablet_mgr->get_txn_log(tablet_id, txn_id));
     const auto& op_write = txn_log->op_write();
-    ASSERT_GE(op_write.rowset().segments_size(), 2);
-    ASSERT_EQ(op_write.rowset().segments_size(), op_write.ssts_size());
+    ASSERT_GE(op_write.rowset().segment_metas_size(), 2);
+    ASSERT_EQ(op_write.rowset().segment_metas_size(), op_write.ssts_size());
     ASSERT_OK(publish_single_version(tablet_id, 2, txn_id).status());
 
     int64_t num_rows = 0;
@@ -2149,6 +2152,59 @@ TEST_F(PkTabletSSTAutoIncrementTest, test_publish_prebuilt_ssts_erases_zero_id_k
     ASSERT_TRUE(ids_again.contains(key(0)));
     EXPECT_GT(ids_again[key(0)], 0);
     ids_again.erase(key(0));
+    EXPECT_EQ(ids, ids_again);
+}
+
+// A 0-id key in the last segment of a load with a prebuilt sstable, into a tablet whose index already has sstables in
+// its metadata, so commit does not flush the memtable. No del file records the erase, and a cold rebuild does not
+// replay the segment because the ingested sstable covers it. Unless the tombstone reaches an sstable in the same
+// publish, the reloaded index finds the key again, at the row its delete vector deletes, and the next load of the key
+// fails with "delvec inconsistent".
+TEST_F(PkTabletSSTAutoIncrementTest, test_publish_prebuilt_sst_persists_zero_id_erase) {
+    const int64_t tablet_id = _tablet_metadata->id();
+    start_auto_increment_ids_at(1);
+    const int64_t first_txn_id = next_id();
+    {
+        ConfigResetGuard<bool> guard0(&config::enable_load_spill, true);
+        ConfigResetGuard<int64_t> guard1(&config::write_buffer_size, 1);
+        ConfigResetGuard<int64_t> guard2(&config::pk_index_eager_build_threshold_bytes, 1);
+        load_without_auto_increment_column(first_txn_id, 0, 3);
+    }
+    ASSERT_OK(publish_single_version(tablet_id, 2, first_txn_id).status());
+    ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, 2));
+    ASSERT_GT(metadata->sstable_meta().sstables_size(), 0);
+
+    // The next id handed out is 0, so the first key of this load gets it.
+    start_auto_increment_ids_at(0);
+    const int64_t txn_id = next_id();
+    {
+        ConfigResetGuard<bool> guard0(&config::enable_load_spill, true);
+        ConfigResetGuard<int64_t> guard1(&config::write_buffer_size, 1);
+        ConfigResetGuard<int64_t> guard2(&config::pk_index_eager_build_threshold_bytes, 1);
+        load_without_auto_increment_column(txn_id, 10 * kRowsPerChunk, 3);
+    }
+    ASSIGN_OR_ABORT(auto txn_log, _tablet_mgr->get_txn_log(tablet_id, txn_id));
+    // One segment, so the 0-id key is in the last one.
+    ASSERT_EQ(1, txn_log->op_write().rowset().segment_metas_size());
+    ASSERT_EQ(1, txn_log->op_write().ssts_size());
+    ASSERT_OK(publish_single_version(tablet_id, 3, txn_id).status());
+    int64_t num_rows = 0;
+    auto ids = read_ids(3, &num_rows);
+    EXPECT_EQ(6 * kRowsPerChunk - 1, num_rows);
+    EXPECT_FALSE(ids.contains(key(10 * kRowsPerChunk)));
+
+    // Load the erased key again on an index loaded from the metadata alone.
+    _primary_key_mgr->unload_primary_index(tablet_id);
+    const int64_t again_txn_id = next_id();
+    load_without_auto_increment_column(again_txn_id, 10 * kRowsPerChunk, 1);
+    _primary_key_mgr->unload_primary_index(tablet_id);
+    ASSERT_OK(publish_single_version(tablet_id, 4, again_txn_id).status());
+    int64_t num_rows_again = 0;
+    auto ids_again = read_ids(4, &num_rows_again);
+    EXPECT_EQ(6 * kRowsPerChunk, num_rows_again);
+    ASSERT_TRUE(ids_again.contains(key(10 * kRowsPerChunk)));
+    EXPECT_GT(ids_again[key(10 * kRowsPerChunk)], 0);
+    ids_again.erase(key(10 * kRowsPerChunk));
     EXPECT_EQ(ids, ids_again);
 }
 
