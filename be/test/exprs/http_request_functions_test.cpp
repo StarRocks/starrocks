@@ -1371,12 +1371,14 @@ public:
     }
 };
 
-// Echoes the method the server actually received together with the request body
+// Echoes the method the server actually received together with the request body and the
+// Content-Length and Transfer-Encoding headers that framed it
 class HttpRequestTestMethodEchoHandler : public HttpHandler {
 public:
     void handle(HttpRequest* req) override {
-        std::string resp =
-                "{\"method\":\"" + to_method_desc(req->method()) + "\",\"body\":\"" + req->get_request_body() + "\"}";
+        std::string resp = "{\"method\":\"" + to_method_desc(req->method()) + "\",\"body\":\"" +
+                           req->get_request_body() + "\",\"content_length\":\"" + req->header("Content-Length") +
+                           "\",\"transfer_encoding\":\"" + req->header("Transfer-Encoding") + "\"}";
         req->add_output_header("Content-Type", "application/json");
         HttpChannel::send_reply(req, resp);
     }
@@ -1559,7 +1561,8 @@ TEST_F(HttpRequestIntegrationTest, PutWithBodyKeepsMethod) {
     EXPECT_TRUE(response.find("\"body\":\"putdata\"") != std::string::npos) << response;
 }
 
-// PUT without a body is still a PUT and carries an empty body
+// PUT without a body is still a PUT and carries an empty body, sent as Content-Length: 0 rather than
+// as a chunked upload read from stdin
 TEST_F(HttpRequestIntegrationTest, PutWithoutBody) {
     auto columns = make_columns(s_integ_base_url + "/method_echo", "PUT");
     auto result = HttpRequestFunctions::http_request(_ctx.get(), columns);
@@ -1570,6 +1573,8 @@ TEST_F(HttpRequestIntegrationTest, PutWithoutBody) {
     EXPECT_TRUE(response.find("\"status\": 200") != std::string::npos) << response;
     EXPECT_TRUE(response.find("\"method\":\"PUT\"") != std::string::npos) << response;
     EXPECT_TRUE(response.find("\"body\":\"\"") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("\"content_length\":\"0\"") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("\"transfer_encoding\":\"\"") != std::string::npos) << response;
 }
 
 // POST with a body is unaffected by the PUT handling
