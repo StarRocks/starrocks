@@ -926,6 +926,41 @@ jobs:
           pre_build_conclusion=$(echo $pre_commit_job_status_dict | jq -r '."BUILD"')
           echo "pre_build_conclusion=${pre_build_conclusion}" >> $GITHUB_OUTPUT
 
+  sqltester-lib-ut:
+    runs-on: ubuntu-latest
+    needs: basic-checker
+    name: SQL-Tester Lib UT
+    if: needs.basic-checker.outputs.PASS == 'true'
+    steps:
+      - uses: dorny/paths-filter@v3
+        id: path-filter
+        with:
+          filters: |
+            sqltester_lib:
+              - '.github/workflows/ci-pipeline.yml'
+              - 'test/lib/**'
+              - 'test/*.py'
+              - 'test/requirements.txt'
+
+      - uses: actions/checkout@v6
+        if: steps.path-filter.outputs.sqltester_lib == 'true'
+
+      # The SQL-tester runs on Python 3.9 (ci-tool bin/run-sql-tester.sh)
+      - uses: actions/setup-python@v5
+        if: steps.path-filter.outputs.sqltester_lib == 'true'
+        with:
+          python-version: '3.9'
+
+      - name: SQL-Tester Lib Unit Tests
+        if: steps.path-filter.outputs.sqltester_lib == 'true'
+        working-directory: test
+        run: |
+          python3 -m pip install -r requirements.txt
+          python3 -m unittest discover -s lib -t . -p 'test_*.py' -v 2> lib-ut.log || { cat lib-ut.log; exit 1; }
+          cat lib-ut.log
+          # Before Python 3.12 unittest exits 0 when it finds no test
+          grep -qE '^Ran [1-9][0-9]* tests? in ' lib-ut.log || { echo "No SQL-tester lib unit test ran"; exit 1; }
+
   build:
     runs-on: [self-hosted, normal]
     needs: [basic-checker, test-checker, thirdparty-info, fe-codestyle-check]
