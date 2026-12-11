@@ -1,6 +1,6 @@
 ---
 displayed_sidebar: docs
-description: "StarRocks 4.1 リリースノート：マルチテナントのレンジベース tablet 自動分割、大容量 tablet サポート（100 GB 目標）、Fast Schema Evolution V2 など..."
+description: "StarRocks 4.1 リリースノート：マルチテナントのレンジベース tablet 自動分割、大容量 tablet サポート（tablet あたり 50 GB 以下）、Fast Schema Evolution V2 など..."
 products: [oss]
 ---
 
@@ -1173,7 +1173,7 @@ v4.1.0 コンテナイメージのロード順序が不安定な問題により�
 
 - **大容量 Tablet サポート（フェーズ1）**
 
-  共有データクラスタが tablet あたりに保持できるデータ量を大幅に増やし、長期的には tablet あたり100 GBを目標としています。フェーズ1では、取り込み、Primary Key 更新、Compaction の全パイプラインにわたって tablet 内の並列処理を導入しており、単一の Lake tablet がデータ増加に伴って単一スレッドのボトルネックになることがなくなりました。改善点としては、単一 tablet 内での並列 Compaction（セグメントレベルでの分割を伴う）、Lake ロード（ロードスピルパスを含む）における MemTable のファイナライズ・フラッシュ・マージの並列化、Primary Key テーブル向けの tablet 内部での並列パブリッシュおよび並列条件更新、さらにリモートストレージマッパーファイルをサポートした cloud ネイティブの Primary Key インデックス向けのレンジ分割・並列・サイズ階層型 Compaction が挙げられます。これらの変更により、大規模な tablet ワークロードにおける取り込みメモリのオーバーヘッド、Compaction の増幅、FE メタデータへの負荷が大幅に軽減されます。[#66424](https://github.com/StarRocks/starrocks/pull/66424) [#66522](https://github.com/StarRocks/starrocks/pull/66522) [#66778](https://github.com/StarRocks/starrocks/pull/66778) [#66586](https://github.com/StarRocks/starrocks/pull/66586) [#67432](https://github.com/StarRocks/starrocks/pull/67432) [#67478](https://github.com/StarRocks/starrocks/pull/67478) [#67554](https://github.com/StarRocks/starrocks/pull/67554) [#66796](https://github.com/StarRocks/starrocks/pull/66796) [#67392](https://github.com/StarRocks/starrocks/pull/67392) [#67878](https://github.com/StarRocks/starrocks/pull/67878) [#65908](https://github.com/StarRocks/starrocks/pull/65908) [#68677](https://github.com/StarRocks/starrocks/pull/68677) [#68123](https://github.com/StarRocks/starrocks/pull/68123) [#69865](https://github.com/StarRocks/starrocks/pull/69865)
+  共有データクラスタが tablet あたりに保持できるデータ量を大幅に増やします。各 tablet は 50 GB 以下に抑えることをお勧めします。[v4.1 以降の共有データクラスタにおけるテーブル設計のベストプラクティス](../best_practices/table_design_v41.md) を参照してください。フェーズ1では、取り込み、Primary Key 更新、Compaction の全パイプラインにわたって tablet 内の並列処理を導入しており、単一の Lake tablet がデータ増加に伴って単一スレッドのボトルネックになることがなくなりました。改善点としては、単一 tablet 内での並列 Compaction（セグメントレベルでの分割を伴う）、Lake ロード（ロードスピルパスを含む）における MemTable のファイナライズ・フラッシュ・マージの並列化、Primary Key テーブル向けの tablet 内部での並列パブリッシュおよび並列条件更新、さらにリモートストレージマッパーファイルをサポートした cloud ネイティブの Primary Key インデックス向けのレンジ分割・並列・サイズ階層型 Compaction が挙げられます。これらの変更により、大規模な tablet ワークロードにおける取り込みメモリのオーバーヘッド、Compaction の増幅、FE メタデータへの負荷が大幅に軽減されます。[#66424](https://github.com/StarRocks/starrocks/pull/66424) [#66522](https://github.com/StarRocks/starrocks/pull/66522) [#66778](https://github.com/StarRocks/starrocks/pull/66778) [#66586](https://github.com/StarRocks/starrocks/pull/66586) [#67432](https://github.com/StarRocks/starrocks/pull/67432) [#67478](https://github.com/StarRocks/starrocks/pull/67478) [#67554](https://github.com/StarRocks/starrocks/pull/67554) [#66796](https://github.com/StarRocks/starrocks/pull/66796) [#67392](https://github.com/StarRocks/starrocks/pull/67392) [#67878](https://github.com/StarRocks/starrocks/pull/67878) [#65908](https://github.com/StarRocks/starrocks/pull/65908) [#68677](https://github.com/StarRocks/starrocks/pull/68677) [#68123](https://github.com/StarRocks/starrocks/pull/68123) [#69865](https://github.com/StarRocks/starrocks/pull/69865)
 
 - **高速スキーマ進化 V2**
 
