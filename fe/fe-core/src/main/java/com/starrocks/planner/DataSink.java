@@ -109,6 +109,14 @@ public abstract class DataSink {
         return false;
     }
 
+    /**
+     * Whether this sink writes files through a BE connector sink. Such a sink takes its DOP from the sink DOP session
+     * variables and not from the scan DOP of the fragment.
+     */
+    public boolean isConnectorFileSink() {
+        return false;
+    }
+
     public boolean canUsePipeLine() {
         return true;
     }

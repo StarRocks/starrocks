@@ -135,4 +135,9 @@ public class HiveTableSink extends DataSink {
     public String getStagingDir() {
         return stagingDir;
     }
+
+    @Override
+    public boolean isConnectorFileSink() {
+        return true;
+    }
 }

@@ -167,4 +167,9 @@ public class IcebergTableSink extends DataSink {
     public boolean canUseRuntimeAdaptiveDop() {
         return true;
     }
+
+    @Override
+    public boolean isConnectorFileSink() {
+        return true;
+    }
 }

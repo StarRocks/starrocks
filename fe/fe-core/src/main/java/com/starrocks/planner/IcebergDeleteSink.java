@@ -200,4 +200,9 @@ public class IcebergDeleteSink extends DataSink {
     public boolean isUnpartitionedTable() {
         return !icebergTable.isPartitioned();
     }
+
+    @Override
+    public boolean isConnectorFileSink() {
+        return true;
+    }
 }

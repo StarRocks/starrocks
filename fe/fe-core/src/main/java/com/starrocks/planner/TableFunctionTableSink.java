@@ -82,4 +82,9 @@ public class TableFunctionTableSink extends DataSink {
     }
 
     public boolean isWriteSingleFile() { return table.isWriteSingleFile(); }
+
+    @Override
+    public boolean isConnectorFileSink() {
+        return true;
+    }
 }

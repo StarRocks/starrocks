@@ -17,14 +17,11 @@ package com.starrocks.qe.scheduler.dag;
 import com.google.common.collect.Maps;
 import com.starrocks.common.util.DebugUtil;
 import com.starrocks.planner.DataSink;
-import com.starrocks.planner.HiveTableSink;
 import com.starrocks.planner.IcebergDeleteSink;
-import com.starrocks.planner.IcebergTableSink;
 import com.starrocks.planner.PlanFragment;
 import com.starrocks.planner.PlanFragmentId;
 import com.starrocks.planner.PlanNodeId;
 import com.starrocks.planner.ScanNode;
-import com.starrocks.planner.TableFunctionTableSink;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.qe.scheduler.ExplainBuilder;
@@ -410,10 +407,7 @@ public class FragmentInstance {
         int dop = fragment.getPipelineDop();
         ConnectContext connectContext = ConnectContext.get();
         SessionVariable sessionVariable = connectContext != null ? connectContext.getSessionVariable() : null;
-        if (!(dataSink instanceof IcebergTableSink 
-                || dataSink instanceof IcebergDeleteSink
-                || dataSink instanceof HiveTableSink
-                || dataSink instanceof TableFunctionTableSink)) {
+        if (dataSink == null || !dataSink.isConnectorFileSink()) {
             // With scan ranges assigned per driver sequence, this instance's pipeline DOP is its own scan DOP
             // (min(pipeline_dop, its scan ranges)), so a sink with the same DOP needs no local exchange in between.
             // The fragment-wide DOP holds the scan DOP of whichever instance was assigned last, which differs from
