@@ -14,20 +14,33 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <memory>
+#include <set>
+#include <string>
 #include <vector>
 
 #include "base/testutil/assert.h"
 #include "column/chunk.h"
 #include "column/column_helper.h"
 #include "common/object_pool.h"
+#include "common/runtime_profile.h"
+#include "compute_env/spill/input_stream.h"
 #include "compute_env/spill/options.h"
+#include "compute_env/spill/partition.h"
+#include "compute_env/spill/spill_components.h"
 #include "compute_env/spill/spiller.h"
 #include "compute_env/spill/spiller_factory.h"
 #include "exec/aggregator.h"
 #include "exec/pipeline/aggregate/aggregate_distinct_blocking_sink_operator.h"
+#include "exec/pipeline/aggregate/aggregate_distinct_blocking_source_operator.h"
 #include "exec/pipeline/aggregate/aggregate_distinct_streaming_sink_operator.h"
+#include "exec/pipeline/aggregate/spillable_aggregate_distinct_blocking_operator.h"
+#include "exec/pipeline/aggregate/spillable_partitionwise_distinct_operator.h"
 #include "exec/pipeline/bucket_process_operator.h"
+#include "exec/pipeline/spill_process_channel.h"
+#include "exec/query_cache/conjugate_operator.h"
+#include "exec/runtime/query_context.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
@@ -125,6 +138,39 @@ protected:
         blocking->aggregator_factory()->get_or_create(0)->set_spiller(std::move(spiller));
     }
 
+    // A sink factory DistinctBlockingNode plans for an aggregation that may spill. Each sink it creates gets a spiller
+    // of its own. Its prepare() reads the spill options from the spill manager and the workgroup of a running query;
+    // nothing here spills, so give it the defaults instead.
+    template <class SinkFactory>
+    OpFactoryPtr make_spillable_sink_factory(const AggregatorFactoryPtr& aggregators) {
+        auto channels = std::make_shared<SpillProcessChannelFactory>(1);
+        auto factory = std::make_shared<SinkFactory>(2, 1, aggregators, channels);
+        factory->_spill_options = std::make_shared<spill::SpilledOptions>();
+        _factories.emplace_back(std::move(factory));
+        return _factories.back();
+    }
+
+    OpFactoryPtr spillable_sink_factory(const AggregatorFactoryPtr& aggregators, bool partition_wise) {
+        if (partition_wise) {
+            return make_spillable_sink_factory<SpillablePartitionWiseDistinctSinkOperatorFactory>(aggregators);
+        }
+        return make_spillable_sink_factory<SpillableAggregateDistinctBlockingSinkOperatorFactory>(aggregators);
+    }
+
+    // The distinct sink behind a spillable sink: the sink itself, or the one a partition-wise sink wraps.
+    static AggregateDistinctBlockingSinkOperator* distinct_sink_of(const OperatorPtr& sink) {
+        if (auto* partition_wise = dynamic_cast<SpillablePartitionWiseDistinctSinkOperator*>(sink.get())) {
+            return partition_wise->_distinct_op.get();
+        }
+        return dynamic_cast<AggregateDistinctBlockingSinkOperator*>(sink.get());
+    }
+
+    // The spillable sinks add the bytes they spill to the query's total, so they need a query to prepare.
+    void attach_query_context() {
+        _query_ctx = std::make_shared<QueryContext>();
+        _state->set_query_ctx(_query_ctx.get(), &_query_ctx->query_runtime_state(), _query_ctx->object_pool());
+    }
+
     OperatorPtr prepared(OperatorPtr op) {
         // The order a pipeline driver uses: operator-level prepare, then the per-driver local state.
         EXPECT_OK(op->prepare(_state));
@@ -139,6 +185,8 @@ protected:
         }
     }
 
+    // Declared before _pool, which owns the RuntimeState that points to it.
+    std::shared_ptr<QueryContext> _query_ctx;
     ObjectPool _pool;
     RuntimeState* _state = nullptr;
     DescriptorTbl* _desc_tbl = nullptr;
@@ -156,6 +204,23 @@ TEST_F(AggregateDistinctLimitTest, StreamingSinkFinishesOnTheChunkThatFillsTheLi
 
     EXPECT_TRUE(sink->is_finished()) << "the LIMIT is filled; waiting for more input can mean reading every file";
     EXPECT_FALSE(sink->need_input());
+}
+
+// push_chunk does not rely on its caller to stop at the LIMIT: a chunk that still reaches the streaming sink once it
+// holds the LIMIT finishes the sink and adds none of its keys.
+TEST_F(AggregateDistinctLimitTest, StreamingSinkAddsNoKeysOnceTheLimitIsFilled) {
+    auto aggregators = std::make_shared<AggregatorFactory>(node(/*limit=*/1));
+    _factories.emplace_back(std::make_shared<AggregateDistinctStreamingSinkOperatorFactory>(2, 1, aggregators));
+    auto sink = prepared(_factories.back()->create(1, 0));
+    ASSERT_OK(sink->push_chunk(_state, chunk_of(42, 100)));
+    ASSERT_TRUE(sink->is_finished());
+
+    ASSERT_OK(sink->push_chunk(_state, chunk_of(7, 100)));
+
+    EXPECT_TRUE(sink->is_finished());
+    EXPECT_FALSE(sink->need_input());
+    EXPECT_EQ(size_t{1}, aggregators->get_or_create(0)->hash_set_variant().size())
+            << "keys past the filled LIMIT are not kept";
 }
 
 // The blocking (merge) sink behind the exchange: same rule.
@@ -221,6 +286,108 @@ TEST_F(AggregateDistinctLimitTest, BlockingSinkFinishesOnTheChunkThatFillsTheLim
             EXPECT_TRUE(sink->is_finished());
         }
     }
+}
+
+// An aggregation that may spill gets its sinks from SpillableAggregateDistinctBlockingSinkOperatorFactory or, when
+// partition-wise, from SpillablePartitionWiseDistinctSinkOperatorFactory, which wraps the plain factory. Like the
+// plain factory, they hand each sink the LIMIT countdown and the wakeup its aggregation shares, and they add a
+// spiller. The rule above holds for the sinks they create: before anything has spilled, the chunk that fills the
+// LIMIT finishes the sink, and once something has, the sink reads on.
+TEST_F(AggregateDistinctLimitTest, SpillableSinksFinishOnTheChunkThatFillsTheLimitOnlyBeforeTheyHaveSpilled) {
+    attach_query_context();
+    for (bool partition_wise : {false, true}) {
+        for (size_t spilled_rows : {size_t{0}, size_t{1}}) {
+            SCOPED_TRACE(std::string(partition_wise ? "partition-wise" : "not partition-wise") +
+                         (spilled_rows > 0 ? ", spilled" : ", not spilled yet"));
+            auto aggregators = std::make_shared<AggregatorFactory>(node(/*limit=*/2));
+            auto factory = spillable_sink_factory(aggregators, partition_wise);
+            auto sink = prepared(factory->create(/*dop=*/1, /*driver_sequence=*/0));
+            AggregateDistinctBlockingSinkOperator* distinct = distinct_sink_of(sink);
+            ASSERT_TRUE(distinct != nullptr);
+            EXPECT_EQ(&aggregators->get_shared_limit_countdown(), &distinct->_shared_limit_countdown);
+            EXPECT_EQ(&aggregators->shared_limit_observable(), &distinct->_shared_limit_observable);
+            auto spiller = aggregators->get_or_create(0)->spiller();
+            ASSERT_TRUE(spiller != nullptr);
+            spiller->mutable_spilled_append_rows() = spilled_rows;
+
+            ASSERT_OK(sink->push_chunk(_state, chunk_of(7, 10)));
+            ASSERT_OK(sink->push_chunk(_state, chunk_of(8, 10)));
+
+            if (spilled_rows > 0) {
+                EXPECT_FALSE(sink->is_finished()) << "finishing now would drop the keys of this chunk";
+            } else {
+                EXPECT_TRUE(sink->is_finished());
+            }
+            EXPECT_EQ(size_t{2}, aggregators->get_or_create(0)->hash_set_variant().size());
+        }
+    }
+}
+
+// The restore side of a partition-wise spill. A spilled aggregation restores its keys one partition at a time and
+// aggregates each partition again in a sink of its own. That sink has no spiller, so it finishes on the chunk that
+// fills the LIMIT, and the keys it holds are final then (no aggregate functions). The source must drop the rest of
+// the partition instead of pushing it into the finished sink, and return exactly the LIMIT keys.
+TEST_F(AggregateDistinctLimitTest, PartitionWiseRestoreDropsTheRestOfAPartitionOnceTheLimitIsFilled) {
+    // The aggregation that spilled, with the spiller its partition-wise sink gave it.
+    auto spilled_aggregators = std::make_shared<AggregatorFactory>(node(/*limit=*/2));
+    auto spiller = spill::make_spilled_factory()->create(spill::SpilledOptions());
+    spiller->mutable_spilled_append_rows() = 30;
+    // Restoring a chunk updates the spill counters in the profile of the spilling operator.
+    auto* profile = _pool.add(new RuntimeProfile("spill"));
+    spiller->set_metrics(spill::SpillProcessMetrics(profile, _pool.add(new std::atomic_int64_t(0))));
+    spilled_aggregators->get_or_create(0)->set_spiller(spiller);
+
+    // The sink and source that aggregate one restored partition, paired as DistinctBlockingNode pairs them.
+    auto partition_aggregators = std::make_shared<AggregatorFactory>(node(/*limit=*/2));
+    auto partition_sinks =
+            std::make_shared<AggregateDistinctBlockingSinkOperatorFactory>(2, 1, partition_aggregators, nullptr);
+    auto partition_sources =
+            std::make_shared<AggregateDistinctBlockingSourceOperatorFactory>(3, 1, partition_aggregators);
+    auto sources = std::make_shared<SpillablePartitionWiseDistinctSourceOperatorFactory>(4, 1, spilled_aggregators);
+    sources->set_pw_distinct_factory(
+            std::make_shared<query_cache::ConjugateOperatorFactory>(partition_sinks, partition_sources));
+    _factories.emplace_back(sources);
+    auto source = std::static_pointer_cast<SpillablePartitionWiseDistinctSourceOperator>(
+            prepared(sources->create(/*dop=*/1, /*driver_sequence=*/0)));
+
+    // One spilled partition with the keys 7, 8 and 9. It is already in memory, so restoring it takes no IO task.
+    auto stream =
+            spill::SpillInputStream::as_stream({chunk_of(7, 10), chunk_of(8, 10), chunk_of(9, 10)}, spiller.get());
+    stream->mark_is_eof();
+    auto reader = std::make_shared<spill::SpillerReader>(spiller.get());
+    reader->set_stream(stream);
+    source->_partitions.push_back(_pool.add(new SpillPartitionInfo(1)));
+    source->_curr_partition_reader = reader;
+
+    // Each pull restores the next chunk of the partition and passes it to the partition's sink.
+    auto pull = [&]() -> ChunkPtr {
+        auto chunk = source->pull_chunk(_state);
+        EXPECT_OK(chunk.status());
+        if (!chunk.ok()) {
+            return nullptr;
+        }
+        return chunk.value();
+    };
+    auto partition_aggregator = partition_aggregators->get_or_create(0);
+    EXPECT_EQ(nullptr, pull());
+    EXPECT_EQ(size_t{1}, partition_aggregator->hash_set_variant().size());
+    EXPECT_EQ(nullptr, pull());
+    EXPECT_EQ(size_t{2}, partition_aggregator->hash_set_variant().size());
+    EXPECT_FALSE(source->_pw_distinct->need_input()) << "the chunk that fills the LIMIT finishes the partition's sink";
+
+    EXPECT_EQ(nullptr, pull());
+    EXPECT_EQ(size_t{2}, partition_aggregator->hash_set_variant().size()) << "the chunk past the LIMIT is dropped";
+
+    // The end of the partition, then its keys.
+    EXPECT_EQ(nullptr, pull());
+    ChunkPtr result = pull();
+    ASSERT_TRUE(result != nullptr);
+    std::set<int64_t> keys;
+    for (size_t i = 0; i < result->num_rows(); ++i) {
+        keys.insert(result->get_column_by_index(0)->get(i).get_int64());
+    }
+    EXPECT_EQ(size_t{2}, result->num_rows());
+    EXPECT_EQ((std::set<int64_t>{7, 8}), keys);
 }
 
 // A one-phase DISTINCT ... LIMIT with several drivers. The input is hash-partitioned by key, so a key reaches one
