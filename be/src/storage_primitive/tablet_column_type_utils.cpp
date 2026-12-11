@@ -78,6 +78,8 @@ uint32_t get_tablet_column_field_length_by_type(LogicalType type, uint32_t strin
         return 0; // Native geo persistence is not supported.
     case TYPE_FILE:
         return 0; // FILE has no native storage.
+    case TYPE_TIMESTAMPTZ:
+        return 0; // TIMESTAMP WITH TIME ZONE has no native storage yet.
     }
     return 0;
 }

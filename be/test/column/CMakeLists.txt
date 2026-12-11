@@ -40,6 +40,7 @@ set(COLUMN_TEST_FILES
     raw_data_visitor_test.cpp
     column_viewer_core_test.cpp
     fixed_length_column_core_test.cpp
+    timestamptz_column_test.cpp
     column_hash_core_test.cpp
     array_column_core_test.cpp
     array_view_column_core_test.cpp

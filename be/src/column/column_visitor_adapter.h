@@ -64,6 +64,7 @@ public:
     Status visit(const DateColumn& column) override { return _impl->do_visit(column); }
 
     Status visit(const TimestampColumn& column) override { return _impl->do_visit(column); }
+    Status visit(const TimestampTzColumn& column) override { return _impl->do_visit(column); }
 
     Status visit(const DecimalColumn& column) override { return _impl->do_visit(column); }
 
@@ -143,6 +144,7 @@ public:
     Status visit(DateColumn* column) override { return _impl->do_visit(column); }
 
     Status visit(TimestampColumn* column) override { return _impl->do_visit(column); }
+    Status visit(TimestampTzColumn* column) override { return _impl->do_visit(column); }
 
     Status visit(DecimalColumn* column) override { return _impl->do_visit(column); }
 

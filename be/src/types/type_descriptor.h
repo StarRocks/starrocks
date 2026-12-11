@@ -327,6 +327,8 @@ struct TypeDescriptor {
 
     inline bool is_file_type() const { return type == TYPE_FILE; }
 
+    inline bool is_timestamptz_type() const { return type == TYPE_TIMESTAMPTZ; }
+
     inline bool is_array_type() const { return type == TYPE_ARRAY; }
 
     inline bool is_map_type() const { return type == TYPE_MAP; }

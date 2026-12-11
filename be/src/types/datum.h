@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <cstring>
 #include <map>
 #include <type_traits>
 #include <variant>
@@ -25,6 +26,7 @@
 #include "base/types/uint24.h"
 #include "common/overloaded.h"
 #include "types/decimalv2_value.h"
+#include "types/timestamp_tz_value.h"
 #include "types/timestamp_value.h"
 
 namespace starrocks {
@@ -77,6 +79,7 @@ public:
     float get_float() const { return get<float>(); }
     double get_double() const { return get<double>(); }
     TimestampValue get_timestamp() const { return get<TimestampValue>(); }
+    TimestampTzValue get_timestamptz() const { return get<TimestampTzValue>(); }
     DateValue get_date() const { return get<DateValue>(); }
     const Slice& get_slice() const { return get<Slice>(); }
     const int128_t& get_int128() const { return get<int128_t>(); }
@@ -126,6 +129,10 @@ public:
         } else if constexpr (std::is_same_v<TimestampValue, T>) {
             static_assert(sizeof(TimestampValue) == sizeof(int64_t));
             return reinterpret_cast<const T&>(std::get<int64_t>(_value));
+        } else if constexpr (std::is_same_v<TimestampTzValue, T>) {
+            // Stored as the int128_t alternative; the padding is zero, so equal values have equal storage.
+            static_assert(sizeof(TimestampTzValue) == sizeof(int128_t));
+            return reinterpret_cast<const T&>(std::get<int128_t>(_value));
         } else if constexpr (std::is_same_v<bool, T>) {
             return reinterpret_cast<const T&>(std::get<int8_t>(_value));
         } else if constexpr (std::is_unsigned_v<T>) {
@@ -141,6 +148,10 @@ public:
             _value = value.julian();
         } else if constexpr (std::is_same_v<TimestampValue, T>) {
             _value = value.timestamp();
+        } else if constexpr (std::is_same_v<TimestampTzValue, T>) {
+            int128_t storage;
+            std::memcpy(&storage, &value, sizeof(storage));
+            _value = storage;
         } else if constexpr (std::is_same_v<bool, T>) {
             _value = (int8_t)value;
         } else if constexpr (std::is_unsigned_v<T>) {

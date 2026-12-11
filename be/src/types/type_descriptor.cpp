@@ -284,7 +284,8 @@ bool TypeDescriptor::support_join() const {
     if (type == TYPE_ARRAY || type == TYPE_MAP || type == TYPE_STRUCT) {
         return std::all_of(children.begin(), children.end(), [](const TypeDescriptor& t) { return t.support_join(); });
     }
-    return !is_object_type(type) && type != TYPE_FILE;
+    // TIMESTAMPTZ values compare by instant, but hashing does not yet ignore the zone.
+    return !is_object_type(type) && type != TYPE_FILE && type != TYPE_TIMESTAMPTZ;
 }
 
 bool TypeDescriptor::support_orderby() const {
@@ -297,7 +298,7 @@ bool TypeDescriptor::support_orderby() const {
                                        [](const TypeDescriptor& t) { return t.support_orderby(); });
         return all_support;
     }
-    return !is_object_type(type) && type != TYPE_MAP && type != TYPE_FILE;
+    return !is_object_type(type) && type != TYPE_MAP && type != TYPE_FILE && type != TYPE_TIMESTAMPTZ;
 }
 
 bool TypeDescriptor::support_groupby() const {
@@ -306,7 +307,7 @@ bool TypeDescriptor::support_groupby() const {
         return std::all_of(children.begin(), children.end(),
                            [](const TypeDescriptor& t) { return t.support_groupby(); });
     }
-    return !is_object_type(type) && type != TYPE_FILE;
+    return !is_object_type(type) && type != TYPE_FILE && type != TYPE_TIMESTAMPTZ;
 }
 
 TypeDescriptor TypeDescriptor::from_storage_type_info(TypeInfo* type_info) {
@@ -376,6 +377,7 @@ int TypeDescriptor::get_slot_size() const {
     case TYPE_LARGEINT:
     case TYPE_DECIMALV2:
     case TYPE_DECIMAL128:
+    case TYPE_TIMESTAMPTZ:
         return 16;
     case TYPE_DECIMAL256:
     case TYPE_INT256:
