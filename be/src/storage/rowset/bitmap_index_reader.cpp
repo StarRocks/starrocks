@@ -234,6 +234,12 @@ StatusOr<Buffer<rowid_t>> SegmentBitmapIndexIterator::filter_dict_by_predicate(
         const roaring::Roaring* rowids, const std::function<bool(const Slice*)>& predicate) const {
     Buffer<rowid_t> hit_rowids;
 
+    // Dictionary entries are read in batches of at most kDictBatchSize into one reused column: reading a whole range at
+    // once would hold every candidate entry of the segment (up to the whole dictionary) in memory at the same time.
+    constexpr size_t kDictBatchSize = 1024;
+    auto col = ChunkFactory::column_from_field_type(TYPE_VARCHAR, false);
+    const auto* values = down_cast<const BinaryColumn*>(col.get());
+
     // Check if dictionary column has ordinal index
     // Old indexes or indexes without ngram support don't have ordinal index on dictionary column
     if (!_reader->_dict_column_reader->support_ordinal_seek()) {
@@ -244,35 +250,34 @@ StatusOr<Buffer<rowid_t>> SegmentBitmapIndexIterator::filter_dict_by_predicate(
         RETURN_IF_ERROR(_dict_column_iter->seek_at_or_after(&min_value, &exact_match));
 
         const auto num_dicts = num_dictionaries();
-        auto col = ChunkFactory::column_from_field_type(TYPE_VARCHAR, false);
-
-        // Read all dictionaries starting from current position
-        rowid_t start_ordinal = _dict_column_iter->get_current_ordinal();
-        size_t to_read = num_dicts - start_ordinal;
-        size_t read = to_read;
-        RETURN_IF_ERROR(_dict_column_iter->next_batch(&read, col.get()));
-        if (to_read != read) {
-            return Status::InternalError(
-                    fmt::format("read dict column failed, expect {} rows, but got {} rows.", to_read, read));
-        }
-
-        ColumnViewer<TYPE_VARCHAR> viewer(std::move(col));
-        for (uint32_t i = 0; i < viewer.size(); ++i) {
-            rowid_t dict_ordinal = start_ordinal + i;
-            if (rowids->contains(dict_ordinal)) {
-                auto value = viewer.value(i);
-                if (predicate(&value)) {
-                    hit_rowids.push_back(dict_ordinal);
+        // one seek; each next_batch() continues where the previous one ended
+        rowid_t next_ordinal = _dict_column_iter->get_current_ordinal();
+        while (next_ordinal < num_dicts) {
+            const size_t to_read = std::min<size_t>(kDictBatchSize, num_dicts - next_ordinal);
+            size_t read = to_read;
+            col->reset_column();
+            RETURN_IF_ERROR(_dict_column_iter->next_batch(&read, col.get()));
+            if (to_read != read) {
+                return Status::InternalError(
+                        fmt::format("read dict column failed, expect {} rows, but got {} rows.", to_read, read));
+            }
+            for (size_t i = 0; i < read; ++i) {
+                const rowid_t dict_ordinal = next_ordinal + i;
+                if (rowids->contains(dict_ordinal)) {
+                    Slice value = values->get_slice(i);
+                    if (predicate(&value)) {
+                        hit_rowids.push_back(dict_ordinal);
+                    }
                 }
             }
+            next_ordinal += read;
         }
     } else {
         // Fast path: use seek_to_ordinal for indexes with ordinal index
         BitmapRangeIterator it(*rowids);
         uint32_t from, to;
-        const auto max_range = rowids->cardinality();
-        while (it.next_range(max_range, &from, &to)) {
-            auto col = ChunkFactory::column_from_field_type(TYPE_VARCHAR, false);
+        while (it.next_range(kDictBatchSize, &from, &to)) {
+            col->reset_column();
             RETURN_IF_ERROR(_dict_column_iter->seek_to_ordinal(from));
             size_t num_to_read = to - from;
             size_t read = num_to_read;
@@ -281,10 +286,8 @@ StatusOr<Buffer<rowid_t>> SegmentBitmapIndexIterator::filter_dict_by_predicate(
                 return Status::InternalError(
                         fmt::format("read dict column failed, expect {} rows, but got {} rows.", num_to_read, read));
             }
-
-            ColumnViewer<TYPE_VARCHAR> viewer(std::move(col));
-            for (int i = 0; i < viewer.size(); ++i) {
-                auto value = viewer.value(i);
+            for (size_t i = 0; i < read; ++i) {
+                Slice value = values->get_slice(i);
                 if (predicate(&value)) {
                     hit_rowids.push_back(from + i);
                 }
