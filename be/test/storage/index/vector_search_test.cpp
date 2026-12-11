@@ -58,6 +58,7 @@
 #include "storage/chunk_helper.h"
 #include "storage/column_predicate_rewriter.h"
 #include "storage/index/index_descriptor.h"
+#include "storage/index/inverted/inverted_index_common.h"
 #include "storage/index/vector/tenann/del_id_filter.h"
 #include "storage/index/vector/vector_index_cache.h"
 #include "storage/index/vector/vector_index_reader.h"
@@ -2004,9 +2005,32 @@ protected:
         c4->set_aggregation("NONE");
         return pb;
     }
-    std::shared_ptr<TabletSchema> write_schema() { return TabletSchema::create(base_schema_pb()); }
-    std::shared_ptr<TabletSchema> read_schema_with_index(const std::string& metric = "l2_distance") {
+    // Builtin GIN (parser none) on the tag column (uid 4): an equality predicate on tag is resolved by the
+    // index in _apply_inverted_index and erased from pred_tree.
+    static void add_tag_gin_index(TabletSchemaPB* pb) {
+        TabletIndex props;
+        props.add_common_properties(INVERTED_IMP_KEY, TYPE_BUILTIN);
+        props.add_index_properties(INVERTED_INDEX_PARSER_KEY, INVERTED_INDEX_PARSER_NONE);
+        auto* idx = pb->add_table_indices();
+        idx->set_index_id(kIndexId + 1);
+        idx->set_index_name("tag_gin");
+        idx->set_index_type(IndexType::GIN);
+        idx->add_col_unique_id(4);
+        idx->set_index_properties(props.properties_to_json());
+    }
+    std::shared_ptr<TabletSchema> write_schema(bool tag_gin_index = false) {
         auto pb = base_schema_pb();
+        if (tag_gin_index) {
+            add_tag_gin_index(&pb);
+        }
+        return TabletSchema::create(pb);
+    }
+    std::shared_ptr<TabletSchema> read_schema_with_index(const std::string& metric = "l2_distance",
+                                                         bool tag_gin_index = false) {
+        auto pb = base_schema_pb();
+        if (tag_gin_index) {
+            add_tag_gin_index(&pb);
+        }
         auto* idx = pb.add_table_indices();
         idx->set_index_id(kIndexId);
         idx->set_index_name("vector_index");
@@ -2052,6 +2076,7 @@ protected:
         bool tag_global_dict = false;     // activate a global dictionary on tag (cid 3) so _rewrite_predicates
                                           // rewrites a delete predicate on tag into a global-dict-code predicate
         bool with_runtime_filter = false; // register an (unarrived) pushdown RF -> must route to BRUTE
+        bool tag_gin_index = false;       // build a builtin GIN on tag and enable GIN filtering for the scan
         // Storage delete predicates (DELETE ... WHERE on a DUP table). When set, they must be pre-applied
         // before the ANN top-k narrowing, so the search ranks live rows only. Empty -> no delete.
         DisjunctivePredicates delete_predicates;
@@ -2066,6 +2091,7 @@ protected:
         int64_t raw_rows_read = -1;
         int64_t del_pruned = -1;   // rows the delete-predicate zone-map prune skipped from row-level eval
         int64_t del_filtered = -1; // rows the delete pre-apply actually removed (rows_del_filtered)
+        int64_t gin_filtered = -1; // rows the inverted index removed from the scan range (rows_gin_filtered)
     };
 
     // L2 and cosine disagree on this data: row 6 is cosine-best (1.0) but l2-worst; row 7 ~0.707.
@@ -2098,7 +2124,7 @@ protected:
         }
 
         // write segment (id, vector, filter_col)
-        auto wschema = write_schema();
+        auto wschema = write_schema(cfg.tag_gin_index);
         std::string seg_file = kDir + "/seg.dat";
         ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(seg_file));
         SegmentWriterOptions wopts;
@@ -2120,7 +2146,7 @@ protected:
         ASSERT_OK(writer.append_chunk(*chunk));
         uint64_t seg_sz = 0, idx_sz = 0, footer = 0;
         ASSERT_OK(writer.finalize(&seg_sz, &idx_sz, &footer));
-        auto rschema = read_schema_with_index(cfg.metric);
+        auto rschema = read_schema_with_index(cfg.metric, cfg.tag_gin_index);
         ASSIGN_OR_ABORT(auto segment, Segment::open(_fs, FileInfo{seg_file}, 0, rschema));
 
         // Unique rowset id per test: the TenANN index cache is process-global and keyed by index
@@ -2190,6 +2216,7 @@ protected:
         seg_opts.enable_predicate_col_late_materialize = pred_col_late_mat;
         seg_opts.pred_tree = std::move(pred_tree);
         seg_opts.delete_predicates = cfg.delete_predicates;
+        seg_opts.enable_gin_filter = cfg.tag_gin_index;
 
         // Activate a global dictionary on the tag column (cid 3) when requested, so _rewrite_predicates
         // rewrites a delete predicate on tag into a global-dict-code (INT) predicate. The maps must outlive
@@ -2292,6 +2319,7 @@ protected:
         result->raw_rows_read = static_cast<int64_t>(stats.raw_rows_read);
         result->del_pruned = stats.rows_del_predicate_zone_map_pruned;
         result->del_filtered = stats.rows_del_filtered;
+        result->gin_filtered = stats.rows_gin_filtered;
     }
 };
 
@@ -2611,6 +2639,45 @@ TEST_F(VectorResidualPrefilterTest, sparse_ratio_short_circuits_search) {
     run_residual_case(make_ge_tree(pred, "4"), /*above_predicate=*/false, &res);
     EXPECT_EQ(res.ids, (std::vector<int64_t>{4, 5, 6}));
     EXPECT_EQ(res.search_ns, 0) << "filtered ANN search ran despite ratio gate";
+}
+
+TEST_F(VectorResidualPrefilterTest, gin_narrowed_scope_short_circuits_search) {
+    // tag = 'blue' is resolved by the GIN index on tag and erased from pred_tree, so the vector stage sees
+    // an empty pred_tree over a range already narrowed to {4,5,6,7}. That range must still count as
+    // pre-narrowed: with threshold 0.5 over 8 rows, cardinality 4 <= 4 fires the ratio leg and the
+    // candidates are scored exactly. Before the fix the empty pred_tree made the stage treat the range as
+    // unfiltered and run the filtered HNSW search, which can under-return on a sparse range.
+    double saved = config::vector_index_brute_selectivity_threshold;
+    config::vector_index_brute_selectivity_threshold = 0.5;
+    DeferOp restore([&] { config::vector_index_brute_selectivity_threshold = saved; });
+    ResidualCaseConfig cfg;
+    cfg.with_tag_column = true;
+    cfg.tag_gin_index = true;
+    std::unique_ptr<ColumnPredicate> pred;
+    ResidualCaseResult res;
+    run_residual_case(make_tag_tree(pred, /*eq=*/true, "blue"), /*above_predicate=*/false, &res,
+                      /*pred_col_late_mat=*/false, &cfg);
+    EXPECT_EQ(res.gin_filtered, 4) << "the GIN index must have resolved tag = 'blue', not the residual path";
+    EXPECT_EQ(res.ids, (std::vector<int64_t>{4, 5, 6}));
+    EXPECT_EQ(res.search_ns, 0) << "a GIN-narrowed range was not treated as pre-narrowed";
+}
+
+TEST_F(VectorResidualPrefilterTest, gin_predicate_keeping_every_row_runs_search) {
+    // tag IN ('red','blue') is resolved and erased by the GIN index too, but keeps all 8 rows, so nothing was
+    // narrowed. With threshold 1.0 the ratio leg would fire on any pre-narrowed range; the search must run.
+    double saved = config::vector_index_brute_selectivity_threshold;
+    config::vector_index_brute_selectivity_threshold = 1.0;
+    DeferOp restore([&] { config::vector_index_brute_selectivity_threshold = saved; });
+    ResidualCaseConfig cfg;
+    cfg.min_filter_col = 0;
+    cfg.with_tag_column = true;
+    cfg.tag_gin_index = true;
+    std::unique_ptr<ColumnPredicate> pred(
+            new_column_in_predicate(get_type_info(TYPE_VARCHAR), 3, std::vector<std::string>{"red", "blue"}));
+    ResidualCaseResult res;
+    run_residual_case(single_node_tree(pred.get()), /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
+    EXPECT_EQ(res.ids, (std::vector<int64_t>{0, 1, 2}));
+    EXPECT_GT(res.search_ns, 0) << "an index predicate that kept every row was treated as narrowing";
 }
 
 TEST_F(VectorResidualPrefilterTest, cosine_metric_survives_exact_rescan) {

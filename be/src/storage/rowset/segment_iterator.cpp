@@ -625,6 +625,9 @@ private:
     // exact rescan see live rows only. It also tells the read loop to skip its (now redundant) per-chunk
     // delete evaluation. False for non-vector scans (they rely on the read loop's per-chunk filter).
     bool _del_predicate_preapplied = false;
+    // True once _apply_inverted_index has narrowed _scan_range. The predicates it resolved are erased from
+    // pred_tree, so the vector stage cannot see from pred_tree alone that the candidate set is filtered.
+    bool _index_narrowed_scan_range = false;
 
     Status _get_del_vec_st;
     Status _get_dcg_st;
@@ -1085,6 +1088,7 @@ Status SegmentIterator::reset_for_reuse(const SegmentReadOptions& options) {
     // filter, so it must track the current delete_predicates, not the ctor-time ones (a reuse with a
     // different delete-predicate set would otherwise skip filtering on a non-delete-narrowed range).
     _del_predicate_preapplied = _opts.use_vector_index && !_opts.delete_predicates.empty();
+    _index_narrowed_scan_range = false;
     _reserve_chunk_size =
             static_cast<int32_t>(std::min(static_cast<uint32_t>(options.chunk_size), _segment->num_rows()));
     _inited = false;
@@ -1680,10 +1684,11 @@ Status SegmentIterator::_get_row_ranges_by_vector_index() {
         matched_cardinality = matched.cardinality();
         RETURN_IF(_scan_range.empty(), Status::OK());
         pre_narrowed = true;
-    } else if (_del_predicate_preapplied) {
-        // Deletes already folded into _scan_range by _apply_del_predicate. Treat the live set as
-        // pre-narrowed so the short-circuit / count gates still guard a filtered-HNSW under-return on a
-        // small or sparse live set. (With a residual, the branch above already ran over the live range.)
+    } else if (_del_predicate_preapplied || _index_narrowed_scan_range) {
+        // Deletes folded in by _apply_del_predicate, or predicates resolved (and erased) by
+        // _apply_inverted_index, already narrowed _scan_range. Treat the remaining set as pre-narrowed so
+        // the short-circuit / count gates still guard a filtered-HNSW under-return on a small or sparse
+        // set. (With a residual, the branch above already ran over the narrowed range.)
         matched = range2roaring(_scan_range);
         matched_cardinality = matched.cardinality();
         pre_narrowed = true;
@@ -5184,6 +5189,9 @@ Status SegmentIterator::_apply_inverted_index() {
     }
     DCHECK_LE(row_bitmap.cardinality(), _scan_range.span_size());
     _scan_range = roaring2range(row_bitmap);
+    if (row_bitmap.cardinality() < input_rows) {
+        _index_narrowed_scan_range = true;
+    }
 
     // ---------------------------------------------------------
     // Erase predicates that hit inverted index.

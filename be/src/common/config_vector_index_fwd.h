@@ -90,8 +90,8 @@ CONF_mDouble(vector_adaptive_ef_cap, "8.0");
 
 CONF_mInt64(vector_adaptive_ef_baseline_rows, "300000");
 
-// PRE short-circuit: when the residual pre-filter bitmap holds at most this fraction of the segment's
-// rows, skip the filtered ANN search and score the candidates exactly (a sparse bitmap makes the HNSW
+// PRE short-circuit: when the candidate set narrowed by the residual pre-filter, by pre-applied deletes
+// or by an inverted index holds at most this fraction of the segment's rows, skip the filtered ANN search and score the candidates exactly (a sparse bitmap makes the HNSW
 // traversal slow and likely to under-return, paying the exact rescan on top of the wasted search).
 // Routing only -- both paths are exact, a mis-set value costs speed, never correctness. 0 disables the
 // ratio check; the cardinality <= k short-circuit (a logical no-op search) always applies.
