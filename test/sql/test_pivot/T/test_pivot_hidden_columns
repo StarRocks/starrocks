@@ -1,0 +1,28 @@
+-- name: test_pivot_hidden_columns
+-- PIVOT groups by every input column it does not use. It used to take the hidden columns of the table too: the
+-- virtual _row_id_ & co. put every row into its own group, and with a synchronous MV on the table the scan was asked
+-- for the MV's columns, which the base index does not have ("invalid field name: mv_sum_quantity") (RB-1425).
+create table t_pivot (k int, g varchar(10), c varchar(10), v int) duplicate key(k) distributed by hash(k) buckets 3 properties ("replication_num" = "1");
+insert into t_pivot values (1, 'x', 'a', 10), (1, 'x', 'a', 100), (1, 'x', 'b', 7), (2, 'x', 'a', 20), (3, 'x', 'b', 5), (4, 'y', 'a', 1), (4, 'y', NULL, 3);
+-- rows sharing k and g are one group
+select * from t_pivot pivot (sum(v) for c in ('a', 'b')) order by k;
+select * from t_pivot pivot (sum(v) as s, count(*) as n for c in ('a' as ca, 'b' as cb)) order by k;
+select k, g, sum(case when c = 'a' then v end) a, sum(case when c = 'b' then v end) b from t_pivot group by k, g order by k;
+-- with synchronous MVs on the table
+create materialized view mv_pivot_g as select g, sum(v), count(v) from t_pivot group by g;
+function: wait_materialized_view_finish()
+create materialized view mv_pivot_c as select c, max(v), min(v) from t_pivot group by c;
+function: wait_materialized_view_finish()
+select * from t_pivot pivot (sum(v) for c in ('a', 'b')) order by k;
+select * from t_pivot pivot (max(v) for g in ('x', 'y')) order by k, c;
+select g, ca, cb from t_pivot pivot (sum(v) for c in ('a' as ca, 'b' as cb)) order by g, k;
+select count(*) from (select * from t_pivot pivot (sum(v) for c in ('a', 'b'))) t;
+select * from (select g, c, v from t_pivot) s pivot (sum(v) for c in ('a', 'b')) order by g;
+drop materialized view mv_pivot_g;
+drop materialized view mv_pivot_c;
+-- an expression partition adds a hidden __generated_partition_column_*: it must not split the groups either
+create table t_pivot_ep (k int, dt date, c varchar(10), v int) duplicate key(k) partition by (k, date_trunc('month', dt)) distributed by hash(k) buckets 1 properties ("replication_num" = "1");
+insert into t_pivot_ep values (1, '2024-01-05', 'a', 10), (1, '2024-02-07', 'a', 100), (1, '2024-01-09', 'b', 7), (2, '2024-03-01', 'a', 1);
+select * from t_pivot_ep pivot (sum(v) for dt in ('2024-01-05' as d1, '2024-02-07' as d2, '2024-01-09' as d3)) order by k, c;
+select * from t_pivot_ep pivot (max(dt) for c in ('a', 'b')) order by k, v;
+select k, c, sum(case when dt = '2024-01-05' then v end) d1, sum(case when dt = '2024-02-07' then v end) d2, sum(case when dt = '2024-01-09' then v end) d3 from t_pivot_ep group by k, c order by k, c;
