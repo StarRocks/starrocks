@@ -18,6 +18,7 @@ Map the SQL-tester framework and the end-to-end regression surface used to valid
 - `cd test && python3 run.py -l`
 - `cd test && python3 run.py -a sequential -c 1 -C cloud -v`
 - `cd test && python3 run.py -a sequential -c 1 -C native -v`
+- `cd test && python3 -m unittest discover -s lib -t . -p 'test_*.py' -v`
 
 ## Guardrails
 
@@ -30,6 +31,7 @@ Map the SQL-tester framework and the end-to-end regression surface used to valid
 - `T/` files define statements; `R/` files define validation expectations.
 - Use `[ORDER]`, `[UC]`, shell commands, and helper functions deliberately so expectations stay deterministic.
 - Cloud/native mode tags should reflect the actual runtime dependency of a case.
+- The framework's own code (`test/lib`, `test/*.py`) has unit tests in `test/lib/test_*.py` that need no cluster. The PR pipeline's `SQL-Tester Lib UT` job runs them on Python 3.9, the SQL-tester's version, when `test/lib/**`, `test/*.py` or `test/requirements.txt` changes.
 - Cross-FE behavior (a change made through one FE seen through another, e.g. external-table cache invalidation) is checked with `other_fe:` statements in `@multi_fe` cases. They need a cluster with a second FE and are skipped on a one-FE cluster; the PR pipeline deploys a second FE only for a PR labeled `multi-fe`. Rules in `test/README.md`, "RUN A STATEMENT ON ANOTHER FE".
 
 ## Sequential CI Coverage
