@@ -464,6 +464,23 @@ public class CompactionMgrTest {
     }
 
     @Test
+    public void testStartingCompactionDoesNotConsumeANewerManualRequest() {
+        CompactionMgr manager = new CompactionMgr();
+        PartitionIdentifier partition = new PartitionIdentifier(1, 2, 3);
+        manager.handleLoadingFinished(partition, 1, System.currentTimeMillis(), new Quantiles(0, 0, 0));
+
+        PartitionStatistics statistics = manager.triggerManualCompaction(partition);
+        PartitionStatisticsSnapshot scheduled = statistics.getSnapshot();
+        manager.triggerManualCompaction(partition);
+
+        manager.consumeScheduledPriority(scheduled);
+        Assertions.assertEquals(PartitionStatistics.CompactionPriority.MANUAL_COMPACT, statistics.getPriority());
+
+        manager.consumeScheduledPriority(statistics.getSnapshot());
+        Assertions.assertEquals(PartitionStatistics.CompactionPriority.DEFAULT, statistics.getPriority());
+    }
+
+    @Test
     public void testResumeCompactionAfterAlterPreservesOtherRetryTimes() {
         CompactionMgr compactionManager = new CompactionMgr();
         LakeTable table = new LakeTable();

@@ -2391,6 +2391,11 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
         // anything to roll back.
         boolean journaled = false;
         boolean createFinished = false;
+        // Flag to track when cleanup is needed AFTER lock release.
+        // When IF NOT EXISTS is used and table exists, we need to clean up the rejected candidate's
+        // tablets from TabletInvertedIndex and remove replicas from BE. This cleanup must happen
+        // outside the write lock because deleteAllReplicas() can be slow due to batching.
+        boolean cleanupRejectedTable = false;
         try {
             try {
                 if (!db.isExist()) {
@@ -2398,16 +2403,20 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
                 }
 
                 if (db.isTableExist(table)) {
+                    // Prepare for physical cleanup outside the lock.
+                    // The cleanup will be performed in the outer finally block after lock release,
+                    // because for OlapTable, TabletTaskExecutor.deleteAllReplicas() can be slow
+                    // due to batching and sleeping, and for LakeTable, shard cleanup can block.
+                    // See: https://github.com/StarRocks/starrocks/issues/85718
+                    cleanupRejectedTable = true;
                     if (!isSetIfNotExists) {
-                        table.delete(db.getId(), false);
                         ErrorReport.reportDdlException(ErrorCode.ERR_CANT_CREATE_TABLE, table.getName(),
                                 "table already exists");
                     } else {
                         LOG.info("Create table[{}] which already exists", table.getName());
-                        return;
                     }
+                    return;
                 }
-
                 // NOTE: The table metadata has been prepared. From the journal record below onwards a
                 // failure is no longer free -- it has to be rolled back, see rollbackJournaledCreate.
                 LOG.info("Successfully create table: {}-{}, in database: {}-{}",
@@ -2449,7 +2458,38 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
                         db.getFullName(), table.getName(), table.getId());
             }
         } finally {
-            if (journaled && !createFinished) {
+            if (cleanupRejectedTable) {
+                // Clean up the rejected table. For LakeTable/MaterializedView, deleteFromRecycleBin
+                // handles shard cleanup via LakeTableCleaner. For OlapTable, we must call individual
+                // cleanup methods to avoid blocking the write lock.
+                if (table.isCloudNativeTableOrMaterializedView()) {
+                    // For LakeTable/MaterializedView, perform cleanup.
+                    // deleteFromRecycleBin bypasses the recycle bin and performs direct cleanup,
+                    // avoiding the issue where the rejected table would be recycled under its
+                    // original name and potentially destroy the prior table's recovery window. (P1 Badge requirement)
+                    try {
+                        table.deleteFromRecycleBin(db.getId(), false);
+                    } catch (Exception e) {
+                        LOG.warn("Failed to clean up rejected LakeTable {}", db.getFullName(), e);
+                    }
+                } else if (table instanceof OlapTable olapTable) {
+                    // For OlapTable, physical replica deletion must happen outside the write lock
+                    // because TabletTaskExecutor.deleteAllReplicas() can be slow due to batching.
+                    try {
+                        // Call in the same order as OlapTable.delete():
+                        // 1. removeTableBinds: clean up storage volume bindings
+                        olapTable.removeTableBinds(false);
+                        // 2. removeTabletsFromInvertedIndex: remove tablets from FE's in-memory index
+                        olapTable.removeTabletsFromInvertedIndex();
+                        // 3. deleteAllReplicas: send delete tasks to BE for each tablet
+                        // Note: This is best-effort; failures are logged but don't interrupt cleanup.
+                        // The caller has already been informed of the CREATE IF NOT EXISTS result.
+                        TabletTaskExecutor.deleteAllReplicas(olapTable);
+                    } catch (Exception e) {
+                        LOG.warn("Failed to clean up rejected OlapTable {}-{}", db.getFullName(), table.getName(), e);
+                    }
+                }
+            } else if (journaled && !createFinished) {
                 rollbackJournaledCreate(db, table);
             }
         }

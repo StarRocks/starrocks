@@ -243,6 +243,15 @@ public class CompactionMgr implements MemoryTrackable {
         });
     }
 
+    void consumeScheduledPriority(PartitionStatisticsSnapshot snapshot) {
+        if (snapshot.getPriority() != PartitionStatistics.CompactionPriority.DEFAULT) {
+            partitionStatisticsHashMap.computeIfPresent(snapshot.getPartition(), (k, v) -> {
+                v.resetPriorityIfUnchanged(snapshot.getPriorityRevision());
+                return v;
+            });
+        }
+    }
+
     // The scheduler holds the table READ lock while setting this deadline.
     void deferCompactionForAlter(PartitionIdentifier partition, long delayMs) {
         PartitionStatistics statistics = getStatistics(partition);
