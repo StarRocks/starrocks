@@ -22,6 +22,7 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.MvUpdateInfo;
+import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.PartitionInfo;
 import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.Table;
@@ -33,6 +34,7 @@ import com.starrocks.common.tvr.TvrVersionRange;
 import com.starrocks.common.util.DebugUtil;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.MetadataMgr;
 import com.starrocks.sql.analyzer.AnalyzeState;
 import com.starrocks.sql.analyzer.ExpressionAnalyzer;
 import com.starrocks.sql.analyzer.Field;
@@ -75,6 +77,9 @@ import static com.starrocks.sql.optimizer.rule.transformation.materialization.Mv
 
 public final class ExternalTableCompensation extends TableCompensation {
     private List<PRangeCell> compensations;
+    // Resolved once so that every scan of the same ref base table pins the same snapshot.
+    private boolean paimonVersionResolved;
+    private TvrVersionRange refreshedPaimonVersionRange;
 
     public ExternalTableCompensation(Table refBaseTable, List<PRangeCell> compensations) {
         super(refBaseTable, MVTransparentState.COMPENSATE);
@@ -140,6 +145,20 @@ public final class ExternalTableCompensation extends TableCompensation {
             builder.setTableVersionRange(versionRange);
             externalExtraPredicate = getIcebergTableCompensation(optimizerContext, mv, (IcebergTable) currentTable,
                     refTableName, refPartitionColRefs);
+        } else if (refBaseTable instanceof PaimonTable) {
+            // An ordinary Paimon scan carries the auto-resolved TvrTableSnapshot; an explicit
+            // FOR VERSION/TIMESTAMP AS OF carries another range and must keep it.
+            TvrVersionRange scanVersionRange = scanOperator.getTvrVersionRange();
+            if (scanVersionRange == null || scanVersionRange instanceof TvrTableSnapshot) {
+                if (!paimonVersionResolved && !resolvePaimonVersionRange(mv)) {
+                    return null;
+                }
+                // Keep the plan's table object: its column maps and slot types were built from it, and
+                // PaimonScanNode resolves the native table from the catalog again when planning splits.
+                // Only the pinned snapshot needs to move forward.
+                builder.setTableVersionRange(refreshedPaimonVersionRange);
+            }
+            externalExtraPredicate = convertRangeCellsToPredicate(refPartitionColRefs, compensations, true);
         } else {
             // for non iceberg table, it's safe to convert partition ranges to in predicates directly.
             // this is because they don't have partition transformations and is hive-partition-like, its partition values
@@ -151,6 +170,33 @@ public final class ExternalTableCompensation extends TableCompensation {
         ScalarOperator finalPredicate = Utils.compoundAnd(scanOperator.getPredicate(), externalExtraPredicate);
         builder.setPredicate(finalPredicate);
         return builder.build();
+    }
+
+    /**
+     * Resolve the latest snapshot of the ref base table for compensation.
+     * The MV plan is cached, so its Paimon scan can carry the snapshot that was current when the plan was built.
+     * Paimon also caches the Table object in the FE, so reading it again can return the same stale native table.
+     * Drop the cached table first; otherwise the unrefreshed partitions are read at a snapshot that may silently
+     * miss rows committed after the MV plan was built.
+     */
+    private boolean resolvePaimonVersionRange(MaterializedView mv) {
+        PaimonTable cachedPaimonTable = (PaimonTable) refBaseTable;
+        String catalogName = cachedPaimonTable.getCatalogName();
+        String dbName = cachedPaimonTable.getCatalogDBName();
+        String tableName = cachedPaimonTable.getCatalogTableName();
+        MetadataMgr metadataMgr = GlobalStateMgr.getCurrentState().getMetadataMgr();
+        metadataMgr.invalidateCachedTable(catalogName, dbName, tableName);
+        Table currentTable = metadataMgr.getTable(new ConnectContext(),
+                new TableName(catalogName, dbName, tableName)).orElse(null);
+        if (!(currentTable instanceof PaimonTable)) {
+            logMVRewrite(mv.getName(), "Failed to refresh paimon table {}.{}.{} for compensation",
+                    catalogName, dbName, tableName);
+            return false;
+        }
+        refreshedPaimonVersionRange = metadataMgr.getTableVersionRange(dbName, currentTable,
+                Optional.empty(), Optional.empty());
+        paimonVersionResolved = true;
+        return true;
     }
 
     private ScalarOperator getIcebergTableCompensation(OptimizerContext optimizerContext,
