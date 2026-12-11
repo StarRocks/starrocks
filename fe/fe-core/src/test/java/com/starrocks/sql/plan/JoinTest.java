@@ -959,6 +959,8 @@ public class JoinTest extends PlanTestBase {
                 "  |  <slot 7> : 1: v1 + 1\n" +
                 "  |  \n" +
                 "  3:HASH JOIN\n" +
+                "  |  join op: LEFT SEMI JOIN");
+        assertContains(plan, "  7:HASH JOIN\n" +
                 "  |  join op: LEFT OUTER JOIN");
     }
 

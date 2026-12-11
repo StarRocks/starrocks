@@ -106,6 +106,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -1914,6 +1915,49 @@ public class StatisticsCalculatorTest {
         // THEN — right side is nullable from left's perspective, and left key has 80% nulls
         // With unknown stats fallback, the right-side null fraction should reflect the left key's null fraction
         Assertions.assertTrue(rightValStat.getNullsFraction() >= leftKeyNullFraction - 0.05);
+    }
+
+    // A semi join is never estimated above its preserved side, also when a column statistic is unknown (here the
+    // preserved key, like a REPLACE column of an aggregate table), and it outputs the preserved side's columns only.
+    @Test
+    public void testSemiJoinEstimateCappedAtPreservedSide() {
+        final var preservedKey = columnRefFactory.create("preserved_key", IntegerType.BIGINT, true);
+        final var otherKey = columnRefFactory.create("other_key", IntegerType.BIGINT, true);
+        Group preserved = joinChild(0, 1, ImmutableMap.of(preservedKey, ColumnStatistic.unknown()));
+        Group other = joinChild(1, 12, ImmutableMap.of(otherKey, ColumnStatistic.unknown()));
+
+        Statistics leftSemi = estimateJoin(JoinOperator.LEFT_SEMI_JOIN,
+                new BinaryPredicateOperator(BinaryType.EQ, preservedKey, otherKey), preserved, other);
+        Assertions.assertEquals(1, leftSemi.getOutputRowCount(), 1e-6);
+        Assertions.assertEquals(Set.of(preservedKey), leftSemi.getColumnStatistics().keySet());
+
+        Statistics rightSemi = estimateJoin(JoinOperator.RIGHT_SEMI_JOIN,
+                new BinaryPredicateOperator(BinaryType.EQ, otherKey, preservedKey), other, preserved);
+        Assertions.assertEquals(1, rightSemi.getOutputRowCount(), 1e-6);
+        Assertions.assertEquals(Set.of(preservedKey), rightSemi.getColumnStatistics().keySet());
+    }
+
+    // An unknown statistic of a column of the other side no longer keeps the preserved side's NDVs above the row count
+    @Test
+    public void testSemiJoinFitsPreservedNdvDespiteUnknownOtherColumn() {
+        final var preservedKey = columnRefFactory.create("preserved_key", IntegerType.BIGINT, true);
+        final var preservedValue = columnRefFactory.create("preserved_value", IntegerType.BIGINT, true);
+        final var otherKey = columnRefFactory.create("other_key", IntegerType.BIGINT, true);
+        final var otherValue = columnRefFactory.create("other_value", IntegerType.BIGINT, true);
+        Group preserved = joinChild(0, 100, ImmutableMap.of(
+                preservedKey, new ColumnStatistic(1, 100, 0, 8, 100),
+                preservedValue, new ColumnStatistic(1, 100, 0, 8, 100)));
+        Group other = joinChild(1, 10, ImmutableMap.of(
+                otherKey, new ColumnStatistic(1, 10, 0, 8, 10),
+                otherValue, ColumnStatistic.unknown()));
+
+        Statistics leftSemi = estimateJoin(JoinOperator.LEFT_SEMI_JOIN,
+                new BinaryPredicateOperator(BinaryType.EQ, preservedKey, otherKey), preserved, other);
+        double rowCount = leftSemi.getOutputRowCount();
+        Assertions.assertTrue(rowCount <= 100, leftSemi.toString());
+        Assertions.assertEquals(Set.of(preservedKey, preservedValue), leftSemi.getColumnStatistics().keySet());
+        Assertions.assertTrue(leftSemi.getColumnStatistic(preservedValue).getDistinctValuesCount() <= rowCount,
+                leftSemi.toString());
     }
 
     private static File newFolder(File root, String... subDirs) throws IOException {
