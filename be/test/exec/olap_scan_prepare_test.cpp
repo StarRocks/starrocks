@@ -806,4 +806,95 @@ TEST_F(ChunkPredicateBuilderTest, in_runtime_filter_has_no_null) {
     ASSERT_TRUE(ret2.ok());
     ASSERT_EQ(ret2.value().debug_string(), "{\"and\":[{\"pred\":\"((columnId=1)IN(9,5,1,7,3))\"}]}");
 }
+
+static TExprNode varchar_literal(const std::string& value) {
+    return ExprsTestHelper::create_literal<TYPE_VARCHAR, std::string>(value, false);
+}
+
+static TExpr either(const TExpr& lhs, const TExpr& rhs) {
+    TExpr expr;
+    expr.nodes.push_back(create_compound_pred_node(TExprOpcode::COMPOUND_OR));
+    expr.nodes.insert(expr.nodes.end(), lhs.nodes.begin(), lhs.nodes.end());
+    expr.nodes.insert(expr.nodes.end(), rhs.nodes.begin(), rhs.nodes.end());
+    return expr;
+}
+
+// `c MATCH 'query'` on the VARCHAR slot `c` (id 1).
+static TExpr match_expr(const std::string& query) {
+    TExprNode node;
+    node.__set_node_type(TExprNodeType::MATCH_EXPR);
+    node.__set_opcode(TExprOpcode::MATCH);
+    node.__set_type(TypeDescriptor(TYPE_BOOLEAN).to_thrift());
+    node.__set_num_children(2);
+    node.__set_is_nullable(true);
+    TExpr expr;
+    expr.nodes.push_back(node);
+    expr.nodes.push_back(ExprsTestHelper::create_slot_expr_node_t<TYPE_VARCHAR>(0, 1, true));
+    expr.nodes.push_back(varchar_literal(query));
+    return expr;
+}
+
+// `leaves[0] OR leaves[1] OR ...`, a left-deep tree of binary ORs as the FE sends it.
+static TExpr any_of_exprs(const std::vector<TExpr>& leaves) {
+    TExpr expr = leaves[0];
+    for (size_t k = 1; k < leaves.size(); k++) {
+        expr = either(expr, leaves[k]);
+    }
+    return expr;
+}
+
+// An OR of more than max_pushdown_or_predicates MATCHes is pushed down: only the inverted index evaluates a MATCH, so
+// left above the scan it fails the query. An OR without a MATCH stays bound by the limit.
+TEST_F(ChunkPredicateBuilderTest, or_holding_match_pushed_down_beyond_or_limit) {
+    parquet::Utils::SlotDesc slot_descs[] = {
+            {"c", TypeDescriptor::create_varchar_type(TypeDescriptor::MAX_VARCHAR_LENGTH), 1},
+            {"i", TypeDescriptor(TYPE_INT), 2},
+            {""}};
+    _opts.tuple_desc = parquet::Utils::create_tuple_descriptor(&_runtime_state, &_pool, slot_descs);
+    _opts.enable_column_expr_predicate = true;
+
+    const auto match_or = [](int n) {
+        std::vector<TExpr> leaves;
+        for (int k = 0; k < n; k++) {
+            leaves.push_back(match_expr("w" + std::to_string(k)));
+        }
+        return any_of_exprs(leaves);
+    };
+    const auto eq_or = [](int n) {
+        std::vector<TExpr> leaves(n);
+        for (int k = 0; k < n; k++) {
+            append_int_eq_pred(&leaves[k].nodes, 2, k);
+        }
+        return any_of_exprs(leaves);
+    };
+    const auto pushed_down = [&](std::vector<TExpr> texprs) {
+        std::vector<ExprContext*> ctxs;
+        EXPECT_OK(ExprsTestHelper::create_and_open_conjunct_ctxs(&_pool, &_runtime_state, &texprs, &ctxs));
+        std::vector<BoxedExprContext> containers(ctxs.begin(), ctxs.end());
+        ChunkPredicateBuilder<BoxedExprContext, CompoundNodeType::AND> builder(_opts, containers, true);
+        EXPECT_OK(builder.parse_conjuncts().status());
+        std::vector<bool> pushed;
+        for (size_t i = 0; i < containers.size(); i++) {
+            pushed.push_back(builder.is_pred_normalized(i));
+        }
+        return pushed;
+    };
+
+    const int limit = _opts.pred_tree_params.max_pushdown_or_predicates;
+    const int over = limit + 6;
+    EXPECT_EQ(std::vector<bool>({true}), pushed_down({match_or(over)}));
+    EXPECT_EQ(std::vector<bool>({true}), pushed_down({match_or(588)}));
+    EXPECT_EQ(std::vector<bool>({true}), pushed_down({either(eq_or(over), match_expr("x"))}));
+
+    // Without a MATCH the limit holds, for one OR or several together.
+    EXPECT_EQ(std::vector<bool>({true}), pushed_down({eq_or(8)}));
+    EXPECT_EQ(std::vector<bool>({false}), pushed_down({eq_or(over)}));
+    EXPECT_EQ(std::vector<bool>({false, false}), pushed_down({eq_or(limit / 2 + 1), eq_or(limit / 2 + 1)}));
+
+    // An OR holding a MATCH stays pushed down when those without one are undone, before or after it.
+    EXPECT_EQ(std::vector<bool>({false, true, false}),
+              pushed_down({eq_or(limit / 2 + 1), match_or(over), eq_or(limit / 2 + 1)}));
+    EXPECT_EQ(std::vector<bool>({false, true}), pushed_down({eq_or(over), match_or(over)}));
+}
+
 } // namespace starrocks
