@@ -14,6 +14,7 @@
 
 package com.starrocks.sql.optimizer.base;
 
+import com.starrocks.catalog.DeltaLakeTable;
 import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.PaimonTable;
@@ -169,6 +170,9 @@ public interface ConnectorSinkShuffleSpec {
         }
         if (table instanceof PaimonTable) {
             return Optional.of(new PaimonSinkShuffleSpec((PaimonTable) table));
+        }
+        if (table instanceof DeltaLakeTable) {
+            return Optional.of(new DeltaLakeSinkShuffleSpec((DeltaLakeTable) table));
         }
         return Optional.empty();
     }

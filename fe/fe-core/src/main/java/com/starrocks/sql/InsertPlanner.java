@@ -24,6 +24,7 @@ import com.starrocks.alter.reshard.presplit.PreSplitEstimates;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.ColumnId;
 import com.starrocks.catalog.Database;
+import com.starrocks.catalog.DeltaLakeTable;
 import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.MaterializedIndexMeta;
@@ -44,6 +45,7 @@ import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.profile.Timer;
 import com.starrocks.common.profile.Tracers;
+import com.starrocks.connector.delta.DeltaLakeWriteLayout;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.iceberg.IcebergApiConverter;
 import com.starrocks.connector.iceberg.IcebergRowLineageUtils;
@@ -52,6 +54,7 @@ import com.starrocks.connector.paimon.PaimonUtils;
 import com.starrocks.load.Load;
 import com.starrocks.planner.BlackHoleTableSink;
 import com.starrocks.planner.DataSink;
+import com.starrocks.planner.DeltaLakeTableSink;
 import com.starrocks.planner.DescriptorTable;
 import com.starrocks.planner.HiveTableSink;
 import com.starrocks.planner.IcebergTableSink;
@@ -549,6 +552,16 @@ public class InsertPlanner {
         optExprBuilder =
                 castOutputColumnsTypeToTargetColumns(columnRefFactory, insertStmt, outputColumns, optExprBuilder);
 
+        //7a. Delta Lake sink takes the data columns first and the partition columns last
+        if (targetTable instanceof DeltaLakeTable deltaLakeTable) {
+            List<Integer> sinkOrder = DeltaLakeWriteLayout.sinkOrder(outputFullSchema,
+                    deltaLakeTable.getPartitionColumnNames());
+            List<ColumnRefOperator> sinkColumns = DeltaLakeWriteLayout.inSinkOrder(outputColumns, sinkOrder);
+            outputFullSchema = DeltaLakeWriteLayout.inSinkOrder(outputFullSchema, sinkOrder);
+            outputColumns.clear();
+            outputColumns.addAll(sinkColumns);
+        }
+
         //8. Optimize logical plan and build physical plan
         logicalPlan = new LogicalPlan(optExprBuilder, outputColumns, logicalPlan.getCorrelation());
 
@@ -729,6 +742,9 @@ public class InsertPlanner {
             } else if (targetTable instanceof HiveTable) {
                 dataSink = new HiveTableSink((HiveTable) targetTable, tupleDesc,
                         isKeyPartitionStaticInsert(insertStmt, queryRelation), session.getSessionVariable());
+            } else if (targetTable instanceof DeltaLakeTable deltaLakeTable) {
+                dataSink = DeltaLakeTableSink.create(deltaLakeTable, tupleDesc, outputFullSchema,
+                        session.getSessionVariable());
             } else if (targetTable instanceof PaimonTable paimonTable) {
                 try {
                     TPaimonOverwriteMode overwriteMode = paimonOverwriteMode(insertStmt, paimonTable,
@@ -774,6 +790,8 @@ public class InsertPlanner {
                     sinkFragment.setHasHiveTableSink();
                 } else if (targetTable.isIcebergTable()) {
                     sinkFragment.setHasIcebergTableSink();
+                } else if (targetTable.isDeltalakeTable()) {
+                    sinkFragment.setHasDeltaLakeTableSink();
                 } else if (targetTable.isPaimonTable()) {
                     sinkFragment.setHasPaimonTableSink();
                 } else if (targetTable.isTableFunctionTable()) {
