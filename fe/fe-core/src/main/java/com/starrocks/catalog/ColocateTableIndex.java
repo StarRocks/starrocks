@@ -156,6 +156,12 @@ public class ColocateTableIndex implements Writable {
     // Range colocate uses PACK shard groups instead.
     private final Set<GroupId> metaGroups = Sets.newHashSet();
 
+    // Monotonic per-group epoch incremented whenever group state changes in a way that can
+    // invalidate an in-flight colocate balance scan (table added, bucket sequence updated,
+    // or group marked unstable). Transient/in-memory only; protected by lock.
+    private final transient Map<GroupId, Long> groupStateEpochs = Maps.newHashMap();
+    private transient long nextGroupStateEpoch = 0L;
+
     private final transient ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
 
     public ColocateTableIndex() {
@@ -368,6 +374,7 @@ public class ColocateTableIndex implements Writable {
 
             group2Tables.put(groupId, tbl.getId());
             table2Group.put(tbl.getId(), groupId);
+            bumpGroupStateEpochUnlocked(groupId);
             return groupId;
         } finally {
             writeUnlock();
@@ -378,6 +385,7 @@ public class ColocateTableIndex implements Writable {
         writeLock();
         try {
             List<List<Long>> previous = group2BackendsPerBucketSeq.put(groupId, backendsPerBucketSeq);
+            bumpGroupStateEpochUnlocked(groupId);
             if (LOG.isDebugEnabled()) {
                 LOG.debug("Colocate group {} changed bucket seq from {} to {}, caller stack: {}",
                         groupId, previous, backendsPerBucketSeq, LogUtil.getCurrentStackTraceToList());
@@ -387,6 +395,23 @@ public class ColocateTableIndex implements Writable {
         }
     }
 
+    public long getGroupStateEpoch(GroupId groupId) {
+        readLock();
+        try {
+            return getGroupStateEpochUnlocked(groupId);
+        } finally {
+            readUnlock();
+        }
+    }
+
+    private long getGroupStateEpochUnlocked(GroupId groupId) {
+        return groupStateEpochs.getOrDefault(groupId, 0L);
+    }
+
+    private void bumpGroupStateEpochUnlocked(GroupId groupId) {
+        groupStateEpochs.put(groupId, ++nextGroupStateEpoch);
+    }
+
     public void markGroupUnstable(GroupId groupId, boolean needEditLog) {
         writeLock();
         try {
@@ -394,6 +419,7 @@ public class ColocateTableIndex implements Writable {
                 return;
             }
             if (unstableGroups.contains(groupId)) {
+                bumpGroupStateEpochUnlocked(groupId);
                 return;
             }
             if (needEditLog) {
@@ -431,7 +457,24 @@ public class ColocateTableIndex implements Writable {
         }
     }
 
+    public boolean markGroupStableIfUnchanged(GroupId groupId, long expectedEpoch, boolean needEditLog) {
+        writeLock();
+        try {
+            if (!group2Tables.containsKey(groupId)) {
+                return false;
+            }
+            if (getGroupStateEpochUnlocked(groupId) != expectedEpoch) {
+                return false;
+            }
+            markGroupStable(groupId, needEditLog);
+            return true;
+        } finally {
+            writeUnlock();
+        }
+    }
+
     private void markGroupUnstableInternal(GroupId groupId) {
+        bumpGroupStateEpochUnlocked(groupId);
         if (unstableGroups.add(groupId)) {
             LOG.info("mark group {} as unstable", groupId);
         }
@@ -475,6 +518,7 @@ public class ColocateTableIndex implements Writable {
                 group2Schema.remove(groupId);
                 unstableGroups.remove(groupId);
                 metaGroups.remove(groupId);
+                groupStateEpochs.remove(groupId);
                 String fullGroupName = null;
                 for (Map.Entry<String, GroupId> entry : groupName2Id.entrySet()) {
                     if (entry.getValue().equals(groupId)) {
@@ -525,6 +569,15 @@ public class ColocateTableIndex implements Writable {
         readLock();
         try {
             return table2Group.containsKey(tableId);
+        } finally {
+            readUnlock();
+        }
+    }
+
+    public boolean isColocateGroupTable(GroupId groupId, long tableId) {
+        readLock();
+        try {
+            return groupId != null && Objects.equals(groupId, table2Group.get(tableId));
         } finally {
             readUnlock();
         }
@@ -685,22 +738,21 @@ public class ColocateTableIndex implements Writable {
     }
 
     public int getNumOfTabletsPerBucket(GroupId groupId) {
+        // Lock-free reads are intentional: getAllTableIds snapshots under ColocateTableIndex's readLock,
+        // LocalMetastore.getTable hits Database.idToTable (ConcurrentHashMap), and tbl.getNumberOfPartitions()
+        // is a single size field read used as a balance heuristic. Avoiding a DB/table lock here prevents
+        // NotSupportLockException (DB READ while holding DB IS) and cross-table hold-and-wait when called
+        // from TabletScheduler.scheduleTablet while holding a single table lock.
         List<Long> allTableIds = getAllTableIds(groupId);
         Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(groupId.dbId);
         int numOfTablets = 0;
         if (db != null && !allTableIds.isEmpty()) {
-            Locker locker = new Locker();
-            try {
-                locker.lockDatabase(db.getId(), LockType.READ);
-                for (long tableId : allTableIds) {
-                    OlapTable tbl = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
-                                .getTable(db.getId(), tableId);
-                    if (tbl != null) {
-                        numOfTablets += tbl.getNumberOfPartitions();
-                    }
+            for (long tableId : allTableIds) {
+                Table tbl = GlobalStateMgr.getCurrentState().getLocalMetastore()
+                        .getTable(db.getId(), tableId);
+                if (tbl instanceof OlapTable) {
+                    numOfTablets += ((OlapTable) tbl).getNumberOfPartitions();
                 }
-            } finally {
-                locker.unLockDatabase(db.getId(), LockType.READ);
             }
         }
         return numOfTablets;
@@ -1054,6 +1106,7 @@ public class ColocateTableIndex implements Writable {
             group2BackendsPerBucketSeq.clear();
             group2Schema.clear();
             unstableGroups.clear();
+            groupStateEpochs.clear();
         } finally {
             writeUnlock();
         }
@@ -1160,6 +1213,7 @@ public class ColocateTableIndex implements Writable {
         this.group2BackendsPerBucketSeq = data.group2BackendsPerBucketSeq;
         this.unstableGroups = data.unstableGroups;
         this.colocateRangeMgr = data.colocateRangeMgr != null ? data.colocateRangeMgr : new ColocateRangeMgr();
+        this.groupStateEpochs.clear();
 
         cleanupInvalidDbOrTable(GlobalStateMgr.getCurrentState());
         constructMetaGroups(GlobalStateMgr.getCurrentState());
