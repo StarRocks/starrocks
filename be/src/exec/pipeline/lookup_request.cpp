@@ -965,8 +965,14 @@ Status NativeLookUpTask::_read_row_locators_in_parallel(RuntimeState* state, Glo
         ASSIGN_OR_RETURN(adaptors[i], create_look_up_tablet_adaptor(_row_pos_type));
         pools[i] = std::make_unique<ObjectPool>();
     }
-    // Each adaptor is new: all its stats are this lookup's.
+    // Each adaptor is new: all its stats are this lookup's. A locator left unread by an error or a cancel is closed
+    // first, as a read one is, so that the IO it already made reaches the stats.
     DeferOp report_stats([&]() {
+        for (auto& iterator : iterators) {
+            if (iterator != nullptr) {
+                iterator->close();
+            }
+        }
         const OlapReaderStatistics none;
         for (const auto& adaptor : adaptors) {
             if (adaptor != nullptr) {

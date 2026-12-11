@@ -490,6 +490,19 @@ AI 计数器显式使用 Profile 饱和求和策略，累计值达到有符号 6
 
 当某个 Token 计数器和对应 UsageCount 都为零时，表示**未报告**，不是没有消耗。UsageCount 大于零也不表示覆盖全部响应：缺失、非法或未解析的用量按字段独立排除。这些数据是已观测的执行统计，不是 Token 预估或恰好一次计费账本。Query Statistics 和 Audit 沿用已有传输及失败语义，不依赖是否开启 Profile。计数器不包含提示词、响应正文、凭证或模型标识。
 
+### LookUp Operator
+
+在使用全局延迟物化的查询中，LookUp Operator 负责根据保留下来的行，从其所在的 Segment 中取回被延迟读取的列。以下指标描述 LookUp 读取行定位的情况。一个行定位是指 LookUp 在同一个 Segment 中要读取的一组行。自 v4.2.1 起支持。
+
+| 指标 | 说明 |
+|------|------|
+| RowLocatorCount | 读取的行定位个数。 |
+| RowLocatorReadAheadCount | Segment 读取器在轮到自己读取之前就开始预读所需数据的行定位个数。仅适用于存算分离表，且需开启 `lake_scan_parallel_segment_open` 并启用远程 I/O 调度器。 |
+| ReadRowLocatorsTime | 读取全部行定位的实际耗时。 |
+| RowLocatorIOTime | 各行定位的 I/O 耗时之和。存算分离集群中各行定位会并行打开，因此该值可能大于 `ReadRowLocatorsTime`。 |
+| RowLocatorRemoteIOCount | 各行定位读取对象存储的次数。 |
+| RowLocatorRemoteBytes | 各行定位从对象存储读取的字节数。 |
+
 ### LocalExchange Operator
 
 | 指标 | 描述 |

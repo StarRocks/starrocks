@@ -506,6 +506,19 @@ AI counters opt into saturating Profile summation: totals stop at the signed 64-
 
 A token counter of zero with its corresponding usage count of zero means **unreported**, not zero consumption. A positive usage count does not imply complete provider coverage: missing, invalid, or unparsed response usage is excluded independently for each field. These are observed execution statistics, not token estimates or an exactly-once billing ledger. Query statistics and audit reporting reuse their existing delivery and failure semantics, independently of whether Profile collection is enabled. No prompts, responses, credentials, or model identifiers are added to these counters.
 
+### LookUp Operator
+
+In a query that uses global late materialization, the LookUp operator fetches the deferred columns of the rows that the query keeps, from the segments they are in. The following metrics describe how a lookup reads its row locators, where a row locator is the set of rows the lookup reads from one segment. Supported from v4.2.1 onwards.
+
+| Metric | Description |
+|--------|-------------|
+| RowLocatorCount | Number of row locators read. |
+| RowLocatorReadAheadCount | Number of row locators whose segment reader started fetching the data it reads before its turn. This applies only to shared-data tables, when `lake_scan_parallel_segment_open` is enabled and the remote I/O scheduler is on. |
+| ReadRowLocatorsTime | Wall-clock time taken to read all row locators. |
+| RowLocatorIOTime | I/O time of the row locators, summed over them. In a shared-data cluster the row locators are opened in parallel, so this value can be larger than `ReadRowLocatorsTime`. |
+| RowLocatorRemoteIOCount | Number of object-storage reads made by the row locators. |
+| RowLocatorRemoteBytes | Bytes read from object storage by the row locators. |
+
 ### LocalExchange Operator
 
 | Metric | Description |
