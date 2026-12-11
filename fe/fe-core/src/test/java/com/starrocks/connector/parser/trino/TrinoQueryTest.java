@@ -309,6 +309,28 @@ public class TrinoQueryTest extends TrinoTestBase {
     }
 
     @Test
+    public void testAggregateFilterOnConvertedAndKeyedFunctions() throws Exception {
+        // arbitrary and approx_distinct are renamed before the filter is applied. arbitrary takes it through its
+        // _if form; approx_distinct nulls the argument instead, so it still returns 0 when no row qualifies.
+        String sql = "select arbitrary(v1) filter (where v2 > 1) from t0";
+        assertPlanContains(sql, "any_value_if(1: v1, 2: v2 > 1)");
+
+        sql = "select approx_distinct(v1) filter (where v2 > 1) from t0";
+        assertPlanContains(sql, "approx_count_distinct(if(2: v2 > 1, 1: v1, NULL))");
+
+        // max_by/min_by keep the filtered-out rows out of the ordering by nulling their key.
+        sql = "select max_by(v1, v3) filter (where v2 > 1) from t0";
+        assertPlanContains(sql, "max_by(1: v1, if(2: v2 > 1, 3: v3, NULL))");
+
+        sql = "select min_by(v1, v3) filter (where v2 > 1) from t0";
+        assertPlanContains(sql, "min_by(1: v1, if(2: v2 > 1, 3: v3, NULL))");
+
+        // An aggregate without a correct translation of FILTER is rejected instead of dropping the filter.
+        analyzeFail("select stddev(v1) filter (where v2 > 1) from t0",
+                "does not support FILTER for aggregate function stddev");
+    }
+
+    @Test
     public void testSelectArray() throws Exception {
         String sql = "select c1[1] from test_array";
         assertPlanContains(sql, "<slot 4> : 2: c1[1]");
