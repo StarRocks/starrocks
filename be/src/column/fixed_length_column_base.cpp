@@ -400,6 +400,8 @@ std::string FixedLengthColumnBase<T>::get_name() const {
         return "date";
     } else if constexpr (IsTimestamp<T>) {
         return "timestamp";
+    } else if constexpr (std::is_same_v<T, TimestampTzValue>) {
+        return "timestamptz";
     } else if constexpr (IsInt128<T>) {
         return "int128";
     } else if constexpr (IsInt256<T>) {
@@ -433,5 +435,6 @@ template class FixedLengthColumnBase<decimal12_t>;
 template class FixedLengthColumnBase<DateValue>;
 template class FixedLengthColumnBase<DecimalV2Value>;
 template class FixedLengthColumnBase<TimestampValue>;
+template class FixedLengthColumnBase<TimestampTzValue>;
 
 } // namespace starrocks

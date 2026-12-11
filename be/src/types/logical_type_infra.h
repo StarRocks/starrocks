@@ -118,7 +118,8 @@ namespace starrocks {
     M(VARIANT)                          \
     M(GEOGRAPHY)                        \
     M(GEOMETRY)                         \
-    M(FILE)
+    M(FILE)                             \
+    M(TIMESTAMPTZ)
 
 #define APPLY_FOR_MIN_MAX_COMPRESSABLE_TYPE(M) \
     APPLY_FOR_ALL_INT_TYPE(M)                  \
@@ -219,6 +220,7 @@ auto type_dispatch_column(LogicalType ltype, Functor fun, const Args&... args) {
         _TYPE_DISPATCH_CASE(TYPE_HLL)
         _TYPE_DISPATCH_CASE(TYPE_OBJECT)
         _TYPE_DISPATCH_CASE(TYPE_PERCENTILE)
+        _TYPE_DISPATCH_CASE(TYPE_TIMESTAMPTZ)
     default:
         CHECK(false) << "Unknown type: " << ltype;
         __builtin_unreachable();

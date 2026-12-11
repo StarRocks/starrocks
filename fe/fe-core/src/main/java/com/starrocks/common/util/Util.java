@@ -112,6 +112,7 @@ public class Util {
         TYPE_STRING_MAP.put(PrimitiveType.VARBINARY, "varbinary(%d)");
         TYPE_STRING_MAP.put(PrimitiveType.VARIANT, "variant");
         TYPE_STRING_MAP.put(PrimitiveType.FILE, "file");
+        TYPE_STRING_MAP.put(PrimitiveType.TIMESTAMPTZ, "timestamptz");
     }
 
     private static class CmdWorker extends Thread {

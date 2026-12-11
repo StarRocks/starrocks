@@ -77,10 +77,12 @@ enum LogicalType {
     TYPE_JSON = 54,
     TYPE_VARIANT = 55,
     TYPE_FILE = 56,
+    // TIMESTAMP WITH TIME ZONE, values are TimestampTzValue.
+    TYPE_TIMESTAMPTZ = 57,
 
     // max value of LogicalType, newly-added type should not exceed this value.
     // used to create a fixed-size hash map.
-    TYPE_MAX_VALUE = 57
+    TYPE_MAX_VALUE = 58
 };
 
 // TODO(lism): support varbinary for zone map.
@@ -89,7 +91,7 @@ enum LogicalType {
 inline bool is_zone_map_key_type(LogicalType type) {
     return type != TYPE_CHAR && type != TYPE_VARCHAR && type != TYPE_JSON && type != TYPE_VARIANT &&
            type != TYPE_VARBINARY && type != TYPE_OBJECT && type != TYPE_HLL && type != TYPE_PERCENTILE &&
-           type != TYPE_GEOGRAPHY && type != TYPE_GEOMETRY;
+           type != TYPE_GEOGRAPHY && type != TYPE_GEOMETRY && type != TYPE_TIMESTAMPTZ;
 }
 
 // The approximation of FLOAT/DOUBLE in a certain precision range, the binary of byte is not
@@ -100,7 +102,7 @@ inline bool is_zone_map_key_type(LogicalType type) {
 inline bool is_support_checksum_type(LogicalType type) {
     return type != TYPE_FLOAT && type != TYPE_DOUBLE && type != TYPE_HLL && type != TYPE_OBJECT &&
            type != TYPE_PERCENTILE && type != TYPE_JSON && type != TYPE_VARIANT && type != TYPE_GEOGRAPHY &&
-           type != TYPE_GEOMETRY;
+           type != TYPE_GEOMETRY && type != TYPE_TIMESTAMPTZ;
 }
 
 template <LogicalType TYPE>
@@ -418,6 +420,7 @@ VALUE_GUARD(LogicalType, StructGurad, lt_is_struct, TYPE_STRUCT)
 VALUE_GUARD(LogicalType, DateLTGuard, lt_is_date, TYPE_DATE)
 VALUE_GUARD(LogicalType, DateTimeLTGuard, lt_is_datetime, TYPE_DATETIME)
 VALUE_GUARD(LogicalType, TimeLTGuard, lt_is_time, TYPE_TIME)
+VALUE_GUARD(LogicalType, TimestampTzLTGuard, lt_is_timestamptz, TYPE_TIMESTAMPTZ)
 VALUE_GUARD(LogicalType, DecimalV2LTGuard, lt_is_decimalv2, TYPE_DECIMALV2)
 VALUE_GUARD(LogicalType, DecimalOfAnyVersionLTGuard, lt_is_decimal_of_any_version, TYPE_DECIMALV2, TYPE_DECIMAL32,
             TYPE_DECIMAL64, TYPE_DECIMAL128)

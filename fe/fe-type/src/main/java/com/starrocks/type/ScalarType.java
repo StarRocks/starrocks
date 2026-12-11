@@ -189,6 +189,7 @@ public class ScalarType extends Type implements Cloneable {
             case VARIANT:
             case FILE:
             case FUNCTION:
+            case TIMESTAMPTZ:
                 stringBuilder.append(type.toString().toLowerCase());
                 break;
             default:
@@ -307,7 +308,9 @@ public class ScalarType extends Type implements Cloneable {
     @Override
     public boolean isSupported() {
         // BINARY and UNKNOWN_TYPE is unsupported; GEO and FILE are read-only external types with no DDL/storage.
-        return type != PrimitiveType.BINARY && type != PrimitiveType.UNKNOWN_TYPE && !isGeoType() && !isFileType();
+        // TIMESTAMPTZ has no storage yet.
+        return type != PrimitiveType.BINARY && type != PrimitiveType.UNKNOWN_TYPE && !isGeoType() && !isFileType() &&
+                !isTimestampTzType();
     }
 
     @Override

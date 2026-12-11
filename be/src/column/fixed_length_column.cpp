@@ -39,4 +39,5 @@ template class FixedLengthColumn<decimal12_t>;
 template class FixedLengthColumn<DateValue>;
 template class FixedLengthColumn<DecimalV2Value>;
 template class FixedLengthColumn<TimestampValue>;
+template class FixedLengthColumn<TimestampTzValue>;
 } // namespace starrocks

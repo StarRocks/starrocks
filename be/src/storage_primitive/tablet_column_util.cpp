@@ -98,6 +98,9 @@ static Status type_desc_to_pb(const std::vector<TTypeNode>& types, int* index, C
         if (field_type == TYPE_FILE) {
             return Status::NotSupported("Native FILE column persistence is not supported");
         }
+        if (field_type == TYPE_TIMESTAMPTZ) {
+            return Status::NotSupported("Native TIMESTAMP WITH TIME ZONE column persistence is not supported");
+        }
         column_pb->set_type(logical_type_to_string(field_type));
         column_pb->set_length(get_tablet_column_field_length_by_type(field_type, scalar.len));
         column_pb->set_index_length(column_pb->length());

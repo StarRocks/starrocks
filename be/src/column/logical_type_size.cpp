@@ -26,6 +26,10 @@ struct FixedLengthTypeGetter {
 };
 
 size_t get_size_of_fixed_length_type(LogicalType ltype) {
+    // TIMESTAMPTZ is not in type_dispatch_all, but its columns can pass through joins and aggregations.
+    if (ltype == TYPE_TIMESTAMPTZ) {
+        return RunTimeFixedTypeLength<TYPE_TIMESTAMPTZ>::value;
+    }
     return type_dispatch_all(ltype, FixedLengthTypeGetter());
 }
 
