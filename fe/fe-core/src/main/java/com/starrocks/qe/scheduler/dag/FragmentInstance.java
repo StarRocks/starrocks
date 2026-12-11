@@ -17,6 +17,7 @@ package com.starrocks.qe.scheduler.dag;
 import com.google.common.collect.Maps;
 import com.starrocks.common.util.DebugUtil;
 import com.starrocks.planner.DataSink;
+import com.starrocks.planner.DeltaLakeTableSink;
 import com.starrocks.planner.HiveTableSink;
 import com.starrocks.planner.IcebergDeleteSink;
 import com.starrocks.planner.IcebergTableSink;
@@ -413,7 +414,8 @@ public class FragmentInstance {
         if (!(dataSink instanceof IcebergTableSink 
                 || dataSink instanceof IcebergDeleteSink
                 || dataSink instanceof HiveTableSink
-                || dataSink instanceof TableFunctionTableSink)) {
+                || dataSink instanceof TableFunctionTableSink
+                || dataSink instanceof DeltaLakeTableSink)) {
             // With scan ranges assigned per driver sequence, this instance's pipeline DOP is its own scan DOP
             // (min(pipeline_dop, its scan ranges)), so a sink with the same DOP needs no local exchange in between.
             // The fragment-wide DOP holds the scan DOP of whichever instance was assigned last, which differs from

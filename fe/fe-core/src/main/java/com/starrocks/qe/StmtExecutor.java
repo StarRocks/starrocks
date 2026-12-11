@@ -98,6 +98,8 @@ import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.connector.ConnectorMetadata;
+import com.starrocks.connector.delta.DeltaLakeCommitException;
+import com.starrocks.connector.delta.DeltaLakeSinkExtra;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.iceberg.IcebergMetadata;
 import com.starrocks.connector.paimon.PaimonSinkExtra;
@@ -126,6 +128,7 @@ import com.starrocks.mysql.MysqlSerializer;
 import com.starrocks.persist.CreateInsertOverwriteJobLog;
 import com.starrocks.persist.gson.GsonUtils;
 import com.starrocks.planner.DataSink;
+import com.starrocks.planner.DeltaLakeTableSink;
 import com.starrocks.planner.FileScanNode;
 import com.starrocks.planner.HiveTableSink;
 import com.starrocks.planner.IcebergDeleteSink;
@@ -3754,6 +3757,13 @@ public class StmtExecutor {
             paimonOperation = sink.getPaimonSinkExtra();
         }
 
+        // What the commit and the cleanup of a Delta Lake INSERT need from its planning; see DeltaLakeSinkExtra.
+        DeltaLakeSinkExtra deltaLakeExtra = null;
+        if (targetTable.isDeltalakeTable() && !execPlan.getFragments().isEmpty()
+                && execPlan.getFragments().get(0).getSink() instanceof DeltaLakeTableSink deltaLakeSink) {
+            deltaLakeExtra = deltaLakeSink.getSinkExtra();
+        }
+
         if (dmlType == DmlType.INSERT_OVERWRITE && !((InsertStmt) parsedStmt).hasOverwriteJob() &&
                 !targetTable.getWriteTraits().contains(TableWriteTrait.CONNECTOR_SINK_OVERWRITE)) {
             handleInsertOverwrite(execPlan, (InsertStmt) parsedStmt);
@@ -4090,6 +4100,14 @@ public class StmtExecutor {
                         .finishSink(catalogName, dbName, tableName, commitInfos, null);
                 txnStatus = TransactionStatus.VISIBLE;
                 label = "FAKE_HIVE_SINK_LABEL";
+            } else if (targetTable.isDeltalakeTable()) {
+                if (isCancelled() || context.isStatementCancelled()) {
+                    throw new StarRocksConnectorException("Delta Lake INSERT was cancelled before its commit");
+                }
+                context.getGlobalStateMgr().getMetadataMgr().finishSink(catalogName, dbName, tableName,
+                        coord.getSinkCommitInfos(), null, deltaLakeExtra, context);
+                txnStatus = TransactionStatus.VISIBLE;
+                label = "FAKE_DELTA_LAKE_SINK_LABEL";
             } else if (targetTable.isTableFunctionTable()) {
                 txnStatus = TransactionStatus.VISIBLE;
                 label = "FAKE_TABLE_FUNCTION_TABLE_SINK_LABEL";
@@ -4205,6 +4223,15 @@ public class StmtExecutor {
                             coord == null ? Collections.emptyList() : coord.getFailInfos());
                 } else if (targetTable.isPaimonTable()) {
                     abortPaimonSink(catalogName, dbName, tableName);
+                } else if (targetTable.isDeltalakeTable()) {
+                    recordExternalSinkFailure(targetTable, dmlType, t);
+                    // Deletes the data files, unless the commit may have written the log entry
+                    if (deltaLakeExtra != null) {
+                        GlobalStateMgr.getCurrentState().getMetadataMgr().abortSink(
+                                catalogName, dbName, tableName,
+                                coord == null ? Collections.emptyList() : coord.getSinkCommitInfos(),
+                                deltaLakeExtra, context);
+                    }
                 } else if (targetTable.isExternalTableWithFileSystem()) {
                     GlobalStateMgr.getCurrentState().getMetadataMgr().abortSink(
                             catalogName, dbName, tableName,
@@ -4368,8 +4395,16 @@ public class StmtExecutor {
             connectorType = ConnectorMetricsMgr.CONNECTOR_ICEBERG;
         } else if (targetTable.isHiveTable()) {
             connectorType = ConnectorMetricsMgr.CONNECTOR_HIVE;
+        } else if (targetTable.isDeltalakeTable()) {
+            connectorType = ConnectorMetricsMgr.CONNECTOR_DELTALAKE;
         }
         if (connectorType == null) {
+            return;
+        }
+        if (t instanceof DeltaLakeCommitException commitFailure) {
+            // conflict or commit_outcome_unknown, which the message of the exception alone cannot tell
+            ConnectorMetricsMgr.increaseWriteTotal(connectorType, ConnectorMetricsMgr.STATUS_FAILED,
+                    commitFailure.getReason(), ConnectorMetricsMgr.WRITE_TYPE_INSERT);
             return;
         }
 
