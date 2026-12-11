@@ -143,20 +143,51 @@ StatusOr<ColumnPtr> CastJsonToStruct::evaluate_checked(ExprContext* context, Chu
 
 namespace {
 
+// The object keys of the struct fields, in field order.
+std::vector<std::string_view> variant_field_keys(const std::vector<VariantPath>& paths) {
+    std::vector<std::string_view> keys(paths.size());
+    for (size_t field_idx = 0; field_idx < paths.size(); field_idx++) {
+        DCHECK_EQ(paths[field_idx].segments.size(), 1);
+        DCHECK(paths[field_idx].segments[0].is_object());
+        keys[field_idx] = paths[field_idx].segments[0].get_key();
+    }
+    return keys;
+}
+
 // Field views of the rows of one batch, resolved once per row: the object header is parsed and its field ids are
 // indexed once for all struct fields, instead of once per field.
 struct ResolvedObjectFields {
     const VariantRowInput& rows;
+    // One entry per (row, field) when the batch is small enough, empty to resolve on demand.
     const std::vector<VariantValue>& values;
     size_t field_size;
+    const std::vector<VariantPath>& paths;
 
     // Returns false when the object has no such key.
     bool get(size_t row, size_t field_idx, VariantRowRef* out) const {
-        const VariantValue& value = values[row * field_size + field_idx];
-        if (value.raw().data() == VariantValue::kEmptyValue.data()) {
+        if (!values.empty()) {
+            const VariantValue& value = values[row * field_size + field_idx];
+            if (value.raw().data() == VariantValue::kEmptyValue.data()) {
+                return false;
+            }
+            *out = VariantRowRef::from_variant(rows[row].get_metadata(), value);
+            return true;
+        }
+        // On demand, so a huge element batch does not hold a row x field matrix. A rebuilt row owns the selected
+        // fields it needs; a borrowed row is seeked field by field like the generic cast does.
+        if (rows.is_rebuilt(row)) {
+            const VariantRowValue* value = rows.rebuilt_value(row, field_idx);
+            if (value == nullptr) {
+                return false;
+            }
+            *out = value->as_ref();
+            return true;
+        }
+        auto field = VariantPath::seek_view(rows[row], paths[field_idx]);
+        if (!field.ok()) {
             return false;
         }
-        *out = VariantRowRef::from_variant(rows[row].get_metadata(), value);
+        *out = field.value();
         return true;
     }
 };
@@ -228,6 +259,7 @@ StatusOr<ColumnPtr> CastVariantToStruct::evaluate_checked(ExprContext* context, 
     const size_t num_rows = viewer.size();
     NullColumn::MutablePtr null_column = NullColumn::create(num_rows, 0);
     uint8_t* is_null_row = null_column->get_data().data();
+    const std::vector<std::string_view> field_keys = variant_field_keys(_variant_paths);
 
     // 1. Resolve every row to its variant object once. A row that is NULL or not an object becomes a NULL struct.
     // The name of a struct field must match a variant object key, otherwise the field is NULL.
@@ -257,10 +289,20 @@ StatusOr<ColumnPtr> CastVariantToStruct::evaluate_checked(ExprContext* context, 
             rows.push_back_placeholder();
             continue;
         }
-        if (variant == &variant_buffer) {
-            rows.push_back_owned(std::move(variant_buffer));
-        } else {
+        if (variant != &variant_buffer) {
             rows.push_back(variant->as_ref());
+            continue;
+        }
+        // A rebuilt row can carry fields this cast does not read; keep only the selected ones so the full row is
+        // released with variant_buffer.
+        std::vector<VariantValue> values;
+        variant->get_value().get_object_field_values(variant->get_metadata(), field_keys, &values);
+        rows.push_back_rebuilt(field_keys.size());
+        for (size_t field_idx = 0; field_idx < field_keys.size(); field_idx++) {
+            if (values[field_idx].raw().data() != VariantValue::kEmptyValue.data()) {
+                rows.set_rebuilt_value(row, field_idx,
+                                       VariantRowValue::from_variant(variant->get_metadata(), values[field_idx]));
+            }
         }
     }
 
@@ -278,13 +320,17 @@ StatusOr<ColumnPtr> CastVariantToStruct::evaluate_from_rows(ExprContext* context
     DCHECK_EQ(row_nulls.size(), num_rows);
 
     // A row whose value is not an object (or is a variant NULL) becomes a NULL struct. The caller validates this for
-    // its own rows, but array elements reach this method as raw views, so check every row here as well.
+    // its own rows, but array elements reach this method as raw views, so check every row here as well. A rebuilt
+    // row was validated while its selected fields were extracted.
     NullColumn::MutablePtr effective_nulls = NullColumn::create(num_rows, 0);
     uint8_t* is_null_row = effective_nulls->get_data().data();
     const uint8_t* parent_nulls = row_nulls.get_data().data();
     for (size_t row = 0; row < num_rows; row++) {
         if (parent_nulls[row]) {
             is_null_row[row] = 1;
+            continue;
+        }
+        if (rows.is_rebuilt(row)) {
             continue;
         }
         const VariantRowRef& ref = rows[row];
@@ -294,28 +340,34 @@ StatusOr<ColumnPtr> CastVariantToStruct::evaluate_from_rows(ExprContext* context
     }
 
     // 2. Resolve every field of every object row in one pass: the object header is parsed once and the field ids are
-    // indexed once for all struct fields, instead of once per field.
+    // indexed once for all struct fields, instead of once per field. The matrix costs one entry per (row, field), so
+    // fall back to resolving on demand for a batch large enough for that to matter.
+    constexpr size_t kMaxResolvedMatrixBytes = 4 << 20;
     const size_t field_size = _type.children.size();
     DCHECK_EQ(field_size, _type.field_names.size());
     DCHECK_EQ(field_size, _variant_paths.size());
-    std::vector<std::string_view> field_keys(field_size);
-    for (size_t field_idx = 0; field_idx < field_size; field_idx++) {
-        DCHECK_EQ(_variant_paths[field_idx].segments.size(), 1);
-        DCHECK(_variant_paths[field_idx].segments[0].is_object());
-        field_keys[field_idx] = _variant_paths[field_idx].segments[0].get_key();
-    }
-    std::vector<VariantValue> resolved(num_rows * field_size);
-    if (num_rows > 0 && field_size > 0) {
+    std::vector<VariantValue> resolved;
+    if (field_size > 0 && num_rows <= kMaxResolvedMatrixBytes / (sizeof(VariantValue) * field_size)) {
+        resolved.resize(num_rows * field_size);
+        const std::vector<std::string_view> field_keys = variant_field_keys(_variant_paths);
         std::vector<VariantValue> row_values;
         for (size_t row = 0; row < num_rows; row++) {
             if (is_null_row[row]) {
+                continue;
+            }
+            if (rows.is_rebuilt(row)) {
+                for (size_t field_idx = 0; field_idx < field_size; field_idx++) {
+                    if (const VariantRowValue* value = rows.rebuilt_value(row, field_idx); value != nullptr) {
+                        resolved[row * field_size + field_idx] = value->get_value();
+                    }
+                }
                 continue;
             }
             rows[row].get_value().get_object_field_values(rows[row].get_metadata(), field_keys, &row_values);
             std::copy(row_values.begin(), row_values.end(), resolved.begin() + row * field_size);
         }
     }
-    const ResolvedObjectFields fields{rows, resolved, field_size};
+    const ResolvedObjectFields fields{rows, resolved, field_size, _variant_paths};
 
     // 3. Build each field.
     MutableColumns casted_fields;
@@ -355,7 +407,7 @@ StatusOr<ColumnPtr> CastVariantToStruct::evaluate_from_rows(ExprContext* context
             ASSIGN_OR_RETURN(ColumnPtr casted_field,
                              nested_struct_cast != nullptr
                                      ? nested_struct_cast->evaluate_from_rows(context, field_rows, *field_nulls, true)
-                                     : nested_array_cast->evaluate_from_rows(context, field_rows, *field_nulls, true));
+                                     : nested_array_cast->evaluate_from_rows(context, field_rows, *field_nulls));
             casted_fields.emplace_back(std::move(casted_field)->as_mutable_ptr());
             continue;
         }

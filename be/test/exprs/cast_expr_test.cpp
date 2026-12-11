@@ -3985,4 +3985,89 @@ TEST_F(VectorizedCastExprTest, const_json_to_nested_keeps_row_count) {
     }
 }
 
+
+namespace {
+
+TTypeDesc gen_array_of_struct_type_desc(size_t num_fields) {
+    std::vector<TTypeNode> types_list;
+    TTypeDesc type_desc;
+
+    TTypeNode type_array;
+    type_array.type = TTypeNodeType::ARRAY;
+    types_list.push_back(type_array);
+
+    TTypeNode type_struct;
+    type_struct.type = TTypeNodeType::STRUCT;
+    std::vector<TStructField> fields;
+    for (size_t i = 0; i < num_fields; i++) {
+        TStructField field;
+        field.__set_name("c" + std::to_string(i));
+        fields.push_back(field);
+    }
+    type_struct.__set_struct_fields(fields);
+    types_list.push_back(type_struct);
+
+    for (size_t i = 0; i < num_fields; i++) {
+        TTypeNode type_scalar;
+        TScalarType scalar_type;
+        scalar_type.__set_type(TPrimitiveType::INT);
+        scalar_type.__set_precision(0);
+        scalar_type.__set_scale(0);
+        scalar_type.__set_len(0);
+        type_scalar.__set_scalar_type(scalar_type);
+        types_list.push_back(type_scalar);
+    }
+
+    type_desc.__set_types(types_list);
+    return type_desc;
+}
+
+} // namespace
+
+// The struct cast resolves every field of every element up front unless that matrix exceeds its budget. 2100
+// elements x 128 fields is larger than the 4 MiB budget, so this exercises the on-demand resolution path.
+TEST_F(VectorizedCastExprTest, variant_array_to_wide_struct_uses_bounded_resolution) {
+    constexpr size_t kElements = 2100;
+    constexpr size_t kFields = 128;
+    std::string json = "[";
+    json.reserve(kElements * 12 + 2);
+    for (size_t i = 0; i < kElements; i++) {
+        if (i > 0) {
+            json += ",";
+        }
+        json += (i % 2 == 0) ? R"({"c0":1})" : R"({"c1":2})";
+    }
+    json += "]";
+
+    auto encoded = VariantEncoder::encode_json_text_to_variant(json);
+    ASSERT_TRUE(encoded.ok());
+    auto input = VariantColumn::create();
+    input->append(encoded.value());
+    auto result = cast_from_variant(gen_array_of_struct_type_desc(kFields), input);
+    ASSERT_NE(nullptr, result);
+    // A non-nullable input keeps the nullable array result, like the pre-existing two-pass cast.
+    ASSERT_TRUE(result->is_nullable());
+
+    const auto* arrays = down_cast<const ArrayColumn*>(ColumnHelper::get_data_column(result.get()));
+    ASSERT_EQ(1, arrays->size());
+    ASSERT_EQ(kElements, arrays->offsets().get_data().back());
+    const auto* elements =
+            down_cast<const StructColumn*>(ColumnHelper::get_data_column(arrays->elements_column().get()));
+    ASSERT_EQ(kElements, elements->size());
+    const Column* c0 = elements->field_column_raw_ptr(0);
+    const Column* c1 = elements->field_column_raw_ptr(1);
+    for (size_t i = 0; i < kElements; i++) {
+        if (i % 2 == 0) {
+            EXPECT_EQ("1", c0->debug_item(i));
+            EXPECT_TRUE(c1->is_null(i));
+        } else {
+            EXPECT_TRUE(c0->is_null(i));
+            EXPECT_EQ("2", c1->debug_item(i));
+        }
+    }
+    for (size_t field_idx = 2; field_idx < kFields; field_idx++) {
+        EXPECT_TRUE(elements->field_column_raw_ptr(field_idx)->is_null(0));
+    }
+}
+
 } // namespace starrocks

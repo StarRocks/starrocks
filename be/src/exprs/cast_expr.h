@@ -15,6 +15,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -221,26 +222,55 @@ public:
 
     void reserve(size_t n) {
         _rows.reserve(n);
-        _owned.reserve(n);
+        _rebuilt_begin.reserve(n);
+        _rebuilt_count.reserve(n);
     }
 
     // A NULL row (or any row the caller marks NULL in its null bitmap): never dereferenced.
-    void push_back_placeholder() { _rows.emplace_back(); }
+    void push_back_placeholder() {
+        _rows.emplace_back();
+        _rebuilt_begin.push_back(-1);
+        _rebuilt_count.push_back(0);
+    }
 
-    void push_back(const VariantRowRef& row) { _rows.push_back(row); }
+    void push_back(const VariantRowRef& row) {
+        _rows.push_back(row);
+        _rebuilt_begin.push_back(-1);
+        _rebuilt_count.push_back(0);
+    }
 
-    // Takes ownership so the view outlives the caller's temporary.
-    void push_back_owned(VariantRowValue&& row) {
-        _owned.push_back(std::make_unique<VariantRowValue>(std::move(row)));
-        _rows.push_back(_owned.back()->as_ref());
+    // A row whose value had to be rebuilt from a shredded column. Only the `count` sub-values this cast needs
+    // (selected struct fields or array elements) are owned here, so the full rebuilt row -- including fields the
+    // cast does not read -- is released with the caller's buffer. A missing sub-value stays empty.
+    void push_back_rebuilt(size_t count) {
+        _rows.emplace_back();
+        _rebuilt_begin.push_back(static_cast<int32_t>(_rebuilt_values.size()));
+        _rebuilt_count.push_back(static_cast<uint32_t>(count));
+        _rebuilt_values.resize(_rebuilt_values.size() + count);
+    }
+
+    bool is_rebuilt(size_t row) const { return _rebuilt_begin[row] >= 0; }
+
+    size_t rebuilt_size(size_t row) const { return _rebuilt_count[row]; }
+
+    // NULL when the rebuilt row does not have this sub-value.
+    const VariantRowValue* rebuilt_value(size_t row, size_t slot) const {
+        const auto& value = _rebuilt_values[_rebuilt_begin[row] + slot];
+        return value.has_value() ? &value.value() : nullptr;
+    }
+
+    void set_rebuilt_value(size_t row, size_t slot, VariantRowValue&& value) {
+        _rebuilt_values[_rebuilt_begin[row] + slot] = std::move(value);
     }
 
     const VariantRowRef& operator[](size_t row) const { return _rows[row]; }
 
 private:
     std::vector<VariantRowRef> _rows;
-    // Stable: unique_ptr keeps the owned rows in place when the vector grows.
-    std::vector<std::unique_ptr<VariantRowValue>> _owned;
+    // Per row: the base slot of its owned sub-values in _rebuilt_values, or -1 for a borrowed row.
+    std::vector<int32_t> _rebuilt_begin;
+    std::vector<uint32_t> _rebuilt_count;
+    std::vector<std::optional<VariantRowValue>> _rebuilt_values;
 };
 
 // Expression to cast VARIANT type to ARRAY<ANY>
@@ -253,11 +283,10 @@ public:
     StatusOr<ColumnPtr> evaluate_checked(ExprContext* context, Chunk* input_chunk) override;
 
     // Casts one VARIANT view per row into the array type. `row_nulls` marks the rows that must come out NULL and is
-    // the same size as `rows`. `nullable_output` forces a nullable result even when no row of this batch is NULL
-    // (the type-level nullability of a parent cast). Used by a parent VARIANT cast to read nested values without
-    // materialising a VariantColumn for them.
+    // the same size as `rows`. Used by a parent VARIANT cast to read nested values without materialising a
+    // VariantColumn for them.
     StatusOr<ColumnPtr> evaluate_from_rows(ExprContext* context, const VariantRowInput& rows,
-                                           const NullColumn& row_nulls, bool nullable_output);
+                                           const NullColumn& row_nulls);
 
     Expr* clone(ObjectPool* pool) const override {
         auto cloned = std::unique_ptr<CastVariantToArray>(new CastVariantToArray(*this));

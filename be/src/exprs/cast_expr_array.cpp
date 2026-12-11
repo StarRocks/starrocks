@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "base/simd/simd.h"
 #include "base/string/slice.h"
 #include "column/array_column.h"
 #include "column/column_builder.h"
@@ -350,16 +349,30 @@ StatusOr<ColumnPtr> CastVariantToArray::evaluate_checked(ExprContext* context, C
             rows.push_back_placeholder();
             continue;
         }
-        row_nulls->append(0);
-        if (variant == &variant_buffer) {
-            rows.push_back_owned(std::move(variant_buffer));
-        } else {
+        if (variant != &variant_buffer) {
+            row_nulls->append(0);
             rows.push_back(variant->as_ref());
+            continue;
         }
+        // A rebuilt row can carry values this cast does not read; keep only the elements so the full row is
+        // released with variant_buffer.
+        const VariantValue& value = variant->get_value();
+        if (value.is_null() || value.type() != VariantType::ARRAY) {
+            row_nulls->append(1);
+            rows.push_back_placeholder();
+            continue;
+        }
+        ASSIGN_OR_RETURN(const auto array_info, value.get_array_info());
+        rows.push_back_rebuilt(array_info.num_elements);
+        for (uint32_t element_idx = 0; element_idx < array_info.num_elements; ++element_idx) {
+            ASSIGN_OR_RETURN(VariantValue element, value.get_element_at_index(variant->get_metadata(), element_idx));
+            rows.set_rebuilt_value(i, element_idx, VariantRowValue::from_variant(variant->get_metadata(), element));
+        }
+        row_nulls->append(0);
     }
 
     // A nullable input type keeps a nullable output type even when this batch holds no NULL row.
-    ASSIGN_OR_RETURN(ColumnPtr res, evaluate_from_rows(context, rows, *row_nulls, column->is_nullable()));
+    ASSIGN_OR_RETURN(ColumnPtr res, evaluate_from_rows(context, rows, *row_nulls));
     if (column->is_constant()) {
         res = ConstColumn::create(res, column->size());
     }
@@ -367,7 +380,7 @@ StatusOr<ColumnPtr> CastVariantToArray::evaluate_checked(ExprContext* context, C
 }
 
 StatusOr<ColumnPtr> CastVariantToArray::evaluate_from_rows(ExprContext* context, const VariantRowInput& rows,
-                                                           const NullColumn& row_nulls, bool nullable_output) {
+                                                           const NullColumn& row_nulls) {
     const size_t num_rows = rows.size();
     DCHECK_EQ(row_nulls.size(), num_rows);
     DCHECK(_cast_elements_expr != nullptr);
@@ -396,6 +409,21 @@ StatusOr<ColumnPtr> CastVariantToArray::evaluate_from_rows(ExprContext* context,
         offsets->append(offset);
         if (is_null_row[i]) {
             null_column->append(1);
+            continue;
+        }
+        // A rebuilt row was validated while its elements were extracted, and owns exactly those elements.
+        if (rows.is_rebuilt(i)) {
+            const size_t num_elements = rows.rebuilt_size(i);
+            for (size_t element_idx = 0; element_idx < num_elements; ++element_idx) {
+                const VariantRowValue* element = rows.rebuilt_value(i, element_idx);
+                if (elements_as_views) {
+                    elements.push_back(element->as_ref());
+                } else {
+                    variant_column_builder.append(VariantRowValue(*element));
+                }
+            }
+            offset += num_elements;
+            null_column->append(0);
             continue;
         }
         const VariantRowRef& row_ref = rows[i];
@@ -430,7 +458,7 @@ StatusOr<ColumnPtr> CastVariantToArray::evaluate_from_rows(ExprContext* context,
         ASSIGN_OR_RETURN(ColumnPtr casted,
                          nested_struct_cast != nullptr
                                  ? nested_struct_cast->evaluate_from_rows(context, elements, *element_nulls, true)
-                                 : nested_array_cast->evaluate_from_rows(context, elements, *element_nulls, true));
+                                 : nested_array_cast->evaluate_from_rows(context, elements, *element_nulls));
         elements_column = std::move(casted)->as_mutable_ptr();
     } else {
         ColumnPtr built_elements = variant_column_builder.build_nullable_column();
@@ -446,12 +474,9 @@ StatusOr<ColumnPtr> CastVariantToArray::evaluate_from_rows(ExprContext* context,
 
     // 3. Assemble elements into array column
     MutableColumnPtr res = ArrayColumn::create(std::move(elements_column), std::move(offsets));
-    // Cast from variant may generate NULL rows for non-array/null variant values, so keep the per-row null bitmap
-    // whenever the caller needs a nullable result or a row was marked NULL.
-    if (nullable_output || SIMD::contain_nonzero(null_column->get_data())) {
-        return NullableColumn::create(std::move(res), std::move(null_column));
-    }
-    return res;
+    // Cast from variant may generate NULL rows for non-array/null variant values even when source column itself is
+    // non-nullable, so keep the per-row null bitmap.
+    return NullableColumn::create(std::move(res), std::move(null_column));
 }
 
 } // namespace starrocks
