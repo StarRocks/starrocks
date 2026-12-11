@@ -171,7 +171,17 @@ private:
         if (_dict_size != -1) {
             return _dict_size;
         }
+        // A metadata read from an external file is not validated on read: never look past its end. A count that does
+        // not fit reports an empty dictionary; the decoders then reject the value through their own bounds checks.
+        if (_metadata.empty()) {
+            _dict_size = 0;
+            return 0;
+        }
         const uint8_t offset_sz = offset_size();
+        if (_metadata.size() < kHeaderSizeBytes + offset_sz) {
+            _dict_size = 0;
+            return 0;
+        }
         _dict_size = VariantUtil::read_little_endian_unsigned32(_metadata.data() + kHeaderSizeBytes, offset_sz);
         return _dict_size;
     }

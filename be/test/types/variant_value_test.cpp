@@ -96,6 +96,18 @@ TEST(VariantValueTest, ObjectFieldAtIndexRejectsInvalidInput) {
     }
 }
 
+TEST(VariantValueTest, BuildLookupIndexRejectsTruncatedMetadata) {
+    // The offset table needs dict_size + 2 entries of one byte each, but the metadata ends right after the count.
+    const char truncated_table[] = {0x11, 5, 0, 1, 2};
+    VariantMetadata table_metadata(std::string_view(truncated_table, sizeof(truncated_table)));
+    EXPECT_FALSE(table_metadata.ensure_lookup_index().ok());
+
+    // A four-byte offset size does not even leave room for the dictionary count: no read may go past the end.
+    const char truncated_header[] = {static_cast<char>(0xC1), 0, 0};
+    VariantMetadata header_metadata(std::string_view(truncated_header, sizeof(truncated_header)));
+    EXPECT_FALSE(header_metadata.ensure_lookup_index().ok());
+}
+
 TEST(VariantValueTest, ObjectFieldValuesMatchPerKeyLookup) {
     // Dictionary ["a","b","c","d"]; the object carries b and d only, in field order [b, d].
     const char metadata_bytes[] = {0x11, 4, 0, 1, 2, 3, 4, 'a', 'b', 'c', 'd'};

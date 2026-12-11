@@ -434,9 +434,13 @@ StatusOr<ColumnPtr> CastVariantToArray::evaluate_from_rows(ExprContext* context,
         const VariantMetadata& metadata = row_ref.get_metadata();
         ASSIGN_OR_RETURN(const auto array_info, value.get_array_info());
         if (elements_as_views && array_info.num_elements > 0) {
-            // Element views copy this metadata; decode its dictionary once so they share the index instead of
-            // every element building its own.
-            (void)metadata.ensure_lookup_index();
+            // Element views copy this metadata, so decoding its dictionary here lets them share one index instead of
+            // every element building its own. Only do it when an element can need a key lookup: scalar and NULL
+            // elements make the child cast skip the dictionary, and decoding it would just waste the memory.
+            ASSIGN_OR_RETURN(VariantValue first_element, value.get_element_at_index(metadata, 0));
+            if (first_element.type() == VariantType::OBJECT || first_element.type() == VariantType::ARRAY) {
+                (void)metadata.ensure_lookup_index();
+            }
         }
         for (uint32_t j = 0; j < array_info.num_elements; ++j) {
             ASSIGN_OR_RETURN(VariantValue element_variant, value.get_element_at_index(metadata, j));

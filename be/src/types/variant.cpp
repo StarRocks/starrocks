@@ -127,29 +127,45 @@ static inline uint32_t inline_read_little_endian_unsigned32(const char* data, si
 }
 
 Status VariantMetadata::_build_lookup_index() const {
-    uint32_t dict_sz = dict_size();
-    if (_lookup_index.has_built || dict_sz == 0) {
+    if (_lookup_index.has_built) {
         return Status::OK();
     }
+    if (_metadata.empty()) {
+        return Status::VariantError("Variant metadata is empty");
+    }
+    const uint8_t offset_sz = offset_size();
+    if (_metadata.size() < kHeaderSizeBytes + offset_sz) {
+        return Status::VariantError("Variant metadata is shorter than its header");
+    }
+    const uint32_t dict_sz = dict_size();
+    if (dict_sz == 0) {
+        return Status::OK();
+    }
+
+    // The offset table has one entry per dictionary entry plus the terminator. Validate the table and the string
+    // region before reading any entry: this metadata can come from an external file that was not checked on read.
+    const uint64_t table_size = static_cast<uint64_t>(offset_sz) * (static_cast<uint64_t>(dict_sz) + 2);
+    if (kHeaderSizeBytes + table_size > _metadata.size()) {
+        return Status::VariantError("Variant metadata is shorter than its offset table");
+    }
+    const uint64_t string_region_size = _metadata.size() - kHeaderSizeBytes - table_size;
 
     auto dict_strings = std::make_shared<std::vector<std::string_view>>();
     dict_strings->reserve(dict_sz);
 
-    uint8_t offset_sz = offset_size();
     const char* offset_base = _metadata.data() + kHeaderSizeBytes + offset_sz;
-    const char* string_base = _metadata.data() + kHeaderSizeBytes + offset_sz * (dict_sz + 2);
+    const char* string_base = _metadata.data() + kHeaderSizeBytes + table_size;
 
 #define DECODE_VALUE_OFFSET(sz)                                                                                    \
     case sz: {                                                                                                     \
         uint32_t offset = inline_read_little_endian_unsigned32_fixed_size<sz>(offset_base);                        \
         for (uint32_t i = 0; i < dict_sz; i++) {                                                                   \
             uint32_t next_offset = inline_read_little_endian_unsigned32_fixed_size<sz>(offset_base + i * sz + sz); \
-            std::string_view field_key(string_base + offset, next_offset - offset);                                \
-            dict_strings->emplace_back(field_key);                                                                 \
+            if (next_offset < offset || static_cast<uint64_t>(next_offset) > string_region_size) {                 \
+                return Status::VariantError("Variant string out of range");                                        \
+            }                                                                                                      \
+            dict_strings->emplace_back(std::string_view(string_base + offset, next_offset - offset));              \
             offset = next_offset;                                                                                  \
-        }                                                                                                          \
-        if (string_base + offset > _metadata.data() + _metadata.size()) {                                          \
-            return Status::VariantError("Variant string out of range");                                            \
         }                                                                                                          \
         break;                                                                                                     \
     }

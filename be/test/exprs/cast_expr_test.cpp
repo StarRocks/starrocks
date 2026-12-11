@@ -3825,6 +3825,28 @@ TEST_F(VectorizedCastExprTest, variant_cast_shredded_array_of_struct_rows) {
     EXPECT_EQ("[{a:5,b:6}]", result->debug_item(1));
 }
 
+// A damaged dictionary must not be read out of bounds when the array cast decodes it up front: the array payload is
+// still valid, so the elements come out with NULL fields instead of failing the query.
+TEST_F(VectorizedCastExprTest, variant_cast_truncated_metadata_keeps_null_elements) {
+    VariantRowValue row = make_variant_row_from_json(R"([{"a":1},{"a":2}])");
+    auto raw_metadata = row.get_metadata().raw();
+    std::string truncated_metadata(raw_metadata.data(), 3);
+    auto metadata = BinaryColumn::create();
+    metadata->append(Slice(truncated_metadata));
+    auto raw_value = row.get_value().raw();
+    auto remain = BinaryColumn::create();
+    remain->append(Slice(raw_value.data(), raw_value.size()));
+    auto variants = VariantColumn::create();
+    variants->set_shredded_columns({}, {}, {}, std::move(metadata), std::move(remain));
+
+    ColumnPtr input = std::move(variants);
+    TypeDescriptor element_type = TypeDescriptor::create_struct_type({"a"}, {TYPE_INT_DESC});
+    TypeDescriptor array_type = TypeDescriptor::create_array_type(element_type);
+    auto result = cast_from_variant(array_type.to_thrift(), input);
+    ASSERT_EQ(1, result->size());
+    EXPECT_EQ("[{a:NULL},{a:NULL}]", result->debug_item(0));
+}
+
 // Verifies base_shredded root scalar keeps cast semantics equivalent to typed-only on same/different target types.
 TEST_F(VectorizedCastExprTest, base_shredded_root_scalar_cast_from_variant) {
     auto variant_col = make_base_shredded_root_bigint_variant_column({7, 0, -3}, {0, 1, 0});
