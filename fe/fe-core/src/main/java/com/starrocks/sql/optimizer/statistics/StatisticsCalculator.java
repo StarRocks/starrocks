@@ -1429,7 +1429,7 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
             case RIGHT_SEMI_JOIN:
                 // A semi join emits the matched rows of its preserved side, never more than that side. Set the row
                 // count here: adjustStatisticsByRowCount leaves the statistics as they are when one is unknown.
-                double outputRowCount =
+                outputRowCount =
                         Math.min(joinType.isLeftSemiJoin() ? leftRowCount : rightRowCount, innerRowCount);
                 joinStatsBuilder = Statistics.buildFrom(
                         StatisticsEstimateUtils.adjustStatisticsByRowCount(innerJoinStats, outputRowCount))
