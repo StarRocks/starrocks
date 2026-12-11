@@ -51,8 +51,9 @@ class _FilesOptions(ClauseElement):
     __visit_name__ = "files_options"
 
     def __init__(self, **kwargs):
+        # Raw keyword arguments are full FILES property names and are written verbatim.
         self.options = dict()
-        self.options.update(kwargs)  # Allow use of any other parameters
+        self.options.update(kwargs)
 
     def __repr__(self):
         """
@@ -339,6 +340,8 @@ class FilesFormat(ClauseElement):
                 self.options["compression"] = compression.value
             else:
                 self.options["compression"] = compression
+        # Preserve raw FILES properties that do not have a named argument yet.
+        self.options.update(kwargs)
 
     def __repr__(self):
         """
@@ -500,7 +503,8 @@ class _StorageClause(ClauseElement):
                 f"expected {accepted}, got scheme {scheme!r}"
             )
         self.options['path'] = uri
-        self.options.update(kwargs)  # Allow use of any other parameters
+        # Raw keyword arguments are full FILES property names and are written verbatim.
+        self.options.update(kwargs)
 
     def add_option(self, option_name, value):
         self.options[f'{self.__option_prefix__}.{option_name}'] = value
