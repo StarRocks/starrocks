@@ -104,7 +104,7 @@ public abstract class NDVEstimator {
 
         @Override
         String generateQuery(double sampleRatio) {
-            return MessageFormat.format("COUNT(1) / {0}", sampleRatio);
+            return "COUNT(1) / " + sampleRatio;
         }
     }
 
@@ -138,7 +138,7 @@ public abstract class NDVEstimator {
             String sampleNdv = "COUNT(1)";
             double inverseRatio = 1 / sampleRatio;
             double fold = Math.sqrt(inverseRatio) - 1;
-            String fn = MessageFormat.format("{0} + {1} * {2}", sampleNdv, fold, onceCount);
+            String fn = sampleNdv + " + " + fold + " * " + onceCount;
             return "IFNULL(" + fn + ", COUNT(1))";
         }
     }
