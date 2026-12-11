@@ -1275,6 +1275,7 @@ under the License.
                         -javaagent:${settings.localRepository}/org/mockito/mockito-core/${mockito.version}/mockito-core-${mockito.version}.jar
                         ${async.profiler.arg}
                         -Xmx4096m
+                        --add-opens=java.base/java.nio=ALL-UNNAMED
                         -XX:TieredStopAtLevel=1 -XX:CICompilerCount=1 -XX:-BackgroundCompilation -XX:+UseSerialGC
                         -XX:ReservedCodeCacheSize=128m
                         -Duser.timezone=Asia/Shanghai
