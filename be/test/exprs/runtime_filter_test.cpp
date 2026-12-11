@@ -17,10 +17,13 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <numeric>
 #include <random>
 #include <utility>
 
+#include "column/chunk.h"
 #include "column/column_helper.h"
+#include "exprs/expr.h"
 #include "exprs/runtime_filter_bank.h"
 #include "simd/simd.h"
 #include "testutil/column_test_helper.h"
@@ -1501,6 +1504,192 @@ TEST_F(RuntimeMembershipFilterTest, TestEvaluateBitsetFilter) {
         // Only min-max filter effective.
         _check_equal(ctx.selection, {0, 0, 1, 0, 1, 0, 0, 1, 1});
     }
+}
+
+template <typename LTConstant>
+class MinMaxFilterNaNTest : public ::testing::Test {
+protected:
+    static constexpr LogicalType LT = LTConstant::value;
+    using T = RunTimeCppType<LT>;
+    using Keys = std::vector<T>;
+    using MinMaxRF = MinMaxRuntimeFilter<LT>;
+    static constexpr T kNaN = std::numeric_limits<T>::quiet_NaN();
+    static constexpr T kInf = std::numeric_limits<T>::infinity();
+
+    static MinMaxRF build(const std::vector<T>& keys) {
+        MinMaxRF rf;
+        for (T key : keys) {
+            rf.insert(key);
+        }
+        return rf;
+    }
+
+    // Evaluates through the selection-vector, sel-index and from/to paths, which must agree.
+    static std::vector<uint8_t> evaluate(const MinMaxRF& rf, const std::vector<T>& probe) {
+        auto col = ColumnTestHelper::build_column<T>(probe);
+        RuntimeFilter::RunningContext ctx;
+        ctx.use_merged_selection = false;
+        rf.evaluate(col.get(), &ctx);
+        std::vector<uint8_t> result(ctx.selection.begin(), ctx.selection.end());
+
+        const auto size = static_cast<uint16_t>(probe.size());
+        std::vector<uint16_t> sel(size);
+        std::iota(sel.begin(), sel.end(), 0);
+        std::vector<uint16_t> dst_sel(size);
+        uint16_t kept = rf.evaluate(col.get(), {}, sel.data(), size, dst_sel.data());
+        std::vector<uint8_t> from_sel(probe.size(), 0);
+        for (uint16_t i = 0; i < kept; i++) {
+            from_sel[dst_sel[i]] = 1;
+        }
+        EXPECT_EQ(result, from_sel);
+
+        std::vector<uint8_t> from_to(probe.size(), 1);
+        rf.evaluate(col.get(), {}, from_to.data(), 0, size);
+        EXPECT_EQ(result, from_to);
+        return result;
+    }
+
+    static void expect_bounds(const MinMaxRF& rf, T min, T max) {
+        EXPECT_EQ(min, rf.min());
+        EXPECT_EQ(max, rf.max());
+    }
+
+    const std::vector<T> _probe{-1, 5, 2, 10, -3};
+    const std::vector<uint8_t> _in_range{1, 1, 1, 0, 0};
+    ObjectPool _pool;
+};
+
+using MinMaxFilterNaNTypes = ::testing::Types<std::integral_constant<LogicalType, TYPE_FLOAT>,
+                                              std::integral_constant<LogicalType, TYPE_DOUBLE>>;
+TYPED_TEST_SUITE(MinMaxFilterNaNTest, MinMaxFilterNaNTypes);
+
+TYPED_TEST(MinMaxFilterNaNTest, insert_skips_nan_in_any_position) {
+    const auto nan = this->kNaN;
+    using Keys = typename TestFixture::Keys;
+    for (const auto& keys : {Keys{-1, nan, 5}, Keys{-1, 5, nan}, Keys{nan, -1, 5}}) {
+        auto rf = this->build(keys);
+        this->expect_bounds(rf, -1, 5);
+        EXPECT_EQ(this->_in_range, this->evaluate(rf, this->_probe));
+    }
+}
+
+TYPED_TEST(MinMaxFilterNaNTest, only_nan_keys_leave_an_empty_range) {
+    auto rf = this->build({this->kNaN, this->kNaN});
+    EXPECT_TRUE(rf.is_empty_range());
+    EXPECT_EQ((std::vector<uint8_t>{0, 0, 0}), this->evaluate(rf, {-1, 0, 5}));
+}
+
+TYPED_TEST(MinMaxFilterNaNTest, nan_probe_passes) {
+    const auto nan = this->kNaN;
+    EXPECT_EQ((std::vector<uint8_t>{1, 0}), this->evaluate(this->build({-1, 5}), {nan, 6}));
+    EXPECT_EQ((std::vector<uint8_t>{1, 0}), this->evaluate(this->build({-1, nan, 5}), {nan, 6}));
+}
+
+TYPED_TEST(MinMaxFilterNaNTest, merge_partial_filters_with_nan) {
+    const auto nan = this->kNaN;
+    using Keys = typename TestFixture::Keys;
+    const std::vector<std::pair<Keys, Keys>> cases = {
+            {{-1, nan}, {5}}, {{nan, -1}, {5, nan}}, {{-1}, {nan, 5}}, {{nan}, {-1, 5}}, {{-1, 5}, {nan}}};
+    for (const auto& [left_keys, right_keys] : cases) {
+        auto left = this->build(left_keys);
+        auto right = this->build(right_keys);
+        auto left_merged = this->build(left_keys);
+        left_merged.merge(&right);
+        auto right_merged = this->build(right_keys);
+        right_merged.merge(&left);
+        this->expect_bounds(left_merged, -1, 5);
+        this->expect_bounds(right_merged, -1, 5);
+        EXPECT_EQ(this->_in_range, this->evaluate(left_merged, this->_probe));
+    }
+}
+
+TYPED_TEST(MinMaxFilterNaNTest, infinities_are_ordinary_keys) {
+    const auto inf = this->kInf;
+    auto rf = this->build({-inf, 0, inf});
+    this->expect_bounds(rf, -inf, inf);
+    EXPECT_EQ((std::vector<uint8_t>{1, 1, 1}), this->evaluate(rf, {-inf, 0, inf}));
+    EXPECT_EQ((std::vector<uint8_t>{0, 0, 1, 1}), this->evaluate(this->build({1, inf}), {0, -inf, 1, inf}));
+}
+
+// The two helpers below stay on the non-template production entry points: the coverage report reads only the
+// objects under src/, so a float composed filter or predicate instantiated by this file would replace the copy
+// that counts.
+template <typename T>
+static RuntimeFilter* receive_filter_with_bounds(ObjectPool* pool, LogicalType type, T min, T max) {
+    RuntimeFilter* sent = RuntimeFilterHelper::create_runtime_empty_filter(pool, type, TJoinDistributionMode::NONE);
+    std::vector<uint8_t> buffer(RuntimeFilterHelper::max_runtime_filter_serialized_size(RF_VERSION_V3, sent));
+    buffer.resize(RuntimeFilterHelper::serialize_runtime_filter(RF_VERSION_V3, sent, buffer.data()));
+    const T bounds[2] = {min, max};
+    // min and max are the last two serialized fields.
+    memcpy(buffer.data() + buffer.size() - sizeof(bounds), bounds, sizeof(bounds));
+
+    RuntimeFilter* received = nullptr;
+    RuntimeFilterHelper::deserialize_runtime_filter(pool, &received, buffer.data(), buffer.size());
+    return received;
+}
+
+template <typename T>
+static void check_nan_bounds_from_older_peer_filter_nothing(LogicalType type) {
+    const T nan = std::numeric_limits<T>::quiet_NaN();
+    const T inf = std::numeric_limits<T>::infinity();
+    ObjectPool pool;
+    RuntimeFilter* received = receive_filter_with_bounds<T>(&pool, type, nan, nan);
+    ASSERT_TRUE(received != nullptr);
+
+    const SlotId slot_id = 1;
+    Expr* predicate = nullptr;
+    RuntimeFilterHelper::create_min_max_value_predicate(&pool, slot_id, type, received, &predicate);
+    ASSERT_TRUE(predicate != nullptr);
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(ColumnTestHelper::build_column<T>({-1, 5, -inf, nan}), slot_id);
+    auto result = predicate->evaluate_checked(nullptr, chunk.get());
+    ASSERT_TRUE(result.ok());
+    ASSERT_EQ("[1, 1, 1, 1]", result.value()->debug_string());
+}
+
+TEST(MinMaxFilterNaNSerdeTest, nan_bounds_from_older_peer_filter_nothing) {
+    check_nan_bounds_from_older_peer_filter_nothing<float>(TYPE_FLOAT);
+    check_nan_bounds_from_older_peer_filter_nothing<double>(TYPE_DOUBLE);
+}
+
+TYPED_TEST(MinMaxFilterNaNTest, finite_bounds_from_a_peer_are_kept) {
+    using T = typename TestFixture::T;
+    RuntimeFilter* received = receive_filter_with_bounds<T>(&this->_pool, TypeParam::value, -1, 5);
+    ASSERT_TRUE(received != nullptr);
+    const auto& min_max = *down_cast<const typename TestFixture::MinMaxRF*>(received->get_min_max_filter());
+    this->expect_bounds(min_max, -1, 5);
+    EXPECT_EQ(this->_in_range, this->evaluate(min_max, this->_probe));
+}
+
+TYPED_TEST(MinMaxFilterNaNTest, zonemap_keeps_segments_with_earlier_keys) {
+    auto rf = this->build({-1, this->kNaN, 5});
+    typename TestFixture::T min = -1, max = 0;
+    EXPECT_FALSE(rf.filter_zonemap_with_min_max(&min, &max));
+    min = 6;
+    max = 10;
+    EXPECT_TRUE(rf.filter_zonemap_with_min_max(&min, &max));
+}
+
+TYPED_TEST(MinMaxFilterNaNTest, topn_filter_keeps_infinities_and_nan) {
+    using MinMaxRF = typename TestFixture::MinMaxRF;
+    const auto nan = this->kNaN;
+    const auto inf = this->kInf;
+    auto* asc = MinMaxRF::template create_with_range<false>(&this->_pool, 5, true);
+    EXPECT_EQ((std::vector<uint8_t>{1, 1, 1, 0}), this->evaluate(*asc, {-inf, nan, 3, 6}));
+    asc->template update_min_max<false>(nan);
+    asc->template update_min_max<false>(4);
+    EXPECT_EQ((std::vector<uint8_t>{1, 0}), this->evaluate(*asc, {4, 5}));
+
+    auto* desc = MinMaxRF::template create_with_range<true>(&this->_pool, 5, false);
+    EXPECT_EQ((std::vector<uint8_t>{1, 1, 0, 1}), this->evaluate(*desc, {inf, nan, 5, 6}));
+
+    auto* nan_heap_top = MinMaxRF::template create_with_range<false>(&this->_pool, nan, true);
+    EXPECT_EQ((std::vector<uint8_t>{1, 1, 1}), this->evaluate(*nan_heap_top, {-inf, 3, inf}));
+
+    auto* agg = MinMaxRF::create_full_range_with_null(&this->_pool);
+    EXPECT_TRUE(agg->is_full_range());
+    agg->template update_min_max<true>(2);
+    EXPECT_EQ((std::vector<uint8_t>{1, 1, 0}), this->evaluate(*agg, {inf, 2, 1}));
 }
 
 INSTANTIATE_TEST_SUITE_P(RuntimeFilterTest, RuntimeFilterTestFixture, ::testing::Values(RF_VERSION_V2, RF_VERSION_V3));
