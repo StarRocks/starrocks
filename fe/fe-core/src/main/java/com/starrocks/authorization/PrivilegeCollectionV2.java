@@ -31,6 +31,7 @@ import java.util.Map;
 
 public class PrivilegeCollectionV2 implements GsonPostProcessable {
     private static final Logger LOG = LogManager.getLogger(PrivilegeCollectionV2.class);
+    private static final int MAX_LOGGED_INVALID_ENTRIES = 10;
 
     @SerializedName("m2")
     protected Map<ObjectType, List<PrivilegeEntry>> typeToPrivilegeEntryList = new HashMap<>();
@@ -248,15 +249,24 @@ public class PrivilegeCollectionV2 implements GsonPostProcessable {
     public void removeInvalidObject() {
         Iterator<Map.Entry<ObjectType, List<PrivilegeEntry>>> listIter = typeToPrivilegeEntryList.entrySet().iterator();
         while (listIter.hasNext()) {
-            List<PrivilegeEntry> list = listIter.next().getValue();
-            Iterator<PrivilegeEntry> entryIterator = list.iterator();
-            while (entryIterator.hasNext()) {
-                PrivilegeEntry entry = entryIterator.next();
-                if (entry.object != null && !entry.object.isFuzzyMatching() && !entry.object.validate()) {
-                    String entryStr = GsonUtils.GSON.toJson(entry);
-                    LOG.info("find invalid object, will remove the entry now: {}", entryStr);
-                    entryIterator.remove();
+            Map.Entry<ObjectType, List<PrivilegeEntry>> typeEntry = listIter.next();
+            List<PrivilegeEntry> list = typeEntry.getValue();
+            List<PrivilegeEntry> samples = new ArrayList<>();
+            int sizeBefore = list.size();
+            // Remove in one pass and keep the sorted order. Removal through an iterator moves the tail each time.
+            list.removeIf(entry -> {
+                if (entry.object == null || entry.object.validateForCleanup()) {
+                    return false;
                 }
+                if (samples.size() < MAX_LOGGED_INVALID_ENTRIES) {
+                    samples.add(entry);
+                }
+                return true;
+            });
+            int removed = sizeBefore - list.size();
+            if (removed > 0) {
+                LOG.info("removed {} invalid {} privilege entries, first {}: {}",
+                        removed, typeEntry.getKey(), samples.size(), GsonUtils.GSON.toJson(samples));
             }
             if (list.isEmpty()) {
                 listIter.remove();
