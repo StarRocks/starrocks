@@ -1,0 +1,13 @@
+-- name: test_multi_arg_distinct_over_window
+-- COUNT(DISTINCT a, b) over an ordered window failed with "Unknown error" (RB-1128). It is rejected with a clear
+-- message; over OVER () / OVER (PARTITION BY ...) it is computed.
+CREATE DATABASE test_multi_arg_distinct_over_window_${uuid0};
+USE test_multi_arg_distinct_over_window_${uuid0};
+CREATE TABLE t (k_int INT NOT NULL, k_varchar VARCHAR(50) NOT NULL, k_date DATE NOT NULL, v INT) DUPLICATE KEY(k_int) DISTRIBUTED BY HASH(k_int) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t VALUES (1, 'a', '2024-01-15', 10), (2, 'b', '2024-01-16', 10), (3, 'b', '2024-01-17', NULL), (4, 'a', '2024-01-15', 20), (5, 'b', '2024-01-16', 10);
+SELECT k_int, COUNT(DISTINCT k_varchar, k_date) OVER (ORDER BY k_int) FROM t ORDER BY k_int;
+SELECT k_int, COUNT(DISTINCT k_varchar, v) OVER (PARTITION BY k_varchar ORDER BY k_int) FROM t ORDER BY k_int;
+SELECT k_int, COUNT(DISTINCT k_varchar, k_date) OVER () FROM t ORDER BY k_int;
+SELECT k_int, COUNT(DISTINCT k_date, v) OVER (PARTITION BY k_varchar) FROM t ORDER BY k_int;
+SELECT k_int, COUNT(DISTINCT v) OVER (ORDER BY k_int), SUM(DISTINCT v) OVER (ORDER BY k_int) FROM t ORDER BY k_int;
+DROP DATABASE test_multi_arg_distinct_over_window_${uuid0} FORCE;
