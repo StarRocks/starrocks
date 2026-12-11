@@ -253,100 +253,118 @@ public class SqlCredentialRedactor {
 
     // Named function arguments: key => 'value', for example http_request(password => 'secret').
     // The key is a bare (or backquoted) identifier followed by "=>", so KEY_VALUE_PATTERN, which
-    // needs a quoted key and "=", does not match it. Only string literals are redacted; a doubled
-    // quote ('' or "") or a backslash escape inside the literal is part of the value.
-    // The statement is scanned from one "=>" to the next instead of with a regex: such a regex starts
-    // with the key, not with a literal, so re2j runs it from every character of the statement.
+    // needs a quoted key and "=", does not match it. Only string literal values are redacted.
+    // The statement is read token by token with the rules of the SQL lexer (StarRocksLex.g4), so a "=>"
+    // or a quote inside a comment, a string literal or a backquoted identifier is not taken for part of
+    // an argument. Otherwise a quote in a comment could open a "literal" that ends at the opening quote
+    // of a later password and hide it from the clause patterns that run after this pass.
     private static String redactNamedArgumentCredentials(String sql) {
+        if (!sql.contains("=>")) {
+            return sql;
+        }
         StringBuilder result = null;
         int copied = 0;
-        // End of the previous named argument with a literal value. The next argument starts after it,
-        // so a "=>" inside that literal is not taken for another argument.
-        int previousEnd = 0;
-        int arrow = sql.indexOf("=>");
-        while (arrow >= 0) {
-            int searchFrom = arrow + 2;
-
-            int keyEnd = arrow;
-            while (keyEnd > 0 && isWhitespace(sql.charAt(keyEnd - 1))) {
-                keyEnd--;
-            }
-            if (keyEnd > 0 && sql.charAt(keyEnd - 1) == '`') {
-                keyEnd--;
-            }
-            int keyStart = keyEnd;
-            while (keyStart > 0 && isIdentifierChar(sql.charAt(keyStart - 1))) {
-                keyStart--;
-            }
-            int argumentStart = keyStart > 0 && sql.charAt(keyStart - 1) == '`' ? keyStart - 1 : keyStart;
-            // The key must not be the suffix of a longer name such as my_password, t.password or a$password
-            boolean isKey = keyStart < keyEnd && !Character.isDigit(sql.charAt(keyStart)) &&
-                    (argumentStart == 0 ||
-                            (argumentStart > previousEnd && !isNamePartChar(sql.charAt(argumentStart - 1))));
-
-            int open = arrow + 2;
-            while (open < sql.length() && isWhitespace(sql.charAt(open))) {
-                open++;
-            }
-            int close = isKey && open < sql.length() && (sql.charAt(open) == '\'' || sql.charAt(open) == '"') ?
-                    stringLiteralEnd(sql, open) : -1;
-            if (close >= 0) {
-                if (isCredentialKey(sql.substring(keyStart, keyEnd))) {
+        int length = sql.length();
+        // The identifier just read, [keyStart, keyEnd), or keyStart = -1 when the last token was another one.
+        // Comments and whitespace do not count as tokens, as in the lexer.
+        int keyStart = -1;
+        int keyEnd = -1;
+        // The key of the "=>" just read: its value is the next token
+        String valueKey = null;
+        // The last token was a ".", so an identifier is part of a qualified name
+        boolean afterDot = false;
+        int i = 0;
+        while (i < length) {
+            char c = sql.charAt(i);
+            char next = i + 1 < length ? sql.charAt(i + 1) : 0;
+            if (isLexerWhitespace(c)) {
+                i++;
+            } else if (c == '-' && next == '-') {
+                while (i < length && sql.charAt(i) != '\n' && sql.charAt(i) != '\r') {
+                    i++;
+                }
+            } else if (c == '/' && next == '*') {
+                int end = sql.indexOf("*/", i + 2);
+                i = end < 0 ? length : end + 2;
+            } else if (c == '\'' || c == '"') {
+                int close = quotedTextEnd(sql, i);
+                if (valueKey != null && isCredentialKey(valueKey)) {
                     if (result == null) {
-                        result = new StringBuilder(sql.length() + 32);
+                        result = new StringBuilder(length + 32);
                     }
                     // the key and "=>" are kept as written
-                    result.append(sql, copied, open + 1).append(CredentialMask.SHORT).append(sql.charAt(open));
-                    copied = close + 1;
+                    result.append(sql, copied, i + 1).append(CredentialMask.SHORT).append(c);
+                    copied = Math.min(close + 1, length);
                 }
-                previousEnd = close + 1;
-                searchFrom = close + 1;
+                i = close + 1;
+                keyStart = -1;
+                valueKey = null;
+                afterDot = false;
+            } else if (c == '`') {
+                int close = quotedTextEnd(sql, i);
+                keyStart = afterDot ? -1 : i + 1;
+                keyEnd = close;
+                i = close + 1;
+                valueKey = null;
+                afterDot = false;
+            } else if (isLexerIdentifierChar(c)) {
+                int end = i + 1;
+                while (end < length && isLexerIdentifierChar(sql.charAt(end))) {
+                    end++;
+                }
+                keyStart = afterDot ? -1 : i;
+                keyEnd = end;
+                i = end;
+                valueKey = null;
+                afterDot = false;
+            } else if (c == '=' && next == '>') {
+                valueKey = keyStart >= 0 ? sql.substring(keyStart, keyEnd) : null;
+                keyStart = -1;
+                i += 2;
+                afterDot = false;
+            } else {
+                keyStart = -1;
+                valueKey = null;
+                afterDot = c == '.';
+                i++;
             }
-            arrow = sql.indexOf("=>", searchFrom);
         }
         if (result == null) {
             return sql;
         }
-        return result.append(sql, copied, sql.length()).toString();
+        return result.append(sql, copied, length).toString();
     }
 
-    // Returns the index of the quote that closes the string literal opened at sql[open], or -1.
-    // Without a closing quote, the literal is taken to end at its last doubled quote, if it has one.
-    private static int stringLiteralEnd(String sql, int open) {
+    // Returns the index of the quote that closes the quoted text opened at sql[open], or sql.length() if it
+    // is not closed. A doubled quote does not close it; in a string literal, a backslash escapes the next
+    // character (a backquoted identifier has no escapes).
+    private static int quotedTextEnd(String sql, int open) {
         char quote = sql.charAt(open);
-        int lastDoubledQuote = -1;
         int i = open + 1;
         while (i < sql.length()) {
             char c = sql.charAt(i);
-            if (c == '\\') {
-                if (i + 1 == sql.length()) {
-                    break;
-                }
+            if (c == '\\' && quote != '`') {
                 i += 2;
             } else if (c != quote) {
                 i++;
             } else if (i + 1 < sql.length() && sql.charAt(i + 1) == quote) {
-                lastDoubledQuote = i;
                 i += 2;
             } else {
                 return i;
             }
         }
-        return lastDoubledQuote;
+        return sql.length();
     }
 
-    private static boolean isIdentifierChar(char c) {
-        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+    // WS in StarRocksLex.g4
+    private static boolean isLexerWhitespace(char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\u3000';
     }
 
-    // A character that, before a key, makes the key part of a longer (qualified or quoted) name
-    private static boolean isNamePartChar(char c) {
-        return isIdentifierChar(c) || c == '$' || c == '.' || c == '`';
-    }
-
-    // The characters of \s in the redaction patterns (re2j)
-    private static boolean isWhitespace(char c) {
-        return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r';
+    // LETTER, DIGIT and '_' in StarRocksLex.g4
+    private static boolean isLexerIdentifierChar(char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' ||
+                c >= '\u0080';
     }
 
     private static boolean isCredentialKey(String key) {

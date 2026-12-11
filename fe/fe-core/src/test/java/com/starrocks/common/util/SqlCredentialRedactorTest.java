@@ -62,6 +62,21 @@ public class SqlCredentialRedactorTest {
         Assertions.assertEquals("f(note => 'use password => ''x''', password => '***')",
                 SqlCredentialRedactor.redact("f(note => 'use password => ''x''', password => 'p')"));
 
+        // A "=>" or a quote inside a comment, a string literal or a backquoted identifier does not start an
+        // argument or a literal, so it cannot hide a later password from this or the other redactions
+        Assertions.assertEquals("/* password => ' */ SET PASSWORD = '***'",
+                SqlCredentialRedactor.redact("/* password => ' */ SET PASSWORD = 'secret'"));
+        Assertions.assertEquals("-- password => '\nSELECT f(password => '***')",
+                SqlCredentialRedactor.redact("-- password => '\nSELECT f(password => 'p')"));
+        Assertions.assertEquals("SELECT ' password => ''x' AS c, f(password => '***')",
+                SqlCredentialRedactor.redact("SELECT ' password => ''x' AS c, f(password => 'p')"));
+        Assertions.assertEquals("SELECT ` password => 'x` AS c, f(password => '***')",
+                SqlCredentialRedactor.redact("SELECT ` password => 'x` AS c, f(password => 'p')"));
+
+        // Comments between the key, "=>" and the value are ignored, as by the parser
+        Assertions.assertEquals("f(password /* c */ => -- d\n '***')",
+                SqlCredentialRedactor.redact("f(password /* c */ => -- d\n 'p')"));
+
         // The quoted key/value form is still redacted next to a named argument
         String mixed = SqlCredentialRedactor.redact("f(password => 'named-secret') /* 'password' = 'kv-secret' */");
         Assertions.assertFalse(mixed.contains("named-secret"));
