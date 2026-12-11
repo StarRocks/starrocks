@@ -15,9 +15,73 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string_view>
 
+#include "base/string/byte_set.h"
+
 namespace starrocks {
+
+namespace detail {
+
+const char* skip_leading_char_simd(const char* begin, const char* end, char c) noexcept;
+const char* skip_leading_char_scalar(const char* begin, const char* end, char c) noexcept;
+const char* skip_trailing_char_simd(const char* begin, const char* end, char c) noexcept;
+const char* skip_trailing_char_scalar(const char* begin, const char* end, char c) noexcept;
+const char* skip_leading_byteset_simd(const char* begin, const char* end, const ByteSet& set) noexcept;
+const char* skip_leading_byteset_scalar(const char* begin, const char* end, const ByteSet& set) noexcept;
+const char* skip_trailing_byteset_simd(const char* begin, const char* end, const ByteSet& set) noexcept;
+const char* skip_trailing_byteset_scalar(const char* begin, const char* end, const ByteSet& set) noexcept;
+
+} // namespace detail
+
+template <bool Simd = true>
+inline const char* skip_leading_char(const char* begin, const char* end, char c) noexcept {
+    if (begin == nullptr || begin >= end || *begin != c) {
+        return begin;
+    }
+    if constexpr (Simd) {
+        return detail::skip_leading_char_simd(begin, end, c);
+    } else {
+        return detail::skip_leading_char_scalar(begin, end, c);
+    }
+}
+
+template <bool Simd = true>
+inline const char* skip_trailing_char(const char* begin, const char* end, char c) noexcept {
+    if (begin == nullptr || begin >= end || *(end - 1) != c) {
+        return end;
+    }
+    if constexpr (Simd) {
+        return detail::skip_trailing_char_simd(begin, end, c);
+    } else {
+        return detail::skip_trailing_char_scalar(begin, end, c);
+    }
+}
+
+template <bool Simd = true>
+inline const char* skip_leading_byteset(const char* begin, const char* end, const ByteSet& set) noexcept {
+    if (begin == nullptr || begin >= end || !set.contains(static_cast<uint8_t>(*begin))) {
+        return begin;
+    }
+    if constexpr (Simd) {
+        return detail::skip_leading_byteset_simd(begin, end, set);
+    } else {
+        return detail::skip_leading_byteset_scalar(begin, end, set);
+    }
+}
+
+template <bool Simd = true>
+inline const char* skip_trailing_byteset(const char* begin, const char* end, const ByteSet& set) noexcept {
+    if (begin == nullptr || begin >= end || !set.contains(static_cast<uint8_t>(*(end - 1)))) {
+        return end;
+    }
+    if constexpr (Simd) {
+        return detail::skip_trailing_byteset_simd(begin, end, set);
+    } else {
+        return detail::skip_trailing_byteset_scalar(begin, end, set);
+    }
+}
 
 // Removes the leading and trailing ASCII spaces (0x20) of `str` and returns the remaining
 // substring, which still points into the buffer owned by the caller.
@@ -27,15 +91,21 @@ namespace starrocks {
 // whitespace set would silently change what they parse. Use StripWhiteSpace() from
 // gutil/strings/strip.h when the full whitespace set should be removed instead.
 inline std::string_view trim_spaces(std::string_view str) {
-    size_t begin = 0;
-    size_t end = str.size();
-    while (begin < end && str[begin] == ' ') {
-        ++begin;
+    const char* begin = str.data();
+    const char* end = begin + str.size();
+    if (begin == end) {
+        return str;
     }
-    while (end > begin && str[end - 1] == ' ') {
-        --end;
+    if (*begin == ' ') {
+        begin = skip_leading_char<true>(begin + 1, end, ' ');
+        if (begin == end) {
+            return {begin, 0};
+        }
     }
-    return str.substr(begin, end - begin);
+    if (*(end - 1) == ' ') {
+        end = skip_trailing_char<true>(begin, end - 1, ' ');
+    }
+    return {begin, static_cast<size_t>(end - begin)};
 }
 
 } // namespace starrocks
