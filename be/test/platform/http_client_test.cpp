@@ -36,19 +36,23 @@
 namespace starrocks {
 
 // Answers after s_slow_handler_ms, or as soon as s_slow_handler_release is set. The test server has a
-// single worker, so a test that aborts its request releases the handler to keep it from delaying
-// the tests that follow.
+// single worker, so a test that aborts its request releases the handler and waits until it has
+// returned (s_slow_handler_active is 0). Otherwise the next test can reset s_slow_handler_release
+// before the handler sees it, and its requests wait for the rest of the 5 seconds.
 static std::atomic<int> s_slow_handler_ms{5000};
 static std::atomic<bool> s_slow_handler_release{false};
+static std::atomic<int> s_slow_handler_active{0};
 
 class HttpClientTestSlowHandler : public HttpHandler {
 public:
     void handle(HttpRequest* req) override {
+        s_slow_handler_active++;
         auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(s_slow_handler_ms.load());
         while (!s_slow_handler_release.load() && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         HttpChannel::send_reply(req, "slow");
+        s_slow_handler_active--;
     }
 };
 
@@ -186,6 +190,9 @@ TEST_F(HttpClientTest, cancel_checker_aborts_in_flight_request) {
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
     canceller.join();
     s_slow_handler_release = true;
+    while (s_slow_handler_active.load() > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
 
     ASSERT_TRUE(st.is_cancelled()) << st;
     // The handler answers after 5 seconds; the request must end well before that
