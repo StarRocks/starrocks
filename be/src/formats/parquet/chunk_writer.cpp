@@ -22,7 +22,9 @@
 #include <numeric>
 #include <utility>
 
+#include "base/time/timezone_utils.h"
 #include "column/chunk.h"
+#include "common/compiler_util.h"
 #include "common/statusor.h"
 #include "exprs/function_context.h"
 #include "formats/parquet/column_chunk_writer.h"
@@ -46,7 +48,36 @@ ChunkWriter::ChunkWriter(::parquet::RowGroupWriter* rg_writer, std::vector<TypeD
     std::fill(_estimated_buffered_bytes.begin(), _estimated_buffered_bytes.end(), 0);
 }
 
+ChunkWriter::~ChunkWriter() = default;
+
+Status ChunkWriter::_ensure_initialized() {
+    if (LIKELY(_initialized)) {
+        return Status::OK();
+    }
+    cctz::time_zone ctz;
+    if (!TimezoneUtils::find_cctz_time_zone(_timezone, ctz)) {
+        return Status::InternalError(fmt::format("can not find cctz time zone {}", _timezone));
+    }
+    _level_builders.clear();
+    _level_builders.reserve(_type_descs.size());
+    _has_required_fields = false;
+    for (size_t i = 0; i < _type_descs.size(); i++) {
+        const auto& field = _schema->field(static_cast<int>(i));
+        if (field->is_required()) {
+            _has_required_fields = true;
+        }
+        _level_builders.push_back(std::make_unique<LevelBuilder>(
+                _type_descs[i], field, ctz, _use_legacy_decimal_encoding, _use_int96_timestamp_encoding));
+    }
+    if (_has_required_fields) {
+        _required_columns.resize(_type_descs.size());
+    }
+    _initialized = true;
+    return Status::OK();
+}
+
 Status ChunkWriter::write(Chunk* chunk) {
+    RETURN_IF_ERROR(_ensure_initialized());
     LevelBuilderContext ctx(chunk->num_rows());
 
     // Writes out all leaf parquet columns to the RowGroupWriter. Each leaf column is written fully before
@@ -64,29 +95,30 @@ Status ChunkWriter::write(Chunk* chunk) {
     // midway would leave earlier columns already appended to the row group. Only required
     // fields are evaluated up front; optional ones cannot fail this check and stay lazy so we
     // do not hold every evaluated column alive at once.
-    std::vector<ColumnPtr> required_columns(_type_descs.size());
-    for (size_t i = 0; i < _type_descs.size(); i++) {
-        const auto& field = _schema->field(i);
-        if (!field->is_required()) {
-            continue;
-        }
-        ASSIGN_OR_RETURN(required_columns[i], _eval_func(chunk, i));
-        if (required_columns[i]->has_null()) {
-            return Status::DataQualityError(fmt::format("NULL value in non-nullable column '{}'", field->name()));
+    if (_has_required_fields) {
+        for (size_t i = 0; i < _type_descs.size(); i++) {
+            const auto& field = _schema->field(static_cast<int>(i));
+            if (!field->is_required()) {
+                continue;
+            }
+            ASSIGN_OR_RETURN(_required_columns[i], _eval_func(chunk, i));
+            if (_required_columns[i]->has_null()) {
+                for (size_t j = 0; j <= i; j++) {
+                    _required_columns[j].reset();
+                }
+                return Status::DataQualityError(fmt::format("NULL value in non-nullable column '{}'", field->name()));
+            }
         }
     }
 
     for (size_t i = 0; i < _type_descs.size(); i++) {
         ColumnPtr col;
-        if (_schema->field(i)->is_required()) {
-            col = std::move(required_columns[i]);
+        if (_has_required_fields && _schema->field(static_cast<int>(i))->is_required()) {
+            col = std::move(_required_columns[i]);
         } else {
             ASSIGN_OR_RETURN(col, _eval_func(chunk, i));
         }
-        auto level_builder = LevelBuilder(_type_descs[i], _schema->field(i), _timezone, _use_legacy_decimal_encoding,
-                                          _use_int96_timestamp_encoding);
-        RETURN_IF_ERROR(level_builder.init());
-        RETURN_IF_ERROR(level_builder.write(ctx, col, write_leaf_column));
+        RETURN_IF_ERROR(_level_builders[i]->write(ctx, col, write_leaf_column));
     }
 
     return Status::OK();

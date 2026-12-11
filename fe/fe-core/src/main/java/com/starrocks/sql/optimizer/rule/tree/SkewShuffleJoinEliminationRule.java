@@ -35,6 +35,7 @@ import com.starrocks.sql.optimizer.operator.Projection;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalCTEAnchorOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalConcatenateOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalDistributionOperator;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalFilterOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalHashJoinOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalProjectOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalSplitConsumeOperator;
@@ -274,7 +275,7 @@ public class SkewShuffleJoinEliminationRule implements TreeRewriteRule {
                     outputExchangeTemplate == null ? null : outputExchangeTemplate.usedColumns();
 
             OptExpression skewBranch = nullOnlyLeftOuterJoinFastPath
-                    ? buildNullFastBranch(opt, leftSplit.splitConsumerOptForBroadcastJoin, leftChild, rightChild,
+                    ? buildNullFastBranch(opt, leftSplit.splitConsumerOptForBroadcastJoin, rightChild,
                     outputColumns, usedColumnsOfOutputExchangeOp)
                     : buildBroadcastJoinBranch(opt, requiredPropertiesForBroadcastJoin, newBroadcastJoinOpt,
                             skewSideChildIndex, leftSplit, rightSplit);
@@ -410,33 +411,63 @@ public class SkewShuffleJoinEliminationRule implements TreeRewriteRule {
 
         private OptExpression buildNullFastBranch(OptExpression joinOpt,
                                                  OptExpression leftNullRows,
-                                                 OptExpression leftChild,
                                                  OptExpression rightChild,
                                                  List<ColumnRefOperator> outputColumns,
                                                  ColumnRefSet requiredColumnsForOutputExchange) {
-            ColumnRefSet leftOutputCols = leftChild.getOutputColumns();
-            ColumnRefSet rightOutputCols = rightChild.getOutputColumns();
-            Map<ColumnRefOperator, ScalarOperator> columnRefMap = new HashMap<>();
-            for (ColumnRefOperator outputColumn : outputColumns) {
-                if (leftOutputCols.contains(outputColumn)) {
-                    columnRefMap.put(outputColumn, outputColumn);
-                } else if (rightOutputCols.contains(outputColumn)) {
-                    columnRefMap.put(outputColumn, ConstantOperator.createNull(outputColumn.getType()));
-                } else {
-                    Map<ColumnRefOperator, ScalarOperator> joinOutput = joinOpt.getRowOutputInfo().getColumnRefMap();
-                    columnRefMap.put(outputColumn, joinOutput.getOrDefault(outputColumn, outputColumn));
+            PhysicalHashJoinOperator joinOperator = joinOpt.getOp().cast();
+            // A NULL key matches no row, so each of these rows leaves the join as itself padded with NULLs on the
+            // right side. The join predicate and projection read the join's output, so read them over that row.
+            Map<ColumnRefOperator, ScalarOperator> nullRightColumns = new HashMap<>();
+            for (ColumnRefOperator column : rightChild.getOutputColumns().getColumnRefOperators(columnRefFactory)) {
+                nullRightColumns.put(column, ConstantOperator.createNull(column.getType()));
+            }
+            ReplaceColumnRefRewriter rewriter = new ReplaceColumnRefRewriter(nullRightColumns);
+
+            OptExpression input = leftNullRows;
+            if (joinOperator.getPredicate() != null) {
+                PhysicalFilterOperator filterOperator = new PhysicalFilterOperator(
+                        rewriter.rewrite(joinOperator.getPredicate()), Operator.DEFAULT_LIMIT, null);
+                filterOperator.setPredicateCommonOperators(
+                        rewriteValues(joinOperator.getPredicateCommonOperators(), rewriter));
+                input = OptExpression.builder().setOp(filterOperator)
+                        .setInputs(Collections.singletonList(input))
+                        .setLogicalProperty(leftNullRows.getLogicalProperty())
+                        .setStatistics(joinOpt.getStatistics()).setCost(joinOpt.getCost())
+                        .build();
+            }
+
+            Map<ColumnRefOperator, ScalarOperator> columnRefMap;
+            Map<ColumnRefOperator, ScalarOperator> commonSubOperatorMap;
+            Projection projection = joinOperator.getProjection();
+            if (projection == null) {
+                // Without a projection the join outputs the columns of both sides.
+                columnRefMap = new HashMap<>();
+                for (ColumnRefOperator outputColumn : outputColumns) {
+                    columnRefMap.put(outputColumn, rewriter.rewrite(outputColumn));
                 }
+                commonSubOperatorMap = new HashMap<>();
+            } else {
+                columnRefMap = rewriteValues(projection.getColumnRefMap(), rewriter);
+                commonSubOperatorMap = rewriteValues(projection.getCommonSubOperatorMap(), rewriter);
             }
 
             addTypedNullColumnsIfMissing(columnRefMap, requiredColumnsForOutputExchange);
-            PhysicalProjectOperator projectOperator = new PhysicalProjectOperator(columnRefMap, Collections.emptyMap());
+            PhysicalProjectOperator projectOperator = new PhysicalProjectOperator(columnRefMap, commonSubOperatorMap);
             return OptExpression.builder().setOp(projectOperator)
-                    .setInputs(Collections.singletonList(leftNullRows))
+                    .setInputs(Collections.singletonList(input))
                     .setLogicalProperty(joinOpt.getLogicalProperty())
                     .setStatistics(joinOpt.getStatistics()).setCost(joinOpt.getCost())
                     .build();
         }
 
+        private Map<ColumnRefOperator, ScalarOperator> rewriteValues(Map<ColumnRefOperator, ScalarOperator> map,
+                                                                     ReplaceColumnRefRewriter rewriter) {
+            Map<ColumnRefOperator, ScalarOperator> rewritten = new HashMap<>();
+            if (map != null) {
+                map.forEach((column, expr) -> rewritten.put(column, rewriter.rewrite(expr)));
+            }
+            return rewritten;
+        }
 
         private OutputExchangeTemplate getOutputExchangeTemplateIfRequired(OptExpression joinOpt, int skewSideChildIndex) {
             if (!joinOpt.isExistRequiredDistribution()) {

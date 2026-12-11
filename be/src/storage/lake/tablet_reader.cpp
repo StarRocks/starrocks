@@ -680,7 +680,8 @@ static void warm_idg_indexes(PreparedTabletReadState* state, const TabletSchema&
 
 // lake_scan_warm_index: starts filling the local cache with the index pages the scan of |state| reads next, and
 // returns without waiting for them (but see warm_idg_indexes()). Per segment: the short key index, the zone map, bloom filter and bitmap index roots of
-// |predicate_cids| and the ordinal index roots of |read_cids|. An index root that is not the sole data page of its
+// |predicate_cids|, and the ordinal index roots of |read_cids| and the dictionary pages of those whose data pages are
+// all dictionary-encoded. An index root that is not the sole data page of its
 // index sits right after that index's other pages, so the block before it is warmed as well (a bitmap index has a
 // single index level, so its roots are warmed alone). The fills are scheduled as a demand; the reads that follow
 // join them. Nothing here is required for correctness: a segment whose file cannot warm is read as
@@ -789,6 +790,12 @@ static void warm_prepared_indexes(PreparedTabletReadState* state, const TabletSc
                     // which is its only data page: its loaded flag says nothing about that page, so warm it.
                     add_unloaded(roots.ordinal, !roots.ordinal_root_is_data && reader->has_loaded_ordinal_index(),
                                  false);
+                    // Every page of such a column needs its dictionary page, which is written before the data pages,
+                    // far from the index roots in a large column. The column iterator reads it when it opens, one
+                    // column after another, or before its first page.
+                    if (reader->all_dict_encoded()) {
+                        add(reader->get_dict_page_pointer(), false);
+                    }
                 }
             }
             if (blocks.empty()) {

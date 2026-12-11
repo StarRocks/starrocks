@@ -101,6 +101,10 @@ class TestSQLCases(sr_sql_lib.StarrocksSQLApiLib):
         self.connect_starrocks()
         self.create_starrocks_conn_pool()
         self.check_cluster_status()
+        cleanup = getattr(self.case_info, "cleanup", None) or []
+        if sr_sql_lib.statements_use_other_fe(list(self.case_info.sql) + list(cleanup)):
+            # Skip a case that needs a second FE before it changes anything on a cluster with one.
+            self.connect_other_fe()
         self._init_global_configs()
         self._init_global_session_variables()
 
@@ -123,10 +127,7 @@ class TestSQLCases(sr_sql_lib.StarrocksSQLApiLib):
         """
         Session variables that are not ready for production but it can be used for testing.
         """
-        session_variables = [
-            "new_planner_optimize_timeout = 10000",
-        ]
-        for session_variable in session_variables:
+        for session_variable in DEFAULT_SESSION_VARIABLES:
             sql = "SET %s;" % session_variable
             self.execute_sql(sql)
 
@@ -138,14 +139,9 @@ class TestSQLCases(sr_sql_lib.StarrocksSQLApiLib):
 
         log.info("[TearDown begin]: %s" % self.case_info.name)
 
-        # run custom cleanup (always)
+        # run the case's CLEANUP as _init_data left it, unless the case was skipped for want of a second FE
         try:
-            if hasattr(self.case_info, "cleanup"):
-                for stmt in self.case_info.cleanup:
-                    try:
-                        self.execute_single_statement(stmt, -1, False)
-                    except Exception as e:
-                        log.warning(f"cleanup stmt error: {e}")
+            self.run_case_cleanup(self.case_cleanup)
         except Exception as e:
             log.warning(f"cleanup error: {e}")
 
@@ -156,7 +152,9 @@ class TestSQLCases(sr_sql_lib.StarrocksSQLApiLib):
             self.drop_resource(each_resource)
 
         res = None
-        if record_mode:
+        # A case skipped for want of a second FE ran nothing; saving its empty log would wipe its R.
+        save_r = record_mode and not self.other_fe_skipped
+        if save_r:
             # save case result into db
             res = self.save_r_into_db(self.case_info.file, self.case_info.name, self.res_log, self.version)
 
@@ -170,8 +168,9 @@ class TestSQLCases(sr_sql_lib.StarrocksSQLApiLib):
         self.close_trino()
         self.close_spark()
         self.close_hive()
+        self.close_other_fe()
 
-        if record_mode:
+        if save_r:
             tools.assert_true(res, "Save %s.%s result error" % (self.case_info.file, self.case_info.name))
 
         self_print(f"{'*' * 20} [FINISH] {self.case_info.name} {'*' * 20}", ColorEnum.GREEN, bold=True)
@@ -179,6 +178,7 @@ class TestSQLCases(sr_sql_lib.StarrocksSQLApiLib):
     def _init_data(self, sql_list: List) -> List:
         self.db = list()
         self.resource = list()
+        self.case_cleanup = list()
 
         sql_list = self._replace_uuid_variables(sql_list)
 
@@ -214,6 +214,8 @@ class TestSQLCases(sr_sql_lib.StarrocksSQLApiLib):
                             self.resource.append(resource_name)
             elif isinstance(sql, dict) and sql.get("type", "") == CLEANUP_FLAG:
                 tools.assert_in("cmd", sql, "CLEANUP STATEMENT FORMAT ERROR!")
+                # tearDown runs these: they carry the uuids this run gave the case's other statements.
+                self.case_cleanup.extend(sql["cmd"])
                 for each_cmd in sql["cmd"]:
                     db_name = self._get_db_name(each_cmd)
                     if len(db_name) > 0:

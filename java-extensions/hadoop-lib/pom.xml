@@ -13,6 +13,7 @@
     <packaging>jar</packaging>
 
     <properties>
+        <dependency.output.dirname>hadoop-lib</dependency.output.dirname>
         <java-extensions.home>${basedir}/../</java-extensions.home>
     </properties>
 
@@ -97,6 +98,11 @@
     <build>
         <finalName>starrocks-hadoop-lib</finalName>
         <plugins>
+            <!-- empties the copy-dependencies output dir before it is filled, see java-extensions/pom.xml -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-antrun-plugin</artifactId>
+            </plugin>
             <!-- copy all dependency libs to target lib dir -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
@@ -110,7 +116,7 @@
                             <goal>copy-dependencies</goal>
                         </goals>
                         <configuration>
-                            <outputDirectory>${project.build.directory}/hadoop-lib</outputDirectory>
+                            <outputDirectory>${project.build.directory}/${dependency.output.dirname}</outputDirectory>
                             <overWriteIfNewer>true</overWriteIfNewer>
                         </configuration>
                     </execution>

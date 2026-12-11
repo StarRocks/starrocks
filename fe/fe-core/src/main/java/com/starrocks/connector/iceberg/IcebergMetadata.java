@@ -2752,7 +2752,7 @@ public class IcebergMetadata implements ConnectorMetadata {
             statistics = getTableStatisticsInternal(session, table, columns, partitionKeys, predicate, limit, version);
         }
         // The manifest-list estimate reports its applied conjuncts itself (getStatisticsFromManifest).
-        if (statistics != null && statistics.getAppliedConjuncts() != null) {
+        if (statistics != null && statistics.hasReportedAppliedConjuncts()) {
             return statistics;
         }
         return withAppliedConjuncts((IcebergTable) table, predicate, statistics, Set.of());
@@ -2896,7 +2896,7 @@ public class IcebergMetadata implements ConnectorMetadata {
             // holds one value of its column, otherwise its selectivity is still to be applied.
             Statistics withApplied = withAppliedConjuncts(icebergTable, predicate, statistics,
                     manifestRowCount.multiValuedIdentityColumns());
-            return withApplied.getAppliedConjuncts() != null ? withApplied
+            return withApplied.hasReportedAppliedConjuncts() ? withApplied
                     : Statistics.buildFrom(withApplied).setAppliedConjuncts(List.of()).build();
         }
     }

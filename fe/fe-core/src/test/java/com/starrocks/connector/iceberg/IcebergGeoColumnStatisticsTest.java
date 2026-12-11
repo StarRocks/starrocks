@@ -148,7 +148,7 @@ class IcebergGeoColumnStatisticsTest {
         Statistics statistics;
         try {
             statistics = metadata.planFileStatistics(new ScanStatsRequest(context, CATALOG, table, columns, List.of(),
-                    null, -1, snapshot)).collect(ScanStatsDeadline.NONE);
+                    null, -1, snapshot)).collector().collect(ScanStatsDeadline.NONE, true);
         } finally {
             Config.external_scan_stats_planning_budget_ms = budget;
         }

@@ -20,7 +20,6 @@ import com.starrocks.catalog.Database;
 import com.starrocks.catalog.DeltaLakeTable;
 import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.Table;
-import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.common.profile.Timer;
 import com.starrocks.common.profile.Tracers;
@@ -49,8 +48,10 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
-import com.starrocks.sql.optimizer.statistics.scan.ExternalScanStatsCache;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsDeadline;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsWork;
 import io.delta.kernel.data.FilteredColumnarBatch;
 import io.delta.kernel.data.Row;
 import io.delta.kernel.expressions.Predicate;
@@ -75,6 +76,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static com.starrocks.common.profile.Tracers.Module.EXTERNAL;
@@ -163,73 +165,77 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
     public Statistics getTableStatistics(OptimizerContext session, Table table, Map<ColumnRefOperator, Column> columns,
                                          List<PartitionKey> partitionKeys, ScalarOperator predicate, long limit,
                                          TvrVersionRange versionRange) {
-        if (!properties.enableGetTableStatsFromExternalMetadata()) {
-            return StatisticsUtils.buildDefaultStatistics(columns.keySet());
+        // The file-level statistics of a Delta scan are a ScanStatsPlan (planFileStatistics); without them the scan
+        // has no estimate from table metadata.
+        return StatisticsUtils.buildDefaultStatistics(columns.keySet());
+    }
+
+    @Override
+    public ScanStatsPlan planFileStatistics(ScanStatsRequest request) {
+        if (!properties.enableGetTableStatsFromExternalMetadata()
+                || !(request.table() instanceof DeltaLakeTable table)) {
+            return null;
         }
-
-        DeltaLakeTable deltaLakeTable = (DeltaLakeTable) table;
-        SnapshotImpl snapshot = (SnapshotImpl) deltaLakeTable.getDeltaSnapshot();
-        StructType schema = deltaLakeTable.getDeltaMetadata().getSchema();
+        SnapshotImpl snapshot = (SnapshotImpl) table.getDeltaSnapshot();
+        if (snapshot == null) {
+            return null;
+        }
+        StructType schema = table.getDeltaMetadata().getSchema();
         DeltaUtils.checkProtocolAndMetadata(snapshot.getProtocol(), snapshot.getMetadata());
-
-        boolean columnStatistics = session.getSessionVariable().enableDeltaLakeColumnStatistics();
+        boolean columnStatistics = request.session() != null
+                && request.session().getSessionVariable().enableDeltaLakeColumnStatistics();
+        Map<ColumnRefOperator, Column> columns = request.columns();
         // Keyed by column names, not references: another scan of the same snapshot with the same predicate (a
         // self-join without a filter) reuses the collection, rebuilt on its own column references. Without column
         // statistics only the row count is collected, which no column changes; with them, the columns aggregated
         // are part of the key. Each name is length-prefixed, so that no two column sets write the same key.
-        String cacheKey = statisticsCacheKey(deltaLakeTable, snapshot.getVersion(), predicate, columns.values(),
+        String cacheKey = statisticsCacheKey(table, snapshot.getVersion(), request.predicate(), columns.values(),
                 columnStatistics);
-        ExternalScanStatsCache cache = session.getExternalScanStatsCache();
-        if (cache == null) {
-            cache = new ExternalScanStatsCache();
-        }
-        Statistics collected = cache.collected(cacheKey);
-        if (collected != null) {
-            if (columnStatistics) {
-                return onColumnRefs(collected, columns);
-            }
-            DeltaLakeFileStats rows = new DeltaLakeFileStats((long) collected.getOutputRowCount());
-            return statisticProvider.getTableStatistics(schema, rows, columns);
-        }
-        long budget = Config.delta_lake_scan_stats_planning_budget_ms;
-        if (budget == 0) {
-            Tracers.record(EXTERNAL, "DELTA_LAKE.fileStats", "off: delta_lake_scan_stats_planning_budget_ms = 0");
-            return StatisticsUtils.buildDefaultStatistics(columns.keySet());
-        }
-        if (cache.timedOut(cacheKey, budget)) {
-            // the same scan derived again in this query: it would run out of time again
-            return StatisticsUtils.buildDefaultStatistics(columns.keySet());
-        }
-        ScanStatsDeadline deadline = ScanStatsDeadline.forBudget(budget);
+        // The add files are read as a stream and folded as they come; their number is not known before the log is
+        // read, so the deadline (not a predicted work value) bounds the collection.
+        ScanStatsWork work = new ScanStatsWork(0, 0, false);
+        Function<Statistics, Statistics> requestView = collected -> columnStatistics
+                ? onColumnRefs(collected, columns)
+                : statisticProvider.getTableStatistics(schema,
+                        new DeltaLakeFileStats((long) collected.getOutputRowCount()), columns);
+        return new ScanStatsPlan(cacheKey, work, null, List.of(),
+                (deadline, interpolate) -> collectFileStatistics(table, schema, columns, request.predicate(),
+                        columnStatistics, deadline),
+                requestView);
+    }
 
+    // The statistics of the add files the scan keeps: the row count alone, or with the columns aggregated, when the
+    // session asks for column statistics. Null when the deadline passed first.
+    private Statistics collectFileStatistics(DeltaLakeTable table, StructType schema,
+                                             Map<ColumnRefOperator, Column> columns, ScalarOperator predicate,
+                                             boolean columnStatistics, ScanStatsDeadline deadline) {
+        // The timer the TRACE TIMER profile shows for a real collection; a cached one returns before this is called.
         String traceLabel = columnStatistics ? "DELTA_LAKE.getTableStatistics." + table.getName()
                 : "DELTA_LAKE.getCardinalityStats." + table.getName();
         try (Timer ignored = Tracers.watchScope(EXTERNAL, traceLabel)) {
-            DeltaLakeFileStats fileStats =
-                    collectFileStats(deltaLakeTable, predicate, columns, columnStatistics, deadline);
+            DeltaLakeFileStats fileStats = collectFileStats(table, predicate, columns, columnStatistics, deadline);
             if (fileStats == null) {
-                cache.rememberTimedOut(cacheKey, budget);
-                Tracers.record(EXTERNAL, "DELTA_LAKE.fileStats", "declined: deadline");
-                return StatisticsUtils.buildDefaultStatistics(columns.keySet());
+                return null;
             }
             if (!columnStatistics) {
                 // the row count alone: the column estimates of any column set follow from it
-                cache.remember(cacheKey, Statistics.builder().setOutputRowCount(fileStats.getRecordCount())
-                        .setStatsSource(Statistics.StatsSource.TABLE_METADATA).build());
-                return statisticProvider.getTableStatistics(schema, fileStats, columns);
+                return Statistics.builder().setOutputRowCount(fileStats.getRecordCount())
+                        .setStatsSource(Statistics.StatsSource.TABLE_METADATA).build();
             }
-            // cached on references named after the columns, so that another scan can rebuild it on its own
-            Map<String, Column> distinct = new LinkedHashMap<>();
-            columns.values().forEach(column -> distinct.putIfAbsent(column.getName(), column));
-            Map<ColumnRefOperator, Column> named = new HashMap<>();
-            int id = 0;
-            for (Column column : distinct.values()) {
-                named.put(new ColumnRefOperator(id++, column.getType(), column.getName(), column.isAllowNull()), column);
-            }
-            Statistics statistics = statisticProvider.getTableStatistics(schema, fileStats, named);
-            cache.remember(cacheKey, statistics);
-            return onColumnRefs(statistics, columns);
+            return statisticProvider.getTableStatistics(schema, fileStats, namedColumns(columns));
         }
+    }
+
+    // The scan's columns on references named after them, so a collection can be reused by another scan.
+    private static Map<ColumnRefOperator, Column> namedColumns(Map<ColumnRefOperator, Column> columns) {
+        Map<String, Column> distinct = new LinkedHashMap<>();
+        columns.values().forEach(column -> distinct.putIfAbsent(column.getName(), column));
+        Map<ColumnRefOperator, Column> named = new HashMap<>();
+        int id = 0;
+        for (Column column : distinct.values()) {
+            named.put(new ColumnRefOperator(id++, column.getType(), column.getName(), column.isAllowNull()), column);
+        }
+        return named;
     }
 
     @VisibleForTesting

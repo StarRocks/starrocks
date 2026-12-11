@@ -15,7 +15,10 @@
 package com.starrocks.server;
 
 import com.starrocks.catalog.Column;
+import com.starrocks.catalog.DeltaLakeTable;
+import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.Table;
+import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.Pair;
 import com.starrocks.common.tvr.TvrTableSnapshot;
@@ -32,7 +35,7 @@ import com.starrocks.sql.optimizer.statistics.scan.PartitionRowsEstimate;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsSources;
-import com.starrocks.statistic.StatisticUtils;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsSwitches;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -83,15 +86,22 @@ class MetadataScanStatsSources implements ScanStatsSources {
     }
 
     @Override
+    public long fileSourceBudgetMs(ScanStatsRequest request) {
+        if (request.table() instanceof DeltaLakeTable) {
+            // Delta keeps its own budget (default -1, no limit).
+            return Config.delta_lake_scan_stats_planning_budget_ms;
+        }
+        if (request.table() instanceof IcebergTable) {
+            return ScanStatsSwitches.configuredIcebergFileSourceBudgetMs();
+        }
+        return ScanStatsSwitches.configuredFileSourceBudgetMs();
+    }
+
+    @Override
     public Map<String, Pair<Double, Double>> partitionSourceColumnRanges(ScanStatsRequest request) {
         return metadataMgr.getOptionalMetadata(request.catalogName())
                 .map(metadata -> metadata.getPartitionSourceColumnRanges(request.table(), request.versionRange()))
                 .orElse(Map.of());
-    }
-
-    @Override
-    public boolean isMetadataStatisticsBlocked(ScanStatsRequest request) {
-        return StatisticUtils.statisticTableBlackListCheck(request.table().getId());
     }
 
     // A table takes part by returning its partition columns from getPartitionColumnGranules.

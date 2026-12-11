@@ -19,6 +19,7 @@ import com.google.common.collect.Lists;
 import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.planner.TupleId;
+import com.starrocks.sql.Explain;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.ast.expression.CastExpr;
@@ -2322,5 +2323,18 @@ public class ExpressionTest extends PlanTestBase {
             String plan = getFragmentPlan("select * from vb_eq_t where vb = X'01' or vb = X'01'");
             Assertions.assertEquals("PREDICATES: 5: vb = '01'", scanPredicates(plan), plan);
         });
+    }
+
+    // EXPLAIN LOGICAL groups every nested arithmetic operand, as MySQL does; the outermost operation is not.
+    @Test
+    public void testExplainLogicalKeepsArithmeticGrouping() throws Exception {
+        ExecPlan execPlan = getExecPlan(
+                "select (v1 + 1) * 2, v1 * 2 + 1, v1 - (v2 - v3), v1 - v2 - v3, v1 + (v2 + v3) from t0");
+        String plan = Explain.toString(execPlan.getPhysicalPlan(), execPlan.getOutputColumns());
+        assertContains(plan, "4:expr := (1:v1 + 1) * 2");
+        assertContains(plan, "5:expr := (1:v1 * 2) + 1");
+        assertContains(plan, "6:expr := 1:v1 - (2:v2 - 3:v3)");
+        assertContains(plan, "7:expr := (1:v1 - 2:v2) - 3:v3");
+        assertContains(plan, "8:expr := 1:v1 + (2:v2 + 3:v3)");
     }
 }

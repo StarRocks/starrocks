@@ -18,6 +18,7 @@
 
 #include <limits>
 #include <optional>
+#include <set>
 
 #include "base/testutil/assert.h"
 #include "column/array_column.h"
@@ -28,13 +29,18 @@
 #include "column/variant_encoder.h"
 #include "column/variant_path_parser.h"
 #include "common/object_pool.h"
+#include "exprs/expr_executor.h"
+#include "exprs/expr_factory.h"
 #include "formats/parquet/column_reader_factory.h"
 #include "formats/parquet/metadata.h"
 #include "formats/parquet/scalar_column_reader.h"
 #include "formats/parquet/schema.h"
 #include "runtime/runtime_filter.h"
+#include "runtime/runtime_state.h"
+#include "storage_primitive/column_expr_predicate.h"
 #include "storage_primitive/column_predicate_factory.h"
 #include "storage_primitive/predicate_tree/predicate_tree_fwd.h"
+#include "testutil/exprs_test_helper.h"
 #include "types/type_descriptor.h"
 #include "types/type_info.h"
 #include "types/variant.h"
@@ -984,6 +990,140 @@ TEST(VariantZoneMapTest, ZoneMapReaderDoesNotFilterWhenPredicateInStatRange) {
     EXPECT_FALSE(result.value()); // row group should NOT be filtered
 }
 
+// A shredded string leaf "name" (BYTE_ARRAY, STRING) whose statistics are [min_value, max_value], with no nulls.
+static StatusOr<std::unique_ptr<ColumnReader>> make_shredded_string_reader(tparquet::RowGroup& rg,
+                                                                           ColumnReaderOptions& opts,
+                                                                           ParquetField& root_field,
+                                                                           const std::string& min_value,
+                                                                           const std::string& max_value) {
+    auto binary_field = [](const char* name, int index) {
+        ParquetField field;
+        field.name = name;
+        field.type = ColumnType::SCALAR;
+        field.physical_type = tparquet::Type::BYTE_ARRAY;
+        field.physical_column_index = index;
+        return field;
+    };
+    ParquetField typed_f = binary_field("typed_value", 3);
+    {
+        tparquet::LogicalType logical_type;
+        logical_type.__set_STRING(tparquet::StringType());
+        typed_f.schema_element.__set_logicalType(logical_type);
+    }
+    ParquetField name_node;
+    name_node.name = "name";
+    name_node.type = ColumnType::STRUCT;
+    name_node.children = {binary_field("value", 2), typed_f};
+    ParquetField tv_struct;
+    tv_struct.name = "typed_value";
+    tv_struct.type = ColumnType::STRUCT;
+    tv_struct.children = {name_node};
+    root_field = ParquetField();
+    root_field.name = "data";
+    root_field.type = ColumnType::VARIANT;
+    root_field.children = {binary_field("metadata", 0), binary_field("value", 1), tv_struct};
+
+    for (int i = 0; i <= 3; ++i) {
+        tparquet::ColumnChunk chunk;
+        chunk.__set_file_path("col" + std::to_string(i));
+        chunk.file_offset = 0;
+        chunk.meta_data.data_page_offset = 4;
+        chunk.meta_data.__set_type(tparquet::Type::BYTE_ARRAY);
+        tparquet::Statistics stats;
+        stats.__set_null_count(i == 3 ? 0 : 5); // the fallback value of the leaf is null in every row
+        if (i == 3) {
+            stats.__set_min_value(min_value);
+            stats.__set_max_value(max_value);
+        }
+        chunk.meta_data.__set_statistics(stats);
+        rg.columns.emplace_back(std::move(chunk));
+    }
+    rg.__set_num_rows(5);
+    opts.row_group_meta = &rg;
+    return ColumnReaderFactory::create(opts, &root_field, TypeDescriptor::from_logical_type(LogicalType::TYPE_VARIANT));
+}
+
+// `name LIKE pattern` as the expression predicate the planner passes, on a string leaf with statistics
+// ["banana", "cherry"]: a pattern with a literal prefix skips the row group when no string with that prefix is in the
+// range; a pattern without one reads it.
+TEST(VariantZoneMapTest, ZoneMapReaderSkipsByLikePrefix) {
+    struct Case {
+        std::string pattern;
+        bool expect_skip;
+        std::string min_value = "banana";
+        std::string max_value = "cherry";
+    };
+    const std::vector<Case> cases = {
+            {"almond%", true},  // before the minimum
+            {"d%", true},       // after the maximum
+            {"cz%", true},      // just after the maximum
+            {"b%", false},      // overlaps
+            {"banana%", false}, // the minimum
+            {"c_", false},      // the prefix "c" overlaps
+            {"cherry", false},  // no wildcard: the maximum itself
+            {"cherryx", true},  // no wildcard: after the maximum
+            {"ban\\%%", true},  // an escaped percent sign: the prefix is "ban%", which sorts before "banana"
+            {"%ana", false},    // no literal prefix
+            {"_anana", false},  // no literal prefix
+            // the LIKE evaluation drops a dangling escape, so "cherry\\" matches "cherry": no range is derived
+            {"cherry\\", false},
+            // a NUL ends the compiled pattern, so "ban\0_%" matches "banana": no range is derived
+            {std::string("ban\0_%", 6), false},
+            // `$` of the compiled pattern also matches before a trailing newline, so "a" matches "a\n": a pattern without a
+            // wildcard is restated as the prefix range, not as an equality
+            {"a", false, "a\n", "a\n"},
+            {"a", false, "a\n", "b"},
+            {"a", true, "b", "c"},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.pattern);
+        RuntimeState state{TQueryGlobals()};
+        ObjectPool pool;
+        const SlotDescriptor* slot = pool.add(new SlotDescriptor(1, "name", TYPE_VARCHAR_DESC));
+
+        TFunction function;
+        TFunctionName function_name;
+        function_name.__set_function_name("like");
+        function.__set_name(function_name);
+        function.__set_binary_type(TFunctionBinaryType::BUILTIN);
+        function.__set_fid(60010);
+        function.__set_has_var_args(false);
+        function.__set_arg_types({gen_type_desc(TPrimitiveType::VARCHAR), gen_type_desc(TPrimitiveType::VARCHAR)});
+        function.__set_ret_type(gen_type_desc(TPrimitiveType::BOOLEAN));
+        TExprNode like_node;
+        like_node.node_type = TExprNodeType::FUNCTION_CALL;
+        like_node.num_children = 2;
+        like_node.type = gen_type_desc(TPrimitiveType::BOOLEAN);
+        like_node.__set_fn(function);
+        TExprNode slot_ref = ExprsTestHelper::create_slot_expr_node_t<TYPE_VARCHAR>(0, slot->id(), true);
+        TExprNode literal = ExprsTestHelper::create_literal<TYPE_VARCHAR, std::string>(c.pattern, false);
+        TExpr expr;
+        expr.nodes = {like_node, slot_ref, literal};
+        std::vector<ExprContext*> conjunct_ctxs;
+        ASSERT_OK(ExprFactory::create_expr_trees(&pool, {expr}, &conjunct_ctxs, nullptr));
+        ASSERT_OK(ExprExecutor::prepare(conjunct_ctxs, &state));
+        ASSERT_OK(ExprExecutor::open(conjunct_ctxs, &state));
+        TypeInfoPtr type = get_type_info(TYPE_VARCHAR_DESC);
+        ASSIGN_OR_ABORT(auto* predicate,
+                        ColumnExprPredicate::make_column_expr_predicate(type, 0, &state, conjunct_ctxs[0], slot));
+        pool.add(predicate);
+
+        auto file_meta = make_minimal_file_meta();
+        ASSERT_NE(file_meta, nullptr);
+        tparquet::RowGroup rg;
+        ColumnReaderOptions opts;
+        opts.file_meta_data = file_meta.get();
+        ParquetField root_field;
+        ASSIGN_OR_ABORT(auto reader, make_shredded_string_reader(rg, opts, root_field, c.min_value, c.max_value));
+        auto* vr = down_cast<VariantColumnReader*>(reader.get());
+        VariantVirtualZoneMapReader zm_reader(vr, *VariantPathParser::parse_shredded_path(std::string_view("name")),
+                                              TYPE_VARCHAR_DESC);
+        auto result = zm_reader.row_group_zone_map_filter({predicate}, CompoundNodeType::AND, 0, 5);
+        ASSERT_OK(result);
+        EXPECT_EQ(c.expect_skip, result.value());
+    }
+}
+
 TEST(VariantZoneMapTest, ZoneMapReaderDelegatesPredicatesWhenTypesMatch) {
     auto file_meta = make_minimal_file_meta();
     ASSERT_NE(file_meta, nullptr);
@@ -1202,6 +1342,302 @@ TEST(VariantZoneMapTest, ZoneMapReaderSkipsRuntimeBitsetPredicateAcrossIntegerWi
         ASSERT_OK(result);
         EXPECT_FALSE(result.value());
     }
+}
+
+// Same layout as make_shredded_variant_reader, but the shredded leaf `age` is a DECIMAL(precision, scale) stored in an INT32
+// (precision <= 9) or an INT64, with statistics [stats_min, stats_max] on the unscaled values.
+static StatusOr<std::unique_ptr<ColumnReader>> make_shredded_decimal_variant_reader(
+        tparquet::RowGroup& rg, ColumnReaderOptions& opts, ParquetField& root_field, int precision, int scale,
+        int64_t stats_min, int64_t stats_max) {
+    const bool wide = precision > 9;
+    const tparquet::Type::type physical = wide ? tparquet::Type::INT64 : tparquet::Type::INT32;
+    auto scalar = [](const char* name, tparquet::Type::type type, int column_index) {
+        ParquetField field;
+        field.name = name;
+        field.type = ColumnType::SCALAR;
+        field.physical_type = type;
+        field.physical_column_index = column_index;
+        return field;
+    };
+    ParquetField meta_f = scalar("metadata", tparquet::Type::BYTE_ARRAY, 0);
+    ParquetField val_f = scalar("value", tparquet::Type::BYTE_ARRAY, 1);
+    ParquetField age_typed_f = scalar("typed_value", physical, 3);
+    {
+        tparquet::DecimalType decimal_type;
+        decimal_type.__set_scale(scale);
+        decimal_type.__set_precision(precision);
+        tparquet::LogicalType logical_type;
+        logical_type.__set_DECIMAL(decimal_type);
+        age_typed_f.schema_element.__set_logicalType(logical_type);
+        age_typed_f.schema_element.__set_scale(scale);
+        age_typed_f.schema_element.__set_precision(precision);
+        age_typed_f.precision = precision;
+        age_typed_f.scale = scale;
+    }
+    ParquetField age_node;
+    age_node.name = "age";
+    age_node.type = ColumnType::STRUCT;
+    age_node.children = {age_typed_f};
+    ParquetField tv_struct;
+    tv_struct.name = "typed_value";
+    tv_struct.type = ColumnType::STRUCT;
+    tv_struct.children = {age_node};
+    root_field = ParquetField();
+    root_field.name = "data";
+    root_field.type = ColumnType::VARIANT;
+    root_field.children = {meta_f, val_f, tv_struct};
+
+    for (int i = 0; i <= 3; ++i) {
+        tparquet::ColumnChunk chunk;
+        chunk.__set_file_path("col" + std::to_string(i));
+        chunk.file_offset = 0;
+        chunk.meta_data.data_page_offset = 4;
+        chunk.meta_data.__set_type(i == 3 ? physical : tparquet::Type::BYTE_ARRAY);
+        if (i == 3) {
+            tparquet::Statistics stats;
+            stats.__set_null_count(0);
+            auto bytes = [&](int64_t value) {
+                return wide ? std::string(reinterpret_cast<const char*>(&value), sizeof(int64_t))
+                            : std::string(reinterpret_cast<const char*>(&(const int32_t&)(int32_t)value),
+                                          sizeof(int32_t));
+            };
+            stats.__set_min_value(bytes(stats_min));
+            stats.__set_max_value(bytes(stats_max));
+            chunk.meta_data.__set_statistics(stats);
+        }
+        rg.columns.emplace_back(std::move(chunk));
+    }
+    rg.__set_num_rows(5);
+    opts.row_group_meta = &rg;
+    return ColumnReaderFactory::create(opts, &root_field, TypeDescriptor::from_logical_type(LogicalType::TYPE_VARIANT));
+}
+
+// Whether the zone-map filter skips a row group whose DECIMAL(leaf_precision, leaf_scale) leaf has unscaled statistics
+// [stats_min, stats_max], for the predicates built by `build` on the virtual type.
+static bool variant_zone_map_skips_over(
+        int leaf_precision, int leaf_scale, int64_t stats_min, int64_t stats_max, const TypeDescriptor& virtual_type,
+        const std::function<std::vector<const ColumnPredicate*>(ObjectPool*, const TypeInfoPtr&)>& build) {
+    auto file_meta = make_minimal_file_meta();
+    tparquet::RowGroup rg;
+    ColumnReaderOptions opts;
+    opts.file_meta_data = file_meta.get();
+    ParquetField root_field;
+    auto reader_or = make_shredded_decimal_variant_reader(rg, opts, root_field, leaf_precision, leaf_scale, stats_min,
+                                                          stats_max);
+    EXPECT_TRUE(reader_or.ok()) << reader_or.status().to_string();
+    if (!reader_or.ok()) return false;
+    auto* vr = down_cast<VariantColumnReader*>(reader_or.value().get());
+    VariantVirtualZoneMapReader zm_reader(vr, *VariantPathParser::parse_shredded_path(std::string_view("age")),
+                                          virtual_type);
+    ObjectPool pool;
+    auto result =
+            zm_reader.row_group_zone_map_filter(build(&pool, get_type_info(virtual_type)), CompoundNodeType::AND, 0, 5);
+    EXPECT_TRUE(result.ok());
+    return result.ok() && result.value();
+}
+
+// A DECIMAL(p2, s2) virtual column (CAST(variant_query(...) AS DECIMAL(p2, s2))) over a DECIMAL(p1, s1) shredded leaf. When s1 <= s2
+// the cast is exact; when s1 > s2 it rounds, and the engine's rounding mode is not assumed. For every comparison and a set
+// of operands (unscaled at s2, including ones outside the leaf's range), the row group is skipped exactly when no unscaled
+// leaf value of the statistics range satisfies the predicate under some rounding of the cast to the lower or the higher
+// neighbor. <> is never restated. A row group is therefore never wrongly skipped, and a clearly empty one is skipped.
+TEST(VariantZoneMapTest, ZoneMapReaderRestatesDecimalPredicatesOnTheDecimalLeaf) {
+    struct Case {
+        int leaf_precision;
+        int leaf_scale;
+        int64_t stats_min;
+        int64_t stats_max;
+        int virtual_precision;
+        int virtual_scale;
+    };
+    const std::vector<Case> cases = {
+            {9, 2, 2000, 2400, 12, 4},        // exact: 20.00 .. 24.00 as DECIMAL(12, 4)
+            {9, 2, 2000, 2400, 9, 2},         // not used: same type is the existing path, kept out below
+            {9, 3, 20000, 24999, 9, 2},       // rounds: 20.000 .. 24.999 as DECIMAL(9, 2)
+            {9, 3, 19995, 20004, 9, 2},       // rounds across a boundary
+            {9, 3, -5005, 5005, 12, 1},       // rounds to one digit, negative values
+            {9, 2, 725, 725, 18, 0},          // a constant 7.25 as DECIMAL(18, 0)
+            {18, 4, 1199250, 1199260, 12, 3}, // INT64 leaf
+            {9, 0, 20, 24, 12, 2},            // an integer-valued decimal as DECIMAL(12, 2)
+    };
+    using Factory = ColumnPredicate* (*)(const TypeInfoPtr&, ColumnId, const Datum&);
+    struct Op {
+        std::string name;
+        Factory make;
+    };
+    const std::vector<Op> ops = {
+            {"eq", new_column_eq_predicate_from_datum}, {"ne", new_column_ne_predicate_from_datum},
+            {"lt", new_column_lt_predicate_from_datum}, {"le", new_column_le_predicate_from_datum},
+            {"gt", new_column_gt_predicate_from_datum}, {"ge", new_column_ge_predicate_from_datum}};
+    auto power_of_ten = [](int exponent) {
+        int128_t value = 1;
+        for (int i = 0; i < exponent; ++i) value *= 10;
+        return value;
+    };
+    // The values the cast can give for the leaf value u1: the exact value, or its two neighbors when it rounds.
+    auto cast_values = [&](int64_t u1, const Case& c) {
+        std::vector<int128_t> values;
+        if (c.leaf_scale <= c.virtual_scale) {
+            values.push_back(static_cast<int128_t>(u1) * power_of_ten(c.virtual_scale - c.leaf_scale));
+        } else {
+            const int128_t d = power_of_ten(c.leaf_scale - c.virtual_scale);
+            int128_t low = static_cast<int128_t>(u1) / d;
+            if (static_cast<int128_t>(u1) % d != 0 && u1 < 0) --low;
+            values.push_back(low);
+            if (static_cast<int128_t>(u1) % d != 0) values.push_back(low + 1);
+        }
+        return values;
+    };
+    auto make_datum = [](const Case& c, int128_t unscaled) -> Datum {
+        if (c.virtual_precision <= 9) return Datum(static_cast<int32_t>(unscaled));
+        if (c.virtual_precision <= 18) return Datum(static_cast<int64_t>(unscaled));
+        return Datum(unscaled);
+    };
+    auto virtual_type_of = [](const Case& c) {
+        const LogicalType type = c.virtual_precision <= 9
+                                         ? TYPE_DECIMAL32
+                                         : c.virtual_precision <= 18 ? TYPE_DECIMAL64 : TYPE_DECIMAL128;
+        return TypeDescriptor::create_decimalv3_type(type, c.virtual_precision, c.virtual_scale);
+    };
+
+    for (const Case& c : cases) {
+        if (c.leaf_precision == c.virtual_precision && c.leaf_scale == c.virtual_scale) continue; // same type
+        const TypeDescriptor virtual_type = virtual_type_of(c);
+        // Operands at the scale of the virtual type: around the cast values of the range, and far outside the leaf.
+        std::set<int128_t> operands = {
+                0, 1, -1, power_of_ten(15), -power_of_ten(15), power_of_ten(25), -power_of_ten(25)};
+        for (int64_t u1 : {c.stats_min, c.stats_max, (c.stats_min + c.stats_max) / 2}) {
+            for (int128_t v : cast_values(u1, c)) {
+                for (int delta = -2; delta <= 2; ++delta) operands.insert(v + delta);
+            }
+        }
+        for (const auto& op : ops) {
+            for (int128_t operand : operands) {
+                if (c.virtual_precision <= 18 &&
+                    (operand > power_of_ten(c.virtual_precision) || operand < -power_of_ten(c.virtual_precision))) {
+                    continue; // does not fit the virtual type
+                }
+                SCOPED_TRACE("leaf(" + std::to_string(c.leaf_precision) + "," + std::to_string(c.leaf_scale) + ") [" +
+                             std::to_string(c.stats_min) + ", " + std::to_string(c.stats_max) + "] as (" +
+                             std::to_string(c.virtual_precision) + "," + std::to_string(c.virtual_scale) + ") " +
+                             op.name + " " + std::to_string(static_cast<int64_t>(operand)));
+                auto satisfies = [&](int128_t value) {
+                    if (op.name == "eq") return value == operand;
+                    if (op.name == "ne") return value != operand;
+                    if (op.name == "lt") return value < operand;
+                    if (op.name == "le") return value <= operand;
+                    if (op.name == "gt") return value > operand;
+                    return value >= operand;
+                };
+                bool some_value_satisfies = false;
+                const int64_t first = c.stats_min;
+                const int64_t last = c.stats_max;
+                // The cast is monotone, so the ends and a few values near them cover every operator but equality in the
+                // middle of a long range; the ranges here are short, so every value is checked.
+                for (int64_t u1 = first; u1 <= last; ++u1) {
+                    for (int128_t value : cast_values(u1, c)) some_value_satisfies |= satisfies(value);
+                }
+                const bool skipped =
+                        variant_zone_map_skips_over(c.leaf_precision, c.leaf_scale, c.stats_min, c.stats_max,
+                                                    virtual_type, [&](ObjectPool* pool, const TypeInfoPtr& type) {
+                                                        return std::vector<const ColumnPredicate*>{
+                                                                pool->add(op.make(type, 0, make_datum(c, operand)))};
+                                                    });
+                if (op.name == "ne") {
+                    EXPECT_FALSE(skipped);
+                } else {
+                    EXPECT_EQ(!some_value_satisfies, skipped);
+                }
+            }
+        }
+    }
+}
+
+// A runtime bitset filter reaches the scan as an index-only IN whose values() walks every integer between its min and max.
+// It is not restated on a DECIMAL leaf of another scale: the row group is read, even when the value of the bitset is
+// outside the statistics of the leaf, where an ordinary IN with the same value skips the row group.
+TEST(VariantZoneMapTest, ZoneMapReaderSkipsRuntimeBitsetPredicateOverDecimalLeaf) {
+    // the leaf DECIMAL(9, 2) has statistics 20.00 .. 24.00; the virtual column is DECIMAL(9, 4)
+    const auto virtual_type = TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 9, 4);
+    constexpr int32_t kOutsideStatistics = 1500000; // 150.0000
+    const auto skips = [&](bool index_only_bitset) {
+        return variant_zone_map_skips_over(
+                9, 2, 2000, 2400, virtual_type, [&](ObjectPool* pool, const TypeInfoPtr& type) {
+                    ColumnPredicate* pred = nullptr;
+                    if (index_only_bitset) {
+                        Bitset<TYPE_DECIMAL32> bitset;
+                        bitset.set_min_max(1000000, 2000000);
+                        bitset.init();
+                        bitset.insert(kOutsideStatistics);
+                        pred = pool->add(new_bitset_in_predicate(type, 0, bitset));
+                        pred->set_index_filter_only(true);
+                    } else {
+                        pred = pool->add(new_column_in_predicate_from_datum(type, 0, {Datum(kOutsideStatistics)}));
+                    }
+                    EXPECT_EQ(PredicateType::kInList, pred->type());
+                    return std::vector<const ColumnPredicate*>{pred};
+                });
+    };
+    EXPECT_TRUE(skips(/*index_only_bitset=*/false));
+    EXPECT_FALSE(skips(/*index_only_bitset=*/true));
+}
+
+// The Parquet bloom filter cannot use the range that a DECIMAL predicate of another scale is restated as, so the bloom
+// filter pass does not rewrite it (no walk over the constants of an IN list, no allocation) unless the batch holds an
+// IS [NOT] NULL, which is kept. <> and NOT IN are not restated at all: their always-true bound would only make the page
+// index check every page.
+TEST(VariantZoneMapTest, ZoneMapReaderDoesNotRestateDecimalForBloomFilterNorNotEqual) {
+    auto file_meta = make_minimal_file_meta();
+    ASSERT_NE(file_meta, nullptr);
+    tparquet::RowGroup rg;
+    ColumnReaderOptions opts;
+    opts.file_meta_data = file_meta.get();
+    ParquetField root_field;
+    // the leaf DECIMAL(9, 2) has statistics 20.00 .. 24.00; the virtual column is DECIMAL(9, 4)
+    ASSIGN_OR_ABORT(auto reader, make_shredded_decimal_variant_reader(rg, opts, root_field, 9, 2, 2000, 2400));
+    auto* vr = down_cast<VariantColumnReader*>(reader.get());
+    const auto virtual_type = TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 9, 4);
+    VariantVirtualZoneMapReader zm_reader(vr, *VariantPathParser::parse_shredded_path(std::string_view("age")),
+                                          virtual_type);
+
+    ObjectPool pool;
+    TypeInfoPtr ti = get_type_info(virtual_type);
+    const ColumnPredicate* in_pred = pool.add(
+            new_column_in_predicate_from_datum(ti, 0, {Datum(static_cast<int32_t>(210000)), Datum(int32_t(220000))}));
+    const ColumnPredicate* not_null = pool.add(new_column_null_predicate(ti, 0, false));
+    const ColumnPredicate* ne_pred = pool.add(new_column_ne_predicate_from_datum(ti, 0, Datum(int32_t(210000))));
+    const ColumnPredicate* not_in_pred =
+            pool.add(new_column_not_in_predicate_from_datum(ti, 0, {Datum(int32_t(210000)), Datum(int32_t(220000))}));
+
+    const auto prepare = [&](const std::vector<const ColumnPredicate*>& predicates, bool for_bloom_filter,
+                             size_t* rewritten_count) {
+        const ColumnReader* leaf = nullptr;
+        std::vector<const ColumnPredicate*> rewritten;
+        const bool ok =
+                zm_reader._prepare_delegate_predicates(predicates, &pool, 5, &leaf, &rewritten, for_bloom_filter);
+        *rewritten_count = rewritten.size();
+        return ok;
+    };
+    size_t rewritten = 0;
+    // the row group and page passes restate the IN list
+    EXPECT_TRUE(prepare({in_pred}, /*for_bloom_filter=*/false, &rewritten));
+    EXPECT_EQ(1, rewritten);
+    // the bloom filter pass does not, unless there is an IS NOT NULL in the batch
+    EXPECT_FALSE(prepare({in_pred}, /*for_bloom_filter=*/true, &rewritten));
+    EXPECT_EQ(0, rewritten);
+    EXPECT_TRUE(prepare({in_pred, not_null}, /*for_bloom_filter=*/true, &rewritten));
+    EXPECT_EQ(2, rewritten);
+    // <> and NOT IN keep the conservative behavior of reading the row group, in every pass
+    for (bool for_bloom_filter : {false, true}) {
+        EXPECT_FALSE(prepare({ne_pred}, for_bloom_filter, &rewritten));
+        EXPECT_FALSE(prepare({not_in_pred}, for_bloom_filter, &rewritten));
+    }
+    // the row group statistics still skip: no value of the leaf is 150.0000
+    auto result = zm_reader.row_group_zone_map_filter(
+            {pool.add(new_column_in_predicate_from_datum(ti, 0, {Datum(int32_t(1500000))}))}, CompoundNodeType::AND, 0,
+            5);
+    ASSERT_OK(result);
+    EXPECT_TRUE(result.value());
 }
 
 TEST(VariantZoneMapTest, ZoneMapReaderSkipsPushdownWhenPredicateRewriteFails) {
