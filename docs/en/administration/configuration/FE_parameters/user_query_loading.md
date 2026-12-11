@@ -788,7 +788,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Type: Boolean
 - Unit: -
 - Is mutable: Yes
-- Description: Whether to enforce SSL certificate and host name verification for the `http_request` function. When it is `true`, the `ssl_verify` parameter of the function is ignored, and users cannot disable the verification.
+- Description: Whether to enforce SSL certificate and host name verification for the `http_request` function. When it is `true`, users cannot disable the verification, and a call that sets the `ssl_verify` parameter of the function to `false` returns an error response.
 - Introduced in: v4.2.0
 
 ### `http_slow_request_threshold_ms`
