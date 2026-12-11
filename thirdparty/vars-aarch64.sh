@@ -55,3 +55,10 @@ PPROF_DOWNLOAD="https://github.com/StarRocks/pprof/releases/download/release%2F2
 PPROF_NAME="pprof"
 PPROF_SOURCE="pprof"
 PPROF_MD5SUM="53b9f01bfb02348d501590331e052643"
+
+# Lance native SDK (independently built and tested).
+LANCE_DOWNLOAD="https://github.com/StarRocks/starrocks-thirdparties/releases/download/lance-ffi-0.1.2/lance-ffi-0.1.2-centos7-aarch64.tar.gz"
+LANCE_NAME="lance-ffi-0.1.2-centos7-aarch64.tar.gz"
+LANCE_SOURCE="lance-ffi-0.1.2-centos7-aarch64"
+LANCE_MD5SUM="73ba30f96353c04be46d3114336a3d44"
+LANCE_SHA256="a8cb6ba72d6db5f24cb61a21cabc2b70bc85e72b7736a5a59d977a2d96f86e14"
