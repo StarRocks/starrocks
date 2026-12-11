@@ -955,6 +955,9 @@ jobs:
       build_be_output_tar: ${{ steps.run_build.outputs.BE_OUTPUT_TAR }}
       build_fe_output_tar: ${{ steps.run_build.outputs.FE_OUTPUT_TAR }}
       base_version: ${{ steps.run_build.outputs.BASE_VERSION }}
+      # Set when BASE_VERSION is an inspection commit older than the PR's fork point;
+      # SQL-Tester then applies the PR's diff onto BASE_VERSION (ci-tool job.sh checkout-pr).
+      pr_fork_point: ${{ steps.run_build.outputs.PR_FORK_POINT }}
       is_self_build: ${{ steps.run_build.outputs.is_self_build }}
       test_pr: ${{ needs.basic-checker.outputs.TEST_PR }}
       sys_test_need: ${{ steps.run_build.outputs.sys_test_need }}
@@ -977,6 +980,13 @@ jobs:
           echo "${labels}"
           if [[ "${labels}" =~ sync ]]; then
             echo "IS_SYNC=true" >> $GITHUB_OUTPUT
+          fi
+          # A PR that changes neither FE nor BE deploys the inspection packages of an
+          # earlier base branch commit and runs its cases on that commit (ci-tool
+          # find_inspection_base). A case relying on a fix merged after that commit
+          # then fails; the force-build label opts the PR out and compiles from source.
+          if grep -qx 'force-build' <<< "${labels}"; then
+            echo "FORCE_BUILD=true" >> $GITHUB_OUTPUT
           fi
 
       - name: Download BE Path Filter Artifact
@@ -1029,9 +1039,11 @@ jobs:
         env:
           package: ${{ env.package }}
           pr_pom_change: ${{ steps.parsing-fe-path-filter.outputs.pom_filter }}
-          pr_be_change: ${{ steps.parsing-be-path-filter.outputs.src_filter }}
-          pr_fe_change: ${{ steps.parsing-fe-path-filter.outputs.src_filter }}
+          pr_be_change: ${{ steps.check-sync.outputs.FORCE_BUILD || steps.parsing-be-path-filter.outputs.src_filter }}
+          pr_fe_change: ${{ steps.check-sync.outputs.FORCE_BUILD || steps.parsing-fe-path-filter.outputs.src_filter }}
           pr_test_change: ${{ needs.test-checker.outputs.test_change }}
+          # SQL-Tester below hands PR_FORK_POINT to job.sh checkout-pr, which applies the PR's diff.
+          SQL_TESTER_APPLIES_PR_DIFF: 'true'
         run: |
           if [[ "${sys_test_need}" == "" ]]; then
             if [[ "${{ env.pr_pom_change}}" == 'true' || "${{ env.pr_be_change}}" == 'true' || "${{ env.pr_fe_change}}" == 'true' || "${{ env.pr_test_change }}" == 'true' ]]; then
@@ -1240,6 +1252,7 @@ jobs:
       FE_NODE: ${{ needs.deploy.outputs.fe }}
       BE_NODE: ${{ needs.deploy.outputs.be }}
       BASE_VERSION: ${{ needs.build.outputs.base_version }}
+      PR_FORK_POINT: ${{ needs.build.outputs.pr_fork_point }}
       BASE_REF: ${{ github.base_ref }}
       BRANCH: ${{ github.base_ref }}
       CLOUD: aws
