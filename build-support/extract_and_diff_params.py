@@ -288,7 +288,7 @@ def generate_ai_descriptions(
 # ── FE Config.java parser ────────────────────────────────────────────────────
 
 _FIELD_RE = re.compile(
-    r"public\s+static\s+(?:final\s+)?(\S+(?:\[\])?)\s+([a-z_][a-z0-9_]*)\s*="
+    r"public\s+static\s+(?:(?:final|volatile)\s+)?(\S+(?:\[\])?)\s+([a-z_][a-z0-9_]*)\s*="
 )
 
 
@@ -634,11 +634,9 @@ def get_new_param_names_from_diff(
     for line in result.stdout.splitlines():
         if not line.startswith("+") or line.startswith("+++"):
             continue
-        # Java: public static [final] Type field_name =
-        for m in re.finditer(
-            r"public\s+static\s+(?:final\s+)?\S+\s+([a-z_][a-z0-9_]+)\s*=", line
-        ):
-            names.add(m.group(1))
+        # Java configuration field declaration
+        for m in _FIELD_RE.finditer(line):
+            names.add(m.group(2))
         # Java: single-line constant  = "actual_var_name"
         for m in re.finditer(r'=\s*"([a-z_][a-z0-9_]+)"', line):
             names.add(m.group(1))

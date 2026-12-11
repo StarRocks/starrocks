@@ -1715,6 +1715,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 当此项设置为 `false`（默认）时，StarRocks 会强制批量创建的范围分区与标准时间单位边界对齐。它将拒绝非对齐的范围以避免创建空洞。将此项设置为 `true` 会禁用该对齐检查，并允许批量创建部分（非标准）分区，这可能会产生间隙或错位的分区范围。仅当您有意需要部分批量分区并接受相关风险时才应将其设置为 `true`。
 - 引入版本: v3.2.0
 
+### `enable_graceful_leader_transfer`
+
+- 默认值: true
+- 类型: Boolean
+- 单位: -
+- 是否可变: Yes
+- 描述: 控制存算一体集群的 Leader FE 能否原地降级。设为 `false` 后，FE 会拒绝 `ALTER SYSTEM TRANSFER LEADER`，包括带 `FORCE` 的请求。如果 Leader FE 随后失去 Leader 角色，其进程会退出。修改此配置立即生效，无需重启 FE。
+- 引入版本: -
+
 ### `enable_internal_sql`
 
 - 默认值: true
