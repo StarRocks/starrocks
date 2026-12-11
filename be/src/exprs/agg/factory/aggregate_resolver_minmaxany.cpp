@@ -77,7 +77,10 @@ struct MaxMinByDispatcherInner {
     template <LogicalType arg_type>
     void operator()(AggregateFuncResolver* resolver) {
         if constexpr ((lt_is_aggregate<arg_type> || lt_is_json<arg_type>)&&(
-                              lt_is_aggregate<ret_type> || lt_is_json<ret_type> || lt_is_collection<ret_type>)) {
+                              // ret_type here is the value, arg_type the ordering key. The value is kept serialized
+                              // (Column::serialize), so a VARIANT value works like JSON.
+                              lt_is_aggregate<ret_type> || lt_is_json<ret_type> || lt_is_collection<ret_type> ||
+                              lt_is_variant<ret_type>)) {
             if constexpr (is_max_by) {
                 resolver->add_aggregate_mapping_notnull<arg_type, ret_type>(
                         "max_by", true, AggregateFactory::MakeMaxByAggregateFunction<arg_type, false>());
@@ -112,6 +115,11 @@ void AggregateFuncResolver::register_minmaxany() {
             type_dispatch_all(arg_type, MaxMinByDispatcher<true>(), this, ret_type);
             type_dispatch_all(arg_type, MaxMinByDispatcher<false>(), this, ret_type);
         }
+    }
+    // a VARIANT value round-trips through Column::serialize like JSON
+    for (auto key_type : minmax_types) {
+        MaxMinByDispatcher<true>().template operator()<TYPE_VARIANT>(this, key_type);
+        MaxMinByDispatcher<false>().template operator()<TYPE_VARIANT>(this, key_type);
     }
 
     for (auto type : minmax_types) {

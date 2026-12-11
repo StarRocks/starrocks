@@ -23,7 +23,11 @@
 #include <string>
 #include <vector>
 
+#include "column/column_helper.h"
+#include "column/variant_column.h"
 #include "exprs/agg/base_aggregate_test.h"
+#include "util/json.h"
+#include "util/variant_encoder.h"
 
 namespace starrocks {
 // adaptor to TypeDescriptor
@@ -526,6 +530,70 @@ TEST_F(AggregateTest, test_min_by) {
 
 TEST_F(AggregateTest, test_min_by_v2) {
     test_min_by_helper(ctx, "min_by_v2");
+}
+
+// max_by / min_by with a VARIANT value: the value is kept serialized, so it must round-trip through
+// update, serialize / merge and finalize.
+static void test_max_min_by_variant_helper(FunctionContext* ctx, const char* name, int expected_row) {
+    for (bool window : {false, true}) {
+        const AggregateFunction* f = window ? get_window_function(name, TYPE_INT, TYPE_VARIANT, false)
+                                            : get_aggregate_function(name, TYPE_INT, TYPE_VARIANT, false);
+        ASSERT_NE(nullptr, f) << name << " window=" << window;
+    }
+    const AggregateFunction* func = get_aggregate_function(name, TYPE_INT, TYPE_VARIANT, false);
+
+    std::vector<std::string> jsons{R"({"a": 1, "b": "x"})", R"("text")", R"([1, 2, null])"};
+    std::vector<VariantRowValue> rows;
+    for (const auto& json : jsons) {
+        auto parsed = JsonValue::parse(json);
+        ASSERT_TRUE(parsed.ok());
+        auto row = VariantEncoder::encode_json_to_variant(parsed.value());
+        ASSERT_TRUE(row.ok());
+        rows.emplace_back(std::move(row.value()));
+    }
+    auto value_column = VariantColumn::create();
+    for (auto& row : rows) {
+        value_column->append_datum(Datum(&row));
+    }
+    auto key_column = Int32Column::create();
+    for (int key : {2, 5, 1}) {
+        key_column->append(key);
+    }
+    std::vector<const Column*> raw_columns{value_column.get(), key_column.get()};
+
+    auto expected_json = rows[expected_row].to_json();
+    ASSERT_TRUE(expected_json.ok());
+    auto check = [&](const VariantColumn* result) {
+        ASSERT_EQ(1, result->size());
+        const VariantRowValue* value = result->get_object(0);
+        ASSERT_NE(nullptr, value);
+        auto json = value->to_json();
+        ASSERT_TRUE(json.ok());
+        ASSERT_EQ(expected_json.value(), json.value());
+    };
+
+    auto state = ManagedAggrState::create(ctx, func);
+    func->update_batch_single_state(ctx, key_column->size(), raw_columns.data(), state->state());
+    auto result = VariantColumn::create();
+    func->finalize_to_column(ctx, state->state(), result.get());
+    check(result.get());
+
+    // two-phase: serialize the state and merge it into another one
+    auto serialized = BinaryColumn::create();
+    func->serialize_to_column(ctx, state->state(), serialized.get());
+    auto merged_state = ManagedAggrState::create(ctx, func);
+    func->merge(ctx, serialized.get(), merged_state->state(), 0);
+    auto merged_result = VariantColumn::create();
+    func->finalize_to_column(ctx, merged_state->state(), merged_result.get());
+    check(merged_result.get());
+}
+
+TEST_F(AggregateTest, test_max_min_by_variant) {
+    // keys 2, 5, 1: max_by picks row 1, min_by row 2
+    test_max_min_by_variant_helper(ctx, "max_by", 1);
+    test_max_min_by_variant_helper(ctx, "max_by_v2", 1);
+    test_max_min_by_variant_helper(ctx, "min_by", 2);
+    test_max_min_by_variant_helper(ctx, "min_by_v2", 2);
 }
 
 void test_max_by_with_nullable_aggregator_helper(FunctionContext* ctx, const char* max_by_name) {
