@@ -302,6 +302,8 @@ public:
                 }
                 cnt += !is_nulls[i];
             }
+            // `_next_null_column` has already written this batch's NULL flags; mark the excluded rows NULL too.
+            mark_excluded_rows_null(nullable_column, cur_size, count, filter);
         } else {
             _temp_read_data.resize(read_count + 1);
             auto ret =
@@ -317,12 +319,30 @@ public:
     }
 
 private:
+    // A row the pushed-down filter excludes is not decoded, so its slot holds whatever bytes were there. Mark it
+    // NULL: a converter runs on the whole batch before the caller drops the excluded rows, and one that checks
+    // values (the DATE / DATETIME range check) must not see those bytes as a value. As for the binary
+    // specialization below, the caller drops these rows right after, so the NULL is never observable.
+    static void mark_excluded_rows_null(NullableColumn* nullable_column, size_t cur_size, size_t count,
+                                        const FilterData* filter) {
+        uint8_t* __restrict null_data = nullable_column->null_column_raw_ptr()->get_data().data() + cur_size;
+        uint8_t excluded = 0;
+        for (size_t i = 0; i < count; i++) {
+            excluded |= static_cast<uint8_t>(filter[i] == 0);
+            null_data[i] |= static_cast<uint8_t>(filter[i] == 0);
+        }
+        if (excluded) {
+            nullable_column->set_has_null(true);
+        }
+    }
+
     size_t _get_dict_size() const override { return _dict.size() * SIZE_OF_TYPE; }
 
     Status _next_batch_value(size_t count, Column* dst, const FilterData* filter) override {
         FixedLengthColumn<T>* data_column /* = nullptr */;
+        NullableColumn* nullable_column = nullptr;
         if (dst->is_nullable()) {
-            auto nullable_column = down_cast<NullableColumn*>(dst);
+            nullable_column = down_cast<NullableColumn*>(dst);
             nullable_column->null_column_raw_ptr()->append_default(count);
             data_column = down_cast<FixedLengthColumn<T>*>(nullable_column->data_column_raw_ptr());
         } else {
@@ -348,6 +368,9 @@ private:
                 if (filter[i]) {
                     data[i] = _dict[_indexes[i]];
                 }
+            }
+            if (nullable_column != nullptr) {
+                mark_excluded_rows_null(nullable_column, cur_size, count, filter);
             }
         } else {
             auto ret = _rle_batch_reader.GetBatchWithDict(_dict.data(), _dict.size(), data, count);
