@@ -19,6 +19,10 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
+#include <thread>
+
 #include "base/testutil/assert.h"
 #include "boost/algorithm/string.hpp"
 #include "common/config_ingest_fwd.h"
@@ -30,6 +34,23 @@
 #include "platform/http/http_request.h"
 
 namespace starrocks {
+
+// Answers after s_slow_handler_ms, or as soon as s_slow_handler_release is set. The test server has a
+// single worker, so a test that aborts its request releases the handler to keep it from delaying
+// the tests that follow.
+static std::atomic<int> s_slow_handler_ms{5000};
+static std::atomic<bool> s_slow_handler_release{false};
+
+class HttpClientTestSlowHandler : public HttpHandler {
+public:
+    void handle(HttpRequest* req) override {
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(s_slow_handler_ms.load());
+        while (!s_slow_handler_release.load() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        HttpChannel::send_reply(req, "slow");
+    }
+};
 
 class HttpClientTestSimpleGetHandler : public HttpHandler {
 public:
@@ -108,6 +129,7 @@ static HttpClientTestSimplePostHandler s_simple_post_handler = HttpClientTestSim
 static HttpClientTestNotFoundHandler s_not_found_handler = HttpClientTestNotFoundHandler();
 static HttpClientTestHeaderHandler s_header_handler = HttpClientTestHeaderHandler();
 static HttpClientTestMultiHeaderHandler s_multi_header_handler = HttpClientTestMultiHeaderHandler();
+static HttpClientTestSlowHandler s_slow_handler = HttpClientTestSlowHandler();
 
 static EvHttpServer* s_server = nullptr;
 static int real_port = 0;
@@ -127,6 +149,7 @@ public:
         s_server->register_handler(POST, "/simple_post_failed", &s_not_found_handler);
         s_server->register_handler(GET, "/header_test", &s_header_handler);
         s_server->register_handler(GET, "/multi_header_test", &s_multi_header_handler);
+        s_server->register_handler(GET, "/slow", &s_slow_handler);
         ASSERT_OK(s_server->start());
         real_port = s_server->get_real_port();
         ASSERT_NE(0, real_port);
@@ -139,6 +162,62 @@ public:
         delete s_server;
     }
 };
+
+// The cancel checker aborts a request that is waiting for the response
+TEST_F(HttpClientTest, cancel_checker_aborts_in_flight_request) {
+    s_slow_handler_ms = 5000;
+    s_slow_handler_release = false;
+    std::atomic<bool> cancelled{false};
+    std::thread canceller([&cancelled] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        cancelled.store(true);
+    });
+
+    HttpClient client;
+    ASSERT_OK(client.init(hostname + "/slow"));
+    client.set_method(GET);
+    client.set_timeout_ms(30000);
+    client.set_cancel_checker([&cancelled] { return cancelled.load(); });
+
+    auto start = std::chrono::steady_clock::now();
+    std::string response;
+    Status st = client.execute(&response);
+    auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+    canceller.join();
+    s_slow_handler_release = true;
+
+    ASSERT_TRUE(st.is_cancelled()) << st;
+    // The handler answers after 5 seconds; the request must end well before that
+    ASSERT_LT(elapsed_ms, 4000);
+}
+
+// A checker that never fires does not change the result, and init() drops the checker
+TEST_F(HttpClientTest, cancel_checker_not_fired) {
+    s_slow_handler_ms = 300;
+    s_slow_handler_release = false;
+    int calls = 0;
+    HttpClient client;
+    ASSERT_OK(client.init(hostname + "/slow"));
+    client.set_method(GET);
+    client.set_cancel_checker([&calls] {
+        ++calls;
+        return false;
+    });
+    std::string response;
+    ASSERT_OK(client.execute(&response));
+    ASSERT_EQ("slow", response);
+    ASSERT_GT(calls, 0);
+
+    // After init() the old checker must not be called any more, even if it would cancel
+    ASSERT_OK(client.init(hostname + "/slow"));
+    client.set_method(GET);
+    calls = 0;
+    response.clear();
+    ASSERT_OK(client.execute(&response));
+    ASSERT_EQ("slow", response);
+    ASSERT_EQ(0, calls);
+}
 
 TEST_F(HttpClientTest, get_normal) {
     HttpClient client;
