@@ -50,6 +50,7 @@ import com.starrocks.sql.ast.expression.LikePredicate;
 import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.MapExpr;
 import com.starrocks.sql.ast.expression.MatchExpr;
+import com.starrocks.sql.ast.expression.MultiInPredicate;
 import com.starrocks.sql.ast.expression.Parameter;
 import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.SubfieldExpr;
@@ -306,6 +307,13 @@ public class AggregationAnalyzer {
 
         @Override
         public Boolean visitInPredicate(InPredicate node, Void context) {
+            return node.getChildren().stream().allMatch(this::visit);
+        }
+
+        // (a, b) IN (subquery): the compared expressions are checked like the operand of a single-column IN, and
+        // the subquery like any other subquery.
+        @Override
+        public Boolean visitMultiInPredicate(MultiInPredicate node, Void context) {
             return node.getChildren().stream().allMatch(this::visit);
         }
 
