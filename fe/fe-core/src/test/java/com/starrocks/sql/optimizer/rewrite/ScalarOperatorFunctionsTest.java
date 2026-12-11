@@ -1602,6 +1602,56 @@ public class ScalarOperatorFunctionsTest {
     }
 
     @Test
+    public void testSubStringIntOverflowAndBoundary() {
+        // Expected values follow BE StringFunctions::substring (be/src/exprs/string_functions.cpp)
+        // and the substring SQL specification: lengths extending past the end of the string return
+        // the remaining suffix, and out-of-range positions or non-positive lengths return "".
+        Object[][] threeArgCases = {
+                // Threshold around Integer.MAX_VALUE when adding beginIndex + length (issue 85040).
+                {"abcdefghij", 3, 2147483645, "cdefghij"},
+                {"abcdefghij", 3, 2147483646, "cdefghij"},
+                {"abcdefghij", 2, Integer.MAX_VALUE, "bcdefghij"},
+                {"abcdefghij", 1, Integer.MAX_VALUE, "abcdefghij"},
+                {"abcdefghij", -1, 2147483646, "j"},
+                {"abcdefghij", -1, Integer.MAX_VALUE, "j"},
+                {"abcdefghij", -10, Integer.MAX_VALUE, "abcdefghij"},
+                // Negative and INT_MIN lengths always produce "" in BE.
+                {"abcdefghij", 3, -1, ""},
+                {"abcdefghij", 3, Integer.MIN_VALUE, ""},
+                {"abcdefghij", -1, Integer.MIN_VALUE, ""},
+                {"abcdefghij", -100, Integer.MIN_VALUE, ""},
+                // Extreme positions (INT_MIN / INT_MAX) and empty strings.
+                {"abcdefghij", Integer.MIN_VALUE, 5, ""},
+                {"abcdefghij", Integer.MIN_VALUE, Integer.MAX_VALUE, ""},
+                {"abcdefghij", Integer.MAX_VALUE, 5, ""},
+                {"abcdefghij", Integer.MAX_VALUE, Integer.MAX_VALUE, ""},
+                {"abcdefghij", Integer.MAX_VALUE, Integer.MIN_VALUE, ""},
+                {"", 1, Integer.MAX_VALUE, ""},
+                {"", -1, Integer.MAX_VALUE, ""},
+                {"", Integer.MIN_VALUE, Integer.MAX_VALUE, ""},
+        };
+
+        for (Object[] tc : threeArgCases) {
+            ConstantOperator result = ScalarOperatorFunctions.substring(
+                    ConstantOperator.createVarchar((String) tc[0]),
+                    ConstantOperator.createInt((Integer) tc[1]),
+                    ConstantOperator.createInt((Integer) tc[2]));
+            assertEquals(tc[3], result.getVarchar(), "Failed case: " + Arrays.toString(tc));
+        }
+
+        // Two-argument extreme positions match BE StringFunctions::substring.
+        assertEquals("", ScalarOperatorFunctions.substring(
+                ConstantOperator.createVarchar("abcdefghij"),
+                ConstantOperator.createInt(Integer.MIN_VALUE)).getVarchar());
+        assertEquals("", ScalarOperatorFunctions.substring(
+                ConstantOperator.createVarchar("abcdefghij"),
+                ConstantOperator.createInt(Integer.MAX_VALUE)).getVarchar());
+        assertEquals("", ScalarOperatorFunctions.substring(
+                ConstantOperator.createVarchar(""),
+                ConstantOperator.createInt(1)).getVarchar());
+    }
+
+    @Test
     public void testUrlExtractParameter() {
         assertEquals("100", ScalarOperatorFunctions.urlExtractParameter(
                 new ConstantOperator("https://starrocks.com/doc?k1=100&k2=3", VarcharType.VARCHAR),

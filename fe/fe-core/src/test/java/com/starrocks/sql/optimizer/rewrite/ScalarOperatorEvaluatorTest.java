@@ -299,6 +299,29 @@ public class ScalarOperatorEvaluatorTest {
     }
 
     @Test
+    public void evaluationSubstringOverflow() {
+        // Expected values follow BE StringFunctions::substring (issue 85040):
+        // substr/substring constant folding must not overflow when position + length exceeds INT_MAX.
+        for (String fnName : List.of(FunctionSet.SUBSTR, FunctionSet.SUBSTRING)) {
+            CallOperator posCall = constantFunctionCall(fnName, VarcharType.VARCHAR,
+                    ConstantOperator.createVarchar("abcdefghij"),
+                    ConstantOperator.createInt(3),
+                    ConstantOperator.createInt(2147483646));
+            ScalarOperator posResult = ScalarOperatorEvaluator.INSTANCE.evaluation(posCall);
+            assertEquals(OperatorType.CONSTANT, posResult.getOpType());
+            assertEquals("cdefghij", ((ConstantOperator) posResult).getVarchar());
+
+            CallOperator negCall = constantFunctionCall(fnName, VarcharType.VARCHAR,
+                    ConstantOperator.createVarchar("abcdefghij"),
+                    ConstantOperator.createInt(-1),
+                    ConstantOperator.createInt(2147483646));
+            ScalarOperator negResult = ScalarOperatorEvaluator.INSTANCE.evaluation(negCall);
+            assertEquals(OperatorType.CONSTANT, negResult.getOpType());
+            assertEquals("j", ((ConstantOperator) negResult).getVarchar());
+        }
+    }
+
+    @Test
     public void testCreateConstantValue() {
         ConstantOperator tinyInt = ConstantOperator.createExampleValueByType(IntegerType.TINYINT);
         Assertions.assertTrue(tinyInt.getTinyInt() == 1);
