@@ -1161,7 +1161,7 @@ This topic introduces the following types of BE configurations:
 - Type: Double
 - Unit: Ratio
 - Is mutable: Yes
-- Description: Selectivity threshold for routing a vector query with residual scalar filters to exact scoring instead of a filtered HNSW traversal. If the matched rows are no more than this fraction of the Segment, StarRocks scores the filtered candidates directly. Set to `0` to disable this ratio check. The separate short circuit for a candidate count no greater than the query `k` remains enabled.
+- Description: Selectivity threshold for routing a filtered vector query to exact scoring instead of a filtered HNSW traversal. It applies when scalar filters, delete conditions, or inverted index (full-text) filters narrow the candidates. If the matched rows are no more than this fraction of the Segment, StarRocks scores the filtered candidates directly. Set to `0` to disable this ratio check. The separate short circuit for a candidate count no greater than the query `k` remains enabled.
 - Introduced in: v4.2.0
 
 ### enable_vector_index_topk_underfill_fallback

@@ -1158,7 +1158,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 类型：Double
 - 单位：比例
 - 是否动态：是
-- 描述：带残余标量过滤条件的向量查询从过滤式 HNSW 遍历切换为精确计算的选择率阈值。如果匹配行数不超过 Segment 总行数的该比例，StarRocks 会直接对过滤后的候选项计算距离。设置为 `0` 可禁用该比例判断；候选数量不大于查询 `k` 时的独立短路仍然生效。
+- 描述：带过滤条件的向量查询从过滤式 HNSW 遍历切换为精确计算的选择率阈值。标量过滤条件、删除条件或倒排索引（全文检索）过滤条件缩小候选集时生效。如果匹配行数不超过 Segment 总行数的该比例，StarRocks 会直接对过滤后的候选项计算距离。设置为 `0` 可禁用该比例判断；候选数量不大于查询 `k` 时的独立短路仍然生效。
 - 引入版本：v4.2.0
 
 ### enable_vector_index_topk_underfill_fallback
