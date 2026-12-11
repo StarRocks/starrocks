@@ -26,6 +26,7 @@ import com.starrocks.sql.optimizer.rewrite.scalar.ExtractCommonPredicateRule;
 import com.starrocks.sql.optimizer.rewrite.scalar.FoldConstantsRule;
 import com.starrocks.sql.optimizer.rewrite.scalar.ImplicitCastRule;
 import com.starrocks.sql.optimizer.rewrite.scalar.MvNormalizePredicateRule;
+import com.starrocks.sql.optimizer.rewrite.scalar.MvSimplifiedScanColumnRule;
 import com.starrocks.sql.optimizer.rewrite.scalar.NormalizePredicateRule;
 import com.starrocks.sql.optimizer.rewrite.scalar.PruneTediousPredicateRule;
 import com.starrocks.sql.optimizer.rewrite.scalar.ReduceCastRule;
@@ -88,7 +89,19 @@ public class ScalarOperatorRewriter {
             ConsolidateLikesRule.INSTANCE
     );
 
-    public static final List<ScalarOperatorRewriteRule> MV_SCALAR_REWRITE_RULES = DEFAULT_REWRITE_SCAN_PREDICATE_RULES.stream()
+    /**
+     * The scan predicate rules read a column's declared nullability. That is only sound for a predicate
+     * bound to a scan: a NOT NULL column on the null-extended side of an outer join is NULL in the join
+     * output. MV rewrite canonicalizes predicates that are not bound to a scan, so use a variant that
+     * leaves {@code IS NULL}/{@code IS NOT NULL} for the executor instead of folding it into a constant.
+     */
+    public static final List<ScalarOperatorRewriteRule> MV_CANONIZE_PREDICATE_RULES =
+            DEFAULT_REWRITE_SCAN_PREDICATE_RULES.stream()
+                    .map(rule -> rule instanceof SimplifiedScanColumnRule
+                            ? new MvSimplifiedScanColumnRule() : rule)
+                    .collect(Collectors.toList());
+
+    public static final List<ScalarOperatorRewriteRule> MV_SCALAR_REWRITE_RULES = MV_CANONIZE_PREDICATE_RULES.stream()
             .map(rule -> rule instanceof NormalizePredicateRule ? new MvNormalizePredicateRule() : rule)
             .collect(Collectors.toList());
 

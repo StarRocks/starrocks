@@ -833,7 +833,7 @@ public class MvUtils {
         // do not change original predicate, clone it here
         ScalarOperator cloned = predicate.clone();
         ScalarOperatorRewriter rewrite = new ScalarOperatorRewriter();
-        return rewrite.rewrite(cloned, ScalarOperatorRewriter.DEFAULT_REWRITE_SCAN_PREDICATE_RULES);
+        return rewrite.rewrite(cloned, ScalarOperatorRewriter.MV_CANONIZE_PREDICATE_RULES);
     }
 
     /**
