@@ -21,7 +21,7 @@ BUILD_DIR = ${CURDIR}/../build/
 FE_TARGET_DIR = ${CURDIR}/../../fe/fe-core/target/generated-sources/build
 
 # Prerequisites on the right side of '|' is only order
-all: gen_version gen_functions
+all: gen_version gen_functions gen_zone_index
 .PHONY: all
 
 # generated vectorized engine function
@@ -56,6 +56,18 @@ ${GEN_FUNCTIONS_OUTPUT}: functions.py gen_functions.py
 
 gen_functions: ${GEN_FUNCTIONS_OUTPUT}
 .PHONY: gen_functions
+
+# generated time zone key tables
+GEN_ZONE_INDEX_OUTPUT = ${FE_TARGET_DIR}/com/starrocks/common/util/ZoneIndexData.java \
+					${BUILD_DIR}/gen_cpp/zone_index/utc_ids.inc \
+					${BUILD_DIR}/gen_cpp/zone_index/aliases.inc \
+					${BUILD_DIR}/gen_cpp/zone_index/region_ids.inc
+
+${GEN_ZONE_INDEX_OUTPUT}: zone_index.txt gen_zone_index.py
+	${PYTHON} ${CURDIR}/gen_zone_index.py --cpp ${BUILD_DIR}/gen_cpp --java ${FE_TARGET_DIR}
+
+gen_zone_index: ${GEN_ZONE_INDEX_OUTPUT}
+.PHONY: gen_zone_index
 
 # generate version info
 gen_version:

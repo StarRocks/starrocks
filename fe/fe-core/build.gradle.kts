@@ -521,7 +521,10 @@ tasks.register<Task>("generateByScripts") {
     group = "build"
 
     val outputDir = layout.buildDirectory.get().dir("generated-sources/genscript").asFile
+    val zoneIndexDir = "${project.rootProject.projectDir}/../gensrc/script"
 
+    // Declared so that a changed zone table regenerates ZoneIndexData even when the output dir exists.
+    inputs.files("$zoneIndexDir/zone_index.txt", "$zoneIndexDir/gen_zone_index.py")
     outputs.dir(outputDir)
 
     doFirst {
@@ -542,6 +545,15 @@ tasks.register<Task>("generateByScripts") {
                 "python3",
                 "${project.rootProject.projectDir}/../gensrc/script/gen_functions.py",
                 "--cpp", outputDir.toString(),
+                "--java", outputDir.toString()
+            )
+        }
+
+        // Third Python script - time zone key tables
+        project.exec {
+            commandLine(
+                "python3",
+                "$zoneIndexDir/gen_zone_index.py",
                 "--java", outputDir.toString()
             )
         }
