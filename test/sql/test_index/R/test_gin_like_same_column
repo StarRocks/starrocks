@@ -1,0 +1,79 @@
+-- name: test_gin_like_same_column_${uuid0}
+CREATE DATABASE test_gin_like_same_column_${uuid0};
+-- result:
+-- !result
+USE test_gin_like_same_column_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t_gin_like_same_column (
+  id bigint(20) NOT NULL COMMENT "",
+  v varchar(255) NULL COMMENT "",
+  INDEX idx_v (v) USING GIN("imp_lib"="builtin","parser"="none","dict_gram_num"="3") COMMENT ''
+) ENGINE=OLAP DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ("replication_num"="1");
+-- result:
+-- !result
+INSERT INTO t_gin_like_same_column
+SELECT g, CASE WHEN g % 22 < 10 THEN concat('common prefix ', g, ' tail') WHEN g % 22 < 20 THEN 'repeated value'
+              WHEN g % 22 = 20 THEN NULL ELSE concat('rare ', g) END
+FROM TABLE(generate_series(0, 2199)) AS s(g);
+-- result:
+-- !result
+SET low_cardinality_optimize_v2 = false;
+-- result:
+-- !result
+SET cbo_enable_low_cardinality_optimize = false;
+-- result:
+-- !result
+SET enable_gin_filter = true;
+-- result:
+-- !result
+SELECT count(*), sum(id) FROM t_gin_like_same_column WHERE v NOT LIKE '%common%' AND v LIKE '%rare%';
+-- result:
+100	111000
+-- !result
+SELECT count(*), sum(id) FROM t_gin_like_same_column WHERE v NOT LIKE '%rare%' AND v LIKE '%repeated%';
+-- result:
+1000	1103500
+-- !result
+SELECT count(*), sum(id) FROM t_gin_like_same_column WHERE v NOT LIKE '%rare%' AND v LIKE '%value';
+-- result:
+1000	1103500
+-- !result
+SELECT count(*), sum(id) FROM t_gin_like_same_column WHERE v LIKE '%common%' OR v LIKE '%rare%';
+-- result:
+1100	1204500
+-- !result
+SELECT count(*), sum(id) FROM t_gin_like_same_column WHERE v LIKE '%e%' AND v LIKE '%rare%';
+-- result:
+100	111000
+-- !result
+SET enable_gin_filter = false;
+-- result:
+-- !result
+SELECT count(*), sum(id) FROM t_gin_like_same_column WHERE v NOT LIKE '%common%' AND v LIKE '%rare%';
+-- result:
+100	111000
+-- !result
+SELECT count(*), sum(id) FROM t_gin_like_same_column WHERE v NOT LIKE '%rare%' AND v LIKE '%repeated%';
+-- result:
+1000	1103500
+-- !result
+SELECT count(*), sum(id) FROM t_gin_like_same_column WHERE v NOT LIKE '%rare%' AND v LIKE '%value';
+-- result:
+1000	1103500
+-- !result
+SELECT count(*), sum(id) FROM t_gin_like_same_column WHERE v LIKE '%common%' OR v LIKE '%rare%';
+-- result:
+1100	1204500
+-- !result
+SELECT count(*), sum(id) FROM t_gin_like_same_column WHERE v LIKE '%e%' AND v LIKE '%rare%';
+-- result:
+100	111000
+-- !result
+SET enable_gin_filter = true;
+-- result:
+-- !result
+DROP DATABASE test_gin_like_same_column_${uuid0};
+-- result:
+-- !result
