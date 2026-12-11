@@ -52,6 +52,7 @@ import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.common.ErrorType;
 import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.sql.common.StarRocksPlannerException;
+import com.starrocks.sql.optimizer.rule.transformation.RewriteToVectorPlanRule;
 import com.starrocks.sql.optimizer.rule.tree.prunesubfield.SubfieldAccessPathNormalizer;
 import com.starrocks.sql.optimizer.statistics.CacheDictManager;
 import com.starrocks.sql.parser.SqlParser;
@@ -190,6 +191,9 @@ public class StatisticExecutor {
         Map<String, ColumnStatsMeta> analyzedColumns = meta != null ? meta.getAnalyzedColumns() : Maps.newHashMap();
         List<ColumnStatsMeta> columnStatsMetaList = Lists.newArrayList();
         for (String name : columnNames) {
+            if (isSyntheticVectorColumn(table, name)) {
+                continue;
+            }
             if (meta == null || !analyzedColumns.containsKey(name)) {
                 columnStatsMetaList.add(
                         new ColumnStatsMeta(name, StatsConstants.AnalyzeType.SAMPLE, LocalDateTime.MIN));
@@ -199,6 +203,23 @@ public class StatisticExecutor {
         }
 
         return queryColumnStats(context, dbId, tableId, columnStatsMetaList, table);
+    }
+
+    /**
+     * Whether {@code name} is the synthetic distance column the vector ANN rewrite (RewriteToVectorPlanRule) appends to
+     * a vector scan's output. The vector index produces it at runtime and storage never holds it, so a statistics
+     * query naming it fails analysis with "Unknown column" and takes the rest of its batch down with it; the caller
+     * defaults it to ColumnStatistic.unknown() instead.
+     *
+     * <p>The name alone does not decide it: {@code __vector_} is not a reserved prefix, so a real column, or a STRUCT
+     * subfield path such as {@code __vector_payload.city}, may carry it and resolves to a type. Any other name the
+     * table cannot resolve, such as a column just dropped while the statistics cache still names it, keeps failing
+     * loudly rather than silently returning partial statistics.
+     */
+    @VisibleForTesting
+    static boolean isSyntheticVectorColumn(Table table, String name) {
+        return name.startsWith(RewriteToVectorPlanRule.SYNTHETIC_DISTANCE_COLUMN_PREFIX)
+                && StatisticUtils.resolveQueryStatisticsColumnType(table, name) == null;
     }
 
     public List<TStatisticData> queryMultiColumnCombinedStats(ConnectContext context, List<Long> tableIds) {

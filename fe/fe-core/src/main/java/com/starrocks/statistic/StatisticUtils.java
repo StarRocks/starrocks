@@ -743,6 +743,15 @@ public class StatisticUtils {
     }
 
     public static Type getQueryStatisticsColumnType(Table table, String column) {
+        Type type = resolveQueryStatisticsColumnType(table, column);
+        if (type == null) {
+            ErrorReport.reportSemanticException(ErrorCode.ERR_BAD_FIELD_ERROR, column, table.getName());
+        }
+        return type;
+    }
+
+    /** The type {@link #getQueryStatisticsColumnType} resolves {@code column} to, or null when it resolves to none. */
+    public static Type resolveQueryStatisticsColumnType(Table table, String column) {
         // Try the full column name first so that columns with dots in their
         // names (e.g. "customer.is_verified_email") resolve correctly.
         Column directMatch = table.getColumn(column);
@@ -768,8 +777,6 @@ public class StatisticUtils {
                 return resolved;
             }
         }
-
-        ErrorReport.reportSemanticException(ErrorCode.ERR_BAD_FIELD_ERROR, column, table.getName());
         return null;
     }
 
