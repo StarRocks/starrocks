@@ -21,10 +21,10 @@
 #include "common/runtime_profile.h"
 #include "fs/fs.h"
 #include "fs/fs_util.h"
-#include "storage/index/index_descriptor.h"
 #include "storage/index/vector/tenann/tenann_index_utils.h"
 #include "storage/index/vector/tenann_index_reader.h"
 #include "storage/index/vector/vector_index_cache.h"
+#include "storage/index/vector/vector_index_file_footer.h"
 #include "storage/index/vector/vector_index_reader.h"
 #include "storage_primitive/storage_stats.h"
 
@@ -81,14 +81,20 @@ StatusOr<VectorIndexReaderCreateResult> VectorIndexReaderFactory::create_and_ini
             file_size = size_or.value();
         }
         vi_file.size = file_size;
-
-        if (file_size == IndexDescriptor::mark_word_len) {
-            auto buf = std::make_unique<unsigned char[]>(file_size);
-            RETURN_IF_ERROR(index_file->read_fully(buf.get(), file_size));
-            std::string_view buf_str = std::string_view(reinterpret_cast<char*>(buf.get()), file_size);
-            if (buf_str == IndexDescriptor::mark_word) {
-                return VectorIndexReaderCreateResult{};
-            }
+        VectorIndexFileState file_state;
+        {
+            SCOPED_RAW_TIMER(&options.stats.vector_index_file_open_ns);
+            ASSIGN_OR_RETURN(file_state, check_vector_index_file(index_file.get(), file_size));
+        }
+        if (file_state == VectorIndexFileState::kIncomplete) {
+            // Empty, too short for an index, or its footer does not match its size: an interrupted write. Scan without
+            // it, as for a .vi that is not built yet.
+            LOG_EVERY_N(WARNING, 1000) << "incomplete vector index file, falling back to brute force: " << index_path
+                                       << ", size=" << file_size;
+            return VectorIndexReaderCreateResult{};
+        }
+        if (file_state == VectorIndexFileState::kEmptyMark) {
+            return VectorIndexReaderCreateResult{};
         }
     }
 
