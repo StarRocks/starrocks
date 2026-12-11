@@ -1437,7 +1437,7 @@ public class InsertPlanner {
             Column column = outputFullSchema.get(columnIdx);
             String columnName = column.getName();
             if (tablePartitionColumnNames.contains(columnName)) {
-                int index = partitionColNames.indexOf(columnName);
+                int index = indexOfIgnoreCase(partitionColNames, columnName);
                 LiteralExpr expr = (LiteralExpr) partitionColValues.get(index);
                 Type type = expr.isConstantNull() ? NullType.NULL : column.getType();
                 ScalarOperator scalarOperator =
@@ -1449,6 +1449,16 @@ public class InsertPlanner {
             }
         }
         return root.withNewRoot(new LogicalProjectOperator(new HashMap<>(columnRefMap)));
+    }
+
+    // Column names are case-insensitive, as in the analyzer's check of the PARTITION clause.
+    private static int indexOfIgnoreCase(List<String> names, String name) {
+        for (int i = 0; i < names.size(); i++) {
+            if (names.get(i).equalsIgnoreCase(name)) {
+                return i;
+            }
+        }
+        throw new SemanticException("Partition column %s is missing from the static partition clause", name);
     }
 
     @VisibleForTesting
