@@ -56,10 +56,81 @@ protected:
 
     void TearDown() override {}
 
+    // Writes a parser=none builtin index over `rows` (std::nullopt is a NULL row), with an n-gram dictionary of
+    // `gram_num` grams (0: none), and opens _reader and _iter on it. Call it with ASSERT_NO_FATAL_FAILURE.
+    void build_parser_none_index(const std::string& name, const std::vector<std::optional<std::string>>& rows,
+                                 int gram_num) {
+        _iter.reset();
+        _reader.reset();
+        TabletIndex tablet_index;
+        tablet_index.add_index_properties(INVERTED_INDEX_PARSER_KEY, INVERTED_INDEX_PARSER_NONE);
+        if (gram_num > 0) {
+            tablet_index.add_index_properties(INVERTED_INDEX_DICT_GRAM_NUM_KEY, std::to_string(gram_num));
+        }
+        std::string file_name = kTestDir + "/" + name;
+        ColumnMetaPB meta;
+        {
+            ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(file_name));
+            std::unique_ptr<InvertedWriter> writer;
+            ASSERT_OK(BuiltinInvertedWriter::create(get_type_info(TYPE_VARCHAR), &tablet_index, &writer));
+            ASSERT_OK(writer->init());
+            for (const auto& row : rows) {
+                if (row.has_value()) {
+                    Slice value(*row);
+                    writer->add_values(&value, 1);
+                } else {
+                    writer->add_nulls(1);
+                }
+            }
+            ASSERT_OK(writer->finish(wfile.get(), &meta));
+            ASSERT_OK(wfile->close());
+        }
+        ASSIGN_OR_ABORT(_rfile, _fs->new_random_access_file(file_name));
+        _opts.read_file = _rfile.get();
+        _opts.segment_rows = rows.size();
+        _tablet_index = std::make_shared<TabletIndex>(tablet_index);
+        ASSERT_OK(BuiltinInvertedReader::create(_tablet_index, TYPE_VARCHAR, &_reader));
+        BuiltinInvertedIndexPB builtin_meta = meta.indexes(0).builtin_inverted_index();
+        ASSERT_OK(_reader->load(_opts, &builtin_meta));
+        InvertedIndexIterator* iter = nullptr;
+        ASSERT_OK(_reader->new_iterator(_tablet_index, &iter, _opts));
+        _iter.reset(iter);
+    }
+
+    // The rows of `rows` that `pattern` matches under SQL LIKE semantics ('%' only), computed without the index.
+    static roaring::Roaring like_rows(const std::vector<std::optional<std::string>>& rows, const std::string& pattern) {
+        roaring::Roaring expected;
+        for (uint32_t i = 0; i < rows.size(); ++i) {
+            if (rows[i].has_value() && like_match(*rows[i], 0, pattern, 0)) {
+                expected.add(i);
+            }
+        }
+        return expected;
+    }
+
+    static bool like_match(const std::string& s, size_t si, const std::string& p, size_t pi) {
+        if (pi == p.size()) {
+            return si == s.size();
+        }
+        if (p[pi] == '%') {
+            for (size_t k = si; k <= s.size(); ++k) {
+                if (like_match(s, k, p, pi + 1)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return si < s.size() && s[si] == p[pi] && like_match(s, si + 1, p, pi + 1);
+    }
+
 protected:
     std::shared_ptr<MemoryFileSystem> _fs;
     IndexReadOptions _opts;
     OlapReaderStatistics _stats;
+    std::unique_ptr<RandomAccessFile> _rfile;
+    std::shared_ptr<TabletIndex> _tablet_index;
+    std::unique_ptr<InvertedReader> _reader;
+    std::unique_ptr<InvertedIndexIterator> _iter;
 };
 
 // Basic sanity test for parser=none: builtin inverted index should behave like a normal
@@ -899,6 +970,35 @@ TEST_F(BuiltinInvertedIndexTest, test_invalid_wildcard) {
                         .is_internal_error());
 
     delete iter;
+}
+
+// One iterator answers the LIKE predicates of a query on its column one after the other. Here the dictionary entries
+// that '%rare%' tests start right after the last one that '%common%' tested, and those of '%repeated%' right after
+// the last one of '%rare%': the second lookup of each pair must not read the first one's last entry again.
+TEST_F(BuiltinInvertedIndexTest, test_wildcard_lookups_on_one_iterator) {
+    std::vector<std::optional<std::string>> rows;
+    for (int i = 0; i < 2200; ++i) {
+        if (i % 22 < 10) {
+            rows.emplace_back("common prefix " + std::to_string(i) + " tail");
+        } else if (i % 22 < 20) {
+            rows.emplace_back("repeated value");
+        } else if (i % 22 == 20) {
+            rows.emplace_back(std::nullopt);
+        } else {
+            rows.emplace_back("rare " + std::to_string(i));
+        }
+    }
+    for (int gram_num : {3, 0}) {
+        ASSERT_NO_FATAL_FAILURE(build_parser_none_index("one_iterator_" + std::to_string(gram_num), rows, gram_num));
+        for (const std::string pattern :
+             {"%common%", "%rare%", "%repeated%", "%rare%", "%common%", "%e%", "%tail", "%value", "rare%", "%"}) {
+            roaring::Roaring bitmap;
+            Slice query(pattern);
+            ASSERT_OK(_iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_WILDCARD_QUERY,
+                                                      &bitmap));
+            ASSERT_EQ(like_rows(rows, pattern), bitmap) << pattern << ", gram_num " << gram_num;
+        }
+    }
 }
 
 // Test complex wildcard query like "a%c" to trigger predicate seek

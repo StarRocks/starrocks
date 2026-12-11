@@ -37,7 +37,10 @@
 #include <gtest/gtest.h>
 
 #include <iostream>
+#include <string>
+#include <vector>
 
+#include "base/testutil/assert.h"
 #include "column/binary_column.h"
 #include "common/logging.h"
 #include "runtime/mem_pool.h"
@@ -189,6 +192,65 @@ TEST_F(BinaryPrefixPageTest, TestEncodeAndDecode2) {
 // NOLINTNEXTLINE
 TEST_F(BinaryPrefixPageTest, TestVectorized) {
     test_vectorized();
+}
+
+// Reads that follow each other without a seek continue after the last value read: ParsedPageV1::seek() does not
+// move the decoder when the position is where the previous read ended. Every CHAR value comes back without its
+// '\0' padding, the first of a read included.
+TEST_F(BinaryPrefixPageTest, TestConsecutiveReadsWithoutSeek) {
+    std::vector<std::string> values;
+    for (int i = 0; i < 100; ++i) {
+        std::string v = "value " + std::to_string(1000 + i);
+        v.resize(16, '\0'); // stored like a CHAR(16)
+        values.push_back(v);
+    }
+    std::vector<Slice> slices(values.begin(), values.end());
+    PageBuilderOptions options;
+    BinaryPrefixPageBuilder page_builder(options);
+    ASSERT_EQ(slices.size(), page_builder.add(reinterpret_cast<const uint8_t*>(slices.data()), slices.size()));
+    OwnedSlice page = page_builder.finish()->build();
+
+    auto check = [&](PageDecoder* decoder, bool trimmed) {
+        ASSERT_OK(decoder->init());
+        auto column = BinaryColumn::create();
+        size_t total = 0;
+        for (size_t n : {1, 7, 16, 3, 50, 40}) { // more than the 100 values in all
+            size_t read = n;
+            ASSERT_OK(decoder->next_batch(&read, column.get()));
+            ASSERT_EQ(std::min(n, values.size() - total), read);
+            total += read;
+            ASSERT_EQ(total, decoder->current_index());
+        }
+        ASSERT_EQ(values.size(), column->size());
+        for (size_t i = 0; i < values.size(); ++i) {
+            std::string expected = trimmed ? "value " + std::to_string(1000 + i) : values[i];
+            ASSERT_EQ(Slice(expected), column->get_slice(i)) << i;
+        }
+        size_t read = 5;
+        ASSERT_OK(decoder->next_batch(&read, column.get()));
+        ASSERT_EQ(0, read);
+    };
+    BinaryPrefixPageDecoder<TYPE_VARCHAR> varchar_decoder(page.slice());
+    check(&varchar_decoder, false);
+    BinaryPrefixPageDecoder<TYPE_CHAR> char_decoder(page.slice());
+    check(&char_decoder, true);
+
+    // a read of several ranges, then a plain read that continues after the last range
+    BinaryPrefixPageDecoder<TYPE_VARCHAR> decoder(page.slice());
+    ASSERT_OK(decoder.init());
+    SparseRange<> ranges;
+    ranges.add(Range<>(3, 10));
+    ranges.add(Range<>(40, 45));
+    auto column = BinaryColumn::create();
+    ASSERT_OK(decoder.next_batch(ranges, column.get()));
+    ASSERT_EQ(12, column->size());
+    ASSERT_EQ(45, decoder.current_index());
+    size_t read = 3;
+    ASSERT_OK(decoder.next_batch(&read, column.get()));
+    ASSERT_EQ(3, read);
+    for (size_t i = 0; i < 3; ++i) {
+        ASSERT_EQ(Slice(values[45 + i]), column->get_slice(12 + i));
+    }
 }
 
 } // namespace starrocks
