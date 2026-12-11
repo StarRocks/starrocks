@@ -67,6 +67,11 @@ struct Options {
     // leave this parameter alone.
     int block_restart_interval = 16;
 
+    // Number of keys between restart points in the index block. 1 stores every index key in full, so that a
+    // lookup binary-searches the whole index block; a larger interval delta-encodes the keys that share a prefix
+    // with the previous one, which shrinks the resident index block at the cost of a short linear scan per seek.
+    int index_block_restart_interval = 1;
+
     // Leveldb will write up to this amount of bytes to a file before
     // switching to a new one.
     // Most clients should leave this parameter alone.  However if your
