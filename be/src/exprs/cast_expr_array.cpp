@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "base/simd/simd.h"
 #include "base/string/slice.h"
 #include "column/array_column.h"
 #include "column/column_builder.h"
@@ -319,50 +320,103 @@ StatusOr<ColumnPtr> CastVariantToArray::evaluate_checked(ExprContext* context, C
     }
 
     DCHECK(_cast_elements_expr != nullptr);
-    const LogicalType element_type = _cast_elements_expr->type().type;
     const ColumnViewer<TYPE_VARIANT> src(column);
     const auto* variant_data_column = down_cast<const VariantColumn*>(ColumnHelper::get_data_column(column.get()));
+    const size_t num_rows = src.size();
+    NullColumn::MutablePtr row_nulls = NullColumn::create();
+    row_nulls->reserve(num_rows);
+
+    // Resolve every row to a view of its variant value once. A row that has to be materialized (e.g. a shredded row
+    // read from typed columns) keeps its owned value in `rows`; a NULL row is only a placeholder.
+    VariantRowInput rows;
+    rows.reserve(num_rows);
+    for (size_t i = 0; i < num_rows; i++) {
+        if (src.is_null(i)) {
+            row_nulls->append(1);
+            rows.push_back_placeholder();
+            continue;
+        }
+        const size_t variant_row = column->is_constant() ? 0 : i;
+        VariantRowRef row_ref;
+        if (variant_data_column->try_get_row_ref(variant_row, &row_ref)) {
+            row_nulls->append(0);
+            rows.push_back(row_ref);
+            continue;
+        }
+        VariantRowValue variant_buffer;
+        const VariantRowValue* variant = variant_data_column->get_row_value(variant_row, &variant_buffer);
+        if (variant == nullptr) {
+            row_nulls->append(1);
+            rows.push_back_placeholder();
+            continue;
+        }
+        row_nulls->append(0);
+        if (variant == &variant_buffer) {
+            rows.push_back_owned(std::move(variant_buffer));
+        } else {
+            rows.push_back(variant->as_ref());
+        }
+    }
+
+    // A nullable input type keeps a nullable output type even when this batch holds no NULL row.
+    ASSIGN_OR_RETURN(ColumnPtr res, evaluate_from_rows(context, rows, *row_nulls, column->is_nullable()));
+    if (column->is_constant()) {
+        res = ConstColumn::create(res, column->size());
+    }
+    return res;
+}
+
+StatusOr<ColumnPtr> CastVariantToArray::evaluate_from_rows(ExprContext* context, const VariantRowInput& rows,
+                                                           const NullColumn& row_nulls, bool nullable_output) {
+    const size_t num_rows = rows.size();
+    DCHECK_EQ(row_nulls.size(), num_rows);
+    DCHECK(_cast_elements_expr != nullptr);
+    const uint8_t* is_null_row = row_nulls.get_data().data();
+    const LogicalType element_type = _cast_elements_expr->type().type;
+
+    // Elements of an ARRAY<STRUCT> / ARRAY<ARRAY> cast stay views of their parent row. Any other element type keeps
+    // the two-pass path: the element cast needs a materialized VARIANT column, or the result (ARRAY<VARIANT>) must
+    // own its bytes.
+    auto* nested_struct_cast =
+            element_type == TYPE_VARIANT ? nullptr : dynamic_cast<CastVariantToStruct*>(_cast_elements_expr);
+    auto* nested_array_cast =
+            element_type == TYPE_VARIANT ? nullptr : dynamic_cast<CastVariantToArray*>(_cast_elements_expr);
+    const bool elements_as_views = nested_struct_cast != nullptr || nested_array_cast != nullptr;
+
     UInt32Column::MutablePtr offsets = UInt32Column::create();
     NullColumn::MutablePtr null_column = NullColumn::create();
+    null_column->reserve(num_rows);
+    ColumnBuilder<TYPE_VARIANT> variant_column_builder(num_rows);
+    VariantRowInput elements;
+    uint32_t offset = 0;
 
     // 1. Cast a variant(type=ARRAY) to ARRAY<VARIANT>
     // If the variant is not array type, set null
-    uint32_t offset = 0;
-    ColumnBuilder<TYPE_VARIANT> variant_column_builder(src.size());
-    for (size_t i = 0; i < src.size(); i++) {
+    for (size_t i = 0; i < num_rows; i++) {
         offsets->append(offset);
-        if (src.is_null(i)) {
+        if (is_null_row[i]) {
             null_column->append(1);
             continue;
         }
-
-        const size_t variant_row = column->is_constant() ? 0 : i;
-        VariantRowRef row_ref;
-        VariantRowValue variant_buffer;
-        if (!variant_data_column->try_get_row_ref(variant_row, &row_ref)) {
-            const VariantRowValue* variant = variant_data_column->get_row_value(variant_row, &variant_buffer);
-            if (variant == nullptr) {
-                null_column->append(1);
-                continue;
-            }
-            row_ref = variant->as_ref();
-        }
+        const VariantRowRef& row_ref = rows[i];
         if (row_ref.is_null()) {
             null_column->append(1);
             continue;
         }
-
         const VariantValue& value = row_ref.get_value();
-        const VariantMetadata& metadata = row_ref.get_metadata();
         if (value.type() != VariantType::ARRAY) {
             null_column->append(1);
             continue;
         }
-
+        const VariantMetadata& metadata = row_ref.get_metadata();
         ASSIGN_OR_RETURN(const auto array_info, value.get_array_info());
         for (uint32_t j = 0; j < array_info.num_elements; ++j) {
             ASSIGN_OR_RETURN(VariantValue element_variant, value.get_element_at_index(metadata, j));
-            variant_column_builder.append(VariantRowValue::from_variant(metadata, element_variant));
+            if (elements_as_views) {
+                elements.push_back(VariantRowRef::from_variant(metadata, element_variant));
+            } else {
+                variant_column_builder.append(VariantRowValue::from_variant(metadata, element_variant));
+            }
         }
         offset += array_info.num_elements;
         null_column->append(0);
@@ -370,24 +424,33 @@ StatusOr<ColumnPtr> CastVariantToArray::evaluate_checked(ExprContext* context, C
     offsets->append(offset);
 
     // 2. Cast variant to specified type
-    ColumnPtr elements = variant_column_builder.build_nullable_column();
-    if (element_type != TYPE_VARIANT) {
-        const auto chunk = std::make_shared<Chunk>();
-        const SlotId slot_id = down_cast<ColumnRef*>(_cast_elements_expr->get_child(0))->slot_id();
-        chunk->append_column(elements, slot_id);
-        ASSIGN_OR_RETURN(auto cast_res, _cast_elements_expr->evaluate_checked(context, chunk.get()));
-        elements = ColumnHelper::cast_to_nullable_column(std::move(cast_res));
+    MutableColumnPtr elements_column;
+    if (elements_as_views) {
+        auto element_nulls = NullColumn::create(elements.size(), 0);
+        ASSIGN_OR_RETURN(ColumnPtr casted,
+                         nested_struct_cast != nullptr
+                                 ? nested_struct_cast->evaluate_from_rows(context, elements, *element_nulls, true)
+                                 : nested_array_cast->evaluate_from_rows(context, elements, *element_nulls, true));
+        elements_column = std::move(casted)->as_mutable_ptr();
+    } else {
+        ColumnPtr built_elements = variant_column_builder.build_nullable_column();
+        if (element_type != TYPE_VARIANT) {
+            const auto chunk = std::make_shared<Chunk>();
+            const SlotId slot_id = down_cast<ColumnRef*>(_cast_elements_expr->get_child(0))->slot_id();
+            chunk->append_column(built_elements, slot_id);
+            ASSIGN_OR_RETURN(auto cast_res, _cast_elements_expr->evaluate_checked(context, chunk.get()));
+            built_elements = ColumnHelper::cast_to_nullable_column(std::move(cast_res));
+        }
+        elements_column = std::move(built_elements)->as_mutable_ptr();
     }
 
     // 3. Assemble elements into array column
-    MutableColumnPtr res = ArrayColumn::create(std::move(elements)->as_mutable_ptr(), std::move(offsets));
-    // Cast from variant may generate null rows for non-array/null variant values even when source
-    // column itself is non-nullable, so keep the per-row null bitmap.
-    res = NullableColumn::create(std::move(res), std::move(null_column));
-    if (column->is_constant()) {
-        res = ConstColumn::create(std::move(res), column->size());
+    MutableColumnPtr res = ArrayColumn::create(std::move(elements_column), std::move(offsets));
+    // Cast from variant may generate NULL rows for non-array/null variant values, so keep the per-row null bitmap
+    // whenever the caller needs a nullable result or a row was marked NULL.
+    if (nullable_output || SIMD::contain_nonzero(null_column->get_data())) {
+        return NullableColumn::create(std::move(res), std::move(null_column));
     }
-
     return res;
 }
 

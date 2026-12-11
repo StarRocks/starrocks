@@ -15,6 +15,7 @@
 #include <cctz/time_zone.h>
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <optional>
 #include <vector>
 
@@ -142,55 +143,29 @@ StatusOr<ColumnPtr> CastJsonToStruct::evaluate_checked(ExprContext* context, Chu
 
 namespace {
 
-// The object rows of one batch, with every struct field reachable as a view.
-// A row that can be viewed in place keeps a view of its object, and its fields are sought on demand. A row that has
-// to be materialized (e.g. a shredded row with typed values) keeps only copies of the struct's fields: the full row
-// is released as soon as they are taken, so no more than one materialized row is alive at a time.
-class VariantObjectRows {
-public:
-    VariantObjectRows(const std::vector<VariantPath>& field_paths, size_t num_rows)
-            : _field_paths(field_paths), _rows(num_rows), _materialized_index(num_rows, -1) {}
-
-    void set_view(size_t row, const VariantRowRef& object) { _rows[row] = object; }
-
-    void set_materialized(size_t row, const VariantRowRef& object) {
-        _materialized_index[row] = static_cast<int32_t>(_materialized_fields.size() / _field_paths.size());
-        for (const VariantPath& path : _field_paths) {
-            auto field = VariantPath::seek_view(object, path);
-            _materialized_fields.emplace_back(field.ok() ? std::optional(field.value().to_owned()) : std::nullopt);
-        }
-    }
+// Field views of the rows of one batch, resolved once per row: the object header is parsed and its field ids are
+// indexed once for all struct fields, instead of once per field.
+struct ResolvedObjectFields {
+    const VariantRowInput& rows;
+    const std::vector<VariantValue>& values;
+    size_t field_size;
 
     // Returns false when the object has no such key.
-    bool field(size_t row, size_t field_idx, VariantRowRef* out) const {
-        if (int32_t index = _materialized_index[row]; index >= 0) {
-            const auto& value = _materialized_fields[index * _field_paths.size() + field_idx];
-            if (!value.has_value()) {
-                return false;
-            }
-            *out = value->as_ref();
-            return true;
-        }
-        auto field = VariantPath::seek_view(_rows[row], _field_paths[field_idx]);
-        if (!field.ok()) {
+    bool get(size_t row, size_t field_idx, VariantRowRef* out) const {
+        const VariantValue& value = values[row * field_size + field_idx];
+        if (value.raw().data() == VariantValue::kEmptyValue.data()) {
             return false;
         }
-        *out = field.value();
+        *out = VariantRowRef::from_variant(rows[row].get_metadata(), value);
         return true;
     }
-
-private:
-    const std::vector<VariantPath>& _field_paths;
-    std::vector<VariantRowRef> _rows;
-    std::vector<int32_t> _materialized_index;
-    std::vector<std::optional<VariantRowValue>> _materialized_fields;
 };
 
-// Reads one struct field from every object row and casts it straight into the field's column, in a single pass.
+// Reads one struct field from every row and casts it straight into the field's column, in a single pass.
 // It must behave exactly like the generic VARIANT -> scalar cast (cast_from_variant_fn) it replaces: the same
 // converter, the same time zone, NULL on failure, and the same error in throw mode.
 template <LogicalType ResultType, bool AllowThrowException>
-MutableColumnPtr cast_variant_field_direct(const VariantObjectRows& rows, const NullColumn& row_nulls,
+MutableColumnPtr cast_variant_field_direct(const ResolvedObjectFields& fields, const NullColumn& row_nulls,
                                            size_t field_idx) {
     const size_t num_rows = row_nulls.size();
     const uint8_t* is_null_row = row_nulls.get_data().data();
@@ -198,7 +173,7 @@ MutableColumnPtr cast_variant_field_direct(const VariantObjectRows& rows, const 
     ColumnBuilder<ResultType> builder(num_rows);
     VariantRowRef field;
     for (size_t row = 0; row < num_rows; ++row) {
-        if (is_null_row[row] || !rows.field(row, field_idx, &field)) {
+        if (is_null_row[row] || !fields.get(row, field_idx, &field)) {
             builder.append_null();
             continue;
         }
@@ -215,11 +190,11 @@ MutableColumnPtr cast_variant_field_direct(const VariantObjectRows& rows, const 
 }
 
 template <bool AllowThrowException>
-MutableColumnPtr try_cast_variant_field_direct(LogicalType field_type, const VariantObjectRows& rows,
+MutableColumnPtr try_cast_variant_field_direct(LogicalType field_type, const ResolvedObjectFields& fields,
                                                const NullColumn& row_nulls, size_t field_idx) {
 #define CAST_VARIANT_FIELD_DIRECT(TYPE) \
     case TYPE:                          \
-        return cast_variant_field_direct<TYPE, AllowThrowException>(rows, row_nulls, field_idx);
+        return cast_variant_field_direct<TYPE, AllowThrowException>(fields, row_nulls, field_idx);
     switch (field_type) {
         CAST_VARIANT_FIELD_DIRECT(TYPE_BOOLEAN)
         CAST_VARIANT_FIELD_DIRECT(TYPE_TINYINT)
@@ -256,12 +231,12 @@ StatusOr<ColumnPtr> CastVariantToStruct::evaluate_checked(ExprContext* context, 
 
     // 1. Resolve every row to its variant object once. A row that is NULL or not an object becomes a NULL struct.
     // The name of a struct field must match a variant object key, otherwise the field is NULL.
-    const size_t field_size = _type.children.size();
-    DCHECK_EQ(field_size, _type.field_names.size());
-    VariantObjectRows rows(_variant_paths, num_rows);
+    VariantRowInput rows;
+    rows.reserve(num_rows);
     for (size_t row = 0; row < num_rows; row++) {
         if (viewer.is_null(row)) {
             is_null_row[row] = 1;
+            rows.push_back_placeholder();
             continue;
         }
         const size_t variant_row = column->is_constant() ? 0 : row;
@@ -269,30 +244,118 @@ StatusOr<ColumnPtr> CastVariantToStruct::evaluate_checked(ExprContext* context, 
         if (variant_data_column->try_get_row_ref(variant_row, &object)) {
             if (object.get_value().type() != VariantType::OBJECT) {
                 is_null_row[row] = 1;
+                rows.push_back_placeholder();
                 continue;
             }
-            rows.set_view(row, object);
+            rows.push_back(object);
             continue;
         }
         VariantRowValue variant_buffer;
         const VariantRowValue* variant = variant_data_column->get_row_value(variant_row, &variant_buffer);
         if (variant == nullptr || variant->get_value().type() != VariantType::OBJECT) {
             is_null_row[row] = 1;
+            rows.push_back_placeholder();
             continue;
         }
-        rows.set_materialized(row, variant->as_ref());
+        if (variant == &variant_buffer) {
+            rows.push_back_owned(std::move(variant_buffer));
+        } else {
+            rows.push_back(variant->as_ref());
+        }
     }
 
-    // 2. Build each field.
+    // A nullable input type keeps a nullable output type even when this batch holds no NULL row.
+    ASSIGN_OR_RETURN(ColumnPtr res, evaluate_from_rows(context, rows, *null_column, column->is_nullable()));
+    if (column->is_constant()) {
+        res = ConstColumn::create(res, column->size());
+    }
+    return res;
+}
+
+StatusOr<ColumnPtr> CastVariantToStruct::evaluate_from_rows(ExprContext* context, const VariantRowInput& rows,
+                                                            const NullColumn& row_nulls, bool nullable_output) {
+    const size_t num_rows = rows.size();
+    DCHECK_EQ(row_nulls.size(), num_rows);
+
+    // A row whose value is not an object (or is a variant NULL) becomes a NULL struct. The caller validates this for
+    // its own rows, but array elements reach this method as raw views, so check every row here as well.
+    NullColumn::MutablePtr effective_nulls = NullColumn::create(num_rows, 0);
+    uint8_t* is_null_row = effective_nulls->get_data().data();
+    const uint8_t* parent_nulls = row_nulls.get_data().data();
+    for (size_t row = 0; row < num_rows; row++) {
+        if (parent_nulls[row]) {
+            is_null_row[row] = 1;
+            continue;
+        }
+        const VariantRowRef& ref = rows[row];
+        if (ref.is_null() || ref.get_value().type() != VariantType::OBJECT) {
+            is_null_row[row] = 1;
+        }
+    }
+
+    // 2. Resolve every field of every object row in one pass: the object header is parsed once and the field ids are
+    // indexed once for all struct fields, instead of once per field.
+    const size_t field_size = _type.children.size();
+    DCHECK_EQ(field_size, _type.field_names.size());
+    DCHECK_EQ(field_size, _variant_paths.size());
+    std::vector<std::string_view> field_keys(field_size);
+    for (size_t field_idx = 0; field_idx < field_size; field_idx++) {
+        DCHECK_EQ(_variant_paths[field_idx].segments.size(), 1);
+        DCHECK(_variant_paths[field_idx].segments[0].is_object());
+        field_keys[field_idx] = _variant_paths[field_idx].segments[0].get_key();
+    }
+    std::vector<VariantValue> resolved(num_rows * field_size);
+    if (num_rows > 0 && field_size > 0) {
+        std::vector<VariantValue> row_values;
+        for (size_t row = 0; row < num_rows; row++) {
+            if (is_null_row[row]) {
+                continue;
+            }
+            rows[row].get_value().get_object_field_values(rows[row].get_metadata(), field_keys, &row_values);
+            std::copy(row_values.begin(), row_values.end(), resolved.begin() + row * field_size);
+        }
+    }
+    const ResolvedObjectFields fields{rows, resolved, field_size};
+
+    // 3. Build each field.
     MutableColumns casted_fields;
     for (size_t field_idx = 0; field_idx < field_size; field_idx++) {
         const LogicalType field_type = _type.children[field_idx].type;
         MutableColumnPtr direct =
                 _allow_throw_exception
-                        ? try_cast_variant_field_direct<true>(field_type, rows, *null_column, field_idx)
-                        : try_cast_variant_field_direct<false>(field_type, rows, *null_column, field_idx);
+                        ? try_cast_variant_field_direct<true>(field_type, fields, *effective_nulls, field_idx)
+                        : try_cast_variant_field_direct<false>(field_type, fields, *effective_nulls, field_idx);
         if (direct != nullptr) {
             casted_fields.emplace_back(std::move(direct));
+            continue;
+        }
+
+        // Nested struct/array fields are cast straight from the parent row views. Materializing the field values
+        // into a VARIANT column first would copy the row's metadata dictionary once per element and field.
+        auto* nested_struct_cast =
+                _field_casts[field_idx] == nullptr ? nullptr : dynamic_cast<CastVariantToStruct*>(_field_casts[field_idx]);
+        auto* nested_array_cast =
+                _field_casts[field_idx] == nullptr ? nullptr : dynamic_cast<CastVariantToArray*>(_field_casts[field_idx]);
+        if (nested_struct_cast != nullptr || nested_array_cast != nullptr) {
+            NullColumn::MutablePtr field_nulls = NullColumn::create(num_rows, 0);
+            uint8_t* is_null_field = field_nulls->get_data().data();
+            VariantRowInput field_rows;
+            field_rows.reserve(num_rows);
+            VariantRowRef field;
+            for (size_t row = 0; row < num_rows; row++) {
+                if (is_null_row[row] || !fields.get(row, field_idx, &field)) {
+                    is_null_field[row] = 1;
+                    field_rows.push_back_placeholder();
+                } else {
+                    field_rows.push_back(field);
+                }
+            }
+            ASSIGN_OR_RETURN(
+                    ColumnPtr casted_field,
+                    nested_struct_cast != nullptr
+                            ? nested_struct_cast->evaluate_from_rows(context, field_rows, *field_nulls, true)
+                            : nested_array_cast->evaluate_from_rows(context, field_rows, *field_nulls, true));
+            casted_fields.emplace_back(std::move(casted_field)->as_mutable_ptr());
             continue;
         }
 
@@ -303,7 +366,7 @@ StatusOr<ColumnPtr> CastVariantToStruct::evaluate_checked(ExprContext* context, 
         field_nulls->reserve(num_rows);
         VariantRowRef field;
         for (size_t row = 0; row < num_rows; row++) {
-            if (!is_null_row[row] && rows.field(row, field_idx, &field)) {
+            if (!is_null_row[row] && fields.get(row, field_idx, &field)) {
                 field_values->append(field);
                 field_nulls->append(0);
             } else {
@@ -327,15 +390,11 @@ StatusOr<ColumnPtr> CastVariantToStruct::evaluate_checked(ExprContext* context, 
     // 4. Build struct column.
     MutableColumnPtr res = StructColumn::create(std::move(casted_fields), _type.field_names);
     RETURN_IF_ERROR(res->unfold_const_children(_type));
-    // The cast itself yields NULL rows (non-object root, unreadable row), so a non-nullable input
-    // can still produce NULLs. Wrap whenever any row was marked NULL, not only for nullable input.
-    if (column->is_nullable() || SIMD::contain_nonzero(null_column->get_data())) {
-        res = NullableColumn::create(std::move(res), std::move(null_column));
+    // The cast itself yields NULL rows (non-object root, unreadable row), so a non-nullable input can still
+    // produce NULLs. Wrap whenever the caller needs a nullable result or any row was marked NULL.
+    if (nullable_output || SIMD::contain_nonzero(effective_nulls->get_data())) {
+        return NullableColumn::create(std::move(res), std::move(effective_nulls));
     }
-    if (column->is_constant()) {
-        res = ConstColumn::create(std::move(res), column->size());
-    }
-
     return res;
 }
 

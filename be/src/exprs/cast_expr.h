@@ -14,8 +14,10 @@
 
 #pragma once
 
+#include <memory>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "base/types/int128.h"
 #include "column/array_column.h"
@@ -206,6 +208,41 @@ private:
     Expr* _element_cast = nullptr;
 };
 
+// One VARIANT value per row, held as a borrowed view of the row's metadata and value. A row whose value has to be
+// materialised (for example a shredded row read from typed columns) owns its VariantRowValue here, so the views stay
+// valid for the whole cast call.
+//
+// This is the input of a nested VARIANT cast: an array element or a struct field is already a view of its parent row,
+// and wrapping it into a VariantColumn would copy the parent row's metadata dictionary once per element and field.
+class VariantRowInput {
+public:
+    size_t size() const { return _rows.size(); }
+    bool empty() const { return _rows.empty(); }
+
+    void reserve(size_t n) {
+        _rows.reserve(n);
+        _owned.reserve(n);
+    }
+
+    // A NULL row (or any row the caller marks NULL in its null bitmap): never dereferenced.
+    void push_back_placeholder() { _rows.emplace_back(); }
+
+    void push_back(const VariantRowRef& row) { _rows.push_back(row); }
+
+    // Takes ownership so the view outlives the caller's temporary.
+    void push_back_owned(VariantRowValue&& row) {
+        _owned.push_back(std::make_unique<VariantRowValue>(std::move(row)));
+        _rows.push_back(_owned.back()->as_ref());
+    }
+
+    const VariantRowRef& operator[](size_t row) const { return _rows[row]; }
+
+private:
+    std::vector<VariantRowRef> _rows;
+    // Stable: unique_ptr keeps the owned rows in place when the vector grows.
+    std::vector<std::unique_ptr<VariantRowValue>> _owned;
+};
+
 // Expression to cast VARIANT type to ARRAY<ANY>
 class CastVariantToArray final : public Expr {
 public:
@@ -214,6 +251,13 @@ public:
     ~CastVariantToArray() override = default;
 
     StatusOr<ColumnPtr> evaluate_checked(ExprContext* context, Chunk* input_chunk) override;
+
+    // Casts one VARIANT view per row into the array type. `row_nulls` marks the rows that must come out NULL and is
+    // the same size as `rows`. `nullable_output` forces a nullable result even when no row of this batch is NULL
+    // (the type-level nullability of a parent cast). Used by a parent VARIANT cast to read nested values without
+    // materialising a VariantColumn for them.
+    StatusOr<ColumnPtr> evaluate_from_rows(ExprContext* context, const VariantRowInput& rows,
+                                           const NullColumn& row_nulls, bool nullable_output);
 
     Expr* clone(ObjectPool* pool) const override {
         auto cloned = std::unique_ptr<CastVariantToArray>(new CastVariantToArray(*this));
@@ -275,6 +319,13 @@ public:
     ~CastVariantToStruct() override = default;
 
     StatusOr<ColumnPtr> evaluate_checked(ExprContext* context, Chunk* input_chunk) override;
+
+    // Casts one VARIANT view per row into the struct type. `row_nulls` marks the rows that must come out NULL and is
+    // the same size as `rows`. `nullable_output` forces a nullable result even when no row of this batch is NULL
+    // (the type-level nullability of a parent cast). Used by a parent VARIANT cast to read nested values without
+    // materialising a VariantColumn for them.
+    StatusOr<ColumnPtr> evaluate_from_rows(ExprContext* context, const VariantRowInput& rows,
+                                           const NullColumn& row_nulls, bool nullable_output);
 
     Expr* clone(ObjectPool* pool) const override {
         auto cloned = std::unique_ptr<CastVariantToStruct>(new CastVariantToStruct(*this));
