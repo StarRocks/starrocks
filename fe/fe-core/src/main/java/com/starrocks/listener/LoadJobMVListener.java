@@ -35,7 +35,6 @@ import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 
@@ -154,15 +153,13 @@ public class LoadJobMVListener implements LoadJobListener {
         if (relatedMvs == null || relatedMvs.isEmpty()) {
             return;
         }
-        Iterator<MvId> mvIdIterator = relatedMvs.iterator();
-        while (mvIdIterator.hasNext()) {
-            MvId mvId = mvIdIterator.next();
+        for (MvId mvId : new ArrayList<>(relatedMvs)) {
             Database mvDb = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(mvId.getDbId());
             MaterializedView materializedView = (MaterializedView) GlobalStateMgr.getCurrentState().getLocalMetastore()
                     .getTable(mvId.getDbId(), mvId.getId());
             if (materializedView == null) {
                 LOG.warn("materialized view {} does not exists.", mvId.getId());
-                mvIdIterator.remove();
+                table.removeRelatedMaterializedView(mvId);
                 continue;
             }
             // It's fine to no lock here, since it's not a critical operation and can be retried.
