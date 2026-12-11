@@ -18,6 +18,8 @@
 #include <fmt/format.h>
 #include <glog/logging.h>
 
+#include <algorithm>
+
 #include <boost/uuid/uuid.hpp>
 #include <boost/uuid/uuid_io.hpp>
 #include <charconv>
@@ -25,6 +27,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <iomanip>
+#include <limits>
 #include <string_view>
 
 #include "absl/container/inlined_vector.h"
@@ -695,6 +698,101 @@ StatusOr<VariantValue> VariantValue::get_object_by_key(const VariantMetadata& me
     }
 
     return get_object_field_at_index(static_cast<uint32_t>(field_index));
+}
+
+bool VariantValue::get_object_field_values(const VariantMetadata& metadata,
+                                           const std::vector<std::string_view>& keys,
+                                           std::vector<VariantValue>* values) const {
+    const size_t num_keys = keys.size();
+    values->assign(num_keys, VariantValue());
+
+    auto info_status = get_object_info();
+    if (!info_status.ok()) {
+        return false;
+    }
+    const VariantObjectInfo& info = info_status.value();
+    const uint32_t dict_sz = metadata.dict_size();
+
+    // Map a dictionary index to the first object field that carries it. Scanning the field ids once here replaces a
+    // full field-id scan for every key.
+    constexpr uint32_t kNoPosition = std::numeric_limits<uint32_t>::max();
+    // A small object (the common case) indexes its field ids on the stack: this runs once per row and a heap
+    // allocation here would dominate narrow struct casts.
+    constexpr size_t kMaxStackDictionary = 256;
+    uint32_t stack_positions[kMaxStackDictionary];
+    std::vector<uint32_t> heap_positions;
+    uint32_t* id_to_position;
+    if (dict_sz <= kMaxStackDictionary) {
+        id_to_position = stack_positions;
+    } else {
+        heap_positions.assign(dict_sz, kNoPosition);
+        id_to_position = heap_positions.data();
+    }
+    std::fill(id_to_position, id_to_position + dict_sz, kNoPosition);
+    {
+        const char* id_base = _value.data() + info.id_start_offset;
+#define INDEX_FIELD_IDS(sz)                                                                                        \
+    case sz: {                                                                                                     \
+        for (uint32_t i = 0; i < info.num_elements; i++) {                                                         \
+            uint32_t field_id = inline_read_little_endian_unsigned32_fixed_size<sz>(id_base + i * sz);             \
+            if (field_id < dict_sz && id_to_position[field_id] == kNoPosition) {                                   \
+                id_to_position[field_id] = i;                                                                      \
+            }                                                                                                      \
+        }                                                                                                          \
+        break;                                                                                                     \
+    }
+        switch (info.id_size) {
+            INDEX_FIELD_IDS(1);
+            INDEX_FIELD_IDS(2);
+            INDEX_FIELD_IDS(3);
+            INDEX_FIELD_IDS(4);
+        }
+#undef INDEX_FIELD_IDS
+    }
+
+    const bool sorted_unique = metadata.is_sorted_and_unique();
+    KeyIndexVector indexes;
+    KeyIndexVector more_indexes;
+    for (size_t k = 0; k < num_keys; k++) {
+        indexes.clear();
+        if (!metadata._get_index(keys[k], &indexes, 0).ok() || indexes.empty()) {
+            continue;
+        }
+        uint32_t position = indexes[0] < dict_sz ? id_to_position[indexes[0]] : kNoPosition;
+        if (position == kNoPosition && !sorted_unique) {
+            // A non-unique dictionary can hold the same key under several indexes; the field may be carried by any
+            // of the later ones. The original per-key lookup retried from the next index when the first one missed.
+            more_indexes.clear();
+            if (metadata._get_index(keys[k], &more_indexes, indexes[0] + 1).ok()) {
+                for (uint32_t index : more_indexes) {
+                    if (index >= dict_sz || id_to_position[index] == kNoPosition) {
+                        continue;
+                    }
+                    position = std::min(position, id_to_position[index]);
+                }
+            }
+        }
+        if (position == kNoPosition) {
+            continue;
+        }
+
+        const uint32_t offset = inline_read_little_endian_unsigned32(
+                _value.data() + info.offset_start_offset + position * info.offset_size, info.offset_size);
+        const uint32_t final_offset = inline_read_little_endian_unsigned32(
+                _value.data() + info.offset_start_offset + info.num_elements * info.offset_size, info.offset_size);
+        if (offset >= final_offset) {
+            continue;
+        }
+        // Object offsets follow field-name order, not necessarily physical value order: read the value's own
+        // encoded size instead of subtracting the next field's offset.
+        VariantValue field(_value.substr(info.data_start_offset + offset, final_offset - offset));
+        auto size_status = field._encoded_size();
+        if (!size_status.ok()) {
+            continue;
+        }
+        (*values)[k] = VariantValue(field.raw().substr(0, size_status.value()));
+    }
+    return true;
 }
 
 StatusOr<VariantValue> VariantValue::get_object_field_at_index(uint32_t index) const {

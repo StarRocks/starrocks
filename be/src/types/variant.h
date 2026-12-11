@@ -337,6 +337,13 @@ public:
     // returns the value of the field with the given key
     StatusOr<VariantValue> get_object_by_key(const VariantMetadata& metadata, std::string_view key) const;
 
+    // Get the values of several object fields in one pass: the object header is parsed once and the field ids are
+    // indexed once, instead of once per key. `values` is resized to keys.size(); a key the object does not have
+    // leaves the shared empty value there (raw().data() == kEmptyValue.data()). Returns false when this value is
+    // not an object.
+    bool get_object_field_values(const VariantMetadata& metadata, const std::vector<std::string_view>& keys,
+                                 std::vector<VariantValue>* values) const;
+
     // Get a field by its position in the object's field-id list, without a dictionary lookup.
     // Object offsets need not be monotonic: the returned view is the child's exact encoded extent.
     StatusOr<VariantValue> get_object_field_at_index(uint32_t index) const;
