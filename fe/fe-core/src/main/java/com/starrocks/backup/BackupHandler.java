@@ -117,6 +117,11 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Collectors;
 
 import static com.starrocks.scheduler.MVActiveChecker.MV_BACKUP_INACTIVE_REASON;
+<<<<<<< HEAD
+=======
+import static com.starrocks.server.CatalogMgr.ResourceMappingCatalog.isResourceMappingCatalog;
+import static com.starrocks.sql.analyzer.BackupRestoreAnalyzer.isIncrementalOrAutoMv;
+>>>>>>> b6553ad ([BugFix] Roll back only the catalogs a cancelled restore changed (#86671))
 
 public class BackupHandler extends LeaderDaemon implements Writable, MemoryTrackable {
 
@@ -693,20 +698,38 @@ public class BackupHandler extends LeaderDaemon implements Writable, MemoryTrack
                 ErrorReport.reportDdlException(ErrorCode.ERR_COMMON_ERROR,
                         "Can not find restore catalog: " + catalogRef.getCatalogName());
             }
+            rejectResourceMappingCatalogForRestore(hitCatalog.get().getName());
 
             if (catalogRef.getAlias() != null && !catalogRef.getAlias().isEmpty()) {
                 if (catalogRef.getAlias().equalsIgnoreCase(InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME)) {
                     ErrorReport.reportDdlException(ErrorCode.ERR_COMMON_ERROR,
                             "Do not support set alias as default catalog for external catalog restore");
                 }
+                rejectResourceMappingCatalogForRestore(catalogRef.getAlias());
                 hitCatalog.get().setName(catalogRef.getAlias());
             }
 
             restoredCatalogs.add(hitCatalog.get());
         }
 
-        if (!restoredCatalogs.isEmpty()) {
-            backupMeta.setCatalogs(restoredCatalogs);
+        if (restoredCatalogs.isEmpty()) {
+            // Restore all of them, except the hidden catalogs of resources that older versions backed up.
+            // A resource creates its own catalog, so restoring one would only replace it.
+            restoredCatalogs = catalogsInBackupMeta.stream()
+                    .filter(catalog -> !isResourceMappingCatalog(catalog.getName()))
+                    .collect(Collectors.toList());
+            if (restoredCatalogs.isEmpty()) {
+                ErrorReport.reportDdlException(ErrorCode.ERR_COMMON_ERROR,
+                        "No external catalog can be restored from snapshot " + stmt.getLabel());
+            }
+        }
+        backupMeta.setCatalogs(restoredCatalogs);
+    }
+
+    private void rejectResourceMappingCatalogForRestore(String catalogName) throws DdlException {
+        if (isResourceMappingCatalog(catalogName)) {
+            ErrorReport.reportDdlException(ErrorCode.ERR_COMMON_ERROR,
+                    "Can not restore catalog " + catalogName + ", it belongs to an external resource");
         }
     }
 
