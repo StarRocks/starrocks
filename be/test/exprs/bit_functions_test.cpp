@@ -59,21 +59,21 @@ TEST_F(BitFunctionsTest, bitCountTinyInt) {
 }
 
 TEST_F(BitFunctionsTest, bitCountSmallInt) {
-    expect_bit_count<TYPE_SMALLINT>({0, 1, 255, std::numeric_limits<int16_t>::max(), -1,
-                                     std::numeric_limits<int16_t>::min()},
-                                    {0, 1, 8, 15, 16, 1});
+    expect_bit_count<TYPE_SMALLINT>(
+            {0, 1, 255, std::numeric_limits<int16_t>::max(), -1, std::numeric_limits<int16_t>::min()},
+            {0, 1, 8, 15, 16, 1});
 }
 
 TEST_F(BitFunctionsTest, bitCountInt) {
-    expect_bit_count<TYPE_INT>({0, 1, 0x0F0F0F0F, std::numeric_limits<int32_t>::max(), -1,
-                                std::numeric_limits<int32_t>::min()},
-                               {0, 1, 16, 31, 32, 1});
+    expect_bit_count<TYPE_INT>(
+            {0, 1, 0x0F0F0F0F, std::numeric_limits<int32_t>::max(), -1, std::numeric_limits<int32_t>::min()},
+            {0, 1, 16, 31, 32, 1});
 }
 
 TEST_F(BitFunctionsTest, bitCountBigInt) {
-    expect_bit_count<TYPE_BIGINT>({0, 1, 0x0F0F0F0F0F0F0F0FL, std::numeric_limits<int64_t>::max(), -1,
-                                   std::numeric_limits<int64_t>::min()},
-                                  {0, 1, 32, 63, 64, 1});
+    expect_bit_count<TYPE_BIGINT>(
+            {0, 1, 0x0F0F0F0F0F0F0F0FL, std::numeric_limits<int64_t>::max(), -1, std::numeric_limits<int64_t>::min()},
+            {0, 1, 32, 63, 64, 1});
 }
 
 TEST_F(BitFunctionsTest, bitCountLargeInt) {
