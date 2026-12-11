@@ -282,38 +282,94 @@ public class MvTimeSeriesRewriteWithOlapTest extends MVTestBase {
 
     @Test
     public void testAggregateTimeSeriesWithCountDistinct() throws Exception {
-        // one query contains count(distinct) agg function, it can be rewritten.
+        // COUNT(DISTINCT) with NOT NULL column should be rewritten.
+        // Use t1.k1 which is NOT NULL (date not null)
         starRocksAssert.withRefreshedMaterializedView("create MATERIALIZED VIEW test_mv1\n" +
                 "PARTITION BY (dt)\n" +
                 "DISTRIBUTED BY RANDOM\n" +
                 "REFRESH DEFERRED MANUAL\n" +
                 "PROPERTIES (\n" +
                 "\"replication_num\" = \"1\"\n" +
-                ") as select date_trunc('day', k1) as dt, array_agg_distinct(v1) as sum_v1 " +
+                ") as select date_trunc('day', k2) as dt, array_agg_distinct(k1) as cnt_k1 " +
+                "from t1 group by date_trunc('day', k2);");
+        String query = "select count(distinct k1) " +
+                "from t1 " +
+                "where k2 >= '2020-10-22 12:12:12'";
+        String plan = getFragmentPlan(query);
+        PlanTestBase.assertContains(plan, "     TABLE: test_mv1");
+        PlanTestBase.assertContains(plan, "     TABLE: t1");
+        // Verify the array_length rewrite is applied: COUNT(DISTINCT k1) => array_length(cnt_k1)
+        PlanTestBase.assertContains(plan, "array_length");
+        starRocksAssert.dropMaterializedView("test_mv1");
+    }
+
+    @Test
+    public void testAggregateTimeSeriesWithCountDistinctNullableRejected() throws Exception {
+        // COUNT(DISTINCT) with nullable column should NOT be rewritten (Bug A fix)
+        starRocksAssert.withRefreshedMaterializedView("create MATERIALIZED VIEW test_mv2\n" +
+                "PARTITION BY (dt)\n" +
+                "DISTRIBUTED BY RANDOM\n" +
+                "REFRESH DEFERRED MANUAL\n" +
+                "PROPERTIES (\n" +
+                "\"replication_num\" = \"1\"\n" +
+                ") as select date_trunc('day', k1) as dt, array_agg_distinct(v1) as cnt_v1 " +
                 "from t0 group by date_trunc('day', k1);");
         String query = "select count(distinct v1) " +
                 "from t0 " +
                 "where k1 >= '2024-01-01 01:00:00'";
         String plan = getFragmentPlan(query);
-        PlanTestBase.assertContains(plan, "     TABLE: test_mv1\n" +
-                "     PREAGGREGATION: ON\n" +
-                "     PREDICATES: 9: dt >= '2024-01-01 01:00:00'\n" +
-                "     partitions=62/63");
-        PlanTestBase.assertContains(plan, "     TABLE: t0\n" +
-                "     PREAGGREGATION: ON\n" +
-                "     PREDICATES: (date_trunc('day', 14: k1) < '2024-01-01 01:00:00') " +
-                "OR (date_trunc('day', 14: k1) IS NULL), 14: k1 >= '2024-01-01 01:00:00'\n" +
-                "     partitions=1/5");
-        PlanTestBase.assertContains(plan, "  16:AGGREGATE (update serialize)\n" +
-                "  |  output: array_unique_agg(18: count)\n" +
-                "  |  group by: \n" +
-                "  |  \n" +
-                "  0:UNION\n" +
-                "  |  \n" +
-                "  |----15:EXCHANGE\n" +
-                "  |    \n" +
-                "  6:EXCHANGE");
-        starRocksAssert.dropMaterializedView("test_mv1");
+        // Should NOT contain the MV - rewrite should be rejected
+        PlanTestBase.assertNotContains(plan, "TABLE: test_mv2");
+        // Should scan base table t0
+        PlanTestBase.assertContains(plan, "     TABLE: t0");
+        // Should NOT contain array_length since rewrite is rejected for nullable column
+        PlanTestBase.assertNotContains(plan, "array_length");
+        starRocksAssert.dropMaterializedView("test_mv2");
+    }
+
+    @Test
+    public void testAggregateTimeSeriesWithCountDistinctMultipleArgsRejected() throws Exception {
+        // COUNT(DISTINCT x, y) with multiple arguments should NOT be rewritten (Bug B fix)
+        // t1 has k1 date not null, k2 datetime not null
+        starRocksAssert.withRefreshedMaterializedView("create MATERIALIZED VIEW test_mv3\n" +
+                "PARTITION BY (dt)\n" +
+                "DISTRIBUTED BY RANDOM\n" +
+                "REFRESH DEFERRED MANUAL\n" +
+                "PROPERTIES (\n" +
+                "\"replication_num\" = \"1\"\n" +
+                ") as select date_trunc('day', k2) as dt, array_agg_distinct(k1) as cnt_k1 " +
+                "from t1 group by date_trunc('day', k2);");
+        String query = "select count(distinct k1, k2) " +
+                "from t1 " +
+                "where k2 >= '2020-10-22 12:12:12'";
+        String plan = getFragmentPlan(query);
+        // Should NOT contain the MV - rewrite should be rejected for multi-arg distinct
+        PlanTestBase.assertNotContains(plan, "TABLE: test_mv3");
+        // Should scan base table t1
+        PlanTestBase.assertContains(plan, "     TABLE: t1");
+        starRocksAssert.dropMaterializedView("test_mv3");
+    }
+
+    @Test
+    public void testAggregateTimeSeriesWithMultiDistinctCountRejected() throws Exception {
+        // MULTI_DISTINCT_COUNT with nullable column should NOT be rewritten (same NULL semantics as COUNT DISTINCT)
+        starRocksAssert.withRefreshedMaterializedView("create MATERIALIZED VIEW test_mv4\n" +
+                "PARTITION BY (dt)\n" +
+                "DISTRIBUTED BY RANDOM\n" +
+                "REFRESH DEFERRED MANUAL\n" +
+                "PROPERTIES (\n" +
+                "\"replication_num\" = \"1\"\n" +
+                ") as select date_trunc('day', k1) as dt, array_agg_distinct(v1) as cnt_v1 " +
+                "from t0 group by date_trunc('day', k1);");
+        String query = "select multi_distinct_count(v1) " +
+                "from t0 " +
+                "where k1 >= '2024-01-01 01:00:00'";
+        String plan = getFragmentPlan(query);
+        // Should NOT contain the MV - rewrite should be rejected for nullable column
+        PlanTestBase.assertNotContains(plan, "TABLE: test_mv4");
+        // Should scan base table t0
+        PlanTestBase.assertContains(plan, "     TABLE: t0");
+        starRocksAssert.dropMaterializedView("test_mv4");
     }
 
     private void testAggTimeSeriesWithRollupFunctionsOneByOne(String funcName) throws Exception {
