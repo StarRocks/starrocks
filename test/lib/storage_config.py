@@ -29,6 +29,7 @@ Local runs flip it to s3/minio/local and reuse the same test files.
 """
 
 import os
+import shlex
 from collections import namedtuple
 
 BACKENDS = ("oss", "s3", "minio", "local")
@@ -71,7 +72,9 @@ def resolve(backend="oss", bucket="", access_key="", secret_key="", endpoint="",
             props["aws.s3.enable_path_style_access"] = "true"
         catalog_props = props
 
-    cli = "ossutil64" if backend == "oss" else _shim_path()
+    # `${storage_cli}` is interpolated into a `shell:` command, so a checkout
+    # path containing spaces has to stay a single shell word.
+    cli = "ossutil64" if backend == "oss" else shlex.quote(_shim_path())
     env = {
         "STORAGE_TYPE": backend,
         "STORAGE_ROOT": root,

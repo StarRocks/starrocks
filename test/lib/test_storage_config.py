@@ -19,8 +19,10 @@ the recorded R files stop matching.
 """
 
 import os
+import shlex
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -88,6 +90,11 @@ class StorageConfigTest(unittest.TestCase):
         self.assertEqual("AK", cfg.env["STORAGE_ACCESS_KEY"])
         self.assertEqual("SK", cfg.env["STORAGE_SECRET_KEY"])
         self.assertEqual("http://127.0.0.1:39000", cfg.env["STORAGE_ENDPOINT"])
+
+    def test_shim_path_is_shell_quoted(self):
+        with mock.patch.object(storage_config, "_shim_path", return_value="/tmp/a b/storage-cli"):
+            cfg = storage_config.resolve(backend="minio", bucket="b")
+        self.assertEqual(shlex.quote("/tmp/a b/storage-cli"), cfg.cli)
 
     def test_unknown_backend_is_rejected(self):
         with self.assertRaises(ValueError):
