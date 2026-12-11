@@ -31,11 +31,25 @@ class PrimitiveTypeColumnStatsTest extends PlanTestBase {
             "POLYNOMIAL|COUNT(1) / 0.029700999999999977",
             "INVALID|IFNULL(SUM(t1.count) * COUNT(1) / (SUM(t1.count) - SUM(IF(t1.count = 1, 1, 0)) + SUM(IF(t1.count" +
                     " = 1, 1, 0)) * 0.01), COUNT(1))",
-            "GEE|IFNULL(COUNT(1) + 9 * SUM(IF(t1.count = 1, 1, 0)), COUNT(1))"
+            "GEE|IFNULL(COUNT(1) + 9.0 * SUM(IF(t1.count = 1, 1, 0)), COUNT(1))"
     })
     public void getDistinctCount(String estimator, String expectedQuery) {
         PrimitiveTypeColumnStats c1 = new PrimitiveTypeColumnStats("c1", CharType.CHAR);
         final double sampleRatio = 0.01;
+
+        Config.statistics_sample_ndv_estimator = estimator;
+        String query = c1.getDistinctCount(sampleRatio);
+        Assertions.assertEquals(expectedQuery, query);
+    }
+
+    // Small sample ratios must not be rounded or formatted with grouping separators.
+    @ParameterizedTest
+    @CsvSource(delimiterString = "|", value = {
+            "LINEAR|0.0002|COUNT(1) / 2.0E-4",
+            "GEE|0.0000005|IFNULL(COUNT(1) + 1413.213562373095 * SUM(IF(t1.count = 1, 1, 0)), COUNT(1))"
+    })
+    public void getDistinctCountWithSmallSampleRatio(String estimator, double sampleRatio, String expectedQuery) {
+        PrimitiveTypeColumnStats c1 = new PrimitiveTypeColumnStats("c1", CharType.CHAR);
 
         Config.statistics_sample_ndv_estimator = estimator;
         String query = c1.getDistinctCount(sampleRatio);
