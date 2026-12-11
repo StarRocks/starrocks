@@ -1489,6 +1489,43 @@ TEST_F(BuiltinInvertedIndexTest, test_wildcard_matches_like) {
     }
 }
 
+// A keyword of more than 16 bytes is searched with memmem(): the SSE searcher checks 16 bytes of a position at once and
+// the rest of the keyword byte by byte, which is quadratic on repetitive values like the first ones below. The same
+// rows as LIKE, with and without an n-gram dictionary.
+TEST_F(BuiltinInvertedIndexTest, test_wildcard_long_keywords) {
+    const std::string run(32768, 'a');
+    const std::string text = "prefix a sixteen-byte-plus keyword in the middle and a seventeen-byte keyword tail";
+    std::vector<std::optional<std::string>> rows = {run,
+                                                    run + "b",
+                                                    "x" + std::string(1024, 'a') + "by",
+                                                    std::string(20, 'a') + "b" + std::string(20, 'c'),
+                                                    text,
+                                                    std::nullopt,
+                                                    ""};
+    const std::vector<std::string> patterns = {"%" + std::string(1024, 'a') + "b%",
+                                               "%" + std::string(17, 'a') + "b%",
+                                               "%" + std::string(20, 'a') + "b" + std::string(20, 'c'),
+                                               "%" + std::string(1025, 'a') + "%",
+                                               "%sixteen-byte-plus keyword%",
+                                               "%a seventeen-byte keyword tail",
+                                               "prefix%keyword in the middle%tail",
+                                               "%keyword in the middle%keyword in the middle%",
+                                               "%aab%"};
+    for (int gram_num : {0, 3}) {
+        ASSERT_NO_FATAL_FAILURE(build_parser_none_index("long_keywords_" + std::to_string(gram_num), rows, gram_num));
+        for (const std::string& pattern : patterns) {
+            // a fresh iterator per lookup, as in test_wildcard_matches_like
+            InvertedIndexIterator* iter = nullptr;
+            ASSERT_OK(_reader->new_iterator(_tablet_index, &iter, _opts));
+            std::unique_ptr<InvertedIndexIterator> iter_guard(iter);
+            roaring::Roaring bitmap;
+            Slice query(pattern);
+            ASSERT_OK(iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_WILDCARD_QUERY, &bitmap));
+            ASSERT_EQ(like_rows(rows, pattern), bitmap) << pattern.substr(0, 40) << ", gram_num " << gram_num;
+        }
+    }
+}
+
 // When most dictionary entries match, an untokenized index takes the complement of the other entries' rows among the
 // non-NULL rows. A tokenized index, where a row has several entries, must keep the plain union.
 TEST_F(BuiltinInvertedIndexTest, test_wildcard_complement_of_other_entries) {

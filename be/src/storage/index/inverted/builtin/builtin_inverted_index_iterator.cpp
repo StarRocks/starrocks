@@ -263,7 +263,9 @@ Status BuiltinInvertedIndexIterator::_wildcard_query(const Slice* search_query, 
         bool pattern_ends_with_wildcard = (*search_query)[search_query->get_size() - 1] == '%';
 
         // One SSE substring searcher per keyword, built once per query: the dictionary entries can be long, and a
-        // byte-by-byte search costs as much as reading them.
+        // byte-by-byte search costs as much as reading them. It compares 16 bytes of a position at once and the rest
+        // of a longer keyword byte by byte, which is quadratic on repetitive entries ('aaa...ab' in 'aaaa...'), so a
+        // keyword of more than 16 bytes is searched with memmem(), which is linear.
         std::vector<StringSearcher> searchers;
         searchers.reserve(keywords.size());
         for (const auto& keyword : keywords) {
@@ -292,13 +294,19 @@ Status BuiltinInvertedIndexIterator::_wildcard_query(const Slice* search_query, 
                     continue;
                 }
 
-                // StringSearcher compares bytes as uint8_t (UTF-8 bytes >= 0x80 included)
-                const auto* haystack_end = reinterpret_cast<const uint8_t*>(end);
-                const auto* found = searchers[i].search(reinterpret_cast<const uint8_t*>(pos), haystack_end);
-                if (found == haystack_end) {
+                const char* found;
+                if (keyword.size <= 16) {
+                    // StringSearcher compares bytes as uint8_t (UTF-8 bytes >= 0x80 included)
+                    const auto* haystack_end = reinterpret_cast<const uint8_t*>(end);
+                    const auto* hit = searchers[i].search(reinterpret_cast<const uint8_t*>(pos), haystack_end);
+                    found = hit == haystack_end ? nullptr : reinterpret_cast<const char*>(hit);
+                } else {
+                    found = static_cast<const char*>(memmem(pos, end - pos, keyword.data, keyword.size));
+                }
+                if (found == nullptr) {
                     return false;
                 }
-                pos = reinterpret_cast<const char*>(found) + keyword.size;
+                pos = found + keyword.size;
             }
             return true;
         };
