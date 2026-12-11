@@ -957,6 +957,7 @@ public class GroupingSetsTest extends PlanTestBase {
         }
     }
 
+<<<<<<< HEAD
     private static int countOf(String plan, String needle) {
         int count = 0;
         for (int i = plan.indexOf(needle); i >= 0; i = plan.indexOf(needle, i + needle.length())) {
@@ -1060,6 +1061,44 @@ public class GroupingSetsTest extends PlanTestBase {
         } finally {
             connectContext.getSessionVariable().setCboPushDownGroupingSetCascadeLevel(5);
             connectContext.getSessionVariable().setCboPushDownGroupingSet(false);
+=======
+    @Test
+    public void testRewriteGroupingSetsByCteKeepsHavingOnGroupingKeys() throws Exception {
+        boolean old = connectContext.getSessionVariable().isEnableRewriteGroupingsetsToUnionAll();
+        connectContext.getSessionVariable().setEnableRewriteGroupingSetsToUnionAll(true);
+        try {
+            // A HAVING on grouping keys alone is pushed onto the repeat, not kept on the aggregation, so the
+            // rewrite has to carry it over from the repeat. v2 > 1 rejects every row whose v2 the rollup
+            // turned into NULL: only the (v1, v2) grouping set is left.
+            String plan = getFragmentPlan("select v1, v2, count(*) from t0 group by rollup(v1, v2) having v2 > 1");
+            assertNotContains(plan, "UNION");
+            assertContains(plan, "  3:SELECT\n" +
+                    "  |  predicates: 16: v2 > 1");
+
+            // v2 IS NULL keeps the grouping sets without v2 whole and filters the one with it.
+            plan = getFragmentPlan("select v1, v2, count(*) from t0 group by rollup(v1, v2) having v2 is null");
+            assertContains(plan, "  |----22:EXCHANGE");
+            assertContains(plan, "predicates: 16: v2 IS NULL");
+
+            // a grouping key mixed with an aggregate in one HAVING
+            plan = getFragmentPlan("select v1, v2, count(*) from t0 group by cube(v1, v2) having v1 = 1 and sum(v3) > 0");
+            assertContains(plan, "predicates: 25: v1 = 1");
+            assertContains(plan, "predicates: 13: v1 = 1");
+            assertContains(plan, "having: 29: sum > 0");
+            assertContains(plan, "having: 16: sum > 0");
+
+            // a filter on grouping(), which is a grouping key of the aggregation too: only the two grouping sets
+            // without v2 are left
+            plan = getFragmentPlan("select * from (select v1, v2, grouping(v2) g, count(*) c from t0 " +
+                    "group by rollup(v1, v2)) t where g = 1");
+            assertContains(plan, "  1:UNION\n" +
+                    "  |  \n" +
+                    "  |----15:EXCHANGE\n" +
+                    "  |    \n" +
+                    "  8:EXCHANGE");
+        } finally {
+            connectContext.getSessionVariable().setEnableRewriteGroupingSetsToUnionAll(old);
+>>>>>>> 866913817df... [BugFix][RB-2358] Keep a HAVING on grouping keys when grouping sets are rewritten to union all (#72711)
         }
     }
 }
