@@ -47,7 +47,6 @@
 #include "runtime/runtime_state.h"
 #include "storage/lake/tablet_reader.h"
 #include "storage_primitive/range.h"
-#include "storage_primitive/storage_stats.h"
 
 namespace starrocks::pipeline {
 
@@ -869,11 +868,6 @@ auto NativeLookUpTask::_late_materialize_by_row_locators(RuntimeState* state, co
     // (segment footers, the ordinal index of each fetched column, the data pages), so preparing the locators one
     // after another adds those chains up: prepare them in parallel. Either way the rows are read in locator order,
     // which the permutation relies on, and each chunk is pushed into the accumulator as soon as it is read.
-    auto* parent = _ctx->parent;
-    if (parent != nullptr) {
-        COUNTER_UPDATE(parent->_row_locator_counter, row_locators.size());
-    }
-    SCOPED_TIMER(parent != nullptr ? parent->_read_row_locators_timer : nullptr);
     if (row_locators.size() > 1 && _tablet_adaptor->open_row_locators_in_parallel()) {
         RETURN_IF_ERROR(_read_row_locators_in_parallel(state, glm_ctx, slots, row_locators, &accumulator));
     } else {
@@ -916,8 +910,6 @@ StatusOr<ChunkIteratorPtr> NativeLookUpTask::_open_row_locator(RuntimeState* sta
 
 Status NativeLookUpTask::_drain_row_locator(const ChunkIteratorPtr& iterator, const SparseRange<rowid_t>& row_id_ranges,
                                             ChunkAccumulator* accumulator) {
-    // The iterator adds the IO of its column files to the stats when it closes: close it before they are reported.
-    DeferOp close_iterator([&iterator]() { iterator->close(); });
     do {
         ChunkPtr chunk(ChunkFactory::new_chunk_pooled(iterator->output_schema(), row_id_ranges.span_size()));
         auto status = iterator->get_next(chunk.get());
@@ -931,23 +923,10 @@ Status NativeLookUpTask::_drain_row_locator(const ChunkIteratorPtr& iterator, co
     return Status::OK();
 }
 
-void NativeLookUpTask::_report_row_locator_stats(const OlapReaderStatistics& before,
-                                                 const OlapReaderStatistics& after) {
-    if (auto* parent = _ctx->parent; parent != nullptr) {
-        COUNTER_UPDATE(parent->_row_locator_io_timer, after.io_ns - before.io_ns);
-        COUNTER_UPDATE(parent->_row_locator_remote_io_counter, after.io_count_remote - before.io_count_remote);
-        COUNTER_UPDATE(parent->_row_locator_remote_bytes_counter,
-                       after.compressed_bytes_read_remote - before.compressed_bytes_read_remote);
-    }
-}
-
 Status NativeLookUpTask::_read_row_locator(RuntimeState* state, GlobalLateMaterilizationContext* glm_ctx,
                                            LookUpTabletAdaptor* adaptor, ObjectPool* pool,
                                            const std::vector<SlotDescriptor*>& slots,
                                            const RowLocatorTuple& row_locator, ChunkAccumulator* accumulator) {
-    // The adaptor's stats add up over its reads, so report what this read added.
-    const OlapReaderStatistics before = adaptor->stats();
-    DeferOp report_stats([&]() { _report_row_locator_stats(before, adaptor->stats()); });
     ASSIGN_OR_RETURN(auto iterator, _open_row_locator(state, glm_ctx, adaptor, pool, slots, row_locator));
     return _drain_row_locator(iterator, std::get<2>(row_locator), accumulator);
 }
@@ -965,22 +944,12 @@ Status NativeLookUpTask::_read_row_locators_in_parallel(RuntimeState* state, Glo
         ASSIGN_OR_RETURN(adaptors[i], create_look_up_tablet_adaptor(_row_pos_type));
         pools[i] = std::make_unique<ObjectPool>();
     }
-    // Each adaptor is new: all its stats are this lookup's.
-    DeferOp report_stats([&]() {
-        const OlapReaderStatistics none;
-        for (const auto& adaptor : adaptors) {
-            if (adaptor != nullptr) {
-                _report_row_locator_stats(none, adaptor->stats());
-            }
-        }
-    });
 
     // Open every locator's segment and start fetching what it will read on the load segment pool, as a query scan opens
     // its segments: a cold locator waits on a chain of dependent object-storage reads (its segment footer, the ordinal
     // index of each fetched column), which then overlap instead of adding up. The read-ahead of the segment iterator
     // warms the data pages of the rows into the local cache without holding them in memory: the rows themselves are
     // read below, one locator after another, so that one locator's pages are in memory at a time.
-    std::atomic<int64_t> read_ahead_started = 0;
     std::vector<std::function<Status()>> tasks;
     tasks.reserve(num_locators);
     for (size_t i = 0; i < num_locators; i++) {
@@ -989,16 +958,11 @@ Status NativeLookUpTask::_read_row_locators_in_parallel(RuntimeState* state, Glo
                                                              row_locators[i]));
             bool started = false;
             // A failure to get ready is returned again by the read, in locator order.
-            if (iterators[i]->start_read_ahead(&started).ok() && started) {
-                read_ahead_started++;
-            }
+            (void)iterators[i]->start_read_ahead(&started);
             return Status::OK();
         });
     }
     RETURN_IF_ERROR(lake::run_on_load_segment_pool(tasks, query_remote_read_context(state), &state->cancelled_ref()));
-    if (auto* parent = _ctx->parent; parent != nullptr) {
-        COUNTER_UPDATE(parent->_row_locator_read_ahead_counter, read_ahead_started.load());
-    }
 
     for (size_t i = 0; i < num_locators; i++) {
         if (state->is_cancelled()) {

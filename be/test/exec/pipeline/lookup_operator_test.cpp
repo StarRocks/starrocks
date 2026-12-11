@@ -91,15 +91,4 @@ TEST_F(LookUpOperatorTest, io_task_notify_wakes_driver_with_event_scheduler) {
     EXPECT_EQ(1, observer.source_wakeups);
 }
 
-// The row locator reads of a native lookup are reported in the operator's profile.
-TEST_F(LookUpOperatorTest, registers_row_locator_counters) {
-    _op = _factory->create(1, 0);
-    ASSERT_OK(_op->prepare(&_state));
-
-    for (const auto* name : {"RowLocatorCount", "RowLocatorReadAheadCount", "ReadRowLocatorsTime", "RowLocatorIOTime",
-                             "RowLocatorRemoteIOCount", "RowLocatorRemoteBytes"}) {
-        EXPECT_NE(nullptr, _op->unique_metrics()->get_counter(name)) << name;
-    }
-}
-
 } // namespace starrocks::pipeline
