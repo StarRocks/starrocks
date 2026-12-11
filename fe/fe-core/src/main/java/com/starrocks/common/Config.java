@@ -4299,6 +4299,9 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true)
     public static boolean enable_experimental_rowstore = false;
 
+    @ConfField(comment = "Allow CREATE TABLE with native GEO columns on isolated shared-nothing test clusters.")
+    public static boolean enable_experimental_geo_table = false;
+
     /**
      * Experimental. Plan JSON stream loads with partial_update_mode=flexible_row as flexible partial updates:
      * each row updates only the columns present in it and the omitted columns keep their current value.

@@ -99,7 +99,7 @@ public class IndexSchemaProcNode implements ProcNodeInterface {
             // such as superset, to fail to recognize the column type.
 
             List<String> rowList = Arrays.asList(column.getName(),
-                    column.getType().canonicalName().toLowerCase(),
+                    formatColumnType(column),
                     column.isAllowNull() ? SchemaConstants.YES : SchemaConstants.NO,
                     ((Boolean) column.isKey()).toString(),
                     defaultStr,
@@ -107,6 +107,10 @@ public class IndexSchemaProcNode implements ProcNodeInterface {
             result.addRow(rowList);
         }
         return result;
+    }
+
+    public static String formatColumnType(Column column) {
+        return column.getType().isGeoType() ? column.getType().toSql() : column.getType().canonicalName().toLowerCase();
     }
 
 }

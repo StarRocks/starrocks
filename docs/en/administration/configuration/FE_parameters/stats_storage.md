@@ -320,6 +320,14 @@ This topic introduces the following types of FE configurations:
 - Description: Whether to enable the hybrid row-column storage feature.
 - Introduced in: v3.2.3
 
+### `enable_experimental_geo_table`
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: No
+- Description: Allows experimental native GEO table creation on isolated shared-nothing test clusters. Set the parameter in `fe.conf` before starting each FE. Disabling it prevents new GEO table creation and allows existing GEO metadata to be recovered on restart. Mixed-version operation and downgrade compatibility have not been established.
+
 ### `enable_fast_schema_evolution`
 
 - Default: true

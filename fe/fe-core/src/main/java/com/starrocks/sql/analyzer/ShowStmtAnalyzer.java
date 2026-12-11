@@ -32,6 +32,7 @@ import com.starrocks.common.ErrorReport;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.SchemaConstants;
 import com.starrocks.common.proc.ExternalTableProcDir;
+import com.starrocks.common.proc.IndexSchemaProcNode;
 import com.starrocks.common.proc.TableProcDir;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
@@ -464,7 +465,7 @@ public class ShowStmtAnalyzer {
                                                 // In Mysql, the Type column should lowercase, and the Null column should uppercase.
                                                 // If you do not follow this specification, it may cause the BI system,
                                                 // such as superset, to fail to recognize the column type.
-                                                column.getType().canonicalName().toLowerCase(),
+                                                IndexSchemaProcNode.formatColumnType(column),
                                                 column.isAllowNull() ? SchemaConstants.YES : SchemaConstants.NO,
                                                 ((Boolean) column.isKey()).toString(),
                                                 defaultStr,
@@ -544,7 +545,7 @@ public class ShowStmtAnalyzer {
                                         // In Mysql, the Type column should lowercase, and the Null column should uppercase.
                                         // If you do not follow this specification, it may cause the BI system,
                                         // such as superset, to fail to recognize the column type.
-                                        column.getType().canonicalName().toLowerCase(),
+                                        IndexSchemaProcNode.formatColumnType(column),
                                         column.isAllowNull() ? SchemaConstants.YES : SchemaConstants.NO,
                                         ((Boolean) column.isKey()).toString(),
                                         defaultStr,
