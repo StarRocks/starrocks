@@ -563,25 +563,16 @@ static StatusOr<std::string> execute_http_request_with_config(HttpClient& client
         return build_json_error_response(std::string(method_result.status().message()));
     }
     HttpMethod method = method_result.value();
-    if (method == HttpMethod::PUT) {
-        // Do not use set_method(PUT): it enables CURLOPT_UPLOAD, which makes libcurl read the body from a
-        // read callback (stdin by default) and conflicts with CURLOPT_POSTFIELDS used by set_payload().
-        // Setting the payload afterwards switches the request back to POST, so a PUT with a body was sent
-        // as POST. Send the body inline and override only the method string instead. An empty body is sent
-        // as "Content-Length: 0".
-        client.set_payload(config.body);
-        client.set_custom_method("PUT");
-    } else {
-        client.set_method(method);
-    }
+    client.set_method(method);
 
     // Apply headers from config
     for (const auto& [key, value] : config.headers) {
         client.set_header(key, value);
     }
 
-    // Apply body (PUT is handled above)
-    if (!config.body.empty() && (method == HttpMethod::POST || method == HttpMethod::DELETE)) {
+    // Apply body. A PUT always carries a body, so an empty one is sent as "Content-Length: 0".
+    if (method == HttpMethod::PUT ||
+        (!config.body.empty() && (method == HttpMethod::POST || method == HttpMethod::DELETE))) {
         client.set_payload(config.body);
     }
 
