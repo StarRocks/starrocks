@@ -131,7 +131,8 @@ Status ChunkSource::buffer_next_batch_chunks_blocking(RuntimeState* state, size_
                 // storage layer can run now, on the IO thread and before the chunk takes up buffer space.
                 if (!_heavy_expr_runtime_in_filters.empty()) {
                     COUNTER_UPDATE(_heavy_expr_rf_input_rows, chunk->num_rows());
-                    RETURN_IF_ERROR(ChunkPredicateEvaluator::eval_conjuncts(_heavy_expr_runtime_in_filters, chunk.get()));
+                    RETURN_IF_ERROR(
+                            ChunkPredicateEvaluator::eval_conjuncts(_heavy_expr_runtime_in_filters, chunk.get()));
                     COUNTER_UPDATE(_heavy_expr_rf_output_rows, chunk->num_rows());
                 }
             }
