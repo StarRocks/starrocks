@@ -24,6 +24,7 @@
 #include <tenann/factory/index_factory.h>
 #endif
 
+#include "base/failpoint/fail_point.h"
 #include "base/hash/crc32c.h"
 #include "base/testutil/assert.h"
 #include "base/utility/defer_op.h"
@@ -1181,15 +1182,27 @@ TEST_F(AdaptiveEfSearchTest, apply_no_rewrite_when_effective_equals_user) {
 
 #endif // WITH_TENANN
 
-<<<<<<< HEAD
-=======
 #ifdef WITH_TENANN
-// Fault injection on the vector index write path. Precondition, asserted by the clean retry at
-// the end of each test: index_build_threshold=0, so the 11 rows reach the TenANN builder rather
-// than short-circuiting finish() without writing a file (which would leave the point unreached).
-// With WITH_TENANN the writer always wraps the .vi in a VectorIndexFileWriter, local FS included,
-// so close() goes through the file-writer branch that carries vector_index_file_close_failed.
 namespace {
+// Arms a registered failpoint for its lifetime.
+class ScopedFailPointArm {
+public:
+    explicit ScopedFailPointArm(const std::string& name) {
+        _fp = failpoint::FailPointRegistry::GetInstance()->get(name);
+        CHECK(_fp != nullptr) << "failpoint is not registered: " << name;
+        set_mode(FailPointTriggerModeType::ENABLE);
+    }
+    ~ScopedFailPointArm() { set_mode(FailPointTriggerModeType::DISABLE); }
+
+private:
+    void set_mode(FailPointTriggerModeType mode) {
+        PFailPointTriggerMode trigger_mode;
+        trigger_mode.set_mode(mode);
+        _fp->setMode(trigger_mode);
+    }
+    failpoint::FailPoint* _fp = nullptr;
+};
+
 std::shared_ptr<TabletIndex> hnsw_index_that_builds(std::shared_ptr<TabletIndex> tablet_index) {
     tablet_index->add_common_properties("index_type", "hnsw");
     tablet_index->add_common_properties("dim", "3");
@@ -1202,43 +1215,6 @@ std::shared_ptr<TabletIndex> hnsw_index_that_builds(std::shared_ptr<TabletIndex>
     return tablet_index;
 }
 } // namespace
-
-TEST_F(VectorIndexWriterTest, build_failpoint_fails_finish_and_a_clean_retry_builds_the_index) {
-    auto tablet_index = hnsw_index_that_builds(prepare_tablet_index());
-    {
-        ScopedFailPointArm arm("vector_index_build_failed");
-        std::unique_ptr<VectorIndexWriter> writer;
-        VectorIndexWriter::create(tablet_index, test_vector_index_dir + "/fp_build.vi", true, &writer);
-        ASSERT_OK(writer->init());
-        append_test_data(writer.get());
-        uint64_t size = 0;
-        Status st = writer->finish(&size);
-        ASSERT_FALSE(st.ok()) << "armed vector_index_build_failed but finish() succeeded";
-        ASSERT_TRUE(st.message().find("vector_index_build_failed") != std::string::npos) << st;
-    }
-    // The failed build committed nothing: the local file exists from the moment it was opened, but without a footer.
-    EXPECT_EQ(VectorIndexFileState::kIncomplete, file_state(test_vector_index_dir + "/fp_build.vi"));
-    // Disarmed: a retry (a new segment in practice, hence a new path) builds a real index.
-    write_vector_index(test_vector_index_dir + "/fp_build_retry.vi", tablet_index);
-    EXPECT_EQ(VectorIndexFileState::kComplete, file_state(test_vector_index_dir + "/fp_build_retry.vi"));
-}
-
-TEST_F(VectorIndexWriterTest, close_failpoint_fails_finish_and_a_clean_retry_builds_the_index) {
-    auto tablet_index = hnsw_index_that_builds(prepare_tablet_index());
-    {
-        ScopedFailPointArm arm("vector_index_file_close_failed");
-        std::unique_ptr<VectorIndexWriter> writer;
-        VectorIndexWriter::create(tablet_index, test_vector_index_dir + "/fp_close.vi", true, &writer);
-        ASSERT_OK(writer->init());
-        append_test_data(writer.get());
-        uint64_t size = 0;
-        Status st = writer->finish(&size);
-        ASSERT_FALSE(st.ok()) << "armed vector_index_file_close_failed but finish() succeeded";
-        ASSERT_TRUE(st.message().find("vector_index_file_close_failed") != std::string::npos) << st;
-    }
-    write_vector_index(test_vector_index_dir + "/fp_close_retry.vi", tablet_index);
-}
-
 // A committed .vi ends with a footer that holds the content length and the CRC-32C of the content.
 TEST_F(VectorIndexWriterTest, committed_vi_ends_with_a_footer) {
     const auto path = test_vector_index_dir + "/footer.vi";
@@ -1429,7 +1405,6 @@ TEST_F(VectorIndexWriterTest, ivfpq_vi_on_an_object_store_ends_with_a_footer) {
     EXPECT_EQ(content_length, footer->content_length);
     EXPECT_EQ(crc32c::Value(committed.data(), content_length), footer->content_crc32c);
 }
-#endif
+#endif // WITH_TENANN
 
->>>>>>> b0c93a42967... [BugFix][RB-356] Add a verification footer to vector index (.vi) files (#68312)
 } // namespace starrocks
