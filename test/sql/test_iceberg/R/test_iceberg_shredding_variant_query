@@ -1,5 +1,5 @@
 -- name: test_iceberg_shredding_variant_query
-function: create_iceberg_catalog("iceberg_shredding_test_${uuid0}", "hadoop", "${storage_root}/test_iceberg_shredding_variant_query/${uuid0}/warehouse/")
+function: create_iceberg_catalog("iceberg_shredding_test_${uuid0}", {"iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_shredding_variant_query/${uuid0}/warehouse/"})
 -- result:
 None
 -- !result

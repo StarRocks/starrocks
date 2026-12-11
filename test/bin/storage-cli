@@ -24,6 +24,7 @@ Backend/credentials come from the environment exported by sr_sql_lib:
   STORAGE_ENDPOINT, STORAGE_REGION
 """
 
+import glob
 import os
 import shutil
 import subprocess
@@ -70,7 +71,23 @@ def _paths(args):
     return [arg for arg in args if not arg.startswith("-")]
 
 
+def _split_include(args):
+    """Pull ``--include PATTERN`` out of ossutil-style args."""
+    include = []
+    rest = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--include" and i + 1 < len(args):
+            include.append(args[i + 1])
+            i += 2
+            continue
+        rest.append(args[i])
+        i += 1
+    return include, rest
+
+
 def _main_local(cmd, args):
+    include, args = _split_include(args)
     if cmd == "mkdir":
         for path in _paths(args):
             os.makedirs(_local_path(path), exist_ok=True)
@@ -78,7 +95,24 @@ def _main_local(cmd, args):
     if cmd == "rm":
         return _run(["rm", "-rf"] + [_local_path(path) for path in _paths(args)])
     if cmd == "cp":
-        paths = [_local_path(path) for path in _paths(args)]
+        raw = _paths(args)
+        if _is_recursive(args) and include and len(raw) >= 2:
+            src = _local_path(raw[0])
+            dst = _local_path(raw[1])
+            matched = []
+            for pattern in include:
+                matched.extend(glob.glob(os.path.join(src, "**", pattern), recursive=True))
+            matched = sorted(set(matched))
+            if not matched:
+                return _die("storage-cli: --include matched nothing under %s" % raw[0])
+            for path in matched:
+                target = os.path.join(dst, os.path.relpath(path, src))
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                rc = _run(["cp", "-f", path, target])
+                if rc != 0:
+                    return rc
+            return 0
+        paths = [_local_path(path) for path in raw]
         if len(paths) >= 2:
             # Object stores create the destination prefix implicitly; on a real
             # filesystem the parent has to exist first.
@@ -113,7 +147,9 @@ def _main_mc(cmd, args):
     def to_mc(uri):
         return alias + "/" + uri[len("s3://"):] if uri.startswith("s3://") else uri
 
-    paths = [to_mc(path) for path in _paths(args)]
+    include, args = _split_include(args)
+    raw_paths = _paths(args)
+    paths = [to_mc(path) for path in raw_paths]
     if cmd == "mkdir":
         # HadoopCatalog treats warehouse sub-directories as namespaces, so the
         # marker object ("<prefix>/") has to exist. `mc mb` on an existing
@@ -129,6 +165,21 @@ def _main_mc(cmd, args):
             argv.append("--recursive")
         return _run(argv + ["--force"] + paths, env=env)
     if cmd == "cp":
+        if _is_recursive(args) and include and len(raw_paths) >= 2 and not raw_paths[0].startswith("s3://"):
+            # `mc cp` has no --include; copy the matching files from a local
+            # source one by one, preserving their relative paths.
+            matched = []
+            for pattern in include:
+                matched.extend(glob.glob(os.path.join(raw_paths[0], "**", pattern), recursive=True))
+            matched = sorted(set(matched))
+            if not matched:
+                return _die("storage-cli: --include matched nothing under %s" % raw_paths[0])
+            for path in matched:
+                rel = os.path.relpath(path, raw_paths[0])
+                rc = _run(["mc", "cp", path, paths[1].rstrip("/") + "/" + rel], env=env)
+                if rc != 0:
+                    return rc
+            return 0
         argv = ["mc", "cp"]
         if _is_recursive(args):
             argv.append("--recursive")
@@ -149,6 +200,7 @@ def _main_s3(cmd, args):
 def _main_aws(cmd, args):
     env = _aws_env()
     base = _aws_base()
+    include, args = _split_include(args)
     if cmd == "mkdir":
         # HadoopCatalog treats warehouse sub-directories as namespaces, so the
         # marker object ("<prefix>/") has to exist.
@@ -173,6 +225,10 @@ def _main_aws(cmd, args):
         argv = base + ["s3", "cp"] + _paths(args)
         if _is_recursive(args):
             argv.append("--recursive")
+        if include:
+            argv += ["--exclude", "*"]
+            for pattern in include:
+                argv += ["--include", pattern]
         return _run(argv, env=env)
     if cmd == "cat":
         paths = _paths(args)

@@ -2,10 +2,9 @@
 
 -- iceberg catalog on hive does not variant yet.
 
-create external catalog iceberg_sql_test_${uuid0}
-PROPERTIES ("type"="iceberg", "iceberg.catalog.type"="hadoop", "iceberg.catalog.warehouse"="oss://${oss_bucket}/test_iceberg_variant_query_3/${uuid0}/warehouse/");
+function: create_iceberg_catalog("iceberg_sql_test_${uuid0}", {"iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_query_3/${uuid0}/warehouse/"})
 
-shell: ossutil64 mkdir oss://${oss_bucket}/test_iceberg_variant_query_3/${uuid0}/warehouse/iceberg_variant > /dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_variant_query_3/${uuid0}/warehouse/iceberg_variant > /dev/null
 
 use iceberg_sql_test_${uuid0}.iceberg_variant;
 
@@ -45,13 +44,13 @@ properties(
 );
 
 
-shell: ossutil64 cp ./sql/test_iceberg/data/variant_fallback_paths_test/data/00000-815-c605c8e7-0413-452a-8f99-95c52ef6d100-0-00001.parquet oss://${oss_bucket}/test_iceberg_variant_query_3/${uuid0}/variant_fallback_paths_test/data/00000-815-c605c8e7-0413-452a-8f99-95c52ef6d100-0-00001.parquet > /dev/null
-shell: ossutil64 cp ./sql/test_iceberg/data/variant_fallback_types_test/data/00000-1426-c0238b40-6b97-4dd5-ada0-8bae19c48916-0-00001.parquet oss://${oss_bucket}/test_iceberg_variant_query_3/${uuid0}/variant_fallback_types_test/data/00000-1426-c0238b40-6b97-4dd5-ada0-8bae19c48916-0-00001.parquet > /dev/null
-shell: ossutil64 cp ./sql/test_iceberg/data/variant_fallback_cast_test/data/00000-2037-0c582833-4332-4914-b004-19d8840978bf-0-00001.parquet oss://${oss_bucket}/test_iceberg_variant_query_3/${uuid0}/variant_fallback_cast_test/data/00000-2037-0c582833-4332-4914-b004-19d8840978bf-0-00001.parquet > /dev/null
+shell: ${storage_cli} cp ./sql/test_iceberg/data/variant_fallback_paths_test/data/00000-815-c605c8e7-0413-452a-8f99-95c52ef6d100-0-00001.parquet ${storage_root}/test_iceberg_variant_query_3/${uuid0}/variant_fallback_paths_test/data/00000-815-c605c8e7-0413-452a-8f99-95c52ef6d100-0-00001.parquet > /dev/null
+shell: ${storage_cli} cp ./sql/test_iceberg/data/variant_fallback_types_test/data/00000-1426-c0238b40-6b97-4dd5-ada0-8bae19c48916-0-00001.parquet ${storage_root}/test_iceberg_variant_query_3/${uuid0}/variant_fallback_types_test/data/00000-1426-c0238b40-6b97-4dd5-ada0-8bae19c48916-0-00001.parquet > /dev/null
+shell: ${storage_cli} cp ./sql/test_iceberg/data/variant_fallback_cast_test/data/00000-2037-0c582833-4332-4914-b004-19d8840978bf-0-00001.parquet ${storage_root}/test_iceberg_variant_query_3/${uuid0}/variant_fallback_cast_test/data/00000-2037-0c582833-4332-4914-b004-19d8840978bf-0-00001.parquet > /dev/null
 
-alter table variant_fallback_paths_test execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_query_3/${uuid0}/variant_fallback_paths_test/data/00000-815-c605c8e7-0413-452a-8f99-95c52ef6d100-0-00001.parquet', file_format='parquet');
-alter table variant_fallback_types_test execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_query_3/${uuid0}/variant_fallback_types_test/data/00000-1426-c0238b40-6b97-4dd5-ada0-8bae19c48916-0-00001.parquet', file_format='parquet');
-alter table variant_fallback_cast_test execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_query_3/${uuid0}/variant_fallback_cast_test/data/00000-2037-0c582833-4332-4914-b004-19d8840978bf-0-00001.parquet', file_format='parquet');
+alter table variant_fallback_paths_test execute add_files(location='${storage_root}/test_iceberg_variant_query_3/${uuid0}/variant_fallback_paths_test/data/00000-815-c605c8e7-0413-452a-8f99-95c52ef6d100-0-00001.parquet', file_format='parquet');
+alter table variant_fallback_types_test execute add_files(location='${storage_root}/test_iceberg_variant_query_3/${uuid0}/variant_fallback_types_test/data/00000-1426-c0238b40-6b97-4dd5-ada0-8bae19c48916-0-00001.parquet', file_format='parquet');
+alter table variant_fallback_cast_test execute add_files(location='${storage_root}/test_iceberg_variant_query_3/${uuid0}/variant_fallback_cast_test/data/00000-2037-0c582833-4332-4914-b004-19d8840978bf-0-00001.parquet', file_format='parquet');
 
 -- ========================================
 -- P0 Fallback Handling Validation Queries
@@ -259,7 +258,7 @@ drop table variant_fallback_cast_test force;
 set catalog default_catalog;
 drop catalog iceberg_sql_test_${uuid0};
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_variant_query_3/${uuid0}/ > /dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_variant_query_3/${uuid0}/ > /dev/null
 
 
 -- use spark to generate those data files

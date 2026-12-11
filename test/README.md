@@ -64,11 +64,12 @@ hard-coding OSS:
 * `${storage_root}` - `oss://<bucket>`, `s3://<bucket>` or `file://<path>`
 * `${storage_cli}` - `ossutil64` (CI) or `bin/storage-cli`
 
-Catalog creation goes through `create_iceberg_catalog`, which takes the
-location as an argument and adds the backend's credentials in Python:
+Catalog creation goes through `create_iceberg_catalog`, which takes the same
+properties a case would have written in `PROPERTIES (...)` and adds the
+backend's credentials in Python:
 
 ```sql
-function: create_iceberg_catalog("iceberg_cat_${uuid0}", "hadoop", "${storage_root}/db/warehouse/")
+function: create_iceberg_catalog("iceberg_cat_${uuid0}", {"iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/db/warehouse/"})
 ```
 
 Select the backend under `[replace]` and keep the credentials in `[env.oss]`:

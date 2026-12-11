@@ -1,13 +1,8 @@
 -- name: test_parquet_lazy_materialization
 
-create external catalog iceberg_lazy_test_${uuid0}
-PROPERTIES (
-    "type"="iceberg",
-    "iceberg.catalog.type"="hadoop",
-    "iceberg.catalog.warehouse"="oss://${oss_bucket}/test_parquet_lazy_materialization/${uuid0}/warehouse/"
-);
+function: create_iceberg_catalog("iceberg_lazy_test_${uuid0}", {"iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_parquet_lazy_materialization/${uuid0}/warehouse/"})
 
-shell: ossutil64 mkdir oss://${oss_bucket}/test_parquet_lazy_materialization/${uuid0}/warehouse/zya > /dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_parquet_lazy_materialization/${uuid0}/warehouse/zya > /dev/null
 
 use iceberg_lazy_test_${uuid0}.zya;
 
@@ -24,8 +19,8 @@ CREATE TABLE test_shredding (
   'iceberg.enableVariantShredding' = 'true'
 );
 
-shell: ossutil64 cp ../be/test/formats/parquet/test_data/variant_shredding.parquet oss://${oss_bucket}/test_parquet_lazy_materialization/${uuid0}/data/shredding.parquet > /dev/null
-alter table test_shredding execute add_files(location='oss://${oss_bucket}/test_parquet_lazy_materialization/${uuid0}/data/shredding.parquet', file_format='parquet');
+shell: ${storage_cli} cp ../be/test/formats/parquet/test_data/variant_shredding.parquet ${storage_root}/test_parquet_lazy_materialization/${uuid0}/data/shredding.parquet > /dev/null
+alter table test_shredding execute add_files(location='${storage_root}/test_parquet_lazy_materialization/${uuid0}/data/shredding.parquet', file_format='parquet');
 
 -- ============================================================
 -- Setup: no-shredding variant table (fallback path)
@@ -39,8 +34,8 @@ CREATE TABLE test_noshredding (
   'format-version' = '3'
 );
 
-shell: ossutil64 cp ../be/test/formats/parquet/test_data/variant_noshredding.parquet oss://${oss_bucket}/test_parquet_lazy_materialization/${uuid0}/data/noshredding.parquet > /dev/null
-alter table test_noshredding execute add_files(location='oss://${oss_bucket}/test_parquet_lazy_materialization/${uuid0}/data/noshredding.parquet', file_format='parquet');
+shell: ${storage_cli} cp ../be/test/formats/parquet/test_data/variant_noshredding.parquet ${storage_root}/test_parquet_lazy_materialization/${uuid0}/data/noshredding.parquet > /dev/null
+alter table test_noshredding execute add_files(location='${storage_root}/test_parquet_lazy_materialization/${uuid0}/data/noshredding.parquet', file_format='parquet');
 
 -- ============================================================
 -- Test 1: Simple predicate on variant virtual column triggers lazy load.
@@ -133,6 +128,6 @@ ORDER BY vid;
 -- warehouse, so a drop after the removal fails once the table is no longer cached in the FE.
 drop table test_shredding force;
 drop table test_noshredding force;
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_parquet_lazy_materialization/${uuid0}/ > /dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_parquet_lazy_materialization/${uuid0}/ > /dev/null
 set catalog default_catalog;
 drop catalog iceberg_lazy_test_${uuid0};

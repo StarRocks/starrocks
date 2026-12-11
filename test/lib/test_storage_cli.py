@@ -66,6 +66,21 @@ class LocalStorageCliTest(unittest.TestCase):
         self.assertEqual(0, self.cli._main_local("cp", [src, "file://" + dst_dir]))
         self.assertTrue(os.path.exists(os.path.join(dst_dir, "src.txt")))
 
+    def test_cp_include_copies_only_matching_files(self):
+        src = os.path.join(self.root, "src")
+        nested = os.path.join(src, "nested")
+        os.makedirs(nested)
+        for path in (os.path.join(src, "a.parquet"), os.path.join(src, "b.txt"),
+                     os.path.join(nested, "c.parquet")):
+            with open(path, "w") as f:
+                f.write("x")
+        dst = os.path.join(self.root, "dst")
+        rc = self.cli._main_local("cp", ["-r", src, "file://" + dst, "--include", "*.parquet"])
+        self.assertEqual(0, rc)
+        self.assertTrue(os.path.exists(os.path.join(dst, "a.parquet")))
+        self.assertTrue(os.path.exists(os.path.join(dst, "nested", "c.parquet")))
+        self.assertFalse(os.path.exists(os.path.join(dst, "b.txt")))
+
 
 if __name__ == "__main__":
     unittest.main()
