@@ -778,7 +778,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Boolean
 - 単位：-
 - 変更可能：Yes
-- 説明：`http_request` 関数で SSL 証明書とホスト名の検証を強制するかどうか。`true` の場合、関数の `ssl_verify` パラメーターは無視され、ユーザーは検証を無効にできません。
+- 説明：`http_request` 関数で SSL 証明書とホスト名の検証を強制するかどうか。`true` の場合、ユーザーは検証を無効にできず、関数の `ssl_verify` パラメーターを `false` に設定するとエラーレスポンスが返されます。
 - 導入時期：v4.2.0
 
 ### `http_slow_request_threshold_ms`

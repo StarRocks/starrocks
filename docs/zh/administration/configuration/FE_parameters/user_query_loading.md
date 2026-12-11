@@ -787,7 +787,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Boolean
 - 单位: -
 - 是否可变: Yes
-- 描述: 是否强制 `http_request` 函数校验 SSL 证书和主机名。设为 `true` 时，函数的 `ssl_verify` 参数不生效，用户无法关闭校验。
+- 描述: 是否强制 `http_request` 函数校验 SSL 证书和主机名。设为 `true` 时，用户无法关闭校验，调用函数时将 `ssl_verify` 参数设为 `false` 会返回错误响应。
 - 引入版本: v4.2.0
 
 ### `http_slow_request_threshold_ms`

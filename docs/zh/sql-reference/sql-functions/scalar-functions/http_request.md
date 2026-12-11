@@ -13,7 +13,7 @@ products: [oss, enterprise, cloud, anywhere]
 | 限制项 | 取值 |
 |-------|------|
 | 响应大小上限 | 1 MB |
-| 重定向次数上限 | 20 |
+| 重定向 | 不跟随 |
 | 超时时间下限 | 1 毫秒 |
 | 超时时间上限 | 300,000 毫秒（5 分钟） |
 | 支持的协议 | 仅支持 HTTP 和 HTTPS |
@@ -169,11 +169,13 @@ SELECT http_request(
 );
 ```
 
-> **说明：** 如果管理员将 `http_request_ssl_verification_required` 设为 `true`，该参数不生效。
+:::note
+`http_request_ssl_verification_required` 默认为 `true`，此时将 `ssl_verify` 设为 `false` 会返回错误响应（`status` 为 `-1`）。管理员将 `http_request_ssl_verification_required` 设为 `false` 后，本示例才能执行成功。
+:::
 
 ## 安全配置 \{#security-configuration}
 
-该函数内置 SSRF（服务端请求伪造）防护，能够防御 DNS 重绑定（DNS rebinding）攻击，并限制重定向次数（最多 20 次）。
+该函数内置 SSRF（服务端请求伪造）防护，能够防御 DNS 重绑定（DNS rebinding）攻击，并且不会跟随重定向。
 
 ### 安全级别
 
