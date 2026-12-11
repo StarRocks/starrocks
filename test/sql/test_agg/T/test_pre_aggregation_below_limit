@@ -1,0 +1,44 @@
+-- name: test_pre_aggregation_below_limit
+-- With pre-aggregation on, the scan of an AGGREGATE or UNIQUE KEY table returns the row versions of a key that the
+-- storage layer has not merged yet as separate rows. A key-only aggregation (ndv, approx_count_distinct, max) or a
+-- SUM over a SUM column gives the same result either way, unless a LIMIT, a TOP-N or a window function between the
+-- aggregation and the scan picks rows: the unmerged versions of one key then take the places of other keys.
+CREATE TABLE t (
+    k varchar(16),
+    v bigint SUM
+)
+AGGREGATE KEY(k)
+DISTRIBUTED BY HASH(k) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+CREATE TABLE tu (
+    k varchar(16),
+    v bigint
+)
+UNIQUE KEY(k)
+DISTRIBUTED BY HASH(k) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+-- two loads: k1 and k2 have a row version in each until compaction merges them
+INSERT INTO t VALUES ('k1', 10), ('k2', 20);
+INSERT INTO t VALUES ('k1', 1), ('k2', 2), ('k3', 3), ('k4', 4);
+INSERT INTO tu VALUES ('k1', 10), ('k2', 20);
+INSERT INTO tu VALUES ('k1', 1), ('k2', 2), ('k3', 3), ('k4', 4);
+SELECT k, v FROM t ORDER BY k;
+SELECT k, v FROM tu ORDER BY k;
+
+-- a LIMIT that covers all four keys
+function: assert_explain_contains("SELECT ndv(k) FROM (SELECT k FROM t LIMIT 4) s", "PREAGGREGATION: OFF")
+SELECT ndv(k), approx_count_distinct(k), max(k) FROM (SELECT k FROM t LIMIT 4) s;
+SELECT ndv(k), approx_count_distinct(k), max(k) FROM (SELECT k FROM tu LIMIT 4) s;
+SELECT sum(v) FROM (SELECT v FROM t LIMIT 5) s;
+-- a TOP-N
+SELECT ndv(k), max(k) FROM (SELECT k FROM t ORDER BY k LIMIT 2) s;
+SELECT ndv(k), max(k) FROM (SELECT k FROM tu ORDER BY k LIMIT 2) s;
+SELECT sum(v) FROM (SELECT k, v FROM t ORDER BY k LIMIT 2) s;
+-- a window function and a filter on its result
+SELECT ndv(k) FROM (SELECT k, count(*) OVER (PARTITION BY k) c FROM t) s WHERE c = 1;
+SELECT ndv(k) FROM (SELECT k, count(*) OVER (PARTITION BY k) c FROM tu) s WHERE c = 1;
+
+-- without them, pre-aggregation stays on
+function: assert_explain_contains("SELECT ndv(k), max(k), sum(v) FROM t", "PREAGGREGATION: ON")
+SELECT ndv(k), approx_count_distinct(k), max(k), sum(v) FROM t;
+SELECT ndv(k), approx_count_distinct(k), max(k) FROM tu;
