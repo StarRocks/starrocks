@@ -99,6 +99,9 @@ public class SqlModeHelper {
     // at plan time, similar to Trino's strict type-checking behavior.
     // Users must add an explicit CAST to perform such conversions.
     public static final long MODE_FORBID_INVALID_IMPLICIT_CAST = 1L << 38;
+    // When enabled, the Trino dialect places NULLs the way Trino does for a sort item that doesn't specify it:
+    // last for both ASC and DESC. It takes precedence over SORT_NULLS_LAST, which puts them first for DESC.
+    public static final long MODE_SORT_NULLS_TRINO = 1L << 40;
 
     public static final long MODE_ALLOWED_MASK =
             (MODE_REAL_AS_FLOAT | MODE_PIPES_AS_CONCAT | MODE_ANSI_QUOTES |
@@ -112,7 +115,7 @@ public class SqlModeHelper {
                     MODE_PAD_CHAR_TO_FULL_LENGTH | MODE_TRADITIONAL | MODE_ANSI |
                     MODE_TIME_TRUNCATE_FRACTIONAL | MODE_SORT_NULLS_LAST) | MODE_ERROR_IF_OVERFLOW |
                     MODE_GROUP_CONCAT_LEGACY | MODE_STRUCT_CAST_BY_NAME |
-                    MODE_FORBID_INVALID_IMPLICIT_CAST;
+                    MODE_FORBID_INVALID_IMPLICIT_CAST | MODE_SORT_NULLS_TRINO;
 
     private static final Map<String, Long> SQL_MODE_SET = Maps.newTreeMap(String.CASE_INSENSITIVE_ORDER);
 
@@ -149,6 +152,7 @@ public class SqlModeHelper {
         SQL_MODE_SET.put("GROUP_CONCAT_LEGACY", MODE_GROUP_CONCAT_LEGACY);
         SQL_MODE_SET.put("STRUCT_CAST_BY_NAME", MODE_STRUCT_CAST_BY_NAME);
         SQL_MODE_SET.put("FORBID_INVALID_IMPLICIT_CAST", MODE_FORBID_INVALID_IMPLICIT_CAST);
+        SQL_MODE_SET.put("SORT_NULLS_TRINO", MODE_SORT_NULLS_TRINO);
 
         COMBINE_MODE_SET.put("ANSI", (MODE_REAL_AS_FLOAT | MODE_PIPES_AS_CONCAT |
                 MODE_ANSI_QUOTES | MODE_IGNORE_SPACE | MODE_ONLY_FULL_GROUP_BY));
