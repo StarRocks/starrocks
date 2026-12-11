@@ -737,8 +737,8 @@ bool VariantValue::get_object_field_values(const VariantMetadata& metadata, cons
     // narrow projection, or a large dictionary takes the per-key lookup instead: it maps missing keys and lookup
     // errors to the same empty value as the batched path.
     constexpr size_t kMaxStackDictionary = 256;
-    if (info.num_elements <= kSmallObjectScanLimit || num_keys <= kSmallObjectScanLimit ||
-        dict_sz == 0 || dict_sz > kMaxStackDictionary) {
+    if (info.num_elements <= kSmallObjectScanLimit || num_keys <= kSmallObjectScanLimit || dict_sz == 0 ||
+        dict_sz > kMaxStackDictionary) {
         for (size_t k = 0; k < num_keys; k++) {
             auto value = get_object_by_key(metadata, keys[k]);
             if (value.ok()) {
