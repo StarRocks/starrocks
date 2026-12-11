@@ -405,12 +405,17 @@ public class CatalogRecycleBinEditLogTest {
         recycleErasablePartition(partitionId, false);
     }
 
-    private void recycleErasablePartition(long partitionId, boolean recoverable) {
+    private RecyclePartitionInfo newRecyclePartitionInfo(long partitionId, boolean recoverable) {
         MaterializedIndex baseIndex = new MaterializedIndex(partitionId + 2, MaterializedIndex.IndexState.NORMAL);
         Partition partition = new Partition(partitionId, partitionId + 1, "p" + partitionId, baseIndex, null);
         RecyclePartitionInfo partitionInfo = new RecyclePartitionInfoV2(
                 DB_ID, TABLE_ID, partition, DataProperty.DEFAULT_DATA_PROPERTY, (short) 1, null);
         partitionInfo.setRecoverable(recoverable);
+        return partitionInfo;
+    }
+
+    private void recycleErasablePartition(long partitionId, boolean recoverable) {
+        RecyclePartitionInfo partitionInfo = newRecyclePartitionInfo(partitionId, recoverable);
         recycleBin.recyclePartition(partitionInfo);
         new TestCatalogRecycleBin(recycleBin).setRecycleTime(partitionId,
                 System.currentTimeMillis() - (Config.catalog_trash_expire_second + 100) * 1000L);
@@ -447,6 +452,24 @@ public class CatalogRecycleBinEditLogTest {
                 journaledPartitionIds.add(replayLog.getPartitionId());
             }
             Assertions.assertEquals(new HashSet<>(partitionIds), journaledPartitionIds);
+
+            // 5. Test follower replay: a follower holding the same partitions replays the journaled logs
+            CatalogRecycleBin followerRecycleBin = new CatalogRecycleBin();
+            for (long partitionId : partitionIds) {
+                followerRecycleBin.recyclePartition(newRecyclePartitionInfo(partitionId, false));
+            }
+            Assertions.assertEquals(3, followerRecycleBin.getRecyclePartitionNum());
+            for (long partitionId : journaledPartitionIds) {
+                followerRecycleBin.replayErasePartition(partitionId);
+            }
+
+            // 6. Verify follower state
+            Assertions.assertEquals(0, followerRecycleBin.getRecyclePartitionNum());
+            for (long partitionId : partitionIds) {
+                Assertions.assertNull(followerRecycleBin.getPartition(partitionId));
+                Assertions.assertNull(followerRecycleBin.getPhysicalPartition(partitionId + 1));
+                Assertions.assertFalse(followerRecycleBin.isContainedInidToRecycleTime(partitionId));
+            }
         } finally {
             Config.enable_catalog_recycle_bin_batch_erase_partition = oldValue;
         }
