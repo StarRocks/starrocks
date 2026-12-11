@@ -169,4 +169,27 @@ public class DeltaLakeFileStatsTest {
         checkColumnStatisticsEqual(checkStatistic,
                 stats.fillColumnStats(new Column("c_string", com.starrocks.type.StringType.STRING)));
     }
+
+    @Test
+    public void testParseTimestampNtzInSparkAndKernelFormats() {
+        double expected = 1704103200; // 2024-01-01T10:00:00Z
+        Assertions.assertEquals(expected, DeltaLakeFileStats.parseTimestampNTZ("2024-01-01T10:00:00.000"));
+        Assertions.assertEquals(expected, DeltaLakeFileStats.parseTimestampNTZ("2024-01-01T10:00:00"));
+        Assertions.assertEquals(expected, DeltaLakeFileStats.parseTimestampNTZ("2024-01-01T10:00:00.123456"));
+    }
+
+    @Test
+    public void testParseTimestampNtzOfColumnWidenedFromDate() {
+        // files written before the column was widened from DATE keep DATE stats
+        Assertions.assertEquals(1704067200d, DeltaLakeFileStats.parseTimestampNTZ("2024-01-01"));
+    }
+
+    @Test
+    public void testParseTimestampInSparkAndKernelFormats() {
+        double expected = 1704103200; // 2024-01-01T10:00:00Z
+        Assertions.assertEquals(expected, DeltaLakeFileStats.parseTimestampWithAtZone("2024-01-01T10:00:00.000Z"));
+        Assertions.assertEquals(expected, DeltaLakeFileStats.parseTimestampWithAtZone("2024-01-01T10:00:00Z"));
+        Assertions.assertEquals(expected, DeltaLakeFileStats.parseTimestampWithAtZone("2024-01-01T10:00:00.123456Z"));
+        Assertions.assertEquals(expected, DeltaLakeFileStats.parseTimestampWithAtZone("2024-01-01T12:00:00.000+02:00"));
+    }
 }

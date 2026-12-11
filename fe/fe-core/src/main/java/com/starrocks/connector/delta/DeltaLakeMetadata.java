@@ -76,6 +76,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -266,7 +267,9 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
                                                 boolean enableCollectColumnStats, ScanStatsDeadline deadline) {
         Metadata metadata = table.getDeltaMetadata();
         StructType schema = metadata.getSchema();
-        Set<String> partitionColumns = metadata.getPartitionColNames();
+        // Delta Kernel lower-cases partition column names; the schema keeps their case.
+        Set<String> partitionColumns = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        partitionColumns.addAll(metadata.getPartitionColNames());
         List<String> fieldNames = columns.values().stream().map(Column::getName).collect(Collectors.toList());
         Set<String> nonPartitionPrimitiveColumns = fieldNames.stream()
                 .filter(column -> schema.get(column) != null
