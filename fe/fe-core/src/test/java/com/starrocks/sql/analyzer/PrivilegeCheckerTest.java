@@ -1261,11 +1261,13 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
                     submitTaskSql,
                     Arrays.asList(
                             "grant create table on database db1 to test",
-                            "grant select on table db1.tbl1 to test"
+                            "grant select on table db1.tbl1 to test",
+                            "grant CREATE TASK on system to test"
                     ),
                     Arrays.asList(
                             "revoke create table on database db1 from test",
-                            "revoke select on table db1.tbl1 from test"
+                            "revoke select on table db1.tbl1 from test",
+                            "revoke CREATE TASK on system from test"
                     ),
                     "Access denied;");
         }
@@ -3495,6 +3497,34 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
         starRocksAssert.dropMaterializedView("db1.mv5");
         starRocksAssert.dropView("db1.view5");
         ctxToTestUser();
+    }
+
+    @Test
+    public void testDropTaskStatement() throws Exception {
+        ctxToTestUser();
+        verifyGrantRevoke(
+                "drop task if exists not_exist_task",
+                "grant DROP TASK on system to test",
+                "revoke DROP TASK on system from test",
+                "Access denied; you need (at least one of) the DROP TASK privilege(s) on SYSTEM for this operation");
+    }
+
+    @Test
+    public void testSubmitTaskRequiresCreateTask() throws Exception {
+        ctxToTestUser();
+        starRocksAssert.getCtx().setDatabase("db1");
+        // inner INSERT still needs its own privileges, so grant them together with CREATE TASK
+        verifyMultiGrantRevoke(
+                "submit task as insert into db1.tbl1 select * from db1.tbl1",
+                Arrays.asList(
+                        "grant INSERT on table db1.tbl1 to test",
+                        "grant SELECT on table db1.tbl1 to test",
+                        "grant CREATE TASK on system to test"),
+                Arrays.asList(
+                        "revoke INSERT on table db1.tbl1 from test",
+                        "revoke SELECT on table db1.tbl1 from test",
+                        "revoke CREATE TASK on system from test"),
+                "Access denied;");
     }
 
     @Test

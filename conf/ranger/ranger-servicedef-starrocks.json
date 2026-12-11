@@ -352,7 +352,9 @@
         "repository",
         "create resource group",
         "create global function",
-        "create storage volume"
+        "create storage volume",
+        "create task",
+        "drop task"
       ]
     }
   ],
@@ -491,6 +493,16 @@
       "itemId": 27,
       "name": "create storage volume",
       "label": "CREATE STORAGE VOLUME"
+    },
+    {
+      "itemId": 28,
+      "name": "create task",
+      "label": "CREATE TASK"
+    },
+    {
+      "itemId": 29,
+      "name": "drop task",
+      "label": "DROP TASK"
     }
   ],
   "configs": [

@@ -209,6 +209,8 @@ public class AuthorizationMgr {
                     PrivilegeType.CREATE_RESOURCE_GROUP,
                     PrivilegeType.CREATE_GLOBAL_FUNCTION,
                     PrivilegeType.CREATE_STORAGE_VOLUME,
+                    PrivilegeType.CREATE_TASK,
+                    PrivilegeType.DROP_TASK,
                     PrivilegeType.SECURITY);
             initPrivilegeCollections(rolePrivilegeCollection, ObjectType.SYSTEM, dbAdminSystemGrant, null, false);
 

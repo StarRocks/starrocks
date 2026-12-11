@@ -65,6 +65,8 @@ public class DefaultAuthorizationProvider implements AuthorizationProvider {
                 PrivilegeType.CREATE_GLOBAL_FUNCTION,
                 PrivilegeType.CREATE_STORAGE_VOLUME,
                 PrivilegeType.CREATE_WAREHOUSE,
+                PrivilegeType.CREATE_TASK,
+                PrivilegeType.DROP_TASK,
                 PrivilegeType.SECURITY));
 
         typeToActionList.put(ObjectType.USER, Lists.newArrayList(
