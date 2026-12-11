@@ -53,6 +53,7 @@ import io.delta.kernel.types.StructField;
 import io.delta.kernel.types.StructType;
 import io.delta.kernel.types.TimestampNTZType;
 import io.delta.kernel.types.TimestampType;
+import io.delta.kernel.types.TypeChange;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -852,6 +853,92 @@ public class ScalarOperationToDeltaLakeExprTest {
             Assertions.assertEquals(AlwaysTrue.ALWAYS_TRUE.toString(), converter.convert(List.of(
                     new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.NOT, in)), context)
                     .toString());
+        } finally {
+            ConnectContext.remove();
+        }
+    }
+
+    // The kernel reads DATE stats and DATE / TIMESTAMP_NTZ partition values in the Julian calendar before
+    // 1582-10-15, so a literal before 1583 is left to StarRocks; later literals are pushed down as before.
+    @Test
+    public void testLiteralsBeforeTheCalendarSwitchAreNotPushedDown() {
+        StructType schema = new StructType().add("d", DateType.DATE).add("ntz", TimestampNTZType.TIMESTAMP_NTZ);
+        ScalarOperationToDeltaLakeExpr.DeltaLakeContext context =
+                new ScalarOperationToDeltaLakeExpr.DeltaLakeContext(schema, new HashSet<>(List.of("d")));
+        ScalarOperationToDeltaLakeExpr converter = new ScalarOperationToDeltaLakeExpr();
+        ColumnRefOperator d = new ColumnRefOperator(1, com.starrocks.type.DateType.DATE, "d", true, false);
+        ColumnRefOperator ntz = new ColumnRefOperator(2, com.starrocks.type.DateType.DATETIME, "ntz", true, false);
+
+        for (ScalarOperator early : List.<ScalarOperator>of(
+                new BinaryPredicateOperator(BinaryType.EQ, d,
+                        ConstantOperator.createDate(LocalDateTime.of(1582, 10, 10, 0, 0))),
+                new BinaryPredicateOperator(BinaryType.LT, d,
+                        ConstantOperator.createDate(LocalDateTime.of(1, 1, 1, 0, 0))),
+                new InPredicateOperator(false, d, ConstantOperator.createDate(LocalDateTime.of(2024, 1, 1, 0, 0)),
+                        ConstantOperator.createDate(LocalDateTime.of(1000, 1, 1, 0, 0))),
+                new BinaryPredicateOperator(BinaryType.GE, ntz,
+                        ConstantOperator.createDatetime(LocalDateTime.of(1500, 6, 1, 0, 0))))) {
+            Assertions.assertEquals(AlwaysTrue.ALWAYS_TRUE.toString(),
+                    converter.convert(new ArrayList<>(List.of(early)), context).toString(), early.toString());
+        }
+        ScalarOperator late = new BinaryPredicateOperator(BinaryType.EQ, d,
+                ConstantOperator.createDate(LocalDateTime.of(1583, 1, 1, 0, 0)));
+        Assertions.assertEquals(new Predicate("=", new Column("d"),
+                        Literal.ofDate((int) LocalDateTime.of(1583, 1, 1, 0, 0).toLocalDate().toEpochDay())).toString(),
+                converter.convert(new ArrayList<>(List.of(late)), context).toString());
+    }
+
+    // The kernel would parse the DATE stats of files written before the widening as timestamp_ntz and fail.
+    @Test
+    public void testColumnsWidenedFromDateAreNotPushedDown() {
+        StructType widened = new StructType()
+                .add(new StructField("d", TimestampNTZType.TIMESTAMP_NTZ, true)
+                        .withTypeChanges(List.of(new TypeChange(DateType.DATE, TimestampNTZType.TIMESTAMP_NTZ))))
+                .add(new StructField("n", LongType.LONG, true)
+                        .withTypeChanges(List.of(new TypeChange(IntegerType.INTEGER, LongType.LONG))));
+        ScalarOperationToDeltaLakeExpr.DeltaLakeContext context =
+                new ScalarOperationToDeltaLakeExpr.DeltaLakeContext(widened, new HashSet<>());
+        ScalarOperationToDeltaLakeExpr converter = new ScalarOperationToDeltaLakeExpr();
+
+        ScalarOperator onDate = new BinaryPredicateOperator(BinaryType.GE,
+                new ColumnRefOperator(1, com.starrocks.type.DateType.DATETIME, "d", true, false),
+                ConstantOperator.createDatetime(LocalDateTime.of(2024, 7, 1, 0, 0)));
+        Assertions.assertEquals(AlwaysTrue.ALWAYS_TRUE.toString(),
+                converter.convert(new ArrayList<>(List.of(onDate)), context).toString());
+        ScalarOperator isNull = new IsNullPredicateOperator(
+                new ColumnRefOperator(1, com.starrocks.type.DateType.DATETIME, "d", true, false));
+        Assertions.assertEquals(AlwaysTrue.ALWAYS_TRUE.toString(),
+                converter.convert(new ArrayList<>(List.of(isNull)), context).toString());
+
+        // other widenings keep their stats readable
+        ScalarOperator onLong = new BinaryPredicateOperator(BinaryType.GT,
+                new ColumnRefOperator(2, com.starrocks.type.IntegerType.BIGINT, "n", true, false),
+                ConstantOperator.createBigint(3_000_000_000L));
+        Assertions.assertEquals(new Predicate(">", new Column("n"), Literal.ofLong(3_000_000_000L)).toString(),
+                converter.convert(new ArrayList<>(List.of(onLong)), context).toString());
+    }
+
+    // The kernel lower-cases partition column names. A mixed-case TIMESTAMP partition column must still be matched,
+    // or its literal is shifted by the session zone and the matching partition is pruned.
+    @Test
+    public void testMixedCaseTimestampPartitionColumnUsesThePartitionEncoding() {
+        StructType partitioned = new StructType().add("eventTs", TimestampType.TIMESTAMP);
+        ScalarOperationToDeltaLakeExpr.DeltaLakeContext context =
+                new ScalarOperationToDeltaLakeExpr.DeltaLakeContext(partitioned, Set.of("eventts"));
+        LocalDateTime value = LocalDateTime.of(2024, 1, 1, 10, 0);
+        ScalarOperator operator = new BinaryPredicateOperator(BinaryType.EQ,
+                new ColumnRefOperator(1, com.starrocks.type.DateType.DATETIME, "eventTs", true, false),
+                ConstantOperator.createDatetime(value));
+
+        ConnectContext ctx = new ConnectContext();
+        ctx.getSessionVariable().setTimeZone("Asia/Shanghai");
+        ctx.setThreadLocalInfo();
+        try {
+            // a partition value is a wall clock that the kernel reads as UTC, in every session zone
+            long micros = value.atZone(ZoneOffset.UTC).toEpochSecond() * 1000 * 1000;
+            Assertions.assertEquals(new Predicate("=", new Column("eventTs"), Literal.ofTimestamp(micros)).toString(),
+                    new ScalarOperationToDeltaLakeExpr().convert(new ArrayList<>(List.of(operator)), context)
+                            .toString());
         } finally {
             ConnectContext.remove();
         }
