@@ -25,6 +25,10 @@
 #include "storage_primitive/range.h"
 #include "storage_primitive/rowid_types.h"
 
+namespace starrocks {
+class ChunkAccumulator;
+} // namespace starrocks
+
 namespace starrocks::pipeline {
 
 // Describes the lifecycle of a single lookup request, regardless of whether
@@ -153,23 +157,22 @@ private:
                                                  LookUpTabletAdaptor* adaptor, ObjectPool* pool,
                                                  const std::vector<SlotDescriptor*>& slots,
                                                  const RowLocatorTuple& row_locator);
-    // Reads every row of `iterator` into `chunks`, then closes it.
+    // Pushes every row of `iterator` into `accumulator`, then closes it.
     Status _drain_row_locator(const ChunkIteratorPtr& iterator, const SparseRange<rowid_t>& row_id_ranges,
-                              std::vector<ChunkPtr>* chunks);
+                              ChunkAccumulator* accumulator);
     // Adds what the reads of a locator added to its adaptor's stats, from `before` to `after`, to the profile.
     void _report_row_locator_stats(const OlapReaderStatistics& before, const OlapReaderStatistics& after);
 
-    // Reads the rows of one locator through `adaptor`, appending the chunks to `chunks`.
+    // Reads the rows of one locator through `adaptor` into `accumulator`.
     Status _read_row_locator(RuntimeState* state, GlobalLateMaterilizationContext* glm_ctx,
                              LookUpTabletAdaptor* adaptor, ObjectPool* pool, const std::vector<SlotDescriptor*>& slots,
-                             const RowLocatorTuple& row_locator, std::vector<ChunkPtr>* chunks);
+                             const RowLocatorTuple& row_locator, ChunkAccumulator* accumulator);
 
     // Opens every locator on the load segment pool, each with its own adaptor, and starts its read-ahead; then reads
-    // the locators one after another into the slot of `locator_chunks` at their index. Returns the first error in
-    // locator order.
+    // the locators one after another, in locator order, into `accumulator`. Returns the first error in locator order.
     Status _read_row_locators_in_parallel(RuntimeState* state, GlobalLateMaterilizationContext* glm_ctx,
                                           const std::vector<SlotDescriptor*>& slots, const RowLocators& row_locators,
-                                          std::vector<std::vector<ChunkPtr>>* locator_chunks);
+                                          ChunkAccumulator* accumulator);
 
 private:
     LookUpTabletAdaptorPtr _tablet_adaptor;

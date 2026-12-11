@@ -30,7 +30,6 @@
 #include "exec/pipeline/fragment_context.h"
 #include "exec/pipeline/scan/glm_manager.h"
 #include "exprs/column_access_path_resolver.h"
-#include "fs/remote_read_context.h"
 #include "runtime/current_thread.h"
 #include "runtime/mem_tracker.h"
 #include "runtime/runtime_state.h"
@@ -40,6 +39,7 @@
 #include "storage/lake/rowset.h"
 #include "storage/lake/table_schema_service.h"
 #include "storage/lake/tablet.h"
+#include "storage/lake/tablet_reader.h"
 #include "storage/lake/versioned_tablet.h"
 #include "storage/metadata_util.h"
 #include "storage/rowset/rowid_range_option.h"
@@ -190,9 +190,9 @@ public:
 
     const OlapReaderStatistics& stats() const override { return _stats; }
 
-    // Like the segment opens of a query scan: under lake_scan_parallel_segment_open while the remote I/O scheduler is on.
+    // By the rule of the segment opens of a query scan.
     bool open_row_locators_in_parallel() const override {
-        return config::lake_scan_parallel_segment_open && remote_io_scheduler_enabled();
+        return lake::should_open_segments_in_parallel(ReaderType::READER_QUERY);
     }
 
 private:
@@ -388,12 +388,15 @@ auto LakeScanTabletAdaptor::get_iterator(int64_t rssid, SparseRange<rowid_t> row
         return Status::InternalError(fmt::format("not found lake rssid:{} in tablet_id:{}", rssid, _tablet_id));
     }
 
-    // The rows are in one segment. When the rowset's segments are exactly its segment metas, open just that one:
-    // opening the whole rowset reads the footer of every segment of it, one after another, and reading it opens
-    // them again. Otherwise keep opening the rowset.
+    // The rows are in one segment: open just that one. Opening the whole rowset would read the footer of every segment
+    // of it, one after another, and reading it would open them again. This takes a rowset whose loaded segments are
+    // indexed by their position in segment_metas() (can_hold_segments()): there |target_segment_idx|, a position in
+    // segment_metas(), is both what load_segment_at() opens and the slot of the segment in the vector that the
+    // prepared read takes, whose other slots stay null and are skipped. A partial-compaction rowset trims the head of
+    // that vector and a segment-range rowset starts it at its range, so those keep opening and reading the rowset.
     std::vector<lake::SegmentPtr> segments;
-    const bool open_target_only = target->can_hold_segments();
-    if (open_target_only) {
+    const bool segments_indexed_by_meta_pos = target->can_hold_segments();
+    if (segments_indexed_by_meta_pos) {
         if (target_segment_idx < 0 || target_segment_idx >= target->num_segments()) {
             return Status::InternalError(
                     fmt::format("invalid segment index:{} for lake rssid:{}", target_segment_idx, rssid));
@@ -448,7 +451,7 @@ auto LakeScanTabletAdaptor::get_iterator(int64_t rssid, SparseRange<rowid_t> row
     rs_opts.rowid_range_option->add(target.get(), segment, rowid_range, true);
 
     std::vector<ChunkIteratorPtr> iters;
-    if (open_target_only) {
+    if (segments_indexed_by_meta_pos) {
         // Reads only the non-null prepared segment, the one opened above.
         ASSIGN_OR_RETURN(iters, target->read(_read_schema, rs_opts, segments));
     } else {
