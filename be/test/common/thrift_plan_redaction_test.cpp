@@ -64,6 +64,27 @@ TEST(ThriftPlanRedactionTest, MasksDiagnosticCopiesBeforeThriftEncoding) {
     }
 }
 
+TEST(ThriftPlanRedactionTest, MasksDeltaLakeSinkCloudConfiguration) {
+    TCloudConfiguration cloud;
+    cloud.__set_cloud_properties({{"aws.s3.secret_key", "test-secret"}});
+    TDeltaLakeTableSink delta_sink;
+    delta_sink.__set_location("s3://bucket/t1");
+    delta_sink.__set_cloud_configuration(cloud);
+    TDataSink sink;
+    sink.__set_type(TDataSinkType::DELTA_LAKE_TABLE_SINK);
+    sink.__set_delta_lake_table_sink(delta_sink);
+    TPlanFragment fragment;
+    fragment.__set_output_sink(sink);
+
+    TPlanFragment masked(fragment);
+    masked.output_sink.delta_lake_table_sink.__set_cloud_configuration(TCloudConfiguration{});
+    EXPECT_EQ(apache::thrift::ThriftDebugString(masked), thrift_plan_debug_string(fragment));
+    EXPECT_EQ(std::string::npos, thrift_plan_debug_string(fragment).find("test-secret"));
+    // The plan itself keeps the credentials.
+    EXPECT_EQ("test-secret",
+              fragment.output_sink.delta_lake_table_sink.cloud_configuration.cloud_properties.at("aws.s3.secret_key"));
+}
+
 TEST(ThriftPlanRedactionTest, OrdinaryPlanDiagnosticsAreUnchanged) {
     TPlanFragment fragment;
     EXPECT_EQ(apache::thrift::ThriftDebugString(fragment), thrift_plan_debug_string(fragment));

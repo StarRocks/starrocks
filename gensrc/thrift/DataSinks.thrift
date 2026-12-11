@@ -72,7 +72,8 @@ enum TDataSinkType {
     ICEBERG_DELETE_SINK = 17,
     ICEBERG_ROW_DELTA_SINK = 18,
     REMOTE_SCAN_RESULT_SINK = 19,
-    PAIMON_TABLE_SINK = 20
+    PAIMON_TABLE_SINK = 20,
+    DELTA_LAKE_TABLE_SINK = 21
 }
 
 enum TResultSinkType {
@@ -347,6 +348,25 @@ struct THiveTableSink {
     9: optional Descriptors.TTextFileDesc text_file_desc // for textfile format
 }
 
+// Writes the data files of a Delta Lake INSERT. FE commits them to the Delta log.
+struct TDeltaLakeTableSink {
+    // Table root location. Data files are written under it, in Hive-style partition directories.
+    1: optional string location
+    // Columns stored in the data files, in output expression order. Partition columns are not stored.
+    2: optional list<string> data_column_names
+    // Partition columns, in output expression order after the data columns.
+    3: optional list<string> partition_column_names
+    // Data columns whose min/max/null count are returned for the Delta file statistics.
+    4: optional list<string> stats_column_names
+    5: optional Types.TCompressionType compression_type
+    6: optional i64 target_max_file_size
+    7: optional CloudConfiguration.TCloudConfiguration cloud_configuration
+    // Explicit Parquet writer sizes. Unset keeps the BE defaults.
+    8: optional i32 parquet_page_size_bytes
+    9: optional i32 parquet_dict_size_bytes
+    10: optional i32 tuple_id
+}
+
 struct TTableFunctionTableSink {
     1: optional Descriptors.TTableFunctionTable target_table
     2: optional CloudConfiguration.TCloudConfiguration cloud_configuration
@@ -421,4 +441,5 @@ struct TDataSink {
   17: optional TSplitDataStreamSink split_stream_sink
   18: optional TDataSinkExt ext
   19: optional TPaimonTableSink paimon_table_sink
+  20: optional TDeltaLakeTableSink delta_lake_table_sink
 }

@@ -917,6 +917,7 @@ bool FragmentExecutor::is_final_sink_type(TDataSinkType::type type) {
     case TDataSinkType::ICEBERG_DELETE_SINK:
     case TDataSinkType::ICEBERG_ROW_DELTA_SINK:
     case TDataSinkType::HIVE_TABLE_SINK:
+    case TDataSinkType::DELTA_LAKE_TABLE_SINK:
     case TDataSinkType::PAIMON_TABLE_SINK:
     case TDataSinkType::TABLE_FUNCTION_TABLE_SINK:
     case TDataSinkType::EXPORT_SINK:
