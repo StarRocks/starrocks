@@ -30,6 +30,7 @@ import com.starrocks.common.Config;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReport;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.AstVisitorExtendInterface;
 import com.starrocks.sql.ast.BackupStmt;
@@ -83,10 +84,10 @@ public class BackupRestoreAnalyzer {
 
                 if (backupStmt.allExternalCatalog()) {
                     backupStmt.getExternalCatalogRefs().clear();
-                    // get all catalog from CatalogMgr
+                    // get all catalog from CatalogMgr, except the hidden ones that belong to resources
                     backupStmt.getExternalCatalogRefs().addAll(
                             GlobalStateMgr.getCurrentState().getCatalogMgr().getCatalogs().keySet()
-                                    .stream().filter(x -> !x.equalsIgnoreCase(InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME))
+                                    .stream().filter(CatalogMgr::isExternalCatalog)
                                     .map(x -> new CatalogRef(x)).collect(Collectors.toList()));
                 }
 
@@ -197,6 +198,11 @@ public class BackupRestoreAnalyzer {
                 if (catalogName.equalsIgnoreCase(InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME)) {
                     ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
                             "Do not support Backup/Restore the entire default catalog");
+                }
+
+                if (CatalogMgr.ResourceMappingCatalog.isResourceMappingCatalog(catalogName)) {
+                    ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
+                            "Can not back up catalog " + catalogName + ", it belongs to an external resource");
                 }
 
                 if (!GlobalStateMgr.getCurrentState().getCatalogMgr().catalogExists(catalogName)) {
