@@ -219,9 +219,7 @@ Status KeyValueMerger::create_table_builder() {
     ASSIGN_OR_RETURN(auto wf, fs::new_writable_file(wopts, location));
     sstable::Options options;
     std::unique_ptr<sstable::FilterPolicy> filter_policy;
-    // The output of a base-level merge becomes the base fileset, which holds most keys of the tablet.
-    const int bits_per_key = _merge_base_level ? config::pk_index_base_sstable_bloom_filter_bits_per_key : 10;
-    filter_policy.reset(const_cast<sstable::FilterPolicy*>(sstable::NewBloomFilterPolicy(bits_per_key)));
+    filter_policy.reset(const_cast<sstable::FilterPolicy*>(sstable::NewBloomFilterPolicy(_bloom_filter_bits_per_key)));
     options.filter_policy = filter_policy.get();
     options.index_block_restart_interval = config::pk_index_sstable_index_block_restart_interval;
     std::unique_ptr<sstable::TableBuilder> table_builder = std::make_unique<sstable::TableBuilder>(options, wf.get());
