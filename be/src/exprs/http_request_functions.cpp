@@ -222,11 +222,13 @@ bool is_valid_json(const std::string& s) {
     char first = s[i];
     if (first != '{' && first != '[') return false;
 
-    // Use simdjson for proper validation
-    simdjson::ondemand::parser parser;
+    // Validate the whole document. The on-demand parser only indexes the document and parses values
+    // lazily, so iterate() accepts malformed values ({"a": }), unclosed documents and trailing content.
+    // Such a body would be embedded as-is and make the returned string invalid JSON, or let the remote
+    // server append sibling keys such as a second "status". The DOM parser rejects all of them.
+    simdjson::dom::parser parser;
     simdjson::padded_string padded(s);
-    auto result = parser.iterate(padded);
-    return result.error() == simdjson::SUCCESS;
+    return parser.parse(padded).error() == simdjson::SUCCESS;
 }
 
 // Helper function: Build JSON response string
