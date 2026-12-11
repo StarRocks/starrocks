@@ -25,6 +25,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonParser;
 import com.starrocks.common.Config;
 import com.starrocks.common.util.DateUtils;
+import com.starrocks.common.util.SqlUtils;
 import com.starrocks.qe.SimpleExecutor;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.Expr2SQLPrinter;
@@ -115,6 +116,10 @@ class SQLPlanGlobalStorage implements SQLPlanStorage {
         hasInit = true;
     }
 
+    private static String quote(String value) {
+        return "'" + SqlUtils.escapeSqlString(value) + "'";
+    }
+
     protected Optional<String> generateQuerySql(Expr where) {
         String sql = QUERY_SQL;
         if (where != null) {
@@ -173,13 +178,13 @@ class SQLPlanGlobalStorage implements SQLPlanStorage {
                 List<String> values = Lists.newArrayList();
                 values.add(String.valueOf(plan.getId()));
                 values.add(plan.isEnable() ? "true" : "false");
-                values.add("'" + plan.getBindSql() + "'");
-                values.add("'" + plan.getBindSqlDigest() + "'");
+                values.add(quote(plan.getBindSql()));
+                values.add(quote(plan.getBindSqlDigest()));
                 values.add(String.valueOf(plan.getBindSqlHash()));
-                values.add("'" + plan.getPlanSql() + "'");
+                values.add(quote(plan.getPlanSql()));
                 values.add(String.valueOf(plan.getCosts()));
                 values.add(String.valueOf(plan.getQueryMs()));
-                values.add("'" + plan.getSource() + "'");
+                values.add(quote(plan.getSource()));
                 values.add("'" + DateUtils.formatDateTimeUnix(plan.getUpdateTime()) + "'");
                 sb.append("(").append(String.join(",", values)).append("),");
             }
@@ -327,10 +332,10 @@ class SQLPlanGlobalStorage implements SQLPlanStorage {
         StringBuilder sql = new StringBuilder(QUERY_SQL);
         sql.append("WHERE ");
         sql.append("source = ");
-        sql.append("'").append(source).append("'");
+        sql.append(quote(source));
 
         sql.append(" and bind_sql_digest IN (");
-        sqlDigest.forEach(digest -> sql.append("'").append(digest).append("',"));
+        sqlDigest.forEach(digest -> sql.append(quote(digest)).append(","));
         sql.setLength(sql.length() - 1);
         sql.append(")");
 
