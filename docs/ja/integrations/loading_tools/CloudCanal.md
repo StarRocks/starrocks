@@ -9,30 +9,28 @@ products: [oss, enterprise, anywhere]
 
 ## Introduction
 
-BladePipe は、**リアルタイムのエンドツーエンドデータレプリケーションツール**であり、**30以上**のデータベース、メッセージキュー、検索エンジン、キャッシングシステム、リアルタイムデータウェアハウス、データレイクなどの間で、**超低レイテンシー**でデータを移動します。効率性、安定性、スケーラビリティ、多様なデータベースエンジンとの互換性、ワンストップ管理、強化されたセキュリティ、複雑なデータ変換を特徴としています。BladePipe はデータサイロを解消し、データの価値を高めます。
+BladePipe は、**リアルタイムのエンドツーエンドデータレプリケーションツール**であり、**60以上**のデータベース、メッセージキュー、検索エンジン、キャッシングシステム、リアルタイムデータウェアハウス、データレイクなどの間で、**超低レイテンシー**でデータを移動します。効率性、安定性、スケーラビリティ、多様なデータベースエンジンとの互換性、ワンストップ管理、強化されたセキュリティ、複雑なデータ変換を特徴としています。BladePipe はデータサイロを解消し、データの価値を高めます。
 
 ![image.png](../../_assets/3.11-1.png)
 
 ## Features
 
-BladePipe は視覚化された管理インターフェースを提供し、**スキーマ移行、データ移行、同期、検証と修正**などを実現する DataJob を簡単に作成できます。さらに、パラメータ設定によってより詳細でカスタマイズされた設定をサポートします。現在、BladePipe は以下のソース DataSource から StarRocks へのデータ移動をサポートしています。
+BladePipe は、さまざまなデータソースから StarRocks へデータを移行または同期するためのビジュアルインターフェースを提供します。対応するソースには、以下が含まれます。
 
-| Source DataSource           | Schema Migration | Data Migration | Data Sync | Verification & Correction |
-| --------------------------- | ---------------- | -------------- | --------- | ------------------------- |
-| MySQL/MariaDB/AuroraMySQL   | Yes              | Yes            | Yes       | Yes                       |
-| Oracle                      | Yes              | Yes            | Yes       | Yes                       |
-| PostgreSQL/AuroraPostgreSQL | Yes              | Yes            | Yes       | Yes                       |
-| SQL Server                  | Yes              | Yes            | Yes       | Yes                       |
-| Kafka                       | No               | No             | Yes       | No                        |
-| AutoMQ                      | No               | No             | Yes       | No                        |
-| TiDB                        | Yes              | Yes            | Yes       | Yes                       |
-| Hana                        | Yes              | Yes            | Yes       | Yes                       |
-| PolarDB for MySQL           | Yes              | Yes            | Yes       | Yes                       |
-| Db2                         | Yes              | Yes            | Yes       | Yes                       |
+| データソースのカテゴリ | ソースの例 |
+| --- | --- |
+| リレーショナルデータベース | MySQL、MariaDB、Oracle、PostgreSQL、SQL Server、Db2、SAP HANA |
+| 分散データベースおよび中国製データベース | TiDB、OceanBase（MySQL モード）、PolarDB-X、Dameng、KingbaseES、Vastbase |
+| クラウドデータベース | Aurora MySQL/PostgreSQL、PolarDB MySQL/PostgreSQL、TDSQL MySQL/PostgreSQL、TDSQL-C MySQL、Google Cloud Spanner |
+| NoSQL データベース | MongoDB、AWS DynamoDB |
+| メッセージングシステム | Kafka、AutoMQ、Amazon MSK |
+| 分析用データベース | ClickHouse、StarRocks |
 
 :::info
 
-サポートされている機能とパラメータ設定の詳細については、[BladePipe Connections](https://www.bladepipe.com/docs/dataMigrationAndSync/connection/mysql2/?target=StarRocks) を参照してください。
+サポートされる機能は接続ごとに異なり、スキーマ移行、全量データ移行、増分同期、データの検証と修正などがあります。
+
+対応するソースの一覧、サポートされる機能、および制限事項については、[BladePipe の接続ドキュメント](https://www.bladepipe.com/docs/dataMigrationAndSync/connection/mysql-to-starrocks/) を参照してください。
 
 :::
 
@@ -46,7 +44,7 @@ MySQL インスタンスを例にとり、MySQL から StarRocks へのデータ
 
 ### Add DataSources
 
-1. [BladePipe Cloud](https://cloud.bladepipe.com/) にログインします。**DataSource** > **Add DataSource** をクリックします。
+1. BladePipe コンソールにログインします。**DataSource** > **Add DataSource** をクリックします。
 2. **StarRocks** を **Type** として選択し、セットアップフォームに記入します。
    - **Client Address**：MySQL クライアントに提供される StarRocks のポート。BladePipe はこれを介してデータベースのメタデータをクエリします。
    - **Account**: StarRocks データベースのユーザー名。StarRocks にデータを書き込むには INSERT 権限が必要です。[GRANT](../../sql-reference/sql-statements/account-management/GRANT.md) に記載された指示に従って、データベースユーザーに INSERT 権限を付与してください。
@@ -86,4 +84,4 @@ MySQL インスタンスを例にとり、MySQL から StarRocks へのデータ
    - **Full Data**: ソーステーブルの既存のすべてのデータがターゲットインスタンスに完全に移行されます。
    - **Incremental**: 継続的なデータ変更がターゲットインスタンスに継続的に同期されます（レイテンシーは1分未満）。
 
-![image.png](../../_assets/3.11-8.png)
+   ![image.png](../../_assets/3.11-8.png)
