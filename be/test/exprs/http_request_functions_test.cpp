@@ -1563,8 +1563,8 @@ TEST_F(HttpRequestIntegrationTest, PostEchoBody) {
 // A header value with CR/LF is rejected and no request is sent
 TEST_F(HttpRequestIntegrationTest, HeaderInjectionRejected) {
     // "\r\n" below is a JSON escape that decodes to CR LF
-    auto columns = make_columns(s_integ_base_url + "/headers", "GET", "",
-                                R"({"X-Custom": "a\r\nAuthorization: injected"})");
+    auto columns =
+            make_columns(s_integ_base_url + "/headers", "GET", "", R"({"X-Custom": "a\r\nAuthorization: injected"})");
     auto result = HttpRequestFunctions::http_request(_ctx.get(), columns);
     ASSERT_TRUE(result.ok());
     ASSERT_FALSE(result.value()->is_null(0));
