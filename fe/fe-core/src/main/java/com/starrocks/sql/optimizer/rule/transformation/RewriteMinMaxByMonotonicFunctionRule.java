@@ -29,6 +29,7 @@ import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.base.ColumnIdentifier;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
+import com.starrocks.sql.optimizer.base.ColumnRefSet;
 import com.starrocks.sql.optimizer.operator.OperatorType;
 import com.starrocks.sql.optimizer.operator.Projection;
 import com.starrocks.sql.optimizer.operator.logical.LogicalAggregationOperator;
@@ -40,6 +41,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.OperatorFunctionChecker;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.rewrite.ReplaceColumnRefRewriter;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorFunctions;
 import com.starrocks.sql.optimizer.rule.RuleType;
 import com.starrocks.sql.optimizer.statistics.IMinMaxStatsMgr;
@@ -47,10 +49,12 @@ import com.starrocks.sql.optimizer.statistics.StatsVersion;
 import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.type.Type;
 
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Rewrite MIN(f(col)) -> f(MIN(col)) and MAX(f(col)) -> f(MAX(col)) when f is monotonic and safe.
@@ -144,6 +148,8 @@ public class RewriteMinMaxByMonotonicFunctionRule extends TransformationRule {
         // Collect rewritten outputs and their reapplied expressions first.
         Map<ColumnRefOperator, ScalarOperator> rewrittenPostProj = Maps.newHashMap();
         Map<ColumnRefOperator, ScalarOperator> postProj = Maps.newHashMap();
+        // Pre-agg columns f(x) whose min/max got rewritten: the new aggregation may no longer read them.
+        Set<ColumnRefOperator> rewrittenProjectedRefs = new HashSet<>();
 
         boolean rewroteAny = false;
 
@@ -208,6 +214,7 @@ public class RewriteMinMaxByMonotonicFunctionRule extends TransformationRule {
                 continue;
             }
             rewrittenPostProj.put(outAggRef, reapplied);
+            rewrittenProjectedRefs.add(projectedRef);
             rewroteAny = true;
         }
 
@@ -215,16 +222,30 @@ public class RewriteMinMaxByMonotonicFunctionRule extends TransformationRule {
             return Lists.newArrayList();
         }
 
-        // Preserve existing projection entries for outputs that were not rewritten
-        if (agg.getProjection() != null && agg.getProjection().getColumnRefMap() != null) {
-            for (Map.Entry<ColumnRefOperator, ScalarOperator> e : agg.getProjection().getColumnRefMap().entrySet()) {
-                if (!rewrittenPostProj.containsKey(e.getKey())) {
-                    postProj.put(e.getKey(), e.getValue());
-                }
-            }
+        // Stop computing f(x) for every row when nothing reads it any more: the aggregation only reads its
+        // grouping keys, partition columns and the arguments of its aggregate functions.
+        ColumnRefSet aggInputs = new ColumnRefSet(agg.getGroupingKeys());
+        if (agg.getPartitionByColumns() != null) {
+            aggInputs.union(agg.getPartitionByColumns());
         }
-        // Add rewritten outputs
-        postProj.putAll(rewrittenPostProj);
+        newAggs.values().forEach(call -> aggInputs.union(call.getUsedColumns()));
+        rewrittenProjectedRefs.stream().filter(ref -> !aggInputs.contains(ref)).forEach(newPreProj::remove);
+
+        // The rewritten outputs are no longer produced by the aggregation itself, only by its projection, and a
+        // projection is evaluated over the output of the aggregation. So an existing projection keeps its outputs,
+        // but every expression of it that reads a rewritten output must read f(new min/max) instead.
+        if (agg.getProjection() != null) {
+            ReplaceColumnRefRewriter rewriter = new ReplaceColumnRefRewriter(rewrittenPostProj);
+            for (Map.Entry<ColumnRefOperator, ScalarOperator> e : agg.getProjection().getColumnRefMap().entrySet()) {
+                postProj.put(e.getKey(), rewriter.rewrite(e.getValue()));
+            }
+        } else {
+            // Without a projection the aggregation outputs its grouping keys and aggregations: keep exactly those.
+            agg.getGroupingKeys().forEach(key -> postProj.put(key, key));
+            agg.getAggregations().keySet().stream().filter(ref -> !rewrittenPostProj.containsKey(ref))
+                    .forEach(ref -> postProj.put(ref, ref));
+            postProj.putAll(rewrittenPostProj);
+        }
 
         // Build the new expression
         LogicalOlapScanOperator newScan =
