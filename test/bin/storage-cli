@@ -93,7 +93,7 @@ def _main_local(cmd, args):
             os.makedirs(_local_path(path), exist_ok=True)
         return 0
     if cmd == "rm":
-        return _run(["rm", "-rf"] + [_local_path(path) for path in _paths(args)])
+        return _run(["rm", "-rf"] + [_local_path(path) for path in _paths(args)], quiet=True)
     if cmd == "cp":
         raw = _paths(args)
         if _is_recursive(args) and include and len(raw) >= 2:
@@ -108,7 +108,7 @@ def _main_local(cmd, args):
             for path in matched:
                 target = os.path.join(dst, os.path.relpath(path, src))
                 os.makedirs(os.path.dirname(target), exist_ok=True)
-                rc = _run(["cp", "-f", path, target])
+                rc = _run(["cp", "-f", path, target], quiet=True)
                 if rc != 0:
                     return rc
             return 0
@@ -123,7 +123,7 @@ def _main_local(cmd, args):
         argv = ["cp", "-f"]
         if _is_recursive(args):
             argv.append("-r")
-        return _run(argv + paths)
+        return _run(argv + paths, quiet=True)
     if cmd == "cat":
         for path in _paths(args):
             return _run(["cat", _local_path(path)])
@@ -160,10 +160,10 @@ def _main_mc(cmd, args):
                 return rc
         return 0
     if cmd == "rm":
-        argv = ["mc", "rm"]
+        argv = ["mc", "rm", "--quiet"]
         if _is_recursive(args):
             argv.append("--recursive")
-        return _run(argv + ["--force"] + paths, env=env)
+        return _run(argv + ["--force"] + paths, env=env, quiet=True)
     if cmd == "cp":
         if _is_recursive(args) and include and len(raw_paths) >= 2 and not raw_paths[0].startswith("s3://"):
             # `mc cp` has no --include; copy the matching files from a local
@@ -176,14 +176,15 @@ def _main_mc(cmd, args):
                 return _die("storage-cli: --include matched nothing under %s" % raw_paths[0])
             for path in matched:
                 rel = os.path.relpath(path, raw_paths[0])
-                rc = _run(["mc", "cp", path, paths[1].rstrip("/") + "/" + rel], env=env)
+                rc = _run(["mc", "cp", "--quiet", path, paths[1].rstrip("/") + "/" + rel],
+                          env=env, quiet=True)
                 if rc != 0:
                     return rc
             return 0
-        argv = ["mc", "cp"]
+        argv = ["mc", "cp", "--quiet"]
         if _is_recursive(args):
             argv.append("--recursive")
-        return _run(argv + paths, env=env)
+        return _run(argv + paths, env=env, quiet=True)
     if cmd == "cat":
         if not paths:
             return _die("storage-cli: cat needs a path")
@@ -212,24 +213,25 @@ def _main_aws(cmd, args):
                 base + ["s3api", "put-object", "--bucket", bucket, "--key", key.rstrip("/") + "/",
                         "--body", "/dev/null"],
                 env=env,
+                quiet=True,
             )
             if rc != 0:
                 return rc
         return 0
     if cmd == "rm":
-        argv = base + ["s3", "rm"] + _paths(args)
+        argv = base + ["s3", "rm", "--quiet"] + _paths(args)
         if _is_recursive(args):
             argv.append("--recursive")
-        return _run(argv, env=env)
+        return _run(argv, env=env, quiet=True)
     if cmd == "cp":
-        argv = base + ["s3", "cp"] + _paths(args)
+        argv = base + ["s3", "cp", "--quiet"] + _paths(args)
         if _is_recursive(args):
             argv.append("--recursive")
         if include:
             argv += ["--exclude", "*"]
             for pattern in include:
                 argv += ["--include", pattern]
-        return _run(argv, env=env)
+        return _run(argv, env=env, quiet=True)
     if cmd == "cat":
         paths = _paths(args)
         if not paths:
