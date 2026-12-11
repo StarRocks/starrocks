@@ -1,0 +1,17 @@
+-- name: test_pivot_distinct_measure
+-- PIVOT rebuilt its measure from the function name and the first argument, so count(DISTINCT g) became count(g) and
+-- sum(DISTINCT g) became sum(g); arguments after the first were dropped too. A later argument is kept when it is
+-- a constant and rejected when it reads a column.
+create database db_${uuid0};
+use db_${uuid0};
+create table t_pivot (id int, g int, p int) duplicate key(id) distributed by hash(id) buckets 1 properties ("replication_num" = "1");
+insert into t_pivot values (1, 1, 0), (2, 1, 0), (3, 2, 0), (4, 1, 1), (5, 1, 1), (6, 1, 1);
+select * from (select g, p from t_pivot) t pivot (count(distinct g) for p in (0, 1));
+select * from (select g, p from t_pivot) t pivot (sum(distinct g) for p in (0, 1));
+select * from (select g, p from t_pivot) t pivot (count(g) for p in (0, 1));
+select count(distinct case when p = 0 then g end), count(distinct case when p = 1 then g end) from t_pivot;
+select * from (select g, p from t_pivot) t pivot (count(distinct g) as c, sum(g) as s for p in (0, 1));
+select * from (select g, p from t_pivot) t pivot (percentile_approx(g, 0.99) for p in (0, 1));
+-- a later argument reading a column would see the rows of every pivot value
+select * from (select id, g, p from t_pivot) t pivot (max_by(g, id) for p in (0, 1));
+drop database db_${uuid0} force;
