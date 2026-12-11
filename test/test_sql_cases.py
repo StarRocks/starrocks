@@ -139,9 +139,9 @@ class TestSQLCases(sr_sql_lib.StarrocksSQLApiLib):
 
         log.info("[TearDown begin]: %s" % self.case_info.name)
 
-        # run custom cleanup (always, unless the case was skipped for want of a second FE)
+        # run the case's CLEANUP as _init_data left it, unless the case was skipped for want of a second FE
         try:
-            self.run_case_cleanup(getattr(self.case_info, "cleanup", None))
+            self.run_case_cleanup(self.case_cleanup)
         except Exception as e:
             log.warning(f"cleanup error: {e}")
 
@@ -178,6 +178,7 @@ class TestSQLCases(sr_sql_lib.StarrocksSQLApiLib):
     def _init_data(self, sql_list: List) -> List:
         self.db = list()
         self.resource = list()
+        self.case_cleanup = list()
 
         sql_list = self._replace_uuid_variables(sql_list)
 
@@ -213,6 +214,8 @@ class TestSQLCases(sr_sql_lib.StarrocksSQLApiLib):
                             self.resource.append(resource_name)
             elif isinstance(sql, dict) and sql.get("type", "") == CLEANUP_FLAG:
                 tools.assert_in("cmd", sql, "CLEANUP STATEMENT FORMAT ERROR!")
+                # tearDown runs these: they carry the uuids this run gave the case's other statements.
+                self.case_cleanup.extend(sql["cmd"])
                 for each_cmd in sql["cmd"]:
                     db_name = self._get_db_name(each_cmd)
                     if len(db_name) > 0:
