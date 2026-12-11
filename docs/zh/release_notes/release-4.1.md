@@ -1,6 +1,6 @@
 ---
 displayed_sidebar: docs
-description: "StarRocks 4.1 版本发布说明：多租户基于范围的 tablet 自动拆分、大容量 tablet 支持（单个 tablet 不超过 50 GB）、用于……的 Fast Schema Evolution V2"
+description: "StarRocks 4.1 版本发布说明：多租户基于范围的 tablet 自动拆分、大容量 tablet 支持（100 GB 目标）、用于……的 Fast Schema Evolution V2"
 products: [oss]
 ---
 
@@ -1173,7 +1173,7 @@ products: [oss]
 
 - **大容量 tablet 支持（第一阶段）**
 
-  使存算分离集群能够支持每个 tablet 承载更多数据。建议单个 tablet 不超过 50 GB，参见 [v4.1 存算分离建表最佳实践](../best_practices/table_design_v41.md)。第一阶段在整个导入、主键更新以及 Compaction 流程中引入了 tablet 内部并行能力，使单个 Lake tablet 在数据量增长时不再成为单线程瓶颈。改进内容包括：单个 tablet 内的并行 Compaction（支持 segment 级别拆分）、Lake 导入场景下 MemTable 的并行终结、刷写与合并（包括导入落盘路径）、tablet 内部的并行发布以及主键表的并行条件更新，以及针对 cloud 原生主键索引的范围拆分 / 并行 / 分层 Compaction（支持远端存储映射文件）。这些改进共同大幅降低了大 tablet 工作负载下的导入内存开销、Compaction 放大以及 FE 元数据压力。[#66424](https://github.com/StarRocks/starrocks/pull/66424) [#66522](https://github.com/StarRocks/starrocks/pull/66522) [#66778](https://github.com/StarRocks/starrocks/pull/66778) [#66586](https://github.com/StarRocks/starrocks/pull/66586) [#67432](https://github.com/StarRocks/starrocks/pull/67432) [#67478](https://github.com/StarRocks/starrocks/pull/67478) [#67554](https://github.com/StarRocks/starrocks/pull/67554) [#66796](https://github.com/StarRocks/starrocks/pull/66796) [#67392](https://github.com/StarRocks/starrocks/pull/67392) [#67878](https://github.com/StarRocks/starrocks/pull/67878) [#65908](https://github.com/StarRocks/starrocks/pull/65908) [#68677](https://github.com/StarRocks/starrocks/pull/68677) [#68123](https://github.com/StarRocks/starrocks/pull/68123) [#69865](https://github.com/StarRocks/starrocks/pull/69865)
+  使存算分离集群能够支持每个 tablet 承载更多数据，长期目标为每个 tablet 达到 100 GB。第一阶段在整个导入、主键更新以及 Compaction 流程中引入了 tablet 内部并行能力，使单个 Lake tablet 在数据量增长时不再成为单线程瓶颈。改进内容包括：单个 tablet 内的并行 Compaction（支持 segment 级别拆分）、Lake 导入场景下 MemTable 的并行终结、刷写与合并（包括导入落盘路径）、tablet 内部的并行发布以及主键表的并行条件更新，以及针对 cloud 原生主键索引的范围拆分 / 并行 / 分层 Compaction（支持远端存储映射文件）。这些改进共同大幅降低了大 tablet 工作负载下的导入内存开销、Compaction 放大以及 FE 元数据压力。[#66424](https://github.com/StarRocks/starrocks/pull/66424) [#66522](https://github.com/StarRocks/starrocks/pull/66522) [#66778](https://github.com/StarRocks/starrocks/pull/66778) [#66586](https://github.com/StarRocks/starrocks/pull/66586) [#67432](https://github.com/StarRocks/starrocks/pull/67432) [#67478](https://github.com/StarRocks/starrocks/pull/67478) [#67554](https://github.com/StarRocks/starrocks/pull/67554) [#66796](https://github.com/StarRocks/starrocks/pull/66796) [#67392](https://github.com/StarRocks/starrocks/pull/67392) [#67878](https://github.com/StarRocks/starrocks/pull/67878) [#65908](https://github.com/StarRocks/starrocks/pull/65908) [#68677](https://github.com/StarRocks/starrocks/pull/68677) [#68123](https://github.com/StarRocks/starrocks/pull/68123) [#69865](https://github.com/StarRocks/starrocks/pull/69865)
 
 - **快速 schema change V2**
 
