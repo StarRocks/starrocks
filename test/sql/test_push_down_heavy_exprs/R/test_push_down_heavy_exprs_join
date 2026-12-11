@@ -16,6 +16,9 @@ insert into t_clients values (sha2('AB', 256), 1), (sha2('AB', 256), 2), (sha2('
 set push_down_heavy_exprs = true;
 -- result:
 -- !result
+set cbo_enable_low_cardinality_optimize = false;
+-- result:
+-- !result
 with b as (
     select sha2(concat(regexp_replace(ifnull(lastName, ''), '[[:space:]]+', '')), 256) hash
     from buyers
@@ -60,6 +63,24 @@ select count(*) from b inner join [broadcast] t_clients using (hash) where statu
 -- result:
 0
 -- !result
+create table t_many (hash varchar(256))
+distributed by hash(hash) buckets 1 properties("replication_num"="1");
+-- result:
+-- !result
+insert into t_many select sha2(cast(g as varchar), 256) from table(generate_series(1, 5000)) t(g);
+-- result:
+-- !result
+insert into t_many values (sha2('AB', 256));
+-- result:
+-- !result
+with b as (
+    select buyerId, sha2(regexp_replace(lastName, '[[:space:]]+', ''), 256) hash
+    from buyers
+)
+select b.buyerId from b inner join [broadcast] t_many using (hash) order by b.buyerId;
+-- result:
+1
+-- !result
 set push_down_heavy_exprs = false;
 -- result:
 -- !result
@@ -78,5 +99,8 @@ drop table buyers;
 -- result:
 -- !result
 drop table t_clients;
+-- result:
+-- !result
+drop table t_many;
 -- result:
 -- !result
