@@ -14,12 +14,19 @@
 
 package com.starrocks.planner;
 
+import com.starrocks.catalog.MaterializedView;
+import com.starrocks.catalog.MvRefreshArbiter;
+import com.starrocks.catalog.MvUpdateInfo;
+import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.mv.MVTimelinessArbiter;
 import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.utframe.UtFrameUtils;
+import mockit.Mock;
+import mockit.MockUp;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -105,6 +112,36 @@ class MaterializedViewTextMatchPartialViewRewriteTest extends MaterializedViewTe
         assertContains(planAndTrace.second, "TEXT_BASED_REWRITE: text matched with " + ROW_MV_NAME,
                 "try VIEW_BASED_MV_REWRITE", "[" + COUNT_MV_NAME + "] Rewrite Succeed");
         assertNotContains(planAndTrace.second, "TEXT_BASED_REWRITE: text matched with " + COUNT_MV_NAME);
+    }
+
+    @Test
+    void compensatedAggregatePreservesViewRewrite() throws Exception {
+        String aggregate = "SELECT d, SUM(v) + 1 AS s FROM tm_sum_t GROUP BY d";
+        starRocksAssert.withTable("CREATE TABLE tm_sum_t (d DATE, v BIGINT) DUPLICATE KEY(d)"
+                + " PARTITION BY RANGE(d) (PARTITION p1 VALUES LESS THAN ('2024-01-02'),"
+                + " PARTITION p2 VALUES LESS THAN ('2024-01-03'))"
+                + " DISTRIBUTED BY HASH(d) BUCKETS 1 PROPERTIES ('replication_num'='1')");
+        starRocksAssert.updateTablePartitionVersion(MATERIALIZED_DB_NAME, "tm_sum_t", 2);
+        starRocksAssert.withRefreshedMaterializedView("CREATE MATERIALIZED VIEW tm_sum_mv PARTITION BY d"
+                + " DISTRIBUTED BY RANDOM REFRESH MANUAL AS " + aggregate);
+        UtFrameUtils.setPartitionVersion(
+                ((OlapTable) getTable(MATERIALIZED_DB_NAME, "tm_sum_t")).getPartition("p2"), 3);
+        // Use real freshness checks for this MV instead of the fixture's always-fresh mock.
+        new MockUp<MvRefreshArbiter>() {
+            @Mock
+            public MvUpdateInfo getMVTimelinessUpdateInfo(MaterializedView mv,
+                    MVTimelinessArbiter.QueryRewriteParams params) throws Exception {
+                return mv.getName().equals("tm_sum_mv")
+                        ? MvRefreshArbiter.buildMVTimelinessArbiter(mv, params)
+                                .getMVTimelinessUpdateInfo(mv.getTableProperty().getQueryRewriteConsistencyMode())
+                        : MvUpdateInfo.noRefresh(mv);
+            }
+        };
+        String query = "SELECT a.s, c.total FROM (" + aggregate + ") a"
+                + " CROSS JOIN (SELECT COUNT(*) + 1 AS total FROM " + VIEW_NAME + ") c";
+        Pair<ExecPlan, String> result = UtFrameUtils.getFragmentPlanWithTrace(connectContext, query, "MV").second;
+        assertContains(result.second, "TEXT_BASED_REWRITE: text matched with tm_sum_mv", "compensate it with union rewrite");
+        assertContains(result.first.getExplainString(TExplainLevel.NORMAL), "TABLE: tm_sum_mv", "TABLE: " + COUNT_MV_NAME);
     }
 
     private void assertBothMvScans(ExecPlan execPlan) {
