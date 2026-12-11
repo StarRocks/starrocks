@@ -530,6 +530,8 @@ protected:
     bool _is_passthrough = false;
     bool _is_pending_reset_state = false;
     Filter _streaming_selection;
+    // row indexes selected by _streaming_selection, see _filter_columns_by_streaming_selection()
+    std::vector<uint32_t> _streaming_selection_indexes;
 
     // Agg functions whose state keeps only the first value it sees (AggregateFunction::is_first_value_only, e.g.
     // any_value). While there is one, build_hash_map marks the rows that created a group in `_new_group_selection`
@@ -630,6 +632,9 @@ protected:
 
     void _reset_exprs();
     Status _evaluate_group_by_exprs(Chunk* chunk);
+    // Replaces the group-by columns and the evaluated argument columns by new columns holding only the rows selected
+    // by _streaming_selection (rows passed through by streaming pre-aggregation); never changes them in place.
+    void _filter_columns_by_streaming_selection(size_t num_input_rows);
 
     // Choose different agg hash map/set by different group by column's count, type, nullable
     template <typename HashVariantType>

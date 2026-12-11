@@ -1,0 +1,425 @@
+-- name: test_agg_input_column_sharing @sequential
+CREATE TABLE t1 (
+    id INT NOT NULL,
+    k1 INT NOT NULL,
+    v1 VARCHAR(20) NULL,
+    v2 VARCHAR(64) NULL,
+    v3 INT NULL
+)
+DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 3
+PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t1 SELECT generate_series, (generate_series * 7919) % 20000, if(generate_series % 7 = 0, NULL, concat('s', (generate_series * 31) % 9000)), if(generate_series % 11 = 0, NULL, concat('n', (generate_series * 13) % 15000)), if(generate_series % 5 = 0, NULL, generate_series % 1000) FROM TABLE(generate_series(1, 50000));
+-- result:
+-- !result
+CREATE TABLE t2 (
+    k1 INT NOT NULL,
+    v1 HLL HLL_UNION,
+    v2 BITMAP BITMAP_UNION,
+    v3 PERCENTILE PERCENTILE_UNION
+)
+AGGREGATE KEY(k1)
+DISTRIBUTED BY HASH(k1) BUCKETS 3
+PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t2 SELECT k1, hll_hash(v1), to_bitmap(id), percentile_hash(cast(id % 1000 AS DOUBLE)) FROM t1 WHERE id % 3 = 0;
+-- result:
+-- !result
+INSERT INTO t2 SELECT k1, hll_hash(v1), to_bitmap(id), percentile_hash(cast(id % 1000 AS DOUBLE)) FROM t1 WHERE id % 3 = 1;
+-- result:
+-- !result
+INSERT INTO t2 SELECT k1, hll_hash(v1), to_bitmap(id), percentile_hash(cast(id % 1000 AS DOUBLE)) FROM t1 WHERE id % 3 = 2;
+-- result:
+-- !result
+set pipeline_dop = 1;
+-- result:
+-- !result
+set enable_agg_spill_preaggregation = true;
+-- result:
+-- !result
+set new_planner_agg_stage = 1;
+-- result:
+-- !result
+set enable_spill = false;
+-- result:
+-- !result
+select count(*), sum(c), sum(m), sum(h), sum(if(m = k1 and h = 1, 1, 0)) from (select k1, count(k1) c, max(k1) m, hll_union_agg(hll_hash(k1)) h from t1 group by k1) q;
+-- result:
+20000	50000	199990000	20000	20000
+-- !result
+select count(*), sum(c), sum(if(m <=> v1, 1, 0)), sum(murmur_hash3_32(m)) from (select v1, count(v1) c, min(v1) m from t1 group by v1) q;
+-- result:
+9001	42858	9001	127006734239
+-- !result
+select count(*), sum(c), sum(if(m <=> v2 and a <=> v2, 1, 0)), sum(murmur_hash3_32(a)) from (select v2, count(*) c, max(v2) m, any_value(v2) a from t1 group by v2) q;
+-- result:
+15001	50000	15001	-50202350646
+-- !result
+select count(*), sum(h), sum(b), sum(p) from (select k1 % 5000 g, hll_cardinality(hll_union(hll_hash(v1))) h, bitmap_count(bitmap_union(to_bitmap(id))) b, round(percentile_approx(v3, 0.5), 3) p from t1 group by g) q;
+-- result:
+5000	39286	50000	2000000.0
+-- !result
+select count(*), sum(h), sum(b), sum(p) from (select k1 % 7000 g, hll_union_agg(v1) h, bitmap_union_count(v2) b, round(percentile_approx_raw(percentile_union(v3), 0.5), 3) p from t2 group by g) q;
+-- result:
+7000	32181	50000	3496500.0
+-- !result
+select count(*), sum(s), sum(m), sum(n), sum(c), sum(s2), sum(m2), sum(c2) from (select k1, sum(v3) s, max(v3) m, min(v3) n, count(v3) c, sum(x) s2, max(x) m2, count(x) c2 from (select k1, v3, v3 * 2 x from t1) q0 group by k1) q;
+-- result:
+20000	20000000	8000000	8000000	40000	40000000	16000000	40000
+-- !result
+set enable_spill = true;
+-- result:
+-- !result
+set spill_mode = 'force';
+-- result:
+-- !result
+admin enable failpoint 'spill_always_selection_streaming';
+-- result:
+-- !result
+select count(*), sum(c), sum(m), sum(h), sum(if(m = k1 and h = 1, 1, 0)) from (select k1, count(k1) c, max(k1) m, hll_union_agg(hll_hash(k1)) h from t1 group by k1) q;
+-- result:
+20000	50000	199990000	20000	20000
+-- !result
+select count(*), sum(c), sum(if(m <=> v1, 1, 0)), sum(murmur_hash3_32(m)) from (select v1, count(v1) c, min(v1) m from t1 group by v1) q;
+-- result:
+9001	42858	9001	127006734239
+-- !result
+select count(*), sum(c), sum(if(m <=> v2 and a <=> v2, 1, 0)), sum(murmur_hash3_32(a)) from (select v2, count(*) c, max(v2) m, any_value(v2) a from t1 group by v2) q;
+-- result:
+15001	50000	15001	-50202350646
+-- !result
+select count(*), sum(h), sum(b), sum(p) from (select k1 % 5000 g, hll_cardinality(hll_union(hll_hash(v1))) h, bitmap_count(bitmap_union(to_bitmap(id))) b, round(percentile_approx(v3, 0.5), 3) p from t1 group by g) q;
+-- result:
+5000	39286	50000	2000000.0
+-- !result
+select count(*), sum(h), sum(b), sum(p) from (select k1 % 7000 g, hll_union_agg(v1) h, bitmap_union_count(v2) b, round(percentile_approx_raw(percentile_union(v3), 0.5), 3) p from t2 group by g) q;
+-- result:
+7000	32181	50000	3496500.0
+-- !result
+select count(*), sum(s), sum(m), sum(n), sum(c), sum(s2), sum(m2), sum(c2) from (select k1, sum(v3) s, max(v3) m, min(v3) n, count(v3) c, sum(x) s2, max(x) m2, count(x) c2 from (select k1, v3, v3 * 2 x from t1) q0 group by k1) q;
+-- result:
+20000	20000000	8000000	8000000	40000	40000000	16000000	40000
+-- !result
+admin disable failpoint 'spill_always_selection_streaming';
+-- result:
+-- !result
+admin enable failpoint 'spill_always_streaming';
+-- result:
+-- !result
+select count(*), sum(c), sum(m), sum(h), sum(if(m = k1 and h = 1, 1, 0)) from (select k1, count(k1) c, max(k1) m, hll_union_agg(hll_hash(k1)) h from t1 group by k1) q;
+-- result:
+20000	50000	199990000	20000	20000
+-- !result
+select count(*), sum(c), sum(if(m <=> v1, 1, 0)), sum(murmur_hash3_32(m)) from (select v1, count(v1) c, min(v1) m from t1 group by v1) q;
+-- result:
+9001	42858	9001	127006734239
+-- !result
+select count(*), sum(c), sum(if(m <=> v2 and a <=> v2, 1, 0)), sum(murmur_hash3_32(a)) from (select v2, count(*) c, max(v2) m, any_value(v2) a from t1 group by v2) q;
+-- result:
+15001	50000	15001	-50202350646
+-- !result
+select count(*), sum(h), sum(b), sum(p) from (select k1 % 5000 g, hll_cardinality(hll_union(hll_hash(v1))) h, bitmap_count(bitmap_union(to_bitmap(id))) b, round(percentile_approx(v3, 0.5), 3) p from t1 group by g) q;
+-- result:
+5000	39286	50000	2000000.0
+-- !result
+select count(*), sum(h), sum(b), sum(p) from (select k1 % 7000 g, hll_union_agg(v1) h, bitmap_union_count(v2) b, round(percentile_approx_raw(percentile_union(v3), 0.5), 3) p from t2 group by g) q;
+-- result:
+7000	32181	50000	3496500.0
+-- !result
+select count(*), sum(s), sum(m), sum(n), sum(c), sum(s2), sum(m2), sum(c2) from (select k1, sum(v3) s, max(v3) m, min(v3) n, count(v3) c, sum(x) s2, max(x) m2, count(x) c2 from (select k1, v3, v3 * 2 x from t1) q0 group by k1) q;
+-- result:
+20000	20000000	8000000	8000000	40000	40000000	16000000	40000
+-- !result
+admin disable failpoint 'spill_always_streaming';
+-- result:
+-- !result
+set enable_spill = false;
+-- result:
+-- !result
+set new_planner_agg_stage = 2;
+-- result:
+-- !result
+set enable_spill = false;
+-- result:
+-- !result
+select count(*), sum(c), sum(m), sum(h), sum(if(m = k1 and h = 1, 1, 0)) from (select k1, count(k1) c, max(k1) m, hll_union_agg(hll_hash(k1)) h from t1 group by k1) q;
+-- result:
+20000	50000	199990000	20000	20000
+-- !result
+select count(*), sum(c), sum(if(m <=> v1, 1, 0)), sum(murmur_hash3_32(m)) from (select v1, count(v1) c, min(v1) m from t1 group by v1) q;
+-- result:
+9001	42858	9001	127006734239
+-- !result
+select count(*), sum(c), sum(if(m <=> v2 and a <=> v2, 1, 0)), sum(murmur_hash3_32(a)) from (select v2, count(*) c, max(v2) m, any_value(v2) a from t1 group by v2) q;
+-- result:
+15001	50000	15001	-50202350646
+-- !result
+select count(*), sum(h), sum(b), sum(p) from (select k1 % 5000 g, hll_cardinality(hll_union(hll_hash(v1))) h, bitmap_count(bitmap_union(to_bitmap(id))) b, round(percentile_approx(v3, 0.5), 3) p from t1 group by g) q;
+-- result:
+5000	39286	50000	2000000.0
+-- !result
+select count(*), sum(h), sum(b), sum(p) from (select k1 % 7000 g, hll_union_agg(v1) h, bitmap_union_count(v2) b, round(percentile_approx_raw(percentile_union(v3), 0.5), 3) p from t2 group by g) q;
+-- result:
+7000	32181	50000	3496500.0
+-- !result
+select count(*), sum(s), sum(m), sum(n), sum(c), sum(s2), sum(m2), sum(c2) from (select k1, sum(v3) s, max(v3) m, min(v3) n, count(v3) c, sum(x) s2, max(x) m2, count(x) c2 from (select k1, v3, v3 * 2 x from t1) q0 group by k1) q;
+-- result:
+20000	20000000	8000000	8000000	40000	40000000	16000000	40000
+-- !result
+set enable_spill = true;
+-- result:
+-- !result
+set spill_mode = 'force';
+-- result:
+-- !result
+admin enable failpoint 'spill_always_selection_streaming';
+-- result:
+-- !result
+select count(*), sum(c), sum(m), sum(h), sum(if(m = k1 and h = 1, 1, 0)) from (select k1, count(k1) c, max(k1) m, hll_union_agg(hll_hash(k1)) h from t1 group by k1) q;
+-- result:
+20000	50000	199990000	20000	20000
+-- !result
+select count(*), sum(c), sum(if(m <=> v1, 1, 0)), sum(murmur_hash3_32(m)) from (select v1, count(v1) c, min(v1) m from t1 group by v1) q;
+-- result:
+9001	42858	9001	127006734239
+-- !result
+select count(*), sum(c), sum(if(m <=> v2 and a <=> v2, 1, 0)), sum(murmur_hash3_32(a)) from (select v2, count(*) c, max(v2) m, any_value(v2) a from t1 group by v2) q;
+-- result:
+15001	50000	15001	-50202350646
+-- !result
+select count(*), sum(h), sum(b), sum(p) from (select k1 % 5000 g, hll_cardinality(hll_union(hll_hash(v1))) h, bitmap_count(bitmap_union(to_bitmap(id))) b, round(percentile_approx(v3, 0.5), 3) p from t1 group by g) q;
+-- result:
+5000	39286	50000	2000000.0
+-- !result
+select count(*), sum(h), sum(b), sum(p) from (select k1 % 7000 g, hll_union_agg(v1) h, bitmap_union_count(v2) b, round(percentile_approx_raw(percentile_union(v3), 0.5), 3) p from t2 group by g) q;
+-- result:
+7000	32181	50000	3496500.0
+-- !result
+select count(*), sum(s), sum(m), sum(n), sum(c), sum(s2), sum(m2), sum(c2) from (select k1, sum(v3) s, max(v3) m, min(v3) n, count(v3) c, sum(x) s2, max(x) m2, count(x) c2 from (select k1, v3, v3 * 2 x from t1) q0 group by k1) q;
+-- result:
+20000	20000000	8000000	8000000	40000	40000000	16000000	40000
+-- !result
+admin disable failpoint 'spill_always_selection_streaming';
+-- result:
+-- !result
+admin enable failpoint 'spill_always_streaming';
+-- result:
+-- !result
+select count(*), sum(c), sum(m), sum(h), sum(if(m = k1 and h = 1, 1, 0)) from (select k1, count(k1) c, max(k1) m, hll_union_agg(hll_hash(k1)) h from t1 group by k1) q;
+-- result:
+20000	50000	199990000	20000	20000
+-- !result
+select count(*), sum(c), sum(if(m <=> v1, 1, 0)), sum(murmur_hash3_32(m)) from (select v1, count(v1) c, min(v1) m from t1 group by v1) q;
+-- result:
+9001	42858	9001	127006734239
+-- !result
+select count(*), sum(c), sum(if(m <=> v2 and a <=> v2, 1, 0)), sum(murmur_hash3_32(a)) from (select v2, count(*) c, max(v2) m, any_value(v2) a from t1 group by v2) q;
+-- result:
+15001	50000	15001	-50202350646
+-- !result
+select count(*), sum(h), sum(b), sum(p) from (select k1 % 5000 g, hll_cardinality(hll_union(hll_hash(v1))) h, bitmap_count(bitmap_union(to_bitmap(id))) b, round(percentile_approx(v3, 0.5), 3) p from t1 group by g) q;
+-- result:
+5000	39286	50000	2000000.0
+-- !result
+select count(*), sum(h), sum(b), sum(p) from (select k1 % 7000 g, hll_union_agg(v1) h, bitmap_union_count(v2) b, round(percentile_approx_raw(percentile_union(v3), 0.5), 3) p from t2 group by g) q;
+-- result:
+7000	32181	50000	3496500.0
+-- !result
+select count(*), sum(s), sum(m), sum(n), sum(c), sum(s2), sum(m2), sum(c2) from (select k1, sum(v3) s, max(v3) m, min(v3) n, count(v3) c, sum(x) s2, max(x) m2, count(x) c2 from (select k1, v3, v3 * 2 x from t1) q0 group by k1) q;
+-- result:
+20000	20000000	8000000	8000000	40000	40000000	16000000	40000
+-- !result
+admin disable failpoint 'spill_always_streaming';
+-- result:
+-- !result
+set enable_spill = false;
+-- result:
+-- !result
+set streaming_preaggregation_mode = 'force_streaming';
+-- result:
+-- !result
+select count(*), sum(c), sum(m), sum(h), sum(if(m = k1 and h = 1, 1, 0)) from (select k1, count(k1) c, max(k1) m, hll_union_agg(hll_hash(k1)) h from t1 group by k1) q;
+-- result:
+20000	50000	199990000	20000	20000
+-- !result
+select count(*), sum(c), sum(if(m <=> v1, 1, 0)), sum(murmur_hash3_32(m)) from (select v1, count(v1) c, min(v1) m from t1 group by v1) q;
+-- result:
+9001	42858	9001	127006734239
+-- !result
+select count(*), sum(c), sum(if(m <=> v2 and a <=> v2, 1, 0)), sum(murmur_hash3_32(a)) from (select v2, count(*) c, max(v2) m, any_value(v2) a from t1 group by v2) q;
+-- result:
+15001	50000	15001	-50202350646
+-- !result
+select count(*), sum(h), sum(b), sum(p) from (select k1 % 5000 g, hll_cardinality(hll_union(hll_hash(v1))) h, bitmap_count(bitmap_union(to_bitmap(id))) b, round(percentile_approx(v3, 0.5), 3) p from t1 group by g) q;
+-- result:
+5000	39286	50000	2000000.0
+-- !result
+select count(*), sum(h), sum(b), sum(p) from (select k1 % 7000 g, hll_union_agg(v1) h, bitmap_union_count(v2) b, round(percentile_approx_raw(percentile_union(v3), 0.5), 3) p from t2 group by g) q;
+-- result:
+7000	32181	50000	3496500.0
+-- !result
+select count(*), sum(s), sum(m), sum(n), sum(c), sum(s2), sum(m2), sum(c2) from (select k1, sum(v3) s, max(v3) m, min(v3) n, count(v3) c, sum(x) s2, max(x) m2, count(x) c2 from (select k1, v3, v3 * 2 x from t1) q0 group by k1) q;
+-- result:
+20000	20000000	8000000	8000000	40000	40000000	16000000	40000
+-- !result
+set enable_spill = true;
+-- result:
+-- !result
+admin enable failpoint 'spill_always_selection_streaming';
+-- result:
+-- !result
+select count(*), sum(c), sum(m), sum(h), sum(if(m = k1 and h = 1, 1, 0)) from (select k1, count(k1) c, max(k1) m, hll_union_agg(hll_hash(k1)) h from t1 group by k1) q;
+-- result:
+20000	50000	199990000	20000	20000
+-- !result
+select count(*), sum(c), sum(if(m <=> v1, 1, 0)), sum(murmur_hash3_32(m)) from (select v1, count(v1) c, min(v1) m from t1 group by v1) q;
+-- result:
+9001	42858	9001	127006734239
+-- !result
+select count(*), sum(c), sum(if(m <=> v2 and a <=> v2, 1, 0)), sum(murmur_hash3_32(a)) from (select v2, count(*) c, max(v2) m, any_value(v2) a from t1 group by v2) q;
+-- result:
+15001	50000	15001	-50202350646
+-- !result
+select count(*), sum(h), sum(b), sum(p) from (select k1 % 5000 g, hll_cardinality(hll_union(hll_hash(v1))) h, bitmap_count(bitmap_union(to_bitmap(id))) b, round(percentile_approx(v3, 0.5), 3) p from t1 group by g) q;
+-- result:
+5000	39286	50000	2000000.0
+-- !result
+select count(*), sum(h), sum(b), sum(p) from (select k1 % 7000 g, hll_union_agg(v1) h, bitmap_union_count(v2) b, round(percentile_approx_raw(percentile_union(v3), 0.5), 3) p from t2 group by g) q;
+-- result:
+7000	32181	50000	3496500.0
+-- !result
+select count(*), sum(s), sum(m), sum(n), sum(c), sum(s2), sum(m2), sum(c2) from (select k1, sum(v3) s, max(v3) m, min(v3) n, count(v3) c, sum(x) s2, max(x) m2, count(x) c2 from (select k1, v3, v3 * 2 x from t1) q0 group by k1) q;
+-- result:
+20000	20000000	8000000	8000000	40000	40000000	16000000	40000
+-- !result
+admin disable failpoint 'spill_always_selection_streaming';
+-- result:
+-- !result
+set enable_spill = false;
+-- result:
+-- !result
+set streaming_preaggregation_mode = 'auto';
+-- result:
+-- !result
+set new_planner_agg_stage = 0;
+-- result:
+-- !result
+set streaming_preaggregation_mode = 'force_preaggregation';
+-- result:
+-- !result
+select d, count(distinct k1), hll_union_agg(hll_hash(v1)), sum(v3), max(v1) from (select v3 % 10 d, k1, v1, v3 from t1) q group by d order by d;
+-- result:
+None	4000	1812	None	s995
+1	2000	900	2480000	s991
+2	2000	897	2485000	s992
+3	2000	888	2490000	s993
+4	2000	906	2495000	s994
+6	2000	890	2505000	s996
+7	2000	907	2510000	s997
+8	2000	902	2515000	s998
+9	2000	896	2520000	s999
+-- !result
+select count(distinct k1), hll_union_agg(hll_hash(v1)), sum(v3), max(v1) from t1;
+-- result:
+20000	8971	20000000	s999
+-- !result
+set streaming_preaggregation_mode = 'force_streaming';
+-- result:
+-- !result
+set new_planner_agg_stage = 3;
+-- result:
+-- !result
+select d, count(distinct k1), hll_union_agg(hll_hash(v1)), sum(v3), max(v1) from (select v3 % 10 d, k1, v1, v3 from t1) q group by d order by d;
+-- result:
+None	4000	1812	None	s995
+1	2000	900	2480000	s991
+2	2000	897	2485000	s992
+3	2000	888	2490000	s993
+4	2000	906	2495000	s994
+6	2000	890	2505000	s996
+7	2000	907	2510000	s997
+8	2000	902	2515000	s998
+9	2000	896	2520000	s999
+-- !result
+select count(distinct k1), hll_union_agg(hll_hash(v1)), sum(v3), max(v1) from t1;
+-- result:
+20000	8971	20000000	s999
+-- !result
+set new_planner_agg_stage = 4;
+-- result:
+-- !result
+select d, count(distinct k1), hll_union_agg(hll_hash(v1)), sum(v3), max(v1) from (select v3 % 10 d, k1, v1, v3 from t1) q group by d order by d;
+-- result:
+None	4000	1812	None	s995
+1	2000	900	2480000	s991
+2	2000	897	2485000	s992
+3	2000	888	2490000	s993
+4	2000	906	2495000	s994
+6	2000	890	2505000	s996
+7	2000	907	2510000	s997
+8	2000	902	2515000	s998
+9	2000	896	2520000	s999
+-- !result
+select count(distinct k1), hll_union_agg(hll_hash(v1)), sum(v3), max(v1) from t1;
+-- result:
+20000	8971	20000000	s999
+-- !result
+set enable_spill = true;
+-- result:
+-- !result
+admin enable failpoint 'spill_always_selection_streaming';
+-- result:
+-- !result
+set new_planner_agg_stage = 3;
+-- result:
+-- !result
+select d, count(distinct k1), hll_union_agg(hll_hash(v1)), sum(v3), max(v1) from (select v3 % 10 d, k1, v1, v3 from t1) q group by d order by d;
+-- result:
+None	4000	1812	None	s995
+1	2000	900	2480000	s991
+2	2000	897	2485000	s992
+3	2000	888	2490000	s993
+4	2000	906	2495000	s994
+6	2000	890	2505000	s996
+7	2000	907	2510000	s997
+8	2000	902	2515000	s998
+9	2000	896	2520000	s999
+-- !result
+select count(distinct k1), hll_union_agg(hll_hash(v1)), sum(v3), max(v1) from t1;
+-- result:
+20000	8971	20000000	s999
+-- !result
+set new_planner_agg_stage = 4;
+-- result:
+-- !result
+select d, count(distinct k1), hll_union_agg(hll_hash(v1)), sum(v3), max(v1) from (select v3 % 10 d, k1, v1, v3 from t1) q group by d order by d;
+-- result:
+None	4000	1812	None	s995
+1	2000	900	2480000	s991
+2	2000	897	2485000	s992
+3	2000	888	2490000	s993
+4	2000	906	2495000	s994
+6	2000	890	2505000	s996
+7	2000	907	2510000	s997
+8	2000	902	2515000	s998
+9	2000	896	2520000	s999
+-- !result
+select count(distinct k1), hll_union_agg(hll_hash(v1)), sum(v3), max(v1) from t1;
+-- result:
+20000	8971	20000000	s999
+-- !result
+admin disable failpoint 'spill_always_selection_streaming';
+-- result:
+-- !result
+set enable_spill = false;
+-- result:
+-- !result
+set streaming_preaggregation_mode = 'auto';
+-- result:
+-- !result
+set new_planner_agg_stage = 0;
+-- result:
+-- !result

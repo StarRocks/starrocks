@@ -1,0 +1,54 @@
+-- name: test_query_cache_streaming_partial_hit @sequential
+-- The aggregation before the cache streams rows, then new rows arrive: the cached per-tablet results are fed back
+-- through the aggregation together with the new rows (partial hit). A second run must hit the cache entries
+-- unchanged. Each result must equal the result with the cache off.
+CREATE TABLE t1 (
+    dt DATE NOT NULL,
+    k1 INT NOT NULL,
+    v1 VARCHAR(20) NULL
+)
+DUPLICATE KEY(dt, k1)
+PARTITION BY RANGE(dt) (START ("2024-01-01") END ("2024-01-04") EVERY (INTERVAL 1 day))
+DISTRIBUTED BY HASH(k1) BUCKETS 2
+PROPERTIES ("replication_num" = "1");
+INSERT INTO t1 SELECT date_add('2024-01-01', interval generate_series % 3 day), (generate_series * 7919) % 20000, if(generate_series % 7 = 0, NULL, concat('s', generate_series % 9000)) FROM TABLE(generate_series(1, 30000));
+
+set enable_query_cache = true;
+set query_cache_hot_partition_num = 100;
+set pipeline_dop = 1;
+
+-- the first stage passes every row through
+set streaming_preaggregation_mode = 'force_streaming';
+select count(*), sum(c), sum(h), sum(b), sum(murmur_hash3_32(m)), sum(if(a <=> m, 1, 0)) from (select k1 % 5000 g, count(*) c, hll_union_agg(hll_hash(v1)) h, bitmap_union_count(to_bitmap(k1)) b, max(v1) m, max(v1) a from t1 group by g) q;
+INSERT INTO t1 SELECT date_add('2024-01-01', interval generate_series % 3 day), (generate_series * 7919 + 1) % 20000, concat('d0', generate_series % 500) FROM TABLE(generate_series(1, 3000));
+select count(*), sum(c), sum(h), sum(b), sum(murmur_hash3_32(m)), sum(if(a <=> m, 1, 0)) from (select k1 % 5000 g, count(*) c, hll_union_agg(hll_hash(v1)) h, bitmap_union_count(to_bitmap(k1)) b, max(v1) m, max(v1) a from t1 group by g) q;
+select count(*), sum(c), sum(h), sum(b), sum(murmur_hash3_32(m)), sum(if(a <=> m, 1, 0)) from (select k1 % 5000 g, count(*) c, hll_union_agg(hll_hash(v1)) h, bitmap_union_count(to_bitmap(k1)) b, max(v1) m, max(v1) a from t1 group by g) q;
+set enable_query_cache = false;
+select count(*), sum(c), sum(h), sum(b), sum(murmur_hash3_32(m)), sum(if(a <=> m, 1, 0)) from (select k1 % 5000 g, count(*) c, hll_union_agg(hll_hash(v1)) h, bitmap_union_count(to_bitmap(k1)) b, max(v1) m, max(v1) a from t1 group by g) q;
+set enable_query_cache = true;
+
+-- the first stage decides by itself: pre-aggregation, selective pre-aggregation or pass-through
+set streaming_preaggregation_mode = 'auto';
+select count(*), sum(c), sum(h), sum(b), sum(murmur_hash3_32(m)), sum(if(a <=> m, 1, 0)) from (select k1 % 5000 g, count(*) c, hll_union_agg(hll_hash(v1)) h, bitmap_union_count(to_bitmap(k1)) b, max(v1) m, max(v1) a from t1 group by g) q;
+INSERT INTO t1 SELECT date_add('2024-01-01', interval generate_series % 3 day), (generate_series * 7919 + 2) % 20000, concat('d1', generate_series % 500) FROM TABLE(generate_series(1, 3000));
+select count(*), sum(c), sum(h), sum(b), sum(murmur_hash3_32(m)), sum(if(a <=> m, 1, 0)) from (select k1 % 5000 g, count(*) c, hll_union_agg(hll_hash(v1)) h, bitmap_union_count(to_bitmap(k1)) b, max(v1) m, max(v1) a from t1 group by g) q;
+select count(*), sum(c), sum(h), sum(b), sum(murmur_hash3_32(m)), sum(if(a <=> m, 1, 0)) from (select k1 % 5000 g, count(*) c, hll_union_agg(hll_hash(v1)) h, bitmap_union_count(to_bitmap(k1)) b, max(v1) m, max(v1) a from t1 group by g) q;
+set enable_query_cache = false;
+select count(*), sum(c), sum(h), sum(b), sum(murmur_hash3_32(m)), sum(if(a <=> m, 1, 0)) from (select k1 % 5000 g, count(*) c, hll_union_agg(hll_hash(v1)) h, bitmap_union_count(to_bitmap(k1)) b, max(v1) m, max(v1) a from t1 group by g) q;
+set enable_query_cache = true;
+
+-- cache entries too large to keep, so the cache passes the chunks through
+set streaming_preaggregation_mode = 'force_streaming';
+set query_cache_entry_max_rows = 10;
+set query_cache_entry_max_bytes = 1024;
+select count(*), sum(c), sum(h), sum(b), sum(murmur_hash3_32(m)), sum(if(a <=> m, 1, 0)) from (select k1 % 5000 g, count(*) c, hll_union_agg(hll_hash(v1)) h, bitmap_union_count(to_bitmap(k1)) b, max(v1) m, max(v1) a from t1 group by g) q;
+INSERT INTO t1 SELECT date_add('2024-01-01', interval generate_series % 3 day), (generate_series * 7919 + 3) % 20000, concat('d2', generate_series % 500) FROM TABLE(generate_series(1, 3000));
+select count(*), sum(c), sum(h), sum(b), sum(murmur_hash3_32(m)), sum(if(a <=> m, 1, 0)) from (select k1 % 5000 g, count(*) c, hll_union_agg(hll_hash(v1)) h, bitmap_union_count(to_bitmap(k1)) b, max(v1) m, max(v1) a from t1 group by g) q;
+select count(*), sum(c), sum(h), sum(b), sum(murmur_hash3_32(m)), sum(if(a <=> m, 1, 0)) from (select k1 % 5000 g, count(*) c, hll_union_agg(hll_hash(v1)) h, bitmap_union_count(to_bitmap(k1)) b, max(v1) m, max(v1) a from t1 group by g) q;
+set enable_query_cache = false;
+select count(*), sum(c), sum(h), sum(b), sum(murmur_hash3_32(m)), sum(if(a <=> m, 1, 0)) from (select k1 % 5000 g, count(*) c, hll_union_agg(hll_hash(v1)) h, bitmap_union_count(to_bitmap(k1)) b, max(v1) m, max(v1) a from t1 group by g) q;
+set enable_query_cache = true;
+set query_cache_entry_max_rows = 409600;
+set query_cache_entry_max_bytes = 4194304;
+
+set streaming_preaggregation_mode = 'auto';
