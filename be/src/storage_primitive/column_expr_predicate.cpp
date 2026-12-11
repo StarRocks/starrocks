@@ -253,6 +253,22 @@ std::string ColumnExprPredicate::debug_string() const {
     return ss.str();
 }
 
+bool ColumnExprPredicate::has_zone_map_rewrite() const {
+    if (_expr_ctxs.empty()) {
+        return false;
+    }
+    Expr* root = _expr_ctxs[0]->root();
+    if (root->op() != TExprOpcode::EQ) {
+        return false;
+    }
+    if (root->get_num_children() != 2) {
+        DCHECK(false) << "unexpected number of children in equal binary predicate, expected is 2, actual is "
+                      << root->get_num_children();
+        return false;
+    }
+    return root->get_child(0)->is_monotonic() && root->get_child(1)->is_monotonic();
+}
+
 Status ColumnExprPredicate::try_to_rewrite_for_zone_map_filter(starrocks::ObjectPool* pool,
                                                                std::vector<const ColumnExprPredicate*>* output) const {
     DCHECK(pool != nullptr);
@@ -262,36 +278,29 @@ Status ColumnExprPredicate::try_to_rewrite_for_zone_map_filter(starrocks::Object
 
     std::vector<Expr*> exprs_after_rewrite;
 
-    if (root->op() == TExprOpcode::EQ) {
-        if (root->get_num_children() != 2) {
-            DCHECK(false) << "unexpected number of children in equal binary predicate, expected is 2, actual is "
-                          << root->get_num_children();
-            return Status::OK();
-        }
-        if (root->get_child(0)->is_monotonic() && root->get_child(1)->is_monotonic()) {
-            // rewrite = to >= and <=
-            auto build_binary_predicate_func = [pool, root](TExprOpcode::type new_op) {
-                TExprNode node;
-                node.node_type = TExprNodeType::BINARY_PRED;
-                node.type = root->type().to_thrift();
-                node.child_type = to_thrift(root->get_child(0)->type().type);
-                node.__set_opcode(new_op);
+    if (has_zone_map_rewrite()) {
+        // rewrite = to >= and <=
+        auto build_binary_predicate_func = [pool, root](TExprOpcode::type new_op) {
+            TExprNode node;
+            node.node_type = TExprNodeType::BINARY_PRED;
+            node.type = root->type().to_thrift();
+            node.child_type = to_thrift(root->get_child(0)->type().type);
+            node.__set_opcode(new_op);
 
-                Expr* new_root = VectorizedBinaryPredicateFactory::from_thrift(node);
-                DCHECK(new_root != nullptr);
-                new_root->add_child(Expr::copy(pool, root->get_child(0)));
-                new_root->add_child(Expr::copy(pool, root->get_child(1)));
-                new_root->set_monotonic(true);
-                return new_root;
-            };
+            Expr* new_root = VectorizedBinaryPredicateFactory::from_thrift(node);
+            DCHECK(new_root != nullptr);
+            new_root->add_child(Expr::copy(pool, root->get_child(0)));
+            new_root->add_child(Expr::copy(pool, root->get_child(1)));
+            new_root->set_monotonic(true);
+            return new_root;
+        };
 
-            Expr* le = build_binary_predicate_func(TExprOpcode::LE);
-            Expr* ge = build_binary_predicate_func(TExprOpcode::GE);
-            pool->add(le);
-            pool->add(ge);
-            exprs_after_rewrite.emplace_back(le);
-            exprs_after_rewrite.emplace_back(ge);
-        }
+        Expr* le = build_binary_predicate_func(TExprOpcode::LE);
+        Expr* ge = build_binary_predicate_func(TExprOpcode::GE);
+        pool->add(le);
+        pool->add(ge);
+        exprs_after_rewrite.emplace_back(le);
+        exprs_after_rewrite.emplace_back(ge);
     }
 
     if (exprs_after_rewrite.empty()) {
