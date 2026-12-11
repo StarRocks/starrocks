@@ -58,6 +58,10 @@ public class SqlCredentialRedactorTest {
                 + "password => pw_col) FROM t";
         Assertions.assertEquals(untouched, SqlCredentialRedactor.redact(untouched));
 
+        // A "=>" inside the literal of another argument is not an argument of its own
+        Assertions.assertEquals("f(note => 'use password => ''x''', password => '***')",
+                SqlCredentialRedactor.redact("f(note => 'use password => ''x''', password => 'p')"));
+
         // The quoted key/value form is still redacted next to a named argument
         String mixed = SqlCredentialRedactor.redact("f(password => 'named-secret') /* 'password' = 'kv-secret' */");
         Assertions.assertFalse(mixed.contains("named-secret"));
