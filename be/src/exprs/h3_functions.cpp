@@ -40,6 +40,7 @@
 #include "geo/geo_measurements.h"
 #include "geo/geo_types.h"
 #include "geo/wkb.h"
+#include "types/geo_srid.h"
 #include "types/geo_wkb.h"
 
 namespace starrocks {
@@ -116,7 +117,7 @@ StatusOr<H3GeoInput> h3_geo_input(const ColumnPtr& column) {
     const auto& type = descriptor.type;
     // h3_parse_geo checks each row's own WKB dimension.
     if (type.logical_type != GEO_LOGICAL_TYPE_GEOGRAPHY || type.edge_algorithm != GEO_EDGE_ALGORITHM_SPHERICAL ||
-        type.crs != "OGC:CRS84" || (type.srid.has_value() && type.srid.value() != 4326)) {
+        !geo_crs_equals(type.crs, "OGC:CRS84") || (type.srid.has_value() && type.srid.value() != 4326)) {
         return Status::NotSupported("H3 requires CRS84 GEOGRAPHY with spherical edges");
     }
     return H3GeoInput{geo, nullable, constant};
@@ -561,7 +562,7 @@ StatusOr<ColumnPtr> GeoFunctions::h3_to_boundary(FunctionContext* context, const
     GeoColumnDescriptor descriptor{context->get_return_type().geo_type.value()};
     const auto& type = descriptor.type;
     if (type.logical_type != GEO_LOGICAL_TYPE_GEOGRAPHY || type.edge_algorithm != GEO_EDGE_ALGORITHM_SPHERICAL ||
-        type.crs != "OGC:CRS84") {
+        !geo_crs_equals(type.crs, "OGC:CRS84")) {
         return Status::NotSupported("H3_ToBoundary requires CRS84 spherical GEOGRAPHY result");
     }
     ColumnViewer<TYPE_BIGINT> input(columns[0]);

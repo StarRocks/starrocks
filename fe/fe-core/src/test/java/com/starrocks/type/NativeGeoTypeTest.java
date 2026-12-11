@@ -36,6 +36,7 @@ import org.apache.thrift.TDeserializer;
 import org.apache.thrift.TSerializer;
 import org.junit.jupiter.api.Test;
 
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 
@@ -666,8 +667,55 @@ public class NativeGeoTypeTest {
     }
 
     @Test
+    public void testSemanticCrsComparisonPreservesMetadataIdentity() {
+        List<List<String>> compatible = List.of(
+                List.of("EPSG:3857", "epsg:3857"),
+                List.of("EPSG:03857", "EpSg:03857"),
+                List.of("OGC:CRS84", "ogc:crs84"),
+                List.of("LOCAL:City", "local:city"),
+                List.of("Custom_CRS", "CUSTOM_CRS"),
+                List.of("LOCAL_Grid://host/City", "local_grid://host/city"),
+                List.of("https://host/City", "https://host/City"),
+                List.of("urn:ogc:def:crs:EPSG::3857", "urn:ogc:def:crs:EPSG::3857"));
+        List<List<String>> incompatible = List.of(
+                List.of("EPSG:3857", "EPSG:03857"),
+                List.of("EPSG:3857", "EPSG:4326"),
+                List.of("EPSG:4326", "OGC:CRS84"),
+                List.of("EPSG:3857", "ESRI:3857"),
+                List.of("LOCAL:City", "LOCAL:Region"),
+                List.of("LOCAL:City", "LOCAL:City "),
+                List.of("LOCAL:Ä", "LOCAL:ä"),
+                List.of("x+1.a-b://host/City", "x+1.a-b://host/city"),
+                List.of("HTTPS://host/City", "https://host/City"),
+                List.of("UrN:ogc:def:crs:EPSG::3857", "urn:ogc:def:crs:epsg::3857"));
+        for (List<String> pair : compatible) {
+            GeoTypeDescriptor left = GeoTypeDescriptor.geometry(pair.get(0));
+            GeoTypeDescriptor right = GeoTypeDescriptor.geometry(pair.get(1));
+            assertTrue(left.isSemanticallyCompatible(right), pair.toString());
+            assertTrue(right.isSemanticallyCompatible(left), pair.toString());
+        }
+        for (List<String> pair : incompatible) {
+            assertFalse(GeoTypeDescriptor.geometry(pair.get(0)).isSemanticallyCompatible(
+                    GeoTypeDescriptor.geometry(pair.get(1))), pair.toString());
+        }
+
+        GeoType lower = GeoType.createGeometryType("EpSg:03857");
+        GeoType upper = GeoType.createGeometryType("EPSG:03857");
+        assertEquals(2, new HashSet<>(List.of(lower, upper, GeoType.createGeometryType("EpSg:03857"))).size());
+        assertEquals("GEOMETRY('EpSg:03857')", lower.toSql());
+        assertEquals(Integer.valueOf(3857), lower.getGeoDescriptor().srid());
+        assertEquals(lower, TypeDeserializer.fromThrift(TypeSerializer.toThrift(lower)));
+        assertEquals(lower, TypeDeserializer.fromProtobuf(TypeSerializer.toProtobuf(lower)));
+        assertEquals(lower, GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(lower, Type.class), Type.class));
+        assertEquals(lower, TypeProtoConverter.fromProto(TypeProtoConverter.toProto(lower)));
+        assertFalse(lower.getGeoDescriptor().isSemanticallyCompatible(GeoTypeDescriptor.geography("EpSg:03857")));
+        assertThrows(IllegalArgumentException.class, () -> GeoType.createGeometryType(new GeoTypeDescriptor(
+                GeoTypeDescriptor.LogicalType.GEOMETRY, GeoTypeDescriptor.EdgeAlgorithm.PLANAR, "epsg:3857", 4326)));
+    }
+
+    @Test
     public void testGeometrySridUsesBackendIntegerSyntax() {
-        for (String crs : List.of("EPSG:4326", "EPSG:004326", "OGC:CRS84")) {
+        for (String crs : List.of("EPSG:4326", "EPSG:004326", "epsg:004326", "OGC:CRS84", "ogc:crs84")) {
             assertEquals(Integer.valueOf(4326), GeoTypeDescriptor.geometry(crs).srid());
         }
         assertEquals(Integer.valueOf(-4326), GeoTypeDescriptor.geometry("EPSG:-4326").srid());

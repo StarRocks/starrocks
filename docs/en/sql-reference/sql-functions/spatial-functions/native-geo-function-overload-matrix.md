@@ -15,6 +15,7 @@ This page defines the overload contract for the native `GEOGRAPHY` and `GEOMETRY
 - Native compute functions require an XY value and a valid descriptor. Unsupported families, dimensions, or descriptors produce a controlled error unless a row-specific rule below says that `EMPTY` produces `NULL`.
 - `GEOGRAPHY` and `GEOMETRY` are distinct logical types. Mixed-kind calls have no overload and are rejected.
 - `GEOGRAPHY` uses `OGC:CRS84`, spherical edges, longitude/latitude coordinate order, and SRID 4326. `GEOMETRY` uses planar semantics and the explicit CRS stored in its descriptor. No function in this matrix performs reprojection.
+- CRS compatibility compares ASCII letters without regard to case, including for custom identifiers. Identifiers of the form `scheme://...` or `urn:...` require an exact match. The `urn:` prefix is recognized regardless of ASCII letter case. Metadata and SQL type output preserve the original spelling. `EPSG:3857` and `epsg:3857` are compatible. `EPSG:03857` is a distinct CRS identifier with the same derived SRID of 3857. The identifier determines compatibility without alias expansion or coordinate conversion.
 
 ## Constructors
 

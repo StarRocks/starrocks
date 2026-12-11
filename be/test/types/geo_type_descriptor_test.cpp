@@ -25,6 +25,8 @@
 #include <limits>
 #include <type_traits>
 
+#include "types/geo_srid.h"
+
 namespace starrocks {
 namespace {
 
@@ -114,6 +116,46 @@ TEST(GeoTypeDescriptorTest, WireOrdinalsRemainStable) {
     EXPECT_EQ(3, GeoTypeDescPB::kCrsFieldNumber);
     EXPECT_EQ(4, GeoTypeDescPB::kSridFieldNumber);
     EXPECT_EQ(1, GeoColumnDescPB::kTypeFieldNumber);
+}
+
+TEST(GeoTypeDescriptorTest, SemanticCrsComparisonPreservesMetadataIdentity) {
+    struct Case {
+        const char* left;
+        const char* right;
+        bool compatible;
+    };
+    const Case cases[] = {{"EPSG:3857", "epsg:3857", true},
+                          {"EPSG:03857", "EpSg:03857", true},
+                          {"OGC:CRS84", "ogc:crs84", true},
+                          {"LOCAL:City", "local:city", true},
+                          {"Custom_CRS", "CUSTOM_CRS", true},
+                          {"LOCAL_Grid://host/City", "local_grid://host/city", true},
+                          {"EPSG:3857", "EPSG:03857", false},
+                          {"EPSG:3857", "EPSG:4326", false},
+                          {"EPSG:4326", "OGC:CRS84", false},
+                          {"EPSG:3857", "ESRI:3857", false},
+                          {"LOCAL:City", "LOCAL:Region", false},
+                          {"LOCAL:City", "LOCAL:City ", false},
+                          {"LOCAL:\xc3\x84", "LOCAL:\xc3\xa4", false},
+                          {"x+1.a-b://host/City", "x+1.a-b://host/city", false},
+                          {"HTTPS://host/City", "https://host/City", false},
+                          {"https://host/City", "https://host/City", true},
+                          {"UrN:ogc:def:crs:EPSG::3857", "urn:ogc:def:crs:epsg::3857", false},
+                          {"urn:ogc:def:crs:EPSG::3857", "urn:ogc:def:crs:EPSG::3857", true}};
+    const auto geometry = [](const char* crs) {
+        return GeoColumnDescriptor{{GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, crs, derive_geo_srid(crs)}};
+    };
+    for (const auto& [left, right, compatible] : cases) {
+        SCOPED_TRACE(::testing::Message() << left << " / " << right);
+        EXPECT_EQ(compatible, is_geo_compute_compatible(geometry(left), geometry(right)));
+        EXPECT_EQ(compatible, is_geo_compute_compatible(geometry(right), geometry(left)));
+    }
+    auto mixed = geometry("EpSg:03857");
+    EXPECT_EQ(3857, mixed.type.srid);
+    EXPECT_EQ(4326, derive_geo_srid("ogc:crs84"));
+    EXPECT_NE(mixed, geometry("EPSG:03857"));
+    check_round_trip(mixed.type);
+    check_round_trip(mixed);
 }
 
 TEST(GeoTypeDescriptorTest, AlgorithmsRemainDistinctForCompatibility) {

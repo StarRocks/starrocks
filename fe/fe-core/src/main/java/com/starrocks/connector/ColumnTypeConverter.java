@@ -947,9 +947,10 @@ public class ColumnTypeConverter {
                 return NullType.NULL;
             case GEOGRAPHY:
                 Types.GeographyType geography = (Types.GeographyType) icebergType;
-                if ((geography.crs() == null || geography.crs().equals("OGC:CRS84"))
+                String geographyCrs = geography.crs() == null ? "OGC:CRS84" : geography.crs();
+                if (GeoTypeDescriptor.crsEquals(geographyCrs, "OGC:CRS84")
                         && (geography.algorithm() == null || geography.algorithm().name().equals("SPHERICAL"))) {
-                    return GeoType.createGeographyType("OGC:CRS84");
+                    return GeoType.createGeographyType(geographyCrs);
                 }
                 return UnknownType.UNKNOWN_TYPE;
             case GEOMETRY:

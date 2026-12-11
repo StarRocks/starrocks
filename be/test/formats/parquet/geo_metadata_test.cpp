@@ -888,7 +888,8 @@ TEST(GeoMetadataTest, NativeGeometryValidatesIcebergAndParquetDescriptors) {
     EXPECT_TRUE(validate(geometry, epsg, &lake).is_invalid_argument());
     EXPECT_TRUE(validate(unannotated, epsg, &lake).ok());
     auto annotated_epsg = geometry;
-    annotated_epsg.logicalType.GEOMETRY.__set_crs(epsg.crs);
+    annotated_epsg.logicalType.GEOMETRY.__set_crs("EpSg:4326");
+    epsg.crs = "epsg:4326";
     EXPECT_TRUE(validate(annotated_epsg, epsg, &lake).ok());
     for (auto srid : {std::optional<int32_t>{3857}, std::optional<int32_t>{}}) {
         epsg.srid = srid;

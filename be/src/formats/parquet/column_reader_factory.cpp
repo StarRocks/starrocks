@@ -49,7 +49,7 @@ Status validate_native_iceberg_geo(const ParquetField& field, const TypeDescript
     const auto logical_type = geography ? GEO_LOGICAL_TYPE_GEOGRAPHY : GEO_LOGICAL_TYPE_GEOMETRY;
     constexpr std::string_view edge_prefix = "GEO_EDGE_ALGORITHM_";
     const std::string edge = GeoEdgeAlgorithmPB_Name(planned.edge_algorithm);
-    if (source.kind != kind || planned.logical_type != logical_type || source.crs != planned.crs ||
+    if (source.kind != kind || planned.logical_type != logical_type || !geo_crs_equals(source.crs, planned.crs) ||
         edge.compare(0, edge_prefix.size(), edge_prefix) != 0 ||
         source.edge_algorithm != edge.substr(edge_prefix.size())) {
         return Status::InvalidArgument("Iceberg/plan geo schema mismatch: " + field.name);
@@ -75,15 +75,17 @@ Status validate_native_iceberg_geo(const ParquetField& field, const TypeDescript
         if (!geography) {
             const auto& geometry = logical.GEOMETRY;
             const std::string_view crs = geometry.__isset.crs ? geometry.crs : std::string_view("OGC:CRS84");
-            return crs == source.crs ? Status::OK()
-                                     : Status::InvalidArgument("Iceberg/Parquet geo schema mismatch: " + field.name);
+            return geo_crs_equals(crs, source.crs)
+                           ? Status::OK()
+                           : Status::InvalidArgument("Iceberg/Parquet geo schema mismatch: " + field.name);
         }
         const auto& annotation = logical.GEOGRAPHY;
         const std::string_view crs = annotation.__isset.crs ? annotation.crs : std::string_view("OGC:CRS84");
         const auto algorithm =
                 annotation.__isset.algorithm ? annotation.algorithm : tparquet::EdgeInterpolationAlgorithm::SPHERICAL;
         const auto algorithm_name = tparquet::_EdgeInterpolationAlgorithm_VALUES_TO_NAMES.find(algorithm);
-        if (crs != source.crs || algorithm_name == tparquet::_EdgeInterpolationAlgorithm_VALUES_TO_NAMES.end() ||
+        if (!geo_crs_equals(crs, source.crs) ||
+            algorithm_name == tparquet::_EdgeInterpolationAlgorithm_VALUES_TO_NAMES.end() ||
             algorithm_name->second != source.edge_algorithm) {
             return Status::InvalidArgument("Iceberg/Parquet geo schema mismatch: " + field.name);
         }
