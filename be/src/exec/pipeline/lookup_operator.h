@@ -94,6 +94,15 @@ public:
     RuntimeProfile::Counter* _get_data_from_storage_timer = nullptr;
     RuntimeProfile::Counter* _fill_response_timer = nullptr;
     RuntimeProfile::Counter* _build_row_id_filter_timer = nullptr;
+    // A native lookup reads its rows locator by locator (one segment each), in parallel on shared-data.
+    RuntimeProfile::Counter* _row_locator_counter = nullptr;
+    // Locators whose segment iterator started fetching what it will read before its turn to be read.
+    RuntimeProfile::Counter* _row_locator_read_ahead_counter = nullptr;
+    RuntimeProfile::Counter* _read_row_locators_timer = nullptr;
+    // Summed over the locators: with parallel reads, more than ReadRowLocatorsTime.
+    RuntimeProfile::Counter* _row_locator_io_timer = nullptr;
+    RuntimeProfile::Counter* _row_locator_remote_io_counter = nullptr;
+    RuntimeProfile::Counter* _row_locator_remote_bytes_counter = nullptr;
 };
 
 class LookUpOperatorFactory final : public SourceOperatorFactory {

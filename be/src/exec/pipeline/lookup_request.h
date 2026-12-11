@@ -157,9 +157,11 @@ private:
                                                  LookUpTabletAdaptor* adaptor, ObjectPool* pool,
                                                  const std::vector<SlotDescriptor*>& slots,
                                                  const RowLocatorTuple& row_locator);
-    // Pushes every row of `iterator` into `accumulator`.
+    // Pushes every row of `iterator` into `accumulator`, then closes it.
     Status _drain_row_locator(const ChunkIteratorPtr& iterator, const SparseRange<rowid_t>& row_id_ranges,
                               ChunkAccumulator* accumulator);
+    // Adds what the reads of a locator added to its adaptor's stats, from `before` to `after`, to the profile.
+    void _report_row_locator_stats(const OlapReaderStatistics& before, const OlapReaderStatistics& after);
 
     // Reads the rows of one locator through `adaptor` into `accumulator`.
     Status _read_row_locator(RuntimeState* state, GlobalLateMaterilizationContext* glm_ctx,
