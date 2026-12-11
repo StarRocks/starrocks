@@ -1429,7 +1429,11 @@ public class AstBuilder extends AstVisitor<ParseNode, ParseTreeContext> {
 
     @Override
     protected ParseNode visitCast(Cast node, ParseTreeContext context) {
-        return new CastExpr(new TypeDef(getType(node.getType())), (Expr) visit(node.getExpression(), context));
+        Type targetType = getType(node.getType());
+        CastExpr castExpr = new CastExpr(new TypeDef(targetType), (Expr) visit(node.getExpression(), context));
+        // The source type is known only after analysis, which then formats DOUBLE, REAL and BOOLEAN like Trino.
+        castExpr.setTrinoStringFormat(targetType.isStringType());
+        return castExpr;
     }
 
     @Override

@@ -1,0 +1,12 @@
+-- name: test_trino_cast_to_varchar
+set sql_dialect='trino';
+-- result:
+-- !result
+select cast(cast(299 as double) as varchar), cast(cast(0.1 as double) as varchar), cast(cast(1.5 as real) as varchar), cast(cast(1e20 as double) as varchar);
+-- result:
+2.99E2	1.0E-1	1.5E0	1.0E20
+-- !result
+select cast(true as varchar), cast(false as varchar), 'v=' || cast(cast(1.5 as double) as varchar), cast(42 as varchar), cast(cast(null as double) as varchar);
+-- result:
+true	false	v=1.5E0	42	None
+-- !result

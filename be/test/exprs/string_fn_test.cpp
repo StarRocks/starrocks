@@ -4512,4 +4512,53 @@ PARALLEL_TEST(VecStringFunctionsTest, initcapTest) {
     ASSERT_NE(std::string(error_result.status().message()).find("Invalid UTF-8 sequence"), std::string::npos);
 }
 
+PARALLEL_TEST(VecStringFunctionsTest, trinoFloatingPointToVarchar) {
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+
+    const std::vector<std::pair<double, std::string>> double_cases = {
+            {299.0, "2.99E2"},
+            {0.1, "1.0E-1"},
+            {1.5, "1.5E0"},
+            {1e20, "1.0E20"},
+            {1e-7, "1.0E-7"},
+            {-2.5, "-2.5E0"},
+            {0.0, "0.0E0"},
+            {-0.0, "-0.0E0"},
+            {std::numeric_limits<double>::quiet_NaN(), "NaN"},
+            {std::numeric_limits<double>::infinity(), "Infinity"},
+            {-std::numeric_limits<double>::infinity(), "-Infinity"},
+    };
+    auto doubles = DoubleColumn::create();
+    for (const auto& [value, expected] : double_cases) {
+        doubles->append(value);
+    }
+    Columns double_columns;
+    double_columns.emplace_back(std::move(doubles));
+    ColumnPtr double_result = StringFunctions::trino_double_to_varchar(ctx.get(), double_columns).value();
+    auto double_strings = ColumnHelper::as_column<BinaryColumn>(double_result);
+    ASSERT_EQ(double_cases.size(), double_strings->size());
+    for (size_t i = 0; i < double_cases.size(); ++i) {
+        ASSERT_EQ(double_cases[i].second, double_strings->get_slice(i).to_string());
+    }
+
+    // REAL takes the shortest FLOAT digits: 0.1f is 1.0E-1, not 1.0000000149011612E-1.
+    const std::vector<std::pair<float, std::string>> float_cases = {
+            {1.5f, "1.5E0"},
+            {0.1f, "1.0E-1"},
+            {299.0f, "2.99E2"},
+    };
+    auto floats = FloatColumn::create();
+    for (const auto& [value, expected] : float_cases) {
+        floats->append(value);
+    }
+    Columns float_columns;
+    float_columns.emplace_back(std::move(floats));
+    ColumnPtr float_result = StringFunctions::trino_float_to_varchar(ctx.get(), float_columns).value();
+    auto float_strings = ColumnHelper::as_column<BinaryColumn>(float_result);
+    ASSERT_EQ(float_cases.size(), float_strings->size());
+    for (size_t i = 0; i < float_cases.size(); ++i) {
+        ASSERT_EQ(float_cases[i].second, float_strings->get_slice(i).to_string());
+    }
+}
+
 } // namespace starrocks

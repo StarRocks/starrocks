@@ -422,6 +422,9 @@ vectorized_functions = [
     [304022, "money_format", True, False, "VARCHAR", ["DECIMAL128"],
      "StringFunctions::money_format_decimal<TYPE_DECIMAL128>"],
     [30403, "money_format", True, False, "VARCHAR", ["DOUBLE"], "StringFunctions::money_format_double"],
+    # Trino dialect: CAST(<double | real> AS VARCHAR) formatted the way Trino does
+    [30480, 'trino_double_to_varchar', True, False, 'VARCHAR', ['DOUBLE'], 'StringFunctions::trino_double_to_varchar'],
+    [30481, 'trino_double_to_varchar', True, False, 'VARCHAR', ['FLOAT'], 'StringFunctions::trino_float_to_varchar'],
 
     [30410, 'parse_url', True, False, 'VARCHAR', ['VARCHAR', 'VARCHAR'], 'StringFunctions::parse_url',
      'StringFunctions::parse_url_prepare', 'StringFunctions::parse_url_close'],
