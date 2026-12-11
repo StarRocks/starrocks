@@ -61,6 +61,7 @@ public class DeltaLakeScanNodeTest {
         desc.setTable(table);
         DeltaLakeScanNode scanNode = new DeltaLakeScanNode(new PlanNodeId(0), desc, "XXX", null, null, null);
         scanNode.setReachLimit();
+        Assertions.assertTrue(scanNode.getScanRangeLocations(0).isEmpty());
     }
 
     @Test

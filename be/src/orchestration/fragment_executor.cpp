@@ -1245,8 +1245,10 @@ Status FragmentExecutor::append_incremental_scan_ranges(ExecEnv* exec_env, TExec
     }
     FragmentContextPtr fragment_ctx = query_ctx->fragment_mgr()->get(instance_id);
     if (fragment_ctx == nullptr) {
-        return Status::InternalError(fmt::format("FragmentContext not found for query_id: {}, instance_id: {}",
-                                                 print_id(query_id), print_id(instance_id)));
+        // The fragment instance may have finished already, e.g. a limit query delivers the terminal
+        // incremental scan ranges after its scan operators have exited because the limit was reached.
+        // Late scan ranges are useless for a finished instance, so ignore them instead of failing the query.
+        return Status::OK();
     }
     RuntimeState* runtime_state = fragment_ctx->runtime_state();
 
