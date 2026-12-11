@@ -65,6 +65,7 @@ import com.starrocks.catalog.ResourceGroupClassifier;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableFunctionTable;
 import com.starrocks.catalog.TableName;
+import com.starrocks.catalog.TableWriteTrait;
 import com.starrocks.catalog.system.SystemTable;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
@@ -3803,7 +3804,7 @@ public class StmtExecutor {
         }
 
         if (dmlType == DmlType.INSERT_OVERWRITE && !((InsertStmt) parsedStmt).hasOverwriteJob() &&
-                !(targetTable.isIcebergTable() || targetTable.isHiveTable() || targetTable.isPaimonTable())) {
+                !targetTable.getWriteTraits().contains(TableWriteTrait.CONNECTOR_SINK_OVERWRITE)) {
             handleInsertOverwrite(execPlan, (InsertStmt) parsedStmt);
             return;
         }
@@ -3888,8 +3889,10 @@ public class StmtExecutor {
 
             context.setStatisticsJob(AnalyzerUtils.isStatisticsJob(context, parsedStmt));
             InsertLoadJob loadJob = null;
-            if (!(targetTable.isIcebergTable() || targetTable.isHiveTable() || targetTable.isPaimonTable() ||
-                    targetTable.isTableFunctionTable() || targetTable.isBlackHoleTable())) {
+            // A system table has no StarRocks transaction either, but its writes (UPDATE of be_configs) still
+            // register a load job to keep their status and failures in SHOW LOAD.
+            if (!targetTable.getWriteTraits().contains(TableWriteTrait.NO_LOAD_TRANSACTION)
+                    || targetTable instanceof SystemTable) {
                 InsertLoadTxnCallback insertLoadTxnCallback =
                         InsertLoadTxnCallbackFactory.of(context, database.getId(), targetTable);
                 // insert, update and delete job
@@ -4013,9 +4016,7 @@ public class StmtExecutor {
                         // Retain the quality failure as the user-visible error if cleanup cannot be proven safe.
                         LOG.warn("Cannot abort filtered Paimon operation", abortException);
                     }
-                } else if (targetTable instanceof SystemTable || targetTable.isHiveTable() ||
-                        targetTable.isIcebergTable() ||
-                        targetTable.isTableFunctionTable() || targetTable.isBlackHoleTable()) {
+                } else if (targetTable.getWriteTraits().contains(TableWriteTrait.NO_LOAD_TRANSACTION)) {
                     // schema table does not need txn
                 } else {
                     transactionMgr.abortTransaction(database.getId(), transactionId,
@@ -4040,9 +4041,7 @@ public class StmtExecutor {
                 // otherwise, the result of the insert statement is failed
                 GlobalTransactionMgr mgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
                 if (!(targetTable instanceof ExternalOlapTable || targetTable instanceof OlapTable)) {
-                    if (!(targetTable instanceof SystemTable || targetTable.isIcebergTable() ||
-                            targetTable.isHiveTable() || targetTable.isTableFunctionTable() ||
-                            targetTable.isBlackHoleTable())) {
+                    if (!targetTable.getWriteTraits().contains(TableWriteTrait.NO_LOAD_TRANSACTION)) {
                         // schema table and iceberg table does not need txn
                         mgr.abortTransaction(database.getId(), transactionId, ERR_NO_ROWS_IMPORTED.formatErrorMsg(),
                                 Coordinator.getCommitInfos(coord), Coordinator.getFailInfos(coord), null);
