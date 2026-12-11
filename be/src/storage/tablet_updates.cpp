@@ -289,10 +289,13 @@ Status TabletUpdates::_load_from_pb(const TabletUpdatesPB& tablet_updates_pb) {
     }
 
     RETURN_IF_ERROR(_load_meta_and_log(tablet_updates_pb));
+    _applied_version_seq.fetch_add(1, std::memory_order_release);
 
     {
         std::lock_guard lg(_rowset_stats_lock);
         _rowset_stats.clear();
+        _invalidate_compaction_score_cache_unlocked();
+        _invalidate_rowset_stats_level_cfg_unlocked();
     }
     std::set<uint32_t> unapplied_rowsets;
     auto st = _load_rowsets_and_check_consistency(unapplied_rowsets);
@@ -368,6 +371,7 @@ Status TabletUpdates::_load_from_pb(const TabletUpdatesPB& tablet_updates_pb) {
         DCHECK_LE(stats->num_dels, stats->num_rows) << " tabletid:" << _tablet.tablet_id() << " rowset:" << rsid;
         _calc_compaction_score(stats.get());
         std::lock_guard lg(_rowset_stats_lock);
+        stats->compaction_level = _calc_compaction_level_unlocked(stats.get());
         _rowset_stats.emplace(rsid, std::move(stats));
     }
     del_vector_cardinality_by_rssid.clear();
@@ -801,6 +805,7 @@ Status TabletUpdates::_rowset_commit_unlocked(int64_t version, const RowsetShare
         _calc_compaction_score(rowset_stats.get());
 
         std::lock_guard lg(_rowset_stats_lock);
+        rowset_stats->compaction_level = _calc_compaction_level_unlocked(rowset_stats.get());
         _rowset_stats.emplace(rowsetid, std::move(rowset_stats));
     }
     VLOG(2) << "rowset commit finished: " << _debug_string(false, true);
@@ -1270,11 +1275,13 @@ Status TabletUpdates::_apply_column_partial_update_commit(const EditVersionInfo&
             _calc_compaction_score(rowset_stats.get());
 
             std::lock_guard lg(_rowset_stats_lock);
+            rowset_stats->compaction_level = _calc_compaction_level_unlocked(rowset_stats.get());
             _rowset_stats[rowset_id] = std::move(rowset_stats);
         }
         // 5. apply memory
         _next_log_id++;
         _apply_version_idx++;
+        _applied_version_seq.fetch_add(1, std::memory_order_release);
         _apply_version_changed.notify_all();
     }
 
@@ -1838,6 +1845,7 @@ Status TabletUpdates::_apply_normal_rowset_commit(const EditVersionInfo& version
         // 5. apply memory
         _next_log_id++;
         _apply_version_idx++;
+        _applied_version_seq.fetch_add(1, std::memory_order_release);
         _apply_version_changed.notify_all();
     }
 
@@ -1861,7 +1869,7 @@ Status TabletUpdates::_apply_normal_rowset_commit(const EditVersionInfo& version
                 LOG(ERROR) << msg;
             } else {
                 iter->second->num_dels += new_delete.second.size();
-                _calc_compaction_score(iter->second.get());
+                _calc_compaction_score_and_level_unlocked(iter->second.get());
                 DCHECK_LE(iter->second->num_dels, iter->second->num_rows);
             }
         }
@@ -1874,7 +1882,9 @@ Status TabletUpdates::_apply_normal_rowset_commit(const EditVersionInfo& version
         } else {
             iter->second->byte_size = full_rowset_size;
             iter->second->row_size = full_row_size;
+            iter->second->compaction_level = _calc_compaction_level_unlocked(iter->second.get());
         }
+        _invalidate_compaction_score_cache_unlocked();
     }
     new_deletes.clear();
     WARN_IF_ERROR(index.on_commited(), fmt::format("primary index on_commit failed, tablet: {}", _tablet.tablet_id()));
@@ -1888,6 +1898,7 @@ Status TabletUpdates::_apply_normal_rowset_commit(const EditVersionInfo& version
     } else {
         manager->index_cache().release(index_entry);
     }
+    TEST_SYNC_POINT("TabletUpdates::_apply_normal_rowset_commit:before_update_total_stats");
     _update_total_stats(version_info.rowsets, nullptr, nullptr);
     int64_t t_write = MonotonicMillis();
 
@@ -2344,6 +2355,7 @@ Status TabletUpdates::_commit_compaction(std::unique_ptr<CompactionInfo>* pinfo,
         _calc_compaction_score(rowset_stats.get());
 
         std::lock_guard lg(_rowset_stats_lock);
+        rowset_stats->compaction_level = _calc_compaction_level_unlocked(rowset_stats.get());
         _rowset_stats.emplace(rowsetid, std::move(rowset_stats));
     }
     LOG(INFO) << "commit compaction tablet:" << _tablet.tablet_id() << " gtid:" << edit_version_info_ptr->gtid
@@ -2637,6 +2649,7 @@ Status TabletUpdates::_apply_compaction_commit(const EditVersionInfo& version_in
         // 5. apply memory
         _next_log_id++;
         _apply_version_idx++;
+        _applied_version_seq.fetch_add(1, std::memory_order_release);
         _apply_version_changed.notify_all();
     }
 
@@ -2656,11 +2669,12 @@ Status TabletUpdates::_apply_compaction_commit(const EditVersionInfo& version_in
         } else {
             DCHECK_EQ(iter->second->num_dels, 0);
             iter->second->num_dels += total_deletes;
-            _calc_compaction_score(iter->second.get());
+            _calc_compaction_score_and_level_unlocked(iter->second.get());
             DCHECK_EQ(iter->second->num_dels, _get_rowset_num_deletes(rowset_id));
             DCHECK_EQ(iter->second->num_rows, total_rows);
             DCHECK_LE(iter->second->num_dels, iter->second->num_rows);
         }
+        _invalidate_compaction_score_cache_unlocked();
     }
     size_t row_before = 0;
     size_t row_after = 0;
@@ -2889,16 +2903,178 @@ void TabletUpdates::remove_expired_versions(int64_t expire_time) {
     _remove_unused_rowsets();
 }
 
+int64_t TabletUpdates::_scale_compaction_score(int64_t raw_score) {
+    if (raw_score < 0) {
+        return -1;
+    }
+    // scale score to a reasonable range relative to the number of files * 10
+    return raw_score / std::max<int64_t>(1, config::update_compaction_size_threshold / 10);
+}
+
+void TabletUpdates::_publish_compaction_score_cache_unlocked(uint64_t applied_seq, int64_t raw_score,
+                                                             bool size_tiered_enabled, const LevelConfig& level_cfg) {
+    const uint64_t seq = _compaction_score_cache_seqlock.load(std::memory_order_relaxed);
+    // Mark write in progress (odd).
+    _compaction_score_cache_seqlock.store(seq + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+
+    _cached_applied_seq.store(applied_seq, std::memory_order_relaxed);
+    _cached_raw_compaction_score.store(raw_score, std::memory_order_relaxed);
+    _cached_size_tiered_enabled.store(size_tiered_enabled, std::memory_order_relaxed);
+    _cached_min_level_size.store(level_cfg.min_level_size, std::memory_order_relaxed);
+    _cached_level_multiple.store(level_cfg.level_multiple, std::memory_order_relaxed);
+    _cached_level_num.store(level_cfg.level_num, std::memory_order_relaxed);
+    _cached_score_valid.store(true, std::memory_order_relaxed);
+
+    // Publish completed write (even).
+    _compaction_score_cache_seqlock.store(seq + 2, std::memory_order_release);
+}
+
+void TabletUpdates::_invalidate_compaction_score_cache_unlocked() {
+    const uint64_t seq = _compaction_score_cache_seqlock.load(std::memory_order_relaxed);
+    _compaction_score_cache_seqlock.store(seq + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    _cached_score_valid.store(false, std::memory_order_relaxed);
+    _compaction_score_cache_seqlock.store(seq + 2, std::memory_order_release);
+}
+
+namespace {
+
+class RawCompactionScoreAccumulator {
+public:
+    void add(int64_t compaction_score, size_t num_segments, size_t num_dels, int32_t compaction_level,
+             bool size_tiered_enabled) {
+        if (compaction_score <= 0) {
+            return;
+        }
+        const size_t inputs = std::max<size_t>(1, num_segments);
+        _total_score += compaction_score;
+        _total_inputs += inputs;
+        _total_deletes += num_dels;
+        if (size_tiered_enabled && !_has_size_tiered_candidate) {
+            if (inputs > 1 || num_dels > 0) {
+                _has_size_tiered_candidate = true;
+            } else {
+                const int64_t shifted = static_cast<int64_t>(compaction_level) + 1;
+                if (shifted >= 0 && shifted < 64) {
+                    const uint64_t bit = uint64_t{1} << shifted;
+                    if ((_seen_levels_mask & bit) != 0) {
+                        _has_size_tiered_candidate = true;
+                    } else {
+                        _seen_levels_mask |= bit;
+                    }
+                } else if (std::find(_overflow_levels.begin(), _overflow_levels.end(), compaction_level) !=
+                           _overflow_levels.end()) {
+                    _has_size_tiered_candidate = true;
+                } else {
+                    _overflow_levels.push_back(compaction_level);
+                }
+            }
+        }
+    }
+
+    int64_t finalize(bool size_tiered_enabled) const {
+        if (_total_inputs == 1 && _total_deletes == 0) {
+            // only 1 input and no delete, no need to do compaction
+            return -1;
+        }
+        if (size_tiered_enabled && !_has_size_tiered_candidate) {
+            return -1;
+        }
+        return _total_score;
+    }
+
+private:
+    int64_t _total_score = 0;
+    size_t _total_inputs = 0;
+    size_t _total_deletes = 0;
+    bool _has_size_tiered_candidate = false;
+    uint64_t _seen_levels_mask = 0;
+    std::vector<int32_t> _overflow_levels;
+};
+
+} // namespace
+
+int64_t TabletUpdates::_calc_raw_compaction_score_unlocked(const std::vector<uint32_t>& rowsets,
+                                                           bool size_tiered_enabled, bool* has_error) {
+    RawCompactionScoreAccumulator acc;
+    *has_error = false;
+
+    for (auto rowsetid : rowsets) {
+        auto itr = _rowset_stats.find(rowsetid);
+        if (itr == _rowset_stats.end()) {
+            // should not happen
+            string msg = strings::Substitute("rowset not found in rowset stats tablet=$0 rowset=$1",
+                                             _tablet.tablet_id(), rowsetid);
+            DCHECK(false) << msg;
+            LOG(WARNING) << msg;
+            *has_error = true;
+            return -1;
+        }
+        const RowsetStats* stat = itr->second.get();
+        acc.add(stat->compaction_score, stat->num_segments, stat->num_dels, stat->compaction_level,
+                size_tiered_enabled);
+    }
+    return acc.finalize(size_tiered_enabled);
+}
+
+bool TabletUpdates::peek_compaction_score(int64_t now_ms, int64_t* score) const {
+    if (_compaction_running.load(std::memory_order_acquire) || _error.load(std::memory_order_acquire)) {
+        *score = -1;
+        return true;
+    }
+    if (_last_compaction_time_ms.load(std::memory_order_relaxed) +
+                config::update_compaction_per_tablet_min_interval_seconds * 1000LL >
+        now_ms) {
+        *score = -1;
+        return true;
+    }
+
+    const uint64_t seq1 = _compaction_score_cache_seqlock.load(std::memory_order_acquire);
+    if (seq1 == 0 || (seq1 & 1) != 0) {
+        return false;
+    }
+
+    const bool valid = _cached_score_valid.load(std::memory_order_relaxed);
+    const uint64_t cached_applied_seq = _cached_applied_seq.load(std::memory_order_relaxed);
+    const int64_t raw_score = _cached_raw_compaction_score.load(std::memory_order_relaxed);
+    const bool cached_size_tiered = _cached_size_tiered_enabled.load(std::memory_order_relaxed);
+    const LevelConfig cached_level_cfg{
+            _cached_min_level_size.load(std::memory_order_relaxed),
+            _cached_level_multiple.load(std::memory_order_relaxed),
+            _cached_level_num.load(std::memory_order_relaxed),
+    };
+
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const uint64_t seq2 = _compaction_score_cache_seqlock.load(std::memory_order_relaxed);
+    if (seq1 != seq2 || !valid) {
+        return false;
+    }
+
+    if (cached_applied_seq != _applied_version_seq.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    if (cached_size_tiered != config::enable_pk_size_tiered_compaction_strategy ||
+        cached_level_cfg != _current_level_config()) {
+        return false;
+    }
+
+    *score = _scale_compaction_score(raw_score);
+    return true;
+}
+
 int64_t TabletUpdates::get_compaction_score() {
-    if (_compaction_running || _error) {
-        // don't do compaction
+    const int64_t now_ms = UnixMillis();
+    int64_t peeked = -1;
+    const bool peek_valid = peek_compaction_score(now_ms, &peeked);
+    if (peek_valid && peeked < 0) {
+        // Lock-free negative fast path (compaction running, error, cooldown, or cached -1).
         return -1;
     }
-    if (_last_compaction_time_ms + config::update_compaction_per_tablet_min_interval_seconds * 1000 > UnixMillis()) {
-        // don't do compaction
-        return -1;
-    }
-    vector<uint32_t> rowsets;
+
+    int64_t raw_score = -1;
+    bool has_error = false;
     {
         std::lock_guard rl(_lock);
         if (_edit_version_infos.empty()) {
@@ -2923,40 +3099,23 @@ int64_t TabletUpdates::get_compaction_score() {
                 return -1;
             }
         }
-        rowsets = _edit_version_infos[_apply_version_idx]->rowsets;
-    }
-    int64_t total_score = 0;
-    size_t total_inputs = 0;
-    size_t total_deletes = 0;
-    bool has_error = false;
-    std::map<int32_t, std::pair<size_t, size_t>> candidates_by_level;
-    {
-        std::lock_guard lg(_rowset_stats_lock);
-        for (auto rowsetid : rowsets) {
-            auto itr = _rowset_stats.find(rowsetid);
-            if (itr == _rowset_stats.end()) {
-                // should not happen
-                string msg = strings::Substitute("rowset not found in rowset stats tablet=$0 rowset=$1",
-                                                 _tablet.tablet_id(), rowsetid);
-                DCHECK(false) << msg;
-                LOG(WARNING) << msg;
-                has_error = true;
-                break;
-            } else if (itr->second->compaction_score > 0) {
-                total_score += itr->second->compaction_score;
-                total_inputs += std::max(1UL, itr->second->num_segments);
-                total_deletes += itr->second->num_dels;
-                if (config::enable_pk_size_tiered_compaction_strategy) {
-                    int32_t level = _calc_compaction_level(itr->second.get());
-                    auto candidate_itr = candidates_by_level.find(level);
-                    if (candidate_itr == candidates_by_level.end()) {
-                        candidates_by_level[level] =
-                                std::make_pair(std::max(1UL, itr->second->num_segments), itr->second->num_dels);
-                    } else {
-                        candidate_itr->second.first += std::max(1UL, itr->second->num_segments);
-                        candidate_itr->second.second += itr->second->num_dels;
-                    }
-                }
+
+        if (peek_compaction_score(now_ms, &peeked)) {
+            return peeked;
+        }
+
+        const uint64_t applied_seq = _applied_version_seq.load(std::memory_order_acquire);
+        {
+            std::lock_guard lg(_rowset_stats_lock);
+            const bool size_tiered_enabled = config::enable_pk_size_tiered_compaction_strategy;
+            const LevelConfig level_cfg = _current_level_config();
+            _refresh_rowset_stats_levels_unlocked(level_cfg);
+            raw_score = _calc_raw_compaction_score_unlocked(_edit_version_infos[_apply_version_idx]->rowsets,
+                                                            size_tiered_enabled, &has_error);
+            if (!has_error) {
+                _publish_compaction_score_cache_unlocked(applied_seq, raw_score, size_tiered_enabled, level_cfg);
+            } else {
+                _invalidate_compaction_score_cache_unlocked();
             }
         }
     }
@@ -2965,24 +3124,7 @@ int64_t TabletUpdates::get_compaction_score() {
         // do not do compaction
         return -1;
     }
-    if (total_inputs == 1 && total_deletes == 0) {
-        // only 1 input and no delete, no need to do compaction
-        return -1;
-    }
-    if (config::enable_pk_size_tiered_compaction_strategy) {
-        bool flag = false;
-        for (auto [_, candidate] : candidates_by_level) {
-            if (candidate.first > 1 || (candidate.first == 1 && candidate.second > 0)) {
-                flag = true;
-                break;
-            }
-        }
-        if (!flag) {
-            return -1;
-        }
-    }
-    // scale score to a reasonable range relative to the number of files * 10
-    return total_score / std::max<int64_t>(1, config::update_compaction_size_threshold / 10);
+    return _scale_compaction_score(raw_score);
 }
 
 struct CompactionEntry {
@@ -3109,7 +3251,7 @@ Status TabletUpdates::compaction(MemTracker* mem_tracker) {
         }
     }
     // give 10s time gitter, so same table's compaction don't start at same time
-    _last_compaction_time_ms = UnixMillis() + ThreadLocalRandomUniform(10000);
+    _last_compaction_time_ms.store(UnixMillis() + ThreadLocalRandomUniform(10000), std::memory_order_relaxed);
     if (info->inputs.empty()) {
         VLOG(2) << "no candidate rowset to do update compaction, tablet:" << _tablet.tablet_id();
         _compaction_running = false;
@@ -3313,7 +3455,7 @@ Status TabletUpdates::compaction_for_size_tiered(MemTracker* mem_tracker) {
                 _tablet.tablet_id(), version_count, _pending_commits.size());
     } else {
         // give 10s time gitter, so same table's compaction don't start at same time
-        _last_compaction_time_ms = UnixMillis() + ThreadLocalRandomUniform(10000);
+        _last_compaction_time_ms.store(UnixMillis() + ThreadLocalRandomUniform(10000), std::memory_order_relaxed);
     }
 
     int64_t del_rows = total_rows - stat.num_rows;
@@ -3636,16 +3778,16 @@ void TabletUpdates::get_compaction_status(std::string* json_result) {
     *json_result = std::string(strbuf.GetString());
 }
 
-int32_t TabletUpdates::_calc_compaction_level(RowsetStats* stats) {
+int32_t TabletUpdates::_calc_compaction_level(const RowsetStats* stats, const LevelConfig& level_cfg) {
     if (stats->num_rows == 0) {
         return -1;
     }
     size_t new_rows = stats->num_rows - stats->num_dels;
     size_t new_bytes = stats->byte_size * new_rows / stats->num_rows;
 
-    int64_t level_multiple = config::size_tiered_level_multiple;
-    int64_t min_level_size = config::size_tiered_min_level_size;
-    int64_t level_num = config::size_tiered_level_num;
+    int64_t level_multiple = level_cfg.level_multiple;
+    int64_t min_level_size = level_cfg.min_level_size;
+    int64_t level_num = level_cfg.level_num;
     int64_t max_level_size = min_level_size * pow(level_multiple, level_num);
 
     if (new_bytes == 0) {
@@ -3658,6 +3800,39 @@ int32_t TabletUpdates::_calc_compaction_level(RowsetStats* stats) {
         auto x = (double)new_bytes / min_level_size;
         return log(x) / log((double)level_multiple);
     }
+}
+
+int32_t TabletUpdates::_calc_compaction_level(RowsetStats* stats) {
+    return _calc_compaction_level(stats, _current_level_config());
+}
+
+TabletUpdates::LevelConfig TabletUpdates::_current_level_config() {
+    return LevelConfig{
+            config::size_tiered_min_level_size,
+            config::size_tiered_level_multiple,
+            config::size_tiered_level_num,
+    };
+}
+
+int32_t TabletUpdates::_calc_compaction_level_unlocked(const RowsetStats* stats) const {
+    const LevelConfig level_cfg = _has_rowset_stats_level_cfg ? _rowset_stats_level_cfg : _current_level_config();
+    return _calc_compaction_level(stats, level_cfg);
+}
+
+void TabletUpdates::_calc_compaction_score_and_level_unlocked(RowsetStats* stats) {
+    _calc_compaction_score(stats);
+    stats->compaction_level = _calc_compaction_level_unlocked(stats);
+}
+
+void TabletUpdates::_refresh_rowset_stats_levels_unlocked(const LevelConfig& level_cfg) {
+    if (_has_rowset_stats_level_cfg && _rowset_stats_level_cfg == level_cfg) {
+        return;
+    }
+    for (auto& [rsid, stat] : _rowset_stats) {
+        stat->compaction_level = _calc_compaction_level(stat.get(), level_cfg);
+    }
+    _rowset_stats_level_cfg = level_cfg;
+    _has_rowset_stats_level_cfg = true;
 }
 
 void TabletUpdates::_calc_compaction_score(RowsetStats* stats) {
@@ -4092,9 +4267,9 @@ Status TabletUpdates::link_from(Tablet* base_tablet, int64_t request_version, Ch
     RETURN_IF_ERROR(base_tablet->updates()->get_applied_rowsets(request_version, &rowsets, &version));
 
     // disable compaction temporarily when tablet just loaded
-    int64_t prev_last_compaction_time_ms = _last_compaction_time_ms;
-    DeferOp op([&] { _last_compaction_time_ms = prev_last_compaction_time_ms; });
-    _last_compaction_time_ms = UnixMillis();
+    int64_t prev_last_compaction_time_ms = _last_compaction_time_ms.load(std::memory_order_relaxed);
+    DeferOp op([&] { _last_compaction_time_ms.store(prev_last_compaction_time_ms, std::memory_order_relaxed); });
+    _last_compaction_time_ms.store(UnixMillis(), std::memory_order_relaxed);
 
     // 1. construct new rowsets
     auto kv_store = _tablet.data_dir()->get_meta();
@@ -4300,9 +4475,9 @@ Status TabletUpdates::convert_from(const std::shared_ptr<Tablet>& base_tablet, i
     EditVersion version;
     RETURN_IF_ERROR(base_tablet->updates()->get_applied_rowsets(request_version, &src_rowsets, &version));
     // disable compaction temporarily when tablet just loaded
-    int64_t prev_last_compaction_time_ms = _last_compaction_time_ms;
-    DeferOp op([&] { _last_compaction_time_ms = prev_last_compaction_time_ms; });
-    _last_compaction_time_ms = UnixMillis();
+    int64_t prev_last_compaction_time_ms = _last_compaction_time_ms.load(std::memory_order_relaxed);
+    DeferOp op([&] { _last_compaction_time_ms.store(prev_last_compaction_time_ms, std::memory_order_relaxed); });
+    _last_compaction_time_ms.store(UnixMillis(), std::memory_order_relaxed);
 
     auto kv_store = _tablet.data_dir()->get_meta();
     auto tablet_id = _tablet.tablet_id();
@@ -4561,9 +4736,9 @@ Status TabletUpdates::reorder_from(const std::shared_ptr<Tablet>& base_tablet, i
     std::unique_ptr<MemPool> mem_pool(new MemPool());
 
     // disable compaction temporarily when tablet just loaded
-    int64_t prev_last_compaction_time_ms = _last_compaction_time_ms;
-    DeferOp op([&] { _last_compaction_time_ms = prev_last_compaction_time_ms; });
-    _last_compaction_time_ms = UnixMillis();
+    int64_t prev_last_compaction_time_ms = _last_compaction_time_ms.load(std::memory_order_relaxed);
+    DeferOp op([&] { _last_compaction_time_ms.store(prev_last_compaction_time_ms, std::memory_order_relaxed); });
+    _last_compaction_time_ms.store(UnixMillis(), std::memory_order_relaxed);
 
     auto kv_store = _tablet.data_dir()->get_meta();
     auto tablet_id = _tablet.tablet_id();
@@ -4991,9 +5166,9 @@ Status TabletUpdates::load_snapshot(const SnapshotMeta& snapshot_meta, bool rest
                                     _tablet.tablet_id(), _error_msg));
     }
     // disable compaction temporarily when doing load_snapshot
-    int64_t prev_last_compaction_time_ms = _last_compaction_time_ms;
-    DeferOp op([&] { _last_compaction_time_ms = prev_last_compaction_time_ms; });
-    _last_compaction_time_ms = UnixMillis();
+    int64_t prev_last_compaction_time_ms = _last_compaction_time_ms.load(std::memory_order_relaxed);
+    DeferOp op([&] { _last_compaction_time_ms.store(prev_last_compaction_time_ms, std::memory_order_relaxed); });
+    _last_compaction_time_ms.store(UnixMillis(), std::memory_order_relaxed);
 
     // A utility function used to ensure that segment files have been placed under the
     // tablet directory.
@@ -5128,6 +5303,9 @@ Status TabletUpdates::load_snapshot(const SnapshotMeta& snapshot_meta, bool rest
         STLClearObject(&_rowset_stats);
 
         _apply_version_idx = 0;
+        _applied_version_seq.fetch_add(1, std::memory_order_release);
+        _invalidate_compaction_score_cache_unlocked();
+        _invalidate_rowset_stats_level_cfg_unlocked();
         _rowsets = std::move(new_rowsets);
 
         auto& new_version = _edit_version_infos.emplace_back(std::make_unique<EditVersionInfo>());
@@ -5200,7 +5378,7 @@ Status TabletUpdates::load_snapshot(const SnapshotMeta& snapshot_meta, bool rest
             stats->byte_size = rowset->data_disk_size();
             stats->num_dels = _get_rowset_num_deletes(*rowset);
             stats->partial_update_by_column = rowset->is_column_mode_partial_update();
-            _calc_compaction_score(stats.get());
+            _calc_compaction_score_and_level_unlocked(stats.get());
             _rowset_stats.emplace(rid, std::move(stats));
         }
 
@@ -5306,28 +5484,51 @@ Status TabletUpdates::clear_meta() {
     STLClearObject(&_rowset_stats);
     // If this get cleared, every other thread that uses variable should recheck it's valid state after acquiring _lock
     STLClearObject(&_edit_version_infos);
+    _applied_version_seq.fetch_add(1, std::memory_order_release);
+    _invalidate_compaction_score_cache_unlocked();
+    _invalidate_rowset_stats_level_cfg_unlocked();
     return Status::OK();
 }
 
 void TabletUpdates::_update_total_stats(const std::vector<uint32_t>& rowsets, size_t* row_count_before,
                                         size_t* row_count_after) {
+    const uint64_t applied_seq = _applied_version_seq.load(std::memory_order_acquire);
+
     std::lock_guard l(_rowset_stats_lock);
+    const bool size_tiered_enabled = config::enable_pk_size_tiered_compaction_strategy;
+    const LevelConfig level_cfg = _current_level_config();
+    _refresh_rowset_stats_levels_unlocked(level_cfg);
     if (row_count_before != nullptr) {
         *row_count_before = _cur_total_rows - _cur_total_dels;
     }
     size_t nrow = 0;
     size_t ndel = 0;
+    bool has_error = false;
+    RawCompactionScoreAccumulator acc;
     for (auto rid : rowsets) {
         auto itr = _rowset_stats.find(rid);
         if (itr != _rowset_stats.end()) {
-            nrow += itr->second->num_rows;
-            ndel += itr->second->num_dels;
+            const RowsetStats* stat = itr->second.get();
+            nrow += stat->num_rows;
+            ndel += stat->num_dels;
+            acc.add(stat->compaction_score, stat->num_segments, stat->num_dels, stat->compaction_level,
+                    size_tiered_enabled);
+        } else {
+            LOG(WARNING) << "rowset not found in rowset stats tablet=" << _tablet.tablet_id() << " rowset=" << rid;
+            has_error = true;
         }
     }
     _cur_total_rows = nrow;
     _cur_total_dels = ndel;
     if (row_count_after != nullptr) {
         *row_count_after = _cur_total_rows - _cur_total_dels;
+    }
+
+    if (has_error) {
+        _invalidate_compaction_score_cache_unlocked();
+    } else {
+        _publish_compaction_score_cache_unlocked(applied_seq, acc.finalize(size_tiered_enabled), size_tiered_enabled,
+                                                 level_cfg);
     }
 }
 
@@ -5877,9 +6078,19 @@ Status TabletUpdates::recover() {
         stats->partial_update_by_column = rowset->is_column_mode_partial_update();
         DCHECK_LE(stats->num_dels, stats->num_rows) << " tabletid:" << _tablet.tablet_id() << " rowset:" << rsid;
         _calc_compaction_score(stats.get());
+        stats->compaction_level = _calc_compaction_level(stats.get());
         _rowset_stats[rsid] = std::move(stats);
     }
+    l2.unlock();
     LOG(INFO) << "Primary tablet rebuild rowset stats finish. tablet_id: " << _tablet.tablet_id();
+
+    {
+        std::lock_guard l1(_lock);
+        _applied_version_seq.fetch_add(1, std::memory_order_release);
+        std::lock_guard stats_lg(_rowset_stats_lock);
+        _invalidate_compaction_score_cache_unlocked();
+        _invalidate_rowset_stats_level_cfg_unlocked();
+    }
 
     // reset error state
     _error_msg = "";
@@ -5987,6 +6198,7 @@ Status TabletUpdates::skip_apply(int64_t* txn_id, EditVersion* version) {
             auto stats = std::make_unique<RowsetStats>();
             _calc_compaction_score(stats.get());
             std::lock_guard lg(_rowset_stats_lock);
+            stats->compaction_level = _calc_compaction_level_unlocked(stats.get());
             _rowset_stats[rowset_id] = std::move(stats);
         }
         skipped_info = std::make_unique<EditVersionInfo>(*next);
@@ -6050,7 +6262,7 @@ Status TabletUpdates::compaction_random(MemTracker* mem_tracker) {
     }
 
     // give 10s time gitter, so same table's compaction don't start at same time
-    _last_compaction_time_ms = UnixMillis() + ThreadLocalRandomUniform(10000);
+    _last_compaction_time_ms.store(UnixMillis() + ThreadLocalRandomUniform(10000), std::memory_order_relaxed);
     if (info->inputs.empty()) {
         VLOG(2) << "no candidate rowset to do update compaction, tablet:" << _tablet.tablet_id();
         _compaction_running = false;
