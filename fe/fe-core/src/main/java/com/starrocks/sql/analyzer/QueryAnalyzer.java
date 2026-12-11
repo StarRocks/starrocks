@@ -30,6 +30,7 @@ import com.starrocks.analysis.CaseWhenClause;
 import com.starrocks.analysis.CompoundPredicate;
 import com.starrocks.analysis.Expr;
 import com.starrocks.analysis.FunctionCallExpr;
+import com.starrocks.analysis.FunctionParams;
 import com.starrocks.analysis.HintNode;
 import com.starrocks.analysis.IntLiteral;
 import com.starrocks.analysis.JoinOperator;
@@ -1630,10 +1631,6 @@ public class QueryAnalyzer {
                     List<CaseWhenClause> clauses = Lists.newArrayList(caseWhenClause);
 
                     CaseExpr caseWhen = new CaseExpr(null, clauses, null);
-<<<<<<< HEAD
-                    FunctionCallExpr functionCallExpr = new FunctionCallExpr(
-                            pivotAggregation.getFunctionCallExpr().getFnName(), Lists.newArrayList(caseWhen));
-=======
                     // Keep DISTINCT and the constant arguments after the first, as in count(DISTINCT x) or
                     // percentile_approx(x, 0.5); they were dropped, so count(DISTINCT x) counted every row.
                     // Only the first argument is limited to the rows of the pivot value, so a later argument that
@@ -1650,15 +1647,14 @@ public class QueryAnalyzer {
                             Expr arg = measure.getChild(j);
                             if (!arg.isConstant()) {
                                 throw new SemanticException("PIVOT aggregate function %s supports a column only in " +
-                                        "its first argument, got %s", measure.getFnName(), ExprToSql.toSql(arg));
+                                        "its first argument, got %s", measure.getFnName(), arg.toSql());
                             }
                             args.add(arg);
                         }
                         args.addAll(measureParams.exprs().subList(argCount, measureParams.exprs().size()));
                     }
-                    FunctionCallExpr functionCallExpr = new FunctionCallExpr(measure.getFnName().toString(),
+                    FunctionCallExpr functionCallExpr = new FunctionCallExpr(measure.getFnName(),
                             new FunctionParams(measure.isDistinct(), args, measureParams.getOrderByElements()));
->>>>>>> 4beb6a5 ([BugFix] Keep DISTINCT and constant arguments of a PIVOT measure (#86502))
                     analyzeExpression(functionCallExpr, analyzeState, queryScope);
                     node.addRewrittenAggFunction(functionCallExpr);
                 }
