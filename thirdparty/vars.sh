@@ -196,10 +196,10 @@ LEVELDB_SOURCE=leveldb-1.20
 LEVELDB_MD5SUM="298b5bddf12c675d6345784261302252"
 
 # brpc
-BRPC_DOWNLOAD="https://github.com/apache/brpc/archive/refs/tags/1.9.0.tar.gz"
-BRPC_NAME=brpc-1.9.0.tar.gz
-BRPC_SOURCE=brpc-1.9.0
-BRPC_MD5SUM="a2b626d96a5b017f2a6701ffa594530c"
+BRPC_DOWNLOAD="https://github.com/apache/brpc/archive/refs/tags/1.18.0.tar.gz"
+BRPC_NAME=brpc-1.18.0.tar.gz
+BRPC_SOURCE=brpc-1.18.0
+BRPC_MD5SUM="7ccfa535f97a5216a422ca1333802e7d"
 
 # rocksdb
 ROCKSDB_DOWNLOAD="https://github.com/facebook/rocksdb/archive/refs/tags/v6.22.1.zip"
@@ -232,16 +232,16 @@ PULSAR_SOURCE=pulsar-client-cpp-3.3.0
 PULSAR_MD5SUM="348b7e5ec39e50547668520d13a417a1"
 
 # zstd
-ZSTD_DOWNLOAD="https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz"
-ZSTD_NAME=zstd-1.5.7.tar.gz
-ZSTD_SOURCE=zstd-1.5.7
-ZSTD_MD5SUM="780fc1896922b1bc52a4e90980cdda48"
+ZSTD_DOWNLOAD="https://github.com/facebook/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz"
+ZSTD_NAME=zstd-1.6.0.tar.gz
+ZSTD_SOURCE=zstd-1.6.0
+ZSTD_MD5SUM="b9ed8b476cd65a9c0122d630684237fc"
 
 # brotli
-BROTLI_DOWNLOAD="https://github.com/google/brotli/archive/v1.0.9.tar.gz"
-BROTLI_NAME="brotli-1.0.9.tar.gz"
-BROTLI_SOURCE="brotli-1.0.9"
-BROTLI_MD5SUM="c2274f0c7af8470ad514637c35bcee7d"
+BROTLI_DOWNLOAD="https://github.com/google/brotli/archive/v1.2.1.tar.gz"
+BROTLI_NAME="brotli-1.2.1.tar.gz"
+BROTLI_SOURCE="brotli-1.2.1"
+BROTLI_MD5SUM="960bffba8ce7a63451cd700b8f0aaa10"
 
 # flatbuffers
 FLATBUFFERS_DOWNLOAD="https://github.com/google/flatbuffers/archive/v1.10.0.tar.gz"
@@ -260,6 +260,12 @@ S2_DOWNLOAD="https://github.com/google/s2geometry/archive/v0.9.0.tar.gz"
 S2_NAME=s2geometry-0.9.0.tar.gz
 S2_SOURCE=s2geometry-0.9.0
 S2_MD5SUM="293552c7646193b8b4a01556808fe155"
+
+# H3
+H3_DOWNLOAD="https://codeload.github.com/uber/h3/tar.gz/1b536c34225191ba24a75a840f634d4a48c3b206"
+H3_NAME=h3-4.5.0-1b536c34225191ba24a75a840f634d4a48c3b206.tar.gz
+H3_SOURCE=h3-1b536c34225191ba24a75a840f634d4a48c3b206
+H3_MD5SUM="f30096c74df021de1ee15f0e03d083fe"
 
 # BITSHUFFLE
 BITSHUFFLE_DOWNLOAD="https://github.com/kiyo-masui/bitshuffle/archive/0.5.1.tar.gz"
@@ -309,6 +315,12 @@ RAGEL_DOWNLOAD="https://www.colm.net/files/ragel/ragel-6.10.tar.gz"
 RAGEL_NAME="ragel-6.10.tar.gz"
 RAGEL_SOURCE="ragel-6.10"
 RAGEL_MD5SUM="748cae8b50cffe9efcaa5acebc6abf0d"
+
+# HYPERSCAN provided by vectorscan
+HYPERSCAN_DOWNLOAD="https://github.com/VectorCamp/vectorscan/archive/refs/tags/vectorscan/5.4.14.tar.gz"
+HYPERSCAN_NAME="vectorscan-5.4.14.tar.gz"
+HYPERSCAN_SOURCE="vectorscan-vectorscan-5.4.14"
+HYPERSCAN_MD5SUM="f924ffb3c18697f8fba44cdf5e42e455"
 
 # mariadb-connector-c
 MARIADB_DOWNLOAD="https://github.com/mariadb-corporation/mariadb-connector-c/archive/refs/tags/v3.1.14.tar.gz"
@@ -438,10 +450,10 @@ GRPC_SOURCE="grpc-1.43.0"
 GRPC_MD5SUM="92559743e7b5d3f67486c4c0de2f5cbe"
 
 # simdutf
-SIMDUTF_DOWNLOAD="https://github.com/simdutf/simdutf/archive/refs/tags/v9.1.0.tar.gz"
-SIMDUTF_NAME="simdutf-9.1.0.tar.gz"
-SIMDUTF_SOURCE="simdutf-9.1.0"
-SIMDUTF_MD5SUM="e55123960edadb8d9987fa30f877e588"
+SIMDUTF_DOWNLOAD="https://github.com/simdutf/simdutf/archive/refs/tags/v9.4.0.tar.gz"
+SIMDUTF_NAME="simdutf-9.4.0.tar.gz"
+SIMDUTF_SOURCE="simdutf-9.4.0"
+SIMDUTF_MD5SUM="d10e794f96eb7522b87aeb0a36521454"
 
 # icu
 ICU_DOWNLOAD="https://github.com/unicode-org/icu/releases/download/release-76-1/icu4c-76_1-src.zip"
@@ -490,10 +502,10 @@ BLAKE3_SOURCE="BLAKE3-1.8.5"
 BLAKE3_MD5SUM="3731247eb9086571ba7128a794c1d2d3"
 
 # xxhash
-XXHASH_DOWNLOAD="https://github.com/Cyan4973/xxHash/archive/refs/tags/v0.8.3.tar.gz"
-XXHASH_NAME=xxHash-0.8.3.tar.gz
-XXHASH_SOURCE=xxHash-0.8.3
-XXHASH_MD5SUM="599804eb9555e51c05f1b821f9212a07"
+XXHASH_DOWNLOAD="https://github.com/Cyan4973/xxHash/archive/refs/tags/v0.8.4.tar.gz"
+XXHASH_NAME=xxHash-0.8.4.tar.gz
+XXHASH_SOURCE=xxHash-0.8.4
+XXHASH_MD5SUM="918fa44277d81b1ac1d02ac075df4ec1"
 
 # benchgen
 BENCHGEN_DOWNLOAD="https://github.com/StarRocks/benchgen/archive/refs/tags/v26.03.11.tar.gz"
@@ -504,18 +516,67 @@ BENCHGEN_MD5SUM="fd97eb82eb4c629d7916b6d012c7e81d"
 # paimon-cpp
 # NOTE: all its third-party deps are BUNDLED and downloaded by its own cmake
 # at build time (network required when building this package)
-PAIMON_CPP_DOWNLOAD="https://github.com/apache/paimon-cpp/releases/download/v0.3.0/apache-paimon-cpp-0.3.0-src.tgz"
-PAIMON_CPP_NAME="apache-paimon-cpp-0.3.0-src.tgz"
-PAIMON_CPP_SOURCE="paimon-cpp-0.3.0"
-PAIMON_CPP_MD5SUM="e82940588fa423926cb47b2617cf21dc"
+PAIMON_CPP_DOWNLOAD="https://archive.apache.org/dist/paimon/paimon-cpp-0.4.0/apache-paimon-cpp-0.4.0-src.tgz"
+PAIMON_CPP_NAME="apache-paimon-cpp-0.4.0-src.tgz"
+PAIMON_CPP_SOURCE="paimon-cpp-0.4.0"
+PAIMON_CPP_MD5SUM="f62b384ccb9ad325acf5f248c2fe7877"
+
+# nsjail, the sandbox a deployment can launch Python UDF workers under (see the
+# PyWorkerManager launch hook in be/src/exprs/udf/python/env.h)
+NSJAIL_DOWNLOAD="https://github.com/google/nsjail/archive/refs/tags/3.6.tar.gz"
+NSJAIL_NAME=nsjail-3.6.tar.gz
+NSJAIL_SOURCE=nsjail-3.6
+NSJAIL_MD5SUM="9abc3a5567dd3cd2fc1c79c41ea0e5eb"
+
+# kafel, the seccomp policy compiler nsjail builds into itself. nsjail keeps it as a
+# git submodule, which its release archive does not carry, so it is downloaded on its
+# own and moved into the nsjail source tree (see download-thirdparty.sh). The revision
+# is the one nsjail 3.6 pins.
+KAFEL_DOWNLOAD="https://github.com/google/kafel/archive/76d0f41bf3eb5c4008713d64b9767b461a9129a3.tar.gz"
+KAFEL_NAME=kafel-76d0f41bf3eb5c4008713d64b9767b461a9129a3.tar.gz
+KAFEL_SOURCE=kafel-76d0f41bf3eb5c4008713d64b9767b461a9129a3
+KAFEL_MD5SUM="ebc4f191e6ed09a1f1b271dc3f0679a5"
+
+# libnl, which nsjail includes unconditionally for its macvlan support
+LIBNL_DOWNLOAD="https://github.com/thom311/libnl/releases/download/libnl3_12_0/libnl-3.12.0.tar.gz"
+LIBNL_NAME=libnl-3.12.0.tar.gz
+LIBNL_SOURCE=libnl-3.12.0
+LIBNL_MD5SUM="f9112ca215807fe65eecd583d8f180cc"
+
+# Dependencies of starlet (USE_STAROS) that BE links from here instead of the starlet
+# artifacts. The versions must match the starlet release in starlet-artifacts-version.sh:
+# libstarlet references google::cloud::v2_36 and the prometheus-cpp 0.13 API.
+# prometheus-cpp
+PROMETHEUS_CPP_DOWNLOAD="https://github.com/jupp0r/prometheus-cpp/archive/v0.13.0.tar.gz"
+PROMETHEUS_CPP_NAME=prometheus-cpp-0.13.0.tar.gz
+PROMETHEUS_CPP_SOURCE=prometheus-cpp-0.13.0
+PROMETHEUS_CPP_MD5SUM="5441cc3dc5277e9ede392f565f6fe4c1"
+
+# crc32c
+CRC32C_DOWNLOAD="https://github.com/google/crc32c/archive/1.1.2.tar.gz"
+CRC32C_NAME=crc32c-1.1.2.tar.gz
+CRC32C_SOURCE=crc32c-1.1.2
+CRC32C_MD5SUM="cc0338e6a60c38cab04a70a2c36cd9f2"
+
+# nlohmann_json
+NLOHMANN_JSON_DOWNLOAD="https://github.com/nlohmann/json/archive/v3.11.3.tar.gz"
+NLOHMANN_JSON_NAME=nlohmann-json-3.11.3.tar.gz
+NLOHMANN_JSON_SOURCE=json-3.11.3
+NLOHMANN_JSON_MD5SUM="d603041cbc6051edbaa02ebb82cf0aa9"
+
+# google-cloud-cpp
+GOOGLE_CLOUD_CPP_DOWNLOAD="https://github.com/googleapis/google-cloud-cpp/archive/refs/tags/v2.36.0.tar.gz"
+GOOGLE_CLOUD_CPP_NAME=google-cloud-cpp-2.36.0.tar.gz
+GOOGLE_CLOUD_CPP_SOURCE=google-cloud-cpp-2.36.0
+GOOGLE_CLOUD_CPP_MD5SUM="875563e29fed339fc56f6d6c7d3c72ca"
 
 # all thirdparties which need to be downloaded is set in array TP_ARCHIVES
 TP_ARCHIVES="CLUCENE LIBEVENT OPENSSL THRIFT PROTOBUF GFLAGS GLOG GTEST RAPIDJSON SIMDJSON SNAPPY GPERFTOOLS ZLIB LZ4 BZIP CURL \
-            RE2 BOOST LEVELDB BRPC ROCKSDB KRB5 SASL LIBRDKAFKA PULSAR FLATBUFFERS ARROW BROTLI ZSTD S2 BITSHUFFLE CROARINGBITMAP \
+            RE2 BOOST LEVELDB BRPC ROCKSDB KRB5 SASL LIBRDKAFKA PULSAR FLATBUFFERS ARROW BROTLI ZSTD S2 H3 BITSHUFFLE CROARINGBITMAP \
             JEMALLOC CCTZ FMT RYU BREAK_PAD HADOOPSRC JDK RAGEL HYPERSCAN MARIADB JINDOSDK AWS_SDK_CPP VPACK OPENTELEMETRY \
             BENCHMARK FAST_FLOAT STARCACHE STREAMVBYTE JANSSON AVRO SERDES GCS_CONNECTOR LZO2 DATASKETCHES \
             FIU LIBDEFLATE LLVM ABSL CARES GRPC SIMDUTF TENANN POCO ICU XSIMD LIBXML2 AZURE LIBDIVIDE PPROF FLAMEGRAPH XXHASH \
-            BLAKE3 BENCHGEN PAIMON_CPP"
+            BLAKE3 BENCHGEN PAIMON_CPP LIBNL KAFEL NSJAIL PROMETHEUS_CPP CRC32C NLOHMANN_JSON GOOGLE_CLOUD_CPP"
 
 if [[ -n "${STARROCKS_TP_VARS_OVERRIDE:-}" ]]; then
     . "${STARROCKS_TP_VARS_OVERRIDE}"

@@ -227,6 +227,10 @@ Status StreamLoadAction::_handle_batch_write(starrocks::HttpRequest* http_req, S
     }
     ctx->mc_read_data_cost_nanos = MonotonicNanos() - ctx->start_nanos;
     ctx->load_parameters = get_load_parameters_from_http(http_req);
+    if (ctx->buffer == nullptr) {
+        // no data is received, e.g. the body is empty
+        ASSIGN_OR_RETURN(ctx->buffer, ByteBuffer::allocate_with_tracker(0));
+    }
     ctx->buffer->flip_to_read();
     return _batch_write_mgr->append_data(ctx);
 }
@@ -295,10 +299,10 @@ int StreamLoadAction::on_header(HttpRequest* req) {
 }
 
 Status StreamLoadAction::_on_header(HttpRequest* http_req, StreamLoadContext* ctx) {
-    // auth information
-    if (!parse_basic_auth(*http_req, &ctx->auth)) {
-        LOG(WARNING) << "parse basic authorization failed." << ctx->brief();
-        return Status::InternalError("no valid Basic authorization");
+    // auth information (Basic or Bearer)
+    if (!parse_auth(*http_req, &ctx->auth)) {
+        LOG(WARNING) << "parse authorization failed." << ctx->brief();
+        return Status::InternalError("no valid authorization");
     }
 
     if (!http_req->header(HTTP_ENABLE_MERGE_COMMIT).empty()) {
@@ -348,13 +352,6 @@ Status StreamLoadAction::_on_header(HttpRequest* http_req, StreamLoadContext* ct
                    << " ]. Set ignore_json_size to skip the check, although it may lead huge memory consuming.";
                 return Status::InternalError(ss.str());
             }
-            // Allocate buffer in advance, since the json payload cannot be parsed in stream mode.
-            // For efficiency reasons, simdjson requires a string with a few bytes (simdjson::SIMDJSON_PADDING) at the end.
-            ASSIGN_OR_RETURN(ctx->buffer,
-                             ByteBuffer::allocate_with_tracker(ctx->body_bytes, simdjson::SIMDJSON_PADDING));
-        } else if (ctx->enable_batch_write) {
-            // batch write does not support parsing data in stream mode
-            ASSIGN_OR_RETURN(ctx->buffer, ByteBuffer::allocate_with_tracker(ctx->body_bytes));
         }
     } else {
 #ifndef BE_TEST
@@ -375,7 +372,9 @@ Status StreamLoadAction::_on_header(HttpRequest* http_req, StreamLoadContext* ct
     }
 
     if (ctx->enable_batch_write) {
-        return Status::OK();
+        // Refused here already, before the body is received.
+        RETURN_IF_ERROR(check_merge_commit_format(http_req->header(HTTP_FORMAT_KEY)));
+        return check_merge_commit_skip_header(http_req->header(HTTP_FORMAT_KEY), http_req->header(HTTP_SKIP_HEADER));
     }
 
     // Check if the process is going to quit before beginning the transaction, to avoid
@@ -410,10 +409,19 @@ void StreamLoadAction::on_chunk_data(HttpRequest* req) {
     while ((len = evbuffer_get_length(evbuf)) > 0) {
         if (ctx->buffer == nullptr) {
             // Initialize buffer.
-            ASSIGN_OR_SET_STATUS_AND_RETURN_IF_ERROR(
-                    ctx->status, ctx->buffer,
-                    ByteBuffer::allocate_with_tracker(processInBatchMode ? std::max(len, ctx->kDefaultBufferSize)
-                                                                         : len));
+            if (processInBatchMode && ctx->body_bytes > 0) {
+                // For json format or batch write, the data cannot be parsed in stream mode, so allocate the whole
+                // body at once. For efficiency reasons, simdjson requires a string with a few bytes
+                // (simdjson::SIMDJSON_PADDING) at the end.
+                size_t padding = ctx->format == TFileFormatType::FORMAT_JSON ? simdjson::SIMDJSON_PADDING : 0;
+                ASSIGN_OR_SET_STATUS_AND_RETURN_IF_ERROR(ctx->status, ctx->buffer,
+                                                         ByteBuffer::allocate_with_tracker(ctx->body_bytes, padding));
+            } else {
+                ASSIGN_OR_SET_STATUS_AND_RETURN_IF_ERROR(
+                        ctx->status, ctx->buffer,
+                        ByteBuffer::allocate_with_tracker(processInBatchMode ? std::max(len, ctx->kDefaultBufferSize)
+                                                                             : len));
+            }
         } else if (ctx->buffer->remaining() < len) {
             if (processInBatchMode) {
                 // For json format or batch write, we need build a complete data before we push the buffer to the pipe.
@@ -621,6 +629,25 @@ Status StreamLoadAction::_process_put(HttpRequest* http_req, StreamLoadContext* 
             request.__set_partial_update_mode(TPartialUpdateMode::type::AUTO_MODE);
         } else if (http_req->header(HTTP_PARTIAL_UPDATE_MODE) == "column") {
             request.__set_partial_update_mode(TPartialUpdateMode::type::COLUMN_UPSERT_MODE);
+        } else if (http_req->header(HTTP_PARTIAL_UPDATE_MODE) == "flexible_row") {
+            // Flexible partial update: each JSON row updates only the columns present in it, applied in row
+            // mode. The separate flexible bit makes FE plan the per-row column sets. Without it the load
+            // would run as a plain partial update of the union of the columns and overwrite the columns a
+            // row omits with NULL, so the token is refused, not ignored, while the feature is off.
+            if (!config::enable_flexible_partial_update) {
+                return Status::NotSupported(
+                        "partial_update_mode=flexible_row requires enable_flexible_partial_update to be enabled on "
+                        "the BE and the FE");
+            }
+            request.__set_partial_update_mode(TPartialUpdateMode::type::ROW_MODE);
+            request.__set_flexible_partial_update(true);
+        } else if (http_req->header(HTTP_PARTIAL_UPDATE_MODE) == "flexible") {
+            // The column-mode apply of a flexible partial update is not supported yet. Refuse the token rather
+            // than ignore it: run as a plain partial update, the load would overwrite the columns a row omits
+            // with NULL.
+            return Status::NotSupported(
+                    "partial_update_mode=flexible (flexible partial update in column mode) is not supported yet; "
+                    "use partial_update_mode=flexible_row");
         }
     }
     if (!http_req->header(HTTP_TRANSMISSION_COMPRESSION_TYPE).empty()) {
@@ -676,6 +703,7 @@ Status StreamLoadAction::_process_put(HttpRequest* http_req, StreamLoadContext* 
         LOG(WARNING) << "plan streaming load failed. errmsg=" << plan_status.message() << ctx->brief();
         return plan_status;
     }
+    RETURN_IF_ERROR(check_planned_as_flexible_partial_update(request, ctx->put_result.params));
     VLOG(3) << "params is " << thrift_plan_debug_string(ctx->put_result.params);
     // if we not use streaming, we must download total content before we begin
     // to process this load

@@ -16,6 +16,7 @@
 
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <climits>
 
 #include "base/debug/trace.h"
@@ -32,14 +33,17 @@
 #include "runtime/current_thread.h"
 #include "storage/lake/lake_persistent_index.h"
 #include "storage/lake/lake_primary_key_recover.h"
+#include "storage/lake/lake_proto_normalizer.h"
 #include "storage/lake/meta_file.h"
+#include "storage/lake/primary_key_manager.h"
+#include "storage/lake/replication_schema_utils.h"
 #include "storage/lake/table_schema_service.h"
 #include "storage/lake/tablet.h"
 #include "storage/lake/tablet_metadata.h"
 #include "storage/lake/tablet_range_helper.h"
 #include "storage/lake/tablet_reshard_helper.h"
 #include "storage/lake/tablet_write_log_manager.h"
-#include "storage/lake/update_manager.h"
+#include "storage/lake/vacuum.h"
 #include "storage/tablet_schema.h"
 
 namespace starrocks::lake {
@@ -421,18 +425,69 @@ void collect_idg_orphan_files(const IndexDeltaGroupMetadataPB& old_idg_meta,
     }
 }
 
+// Rowset IDs are allocated in increasing order, so inputs below the ID of every rowset in |metadata| have been
+// replaced, not lost.
+bool input_rowsets_replaced(const TxnLogPB_OpCompaction& op, const TabletMetadataPB& metadata) {
+    if (op.input_rowsets().empty()) {
+        return false;
+    }
+    if (metadata.rowsets().empty()) {
+        return true;
+    }
+    // Fast path for a compaction that still applies, the common case: a rowset whose ID is not above the first input is
+    // not above the largest input either.
+    if (metadata.rowsets(0).id() <= op.input_rowsets(0)) {
+        return false;
+    }
+    const uint32_t max_input_id = *std::max_element(op.input_rowsets().begin(), op.input_rowsets().end());
+    return std::all_of(metadata.rowsets().begin(), metadata.rowsets().end(),
+                       [&](const RowsetMetadataPB& rowset) { return rowset.id() > max_input_id; });
+}
+
 } // namespace
+
+// A full replication from a shared-nothing cluster replaces all rowsets of the tablet with new ones numbered from
+// next_rowset_id. A compaction planned before it finds none of its input rowsets at publish, and can apply neither
+// now nor on a retry. Drop it, as cross-publish drops a compaction it cannot apply: the version publishes as a no-op,
+// and the output files, which only this compaction wrote, are deleted.
+bool TxnLogApplier::drop_compaction_with_replaced_inputs(const Tablet& tablet, const TxnLogPB& log,
+                                                         const TabletMetadataPB& metadata) {
+    bool replaced;
+    if (log.has_op_compaction()) {
+        replaced = input_rowsets_replaced(log.op_compaction(), metadata);
+    } else {
+        const auto& subtasks = log.op_parallel_compaction().subtask_compactions();
+        replaced = !subtasks.empty() && std::all_of(subtasks.begin(), subtasks.end(), [&](const auto& subtask) {
+            return input_rowsets_replaced(subtask, metadata);
+        });
+    }
+    if (!replaced) {
+        return false;
+    }
+    auto output_files = tablet_reshard_helper::collect_compaction_output_files(log, tablet.tablet_mgr());
+    LOG(WARNING) << "Drop compaction whose input rowsets were all replaced, tablet=" << log.tablet_id()
+                 << " txn=" << log.txn_id() << ", delete " << output_files.size() << " output file(s): ["
+                 << JoinStrings(output_files, ", ") << "]";
+    delete_files_async(std::move(output_files));
+    observe_no_op_apply();
+    return true;
+}
 
 class PrimaryKeyTxnLogApplier : public TxnLogApplier {
 public:
     PrimaryKeyTxnLogApplier(const Tablet& tablet, MutableTabletMetadataPtr metadata, int64_t new_version,
-                            bool rebuild_pindex, bool skip_write_tablet_metadata)
+                            bool rebuild_pindex, bool skip_write_tablet_metadata, TabletMetadataPtr base_metadata)
             : _tablet(tablet),
               _metadata(std::move(metadata)),
+              _base_metadata(std::move(base_metadata)),
               _base_version(_metadata->version()),
               _new_version(new_version),
               _builder(_tablet, _metadata),
               _rebuild_pindex(rebuild_pindex) {
+        // The index rebuild and the delete vector lookups would ignore any other metadata and read the base
+        // version back from storage.
+        DCHECK(_base_metadata == nullptr ||
+               (_base_metadata->id() == _metadata->id() && _base_metadata->version() == _base_version));
         _metadata->set_version(_new_version);
         _skip_write_tablet_metadata = skip_write_tablet_metadata;
     }
@@ -443,7 +498,7 @@ public:
 
     Status check_meta_version() {
         // check tablet meta
-        RETURN_IF_ERROR(_tablet.update_mgr()->check_meta_version(_tablet, _base_version));
+        RETURN_IF_ERROR(_tablet.primary_key_mgr()->check_meta_version(_tablet, _base_version));
         return Status::OK();
     }
 
@@ -453,12 +508,16 @@ public:
             // then we can retry again.
             // 1. unload index first
             _index_entry->value().unload();
+            // The entry outlives this publish when another holder still references it, so it must not stay
+            // charged for the memory the unload just freed.
+            _tablet.primary_key_mgr()->index_cache().update_object_size(_index_entry,
+                                                                        _index_entry->value().memory_usage());
             // 2. and then release guard
             _guard.reset(nullptr);
             // 3. remove index from cache to save resource
-            _tablet.update_mgr()->remove_primary_index_cache(_index_entry);
+            _tablet.primary_key_mgr()->remove_primary_index_cache(_index_entry);
         } else {
-            _tablet.update_mgr()->release_primary_index_cache(_index_entry);
+            _tablet.primary_key_mgr()->release_primary_index_cache(_index_entry);
         }
         _index_entry = nullptr;
     }
@@ -476,14 +535,18 @@ public:
             _metadata->clear_sstable_meta();
             _guard.reset(nullptr);
             _index_entry = nullptr;
-            ASSIGN_OR_RETURN(_index_entry, _tablet.update_mgr()->rebuild_primary_index(
-                                                   _metadata, &_builder, _base_version, _new_version, _guard));
+            ASSIGN_OR_RETURN(_index_entry, _tablet.primary_key_mgr()->rebuild_primary_index(
+                                                   _metadata, &_builder, _base_version, _new_version, _guard,
+                                                   _base_metadata, &_index_rebuilt));
             _rebuild_pindex = false;
         }
         return Status::OK();
     }
 
     Status apply(const TxnLogPB& log) override {
+        if (log.has_op_replication()) {
+            RETURN_IF_ERROR(validate_normalized_replication_schema(log.op_replication(), *_metadata));
+        }
         // Tablet id check for cross publish
         if (log.tablet_id() != _metadata->id()) {
             return Status::InternalError("Tablet id in txn log and metadata are not the same");
@@ -491,7 +554,7 @@ public:
 
         SCOPED_THREAD_LOCAL_CHECK_MEM_LIMIT_SETTER(true);
         SCOPED_THREAD_LOCAL_SINGLETON_CHECK_MEM_TRACKER_SETTER(
-                config::enable_pk_strict_memcheck ? _tablet.update_mgr()->mem_tracker() : nullptr);
+                config::enable_pk_strict_memcheck ? _tablet.primary_key_mgr()->mem_tracker() : nullptr);
         _max_txn_id = std::max(_max_txn_id, log.txn_id());
         if (log.has_partition_id()) {
             _partition_id = log.partition_id();
@@ -503,11 +566,15 @@ public:
             }
             RETURN_IF_ERROR(check_and_recover([&]() { return apply_write_log(log.op_write(), log.txn_id()); }));
         }
-        if (log.has_op_compaction()) {
+        if (log.has_op_compaction() && !drop_compaction_with_replaced_inputs(_tablet, log, *_metadata)) {
             RETURN_IF_ERROR(
                     check_and_recover([&]() { return apply_compaction_log(log.op_compaction(), log.txn_id()); }));
+            if (!log.op_compaction().input_rowsets().empty() && log.op_compaction().base_compaction_time() > 0) {
+                _metadata->set_last_base_compaction_time(
+                        std::max(_metadata->last_base_compaction_time(), log.op_compaction().base_compaction_time()));
+            }
         }
-        if (log.has_op_parallel_compaction()) {
+        if (log.has_op_parallel_compaction() && !drop_compaction_with_replaced_inputs(_tablet, log, *_metadata)) {
             RETURN_IF_ERROR(check_and_recover(
                     [&]() { return apply_parallel_compaction_log(log.op_parallel_compaction(), log.txn_id()); }));
         }
@@ -537,7 +604,7 @@ public:
 
         SCOPED_THREAD_LOCAL_CHECK_MEM_LIMIT_SETTER(true);
         SCOPED_THREAD_LOCAL_SINGLETON_CHECK_MEM_TRACKER_SETTER(
-                config::enable_pk_strict_memcheck ? _tablet.update_mgr()->mem_tracker() : nullptr);
+                config::enable_pk_strict_memcheck ? _tablet.primary_key_mgr()->mem_tracker() : nullptr);
 
         // Pre-check: only accept op_write operations
         for (const auto& log : txn_logs) {
@@ -563,30 +630,24 @@ public:
         }
         RETURN_IF_ERROR(check_rebuild_index());
 
-        // At this point, all logs contain only op_write operations
-        _tablet.update_mgr()->lock_shard_pk_index_shard(_tablet.id());
-        DeferOp defer([&]() { _tablet.update_mgr()->unlock_shard_pk_index_shard(_tablet.id()); });
-
-        RETURN_IF_ERROR(prepare_primary_index());
-
-        // Collect all write operations data
-        for (const auto& log : txn_logs) {
-            if (log->has_op_write()) {
-                const auto& op_write = log->op_write();
-                RETURN_IF_ERROR(update_metadata_schema(op_write, log->txn_id(), _metadata, _tablet.tablet_mgr()));
-                if (is_column_mode_partial_update(op_write)) {
-                    RETURN_IF_ERROR(_tablet.update_mgr()->publish_column_mode_partial_update(
-                            op_write, log->txn_id(), _metadata, &_tablet, _index_entry, &_builder, _base_version));
-                } else {
-                    RETURN_IF_ERROR(_tablet.update_mgr()->publish_primary_key_tablet(op_write, log->txn_id(), _metadata,
-                                                                                     &_tablet, _index_entry, &_builder,
-                                                                                     _base_version, true));
-                }
-            }
+        // The batch's rowset reaches _metadata only in set_final_rowset, after every log is applied, so recover
+        // cannot see any part of the batch whichever flag the failure raised. Roll back to the state before the
+        // batch, recover from it, and apply the whole batch again. The rollback needs a snapshot because a
+        // failed attempt also writes to _metadata directly: del stats, schema, and column-mode partial updates.
+        std::unique_ptr<TabletMetadata> before_batch;
+        if (config::enable_primary_key_recover) {
+            before_batch = std::make_unique<TabletMetadata>(*_metadata);
         }
-        RETURN_IF_ERROR(_builder.set_final_rowset());
-
-        return Status::OK();
+        auto ret = batch_apply_write_logs(txn_logs);
+        if (before_batch != nullptr && need_recover(ret)) {
+            LOG(WARNING) << "Batch apply needs recover, tablet_id: " << _tablet.id() << " status: " << ret;
+            _metadata->CopyFrom(*before_batch);
+            _builder.reset_pending_rowset_for_recover();
+            RETURN_IF_ERROR(recover());
+            _builder.set_recover_flag(RecoverFlag::OK);
+            ret = batch_apply_write_logs(txn_logs);
+        }
+        return ret;
     }
 
     Status finish() override {
@@ -596,15 +657,12 @@ public:
 
         SCOPED_THREAD_LOCAL_CHECK_MEM_LIMIT_SETTER(true);
         SCOPED_THREAD_LOCAL_SINGLETON_CHECK_MEM_TRACKER_SETTER(
-                config::enable_pk_strict_memcheck ? _tablet.update_mgr()->mem_tracker() : nullptr);
+                config::enable_pk_strict_memcheck ? _tablet.primary_key_mgr()->mem_tracker() : nullptr);
         // Still need to prepare the primary index even when this iteration produced no rowset changes
         // (legacy "empty compaction" or admin no-op publish). The old companion condition -- a LOCAL
         // persistent index, which had to be loaded so that its index version could be updated -- went
         // away with the LOCAL implementation itself.
         if (_index_entry == nullptr && _has_no_op_apply) {
-            // get lock to avoid gc
-            _tablet.update_mgr()->lock_shard_pk_index_shard(_tablet.id());
-            DeferOp defer([&]() { _tablet.update_mgr()->unlock_shard_pk_index_shard(_tablet.id()); });
             RETURN_IF_ERROR(prepare_primary_index());
         }
 
@@ -612,8 +670,9 @@ public:
         // because if `commit` or `finalize` fail, we can remove index in `handle_failure`.
         // if `_index_entry` is null, do nothing.
         if (_index_entry != nullptr) {
-            RETURN_IF_ERROR(_index_entry->value().commit(&_builder));
-            _tablet.update_mgr()->index_cache().update_object_size(_index_entry, _index_entry->value().memory_usage());
+            RETURN_IF_ERROR(_index_entry->value().commit(&_builder, /*generation_version=*/0,
+                                                         /*wait_inflight_flushes=*/_index_rebuilt));
+            _tablet.primary_key_mgr()->update_index_cache_size(_index_entry);
             // Record publish-phase SST flush stats
             if (config::enable_tablet_write_log) {
                 int32_t sst_count = _index_entry->value().publish_sst_flush_count();
@@ -640,22 +699,26 @@ private:
         return mode == PartialUpdateMode::COLUMN_UPDATE_MODE || mode == PartialUpdateMode::COLUMN_UPSERT_MODE;
     }
 
+    // Rebuild the delvecs and the primary index from the rowsets in _metadata.
+    Status recover() {
+        TRACE_COUNTER_SCOPE_LATENCY_US("primary_key_recover");
+        LOG(INFO) << "Primary Key recover begin, tablet_id: " << _tablet.id() << " base_ver: " << _base_version;
+        // Unload the index before letting go of it, as a failed publish does: this publish may already
+        // have written to it, and recovery cannot remove it from the cache while another holder still
+        // references it. The retry must then reload the index from the metadata instead of working on
+        // top of this attempt's writes.
+        handle_failure();
+        // rebuild delvec and pk index
+        LakePrimaryKeyRecover recover(&_builder, &_tablet, _metadata);
+        RETURN_IF_ERROR(recover.recover());
+        LOG(INFO) << "Primary Key recover finish, tablet_id: " << _tablet.id() << " base_ver: " << _base_version;
+        return Status::OK();
+    }
+
     Status check_and_recover(const std::function<Status()>& publish_func) {
         auto ret = publish_func();
         if (config::enable_primary_key_recover && need_recover(ret)) {
-            {
-                TRACE_COUNTER_SCOPE_LATENCY_US("primary_key_recover");
-                LOG(INFO) << "Primary Key recover begin, tablet_id: " << _tablet.id() << " base_ver: " << _base_version;
-                // release and remove index entry's reference
-                _tablet.update_mgr()->release_primary_index_cache(_index_entry);
-                _guard.reset(nullptr);
-                _index_entry = nullptr;
-                // rebuild delvec and pk index
-                LakePrimaryKeyRecover recover(&_builder, &_tablet, _metadata);
-                RETURN_IF_ERROR(recover.recover());
-                LOG(INFO) << "Primary Key recover finish, tablet_id: " << _tablet.id()
-                          << " base_ver: " << _base_version;
-            }
+            RETURN_IF_ERROR(recover());
             if (need_re_publish(ret)) {
                 _builder.set_recover_flag(RecoverFlag::OK);
                 // duplicate primary key happen when prepare index, so we need to re-publish it.
@@ -673,8 +736,9 @@ private:
     // in `TxnLogApplier.init`, because we have to build primary index after apply `schema_change_log` finish.
     Status prepare_primary_index() {
         if (_index_entry == nullptr) {
-            ASSIGN_OR_RETURN(_index_entry, _tablet.update_mgr()->prepare_primary_index(
-                                                   _metadata, &_builder, _base_version, _new_version, _guard));
+            ASSIGN_OR_RETURN(_index_entry, _tablet.primary_key_mgr()->prepare_primary_index(
+                                                   _metadata, &_builder, _base_version, _new_version, _guard,
+                                                   _base_metadata, &_index_rebuilt));
             // Reset publish SST stats so we only count SSTs flushed during this publish session
             _index_entry->value().reset_publish_sst_stats();
             _publish_begin_time = UnixMillis();
@@ -696,12 +760,31 @@ private:
         return Status::OK();
     }
 
+    // Apply the op_writes of a multi-statement transaction as one rowset.
+    Status batch_apply_write_logs(const TxnLogVector& txn_logs) {
+        RETURN_IF_ERROR(prepare_primary_index());
+
+        // Collect all write operations data
+        for (const auto& log : txn_logs) {
+            if (log->has_op_write()) {
+                const auto& op_write = log->op_write();
+                RETURN_IF_ERROR(update_metadata_schema(op_write, log->txn_id(), _metadata, _tablet.tablet_mgr()));
+                if (is_column_mode_partial_update(op_write)) {
+                    RETURN_IF_ERROR(_tablet.primary_key_mgr()->publish_column_mode_partial_update(
+                            op_write, log->txn_id(), _metadata, &_tablet, _index_entry, &_builder, _base_version,
+                            _base_metadata));
+                } else {
+                    RETURN_IF_ERROR(_tablet.primary_key_mgr()->publish_primary_key_tablet(
+                            op_write, log->txn_id(), _metadata, &_tablet, _index_entry, &_builder, _base_version,
+                            _base_metadata, true));
+                }
+            }
+        }
+        return _builder.set_final_rowset();
+    }
+
     Status apply_write_log(const TxnLogPB_OpWrite& op_write, int64_t txn_id) {
         RETURN_IF_ERROR(update_metadata_schema(op_write, txn_id, _metadata, _tablet.tablet_mgr()));
-        // get lock to avoid gc
-        _tablet.update_mgr()->lock_shard_pk_index_shard(_tablet.id());
-        DeferOp defer([&]() { _tablet.update_mgr()->unlock_shard_pk_index_shard(_tablet.id()); });
-
         // Ask the segments, not just the rowset-level count: a cross publish apportions that count
         // across the siblings, so a rowset whose segments hold this tablet's rows can arrive with
         // num_rows == 0, and skipping on it drops those segments -- the rows are gone while the
@@ -712,19 +795,15 @@ private:
         }
         RETURN_IF_ERROR(prepare_primary_index());
         if (is_column_mode_partial_update(op_write)) {
-            return _tablet.update_mgr()->publish_column_mode_partial_update(op_write, txn_id, _metadata, &_tablet,
-                                                                            _index_entry, &_builder, _base_version);
+            return _tablet.primary_key_mgr()->publish_column_mode_partial_update(
+                    op_write, txn_id, _metadata, &_tablet, _index_entry, &_builder, _base_version, _base_metadata);
         } else {
-            return _tablet.update_mgr()->publish_primary_key_tablet(op_write, txn_id, _metadata, &_tablet, _index_entry,
-                                                                    &_builder, _base_version);
+            return _tablet.primary_key_mgr()->publish_primary_key_tablet(
+                    op_write, txn_id, _metadata, &_tablet, _index_entry, &_builder, _base_version, _base_metadata);
         }
     }
 
     Status apply_compaction_log(const TxnLogPB_OpCompaction& op_compaction, int64_t txn_id) {
-        // get lock to avoid gc
-        _tablet.update_mgr()->lock_shard_pk_index_shard(_tablet.id());
-        DeferOp defer([&]() { _tablet.update_mgr()->unlock_shard_pk_index_shard(_tablet.id()); });
-
         if (op_compaction.input_rowsets().empty()) {
             DCHECK(!op_compaction.has_output_rowset() || op_compaction.output_rowset().num_rows() == 0);
             // Apply the compaction operation to the cloud native pk index.
@@ -740,20 +819,17 @@ private:
         RETURN_IF_ERROR(prepare_primary_index());
 
         // Single output compaction
-        return _tablet.update_mgr()->publish_primary_compaction(op_compaction, txn_id, _metadata, _tablet, _index_entry,
-                                                                &_builder, _base_version);
+        return _tablet.primary_key_mgr()->publish_primary_compaction(op_compaction, txn_id, _metadata, _tablet,
+                                                                     _index_entry, &_builder, _base_version);
     }
 
     // Apply parallel compaction log: process multiple subtask compactions
     // Each subtask has its own OpCompaction with independent input/output rowsets and lcrm file.
     // Reuses publish_primary_compaction for each subtask, with pre-check to skip failed subtasks.
     Status apply_parallel_compaction_log(const TxnLogPB_OpParallelCompaction& op_parallel, int64_t txn_id) {
-        // get lock to avoid gc
-        _tablet.update_mgr()->lock_shard_pk_index_shard(_tablet.id());
-        DeferOp defer([&]() { _tablet.update_mgr()->unlock_shard_pk_index_shard(_tablet.id()); });
-
         RETURN_IF_ERROR(prepare_primary_index());
 
+        bool applied_rowsets = false;
         // Process each subtask's OpCompaction
         for (int i = 0; i < op_parallel.subtask_compactions_size(); i++) {
             const auto& subtask_op = op_parallel.subtask_compactions(i);
@@ -774,8 +850,9 @@ private:
             // Reuse publish_primary_compaction for each subtask
             // - Internal conflict check is performed per subtask
             // - Primary index and metadata are updated
-            RETURN_IF_ERROR(_tablet.update_mgr()->publish_primary_compaction(subtask_op, txn_id, _metadata, _tablet,
-                                                                             _index_entry, &_builder, _base_version));
+            RETURN_IF_ERROR(_tablet.primary_key_mgr()->publish_primary_compaction(
+                    subtask_op, txn_id, _metadata, _tablet, _index_entry, &_builder, _base_version));
+            applied_rowsets = true;
         }
 
         // Apply unified SST compaction results (if any)
@@ -808,6 +885,10 @@ private:
             added->set_version(_new_version);
         }
 
+        if (applied_rowsets && op_parallel.base_compaction_time() > 0) {
+            _metadata->set_last_base_compaction_time(
+                    std::max(_metadata->last_base_compaction_time(), op_parallel.base_compaction_time()));
+        }
         return Status::OK();
     }
 
@@ -853,7 +934,10 @@ private:
             _base_version = op_schema_change.alter_version();
             auto base_meta = std::make_shared<TabletMetadata>(*_metadata);
             base_meta->set_version(_base_version);
-            RETURN_IF_ERROR(_tablet.put_metadata(std::move(base_meta)));
+            RETURN_IF_ERROR(_tablet.put_metadata(base_meta));
+            // The logs after this one apply on the version just saved, so it is the base version now: the index
+            // rebuild and the writes read the delete vectors at _base_version from it.
+            _base_metadata = std::move(base_meta);
         }
         return Status::OK();
     }
@@ -916,6 +1000,10 @@ private:
                 _is_lake_replication = true;
 
                 const auto& copied_tablet_meta = op_replication.tablet_metadata();
+                if (op_replication.normalize_rowset_schema()) {
+                    *_metadata->mutable_rowset_to_schema() = copied_tablet_meta.rowset_to_schema();
+                    *_metadata->mutable_historical_schemas() = copied_tablet_meta.historical_schemas();
+                }
                 _metadata->mutable_rowsets()->CopyFrom(copied_tablet_meta.rowsets());
                 _metadata->mutable_dcg_meta()->CopyFrom(copied_tablet_meta.dcg_meta());
                 _metadata->mutable_sstable_meta()->CopyFrom(copied_tablet_meta.sstable_meta());
@@ -933,7 +1021,7 @@ private:
                 }
                 collect_rowset_referenced_files(_metadata->rowsets(), &new_referenced_rowset_files);
                 for (auto&& old_rowset : old_rowsets) {
-                    if (new_rowset_ids.contains(old_rowset.id())) {
+                    if (!op_replication.normalize_rowset_schema() && new_rowset_ids.contains(old_rowset.id())) {
                         continue;
                     }
                     add_unreferenced_rowset_files_to_compaction_inputs(
@@ -1020,7 +1108,7 @@ private:
             collect_dcg_orphan_files(old_dcg_meta, new_referenced_files, _metadata.get());
             collect_idg_orphan_files(old_idg_meta, new_referenced_files, _metadata.get());
 
-            _tablet.update_mgr()->unload_primary_index(_tablet.id());
+            _tablet.primary_key_mgr()->unload_primary_index(_tablet.id());
             LOG(INFO) << "Apply pk full replication log finish. tablet_id: " << _tablet.id()
                       << ", base_version: " << _base_version << ", new_version: " << _new_version
                       << ", txn_id: " << txn_id;
@@ -1035,6 +1123,10 @@ private:
 
     Tablet _tablet;
     MutableTabletMetadataPtr _metadata;
+    // The tablet metadata at _base_version, or null: the metadata _metadata was copied from, or the version a
+    // schema change log saved when it moved _base_version. Read-only: the delete vectors at _base_version come
+    // from it, both for the old segments a write deletes rows from and for a cold index to rebuild with.
+    TabletMetadataPtr _base_metadata;
     int64_t _base_version{0};
     int64_t _new_version{0};
     int64_t _max_txn_id{0}; // Used as the file name prefix of the delvec file
@@ -1044,6 +1136,9 @@ private:
     // True when finalize meta file success.
     bool _has_finalized = false;
     bool _rebuild_pindex = false;
+    // True when this publish loaded the primary index and rebuilt rows from segments; commit() then waits for
+    // the async flushes of that rebuild, so the next load does not rebuild the same rows.
+    bool _index_rebuilt = false;
     // True when the transaction is a lake replication type (has tablet_metadata in op_replication).
     bool _is_lake_replication = false;
     // Timestamp when prepare_primary_index was first called (for publish SST logging)
@@ -1062,6 +1157,9 @@ public:
     }
 
     Status apply(const TxnLogPB& log) override {
+        if (log.has_op_replication()) {
+            RETURN_IF_ERROR(validate_normalized_replication_schema(log.op_replication(), *_metadata));
+        }
         // Tablet id check for cross publish
         if (log.tablet_id() != _metadata->id()) {
             return Status::InternalError("Tablet id in txn log and metadata are not the same");
@@ -1070,11 +1168,20 @@ public:
         if (log.has_op_write()) {
             RETURN_IF_ERROR(apply_write_log(log.op_write(), log.txn_id()));
         }
-        if (log.has_op_compaction()) {
+        if (log.has_op_compaction() && !drop_compaction_with_replaced_inputs(_tablet, log, *_metadata)) {
             RETURN_IF_ERROR(apply_compaction_log(log.op_compaction()));
+            if (!log.op_compaction().input_rowsets().empty() && log.op_compaction().base_compaction_time() > 0) {
+                _metadata->set_last_base_compaction_time(
+                        std::max(_metadata->last_base_compaction_time(), log.op_compaction().base_compaction_time()));
+            }
         }
-        if (log.has_op_parallel_compaction()) {
+        if (log.has_op_parallel_compaction() && !drop_compaction_with_replaced_inputs(_tablet, log, *_metadata)) {
             RETURN_IF_ERROR(apply_parallel_compaction_log(log.op_parallel_compaction()));
+            if (log.op_parallel_compaction().subtask_compactions_size() > 0 &&
+                log.op_parallel_compaction().base_compaction_time() > 0) {
+                _metadata->set_last_base_compaction_time(std::max(_metadata->last_base_compaction_time(),
+                                                                  log.op_parallel_compaction().base_compaction_time()));
+            }
         }
         if (log.has_op_schema_change()) {
             RETURN_IF_ERROR(apply_schema_change_log(log.op_schema_change()));
@@ -1198,7 +1305,7 @@ public:
         merged_rowset->set_num_rows(total_num_rows);
         merged_rowset->set_data_size(total_data_size);
         merged_rowset->set_overlapped(all_segment_metas.size() > 1);
-        // MERGE dedup identity: adopt the first log's uid. All logs of one txn share a producer
+        // Logical rowset identity: adopt the first log's uid. All logs of one txn share a producer
         // version and uids are CopyFrom-preserved across cross-publish, so this is stable across
         // cross-published split children.
         tablet_reshard_helper::inherit_or_set_uid(merged_rowset, txn_logs.front()->op_write().rowset());
@@ -1208,16 +1315,12 @@ public:
             merged_rowset->add_segment_metas()->CopyFrom(segment_meta);
         }
 
-        // Validate bundle file offsets consistency across all TxnLogs.
-        // All TxnLogs must consistently either have or lack bundle_file_offsets.
-        // Mixing bundled and non-bundled rowsets is an error because downstream readers
-        // require offsets to locate segments within bundle files. Silently dropping offsets
-        // would leave bundled segment paths without positional info, causing data corruption.
+        // Each statement of a multi-statement transaction writes its own log, bundled if the statement's
+        // share of this tablet was one segment at end of stream and standalone if it flushed mid-load, so
+        // the logs routinely disagree. Keep the offsets of the bundled ones (dropping them would lose the
+        // slice positions) and give the standalone segments offset 0, which names the same bytes.
         if (has_bundle_offsets && has_segments_without_bundle_offsets) {
-            return Status::InternalError(
-                    fmt::format("Inconsistent bundle_file_offsets across txn logs for tablet {}: "
-                                "some logs have offsets, some don't. Cannot safely merge rowsets.",
-                                _tablet.id()));
+            give_standalone_segments_a_bundle_offset(merged_rowset);
         }
 
         // Set rowset ID and update next_rowset_id
@@ -1358,6 +1461,23 @@ private:
         trim_partial_compaction_last_input_rowset(_metadata, op_compaction, last_input_rowset);
 
         const auto end_input_pos = pre_input_pos + 1;
+
+        // No read finds the IDG entries of the input segments any more: their rssids leave the tablet.
+        // Rewritten segments build the indexes declared by their output schema inline. Segments kept by partial
+        // compaction move into the output rowset under new rssids and read without the index until a later compaction
+        // rewrites them under an indexed schema, since nothing moves their entries to the new rssids. Retire the
+        // entries as the PK path does in MetaFileBuilder::apply_opcompaction; otherwise idg_meta keeps
+        // their .idx files referenced and vacuum never reclaims them.
+        if (_metadata->has_idg_meta()) {
+            std::unordered_set<uint32_t> input_rssids;
+            for (auto iter = first_input_pos; iter != end_input_pos; ++iter) {
+                for (int i = 0; i < iter->segment_metas_size(); ++i) {
+                    input_rssids.insert(get_rssid(*iter, i));
+                }
+            }
+            retire_idg_entries(_metadata.get(), input_rssids);
+        }
+
         for (auto iter = first_input_pos; iter != end_input_pos; ++iter) {
             if (iter != last_input_pos) {
                 // Drop the delete_predicate before archiving into compaction_inputs; it is consumed
@@ -1516,6 +1636,10 @@ private:
             if (op_replication.has_tablet_metadata()) {
                 // Lake replication (replication from shared-data cluster) with tablet metadata provided.
                 const auto& copied_tablet_meta = op_replication.tablet_metadata();
+                if (op_replication.normalize_rowset_schema()) {
+                    *_metadata->mutable_rowset_to_schema() = copied_tablet_meta.rowset_to_schema();
+                    *_metadata->mutable_historical_schemas() = copied_tablet_meta.historical_schemas();
+                }
                 _metadata->mutable_rowsets()->CopyFrom(copied_tablet_meta.rowsets());
                 _metadata->mutable_dcg_meta()->CopyFrom(copied_tablet_meta.dcg_meta());
                 if (copied_tablet_meta.has_idg_meta()) {
@@ -1531,7 +1655,7 @@ private:
                 }
                 collect_rowset_referenced_files(_metadata->rowsets(), &new_referenced_rowset_files);
                 for (auto&& old_rowset : old_rowsets) {
-                    if (new_rowset_ids.contains(old_rowset.id())) {
+                    if (!op_replication.normalize_rowset_schema() && new_rowset_ids.contains(old_rowset.id())) {
                         continue;
                     }
                     add_unreferenced_rowset_files_to_compaction_inputs(
@@ -1586,10 +1710,10 @@ private:
 
 std::unique_ptr<TxnLogApplier> new_txn_log_applier(const Tablet& tablet, MutableTabletMetadataPtr metadata,
                                                    int64_t new_version, bool rebuild_pindex,
-                                                   bool skip_write_tablet_metadata) {
+                                                   bool skip_write_tablet_metadata, TabletMetadataPtr base_metadata) {
     if (metadata->schema().keys_type() == PRIMARY_KEYS) {
         return std::make_unique<PrimaryKeyTxnLogApplier>(tablet, std::move(metadata), new_version, rebuild_pindex,
-                                                         skip_write_tablet_metadata);
+                                                         skip_write_tablet_metadata, std::move(base_metadata));
     }
     return std::make_unique<NonPrimaryKeyTxnLogApplier>(tablet, std::move(metadata), new_version,
                                                         skip_write_tablet_metadata);

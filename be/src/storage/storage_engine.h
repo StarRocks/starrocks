@@ -160,8 +160,6 @@ public:
     DataDir* get_store(const std::string& path);
     DataDir* get_store(int64_t path_hash);
 
-    DataDir* get_persistent_index_store(int64_t tablet_id);
-
     uint32_t available_storage_medium_type_count() { return _available_storage_medium_type_count; }
 
     virtual Status set_cluster_id(int32_t cluster_id);
@@ -315,8 +313,6 @@ public:
 
     bool is_as_cn() { return !_options.need_write_cluster_id; }
 
-    bool enable_light_pk_compaction_publish();
-
 protected:
     static StorageEngine* _s_instance;
 
@@ -360,6 +356,7 @@ private:
     void* _update_cache_expire_thread_callback(void* arg);
     // update cache evict thread
     void* _update_cache_evict_thread_callback(void* arg);
+    void* _lake_metacache_adjust_thread_callback(void* arg);
 
     // unused rowset monitor thread
     void* _unused_rowset_monitor_thread_callback(void* arg);
@@ -378,11 +375,6 @@ private:
     void* _pk_index_major_compaction_thread_callback(void* arg);
 
     void* _pk_dump_thread_callback(void* arg);
-
-#ifdef USE_STAROS
-    // local pk index of SHARED_DATA gc/evict function
-    void* _local_pk_index_shared_data_gc_evict_thread_callback(void* arg);
-#endif
 
     bool _check_and_run_manual_compaction_task();
 
@@ -432,6 +424,8 @@ private:
     // thread to expire update cache;
     std::thread _update_cache_expire_thread;
     std::thread _update_cache_evict_thread;
+    // thread to shrink and regrow the lake metadata caches with the process memory usage
+    std::thread _lake_metacache_adjust_thread;
     std::thread _unused_rowset_monitor_thread;
     // thread to monitor snapshot expiry
     std::thread _garbage_sweeper_thread;
@@ -453,8 +447,6 @@ private:
     std::thread _pk_index_major_compaction_thread;
     // thread to generate pk dump
     std::thread _pk_dump_thread;
-    // thread to gc/evict local pk index in sharded_data
-    std::thread _local_pk_index_shared_data_gc_evict_thread;
 
     // threads to clean all file descriptor not actively in use
     std::thread _fd_cache_clean_thread;

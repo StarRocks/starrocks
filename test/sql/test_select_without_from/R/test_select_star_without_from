@@ -1,0 +1,29 @@
+-- name: test_select_star_without_from
+select *;
+-- result:
+E: (1064, 'Getting syntax error at line 1, column 7. Detail message: No tables used.')
+-- !result
+select *, 1;
+-- result:
+E: (1064, 'Getting syntax error at line 1, column 7. Detail message: No tables used.')
+-- !result
+select count(*) from (select *) t;
+-- result:
+E: (1064, 'Getting syntax error at line 1, column 29. Detail message: No tables used.')
+-- !result
+select * from dual;
+-- result:
+E: (1064, 'Getting syntax error at line 1, column 7. Detail message: No tables used.')
+-- !result
+select 1, 2;
+-- result:
+1	2
+-- !result
+select count(*);
+-- result:
+1
+-- !result
+select * from (select 1 a) t;
+-- result:
+1
+-- !result

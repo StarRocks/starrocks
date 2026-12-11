@@ -12,6 +12,7 @@
     <artifactId>iceberg-metadata-reader</artifactId>
 
     <properties>
+        <dependency.output.dirname>iceberg-reader-lib</dependency.output.dirname>
         <java-extensions.home>${basedir}/../</java-extensions.home>
         <avro.version>1.12.0</avro.version>
     </properties>
@@ -89,6 +90,39 @@
             <version>${avro.version}</version>
         </dependency>
 
+        <!-- Shared deserialized table cache. iceberg-core already ships it at runtime; pin the same version. -->
+        <dependency>
+            <groupId>com.github.ben-manes.caffeine</groupId>
+            <artifactId>caffeine</artifactId>
+            <version>3.2.4</version>
+        </dependency>
+
+        <!-- Registers Parquet with Iceberg's InternalData: format-version 4 manifests are Parquet files.
+             Pin the parquet jars to the version FE uses instead of iceberg-parquet's own. -->
+        <dependency>
+            <groupId>org.apache.iceberg</groupId>
+            <artifactId>iceberg-parquet</artifactId>
+            <version>${iceberg.version}</version>
+        </dependency>
+
+        <dependency>
+            <groupId>org.apache.parquet</groupId>
+            <artifactId>parquet-hadoop</artifactId>
+            <version>${parquet.version}</version>
+        </dependency>
+
+        <dependency>
+            <groupId>org.apache.parquet</groupId>
+            <artifactId>parquet-avro</artifactId>
+            <version>${parquet.version}</version>
+        </dependency>
+
+        <!-- parquet-hadoop needs it at runtime; hadoop-lib does not ship it (same as the other readers). -->
+        <dependency>
+            <groupId>org.apache.hadoop</groupId>
+            <artifactId>hadoop-mapreduce-client-core</artifactId>
+        </dependency>
+
         <dependency>
             <groupId>org.apache.iceberg</groupId>
             <artifactId>iceberg-aws</artifactId>
@@ -104,6 +138,11 @@
     <build>
         <finalName>starrocks-iceberg-metadata-reader</finalName>
         <plugins>
+            <!-- empties the copy-dependencies output dir before it is filled, see java-extensions/pom.xml -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-antrun-plugin</artifactId>
+            </plugin>
             <!-- copy all dependency libs to target lib dir -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
@@ -117,7 +156,7 @@
                             <goal>copy-dependencies</goal>
                         </goals>
                         <configuration>
-                            <outputDirectory>${project.build.directory}/iceberg-reader-lib</outputDirectory>
+                            <outputDirectory>${project.build.directory}/${dependency.output.dirname}</outputDirectory>
                             <overWriteIfNewer>true</overWriteIfNewer>
                         </configuration>
                     </execution>

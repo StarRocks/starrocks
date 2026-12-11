@@ -1,0 +1,163 @@
+-- name: testFilesSinkFileNamePrefixSingle
+create database db_${uuid0};
+use db_${uuid0};
+create table t1 (id int, name varchar(20)) distributed by hash(id) buckets 1;
+insert into t1 values (1, 'alice'), (2, 'bob'), (3, 'carol');
+insert into files (
+    "path" = "s3://${oss_bucket}/test_sink/testFilesSinkFileNamePrefix/${uuid0}/single/",
+    "file_name_prefix" = "dir/orders_",
+    "aws.s3.endpoint" = "${oss_endpoint}",
+    "aws.s3.access_key" = "${oss_ak}",
+    "aws.s3.secret_key" = "${oss_sk}",
+    "format" = "csv",
+    "compression" = "uncompressed",
+    "single" = "true"
+)
+select * from t1;
+insert into files (
+    "path" = "s3://${oss_bucket}/test_sink/testFilesSinkFileNamePrefix/${uuid0}/single/",
+    "allow_overwrite" = "true",
+    "aws.s3.endpoint" = "${oss_endpoint}",
+    "aws.s3.access_key" = "${oss_ak}",
+    "aws.s3.secret_key" = "${oss_sk}",
+    "format" = "csv",
+    "compression" = "uncompressed",
+    "single" = "true"
+)
+select * from t1;
+insert into files (
+    "path" = "s3://${oss_bucket}/test_sink/testFilesSinkFileNamePrefix/${uuid0}/single",
+    "file_name_prefix" = "orders_20261013_",
+    "aws.s3.endpoint" = "${oss_endpoint}",
+    "aws.s3.access_key" = "${oss_ak}",
+    "aws.s3.secret_key" = "${oss_sk}",
+    "format" = "csv",
+    "compression" = "uncompressed",
+    "csv.column_separator" = ",",
+    "csv.include_header" = "true",
+    "single" = "true"
+)
+select * from t1 order by id;
+select path, is_dir from files (
+    "path" = "s3://${oss_bucket}/test_sink/testFilesSinkFileNamePrefix/${uuid0}/single/*",
+    "list_files_only" = "true",
+    "aws.s3.endpoint" = "${oss_endpoint}",
+    "aws.s3.access_key" = "${oss_ak}",
+    "aws.s3.secret_key" = "${oss_sk}");
+select * from files (
+    "path" = "oss://${oss_bucket}/test_sink/testFilesSinkFileNamePrefix/${uuid0}/single/orders_20261013_0.csv",
+    "fs.oss.endpoint" = "${oss_endpoint}",
+    "fs.oss.accessKeyId" = "${oss_ak}",
+    "fs.oss.accessKeySecret" = "${oss_sk}",
+    "format" = "csv",
+    "csv.column_separator" = ",",
+    "csv.skip_header" = "1"
+) order by 1;
+insert into files (
+    "path" = "s3://${oss_bucket}/test_sink/testFilesSinkFileNamePrefix/${uuid0}/single",
+    "file_name_prefix" = "orders_20261013_",
+    "aws.s3.endpoint" = "${oss_endpoint}",
+    "aws.s3.access_key" = "${oss_ak}",
+    "aws.s3.secret_key" = "${oss_sk}",
+    "format" = "csv",
+    "compression" = "uncompressed",
+    "csv.column_separator" = ",",
+    "csv.include_header" = "true",
+    "single" = "true"
+)
+select * from t1 order by id;
+insert into files (
+    "path" = "s3://${oss_bucket}/test_sink/testFilesSinkFileNamePrefix/${uuid0}/single",
+    "file_name_prefix" = "orders_20261013_",
+    "allow_overwrite" = "true",
+    "aws.s3.endpoint" = "${oss_endpoint}",
+    "aws.s3.access_key" = "${oss_ak}",
+    "aws.s3.secret_key" = "${oss_sk}",
+    "format" = "csv",
+    "compression" = "uncompressed",
+    "csv.column_separator" = ",",
+    "csv.include_header" = "true",
+    "single" = "true"
+)
+select id, upper(name) from t1 order by id;
+select path, is_dir from files (
+    "path" = "s3://${oss_bucket}/test_sink/testFilesSinkFileNamePrefix/${uuid0}/single/*",
+    "list_files_only" = "true",
+    "aws.s3.endpoint" = "${oss_endpoint}",
+    "aws.s3.access_key" = "${oss_ak}",
+    "aws.s3.secret_key" = "${oss_sk}");
+select * from files (
+    "path" = "oss://${oss_bucket}/test_sink/testFilesSinkFileNamePrefix/${uuid0}/single/orders_20261013_0.csv",
+    "fs.oss.endpoint" = "${oss_endpoint}",
+    "fs.oss.accessKeyId" = "${oss_ak}",
+    "fs.oss.accessKeySecret" = "${oss_sk}",
+    "format" = "csv",
+    "csv.column_separator" = ",",
+    "csv.skip_header" = "1"
+) order by 1;
+shell: ossutil64 rm -rf oss://${oss_bucket}/test_sink/testFilesSinkFileNamePrefix/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+drop database db_${uuid0};
+
+-- name: testFilesSinkFileNamePrefixMultiWriter
+create database db_${uuid0};
+use db_${uuid0};
+create table t1 (id int, name varchar(20), dt varchar(10)) distributed by hash(id) buckets 1;
+insert into t1 values (1, 'alice', '2026-10-13'), (2, 'bob', '2026-10-13'), (3, 'carol', '2026-10-14');
+insert into files (
+    "path" = "s3://${oss_bucket}/test_sink/testFilesSinkFileNamePrefixMulti/${uuid0}/multi/",
+    "file_name_prefix" = "orders_",
+    "aws.s3.endpoint" = "${oss_endpoint}",
+    "aws.s3.access_key" = "${oss_ak}",
+    "aws.s3.secret_key" = "${oss_sk}",
+    "format" = "csv",
+    "compression" = "uncompressed",
+    "csv.column_separator" = ","
+)
+select id, name from t1;
+select sum(if(is_dir, 0, 1)) > 0, sum(if(is_dir or path regexp '/multi/orders_[0-9]+_[0-9]+_[0-9]+[.]csv$', 0, 1)) from files (
+    "path" = "s3://${oss_bucket}/test_sink/testFilesSinkFileNamePrefixMulti/${uuid0}/multi/*",
+    "list_files_only" = "true",
+    "aws.s3.endpoint" = "${oss_endpoint}",
+    "aws.s3.access_key" = "${oss_ak}",
+    "aws.s3.secret_key" = "${oss_sk}");
+select * from files (
+    "path" = "oss://${oss_bucket}/test_sink/testFilesSinkFileNamePrefixMulti/${uuid0}/multi/*",
+    "fs.oss.endpoint" = "${oss_endpoint}",
+    "fs.oss.accessKeyId" = "${oss_ak}",
+    "fs.oss.accessKeySecret" = "${oss_sk}",
+    "format" = "csv",
+    "csv.column_separator" = ","
+) order by 1;
+insert into files (
+    "path" = "s3://${oss_bucket}/test_sink/testFilesSinkFileNamePrefixMulti/${uuid0}/part/",
+    "file_name_prefix" = "orders_",
+    "partition_by" = "dt",
+    "aws.s3.endpoint" = "${oss_endpoint}",
+    "aws.s3.access_key" = "${oss_ak}",
+    "aws.s3.secret_key" = "${oss_sk}",
+    "format" = "csv",
+    "compression" = "uncompressed",
+    "csv.column_separator" = ","
+)
+select id, name, dt from t1;
+select sum(if(is_dir, 0, 1)) >= 2, count(distinct if(is_dir, null, regexp_extract(path, 'dt=[^/]+', 0))), sum(if(is_dir or path regexp '/part/dt=2026-10-1[34]/orders_[0-9]+_[0-9]+_[0-9]+[.]csv$', 0, 1)) from files (
+    "path" = "s3://${oss_bucket}/test_sink/testFilesSinkFileNamePrefixMulti/${uuid0}/part/",
+    "list_files_only" = "true",
+    "list_recursively" = "true",
+    "aws.s3.endpoint" = "${oss_endpoint}",
+    "aws.s3.access_key" = "${oss_ak}",
+    "aws.s3.secret_key" = "${oss_sk}");
+insert into files (
+    "path" = "s3://${oss_bucket}/test_sink/testFilesSinkFileNamePrefixMulti/${uuid0}/part/",
+    "file_name_prefix" = "orders_",
+    "partition_by" = "dt",
+    "aws.s3.endpoint" = "${oss_endpoint}",
+    "aws.s3.access_key" = "${oss_ak}",
+    "aws.s3.secret_key" = "${oss_sk}",
+    "format" = "csv",
+    "compression" = "uncompressed",
+    "csv.column_separator" = ","
+)
+select id, name, dt from t1;
+shell: ossutil64 rm -rf oss://${oss_bucket}/test_sink/testFilesSinkFileNamePrefixMulti/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+drop database db_${uuid0};

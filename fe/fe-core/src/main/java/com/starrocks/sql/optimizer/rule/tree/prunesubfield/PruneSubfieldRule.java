@@ -113,7 +113,8 @@ public class PruneSubfieldRule extends TransformationRule {
 
         // project expression
         SubfieldExpressionCollector collector =
-                new SubfieldExpressionCollector(context.getSessionVariable().isCboPruneJsonSubfield());
+                new SubfieldExpressionCollector(context.getSessionVariable().isCboPruneJsonSubfield())
+                        .enableVariantNullCheck();
         for (ScalarOperator value : project.getColumnRefMap().values()) {
             value.accept(collector, null);
         }
@@ -219,6 +220,10 @@ public class PruneSubfieldRule extends TransformationRule {
                 }
                 if (SUPPORT_GET_TYPE.containsKey(cast.getType().getPrimitiveType())) {
                     Function func = SUPPORT_GET_TYPE.get(cast.getType().getPrimitiveType());
+                    if (cast.isTruncatingCharCast()) {
+                        return new CastOperator(cast.getType(), new CallOperator(func.functionName(), func.getReturnType(),
+                                childCall.getChildren(), func), cast.isImplicit());
+                    }
                     return new CallOperator(func.functionName(), cast.getType(), childCall.getChildren(), func);
                 } else if (SUPPORT_CAST_TYPE.containsKey(cast.getType().getPrimitiveType())) {
                     Function func = SUPPORT_CAST_TYPE.get(cast.getType().getPrimitiveType());

@@ -199,6 +199,7 @@ Status Analytor::prepare(RuntimeState* state, ObjectPool* pool, RuntimeProfile* 
     _agg_fn_types.resize(agg_size);
     _agg_states_offsets.resize(agg_size);
     _partition_size_required_function_index.resize(0);
+    _window_result_ready_function_index.clear();
 
     // Save the TFunction objects up front: close() walks _agg_fn_ctxs and indexes _fns with the same
     // index, so _fns must be filled before any error return below can leave prepare half-done.
@@ -306,13 +307,6 @@ Status Analytor::prepare(RuntimeState* state, ObjectPool* pool, RuntimeProfile* 
                 // "in" means "ignore nulls", we use first_value_in/last_value_in instead of first_value/last_value
                 // to find right AggregateFunction to support ignore nulls.
                 real_fn_name += "_in";
-                // `lag ... IGNORE NULLS` only looks backward, so it can run in streaming mode instead of
-                // materializing the whole partition.
-                // `lead ... IGNORE NULLS` and `first_value`/`last_value` IGNORE NULLS still require the full materialized data.
-                const bool is_lag_ignore_nulls = (fname == "lag");
-                if (!(is_lag_ignore_nulls && config::pipeline_analytic_enable_ignore_nulls_streaming)) {
-                    _need_partition_materializing = true;
-                }
             }
             auto real_arg_type = arg_type.type;
             if (fname == "max_by" || fname == "min_by" || fname == "max_by_v2" || fname == "min_by_v2") {
@@ -346,6 +340,11 @@ Status Analytor::prepare(RuntimeState* state, ObjectPool* pool, RuntimeProfile* 
 
         DCHECK(_agg_functions[i] != nullptr);
         _is_lead_lag_functions[i] = (_agg_functions[i]->get_name() == "lead-lag");
+        // Ask once which functions can defer a row, so the per-row streaming loop does not
+        // virtual-dispatch into every other window function.
+        if (_agg_functions[i]->needs_window_result_ready_check()) {
+            _window_result_ready_function_index.emplace_back(i);
+        }
     }
 
     // Compute agg state total size and offsets.
@@ -595,8 +594,7 @@ Status Analytor::process(RuntimeState* state, const ChunkPtr& chunk) {
     _remove_unused_rows(state);
 
     // Wrap the whole processing path in a bad-alloc scope so that all allocations inside _add_chunk and the window
-    // computation are checked against the BE memory limit, including the column data copied while upgrading
-    // BinaryColumn to LargeBinaryColumn in upgrade_if_overflow.
+    // computation are checked against the BE memory limit.
     TRY_CATCH_ALLOC_SCOPE_START()
     RETURN_IF_ERROR(_add_chunk(chunk));
     RETURN_IF_ERROR((this->*_process_impl)(state));
@@ -739,14 +737,24 @@ int64_t Analytor::_seek_range_frame_boundary_with_offset(const RangeBoundarySpec
 
     // Constant offsets make boundary keys monotonic in physical order, so cursors only move forward.
     cursor = std::clamp(cursor, _range_nonnull_start, _range_nonnull_end);
+    // Compare the data columns: the order keys in the cursor range and the boundary of the current row are all
+    // non-NULL here, but the order column and the boundary column can differ in nullability (e.g. a NOT NULL
+    // DECIMAL order key and a nullable `key - offset` boundary), and compare_at of a plain column down_casts its
+    // argument to its own column type.
+    DCHECK(!_order_columns[0]->is_constant());
+    const Column* order_data = ColumnHelper::get_data_column(_order_columns[0].get());
+    const Column* boundary_data = ColumnHelper::get_data_column(boundary.column.get());
+    const size_t boundary_row = boundary.column->is_constant() ? 0 : _current_row_position;
+    DCHECK(!boundary.column->is_null(_current_row_position));
     while (cursor < _range_nonnull_end) {
+        DCHECK(!_order_columns[0]->is_null(cursor));
         // cmp compares order_key[cursor] with boundary_value[current_row].
         // For the start boundary, keep skipping rows before the inclusive lower bound:
         //   ASC:  key < bound; DESC: key > bound.
         // For the end boundary, keep skipping rows still inside the inclusive upper bound:
         //   ASC:  key <= bound; DESC: key >= bound.
         // The returned cursor is therefore a half-open frame boundary [start, end).
-        const int cmp = _order_columns[0]->compare_at(cursor, _current_row_position, *boundary.column, 1);
+        const int cmp = order_data->compare_at(cursor, boundary_row, *boundary_data, 1);
         bool should_advance;
         if (is_start) {
             should_advance = _range_order_is_asc ? cmp < 0 : cmp > 0;
@@ -965,13 +973,6 @@ Status Analytor::_add_chunk(const ChunkPtr& chunk) {
                 ASSIGN_OR_RETURN(ColumnPtr column, _agg_expr_ctxs[i][j]->evaluate(chunk.get()));
 
                 _append_column(chunk_size, _agg_intput_columns[i][j]->as_mutable_raw_ptr(), column);
-
-                // Upgrade BinaryColumn to LargeBinaryColumn if it exceeds 4GB
-                Column* agg_column = _agg_intput_columns[i][j]->as_mutable_raw_ptr();
-                ASSIGN_OR_RETURN(auto upgrade_col, agg_column->upgrade_if_overflow());
-                if (upgrade_col != nullptr) {
-                    _agg_intput_columns[i][j] = std::move(upgrade_col);
-                }
                 RETURN_IF_ERROR(_agg_intput_columns[i][j]->capacity_limit_reached());
             }
         }
@@ -979,24 +980,12 @@ Status Analytor::_add_chunk(const ChunkPtr& chunk) {
         for (size_t i = 0; i < _partition_ctxs.size(); i++) {
             ASSIGN_OR_RETURN(ColumnPtr column, _partition_ctxs[i]->evaluate(chunk.get()));
             _append_column(chunk_size, _partition_columns[i].get(), column);
-
-            // Upgrade BinaryColumn to LargeBinaryColumn if it exceeds 4GB
-            ASSIGN_OR_RETURN(auto upgrade_col, _partition_columns[i]->upgrade_if_overflow());
-            if (upgrade_col != nullptr) {
-                _partition_columns[i] = std::move(upgrade_col);
-            }
             RETURN_IF_ERROR(_partition_columns[i]->capacity_limit_reached());
         }
 
         for (size_t i = 0; i < _order_ctxs.size(); i++) {
             ASSIGN_OR_RETURN(ColumnPtr column, _order_ctxs[i]->evaluate(chunk.get()));
             _append_column(chunk_size, _order_columns[i].get(), column);
-
-            // Upgrade BinaryColumn to LargeBinaryColumn if it exceeds 4GB
-            ASSIGN_OR_RETURN(auto order_upgrade_col, _order_columns[i]->upgrade_if_overflow());
-            if (order_upgrade_col != nullptr) {
-                _order_columns[i] = std::move(order_upgrade_col);
-            }
             RETURN_IF_ERROR(_order_columns[i]->capacity_limit_reached());
         }
 
@@ -1006,10 +995,6 @@ Status Analytor::_add_chunk(const ChunkPtr& chunk) {
             }
             ASSIGN_OR_RETURN(ColumnPtr column, boundary->expr_ctx->evaluate(chunk.get()));
             _append_column(chunk_size, boundary->column.get(), column);
-            ASSIGN_OR_RETURN(auto upgrade_col, boundary->column->upgrade_if_overflow());
-            if (upgrade_col != nullptr) {
-                boundary->column = std::move(upgrade_col);
-            }
             return boundary->column->capacity_limit_reached();
         };
         RETURN_IF_ERROR(append_range_boundary_column(&_range_start_boundary));
@@ -1080,6 +1065,10 @@ Status Analytor::_materializing_process(RuntimeState* state) {
 Status Analytor::_streaming_process_for_half_unbounded_rows_frame(RuntimeState* state) {
     PRE_PROCESSING();
 
+    // Local to this invocation: buffer contraction cannot invalidate this bound, and it never
+    // extends beyond the partition in which it was established.
+    int64_t ready_end = _current_row_position;
+
     do {
         if (reached_limit() || state->is_cancelled()) {
             return Status::OK();
@@ -1098,6 +1087,18 @@ Status Analytor::_streaming_process_for_half_unbounded_rows_frame(RuntimeState* 
             // For window clause like `ROWS BETWEEN UNBOUNDED PRECEDING AND M FOLLOWING`,
             // if the current chunk has not reach the partition boundary, it may need more data.
             if (is_n_following_frame && !_partition.is_real && frame.end > _partition.end) {
+                return Status::OK();
+            }
+
+            // Data-dependent wait (e.g. `lead ... IGNORE NULLS`): the physical N FOLLOWING frame may
+            // already be buffered, but a function can still need more non-nulls ahead. Check every
+            // function before mutating any state; if one is not ready, leave `_current_row_position`
+            // unchanged so the next chunk resumes this row.
+            // A complete partition can never grow, so no function can still be waiting and every row
+            // below resolves to a value or to the default. For incomplete partitions, reuse the
+            // exclusive bound established by the previous successful readiness check.
+            if (!_partition.is_real && _has_window_result_ready_check() && _current_row_position >= ready_end &&
+                !_are_window_results_ready(_partition.start, _partition.end, frame.end - 1, frame.end, ready_end)) {
                 return Status::OK();
             }
 
@@ -1396,6 +1397,26 @@ void Analytor::_materializing_process_for_growing_range_frame(RuntimeState* stat
     }
 }
 
+bool Analytor::_are_window_results_ready(int64_t partition_start, int64_t available_end, int64_t frame_start,
+                                         int64_t frame_end, int64_t& ready_end) const {
+    int64_t common_ready_end = available_end;
+    for (size_t i : _window_result_ready_function_index) {
+        // Conservative default: only the current row is ready.
+        // frame_end = current_row + _rows_end_offset + 1.
+        int64_t function_ready_end = frame_end - _rows_end_offset;
+        // These functions are always lead/lag, so the frame is not clipped to the partition.
+        if (!_agg_functions[i]->is_window_result_ready(
+                    _agg_fn_ctxs[i], _managed_fn_states[0]->mutable_data() + _agg_states_offsets[i],
+                    _agg_intput_columns[i], partition_start, available_end, frame_start, frame_end, _partition.is_real,
+                    &function_ready_end)) {
+            return false;
+        }
+        common_ready_end = std::min(common_ready_end, function_ready_end);
+    }
+    ready_end = common_ready_end;
+    return true;
+}
+
 void Analytor::_update_window_batch(int64_t partition_start, int64_t partition_end, int64_t frame_start,
                                     int64_t frame_end) {
     SCOPED_THREAD_LOCAL_AGG_STATE_ALLOCATOR_SETTER(_allocator.get());
@@ -1444,6 +1465,9 @@ void Analytor::_update_window_batch_removable_cumulatively() {
 }
 
 Status Analytor::_output_result_chunk(ChunkPtr* chunk) {
+    // A window function that reported an error may have left its result column short, padded, or computed from
+    // incomplete state. Never assemble such a chunk or hand it to the source side.
+    RETURN_IF_ERROR(_check_has_error());
     ChunkPtr output_chunk = std::move(_input_chunks[_output_chunk_index]);
     for (size_t i = 0; i < _result_window_columns.size(); i++) {
         output_chunk->append_column(_result_window_columns[i], _result_tuple_desc->slots()[i]->id());
@@ -1515,7 +1539,9 @@ void Analytor::_init_window_result_columns() {
                    _agg_fn_types[i].result_type.type == LogicalType::TYPE_JSON ||
                    _agg_fn_types[i].result_type.type == LogicalType::TYPE_ARRAY ||
                    _agg_fn_types[i].result_type.type == LogicalType::TYPE_MAP ||
-                   _agg_fn_types[i].result_type.type == LogicalType::TYPE_STRUCT) {
+                   _agg_fn_types[i].result_type.type == LogicalType::TYPE_STRUCT ||
+                   _agg_fn_types[i].result_type.type == LogicalType::TYPE_GEOMETRY ||
+                   _agg_fn_types[i].result_type.type == LogicalType::TYPE_GEOGRAPHY) {
             _result_window_columns[i]->reserve(chunk_size);
         } else {
             _result_window_columns[i]->resize(chunk_size);

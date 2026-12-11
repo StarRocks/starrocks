@@ -82,8 +82,18 @@ public:
     // do NOT call `reset` until you finished access the returned buffer.
     virtual faststring* finish() = 0;
 
+    // Whether |page|, which finish() returned and the column writer stores uncompressed, would take a smaller allocator
+    // size class shrunk to its size than its buffer takes. The column writer then shrinks it before handing it out,
+    // even with less than a tenth of the buffer free. Builders whose buffer holds no room past what a page needs leave
+    // the page to the column writer's own rule.
+    virtual bool shrinking_saves_a_size_class(const faststring& page) const { return false; }
+
     // Get the dictionary page for dictionary encoding mode column.
     virtual faststring* get_dictionary_page() { return nullptr; }
+
+    // Reserve the dictionary page for |bytes|, its size estimate (values, one offset each and the count) for the
+    // values the column writer knows it will add, before any is added. Builders without a dictionary ignore it.
+    virtual void reserve_dictionary(size_t bytes) {}
 
     // check global dict valid for dictionary encoding mode column.
     virtual bool is_valid_global_dict(const GlobalDictMap* global_dict) const { return true; }

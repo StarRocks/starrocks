@@ -159,8 +159,9 @@ public:
     bool can_reuse_with(Morsel& morsel) const override;
     Status reuse(RuntimeState* state, MorselPtr&& morsel) override;
     void release_for_reuse(RuntimeState* state) override;
-
-    uint64_t avg_row_mem_bytes() const;
+    bool is_waiting_for_input() const override {
+        return _input_waiting != nullptr && _input_waiting->load(std::memory_order_acquire);
+    }
 
 protected:
     virtual bool _reach_eof() const { return _limit != -1 && _chunk_rows_read >= _limit; }
@@ -176,6 +177,7 @@ private:
     bool _should_publish_generated_split_tasks_after_open() const;
     void _reset_reuse_state(RuntimeState* state, MorselPtr&& morsel);
     void _update_catalog_metrics();
+    void _wait_for_input();
 
     ConnectorScanOperatorIOTasksMemLimiter* _get_io_tasks_mem_limiter() const;
 
@@ -194,10 +196,19 @@ private:
     bool _is_split_source_morsel = false;
     bool _split_source_morsel_reported = false;
     uint64_t _chunk_rows_read = 0;
-    uint64_t _chunk_mem_bytes = 0;
+    // Exponentially weighted size of the chunks this chunk source has produced, i.e. how big a
+    // chunk from it has been lately. It replaces a cumulative `sum(bytes) / sum(rows)` average over
+    // the whole lifetime, which was doubly damped: it never forgot, and it was weighted by rows, so
+    // chunks packed with narrow rows dominated. Over the ~250 chunks a large row group produces, a
+    // chunk ten times the running mean moved that average by under 4%; here it moves this by ~110%.
+    int64_t _recent_chunk_mem_bytes = 0;
     int64_t _request_mem_tracker_bytes = 0;
     int64_t _mem_alloc_failed_count = 0;
     bool _enable_adaptive_io_tasks = true;
+    // Set while the source waits for its input (connector::DataSource::wait_for_input), and cleared by the callback
+    // that wakes the operator, which owns a reference since it may run after the source is gone. Only a data source
+    // that can wait for its input has one.
+    std::shared_ptr<std::atomic<bool>> _input_waiting;
 };
 
 } // namespace pipeline

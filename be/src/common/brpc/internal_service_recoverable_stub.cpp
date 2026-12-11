@@ -30,10 +30,18 @@ public:
     void CallMethod(const google::protobuf::MethodDescriptor* method, google::protobuf::RpcController* controller,
                     const google::protobuf::Message* request, google::protobuf::Message* response,
                     google::protobuf::Closure* done) override {
+        // For a synchronous call (done == nullptr), the reservation is released when this function returns, which
+        // is after the call has completed.
+        BrpcConnectionLoadGuard reservation =
+                _owner->_connection_load->reserve(brpc_request_payload_bytes(request, controller));
         google::protobuf::Closure* closure = done;
         if (done != nullptr) {
+            closure = new BrpcInFlightClosure(std::move(reservation), done);
+        }
+
+        if (done != nullptr) {
             closure = new PInternalService_RecoverableStub::RecoverableClosureType(_owner->shared_from_this(),
-                                                                                   controller, done);
+                                                                                   controller, closure);
         }
         _owner->stub()->CallMethod(method, controller, request, response, closure);
     }
@@ -45,6 +53,7 @@ private:
 PInternalService_RecoverableStub::PInternalService_RecoverableStub(const butil::EndPoint& endpoint,
                                                                    std::string protocol, int64_t connection_group_seed)
         : PInternalService_Stub(new RecoverableChannel(this), google::protobuf::Service::STUB_OWNS_CHANNEL),
+          _connection_load(std::make_shared<BrpcConnectionLoad>()),
           _endpoint(endpoint),
           _connection_group_seed(connection_group_seed),
           _protocol(std::move(protocol)) {}
@@ -87,6 +96,17 @@ Status PInternalService_RecoverableStub::reset_channel(int64_t next_connection_g
         _stub = std::move(stub);
     }
     return Status::OK();
+}
+
+bool PInternalService_RecoverableStub::reset_channel_if_failed() {
+    // Read the epoch before the check, so that the reset is a no-op if RecoverableClosure resets the channel first.
+    const int64_t next_connection_group = _connection_group.load() + 1;
+    auto current = stub();
+    auto* channel = current == nullptr ? nullptr : dynamic_cast<brpc::ChannelBase*>(current->channel());
+    if (channel == nullptr || channel->CheckHealth() == 0) {
+        return false;
+    }
+    return reset_channel(next_connection_group).ok();
 }
 
 } // namespace starrocks

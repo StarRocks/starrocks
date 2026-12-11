@@ -14,6 +14,7 @@
 
 #include "exprs/string_functions.h"
 
+#include "base/hs_platform.h"
 #include "base/utility/defer_op.h"
 #include "column/bytes.h"
 #include "function_context.h"
@@ -60,6 +61,7 @@
 #include "exprs/math_functions.h"
 #include "exprs/regexp_split.h"
 #include "exprs/unary_function.h"
+#include "gutil/strings/escaping.h"
 #include "gutil/strings/fastmem.h"
 #include "gutil/strings/strip.h"
 #include "gutil/strings/substitute.h"
@@ -924,14 +926,23 @@ static inline ColumnPtr repeat_const_not_null(const Columns& columns, const Bina
         dst_offsets.resize(num_rows + 1);
         return builder.build(ColumnHelper::is_all_const(columns));
     } else {
-        size_t reserved = static_cast<size_t>(times) * src_offsets.back();
-        if (reserved > get_olap_string_max_length() * num_rows) {
-            reserved = 0;
-            for (int i = 0; i < num_rows; ++i) {
-                size_t slice_sz = src_offsets[i + 1] - src_offsets[i];
-                if (slice_sz * times < get_olap_string_max_length()) {
-                    reserved += slice_sz * times;
-                }
+        // Size the single allocation below from what the rows actually produce. The estimate used
+        // to be `times * total_input_bytes`, corrected by a per-row recount only when it exceeded
+        // `max_length * num_rows` - but a row whose repeated length exceeds the string limit is
+        // turned into NULL by the loop below and contributes nothing, while the estimate still
+        // counts it. A skewed chunk - most rows tiny, a few long enough to be dropped - stays
+        // under that guard, so one long row can reserve gigabytes for a result of a few
+        // megabytes. That reservation is charged to the query's memory limit like any other
+        // allocation, so the query can fail on memory it was never going to use. Counting exactly
+        // is one pass over the offsets - O(rows) against the O(bytes) copy that follows - and it
+        // also keeps make_room() from widening the offsets to 64 bits for a size that never
+        // materializes.
+        const size_t max_length = get_olap_string_max_length();
+        size_t reserved = 0;
+        for (size_t i = 0; i < num_rows; ++i) {
+            const size_t repeated_size = (src_offsets[i + 1] - src_offsets[i]) * times;
+            if (repeated_size <= max_length) {
+                reserved += repeated_size;
             }
         }
         dst_offsets.make_room(num_rows + 1, reserved);
@@ -2802,7 +2813,11 @@ DEFINE_STRING_UNARY_FN_WITH_IMPL(url_decodeImpl, str) {
     return StringFunctions::url_decode_func(str.to_string());
 }
 
-static Status url_decode_slice(const char* value, size_t len, std::string* to) {
+enum class UrlDecodeResult { OK, INCOMPLETE_ENCODING, ILLEGAL_HEX };
+
+// Keep expected TRY failures free of exception and Status construction overhead.
+static UrlDecodeResult try_url_decode_slice(const char* value, size_t len, std::string* to,
+                                            size_t* error_pos = nullptr) {
     to->clear();
     to->reserve(len);
     for (size_t i = 0; i < len; i++) {
@@ -2812,35 +2827,37 @@ static Status url_decode_slice(const char* value, size_t len, std::string* to) {
             // slice is not NUL-terminated for column input (e.g. url_extract_parameter), so this
             // is an out-of-bounds read of adjacent memory whose result depends on neighbouring data.
             if (i + 2 >= len) {
-                return Status::RuntimeError("decode string contains an incomplete percent-encoding");
+                return UrlDecodeResult::INCOMPLETE_ENCODING;
             }
             char l = value[i + 1];
             char r = value[i + 2];
-            if ((l < 'A' || l > 'F') && (l < '0' || l > '9')) {
-                return Status::RuntimeError(
-                        strings::Substitute("decode string contains illegal hex chars: $0$1", l, r));
+            if (!ascii_isxdigit(l) || !ascii_isxdigit(r)) {
+                if (error_pos != nullptr) {
+                    *error_pos = i;
+                }
+                return UrlDecodeResult::ILLEGAL_HEX;
             }
-            if ((r < 'A' || r > 'F') && (r < '0' || r > '9')) {
-                return Status::RuntimeError(
-                        strings::Substitute("decode string contains illegal hex chars: $0$1", l, r));
-            }
-            // if l in 'A'..'F', then l-'A' > 0; otherwise l-'A' < 0; we arithmetic shift right 8 bit
-            // yields mask, so all bits of mask are 0 if l in 'A'..'F', all bits are 1 if l in '0'..'9'
-            auto mask = (l - 'A') >> 8;
-            // so mask is all zeros, we choose l - '0'; otherwise we choose l - 'A' + 10; the result is the
-            // just the value that '0..9','A'..'F' represent in hexadecimal.
-            auto ch = ((l - 'A' + 10) & (~mask)) + ((l - '0') & mask);
-            // use the same way get the value of r in hexadecimal
-            mask = (r - 'A') >> 8;
-            // finally, high*16 + low is the value the string represent.
-            ch = (ch << 4) + ((r - 'A' + 10) & (~mask)) + ((r - '0') & mask);
-            to->push_back(ch);
+            to->push_back(static_cast<char>((strings::hex_digit_to_int(l) << 4) | strings::hex_digit_to_int(r)));
             i = i + 2;
         } else {
             to->push_back(value[i]);
         }
     }
-    return Status::OK();
+    return UrlDecodeResult::OK;
+}
+
+static Status url_decode_slice(const char* value, size_t len, std::string* to) {
+    size_t error_pos = 0;
+    switch (try_url_decode_slice(value, len, to, &error_pos)) {
+    case UrlDecodeResult::OK:
+        return Status::OK();
+    case UrlDecodeResult::INCOMPLETE_ENCODING:
+        return Status::RuntimeError("decode string contains an incomplete percent-encoding");
+    case UrlDecodeResult::ILLEGAL_HEX:
+        return Status::RuntimeError(strings::Substitute("decode string contains illegal hex chars: $0$1",
+                                                        value[error_pos + 1], value[error_pos + 2]));
+    }
+    __builtin_unreachable();
 }
 
 std::string StringFunctions::url_decode_func(const std::string& value) {
@@ -2855,6 +2872,33 @@ std::string StringFunctions::url_decode_func(const std::string& value) {
 
 StatusOr<ColumnPtr> StringFunctions::url_decode(FunctionContext* context, const starrocks::Columns& columns) {
     return VectorizedStringStrictUnaryFunction<url_decodeImpl>::evaluate<TYPE_VARCHAR, TYPE_VARCHAR>(columns[0]);
+}
+
+StatusOr<ColumnPtr> StringFunctions::try_url_decode(FunctionContext* context, const Columns& columns) {
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
+    const size_t num_rows = columns[0]->size();
+    const bool is_const = columns[0]->is_constant();
+    const size_t size = is_const ? 1 : num_rows;
+    ColumnViewer<TYPE_VARCHAR> viewer(columns[0]);
+    ColumnBuilder<TYPE_VARCHAR> builder(size);
+    std::string decoded;
+    for (size_t row = 0; row < size; ++row) {
+        if (viewer.is_null(row)) {
+            builder.append_null();
+            continue;
+        }
+        const Slice value = viewer.value(row);
+        if (try_url_decode_slice(value.data, value.size, &decoded) == UrlDecodeResult::OK) {
+            builder.append(Slice(decoded));
+        } else {
+            builder.append_null();
+        }
+    }
+    auto result = builder.build(is_const);
+    if (is_const) {
+        result->resize(num_rows);
+    }
+    RETURN_COLUMN(std::move(result), "try_url_decode");
 }
 
 DEFINE_STRING_UNARY_FN_WITH_IMPL(sm3Impl, str) {
@@ -3422,7 +3466,7 @@ int StringFunctions::index_of(const char* source, int source_count, const char* 
 Status StringFunctions::hs_compile_and_alloc_scratch(const std::string& pattern, StringFunctionsState* state,
                                                      FunctionContext* context, const Slice& slice) {
     if (hs_compile(pattern.c_str(), HS_FLAG_ALLOWEMPTY | HS_FLAG_DOTALL | HS_FLAG_UTF8 | HS_FLAG_SOM_LEFTMOST,
-                   HS_MODE_BLOCK, nullptr, &state->database, &state->compile_err) != HS_SUCCESS) {
+                   HS_MODE_BLOCK, hs_per_row_platform(), &state->database, &state->compile_err) != HS_SUCCESS) {
         std::stringstream error;
         error << "Invalid regex expression: " << slice << ": " << state->compile_err->message;
         context->set_error(error.str().c_str());

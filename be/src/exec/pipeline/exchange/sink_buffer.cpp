@@ -17,17 +17,22 @@
 #include <bthread/bthread.h>
 #include <fmt/std.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
+#include <limits>
 #include <mutex>
 #include <string_view>
 
+#include "base/testutil/sync_point.h"
 #include "base/time/time.h"
 #include "base/uid_util.h"
 #include "base/utility/defer_op.h"
 #include "common/brpc/brpc_stub_cache.h"
 #include "common/brpc_helper.h"
 #include "common/config_exec_flow_fwd.h"
+#include "common/config_network_fwd.h"
+#include "common/config_rpc_client_fwd.h"
 #include "exec/exec_env.h"
 #include "exec/pipeline/fragment_context.h"
 #include "exec/pipeline/fragment_context_cancel.h"
@@ -35,6 +40,15 @@
 #include "fmt/core.h"
 
 namespace starrocks::pipeline {
+
+namespace {
+template <typename T>
+void update_peak(std::atomic<T>& peak, T value) {
+    T current = peak.load(std::memory_order_relaxed);
+    while (value > current && !peak.compare_exchange_weak(current, value, std::memory_order_relaxed)) {
+    }
+}
+} // namespace
 
 SinkBuffer::SinkBuffer(FragmentContext* fragment_ctx, const std::vector<TPlanFragmentDestination>& destinations,
                        bool is_dest_merge)
@@ -44,6 +58,8 @@ SinkBuffer::SinkBuffer(FragmentContext* fragment_ctx, const std::vector<TPlanFra
           _is_dest_merge(is_dest_merge),
           _buffered_mem_usage(std::make_unique<MemTracker>()),
           _rpc_http_min_size(fragment_ctx->runtime_state()->get_rpc_http_min_size()),
+          _stub_selection_policy(_stub_selection_policy_from_config()),
+          _max_stubs_per_channel(config::brpc_max_stubs_per_exchange_channel),
           _sent_audit_stats_frequency_upper_limit(
                   std::max((int64_t)64, BitUtil::RoundUpToPowerOfTwo(fragment_ctx->total_dop() * 4))) {
     for (const auto& dest : destinations) {
@@ -104,6 +120,7 @@ Status SinkBuffer::add_request(TransmitChunkInfo& request) {
         return Status::OK();
     }
     _buffered_mem_usage->consume(request.request_byte_size);
+    update_peak(_peak_buffered_requests, ++_num_buffered_requests);
     if (!request.attachment.empty()) {
         _bytes_enqueued += request.attachment.size();
         _request_enqueued++;
@@ -127,6 +144,17 @@ Status SinkBuffer::add_request(TransmitChunkInfo& request) {
         auto& instance_id = request.fragment_instance_id;
         auto& context = sink_ctx(instance_id.lo);
 
+        // _num_sending_rpc is part of is_finished(), but _try_to_send_rpc() decreases it without notifying.
+        // If another thread sets _is_finishing meanwhile (e.g. driver 0 cancels the buffer while this sinker
+        // is still sending), its notification and its own pending-finish check may both see this thread as
+        // still sending. Under the event scheduler nothing else would wake driver 0 then, so notify here once
+        // this thread has left _try_to_send_rpc(). The fragment stays alive because this sinker's driver has
+        // not finished yet.
+        DeferOp notify_if_finishing([this]() {
+            if (_is_finishing) {
+                _observable.notify_sink_observers();
+            }
+        });
         RETURN_IF_ERROR(_try_to_send_rpc(instance_id, [&]() { context.buffer.push(request); }));
     }
 
@@ -203,6 +231,19 @@ void SinkBuffer::update_profile(RuntimeProfile* profile) {
     COUNTER_SET(network_timer, _network_time());
     COUNTER_SET(overall_timer, _last_receive_time - _first_send_time);
 
+    // The most RPCs and bytes, from this or any other query or load, already in flight on the bRPC stub when this
+    // exchange sent an RPC. These are peaks, so merge them like PeakRequestBytes rather than summing them across
+    // instances.
+    RuntimeProfile::Counter* peak_connection_in_flight_counter =
+            profile->add_counter("PeakConnectionInFlightRpcNum", TUnit::UNIT,
+                                 RuntimeProfile::Counter::create_strategy(TCounterAggregateType::AVG));
+    RuntimeProfile::Counter* peak_connection_in_flight_bytes_counter =
+            profile->add_counter("PeakConnectionInFlightBytes", TUnit::BYTES,
+                                 RuntimeProfile::Counter::create_strategy(TCounterAggregateType::AVG));
+    COUNTER_SET(peak_connection_in_flight_counter, _peak_connection_in_flight_rpc.load(std::memory_order_relaxed));
+    COUNTER_SET(peak_connection_in_flight_bytes_counter,
+                _peak_connection_in_flight_bytes.load(std::memory_order_relaxed));
+
     const int64_t buffer_full_time = _full_time.load();
     const int64_t pending_finish_time = MonotonicNanos() - _pending_timestamp;
     COUNTER_SET(buffer_full_timer, buffer_full_time);
@@ -214,10 +255,28 @@ void SinkBuffer::update_profile(RuntimeProfile* profile) {
     COUNTER_SET(bytes_sent_counter, _bytes_sent.load());
     COUNTER_SET(request_sent_counter, _request_sent.load());
 
+    RuntimeProfile::Counter* peak_request_bytes_counter = profile->add_counter(
+            "PeakRequestBytes", TUnit::BYTES, RuntimeProfile::Counter::create_strategy(TCounterAggregateType::AVG));
+    COUNTER_SET(peak_request_bytes_counter, _peak_request_bytes.load());
+
     RuntimeProfile::Counter* bytes_unsent_counter = ADD_COUNTER(profile, "BytesUnsent", TUnit::BYTES);
     RuntimeProfile::Counter* request_unsent_counter = ADD_COUNTER(profile, "RequestUnsent", TUnit::UNIT);
     COUNTER_SET(bytes_unsent_counter, _bytes_enqueued - _bytes_sent);
     COUNTER_SET(request_unsent_counter, _request_enqueued - _request_sent);
+
+    // Memory of requests that are queued or in flight. It is only released when the RPC completes,
+    // so it keeps growing while the receiver holds closures (back pressure) until it reaches
+    // SinkBufferMemoryLimit, which is what finally blocks the upstream operators.
+    RuntimeProfile::Counter* buffer_peak_mem_counter = ADD_COUNTER(profile, "SinkBufferPeakMemoryUsage", TUnit::BYTES);
+    RuntimeProfile::Counter* buffer_mem_limit_counter = ADD_COUNTER(profile, "SinkBufferMemoryLimit", TUnit::BYTES);
+    RuntimeProfile::Counter* peak_in_flight_rpc_counter =
+            ADD_COUNTER(profile, "SinkBufferPeakInFlightRpcNum", TUnit::UNIT);
+    RuntimeProfile::Counter* peak_buffered_request_counter =
+            ADD_COUNTER(profile, "SinkBufferPeakRequestNum", TUnit::UNIT);
+    COUNTER_SET(buffer_peak_mem_counter, _buffered_mem_usage->peak_consumption());
+    COUNTER_SET(buffer_mem_limit_counter, static_cast<int64_t>(_memory_limit));
+    COUNTER_SET(peak_in_flight_rpc_counter, static_cast<int64_t>(_peak_in_flight_rpc.load()));
+    COUNTER_SET(peak_buffered_request_counter, _peak_buffered_requests.load());
 
     profile->add_derived_counter(
             "NetworkBandwidth", TUnit::BYTES_PER_SECOND,
@@ -311,6 +370,7 @@ Status SinkBuffer::_try_to_send_rpc(const TUniqueId& instance_id, const std::fun
 
     DeferOp decrease_defer([this]() { --_num_sending_rpc; });
     ++_num_sending_rpc;
+    TEST_SYNC_POINT("SinkBuffer::_try_to_send_rpc:after_incr_sending");
 
     // When the driver worker thread sends request and creates the protobuf request,
     // also use process_mem_tracker to record the memory of the protobuf request.
@@ -342,7 +402,7 @@ Status SinkBuffer::_try_to_send_rpc(const TUniqueId& instance_id, const std::fun
         size_t request_byte_size = request.request_byte_size;
 
         bool need_wait = false;
-        DeferOp pop_defer([&need_wait, &buffer, mem_tracker = _mem_tracker]() {
+        DeferOp pop_defer([this, &need_wait, &buffer, mem_tracker = _mem_tracker]() {
             if (need_wait) {
                 return;
             }
@@ -352,6 +412,7 @@ Status SinkBuffer::_try_to_send_rpc(const TUniqueId& instance_id, const std::fun
             // This must be invoked before decrease_defer desctructed to avoid sink_buffer and fragment_ctx released.
             SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(mem_tracker);
             buffer.pop();
+            --_num_buffered_requests;
         });
 
         // The order of data transmiting in IO level may not be strictly the same as
@@ -478,7 +539,8 @@ Status SinkBuffer::_try_to_send_rpc(const TUniqueId& instance_id, const std::fun
         closure->addFailureHandler(failed_function);
         closure->addSuccessHandler(success_function);
 
-        ++_total_in_flight_rpc;
+        update_peak(_peak_in_flight_rpc, ++_total_in_flight_rpc);
+        update_peak(_peak_request_bytes, static_cast<int64_t>(request.attachment.size()));
         ++context.num_in_flight_rpcs;
 
         // Attachment will be released by process_mem_tracker in closure->Run() in bthread, when receiving the response,
@@ -535,9 +597,117 @@ Status SinkBuffer::_send_rpc(DisposableClosure<PTransmitChunkResult, ClosureCont
         res.value()->transmit_chunk_via_http(&closure->cntl, nullptr, &closure->result, closure);
     } else {
         closure->cntl.request_attachment().append(request.attachment);
-        request.brpc_stub->transmit_chunk(&closure->cntl, request.params.get(), &closure->result, closure);
+        auto stub = _select_stub(request);
+        // A snapshot taken just before the send; other senders on the same stub may change it concurrently, which
+        // is acceptable for a diagnostic counter.
+        update_peak(_peak_connection_in_flight_rpc, stub->num_in_flight_rpcs());
+        update_peak(_peak_connection_in_flight_bytes, stub->num_in_flight_payload_bytes());
+        stub->transmit_chunk(&closure->cntl, request.params.get(), &closure->result, closure);
     }
     return Status::OK();
+}
+
+SinkBuffer::StubSelectionPolicy SinkBuffer::_stub_selection_policy_from_config() {
+    // The config only accepts the policies handled here, so any other value cannot reach this point.
+    const std::string policy = config::brpc_stub_selection_policy.value();
+    if (policy == "least_loaded") {
+        // Picking among stubs only matters when a peer can have more than one single connection: with one
+        // connection there is nothing to pick from, and pooled or short connections do not share a connection
+        // between RPCs.
+        if (config::brpc_connection_type == "single" && config::brpc_max_connections_per_server > 1) {
+            return StubSelectionPolicy::LEAST_LOADED;
+        }
+        return StubSelectionPolicy::ROUND_ROBIN;
+    }
+    if (policy != "round_robin") {
+        LOG(WARNING) << "unknown brpc_stub_selection_policy " << policy << ", use round_robin";
+    }
+    return StubSelectionPolicy::ROUND_ROBIN;
+}
+
+std::shared_ptr<PInternalService_RecoverableStub> SinkBuffer::_select_stub(const TransmitChunkInfo& request) {
+    switch (_stub_selection_policy) {
+    case StubSelectionPolicy::ROUND_ROBIN:
+        return _select_stub_round_robin(request);
+    case StubSelectionPolicy::LEAST_LOADED:
+        return _select_stub_least_loaded(request);
+    }
+    return _select_stub_round_robin(request);
+}
+
+std::shared_ptr<PInternalService_RecoverableStub> SinkBuffer::_select_stub_round_robin(
+        const TransmitChunkInfo& request) const {
+    return request.brpc_stub;
+}
+
+std::shared_ptr<PInternalService_RecoverableStub> SinkBuffer::_select_stub_least_loaded(
+        const TransmitChunkInfo& request) {
+    auto& context = sink_ctx(request.fragment_instance_id.lo);
+    const auto& endpoint = request.brpc_stub->endpoint();
+    if (context.stub_pool == nullptr) {
+        auto* cache = _fragment_ctx->runtime_state()->query_execution_services()->rpc->brpc_stub_cache;
+        if (cache != nullptr) {
+            context.stub_pool = cache->get_or_create_pool(endpoint);
+        }
+    }
+    if (context.stub_pool == nullptr) {
+        LOG(WARNING) << "no bRPC stub cache to select a stub for " << endpoint << ", use the channel's stub";
+        return _select_stub_round_robin(request);
+    }
+    if (_max_stubs_per_channel > 0) {
+        auto stub = _select_stub_within_channel_limit(context, endpoint);
+        if (stub == nullptr) {
+            LOG(WARNING) << "failed to select a bRPC stub for " << endpoint << ", use the channel's stub";
+            return _select_stub_round_robin(request);
+        }
+        return stub;
+    }
+    auto selected = context.stub_pool->acquire_least_loaded(endpoint);
+    if (!selected.ok()) {
+        LOG(WARNING) << "failed to select a bRPC stub for " << endpoint << ": " << selected.status()
+                     << ", use the channel's stub";
+        return _select_stub_round_robin(request);
+    }
+    return std::move(selected).value();
+}
+
+std::shared_ptr<PInternalService_RecoverableStub> SinkBuffer::_select_stub_within_channel_limit(
+        SinkContext& context, const butil::EndPoint& endpoint) {
+    auto& own = context.stubs;
+    const int64_t batch_bytes = std::max<int64_t>(config::max_transmit_batched_bytes, 1);
+    // An idle stub of our own first, then remember the least-loaded busy one, with the same load as
+    // BrpcStubCache::StubPool::acquire_least_loaded.
+    std::shared_ptr<PInternalService_RecoverableStub> least_loaded;
+    int64_t minimum = std::numeric_limits<int64_t>::max();
+    for (size_t offset = 0; offset < own.size(); ++offset) {
+        const size_t index = (context.next_stub + offset) % own.size();
+        const auto& stub = own[index];
+        const int64_t in_flight = stub->num_in_flight_rpcs();
+        if (in_flight == 0) {
+            context.next_stub = index + 1;
+            return stub;
+        }
+        const int64_t load = in_flight + stub->num_in_flight_payload_bytes() / batch_bytes;
+        if (load < minimum) {
+            minimum = load;
+            least_loaded = stub;
+        }
+    }
+    if (own.size() >= static_cast<size_t>(_max_stubs_per_channel)) {
+        return least_loaded;
+    }
+    // All of our own stubs are busy and we may take one more: the least-loaded stub of the whole pool, which is an
+    // idle or a new one unless every stub of the pool is busy and the pool cannot grow.
+    auto selected = context.stub_pool->acquire_least_loaded(endpoint);
+    if (!selected.ok()) {
+        LOG(WARNING) << "failed to take another bRPC stub for " << endpoint << ": " << selected.status();
+        return least_loaded;
+    }
+    auto stub = std::move(selected).value();
+    if (std::find(own.begin(), own.end(), stub) == own.end()) {
+        own.push_back(stub);
+    }
+    return stub;
 }
 
 } // namespace starrocks::pipeline

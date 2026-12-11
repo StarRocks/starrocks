@@ -1376,15 +1376,15 @@ columnAliasesOrByName
     ;
 
 updateStatement
-    : explainDesc? withClause? UPDATE qualifiedName SET assignmentList fromClause (WHERE where=expression)?
+    : explainDesc? withClause? UPDATE qualifiedName writeBranch? SET assignmentList fromClause (WHERE where=expression)?
     ;
 
 deleteStatement
-    : explainDesc? withClause? DELETE FROM qualifiedName partitionNames? (USING using=relations)? (WHERE where=expression)?
+    : explainDesc? withClause? DELETE FROM qualifiedName writeBranch? partitionNames? (USING using=relations)? (WHERE where=expression)?
     ;
 
 mergeIntoStatement
-    : explainDesc? MERGE INTO qualifiedName (AS? targetAlias=identifier)?
+    : explainDesc? MERGE INTO qualifiedName writeBranch? (AS? targetAlias=identifier)?
       USING relation (AS? sourceAlias=identifier)?
       ON mergeCondition=expression
       mergeWhenClause+
@@ -2010,12 +2010,12 @@ privilegeType
 
 privObjectType
     : CATALOG | DATABASE | MATERIALIZED VIEW | RESOURCE | RESOURCE GROUP | STORAGE VOLUME | SYSTEM | TABLE | VIEW | WAREHOUSE
-    | PIPE
+    | PIPE | AI FUNCTION | AI PROVIDER
     ;
 
 privObjectTypePlural
     : CATALOGS | DATABASES | FUNCTIONS | GLOBAL FUNCTIONS | MATERIALIZED VIEWS | POLICIES | RESOURCES | RESOURCE GROUPS
-    | STORAGE VOLUMES | TABLES | USERS | VIEWS | WAREHOUSES | PIPES
+    | STORAGE VOLUMES | TABLES | USERS | VIEWS | WAREHOUSES | PIPES | AI FUNCTIONS | AI PROVIDERS
     ;
 
 // ------------------------------------------- Security Integration Statement ----------------------------------------------------
@@ -3166,6 +3166,7 @@ alterModifyDefaultBuckets
 
 refreshSchemeDesc
     : REFRESH (IMMEDIATE | DEFERRED)? (ASYNC
+    | ON_CHANGE
     | (ASYNC | SCHEDULE) (START '(' string ')')? EVERY '(' interval ')'
     | MANUAL)
     ;
@@ -3330,6 +3331,8 @@ baseType
     | VARIANT
     | VARBINARY typeParameter?
     | BINARY typeParameter?
+    | GEOGRAPHY
+    | GEOMETRY '(' SINGLE_QUOTED_TEXT ')'
     ;
 
 decimalType
@@ -3415,7 +3418,7 @@ nonReserved
     | ENABLE | END | ENGINE | ENGINES | ERRORS | EVENTS | EXECUTE | EXTERNAL | EXTRACT | EVERY | ENCLOSE | ESCAPE | EXPORT
     | FAILPOINT | FAILPOINTS | FIELDS | FILE | FILTER | FIRST | FLOOR | FOLLOWING | FORMAT | FN | FRONTEND | FRONTENDS | FOLLOWER | FREE
     | FUNCTIONS
-    | GLOBAL | GRANTS | GROUP_CONCAT
+    | GEOGRAPHY | GEOMETRY | GLOBAL | GRANTS | GROUP_CONCAT
     | HASH | HISTOGRAM | HELP | HLL_UNION | HOST | HOUR | HOURS | HUB
     | IDENTIFIED | IMAGE | IMPERSONATE | INACTIVE | INCLUDE | INCREMENTAL | INDEXES | INSTALL | INTEGRATION | INTEGRATIONS | INTERMEDIATE
     | INTERVAL | ISOLATION
@@ -3423,7 +3426,7 @@ nonReserved
     | LABEL | LAST | LEADER | LESS | LEVEL | LIST | LOCAL | LOCATION | LOGS | LOGICAL | LOW_PRIORITY | LOCK | LOCATIONS | LEADING
     | MANUAL | MAP | MAPPING | MAPPINGS | MASKING | MATCH | MATCHED | MATCH_ANY | MATCH_ALL | MAPPINGS | MATERIALIZED | MAX | META | METADATA | MIN | MINUTE | MINUTES | MODE | MODIFY | MONTH | MERGE | MINUS | MULTIPLE
     | NAME | NAMES | NEGATIVE | NO | NODE | NODES | NONE | NULLS | NUMBER | NUMERIC
-    | OBSERVER | OF | OFFSET | ONLY | OPTIMIZER | OPEN | OPERATE | OPTION | OVERWRITE | OFF
+    | OBSERVER | OF | OFFSET | ON_CHANGE | ONLY | OPTIMIZER | OPEN | OPERATE | OPTION | OVERWRITE | OFF
     | PARTITIONS | PASSWORD | PATH | PAUSE | PENDING | PERCENTILE_UNION | PIVOT | PLAN | PLUGIN | PLUGINS | POLICY | POLICIES
     | PERCENT_RANK | PREDICATE | PRECEDING | PRIORITY | PROC | PROCESSLIST | PROFILE | PROFILELIST | PROVIDER | PROVIDERS | PRIVILEGES | PROBABILITY | PROPERTIES | PROPERTY | PIPE | PIPES
     | QUARTER | QUERY | QUERIES | QUEUE | QUOTA | QUALIFY

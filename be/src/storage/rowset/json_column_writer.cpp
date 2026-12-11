@@ -62,6 +62,7 @@ FlatJsonColumnWriter::FlatJsonColumnWriter(const ColumnWriterOptions& opts, Type
           _wfile(wfile),
           _json_writer(std::move(json_writer)),
           _flat_json_config(opts.flat_json_config),
+          _json_columns_in_segment(opts.json_columns_in_segment),
           _global_dict(opts.flat_json_dicts),
           _column_name(opts.field_name),
           _use_zstd_compression(opts.use_zstd_compression),
@@ -119,7 +120,42 @@ Status FlatJsonColumnWriter::_flat_column(MutableColumns& json_datas) {
     VLOG(2) << "FlatJsonColumnWriter flat_column flat json: "
             << JsonFlatPath::debug_flat_json(_flat_paths, _flat_types, _has_remain);
     if (_flat_paths.empty()) {
-        return Status::InternalError("doesn't have flat column.");
+        // Not a failure: the deriver looked and found nothing worth extracting, which is the ordinary
+        // outcome for a column of unstructured or highly variable documents. finish() tells this apart
+        // from a genuine failure by the status kind, so that ordinary tables do not log a warning.
+        //
+        // Except when the deriver never looked. It can stop on a rule of its own before reading a
+        // single document -- today, when the share of NULL rows is above json_flat_null_factor -- and
+        // the empty path list it hands back then says the same thing as the ordinary outcome above.
+        // So a user who switched flat_json on for this column got a plain JSON column and no signal
+        // at all: the silence below is meant for "nothing to extract", and this is not that.
+        const Status& declined = deriver.declined_reason();
+        if (!declined.ok()) {
+            // NOT flat_json_write_fallback_total: that counter means flattening was attempted and
+            // failed. This is a decision with a config knob behind it, not a failure, and counting
+            // it there would cost that counter its meaning.
+            FlatJsonMetrics::instance()->flat_json_write_declined_total.increment(1);
+            size_t num_rows = 0;
+            for (const auto& col : json_datas) {
+                num_rows += col->size();
+            }
+            // Not sampled, for the same reason as the fallback line in finish(): one writer is built
+            // per column per segment, so this is already one line per affected column per flush, and
+            // sampling would make the surviving lines name an arbitrary one of several columns.
+            // Unlike a fallback, a decline is a standing property of the data and the configuration
+            // rather than a rare failure, so it repeats for as long as that holds -- which is why the
+            // deriver keeps quiet about the one case where a decline says nothing an operator could
+            // act on (an all-NULL column, see JsonPathDeriver::check_null_factor).
+            //
+            // The message is printed in full here, unlike the fallback's: a decline reason is built
+            // by the deriver out of row counts and a config value only, never out of a customer
+            // document. The fallback's can come from any sub-writer, including StringColumnWriter's
+            // length check, which embeds the entire offending value.
+            LOG(WARNING) << "FlatJsonColumnWriter declined to flatten, column unique_id=" << _json_meta->unique_id()
+                         << (_column_name.empty() ? "" : " (" + _column_name + ")") << ", rows: " << num_rows
+                         << ", reason: " << declined.message();
+        }
+        return Status::NotFound("doesn't have flat column.");
     }
 
     JsonFlattener flattener(deriver.flat_paths(), deriver.flat_types(), deriver.has_remain_json());
@@ -265,7 +301,34 @@ Status FlatJsonColumnWriter::_init_flat_writers() {
 
         RETURN_IF_ERROR(_flat_writers[i]->init());
     }
+    _value_stats.assign(_flat_paths.size(), std::nullopt);
+    for (size_t i = 0; i < _flat_paths.size(); i++) {
+        if (_flat_types[i] == LogicalType::TYPE_JSON && !(_has_remain && i == _flat_paths.size() - 1)) {
+            _value_stats[i].emplace();
+        }
+    }
     return Status::OK();
+}
+
+void FlatJsonColumnWriter::_update_value_stats(size_t index, const Column& column) {
+    if (_value_stats[index].has_value()) {
+        _value_stats[index]->update(column);
+    }
+}
+
+void FlatJsonColumnWriter::_save_value_stats() {
+    for (size_t i = 0; i < _value_stats.size() && i < static_cast<size_t>(_json_meta->children_columns_size()); i++) {
+        if (!_value_stats[i].has_value()) {
+            continue;
+        }
+        const auto& stats = *_value_stats[i];
+        auto* pb = _json_meta->mutable_children_columns(i)->mutable_json_meta()->mutable_value_stats();
+        pb->set_json_type(stats.json_type);
+        pb->set_values(stats.values);
+        pb->set_base_type_count(stats.base_type_count);
+        pb->set_max_uint(stats.max_uint);
+        pb->set_min_int(stats.min_int);
+    }
 }
 
 Status FlatJsonColumnWriter::_write_flat_column() {
@@ -284,6 +347,7 @@ Status FlatJsonColumnWriter::_write_flat_column() {
 
     // flat datas
     for (size_t i = 0; i < _flat_columns.size(); i++) {
+        _update_value_stats(i, *_flat_columns[i]);
         RETURN_IF_ERROR(_flat_writers[i]->append(*_flat_columns[i]));
     }
 
@@ -311,6 +375,30 @@ Status FlatJsonColumnWriter::finish() {
     auto st = _flat_column(_json_datas);
     _is_flat = st.ok();
     if (!st.ok()) {
+        // NotFound is the deriver reporting that it found nothing worth extracting, which is the
+        // ordinary outcome for a column of unstructured documents and is deliberately silent -- the
+        // absence of flat metadata on the segment already says it. Anything else is a failure.
+        if (!st.is_not_found()) {
+            // Everything below silently undoes the flattening, so without this the column just changes
+            // shape with nothing left to see: the segment is written as plain JSON, later reads take the
+            // slow path, and no log, metric or piece of metadata records that it was meant to be flat.
+            FlatJsonMetrics::instance()->flat_json_write_fallback_total.increment(1);
+            size_t num_rows = 0;
+            for (const auto& col : _json_datas) {
+                num_rows += col->size();
+            }
+            // Not sampled. One writer is built per column per segment and finish() runs once, so this
+            // is already at the finest granularity there is: one line per affected column per flush,
+            // and none at all on a healthy table. Sampling here would cost the thing the line exists
+            // for -- LOG_EVERY_N counts per call site, so with several columns falling back the
+            // surviving lines name an arbitrary one of them, and the counter names none.
+            // Only the status code, never its message: StringColumnWriter's length check embeds the
+            // entire offending value in it, and that value is a JSON subfield of a customer document.
+            // Truncating it bounds the log without changing what it is -- their payload in be.WARNING.
+            LOG(WARNING) << "FlatJsonColumnWriter falls back to plain json, column unique_id="
+                         << _json_meta->unique_id() << (_column_name.empty() ? "" : " (" + _column_name + ")")
+                         << ", rows: " << num_rows << ", reason: " << st.code_as_string();
+        }
         for (auto& col : _json_datas) {
             RETURN_IF_ERROR(_json_writer->append(*col));
         }
@@ -327,6 +415,7 @@ Status FlatJsonColumnWriter::finish() {
         _flat_paths.clear();
         _flat_types.clear();
         _flat_columns.clear();
+        _value_stats.clear();
         _subcolumn_dict_valid.clear();
         _has_remain = false;
         _remain_filter.reset();
@@ -349,6 +438,7 @@ Status FlatJsonColumnWriter::finish() {
             _subcolumn_dict_valid[sub_column_key] = sub_dict_valid;
         }
     }
+    _save_value_stats();
 
     _json_meta->set_total_mem_footprint(total_mem_footprint());
     return Status::OK();

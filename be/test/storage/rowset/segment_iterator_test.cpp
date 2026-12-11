@@ -17,6 +17,7 @@
 #include <fmt/core.h>
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <set>
 #include <string>
@@ -26,6 +27,7 @@
 #include "base/utility/defer_op.h"
 #include "column/chunk_factory.h"
 #include "column/column_helper.h"
+#include "column/datum_tuple.h"
 #include "column/global_dict/types.h"
 #include "column/global_dict/types_fwd_decl.h"
 #include "common/config_exec_fwd.h"
@@ -35,13 +37,17 @@
 #include "fs/fs.h"
 #include "fs/fs_factory.h"
 #include "fs/fs_memory.h"
+#include "fs/remote_read_context.h"
 #include "gen_cpp/tablet_schema.pb.h"
 #include "gtest/gtest.h"
 #include "storage/chunk_helper.h"
 #include "storage/column_predicate_rewriter.h"
+#include "storage/delta_column_group.h"
+#include "storage/index/inverted/inverted_index_common.h"
 #include "storage/olap_common.h"
 #include "storage/options.h"
 #include "storage/rowset/column_iterator.h"
+#include "storage/rowset/column_reader.h"
 #include "storage/rowset/segment.h"
 #include "storage/rowset/segment_options.h"
 #include "storage/rowset/segment_writer.h"
@@ -120,6 +126,10 @@ public:
     }
     TabletSchemaBuilder& set_length(size_t length) {
         _column_pbs.back().set_length(length);
+        return *this;
+    }
+    TabletSchemaBuilder& set_bitmap_index() {
+        _column_pbs.back().set_has_bitmap_index(true);
         return *this;
     }
 
@@ -766,6 +776,291 @@ TEST_F(SegmentIteratorTest, TestPredicateLateMaterializationMaterializesRestColu
     ASSERT_TRUE(chunk_iter->get_next(res_chunk.get()).is_end_of_file());
 }
 
+// A lookup by key that finds no rows in a segment opens only the key column. When it finds rows, the key column it
+// opened is still read through a decoder by late materialization, also by an iterator reused after a lookup that
+// found none.
+TEST_F(SegmentIteratorTest, KeyRangesWithoutRowsOpenOnlyKeyColumns) {
+    using namespace starrocks::test;
+
+    auto prev_ratio = config::late_materialization_ratio;
+    config::late_materialization_ratio = 1000;
+    DeferOp reset_ratio([&]() { config::late_materialization_ratio = prev_ratio; });
+
+    TabletSchemaBuilder builder;
+    std::shared_ptr<TabletSchema> tablet_schema = builder.create(1, false, TYPE_INT, true)
+                                                          .create(2, false, TYPE_INT, false)
+                                                          .create(3, false, TYPE_INT, false)
+                                                          .build();
+    const int32_t chunk_size = 64;
+    const int32_t num_rows = 200;
+    auto chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(tablet_schema), num_rows);
+    for (int32_t i = 0; i < num_rows; ++i) {
+        chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(2 * i)); // even keys only
+        chunk->get_column_by_index(1)->as_mutable_ptr()->append_datum(Datum(i % 10));
+        chunk->get_column_by_index(2)->as_mutable_ptr()->append_datum(Datum(1000 + i));
+    }
+    auto segment = write_and_open_segment(_fs, kSegmentDir + "/key_ranges_without_rows", tablet_schema, *chunk, 32);
+    ASSERT_EQ(static_cast<uint32_t>(num_rows), segment->num_rows());
+
+    auto key_field = std::make_shared<Field>(0, "c0", TYPE_INT, -1, -1, false);
+    key_field->set_uid(0);
+    key_field->set_is_key(true);
+    key_field->set_short_key_length(4);
+    Schema key_schema({key_field});
+    auto point_ranges = [&](const std::vector<int32_t>& keys) {
+        std::vector<SeekRange> ranges;
+        for (int32_t k : keys) {
+            ranges.emplace_back(SeekTuple(key_schema, {Datum(k)}), SeekTuple(key_schema, {Datum(k)}));
+            ranges.back().set_inclusive_lower(true);
+            ranges.back().set_inclusive_upper(true);
+        }
+        return ranges;
+    };
+
+    VecSchemaBuilder schema_builder;
+    schema_builder.add(0, "c0", TYPE_INT).add(1, "c1", TYPE_INT).add(2, "c2", TYPE_INT);
+    auto vec_schema = schema_builder.build();
+    // The predicate is on c1, so c0 and c2 are late materialized.
+    std::unique_ptr<ColumnPredicate> predicate(new_column_lt_predicate(get_type_info(TYPE_INT), 1, "5"));
+    auto make_opts = [&](const std::vector<SeekRange>& ranges, OlapReaderStatistics* stats) {
+        PredicateAndNode pred_root;
+        pred_root.add_child(PredicateColumnNode{predicate.get()});
+        SegmentReadOptions o;
+        o.fs = _fs;
+        o.stats = stats;
+        o.tablet_schema = tablet_schema;
+        o.chunk_size = chunk_size;
+        o.ranges = ranges;
+        o.enable_predicate_col_late_materialize = true;
+        o.pred_tree = PredicateTree::create(std::move(pred_root));
+        return o;
+    };
+    // Returns the (c0, c1, c2) rows of a scan.
+    auto drain = [&](const ChunkIteratorPtr& it, bool init_schemas) {
+        if (init_schemas) {
+            CHECK_OK(it->init_encoded_schema(EMPTY_GLOBAL_DICTMAPS));
+            CHECK_OK(it->init_output_schema(std::unordered_set<uint32_t>()));
+        }
+        std::vector<std::vector<int32_t>> rows;
+        auto chunk = ChunkFactory::new_chunk(it->output_schema(), chunk_size);
+        while (true) {
+            chunk->reset();
+            auto st = it->get_next(chunk.get());
+            if (st.is_end_of_file()) {
+                break;
+            }
+            CHECK_OK(st);
+            for (size_t i = 0; i < chunk->num_rows(); ++i) {
+                std::vector<int32_t> row;
+                for (int32_t c = 0; c < 3; ++c) {
+                    row.push_back(chunk->get_column_by_id(c)->get(i).get_int32());
+                }
+                rows.push_back(std::move(row));
+            }
+        }
+        return rows;
+    };
+    // Keys 22 and 104 are rows 11 and 52 (c1 = 1, 2); key 10 is row 5 (c1 = 5, filtered out); odd keys are absent.
+    const std::vector<std::vector<int32_t>> expected{{22, 1, 1011}, {104, 2, 1052}};
+
+    // No rows: only the key column is opened.
+    {
+        OlapReaderStatistics stats;
+        auto iter = new_segment_iterator(segment, vec_schema, make_opts(point_ranges({51, 99, 301}), &stats));
+        ASSERT_TRUE(drain(iter, true).empty());
+        iter->close();
+        ASSERT_EQ(segment->column(0)->num_data_pages(), stats.total_columns_data_page_count);
+    }
+    // Rows found: every column is opened, and c0 is read through its decoder.
+    {
+        OlapReaderStatistics stats;
+        auto iter = new_segment_iterator(segment, vec_schema, make_opts(point_ranges({10, 22, 51, 104}), &stats));
+        ASSERT_EQ(expected, drain(iter, true));
+        iter->close();
+        int64_t all_pages = 0;
+        for (size_t c = 0; c < 3; ++c) {
+            all_pages += segment->column(c)->num_data_pages();
+        }
+        ASSERT_EQ(all_pages, stats.total_columns_data_page_count);
+    }
+    // A reused iterator whose first lookup found no rows.
+    {
+        OlapReaderStatistics stats;
+        ChunkIteratorPtr reusable_slot;
+        ASSIGN_OR_ABORT(auto iter1,
+                        segment->new_reusable_iterator(vec_schema, vec_schema, make_opts(point_ranges({51}), &stats),
+                                                       &reusable_slot));
+        ASSERT_TRUE(drain(iter1, false).empty());
+        iter1->close();
+        void* underlying = reusable_slot.get();
+        ASSIGN_OR_ABORT(auto iter2,
+                        segment->new_reusable_iterator(vec_schema, vec_schema,
+                                                       make_opts(point_ranges({10, 22, 104}), &stats), &reusable_slot));
+        ASSERT_EQ(underlying, reusable_slot.get());
+        ASSERT_EQ(expected, drain(iter2, false));
+        iter2->close();
+    }
+}
+
+// Opening the key column for the key lookup first keeps the predicate on a low cardinality column rewritten into dict
+// codes.
+TEST_F(SegmentIteratorTest, KeyRangesKeepDictCodePredicates) {
+    using namespace starrocks::test;
+
+    TabletSchemaBuilder builder;
+    std::shared_ptr<TabletSchema> tablet_schema =
+            builder.create(1, false, TYPE_INT, true).create(2, false, TYPE_VARCHAR).build();
+    const int32_t num_rows = 200;
+    std::vector<std::string> values;
+    for (int i = 0; i < 8; ++i) {
+        values.push_back("lowcard-" + std::to_string(i));
+    }
+    auto chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(tablet_schema), num_rows);
+    for (int32_t i = 0; i < num_rows; ++i) {
+        chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(2 * i));
+        chunk->get_column_by_index(1)->as_mutable_ptr()->append_datum(Datum(Slice(values[i % 8])));
+    }
+    auto segment = write_and_open_segment(_fs, kSegmentDir + "/key_ranges_dict_code", tablet_schema, *chunk, 32);
+
+    auto key_field = std::make_shared<Field>(0, "c0", TYPE_INT, -1, -1, false);
+    key_field->set_uid(0);
+    key_field->set_is_key(true);
+    key_field->set_short_key_length(4);
+    Schema key_schema({key_field});
+    std::vector<SeekRange> ranges;
+    // Keys 6, 22 and 54 are rows 3, 11 and 27, which hold values[3]; key 10 is row 5; key 101 is absent.
+    for (int32_t k : {6, 10, 22, 54, 101}) {
+        ranges.emplace_back(SeekTuple(key_schema, {Datum(k)}), SeekTuple(key_schema, {Datum(k)}));
+        ranges.back().set_inclusive_lower(true);
+        ranges.back().set_inclusive_upper(true);
+    }
+
+    VecSchemaBuilder schema_builder;
+    schema_builder.add(0, "c0", TYPE_INT).add(1, "c1", TYPE_VARCHAR);
+    auto vec_schema = schema_builder.build();
+    std::unique_ptr<ColumnPredicate> predicate(
+            new_column_eq_predicate(get_type_info(TYPE_VARCHAR), 1, Slice(values[3])));
+    PredicateAndNode pred_root;
+    pred_root.add_child(PredicateColumnNode{predicate.get()});
+    OlapReaderStatistics stats;
+    SegmentReadOptions seg_opts;
+    seg_opts.fs = _fs;
+    seg_opts.stats = &stats;
+    seg_opts.tablet_schema = tablet_schema;
+    seg_opts.ranges = ranges;
+    seg_opts.pred_tree = PredicateTree::create(std::move(pred_root));
+
+    auto iter = new_segment_iterator(segment, vec_schema, seg_opts);
+    ASSERT_OK(iter->init_encoded_schema(EMPTY_GLOBAL_DICTMAPS));
+    ASSERT_OK(iter->init_output_schema(std::unordered_set<uint32_t>()));
+    std::vector<std::pair<int32_t, std::string>> rows;
+    auto res = ChunkFactory::new_chunk(iter->output_schema(), config::vector_chunk_size);
+    while (true) {
+        res->reset();
+        auto st = iter->get_next(res.get());
+        if (st.is_end_of_file()) {
+            break;
+        }
+        ASSERT_OK(st);
+        for (size_t i = 0; i < res->num_rows(); ++i) {
+            rows.emplace_back(res->get_column_by_id(0)->get(i).get_int32(),
+                              res->get_column_by_id(1)->get(i).get_slice().to_string());
+        }
+    }
+    iter->close();
+    const std::vector<std::pair<int32_t, std::string>> expected{{6, values[3]}, {22, values[3]}, {54, values[3]}};
+    ASSERT_EQ(expected, rows);
+    // The predicate column is read as dict codes and decoded for the output.
+    ASSERT_GT(stats.decode_dict_count, 0);
+}
+
+// An iterator reused after a lookup by key that found no rows checks again that its open key column is not dict
+// encoded, so a predicate on that column is not read as dict codes.
+TEST_F(SegmentIteratorTest, ReusedIteratorRechecksDictEncodingOfKeyColumn) {
+    using namespace starrocks::test;
+
+    TabletSchemaBuilder builder;
+    std::shared_ptr<TabletSchema> tablet_schema =
+            builder.create(1, false, TYPE_VARCHAR, true).create(2, false, TYPE_INT).build();
+    // Distinct keys are written in plain encoding.
+    const int32_t num_rows = 400;
+    auto key_of = [](int32_t i) { return fmt::format("key-{:05d}", i); };
+    auto chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(tablet_schema), num_rows);
+    for (int32_t i = 0; i < num_rows; ++i) {
+        const std::string key = key_of(2 * i);
+        chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(Slice(key)));
+        chunk->get_column_by_index(1)->as_mutable_ptr()->append_datum(Datum(i));
+    }
+    auto segment = write_and_open_segment(_fs, kSegmentDir + "/reused_plain_key", tablet_schema, *chunk, 32);
+    ASSERT_FALSE(segment->column(0)->all_dict_encoded());
+
+    auto key_field = std::make_shared<Field>(0, "c0", TYPE_VARCHAR, -1, -1, false);
+    key_field->set_uid(0);
+    key_field->set_is_key(true);
+    key_field->set_short_key_length(16);
+    Schema key_schema({key_field});
+    // The seek tuples point into these.
+    const std::vector<std::string> absent_keys{key_of(51)};
+    const std::vector<std::string> present_keys{key_of(10), key_of(22)};
+    auto point_ranges = [&](const std::vector<std::string>& keys) {
+        std::vector<SeekRange> ranges;
+        for (const std::string& key : keys) {
+            ranges.emplace_back(SeekTuple(key_schema, {Datum(Slice(key))}), SeekTuple(key_schema, {Datum(Slice(key))}));
+            ranges.back().set_inclusive_lower(true);
+            ranges.back().set_inclusive_upper(true);
+        }
+        return ranges;
+    };
+
+    VecSchemaBuilder schema_builder;
+    schema_builder.add(0, "c0", TYPE_VARCHAR).add(1, "c1", TYPE_INT);
+    auto vec_schema = schema_builder.build();
+    std::unique_ptr<ColumnPredicate> predicate(new_column_ge_predicate(get_type_info(TYPE_VARCHAR), 0, "key-"));
+    OlapReaderStatistics stats;
+    auto make_opts = [&](const std::vector<SeekRange>& ranges) {
+        PredicateAndNode pred_root;
+        pred_root.add_child(PredicateColumnNode{predicate.get()});
+        SegmentReadOptions o;
+        o.fs = _fs;
+        o.stats = &stats;
+        o.tablet_schema = tablet_schema;
+        o.ranges = ranges;
+        o.pred_tree = PredicateTree::create(std::move(pred_root));
+        return o;
+    };
+    auto drain = [&](const ChunkIteratorPtr& it) {
+        std::vector<std::pair<std::string, int32_t>> rows;
+        auto res = ChunkFactory::new_chunk(it->output_schema(), config::vector_chunk_size);
+        while (true) {
+            res->reset();
+            auto st = it->get_next(res.get());
+            if (st.is_end_of_file()) {
+                break;
+            }
+            CHECK_OK(st);
+            for (size_t i = 0; i < res->num_rows(); ++i) {
+                rows.emplace_back(res->get_column_by_id(0)->get(i).get_slice().to_string(),
+                                  res->get_column_by_id(1)->get(i).get_int32());
+            }
+        }
+        return rows;
+    };
+
+    ChunkIteratorPtr reusable_slot;
+    // Odd keys are absent.
+    ASSIGN_OR_ABORT(auto iter1, segment->new_reusable_iterator(vec_schema, vec_schema,
+                                                               make_opts(point_ranges(absent_keys)), &reusable_slot));
+    ASSERT_TRUE(drain(iter1).empty());
+    iter1->close();
+    void* underlying = reusable_slot.get();
+    ASSIGN_OR_ABORT(auto iter2, segment->new_reusable_iterator(vec_schema, vec_schema,
+                                                               make_opts(point_ranges(present_keys)), &reusable_slot));
+    ASSERT_EQ(underlying, reusable_slot.get());
+    const std::vector<std::pair<std::string, int32_t>> expected{{key_of(10), 5}, {key_of(22), 11}};
+    ASSERT_EQ(expected, drain(iter2));
+    iter2->close();
+}
+
 // Verify `_only_output_one_predicate_col_with_filter_push_down` fast path.
 TEST_F(SegmentIteratorTest, TestPredicateLateMaterializationSingleColumnPushdown) {
     using namespace starrocks::test;
@@ -1282,6 +1577,136 @@ TEST_F(SegmentIteratorTest, testCharToVarcharZoneMapFilter) {
         ASSERT_EQ(0, stats.segment_stats_filtered);
         ASSERT_EQ(0, stats.rows_stats_filtered);
     }
+}
+
+// (c1 = 1 AND (c2 IN (1, 2))) OR (c1 = 2 AND c2 = 3), with bitmap indexes on c1 and c2. The inner OR fails the
+// bitmap selectivity gate (2 of 10 c2 values) while both AND chains pass it, so the outer OR is used and the second
+// chain is fully erased. The residual must still keep that chain, or row 3001 (c1 = 2, c2 = 3) is lost.
+TEST_F(SegmentIteratorTest, BitmapIndexKeepsPartiallyErasedOr) {
+    using namespace starrocks::test;
+
+    std::shared_ptr<TabletSchema> tablet_schema = TabletSchemaBuilder()
+                                                          .create(0, false, TYPE_INT, true)
+                                                          .create(1, false, TYPE_INT, false)
+                                                          .set_bitmap_index()
+                                                          .create(2, false, TYPE_INT, false)
+                                                          .set_bitmap_index()
+                                                          .build();
+
+    auto chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(tablet_schema), 4096);
+    auto append_row = [&](int32_t id, int32_t c1, int32_t c2) {
+        chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(id));
+        chunk->get_column_by_index(1)->as_mutable_ptr()->append_datum(Datum(c1));
+        chunk->get_column_by_index(2)->as_mutable_ptr()->append_datum(Datum(c2));
+    };
+    for (int32_t i = 0; i < 3000; i++) {
+        append_row(i, 1000 + i, i % 10);
+    }
+    append_row(3000, 1, 1);
+    append_row(3001, 2, 3);
+    append_row(3002, 1, 3);
+    append_row(3003, 2, 1);
+
+    auto segment =
+            write_and_open_segment(_fs, kSegmentDir + "/bitmap_index_partially_erased_or", tablet_schema, *chunk, 1024);
+
+    auto vec_schema = VecSchemaBuilder().add(0, "c0", TYPE_INT).add(1, "c1", TYPE_INT).add(2, "c2", TYPE_INT).build();
+
+    const auto type_int = get_type_info(TYPE_INT);
+    std::unique_ptr<ColumnPredicate> c1_eq_1(new_column_eq_predicate(type_int, 1, "1"));
+    std::unique_ptr<ColumnPredicate> c2_in_1_2(new_column_in_predicate(type_int, 2, {"1", "2"}));
+    std::unique_ptr<ColumnPredicate> c1_eq_2(new_column_eq_predicate(type_int, 1, "2"));
+    std::unique_ptr<ColumnPredicate> c2_eq_3(new_column_eq_predicate(type_int, 2, "3"));
+
+    PredicateOrNode inner_or;
+    inner_or.add_child(PredicateColumnNode{c2_in_1_2.get()});
+    PredicateAndNode chain1;
+    chain1.add_child(PredicateColumnNode{c1_eq_1.get()});
+    chain1.add_child(std::move(inner_or));
+    PredicateAndNode chain2;
+    chain2.add_child(PredicateColumnNode{c1_eq_2.get()});
+    chain2.add_child(PredicateColumnNode{c2_eq_3.get()});
+    PredicateOrNode outer_or;
+    outer_or.add_child(std::move(chain1));
+    outer_or.add_child(std::move(chain2));
+    PredicateAndNode pred_root;
+    pred_root.add_child(std::move(outer_or));
+
+    SegmentReadOptions seg_opts;
+    OlapReaderStatistics stats;
+    seg_opts.fs = _fs;
+    seg_opts.stats = &stats;
+    seg_opts.tablet_schema = tablet_schema;
+    seg_opts.pred_tree = PredicateTree::create(std::move(pred_root));
+
+    auto chunk_iter = new_segment_iterator(segment, vec_schema, seg_opts);
+    ASSERT_OK(chunk_iter->init_encoded_schema(EMPTY_GLOBAL_DICTMAPS));
+    ASSERT_OK(chunk_iter->init_output_schema(std::unordered_set<uint32_t>()));
+
+    std::vector<int32_t> ids;
+    auto res_chunk = ChunkFactory::new_chunk(chunk_iter->output_schema(), config::vector_chunk_size);
+    while (true) {
+        res_chunk->reset();
+        auto st = chunk_iter->get_next(res_chunk.get());
+        if (st.is_end_of_file()) {
+            break;
+        }
+        ASSERT_OK(st);
+        auto id_col = ColumnHelper::cast_to_raw<TYPE_INT>(res_chunk->get_column_by_index(0));
+        for (size_t i = 0; i < res_chunk->num_rows(); i++) {
+            ids.push_back(id_col->get_data()[i]);
+        }
+    }
+
+    ASSERT_EQ(3001, stats.rows_bitmap_index_filtered);
+    ASSERT_EQ((std::vector<int32_t>{3000, 3001}), ids);
+}
+
+// The bitmap index roots a ColumnReader keeps from the footer are the pages loading the bitmap index reads, and stay
+// set after the index is loaded (which releases its meta). A column without a bitmap index has none.
+TEST_F(SegmentIteratorTest, ColumnReaderKeepsBitmapIndexRootPages) {
+    using namespace starrocks::test;
+
+    std::shared_ptr<TabletSchema> tablet_schema = TabletSchemaBuilder()
+                                                          .create(0, false, TYPE_INT, true)
+                                                          .create(1, false, TYPE_INT, false)
+                                                          .set_bitmap_index()
+                                                          .build();
+    auto chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(tablet_schema), 4096);
+    for (int32_t i = 0; i < 100000; i++) {
+        chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(i));
+        chunk->get_column_by_index(1)->as_mutable_ptr()->append_datum(Datum(i * 7));
+    }
+    auto segment = write_and_open_segment(_fs, kSegmentDir + "/bitmap_index_root_pages", tablet_schema, *chunk, 4096);
+
+    const ColumnReader* plain = segment->column(0);
+    EXPECT_EQ(0, plain->index_root_pages().bitmap_dict_value.size);
+    EXPECT_EQ(0, plain->index_root_pages().bitmap_ordinal.size);
+    EXPECT_FALSE(plain->has_loaded_bitmap_index());
+
+    const ColumnReader* indexed = segment->column(1);
+    const auto roots = indexed->index_root_pages();
+    EXPECT_GT(roots.bitmap_dict_value.size, 0);
+    EXPECT_GT(roots.bitmap_ordinal.size, 0);
+    EXPECT_NE(roots.bitmap_dict_value.offset, roots.bitmap_ordinal.offset);
+    EXPECT_FALSE(indexed->has_loaded_bitmap_index());
+
+    // Loading the index reads both roots.
+    ASSIGN_OR_ABORT(auto file, _fs->new_random_access_file(segment->file_name()));
+    OlapReaderStatistics stats;
+    IndexReadOptions opts;
+    opts.read_file = file.get();
+    opts.stats = &stats;
+    opts.use_page_cache = false;
+    BitmapIndexIterator* raw = nullptr;
+    ASSERT_OK(const_cast<ColumnReader*>(indexed)->new_bitmap_index_iterator(opts, &raw));
+    std::unique_ptr<BitmapIndexIterator> iter(raw);
+    ASSERT_NE(nullptr, iter);
+    EXPECT_TRUE(indexed->has_loaded_bitmap_index());
+    EXPECT_EQ(roots.bitmap_dict_value.offset, indexed->index_root_pages().bitmap_dict_value.offset);
+    EXPECT_EQ(roots.bitmap_dict_value.size, indexed->index_root_pages().bitmap_dict_value.size);
+    EXPECT_EQ(roots.bitmap_ordinal.offset, indexed->index_root_pages().bitmap_ordinal.offset);
+    EXPECT_EQ(roots.bitmap_ordinal.size, indexed->index_root_pages().bitmap_ordinal.size);
 }
 
 // Tests for dict_lookup_batch optimization: large IN predicate on dict-encoded VARCHAR column.
@@ -1828,6 +2253,257 @@ TEST_F(SegmentIteratorTest, ReuseSegmentIteratorAcrossScans) {
     iter3->close();
 }
 
+// A reused iterator must not prune a column for the previous scan's inverted-index result. The first scan lets
+// the index answer `c1 = 'b'`, erases the predicate and prunes c1, which is not an output column. The second scan
+// reuses the iterator with a precomputed range: it skips the inverted-index stage and keeps the predicate, so it
+// must read c1 again to evaluate it.
+TEST_F(SegmentIteratorTest, ReusedIteratorDoesNotKeepInvertedIndexPrunedColumns) {
+    using namespace starrocks::test;
+
+    TabletSchemaPB pb;
+    pb.set_keys_type(DUP_KEYS);
+    pb.set_num_short_key_columns(1);
+    pb.set_next_column_unique_id(2);
+    auto* key = pb.add_column();
+    key->set_unique_id(0);
+    key->set_name("c0");
+    key->set_type("INT");
+    key->set_is_key(true);
+    key->set_is_nullable(false);
+    key->set_length(4);
+    key->set_index_length(4);
+    auto* value = pb.add_column();
+    value->set_unique_id(1);
+    value->set_name("c1");
+    value->set_type("VARCHAR");
+    value->set_is_key(false);
+    value->set_is_nullable(false);
+    value->set_length(32);
+    auto* index = pb.add_table_indices();
+    index->set_index_id(100);
+    index->set_index_name("gin_c1");
+    index->set_index_type(GIN);
+    index->add_col_unique_id(1);
+    index->set_index_properties(R"({"common_properties":{")" + INVERTED_IMP_KEY + R"(":")" + TYPE_BUILTIN + R"("}})");
+    auto tablet_schema = std::make_shared<TabletSchema>(pb);
+
+    const int32_t num_rows = 100;
+    auto chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(tablet_schema), num_rows);
+    for (int32_t i = 0; i < num_rows; ++i) {
+        chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(i));
+        chunk->get_column_by_index(1)->as_mutable_ptr()->append_datum(Datum(Slice(i % 4 == 0 ? "b" : "a")));
+    }
+    auto segment = write_and_open_segment(_fs, kSegmentDir + "/reused_gin_pruned_column", tablet_schema, *chunk, 32);
+
+    VecSchemaBuilder read_builder;
+    read_builder.add(0, "c0", TYPE_INT).add(1, "c1", TYPE_VARCHAR);
+    auto read_schema = read_builder.build();
+    VecSchemaBuilder output_builder;
+    output_builder.add(0, "c0", TYPE_INT);
+    auto output_schema = output_builder.build();
+
+    std::unique_ptr<ColumnPredicate> predicate(new_column_eq_predicate(get_type_info(TYPE_VARCHAR), 1, "b"));
+    OlapReaderStatistics stats;
+    auto make_opts = [&]() {
+        PredicateAndNode pred_root;
+        pred_root.add_child(PredicateColumnNode{predicate.get()});
+        SegmentReadOptions o;
+        o.fs = _fs;
+        o.stats = &stats;
+        o.tablet_schema = tablet_schema;
+        o.pred_tree = PredicateTree::create(std::move(pred_root));
+        o.enable_gin_filter = true;
+        o.prune_column_after_index_filter = true;
+        return o;
+    };
+    auto drain = [&](const ChunkIteratorPtr& it) {
+        std::vector<int32_t> keys;
+        auto res = ChunkFactory::new_chunk(it->output_schema(), config::vector_chunk_size);
+        while (true) {
+            res->reset();
+            auto st = it->get_next(res.get());
+            if (st.is_end_of_file()) {
+                break;
+            }
+            CHECK_OK(st);
+            for (size_t i = 0; i < res->num_rows(); ++i) {
+                keys.push_back(res->get_column_by_id(0)->get(i).get_int32());
+            }
+        }
+        return keys;
+    };
+    std::vector<int32_t> expected;
+    for (int32_t i = 0; i < num_rows; i += 4) {
+        expected.push_back(i);
+    }
+
+    ChunkIteratorPtr reusable_slot;
+    ASSIGN_OR_ABORT(auto iter1,
+                    segment->new_reusable_iterator(read_schema, output_schema, make_opts(), &reusable_slot));
+    ASSERT_EQ(expected, drain(iter1));
+    ASSERT_GT(stats.rows_gin_filtered, 0) << "the first scan must be answered by the inverted index";
+    iter1->close();
+    void* underlying = reusable_slot.get();
+
+    auto precomputed = std::make_shared<SparseRange<>>();
+    precomputed->add(Range<rowid_t>(0, num_rows));
+    auto opts2 = make_opts();
+    opts2.read_state_cache.scan_range = precomputed; // borrowed during the scan; must outlive iter2
+    ASSIGN_OR_ABORT(auto iter2, segment->new_reusable_iterator(read_schema, output_schema, opts2, &reusable_slot));
+    ASSERT_EQ(underlying, reusable_slot.get());
+    ASSERT_EQ(expected, drain(iter2));
+    iter2->close();
+}
+
+// A reused iterator keeps its column files open across the scans it serves, and their statistics are cumulative. Each
+// flush -- at the end of a scan, when the slot is rebuilt, at close -- adds only what was read since the last one, so
+// every scan reports its own IO and nothing is counted twice. The column files, opened lazily on the first read, are
+// attributed to the work that built the iterator when the options carry no remote read context.
+TEST_F(SegmentIteratorTest, ReusedIteratorFlushesStreamStatsOnce) {
+    using namespace starrocks::test;
+
+    // The cumulative counters every stream reports, relative to what was reported when it was opened.
+    static int64_t g_reported = 0;
+    class CumulativeStatsStream : public io::SeekableInputStreamWrapper {
+    public:
+        explicit CumulativeStatsStream(std::unique_ptr<RandomAccessFile> file)
+                : io::SeekableInputStreamWrapper(std::move(file)), _base(g_reported) {}
+
+        StatusOr<std::unique_ptr<io::NumericStatistics>> get_numeric_statistics() override {
+            auto stats = std::make_unique<io::NumericStatistics>();
+            const int64_t v = g_reported - _base;
+            stats->append(kBytesReadRemote, v);
+            stats->append(kIOCountRemote, v / 10);
+            stats->append(kIONsReadRemote, 1000 * v);
+            stats->append(kRemoteQueueWaitNs, 20 * v);
+            stats->append(kRemoteFillWaitNs, 30 * v);
+            stats->append(kRemoteFillJoins, v / 50);
+            return stats;
+        }
+
+    private:
+        const int64_t _base;
+    };
+    class CumulativeStatsFileSystem : public MemoryFileSystem {
+    public:
+        using MemoryFileSystem::new_random_access_file;
+        StatusOr<std::unique_ptr<RandomAccessFile>> new_random_access_file(const RandomAccessFileOptions& opts,
+                                                                           const std::string& path) override {
+            ++opened;
+            opened_with.push_back(opts.remote_read);
+            ASSIGN_OR_RETURN(auto file, MemoryFileSystem::new_random_access_file(opts, path));
+            return std::make_unique<RandomAccessFile>(std::make_shared<CumulativeStatsStream>(std::move(file)), path);
+        }
+        int opened = 0;
+        std::vector<RemoteReadContext> opened_with;
+    };
+
+    auto fs = std::make_shared<CumulativeStatsFileSystem>();
+    const std::string file_name = "/reused_iterator_stats.dat";
+    ASSIGN_OR_ABORT(auto wfile, fs->new_writable_file(file_name));
+    TabletSchemaBuilder builder;
+    std::shared_ptr<TabletSchema> tablet_schema =
+            builder.create(1, false, TYPE_INT, true).create(2, false, TYPE_INT).build();
+    SegmentWriter writer(std::move(wfile), 0, tablet_schema, SegmentWriterOptions{});
+    const int32_t chunk_size = config::vector_chunk_size;
+    TabletDataBuilder data(writer, tablet_schema, chunk_size, 100);
+    ASSERT_OK(data.append(0, [](int32_t i) { return i; }));
+    ASSERT_OK(data.append(1, [](int32_t i) { return i * 2; }));
+    ASSERT_OK(data.finalize_footer());
+    auto segment = *Segment::open(fs, FileInfo{file_name}, 0, tablet_schema);
+
+    VecSchemaBuilder schema_builder;
+    schema_builder.add(0, "c0", TYPE_INT).add(1, "c1", TYPE_INT);
+    auto vec_schema = schema_builder.build();
+    OlapReaderStatistics stats;
+    SegmentReadOptions read_opts;
+    read_opts.fs = fs;
+    read_opts.stats = &stats;
+    read_opts.chunk_size = chunk_size;
+    auto drain = [&](const ChunkIteratorPtr& it) {
+        auto chunk = ChunkFactory::new_chunk(it->output_schema(), chunk_size);
+        while (true) {
+            chunk->reset();
+            auto st = it->get_next(chunk.get());
+            if (st.is_end_of_file()) {
+                break;
+            }
+            CHECK_OK(st);
+        }
+    };
+
+    g_reported = 0;
+    fs->opened_with.clear();
+    const auto query = RemoteReadContext::for_query(3, 4, 5, 6);
+    ChunkIteratorPtr slot;
+    ChunkIteratorPtr scan;
+    {
+        ScopedRemoteReadContext scope(query);
+        ASSIGN_OR_ABORT(scan, segment->new_reusable_iterator(vec_schema, vec_schema, read_opts, &slot));
+    }
+    // The column files are opened here, outside the scope that built the iterator.
+    drain(scan);
+    scan->close();
+    const int opened = fs->opened;
+    ASSERT_GT(opened, 0);
+    ASSERT_FALSE(fs->opened_with.empty());
+    for (const auto& ctx : fs->opened_with) {
+        EXPECT_TRUE(ctx.is_set);
+        EXPECT_EQ(RemoteReadContext::Workload::QUERY, ctx.workload);
+        EXPECT_EQ(query.group_id, ctx.group_id);
+        EXPECT_EQ(query.group_config_version, ctx.group_config_version);
+        EXPECT_EQ(query.flow_id, ctx.flow_id);
+    }
+
+    // End of the first scan. Only the column files report through the iterator, one per column.
+    g_reported = 100;
+    flush_segment_iterator_io_stats(slot.get());
+    const int64_t files = stats.compressed_bytes_read_remote / 100;
+    ASSERT_EQ(2, files);
+    EXPECT_EQ(100 * files, stats.compressed_bytes_read_remote);
+    EXPECT_EQ(10 * files, stats.io_count_remote);
+    EXPECT_EQ(100000 * files, stats.io_ns_remote);
+    EXPECT_EQ(2000 * files, stats.remote_io_queue_wait_ns);
+    EXPECT_EQ(3000 * files, stats.remote_io_fill_wait_ns);
+    EXPECT_EQ(2 * files, stats.remote_io_fill_joins);
+    // A second flush with nothing read in between adds nothing.
+    flush_segment_iterator_io_stats(slot.get());
+    EXPECT_EQ(100 * files, stats.compressed_bytes_read_remote);
+
+    // The second scan reuses the iterator and its files; the scan's statistics start from zero, as
+    // LakeDataSource::release_for_reuse() resets them after reporting.
+    stats = OlapReaderStatistics();
+    ASSIGN_OR_ABORT(scan, segment->new_reusable_iterator(vec_schema, vec_schema, read_opts, &slot));
+    drain(scan);
+    scan->close();
+    ASSERT_EQ(opened, fs->opened);
+    g_reported = 150;
+    flush_segment_iterator_io_stats(slot.get());
+    EXPECT_EQ(50 * files, stats.compressed_bytes_read_remote);
+    EXPECT_EQ(5 * files, stats.io_count_remote);
+
+    // close() reports only the rest.
+    g_reported = 170;
+    slot->close();
+    EXPECT_EQ(70 * files, stats.compressed_bytes_read_remote);
+    EXPECT_EQ(7 * files, stats.io_count_remote);
+    EXPECT_EQ(70000 * files, stats.io_ns_remote);
+    EXPECT_EQ(1400 * files, stats.remote_io_queue_wait_ns);
+    EXPECT_EQ(2100 * files, stats.remote_io_fill_wait_ns);
+    // flush_segment_iterator_io_stats() ignores an iterator that is not a segment iterator.
+    flush_segment_iterator_io_stats(scan.get());
+
+    // An iterator that is not reused is never flushed before close(), which adds all its files read.
+    stats = OlapReaderStatistics();
+    auto plain = segment->new_iterator(vec_schema, read_opts);
+    ASSERT_OK(plain.status());
+    drain(*plain);
+    g_reported = 230;
+    (*plain)->close();
+    EXPECT_EQ(60 * files, stats.compressed_bytes_read_remote);
+    EXPECT_EQ(6 * files, stats.io_count_remote);
+}
+
 // Reusing a slot whose predicate column layout differs from the first scan must rebuild the underlying
 // iterator, not reset it: the stored schema was reordered (predicate columns first) for the first scan, and
 // reusing that stale ordering would mis-map predicate columns. Here scan 1 filters c1 and scan 2 filters c2,
@@ -1933,24 +2609,17 @@ TEST_F(SegmentIteratorTest, PreparedRowRangeAndSeekHelpers) {
     ASSERT_OK(fs->create_dir_recursive(dir));
     DeferOp cleanup([&] { (void)fs->delete_dir_recursive(dir); });
 
-    ASSIGN_OR_ABORT(auto wfile, fs->new_writable_file(file_name));
-    SegmentWriterOptions opts;
-    opts.num_rows_per_block = 10;
     TabletSchemaBuilder builder;
     std::shared_ptr<TabletSchema> tablet_schema =
             builder.create(1, false, TYPE_INT, true).create(2, false, TYPE_INT).build();
-    SegmentWriter writer(std::move(wfile), 0, tablet_schema, opts);
-
-    const int32_t chunk_size = config::vector_chunk_size;
     const size_t num_rows = 100;
-    auto key_provider = [](int32_t i) { return i; };
-    auto val_provider = [](int32_t i) { return i * 2; };
-    TabletDataBuilder segment_data_builder(writer, tablet_schema, chunk_size, num_rows);
-    ASSERT_OK(segment_data_builder.append(0, key_provider));
-    ASSERT_OK(segment_data_builder.append(1, val_provider));
-    ASSERT_OK(segment_data_builder.finalize_footer());
-
-    ASSIGN_OR_ABORT(auto segment, Segment::open(fs, FileInfo{file_name}, 0, tablet_schema));
+    auto written_schema = ChunkHelper::convert_schema(tablet_schema);
+    auto chunk = ChunkFactory::new_chunk(written_schema, num_rows);
+    for (int32_t row = 0; row < num_rows; ++row) {
+        chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(row));
+        chunk->get_column_by_index(1)->as_mutable_ptr()->append_datum(Datum(row * 2));
+    }
+    auto segment = write_and_open_segment(fs, file_name, tablet_schema, *chunk, 10);
     ASSERT_EQ(segment->num_rows(), num_rows);
 
     OlapReaderStatistics stats;
@@ -1963,7 +2632,7 @@ TEST_F(SegmentIteratorTest, PreparedRowRangeAndSeekHelpers) {
         SegmentReadOptions o;
         o.fs = fs;
         o.stats = &stats;
-        o.chunk_size = chunk_size;
+        o.chunk_size = config::vector_chunk_size;
         o.tablet_schema = tablet_schema;
         ASSIGN_OR_ABORT(auto pruned, get_prepared_pruned_row_ranges(segment, vec_schema, o));
         ASSERT_EQ(num_rows, pruned.span_size());
@@ -1989,6 +2658,7 @@ TEST_F(SegmentIteratorTest, PreparedRowRangeAndSeekHelpers) {
     Schema key_schema({key_field});
     std::vector<SeekRange> seek_ranges;
     seek_ranges.emplace_back(SeekTuple(key_schema, {Datum(10)}), SeekTuple(key_schema, {Datum(50)}));
+    seek_ranges.back().set_inclusive_lower(true);
 
     // The block-aligned window is a non-empty subset of the segment (keys 10..49 live in blocks of 10 rows).
     ASSIGN_OR_ABORT(auto block_range, block_aligned_rowid_range_from_seek_ranges(segment.get(), seek_ranges));
@@ -1998,6 +2668,303 @@ TEST_F(SegmentIteratorTest, PreparedRowRangeAndSeekHelpers) {
     // One resolved rowid range per input SeekRange.
     ASSIGN_OR_ABORT(auto rowid_ranges, segment_seek_ranges_to_rowid_ranges(segment, seek_ranges, io_opts));
     ASSERT_EQ(1u, rowid_ranges.size());
+    ASSERT_TRUE(rowid_ranges.front().has_value());
+    EXPECT_EQ(Range<>(10, 50), *rowid_ranges.front());
+}
+
+// A stream-provided IO snapshot must reach the footer and short-key index statistics exactly once,
+// including both the local and remote parts. MemoryFileSystem itself does not report an IO breakdown.
+TEST_F(SegmentIteratorTest, FooterAndIndexReadsReportStreamStatsOnce) {
+    using namespace starrocks::test;
+
+    class ReadStatsStream : public io::SeekableInputStreamWrapper {
+    public:
+        explicit ReadStatsStream(std::unique_ptr<RandomAccessFile> file)
+                : io::SeekableInputStreamWrapper(std::move(file)) {}
+
+        io::IoStatsSnapshot get_io_stats_snapshot() const override {
+            return {.bytes_read_local_disk = 128,
+                    .bytes_read_remote = 256,
+                    .io_count_local_disk = 2,
+                    .io_count_remote = 3,
+                    .io_ns_read_local_disk = 1000,
+                    .io_ns_read_remote = 2000,
+                    .remote_queue_wait_ns = 400,
+                    .remote_fill_wait_ns = 500,
+                    .remote_fill_joins = 1};
+        }
+    };
+    class ReadStatsFileSystem : public MemoryFileSystem {
+    public:
+        StatusOr<std::unique_ptr<RandomAccessFile>> new_random_access_file(const RandomAccessFileOptions& opts,
+                                                                           const std::string& path) override {
+            ASSIGN_OR_RETURN(auto file, MemoryFileSystem::new_random_access_file(opts, path));
+            return std::make_unique<RandomAccessFile>(std::make_shared<ReadStatsStream>(std::move(file)), path);
+        }
+    };
+
+    auto fs = std::make_shared<ReadStatsFileSystem>();
+    const std::string file_name = "/prepare_read_stats.dat";
+    ASSIGN_OR_ABORT(auto wfile, fs->new_writable_file(file_name));
+    TabletSchemaBuilder builder;
+    std::shared_ptr<TabletSchema> tablet_schema =
+            builder.create(1, false, TYPE_INT, true).create(2, false, TYPE_INT).build();
+    SegmentWriter writer(std::move(wfile), 0, tablet_schema, SegmentWriterOptions{});
+    TabletDataBuilder data(writer, tablet_schema, config::vector_chunk_size, 100);
+    ASSERT_OK(data.append(0, [](int32_t i) { return i; }));
+    ASSERT_OK(data.append(1, [](int32_t i) { return i * 2; }));
+    ASSERT_OK(data.finalize_footer());
+    auto segment = std::make_shared<Segment>(fs, FileInfo{file_name}, 0, tablet_schema, nullptr);
+
+    auto expect_stream_stats = [](const OlapReaderStatistics& stats) {
+        EXPECT_EQ(128, stats.compressed_bytes_read_local_disk);
+        EXPECT_EQ(256, stats.compressed_bytes_read_remote);
+        EXPECT_EQ(384, stats.compressed_bytes_read);
+        EXPECT_EQ(2, stats.io_count_local_disk);
+        EXPECT_EQ(3, stats.io_count_remote);
+        EXPECT_EQ(5, stats.io_count);
+        EXPECT_EQ(1000, stats.io_ns_read_local_disk);
+        EXPECT_EQ(2000, stats.io_ns_remote);
+        EXPECT_GT(stats.io_ns, 0);
+        // The remote read scheduler's waits of footer and index reads reach the scan statistics too.
+        EXPECT_EQ(400, stats.remote_io_queue_wait_ns);
+        EXPECT_EQ(500, stats.remote_io_fill_wait_ns);
+        EXPECT_EQ(1, stats.remote_io_fill_joins);
+    };
+    LakeIOOptions io_opts;
+    io_opts.use_page_cache = false;
+    OlapReaderStatistics footer_stats;
+    ASSERT_OK(segment->open(nullptr, nullptr, io_opts, &footer_stats));
+    EXPECT_EQ(1, footer_stats.segments_opened);
+    EXPECT_EQ(100, segment->num_rows());
+    expect_stream_stats(footer_stats);
+    OlapReaderStatistics index_stats;
+    ASSERT_OK(segment->load_index(io_opts, &index_stats));
+    EXPECT_EQ(0, index_stats.segments_opened);
+    EXPECT_EQ(1, index_stats.io_count_request);
+    expect_stream_stats(index_stats);
+
+    OlapReaderStatistics repeated_stats;
+    ASSERT_OK(segment->open(nullptr, nullptr, io_opts, &repeated_stats));
+    ASSERT_OK(segment->load_index(io_opts, &repeated_stats));
+    EXPECT_EQ(0, repeated_stats.segments_opened);
+    EXPECT_EQ(0, repeated_stats.io_count);
+    EXPECT_EQ(0, repeated_stats.compressed_bytes_read);
+    EXPECT_EQ(0, repeated_stats.io_ns);
+    EXPECT_EQ(0, repeated_stats.io_count_request);
+    EXPECT_EQ(0, repeated_stats.remote_io_queue_wait_ns);
+
+    // Corrupt real footer/index bytes after writing a valid segment. Reads before the parse error
+    // still reach the caller; an unsuccessful footer open must not count as an opened segment.
+    ASSIGN_OR_ABORT(auto original_file, fs->new_random_access_file(RandomAccessFileOptions{}, file_name));
+    ASSIGN_OR_ABORT(auto original_bytes, original_file->read_all());
+    SegmentFooterPB original_footer;
+    ASSERT_TRUE(Segment::parse_segment_footer(original_file.get(), &original_footer, nullptr, nullptr).ok());
+    auto write_corrupt_file = [&](const std::string& path, size_t offset) {
+        std::string bytes = original_bytes;
+        ASSERT_LT(offset, bytes.size());
+        bytes[offset] ^= 1;
+        ASSIGN_OR_ABORT(auto file, fs->new_writable_file(path));
+        ASSERT_OK(file->append(Slice(bytes)));
+        ASSERT_OK(file->close());
+    };
+    const std::string bad_footer_path = "/bad_prepare_footer.dat";
+    ASSERT_NO_FATAL_FAILURE(write_corrupt_file(bad_footer_path, original_bytes.size() - 1));
+    auto bad_footer = std::make_shared<Segment>(fs, FileInfo{bad_footer_path}, 0, tablet_schema, nullptr);
+    OlapReaderStatistics failed_footer_stats;
+    EXPECT_TRUE(bad_footer->open(nullptr, nullptr, io_opts, &failed_footer_stats).is_corruption());
+    EXPECT_EQ(0, failed_footer_stats.segments_opened);
+    expect_stream_stats(failed_footer_stats);
+
+    const std::string bad_index_path = "/bad_prepare_index.dat";
+    ASSERT_NO_FATAL_FAILURE(write_corrupt_file(bad_index_path, original_footer.short_key_index_page().offset()));
+    auto bad_index = std::make_shared<Segment>(fs, FileInfo{bad_index_path}, 0, tablet_schema, nullptr);
+    ASSERT_OK(bad_index->open(nullptr, nullptr, io_opts));
+    OlapReaderStatistics failed_index_stats;
+    EXPECT_TRUE(bad_index->load_index(io_opts, &failed_index_stats).is_corruption());
+    EXPECT_EQ(1, failed_index_stats.io_count_request);
+    expect_stream_stats(failed_index_stats);
+}
+
+// A `.cols` segment is opened by every scan and never cached, so its footer read has to follow the
+// caller's cache options and report to the caller's statistics. Opening it with default options made
+// the read skip the local data cache fill and left it out of the scan's IO statistics.
+TEST_F(SegmentIteratorTest, DcgSegmentOpenFollowsCallerIOOptionsAndStats) {
+    using namespace starrocks::test;
+
+    class ReadStatsStream : public io::SeekableInputStreamWrapper {
+    public:
+        explicit ReadStatsStream(std::unique_ptr<RandomAccessFile> file)
+                : io::SeekableInputStreamWrapper(std::move(file)) {}
+
+        io::IoStatsSnapshot get_io_stats_snapshot() const override {
+            return {.bytes_read_remote = 256, .io_count_remote = 3, .io_ns_read_remote = 2000};
+        }
+    };
+    class RecordingFileSystem : public MemoryFileSystem {
+    public:
+        StatusOr<std::unique_ptr<RandomAccessFile>> new_random_access_file(const RandomAccessFileOptions& opts,
+                                                                           const std::string& path) override {
+            skip_fill_by_path[path].push_back(opts.skip_fill_local_cache);
+            ASSIGN_OR_RETURN(auto file, MemoryFileSystem::new_random_access_file(opts, path));
+            return std::make_unique<RandomAccessFile>(std::make_shared<ReadStatsStream>(std::move(file)), path);
+        }
+
+        // One entry per open of the path, in order.
+        std::unordered_map<std::string, std::vector<bool>> skip_fill_by_path;
+    };
+    // Serves one delta column group that moves column uid 2 into `update.cols`.
+    class OneDcgLoader : public DeltaColumnGroupLoader {
+    public:
+        Status load(const TabletSegmentId& tsid, int64_t version, DeltaColumnGroupList* pdcgs) override {
+            return _load(pdcgs);
+        }
+        Status load(int64_t tablet_id, RowsetId rowsetid, uint32_t segment_id, int64_t version,
+                    DeltaColumnGroupList* pdcgs) override {
+            return _load(pdcgs);
+        }
+
+    private:
+        static Status _load(DeltaColumnGroupList* pdcgs) {
+            auto dcg = std::make_shared<DeltaColumnGroup>();
+            dcg->init(1, {{2}}, {"update.cols"});
+            pdcgs->push_back(std::move(dcg));
+            return Status::OK();
+        }
+    };
+
+    auto fs = std::make_shared<RecordingFileSystem>();
+    ASSERT_OK(fs->create_dir("/dcg"));
+    TabletSchemaBuilder builder;
+    std::shared_ptr<TabletSchema> tablet_schema =
+            builder.create(1, false, TYPE_INT, true).create(2, false, TYPE_INT).build();
+    // The second column holds i * |factor|, so a scan shows which file it read the column from.
+    auto write_segment = [&](const std::string& path, int32_t factor) {
+        ASSIGN_OR_ABORT(auto wfile, fs->new_writable_file(path));
+        SegmentWriter writer(std::move(wfile), 0, tablet_schema, SegmentWriterOptions{});
+        TabletDataBuilder data(writer, tablet_schema, config::vector_chunk_size, 100);
+        ASSERT_OK(data.append(0, [](int32_t i) { return i; }));
+        ASSERT_OK(data.append(1, [factor](int32_t i) { return i * factor; }));
+        ASSERT_OK(data.finalize_footer());
+    };
+    const std::string segment_path = "/dcg/seg.dat";
+    const std::string cols_path = "/dcg/update.cols";
+    ASSERT_NO_FATAL_FAILURE(write_segment(segment_path, 2));
+    ASSERT_NO_FATAL_FAILURE(write_segment(cols_path, 3));
+
+    auto segment = std::make_shared<Segment>(fs, FileInfo{segment_path}, 0, tablet_schema, nullptr);
+    ASSERT_OK(segment->open(nullptr, nullptr, LakeIOOptions{}));
+    DeltaColumnGroup dcg;
+    dcg.init(1, {{2}}, {"update.cols"});
+
+    // The caller asks for the cache to be filled: the footer read must not skip the fill, and it is
+    // added to the caller's statistics.
+    LakeIOOptions fill_opts;
+    fill_opts.fill_data_cache = true;
+    OlapReaderStatistics stats;
+    ASSIGN_OR_ABORT(auto filled, segment->new_dcg_segment(dcg, 0, tablet_schema, fill_opts, &stats));
+    EXPECT_EQ(100, filled->num_rows());
+    ASSERT_EQ(1, fs->skip_fill_by_path[cols_path].size());
+    EXPECT_FALSE(fs->skip_fill_by_path[cols_path].back());
+    EXPECT_EQ(1, stats.segments_opened);
+    EXPECT_EQ(3, stats.io_count_remote);
+    EXPECT_EQ(3, stats.io_count);
+    EXPECT_EQ(256, stats.compressed_bytes_read_remote);
+    EXPECT_EQ(2000, stats.io_ns_remote);
+    EXPECT_GT(stats.io_ns, 0);
+
+    // A caller that does not want the cache filled keeps that behavior.
+    LakeIOOptions no_fill_opts;
+    no_fill_opts.fill_data_cache = false;
+    ASSIGN_OR_ABORT(auto not_filled, segment->new_dcg_segment(dcg, 0, tablet_schema, no_fill_opts));
+    EXPECT_EQ(100, not_filled->num_rows());
+    EXPECT_TRUE(fs->skip_fill_by_path[cols_path].back());
+
+    // The scan path: SegmentIterator has to hand its own cache options and statistics to the `.cols`
+    // open. It opens the file twice, once for the footer and once to read the column, and neither
+    // open may skip the cache fill.
+    fs->skip_fill_by_path.clear();
+    OlapReaderStatistics scan_stats;
+    SegmentReadOptions seg_opts;
+    seg_opts.fs = fs;
+    seg_opts.stats = &scan_stats;
+    seg_opts.tablet_schema = tablet_schema;
+    seg_opts.dcg_loader = std::make_shared<OneDcgLoader>();
+    seg_opts.lake_io_opts.fill_data_cache = true;
+    auto scan_schema = ChunkHelper::convert_schema(tablet_schema);
+    auto chunk_iter = new_segment_iterator(segment, scan_schema, seg_opts);
+    auto chunk = ChunkFactory::new_chunk(scan_schema, config::vector_chunk_size);
+    ASSERT_OK(chunk_iter->get_next(chunk.get()));
+    ASSERT_EQ(100, chunk->num_rows());
+    // The column came from the `.cols` file, not from the base segment.
+    EXPECT_EQ(3 * 7, chunk->get_column_by_index(1)->get(7).get_int32());
+    chunk_iter->close();
+
+    const auto& cols_opens = fs->skip_fill_by_path[cols_path];
+    ASSERT_EQ(2, cols_opens.size());
+    EXPECT_FALSE(cols_opens[0]);
+    EXPECT_FALSE(cols_opens[1]);
+    // The base segment was opened above without statistics, so the one segment counted here is the
+    // `.cols` segment the scan opened.
+    EXPECT_EQ(1, scan_stats.segments_opened);
+}
+
+// load_index and segment_seek_ranges_to_rowid_ranges report their reads to the statistics they are given:
+// the short key index page to the call that loads it, the key column pages to the range resolution.
+TEST_F(SegmentIteratorTest, IndexLoadAndSeekRangeResolutionReportTheirReads) {
+    using namespace starrocks::test;
+
+    // segment_seek_ranges_to_rowid_ranges derives its FileSystem from the segment path, so the segment
+    // has to live on a real (posix) path.
+    const std::string dir = "/tmp/sr_index_load_and_seek_reads";
+    const std::string file_name = dir + "/seg.dat";
+    ASSIGN_OR_ABORT(auto fs, FileSystemFactory::CreateSharedFromString(file_name));
+    (void)fs->delete_dir_recursive(dir);
+    ASSERT_OK(fs->create_dir_recursive(dir));
+    DeferOp cleanup([&] { (void)fs->delete_dir_recursive(dir); });
+
+    TabletSchemaBuilder builder;
+    std::shared_ptr<TabletSchema> tablet_schema =
+            builder.create(1, false, TYPE_INT, true).create(2, false, TYPE_INT).build();
+    const size_t num_rows = 100;
+    auto write_schema = ChunkHelper::convert_schema(tablet_schema);
+    auto chunk = ChunkFactory::new_chunk(write_schema, num_rows);
+    for (int32_t i = 0; i < num_rows; ++i) {
+        chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(i));
+        chunk->get_column_by_index(1)->as_mutable_ptr()->append_datum(Datum(i * 2));
+    }
+    // Write both columns together so each short-key index entry describes the same row.
+    auto segment = write_and_open_segment(fs, file_name, tablet_schema, *chunk, 10);
+    ASSERT_EQ(num_rows, segment->num_rows());
+
+    // Only the call that loads the index reads its page.
+    OlapReaderStatistics index_stats;
+    ASSERT_OK(segment->load_index(LakeIOOptions{}, &index_stats));
+    EXPECT_EQ(1, index_stats.total_pages_num);
+    EXPECT_EQ(1, index_stats.io_count_request);
+    EXPECT_GT(index_stats.compressed_bytes_read_request, 0);
+    EXPECT_GT(index_stats.io_ns, 0);
+    OlapReaderStatistics reload_stats;
+    ASSERT_OK(segment->load_index(LakeIOOptions{}, &reload_stats));
+    EXPECT_EQ(0, reload_stats.total_pages_num);
+    EXPECT_EQ(0, reload_stats.io_count_request);
+
+    Schema key_schema(std::vector<FieldPtr>{write_schema.field(0)});
+    std::vector<SeekRange> seek_ranges;
+    seek_ranges.emplace_back(SeekTuple(key_schema, {Datum(10)}), SeekTuple(key_schema, {Datum(50)}));
+    seek_ranges.back().set_inclusive_lower(true);
+
+    // The exact bounds are found by reading the key column.
+    OlapReaderStatistics seek_stats;
+    ASSIGN_OR_ABORT(auto rowid_ranges,
+                    segment_seek_ranges_to_rowid_ranges(segment, seek_ranges, LakeIOOptions{}, &seek_stats));
+    ASSERT_EQ(1u, rowid_ranges.size());
+    ASSERT_TRUE(rowid_ranges[0].has_value());
+    EXPECT_EQ(10, rowid_ranges[0]->begin());
+    EXPECT_EQ(50, rowid_ranges[0]->end());
+    EXPECT_GT(seek_stats.io_count_request, 0);
+    EXPECT_GT(seek_stats.compressed_bytes_read_request, 0);
+    EXPECT_GT(seek_stats.io_ns, 0);
 }
 
 // A primary-key tablet's range is expressed over its key columns. When the sort key is separate,
@@ -2104,6 +3071,687 @@ TEST_F(SegmentIteratorTest, tablet_range_still_narrows_without_primary_key) {
         total += out->num_rows();
     }
     ASSERT_LT(total, kNumRows);
+}
+
+namespace {
+
+class GroupedCountingStream : public io::SeekableInputStreamWrapper {
+public:
+    GroupedCountingStream(std::unique_ptr<RandomAccessFile> file, int64_t* bytes)
+            : SeekableInputStreamWrapper(std::move(file)), _bytes(bytes) {}
+    Status read_at_fully(int64_t offset, void* out, int64_t count) override {
+        RETURN_IF_ERROR(SeekableInputStreamWrapper::read_at_fully(offset, out, count));
+        *_bytes += count;
+        return Status::OK();
+    }
+    StatusOr<int64_t> read_at(int64_t offset, void* out, int64_t count) override {
+        ASSIGN_OR_RETURN(auto n, SeekableInputStreamWrapper::read_at(offset, out, count));
+        *_bytes += n;
+        return n;
+    }
+
+private:
+    int64_t* _bytes;
+};
+
+class GroupedCountingFileSystem : public MemoryFileSystem {
+public:
+    StatusOr<std::unique_ptr<RandomAccessFile>> new_random_access_file(const RandomAccessFileOptions& opts,
+                                                                       const std::string& path) override {
+        ASSIGN_OR_RETURN(auto file, MemoryFileSystem::new_random_access_file(opts, path));
+        auto stream = std::make_shared<GroupedCountingStream>(std::move(file), &bytes);
+        return std::make_unique<RandomAccessFile>(std::move(stream), path);
+    }
+    int64_t bytes = 0;
+};
+
+SeekRange grouped_test_range(const Schema& schema, int64_t lo, int64_t hi) {
+    Schema key_schema(std::vector<FieldPtr>{schema.field(0)});
+    SeekRange result(SeekTuple(key_schema, {Datum(lo)}), SeekTuple(key_schema, {Datum(hi)}));
+    result.set_inclusive_lower(true);
+    return result;
+}
+
+std::vector<int64_t> grouped_read_keys(const ChunkIteratorPtr& iterator) {
+    std::vector<int64_t> keys;
+    auto chunk = ChunkFactory::new_chunk(iterator->schema(), 128);
+    while (true) {
+        chunk->reset();
+        auto status = iterator->get_next(chunk.get());
+        if (status.is_end_of_file()) break;
+        CHECK_OK(status);
+        for (size_t i = 0; i < chunk->num_rows(); ++i) keys.push_back(chunk->get(i)[0].get_int64());
+    }
+    iterator->close();
+    return keys;
+}
+
+} // namespace
+
+TEST_F(SegmentIteratorTest, GroupedTaskIntersectsQueryUnionAndPhysicalRange) {
+    auto schema =
+            std::shared_ptr<TabletSchema>(test::TabletSchemaBuilder().create(0, false, TYPE_BIGINT, true).build());
+    auto read_schema = ChunkHelper::convert_schema(schema);
+    auto chunk = ChunkFactory::new_chunk(read_schema, 20);
+    for (int64_t i = 0; i < 10; ++i) {
+        chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(i));
+        chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(i));
+    }
+    auto segment = test::write_and_open_segment(_fs, kSegmentDir + "/grouped", schema, *chunk, 2);
+    OlapReaderStatistics stats;
+    SegmentReadOptions opts;
+    opts.fs = _fs;
+    opts.stats = &stats;
+    opts.ranges = {grouped_test_range(read_schema, 0, 3), grouped_test_range(read_schema, 6, 10)};
+    opts.tablet_range = grouped_test_range(read_schema, 2, 8);
+    opts.task_range = grouped_test_range(read_schema, 1, 7);
+    ASSIGN_OR_ABORT(auto iter, segment->new_iterator(read_schema, opts));
+    EXPECT_EQ((std::vector<int64_t>{2, 2, 6, 6}), grouped_read_keys(iter));
+    opts.task_range = grouped_test_range(read_schema, 3, 6);
+    ASSIGN_OR_ABORT(iter, segment->new_iterator(read_schema, opts));
+    EXPECT_TRUE(grouped_read_keys(iter).empty());
+    opts.task_range.reset();
+    ASSIGN_OR_ABORT(iter, segment->new_iterator(read_schema, opts));
+    EXPECT_EQ((std::vector<int64_t>{2, 2, 6, 6, 7, 7}), grouped_read_keys(iter));
+}
+
+TEST_F(SegmentIteratorTest, GroupedTaskRejectsPreparedCacheAndReuse) {
+    auto schema =
+            std::shared_ptr<TabletSchema>(test::TabletSchemaBuilder().create(0, false, TYPE_BIGINT, true).build());
+    auto read_schema = ChunkHelper::convert_schema(schema);
+    auto chunk = ChunkFactory::new_chunk(read_schema, 10);
+    for (int64_t i = 0; i < 10; ++i) chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(i));
+    auto segment = test::write_and_open_segment(_fs, kSegmentDir + "/grouped_reuse", schema, *chunk, 2);
+    OlapReaderStatistics stats;
+    SegmentReadOptions opts;
+    opts.fs = _fs;
+    opts.stats = &stats;
+    ChunkIteratorPtr slot;
+    ASSIGN_OR_ABORT(auto plain, segment->new_reusable_iterator(read_schema, read_schema, opts, &slot));
+    EXPECT_EQ(10, grouped_read_keys(plain).size());
+    opts.task_range = grouped_test_range(read_schema, 1, 5);
+    auto reused = segment->new_reusable_iterator(read_schema, read_schema, opts, &slot);
+    EXPECT_TRUE(reused.status().is_not_supported()) << reused.status();
+    slot->close();
+    opts.read_state_cache.scan_range = std::make_shared<SparseRange<>>(Range<>(0, 10));
+    ASSIGN_OR_ABORT(auto cached, segment->new_iterator(read_schema, opts));
+    chunk->reset();
+    auto status = cached->get_next(chunk.get());
+    EXPECT_TRUE(status.is_not_supported()) << status;
+    cached->close();
+    EXPECT_TRUE(get_prepared_pruned_row_ranges(segment, read_schema, opts).status().is_not_supported());
+}
+
+// The filesystem counts real data/index reads: a row-correct full-scan-then-filter would still
+// read almost a full file per clip. Boundary pages may overlap and are measured, not forbidden.
+TEST_F(SegmentIteratorTest, GroupedTaskReadsClippedPagesInsteadOfRepeatedFullSegments) {
+    auto fs = std::make_shared<GroupedCountingFileSystem>();
+    ASSERT_OK(fs->create_dir(kSegmentDir));
+    const auto saved_page_size = config::data_page_size;
+    config::data_page_size = 1024;
+    DeferOp restore([&] { config::data_page_size = saved_page_size; });
+    auto schema = std::shared_ptr<TabletSchema>(
+            test::TabletSchemaBuilder().create(0, false, TYPE_BIGINT, true).create(1, false, TYPE_BIGINT).build());
+    auto read_schema = ChunkHelper::convert_schema(schema);
+    constexpr int64_t n = 32768;
+    auto chunk = ChunkFactory::new_chunk(read_schema, n);
+    for (int64_t i = 0; i < n; ++i) {
+        chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(i));
+        chunk->get_column_by_index(1)->as_mutable_ptr()->append_datum(Datum(int64_t(i * 1234567891011LL)));
+    }
+    auto segment = test::write_and_open_segment(fs, kSegmentDir + "/grouped_io", schema, *chunk, 128);
+    OlapReaderStatistics stats;
+    SegmentReadOptions opts;
+    opts.fs = fs;
+    opts.stats = &stats;
+    opts.use_page_cache = false;
+    fs->bytes = 0;
+    ASSIGN_OR_ABORT(auto all, segment->new_iterator(read_schema, opts));
+    EXPECT_EQ(n, grouped_read_keys(all).size());
+    const auto full_bytes = fs->bytes;
+    ASSERT_GT(full_bytes, 0);
+    fs->bytes = 0;
+    std::vector<int64_t> actual;
+    for (int64_t i = 0; i < 4; ++i) {
+        opts.task_range = grouped_test_range(read_schema, i * n / 4, (i + 1) * n / 4);
+        ASSIGN_OR_ABORT(auto iter, segment->new_iterator(read_schema, opts));
+        auto keys = grouped_read_keys(iter);
+        ASSERT_EQ(n / 4, keys.size());
+        EXPECT_EQ(i * n / 4, keys.front());
+        EXPECT_EQ((i + 1) * n / 4 - 1, keys.back());
+        actual.insert(actual.end(), keys.begin(), keys.end());
+    }
+    ASSERT_EQ(n, actual.size());
+    for (int64_t i = 0; i < n; ++i) ASSERT_EQ(i, actual[i]);
+    RecordProperty("ordinary_read_bytes", full_bytes);
+    RecordProperty("four_clip_read_bytes", fs->bytes);
+    EXPECT_LT(fs->bytes, full_bytes * 2) << "Allow boundary/index overhead, reject four full reads";
+}
+
+// A grouped physical child must not read global boundary pages outside its rowid window.
+TEST_F(SegmentIteratorTest, GroupedRowidChildrenAvoidDisjointBoundaryPageReads) {
+    auto fs = std::make_shared<GroupedCountingFileSystem>();
+    ASSERT_OK(fs->create_dir(kSegmentDir));
+    const auto saved_page_size = config::data_page_size;
+    config::data_page_size = 1024;
+    DeferOp restore([&] { config::data_page_size = saved_page_size; });
+    auto schema =
+            std::shared_ptr<TabletSchema>(test::TabletSchemaBuilder().create(0, false, TYPE_BIGINT, true).build());
+    auto read_schema = ChunkHelper::convert_schema(schema);
+    constexpr int64_t n = 8192;
+    auto chunk = ChunkFactory::new_chunk(read_schema, n);
+    for (int64_t i = 0; i < n; ++i) chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(i));
+    auto segment = test::write_and_open_segment(fs, kSegmentDir + "/grouped_rowid_io", schema, *chunk, 32);
+    ASSERT_OK(segment->load_index());
+    for (const auto& window : {Range<>(512, 640), Range<>(6400, 6528)}) {
+        OlapReaderStatistics stats;
+        SegmentReadOptions opts;
+        opts.fs = fs;
+        opts.stats = &stats;
+        opts.use_page_cache = false;
+        opts.rowid_range_option = std::make_shared<SparseRange<>>(window);
+        // Prime reusable column/index state only at the child's own page, not at either clip boundary.
+        ASSIGN_OR_ABORT(auto prime, segment->new_iterator(read_schema, opts));
+        ASSERT_EQ(128, grouped_read_keys(prime).size());
+        opts.tablet_range = grouped_test_range(read_schema, 2048, 4096);
+        opts.task_range = grouped_test_range(read_schema, 2200, 3800);
+        fs->bytes = 0;
+        ASSIGN_OR_ABORT(auto child, segment->new_iterator(read_schema, opts));
+        EXPECT_TRUE(grouped_read_keys(child).empty());
+        EXPECT_EQ(0, fs->bytes) << "Short-key bounds already prove that this child is outside both clips";
+    }
+}
+
+TEST_F(SegmentIteratorTest, GroupedRowidChildrenPreserveSparseQueryAndOwnershipIntersection) {
+    auto schema = std::shared_ptr<TabletSchema>(
+            test::TabletSchemaBuilder().create(0, false, TYPE_BIGINT, true).create(1, false, TYPE_BIGINT).build());
+    auto read_schema = ChunkHelper::convert_schema(schema);
+    auto chunk = ChunkFactory::new_chunk(read_schema, 128);
+    for (int64_t row = 0; row < 128; ++row) {
+        chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(row / 4));
+        chunk->get_column_by_index(1)->as_mutable_ptr()->append_datum(Datum(row));
+    }
+    auto segment = test::write_and_open_segment(_fs, kSegmentDir + "/grouped_rowid_sparse", schema, *chunk, 4);
+    OlapReaderStatistics stats;
+    SegmentReadOptions opts;
+    opts.fs = _fs;
+    opts.stats = &stats;
+    opts.use_page_cache = false;
+    opts.rowid_range_option =
+            std::make_shared<SparseRange<>>(std::initializer_list<Range<>>{{16, 48}, {60, 78}, {82, 96}});
+    opts.ranges = {grouped_test_range(read_schema, 18, 32), grouped_test_range(read_schema, 0, 10)};
+    opts.tablet_range = grouped_test_range(read_schema, 8, 21);
+    opts.task_range = grouped_test_range(read_schema, 9, 22);
+    auto read_rows = [&] {
+        ASSIGN_OR_ABORT(auto iterator, segment->new_iterator(read_schema, opts));
+        auto out = ChunkFactory::new_chunk(iterator->schema(), 128);
+        std::vector<int64_t> rows;
+        while (true) {
+            out->reset();
+            auto status = iterator->get_next(out.get());
+            if (status.is_end_of_file()) break;
+            CHECK_OK(status);
+            for (size_t i = 0; i < out->num_rows(); ++i) rows.push_back(out->get(i)[1].get_int64());
+        }
+        iterator->close();
+        std::sort(rows.begin(), rows.end());
+        return rows;
+    };
+    EXPECT_EQ((std::vector<int64_t>{36, 37, 38, 39, 72, 73, 74, 75, 76, 77, 82, 83}), read_rows());
+    // Reversed sparse ranges still need a conservative envelope for exact ownership seeks.
+    opts.rowid_range_option->split_and_reverse(opts.rowid_range_option->size(), 128);
+    OlapReaderStatistics reverse_stats;
+    auto reverse_opts = opts;
+    reverse_opts.stats = &reverse_stats;
+    // OSS initializes on the first read. Keep each batch within one sparse range.
+    reverse_opts.chunk_size = 1;
+    ASSIGN_OR_ABORT(auto reversed, segment->new_iterator(read_schema, reverse_opts));
+    auto reversed_chunk = ChunkFactory::new_chunk(read_schema, 1);
+    std::vector<int64_t> reversed_rows;
+    while (true) {
+        reversed_chunk->reset();
+        auto status = reversed->get_next(reversed_chunk.get());
+        if (status.is_end_of_file()) break;
+        ASSERT_OK(status);
+        ASSERT_EQ(1, reversed_chunk->num_rows());
+        reversed_rows.push_back(reversed_chunk->get(0)[1].get_int64());
+    }
+    std::sort(reversed_rows.begin(), reversed_rows.end());
+    EXPECT_EQ((std::vector<int64_t>{36, 37, 38, 39, 72, 73, 74, 75, 76, 77, 82, 83}), reversed_rows);
+    EXPECT_EQ(44, reverse_stats.rows_after_key_range);
+    reversed->close();
+
+    opts.ranges.clear();
+    opts.rowid_range_option = std::make_shared<SparseRange<>>(Range<>(19, 25));
+    opts.tablet_range = grouped_test_range(read_schema, 0, 32);
+    opts.task_range = grouped_test_range(read_schema, 5, 6);
+    opts.task_range->set_inclusive_lower(false);
+    opts.task_range->set_inclusive_upper(true);
+    EXPECT_EQ((std::vector<int64_t>{24}), read_rows());
+    opts.task_range = grouped_test_range(read_schema, 4, 5);
+    opts.task_range->set_inclusive_upper(true);
+    EXPECT_EQ((std::vector<int64_t>{19, 20, 21, 22, 23}), read_rows());
+
+    opts.task_range = SeekRange(SeekTuple(), grouped_test_range(read_schema, 0, 5).upper());
+    EXPECT_EQ((std::vector<int64_t>{19}), read_rows());
+    opts.task_range = SeekRange(grouped_test_range(read_schema, 6, 7).lower(), SeekTuple());
+    opts.task_range->set_inclusive_lower(true);
+    EXPECT_EQ((std::vector<int64_t>{24}), read_rows());
+    opts.rowid_range_option = std::make_shared<SparseRange<>>();
+    EXPECT_TRUE(read_rows().empty());
+}
+
+// Predicate late materialization orders the predicate columns by evaluate time per filtered-out row.
+TEST(PredicateColumnOrderScoreTest, CheapPredicateBeforeSlightlyMoreSelectiveExpensiveOne) {
+    // SSB Q2.2: s_region = 'ASIA' is a cheap equality keeping 20% of the rows; the p_brand range becomes two large
+    // IN lists (a hash lookup per row each) and keeps 0.8%. Selectivity alone would put p_brand first.
+    const double cheap = predicate_column_order_score(/*evaluate_ns=*/2000, /*selectivity=*/0.2);
+    const double expensive = predicate_column_order_score(/*evaluate_ns=*/20000, /*selectivity=*/0.008);
+    EXPECT_LT(cheap, expensive);
+
+    // At the same cost the more selective predicate still goes first.
+    EXPECT_LT(predicate_column_order_score(5000, 0.01), predicate_column_order_score(5000, 0.5));
+    // A much more selective predicate wins over a slightly cheaper one.
+    EXPECT_LT(predicate_column_order_score(3000, 0.001), predicate_column_order_score(2000, 0.9));
+}
+
+TEST(PredicateColumnOrderScoreTest, EdgeCases) {
+    // A predicate that filters nothing goes last, whatever it costs.
+    EXPECT_TRUE(std::isinf(predicate_column_order_score(1, 1.0)));
+    EXPECT_LT(predicate_column_order_score(1e9, 0.99), predicate_column_order_score(1, 1.0));
+    // A predicate that filters everything is ranked by its cost alone.
+    EXPECT_DOUBLE_EQ(1000, predicate_column_order_score(1000, 0.0));
+    // A zero measured time (below the clock's resolution) still keeps the selectivity order.
+    EXPECT_LT(predicate_column_order_score(0, 0.1), predicate_column_order_score(0, 0.5));
+}
+
+namespace {
+
+// Records, for every file opened, the read buffer asked for and the pages read through the file, and fails the reads
+// that cover the byte at `fail_read_at`.
+class BufferRecordingFileSystem final : public MemoryFileSystem {
+public:
+    struct Open {
+        int64_t buffer_size = 0;
+        // (offset, size) of every positioned read; PageIO reads a page in one.
+        std::vector<std::pair<int64_t, int64_t>> reads;
+    };
+
+    using MemoryFileSystem::new_random_access_file;
+    StatusOr<std::unique_ptr<RandomAccessFile>> new_random_access_file(const RandomAccessFileOptions& opts,
+                                                                       const std::string& path) override {
+        ASSIGN_OR_RETURN(auto file, MemoryFileSystem::new_random_access_file(opts, path));
+        auto open = std::make_shared<Open>();
+        open->buffer_size = opts.buffer_size;
+        opens.push_back(open);
+        auto stream = std::make_shared<RecordingStream>(std::move(file), std::move(open), &fail_read_at);
+        return std::make_unique<RandomAccessFile>(std::move(stream), path);
+    }
+
+    std::vector<std::shared_ptr<Open>> opens;
+    // The offset of a byte no read may cover; -1 for none.
+    int64_t fail_read_at = -1;
+
+private:
+    class RecordingStream final : public io::SeekableInputStreamWrapper {
+    public:
+        RecordingStream(std::unique_ptr<RandomAccessFile> file, std::shared_ptr<Open> open, const int64_t* fail_read_at)
+                : SeekableInputStreamWrapper(std::move(file)), _open(std::move(open)), _fail_read_at(fail_read_at) {}
+        Status read_at_fully(int64_t offset, void* out, int64_t count) override {
+            RETURN_IF_ERROR(_record(offset, count));
+            return SeekableInputStreamWrapper::read_at_fully(offset, out, count);
+        }
+        StatusOr<int64_t> read_at(int64_t offset, void* out, int64_t count) override {
+            RETURN_IF_ERROR(_record(offset, count));
+            return SeekableInputStreamWrapper::read_at(offset, out, count);
+        }
+
+    private:
+        Status _record(int64_t offset, int64_t count) {
+            _open->reads.emplace_back(offset, count);
+            if (offset <= *_fail_read_at && *_fail_read_at < offset + count) {
+                return Status::IOError(fmt::format("injected read error at {}", *_fail_read_at));
+            }
+            return Status::OK();
+        }
+
+        std::shared_ptr<Open> _open;
+        const int64_t* _fail_read_at;
+    };
+};
+
+// The ordinal index pages of `reader` and of its sub readers, leaving out those that are a column's only data page.
+void collect_ordinal_index_pages(const ColumnReader* reader, std::set<std::pair<int64_t, int64_t>>* pages) {
+    const auto& roots = reader->index_root_pages();
+    if (roots.ordinal.size > 0 && !roots.ordinal_root_is_data) {
+        pages->emplace(roots.ordinal.offset, roots.ordinal.size);
+    }
+    if (reader->sub_readers() != nullptr) {
+        for (const auto& sub_reader : *reader->sub_readers()) {
+            collect_ordinal_index_pages(sub_reader.get(), pages);
+        }
+    }
+}
+
+// Reads every row of `segment` through `read_schema` as a compaction pass does, each column stream opened with
+// `buffer_size`, and hands each row to `check`.
+template <typename Check>
+Status read_segment_rows(const std::shared_ptr<Segment>& segment, const std::shared_ptr<FileSystem>& fs,
+                         const TabletSchemaSPtr& read_schema, int64_t buffer_size, const Check& check,
+                         int32_t* num_rows) {
+    OlapReaderStatistics stats;
+    SegmentReadOptions opts;
+    opts.fs = fs;
+    opts.stats = &stats;
+    opts.use_page_cache = false;
+    opts.tablet_schema = read_schema;
+    opts.lake_io_opts.buffer_size = buffer_size;
+    ASSIGN_OR_RETURN(auto iter, segment->new_iterator(ChunkHelper::convert_schema(read_schema), opts));
+    DeferOp close_iter([&] { iter->close(); });
+    RETURN_IF_ERROR(iter->init_encoded_schema(EMPTY_GLOBAL_DICTMAPS));
+    auto out = ChunkFactory::new_chunk(iter->schema(), 128);
+    *num_rows = 0;
+    while (true) {
+        out->reset();
+        auto st = iter->get_next(out.get());
+        if (st.is_end_of_file()) {
+            return Status::OK();
+        }
+        RETURN_IF_ERROR(st);
+        for (size_t r = 0; r < out->num_rows(); ++r) {
+            check((*num_rows)++, out->get(r));
+        }
+    }
+}
+
+} // namespace
+
+// A compaction pass sizes one read buffer for every column stream it opens (LakeIOOptions::buffer_size), and when the
+// data cache does not hold the file a stream fetches a whole buffer at each miss. So each stream gets no more than the
+// pages of its column. A column without sub columns has its ordinal index read through a file of its own, never
+// through its stream. A column with sub columns whose ordinal indexes are not loaded yet keeps the whole buffer and
+// loads them through its stream, where one fetch takes adjacent index pages; once they are loaded, its stream gets no
+// more than its pages either. A full read goes through every page of a column, so the pages a stream read add up to
+// what its buffer may hold.
+TEST_F(SegmentIteratorTest, ColumnStreamBufferIsCutToColumnPages) {
+    auto fs = std::make_shared<BufferRecordingFileSystem>();
+    ASSERT_OK(fs->create_dir(kSegmentDir));
+    // Small pages, so that a few thousand rows give every column several of them.
+    const auto saved_page_size = config::data_page_size;
+    config::data_page_size = 1024;
+    DeferOp restore([&] { config::data_page_size = saved_page_size; });
+
+    TabletSchemaPB schema_pb;
+    schema_pb.set_keys_type(DUP_KEYS);
+    schema_pb.set_num_short_key_columns(1);
+    schema_pb.set_next_column_unique_id(6);
+    auto add_column = [&](int32_t uid, const std::string& name, const std::string& type, bool nullable,
+                          int32_t length) {
+        auto* column = schema_pb.add_column();
+        column->set_unique_id(uid);
+        column->set_name(name);
+        column->set_type(type);
+        column->set_is_key(uid == 0);
+        column->set_is_nullable(nullable);
+        column->set_length(length);
+        if (uid == 0) {
+            column->set_index_length(length);
+        }
+        column->set_aggregation("NONE");
+        return column;
+    };
+    add_column(0, "k", "INT", false, 4);
+    add_column(1, "v_bigint", "BIGINT", true, 8);
+    // Dictionary encoded: the dictionary page is read after the first data page.
+    add_column(2, "v_varchar", "VARCHAR", true, 64);
+    auto* element = add_column(3, "v_array", "ARRAY", true, 24)->add_children_columns();
+    element->set_unique_id(4);
+    element->set_name("element");
+    element->set_type("INT");
+    element->set_is_key(false);
+    element->set_is_nullable(true);
+    element->set_length(4);
+    element->set_aggregation("NONE");
+    auto write_schema = TabletSchema::create(schema_pb);
+    // Added after the segment was written, so it is read as its default value.
+    add_column(5, "v_added", "INT", true, 4)->set_default_value("7");
+    auto read_schema = TabletSchema::create(schema_pb);
+
+    std::vector<std::string> words;
+    for (int i = 0; i < 64; ++i) {
+        words.push_back("word_" + std::to_string(i));
+    }
+    auto bigint_of = [](int32_t i) { return i % 7 == 0 ? Datum() : Datum(int64_t{i} * 1000003); };
+    auto varchar_of = [&](int32_t i) { return i % 11 == 0 ? Datum() : Datum(Slice(words[i % words.size()])); };
+    auto array_of = [](int32_t i) {
+        if (i % 13 == 0) {
+            return Datum();
+        }
+        DatumArray elements;
+        for (int32_t e = 0; e < i % 4; ++e) {
+            elements.emplace_back(Datum(i + e));
+        }
+        return Datum(elements);
+    };
+    auto check_row = [&](int32_t row, const DatumTuple& values) {
+        ASSERT_EQ(row, values[0].get_int32());
+        const auto bigint = bigint_of(row);
+        ASSERT_EQ(bigint.is_null(), values[1].is_null());
+        if (!bigint.is_null()) {
+            ASSERT_EQ(bigint.get_int64(), values[1].get_int64());
+        }
+        const auto varchar = varchar_of(row);
+        ASSERT_EQ(varchar.is_null(), values[2].is_null());
+        if (!varchar.is_null()) {
+            ASSERT_EQ(varchar.get_slice(), values[2].get_slice());
+        }
+        const auto array = array_of(row);
+        ASSERT_EQ(array.is_null(), values[3].is_null());
+        if (!array.is_null()) {
+            ASSERT_EQ(array.get_array().size(), values[3].get_array().size());
+            for (size_t e = 0; e < array.get_array().size(); ++e) {
+                ASSERT_EQ(array.get_array()[e].get_int32(), values[3].get_array()[e].get_int32());
+            }
+        }
+        ASSERT_EQ(7, values[4].get_int32());
+    };
+
+    // One data page per column, then several.
+    for (int32_t num_rows : {50, 2000}) {
+        SCOPED_TRACE(num_rows);
+        const std::string path = kSegmentDir + "/stream_buffer_" + std::to_string(num_rows);
+        auto chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(write_schema), num_rows);
+        for (int32_t i = 0; i < num_rows; ++i) {
+            chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(i));
+            chunk->get_column_by_index(1)->as_mutable_ptr()->append_datum(bigint_of(i));
+            chunk->get_column_by_index(2)->as_mutable_ptr()->append_datum(varchar_of(i));
+            chunk->get_column_by_index(3)->as_mutable_ptr()->append_datum(array_of(i));
+        }
+        (void)test::write_and_open_segment(fs, path, write_schema, *chunk, 128);
+
+        for (int64_t buffer_size : {int64_t{1} << 20, int64_t{4096}, int64_t{-1}}) {
+            SCOPED_TRACE(buffer_size);
+            // Fresh column readers, none of whose ordinal indexes is loaded yet.
+            ASSIGN_OR_ABORT(auto segment, Segment::open(fs, FileInfo{path}, 0, write_schema));
+            std::set<std::pair<int64_t, int64_t>> scalar_index_pages;
+            for (int32_t uid = 0; uid < 3; ++uid) {
+                collect_ordinal_index_pages(segment->column_with_uid(uid), &scalar_index_pages);
+            }
+            std::set<std::pair<int64_t, int64_t>> array_index_pages;
+            collect_ordinal_index_pages(segment->column_with_uid(3), &array_index_pages);
+            // With a single data page, a column's ordinal index is made from the footer.
+            ASSERT_EQ(num_rows > 50, !scalar_index_pages.empty());
+            ASSERT_EQ(num_rows > 50, !array_index_pages.empty());
+            ASSERT_EQ(scalar_index_pages.empty(), segment->column_with_uid(0)->read_footprint().has_value());
+            ASSERT_EQ(array_index_pages.empty(), segment->column_with_uid(3)->read_footprint().has_value());
+
+            // The first read finds no ordinal index of the segment loaded, the second finds all of them loaded.
+            for (bool loaded : {false, true}) {
+                SCOPED_TRACE(loaded);
+                fs->opens.clear();
+                int32_t rows_read = 0;
+                ASSERT_OK(read_segment_rows(segment, fs, read_schema, buffer_size, check_row, &rows_read));
+                ASSERT_EQ(num_rows, rows_read);
+
+                if (buffer_size <= 0) {
+                    // A read that sizes no buffer opens one file per column, each with that size, as before.
+                    EXPECT_EQ(5u, fs->opens.size());
+                    for (const auto& open : fs->opens) {
+                        EXPECT_EQ(buffer_size, open->buffer_size);
+                    }
+                    continue;
+                }
+                int64_t column_streams = 0;
+                int64_t default_streams = 0;
+                int64_t index_files = 0;
+                int64_t whole_buffer_streams = 0;
+                for (const auto& open : fs->opens) {
+                    const std::set<std::pair<int64_t, int64_t>> pages(open->reads.begin(), open->reads.end());
+                    if (open->buffer_size == 0) {
+                        if (pages.empty()) {
+                            ++default_streams;
+                        } else {
+                            // Read page by page: the ordinal index of each column without sub columns once, and
+                            // nothing else.
+                            ++index_files;
+                            EXPECT_EQ(scalar_index_pages, pages);
+                            EXPECT_EQ(pages.size(), open->reads.size());
+                        }
+                        continue;
+                    }
+                    ++column_streams;
+                    int64_t page_bytes = 0;
+                    size_t array_index_reads = 0;
+                    for (const auto& page : pages) {
+                        EXPECT_EQ(0u, scalar_index_pages.count(page)) << "ordinal index read at " << page.first;
+                        if (array_index_pages.count(page) > 0) {
+                            ++array_index_reads;
+                        } else {
+                            page_bytes += page.second;
+                        }
+                    }
+                    if (array_index_reads > 0) {
+                        // The stream of the ARRAY column, through which its iterator loaded the ordinal indexes of
+                        // all the sub columns: the whole buffer.
+                        ++whole_buffer_streams;
+                        EXPECT_EQ(array_index_pages.size(), array_index_reads);
+                        EXPECT_EQ(buffer_size, open->buffer_size);
+                    } else {
+                        EXPECT_EQ(std::min(buffer_size, page_bytes), open->buffer_size);
+                    }
+                }
+                EXPECT_EQ(4, column_streams);
+                EXPECT_EQ(1, default_streams);
+                const bool first_multi_page_read = !loaded && num_rows > 50;
+                EXPECT_EQ(first_multi_page_read ? 1 : 0, index_files);
+                EXPECT_EQ(first_multi_page_read ? 1 : 0, whole_buffer_streams);
+                EXPECT_TRUE(segment->column_with_uid(0)->read_footprint().has_value());
+                EXPECT_TRUE(segment->column_with_uid(3)->read_footprint().has_value());
+            }
+        }
+    }
+}
+
+// A field dropped from a STRUCT column (fast schema evolution) stays in the segments written before, and a read
+// through the new schema skips it. Sizing the stream buffer of the column leaves the ordinal index of the dropped
+// field unread too, so a read error there does not fail a read -- a compaction -- that does not need the field. A read
+// error in the ordinal index of a field the read needs still fails it.
+TEST_F(SegmentIteratorTest, ColumnStreamBufferLeavesDroppedStructFieldUnread) {
+    auto fs = std::make_shared<BufferRecordingFileSystem>();
+    ASSERT_OK(fs->create_dir(kSegmentDir));
+    // Small pages, so that each field has several of them and an ordinal index page of its own.
+    const auto saved_page_size = config::data_page_size;
+    config::data_page_size = 1024;
+    DeferOp restore([&] { config::data_page_size = saved_page_size; });
+
+    TabletSchemaPB schema_pb;
+    schema_pb.set_keys_type(DUP_KEYS);
+    schema_pb.set_num_short_key_columns(1);
+    schema_pb.set_next_column_unique_id(4);
+    auto* key = schema_pb.add_column();
+    key->set_unique_id(0);
+    key->set_name("k");
+    key->set_type("INT");
+    key->set_is_key(true);
+    key->set_is_nullable(false);
+    key->set_length(4);
+    key->set_index_length(4);
+    key->set_aggregation("NONE");
+    auto* s = schema_pb.add_column();
+    s->set_unique_id(1);
+    s->set_name("s");
+    s->set_type("STRUCT");
+    s->set_is_key(false);
+    s->set_is_nullable(true);
+    s->set_aggregation("NONE");
+    for (const auto& [uid, name] : {std::pair<int32_t, std::string>{2, "a"}, std::pair<int32_t, std::string>{3, "b"}}) {
+        auto* field = s->add_children_columns();
+        field->set_unique_id(uid);
+        field->set_name(name);
+        field->set_type("INT");
+        field->set_is_key(false);
+        field->set_is_nullable(true);
+        field->set_length(4);
+        field->set_aggregation("NONE");
+    }
+    auto write_schema = TabletSchema::create(schema_pb);
+    // ALTER TABLE ... MODIFY COLUMN s DROP FIELD b
+    s->mutable_children_columns()->RemoveLast();
+    auto read_schema = TabletSchema::create(schema_pb);
+
+    const int32_t num_rows = 2000;
+    auto chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(write_schema), num_rows);
+    for (int32_t i = 0; i < num_rows; ++i) {
+        chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(i));
+        chunk->get_column_by_index(1)->as_mutable_ptr()->append_datum(Datum(DatumStruct{Datum(i * 3), Datum(i * 5)}));
+    }
+    const std::string path = kSegmentDir + "/dropped_struct_field";
+    (void)test::write_and_open_segment(fs, path, write_schema, *chunk, 128);
+
+    // The offsets of the ordinal index pages of a and b.
+    int64_t field_index_offsets[2];
+    {
+        ASSIGN_OR_ABORT(auto segment, Segment::open(fs, FileInfo{path}, 0, write_schema));
+        const auto* sub_readers = segment->column_with_uid(1)->sub_readers();
+        // a, b and the null flags of the STRUCT.
+        ASSERT_EQ(3u, sub_readers->size());
+        for (int f = 0; f < 2; ++f) {
+            const auto& roots = (*sub_readers)[f]->index_root_pages();
+            ASSERT_FALSE(roots.ordinal_root_is_data);
+            field_index_offsets[f] = roots.ordinal.offset;
+        }
+    }
+
+    for (int failing_field : {1, 0}) {
+        SCOPED_TRACE(failing_field);
+        // Fresh column readers, as a compaction opens an input segment with the schema it was written with.
+        ASSIGN_OR_ABORT(auto segment, Segment::open(fs, FileInfo{path}, 0, write_schema));
+        fs->opens.clear();
+        fs->fail_read_at = field_index_offsets[failing_field];
+        DeferOp no_more_failures([&] { fs->fail_read_at = -1; });
+        int32_t rows_read = 0;
+        auto st = read_segment_rows(
+                segment, fs, read_schema, int64_t{1} << 20,
+                [&](int32_t row, const DatumTuple& values) {
+                    ASSERT_EQ(row, values[0].get_int32());
+                    ASSERT_FALSE(values[1].is_null());
+                    ASSERT_EQ(1u, values[1].get_struct().size());
+                    ASSERT_EQ(row * 3, values[1].get_struct()[0].get_int32());
+                },
+                &rows_read);
+        if (failing_field == 0) {
+            EXPECT_FALSE(st.ok());
+            continue;
+        }
+        ASSERT_OK(st);
+        EXPECT_EQ(num_rows, rows_read);
+        for (const auto& open : fs->opens) {
+            for (const auto& [offset, size] : open->reads) {
+                EXPECT_FALSE(offset <= field_index_offsets[1] && field_index_offsets[1] < offset + size)
+                        << "ordinal index of the dropped field read at " << offset;
+            }
+        }
+    }
 }
 
 } // namespace starrocks

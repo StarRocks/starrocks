@@ -14,6 +14,7 @@
 
 #include "storage/lake/lake_persistent_index.h"
 
+#include <fmt/format.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
@@ -26,12 +27,14 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <thread>
 #include <utility>
 #include <vector>
 
 #include "base/container/lru_cache.h"
+#include "base/debug/trace.h"
 #include "base/phmap/btree.h"
 #include "base/testutil/assert.h"
 #include "base/testutil/sync_point.h"
@@ -46,6 +49,7 @@
 #include "common/config_primary_key_fwd.h"
 #include "common/config_rowset_fwd.h"
 #include "common/config_starlet_fwd.h"
+#include "common/thread/threadpool.h"
 #include "fs/fs.h"
 #include "platform/key_cache.h"
 #include "runtime/descriptors.h"
@@ -54,6 +58,8 @@
 #include "storage/del_vector.h"
 #include "storage/lake/lake_persistent_index_key_value_merger.h"
 #include "storage/lake/meta_file.h"
+#include "storage/lake/metacache.h"
+#include "storage/lake/parallel_task_runner.h"
 #include "storage/lake/persistent_index_sstable.h"
 #include "storage/lake/rowset.h"
 #include "storage/lake/tablet.h"
@@ -69,6 +75,7 @@
 #include "storage/storage_metrics.h"
 #include "storage_primitive/primary_key_encoder.h"
 #include "test_util.h"
+#include "testutil/column_test_helper.h"
 #include "types/datum.h"
 
 namespace starrocks::lake {
@@ -215,16 +222,14 @@ protected:
 
     VariantPB make_int_variant_pb(int32_t v) {
         VariantPB var;
-        TypeDescriptor type_desc(TYPE_INT);
-        var.mutable_type()->CopyFrom(type_desc.to_protobuf());
+        var.mutable_type()->CopyFrom(TYPE_INT_DESC.to_protobuf());
         var.set_value(std::to_string(v));
         return var;
     }
 
     VariantPB make_string_variant_pb(const std::string& v) {
         VariantPB var;
-        TypeDescriptor type_desc(TYPE_VARCHAR);
-        var.mutable_type()->CopyFrom(type_desc.to_protobuf());
+        var.mutable_type()->CopyFrom(TYPE_VARCHAR_DESC.to_protobuf());
         var.set_value(v);
         return var;
     }
@@ -267,12 +272,13 @@ protected:
         return md;
     }
 
-    // Write rows with keys ["k%08d" % start .. start+n) as ONE rowset (one segment) and append it to
-    // `md` (no SSTs, so load_from_lake_tablet does a full cold rebuild). `rowset_id` becomes the rssid
-    // base; keep it >=1 so no row lands on value 0 (which the rebuild treats as <= rebuild point). The
-    // written keys are appended to `out_keys`.
+    // Write rows with keys ["k%08d" % start .. start+n) as ONE rowset and append it to `md` (no SSTs, so
+    // load_from_lake_tablet does a full cold rebuild). The rows are split evenly, in key order, over
+    // `num_segments` segments. `rowset_id` becomes the rssid base (segment i is rssid rowset_id + i);
+    // keep it >=1 so no row lands on value 0 (which the rebuild treats as <= rebuild point). The written
+    // keys are appended to `out_keys`.
     void append_cold_rowset(TabletMetadata* md, int start, int n, uint32_t rowset_id,
-                            std::vector<std::string>* out_keys) {
+                            std::vector<std::string>* out_keys, int num_segments = 1) {
         auto tablet_schema = std::make_shared<TabletSchema>(md->schema());
         auto schema = std::make_shared<Schema>(ChunkHelper::convert_schema(tablet_schema));
         ASSIGN_OR_ABORT(auto tablet, _tablet_mgr->get_tablet(md->id()));
@@ -287,15 +293,22 @@ protected:
             snprintf(buf, sizeof(buf), "k%08d", start + i);
             keys.emplace_back(buf);
         }
-        auto kc = BinaryColumn::create();
-        auto vc = Int32Column::create();
-        for (int i = 0; i < n; i++) {
-            kc->append(Slice(keys[i]));
-            vc->append(start + i);
+        for (int s = 0; s < num_segments; s++) {
+            auto kc = BinaryColumn::create();
+            auto vc = Int32Column::create();
+            for (int i = n * s / num_segments; i < n * (s + 1) / num_segments; i++) {
+                kc->append(Slice(keys[i]));
+                vc->append(start + i);
+            }
+            Chunk chunk({std::move(kc), std::move(vc)}, schema);
+            ASSERT_OK(writer->write(chunk));
+            if (s + 1 < num_segments) {
+                // Close this segment, so that the next write starts a new one.
+                ASSERT_OK(writer->flush());
+            }
         }
-        Chunk chunk({std::move(kc), std::move(vc)}, schema);
-        ASSERT_OK(writer->write(chunk));
         ASSERT_OK(writer->finish());
+        ASSERT_EQ(num_segments, static_cast<int>(writer->segments().size()));
 
         auto* rs = md->add_rowsets();
         rs->set_id(rowset_id);
@@ -985,6 +998,159 @@ TEST_F(LakePersistentIndexTest, test_ingest_sst_preserves_lower_tail_watermark) 
     EXPECT_EQ(IndexValue(kTailValue), values[1]);
 }
 
+// Every sstable open of the index hands the size recorded in the metadata to the filesystem: without it a
+// shared-data read looks the size up, which is a synchronous HEAD request to the object storage when the star
+// cache does not hold the size. Covers ingesting an sstable, flushing the memtable, loading the index from the
+// tablet metadata and looking keys up.
+TEST_F(LakePersistentIndexTest, test_sstable_opens_pass_recorded_size) {
+    constexpr uint64_t kIngestedValue = (static_cast<uint64_t>(100) << 32) | (UINT32_MAX - 1);
+    constexpr uint64_t kFlushedValue = static_cast<uint64_t>(200) << 32;
+    const int64_t tablet_id = _tablet_metadata->id();
+    const std::string ingested_key = "ingested-key";
+    const std::string flushed_key = "flushed-key";
+    const std::string filename = "open-recorded-size.sst";
+
+    phmap::btree_map<std::string, IndexValueWithVer, std::less<>> entries;
+    entries.emplace(ingested_key, std::make_pair(int64_t{1}, IndexValue(kIngestedValue)));
+    ASSIGN_OR_ABORT(auto wf, fs::new_writable_file(_tablet_mgr->sst_location(tablet_id, filename)));
+    uint64_t filesize = 0;
+    PersistentIndexSstableRangePB range;
+    ASSERT_OK(PersistentIndexSstable::build_sstable(entries, wf.get(), &filesize, &range));
+    ASSERT_OK(wf->close());
+    FileMetaPB sst_meta;
+    sst_meta.set_name(filename);
+    sst_meta.set_size(filesize);
+
+    // Path and size of each open; -1 is an open without a size. Opens also run on the flush and PK index
+    // execution threads.
+    std::mutex mutex;
+    std::vector<std::pair<std::string, int64_t>> opened;
+    SyncPoint::GetInstance()->SetCallBack("PersistentIndexSstable::open_sstable_file", [&](void* arg) {
+        auto* info = static_cast<FileInfo*>(arg);
+        std::lock_guard<std::mutex> l(mutex);
+        opened.emplace_back(info->path, info->size.value_or(-1));
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp defer([]() {
+        SyncPoint::GetInstance()->ClearCallBack("PersistentIndexSstable::open_sstable_file");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+    // Each step opens at least one sstable, and every open carries the size of the file on disk.
+    size_t checked = 0;
+    auto check_new_opens = [&](const std::string& step) {
+        std::lock_guard<std::mutex> l(mutex);
+        ASSERT_GT(opened.size(), checked) << step;
+        for (; checked < opened.size(); ++checked) {
+            const auto& [path, size] = opened[checked];
+            auto file_size = FileSystem::Default()->get_file_size(path);
+            ASSERT_TRUE(file_size.ok()) << step << ": " << path << ": " << file_size.status();
+            ASSERT_EQ(static_cast<int64_t>(*file_size), size) << step << ": " << path;
+        }
+    };
+
+    auto index = std::make_unique<LakePersistentIndex>(_tablet_mgr.get(), tablet_id);
+    ASSERT_OK(index->init(_tablet_metadata));
+    DelvecPagePB delvec_page;
+    ASSERT_OK(index->ingest_sst(sst_meta, range, /*rssid=*/100, /*version=*/1, delvec_page, nullptr));
+    ASSERT_NO_FATAL_FAILURE(check_new_opens("ingest_sst"));
+
+    const Slice flushed_slice(flushed_key);
+    const IndexValue flushed_value(kFlushedValue);
+    ASSERT_OK(index->insert(1, &flushed_slice, &flushed_value, /*version=*/2));
+    ASSERT_OK(index->sync_flush_all_memtables(10'000'000));
+    ASSERT_NO_FATAL_FAILURE(check_new_opens("memtable flush"));
+
+    auto committed = std::make_shared<TabletMetadata>();
+    committed->CopyFrom(*_tablet_metadata);
+    Tablet tablet(_tablet_mgr.get(), tablet_id);
+    MetaFileBuilder builder(tablet, committed);
+    ASSERT_OK(index->commit(&builder));
+    auto reloaded = std::make_unique<LakePersistentIndex>(_tablet_mgr.get(), tablet_id);
+    ASSERT_OK(reloaded->init(committed));
+    ASSERT_NO_FATAL_FAILURE(check_new_opens("load from the tablet metadata"));
+
+    std::array<Slice, 2> keys = {Slice(ingested_key), Slice(flushed_key)};
+    std::array<IndexValue, 2> values;
+    ASSERT_OK(reloaded->get(keys.size(), keys.data(), values.data()));
+    EXPECT_EQ(IndexValue(kIngestedValue), values[0]);
+    EXPECT_EQ(IndexValue(kFlushedValue), values[1]);
+    ASSERT_NO_FATAL_FAILURE(check_new_opens("get"));
+}
+
+// memory_stats() splits memory_usage() into memtables, sstable index blocks and bloom filters, and also reports
+// the sstable delete vectors that memory_usage() leaves out. refresh_cache_memory_metrics() adds that split to the
+// lake_pk_index_cache_* gauges, and destroying the index takes it back out.
+TEST_F(LakePersistentIndexTest, test_memory_stats_add_up_to_memory_usage) {
+    const int64_t tablet_id = _tablet_metadata->id();
+    const std::string filename = "memory-stats.sst";
+    constexpr int kNumKeys = 100;
+
+    // An sstable to ingest, carrying a delete vector the way a compaction output does.
+    phmap::btree_map<std::string, IndexValueWithVer, std::less<>> entries;
+    for (int i = 0; i < kNumKeys; i++) {
+        entries.emplace(fmt::format("sst-key-{:04d}", i), std::make_pair(int64_t{1}, IndexValue(i)));
+    }
+    ASSIGN_OR_ABORT(auto wf, fs::new_writable_file(_tablet_mgr->sst_location(tablet_id, filename)));
+    uint64_t filesize = 0;
+    PersistentIndexSstableRangePB range;
+    ASSERT_OK(PersistentIndexSstable::build_sstable(entries, wf.get(), &filesize, &range));
+    ASSERT_OK(wf->close());
+    FileMetaPB sst_meta;
+    sst_meta.set_name(filename);
+    sst_meta.set_size(filesize);
+    // Any non-empty page makes the sstable keep the delete vector passed in with it.
+    DelvecPagePB delvec_page;
+    delvec_page.set_size(1);
+    DelVector empty_delvec;
+    empty_delvec.set_empty();
+    DelVectorPtr delvec;
+    empty_delvec.add_dels_as_new_version({1, 3, 5}, /*version=*/1, &delvec);
+
+    auto index = std::make_unique<LakePersistentIndex>(_tablet_mgr.get(), tablet_id);
+    ASSERT_OK(index->init(_tablet_metadata));
+    ASSERT_OK(index->ingest_sst(sst_meta, range, /*rssid=*/100, /*version=*/1, delvec_page, delvec));
+    // Plus keys that are still in the memtable.
+    std::vector<std::string> mem_keys;
+    std::vector<Slice> mem_key_slices;
+    std::vector<IndexValue> mem_values;
+    mem_keys.reserve(kNumKeys);
+    for (int i = 0; i < kNumKeys; i++) {
+        mem_keys.emplace_back(fmt::format("mem-key-{:04d}", i));
+        mem_key_slices.emplace_back(mem_keys.back());
+        mem_values.emplace_back(i);
+    }
+    ASSERT_OK(index->insert(kNumKeys, mem_key_slices.data(), mem_values.data(), /*version=*/2));
+
+    const auto stats = index->memory_stats();
+    EXPECT_GT(stats.memtable_bytes, 0);
+    EXPECT_GT(stats.index_block_bytes, 0);
+    EXPECT_GT(stats.filter_bytes, 0);
+    EXPECT_GT(stats.delvec_bytes, 0);
+    EXPECT_EQ(delvec->memory_usage(), stats.delvec_bytes);
+    EXPECT_EQ(index->memory_usage(), stats.charged_bytes());
+
+    auto* metrics = StorageMetrics::instance();
+    auto gauges = [&]() {
+        return std::array<int64_t, 4>{metrics->lake_pk_index_cache_memtable_bytes.value(),
+                                      metrics->lake_pk_index_cache_index_block_bytes.value(),
+                                      metrics->lake_pk_index_cache_filter_bytes.value(),
+                                      metrics->lake_pk_index_cache_delvec_bytes.value()};
+    };
+    const auto before = gauges();
+    EXPECT_EQ(index->memory_usage(), index->refresh_cache_memory_metrics());
+    const auto after = gauges();
+    EXPECT_EQ(before[0] + static_cast<int64_t>(stats.memtable_bytes), after[0]);
+    EXPECT_EQ(before[1] + static_cast<int64_t>(stats.index_block_bytes), after[1]);
+    EXPECT_EQ(before[2] + static_cast<int64_t>(stats.filter_bytes), after[2]);
+    EXPECT_EQ(before[3] + static_cast<int64_t>(stats.delvec_bytes), after[3]);
+    // A second refresh with nothing changed must not count the index twice.
+    index->refresh_cache_memory_metrics();
+    EXPECT_EQ(after, gauges());
+
+    index.reset();
+    EXPECT_EQ(before, gauges());
+}
+
 // bulk_erase also directly appends an SST. Its tombstone watermark must advance the empty tail memtable
 // so a later lower-RSSID live key can commit and cold-reload behind the tombstone.
 TEST_F(LakePersistentIndexTest, test_bulk_erase_preserves_lower_tail_watermark) {
@@ -1427,8 +1593,7 @@ TEST_F(LakePersistentIndexTest, test_range_single_int_pk_end_to_end) {
 
     auto encode_key = [&](int32_t v) {
         auto chunk = std::make_unique<Chunk>();
-        auto col = ColumnHelper::create_column(TypeDescriptor(TYPE_INT), false);
-        col->append_datum(Datum(v));
+        auto col = ColumnTestHelper::build_column<int32_t>({v});
         chunk->append_column(std::move(col), (SlotId)0);
 
         MutableColumnPtr pk_column;
@@ -1611,8 +1776,7 @@ TEST_F(LakePersistentIndexTest, test_tablet_range_single_column_pk) {
 
     auto encode_key = [&](int32_t v) {
         auto chunk = std::make_unique<Chunk>();
-        auto col = ColumnHelper::create_column(TypeDescriptor(TYPE_INT), false);
-        col->append_datum(Datum(v));
+        auto col = ColumnTestHelper::build_column<int32_t>({v});
         chunk->append_column(std::move(col), (SlotId)0);
 
         MutableColumnPtr pk_column;
@@ -1656,11 +1820,10 @@ TEST_F(LakePersistentIndexTest, test_tablet_range_multi_column_pk) {
 
     auto encode_key = [&](int32_t v1, const std::string& v2) {
         auto chunk = std::make_unique<Chunk>();
-        auto col1 = ColumnHelper::create_column(TypeDescriptor(TYPE_INT), false);
-        col1->append_datum(Datum(v1));
+        auto col1 = ColumnTestHelper::build_column<int32_t>({v1});
         chunk->append_column(std::move(col1), (SlotId)0);
 
-        auto col2 = ColumnHelper::create_column(TypeDescriptor(TYPE_VARCHAR), false);
+        auto col2 = ColumnHelper::create_column(TYPE_VARCHAR_DESC, false);
         col2->append_datum(Datum(Slice(v2)));
         chunk->append_column(std::move(col2), (SlotId)1);
 
@@ -1719,11 +1882,9 @@ TEST_F(LakePersistentIndexTest, test_tablet_range_null_as_min_on_non_nullable_pk
 
     auto encode_key = [&](int32_t v1, int32_t v2) {
         auto chunk = std::make_unique<Chunk>();
-        auto col1 = ColumnHelper::create_column(TypeDescriptor(TYPE_INT), false);
-        col1->append_datum(Datum(v1));
+        auto col1 = ColumnTestHelper::build_column<int32_t>({v1});
         chunk->append_column(std::move(col1), (SlotId)0);
-        auto col2 = ColumnHelper::create_column(TypeDescriptor(TYPE_INT), false);
-        col2->append_datum(Datum(v2));
+        auto col2 = ColumnTestHelper::build_column<int32_t>({v2});
         chunk->append_column(std::move(col2), (SlotId)1);
 
         MutableColumnPtr pk_column;
@@ -2052,7 +2213,7 @@ TEST_F(LakePersistentIndexTest, test_load_dels_parallel_propagates_io_error) {
     rowset_meta.set_id(42);
     for (int i = 0; i < 3; ++i) {
         auto* d = rowset_meta.add_del_files();
-        d->set_name("nonexistent_del_" + std::to_string(i));
+        d->set_name(fmt::format("nonexistent_del_{}", i));
         d->set_origin_rowset_id(42);
         d->set_op_offset(0);
     }
@@ -2136,6 +2297,167 @@ TEST_F(LakePersistentIndexTest, test_load_from_lake_tablet_parallel_matches_seri
     }
 }
 
+// A cold rebuild reads every segment's delete vector at the base version, but the publish path hands
+// load_from_lake_tablet() the metadata it is building, already stamped with the new version, so the
+// rowsets' own metadata cannot serve that lookup. The delvec loader then read the base version back
+// from storage for every rebuilt segment, and once that metadata no longer fit its metacache shard
+// every one of those reads went to object storage: on a tablet with tens of thousands of segments,
+// rebuilding a few dozen of them took minutes and its publish timed out on every retry. Pin that a
+// rebuild reads the base version at most once, however many segments it rebuilds, on both scan
+// paths, and not at all when the caller passes the base version it holds -- and that the delete
+// vectors still come from the base version, not from the metadata being built nor from a metadata
+// the caller passed for another version or tablet.
+TEST_F(LakePersistentIndexTest, test_cold_rebuild_reads_base_metadata_once) {
+    constexpr int kSingleSegmentRowsets = 7;
+    constexpr int kLastRowsetSegments = 3;
+    constexpr int kSegmentCount = kSingleSegmentRowsets + kLastRowsetSegments;
+    constexpr int kRowsPerSegment = 10;
+    constexpr int64_t kBaseVersion = 2;
+
+    // Segment k (0-based, in key order) holds keys [k * kRowsPerSegment, (k + 1) * kRowsPerSegment) as
+    // rssid k + 1: one rowset per segment first, then one rowset that holds several segments.
+    auto base = make_varchar_pk_metadata();
+    base->set_version(kBaseVersion);
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(*base));
+    std::vector<std::string> keys;
+    for (int r = 0; r < kSingleSegmentRowsets; r++) {
+        append_cold_rowset(base.get(), /*start=*/r * kRowsPerSegment, kRowsPerSegment, /*rowset_id=*/r + 1, &keys);
+    }
+    append_cold_rowset(base.get(), /*start=*/kSingleSegmentRowsets * kRowsPerSegment,
+                       kLastRowsetSegments * kRowsPerSegment, /*rowset_id=*/kSingleSegmentRowsets + 1, &keys,
+                       kLastRowsetSegments);
+    ASSERT_EQ(kSegmentCount * kRowsPerSegment, static_cast<int>(keys.size()));
+    base->set_next_rowset_id(kSegmentCount + 1);
+
+    // Delete the first row of rssid 1 at the base version. finalize() writes the delvec file and
+    // persists the base version with that delvec in its delvec_meta.
+    Tablet tablet(_tablet_mgr.get(), base->id());
+    {
+        MetaFileBuilder builder(tablet, base);
+        DelVector empty;
+        empty.set_empty();
+        DelVectorPtr delvec;
+        std::vector<uint32_t> dels = {0};
+        empty.add_dels_as_new_version(dels, kBaseVersion, &delvec);
+        builder.append_delvec(delvec, /*segment_id=*/1);
+        ASSERT_OK(builder.finalize(next_id()));
+    }
+    ASSERT_EQ(1, base->delvec_meta().delvecs_size());
+
+    // What the publish applier hands the index: the base version's content stamped with the new
+    // version. Its delvec_meta is dropped so that a rebuild taking delete vectors from it instead of
+    // from the base version brings the deleted row back.
+    auto building = std::make_shared<TabletMetadata>(*base);
+    building->set_version(kBaseVersion + 1);
+    building->mutable_delvec_meta()->Clear();
+
+    // A metacache that keeps nothing once it is released, like a shard the base metadata outgrew:
+    // every lookup of the base version that is not served by the caller goes to storage.
+    const size_t metacache_capacity = _tablet_mgr->metacache()->tablet_metadata_capacity();
+    _tablet_mgr->metacache()->update_tablet_metadata_capacity(1);
+    DeferOp restore_metacache([&]() { _tablet_mgr->metacache()->update_tablet_metadata_capacity(metacache_capacity); });
+    ASSERT_EQ(1, _tablet_mgr->metacache()->tablet_metadata_capacity());
+    _tablet_mgr->metacache()->prune();
+
+    const std::string base_metadata_file = tablet_metadata_filename(base->id(), kBaseVersion);
+    std::atomic<int> base_metadata_reads = 0;
+    std::atomic<int> parallel_callbacks = 0;
+    std::atomic<int> serial_callbacks = 0;
+    SyncPoint::GetInstance()->SetCallBack("TabletManager::load_tablet_metadata:path", [&](void* arg) {
+        if (std::string_view(*static_cast<std::string*>(arg)).ends_with(base_metadata_file)) {
+            ++base_metadata_reads;
+        }
+    });
+    SyncPoint::GetInstance()->SetCallBack("LakePersistentIndex::load_from_lake_tablet:parallel",
+                                          [&](void*) { ++parallel_callbacks; });
+    SyncPoint::GetInstance()->SetCallBack("LakePersistentIndex::load_from_lake_tablet:serial",
+                                          [&](void*) { ++serial_callbacks; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp clear_callbacks([]() {
+        SyncPoint::GetInstance()->ClearCallBack("TabletManager::load_tablet_metadata:path");
+        SyncPoint::GetInstance()->ClearCallBack("LakePersistentIndex::load_from_lake_tablet:parallel");
+        SyncPoint::GetInstance()->ClearCallBack("LakePersistentIndex::load_from_lake_tablet:serial");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+
+    std::vector<Slice> slices(keys.begin(), keys.end());
+    auto rebuild = [&](const TabletMetadataPtr& metadata, const TabletMetadataPtr& base_metadata) {
+        base_metadata_reads = 0;
+        parallel_callbacks = 0;
+        serial_callbacks = 0;
+        auto index = std::make_unique<LakePersistentIndex>(_tablet_mgr.get(), metadata->id());
+        CHECK_OK(index->init(metadata));
+        MetaFileBuilder builder(tablet, std::make_shared<TabletMetadata>(*metadata));
+        CHECK_OK(index->load_from_lake_tablet(_tablet_mgr.get(), metadata, kBaseVersion, &builder, base_metadata));
+        std::vector<IndexValue> values(keys.size());
+        CHECK_OK(index->get(keys.size(), slices.data(), values.data()));
+        return values;
+    };
+    auto expect_base_version_rows = [&](const std::vector<IndexValue>& values) {
+        ASSERT_EQ(keys.size(), values.size());
+        EXPECT_EQ(NullIndexValue, values[0].get_value()) << "the row deleted at the base version came back";
+        for (size_t i = 1; i < keys.size(); i++) {
+            const uint64_t rssid = i / kRowsPerSegment + 1;
+            const uint64_t rowid = i % kRowsPerSegment;
+            EXPECT_EQ((rssid << 32) | rowid, values[i].get_value()) << "key " << keys[i];
+        }
+    };
+
+    for (bool parallel : {true, false}) {
+        SCOPED_TRACE(parallel ? "parallel rebuild" : "serial rebuild");
+        std::optional<RebuildMemPressureGuard> serial_guard;
+        std::optional<ConfigResetGuard<int32_t>> ratio_guard;
+        if (parallel) {
+            ratio_guard.emplace(&config::pk_index_parallel_rebuild_mem_ratio, 100);
+            ASSERT_FALSE(RuntimeEnv::GetInstance()->update_mem_tracker()->limit_exceeded_by_ratio(
+                    config::pk_index_parallel_rebuild_mem_ratio));
+        } else {
+            serial_guard.emplace();
+        }
+        auto values = rebuild(building, nullptr);
+        EXPECT_EQ(parallel ? 1 : 0, parallel_callbacks.load());
+        EXPECT_EQ(parallel ? 0 : 1, serial_callbacks.load());
+        // Once for the whole rebuild, not once for each of the kSegmentCount segments.
+        EXPECT_EQ(1, base_metadata_reads.load());
+        expect_base_version_rows(values);
+
+        // Publish also passes the base version it has already read: nothing is read back.
+        values = rebuild(building, base);
+        EXPECT_EQ(0, base_metadata_reads.load());
+        expect_base_version_rows(values);
+    }
+
+    // A metadata passed for another version or another tablet is not the base version: the rebuild
+    // ignores it and reads the base version instead, so none of its delete vectors reach the index.
+    auto other_tablet = std::make_shared<TabletMetadata>(*base);
+    other_tablet->set_id(base->id() + 1);
+    other_tablet->mutable_delvec_meta()->Clear();
+    const std::vector<std::pair<std::string, TabletMetadataPtr>> not_base_versions = {{"another version", building},
+                                                                                      {"another tablet", other_tablet}};
+    for (const auto& [what, not_base] : not_base_versions) {
+        SCOPED_TRACE(what);
+        auto values = rebuild(building, not_base);
+        EXPECT_EQ(1, base_metadata_reads.load());
+        expect_base_version_rows(values);
+    }
+
+    // When the caller's metadata already is the base version (the PK memtable flush path), nothing is
+    // read back at all.
+    auto values = rebuild(base, nullptr);
+    EXPECT_EQ(0, base_metadata_reads.load());
+    expect_base_version_rows(values);
+
+    // Nor when the only rowset to rebuild has no segments (a delete-only load): it builds no iterator,
+    // so it needs no delete vector.
+    auto segmentless = std::make_shared<TabletMetadata>(*building);
+    segmentless->clear_rowsets();
+    auto* empty_rowset = segmentless->add_rowsets();
+    empty_rowset->set_id(kSegmentCount + 1);
+    empty_rowset->set_num_rows(0);
+    (void)rebuild(segmentless, nullptr);
+    EXPECT_EQ(0, base_metadata_reads.load());
+}
+
 // A scalar max-RSSID rebuild watermark is only safe when rowset RSSIDs increase with rowset version.
 // MERGE can produce the opposite order: an earlier rowset may have a larger RSSID than a later rowset.
 // Reproduce the resulting checkpoint gap without cross-publish or concurrent resharding. The first
@@ -2212,6 +2534,40 @@ TEST_F(LakePersistentIndexTest, test_complete_checkpoint_parallel_reload_with_ca
 
 TEST_F(LakePersistentIndexTest, test_complete_checkpoint_serial_reload_with_cache_only_post_frontier_rowsets) {
     run_complete_checkpoint_cache_only_tail(false);
+}
+
+// The async flush of a memtable runs on a flush thread, without the context of the publish that flushes. The SST it
+// opens once written is read as that publish, not as a load of its own.
+TEST_F(LakePersistentIndexTest, test_async_memtable_flush_reads_as_the_flushing_work) {
+    auto md = make_varchar_pk_metadata();
+    md->set_version(2);
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(*md));
+    auto index = std::make_unique<LakePersistentIndex>(_tablet_mgr.get(), md->id());
+    ASSERT_OK(index->init(md));
+    const std::string key = "async_flush_key";
+    const Slice key_slice(key);
+    const IndexValue value(uint64_t{1} << 32);
+    ASSERT_OK(index->insert(1, &key_slice, &value, 2));
+
+    std::optional<RemoteReadContext> seen;
+    std::thread::id flush_thread;
+    SyncPoint::GetInstance()->SetCallBack("PersistentIndexMemtable::flush:after_create", [&](void* /*arg*/) {
+        seen = ScopedRemoteReadContext::current_or_load();
+        flush_thread = std::this_thread::get_id();
+    });
+    DeferOp clear_callback(
+            []() { SyncPoint::GetInstance()->ClearCallBack("PersistentIndexMemtable::flush:after_create"); });
+    const auto publish = RemoteReadContext::for_load(42);
+    {
+        ScopedRemoteReadContext scope(publish);
+        // Enables the sync point processing and waits for the flush thread.
+        wait_for_one_async_memtable_flush(index.get());
+    }
+    ASSERT_TRUE(seen.has_value());
+    EXPECT_NE(std::this_thread::get_id(), flush_thread);
+    EXPECT_TRUE(seen->is_set);
+    EXPECT_EQ(RemoteReadContext::Workload::LOAD, seen->workload);
+    EXPECT_EQ(publish.flow_id, seen->flow_id);
 }
 
 TEST_F(LakePersistentIndexTest, test_complete_checkpoint_drains_inactive_and_active_lower_tails) {
@@ -2322,16 +2678,16 @@ TEST_F(LakePersistentIndexTest, test_complete_checkpoint_gate_runs_after_rebuild
     auto preloaded = std::make_shared<TabletMetadata>(*md);
     MetaFileBuilder preload_builder(tablet, preloaded);
     ASSERT_OK(index->commit(&preload_builder));
-    ASSERT_EQ(0, preloaded->sstable_meta().sstables_size());
+    // The async flush has finished, so commit merges its sstable and the metadata gets it right away.
+    ASSERT_EQ(1, preloaded->sstable_meta().sstables_size());
 
     config::cloud_native_pk_index_rebuild_files_threshold = 1;
     ASSERT_OK(index->insert(1, &low_key, &low_value, 3));
     auto committed = std::make_shared<TabletMetadata>(*preloaded);
     MetaFileBuilder builder(tablet, committed);
     ASSERT_OK(index->commit(&builder));
-    ASSERT_GT(committed->sstable_meta().sstables_size(), 0);
-    // The pre-fix threshold path leaves the low tail in an asynchronous inactive memtable. Drain the
-    // test object's runtime state only after snapshotting |committed| so teardown cannot race its file.
+    ASSERT_EQ(2, committed->sstable_meta().sstables_size());
+    // The threshold flush is synchronous, so nothing is left in flight; drain anyway so teardown cannot race a file.
     ASSERT_OK(index->sync_flush_all_memtables(10'000'000));
     index.reset();
 
@@ -2466,6 +2822,7 @@ TEST_F(LakePersistentIndexTest, test_cold_rebuild_rejects_unmasked_duplicate_pri
 // that are too old for the current index entry. too_old = origin_rowset_id + op_offset: keys whose
 // current rssid (value >> 32) is <= too_old get erased; keys with a newer rssid keep their value.
 TEST_F(LakePersistentIndexTest, test_load_dels_non_origin_filters_stale_deletes) {
+    ConfigResetGuard<int64_t> min_rows_guard(&config::pk_index_parallel_execution_min_rows, 2);
     auto tablet_id = _tablet_metadata->id();
     auto index = std::make_unique<LakePersistentIndex>(_tablet_mgr.get(), tablet_id);
     ASSERT_OK(index->init(_tablet_metadata));
@@ -2479,6 +2836,7 @@ TEST_F(LakePersistentIndexTest, test_load_dels_non_origin_filters_stale_deletes)
         values.emplace_back(((uint64_t)rssids[i] << 32) | i);
     }
     ASSERT_OK(index->insert(keys.size(), key_slices.data(), values.data(), /*version=*/1));
+    ASSERT_OK(index->sync_flush_all_memtables(10'000'000));
 
     write_binary_del_file(tablet_id, "del_nonorigin", keys);
     RowsetMetadataPB rowset_meta;
@@ -2493,7 +2851,18 @@ TEST_F(LakePersistentIndexTest, test_load_dels_non_origin_filters_stale_deletes)
     std::vector<ColumnId> pk_columns = {0};
     auto pkey_schema = ChunkHelper::convert_schema(tablet_schema, pk_columns);
 
-    ASSERT_OK(index->load_dels(rowset, pkey_schema, /*rowset_version=*/10));
+    scoped_refptr<Trace> trace(new Trace);
+    {
+        ADOPT_TRACE(trace.get());
+        ASSERT_OK(index->load_dels(rowset, pkey_schema, /*rowset_version=*/10));
+    }
+    int64_t tasks = 0;
+    for (const auto& [name, value] : trace->metrics()->Get()) {
+        if (std::string(name) == "rebuild_index_del_get_cnt") {
+            tasks = value;
+        }
+    }
+    EXPECT_EQ(2, tasks); // A single del file also fans out its SST filter lookup.
 
     std::vector<IndexValue> got(keys.size());
     ASSERT_OK(index->get(keys.size(), key_slices.data(), got.data()));
@@ -2503,9 +2872,48 @@ TEST_F(LakePersistentIndexTest, test_load_dels_non_origin_filters_stale_deletes)
     EXPECT_EQ(values[3], got[3]);                  // rssid 50 >  20 -> stale delete skipped
 }
 
-// Origin-skip: a del file whose origin_rowset_id == the rebuilt rowset id skips get() entirely and
-// erases every key regardless of its current rssid. Same keys/rssids as the non-origin test above,
-// but here even the rssid-50 keys (which the non-origin path keeps) are erased.
+// An origin del file also filters when the index contains an entry newer than the delete. This is
+// required when replay order differs from rssid order: replaying an older delete after a newer rowset
+// must not erase that rowset's keys.
+TEST_F(LakePersistentIndexTest, test_load_dels_origin_filters_stale_deletes) {
+    auto tablet_id = _tablet_metadata->id();
+    auto index = std::make_unique<LakePersistentIndex>(_tablet_mgr.get(), tablet_id);
+    ASSERT_OK(index->init(_tablet_metadata));
+
+    std::vector<std::string> keys = {"k0", "k1", "k2", "k3"};
+    std::vector<uint32_t> rssids = {5, 5, 50, 50};
+    std::vector<Slice> key_slices;
+    std::vector<IndexValue> values;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        key_slices.emplace_back(keys[i]);
+        values.emplace_back((uint64_t{rssids[i]} << 32) | i);
+    }
+    ASSERT_OK(index->insert(keys.size(), key_slices.data(), values.data(), /*version=*/1));
+    ASSERT_OK(index->sync_flush_all_memtables(10'000'000));
+
+    write_binary_del_file(tablet_id, "del_origin_stale", keys);
+    RowsetMetadataPB rowset_meta;
+    rowset_meta.set_id(20);
+    auto* d = rowset_meta.add_del_files();
+    d->set_name("del_origin_stale");
+    d->set_origin_rowset_id(20);
+    d->set_op_offset(0);
+
+    auto tablet_schema = make_varchar_pk_schema();
+    auto rowset = std::make_shared<Rowset>(_tablet_mgr.get(), tablet_id, &rowset_meta, /*index=*/0, tablet_schema);
+    auto pkey_schema = ChunkHelper::convert_schema(tablet_schema, std::vector<ColumnId>{0});
+    ASSERT_OK(index->load_dels(rowset, pkey_schema, /*rowset_version=*/10));
+
+    std::vector<IndexValue> got(keys.size());
+    ASSERT_OK(index->get(keys.size(), key_slices.data(), got.data()));
+    EXPECT_EQ(IndexValue(NullIndexValue), got[0]);
+    EXPECT_EQ(IndexValue(NullIndexValue), got[1]);
+    EXPECT_EQ(values[2], got[2]);
+    EXPECT_EQ(values[3], got[3]);
+}
+
+// When the index has no entry newer than an origin delete, load_dels skips the lookup and erases
+// every key. Same keys as above, but the delete's rssid 777 is newer than every current entry.
 TEST_F(LakePersistentIndexTest, test_load_dels_origin_erases_all_keys) {
     auto tablet_id = _tablet_metadata->id();
     auto index = std::make_unique<LakePersistentIndex>(_tablet_mgr.get(), tablet_id);
@@ -2547,6 +2955,10 @@ TEST_F(LakePersistentIndexTest, test_load_dels_origin_erases_all_keys) {
 // as the single-pass path, including when del files share keys. Files are an origin + a non-origin del
 // that overlap on keys, exercising the idempotent-erase / shared-key reasoning in load_dels.
 TEST_F(LakePersistentIndexTest, test_load_dels_parallel_matches_single_pass) {
+    ConfigResetGuard<int64_t> min_rows_guard(&config::pk_index_parallel_execution_min_rows, 2);
+    // BE_TEST gives the PK execution pool one worker. load_one must return after submitting its
+    // lookups so that this same worker can execute them; only the caller may join the two runners.
+    ASSERT_EQ(1, RuntimeEnv::GetInstance()->pk_index_execution_thread_pool()->max_threads());
     auto tablet_schema = make_varchar_pk_schema();
     std::vector<ColumnId> pk_columns = {0};
     auto pkey_schema = ChunkHelper::convert_schema(tablet_schema, pk_columns);
@@ -2570,6 +2982,7 @@ TEST_F(LakePersistentIndexTest, test_load_dels_parallel_matches_single_pass) {
             values.emplace_back(((uint64_t)rssids[i] << 32) | i);
         }
         CHECK_OK(index->insert(keys.size(), key_slices.data(), values.data(), /*version=*/1));
+        CHECK_OK(index->sync_flush_all_memtables(10'000'000));
 
         // Two del files that share keys: one non-origin (filters stale deletes), one origin (erase all).
         write_binary_del_file(tablet_id, "del_a", {"k0", "k1", "k2"});
@@ -2586,7 +2999,21 @@ TEST_F(LakePersistentIndexTest, test_load_dels_parallel_matches_single_pass) {
         db->set_op_offset(0);
 
         auto rowset = std::make_shared<Rowset>(_tablet_mgr.get(), tablet_id, &rowset_meta, /*index=*/0, tablet_schema);
-        CHECK_OK(index->load_dels(rowset, pkey_schema, /*rowset_version=*/10));
+        scoped_refptr<Trace> trace(new Trace);
+        {
+            ADOPT_TRACE(trace.get());
+            CHECK_OK(index->load_dels(rowset, pkey_schema, /*rowset_version=*/10));
+        }
+        int64_t tasks = 0;
+        bool saw_sst_reads = false;
+        for (const auto& [name, value] : trace->metrics()->Get()) {
+            if (std::string(name) == "rebuild_index_del_get_cnt") {
+                tasks = value;
+            }
+            saw_sst_reads |= std::string(name) == "multi_get_us";
+        }
+        EXPECT_EQ(2, tasks);        // Only the inherited del's three keys need the filter lookup.
+        EXPECT_TRUE(saw_sst_reads); // The caller's trace survives both levels of pool tasks.
 
         std::vector<IndexValue> got(keys.size());
         CHECK_OK(index->get(keys.size(), key_slices.data(), got.data()));
@@ -2598,7 +3025,301 @@ TEST_F(LakePersistentIndexTest, test_load_dels_parallel_matches_single_pass) {
     ASSERT_EQ(serial.size(), parallel.size());
     for (size_t i = 0; i < serial.size(); ++i) {
         EXPECT_EQ(serial[i], parallel[i]) << "mismatch at key " << keys[i];
+        EXPECT_EQ(i == 1 ? IndexValue((uint64_t{50} << 32) | i) : IndexValue(NullIndexValue), parallel[i]);
     }
+}
+
+TEST_F(LakePersistentIndexTest, test_parallel_get_matches_get_across_index_layers) {
+    ConfigResetGuard<int64_t> min_rows_guard(&config::pk_index_parallel_execution_min_rows, 2);
+    auto index = std::make_unique<LakePersistentIndex>(_tablet_mgr.get(), _tablet_metadata->id());
+    ASSERT_OK(index->init(_tablet_metadata));
+
+    std::array<uint64_t, 7> keys = {0, 1, 2, 3, 4, 5, 6};
+    std::array<Slice, 7> slices;
+    std::array<IndexValue, 7> values;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        slices[i] = Slice(reinterpret_cast<const char*>(&keys[i]), sizeof(keys[i]));
+        values[i] = IndexValue((uint64_t{5} << 32) | i);
+    }
+    // The last key is absent. With no backing store, even a large lookup stays inline.
+    ASSERT_OK(index->insert(6, slices.data(), values.data(), 1));
+    scoped_refptr<Trace> memtable_trace(new Trace);
+    {
+        ADOPT_TRACE(memtable_trace.get());
+        ParallelTaskRunner runner(nullptr);
+        LakePersistentIndex::DelFilter words;
+        ASSERT_OK(index->parallel_get(&runner, keys.size(), slices.data(), 0, &words));
+        ASSERT_OK(runner.join());
+        std::vector<bool> got(keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            got[i] = (words[i / 64].load() & (uint64_t{1} << (i % 64))) != 0;
+        }
+        EXPECT_EQ((std::vector<bool>{true, true, true, true, true, true, false}), got);
+    }
+    for (const auto& [name, value] : memtable_trace->metrics()->Get()) {
+        EXPECT_NE("rebuild_index_del_get_cnt", std::string(name));
+    }
+    ASSERT_OK(index->sync_flush_all_memtables(10'000'000));
+
+    // A newer SST overrides a key and hides another behind a tombstone.
+    values[2] = IndexValue((uint64_t{50} << 32) | 2);
+    ASSERT_OK(index->insert(1, &slices[2], &values[2], 2));
+    ASSERT_OK(index->replay_erase(1, &slices[3], {false}, 2, 50));
+    ASSERT_OK(index->sync_flush_all_memtables(10'000'000));
+    // The active memtable overrides an SST entry and contains another tombstone.
+    values[4] = IndexValue((uint64_t{60} << 32) | 4);
+    ASSERT_OK(index->insert(1, &slices[4], &values[4], 3));
+    ASSERT_OK(index->replay_erase(1, &slices[0], {false}, 3, 60));
+    values[0] = values[3] = values[6] = IndexValue(NullIndexValue);
+
+    // Empty/small batches exercise the inline path; 3 and 7 include a partial final task.
+    for (size_t n : {0, 1, 2, 3, 7}) {
+        std::vector<IndexValue> serial(n);
+        ASSERT_OK(index->get(n, slices.data(), serial.data()));
+        for (size_t i = 0; i < n; ++i) {
+            EXPECT_EQ(values[i], serial[i]) << "key " << i;
+        }
+        // Compare filters at layer boundaries, including equal rssids, tombstones and missing keys.
+        for (uint32_t too_old : {0, 5, 20, 50, 60}) {
+            scoped_refptr<Trace> trace(new Trace);
+            auto token = RuntimeEnv::GetInstance()->pk_index_execution_thread_pool()->new_token(
+                    ThreadPool::ExecutionMode::CONCURRENT);
+            LakePersistentIndex::DelFilter words;
+            {
+                ADOPT_TRACE(trace.get());
+                ParallelTaskRunner runner(token.get());
+                ASSERT_OK(index->parallel_get(&runner, n, slices.data(), too_old, &words));
+                ASSERT_OK(runner.join());
+            }
+            std::vector<bool> parallel(n);
+            for (size_t i = 0; i < n; ++i) {
+                parallel[i] = (words[i / 64].load() & (uint64_t{1} << (i % 64))) != 0;
+            }
+            ASSERT_EQ(n, parallel.size());
+            int64_t tasks = 0;
+            for (const auto& [name, value] : trace->metrics()->Get()) {
+                if (std::string(name) == "rebuild_index_del_get_cnt") {
+                    tasks = value;
+                }
+            }
+            EXPECT_EQ(n > 2 ? (n + 1) / 2 : 0, tasks);
+            for (size_t i = 0; i < n; ++i) {
+                EXPECT_EQ(serial[i] != IndexValue(NullIndexValue) && serial[i].get_rssid() > too_old, parallel[i])
+                        << "key " << i << ", cutoff " << too_old;
+            }
+        }
+    }
+}
+
+TEST_F(LakePersistentIndexTest, test_parallel_get_retains_compact_filters_for_many_files) {
+    constexpr size_t rows_per_batch = 257; // Deliberately not aligned to packed bitmap words.
+    constexpr size_t rows_per_file = 5003;
+    constexpr size_t num_files = 40;
+    ConfigResetGuard<int64_t> min_rows_guard(&config::pk_index_parallel_execution_min_rows, rows_per_batch);
+    auto index = std::make_unique<LakePersistentIndex>(_tablet_mgr.get(), _tablet_metadata->id());
+    ASSERT_OK(index->init(_tablet_metadata));
+    std::vector<uint64_t> keys(rows_per_file);
+    std::vector<Slice> slices(rows_per_file);
+    std::vector<IndexValue> values(rows_per_file);
+    for (size_t i = 0; i < rows_per_file; ++i) {
+        keys[i] = i;
+        slices[i] = Slice(reinterpret_cast<const char*>(&keys[i]), sizeof(keys[i]));
+        values[i] = IndexValue((uint64_t{i % 2 ? 50U : 5U} << 32) | i);
+    }
+    ASSERT_OK(index->insert(rows_per_file, slices.data(), values.data(), 1));
+    ASSERT_OK(index->sync_flush_all_memtables(10'000'000));
+
+    std::atomic<size_t> max_scratch_rows{0};
+    std::atomic<size_t> lookups{0};
+    SyncPoint::GetInstance()->SetCallBack("LakePersistentIndex::parallel_get:values", [&](void* arg) {
+        const auto& scratch = *static_cast<std::vector<IndexValue>*>(arg);
+        auto old = max_scratch_rows.load();
+        while (old < scratch.capacity() && !max_scratch_rows.compare_exchange_weak(old, scratch.capacity())) {
+        }
+        ++lookups;
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp cleanup([]() {
+        SyncPoint::GetInstance()->ClearCallBack("LakePersistentIndex::parallel_get:values");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+
+    std::vector<LakePersistentIndex::DelFilter> filters(num_files);
+    auto token = RuntimeEnv::GetInstance()->pk_index_execution_thread_pool()->new_token(
+            ThreadPool::ExecutionMode::CONCURRENT);
+    ParallelTaskRunner runner(token.get());
+    // Keep all files' output alive through the same join, as load_dels does.
+    for (auto& file : filters) {
+        ASSERT_OK(index->parallel_get(&runner, rows_per_file, slices.data(), 20, &file));
+    }
+    ASSERT_OK(runner.join());
+    EXPECT_LE(max_scratch_rows.load(), rows_per_batch);
+    EXPECT_EQ(num_files * ((rows_per_file + rows_per_batch - 1) / rows_per_batch), lookups.load());
+    size_t retained_bits = 0;
+    for (const auto& file : filters) {
+        ASSERT_EQ((rows_per_file + 63) / 64, file.size());
+        retained_bits += file.capacity() * 64;
+        for (size_t row = 0; row < rows_per_file; ++row) {
+            const bool skip = (file[row / 64].load() & (uint64_t{1} << (row % 64))) != 0;
+            EXPECT_EQ(row % 2 != 0, skip) << "row " << row;
+        }
+    }
+    // Allow bitmap word rounding, but not one byte (let alone an IndexValue) per retained key.
+    EXPECT_LT(retained_bits, num_files * rows_per_file * 2);
+}
+
+TEST_F(LakePersistentIndexTest, test_parallel_get_tiny_batches_share_compact_bitmap_words) {
+    constexpr size_t n = 131; // Includes two word boundaries and a partial final word.
+    auto index = std::make_unique<LakePersistentIndex>(_tablet_mgr.get(), _tablet_metadata->id());
+    ASSERT_OK(index->init(_tablet_metadata));
+    std::vector<uint64_t> keys(n);
+    std::vector<Slice> slices(n);
+    std::vector<IndexValue> values(n);
+    for (size_t i = 0; i < n; ++i) {
+        keys[i] = i;
+        slices[i] = Slice(reinterpret_cast<const char*>(&keys[i]), sizeof(keys[i]));
+        values[i] = IndexValue((uint64_t{i % 3 ? 50U : 5U} << 32) | i);
+    }
+    ASSERT_OK(index->insert(n - 1, slices.data(), values.data(), 1)); // Last key is absent.
+    ASSERT_OK(index->sync_flush_all_memtables(10'000'000));
+
+    std::unique_ptr<ThreadPool> pool;
+    ASSERT_OK(ThreadPoolBuilder("del_filter_test").set_min_threads(4).set_max_threads(4).build(&pool));
+    auto token = pool->new_token(ThreadPool::ExecutionMode::CONCURRENT);
+    // One-row batches concurrently merge bits into the same word. Retained output must remain
+    // one bitmap per file, independent of batch size, without dropping any concurrent bit writes.
+    for (int repeat = 0; repeat < 10; ++repeat) {
+        for (int64_t rows_per_batch : {1, 2, 3, 63, 64, 65, 257}) {
+            ConfigResetGuard<int64_t> guard(&config::pk_index_parallel_execution_min_rows, rows_per_batch);
+            scoped_refptr<Trace> trace(new Trace);
+            LakePersistentIndex::DelFilter words;
+            {
+                ADOPT_TRACE(trace.get());
+                ParallelTaskRunner runner(token.get());
+                ASSERT_OK(index->parallel_get(&runner, n, slices.data(), 20, &words));
+                ASSERT_OK(runner.join());
+            }
+            ASSERT_EQ((n + 63) / 64, words.size());
+            EXPECT_LT(words.capacity() * sizeof(words[0]), n); // Much less than one byte per key.
+            int64_t tasks = 0;
+            for (const auto& [name, value] : trace->metrics()->Get()) {
+                if (std::string(name) == "rebuild_index_del_get_cnt") {
+                    tasks = value;
+                }
+            }
+            EXPECT_EQ(n > rows_per_batch ? (n + rows_per_batch - 1) / rows_per_batch : 0, tasks);
+            for (size_t i = 0; i < n; ++i) {
+                const bool skip = (words[i / 64].load() & (uint64_t{1} << (i % 64))) != 0;
+                EXPECT_EQ(i < n - 1 && i % 3 != 0, skip) << "row " << i << ", batch " << rows_per_batch;
+            }
+            EXPECT_EQ(0, words.back().load() >> (n % 64)); // Unused tail bits stay zero.
+        }
+    }
+}
+
+TEST_F(LakePersistentIndexTest, test_load_dels_parallel_get_propagates_sst_error_before_replay) {
+    ConfigResetGuard<int64_t> min_rows_guard(&config::pk_index_parallel_execution_min_rows, 2);
+    const auto tablet_id = _tablet_metadata->id();
+    auto index = std::make_unique<LakePersistentIndex>(_tablet_mgr.get(), tablet_id);
+    ASSERT_OK(index->init(_tablet_metadata));
+    std::vector<std::string> keys = {"k0", "k1", "k2", "k3", "k4"};
+    std::vector<Slice> slices;
+    std::vector<IndexValue> values;
+    // The entries are newer than the deletes below (rssid 50 against origin 20), so load_dels has to look
+    // their keys up; against entries no newer than a delete the lookup could skip nothing and is not made.
+    for (size_t i = 0; i < keys.size(); ++i) {
+        slices.emplace_back(keys[i]);
+        values.emplace_back((uint64_t{50} << 32) | i);
+    }
+    ASSERT_OK(index->insert(keys.size(), slices.data(), values.data(), 1));
+    ASSERT_OK(index->sync_flush_all_memtables(10'000'000));
+
+    RowsetMetadataPB rowset_meta;
+    rowset_meta.set_id(999);
+    for (const auto* name : {"del_lookup_error_a", "del_lookup_error_b"}) {
+        write_binary_del_file(tablet_id, name, keys);
+        auto* del = rowset_meta.add_del_files();
+        del->set_name(name);
+        del->set_origin_rowset_id(20);
+        del->set_op_offset(0);
+    }
+    auto tablet_schema = make_varchar_pk_schema();
+    auto rowset = std::make_shared<Rowset>(_tablet_mgr.get(), tablet_id, &rowset_meta, 0, tablet_schema);
+    auto pkey_schema = ChunkHelper::convert_schema(tablet_schema, std::vector<ColumnId>{0});
+
+    std::atomic<int> lookups{0};
+    SyncPoint::GetInstance()->SetCallBack("PersistentIndexSstable::multi_get:error", [&](void* arg) {
+        ++lookups;
+        *static_cast<Status*>(arg) = Status::IOError("injected del lookup failure");
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp cleanup([]() {
+        SyncPoint::GetInstance()->ClearCallBack("PersistentIndexSstable::multi_get:error");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+    const auto errors_before = StorageMetrics::instance()->pk_index_sst_read_error_total.value();
+    auto st = index->load_dels(rowset, pkey_schema, 10);
+    EXPECT_TRUE(st.is_io_error()) << st;
+    EXPECT_NE(std::string::npos, st.to_string().find("injected del lookup failure"));
+    // Both del files' three batches finish before load_dels returns the original SST error.
+    EXPECT_EQ(6, lookups.load());
+    EXPECT_EQ(errors_before + 6, StorageMetrics::instance()->pk_index_sst_read_error_total.value());
+    SyncPoint::GetInstance()->DisableProcessing();
+    std::vector<IndexValue> got(keys.size());
+    ASSERT_OK(index->get(keys.size(), slices.data(), got.data()));
+    EXPECT_EQ(values, got); // Phase 2 did not replay any delete on an incomplete prefetch.
+}
+
+TEST_F(LakePersistentIndexTest, test_load_dels_parallel_load_error_drains_get_tasks) {
+    ConfigResetGuard<int64_t> min_rows_guard(&config::pk_index_parallel_execution_min_rows, 2);
+    ASSERT_EQ(1, RuntimeEnv::GetInstance()->pk_index_execution_thread_pool()->max_threads());
+    const auto tablet_id = _tablet_metadata->id();
+    auto index = std::make_unique<LakePersistentIndex>(_tablet_mgr.get(), tablet_id);
+    ASSERT_OK(index->init(_tablet_metadata));
+    std::vector<std::string> keys = {"k0", "k1", "k2", "k3", "k4"};
+    std::vector<Slice> slices;
+    std::vector<IndexValue> values;
+    // The entries are newer than the deletes below (rssid 50 against origin 20), so load_dels has to look
+    // their keys up; against entries no newer than a delete the lookup could skip nothing and is not made.
+    for (size_t i = 0; i < keys.size(); ++i) {
+        slices.emplace_back(keys[i]);
+        values.emplace_back((uint64_t{50} << 32) | i);
+    }
+    ASSERT_OK(index->insert(keys.size(), slices.data(), values.data(), 1));
+    ASSERT_OK(index->sync_flush_all_memtables(10'000'000));
+
+    write_binary_del_file(tablet_id, "del_before_load_error", keys);
+    RowsetMetadataPB rowset_meta;
+    rowset_meta.set_id(999);
+    // The first load queues three lookups; the second load fails while those tasks are pending.
+    for (const auto* name : {"del_before_load_error", "missing_del_file"}) {
+        auto* del = rowset_meta.add_del_files();
+        del->set_name(name);
+        del->set_origin_rowset_id(20);
+        del->set_op_offset(0);
+    }
+    auto tablet_schema = make_varchar_pk_schema();
+    auto rowset = std::make_shared<Rowset>(_tablet_mgr.get(), tablet_id, &rowset_meta, 0, tablet_schema);
+    auto pkey_schema = ChunkHelper::convert_schema(tablet_schema, std::vector<ColumnId>{0});
+
+    std::atomic<int> lookups{0};
+    SyncPoint::GetInstance()->SetCallBack("PersistentIndexSstable::multi_get:error", [&](void* arg) {
+        ++lookups;
+        *static_cast<Status*>(arg) = Status::IOError("lookup after load error");
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp cleanup([]() {
+        SyncPoint::GetInstance()->ClearCallBack("PersistentIndexSstable::multi_get:error");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+    auto st = index->load_dels(rowset, pkey_schema, 10);
+    EXPECT_FALSE(st.ok());
+    EXPECT_NE(std::string::npos, st.to_string().find("missing_del_file"));
+    EXPECT_EQ(3, lookups.load()); // The failing load must not free keys before the queued reads finish.
+    SyncPoint::GetInstance()->DisableProcessing();
+    std::vector<IndexValue> got(keys.size());
+    ASSERT_OK(index->get(keys.size(), slices.data(), got.data()));
+    EXPECT_EQ(values, got);
 }
 
 TEST(AssignGenerationVersionsTest, stamps_new_preserves_existing_and_legacy) {

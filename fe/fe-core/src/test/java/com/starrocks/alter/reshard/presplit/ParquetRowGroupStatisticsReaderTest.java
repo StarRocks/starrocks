@@ -38,6 +38,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
@@ -732,6 +733,51 @@ class ParquetRowGroupStatisticsReaderTest {
                 ParquetRowGroupStatisticsReader.read(
                         PresplitTestSupport.statusOf(parquetPath), new Configuration(),
                         List.of(new Column("event_ts", IntegerType.BIGINT)), null));
+    }
+
+    @Test
+    void varcharStatisticsKeepNonUtf8BytesExactly() throws Exception {
+        // A UTF8-annotated BINARY column can still hold bytes that are not valid UTF-8. The footer
+        // min/max must reach the boundary as the exact stored bytes, not as a decoded-and-replaced
+        // string.
+        byte[] minBytes = {(byte) 0x85, (byte) 0xD6};
+        byte[] maxBytes = {(byte) 0xF8, 0x41};
+        assertTenantBounds(PresplitTestSupport.varcharColumn("tenant"), minBytes, maxBytes, minBytes, maxBytes);
+    }
+
+    @Test
+    void charStatisticsKeepRawByteAndCutAtNul() throws Exception {
+        // CHAR keeps the bytes before the first NUL; a non-UTF-8 byte there is kept as is.
+        byte[] expected = {(byte) 0x85};
+        assertTenantBounds(new Column("tenant", TypeFactory.createCharType(16)),
+                new byte[] {(byte) 0x85, 0x00, 0x62}, new byte[] {(byte) 0x85, 0x00, 0x63}, expected, expected);
+    }
+
+    @Test
+    void varcharStatisticsKeepValidUtf8Bytes() throws Exception {
+        byte[] minBytes = "caf\u00e9-a".getBytes(StandardCharsets.UTF_8); // "café-a"
+        byte[] maxBytes = "caf\u00e9-b".getBytes(StandardCharsets.UTF_8); // "café-b"
+        assertTenantBounds(PresplitTestSupport.varcharColumn("tenant"), minBytes, maxBytes, minBytes, maxBytes);
+    }
+
+    /**
+     * Writes one row group of a UTF8-annotated BINARY column {@code tenant} holding {@code minWritten} and
+     * {@code maxWritten}, reads its footer statistics for {@code column}, and checks the bounds' exact bytes.
+     */
+    private void assertTenantBounds(Column column, byte[] minWritten, byte[] maxWritten,
+                                    byte[] expectedMin, byte[] expectedMax) throws Exception {
+        Path parquetPath = writeParquet(
+                "message schema { required binary tenant (UTF8); }",
+                /*rowCount=*/ 2,
+                (group, rowIndex) -> group.append("tenant",
+                        Binary.fromConstantByteArray(rowIndex == 0 ? minWritten : maxWritten)));
+
+        List<RowGroupStatistics> stats = ParquetRowGroupStatisticsReader.read(
+                PresplitTestSupport.statusOf(parquetPath), new Configuration(), List.of(column), null);
+
+        Assertions.assertEquals(1, stats.size());
+        Assertions.assertArrayEquals(expectedMin, stats.get(0).getMinTuple().getValues().get(0).getBytesValue());
+        Assertions.assertArrayEquals(expectedMax, stats.get(0).getMaxTuple().getValues().get(0).getBytesValue());
     }
 
     @Test

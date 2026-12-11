@@ -220,6 +220,21 @@ public class CachingMvPlanContextBuilder {
     }
 
     /**
+     * Peek at the plan cache without side effects: returns the cached plan contexts only if the mv's
+     * plan has already been loaded successfully. Unlike {@link #getPlanContextIfPresent}, this never
+     * triggers an async load and never blocks on an in-flight load, so it is cheap enough to be used
+     * as a fast-path filter before more expensive checks.
+     */
+    public List<MvPlanContext> getPlanContextIfLoaded(MaterializedView mv) {
+        CompletableFuture<List<MvPlanContext>> future = MV_PLAN_CONTEXT_CACHE.getIfPresent(mv);
+        if (future == null || !future.isDone() || future.isCompletedExceptionally()) {
+            return Lists.newArrayList();
+        }
+        List<MvPlanContext> result = future.getNow(null);
+        return result == null ? Lists.newArrayList() : result;
+    }
+
+    /**
      * Build the plan for MV, return an empty list if no plan is available
      */
     private static List<MvPlanContext> loadMvPlanContext(MaterializedView mv) {
@@ -587,8 +602,9 @@ public class CachingMvPlanContextBuilder {
      * Submit an async task to be executed in MV plan cache executor.
      * @param taskName: the name of the task.
      * @param task: the task to be executed.
+     * @return the future of the task, completed once the task finishes.
      */
-    public static void submitAsyncTask(String taskName, Supplier<Void> task) {
+    public static CompletableFuture<?> submitAsyncTask(String taskName, Supplier<Void> task) {
         CompletableFuture<?> future = CompletableFuture.supplyAsync(task, MV_PLAN_CACHE_EXECUTOR);
         long startTime = System.currentTimeMillis();
         future.whenComplete((result, e) -> {
@@ -599,6 +615,7 @@ public class CachingMvPlanContextBuilder {
                 LOG.warn("async task {} failed: {}, cost: {}ms", taskName, e.getMessage(), duration, e);
             }
         });
+        return future;
     }
 
     public static String getMVPlanCacheStats() {

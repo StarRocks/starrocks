@@ -35,14 +35,16 @@ namespace starrocks {
 Filter& ColumnHelper::merge_nullable_filter(Column* column) {
     if (column->is_nullable()) {
         auto* nullable_column = down_cast<NullableColumn*>(column);
-        auto nulls = nullable_column->null_column_data().data();
         auto& sel_vec = (down_cast<UInt8Column*>(nullable_column->data_column_raw_ptr()))->get_data();
-        // NOTE(zc): Must use uint8_t* to enable auto-vectorized.
-        auto selected = sel_vec.data();
-        size_t num_rows = sel_vec.size();
-        // we treat null(1) as false(0); compiler auto-vectorises this loop.
-        for (size_t i = 0; i < num_rows; ++i) {
-            selected[i] = static_cast<uint8_t>(selected[i] & !nulls[i]);
+        if (nullable_column->has_null()) {
+            auto nulls = nullable_column->null_column_data().data();
+            // NOTE(zc): Must use uint8_t* to enable auto-vectorized.
+            auto selected = sel_vec.data();
+            size_t num_rows = sel_vec.size();
+            // we treat null(1) as false(0); compiler auto-vectorises this loop.
+            for (size_t i = 0; i < num_rows; ++i) {
+                selected[i] = static_cast<uint8_t>((selected[i] != 0) & !nulls[i]);
+            }
         }
         return sel_vec;
     } else {
@@ -109,20 +111,18 @@ void ColumnHelper::merge_filters(const Columns& columns, Filter* __restrict filt
 }
 
 void ColumnHelper::mark_binary_columns(const ColumnPtr& column, const TypeDescriptor& type) {
+    // A const-null column carries no binary data (its data column may not be a BinaryColumn).
+    if (column->only_null()) {
+        return;
+    }
     const Column* data_column = get_data_column(column);
 
     switch (type.type) {
     case TYPE_BINARY:
     case TYPE_VARBINARY: {
-        if (data_column->is_binary()) {
-            auto* binary_column = const_cast<BinaryColumn*>(down_cast<const BinaryColumn*>(data_column));
-            binary_column->set_is_binary_type(true);
-        } else {
-            DCHECK(data_column->is_large_binary());
-            auto* large_binary_column =
-                    const_cast<LargeBinaryColumn*>(down_cast<const LargeBinaryColumn*>(data_column));
-            large_binary_column->set_is_binary_type(true);
-        }
+        DCHECK(data_column->is_binary());
+        auto* binary_column = const_cast<BinaryColumn*>(down_cast<const BinaryColumn*>(data_column));
+        binary_column->set_is_binary_type(true);
         break;
     }
     case TYPE_STRUCT: {
@@ -314,10 +314,7 @@ public:
     Status do_visit(FixedLengthColumnBase<T>* column) {
         return Status::OK();
     }
-    template <typename T>
-    Status do_visit(BinaryColumnBase<T>* column) {
-        return Status::OK();
-    }
+    Status do_visit(BinaryColumn* column) { return Status::OK(); }
 };
 
 Status ColumnHelper::update_nested_has_null(Column* column) {
@@ -425,6 +422,8 @@ MutableColumnPtr ColumnHelper::create_column(const TypeDescriptor& type_desc, bo
 struct ColumnBuilder {
     template <LogicalType ltype>
     MutableColumnPtr operator()(const TypeDescriptor& type_desc, size_t size) {
+        // ARRAY/MAP/STRUCT are built recursively from type_desc.children by the caller and never
+        // reach this dispatch; getting here with one means the caller lost the children.
         if constexpr (ltype == TYPE_UNKNOWN || ltype == TYPE_NULL || ltype == TYPE_BINARY || ltype == TYPE_DECIMAL ||
                       lt_is_collection<ltype>) {
             LOG(FATAL) << "Unsupported column type" << ltype;
@@ -510,12 +509,14 @@ std::pair<bool, size_t> ColumnHelper::num_packed_rows(const Columns& columns) {
         return {false, 0};
     }
 
-    bool all_const = is_all_const(columns);
-    if (!all_const) {
-        return {all_const, columns[0]->size()};
+    // A const column may report size 1 for a chunk of N rows (it is resized only where ExprContext::evaluate
+    // returns it), so take the row count from a non-const column: those always have all N rows.
+    for (const auto& column : columns) {
+        if (!column->is_constant()) {
+            return {false, column->size()};
+        }
     }
-
-    return {all_const, 1};
+    return {true, 1};
 }
 
 std::pair<bool, size_t> ColumnHelper::num_packed_rows(const Column* column) {

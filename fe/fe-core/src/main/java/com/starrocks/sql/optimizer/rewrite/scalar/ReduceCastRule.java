@@ -83,13 +83,15 @@ public class ReduceCastRule extends TopDownScalarOperatorRewriteRule {
             }
         }
 
-        // remove same type cast
+        // Remove same type casts, except explicit bounded CHAR casts: declared string lengths are not
+        // runtime bounds (e.g. VARCHAR(N) casts preserve oversized values).
         if (operator.getType().isDecimalOfAnyVersion()) {
             if (operator.getType().getPrimitiveType().equals(operator.getChild(0).getType().getPrimitiveType())
                     && operator.getType().equals(operator.getChild(0).getType())) {
                 return inheritVarcharLengthAfterReduceCast(operator);
             }
-        } else if (operator.getType().matchesType(operator.getChild(0).getType())) {
+        } else if (operator.getType().matchesType(operator.getChild(0).getType())
+                && !operator.isTruncatingCharCast()) {
             return inheritVarcharLengthAfterReduceCast(operator);
         }
 
@@ -181,7 +183,12 @@ public class ReduceCastRule extends TopDownScalarOperatorRewriteRule {
 
     // float -> integral truncates; integral -> float and double -> float round.
     // e.g. cast(cast(100 / 3 as bigint) as varchar) must stay '33', not '33.333333333333336'
+    // x -> boolean maps every non-zero value to 1.
+    // e.g. cast(cast(2 as boolean) as int) must stay 1, not 2
     private static boolean isValueChangingCast(Type from, Type to) {
+        if (to.isBoolean()) {
+            return !from.isBoolean();
+        }
         if (from.isFloatingPointType()) {
             return !to.isFloatingPointType() || mantissaBits(from) > mantissaBits(to);
         }

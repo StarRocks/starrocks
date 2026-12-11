@@ -16,6 +16,7 @@ package com.starrocks.sql.optimizer.operator.scalar;
 
 import com.starrocks.common.util.DateUtils;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.expression.DecimalLiteral;
 import com.starrocks.sql.common.ErrorType;
@@ -45,9 +46,16 @@ import java.text.DecimalFormat;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
+import java.time.format.DateTimeParseException;
+import java.time.format.ResolverStyle;
+import java.time.temporal.ChronoField;
 import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Function;
@@ -92,6 +100,22 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
 
     private static final BigInteger MAX_LARGE_INT = new BigInteger("2").pow(127).subtract(BigInteger.ONE);
     private static final BigInteger MIN_LARGE_INT = new BigInteger("2").pow(128).multiply(BigInteger.valueOf(-1));
+
+    private static final DateTimeFormatter SQL_DATETIME_WITH_OFFSET_FORMATTER = new DateTimeFormatterBuilder()
+            .appendValue(ChronoField.YEAR, 4)
+            .appendPattern("-MM-dd HH:mm:ss")
+            .optionalStart()
+            .appendFraction(ChronoField.NANO_OF_SECOND, 1, 6, true)
+            .optionalEnd()
+            .appendOffset("+HH:MM", "+00:00")
+            .toFormatter(Locale.ROOT)
+            .withResolverStyle(ResolverStyle.STRICT);
+
+    private static final DateTimeFormatter SQL_DATE_WITH_UTC_FORMATTER = new DateTimeFormatterBuilder()
+            .appendValue(ChronoField.YEAR, 4)
+            .appendPattern("-MM-dd 'UTC'")
+            .toFormatter(Locale.ROOT)
+            .withResolverStyle(ResolverStyle.STRICT);
 
     private static void requiredValid(LocalDateTime dateTime) throws SemanticException {
         if (null == dateTime || dateTime.isBefore(MIN_DATETIME) || dateTime.isAfter(MAX_DATETIME)) {
@@ -416,7 +440,10 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
 
     @Override
     public int hashCodeSelf() {
-        return Objects.hash(value, type.getPrimitiveType(), isNull);
+        // equalsSelf matches CHAR and VARCHAR through matchesType(), so both hash as VARCHAR
+        PrimitiveType hashType = type.isStringType() ? PrimitiveType.VARCHAR : type.getPrimitiveType();
+        // deepHashCode hashes an array value (a binary value is a byte[]) by its contents
+        return Arrays.deepHashCode(new Object[] {value, hashType, isNull});
     }
 
     @Override
@@ -428,8 +455,9 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
             return false;
         }
         ConstantOperator that = (ConstantOperator) obj;
+        // deepEquals compares an array value (a binary value is a byte[]) by its contents
         return isNull == that.isNull &&
-                Objects.equals(value, that.value) &&
+                Objects.deepEquals(value, that.value) &&
                 type.matchesType(that.getType());
     }
 
@@ -474,18 +502,35 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
         } else if (t == PrimitiveType.LARGEINT) {
             return getLargeInt().compareTo(o.getLargeInt());
         } else if (t == PrimitiveType.FLOAT || t == PrimitiveType.TIME) {
-            return Double.compare(getDouble(), o.getDouble());
+            return compareDouble(getDouble(), o.getDouble());
         } else if (t == PrimitiveType.DOUBLE) {
-            return Double.compare(getDouble(), o.getDouble());
+            return compareDouble(getDouble(), o.getDouble());
         } else if (t == PrimitiveType.DATE || t == PrimitiveType.DATETIME) {
             return getDatetime().compareTo(o.getDatetime());
         } else if (t.isDecimalOfAnyVersion()) {
             return getDecimal().compareTo(o.getDecimal());
         } else if (t == PrimitiveType.CHAR || t == PrimitiveType.VARCHAR) {
             return getVarchar().compareTo(o.getVarchar());
+        } else if (t == PrimitiveType.BINARY || t == PrimitiveType.VARBINARY) {
+            // unsigned bytewise, a prefix first, as the BE compares the Slices
+            return Arrays.compareUnsigned(getBinary(), o.getBinary());
         }
 
         return -1;
+    }
+
+    // Compare two IEEE-754 values the way the BE does at runtime. Double.compare orders -0.0
+    // strictly below +0.0 and reports the two unequal, which makes the FE fold "-0.0 = 0.0" to
+    // false and "-0.0 < 0" to true -- the opposite of how the same value read from a column is
+    // evaluated (issue #80066). Treat any IEEE-equal pair (including -0.0 vs +0.0) as equal, and
+    // defer to Double.compare for everything else so NaN keeps a consistent total order. Like
+    // BigDecimal, this ordering is intentionally inconsistent with equals() for the -0.0/+0.0 pair.
+    private static int compareDouble(double left, double right) {
+        if (left == right) {
+            // true for -0.0 == +0.0 (and every other IEEE-equal pair); false when either is NaN.
+            return 0;
+        }
+        return Double.compare(left, right);
     }
 
     @Override
@@ -596,7 +641,16 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
                     res = ConstantOperator.createDatetime(dateTime, desc);
                 } else {
                     String dateStr = StringUtils.strip(childString, "\r\n\t ");
-                    LocalDateTime dateTime = DateUtils.parseStrictDateTime(dateStr);
+                    if (type.isNumericType() && !isNumericDateLiteral(dateStr)) {
+                        // The BE casts numbers with its numeric date rules, not the string parser
+                        // (e.g. 11111 -> 2001-11-11); fold only YYYYMMDD and YYYYMMDDHHMMSS, where both agree.
+                        return Optional.empty();
+                    }
+                    if (type.isStringType() && DateUtils.isDateWithBadTimeSeparatorLikeBE(childString)) {
+                        // The BE casts it to NULL; the zone-aware parsers below would accept e.g. a lowercase 't'.
+                        return Optional.empty();
+                    }
+                    LocalDateTime dateTime = parseDateTimeForCast(dateStr);
                     if (DateType.DATE.equals(desc)) {
                         dateTime = dateTime.truncatedTo(ChronoUnit.DAYS);
                     }
@@ -621,7 +675,7 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
                 }
 
             } else if (desc.isChar() || desc.isVarchar()) {
-                res =  ConstantOperator.createChar(childString, desc);
+                res = ConstantOperator.createChar(childString, desc);
             } else if (desc.isScalarType(PrimitiveType.BINARY) || desc.isScalarType(PrimitiveType.VARBINARY)) {
                 res = ConstantOperator.createBinary(childString.getBytes(), desc);
             }
@@ -630,6 +684,40 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
         }
 
         return Optional.ofNullable(res);
+    }
+
+    private static boolean isNumericDateLiteral(String str) {
+        return (str.length() == 8 || str.length() == 14) && str.chars().allMatch(c -> c >= '0' && c <= '9');
+    }
+
+    private static LocalDateTime parseDateTimeForCast(String dateStr) {
+        try {
+            return DateUtils.parseStrictDateTime(dateStr);
+        } catch (DateTimeParseException e) {
+            return parseDateTimeWithOffsetForCast(dateStr);
+        }
+    }
+
+    private static LocalDateTime parseDateTimeWithOffsetForCast(String dateStr) {
+        // The BE string cast preserves wall-clock fields and ignores the numeric offset. Only add
+        // SQL space-separated numeric-offset and UTC forms here; retain the existing ISO/T behavior.
+        // Limit fractions to microseconds so folding cannot introduce precision the BE does not keep.
+        // Date-only UTC is midnight in wall-clock fields, not an instant converted in the JVM zone.
+        // Keep its strict format separate: making the datetime fields optional would accept new forms.
+        LocalDateTime dateTime;
+        if (dateStr.length() == 14 && dateStr.endsWith(" UTC")) {
+            dateTime = LocalDate.parse(dateStr, SQL_DATE_WITH_UTC_FORMATTER).atStartOfDay();
+        } else {
+            // UTC is a fixed zero offset. Validate the entire datetime prefix; do not accept other zones.
+            String value = dateStr.endsWith(" UTC")
+                    ? dateStr.substring(0, dateStr.length() - " UTC".length()) + "+00:00" : dateStr;
+            dateTime = OffsetDateTime.parse(value, SQL_DATETIME_WITH_OFFSET_FORMATTER).toLocalDateTime();
+        }
+        // Java treats year zero as a leap year, while the BE parser does not. Leave it to the BE.
+        if (dateTime.getYear() < 1 || dateTime.getYear() > 9999) {
+            throw new DateTimeParseException("Year outside supported cast range", dateStr, 0);
+        }
+        return dateTime;
     }
 
     /**
@@ -642,8 +730,8 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
      * <p>
      * The BE implements binary -> string as a raw passthrough of the underlying column
      * (VectorizedCastToStringExpr in be/src/exprs/cast_expr_tpl.hpp: VARBINARY and VARCHAR share the same
-     * physical BinaryColumn, so the cast is the identity, with neither hex encoding nor length truncation).
-     * FE folding has to produce exactly the same bytes.
+     * physical BinaryColumn, so type adaptation is the identity, with neither hex encoding nor length truncation).
+     * FE folding has to produce exactly the same bytes; explicit CHAR(N) truncation is applied afterwards.
      */
     private Optional<ConstantOperator> castBinaryTo(Type desc) {
         byte[] bytes = isNull() ? null : getBinary();
@@ -669,6 +757,50 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
 
         // The BE only supports casting a binary value to a string, so don't fold anything else either.
         return Optional.empty();
+    }
+
+    // Explicit SQL casts may truncate; generic type adaptation must preserve values for sink validation.
+    public Optional<ConstantOperator> castToExplicitly(Type desc) {
+        if (isNull()) {
+            return Optional.of(ConstantOperator.createNull(desc));
+        }
+        // The BE casts these strings to NULL. Fold only explicit casts: an implicit cast may be the
+        // sink adaptation of an INSERT, where the BE must see the failed cast to apply strict mode.
+        // Keep the cast when the SQL mode turns a failed date cast into an error.
+        if ((desc.isDate() || desc.isDatetime()) && type.isStringType() && !failedDateCastMustError()
+                && DateUtils.isDateWithBadTimeSeparatorLikeBE(getVarchar())) {
+            return Optional.of(ConstantOperator.createNull(desc));
+        }
+        Optional<ConstantOperator> result = castTo(desc);
+        if (!desc.isChar() || ((ScalarType) desc).getLength() < 0) {
+            return result;
+        }
+        int maxChars = ((ScalarType) desc).getLength();
+        return result.map(value -> value.isNull() ? value :
+                ConstantOperator.createChar(truncateToCodePoints(value.getVarchar(), maxChars), desc));
+    }
+
+    private static boolean failedDateCastMustError() {
+        ConnectContext ctx = ConnectContext.get();
+        return ctx != null && (ctx.getSessionVariable().getSqlMode()
+                & (SqlModeHelper.MODE_ALLOW_THROW_EXCEPTION | SqlModeHelper.MODE_FORBID_INVALID_DATE)) != 0;
+    }
+
+    // Truncate to the first maxChars Unicode code points (MySQL CHAR(N) semantics). ASCII fast paths first.
+    private static String truncateToCodePoints(String value, int maxChars) {
+        if (maxChars <= 0) {
+            return "";
+        }
+        if (value.length() <= maxChars) {
+            // UTF-16 length is an upper bound on the code-point count, so the value already fits.
+            return value;
+        }
+        int codePointCount = value.codePointCount(0, value.length());
+        if (codePointCount <= maxChars) {
+            return value;
+        }
+        int endIndex = value.offsetByCodePoints(0, maxChars);
+        return value.substring(0, endIndex);
     }
 
     public Optional<ConstantOperator> successor() {

@@ -19,25 +19,20 @@ import com.google.common.collect.Maps;
 import com.starrocks.common.Config;
 import com.starrocks.common.util.FrontendDaemon;
 import com.starrocks.common.util.ProfileManager;
-import com.starrocks.memory.estimate.ByteBufferEstimator;
 import com.starrocks.memory.estimate.Estimator;
-import com.starrocks.memory.estimate.StringEstimator;
 import com.starrocks.monitor.jvm.JvmStats;
 import com.starrocks.monitor.unit.ByteSizeValue;
 import com.starrocks.persist.gson.GsonUtils;
 import com.starrocks.qe.QeProcessorImpl;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.optimizer.statistics.CacheDictManager;
-import com.starrocks.sql.optimizer.statistics.CacheRelaxDictManager;
 import com.starrocks.sql.optimizer.statistics.CachedStatisticStorage;
 import com.starrocks.sql.optimizer.statistics.ColumnMinMaxMgr;
 import com.starrocks.sql.optimizer.statistics.IDictManager;
 import com.starrocks.sql.optimizer.statistics.IMinMaxStatsMgr;
-import com.starrocks.sql.optimizer.statistics.IRelaxDictManager;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.nio.ByteBuffer;
 import java.util.Map;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -65,8 +60,7 @@ public class MemoryUsageTracker extends FrontendDaemon {
     }
 
     private void initMemoryTracker() {
-        registerCustomEstimators();
-        registerShallowMemoryClasses();
+        Estimator.registerDefaultEstimators();
 
         GlobalStateMgr currentState = GlobalStateMgr.getCurrentState();
 
@@ -96,7 +90,6 @@ public class MemoryUsageTracker extends FrontendDaemon {
         if (currentState.getStatisticStorage() instanceof CachedStatisticStorage) {
             registerMemoryTracker("Statistics", (CachedStatisticStorage) currentState.getStatisticStorage());
         }
-        registerMemoryTracker("Statistics", (CacheRelaxDictManager) IRelaxDictManager.getInstance());
         registerMemoryTracker("Statistics", (ColumnMinMaxMgr) IMinMaxStatsMgr.internalInstance());
 
         QeProcessorImpl qeProcessor = QeProcessorImpl.INSTANCE;
@@ -295,22 +288,5 @@ public class MemoryUsageTracker extends FrontendDaemon {
         if (Config.memory_tracker_enable) {
             trackMemory();
         }
-    }
-
-    private void registerCustomEstimators() {
-        Estimator.registerCustomEstimator(String.class, new StringEstimator());
-        Estimator.registerCustomEstimator(ByteBuffer.class, new ByteBufferEstimator());
-        Estimator.registerCustomEstimator("java.nio.HeapByteBuffer", new ByteBufferEstimator());
-    }
-
-    private void registerShallowMemoryClasses() {
-        Estimator.registerShallowMemoryClass(Boolean.class);
-        Estimator.registerShallowMemoryClass(Byte.class);
-        Estimator.registerShallowMemoryClass(Character.class);
-        Estimator.registerShallowMemoryClass(Short.class);
-        Estimator.registerShallowMemoryClass(Integer.class);
-        Estimator.registerShallowMemoryClass(Long.class);
-        Estimator.registerShallowMemoryClass(Float.class);
-        Estimator.registerShallowMemoryClass(Double.class);
     }
 }

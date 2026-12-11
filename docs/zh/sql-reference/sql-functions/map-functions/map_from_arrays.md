@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
 description: "将两个 Array 数组组合成一个 Map，分别作为 Key 和 Value。"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # map_from_arrays
@@ -19,7 +20,7 @@ MAP map_from_arrays(ARRAY keys, ARRAY values)
 
 ## 参数说明
 
-- `keys`: 用于生成 MAP 中的 Key 值。`keys` 中的元素必须唯一。
+- `keys`: 用于生成 MAP 中的 Key 值。`keys` 中的元素必须唯一，且不能是 BITMAP、HLL 或 PERCENTILE 类型，也不能包含这些类型。
 - `values`: 用于生成 MAP 中的 Value 值.
 
 ## 返回值说明

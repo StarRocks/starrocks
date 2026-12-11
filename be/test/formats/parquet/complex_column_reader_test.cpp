@@ -16,21 +16,31 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
+#include <optional>
+#include <set>
+
 #include "base/testutil/assert.h"
 #include "column/array_column.h"
 #include "column/binary_column.h"
 #include "column/column_helper.h"
 #include "column/fixed_length_column.h"
-#include "column/global_dict/types_fwd_decl.h"
 #include "column/nullable_column.h"
 #include "column/variant_encoder.h"
+#include "column/variant_path_parser.h"
 #include "common/object_pool.h"
+#include "exprs/expr_executor.h"
+#include "exprs/expr_factory.h"
 #include "formats/parquet/column_reader_factory.h"
 #include "formats/parquet/metadata.h"
 #include "formats/parquet/scalar_column_reader.h"
 #include "formats/parquet/schema.h"
+#include "runtime/runtime_filter.h"
+#include "runtime/runtime_state.h"
+#include "storage_primitive/column_expr_predicate.h"
 #include "storage_primitive/column_predicate_factory.h"
 #include "storage_primitive/predicate_tree/predicate_tree_fwd.h"
+#include "testutil/exprs_test_helper.h"
 #include "types/type_descriptor.h"
 #include "types/type_info.h"
 #include "types/variant.h"
@@ -252,6 +262,25 @@ TEST(ParquetComplexColumnReaderTest, BuildVariantBindingArrayNullTypedHasBase) {
     ASSERT_TRUE(result->has_value());
 }
 
+// ARRAY node: typed column row is null and value_column holds a variant null (a JSON null at the array path).
+// The null is a value of the field and must be kept: its bytes equal VariantValue::kEmptyValue, which used to be
+// mistaken for "no value" and dropped the field from the rebuilt row.
+TEST(ParquetComplexColumnReaderTest, BuildVariantBindingArrayNullTypedVariantNullBase) {
+    auto base_row = parse_variant_json("null");
+    std::string metadata_raw(base_row.get_metadata().raw());
+
+    ShreddedFieldNode node = make_node("arr", ShreddedFieldNode::Kind::ARRAY);
+    node.typed_value_read_type =
+            std::make_unique<TypeDescriptor>(TypeDescriptor::from_logical_type(LogicalType::TYPE_ARRAY));
+    node.typed_value_column = make_null_binary_column();
+    node.value_column = make_variant_value_column("null");
+
+    auto result = VariantColumnReader::build_variant_binding_from_node(0, node, metadata_raw);
+    ASSERT_TRUE(result.ok()) << result.status().to_string();
+    ASSERT_TRUE(result->has_value());
+    EXPECT_EQ("null", (*result)->to_json().value());
+}
+
 // ARRAY node: typed column row is null, no value_column → nullopt  (line 826)
 TEST(ParquetComplexColumnReaderTest, BuildVariantBindingArrayNullTypedNoBase) {
     ShreddedFieldNode node = make_node("arr", ShreddedFieldNode::Kind::ARRAY);
@@ -398,7 +427,7 @@ TEST(ParquetComplexColumnReaderTest, BuildVariantBindingArrayScalarChildEncodeFa
 
     ShreddedFieldNode node = make_node("arr", ShreddedFieldNode::Kind::ARRAY);
     TypeDescriptor arr_type = TypeDescriptor::from_logical_type(LogicalType::TYPE_ARRAY);
-    arr_type.children.push_back(TypeDescriptor::from_logical_type(LogicalType::TYPE_INT));
+    arr_type.children.push_back(TYPE_INT_DESC);
     node.typed_value_read_type = std::make_unique<TypeDescriptor>(arr_type);
     node.typed_value_column = make_typed_array_column(DatumArray{Datum(int32_t(1))});
     node.children.emplace_back(std::move(scalar_child));
@@ -421,7 +450,7 @@ TEST(ParquetComplexColumnReaderTest, BuildVariantBindingArrayNoneChildWithGrandc
 
     ShreddedFieldNode node = make_node("arr", ShreddedFieldNode::Kind::ARRAY);
     TypeDescriptor arr_type = TypeDescriptor::from_logical_type(LogicalType::TYPE_ARRAY);
-    arr_type.children.push_back(TypeDescriptor::from_logical_type(LogicalType::TYPE_INT));
+    arr_type.children.push_back(TYPE_INT_DESC);
     node.typed_value_read_type = std::make_unique<TypeDescriptor>(arr_type);
     node.typed_value_column = make_typed_array_column(DatumArray{Datum(int32_t(1))});
     node.children.emplace_back(std::move(child));
@@ -518,7 +547,7 @@ static StatusOr<std::unique_ptr<ColumnReader>> make_shredded_variant_reader(
 
     root_field = ParquetField();
     root_field.name = "data";
-    root_field.type = ColumnType::STRUCT;
+    root_field.type = ColumnType::VARIANT;
     root_field.children = {meta_f, val_f, tv_struct};
 
     for (int i = 0; i <= 3; ++i) {
@@ -549,7 +578,8 @@ static StatusOr<std::unique_ptr<ColumnReader>> make_shredded_variant_reader(
 }
 
 static StatusOr<std::unique_ptr<ColumnReader>> make_shredded_variant_reader_with_commit_operation_hint(
-        tparquet::RowGroup& rg, ColumnReaderOptions& opts, ParquetField& root_field) {
+        tparquet::RowGroup& rg, ColumnReaderOptions& opts, ParquetField& root_field, bool null_only = false,
+        std::optional<int64_t> metadata_null_count = std::nullopt) {
     auto scalar_field = [](std::string name, tparquet::Type::type physical_type, int column_index) {
         ParquetField field;
         field.name = std::move(name);
@@ -601,7 +631,7 @@ static StatusOr<std::unique_ptr<ColumnReader>> make_shredded_variant_reader_with
 
     root_field = ParquetField();
     root_field.name = "data";
-    root_field.type = ColumnType::STRUCT;
+    root_field.type = ColumnType::VARIANT;
     root_field.children = {meta_f, val_f, tv_struct};
 
     for (int i = 0; i <= 8; ++i) {
@@ -612,14 +642,70 @@ static StatusOr<std::unique_ptr<ColumnReader>> make_shredded_variant_reader_with
                                             : (i == 6 || i == 8) ? tparquet::Type::INT32 : tparquet::Type::BYTE_ARRAY);
         chunk.meta_data.data_page_offset = i * 10;
         chunk.meta_data.total_compressed_size = 1;
+        if (i == 0 && metadata_null_count.has_value()) {
+            tparquet::Statistics stats;
+            stats.__set_null_count(*metadata_null_count);
+            chunk.meta_data.__set_statistics(stats);
+        }
         rg.columns.emplace_back(std::move(chunk));
     }
     rg.__set_num_rows(5);
     opts.row_group_meta = &rg;
 
     VariantShreddedReadHints hints;
-    RETURN_IF_ERROR(hints.add_path("commit.operation"));
+    if (null_only) {
+        hints.null_only = true;
+    } else {
+        RETURN_IF_ERROR(hints.add_path("commit.operation"));
+    }
     return ColumnReaderFactory::create_variant_column_reader(opts, &root_field, hints);
+}
+
+static std::vector<int64_t> collect_io_range_offsets(ColumnReader* reader) {
+    std::vector<SharedBufferedInputStream::IORange> ranges;
+    int64_t end_offset = 0;
+    reader->collect_column_io_range(&ranges, &end_offset, ColumnIOType::PAGES, true);
+    std::vector<int64_t> offsets;
+    offsets.reserve(ranges.size());
+    for (const auto& range : ranges) {
+        offsets.push_back(range.offset);
+    }
+    return offsets;
+}
+
+// `v IS [NOT] NULL`: only the metadata column (it carries the outer null mask) is read.
+TEST(VariantShreddedPruningTest, NullOnlyCollectIORangeReadsMetadataOnly) {
+    tparquet::RowGroup rg;
+    ColumnReaderOptions opts;
+    ParquetField root_field;
+    ASSIGN_OR_ABORT(auto reader,
+                    make_shredded_variant_reader_with_commit_operation_hint(rg, opts, root_field, true, 2));
+    EXPECT_EQ(std::vector<int64_t>{0}, collect_io_range_offsets(reader.get()));
+}
+
+// Without null_count statistics the null mask still has to be read.
+TEST(VariantShreddedPruningTest, NullOnlyCollectIORangeWithoutStatsReadsMetadata) {
+    tparquet::RowGroup rg;
+    ColumnReaderOptions opts;
+    ParquetField root_field;
+    ASSIGN_OR_ABORT(auto reader, make_shredded_variant_reader_with_commit_operation_hint(rg, opts, root_field, true));
+    EXPECT_EQ(std::vector<int64_t>{0}, collect_io_range_offsets(reader.get()));
+}
+
+// null_count == 0 on the metadata column: no row is null, nothing is read, and read_range fills an all
+// non-null mask over placeholder rows.
+TEST(VariantShreddedPruningTest, NullOnlyNoNullReadsNothing) {
+    tparquet::RowGroup rg;
+    ColumnReaderOptions opts;
+    ParquetField root_field;
+    ASSIGN_OR_ABORT(auto reader,
+                    make_shredded_variant_reader_with_commit_operation_hint(rg, opts, root_field, true, 0));
+    EXPECT_TRUE(collect_io_range_offsets(reader.get()).empty());
+
+    ColumnPtr dst = NullableColumn::create(VariantColumn::create(), NullColumn::create());
+    ASSERT_OK(reader->read_range(Range<uint64_t>(0, 5), nullptr, dst));
+    ASSERT_EQ(5u, dst->size());
+    EXPECT_FALSE(dst->has_null());
 }
 
 TEST(VariantShreddedPruningTest, CollectIORangeSkipsUnrequestedSiblings) {
@@ -690,7 +776,7 @@ static StatusOr<std::unique_ptr<ColumnReader>> make_shredded_decimal_variant_rea
 
     root_field = ParquetField();
     root_field.name = "data";
-    root_field.type = ColumnType::STRUCT;
+    root_field.type = ColumnType::VARIANT;
     root_field.children = {meta_f, val_f, tv_struct};
 
     for (int i = 0; i <= 3; ++i) {
@@ -793,7 +879,7 @@ TEST(VariantZoneMapTest, VariantVirtualZoneMapReaderNoOpApis) {
 
     ASSERT_OK(zm_reader.prepare());
 
-    ColumnPtr dst = ColumnHelper::create_column(TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT), true);
+    ColumnPtr dst = ColumnHelper::create_column(TYPE_BIGINT_DESC, true);
     auto st = zm_reader.read_range(Range<uint64_t>(0, 1), nullptr, dst);
     ASSERT_TRUE(st.is_not_supported());
 
@@ -904,6 +990,140 @@ TEST(VariantZoneMapTest, ZoneMapReaderDoesNotFilterWhenPredicateInStatRange) {
     EXPECT_FALSE(result.value()); // row group should NOT be filtered
 }
 
+// A shredded string leaf "name" (BYTE_ARRAY, STRING) whose statistics are [min_value, max_value], with no nulls.
+static StatusOr<std::unique_ptr<ColumnReader>> make_shredded_string_reader(tparquet::RowGroup& rg,
+                                                                           ColumnReaderOptions& opts,
+                                                                           ParquetField& root_field,
+                                                                           const std::string& min_value,
+                                                                           const std::string& max_value) {
+    auto binary_field = [](const char* name, int index) {
+        ParquetField field;
+        field.name = name;
+        field.type = ColumnType::SCALAR;
+        field.physical_type = tparquet::Type::BYTE_ARRAY;
+        field.physical_column_index = index;
+        return field;
+    };
+    ParquetField typed_f = binary_field("typed_value", 3);
+    {
+        tparquet::LogicalType logical_type;
+        logical_type.__set_STRING(tparquet::StringType());
+        typed_f.schema_element.__set_logicalType(logical_type);
+    }
+    ParquetField name_node;
+    name_node.name = "name";
+    name_node.type = ColumnType::STRUCT;
+    name_node.children = {binary_field("value", 2), typed_f};
+    ParquetField tv_struct;
+    tv_struct.name = "typed_value";
+    tv_struct.type = ColumnType::STRUCT;
+    tv_struct.children = {name_node};
+    root_field = ParquetField();
+    root_field.name = "data";
+    root_field.type = ColumnType::VARIANT;
+    root_field.children = {binary_field("metadata", 0), binary_field("value", 1), tv_struct};
+
+    for (int i = 0; i <= 3; ++i) {
+        tparquet::ColumnChunk chunk;
+        chunk.__set_file_path("col" + std::to_string(i));
+        chunk.file_offset = 0;
+        chunk.meta_data.data_page_offset = 4;
+        chunk.meta_data.__set_type(tparquet::Type::BYTE_ARRAY);
+        tparquet::Statistics stats;
+        stats.__set_null_count(i == 3 ? 0 : 5); // the fallback value of the leaf is null in every row
+        if (i == 3) {
+            stats.__set_min_value(min_value);
+            stats.__set_max_value(max_value);
+        }
+        chunk.meta_data.__set_statistics(stats);
+        rg.columns.emplace_back(std::move(chunk));
+    }
+    rg.__set_num_rows(5);
+    opts.row_group_meta = &rg;
+    return ColumnReaderFactory::create(opts, &root_field, TypeDescriptor::from_logical_type(LogicalType::TYPE_VARIANT));
+}
+
+// `name LIKE pattern` as the expression predicate the planner passes, on a string leaf with statistics
+// ["banana", "cherry"]: a pattern with a literal prefix skips the row group when no string with that prefix is in the
+// range; a pattern without one reads it.
+TEST(VariantZoneMapTest, ZoneMapReaderSkipsByLikePrefix) {
+    struct Case {
+        std::string pattern;
+        bool expect_skip;
+        std::string min_value = "banana";
+        std::string max_value = "cherry";
+    };
+    const std::vector<Case> cases = {
+            {"almond%", true},  // before the minimum
+            {"d%", true},       // after the maximum
+            {"cz%", true},      // just after the maximum
+            {"b%", false},      // overlaps
+            {"banana%", false}, // the minimum
+            {"c_", false},      // the prefix "c" overlaps
+            {"cherry", false},  // no wildcard: the maximum itself
+            {"cherryx", true},  // no wildcard: after the maximum
+            {"ban\\%%", true},  // an escaped percent sign: the prefix is "ban%", which sorts before "banana"
+            {"%ana", false},    // no literal prefix
+            {"_anana", false},  // no literal prefix
+            // the LIKE evaluation drops a dangling escape, so "cherry\\" matches "cherry": no range is derived
+            {"cherry\\", false},
+            // a NUL ends the compiled pattern, so "ban\0_%" matches "banana": no range is derived
+            {std::string("ban\0_%", 6), false},
+            // `$` of the compiled pattern also matches before a trailing newline, so "a" matches "a\n": a pattern without a
+            // wildcard is restated as the prefix range, not as an equality
+            {"a", false, "a\n", "a\n"},
+            {"a", false, "a\n", "b"},
+            {"a", true, "b", "c"},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.pattern);
+        RuntimeState state{TQueryGlobals()};
+        ObjectPool pool;
+        const SlotDescriptor* slot = pool.add(new SlotDescriptor(1, "name", TYPE_VARCHAR_DESC));
+
+        TFunction function;
+        TFunctionName function_name;
+        function_name.__set_function_name("like");
+        function.__set_name(function_name);
+        function.__set_binary_type(TFunctionBinaryType::BUILTIN);
+        function.__set_fid(60010);
+        function.__set_has_var_args(false);
+        function.__set_arg_types({gen_type_desc(TPrimitiveType::VARCHAR), gen_type_desc(TPrimitiveType::VARCHAR)});
+        function.__set_ret_type(gen_type_desc(TPrimitiveType::BOOLEAN));
+        TExprNode like_node;
+        like_node.node_type = TExprNodeType::FUNCTION_CALL;
+        like_node.num_children = 2;
+        like_node.type = gen_type_desc(TPrimitiveType::BOOLEAN);
+        like_node.__set_fn(function);
+        TExprNode slot_ref = ExprsTestHelper::create_slot_expr_node_t<TYPE_VARCHAR>(0, slot->id(), true);
+        TExprNode literal = ExprsTestHelper::create_literal<TYPE_VARCHAR, std::string>(c.pattern, false);
+        TExpr expr;
+        expr.nodes = {like_node, slot_ref, literal};
+        std::vector<ExprContext*> conjunct_ctxs;
+        ASSERT_OK(ExprFactory::create_expr_trees(&pool, {expr}, &conjunct_ctxs, nullptr));
+        ASSERT_OK(ExprExecutor::prepare(conjunct_ctxs, &state));
+        ASSERT_OK(ExprExecutor::open(conjunct_ctxs, &state));
+        TypeInfoPtr type = get_type_info(TYPE_VARCHAR_DESC);
+        ASSIGN_OR_ABORT(auto* predicate,
+                        ColumnExprPredicate::make_column_expr_predicate(type, 0, &state, conjunct_ctxs[0], slot));
+        pool.add(predicate);
+
+        auto file_meta = make_minimal_file_meta();
+        ASSERT_NE(file_meta, nullptr);
+        tparquet::RowGroup rg;
+        ColumnReaderOptions opts;
+        opts.file_meta_data = file_meta.get();
+        ParquetField root_field;
+        ASSIGN_OR_ABORT(auto reader, make_shredded_string_reader(rg, opts, root_field, c.min_value, c.max_value));
+        auto* vr = down_cast<VariantColumnReader*>(reader.get());
+        VariantVirtualZoneMapReader zm_reader(vr, *VariantPathParser::parse_shredded_path(std::string_view("name")),
+                                              TYPE_VARCHAR_DESC);
+        auto result = zm_reader.row_group_zone_map_filter({predicate}, CompoundNodeType::AND, 0, 5);
+        ASSERT_OK(result);
+        EXPECT_EQ(c.expect_skip, result.value());
+    }
+}
+
 TEST(VariantZoneMapTest, ZoneMapReaderDelegatesPredicatesWhenTypesMatch) {
     auto file_meta = make_minimal_file_meta();
     ASSERT_NE(file_meta, nullptr);
@@ -919,7 +1139,7 @@ TEST(VariantZoneMapTest, ZoneMapReaderDelegatesPredicatesWhenTypesMatch) {
 
     auto path = VariantPathParser::parse_shredded_path(std::string_view("age"));
     ASSERT_OK(path);
-    VariantVirtualZoneMapReader zm_reader(vr, *path, TypeDescriptor::from_logical_type(LogicalType::TYPE_INT));
+    VariantVirtualZoneMapReader zm_reader(vr, *path, TYPE_INT_DESC);
 
     ObjectPool pool;
     TypeInfoPtr ti = get_type_info(LogicalType::TYPE_INT);
@@ -989,7 +1209,7 @@ TEST(VariantZoneMapTest, ZoneMapReaderSkipsDecimalToBigintPredicateDelegation) {
 
     auto path = VariantPathParser::parse_shredded_path(std::string_view("price"));
     ASSERT_OK(path);
-    VariantVirtualZoneMapReader zm_reader(vr, *path, TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT));
+    VariantVirtualZoneMapReader zm_reader(vr, *path, TYPE_BIGINT_DESC);
 
     ObjectPool pool;
     TypeInfoPtr ti = get_type_info(LogicalType::TYPE_BIGINT);
@@ -1004,6 +1224,420 @@ TEST(VariantZoneMapTest, ZoneMapReaderSkipsDecimalToBigintPredicateDelegation) {
     auto row_group_result = zm_reader.row_group_zone_map_filter({pred}, CompoundNodeType::AND, 0, 5);
     ASSERT_OK(row_group_result);
     EXPECT_FALSE(row_group_result.value());
+}
+
+// Writers shred small integers in a narrow type; a BIGINT virtual slot (get_variant_int) still uses the INT32 leaf
+// statistics [20,24] when every literal fits INT32.
+TEST(VariantZoneMapTest, ZoneMapReaderDelegatesBigintPredicateToNarrowerIntegerLeaf) {
+    auto file_meta = make_minimal_file_meta();
+    ASSERT_NE(file_meta, nullptr);
+
+    tparquet::RowGroup rg;
+    ColumnReaderOptions opts;
+    opts.file_meta_data = file_meta.get();
+    ParquetField root_field;
+    ASSIGN_OR_ABORT(auto reader,
+                    make_shredded_variant_reader(rg, opts, root_field, /*stats_on_age_chunk=*/true,
+                                                 /*age_value_all_null=*/false, /*include_age_value=*/false));
+    auto* vr = down_cast<VariantColumnReader*>(reader.get());
+
+    auto path = VariantPathParser::parse_shredded_path(std::string_view("age"));
+    ASSERT_OK(path);
+    VariantVirtualZoneMapReader zm_reader(vr, *path, TYPE_BIGINT_DESC);
+
+    ObjectPool pool;
+    TypeInfoPtr ti = get_type_info(LogicalType::TYPE_BIGINT);
+    const auto filtered = [&](const ColumnPredicate* pred) {
+        auto result = zm_reader.row_group_zone_map_filter({pred}, CompoundNodeType::AND, 0, 5);
+        EXPECT_TRUE(result.ok()) << result.status();
+        return result.value_or(false);
+    };
+    EXPECT_TRUE(filtered(pool.add(new_column_gt_predicate_from_datum(ti, 0, Datum(int64_t(100))))));
+    EXPECT_FALSE(filtered(pool.add(new_column_gt_predicate_from_datum(ti, 0, Datum(int64_t(10))))));
+    EXPECT_TRUE(filtered(pool.add(new_column_eq_predicate_from_datum(ti, 0, Datum(int64_t(25))))));
+    EXPECT_FALSE(filtered(pool.add(new_column_eq_predicate_from_datum(ti, 0, Datum(int64_t(22))))));
+    EXPECT_TRUE(
+            filtered(pool.add(new_column_in_predicate_from_datum(ti, 0, {Datum(int64_t(100)), Datum(int64_t(200))}))));
+    EXPECT_FALSE(
+            filtered(pool.add(new_column_in_predicate_from_datum(ti, 0, {Datum(int64_t(100)), Datum(int64_t(21))}))));
+}
+
+// A literal outside the INT32 leaf range would wrap when converted to the leaf type: 2^32 + 20 becomes 20, and
+// "age < 20" would wrongly skip a row group whose every row satisfies "age < 2^32 + 20". Such predicates must not be
+// delegated.
+TEST(VariantZoneMapTest, ZoneMapReaderSkipsBigintPredicateWhoseLiteralDoesNotFitLeaf) {
+    auto file_meta = make_minimal_file_meta();
+    ASSERT_NE(file_meta, nullptr);
+
+    tparquet::RowGroup rg;
+    ColumnReaderOptions opts;
+    opts.file_meta_data = file_meta.get();
+    ParquetField root_field;
+    ASSIGN_OR_ABORT(auto reader,
+                    make_shredded_variant_reader(rg, opts, root_field, /*stats_on_age_chunk=*/true,
+                                                 /*age_value_all_null=*/false, /*include_age_value=*/false));
+    auto* vr = down_cast<VariantColumnReader*>(reader.get());
+
+    auto path = VariantPathParser::parse_shredded_path(std::string_view("age"));
+    ASSERT_OK(path);
+    VariantVirtualZoneMapReader zm_reader(vr, *path, TYPE_BIGINT_DESC);
+
+    ObjectPool pool;
+    TypeInfoPtr ti = get_type_info(LogicalType::TYPE_BIGINT);
+    const int64_t wraps_to_20 = (int64_t(1) << 32) + 20;
+    for (const ColumnPredicate* pred :
+         {static_cast<const ColumnPredicate*>(pool.add(new_column_lt_predicate_from_datum(ti, 0, Datum(wraps_to_20)))),
+          static_cast<const ColumnPredicate*>(
+                  pool.add(new_column_in_predicate_from_datum(ti, 0, {Datum(int64_t(100)), Datum(wraps_to_20)})))}) {
+        const ColumnReader* leaf_reader = nullptr;
+        std::vector<const ColumnPredicate*> rewritten_predicates;
+        EXPECT_FALSE(zm_reader._prepare_delegate_predicates({pred}, &pool, 5, &leaf_reader, &rewritten_predicates));
+        auto result = zm_reader.row_group_zone_map_filter({pred}, CompoundNodeType::AND, 0, 5);
+        ASSERT_OK(result);
+        EXPECT_FALSE(result.value());
+    }
+}
+
+// A runtime bitset filter on the BIGINT virtual slot is an index-only IN: its convert_to() supports only BIGINT and
+// its values() walks every integer between its min and max. It must stay off the integer widening path, both for a
+// value inside the INT32 leaf statistics [20,24] and for a bitset ending at INT64_MAX, where enumerating would
+// overflow.
+TEST(VariantZoneMapTest, ZoneMapReaderSkipsRuntimeBitsetPredicateAcrossIntegerWidening) {
+    auto file_meta = make_minimal_file_meta();
+    ASSERT_NE(file_meta, nullptr);
+
+    tparquet::RowGroup rg;
+    ColumnReaderOptions opts;
+    opts.file_meta_data = file_meta.get();
+    ParquetField root_field;
+    ASSIGN_OR_ABORT(auto reader,
+                    make_shredded_variant_reader(rg, opts, root_field, /*stats_on_age_chunk=*/true,
+                                                 /*age_value_all_null=*/false, /*include_age_value=*/false));
+    auto* vr = down_cast<VariantColumnReader*>(reader.get());
+
+    auto path = VariantPathParser::parse_shredded_path(std::string_view("age"));
+    ASSERT_OK(path);
+    VariantVirtualZoneMapReader zm_reader(vr, *path, TYPE_BIGINT_DESC);
+
+    ObjectPool pool;
+    TypeInfoPtr ti = get_type_info(LogicalType::TYPE_BIGINT);
+    const auto make_bitset_pred = [&](int64_t min_value, int64_t max_value, const std::vector<int64_t>& values) {
+        Bitset<TYPE_BIGINT> bitset;
+        bitset.set_min_max(min_value, max_value);
+        bitset.init();
+        for (int64_t value : values) {
+            bitset.insert(value);
+        }
+        ColumnPredicate* pred = pool.add(new_bitset_in_predicate(ti, 0, bitset));
+        pred->set_index_filter_only(true);
+        return static_cast<const ColumnPredicate*>(pred);
+    };
+    const int64_t max = std::numeric_limits<int64_t>::max();
+    for (const ColumnPredicate* pred : {make_bitset_pred(21, 21, {21}), make_bitset_pred(max, max, {max})}) {
+        ASSERT_EQ(PredicateType::kInList, pred->type());
+        const ColumnReader* leaf_reader = nullptr;
+        std::vector<const ColumnPredicate*> rewritten_predicates;
+        EXPECT_FALSE(zm_reader._prepare_delegate_predicates({pred}, &pool, 5, &leaf_reader, &rewritten_predicates));
+        auto result = zm_reader.row_group_zone_map_filter({pred}, CompoundNodeType::AND, 0, 5);
+        ASSERT_OK(result);
+        EXPECT_FALSE(result.value());
+    }
+}
+
+// Same layout as make_shredded_variant_reader, but the shredded leaf `age` is a DECIMAL(precision, scale) stored in an INT32
+// (precision <= 9) or an INT64, with statistics [stats_min, stats_max] on the unscaled values.
+static StatusOr<std::unique_ptr<ColumnReader>> make_shredded_decimal_variant_reader(
+        tparquet::RowGroup& rg, ColumnReaderOptions& opts, ParquetField& root_field, int precision, int scale,
+        int64_t stats_min, int64_t stats_max) {
+    const bool wide = precision > 9;
+    const tparquet::Type::type physical = wide ? tparquet::Type::INT64 : tparquet::Type::INT32;
+    auto scalar = [](const char* name, tparquet::Type::type type, int column_index) {
+        ParquetField field;
+        field.name = name;
+        field.type = ColumnType::SCALAR;
+        field.physical_type = type;
+        field.physical_column_index = column_index;
+        return field;
+    };
+    ParquetField meta_f = scalar("metadata", tparquet::Type::BYTE_ARRAY, 0);
+    ParquetField val_f = scalar("value", tparquet::Type::BYTE_ARRAY, 1);
+    ParquetField age_typed_f = scalar("typed_value", physical, 3);
+    {
+        tparquet::DecimalType decimal_type;
+        decimal_type.__set_scale(scale);
+        decimal_type.__set_precision(precision);
+        tparquet::LogicalType logical_type;
+        logical_type.__set_DECIMAL(decimal_type);
+        age_typed_f.schema_element.__set_logicalType(logical_type);
+        age_typed_f.schema_element.__set_scale(scale);
+        age_typed_f.schema_element.__set_precision(precision);
+        age_typed_f.precision = precision;
+        age_typed_f.scale = scale;
+    }
+    ParquetField age_node;
+    age_node.name = "age";
+    age_node.type = ColumnType::STRUCT;
+    age_node.children = {age_typed_f};
+    ParquetField tv_struct;
+    tv_struct.name = "typed_value";
+    tv_struct.type = ColumnType::STRUCT;
+    tv_struct.children = {age_node};
+    root_field = ParquetField();
+    root_field.name = "data";
+    root_field.type = ColumnType::VARIANT;
+    root_field.children = {meta_f, val_f, tv_struct};
+
+    for (int i = 0; i <= 3; ++i) {
+        tparquet::ColumnChunk chunk;
+        chunk.__set_file_path("col" + std::to_string(i));
+        chunk.file_offset = 0;
+        chunk.meta_data.data_page_offset = 4;
+        chunk.meta_data.__set_type(i == 3 ? physical : tparquet::Type::BYTE_ARRAY);
+        if (i == 3) {
+            tparquet::Statistics stats;
+            stats.__set_null_count(0);
+            auto bytes = [&](int64_t value) {
+                return wide ? std::string(reinterpret_cast<const char*>(&value), sizeof(int64_t))
+                            : std::string(reinterpret_cast<const char*>(&(const int32_t&)(int32_t)value),
+                                          sizeof(int32_t));
+            };
+            stats.__set_min_value(bytes(stats_min));
+            stats.__set_max_value(bytes(stats_max));
+            chunk.meta_data.__set_statistics(stats);
+        }
+        rg.columns.emplace_back(std::move(chunk));
+    }
+    rg.__set_num_rows(5);
+    opts.row_group_meta = &rg;
+    return ColumnReaderFactory::create(opts, &root_field, TypeDescriptor::from_logical_type(LogicalType::TYPE_VARIANT));
+}
+
+// Whether the zone-map filter skips a row group whose DECIMAL(leaf_precision, leaf_scale) leaf has unscaled statistics
+// [stats_min, stats_max], for the predicates built by `build` on the virtual type.
+static bool variant_zone_map_skips_over(
+        int leaf_precision, int leaf_scale, int64_t stats_min, int64_t stats_max, const TypeDescriptor& virtual_type,
+        const std::function<std::vector<const ColumnPredicate*>(ObjectPool*, const TypeInfoPtr&)>& build) {
+    auto file_meta = make_minimal_file_meta();
+    tparquet::RowGroup rg;
+    ColumnReaderOptions opts;
+    opts.file_meta_data = file_meta.get();
+    ParquetField root_field;
+    auto reader_or = make_shredded_decimal_variant_reader(rg, opts, root_field, leaf_precision, leaf_scale, stats_min,
+                                                          stats_max);
+    EXPECT_TRUE(reader_or.ok()) << reader_or.status().to_string();
+    if (!reader_or.ok()) return false;
+    auto* vr = down_cast<VariantColumnReader*>(reader_or.value().get());
+    VariantVirtualZoneMapReader zm_reader(vr, *VariantPathParser::parse_shredded_path(std::string_view("age")),
+                                          virtual_type);
+    ObjectPool pool;
+    auto result =
+            zm_reader.row_group_zone_map_filter(build(&pool, get_type_info(virtual_type)), CompoundNodeType::AND, 0, 5);
+    EXPECT_TRUE(result.ok());
+    return result.ok() && result.value();
+}
+
+// A DECIMAL(p2, s2) virtual column (CAST(variant_query(...) AS DECIMAL(p2, s2))) over a DECIMAL(p1, s1) shredded leaf. When s1 <= s2
+// the cast is exact; when s1 > s2 it rounds, and the engine's rounding mode is not assumed. For every comparison and a set
+// of operands (unscaled at s2, including ones outside the leaf's range), the row group is skipped exactly when no unscaled
+// leaf value of the statistics range satisfies the predicate under some rounding of the cast to the lower or the higher
+// neighbor. <> is never restated. A row group is therefore never wrongly skipped, and a clearly empty one is skipped.
+TEST(VariantZoneMapTest, ZoneMapReaderRestatesDecimalPredicatesOnTheDecimalLeaf) {
+    struct Case {
+        int leaf_precision;
+        int leaf_scale;
+        int64_t stats_min;
+        int64_t stats_max;
+        int virtual_precision;
+        int virtual_scale;
+    };
+    const std::vector<Case> cases = {
+            {9, 2, 2000, 2400, 12, 4},        // exact: 20.00 .. 24.00 as DECIMAL(12, 4)
+            {9, 2, 2000, 2400, 9, 2},         // not used: same type is the existing path, kept out below
+            {9, 3, 20000, 24999, 9, 2},       // rounds: 20.000 .. 24.999 as DECIMAL(9, 2)
+            {9, 3, 19995, 20004, 9, 2},       // rounds across a boundary
+            {9, 3, -5005, 5005, 12, 1},       // rounds to one digit, negative values
+            {9, 2, 725, 725, 18, 0},          // a constant 7.25 as DECIMAL(18, 0)
+            {18, 4, 1199250, 1199260, 12, 3}, // INT64 leaf
+            {9, 0, 20, 24, 12, 2},            // an integer-valued decimal as DECIMAL(12, 2)
+    };
+    using Factory = ColumnPredicate* (*)(const TypeInfoPtr&, ColumnId, const Datum&);
+    struct Op {
+        std::string name;
+        Factory make;
+    };
+    const std::vector<Op> ops = {
+            {"eq", new_column_eq_predicate_from_datum}, {"ne", new_column_ne_predicate_from_datum},
+            {"lt", new_column_lt_predicate_from_datum}, {"le", new_column_le_predicate_from_datum},
+            {"gt", new_column_gt_predicate_from_datum}, {"ge", new_column_ge_predicate_from_datum}};
+    auto power_of_ten = [](int exponent) {
+        int128_t value = 1;
+        for (int i = 0; i < exponent; ++i) value *= 10;
+        return value;
+    };
+    // The values the cast can give for the leaf value u1: the exact value, or its two neighbors when it rounds.
+    auto cast_values = [&](int64_t u1, const Case& c) {
+        std::vector<int128_t> values;
+        if (c.leaf_scale <= c.virtual_scale) {
+            values.push_back(static_cast<int128_t>(u1) * power_of_ten(c.virtual_scale - c.leaf_scale));
+        } else {
+            const int128_t d = power_of_ten(c.leaf_scale - c.virtual_scale);
+            int128_t low = static_cast<int128_t>(u1) / d;
+            if (static_cast<int128_t>(u1) % d != 0 && u1 < 0) --low;
+            values.push_back(low);
+            if (static_cast<int128_t>(u1) % d != 0) values.push_back(low + 1);
+        }
+        return values;
+    };
+    auto make_datum = [](const Case& c, int128_t unscaled) -> Datum {
+        if (c.virtual_precision <= 9) return Datum(static_cast<int32_t>(unscaled));
+        if (c.virtual_precision <= 18) return Datum(static_cast<int64_t>(unscaled));
+        return Datum(unscaled);
+    };
+    auto virtual_type_of = [](const Case& c) {
+        const LogicalType type = c.virtual_precision <= 9
+                                         ? TYPE_DECIMAL32
+                                         : c.virtual_precision <= 18 ? TYPE_DECIMAL64 : TYPE_DECIMAL128;
+        return TypeDescriptor::create_decimalv3_type(type, c.virtual_precision, c.virtual_scale);
+    };
+
+    for (const Case& c : cases) {
+        if (c.leaf_precision == c.virtual_precision && c.leaf_scale == c.virtual_scale) continue; // same type
+        const TypeDescriptor virtual_type = virtual_type_of(c);
+        // Operands at the scale of the virtual type: around the cast values of the range, and far outside the leaf.
+        std::set<int128_t> operands = {
+                0, 1, -1, power_of_ten(15), -power_of_ten(15), power_of_ten(25), -power_of_ten(25)};
+        for (int64_t u1 : {c.stats_min, c.stats_max, (c.stats_min + c.stats_max) / 2}) {
+            for (int128_t v : cast_values(u1, c)) {
+                for (int delta = -2; delta <= 2; ++delta) operands.insert(v + delta);
+            }
+        }
+        for (const auto& op : ops) {
+            for (int128_t operand : operands) {
+                if (c.virtual_precision <= 18 &&
+                    (operand > power_of_ten(c.virtual_precision) || operand < -power_of_ten(c.virtual_precision))) {
+                    continue; // does not fit the virtual type
+                }
+                SCOPED_TRACE("leaf(" + std::to_string(c.leaf_precision) + "," + std::to_string(c.leaf_scale) + ") [" +
+                             std::to_string(c.stats_min) + ", " + std::to_string(c.stats_max) + "] as (" +
+                             std::to_string(c.virtual_precision) + "," + std::to_string(c.virtual_scale) + ") " +
+                             op.name + " " + std::to_string(static_cast<int64_t>(operand)));
+                auto satisfies = [&](int128_t value) {
+                    if (op.name == "eq") return value == operand;
+                    if (op.name == "ne") return value != operand;
+                    if (op.name == "lt") return value < operand;
+                    if (op.name == "le") return value <= operand;
+                    if (op.name == "gt") return value > operand;
+                    return value >= operand;
+                };
+                bool some_value_satisfies = false;
+                const int64_t first = c.stats_min;
+                const int64_t last = c.stats_max;
+                // The cast is monotone, so the ends and a few values near them cover every operator but equality in the
+                // middle of a long range; the ranges here are short, so every value is checked.
+                for (int64_t u1 = first; u1 <= last; ++u1) {
+                    for (int128_t value : cast_values(u1, c)) some_value_satisfies |= satisfies(value);
+                }
+                const bool skipped =
+                        variant_zone_map_skips_over(c.leaf_precision, c.leaf_scale, c.stats_min, c.stats_max,
+                                                    virtual_type, [&](ObjectPool* pool, const TypeInfoPtr& type) {
+                                                        return std::vector<const ColumnPredicate*>{
+                                                                pool->add(op.make(type, 0, make_datum(c, operand)))};
+                                                    });
+                if (op.name == "ne") {
+                    EXPECT_FALSE(skipped);
+                } else {
+                    EXPECT_EQ(!some_value_satisfies, skipped);
+                }
+            }
+        }
+    }
+}
+
+// A runtime bitset filter reaches the scan as an index-only IN whose values() walks every integer between its min and max.
+// It is not restated on a DECIMAL leaf of another scale: the row group is read, even when the value of the bitset is
+// outside the statistics of the leaf, where an ordinary IN with the same value skips the row group.
+TEST(VariantZoneMapTest, ZoneMapReaderSkipsRuntimeBitsetPredicateOverDecimalLeaf) {
+    // the leaf DECIMAL(9, 2) has statistics 20.00 .. 24.00; the virtual column is DECIMAL(9, 4)
+    const auto virtual_type = TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 9, 4);
+    constexpr int32_t kOutsideStatistics = 1500000; // 150.0000
+    const auto skips = [&](bool index_only_bitset) {
+        return variant_zone_map_skips_over(
+                9, 2, 2000, 2400, virtual_type, [&](ObjectPool* pool, const TypeInfoPtr& type) {
+                    ColumnPredicate* pred = nullptr;
+                    if (index_only_bitset) {
+                        Bitset<TYPE_DECIMAL32> bitset;
+                        bitset.set_min_max(1000000, 2000000);
+                        bitset.init();
+                        bitset.insert(kOutsideStatistics);
+                        pred = pool->add(new_bitset_in_predicate(type, 0, bitset));
+                        pred->set_index_filter_only(true);
+                    } else {
+                        pred = pool->add(new_column_in_predicate_from_datum(type, 0, {Datum(kOutsideStatistics)}));
+                    }
+                    EXPECT_EQ(PredicateType::kInList, pred->type());
+                    return std::vector<const ColumnPredicate*>{pred};
+                });
+    };
+    EXPECT_TRUE(skips(/*index_only_bitset=*/false));
+    EXPECT_FALSE(skips(/*index_only_bitset=*/true));
+}
+
+// The Parquet bloom filter cannot use the range that a DECIMAL predicate of another scale is restated as, so the bloom
+// filter pass does not rewrite it (no walk over the constants of an IN list, no allocation) unless the batch holds an
+// IS [NOT] NULL, which is kept. <> and NOT IN are not restated at all: their always-true bound would only make the page
+// index check every page.
+TEST(VariantZoneMapTest, ZoneMapReaderDoesNotRestateDecimalForBloomFilterNorNotEqual) {
+    auto file_meta = make_minimal_file_meta();
+    ASSERT_NE(file_meta, nullptr);
+    tparquet::RowGroup rg;
+    ColumnReaderOptions opts;
+    opts.file_meta_data = file_meta.get();
+    ParquetField root_field;
+    // the leaf DECIMAL(9, 2) has statistics 20.00 .. 24.00; the virtual column is DECIMAL(9, 4)
+    ASSIGN_OR_ABORT(auto reader, make_shredded_decimal_variant_reader(rg, opts, root_field, 9, 2, 2000, 2400));
+    auto* vr = down_cast<VariantColumnReader*>(reader.get());
+    const auto virtual_type = TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 9, 4);
+    VariantVirtualZoneMapReader zm_reader(vr, *VariantPathParser::parse_shredded_path(std::string_view("age")),
+                                          virtual_type);
+
+    ObjectPool pool;
+    TypeInfoPtr ti = get_type_info(virtual_type);
+    const ColumnPredicate* in_pred = pool.add(
+            new_column_in_predicate_from_datum(ti, 0, {Datum(static_cast<int32_t>(210000)), Datum(int32_t(220000))}));
+    const ColumnPredicate* not_null = pool.add(new_column_null_predicate(ti, 0, false));
+    const ColumnPredicate* ne_pred = pool.add(new_column_ne_predicate_from_datum(ti, 0, Datum(int32_t(210000))));
+    const ColumnPredicate* not_in_pred =
+            pool.add(new_column_not_in_predicate_from_datum(ti, 0, {Datum(int32_t(210000)), Datum(int32_t(220000))}));
+
+    const auto prepare = [&](const std::vector<const ColumnPredicate*>& predicates, bool for_bloom_filter,
+                             size_t* rewritten_count) {
+        const ColumnReader* leaf = nullptr;
+        std::vector<const ColumnPredicate*> rewritten;
+        const bool ok =
+                zm_reader._prepare_delegate_predicates(predicates, &pool, 5, &leaf, &rewritten, for_bloom_filter);
+        *rewritten_count = rewritten.size();
+        return ok;
+    };
+    size_t rewritten = 0;
+    // the row group and page passes restate the IN list
+    EXPECT_TRUE(prepare({in_pred}, /*for_bloom_filter=*/false, &rewritten));
+    EXPECT_EQ(1, rewritten);
+    // the bloom filter pass does not, unless there is an IS NOT NULL in the batch
+    EXPECT_FALSE(prepare({in_pred}, /*for_bloom_filter=*/true, &rewritten));
+    EXPECT_EQ(0, rewritten);
+    EXPECT_TRUE(prepare({in_pred, not_null}, /*for_bloom_filter=*/true, &rewritten));
+    EXPECT_EQ(2, rewritten);
+    // <> and NOT IN keep the conservative behavior of reading the row group, in every pass
+    for (bool for_bloom_filter : {false, true}) {
+        EXPECT_FALSE(prepare({ne_pred}, for_bloom_filter, &rewritten));
+        EXPECT_FALSE(prepare({not_in_pred}, for_bloom_filter, &rewritten));
+    }
+    // the row group statistics still skip: no value of the leaf is 150.0000
+    auto result = zm_reader.row_group_zone_map_filter(
+            {pool.add(new_column_in_predicate_from_datum(ti, 0, {Datum(int32_t(1500000))}))}, CompoundNodeType::AND, 0,
+            5);
+    ASSERT_OK(result);
+    EXPECT_TRUE(result.value());
 }
 
 TEST(VariantZoneMapTest, ZoneMapReaderSkipsPushdownWhenPredicateRewriteFails) {
@@ -1021,7 +1655,7 @@ TEST(VariantZoneMapTest, ZoneMapReaderSkipsPushdownWhenPredicateRewriteFails) {
 
     auto path = VariantPathParser::parse_shredded_path(std::string_view("age"));
     ASSERT_OK(path);
-    VariantVirtualZoneMapReader zm_reader(vr, *path, TypeDescriptor::from_logical_type(LogicalType::TYPE_INT));
+    VariantVirtualZoneMapReader zm_reader(vr, *path, TYPE_INT_DESC);
 
     FailingConvertPredicate pred(get_type_info(LogicalType::TYPE_INT));
 
@@ -1054,7 +1688,7 @@ TEST(VariantZoneMapTest, ZoneMapReaderSkipsWhenFallbackValueMayContainNonNullRow
 
     auto path = VariantPathParser::parse_shredded_path(std::string_view("age"));
     ASSERT_OK(path);
-    VariantVirtualZoneMapReader zm_reader(vr, *path, TypeDescriptor::from_logical_type(LogicalType::TYPE_INT));
+    VariantVirtualZoneMapReader zm_reader(vr, *path, TYPE_INT_DESC);
 
     ObjectPool pool;
     TypeInfoPtr ti = get_type_info(LogicalType::TYPE_INT);
@@ -1077,8 +1711,7 @@ TEST(VariantZoneMapTest, ZoneMapReaderSkipsWhenFallbackValueMayContainNonNullRow
 
 TEST(ParquetComplexColumnReaderTest, VariantVirtualZoneMapReaderSkipsWhenSourceIsNull) {
     ASSIGN_OR_ABORT(auto leaf_path, VariantPathParser::parse_shredded_path(std::string_view("age")));
-    VariantVirtualZoneMapReader zm_reader(nullptr, std::move(leaf_path),
-                                          TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT));
+    VariantVirtualZoneMapReader zm_reader(nullptr, std::move(leaf_path), TYPE_BIGINT_DESC);
 
     ObjectPool pool;
     const ColumnReader* leaf_reader = nullptr;
@@ -1089,50 +1722,341 @@ TEST(ParquetComplexColumnReaderTest, VariantVirtualZoneMapReaderSkipsWhenSourceI
     EXPECT_TRUE(rewritten_predicates.empty());
 }
 
-// White-box coverage for the fail-fast invariants introduced by the dict-code-leak fix.
+// White-box coverage for the fail-fast invariant introduced by the dict-code-leak fix.
 //
-// In normal flow fill_dst_column()/_restore_physical_column() are only reached right after read_range()
-// has swapped in the reader's PHYSICAL column, so the "source is not a physical column"
-// and "lost logical destination" guards are unreachable end to end. The test target is built
-// with -fno-access-control, so construct the readers directly and reach into their internals.
-TEST(ParquetScalarColumnReaderGuardTest, FillAndRestoreRejectNonTemporarySource) {
+// In normal flow _restore_physical_column() is only reached right after read_range()
+// has swapped in the reader's PHYSICAL column, so the "lost logical destination" guard
+// is unreachable end to end. The test target is built with -fno-access-control, so
+// construct the reader directly and reach into its internals.
+TEST(ParquetScalarColumnReaderGuardTest, RestoreRejectsLostLogicalDestination) {
     ColumnReaderOptions opts;
     ParquetField field;
     tparquet::ColumnChunk chunk_meta;
-    TypeDescriptor varchar_type = TypeDescriptor::create_varchar_type(TypeDescriptor::MAX_VARCHAR_LENGTH);
-    GlobalDictMap dict;
-    auto make_int_col = [] { return ColumnHelper::create_column(TypeDescriptor(TYPE_INT), true); };
-
-    // LowCardColumnReader::fill_dst_column: when src is not _code_column
-    // (PHYSICAL dict codes), it is treated as already LOGICAL → swap directly.
-    {
-        ScalarColumnReader base(&field, &chunk_meta, &varchar_type, opts);
-        LowCardColumnReader reader(base, &dict, /*slot_id=*/1);
-        ColumnPtr dst = make_int_col();
-        ColumnPtr src = make_int_col();
-        EXPECT_TRUE(reader.fill_dst_column(dst, src).ok());
-    }
-
-    // LowRowsColumnReader::fill_dst_column: same LOGICAL fallback.
-    {
-        ScalarColumnReader base(&field, &chunk_meta, &varchar_type, opts);
-        LowRowsColumnReader reader(base, &dict, /*slot_id=*/1);
-        ColumnPtr dst = make_int_col();
-        ColumnPtr src = make_int_col();
-        EXPECT_TRUE(reader.fill_dst_column(dst, src).ok());
-    }
+    auto make_int_col = [] { return ColumnHelper::create_column(TYPE_INT_DESC, true); };
 
     // RawColumnReader::_restore_physical_column errors when a PHYSICAL column
     // is still the caller-visible column but _logical_dst was lost.
-    {
-        ScalarColumnReader base(&field, &chunk_meta, &varchar_type, opts);
-        LowCardColumnReader reader(base, &dict, /*slot_id=*/1);
-        ColumnPtr code = make_int_col();
-        reader._code_column = code;
-        reader._logical_dst = nullptr;
-        ColumnPtr col = code;
-        EXPECT_FALSE(reader._restore_physical_column(col).ok());
+    ScalarColumnReader reader(&field, &chunk_meta, &TYPE_VARCHAR_DESC, opts);
+    ColumnPtr code = make_int_col();
+    reader._code_column = code;
+    reader._logical_dst = nullptr;
+    ColumnPtr col = code;
+    EXPECT_FALSE(reader._restore_physical_column(col).ok());
+}
+
+// Reports a single def level `tag` so a test can see which child a StructColumnReader takes its levels from.
+class LevelTagColumnReader final : public ColumnReader {
+public:
+    LevelTagColumnReader(const ParquetField* field, level_t tag) : ColumnReader(field), _tag(tag) {}
+
+    Status prepare() override { return Status::OK(); }
+    Status read_range(const Range<uint64_t>&, const Filter*, ColumnPtr&) override { return Status::OK(); }
+    void get_levels(level_t** def_levels, level_t** rep_levels, size_t* num_levels) override {
+        *def_levels = &_tag;
+        *rep_levels = nullptr;
+        *num_levels = 1;
     }
+    void set_need_parse_levels(bool) override {}
+    void collect_column_io_range(std::vector<SharedBufferedInputStream::IORange>*, int64_t*, ColumnIOTypeFlags,
+                                 bool) override {}
+    void select_offset_index(const SparseRange<uint64_t>&, const uint64_t) override {}
+
+private:
+    level_t _tag;
+};
+
+TEST(ParquetComplexColumnReaderTest, StructLevelSourcePrefersChildWithoutExtraRepetition) {
+    // struct { a: list<int>, b: int, c: int, d: <no parquet field> }: `a` is first in map order but carries an extra
+    // repetition level; `b` is the first child with one level per struct slot.
+    ParquetField list_field;
+    list_field.name = "a";
+    list_field.type = ColumnType::ARRAY;
+    list_field.level_info.max_rep_level = 1;
+    ParquetField b_field;
+    b_field.name = "b";
+    b_field.type = ColumnType::SCALAR;
+    ParquetField c_field = b_field;
+    c_field.name = "c";
+    ParquetField struct_field;
+    struct_field.name = "s";
+    struct_field.type = ColumnType::STRUCT;
+
+    std::map<std::string, ColumnReaderPtr> children;
+    children.emplace("a", std::make_unique<LevelTagColumnReader>(&list_field, 1));
+    children.emplace("b", std::make_unique<LevelTagColumnReader>(&b_field, 2));
+    children.emplace("c", std::make_unique<LevelTagColumnReader>(&c_field, 3));
+    children.emplace("d", std::make_unique<LevelTagColumnReader>(nullptr, 4));
+    children.emplace("e", nullptr);
+    StructColumnReader reader(&struct_field, std::move(children));
+    ASSERT_OK(reader.prepare());
+
+    level_t* def_levels = nullptr;
+    level_t* rep_levels = nullptr;
+    size_t num_levels = 0;
+    reader.get_levels(&def_levels, &rep_levels, &num_levels);
+    ASSERT_EQ(1, num_levels);
+    EXPECT_EQ(2, def_levels[0]);
+
+    // Only repeated / field-less children: the repeated one with a parquet field wins over the field-less one.
+    std::map<std::string, ColumnReaderPtr> children2;
+    children2.emplace("a", std::make_unique<LevelTagColumnReader>(nullptr, 4));
+    children2.emplace("b", std::make_unique<LevelTagColumnReader>(&list_field, 1));
+    StructColumnReader reader2(&struct_field, std::move(children2));
+    ASSERT_OK(reader2.prepare());
+    reader2.get_levels(&def_levels, &rep_levels, &num_levels);
+    EXPECT_EQ(1, def_levels[0]);
+}
+
+// ─── ARRAY nodes as ARRAY<VARIANT> batch columns ───────────────────────────
+
+namespace {
+
+using OptInt = std::optional<int64_t>;
+using OptBytes = std::optional<std::string>;
+
+// Variant value bytes of a JSON scalar; scalars do not reference the metadata dictionary.
+std::string scalar_variant_bytes(std::string_view json_text) {
+    auto row = parse_variant_json(json_text);
+    return std::string(row.get_value().raw());
+}
+
+ColumnPtr make_bigint_column(const std::vector<OptInt>& values) {
+    auto col = ColumnHelper::create_column(TYPE_BIGINT_DESC, true);
+    for (const auto& v : values) {
+        if (v.has_value()) {
+            col->append_datum(Datum(*v));
+        } else {
+            col->append_nulls(1);
+        }
+    }
+    return col;
+}
+
+ColumnPtr make_binary_column(const std::vector<OptBytes>& values) {
+    auto col = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
+    for (const auto& v : values) {
+        if (v.has_value()) {
+            col->append_datum(Datum(Slice(v->data(), v->size())));
+        } else {
+            col->append_nulls(1);
+        }
+    }
+    return col;
+}
+
+// Nullable ARRAY<BIGINT>: one array (or null) per row.
+ColumnPtr make_bigint_array_column(const std::vector<std::optional<std::vector<int64_t>>>& rows) {
+    auto elements = ColumnHelper::create_column(TYPE_BIGINT_DESC, true);
+    auto offsets = UInt32Column::create();
+    auto nulls = NullColumn::create();
+    offsets->append(0);
+    for (const auto& row : rows) {
+        if (row.has_value()) {
+            for (int64_t v : *row) {
+                elements->append_datum(Datum(v));
+            }
+        }
+        offsets->append(static_cast<uint32_t>(elements->size()));
+        nulls->append(row.has_value() ? 0 : 1);
+    }
+    return NullableColumn::create(ArrayColumn::create(std::move(elements), std::move(offsets)), std::move(nulls));
+}
+
+// The rewritten typed column of an object array: ARRAY<VARBINARY> over element.value, here with null element values
+// (elements made only of shredded fields). A row is null when its count is nullopt.
+ColumnPtr make_element_value_array_column(const std::vector<std::optional<size_t>>& counts) {
+    auto elements = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
+    auto offsets = UInt32Column::create();
+    auto nulls = NullColumn::create();
+    offsets->append(0);
+    for (const auto& count : counts) {
+        if (count.has_value()) {
+            elements->append_nulls(*count);
+        }
+        offsets->append(static_cast<uint32_t>(elements->size()));
+        nulls->append(count.has_value() ? 0 : 1);
+    }
+    return NullableColumn::create(ArrayColumn::create(std::move(elements), std::move(offsets)), std::move(nulls));
+}
+
+ShreddedFieldNode make_bigint_child(const std::string& path, const std::vector<OptInt>& typed,
+                                    const std::vector<OptBytes>& value) {
+    ShreddedFieldNode node = make_node(path, ShreddedFieldNode::Kind::SCALAR);
+    node.typed_value_read_type = std::make_unique<TypeDescriptor>(TYPE_BIGINT_DESC);
+    node.typed_value_column = make_bigint_column(typed);
+    node.value_column = make_binary_column(value);
+    return node;
+}
+
+ShreddedFieldNode make_bigint_array_child(const std::string& path, bool scalar_array_layout,
+                                          const std::vector<std::optional<std::vector<int64_t>>>& rows) {
+    ShreddedFieldNode node = make_node(path, ShreddedFieldNode::Kind::ARRAY);
+    node.scalar_array_layout = scalar_array_layout;
+    node.typed_value_read_type = std::make_unique<TypeDescriptor>(TypeDescriptor::create_array_type(TYPE_BIGINT_DESC));
+    node.typed_value_column = make_bigint_array_column(rows);
+    return node;
+}
+
+ShreddedFieldNode make_object_array_node(const std::string& path, const std::vector<std::optional<size_t>>& counts) {
+    ShreddedFieldNode node = make_node(path, ShreddedFieldNode::Kind::ARRAY);
+    node.typed_value_read_type =
+            std::make_unique<TypeDescriptor>(TypeDescriptor::create_array_type(TYPE_VARBINARY_DESC));
+    node.typed_value_column = make_element_value_array_column(counts);
+    return node;
+}
+
+// The element VariantColumn (as a nullable column) of an ARRAY<VARIANT> batch column.
+const Column* array_elements_of(const Column* batch_column) {
+    const auto* nullable = down_cast<const NullableColumn*>(batch_column);
+    return down_cast<const ArrayColumn*>(nullable->data_column().get())->elements_column().get();
+}
+
+} // namespace
+
+// Object elements: scalar child with fallback values, field without typed_value, partially shredded object without
+// residual (flattened into its leaves), nested scalar array in scalar-array layout (structured), and a nested array
+// in a layout that is not structured (kept as a VARIANT path rebuilt per element).
+TEST(ParquetComplexColumnReaderTest, BuildArrayBindingColumnObjectElements) {
+    auto row = parse_variant_json(R"({"a":0,"k":0,"l":0,"n":0,"o":0,"s":0})");
+    const std::string metadata_raw(row.get_metadata().raw());
+    const std::vector<Slice> row_metadata(2, Slice(metadata_raw));
+
+    // row 0: [elem0, elem1]; row 1: not an array (string in the array node's value column).
+    ShreddedFieldNode node = make_object_array_node("arr", {2, std::nullopt});
+    node.value_column = make_binary_column({std::nullopt, scalar_variant_bytes(R"("notarray")")});
+    node.children.emplace_back(
+            make_bigint_child("a", {1, std::nullopt}, {std::nullopt, scalar_variant_bytes(R"("s")")}));
+    ShreddedFieldNode n = make_node("n");
+    n.value_column = make_binary_column({scalar_variant_bytes(R"("x")"), std::nullopt});
+    node.children.emplace_back(std::move(n));
+    ShreddedFieldNode o = make_node("o");
+    o.value_column = make_binary_column({std::nullopt, std::nullopt});
+    o.children.emplace_back(make_bigint_child("o.k", {2, std::nullopt}, {std::nullopt, std::nullopt}));
+    node.children.emplace_back(std::move(o));
+    node.children.emplace_back(
+            make_bigint_array_child("s", true, {std::vector<int64_t>{7}, std::vector<int64_t>{8, 9}}));
+    node.children.emplace_back(make_bigint_array_child("l", false, {std::vector<int64_t>{1, 2}, std::nullopt}));
+
+    auto batch = VariantColumnReader::build_array_binding_column(node, row_metadata);
+    ASSERT_TRUE(batch.ok()) << batch.status().to_string();
+    const Column* batch_column = batch.value().get();
+    ASSERT_EQ(2, batch_column->size());
+    EXPECT_FALSE(batch_column->is_null(0));
+    EXPECT_TRUE(batch_column->is_null(1));
+
+    const Column* elements = array_elements_of(batch_column);
+    ASSERT_EQ(2, elements->size());
+    EXPECT_EQ(R"({"a":1,"l":[1,2],"n":"x","o":{"k":2},"s":[7]})", nullable_variant_json_at(elements, 0));
+    EXPECT_EQ(R"({"a":"s","s":[8,9]})", nullable_variant_json_at(elements, 1));
+
+    // Row 0 is an array; row 1 keeps its non-array value in the fallback column.
+    TopBinding binding;
+    binding.kind = TopBinding::Kind::ARRAY;
+    binding.node = &node;
+    auto dst = batch_column->clone_empty();
+    auto fallback = VariantColumn::create_fallback_column();
+    VariantColumnReader::append_array_binding_row(0, binding, *batch_column, dst.get(), fallback.get());
+    VariantColumnReader::append_array_binding_row(1, binding, *batch_column, dst.get(), fallback.get());
+    ASSERT_EQ(2, dst->size());
+    EXPECT_FALSE(dst->is_null(0));
+    EXPECT_TRUE(dst->is_null(1));
+    ASSERT_EQ(2, fallback->size());
+    EXPECT_TRUE(fallback->is_null(0));
+    ASSERT_FALSE(fallback->is_null(1));
+    EXPECT_EQ(scalar_variant_bytes(R"("notarray")"), fallback->get(1).get_slice().to_string());
+
+    // Without a fallback destination only the array column is appended.
+    auto dst2 = batch_column->clone_empty();
+    VariantColumnReader::append_array_binding_row(1, binding, *batch_column, dst2.get(), nullptr);
+    ASSERT_EQ(1, dst2->size());
+    EXPECT_TRUE(dst2->is_null(0));
+}
+
+// A partially shredded object inside the elements has residual fields: every element is rebuilt in full into the
+// element remain, including a nested array child.
+TEST(ParquetComplexColumnReaderTest, BuildArrayBindingColumnNestedObjectResidual) {
+    auto row = parse_variant_json(R"({"k":0,"l":0,"o":{"r":3}})");
+    const std::string metadata_raw(row.get_metadata().raw());
+    auto residual = VariantPath::seek_view(row.as_ref(), VariantPathParser::parse(std::string("$.o")).value());
+    ASSERT_TRUE(residual.ok()) << residual.status().to_string();
+    const std::string residual_bytes(residual->get_value().raw());
+    const std::vector<Slice> row_metadata(1, Slice(metadata_raw));
+
+    // One row with three elements; the third has no value at all.
+    ShreddedFieldNode node = make_object_array_node("arr", {3});
+    ShreddedFieldNode o = make_node("o");
+    o.value_column = make_binary_column({residual_bytes, std::nullopt, std::nullopt});
+    o.children.emplace_back(
+            make_bigint_child("o.k", {2, std::nullopt, std::nullopt}, {std::nullopt, std::nullopt, std::nullopt}));
+    node.children.emplace_back(std::move(o));
+    node.children.emplace_back(
+            make_bigint_array_child("l", false, {std::vector<int64_t>{1, 2}, std::vector<int64_t>{3}, std::nullopt}));
+
+    auto batch = VariantColumnReader::build_array_binding_column(node, row_metadata);
+    ASSERT_TRUE(batch.ok()) << batch.status().to_string();
+    const Column* elements = array_elements_of(batch.value().get());
+    ASSERT_EQ(3, elements->size());
+    const auto* element_variant =
+            down_cast<const VariantColumn*>(down_cast<const NullableColumn*>(elements)->data_column().get());
+    // Remain only: no typed paths in this batch.
+    EXPECT_TRUE(element_variant->shredded_paths().empty());
+    EXPECT_EQ(R"({"l":[1,2],"o":{"k":2,"r":3}})", nullable_variant_json_at(elements, 0));
+    EXPECT_EQ(R"({"l":[3]})", nullable_variant_json_at(elements, 1));
+    EXPECT_EQ("null", nullable_variant_json_at(elements, 2));
+}
+
+// Scalar-array layout: a null typed element is read from element.value, which must share the typed array offsets.
+TEST(ParquetComplexColumnReaderTest, BuildArrayBindingColumnScalarArrayElementValue) {
+    auto row = parse_variant_json(R"({"s":0})");
+    const std::string metadata_raw(row.get_metadata().raw());
+    const std::vector<Slice> row_metadata(2, Slice(metadata_raw));
+
+    // Element value bytes as ARRAY<VARBINARY>: row 0 = [null, "x"], row 1 = [null].
+    auto make_value_array = [](const std::vector<uint32_t>& offsets_data) {
+        auto elements = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
+        elements->append_nulls(1);
+        const std::string x = scalar_variant_bytes(R"("x")");
+        elements->append_datum(Datum(Slice(x)));
+        elements->append_nulls(1);
+        auto offsets = UInt32Column::create();
+        for (uint32_t o : offsets_data) {
+            offsets->append(o);
+        }
+        return NullableColumn::create(ArrayColumn::create(std::move(elements), std::move(offsets)),
+                                      NullColumn::create(offsets_data.size() - 1, 0));
+    };
+
+    // Typed: row 0 = [1, null], row 1 = [3].
+    ShreddedFieldNode node = make_node("arr", ShreddedFieldNode::Kind::ARRAY);
+    node.scalar_array_layout = true;
+    node.typed_value_read_type = std::make_unique<TypeDescriptor>(TypeDescriptor::create_array_type(TYPE_BIGINT_DESC));
+    {
+        auto elements = ColumnHelper::create_column(TYPE_BIGINT_DESC, true);
+        elements->append_datum(Datum(int64_t{1}));
+        elements->append_nulls(1);
+        elements->append_datum(Datum(int64_t{3}));
+        auto offsets = UInt32Column::create();
+        offsets->append(0);
+        offsets->append(2);
+        offsets->append(3);
+        node.typed_value_column = NullableColumn::create(ArrayColumn::create(std::move(elements), std::move(offsets)),
+                                                         NullColumn::create(2, 0));
+    }
+    node.array_element_value_column = make_value_array({0, 2, 3});
+
+    auto batch = VariantColumnReader::build_array_binding_column(node, row_metadata);
+    ASSERT_TRUE(batch.ok()) << batch.status().to_string();
+    const Column* elements = array_elements_of(batch.value().get());
+    ASSERT_EQ(3, elements->size());
+    EXPECT_EQ("1", nullable_variant_json_at(elements, 0));
+    EXPECT_EQ(R"("x")", nullable_variant_json_at(elements, 1));
+    EXPECT_EQ("3", nullable_variant_json_at(elements, 2));
+
+    // Same number of elements but different offsets: element.value would land on other elements.
+    node.array_element_value_column = make_value_array({0, 1, 3});
+    auto misaligned = VariantColumnReader::build_array_binding_column(node, row_metadata);
+    ASSERT_FALSE(misaligned.ok());
+    EXPECT_TRUE(misaligned.status().is_internal_error()) << misaligned.status().to_string();
 }
 
 } // namespace starrocks::parquet

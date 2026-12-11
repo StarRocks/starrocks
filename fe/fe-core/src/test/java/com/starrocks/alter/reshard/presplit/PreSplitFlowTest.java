@@ -20,27 +20,47 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.PartitionInfo;
+import com.starrocks.catalog.PartitionType;
+import com.starrocks.catalog.TableFunctionTable;
 import com.starrocks.common.Config;
 import com.starrocks.common.StarRocksException;
+import com.starrocks.common.util.concurrent.lock.Locker;
+import com.starrocks.load.BrokerFileGroup;
+import com.starrocks.metric.MetricRepo;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.server.LeaderLease;
+import com.starrocks.sql.analyzer.AlterTableClauseAnalyzer;
+import com.starrocks.sql.analyzer.AnalyzerUtils;
+import com.starrocks.sql.ast.AddPartitionClause;
+import com.starrocks.sql.ast.BrokerDesc;
 import com.starrocks.sql.ast.InsertStmt;
+import com.starrocks.sql.ast.PartitionDesc;
 import com.starrocks.sql.ast.PartitionRef;
 import com.starrocks.sql.parser.NodePosition;
+import com.starrocks.thrift.TBrokerFileStatus;
+import com.starrocks.type.DateType;
 import com.starrocks.warehouse.cngroup.ComputeResource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static com.starrocks.alter.reshard.presplit.PresplitTestSupport.bigintColumn;
 import static com.starrocks.alter.reshard.presplit.PresplitTestSupport.bigintTuple;
+import static com.starrocks.alter.reshard.presplit.PresplitTestSupport.brokerFileStatus;
+import static com.starrocks.alter.reshard.presplit.PresplitTestSupport.jsonResultBatch;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -276,16 +296,329 @@ public class PreSplitFlowTest {
         }
     }
 
+    // ---------- pre-split floor before sampling ----------
+
     @Test
-    public void dynamicOverwriteRevokesCleanupExclusionAfterAwait() {
-        // The await is fail-safe, so it can return with the job still pre-CLEANING while the
-        // overwrite transaction is about to start writing. The exclusion must not survive it.
+    public void aSmallLoadIntoAPopulatedPartitionReportsInputTooSmall() {
+        Database database = mock(Database.class);
+        OlapTable table = mockTable(/*partitioned*/ false, /*automatic*/ false);
+        long floor = TabletPreSplitCoordinator.preSplitFloorBytes(table);
+        PreSplitFlow.Prepared prepared = preparedWithBytes(floor - 1);
+        PreSplitProfile profile = new PreSplitProfile();
+
+        try (MockedStatic<TabletReshardUtils> reshardUtils = PresplitTestSupport.stubComputeNodeCount(1);
+                MockedStatic<PreSplitTargets> targets = Mockito.mockStatic(PreSplitTargets.class);
+                MockedStatic<DefaultPreSplitPipeline> pipelineStatic =
+                        Mockito.mockStatic(DefaultPreSplitPipeline.class);
+                MockedStatic<TabletPreSplitCoordinator> coordinator = coordinatorWithRealFloor(
+                        new PreSplitOutcome.Skipped(SkipReason.PARTITION_NOT_EMPTY))) {
+            stubEligibleTarget(targets, database, table);
+            stubPipelineFactory(pipelineStatic);
+            targets.when(() -> PreSplitTargets.isEmptyPartition(any(), any())).thenReturn(false);
+
+            try (PreSplitProfile.Scope attempt =
+                         PreSplitProfile.startAttempt(profile, LoadKind.INSERT_FROM_FILES)) {
+                PreSplitFlow.dispatch(database, table, prepared, LoadKind.INSERT_FROM_FILES,
+                        () -> false, mock(ConnectContext.class));
+            }
+
+            coordinator.verify(() -> TabletPreSplitCoordinator.submitAsynchronously(
+                    any(), any(), anyLong(), any(), any(), any(), anyInt(), any()), never());
+            pipelineStatic.verify(() -> DefaultPreSplitPipeline.forLoadKind(
+                    any(), any(), any(), anyLong(), any(), any(), anyBoolean()), never());
+        }
+        Assertions.assertEquals("SKIPPED: INPUT_TOO_SMALL", profile.toRuntimeProfile().getInfoString("Outcomes"));
+        Assertions.assertEquals(floor - 1,
+                profile.toRuntimeProfile().getCounter(PreSplitProfile.ESTIMATED_INPUT_BYTES).getValue());
+    }
+
+    @Test
+    public void singleFlowSamplesALoadAtTheFloor() {
+        Database database = mock(Database.class);
+        OlapTable table = mockTable(/*partitioned*/ false, /*automatic*/ false);
+        long floor = TabletPreSplitCoordinator.preSplitFloorBytes(table);
+        PreSplitFlow.Prepared prepared = preparedWithBytes(floor);
+
+        try (MockedStatic<TabletReshardUtils> reshardUtils = PresplitTestSupport.stubComputeNodeCount(1);
+                MockedStatic<PreSplitTargets> targets = Mockito.mockStatic(PreSplitTargets.class);
+                MockedStatic<DefaultPreSplitPipeline> pipelineStatic =
+                        Mockito.mockStatic(DefaultPreSplitPipeline.class);
+                MockedStatic<TabletPreSplitCoordinator> coordinator = coordinatorWithRealFloor(
+                        new PreSplitOutcome.Skipped(SkipReason.NO_USEFUL_CUTS))) {
+            stubEligibleTarget(targets, database, table);
+            stubPipelineFactory(pipelineStatic);
+
+            PreSplitFlow.dispatch(database, table, prepared, LoadKind.INSERT_FROM_FILES,
+                    () -> false, mock(ConnectContext.class));
+
+            pipelineStatic.verify(() -> DefaultPreSplitPipeline.forLoadKind(
+                    any(), any(), any(), anyLong(), any(), any(), anyBoolean()), times(1));
+            coordinator.verify(() -> TabletPreSplitCoordinator.submitAsynchronously(
+                    any(), any(), anyLong(), any(), any(), any(), anyInt(), any()), times(1));
+        }
+    }
+
+    @Test
+    public void aLoadOfUnknownSizeStillSamples() throws Exception {
+        Database database = mock(Database.class);
+        when(database.getId()).thenReturn(7L);
+        OlapTable single = mockTable(/*partitioned*/ false, /*automatic*/ false);
+        OlapTable multi = mockTable(/*partitioned*/ true, /*automatic*/ true);
+        PreSplitFlow.Prepared prepared = preparedWithBytes(0L);
+        SampleSet samples = new SampleSet(List.of(), List.of(), Estimates.ZERO);
+
+        try (MockedStatic<TabletReshardUtils> reshardUtils = PresplitTestSupport.stubComputeNodeCount(1);
+                MockedStatic<PreSplitTargets> targets = Mockito.mockStatic(PreSplitTargets.class);
+                MockedStatic<DefaultPreSplitPipeline> pipelineStatic =
+                        Mockito.mockStatic(DefaultPreSplitPipeline.class);
+                MockedStatic<PartitionSampleGrouper> grouper = Mockito.mockStatic(PartitionSampleGrouper.class);
+                MockedStatic<TabletPreSplitCoordinator> coordinator = coordinatorWithRealFloor(
+                        new PreSplitOutcome.Skipped(SkipReason.NO_USEFUL_CUTS));
+                MockedConstruction<ReservoirSampler> sampler = Mockito.mockConstruction(ReservoirSampler.class,
+                        (mockSampler, ctx) -> when(mockSampler.sample(any(SampleRequest.class))).thenReturn(samples))) {
+            stubEligibleTarget(targets, database, single);
+            stubPipelineFactory(pipelineStatic);
+            grouper.when(() -> PartitionSampleGrouper.group(
+                            any(SampleSet.class), any(OlapTable.class), any(ConnectContext.class),
+                            anyLong(), anyLong(), any()))
+                    .thenReturn(List.of(mock(PartitionSamples.class)));
+
+            PreSplitFlow.dispatch(database, single, prepared, LoadKind.INSERT_FROM_FILES,
+                    () -> false, mock(ConnectContext.class));
+            pipelineStatic.verify(() -> DefaultPreSplitPipeline.forLoadKind(
+                    any(), any(), any(), anyLong(), any(), any(), anyBoolean()), times(1));
+
+            PreSplitFlow.dispatch(database, multi, prepared, LoadKind.INSERT_FROM_FILES,
+                    () -> false, mock(ConnectContext.class));
+            Assertions.assertEquals(1, sampler.constructed().size());
+            Mockito.verify(sampler.constructed().get(0), times(1)).sample(any(SampleRequest.class));
+        }
+    }
+
+    @Test
+    public void multiFlowSkipsALoadBelowTheFloorBeforeSampling() {
+        Database database = mock(Database.class);
+        when(database.getId()).thenReturn(7L);
+        OlapTable table = mockTable(/*partitioned*/ true, /*automatic*/ true);
+        long floor = TabletPreSplitCoordinator.preSplitFloorBytes(table);
+        PreSplitFlow.Prepared prepared = preparedWithBytes(floor - 1);
+        PreSplitProfile profile = new PreSplitProfile();
+
+        try (MockedStatic<TabletReshardUtils> reshardUtils = PresplitTestSupport.stubComputeNodeCount(1);
+                MockedStatic<PartitionSampleGrouper> grouper = Mockito.mockStatic(PartitionSampleGrouper.class);
+                MockedStatic<TabletPreSplitCoordinator> coordinator = coordinatorWithRealFloor(
+                        new PreSplitOutcome.Skipped(SkipReason.NO_USEFUL_CUTS));
+                MockedConstruction<ReservoirSampler> sampler = Mockito.mockConstruction(ReservoirSampler.class)) {
+            try (PreSplitProfile.Scope attempt =
+                         PreSplitProfile.startAttempt(profile, LoadKind.INSERT_FROM_FILES)) {
+                PreSplitFlow.dispatch(database, table, prepared, LoadKind.INSERT_FROM_FILES,
+                        () -> false, mock(ConnectContext.class));
+            }
+
+            Assertions.assertTrue(sampler.constructed().isEmpty());
+            grouper.verifyNoInteractions();
+            coordinator.verify(() -> TabletPreSplitCoordinator.submitForPartitionsCombined(
+                    any(), any(), anyList(), anyInt(), any(), any(), any()), never());
+        }
+        Assertions.assertEquals(floor - 1,
+                profile.toRuntimeProfile().getCounter(PreSplitProfile.ESTIMATED_INPUT_BYTES).getValue());
+    }
+
+    @Test
+    public void multiFlowSamplesAStaleEstimateBelowTheFloor() throws Exception {
+        // The same load as above, but its estimate may predate its source's latest load: it is sampled, and
+        // each predicted partition carries the mark to the coordinator's per-partition floor check.
+        Database database = mock(Database.class);
+        when(database.getId()).thenReturn(7L);
+        OlapTable table = mockTable(/*partitioned*/ true, /*automatic*/ true);
+        long floor = TabletPreSplitCoordinator.preSplitFloorBytes(table);
+        PreSplitFlow.Prepared prepared = new PreSplitFlow.Prepared(mock(ScanContext.class),
+                List.of(bigintColumn("sort_col")), List.of(), floor - 1, mock(ComputeResource.class), List.of(),
+                /*sessionPreSplitEnabled*/ null, /*estimateMayBeStale*/ true);
+        SampleSet samples = new SampleSet(List.of(), List.of(), new Estimates(floor - 1, 1L));
+        PartitionSamples group = new PartitionSamples(List.of("v1"), "p1", /*existsInCatalog*/ true,
+                11L, 22L, /*analyzedClause*/ null, List.of(), floor - 1);
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<PartitionSamples>> groups = ArgumentCaptor.forClass(List.class);
+
+        try (MockedStatic<TabletReshardUtils> reshardUtils = PresplitTestSupport.stubComputeNodeCount(1);
+                MockedStatic<PartitionSampleGrouper> grouper = Mockito.mockStatic(PartitionSampleGrouper.class);
+                MockedStatic<TabletPreSplitCoordinator> coordinator = coordinatorWithRealFloor(
+                        new PreSplitOutcome.Skipped(SkipReason.NO_USEFUL_CUTS));
+                MockedConstruction<ReservoirSampler> sampler = Mockito.mockConstruction(ReservoirSampler.class,
+                        (mockSampler, ctx) -> when(mockSampler.sample(any(SampleRequest.class))).thenReturn(samples))) {
+            grouper.when(() -> PartitionSampleGrouper.group(
+                            any(SampleSet.class), any(OlapTable.class), any(ConnectContext.class),
+                            anyLong(), anyLong(), any()))
+                    .thenReturn(List.of(group));
+
+            PreSplitFlow.dispatch(database, table, prepared, LoadKind.INSERT_FROM_TABLE,
+                    () -> false, mock(ConnectContext.class));
+
+            Assertions.assertEquals(1, sampler.constructed().size());
+            Mockito.verify(sampler.constructed().get(0), times(1)).sample(any(SampleRequest.class));
+            coordinator.verify(() -> TabletPreSplitCoordinator.submitForPartitionsCombined(
+                    any(), any(), groups.capture(), anyInt(), any(), any(), any()), times(1));
+            Assertions.assertEquals(1, groups.getValue().size());
+            Assertions.assertTrue(groups.getValue().get(0).estimateMayBeStale());
+            Assertions.assertEquals(floor - 1, groups.getValue().get(0).estimatedBytes());
+        }
+    }
+
+    @Test
+    public void dynamicOverwriteIsHeldToTheFloor() {
+        Database database = mock(Database.class);
+        when(database.getId()).thenReturn(7L);
+        OlapTable table = mockTable(/*partitioned*/ true, /*automatic*/ true);
+        long floor = TabletPreSplitCoordinator.preSplitFloorBytes(table);
+        PreSplitFlow.Prepared prepared = preparedWithBytes(floor - 1);
+
+        try (MockedStatic<TabletReshardUtils> reshardUtils = PresplitTestSupport.stubComputeNodeCount(1);
+                MockedStatic<PartitionSampleGrouper> grouper = Mockito.mockStatic(PartitionSampleGrouper.class);
+                MockedStatic<TabletPreSplitCoordinator> coordinator = coordinatorWithRealFloor(
+                        new PreSplitOutcome.Skipped(SkipReason.NO_USEFUL_CUTS));
+                MockedConstruction<ReservoirSampler> sampler = Mockito.mockConstruction(ReservoirSampler.class)) {
+            PreSplitFlow.runDynamicOverwriteFlow(database, table, prepared, LoadKind.INSERT_FROM_TABLE,
+                    () -> false, mock(ConnectContext.class), 42L);
+
+            Assertions.assertTrue(sampler.constructed().isEmpty());
+            coordinator.verify(() -> TabletPreSplitCoordinator.submitForTemporaryPartitionsCombined(
+                    any(), any(), anyList(), anyInt(), any(), any(), any(), anyLong()), never());
+        }
+    }
+
+    @Test
+    public void staticOverwriteIsHeldToTheFloor() {
+        Database database = mock(Database.class);
+        when(database.getId()).thenReturn(7L);
+        OlapTable table = mockTable(/*partitioned*/ true, /*automatic*/ true);
+        long floor = TabletPreSplitCoordinator.preSplitFloorBytes(table);
+        PreSplitFlow.Prepared prepared = preparedWithBytes(floor - 1);
+        PreSplitPartitionScope scope = PreSplitPartitionScope.staticOverwrite(
+                List.of("p1"), List.of("p1_job"));
+
+        try (MockedStatic<TabletReshardUtils> reshardUtils = PresplitTestSupport.stubComputeNodeCount(1);
+                MockedStatic<PartitionSampleGrouper> grouper = Mockito.mockStatic(PartitionSampleGrouper.class);
+                MockedStatic<TabletPreSplitCoordinator> coordinator = coordinatorWithRealFloor(
+                        new PreSplitOutcome.Skipped(SkipReason.NO_USEFUL_CUTS));
+                MockedConstruction<ReservoirSampler> sampler = Mockito.mockConstruction(ReservoirSampler.class)) {
+            PreSplitFlow.runStaticOverwriteFlow(database, table, prepared, LoadKind.INSERT_FROM_TABLE,
+                    () -> false, mock(ConnectContext.class), scope);
+
+            Assertions.assertTrue(sampler.constructed().isEmpty());
+            coordinator.verify(() -> TabletPreSplitCoordinator.submitForExistingTemporaryPartitionsCombined(
+                    any(), any(), anyList(), anyInt(), any(), any(), any()), never());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, false, 0", "false, true, 0", "true, false, 1000", "true, true, 0"})
+    public void aFilteredSampleWithoutHitsEndsAsGrouperEmpty(
+            boolean withRollup, boolean anyRowReturned, long expectedSampledBytes) throws Exception {
+        TableFunctionTable sourceTable = Mockito.mock(TableFunctionTable.class);
+        when(sourceTable.getProperties()).thenReturn(Map.of("path", "s3://b/c/a.parquet", "format", "parquet"));
+        when(sourceTable.loadFileList()).thenReturn(List.of(brokerFileStatus("s3://b/c/a.parquet", 1000L)));
+        ComputeResource computeResource = mock(ComputeResource.class);
+        InsertFromFilesScanContext scanContext = new InsertFromFilesScanContext(sourceTable, computeResource, "UTC",
+                Map.of("sort_key", "sort_key", "sort_key2", "sort_key2", "dt", "dt"), "`sort_key` > 5");
+        List<SecondaryIndexSpec> rollups = withRollup
+                ? List.of(new SecondaryIndexSpec(2L, List.of(bigintColumn("sort_key2"))))
+                : List.of();
+        PreSplitFlow.Prepared prepared = new PreSplitFlow.Prepared(scanContext, List.of(bigintColumn("sort_key")),
+                List.of(new Column("dt", DateType.DATE)), /*estimatedBytes*/ 0L, computeResource, rollups);
+        // One filtered-out row of full arity: sort key, rollup key, partition value, hit flag 0.
+        String nonHitRow = withRollup ? "{\"data\":[1,1,\"2026-09-10\",0]}" : "{\"data\":[1,\"2026-09-10\",0]}";
+        InsertFromFilesSampleSubqueryExecutor executor = new InsertFromFilesSampleSubqueryExecutor(
+                (sql, resource, timeoutSeconds) -> anyRowReturned
+                        ? List.of(jsonResultBatch(nonHitRow))
+                        : List.of());
+        Database database = mock(Database.class);
+        when(database.getId()).thenReturn(7L);
+        OlapTable table = mockTable(/*partitioned*/ true, /*automatic*/ true);
+        PreSplitProfile profile = new PreSplitProfile();
+
+        try (MockedStatic<TabletReshardUtils> reshardUtils = PresplitTestSupport.stubComputeNodeCount(1);
+                MockedStatic<DefaultPreSplitPipeline> pipelineStatic =
+                        Mockito.mockStatic(DefaultPreSplitPipeline.class, Mockito.CALLS_REAL_METHODS);
+                MockedStatic<PartitionSampleGrouper> grouper =
+                        Mockito.mockStatic(PartitionSampleGrouper.class, Mockito.CALLS_REAL_METHODS);
+                MockedStatic<PreSplitMetrics> metrics =
+                        Mockito.mockStatic(PreSplitMetrics.class, Mockito.CALLS_REAL_METHODS)) {
+            pipelineStatic.when(() -> DefaultPreSplitPipeline.sampleSubqueryExecutorFor(LoadKind.INSERT_FROM_FILES))
+                    .thenReturn(executor);
+            try (PreSplitProfile.Scope attempt =
+                         PreSplitProfile.startAttempt(profile, LoadKind.INSERT_FROM_FILES)) {
+                PreSplitFlow.dispatch(database, table, prepared, LoadKind.INSERT_FROM_FILES,
+                        () -> false, mock(ConnectContext.class));
+            }
+
+            grouper.verify(() -> PartitionSampleGrouper.group(
+                    any(SampleSet.class), eq(table), any(ConnectContext.class),
+                    eq(7L), eq(expectedSampledBytes), any()), times(1));
+            metrics.verify(() -> PreSplitMetrics.recordEligibilitySkip(SkipReason.INPUT_TOO_SMALL), never());
+        }
+        Assertions.assertEquals("SKIPPED: GROUPER_EMPTY", profile.toRuntimeProfile().getInfoString("Outcomes"));
+    }
+
+    @Test
+    public void staticOverwriteOfManualRangeTargetRoutesThroughExistingTemporaryPartitionFlow() {
+        runStaticOverwriteOfNonAutomaticTarget(PartitionType.RANGE, 1, 0);
+    }
+
+    @Test
+    public void staticOverwriteOfListTargetIsStillSkipped() {
+        runStaticOverwriteOfNonAutomaticTarget(PartitionType.LIST, 0, 0);
+    }
+
+    private void runStaticOverwriteOfNonAutomaticTarget(PartitionType type, int expectedExisting,
+                                                        int expectedPreCreating) {
+        Database database = mock(Database.class);
+        when(database.getId()).thenReturn(7L);
+        OlapTable table = mockTable(/*partitioned*/ true, /*automatic*/ false);
+        when(table.getPartitionInfo().getType()).thenReturn(type);
+        PreSplitFlow.Prepared prepared = preparedFor(mock(ScanContext.class));
+        SampleSet samples = new SampleSet(List.of(), List.of(), new Estimates(1234L, 0L));
+        PreSplitPartitionScope scope = PreSplitPartitionScope.staticOverwrite(
+                List.of("p1"), List.of("p1_job"));
+
+        try (MockedStatic<TabletReshardUtils> reshardUtils = PresplitTestSupport.stubComputeNodeCount(1);
+                MockedStatic<PartitionSampleGrouper> grouper = Mockito.mockStatic(PartitionSampleGrouper.class);
+                MockedStatic<TabletPreSplitCoordinator> coordinator =
+                        Mockito.mockStatic(TabletPreSplitCoordinator.class);
+                MockedConstruction<ReservoirSampler> ignored = Mockito.mockConstruction(ReservoirSampler.class,
+                        (sampler, ctx) -> when(sampler.sample(any(SampleRequest.class))).thenReturn(samples))) {
+            grouper.when(() -> PartitionSampleGrouper.isManualRangePartitioned(any(OlapTable.class)))
+                    .thenCallRealMethod();
+            grouper.when(() -> PartitionSampleGrouper.groupSpecified(
+                            any(SampleSet.class), any(OlapTable.class), any(ConnectContext.class),
+                            anyLong(), eq(1234L), any(), eq(scope)))
+                    .thenReturn(List.of(mock(PartitionSamples.class)));
+            coordinator.when(() -> TabletPreSplitCoordinator.submitForExistingTemporaryPartitionsCombined(
+                            any(), any(), anyList(), anyInt(), any(), any(), any()))
+                    .thenReturn(new PreSplitOutcome.Skipped(SkipReason.NO_USEFUL_CUTS));
+
+            PreSplitFlow.runStaticOverwriteFlow(database, table, prepared, LoadKind.INSERT_FROM_TABLE,
+                    () -> false, mock(ConnectContext.class), scope);
+
+            coordinator.verify(() -> TabletPreSplitCoordinator.submitForExistingTemporaryPartitionsCombined(
+                    any(), any(), anyList(), anyInt(), any(), any(), any()), times(expectedExisting));
+            coordinator.verify(() -> TabletPreSplitCoordinator.submitForPartitionsCombined(
+                    any(), any(), anyList(), anyInt(), any(), any(), any()), times(expectedPreCreating));
+        }
+    }
+
+    @Test
+    public void dynamicOverwriteWaitUsesOriginalAdmissionLease() {
+        // A new leader may already exist by wait start; the dynamic route must carry the
+        // submitted job's original admission lease into the separate layout-ready wait.
         Database database = mock(Database.class);
         when(database.getId()).thenReturn(7L);
         OlapTable table = mockTable(/*partitioned*/ true, /*automatic*/ true);
         PreSplitFlow.Prepared prepared = preparedFor(mock(ScanContext.class));
         SampleSet samples = new SampleSet(List.of(), List.of(), Estimates.ZERO);
         TabletReshardJob combinedJob = mock(TabletReshardJob.class);
+        LeaderLease original = new LeaderLease(7L, 11L);
+        when(combinedJob.getAdmissionLease()).thenReturn(original);
 
         try (MockedStatic<TabletReshardUtils> reshardUtils = PresplitTestSupport.stubComputeNodeCount(1);
                 MockedStatic<PartitionSampleGrouper> grouper = Mockito.mockStatic(PartitionSampleGrouper.class);
@@ -304,9 +637,8 @@ public class PreSplitFlowTest {
             PreSplitFlow.runDynamicOverwriteFlow(database, table, prepared, LoadKind.INSERT_FROM_TABLE,
                     () -> false, mock(ConnectContext.class), 42L);
 
-            coordinator.verify(() -> TabletPreSplitCoordinator.awaitCombinedJobAllowingFallback(
-                    any(), eq(table), eq(combinedJob), any()), times(1));
-            Mockito.verify(combinedJob, times(1)).clearCleanupExcludedTransactionIds();
+            coordinator.verify(() -> TabletPreSplitCoordinator.awaitCombinedJobLayoutReadyAllowingFallback(
+                    any(), eq(table), eq(combinedJob), any(), eq(original)), times(1));
         }
     }
 
@@ -594,6 +926,160 @@ public class PreSplitFlowTest {
         }
     }
 
+    @Test
+    public void brokerLoadSingleFlowWaitsOnlyForTheLayout() {
+        // Broker Load begins its transaction after the hook, so it waits for the new layout, not for CLEANING to end.
+        Database database = mock(Database.class);
+        OlapTable table = mockTable(/*partitioned*/ false, /*automatic*/ false);
+        PreSplitFlow.Prepared prepared = preparedFor(mock(ScanContext.class));
+        TabletReshardJob reshardJob = mock(TabletReshardJob.class);
+        LeaderLease admissionLease = new LeaderLease(7L, 11L);
+        when(reshardJob.getAdmissionLease()).thenReturn(admissionLease);
+        PreSplitPipeline.PreparedReshardJob preparedJob = new PreSplitPipeline.PreparedReshardJob(reshardJob);
+        BooleanSupplierMarker shouldAbort = new BooleanSupplierMarker();
+
+        try (MockedStatic<TabletReshardUtils> reshardUtils = PresplitTestSupport.stubComputeNodeCount(1);
+                MockedStatic<PreSplitTargets> targets = Mockito.mockStatic(PreSplitTargets.class);
+                MockedStatic<DefaultPreSplitPipeline> pipelineStatic =
+                        Mockito.mockStatic(DefaultPreSplitPipeline.class);
+                MockedStatic<TabletPreSplitCoordinator> coordinator =
+                        Mockito.mockStatic(TabletPreSplitCoordinator.class)) {
+            stubEligibleTarget(targets, database, table);
+            stubPipelineFactory(pipelineStatic);
+            coordinator.when(() -> TabletPreSplitCoordinator.submitAsynchronously(
+                            any(), any(), anyLong(), any(), any(), any(), anyInt(), any()))
+                    .thenReturn(new PreSplitOutcome.Submitted(preparedJob));
+
+            PreSplitFlow.runSinglePartitionFlow(database, table, prepared, LoadKind.BROKER_LOAD, shouldAbort);
+
+            coordinator.verify(() -> TabletPreSplitCoordinator.awaitCombinedJobLayoutReadyAllowingFallback(
+                    eq(LoadKind.BROKER_LOAD), eq(table), eq(reshardJob), eq(shouldAbort), eq(admissionLease)),
+                    times(1));
+            coordinator.verify(() -> TabletPreSplitCoordinator.awaitFinishedAllowingFallback(
+                    any(), any(), any(), any(), any()), never());
+        }
+    }
+
+    @Test
+    public void brokerLoadMultiFlowWaitsOnlyForTheLayout() {
+        Database database = mock(Database.class);
+        when(database.getId()).thenReturn(7L);
+        OlapTable table = mockTable(/*partitioned*/ true, /*automatic*/ true);
+        PreSplitFlow.Prepared prepared = preparedFor(mock(ScanContext.class));
+        SampleSet samples = new SampleSet(List.of(), List.of(), Estimates.ZERO);
+        TabletReshardJob combinedJob = mock(TabletReshardJob.class);
+        LeaderLease admissionLease = new LeaderLease(7L, 11L);
+        when(combinedJob.getAdmissionLease()).thenReturn(admissionLease);
+        BooleanSupplierMarker shouldAbort = new BooleanSupplierMarker();
+
+        try (MockedStatic<TabletReshardUtils> reshardUtils = PresplitTestSupport.stubComputeNodeCount(1);
+                MockedStatic<PartitionSampleGrouper> grouper = Mockito.mockStatic(PartitionSampleGrouper.class);
+                MockedStatic<TabletPreSplitCoordinator> coordinator =
+                        Mockito.mockStatic(TabletPreSplitCoordinator.class);
+                MockedConstruction<ReservoirSampler> ignored = Mockito.mockConstruction(ReservoirSampler.class,
+                        (sampler, ctx) -> when(sampler.sample(any(SampleRequest.class))).thenReturn(samples))) {
+            grouper.when(() -> PartitionSampleGrouper.group(
+                            any(SampleSet.class), any(OlapTable.class), any(ConnectContext.class),
+                            anyLong(), anyLong(), any()))
+                    .thenReturn(List.of(mock(PartitionSamples.class)));
+            coordinator.when(() -> TabletPreSplitCoordinator.submitForPartitionsCombined(
+                            any(), any(), anyList(), anyInt(), any(), any(), any()))
+                    .thenReturn(new PreSplitOutcome.SubmittedCombined(combinedJob, List.of()));
+
+            PreSplitFlow.runMultiPartitionFlow(database, table, prepared,
+                    LoadKind.BROKER_LOAD, shouldAbort, mock(ConnectContext.class));
+
+            coordinator.verify(() -> TabletPreSplitCoordinator.awaitCombinedJobLayoutReadyAllowingFallback(
+                    eq(LoadKind.BROKER_LOAD), eq(table), eq(combinedJob), eq(shouldAbort), eq(admissionLease)),
+                    times(1));
+            coordinator.verify(() -> TabletPreSplitCoordinator.awaitCombinedJobAllowingFallback(
+                    any(), any(), any(), any()), never());
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void multiPartitionDataTierSizesEachPartitionFromAllOfItsFiles() throws Exception {
+        long savedLimit = Config.tablet_pre_split_data_tier_scan_byte_limit;
+        int savedMinFiles = Config.tablet_pre_split_data_tier_min_scan_files;
+        int savedCap = Config.tablet_pre_split_max_partitions_per_load;
+        Config.tablet_pre_split_data_tier_scan_byte_limit = 5L << 30;
+        Config.tablet_pre_split_data_tier_min_scan_files = 1;
+        Config.tablet_pre_split_max_partitions_per_load = 0;
+        try {
+            Column dt = new Column("dt", DateType.DATE);
+            List<TBrokerFileStatus> files = new ArrayList<>();
+            for (int i = 0; i < 2; i++) {
+                files.add(brokerFileStatus("s3://bucket/dt=2026-09-10/f" + i + ".parquet", 1L << 30));
+            }
+            for (int i = 0; i < 8; i++) {
+                files.add(brokerFileStatus("s3://bucket/dt=2026-09-11/f" + i + ".parquet", 1L << 30));
+            }
+            BrokerFileGroup fileGroup = mock(BrokerFileGroup.class);
+            when(fileGroup.getFileFormat()).thenReturn("parquet");
+            when(fileGroup.getColumnsFromPath()).thenReturn(List.of("dt"));
+            BrokerLoadScanContext scanContext = new BrokerLoadScanContext(new BrokerDesc(Map.of()),
+                    List.of(fileGroup), List.of(files), mock(ComputeResource.class), "UTC");
+            PreSplitFlow.Prepared prepared = new PreSplitFlow.Prepared(scanContext, List.of(bigintColumn("sort_col")),
+                    List.of(dt), 10L << 30, mock(ComputeResource.class), List.of());
+            // The lighter date keeps a whole file of its two, so it returns more sampled rows than its
+            // byte share: 6 rows against 4.
+            List<String> rows = new ArrayList<>();
+            for (int i = 0; i < 10; i++) {
+                rows.add("{\"data\":[" + i + ", \"" + (i < 6 ? "2026-09-10" : "2026-09-11") + "\"]}");
+            }
+            BrokerLoadSampleSubqueryExecutor executor = new BrokerLoadSampleSubqueryExecutor(
+                    (sql, computeResource, timeout) -> List.of(jsonResultBatch(rows.toArray(new String[0]))));
+            Database database = mock(Database.class);
+            OlapTable table = mockTable(/*partitioned*/ true, /*automatic*/ true);
+            when(table.getPartitionInfo().getPartitionColumns(any())).thenReturn(List.of(dt));
+            ArgumentCaptor<List<PartitionSamples>> groups = ArgumentCaptor.forClass(List.class);
+
+            try (MockedStatic<TabletReshardUtils> reshardUtils = PresplitTestSupport.stubComputeNodeCount(1);
+                    MockedStatic<DefaultPreSplitPipeline> pipeline = Mockito.mockStatic(DefaultPreSplitPipeline.class);
+                    MockedStatic<AnalyzerUtils> analyzerUtils = Mockito.mockStatic(AnalyzerUtils.class);
+                    MockedConstruction<AlterTableClauseAnalyzer> analyzer =
+                            Mockito.mockConstruction(AlterTableClauseAnalyzer.class, (mockObj, ctx) -> { });
+                    MockedConstruction<Locker> locker = Mockito.mockConstruction(Locker.class);
+                    MockedStatic<TabletPreSplitCoordinator> coordinator =
+                            Mockito.mockStatic(TabletPreSplitCoordinator.class)) {
+                pipeline.when(() -> DefaultPreSplitPipeline.sampleSubqueryExecutorFor(LoadKind.BROKER_LOAD))
+                        .thenReturn(executor);
+                stubPartitionName(analyzerUtils, table, "2026-09-10", "p20260910");
+                stubPartitionName(analyzerUtils, table, "2026-09-11", "p20260911");
+                coordinator.when(() -> TabletPreSplitCoordinator.submitForPartitionsCombined(
+                                any(), any(), groups.capture(), anyInt(), any(), any(), any()))
+                        .thenReturn(new PreSplitOutcome.Skipped(SkipReason.NO_USEFUL_CUTS));
+
+                PreSplitFlow.runMultiPartitionFlow(database, table, prepared, LoadKind.BROKER_LOAD,
+                        () -> false, mock(ConnectContext.class));
+            }
+
+            List<PartitionSamples> captured = groups.getValue();
+            Assertions.assertEquals(List.of("p20260911", "p20260910"),
+                    captured.stream().map(PartitionSamples::partitionName).toList(), "heaviest by bytes first");
+            Assertions.assertEquals(List.of(8L << 30, 2L << 30),
+                    captured.stream().map(PartitionSamples::estimatedBytes).toList());
+        } finally {
+            Config.tablet_pre_split_data_tier_scan_byte_limit = savedLimit;
+            Config.tablet_pre_split_data_tier_min_scan_files = savedMinFiles;
+            Config.tablet_pre_split_max_partitions_per_load = savedCap;
+        }
+    }
+
+    private static void stubPartitionName(MockedStatic<AnalyzerUtils> analyzerUtils, OlapTable table,
+                                          String formattedValue, String partitionName) {
+        analyzerUtils.when(() -> AnalyzerUtils.getAddPartitionClauseFromPartitionValues(
+                        eq(table), eq(List.of(List.of(formattedValue))), anyBoolean(), any()))
+                .thenAnswer(invocation -> {
+                    AddPartitionClause clause = new AddPartitionClause(null, null, null, false);
+                    PartitionDesc desc = mock(PartitionDesc.class);
+                    when(desc.getPartitionName()).thenReturn(partitionName);
+                    clause.setResolvedPartitionDescList(List.of(desc));
+                    return clause;
+                });
+    }
+
     // ---------- runDataTierSampler ----------
 
     @Test
@@ -654,6 +1140,66 @@ public class PreSplitFlowTest {
         Assertions.assertEquals(DefaultPreSplitPipeline.TIER_LABEL_DATA_TIER,
                 profile.toRuntimeProfile().getInfoString("SourceTiers"),
                 "a failed sampler must still expose the tier that ran");
+        Assertions.assertEquals("SKIPPED: SAMPLE_FAILED", profile.toRuntimeProfile().getInfoString("Outcomes"));
+    }
+
+    @Test
+    public void runDataTierSamplerRecordsAnUnsupportedSourceAsAnEligibilitySkip() {
+        OlapTable table = mockTable(/*partitioned*/ true, /*automatic*/ true);
+        PreSplitFlow.Prepared prepared = preparedFor(mock(ScanContext.class));
+        PreSplitProfile profile = new PreSplitProfile();
+
+        boolean savedHasInit = MetricRepo.hasInit;
+        MetricRepo.hasInit = true;
+        try (MockedConstruction<ReservoirSampler> ignored = Mockito.mockConstruction(ReservoirSampler.class,
+                (sampler, ctx) -> when(sampler.sample(any(SampleRequest.class))).thenThrow(
+                        new PreSplitSourceUnsupportedException(SkipReason.UNSUPPORTED_LOAD_SOURCE, "synthetic")))) {
+            long eligibilityBefore = eligibilitySkipped("unsupported_load_source");
+            long sampleFailedBefore = samplerFailed("sample_failed");
+            try (PreSplitProfile.Scope attempt = PreSplitProfile.startAttempt(profile, LoadKind.BROKER_LOAD)) {
+                Assertions.assertNull(PreSplitFlow.runDataTierSampler(table, prepared, LoadKind.BROKER_LOAD));
+            }
+            Assertions.assertEquals(eligibilityBefore + 1L, eligibilitySkipped("unsupported_load_source"));
+            Assertions.assertEquals(sampleFailedBefore, samplerFailed("sample_failed"));
+        } finally {
+            MetricRepo.hasInit = savedHasInit;
+        }
+        Assertions.assertEquals("SKIPPED: UNSUPPORTED_LOAD_SOURCE",
+                profile.toRuntimeProfile().getInfoString("Outcomes"));
+    }
+
+    @Test
+    public void brokerBackedBrokerLoadIsAnUnsupportedSourceNotASamplerFailure() {
+        OlapTable table = mockTable(/*partitioned*/ true, /*automatic*/ true);
+        BrokerFileGroup fileGroup = mock(BrokerFileGroup.class);
+        when(fileGroup.getFileFormat()).thenReturn("parquet");
+        PreSplitFlow.Prepared prepared = preparedFor(new BrokerLoadScanContext(
+                new BrokerDesc("the_broker", Map.of()), List.of(fileGroup),
+                List.of(List.of(brokerFileStatus("s3://bucket/a.parquet", 1024L))),
+                mock(ComputeResource.class), "UTC"));
+        PreSplitProfile profile = new PreSplitProfile();
+
+        boolean savedHasInit = MetricRepo.hasInit;
+        MetricRepo.hasInit = true;
+        try {
+            long eligibilityBefore = eligibilitySkipped("unsupported_load_source");
+            long sampleFailedBefore = samplerFailed("sample_failed");
+            try (PreSplitProfile.Scope attempt = PreSplitProfile.startAttempt(profile, LoadKind.BROKER_LOAD)) {
+                Assertions.assertNull(PreSplitFlow.runDataTierSampler(table, prepared, LoadKind.BROKER_LOAD));
+            }
+            Assertions.assertEquals(eligibilityBefore + 1L, eligibilitySkipped("unsupported_load_source"));
+            Assertions.assertEquals(sampleFailedBefore, samplerFailed("sample_failed"));
+        } finally {
+            MetricRepo.hasInit = savedHasInit;
+        }
+    }
+
+    private static long eligibilitySkipped(String label) {
+        return MetricRepo.COUNTER_TABLET_PRE_SPLIT_ELIGIBILITY_SKIPPED.getMetric(label).getValue();
+    }
+
+    private static long samplerFailed(String label) {
+        return MetricRepo.COUNTER_TABLET_PRE_SPLIT_SAMPLER_FAILED.getMetric(label).getValue();
     }
 
     @Test
@@ -854,7 +1400,7 @@ public class PreSplitFlowTest {
     @Test
     public void metaTierMultiPartitionBrokerLoadFallsBackWhenSourceUnsupported() {
         // The Broker Load provider raises MetaTierUnavailableException for a source FE-local footer
-        // reads cannot serve (broker-backed, non-identity file group, non-Parquet/ORC format). That
+        // reads cannot serve (broker-backed, a mapped key column or a WHERE clause, non-Parquet/ORC format). That
         // must degrade to the data tier, never abort the flow.
         OlapTable table = mockTable(/*partitioned*/ true, /*automatic*/ true);
         PreSplitFlow.Prepared prepared = preparedWithPartitionInSortKey(mock(ScanContext.class));
@@ -899,6 +1445,23 @@ public class PreSplitFlowTest {
                 /*estimatedBytes*/ 0L, mock(ComputeResource.class), List.of());
     }
 
+    private static PreSplitFlow.Prepared preparedWithBytes(long estimatedBytes) {
+        List<Column> sortKey = List.of(bigintColumn("sort_col"));
+        return new PreSplitFlow.Prepared(mock(ScanContext.class), sortKey, List.of(),
+                estimatedBytes, mock(ComputeResource.class), List.of());
+    }
+
+    /**
+     * Open the coordinator's statics with the real floor helper: only the {@code submit*} methods are
+     * stubbed (to {@code submitOutcome}), so the floor is evaluated for real and a plain mock cannot turn it off.
+     */
+    private static MockedStatic<TabletPreSplitCoordinator> coordinatorWithRealFloor(PreSplitOutcome submitOutcome) {
+        return Mockito.mockStatic(TabletPreSplitCoordinator.class,
+                invocation -> invocation.getMethod().getName().startsWith("submit")
+                        ? submitOutcome
+                        : invocation.callRealMethod());
+    }
+
     /**
      * A {@link PreSplitFlow.Prepared} whose partition source column is also the sort key — the shape
      * the meta-tier multi-partition sampler requires (it lifts each partition value out of the
@@ -941,7 +1504,7 @@ public class PreSplitFlowTest {
     private static DefaultPreSplitPipeline stubPipelineFactory(MockedStatic<DefaultPreSplitPipeline> pipelineStatic) {
         DefaultPreSplitPipeline pipeline = mock(DefaultPreSplitPipeline.class);
         pipelineStatic.when(() -> DefaultPreSplitPipeline.forLoadKind(
-                        any(), any(), any(), anyLong(), any(), any()))
+                        any(), any(), any(), anyLong(), any(), any(), anyBoolean()))
                 .thenReturn(pipeline);
         return pipeline;
     }

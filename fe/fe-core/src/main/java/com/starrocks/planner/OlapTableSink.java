@@ -61,6 +61,7 @@ import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.RangePartitionInfo;
 import com.starrocks.catalog.Replica;
 import com.starrocks.catalog.TableName;
+import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableProperty;
 import com.starrocks.catalog.Tablet;
 import com.starrocks.common.AnalysisException;
@@ -74,6 +75,7 @@ import com.starrocks.common.Status;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.lake.qe.scheduler.DefaultSharedDataWorkerProvider;
+import com.starrocks.lake.qe.scheduler.SkipBlacklistSharedDataWorkerProvider;
 import com.starrocks.load.Load;
 import com.starrocks.planner.expression.ExprToThrift;
 import com.starrocks.qe.ConnectContext;
@@ -144,6 +146,8 @@ public class OlapTableSink extends DataSink {
 
     // input variables
     private OlapTable dstTable;
+    // Set by complete() under the table lock, see doubleWriteRoutes.
+    private Map<Long, Long> doubleWritePartitions;
     private final TupleDescriptor tupleDescriptor;
     // specified partition ids. this list should not be empty and should contains all related partition ids
     private List<Long> partitionIds;
@@ -159,6 +163,9 @@ public class OlapTableSink extends DataSink {
     private int autoIncrementSlotId;
     private boolean enableAutomaticPartition;
     private TPartialUpdateMode partialUpdateMode;
+    // Flexible partial update: set by the planner that put the hidden per-row column-set slot
+    // (Load.LOAD_CSET_COLUMN) right before "__op" in the tuple. The flag, not the slot names, tells BE.
+    private boolean flexiblePartialUpdate = false;
     private ComputeResource computeResource = WarehouseManager.DEFAULT_RESOURCE;
     private long automaticBucketSize = 0;
     private boolean enableDynamicOverwrite = false;
@@ -234,7 +241,7 @@ public class OlapTableSink extends DataSink {
         tSink.setTxn_id(txnId);
         tSink.setNull_expr_in_auto_increment(nullExprInAutoIncrement);
         tSink.setMiss_auto_increment_column(missAutoIncrementColumn);
-        tSink.setAuto_increment_slot_id(autoIncrementSlotId);
+        tSink.setAuto_increment_slot_id(autoIncrementSlotIdForWrite());
         GlobalTransactionMgr globalTransactionMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
         TransactionState explicitTxnState = globalTransactionMgr.reserveExplicitTransactionLayout(
                 txnId, dbId, dstTable.getId());
@@ -263,6 +270,13 @@ public class OlapTableSink extends DataSink {
         tSink.setAutomatic_bucket_size(automaticBucketSize);
         tSink.setEncryption_meta(GlobalStateMgr.getCurrentState().getKeyMgr().getCurrentKEKAsEncryptionMeta());
         tSink.setEnable_data_file_bundling(dstTable.isFileBundling());
+        // Shared-data writers decide the physical shape of JSON columns from the table's flat_json.*
+        // properties. Carry them on the sink: the CN otherwise reads them from its tablet metadata cache
+        // and falls back to be.conf on a miss, and under light_weight_tablet_creation nothing is cached
+        // before a tablet's first publish, so every first write would ignore the table's settings.
+        if (writesToCloudNativeTable() && dstTable.getFlatJsonConfig() != null) {
+            tSink.setFlat_json_config(dstTable.getFlatJsonConfig().toTFlatJsonConfig());
+        }
         tSink.setEnable_lake_per_partition_coordinator_txn_log(
                 Config.lake_enable_per_partition_coordinator_txn_log);
         Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(dbId);
@@ -290,6 +304,12 @@ public class OlapTableSink extends DataSink {
         if (!dstTable.isCloudNativeTableOrMaterializedView()) {
             return NO_MULTI_NODE_WRITE;
         }
+        // A flexible partial update is a stream load, which never spreads (see isStreamingLoad below). Stated
+        // on its own because its per-row column-set dictionary is delivered on the assumption that one node
+        // writes each tablet.
+        if (flexiblePartialUpdate) {
+            return NO_MULTI_NODE_WRITE;
+        }
         // Rows sharing a key are not spread: an aggregate, unique or primary key table routes by a
         // crc32 hash of the key columns, so all of a key's rows reach one node and meet in one writer
         // in arrival order. A REPLACE, or an upsert-then-delete of the same key inside one
@@ -299,8 +319,9 @@ public class OlapTableSink extends DataSink {
         // Bundled data files are what make the fold safe to widen across nodes: each node opens its
         // OWN bundle file (uuid-named, so no collision) and every SegmentMetadataPB carries its own
         // filename plus bundle_file_offset, so concatenating segments from several bundles resolves
-        // correctly. It also keeps the publish-side check "all segments have offsets or none do"
-        // satisfied, which a mix of bundling and non-bundling writers would violate.
+        // correctly. Bundling alone does not make every writer bundle, though: a node whose share of the
+        // tablet fills a memtable writes standalone segments, so BE's fold gives those offset 0 to keep
+        // the check "all segments have offsets or none do" satisfied.
         if (!dstTable.isFileBundling()) {
             return NO_MULTI_NODE_WRITE;
         }
@@ -529,6 +550,15 @@ public class OlapTableSink extends DataSink {
         this.partialUpdateMode = mode;
     }
 
+    // Must be called before complete(), which writes it to the thrift sink.
+    public void setFlexiblePartialUpdate(boolean flexiblePartialUpdate) {
+        this.flexiblePartialUpdate = flexiblePartialUpdate;
+    }
+
+    public boolean isFlexiblePartialUpdate() {
+        return flexiblePartialUpdate;
+    }
+
     public void setDynamicOverwrite(boolean enableDynamicOverwrite) {
         this.enableDynamicOverwrite = enableDynamicOverwrite;
     }
@@ -549,12 +579,59 @@ public class OlapTableSink extends DataSink {
         this.targetWriteIndexId = targetWriteIndexId;
     }
 
+    // A write that persists only a target index which does not store the AUTO_INCREMENT column must not fill it:
+    // filling would allocate ids from the table's counter and discard them.
+    private int autoIncrementSlotIdForWrite() {
+        if (autoIncrementSlotId == -1 || targetWriteIndexId == null) {
+            return autoIncrementSlotId;
+        }
+        String columnName = tupleDescriptor.getSlot(autoIncrementSlotId).getColumn().getName();
+        MaterializedIndexMeta indexMeta = dstTable.getIndexMetaByMetaId(targetWriteIndexId);
+        if (indexMeta != null && indexMeta.getSchema().stream().noneMatch(c -> c.getName().equalsIgnoreCase(columnName))) {
+            return -1;
+        }
+        return autoIncrementSlotId;
+    }
+
     public void complete(String mergeCondition) throws StarRocksException {
         TOlapTableSink tSink = tDataSink.getOlap_table_sink();
         if (mergeCondition != null && !mergeCondition.isEmpty()) {
             tSink.setMerge_condition(mergeCondition);
         }
         complete();
+    }
+
+    /**
+     * The online-optimize double-write routes this load must follow, read under the table lock complete() holds.
+     *
+     * <p>A DML planned off a copy ({@code OlapTable#copyOnlyForQuery}) builds this sink from the copy, but the
+     * routes have to come from the published table, as they did before planning moved off the lock: the
+     * {@code OnlineOptimizeJobV2} watershed protocol relies on this read conflicting with the job's database
+     * WRITE lock, and a job cancelled after the copy was taken has dropped its temp partition by now. A route
+     * counts only if the copy has its temp partition: one created after the copy belongs to a job enabled after
+     * this load's txn id was allocated, i.e. below the job's watershed, which the job waits for instead.
+     */
+    @VisibleForTesting
+    static Map<Long, Long> doubleWriteRoutes(long dbId, OlapTable dstTable) {
+        if (dstTable.isOlapExternalTable()) {
+            // Its ids are the remote cluster's, which name nothing in this one.
+            return dstTable.getDoubleWritePartitions();
+        }
+        Table published = GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(dbId, dstTable.getId());
+        if (!(published instanceof OlapTable publishedOlap) || published == dstTable) {
+            return dstTable.getDoubleWritePartitions();
+        }
+        Map<Long, Long> publishedRoutes = publishedOlap.getDoubleWritePartitions();
+        if (publishedRoutes == null || publishedRoutes.isEmpty()) {
+            return Map.of();
+        }
+        Map<Long, Long> routes = new HashMap<>();
+        publishedRoutes.forEach((source, temp) -> {
+            if (dstTable.getPartition(source) != null && dstTable.getPartition(temp) != null) {
+                routes.put(source, temp);
+            }
+        });
+        return routes;
     }
 
     public List<Long> getOpenPartitions() {
@@ -615,8 +692,10 @@ public class OlapTableSink extends DataSink {
         Set<Long> openPartitionIds = partitionIds.stream().collect(
                 Collectors.toCollection(() -> new TreeSet<>(Collections.reverseOrder())))
                 .stream().limit(limit).collect(Collectors.toSet());
-        if (!dstTable.getDoubleWritePartitions().isEmpty()) {
-            openPartitionIds.addAll(dstTable.getDoubleWritePartitions().keySet());
+        Map<Long, Long> doubleWrites = doubleWritePartitions != null
+                ? doubleWritePartitions : dstTable.getDoubleWritePartitions();
+        if (!doubleWrites.isEmpty()) {
+            openPartitionIds.addAll(doubleWrites.keySet());
         }
 
         return openPartitionIds.stream().collect(Collectors.toList());
@@ -691,9 +770,14 @@ public class OlapTableSink extends DataSink {
             }
             tSink.setNum_replicas(numReplicas);
             tSink.setNeed_gen_rollup(dstTable.shouldLoadToNewRollup());
-            tSink.setSchema(createSchema(tSink.getDb_id(), dstTable, tupleDescriptor, targetWriteIndexId, true));
+            tSink.setSchema(createSchema(tSink.getDb_id(), dstTable, tupleDescriptor, targetWriteIndexId, true,
+                    flexiblePartialUpdate));
+            if (flexiblePartialUpdate) {
+                tSink.setFlexible_partial_update(true);
+            }
 
             TransactionState txnState = getTransactionState(tSink, dstTable.isOlapExternalTable());
+            doubleWritePartitions = doubleWriteRoutes(dbId, dstTable);
 
             TOlapTablePartitionParam partitionParam = createPartition(tSink.getDb_id(), dstTable, tupleDescriptor,
                     enableAutomaticPartition, automaticBucketSize, getOpenPartitions(), txnState, targetWriteIndexId);
@@ -705,7 +789,8 @@ public class OlapTableSink extends DataSink {
             // replica set. It has to be true of every location this load will ever receive, and the
             // location just built is not all of them: a partition that automatic partitioning creates
             // DURING the load gets its tablets from FrontendServiceImpl.buildCreatePartitionResponse,
-            // long after this flag is serialised.
+            // and a sub-partition that automatic bucketing adds gets them from
+            // updateImmutablePartitionInternal, both long after this flag is serialised.
             //
             // So the flag is the OR of what the plan produced and what that later path may produce.
             // createLocation recorded the width on the transaction exactly when this load can reach
@@ -739,7 +824,6 @@ public class OlapTableSink extends DataSink {
                 tSink.setEnable_colocate_mv_index(true);
             }
 
-            Map<Long, Long> doubleWritePartitions = dstTable.getDoubleWritePartitions();
             if (!doubleWritePartitions.isEmpty()) {
                 List<Long> doubleWritePartitionIds = new ArrayList<>();
                 for (Long partitionId : partitionIds) {
@@ -814,6 +898,14 @@ public class OlapTableSink extends DataSink {
     // passes true.
     public static TOlapTableSchemaParam createSchema(long dbId, OlapTable table, TupleDescriptor tupleDescriptor,
                                                      @Nullable Long targetWriteIndexId, boolean emitDistributedExprs) {
+        return createSchema(dbId, table, tupleDescriptor, targetWriteIndexId, emitDistributedExprs, false);
+    }
+
+    // flexiblePartialUpdate: the tuple carries the hidden per-row column-set slot right before "__op" (see
+    // setFlexiblePartialUpdate), and the index column lists name it at the same place.
+    public static TOlapTableSchemaParam createSchema(long dbId, OlapTable table, TupleDescriptor tupleDescriptor,
+                                                     @Nullable Long targetWriteIndexId, boolean emitDistributedExprs,
+                                                     boolean flexiblePartialUpdate) {
         TOlapTableSchemaParam schemaParam = new TOlapTableSchemaParam();
         schemaParam.setDb_id(dbId);
         schemaParam.setTable_id(table.getId());
@@ -856,6 +948,9 @@ public class OlapTableSink extends DataSink {
             }
 
             if (table.getKeysType() == KeysType.PRIMARY_KEYS) {
+                if (flexiblePartialUpdate) {
+                    columns.add(Load.LOAD_CSET_COLUMN);
+                }
                 columns.add(Load.LOAD_OP_COLUMN);
             }
 
@@ -885,6 +980,9 @@ public class OlapTableSink extends DataSink {
                 }
 
                 Expr whereClause = indexMeta.getWhereClause().clone();
+                if (indexMeta.getSyncMvDefinition() != null) {
+                    whereClause = ExprUtils.rewriteStructFieldSlotRefs(whereClause);
+                }
                 List<SlotRef> slots = Lists.newArrayList();
                 whereClause.collect(SlotRef.class, slots);
 
@@ -1033,6 +1131,28 @@ public class OlapTableSink extends DataSink {
         return filterTargetWriteIndexes(candidates, physicalPartition, targetWriteIndexId);
     }
 
+    // Returns a copy of the table's partition expr with its slot ref bound to the partition column's slot in
+    // tupleDescriptor. The partition expr is table metadata, shared with the table copies that planners use, and
+    // plans of the same table can be built at the same time (a stream load and an INSERT, for example). Binding
+    // the shared expr in place can put another plan's slot id into this plan, and the BE then fails with
+    // "slot_id N not found" when it evaluates the partition expr.
+    private static Expr bindPartitionExprToTuple(Expr partitionExpr, TupleDescriptor tupleDescriptor) {
+        Expr expr = partitionExpr.clone();
+        List<SlotRef> slotRefs = Lists.newArrayList();
+        expr.collect(SlotRef.class, slotRefs);
+        Preconditions.checkState(slotRefs.size() == 1);
+        // default slot is table column slot, when there are some expr on column
+        // the slot desc will change, so we need to reset the slot desc
+        for (SlotDescriptor slotDesc : tupleDescriptor.getSlots()) {
+            Column column = slotDesc.getColumn();
+            if (column.getName().equalsIgnoreCase(slotRefs.get(0).getColumnName())) {
+                slotRefs.get(0).setDesc(slotDesc);
+                break;
+            }
+        }
+        return expr;
+    }
+
     public static TOlapTablePartitionParam createPartition(long dbId, OlapTable table,
                                                            TupleDescriptor tupleDescriptor,
                                                            boolean enableAutomaticPartition,
@@ -1097,42 +1217,16 @@ public class OlapTableSink extends DataSink {
                     Preconditions.checkArgument(partitionExprs.size() == 1,
                             "Number of partition expr is not 1 for automatic partition table, expr num="
                                     + partitionExprs.size());
-                    Expr expr = partitionExprs.get(0);
-                    List<SlotRef> slotRefs = Lists.newArrayList();
-                    expr.collect(SlotRef.class, slotRefs);
-                    Preconditions.checkState(slotRefs.size() == 1);
-                    // default slot is table column slot, when there are some expr on column
-                    // the slot desc will change, so we need to reset the slot desc
-                    for (SlotDescriptor slotDesc : tupleDescriptor.getSlots()) {
-                        Column column = slotDesc.getColumn();
-                        if (column.getName().equalsIgnoreCase(slotRefs.get(0).getColumnName())) {
-                            slotRefs.get(0).setDesc(slotDesc);
-                            break;
-                        }
-                    }
-                    partitionParam.setPartition_exprs(ExprToThrift.treesToThrift(
-                            exprPartitionInfo.getPartitionExprs(table.getIdToColumn())));
+                    Expr expr = bindPartitionExprToTuple(partitionExprs.get(0), tupleDescriptor);
+                    partitionParam.setPartition_exprs(ExprToThrift.treesToThrift(Lists.newArrayList(expr)));
                 } else if (rangePartitionInfo instanceof ExpressionRangePartitionInfoV2) {
                     ExpressionRangePartitionInfoV2 expressionRangePartitionInfoV2 = (ExpressionRangePartitionInfoV2) rangePartitionInfo;
                     List<Expr> partitionExprs = expressionRangePartitionInfoV2.getPartitionExprs(table.getIdToColumn());
                     Preconditions.checkArgument(partitionExprs.size() == 1,
                             "Number of partition expr is not 1 for expression partition table, expr num="
                                     + partitionExprs.size());
-                    Expr expr = partitionExprs.get(0);
-                    List<SlotRef> slotRefs = Lists.newArrayList();
-                    expr.collect(SlotRef.class, slotRefs);
-                    Preconditions.checkState(slotRefs.size() == 1);
-                    // default slot is table column slot, when there are some expr on column
-                    // the slot desc will change, so we need to reset the slot desc
-                    for (SlotDescriptor slotDesc : tupleDescriptor.getSlots()) {
-                        Column column = slotDesc.getColumn();
-                        if (column.getName().equalsIgnoreCase(slotRefs.get(0).getColumnName())) {
-                            slotRefs.get(0).setDesc(slotDesc);
-                            break;
-                        }
-                    }
-                    partitionParam.setPartition_exprs(ExprToThrift.treesToThrift(
-                            expressionRangePartitionInfoV2.getPartitionExprs(table.getIdToColumn())));
+                    Expr expr = bindPartitionExprToTuple(partitionExprs.get(0), tupleDescriptor);
+                    partitionParam.setPartition_exprs(ExprToThrift.treesToThrift(Lists.newArrayList(expr)));
                 }
                 break;
             }
@@ -1473,16 +1567,20 @@ public class OlapTableSink extends DataSink {
         // upper bound on it.
         int writerWidth = Math.min(writerNodeCount, writerCandidates.size());
         // Hand the resolved width to the create-partition path, which has to make this same decision for
-        // a partition that does not exist yet. Only for a load that partitions automatically -- no other
-        // load can reach that path, and recording it for one that cannot would turn on
-        // enable_multi_node_write (complete() reads this back) for a load that never spreads anything.
+        // a partition that does not exist yet, and to the immutable-partition path, which makes it for a
+        // sub-partition that automatic bucketing adds during the load. Only for a load that can reach one
+        // of them -- recording it for one that cannot would turn on enable_multi_node_write (complete()
+        // reads this back) for a load that never spreads anything. getAutomaticBucketSize() > 0 is the
+        // same test the planners use to set this sink's automatic_bucket_size, which is what makes BE
+        // mark a sub-partition immutable and ask for a new one.
         //
         // Recorded against THIS table. One transaction can carry several: a multi-table Broker Load
         // plans a sink per table on one txn id before any of them runs, and every input to the width
         // -- file bundling, colocate MV, and the estimated size -- belongs to one table. A shared
         // value would let this table's width answer another table's create-partition RPC, and set
         // that table's flag, with nothing having established its eligibility.
-        if (writerWidth > 1 && txnState != null && partitionParam.isEnable_automatic_partition()) {
+        if (writerWidth > 1 && txnState != null
+                && (partitionParam.isEnable_automatic_partition() || table.getAutomaticBucketSize() > 0)) {
             txnState.setMultiNodeWriteWidth(table.getId(), writerWidth);
         }
         for (TOlapTablePartition tPhysicalPartition : partitionParam.getPartitions()) {
@@ -1556,7 +1654,16 @@ public class OlapTableSink extends DataSink {
         // Double-check the tablet location backend alive info
         if (RunMode.isSharedDataMode()) {
             // NOTE: shared-nothing workerProvider.allowUsingBackupNode() == false, so don't bother to create it
-            WorkerProvider.Factory workerProviderFactory = new DefaultSharedDataWorkerProvider.Factory();
+            // Pick the provider as the scan does (CoordinatorPreprocessor): the session's routing policy, and with
+            // skip_black_list a blocklisted but alive node stays usable. A load without a session uses the defaults.
+            ConnectContext context = ConnectContext.get();
+            SessionVariable sessionVariable = context != null ? context.getSessionVariable() : null;
+            SessionVariableConstants.BlacklistBackupRoutingPolicy backupRoutingPolicy = sessionVariable != null
+                    ? sessionVariable.getBlacklistBackupRoutingPolicy()
+                    : SessionVariableConstants.BlacklistBackupRoutingPolicy.getDefault();
+            WorkerProvider.Factory workerProviderFactory = sessionVariable != null && sessionVariable.isSkipBlackList()
+                    ? new SkipBlacklistSharedDataWorkerProvider.Factory(backupRoutingPolicy)
+                    : new DefaultSharedDataWorkerProvider.Factory(backupRoutingPolicy);
             WorkerProvider workerProvider = workerProviderFactory.captureAvailableWorkers(
                     GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo(), false, 0,
                     SessionVariableConstants.ComputationFragmentSchedulingPolicy.ALL_NODES, computeResource);
@@ -1566,7 +1673,8 @@ public class OlapTableSink extends DataSink {
                     List<Long> nodeIds = location.getNode_ids();
                     for (long id : nodeIds) {
                         if (!workerProvider.isDataNodeAvailable(id)) {
-                            long backupId = workerProvider.selectBackupWorker(id);
+                            // The tablet is the affinity key, the same key the scan uses, so both agree on the backup.
+                            long backupId = workerProvider.selectBackupWorker(id, location.getTablet_id());
                             if (backupId == -1) {
                                 // error out
                                 workerProvider.reportWorkerNotFoundException();

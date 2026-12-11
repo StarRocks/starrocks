@@ -122,8 +122,11 @@ public class SqlCredentialRedactor {
     // key'='value
     // key"="value
     // Values can contain spaces and span multiple lines, separated by commas
-    private static final int MAX_KEY_LENGTH =
-            CREDENTIAL_KEYS.stream().map(String::length).max(Integer::compareTo).orElse(1);
+    // A prefixed key (PrintableMap.SENSITIVE_KEY_PREFIX) ends with a variable suffix such as a storage account
+    // host name, which can be up to 253 characters.
+    private static final int MAX_KEY_LENGTH = Math.max(
+            CREDENTIAL_KEYS.stream().map(String::length).max(Integer::compareTo).orElse(1),
+            PrintableMap.SENSITIVE_KEY_PREFIX.stream().map(p -> p.length() + 253).max(Integer::compareTo).orElse(1));
     // NOTE: MAX_KEY_LENGTH is used to avoid matching too many characters of a long string
     private static final Pattern KEY_VALUE_PATTERN = Pattern.compile(
             "([\"'])" +                                    // quote
@@ -155,7 +158,6 @@ public class SqlCredentialRedactor {
             Pattern.CASE_INSENSITIVE | Pattern.DOTALL | Pattern.MULTILINE
     );
 
-    private static final String REDACTED_VALUE = "***";
     private static final String LDAP_SIMPLE_AUTH_PLUGIN = "AUTHENTICATION_LDAP_SIMPLE";
 
     /**
@@ -169,6 +171,11 @@ public class SqlCredentialRedactor {
         String lower = sql.toLowerCase(Locale.ROOT);
         for (String key : CREDENTIAL_KEYS_LOWERCASE) {
             if (lower.indexOf(key) >= 0) {
+                return true;
+            }
+        }
+        for (String prefix : PrintableMap.SENSITIVE_KEY_PREFIX) {
+            if (lower.indexOf(prefix) >= 0) {
                 return true;
             }
         }
@@ -216,7 +223,7 @@ public class SqlCredentialRedactor {
             String keySuffix = matcher.group(3) != null ? matcher.group(3) : "";
 
             // Check if this key should be redacted (case-insensitive)
-            if (CREDENTIAL_KEYS_LOWERCASE.contains(key.toLowerCase(Locale.ROOT))) {
+            if (isCredentialKey(key)) {
                 // Append text before the match
                 result.append(sql, lastEnd, matcher.start());
 
@@ -225,10 +232,10 @@ public class SqlCredentialRedactor {
                 if (matcher.group(4) != null && matcher.group(5) != null) {
                     // Quoted value case
                     String valueQuote = matcher.group(4);
-                    replacement = keyPrefix + key + keySuffix + " = " + valueQuote + REDACTED_VALUE + valueQuote;
+                    replacement = keyPrefix + key + keySuffix + " = " + valueQuote + CredentialMask.SHORT + valueQuote;
                 } else {
                     // Unquoted value case
-                    replacement = keyPrefix + key + keySuffix + " = " + REDACTED_VALUE;
+                    replacement = keyPrefix + key + keySuffix + " = " + CredentialMask.SHORT;
                 }
                 result.append(replacement);
             } else {
@@ -241,6 +248,19 @@ public class SqlCredentialRedactor {
         // Append remaining text
         result.append(sql, lastEnd, sql.length());
         return result.toString();
+    }
+
+    private static boolean isCredentialKey(String key) {
+        String lower = key.toLowerCase(Locale.ROOT);
+        if (CREDENTIAL_KEYS_LOWERCASE.contains(lower)) {
+            return true;
+        }
+        for (String prefix : PrintableMap.SENSITIVE_KEY_PREFIX) {
+            if (lower.startsWith(prefix)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static String redactIdentifiedWithClause(String sql) {
@@ -256,11 +276,11 @@ public class SqlCredentialRedactor {
             } else {
                 result.append(matcher.group(1)).append(plugin).append(matcher.group(3));
                 if (matcher.group(4) != null) {
-                    result.append('\'').append(REDACTED_VALUE).append('\'');
+                    result.append('\'').append(CredentialMask.SHORT).append('\'');
                 } else if (matcher.group(5) != null) {
-                    result.append('"').append(REDACTED_VALUE).append('"');
+                    result.append('"').append(CredentialMask.SHORT).append('"');
                 } else {
-                    result.append(REDACTED_VALUE);
+                    result.append(CredentialMask.SHORT);
                 }
             }
             lastEnd = matcher.end();
@@ -285,11 +305,11 @@ public class SqlCredentialRedactor {
 
             result.append(matcher.group(prefixGroup));
             if (matcher.group(singleQuotedGroup) != null) {
-                result.append('\'').append(REDACTED_VALUE).append('\'');
+                result.append('\'').append(CredentialMask.SHORT).append('\'');
             } else if (matcher.group(doubleQuotedGroup) != null) {
-                result.append('"').append(REDACTED_VALUE).append('"');
+                result.append('"').append(CredentialMask.SHORT).append('"');
             } else {
-                result.append(REDACTED_VALUE);
+                result.append(CredentialMask.SHORT);
             }
             if (suffixGroup > 0 && matcher.group(suffixGroup) != null) {
                 result.append(matcher.group(suffixGroup));

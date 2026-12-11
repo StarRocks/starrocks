@@ -82,7 +82,7 @@ struct GroupReaderParam {
 
     // Non-owning pointer to the scanner context. Provides access to all
     // context-derived fields (partition columns, not-existed slots, options,
-    // global dicts, etc.) without copying them into every GroupReaderParam.
+    // etc.) without copying them into every GroupReaderParam.
     // Always non-null when used from FileReader; may be null in unit tests.
     // Non-const because unit tests need to populate the context fields after
     // construction; GroupReader treats it as read-only by convention.
@@ -204,11 +204,14 @@ private:
 
     // row group meta
     const tparquet::RowGroup* _row_group_metadata = nullptr;
+    int _row_group_number = 0;
     int64_t _row_group_first_row = 0;
     SkipRowsContextPtr _skip_rows_ctx;
 
     // column readers for column chunk in row group
     std::unordered_map<SlotId, std::unique_ptr<ColumnReader>> _column_readers;
+    // Own the initial-default values the FixedValueColumnReaders of not existed columns point into.
+    std::vector<ColumnPtr> _not_existed_default_columns;
 
     // Column materialization layer over ColumnReaders. Predicate classification
     // still lives in GroupReader until the next refactor steps.
@@ -245,8 +248,6 @@ private:
     ColumnReaderOptions _column_reader_opts;
 
     int64_t _end_offset = 0;
-
-    bool _global_dict_applied_in_group = false;
 
     SparseRange<uint64_t> _range;
     SparseRangeIterator<uint64_t> _range_iter;

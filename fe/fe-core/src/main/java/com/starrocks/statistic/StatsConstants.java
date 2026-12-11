@@ -39,12 +39,12 @@ public class StatsConstants {
     public static final int STATISTIC_MULTI_COLUMN_VERSION = 12;
     public static final int STATISTIC_QUERY_MULTI_COLUMN_VERSION = 13;
     public static final int STATISTIC_PARTITION_VERSION_V2 = 20;
-    // Reserved, not produced here: the enterprise build uses 21 for an external-statistics query that
-    // also reports how many partitions its aggregate covers. Declared so the number cannot be handed to
-    // a different result shape on this side - the version travels between frontend and backend, and two
-    // meanings for one number is not something a later merge can reconcile. Deliberately left out of
-    // STATISTIC_SUPPORTED_VERSION: nothing here knows how to read that shape.
+    // Same per-column aggregate as V2, plus the number of partitions it covers and the per-partition
+    // distinct counts added up, so the read path can size and scale the result from the rows themselves.
     public static final int STATISTIC_EXTERNAL_QUERY_V3_VERSION = 21;
+    // Same as V3, plus the merged distinct counts and partition counts of two nested subsets of the covered
+    // partitions, so the read path can see how the distinct count grows as partitions are added.
+    public static final int STATISTIC_EXTERNAL_QUERY_V4_VERSION = 22;
 
 
 
@@ -65,6 +65,8 @@ public class StatsConstants {
                     .add(STATISTIC_MULTI_COLUMN_VERSION)
                     .add(STATISTIC_QUERY_MULTI_COLUMN_VERSION)
                     .add(STATISTIC_PARTITION_VERSION_V2)
+                    .add(STATISTIC_EXTERNAL_QUERY_V3_VERSION)
+                    .add(STATISTIC_EXTERNAL_QUERY_V4_VERSION)
                     .build();
 
     public static final int STATISTICS_PARTITION_UPDATED_THRESHOLD = 10;
@@ -105,6 +107,11 @@ public class StatsConstants {
     public static final String EXTERNAL_ANALYZE_SCAN_BYTES_CAP = "scan_bytes_cap";
     public static final String EXTERNAL_ANALYZE_SCAN_FILES_CAP = "scan_files_cap";
     public static final String EXTERNAL_ANALYZE_SCAN_ROWS_CAP = "scan_rows_cap";
+    // Reported in SHOW ANALYZE STATUS properties when the scan budget truncated the sample.
+    public static final String EXTERNAL_ANALYZE_SCAN_TRUNCATED_PARTITIONS = "scan_truncated_partitions";
+    public static final String EXTERNAL_ANALYZE_SCANNED_ROWS = "scanned_rows";
+    public static final String EXTERNAL_ANALYZE_TRUNCATED_TOTAL_ROWS = "truncated_partitions_total_rows";
+    public static final String EXTERNAL_ANALYZE_SCAN_RATIO = "scan_ratio";
 
     // Histogram Statistics properties
     public static final String HISTOGRAM_BUCKET_NUM = "histogram_bucket_num";

@@ -156,6 +156,20 @@ public class RewriteSumByAssociativeRule extends TransformationRule {
         return Lists.newArrayList(newPostAggProjectOpt);
     }
 
+    // The SUM result types createNewAggFunction can build `count(x) * c` in. DECIMALV2 keeps the original sum(x + c).
+    private static boolean hasRewritableResultType(CallOperator aggFunction) {
+        switch (aggFunction.getType().getPrimitiveType()) {
+            case DECIMAL128:
+            case DECIMAL256:
+            case DOUBLE:
+            case LARGEINT:
+            case BIGINT:
+                return true;
+            default:
+                return false;
+        }
+    }
+
     // use this to quickly check if we can rewrite the aggregate function
     private static class FastRewritableChecker {
         public Map<ColumnRefOperator, ScalarOperator> preAggProjections;
@@ -166,7 +180,7 @@ public class RewriteSumByAssociativeRule extends TransformationRule {
 
         public boolean isRewritable(CallOperator aggFunction) {
             if (!aggFunction.isAggregate() || aggFunction.isDistinct() ||
-                    !aggFunction.getFnName().equals(FunctionSet.SUM) || aggFunction.getType().isDecimalV2()) {
+                    !aggFunction.getFnName().equals(FunctionSet.SUM) || !hasRewritableResultType(aggFunction)) {
                 return false;
             }
             ScalarOperator aggExpr = aggFunction.getArguments().get(0);
@@ -220,7 +234,7 @@ public class RewriteSumByAssociativeRule extends TransformationRule {
         public ScalarOperator rewrite(ColumnRefOperator op, CallOperator aggFunction) {
             if (aggFunction.isAggregate() && !aggFunction.isDistinct()
                     && aggFunction.getFnName().equals(FunctionSet.SUM) &&
-                    !aggFunction.getType().isDecimalV2()) {
+                    hasRewritableResultType(aggFunction)) {
                 ScalarOperator aggExpr = aggFunction.getArguments().get(0);
                 if (aggExpr.isColumnRef()) {
                     ColumnRefOperator aggColumnRef = (ColumnRefOperator) aggExpr;
@@ -239,8 +253,10 @@ public class RewriteSumByAssociativeRule extends TransformationRule {
                                 // sum(expr + 1) will translate to sum(add(cast(expr as INT), 1)),
                                 // but this cast is not needed in the sum function after rewriting,
                                 // we can remove it and get sum(expr) + count() * 1
-                                ScalarOperator newArg0 = rewriteCastForAggExpr(arguments.get(0));
-                                ScalarOperator newArg1 = rewriteCastForAggExpr(arguments.get(1));
+                                ScalarOperator newArg0 =
+                                        rewriteCastForAggExpr(arguments.get(0), aggFunction.getType());
+                                ScalarOperator newArg1 =
+                                        rewriteCastForAggExpr(arguments.get(1), aggFunction.getType());
                                 // @TODO what if cast cannot evaul on FE
 
                                 ScalarOperator agg0 = createNewAggFunction(
@@ -268,7 +284,7 @@ public class RewriteSumByAssociativeRule extends TransformationRule {
             return op;
         }
 
-        private ScalarOperator rewriteCastForAggExpr(ScalarOperator expr) {
+        private ScalarOperator rewriteCastForAggExpr(ScalarOperator expr, Type aggReturnType) {
             if (expr instanceof CastOperator) {
                 CastOperator castOperator = (CastOperator) expr;
                 Type toType = castOperator.getType();
@@ -281,13 +297,26 @@ public class RewriteSumByAssociativeRule extends TransformationRule {
                     AggregateFunction possibleAggregateFunction = AggregateFunction.createBuiltin(
                             FunctionSet.SUM, Lists.newArrayList(fromType), toType, toType,
                             false, true, false);
-                    if (GlobalStateMgr.getCurrentState().getFunction(
-                            possibleAggregateFunction, Function.CompareMode.IS_IDENTICAL) != null) {
-                        return rewriteCastForAggExpr(fromOperator);
+                    Function sumFn = GlobalStateMgr.getCurrentState().getFunction(
+                            possibleAggregateFunction, Function.CompareMode.IS_IDENTICAL);
+                    if (sumFn != null && sumReturnsAggType(sumFn.getReturnType(), aggReturnType)) {
+                        return rewriteCastForAggExpr(fromOperator, aggReturnType);
                     }
                 }
             }
             return expr;
+        }
+
+        // The lookup above matches the argument type only, so it also finds sum(BOOLEAN) -> BIGINT for a cast to
+        // DOUBLE or DECIMAL, or sum(INT) -> BIGINT for a cast to LARGEINT. createNewAggFunction then builds
+        // sum(fromType) with the original aggregate's result type, a signature the BE does not implement.
+        // Only remove the cast when sum(fromType) already returns that type (for a DECIMALV3 sum, the same decimal
+        // width: sum(DECIMAL128) cannot return DECIMAL256; createNewAggFunction sets the precision and scale itself).
+        private static boolean sumReturnsAggType(Type sumReturnType, Type aggReturnType) {
+            if (aggReturnType.isDecimalV3()) {
+                return sumReturnType.getPrimitiveType() == aggReturnType.getPrimitiveType();
+            }
+            return sumReturnType.equals(aggReturnType);
         }
 
         private ColumnRefOperator createColumnRefForAggArgument(ScalarOperator arg) {
@@ -332,12 +361,13 @@ public class RewriteSumByAssociativeRule extends TransformationRule {
                 PrimitiveType primitiveType = returnType.getPrimitiveType();
                 switch (primitiveType) {
                     case DECIMAL128:
+                    case DECIMAL256:
                         countOperator = new CastOperator(
-                                TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL128, 18, 0),
+                                TypeFactory.createDecimalV3Type(primitiveType, 18, 0),
                                 newAggRef, false);
                         int precision = ((ScalarType) arg0.getType()).getScalarPrecision();
                         int scale = ((ScalarType) arg0.getType()).getScalarScale();
-                        Type constType = TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL128, precision, scale);
+                        Type constType = TypeFactory.createDecimalV3Type(primitiveType, precision, scale);
                         constOperator = arg0.isConstantNull() ? ConstantOperator.createNull(constType) :
                                 ConstantOperator.createDecimal(new BigDecimal(arg0.toString()), constType);
                         break;
@@ -380,9 +410,12 @@ public class RewriteSumByAssociativeRule extends TransformationRule {
                 Type sumFunctionType = returnType;
 
                 if (returnType.isDecimalV3()) {
-                    // for decimal type, we should keep the result's scale same as the input's scale
+                    // for decimal type, we should keep the result's scale same as the input's scale,
+                    // and the result's width (DECIMAL128 or DECIMAL256) same as the original sum's
                     int argScale = ((ScalarType) arg0.getType()).getScalarScale();
-                    sumFunctionType = TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL128, 38, argScale);
+                    PrimitiveType sumPrimitiveType = returnType.getPrimitiveType();
+                    sumFunctionType = TypeFactory.createDecimalV3Type(sumPrimitiveType,
+                            PrimitiveType.getMaxPrecisionOfDecimal(sumPrimitiveType), argScale);
                 }
 
                 AggregateFunction sumFunction = AggregateFunction.createBuiltin(

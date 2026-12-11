@@ -91,12 +91,14 @@ final class PreSplitFlow {
      * (rollup) whose sort key the multi-partition data-tier sampler should project alongside
      * the base sort key -- empty for single-index targets; sessionPreSplitEnabled is the
      * enable_tablet_pre_split opt-out the calling load resolved for itself, or null to leave every
-     * gate below reading the session the flow runs under.
+     * gate below reading the session the flow runs under; estimateMayBeStale marks an
+     * estimatedBytes that may predate the source's latest load: it still sizes and seeds the sample,
+     * but no pre-split floor check holds the load, or any estimate derived from it, to the floor.
      */
     record Prepared(ScanContext scanContext, List<Column> sortKeyColumns,
                     List<Column> partitionColumns, long estimatedBytes,
                     ComputeResource computeResource, List<SecondaryIndexSpec> secondaryIndexSpecs,
-                    Boolean sessionPreSplitEnabled) {
+                    Boolean sessionPreSplitEnabled, boolean estimateMayBeStale) {
 
         /**
          * For a caller planning on the very session that decided the opt-out -- every INSERT shape.
@@ -106,7 +108,7 @@ final class PreSplitFlow {
                  List<Column> partitionColumns, long estimatedBytes,
                  ComputeResource computeResource, List<SecondaryIndexSpec> secondaryIndexSpecs) {
             this(scanContext, sortKeyColumns, partitionColumns, estimatedBytes, computeResource,
-                    secondaryIndexSpecs, null);
+                    secondaryIndexSpecs, null, false);
         }
     }
 
@@ -168,12 +170,16 @@ final class PreSplitFlow {
      */
     static void runSinglePartitionFlow(PreSplitTargets.EligibleTarget target, Prepared prepared,
                                        LoadKind loadKind, BooleanSupplier shouldAbort) {
+        if (!prepared.estimateMayBeStale() && TabletPreSplitCoordinator.skipBelowPreSplitFloor(
+                target.olapTable(), prepared.estimatedBytes(), "before sampling")) {
+            return;
+        }
         PreSplitProfile.recordTargetPartitions(1L);
         int activeComputeNodeCount = TabletReshardUtils.computeNodeCount(prepared.computeResource());
         DefaultPreSplitPipeline pipeline = DefaultPreSplitPipeline.forLoadKind(
                 target.database(), target.olapTable(), target.indexTargets(), prepared.estimatedBytes(), loadKind,
-                prepared.computeResource());
-        submitAndAwaitSinglePartition(target, pipeline, prepared.scanContext(), loadKind,
+                prepared.computeResource(), prepared.estimateMayBeStale());
+        submitAndAwait(target, pipeline, prepared.scanContext(), loadKind,
                 activeComputeNodeCount, shouldAbort, prepared.sessionPreSplitEnabled());
     }
 
@@ -222,10 +228,11 @@ final class PreSplitFlow {
             if (target != null) {
                 runSinglePartitionFlow(target, prepared, loadKind, shouldAbort);
             }
-        } else if (Boolean.TRUE.equals(table.supportedAutomaticPartition())) {
-            // Manually list/range-partitioned targets are still skipped: the multi-partition flow
-            // pre-creates partitions from sampled values, which it may not do outside a user-defined
-            // partition set.
+        } else if (Boolean.TRUE.equals(table.supportedAutomaticPartition())
+                || PartitionSampleGrouper.isManualRangePartitioned(table)) {
+            // With a temporary scope the multi-partition flow only resolves sampled rows against the
+            // existing temporary partitions' ranges and never creates a partition, so it is safe for a
+            // manual range target too. List-partitioned targets are still skipped.
             runMultiPartitionFlow(database, table, prepared, loadKind, shouldAbort, context,
                     -1L, partitionScope);
         }
@@ -235,6 +242,13 @@ final class PreSplitFlow {
      * Derived-tier route for a static overwrite that refreshes an incremental materialized view: the
      * boundaries come from the hidden row-id key's own domain, so nothing is sampled and the flow needs
      * no {@link Prepared} bundle.
+     *
+     * <p>Submits ONE reshard job over the eligible temporary partitions the overwrite writes, up to
+     * {@code tablet_pre_split_max_partitions_per_load} of them, the first by name. Every partition takes the
+     * same share, so which ones are kept does not change how they are cut. The hook only lets a
+     * fingerprint view through with more than one. A partition that cannot be resolved or already holds
+     * rows is dropped alone and records its own reason. The coordinator's gate then runs its table-level
+     * checks on the first partition kept.
      */
     static void runStaticOverwriteMaterializedViewFlow(Database database, OlapTable table,
                                                        PreSplitPartitionScope partitionScope, Estimates estimates,
@@ -243,28 +257,66 @@ final class PreSplitFlow {
         if (!partitionScope.isSpecified() || !partitionScope.isTemporary()) {
             return;
         }
-        PreSplitTargets.EligibleTarget target = resolveSoleTemporaryTarget(database, table, partitionScope);
-        if (target == null) {
+        // By name rather than in the scope's order: the scope stores its names with Map.copyOf, whose iteration
+        // order changes from one JVM to the next, and this order decides which partitions the cap below keeps.
+        List<String> temporaryPartitionNames = partitionScope.catalogPartitionNames().stream().sorted().toList();
+        // The same per-load cap the sampled route applies. The job creates each partition's shards one after
+        // another on the single reshard daemon thread, and the refresh waits for it, so the partition count
+        // bounds the hook's latency.
+        int partitionCap = Config.tablet_pre_split_max_partitions_per_load;
+        PreSplitTargets.EligibleTarget gateTarget = null;
+        List<IndexPreSplitTarget> indexTargets = new ArrayList<>();
+        for (String temporaryPartitionName : temporaryPartitionNames) {
+            PreSplitTargets.EligibleTarget target =
+                    PreSplitTargets.findEligibleTemporaryTarget(database, table, temporaryPartitionName);
+            if (target == null) {
+                // It recorded its own reason; the other partitions are still carved.
+                continue;
+            }
+            // Re-check the shape against the RESOLVED targets, not just against the table the caller looked
+            // at. Derivability was established before this target was resolved under its own lock, so a
+            // rollup that became visible in between would appear here as a second index target -- and the
+            // derived source expresses its cuts in whatever each target's first sort-key column is. A numeric
+            // key on that rollup would take row-id boundaries and pass type and ordering validation, so the
+            // split would be submitted against a domain the arithmetic never described.
+            if (!MaterializedViewRowIdBoundaries.hasSoleRowIdIndexTarget(target.indexTargets())) {
+                // The visible-index set belongs to the table, not to one partition, so the statement is
+                // declined once rather than this partition dropped.
+                PreSplitMetrics.recordEligibilitySkip(SkipReason.MATERIALIZED_VIEW_TARGET);
+                return;
+            }
+            // Checked for every partition, not only the one the coordinator's gate runs on: a partition that
+            // already holds rows is dropped alone, and does not take a place under the cap below.
+            SkipReason notEmptyReason = PreSplitTargets.checkStillEmpty(target);
+            if (notEmptyReason != null) {
+                PreSplitMetrics.recordEligibilitySkip(notEmptyReason);
+                continue;
+            }
+            // Every kept partition added exactly one index target, so the size is the partitions kept so far.
+            if (partitionCap > 0 && indexTargets.size() >= partitionCap) {
+                PreSplitMetrics.recordPartitionCapped();
+                continue;
+            }
+            if (gateTarget == null) {
+                gateTarget = target;
+            }
+            indexTargets.addAll(target.indexTargets());
+        }
+        if (gateTarget == null) {
             return;
         }
-        // Re-check the shape against the RESOLVED targets, not just against the table the caller looked at.
-        // Derivability was established before this target was resolved under its own lock, so a rollup that
-        // became visible in between would appear here as a second index target -- and the derived source
-        // expresses its cuts in whatever each target's first sort-key column is. A numeric key on that
-        // rollup would take row-id boundaries and pass type and ordering validation, so the split would be
-        // submitted against a domain the arithmetic never described.
-        if (!MaterializedViewRowIdBoundaries.hasSoleRowIdIndexTarget(target.indexTargets())) {
-            PreSplitMetrics.recordEligibilitySkip(SkipReason.MATERIALIZED_VIEW_TARGET);
-            return;
-        }
-        PreSplitProfile.recordTargetPartitions(1L);
+        // One row-id index target per partition, so this counts the partitions in the job.
+        PreSplitProfile.recordTargetPartitions(indexTargets.size());
         int activeComputeNodeCount = TabletReshardUtils.computeNodeCount(computeResource);
-        DerivedBoundarySource boundarySource =
-                MaterializedViewRowIdBoundaries.sourceFor(table, estimates, activeComputeNodeCount);
+        // Every partition the overwrite writes takes a share, including one dropped above as ineligible or over
+        // the cap: it still receives its rows, so leaving it out would size the others for rows they will never
+        // hold.
+        DerivedBoundarySource boundarySource = MaterializedViewRowIdBoundaries.sourceFor(
+                table, estimates, activeComputeNodeCount, temporaryPartitionNames.size());
         DefaultPreSplitPipeline pipeline = DefaultPreSplitPipeline.forDerivedBoundaries(
-                target.database(), target.olapTable(), target.indexTargets(), estimates.totalBytes(),
-                LoadKind.MV_REFRESH, computeResource, boundarySource);
-        submitAndAwaitSinglePartition(target, pipeline, new MaterializedViewRowIdBoundaries.RowIdScanContext(),
+                database, table, indexTargets, estimates.totalBytes(), LoadKind.MV_REFRESH, computeResource,
+                boundarySource);
+        submitAndAwait(gateTarget, pipeline, new MaterializedViewRowIdBoundaries.RowIdScanContext(),
                 LoadKind.MV_REFRESH, activeComputeNodeCount, shouldAbort, null);
     }
 
@@ -272,11 +324,7 @@ final class PreSplitFlow {
      * Resolves the one temporary partition an overwrite writes into a single-partition target. Assumes
      * the caller has already established that {@code partitionScope} names temporary partitions.
      *
-     * <p>A scope naming any other number of them yields {@code null}. For the derived materialized-view
-     * route that limit is load-bearing: its cuts span the whole row-id space, but a partitioned target's
-     * row ids form a contiguous band per partition whenever the scan order correlates with the partition
-     * key, so full-span equal-width cuts would leave most tablets of most partitions empty and one of
-     * each overloaded. For a sampled target the reason is simply that carving several partitions at once
+     * <p>A scope naming any other number of them yields {@code null}: carving several partitions at once
      * is the multi-partition flow's job, not this one's.
      *
      * @return the resolved target, or {@code null} when the scope does not name exactly one partition or
@@ -292,33 +340,57 @@ final class PreSplitFlow {
     }
 
     /**
-     * Submits one resolved single-partition target and, if the reshard job was admitted, waits for it
-     * fail-safely. Shared by the sampled and derived routes, which differ only in the pipeline and the
-     * scan context they hand over.
+     * Submits one reshard job and, if it was admitted, waits for it fail-safely. Shared by the sampled and
+     * derived routes, which differ only in the pipeline and the scan context they hand over. The
+     * coordinator's gate runs on {@code gateTarget}'s partition, while the pipeline may carve more
+     * partitions than that one.
      */
-    private static void submitAndAwaitSinglePartition(
-            PreSplitTargets.EligibleTarget target, DefaultPreSplitPipeline pipeline, ScanContext scanContext,
+    private static void submitAndAwait(
+            PreSplitTargets.EligibleTarget gateTarget, DefaultPreSplitPipeline pipeline, ScanContext scanContext,
             LoadKind loadKind, int activeComputeNodeCount, BooleanSupplier shouldAbort,
             Boolean sessionPreSplitEnabled) {
         PreSplitOutcome outcome = TabletPreSplitCoordinator.submitAsynchronously(
-                target.database(), target.olapTable(), target.partitionId(), scanContext,
+                gateTarget.database(), gateTarget.olapTable(), gateTarget.partitionId(), scanContext,
                 loadKind, pipeline, activeComputeNodeCount, sessionPreSplitEnabled);
         LOG.info("Sample-Based Tablet Pre-Split ({}) outcome for table {}: {}",
-                loadKind, target.olapTable().getName(), outcome);
+                loadKind, gateTarget.olapTable().getName(), outcome);
         PreSplitProfile.recordOutcome(outcome);
         if (outcome instanceof PreSplitOutcome.Submitted submitted) {
             if (submitted.preparedJob().payload() instanceof TabletReshardJob reshardJob) {
                 PreSplitProfile.recordReshardJobId(reshardJob.getJobId());
+                if (waitsOnlyForLayout(loadKind)) {
+                    TabletPreSplitCoordinator.awaitCombinedJobLayoutReadyAllowingFallback(
+                            loadKind, gateTarget.olapTable(), reshardJob, shouldAbort,
+                            reshardJob.getAdmissionLease());
+                    return;
+                }
             }
             TabletPreSplitCoordinator.awaitFinishedAllowingFallback(
-                    loadKind, target.olapTable(), pipeline, submitted.preparedJob(), shouldAbort);
+                    loadKind, gateTarget.olapTable(), pipeline, submitted.preparedJob(), shouldAbort);
         }
+    }
+
+    /**
+     * Whether the load needs only the new layout of the partitions it splits, rather than the end of the job.
+     *
+     * <p>After a successful wait, the new layout of those partitions is installed and journaled. Broker Load begins
+     * its transaction only after the hook returns and plans under a fresh database READ lock, so for those partitions
+     * it writes only the new tablets. It does not need the end of CLEANING, which waits for every earlier
+     * transaction on the table, including long loads into other partitions. INSERT also begins its transaction after
+     * the hook, but keeps waiting for the end of the job here.
+     */
+    private static boolean waitsOnlyForLayout(LoadKind loadKind) {
+        return loadKind == LoadKind.BROKER_LOAD;
     }
 
     private static void runMultiPartitionFlow(
             Database database, OlapTable table, Prepared prepared, LoadKind loadKind,
             BooleanSupplier shouldAbort, ConnectContext context, long overwriteTransactionId,
             PreSplitPartitionScope partitionScope) {
+        if (!prepared.estimateMayBeStale()
+                && TabletPreSplitCoordinator.skipBelowPreSplitFloor(table, prepared.estimatedBytes(), "before sampling")) {
+            return;
+        }
         int activeComputeNodeCount = TabletReshardUtils.computeNodeCount(prepared.computeResource());
         // Try the meta tier first (row-group footer statistics, no data scan), mirroring the
         // single-partition flow's meta-tier-first routing; fall back to the exact data tier for
@@ -332,7 +404,6 @@ final class PreSplitFlow {
             samples = runDataTierSampler(table, prepared, loadKind);
         }
         if (samples == null) {
-            PreSplitProfile.recordOutcome("SKIPPED: SAMPLE_FAILED");
             return;
         }
         // The authoritative secondary index-id set the sampler projected. The grouper drops any
@@ -360,6 +431,9 @@ final class PreSplitFlow {
             PreSplitProfile.recordOutcome("SKIPPED: GROUPER_EMPTY");
             return;
         }
+        if (prepared.estimateMayBeStale()) {
+            groups = groups.stream().map(PartitionSamples::withEstimateMayBeStale).toList();
+        }
         PreSplitOutcome outcome = overwriteTransactionId > 0
                 ? TabletPreSplitCoordinator.submitForTemporaryPartitionsCombined(
                         database, table, groups, activeComputeNodeCount, context, prepared.computeResource(),
@@ -376,6 +450,12 @@ final class PreSplitFlow {
         PreSplitProfile.recordOutcome(outcome);
         if (outcome instanceof PreSplitOutcome.SubmittedCombined submittedCombined) {
             PreSplitProfile.recordReshardJobId(submittedCombined.combinedJob().getJobId());
+            if (overwriteTransactionId > 0 || waitsOnlyForLayout(loadKind)) {
+                TabletPreSplitCoordinator.awaitCombinedJobLayoutReadyAllowingFallback(
+                        loadKind, table, submittedCombined.combinedJob(), shouldAbort,
+                        submittedCombined.combinedJob().getAdmissionLease());
+                return;
+            }
             try {
                 TabletPreSplitCoordinator.awaitCombinedJobAllowingFallback(
                         loadKind, table, submittedCombined.combinedJob(), shouldAbort);
@@ -403,15 +483,23 @@ final class PreSplitFlow {
             SampleSet sampleSet = sampler.sample(request);
             PreSplitProfile.recordSample(sampleSet);
             return sampleSet;
+        } catch (PreSplitSourceUnsupportedException unsupported) {
+            LOG.info("Pre-split skipped for table {}: data-tier source unsupported — {}",
+                    table.getName(), unsupported.getMessage());
+            PreSplitMetrics.recordEligibilitySkip(unsupported.reason());
+            PreSplitProfile.recordOutcome("SKIPPED: " + unsupported.reason());
+            return null;
         } catch (StarRocksException sampleFailure) {
             LOG.info("Pre-split skipped for table {}: data-tier sampling failed — {}",
                     table.getName(), sampleFailure.getMessage());
             PreSplitMetrics.recordSamplerFailed(SkipReason.SAMPLE_FAILED);
+            PreSplitProfile.recordOutcome("SKIPPED: SAMPLE_FAILED");
             return null;
         } catch (RuntimeException sampleFailure) {
             LOG.warn("Pre-split skipped for table {}: data-tier sampling errored — {}",
                     table.getName(), sampleFailure.getMessage());
             PreSplitMetrics.recordSamplerFailed(SkipReason.SAMPLE_FAILED);
+            PreSplitProfile.recordOutcome("SKIPPED: SAMPLE_FAILED");
             return null;
         }
     }
@@ -433,8 +521,8 @@ final class PreSplitFlow {
      * <p>Serves both file-backed load kinds, so a Broker Load into a partitioned range-bucket table
      * plans its cuts from footers exactly as the equivalent {@code INSERT INTO ... SELECT FROM FILES()}
      * does. The per-kind provider ({@link DefaultPreSplitPipeline#rowGroupStatisticsProviderFor})
-     * applies its own source guards — Broker Load defers to the data tier for a broker-backed or
-     * non-identity file group — and raises {@link MetaTierUnavailableException}, which this method's
+     * applies its own source guards — Broker Load defers to the data tier for a broker-backed source,
+     * a mapped key column or a WHERE clause — and raises {@link MetaTierUnavailableException}, which this method's
      * catch turns into the same data-tier fallback.
      *
      * <p>Returns {@code null} — the caller then falls back to the exact data tier — for any shape

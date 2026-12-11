@@ -77,6 +77,7 @@
 #include "storage_primitive/chunk_iterator.h"
 #include "storage_primitive/empty_iterator.h"
 #include "storage_primitive/union_iterator.h"
+#include "testutil/exprs_test_helper.h"
 
 using std::string;
 
@@ -178,33 +179,33 @@ protected:
         TColumn k1;
         k1.column_name = "k1";
         k1.__set_is_key(true);
-        k1.column_type.type = TPrimitiveType::INT;
+        k1.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.push_back(k1);
 
         TColumn k2;
         k2.column_name = "k2";
         k2.__set_is_key(true);
-        k2.column_type.type = TPrimitiveType::INT;
+        k2.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.push_back(k2);
 
         TColumn v1;
         v1.column_name = "v1";
         v1.__set_is_key(false);
-        v1.column_type.type = TPrimitiveType::INT;
+        v1.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         v1.aggregation_type = TAggregationType::REPLACE;
         request.tablet_schema.columns.push_back(v1);
 
         TColumn v2;
         v2.column_name = "v2";
         v2.__set_is_key(false);
-        v2.column_type.type = TPrimitiveType::INT;
+        v2.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         v2.aggregation_type = TAggregationType::REPLACE;
         request.tablet_schema.columns.push_back(v2);
 
         TColumn v3;
         v3.column_name = "v3";
         v3.__set_is_key(false);
-        v3.column_type.type = TPrimitiveType::INT;
+        v3.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         v3.aggregation_type = TAggregationType::REPLACE;
         request.tablet_schema.columns.push_back(v3);
 
@@ -1028,7 +1029,8 @@ TEST_F(RowsetTest, SegmentRewriterAutoIncrementTest) {
 
     std::vector<uint32_t> column_ids{3};
     ASSERT_OK(SegmentRewriter::rewrite_auto_increment(file_name, dst_file_name, tablet_schema,
-                                                      auto_increment_partial_update_state, column_ids, &write_columns));
+                                                      /*flat_json_config=*/nullptr, auto_increment_partial_update_state,
+                                                      column_ids, &write_columns));
 
     auto segment = *Segment::open(fs, FileInfo{dst_file_name}, 0, tablet_schema);
     ASSERT_EQ(segment->num_rows(), num_rows);
@@ -1094,7 +1096,8 @@ TEST_F(RowsetTest, SegmentRewriterAutoIncrementReadErrorTest) {
     SyncPoint::GetInstance()->SetCallBack("SegmentRewriter::rewrite_auto_increment:get_next",
                                           [](void* arg) { *(Status*)arg = Status::Corruption("injected read error"); });
     auto st = SegmentRewriter::rewrite_auto_increment(file_name, dst_file_name, tablet_schema,
-                                                      auto_increment_partial_update_state, column_ids, &write_columns);
+                                                      /*flat_json_config=*/nullptr, auto_increment_partial_update_state,
+                                                      column_ids, &write_columns);
     SyncPoint::GetInstance()->ClearCallBack("SegmentRewriter::rewrite_auto_increment:get_next");
     SyncPoint::GetInstance()->DisableProcessing();
     ASSERT_FALSE(st.ok()) << "rewrite_auto_increment must not swallow a partial-segment read error";
@@ -1159,7 +1162,8 @@ TEST_F(RowsetTest, SegmentRewriterAutoIncrementRowCountMismatchTest) {
     SyncPoint::GetInstance()->SetCallBack("SegmentRewriter::rewrite_auto_increment:read_chunk",
                                           [](void* arg) { ((Chunk*)arg)->reset(); });
     auto st = SegmentRewriter::rewrite_auto_increment(file_name, dst_file_name, tablet_schema,
-                                                      auto_increment_partial_update_state, column_ids, &write_columns);
+                                                      /*flat_json_config=*/nullptr, auto_increment_partial_update_state,
+                                                      column_ids, &write_columns);
     SyncPoint::GetInstance()->ClearCallBack("SegmentRewriter::rewrite_auto_increment:read_chunk");
     SyncPoint::GetInstance()->DisableProcessing();
     ASSERT_FALSE(st.ok()) << "rewrite_auto_increment must reject a short partial-segment read";
@@ -1262,8 +1266,8 @@ static std::shared_ptr<TabletSchema> create_gin_tablet_schema(const std::string&
     return std::make_shared<TabletSchema>(schema_pb);
 }
 
-static RowsetSharedPtr create_gin_rowset(const TabletSchemaCSPtr& schema, const std::string& dir,
-                                         const RowsetId& rowset_id) {
+static RowsetSharedPtr create_indexed_rowset(const TabletSchemaCSPtr& schema, const std::string& dir,
+                                             const RowsetId& rowset_id, int num_segments = 1) {
     RowsetMetaPB rowset_meta_pb;
     rowset_meta_pb.set_rowset_id(rowset_id.to_string());
     rowset_meta_pb.set_tablet_id(12345);
@@ -1274,7 +1278,7 @@ static RowsetSharedPtr create_gin_rowset(const TabletSchemaCSPtr& schema, const 
     rowset_meta_pb.set_start_version(2);
     rowset_meta_pb.set_end_version(2);
     rowset_meta_pb.set_num_rows(1);
-    rowset_meta_pb.set_num_segments(1);
+    rowset_meta_pb.set_num_segments(num_segments);
     rowset_meta_pb.set_total_disk_size(1);
     rowset_meta_pb.set_data_disk_size(1);
     rowset_meta_pb.set_index_disk_size(0);
@@ -1285,8 +1289,9 @@ static RowsetSharedPtr create_gin_rowset(const TabletSchemaCSPtr& schema, const 
     return Rowset::create(schema, dir, rowset_meta, nullptr);
 }
 
-static void create_dummy_segment_file(const std::string& dir, const RowsetId& rowset_id) {
-    ASSIGN_OR_ABORT(auto wfile, FileSystem::Default()->new_writable_file(Rowset::segment_file_path(dir, rowset_id, 0)));
+static void create_dummy_segment_file(const std::string& dir, const RowsetId& rowset_id, int segment_id = 0) {
+    ASSIGN_OR_ABORT(auto wfile,
+                    FileSystem::Default()->new_writable_file(Rowset::segment_file_path(dir, rowset_id, segment_id)));
     ASSERT_OK(wfile->append("dummy segment"));
     ASSERT_OK(wfile->close());
 }
@@ -1300,7 +1305,7 @@ TEST_F(RowsetTest, link_files_to_skips_builtin_gin_index) {
 
     RowsetId rowset_id = StorageEngine::instance()->next_rowset_id();
     create_dummy_segment_file(src_dir, rowset_id);
-    auto rowset = create_gin_rowset(schema, src_dir, rowset_id);
+    auto rowset = create_indexed_rowset(schema, src_dir, rowset_id);
 
     RowsetId new_rowset_id = StorageEngine::instance()->next_rowset_id();
     ASSERT_OK(rowset->link_files_to(dst_dir, new_rowset_id));
@@ -1316,7 +1321,7 @@ TEST_F(RowsetTest, link_files_to_reports_missing_clucene_gin_index) {
 
     RowsetId rowset_id = StorageEngine::instance()->next_rowset_id();
     create_dummy_segment_file(src_dir, rowset_id);
-    auto rowset = create_gin_rowset(schema, src_dir, rowset_id);
+    auto rowset = create_indexed_rowset(schema, src_dir, rowset_id);
 
     RowsetId new_rowset_id = StorageEngine::instance()->next_rowset_id();
     auto st = rowset->link_files_to(dst_dir, new_rowset_id);
@@ -1332,7 +1337,7 @@ TEST_F(RowsetTest, copy_files_to_skips_builtin_gin_index) {
 
     RowsetId rowset_id = StorageEngine::instance()->next_rowset_id();
     create_dummy_segment_file(src_dir, rowset_id);
-    auto rowset = create_gin_rowset(schema, src_dir, rowset_id);
+    auto rowset = create_indexed_rowset(schema, src_dir, rowset_id);
 
     auto res = rowset->copy_files_to(dst_dir);
     ASSERT_TRUE(res.ok()) << res.status().to_string();
@@ -1347,7 +1352,7 @@ TEST_F(RowsetTest, copy_files_to_reports_missing_clucene_gin_index) {
 
     RowsetId rowset_id = StorageEngine::instance()->next_rowset_id();
     create_dummy_segment_file(src_dir, rowset_id);
-    auto rowset = create_gin_rowset(schema, src_dir, rowset_id);
+    auto rowset = create_indexed_rowset(schema, src_dir, rowset_id);
 
     auto res = rowset->copy_files_to(dst_dir);
     ASSERT_FALSE(res.ok());
@@ -1362,7 +1367,7 @@ TEST_F(RowsetTest, copy_files_to_reports_existing_index_path) {
 
     RowsetId rowset_id = StorageEngine::instance()->next_rowset_id();
     create_dummy_segment_file(src_dir, rowset_id);
-    auto rowset = create_gin_rowset(schema, src_dir, rowset_id);
+    auto rowset = create_indexed_rowset(schema, src_dir, rowset_id);
 
     std::string dst_index_path = IndexDescriptor::inverted_index_file_path(dst_dir, rowset_id.to_string(), 0, 100);
     ASSERT_TRUE(fs::create_directories(dst_index_path).ok());
@@ -1380,7 +1385,7 @@ TEST_F(RowsetTest, remove_skips_builtin_gin_index) {
 
     RowsetId rowset_id = StorageEngine::instance()->next_rowset_id();
     create_dummy_segment_file(src_dir, rowset_id);
-    auto rowset = create_gin_rowset(schema, src_dir, rowset_id);
+    auto rowset = create_indexed_rowset(schema, src_dir, rowset_id);
 
     ASSERT_OK(rowset->remove());
     ASSERT_FALSE(fs::path_exist(Rowset::segment_file_path(src_dir, rowset_id, 0)));
@@ -1393,7 +1398,7 @@ TEST_F(RowsetTest, remove_tolerates_missing_clucene_gin_index) {
 
     RowsetId rowset_id = StorageEngine::instance()->next_rowset_id();
     create_dummy_segment_file(src_dir, rowset_id);
-    auto rowset = create_gin_rowset(schema, src_dir, rowset_id);
+    auto rowset = create_indexed_rowset(schema, src_dir, rowset_id);
 
     ASSERT_OK(rowset->remove());
     ASSERT_FALSE(fs::path_exist(Rowset::segment_file_path(src_dir, rowset_id, 0)));
@@ -1566,6 +1571,121 @@ void check_vector_index_rowset_sizes(const RowsetSharedPtr& rowset, const Rowset
 }
 
 } // namespace
+
+TEST_F(RowsetTest, copy_files_to_copies_vector_indexes) {
+    const std::string src_dir = config::storage_root_path + "/data/rowset_test";
+    const std::string dst_dir = config::storage_root_path + "/data/copy_vector_indexes";
+    ASSERT_OK(fs::create_directories(dst_dir));
+    RowsetId rowset_id = StorageEngine::instance()->next_rowset_id();
+    auto rowset = create_indexed_rowset(create_vector_index_tablet_schema(), src_dir, rowset_id, 3);
+    const std::string index_data("vector\0index", 12);
+    for (int i = 0; i < 3; ++i) {
+        create_dummy_segment_file(src_dir, rowset_id, i);
+        // The middle segment has no .vi file because its index build was skipped.
+        if (i == 1) continue;
+        auto src_index_path =
+                IndexDescriptor::vector_index_file_path(src_dir, rowset_id.to_string(), i, kVectorIndexId);
+        ASSIGN_OR_ABORT(auto file, FileSystem::Default()->new_writable_file(src_index_path));
+        ASSERT_OK(file->append(index_data));
+        ASSERT_OK(file->close());
+    }
+
+    auto res = rowset->copy_files_to(dst_dir);
+    ASSERT_TRUE(res.ok()) << res.status();
+    // Three 13-byte segments and two 12-byte vector index files.
+    ASSERT_EQ(63, res.value());
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(fs::path_exist(Rowset::segment_file_path(dst_dir, rowset_id, i)));
+        auto dst_index_path =
+                IndexDescriptor::vector_index_file_path(dst_dir, rowset_id.to_string(), i, kVectorIndexId);
+        if (i == 1) {
+            ASSERT_FALSE(fs::path_exist(dst_index_path));
+            continue;
+        }
+        ASSIGN_OR_ABORT(auto file, FileSystem::Default()->new_random_access_file(dst_index_path));
+        ASSIGN_OR_ABORT(auto contents, file->read_all());
+        ASSERT_EQ(index_data, contents);
+    }
+}
+
+TEST_F(RowsetTest, copy_files_to_skips_missing_vector_index) {
+    const std::string src_dir = config::storage_root_path + "/data/rowset_test";
+    const std::string dst_dir = config::storage_root_path + "/data/copy_missing_vector_index";
+    ASSERT_OK(fs::create_directories(dst_dir));
+    RowsetId rowset_id = StorageEngine::instance()->next_rowset_id();
+    create_dummy_segment_file(src_dir, rowset_id);
+    auto rowset = create_indexed_rowset(create_vector_index_tablet_schema(), src_dir, rowset_id);
+
+    auto res = rowset->copy_files_to(dst_dir);
+    ASSERT_TRUE(res.ok()) << res.status();
+    ASSERT_EQ(13, res.value());
+    ASSERT_TRUE(fs::path_exist(Rowset::segment_file_path(dst_dir, rowset_id, 0)));
+    ASSERT_FALSE(
+            fs::path_exist(IndexDescriptor::vector_index_file_path(dst_dir, rowset_id.to_string(), 0, kVectorIndexId)));
+}
+
+TEST_F(RowsetTest, copy_files_to_reports_existing_vector_index) {
+    const std::string src_dir = config::storage_root_path + "/data/rowset_test";
+    const std::string dst_dir = config::storage_root_path + "/data/copy_existing_vector_index";
+    ASSERT_OK(fs::create_directories(dst_dir));
+    RowsetId rowset_id = StorageEngine::instance()->next_rowset_id();
+    create_dummy_segment_file(src_dir, rowset_id);
+    auto rowset = create_indexed_rowset(create_vector_index_tablet_schema(), src_dir, rowset_id);
+    for (const auto& dir : {src_dir, dst_dir}) {
+        auto index_path = IndexDescriptor::vector_index_file_path(dir, rowset_id.to_string(), 0, kVectorIndexId);
+        ASSIGN_OR_ABORT(auto file, FileSystem::Default()->new_writable_file(index_path));
+        ASSERT_OK(file->append(dir == src_dir ? "source" : "existing"));
+        ASSERT_OK(file->close());
+    }
+
+    auto res = rowset->copy_files_to(dst_dir);
+    ASSERT_FALSE(res.ok());
+    ASSERT_TRUE(res.status().is_already_exist()) << res.status();
+    auto dst_index_path = IndexDescriptor::vector_index_file_path(dst_dir, rowset_id.to_string(), 0, kVectorIndexId);
+    ASSERT_NE(std::string::npos, res.status().to_string().find(dst_index_path));
+    ASSIGN_OR_ABORT(auto file, FileSystem::Default()->new_random_access_file(dst_index_path));
+    ASSIGN_OR_ABORT(auto contents, file->read_all());
+    ASSERT_EQ("existing", contents);
+}
+
+TEST_F(RowsetTest, copy_files_to_reports_vector_index_path_error) {
+    const std::string src_dir = config::storage_root_path + "/data/rowset_test";
+    const std::string dst_dir = config::storage_root_path + "/data/copy_vector_index_path_error";
+    ASSERT_OK(fs::create_directories(dst_dir));
+    RowsetId rowset_id = StorageEngine::instance()->next_rowset_id();
+    create_dummy_segment_file(src_dir, rowset_id);
+    auto rowset = create_indexed_rowset(create_vector_index_tablet_schema(), src_dir, rowset_id);
+    auto src_index_path = IndexDescriptor::vector_index_file_path(src_dir, rowset_id.to_string(), 0, kVectorIndexId);
+    // A symlink loop produces a real I/O error rather than a missing optional index.
+    std::filesystem::create_symlink(src_index_path, src_index_path);
+    // Recursive fixture cleanup follows symlinks, so unlink this one before TearDown.
+    DeferOp cleanup_link([&] { (void)FileSystem::Default()->delete_file(src_index_path); });
+
+    auto res = rowset->copy_files_to(dst_dir);
+    ASSERT_FALSE(res.ok());
+    // The POSIX filesystem reports ELOOP as InternalError; preserve that status.
+    ASSERT_TRUE(res.status().is_internal_error()) << res.status();
+    ASSERT_NE(std::string::npos, res.status().to_string().find(src_index_path));
+}
+
+TEST_F(RowsetTest, copy_files_to_reports_vector_index_copy_error) {
+    const std::string src_dir = config::storage_root_path + "/data/rowset_test";
+    const std::string dst_dir = config::storage_root_path + "/data/copy_vector_index_copy_error";
+    ASSERT_OK(fs::create_directories(dst_dir));
+    RowsetId rowset_id = StorageEngine::instance()->next_rowset_id();
+    create_dummy_segment_file(src_dir, rowset_id);
+    auto rowset = create_indexed_rowset(create_vector_index_tablet_schema(), src_dir, rowset_id);
+    auto src_index_path = IndexDescriptor::vector_index_file_path(src_dir, rowset_id.to_string(), 0, kVectorIndexId);
+    // The path exists, but reading a directory as an index file must fail.
+    ASSERT_OK(fs::create_directories(src_index_path));
+
+    auto res = rowset->copy_files_to(dst_dir);
+    ASSERT_FALSE(res.ok());
+    ASSERT_FALSE(res.status().is_not_found()) << res.status();
+    ASSERT_NE(std::string::npos, res.status().to_string().find(src_index_path));
+    auto dst_index_path = IndexDescriptor::vector_index_file_path(dst_dir, rowset_id.to_string(), 0, kVectorIndexId);
+    ASSERT_NE(std::string::npos, res.status().to_string().find(dst_index_path));
+}
 
 TEST_F(RowsetTest, horizontal_writer_standalone_vector_index_not_subtracted_from_data_size) {
     const int32_t saved_threshold = config::config_vector_index_default_build_threshold;

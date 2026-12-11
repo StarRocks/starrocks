@@ -72,6 +72,9 @@ public:
     virtual const std::vector<ExprContext*>& partition_exprs() const { return _partition_exprs; }
     void set_partition_exprs(const std::vector<ExprContext*>& partition_exprs) { _partition_exprs = partition_exprs; }
     virtual const std::vector<TBucketProperty>& get_bucket_properties() const { return _bucket_properties; }
+    void set_bucket_properties(const std::vector<TBucketProperty>& bucket_properties) {
+        _bucket_properties = bucket_properties;
+    }
 
     /// The pipelines of a fragment instance are organized by groups.
     /// - The operator tree is broken into several groups by CollectStatsSourceOperator (CsSource)
@@ -157,7 +160,7 @@ protected:
     std::vector<TBucketProperty> _bucket_properties;
 
     std::vector<SourceOperatorFactory*> _upstream_sources;
-    mutable SourceOperatorFactory* _group_parent = this;
+    SourceOperatorFactory* _group_parent = this;
     std::vector<const Pipeline*> _group_dependent_pipelines;
     EventPtr _group_initialize_event = nullptr;
     EventPtr _adaptive_blocking_event = nullptr;

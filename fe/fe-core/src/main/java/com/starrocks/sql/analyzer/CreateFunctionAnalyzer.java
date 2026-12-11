@@ -126,6 +126,10 @@ public class CreateFunctionAnalyzer {
             }
             slotRef.setType(argsMap.get(slotRef.getColName()));
         });
+        Type returnType = expr.getType();
+        if (returnType.isGeoType() || returnType.hasNestedGeoType()) {
+            SavedSqlGeoValidator.validate(expr);
+        }
         AIFunctionUsageAnalyzer.verifyNoAIFunctions(
                 expr, AIFunctionUsageAnalyzer.PlacementContext.SQL_UDF_BODY);
 
@@ -136,7 +140,7 @@ public class CreateFunctionAnalyzer {
         FunctionArgsDef argsDef = stmt.getArgsDef();
 
         String viewSql = AstToSQLBuilder.toSQLWithCredential(expr);
-        Function function = new SqlFunction(functionName, argsDef.getArgTypes(), expr.getType(),
+        Function function = new SqlFunction(functionName, argsDef.getArgTypes(), returnType,
                 argsDef.getArgNames().toArray(new String[0]), viewSql);
         stmt.setFunction(function);
     }

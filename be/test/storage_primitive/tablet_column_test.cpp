@@ -44,8 +44,8 @@ ColumnPB make_column_pb(int32_t unique_id, const std::string& name, LogicalType 
 }
 
 AggStateDesc make_agg_state_desc() {
-    auto return_type = TypeDescriptor::from_logical_type(TYPE_BIGINT);
-    std::vector<TypeDescriptor> arg_types{TypeDescriptor::from_logical_type(TYPE_BIGINT)};
+    auto return_type = TYPE_BIGINT_DESC;
+    std::vector<TypeDescriptor> arg_types{TYPE_BIGINT_DESC};
     return AggStateDesc("sum", return_type, std::move(arg_types), false, 1);
 }
 
@@ -104,6 +104,14 @@ TEST(TabletColumnTest, InitFromPbAndRoundTripPreserveScalarMetadata) {
     EXPECT_EQ(column_pb.is_bf_column(), round_trip.is_bf_column());
     EXPECT_EQ(column_pb.has_bitmap_index(), round_trip.has_bitmap_index());
     EXPECT_EQ(column_pb.is_auto_increment(), round_trip.is_auto_increment());
+}
+
+TEST(TabletColumnTest, ComparesGeoDescriptorPresence) {
+    TabletColumn with_descriptor(STORAGE_AGGREGATE_NONE, TYPE_GEOMETRY);
+    TabletColumn without_descriptor = with_descriptor;
+    with_descriptor.set_geo_descriptor({GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "EPSG:3857", 3857});
+    EXPECT_NE(with_descriptor, without_descriptor);
+    EXPECT_NE(without_descriptor, with_descriptor);
 }
 
 TEST(TabletColumnTest, NestedSubcolumnsArePreserved) {

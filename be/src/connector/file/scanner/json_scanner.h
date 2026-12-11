@@ -30,6 +30,7 @@ namespace starrocks {
 
 class JsonReader;
 class JsonParser;
+class ColumnSetDict;
 class JsonScanner : public FileScanner {
 public:
     JsonScanner(RuntimeState* state, RuntimeProfile* profile, const TBrokerScanRange& scan_range,
@@ -124,7 +125,7 @@ private:
     template <typename ParserType>
     Status _read_rows(Chunk* chunk, int32_t rows_to_read, int32_t* rows_read);
 
-    Status _read_and_parse_json();
+    Status _read_payload();
     Status _read_file_stream();
     Status _read_file_broker();
     Status _read_seekable_stream(io::SeekableInputStream* seekable_stream);
@@ -141,6 +142,7 @@ private:
 
     Status _check_ndjson();
 
+    bool _report_truncated_tail();
     void _append_error_msg(const std::string&, const std::string& error_msg);
 
     RuntimeState* _state = nullptr;
@@ -177,6 +179,27 @@ private:
     // for _op_col_index -- for the object-order null-fill path. Both empty for non-routine-load.
     StreamSourceMetaColumns _meta_col_by_slot_id;
     std::unordered_map<int, TRoutineLoadMetaColumn> _meta_col_by_index;
+
+    // === Flexible partial update (per-row column sets) ===
+    // True when this load is a flexible partial update: different rows update different
+    // column subsets, and a per-row set-id is emitted into the hidden "__cset__" column.
+    // Taken from the explicit TBrokerScanRangeParams.flexible_partial_update flag set by the
+    // FE scan node; never inferred from the slot names.
+    bool _flexible_partial_update{false};
+    // Chunk column index of the hidden "__cset__" set-id column (-1 if absent). Only looked
+    // up when _flexible_partial_update is set.
+    int _cset_col_index{-1};
+    // Per-load dictionary (set-id <-> name-set of the present columns, named as in the tablet
+    // schema). Interned by the scanner; read by the tablet writers when building RowsetTxnMetaPB.
+    // Retained from FlexiblePartialUpdateRegistry by txn_id; released in the destructor.
+    std::shared_ptr<ColumnSetDict> _cset_dict;
+    int64_t _cset_txn_id = 0;
+    // Reusable scratch: the present value-column names of the current row.
+    std::vector<std::string> _row_present_cols;
+    // Chunk-column-index -> name of the destination column the source column is written to (the FE
+    // ColumnId, i.e. the tablet-schema name, which RENAME COLUMN leaves unchanged). Empty for "__op",
+    // "__cset__" and a source column no destination copies. Built once at open.
+    std::vector<std::string> _cset_mask_col_names;
 
     ByteBufferPtr _file_stream_buffer;
 

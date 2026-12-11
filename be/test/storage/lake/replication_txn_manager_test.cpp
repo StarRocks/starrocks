@@ -26,6 +26,7 @@
 #include "base/path/filesystem_util.h"
 #include "base/testutil/assert.h"
 #include "base/testutil/id_generator.h"
+#include "base/utility/defer_op.h"
 #include "column/chunk_factory.h"
 #include "common/config_rowset_fwd.h"
 #include "common/config_storage_fwd.h"
@@ -42,10 +43,10 @@
 #include "storage/lake/fixed_location_provider.h"
 #include "storage/lake/join_path.h"
 #include "storage/lake/location_provider.h"
+#include "storage/lake/primary_key_manager.h"
 #include "storage/lake/tablet_manager.h"
 #include "storage/lake/tablet_reshard.h"
 #include "storage/lake/transactions.h"
-#include "storage/lake/update_manager.h"
 #include "storage/replication_utils.h"
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_options.h"
@@ -54,6 +55,7 @@
 #include "storage/rowset/segment.h"
 #include "storage/tablet_manager.h"
 #include "storage/tablet_schema.h"
+#include "testutil/exprs_test_helper.h"
 #include "testutil/local_snapshot_client.h"
 
 namespace starrocks {
@@ -74,8 +76,9 @@ public:
         CHECK_OK(FileSystem::Default()->create_dir_recursive(_location_provider->txn_log_root_location(1)));
         CHECK_OK(FileSystem::Default()->create_dir_recursive(_location_provider->segment_root_location(1)));
         _mem_tracker = std::make_unique<MemTracker>(1024 * 1024);
-        _update_manager = std::make_unique<lake::UpdateManager>(_location_provider, _mem_tracker.get());
-        _tablet_manager = std::make_unique<lake::TabletManager>(_location_provider, _update_manager.get(), 16384);
+        _primary_key_manager = std::make_unique<lake::PrimaryKeyManager>(_location_provider, _mem_tracker.get());
+        _tablet_manager =
+                std::make_unique<lake::TabletManager>(_location_provider, _primary_key_manager.get(), 16384, 16384);
         _replication_txn_manager =
                 std::make_unique<lake::ReplicationTxnManager>(_tablet_manager.get(), local_snapshot_client_for_test());
 
@@ -133,37 +136,37 @@ public:
             TColumn pk1;
             pk1.column_name = "pk1_bigint";
             pk1.__set_is_key(true);
-            pk1.column_type.type = TPrimitiveType::BIGINT;
+            pk1.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
             request.tablet_schema.columns.push_back(pk1);
             TColumn pk2;
             pk2.column_name = "pk2_varchar";
             pk2.__set_is_key(true);
-            pk2.column_type.type = TPrimitiveType::VARCHAR;
-            pk2.column_type.len = 128;
+            pk2.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::VARCHAR, 128));
+            pk2.__set_index_len(0);
             request.tablet_schema.columns.push_back(pk2);
             TColumn pk3;
             pk3.column_name = "pk3_int";
             pk3.__set_is_key(true);
-            pk3.column_type.type = TPrimitiveType::INT;
+            pk3.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
             request.tablet_schema.columns.push_back(pk3);
         } else {
             TColumn k1;
             k1.column_name = "pk";
             k1.__set_is_key(true);
-            k1.column_type.type = TPrimitiveType::BIGINT;
+            k1.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
             request.tablet_schema.columns.push_back(k1);
         }
 
         TColumn k2;
         k2.column_name = "v1";
         k2.__set_is_key(false);
-        k2.column_type.type = TPrimitiveType::SMALLINT;
+        k2.__set_type_desc(ExprsTestHelper::SmallIntTTypeDesc);
         request.tablet_schema.columns.push_back(k2);
 
         TColumn k3;
         k3.column_name = "v2";
         k3.__set_is_key(false);
-        k3.column_type.type = TPrimitiveType::INT;
+        k3.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.push_back(k3);
         return request;
     }
@@ -234,7 +237,7 @@ protected:
     std::string _test_dir;
     std::shared_ptr<lake::LocationProvider> _location_provider;
     std::unique_ptr<MemTracker> _mem_tracker;
-    std::unique_ptr<lake::UpdateManager> _update_manager;
+    std::unique_ptr<lake::PrimaryKeyManager> _primary_key_manager;
     std::unique_ptr<lake::ReplicationTxnManager> _replication_txn_manager;
 
     int64_t _transaction_id = 300;
@@ -744,6 +747,45 @@ TEST_F(LakeReplicationTxnManagerStaticFunctionTest, test_convert_delete_predicat
     EXPECT_EQ("1", delete_predicate.in_predicates(0).values(0));
 }
 
+TEST_F(LakeReplicationTxnManagerStaticFunctionTest, conversion_preserves_overlap_across_versions) {
+    const auto encryption_enabled = config::enable_transparent_data_encryption;
+    DeferOp restore_encryption([&] { config::enable_transparent_data_encryption = encryption_enabled; });
+    config::enable_transparent_data_encryption = false;
+    for (const auto& version : {Version(2, 2), Version(0, 2)}) {
+        for (auto overlap : {OVERLAPPING, NONOVERLAPPING}) {
+            for (int segments : {0, 1, 2}) {
+                SCOPED_TRACE(testing::Message() << version.first << "," << overlap << "," << segments);
+                RowsetMetaPB pb;
+                pb.set_rowset_id("0");
+                pb.set_start_version(version.first);
+                pb.set_end_version(version.second);
+                pb.set_segments_overlap_pb(overlap);
+                pb.set_num_segments(segments);
+                pb.set_num_rows(segments * 10);
+                pb.set_data_disk_size(segments * 1024);
+                pb.set_rowset_seg_id(5);
+                RowsetMeta source(pb);
+                TxnLogPB::OpWrite converted;
+                std::unordered_map<std::string, std::pair<std::string, FileEncryptionPair>> filename_map;
+                ASSERT_OK(lake::ReplicationTxnManager::convert_rowset_meta(source, 12345, &converted, &filename_map));
+
+                TxnLogPB::OpWrite reloaded;
+                ASSERT_TRUE(reloaded.ParseFromString(converted.SerializeAsString()));
+                EXPECT_EQ(segments > 1 && overlap == OVERLAPPING, reloaded.rowset().overlapped());
+                EXPECT_EQ(segments, reloaded.rowset().segment_metas_size());
+                EXPECT_EQ(segments, filename_map.size());
+                EXPECT_EQ(segments * 10, reloaded.rowset().num_rows());
+                EXPECT_EQ(segments * 1024, reloaded.rowset().data_size());
+                for (int i = 0; i < segments; ++i) {
+                    const auto canonical = source.rowset_id().to_string() + "_" + std::to_string(i) + ".dat";
+                    ASSERT_EQ(1, filename_map.count(canonical));
+                    EXPECT_EQ(filename_map.at(canonical).first, reloaded.rowset().segment_metas(i).filename());
+                }
+            }
+        }
+    }
+}
+
 TEST_F(LakeReplicationTxnManagerStaticFunctionTest, test_convert_rowset_meta_column_mode_partial_update) {
     // Create a RowsetMetaPB with num_update_files > 0 (column mode partial update)
     RowsetMetaPB rowset_meta_pb;
@@ -945,8 +987,9 @@ TEST_F(LakeReplicationTxnManagerStaticFunctionTest, test_build_file_converters_d
     auto location_provider = std::make_shared<lake::FixedLocationProvider>(test_dir);
     ASSERT_TRUE(FileSystem::Default()->create_dir_recursive(location_provider->segment_root_location(1)).ok());
     auto mem_tracker = std::make_unique<MemTracker>(1024 * 1024);
-    auto update_manager = std::make_unique<lake::UpdateManager>(location_provider, mem_tracker.get());
-    auto tablet_manager = std::make_unique<lake::TabletManager>(location_provider, update_manager.get(), 16384);
+    auto primary_key_manager = std::make_unique<lake::PrimaryKeyManager>(location_provider, mem_tracker.get());
+    auto tablet_manager =
+            std::make_unique<lake::TabletManager>(location_provider, primary_key_manager.get(), 16384, 16384);
 
     TReplicateSnapshotRequest request;
     request.tablet_id = 1;
@@ -996,8 +1039,9 @@ TEST_F(LakeReplicationTxnManagerStaticFunctionTest, test_build_file_converters_d
     auto location_provider = std::make_shared<lake::FixedLocationProvider>(test_dir);
     ASSERT_TRUE(FileSystem::Default()->create_dir_recursive(location_provider->segment_root_location(1)).ok());
     auto mem_tracker = std::make_unique<MemTracker>(1024 * 1024);
-    auto update_manager = std::make_unique<lake::UpdateManager>(location_provider, mem_tracker.get());
-    auto tablet_manager = std::make_unique<lake::TabletManager>(location_provider, update_manager.get(), 16384);
+    auto primary_key_manager = std::make_unique<lake::PrimaryKeyManager>(location_provider, mem_tracker.get());
+    auto tablet_manager =
+            std::make_unique<lake::TabletManager>(location_provider, primary_key_manager.get(), 16384, 16384);
 
     TReplicateSnapshotRequest request;
     request.tablet_id = 1;

@@ -24,10 +24,12 @@ sr api lib in this module
 """
 import base64
 import bz2
+import contextlib
 import copy
 import datetime
 import json
 import logging
+import socket
 import sys
 import threading
 import traceback
@@ -92,6 +94,86 @@ if not os.path.exists(CRASH_DIR):
 
 LOG_LEVEL = logging.INFO
 QUERY_TIMEOUT = int(os.environ.get("QUERY_TIMEOUT", 60))
+
+# A shared-data alter job is cancelled with this message when any transaction id is allocated,
+# anywhere in the cluster, between taking the watershed txn id and adding the shadow index
+# (LakeTableSchemaChangeJob / LakeRollupJob, the latter also building synchronous MVs). The job is
+# cleaned up and nothing is lost, so the statement can just be submitted again -- as often as it
+# takes until the wait's deadline: on a busy cluster several attempts in a row can be cancelled.
+ALTER_RERUN_MSG = "please re-run the alter table command"
+# Columns of SHOW ALTER TABLE COLUMN (SchemaChangeProcDir) and of SHOW ALTER TABLE ROLLUP / SHOW
+# ALTER MATERIALIZED VIEW (RollupProcDir).
+SCHEMA_CHANGE_STATE_COL, SCHEMA_CHANGE_MSG_COL = 9, 10
+ROLLUP_INDEX_NAME_COL, ROLLUP_STATE_COL, ROLLUP_MSG_COL = 5, 8, 9
+# An unquoted identifier. Stops at the `;` SQL-tester keeps on the statement.
+_ALTER_UNQUOTED = r"[^\s`.(;]+"
+# A backquoted identifier, which may contain spaces and `` (StarRocksLex.g4 BACKQUOTED_IDENTIFIER).
+_ALTER_QUOTED = r"`(?:[^`]|``)+`"
+# An identifier, either of the two.
+_ALTER_IDENT = r"(?:{q}|{u})".format(q=_ALTER_QUOTED, u=_ALTER_UNQUOTED)
+# A possibly db-qualified name.
+_ALTER_NAME = r"{i}(?:\.{i})*".format(i=_ALTER_IDENT)
+ALTER_STMT_RE = re.compile(
+    r"^\s*(?:ALTER\s+TABLE\s+(?P<alter>{n})|(?:CREATE|DROP)\s+INDEX\s+{i}\s+ON\s+(?P<index>{n})"
+    r"|CREATE\s+MATERIALIZED\s+VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?(?P<mv>{n}))".format(i=_ALTER_IDENT, n=_ALTER_NAME),
+    re.IGNORECASE,
+)
+
+
+def alter_job_key(statement):
+    """
+    What identifies the alter job an ALTER TABLE / CREATE INDEX / DROP INDEX / CREATE MATERIALIZED
+    VIEW statement creates, as (column, unqualified unquoted name), else None. SHOW ALTER lists a
+    schema change or rollup under its table, and a synchronous MV under its base table with the MV
+    as RollupIndexName, so an MV is matched by its own name. An asynchronous MV creates no alter
+    job and so never matches anything.
+    """
+    m = ALTER_STMT_RE.match(statement)
+    if not m:
+        return None
+    column = "RollupIndexName" if m.group("mv") else "TableName"
+    names = re.findall(_ALTER_IDENT, m.group("alter") or m.group("index") or m.group("mv"))
+    # The FE drops every backquote of a backquoted identifier, `` included
+    # (AstBuilder#visitBackQuotedIdentifier), so that is the name SHOW ALTER reports.
+    return column, names[-1].replace("`", "")
+
+
+def is_watershed_cancel(state, msg):
+    """True iff an alter job in `state` with `msg` was cancelled by the watershed check."""
+    return state == "CANCELLED" and ALTER_RERUN_MSG in str(msg)
+
+
+def should_resubmit_alter(last_alter, status, msg, table_name, rollup_index_name):
+    """
+    True iff a job listed by SHOW ALTER was cancelled by the watershed check and belongs to
+    `last_alter`, the statement execute_single_statement remembered. SHOW ALTER is scoped to the
+    current database, which is the case's own, but the newest job there may still come from
+    another table the case altered. `rollup_index_name` is None for a schema change.
+    """
+    if not is_watershed_cancel(status, msg) or last_alter is None:
+        return False
+    column, name = last_alter[2]
+    actual = table_name if column == "TableName" else rollup_index_name
+    return actual is not None and str(actual) == name
+
+
+# `install plugin from "http..."` downloads the plugin from an external URL. When that URL cannot be
+# reached the failure says nothing about StarRocks, so the case is skipped instead of failed.
+INSTALL_PLUGIN_URL_RE = re.compile(r'^\s*install\s+plugin\s+from\s+"(https?://([^/":]+)[^"]*)"', re.IGNORECASE)
+NETWORK_ERROR_RE = re.compile(r"timed out|Connection refused|Connection reset|No route to host", re.IGNORECASE)
+
+
+def skip_if_plugin_download_failed(sql, act):
+    """Raise SkipTest if `sql` installs a plugin from a URL and `act` is a network error reaching it."""
+    m = INSTALL_PLUGIN_URL_RE.match(sql)
+    if not m or not str(act).startswith("E: "):
+        return
+    url, host = m.group(1), m.group(2)
+    # UnknownHostException carries only the host name as its message. A 404 carries the full URL
+    # instead; that is not matched, because a removed plugin file is not a transient network issue.
+    if NETWORK_ERROR_RE.search(str(act)) or str(act).endswith("'%s')" % host):
+        log.warning("[plugin download] cannot reach %s, skip case: %s" % (url, act))
+        raise SkipTest("plugin download failed (network): %s" % act)
 
 
 class Filter(logging.Filter):
@@ -162,7 +244,11 @@ class StarrocksSQLApiLib(object):
         self.data_path = common_data_path
         self.db = list()
         self.resource = list()
+        # The case's CLEANUP statements with this run's uuids, set by _init_data; empty until then.
+        self.case_cleanup = list()
         self.arrow_sql_lib = ArrowSqlLib()
+        # The alter statement each thread last ran, see _remember_alter.
+        self._last_alter_local = threading.local()
         self.starrocks_sql_lib = MysqlLib()
         self.mysql_lib = self.starrocks_sql_lib
         self.mysql_prepared_stmt_lib = MysqlPreparedStmtLib()
@@ -170,6 +256,11 @@ class StarrocksSQLApiLib(object):
         self.trino_lib = TrinoLib()
         self.spark_lib = SparkLib()
         self.hive_lib = HiveLib()
+        # The connection other_fe: statements run on, opened by connect_other_fe.
+        self.other_fe_lib = None
+        self.other_fe_endpoint = None
+        self.other_fe_skipped = False
+        self._other_fe_session = None
         self.be_num = 0
         self.mysql_host = ""
         self.mysql_port = ""
@@ -632,6 +723,189 @@ class StarrocksSQLApiLib(object):
     def close_hive(self):
         self.hive_lib.close()
 
+    # ------------------------------------------------------------------
+    # other_fe: run a statement on another FE of the cluster
+    # ------------------------------------------------------------------
+    def list_frontends(self) -> List[Dict]:
+        """Every FE SHOW FRONTENDS lists, alive or not: name, host, query port, role, alive."""
+        res = self.execute_sql("show frontends;", ori=True)
+        tools.assert_true(res["status"], "SHOW FRONTENDS failed: %s" % str(res["msg"]))
+        idx = {col[0]: i for i, col in enumerate(res["desc"])}
+        for col in ("Name", "IP", "QueryPort", "Role", "Alive"):
+            tools.assert_in(col, idx, "SHOW FRONTENDS has no %s column" % col)
+        return [
+            {
+                "name": str(row[idx["Name"]]),
+                "host": str(row[idx["IP"]]),
+                "port": str(row[idx["QueryPort"]]),
+                "role": str(row[idx["Role"]]),
+                "alive": str(row[idx["Alive"]]).lower() == "true",
+            }
+            for row in res["result"]
+        ]
+
+    @staticmethod
+    def _resolve_host(host):
+        try:
+            return socket.gethostbyname(host)
+        except OSError:
+            return host
+
+    def _same_address(self, fe, other) -> bool:
+        """Whether two SHOW FRONTENDS rows give the same query address."""
+        return str(fe["port"]) == str(other["port"]) and \
+            self._resolve_host(fe["host"]) == self._resolve_host(other["host"])
+
+    def _frontend_of_case(self, frontends) -> Dict:
+        """The SHOW FRONTENDS row of the FE the case's own connection is on.
+
+        Asked on the connection itself, not matched by the [cluster] address: an address can reach
+        another FE than the one registered under it (a VIP, a proxy, a stale DNS name). An Arrow Flight
+        case asks over a MySQL connection to the same address.
+        """
+        if self.mysql_lib is self.starrocks_sql_lib:
+            return self._frontend_of_connection(self.mysql_lib, frontends)
+        probe = MysqlLib()
+        probe.connect({"host": self.mysql_host, "port": self.mysql_port, "user": self.mysql_user,
+                       "password": self.mysql_password})
+        try:
+            return self._frontend_of_connection(probe, frontends)
+        finally:
+            probe.close()
+
+    def connect_other_fe(self):
+        """Open the connection other_fe: statements run on; one per case, closed in tearDown.
+
+        The FE is an alive non-leader other than the one the case's connection is on: writes run on the
+        leader, so only a non-leader read shows another FE's stale state. A cluster with one FE skips
+        the case. A cluster that lists more than one FE but has no other alive, or whose only other
+        alive FE is the leader, fails it. Once connected, the FE the connection actually landed on is
+        checked the same way, so a wrong pick fails the case instead of passing on a read that never
+        left the leader or the case's own FE.
+        """
+        if self.other_fe_lib is not None:
+            return
+
+        frontends = self.list_frontends()
+        if len(frontends) < 2:
+            self.other_fe_skipped = True
+            raise SkipTest("other_fe: needs a second FE, the cluster has one")
+
+        mine = self._frontend_of_case(frontends)
+        others = [fe for fe in frontends if fe["name"] != mine["name"]]
+        # SHOW FRONTENDS gives every FE on the leader's host the leader's query port: such an FE
+        # cannot be reached at the address its row gives.
+        reachable = [fe for fe in others if not self._same_address(fe, mine)]
+        if not reachable:
+            self.other_fe_skipped = True
+            raise SkipTest("other_fe: every other FE SHOW FRONTENDS lists looks like %s:%s; FEs sharing an IP "
+                           "cannot be told apart" % (mine["host"], mine["port"]))
+
+        alive = [fe for fe in reachable if fe["alive"]]
+        tools.assert_true(len(alive) > 0, "other_fe: no FE other than %s (the case's) is alive: %s"
+                          % (mine["name"], others))
+        candidates = sorted((fe for fe in alive if fe["role"] != "LEADER"),
+                            key=lambda fe: (fe["host"], int(fe["port"])))
+        tools.assert_true(len(candidates) > 0, "other_fe: the only other alive FE is the leader, a read there "
+                          "never shows another FE's stale state; point [cluster] at the leader: %s" % frontends)
+        target = candidates[0]
+
+        lib = MysqlLib()
+        lib.connect({"host": target["host"], "port": target["port"], "user": self.mysql_user,
+                     "password": self.mysql_password})
+        try:
+            landed = self._frontend_of_connection(lib, frontends)
+            tools.assert_true(landed["role"] != "LEADER", "other_fe: the connection to %s:%s landed on the "
+                              "leader %s" % (target["host"], target["port"], landed["name"]))
+            tools.assert_true(landed["name"] != mine["name"], "other_fe: the connection to %s:%s landed on the "
+                              "case's own FE %s" % (target["host"], target["port"], landed["name"]))
+            for variable in DEFAULT_SESSION_VARIABLES:
+                self.execute_sql("SET %s" % variable, lib=lib)
+        except Exception:
+            lib.close()
+            raise
+
+        self.other_fe_lib, self.other_fe_endpoint, self._other_fe_session = lib, landed, None
+        self_print("[OTHER_FE] %s:%s (%s, %s); the case is on %s (%s)"
+                   % (landed["host"], landed["port"], landed["role"], landed["name"], mine["name"], mine["role"]),
+                   color=ColorEnum.CYAN, logout=True)
+
+    def run_case_cleanup(self, statements):
+        """Run a case's CLEANUP statements, each on its own; an error is logged, not raised.
+
+        Not for a case skipped for want of a second FE: it ran nothing, so its CLEANUP would undo a
+        setup that never happened (e.g. restore an FE config another case may be relying on).
+        """
+        if self.other_fe_skipped:
+            log.info("CLEANUP not run: the case was skipped for want of a second FE")
+            return
+        for stmt in statements or []:
+            try:
+                self.execute_single_statement(stmt, -1, False)
+            except Exception as e:
+                log.warning(f"cleanup stmt error: {e}")
+
+    def _frontend_of_connection(self, lib, frontends) -> Dict:
+        """The SHOW FRONTENDS row of the FE a connection is on, found by its id in SHOW PROCESSLIST.
+
+        SHOW PROCESSLIST runs on the connection's own FE, lists every FE's connections and names the FE
+        of each; SHOW FRONTENDS itself is forwarded to the leader, so it cannot tell.
+        """
+        res = self.execute_sql("select connection_id()", ori=True, lib=lib)
+        tools.assert_true(res["status"], "other_fe: select connection_id() failed: %s" % str(res["msg"]))
+        conn_id = str(res["result"][0][0])
+        res = self.execute_sql("show processlist", ori=True, lib=lib)
+        tools.assert_true(res["status"], "other_fe: SHOW PROCESSLIST failed: %s" % str(res["msg"]))
+        idx = {col[0]: i for i, col in enumerate(res["desc"])}
+        for col in ("ServerName", "Id", "Info"):
+            tools.assert_in(col, idx, "SHOW PROCESSLIST has no %s column" % col)
+        rows = [row for row in res["result"] if str(row[idx["Id"]]) == conn_id]
+        if len({str(row[idx["ServerName"]]) for row in rows}) > 1:
+            # Versions that do not put the FE id into the connection id reuse ids across FEs.
+            rows = [row for row in rows if str(row[idx["Info"]]).strip().lower().startswith("show processlist")]
+        names = {str(row[idx["ServerName"]]) for row in rows}
+        tools.assert_equal(len(names), 1, "other_fe: cannot tell which FE connection %s is on, SHOW PROCESSLIST "
+                           "rows with its id: %s" % (conn_id, rows))
+        name = names.pop()
+        landed = [fe for fe in frontends if fe["name"] == name]
+        tools.assert_true(len(landed) == 1, "other_fe: SHOW FRONTENDS does not list %s, the FE connection %s is "
+                          "on: %s" % (name, conn_id, frontends))
+        return landed[0]
+
+    def close_other_fe(self):
+        if self.other_fe_lib is not None:
+            self.other_fe_lib.close()
+        self.other_fe_lib, self.other_fe_endpoint, self._other_fe_session = None, None, None
+
+    def other_fe_execute_sql(self, sql):
+        """Run sql on the other FE, in the catalog and database the case's connection is in.
+
+        No SYNC: a change the statement returned for must be visible on every FE. A case that needs
+        the other FE to replay metadata first (CREATE CATALOG, internal tables) writes `other_fe: sync;`.
+
+        The case's catalog and database are read again only after a statement that may have switched
+        them (see other_fe_session_changed), not before every statement: a read meant to catch a stale
+        cache has to follow the change at once, without a round trip in between.
+        """
+        self.connect_other_fe()
+        if sql.strip().rstrip(";").strip().lower() == "sync":
+            # Needs no catalog, and must not wait for one: it is what lets the other FE see a new catalog.
+            return self.execute_sql(sql, lib=self.other_fe_lib)
+        if self._other_fe_session is None:
+            current = self.execute_sql("select catalog(), database()", ori=True)
+            tools.assert_true(current["status"], "other_fe: cannot read the current catalog: %s" % str(current["msg"]))
+            catalog, db = current["result"][0]
+            for stmt in ["set catalog `%s`" % catalog] + (["use `%s`" % db] if db else []):
+                res = self.execute_sql(stmt, lib=self.other_fe_lib)
+                tools.assert_true(res["status"], "other_fe: %s failed: %s" % (stmt, str(res["msg"])))
+            self._other_fe_session = (catalog, db)
+        return self.execute_sql(sql, lib=self.other_fe_lib)
+
+    def other_fe_session_changed(self, statement):
+        """Note that a statement run on the case's connection may have switched its catalog or database."""
+        if re.match(r"\s*(use\s|set\s+catalog\b)", statement, re.IGNORECASE):
+            self._other_fe_session = None
+
     def create_database(self, database_name, tolerate_exist=False):
         """
         create starrocks database if tolerate exist
@@ -668,6 +942,9 @@ class StarrocksSQLApiLib(object):
         Hive-metastore-backed iceberg catalog over OSS S3. Consumes:
           ${iceberg_catalog_hive_metastore_uris}, ${oss_ak}, ${oss_sk},
           ${oss_endpoint} — all shipped in [env] of the stock sr.conf.
+        An optional [replace] iceberg_catalog_hive_warehouse selects the
+        client-side warehouse for isolated HMS fixtures. Omit it to retain
+        the cluster's existing warehouse configuration.
         """
         sql = (
             'create external catalog %s properties ('
@@ -676,9 +953,13 @@ class StarrocksSQLApiLib(object):
             '"iceberg.catalog.hive.metastore.uris" = "%s", '
             '"aws.s3.access_key" = "%s", '
             '"aws.s3.secret_key" = "%s", '
-            '"aws.s3.endpoint" = "%s")'
+            '"aws.s3.endpoint" = "%s"'
         ) % (catalog_name, self.iceberg_catalog_hive_metastore_uris,
              self.oss_ak, self.oss_sk, self.oss_endpoint)
+        warehouse = getattr(self, "iceberg_catalog_hive_warehouse", "")
+        if warehouse:
+            sql += ', "warehouse" = %s' % json.dumps(warehouse)
+        sql += ')'
         res = self.execute_sql(sql)
         tools.assert_true(res["status"], "create hive iceberg catalog failed: %s" % res.get("msg"))
 
@@ -693,7 +974,7 @@ class StarrocksSQLApiLib(object):
         catalog, since Iceberg HadoopCatalog's FE-side validation expects the
         warehouse path to exist.
         """
-        warehouse = "%s/sql_test/%s" % (self.iceberg_local_warehouse_root, self.uuid0)
+        warehouse = "%s/sql_test/%s" % (self.iceberg_local_warehouse_root, catalog_name)
         os.makedirs(warehouse, exist_ok=True)
         sql = (
             'create external catalog %s properties ('
@@ -703,6 +984,103 @@ class StarrocksSQLApiLib(object):
         ) % (catalog_name, warehouse)
         res = self.execute_sql(sql)
         tools.assert_true(res["status"], "create hadoop iceberg catalog failed: %s" % res.get("msg"))
+
+    def create_paimon_ddl_catalog(self, catalog_name, warehouse_id, catalog_type="filesystem"):
+        """Create an isolated Paimon catalog; catalogs in one case share the warehouse."""
+        # For CLEANUP blocks that name the warehouse as ${paimon_ddl_warehouse_id}.
+        self.paimon_ddl_warehouse_id = warehouse_id
+        properties = {"type": "paimon", "paimon.catalog.type": catalog_type}
+        if catalog_type == "hive":
+            metastore_uris = getattr(self, "hive_metastore_uris", "")
+            if not metastore_uris:
+                raise SkipTest("Paimon HMS tests require hive_metastore_uris")
+            properties["hive.metastore.uris"] = metastore_uris
+            properties["paimon.option.lock.enabled"] = "true"
+        local_root = getattr(self, "paimon_ddl_local_warehouse_root", "")
+        if local_root:
+            warehouse = os.path.join(local_root, warehouse_id)
+            os.makedirs(warehouse, exist_ok=True)
+            properties["paimon.catalog.warehouse"] = "file://" + warehouse
+        else:
+            if not all(getattr(self, key, "") for key in ("oss_bucket", "oss_ak", "oss_sk", "oss_endpoint")):
+                raise SkipTest("Paimon DDL requires OSS settings or paimon_ddl_local_warehouse_root")
+            warehouse_root = getattr(self, "paimon_ddl_warehouse_root", "") or (
+                "oss://%s/ci_catalog_test_data/paimon/tmp" % self.oss_bucket)
+            properties.update({
+                "paimon.catalog.warehouse": "%s/%s" % (warehouse_root.rstrip("/"), warehouse_id),
+                "aws.s3.access_key": self.oss_ak,
+                "aws.s3.secret_key": self.oss_sk,
+                "aws.s3.endpoint": self.oss_endpoint,
+            })
+        sql = "create external catalog `%s` properties (%s)" % (
+            catalog_name, ", ".join('"%s" = "%s"' % (key, value) for key, value in properties.items()))
+        result = self.execute_sql(sql)
+        tools.assert_true(result["status"], "create Paimon DDL catalog failed: %s" % result.get("msg"))
+
+    def assert_paimon_global_index_trace(self, query, required, forbidden):
+        """Check positive and negative Global Index evidence from one planning run."""
+        if isinstance(required, str) or isinstance(forbidden, str) or not required:
+            raise ValueError("required must be a nonempty list; forbidden must be a list")
+        result = self.execute_sql("TRACE VALUES EXTERNAL " + query, True)
+        if not result["status"]:
+            raise AssertionError("Paimon Global Index trace failed: %s" % result.get("msg"))
+        trace = "\n".join(str(value) for row in result["result"] for value in row)
+        if "PLAN NOT AVAILABLE" in trace:
+            raise AssertionError("Paimon Global Index planning failed:\n" + trace)
+        normalized = re.sub(r"\s*:\s*", ":", trace)
+        for expected in required:
+            if re.sub(r"\s*:\s*", ":", expected) not in normalized:
+                raise AssertionError("missing Global Index evidence %s:\n%s" % (expected, trace))
+        for unexpected in forbidden:
+            if re.sub(r"\s*:\s*", ":", unexpected) in normalized:
+                raise AssertionError("unexpected Global Index evidence %s:\n%s" % (unexpected, trace))
+
+    def assert_paimon_reader(self, query, table, expected):
+        """Assert one reader and reject empty scans or mixed routes."""
+        self.assert_paimon_readers(query, table, expected)
+
+    def assert_paimon_readers(self, query, table, expected, reasons=""):
+        """Assert the complete reader set and optional positive selection-reason counters."""
+        counters = {"native": "paimonNativeReaderReadNum", "jni": "jniReaderReadNum",
+                    "starrocks": "starRocksNativeReaderReadNum"}
+        readers = {reader.strip() for reader in expected.split(",")}
+        if not readers or not readers <= counters.keys():
+            raise ValueError("expected readers must be native, jni, or starrocks")
+        result = self.execute_sql("TRACE VALUES EXTERNAL " + query, True)
+        if not result["status"]:
+            raise AssertionError("Paimon reader trace failed: %s" % result.get("msg"))
+        trace = "\n".join(str(value) for row in result["result"] for value in row)
+        prefix = "Paimon.metadata.reader.%s." % table
+        for reader, counter in counters.items():
+            values = re.findall(re.escape(prefix + counter) + r"\s*:\s*(\d+)", trace)
+            if not values or any((int(value) > 0) != (reader in readers) for value in values):
+                raise AssertionError("expected %s readers for %s; trace:\n%s" % (expected, table, trace))
+        for reason in filter(None, (item.strip() for item in reasons.split(","))):
+            values = re.findall(re.escape(prefix + "selectionReason." + reason) + r"\s*:\s*(\d+)", trace)
+            if not values or any(int(value) <= 0 for value in values):
+                raise AssertionError("expected %s reason for %s; trace:\n%s" % (reason, table, trace))
+
+    def assert_paimon_native_profile(self, query):
+        """Verify an executed paimon-cpp scan, using the existing BE profile section."""
+        settings = self.execute_sql("SELECT @@enable_profile, @@enable_async_profile", True)
+        if not settings["status"]:
+            raise AssertionError("cannot read profile settings")
+        enabled, asynchronous = settings["result"][0]
+        try:
+            for sql in ("SET enable_profile = true", "SET enable_async_profile = false", query):
+                result = self.execute_sql(sql, True)
+                if not result["status"]:
+                    raise AssertionError("Paimon profile query failed: %s" % result.get("msg"))
+            query_id = self.execute_sql("SELECT last_query_id()", True)["result"][0][0]
+            result = self.execute_sql("SELECT get_query_profile('%s')" % query_id, True)
+            if not result["status"]:
+                raise AssertionError("cannot read Paimon query profile")
+            profile = "\n".join(str(value) for row in result["result"] for value in row)
+            if not re.search(r"^\s*-\s*PaimonNativeReader:", profile, re.MULTILINE):
+                raise AssertionError("executed query has no PaimonNativeReader profile section")
+        finally:
+            self.execute_sql("SET enable_profile = %s" % str(enabled).lower(), True)
+            self.execute_sql("SET enable_async_profile = %s" % str(asynchronous).lower(), True)
 
     def create_database_and_table(self, catalog_name, database_name, table_name, table_sql_path=None,
                                   tolerate_exist=False):
@@ -790,10 +1168,16 @@ class StarrocksSQLApiLib(object):
             file_path_list.append(os.path.join(data_path, file_name))
         return file_path_list
 
-    def execute_sql(self, sql, ori=False, conn=None):
-        """execute query"""
+    def execute_sql(self, sql, ori=False, conn=None, lib: BaseConnectionLib = None):
+        """execute query
+
+        `conn` is a raw connection wrapped in the case's protocol; `lib` is a connection lib used as is
+        (other_fe: always talks MySQL, even in an Arrow Flight case).
+        """
         try:
-            if conn is None:
+            if lib is not None:
+                conn: BaseConnectionLib = lib
+            elif conn is None:
                 conn: BaseConnectionLib = self.mysql_lib
             else:
                 conn: BaseConnectionLib = self.mysql_lib.wrapper(conn)
@@ -856,11 +1240,18 @@ class StarrocksSQLApiLib(object):
     )
     def conn_execute_sql(self, conn, sql):
         try:
-            with conn.cursor() as cursor:
+            # trino's dbapi cursor is not a context manager
+            with contextlib.closing(conn.cursor()) as cursor:
                 if sql.endswith(";"):
                     sql = sql[:-1]
                 cursor.execute(sql)
-                result = cursor.fetchall()
+                try:
+                    result = cursor.fetchall()
+                except pyhive.exc.ProgrammingError as e:
+                    # Hive DDL succeeds without a result set; preserve other driver errors.
+                    if str(e) != "No result set" or cursor.description is not None:
+                        raise
+                    result = []
 
                 for i in range(len(result)):
                     row = [str(item) for item in result[i]]
@@ -1280,6 +1671,31 @@ class StarrocksSQLApiLib(object):
             # pretreatment actual res
             actual_res, actual_res_log = self.pretreatment_res(actual_res)
 
+        elif statement.startswith(OTHER_FE_FLAG):
+            # The other FE's connection is per case, threads cannot share it.
+            tools.assert_is_none(conn, "other_fe: is not supported inside CONCURRENCY")
+            statement = statement[len(OTHER_FE_FLAG) :]
+            if statement.startswith(ORDER_FLAG):
+                order = True
+                statement = statement[len(ORDER_FLAG) :]
+            elif statement.startswith(UNORDERED_FLAG):
+                unordered = True
+                statement = statement[len(UNORDERED_FLAG) :]
+
+            # analyse var set
+            var, statement = self.analyse_var(statement, thread_key=var_key)
+            self_print("[OTHER_FE]: %s" % statement)
+            log.info("[%s] OTHER_FE: %s" % (sql_id, statement))
+            actual_res = self.other_fe_execute_sql(statement)
+
+            if record_mode:
+                self.treatment_record_res(statement, actual_res, res_container, sort_rows=unordered)
+
+            actual_res = actual_res["result"] if actual_res["status"] else "E: %s" % str(actual_res["msg"])
+
+            # pretreatment actual res
+            actual_res, actual_res_log = self.pretreatment_res(actual_res)
+
         # execute command in files
         elif statement.startswith(SHELL_FLAG):
             statement = statement[len(SHELL_FLAG) :]
@@ -1327,7 +1743,13 @@ class StarrocksSQLApiLib(object):
             # analyse var set
             var, statement = self.analyse_var(statement, thread_key=var_key)
 
+            alter_key = alter_job_key(statement)
+            if alter_key is not None:
+                self._remember_alter((statement, conn, alter_key))
+
             actual_res = self.execute_sql(statement, conn=conn)
+            if conn is None:
+                self.other_fe_session_changed(statement)
             self_print(statement)
 
             if record_mode:
@@ -1425,6 +1847,7 @@ class StarrocksSQLApiLib(object):
     @staticmethod
     def check(sql_id, sql, exp, act, order=False, ori_sql=None):
         """check sql result"""
+        skip_if_plugin_download_failed(sql, act)
         # judge if it needs to check
         if exp == "":
             if sql.startswith(SHELL_FLAG):
@@ -1673,6 +2096,13 @@ class StarrocksSQLApiLib(object):
     def save_r_into_file(self, part=False):
         """save r into file from db"""
         self.connect_starrocks()
+        exists = self.execute_sql("show databases like '%s'" % T_R_DB, True)
+        if exists["status"] and not exists["result"]:
+            # The first saved case creates the db: none was saved when every case was skipped,
+            # e.g. @multi_fe cases on a cluster with one FE. Leave the R files as they are.
+            self_print("No case result was recorded, R files are left unchanged", ColorEnum.YELLOW)
+            self.close_starrocks()
+            return
         use_res = self.use_database(T_R_DB)
         tools.assert_true(use_res["status"], "use db: [%s] error" % T_R_DB)
 
@@ -2079,6 +2509,47 @@ class StarrocksSQLApiLib(object):
         """
         self._wait_alter_mv_job("CANCELLED", check_count)
 
+    def _remember_alter(self, last_alter):
+        """
+        Keep `last_alter`, (statement, conn, alter_job_key), so the alter wait helpers can submit
+        it again, see ALTER_RERUN_MSG. Per thread: the threads of a concurrency block run their
+        statements and waits on this same object, each on its own connection.
+        """
+        self._last_alter_local.value = last_alter
+
+    def _take_last_alter(self):
+        """
+        Return the alter this thread last remembered, or None, and forget it, so no return path of
+        a wait helper leaves it for a later wait to resubmit.
+        """
+        last_alter = getattr(self._last_alter_local, "value", None)
+        self._last_alter_local.value = None
+        return last_alter
+
+    def _resubmit_alter(self, stmt, conn, job_id, msg, rerun, table_name, deadline):
+        """
+        Submit `stmt` again on `conn` after its job `job_id` on `table_name` was cancelled by the
+        watershed check, see ALTER_RERUN_MSG.
+
+        The table has to be NORMAL first. A cancelled schema change releases it before reporting
+        CANCELLED (LakeTableSchemaChangeJob#removeShadowIndex), but a cancelled rollup or sync MV
+        does not: LakeRollupJob#cancelImpl only removes the rollup index and the table is released
+        later by MaterializedViewHandler#onJobDone, the same gap wait_table_state_normal explains
+        for a finished one.
+        """
+        res = self.execute_sql("SELECT DATABASE()", True)
+        tools.assert_true(res["status"], "select database() failed: %s" % res["msg"])
+        self.wait_table_state_normal(res["result"][0][0], table_name, deadline=deadline)
+        # wait_table_state_normal returns on NORMAL without looking at the clock, so the deadline
+        # may have passed by now; a job submitted after it would outlive the failed case.
+        tools.assert_true(
+            time.monotonic() < deadline,
+            "timed out before resubmitting alter after job %s was cancelled: %s" % (job_id, msg),
+        )
+        log.info("alter job %s cancelled (%s), resubmit #%d: %s" % (job_id, msg, rerun, stmt))
+        res = self.execute_sql(stmt, conn=conn)
+        tools.assert_true(res["status"], "resubmit alter failed: %s" % res.get("msg"))
+
     def _wait_alter_mv_job(self, expect_status, timeout):
         """
         Block until the alter listed by SHOW ALTER MATERIALIZED VIEW reaches `expect_status` and
@@ -2105,10 +2576,12 @@ class StarrocksSQLApiLib(object):
         42 recorded results across the two callers are None.
         """
         seen = getattr(self, "_last_alter_mv_job_id", None)
+        last_alter = self._take_last_alter()
         deadline = time.monotonic() + timeout
         status = ""
         job_id = None
         table_name = None
+        rerun = 0
         while True:
             res = self.execute_sql(
                 "SHOW ALTER MATERIALIZED VIEW ORDER BY JobId DESC LIMIT 1", True
@@ -2127,6 +2600,20 @@ class StarrocksSQLApiLib(object):
                 # helper's -- a CREATE that never made a job recorded its own failure already.
                 return None
 
+            # A case waiting for a cancel expects its own reason; only a wait for FINISHED retries.
+            if (
+                expect_status == "FINISHED"
+                and time.monotonic() < deadline
+                and should_resubmit_alter(
+                    last_alter, status, row[ROLLUP_MSG_COL], table_name, row[ROLLUP_INDEX_NAME_COL]
+                )
+            ):
+                rerun += 1
+                seen = job_id
+                stmt, conn, _ = last_alter
+                self._resubmit_alter(stmt, conn, job_id, row[ROLLUP_MSG_COL], rerun, table_name, deadline)
+                continue
+
             if status == "FINISHED" or status == "CANCELLED" or status == "":
                 break
 
@@ -2138,7 +2625,7 @@ class StarrocksSQLApiLib(object):
             time.sleep(0.1)
 
         self._last_alter_mv_job_id = job_id
-        tools.assert_equal(expect_status, status, "wait materialized view job %s" % job_id)
+        tools.assert_equal(expect_status, status, "wait materialized view job %s, msg: %s" % (job_id, row[ROLLUP_MSG_COL]))
 
         # The database has to be asked for: this helper has no other way to know which one the
         # case is in.
@@ -2428,7 +2915,7 @@ class StarrocksSQLApiLib(object):
             if orig_value is not None:
                 self.execute_sql(f"set enable_materialized_view_rewrite = {orig_value};", True)
 
-    def print_hit_materialized_view(self, query, *expects, timeout=10, interval=0.2) -> str:
+    def print_hit_materialized_view(self, query, *expects, timeout=10, interval=0.2, expect_hit=True) -> str:
         """
         assert every name in ``expects`` appears in the plan for query
 
@@ -2440,14 +2927,22 @@ class StarrocksSQLApiLib(object):
         repeats until every marker appears. Without it the return value is free-form output that
         lands in an R file, and there is nothing to wait for except stability, so the original
         one-second settle wait is kept.
+
+        Pass expect_hit=False when the R file expects absence. Polling for presence
+        would otherwise return on the first transient hit after an external write.
         """
         tools.assert_true(timeout > 0, "print_hit_materialized_view: timeout must be positive, got %s" % timeout)
         tools.assert_true(interval > 0, "print_hit_materialized_view: interval must be positive, got %s" % interval)
+        tools.assert_true(isinstance(expect_hit, bool), "expect_hit must be a boolean")
+        tools.assert_true(expects or expect_hit, "expect_hit=False requires plan markers")
 
         def check_mv():
             sql = "explain %s" % (query)
             res = self.retry_execute_sql(sql, True)
             if not res["status"]:
+                # A failed EXPLAIN does not prove that an MV is absent.
+                if not expect_hit:
+                    tools.assert_true(False, "EXPLAIN failed while checking MV absence: %s" % res)
                 print(res)
                 return False
             plan = str(res["result"])
@@ -2472,10 +2967,13 @@ class StarrocksSQLApiLib(object):
 
         deadline = time.monotonic() + timeout
         while True:
-            if self._with_materialized_view_rewrite(check_mv):
-                return True
+            hit = self._with_materialized_view_rewrite(check_mv)
+            if not expect_hit:
+                log.info("MV absence check: hit=%s" % hit)
+            if hit == expect_hit:
+                return hit
             if time.monotonic() >= deadline:
-                return False
+                return hit
             time.sleep(interval)
 
     def print_hit_materialized_views(self, query, *expects, timeout=10, interval=0.2) -> str:
@@ -2572,6 +3070,91 @@ class StarrocksSQLApiLib(object):
                 plan.find(expect) > 0, "assert expect %s should not be found in plan: %s" % (expect, plan)
             )
 
+    def alter_and_wait(self, sql, alter_type="COLUMN", timeout=600):
+        """
+        Submit `sql`, an alter that may create a job listed by SHOW ALTER TABLE `alter_type`
+        (COLUMN for a schema change, ROLLUP for ADD ROLLUP or a synchronous MV), and block until
+        that job has landed. The explicit form of the statement followed by wait_alter_table_finish:
+        being handed the statement, it needs no statement matching to retry a watershed cancel
+        (ALTER_RERUN_MSG), which it does like wait_alter_table_finish, through _resubmit_alter.
+        Any other outcome than FINISHED fails.
+
+        `timeout` bounds waiting for the job and for the table, retries included, and no statement
+        is submitted once it has passed. The statements themselves (the SHOWs and each submission
+        of `sql`) are not interrupted: they run under the connection's own timeouts, so a slow one
+        can take the call past `timeout`.
+
+        The job is told apart by JobId: the newest id is read before `sql` is submitted, and since
+        a job is registered within the DDL's own execution (see wait_alter_table_finish), a newer
+        id afterwards is this statement's and no newer id means the alter was applied inline. That
+        holds as long as nothing else alters a table in the database meanwhile, which a case
+        running statements one at a time guarantees; it is not meant for alters issued from
+        several threads of a case at once.
+
+        Returns None, which is what the R file records.
+        """
+        # State and Msg of each layout. OPTIMIZE is a valid SHOW ALTER type too, with its own
+        # layout, but its jobs never hit the watershed cancel; refuse it rather than misread it.
+        layouts = {
+            "COLUMN": (SCHEMA_CHANGE_STATE_COL, SCHEMA_CHANGE_MSG_COL),
+            "ROLLUP": (ROLLUP_STATE_COL, ROLLUP_MSG_COL),
+        }
+        tools.assert_true(
+            alter_type.upper() in layouts,
+            "alter_and_wait supports alter_type COLUMN or ROLLUP, got %s" % alter_type,
+        )
+        state_col, msg_col = layouts[alter_type.upper()]
+        rollup = alter_type.upper() == "ROLLUP"
+        show_sql = "SHOW ALTER TABLE %s ORDER BY JobId DESC LIMIT 1" % alter_type
+        deadline = time.monotonic() + timeout
+
+        res = self.execute_sql(show_sql, True)
+        tools.assert_true(res["status"], "show alter table %s failed: %s" % (alter_type, res["msg"]))
+        watermark = int(res["result"][0][0]) if res["result"] else None
+
+        res = self.execute_sql(sql, True)
+        tools.assert_true(res["status"], "alter failed: %s" % res["msg"])
+
+        rerun = 0
+        while True:
+            res = self.execute_sql(show_sql, True)
+            tools.assert_true(res["status"], "show alter table %s failed: %s" % (alter_type, res["msg"]))
+            if not res["result"] or (watermark is not None and int(res["result"][0][0]) <= watermark):
+                # No job of its own: the alter was applied inline.
+                return None
+            row = res["result"][0]
+            job_id, table_name, state, msg = int(row[0]), row[1], row[state_col], row[msg_col]
+
+            if state not in ("FINISHED", "CANCELLED"):
+                tools.assert_true(
+                    time.monotonic() < deadline,
+                    "alter_and_wait timed out after %ss, job %s is %s" % (timeout, job_id, state),
+                )
+                time.sleep(0.1)
+                continue
+
+            # Keep the watermarks of the legacy wait helpers past this job, so one used later in
+            # the case does not take it for its own.
+            self._last_alter_job_id = max(job_id, getattr(self, "_last_alter_job_id", None) or 0)
+            if rollup:
+                self._last_alter_mv_job_id = max(job_id, getattr(self, "_last_alter_mv_job_id", None) or 0)
+
+            if state == "FINISHED":
+                if rollup:
+                    res = self.execute_sql("SELECT DATABASE()", True)
+                    tools.assert_true(res["status"], "select database() failed: %s" % res["msg"])
+                    # See wait_table_state_normal: a finished rollup releases the table later.
+                    self.wait_table_state_normal(res["result"][0][0], table_name, deadline=deadline)
+                return None
+
+            tools.assert_true(
+                is_watershed_cancel(state, msg),
+                "alter job %s is CANCELLED, msg: %s" % (job_id, msg),
+            )
+            rerun += 1
+            watermark = job_id
+            self._resubmit_alter(sql, None, job_id, msg, rerun, table_name, deadline)
+
     def wait_alter_table_finish(self, alter_type="COLUMN", off=9, timeout=600):
         """
         Block until the alter submitted just before this call has landed.
@@ -2604,10 +3187,13 @@ class StarrocksSQLApiLib(object):
         waited on with the default COLUMN is not covered. See wait_table_state_normal.
         """
         seen = getattr(self, "_last_alter_job_id", None)
+        last_alter = self._take_last_alter()
         deadline = time.monotonic() + timeout
         status = ""
+        msg = ""
         job_id = None
         table_name = None
+        rerun = 0
         while True:
             res = self.execute_sql(
                 "SHOW ALTER TABLE %s ORDER BY JobId DESC LIMIT 1" % alter_type,
@@ -2617,6 +3203,8 @@ class StarrocksSQLApiLib(object):
                 return ""
 
             job_id, table_name, status = res["result"][0][0], res["result"][0][1], res["result"][0][off]
+            # Msg is the column right after State for both COLUMN and ROLLUP.
+            msg = res["result"][0][off + 1] if len(res["result"][0]) > off + 1 else ""
             if seen is not None and int(job_id) <= int(seen):
                 # No job of our own: either the alter was applied inline, or it created a job of
                 # a different type than the one being listed (a caller that leaves alter_type at
@@ -2627,6 +3215,18 @@ class StarrocksSQLApiLib(object):
                 # is reserved for the pre-existing "no rows at all" return above, whose recorded
                 # value callers already depend on.
                 return None
+
+            rollup_index_name = res["result"][0][ROLLUP_INDEX_NAME_COL] if alter_type.upper() == "ROLLUP" else None
+            if (
+                time.monotonic() < deadline
+                and should_resubmit_alter(last_alter, status, msg, table_name, rollup_index_name)
+            ):
+                # Wait for the resubmitted job instead.
+                rerun += 1
+                seen = int(job_id)
+                stmt, conn, _ = last_alter
+                self._resubmit_alter(stmt, conn, job_id, msg, rerun, table_name, deadline)
+                continue
 
             if status == "FINISHED" or status == "CANCELLED" or status == "":
                 break
@@ -2639,7 +3239,7 @@ class StarrocksSQLApiLib(object):
             time.sleep(0.1)
 
         self._last_alter_job_id = int(job_id)
-        tools.assert_equal("FINISHED", status, "wait alter table finish error")
+        tools.assert_equal("FINISHED", status, "wait alter table finish error, msg: %s" % msg)
 
         if alter_type.upper() == "ROLLUP":
             # The rollup is finished but the table may not be released yet -- see
@@ -2958,20 +3558,44 @@ out.append("${{dictMgr.NO_DICT_STRING_COLUMNS.contains(cid)}}")
                 return ""
             time.sleep(1)
 
-    def wait_submit_task_ready(self, task_name):
+    def wait_submit_task_ready(self, task_name, timeout=300):
         """
-        wait submit task ready
+        wait until the run of a submitted task reaches a finish state
+
+        information_schema.task_runs can briefly return no row for a run that exists: the FE collects
+        pending, running and history runs one after another without a lock, and the scheduler moves a
+        run from pending to running (and the executor from running to history) as two separate steps.
+        A query that lands between them sees none of the three, so an empty result means "look again",
+        not "finished".
         """
-        status = ""
-        while True:
-            sql = "select STATE from information_schema.task_runs where TASK_NAME = '%s'" % task_name
+        sql = "select STATE from information_schema.task_runs where TASK_NAME = '%s'" % task_name
+        deadline = time.monotonic() + timeout
+        state = None
+        while time.monotonic() < deadline:
             res = self.execute_sql(sql, True)
             if not res["status"]:
-                tools.assert_true(False, "acquire task state error")
-            state = res["result"][0][0]
-            if state != "RUNNING" and state != "PENDING" and state != "SUBMITTED":
+                tools.assert_true(False, "acquire task state error: %s" % res["msg"])
+            if len(res["result"]) > 0:
+                state = res["result"][0][0]
+                if state not in ("RUNNING", "PENDING", "SUBMITTED"):
+                    return ""
+            time.sleep(1)
+        tools.assert_true(False, "task %s not finished in %ss, last state: %s" % (task_name, timeout, state))
+
+    def wait_until_has_queries(self, timeout_sec=60):
+        """
+        wait until a query shows up in current_queries. A query is listed there only after its
+        coordinator exists, so a KILL / DROP TASK issued afterwards reaches it instead of being lost.
+        """
+        for _ in range(timeout_sec):
+            sql = "show proc '/current_queries'"
+            res = self.execute_sql(sql, True)
+            if not res["status"]:
+                tools.assert_true(False, "run current_queries error")
+            if len(res["result"]) > 0:
                 return ""
             time.sleep(1)
+        tools.assert_true(False, "no query showed up in current_queries within %ss" % timeout_sec)
 
     def wait_util_no_queries(self):
         while True:
@@ -3331,13 +3955,19 @@ out.append("${{dictMgr.NO_DICT_STRING_COLUMNS.contains(cid)}}")
         scan_table_sql = (
             f"SELECT /*+SET_VAR(enable_profile=true,enable_async_profile=false,enable_rewrite_simple_agg_to_meta_scan=false)*/ COUNT(1) FROM {table_name}"
         )
+        # PhySegmentsCount counts each segment once; SegmentsReadCount counts it once per split that reads
+        # it, and is the only one a shared-nothing or older build reports.
         fetch_segments_sql = r"""
             with profile as (
                 select unnest as line from (values(1))t(v) join unnest(split(get_query_profile(last_query_id()), "\n"))
             )
-            select regexp_extract(line, ".*- SegmentsReadCount: (?:.*\\()?(\\d+)\\)?", 1) as value 
-            from profile 
-            where line like "%- SegmentsReadCount%"
+            select coalesce(
+                max(if(line like "%- PhySegmentsCount%",
+                       regexp_extract(line, ".*- PhySegmentsCount: (?:.*\\()?(\\d+)\\)?", 1), null)),
+                max(if(line like "%- SegmentsReadCount%",
+                       regexp_extract(line, ".*- SegmentsReadCount: (?:.*\\()?(\\d+)\\)?", 1), null))) as value
+            from profile
+            where line like "%- PhySegmentsCount%" or line like "%- SegmentsReadCount%"
         """
 
         while timeout > 0:
@@ -3380,6 +4010,43 @@ out.append("${{dictMgr.NO_DICT_STRING_COLUMNS.contains(cid)}}")
                 return
             time.sleep(0.5)
         tools.assert_true(False, "compaction of %s did not commit within %ss" % (table_name, timeout))
+
+    def wait_parallel_compaction_finished(self, table_name: str, timeout: int = 60):
+        """Wait for a completed parallel compaction of a fresh, single-tablet test table.
+
+        Callers must use a unique database/table so its compaction history cannot contain an
+        earlier run, and one tablet because the profile sums subtask counts across tablets.
+        Output rowsets can be merged across subtasks, so use the profile to prove parallelism.
+        """
+        res = self.execute_sql("SELECT DATABASE()", True)
+        tools.assert_true(res["status"], f'Fail to read current database, error=[{res["msg"]}]')
+        tools.assert_true(res["result"] and res["result"][0][0], "No current database selected")
+        partition_prefix = f"{res['result'][0][0]}.{table_name}."
+        empty_values = (None, "", "NULL", "None")
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            res = self.execute_sql("SHOW PROC '/compactions'", True)
+            tools.assert_true(res["status"], f'Fail to read compactions, error=[{res["msg"]}]')
+            # Read columns by name because newer servers also include a Warehouse column.
+            columns = [col[0] for col in res["desc"]]
+            for values in res["result"]:
+                row = dict(zip(columns, values))
+                if not row["Partition"].startswith(partition_prefix) or row["FinishTime"] in empty_values:
+                    continue
+                tools.assert_true(
+                    row["Error"] in empty_values, f"Compaction of {table_name} failed: {row['Error']}"
+                )
+                tools.assert_true(
+                    row["Profile"] not in empty_values, f"Completed compaction of {table_name} has no profile"
+                )
+                profile = json.loads(row["Profile"])
+                tools.assert_true(
+                    profile.get("sub_task_count", 0) > 1,
+                    f"Compaction of {table_name} was not parallel: {row['Profile']}",
+                )
+                return
+            time.sleep(0.5)
+        tools.assert_true(False, f"Parallel compaction of {table_name} did not finish within {timeout}s")
 
     def _get_backend_http_endpoints(self) -> List[Dict]:
         """Get the http host and port of all the backends.
@@ -3621,15 +4288,29 @@ out.append("${{dictMgr.NO_DICT_STRING_COLUMNS.contains(cid)}}")
             res1 == res2, "assert two plans are different, plan1: {}, plan2: {}".format(res1["result"], res2["result"])
         )
 
+    @staticmethod
+    def _query_result_text(result):
+        """
+        Text of a query result to search expectations in: the cells as they are, joined by tab within a row and by
+        newline between rows, i.e. what a MySQL client shows. str() of the result tuple is not used, because it
+        escapes quotes (a cell holding both ' and " is printed as '...\\'...'), so an expectation with a single
+        quote would never match it.
+        """
+        if not isinstance(result, (list, tuple)):
+            return str(result)
+        rows = [row if isinstance(row, (list, tuple)) else (row,) for row in result]
+        return "\n".join("\t".join(str(cell) for cell in row) for row in rows)
+
     def assert_query_contains(self, query, *expects):
         """
         assert explain result contains expect string
         """
         res = self.execute_sql(query, True)
+        haystack = self._query_result_text(res["result"])
         for expect in expects:
             tools.assert_true(
-                str(res["result"]).find(expect) > 0,
-                "assert expect {} is not found in plan {}".format(expect, res["result"]),
+                expect in haystack,
+                "assert expect {} is not found in result:\n{}".format(expect, haystack),
             )
 
     def assert_query_not_contains(self, query, *expects):
@@ -3637,10 +4318,11 @@ out.append("${{dictMgr.NO_DICT_STRING_COLUMNS.contains(cid)}}")
         assert query result does not contain expect string
         """
         res = self.execute_sql(query, True)
+        haystack = self._query_result_text(res["result"])
         for expect in expects:
             tools.assert_true(
-                str(res["result"]).find(expect) < 0,
-                "assert expect {} is unexpectedly found in result {}".format(expect, res["result"]),
+                expect not in haystack,
+                "assert expect {} is unexpectedly found in result:\n{}".format(expect, haystack),
             )
 
     def print_query_columns(self, query, *columns):
@@ -3678,7 +4360,7 @@ out.append("${{dictMgr.NO_DICT_STRING_COLUMNS.contains(cid)}}")
         runs only once.
         """
         res = self.execute_sql(query, True)
-        haystack = str(res["result"])
+        haystack = self._query_result_text(res["result"])
         actual_times = haystack.count(str(expect))
         tools.assert_true(
             actual_times == int(expected_times),
@@ -3709,6 +4391,24 @@ out.append("${{dictMgr.NO_DICT_STRING_COLUMNS.contains(cid)}}")
             tools.assert_true(
                 str(res["result"]).find(expect) > 0,
                 "assert expect {} is not found in plan {}".format(expect, res["result"]),
+            )
+
+    def assert_explain_matches(self, query, *expects):
+        """
+        assert explain result matches every expect pattern
+
+        The contains form covers almost every case. This one is for an expectation that is
+        only meaningful with a wildcard in the middle of it -- a residual predicate on some
+        column of a table, say, where the plan's slot numbering is not what is being
+        asserted and pinning it would make the case brittle.
+        """
+        sql = "explain %s" % query
+        res = self.execute_sql(sql, True)
+        for expect in expects:
+            tools.assert_regex(
+                str(res["result"]),
+                expect,
+                "assert expect {} does not match plan {}".format(expect, res["result"]),
             )
 
     def assert_explain_not_contains(self, query, *expects):
@@ -4164,6 +4864,49 @@ out.append("${{dictMgr.NO_DICT_STRING_COLUMNS.contains(cid)}}")
         # print(f"Last query id: {query_id}")
         return query_id
 
+    def assert_pipelined_request_waits_for_stream(self, query):
+        """
+        Sends `query` to the HTTP SQL API and, while its response is still being streamed, pipelines GET /api/health
+        on the same connection: the SQL response has to end with its last chunk before the health response starts.
+        """
+        auth = base64.b64encode(f"{self.mysql_user}:{self.mysql_password}".encode()).decode()
+        body = json.dumps({"query": query}).encode()
+        sql = (f"POST /api/v1/catalogs/default_catalog/sql HTTP/1.1\r\nHost: {self.mysql_host}\r\n"
+               f"Authorization: Basic {auth}\r\nContent-Type: application/json\r\n"
+               f"Content-Length: {len(body)}\r\n\r\n").encode() + body
+        health = f"GET /api/health HTTP/1.1\r\nHost: {self.mysql_host}\r\n\r\n".encode()
+        last_chunk = b"\r\n0\r\n\r\n"
+
+        def health_after(data, start):
+            # The start of a whole response with a Content-Length at or after `start`, or -1.
+            at = data.find(b"HTTP/1.1", start)
+            head_end = data.find(b"\r\n\r\n", at) if at >= 0 else -1
+            if head_end < 0:
+                return -1
+            length = re.search(rb"(?i)content-length:\s*(\d+)", data[at:head_end])
+            return at if length and len(data) >= head_end + 4 + int(length.group(1)) else -1
+
+        received = bytearray()
+        with socket.create_connection((self.mysql_host, int(self.http_port)), timeout=60) as conn:
+            conn.sendall(sql)
+            # Well into the stream before the next request goes out.
+            while len(received) < 1024 * 1024:
+                data = conn.recv(65536)
+                tools.assert_true(data, f"the SQL response ended early: {bytes(received[:300])!r}")
+                received += data
+            conn.sendall(health)
+            while True:
+                end = received.find(last_chunk)
+                if end >= 0 and health_after(received, end + len(last_chunk)) >= 0:
+                    break
+                data = conn.recv(1 << 20)
+                tools.assert_true(data, "the connection closed before both responses were whole")
+                received += data
+        tools.assert_true(received.startswith(b"HTTP/1.1 200"), bytes(received[:300]))
+        tools.assert_equal(-1, received.find(b"HTTP/1.1", 1, end), "a response started inside the SQL response")
+        health_at = health_after(received, end + len(last_chunk))
+        tools.assert_true(received.startswith(b"HTTP/1.1 200", health_at), bytes(received[health_at:health_at + 300]))
+
     def get_query_details(self):
         url = f"http://{self.mysql_host}:{self.http_port}/api/query_detail?event_time=0"
         result = self.get_http_request(url)
@@ -4379,6 +5122,18 @@ out.append("${{dictMgr.NO_DICT_STRING_COLUMNS.contains(cid)}}")
             log.info(f"Set tablet_id = {self.tablet_id}")
         else:
             raise Exception(f"Failed to get tablet ID for table {table_name}")
+
+    def set_max_tablet_id(self, table_name, partition_name=None):
+        """Bind ${tablet_id} to the newest installed generation, using numeric tablet IDs."""
+        if partition_name:
+            sql = f"SHOW TABLETS FROM {table_name} PARTITION ({partition_name})"
+        else:
+            sql = f"SHOW TABLETS FROM {table_name}"
+        result = self.execute_sql(sql, True)
+        if not (result and result.get("result")):
+            raise Exception(f"Failed to get tablet IDs for table {table_name}")
+        self.tablet_id = str(max(int(row[0]) for row in result["result"]))
+        log.info(f"Set tablet_id = {self.tablet_id}")
 
     def wait_reshard_job_finish(self, table_name, job_type, expect_count, timeout_sec=60):
         """

@@ -60,24 +60,29 @@ import com.starrocks.common.util.AuditStatisticsUtil;
 import com.starrocks.common.util.DebugUtil;
 import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.common.util.RuntimeProfile;
-import com.starrocks.connector.exception.GlobalDictNotMatchException;
 import com.starrocks.connector.exception.RemoteFileNotFoundException;
+import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.datacache.DataCacheSelectMetrics;
 import com.starrocks.lake.LakeMetaVersionNotFoundException;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.mysql.MysqlCommand;
 import com.starrocks.planner.DescriptorTable;
+import com.starrocks.planner.OlapScanNode;
 import com.starrocks.planner.OlapTableSink;
+import com.starrocks.planner.PaimonTableSink;
 import com.starrocks.planner.PlanFragment;
 import com.starrocks.planner.PlanFragmentId;
+import com.starrocks.planner.RangeColocateUnalignedException;
 import com.starrocks.planner.ResultSink;
 import com.starrocks.planner.RuntimeFilterDescription;
 import com.starrocks.planner.ScanNode;
 import com.starrocks.planner.StreamLoadPlanner;
+import com.starrocks.planner.TableFunctionTableSink;
 import com.starrocks.proto.PPlanFragmentCancelReason;
 import com.starrocks.proto.PQueryStatistics;
 import com.starrocks.qe.scheduler.Coordinator;
 import com.starrocks.qe.scheduler.Deployer;
+import com.starrocks.qe.scheduler.PlanSizeLimit;
 import com.starrocks.qe.scheduler.QueryRuntimeProfile;
 import com.starrocks.qe.scheduler.dag.AllAtOnceExecutionSchedule;
 import com.starrocks.qe.scheduler.dag.ExecutionDAG;
@@ -90,6 +95,7 @@ import com.starrocks.qe.scheduler.dag.PhasedExecutionSchedule;
 import com.starrocks.qe.scheduler.dag.SingleNodeSchedule;
 import com.starrocks.qe.scheduler.slot.DeployState;
 import com.starrocks.qe.scheduler.slot.LogicalSlot;
+import com.starrocks.qe.scheduler.slot.SharedQueryQueueSlot;
 import com.starrocks.rpc.RpcException;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.LoadPlanner;
@@ -98,6 +104,7 @@ import com.starrocks.system.ComputeNode;
 import com.starrocks.thrift.TDescriptorTable;
 import com.starrocks.thrift.TExecPlanFragmentParams;
 import com.starrocks.thrift.TExplainLevel;
+import com.starrocks.thrift.TKafkaScanRangeReport;
 import com.starrocks.thrift.TLoadJobType;
 import com.starrocks.thrift.TNetworkAddress;
 import com.starrocks.thrift.TQueryOptions;
@@ -133,6 +140,7 @@ import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 public class DefaultCoordinator extends Coordinator {
@@ -141,6 +149,11 @@ public class DefaultCoordinator extends Coordinator {
     private static final int DEFAULT_PROFILE_TIMEOUT_SECOND = 2;
     // Cap on how many pending instances are named individually, so a wide fan-out cannot blow up the log.
     private static final int MAX_LOGGED_UNREPORTED_INSTANCES = 20;
+    // How often waitForTableFunctionTableSinksToStop looks at the instances again.
+    private static final long INSTANCE_STOP_POLL_INTERVAL_MS = 100L;
+    // Matches the value of a `host: x`, `host=x` or `host [x]` fragment in a BE error message.
+    private static final Pattern HOST_VALUE_PATTERN =
+            Pattern.compile("(?i)(\\bhost\\s*(?:[:=]\\s*|\\[\\s*))[^\\s,;)\\]]+");
     private static final ExecutorService EXTERNAL_RESOURCE_CLEANUP_EXECUTOR =
             ThreadPoolManager.newDaemonCacheThreadPool(32, 1024, "external-resource-cleanup", false);
 
@@ -192,7 +205,9 @@ public class DefaultCoordinator extends Coordinator {
 
     private boolean thriftServerHighLoad;
 
-    private LogicalSlot slot = null;
+    private volatile LogicalSlot slot = null;
+    // Guarded by this. Each coordinator owns one reference, including a child borrowing parent admission.
+    private SharedQueryQueueSlot sharedQueueSlot;
 
     private ShortCircuitExecutor shortCircuitExecutor = null;
     private boolean isShortCircuit = false;
@@ -344,8 +359,49 @@ public class DefaultCoordinator extends Coordinator {
         return slot;
     }
 
-    public void setSlot(LogicalSlot slot) {
+    public synchronized void setSlot(LogicalSlot slot) {
         this.slot = slot;
+        this.sharedQueueSlot = new SharedQueryQueueSlot(slot, jobSpec.getSlotProvider());
+    }
+
+    public synchronized void markSlotAdmitted() {
+        if (sharedQueueSlot != null) {
+            sharedQueueSlot.markAdmitted();
+        }
+    }
+
+    private synchronized SharedQueryQueueSlot retainQueueSlot() {
+        return sharedQueueSlot != null && sharedQueueSlot.retain() ? sharedQueueSlot : null;
+    }
+
+    public boolean borrowQueueSlot(DefaultCoordinator parent) {
+        if (parent == this || !jobSpec.isEnableQueue() || !jobSpec.isNeedQueued()
+                || connectContext.getCurrentWarehouseId() != parent.connectContext.getCurrentWarehouseId()) {
+            return false;
+        }
+        long groupId = jobSpec.getResourceGroup() == null ? LogicalSlot.ABSENT_GROUP_ID
+                : jobSpec.getResourceGroup().getId();
+        long parentGroupId = parent.jobSpec.getResourceGroup() == null ? LogicalSlot.ABSENT_GROUP_ID
+                : parent.jobSpec.getResourceGroup().getId();
+        if (groupId != parentGroupId) {
+            return false;
+        }
+        SharedQueryQueueSlot inherited = parent.retainQueueSlot();
+        if (inherited == null) {
+            return false;
+        }
+        SharedQueryQueueSlot previous;
+        synchronized (this) {
+            previous = sharedQueueSlot;
+            sharedQueueSlot = inherited;
+            // Never cancel the parent's request or apply its adaptive DOP to the metadata query.
+            slot = null;
+        }
+        if (previous != null) {
+            previous.release();
+        }
+        LOG.debug("Metadata query {} shares admitted slot {}", getQueryId(), inherited.getSlot().getSlotId());
+        return true;
     }
 
     @Override
@@ -410,6 +466,11 @@ public class DefaultCoordinator extends Coordinator {
     @Override
     public List<String> getRejectedRecordPaths() {
         return queryProfile.getRejectedRecordPaths();
+    }
+
+    @Override
+    public TKafkaScanRangeReport getKafkaScanRangeReport() {
+        return queryProfile.getKafkaScanRangeReport();
     }
 
     @Override
@@ -505,6 +566,10 @@ public class DefaultCoordinator extends Coordinator {
     // be for a query like 'SELECT 1').
     // A call to Exec() must precede all other member function calls.
     public void prepareExec() throws StarRocksException {
+        // Before any scan range is listed or fragment serialized: both grow with the plan size.
+        PlanSizeLimit.checkFragmentNum(connectContext, jobSpec.getQueryId(),
+                jobSpec.getFragments().size() + jobSpec.getPreExecutedFragments().size());
+
         if (LOG.isDebugEnabled()) {
             if (!jobSpec.getScanNodes().isEmpty()) {
                 LOG.debug("debug: in Coordinator::exec. query id: {}, planNode: {}",
@@ -530,6 +595,12 @@ public class DefaultCoordinator extends Coordinator {
                 jobSpec.setIncrementalScanRanges(true);
             }
         }
+        if (jobSpec.getScanNodes().stream()
+                .anyMatch(scan -> scan instanceof OlapScanNode nativeScan
+                        && (nativeScan.isParallelRangeScan() || nativeScan.isGroupedRangeScan()))) {
+            // Captured native tablet/group tasks use the ordinary one-shot deployment lifecycle.
+            jobSpec.setIncrementalScanRanges(false);
+        }
 
         coordinatorPreprocessor.prepareExec();
 
@@ -544,9 +615,13 @@ public class DefaultCoordinator extends Coordinator {
 
     @Override
     public void onReleaseSlots() {
-        if (slot != null) {
-            jobSpec.getSlotProvider().cancelSlotRequirement(slot);
-            jobSpec.getSlotProvider().releaseSlot(slot);
+        SharedQueryQueueSlot owned;
+        synchronized (this) {
+            owned = sharedQueueSlot;
+            sharedQueueSlot = null;
+        }
+        if (owned != null) {
+            owned.release();
         }
     }
 
@@ -619,6 +694,10 @@ public class DefaultCoordinator extends Coordinator {
         try (Timer timer = Tracers.watchScope(Tracers.Module.SCHEDULER, "Pending")) {
             QueryQueueManager.getInstance().maybeWait(connectContext, this);
         }
+        if (connectContext != null && connectContext.isMetadataContext()) {
+            // Recheck both execution budgets after maybeWait() records the actual queue waiting time.
+            setTimeoutSecond(SimpleExecutor.checkInternalQueryState(connectContext));
+        }
 
         if (isShortCircuit) {
             execShortCircuit();
@@ -627,13 +706,30 @@ public class DefaultCoordinator extends Coordinator {
 
         try (Timer timer = Tracers.watchScope(Tracers.Module.SCHEDULER, "Prepare")) {
             prepareExec();
+        } catch (RangeColocateUnalignedException e) {
+            // Nothing is deployed yet. Give the query-queue slot back now rather than after the statement is re-planned
+            // (the retry loop releases it again when it unregisters this coordinator, which is harmless), and close any
+            // external scan sources this attempt opened: the retry loop does not clear them.
+            onReleaseSlots();
+            clearExternalResources();
+            throw e;
         }
 
-        try (Timer timer = Tracers.watchScope(Tracers.Module.SCHEDULER, "Deploy")) {
-            deliverExecFragments(option);
-        }
+        try {
+            if (connectContext != null && connectContext.isMetadataContext()) {
+                // Fragment preparation may also exhaust the deadline before anything has been dispatched.
+                setTimeoutSecond(SimpleExecutor.checkInternalQueryState(connectContext));
+            }
+            try (Timer timer = Tracers.watchScope(Tracers.Module.SCHEDULER, "Deploy")) {
+                deliverExecFragments(option);
+            }
 
-        scheduler.continueSchedule(option);
+            scheduler.continueSchedule(option);
+        } catch (RangeColocateUnalignedException e) {
+            // Fragments may already be running here (phased scheduling assigns more scan ranges after deploying the
+            // first ones), so this attempt must not be re-planned: fail it as the plain scheduling error it was.
+            throw new IllegalStateException(e.getMessage(), e);
+        }
 
         // Prevent `explain scheduler` from waiting until the profile timeout.
         if (!option.doDeploy) {
@@ -665,9 +761,21 @@ public class DefaultCoordinator extends Coordinator {
 
     private void prepareProfile() {
         this.queryProfile.initFragmentProfiles(executionDAG.getFragmentsInCreatedOrder().size());
-
         ExecutionFragment rootExecFragment = executionDAG.getRootFragment();
-        boolean isLoadType = !(rootExecFragment.getPlanFragment().getSink() instanceof ResultSink);
+        PlanFragment rootPlanFragment = rootExecFragment.getPlanFragment();
+        if (rootPlanFragment.getSink() instanceof PaimonTableSink sink) {
+            if (!jobSpec.isEnablePipeline() || rootPlanFragment.isUseRuntimeAdaptiveDop()) {
+                throw new StarRocksConnectorException("Paimon publication requires fixed-DOP pipeline producers");
+            }
+            Map<TUniqueId, Integer> sinkInstanceDops = new HashMap<>();
+            for (FragmentInstance instance : rootExecFragment.getInstances()) {
+                // This is the same fixed DOP sent as pipeline_sink_dop by TFragmentInstanceFactory.
+                sinkInstanceDops.put(instance.getInstanceId(), instance.getTableSinkDop());
+            }
+            queryProfile.initPaimonSink(sink.getPaimonSinkExtra(), sinkInstanceDops);
+        }
+
+        boolean isLoadType = !(rootPlanFragment.getSink() instanceof ResultSink);
         if (isLoadType) {
             // for non-pipeline engine, enable_profile is renamed from is_report_success,
             // which is not only for report profile but also for report success.
@@ -733,6 +841,12 @@ public class DefaultCoordinator extends Coordinator {
     private void deliverExecFragments(ScheduleOption option) throws RpcException, StarRocksException {
         lock();
         try (Timer ignored = Tracers.watchScope(Tracers.Module.SCHEDULER, "DeployLockInternalTime")) {
+            if (!queryStatus.ok()) {
+                // Preparation may publish a receiver and instances after cancel() has run.
+                // Clean them up and reject deployment under the same lock used by cancellation.
+                cancelInternal(PPlanFragmentCancelReason.INTERNAL_ERROR);
+                dealStatusToTryRetry(queryStatus);
+            }
             Deployer deployer =
                     new Deployer(connectContext, jobSpec, executionDAG, coordinatorPreprocessor.getCoordAddress(),
                             this::handleErrorExecution, option.doDeploy);
@@ -1014,10 +1128,6 @@ public class DefaultCoordinator extends Coordinator {
                 throw new LakeMetaVersionNotFoundException(status.getErrorMsg());
             }
 
-            if (status.isGlobalDictNotMatch()) {
-                throw new GlobalDictNotMatchException(status.getErrorMsg());
-            }
-
             if (status.isRpcError()) {
                 throw new RpcException("unknown", status.getErrorMsg());
             } else {
@@ -1026,11 +1136,7 @@ public class DefaultCoordinator extends Coordinator {
                     LOG.warn("query {} failed: {}", connectContext.queryId, errMsg);
                 }
 
-                // hide host info
-                int hostIndex = errMsg.indexOf("host");
-                if (hostIndex != -1) {
-                    errMsg = errMsg.substring(0, hostIndex);
-                }
+                errMsg = hideHostInfo(errMsg);
                 InternalErrorCode ec = InternalErrorCode.INTERNAL_ERR;
                 if (status.isCancelled() &&
                         status.getErrorMsg().equals(FeConstants.BACKEND_NODE_NOT_FOUND_ERROR)) {
@@ -1235,6 +1341,15 @@ public class DefaultCoordinator extends Coordinator {
     }
 
     /**
+     * Masks host values in a BE error message before it reaches the client, keeping the rest of the
+     * message so the failure cause stays readable. The caller logs the unmasked message.
+     */
+    @VisibleForTesting
+    static String hideHostInfo(String errMsg) {
+        return HOST_VALUE_PATTERN.matcher(errMsg).replaceAll("$1***");
+    }
+
+    /**
      * Summarize instances still missing from the profile latch without formatting every instance in a wide
      * fan-out. Per-worker counts identify the affected nodes, while the formatted sample stays bounded.
      */
@@ -1416,14 +1531,16 @@ public class DefaultCoordinator extends Coordinator {
             LOG.warn("update profile failed {}", instanceId, e);
         }
 
-        // update load profile
-        try {
-            lock();
-            queryProfile.updateLoadChannelProfile(params);
-        } catch (Throwable e) {
-            LOG.warn("update load channel profile failed {}", instanceId, e);
-        } finally {
-            unlock();
+        // A status-only report must not wait for deployment while updating absent load data.
+        if (params.isSetLoad_channel_profile()) {
+            try {
+                lock();
+                queryProfile.updateLoadChannelProfile(params);
+            } catch (Throwable e) {
+                LOG.warn("update load channel profile failed {}", instanceId, e);
+            } finally {
+                unlock();
+            }
         }
 
         // update job progress
@@ -1465,17 +1582,39 @@ public class DefaultCoordinator extends Coordinator {
             throw new RuntimeException(String.format("updateFinishInstance called after fragment is finished:%s, query_id:%s",
                     instanceId, DebugUtil.printId(params.getQuery_id())));
         }
+        boolean paimonReportFailed = false;
         try {
-            lock();
-            queryProfile.updateLoadInformation(execState, params);
+            List<Runnable> loadUpdates = queryProfile.buildLoadInformationUpdates(execState, params);
+            if (!loadUpdates.isEmpty()) {
+                lock();
+                try {
+                    for (Runnable update : loadUpdates) {
+                        update.run();
+                    }
+                } finally {
+                    unlock();
+                }
+            }
         } catch (Throwable e) {
             LOG.warn("update load information failed {}", instanceId, e);
-        } finally {
-            unlock();
+            if (queryProfile.hasPaimonSink()) {
+                // A failed aggregation is not a completed prepare. Preserve the report for abort but
+                // fail publication before counting down the final instance; do not silently publish a subset.
+                queryProfile.recordPaimonReportFailure();
+                paimonReportFailed = true;
+            }
         }
 
-        // NOTE: it's critical for query execution, and must be put after the profile update
-        queryProfile.finishInstance(params.getFragment_instance_id());
+        try {
+            if (paimonReportFailed) {
+                updateStatus(new Status(TStatusCode.INTERNAL_ERROR,
+                        "Cannot aggregate the final Paimon producer report"), params.getFragment_instance_id());
+            }
+        } finally {
+            // NOTE: it's critical for query execution, and must be put after the profile/status update.
+            // Even cancellation/diagnostic failure must not strand this terminal report's instance.
+            queryProfile.finishInstance(params.getFragment_instance_id());
+        }
     }
 
     @Override
@@ -1687,6 +1826,29 @@ public class DefaultCoordinator extends Coordinator {
             return shortCircuitExecutor.buildQueryProfile(needMerge);
         }
         return queryProfile.buildQueryProfile(needMerge);
+    }
+
+    @Override
+    public boolean waitForTableFunctionTableSinksToStop(long timeoutMs) throws InterruptedException {
+        long deadlineMs = System.currentTimeMillis() + timeoutMs;
+        // the instances of the other fragments scan or exchange data, and touch no file of the sink
+        List<FragmentInstanceExecState> running = executionDAG.getExecutions().stream()
+                .filter(execState -> execState.getFragmentInstance() != null && execState.getFragmentInstance()
+                        .getExecFragment().getPlanFragment().getSink() instanceof TableFunctionTableSink)
+                .collect(Collectors.toCollection(ArrayList::new));
+        running.forEach(execState -> execState.cancelAfterUnknownDeployment(PPlanFragmentCancelReason.INTERNAL_ERROR,
+                "the deployment of the instance got no answer"));
+        while (true) {
+            running.removeIf(FragmentInstanceExecState::hasStopped);
+            if (running.isEmpty()) {
+                return true;
+            }
+            long leftMs = deadlineMs - System.currentTimeMillis();
+            if (leftMs <= 0) {
+                return false;
+            }
+            Thread.sleep(Math.min(leftMs, INSTANCE_STOP_POLL_INTERVAL_MS));
+        }
     }
 
     /**

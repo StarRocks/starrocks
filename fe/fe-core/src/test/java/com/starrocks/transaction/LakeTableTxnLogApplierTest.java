@@ -15,7 +15,10 @@
 package com.starrocks.transaction;
 
 import com.google.common.collect.Lists;
+import com.starrocks.alter.reshard.ReshardingPhysicalPartition;
+import com.starrocks.alter.reshard.SplitTabletJob;
 import com.starrocks.alter.reshard.TabletReshardJobMgr;
+import com.starrocks.catalog.ColumnId;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.OlapTable;
@@ -29,13 +32,17 @@ import com.starrocks.lake.LakeTablet;
 import com.starrocks.lake.compaction.CompactionTxnCommitAttachment;
 import com.starrocks.proto.TabletStatPB;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.optimizer.statistics.IDictManager;
 import com.starrocks.thrift.TStorageMedium;
 import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -64,6 +71,33 @@ public class LakeTableTxnLogApplierTest extends LakeTableTestHelper {
         Assertions.assertEquals(partitionCommitInfo.getVersionTime(),
                 table.getPartition(partitionId).getDefaultPhysicalPartition()
                         .getVisibleVersionTime());
+    }
+
+    @Test
+    public void testDictionaryIdentityFallbackForWholeList() {
+        for (List<Long> identities : Arrays.<List<Long>>asList(null, List.of(), List.of(0L, -7L))) {
+            LakeTable table = buildLakeTable();
+            TransactionState state = newTransactionState();
+            state.setTransactionStatus(TransactionStatus.VISIBLE);
+            ColumnId a = ColumnId.create("a");
+            ColumnId b = ColumnId.create("b");
+            PartitionCommitInfo partition = new PartitionCommitInfo(physicalPartitionId, 2, 200,
+                    List.of(), List.of(a, b), List.of(100L, 101L));
+            if (identities != null) {
+                partition.setDictContentIdentities(identities);
+            }
+            TableCommitInfo commit = new TableCommitInfo(tableId);
+            commit.addPartitionCommitInfo(partition);
+            IDictManager manager = Mockito.mock(IDictManager.class);
+            try (MockedStatic<IDictManager> mocked = Mockito.mockStatic(IDictManager.class)) {
+                mocked.when(IDictManager::getInstance).thenReturn(manager);
+                new LakeTableTxnLogApplier(table).applyVisibleLog(state, commit, null);
+                boolean hasIdentity = identities != null && !identities.isEmpty();
+                Mockito.verify(manager).updateGlobalDict(table, a, 100L, 200L, hasIdentity ? 0L : null);
+                Mockito.verify(manager).updateGlobalDict(table, b, 101L, 200L, hasIdentity ? -7L : null);
+                Mockito.verifyNoMoreInteractions(manager);
+            }
+        }
     }
 
     @Test
@@ -359,16 +393,20 @@ public class LakeTableTxnLogApplierTest extends LakeTableTestHelper {
         partition.pinQueryableIndex(indexId, indexId);
         Assertions.assertTrue(partition.isUnsharing());
 
-        // Visible version the partition carried at the moment the query-layout cutover ran.
+        // Visible version the partition carried at the moment the query-layout cutover ran, and the table's
+        // plan-invalidation stamp at that moment.
         List<Long> versionAtCutover = Lists.newArrayList();
+        List<Long> invalidationAtCutover = Lists.newArrayList();
         new MockUp<PhysicalPartition>() {
             @Mock
             public boolean finishUnshare(Invocation invocation) {
                 PhysicalPartition self = invocation.getInvokedInstance();
                 versionAtCutover.add(self.getVisibleVersion());
+                invalidationAtCutover.add(table.lastSchemaUpdateTime.get());
                 return invocation.proceed();
             }
         };
+        long schemaUpdateBefore = table.lastSchemaUpdateTime.get();
 
         // Batch of three: a load at version 2, an UNSHARE compaction at version 3, a load at version 4.
         long baseVersionTime = System.currentTimeMillis();
@@ -399,6 +437,10 @@ public class LakeTableTxnLogApplierTest extends LakeTableTestHelper {
         Assertions.assertEquals(1, versionAtCutover.size(), "unshare cutover should run exactly once");
         Assertions.assertEquals(4L, versionAtCutover.get(0),
                 "unshare cutover must not run before the batch's final version is visible");
+        // A lock-free plan reads the visible version it copied with the table and may resolve the layout after
+        // the cutover, so the invalidation has to be in place before the cutover is.
+        Assertions.assertTrue(invalidationAtCutover.get(0) > schemaUpdateBefore,
+                "optimistic plans must be invalidated before the query-layout cutover");
         Assertions.assertEquals(4, partition.getVisibleVersion());
         Assertions.assertFalse(partition.isUnsharing(), "the query-layout pin must be cleared by the batch");
     }
@@ -411,11 +453,13 @@ public class LakeTableTxnLogApplierTest extends LakeTableTestHelper {
         partition.pinQueryableIndex(indexId, indexId);
 
         List<Long> versionAtCutover = Lists.newArrayList();
+        List<Long> invalidationAtCutover = Lists.newArrayList();
         new MockUp<PhysicalPartition>() {
             @Mock
             public boolean finishUnshare(Invocation invocation) {
                 PhysicalPartition self = invocation.getInvokedInstance();
                 versionAtCutover.add(self.getVisibleVersion());
+                invalidationAtCutover.add(table.lastSchemaUpdateTime.get());
                 return invocation.proceed();
             }
         };
@@ -440,6 +484,8 @@ public class LakeTableTxnLogApplierTest extends LakeTableTestHelper {
         Assertions.assertFalse(partition.isUnsharing(), "the query-layout pin must be cleared");
         Assertions.assertTrue(table.lastSchemaUpdateTime.get() > schemaUpdateBefore,
                 "the layout cutover must invalidate optimistic plans that captured the parent layout");
+        Assertions.assertTrue(invalidationAtCutover.get(0) > schemaUpdateBefore,
+                "optimistic plans must be invalidated before the query-layout cutover, not after it");
     }
 
     // ---------- nextVersion is derived from the journal, not counted ----------
@@ -756,6 +802,9 @@ public class LakeTableTxnLogApplierTest extends LakeTableTestHelper {
         applier.applyCommitLog(state, tableCommitInfo);
 
         table.setState(OlapTable.OlapTableState.TABLET_RESHARD);
+        TabletReshardJobMgr manager = new TabletReshardJobMgr();
+        manager.getTabletReshardJobs().put(1L, new SplitTabletJob(1L, dbId, table.getId(),
+                Map.of(physicalPartitionId, new ReshardingPhysicalPartition(physicalPartitionId, Map.of()))));
 
         state.setTransactionStatus(TransactionStatus.VISIBLE);
         partitionCommitInfo.setVersionTime(System.currentTimeMillis());
@@ -775,6 +824,11 @@ public class LakeTableTxnLogApplierTest extends LakeTableTestHelper {
             public static boolean isCheckpointThread() {
                 return false;
             }
+
+            @Mock
+            public TabletReshardJobMgr getTabletReshardJobMgr() {
+                return manager;
+            }
         };
 
         applier.applyVisibleLog(state, tableCommitInfo, /*unused*/null);
@@ -783,4 +837,5 @@ public class LakeTableTxnLogApplierTest extends LakeTableTestHelper {
         // Size and row statistics may still be updated; only the shared-file state is gated.
         Assertions.assertTrue(lakeTablet.getDataSize(true) > 0);
     }
+
 }

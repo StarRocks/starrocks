@@ -46,6 +46,7 @@ import com.starrocks.server.RunMode;
 import com.starrocks.sql.ast.AstVisitorExtendInterface;
 import com.starrocks.sql.ast.KeysType;
 import com.starrocks.sql.ast.OrderByElement;
+import com.starrocks.sql.ast.ParseNode;
 import com.starrocks.sql.ast.UserVariable;
 import com.starrocks.sql.ast.expression.AnalyticExpr;
 import com.starrocks.sql.ast.expression.ArithmeticExpr;
@@ -122,6 +123,7 @@ import com.starrocks.type.Type;
 import com.starrocks.type.TypeFactory;
 import com.starrocks.type.VarcharType;
 
+import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -181,6 +183,7 @@ public class ExpressionAnalyzer {
                     ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.ARRAY_FILTER) ||
                     ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.ANY_MATCH) ||
                     ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.ALL_MATCH) ||
+                    ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.NONE_MATCH) ||
                     ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.ARRAY_SORTBY) ||
                     ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.ARRAY_SORT) ||
                     ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.ARRAY_SORT_LAMBDA)) {
@@ -230,7 +233,8 @@ public class ExpressionAnalyzer {
                 break;
             }
             case FunctionSet.ALL_MATCH:
-            case FunctionSet.ANY_MATCH: {
+            case FunctionSet.ANY_MATCH:
+            case FunctionSet.NONE_MATCH: {
                 // func(lambda_func_expr, arr1...) -> func(array_map(lambda_func_expr, arr1...))
                 FunctionCallExpr arrayMap = new FunctionCallExpr(FunctionSet.ARRAY_MAP,
                         Lists.newArrayList(functionCallExpr.getChildren()));
@@ -451,6 +455,21 @@ public class ExpressionAnalyzer {
         }
 
         @Override
+        public Void visit(ParseNode node, Scope scope) {
+            node.accept(this, scope);
+            if (node instanceof Expr expression) {
+                PolymorphicFunctionAnalyzer.checkMapKeyType(expression.getType(), expression.getPos());
+                if (expression instanceof FunctionCallExpr call && call.getFn() != null) {
+                    // The final argument type also covers varargs.
+                    for (Type argumentType : call.getFn().getArgs()) {
+                        PolymorphicFunctionAnalyzer.checkMapKeyType(argumentType, expression.getPos());
+                    }
+                }
+            }
+            return null;
+        }
+
+        @Override
         public Void visitExpression(Expr node, Scope scope) {
             throw new SemanticException("not yet implemented: expression analyzer for " + node.getClass().getName(),
                     node.getPos());
@@ -544,7 +563,9 @@ public class ExpressionAnalyzer {
                 } catch (AnalysisException e) {
                     throw new SemanticException(e.getMessage());
                 }
-            } else {
+            } else if (node.getType() == null) {
+                // An untyped [] takes its element type from the context: NULL can be cast to any type.
+                // A typed ARRAY<T>[] keeps the type the parser set.
                 node.setType(ArrayType.ARRAY_NULL);
             }
             return null;
@@ -583,7 +604,9 @@ public class ExpressionAnalyzer {
                 } catch (AnalysisException e) {
                     throw new SemanticException(e.getMessage());
                 }
-            } else {
+            } else if (node.getType() == null || !node.getType().isMapType()) {
+                // An untyped map{} or map() only carries the ANY_MAP placeholder and takes its types from the
+                // context. A typed MAP<K, V>{} keeps the type the parser set.
                 node.setType(new MapType(NullType.NULL, NullType.NULL));
             }
             return null;
@@ -802,6 +825,15 @@ public class ExpressionAnalyzer {
                         .join(Arrays.stream(argumentTypes).map(Type::toSql).collect(Collectors.toList())));
                 throw new SemanticException(msg, node.getPos());
             }
+            String fnName = fn.getFunctionName().getFunction();
+            if (FunctionSet.SECONDS_ADD.equals(fnName) || FunctionSet.SECONDS_SUB.equals(fnName)) {
+                // A literal amount with more than 6 decimals is refused here already, so that a definition that uses it,
+                // such as a generated column or a view, is refused when it is created rather than each time it is used
+                BigDecimal seconds = IntervalSeconds.literalValue(node.getChild(1));
+                if (seconds != null) {
+                    IntervalSeconds.split(seconds, node.getPos());
+                }
+            }
             node.setType(fn.getReturnType());
             return null;
         }
@@ -904,13 +936,17 @@ public class ExpressionAnalyzer {
                         "subquery must return the same number of columns as provided by the IN predicate",
                         node.getPos());
             }
+            if (leftTypes.stream().anyMatch(Type::isGeoType) || rightTypes.stream().anyMatch(Type::isGeoType)) {
+                throw new SemanticException("InPredicate of GEOGRAPHY/GEOMETRY types is not supported", node.getPos());
+            }
             for (int i = 0; i < rightTypes.size(); ++i) {
                 if (leftTypes.get(i).isJsonType() || rightTypes.get(i).isJsonType() || leftTypes.get(i).isMapType() ||
                         rightTypes.get(i).isMapType() || leftTypes.get(i).isStructType() ||
                         rightTypes.get(i).isStructType()) {
                     throw new SemanticException("InPredicate of JSON, Map, Struct types is not supported");
                 }
-                if (!TypeManager.canCastTo(leftTypes.get(i), rightTypes.get(i))) {
+                if (leftTypes.get(i).hasNestedGeoType() || rightTypes.get(i).hasNestedGeoType() ||
+                        !TypeManager.canCastTo(leftTypes.get(i), rightTypes.get(i))) {
                     throw new SemanticException(
                             "in predicate type " + leftTypes.get(i).toSql() + " with type " + rightTypes.get(i).toSql()
                                     + " is invalid");
@@ -1153,8 +1189,9 @@ public class ExpressionAnalyzer {
                 node.setFn(fn);
                 node.setType(fn.getReturnType());
                 FunctionAnalyzer.analyze(node);
-                verifyNoAiInConditionalFunction(node);
+                verifyNoAIInConditionalFunction(node);
                 checkGetQueryProfileAccess(node);
+                AIFunctionAnalyzer.checkUsage(session, node);
                 return null;
             }
 
@@ -1179,8 +1216,9 @@ public class ExpressionAnalyzer {
                     node.setFn(fn);
                     node.setType(fn.getReturnType());
                     FunctionAnalyzer.analyze(node);
-                    verifyNoAiInConditionalFunction(node);
+                    verifyNoAIInConditionalFunction(node);
                     checkGetQueryProfileAccess(node);
+                    AIFunctionAnalyzer.checkUsage(session, node);
                     return null;
                 }
                 // Try to provide a more user-friendly error message for positional calls
@@ -1195,8 +1233,9 @@ public class ExpressionAnalyzer {
             node.setFn(fn);
             node.setType(fn.getReturnType());
             FunctionAnalyzer.analyze(node);
-            verifyNoAiInConditionalFunction(node);
+            verifyNoAIInConditionalFunction(node);
             checkGetQueryProfileAccess(node);
+            AIFunctionAnalyzer.checkUsage(session, node);
             return null;
         }
 
@@ -1209,7 +1248,7 @@ public class ExpressionAnalyzer {
             }
         }
 
-        private void verifyNoAiInConditionalFunction(FunctionCallExpr node) {
+        private void verifyNoAIInConditionalFunction(FunctionCallExpr node) {
             String resolvedFunctionName = node.getFn().functionName();
             if (FunctionSet.IF.equalsIgnoreCase(resolvedFunctionName)
                     || FunctionSet.IFNULL.equalsIgnoreCase(resolvedFunctionName)
@@ -1314,6 +1353,7 @@ public class ExpressionAnalyzer {
                     break;
                 case FunctionSet.ALL_MATCH:
                 case FunctionSet.ANY_MATCH:
+                case FunctionSet.NONE_MATCH:
                     if (node.getChildren().size() != 1) {
                         throw new SemanticException(fnName + " should have a input array", node.getPos());
                     }
@@ -1621,7 +1661,8 @@ public class ExpressionAnalyzer {
 
             Type compatibleType = BooleanType.BOOLEAN;
             if (null != caseExpr) {
-                compatibleType = TypeManager.getCompatibleTypeForCaseWhen(whenTypes);
+                compatibleType = whenTypes.stream().anyMatch(Type::hasNestedGeoType) ? InvalidType.INVALID :
+                        TypeManager.getCompatibleTypeForCaseWhen(whenTypes);
             }
 
             for (Type type : whenTypes) {
@@ -1682,6 +1723,12 @@ public class ExpressionAnalyzer {
             node.getPartitionExprs().forEach(e -> visit(e, context));
             node.getOrderByElements().stream().map(OrderByElement::getExpr).forEach(e -> visit(e, context));
             if (node.getSkewColumn() != null) {
+                // Same rule as the join skew hint: the skew column is not a child of the AnalyticExpr, so an
+                // expression here would only have its top node visited and reach the planner half-analyzed.
+                if (!(node.getSkewColumn() instanceof SlotRef)) {
+                    throw new SemanticException("Window skew column must be a column reference",
+                            node.getSkewColumn().getPos());
+                }
                 visit(node.getSkewColumn(), context);
             }
             verifyAnalyticExpression(node);
@@ -2099,6 +2146,10 @@ public class ExpressionAnalyzer {
                 Preconditions.checkArgument(typeTriple != null);
                 Type[] args = {typeTriple.lhsTargetType, typeTriple.rhsTargetType};
                 Function fn = ExprUtils.getBuiltinFunction(op.getName(), args, Function.CompareMode.IS_IDENTICAL);
+                if (fn == null) {
+                    throw new SemanticException(String.format("No matching function with signature: %s(%s, %s)",
+                            op.getName(), args[0].toSql(), args[1].toSql()), node.getPos());
+                }
                 // In resolved function instance, it's argTypes and resultType are wildcard decimal type
                 // (both precision and and scale are -1, only used in function instance resolution), it's
                 // illegal for a function and expression to has a wildcard decimal type as its type in BE,

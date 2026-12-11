@@ -3,6 +3,7 @@ sidebar_position: 10
 displayed_sidebar: docs
 description: "BE 設定パラメーター：ログ、サーバー設定、メタデータ管理に関連する設定項目。"
 sidebar_label: "ログ、サーバー、およびメタデータ"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 import BEConfigMethod from '../../../_assets/commonMarkdown/BE_config_method.mdx'
@@ -58,7 +59,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: Milliseconds
 - 変更可能: はい
 - 説明: Lake Compaction の詳細な Profile スローログを出力するための実行時間しきい値です。通常の Compaction Attempt または並列 Compaction Subtask の完了後、その Attempt または Subtask の実行時間がこの値以上の場合にのみ、StarRocks はタスク識別子、ステータス、完全な JSON Profile を含む INFO ログを出力します。`0` に設定すると、完了したすべての Attempt または Subtask が記録されます。INFO ログの量を減らすには、この値を大きくします。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### log_buffer_level
 
@@ -84,7 +85,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - タイプ: String
 - 単位: -
 - 変更可能: はい (v3.3.0、v3.2.7、v3.1.12 から)
-- 説明: システムログエントリが分類される重大度レベル。 有効な値: INFO、WARNING、ERROR、FATAL。起動時に設定ファイルの値がこれらのいずれでもない場合、その値がログに報告され INFO が使用されるため、無効な値によって BE のログ機能が失われることはありません。実行時に無効な値を設定した場合は拒否されてエラーが返り、現在有効なレベルは変更されません。この項目は v3.3.0、v3.2.7、v3.1.12 以降、動的設定に変更されました。
+- 説明: システムログエントリが分類される重大度レベル。 有効な値: INFO、WARNING、ERROR、FATAL。起動時に設定ファイルの値がこれらのいずれでもない場合、その値がログに報告され INFO が使用されるため、無効な値によって BE のログ機能が失われることはありません。実行時に無効な値を設定した場合は拒否されてエラーが返り、現在有効なレベルは変更されません。この項目は v3.3.0、v3.2.7、v3.1.12 以降、動的設定に変更されました。ただし、実行時の変更によって有効なログレベルが変わるのは、v3.1.12 から v3.1.13、v3.2.7 から v3.2.8、v3.3.0、および v4.0.16 と v4.1.6 以降のみです。その他のバージョンでは、この項目を実行時に変更できますが、有効なログレベルは変わりません。
 - 導入バージョン: -
 
 ### sys_log_roll_mode
@@ -185,7 +186,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - タイプ: Boolean
 - 単位: -
 - 変更可能: いいえ
-- 導入時期: v4.2.0
+- 導入時期: v4.1.3
 - 説明: true の場合、ほとんどの外部 BE HTTP エンドポイントで HTTP Basic 認証が必要になります。資格情報は Thrift `checkAuth` RPC で FE Leader に転送されて検証され、ユーザー名/パスワードは FE 側の認証システム（LDAP / security integration を含む）を正としています。次のエンドポイントは常に除外されます：
   - トークン認証の内部転送（FE/BE 間の tablet clone と load エラーファイル取得に使用）: `/api/_tablet/_download`、`/api/_download_load`。これらは各自の token チェックで保護されており、`enable_http_auth=true` を有効にしても `enable_token_check=false` の影響を補うことはできません。
   - ハンドラ内でロードラベル + テーブル権限から認証する Stream Load / transaction エンドポイント: `/api/{db}/{table}/_stream_load`、`/api/transaction/{txn_op}`、`/api/transaction/load`。
@@ -198,7 +199,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - タイプ: Boolean
 - 単位: -
 - 変更可能: いいえ
-- 導入時期: -
+- 導入時期: v4.2.0
 - 説明: BE プロセスをシャットダウンする BE `/api/_stop_be` HTTP エンドポイントを有効にするかどうか。`false` の場合、このエンドポイントへのリクエストは HTTP 403 で拒否され、BE プロセスは終了しません。このパラメータを反映するには BE の再起動が必要です。
 
 ### be_port
@@ -209,6 +210,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 変更可能: いいえ
 - 説明: BE の thrift サーバーポートで、FEs からのリクエストを受け取るために使用されます。
 - 導入バージョン: -
+
+### brpc_failed_channel_reset_interval_s
+
+- デフォルト: 10
+- タイプ: Int
+- 単位: 秒
+- 変更可能: はい
+- 説明: BE がキャッシュされた bRPC stub を確認し、接続が失敗した stub をリセットする間隔。bRPC は失敗した接続が解放されるまで数秒ごとにヘルスチェックを行い、到達不能なアドレス（Kubernetes で再起動された BE Pod の古い IP アドレスなど）に対しては、チェックのたびに `Fail to wait EPOLLOUT` をログに出力します。stub をリセットすると失敗した接続が解放され、stub は次の RPC で新しい接続を確立します。`0` 以下の値を指定すると、このチェックは無効になります。
+- 導入バージョン: v4.2.0
 
 ### brpc_max_body_size
 
@@ -264,6 +274,28 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 説明: BRPC stub キャッシュの有効期限。デフォルトは60分です。
 - 導入バージョン: -
 
+### brpc_stub_selection_policy
+
+- デフォルト: round_robin
+- タイプ: String
+- 単位: -
+- 変更可能: はい
+- 説明: リモート BE への bRPC 接続が複数ある場合（`brpc_max_connections_per_server` を参照）、Exchange が各 RPC を送信する接続の選び方。有効な値:
+  - `round_robin`: Exchange チャネルのすべての RPC を、そのチャネルの作成時に割り当てられた接続で送信します。各チャネルにはラウンドロビン方式で接続が割り当てられます。
+  - `least_loaded`: 各 RPC を、リモート BE への接続のうち処理中の RPC 数とバイト数が最も少ない接続で送信し、すべての接続がビジー状態の場合は `brpc_max_connections_per_server` に達するまで新しい接続を作成します。`brpc_connection_type` が `single` で、かつ `brpc_max_connections_per_server` が 1 より大きい場合にのみ有効です。それ以外の場合は `round_robin` として動作します。なお、`least_loaded` では Exchange チャネルは特定の接続に固定されず、1 つのチャネルが使用する接続数は `brpc_max_stubs_per_exchange_channel` で制限されます。同時に実行される大規模なクエリの数とこの上限の積が `brpc_max_connections_per_server` に達すると、それらのクエリがすべての接続を占有し、小規模なクエリは負荷の低い接続を見つけられず、`round_robin` の場合より遅くなることがあります。
+
+  変更は、その後に開始するクエリに適用されます。
+- 導入バージョン: -
+
+### brpc_max_stubs_per_exchange_channel
+
+- デフォルト: 2
+- タイプ: Int
+- 単位: -
+- 変更可能: はい
+- 説明: `brpc_stub_selection_policy` が `least_loaded` で有効な場合に、1 つの Exchange チャネルが RPC の送信に使用するリモート BE への bRPC 接続の最大数。チャネルはまず自身が使用している接続のうちアイドル状態のものを使用し、自身の接続がすべてビジー状態の場合にのみリモート BE への接続を追加で取得します。この数に達した後は、自身の接続のうち最も負荷の低いものを使用します。これにより、大規模なクエリの Exchange は少数の接続のみを使用し、残りの接続は小規模なクエリのために空けておかれます。`0` は制限なしを意味します。この場合、各 RPC はリモート BE への接続のうち最も負荷の低いものに送信され、大規模なクエリの Exchange はすべての接続に分散されます。変更は、その後に開始するクエリに適用されます。
+- 導入バージョン: -
+
 ### compress_rowbatches
 
 - デフォルト: true
@@ -300,13 +332,22 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 説明: この項目が `true` に設定されていると、BE はバックグラウンドスレッド（jemalloc_tracker_daemon）を起動し、jemalloc の統計を1秒ごとにポーリングして、jemalloc の "stats.metadata" 値で RuntimeEnv の jemalloc メタデータ MemTracker を更新します。これにより jemalloc のメタデータ消費が StarRocks プロセスのメモリ集計に含まれ、jemalloc 内部により使用されるメモリの過小報告を防ぎます。トラッカーは macOS 以外のビルド（#ifndef __APPLE__）でのみコンパイル/起動され、"jemalloc_tracker_daemon" という名前のデーモンスレッドとして動作します。この設定は起動時の振る舞いや MemTracker の状態を維持するスレッドに影響するため、変更には再起動が必要です。jemalloc を使用していない場合、または jemalloc のトラッキングを別途意図的に管理している場合のみ無効にし、それ以外は正確なメモリ集計と割り当て保護を維持するために有効のままにしてください。
 - 導入バージョン: v3.2.12
 
+### enable_jvm_memory_tracker
+
+- デフォルト: true
+- タイプ: Boolean
+- 単位: -
+- 変更可能: Yes
+- 説明: JVM が使用するメモリを BE のメモリ上限（`mem_limit`）に含めるかどうか。JVM のヒープメモリと非ヒープメモリ（Metaspace やコードキャッシュなど）は JVM 自身が BE のメモリアロケータを経由せずにマッピングするため、通常はカウントされません。この項目が `true` の場合、BE は JVM メトリクスを収集するたびに（`enable_metric_calculator` が `true` の場合は 15 秒ごと）、`process` トラッカーの下にある `jvm` メモリトラッカーを JVM のコミット済みヒープメモリと非ヒープメモリの合計に設定します。`jvm` トラッカーは `/mem_tracker` ページに表示されます。この項目を `false` に変更すると、次の収集で `jvm` トラッカーは 0 にリセットされます。この項目は `enable_jvm_metrics` が `true` の場合にのみ有効です。BE プロセス内で JVM が作成されるまでは、`jvm` トラッカーの値は 0 です。
+- 導入バージョン: -
+
 ### enable_jvm_metrics
 
-- デフォルト: false
+- デフォルト: true
 - タイプ: Boolean
 - 単位: -
 - 変更可能: No
-- 説明: StarRocks が起動時に JVM 固有のメトリクスを初期化して登録するかどうかを制御します。値は Daemon::init 内の init_starrocks_metrics で読み取られ、BackendMetricsInitializer::initialize の init_jvm_metrics パラメータとして渡されます。有効にするとメトリクスサブシステムは JVM 関連のコレクタ（例: heap、GC、thread メトリクス）を作成してエクスポートし、無効の場合はそれらのコレクタは初期化されません。このフラグは起動時にのみ評価され、ランタイム中に変更することはできません。前方互換性のための設定であり、将来のリリースで削除される可能性があります。システムレベルのメトリクス収集は `enable_system_metrics` を使用して制御してください。
+- 説明: BE で JVM のメモリメトリクスを収集するかどうか。メトリクスは、ヒープと非ヒープのメモリを表す `jvm_heap_size_bytes` と `jvm_non_heap_size_bytes`、およびメモリプールを表す `jvm_young_size_bytes`、`jvm_survivor_size_bytes`、`jvm_old_size_bytes`、`jvm_perm_size_bytes`（Metaspace）です。各メトリクスの `type` ラベルは `used`、`committed`、`max`、`peak_used`、`peak_max` のいずれかです。この項目を有効にしても JVM は起動しません。HDFS へのアクセス、JNI ベースのリーダー、Java UDF など Java を使用する機能が BE プロセス内で JVM を作成した後に、BE はこれらのメトリクスの収集を開始します。それまではメトリクスの値は 0 です。`enable_metric_calculator` が `true` の場合、メトリクスは 15 秒ごとに更新されます。`enable_jvm_memory_tracker` が `true` の場合、更新のたびに JVM のメモリも BE のメモリ上限に含められます。詳しくは `enable_jvm_memory_tracker` を参照してください。`JAVA_HOME` が設定されていない場合、これらのメトリクスは登録されません。`max` または `peak_max` が -1 の場合、そのメモリプールには上限が定義されていないことを意味します。デフォルトの G1 ガベージコレクタでは、`jvm_young_size_bytes` と `jvm_survivor_size_bytes`（Eden 領域と Survivor 領域）がこれに該当し、`MaxMetaspaceSize` が設定されていない場合は `jvm_perm_size_bytes`（Metaspace）も該当します。メモリプールのメトリクスは、Serial、Parallel、G1 ガベージコレクタを使用している場合にのみ値が設定されます。システムレベルのメトリクス収集は `enable_system_metrics` を使用して制御してください。
 - 導入バージョン: v4.0.0
 
 ### get_pindex_worker_count
@@ -341,9 +382,9 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - デフォルト: `percpu_arena:percpu,oversize_threshold:134217728,muzzy_decay_ms:5000,dirty_decay_ms:5000,metadata_thp:auto,background_thread:true,prof:true,prof_active:false`
 - タイプ: string
 - 単位: -
-- 変更可能: はい (一部のオプションのみ)
+- 変更可能: はい (一部のオプションのみ。v4.0.16 および v4.1.6 以降。v4.1.3 および v4.1.4 ではいいえ)
 - 説明: BE が通常モードで起動する際に `bin/start_backend.sh` が `JEMALLOC_CONF` 環境変数としてエクスポートする jemalloc のランタイムオプションです。環境変数 `JEMALLOC_CONF` が既に設定されている場合、および BE が `--jemalloc_debug` または `--check_mem_leak` で起動された場合 (これらのモードは独自のオプションを強制します) は、この項目は無視されます。jemalloc は BE が設定を解析する前に `JEMALLOC_CONF` を読み込むため、この項目を実行時に変更しても、jemalloc 自身が初期化後の変更を許可しているオプション、すなわち `dirty_decay_ms`、`muzzy_decay_ms`、`prof_active` のみが再適用されます。それ以外のオプションの追加、削除、変更はエラーになり設定値はロールバックされるため、それらのオプションを変更するには BE の再起動が必要です。`prof_active` は BE が `prof:true` で起動されている場合にのみ変更できます。`dirty_decay_ms` または `muzzy_decay_ms` に `0` を設定すると未使用のページがすべて同期的にパージされるため変更に時間がかかることがあり、`-1` を設定するとパージが無効になります。
-- 導入バージョン: v4.0.15, v4.1.3
+- 導入バージョン: v4.0.16, v4.1.3
 
 ### large_memory_alloc_report_threshold
 
@@ -369,7 +410,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - タイプ: String
 - 単位: -
 - 変更可能: いいえ
-- 説明: BE プロセスのメモリ上限。パーセンテージ ("80%") または物理的な制限 ("100G") として設定できます。デフォルトのハードリミットはサーバーのメモリサイズの 90% で、ソフトリミットは 80% です。同じサーバーで他のメモリ集約型サービスと一緒に StarRocks をデプロイしたい場合、このパラメータを設定する必要があります。
+- 説明: BE プロセスのメモリ上限。パーセンテージ ("80%") または物理的な制限 ("100G") として設定できます。デフォルト値はサーバーのメモリサイズの 90% です。BE は `mem_limit` の 90% をプロセスメモリトラッカーのメモリ制限として使用するため、デフォルトではサーバーのメモリサイズの 81% になります。同じサーバーで他のメモリ集約型サービスと一緒に StarRocks をデプロイしたい場合、このパラメータを設定する必要があります。
 - 導入バージョン: -
 
 ### memory_urgent_level
@@ -378,7 +419,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - タイプ: long
 - 単位: Percentage (0-100)
 - 変更可能: はい
-- 説明: プロセスのメモリ上限に対するパーセンテージで表現される緊急メモリ水位。プロセスのメモリ使用量が `(limit * memory_urgent_level / 100)` を超えると、BE は即時のメモリ回収をトリガーします。これによりデータキャッシュの縮小、update キャッシュの追い出しが行われ、persistent/lake の MemTable は「満杯」と見なされて早期にフラッシュ／コンパクションされます。コードではこの設定が `memory_high_level` より大きく、`memory_high_level` は `1` 以上かつ `100` 以下であることを検証します。値を低くするとより積極的で早期の回収（頻繁なキャッシュ追い出しとフラッシュ）を招きます。値を高くすると回収が遅れ、100 に近すぎると OOM のリスクが高まります。`memory_high_level` および Data Cache 関連の自動調整設定と合わせてチューニングしてください。
+- 説明: プロセスのメモリ上限に対するパーセンテージで表現される緊急メモリ水位。プロセスのメモリ使用量が `(limit * memory_urgent_level / 100)` を超えると、BE は即時のメモリ回収をトリガーします。これによりデータキャッシュと共有データのメタデータキャッシュの縮小、update キャッシュの追い出しが行われ、persistent/lake の MemTable は「満杯」と見なされて早期にフラッシュ／コンパクションされます。コードではこの設定が `memory_high_level` より大きく、`memory_high_level` は `1` 以上かつ `100` 以下であることを検証します。値を低くするとより積極的で早期の回収（頻繁なキャッシュ追い出しとフラッシュ）を招きます。値を高くすると回収が遅れ、100 に近すぎると OOM のリスクが高まります。`memory_high_level` および Data Cache 関連の自動調整設定と合わせてチューニングしてください。
 - 導入バージョン: v3.2.0
 
 ### net_use_ipv6_when_priority_networks_empty
@@ -396,7 +437,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - タイプ: Int
 - 単位: Cores
 - 変更可能: No
-- 説明: StarRocks が CPU に依存する判断（スレッドプールのサイズ設定やランタイムスケジューリングなど）で使用する CPU コア数を制御します。値が 0 の場合は自動検出が有効になり、StarRocks は /proc/cpuinfo を読み取り、利用可能な全コアを使用します。正の整数 (> 0) に設定すると、その値が CpuInfo::init 内で検出されたコア数を上書きして有効なコア数になります。コンテナ内で実行している場合、cgroup の cpuset や CPU クォータ設定によって使用可能なコアがさらに制限されることがあり、CpuInfo はそれらの cgroup 制限も尊重します。この設定は起動時にのみ適用され、変更するにはサーバーの再起動が必要です。
+- 説明: StarRocks が CPU に依存する判断（スレッドプールのサイズ設定やランタイムスケジューリングなど）で使用する CPU コア数を制御します。値が 0 の場合は自動検出が有効になり、StarRocks は /proc/cpuinfo を読み取り、利用可能な全コアを使用します。正の整数 (> 0) に設定すると、その値が CpuInfo::init 内で検出されたコア数を上書きして有効なコア数になります。Docker コンテナ内で実行している場合 (つまり、ファイル `/.dockerenv` が存在する場合)、自動検出されたコア数は cgroup の cpuset や CPU クォータ設定によってさらに制限されます。そのようなコンテナ外では、cgroup 制限は読み取られません。この設定は起動時にのみ適用され、変更するにはサーバーの再起動が必要です。
 - 導入バージョン: v3.2.0
 
 ### plugin_path
@@ -433,7 +474,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: -
 - 変更可能: はい
 - 説明: シリアライズされた chunk のサイズが圧縮コーデックの最大入力サイズを超えた場合の動作を制御します。`true`（デフォルト）に設定すると、StarRocks は警告ログを記録して圧縮をスキップし、非圧縮のままデータを送信します。`false` に設定すると、StarRocks は `InternalError` を返して RPC を中断します。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### enable_threadpool_catch_task_exception
 
@@ -442,7 +483,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: -
 - 動的に変更可能: はい
 - 説明: ThreadPool のワーカースレッドが、タスクがスローした例外を飲み込んで次のタスクの実行を続けるかどうかを指定します。`false`（デフォルト）に設定すると、タスク本体を囲む catch 句が存在しないため、タスクからエスケープした例外はハンドラーを見つけられず、スローされた地点で BE プロセスを終了させます。`true` に設定すると、例外は ERROR レベルでログに記録され、プロセス全体のメトリクス [`threadpool_task_exception_total`](../../management/monitoring/metric_details/t-z.md#threadpool_task_exception_total) が加算され、ワーカースレッドは次のタスクに進むため、プロセスは存続します。ただし、ワーカースレッドが存続することはタスクが例外安全であることを意味しません。タスクが `DeferOp` またはデストラクターから完了を通知し、結果を記録する文がスキップされた場合、未設定の `Status` は OK として読み取られるため、待機側はそのタスクを成功と見なします。この場合、障害はエラーではなく誤った結果を生成します。クラッシュループを緩和する必要がある場合にのみ `true` に設定し、該当する障害がサイレントになることを想定してください。
-- 導入バージョン: v4.2.0
+- 導入バージョン: v4.1.6
 
 ### ssl_private_key_path
 
@@ -459,7 +500,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - タイプ: Int
 - 単位: ミリ秒
 - 変更可能: はい
-- 説明: thrift クライアントがリトライする時間間隔。
+- 説明: BE の Thrift RPC における再試行間隔の基準値です。再試行前の待機時間には、ジッター付きの指数バックオフを使用します。待機時間は 0 から `min(1000, base * 2^retry_index)` ミリ秒までの範囲から一様な確率で選ばれます。`base` はこの設定値を [0, 1000] の範囲に収めた値で、`retry_index` は 0 から始まる再試行番号です。設定値は RPC ごとに一度だけ読み取られ、途中で変更しても実行中の RPC には反映されません。0 以下に設定すると待機しません。最後の試行が失敗した後も待機しません。
 - 導入バージョン: -
 
 ### thrift_connect_timeout_seconds

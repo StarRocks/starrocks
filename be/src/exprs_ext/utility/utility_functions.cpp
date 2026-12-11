@@ -305,7 +305,8 @@ StatusOr<ColumnPtr> UtilityFunctions::uuid_v7_numeric(FunctionContext*, const Co
 StatusOr<ColumnPtr> UtilityFunctions::assert_true(FunctionContext* context, const Columns& columns) {
     auto column = columns[0];
     std::string msg = "assert_true failed due to false value";
-    if (columns.size() > 1 && columns[1]->is_constant()) {
+    // A message that is NULL for the whole chunk is an only-null const column whose data column is no BinaryColumn
+    if (columns.size() > 1 && columns[1]->is_constant() && !columns[1]->only_null()) {
         msg = ColumnHelper::get_const_value<TYPE_VARCHAR>(columns[1]).to_string();
     }
 
@@ -505,8 +506,7 @@ struct EncoderVisitor : public ColumnVisitorAdapter<EncoderVisitor> {
     }
 
     // Strings/binary
-    template <typename T>
-    Status do_visit(const BinaryColumnBase<T>& column) {
+    Status do_visit(const BinaryColumn& column) {
         for (size_t i = 0; i < column.size(); i++) {
             // Skip processing for null rows
             if (null_mask && (*null_mask)[i]) {

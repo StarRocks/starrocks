@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
 description: "application/x-www-form-urlencoded形式から文字列をデコードします。"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # url_decode
@@ -22,6 +23,14 @@ VARCHAR url_decode(VARCHAR str)
 ## 戻り値
 
 デコードされた文字列を返します。
+
+## デコードエラーの処理
+
+`url_decode` は、不正または不完全なパーセントエンコーディングに対してエラーを返します。代わりに `try_url_decode(str)` を使用すると、これらの入力に対して `NULL` を返します。有効な入力のデコード規則は `url_decode` と同じで、`NULL` 入力は `NULL` を返します。
+
+`sql_dialect = 'trino'` の場合、直接の `TRY(url_decode(str))` 呼び出しは `try_url_decode(str)` に変換されます。たとえば、`COALESCE(TRY(url_decode('bad%_n')), 'bad%_n')` は `bad%_n` を返します。
+
+この変換が処理するのはデコードエラーのみです。他の関数や、デコーダーに渡される前に評価される引数式に対する汎用的な `TRY` エラー処理は実装しません。リテラルの `+` 文字を保持するなど、既存のデコード規則も維持します。
 
 ## 例
 

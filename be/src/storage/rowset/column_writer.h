@@ -102,6 +102,8 @@ struct ColumnWriterOptions {
 
     bool is_compaction = false;
     bool need_flat = false;
+    // JSON columns the segment writer writes together; a flat JSON compaction splits its buffer budget among them.
+    size_t json_columns_in_segment = 1;
 
     std::string field_name;
     const FlatJsonConfig* flat_json_config = nullptr;
@@ -252,6 +254,9 @@ public:
 
     // rebuild char/varchar encoding when _page_builder is empty
     Status set_encoding(const EncodingTypePB& encoding);
+
+    // Reserve the dictionary page for |bytes|, the size estimate of the dictionary of the values about to be added.
+    void reserve_dictionary(size_t bytes);
 
     Status finish_current_page() override;
 

@@ -1,0 +1,33 @@
+-- name: test_user_variable_in_aggregate
+CREATE TABLE t (k INT, v INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t VALUES (1, 10), (2, 20), (2, 30);
+-- result:
+-- !result
+SET @x = 5;
+-- result:
+-- !result
+SELECT COUNT(*), @x FROM t;
+-- result:
+3	5
+-- !result
+SELECT k, @x FROM t GROUP BY k ORDER BY k;
+-- result:
+1	5
+2	5
+-- !result
+SELECT k, SUM(v) + @x FROM t GROUP BY k ORDER BY k;
+-- result:
+1	15
+2	55
+-- !result
+SELECT k FROM t GROUP BY k HAVING SUM(v) > @x * 4 ORDER BY k;
+-- result:
+2
+-- !result
+SELECT k, COUNT(*) FROM t GROUP BY k ORDER BY k * @x DESC;
+-- result:
+2	2
+1	1
+-- !result

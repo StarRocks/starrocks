@@ -56,8 +56,10 @@ public:
                 bool need_filter = true, DelVectorPtr delvec = nullptr, const TabletMetadataPtr& metadata = nullptr,
                 TabletManager* tablet_mgr = nullptr);
 
-    static Status build_sstable(const phmap::btree_map<std::string, IndexValueWithVer, std::less<>>& map,
-                                WritableFile* wf, uint64_t* filesz, PersistentIndexSstableRangePB* range_pb);
+    // |Map|: phmap::btree_map<std::string, IndexValueWithVer, std::less<>> or PersistentIndexMemtableMap.
+    template <typename Map>
+    static Status build_sstable(const Map& map, WritableFile* wf, uint64_t* filesz,
+                                PersistentIndexSstableRangePB* range_pb);
 
     // Build an sstable that contains only tombstone entries (NullIndexValue) for the given keys, all at
     // |version|. Used to apply a large pure-delete without accumulating tombstones in the memtable and
@@ -83,7 +85,13 @@ public:
     // Full path of the underlying sstable file. Only valid after a successful init().
     std::string filename() const { return _rf->filename(); }
 
+    // Resident bytes of the index block and bloom filter; memory_usage() is their sum.
+    size_t index_block_memory_usage() const;
+    size_t filter_memory_usage() const;
     size_t memory_usage() const;
+
+    // Bytes of the delete vector attached to this sstable, if any. Not part of memory_usage().
+    size_t delvec_memory_usage() const;
 
     // Sample keys from the table for parallel compaction task splitting.
     Status sample_keys(std::vector<std::string>* keys, size_t sample_interval_bytes) const;
@@ -110,6 +118,15 @@ public:
                                                                  const DelVectorPtr& delvec = nullptr,
                                                                  const TabletMetadataPtr& metadata = nullptr,
                                                                  TabletManager* tablet_mgr = nullptr);
+
+    // Open the sstable file at |location| for reading, handing |file_size|, the size recorded in the
+    // metadata, to the filesystem. A file opened without its size has the size looked up on the first
+    // read; on shared-data that reads the file meta from the star cache and, when the star cache does
+    // not hold it, sends a synchronous HEAD request to the object storage. A |file_size| that is not
+    // positive means the size is unknown, and the filesystem looks it up as before.
+    static StatusOr<std::unique_ptr<RandomAccessFile>> open_sstable_file(const RandomAccessFileOptions& opts,
+                                                                         const std::string& location,
+                                                                         int64_t file_size);
 
 private:
     std::unique_ptr<sstable::Table> _sst{nullptr};

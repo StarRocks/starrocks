@@ -38,6 +38,8 @@ import com.google.common.collect.Maps;
 import com.google.gson.Gson;
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.credential.CloudConfiguration;
+import com.starrocks.persist.proto.FunctionPB;
+import com.starrocks.persist.proto.ScalarFunctionPB;
 import com.starrocks.sql.ast.CreateFunctionStmt;
 import com.starrocks.sql.ast.HdfsURI;
 import com.starrocks.thrift.TFunction;
@@ -47,6 +49,7 @@ import com.starrocks.type.Type;
 import org.apache.logging.log4j.util.Strings;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -109,6 +112,48 @@ public class ScalarFunction extends Function {
         isolationType = other.isolationType;
         content = other.content;
         serviceUrl = other.serviceUrl;
+    }
+
+    @Override
+    protected void fillProtoVariant(FunctionPB.Builder builder) {
+        ScalarFunctionPB.Builder scalar = ScalarFunctionPB.newBuilder().setIsolated(isolationType);
+        if (symbolName != null) {
+            scalar.setSymbolName(symbolName);
+        }
+        if (prepareFnSymbol != null) {
+            scalar.setPrepareFnSymbol(prepareFnSymbol);
+        }
+        if (closeFnSymbol != null) {
+            scalar.setCloseFnSymbol(closeFnSymbol);
+        }
+        if (content != null) {
+            scalar.setContent(content);
+        }
+        if (serviceUrl != null) {
+            scalar.setServiceUrl(serviceUrl);
+        }
+        builder.setKind(FunctionPB.Kind.SCALAR).setScalar(scalar);
+    }
+
+    void fillFromVariantProto(ScalarFunctionPB pb) {
+        if (pb.hasSymbolName()) {
+            symbolName = pb.getSymbolName();
+        }
+        if (pb.hasPrepareFnSymbol()) {
+            prepareFnSymbol = pb.getPrepareFnSymbol();
+        }
+        if (pb.hasCloseFnSymbol()) {
+            closeFnSymbol = pb.getCloseFnSymbol();
+        }
+        if (pb.hasIsolated()) {
+            isolationType = pb.getIsolated();
+        }
+        if (pb.hasContent()) {
+            content = pb.getContent();
+        }
+        if (pb.hasServiceUrl()) {
+            serviceUrl = pb.getServiceUrl();
+        }
     }
 
     public static ScalarFunction createVectorizedBuiltin(long fid,
@@ -186,11 +231,12 @@ public class ScalarFunction extends Function {
         newFn.setFunctionId(this.getFunctionId());
         newFn.setChecksum(this.getChecksum());
         newFn.setBinaryType(this.getBinaryType());
-        newFn.setAiModelSource(this.getAiModelSource());
         newFn.setHasVarArgs(this.hasVarArgs());
         newFn.setId(this.getId());
         newFn.setUserVisible(this.isUserVisible());
         newFn.setAggStateDesc(this.getAggStateDesc());
+        newFn.setArgNames(this.getArgNames() == null ? null : Arrays.asList(this.getArgNames()));
+        newFn.setDefaultNamedArgs(this.getDefaultNamedArgs());
         return newFn;
     }
 

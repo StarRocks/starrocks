@@ -38,6 +38,7 @@ import com.google.common.base.Preconditions;
 import com.google.common.base.Predicates;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
+import com.starrocks.common.Config;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.planner.expression.ExprToThrift;
 import com.starrocks.qe.ConnectContext;
@@ -173,7 +174,7 @@ abstract public class PlanNode extends TreeNode<PlanNode> {
      */
     protected PlanNode(PlanNodeId id, PlanNode node, String planNodeName) {
         this.id = id;
-        this.limit = node.limit;
+        this.limit = node.getOutputLimit();
         this.tupleIds = Lists.newArrayList(node.tupleIds);
         this.nullableTupleIds = Sets.newHashSet(node.nullableTupleIds);
         this.conjuncts = ExprUtils.cloneList(node.conjuncts, null);
@@ -267,6 +268,15 @@ abstract public class PlanNode extends TreeNode<PlanNode> {
 
     public boolean hasLimit() {
         return limit > -1;
+    }
+
+    /**
+     * The most rows this node emits in total, or -1 if unbounded. A node above it that takes over its limit (an
+     * exchange, a project) must use this, not {@link #getLimit()}: the limit of a node is what it applies, which is
+     * not always a bound on what it emits (see {@link SortNode#getOutputLimit()}).
+     */
+    public long getOutputLimit() {
+        return limit;
     }
 
     public long getCardinality() {
@@ -492,9 +502,10 @@ abstract public class PlanNode extends TreeNode<PlanNode> {
         TreeMap<ColumnRefOperator, ColumnStatistic> sortMap =
                 new TreeMap<>(Comparator.comparingInt(ColumnRefOperator::getId));
         sortMap.putAll(columnStatistics);
+        boolean hideValues = ExprToSql.isDigestingLiterals();
         sortMap.forEach((key, value) -> {
             outputBuilder.append(prefix).append("* ").append(key.getName());
-            outputBuilder.append("-->").append(value).append("\n");
+            outputBuilder.append("-->").append(hideValues ? value.toStringWithoutValues() : value).append("\n");
         });
 
         if (!multiColumnCombinedStats.isEmpty()) {
@@ -527,7 +538,15 @@ abstract public class PlanNode extends TreeNode<PlanNode> {
     // Convert this plan node, including all children, to its Thrift representation.
     public TPlan treeToThrift() {
         TPlan result = new TPlan();
-        treeToThriftHelper(result);
+        if (Config.enable_sql_desensitize_in_log) {
+            // the sql_* display strings sent to BE end up in the operator profile
+            ExprToSql.withDigestedLiterals(() -> {
+                treeToThriftHelper(result);
+                return null;
+            });
+        } else {
+            treeToThriftHelper(result);
+        }
         return result;
     }
 
@@ -559,7 +578,7 @@ abstract public class PlanNode extends TreeNode<PlanNode> {
         }
         if (!probeRuntimeFilters.isEmpty()) {
             msg.setProbe_runtime_filters(
-                    RuntimeFilterDescription.toThriftRuntimeFilterDescriptions(probeRuntimeFilters));
+                    RuntimeFilterDescription.toThriftProbeRuntimeFilterDescriptions(probeRuntimeFilters, id.asInt()));
         }
         msg.setLocal_rf_waiting_set(getLocalRfWaitingSet());
         msg.setNeed_create_tuple_columns(false);
@@ -658,7 +677,8 @@ abstract public class PlanNode extends TreeNode<PlanNode> {
     protected String explainExpr(TExplainLevel level, List<? extends Expr> exprs) {
         ConnectContext context = ConnectContext.get();
         FormatOptions options = FormatOptions.allEnable();
-        if (context == null || !context.getSessionVariable().isEnableDesensitizeExplain()) {
+        if (!ExprToSql.isDigestingLiterals()
+                && (context == null || !context.getSessionVariable().isEnableDesensitizeExplain())) {
             options.setEnableDigest(false);
         }
         if (TExplainLevel.VERBOSE.equals(level)) {
@@ -732,6 +752,11 @@ abstract public class PlanNode extends TreeNode<PlanNode> {
         }
         List<List<Expr>> candidatesOfSlotExprs =
                 exprs.stream().map(expr -> candidatesOfSlotExpr(expr, couldBound).get()).collect(Collectors.toList());
+        // An expression without any candidate yields no permutation, and an empty result would read as "no
+        // partition-by expressions needed": a runtime filter pushed below a shuffle then tests the wrong partition.
+        if (candidatesOfSlotExprs.stream().anyMatch(List::isEmpty)) {
+            return Optional.empty();
+        }
         return Optional.of(candidateOfPartitionByExprs(candidatesOfSlotExprs));
     }
 
@@ -824,7 +849,7 @@ abstract public class PlanNode extends TreeNode<PlanNode> {
      *
      * 1. evaluates the global bloom filter -- `Operator::eval_runtime_bloom_filters()` is the only
      *    consumer of a RuntimeFilterProbeCollector, and only scan, exchange source, aggregate
-     *    source and analytic source operators call it;
+     *    source, analytic source and hash join probe operators call it;
      * 2. consumes a LOCAL runtime in-filter -- `Operator::eval_conjuncts_and_in_filters()`. This
      *    one matters even when the global filter itself is thrown away: fillLocalRfWaitingSet()
      *    derives localRfWaitingSet from probeRuntimeFilters, and that set is what tells the

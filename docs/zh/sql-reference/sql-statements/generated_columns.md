@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
 description: "Generated columns store precomputed expression results to accelerate queries with complex expressions."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # 生成列
@@ -47,6 +48,12 @@ DISTRIBUTED BY HASH(id);
 - 生成列的表达式中不能引用其他生成列或[自增列](table_bucket_part_index/auto_increment.md)，可以引用多个普通列。
 - 生成列的数据类型必须与表达式返回结果的数据类型相匹配。
 - 不支持在聚合表创建生成列。
+
+生成列表达式可以在数组元素、映射的值或结构体字段中使用 `GEOGRAPHY` 或 `GEOMETRY` 值。表达式必须返回表列支持的数据类型。例如，以下定义使用 `GEOMETRY` 数组，并将 WKT 结果存储在 `VARCHAR` 列中：
+
+```SQL
+v VARCHAR(128) AS (ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1]))
+```
 
 #### 建表后增加生成列
 

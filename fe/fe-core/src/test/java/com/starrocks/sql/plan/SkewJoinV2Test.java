@@ -921,4 +921,25 @@ public class SkewJoinV2Test extends PlanTestBase {
                 "  |      [1: c_key, INT, false] | [13: c_key, INT, true]\n" +
                 "  |      [1: c_key, INT, false] | [13: c_key, INT, true]");
     }
+
+    // The rows with a NULL key bypass the join, so they must leave the NULL branch as the join would emit them: the
+    // join projection and predicate read the right side as NULLs instead of columns the branch does not have.
+    @Test
+    public void testSkewJoinV2NullSkewLeftJoinKeepsJoinProjectionAndPredicate() throws Exception {
+        String sql = "select v2, ifnull(v5, 0) from t0 left join[skew|t0.v1(null)] t1 on v1 = v4";
+        String plan = getFragmentPlan(sql);
+        assertContains(plan, "  |----7:Project\n" +
+                "  |    |  <slot 2> : 2: v2\n" +
+                "  |    |  <slot 7> : ifnull(NULL, 0)\n" +
+                "  |    |  \n" +
+                "  |    6:EXCHANGE");
+
+        sql = "select v2 from t0 left join[skew|t0.v1(null)] t1 on v1 = v4 where coalesce(v5, v2) > 3";
+        plan = getFragmentPlan(sql);
+        assertContains(plan, "other predicates: coalesce(5: v5, 2: v2) > 3");
+        assertContains(plan, "  |    7:SELECT\n" +
+                "  |    |  predicates: coalesce(NULL, 2: v2) > 3\n" +
+                "  |    |  \n" +
+                "  |    6:EXCHANGE");
+    }
 }

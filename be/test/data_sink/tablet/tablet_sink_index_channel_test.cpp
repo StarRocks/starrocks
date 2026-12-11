@@ -26,6 +26,7 @@
 #include "column/serde/encode_level.h"
 #include "common/config_exec_fwd.h"
 #include "common/config_ingest_fwd.h"
+#include "common/flexible_partial_update.h"
 #include "common/util/thrift_util.h"
 #include "compute_env/global_dict/fragment_dict_state.h"
 #include "data_sink/tablet/olap_table_sink.h"
@@ -939,6 +940,155 @@ TEST_F(TabletSinkIndexChannelTest, ConcurrentSendAndIncrementalInit) {
     EXPECT_TRUE(init_acquired_lock.load());
 
     (void)sink->close(runtime_state.get(), Status::OK());
+}
+
+TEST_F(TabletSinkIndexChannelTest, DictionaryIdentityAggregationPreservesColumnOrder) {
+    TQueryOptions options;
+    auto state = _build_runtime_state(options);
+    auto sink = _build_prepared_sink(state.get());
+    SyncPoint::GetInstance()->SetCallBack("NodeChannel::rpc::add_chunk_join", [](void* arg) {
+        auto* rpc = static_cast<std::pair<ReusableClosure<PTabletWriterAddBatchResult>*, bool*>*>(arg);
+        *rpc->second = true;
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp cleanup([]() {
+        SyncPoint::GetInstance()->ClearCallBack("NodeChannel::rpc::add_chunk_join");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+    auto receive = [&](NodeChannel& channel, const PTabletInfo& tablet) {
+        ASSERT_OK(channel.init(state.get()));
+        ReusableClosure<PTabletWriterAddBatchResult> closure;
+        closure.request_size = 0;
+        closure.result.mutable_status()->set_status_code(TStatusCode::OK);
+        closure.result.add_tablet_vec()->CopyFrom(tablet);
+        closure.ref();
+        closure.ref();
+        closure.Run();
+        ASSERT_OK(channel._wait_request(&closure));
+        EXPECT_TRUE(closure.unref());
+    };
+    {
+        NodeChannel channel(sink.get(), 0, false);
+        PTabletInfo legacy;
+        legacy.set_tablet_id(1);
+        legacy.set_schema_hash(0);
+        legacy.add_valid_dict_cache_columns("c");
+        legacy.add_valid_dict_collected_version(100);
+        receive(channel, legacy);
+        receive(channel, legacy);
+        EXPECT_TRUE(channel._valid_dict_cache_info.content_identities.empty());
+        ASSERT_OK(channel.close_wait(state.get()));
+        EXPECT_TRUE(channel._tablet_commit_infos[0].valid_dict_content_identities.empty());
+        EXPECT_TRUE(channel._valid_dict_cache_info.invalid_dict_cache_column_set.empty());
+        EXPECT_EQ(100, channel._valid_dict_cache_info.valid_dict_cache_column_set.at("c"));
+    }
+
+    NodeChannel channel(sink.get(), 0, false);
+    PTabletInfo report;
+    report.set_tablet_id(1);
+    report.set_schema_hash(0);
+    report.add_valid_dict_cache_columns("c");
+    report.add_valid_dict_collected_version(100);
+    report.add_valid_dict_content_identities(0);
+    report.add_valid_dict_cache_columns("d");
+    report.add_valid_dict_collected_version(101);
+    report.add_valid_dict_content_identities(-7);
+    receive(channel, report);
+    PTabletInfo reordered = report;
+    reordered.set_valid_dict_cache_columns(0, "d");
+    reordered.set_valid_dict_cache_columns(1, "c");
+    reordered.set_valid_dict_collected_version(0, 101);
+    reordered.set_valid_dict_collected_version(1, 100);
+    reordered.set_valid_dict_content_identities(0, -7);
+    reordered.set_valid_dict_content_identities(1, 0);
+    receive(channel, reordered);
+    PTabletInfo secondary;
+    secondary.set_tablet_id(2);
+    secondary.set_schema_hash(0);
+    receive(channel, secondary);
+    EXPECT_EQ(0, channel._valid_dict_cache_info.content_identities.at("c"));
+    EXPECT_EQ(-7, channel._valid_dict_cache_info.content_identities.at("d"));
+    EXPECT_TRUE(channel._valid_dict_cache_info.invalid_dict_cache_column_set.empty());
+    ASSERT_OK(channel.close_wait(state.get()));
+    const auto& commit = channel._tablet_commit_infos[0];
+    ASSERT_EQ(2, commit.valid_dict_cache_columns.size());
+    ASSERT_EQ(2, commit.valid_dict_collected_versions.size());
+    ASSERT_EQ(2, commit.valid_dict_content_identities.size());
+    for (size_t i = 0; i < commit.valid_dict_cache_columns.size(); ++i) {
+        const auto& column = commit.valid_dict_cache_columns[i];
+        EXPECT_EQ(channel._valid_dict_cache_info.valid_dict_cache_column_set.at(column),
+                  commit.valid_dict_collected_versions[i]);
+        EXPECT_EQ(channel._valid_dict_cache_info.content_identities.at(column),
+                  commit.valid_dict_content_identities[i]);
+    }
+}
+
+static AddChunksRequestBuilder make_two_index_builder(int64_t txn_id, bool flexible_partial_update) {
+    AddChunksChannelSpec spec;
+    spec.flexible_partial_update = flexible_partial_update;
+    for (int64_t index_id : {1, 2}) {
+        PerIndexSpec index;
+        index.index_id = index_id;
+        index.txn_id = txn_id;
+        spec.indexes.push_back(index);
+    }
+    AddChunksRequestBuilder builder;
+    builder.init(std::move(spec));
+    return builder;
+}
+
+// A flexible partial update ships every entry of the load's column-set dictionary once, with the first
+// request built after the entry was interned, to every index of the node.
+TEST(AddChunksRequestBuilderTest, flexible_partial_update_ships_new_dictionary_entries) {
+    constexpr int64_t kTxnId = 730101;
+    auto dict = FlexiblePartialUpdateRegistry::instance()->retain(kTxnId);
+    DeferOp release([&]() { FlexiblePartialUpdateRegistry::instance()->release(kTxnId); });
+    auto builder = make_two_index_builder(kTxnId, true);
+    const std::vector<std::vector<int64_t>> tablet_ids(2);
+    AddChunksSendOptions opts;
+
+    ASSERT_EQ(0, dict->intern({"k", "v1"}));
+    ASSERT_EQ(1, dict->intern({"v2", "k"}));
+    auto first = builder.build(tablet_ids, opts);
+    ASSERT_EQ(2, first.requests_size());
+    for (const auto& request : first.requests()) {
+        ASSERT_TRUE(request.has_column_set_dict());
+        EXPECT_EQ(0, request.column_set_dict().first_set_id());
+        ASSERT_EQ(2, request.column_set_dict().sets_size());
+        ASSERT_EQ(2, request.column_set_dict().sets(1).column_names_size());
+        EXPECT_EQ("k", request.column_set_dict().sets(1).column_names(0));
+        EXPECT_EQ("v2", request.column_set_dict().sets(1).column_names(1));
+    }
+
+    // No new entry, nothing to ship.
+    auto second = builder.build(tablet_ids, opts);
+    EXPECT_FALSE(second.requests(0).has_column_set_dict());
+    EXPECT_FALSE(second.requests(1).has_column_set_dict());
+
+    ASSERT_EQ(2, dict->intern({"k"}));
+    opts.eos = true;
+    auto last = builder.build(tablet_ids, opts);
+    for (const auto& request : last.requests()) {
+        ASSERT_TRUE(request.has_column_set_dict());
+        EXPECT_EQ(2, request.column_set_dict().first_set_id());
+        ASSERT_EQ(1, request.column_set_dict().sets_size());
+        EXPECT_EQ("k", request.column_set_dict().sets(0).column_names(0));
+    }
+}
+
+// Any other load never carries the dictionary, even when one exists for its txn.
+TEST(AddChunksRequestBuilderTest, other_loads_ship_no_dictionary) {
+    constexpr int64_t kTxnId = 730102;
+    auto dict = FlexiblePartialUpdateRegistry::instance()->retain(kTxnId);
+    DeferOp release([&]() { FlexiblePartialUpdateRegistry::instance()->release(kTxnId); });
+    ASSERT_EQ(0, dict->intern({"k", "v1"}));
+    auto builder = make_two_index_builder(kTxnId, false);
+    const std::vector<std::vector<int64_t>> tablet_ids(2);
+    AddChunksSendOptions opts;
+    opts.eos = true;
+    auto request = builder.build(tablet_ids, opts);
+    EXPECT_FALSE(request.requests(0).has_column_set_dict());
+    EXPECT_FALSE(request.requests(1).has_column_set_dict());
 }
 
 } // namespace starrocks

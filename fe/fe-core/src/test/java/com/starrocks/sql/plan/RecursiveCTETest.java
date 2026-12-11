@@ -18,10 +18,12 @@ import com.starrocks.common.profile.Timer;
 import com.starrocks.common.profile.Tracers;
 import com.starrocks.qe.recursivecte.RecursiveCTEAstCheck;
 import com.starrocks.qe.recursivecte.RecursiveCTEExecutor;
+import com.starrocks.sql.analyzer.Authorizer;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.CreateTableAsSelectStmt;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.parser.SqlParser;
+import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -243,6 +245,28 @@ public class RecursiveCTETest extends PlanTestBase {
     }
 
     @Test
+    public void testNestedRecursiveCteReferencedOnlyInSelectListSubqueryRejected() throws Exception {
+        // The outer recursive CTE q is referenced only from a SELECT-list subquery inside the nested
+        // recursive CTE x. Before AstTraverser visited the pre-analysis selectList, RecursiveCTEAstCheck
+        // never saw this reference; it must now be rejected as a multi-level recursive CTE.
+        String sql = "with recursive q as ("
+                + " select v1, v2, v3 from t0"
+                + " union all ("
+                + "   with recursive x as ("
+                + "     select v1, v2, v3 from t0"
+                + "     union all"
+                + "     select (select max(v1) from q), v2, v3 from x where v2 < 10"
+                + "   )"
+                + "   select v1, v2, v3 from x"
+                + " )"
+                + ") select v1 from q";
+        connectContext.getSessionVariable().setEnableRecursiveCTE(true);
+        SemanticException e = Assertions.assertThrows(SemanticException.class, () -> getFragmentPlan(sql));
+        Assertions.assertTrue(e.getMessage().contains("Doesn't support multi-level recursive CTE"),
+                e.getMessage());
+    }
+
+    @Test
     public void testRecursiveCteReferencedOnlyInInSubqueryRejected() throws Exception {
         // Same as above but the reference hides in an IN subquery instead of a scalar one.
         String sql = "with recursive q as ("
@@ -312,5 +336,240 @@ public class RecursiveCTETest extends PlanTestBase {
         assertContains(plan, "Recursive Statement: SELECT `cte1`.`v1` + 1 AS `v1 + 1`, `cte2`.`v5` + 1");
         assertContains(plan, "Outer Statement After Rewriting:\n"
                 + "WITH RECURSIVE `cte2`");
+    }
+
+    private boolean hasRecursiveCte(String sql) {
+        StatementBase statement = SqlParser.parse(sql, connectContext.getSessionVariable()).get(0);
+        connectContext.getSessionVariable().setEnableRecursiveCTE(true);
+        return RecursiveCTEAstCheck.hasRecursiveCte(statement, connectContext);
+    }
+
+    @Test
+    public void testOrdinaryNestedCteShadowingTableIsNotRecursive() throws Exception {
+        // The inner CTE t0 is not visible in its own definition, so the t0 in the scalar subquery is the
+        // base table t0. This is an ordinary nested CTE, not a (multi-level) recursive one.
+        String sql = "with a as ("
+                + " with t0 as (select (select count(*) from t0) as n)"
+                + " select n from t0"
+                + ") select n from a";
+        Assertions.assertFalse(hasRecursiveCte(sql));
+        connectContext.getSessionVariable().setEnableRecursiveCTE(true);
+        getFragmentPlan(sql);
+    }
+
+    @Test
+    public void testOrdinaryCteSelfNameIsNotRecursive() {
+        // Without WITH RECURSIVE, or when the definition is not a UNION, the CTE name inside its own
+        // definition refers to the base table.
+        Assertions.assertFalse(hasRecursiveCte(
+                "with t0 as (select v1 from t0 union all select v1 + 1 from t0) select * from t0"));
+        Assertions.assertFalse(hasRecursiveCte(
+                "with recursive t0 as (select v1 from t0 where v1 > 1) select * from t0"));
+    }
+
+    @Test
+    public void testInnerCteShadowsOuterRecursiveCte() throws Exception {
+        // The q inside the recursive member resolves to the inner ordinary CTE q, so the only
+        // recursive reference is the one in FROM cte.
+        String sql = "with recursive cte as ("
+                + " select v1 from t0"
+                + " union all"
+                + " select v1 + 1 from cte where v1 < (with cte as (select 1 as v1) select max(v1) from cte)"
+                + ") select * from cte";
+        Assertions.assertTrue(hasRecursiveCte(sql));
+
+        String onlyShadowed = "with recursive cte as ("
+                + " select v1 from t0"
+                + " union all"
+                + " select * from (with cte as (select 1 as v1) select v1 from cte) t"
+                + ") select * from cte";
+        Assertions.assertFalse(hasRecursiveCte(onlyShadowed));
+    }
+
+    @Test
+    public void testRecursiveCteDetectionUnchanged() {
+        Assertions.assertTrue(hasRecursiveCte("with recursive cte as "
+                + "(select v1 from t0 union all select v1 + 1 from cte where v1 < 10) select * from cte"));
+        // a recursive CTE nested in an ordinary CTE is still a single-level recursive CTE
+        Assertions.assertTrue(hasRecursiveCte("with a as ("
+                + " with recursive cte as (select v1 from t0 union all select v1 + 1 from cte where v1 < 10)"
+                + " select v1 from cte"
+                + ") select v1 from a"));
+        // a recursive CTE referenced only from the outer query is not recursive
+        Assertions.assertFalse(hasRecursiveCte("with recursive cte as "
+                + "(select v1 from t0 union all select v2 from t0) select * from cte"));
+        // nested recursive CTEs are still rejected
+        SemanticException e = Assertions.assertThrows(SemanticException.class, () -> hasRecursiveCte(
+                "with recursive q as ("
+                        + " select v1 from t0"
+                        + " union all ("
+                        + "   with recursive x as (select v1 from t0 union all select v1 from x where v1 < 10)"
+                        + "   select v1 from x"
+                        + " )"
+                        + ") select v1 from q"));
+        Assertions.assertTrue(e.getMessage().contains("Doesn't support multi-level recursive CTE"), e.getMessage());
+    }
+
+    @Test
+    public void testRecursiveCteNotVisibleInItsAnchor() throws Exception {
+        // As in QueryAnalyzer, a recursive CTE enters the scope only after its anchor, so the t0 in the
+        // anchor (here inside the nested recursive CTE x) is the base table, not a multi-level reference.
+        String sql = "with recursive t0(v1) as ("
+                + " (with recursive x as (select v1 from t0 union all select 1) select v1 from x)"
+                + " union all"
+                + " select v1 + 1 from t0 where v1 < 3"
+                + ") select * from t0";
+        Assertions.assertTrue(hasRecursiveCte(sql));
+        String plan = explainRecursiveCte(sql);
+        assertContains(plan, "Recursive Statement:");
+    }
+
+    @Test
+    public void testCteShadowingIsCaseSensitive() {
+        // With case-sensitive table names, the ordinary CTE R does not shadow the recursive CTE r.
+        String sql = "with recursive r(n) as ("
+                + " select 1"
+                + " union all"
+                + " (with R as (select 42 as n) select n + 1 from r where n < 3)"
+                + ") select * from r";
+        Assertions.assertTrue(hasRecursiveCte(sql));
+    }
+
+    @Test
+    public void testRecursiveCteInsideAnchorRejected() {
+        // A real recursive CTE nested in the anchor of another recursive CTE is still multi-level,
+        // whether or not the two share a name.
+        for (String inner : new String[] {"q", "x"}) {
+            String sql = "with recursive q(n) as ("
+                    + " (with recursive " + inner + "(n) as ("
+                    + "   select 1 union all select n + 1 from " + inner + " where n < 2"
+                    + " ) select n from " + inner + ")"
+                    + " union all"
+                    + " select n + 1 from q where n < 3"
+                    + ") select n from q";
+            SemanticException e = Assertions.assertThrows(SemanticException.class, () -> hasRecursiveCte(sql));
+            Assertions.assertTrue(e.getMessage().contains("Doesn't support multi-level recursive CTE"),
+                    e.getMessage());
+        }
+    }
+
+    @Test
+    public void testCteOnParenthesizedQueryShadowsOuterRecursiveCte() {
+        // WITH r AS (...) (SELECT ...) attaches the inner r to a parenthesized query; that r shadows the
+        // outer recursive candidate r, so there is no recursive reference.
+        String sql = "with recursive r(n) as ("
+                + " select 1"
+                + " union all"
+                + " select n from (with r(n) as (select 2) (select n from r)) x"
+                + ") select * from r";
+        Assertions.assertFalse(hasRecursiveCte(sql));
+    }
+
+    @Test
+    public void testSubqueryCteShadowingRecursiveCteNameIsNotRecursive() throws Exception {
+        // The q inside the subquery is an ordinary CTE that shadows the recursive candidate q. The analyzer used
+        // to match the recursive CTE by name and mark that inner q recursive, so planning failed with
+        // "Recursive CTE is not supported" instead of reading it.
+        String sql = "with recursive q(n) as ("
+                + " select 1"
+                + " union all"
+                + " select n from (with q(n) as (select 2) (select n from q)) x"
+                + ") select * from q";
+        connectContext.getSessionVariable().setEnableRecursiveCTE(false);
+        String plan = getFragmentPlan(sql);
+        assertContains(plan, "UNION");
+    }
+
+    @Test
+    public void testScalarSubqueryCteShadowingRecursiveCteNameIsNotRecursive() throws Exception {
+        // The scalar subquery is analyzed by a fresh QueryAnalyzer, which sees the recursive CTE only through
+        // the session-shared path. Its q is an ordinary CTE that shadows the recursive one, so it must not be
+        // rejected as a multi-level recursive reference; the FROM q of the member is still recursive.
+        String sql = "with recursive q(n) as ("
+                + " select 1"
+                + " union all"
+                + " select n + 1 from q where n < (select max(n) from (with q(n) as (select 3) (select n from q)) x)"
+                + ") select * from q";
+        String plan = explainRecursiveCte(sql);
+        assertContains(plan, "Recursive Statement:");
+    }
+
+    // The UNION that defines a recursive CTE may carry its own WITH clause. The CTE it defines (t0 below, over
+    // the base table t1) is visible to every member and shadows the base table t0.
+    private static final String UNION_OWN_WITH_RECURSIVE_SQL = "with recursive q as ("
+            + " with t0 as (select v4 as v1 from t1)"
+            + " select v1 from t0"
+            + " union all"
+            + " select v1 + 1 from q where v1 < 3"
+            + ") select * from q";
+
+    @Test
+    public void testUnionOwnWithInRecursiveCteAnalyzed() throws Exception {
+        // The analyzer used to analyze only the UNION members, never the UNION's own WITH clause: the anchor
+        // read the base table t0, and the body of the inner t0 stayed unanalyzed, so the privilege check
+        // failed on its null table with a NullPointerException instead of reporting the recursive CTE as
+        // unsupported.
+        connectContext.getSessionVariable().setEnableRecursiveCTE(false);
+        StatementBase statement = UtFrameUtils.parseStmtWithNewParser(UNION_OWN_WITH_RECURSIVE_SQL, connectContext);
+        Authorizer.check(statement, connectContext);
+        SemanticException e = Assertions.assertThrows(SemanticException.class,
+                () -> getFragmentPlan(UNION_OWN_WITH_RECURSIVE_SQL));
+        Assertions.assertTrue(e.getMessage().contains("Recursive CTE is not supported"), e.getMessage());
+
+        // A name that matches no table used to fail with "Unknown table" instead.
+        String sql = "with recursive q as ("
+                + " with w as (select v4 as v1 from t1)"
+                + " select v1 from w"
+                + " union all"
+                + " select v1 + 1 from q where v1 < 3"
+                + ") select * from q";
+        e = Assertions.assertThrows(SemanticException.class, () -> getFragmentPlan(sql));
+        Assertions.assertTrue(e.getMessage().contains("Recursive CTE is not supported"), e.getMessage());
+    }
+
+    @Test
+    public void testUnionOwnWithInNonRecursiveCteUnderWithRecursive() throws Exception {
+        // No self reference, so the definition is analyzed again as an ordinary CTE. The first pass used to bind
+        // t0 to the base table and qualify its name, so the second pass kept reading the base table t0.
+        connectContext.getSessionVariable().setEnableRecursiveCTE(false);
+        String sql = "with recursive q as ("
+                + " with t0 as (select v4 as v1 from t1)"
+                + " select v1 from t0"
+                + " union all"
+                + " select v1 from t0"
+                + ") select * from q";
+        String plan = getFragmentPlan(sql);
+        assertContains(plan, "TABLE: t1");
+        assertNotContains(plan, "TABLE: t0");
+    }
+
+    @Test
+    public void testUnionOwnWithKeptBySplitRecursiveCte() throws Exception {
+        // RecursiveCTEExecutor runs the anchor and the recursive member as statements of their own; both must
+        // keep the UNION's own WITH clause, or the anchor reads the base table t0.
+        String plan = explainRecursiveCte(UNION_OWN_WITH_RECURSIVE_SQL);
+        assertContains(plan, "Start Statement: ");
+        String start = plan.substring(plan.indexOf("Start Statement: "), plan.indexOf("Recursive Statement: "));
+        assertContains(start, "WITH `t0`");
+        assertContains(start, "FROM `test`.`t1`");
+        assertNotContains(start, "FROM `test`.`t0`");
+        String recursive = plan.substring(plan.indexOf("Recursive Statement: "));
+        assertContains(recursive, "WITH `t0`");
+    }
+
+    @Test
+    public void testUnionOwnWithShadowsRecursiveCteName() throws Exception {
+        // A CTE of the UNION's own WITH clause named like the recursive CTE shadows it, so there is no
+        // recursive reference.
+        String sql = "with recursive q as ("
+                + " with q as (select v4 as v1 from t1)"
+                + " select v1 from q"
+                + " union all"
+                + " select v1 from q"
+                + ") select * from q";
+        Assertions.assertFalse(hasRecursiveCte(sql));
+        connectContext.getSessionVariable().setEnableRecursiveCTE(false);
+        String plan = getFragmentPlan(sql);
+        assertContains(plan, "TABLE: t1");
     }
 }

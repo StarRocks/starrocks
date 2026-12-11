@@ -2,6 +2,7 @@
 sidebar_position: 50
 displayed_sidebar: docs
 description: "The StarRocks Cross-cluster Data Migration Tool is provided by StarRocks Community."
+products: [oss, enterprise, anywhere]
 ---
 
 import Tabs from '@theme/Tabs';
@@ -179,11 +180,13 @@ Record the original values of the following FE configurations. For each dynamic 
    enable_execute_script_on_frontend = true
    ```
 
-3. On the target cluster, suppress size-triggered automatic tablet split by setting the target size to a very large value:
+3. On the target cluster, disable automatic tablet split and merge by setting the target size to `0`:
 
    ```SQL
-   ADMIN SET FRONTEND CONFIG ("tablet_reshard_target_size" = "9223372036854775807");
+   ADMIN SET FRONTEND CONFIG ("tablet_reshard_target_size" = "0");
    ```
+
+   Do not use a very large value instead. The tool creates target tables from the source table definitions, so a source table with the table property `tablet_reshard_target_size` keeps it on the target, and that table property would take the place of the large value for the table. `0` disables automatic split and merge for every table. The splits submitted by the tool use explicit boundaries and do not depend on this configuration.
 
 4. Before starting the tool, run the following query separately on the source and target clusters:
 
@@ -196,9 +199,11 @@ Record the original values of the following FE configurations. For each dynamic 
 
    Start migration only when this query returns no relevant rows on either cluster. This waits for every non-final merge state, including `PENDING`, `PREPARING`, `RUNNING`, `CLEANING`, and `ABORTING`. Keep source automatic split enabled so that the source topology can evolve. Do not run independent writes or pre-split operations on the target while migration is active.
 
-The tool reads the actual source and target topology through leader-only `ADMIN EXECUTE ON FRONTEND` calls. The complete range value for each tablet contains `lowerBound`, `lowerIncluded`, `upperBound`, and `upperIncluded`. A null endpoint means negative or positive infinity. In a finite multi-column endpoint list, a null cell means SQL NULL; every other cell is a canonical string value. This representation preserves both inclusion flags and distinguishes a literal string `NULL` from SQL NULL. Although the bridge retains this complete representation for future extension, the current FE-to-BE split path accepts only half-open `[lower, upper)` child ranges.
+The tool reads the actual source and target topology through leader-only `ADMIN EXECUTE ON FRONTEND` calls. The complete range value for each tablet contains `lowerBound`, `lowerIncluded`, `upperBound`, and `upperIncluded`. A null endpoint means negative or positive infinity. In a finite multi-column endpoint list, a null cell means SQL NULL, and a cell whose bytes are valid UTF-8 is a canonical string value. Any other value is an object `{"bytes": "<base64>"}` that carries the exact bytes in standard Base64; only VARBINARY, CHAR, and VARCHAR columns can hold such a value. When the tool submits a split, it passes such a cell back as the decoded bytes, and the FE rejects bytes that the column type cannot hold exactly. This representation preserves both inclusion flags and distinguishes a literal string `NULL` from SQL NULL. Although the bridge retains this complete representation for future extension, the current FE-to-BE split path accepts only half-open `[lower, upper)` child ranges.
 
-`ADMIN EXECUTE ON FRONTEND` is not forwarded to another FE. The tool must discover and connect to each cluster's Leader FE, and the migration users need the SYSTEM-level `OPERATE` privilege. FE scripts are privileged code: use a dedicated trusted account, protect its credentials, and pass generated script parameters as properly escaped JSON inside one SQL string. The DDL executor must send the complete ADMIN statement without splitting it at semicolons. After migration, restore the recorded static script-execution setting as described below.
+Exact migration requires the FEs of both the source and target clusters and the tool to run versions that support exact range values. Such an FE adds the top-level member `"exactRangeValues": true` to the topology that the tool reads. If either FE runs an older version, an upgraded tool refuses a table whose bounds are not valid UTF-8 or contain the replacement character U+FFFD, because it cannot tell such bounds apart from values that an older FE exported lossily. An older tool does not make this check, so upgrade the tool before or together with the FEs, or pause the migration of range-distributed tables while the FEs are being upgraded. A target table that an earlier version aligned while its source had bounds that were not valid UTF-8 has boundaries that do not match the source, and rows copied earlier may sit in the wrong tablets. Only tables whose range boundaries are on VARBINARY, CHAR, or VARCHAR columns can be affected. Rebuild such a target table and migrate it again, even if the tool does not refuse it.
+
+`ADMIN EXECUTE ON FRONTEND` is not forwarded to another FE. The tool must discover and connect to each cluster's Leader FE, and the migration users need the SYSTEM-level `OPERATE` privilege. FE scripts are privileged code: use a dedicated trusted account, protect its credentials, and pass generated script parameters as properly escaped Groovy literals inside one SQL string. The DDL executor must send the complete ADMIN statement without splitting it at semicolons. After migration, restore the recorded static script-execution setting as described below.
 
 For each range-distributed table, the tool compares freshly read source and target topologies. If they differ, the tool stops generating new replication jobs for that table but lets queued, sending, and target-running jobs finish. After all such jobs and replication transactions have drained, it submits an exact-boundary tablet split through the existing DDL queue. Replication resumes only after another topology read proves that source and target ranges are structurally equal.
 

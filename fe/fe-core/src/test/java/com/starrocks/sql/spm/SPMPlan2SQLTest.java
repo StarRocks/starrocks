@@ -14,6 +14,7 @@
 
 package com.starrocks.sql.spm;
 
+import com.starrocks.sql.Explain;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.common.UnsupportedException;
 import com.starrocks.sql.plan.ExecPlan;
@@ -25,6 +26,26 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 
 public class SPMPlan2SQLTest extends PlanTestBase {
+    @Test
+    public void testArraySubscript() throws Exception {
+        ExecPlan plan = getExecPlan("select v3[v1] from tarray order by v2");
+        String savedSql = new SPMPlan2SQLBuilder().toSQL(List.of(), plan.getPhysicalPlan(), plan.getOutputColumns());
+        assertContains(savedSql, "v3[");
+        assertContains(getFragmentPlan(savedSql), "v3[");
+    }
+
+    // Plan SQL is parsed again when the baseline is used, so it must keep the grouping of nested arithmetic.
+    @Test
+    public void testArithmeticGroupingSurvivesReparse() throws Exception {
+        ExecPlan plan = getExecPlan("select v3[(v1 + 1) * 2], v1 - (v2 - 1) from tarray");
+        String savedSql = new SPMPlan2SQLBuilder().toSQL(List.of(), plan.getPhysicalPlan(), plan.getOutputColumns());
+        assertContains(savedSql, "+ 1) * 2", "- 1)");
+
+        ExecPlan reparsed = getExecPlan(savedSql);
+        String logicalPlan = Explain.toString(reparsed.getPhysicalPlan(), reparsed.getOutputColumns());
+        assertContains(logicalPlan, "+ 1) * 2", "- 1)");
+    }
+
     @Test
     public void testPrintQuantifiedSubquery() throws Exception {
         String sql = "select * from t0 " +

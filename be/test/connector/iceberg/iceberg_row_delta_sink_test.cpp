@@ -227,6 +227,8 @@ TEST_F(IcebergRowDeltaSinkTest, op_code_routing) {
     EXPECT_EQ(delete_mock->total_rows, 2);
     // UPDATE(2) and INSERT(3) go to data sink => 2 rows
     EXPECT_EQ(data_mock->total_rows, 2);
+    // DELETE, UPDATE and INSERT each count once; NO_OP does not count.
+    EXPECT_EQ(_runtime_state->num_rows_load_sink(), 3);
 
     // Verify delete chunk content: rows 1 and 2 (DELETE and UPDATE).
     // filter_chunk_by_rows preserves all columns and slot_ids, so sub-sinks receive
@@ -268,6 +270,8 @@ TEST_F(IcebergRowDeltaSinkTest, update_without_routing_column_forwards_to_both_s
 
     EXPECT_EQ(delete_mock->total_rows, 2);
     EXPECT_EQ(data_mock->total_rows, 2);
+    // Each updated row counts once, although it reaches both sub-sinks.
+    EXPECT_EQ(_runtime_state->num_rows_load_sink(), 2);
     ASSERT_EQ(delete_mock->received_chunks.size(), 1u);
     ASSERT_EQ(data_mock->received_chunks.size(), 1u);
     EXPECT_EQ(delete_mock->received_chunks[0].get(), chunk.get());
@@ -417,6 +421,25 @@ TEST_F(IcebergRowDeltaSinkTest, callback_on_commit_is_noop) {
     CommitResult result;
     sink->callback_on_commit(result); // must not crash; no observable side effect
     SUCCEED();
+}
+
+// Test 12: status() surfaces an async error from either sub-sink.
+TEST_F(IcebergRowDeltaSinkTest, status_surfaces_sub_sink_error) {
+    {
+        auto [sink, delete_mock, data_mock] = create_row_delta_sink_with_mocks();
+        ASSERT_OK(sink->status());
+        delete_mock->set_status(Status::IOError("delete writer close failed"));
+        auto st = sink->status();
+        ASSERT_TRUE(st.is_io_error()) << st;
+        ASSERT_THAT(std::string(st.message()), testing::HasSubstr("delete writer close failed"));
+    }
+    {
+        auto [sink, delete_mock, data_mock] = create_row_delta_sink_with_mocks();
+        data_mock->set_status(Status::IOError("data writer close failed"));
+        auto st = sink->status();
+        ASSERT_TRUE(st.is_io_error()) << st;
+        ASSERT_THAT(std::string(st.message()), testing::HasSubstr("data writer close failed"));
+    }
 }
 
 } // namespace starrocks::connector

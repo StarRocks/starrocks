@@ -458,6 +458,11 @@ public class BinaryPredicateStatisticCalculator {
         if (hasOnlyNonFiniteBuckets(leftHistogram) || hasOnlyNonFiniteBuckets(rightHistogram)) {
             return Optional.empty();
         }
+        // The estimate multiplies a count of one side by a count of the other (both at most the side's total rows):
+        // past Long.MAX_VALUE the product wraps negative, so large inputs fall back to the NDV estimate.
+        if (leftHistogram.getTotalRows() > Long.MAX_VALUE / rightHistogram.getTotalRows()) {
+            return Optional.empty();
+        }
 
         double leftColumnDistinctCount = min(leftHistogram.getTotalRows(), leftColumnStatistic.getDistinctValuesCount());
         double rightColumnDistinctCount = min(rightHistogram.getTotalRows(), rightColumnStatistic.getDistinctValuesCount());
@@ -659,6 +664,14 @@ public class BinaryPredicateStatisticCalculator {
         // so the predicate factor :
         //          pf = 1.0 / distinct_val.
         double predicateFactor = columnRange.overlapPercentWith(intersectRange);
+        // `col = c` on a column already narrowed to exactly c (e.g. by an earlier `col = c`, whose NDV is kept)
+        // keeps every row; 1 / NDV would apply the earlier filter again. Only a point predicate qualifies: `<` / `>`
+        // are encoded with c included and must still drop the row, and a string constant has no finite bounds while
+        // string columns carry a placeholder min = max.
+        if (!intersectRange.isEmpty() && columnRange.getLow() == columnRange.getHigh()
+                && predicateRange.getLow() == predicateRange.getHigh() && !predicateRange.isBothInfinite()) {
+            predicateFactor = 1.0;
+        }
         double rowCount = statistics.getOutputRowCount() * (1 - columnStatistic.getNullsFraction()) * predicateFactor;
 
         ColumnStatistic newEstimateColumnStatistics = ColumnStatistic.builder().

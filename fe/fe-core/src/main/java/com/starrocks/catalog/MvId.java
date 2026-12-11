@@ -63,7 +63,8 @@ public class MvId {
     }
 
     public String getName() {
-        return lazyName.get();
+        // gson does not call the constructor, so a deserialized MvId has no lazyName
+        return lazyName != null ? lazyName.get() : getNameByMVId();
     }
 
     /**

@@ -224,7 +224,7 @@ public:
     StatusOr<ColumnPtr> evaluate_checked(ExprContext* context, Chunk* ptr) override {
         if constexpr (is_intdiv_op<Op> && lt_is_bigint<Type>) {
 #define EVALUATE_CHECKED_OVERFLOW(Mode)                                                   \
-    using CastFunction = VectorizedUnaryFunction<DecimalTo<Mode>>;                        \
+    using CastFunction = VectorizedDecimalCastFunction<DecimalTo, Mode>;                  \
     switch (_children[0]->type().type) {                                                  \
     case TYPE_DECIMAL32: {                                                                \
         ASSIGN_OR_RETURN(auto column, evaluate_internal<TYPE_DECIMAL32>(context, ptr));   \
@@ -237,6 +237,10 @@ public:
     case TYPE_DECIMAL128: {                                                               \
         ASSIGN_OR_RETURN(auto column, evaluate_internal<TYPE_DECIMAL128>(context, ptr));  \
         return CastFunction::evaluate<TYPE_DECIMAL128, LogicalType::TYPE_BIGINT>(column); \
+    }                                                                                     \
+    case TYPE_DECIMAL256: {                                                               \
+        ASSIGN_OR_RETURN(auto column, evaluate_internal<TYPE_DECIMAL256>(context, ptr));  \
+        return CastFunction::evaluate<TYPE_DECIMAL256, LogicalType::TYPE_BIGINT>(column); \
     }                                                                                     \
     default:                                                                              \
         return evaluate_internal<Type>(context, ptr);                                     \
@@ -259,6 +263,13 @@ public:
         // When error_for_division_by_zero is set, we must use the non-JIT path which checks divisor for zero.
         // JIT-generated code does not include this check.
         if (state->error_for_division_by_zero()) {
+            return false;
+        }
+        // The generated code computes in Type and reads both operands as Type. INT_DIVIDE over DECIMAL operands
+        // (int_col DIV decimal_col) has a BIGINT Type but DECIMAL children, which evaluate_checked divides as
+        // decimals and casts to BIGINT; compiled, the decimal values were divided as BIGINT (wrong results) and for
+        // DECIMAL128 operands the code wrote past the BIGINT result column and corrupted the heap.
+        if (_children[0]->type().type != Type || _children[1]->type().type != Type) {
             return false;
         }
         return state->can_jit_expr(CompilableExprType::DIV) && Type != TYPE_LARGEINT && IRHelper::support_jit(Type);

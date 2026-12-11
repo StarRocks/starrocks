@@ -16,6 +16,7 @@
 
 #include <mutex>
 
+#include "base/auth/credential_mask.h"
 #include "common/configbase.h"
 #include "common/logging.h"
 #include "gutil/strings/substitute.h"
@@ -45,6 +46,10 @@ Status ConfigUpdateRegistry::update_config(const std::string& name, const std::s
         }
     }
 
+    // One update at a time, from setting the value to its rollback: a callback that reads several configs, or a
+    // rollback of a config another update set meanwhile, must not see another update half applied. Callbacks must not
+    // call update_config().
+    std::lock_guard serial(_update_mutex);
     Status s = config::set_config(name, value);
     if (s.ok() && callback != nullptr) {
         s = callback();
@@ -54,7 +59,8 @@ Status ConfigUpdateRegistry::update_config(const std::string& name, const std::s
                 LOG(WARNING) << strings::Substitute("Failed to rollback config: $0.", name);
             }
         } else {
-            LOG(INFO) << "set_config " << name << "=" << value << " success";
+            LOG(INFO) << "set_config " << name << "=" << (config::is_sensitive_config(name) ? kCredentialMask : value)
+                      << " success";
         }
     }
     return s;

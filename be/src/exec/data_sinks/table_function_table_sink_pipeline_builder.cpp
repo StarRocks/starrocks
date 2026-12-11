@@ -71,6 +71,13 @@ Status decompose_table_function_table_sink_to_pipeline(const TableFunctionTableS
     }
     if (target_table.__isset.write_single_file && target_table.write_single_file) {
         sink_ctx->max_file_size = INT64_MAX;
+        sink_ctx->write_single_file = true;
+    }
+    if (target_table.__isset.file_name_prefix) {
+        sink_ctx->file_name_prefix = target_table.file_name_prefix;
+    }
+    if (target_table.__isset.allow_overwrite && target_table.allow_overwrite) {
+        sink_ctx->allow_overwrite = true;
     }
     sink_ctx->compression_type = target_table.compression_type;
     sink_ctx->column_evaluators = ColumnExprEvaluator::from_exprs(output_exprs, runtime_state);

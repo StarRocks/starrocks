@@ -536,6 +536,7 @@ StatusOr<AsyncDeltaWriterBuilder::AsyncDeltaWriterPtr> AsyncDeltaWriterBuilder::
                                           .set_miss_auto_increment_column(_miss_auto_increment_column)
                                           .set_schema_id(_schema_id)
                                           .set_partial_update_mode(_partial_update_mode)
+                                          .set_flexible_partial_update(_flexible_partial_update)
                                           .set_column_to_expr_value(_column_to_expr_value)
                                           .set_load_id(_load_id)
                                           .set_profile(_profile)
@@ -543,6 +544,7 @@ StatusOr<AsyncDeltaWriterBuilder::AsyncDeltaWriterPtr> AsyncDeltaWriterBuilder::
                                           .set_global_dicts(_global_dicts)
                                           .set_is_multi_statements_txn(_is_multi_statements_txn)
                                           .set_multi_node_write(_multi_node_write)
+                                          .set_flat_json_config(_flat_json_config)
                                           .build());
     auto impl = new AsyncDeltaWriterImpl(std::move(writer));
     return std::make_unique<AsyncDeltaWriter>(impl);

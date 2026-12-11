@@ -20,6 +20,8 @@ import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableFunctionTable;
 import com.starrocks.common.Config;
+import com.starrocks.common.DdlException;
+import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.analyzer.QueryAnalyzer;
 import com.starrocks.sql.ast.FileTableFunctionRelation;
@@ -27,6 +29,8 @@ import com.starrocks.sql.ast.InsertStmt;
 import com.starrocks.sql.ast.SelectRelation;
 import com.starrocks.sql.ast.TableRef;
 import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.ast.expression.FunctionCallExpr;
+import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.thrift.TBrokerFileStatus;
 import org.apache.logging.log4j.LogManager;
@@ -39,7 +43,9 @@ import java.util.Map;
  * INSERT-from-FILES pre-split source. Matches {@code INSERT INTO target SELECT ... FROM FILES(...)}
  * for every projection shape the sampler can reproduce in its own
  * {@code SELECT <key> FROM FILES(<verbatim properties>)} sub-query: a bare star, an explicit column
- * list, expressions on non-key columns, and an optional WHERE clause. {@link #prepare} triggers
+ * list, expressions on non-key columns, safe deterministic expressions on key columns
+ * ({@code date_trunc('day', ts) AS dt}), generated sort-key and partition columns computed from the
+ * FILES columns they read, and an optional WHERE clause. {@link #prepare} triggers
  * FILES() schema inference, gates the WHERE predicate, maps the projection onto the target with
  * {@link InsertSelectSourceColumns}, and builds an {@link InsertFromFilesScanContext} for the
  * shared flow.
@@ -76,7 +82,12 @@ final class FilesPreSplitSource implements InsertPreSplitSource {
         // only the property list), so no alias is ever in scope and the sole qualifier a slot may
         // carry is the relation's own synthetic name -- which the sampler's own FILES() call carries
         // too, so such a predicate re-resolves inside the sub-query.
-        Expr where = selectRelation.getWhereClause();
+        // Fold plan-time constants in the user's context before the gate, so the ROOT sampler
+        // never evaluates a function that reads session state (time zone, query start time).
+        Expr where = SamplingPredicateGate.foldPlanTimeConstants(selectRelation.getWhereClause(), context);
+        if (where == null && selectRelation.getWhereClause() != null) {
+            return null;
+        }
         if (!SamplingPredicateGate.isDeterministicAndSafe(where, filesRelation.getName(), /*sourceAlias*/ null)) {
             return null;
         }
@@ -85,34 +96,66 @@ final class FilesPreSplitSource implements InsertPreSplitSource {
         List<Column> sortKeyColumns = MetaUtils.getRangeDistributionColumns(target);
         List<Column> partitionColumns =
                 target.getPartitionInfo().getPartitionColumns(target.getIdToColumn());
-        InsertSelectSourceColumns.Resolved resolved = InsertSelectSourceColumns.resolve(
-                insertStmt, selectRelation, target, sourceTable,
-                filesRelation.getName(), /*sourceAlias*/ null, sortKeyColumns, partitionColumns,
-                InsertSelectSourceColumns.SchemaPairing.PER_COLUMN);
+        List<SecondaryIndexSpec> secondaryIndexSpecs = SecondaryIndexSpec.forVisibleRollups(target);
+        sourceTable = withInferredColumnTypes(insertStmt, filesRelation, sourceTable, selectRelation, where,
+                InsertSelectSourceColumns.sampledColumns(sortKeyColumns, partitionColumns, secondaryIndexSpecs));
+        if (sourceTable == null) {
+            return null;
+        }
+        // Checked only now, against the column types the sampler's own FILES() call infers: the schema has just been
+        // read again where push-down rewrote it.
+        if (where != null && !SamplingPredicateGate.whereEvaluatesAsTheLoad(where, sourceTable.getFullVisibleSchema(),
+                filesRelation.getName(), /*sourceAlias*/ null, context, targetNameForLog(insertStmt))) {
+            return null;
+        }
+        // The data tier evaluates its projections over the same FILES() rows, so a safe computed key is admitted.
+        InsertSelectSourceColumns.Resolved resolved = InsertSelectSourceColumns.resolveUngated(
+                insertStmt, selectRelation, target,
+                new InsertSelectSourceColumns.ResolutionContext(sourceTable, filesRelation.getName(),
+                        /*sourceAlias*/ null, InsertSelectSourceColumns.SchemaPairing.PER_COLUMN, context));
+        if (resolved == null) {
+            return null;
+        }
+        // INSERT binds each SELECT output to a generated column's definition as selected, after column-type
+        // push-down may have read a FILES column at a target column's type.
+        InsertSelectSourceColumns.InputReading reading = columnTypesMayBePushedDown(insertStmt, sourceTable)
+                ? InsertSelectSourceColumns.InputReading.AS_SELECTED_AFTER_PUSH_DOWN
+                : InsertSelectSourceColumns.InputReading.AS_SELECTED;
+        resolved = InsertSelectSourceColumns.admitSampledColumns(resolved, target, sortKeyColumns, partitionColumns,
+                secondaryIndexSpecs, reading, context, filesRelation.getName(), /*sourceAlias*/ null);
         if (resolved == null) {
             return null;
         }
         Map<String, String> targetToSource = resolved.targetToSource();
-        List<SecondaryIndexSpec> secondaryIndexSpecs = SecondaryIndexSpec.forVisibleRollups(target);
-        for (SecondaryIndexSpec spec : secondaryIndexSpecs) {
-            // A rollup sort-key column backed by neither a FILES column nor a literal, or a rollup key
-            // made only of literals, cannot be sampled -> skip pre-split for the whole load, using the
-            // same gate the base sort key already passed inside resolve(). Mirrors TablePreSplitSource.
-            if (!InsertSelectSourceColumns.sortKeySampleable(spec.sortKey(), resolved)) {
-                return null;
-            }
-        }
         InsertFromFilesScanContext scanContext =
                 new InsertFromFilesScanContext(sourceTable, context.getCurrentComputeResource(),
                         context.getSessionVariable().getTimeZone(), targetToSource, wherePredicateSql,
-                        resolved.targetToConstantSql());
-        // Deliberately the WHOLE file byte total even when a predicate narrows the load: FILES()
-        // exposes no row count, so the data tier has no denominator to turn its observed hit ratio
-        // into a filtered size the way the table path does. Sizing from the full input can only
-        // over-split, and pre-split is a sizing optimization -- under-sizing would be the harmful
-        // direction.
+                        resolved.targetToConstantSql(), resolved.targetToExpressionSql(),
+                        SampleSessionSemantics.capture(context.getSessionVariable()));
+        // Prepared keeps the WHOLE file byte total: nothing has measured the predicate before sampling.
+        // The data tier measures the predicate's hit ratio and sizes from the filtered estimate.
         return new PreSplitFlow.Prepared(scanContext, sortKeyColumns, partitionColumns,
                 sumFileBytes(sourceTable), context.getCurrentComputeResource(), secondaryIndexSpecs);
+    }
+
+    /**
+     * Whether the load may read a directly projected FILES column at a target column's type
+     * ({@code InsertAnalyzer#pushDownTargetTableSchemaToFiles}): never when FILES declares its own schema,
+     * otherwise when the FE config or the statement's {@code enable_push_down_schema} turns it on. A plain
+     * INSERT reaches this hook before analysis parses that property, so its raw value is read as well;
+     * anything but "false" counts as on, which only makes the check stricter.
+     */
+    private static boolean columnTypesMayBePushedDown(InsertStmt insertStmt, TableFunctionTable sourceTable) {
+        if (sourceTable.hasExplicitSchema()) {
+            return false;
+        }
+        if (Config.files_enable_insert_push_down_column_type || insertStmt.isEnablePushDownSchema()) {
+            return true;
+        }
+        Map<String, String> properties = insertStmt.getProperties();
+        String statementValue = properties == null
+                ? null : properties.get(PropertyAnalyzer.PROPERTIES_ENABLE_PUSH_DOWN_SCHEMA);
+        return statementValue != null && !"false".equalsIgnoreCase(statementValue.trim());
     }
 
     /**
@@ -132,6 +175,47 @@ final class FilesPreSplitSource implements InsertPreSplitSource {
         }
         Table boundTable = filesRelation.getTable();
         return boundTable instanceof TableFunctionTable resolved ? resolved : null;
+    }
+
+    /**
+     * {@code boundTable} with the column types inferred from the {@code FILES()} properties, as the sampler's own call
+     * infers them. The INSERT OVERWRITE
+     * paths run this hook on a statement already analyzed, and analysis applied column-type push-down to the bound
+     * table in place, so its types are the target's rather than the file's. The sampler infers the schema afresh,
+     * so the schema is read again here, without push-down -- but only when a source column's type can matter
+     * ({@link #readsSourceColumnTypes}). {@code null} when that read fails.
+     *
+     * @param where the WHERE clause after plan-time folding, or {@code null}
+     */
+    private static TableFunctionTable withInferredColumnTypes(
+            InsertStmt insertStmt, FileTableFunctionRelation filesRelation, TableFunctionTable boundTable,
+            SelectRelation selectRelation, Expr where, List<Column> sampledColumns) {
+        if (filesRelation.getPushDownSchemaFunc() == null || boundTable.hasExplicitSchema()
+                || !readsSourceColumnTypes(selectRelation, where, sampledColumns)) {
+            return boundTable;
+        }
+        try {
+            return new TableFunctionTable(boundTable.getProperties());
+        } catch (DdlException | RuntimeException failure) {
+            LOG.info("Sample-Based Tablet Pre-Split: re-reading the FILES() schema failed for table {}; skipping: {}",
+                    targetNameForLog(insertStmt), failure.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * Whether a source column's type can matter to the sample: a computed or constant SELECT item, a generated sampled
+     * column, or a folded WHERE clause that still holds a call. Only such a WHERE is analyzed against the column
+     * types, to check that each call binds to a built-in function ({@link SamplingPredicateGate#evaluatesAsTheLoad});
+     * a WHERE clause without one needs no such check. (The load may still compare a pushed-down column at another
+     * type than the sampler; this re-read does not address that.)
+     */
+    private static boolean readsSourceColumnTypes(SelectRelation selectRelation, Expr where,
+                                                  List<Column> sampledColumns) {
+        return (where != null && where.containsSubclass(FunctionCallExpr.class))
+                || sampledColumns.stream().anyMatch(Column::isGeneratedColumn)
+                || selectRelation.getSelectList().getItems().stream()
+                        .anyMatch(item -> !item.isStar() && !(item.getExpr() instanceof SlotRef));
     }
 
     private static long sumFileBytes(TableFunctionTable sourceTable) {

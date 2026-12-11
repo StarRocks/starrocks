@@ -34,12 +34,14 @@
 #include "storage/lake/filenames.h"
 #include "storage/lake/fixed_location_provider.h"
 #include "storage/lake/join_path.h"
+#include "storage/lake/primary_key_manager.h"
 #include "storage/lake/tablet.h"
 #include "storage/lake/tablet_manager.h"
 #include "storage/lake/tablet_metadata.h"
-#include "storage/lake/update_manager.h"
 #include "storage/metadata_util.h"
+#include "storage/protobuf_file.h"
 #include "storage/tablet_schema.h"
+#include "testutil/exprs_test_helper.h"
 
 namespace starrocks::lake {
 
@@ -132,8 +134,9 @@ public:
     TableSchemaServiceTest() : _test_directory("test_table_schema_service") {
         _mem_tracker = std::make_unique<MemTracker>(1024 * 1024);
         _location_provider = std::make_shared<FixedLocationProvider>(_test_directory);
-        _update_manager = std::make_unique<UpdateManager>(_location_provider, _mem_tracker.get());
-        _tablet_manager = std::make_unique<TabletManager>(_location_provider, _update_manager.get(), 1024 * 1024);
+        _primary_key_manager = std::make_unique<PrimaryKeyManager>(_location_provider, _mem_tracker.get());
+        _tablet_manager = std::make_unique<TabletManager>(_location_provider, _primary_key_manager.get(), 1024 * 1024,
+                                                          1024 * 1024);
         _schema_service = _tablet_manager->table_schema_service();
     }
 
@@ -157,14 +160,14 @@ protected:
 
         TColumn c0;
         c0.__set_column_name("c0");
-        c0.column_type.__set_type(TPrimitiveType::INT);
+        c0.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         c0.__set_is_key(true);
         c0.__set_is_allow_null(false);
         schema.columns.push_back(c0);
 
         TColumn c1;
         c1.__set_column_name("c1");
-        c1.column_type.__set_type(TPrimitiveType::INT);
+        c1.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         c1.__set_is_key(false);
         c1.__set_is_allow_null(false);
         schema.columns.push_back(c1);
@@ -393,7 +396,7 @@ protected:
     std::string _test_directory;
     std::unique_ptr<MemTracker> _mem_tracker;
     std::shared_ptr<FixedLocationProvider> _location_provider;
-    std::unique_ptr<UpdateManager> _update_manager;
+    std::unique_ptr<PrimaryKeyManager> _primary_key_manager;
     std::unique_ptr<TabletManager> _tablet_manager;
     TableSchemaService* _schema_service;
 };
@@ -602,6 +605,38 @@ TEST_F(TableSchemaServiceTest, load_fallback_to_schema_file) {
 
         auto result = _schema_service->get_schema_for_load(create_schema_info(schema_id, 100, 101), tablet_id, 1);
         ASSERT_TRUE(result.status().is_internal_error());
+    }
+}
+
+TEST_F(TableSchemaServiceTest, load_fallback_preserves_geo_descriptor) {
+    ScopedSyncPoint sp;
+    setup_rpc_method_not_found();
+    const GeoTypeDescriptor descriptor{GEO_LOGICAL_TYPE_GEOGRAPHY, GEO_EDGE_ALGORITHM_SPHERICAL, "OGC:CRS84",
+                                       std::nullopt};
+    for (bool schema_file : {true, false}) {
+        SCOPED_TRACE(schema_file);
+        const auto tablet_id = next_id();
+        const auto schema_id = next_id();
+        auto metadata = create_tablet_metadata(tablet_id, schema_id);
+        auto* schema = metadata->mutable_schema();
+        auto* column = schema->add_column();
+        column->set_unique_id(30);
+        column->set_name("g");
+        column->set_type("GEOGRAPHY");
+        *column->mutable_geo() = descriptor.to_protobuf();
+        if (schema_file) {
+            const auto path = join_path(_tablet_manager->tablet_root_location(tablet_id), schema_filename(schema_id));
+            ASSERT_OK(ProtobufFile(path).save(*schema));
+        } else {
+            ASSERT_OK(_tablet_manager->put_tablet_metadata(*metadata));
+            _tablet_manager->prune_metacache();
+        }
+        const auto key = create_schema_info(schema_id, 100, 101);
+        ASSIGN_OR_ABORT(auto loaded, _schema_service->get_schema_for_load(key, tablet_id, 1));
+        const auto& geo_column = loaded->column(loaded->num_columns() - 1);
+        EXPECT_EQ(TYPE_GEOGRAPHY, geo_column.type());
+        ASSERT_NE(nullptr, geo_column.geo_descriptor());
+        EXPECT_EQ(descriptor, *geo_column.geo_descriptor());
     }
 }
 

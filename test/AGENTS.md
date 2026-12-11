@@ -152,6 +152,31 @@ hello
 function: wait_load_finish("label")
 ```
 
+### Reads on Another FE
+
+```sql
+-- name: test_write_visible_on_other_fe @multi_fe
+-- setup statements here, then once:
+other_fe: sync;
+insert into hive_cat_${uuid0}.db_${uuid0}.t values (1, 1);
+other_fe: select count(*) from hive_cat_${uuid0}.db_${uuid0}.t;
+```
+
+`other_fe:` runs a statement on another FE, never the leader. Tag the case `@multi_fe` (reading the file fails if the tag and `other_fe:` do not come together) and keep it in its own T file; sync once after the setup, never before the reads that check a change; a one-FE cluster skips the case. Details: `test/README.md`, "RUN A STATEMENT ON ANOTHER FE".
+
+#### When a Case Needs Another FE
+
+Every FE keeps its own copy of the metadata and its own caches, and a non-leader FE runs some statements differently from the leader. A one-FE cluster hides bugs in both. Ask two questions about the change under test:
+
+1. **Does a non-leader FE handle the statement differently?** A non-leader forwards DDL, DML, transaction statements and some `SHOW`s to the leader; `RedirectStatus` (`fe-core/.../qe/RedirectStatus.java`) decides which, and `LeaderOpExecutor` sends the statement with the session's catalog, database, user and session variables. If the change adds a statement, changes its `RedirectStatus`, changes what the forward carries, or adds a check or a side effect that runs only on the leader, check the statement through `other_fe:`.
+2. **Does the change keep state that the other FEs must see?** Two kinds:
+   - Metadata written to the journal (`EditLog`) and replayed on each FE: catalogs, databases, tables, partitions, MVs, users, roles and privileges, resource groups, global variables, storage volumes. Check that the replay builds the same state: write on the leader, read through `other_fe:`.
+   - Caches that are not in the journal: external-table metadata (`CachingHiveMetastore`, `CachingIcebergCatalog`, `ConnectorMetadataCache`), statistics (`CachedStatisticStorage`), and any new in-memory cache. Check that a write or `REFRESH` on one FE invalidates the cache on the others.
+
+If either answer is yes, add a `@multi_fe` case for the cross-FE part. If both are no, as for most changes, a one-FE case is enough: planner rules, expressions and functions, BE execution and storage formats return the same result on every FE.
+
+Keep the one-FE checks in ordinary cases even when you add a `@multi_fe` case. The PR pipeline deploys a second FE only for a PR labeled `multi-fe`; without the label it skips `@multi_fe` cases.
+
 ### Cluster Mode Tags
 
 ```sql

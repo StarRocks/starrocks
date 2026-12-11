@@ -51,21 +51,33 @@ public:
     // Mark this publish iteration as carrying a "no-op apply" — i.e. a txn that
     // produces no rowset changes against the metadata. Used by:
     //   (1) compaction whose txnlog is missing + force_publish=true (legacy
-    //       "empty compaction" path), and
+    //       "empty compaction" path),
     //   (2) admin-issued no-op publish (ADMIN SKIP COMMITTED TRANSACTION,
-    //       TxnInfoPB.no_op_publish=true).
+    //       TxnInfoPB.no_op_publish=true), and
+    //   (3) compaction whose input rowsets were all replaced
+    //       (drop_compaction_with_replaced_inputs).
     // The flag drives downstream PK persistent-index handling in finish() to
     // still load the primary index even when no rowsets changed, so a later
     // real compaction does not skip due to a stale in-memory index.
     void observe_no_op_apply() { _has_no_op_apply = true; }
 
 protected:
+    // Drops the compaction in |log| if all of its input rowsets have been replaced in |metadata|; see the
+    // definition. Returns whether the compaction was dropped.
+    bool drop_compaction_with_replaced_inputs(const Tablet& tablet, const TxnLogPB& log,
+                                              const TabletMetadataPB& metadata);
+
     bool _has_no_op_apply = false;
     bool _skip_write_tablet_metadata = false;
 };
 
+// |base_metadata| is the metadata |metadata| was copied from, at the version the publish starts from, or
+// null. A primary key tablet takes the delete vectors at that version from |base_metadata| instead of
+// reading that version back from storage: for the old segments a write deletes rows from, and to rebuild
+// an index that is cold.
 std::unique_ptr<TxnLogApplier> new_txn_log_applier(const Tablet& tablet, MutableTabletMetadataPtr metadata,
                                                    int64_t new_version, bool rebuild_pindex,
-                                                   bool skip_write_tablet_metadata);
+                                                   bool skip_write_tablet_metadata,
+                                                   TabletMetadataPtr base_metadata = nullptr);
 
 } // namespace starrocks::lake

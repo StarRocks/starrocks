@@ -23,6 +23,8 @@ import com.starrocks.sql.optimizer.operator.OperatorVisitor;
 import com.starrocks.sql.optimizer.operator.ScanOperatorPredicates;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.statistics.scan.AppliedConjunctResolver;
+import com.starrocks.sql.optimizer.statistics.scan.PrunedPartitionConjunctResolver;
 
 import java.util.Map;
 
@@ -95,5 +97,10 @@ public class LogicalHudiScanOperator extends LogicalScanOperator {
             builder.partitionColumns = scanOperator.partitionColumns;
             return this;
         }
+    }
+
+    @Override
+    public AppliedConjunctResolver appliedConjunctResolver() {
+        return PrunedPartitionConjunctResolver.INSTANCE;
     }
 }

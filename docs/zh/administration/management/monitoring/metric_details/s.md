@@ -2,9 +2,16 @@
 displayed_sidebar: docs
 hide_table_of_contents: true
 description: "Alphabetical s"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # 指标 s
+
+## `scheduled_tablet_num`
+
+- 单位：计数
+- 类型：瞬时
+- 描述：Leader FE 的 Tablet 调度器正在调度的 Tablet 数量，即处于 Pending 和 Running 状态的 Tablet 总数，包括 BALANCE 和 REPAIR 类型。非 Leader FE 上该指标为 `0`。
 
 ## `schema_change_mem_bytes`
 
@@ -122,6 +129,18 @@ description: "Alphabetical s"
 - 单位: -
 - 描述: `/proc/net/snmp` 返回的指标。
 
+## `staros_shard_info_fallback_cache_entries`
+
+- 单位：计数
+- 类型：瞬时值
+- 描述：仅存算分离模式。该 BE 向 StarMgr 查询后保留下来的、不归自己持有的 tablet 的存储位置数量（参见 BE 配置项 `lake_shard_info_cache_ttl_sec`）。这些条目与 `lake_tablet_location_handoff_entries` 统计的条目共用一个 16 MiB 的 LRU 缓存：条目在 TTL 到期前可用，缓存空间不足时会被淘汰，因此该值反映的是缓存占用，而不是仍可用的条目数。
+
+## `staros_shard_info_fallback_cache_hits_total`
+
+- 单位：计数
+- 类型：累积
+- 描述：仅存算分离模式。对于不归自己持有的 tablet，该 BE 直接使用此前向 StarMgr 查询后保留的存储位置（参见 BE 配置项 `lake_shard_info_cache_ttl_sec`），而没有再次查询的次数。每加一表示省掉一次 StarMgr GetShard RPC。结合 `starrocks_be_staros_shard_info_fallback_total`，缓存的命中率为 `hits / (hits + fallback)`。
+
 ## `starrocks_be_build_info`
 
 - 单位：-
@@ -208,11 +227,29 @@ description: "Alphabetical s"
 - 类型: 累积值
 - 描述: 扫描时对 flat JSON 子列值进行类型转换的累计耗时。
 
+## `starrocks_be_flat_json_compaction_mixed_inputs_total`
+
+- 单位: 计数
+- 类型: 累积值
+- 描述: Compaction 读取一个 JSON 列时，输入 segment 中一部分为 Flat JSON、一部分为完整 JSON，因而按 Flat JSON segment 的布局读取（所有子列为 JSON 类型）的次数。参见 `enable_compaction_flat_json_mixed_inputs`。
+
+## `starrocks_be_flat_json_compaction_plain_fallback_total`
+
+- 单位: 计数
+- 类型: 累积值
+- 描述: flat JSON compaction 中，已缓存的输入超过 `compaction_memory_limit_per_worker` 的八分之一（由一起写入的各 JSON 列平分）、但没有统一的扁平布局可用，因而将输出以完整 JSON 写出的次数。
+
 ## `starrocks_be_flat_json_compaction_schema_change_total`
 
 - 单位: 计数
 - 类型: 累积值
 - 描述: 在 compaction 过程中 `HyperJsonTransformer` 因输入 flat JSON schema 与上一段不同而重新初始化的次数。数值偏高表示参与 compaction 的 segment 间 schema 抖动。
+
+## `starrocks_be_flat_json_compaction_streaming_total`
+
+- 单位: 计数
+- 类型: 累积值
+- 描述: 在 `starrocks_be_flat_json_compaction_total` 计入的 flat JSON compaction 中，边读边写、不再缓存整个输出 segment 的次数。当已缓存的输入超过 `compaction_memory_limit_per_worker` 的八分之一（由一起写入的各 JSON 列平分）且全部具有相同的扁平布局时触发。
 
 ## `starrocks_be_flat_json_compaction_total`
 
@@ -373,7 +410,7 @@ description: "Alphabetical s"
 
 - 单位：计数
 - 类型：累积
-- 描述：仅存算分离模式。BE 的 StarOSWorker 因本地缓存中没有所需的 shard 信息（即 FE 在查询 / 合并 / lake 操作引用该 shard 之前尚未将其推送到该 BE）而实际向 starmgr 发起的 RPC（`g_starlet->get_shard_info()`）总次数。仅在 starlet 就绪检查通过且 RPC 实际发出后才计入；starlet 尚未就绪的超时不包含在内。正常情况下该值应接近零。持续或上升的速率是一个强烈信号，表明 FE 端的任务或节点选择正把任务调度到尚未拥有该 shard 的 BE，或者 FE 端的 shard 推送存在滞后。建议告警：单个 BE 在 5 分钟窗口内的速率过高。
+- 描述：仅存算分离模式。BE 的 StarOSWorker 因本地缓存中没有所需的 shard 信息（即 FE 在查询 / 合并 / lake 操作引用该 shard 之前尚未将其推送到该 BE）而实际向 starmgr 发起的 RPC（`g_starlet->get_shard_info()`）总次数。仅在 starlet 就绪检查通过且 RPC 实际发出后才计入；starlet 尚未就绪的超时不包含在内。正常情况下该值应接近零。持续或上升的速率是一个强烈信号，表明 FE 端的任务或节点选择正把任务调度到尚未拥有该 shard 的 BE，或者 FE 端的 shard 推送存在滞后。建议告警：单个 BE 在 5 分钟窗口内的速率过高。在负责向开启了 `file_bundling` 的表导入数据的协调节点上，这类 RPC 大多会被 tablet 存储位置交接省掉，省掉的次数计入 `lake_tablet_location_handoff_hits_total`；交接的命中率为 `hits / (hits + fallback)`。在任何节点上，`lake_shard_info_cache_ttl_sec` 时间内对同一个 tablet 的重复查询，都会直接使用第一次 RPC 后保留的存储位置，这些查询计入 `staros_shard_info_fallback_cache_hits_total`。
 
 ## `starrocks_be_staros_shard_info_fallback_failed_total`
 
@@ -658,8 +695,52 @@ description: "Alphabetical s"
 
 - 单位：计数
 - 类型：累计
-- 标签：`reason` — SkipReason 枚举值（小写形式）。单次导入级取值：`not_range_distribution`、`table_not_normal`、`has_materialized_view_or_rollup`、`unsupported_sort_key`、`metadata_not_resolved`、`multiple_base_index_tablets`、`partition_not_empty`、`disabled_by_config`、`disabled_by_session`。多分区路径（P2-a）的逐分区取值：`unsupported_partition_column_type`（分区源列类型无法投影，如 STRUCT/ARRAY）、`invalid_partition_value`（采样到的分区列值无法格式化为 `AddPartitionClause`，如非空列出现 null、日期无法解析）、`grouper_empty`（每行样本都被格式化器或分析器丢弃）、`no_matching_partition`（手动 Range 分区的目标表：采样到的分区列值不落在本次导入可写入的任何已声明分区范围内，该值直接丢弃，不会据此新建分区）、`stale_catalog_state`（grouper 阶段看到的分区在 coordinator 持 READ 锁重新解析时已消失 —— 并发分区 drop/replace）、`partition_not_eligible_post_create`（预建后的逐分区资格复检失败，通常因分区已非空或现在拥有多 tablet）。推导层（derived tier，即 Range 分布的增量物化视图刷新，其边界由推导得出而非采样得出）取值：`materialized_view_target`（目标是推导层无法取键的物化视图 —— 不是增量物化视图、可见 index 多于一个、排序键不是那唯一一列隐藏 row-id 列，或 row-id 的种类还没有边界来源支持）、`row_id_span_too_small`（预估输出太小，row-id 键空间无法被有效切分 —— 单个 tablet 分到的行数无法避开各计算节点缓存 id 区间留下的空洞，切出来的分裂会不均衡而非有帮助）、`row_id_space_not_pristine`（目标表的自增计数器已经发放过 id，计算节点可能仍持有规划器无法计入的缓存 id 区间；只有全新未使用的 id 空间才允许推导边界）、`multiple_temporary_partitions`（该次刷新写入多个替换分区；Row ID 由整表共用的一个计数器分配，因此单个分区的 id 会成连续带，跨整个 id 空间的切分会让每个分区的大多数 Tablet 为空——开启该特性也不会改变这一点，因此与 `disabled_by_config` 分开上报）、`estimate_unavailable`（没有可用的输出大小估计，无法据此选定 tablet 数量。INSERT-from-table 导入在无法根据表统计信息估算 External Catalog 源表大小时，也记为该值）、`derivation_failed`（边界来源抛错，或推导出的边界未通过校验。与属于采样层的 `tablet_pre_split_sampler_failed{reason=sample_failed}` 相区分）、`stale_catalog_state`（推导层含义：切分点推导完成到构建作业之间，目标的可见 index 集合发生了变化 —— 与上文多分区路径同一类快照失效竞争，只是发生在另一个快照上）、`submit_failed`（推导层含义：推导出的切分点未能变成一个被接纳的作业 —— 或是 reshard 作业工厂拒绝构建，或是 `TabletReshardJobMgr` 拒绝接纳。与 `derivation_failed` 相区分，后者指切分点本身没能产出。采样层的同名取值记在 `tablet_pre_split_sampler_failed` 下，因为那里采样器确实运行过）。
-- 描述：基于采样的 Tablet 预分裂（Sample-Based Tablet Pre-Split）在 FE 端被资格门拒绝、采样器尚未启动的总次数，按拒绝原因细分。运维可据此一眼定位"预分裂没跑"是哪条具体分支造成的。多分区路径（P2-a）下，本计数器同时记录 grouper 与逐分区复解析阶段抛出的逐分区跳过原因。推导层的跳过同样记在本计数器上，而不是 `tablet_pre_split_sampler_failed`：推导层完全不读取数据，因此采样器从未运行 —— `derivation_failed` 也是如此。
+- 标签：`reason`，跳过原因，取值见下方各表。表中的采样列指目标表的分区列和排序键列。
+- 描述：基于采样的 Tablet 预分裂（Sample-Based Tablet Pre-Split）因采样器失败以外的原因被跳过的总次数，按原因细分。大多数原因在采样器启动前记录；逐分区原因和 `input_too_small` 也可能在采样之后记录。运维可据此一眼定位"预分裂没跑"是哪条具体分支造成的。多分区路径下，本计数器同时记录 grouper 与逐分区复解析阶段抛出的逐分区跳过原因。推导层的跳过同样记在本计数器上，而不是 `tablet_pre_split_sampler_failed`：推导层完全不读取数据，因此采样器从未运行 —— `derivation_failed` 也是如此。采样器启动后才发现无法读取的 Broker Load 源文件，也记在本计数器上，原因为 `unsupported_load_source`。
+
+所有导入都可能记录的取值：
+
+| `reason` | 含义 |
+| --- | --- |
+| `disabled_by_config` | 该导入类型对应的 FE 参数 `enable_tablet_pre_split_for_*` 未开启。 |
+| `disabled_by_session` | 会话将 `enable_tablet_pre_split` 设为了 `false`。 |
+| `not_range_distribution` | 目标表不是 Range 分布。 |
+| `table_not_normal` | 目标表不处于 NORMAL 状态，例如正在执行 ALTER。 |
+| `unsupported_sort_key` | 某个可见 index 没有排序键，或排序键中有非标量类型的列。 |
+| `has_materialized_view_or_rollup` | 某个可见的 Rollup 或同步物化视图无法随基础索引一起分裂：它的 tablet 数不是 1，或排序键为空、含非标量列。 |
+| `metadata_not_resolved` | 找不到目标分区或它的基础索引，通常是导入期间有 ALTER 在执行。 |
+| `multiple_base_index_tablets` | 分区的基础索引已有多个 tablet，重复导入同一分区时很常见。 |
+| `partition_not_empty` | 分区中已有数据。 |
+| `source_missing_sampled_column` | 导入中没有某个采样列对应的源列或字面量，例如 `FILES()` 的文件里没有该列，INSERT 的目标列清单省略了它，或 Broker Load 没有导入某个无默认值的 NOT NULL 列。 |
+| `unsupported_sampled_projection` | 某个采样列来自采样器无法重现的表达式（如 `from_unixtime(ts)` 或 NULL），来自类型下推时按其他列类型读取的 `FILES()` 列，或来自列名中含有反引号的源列。Broker Load 在以下情况也会记录该原因：采样列由 `SET` 表达式计算，或被 `SET` 表达式读取；同一采样列在一个 `data_desc` 中导入，在另一个中取默认值；某个采样列未导入，而本次导入是部分更新，或该列是自增列、默认值是 `now()` 这类表达式，或是没有默认值的可空分区列。 |
+| `unsupported_generated_column` | 某个采样列是采样器无法计算的生成列。FE 日志会记录列名和具体原因。 |
+| `unsupported_source_shape` | INSERT 已开启预分裂（会话变量 `enable_tablet_pre_split` 已开启，且 FE 参数 `enable_tablet_pre_split_for_insert_from_files` 和 `enable_tablet_pre_split_for_insert_from_table` 至少开启一个）且目标表符合条件，但采样器无法读取该 INSERT 的查询。向非分区表或手动 Range 分区表执行普通 INSERT 时，还要求本次可写入的分区中至少有一个没有数据且只有一个 tablet；对非分区表执行 INSERT OVERWRITE 时，要求其临时分区满足这一条件。不满足时改为计入对应的分区原因（如 `partition_not_empty`）。预分裂本就不会处理的语句不计入此项：写入手动 List 分区表或按表达式手动创建 Range 分区的表的 INSERT、对非分区表指定分区的普通 INSERT，以及目标列清单省略了排序键中某个非生成列的 INSERT。采样器只支持直接从 `FILES()` 或单张表读数据的单个简单 SELECT，带 UNION、JOIN、CTE、FROM 子查询、DISTINCT、GROUP BY、HAVING、ORDER BY、LIMIT 等的查询，以及整体加了括号的查询，都计入此项。物化视图刷新时执行的 INSERT OVERWRITE 按同样的规则计入，增量物化视图除外。不计入的情况：`INSERT ... VALUES`、不带 FROM 的 SELECT，以及只由这些构成的子查询或集合运算（如 UNION ALL）。在 FROM 中读取 CTE 的查询，即使 CTE 里只有这类数据，也会计入。 |
+| `unsupported_load_filter` | Broker Load 的 `WHERE` 条件在采样时无法得到与导入相同的结果，例如条件中引用了由 `SET` 计算的列或取默认值的列，引用了同时被 `SET` 表达式读取的列，含有 DATE、DATETIME 或二进制字面量（例如 `DATE '2026-01-01'`），含有转换为 DECIMALV2 等类型的 `CAST`（采样时会被读成另一种类型），在开启 `enable_large_in_predicate` 时 `IN` 列表的值个数达到提交导入的会话或内部采样查询的 `large_in_predicate_threshold`（采样查询使用全局值，除非 warehouse 或 `root` 用户另有设置），某个 `data_desc` 的 `WHERE` 条件不是 BOOLEAN 表达式，或结果取决于当前时间或会话设置（例如调用 `current_date()`、`upper()`，把 TIME 值转换为日期，用 `=`、`!=` 或 `IN` 比较字符串和数值，比较字符串和 DECIMAL 或浮点数值，对 DECIMAL 值做算术运算，或读取 STRUCT 值）。 |
+| `unsupported_load_source` | 采样器无法像导入那样读取 Broker Load 的源文件。在采样开始前记录的情况：同一张表既有不指定分区的 `data_desc`，又有指定分区的 `data_desc`。在 `data_tier` 准备采样查询时记录的情况：导入通过 Broker 读取文件；`data_desc` 未指定 `FORMAT AS`；文件格式不是 Parquet、ORC 或 CSV；文件扩展名使导入按声明以外的格式读取该文件；各 `data_desc` 的格式、`COLUMNS FROM PATH` 或 CSV 解析参数不一致，或采样读取的某个 Parquet、ORC 列在各 `data_desc` 中大小写写法不同；`COLUMNS FROM PATH` 的列名含有逗号，或以空格开头或结尾；文件路径无法原样交给 `FILES()` 读取，例如含有逗号、`*` 或 `?`；`WITH BROKER` 中某个属性与 `FILES()` 用来决定读取哪些文件、行或列的参数同名（不区分大小写），例如 `path`、`format` 或 `list_files_only`，或其中有两个属性的名称只有大小写不同；排序键列，或作为排序键的生成列所引用的列，取自文件路径，而采样只读取部分文件（List 分区表中每个分区只列一个值时，其分区列除外）；某个采样查询读取的排序键列和分区列都取自文件路径或默认值，没有一列从文件中读取（只被 `WHERE` 条件读取的列不计在内）；导入从文件读取的列中，有的列名含有反引号；采样用到的列是 DECIMALV2 等类型，按其 SQL 写法读回时会变成另一种类型。只有 `meta_tier` 无法根据 Parquet、ORC row-group 统计完成采样时（例如带有 `WHERE` 条件、通过 Broker 读取文件，或排序键列取自文件路径或默认值），才会使用 `data_tier`；由 `meta_tier` 完成采样的导入不会记录这些原因。 |
+| `input_too_small` | 预估输入量低于阈值，即 `tablet_reshard_min_split_size` 与预分裂目标 tablet 大小（见 `tablet_pre_split_target_size`）中较小值的两倍。此时跳过预分裂，导入照常进行。采样前先按整次导入的预估量判断。非分区表在数据层采样后，还会按基础索引的采样估算再判断一次。分区表按每个目标分区的预估量逐个判断，语句显式指定分区时也是如此，只有低于阈值的分区跳过预分裂。预估值为 0 表示数据量未知，不会被判为低于阈值。`INSERT INTO ... SELECT` 读取内表时，如果该表的数据量统计尚未包含最近一次导入的数据，也不按阈值判断。推导分裂点的物化视图刷新不做这项判断。 |
+
+一次导入写多个分区时，逐分区记录的取值：
+
+| `reason` | 含义 |
+| --- | --- |
+| `unsupported_partition_column_type` | 分区列的类型无法采样，如 STRUCT、ARRAY。 |
+| `invalid_partition_value` | 采样到的分区值无法构成合法分区，如 NOT NULL 列出现 NULL，或日期无法解析。 |
+| `grouper_empty` | 按分区分组时，所有样本行都被丢弃。 |
+| `no_matching_partition` | 手动 Range 分区的表：采样值不在本次导入可写入的任何分区范围内。该值直接丢弃，不会据此新建分区。 |
+| `stale_catalog_state` | 分区在采样之后、预分裂之前消失，例如被并发 DROP 或 REPLACE。 |
+| `partition_not_eligible_post_create` | 分区预建后不再满足条件，通常是已有数据或已有多个 tablet。 |
+
+推导层记录的取值。推导层用于 Range 分布的增量物化视图刷新，切分点由推导得出，而不是采样得出：
+
+| `reason` | 含义 |
+| --- | --- |
+| `materialized_view_target` | 目标是增量物化视图，但推导层无法为其确定键：它有多个可见索引，排序键并非仅由隐藏的 row-id 列构成，或者 row id 是按键值顺序编码的，而不是指纹。如果写入物化视图的不是该视图自身的刷新任务，也会记录该值。 |
+| `row_id_span_too_small` | 预估输出太小，无法均匀切分 row-id 范围；或者平摊到刷新覆盖写的每个分区后，不足两个大小为 `tablet_reshard_min_split_size` 的 tablet。刷新覆盖写多个分区时，如果预估输出所需的 tablet 数不超过分区数，也会记录该值。 |
+| `estimate_unavailable` | 没有可用的输出大小估计，无法确定 tablet 数量。从没有表统计信息的 External Catalog 表执行 INSERT 时也会记录该值。 |
+| `multiple_temporary_partitions` | 对于 Row ID 由存储引擎生成的视图，刷新会写入多个替换分区。每个分区的 Row ID 只落在取值范围的一小段内，切分后大多数 tablet 会是空的。开启该功能也不会改变这一点。 |
+| `derivation_failed` | 推导切分点失败，或推导出的切分点未通过校验。 |
+| `stale_catalog_state` | 推导出切分点之后、构建作业之前，物化视图的可见 index 发生了变化。 |
+| `submit_failed` | 推导出的切分点未能生成被接纳的 reshard 作业。 |
 
 ## `starrocks_fe_tablet_pre_split_sampler_invocations`
 
@@ -672,7 +753,7 @@ description: "Alphabetical s"
 - 单位：计数
 - 类型：累计
 - 标签：`reason` — 资格门通过后的失败类别（SkipReason 的小写形式），取值之一：`sample_failed`（采样执行器抛错）、`timeout_pre_submit`（采样 + 规划 + 构建阶段超出 `tablet_pre_split_pre_submit_timeout_seconds`）、`submit_failed`（`TabletReshardJobMgr` 拒绝接纳 —— 仅限采样层；推导层的同一次拒绝记在 `tablet_pre_split_eligibility_skipped` 下，因为采样器从未运行）、`pre_create_failed`（多分区路径：`LocalMetastore.addPartitions` 在预建目标分区时抛错 —— 该单个分区会被踢出合并提交并回退到 BE 运行时自动建分区，同载入中的其他分区继续推进，同时计入 `tablet_pre_split_sampler_failed{reason=pre_create_failed}`）。
-- 描述：采样器尝试但未能产出已接纳的 reshard 作业的总次数，按原因细分。与 `tablet_pre_split_eligibility_skipped`（采样器从未运行）以及 `tablet_pre_split_tier_used`（记录成功生成边界的层级）相区分。meta-tier → data-tier 回退本身不算失败，由 `tablet_pre_split_tier_used{tier=data_tier}` 跟踪。
+- 描述：采样器尝试但未能产出已接纳的 reshard 作业的总次数，按原因细分。与 `tablet_pre_split_eligibility_skipped`（记录采样器失败以外的跳过原因，采样前、采样后和推导层都可能记录）以及 `tablet_pre_split_tier_used`（记录成功生成边界的层级）相区分。meta-tier → data-tier 回退本身不算失败，由 `tablet_pre_split_tier_used{tier=data_tier}` 跟踪。
 
 ## `starrocks_fe_tablet_pre_split_tier_used`
 
@@ -697,7 +778,7 @@ description: "Alphabetical s"
 
 - 单位：计数
 - 类型：累计
-- 描述：多分区路径（P2-a）计数器。grouper 因单次导入的预测分区数超过 `tablet_pre_split_max_partitions_per_load` 而丢弃的分区数。grouper 保留样本数最多的分区、丢弃样本数最少的尾部；被丢弃的分区回退到 BE 运行时自动建分区且不做预分裂。持续非零意味着上限正在生效 —— 可考虑调高 `tablet_pre_split_max_partitions_per_load` 或降低载入的分区基数。
+- 描述：多分区路径计数器。因单次导入的分区数超过 `tablet_pre_split_max_partitions_per_load` 而未做预分裂的分区数。对采样导入，grouper 保留数据量最大的预测分区（若 data tier 只采样了部分文件且分区值取自文件路径，按字节数判断，否则按样本数判断），丢弃数据量最小的尾部；被丢弃的分区回退到 BE 运行时自动建分区且不做预分裂。若增量物化视图的 Row ID 是刷新查询计算出的指纹，其刷新中符合条件的分区按分区名排序后超出上限的部分计入其中，这些分区已经建好，保持单个 tablet。持续非零意味着上限正在生效 —— 可考虑调高 `tablet_pre_split_max_partitions_per_load` 或降低载入的分区基数。
 
 ## `starrocks_fe_tablet_pre_split_pre_create`
 
@@ -716,15 +797,15 @@ description: "Alphabetical s"
 
 - 单位：毫秒
 - 类型：直方图
-- 描述：协调器等待已提交的预分裂 reshard 作业到达 `FINISHED` 状态所耗费的墙钟时间。在所有生产导入类型上均触发 —— INSERT-from-FILES 与 INSERT-from-table（均经由 `InsertPreSplitHook`，在 `StmtExecutor` 中、`StatementPlanner.plan` 打开导入 txn 之前调用）、Broker Load（经由 `BrokerLoadPreSplitHook`，在 `BrokerLoadJob.createLoadingTask` 中、`beginTxn` 打开 `T_load` 之前调用），以及 Range 分布增量物化视图的刷新（经由 `InsertPreSplitHook`，作用于该次覆盖写的替换分区），均通过共享的 `PreSplitFlow` 同步等待；测试用的 `runPreSplit` 同步包装路径也触发。所有路径下触发导入本身均按分裂后的 tablet 布局做计划。
+- 描述：协调器等待已提交的预分裂 reshard 作业所耗费的墙钟时间，不论等待以何种结果结束。Broker Load 和按动态覆盖执行的 `INSERT OVERWRITE` 只等作业装好新的 Tablet 布局，其他导入等作业到达 `FINISHED`。在所有生产导入类型上均触发 —— INSERT-from-FILES 与 INSERT-from-table（均经由 `InsertPreSplitHook`，在 `StmtExecutor` 中、`StatementPlanner.plan` 打开导入 txn 之前调用）、Broker Load（经由 `BrokerLoadPreSplitHook`，在 `BrokerLoadJob.createLoadingTask` 中、`beginTxn` 打开 `T_load` 之前调用），以及 Range 分布增量物化视图的刷新（经由 `InsertPreSplitHook`，作用于该次覆盖写的替换分区），均通过共享的 `PreSplitFlow` 同步等待；测试用的 `runPreSplit` 同步包装路径也触发。等待成功时，触发导入本身按分裂后的 tablet 布局做计划。
 
 ## `starrocks_fe_tablet_pre_split_post_submit_hard_cap`
 
 - 单位：计数
 - 类型：累计
-- 描述：基于采样的 Tablet 预分裂触发提交后硬上限的事件总数。已提交的 reshard 作业未能在 `tablet_pre_split_post_submit_wait_seconds` 内到达 `FINISHED` 时递增。所有生产导入类型超时后均会触发 —— INSERT-from-FILES、INSERT-from-table、Broker Load 与 Range 分布增量物化视图的刷新（均通过共享的 `PreSplitFlow` 同步等待）；测试用的 `runPreSplit` 同步包装路径也会触发。导入此时**不中止地继续执行**，按当时可见的 Tablet 布局做计划（守护线程还未推进则仍为原单 tablet 布局，若守护线程在放弃等待之后才完成则可能已部分／完全分裂）；**不**递增 `tablet_pre_split_load_abort`，因为导入本身未被中止。
+- 描述：基于采样的 Tablet 预分裂触发提交后硬上限的事件总数。已提交的 reshard 作业未能在 `tablet_pre_split_post_submit_wait_seconds` 内达到导入所等的状态（`FINISHED`；Broker Load 和按动态覆盖执行的 `INSERT OVERWRITE` 为装好新的 Tablet 布局）时递增。所有生产导入类型超时后均会触发 —— INSERT-from-FILES、INSERT-from-table、Broker Load 与 Range 分布增量物化视图的刷新（均通过共享的 `PreSplitFlow` 同步等待）；测试用的 `runPreSplit` 同步包装路径也会触发。导入此时**不中止地继续执行**，按当时可见的 Tablet 布局做计划（守护线程还未推进则仍为原单 tablet 布局，若守护线程在放弃等待之后才完成则可能已部分／完全分裂）；**不**递增 `tablet_pre_split_load_abort`，因为导入本身未被中止。
 
-  但对以替换分区收尾的两条路径 —— INSERT OVERWRITE 与增量物化视图刷新 —— 继续执行并不等于最终成功：它们只在表处于 `NORMAL` 状态时才做分区替换，因此提交前会等待 reshard 作业结束，若在语句剩余超时内仍未结束则该语句失败。因此这两条路径上本计数器持续增长值得排查，而不应忽略。
+  该等待超时后，导入使用当时可见的 Tablet 布局，写入并行度可能降低。用于替换的数据可见后，`INSERT OVERWRITE` 和增量物化视图刷新可以在 reshard 作业仍在进行时替换分区。
 
 ## `starrocks_fe_tablet_pre_split_load_abort`
 
@@ -769,7 +850,7 @@ description: "Alphabetical s"
 
 - 单位：计数
 - 类型：瞬时
-- 描述：表示每个 BE 节点上的最高 Compaction Score。
+- 描述：表示每个 BE 节点上的最高 Compaction Score，即 `tablet_base_max_compaction_score` 和 `tablet_cumulative_max_compaction_score` 中的较大值。不包含主键表的 Compaction Score（`tablet_update_max_compaction_score`）。
 
 ## `starrocks_fe_tablet_num`
 

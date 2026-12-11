@@ -20,6 +20,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSortedSet;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableFunctionTable;
+import com.starrocks.common.AnalysisException;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReport;
 import com.starrocks.common.util.ParseUtil;
@@ -90,6 +91,16 @@ public class PipeAnalyzer {
         analyzePipeName(pipeName, context.getDatabase());
     }
 
+    /**
+     * The checks {@link #analyze(CreatePipeStmt, ConnectContext)} runs before it analyzes the INSERT, for a
+     * caller that is about to do remote work on the INSERT's behalf first (the files() pre-pass in
+     * StatementPlanner): an invalid statement must still fail on its properties, before touching storage.
+     * Local and idempotent, so running it again in analyze() is harmless.
+     */
+    public static void analyzeBeforeInsert(CreatePipeStmt stmt) {
+        analyzeProperties(stmt.getProperties());
+    }
+
     private static void analyzeProperties(Map<String, String> properties) {
         if (MapUtils.isEmpty(properties)) {
             return;
@@ -121,14 +132,11 @@ public class PipeAnalyzer {
                     break;
                 }
                 case PROPERTY_BATCH_SIZE: {
-                    long value = -1;
                     try {
-                        value = ParseUtil.parseDataVolumeStr(valueStr);
-                    } catch (Exception ignored) {
-                    }
-                    if (value < 0) {
+                        ParseUtil.analyzeDataVolume(valueStr);
+                    } catch (AnalysisException e) {
                         ErrorReport.reportSemanticException(ErrorCode.ERR_INVALID_PARAMETER,
-                                PROPERTY_BATCH_SIZE + " should be greater than 0");
+                                PROPERTY_BATCH_SIZE + ": " + e.getMessage());
                     }
                     break;
                 }
@@ -171,6 +179,7 @@ public class PipeAnalyzer {
         String insertSql = stmt.getOrigStmt().originStmt.substring(stmt.getInsertSqlStartIndex());
         stmt.setInsertSql(insertSql);
         Analyzer.analyze(insertStmt, context);
+        SavedSqlGeoValidator.validate(insertStmt);
         stmt.setTargetTableRef(insertStmt.getTableRef());
 
         analyzePipeName(stmt.getPipeName(), insertStmt.getDbName());

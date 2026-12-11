@@ -39,8 +39,10 @@ import com.starrocks.sql.analyzer.AnalyzerUtils;
 import com.starrocks.sql.ast.AddPartitionClause;
 import com.starrocks.sql.ast.InsertStmt;
 import com.starrocks.sql.ast.PartitionDesc;
+import com.starrocks.sql.ast.PartitionKeyDesc;
 import com.starrocks.sql.ast.PartitionRef;
 import com.starrocks.sql.ast.PartitionValue;
+import com.starrocks.sql.ast.SingleRangePartitionDesc;
 import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.DateType;
@@ -1046,7 +1048,208 @@ public class PartitionSampleGrouperTest {
         }
     }
 
+    @Test
+    public void exactPartitionBytesSizeAndRankEachPartition() {
+        Config.tablet_pre_split_max_partitions_per_load = 0;
+        Column dateCol = new Column("d", DateType.DATE);
+        OlapTable table = stubTable(List.of(dateCol));
+        // Sample shares 5/3/2 rows, but the files say 100/900/300 bytes.
+        SampleSet samples = sampleSetWithBreakdown(List.of("2026-05-26", "2026-05-27", "2026-05-28"),
+                List.of(5, 3, 2), List.of(100L, 900L, 300L));
+
+        try (MockedStatic<AnalyzerUtils> analyzerUtils = Mockito.mockStatic(AnalyzerUtils.class);
+                MockedConstruction<AlterTableClauseAnalyzer> alterCtor =
+                        Mockito.mockConstruction(AlterTableClauseAnalyzer.class, (mockObj, ctx) -> { });
+                MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
+            stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-26", "p20260526");
+            stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-27", "p20260527");
+            stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-28", "p20260528");
+
+            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, 1300L, Set.of());
+
+            assertEquals(List.of("p20260527", "p20260528", "p20260526"),
+                    out.stream().map(PartitionSamples::partitionName).toList());
+            assertEquals(List.of(900L, 300L, 100L), out.stream().map(PartitionSamples::estimatedBytes).toList());
+        }
+    }
+
+    @Test
+    public void theCapKeepsTheHeaviestPartitionsByExactBytes() {
+        Config.tablet_pre_split_max_partitions_per_load = 2;
+        Column dateCol = new Column("d", DateType.DATE);
+        OlapTable table = stubTable(List.of(dateCol));
+        SampleSet samples = sampleSetWithBreakdown(List.of("2026-05-26", "2026-05-27", "2026-05-28"),
+                List.of(5, 3, 2), List.of(100L, 900L, 300L));
+
+        try (MockedStatic<AnalyzerUtils> analyzerUtils = Mockito.mockStatic(AnalyzerUtils.class);
+                MockedConstruction<AlterTableClauseAnalyzer> alterCtor =
+                        Mockito.mockConstruction(AlterTableClauseAnalyzer.class, (mockObj, ctx) -> { });
+                MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
+            stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-26", "p20260526");
+            stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-27", "p20260527");
+            stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-28", "p20260528");
+
+            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, 1300L, Set.of());
+
+            assertEquals(List.of("p20260527", "p20260528"), out.stream().map(PartitionSamples::partitionName).toList());
+        }
+    }
+
+    @Test
+    public void exactBytesSumEveryPathValueMergedIntoOnePartition() {
+        Config.tablet_pre_split_max_partitions_per_load = 0;
+        Column dateCol = new Column("d", DateType.DATE);
+        OlapTable table = stubTable(List.of(dateCol));
+        SampleSet samples = sampleSetWithBreakdown(List.of("2026-05-26", "2026-05-27"),
+                List.of(1, 1), List.of(100L, 250L));
+
+        try (MockedStatic<AnalyzerUtils> analyzerUtils = Mockito.mockStatic(AnalyzerUtils.class);
+                MockedConstruction<AlterTableClauseAnalyzer> alterCtor =
+                        Mockito.mockConstruction(AlterTableClauseAnalyzer.class, (mockObj, ctx) -> { });
+                MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
+            // Both days land in one monthly partition.
+            stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-26", "p202605");
+            stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-27", "p202605");
+
+            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, 1000L, Set.of());
+
+            assertEquals(1, out.size());
+            assertEquals(350L, out.get(0).estimatedBytes());
+        }
+    }
+
+    @Test
+    public void aPathValueTheFileCapLeftUnsampledStillSizesItsPartition() {
+        // The file cap kept only the 2026-05-26 files, so no sampled row carries 2026-05-27, whose 2 GiB the
+        // estimate still counts. Both days fall in p202605's range, which needs all 5 GiB to clear the 4 GiB
+        // floor. 2026-06-01 falls outside it and creates no group. Only the sampled day is analyzed.
+        Config.tablet_pre_split_max_partitions_per_load = 0;
+        long savedMinSplitSize = Config.tablet_reshard_min_split_size;
+        long savedTargetSize = Config.tablet_pre_split_target_size;
+        Config.tablet_reshard_min_split_size = 2L << 30;
+        Config.tablet_pre_split_target_size = 2L << 30;
+        Column dateCol = new Column("d", DateType.DATE);
+        OlapTable table = stubTable(List.of(dateCol));
+        SampleSet samples = sampleSetWithBreakdown(List.of("2026-05-26", "2026-05-27", "2026-06-01"),
+                List.of(4, 0, 0), List.of(3L << 30, 2L << 30, 1L << 30));
+
+        try (MockedStatic<AnalyzerUtils> analyzerUtils = Mockito.mockStatic(AnalyzerUtils.class);
+                MockedConstruction<AlterTableClauseAnalyzer> alterCtor =
+                        Mockito.mockConstruction(AlterTableClauseAnalyzer.class, (mockObj, ctx) -> { });
+                MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
+            stubAnalyzerToReturnRangeClauseFor(analyzerUtils, table, "2026-05-26", "p202605", "2026-05-01", "2026-06-01");
+            stubAnalyzerToReturnRangeClauseFor(analyzerUtils, table, "2026-05-27", "p202605", "2026-05-01", "2026-06-01");
+            stubAnalyzerToReturnRangeClauseFor(analyzerUtils, table, "2026-06-01", "p202606", "2026-06-01", "2026-07-01");
+
+            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, 6L << 30, Set.of());
+
+            assertEquals(List.of("p202605"), out.stream().map(PartitionSamples::partitionName).toList());
+            assertEquals(5L << 30, out.get(0).estimatedBytes());
+            assertFalse(TabletPreSplitCoordinator.skipBelowPreSplitFloor(table, out.get(0).estimatedBytes(), "p202605"));
+            assertEquals(1, alterCtor.constructed().size(), "only the sampled day's group is analyzed");
+        } finally {
+            Config.tablet_reshard_min_split_size = savedMinSplitSize;
+            Config.tablet_pre_split_target_size = savedTargetSize;
+        }
+    }
+
+    @Test
+    public void aSampledValueWithoutExactBytesSizesEveryPartitionFromItsSampleShare() {
+        Config.tablet_pre_split_max_partitions_per_load = 0;
+        Column dateCol = new Column("d", DateType.DATE);
+        OlapTable table = stubTable(List.of(dateCol));
+        List<Tuple> partitionTuples = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            partitionTuples.add(tuple(Variant.of(DateType.DATE, "2026-05-26")));
+        }
+        partitionTuples.add(tuple(Variant.of(DateType.DATE, "2026-05-27")));
+        List<Tuple> sortTuples = new ArrayList<>();
+        for (int i = 0; i < partitionTuples.size(); i++) {
+            sortTuples.add(tuple(Variant.of(IntegerType.INT, String.valueOf(i))));
+        }
+        // Only 2026-05-26 has an exact size.
+        SampleSet samples = new SampleSet(sortTuples, partitionTuples, new Estimates(1000L, 0L, List.of(
+                new Estimates.PartitionSourceBytes(List.of(Variant.of(DateType.DATE, "2026-05-26")), 10L))));
+
+        try (MockedStatic<AnalyzerUtils> analyzerUtils = Mockito.mockStatic(AnalyzerUtils.class);
+                MockedConstruction<AlterTableClauseAnalyzer> alterCtor =
+                        Mockito.mockConstruction(AlterTableClauseAnalyzer.class, (mockObj, ctx) -> { });
+                MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
+            stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-26", "p20260526");
+            stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-27", "p20260527");
+
+            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, 1000L, Set.of());
+
+            assertEquals(List.of(750L, 250L), out.stream().map(PartitionSamples::estimatedBytes).toList());
+        }
+    }
+
+    @Test
+    public void aListValueNoSampledRowCarriesAddsToNoOtherValuesPartition() {
+        // Under automatic list partitioning "a-b" and "ab" share the provisional name pab, yet each value is its
+        // own partition. Only the sampled a-b's 3 GiB sizes pab, which stays below the 4 GiB floor.
+        Config.tablet_pre_split_max_partitions_per_load = 0;
+        long savedMinSplitSize = Config.tablet_reshard_min_split_size;
+        long savedTargetSize = Config.tablet_pre_split_target_size;
+        Config.tablet_reshard_min_split_size = 2L << 30;
+        Config.tablet_pre_split_target_size = 2L << 30;
+        OlapTable table = stubTable(List.of(new Column("s", StringType.DEFAULT_STRING)));
+        when(table.getPartitionInfo().getType()).thenReturn(PartitionType.LIST);
+        Variant sampled = Variant.of(StringType.DEFAULT_STRING, "a-b");
+        SampleSet samples = new SampleSet(List.of(intTuple(0), intTuple(1)), List.of(tuple(sampled), tuple(sampled)),
+                new Estimates(5L << 30, 0L, List.of(
+                        new Estimates.PartitionSourceBytes(List.of(sampled), 3L << 30),
+                        new Estimates.PartitionSourceBytes(
+                                List.of(Variant.of(StringType.DEFAULT_STRING, "ab")), 2L << 30))));
+
+        try (MockedStatic<AnalyzerUtils> analyzerUtils = Mockito.mockStatic(AnalyzerUtils.class);
+                MockedConstruction<AlterTableClauseAnalyzer> alterCtor =
+                        Mockito.mockConstruction(AlterTableClauseAnalyzer.class, (mockObj, ctx) -> { });
+                MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
+            stubAnalyzerToReturnClauseFor(analyzerUtils, table, "a-b", "pab");
+            stubAnalyzerToReturnClauseFor(analyzerUtils, table, "ab", "pab");
+
+            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, 5L << 30, Set.of());
+
+            assertEquals(List.of("pab"), out.stream().map(PartitionSamples::partitionName).toList());
+            assertEquals(3L << 30, out.get(0).estimatedBytes());
+            assertTrue(TabletPreSplitCoordinator.skipBelowPreSplitFloor(table, out.get(0).estimatedBytes(), "pab"));
+        } finally {
+            Config.tablet_reshard_min_split_size = savedMinSplitSize;
+            Config.tablet_pre_split_target_size = savedTargetSize;
+        }
+    }
+
     // ---------- manually range-partitioned target ----------
+
+    @Test
+    public void manualRangeSizesAPartitionWithTheValuesNoSampledRowCarries() throws Exception {
+        // Rows reach only p0 [0, 100). The breakdown's 50 also lands in p0 and adds to it; 150 lands in p1, which
+        // no sampled row reaches, and 250 in no range: neither creates a group or counts as an unmatched value.
+        List<Partition> partitions = new ArrayList<>();
+        OlapTable table = stubManualRangeTable(partitions);
+        installRangePartition(table, partitions, "p0", 11L, 0, 100, 0L, false);
+        installRangePartition(table, partitions, "p1", 12L, 100, 200, 0L, false);
+        MetricRepo.hasInit = true;
+        long noMatchBaseline = eligibilitySkipCount(SkipReason.NO_MATCHING_PARTITION);
+        SampleSet samples = new SampleSet(List.of(intTuple(0), intTuple(1)), List.of(intTuple(5), intTuple(5)),
+                new Estimates(1000L, 0L, List.of(
+                        new Estimates.PartitionSourceBytes(List.of(Variant.of(IntegerType.INT, "5")), 100L),
+                        new Estimates.PartitionSourceBytes(List.of(Variant.of(IntegerType.INT, "50")), 200L),
+                        new Estimates.PartitionSourceBytes(List.of(Variant.of(IntegerType.INT, "150")), 300L),
+                        new Estimates.PartitionSourceBytes(List.of(Variant.of(IntegerType.INT, "250")), 400L))));
+
+        try (MockedStatic<AnalyzerUtils> analyzerUtils = Mockito.mockStatic(AnalyzerUtils.class);
+                MockedConstruction<AlterTableClauseAnalyzer> alterCtor =
+                        Mockito.mockConstruction(AlterTableClauseAnalyzer.class);
+                MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
+            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, 1000L, Set.of());
+
+            assertEquals(List.of("p0"), out.stream().map(PartitionSamples::partitionName).toList());
+            assertEquals(300L, out.get(0).estimatedBytes());
+            assertEquals(noMatchBaseline, eligibilitySkipCount(SkipReason.NO_MATCHING_PARTITION));
+        }
+    }
 
     @Test
     public void manualRangeMapsSamplesOntoContainingExistingPartitions() throws Exception {
@@ -1295,6 +1498,21 @@ public class PartitionSampleGrouperTest {
                 });
     }
 
+    /** As {@link #stubAnalyzerToReturnClauseFor}, with a clause that declares the range {@code [lower, upper)}. */
+    private static void stubAnalyzerToReturnRangeClauseFor(MockedStatic<AnalyzerUtils> analyzerUtils, OlapTable table,
+                                                           String formattedValue, String partitionName,
+                                                           String lower, String upper) {
+        analyzerUtils.when(() -> AnalyzerUtils.getAddPartitionClauseFromPartitionValues(
+                        eq(table), eq(List.of(List.of(formattedValue))), anyBoolean(), any()))
+                .thenAnswer(inv -> {
+                    AddPartitionClause clause = new AddPartitionClause(null, null, null, false);
+                    clause.setResolvedPartitionDescList(List.of(new SingleRangePartitionDesc(false, partitionName,
+                            new PartitionKeyDesc(List.of(new PartitionValue(lower)), List.of(new PartitionValue(upper))),
+                            Map.of())));
+                    return clause;
+                });
+    }
+
     /**
      * Install an existing partition on {@code table} that reports the given
      * physical partition id, tablet ids, and row count for the table's base
@@ -1396,5 +1614,25 @@ public class PartitionSampleGrouperTest {
      */
     private static SampleSet buildSampleSet(List<Tuple> partitionTuples) {
         return sampleSetOf(partitionTuples);
+    }
+
+    /** {@code rowCounts.get(i)} rows of date {@code dates.get(i)}, whose files hold {@code bytes.get(i)}. */
+    private static SampleSet sampleSetWithBreakdown(List<String> dates, List<Integer> rowCounts, List<Long> bytes) {
+        List<Tuple> partitionTuples = new ArrayList<>();
+        List<Estimates.PartitionSourceBytes> breakdown = new ArrayList<>();
+        long totalBytes = 0L;
+        for (int i = 0; i < dates.size(); i++) {
+            for (int row = 0; row < rowCounts.get(i); row++) {
+                partitionTuples.add(tuple(Variant.of(DateType.DATE, dates.get(i))));
+            }
+            breakdown.add(new Estimates.PartitionSourceBytes(List.of(Variant.of(DateType.DATE, dates.get(i))),
+                    bytes.get(i)));
+            totalBytes += bytes.get(i);
+        }
+        List<Tuple> sortTuples = new ArrayList<>();
+        for (int i = 0; i < partitionTuples.size(); i++) {
+            sortTuples.add(tuple(Variant.of(IntegerType.INT, String.valueOf(i))));
+        }
+        return new SampleSet(sortTuples, partitionTuples, new Estimates(totalBytes, 0L, breakdown));
     }
 }

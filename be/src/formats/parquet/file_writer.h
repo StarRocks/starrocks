@@ -26,6 +26,7 @@
 #include <parquet/api/writer.h>
 #include <parquet/arrow/reader.h>
 #include <parquet/arrow/writer.h>
+#include <parquet/encryption/encryption.h>
 #include <parquet/exception.h>
 #include <parquet/file_writer.h>
 #include <parquet/platform.h>
@@ -71,6 +72,7 @@ namespace starrocks::parquet {
 
 struct FileColumnId {
     int32_t field_id = -1;
+    bool is_adjusted_to_utc = false;
     std::vector<FileColumnId> children;
 };
 

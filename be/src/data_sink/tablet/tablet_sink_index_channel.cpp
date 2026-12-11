@@ -29,6 +29,7 @@
 #include "common/config_compression_fwd.h"
 #include "common/config_exec_flow_fwd.h"
 #include "common/config_ingest_fwd.h"
+#include "common/flexible_partial_update.h"
 #include "common/statusor.h"
 #include "common/tracer.h"
 #include "common/util/thrift_util.h"
@@ -45,6 +46,7 @@
 #include "runtime/runtime_state.h"
 #include "runtime/serde/protobuf_chunk_serde.h"
 #include "runtime/service_contexts.h"
+#include "storage/lake/combined_txn_log_writer.h"
 
 namespace starrocks {
 
@@ -63,8 +65,22 @@ AddChunksBatchPayload AddChunksBatchAccumulator::take_batch(ChunkUniquePtr chunk
 }
 
 PTabletWriterAddChunksRequest AddChunksRequestBuilder::build(const std::vector<std::vector<int64_t>>& tablet_ids,
-                                                             const AddChunksSendOptions& opts) const {
+                                                             const AddChunksSendOptions& opts) {
     PTabletWriterAddChunksRequest req;
+    // Flexible partial update: the entries of the load's per-row column-set dictionary (column-NAME sets)
+    // that no earlier request of this channel carried, read from this process's registry by txn_id. The json
+    // scanners of this plan intern a row's set before the row reaches the sink, so the entries up to the
+    // dictionary's current size cover every set-id of this request, and the tablet writers need them before
+    // their memtables flush. Requests reach a node in order, so every entry arrives before the rows that use
+    // it. Names rather than unique ids, because the writer owns the tablet schema and translates them.
+    const size_t first_new_set = _column_sets_sent;
+    std::vector<std::vector<std::string>> new_sets;
+    if (_spec.flexible_partial_update && !_spec.indexes.empty()) {
+        if (auto dict = FlexiblePartialUpdateRegistry::instance()->get(_spec.indexes[0].txn_id); dict != nullptr) {
+            new_sets = dict->snapshot(first_new_set);
+            _column_sets_sent += new_sets.size();
+        }
+    }
     if (_spec.load_id != nullptr) {
         req.mutable_id()->CopyFrom(*_spec.load_id);
     }
@@ -95,6 +111,18 @@ PTabletWriterAddChunksRequest AddChunksRequestBuilder::build(const std::vector<s
             if (it != _spec.index_id_to_partition_ids->end()) {
                 for (auto pid : it->second) {
                     sub->add_partition_ids(pid);
+                }
+            }
+        }
+        // Every index's tablets channel on the node receives the entries: each merges them into the node's
+        // registry before it writes the rows, whichever of them processes the request first.
+        if (!new_sets.empty()) {
+            auto* dict_pb = sub->mutable_column_set_dict();
+            dict_pb->set_first_set_id(static_cast<int32_t>(first_new_set));
+            for (const auto& names : new_sets) {
+                auto* set_pb = dict_pb->add_sets();
+                for (const auto& name : names) {
+                    set_pb->add_column_names(name);
                 }
             }
         }
@@ -173,6 +201,7 @@ Status NodeChannel::init(RuntimeState* state) {
     spec.load_id = &_parent->_load_id;
     spec.enable_colocate_mv_index = _enable_colocate_mv_index;
     spec.index_id_to_partition_ids = &_parent->_index_id_partition_ids;
+    spec.flexible_partial_update = _parent->_flexible_partial_update;
     spec.indexes.reserve(_index_tablets_map.size());
     for (const auto& [index_id, tablets] : _index_tablets_map) {
         PerIndexSpec s;
@@ -245,6 +274,12 @@ void NodeChannel::_open(int64_t index_id, RefCountClosure<PTabletWriterOpenResul
     } else if (_parent->_partial_update_mode == TPartialUpdateMode::type::COLUMN_UPDATE_MODE) {
         request.set_partial_update_mode(PartialUpdateMode::COLUMN_UPDATE_MODE);
     }
+    // Flexible partial update: forward TOlapTableSink.flexible_partial_update to the tablet writer as
+    // the explicit PTabletWriterOpenRequest.flexible_partial_update flag; the writer never infers it from the
+    // slot names. Left unset for non-flexible loads so the request is byte-identical to before.
+    if (_parent->_flexible_partial_update) {
+        request.set_flexible_partial_update(true);
+    }
     request.set_allocated_id(&_parent->_load_id);
     request.set_index_id(index_id);
     request.set_txn_id(_parent->_txn_id);
@@ -266,6 +301,9 @@ void NodeChannel::_open(int64_t index_id, RefCountClosure<PTabletWriterOpenResul
         // Tells the CN its delta writers only see PART of each tablet's rows, so their txn logs must
         // not be cached under the per-tablet metacache key that publish consults first.
         request.mutable_lake_tablet_params()->set_multi_node_write(_parent->_enable_multi_node_write);
+        if (_parent->_has_flat_json_config) {
+            request.mutable_lake_tablet_params()->mutable_flat_json_config()->CopyFrom(_parent->_flat_json_config);
+        }
     }
     request.set_is_replicated_storage(_parent->_enable_replicated_storage);
     request.set_node_id(_node_id);
@@ -298,6 +336,7 @@ void NodeChannel::_open(int64_t index_id, RefCountClosure<PTabletWriterOpenResul
     DCHECK(fragment_dict_state != nullptr);
     const auto& global_dict = fragment_dict_state->load_global_dicts();
     const auto& dict_version = fragment_dict_state->load_dict_versions();
+    const auto& dict_identity = fragment_dict_state->load_dict_content_identities();
     for (size_t i = 0; i < request.schema().slot_descs_size(); i++) {
         auto slot = request.mutable_schema()->mutable_slot_descs(i);
         auto it = global_dict.find(slot->id());
@@ -306,6 +345,10 @@ void NodeChannel::_open(int64_t index_id, RefCountClosure<PTabletWriterOpenResul
             for (auto& item : dict) {
                 slot->add_global_dict_words(item.first.to_string());
             }
+        }
+        auto it_identity = dict_identity.find(slot->id());
+        if (it_identity != dict_identity.end()) {
+            slot->set_global_dict_content_identity(it_identity->second);
         }
         auto it_version = dict_version.find(slot->id());
         if (it_version != dict_version.end()) {
@@ -935,8 +978,15 @@ Status NodeChannel::_wait_request(ReusableClosure<PTabletWriterAddBatchResult>* 
         return _err_st;
     }
 
-    VLOG(2) << "NodeChannel[" << _load_info << "] recevied response : " << closure->result.DebugString() << "] from ["
-            << _node_info->host << ":" << _node_info->brpc_port << "]";
+    if (VLOG_IS_ON(2)) {
+        // Printed without the shard infos: they carry storage credentials.
+        PTabletWriterAddBatchResult printed = closure->result;
+        if (printed.has_lake_tablet_data()) {
+            printed.mutable_lake_tablet_data()->clear_shard_infos();
+        }
+        VLOG(2) << "NodeChannel[" << _load_info << "] recevied response : " << printed.DebugString() << "] from ["
+                << _node_info->host << ":" << _node_info->brpc_port << "]";
+    }
 
     Status st(closure->result.status());
     if (!st.ok()) {
@@ -998,6 +1048,9 @@ Status NodeChannel::_wait_request(ReusableClosure<PTabletWriterAddBatchResult>* 
             }
             const auto& col_name = tablet.valid_dict_cache_columns(i);
             _valid_dict_cache_info.valid_dict_cache_column_set.emplace(col_name, version);
+            if (tablet.valid_dict_content_identities_size() == tablet.valid_dict_cache_columns_size()) {
+                _valid_dict_cache_info.content_identities.emplace(col_name, tablet.valid_dict_content_identities(i));
+            }
         }
 
         _tablet_commit_infos.emplace_back(std::move(commit_info));
@@ -1009,6 +1062,7 @@ Status NodeChannel::_wait_request(ReusableClosure<PTabletWriterAddBatchResult>* 
     for (auto& log : *(closure->result.mutable_lake_tablet_data()->mutable_txn_logs())) {
         _txn_logs.emplace_back(std::move(log));
     }
+    borrow_shard_infos(closure->result.lake_tablet_data().shard_infos());
 
     if (!tablet_ids.empty()) {
         string commit_tablet_id_list_str;
@@ -1178,14 +1232,19 @@ Status NodeChannel::close_wait(RuntimeState* state) {
 
         std::vector<std::string> valid_dict_cache_columns;
         std::vector<int64_t> valid_dict_collected_versions;
+        std::vector<int64_t> identities;
         for (const auto& [name, version] : _valid_dict_cache_info.valid_dict_cache_column_set) {
             if (_valid_dict_cache_info.invalid_dict_cache_column_set.count(name) == 0) {
                 valid_dict_cache_columns.emplace_back(name);
                 valid_dict_collected_versions.emplace_back(version);
+                if (!_valid_dict_cache_info.content_identities.empty()) {
+                    identities.emplace_back(_valid_dict_cache_info.content_identities.at(name));
+                }
             }
         }
         _tablet_commit_infos[0].__set_valid_dict_cache_columns(valid_dict_cache_columns);
         _tablet_commit_infos[0].__set_valid_dict_collected_versions(valid_dict_collected_versions);
+        _tablet_commit_infos[0].__set_valid_dict_content_identities(identities);
     }
 
     // 3. commit tablet infos

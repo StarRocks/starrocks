@@ -22,11 +22,16 @@
 #include <gmock/gmock.h> // EXPECT_THAT, ElementsAre
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
+#include <future>
 #include <iostream>
+#include <map>
 #include <sstream>
 #include <streambuf>
 #include <thread>
 
+#include "base/auth/credential_mask.h"
 #include "common/config_update_registry.h"
 #include "common/glog_init.h"
 #include "common/status.h"
@@ -544,6 +549,38 @@ TEST_F(ConfigTest, test_list_configs) {
     }
 }
 
+TEST_F(ConfigTest, test_list_configs_masks_credentials) {
+    CONF_String(object_storage_access_key_id, "");
+    CONF_String(object_storage_secret_access_key, "default-secret");
+    CONF_Alias(object_storage_secret_access_key, object_storage_secret_access_key_alias);
+    CONF_String(object_storage_endpoint, "");
+
+    std::stringstream ss;
+    ss << "object_storage_secret_access_key=wJalrXUtnFEMI/K7MDENG\n"
+       << "object_storage_endpoint=http://127.0.0.1:9000\n";
+    ASSERT_TRUE(config::init(ss));
+    // The config variable still holds the real value; only what list_configs() reports is masked.
+    ASSERT_EQ("wJalrXUtnFEMI/K7MDENG", object_storage_secret_access_key);
+
+    EXPECT_TRUE(config::is_sensitive_config("object_storage_access_key_id"));
+    EXPECT_TRUE(config::is_sensitive_config("object_storage_secret_access_key"));
+    EXPECT_FALSE(config::is_sensitive_config("object_storage_endpoint"));
+
+    std::map<std::string, ConfigInfo> by_name;
+    for (auto& info : config::list_configs()) {
+        by_name[info.name] = info;
+    }
+    // Set credential: value and non-empty default are masked, alias included.
+    EXPECT_EQ(kCredentialMask, by_name["object_storage_secret_access_key"].value);
+    EXPECT_EQ(kCredentialMask, by_name["object_storage_secret_access_key"].defval);
+    EXPECT_EQ(kCredentialMask, by_name["object_storage_secret_access_key_alias"].value);
+    // Unset credential stays empty, so it is still visible that none is configured.
+    EXPECT_EQ("", by_name["object_storage_access_key_id"].value);
+    EXPECT_EQ("", by_name["object_storage_access_key_id"].defval);
+    // Other configs are reported as is.
+    EXPECT_EQ("http://127.0.0.1:9000", by_name["object_storage_endpoint"].value);
+}
+
 TEST_F(ConfigTest, test_empty_list) {
     CONF_Strings(cfg_strings, "");
     CONF_Int32s(cfg_int32s, "");
@@ -728,6 +765,47 @@ TEST_F(ConfigTest, test_config_update_registry_duplicate_callback_first_wins) {
     ASSERT_TRUE(registry->update_config("config_update_registry_duplicate", "20").ok());
     ASSERT_EQ(1, called);
     ASSERT_EQ(20, config_update_registry_duplicate);
+}
+
+// Updates are serialized from setting the value to the end of the callback: a second update of the same config waits,
+// so a callback sees the value it was called for and a rollback restores the value before it.
+TEST_F(ConfigTest, test_config_update_registry_serializes_updates) {
+    CONF_mInt32(config_update_registry_serial, "10");
+    ASSERT_TRUE(config::init(nullptr));
+
+    auto* registry = ConfigUpdateRegistry::instance();
+    registry->TEST_reset();
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    std::atomic<int> calls{0};
+    std::atomic<int> seen_by_first{0};
+    registry->register_callback("config_update_registry_serial", [&]() {
+        if (calls++ == 0) {
+            entered.set_value();
+            released.wait();
+            seen_by_first = config_update_registry_serial;
+            return Status::InternalError("first update refused");
+        }
+        return Status::OK();
+    });
+    registry->set_ready();
+
+    std::thread first(
+            [&] { EXPECT_TRUE(registry->update_config("config_update_registry_serial", "20").is_internal_error()); });
+    entered.get_future().wait();
+    std::thread second([&] { EXPECT_TRUE(registry->update_config("config_update_registry_serial", "30").ok()); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    // The second update has not set its value while the first one's callback runs.
+    EXPECT_EQ(20, config_update_registry_serial);
+    release.set_value();
+    first.join();
+    second.join();
+    EXPECT_EQ(20, seen_by_first.load());
+    // The first update was rolled back to 10 before the second one set 30.
+    EXPECT_EQ(30, config_update_registry_serial);
+    EXPECT_EQ(2, calls.load());
+    registry->TEST_reset();
 }
 
 TEST_F(ConfigTest, test_read_write_mutable_string_concurrently) {

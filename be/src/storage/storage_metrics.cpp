@@ -64,6 +64,9 @@ void StorageMetrics::install(MetricRegistry* registry) {
     REGISTER_STORAGE_METRIC(txn_persist_duration_us);
     REGISTER_STORAGE_METRIC(segment_file_not_found_total);
     REGISTER_STORAGE_METRIC(lake_compaction_held_segment_bytes);
+    REGISTER_STORAGE_METRIC(lake_scan_read_ahead_blocks);
+    REGISTER_STORAGE_METRIC(lake_scan_read_ahead_windows);
+    REGISTER_STORAGE_METRIC(lake_scan_read_ahead_capped_total);
 
     REGISTER_STORAGE_METRIC(update_primary_index_num);
     REGISTER_STORAGE_METRIC(update_primary_index_bytes_total);
@@ -83,6 +86,13 @@ void StorageMetrics::install(MetricRegistry* registry) {
     REGISTER_STORAGE_METRIC(primary_key_wait_apply_done_total);
     REGISTER_STORAGE_METRIC(pk_index_sst_read_error_total);
     REGISTER_STORAGE_METRIC(pk_index_sst_write_error_total);
+    REGISTER_STORAGE_METRIC(lake_pk_index_cache_memtable_bytes);
+    REGISTER_STORAGE_METRIC(lake_pk_index_cache_index_block_bytes);
+    REGISTER_STORAGE_METRIC(lake_pk_index_cache_filter_bytes);
+    REGISTER_STORAGE_METRIC(lake_pk_index_cache_delvec_bytes);
+    REGISTER_STORAGE_METRIC(lake_pk_index_cache_hit_total);
+    REGISTER_STORAGE_METRIC(lake_pk_index_load_total);
+    REGISTER_STORAGE_METRIC(lake_pk_index_load_duration_us);
 
     REGISTER_STORAGE_METRIC(readable_blocks_total);
     REGISTER_STORAGE_METRIC(writable_blocks_total);
@@ -108,6 +118,7 @@ void StorageMetrics::install(MetricRegistry* registry) {
     REGISTER_ENGINE_REQUEST_METRIC(lake_add_index, failed, lake_add_index_requests_failed);
     REGISTER_ENGINE_REQUEST_METRIC(lake_drop_index, total, lake_drop_index_requests_total);
     REGISTER_STORAGE_METRIC(lake_idg_files_written_total);
+    REGISTER_STORAGE_METRIC(lake_idg_files_missing_total);
     REGISTER_STORAGE_METRIC(zstd_compression_dict_pages_written);
     REGISTER_STORAGE_METRIC(zstd_compression_dict_bytes);
     REGISTER_STORAGE_METRIC(zstd_compression_dict_build_fallback);

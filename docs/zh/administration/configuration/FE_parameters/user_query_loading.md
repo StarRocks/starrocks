@@ -3,6 +3,7 @@ sidebar_position: 20
 displayed_sidebar: docs
 description: "FE configuration parameters for authentication, query execution, and data loading."
 sidebar_label: "用户管理、查询引擎和导入导出"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # FE 配置 - 用户管理、查询引擎和导入导出
@@ -63,13 +64,22 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 是否限制缓存的 Query Profile 的读取权限。设置为 `true` 时，SHOW PROFILELIST、ANALYZE PROFILE、`get_query_profile` 函数、`/api/profile` 和 `/api/query/progress` HTTP 接口，以及 `/query` 和 `/query_profile` Web 页面只向执行该查询的用户，或拥有 SYSTEM 级 OPERATE 权限的用户返回 Profile；未记录用户的 Profile（例如 EXPORT 作业和 Stream Load 导入）只有拥有 OPERATE 权限的用户才能读取。`/api/query_detail` 和 `/api/v2/query_detail` 接口仍会列出所有查询，但按同样的规则省略 `profile` 字段，以及由该 Profile 渲染而来的 `explain` 字段。若同时开启 `authorization_enable_admin_user_protection`，`root` 执行的查询的 Profile 仅 `root` 自己可以读取。设置为 `false`（默认值）时，任何已登录用户都可以读取所有 Profile，与此前版本的行为一致。每个 FE 只对自身持有的 Profile 执行此检查。若要在整个集群范围内限制访问，请在所有 FE 升级到支持该配置项的版本后，在每个 FE 的 `fe.conf` 中设置该项。开启前还需注意两点影响：一是 `/api/query/progress` 不再接受匿名请求，因为权限判断需要调用方身份，原先匿名轮询该接口的程序会收到 `401`；二是如果 `query_id` 对应的 Profile 未缓存在当前会话连接的 FE 上，`get_query_profile()` 需要 OPERATE 权限——跨 FE 获取 Profile 的 RPC 不携带调用方身份，无法在对端完成鉴权，因此开启该检查期间，跨 FE 获取 Profile 仅限拥有 OPERATE 权限的用户。
 - 引入版本: v4.1
 
+### `enable_new_load_job_privilege_check`
+
+- 默认值: true
+- 类型: Boolean
+- 单位: -
+- 是否可变: Yes
+- 描述: 是否按目标表上的权限展示导入作业。设置为 `true`（默认值）时，`information_schema.loads`、`load_tracking_logs`、`routine_load_jobs`、`stream_loads`，SHOW LOAD、SHOW STREAM LOAD、SHOW ROUTINE LOAD 及其对应的 SHOW PROC 节点，以及 `/api/{db}/_load_info` HTTP 接口，只对拥有该作业每一张目标表至少一项权限，或拥有 OPERATE 权限的用户展示该作业；只有对每一张目标表都拥有 SELECT 权限的用户，才能看到被拒绝的数据行、错误日志 URL、错误信息和属性。设置为 `false` 可在不重启 FE 的情况下回退：上述各处恢复各自原来的权限检查，即四个 `information_schema` 视图、SHOW LOAD 和 SHOW PROC 不检查权限，SHOW STREAM LOAD 和 SHOW ROUTINE LOAD 要求目标表的 INSERT 权限，`/api/{db}/_load_info` 要求数据库中的 INSERT 权限，并且全部字段都会展示。此时，导入作业被拒绝的数据行和错误日志 URL 会重新暴露给没有目标表 SELECT 权限的用户。错误日志文件名中的随机部分不受该配置项影响。
+- 引入版本: v4.2.1
+
 ### `enable_task_info_mask_credential`
 
 - 默认值: true
 - 类型: Boolean
 - 单位: -
 - 是否可变: Yes
-- 描述: 当为 true 时，StarRocks 会在将凭据从任务 SQL 定义返回到 `information_schema.tasks` 和 `information_schema.task_runs` 之前，通过对 DEFINITION 列应用 SqlCredentialRedactor.redact 来屏蔽凭据。在 `information_schema.task_runs` 中，无论定义是来自任务运行状态还是在为空时来自任务定义查找，都应用相同的屏蔽。当为 false 时，返回原始任务定义（可能会暴露凭据）。屏蔽是 CPU/字符串处理工作，当任务或 `task_runs` 数量很大时可能非常耗时；仅当您需要未屏蔽的定义并接受安全风险时才禁用。
+- 描述: 当为 true 时，StarRocks 会在将凭据从任务 SQL 定义返回到 `information_schema.tasks` 和 `information_schema.task_runs` 之前，通过对 DEFINITION 列应用 SqlCredentialRedactor.redact 来屏蔽凭据。在 `information_schema.task_runs` 中，无论定义是来自任务运行状态还是在为空时来自任务定义查找，都应用相同的屏蔽。任务运行结束、归档到 `_statistics_.task_run_history` 之前，也会先屏蔽定义中的凭据，历史表里不会保存明文凭据。当为 false 时，返回并归档原始任务定义（可能会暴露凭据）。屏蔽是 CPU/字符串处理工作，当任务或 `task_runs` 数量很大时可能非常耗时；仅当您需要未屏蔽的定义并接受安全风险时才禁用。
 - 引入版本: v3.5.6
 
 ### `privilege_max_role_depth`
@@ -87,66 +97,28 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Int
 - 单位:
 - 是否可变: Yes
-- 描述: 用户可以拥有的最大角色数量。
+- 描述: 用户可以拥有的最大角色数量，包括通过已授予角色继承的角色。该限制在将角色授予用户时进行检查。
 - 引入版本: v3.0.0
 
+### `ranger_hive_catalog_prefix_enabled`
+
+- 默认值: false
+- 类型: Boolean
+- 单位: -
+- 是否可变: Yes
+- 描述: 使用 Ranger Hive Service（即设置了 `ranger.plugin.hive.service.name`）的 External Catalog 属性 `ranger.plugin.hive.catalog_prefix.enabled` 的默认值。生效值为 `true` 时，StarRocks 向 Ranger 发送的 `database` 资源为 `<catalog_name><separator><database_name>` 而不是裸库名，避免共用同一个 Ranger Hive Service 的多个 Catalog 在同名库上互相命中。Catalog 显式设置了该属性时以属性为准。修改后对收到该修改的所有 FE 立即生效。
+- 引入版本: v4.2
+
+### `ranger_hive_catalog_prefix_separator`
+
+- 默认值: _
+- 类型: String
+- 单位: -
+- 是否可变: Yes
+- 描述: `ranger_hive_catalog_prefix_enabled`（或 Catalog 属性 `ranger.plugin.hive.catalog_prefix.enabled`）为 `true` 时，拼接在 Catalog 名与库名之间的分隔符。共用同一个 Ranger Hive Service 的所有 Catalog 必须使用相同的分隔符，因此该项只在全局配置。
+- 引入版本: v4.2
+
 ## 查询引擎
-
-### `ai_default_chat_endpoint`
-
-- 默认值: 空字符串
-- 类型: String
-- 单位: -
-- 是否可变: Yes
-- 描述: SYSTEM `ai_complete` 调用使用的完整 HTTPS POST URL。URL 必须包含主机，且不能包含用户信息、查询串、片段或控制字符。未显式指定端口时使用 HTTPS 默认端口；显式指定的端口必须在 1 至 65535 范围内。该值为空时，必须先配置 endpoint，SYSTEM `ai_complete` 才能通过分析。修改可动态生效，无需重启 FE，但仅对修改后新分析和新规划的查询生效。已经构造的计划会保留规划时捕获的 endpoint、model 和 provider 快照。API key 不属于 FE 配置项；每个 BE 在本地读取 `AI_FUNCTION_MODEL_API_KEY`，FE 不会通过查询计划下发该密钥。所有执行 AI 查询的 BE 都必须将 `AI_FUNCTION_MODEL_ENDPOINT` 设置为与此处完全相同的 URL，以便 BE 将本地凭证绑定到管理员批准的 endpoint。因此，修改 FE endpoint 后，还必须更新该环境变量并重启相关 BE，之后才能在这些 BE 上运行新的 AI 查询。
-- 引入版本: -
-
-### `ai_default_chat_model`
-
-- 默认值: 空字符串
-- 类型: String
-- 单位: -
-- 是否可变: Yes
-- 描述: SYSTEM `ai_complete` 仅传入 prompt 的调用形式所使用的默认模型。该值不能包含 C0 控制字符（`U+0000` 至 `U+001F`）或 DEL（`U+007F`）。如果每次调用都显式传入非空白模型，该值可以保持为空。修改可动态生效，无需重启 FE，但仅对修改后新分析和新规划的查询生效。已经构造的计划会保留规划时捕获的 endpoint、model 和 provider 快照。
-- 引入版本: -
-
-### `ai_default_chat_provider`
-
-- 默认值: 空字符串
-- 类型: String
-- 单位: -
-- 有效值: `openai_compatible`
-- 是否可变: Yes
-- 描述: SYSTEM `ai_complete` 使用的 provider 协议。该值必须严格为 `openai_compatible`；空值或任何额外字符（包括控制字符）都会导致分析失败。修改可动态生效，无需重启 FE，但仅对修改后新分析和新规划的查询生效。已经构造的计划会保留规划时捕获的 endpoint、model 和 provider 快照。
-- 引入版本: -
-
-### `ai_default_embedding_endpoint`
-
-- 默认值: 空字符串
-- 类型: String
-- 单位: -
-- 是否可变: Yes
-- 描述: SYSTEM `ai_embed` 调用使用的完整 HTTPS POST URL，独立于聊天端点，必须单独配置。必须含主机，不得含用户信息、查询串、片段或控制字符；显式端口须在 1 至 65535 范围内。修改无需重启 FE，仅影响新分析和新规划的查询；已有计划保留快照。每个执行查询的 BE 必须将 `AI_FUNCTION_EMBEDDING_ENDPOINT` 绑定到完全相同的 URL，并在本地配置 `AI_FUNCTION_EMBEDDING_API_KEY`。修改任一 BE 环境变量后需重启该 BE。凭证不是 FE 配置，不会随计划下发。参见 [ai_embed](../../../sql-reference/sql-functions/ai-functions/ai_embed.md)。
-- 引入版本: -
-
-### `ai_default_embedding_model`
-
-- 默认值: 空字符串
-- 类型: String
-- 单位: -
-- 是否可变: Yes
-- 描述: SYSTEM `ai_embed` 未显式指定模型时使用的默认模型。此类调用要求该值非空白，且不能含 C0 控制字符或 DEL。如果所有向量调用均显式指定模型，则可为空。不会回退到聊天默认模型。修改无需重启 FE，仅影响新分析和新规划的查询；已有计划保留快照。
-- 引入版本: -
-
-### `ai_default_embedding_provider`
-
-- 默认值: 空字符串
-- 类型: String
-- 单位: -
-- 有效值: `openai_compatible`
-- 是否可变: Yes
-- 描述: SYSTEM `ai_embed` 使用的提供商协议，必须严格为 `openai_compatible`。默认空值意味着配置前不能使用 SYSTEM 向量调用，不会复用聊天提供商配置。修改无需重启 FE，仅影响新分析和新规划的查询；已有计划保留快照。
-- 引入版本: -
 
 ### `brpc_send_plan_fragment_timeout_ms`
 
@@ -201,6 +173,86 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 是否可变: Yes
 - 描述: 单条外部表统计信息收集查询允许运行的最长时间。统计收集会按 (分区, 列组) 拆分成多条查询，每条只读取一个分区、受上述扫描预算限制并产出固定大小的 sketch，正常情况下远小于一秒即可返回。若没有该上限，每条查询都会继承 `statistic_collect_query_timeout` 的剩余时间——而后者是整个收集任务的预算，因此一条被过载 BE 卡住的查询就可能耗尽全部预算，导致其后的所有分区都来不及采集。对于冷存储或远端对象存储，受限扫描确实可能更慢，可调大该值。取值 `0` 或更小表示不设置独立上限，查询可再次使用任务的全部剩余预算。实际生效的超时始终取该值与任务剩余预算中的较小者。
 - 引入版本: v4.1
+
+### `connector_table_analyze_min_column_coverage_ratio`
+
+- 默认值: 0.5
+- 类型: Double
+- 是否可变: Yes
+- 描述: 一列的统计信息被记录下来所需的最低覆盖率——即本次外部表统计收集请求的分区中，实际采集成功的比例下限。被中断的收集（部分查询被容忍跳过，或任务中途失败）仍会把已读取分区的行写入并记录请求了多少个分区，读路径据此正确放大。但覆盖率低到一定程度就不值得了：行数可以按采集到的分区外推，NDV 不能，而 NDV 恰恰是 join 基数估算最敏感的输入。一列只采到二十分之一的分区，就会给优化器一个偏低约 20 倍、却被当作事实的 NDV。低于该比例的列不写元数据，优化器退回 connector 自身的表元数据：行数准确、没有 NDV，用默认选择率总好过一个自信的错误值。该比例以本次收集"请求了多少分区"为分母，而不是整表分区数，因此采样不会仅仅因为是采样就被判为覆盖不足。取值 `0` 或更小表示采到多少就记多少。
+- 引入版本: v4.2.0
+
+### `connector_table_analyze_partitions_per_query`
+
+- 默认值: 16
+- 类型: Int
+- 单位: -
+- 是否可变: Yes
+- 描述: 一条外部表（Iceberg）统计信息收集查询最多收集的分区数。只要若干小分区在元数据中的行数、文件数和数据大小合计不超过扫描上限（`connector_table_analyze_scan_rows_cap`、`connector_table_analyze_scan_files_cap`、`connector_table_analyze_scan_bytes_cap`），就会在一条查询中按分区分组一起收集，从而减少分区多且小的表的收集查询数量。取值 `1` 表示每个分区一条查询。
+- 引入版本: -
+
+### `connector_table_analyze_collect_sql_shape`
+
+- 默认值: agg
+- 类型: String
+- 单位: -
+- 是否可变: Yes
+- 描述: 外部表统计信息收集查询的 SQL 形式。`agg` 在一次聚合中计算所有列的统计信息，再把结果转换为每列一行，BE CPU 开销更低；`cte` 扫描一次数据，在共享的扫描上为每列各执行一次聚合。有效值：`agg` 和 `cte`。
+- 引入版本: -
+
+### `connector_table_analyze_sample_enumeration_ratio`
+
+- 默认值: 100
+- 类型: Long
+- 单位: -
+- 是否可变: Yes
+- 描述: 外部表（Iceberg）统计信息扫描被扫描上限（`connector_table_analyze_scan_rows_cap`、`connector_table_analyze_scan_files_cap`、`connector_table_analyze_scan_bytes_cap`）截断时，最多列举的文件数，以 `connector_table_analyze_scan_files_cap` 的倍数表示。这类扫描按文件路径的哈希从范围内的全部文件中挑选要读的文件，因此需要列举所有文件。列举的文件数达到文件数上限的该倍数后，FE 停止列举，从已列举的文件中挑选，使文件数很多的表的 FE 规划开销保持有界。由于该上限随文件数上限变化，调整文件数上限不会改变已列举文件中被读取的比例。值为 `0` 或更小，或未设置文件数上限时，表示不限制。
+- 引入版本: -
+
+### `connector_table_analyze_sample_outlier_budget_ratio`
+
+- 默认值: 0.05
+- 类型: Double
+- 单位: -
+- 是否可变: Yes
+- 描述: 外部表 ANALYZE SAMPLE 为读取明显大于其他分区的分区而允许额外增加的读取量占采样读取量的比例。这些分区与包含分区列 NULL 值的分区单独作为一层。包含 NULL 值的分区总是会被读取，每个分区的读取量受单条查询扫描上限的约束，表的行数、NULL 数和 NDV 根据 Connector 元数据中的分区大小按层估计。取值 `0` 表示关闭分层采样。
+- 引入版本: -
+
+### `connector_table_analyze_dropped_partition_stats_cleanup_interval_second`
+
+- 默认值: 3600
+- 类型: Long
+- 单位: 秒
+- 是否可变: Yes
+- 描述: Leader FE 定期清理外部表已删除分区列统计信息的间隔，与统计信息收集无关。收集结束时的清理会漏掉在表最后一次收集之后才删除的分区，以及当时仍处于 `connector_table_analyze_dropped_partition_stats_grace_second` 保留期内的分区；定期清理对每轮有限数量的表应用相同规则。定期清理只处理最近一次以 FULL 方式收集的列，采样列由其下一次收集负责清理。有待执行或正在执行的收集任务的表会被跳过。取值 `0` 或更小表示关闭定期清理。当 `connector_table_analyze_dropped_partition_stats_grace_second` 为 `0` 或更小时，定期清理同样关闭。
+- 引入版本: v4.2.1
+
+### `connector_table_analyze_dropped_partition_stats_grace_second`
+
+- 默认值: 86400
+- 类型: Long
+- 单位: 秒
+- 是否可变: Yes
+- 描述: 外部表中已不存在的分区，其列统计信息的保留时长。每次统计信息收集成功结束时，对于不在表当前分区列表中的分区，若其统计行最近一次写入已超过该时长，则删除这些统计信息。若不清理，已删除分区（例如 Iceberg 中过期或被删除的分区）的统计信息会持续计入表的行数、NDV 和 min/max。保留时长用于保护并发收集任务刚写入、但当前收集任务的分区列表中尚未包含的分区。取值 `0` 或更小表示关闭该清理。
+- 引入版本: v4.2.1
+
+### `connector_table_analyze_memory_backoff_budget_second`
+
+- 默认值: 300
+- 类型: Long
+- 单位: 秒
+- 是否可变: Yes
+- 描述: 单个外部表统计信息收集任务用于等待 BE 释放内存的总时长上限。当 BE 因为整个进程内存超限而拒绝一条收集查询时，该查询会在等待一段时间后重试，而不是被计入失败分区——因为内存是被其他负载占用的，过一会就会恢复。但这只对短暂的内存尖峰成立：在持续的内存紧张下每条查询都会被拒绝，若没有该上限，任务会把 `statistic_collect_query_timeout` 的整个预算都花在 sleep 上，同时一直占用 `connector_table_query_trigger_analyze_max_running_task_num` 个并发槽之一——既没采到统计，也让其他表无法被采集。预算用尽后任务不再等待，其失败按 `statistic_full_statistics_failure_tolerance_ratio` 正常计数（即退回引入重试之前的行为），任务也能尽早结束，等集群恢复后重新触发。取值 `0` 或更小表示不限制等待时长，仅受 `statistic_collect_query_timeout` 约束。
+- 引入版本: v4.2.0
+
+### `connector_table_query_trigger_analyze_failure_backoff_max_second`
+
+- 默认值: 1800
+- 类型: Long
+- 单位: 秒
+- 是否可变: Yes
+- 描述: 查询触发的 analyze 持续失败时，该表在被再次尝试之前最多被跳过多久。失败的收集不会提交任何元数据，因此它要采的统计仍然缺失，下一条查询会再次请求采集，调度器在下一个 tick（即每 `connector_table_query_trigger_task_schedule_interval` 秒）就会再跑一遍同样的任务，只要失败一直存在就会一直循环。上面的 interval 配置拦不住它，因为那些判据比较的是失败任务从未写入的元数据。每连续失败一次，跳过时长翻倍，从 1 分钟起，上限为该值；一次成功的收集即清零。手工 `ANALYZE` 不受影响。取值 `0` 或更小表示关闭退避，恢复成每个调度 tick 都重试。
+- 引入版本: v4.2.0
 
 ### `connector_table_query_trigger_analyze_large_table_interval`
 
@@ -284,6 +336,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 是否在创建后立即刷新异步物化视图。当此项设置为 `true` 时，新创建的物化视图将立即刷新。
 - 引入版本: v3.2.3
 
+### `default_mv_refresh_mode`
+
+- 默认值: pct
+- 类型: String
+- 单位: -
+- 是否可变: Yes
+- 描述: 已废弃，不再生效。未指定 `refresh_mode` 属性创建的物化视图，无论该参数取何值，都使用并显示为 `PCT`。要创建增量物化视图，请在属性中指定 `refresh_mode`。有效取值仍为 `pct` 和 `incremental`（不区分大小写），已有的设置仍会被接受。
+- 引入版本: v4.1
+
 ### `dynamic_partition_check_interval_seconds`
 
 - 默认值: 600
@@ -335,7 +396,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Boolean
 - 单位: -
 - 是否可变: Yes
-- 描述: 在备份或恢复特定数据库时，是否启用异步物化视图的 BACKUP 和 RESTORE。如果此项设置为 `false`，StarRocks 将跳过备份异步物化视图。
+- 描述: 未按名称指定异步物化视图时（即备份整个数据库，或使用 `ON (ALL MATERIALIZED VIEWS)`），BACKUP 是否包含异步物化视图。如果此项设置为 `false`，StarRocks 将跳过异步物化视图，`ON (ALL MATERIALIZED VIEWS)` 不会备份任何内容。按名称指定的异步物化视图不受此项影响，仍会被备份。此项不影响 RESTORE。
 - 引入版本: v3.2.0
 
 ### `enable_collect_full_statistic`
@@ -446,6 +507,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 是否启用系统自动检查和重新激活那些因基表（视图）进行 Schema Change 或被删除和重新创建而变为 Inactive 的异步物化视图。请注意，此功能不会重新激活用户手动设置为 Inactive 的物化视图。
 - 引入版本: v3.1.6
 
+### `enable_mv_automatic_inactive_by_base_table_changes`
+
+- 默认值: true
+- 类型: Boolean
+- 单位: -
+- 是否可变: Yes
+- 描述: 是否在基表（视图）被删除、进行 Schema Change 或视图被重新定义时，将基于它的异步物化视图设置为 Inactive。对基表执行重命名或 SWAP，以及对基表物化视图执行重命名时，无论该参数取值如何，基于它的物化视图都会被设置为 Inactive。
+- 引入版本: v3.3.10, v3.4.1, v3.5.0
+
 ### `enable_mv_automatic_repairing_for_broken_base_tables`
 
 - 默认值: true
@@ -518,7 +588,13 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
     - 否则，如果 `targetRows > statistic_sample_collect_rows` (默认值: 200000)，则使用 SAMPLE 统计信息收集。
     - 否则，使用 FULL 统计信息收集。
   
-  - 对于首次加载：`deltaRatio = loadRows / (totalRows + 1)`
+  - 对于 INSERT 首次加载：`deltaRatio = loadRows / (totalRows + 1)`，其中 `totalRows` 是本次首载候选逻辑分区的 FE 行数之和。候选逻辑分区由提交版本等于 2 的物理分区映射得到。
+    - 如果无法获取 `loadRows`，或 `loadRows <= 0`，则不执行统计信息收集。
+    - 如果 `deltaRatio < statistic_sample_collect_ratio_threshold_of_first_load` (默认值: 0.1)，则不执行统计信息收集。
+    - 否则，如果 `loadRows > statistic_sample_collect_rows` (默认值: 200000)，则使用 SAMPLE 统计信息收集。
+    - 否则，使用 FULL 统计信息收集。
+
+  - 对于 UPDATE，当 `enable_statistic_collect_on_update` 启用时：`deltaRatio = loadRows / (totalRows + 1)`。`totalRows` 优先使用表统计中的正数行数，否则回退到本次涉及分区的 FE 行数之和。
     - 如果 `deltaRatio < statistic_sample_collect_ratio_threshold_of_first_load` (默认值: 0.1)，则不执行统计信息收集。
     - 否则，如果 `loadRows > statistic_sample_collect_rows` (默认值: 200000)，则使用 SAMPLE 统计信息收集。
     - 否则，使用 FULL 统计信息收集。
@@ -559,7 +635,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位：毫秒
 - 是否可变：Yes
 - 描述：同步等待统计信息的超时时间（当 `enable_sync_statistics_load` 启用时）。若在此时间内统计信息不可用，查询将在没有统计信息的情况下继续执行，这可能导致次优执行计划。请根据集群性能和工作负载特性将此值设置为合理的时间。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### `sync_statistics_load_per_query_budget_ms`
 
@@ -568,7 +644,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位：毫秒
 - 是否可变：Yes
 - 描述：当 `enable_sync_statistics_load` 启用时，单个查询同步等待统计信息的总预算。`-1` 表示使用 `sync_statistics_load_timeout_ms` 作为总预算。`0` 表示禁用统计信息同步等待。正数表示显式设置总预算。单次统计信息等待仍受 `sync_statistics_load_timeout_ms` 限制；预算耗尽后，查询将在缺少不可用统计信息的情况下继续执行。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### `enable_udf`
 
@@ -586,7 +662,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: 是否在内表上提供 `_tablet_id_` 等虚拟列。虚拟列是在查询时计算生成的只读元数据列，不会存储。当该参数设置为 `false` 时，查询中引用虚拟列会因无法解析该列而报错。更多信息，参见 [虚拟列](../../../table_design/virtual_columns.md)。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### `expr_children_limit`
 
@@ -597,6 +673,33 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 表达式中允许的最大子表达式数量。
 - 引入版本: -
 
+### `delta_lake_scan_stats_planning_budget_ms`
+
+- 默认值: -1
+- 类型: Long
+- 单位: 毫秒
+- 是否可变: Yes
+- 描述: 表没有 ANALYZE 统计信息时，一个 Delta Lake 扫描为获取统计信息（行数；打开会话变量 `enable_delta_lake_column_statistics` 时还包括聚合后的列统计信息）读取其 snapshot 的 add-file 可花费的规划时间。文件以流式读取，只保留聚合结果，不保留文件列表。实际收集超过预算的 1.5 倍时放弃，扫描使用默认统计信息。预算在读取的文件和批次之间检查，不会打断单次读取：尚未进入元数据缓存的 checkpoint 或日志文件会先被完整读取，因此一次较慢的读取可能超出预算。设置为负值（如 `-1`）表示不限时；设置为 `0` 关闭该统计信息。
+- 引入版本: -
+
+### `external_scan_stats_planning_budget_ms`
+
+- 默认值: 500
+- 类型: Long
+- 单位: 毫秒
+- 是否可变: Yes
+- 描述: 已废弃，请使用 `iceberg_scan_stats_planning_budget_ms`。当 Iceberg 专用预算保持默认值时，该参数仍对 Iceberg 扫描生效；它也是其他格式文件级源的默认预算。一个外表扫描为获取文件级统计信息读取表元数据可花费的规划时间（目前是 Iceberg snapshot 的 manifest entry：选中分区的行数并扣除 deletion vector；打开会话变量 `enable_iceberg_column_statistics` 时还包括聚合后的列上下界）。只读取扫描在内存中缓存的 manifest entry：manifest 不在内存中的扫描使用开销更小的估算，因此一张表的第一次查询可能要等查询把其 manifest 缓存后才会用上文件级统计信息。读取前根据要打开的 manifest 数和要解码的 entry 数预估耗时；预估超过预算的扫描使用开销更小的估算（manifest list、ANALYZE 统计信息或默认值），实际收集超过预算的 1.5 倍时放弃。entry 以流式读取，不保留文件列表，不影响扫描的增量 scan range 下发。增量读和带 LIMIT 的扫描不使用。设置为 `0` 关闭文件级统计信息；设置为负值（如 `-1`）表示不限时，并且也会读取不在内存中的 manifest（用于需要稳定文件级统计信息的测试）。
+- 引入版本: -
+
+### `iceberg_scan_stats_planning_budget_ms`
+
+- 默认值: 500
+- 类型: Long
+- 单位: 毫秒
+- 是否可变: Yes
+- 描述: 一个 Iceberg 扫描为获取文件级统计信息读取表元数据可花费的规划时间（snapshot 的 manifest entry：选中分区的行数并扣除 deletion vector；打开会话变量 `enable_iceberg_column_statistics` 时还包括聚合后的列上下界）。只读取扫描在内存中缓存的 manifest entry：manifest 不在内存中的扫描使用开销更小的估算，因此一张表的第一次查询可能要等查询把其 manifest 缓存后才会用上文件级统计信息。读取前根据要打开的 manifest 数和要解码的 entry 数预估耗时；预估超过预算的扫描使用开销更小的估算（manifest list、ANALYZE 统计信息或默认值），实际收集超过预算的 1.5 倍时放弃。entry 以流式读取，不保留文件列表，不影响扫描的增量 scan range 下发。增量读和带 LIMIT 的扫描不使用。设置为 `0` 关闭文件级统计信息；设置为负值（如 `-1`）表示不限时，并且也会读取不在内存中的 manifest（用于需要稳定文件级统计信息的测试）。该参数优先于 `external_scan_stats_planning_budget_ms`；后者为兼容保留，在本参数保持默认值时仍然生效。
+- 引入版本: -
+
 ### `histogram_batch_insert_buffer_size`
 
 - 默认值: 20971520
@@ -604,7 +707,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: 字节
 - 是否可变: Yes
 - 描述: 直方图统计信息批量插入时缓冲的 SQL 语句最大大小。此参数同时适用于 StarRocks 表和外部表。当缓冲大小将超过此值时，StarRocks 会将多列插入拆分为多个语句。单行大小超过此限制时，该行会单独插入。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### `histogram_buckets_size`
 
@@ -641,6 +744,51 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 是否可变: Yes
 - 描述: 直方图的采样率。
 - 引入版本: -
+
+### `http_request_allow_private_in_allowlist`
+
+- 默认值: false
+- 类型: Boolean
+- 单位: -
+- 是否可变: Yes
+- 描述: `http_request` 函数是否可以访问白名单（`http_request_ip_allowlist` 或 `http_request_host_allowlist_regexp`）中的内网 IP 地址（例如 `10.0.0.0/8` 或 `192.168.0.0/16` 中的地址）。在安全级别 `2` 和 `3` 下生效。
+- 引入版本: v4.2.0
+
+### `http_request_host_allowlist_regexp`
+
+- 默认值: 空字符串
+- 类型: String
+- 单位: -
+- 是否可变: Yes
+- 描述: `http_request` 函数允许访问的主机名的正则表达式，多个表达式用逗号分隔，例如 `api\.example\.com,.*\.trusted\.org`。在安全级别 `3` 下，函数只能访问与其中任一表达式匹配、或 IP 地址在 `http_request_ip_allowlist` 中的主机。
+- 引入版本: v4.2.0
+
+### `http_request_ip_allowlist`
+
+- 默认值: 空字符串
+- 类型: String
+- 单位: -
+- 是否可变: Yes
+- 描述: `http_request` 函数允许访问的 IPv4 地址，多个地址用逗号分隔，例如 `203.0.113.1,198.51.100.10`。每一项都必须是合法的 IPv4 地址，否则设置失败。在安全级别 `3` 下，函数只能访问这些地址以及与 `http_request_host_allowlist_regexp` 匹配的主机。
+- 引入版本: v4.2.0
+
+### `http_request_security_level`
+
+- 默认值: 3
+- 类型: Int
+- 单位: -
+- 是否可变: Yes
+- 描述: `http_request` 函数的 SSRF（服务端请求伪造）防护级别。有效值：`1`（TRUSTED）允许所有请求，包括访问内网 IP 地址的请求。`2`（PUBLIC）拦截内网 IP 地址，允许所有公网主机。`3`（RESTRICTED）只允许访问 `http_request_ip_allowlist` 和 `http_request_host_allowlist_regexp` 设置的白名单中的主机。`4`（PARANOID）拦截所有请求。更多信息，参见 [http_request](../../../sql-reference/sql-functions/scalar-functions/http_request.md#security-configuration)。
+- 引入版本: v4.2.0
+
+### `http_request_ssl_verification_required`
+
+- 默认值: true
+- 类型: Boolean
+- 单位: -
+- 是否可变: Yes
+- 描述: 是否强制 `http_request` 函数校验 SSL 证书和主机名。设为 `true` 时，用户无法关闭校验，调用函数时将 `ssl_verify` 参数设为 `false` 会返回错误响应。
+- 引入版本: v4.2.0
 
 ### `http_slow_request_threshold_ms`
 
@@ -703,7 +851,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: 当设置为 `true` 时，对非主键 OLAP 表（明细表、聚合表、更新表）执行成功的 `DELETE` 后，StarRocks 会在 MySQL OK 包的 `info` 字段中返回一条提示，提醒用户 `DELETE` 会写入删除谓词、在 base compaction 完成前每次查询都需要 merge-on-read，并建议批量按分区删除时改用 `ALTER TABLE ... TRUNCATE PARTITION`。设置为 `false` 可关闭此提示。该提示不会改变 DELETE 的语义或执行流程，只是额外向客户端返回一段 info 字符串。详见 [DELETE](../../../sql-reference/sql-statements/table_bucket_part_index/DELETE.md)。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### `max_create_table_timeout_second`
 
@@ -785,6 +933,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 是否可变: Yes
 - 描述: ScalarOperator 优化可以应用的最大深度。
 - 引入版本: -
+
+### `minmax_n_max_size`
+
+- 默认值: 10000
+- 类型: Int
+- 单位: -
+- 是否可变: Yes
+- 描述: [`min_n` 和 `max_n`](../../../sql-reference/sql-functions/aggregate-functions/min_n_max_n.md) 函数中 `n` 的最大值。指定的 `n` 超过该值时，查询报错。
+- 引入版本: v4.2.0
 
 ### `mv_active_checker_interval_seconds`
 
@@ -904,7 +1061,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: String
 - 单位: -
 - 是否可变: Yes
-- 描述: 自动收集的结束时间。取值范围：`00:00:00` - `23:59:59`。
+- 描述: 自动收集的结束时间。取值范围：`00:00:00` - `23:59:59`。开始时间和结束时间都按秒计算并包含在采集时间段内。例如，结束时间为 `17:00:00` 时，`17:00:00` 这一秒结束前都允许采集。如果开始时间晚于结束时间，则采集时间段跨越午夜。
 - 引入版本: -
 
 ### `statistic_auto_analyze_start_time`
@@ -913,7 +1070,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: String
 - 单位: -
 - 是否可变: Yes
-- 描述: 自动收集的开始时间。取值范围：`00:00:00` - `23:59:59`。
+- 描述: 自动收集的开始时间。取值范围：`00:00:00` - `23:59:59`。开始时间和结束时间都按秒计算并包含在采集时间段内。例如，结束时间为 `17:00:00` 时，`17:00:00` 这一秒结束前都允许采集。如果开始时间晚于结束时间，则采集时间段跨越午夜。
 - 引入版本: -
 
 ### `statistic_auto_collect_ratio`
@@ -959,7 +1116,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: No
 - 描述: 是否为 `CachedStatisticStorage` 持有的统计信息缓存（列、表、分区、直方图、外部表以及多列统计信息缓存）启用统计记录。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### `statistic_collect_interval_sec`
 
@@ -1033,6 +1190,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: SQL 层检查的任务调度的最小允许调度间隔（以秒为单位）。提交任务时，TaskAnalyzer 将调度周期转换为秒，如果周期小于 `task_min_schedule_interval_s`，则以 `ERR_INVALID_PARAMETER` 拒绝提交。这可以防止创建运行过于频繁的任务，并保护调度器免受高频任务的影响。如果调度没有显式开始时间，TaskAnalyzer 会将开始时间设置为当前纪元秒。
 - 引入版本: v3.3.0, v3.4.0, v3.5.0
 
+### `task_runs_dispatch_interval_ms`
+
+- 默认值: 1000
+- 类型: Int
+- 单位: 毫秒
+- 是否可变: Yes
+- 描述: Leader FE 检查正在运行的 TaskRun 是否完成、并启动等待中的 TaskRun 的间隔。可通过 `ADMIN SET FRONTEND CONFIG` 修改，无需重启 FE。新间隔在当前调度周期结束后生效。减小该值可使等待中的 TaskRun 更快启动、完成状态更快更新，但会增加 FE CPU 开销；增大该值可降低开销，但会延迟启动。负值按 `1000` 处理。`0` 按 `1` 处理。
+- 引入版本: -
+
 ### `task_runs_timeout_second`
 
 - 默认值: 4 * 3600
@@ -1043,6 +1209,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 引入版本: -
 
 ## 导入和导出
+
+### `auto_partition_wait_alter_finish_timeout_ms`
+
+- 默认值: 5000
+- 类型: Long
+- 单位: 毫秒
+- 是否可变: Yes
+- 描述: 存算分离集群中，自动创建分区时等待处于 `FINISHED_REWRITING` 状态的 Schema Change 任务完成的最长时间。自动创建分区会取消与其冲突的 Schema Change 任务，但处于 `FINISHED_REWRITING` 状态的任务已完成数据重写，会自行结束，因此自动创建分区会等待其完成。实际等待时间不超过请求超时时间的一半。设为 `0` 表示不等待，自动创建分区会直接失败。
+- 引入版本: v4.2.0
 
 ### `broker_load_default_timeout_second`
 
@@ -1088,7 +1263,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Boolean
 - 单位: -
 - 是否可变: Yes
-- 描述: 是否为云原生表启用 File Bundling 优化。启用此功能 (设置为 `true`) 后，系统会自动捆绑加载、Compaction 或 Publish 操作生成的数据文件，从而降低因频繁访问外部存储系统而产生的 API 成本。您还可以使用 CREATE TABLE 属性 `file_bundling` 在表级别控制此行为。
+- 描述: 是否为云原生表启用 File Bundling 优化。自 v4.2.1 起，该配置也作用于存算分离集群中的异步物化视图。启用此功能 (设置为 `true`) 后，系统会自动捆绑加载、Compaction 或 Publish 操作生成的数据文件，从而降低因频繁访问外部存储系统而产生的 API 成本。您还可以使用 CREATE TABLE 属性 `file_bundling` 在表级别控制此行为，或使用 CREATE MATERIALIZED VIEW 属性 `file_bundling` 在物化视图级别控制此行为。
 - 引入版本: v4.0
 
 ### `enable_pipeline_routine_load`
@@ -1098,7 +1273,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: Routine Load 任务是否在 Pipeline 引擎上执行。启用后，每个任务在其分配的 BE 上本地执行（由该 BE 从 Kafka/Pulsar 消费数据），而非使用旧版非 Pipeline 引擎。设置为 `false`（默认）时，Routine Load 使用旧版执行路径，行为与之前完全一致。请在所有 BE 节点都升级到支持 Pipeline Load 的版本之后再开启;若部分 BE 仍为旧版本,开启后可能导致导入静默提交 0 行(旧版 BE 会忽略 Pipeline 扫描分片)。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### `enable_pipeline_stream_load`
 
@@ -1107,7 +1282,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: 经典同步 Stream Load 是否在 Pipeline 引擎上执行，而非使用旧版非 Pipeline 引擎。设置为 `false`（默认）时，Stream Load 使用旧版执行路径，行为与之前完全一致。（Routine Load 请使用 `enable_pipeline_routine_load`。）请在所有 BE 节点都升级到支持 Pipeline Load 的版本之后再开启;若部分 BE 仍为旧版本,开启后可能导致导入静默提交 0 行(旧版 BE 会忽略 Pipeline 扫描分片)。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### `enable_routine_load_lag_metrics`
 
@@ -1192,6 +1367,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 完成事务期间获取数据库和表锁的默认超时。
 - 引入版本: v4.0.0, v3.5.8
 
+### `history_job_keep_max_num`
+
+- 默认值: 10000
+- 类型: Int
+- 单位: -
+- 是否可变: Yes
+- 描述: FE 内存中保留的已完成或已取消 ALTER 作业的最大数量，这些作业可通过 SHOW ALTER TABLE 查看。schema 变更作业与优化作业共用一个上限，rollup 作业单独计数。超出上限时，按完成时间从早到晚删除作业，即使作业尚未超过 `history_job_keep_max_second` 设定的保留时长。以下两种情况下作业会继续保留，作业数因此可能暂时超过上限：一是正在进行的导入可能还在使用该作业变更前的 schema；二是存算分离集群中仍有集群快照依赖该作业。设为 `0` 或负数表示不限制。
+- 引入版本: -
+
 ### `history_job_keep_max_second`
 
 - 默认值: 7 * 24 * 3600
@@ -1207,7 +1391,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Int
 - 单位: 秒
 - 是否可变: Yes
-- 描述: 用于加载数据的 INSERT INTO 语句的超时时长。
+- 描述: 已弃用。该参数不控制 INSERT 语句的超时时间。请使用会话变量 `insert_timeout`。
 - 引入版本: -
 
 ### `label_clean_interval_second`
@@ -1409,6 +1593,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: Routine Load 作业自动恢复的间隔。
 - 引入版本: -
 
+### `pipe_max_consecutive_failed_task_executions`
+
+- 默认值: 5
+- 类型: Int
+- 单位: -
+- 是否可变: Yes
+- 描述: Pipe 中允许连续失败的任务执行次数上限。连续失败的任务执行次数超过该值时，Pipe 进入 `ERROR` 状态并停止导入，直到手动恢复。失败任务的每次重试都计为一次执行。有任务成功导入文件，或执行 `ALTER PIPE <pipe_name> RESUME`、`ALTER PIPE <pipe_name> { RETRY ALL | RETRY FILE '<file_name>' }` 时，计数清零。失败的任务最多重试 5 次。如果将该参数设置为大于 5 的值，重试后仍然失败的任务会被放弃：其文件被标记为 `ERROR`，可以通过 `RETRY` 重新导入，Pipe 继续导入后续文件。
+- 引入版本: v4.2.1
+
 ### `prepared_transaction_default_timeout_second`
 
 - 默认值: 86400
@@ -1425,7 +1618,25 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: 天
 - 是否可变: Yes
 - 描述: 内部系统表 `_statistics_.rejected_records` 保留的每日分区数。该值会被传递给 `TableKeeper`（下限为 1），并在每次 keeper 调度时被反写到目标表的 `partition_live_number` 属性。当需要将拒绝行历史保留更久（用于审计或更长时间窗口的回放）或存储预算紧张时，可调整此值。该值只影响新建的每日分区及 keeper 的 TTL 对齐，不会使已被清理的分区恢复。
+- 引入版本: v4.2.0
+
+### `routine_load_default_execution_mode`
+
+- 默认值: classic
+- 类型: String
+- 单位: -
+- 是否可变: Yes
+- 描述: 未设置作业属性 `execution_mode` 的新建 Kafka Routine Load 作业所用的执行方式。取值：`coordinated` 和 `classic`。`coordinated` 方式下，作业的每一轮在一个事务中导入有新数据的分区，由多个节点执行、FE 提交；`classic` 方式下，作业的每个任务在一个 BE 上导入部分分区。修改该参数不影响已有作业。该参数出现之前创建的作业按 `classic` 方式运行。
 - 引入版本: -
+
+### `routine_load_max_backoff_interval_second`
+
+- 默认值: 60
+- 类型: Long
+- 单位: 秒
+- 是否可变: Yes
+- 描述: `coordinated` 方式的 Routine Load 作业连续多轮失败后，重试前等待时间的上限。等待时间从 1 秒起随每次失败翻倍，任一轮成功后重新计算。如果失败的轮次都是超时（例如对象存储变慢时），等待时间不超过 1 秒和作业的 `max_consume_duration` 中较长的一个，并且每个超时的轮次会让之后轮次的消费时间减半，直到再有轮次成功。下一轮在这个等待时间和作业的 `load_interval` 中较长的一个过去之后开始。
+- 引入版本: v4.2.1
 
 ### `routine_load_task_consume_second`
 

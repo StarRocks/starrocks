@@ -43,6 +43,8 @@
 #include "base/failpoint/fail_point.h"
 #include "base/hash/crc32c.h"
 #include "base/string/slice.h"
+#include "base/testutil/sync_point.h"
+#include "base/time/time.h"
 #include "base/utility/defer_op.h"
 #include "column/column_access_path.h"
 #include "column/flat_json/json_flat_path.h"
@@ -247,13 +249,30 @@ Segment::~Segment() {
     MEM_TRACKER_SAFE_RELEASE(RuntimeEnv::GetInstance()->short_key_index_mem_tracker(), _short_key_index_mem_usage());
 }
 
+// Adds what |file| has read to |stats|, under the fields SegmentIterator::_update_stats fills for the column files.
+static void add_read_file_io_stats(const RandomAccessFile& file, OlapReaderStatistics* stats) {
+    const auto io = file.get_io_stats_snapshot();
+    stats->compressed_bytes_read_local_disk += io.bytes_read_local_disk;
+    stats->compressed_bytes_read_remote += io.bytes_read_remote;
+    stats->compressed_bytes_read += io.bytes_read_local_disk + io.bytes_read_remote;
+    stats->io_count_local_disk += io.io_count_local_disk;
+    stats->io_count_remote += io.io_count_remote;
+    stats->io_count += io.io_count_local_disk + io.io_count_remote;
+    stats->io_ns_read_local_disk += io.io_ns_read_local_disk;
+    stats->io_ns_remote += io.io_ns_read_remote;
+    stats->remote_io_queue_wait_ns += io.remote_queue_wait_ns;
+    stats->remote_io_fill_wait_ns += io.remote_fill_wait_ns;
+    stats->remote_io_fill_joins += io.remote_fill_joins;
+}
+
 Status Segment::open(size_t* footer_length_hint, const FooterPointerPB* partial_rowset_footer,
-                     const LakeIOOptions& lake_io_opts) {
+                     const LakeIOOptions& lake_io_opts, OlapReaderStatistics* stats) {
     if (invoked(_open_once)) {
         return Status::OK();
     }
 
-    auto res = success_once(_open_once, [&] { return _open(footer_length_hint, partial_rowset_footer, lake_io_opts); });
+    auto res = success_once(_open_once,
+                            [&] { return _open(footer_length_hint, partial_rowset_footer, lake_io_opts, stats); });
     if (res.status().is_not_found()) {
         StorageMetrics::instance()->segment_file_not_found_total.increment(1);
     }
@@ -267,10 +286,11 @@ Status Segment::open(size_t* footer_length_hint, const FooterPointerPB* partial_
 }
 
 Status Segment::_open(size_t* footer_length_hint, const FooterPointerPB* partial_rowset_footer,
-                      const LakeIOOptions& lake_io_opts) {
+                      const LakeIOOptions& lake_io_opts, OlapReaderStatistics* stats) {
     SegmentFooterPB footer;
     RandomAccessFileOptions opts{.skip_fill_local_cache = !lake_io_opts.fill_data_cache,
                                  .buffer_size = lake_io_opts.buffer_size};
+    opts.remote_read = lake_io_opts.remote_read;
 
     if (!_segment_file_info.encryption_meta.empty()) {
         ASSIGN_OR_RETURN(auto info, KeyCache::instance().unwrap_encryption_meta(_segment_file_info.encryption_meta));
@@ -278,8 +298,28 @@ Status Segment::_open(size_t* footer_length_hint, const FooterPointerPB* partial
         _encryption_info = std::make_unique<FileEncryptionInfo>(opts.encryption_info);
     }
 
+#ifdef BE_TEST
+    {
+        // Lets a test check which cache options a given file's footer read was opened with.
+        std::pair<const std::string*, const RandomAccessFileOptions*> path_and_opts{&_segment_file_info.path, &opts};
+        TEST_SYNC_POINT_CALLBACK("Segment::_open:footer_file_options", &path_and_opts);
+    }
+#endif
     ASSIGN_OR_RETURN(auto read_file, _fs->new_random_access_file_with_bundling(opts, _segment_file_info));
-    RETURN_IF_ERROR(Segment::parse_segment_footer(read_file.get(), &footer, footer_length_hint, partial_rowset_footer));
+    {
+        const int64_t footer_start_ns = stats != nullptr ? MonotonicNanos() : 0;
+        DeferOp record_footer_reads([&] {
+            if (stats != nullptr) {
+                stats->io_ns += MonotonicNanos() - footer_start_ns;
+                add_read_file_io_stats(*read_file, stats);
+            }
+        });
+        RETURN_IF_ERROR(
+                Segment::parse_segment_footer(read_file.get(), &footer, footer_length_hint, partial_rowset_footer));
+    }
+    if (stats != nullptr) {
+        stats->segments_opened++;
+    }
     RETURN_IF_ERROR(_create_column_readers(&footer));
     _num_rows = footer.num_rows();
     _short_key_index_page = PagePointer(footer.short_key_index_page());
@@ -339,6 +379,7 @@ struct SegmentZoneMapPruner {
 };
 
 Status Segment::_prune_by_segment_zone_map(const SegmentReadOptions& read_options) {
+    SCOPED_RAW_TIMER(&read_options.stats->segment_zone_map_filter_ns);
     const auto pruned = config::enable_index_segment_level_zonemap_filter &&
                         read_options.pred_tree_for_zone_map.visit(SegmentZoneMapPruner{this, read_options});
     if (pruned) {
@@ -389,11 +430,11 @@ Status Segment::new_inverted_index_iterator(uint32_t ucid, InvertedIndexIterator
     return Status::OK();
 }
 
-Status Segment::load_index(const LakeIOOptions& lake_io_opts) {
+Status Segment::load_index(const LakeIOOptions& lake_io_opts, OlapReaderStatistics* stats) {
     auto res = success_once(_load_index_once, [&] {
         SCOPED_THREAD_LOCAL_CHECK_MEM_LIMIT_SETTER(false);
 
-        Status st = _load_index(lake_io_opts);
+        Status st = _load_index(lake_io_opts, stats);
         if (st.ok()) {
             const auto index_mem_usage = _short_key_index_mem_usage();
             MEM_TRACKER_SAFE_CONSUME(RuntimeEnv::GetInstance()->short_key_index_mem_tracker(), index_mem_usage);
@@ -412,6 +453,7 @@ StatusOr<std::unique_ptr<RandomAccessFile>> Segment::new_segment_read_file(const
     // the right offset on bundled/encrypted segments. Don't cache into _encryption_info here (OnceFlag owns it).
     RandomAccessFileOptions file_opts{.skip_fill_local_cache = !lake_io_opts.fill_data_cache,
                                       .buffer_size = lake_io_opts.buffer_size};
+    file_opts.remote_read = lake_io_opts.remote_read;
     if (_encryption_info) {
         file_opts.encryption_info = *_encryption_info;
     } else if (!_segment_file_info.encryption_meta.empty()) {
@@ -421,10 +463,12 @@ StatusOr<std::unique_ptr<RandomAccessFile>> Segment::new_segment_read_file(const
     return _fs->new_random_access_file_with_bundling(file_opts, _segment_file_info);
 }
 
-Status Segment::_load_index(const LakeIOOptions& lake_io_opts) {
+Status Segment::_load_index(const LakeIOOptions& lake_io_opts, OlapReaderStatistics* stats) {
+    TEST_SYNC_POINT_CALLBACK("Segment::_load_index", const_cast<std::string*>(&_segment_file_info.path));
     // read and parse short key index page
     RandomAccessFileOptions file_opts{.skip_fill_local_cache = !lake_io_opts.fill_data_cache,
                                       .buffer_size = lake_io_opts.buffer_size};
+    file_opts.remote_read = lake_io_opts.remote_read;
     if (_encryption_info) {
         file_opts.encryption_info = *_encryption_info;
     } else if (!_segment_file_info.encryption_meta.empty()) {
@@ -440,10 +484,11 @@ Status Segment::_load_index(const LakeIOOptions& lake_io_opts) {
     opts.page_pointer = _short_key_index_page;
     opts.codec = nullptr; // short key index page uses NO_COMPRESSION for now
     OlapReaderStatistics tmp_stats;
-    opts.stats = &tmp_stats;
+    opts.stats = stats != nullptr ? stats : &tmp_stats;
 
     Slice body;
     PageFooterPB footer;
+    DeferOp record_index_reads([&] { add_read_file_io_stats(*read_file, opts.stats); });
     RETURN_IF_ERROR(PageIO::read_and_decompress_page(opts, &_sk_index_handle, &body, &footer));
 
     DCHECK_EQ(footer.type(), SHORT_KEY_PAGE);
@@ -476,7 +521,12 @@ Status Segment::_create_column_readers(SegmentFooterPB* footer) {
         if (!res.ok()) {
             return res.status();
         }
-        _column_readers.emplace(column.unique_id(), std::move(res).value());
+        auto [it, inserted] = _column_readers.emplace(column.unique_id(), std::move(res).value());
+        if (inserted) {
+            // From here on the reader reports every change of its mem_usage() through
+            // add_column_reader_mem_usage(), so this is the only time it is measured whole.
+            add_column_reader_mem_usage(static_cast<int64_t>(it->second->mem_usage()));
+        }
     }
     return Status::OK();
 }
@@ -538,8 +588,7 @@ StatusOr<std::unique_ptr<ColumnIterator>> Segment::new_column_iterator_or_defaul
         } else {
             auto nullable = _column_readers[id]->is_nullable();
             auto source_type = TypeDescriptor::from_logical_type(_column_readers[id]->column_type());
-            auto target_type = TypeDescriptor::from_logical_type(column.type(), column.length(), column.precision(),
-                                                                 column.scale());
+            auto target_type = TypeDescriptor::from_logical_type(column.type(), column.precision(), column.scale());
             return std::make_unique<CastColumnIterator>(std::move(source_iter), source_type, target_type, nullable);
         }
     }
@@ -592,9 +641,14 @@ StatusOr<ColumnIteratorUPtr> Segment::_new_extended_column_iterator(const Tablet
     // Check if it's a sub-column of FlatJSON
     // case 1: it's not a FlatJSON
     // case 2: it's a FlatJSON, but it's not a flatten column in the FlatJSON
+    // Only the user paths are matched by name here. The internal "nulls" and "remain" sub-columns
+    // share this list, and a user JSON key may legitimately be called "nulls" or "remain" -- matching
+    // those by name reads the null flags, or the whole remain object, in place of the user's value.
     auto sub_readers = _column_readers[source_id]->sub_readers();
+    auto [user_sub_begin, user_sub_end] = _column_readers[source_id]->user_sub_reader_range();
     if (sub_readers) {
-        for (auto& sub_reader : *sub_readers) {
+        for (size_t i = user_sub_begin; i < user_sub_end; ++i) {
+            auto& sub_reader = (*sub_readers)[i];
             if (field_name == sub_reader->name()) {
                 auto source_iter = std::make_unique<ScalarColumnIterator>(sub_reader.get());
                 LogicalType reader_type = sub_reader.get()->column_type();
@@ -607,10 +661,13 @@ StatusOr<ColumnIteratorUPtr> Segment::_new_extended_column_iterator(const Tablet
                 } else {
                     auto nullable = sub_reader->is_nullable();
                     auto source_type = TypeDescriptor::from_logical_type(reader_type);
-                    auto target_type = TypeDescriptor::from_logical_type(column.type(), column.length(),
-                                                                         column.precision(), column.scale());
+                    auto target_type =
+                            TypeDescriptor::from_logical_type(column.type(), column.precision(), column.scale());
+                    // A JSON target (json_query over the path) must get the stored JSON value back, not
+                    // a cast of it: a VARCHAR sub-column holds JSON strings, and casting one that reads
+                    // like JSON text would turn it into an object or array.
                     return std::make_unique<CastColumnIterator>(std::move(source_iter), source_type, target_type,
-                                                                nullable);
+                                                                nullable, /*flat_json_source=*/true);
                 }
             }
         }
@@ -632,14 +689,55 @@ StatusOr<ColumnIteratorUPtr> Segment::_new_extended_column_iterator(const Tablet
     bool has_flatten_descendant = false;
     if (sub_readers) {
         const std::string prefix = std::string(field_name) + ".";
-        for (auto& sub_reader : *sub_readers) {
-            if (std::string_view(sub_reader->name()).starts_with(prefix)) {
+        for (size_t i = user_sub_begin; i < user_sub_end; ++i) {
+            if (std::string_view((*sub_readers)[i]->name()).starts_with(prefix)) {
                 has_flatten_descendant = true;
                 break;
             }
         }
     }
-    if (column_reader->is_flat_json() && !may_contains && !has_flatten_descendant) {
+    // The opposite shape: an ANCESTOR of the requested path is itself stored as a JSON sub-column
+    // (e.g. sub-column "a" of type JSON while "a.b.d" is asked for). The flattener stores a node as
+    // a JSON sub-column whenever the node carries both object and scalar values in the segment
+    // (JsonPathDeriver::_dfs_finalize), so one row with `{"a": 1}` alongside rows with
+    // `{"a":{"b":{"d":2}}}` -- or a compaction that merges segments of differing shapes -- collapses
+    // the whole subtree into the "a" sub-column. Its descendants then live INSIDE that sub-column,
+    // not in remain, so the remain bloom filter (which only ever learns the direct children of the
+    // collapsed node) misses the leaf name and the field is wrongly reported as absent. The value is
+    // intact on disk and HyperJsonTransformer already knows how to flatten a target out of a shorter
+    // source path, so hand the read to the iterator below instead of short-circuiting to NULL.
+    bool has_json_ancestor_subcolumn = false;
+    if (sub_readers) {
+        // Walk the requested path level by level so the comparison lands on path-segment boundaries:
+        // "a" must not be taken as an ancestor of "ab" or of "a.b" spelled as the single quoted key
+        // `"a.b"`. A flat sub-column name is always a '.'-join of separator-free keys (a key carrying
+        // the separator is never extracted, see JsonPathDeriver::_dfs_finalize), so once a level key
+        // contains a '.', neither it nor anything below it can name one.
+        std::string ancestor;
+        std::string_view rest = field_name;
+        while (!has_json_ancestor_subcolumn) {
+            auto [key, next] = JsonFlatPath::split_path(rest);
+            if (next.empty() || key.find('.') != std::string_view::npos) {
+                // `key` is the requested leaf itself (not an ancestor), or is unaddressable
+                break;
+            }
+            if (!ancestor.empty()) {
+                ancestor.push_back('.');
+            }
+            ancestor.append(key);
+            for (size_t i = user_sub_begin; i < user_sub_end; ++i) {
+                const auto& sub_reader = (*sub_readers)[i];
+                // Only a JSON ancestor can still hold the descendant. A scalar one (every row's "a"
+                // is a number) genuinely has no "a.b.d", and NULL is the right answer for it.
+                if (sub_reader->column_type() == TYPE_JSON && sub_reader->name() == ancestor) {
+                    has_json_ancestor_subcolumn = true;
+                    break;
+                }
+            }
+            rest = next;
+        }
+    }
+    if (column_reader->is_flat_json() && !may_contains && !has_flatten_descendant && !has_json_ancestor_subcolumn) {
         // create an iterator always return NULL for fields that don't exist in this segment
         auto default_null_iter = std::make_unique<DefaultValueColumnIterator>(false, "", true, get_type_info(column),
                                                                               column.length(), num_rows());
@@ -665,8 +763,7 @@ StatusOr<std::unique_ptr<ColumnIterator>> Segment::new_column_iterator(const Tab
         } else {
             auto nullable = iter->second->is_nullable();
             auto source_type = TypeDescriptor::from_logical_type(iter->second->column_type());
-            auto target_type = TypeDescriptor::from_logical_type(column.type(), column.length(), column.precision(),
-                                                                 column.scale());
+            auto target_type = TypeDescriptor::from_logical_type(column.type(), column.precision(), column.scale());
             return std::make_unique<CastColumnIterator>(std::move(source_iter), source_type, target_type, nullable);
         }
     } else {
@@ -689,7 +786,9 @@ Status Segment::new_bitmap_index_iterator(ColumnUID id, const IndexReadOptions& 
 }
 
 StatusOr<std::shared_ptr<Segment>> Segment::new_dcg_segment(const DeltaColumnGroup& dcg, uint32_t idx,
-                                                            const TabletSchemaCSPtr& read_tablet_schema) {
+                                                            const TabletSchemaCSPtr& read_tablet_schema,
+                                                            const LakeIOOptions& lake_io_opts,
+                                                            OlapReaderStatistics* stats) {
     std::shared_ptr<TabletSchema> tablet_schema;
     if (read_tablet_schema != nullptr) {
         tablet_schema = TabletSchema::create_with_uid(read_tablet_schema, dcg.column_ids()[idx]);
@@ -706,7 +805,9 @@ StatusOr<std::shared_ptr<Segment>> Segment::new_dcg_segment(const DeltaColumnGro
     if (idx < dcg.encryption_metas().size()) {
         info.encryption_meta = dcg.encryption_metas()[idx];
     }
-    return Segment::open(_fs, info, 0, tablet_schema, nullptr);
+    auto segment = std::make_shared<Segment>(_fs, std::move(info), 0, std::move(tablet_schema), nullptr);
+    RETURN_IF_ERROR(segment->open(nullptr, nullptr, lake_io_opts, stats));
+    return segment;
 }
 
 Status Segment::get_short_key_index(std::vector<std::string>* sk_index_values) {
@@ -719,12 +820,11 @@ Status Segment::get_short_key_index(std::vector<std::string>* sk_index_values) {
 }
 
 size_t Segment::_column_index_mem_usage() const {
-    size_t size = 0;
-    for (auto& r : _column_readers) {
-        auto& reader = r.second;
-        size += reader->mem_usage();
-    }
-    return size;
+    // Kept current by the column readers instead of walked: a walk costs one call per column, and
+    // mem_usage() runs every time an iterator init loads an index of this segment (in a vertical
+    // compaction, once per column group and segment) and every time a compaction re-measures its held
+    // input segments.
+    return static_cast<size_t>(std::max<int64_t>(0, _column_readers_mem_usage.load(std::memory_order_relaxed)));
 }
 
 void Segment::turn_off_batch_update_cache_size() {
@@ -739,7 +839,7 @@ void Segment::turn_off_batch_update_cache_size() {
                 // a path-only key would miss for bundled slices (non-zero bundle_file_offset) and
                 // their cache entries would never get the post-open memory cost, defeating
                 // metacache capacity control.
-                _tablet_manager->update_segment_cache_size(_segment_file_info.cache_key(), mem_cost, this);
+                _tablet_manager->update_segment_cache_size(_segment_file_info, mem_cost, this);
             }
         }
     }
@@ -750,7 +850,7 @@ void Segment::update_cache_size() {
         // could be race condition on this `_batch_on_flags_counter` check, but it is ok to be inaccurate in such case.
         if (_batch_on_flags_counter.load(std::memory_order_relaxed) == 0) {
             auto mem_cost = mem_usage();
-            _tablet_manager->update_segment_cache_size(_segment_file_info.cache_key(), mem_cost, this);
+            _tablet_manager->update_segment_cache_size(_segment_file_info, mem_cost, this);
         } else {
             // under batch mode, only increase the _dirty_cache_counter
             _dirty_cache_counter.fetch_add(1, std::memory_order_relaxed);
