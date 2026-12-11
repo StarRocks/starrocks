@@ -153,6 +153,36 @@ select count(*), min(id), max(id) from prune where get_variant_string(v, '$.s') 
 select count(*), min(id), max(id) from prune where get_variant_string(v, '$.s') in ('s000005', 's000010');
 select count(*), min(id), max(id) from prune where get_variant_string(v, '$.s') like 's0029%';
 
+-- LIKE patterns: with a literal prefix (restated as a range on the row group statistics), the escape forms and a
+-- leading wildcard. Each pattern also runs behind concat(), which is not restated, with the same answer.
+-- a prefix inside the first two row groups
+select count(*), min(id), max(id) from prune where get_variant_string(v, '$.s') like 's000%';
+select count(*), min(id), max(id) from prune where concat(get_variant_string(v, '$.s'), '') like 's000%';
+-- a prefix that three row groups overlap
+select count(*), min(id), max(id) from prune where get_variant_string(v, '$.s') like 's001%';
+select count(*), min(id), max(id) from prune where concat(get_variant_string(v, '$.s'), '') like 's001%';
+-- a prefix that every row group overlaps
+select count(*), min(id), max(id) from prune where get_variant_string(v, '$.s') like 's0%';
+select count(*), min(id), max(id) from prune where concat(get_variant_string(v, '$.s'), '') like 's0%';
+-- no wildcard: the value itself
+select count(*), min(id), max(id) from prune where get_variant_string(v, '$.s') like 's002999';
+select count(*), min(id), max(id) from prune where concat(get_variant_string(v, '$.s'), '') like 's002999';
+-- a single-character wildcard after the prefix
+select count(*), min(id), max(id) from prune where get_variant_string(v, '$.s') like 's00299_';
+select count(*), min(id), max(id) from prune where concat(get_variant_string(v, '$.s'), '') like 's00299_';
+-- an escaped percent sign: the prefix is 's0029%', which no value has
+select count(*), min(id), max(id) from prune where get_variant_string(v, '$.s') like 's0029\\%';
+select count(*), min(id), max(id) from prune where concat(get_variant_string(v, '$.s'), '') like 's0029\\%';
+-- a prefix after every value
+select count(*), min(id), max(id) from prune where get_variant_string(v, '$.s') like 'x%';
+select count(*), min(id), max(id) from prune where concat(get_variant_string(v, '$.s'), '') like 'x%';
+-- a leading wildcard: no prefix, every row group is read
+select count(*), min(id), max(id) from prune where get_variant_string(v, '$.s') like '%99';
+select count(*), min(id), max(id) from prune where concat(get_variant_string(v, '$.s'), '') like '%99';
+-- a dangling escape is dropped by the LIKE, so it matches s002999
+select count(*), min(id), max(id) from prune where get_variant_string(v, '$.s') like 's002999\\';
+select count(*), min(id), max(id) from prune where concat(get_variant_string(v, '$.s'), '') like 's002999\\';
+
 select count(*), sum(get_variant_int(v, '$.n')) from prune where get_variant_int(v, '$.n') = 1234;
 select count(*), sum(get_variant_int(v, '$.n')) from prune where get_variant_int(v, '$.n') in (5, 2990);
 select count(*), min(id), max(id) from prune where get_variant_int(v, '$.n') between 1200 and 1210;

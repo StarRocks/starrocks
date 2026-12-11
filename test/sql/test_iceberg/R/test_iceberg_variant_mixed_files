@@ -422,6 +422,78 @@ select count(*), min(id), max(id) from prune where get_variant_string(v, '$.s') 
 -- result:
 100	2900	2999
 -- !result
+select count(*), min(id), max(id) from prune where get_variant_string(v, '$.s') like 's000%';
+-- result:
+1000	0	999
+-- !result
+select count(*), min(id), max(id) from prune where concat(get_variant_string(v, '$.s'), '') like 's000%';
+-- result:
+1000	0	999
+-- !result
+select count(*), min(id), max(id) from prune where get_variant_string(v, '$.s') like 's001%';
+-- result:
+1000	1000	1999
+-- !result
+select count(*), min(id), max(id) from prune where concat(get_variant_string(v, '$.s'), '') like 's001%';
+-- result:
+1000	1000	1999
+-- !result
+select count(*), min(id), max(id) from prune where get_variant_string(v, '$.s') like 's0%';
+-- result:
+3000	0	2999
+-- !result
+select count(*), min(id), max(id) from prune where concat(get_variant_string(v, '$.s'), '') like 's0%';
+-- result:
+3000	0	2999
+-- !result
+select count(*), min(id), max(id) from prune where get_variant_string(v, '$.s') like 's002999';
+-- result:
+1	2999	2999
+-- !result
+select count(*), min(id), max(id) from prune where concat(get_variant_string(v, '$.s'), '') like 's002999';
+-- result:
+1	2999	2999
+-- !result
+select count(*), min(id), max(id) from prune where get_variant_string(v, '$.s') like 's00299_';
+-- result:
+10	2990	2999
+-- !result
+select count(*), min(id), max(id) from prune where concat(get_variant_string(v, '$.s'), '') like 's00299_';
+-- result:
+10	2990	2999
+-- !result
+select count(*), min(id), max(id) from prune where get_variant_string(v, '$.s') like 's0029\\%';
+-- result:
+0	None	None
+-- !result
+select count(*), min(id), max(id) from prune where concat(get_variant_string(v, '$.s'), '') like 's0029\\%';
+-- result:
+0	None	None
+-- !result
+select count(*), min(id), max(id) from prune where get_variant_string(v, '$.s') like 'x%';
+-- result:
+0	None	None
+-- !result
+select count(*), min(id), max(id) from prune where concat(get_variant_string(v, '$.s'), '') like 'x%';
+-- result:
+0	None	None
+-- !result
+select count(*), min(id), max(id) from prune where get_variant_string(v, '$.s') like '%99';
+-- result:
+30	99	2999
+-- !result
+select count(*), min(id), max(id) from prune where concat(get_variant_string(v, '$.s'), '') like '%99';
+-- result:
+30	99	2999
+-- !result
+select count(*), min(id), max(id) from prune where get_variant_string(v, '$.s') like 's002999\\';
+-- result:
+1	2999	2999
+-- !result
+select count(*), min(id), max(id) from prune where concat(get_variant_string(v, '$.s'), '') like 's002999\\';
+-- result:
+1	2999	2999
+-- !result
 select count(*), sum(get_variant_int(v, '$.n')) from prune where get_variant_int(v, '$.n') = 1234;
 -- result:
 1	1234
