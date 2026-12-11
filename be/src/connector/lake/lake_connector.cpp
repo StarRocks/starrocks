@@ -1626,6 +1626,7 @@ void LakeDataSource::_init_gin_counters() {
             ADD_CHILD_COUNTER(_runtime_profile, "GinNGramFilteredDictNum", TUnit::UNIT, gin_filter_name);
     _gin_predicate_dict_filtered_counter =
             ADD_CHILD_COUNTER(_runtime_profile, "GinPredicateFilteredDictNum", TUnit::UNIT, gin_filter_name);
+    _gin_skipped_counter = ADD_CHILD_COUNTER(_runtime_profile, "GinSkippedNum", TUnit::UNIT, gin_filter_name);
 }
 
 void LakeDataSource::_init_prepared_split_counters() {
@@ -2156,6 +2157,7 @@ void LakeDataSource::_update_gin_counters(const OlapReaderStatistics& reader_sta
     COUNTER_UPDATE(_gin_ngram_dict_counter, reader_stats.gin_ngram_dict_count);
     COUNTER_UPDATE(_gin_ngram_dict_filtered_counter, reader_stats.gin_ngram_dict_filtered);
     COUNTER_UPDATE(_gin_predicate_dict_filtered_counter, reader_stats.gin_predicate_dict_filtered);
+    COUNTER_UPDATE(_gin_skipped_counter, reader_stats.gin_skipped_lookups);
 }
 
 // ================================

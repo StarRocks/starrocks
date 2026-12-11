@@ -1,0 +1,161 @@
+-- name: test_gin_like_cost_check_${uuid0} @sequential
+CREATE DATABASE test_gin_like_cost_check_${uuid0};
+-- result:
+-- !result
+USE test_gin_like_cost_check_${uuid0};
+-- result:
+-- !result
+CREATE TABLE `t_gin_like_cost` (
+  `id` bigint NOT NULL,
+  `v`  varchar(255) NULL,
+  INDEX gin_v (`v`) USING GIN ("imp_lib" = "builtin", "parser" = "none", "dict_gram_num" = "3")
+) ENGINE=OLAP
+DUPLICATE KEY(`id`)
+DISTRIBUTED BY HASH(`id`) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t_gin_like_cost
+SELECT g, CASE WHEN g % 10 < 6 THEN concat('common prefix ', g, ' tail')
+               WHEN g % 10 < 8 THEN 'repeated value'
+               WHEN g % 10 = 8 THEN concat('rare ', g % 7)
+               ELSE NULL END
+FROM TABLE(generate_series(1, 2000)) AS s(g);
+-- result:
+-- !result
+SET low_cardinality_optimize_v2 = false;
+-- result:
+-- !result
+SET cbo_enable_low_cardinality_optimize = false;
+-- result:
+-- !result
+SET enable_profile = true;
+-- result:
+-- !result
+SET enable_async_profile = false;
+-- result:
+-- !result
+shell: ${mysql_cmd} -Ne "select value from information_schema.be_configs where name = 'gin_like_max_dict_entries_ratio' limit 1" > /tmp/test_gin_like_cost_check_${uuid0}.ratio && echo saved
+-- result:
+0
+saved
+-- !result
+update information_schema.be_configs set value = '0' where name = 'gin_like_max_dict_entries_ratio';
+-- result:
+-- !result
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%common%';
+-- result:
+1200	1199000
+-- !result
+SELECT CAST(regexp_extract(get_query_profile(last_query_id()), 'GinSkippedNum: ([0-9]+)', 1) AS BIGINT) > 0;
+-- result:
+1
+-- !result
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE 'common%';
+-- result:
+1200	1199000
+-- !result
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%tail';
+-- result:
+1200	1199000
+-- !result
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v NOT LIKE '%common%';
+-- result:
+600	601200
+-- !result
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%rare%';
+-- result:
+200	200600
+-- !result
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%%';
+-- result:
+1800	1800200
+-- !result
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v MATCH '%common%';
+-- result:
+1200	1199000
+-- !result
+update information_schema.be_configs set value = '-1' where name = 'gin_like_max_dict_entries_ratio';
+-- result:
+-- !result
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%common%';
+-- result:
+1200	1199000
+-- !result
+SELECT CAST(regexp_extract(get_query_profile(last_query_id()), 'GinSkippedNum: ([0-9]+)', 1) AS BIGINT) = 0;
+-- result:
+1
+-- !result
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE 'common%';
+-- result:
+1200	1199000
+-- !result
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%tail';
+-- result:
+1200	1199000
+-- !result
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v NOT LIKE '%common%';
+-- result:
+600	601200
+-- !result
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%rare%';
+-- result:
+200	200600
+-- !result
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%%';
+-- result:
+1800	1800200
+-- !result
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v MATCH '%common%';
+-- result:
+1200	1199000
+-- !result
+update information_schema.be_configs set value = '0.01' where name = 'gin_like_max_dict_entries_ratio';
+-- result:
+-- !result
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%common%';
+-- result:
+1200	1199000
+-- !result
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%rare%';
+-- result:
+200	200600
+-- !result
+shell: ${mysql_cmd} -e "update information_schema.be_configs set value = '$(cat /tmp/test_gin_like_cost_check_${uuid0}.ratio)' where name = 'gin_like_max_dict_entries_ratio'" && rm -f /tmp/test_gin_like_cost_check_${uuid0}.ratio && echo restored
+-- result:
+0
+restored
+-- !result
+SET enable_gin_filter = false;
+-- result:
+-- !result
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%common%';
+-- result:
+1200	1199000
+-- !result
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE 'common%';
+-- result:
+1200	1199000
+-- !result
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%tail';
+-- result:
+1200	1199000
+-- !result
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v NOT LIKE '%common%';
+-- result:
+600	601200
+-- !result
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%rare%';
+-- result:
+200	200600
+-- !result
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%%';
+-- result:
+1800	1800200
+-- !result
+SET enable_gin_filter = true;
+-- result:
+-- !result
+DROP DATABASE test_gin_like_cost_check_${uuid0};
+-- result:
+-- !result

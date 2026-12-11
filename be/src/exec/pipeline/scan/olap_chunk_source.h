@@ -168,6 +168,7 @@ private:
     RuntimeProfile::Counter* _gin_ngram_dict_counter = nullptr;
     RuntimeProfile::Counter* _gin_ngram_dict_filtered_counter = nullptr;
     RuntimeProfile::Counter* _gin_predicate_dict_filtered_counter = nullptr;
+    RuntimeProfile::Counter* _gin_skipped_counter = nullptr;
 
     // Rows after skip key filter
     RuntimeProfile::Counter* _rows_after_sk_filtered_counter = nullptr;

@@ -327,8 +327,9 @@ Status ColumnExprPredicate::try_to_rewrite_for_zone_map_filter(starrocks::Object
 
     return Status::OK();
 }
-StatusOr<std::optional<roaring::Roaring>> ColumnExprPredicate::read_inverted_index(
-        const std::string_view column_name, InvertedIndexIterator* iterator) const {
+StatusOr<std::optional<roaring::Roaring>> ColumnExprPredicate::read_inverted_index(const std::string_view column_name,
+                                                                                   InvertedIndexIterator* iterator,
+                                                                                   size_t rows_to_scan) const {
 #ifndef __APPLE__
     // Only support simple (NOT) LIKE/MATCH predicate for now
     // Root must be (NOT) LIKE/MATCH, and left child must be ColumnRef, which satisfy simple (NOT) LIKE/MATCH predicate
@@ -394,10 +395,15 @@ StatusOr<std::optional<roaring::Roaring>> ColumnExprPredicate::read_inverted_ind
     InvertedIndexQueryType query_type = *query_type_opt;
 
     roaring::Roaring roaring;
-    Status st = iterator->read_from_inverted_index(column_name, &padded_value, query_type, &roaring);
+    // The scan can evaluate LIKE without the index, so the index may decline a lookup that would cost more than
+    // scanning the rows left in the range. MATCH is not checked: the index is its fast path, and evaluating it row
+    // by row (tokenizing every value) is only a fallback for what the index cannot answer.
+    Status st = valid_like ? iterator->try_read_from_inverted_index(column_name, &padded_value, query_type,
+                                                                    rows_to_scan, &roaring)
+                           : iterator->read_from_inverted_index(column_name, &padded_value, query_type, &roaring);
     if (st.is_not_supported() && valid_match) {
-        // MATCH cannot be evaluated without the index, so the query fails: keep the reason in the log (the caller
-        // logs other errors).
+        // Without the index a MATCH is evaluated row by row, which is much slower, or fails if it carries no index
+        // properties: keep the reason in the log (the caller logs other errors).
         LOG(WARNING) << "Inverted index cannot answer MATCH on column " << column_name << ": " << st;
     }
     RETURN_IF_ERROR(st);
@@ -410,10 +416,14 @@ StatusOr<std::optional<roaring::Roaring>> ColumnExprPredicate::read_inverted_ind
 Status ColumnExprPredicate::seek_inverted_index(const std::string& column_name, InvertedIndexIterator* iterator,
                                                 roaring::Roaring* row_bitmap) const {
 #ifndef __APPLE__
+    if (row_bitmap->isEmpty()) {
+        // an earlier predicate left no rows: nothing to look up
+        return Status::OK();
+    }
     bool with_not = _expr_ctxs[0]->root()->node_type() == TExprNodeType::COMPOUND_PRED &&
                     _expr_ctxs[0]->root()->op() == TExprOpcode::COMPOUND_NOT;
 
-    ASSIGN_OR_RETURN(auto roaring_opt, read_inverted_index(column_name, iterator));
+    ASSIGN_OR_RETURN(auto roaring_opt, read_inverted_index(column_name, iterator, row_bitmap->cardinality()));
 
     // nullopt means an empty match string, which matches no rows. Fall through
     // with an empty posting set so the shared logic below produces the right

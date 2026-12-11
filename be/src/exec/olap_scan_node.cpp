@@ -648,6 +648,7 @@ void OlapScanNode::_init_counter(RuntimeState* state) {
             ADD_CHILD_COUNTER(_runtime_profile, "GinNGramFilteredDictNum", TUnit::UNIT, gin_filter_name);
     _gin_predicate_dict_filtered_counter =
             ADD_CHILD_COUNTER(_runtime_profile, "GinPredicateFilteredDictNum", TUnit::UNIT, gin_filter_name);
+    _gin_skipped_counter = ADD_CHILD_COUNTER(_runtime_profile, "GinSkippedNum", TUnit::UNIT, gin_filter_name);
 
     const std::string vector_index_name = "VectorIndex";
     const std::string vector_index_load_name = "VectorIndexLoad";

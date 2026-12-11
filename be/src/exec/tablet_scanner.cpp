@@ -414,6 +414,7 @@ void TabletScanner::update_counter() {
     COUNTER_UPDATE(_parent->_gin_ngram_dict_counter, _reader->stats().gin_ngram_dict_count);
     COUNTER_UPDATE(_parent->_gin_ngram_dict_filtered_counter, _reader->stats().gin_ngram_dict_filtered);
     COUNTER_UPDATE(_parent->_gin_predicate_dict_filtered_counter, _reader->stats().gin_predicate_dict_filtered);
+    COUNTER_UPDATE(_parent->_gin_skipped_counter, _reader->stats().gin_skipped_lookups);
 
     COUNTER_UPDATE(_parent->_rowsets_read_count, _reader->stats().rowsets_read_count);
     COUNTER_UPDATE(_parent->_segments_read_count, _reader->stats().segments_read_count);
