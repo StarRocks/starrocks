@@ -16,6 +16,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <variant>
@@ -90,7 +91,10 @@ concept BoxedExprType = std::is_same_v<E, BoxedExpr> || std::is_same_v<E, BoxedE
 template <BoxedExprType E, CompoundNodeType Type>
 class ChunkPredicateBuilder {
 public:
-    ChunkPredicateBuilder(const ScanConjunctsManagerOptions& opts, std::vector<E> exprs, bool is_root_builder);
+    // |exempt_from_or_limit|: whether the builder belongs to a compound predicate holding a MATCH, which ignores
+    // max_pushdown_or_predicates (see _normalize_compound_predicates); unset when not known yet, i.e. for the root.
+    ChunkPredicateBuilder(const ScanConjunctsManagerOptions& opts, std::vector<E> exprs, bool is_root_builder,
+                          std::optional<bool> exempt_from_or_limit = std::nullopt);
 
     StatusOr<bool> parse_conjuncts();
 
@@ -112,6 +116,7 @@ private:
     const ScanConjunctsManagerOptions& _opts;
     const std::vector<E> _exprs;
     const bool _is_root_builder;
+    const std::optional<bool> _exempt_from_or_limit;
 
     using ChunkPredicateBuilderVar = std::variant<ChunkPredicateBuilder<BoxedExpr, CompoundNodeType::AND>,
                                                   ChunkPredicateBuilder<BoxedExpr, CompoundNodeType::OR>>;
@@ -133,7 +138,7 @@ private:
 
 private:
     StatusOr<bool> _normalize_compound_predicates();
-    StatusOr<bool> _normalize_compound_predicate(const Expr* root_expr);
+    StatusOr<bool> _normalize_compound_predicate(const Expr* root_expr, bool exempt_from_or_limit);
 
     Status _get_column_predicates(PredicateParser* parser, ColumnPredicatePtrs& col_preds_owner);
 
