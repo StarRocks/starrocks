@@ -24,6 +24,7 @@
 #include <tenann/factory/index_factory.h>
 #endif
 
+#include "base/hash/crc32c.h"
 #include "base/testutil/assert.h"
 #include "base/utility/defer_op.h"
 #include "column/column_helper.h"
@@ -34,7 +35,10 @@
 #include "runtime/mem_tracker.h"
 #include "storage/index/index_descriptor.h"
 #include "storage/index/vector/tenann/tenann_index_utils.h"
+#include "storage/index/vector/vector_index_builder_factory.h"
 #include "storage/index/vector/vector_index_cache.h"
+#include "storage/index/vector/vector_index_file_footer.h"
+#include "storage/index/vector/vector_index_file_writer.h"
 #include "storage/index/vector/vector_index_writer.h"
 #include "storage/rowset/bitmap_index_reader.h"
 #include "storage/rowset/bitmap_index_writer.h"
@@ -76,6 +80,13 @@ protected:
     // Drives 11 rows through the writer. Caller picks expectations based on whether
     // they configured the index to land above or below the build threshold.
     void append_test_data(VectorIndexWriter* vector_index_writer) {
+        auto array_column = make_test_array_column();
+        CHECK_OK(vector_index_writer->append(*array_column));
+        ASSERT_EQ(vector_index_writer->size(), 11);
+    }
+
+    // 11 rows of 3-dim vectors.
+    static ColumnPtr make_test_array_column() {
         auto element = FixedLengthColumn<float>::create();
         element->append(1);
         element->append(2);
@@ -94,9 +105,17 @@ protected:
             offsets->append((i + 2) * 3);
         }
 
-        auto array_column = ArrayColumn::create(std::move(nullable_column), std::move(offsets));
-        CHECK_OK(vector_index_writer->append(*array_column));
-        ASSERT_EQ(vector_index_writer->size(), 11);
+        return ArrayColumn::create(std::move(nullable_column), std::move(offsets));
+    }
+
+    VectorIndexFileState file_state(const std::string& path) {
+        auto file = _fs->new_random_access_file(path);
+        CHECK(file.ok()) << file.status();
+        auto size = (*file)->get_size();
+        CHECK(size.ok()) << size.status();
+        auto state = check_vector_index_file(file->get(), *size);
+        CHECK(state.ok()) << state.status();
+        return *state;
     }
 
     // Threshold met: a real .vi file (or stub mark_word under WITH_TENANN=OFF) is produced.
@@ -1162,4 +1181,255 @@ TEST_F(AdaptiveEfSearchTest, apply_no_rewrite_when_effective_equals_user) {
 
 #endif // WITH_TENANN
 
+<<<<<<< HEAD
+=======
+#ifdef WITH_TENANN
+// Fault injection on the vector index write path. Precondition, asserted by the clean retry at
+// the end of each test: index_build_threshold=0, so the 11 rows reach the TenANN builder rather
+// than short-circuiting finish() without writing a file (which would leave the point unreached).
+// With WITH_TENANN the writer always wraps the .vi in a VectorIndexFileWriter, local FS included,
+// so close() goes through the file-writer branch that carries vector_index_file_close_failed.
+namespace {
+std::shared_ptr<TabletIndex> hnsw_index_that_builds(std::shared_ptr<TabletIndex> tablet_index) {
+    tablet_index->add_common_properties("index_type", "hnsw");
+    tablet_index->add_common_properties("dim", "3");
+    tablet_index->add_common_properties("is_vector_normed", "false");
+    tablet_index->add_common_properties("metric_type", "l2_distance");
+    tablet_index->add_common_properties("index_build_threshold", "0");
+    tablet_index->add_index_properties("efconstruction", "40");
+    tablet_index->add_index_properties("m", "16");
+    tablet_index->add_search_properties("efsearch", "40");
+    return tablet_index;
+}
+} // namespace
+
+TEST_F(VectorIndexWriterTest, build_failpoint_fails_finish_and_a_clean_retry_builds_the_index) {
+    auto tablet_index = hnsw_index_that_builds(prepare_tablet_index());
+    {
+        ScopedFailPointArm arm("vector_index_build_failed");
+        std::unique_ptr<VectorIndexWriter> writer;
+        VectorIndexWriter::create(tablet_index, test_vector_index_dir + "/fp_build.vi", true, &writer);
+        ASSERT_OK(writer->init());
+        append_test_data(writer.get());
+        uint64_t size = 0;
+        Status st = writer->finish(&size);
+        ASSERT_FALSE(st.ok()) << "armed vector_index_build_failed but finish() succeeded";
+        ASSERT_TRUE(st.message().find("vector_index_build_failed") != std::string::npos) << st;
+    }
+    // The failed build committed nothing: the local file exists from the moment it was opened, but without a footer.
+    EXPECT_EQ(VectorIndexFileState::kIncomplete, file_state(test_vector_index_dir + "/fp_build.vi"));
+    // Disarmed: a retry (a new segment in practice, hence a new path) builds a real index.
+    write_vector_index(test_vector_index_dir + "/fp_build_retry.vi", tablet_index);
+    EXPECT_EQ(VectorIndexFileState::kComplete, file_state(test_vector_index_dir + "/fp_build_retry.vi"));
+}
+
+TEST_F(VectorIndexWriterTest, close_failpoint_fails_finish_and_a_clean_retry_builds_the_index) {
+    auto tablet_index = hnsw_index_that_builds(prepare_tablet_index());
+    {
+        ScopedFailPointArm arm("vector_index_file_close_failed");
+        std::unique_ptr<VectorIndexWriter> writer;
+        VectorIndexWriter::create(tablet_index, test_vector_index_dir + "/fp_close.vi", true, &writer);
+        ASSERT_OK(writer->init());
+        append_test_data(writer.get());
+        uint64_t size = 0;
+        Status st = writer->finish(&size);
+        ASSERT_FALSE(st.ok()) << "armed vector_index_file_close_failed but finish() succeeded";
+        ASSERT_TRUE(st.message().find("vector_index_file_close_failed") != std::string::npos) << st;
+    }
+    write_vector_index(test_vector_index_dir + "/fp_close_retry.vi", tablet_index);
+}
+
+// A committed .vi ends with a footer that holds the content length and the CRC-32C of the content.
+TEST_F(VectorIndexWriterTest, committed_vi_ends_with_a_footer) {
+    const auto path = test_vector_index_dir + "/footer.vi";
+    write_vector_index(path, hnsw_index_that_builds(prepare_tablet_index()));
+    ASSIGN_OR_ABORT(auto file, _fs->new_random_access_file(path));
+    ASSIGN_OR_ABORT(auto bytes, file->read_all());
+    ASSERT_GT(bytes.size(), VectorIndexFileFooter::kSize);
+    const size_t content_length = bytes.size() - VectorIndexFileFooter::kSize;
+    EXPECT_EQ(VectorIndexFileFooter::kMagic, std::string_view(bytes).substr(bytes.size() - 4));
+    auto footer = VectorIndexFileFooter::decode(std::string_view(bytes).substr(content_length));
+    ASSERT_TRUE(footer.has_value());
+    EXPECT_EQ(content_length, footer->content_length);
+    EXPECT_EQ(crc32c::Value(bytes.data(), content_length), footer->content_crc32c);
+    EXPECT_EQ(VectorIndexFileState::kComplete, file_state(path));
+}
+
+// The magic names the footer version. A footer with a magic this version does not know -- a later layout -- counts as
+// no footer, so the file is loaded and kept as before; a known footer whose length does not match is incomplete.
+TEST_F(VectorIndexWriterTest, footer_with_an_unknown_magic_counts_as_no_footer) {
+    const std::string content = "index bytes";
+    auto write = [&](const std::string& name, const std::string& bytes) {
+        const auto path = test_vector_index_dir + "/" + name;
+        ASSIGN_OR_ABORT(auto wf, _fs->new_writable_file(path));
+        CHECK_OK(wf->append(bytes));
+        CHECK_OK(wf->close());
+        return path;
+    };
+    auto footer = VectorIndexFileFooter{.content_length = content.size()}.encode();
+    EXPECT_EQ(VectorIndexFileState::kComplete, file_state(write("v1.vi", content + footer)));
+    EXPECT_EQ(VectorIndexFileState::kIncomplete, file_state(write("short.vi", content.substr(1) + footer)));
+    footer.replace(VectorIndexFileFooter::kSize - 4, 4, "VIF2");
+    EXPECT_EQ(VectorIndexFileState::kNoFooter, file_state(write("v2.vi", content + footer)));
+}
+
+// Every index is longer than a footer, so a shorter file is an interrupted write -- of the empty-index mark too --
+// unless it is that mark.
+TEST_F(VectorIndexWriterTest, file_shorter_than_a_footer_is_incomplete_unless_it_is_the_empty_mark) {
+    auto write = [&](const std::string& name, const std::string& bytes) {
+        const auto path = test_vector_index_dir + "/" + name;
+        ASSIGN_OR_ABORT(auto wf, _fs->new_writable_file(path));
+        CHECK_OK(wf->append(bytes));
+        CHECK_OK(wf->close());
+        return path;
+    };
+    EXPECT_EQ(VectorIndexFileState::kEmptyMark, file_state(write("mark.vi", IndexDescriptor::mark_word)));
+    EXPECT_EQ(VectorIndexFileState::kIncomplete,
+              file_state(write("cut_mark.vi", IndexDescriptor::mark_word.substr(0, 6))));
+    EXPECT_EQ(VectorIndexFileState::kIncomplete, file_state(write("one_byte.vi", "x")));
+    EXPECT_EQ(VectorIndexFileState::kIncomplete,
+              file_state(write("mark_sized.vi", std::string(IndexDescriptor::mark_word.size(), 'x'))));
+}
+
+namespace {
+// Counts close() calls: on an object store, closing is what commits the file.
+class CountingWritableFile final : public WritableFile {
+public:
+    explicit CountingWritableFile(int* closes) : _closes(closes) {}
+    Status append(const Slice& data) override {
+        _size += data.size;
+        return Status::OK();
+    }
+    Status appendv(const Slice* data, size_t cnt) override {
+        for (size_t i = 0; i < cnt; ++i) _size += data[i].size;
+        return Status::OK();
+    }
+    Status pre_allocate(uint64_t) override { return Status::OK(); }
+    Status close() override {
+        ++*_closes;
+        return Status::OK();
+    }
+    Status flush(FlushMode) override { return Status::OK(); }
+    Status sync() override { return Status::OK(); }
+    uint64_t size() const override { return _size; }
+    const std::string& filename() const override { return _name; }
+
+private:
+    int* _closes;
+    uint64_t _size = 0;
+    const std::string _name = "counting.vi";
+};
+} // namespace
+
+// A build that fails is dropped without closing its file, so an object store never commits the empty or partial .vi;
+// one that succeeds closes it once, after the footer.
+TEST_F(VectorIndexWriterTest, only_a_finished_build_closes_the_vi) {
+    auto tablet_index = hnsw_index_that_builds(prepare_tablet_index());
+    auto build = [&](bool fail, int* closes, uint64_t* size) {
+        auto file = std::make_unique<CountingWritableFile>(closes);
+        auto* raw = file.get();
+        VectorIndexFileWriter file_writer(std::move(file));
+        ASSIGN_OR_ABORT(auto builder, VectorIndexBuilderFactory::create_index_builder(tablet_index, "counting.vi",
+                                                                                      TEN_ANN, true, 1, &file_writer));
+        ASSERT_OK(builder->init());
+        ASSERT_OK(builder->add(*make_test_array_column(), 0));
+        if (fail) {
+            ScopedFailPointArm arm("vector_index_build_failed");
+            ASSERT_FALSE(builder->flush().ok());
+        } else {
+            ASSERT_OK(builder->flush());
+            ASSERT_OK(builder->close());
+        }
+        *size = raw->size();
+    };
+
+    int closes = 0;
+    uint64_t size = 0;
+    build(/*fail=*/true, &closes, &size);
+    EXPECT_EQ(0, closes);
+    EXPECT_EQ(0, size);
+
+    build(/*fail=*/false, &closes, &size);
+    EXPECT_EQ(1, closes);
+    EXPECT_GT(size, VectorIndexFileFooter::kSize);
+}
+
+namespace {
+// Behaves like a file on an object store (OutputStreamAdapter over S3): flush() commits it like close(), and nothing
+// can be appended afterwards.
+class ObjectStoreWritableFile final : public WritableFile {
+public:
+    explicit ObjectStoreWritableFile(std::string* committed) : _committed(committed) {}
+    Status append(const Slice& data) override {
+        if (_closed) return Status::InternalError("stream already closed");
+        _buffer.append(data.data, data.size);
+        return Status::OK();
+    }
+    Status appendv(const Slice* data, size_t cnt) override {
+        for (size_t i = 0; i < cnt; ++i) RETURN_IF_ERROR(append(data[i]));
+        return Status::OK();
+    }
+    Status pre_allocate(uint64_t) override { return Status::NotSupported("pre_allocate"); }
+    Status close() override {
+        if (!_closed) *_committed = _buffer;
+        _closed = true;
+        return Status::OK();
+    }
+    Status flush(FlushMode) override { return close(); }
+    Status sync() override { return close(); }
+    uint64_t size() const override { return _buffer.size(); }
+    const std::string& filename() const override { return _name; }
+
+private:
+    std::string* _committed;
+    std::string _buffer;
+    bool _closed = false;
+    const std::string _name = "object_store.vi";
+};
+} // namespace
+
+// tenann's IVF-PQ writer flushes the file once the index is written. On an object store a flush commits it, so the
+// footer must still make it into the committed object.
+TEST_F(VectorIndexWriterTest, ivfpq_vi_on_an_object_store_ends_with_a_footer) {
+    auto tablet_index = prepare_tablet_index();
+    tablet_index->add_common_properties("index_type", "ivfpq");
+    tablet_index->add_common_properties("dim", "3");
+    tablet_index->add_common_properties("is_vector_normed", "false");
+    tablet_index->add_common_properties("metric_type", "l2_distance");
+    tablet_index->add_common_properties("index_build_threshold", "0");
+    tablet_index->add_index_properties("nlist", "1");
+    tablet_index->add_index_properties("nbits", "8");
+    tablet_index->add_index_properties("m_ivfpq", "3");
+
+    // 300 rows: enough to train a 256-centroid PQ codebook.
+    auto elements = NullableColumn::create(FixedLengthColumn<float>::create(), NullColumn::create());
+    auto offsets = UInt32Column::create();
+    offsets->append(0);
+    for (int i = 0; i < 300; ++i) {
+        for (int d = 0; d < 3; ++d) {
+            elements->append_datum(Datum(static_cast<float>(i * 3 + d) * 0.37f));
+        }
+        offsets->append((i + 1) * 3);
+    }
+    auto vectors = ArrayColumn::create(std::move(elements), std::move(offsets));
+
+    std::string committed;
+    VectorIndexFileWriter file_writer(std::make_unique<ObjectStoreWritableFile>(&committed));
+    ASSIGN_OR_ABORT(auto builder, VectorIndexBuilderFactory::create_index_builder(tablet_index, "object_store.vi",
+                                                                                  TEN_ANN, true, 1, &file_writer));
+    ASSERT_OK(builder->init());
+    ASSERT_OK(builder->add(*vectors, 0));
+    ASSERT_OK(builder->flush());
+    ASSERT_OK(builder->close());
+
+    ASSERT_GT(committed.size(), VectorIndexFileFooter::kSize);
+    const size_t content_length = committed.size() - VectorIndexFileFooter::kSize;
+    auto footer = VectorIndexFileFooter::decode(std::string_view(committed).substr(content_length));
+    ASSERT_TRUE(footer.has_value());
+    EXPECT_EQ(content_length, footer->content_length);
+    EXPECT_EQ(crc32c::Value(committed.data(), content_length), footer->content_crc32c);
+}
+#endif
+
+>>>>>>> b0c93a42967... [BugFix][RB-356] Add a verification footer to vector index (.vi) files (#68312)
 } // namespace starrocks
