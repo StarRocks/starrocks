@@ -65,6 +65,7 @@ from timeout_decorator import timeout, TimeoutError
 from dbutils.pooled_db import PooledDB
 
 from lib import skip
+from lib import storage_config
 from lib.result_format import format_cell
 from lib import data_delete_lib
 from lib import data_insert_lib
@@ -228,6 +229,10 @@ T_R_DB = "t_r_db"
 T_R_TABLE = "t_r_table"
 
 SECRET_INFOS = {}
+# Environment exported to every `shell:` command. Populated by
+# StarrocksSQLApiLib._init_storage_config so the storage-cli shim can reach
+# the same backend the tests template their paths against.
+STORAGE_ENV = {}
 TASK_RUN_SUCCESS_STATES = set(["SUCCESS", "MERGED", "SKIPPED"])
 TASK_RUN_FINAL_STATES = set(["SUCCESS", "MERGED", "SKIPPED", "FAILED"])
 
@@ -670,7 +675,38 @@ class StarrocksSQLApiLib(object):
 
                 self.__setattr__(each_env_key, each_env_value)
 
+        # Derive ${storage_root} / ${storage_cli} / ${storage_catalog_props} from
+        # the configured backend. Tests template these instead of hard-coding oss://.
+        self._init_storage_config()
+
         StarrocksSQLApiLib._instance = True
+
+    def _init_storage_config(self):
+        """Resolve ${storage_root} / ${storage_cli} / ${storage_catalog_props}.
+
+        CI keeps the historical OSS layout (object_store_type=oss), so every
+        derived value matches what the tests used to hard-code. Local runs set
+        object_store_type to s3/minio/local and reuse the same test files; the
+        credential fields are read from [env.oss], the S3-compatible block.
+        """
+        secret_key = getattr(self, "oss_sk", "")
+        config = storage_config.resolve(
+            backend=getattr(self, "object_store_type", ""),
+            bucket=getattr(self, "oss_bucket", ""),
+            access_key=getattr(self, "oss_ak", ""),
+            secret_key=secret_key,
+            endpoint=getattr(self, "oss_endpoint", ""),
+            region=getattr(self, "oss_region", ""),
+            path_style=getattr(self, "object_store_path_style", ""),
+            root_override=getattr(self, "object_store_root", ""),
+        )
+        self.object_store_type = config.backend
+        self.storage_root = config.root
+        self.storage_cli = config.cli
+        self.storage_catalog_props = config.catalog_props
+        STORAGE_ENV.update(config.env)
+        if secret_key:
+            SECRET_INFOS["storage_secret_key"] = secret_key
 
     def connect_starrocks(self):
         mysql_dict = {
@@ -1417,7 +1453,13 @@ class StarrocksSQLApiLib(object):
         log.info("shell cmd: %s" % shell_cmd)
 
         cmd_res = subprocess.run(
-            shell_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", timeout=120, shell=True
+            shell_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+            timeout=120,
+            shell=True,
+            env=dict(os.environ, **STORAGE_ENV),
         )
 
         log.info("shell result: code: %s, stdout: %s" % (cmd_res.returncode, cmd_res.stdout))

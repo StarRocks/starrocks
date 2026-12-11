@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+# Copyright 2021-present StarRocks, Inc. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""ossutil-compatible storage CLI used by the SQL tests.
+
+The test cases call ``${storage_cli} <cp|rm|mkdir|cat> ...`` so that CI keeps
+using the real ossutil64 (object_store_type=oss) while local runs can point the
+same statements at MinIO/S3/AWS CLI or a plain directory.
+
+Backend/credentials come from the environment exported by sr_sql_lib:
+  STORAGE_TYPE, STORAGE_BUCKET, STORAGE_ACCESS_KEY, STORAGE_SECRET_KEY,
+  STORAGE_ENDPOINT, STORAGE_REGION
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+
+
+def _die(msg):
+    print(msg, file=sys.stderr)
+    return 2
+
+
+def _run(argv, env=None, quiet=False):
+    stdout = subprocess.DEVNULL if quiet else None
+    return subprocess.run(argv, env=env, stdout=stdout).returncode
+
+
+def _local_path(uri):
+    return uri[len("file://"):] if uri.startswith("file://") else uri
+
+
+def _aws_base():
+    base = ["aws"]
+    endpoint = os.environ.get("STORAGE_ENDPOINT", "")
+    if endpoint:
+        base += ["--endpoint-url", endpoint]
+    return base
+
+
+def _aws_env():
+    env = dict(os.environ)
+    env["AWS_ACCESS_KEY_ID"] = os.environ.get("STORAGE_ACCESS_KEY", "")
+    env["AWS_SECRET_ACCESS_KEY"] = os.environ.get("STORAGE_SECRET_KEY", "")
+    region = os.environ.get("STORAGE_REGION", "")
+    if region:
+        env["AWS_DEFAULT_REGION"] = region
+    return env
+
+
+def _is_recursive(args):
+    return any(arg in ("-r", "-R", "-rf", "-fr", "--recursive") for arg in args)
+
+
+def _paths(args):
+    return [arg for arg in args if not arg.startswith("-")]
+
+
+def _main_local(cmd, args):
+    if cmd == "mkdir":
+        for path in _paths(args):
+            os.makedirs(_local_path(path), exist_ok=True)
+        return 0
+    if cmd == "rm":
+        return _run(["rm", "-rf"] + [_local_path(path) for path in _paths(args)])
+    if cmd == "cp":
+        argv = ["cp", "-f"]
+        if _is_recursive(args):
+            argv.append("-r")
+        argv += [_local_path(path) for path in _paths(args)]
+        return _run(argv)
+    if cmd == "cat":
+        for path in _paths(args):
+            return _run(["cat", _local_path(path)])
+        return _die("storage-cli: cat needs a path")
+    return _die("storage-cli: unsupported command: %s" % cmd)
+
+
+def _main_mc(cmd, args):
+    """Translate ossutil-style commands to the MinIO client (mc)."""
+    if shutil.which("mc") is None:
+        return _die("storage-cli: aws CLI or mc is required for s3/minio")
+    alias = "srsql"
+    endpoint = os.environ.get("STORAGE_ENDPOINT", "")
+    access_key = os.environ.get("STORAGE_ACCESS_KEY", "")
+    secret_key = os.environ.get("STORAGE_SECRET_KEY", "")
+    # Keep the generated mc config out of the user's home and away from other runs.
+    env = dict(os.environ, MC_CONFIG_DIR=os.path.join(os.environ.get("HOME", "/tmp"), ".mc-srsql"))
+    if _run(["mc", "alias", "set", alias, endpoint, access_key, secret_key], env=env, quiet=True) != 0:
+        return _die("storage-cli: mc alias set failed for %s" % endpoint)
+
+    def to_mc(uri):
+        return alias + "/" + uri[len("s3://"):] if uri.startswith("s3://") else uri
+
+    paths = [to_mc(path) for path in _paths(args)]
+    if cmd == "mkdir":
+        # HadoopCatalog treats warehouse sub-directories as namespaces, so the
+        # marker object ("<prefix>/") has to exist. `mc mb` on an existing
+        # bucket creates exactly that directory marker.
+        for path in paths:
+            rc = _run(["mc", "mb", "--ignore-existing", path.rstrip("/")], env=env, quiet=True)
+            if rc != 0:
+                return rc
+        return 0
+    if cmd == "rm":
+        argv = ["mc", "rm"]
+        if _is_recursive(args):
+            argv.append("--recursive")
+        return _run(argv + ["--force"] + paths, env=env)
+    if cmd == "cp":
+        argv = ["mc", "cp"]
+        if _is_recursive(args):
+            argv.append("--recursive")
+        return _run(argv + paths, env=env)
+    if cmd == "cat":
+        if not paths:
+            return _die("storage-cli: cat needs a path")
+        return _run(["mc", "cat", paths[0]], env=env)
+    return _die("storage-cli: unsupported command: %s" % cmd)
+
+
+def _main_s3(cmd, args):
+    if shutil.which("aws") is not None:
+        return _main_aws(cmd, args)
+    return _main_mc(cmd, args)
+
+
+def _main_aws(cmd, args):
+    env = _aws_env()
+    base = _aws_base()
+    if cmd == "mkdir":
+        # HadoopCatalog treats warehouse sub-directories as namespaces, so the
+        # marker object ("<prefix>/") has to exist.
+        for path in _paths(args):
+            if not path.startswith("s3://"):
+                return _die("storage-cli: mkdir expects an s3:// path, got %s" % path)
+            bucket, _, key = path[len("s3://"):].partition("/")
+            rc = _run(
+                base + ["s3api", "put-object", "--bucket", bucket, "--key", key.rstrip("/") + "/",
+                        "--body", "/dev/null"],
+                env=env,
+            )
+            if rc != 0:
+                return rc
+        return 0
+    if cmd == "rm":
+        argv = base + ["s3", "rm"] + _paths(args)
+        if _is_recursive(args):
+            argv.append("--recursive")
+        return _run(argv, env=env)
+    if cmd == "cp":
+        argv = base + ["s3", "cp"] + _paths(args)
+        if _is_recursive(args):
+            argv.append("--recursive")
+        return _run(argv, env=env)
+    if cmd == "cat":
+        paths = _paths(args)
+        if not paths:
+            return _die("storage-cli: cat needs a path")
+        return _run(base + ["s3", "cp", paths[0], "-"], env=env)
+    return _die("storage-cli: unsupported command: %s" % cmd)
+
+
+def main(argv):
+    if not argv:
+        return _die("usage: storage-cli {cp|rm|mkdir|cat} ...")
+    backend = os.environ.get("STORAGE_TYPE", "oss")
+    if backend == "oss":
+        if shutil.which("ossutil64") is None:
+            return _die("storage-cli: ossutil64 not found")
+        return _run(["ossutil64"] + argv)
+    if backend == "local":
+        return _main_local(argv[0], argv[1:])
+    if backend in ("s3", "minio"):
+        return _main_s3(argv[0], argv[1:])
+    return _die("storage-cli: unknown STORAGE_TYPE: %s" % backend)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

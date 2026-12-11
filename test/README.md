@@ -55,6 +55,36 @@ http_port = 8034
 [replace]
 url = http://${mysql-client:host}:${mysql-client:http_port}
 ```
+
+#### Object storage backend
+
+Cases that need an object store use three template variables instead of
+hard-coding OSS:
+
+* `${storage_root}` - `oss://<bucket>`, `s3://<bucket>` or `file://<path>`
+* `${storage_cli}` - `ossutil64` (CI) or `bin/storage-cli`
+* `${storage_catalog_props}` - a comma-prefixed SQL suffix with the backend's
+  credentials; it is empty for OSS so the original statement is unchanged
+
+Select the backend under `[replace]` and keep the credentials in `[env.oss]`:
+
+```ini
+[replace]
+object_store_type = minio   # oss | s3 | minio | local
+#object_store_root = s3://my-bucket/prefix
+
+[env.oss]                   # S3-compatible credential block
+oss_bucket = my-bucket
+oss_ak = minioadmin
+oss_sk = minioadmin
+oss_region = us-east-1
+oss_endpoint = http://127.0.0.1:9000
+```
+
+`bin/storage-cli` implements the ossutil-style `cp/rm/mkdir/cat` commands on top
+of `aws s3` (preferred) or `mc`, so the test statements work unchanged against
+MinIO or S3. CI keeps `object_store_type = oss` and the real `ossutil64`.
+
 ### 5. Test Data
 To use the data `${DATA}` like ssb/tpcds/tpch, you need to download them to the dir: `common/data/[ssb|tpch|tpcds]`. Then you can load them in case like: `function: prepare_data("${DATA}", "${db[0]}")`
 
