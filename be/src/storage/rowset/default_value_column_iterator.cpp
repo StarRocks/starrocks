@@ -44,6 +44,8 @@
 #include "column/column_builder.h"
 #include "column/datum_convert.h"
 #include "column/json_converter.h"
+#include "column/map_column.h"
+#include "column/nullable_column.h"
 #include "common/config_rowset_fwd.h"
 #include "storage/types.h"
 #include "storage_primitive/column_predicate.h"
@@ -433,6 +435,13 @@ private:
 Status DefaultValueColumnIterator::init(const ColumnIteratorOptions& opts) {
     _opts = opts;
 
+    if (_type_info->type() == TYPE_ARRAY) {
+        _reads_part_of_value = reads_array_offsets_only(_path);
+    } else if (_type_info->type() == TYPE_MAP) {
+        _map_access = map_access(_path);
+        _reads_part_of_value = !_map_access.values;
+    }
+
     // be consistent with segment v1
     // if _has_default_value, we should create default column iterator for this column, and
     // "NULL" is a special default value which means the default value is null.
@@ -545,8 +554,54 @@ Status DefaultValueColumnIterator::init(const ColumnIteratorOptions& opts) {
     return Status::OK();
 }
 
+static void append_repeated_offsets(UInt32Column* offsets, size_t n, size_t row_size) {
+    uint32_t offset = offsets->get_data().back();
+    for (size_t i = 0; i < n; ++i) {
+        offset += static_cast<uint32_t>(row_size);
+        offsets->append(offset);
+    }
+}
+
+// Appends |n| rows of the default value to an ARRAY or MAP column the path reads only part of: the part it
+// does not read is filled as ArrayColumnIterator and MapColumnIterator fill it.
+void DefaultValueColumnIterator::_append_part_of_value(size_t n, Column* dst) {
+    Column* data = dst;
+    if (dst->is_nullable()) {
+        auto* nullable = down_cast<NullableColumn*>(dst);
+        uint8_t is_null = _is_default_value_null ? 1 : 0;
+        nullable->null_column_raw_ptr()->append_value_multiple_times(&is_null, n);
+        nullable->set_has_null(_is_default_value_null);
+        data = nullable->data_column_raw_ptr();
+    }
+    const auto* datum = _is_default_value_null ? nullptr : reinterpret_cast<const Datum*>(_mem_value);
+
+    if (_type_info->type() == TYPE_ARRAY) {
+        auto* array = down_cast<ArrayColumn*>(data);
+        size_t row_size = datum == nullptr ? 0 : datum->get<DatumArray>().size();
+        append_repeated_offsets(array->offsets_column_raw_ptr(), n, row_size);
+        append_unread_rows(array->elements_column(), n * row_size);
+    } else {
+        auto* map = down_cast<MapColumn*>(data);
+        size_t row_size = datum == nullptr ? 0 : datum->get<DatumMap>().size();
+        append_repeated_offsets(map->offsets_column_raw_ptr(), n, row_size);
+        if (_map_access.keys) {
+            for (size_t i = 0; datum != nullptr && i < n; ++i) {
+                for (const auto& entry : datum->get<DatumMap>()) {
+                    map->keys_column_raw_ptr()->append_datum(convert2Datum(entry.first));
+                }
+            }
+        } else {
+            append_unread_rows(map->keys_column(), n * row_size);
+        }
+        append_unread_rows(map->values_column(), n * row_size);
+    }
+}
+
 Status DefaultValueColumnIterator::next_batch(size_t* n, Column* dst) {
-    if (_is_default_value_null) {
+    if (_reads_part_of_value) {
+        _append_part_of_value(*n, dst);
+        _current_rowid += *n;
+    } else if (_is_default_value_null) {
         [[maybe_unused]] bool ok = dst->append_nulls(*n);
         _current_rowid += *n;
         DCHECK(ok) << "cannot append null to non-nullable column";
@@ -581,7 +636,9 @@ Status DefaultValueColumnIterator::next_batch(const SparseRange<>& range, Column
     if (to_read == 0) {
         return Status::OK();
     }
-    if (_is_default_value_null) {
+    if (_reads_part_of_value) {
+        _append_part_of_value(to_read, dst);
+    } else if (_is_default_value_null) {
         [[maybe_unused]] bool ok = dst->append_nulls(to_read);
         DCHECK(ok) << "cannot append null to non-nullable column";
     } else {
