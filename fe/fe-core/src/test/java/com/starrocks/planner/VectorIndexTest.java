@@ -992,75 +992,6 @@ public class VectorIndexTest extends PlanTestBase {
         }
     }
 
-<<<<<<< HEAD
-=======
-    private List<String> scanColumns(String sql) throws Exception {
-        ExecPlan execPlan = getExecPlan(sql);
-        OlapScanNode scan = (OlapScanNode) execPlan.getScanNodes().get(0);
-        return scan.getDesc().getSlots().stream()
-                .filter(slot -> slot.getColumn() != null)
-                .map(slot -> slot.getColumn().getName())
-                .collect(Collectors.toList());
-    }
-
-    // The embedding stays in the scan only when something other than the rewritten distance call reads it.
-    // GLM is off so the assertions see the scan's own column set, not what GLM defers to a FETCH.
-    @Test
-    public void testPruneAnnVectorColumn() throws Exception {
-        SessionVariable sv = connectContext.getSessionVariable();
-        boolean originalLazyMat = sv.isEnableGlobalLateMaterialization();
-        sv.setEnableGlobalLateMaterialization(false);
-        String score = "approx_cosine_similarity([1.1,2.2,3.3,4.4,5.5], c1)";
-        String tail = " from test.test_cosine order by score desc limit 10";
-        try {
-            // only the distance reads c1: pruned
-            List<String> cols = scanColumns("select c0, " + score + " as score" + tail);
-            assertTrue(cols.contains("c0"), cols.toString());
-            assertFalse(cols.contains("c1"), cols.toString());
-
-            // c1 selected, or read by another expression: kept
-            assertTrue(scanColumns("select c1, " + score + " as score" + tail).contains("c1"));
-            assertTrue(scanColumns("select c0, array_length(c1) as n, " + score + " as score" + tail).contains("c1"));
-
-            // no other real column left: kept, so the scan never ends up with an empty storage schema
-            assertTrue(scanColumns("select " + score + " as score" + tail).contains("c1"));
-        } finally {
-            sv.setEnableGlobalLateMaterialization(originalLazyMat);
-        }
-    }
-
-    // Refine recomputes the exact distance from c1 above the scan, so the rule must not prune it.
-    @Test
-    public void testPruneAnnVectorColumnKeepsEmbeddingOnRefine() throws Exception {
-        SessionVariable sv = connectContext.getSessionVariable();
-        boolean originalLazyMat = sv.isEnableGlobalLateMaterialization();
-        sv.setEnableGlobalLateMaterialization(false);
-        sv.setEnableVectorIndexRefine(true);
-        try {
-            List<String> cols = scanColumns("select c0, approx_l2_distance([1.1,2.2,3.3,4.4], c1) as score "
-                    + "from test.test_ivfpq order by score limit 10");
-            assertTrue(cols.contains("c1"), cols.toString());
-        } finally {
-            sv.setEnableVectorIndexRefine(false);
-            sv.setEnableGlobalLateMaterialization(originalLazyMat);
-        }
-    }
-
-    // count(*) over an ANN top-k whose other column is read only by the WHERE (StarRocksTest#12466). The rewrite
-    // takes the embedding out of the scan, which then outputs only the distance, a column the BE fills in after
-    // the storage read. The predicate column has to stay in the output as the row carrier: marked unused, it left
-    // the BE an empty storage schema and every BE crashed on the query.
-    @Test
-    public void testCountOverAnnTopKKeepsARowCarrier() throws Exception {
-        for (String predicate : List.of("c0 in (1, 2, 3)", "c0 >= 1 and c0 < 100")) {
-            String sql = "select count(*) from (select c0 from test.test_l2 where " + predicate
-                    + " order by approx_l2_distance([1.1,2.2,3.3,4.4,5.5], c1) limit 10) t";
-            assertContains(getVerboseExplain(sql), "VECTORINDEX: ON");
-            assertContains(getThriftPlan(sql), "unused_output_column_name:[]");
-        }
-    }
-
->>>>>>> f7840b719d1... [BugFix][RB-356] Keep a row carrier when a scan outputs only the ANN distance or BM25 score (#65089)
     @Test
     public void testInnerProductVectorIndexRewrite() throws Exception {
         String query = "[1.1,2.2,3.3,4.4,5.5]";
@@ -1339,6 +1270,19 @@ public class VectorIndexTest extends PlanTestBase {
                         Lists.newArrayList(new TBrokerFileStatus(file, false, 1024, true))), 1);
         planner.setPartialUpdateMode(TPartialUpdateMode.COLUMN_UPSERT_MODE);
         planner.plan();
+    }
+
+    // count(*) over an ANN top-k whose other column is read only by the WHERE. The scan then outputs only the
+    // distance, a column the BE fills in after the storage read. The predicate column has to stay in the output as
+    // the row carrier: marked unused, it leaves the BE an empty storage schema.
+    @Test
+    public void testCountOverAnnTopKKeepsARowCarrier() throws Exception {
+        for (String predicate : List.of("c0 in (1, 2, 3)", "c0 >= 1 and c0 < 100")) {
+            String sql = "select count(*) from (select c0 from test.test_l2 where " + predicate
+                    + " order by approx_l2_distance([1.1,2.2,3.3,4.4,5.5], c1) limit 10) t";
+            assertContains(getVerboseExplain(sql), "VECTORINDEX: ON");
+            assertContains(getThriftPlan(sql), "unused_output_column_name:[]");
+        }
     }
 
     private static long countColumns(OlapTable table, String columnName) {

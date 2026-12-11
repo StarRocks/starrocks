@@ -51,18 +51,13 @@ import com.starrocks.catalog.system.information.RoutineLoadJobsSystemTable;
 import com.starrocks.catalog.system.information.StreamLoadsSystemTable;
 import com.starrocks.catalog.system.information.TaskRunsSystemTable;
 import com.starrocks.common.AnalysisException;
-import com.starrocks.common.BM25SearchOptions;
 import com.starrocks.common.Config;
 import com.starrocks.common.IdGenerator;
 import com.starrocks.common.LocalExchangerType;
 import com.starrocks.common.Pair;
 import com.starrocks.common.PatternMatcher;
 import com.starrocks.common.StarRocksException;
-<<<<<<< HEAD
-=======
 import com.starrocks.common.VectorSearchOptions;
-import com.starrocks.common.util.DebugUtil;
->>>>>>> f7840b719d1... [BugFix][RB-356] Keep a row carrier when a scan outputs only the ANN distance or BM25 score (#65089)
 import com.starrocks.connector.BucketProperty;
 import com.starrocks.connector.delta.DeltaLakePreimagePredicates;
 import com.starrocks.connector.iceberg.ScalarOperatorToIcebergExpr;
@@ -721,8 +716,8 @@ public class PlanFragmentBuilder {
                     .collect(Collectors.toSet());
             // Empty outputColumnIds means that the expression after ScanNode does not need any column from ScanNode.
             // However, at least one column needs to be output, so choose one column as the row carrier.
-            // The ANN distance and BM25 score columns are filled in by the BE after the storage read, so a scan
-            // that outputs nothing else still needs a carrier: without one its storage schema is empty.
+            // The ANN distance column is filled in by the BE after the storage read, so a scan that outputs nothing
+            // else still needs a carrier: without one its storage schema is empty.
             Set<Integer> syntheticSlotIds = getSyntheticSlotIds(node);
             if (syntheticSlotIds.containsAll(requiredColumns)) {
                 SlotDescriptor carrier =
@@ -765,20 +760,16 @@ public class PlanFragmentBuilder {
             scanNode.setUnUsedOutputStringColumns(unUsedOutputColumnIds);
         }
 
-        // Keeping the carrier off the wide predicate columns is what leaves them prunable after an index filter.
         private Set<Integer> getSyntheticSlotIds(PhysicalOlapScanOperator node) {
             Set<Integer> ids = new HashSet<>();
             VectorSearchOptions vectorSearchOptions = node.getVectorSearchOptions();
             if (vectorSearchOptions != null && vectorSearchOptions.isEnableUseANN()) {
                 ids.add(vectorSearchOptions.getDistanceSlotId());
             }
-            BM25SearchOptions bm25SearchOptions = node.getBm25SearchOptions();
-            if (bm25SearchOptions != null && bm25SearchOptions.isEnable()) {
-                ids.add(bm25SearchOptions.getScoreSlotId());
-            }
             return ids;
         }
 
+        // Keeping the carrier off the wide predicate columns is what leaves them prunable after an index filter.
         private SlotDescriptor chooseRowCarrierSlot(PhysicalOlapScanOperator node, OlapScanNode scanNode,
                                                     List<ScalarOperator> predicates, OlapTable referenceTable,
                                                     ExecPlan context, Set<Integer> syntheticSlotIds) {
@@ -802,7 +793,7 @@ public class PlanFragmentBuilder {
                 return cheapest;
             }
 
-            // The ANN and BM25 read paths have not been taught to carry a virtual row id; use a real column there.
+            // The ANN read path has not been taught to carry a virtual row id; use a real column there.
             SlotDescriptor rowIdCarrier = syntheticSlotIds.isEmpty() ?
                     addRowIdCarrierSlot(scanNode, predicates, referenceTable, context) : null;
             return rowIdCarrier != null ? rowIdCarrier : slots.get(0);
