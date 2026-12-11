@@ -253,4 +253,35 @@ TEST_F(BinaryPrefixPageTest, TestConsecutiveReadsWithoutSeek) {
     }
 }
 
+// A read does not decode the value after the last one it returns: that value may be large and never asked for, as
+// when a lookup reads one short dictionary entry next to a long one. Here the value after "aaa" cannot be decoded, so
+// a read of "aaa" that succeeds did not decode it; reading that value then fails.
+TEST_F(BinaryPrefixPageTest, TestReadDoesNotDecodeTheNextValue) {
+    std::vector<std::string> values = {"aaa", "bbb", "ccc"};
+    std::vector<Slice> slices(values.begin(), values.end());
+    PageBuilderOptions options;
+    BinaryPrefixPageBuilder page_builder(options);
+    ASSERT_EQ(slices.size(), page_builder.add(reinterpret_cast<const uint8_t*>(slices.data()), slices.size()));
+    OwnedSlice page = page_builder.finish()->build();
+    std::string data(page.slice().data, page.slice().size);
+    // each entry is its shared length, its non-shared length and its non-shared bytes: "bbb" starts at byte 5
+    ASSERT_EQ(std::string("\x00\x03"
+                          "aaa"
+                          "\x00\x03"
+                          "bbb",
+                          10),
+              data.substr(0, 10));
+    data[6] = '\x7f'; // a non-shared length that runs past the end of the page
+    BinaryPrefixPageDecoder<TYPE_VARCHAR> decoder{Slice(data)};
+    ASSERT_OK(decoder.init());
+    auto column = BinaryColumn::create();
+    size_t n = 1;
+    ASSERT_OK(decoder.next_batch(&n, column.get()));
+    ASSERT_EQ(1, n);
+    ASSERT_EQ("aaa", column->get_slice(0).to_string());
+    ASSERT_EQ(1, decoder.current_index());
+    n = 1;
+    ASSERT_TRUE(decoder.next_batch(&n, column.get()).is_corruption());
+}
+
 } // namespace starrocks

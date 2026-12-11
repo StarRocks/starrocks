@@ -149,6 +149,7 @@ template <LogicalType Type>
 Status BinaryPrefixPageDecoder<Type>::_seek_to_restart_point(uint32_t restart_point_index) {
     _cur_pos = restart_point_index * _restart_point_internal;
     _next_ptr = _get_restart_point(restart_point_index);
+    _current_value_pending = false;
     return _read_next_value();
 }
 
@@ -164,6 +165,7 @@ Status BinaryPrefixPageDecoder<Type>::init() {
     _num_values = decode_fixed32_le(_footer_start);
     _restart_point_internal = decode_fixed8(_footer_start + 4);
     _parsed = true;
+    _current_value_pending = false;
     return _read_next_value();
 }
 
@@ -175,7 +177,13 @@ Status BinaryPrefixPageDecoder<Type>::seek_to_position_in_page(uint32_t pos) {
     // seek past the last value is valid
     if (pos == _num_values) {
         _cur_pos = _num_values;
+        _current_value_pending = false;
         return Status::OK();
+    }
+    if (_current_value_pending && pos == _cur_pos) {
+        // a read ended just before |pos|: decode its value from the one before it, without going back to a restart
+        _current_value_pending = false;
+        return _read_next_value();
     }
 
     uint32_t restart_point_index = pos / _restart_point_internal;
@@ -320,11 +328,13 @@ Status BinaryPrefixPageDecoder<Type>::next_batch(const SparseRange<>& range, Col
         to_read -= r.span_size();
     }
     if (read_any) {
-        // Leave the decoder on the value after the last one read (or at the end), as the other decoders do: then
-        // current_index() is the next position to read, and a read that follows without a seek continues there
-        // instead of returning the last value again.
+        // Leave the decoder after the last value read (or at the end), as the other decoders do: then current_index()
+        // is the next position to read, and a read that follows without a seek continues there instead of returning
+        // the last value again. That value is decoded only when it is read (seek_to_position_in_page()): it may be
+        // large and never asked for, as when a lookup reads one short dictionary entry next to a long one.
         if (_cur_pos + 1 < _num_values) {
-            RETURN_IF_ERROR(_next_value(&_current_value));
+            ++_cur_pos;
+            _current_value_pending = true;
         } else {
             _cur_pos = _num_values;
         }
