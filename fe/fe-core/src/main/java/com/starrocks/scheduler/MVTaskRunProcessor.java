@@ -228,6 +228,10 @@ public class MVTaskRunProcessor extends BaseTaskRunProcessor implements MVRefres
                     mvRefreshProcessor.confirmFreshness();
                     spawnedNext = mvRefreshProcessor.generateNextTaskRunIfNeeded();
                     if (!spawnedNext && mvRefreshProcessor.hasNextBatchRun()) {
+                        if (mvTaskRunContext.getTaskRun().isKilled()) {
+                            throw new DmlException("Materialized view %s refresh cancelled manually: " +
+                                    "the remaining batches were not scheduled", mv.getName());
+                        }
                         // A pending next batch could not be enqueued (e.g. the task-run queue is full): the
                         // refresh is incomplete, so fail it through the normal failure path below, keeping the
                         // metric, task history and materialized_view_refresh_jobs consistent on FAILED.
