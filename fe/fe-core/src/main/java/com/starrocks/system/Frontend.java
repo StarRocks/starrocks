@@ -83,6 +83,7 @@ public class Frontend extends JsonWriter {
     // Reported by the FE's latest successful heartbeat; see FrontendHbResponse. Not persisted: every leader learns
     // it from its own heartbeats.
     private boolean rebuildsLakeIndexPayload = false;
+    private boolean adoptsRedefinedMvBaseTables = false;
 
     public Frontend() {
     }
@@ -188,6 +189,10 @@ public class Frontend extends JsonWriter {
         return rebuildsLakeIndexPayload;
     }
 
+    public boolean adoptsRedefinedMvBaseTables() {
+        return adoptsRedefinedMvBaseTables;
+    }
+
     /**
      * handle Frontend's heartbeat response.
      */
@@ -208,9 +213,11 @@ public class Frontend extends JsonWriter {
             cpuCores = hbResponse.getCpuCores();
             macAddress = hbResponse.getMacAddress();
             rebuildsLakeIndexPayload = hbResponse.rebuildsLakeIndexPayload();
+            adoptsRedefinedMvBaseTables = hbResponse.adoptsRedefinedMvBaseTables();
         } else {
             // The FE may be restarting on another version; assume nothing until it answers again.
             rebuildsLakeIndexPayload = false;
+            adoptsRedefinedMvBaseTables = false;
             if (this.heartbeatRetryTimes < Config.heartbeat_retry_times) {
                 this.heartbeatRetryTimes++;
             } else {
