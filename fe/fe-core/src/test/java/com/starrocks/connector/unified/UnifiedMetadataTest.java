@@ -364,6 +364,11 @@ public class UnifiedMetadataTest {
             }
 
             {
+                hiveMetadata.abortSink("test_db", "test_tbl", ImmutableList.of(), null, null);
+                times = 1;
+            }
+
+            {
                 hiveMetadata.createTable((ConnectContext) any, createTableStmt);
                 result = true;
                 times = 1;
@@ -385,6 +390,7 @@ public class UnifiedMetadataTest {
         unifiedMetadata.refreshTable("test_db", hiveTable, ImmutableList.of(), false);
         unifiedMetadata.invalidateTableForRead("test_db", hiveTable);
         unifiedMetadata.finishSink("test_db", "test_tbl", ImmutableList.of(), null);
+        unifiedMetadata.abortSink("test_db", "test_tbl", ImmutableList.of(), null, null);
         createTableStmt.setEngineName("hive");
         assertTrue(unifiedMetadata.createTable(connectContext, createTableStmt));
     }

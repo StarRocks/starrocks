@@ -200,6 +200,7 @@ public class CatalogConnectorMetadataTest {
                 connectorMetadata.alterTableComment(null, null, null);
                 connectorMetadata.finishSink("test_db", "test_tbl", null, null);
                 connectorMetadata.abortSink("test_db", "test_tbl", null);
+                connectorMetadata.abortSink("test_db", "test_tbl", null, null, null);
                 connectorMetadata.createTableLike(null);
                 connectorMetadata.createTable(ctx, null);
                 connectorMetadata.createDb(ctx, "test_db", new HashMap<>());
@@ -239,6 +240,7 @@ public class CatalogConnectorMetadataTest {
         catalogConnectorMetadata.alterTableComment(null, null, null);
         catalogConnectorMetadata.finishSink("test_db", "test_tbl", null, null);
         catalogConnectorMetadata.abortSink("test_db", "test_tbl", null);
+        catalogConnectorMetadata.abortSink("test_db", "test_tbl", null, null, null);
         catalogConnectorMetadata.createTableLike(null);
         catalogConnectorMetadata.createTable(ctx, null);
         catalogConnectorMetadata.createDb(ctx, "test_db", new HashMap<>());
