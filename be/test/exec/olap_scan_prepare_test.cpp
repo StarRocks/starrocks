@@ -806,4 +806,308 @@ TEST_F(ChunkPredicateBuilderTest, in_runtime_filter_has_no_null) {
     ASSERT_TRUE(ret2.ok());
     ASSERT_EQ(ret2.value().debug_string(), "{\"and\":[{\"pred\":\"((columnId=1)IN(9,5,1,7,3))\"}]}");
 }
+<<<<<<< HEAD
+=======
+// ARRAY<VARCHAR>, the type of the `tags` slot (id 1) the array membership tests below filter.
+static TTypeDesc array_of_varchar() {
+    TypeDescriptor type(TYPE_ARRAY);
+    type.children.emplace_back(TypeDescriptor::create_varchar_type(TypeDescriptor::MAX_VARCHAR_LENGTH));
+    return type.to_thrift();
+}
+
+// `name(<slot>, <arg>)` for the builtin `fid` on the array slot `slot_id` of `array_type` (by default `tags`); `arg`
+// holds the nodes of the second argument.
+static TExpr array_membership_expr(const std::string& name, int64_t fid, const TTypeDesc& arg_type,
+                                   const std::vector<TExprNode>& arg, const TTypeDesc& array_type = array_of_varchar(),
+                                   SlotId slot_id = 1) {
+    TExprNode call;
+    call.__set_node_type(TExprNodeType::FUNCTION_CALL);
+    call.__set_type(TypeDescriptor(TYPE_BOOLEAN).to_thrift());
+    call.__set_num_children(2);
+    call.__set_is_nullable(true);
+    TFunction fn = ExprsTestHelper::create_builtin_function(name, {array_type, arg_type},
+                                                            TypeDescriptor(TYPE_BOOLEAN).to_thrift(),
+                                                            TypeDescriptor(TYPE_BOOLEAN).to_thrift());
+    fn.__set_fid(fid);
+    call.__set_fn(fn);
+    TExpr expr;
+    expr.nodes.push_back(call);
+    expr.nodes.push_back(ExprsTestHelper::create_slot_expr_node(0, slot_id, array_type, true));
+    expr.nodes.insert(expr.nodes.end(), arg.begin(), arg.end());
+    return expr;
+}
+
+static TExprNode varchar_literal(const std::string& value) {
+    return ExprsTestHelper::create_literal<TYPE_VARCHAR, std::string>(value, false);
+}
+
+static std::vector<TExprNode> varchar_array_literal(const std::vector<std::string>& values) {
+    TExprNode array;
+    array.__set_node_type(TExprNodeType::ARRAY_EXPR);
+    array.__set_type(array_of_varchar());
+    array.__set_num_children(values.size());
+    array.__set_is_nullable(false);
+    std::vector<TExprNode> nodes{array};
+    for (const auto& value : values) {
+        nodes.push_back(varchar_literal(value));
+    }
+    return nodes;
+}
+
+// array_contains / arrays_overlap / array_contains_all on an ARRAY column become column expr predicates only on
+// ANN / BM25 scans, only with constant non-NULL arguments, and never for a column read as global dict codes.
+TEST_F(ChunkPredicateBuilderTest, array_membership_pushed_down_only_for_top_k_scans) {
+    parquet::Utils::SlotDesc slot_descs[] = {{"tags", TypeDescriptor::from_thrift(array_of_varchar()), 1}, {""}};
+    _opts.tuple_desc = parquet::Utils::create_tuple_descriptor(&_runtime_state, &_pool, slot_descs);
+    _opts.enable_column_expr_predicate = true;
+
+    const TTypeDesc varchar = TypeDescriptor::create_varchar_type(TypeDescriptor::MAX_VARCHAR_LENGTH).to_thrift();
+    _texprs.emplace_back(array_membership_expr("array_contains", 15000213, varchar, {varchar_literal("x")}));
+    _texprs.emplace_back(
+            array_membership_expr("arrays_overlap", 150221, array_of_varchar(), varchar_array_literal({"x", "y"})));
+    _texprs.emplace_back(
+            array_membership_expr("array_contains_all", 15028213, array_of_varchar(), varchar_array_literal({"x"})));
+    _texprs.emplace_back(array_membership_expr("array_contains", 15000213, varchar,
+                                               {ExprsTestHelper::create_null_literal<TYPE_VARCHAR>()}));
+    ASSERT_OK(ExprsTestHelper::create_and_open_conjunct_ctxs(&_pool, &_runtime_state, &_texprs, &_expr_ctxs));
+    for (ExprContext* ctx : _expr_ctxs) {
+        _expr_containers.emplace_back(ctx);
+    }
+
+    const auto pushed_down = [&](const ScanConjunctsManagerOptions& opts) {
+        ChunkPredicateBuilder<BoxedExprContext, CompoundNodeType::AND> builder(opts, _expr_containers, true);
+        EXPECT_OK(builder.parse_conjuncts().status());
+        std::vector<bool> pushed;
+        for (size_t i = 0; i < _expr_containers.size(); i++) {
+            pushed.push_back(builder.is_pred_normalized(i));
+        }
+        return pushed;
+    };
+    const std::vector<bool> none(4, false);
+
+    EXPECT_EQ(none, pushed_down(_opts)); // not an ANN / BM25 scan
+
+    ScanConjunctsManagerOptions top_k = _opts;
+    top_k.enable_array_column_expr_predicate = true;
+    EXPECT_EQ(std::vector<bool>({true, true, true, false}), pushed_down(top_k)); // the NULL constant stays above
+
+    ScanConjunctsManagerOptions not_olap = top_k;
+    not_olap.is_olap_scan = false;
+    EXPECT_EQ(none, pushed_down(not_olap));
+
+    // The pushed-down predicates are expression predicates on the ARRAY column, with its ARRAY type info.
+    TabletSchemaPB schema_pb;
+    schema_pb.set_keys_type(DUP_KEYS);
+    auto* tags = schema_pb.add_column();
+    tags->set_unique_id(1);
+    tags->set_name("tags");
+    tags->set_type("ARRAY");
+    tags->set_is_key(false);
+    tags->set_is_nullable(true);
+    tags->set_aggregation("NONE");
+    auto* element = tags->add_children_columns();
+    element->set_unique_id(2);
+    element->set_name("element");
+    element->set_type("VARCHAR");
+    element->set_is_nullable(true);
+    element->set_length(32);
+    element->set_aggregation("NONE");
+    auto* parser = _pool.add(new OlapPredicateParser(TabletSchema::create(schema_pb)));
+    ChunkPredicateBuilder<BoxedExprContext, CompoundNodeType::AND> builder(top_k, _expr_containers, true);
+    ASSERT_OK(builder.parse_conjuncts().status());
+    ASSIGN_OR_ASSERT_FAIL(auto root, builder.get_predicate_tree_root(parser, _predicate_free_pool));
+    size_t expr_preds = 0;
+    for (const auto& child : root.children()) {
+        child.visit(overloaded{[&](const PredicateColumnNode& node) {
+                                   EXPECT_TRUE(node.col_pred()->is_expr_predicate());
+                                   ASSERT_NE(nullptr, node.col_pred()->type_info());
+                                   EXPECT_EQ(TYPE_ARRAY, node.col_pred()->type_info()->type());
+                                   expr_preds++;
+                               },
+                               [](const auto&) { FAIL() << "unexpected compound node"; }});
+    }
+    EXPECT_EQ(3, expr_preds);
+
+    // A column read as global dict codes: its expression compares codes, the storage layer reads values.
+    _fragment_dict_state->mutable_query_global_dicts()->emplace(1, GlobalDictMapEntity{});
+    EXPECT_EQ(none, pushed_down(top_k));
+}
+
+static TExpr negate(const TExpr& expr) {
+    TExprNode node = create_compound_pred_node(TExprOpcode::COMPOUND_NOT);
+    node.__set_num_children(1);
+    TExpr negated;
+    negated.nodes.push_back(node);
+    negated.nodes.insert(negated.nodes.end(), expr.nodes.begin(), expr.nodes.end());
+    return negated;
+}
+
+static TExpr either(const TExpr& lhs, const TExpr& rhs) {
+    TExpr expr;
+    expr.nodes.push_back(create_compound_pred_node(TExprOpcode::COMPOUND_OR));
+    expr.nodes.insert(expr.nodes.end(), lhs.nodes.begin(), lhs.nodes.end());
+    expr.nodes.insert(expr.nodes.end(), rhs.nodes.begin(), rhs.nodes.end());
+    return expr;
+}
+
+// NOT array_contains / arrays_overlap / array_contains_all is pushed down like the bare call, alone or inside an OR,
+// e.g. `NOT arrays_overlap(genres, [..]) OR arrays_overlap(genres, [..])`; without that the whole OR stayed above the
+// per-segment top-k.
+TEST_F(ChunkPredicateBuilderTest, negated_array_membership_pushed_down_for_top_k_scans) {
+    parquet::Utils::SlotDesc slot_descs[] = {{"tags", TypeDescriptor::from_thrift(array_of_varchar()), 1}, {""}};
+    _opts.tuple_desc = parquet::Utils::create_tuple_descriptor(&_runtime_state, &_pool, slot_descs);
+    _opts.enable_column_expr_predicate = true;
+
+    const auto overlap = [](const std::vector<std::string>& values) {
+        return array_membership_expr("arrays_overlap", 150221, array_of_varchar(), varchar_array_literal(values));
+    };
+    const TTypeDesc varchar = TypeDescriptor::create_varchar_type(TypeDescriptor::MAX_VARCHAR_LENGTH).to_thrift();
+    _texprs.emplace_back(negate(overlap({"x", "y"})));
+    _texprs.emplace_back(either(negate(overlap({"x"})), overlap({"y"})));
+    _texprs.emplace_back(negate(array_membership_expr("array_contains", 15000213, varchar,
+                                                      {ExprsTestHelper::create_null_literal<TYPE_VARCHAR>()})));
+    ASSERT_OK(ExprsTestHelper::create_and_open_conjunct_ctxs(&_pool, &_runtime_state, &_texprs, &_expr_ctxs));
+    for (ExprContext* ctx : _expr_ctxs) {
+        _expr_containers.emplace_back(ctx);
+    }
+
+    const auto pushed_down = [&](const ScanConjunctsManagerOptions& opts) {
+        ChunkPredicateBuilder<BoxedExprContext, CompoundNodeType::AND> builder(opts, _expr_containers, true);
+        EXPECT_OK(builder.parse_conjuncts().status());
+        std::vector<bool> pushed;
+        for (size_t i = 0; i < _expr_containers.size(); i++) {
+            pushed.push_back(builder.is_pred_normalized(i));
+        }
+        return pushed;
+    };
+    EXPECT_EQ(std::vector<bool>(3, false), pushed_down(_opts)); // not an ANN / BM25 scan
+
+    ScanConjunctsManagerOptions top_k = _opts;
+    top_k.enable_array_column_expr_predicate = true;
+    EXPECT_EQ(std::vector<bool>({true, true, false}), pushed_down(top_k)); // the NULL constant stays above
+}
+
+// Arrays of FLOAT / DOUBLE are pushed down too, although scalar FLOAT / DOUBLE columns get no column expr predicates.
+TEST_F(ChunkPredicateBuilderTest, floating_point_array_membership_pushed_down_for_top_k_scans) {
+    auto array_of = [](LogicalType element) {
+        TypeDescriptor type(TYPE_ARRAY);
+        type.children.emplace_back(element);
+        return type.to_thrift();
+    };
+    auto float_literal = [](LogicalType type, double value) {
+        TExprNode node;
+        node.__set_node_type(TExprNodeType::FLOAT_LITERAL);
+        node.__set_type(TypeDescriptor(type).to_thrift());
+        node.__set_num_children(0);
+        node.__set_is_nullable(false);
+        TFloatLiteral literal;
+        literal.__set_value(value);
+        node.__set_float_literal(literal);
+        return node;
+    };
+    parquet::Utils::SlotDesc slot_descs[] = {{"f", TypeDescriptor::from_thrift(array_of(TYPE_FLOAT)), 1},
+                                             {"d", TypeDescriptor::from_thrift(array_of(TYPE_DOUBLE)), 2},
+                                             {""}};
+    _opts.tuple_desc = parquet::Utils::create_tuple_descriptor(&_runtime_state, &_pool, slot_descs);
+    _opts.enable_column_expr_predicate = true;
+
+    _texprs.emplace_back(array_membership_expr("array_contains", 15000211, TypeDescriptor(TYPE_FLOAT).to_thrift(),
+                                               {float_literal(TYPE_FLOAT, 0.5)}, array_of(TYPE_FLOAT), 1));
+    _texprs.emplace_back(array_membership_expr("array_contains", 15000212, TypeDescriptor(TYPE_DOUBLE).to_thrift(),
+                                               {float_literal(TYPE_DOUBLE, 0.25)}, array_of(TYPE_DOUBLE), 2));
+    ASSERT_OK(ExprsTestHelper::create_and_open_conjunct_ctxs(&_pool, &_runtime_state, &_texprs, &_expr_ctxs));
+    for (ExprContext* ctx : _expr_ctxs) {
+        _expr_containers.emplace_back(ctx);
+    }
+
+    const auto pushed_down = [&](const ScanConjunctsManagerOptions& opts) {
+        ChunkPredicateBuilder<BoxedExprContext, CompoundNodeType::AND> builder(opts, _expr_containers, true);
+        EXPECT_OK(builder.parse_conjuncts().status());
+        return std::vector<bool>{builder.is_pred_normalized(0), builder.is_pred_normalized(1)};
+    };
+    EXPECT_EQ(std::vector<bool>({false, false}), pushed_down(_opts)); // not an ANN / BM25 scan
+    ScanConjunctsManagerOptions top_k = _opts;
+    top_k.enable_array_column_expr_predicate = true;
+    EXPECT_EQ(std::vector<bool>({true, true}), pushed_down(top_k));
+}
+
+// `c MATCH 'query'` on the VARCHAR slot `c` (id 1).
+static TExpr match_expr(const std::string& query) {
+    TExprNode node;
+    node.__set_node_type(TExprNodeType::MATCH_EXPR);
+    node.__set_opcode(TExprOpcode::MATCH);
+    node.__set_type(TypeDescriptor(TYPE_BOOLEAN).to_thrift());
+    node.__set_num_children(2);
+    node.__set_is_nullable(true);
+    TExpr expr;
+    expr.nodes.push_back(node);
+    expr.nodes.push_back(ExprsTestHelper::create_slot_expr_node_t<TYPE_VARCHAR>(0, 1, true));
+    expr.nodes.push_back(varchar_literal(query));
+    return expr;
+}
+
+// `leaves[0] OR leaves[1] OR ...`, a left-deep tree of binary ORs as the FE sends it.
+static TExpr any_of_exprs(const std::vector<TExpr>& leaves) {
+    TExpr expr = leaves[0];
+    for (size_t k = 1; k < leaves.size(); k++) {
+        expr = either(expr, leaves[k]);
+    }
+    return expr;
+}
+
+// An OR of more than max_pushdown_or_predicates MATCHes is pushed down: only the inverted index evaluates a MATCH, so
+// left above the scan it fails the query. An OR without a MATCH stays bound by the limit.
+TEST_F(ChunkPredicateBuilderTest, or_holding_match_pushed_down_beyond_or_limit) {
+    parquet::Utils::SlotDesc slot_descs[] = {
+            {"c", TypeDescriptor::create_varchar_type(TypeDescriptor::MAX_VARCHAR_LENGTH), 1},
+            {"i", TypeDescriptor(TYPE_INT), 2},
+            {""}};
+    _opts.tuple_desc = parquet::Utils::create_tuple_descriptor(&_runtime_state, &_pool, slot_descs);
+    _opts.enable_column_expr_predicate = true;
+
+    const auto match_or = [](int n) {
+        std::vector<TExpr> leaves;
+        for (int k = 0; k < n; k++) {
+            leaves.push_back(match_expr("w" + std::to_string(k)));
+        }
+        return any_of_exprs(leaves);
+    };
+    const auto eq_or = [](int n) {
+        std::vector<TExpr> leaves(n);
+        for (int k = 0; k < n; k++) {
+            append_int_eq_pred(&leaves[k].nodes, 2, k);
+        }
+        return any_of_exprs(leaves);
+    };
+    const auto pushed_down = [&](std::vector<TExpr> texprs) {
+        std::vector<ExprContext*> ctxs;
+        EXPECT_OK(ExprsTestHelper::create_and_open_conjunct_ctxs(&_pool, &_runtime_state, &texprs, &ctxs));
+        std::vector<BoxedExprContext> containers(ctxs.begin(), ctxs.end());
+        ChunkPredicateBuilder<BoxedExprContext, CompoundNodeType::AND> builder(_opts, containers, true);
+        EXPECT_OK(builder.parse_conjuncts().status());
+        std::vector<bool> pushed;
+        for (size_t i = 0; i < containers.size(); i++) {
+            pushed.push_back(builder.is_pred_normalized(i));
+        }
+        return pushed;
+    };
+
+    const int limit = _opts.pred_tree_params.max_pushdown_or_predicates;
+    const int over = limit + 6;
+    EXPECT_EQ(std::vector<bool>({true}), pushed_down({match_or(over)}));
+    EXPECT_EQ(std::vector<bool>({true}), pushed_down({match_or(588)}));
+    EXPECT_EQ(std::vector<bool>({true}), pushed_down({either(eq_or(over), match_expr("x"))}));
+
+    // Without a MATCH the limit holds, for one OR or several together.
+    EXPECT_EQ(std::vector<bool>({true}), pushed_down({eq_or(8)}));
+    EXPECT_EQ(std::vector<bool>({false}), pushed_down({eq_or(over)}));
+    EXPECT_EQ(std::vector<bool>({false, false}), pushed_down({eq_or(limit / 2 + 1), eq_or(limit / 2 + 1)}));
+
+    // An OR holding a MATCH stays pushed down when those without one are undone, before or after it.
+    EXPECT_EQ(std::vector<bool>({false, true, false}),
+              pushed_down({eq_or(limit / 2 + 1), match_or(over), eq_or(limit / 2 + 1)}));
+    EXPECT_EQ(std::vector<bool>({false, true}), pushed_down({eq_or(over), match_or(over)}));
+}
+
+>>>>>>> d8c9951bd36... [BugFix][RB-2521] Push down an OR holding a MATCH beyond max_pushdown_or_predicates (#73298)
 } // namespace starrocks
