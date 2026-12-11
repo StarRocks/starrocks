@@ -263,6 +263,15 @@ public class VectorIndexTest extends PlanTestBase {
         }
     }
 
+    // The TopN above the ANN scan still skips the OFFSET rows, so each segment must return LIMIT + OFFSET candidates.
+    @Test
+    public void testOffsetCountsTowardAnnCandidates() throws Exception {
+        String plan = getVerboseExplain("select c1 from test_l2 "
+                + "order by approx_l2_distance([1.1,2.2,3.3,4.4,5.5], c1) limit 10 offset 5");
+        assertContains(plan, "VECTORINDEX: ON");
+        assertContains(plan, "LimitK: 15, Order: ASC");
+    }
+
     @Test
     public void testNotMeetOrderByRequirement() throws Exception {
         String sql;
