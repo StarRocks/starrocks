@@ -167,6 +167,8 @@ struct OlapReaderStatistics {
     int64_t gin_ngram_dict_count = 0;
     int64_t gin_ngram_dict_filtered = 0;
     int64_t gin_predicate_dict_filtered = 0;
+    // LIKE lookups the builtin inverted index declined because they would cost more than the scan
+    int64_t gin_skipped_lookups = 0;
 
     // How many times a rowset / segment was opened. A tablet scanned in parallel opens the same one once per
     // split, so these grow with the number of splits. The phy_* pair counts each rowset / segment once.
@@ -406,6 +408,7 @@ struct OlapReaderStatistics {
         gin_ngram_dict_count += current.gin_ngram_dict_count - previous.gin_ngram_dict_count;
         gin_ngram_dict_filtered += current.gin_ngram_dict_filtered - previous.gin_ngram_dict_filtered;
         gin_predicate_dict_filtered += current.gin_predicate_dict_filtered - previous.gin_predicate_dict_filtered;
+        gin_skipped_lookups += current.gin_skipped_lookups - previous.gin_skipped_lookups;
         rowsets_read_count += current.rowsets_read_count - previous.rowsets_read_count;
         segments_read_count += current.segments_read_count - previous.segments_read_count;
         phy_rowsets_count += current.phy_rowsets_count - previous.phy_rowsets_count;
@@ -642,6 +645,7 @@ struct OlapReaderStatistics {
         gin_ngram_dict_count += other.gin_ngram_dict_count;
         gin_ngram_dict_filtered += other.gin_ngram_dict_filtered;
         gin_predicate_dict_filtered += other.gin_predicate_dict_filtered;
+        gin_skipped_lookups += other.gin_skipped_lookups;
         rowsets_read_count += other.rowsets_read_count;
         segments_read_count += other.segments_read_count;
         phy_rowsets_count += other.phy_rowsets_count;

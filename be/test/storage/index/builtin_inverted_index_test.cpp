@@ -21,7 +21,9 @@
 
 #include "base/string/slice.h"
 #include "base/testutil/assert.h"
+#include "base/utility/defer_op.h"
 #include "column/chunk_factory.h"
+#include "common/config.h"
 #include "exec/exec_env.h"
 #include "fs/fs_memory.h"
 #include "gen_cpp/segment.pb.h"
@@ -1372,6 +1374,90 @@ TEST_F(BuiltinInvertedIndexTest, test_wildcard_counters_accumulate) {
         // the 2-gram filter drops the two entries without "on" and "ne"; both remaining entries match
         ASSERT_EQ(2 * i, _stats.gin_ngram_dict_filtered);
         ASSERT_EQ(0, _stats.gin_predicate_dict_filtered);
+    }
+}
+
+// A LIKE lookup (try_read_from_inverted_index) is declined when the dictionary entries it would read exceed
+// gin_like_max_dict_entries_ratio * rows_to_scan; the same query through read_from_inverted_index (MATCH) never is.
+TEST_F(BuiltinInvertedIndexTest, test_like_lookup_cost_check) {
+    std::vector<std::optional<std::string>> rows;
+    for (int i = 0; i < 100; ++i) {
+        rows.emplace_back("common prefix " + std::to_string(i) + " tail");
+        rows.emplace_back("repeated value");
+        if (i % 10 == 0) {
+            rows.emplace_back(std::nullopt);
+            rows.emplace_back("rare " + std::to_string(i));
+        }
+    }
+    ASSERT_NO_FATAL_FAILURE(build_parser_none_index("like_cost_check", rows, 3));
+    const size_t num_rows = rows.size(); // 220 rows, 111 dictionary entries
+    const double saved_ratio = config::gin_like_max_dict_entries_ratio;
+    DeferOp restore([&] { config::gin_like_max_dict_entries_ratio = saved_ratio; });
+
+    // A fresh iterator for every lookup: this test is about which lookups are declined, not about reusing one.
+    auto try_read = [&](const std::string& pattern, size_t rows_to_scan, roaring::Roaring* bitmap) -> Status {
+        InvertedIndexIterator* iter = nullptr;
+        RETURN_IF_ERROR(_reader->new_iterator(_tablet_index, &iter, _opts));
+        _iter.reset(iter);
+        Slice query(pattern);
+        return _iter->try_read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_WILDCARD_QUERY,
+                                                   rows_to_scan, bitmap);
+    };
+
+    // 0.1 * 220 = 22 entries allowed: the 100 "common ..." entries are declined, quietly and with an empty result;
+    // the 10 "rare ..." entries and the single "repeated value" entry are not.
+    config::gin_like_max_dict_entries_ratio = 0.1;
+    for (const std::string pattern : {"%common%", "%tail", "common%tail", "%prefix%tail%", "%o%"}) {
+        roaring::Roaring bitmap;
+        const int64_t skipped = _stats.gin_skipped_lookups;
+        Status st = try_read(pattern, num_rows, &bitmap);
+        ASSERT_TRUE(st.is_not_supported()) << pattern << ": " << st;
+        ASSERT_TRUE(bitmap.isEmpty()) << pattern;
+        ASSERT_EQ(skipped + 1, _stats.gin_skipped_lookups) << pattern;
+        // MATCH cannot fall back, so read_from_inverted_index always answers
+        Slice query(pattern);
+        ASSERT_OK(_iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_WILDCARD_QUERY, &bitmap));
+        ASSERT_EQ(like_rows(rows, pattern), bitmap) << pattern;
+    }
+    // a prefix lookup reads no dictionary entry and is never declined
+    for (const std::string pattern :
+         {"%rare%", "rare%", "%repeated%", "%value", "%absent%", "absent%", "%", "%%", "common%", "common prefix 1%"}) {
+        roaring::Roaring bitmap;
+        ASSERT_TRUE(try_read(pattern, num_rows, &bitmap).ok()) << pattern;
+        ASSERT_EQ(like_rows(rows, pattern), bitmap) << pattern;
+    }
+    // the limit follows the rows left to scan, not the segment size
+    {
+        roaring::Roaring bitmap;
+        ASSERT_TRUE(try_read("%rare%", 50, &bitmap).is_not_supported());
+        ASSERT_OK(try_read("%rare%", 100, &bitmap));
+        ASSERT_EQ(like_rows(rows, "%rare%"), bitmap);
+    }
+    // at 1.0 a lookup is declined only when it would test more entries than there are rows left: the 100
+    // "common ..." entries against 99 and 100 rows
+    config::gin_like_max_dict_entries_ratio = 1.0;
+    {
+        roaring::Roaring bitmap;
+        ASSERT_TRUE(try_read("%common%", 99, &bitmap).is_not_supported());
+        ASSERT_OK(try_read("%common%", 100, &bitmap));
+        ASSERT_EQ(like_rows(rows, "%common%"), bitmap);
+    }
+    // a larger ratio, or a negative one (check off), answers everything
+    for (double ratio : {1.0, -1.0}) {
+        config::gin_like_max_dict_entries_ratio = ratio;
+        for (const std::string pattern : {"%common%", "common%", "%tail", "%prefix%tail%", "%rare%"}) {
+            roaring::Roaring bitmap;
+            ASSERT_TRUE(try_read(pattern, num_rows, &bitmap).ok()) << pattern;
+            ASSERT_EQ(like_rows(rows, pattern), bitmap) << pattern;
+        }
+    }
+    // other query types are never declined
+    config::gin_like_max_dict_entries_ratio = 0;
+    {
+        roaring::Roaring bitmap;
+        Slice query("repeated value");
+        ASSERT_OK(_iter->try_read_from_inverted_index("c0", &query, InvertedIndexQueryType::EQUAL_QUERY, 1, &bitmap));
+        ASSERT_EQ(like_rows(rows, "repeated value"), bitmap);
     }
 }
 

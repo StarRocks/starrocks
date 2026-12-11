@@ -82,8 +82,11 @@ private:
     // Reads the raw positive-match posting list for the (NOT) LIKE/MATCH literal.
     // Only used by seek_inverted_index, which layers negation and NULL handling
     // on top; not part of the public predicate surface.
+    // rows_to_scan: the rows the scan would read to evaluate the predicate without the index (see
+    // InvertedIndexIterator::try_read_from_inverted_index()).
     StatusOr<std::optional<roaring::Roaring>> read_inverted_index(const std::string_view column_name,
-                                                                  InvertedIndexIterator* iterator) const;
+                                                                  InvertedIndexIterator* iterator,
+                                                                  size_t rows_to_scan) const;
 
     void _add_expr_ctxs(const std::vector<ExprContext*>& expr_ctxs);
 

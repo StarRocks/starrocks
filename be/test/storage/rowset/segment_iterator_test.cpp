@@ -43,6 +43,7 @@
 #include "fs/remote_read_context.h"
 #include "gen_cpp/tablet_schema.pb.h"
 #include "gtest/gtest.h"
+#include "roaring/roaring.hh"
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
@@ -62,6 +63,7 @@
 #include "storage/seek_tuple.h"
 #include "storage/tablet_schema_helper.h"
 #include "storage_primitive/column_expr_predicate.h"
+#include "storage_primitive/inverted_index_iterator.h"
 #include "storage_primitive/zone_map_detail.h"
 #include "testutil/exprs_test_helper.h"
 #include "types/logical_type.h"
@@ -1860,6 +1862,136 @@ TEST_F(ZoneMapTreeTest, DroppedOrKeepsScanResult) {
     EXPECT_EQ(expected, scan(true, &zone_map_stats));
     EXPECT_GT(zone_map_stats.rows_stats_filtered, 0);
     EXPECT_LE(zone_map_stats.rows_stats_filtered, 2048);
+}
+
+// Records how ColumnExprPredicate::seek_inverted_index() asks an inverted index: LIKE through
+// try_read_from_inverted_index() with the rows left to scan, MATCH through read_from_inverted_index(). Row 1 matches,
+// row 2 is NULL.
+class RecordingInvertedIndexIterator final : public InvertedIndexIterator {
+public:
+    Status read_from_inverted_index(std::string_view, const void*, InvertedIndexQueryType,
+                                    roaring::Roaring* bit_map) override {
+        ++reads;
+        bit_map->add(1);
+        return Status::OK();
+    }
+    Status try_read_from_inverted_index(std::string_view, const void*, InvertedIndexQueryType, size_t rows_to_scan,
+                                        roaring::Roaring* bit_map) override {
+        ++try_reads;
+        last_rows_to_scan = rows_to_scan;
+        if (decline) {
+            return Status::NotSupported("declined");
+        }
+        bit_map->add(1);
+        return Status::OK();
+    }
+    Status read_null(std::string_view, roaring::Roaring* bit_map) override {
+        bit_map->add(2);
+        return Status::OK();
+    }
+    bool is_untokenized() const override { return true; }
+
+    int reads = 0;
+    int try_reads = 0;
+    size_t last_rows_to_scan = 0;
+    bool decline = false;
+};
+
+class InvertedIndexSeekTest : public ZoneMapTreeTest {
+protected:
+    // `c2 [NOT] LIKE '<pattern>'` as an expression predicate.
+    const ColumnPredicate* like_expr(const std::string& pattern, bool with_not) {
+        const TTypeDesc varchar = gen_type_desc(TPrimitiveType::VARCHAR);
+        const TTypeDesc boolean = gen_type_desc(TPrimitiveType::BOOLEAN);
+        TExprNode like;
+        like.node_type = TExprNodeType::FUNCTION_CALL;
+        like.type = boolean;
+        like.num_children = 2;
+        like.is_nullable = true;
+        TFunction fn = ExprsTestHelper::create_builtin_function("like", {varchar, varchar}, boolean, boolean);
+        fn.__set_fid(60010); // LIKE in gensrc/script/functions.py
+        like.__set_fn(fn);
+        TExprNode literal;
+        literal.node_type = TExprNodeType::STRING_LITERAL;
+        literal.type = varchar;
+        literal.num_children = 0;
+        TStringLiteral string_literal;
+        string_literal.value = pattern;
+        literal.__set_string_literal(string_literal);
+        literal.is_nullable = false;
+        TExpr t_expr;
+        if (with_not) {
+            TExprNode not_node;
+            not_node.node_type = TExprNodeType::COMPOUND_PRED;
+            not_node.__set_opcode(TExprOpcode::COMPOUND_NOT);
+            not_node.type = boolean;
+            not_node.num_children = 1;
+            not_node.is_nullable = true;
+            t_expr.nodes.emplace_back(not_node);
+        }
+        t_expr.nodes.emplace_back(like);
+        t_expr.nodes.emplace_back(ExprsTestHelper::create_slot_expr_node_t<TYPE_VARCHAR>(0, _slots[2]->id(), false));
+        t_expr.nodes.emplace_back(literal);
+        return make_expr_pred(t_expr, TYPE_VARCHAR, 2);
+    }
+};
+
+// LIKE goes through try_read_from_inverted_index() with the rows left in the range and may be declined; MATCH goes
+// through read_from_inverted_index(); an empty range asks the index nothing.
+TEST_F(InvertedIndexSeekTest, LikeMayBeDeclinedMatchIsNot) {
+    auto all_rows = [] {
+        roaring::Roaring rows;
+        rows.addRange(0, 10);
+        return rows;
+    };
+    {
+        RecordingInvertedIndexIterator iter;
+        roaring::Roaring rows = all_rows();
+        ASSERT_OK(like_expr("%a%", false)->seek_inverted_index("c2", &iter, &rows));
+        EXPECT_EQ(1, iter.try_reads);
+        EXPECT_EQ(0, iter.reads);
+        EXPECT_EQ(10, iter.last_rows_to_scan);
+        EXPECT_EQ(roaring::Roaring({1}), rows);
+    }
+    {
+        // NOT LIKE: the rows that do not match, without the NULL row
+        RecordingInvertedIndexIterator iter;
+        roaring::Roaring rows = all_rows();
+        ASSERT_OK(like_expr("%a%", true)->seek_inverted_index("c2", &iter, &rows));
+        EXPECT_EQ(1, iter.try_reads);
+        roaring::Roaring expected = all_rows();
+        expected.remove(1);
+        expected.remove(2);
+        EXPECT_EQ(expected, rows);
+    }
+    {
+        // a declined LIKE: NotSupported and the rows untouched, so the scan evaluates the predicate
+        RecordingInvertedIndexIterator iter;
+        iter.decline = true;
+        roaring::Roaring rows = all_rows();
+        Status st = like_expr("%a%", false)->seek_inverted_index("c2", &iter, &rows);
+        EXPECT_TRUE(st.is_not_supported()) << st;
+        EXPECT_EQ(all_rows(), rows);
+    }
+    {
+        // MATCH cannot be evaluated without the index, so it is never offered to decline
+        RecordingInvertedIndexIterator iter;
+        iter.decline = true;
+        roaring::Roaring rows = all_rows();
+        ASSERT_OK(match_expr(false)->seek_inverted_index("c2", &iter, &rows));
+        EXPECT_EQ(0, iter.try_reads);
+        EXPECT_EQ(1, iter.reads);
+        EXPECT_EQ(roaring::Roaring({1}), rows);
+    }
+    {
+        // an earlier predicate left no rows: nothing is looked up
+        RecordingInvertedIndexIterator iter;
+        roaring::Roaring rows;
+        ASSERT_OK(like_expr("%a%", false)->seek_inverted_index("c2", &iter, &rows));
+        ASSERT_OK(match_expr(false)->seek_inverted_index("c2", &iter, &rows));
+        EXPECT_EQ(0, iter.try_reads + iter.reads);
+        EXPECT_TRUE(rows.isEmpty());
+    }
 }
 
 TEST_F(SegmentIteratorTest, BitmapIndexKeepsPartiallyErasedOr) {

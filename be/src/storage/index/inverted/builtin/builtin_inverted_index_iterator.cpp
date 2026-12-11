@@ -18,12 +18,15 @@
 #include <CLucene/analysis/LanguageBasedAnalyzer.h>
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <boost/locale/encoding_errors.hpp>
 #include <boost/locale/encoding_utf.hpp>
+#include <limits>
 #include <memory>
 #include <vector>
 
 #include "column/chunk_factory.h"
+#include "common/config.h"
 #include "common/runtime_profile.h"
 #include "exprs/function_context.h"
 #include "exprs/like_predicate.h"
@@ -128,7 +131,16 @@ Status BuiltinInvertedIndexIterator::_equal_query(const Slice* search_query, roa
     return Status::OK();
 }
 
-Status BuiltinInvertedIndexIterator::_wildcard_query(const Slice* search_query, roaring::Roaring* bitmap) {
+Status BuiltinInvertedIndexIterator::_decline_lookup(size_t dict_entries, size_t max_dict_entries) {
+    _stats->gin_skipped_lookups++;
+    return Status::NotSupported(
+            fmt::format("inverted index lookup declined: it would read {} dictionary entries, more than the {} that "
+                        "gin_like_max_dict_entries_ratio allows for the rows to scan",
+                        dict_entries, max_dict_entries));
+}
+
+Status BuiltinInvertedIndexIterator::_wildcard_query(const Slice* search_query, size_t max_dict_entries,
+                                                     roaring::Roaring* bitmap) {
     if (_stats == nullptr) {
         return Status::InternalError("stats is null for builtin inverted index");
     }
@@ -138,8 +150,9 @@ Status BuiltinInvertedIndexIterator::_wildcard_query(const Slice* search_query, 
         return Status::InternalError("invalid wildcard query for builtin inverted index");
     }
 
-    if (wildcard_pos == search_query->get_size() - 1 && search_query->get_size() == 1) {
-        // It means all the rows are matched.
+    if (std::all_of(search_query->data, search_query->data + search_query->get_size(),
+                    [](char c) { return c == '%'; })) {
+        // '%', '%%', ...: every non-NULL row matches; no need to read the dictionary.
         bitmap->addRange(0, _segment_rows);
         roaring::Roaring null_map;
         RETURN_IF_ERROR(_bitmap_itr->read_null_bitmap(&null_map));
@@ -187,6 +200,8 @@ Status BuiltinInvertedIndexIterator::_wildcard_query(const Slice* search_query, 
             // prefix not found
             return Status::OK();
         }
+        // No cost check here: a prefix lookup reads no dictionary entry, only the posting lists of the prefix range,
+        // and that costs about as much as scanning the column even when every row has an entry of its own.
 
         Buffer<rowid_t> hit_rowids(upper.first - lower.first);
         std::iota(hit_rowids.begin(), hit_rowids.end(), lower.first);
@@ -256,6 +271,12 @@ Status BuiltinInvertedIndexIterator::_wildcard_query(const Slice* search_query, 
     }
 
     Buffer<rowid_t> hit_rowids;
+    // Every entry left is read from the dictionary pages and tested, and then posting lists are read to build the
+    // matching rows.
+    // That is the expensive part, so decide here, once the n-gram filter has cut the candidates.
+    if (filtered_key_words.cardinality() > max_dict_entries) {
+        return _decline_lookup(filtered_key_words.cardinality(), max_dict_entries);
+    }
     {
         SCOPED_RAW_TIMER(&_stats->gin_predicate_filter_dict_ns);
         // Check if pattern starts/ends with '%' to enforce SQL LIKE semantics
@@ -319,7 +340,7 @@ Status BuiltinInvertedIndexIterator::read_from_inverted_index(const std::string_
         break;
     }
     case InvertedIndexQueryType::MATCH_WILDCARD_QUERY: {
-        RETURN_IF_ERROR(_wildcard_query(search_query, bitmap));
+        RETURN_IF_ERROR(_wildcard_query(search_query, std::numeric_limits<size_t>::max(), bitmap));
         break;
     }
     case InvertedIndexQueryType::MATCH_ALL_QUERY:
@@ -361,6 +382,25 @@ Status BuiltinInvertedIndexIterator::read_from_inverted_index(const std::string_
         return Status::InvalidArgument("do not support query type");
     }
     return Status::OK();
+}
+
+Status BuiltinInvertedIndexIterator::try_read_from_inverted_index(const std::string_view column_name,
+                                                                  const void* query_value,
+                                                                  InvertedIndexQueryType query_type,
+                                                                  size_t rows_to_scan, roaring::Roaring* bitmap) {
+    const double ratio = config::gin_like_max_dict_entries_ratio;
+    // a negative (or NaN) ratio turns the check off
+    if (query_type != InvertedIndexQueryType::MATCH_WILDCARD_QUERY || !(ratio >= 0)) {
+        return read_from_inverted_index(column_name, query_value, query_type, bitmap);
+    }
+    // A wildcard query reads dictionary entries (one per distinct value of the segment) and the posting lists of
+    // the entries that match. With many entries compared with the rows to scan, scanning the column is cheaper.
+    const double limit = ratio * static_cast<double>(rows_to_scan);
+    const size_t max_dict_entries = limit >= static_cast<double>(std::numeric_limits<size_t>::max())
+                                            ? std::numeric_limits<size_t>::max()
+                                            : static_cast<size_t>(limit);
+    bitmap->clear();
+    return _wildcard_query(reinterpret_cast<const Slice*>(query_value), max_dict_entries, bitmap);
 }
 
 Status BuiltinInvertedIndexIterator::read_null(const std::string_view column_name, roaring::Roaring* bitmap) {
