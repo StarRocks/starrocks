@@ -1,12 +1,7 @@
 -- name: test_iceberg_shredding_variant_query
 
 -- Create Hadoop Catalog
-create external catalog iceberg_shredding_test_${uuid0}
-PROPERTIES (
-    "type"="iceberg", 
-    "iceberg.catalog.type"="hadoop", 
-    "iceberg.catalog.warehouse"="${storage_root}/test_iceberg_shredding_variant_query/${uuid0}/warehouse/"${storage_catalog_props}
-);
+function: create_iceberg_catalog("iceberg_shredding_test_${uuid0}", "hadoop", "${storage_root}/test_iceberg_shredding_variant_query/${uuid0}/warehouse/")
 
 -- Prepare warehouse directory
 shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_shredding_variant_query/${uuid0}/warehouse/zya > /dev/null

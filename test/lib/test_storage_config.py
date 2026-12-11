@@ -28,15 +28,16 @@ import storage_config  # noqa: E402
 
 
 class StorageConfigTest(unittest.TestCase):
-    def test_oss_keeps_the_original_statement(self):
+    def test_oss_emits_s3_credentials(self):
         cfg = storage_config.resolve(
             backend="oss", bucket="ci-bucket", access_key="AK", secret_key="SK",
             endpoint="http://oss.example.com/", region="cn-test",
         )
         self.assertEqual("oss://ci-bucket", cfg.root)
         self.assertEqual("ossutil64", cfg.cli)
-        # No credential suffix: OSS statements must expand exactly as before.
-        self.assertEqual("", cfg.catalog_props)
+        self.assertEqual("AK", cfg.catalog_props["aws.s3.access_key"])
+        self.assertEqual("SK", cfg.catalog_props["aws.s3.secret_key"])
+        self.assertEqual("http://oss.example.com/", cfg.catalog_props["aws.s3.endpoint"])
 
     def test_s3_emits_s3_credentials(self):
         cfg = storage_config.resolve(
@@ -46,12 +47,11 @@ class StorageConfigTest(unittest.TestCase):
         self.assertEqual("s3://b", cfg.root)
         self.assertNotEqual("ossutil64", cfg.cli)
         self.assertTrue(cfg.cli.endswith(os.path.join("bin", "storage-cli")))
-        self.assertTrue(cfg.catalog_props.startswith(", "))
-        self.assertIn('"aws.s3.access_key" = "AK"', cfg.catalog_props)
-        self.assertIn('"aws.s3.secret_key" = "SK"', cfg.catalog_props)
-        self.assertIn('"aws.s3.endpoint" = "http://s3:9000"', cfg.catalog_props)
-        self.assertIn('"aws.s3.region" = "us-east-1"', cfg.catalog_props)
-        self.assertNotIn("enable_path_style_access", cfg.catalog_props)
+        self.assertEqual("AK", cfg.catalog_props["aws.s3.access_key"])
+        self.assertEqual("SK", cfg.catalog_props["aws.s3.secret_key"])
+        self.assertEqual("http://s3:9000", cfg.catalog_props["aws.s3.endpoint"])
+        self.assertEqual("us-east-1", cfg.catalog_props["aws.s3.region"])
+        self.assertNotIn("aws.s3.enable_path_style_access", cfg.catalog_props)
 
     def test_minio_enables_path_style_by_default(self):
         cfg = storage_config.resolve(
@@ -59,19 +59,19 @@ class StorageConfigTest(unittest.TestCase):
             endpoint="http://127.0.0.1:39000",
         )
         self.assertEqual("s3://b", cfg.root)
-        self.assertIn('"aws.s3.enable_path_style_access" = "true"', cfg.catalog_props)
+        self.assertEqual("true", cfg.catalog_props["aws.s3.enable_path_style_access"])
 
     def test_path_style_can_be_overridden(self):
         cfg = storage_config.resolve(
             backend="minio", bucket="b", access_key="AK", secret_key="SK",
             endpoint="http://127.0.0.1:39000", path_style="false",
         )
-        self.assertNotIn("enable_path_style_access", cfg.catalog_props)
+        self.assertNotIn("aws.s3.enable_path_style_access", cfg.catalog_props)
 
     def test_local_uses_file_root_and_no_credentials(self):
         cfg = storage_config.resolve(backend="local")
         self.assertEqual(storage_config.DEFAULT_LOCAL_ROOT, cfg.root)
-        self.assertEqual("", cfg.catalog_props)
+        self.assertEqual({}, cfg.catalog_props)
         self.assertTrue(cfg.cli.endswith(os.path.join("bin", "storage-cli")))
 
     def test_root_override_wins(self):

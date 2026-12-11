@@ -675,19 +675,20 @@ class StarrocksSQLApiLib(object):
 
                 self.__setattr__(each_env_key, each_env_value)
 
-        # Derive ${storage_root} / ${storage_cli} / ${storage_catalog_props} from
-        # the configured backend. Tests template these instead of hard-coding oss://.
+        # Derive ${storage_root} / ${storage_cli} and the catalog property dict
+        # from the configured backend, instead of hard-coding oss:// in cases.
         self._init_storage_config()
 
         StarrocksSQLApiLib._instance = True
 
     def _init_storage_config(self):
-        """Resolve ${storage_root} / ${storage_cli} / ${storage_catalog_props}.
+        """Resolve ${storage_root}, ${storage_cli} and the catalog properties.
 
-        CI keeps the historical OSS layout (object_store_type=oss), so every
-        derived value matches what the tests used to hard-code. Local runs set
+        CI keeps the historical OSS layout (object_store_type=oss), so the
+        derived values match what the tests used to hard-code. Local runs set
         object_store_type to s3/minio/local and reuse the same test files; the
         credential fields are read from [env.oss], the S3-compatible block.
+        create_iceberg_catalog consumes the property dict; cases never see it.
         """
         secret_key = getattr(self, "oss_sk", "")
         config = storage_config.resolve(
@@ -964,16 +965,23 @@ class StarrocksSQLApiLib(object):
     def use_database(self, db_name):
         return self.execute_sql("use %s" % db_name)
 
-    def create_iceberg_catalog(self, catalog_name, catalog_type):
+    def create_iceberg_catalog(self, catalog_name, catalog_type, warehouse=""):
         """
         Create an iceberg external catalog for SQL tests, dispatching to a
         builder per backend type. Each builder reads its own sr.conf vars
         and does whatever pre-setup that type needs (e.g. mkdir the
         hadoop-file warehouse root).
 
+        When ``warehouse`` is given, the catalog is created against that
+        location and the configured object store's credentials are appended;
+        the case then only passes the location, never a SQL fragment.
+
         :param catalog_name: catalog name (already ${uuid0}-resolved)
         :param catalog_type: one of {"hive", "hadoop"}
+        :param warehouse: optional resolved location (oss://, s3://, file://)
         """
+        if warehouse:
+            return self._create_iceberg_catalog_with_warehouse(catalog_name, catalog_type, warehouse)
         builders = {
             "hive": self._create_iceberg_catalog_hive,
             "hadoop": self._create_iceberg_catalog_hadoop,
@@ -981,6 +989,21 @@ class StarrocksSQLApiLib(object):
         builder = builders.get(catalog_type)
         tools.assert_is_not_none(builder, "unknown iceberg catalog type: %s" % catalog_type)
         return builder(catalog_name)
+
+    def _create_iceberg_catalog_with_warehouse(self, catalog_name, catalog_type, warehouse):
+        """Create a catalog against an already-resolved object-store location."""
+        props = [
+            '"type" = "iceberg"',
+            '"iceberg.catalog.type" = "%s"' % catalog_type,
+            '"iceberg.catalog.warehouse" = "%s"' % warehouse,
+        ]
+        if catalog_type == "hive":
+            props.append('"iceberg.catalog.hive.metastore.uris" = "%s"'
+                         % getattr(self, "iceberg_catalog_hive_metastore_uris", ""))
+        props.extend('"%s" = "%s"' % (key, value) for key, value in self.storage_catalog_props.items())
+        sql = "create external catalog %s properties (\n  %s\n)" % (catalog_name, ",\n  ".join(props))
+        res = self.execute_sql(sql)
+        tools.assert_true(res["status"], "create %s iceberg catalog failed: %s" % (catalog_type, res.get("msg")))
 
     def _create_iceberg_catalog_hive(self, catalog_name):
         """

@@ -14,15 +14,16 @@
 
 """Resolve the object-storage backend used by the SQL test templates.
 
-The tests write ``${storage_root}``, ``${storage_cli}`` and
-``${storage_catalog_props}`` instead of hard-coding OSS. This module turns the
-configured backend into those values. It deliberately has no imports from the
-test framework so it can be unit-tested without cup, a driver or a cluster.
+The tests write ``${storage_root}`` and ``${storage_cli}`` instead of
+hard-coding OSS. Catalog creation goes through ``create_iceberg_catalog``,
+which takes the location as an argument and appends ``catalog_props`` in
+Python. It deliberately has no imports from the test framework so it can be
+unit-tested without cup, a driver or a cluster.
 
 CI keeps ``object_store_type=oss``:
-  ${storage_root}          -> oss://<bucket>
-  ${storage_cli}           -> ossutil64
-  ${storage_catalog_props} -> "" (the statement stays byte-for-byte as before)
+  ${storage_root} -> oss://<bucket>
+  ${storage_cli}  -> ossutil64
+  catalog_props   -> aws.s3.* credentials
 
 Local runs flip it to s3/minio/local and reuse the same test files.
 """
@@ -44,8 +45,9 @@ def resolve(backend="oss", bucket="", access_key="", secret_key="", endpoint="",
             path_style="", root_override=""):
     """Return the StorageConfig for one backend.
 
-    ``catalog_props`` is a comma-prefixed SQL suffix (empty for OSS so an OSS
-    statement is unchanged). ``env`` is exported to every ``shell:`` command.
+    ``catalog_props`` is a dict of catalog properties (IAM credentials, endpoint
+    and path style) for an object store; it is empty for local disk. ``env`` is
+    exported to every ``shell:`` command.
     """
     backend = (backend or "oss").strip().lower()
     if backend not in BACKENDS:
@@ -53,23 +55,21 @@ def resolve(backend="oss", bucket="", access_key="", secret_key="", endpoint="",
 
     if backend == "local":
         root = (root_override or DEFAULT_LOCAL_ROOT).rstrip("/")
-        catalog_props = ""
+        catalog_props = {}
     else:
         scheme = "oss" if backend == "oss" else "s3"
         root = (root_override or ("%s://%s" % (scheme, bucket))).rstrip("/")
         path_style = path_style or ("true" if backend == "minio" else "false")
-        props = [
-            ("aws.s3.access_key", access_key),
-            ("aws.s3.secret_key", secret_key),
-            ("aws.s3.endpoint", endpoint),
-        ]
+        props = {
+            "aws.s3.access_key": access_key,
+            "aws.s3.secret_key": secret_key,
+            "aws.s3.endpoint": endpoint,
+        }
         if region:
-            props.append(("aws.s3.region", region))
+            props["aws.s3.region"] = region
         if str(path_style).lower() == "true":
-            props.append(("aws.s3.enable_path_style_access", "true"))
-        # OSS already worked without catalog-level credentials; emitting them
-        # would change what the statement sends to the server.
-        catalog_props = "" if backend == "oss" else ", " + ", ".join('"%s" = "%s"' % kv for kv in props)
+            props["aws.s3.enable_path_style_access"] = "true"
+        catalog_props = props
 
     cli = "ossutil64" if backend == "oss" else _shim_path()
     env = {

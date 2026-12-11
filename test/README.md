@@ -58,13 +58,18 @@ url = http://${mysql-client:host}:${mysql-client:http_port}
 
 #### Object storage backend
 
-Cases that need an object store use three template variables instead of
+Cases that need an object store use two template variables instead of
 hard-coding OSS:
 
 * `${storage_root}` - `oss://<bucket>`, `s3://<bucket>` or `file://<path>`
 * `${storage_cli}` - `ossutil64` (CI) or `bin/storage-cli`
-* `${storage_catalog_props}` - a comma-prefixed SQL suffix with the backend's
-  credentials; it is empty for OSS so the original statement is unchanged
+
+Catalog creation goes through `create_iceberg_catalog`, which takes the
+location as an argument and adds the backend's credentials in Python:
+
+```sql
+function: create_iceberg_catalog("iceberg_cat_${uuid0}", "hadoop", "${storage_root}/db/warehouse/")
+```
 
 Select the backend under `[replace]` and keep the credentials in `[env.oss]`:
 
