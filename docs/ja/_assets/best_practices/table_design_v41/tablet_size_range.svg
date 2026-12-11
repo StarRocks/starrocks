@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="185" viewBox="0 0 900 185" font-family="'Helvetica Neue', Arial, 'PingFang SC', 'Hiragino Sans', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif">
+<rect width="900" height="185" fill="#ffffff"/>
+<rect x="40" y="60" width="220" height="70" rx="0" fill="#fbefd2" stroke="#e0a020" stroke-width="1.5"/>
+<text x="150.0" y="90" font-size="15" fill="#1f2933" text-anchor="middle" font-weight="bold">タブレットが多すぎる</text>
+<text x="150.0" y="115" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="normal">負荷増・遅延の揺らぎ</text>
+<rect x="260" y="60" width="300" height="70" rx="0" fill="#dff3e6" stroke="#2e9d5b" stroke-width="1.5"/>
+<text x="410.0" y="90" font-size="15" fill="#1f2933" text-anchor="middle" font-weight="bold">推奨</text>
+<text x="410.0" y="115" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="normal">10–50 GB</text>
+<rect x="560" y="60" width="160" height="70" rx="0" fill="#eef6e9" stroke="#8bbf6a" stroke-width="1.5"/>
+<text x="640.0" y="90" font-size="15" fill="#1f2933" text-anchor="middle" font-weight="bold">許容</text>
+<text x="640.0" y="115" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="normal">50–100 GB</text>
+<rect x="720" y="60" width="140" height="70" rx="0" fill="#f9dddd" stroke="#d64545" stroke-width="1.5"/>
+<text x="790.0" y="90" font-size="15" fill="#1f2933" text-anchor="middle" font-weight="bold">避ける</text>
+<text x="790.0" y="115" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="normal">単一ノードが上限</text>
+<line x1="40" y1="130" x2="40" y2="145" stroke="#1f2933" stroke-width="1.5"/>
+<text x="40" y="165" font-size="13" fill="#1f2933" text-anchor="middle" font-weight="normal">1 GB</text>
+<line x1="260" y1="130" x2="260" y2="145" stroke="#1f2933" stroke-width="1.5"/>
+<text x="260" y="165" font-size="13" fill="#1f2933" text-anchor="middle" font-weight="normal">10 GB</text>
+<line x1="560" y1="130" x2="560" y2="145" stroke="#1f2933" stroke-width="1.5"/>
+<text x="560" y="165" font-size="13" fill="#1f2933" text-anchor="middle" font-weight="normal">50 GB</text>
+<line x1="720" y1="130" x2="720" y2="145" stroke="#1f2933" stroke-width="1.5"/>
+<text x="720" y="165" font-size="13" fill="#1f2933" text-anchor="middle" font-weight="normal">100 GB</text>
+<text x="450" y="40" font-size="15" fill="#5f6b7a" text-anchor="middle" font-weight="bold">タブレットあたりのサイズ</text>
+</svg>
