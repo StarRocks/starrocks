@@ -75,6 +75,15 @@ Status BloomFilter::create(BloomFilterAlgorithmPB algorithm, std::unique_ptr<Blo
     return Status::OK();
 }
 
+uint64_t BloomFilter::hash(const char* buf, uint32_t size) const {
+    if (_hash_strategy == Hasher::HashStrategy::XXHASH64) {
+        return HashUtil::xx_hash64(buf, size, _seed);
+    }
+    uint64_t hash_code = 0;
+    murmur_hash3_x64_64(buf, size, _seed, &hash_code);
+    return hash_code;
+}
+
 inline uint32_t used_bits(uint64_t value) {
     // counting leading zero, builtin function, this will generate BSR(Bit Scan Reverse)
     // instruction for X86
@@ -86,18 +95,27 @@ inline uint32_t used_bits(uint64_t value) {
 
 uint32_t BloomFilter::_optimal_bit_num(uint64_t n, double fpp) {
     // ref parquet bloom_filter branch(BlockSplitBloomFilter.java)
-    uint32_t num_bits = -8 * (double)n / log(1 - pow(fpp, 1.0 / 8));
-    uint32_t max_bits = MAXIMUM_BYTES << 3;
-    if (num_bits > max_bits || num_bits < 0) {
-        num_bits = max_bits;
+    constexpr uint32_t kMinBits = MINIMUM_BYTES << 3;
+    constexpr uint32_t kMaxBits = MAXIMUM_BYTES << 3;
+    if (n == 0 || !(fpp > 0.0 && fpp < 1.0)) {
+        return kMinBits;
     }
-
+    const double raw_bits = -8.0 * static_cast<double>(n) / std::log(1.0 - std::pow(fpp, 1.0 / 8.0));
+    if (!std::isfinite(raw_bits) || raw_bits >= static_cast<double>(kMaxBits)) {
+        return kMaxBits;
+    }
+    if (raw_bits <= static_cast<double>(kMinBits)) {
+        return kMinBits;
+    }
+    uint32_t num_bits = static_cast<uint32_t>(raw_bits);
     // Get closest power of 2 if bits is not power of 2.
-    if ((num_bits && (num_bits - 1)) != 0) {
-        num_bits = 1 << used_bits(num_bits);
+    if ((num_bits & (num_bits - 1)) != 0) {
+        num_bits = 1U << used_bits(num_bits);
     }
-    if (num_bits < MINIMUM_BYTES << 3) {
-        num_bits = MINIMUM_BYTES << 3;
+    if (num_bits < kMinBits) {
+        num_bits = kMinBits;
+    } else if (num_bits > kMaxBits) {
+        num_bits = kMaxBits;
     }
     return num_bits;
 }
