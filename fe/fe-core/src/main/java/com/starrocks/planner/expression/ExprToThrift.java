@@ -474,7 +474,12 @@ public final class ExprToThrift {
         public Void visitCaseWhenExpr(CaseExpr node, TExprNode msg) {
             msg.node_type = TExprNodeType.CASE_EXPR;
             msg.case_expr = new TCaseExpr(node.hasCaseExpr(), node.hasElseExpr());
-            msg.setChild_type(TypeSerializer.toThrift(node.getChild(0).getType().getPrimitiveType()));
+            Type childType = node.getChild(0).getType();
+            msg.setChild_type(TypeSerializer.toThrift(childType.getPrimitiveType()));
+            if (node.hasCaseExpr() && childType.isComplexType()) {
+                // see ExecCaseWhen.toThrift
+                msg.setChild_type_desc(TypeSerializer.toThrift(childType));
+            }
             return null;
         }
 
