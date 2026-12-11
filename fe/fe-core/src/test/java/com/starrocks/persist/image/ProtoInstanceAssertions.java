@@ -30,6 +30,11 @@ public final class ProtoInstanceAssertions {
     static final Map<String, List<String>> INSTANCES_BY_KIND = Map.ofEntries(
             Map.entry("ComputeResourcePB", List.of(
                     "warehouse")),
+            Map.entry("DistributionInfoPB", List.of("hash", "random", "")),
+            Map.entry("PartitionInfoPB", List.of("", "range", "list", "expression_range", "expression_range_v2")),
+            Map.entry("TablePB", List.of("mysql", "olap", "external_olap", "view", "es", "hive", "iceberg", "hudi", "jdbc",
+                    "materialized_view", "lake", "file", "lake_materialized_view")),
+            Map.entry("TvrVersionRangePB", List.of("", "")),
             Map.entry("FunctionPB", List.of(
                     "scalar", "aggregate", "table", "sql")),
             Map.entry("ResourcePB", List.of(

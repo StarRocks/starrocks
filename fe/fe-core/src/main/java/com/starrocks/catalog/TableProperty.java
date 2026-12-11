@@ -54,6 +54,9 @@ import com.starrocks.common.util.WriteQuorum;
 import com.starrocks.lake.StorageInfo;
 import com.starrocks.persist.OperationType;
 import com.starrocks.persist.gson.GsonPostProcessable;
+import com.starrocks.persist.image.ProtoLists;
+import com.starrocks.persist.image.ProtoMaps;
+import com.starrocks.persist.proto.TablePropertyPB;
 import com.starrocks.server.RunMode;
 import com.starrocks.sql.analyzer.AnalyzerUtils;
 import com.starrocks.sql.analyzer.SemanticException;
@@ -1562,15 +1565,78 @@ public class TableProperty implements Writable, GsonPostProcessable {
         return tableQueryTimeout;
     }
 
+    public TablePropertyPB toProto() {
+        TablePropertyPB.Builder builder = TablePropertyPB.newBuilder()
+                .setLightWeightTabletCreation(lightWeightTabletCreation)
+                .setCompressionLevel(compressionLevel)
+                .setHasDelete(hasDelete)
+                .setHasForbiddenGlobalDict(hasForbiddenGlobalDict)
+                .setLakeCompactionMaxParallel(lakeCompactionMaxParallel)
+                .setEnableStatisticCollectOnFirstLoad(enableStatisticCollectOnFirstLoad)
+                .setEnableStatisticCollectOnFirstLoadSet(enableStatisticCollectOnFirstLoadSet)
+                .setTableQueryTimeout(tableQueryTimeout);
+        if (properties != null) {
+            builder.putAllProperties(ProtoMaps.withoutNullValues(properties));
+        }
+        if (noDictColumns != null) {
+            builder.addAllNoDictColumns(ProtoLists.nonNullValues(noDictColumns));
+        }
+        if (storageInfo != null) {
+            builder.setStorageInfo(storageInfo.toProto());
+        }
+        return builder.build();
+    }
+
+    public static TableProperty fromProto(TablePropertyPB pb) throws IOException {
+        TableProperty property = new TableProperty(Maps.newLinkedHashMap(pb.getPropertiesMap()));
+        if (pb.hasLightWeightTabletCreation()) {
+            property.lightWeightTabletCreation = pb.getLightWeightTabletCreation();
+        }
+        if (pb.hasCompressionLevel()) {
+            property.compressionLevel = pb.getCompressionLevel();
+        }
+        if (pb.hasHasDelete()) {
+            property.hasDelete = pb.getHasDelete();
+        }
+        if (pb.hasHasForbiddenGlobalDict()) {
+            property.hasForbiddenGlobalDict = pb.getHasForbiddenGlobalDict();
+        }
+        property.noDictColumns = new HashSet<>(pb.getNoDictColumnsList());
+        if (pb.hasStorageInfo()) {
+            property.storageInfo = StorageInfo.fromProto(pb.getStorageInfo());
+        }
+        if (pb.hasLakeCompactionMaxParallel()) {
+            property.lakeCompactionMaxParallel = pb.getLakeCompactionMaxParallel();
+        }
+        if (pb.hasEnableStatisticCollectOnFirstLoad()) {
+            property.enableStatisticCollectOnFirstLoad = pb.getEnableStatisticCollectOnFirstLoad();
+        }
+        if (pb.hasEnableStatisticCollectOnFirstLoadSet()) {
+            property.enableStatisticCollectOnFirstLoadSet = pb.getEnableStatisticCollectOnFirstLoadSet();
+        }
+        if (pb.hasTableQueryTimeout()) {
+            property.tableQueryTimeout = pb.getTableQueryTimeout();
+        }
+        property.rebuildFromProperties();
+        return property;
+    }
+
     @Override
     public void gsonPostProcess() throws IOException {
+        buildInMemory();
+        rebuildFromProperties();
+    }
+
+    /**
+     * Derives the typed properties from the property map. Shared by the GSON hook and {@link #fromProto}.
+     */
+    private void rebuildFromProperties() {
         try {
             buildDynamicProperty();
         } catch (Exception ex) {
             LOG.warn("build dynamic property failed", ex);
         }
         buildReplicationNum();
-        buildInMemory();
         buildStorageVolume();
         buildStorageCoolDownTTL();
         buildEnablePersistentIndex();

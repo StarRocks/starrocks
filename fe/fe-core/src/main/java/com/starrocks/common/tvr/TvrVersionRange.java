@@ -16,6 +16,10 @@ package com.starrocks.common.tvr;
 
 import com.google.common.base.Preconditions;
 import com.google.gson.annotations.SerializedName;
+import com.starrocks.persist.image.ProtoKinds;
+import com.starrocks.persist.proto.TvrVersionRangePB;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 import java.util.Objects;
 import java.util.Optional;
@@ -72,6 +76,36 @@ public abstract class TvrVersionRange {
 
     public abstract TvrVersionRange copy(TvrVersion from, TvrVersion to);
 
+    public TvrVersionRangePB toProto() {
+        TvrVersionRangePB.Kind kind;
+        if (this instanceof TvrTableSnapshot) {
+            kind = TvrVersionRangePB.Kind.SNAPSHOT;
+        } else if (this instanceof TvrTableDelta) {
+            kind = TvrVersionRangePB.Kind.DELTA;
+        } else {
+            throw new IllegalStateException("version range class " + getClass().getName() + " cannot be persisted");
+        }
+        return TvrVersionRangePB.newBuilder().setKind(kind).setFrom(from.toProto()).setTo(to.toProto()).build();
+    }
+
+    public static TvrVersionRange fromProto(TvrVersionRangePB pb) {
+        ProtoKinds.checkKnown(pb.getKind(), pb.getKindValue());
+        if (!pb.hasTo() || (pb.getKind() == TvrVersionRangePB.Kind.DELTA && !pb.hasFrom())) {
+            LOG.warn("Ignoring incomplete {} image version range", pb.getKind());
+            return pb.getKind() == TvrVersionRangePB.Kind.SNAPSHOT ? TvrTableSnapshot.empty() : TvrTableDelta.empty();
+        }
+        TvrVersion to = TvrVersion.fromProto(pb.getTo());
+        switch (pb.getKind()) {
+            case SNAPSHOT:
+                // A snapshot always starts at MIN; the constructor owns that.
+                return new TvrTableSnapshot(to);
+            case DELTA:
+                return new TvrTableDelta(TvrVersion.fromProto(pb.getFrom()), to);
+            default:
+                throw ProtoKinds.unknown(pb.getKind(), pb.getKindValue());
+        }
+    }
+
     @Override
     public int hashCode() {
         return Objects.hash(from, to);
@@ -93,4 +127,6 @@ public abstract class TvrVersionRange {
     public String toString() {
         return "Delta@(" + from + ", " + to + ")";
     }
+
+    private static final Logger LOG = LogManager.getLogger(TvrVersionRange.class);
 }
