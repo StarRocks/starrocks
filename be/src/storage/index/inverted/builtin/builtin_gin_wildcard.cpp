@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <string>
 
 namespace starrocks {
@@ -71,13 +72,19 @@ bool BuiltinGinWildcardPattern::matches(const Slice& term) const {
             continue;
         }
 
-        // StringSearcher compares bytes as uint8_t (UTF-8 bytes >= 0x80 included)
-        const auto* haystack_end = reinterpret_cast<const uint8_t*>(end);
-        const auto* found = _searchers[i].search(reinterpret_cast<const uint8_t*>(pos), haystack_end);
-        if (found == haystack_end) {
+        const char* found;
+        if (keyword.size <= 16) {
+            // StringSearcher compares bytes as uint8_t (UTF-8 bytes >= 0x80 included)
+            const auto* haystack_end = reinterpret_cast<const uint8_t*>(end);
+            const auto* hit = _searchers[i].search(reinterpret_cast<const uint8_t*>(pos), haystack_end);
+            found = hit == haystack_end ? nullptr : reinterpret_cast<const char*>(hit);
+        } else {
+            found = static_cast<const char*>(memmem(pos, end - pos, keyword.data, keyword.size));
+        }
+        if (found == nullptr) {
             return false;
         }
-        pos = reinterpret_cast<const char*>(found) + keyword.size;
+        pos = found + keyword.size;
     }
     return true;
 }

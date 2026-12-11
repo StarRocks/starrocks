@@ -46,6 +46,9 @@ private:
     std::vector<std::string> _keywords;
     // One SSE substring searcher per keyword, built once per pattern: dictionary terms can be long (a whole value on
     // an untokenized index), and a byte-by-byte search costs as much as reading them. Each points into its keyword.
+    // It compares 16 bytes of a position at once and the rest of a longer keyword byte by byte, which is quadratic
+    // on repetitive terms ('aaa...ab' in 'aaaa...'), so a keyword of more than 16 bytes is searched with memmem(),
+    // which is linear.
     std::vector<StringSearcher> _searchers;
     bool _starts_with_wildcard = false;
     bool _ends_with_wildcard = false;
