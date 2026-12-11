@@ -25,9 +25,11 @@ import com.starrocks.connector.trino.TrinoParserUnsupportedException;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.GlobalVariable;
 import com.starrocks.qe.SessionVariable;
+import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.analyzer.TypeDefAnalyzer;
+import com.starrocks.sql.ast.DdlStmt;
 import com.starrocks.sql.ast.ImportColumnsStmt;
 import com.starrocks.sql.ast.OriginStatement;
 import com.starrocks.sql.ast.PrepareStmt;
@@ -136,7 +138,7 @@ public class SqlParser {
             throw e;
         }
         if (statements.isEmpty() || statements.stream().anyMatch(Objects::isNull)) {
-            return parseWithStarRocksDialect(sql, sessionVariable);
+            return parseWithStarRocksDialect(sql, sessionVariable, true);
         }
         return statements;
     }
@@ -155,7 +157,7 @@ public class SqlParser {
     private static List<StatementBase> tryParseWithStarRocksDialect(String sql, SessionVariable sessionVariable,
                                                                     Exception trinoException) {
         try {
-            return parseWithStarRocksDialect(sql, sessionVariable);
+            return parseWithStarRocksDialect(sql, sessionVariable, true);
         } catch (Exception starRocksException) {
             LOG.warn("StarRocks parse sql [{}] error, cause by {}", LogUtil.desensitizeText(sql),
                     LogUtil.desensitizeToString(starRocksException));
@@ -171,6 +173,21 @@ public class SqlParser {
     }
 
     private static List<StatementBase> parseWithStarRocksDialect(String sql, SessionVariable sessionVariable) {
+        return parseWithStarRocksDialect(sql, sessionVariable, false);
+    }
+
+    /**
+     * @param trinoFallback the statements were written for a Trino session and the Trino parser rejected the batch,
+     *                      so a statement that runs now keeps Trino integer division
+     */
+    private static List<StatementBase> parseWithStarRocksDialect(String sql, SessionVariable sessionVariable,
+                                                                 boolean trinoFallback) {
+        // The parse session carries the mode into every nested parse: hint expressions and quoted PREPARE bodies
+        SessionVariable parseSession = trinoFallback ?
+                withSqlMode(sessionVariable, sessionVariable.getSqlMode() | SqlModeHelper.MODE_TRINO_INTEGER_DIVISION) :
+                sessionVariable;
+        boolean trinoIntegerDivision =
+                SqlModeHelper.check(parseSession.getSqlMode(), SqlModeHelper.MODE_TRINO_INTEGER_DIVISION);
         List<StatementBase> statements = Lists.newArrayList();
         Pair<ParserRuleContext, com.starrocks.sql.parser.StarRocksParser> pair =
                 invokeParser(sql, sessionVariable, com.starrocks.sql.parser.StarRocksParser::sqlStatements);
@@ -179,14 +196,16 @@ public class SqlParser {
         List<com.starrocks.sql.parser.StarRocksParser.SingleStatementContext> singleStatementContexts =
                 sqlStatementsContext.singleStatement();
         for (int idx = 0; idx < singleStatementContexts.size(); ++idx) {
-            // collect hint info
-            HintCollector collector = new HintCollector((CommonTokenStream) pair.second.getTokenStream(), sessionVariable);
-            collector.collect(singleStatementContexts.get(idx));
-            AstBuilder astBuilder = GlobalStateMgr.getCurrentState().getSqlParser().astBuilderFactory.create(
-                    sessionVariable.getSqlMode(),
-                    GlobalVariable.enableTableNameCaseInsensitive,
-                    collector.getContextWithHintMap());
-            StatementBase statement = (StatementBase) astBuilder.visitSingleStatement(singleStatementContexts.get(idx));
+            com.starrocks.sql.parser.StarRocksParser.SingleStatementContext context = singleStatementContexts.get(idx);
+            AstBuilder astBuilder = createAstBuilder(pair.second, context, parseSession);
+            StatementBase statement = (StatementBase) astBuilder.visitSingleStatement(context);
+            if (trinoIntegerDivision && statement instanceof DdlStmt) {
+                // DDL is StarRocks syntax that Trino lacks, so it keeps StarRocks division. This also keeps a view,
+                // generated column or other definition it stores meaning the same when it is re-parsed later.
+                astBuilder = createAstBuilder(pair.second, context, withSqlMode(parseSession,
+                        parseSession.getSqlMode() & ~SqlModeHelper.MODE_TRINO_INTEGER_DIVISION));
+                statement = (StatementBase) astBuilder.visitSingleStatement(context);
+            }
             if (astBuilder.getParameters() != null && astBuilder.getParameters().size() != 0
                     && !(statement instanceof PrepareStmt)) {
                 // for prepare stm1 from  '', here statement is inner statement
@@ -197,6 +216,24 @@ public class SqlParser {
             statements.add(statement);
         }
         return statements;
+    }
+
+    private static AstBuilder createAstBuilder(com.starrocks.sql.parser.StarRocksParser parser,
+                                               com.starrocks.sql.parser.StarRocksParser.SingleStatementContext context,
+                                               SessionVariable sessionVariable) {
+        // collect hint info
+        HintCollector collector = new HintCollector((CommonTokenStream) parser.getTokenStream(), sessionVariable);
+        collector.collect(context);
+        return GlobalStateMgr.getCurrentState().getSqlParser().astBuilderFactory.create(
+                sessionVariable.getSqlMode(),
+                GlobalVariable.enableTableNameCaseInsensitive,
+                collector.getContextWithHintMap());
+    }
+
+    private static SessionVariable withSqlMode(SessionVariable sessionVariable, long sqlMode) {
+        SessionVariable copy = sessionVariable.clone();
+        copy.setSqlMode(sqlMode);
+        return copy;
     }
 
     public static Expr parseExpression(String expressionSql, SessionVariable sessionVariable) {

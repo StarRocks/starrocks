@@ -71,6 +71,20 @@ public class TrinoInsertTest extends TrinoTestBase {
     }
 
     @Test
+    public void testInsertKeepsGeneratedColumnDivisionOfItsDefiningDialect() throws Exception {
+        connectContext.getSessionVariable().setSqlDialect("starrocks");
+        starRocksAssert.withTable("CREATE TABLE t_generated_divide (k BIGINT, a BIGINT, b BIGINT, " +
+                "q DOUBLE AS (a / b)) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 " +
+                "PROPERTIES ('replication_num' = '1')");
+        connectContext.getSessionVariable().setSqlDialect("trino");
+
+        // The column was defined with StarRocks division, so a Trino session must not store a truncated quotient
+        String plan = getFragmentPlan("insert into t_generated_divide(k, a, b) select v1, v2, v3 from t0");
+        Assertions.assertTrue(plan.contains(" AS DOUBLE) / CAST("), plan);
+        Assertions.assertFalse(plan.contains(" DIV "), plan);
+    }
+
+    @Test
     public void testExplainInsert() throws Exception {
         String sql = "explain insert into t0 select * from t1";
         StatementBase statement = analyzeSuccess(sql);
