@@ -18,6 +18,7 @@
 #include <unordered_set>
 
 #include "formats/csv/converter.h"
+#include "formats/csv/csv_delimiter_searcher.h"
 
 namespace starrocks {
 class CSVBuffer {
@@ -167,10 +168,13 @@ public:
     using Fields = std::vector<Field>;
 
     CSVReader(const CSVParseOptions& parse_options, const size_t bufferSize = kMinBufferSize)
-            : _parse_options(parse_options), _storage(bufferSize), _buff(_storage.data(), _storage.size()) {
-        _row_delimiter_length = parse_options.row_delimiter.size();
-        _column_delimiter_length = parse_options.column_delimiter.size();
-    }
+            : _parse_options(parse_options),
+              _row_delimiter_length(parse_options.row_delimiter.size()),
+              _column_delimiter_length(parse_options.column_delimiter.size()),
+              _row_delimiter_searcher(parse_options.row_delimiter),
+              _column_delimiter_searcher(parse_options.column_delimiter),
+              _storage(bufferSize),
+              _buff(_storage.data(), _storage.size()) {}
 
     virtual ~CSVReader() = default;
 
@@ -205,11 +209,23 @@ protected:
     CSVParseOptions _parse_options;
     size_t _row_delimiter_length;
     size_t _column_delimiter_length;
+    CSVDelimiterSearcher _row_delimiter_searcher;
+    CSVDelimiterSearcher _column_delimiter_searcher;
     raw::RawVector<char> _storage;
     CSVBuffer _buff;
     raw::RawVector<char> _escape_data;
     virtual Status _fill_buffer() { return Status::InternalError("unsupported csv reader!"); }
     virtual char* _find_line_delimiter(CSVBuffer& buffer, size_t pos) = 0;
+
+    // Fast row-delimiter lookup using memchr for 1-byte delimiters and the precomputed
+    // SIMD CSVDelimiterSearcher for multi-byte delimiters.
+    char* _find_row_delimiter(CSVBuffer& buffer, size_t pos) const {
+        if (LIKELY(_row_delimiter_length == 1)) {
+            return buffer.find(_parse_options.row_delimiter[0], pos);
+        }
+        const char* match = _row_delimiter_searcher.find(buffer.position() + pos, buffer.available() - pos);
+        return const_cast<char*>(match);
+    }
     std::queue<CSVRow> _csv_buff;
     std::unordered_set<size_t> _escape_pos;
     std::vector<CSVColumn> _columns;

@@ -127,7 +127,7 @@ Status CSVScanner::ScannerCSVReader::_fill_buffer() {
 }
 
 char* CSVScanner::ScannerCSVReader::_find_line_delimiter(CSVBuffer& buffer, size_t pos) {
-    return buffer.find(_parse_options.row_delimiter, pos);
+    return _find_row_delimiter(buffer, pos);
 }
 
 CSVScanner::CSVScanner(RuntimeState* state, RuntimeProfile* profile, const TBrokerScanRange& scan_range,
