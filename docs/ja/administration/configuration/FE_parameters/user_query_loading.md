@@ -769,7 +769,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Int
 - 単位：-
 - 変更可能：Yes
-- 説明：`http_request` 関数の SSRF（サーバーサイドリクエストフォージェリ）保護レベル。有効な値: `1`（TRUSTED）は、プライベート IP アドレスへのリクエストを含むすべてのリクエストを許可します。`2`（PUBLIC）は、プライベート IP アドレスをブロックし、すべてのパブリックホストを許可します。`3`（RESTRICTED）は、`http_request_ip_allowlist` と `http_request_host_allowlist_regexp` で設定された許可リストのホストのみを許可します。`4`（PARANOID）は、すべてのリクエストをブロックします。
+- 説明：`http_request` 関数の SSRF（サーバーサイドリクエストフォージェリ）保護レベル。有効な値: `1`（TRUSTED）は、プライベート IP アドレスへのリクエストを含むすべてのリクエストを許可します。`2`（PUBLIC）は、プライベート IP アドレスをブロックし、すべてのパブリックホストを許可します。`3`（RESTRICTED）は、`http_request_ip_allowlist` と `http_request_host_allowlist_regexp` で設定された許可リストのホストのみを許可します。`4`（PARANOID）は、すべてのリクエストをブロックします。詳細は [http_request](../../../sql-reference/sql-functions/scalar-functions/http_request.md#security-configuration) を参照してください。
 - 導入時期：v4.2.0
 
 ### `http_request_ssl_verification_required`

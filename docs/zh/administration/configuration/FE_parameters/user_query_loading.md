@@ -778,7 +778,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Int
 - 单位: -
 - 是否可变: Yes
-- 描述: `http_request` 函数的 SSRF（服务端请求伪造）防护级别。有效值：`1`（TRUSTED）允许所有请求，包括访问内网 IP 地址的请求。`2`（PUBLIC）拦截内网 IP 地址，允许所有公网主机。`3`（RESTRICTED）只允许访问 `http_request_ip_allowlist` 和 `http_request_host_allowlist_regexp` 设置的白名单中的主机。`4`（PARANOID）拦截所有请求。
+- 描述: `http_request` 函数的 SSRF（服务端请求伪造）防护级别。有效值：`1`（TRUSTED）允许所有请求，包括访问内网 IP 地址的请求。`2`（PUBLIC）拦截内网 IP 地址，允许所有公网主机。`3`（RESTRICTED）只允许访问 `http_request_ip_allowlist` 和 `http_request_host_allowlist_regexp` 设置的白名单中的主机。`4`（PARANOID）拦截所有请求。更多信息，参见 [http_request](../../../sql-reference/sql-functions/scalar-functions/http_request.md#security-configuration)。
 - 引入版本: v4.2.0
 
 ### `http_request_ssl_verification_required`
