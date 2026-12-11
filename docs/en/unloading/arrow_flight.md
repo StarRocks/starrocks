@@ -186,6 +186,38 @@ SET GLOBAL arrow_flight_proxy = 'your-proxy-hostname:Port';
 
 :::
 
+#### Enable TLS (Optional)
+
+By default, the FE serves Arrow Flight SQL over plaintext `grpc://`, so the credentials and the data sent between a client and the FE are not encrypted. To encrypt them, set the following items in **fe.conf** and restart the FE.
+
+| Configuration item | Default | Description |
+| --- | --- | --- |
+| `arrow_flight_ssl_enable` | `false` | Whether to serve Arrow Flight SQL over TLS (`grpc+tls://`). If it is `true`, the FE does not start when `arrow_flight_ssl_cert_file` or `arrow_flight_ssl_key_file` is missing or can't be read, when the key doesn't belong to the certificate, or when the certificate has expired or is not valid yet. |
+| `arrow_flight_ssl_cert_file` | Empty | The PEM file with the certificate (chain) of the server. |
+| `arrow_flight_ssl_key_file` | Empty | The PEM file with the private key of the certificate. The key must be unencrypted, in PKCS#8 (`-----BEGIN PRIVATE KEY-----`) or PKCS#1 (`-----BEGIN RSA PRIVATE KEY-----`) format. |
+| `arrow_flight_ssl_ca_cert_file` | Empty | The PEM file with the CA certificates to trust. An FE uses them to verify the FEs it forwards requests to. If it is empty, the default trust store of the JVM is used. The FE does not start if the file holds no PEM certificate. |
+| `arrow_flight_ssl_require_client_auth` | `false` | Whether to require clients to present a certificate signed by one of the CAs in `arrow_flight_ssl_ca_cert_file` (mutual TLS). If it is `true`, `arrow_flight_ssl_ca_cert_file` must be set. |
+
+Example:
+
+```Properties
+// fe.conf
+arrow_flight_port = 9408
+arrow_flight_ssl_enable = true
+arrow_flight_ssl_cert_file = /path/to/server.crt
+arrow_flight_ssl_key_file = /path/to/server.key
+```
+
+:::note
+
+- These items are static, and the FE reads the certificate, key and CA files when it starts. Restart the FE for a change to take effect, also after you replace one of the files.
+- All FEs of a cluster must use the same setting, so switch them together: a request that an FE forwards to another FE fails if only one of them uses TLS.
+- An FE that forwards a request to another FE connects to it over TLS, by the host name or IP address that FE advertises (usually its IP address), so the certificate of each FE must be valid for it. Clients connect to that address too: with the proxy enabled (the default) and `arrow_flight_proxy` not set, the endpoints of the `FlightInfo` that an FE returns for a query point to it, and clients fetch the results from there. A certificate that is valid only for the name that a client logs in with lets the client log in, but fetching the results fails. If `arrow_flight_ssl_require_client_auth` is `true`, the FE presents its own certificate to the other FEs, so the certificate must also be valid for client authentication.
+- If you set `arrow_flight_proxy`, prefix it with `grpcs://` so that clients connect to the proxy over TLS, for example `grpcs://your-proxy-hostname:Port`.
+- Only the Arrow Flight server of the FE is covered. The connection from an FE to the Arrow Flight server of a BE stays plaintext, and so does the one from a client to a BE when the proxy is disabled.
+
+:::
+
 #### Establish connection
 
 On the client side, create an Arrow Flight SQL client using the following information:
@@ -221,6 +253,8 @@ conn = flight_sql.connect(
 )
 cursor = conn.cursor()
 ```
+
+If TLS is enabled on the FE, use `grpc+tls://` instead of `grpc://` in the URI. The client has to trust the certificate of the FE. If it is not signed by a public CA, give the client the CA certificate, for example with the ADBC Flight SQL database option `adbc.flight.sql.client_option.tls_root_certs`.
 
 After the connection is established, you can interact with StarRocks by executing SQL statements through the returned Cursor.
 
@@ -889,6 +923,8 @@ Result:
 1	Alice	
 2	Bob
 ```
+
+If TLS is enabled on the FE, remove `useEncryption=false` from the URL and give the driver the CA certificate with `tlsRootCerts`, for example `jdbc:arrow-flight-sql://<fe_host>:9408?tlsRootCerts=/path/to/ca.crt`, or a Java trust store with `trustStore`, `trustStorePassword` and `useSystemTrustStore=false`.
 
 ### Java ADBC Driver
 
