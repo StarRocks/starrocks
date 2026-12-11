@@ -14,6 +14,7 @@
 
 package com.starrocks.connector.parser.trino;
 
+import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.common.UnsupportedException;
@@ -306,6 +307,34 @@ public class TrinoQueryTest extends TrinoTestBase {
 
         sql = "select min(v1) over(partition by v2 order by v3 rows 10 PRECEDING) from t0";
         assertPlanContains(sql, "window: ROWS BETWEEN 10 PRECEDING AND CURRENT ROW");
+    }
+
+    @Test
+    public void testTrinoDecimalScaleSqlMode() throws Exception {
+        // tj is decimal(9, 3). StarRocks gives the quotient and avg scale 9; Trino gives scale 3, rounded half up.
+        String division = "select tj / tc from tall";
+        String avg = "select avg(tj) from tall";
+        String windowAvg = "select avg(tj) over(partition by ta) from tall";
+        String doubleDivision = "select tc / tb from tall";
+
+        Assertions.assertFalse(getFragmentPlan(division).contains("round("));
+        Assertions.assertFalse(getFragmentPlan(avg).contains("round("));
+
+        long sqlMode = connectContext.getSessionVariable().getSqlMode();
+        connectContext.getSessionVariable().setSqlMode(sqlMode | SqlModeHelper.MODE_TRINO_DECIMAL_SCALE);
+        try {
+            for (String sql : new String[] {division, avg, windowAvg}) {
+                String plan = getFragmentPlan(sql);
+                Assertions.assertTrue(plan.contains("round("), plan);
+                Assertions.assertTrue(plan.contains("AS DECIMAL128(38,3))"), plan);
+            }
+            // A quotient that isn't DECIMAL keeps its value.
+            String plan = getFragmentPlan(doubleDivision);
+            Assertions.assertFalse(plan.contains("round("), plan);
+            Assertions.assertFalse(plan.contains("DECIMAL"), plan);
+        } finally {
+            connectContext.getSessionVariable().setSqlMode(sqlMode);
+        }
     }
 
     @Test

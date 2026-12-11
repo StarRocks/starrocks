@@ -99,6 +99,9 @@ public class SqlModeHelper {
     // at plan time, similar to Trino's strict type-checking behavior.
     // Users must add an explicit CAST to perform such conversions.
     public static final long MODE_FORBID_INVALID_IMPLICIT_CAST = 1L << 38;
+    // When enabled, the Trino dialect gives DECIMAL division and avg(DECIMAL) Trino's result scale, rounded half up:
+    // max(s1, s2) for decimal(p1, s1) / decimal(p2, s2), and s for avg(decimal(p, s)).
+    public static final long MODE_TRINO_DECIMAL_SCALE = 1L << 39;
 
     public static final long MODE_ALLOWED_MASK =
             (MODE_REAL_AS_FLOAT | MODE_PIPES_AS_CONCAT | MODE_ANSI_QUOTES |
@@ -112,7 +115,7 @@ public class SqlModeHelper {
                     MODE_PAD_CHAR_TO_FULL_LENGTH | MODE_TRADITIONAL | MODE_ANSI |
                     MODE_TIME_TRUNCATE_FRACTIONAL | MODE_SORT_NULLS_LAST) | MODE_ERROR_IF_OVERFLOW |
                     MODE_GROUP_CONCAT_LEGACY | MODE_STRUCT_CAST_BY_NAME |
-                    MODE_FORBID_INVALID_IMPLICIT_CAST;
+                    MODE_FORBID_INVALID_IMPLICIT_CAST | MODE_TRINO_DECIMAL_SCALE;
 
     private static final Map<String, Long> SQL_MODE_SET = Maps.newTreeMap(String.CASE_INSENSITIVE_ORDER);
 
@@ -149,6 +152,7 @@ public class SqlModeHelper {
         SQL_MODE_SET.put("GROUP_CONCAT_LEGACY", MODE_GROUP_CONCAT_LEGACY);
         SQL_MODE_SET.put("STRUCT_CAST_BY_NAME", MODE_STRUCT_CAST_BY_NAME);
         SQL_MODE_SET.put("FORBID_INVALID_IMPLICIT_CAST", MODE_FORBID_INVALID_IMPLICIT_CAST);
+        SQL_MODE_SET.put("TRINO_DECIMAL_SCALE", MODE_TRINO_DECIMAL_SCALE);
 
         COMBINE_MODE_SET.put("ANSI", (MODE_REAL_AS_FLOAT | MODE_PIPES_AS_CONCAT |
                 MODE_ANSI_QUOTES | MODE_IGNORE_SPACE | MODE_ONLY_FULL_GROUP_BY));

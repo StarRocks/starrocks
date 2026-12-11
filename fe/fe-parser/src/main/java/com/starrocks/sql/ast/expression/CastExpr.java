@@ -32,6 +32,10 @@ public class CastExpr extends Expr {
     // True if this cast does not change the type.
     private boolean noOp = false;
 
+    // True for the cast the Trino dialect puts around a quotient or avg under sql_mode TRINO_DECIMAL_SCALE. Its target
+    // type is decided during analysis, once the value's type is known.
+    private boolean trinoDecimalScale = false;
+
     public CastExpr(Type targetType, Expr e) {
         this(targetType, e, NodePosition.ZERO);
     }
@@ -74,6 +78,7 @@ public class CastExpr extends Expr {
         targetTypeDef = other.targetTypeDef;
         isImplicit = other.isImplicit;
         noOp = other.noOp;
+        trinoDecimalScale = other.trinoDecimalScale;
     }
 
     public TypeDef getTargetTypeDef() {
@@ -99,6 +104,14 @@ public class CastExpr extends Expr {
 
     public void setNoOpForReset(boolean value) {
         noOp = value;
+    }
+
+    public boolean isTrinoDecimalScale() {
+        return trinoDecimalScale;
+    }
+
+    public void setTrinoDecimalScale(boolean trinoDecimalScale) {
+        this.trinoDecimalScale = trinoDecimalScale;
     }
 
     @Override
