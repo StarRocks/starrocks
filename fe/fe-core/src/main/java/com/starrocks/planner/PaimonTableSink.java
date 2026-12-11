@@ -115,7 +115,7 @@ public class PaimonTableSink extends DataSink {
         sink.setStatic_partition(new LinkedHashMap<>(sinkExtra.getStaticPartition()));
         sink.setCloud_configuration(cloudConfiguration.deepCopy());
         sink.setTime_zone(sinkExtra.getTimeZone());
-        sink.setWriter_protocol_version(PaimonSinkExtra.WRITER_PROTOCOL_VERSION);
+        sink.setWriter_protocol_version(sinkExtra.getWriterProtocolVersion());
         if (routingBucketSlotId >= 0) {
             sink.setRouting_bucket_slot_id(routingBucketSlotId);
             sink.setBucket_routed(true);

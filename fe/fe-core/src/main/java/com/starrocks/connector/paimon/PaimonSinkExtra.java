@@ -36,6 +36,7 @@ import java.util.Objects;
 /** The query-owned write contract and state shared by scheduling, publication and abort. */
 public final class PaimonSinkExtra {
     public static final int WRITER_PROTOCOL_VERSION = 1;
+    public static final int DELETE_WRITER_PROTOCOL_VERSION = 2;
 
     public enum PublicationState {
         WRITING, PREPARED, PUBLISHING, COMMITTED, ABORTED, UNKNOWN
@@ -257,6 +258,10 @@ public final class PaimonSinkExtra {
 
     public TPaimonDmlType getDmlType() {
         return dmlType;
+    }
+
+    public int getWriterProtocolVersion() {
+        return dmlType == TPaimonDmlType.INSERT ? WRITER_PROTOCOL_VERSION : DELETE_WRITER_PROTOCOL_VERSION;
     }
 
     public Map<String, String> getStaticPartition() {

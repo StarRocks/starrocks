@@ -35,6 +35,7 @@ import com.starrocks.connector.paimon.PaimonMetadata;
 import com.starrocks.connector.paimon.PaimonSinkExtra;
 import com.starrocks.load.loadv2.LoadMgr;
 import com.starrocks.metric.MetricRepo;
+import com.starrocks.mysql.MysqlChannel;
 import com.starrocks.mysql.MysqlSerializer;
 import com.starrocks.planner.DescriptorTable;
 import com.starrocks.planner.PaimonMetadataDeleteNode;
@@ -61,6 +62,7 @@ import com.starrocks.sql.ast.InsertStmt;
 import com.starrocks.sql.ast.OriginStatement;
 import com.starrocks.sql.ast.QualifiedName;
 import com.starrocks.sql.ast.QueryStatement;
+import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.TableRef;
 import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.sql.parser.SqlParser;
@@ -447,6 +449,48 @@ public class PaimonOperationPublicationTest {
             assertEquals(QueryState.MysqlStateType.OK, fixture.queryState.getStateType());
             verify(fixture.coordinator, never()).exec();
             verifyNoInteractions(fixture.transactions, fixture.loads);
+        }
+    }
+
+    @Test
+    public void testSchedulerAndAnalyzeExplainNeverExecutePaimonMetadataDelete() throws Exception {
+        ConnectorMetadata paimon = mock(ConnectorMetadata.class);
+        MetadataMgr mgr = metadata(paimon);
+        try (Fixture fixture = new Fixture(APPEND, 0, 0)) {
+            when(fixture.context.getGlobalStateMgr().getMetadataMgr()).thenReturn(mgr);
+            when(fixture.context.getMysqlChannel()).thenReturn(mock(MysqlChannel.class));
+            PaimonTable targetTable = mock(PaimonTable.class);
+            when(targetTable.getCatalogName()).thenReturn("p");
+            when(targetTable.getName()).thenReturn("t");
+            PaimonMetadataDeleteNode node = new PaimonMetadataDeleteNode(new PlanNodeId(0), targetTable, null);
+            PlanFragment topFragment = mock(PlanFragment.class);
+            when(topFragment.getPlanRoot()).thenReturn(node);
+            when(fixture.plan.isPaimonMetadataDelete()).thenReturn(true);
+            when(fixture.plan.getTopFragment()).thenReturn(topFragment);
+            when(fixture.plan.getExplainString(StatementBase.ExplainLevel.NORMAL))
+                    .thenReturn("0:PAIMON METADATA DELETE\n");
+
+            TableRef ref = new TableRef(QualifiedName.of(List.of("p", "db", "t")), null, NodePosition.ZERO);
+            DeleteStmt schedulerExplain = new DeleteStmt(ref, null, null);
+            schedulerExplain.setTable(targetTable);
+            schedulerExplain.setIsExplain(true, StatementBase.ExplainLevel.SCHEDULER);
+            schedulerExplain.setOrigStmt(new OriginStatement("explain scheduler delete from p.db.t", 0));
+
+            StmtExecutor schedulerExecutor = new StmtExecutor(fixture.context, schedulerExplain);
+            schedulerExecutor.handleDMLStmt(fixture.plan, schedulerExplain);
+
+            assertEquals(QueryState.MysqlStateType.EOF, fixture.queryState.getStateType());
+            verify(paimon, never()).executeMetadataDelete(any(), any(), any());
+
+            DeleteStmt analyzeExplain = new DeleteStmt(ref, null, null);
+            analyzeExplain.setTable(targetTable);
+            analyzeExplain.setIsExplain(true, StatementBase.ExplainLevel.ANALYZE);
+            analyzeExplain.setOrigStmt(new OriginStatement("explain analyze delete from p.db.t", 0));
+
+            StmtExecutor analyzeExecutor = new StmtExecutor(fixture.context, analyzeExplain);
+            assertThrows(IllegalStateException.class,
+                    () -> analyzeExecutor.handleDMLStmt(fixture.plan, analyzeExplain));
+            verify(paimon, never()).executeMetadataDelete(any(), any(), any());
         }
     }
 

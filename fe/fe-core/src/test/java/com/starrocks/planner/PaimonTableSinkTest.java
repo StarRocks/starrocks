@@ -210,6 +210,8 @@ public class PaimonTableSinkTest {
             sink.setBucketRouting(12);
             TPaimonTableSink thrift = sink.toThrift().getPaimon_table_sink();
             Assertions.assertEquals(TPaimonDmlType.DELETE, thrift.getDml_type());
+            Assertions.assertEquals(PaimonSinkExtra.DELETE_WRITER_PROTOCOL_VERSION,
+                    thrift.getWriter_protocol_version());
             Assertions.assertTrue(sink.getExplainString("", TExplainLevel.NORMAL).contains("DML TYPE: DELETE"));
         }
     }

@@ -475,12 +475,7 @@ public class PaimonMetadata implements ConnectorMetadata {
             throw new StarRocksConnectorException(
                     String.format("Paimon dropTable error for %s.%s", dbName, tableName), e);
         }
-        Table cachedTable = tables.get(identifier);
-        if (cachedTable != null) {
-            refreshTable(dbName, cachedTable, null, true);
-        } else {
-            invalidateTableAfterDdl(identifier);
-        }
+        invalidateTableAfterDdl(identifier);
         notifyOthersFeTableChanged(dbName, tableName);
     }
 
@@ -1529,6 +1524,9 @@ public class PaimonMetadata implements ConnectorMetadata {
                 || !(paimonTable.getNativeTable() instanceof FileStoreTable plannedTable)) {
             throw new StarRocksConnectorException("Paimon metadata delete requires a file-store table");
         }
+        if (context != null && context.isStatementCancelled()) {
+            throw new StarRocksConnectorException("Paimon operation was cancelled before publication");
+        }
         String dbName = paimonTable.getCatalogDBName();
         String tableName = paimonTable.getCatalogTableName();
         Identifier identifier = new Identifier(dbName, tableName);
@@ -1575,6 +1573,9 @@ public class PaimonMetadata implements ConnectorMetadata {
 
         try (BatchTableCommit commit = latestTable.newCommit(commitUser);
                 Timer ignored = Tracers.watchScope(EXTERNAL, "PaimonMetadataDelete")) {
+            if (context != null && context.isStatementCancelled()) {
+                throw new StarRocksConnectorException("Paimon operation was cancelled before publication");
+            }
             if (predicate == null) {
                 commit.truncateTable();
             } else {

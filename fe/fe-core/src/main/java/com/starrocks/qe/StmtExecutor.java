@@ -3728,6 +3728,14 @@ public class StmtExecutor {
 
         // Handle metadata-level delete for Paimon
         if (stmt instanceof DeleteStmt && execPlan != null && execPlan.isPaimonMetadataDelete()) {
+            if (isExplainAnalyze) {
+                Preconditions.checkState(false, "explain analyze only supports insert into olap native table");
+            }
+            if (isSchedulerExplain || stmt.isExplain() || parsedStmt.isExplain()) {
+                handleExplainStmt("EXECUTE IN FE\n" + buildExplainString(execPlan, parsedStmt, context,
+                        ResourceGroupClassifier.QueryType.INSERT, StatementBase.ExplainLevel.NORMAL));
+                return;
+            }
             PaimonMetadataDeleteNode node = (PaimonMetadataDeleteNode) execPlan.getTopFragment().getPlanRoot();
             PaimonTable table = node.getTable();
             ScalarOperator predicate = node.getPredicate();

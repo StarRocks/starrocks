@@ -1043,10 +1043,22 @@ public class PaimonWriteMetadataTest {
         assertThrows(StarRocksConnectorException.class, () -> metadata.executeMetadataDelete(staleTarget, null, null));
         assertEquals(List.of("2|2026-10-29|us|20"), freshMultiPartRowsFor(pkId));
 
-        // 4. Refresh FE metadata cache after external DDL, then whole-table metadata delete (predicate == null)
+        // 4. Refresh FE metadata cache after external DDL, then verify cancelled statement never truncates
         metadata.refreshTable(DB, metadata.getTable(null, DB, "pk_meta_delete"), null, false);
         PaimonTable target3 = ((PaimonTable) metadata.getTable(null, DB, "pk_meta_delete")).copyForWrite();
         assertTrue(metadata.canDeleteUsingMetadata(target3, null));
+        ConnectContext cancelled = new ConnectContext();
+        StmtExecutor cancelledExecutor = mock(StmtExecutor.class);
+        when(cancelledExecutor.isCancelled()).thenReturn(true);
+        cancelled.setExecutor(cancelledExecutor);
+        assertTrue(cancelled.isStatementCancelled());
+        assertThrows(StarRocksConnectorException.class,
+                () -> metadata.executeMetadataDelete(target3, partialPartPred, cancelled));
+        assertThrows(StarRocksConnectorException.class,
+                () -> metadata.executeMetadataDelete(target3, null, cancelled));
+        assertEquals(List.of("2|2026-10-29|us|20"), freshMultiPartRowsFor(pkId));
+
+        // 5. Whole-table metadata delete (predicate == null)
         metadata.executeMetadataDelete(target3, null, null);
         assertEquals(List.of(), freshMultiPartRowsFor(pkId));
     }

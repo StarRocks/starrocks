@@ -252,8 +252,9 @@ struct ValidatedContract {
 };
 
 StatusOr<ValidatedContract> validate_contract(const TPaimonTableSink& sink) {
-    if (!sink.__isset.writer_protocol_version || sink.writer_protocol_version != 1) {
-        return Status::NotSupported("Paimon writer protocol must be 1; upgrade FE and BE together");
+    if (!sink.__isset.writer_protocol_version ||
+        (sink.writer_protocol_version != 1 && sink.writer_protocol_version != 2)) {
+        return Status::NotSupported("Paimon writer protocol must be 1 or 2; upgrade FE and BE together");
     }
     if (!sink.__isset.location || sink.location.empty() || !sink.__isset.table_identity ||
         sink.table_identity.empty() || !sink.__isset.schema_id || sink.schema_id < 0 || !sink.__isset.schema_json ||
@@ -268,6 +269,12 @@ StatusOr<ValidatedContract> validate_contract(const TPaimonTableSink& sink) {
     }
     ASSIGN_OR_RETURN(auto write_mode, resolve_overwrite_mode(sink));
     ASSIGN_OR_RETURN(auto dml_type, resolve_dml_type(sink));
+    if (sink.writer_protocol_version == 1 && dml_type != TPaimonDmlType::INSERT) {
+        return Status::NotSupported("Paimon DELETE requires writer protocol >= 2; upgrade FE and BE together");
+    }
+    if (sink.writer_protocol_version >= 2 && !sink.__isset.dml_type) {
+        return Status::InvalidArgument("Paimon writer protocol >= 2 requires explicit dml_type");
+    }
     if (dml_type != TPaimonDmlType::INSERT) {
         if (sink.primary_key_columns.empty()) {
             return Status::NotSupported("Paimon DELETE requires a primary-key table");

@@ -546,6 +546,7 @@ TEST_F(PaimonChunkSinkTest, PrimaryKeyDeleteWritesDeleteValueKindAndAdvancesSequ
     ctx->sink.__set_write_mode(TPaimonOverwriteMode::APPEND);
 
     auto run_dml = [&](TPaimonDmlType::type dml_type, int32_t key, int8_t& out_value_kind, int64_t& out_sequence) {
+        ctx->sink.__set_writer_protocol_version(dml_type == TPaimonDmlType::INSERT ? 1 : 2);
         ctx->sink.__set_dml_type(dml_type);
         auto rows = chunk({key});
         auto route = Int32Column::create();
@@ -607,7 +608,22 @@ TEST_F(PaimonChunkSinkTest, PrimaryKeyDeleteWritesDeleteValueKindAndAdvancesSequ
 }
 
 TEST_F(PaimonChunkSinkTest, RejectsInvalidDeleteContractsBeforePreparingFiles) {
+    auto v1_delete_ctx = context(true, false, true);
+    v1_delete_ctx->sink.__isset.overwrite_mode = false;
+    v1_delete_ctx->sink.__set_write_mode(TPaimonOverwriteMode::APPEND);
+    v1_delete_ctx->sink.__set_writer_protocol_version(1);
+    v1_delete_ctx->sink.__set_dml_type(TPaimonDmlType::DELETE);
+    connector::PaimonChunkSink v1_delete_sink(v1_delete_ctx, 0);
+    EXPECT_TRUE(v1_delete_sink.init(nullptr, &profile, &manager).is_not_supported());
+
+    auto v2_missing_dml_ctx = context(true, false, true);
+    v2_missing_dml_ctx->sink.__set_writer_protocol_version(2);
+    v2_missing_dml_ctx->sink.__isset.dml_type = false;
+    connector::PaimonChunkSink v2_missing_dml_sink(v2_missing_dml_ctx, 0);
+    EXPECT_TRUE(v2_missing_dml_sink.init(nullptr, &profile, &manager).is_invalid_argument());
+
     auto append_ctx = context(false, false, false);
+    append_ctx->sink.__set_writer_protocol_version(2);
     append_ctx->sink.__set_dml_type(TPaimonDmlType::DELETE);
     connector::PaimonChunkSink append_sink(append_ctx, 0);
     EXPECT_TRUE(append_sink.init(nullptr, &profile, &manager).is_not_supported());
@@ -617,6 +633,7 @@ TEST_F(PaimonChunkSinkTest, RejectsInvalidDeleteContractsBeforePreparingFiles) {
         auto overwrite_ctx = context(true, false, true);
         overwrite_ctx->sink.__isset.overwrite_mode = false;
         overwrite_ctx->sink.__set_write_mode(bad_mode);
+        overwrite_ctx->sink.__set_writer_protocol_version(2);
         overwrite_ctx->sink.__set_dml_type(TPaimonDmlType::DELETE);
         connector::PaimonChunkSink overwrite_sink(overwrite_ctx, 0);
         EXPECT_TRUE(overwrite_sink.init(nullptr, &profile, &manager).is_invalid_argument());
@@ -625,6 +642,7 @@ TEST_F(PaimonChunkSinkTest, RejectsInvalidDeleteContractsBeforePreparingFiles) {
     auto static_ctx = context(true, true, true);
     static_ctx->sink.__isset.overwrite_mode = false;
     static_ctx->sink.__set_write_mode(TPaimonOverwriteMode::APPEND);
+    static_ctx->sink.__set_writer_protocol_version(2);
     static_ctx->sink.__set_dml_type(TPaimonDmlType::DELETE);
     static_ctx->sink.__set_static_partition({{"p", "a"}});
     connector::PaimonChunkSink static_sink(static_ctx, 0);
@@ -643,6 +661,7 @@ TEST_F(PaimonChunkSinkTest, RejectsInvalidDeleteContractsBeforePreparingFiles) {
     ASSERT_OK(file->append(schema));
     ASSERT_OK(file->close());
 
+    ignore_ctx->sink.__set_writer_protocol_version(2);
     ignore_ctx->sink.__set_dml_type(TPaimonDmlType::DELETE);
     connector::PaimonChunkSink delete_sink(ignore_ctx, 0);
     EXPECT_TRUE(delete_sink.init(nullptr, &profile, &manager).is_not_supported());
