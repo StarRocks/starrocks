@@ -177,19 +177,31 @@ let
   ];
   streamvbyte = pkgs.stdenv.mkDerivation {
     pname = "streamvbyte";
-    version = "0.5.1";
+    version = "3.2.1";
 
     src = pkgs.fetchurl {
-      url = "https://github.com/lemire/streamvbyte/archive/refs/tags/v0.5.1.tar.gz";
-      sha256 = "0287mwpqc83rgs7rmc3iilsl6bnnldf8791ppgs7j2zrh8sl1wmh";
+      url = "https://github.com/lemire/streamvbyte/archive/refs/tags/v3.2.1.tar.gz";
+      sha256 = "0fpyl547ad225f4xy3xl3p9ryl1advxj4jf4z4sjgia76gyrb0c3";
     };
 
     nativeBuildInputs = [ pkgs.cmake ];
 
+    postPatch = ''
+      # v3.2.1 unconditionally includes cmake/CPM.cmake (which downloads CPM from GitHub)
+      # even when STREAMVBYTE_ENABLE_TESTS=OFF; truncate it for offline sandbox builds.
+      : > cmake/CPM.cmake
+      # Upstream CMakeLists.txt forces C99, which disables C11 <stdatomic.h> in
+      # streamvbyte_detect_supported_architectures() and causes a data race on x86_64.
+      substituteInPlace CMakeLists.txt \
+        --replace-fail 'set(CMAKE_C_STANDARD 99)' 'set(CMAKE_C_STANDARD 11)'
+    '';
+
     cmakeFlags = [
       "-DCMAKE_BUILD_TYPE=Release"
-      "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"
+      "-DCMAKE_INSTALL_LIBDIR=lib"
+      "-DBUILD_SHARED_LIBS=OFF"
       "-DSTREAMVBYTE_ENABLE_TESTS=OFF"
+      "-DSTREAMVBYTE_ENABLE_EXAMPLES=OFF"
     ];
   };
 
