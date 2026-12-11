@@ -3985,7 +3985,6 @@ TEST_F(VectorizedCastExprTest, const_json_to_nested_keeps_row_count) {
     }
 }
 
-
 namespace {
 
 TTypeDesc gen_array_of_struct_type_desc(size_t num_fields) {
