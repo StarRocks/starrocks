@@ -874,6 +874,114 @@ Suppose you have an OLAP table named `olap_tbl`, you can transform and load data
 INSERT INTO default_catalog.olap_db.olap_tbl SELECT * FROM deltalake_table
 ```
 
+## Write to a Delta Lake table
+
+You can use [INSERT INTO](../../sql-reference/sql-statements/loading_unloading/INSERT.md) to append data to an existing Delta Lake table. StarRocks writes Parquet data files under the table location and commits them to the Delta log with Delta Kernel. The feature is disabled by default.
+
+### Requirements
+
+- The table must already exist. `CREATE TABLE`, `CTAS`, and `DROP TABLE` are not supported for Delta Lake tables.
+- The table must be stored on AWS S3, with a location that uses the `s3`, `s3a`, or `s3n` scheme.
+- Delta commits must be atomic. StarRocks commits through the Delta `S3LogStore` (`io.delta.storage.S3LogStore`), which creates each `_delta_log/<version>.json` file with a conditional write (`If-None-Match: *`). StarRocks selects this log store for you, and it requires Hadoop S3A 3.4.2 or later. Because of this, StarRocks refuses to write in the following cases:
+  - The catalog sets an S3 endpoint that is not an AWS S3 endpoint, unless you list it in the FE parameter `delta_lake_write_allowed_s3_endpoints`. List only a store that you have verified to honor `If-None-Match: *`. This is not a supported production configuration.
+  - The bucket is an S3 Express directory bucket.
+  - `fs.s3a.create.conditional.enabled` is set to `false`, including per-bucket overrides.
+
+### Enable the feature
+
+Set the FE parameter `enable_delta_lake_write` to `true`. The parameter is mutable, so you can change it without restarting the FE:
+
+```SQL
+ADMIN SET FRONTEND CONFIG ("enable_delta_lake_write" = "true");
+```
+
+Related FE parameters:
+
+| **FE parameter**                       | **Default** | **Description**                                              |
+| -------------------------------------- | ----------- | ------------------------------------------------------------ |
+| enable_delta_lake_write                | `false`     | Whether `INSERT INTO` may write to Delta Lake tables.         |
+| delta_lake_write_commit_max_retries    | `10`        | The maximum number of times that a commit is retried after another writer creates the same log version first. |
+| delta_lake_write_allowed_s3_endpoints  | Empty       | S3-compatible endpoints, other than AWS S3, that a write is allowed to use. |
+
+### Examples
+
+Insert rows into an unpartitioned table:
+
+```SQL
+INSERT INTO deltalake_catalog.sales_db.orders VALUES (1, 'a', '2024-01-01'), (2, 'b', '2024-01-02');
+```
+
+Load data from a native table:
+
+```SQL
+INSERT INTO deltalake_catalog.sales_db.orders
+SELECT order_id, customer, order_date FROM default_catalog.olap_db.orders_stage;
+```
+
+For a partitioned table, put the partition columns in the select list. Do not use a `PARTITION` clause:
+
+```SQL
+-- deltalake_catalog.sales_db.events is partitioned by event_date
+INSERT INTO deltalake_catalog.sales_db.events
+SELECT id, payload, event_date FROM default_catalog.olap_db.events_stage;
+```
+
+StarRocks writes one directory per partition, in the form `col=value/`. An empty string in a string partition column is stored as null, the same as Delta Spark. If a statement writes no rows, no commit is made.
+
+### Limitations
+
+- Only appends are supported, and the statement must not read the table that it writes: the commit is a blind append. A statement that reads the target table, such as `INSERT INTO t SELECT * FROM t`, fails.
+- `INSERT OVERWRITE`, `UPDATE`, `DELETE`, and `MERGE` are not supported.
+- The `PARTITION` clause is not supported. Put the partition values in the select list.
+- Only tables on AWS S3 are supported. HDFS, GCS, Azure Storage, and S3-compatible storage are not (see [Requirements](#requirements)).
+- Writing is refused, with an error that starts with `Cannot write the Delta Lake table:`, for tables that have any of the following:
+  - A protocol or table feature that Delta Kernel cannot write.
+  - Column mapping (`delta.columnMapping.mode` other than `none`).
+  - The `materializePartitionColumns` table feature.
+  - Column defaults (the `allowColumnDefaults` table feature).
+  - A `VARIANT` column, or a column whose type StarRocks does not support.
+  - A `TIMESTAMP` (with time zone) column. Only `TIMESTAMP_NTZ` columns can be written.
+  - Liquid clustering.
+  - `CHECK` constraints, `NOT NULL` columns, generated columns, or identity columns.
+  - Deletion vectors enabled (`delta.enableDeletionVectors = true`).
+  - Change data feed enabled (`delta.enableChangeDataFeed = true`).
+  - A partition column of type `FLOAT`, `DOUBLE`, `BINARY`, or any type other than string, boolean, integer, decimal, date, and `TIMESTAMP_NTZ`.
+  - Catalog-managed commits (for example, Unity Catalog managed tables).
+- StarRocks does not write checkpoints or other post-commit files. A table that is mainly written by StarRocks accumulates JSON commits, which slows down snapshot loading for every reader. Run checkpoints from another engine or a scheduled job.
+
+### Write alongside other engines
+
+All writers to one table must use a compatible atomic commit protocol. A writer that creates Delta log files without a conditional write can silently replace a commit that StarRocks made.
+
+- Delta OSS (Spark) writers must select `S3LogStore` explicitly, so that they fail instead of falling back to a log store that cannot coordinate independent writers:
+
+  ```properties
+  spark.delta.logStore.s3a.impl=io.delta.storage.S3LogStore
+  spark.delta.logStore.s3.impl=io.delta.storage.S3LogStore
+  ```
+
+  This requires Delta OSS 4.5 or later and Hadoop S3A 3.4.2 or later. Earlier versions, and the default `S3SingleDriverLogStore`, can overwrite a StarRocks commit and are not supported.
+- Engines that only read the table (such as Athena, Trino, Spark, and Databricks) are not affected.
+- A Delta Spark `MERGE`, `UPDATE`, or `DELETE` that read the table before a StarRocks append was committed can fail with `ConcurrentAppendException` if its predicates cover a partition to which StarRocks added files. The Spark statement fails safely and can be retried. No data is lost.
+
+### Commit conflicts and unknown outcomes
+
+StarRocks commits the files of one statement as a single Delta version. If another writer creates the same version first, Delta Kernel rebases the commit onto the winning commits and retries, up to `delta_lake_write_commit_max_retries` times. A data file is deleted only when StarRocks knows that the commit did not happen.
+
+| Situation | What StarRocks does |
+| --------- | ------------------- |
+| The commit succeeds. | Reports success and invalidates the cached snapshot of the table on this FE. |
+| The statement fails or is cancelled before the commit, or the commit fails with a conflict, the retry limit, or another error and no attempt to write the log entry is in doubt. | Deletes the data files that the statement wrote. The error is `Delta Lake commit failed, the data files were deleted and the statement can be rerun: ...`. You can rerun the statement. |
+| An attempt to write the log entry ended without a known result (for example, the response was lost). | Keeps the data files. The error is `Delta Lake commit outcome unknown: the rows may have been written; check the table before rerunning the statement. The data files were kept (...)`. Query the table before you rerun the statement, to avoid duplicate rows. Files from a commit that did not land are removed later by `VACUUM`. |
+
+After the commit starts, cancelling the statement does not interrupt it.
+
+### Observability
+
+- Metrics: `deltalake_write_total`, `deltalake_write_duration_ms_total`, `deltalake_write_rows`, `deltalake_write_bytes`, and `deltalake_write_files`. For a failed statement, `deltalake_write_total` has the label `reason` with the value `conflict` or `commit_outcome_unknown` for the two commit failures above. See [Metrics](../../administration/management/monitoring/metric_details/d-h.md).
+- Query profile: the external group `DELTA_LAKE.Commit` has the items `Table`, `ReadVersion`, `CommittedVersion`, `CommitAttempts`, `CommitTime`, `DataFiles`, and `Outcome` (`COMMITTED`, `FAILED`, or `OUTCOME_UNKNOWN`).
+- FE log: one INFO line per commit with the table, read and committed versions, attempts, files, rows, and outcome, and a WARN line with the query ID when the outcome is unknown.
+
 ## Configure metadata cache and update strategy
 
 From v3.3.3 onwards, Delta Lake Catalog supports [Metadata Local Cache and Retrieval](#appendix-metadata-local-cache-and-retrieval).

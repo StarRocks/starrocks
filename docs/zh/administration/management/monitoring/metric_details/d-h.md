@@ -124,6 +124,44 @@ products: [oss, enterprise, cloud, anywhere]
 - 单位：计数
 - 描述：获取 delta 列组的总次数（适用于主键表）。
 
+## `deltalake_write_bytes`
+
+- 单位：字节
+- 类型：累计
+- 标签：`write_type`（`insert`）
+- 描述：Delta Lake 写入任务（`INSERT`）写入的总字节数，即提交到 Delta Lake 表的数据文件的总大小。仅在提交成功时增加。
+
+## `deltalake_write_duration_ms_total`
+
+- 单位：毫秒
+- 类型：累计
+- 标签：`write_type`（`insert`）
+- 描述：Delta Lake 写入任务（`INSERT`）将写入的数据文件提交到 Delta 日志所花费的总时间，单位为毫秒。无论提交成功或失败，每次提交结束时都会累加其耗时。
+
+## `deltalake_write_files`
+
+- 单位：计数
+- 类型：累计
+- 标签：`write_type`（`insert`）
+- 描述：Delta Lake 写入任务（`INSERT`）提交到 Delta Lake 表的数据文件总数。仅在提交成功时增加。
+
+## `deltalake_write_rows`
+
+- 单位：行
+- 类型：累计
+- 标签：`write_type`（`insert`）
+- 描述：Delta Lake 写入任务（`INSERT`）写入的总行数。仅在提交成功时增加。
+
+## `deltalake_write_total`
+
+- 单位：计数
+- 类型：累计
+- 标签：
+  - `status`（`success` 或 `failed`）
+  - `reason`（`none`、`timeout`、`oom`、`access_denied`、`conflict`、`commit_outcome_unknown`、`unknown`）
+  - `write_type`（`insert`）
+- 描述：针对 Delta Lake 表的 `INSERT` 任务的总数。无论任务成功或失败，每当任务结束时，该指标都会增加 1。`conflict` 表示提交在与其他写入方的竞争中失败或达到重试上限，数据文件已被删除。`commit_outcome_unknown` 表示无法确定提交是否成功，数据文件已被保留。
+
 ## `disk_bytes_read`
 
 - 单位：字节

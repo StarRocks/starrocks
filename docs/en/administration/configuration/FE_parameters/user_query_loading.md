@@ -683,6 +683,33 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Description: The planning time one Delta Lake scan may spend reading the add-files of its snapshot for its statistics (row count and, with the session variable `enable_delta_lake_column_statistics`, the aggregated column statistics) when the table has no ANALYZE statistics. The files are read as a stream and only their aggregate is kept, not the file list. A collection running past the budget by half again gives up and the scan is planned with the default statistics. The budget is checked between the files and batches read, not inside one read: a checkpoint or log file that is not yet in the metadata cache is read in full first, so a single slow read can exceed the budget. A negative value such as `-1` sets no limit; `0` turns these statistics off.
 - Introduced in: -
 
+### `enable_delta_lake_write`
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether to allow `INSERT INTO` to write to Delta Lake tables. When it is `false`, an `INSERT INTO` statement that targets a Delta Lake table fails during analysis. Only appends to existing Delta Lake tables on AWS S3 are supported. For more information, see [Write to a Delta Lake table](../../../data_source/catalog/deltalake_catalog.md#write-to-a-delta-lake-table).
+- Introduced in: -
+
+### `delta_lake_write_commit_max_retries`
+
+- Default: 10
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum number of times that Delta Kernel retries the commit of a Delta Lake `INSERT INTO` that lost the race for a Delta log version to another writer. Before each retry, Delta Kernel rebases the commit onto the winning commits. Delta Kernel's own default is 200 retries without backoff. A negative value is treated as `0`.
+- Introduced in: -
+
+### `delta_lake_write_allowed_s3_endpoints`
+
+- Default: Empty string
+- Type: String
+- Unit: -
+- Is mutable: Yes
+- Description: A comma-separated list of S3 endpoints (`host` or `host:port`, the scheme is optional) to which a Delta Lake `INSERT INTO` may write, in addition to AWS S3. The Delta commit relies on the store honoring `If-None-Match: *` on `PUT` to be atomic. Add an endpoint only for an S3-compatible store that you have verified to do so, for example MinIO in a test environment. It is not a supported production configuration.
+- Introduced in: -
+
 ### `external_scan_stats_planning_budget_ms`
 
 - Default: 500
