@@ -1064,6 +1064,100 @@ TEST_F(BuiltinInvertedIndexTest, test_complex_wildcard_query) {
     delete iter;
 }
 
+// The dictionary entries to test are read in batches of at most 1024 per next_batch(), with and without an n-gram
+// index; long runs of candidates (several batches) and scattered ones give the same rows as LIKE.
+TEST_F(BuiltinInvertedIndexTest, test_wildcard_reads_candidates_in_batches) {
+    std::vector<std::optional<std::string>> rows;
+    for (int i = 0; i < 3000; ++i) {
+        rows.emplace_back("common entry " + std::to_string(i) + (i % 7 == 0 ? " seven" : ""));
+        if (i % 3 == 0) {
+            rows.emplace_back("other entry " + std::to_string(i));
+        }
+        if (i % 11 == 0) {
+            rows.emplace_back(std::nullopt);
+        }
+    }
+    rows.emplace_back(""); // the smallest entry, where the read without an n-gram index starts
+    // gram_num 0: no n-gram dictionary and no ordinal index on the dictionary, so the entries are read after one
+    // value seek, in consecutive batches
+    for (int gram_num : {3, 0}) {
+        ASSERT_NO_FATAL_FAILURE(
+                build_parser_none_index("candidate_batches_" + std::to_string(gram_num), rows, gram_num));
+        for (const std::string pattern :
+             {"%entry%", "%common%", "common%", "%seven", "%entry 1%", "%ther%", "%y 29%", "%", "%e%"}) {
+            roaring::Roaring bitmap;
+            Slice query(pattern);
+            ASSERT_OK(_iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_WILDCARD_QUERY,
+                                                      &bitmap));
+            ASSERT_EQ(like_rows(rows, pattern), bitmap) << pattern << ", gram_num " << gram_num;
+        }
+    }
+    // dictionaries of exactly one and two batches
+    for (int num_entries : {1024, 2048}) {
+        std::vector<std::optional<std::string>> exact_rows;
+        for (int i = 0; i < num_entries; ++i) {
+            exact_rows.emplace_back("v" + std::to_string(10000 + i));
+        }
+        for (int gram_num : {3, 0}) {
+            ASSERT_NO_FATAL_FAILURE(build_parser_none_index(
+                    "exact_" + std::to_string(num_entries) + "_" + std::to_string(gram_num), exact_rows, gram_num));
+            for (const std::string pattern : {"%v%", "%0%", "%1023", "%2047", "%1%2%"}) {
+                roaring::Roaring bitmap;
+                Slice query(pattern);
+                ASSERT_OK(_iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_WILDCARD_QUERY,
+                                                          &bitmap));
+                ASSERT_EQ(like_rows(exact_rows, pattern), bitmap)
+                        << pattern << ", entries " << num_entries << ", gram_num " << gram_num;
+            }
+        }
+    }
+    // a segment whose rows are all NULL has an empty dictionary
+    std::vector<std::optional<std::string>> null_rows(5, std::nullopt);
+    for (int gram_num : {3, 0}) {
+        ASSERT_NO_FATAL_FAILURE(build_parser_none_index("all_null_" + std::to_string(gram_num), null_rows, gram_num));
+        for (const std::string pattern : {"%entry%", "%e%", "e%", "%"}) {
+            roaring::Roaring bitmap;
+            Slice query(pattern);
+            ASSERT_OK(_iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_WILDCARD_QUERY,
+                                                      &bitmap));
+            ASSERT_TRUE(bitmap.isEmpty()) << pattern << ", gram_num " << gram_num;
+        }
+    }
+}
+
+// A page read reports the values it was asked for even when its decoder returned fewer: without the fix that drops the
+// page after a failed value seek, the failed upper-bound seek of 'zz%' leaves the decoder at the end of the page while
+// the page keeps the position right after "zz alpha", and the read of "zz beta" for '%beta%' there decodes nothing.
+// The batched dictionary read must then fail, not test entries that are not there (or are left from the previous
+// batch).
+TEST_F(BuiltinInvertedIndexTest, test_wildcard_read_never_tests_missing_entries) {
+    std::vector<std::optional<std::string>> rows;
+    for (int i = 0; i < 2200; ++i) {
+        if (i % 22 < 10) {
+            rows.emplace_back("common prefix " + std::to_string(i) + " tail");
+        } else if (i % 22 < 18) {
+            rows.emplace_back("repeated value");
+        } else if (i % 22 < 20) {
+            // the last three dictionary entries
+            rows.emplace_back(std::string("zz ") + (i % 3 == 0 ? "alpha" : (i % 3 == 1 ? "beta" : "gamma")));
+        } else {
+            rows.emplace_back("rare " + std::to_string(i));
+        }
+    }
+    ASSERT_NO_FATAL_FAILURE(build_parser_none_index("missing_entries", rows, 3));
+    for (const std::string pattern : {"zz%", "%beta%", "%rare%", "%e%"}) {
+        roaring::Roaring bitmap;
+        Slice query(pattern);
+        Status st =
+                _iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_WILDCARD_QUERY, &bitmap);
+        if (st.ok()) {
+            ASSERT_EQ(like_rows(rows, pattern), bitmap) << pattern;
+        } else {
+            ASSERT_TRUE(st.is_internal_error()) << pattern << ": " << st;
+        }
+    }
+}
+
 // Verify that BuiltinInvertedReader correctly tracks memory via the builtin_inverted_index_mem_tracker.
 // The tracker balance should be zero after the reader is destroyed.
 TEST_F(BuiltinInvertedIndexTest, test_mem_tracker_balance) {

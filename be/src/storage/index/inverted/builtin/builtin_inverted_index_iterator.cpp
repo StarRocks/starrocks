@@ -254,6 +254,10 @@ Status BuiltinInvertedIndexIterator::_wildcard_query(const Slice* search_query, 
         }
         _stats->gin_ngram_dict_filtered = _bitmap_itr->num_dictionaries() - filtered_key_words.cardinality();
     }
+    if (filtered_key_words.isEmpty()) {
+        // an empty dictionary (every row NULL): nothing to read
+        return Status::OK();
+    }
 
     Buffer<rowid_t> hit_rowids;
     {
