@@ -520,7 +520,7 @@ Status UpdateManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_writ
                     shared_status.update(submit_st);
                 }
             }
-            token->wait();
+            RETURN_IF_ERROR(token->wait_and_check_dropped());
             RETURN_IF_ERROR(shared_status);
 
             for (uint32_t i = batch_start; i < batch_end; i++) {
@@ -1387,7 +1387,7 @@ Status UpdateManager::_do_update_with_condition_parallel(const RowsetUpdateState
     if (token) {
         // Barrier: Wait for all submitted tasks to complete before proceeding
         // IMPORTANT: Ensures all deletions are collected before returning
-        token->wait();
+        RETURN_IF_ERROR(token->wait_and_check_dropped());
     }
 
     RETURN_IF_ERROR(status);
@@ -1576,7 +1576,7 @@ Status UpdateManager::_do_update_with_condition(const RowsetUpdateStateParams& p
 
     if (token) {
         TRACE_COUNTER_SCOPE_LATENCY_US("condition_update_compare_phase_us");
-        token->wait();
+        RETURN_IF_ERROR(token->wait_and_check_dropped());
     }
     RETURN_IF_ERROR(status);
     RETURN_IF_ERROR(upsert->status());
@@ -1649,7 +1649,7 @@ Status UpdateManager::_do_update_with_condition(const RowsetUpdateStateParams& p
         }
         {
             TRACE_COUNTER_SCOPE_LATENCY_US("condition_update_upsert_phase_us");
-            token->wait();
+            RETURN_IF_ERROR(token->wait_and_check_dropped());
         }
         RETURN_IF_ERROR(upsert_status);
         // Persist the active-memtable batch built up by the parallel upserts.
