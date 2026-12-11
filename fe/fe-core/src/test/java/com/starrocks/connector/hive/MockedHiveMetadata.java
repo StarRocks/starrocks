@@ -42,6 +42,7 @@ import com.starrocks.connector.RemoteFileInfoSource;
 import com.starrocks.connector.RemoteFileOperations;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.sql.ast.CreateTableLikeStmt;
 import com.starrocks.sql.ast.expression.DateLiteral;
 import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.sql.ast.expression.StringLiteral;
@@ -178,6 +179,11 @@ public class MockedHiveMetadata implements ConnectorMetadata {
     @Override
     public com.starrocks.catalog.Table.TableType getTableType() {
         return HIVE;
+    }
+
+    @Override
+    public void createTableLike(CreateTableLikeStmt stmt) {
+        // HiveMetadata creates the table; MetadataMgrTest only checks that the statement reaches the connector
     }
 
     @Override
