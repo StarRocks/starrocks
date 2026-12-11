@@ -15,6 +15,7 @@
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -23,8 +24,11 @@
 #include "column/column_helper.h"
 #include "column/nullable_column.h"
 #include "formats/parquet/column_converter.h"
+#include "formats/parquet/encoding_dict.h"
+#include "formats/parquet/encoding_plain.h"
 #include "formats/parquet/schema.h"
 #include "formats/parquet/statistics_helper.h"
+#include "formats/parquet/utils.h"
 #include "types/type_descriptor.h"
 
 namespace starrocks::parquet {
@@ -275,6 +279,99 @@ TEST(ColumnConverterDatetimeRangeTest, MinMaxBoundsOutsideTheRangeFail) {
     EXPECT_FALSE(StatisticsHelper::decode_min_max_into_columns(min_column, max_column, min_values, max_values, {false},
                                                                type, &ltz, "Asia/Shanghai")
                          .ok());
+}
+
+// Decodes DATE dictionary indexes as a column chunk page holds them (bit width, then RLE runs), with a dictionary of
+// 2024-01-01 (index 0) and a day after 9999-12-31 (index 1).
+struct DateDictPage {
+    std::vector<int32_t> dict{19723, 3000000};
+    PlainDecoder<int32_t> dict_decoder;
+    faststring data;
+    DictDecoder<int32_t> decoder;
+
+    explicit DateDictPage(const std::vector<int32_t>& indexes) {
+        faststring runs;
+        RleEncoder<int32_t> encoder(&runs, 32);
+        for (int32_t index : indexes) {
+            encoder.Put(index);
+        }
+        encoder.Flush();
+        data.resize(runs.length() + 1);
+        data.data()[0] = 32;
+        memcpy(data.data() + 1, runs.data(), runs.length());
+    }
+
+    Status init() {
+        // Push a filter down whatever the dictionary size.
+        decoder._dict_size_threshold = 0;
+        RETURN_IF_ERROR(dict_decoder.set_data(
+                Slice(reinterpret_cast<const char*>(dict.data()), dict.size() * sizeof(int32_t))));
+        RETURN_IF_ERROR(decoder.set_data(Slice(data.data(), data.length())));
+        return decoder.set_dict(8, dict.size(), &dict_decoder);
+    }
+};
+
+// A row that a filter pushed down to the decoder excludes is not decoded, and its slot keeps whatever bytes were
+// there. The converter runs on the whole batch before the excluded rows are dropped, so the decoder marks them NULL:
+// neither those bytes nor an out-of-range value of an excluded row fail the read.
+TEST(ColumnConverterDatetimeRangeTest, RowsExcludedByADecoderFilterAreNotChecked) {
+    const auto type = TypeDescriptor::from_logical_type(TYPE_DATE);
+    auto convert_page = [&](const Column* src) -> StatusOr<std::vector<std::string>> {
+        std::unique_ptr<ColumnConverter> converter;
+        RETURN_IF_ERROR(ColumnConverterFactory::create_converter(date_field(), type, "UTC", &converter));
+        auto dst = ColumnHelper::create_column(type, true);
+        RETURN_IF_ERROR(converter->convert(src, dst.get()));
+        std::vector<std::string> result;
+        for (size_t i = 0; i < dst->size(); i++) {
+            result.push_back(dst->debug_item(i));
+        }
+        return result;
+    };
+    std::unique_ptr<ColumnConverter> converter;
+    ASSERT_OK(ColumnConverterFactory::create_converter(date_field(), type, "UTC", &converter));
+
+    {
+        // No NULLs in the page.
+        DateDictPage page({0, 1, 0, 1});
+        ASSERT_OK(page.init());
+        auto src = converter->create_src_column();
+        std::vector<uint8_t> filter{1, 0, 1, 0};
+        ASSERT_OK(page.decoder.next_batch(4, ColumnContentType::VALUE, src.get(), filter.data()));
+        EXPECT_TRUE(src->is_null(1));
+        EXPECT_TRUE(src->is_null(3));
+        ASSIGN_OR_ABORT(auto values, convert_page(src.get()));
+        EXPECT_EQ("2024-01-01", values[0]);
+        EXPECT_EQ("2024-01-01", values[2]);
+    }
+    {
+        // NULLs from the definition levels: rows 1 and 3. Rows 2 and 5 hold the out-of-range day and are excluded.
+        DateDictPage page({0, 1, 0, 1});
+        ASSERT_OK(page.init());
+        NullInfos null_infos;
+        null_infos.reset_with_capacity(6);
+        const std::vector<uint8_t> nulls{0, 1, 0, 1, 0, 0};
+        memcpy(null_infos.nulls_data(), nulls.data(), nulls.size());
+        null_infos.num_nulls = 2;
+        null_infos.num_ranges = 5;
+        auto src = converter->create_src_column();
+        std::vector<uint8_t> filter{1, 1, 0, 1, 1, 0};
+        ASSERT_OK(
+                page.decoder.next_batch_with_nulls(6, null_infos, ColumnContentType::VALUE, src.get(), filter.data()));
+        for (int row : {1, 2, 3, 5}) {
+            EXPECT_TRUE(src->is_null(row)) << row;
+        }
+        ASSIGN_OR_ABORT(auto values, convert_page(src.get()));
+        EXPECT_EQ("2024-01-01", values[0]);
+        EXPECT_EQ("2024-01-01", values[4]);
+    }
+    {
+        // Without a filter the out-of-range day is read, and fails.
+        DateDictPage page({0, 1});
+        ASSERT_OK(page.init());
+        auto src = converter->create_src_column();
+        ASSERT_OK(page.decoder.next_batch(2, ColumnContentType::VALUE, src.get(), nullptr));
+        EXPECT_FALSE(convert_page(src.get()).ok());
+    }
 }
 
 TEST(ColumnConverterDatetimeRangeTest, NullsAndInRangeValuesConvert) {
