@@ -535,4 +535,72 @@ public class LargeInPredicateToJoinTest extends PlanTestBase {
         assertEquals(List.of(1L, 2L, 3L, 4L), ((LargeInPredicateOperator) negated).getRawConstantList());
         assertEquals(4, ((LargeInPredicateOperator) negated).getConstantCount());
     }
+
+    @Test
+    public void testNestedLargeInPredicateThrowsException() throws Exception {
+        // Expected behavior from issue 84322: a LargeInPredicate that is not a top-level conjunct
+        // cannot be rewritten to a semi/anti join (and previously caused infinite recursion in
+        // LargeInPredicateToJoinRule). It must throw LargeInPredicateException so upper layers retry
+        // with enable_large_in_predicate=false.
+        List<String> nestedSqls = List.of(
+                "select count(*) from t0 where (v1 in (1, 5, 7)) is null",
+                "select count(*) from t0 where (v1 in (1, 5, 7)) = false",
+                "select count(*) from t0 where coalesce(v1 in (1, 5, 7), true)",
+                "select count(*) from t0 where v2 > 1 and (v1 in (1, 5, 7)) is null",
+                "select count(*) from t0 where ((v1 in (1, 5, 7)) and v2 > 1) is null",
+                "select count(*) from t0 where (v1 in (1, 5, 7)) <=> true",
+                "select count(*) from t0 where case when v1 in (1, 5, 7) then true else false end",
+                "select v1, count(*) from t0 group by v1 having (v1 in (1, 5, 7)) is null"
+        );
+        for (String sql : nestedSqls) {
+            assertLargeInException(sql, "LargeInPredicate only supports top-level conjuncts in filter predicates");
+        }
+
+        // Top-level conjuncts (including double-negated IN rewritten to IN) continue to transform.
+        assertLargeInTransformation("select count(*) from t0 where v2 > 1 and v1 in (1, 5, 7)");
+        assertLargeInTransformation("select count(*) from t0 where not (v1 not in (1, 5, 7))");
+
+        // Fallback with enable_large_in_predicate=false plans all nested predicates cleanly.
+        connectContext.getSessionVariable().setEnableLargeInPredicate(false);
+        try {
+            for (String sql : nestedSqls) {
+                assertNoLargeInTransformation(sql);
+            }
+        } finally {
+            connectContext.getSessionVariable().setEnableLargeInPredicate(true);
+        }
+    }
+
+    @Test
+    public void testColumnFreeLeftOperandThrowsException() throws Exception {
+        // Expected behavior from issue 84322: a LargeInPredicate whose left operand references no
+        // columns cannot produce a valid column-to-column join key (constant operands fail stats
+        // estimation with "Constant-cmp-Column not supported here", and column-free non-deterministic
+        // expressions degrade to a NESTLOOP JOIN that re-evaluates per right-side row). Throwing
+        // LargeInPredicateException lets upper layers retry with the regular IN predicate path.
+        List<String> columnFreeSqls = List.of(
+                "select count(*) from t0 where 5 in (5, 7, 9)",
+                "select count(*) from t0 where 5 not in (5, 7, 9)",
+                "select count(*) from tall where 'a' in ('a', 'b', 'c')",
+                "select count(*) from t0 where (1 + 4) in (5, 7, 9)",
+                "select count(*) from t0 where cast(null as int) in (5, 7, 9)",
+                "select * from (select 5 as x from t0) sub where x in (5, 7, 9)",
+                "select count(*) from t0 having 5 in (5, 7, 9)",
+                "select count(*) from tall where uuid() in ('a', 'b', 'c')",
+                "select count(*) from t0 where cast(floor(rand() * 10) as bigint) in (1, 2, 3)"
+        );
+        for (String sql : columnFreeSqls) {
+            assertLargeInException(sql, "LargeInPredicate requires its left operand to reference at least one column");
+        }
+
+        // Fallback with enable_large_in_predicate=false plans all column-free predicates cleanly.
+        connectContext.getSessionVariable().setEnableLargeInPredicate(false);
+        try {
+            for (String sql : columnFreeSqls) {
+                assertNoLargeInTransformation(sql);
+            }
+        } finally {
+            connectContext.getSessionVariable().setEnableLargeInPredicate(true);
+        }
+    }
 }

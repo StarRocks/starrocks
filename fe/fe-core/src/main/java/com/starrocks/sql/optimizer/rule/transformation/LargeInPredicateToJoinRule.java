@@ -83,11 +83,15 @@ import static com.starrocks.sql.ast.HintNode.HINT_JOIN_BROADCAST;
  *       transformation is rejected.</li>
  *   <li>OR compound predicates are NOT supported. LargeInPredicate cannot coexist with OR in the 
  *       same filter predicate tree.</li>
+ *   <li>LargeInPredicate must be a top-level conjunct in the filter predicate; nested expressions
+ *       cannot be rewritten into a semi/anti join.</li>
+ *   <li>The left operand must reference at least one column so the generated join has a valid
+ *       column-to-column equality predicate.</li>
  * </ul>
  * 
  * <p><b>Exception Handling and Query Retry:</b>
- * When the transformation cannot proceed due to unsupported scenarios (multiple LargeInPredicates, 
- * OR predicates, or type mismatches), it will throw {@link com.starrocks.sql.common.LargeInPredicateException}.
+ * When the transformation cannot proceed due to unsupported scenarios (the restrictions above
+ * or type mismatches), it will throw {@link com.starrocks.sql.common.LargeInPredicateException}.
  * This exception is caught by upper layers (StmtExecutor), which triggers a query retry from the 
  * parser stage with {@code enable_large_in_predicate} disabled. The retry ensures the query executes 
  * via the normal IN predicate path, guaranteeing correctness at the cost of potentially higher 
@@ -107,7 +111,8 @@ public class LargeInPredicateToJoinRule extends TransformationRule {
 
     private static class PredicateAnalysis {
         boolean hasOrPredicate = false;
-        List<ScalarOperator> largeInPredicates = new ArrayList<>();
+        boolean hasNestedLargeInPredicate = false;
+        List<LargeInPredicateOperator> largeInPredicates = new ArrayList<>();
     }
 
     public LargeInPredicateToJoinRule() {
@@ -123,21 +128,32 @@ public class LargeInPredicateToJoinRule extends TransformationRule {
 
         LogicalFilterOperator filterOp = (LogicalFilterOperator) input.getOp();
         ScalarOperator predicate = filterOp.getPredicate();
-        
+
         PredicateAnalysis analysis = analyzePredicate(predicate);
-        
+
         if (analysis.largeInPredicates.isEmpty()) {
             return false;
         }
-        
+
         if (analysis.hasOrPredicate) {
             throw new LargeInPredicateException("LargeInPredicate does not support OR compound predicates");
         }
-        
+
         if (analysis.largeInPredicates.size() > 1) {
             throw new LargeInPredicateException(
                     "LargeInPredicate does not support multiple LargeInPredicate in one query, found: %s",
                     analysis.largeInPredicates.size());
+        }
+
+        if (analysis.hasNestedLargeInPredicate) {
+            throw new LargeInPredicateException(
+                    "LargeInPredicate only supports top-level conjuncts in filter predicates");
+        }
+
+        LargeInPredicateOperator largeIn = analysis.largeInPredicates.get(0);
+        if (largeIn.getCompareExpr().getUsedColumns().isEmpty()) {
+            throw new LargeInPredicateException(
+                    "LargeInPredicate requires its left operand to reference at least one column");
         }
 
         return true;
@@ -149,7 +165,7 @@ public class LargeInPredicateToJoinRule extends TransformationRule {
         ScalarOperator predicate = filterOp.getPredicate();
 
         PredicateAnalysis analysis = analyzePredicate(predicate);
-        ScalarOperator inPredicate = analysis.largeInPredicates.get(0);
+        LargeInPredicateOperator inPredicate = analysis.largeInPredicates.get(0);
 
         OptExpression result = convertToSemiJoin(input, inPredicate, context);
 
@@ -158,23 +174,32 @@ public class LargeInPredicateToJoinRule extends TransformationRule {
 
     private PredicateAnalysis analyzePredicate(ScalarOperator predicate) {
         PredicateAnalysis analysis = new PredicateAnalysis();
-        analyzePredicateRecursive(predicate, analysis);
+        analyzePredicateRecursive(predicate, true, analysis);
         return analysis;
     }
 
-    private void analyzePredicateRecursive(ScalarOperator predicate, PredicateAnalysis analysis) {
+    private void analyzePredicateRecursive(ScalarOperator predicate, boolean isTopLevelConjunct,
+                                           PredicateAnalysis analysis) {
         if (predicate instanceof CompoundPredicateOperator compound) {
-            if (compound.getCompoundType() == CompoundPredicateOperator.CompoundType.OR) {
+            if (compound.isOr()) {
                 analysis.hasOrPredicate = true;
+            }
+            boolean childIsTopLevel = isTopLevelConjunct && compound.isAnd();
+            for (ScalarOperator child : predicate.getChildren()) {
+                analyzePredicateRecursive(child, childIsTopLevel, analysis);
+            }
+            return;
+        }
+
+        if (predicate instanceof LargeInPredicateOperator largeIn) {
+            analysis.largeInPredicates.add(largeIn);
+            if (!isTopLevelConjunct) {
+                analysis.hasNestedLargeInPredicate = true;
             }
         }
 
-        if (predicate instanceof LargeInPredicateOperator) {
-            analysis.largeInPredicates.add(predicate);
-        }
-
         for (ScalarOperator child : predicate.getChildren()) {
-            analyzePredicateRecursive(child, analysis);
+            analyzePredicateRecursive(child, false, analysis);
         }
     }
 
