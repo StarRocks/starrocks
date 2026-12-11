@@ -996,7 +996,8 @@ public class MvRewritePreprocessorTest extends MVTestBase {
                 OptExpression logicalTree = result.second;
 
                 // This should not throw an exception even with timeouts
-                preprocessor.prepare(logicalTree);
+                preprocessor.prepareCandidates(logicalTree, preprocessor.registerRelatedMVs(logicalTree));
+                preprocessor.prepareViewPlan(logicalTree);
 
                 // Verify that the process completed without throwing exceptions
                 // The exact number of candidate MVs may vary due to timeouts, but the process should complete
@@ -1037,7 +1038,8 @@ public class MvRewritePreprocessorTest extends MVTestBase {
 
                 // The process should complete successfully with 2 MVs
                 // Each MV should get 5000ms timeout (10000/2), but minimum 1000ms
-                preprocessor.prepare(logicalTree);
+                preprocessor.prepareCandidates(logicalTree, preprocessor.registerRelatedMVs(logicalTree));
+                preprocessor.prepareViewPlan(logicalTree);
 
                 // Verify the process completed
                 Assertions.assertNotNull(preprocessor);
@@ -1078,7 +1080,8 @@ public class MvRewritePreprocessorTest extends MVTestBase {
                 OptExpression logicalTree = result.second;
 
                 // Process should complete - each MV gets 1000ms (minimum enforced)
-                preprocessor.prepare(logicalTree);
+                preprocessor.prepareCandidates(logicalTree, preprocessor.registerRelatedMVs(logicalTree));
+                preprocessor.prepareViewPlan(logicalTree);
 
                 Assertions.assertNotNull(preprocessor);
 
@@ -1102,7 +1105,8 @@ public class MvRewritePreprocessorTest extends MVTestBase {
         OptExpression logicalTree = result.second;
 
         // Should handle empty MV list without issues
-        preprocessor.prepare(logicalTree);
+        preprocessor.prepareCandidates(logicalTree, preprocessor.registerRelatedMVs(logicalTree));
+        preprocessor.prepareViewPlan(logicalTree);
 
         Assertions.assertNotNull(preprocessor);
     }
@@ -1134,7 +1138,8 @@ public class MvRewritePreprocessorTest extends MVTestBase {
                 OptExpression logicalTree = result.second;
 
                 // Should complete even if some MVs have issues
-                preprocessor.prepare(logicalTree);
+                preprocessor.prepareCandidates(logicalTree, preprocessor.registerRelatedMVs(logicalTree));
+                preprocessor.prepareViewPlan(logicalTree);
 
                 Assertions.assertNotNull(preprocessor);
 
@@ -1171,7 +1176,8 @@ public class MvRewritePreprocessorTest extends MVTestBase {
                 OptExpression logicalTree = result.second;
 
                 // Should handle concurrent processing with timeouts
-                preprocessor.prepare(logicalTree);
+                preprocessor.prepareCandidates(logicalTree, preprocessor.registerRelatedMVs(logicalTree));
+                preprocessor.prepareViewPlan(logicalTree);
 
                 Assertions.assertNotNull(preprocessor);
 
@@ -1209,7 +1215,8 @@ public class MvRewritePreprocessorTest extends MVTestBase {
 
                 // Should handle interruption and throw appropriate exception
                 try {
-                    preprocessor.prepare(logicalTree);
+                    preprocessor.prepareCandidates(logicalTree, preprocessor.registerRelatedMVs(logicalTree));
+                    preprocessor.prepareViewPlan(logicalTree);
                     // If we reach here, the interruption was handled gracefully
                     // Clear the interrupt flag for subsequent tests
                     Thread.interrupted();

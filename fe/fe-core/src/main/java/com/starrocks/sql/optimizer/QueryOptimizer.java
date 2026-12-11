@@ -216,13 +216,16 @@ public class QueryOptimizer extends Optimizer {
                     originalQueryPlan, context.getColumnRefFactory(), requiredColumns);
             List<MaterializedViewWrapper> relatedMVs = mvRewritePreprocessor == null ? Collections.emptyList() :
                     mvRewritePreprocessor.registerRelatedMVs(originalQueryPlan);
+            if (mvRewritePreprocessor != null) {
+                mvRewritePreprocessor.prepareCandidates(originalQueryPlan, relatedMVs);
+            }
             try (Timer ignored = Tracers.watchScope("MVTextRewrite")) {
                 logicOperatorTree = new TextMatchBasedRewriteRule(context.getConnectContext(), context.getStatement(),
                         context.getMvTransformerContext()).transform(logicOperatorTree, context).get(0);
             }
             if (mvRewritePreprocessor != null) {
                 // prepare related mvs if needed and initialize mv rewrite strategy
-                mvRewritePreprocessor.prepare(originalQueryPlan, logicOperatorTree, relatedMVs);
+                mvRewritePreprocessor.prepareViewPlan(logicOperatorTree);
                 // TODO(stephen): enable agg push down when query exists related mvs.
                 if (context.getQueryMaterializationContext() != null &&
                         context.getQueryMaterializationContext().getValidCandidateMVs().stream().anyMatch(

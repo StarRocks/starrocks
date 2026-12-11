@@ -130,11 +130,6 @@ public class MvRewritePreprocessor {
                 new QueryMaterializationContext() : context.getQueryMaterializationContext();
     }
 
-    public void prepare(OptExpression queryOptExpression) {
-        List<MaterializedViewWrapper> relatedMVs = registerRelatedMVs(queryOptExpression);
-        prepare(queryOptExpression, queryOptExpression, relatedMVs);
-    }
-
     /**
      * Register the original query's related MVs before text matching; returns an empty list if none are eligible.
      */
@@ -164,17 +159,13 @@ public class MvRewritePreprocessor {
     }
 
     /**
-     * Prepare structural candidates from the original query and view fallbacks from the text-rewritten query.
+     * Prepare structural candidates from the original query before text matching.
      */
-    public void prepare(OptExpression originalQueryPlan, OptExpression rewrittenQueryPlan,
-                        List<MaterializedViewWrapper> relatedMVs) {
+    public void prepareCandidates(OptExpression originalQueryPlan, List<MaterializedViewWrapper> relatedMVs) {
         try (Timer ignored = Tracers.watchScope("MVPreprocess")) {
             Set<Table> queryTables = MvUtils.getAllTables(originalQueryPlan).stream().collect(Collectors.toSet());
             try {
                 prepareCandidates(originalQueryPlan, queryTables, relatedMVs);
-                prepareViewPlan(rewrittenQueryPlan);
-                // record the current MV plan cache stats
-                Tracers.record("MVPlanCacheStats", CachingMvPlanContextBuilder.getMVPlanCacheStats());
             } catch (Exception e) {
                 logPreparationFailure(queryTables, e);
             }
@@ -222,11 +213,15 @@ public class MvRewritePreprocessor {
         }
     }
 
-    private void prepareViewPlan(OptExpression queryOptExpression) {
+    public void prepareViewPlan(OptExpression queryOptExpression) {
         // 5. process relate mvs with views
         try (Timer ignored = Tracers.watchScope("MVProcessWithView")) {
             processPlanWithView(queryMaterializationContext, connectContext, queryOptExpression,
                     queryColumnRefFactory, requiredColumns);
+            // record the current MV plan cache stats
+            Tracers.record("MVPlanCacheStats", CachingMvPlanContextBuilder.getMVPlanCacheStats());
+        } catch (Exception e) {
+            logPreparationFailure(MvUtils.getAllTables(queryOptExpression).stream().collect(Collectors.toSet()), e);
         }
     }
 

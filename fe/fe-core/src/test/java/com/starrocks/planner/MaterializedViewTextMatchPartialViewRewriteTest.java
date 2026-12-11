@@ -20,8 +20,10 @@ import com.starrocks.catalog.MvUpdateInfo;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.mv.MVTimelinessArbiter;
 import com.starrocks.common.Config;
+import com.starrocks.common.FeConstants;
 import com.starrocks.common.Pair;
 import com.starrocks.qe.SessionVariable;
+import com.starrocks.sql.optimizer.CachingMvPlanContextBuilder;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.utframe.UtFrameUtils;
@@ -35,6 +37,8 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Regression tests for text-matched MVs disappearing when a later view rewrite replaces the query plan.
@@ -77,6 +81,27 @@ class MaterializedViewTextMatchPartialViewRewriteTest extends MaterializedViewTe
     @AfterEach
     void restoreSessionVariables() {
         connectContext.setSessionVariable(originalSessionVariables);
+    }
+
+    @Test
+    void firstTextMatchWorksWithColdCaches() throws Exception {
+        MaterializedView mv = getMv(MATERIALIZED_DB_NAME, ROW_MV_NAME);
+        CachingMvPlanContextBuilder cache = CachingMvPlanContextBuilder.getInstance();
+        cache.getPlanContext(connectContext.getSessionVariable(), mv);
+        cache.evictMaterializedViewCache(mv);
+        assertFalse(cache.contains(mv));
+        assertTrue(cache.getMvsByAst(new CachingMvPlanContextBuilder.AstKey(mv.getDefineQueryParseNode())).isEmpty());
+
+        // Exercise production cache loading instead of forcing MV plans to be built for unit tests.
+        boolean runningUnitTest = FeConstants.runningUnitTest;
+        FeConstants.runningUnitTest = false;
+        try {
+            String plan = getFragmentPlan(ROW_QUERY);
+            assertContains(plan, "TABLE: " + ROW_MV_NAME);
+            assertNotContains(plan, "TABLE: tm_t1", "TABLE: tm_t2");
+        } finally {
+            FeConstants.runningUnitTest = runningUnitTest;
+        }
     }
 
     @Test
