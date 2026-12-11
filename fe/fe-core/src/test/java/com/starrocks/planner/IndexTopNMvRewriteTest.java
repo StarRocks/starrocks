@@ -14,7 +14,6 @@
 
 package com.starrocks.planner;
 
-import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -22,16 +21,14 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 
 /**
- * An ANN (approx_* vector function) or BM25 score() query over a table that MVs cover skips MV rewrite: a union with
- * compensation from the base table, or an MV without the same vector index, loses the ANN index, and any MV changes
- * the BM25 scores. Queries without these functions still use MVs.
+ * An ANN (approx_* vector function) query over a table that MVs cover skips MV rewrite: a union with compensation
+ * from the base table, or an MV without the same vector index, loses the ANN index. Queries without these functions
+ * still use MVs.
  */
 public class IndexTopNMvRewriteTest extends MaterializedViewTestBase {
 
     private static final String INDEX_DEFS =
-            "INDEX idx_gin (content) USING GIN ('imp_lib' = 'builtin', 'parser' = 'english', "
-                    + "'index_options' = 'DOCS_AND_FREQS'), "
-                    + "INDEX idx_vec (embedding) USING VECTOR ('index_type' = 'hnsw', 'dim' = '8', "
+            "INDEX idx_vec (embedding) USING VECTOR ('index_type' = 'hnsw', 'dim' = '8', "
                     + "'metric_type' = 'l2_distance', 'is_vector_normed' = 'false', 'M' = '16', "
                     + "'efconstruction' = '40')";
 
@@ -41,7 +38,6 @@ public class IndexTopNMvRewriteTest extends MaterializedViewTestBase {
     @BeforeAll
     public static void beforeClass() throws Exception {
         MaterializedViewTestBase.beforeClass();
-        Config.enable_experimental_gin = true;
         FeConstants.enablePruneEmptyOutputScan = false;
 
         starRocksAssert.withTable("CREATE TABLE t_index_topn ("
@@ -151,35 +147,6 @@ public class IndexTopNMvRewriteTest extends MaterializedViewTestBase {
         } finally {
             starRocksAssert.dropMaterializedView("mv_view_topn");
             starRocksAssert.dropView("v_index_topn");
-        }
-    }
-
-    @Test
-    public void testBm25TopNSkipsMvUnionRewrite() throws Exception {
-        // Union rewrite of a MATCH query needs an MV that carries the same MATCH. Over that union the
-        // score() is left unplanned and the query fails instead of ranking with BM25.
-        starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW mv_match_topn "
-                + "(k, content, embedding, " + INDEX_DEFS + ") "
-                + "DISTRIBUTED BY HASH(k) BUCKETS 1 REFRESH DEFERRED MANUAL "
-                + "PROPERTIES ('replication_num' = '1') "
-                + "AS SELECT k, content, embedding FROM t_index_topn WHERE content MATCH 'apache' AND k < 20000;");
-        try {
-            String plan = getVerboseExplain("SELECT k, score() FROM t_index_topn WHERE content MATCH 'apache' "
-                    + "ORDER BY score() DESC LIMIT 5");
-            assertNotContains(plan, "UNION", "mv_match_topn");
-            assertContains(plan, "table: t_index_topn", "BM25 SCORE:");
-
-            // The MV answers this query on its own, but score() would then use the MV's statistics.
-            plan = getVerboseExplain("SELECT k, score() FROM t_index_topn WHERE content MATCH 'apache' AND k < 10000 "
-                    + "ORDER BY score() DESC LIMIT 5");
-            assertNotContains(plan, "UNION", "mv_match_topn", "mv_index_topn");
-            assertContains(plan, "table: t_index_topn", "BM25 SCORE:");
-
-            // A plain MATCH filter over the same scan still uses union rewrite.
-            plan = getVerboseExplain("SELECT k FROM t_index_topn WHERE content MATCH 'apache'");
-            assertContains(plan, "UNION", "table: mv_match_topn", "table: t_index_topn");
-        } finally {
-            starRocksAssert.dropMaterializedView("mv_match_topn");
         }
     }
 }

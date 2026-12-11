@@ -134,14 +134,8 @@ public class RewriteToVectorPlanRule extends TransformationRule {
 
         opts.setEnableUseANN(true);
         opts.setRefineDistance(doRefine);
-<<<<<<< HEAD
-        opts.setLimitK(topNOp.getLimit());
-=======
-        opts.setSplitAtSegmentBoundary(context.getSessionVariable().isEnableVectorIndexSplitAtSegmentBoundary());
-        opts.setTopkUnderfillRescan(context.getSessionVariable().isEnableVectorIndexTopkUnderfillRescan());
         // The TopN above still skips OFFSET rows, so each segment has to return LIMIT + OFFSET candidates.
         opts.setLimitK(topNOp.getLimit() + Math.max(0L, topNOp.getOffset()));
->>>>>>> 82c6b2d65f3... [BugFix][RB-356] Skip MV rewrite for ANN and BM25 score() queries (#65209)
         opts.setResultOrder(info.isAscending);
         opts.setDistanceColumnName("__vector_" + info.outColumnRef.getName());
         opts.setQueryVector(info.vectorQuery);

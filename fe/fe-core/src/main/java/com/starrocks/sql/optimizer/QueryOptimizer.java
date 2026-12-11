@@ -365,13 +365,8 @@ public class QueryOptimizer extends Optimizer {
                     "Skip mv rewrite because the query reads a table at an explicit time-travel version");
             return;
         }
-        // MV rewrite would change the result or the plan of an index search: BM25 score() ranks with the scanned
-        // tablets' own statistics, and an ANN search (approx_* vector function) needs the scanned table's vector
-        // index, which a union with an MV, or an MV without that index, does not offer.
-        if (context.isUsesBm25Score()) {
-            OptimizerTraceUtil.logMVPrepare(connectContext, "Skip mv rewrite because the query ranks by BM25 score()");
-            return;
-        }
+        // MV rewrite would change the plan of an ANN search (approx_* vector function): the search needs the scanned
+        // table's vector index, which a union with an MV, or an MV without that index, does not offer.
         if (MvUtils.containsApproxVectorFunction(logicOperatorTree)) {
             OptimizerTraceUtil.logMVPrepare(connectContext,
                     "Skip mv rewrite because the query runs an ANN search (approx_* vector function)");
