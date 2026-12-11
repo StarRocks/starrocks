@@ -435,6 +435,33 @@ Status OlapChunkSource::_init_reader_params(const std::vector<std::unique_ptr<Ol
 
 Status OlapChunkSource::_init_scanner_columns(std::vector<uint32_t>& scanner_columns,
                                               std::vector<uint32_t>& reader_columns) {
+    // The ANN distance and BM25 score slots are filled in after the storage read, so they cannot carry rows.
+    // An FE that marks every real column unused when only they are output (StarRocksTest#12466) would leave the
+    // storage schema empty; keep one real column then.
+    auto is_synthetic = [this](const SlotDescriptor* slot) {
+        return (_use_vector_index && !_refine_distance && slot->id() == _vector_slot_id) ||
+               (_params.bm25_search_option != nullptr && _params.bm25_search_option->enable &&
+                slot->id() == _params.bm25_search_option->score_slot_id);
+    };
+    if (std::any_of(_slots->begin(), _slots->end(), is_synthetic)) {
+        int32_t carrier = -1;
+        bool has_real_output = false;
+        for (auto slot : *_slots) {
+            const int32_t index = is_synthetic(slot) ? -1 : _tablet_schema->field_index(slot->col_name());
+            if (index < 0) {
+                continue;
+            }
+            if (!_unused_output_column_ids.count(index)) {
+                has_real_output = true;
+                break;
+            }
+            carrier = carrier < 0 ? index : std::min(carrier, index);
+        }
+        if (!has_real_output && carrier >= 0) {
+            _unused_output_column_ids.erase(carrier);
+        }
+    }
+
     for (auto slot : *_slots) {
         DCHECK(slot->is_materialized());
         int32_t index;
