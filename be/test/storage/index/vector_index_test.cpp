@@ -389,6 +389,34 @@ TEST_F(VectorIndexWriterTest, hnsw_legacy_no_quantizer_property_still_works) {
     ASSERT_TRUE(searcher->is_index_loaded());
 }
 
+TEST_F(VectorIndexWriterTest, query_efsearch_reaches_tenann_key_in_any_case) {
+    // ann_params spells HNSW's ef "efsearch"; tenann only reads "efSearch". Every casing must land on tenann's key
+    // and override the index default, or the query silently runs at the default ef.
+    auto tablet_index = prepare_tablet_index();
+    tablet_index->add_common_properties("index_type", "hnsw");
+    tablet_index->add_common_properties("dim", "3");
+    tablet_index->add_common_properties("is_vector_normed", "false");
+    tablet_index->add_common_properties("metric_type", "l2_distance");
+    tablet_index->add_index_properties("efconstruction", "40");
+    tablet_index->add_index_properties("m", "16");
+    tablet_index->add_search_properties("efsearch", "40");
+
+    for (const std::string& spelling : {"efsearch", "efSearch", "EFSEARCH"}) {
+        ASSIGN_OR_ABORT(auto meta, get_vector_meta(tablet_index, {{spelling, "256"}}));
+        const auto& params = meta.search_params();
+        ASSERT_TRUE(params.contains(index::vector::EF_SEARCH)) << spelling;
+        EXPECT_EQ(256, params[index::vector::EF_SEARCH].get<int>()) << spelling;
+        if (spelling != index::vector::EF_SEARCH) {
+            EXPECT_FALSE(params.contains(spelling)) << "a raw '" << spelling << "' key is never read by tenann";
+        }
+    }
+
+    // Without a query-level value the index property still applies, and other query keys keep their names.
+    ASSIGN_OR_ABORT(auto meta, get_vector_meta(tablet_index, {{"nprobe", "8"}}));
+    EXPECT_EQ(40, meta.search_params()[index::vector::EF_SEARCH].get<int>());
+    EXPECT_EQ(8, meta.search_params()["nprobe"].get<int>());
+}
+
 TEST_F(VectorIndexWriterTest, hnsw_sq8_end_to_end) {
     // The new quantizer=sq8 path must traverse: parse properties ->
     // produce IndexMeta -> tenann builds HNSWSQ -> persist -> read ->
