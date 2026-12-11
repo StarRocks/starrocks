@@ -130,8 +130,8 @@ Status VariantMetadata::_build_lookup_index() const {
         return Status::OK();
     }
 
-    std::vector<std::string_view>& dict_strings = _lookup_index.dict_strings;
-    dict_strings.reserve(dict_sz);
+    auto dict_strings = std::make_shared<std::vector<std::string_view>>();
+    dict_strings->reserve(dict_sz);
 
     uint8_t offset_sz = offset_size();
     const char* offset_base = _metadata.data() + kHeaderSizeBytes + offset_sz;
@@ -143,10 +143,9 @@ Status VariantMetadata::_build_lookup_index() const {
         for (uint32_t i = 0; i < dict_sz; i++) {                                                                   \
             uint32_t next_offset = inline_read_little_endian_unsigned32_fixed_size<sz>(offset_base + i * sz + sz); \
             std::string_view field_key(string_base + offset, next_offset - offset);                                \
-            dict_strings.emplace_back(field_key);                                                                  \
+            dict_strings->emplace_back(field_key);                                                                 \
             offset = next_offset;                                                                                  \
         }                                                                                                          \
-        _lookup_index.has_built = true;                                                                            \
         if (string_base + offset > _metadata.data() + _metadata.size()) {                                          \
             return Status::VariantError("Variant string out of range");                                            \
         }                                                                                                          \
@@ -159,6 +158,9 @@ Status VariantMetadata::_build_lookup_index() const {
         DECODE_VALUE_OFFSET(3);
         DECODE_VALUE_OFFSET(4);
     }
+    // Publish the decoded dictionary and the flag together: copies of the metadata made afterwards share it.
+    _lookup_index.dict_strings = std::move(dict_strings);
+    _lookup_index.has_built = true;
     return Status::OK();
 }
 
@@ -199,7 +201,7 @@ Status VariantMetadata::_get_index(std::string_view key, void* _indexes, int hin
     KeyIndexVector& indexes = *static_cast<KeyIndexVector*>(_indexes);
     bool is_sorted_unique = is_sorted_and_unique();
     RETURN_IF_ERROR(_build_lookup_index());
-    const std::vector<std::string_view>& dict_strings = _lookup_index.dict_strings;
+    const std::vector<std::string_view>& dict_strings = *_lookup_index.dict_strings;
 
     if (is_sorted_unique) {
         if (dict_sz > kBinarySearchThreshold) {

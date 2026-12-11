@@ -19,8 +19,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <sstream>
 #include <string_view>
+#include <vector>
 
 #include "base/decimal_types.h"
 #include "base/status.h"
@@ -182,9 +184,12 @@ private:
     Status _build_lookup_index() const;
 
     // fields for optimization. they are computed lazily
+    // The decoded dictionary is shared between copies of the same metadata: copying a VariantMetadata is a hot
+    // operation (every VariantRowRef view copies one) and used to copy one string_view per dictionary key.
+    // The views point into the metadata bytes the views of this object already borrow, so sharing them is safe.
     struct LookupIndex {
         bool has_built = false;
-        std::vector<std::string_view> dict_strings;
+        std::shared_ptr<const std::vector<std::string_view>> dict_strings;
     };
 
     mutable LookupIndex _lookup_index;
