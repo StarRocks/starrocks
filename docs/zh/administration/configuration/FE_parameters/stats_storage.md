@@ -246,6 +246,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 回收站擦除操作失败后的重试间隔时间（毫秒）。
 - 引入版本: -
 
+### `enable_catalog_recycle_bin_batch_erase_partition`
+
+- 默认值: false
+- 类型: Boolean
+- 单位: -
+- 是否可变: Yes
+- 描述: 回收站是否在不持有回收站锁的情况下，批量写入一个周期内所擦除分区的擦除日志。设置为 `false` 时，每个分区的擦除日志在持有锁期间单独写入并等待，因此将分区放入回收站的操作（例如 INSERT OVERWRITE 和物化视图刷新）可能在整个周期内被阻塞。设置为 `true` 时，一个周期内的擦除日志会一起提交，并在锁外等待写入完成。两种情况下写入的日志相同。
+- 引入版本: -
+
 ### `check_consistency_default_timeout_second`
 
 - 默认值: 600

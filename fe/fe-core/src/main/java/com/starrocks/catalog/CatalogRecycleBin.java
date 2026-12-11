@@ -103,6 +103,12 @@ public class CatalogRecycleBin extends LeaderDaemon implements Writable, MemoryT
 
     private Map<RecyclePartitionInfo, CompletableFuture<Boolean>> asyncDeleteForPartitions;
 
+    // Ids of the partitions picked by a batch-mode erasePartition() pass whose erase logs are being written
+    // with the monitor released (see Config.enable_catalog_recycle_bin_batch_erase_partition). Their data is
+    // already deleted and their erase logs are already queued, so they must not be recovered meanwhile.
+    // Guarded by the monitor; always empty outside such a pass.
+    private final Set<Long> erasingPartitionIds = new HashSet<>();
+
     // Track the relationship between Lake Table and its partitions for deletion
     // Key: tableId, Value: Set of partitionIds that belong to this table
     private final Map<Long, Set<Long>> lakeTableToPartitions;
@@ -898,7 +904,75 @@ public class CatalogRecycleBin extends LeaderDaemon implements Writable, MemoryT
         LOG.info("Finished replay erase tables. table id list: {}", StringUtils.join(tableIds, ","));
     }
 
-    protected synchronized void erasePartition(long currentTimeMs) {
+    /**
+     * Erase the partitions whose retention has expired and whose data has been deleted.
+     * <p>
+     * By default every erased partition is journaled by its own blocking write while the recycle bin monitor
+     * is held, so one pass holds the monitor for (journal commit latency x partitions erased). Everything
+     * that needs the monitor meanwhile waits behind it, notably {@link #recyclePartition}, which INSERT
+     * OVERWRITE and materialized view refresh call while holding a database lock.
+     * <p>
+     * With {@link Config#enable_catalog_recycle_bin_batch_erase_partition} the pass only picks the partitions
+     * under the monitor. They are then journaled as one batch with the monitor released, and the monitor is
+     * taken again briefly to drop the committed ones from memory. The order is still journal first, memory
+     * second, and the journal entries are the same as in the default mode. A picked partition stays in the
+     * recycle bin, with its finished delete task, until its entry commits; if the journal write fails, the
+     * next pass picks it again without deleting its data a second time. While the monitor is released the
+     * picked partitions are tracked in {@link #erasingPartitionIds}, so that {@link #recoverPartition} cannot
+     * bring back a partition whose erase log is already queued.
+     */
+    protected void erasePartition(long currentTimeMs) {
+        if (!Config.enable_catalog_recycle_bin_batch_erase_partition) {
+            erasePartitionInternal(currentTimeMs, null);
+            return;
+        }
+
+        Map<Long, RecyclePartitionInfo> pendingErase = Maps.newLinkedHashMap();
+        erasePartitionInternal(currentTimeMs, pendingErase);
+        if (pendingErase.isEmpty()) {
+            return;
+        }
+        try {
+            GlobalStateMgr.getCurrentState().getEditLog().logErasePartitions(
+                    Lists.newArrayList(pendingErase.keySet()),
+                    wal -> removeErasedPartitions((List<?>) wal, pendingErase));
+        } finally {
+            synchronized (this) {
+                erasingPartitionIds.removeAll(pendingErase.keySet());
+            }
+        }
+    }
+
+    /**
+     * Drop the partitions whose erase has been journaled by {@link #erasePartition} in batch mode.
+     *
+     * @param committedPartitionIds ids of the partitions whose erase log committed
+     * @param pendingErase          the partitions picked by the pass, by id
+     */
+    private synchronized void removeErasedPartitions(List<?> committedPartitionIds,
+                                                     Map<Long, RecyclePartitionInfo> pendingErase) {
+        for (Object committedPartitionId : committedPartitionIds) {
+            long partitionId = (Long) committedPartitionId;
+            RecyclePartitionInfo partitionInfo = pendingErase.get(partitionId);
+            removePartitionFromRecycleBinInternal(partitionId);
+            asyncDeleteForPartitions.remove(partitionInfo);
+            removeRecycleMarkers(partitionId);
+            LOG.info("Removed partition '{}' from recycle bin. dbId: {} tableId: {} partitionId: {}",
+                    partitionInfo.getPartition().getName(), partitionInfo.getDbId(), partitionInfo.getTableId(),
+                    partitionId);
+        }
+    }
+
+    /**
+     * One pass over the recycled partitions.
+     *
+     * @param pendingErase null to journal and remove each erased partition inside the loop. Otherwise the
+     *                     erased partitions that need an erase log are left in the recycle bin, added to
+     *                     {@link #erasingPartitionIds} and collected here, by id, for the caller to journal
+     *                     and remove.
+     */
+    private synchronized void erasePartitionInternal(long currentTimeMs,
+                                                     @Nullable Map<Long, RecyclePartitionInfo> pendingErase) {
         Iterator<Map.Entry<Long, RecyclePartitionInfo>> iterator = idToPartition.entrySet().iterator();
         int currentEraseOpCnt = 0;
         while (iterator.hasNext()) {
@@ -943,6 +1017,10 @@ public class CatalogRecycleBin extends LeaderDaemon implements Writable, MemoryT
                     LOG.info("Removed partition '{}' related to table deletion from recycle bin."
                                     + " dbId: {} tableId: {} partitionId: {}",
                             partition.getName(), partitionInfo.getDbId(), partitionInfo.getTableId(), partitionId);
+                } else if (pendingErase != null) {
+                    // Normal partition deletion, batch mode: the caller journals and removes it.
+                    pendingErase.put(partitionId, partitionInfo);
+                    erasingPartitionIds.add(partitionId);
                 } else {
                     // Normal partition deletion: log individual partition erase
                     GlobalStateMgr.getCurrentState().getEditLog().logErasePartition(partitionId, wal -> {
@@ -1169,7 +1247,7 @@ public class CatalogRecycleBin extends LeaderDaemon implements Writable, MemoryT
                 continue;
             }
 
-            if (!partitionInfo.isRecoverable()) {
+            if (!partitionInfo.isRecoverable() || erasingPartitionIds.contains(entry.getKey())) {
                 LOG.info("Found a partition named '{}', but it cannot be recovered", partitionName);
                 continue;
             }

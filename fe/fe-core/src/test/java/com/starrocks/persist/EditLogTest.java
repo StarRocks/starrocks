@@ -45,6 +45,7 @@ import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class EditLogTest {
     public static final Logger LOG = LogManager.getLogger(EditLogTest.class);
@@ -103,6 +104,105 @@ public class EditLogTest {
         }
         consumer.join();
         Assertions.assertEquals(0, logQueue.size());
+    }
+
+    private static long readErasedPartitionId(JournalTask task) throws Exception {
+        DataOutputBuffer buffer = task.getBuffer();
+        DataInputStream in = new DataInputStream(new ByteArrayInputStream(buffer.getData(), 0, buffer.getLength()));
+        Assertions.assertEquals(OperationType.OP_ERASE_PARTITION_V2, in.readShort());
+        return GsonUtils.GSON.fromJson(Text.readString(in), ErasePartitionLog.class).getPartitionId();
+    }
+
+    @Test
+    public void testLogErasePartitionsSubmitsAllBeforeWaiting() throws Exception {
+        BlockingQueue<JournalTask> logQueue = new ArrayBlockingQueue<>(100);
+        EditLog editLog = new EditLog(logQueue);
+        List<Long> partitionIds = List.of(11L, 22L, 33L);
+        List<Object> applied = new ArrayList<>();
+
+        Thread producer = new Thread(() -> editLog.logErasePartitions(partitionIds, applied::add));
+        producer.start();
+
+        // Every entry reaches the queue before the producer is released: nothing has been committed yet.
+        while (logQueue.size() < partitionIds.size()) {
+            Thread.sleep(10);
+        }
+        Assertions.assertEquals(partitionIds.size(), logQueue.size());
+        Assertions.assertTrue(producer.isAlive());
+        Assertions.assertTrue(applied.isEmpty());
+
+        // Each queued entry is an ordinary OP_ERASE_PARTITION_V2 record, in submission order.
+        List<JournalTask> tasks = new ArrayList<>();
+        logQueue.drainTo(tasks);
+        for (int i = 0; i < tasks.size(); i++) {
+            Assertions.assertEquals(partitionIds.get(i), readErasedPartitionId(tasks.get(i)));
+        }
+
+        // The producer only returns once all of them are committed, then applies them once, inside the fence.
+        tasks.forEach(JournalTask::markSucceed);
+        producer.join(10_000);
+        Assertions.assertFalse(producer.isAlive());
+        Assertions.assertEquals(List.of(partitionIds), applied);
+        Assertions.assertEquals(0, editLog.inFlightForTest());
+        Assertions.assertEquals(0, logQueue.size());
+    }
+
+    @Test
+    public void testLogErasePartitionsAppliesOnlyCommittedEntries() throws Exception {
+        BlockingQueue<JournalTask> logQueue = new ArrayBlockingQueue<>(100);
+        EditLog editLog = new EditLog(logQueue);
+        List<Long> partitionIds = List.of(11L, 22L, 33L);
+        List<Object> applied = new ArrayList<>();
+        AtomicReference<Throwable> thrown = new AtomicReference<>();
+
+        Thread producer = new Thread(() -> {
+            try {
+                editLog.logErasePartitions(partitionIds, applied::add);
+            } catch (Throwable t) {
+                thrown.set(t);
+            }
+        });
+        producer.start();
+        while (logQueue.size() < partitionIds.size()) {
+            Thread.sleep(10);
+        }
+        List<JournalTask> tasks = new ArrayList<>();
+        logQueue.drainTo(tasks);
+
+        // The second entry is aborted; the other two commit.
+        tasks.get(0).markSucceed();
+        tasks.get(1).markAbort(new JournalWriteException(JournalWriteException.Reason.WRITER_ABORTED, "writer sealed"));
+        tasks.get(2).markSucceed();
+        producer.join(10_000);
+        Assertions.assertFalse(producer.isAlive());
+
+        // Memory is applied for exactly what is durable, and the failure still reaches the caller.
+        Assertions.assertEquals(List.of(List.of(11L, 33L)), applied);
+        Assertions.assertInstanceOf(EditLogException.class, thrown.get());
+        Assertions.assertEquals(0, editLog.inFlightForTest());
+    }
+
+    @Test
+    public void testLogErasePartitionsWithNothingToLogDoesNotTouchTheQueue() {
+        BlockingQueue<JournalTask> logQueue = new ArrayBlockingQueue<>(1);
+        EditLog editLog = new EditLog(logQueue);
+        List<Object> applied = new ArrayList<>();
+        editLog.logErasePartitions(List.of(), applied::add);
+        editLog.logErasePartitions(null, applied::add);
+        Assertions.assertEquals(0, logQueue.size());
+        Assertions.assertTrue(applied.isEmpty());
+        Assertions.assertEquals(0, editLog.inFlightForTest());
+    }
+
+    @Test
+    public void testLogErasePartitionsRejectedWhenGateClosed() {
+        BlockingQueue<JournalTask> logQueue = new ArrayBlockingQueue<>(10);
+        EditLog editLog = new EditLog(logQueue, false);
+        List<Object> applied = new ArrayList<>();
+        Assertions.assertThrows(EditLogException.class,
+                () -> editLog.logErasePartitions(List.of(11L, 22L), applied::add));
+        Assertions.assertEquals(0, logQueue.size());
+        Assertions.assertTrue(applied.isEmpty());
     }
 
     @Test

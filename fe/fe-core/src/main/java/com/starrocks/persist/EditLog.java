@@ -1791,6 +1791,76 @@ public class EditLog {
         logJsonObject(OperationType.OP_ERASE_PARTITION_V2, new ErasePartitionLog(partitionId), walApplier);
     }
 
+    /**
+     * Journal the erase of many partitions as one batch.
+     * <p>
+     * Writes the same one-{@code OP_ERASE_PARTITION_V2}-per-partition entries that
+     * {@link #logErasePartition(long, WALApplier)} does, so replay and the on-disk format are unchanged, but
+     * submits all of them to the journal queue before waiting for any. With the queue holding the whole batch,
+     * {@link com.starrocks.journal.JournalWriter} groups the entries into a few transactions instead of paying
+     * one commit round trip per partition.
+     * <p>
+     * {@code walApplier} runs once, inside the WAL fence, with the {@code List<Long>} of partition ids whose
+     * entries committed, in submission order. If some entries did not commit, the applier still runs for the
+     * ones that did, and the first failure is then rethrown, so memory is applied for exactly what is durable.
+     * <p>
+     * Callers must not hold locks that other threads need: this blocks until the journal has resolved every
+     * submitted entry.
+     */
+    public void logErasePartitions(List<Long> partitionIds, WALApplier walApplier) {
+        if (partitionIds == null || partitionIds.isEmpty()) {
+            return;
+        }
+        RuntimeException failure = null;
+        enterGate();
+        try {
+            List<JournalTask> tasks = Lists.newArrayListWithCapacity(partitionIds.size());
+            try {
+                for (Long partitionId : partitionIds) {
+                    ErasePartitionLog log = new ErasePartitionLog(partitionId);
+                    tasks.add(submitRawUninterruptibly(OperationType.OP_ERASE_PARTITION_V2, new Writable() {
+                        @Override
+                        public void write(DataOutput out) throws IOException {
+                            Text.writeString(out, GsonUtils.GSON.toJson(log));
+                        }
+                    }, -1));
+                }
+            } catch (RuntimeException e) {
+                // Entries submitted before the failure may still commit, so they are waited for below.
+                failure = e;
+            }
+
+            List<Long> committedPartitionIds = Lists.newArrayListWithCapacity(tasks.size());
+            for (int i = 0; i < tasks.size(); i++) {
+                try {
+                    waitForCommit(tasks.get(i));
+                    committedPartitionIds.add(partitionIds.get(i));
+                } catch (EditLogException e) {
+                    if (failure == null) {
+                        failure = e;
+                    }
+                }
+            }
+
+            if (walApplier != null && !committedPartitionIds.isEmpty()) {
+                try {
+                    walApplier.apply(committedPartitionIds);
+                } catch (Throwable t) {
+                    // Same as logEditGated: the entries are durable, so a torn apply diverges memory from the WAL.
+                    LOG.error("WAL apply failed for op {}: the journal entries are durable but the in-memory "
+                            + "apply was torn; this FE's memory may have diverged from its own WAL",
+                            OperationType.OP_ERASE_PARTITION_V2, t);
+                    throw t;
+                }
+            }
+        } finally {
+            exitGate();
+        }
+        if (failure != null) {
+            throw failure;
+        }
+    }
+
     public void logEraseMaterializedIndex(RecycleMaterializedIndexInfo info, WALApplier walApplier) {
         logJsonObject(OperationType.OP_ERASE_MATERIALIZED_INDEX, new EraseMaterializedIndexLog(
                 info.getDbId(), info.getTableId(), info.getPhysicalPartitionId(), info.getIndexId()), walApplier);

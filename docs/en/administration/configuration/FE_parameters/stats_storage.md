@@ -246,6 +246,15 @@ This topic introduces the following types of FE configurations:
 - Description: The retry interval in milliseconds when an erase operation in the recycle bin fails.
 - Introduced in: -
 
+### `enable_catalog_recycle_bin_batch_erase_partition`
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether the recycle bin writes the erase logs of the partitions it erases in one cycle as a batch, without holding the recycle bin lock. When this item is set to `false`, the erase log of each partition is written and waited for separately while the lock is held, so operations that put partitions into the recycle bin (such as INSERT OVERWRITE and materialized view refresh) can be blocked for as long as the cycle takes. When this item is set to `true`, the erase logs of one cycle are submitted together and waited for outside the lock. The logs written are the same in both cases.
+- Introduced in: -
+
 ### `check_consistency_default_timeout_second`
 
 - Default: 600

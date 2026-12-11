@@ -17,7 +17,9 @@ package com.starrocks.catalog;
 import com.google.common.collect.Sets;
 import com.starrocks.catalog.CatalogRecycleBin.RecycleTableInfo;
 import com.starrocks.common.Config;
+import com.starrocks.common.DdlException;
 import com.starrocks.persist.EditLog;
+import com.starrocks.persist.EditLogException;
 import com.starrocks.persist.EraseDbLog;
 import com.starrocks.persist.ErasePartitionLog;
 import com.starrocks.persist.MultiEraseTableInfo;
@@ -31,11 +33,14 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.spy;
@@ -392,6 +397,154 @@ public class CatalogRecycleBinEditLogTest {
 
         // 6. Verify partition is still present after exception
         Assertions.assertNotNull(recycleBin.getPartition(PARTITION_ID));
+    }
+
+    // Recycle a partition that is past its retention and whose data delete has finished, so the next
+    // erasePartition() pass erases it.
+    private void recycleErasablePartition(long partitionId) {
+        recycleErasablePartition(partitionId, false);
+    }
+
+    private void recycleErasablePartition(long partitionId, boolean recoverable) {
+        MaterializedIndex baseIndex = new MaterializedIndex(partitionId + 2, MaterializedIndex.IndexState.NORMAL);
+        Partition partition = new Partition(partitionId, partitionId + 1, "p" + partitionId, baseIndex, null);
+        RecyclePartitionInfo partitionInfo = new RecyclePartitionInfoV2(
+                DB_ID, TABLE_ID, partition, DataProperty.DEFAULT_DATA_PROPERTY, (short) 1, null);
+        partitionInfo.setRecoverable(recoverable);
+        recycleBin.recyclePartition(partitionInfo);
+        new TestCatalogRecycleBin(recycleBin).setRecycleTime(partitionId,
+                System.currentTimeMillis() - (Config.catalog_trash_expire_second + 100) * 1000L);
+        recycleBin.setDeleteFutureForPartition(partitionInfo, CompletableFuture.completedFuture(true));
+    }
+
+    @Test
+    public void testErasePartitionBatchJournalNormalCase() throws Exception {
+        boolean oldValue = Config.enable_catalog_recycle_bin_batch_erase_partition;
+        Config.enable_catalog_recycle_bin_batch_erase_partition = true;
+        try {
+            // 1. Recycle three partitions that are ready to be erased
+            List<Long> partitionIds = List.of(41001L, 42001L, 43001L);
+            partitionIds.forEach(this::recycleErasablePartition);
+            Assertions.assertEquals(3, recycleBin.getRecyclePartitionNum());
+
+            // 2. One pass erases all of them
+            recycleBin.erasePartition(System.currentTimeMillis());
+
+            // 3. Verify master state
+            Assertions.assertEquals(0, recycleBin.getRecyclePartitionNum());
+            for (long partitionId : partitionIds) {
+                Assertions.assertNull(recycleBin.getPartition(partitionId));
+                Assertions.assertNull(recycleBin.getPhysicalPartition(partitionId + 1));
+                Assertions.assertFalse(recycleBin.isContainedInidToRecycleTime(partitionId));
+            }
+            Assertions.assertEquals(0L, recycleBin.estimateCount().get("AsyncDeletePartition"));
+
+            // 4. The journal holds one ordinary erase log per partition, the same as without batching
+            Set<Long> journaledPartitionIds = new HashSet<>();
+            for (int i = 0; i < partitionIds.size(); i++) {
+                ErasePartitionLog replayLog = (ErasePartitionLog) UtFrameUtils.PseudoJournalReplayer
+                        .replayNextJournal(OperationType.OP_ERASE_PARTITION_V2);
+                journaledPartitionIds.add(replayLog.getPartitionId());
+            }
+            Assertions.assertEquals(new HashSet<>(partitionIds), journaledPartitionIds);
+        } finally {
+            Config.enable_catalog_recycle_bin_batch_erase_partition = oldValue;
+        }
+    }
+
+    @Test
+    public void testErasePartitionBatchJournalEditLogException() throws Exception {
+        boolean oldValue = Config.enable_catalog_recycle_bin_batch_erase_partition;
+        Config.enable_catalog_recycle_bin_batch_erase_partition = true;
+        EditLog editLog = GlobalStateMgr.getCurrentState().getEditLog();
+        try {
+            // 1. Recycle two partitions that are ready to be erased
+            List<Long> partitionIds = List.of(41001L, 42001L);
+            partitionIds.forEach(this::recycleErasablePartition);
+
+            // 2. Fail the batched journal write, and record whether the recycle bin monitor is held during it
+            AtomicBoolean monitorHeld = new AtomicBoolean(true);
+            EditLog spyEditLog = spy(new EditLog(null));
+            doAnswer(invocation -> {
+                monitorHeld.set(Thread.holdsLock(recycleBin));
+                throw new EditLogException("EditLog write failed");
+            }).when(spyEditLog).logErasePartitions(any(), any());
+            GlobalStateMgr.getCurrentState().setEditLog(spyEditLog);
+
+            // 3. The pass fails, without having held the monitor across the journal write
+            EditLogException exception = Assertions.assertThrows(EditLogException.class,
+                    () -> recycleBin.erasePartition(System.currentTimeMillis()));
+            Assertions.assertTrue(exception.getMessage().contains("EditLog write failed"));
+            Assertions.assertFalse(monitorHeld.get());
+
+            // 4. Nothing was journaled, so nothing was removed: the partitions and their finished delete
+            //    tasks are still there
+            for (long partitionId : partitionIds) {
+                Assertions.assertNotNull(recycleBin.getPartition(partitionId));
+                Assertions.assertTrue(recycleBin.isContainedInidToRecycleTime(partitionId));
+                Assertions.assertTrue(recycleBin.isDeletingPartition(partitionId));
+            }
+
+            // 5. The next pass, with a working journal, erases them
+            GlobalStateMgr.getCurrentState().setEditLog(editLog);
+            recycleBin.erasePartition(System.currentTimeMillis());
+            Assertions.assertEquals(0, recycleBin.getRecyclePartitionNum());
+            Set<Long> journaledPartitionIds = new HashSet<>();
+            for (int i = 0; i < partitionIds.size(); i++) {
+                ErasePartitionLog replayLog = (ErasePartitionLog) UtFrameUtils.PseudoJournalReplayer
+                        .replayNextJournal(OperationType.OP_ERASE_PARTITION_V2);
+                journaledPartitionIds.add(replayLog.getPartitionId());
+            }
+            Assertions.assertEquals(new HashSet<>(partitionIds), journaledPartitionIds);
+        } finally {
+            GlobalStateMgr.getCurrentState().setEditLog(editLog);
+            Config.enable_catalog_recycle_bin_batch_erase_partition = oldValue;
+        }
+    }
+
+    @Test
+    public void testErasePartitionBatchJournalBlocksRecover() throws Exception {
+        boolean oldValue = Config.enable_catalog_recycle_bin_batch_erase_partition;
+        Config.enable_catalog_recycle_bin_batch_erase_partition = true;
+        EditLog editLog = GlobalStateMgr.getCurrentState().getEditLog();
+        try {
+            // 1. Recycle a still recoverable partition that is ready to be erased
+            long partitionId = 41001L;
+            String partitionName = "p" + partitionId;
+            recycleErasablePartition(partitionId, true);
+            OlapTable table = createOlapTable(TABLE_ID, TABLE_NAME);
+
+            // 2. Try to recover it while its erase log is being written, then fail the write
+            AtomicBoolean recoverRejected = new AtomicBoolean(false);
+            EditLog spyEditLog = spy(new EditLog(null));
+            doAnswer(invocation -> {
+                try {
+                    recycleBin.recoverPartition(DB_ID, table, partitionName);
+                } catch (DdlException e) {
+                    recoverRejected.set(e.getMessage().contains("No partition named"));
+                }
+                throw new EditLogException("EditLog write failed");
+            }).when(spyEditLog).logErasePartitions(any(), any());
+            GlobalStateMgr.getCurrentState().setEditLog(spyEditLog);
+            Assertions.assertThrows(EditLogException.class,
+                    () -> recycleBin.erasePartition(System.currentTimeMillis()));
+
+            // 3. The recover was rejected: the partition is still in the recycle bin, not back in the table
+            Assertions.assertTrue(recoverRejected.get());
+            Assertions.assertNotNull(recycleBin.getPartition(partitionId));
+            Assertions.assertNull(table.getPartition(partitionName));
+
+            // 4. The failed pass released the partition: with a working journal, the next pass erases it
+            GlobalStateMgr.getCurrentState().setEditLog(editLog);
+            recycleBin.erasePartition(System.currentTimeMillis());
+            Assertions.assertNull(recycleBin.getPartition(partitionId));
+            ErasePartitionLog replayLog = (ErasePartitionLog) UtFrameUtils.PseudoJournalReplayer
+                    .replayNextJournal(OperationType.OP_ERASE_PARTITION_V2);
+            Assertions.assertEquals(partitionId, replayLog.getPartitionId());
+        } finally {
+            GlobalStateMgr.getCurrentState().setEditLog(editLog);
+            Config.enable_catalog_recycle_bin_batch_erase_partition = oldValue;
+        }
     }
 
     @Test
