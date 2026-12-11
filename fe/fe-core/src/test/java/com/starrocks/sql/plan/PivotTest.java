@@ -41,4 +41,31 @@ public class PivotTest extends PlanTestBase {
         Assertions.assertEquals(1, plan.split("TABLE: t0", -1).length - 1, plan);
         assertContains(plan, "output: sum(");
     }
+
+    @Test
+    public void testPivotKeepsDistinctAndOtherArguments() throws Exception {
+        // The measure was rebuilt from its name and first argument only, so count(DISTINCT v1) became
+        // count(v1) and the 0.5 of percentile_approx was lost
+        String plan = getFragmentPlan("select * from (select v1, v2 from t0) t " +
+                "pivot (count(distinct v1) for v2 in (1, 2))");
+        assertContains(plan, "multi_distinct_count(if(2: v2 = 1, 1: v1, NULL))");
+        plan = getFragmentPlan("select * from (select v1, v2 from t0) t pivot (sum(distinct v1) for v2 in (1, 2))");
+        assertContains(plan, "multi_distinct_sum(if(2: v2 = 1, 1: v1, NULL))");
+        plan = getFragmentPlan("select * from (select v1, v2 from t0) t pivot (count(v1) for v2 in (1, 2))");
+        assertNotContains(plan, "distinct");
+        plan = getFragmentPlan("select * from (select v1, v2 from t0) t " +
+                "pivot (percentile_approx(v1, 0.9) for v2 in (1, 2))");
+        assertContains(plan, "percentile_approx(");
+        assertContains(plan, "0.9");
+        // the ORDER BY keys of a measure are not arguments, and the ORDER BY is kept
+        plan = getFragmentPlan("select * from (select v1, v2, v3 from t0) t " +
+                "pivot (array_agg(v1 order by v3 desc) for v2 in (1, 2))");
+        assertContains(plan, "array_agg(if(2: v2 = 1, 1: v1, NULL), 3: v3)");
+        plan = getFragmentPlan("select * from (select v1, v2, v3 from t0) t " +
+                "pivot (group_concat(v1 order by v3 separator '-') for v2 in (1, 2))");
+        assertContains(plan, "group_concat(CAST(4: case AS VARCHAR), '-', 3: v3)");
+        Exception e = Assertions.assertThrows(Exception.class, () -> getFragmentPlan(
+                "select * from (select v1, v2, v3 from t0) t pivot (max_by(v1, v3) for v2 in (1, 2))"));
+        assertContains(e.getMessage(), "supports a column only in its first argument");
+    }
 }
