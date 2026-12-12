@@ -1159,6 +1159,8 @@ public class LakeTableAlterMetaJobTest {
         sameValue.put(PropertyAnalyzer.PROPERTIES_ENABLE_PRIMARY_INDEX_MEMORY_SAVING, "false");
         Assertions.assertNull(new SchemaChangeHandler().createAlterMetaJob(
                 new ModifyTablePropertiesClause(sameValue), db, table2));
+        // Building the job leaves the parsed clause's properties intact.
+        Assertions.assertEquals("false", sameValue.get(PropertyAnalyzer.PROPERTIES_ENABLE_PRIMARY_INDEX_MEMORY_SAVING));
 
         // ALTER TABLE SET: the tablet task carries the flag, and the catalog takes it once the job finishes.
         Map<String, String> properties = new HashMap<>();
@@ -1166,6 +1168,7 @@ public class LakeTableAlterMetaJobTest {
         LakeTableAlterMetaJob alterJob = (LakeTableAlterMetaJob) new SchemaChangeHandler().createAlterMetaJob(
                 new ModifyTablePropertiesClause(properties), db, table2);
         Assertions.assertNotNull(alterJob);
+        Assertions.assertEquals("true", properties.get(PropertyAnalyzer.PROPERTIES_ENABLE_PRIMARY_INDEX_MEMORY_SAVING));
         PhysicalPartition partition = table2.getPhysicalPartitions().iterator().next();
         MaterializedIndex index = partition.getLatestBaseIndex();
         Set<Long> tablets = index.getTablets().stream().map(Tablet::getId).collect(Collectors.toSet());

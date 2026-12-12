@@ -1,0 +1,51 @@
+-- name: test_alter_primary_index_memory_saving @cloud @multi_fe
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t (k int not null, v int) primary key(k) distributed by hash(k) buckets 1
+properties ("enable_primary_index_memory_saving" = "true");
+-- result:
+-- !result
+other_fe: sync;
+-- result:
+-- !result
+other_fe: show create table t;
+-- result:
+[REGEX].*enable_primary_index_memory_saving.{1,6}true.*
+-- !result
+alter table t set ("enable_primary_index_memory_saving" = "false");
+-- result:
+-- !result
+function: wait_alter_table_finish()
+-- result:
+None
+-- !result
+other_fe: show create table t;
+-- result:
+[REGEX]^(?![\s\S]*enable_primary_index_memory_saving)
+-- !result
+alter table t set ("enable_primary_index_memory_saving" = "true");
+-- result:
+-- !result
+function: wait_alter_table_finish()
+-- result:
+None
+-- !result
+other_fe: show create table t;
+-- result:
+[REGEX].*enable_primary_index_memory_saving.{1,6}true.*
+-- !result
+insert into t values (1, 1), (2, 2);
+-- result:
+-- !result
+other_fe: select * from t order by k;
+-- result:
+1	1
+2	2
+-- !result
+drop database db_${uuid0} force;
+-- result:
+-- !result

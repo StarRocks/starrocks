@@ -899,6 +899,7 @@ SET ("key" = "value")
 - `bucket_size` (v3.2 以降でサポート)
 - `base_compaction_forbidden_time_ranges` (v3.2.13 以降でサポート)
 - `enable_statistic_auto_collect`
+- `enable_primary_index_memory_saving` (共有データクラスターの主キーテーブルのみ)。[CREATE TABLE](CREATE_TABLE.md#primary-key-index-memory-saving) を参照してください。
 - `tablet_reshard_target_size` (Range 分散テーブルのみ。`""` に設定すると削除されます)。[Tablet サイズの調整](#tablet-サイズの調整) を参照してください。v4.2.1 以降でサポートされています。
 
 :::note
@@ -1361,6 +1362,12 @@ c2: {"v1":5,"v2":[{"v7":null,"v4":{"v5":7,"v6":8}},{"v7":null,"v4":{"v5":10,"v6"
 
      ```sql
      ALTER TABLE example_db.my_table SET("default.storage_medium"="SSD");
+     ```
+
+4. 共有データクラスターの主キーテーブルで、主キーインデックスの常駐メモリを削減します。この変更は、主キーインデックスのコンパクションがインデックスファイルを書き換えるにつれて徐々に有効になります。
+
+     ```sql
+     ALTER TABLE example_db.my_pk_table SET ("enable_primary_index_memory_saving" = "true");
      ```
 
 ### 名前変更

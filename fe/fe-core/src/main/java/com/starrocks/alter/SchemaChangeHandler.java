@@ -3706,8 +3706,9 @@ public class SchemaChangeHandler extends AlterHandler {
                         TableProperty.DEFAULT_COMPACTION_STRATEGY);
                 metaType = TTabletMetaType.COMPACTION_STRATEGY;
             } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_ENABLE_PRIMARY_INDEX_MEMORY_SAVING)) {
-                enablePrimaryIndexMemorySaving = PropertyAnalyzer.analyzeBooleanProp(properties,
-                        PropertyAnalyzer.PROPERTIES_ENABLE_PRIMARY_INDEX_MEMORY_SAVING, false);
+                // Read without removing the key: properties is the parsed clause's map, which must stay intact.
+                enablePrimaryIndexMemorySaving = Boolean.parseBoolean(
+                        properties.get(PropertyAnalyzer.PROPERTIES_ENABLE_PRIMARY_INDEX_MEMORY_SAVING));
                 if (enablePrimaryIndexMemorySaving == olapTable.enablePrimaryIndexMemorySaving()) {
                     LOG.info("table: {} enable_primary_index_memory_saving is {}, nothing need to do",
                             olapTable.getName(), enablePrimaryIndexMemorySaving);

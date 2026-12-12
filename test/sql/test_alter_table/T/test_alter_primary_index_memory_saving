@@ -1,0 +1,18 @@
+-- name: test_alter_primary_index_memory_saving @cloud @multi_fe
+-- enable_primary_index_memory_saving set through one FE is visible through another FE after CREATE and ALTER.
+create database db_${uuid0};
+use db_${uuid0};
+create table t (k int not null, v int) primary key(k) distributed by hash(k) buckets 1
+properties ("enable_primary_index_memory_saving" = "true");
+-- once, after the setup: let the other FE replay the database from the journal
+other_fe: sync;
+other_fe: show create table t;
+alter table t set ("enable_primary_index_memory_saving" = "false");
+function: wait_alter_table_finish()
+other_fe: show create table t;
+alter table t set ("enable_primary_index_memory_saving" = "true");
+function: wait_alter_table_finish()
+other_fe: show create table t;
+insert into t values (1, 1), (2, 2);
+other_fe: select * from t order by k;
+drop database db_${uuid0} force;
