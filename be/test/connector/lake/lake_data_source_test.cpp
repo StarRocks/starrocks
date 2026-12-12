@@ -21,6 +21,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "base/testutil/assert.h"
@@ -1462,6 +1463,57 @@ TEST_F(LakeDataSourceTest, open_with_vector_search_options) {
     EXPECT_FLOAT_EQ(params.vector_search_option->query_vector[0], 0.1f);
     EXPECT_TRUE(params.vector_search_option->has_vector_range);
     EXPECT_DOUBLE_EQ(params.vector_search_option->vector_range, -1.5);
+}
+
+// The ANN distance slot is filled in after the storage read, so it cannot carry rows. An FE that marks every real
+// column unused when a scan outputs only the distance would leave the storage schema empty; init_scanner_columns
+// keeps the lowest real column then, and leaves the unused set alone when a real column is already output.
+TEST_F(LakeDataSourceTest, distance_only_output_keeps_a_row_carrier) {
+    TabletSchemaPB schema_pb;
+    schema_pb.set_id(next_id());
+    schema_pb.set_num_short_key_columns(1);
+    schema_pb.set_keys_type(DUP_KEYS);
+    schema_pb.set_num_rows_per_row_block(65535);
+    for (const char* name : {"c0", "c1", "c2"}) {
+        auto* c = schema_pb.add_column();
+        c->set_unique_id(next_id());
+        c->set_name(name);
+        c->set_type("INT");
+        c->set_is_key(std::string_view(name) == "c0");
+        c->set_is_nullable(false);
+    }
+    auto tablet_schema = TabletSchema::create(schema_pb);
+
+    // The distance slot comes first and c2 before c1, so the carrier is picked by column id, not slot order.
+    constexpr SlotId kDistanceSlotId = 9;
+    ObjectPool pool;
+    auto make_slot = [&](SlotId id, const std::string& name, LogicalType type) {
+        return pool.add(new SlotDescriptor(TSlotDescriptorBuilder().id(id).type(type).column_name(name).build()));
+    };
+    const std::vector<SlotDescriptor*> slots{make_slot(kDistanceSlotId, "__distance", TYPE_FLOAT),
+                                             make_slot(2, "c2", TYPE_INT), make_slot(1, "c1", TYPE_INT)};
+    constexpr uint32_t c1 = 1;
+    constexpr uint32_t c2 = 2;
+
+    starrocks::connector::LakeDataSourceProvider provider(create_lake_plan_node());
+    auto init_scanner_columns = [&](std::unordered_set<uint32_t> unused) {
+        TScanRange scan_range;
+        starrocks::connector::LakeDataSource ds(&provider, scan_range);
+        ds._tablet_schema = tablet_schema;
+        ds._slots = &slots;
+        ds._params.skip_aggregation = true;
+        ds._unused_output_column_ids = std::move(unused);
+        ds._use_vector_index = true;
+        ds._vector_slot_id = kDistanceSlotId;
+        ds._params.vector_search_option = std::make_shared<VectorSearchOption>();
+        std::vector<uint32_t> scanner_columns;
+        std::vector<uint32_t> reader_columns;
+        EXPECT_OK(ds.init_scanner_columns(scanner_columns, reader_columns));
+        return ds._unused_output_column_ids;
+    };
+
+    EXPECT_EQ(std::unordered_set<uint32_t>({c2}), init_scanner_columns({c1, c2}));
+    EXPECT_EQ(std::unordered_set<uint32_t>({c1}), init_scanner_columns({c1}));
 }
 
 TEST_F(LakeDataSourceTest, test_has_all_pk_columns_selected) {

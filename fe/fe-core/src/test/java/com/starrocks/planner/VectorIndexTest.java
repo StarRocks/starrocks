@@ -1272,6 +1272,19 @@ public class VectorIndexTest extends PlanTestBase {
         planner.plan();
     }
 
+    // count(*) over an ANN top-k whose other column is read only by the WHERE. The scan then outputs only the
+    // distance, a column the BE fills in after the storage read. The predicate column has to stay in the output as
+    // the row carrier: marked unused, it leaves the BE an empty storage schema.
+    @Test
+    public void testCountOverAnnTopKKeepsARowCarrier() throws Exception {
+        for (String predicate : List.of("c0 in (1, 2, 3)", "c0 >= 1 and c0 < 100")) {
+            String sql = "select count(*) from (select c0 from test.test_l2 where " + predicate
+                    + " order by approx_l2_distance([1.1,2.2,3.3,4.4,5.5], c1) limit 10) t";
+            assertContains(getVerboseExplain(sql), "VECTORINDEX: ON");
+            assertContains(getThriftPlan(sql), "unused_output_column_name:[]");
+        }
+    }
+
     private static long countColumns(OlapTable table, String columnName) {
         return table.getFullSchema().stream()
                 .filter(c -> c.getName().equalsIgnoreCase(columnName))

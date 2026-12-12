@@ -14,6 +14,9 @@
 
 #include "exec/pipeline/scan/olap_scan_operator.h"
 
+#include <unordered_set>
+
+#include "base/testutil/assert.h"
 #include "common/util/table_metrics.h"
 #include "compute_env/global_dict/fragment_dict_state.h"
 #include "compute_env/query/fragment_runtime_state.h"
@@ -24,10 +27,12 @@
 #include "exec/pipeline/scan/olap_scan_prepare_operator.h"
 #include "exec_primitive/pipeline/scan/scan_morsel.h"
 #include "gtest/gtest.h"
+#include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
 #include "storage/query/olap_fixed_morsel_queue.h"
 #include "storage/tablet_schema_helper.h"
+#include "storage_primitive/vector_search_option.h"
 
 namespace starrocks::pipeline {
 
@@ -236,6 +241,53 @@ TEST_F(OlapScanOperatorTest, sample_counters_report_their_own_statistic) {
     expect_sample_counter(profile, "SampleSize", TUnit::UNIT, 333);
     expect_sample_counter(profile, "SamplePopulationSize", TUnit::UNIT, 444);
     expect_sample_counter(profile, "SampleBuildHistogramCount", TUnit::UNIT, 555);
+
+    scan_node.close(&_runtime_state);
+}
+
+// The ANN distance slot is filled in after the storage read, so it cannot carry rows. An FE that marks every real
+// column unused when a scan outputs only the distance must still leave one real column in the storage schema; a
+// scan that already outputs a real column keeps its unused set.
+TEST_F(OlapScanOperatorTest, distance_only_output_keeps_a_row_carrier) {
+    OlapScanNode scan_node(&_object_pool, _tnode, *_tbl);
+    auto scan_ctx_factory =
+            std::make_shared<OlapScanContextFactory>(&scan_node, 1, false, false, std::move(_chunk_buffer_limiter));
+    OlapScanOperatorFactory scan_operator_factory(1, &scan_node, scan_ctx_factory);
+    auto scan_operator = std::make_shared<OlapScanOperator>(&scan_operator_factory, 1, 0, 1, &scan_node,
+                                                            scan_ctx_factory->get_or_create(0));
+
+    // Over (k1 int, k2 int, v1 int): the distance slot comes first and v1 before k2, so the carrier is picked by
+    // column id rather than by slot order.
+    constexpr SlotId kDistanceSlotId = 9;
+    auto make_slot = [&](SlotId id, const std::string& name, LogicalType type) {
+        return _object_pool.add(
+                new SlotDescriptor(TSlotDescriptorBuilder().id(id).type(type).column_name(name).build()));
+    };
+    const std::vector<SlotDescriptor*> slots{make_slot(kDistanceSlotId, "__distance", TYPE_DOUBLE),
+                                             make_slot(3, "v1", TYPE_INT), make_slot(2, "k2", TYPE_INT)};
+    constexpr uint32_t k2 = 1;
+    constexpr uint32_t v1 = 2;
+
+    // Returns the unused columns _init_scanner_columns leaves.
+    auto init_scanner_columns = [&](std::unordered_set<uint32_t> unused) {
+        TScanRange scan_range;
+        auto chunk_source = scan_operator->create_chunk_source(std::make_unique<ScanMorsel>(1, scan_range), 0);
+        auto* source = down_cast<OlapChunkSource*>(chunk_source.get());
+        source->_tablet_schema = TabletSchemaHelper::create_tablet_schema();
+        source->_slots = &slots;
+        source->_params.skip_aggregation = true;
+        source->_unused_output_column_ids = std::move(unused);
+        source->_use_vector_index = true;
+        source->_vector_slot_id = kDistanceSlotId;
+        source->_params.vector_search_option = std::make_shared<VectorSearchOption>();
+        std::vector<uint32_t> scanner_columns;
+        std::vector<uint32_t> reader_columns;
+        EXPECT_OK(source->_init_scanner_columns(scanner_columns, reader_columns));
+        return source->_unused_output_column_ids;
+    };
+
+    EXPECT_EQ(std::unordered_set<uint32_t>({v1}), init_scanner_columns({k2, v1}));
+    EXPECT_EQ(std::unordered_set<uint32_t>({k2}), init_scanner_columns({k2}));
 
     scan_node.close(&_runtime_state);
 }

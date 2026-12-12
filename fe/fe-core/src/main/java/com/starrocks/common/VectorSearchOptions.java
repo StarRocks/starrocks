@@ -62,6 +62,10 @@ public class VectorSearchOptions {
         this.distanceColumnName = distanceColumnName;
     }
 
+    public int getDistanceSlotId() {
+        return distanceSlotId;
+    }
+
     public void setDistanceSlotId(int distanceSlotId) {
         this.distanceSlotId = distanceSlotId;
     }
