@@ -876,6 +876,114 @@ DROP Catalog deltalake_catalog_glue;
 INSERT INTO default_catalog.olap_db.olap_tbl SELECT * FROM deltalake_table
 ```
 
+## 写入 Delta Lake 表
+
+您可以使用 [INSERT INTO](../../sql-reference/sql-statements/loading_unloading/INSERT.md) 向已存在的 Delta Lake 表追加数据。StarRocks 会在表的存储位置下写入 Parquet 数据文件，并通过 Delta Kernel 将这些文件提交到 Delta 日志。该功能默认关闭。
+
+### 前提条件
+
+- 表必须已经存在。Delta Lake 表不支持 `CREATE TABLE`、`CTAS` 和 `DROP TABLE`。
+- 表必须存储在 AWS S3 上，且表位置使用 `s3`、`s3a` 或 `s3n` 协议。
+- Delta 提交必须是原子的。StarRocks 通过 Delta 的 `S3LogStore`（`io.delta.storage.S3LogStore`）提交，它使用条件写入（`If-None-Match: *`）创建每个 `_delta_log/<version>.json` 文件。StarRocks 会自动选用该日志存储，并要求 Hadoop S3A 3.4.2 或更高版本。因此，在以下情况下 StarRocks 会拒绝写入：
+  - Catalog 配置了非 AWS S3 的 S3 endpoint，且该 endpoint 未列入 FE 参数 `delta_lake_write_allowed_s3_endpoints`。仅可列入您已验证遵循 `If-None-Match: *` 的存储。这不是受支持的生产环境配置。
+  - Bucket 是 S3 Express 目录 bucket。
+  - `fs.s3a.create.conditional.enabled` 被设置为 `false`（包括按 bucket 的覆盖配置）。
+
+### 启用该功能
+
+将 FE 参数 `enable_delta_lake_write` 设置为 `true`。该参数可动态修改，无需重启 FE：
+
+```SQL
+ADMIN SET FRONTEND CONFIG ("enable_delta_lake_write" = "true");
+```
+
+相关 FE 参数：
+
+| **FE 参数**                            | **默认值** | **说明**                                                     |
+| -------------------------------------- | ---------- | ------------------------------------------------------------ |
+| enable_delta_lake_write                | `false`    | 是否允许 `INSERT INTO` 写入 Delta Lake 表。                   |
+| delta_lake_write_commit_max_retries    | `10`       | 其他写入方抢先创建相同日志版本后，本次提交的最大重试次数。      |
+| delta_lake_write_allowed_s3_endpoints  | 空         | 除 AWS S3 外，允许写入使用的兼容 S3 的 endpoint。              |
+
+### 示例
+
+向非分区表插入数据：
+
+```SQL
+INSERT INTO deltalake_catalog.sales_db.orders VALUES (1, 'a', '2024-01-01'), (2, 'b', '2024-01-02');
+```
+
+从原生表导入数据：
+
+```SQL
+INSERT INTO deltalake_catalog.sales_db.orders
+SELECT order_id, customer, order_date FROM default_catalog.olap_db.orders_stage;
+```
+
+对于分区表，请将分区列放在 SELECT 列表中，不要使用 `PARTITION` 子句：
+
+```SQL
+-- deltalake_catalog.sales_db.events 按 event_date 分区
+INSERT INTO deltalake_catalog.sales_db.events
+SELECT id, payload, event_date FROM default_catalog.olap_db.events_stage;
+```
+
+StarRocks 为每个分区写入一个形如 `col=value/` 的目录。字符串分区列中的空字符串会被存储为 null，与 Delta Spark 一致。如果语句没有写入任何行，则不会产生提交。
+
+### 限制
+
+- 仅支持追加写入，且语句不能读取被写入的表：提交是盲追加（blind append）。读取目标表的语句（例如 `INSERT INTO t SELECT * FROM t`）会失败。
+- 不支持 `INSERT OVERWRITE`、`UPDATE`、`DELETE` 和 `MERGE`。
+- 不支持 `PARTITION` 子句，请将分区值放在 SELECT 列表中。
+- 仅支持 AWS S3 上的表。不支持 HDFS、GCS、Azure Storage 以及兼容 S3 的存储（参见[前提条件](#前提条件)）。
+- 具有以下任一特征的表会被拒绝写入，报错信息以 `Cannot write the Delta Lake table:` 开头：
+  - 使用了 Delta Kernel 无法写入的协议或表功能。
+  - 列映射（`delta.columnMapping.mode` 不为 `none`）。
+  - `materializePartitionColumns` 表功能。
+  - 列默认值（`allowColumnDefaults` 表功能）。
+  - `VARIANT` 列，或 StarRocks 不支持其类型的列。
+  - `TIMESTAMP`（带时区）列。仅支持写入 `TIMESTAMP_NTZ` 列。
+  - Liquid Clustering。
+  - `CHECK` 约束、`NOT NULL` 列、生成列或标识列。
+  - 已启用 Deletion Vector（`delta.enableDeletionVectors = true`）。
+  - 已启用 Change Data Feed（`delta.enableChangeDataFeed = true`）。
+  - 分区列类型为 `FLOAT`、`DOUBLE`、`BINARY`，或不属于字符串、布尔、整数、decimal、日期和 `TIMESTAMP_NTZ` 的其他类型。
+  - 由 catalog 管理提交的表（例如 Unity Catalog 托管表）。
+- StarRocks 不会写入 checkpoint 或其他提交后文件。主要由 StarRocks 写入的表会不断累积 JSON 提交，导致所有读取方加载快照变慢。请通过其他引擎或定时任务执行 checkpoint。
+
+### 与其他引擎共同写入
+
+同一张表的所有写入方必须使用兼容的原子提交协议。不使用条件写入创建 Delta 日志文件的写入方，可能会静默覆盖 StarRocks 的提交。
+
+- Delta OSS（Spark）写入方必须显式选用 `S3LogStore`，这样在条件不满足时会直接失败，而不是回退到无法协调多个独立写入方的日志存储：
+
+  ```properties
+  spark.delta.logStore.s3a.impl=io.delta.storage.S3LogStore
+  spark.delta.logStore.s3.impl=io.delta.storage.S3LogStore
+  ```
+
+  这要求 Delta OSS 4.5 或更高版本，以及 Hadoop S3A 3.4.2 或更高版本。更早的版本以及默认的 `S3SingleDriverLogStore` 可能覆盖 StarRocks 的提交，不受支持。
+- 仅读取该表的引擎（例如 Athena、Trino、Spark 和 Databricks）不受影响。
+- 如果某个 Delta Spark `MERGE`、`UPDATE` 或 `DELETE` 在 StarRocks 追加提交之前读取了表，且其谓词覆盖了 StarRocks 新增文件的分区，则该语句可能因 `ConcurrentAppendException` 失败。Spark 语句会安全失败，可以重试，不会丢失数据。
+
+### 提交冲突与结果未知
+
+StarRocks 将一条语句写入的文件作为一个 Delta 版本提交。如果其他写入方抢先创建了相同的版本，Delta Kernel 会将提交变基到已成功的提交之上并重试，最多重试 `delta_lake_write_commit_max_retries` 次。只有在 StarRocks 确定提交没有发生时，才会删除数据文件。
+
+| 情况 | StarRocks 的处理 |
+| ---- | ---------------- |
+| 提交成功。 | 返回成功，并使当前 FE 上该表的快照缓存失效。 |
+| 语句在提交前失败或被取消，或提交因冲突、达到重试上限或其他错误而失败，且没有无法确定结果的写日志尝试。 | 删除该语句写入的数据文件。报错信息为 `Delta Lake commit failed, the data files were deleted and the statement can be rerun: ...`。您可以重新执行该语句。 |
+| 某次写入日志条目的尝试结束时结果未知（例如响应丢失）。 | 保留数据文件。报错信息为 `Delta Lake commit outcome unknown: the rows may have been written; check the table before rerunning the statement. The data files were kept (...)`。重新执行语句前，请先查询该表，以避免产生重复数据。未成功提交的文件之后可由 `VACUUM` 清理。 |
+
+提交开始后，取消语句不会中断提交。
+
+### 可观测性
+
+- 指标：`deltalake_write_total`、`deltalake_write_duration_ms_total`、`deltalake_write_rows`、`deltalake_write_bytes` 和 `deltalake_write_files`。对于上述两种提交失败，`deltalake_write_total` 的标签 `reason` 取值分别为 `conflict` 和 `commit_outcome_unknown`。参见[监控指标](../../administration/management/monitoring/metric_details/d-h.md)。
+- 查询 Profile：外部表分组 `DELTA_LAKE.Commit` 包含 `Table`、`ReadVersion`、`CommittedVersion`、`CommitAttempts`、`CommitTime`、`DataFiles` 和 `Outcome`（`COMMITTED`、`FAILED` 或 `OUTCOME_UNKNOWN`）。
+- FE 日志：每次提交输出一行 INFO 日志，包含表、读取版本和提交版本、尝试次数、文件数、行数和结果；结果未知时还会输出一行包含 query ID 的 WARN 日志。
+
 ## 配置元数据缓存和更新策略
 
 从 v3.3.3 开始，Delta Lake Catalog 支持 [元数据本地缓存和检索](#appendix-metadata-local-cache-and-retrieval)。

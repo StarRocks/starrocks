@@ -682,6 +682,33 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 表没有 ANALYZE 统计信息时，一个 Delta Lake 扫描为获取统计信息（行数；打开会话变量 `enable_delta_lake_column_statistics` 时还包括聚合后的列统计信息）读取其 snapshot 的 add-file 可花费的规划时间。文件以流式读取，只保留聚合结果，不保留文件列表。实际收集超过预算的 1.5 倍时放弃，扫描使用默认统计信息。预算在读取的文件和批次之间检查，不会打断单次读取：尚未进入元数据缓存的 checkpoint 或日志文件会先被完整读取，因此一次较慢的读取可能超出预算。设置为负值（如 `-1`）表示不限时；设置为 `0` 关闭该统计信息。
 - 引入版本: -
 
+### `enable_delta_lake_write`
+
+- 默认值: false
+- 类型: Boolean
+- 单位: -
+- 是否可变: Yes
+- 描述: 是否允许通过 `INSERT INTO` 写入 Delta Lake 表。设置为 `false` 时，以 Delta Lake 表为目标的 `INSERT INTO` 语句会在分析阶段失败。目前仅支持向 AWS S3 上已存在的 Delta Lake 表追加数据。更多信息，参见[写入 Delta Lake 表](../../../data_source/catalog/deltalake_catalog.md#写入-delta-lake-表)。
+- 引入版本: -
+
+### `delta_lake_write_commit_max_retries`
+
+- 默认值: 10
+- 类型: Int
+- 单位: -
+- 是否可变: Yes
+- 描述: 当 Delta Lake `INSERT INTO` 的提交因其他写入方抢先提交同一个 Delta 日志版本而失败时，Delta Kernel 重试提交的最大次数。每次重试前，Delta Kernel 会先将本次提交变基（rebase）到已成功的提交之上。Delta Kernel 自身的默认值为 200 次且不做退避。负值按 `0` 处理。
+- 引入版本: -
+
+### `delta_lake_write_allowed_s3_endpoints`
+
+- 默认值: 空字符串
+- 类型: String
+- 单位: -
+- 是否可变: Yes
+- 描述: 以逗号分隔的 S3 endpoint 列表（`host` 或 `host:port`，协议前缀可省略）。除 AWS S3 外，Delta Lake `INSERT INTO` 还可以写入该列表中的 endpoint。Delta 提交依赖存储在 `PUT` 请求上遵循 `If-None-Match: *` 语义来保证原子性。仅当您已验证某个兼容 S3 的存储满足该要求时（例如测试环境中的 MinIO），才将其 endpoint 加入该列表。这不是受支持的生产环境配置。
+- 引入版本: -
+
 ### `external_scan_stats_planning_budget_ms`
 
 - 默认值: 500
