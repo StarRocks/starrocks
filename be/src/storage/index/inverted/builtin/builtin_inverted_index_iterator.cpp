@@ -23,6 +23,7 @@
 #include <memory>
 #include <vector>
 
+#include "base/string/string_searcher.h"
 #include "column/chunk_factory.h"
 #include "common/runtime_profile.h"
 #include "exprs/function_context.h"
@@ -190,14 +191,13 @@ Status BuiltinInvertedIndexIterator::_wildcard_query(const Slice* search_query, 
 
         Buffer<rowid_t> hit_rowids(upper.first - lower.first);
         std::iota(hit_rowids.begin(), hit_rowids.end(), lower.first);
-        RETURN_IF_ERROR(_bitmap_itr->read_union_bitmap(hit_rowids, bitmap));
-        return Status::OK();
+        return _read_rows_of_entries(hit_rowids, bitmap);
     }
 
     roaring::Roaring filtered_key_words;
     filtered_key_words.addRange(0, _bitmap_itr->num_dictionaries());
 
-    std::vector<std::pair<Slice, std::vector<size_t>>> keywords;
+    std::vector<Slice> keywords;
 
     _stats->gin_dict_count = _bitmap_itr->num_dictionaries();
     _stats->gin_ngram_dict_count = _bitmap_itr->ngram_bitmap_nums();
@@ -223,7 +223,7 @@ Status BuiltinInvertedIndexIterator::_wildcard_query(const Slice* search_query, 
 
             auto sub_query = left != -1 ? Slice(search_query->data + right, left - right)
                                         : Slice(search_query->data + right, search_query->get_size() - right);
-            keywords.emplace_back(sub_query, sub_query.build_next());
+            keywords.emplace_back(sub_query);
 
             if (_bitmap_itr->ngram_bitmap_nums() == 0) {
                 continue;
@@ -262,49 +262,90 @@ Status BuiltinInvertedIndexIterator::_wildcard_query(const Slice* search_query, 
         bool pattern_starts_with_wildcard = (*search_query)[0] == '%';
         bool pattern_ends_with_wildcard = (*search_query)[search_query->get_size() - 1] == '%';
 
-        auto predicate = [&keywords, pattern_starts_with_wildcard,
-                          pattern_ends_with_wildcard](const Slice* dict) -> bool {
-            if (keywords.empty()) {
-                return true;
-            }
+        // One SSE substring searcher per keyword, built once per query: the dictionary entries can be long, and a
+        // byte-by-byte search costs as much as reading them. It compares 16 bytes of a position at once and the rest
+        // of a longer keyword byte by byte, which is quadratic on repetitive entries ('aaa...ab' in 'aaaa...'), so a
+        // keyword of more than 16 bytes is searched with memmem(), which is linear.
+        std::vector<StringSearcher> searchers;
+        searchers.reserve(keywords.size());
+        for (const auto& keyword : keywords) {
+            searchers.emplace_back(keyword.data, keyword.size);
+        }
 
+        auto predicate = [&keywords, &searchers, pattern_starts_with_wildcard,
+                          pattern_ends_with_wildcard](const Slice* dict) -> bool {
             // Find each keyword in order, checking start/end constraints
-            int64_t last_pos = 0;
+            const char* pos = dict->data;
+            const char* const end = dict->data + dict->size;
             for (size_t i = 0; i < keywords.size(); ++i) {
-                const auto& [keyword, next_array] = keywords[i];
+                const Slice& keyword = keywords[i];
 
                 if (i == keywords.size() - 1 && !pattern_ends_with_wildcard) {
                     // The last keyword must align to the end. Use the last possible position instead of
                     // the first occurrence to avoid rejecting cases like "a%c" on "acc".
-                    if (!dict->ends_with(keyword)) {
+                    return dict->ends_with(keyword) && end - keyword.size >= pos;
+                }
+                if (i == 0 && !pattern_starts_with_wildcard) {
+                    // First keyword must be at start if pattern doesn't start with '%'
+                    if (!dict->starts_with(keyword)) {
                         return false;
                     }
-                    int64_t required_pos = dict->get_size() - keyword.get_size();
-                    if (required_pos < last_pos) {
-                        return false;
-                    }
-                    last_pos = required_pos + keyword.get_size();
+                    pos += keyword.size;
                     continue;
                 }
 
-                last_pos = dict->find(keyword, next_array, last_pos);
-                if (last_pos == -1) {
+                const char* found;
+                if (keyword.size <= 16) {
+                    // StringSearcher compares bytes as uint8_t (UTF-8 bytes >= 0x80 included)
+                    const auto* haystack_end = reinterpret_cast<const uint8_t*>(end);
+                    const auto* hit = searchers[i].search(reinterpret_cast<const uint8_t*>(pos), haystack_end);
+                    found = hit == haystack_end ? nullptr : reinterpret_cast<const char*>(hit);
+                } else {
+                    found = static_cast<const char*>(memmem(pos, end - pos, keyword.data, keyword.size));
+                }
+                if (found == nullptr) {
                     return false;
                 }
-
-                // First keyword must be at start if pattern doesn't start with '%'
-                if (i == 0 && !pattern_starts_with_wildcard && last_pos != 0) {
-                    return false;
-                }
-
-                last_pos += keyword.get_size();
+                pos = found + keyword.size;
             }
             return true;
         };
         ASSIGN_OR_RETURN(hit_rowids, _bitmap_itr->filter_dict_by_predicate(&filtered_key_words, predicate));
         _stats->gin_predicate_dict_filtered = filtered_key_words.cardinality() - hit_rowids.size();
     }
-    return _bitmap_itr->read_union_bitmap(hit_rowids, bitmap);
+    return _read_rows_of_entries(hit_rowids, bitmap);
+}
+
+Status BuiltinInvertedIndexIterator::_read_rows_of_entries(const Buffer<rowid_t>& entries, roaring::Roaring* bitmap) {
+    const rowid_t num_entries = _bitmap_itr->num_dictionaries();
+    if (_analyser_type != InvertedIndexParserType::PARSER_NONE || entries.size() * 2 <= num_entries) {
+        return _bitmap_itr->read_union_bitmap(entries, bitmap);
+    }
+    // Untokenized: every non-NULL row is in the posting list of exactly one entry. When most entries match, union
+    // the posting lists of the others and take the complement among the non-NULL rows: far fewer bitmaps to read.
+    DCHECK(std::is_sorted(entries.begin(), entries.end()));
+    Buffer<rowid_t> other_entries;
+    other_entries.reserve(num_entries - entries.size());
+    size_t next = 0;
+    for (rowid_t entry = 0; entry < num_entries; ++entry) {
+        if (next < entries.size() && entries[next] == entry) {
+            ++next;
+        } else {
+            other_entries.push_back(entry);
+        }
+    }
+    roaring::Roaring other_rows;
+    RETURN_IF_ERROR(_bitmap_itr->read_union_bitmap(other_entries, &other_rows));
+    roaring::Roaring null_rows; // NULL rows are in no entry
+    RETURN_IF_ERROR(_bitmap_itr->read_null_bitmap(&null_rows));
+    DCHECK(other_rows.isEmpty() || other_rows.maximum() < _segment_rows);
+    DCHECK(null_rows.isEmpty() || null_rows.maximum() < _segment_rows);
+    roaring::Roaring rows;
+    rows.addRange(0, _segment_rows);
+    rows -= other_rows;
+    rows -= null_rows;
+    *bitmap |= rows;
+    return Status::OK();
 }
 
 Status BuiltinInvertedIndexIterator::read_from_inverted_index(const std::string_view column_name,

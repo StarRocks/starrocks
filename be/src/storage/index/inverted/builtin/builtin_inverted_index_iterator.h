@@ -49,6 +49,9 @@ private:
 
     Status _wildcard_query(const Slice* search_query, roaring::Roaring* bit_map);
 
+    // Adds the rows of the dictionary entries `entries` (sorted ordinals) to `bit_map`.
+    Status _read_rows_of_entries(const Buffer<rowid_t>& entries, roaring::Roaring* bit_map);
+
     // Reused CLucene analyzer for parser=standard/chinese query tokenization.
     std::unique_ptr<lucene::analysis::Analyzer> _query_analyzer;
     // Reused input buffer paired with _query_analyzer to avoid per-query allocations.

@@ -56,10 +56,81 @@ protected:
 
     void TearDown() override {}
 
+    // Writes a parser=none builtin index over `rows` (std::nullopt is a NULL row), with an n-gram dictionary of
+    // `gram_num` grams (0: none), and opens _reader and _iter on it. Call it with ASSERT_NO_FATAL_FAILURE.
+    void build_parser_none_index(const std::string& name, const std::vector<std::optional<std::string>>& rows,
+                                 int gram_num) {
+        _iter.reset();
+        _reader.reset();
+        TabletIndex tablet_index;
+        tablet_index.add_index_properties(INVERTED_INDEX_PARSER_KEY, INVERTED_INDEX_PARSER_NONE);
+        if (gram_num > 0) {
+            tablet_index.add_index_properties(INVERTED_INDEX_DICT_GRAM_NUM_KEY, std::to_string(gram_num));
+        }
+        std::string file_name = kTestDir + "/" + name;
+        ColumnMetaPB meta;
+        {
+            ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(file_name));
+            std::unique_ptr<InvertedWriter> writer;
+            ASSERT_OK(BuiltinInvertedWriter::create(get_type_info(TYPE_VARCHAR), &tablet_index, &writer));
+            ASSERT_OK(writer->init());
+            for (const auto& row : rows) {
+                if (row.has_value()) {
+                    Slice value(*row);
+                    writer->add_values(&value, 1);
+                } else {
+                    writer->add_nulls(1);
+                }
+            }
+            ASSERT_OK(writer->finish(wfile.get(), &meta));
+            ASSERT_OK(wfile->close());
+        }
+        ASSIGN_OR_ABORT(_rfile, _fs->new_random_access_file(file_name));
+        _opts.read_file = _rfile.get();
+        _opts.segment_rows = rows.size();
+        _tablet_index = std::make_shared<TabletIndex>(tablet_index);
+        ASSERT_OK(BuiltinInvertedReader::create(_tablet_index, TYPE_VARCHAR, &_reader));
+        BuiltinInvertedIndexPB builtin_meta = meta.indexes(0).builtin_inverted_index();
+        ASSERT_OK(_reader->load(_opts, &builtin_meta));
+        InvertedIndexIterator* iter = nullptr;
+        ASSERT_OK(_reader->new_iterator(_tablet_index, &iter, _opts));
+        _iter.reset(iter);
+    }
+
+    // The rows of `rows` that `pattern` matches under SQL LIKE semantics ('%' only), computed without the index.
+    static roaring::Roaring like_rows(const std::vector<std::optional<std::string>>& rows, const std::string& pattern) {
+        roaring::Roaring expected;
+        for (uint32_t i = 0; i < rows.size(); ++i) {
+            if (rows[i].has_value() && like_match(*rows[i], 0, pattern, 0)) {
+                expected.add(i);
+            }
+        }
+        return expected;
+    }
+
+    static bool like_match(const std::string& s, size_t si, const std::string& p, size_t pi) {
+        if (pi == p.size()) {
+            return si == s.size();
+        }
+        if (p[pi] == '%') {
+            for (size_t k = si; k <= s.size(); ++k) {
+                if (like_match(s, k, p, pi + 1)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return si < s.size() && s[si] == p[pi] && like_match(s, si + 1, p, pi + 1);
+    }
+
 protected:
     std::shared_ptr<MemoryFileSystem> _fs;
     IndexReadOptions _opts;
     OlapReaderStatistics _stats;
+    std::unique_ptr<RandomAccessFile> _rfile;
+    std::shared_ptr<TabletIndex> _tablet_index;
+    std::unique_ptr<InvertedReader> _reader;
+    std::unique_ptr<InvertedIndexIterator> _iter;
 };
 
 // Basic sanity test for parser=none: builtin inverted index should behave like a normal
@@ -513,7 +584,7 @@ TEST_F(BuiltinInvertedIndexTest, test_wildcard_query_with_nulls) {
 
     ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(file_name));
     _opts.read_file = rfile.get();
-    _opts.segment_rows = slices.size();
+    _opts.segment_rows = 5; // 3 values and 2 NULLs
     auto tablet_index_sp = std::make_shared<TabletIndex>(tablet_index);
     std::unique_ptr<InvertedReader> reader;
     ASSERT_OK(BuiltinInvertedReader::create(tablet_index_sp, TYPE_VARCHAR, &reader));
@@ -591,7 +662,7 @@ TEST_F(BuiltinInvertedIndexTest, test_prefix_overflow_query_with_nulls) {
 
     ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(file_name));
     _opts.read_file = rfile.get();
-    _opts.segment_rows = slices.size();
+    _opts.segment_rows = 6; // 4 values and 2 NULLs
     auto tablet_index_sp = std::make_shared<TabletIndex>(tablet_index);
     std::unique_ptr<InvertedReader> reader;
     ASSERT_OK(BuiltinInvertedReader::create(tablet_index_sp, TYPE_VARCHAR, &reader));
@@ -1321,6 +1392,193 @@ TEST_F(BuiltinInvertedIndexTest, test_is_builtin_inverted_index) {
         TabletIndex tablet_index;
         tablet_index.add_common_properties(INVERTED_IMP_KEY, "invalid");
         ASSERT_FALSE(is_builtin_inverted_index(tablet_index));
+    }
+}
+
+// Wildcard lookups give exactly the rows LIKE gives, with and without the n-gram dictionary, for patterns with
+// several keywords, anchors, overlapping and repeated keywords, and values shorter than the keywords.
+TEST_F(BuiltinInvertedIndexTest, test_wildcard_matches_like) {
+    std::vector<std::optional<std::string>> rows = {"aaa",
+                                                    "abab",
+                                                    "abcabc",
+                                                    "cab",
+                                                    "",
+                                                    std::nullopt,
+                                                    "a",
+                                                    "ab",
+                                                    "abc",
+                                                    "acc",
+                                                    "bbc",
+                                                    "xabcx",
+                                                    "abcxabc",
+                                                    "aXbXc",
+                                                    "cba",
+                                                    std::string(40, 'a') + "needle" + std::string(40, 'b'),
+                                                    std::string(300, 'z') + "needle",
+                                                    "needle" + std::string(300, 'z'),
+                                                    "neeneedle",
+                                                    "needl",
+                                                    std::nullopt,
+                                                    "UPPER lower",
+                                                    "x",
+                                                    "héllo wörld",
+                                                    "wörld héllo",
+                                                    "ö",
+                                                    "日本語のテキスト",
+                                                    "a sixteen-byte-plus keyword here",
+                                                    "sixteen-byte-plus keyworX"};
+    const std::vector<std::string> patterns = {"%a%",
+                                               "%ab%",
+                                               "%ab%ab%",
+                                               "a%a",
+                                               "%aa",
+                                               "ab%ab",
+                                               "%b%a%",
+                                               "%abc",
+                                               "abc%c",
+                                               "a%c",
+                                               "%c",
+                                               "a%",
+                                               "%abcx%",
+                                               "%x%x%",
+                                               "abc%abc",
+                                               "%needle%",
+                                               "needle%",
+                                               "%needle",
+                                               "%nee%dle%",
+                                               "%eneedle",
+                                               "nee%needle",
+                                               "%lower",
+                                               "UPPER%",
+                                               "%upper%",
+                                               "%a%b%c%",
+                                               "a%b%c",
+                                               "%zzzz%",
+                                               "%b%",
+                                               "%%a%%",
+                                               "%",
+                                               "%%",
+                                               "%q%",
+                                               "abcabc%",
+                                               "%abcabc",
+                                               "x%x",
+                                               "%wör%",
+                                               "%ö%",
+                                               "%ö",
+                                               "h%ö%d",
+                                               "%本語%",
+                                               "%テキスト",
+                                               "日本%",
+                                               "%sixteen-byte-plus keyword%",
+                                               "%sixteen-byte-plus keywor%",
+                                               "%-byte-plus keyword here",
+                                               "a sixteen-byte-plus%here"};
+    for (int gram_num : {0, 2, 3}) {
+        ASSERT_NO_FATAL_FAILURE(build_parser_none_index("wildcard_like_" + std::to_string(gram_num), rows, gram_num));
+        for (const auto& pattern : patterns) {
+            // a fresh iterator for every pattern: this test is about the matcher, not about reusing an iterator
+            InvertedIndexIterator* iter = nullptr;
+            ASSERT_OK(_reader->new_iterator(_tablet_index, &iter, _opts));
+            _iter.reset(iter);
+            roaring::Roaring bitmap;
+            Slice query(pattern);
+            ASSERT_OK(_iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_WILDCARD_QUERY,
+                                                      &bitmap));
+            ASSERT_EQ(like_rows(rows, pattern), bitmap) << "pattern " << pattern << ", gram_num " << gram_num;
+        }
+    }
+}
+
+// A keyword of more than 16 bytes is searched with memmem(): the SSE searcher checks 16 bytes of a position at once and
+// the rest of the keyword byte by byte, which is quadratic on repetitive values like the first ones below. The same
+// rows as LIKE, with and without an n-gram dictionary.
+TEST_F(BuiltinInvertedIndexTest, test_wildcard_long_keywords) {
+    const std::string run(32768, 'a');
+    const std::string text = "prefix a sixteen-byte-plus keyword in the middle and a seventeen-byte keyword tail";
+    std::vector<std::optional<std::string>> rows = {run,
+                                                    run + "b",
+                                                    "x" + std::string(1024, 'a') + "by",
+                                                    std::string(20, 'a') + "b" + std::string(20, 'c'),
+                                                    text,
+                                                    std::nullopt,
+                                                    ""};
+    const std::vector<std::string> patterns = {"%" + std::string(1024, 'a') + "b%",
+                                               "%" + std::string(17, 'a') + "b%",
+                                               "%" + std::string(20, 'a') + "b" + std::string(20, 'c'),
+                                               "%" + std::string(1025, 'a') + "%",
+                                               "%sixteen-byte-plus keyword%",
+                                               "%a seventeen-byte keyword tail",
+                                               "prefix%keyword in the middle%tail",
+                                               "%keyword in the middle%keyword in the middle%",
+                                               "%aab%"};
+    for (int gram_num : {0, 3}) {
+        ASSERT_NO_FATAL_FAILURE(build_parser_none_index("long_keywords_" + std::to_string(gram_num), rows, gram_num));
+        for (const std::string& pattern : patterns) {
+            // a fresh iterator per lookup, as in test_wildcard_matches_like
+            InvertedIndexIterator* iter = nullptr;
+            ASSERT_OK(_reader->new_iterator(_tablet_index, &iter, _opts));
+            std::unique_ptr<InvertedIndexIterator> iter_guard(iter);
+            roaring::Roaring bitmap;
+            Slice query(pattern);
+            ASSERT_OK(iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_WILDCARD_QUERY,
+                                                     &bitmap));
+            ASSERT_EQ(like_rows(rows, pattern), bitmap) << pattern.substr(0, 40) << ", gram_num " << gram_num;
+        }
+    }
+}
+
+// When most dictionary entries match, an untokenized index takes the complement of the other entries' rows among the
+// non-NULL rows. A tokenized index, where a row has several entries, must keep the plain union.
+TEST_F(BuiltinInvertedIndexTest, test_wildcard_complement_of_other_entries) {
+    std::vector<std::optional<std::string>> rows;
+    for (int i = 0; i < 50; ++i) {
+        rows.emplace_back("match " + std::to_string(i));
+        if (i % 7 == 0) rows.emplace_back(std::nullopt);
+        if (i % 5 == 0) rows.emplace_back("other");
+        if (i % 9 == 0) rows.emplace_back("");
+    }
+    ASSERT_NO_FATAL_FAILURE(build_parser_none_index("complement", rows, 2));
+    for (const std::string pattern : {"%match%", "match%", "%atch 1%", "%a%", "%", "%h %"}) {
+        roaring::Roaring bitmap;
+        Slice query(pattern);
+        ASSERT_OK(_iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_WILDCARD_QUERY, &bitmap));
+        ASSERT_EQ(like_rows(rows, pattern), bitmap) << pattern;
+    }
+
+    // english parser: rows 0 and 3 have two tokens each; 'aa%' matches 3 of the 4 tokens
+    TabletIndex tablet_index;
+    tablet_index.add_index_properties(INVERTED_INDEX_PARSER_KEY, INVERTED_INDEX_PARSER_ENGLISH);
+    std::vector<std::string> values = {"aa1 dd", "aa2", "dd", "aa3 dd"};
+    std::string file_name = kTestDir + "/complement_tokenized";
+    ColumnMetaPB meta;
+    {
+        ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(file_name));
+        std::unique_ptr<InvertedWriter> writer;
+        ASSERT_OK(BuiltinInvertedWriter::create(get_type_info(TYPE_VARCHAR), &tablet_index, &writer));
+        ASSERT_OK(writer->init());
+        for (const auto& v : values) {
+            Slice value(v);
+            writer->add_values(&value, 1);
+        }
+        ASSERT_OK(writer->finish(wfile.get(), &meta));
+        ASSERT_OK(wfile->close());
+    }
+    ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(file_name));
+    _opts.read_file = rfile.get();
+    _opts.segment_rows = values.size();
+    auto tablet_index_sp = std::make_shared<TabletIndex>(tablet_index);
+    std::unique_ptr<InvertedReader> reader;
+    ASSERT_OK(BuiltinInvertedReader::create(tablet_index_sp, TYPE_VARCHAR, &reader));
+    BuiltinInvertedIndexPB builtin_meta = meta.indexes(0).builtin_inverted_index();
+    ASSERT_OK(reader->load(_opts, &builtin_meta));
+    InvertedIndexIterator* raw_iter = nullptr;
+    ASSERT_OK(reader->new_iterator(tablet_index_sp, &raw_iter, _opts));
+    std::unique_ptr<InvertedIndexIterator> iter(raw_iter);
+    for (const std::string pattern : {"aa%", "%a%"}) {
+        roaring::Roaring bitmap;
+        Slice query(pattern);
+        ASSERT_OK(iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_WILDCARD_QUERY, &bitmap));
+        ASSERT_EQ(roaring::Roaring({0, 1, 3}), bitmap) << pattern;
     }
 }
 
