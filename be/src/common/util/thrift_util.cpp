@@ -91,6 +91,10 @@ void redact_plan_credentials(TPlanFragment& fragment) {
         sink.__set_commit_user(std::string(kCredentialMask));
         sink.__set_operation_id(std::string(kCredentialMask));
     }
+    if (fragment.__isset.output_sink && fragment.output_sink.__isset.delta_lake_table_sink) {
+        // The cloud configuration carries the storage credentials of the Delta Lake table.
+        fragment.output_sink.delta_lake_table_sink.__set_cloud_configuration(TCloudConfiguration{});
+    }
 }
 
 } // namespace

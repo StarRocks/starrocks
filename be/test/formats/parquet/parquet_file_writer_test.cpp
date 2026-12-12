@@ -860,6 +860,134 @@ TEST_F(ParquetFileWriterTest, TestWriteWithFieldID) {
     ASSERT_EQ(result.file_statistics.record_count, 8);
 }
 
+TEST_F(ParquetFileWriterTest, TestColumnStatisticsByName) {
+    std::vector type_descs{TYPE_INT_DESC, TYPE_VARCHAR_DESC};
+    _writer_options->collect_column_statistics_by_name = true;
+    // One row group per write, so the statistics are merged across row groups.
+    _writer_options->rowgroup_size = 1;
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs, {}, {"id", "name"}));
+
+    auto chunk = std::make_shared<Chunk>();
+    {
+        auto id = ColumnTestHelper::build_nullable_column<int32_t>({5, 0, -3, 7}, {0, 1, 0, 0});
+        auto name = ColumnTestHelper::build_nullable_column<Slice>({"b", "zz", "", "a"}, {0, 0, 1, 0});
+        chunk->append_column(std::move(id), 0);
+        chunk->append_column(std::move(name), 1);
+    }
+    ASSERT_OK(writer->write(chunk.get()));
+    ASSERT_OK(writer->write(chunk.get()));
+    auto result = writer->close();
+
+    ASSERT_OK(result.io_status);
+    ASSERT_EQ(result.file_statistics.record_count, 8);
+    // No field ids, so the field-id keyed statistics stay unset.
+    ASSERT_FALSE(result.file_statistics.value_counts.has_value());
+    ASSERT_TRUE(result.file_statistics.column_statistics_by_name.has_value());
+    const auto& stats = result.file_statistics.column_statistics_by_name.value();
+    ASSERT_EQ(stats.size(), 2);
+
+    auto plain_int32 = [](int32_t v) { return std::string(reinterpret_cast<const char*>(&v), sizeof(v)); };
+    const auto& id = stats.at("id");
+    EXPECT_EQ(id.value_count, 8);
+    EXPECT_EQ(id.null_count, 2);
+    EXPECT_EQ(id.min_value, plain_int32(-3));
+    EXPECT_EQ(id.max_value, plain_int32(7));
+
+    const auto& name = stats.at("name");
+    EXPECT_EQ(name.value_count, 8);
+    EXPECT_EQ(name.null_count, 2);
+    EXPECT_EQ(name.min_value, std::string("a"));
+    EXPECT_EQ(name.max_value, std::string("zz"));
+}
+
+TEST_F(ParquetFileWriterTest, TestColumnStatisticsByNameAllNull) {
+    std::vector type_descs{TYPE_INT_DESC};
+    _writer_options->collect_column_statistics_by_name = true;
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs, {}, {"id"}));
+
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(ColumnTestHelper::build_nullable_column<int32_t>({0, 0}, {1, 1}), 0);
+    ASSERT_OK(writer->write(chunk.get()));
+    auto result = writer->close();
+
+    ASSERT_OK(result.io_status);
+    const auto& id = result.file_statistics.column_statistics_by_name.value().at("id");
+    EXPECT_EQ(id.value_count, 2);
+    EXPECT_EQ(id.null_count, 2);
+    // No value, so no bounds.
+    EXPECT_FALSE(id.min_value.has_value());
+    EXPECT_FALSE(id.max_value.has_value());
+}
+
+TEST_F(ParquetFileWriterTest, TestColumnStatisticsByNameStructLeaves) {
+    auto struct_type = TypeDescriptor::from_logical_type(TYPE_STRUCT);
+    struct_type.children = {TYPE_INT_DESC, TYPE_BIGINT_DESC};
+    struct_type.field_names = {"a", "b"};
+    std::vector<TypeDescriptor> type_descs{struct_type};
+    _writer_options->collect_column_statistics_by_name = true;
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs, {}, {"s"}));
+
+    auto chunk = std::make_shared<Chunk>();
+    {
+        auto a = ColumnTestHelper::build_nullable_column<int32_t>({1, 2, 3}, {0, 0, 0});
+        auto b = ColumnTestHelper::build_nullable_column<int64_t>({10, 20, 30}, {0, 1, 0});
+        Columns fields{std::move(a), std::move(b)};
+        auto struct_column = StructColumn::create(std::move(fields), std::vector<std::string>{"a", "b"});
+        auto null_column = ColumnTestHelper::build_column<uint8_t>({0, 0, 0});
+        chunk->append_column(NullableColumn::create(std::move(struct_column), std::move(null_column)), 0);
+    }
+    ASSERT_OK(writer->write(chunk.get()));
+    auto result = writer->close();
+
+    ASSERT_OK(result.io_status);
+    const auto& stats = result.file_statistics.column_statistics_by_name.value();
+    ASSERT_EQ(stats.size(), 2);
+    EXPECT_EQ(stats.at("s.a").null_count, 0);
+    EXPECT_EQ(stats.at("s.b").null_count, 1);
+}
+
+TEST_F(ParquetFileWriterTest, TestColumnStatisticsByNameLeavesOutAmbiguousPaths) {
+    // The top-level column "s.a" and the field "a" of the struct "s" have the same dotted path.
+    auto struct_type = TypeDescriptor::from_logical_type(TYPE_STRUCT);
+    struct_type.children = {TYPE_INT_DESC, TYPE_BIGINT_DESC};
+    struct_type.field_names = {"a", "b"};
+    std::vector<TypeDescriptor> type_descs{TYPE_INT_DESC, struct_type};
+    _writer_options->collect_column_statistics_by_name = true;
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs, {}, {"s.a", "s"}));
+
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(ColumnTestHelper::build_nullable_column<int32_t>({100, 200, 300}, {0, 0, 0}), 0);
+    {
+        auto a = ColumnTestHelper::build_nullable_column<int32_t>({1, 2, 3}, {0, 0, 0});
+        auto b = ColumnTestHelper::build_nullable_column<int64_t>({10, 20, 30}, {0, 1, 0});
+        Columns fields{std::move(a), std::move(b)};
+        auto struct_column = StructColumn::create(std::move(fields), std::vector<std::string>{"a", "b"});
+        auto null_column = ColumnTestHelper::build_column<uint8_t>({0, 0, 0});
+        chunk->append_column(NullableColumn::create(std::move(struct_column), std::move(null_column)), 1);
+    }
+    ASSERT_OK(writer->write(chunk.get()));
+    auto result = writer->close();
+
+    ASSERT_OK(result.io_status);
+    const auto& stats = result.file_statistics.column_statistics_by_name.value();
+    ASSERT_EQ(stats.size(), 1);
+    EXPECT_FALSE(stats.contains("s.a"));
+    EXPECT_EQ(stats.at("s.b").null_count, 1);
+}
+
+TEST_F(ParquetFileWriterTest, TestColumnStatisticsByNameOffByDefault) {
+    std::vector type_descs{TYPE_INT_DESC};
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs, {}, {"id"}));
+
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(ColumnTestHelper::build_nullable_column<int32_t>({1, 2}, {0, 0}), 0);
+    ASSERT_OK(writer->write(chunk.get()));
+    auto result = writer->close();
+
+    ASSERT_OK(result.io_status);
+    ASSERT_FALSE(result.file_statistics.column_statistics_by_name.has_value());
+}
+
 TEST_F(ParquetFileWriterTest, TestWriteWithIcebergRowLineageFieldIDs) {
     std::vector type_descs{TYPE_INT_DESC, TYPE_VARCHAR_DESC, TYPE_BIGINT_DESC, TYPE_BIGINT_DESC};
     _writer_options->column_ids = {FileColumnId{1, {}}, FileColumnId{2, {}}, FileColumnId{2147483540, {}},
@@ -972,6 +1100,29 @@ TEST_F(ParquetFileWriterTest, TestFactoryParquetWriterSizes) {
             ParquetFileWriterFactory(fs, TCompressionType::NO_COMPRESSION, options, _make_type_names(type_descs),
                                      column_evaluators, std::nullopt, nullptr, _runtime_state);
     ASSERT_FALSE(invalid_factory.init().ok());
+}
+
+TEST_F(ParquetFileWriterTest, TestFactoryColumnStatisticsByName) {
+    std::vector type_descs{TYPE_INT_DESC};
+    auto column_evaluators = std::make_shared<std::vector<std::unique_ptr<ColumnEvaluator>>>(
+            ColumnSlotIdEvaluator::from_types(type_descs));
+    auto fs = std::shared_ptr<MemoryFileSystem>(&_fs, [](MemoryFileSystem*) {});
+    std::map<std::string, std::string> options = {{ParquetWriterOptions::COLLECT_COLUMN_STATISTICS_BY_NAME, "true"}};
+    auto factory = ParquetFileWriterFactory(fs, TCompressionType::NO_COMPRESSION, options, {"id"}, column_evaluators,
+                                            std::nullopt, nullptr, _runtime_state);
+    ASSERT_OK(factory.init());
+    // SetUp() already created _file_path, and the factory only creates new files.
+    ASSERT_OK(_fs.delete_file(_file_path));
+    ASSIGN_OR_ASSERT_FAIL(auto writer_and_stream, factory.create(_file_path));
+    auto writer = std::move(writer_and_stream.writer);
+    ASSERT_OK(writer->init());
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(ColumnTestHelper::build_nullable_column<int32_t>({4, 2}, {0, 0}), 0);
+    ASSERT_OK(writer->write(chunk.get()));
+    auto result = writer->close();
+    ASSERT_OK(result.io_status);
+    ASSERT_TRUE(result.file_statistics.column_statistics_by_name.has_value());
+    EXPECT_EQ(result.file_statistics.column_statistics_by_name->at("id").value_count, 2);
 }
 
 TEST_F(ParquetFileWriterTest, TestFactoryCompressionLevel) {
