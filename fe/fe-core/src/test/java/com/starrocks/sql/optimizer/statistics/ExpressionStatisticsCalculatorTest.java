@@ -31,6 +31,8 @@ import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.LambdaFunctionOperator;
+import com.starrocks.sql.optimizer.operator.scalar.LargeInPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorFunctions;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.BooleanType;
@@ -2063,17 +2065,368 @@ public class ExpressionStatisticsCalculatorTest {
                 .build();
 
         final var in = new InPredicateOperator(col, new ConstantOperator(5, IntegerType.INT));
-        final var notIn = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.NOT, in);
+        final var notIn = new InPredicateOperator(true, col, new ConstantOperator(5, IntegerType.INT));
+        final var compoundNotIn = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.NOT, in);
+
+        final var resultIn = ExpressionStatisticCalculator.calculate(in, stats);
+        final var resultNotIn = ExpressionStatisticCalculator.calculate(notIn, stats);
+        final var resultCompoundNotIn = ExpressionStatisticCalculator.calculate(compoundNotIn, stats);
+
+        {
+            Assertions.assertNotNull(resultIn.getHistogram());
+            long trueRows = resultIn.getHistogram().getMCV().getOrDefault("1", 0L);
+            long falseRows = resultIn.getHistogram().getMCV().getOrDefault("0", 0L);
+            Assertions.assertEquals(0L, trueRows);
+            Assertions.assertEquals(1000L, falseRows);
+        }
+        {
+            Assertions.assertNotNull(resultNotIn.getHistogram());
+            long trueRows = resultNotIn.getHistogram().getMCV().getOrDefault("1", 0L);
+            long falseRows = resultNotIn.getHistogram().getMCV().getOrDefault("0", 0L);
+            Assertions.assertEquals(1000L, trueRows);
+            Assertions.assertEquals(0L, falseRows);
+        }
+        {
+            Assertions.assertNotNull(resultCompoundNotIn.getHistogram());
+            long trueRows = resultCompoundNotIn.getHistogram().getMCV().getOrDefault("1", 0L);
+            long falseRows = resultCompoundNotIn.getHistogram().getMCV().getOrDefault("0", 0L);
+            Assertions.assertEquals(1000L, trueRows);
+            Assertions.assertEquals(0L, falseRows);
+        }
+    }
+
+    @Test
+    public void testLargeInPredicateFallsBackToGenericStatistics() {
+        // GIVEN
+        final var col = new ColumnRefOperator(0, IntegerType.INT, "flag", true);
+        final var hist = new Histogram(List.of(), Map.of("0", 300L, "1", 700L, "2", 500L));
+        final var colStat = ColumnStatistic.builder()
+                .setMinValue(0).setMaxValue(2).setNullsFraction(0)
+                .setAverageRowSize(4).setDistinctValuesCount(3)
+                .setHistogram(hist).build();
+        final var stats = Statistics.builder()
+                .setOutputRowCount(1_500)
+                .addColumnStatistic(col, colStat)
+                .build();
+        // A LargeInPredicateOperator only keeps the first value of its IN list (here: 1) among its children.
+        final List<ScalarOperator> children = List.of(col, new ConstantOperator(1, IntegerType.INT));
+        final var largeIn = new LargeInPredicateOperator("1, 2", List.of(1L, 2L), 2, false,
+                IntegerType.INT, children);
+        final var largeNotIn = new LargeInPredicateOperator("1, 2", List.of(1L, 2L), 2, true,
+                IntegerType.INT, children);
+
+        for (final var predicate : List.of(largeIn, largeNotIn)) {
+            // WHEN
+            final var result = ExpressionStatisticCalculator.calculate(predicate, stats);
+
+            // THEN: the generic fallback returns the input column statistics without a histogram,
+            // instead of boolean MCVs estimated from the first IN-list value only.
+            Assertions.assertNull(result.getHistogram());
+            Assertions.assertEquals(colStat.getMinValue(), result.getMinValue(), 0.001);
+            Assertions.assertEquals(colStat.getMaxValue(), result.getMaxValue(), 0.001);
+            Assertions.assertEquals(colStat.getDistinctValuesCount(), result.getDistinctValuesCount(), 0.001);
+        }
+    }
+
+    @Test
+    public void testInPredicatePropagatesMCVs() {
+        final var col = new ColumnRefOperator(0, IntegerType.INT, "flag", true);
+        final var hist = new Histogram(List.of(), Map.of("0", 300L, "1", 700L, "2", 500L));
+        final var stats = Statistics.builder()
+                .setOutputRowCount(1_500)
+                .addColumnStatistic(col, ColumnStatistic.builder()
+                        .setMinValue(0).setMaxValue(2).setNullsFraction(0)
+                        .setAverageRowSize(4).setDistinctValuesCount(2)
+                        .setHistogram(hist).build())
+                .build();
+
+        final var in = new InPredicateOperator(false, col, new ConstantOperator(1, IntegerType.INT));
+        final var notIn = new InPredicateOperator(true, col, new ConstantOperator(1, IntegerType.INT));
 
         final var resultIn = ExpressionStatisticCalculator.calculate(in, stats);
         final var resultNotIn = ExpressionStatisticCalculator.calculate(notIn, stats);
 
-        Assertions.assertTrue(resultIn.getHistogram() == null || resultIn.getHistogram().getMCV().isEmpty());
-        Assertions.assertNotNull(resultNotIn.getHistogram());
-        long trueRows = resultNotIn.getHistogram().getMCV().getOrDefault("1", 0L);
-        long falseRows = resultNotIn.getHistogram().getMCV().getOrDefault("0", 0L);
-        Assertions.assertTrue(trueRows >= 990L);
-        Assertions.assertTrue(falseRows <= 10L);
+        {
+            Assertions.assertNotNull(resultIn.getHistogram());
+            Assertions.assertEquals(resultIn.getHistogram().getMCV().size(), 2);
+            long trueRows = resultIn.getHistogram().getMCV().getOrDefault("1", 0L);
+            Assertions.assertEquals(700L, trueRows);
+
+            long falseRows = resultIn.getHistogram().getMCV().getOrDefault("0", 0L);
+            Assertions.assertEquals(800L, falseRows);
+
+            Assertions.assertEquals(resultIn.getNullsFraction(), 0, 0.01);
+        }
+        {
+            Assertions.assertNotNull(resultNotIn.getHistogram());
+            Assertions.assertEquals(resultNotIn.getHistogram().getMCV().size(), 2);
+
+            long trueRows = resultNotIn.getHistogram().getMCV().getOrDefault("1", 0L);
+            Assertions.assertEquals(800L, trueRows);
+
+            long falseRows = resultNotIn.getHistogram().getMCV().getOrDefault("0", 0L);
+            Assertions.assertEquals(700L, falseRows);
+
+            Assertions.assertEquals(resultNotIn.getNullsFraction(), 0, 0.01);
+        }
+    }
+
+    @Test
+    public void testInPredicateMCVsExcludeNullInputRows() {
+        // GIVEN: 1000 rows, 40% NULL. The histogram only covers the 600 non-NULL rows.
+        final var col = new ColumnRefOperator(0, IntegerType.INT, "flag", true);
+        final var hist = new Histogram(List.of(), Map.of("0", 200L, "1", 400L));
+        final var stats = Statistics.builder()
+                .setOutputRowCount(1_000)
+                .addColumnStatistic(col, ColumnStatistic.builder()
+                        .setMinValue(0).setMaxValue(1).setNullsFraction(0.4)
+                        .setAverageRowSize(4).setDistinctValuesCount(2)
+                        .setHistogram(hist).build())
+                .build();
+        final var one = new ConstantOperator(1, IntegerType.INT);
+        final var nullConst = ConstantOperator.createNull(IntegerType.INT);
+
+        final var resultIn = ExpressionStatisticCalculator.calculate(new InPredicateOperator(false, col, one), stats);
+        final var resultNotIn = ExpressionStatisticCalculator.calculate(new InPredicateOperator(true, col, one), stats);
+        final var resultInWithNull = ExpressionStatisticCalculator.calculate(
+                new InPredicateOperator(false, col, one, nullConst), stats);
+        final var resultNotInWithNull = ExpressionStatisticCalculator.calculate(
+                new InPredicateOperator(true, col, one, nullConst), stats);
+
+        // THEN: TRUE + FALSE + NULL rows add up to the input row count.
+        {
+            final var mcv = resultIn.getHistogram().getMCV();
+            Assertions.assertEquals(400L, mcv.getOrDefault("1", 0L));
+            Assertions.assertEquals(200L, mcv.getOrDefault("0", 0L));
+            Assertions.assertEquals(0.4, resultIn.getNullsFraction(), 0.001);
+        }
+        {
+            final var mcv = resultNotIn.getHistogram().getMCV();
+            Assertions.assertEquals(200L, mcv.getOrDefault("1", 0L));
+            Assertions.assertEquals(400L, mcv.getOrDefault("0", 0L));
+            Assertions.assertEquals(0.4, resultNotIn.getNullsFraction(), 0.001);
+        }
+        {
+            // Non-matching non-NULL rows evaluate to NULL: 0.4 + 0.6 * (200 / 600) = 0.6.
+            final var mcv = resultInWithNull.getHistogram().getMCV();
+            Assertions.assertEquals(400L, mcv.getOrDefault("1", 0L));
+            Assertions.assertEquals(0L, mcv.getOrDefault("0", 0L));
+            Assertions.assertEquals(0.6, resultInWithNull.getNullsFraction(), 0.001);
+        }
+        {
+            final var mcv = resultNotInWithNull.getHistogram().getMCV();
+            Assertions.assertEquals(0L, mcv.getOrDefault("1", 0L));
+            Assertions.assertEquals(400L, mcv.getOrDefault("0", 0L));
+            Assertions.assertEquals(0.6, resultNotInWithNull.getNullsFraction(), 0.001);
+        }
+    }
+
+    @Test
+    public void testInPredicateNonMcvMatchesAreCappedByNonMcvRows() {
+        // GIVEN: 100 histogram rows, 80 in MCVs {0, 1}, 20 non-MCV rows in a bucket.
+        // NDV = 3, so the 20 non-MCV rows are estimated to belong to a single distinct value.
+        final var col = new ColumnRefOperator(0, IntegerType.INT, "col", true);
+        final var hist = new Histogram(List.of(new Bucket(2, 10, 20L, 0L)), Map.of("0", 40L, "1", 40L));
+        final var stats = Statistics.builder()
+                .setOutputRowCount(1_000)
+                .addColumnStatistic(col, ColumnStatistic.builder()
+                        .setMinValue(0).setMaxValue(10).setNullsFraction(0)
+                        .setAverageRowSize(4).setDistinctValuesCount(3)
+                        .setHistogram(hist).build())
+                .build();
+        final var c0 = new ConstantOperator(0, IntegerType.INT);
+        final var c1 = new ConstantOperator(1, IntegerType.INT);
+        final var c5 = new ConstantOperator(5, IntegerType.INT);
+        final var c6 = new ConstantOperator(6, IntegerType.INT);
+        final var c7 = new ConstantOperator(7, IntegerType.INT);
+
+        // WHEN: three non-MCV values, but only one non-MCV distinct value is estimated.
+        final var resultNonMcvOnly = ExpressionStatisticCalculator.calculate(
+                new InPredicateOperator(false, col, c5, c6, c7), stats);
+        // WHEN: all MCV values plus three non-MCV values.
+        final var resultAll = ExpressionStatisticCalculator.calculate(
+                new InPredicateOperator(false, col, c0, c1, c5, c6, c7), stats);
+        final var resultNotInAll = ExpressionStatisticCalculator.calculate(
+                new InPredicateOperator(true, col, c0, c1, c5, c6, c7), stats);
+
+        // THEN: the non-MCV values match at most the 20% non-MCV rows.
+        {
+            final var mcv = resultNonMcvOnly.getHistogram().getMCV();
+            Assertions.assertEquals(200L, mcv.getOrDefault("1", 0L));
+            Assertions.assertEquals(800L, mcv.getOrDefault("0", 0L));
+        }
+        // THEN: matched rows never exceed the input row count.
+        {
+            final var mcv = resultAll.getHistogram().getMCV();
+            Assertions.assertEquals(1000L, mcv.getOrDefault("1", 0L));
+            Assertions.assertEquals(0L, mcv.getOrDefault("0", 0L));
+        }
+        {
+            final var mcv = resultNotInAll.getHistogram().getMCV();
+            Assertions.assertEquals(0L, mcv.getOrDefault("1", 0L));
+            Assertions.assertEquals(1000L, mcv.getOrDefault("0", 0L));
+        }
+    }
+
+    @Test
+    public void testInPredicateWithUnknownNdv() {
+        // GIVEN: input statistics without an NDV (NaN).
+        final var col = new ColumnRefOperator(0, IntegerType.INT, "col", true);
+        final var bucketOnly = new Histogram(List.of(new Bucket(0, 10, 100L, 0L)), Map.of());
+        final var mcvAndBucket = new Histogram(List.of(new Bucket(2, 10, 60L, 0L)), Map.of("0", 40L));
+        final var mcvOnly = new Histogram(List.of(), Map.of("0", 300L, "1", 700L));
+        final var c0 = new ConstantOperator(0, IntegerType.INT);
+        final var c1 = new ConstantOperator(1, IntegerType.INT);
+        final var c5 = new ConstantOperator(5, IntegerType.INT);
+
+        // THEN: a non-MCV IN-list value may match non-MCV rows, which can't be estimated without an NDV,
+        // so no histogram is propagated (instead of assuming that it matches all non-MCV rows).
+        {
+            final var result = ExpressionStatisticCalculator.calculate(
+                    new InPredicateOperator(false, col, c5), statsWithUnknownNdv(col, bucketOnly));
+            Assertions.assertNull(result.getHistogram());
+            Assertions.assertEquals(0, result.getMinValue(), 0.001);
+            Assertions.assertEquals(1, result.getMaxValue(), 0.001);
+            Assertions.assertEquals(0, result.getNullsFraction(), 0.001);
+        }
+        // THEN: only MCV IN-list values, so the NDV is not needed.
+        {
+            final var result = ExpressionStatisticCalculator.calculate(
+                    new InPredicateOperator(false, col, c0), statsWithUnknownNdv(col, mcvAndBucket));
+            final var mcv = result.getHistogram().getMCV();
+            Assertions.assertEquals(400L, mcv.getOrDefault("1", 0L));
+            Assertions.assertEquals(600L, mcv.getOrDefault("0", 0L));
+        }
+        // THEN: no non-MCV rows, so a non-MCV IN-list value matches nothing and the NDV is not needed.
+        {
+            final var result = ExpressionStatisticCalculator.calculate(
+                    new InPredicateOperator(false, col, c1, c5), statsWithUnknownNdv(col, mcvOnly));
+            final var mcv = result.getHistogram().getMCV();
+            Assertions.assertEquals(700L, mcv.getOrDefault("1", 0L));
+            Assertions.assertEquals(300L, mcv.getOrDefault("0", 0L));
+        }
+    }
+
+    private static Statistics statsWithUnknownNdv(ColumnRefOperator col, Histogram hist) {
+        final var colStat = ColumnStatistic.builder()
+                .setMinValue(0).setMaxValue(10).setNullsFraction(0)
+                .setAverageRowSize(4)
+                .setHistogram(hist).build();
+        Assertions.assertTrue(Double.isNaN(colStat.getDistinctValuesCount()));
+        return Statistics.builder()
+                .setOutputRowCount(1_000)
+                .addColumnStatistic(col, colStat)
+                .build();
+    }
+
+    @Test
+    public void testInPredicateStatisticsWithNoNulls() {
+        // GIVEN
+        final var col = new ColumnRefOperator(0, IntegerType.BIGINT, "col", true);
+        final var inputNullsFraction = 0;
+        final var colStat = ColumnStatistic.builder() //
+                .setMinValue(0) //
+                .setMaxValue(999_999) //
+                .setDistinctValuesCount(1_000_237) //
+                .setNullsFraction(inputNullsFraction) //
+                .setAverageRowSize(8) //
+                .build();
+        final var statistics = Statistics.builder() //
+                .setOutputRowCount(1_000_000) //
+                .addColumnStatistic(col, colStat) //
+                .build();
+
+
+        final var in = new InPredicateOperator(col, new ConstantOperator(5, IntegerType.INT));
+
+        // WHEN
+        final var inStat = ExpressionStatisticCalculator.calculate(in, statistics);
+
+        // THEN
+        Assertions.assertFalse(inStat.isUnknown());
+        Assertions.assertEquals(0, inStat.getMinValue(), 0.001);
+        Assertions.assertEquals(1, inStat.getMaxValue(), 0.001);
+        Assertions.assertEquals(inputNullsFraction, inStat.getNullsFraction(), 0.001);
+        Assertions.assertEquals(2, inStat.getDistinctValuesCount(), 0.001);
+        Assertions.assertTrue(inStat.getHistogram() == null);
+    }
+
+    @Test
+    public void testInPredicateStatisticsWithNulls() {
+        // GIVEN
+        final var col = new ColumnRefOperator(1, IntegerType.BIGINT, "col", true);
+        final var inputNullsFraction = 0.3;
+        final var colStat = ColumnStatistic.builder() //
+                .setMinValue(0) //
+                .setMaxValue(999_999) //
+                .setDistinctValuesCount(700_000) //
+                .setNullsFraction(inputNullsFraction) //
+                .setAverageRowSize(8) //
+                .build();
+        final var stats = Statistics.builder() //
+                .setOutputRowCount(1_000_000) //
+                .addColumnStatistic(col, colStat) //
+                .build();
+        final var in = new InPredicateOperator(col, new ConstantOperator(5, IntegerType.INT));
+
+        // WHEN
+        final var inStat = ExpressionStatisticCalculator.calculate(in, stats);
+
+        // THEN
+        Assertions.assertFalse(inStat.isUnknown());
+        Assertions.assertEquals(2, inStat.getDistinctValuesCount(), 0.001);
+        Assertions.assertTrue(inStat.getHistogram() == null);
+        Assertions.assertEquals(inputNullsFraction, inStat.getNullsFraction(), 0.001);
+    }
+
+    @Test
+    public void testInPredicateStatisticsWithNullInMatchList() {
+        // GIVEN
+        final var col = new ColumnRefOperator(1, IntegerType.BIGINT, "col", true);
+        final var inputNullsFraction = 0.3;
+        final var colStat = ColumnStatistic.builder() //
+                .setMinValue(0) //
+                .setMaxValue(999_999) //
+                .setDistinctValuesCount(700_000) //
+                .setNullsFraction(inputNullsFraction) //
+                .setAverageRowSize(8) //
+                .build();
+        final var stats = Statistics.builder() //
+                .setOutputRowCount(1_000_000) //
+                .addColumnStatistic(col, colStat) //
+                .build();
+        final var in = new InPredicateOperator(col, ConstantOperator.NULL);
+
+        // WHEN
+        final var inStat = ExpressionStatisticCalculator.calculate(in, stats);
+
+        // THEN
+        Assertions.assertFalse(inStat.isUnknown());
+        Assertions.assertEquals(1, inStat.getDistinctValuesCount(), 0.001);
+        Assertions.assertTrue(inStat.getHistogram() == null);
+        Assertions.assertEquals(1, inStat.getNullsFraction(), 0.001);
+    }
+
+    @Test
+    public void testInPredicateStatisticsWithUnknownStatistics() {
+        // GIVEN
+        final var col = new ColumnRefOperator(1, IntegerType.BIGINT, "col", true);
+        final var colStat = ColumnStatistic.builder().setType(ColumnStatistic.StatisticType.UNKNOWN).build();
+        final var stats = Statistics.builder() //
+                .setOutputRowCount(1_000_000) //
+                .addColumnStatistic(col, colStat) //
+                .build();
+        final var in = new InPredicateOperator(col, new ConstantOperator(5, IntegerType.INT));
+
+        // WHEN
+        final var inStat = ExpressionStatisticCalculator.calculate(in, stats);
+
+        // THEN
+        Assertions.assertFalse(inStat.isUnknown());
+        Assertions.assertEquals(2, inStat.getDistinctValuesCount(), 0.001);
+        Assertions.assertEquals(0, inStat.getMinValue(), 0.001);
+        Assertions.assertEquals(1, inStat.getMaxValue(), 0.001);
+        Assertions.assertTrue(inStat.getHistogram() == null);
     }
 
     @Test

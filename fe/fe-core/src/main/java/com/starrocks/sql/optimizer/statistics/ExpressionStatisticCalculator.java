@@ -31,8 +31,10 @@ import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.LambdaFunctionOperator;
+import com.starrocks.sql.optimizer.operator.scalar.LargeInPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.MatchExprOperator;
 import com.starrocks.sql.optimizer.operator.scalar.PredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
@@ -58,6 +60,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalDouble;
+import java.util.Set;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 
@@ -94,6 +97,17 @@ public class ExpressionStatisticCalculator {
         public ExpressionStatisticVisitor(Statistics statistics, double rowCount) {
             this.inputStatistics = statistics;
             this.rowCount = Math.max(1.0, rowCount);
+        }
+
+        private static Map<String, Long> makeBooleanMCVs(long trueRows, long falseRows) {
+            Map<String, Long> mcvs = new java.util.LinkedHashMap<>();
+            if (trueRows > 0) {
+                mcvs.put(booleanToMcvValue(true), trueRows);
+            }
+            if (falseRows > 0) {
+                mcvs.put(booleanToMcvValue(false), falseRows);
+            }
+            return mcvs;
         }
 
         @Override
@@ -247,13 +261,7 @@ public class ExpressionStatisticCalculator {
             long trueRows = Math.round(rowCount * pTrue);
             long falseRows = Math.round(rowCount * pFalse);
 
-            Map<String, Long> mcvs = new java.util.LinkedHashMap<>();
-            if (trueRows > 0) {
-                mcvs.put(booleanToMcvValue(true), trueRows);
-            }
-            if (falseRows > 0) {
-                mcvs.put(booleanToMcvValue(false), falseRows);
-            }
+            final var mcvs = makeBooleanMCVs(trueRows, falseRows);
 
             ColumnStatistic.Builder builder = ColumnStatistic.builder()
                     .setMinValue(0)
@@ -325,20 +333,12 @@ public class ExpressionStatisticCalculator {
             long nonNullTrueRows = Math.min(inputRows, Math.round(predicateStatistics.getOutputRowCount()));
             long trueRows = Math.min(Math.max(0L, nonNullTrueRows), nonNullRows);
             long falseRows = nonNullRows - trueRows;
-            Map<String, Long> mcvs = new HashMap<>();
-            if (trueRows > 0) {
-                ConstantOperator.createBoolean(true).castTo(VarcharType.VARCHAR)
-                        .ifPresent(trueOp -> mcvs.put(trueOp.toString(), trueRows));
-            }
-            if (falseRows > 0) {
-                ConstantOperator.createBoolean(false).castTo(VarcharType.VARCHAR)
-                        .ifPresent(falseOp -> mcvs.put(falseOp.toString(), falseRows));
-            }
+
+            final var mcvs = makeBooleanMCVs(trueRows, falseRows);
 
             if (!mcvs.isEmpty()) {
                 builder.setHistogram(new Histogram(Collections.emptyList(), mcvs));
             }
-
             return builder.build();
         }
 
@@ -414,6 +414,185 @@ public class ExpressionStatisticCalculator {
                     .build();
         }
 
+        private ScalarOperator getChildForCastOperator(ScalarOperator operator) {
+            if (operator instanceof CastOperator) {
+                operator = getChildForCastOperator(operator.getChild(0));
+            }
+            return operator;
+        }
+
+        /**
+         * Estimated outcome of an IN predicate: the number of rows that match / don't match the IN list,
+         * and the nulls fraction of the predicate result.
+         */
+        private record InPredicateEstimation(long matchedRows, long notMatchedRows, double nullsFraction) {
+
+            /**
+             * Estimates how many rows an IN predicate matches, based on the MCVs of the input histogram.
+             * The histogram rows are split into three disjoint parts:
+             * <ul>
+             *   <li>matched MCV rows: MCV keys contained in the IN list,</li>
+             *   <li>unmatched MCV rows: MCV keys not contained in the IN list,</li>
+             *   <li>non-MCV rows: all remaining rows. IN-list values without an MCV entry are assumed to be
+             *       uniformly distributed over the non-MCV distinct values.</li>
+             * </ul>
+             * Returns empty if the input NDV is unknown and IN-list values without an MCV entry may match non-MCV
+             * rows, because their share of the non-MCV rows cannot be estimated then.
+             */
+            static Optional<InPredicateEstimation> estimate(List<ConstantOperator> constantOperatorMatchList,
+                    boolean matchListContainsNull, ColumnStatistic inputColumnStatistics, double inputNullsFraction,
+                    double rowCount) {
+                final Histogram inputHistogram = inputColumnStatistics.getHistogram();
+                final Map<String, Long> inputMcvs = inputHistogram.getMCV();
+                final Set<String> inListKeys = toMcvKeys(constantOperatorMatchList);
+
+                // 1. Split the histogram rows into matched MCV rows, unmatched MCV rows and non-MCV rows.
+                final Map<Boolean, Long> mcvRowsByMatch = inputMcvs.entrySet().stream()
+                        .collect(Collectors.partitioningBy(mcv -> inListKeys.contains(mcv.getKey()),
+                                Collectors.summingLong(Map.Entry::getValue)));
+                // histogramTotalRows >= 1, so there is no division by zero.
+                final double histogramTotalRows = Math.max(1.0, (double) inputHistogram.getTotalRows());
+                final long matchedMcvRows = mcvRowsByMatch.get(true);
+                final long unmatchedMcvRows = mcvRowsByMatch.get(false);
+                // Computed on exact row counts: deriving it as 1.0 - matched - unmatched fraction leaves
+                // floating-point residue (e.g. 1.0 - 0.7 - 0.3 > 0) for histograms without non-MCV rows.
+                final long nonMcvRows = Math.max(0L, inputHistogram.getTotalRows() - matchedMcvRows - unmatchedMcvRows);
+                final double matchedMcvFraction = clampFraction(matchedMcvRows / histogramTotalRows);
+                final double nonMcvFraction = clampFraction(nonMcvRows / histogramTotalRows);
+
+                // 2. Estimate the rows matched by IN-list values that have no MCV entry,
+                //    assuming a uniform distribution over the non-MCV distinct values.
+                final long matchedMcvCount = inListKeys.stream().filter(inputMcvs::containsKey).count();
+                final long nonMcvInListValues = inListKeys.size() - matchedMcvCount;
+                final double inputNdv = inputColumnStatistics.getDistinctValuesCount();
+                if (Double.isNaN(inputNdv) && nonMcvRows > 0 && nonMcvInListValues > 0) {
+                    // Without an NDV, the share of non-MCV rows matched by the non-MCV IN-list values is unknown.
+                    return Optional.empty();
+                }
+                // nonMcvNdv >= 1, so there is no division by zero. If the NDV is unknown, there are either no
+                // non-MCV rows or no non-MCV IN-list values, so its value does not affect the estimation.
+                final double nonMcvNdv = Double.isNaN(inputNdv) ? 1 : Math.max(1, inputNdv - inputMcvs.size());
+                final double fractionPerNonMcvValue = clampFraction(nonMcvFraction / nonMcvNdv);
+                // IN-list values without an MCV entry can match at most all non-MCV rows, e.g. if the IN list
+                // contains more non-MCV values than the estimated number of non-MCV distinct values.
+                final double matchedNonMcvFraction =
+                        Math.min(nonMcvFraction, clampFraction(fractionPerNonMcvValue * nonMcvInListValues));
+
+                // 3. Combine both parts into the matched / not matched fractions.
+                //    The histogram only covers non-NULL rows, so both fractions are relative to the non-NULL rows.
+                final double matchedFraction = matchedMcvFraction + matchedNonMcvFraction;
+                final double notMatchedFraction =
+                        clampFraction(1.0 - matchedMcvFraction - matchedNonMcvFraction);
+                final double nonNullRowCount = rowCount * (1.0 - clampFraction(inputNullsFraction));
+                final long matchedRows = Math.round(matchedFraction * nonNullRowCount);
+
+                // 4. Apply NULL semantics: if the IN list contains NULL, rows that don't match evaluate to NULL.
+                if (matchListContainsNull) {
+                    final double nullsFraction =
+                            clampFraction((1 - inputNullsFraction) * notMatchedFraction + inputNullsFraction);
+                    return Optional.of(new InPredicateEstimation(matchedRows, 0, nullsFraction));
+                }
+                final long notMatchedRows = Math.round(notMatchedFraction * nonNullRowCount);
+                return Optional.of(new InPredicateEstimation(matchedRows, notMatchedRows, inputNullsFraction));
+            }
+
+            /**
+             * Converts the non-NULL constants of an IN list into the string representation used as MCV keys.
+             * NULL is excluded because it never matches an MCV entry and is handled separately.
+             */
+            private static Set<String> toMcvKeys(List<ConstantOperator> constants) {
+                return constants.stream()
+                        .filter(constant -> !constant.isNull())
+                        .map(constant -> constant.castTo(VarcharType.VARCHAR))
+                        .flatMap(Optional::stream)
+                        .map(ConstantOperator::toString)
+                        .collect(Collectors.toSet());
+            }
+        }
+
+        /**
+         * A LargeInPredicateOperator keeps only the first value of its IN list among its children, so
+         * {@link #visitInPredicate} would estimate it as a single-value IN. Fall back to the generic handling instead,
+         * which does not propagate a histogram for the predicate result.
+         */
+        @Override
+        public ColumnStatistic visitLargeInPredicate(LargeInPredicateOperator operator, Void context) {
+            return visit(operator, context);
+        }
+
+        @Override
+        public ColumnStatistic visitInPredicate(InPredicateOperator operator, Void context) {
+            final var inputColumnStatistics = operator.getChild(0).accept(this, context);
+            final var matchList = operator
+                    .getChildren()
+                    .stream()
+                    .skip(1)
+                    .map(this::getChildForCastOperator)
+                    .distinct()
+                    .toList();
+            final var constantOperatorMatchList = matchList.stream()
+                    .filter(ConstantOperator.class::isInstance)
+                    .map(ConstantOperator.class::cast)
+                    .toList();
+            final boolean allValuesAreConstants = matchList.size() == constantOperatorMatchList.size();
+
+            if (!allValuesAreConstants) {
+                // Subqueries and column references are not supported for statistics propagation with InPredicate yet and return the current statistic
+                return super.visitInPredicate(operator, context);
+            }
+
+            final var resultBuilder = ColumnStatistic.builder()
+                    .setMinValue(0)
+                    .setMaxValue(1)
+                    .setDistinctValuesCount(2)
+                    .setAverageRowSize(operator.getType().getTypeSize());
+
+            final boolean matchListContainsNull = constantOperatorMatchList.stream().anyMatch(ConstantOperator::isNull);
+            if (matchListContainsNull) {
+                if (operator.isNotIn()) {
+                    // The matchlist contains NULL, and the operator is negated, therefore the possible values are FALSE, NULL.
+                    resultBuilder.setMaxValue(0);
+                } else {
+                    // The matchlist contains NULL, and the operator is not negated, therefore the possible values are TRUE, NULL.
+                    resultBuilder.setMinValue(1);
+                }
+                resultBuilder.setDistinctValuesCount(1);
+                if (constantOperatorMatchList.size() == 1) {
+                    // If only NULL is in the matchlist, we know that all values are NULL. No further propagation of the histogram is needed.
+                    resultBuilder.setNullsFraction(1);
+                    return resultBuilder.build();
+                }
+            }
+
+            if (inputColumnStatistics.isUnknown()) {
+                return resultBuilder.build();
+            }
+
+            final var inputNullsFraction = inputColumnStatistics.getNullsFraction();
+            if (!matchListContainsNull) {
+                resultBuilder.setNullsFraction(inputNullsFraction);
+            }
+            if (inputColumnStatistics.getHistogram() == null) {
+                return resultBuilder.build();
+            }
+
+            final var maybeEstimations = InPredicateEstimation.estimate(constantOperatorMatchList,
+                    matchListContainsNull, inputColumnStatistics, inputNullsFraction, rowCount);
+            if (maybeEstimations.isEmpty()) {
+                return resultBuilder.build();
+            }
+            final var estimations = maybeEstimations.get();
+            final var mcvs = operator.isNotIn()
+                    ? makeBooleanMCVs(estimations.notMatchedRows(), estimations.matchedRows())
+                    : makeBooleanMCVs(estimations.matchedRows(), estimations.notMatchedRows());
+            resultBuilder.setNullsFraction(estimations.nullsFraction);
+            if (!mcvs.isEmpty()) {
+                resultBuilder.setHistogram(new Histogram(Collections.emptyList(), mcvs));
+            }
+
+            return resultBuilder.build();
+        }
+
         @Override
         public ColumnStatistic visitIsNullPredicate(IsNullPredicateOperator operator, Void context) {
             final var inputStat = operator.getChild(0).accept(this, context);
@@ -428,12 +607,7 @@ public class ExpressionStatisticCalculator {
                 long trueRows = operator.isNotNull() ? nonNullRows : nullRows;
                 long falseRows = operator.isNotNull() ? nullRows : nonNullRows;
                 // Add MCV for each branch
-                if (trueRows > 0) {
-                    mcvs.put(booleanToMcvValue(true), trueRows);
-                }
-                if (falseRows > 0) {
-                    mcvs.put(booleanToMcvValue(false), falseRows);
-                }
+                mcvs = makeBooleanMCVs(trueRows, falseRows);
             }
 
             final var builder = ColumnStatistic.builder() //
