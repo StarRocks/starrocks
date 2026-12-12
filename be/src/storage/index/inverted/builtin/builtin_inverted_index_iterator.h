@@ -40,6 +40,12 @@ public:
     Status read_from_inverted_index(const std::string_view column_name, const void* query_value,
                                     InvertedIndexQueryType query_type, roaring::Roaring* bit_map) override;
 
+    // A wildcard (LIKE) query is declined when the dictionary entries it would read exceed
+    // config::gin_like_max_dict_entries_ratio * rows_to_scan.
+    Status try_read_from_inverted_index(std::string_view column_name, const void* query_value,
+                                        InvertedIndexQueryType query_type, size_t rows_to_scan,
+                                        roaring::Roaring* bit_map) override;
+
     Status read_null(const std::string_view column_name, roaring::Roaring* bit_map) override;
 
 private:
@@ -47,7 +53,10 @@ private:
 
     Status _equal_query(const Slice* search_query, roaring::Roaring* bit_map);
 
-    Status _wildcard_query(const Slice* search_query, roaring::Roaring* bit_map);
+    // Declines (Status::NotSupported) when it would read and test more than `max_dict_entries` dictionary entries.
+    Status _wildcard_query(const Slice* search_query, size_t max_dict_entries, roaring::Roaring* bit_map);
+
+    Status _decline_lookup(size_t dict_entries, size_t max_dict_entries);
 
     // Reused CLucene analyzer for parser=standard/chinese query tokenization.
     std::unique_ptr<lucene::analysis::Analyzer> _query_analyzer;

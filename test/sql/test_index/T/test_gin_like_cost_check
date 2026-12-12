@@ -1,0 +1,71 @@
+-- name: test_gin_like_cost_check_${uuid0} @sequential
+CREATE DATABASE test_gin_like_cost_check_${uuid0};
+USE test_gin_like_cost_check_${uuid0};
+
+-- A LIKE lookup on an untokenized builtin GIN index may be declined by its cost check
+-- (BE config gin_like_max_dict_entries_ratio); the scan then evaluates LIKE. Results must not depend on it.
+CREATE TABLE `t_gin_like_cost` (
+  `id` bigint NOT NULL,
+  `v`  varchar(255) NULL,
+  INDEX gin_v (`v`) USING GIN ("imp_lib" = "builtin", "parser" = "none", "dict_gram_num" = "3")
+) ENGINE=OLAP
+DUPLICATE KEY(`id`)
+DISTRIBUTED BY HASH(`id`) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+
+INSERT INTO t_gin_like_cost
+SELECT g, CASE WHEN g % 10 < 6 THEN concat('common prefix ', g, ' tail')
+               WHEN g % 10 < 8 THEN 'repeated value'
+               WHEN g % 10 = 8 THEN concat('rare ', g % 7)
+               ELSE NULL END
+FROM TABLE(generate_series(1, 2000)) AS s(g);
+
+-- keep the predicates on the index: on a table this small the global dictionary rewrite would replace them
+SET low_cardinality_optimize_v2 = false;
+SET cbo_enable_low_cardinality_optimize = false;
+-- GinSkippedNum in the profile shows whether the check declined a lookup; enable_async_profile = false makes the
+-- profile readable by get_query_profile() as soon as the query returns
+SET enable_profile = true;
+SET enable_async_profile = false;
+-- the ratio the cluster has, restored by the CLEANUP block below, whether the case passes or fails
+shell: ${mysql_cmd} -Ne "select value from information_schema.be_configs where name = 'gin_like_max_dict_entries_ratio' limit 1" > /tmp/test_gin_like_cost_check_${uuid0}.ratio && echo saved
+CLEANUP {
+shell: if [ -s /tmp/test_gin_like_cost_check_${uuid0}.ratio ]; then ${mysql_cmd} -e "update information_schema.be_configs set value = '$(cat /tmp/test_gin_like_cost_check_${uuid0}.ratio)' where name = 'gin_like_max_dict_entries_ratio'"; fi; rm -f /tmp/test_gin_like_cost_check_${uuid0}.ratio
+} END CLEANUP
+
+update information_schema.be_configs set value = '0' where name = 'gin_like_max_dict_entries_ratio';
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%common%';
+-- declined: the scan evaluated it
+SELECT CAST(regexp_extract(get_query_profile(last_query_id()), 'GinSkippedNum: ([0-9]+)', 1) AS BIGINT) > 0;
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE 'common%';
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%tail';
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v NOT LIKE '%common%';
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%rare%';
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%%';
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v MATCH '%common%';
+
+update information_schema.be_configs set value = '-1' where name = 'gin_like_max_dict_entries_ratio';
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%common%';
+-- the check is off: the index answered
+SELECT CAST(regexp_extract(get_query_profile(last_query_id()), 'GinSkippedNum: ([0-9]+)', 1) AS BIGINT) = 0;
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE 'common%';
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%tail';
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v NOT LIKE '%common%';
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%rare%';
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%%';
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v MATCH '%common%';
+
+update information_schema.be_configs set value = '0.01' where name = 'gin_like_max_dict_entries_ratio';
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%common%';
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%rare%';
+
+SET enable_gin_filter = false;
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%common%';
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE 'common%';
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%tail';
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v NOT LIKE '%common%';
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%rare%';
+SELECT count(*), sum(id) FROM t_gin_like_cost WHERE v LIKE '%%';
+SET enable_gin_filter = true;
+
+DROP DATABASE test_gin_like_cost_check_${uuid0};

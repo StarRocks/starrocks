@@ -29,6 +29,16 @@ public:
     virtual Status read_from_inverted_index(std::string_view column_name, const void* query_value,
                                             InvertedIndexQueryType query_type, roaring::Roaring* bit_map) = 0;
 
+    // Same as read_from_inverted_index(), for a caller that can also evaluate the predicate without the index, by
+    // scanning `rows_to_scan` rows. The index may then decline a query whose lookup would cost more than that
+    // scan: it returns Status::NotSupported and the caller evaluates the predicate itself. The default
+    // implementation never declines.
+    virtual Status try_read_from_inverted_index(std::string_view column_name, const void* query_value,
+                                                InvertedIndexQueryType query_type, size_t rows_to_scan,
+                                                roaring::Roaring* bit_map) {
+        return read_from_inverted_index(column_name, query_value, query_type, bit_map);
+    }
+
     virtual Status read_null(std::string_view column_name, roaring::Roaring* bit_map) = 0;
 
     virtual bool is_untokenized() const = 0;

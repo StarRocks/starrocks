@@ -5247,6 +5247,10 @@ Status SegmentIterator::_apply_inverted_index() {
                 if (res.ok()) {
                     erased_preds.emplace(pred);
                     erased_pred_col_ids.emplace(cid);
+                } else if (res.is_not_supported()) {
+                    // The index does not serve this predicate (for example a LIKE pattern with '_'); the scan
+                    // evaluates it. This is not an error, and it happens once per segment, so do not warn.
+                    VLOG(2) << "Inverted index not used for column " << column_name << ": " << res.message();
                 } else {
                     LOG(WARNING) << "Failed to seek inverted index for column " << column_name
                                  << ", reason: " << res.detailed_message();

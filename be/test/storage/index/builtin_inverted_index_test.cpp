@@ -21,7 +21,9 @@
 
 #include "base/string/slice.h"
 #include "base/testutil/assert.h"
+#include "base/utility/defer_op.h"
 #include "column/chunk_factory.h"
+#include "common/config.h"
 #include "exec/exec_env.h"
 #include "fs/fs_memory.h"
 #include "gen_cpp/segment.pb.h"
@@ -56,10 +58,81 @@ protected:
 
     void TearDown() override {}
 
+    // Writes a parser=none builtin index over `rows` (std::nullopt is a NULL row), with an n-gram dictionary of
+    // `gram_num` grams (0: none), and opens _reader and _iter on it. Call it with ASSERT_NO_FATAL_FAILURE.
+    void build_parser_none_index(const std::string& name, const std::vector<std::optional<std::string>>& rows,
+                                 int gram_num) {
+        _iter.reset();
+        _reader.reset();
+        TabletIndex tablet_index;
+        tablet_index.add_index_properties(INVERTED_INDEX_PARSER_KEY, INVERTED_INDEX_PARSER_NONE);
+        if (gram_num > 0) {
+            tablet_index.add_index_properties(INVERTED_INDEX_DICT_GRAM_NUM_KEY, std::to_string(gram_num));
+        }
+        std::string file_name = kTestDir + "/" + name;
+        ColumnMetaPB meta;
+        {
+            ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(file_name));
+            std::unique_ptr<InvertedWriter> writer;
+            ASSERT_OK(BuiltinInvertedWriter::create(get_type_info(TYPE_VARCHAR), &tablet_index, &writer));
+            ASSERT_OK(writer->init());
+            for (const auto& row : rows) {
+                if (row.has_value()) {
+                    Slice value(*row);
+                    writer->add_values(&value, 1);
+                } else {
+                    writer->add_nulls(1);
+                }
+            }
+            ASSERT_OK(writer->finish(wfile.get(), &meta));
+            ASSERT_OK(wfile->close());
+        }
+        ASSIGN_OR_ABORT(_rfile, _fs->new_random_access_file(file_name));
+        _opts.read_file = _rfile.get();
+        _opts.segment_rows = rows.size();
+        _tablet_index = std::make_shared<TabletIndex>(tablet_index);
+        ASSERT_OK(BuiltinInvertedReader::create(_tablet_index, TYPE_VARCHAR, &_reader));
+        BuiltinInvertedIndexPB builtin_meta = meta.indexes(0).builtin_inverted_index();
+        ASSERT_OK(_reader->load(_opts, &builtin_meta));
+        InvertedIndexIterator* iter = nullptr;
+        ASSERT_OK(_reader->new_iterator(_tablet_index, &iter, _opts));
+        _iter.reset(iter);
+    }
+
+    // The rows of `rows` that `pattern` matches under SQL LIKE semantics ('%' only), computed without the index.
+    static roaring::Roaring like_rows(const std::vector<std::optional<std::string>>& rows, const std::string& pattern) {
+        roaring::Roaring expected;
+        for (uint32_t i = 0; i < rows.size(); ++i) {
+            if (rows[i].has_value() && like_match(*rows[i], 0, pattern, 0)) {
+                expected.add(i);
+            }
+        }
+        return expected;
+    }
+
+    static bool like_match(const std::string& s, size_t si, const std::string& p, size_t pi) {
+        if (pi == p.size()) {
+            return si == s.size();
+        }
+        if (p[pi] == '%') {
+            for (size_t k = si; k <= s.size(); ++k) {
+                if (like_match(s, k, p, pi + 1)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return si < s.size() && s[si] == p[pi] && like_match(s, si + 1, p, pi + 1);
+    }
+
 protected:
     std::shared_ptr<MemoryFileSystem> _fs;
     IndexReadOptions _opts;
     OlapReaderStatistics _stats;
+    std::unique_ptr<RandomAccessFile> _rfile;
+    std::shared_ptr<TabletIndex> _tablet_index;
+    std::unique_ptr<InvertedReader> _reader;
+    std::unique_ptr<InvertedIndexIterator> _iter;
 };
 
 // Basic sanity test for parser=none: builtin inverted index should behave like a normal
@@ -669,6 +742,14 @@ TEST_F(BuiltinInvertedIndexTest, test_iterator_unsupported_ops) {
     ASSERT_TRUE(iter->read_from_inverted_index("c0", &query, static_cast<InvertedIndexQueryType>(-1), &bitmap)
                         .is_invalid_argument());
 
+    // Valid query types that the builtin index does not implement are declined with NotSupported, which the
+    // segment iterator treats as "evaluate the predicate without the index" without logging a warning.
+    for (auto type : {InvertedIndexQueryType::LESS_THAN_QUERY, InvertedIndexQueryType::LESS_EQUAL_QUERY,
+                      InvertedIndexQueryType::GREATER_THAN_QUERY, InvertedIndexQueryType::GREATER_EQUAL_QUERY,
+                      InvertedIndexQueryType::MATCH_FUZZY_QUERY, InvertedIndexQueryType::MATCH_PHRASE_QUERY}) {
+        ASSERT_TRUE(iter->read_from_inverted_index("c0", &query, type, &bitmap).is_not_supported());
+    }
+
     delete iter;
 }
 
@@ -1276,6 +1357,166 @@ TEST_F(BuiltinInvertedIndexTest, test_mem_tracker_english_parser) {
     }
     if (tracker != nullptr) {
         ASSERT_EQ(tracker->consumption(), baseline);
+    }
+}
+
+// The GIN dictionary counters add up over the segments a scan reads (one OlapReaderStatistics per tablet reader).
+TEST_F(BuiltinInvertedIndexTest, test_wildcard_counters_accumulate) {
+    std::vector<std::optional<std::string>> rows = {"alpha one", "alpha two", "beta one", std::nullopt, "gamma"};
+    ASSERT_NO_FATAL_FAILURE(build_parser_none_index("counters_accumulate", rows, 2));
+    for (int i = 1; i <= 2; ++i) {
+        roaring::Roaring bitmap;
+        Slice query("%one%");
+        ASSERT_OK(_iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_WILDCARD_QUERY, &bitmap));
+        ASSERT_EQ(like_rows(rows, "%one%"), bitmap);
+        ASSERT_EQ(4 * i, _stats.gin_dict_count);
+        ASSERT_GT(_stats.gin_ngram_dict_count, 0);
+        // the 2-gram filter drops the two entries without "on" and "ne"; both remaining entries match
+        ASSERT_EQ(2 * i, _stats.gin_ngram_dict_filtered);
+        ASSERT_EQ(0, _stats.gin_predicate_dict_filtered);
+    }
+}
+
+// A LIKE lookup (try_read_from_inverted_index) is declined when the dictionary entries it would read exceed
+// gin_like_max_dict_entries_ratio * rows_to_scan; the same query through read_from_inverted_index (MATCH) never is.
+TEST_F(BuiltinInvertedIndexTest, test_like_lookup_cost_check) {
+    std::vector<std::optional<std::string>> rows;
+    for (int i = 0; i < 100; ++i) {
+        rows.emplace_back("common prefix " + std::to_string(i) + " tail");
+        rows.emplace_back("repeated value");
+        if (i % 10 == 0) {
+            rows.emplace_back(std::nullopt);
+            rows.emplace_back("rare " + std::to_string(i));
+        }
+    }
+    ASSERT_NO_FATAL_FAILURE(build_parser_none_index("like_cost_check", rows, 3));
+    const size_t num_rows = rows.size(); // 220 rows, 111 dictionary entries
+    const double saved_ratio = config::gin_like_max_dict_entries_ratio;
+    DeferOp restore([&] { config::gin_like_max_dict_entries_ratio = saved_ratio; });
+
+    // A fresh iterator for every lookup: this test is about which lookups are declined, not about reusing one.
+    auto try_read = [&](const std::string& pattern, size_t rows_to_scan, roaring::Roaring* bitmap) -> Status {
+        InvertedIndexIterator* iter = nullptr;
+        RETURN_IF_ERROR(_reader->new_iterator(_tablet_index, &iter, _opts));
+        _iter.reset(iter);
+        Slice query(pattern);
+        return _iter->try_read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_WILDCARD_QUERY,
+                                                   rows_to_scan, bitmap);
+    };
+
+    // 0.1 * 220 = 22 entries allowed: the 100 "common ..." entries are declined, quietly and with an empty result;
+    // the 10 "rare ..." entries and the single "repeated value" entry are not.
+    config::gin_like_max_dict_entries_ratio = 0.1;
+    for (const std::string pattern : {"%common%", "%tail", "common%tail", "%prefix%tail%", "%o%"}) {
+        roaring::Roaring bitmap;
+        const int64_t skipped = _stats.gin_skipped_lookups;
+        Status st = try_read(pattern, num_rows, &bitmap);
+        ASSERT_TRUE(st.is_not_supported()) << pattern << ": " << st;
+        ASSERT_TRUE(bitmap.isEmpty()) << pattern;
+        ASSERT_EQ(skipped + 1, _stats.gin_skipped_lookups) << pattern;
+        // MATCH cannot fall back, so read_from_inverted_index always answers
+        Slice query(pattern);
+        ASSERT_OK(_iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_WILDCARD_QUERY, &bitmap));
+        ASSERT_EQ(like_rows(rows, pattern), bitmap) << pattern;
+    }
+    // a prefix lookup reads no dictionary entry and is never declined
+    for (const std::string pattern :
+         {"%rare%", "rare%", "%repeated%", "%value", "%absent%", "absent%", "%", "%%", "common%", "common prefix 1%"}) {
+        roaring::Roaring bitmap;
+        ASSERT_TRUE(try_read(pattern, num_rows, &bitmap).ok()) << pattern;
+        ASSERT_EQ(like_rows(rows, pattern), bitmap) << pattern;
+    }
+    // the limit follows the rows left to scan, not the segment size
+    {
+        roaring::Roaring bitmap;
+        ASSERT_TRUE(try_read("%rare%", 50, &bitmap).is_not_supported());
+        ASSERT_OK(try_read("%rare%", 100, &bitmap));
+        ASSERT_EQ(like_rows(rows, "%rare%"), bitmap);
+    }
+    // at 1.0 a lookup is declined only when it would test more entries than there are rows left: the 100
+    // "common ..." entries against 99 and 100 rows
+    config::gin_like_max_dict_entries_ratio = 1.0;
+    {
+        roaring::Roaring bitmap;
+        ASSERT_TRUE(try_read("%common%", 99, &bitmap).is_not_supported());
+        ASSERT_OK(try_read("%common%", 100, &bitmap));
+        ASSERT_EQ(like_rows(rows, "%common%"), bitmap);
+    }
+    // a larger ratio, or a negative one (check off), answers everything
+    for (double ratio : {1.0, -1.0}) {
+        config::gin_like_max_dict_entries_ratio = ratio;
+        for (const std::string pattern : {"%common%", "common%", "%tail", "%prefix%tail%", "%rare%"}) {
+            roaring::Roaring bitmap;
+            ASSERT_TRUE(try_read(pattern, num_rows, &bitmap).ok()) << pattern;
+            ASSERT_EQ(like_rows(rows, pattern), bitmap) << pattern;
+        }
+    }
+    // other query types are never declined
+    config::gin_like_max_dict_entries_ratio = 0;
+    {
+        roaring::Roaring bitmap;
+        Slice query("repeated value");
+        ASSERT_OK(_iter->try_read_from_inverted_index("c0", &query, InvertedIndexQueryType::EQUAL_QUERY, 1, &bitmap));
+        ASSERT_EQ(like_rows(rows, "repeated value"), bitmap);
+    }
+}
+
+// '%' matches every non-NULL row without reading the dictionary. On an untokenized index so do '%%' and '%%%'; on a
+// tokenized one they go through the dictionary, so the values without any term ('', '!!!') stay out of MATCH '%%'.
+TEST_F(BuiltinInvertedIndexTest, test_all_percent_patterns_on_tokenized_index) {
+    std::vector<std::optional<std::string>> rows = {"hello world", "", "!!!", std::nullopt, "other"};
+    auto rows_of = [](std::initializer_list<uint32_t> ids) {
+        roaring::Roaring r;
+        for (uint32_t id : ids) {
+            r.add(id);
+        }
+        return r;
+    };
+    ASSERT_NO_FATAL_FAILURE(build_parser_none_index("all_percent_none", rows, 0));
+    for (const std::string pattern : {"%", "%%", "%%%"}) {
+        roaring::Roaring bitmap;
+        Slice query(pattern);
+        ASSERT_OK(_iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_WILDCARD_QUERY, &bitmap));
+        ASSERT_EQ(rows_of({0, 1, 2, 4}), bitmap) << pattern;
+    }
+
+    TabletIndex tablet_index;
+    tablet_index.add_index_properties(INVERTED_INDEX_PARSER_KEY, INVERTED_INDEX_PARSER_ENGLISH);
+    std::string file_name = kTestDir + "/all_percent_english";
+    ColumnMetaPB meta;
+    {
+        ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(file_name));
+        std::unique_ptr<InvertedWriter> writer;
+        ASSERT_OK(BuiltinInvertedWriter::create(get_type_info(TYPE_VARCHAR), &tablet_index, &writer));
+        ASSERT_OK(writer->init());
+        for (const auto& row : rows) {
+            if (row.has_value()) {
+                Slice value(*row);
+                writer->add_values(&value, 1);
+            } else {
+                writer->add_nulls(1);
+            }
+        }
+        ASSERT_OK(writer->finish(wfile.get(), &meta));
+        ASSERT_OK(wfile->close());
+    }
+    ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(file_name));
+    _opts.read_file = rfile.get();
+    _opts.segment_rows = rows.size();
+    auto tablet_index_sp = std::make_shared<TabletIndex>(tablet_index);
+    std::unique_ptr<InvertedReader> reader;
+    ASSERT_OK(BuiltinInvertedReader::create(tablet_index_sp, TYPE_VARCHAR, &reader));
+    BuiltinInvertedIndexPB builtin_meta = meta.indexes(0).builtin_inverted_index();
+    ASSERT_OK(reader->load(_opts, &builtin_meta));
+    for (const std::string pattern : {"%", "%%", "%%%"}) {
+        InvertedIndexIterator* iter = nullptr;
+        ASSERT_OK(reader->new_iterator(tablet_index_sp, &iter, _opts));
+        std::unique_ptr<InvertedIndexIterator> iter_guard(iter);
+        roaring::Roaring bitmap;
+        Slice query(pattern);
+        ASSERT_OK(iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_WILDCARD_QUERY, &bitmap));
+        // '%' takes every non-NULL row, as it always did; '%%' and '%%%' the rows that have a term
+        ASSERT_EQ(pattern == "%" ? rows_of({0, 1, 2, 4}) : rows_of({0, 4}), bitmap) << pattern;
     }
 }
 

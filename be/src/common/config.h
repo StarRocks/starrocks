@@ -1337,6 +1337,14 @@ CONF_Int16(bitmap_max_filter_items, "30");
 // The bitmap max filter ratio, valid value range is: [0-1000].
 CONF_Int16(bitmap_max_filter_ratio, "1");
 
+// The builtin inverted (GIN) index answers `col LIKE '%...%'` on an untokenized index (parser = none) by reading and
+// testing every dictionary entry (one per distinct value) that its n-gram filter keeps. When those entries are more
+// than this fraction of the rows the segment would otherwise scan, the index is not used for the predicate and the
+// scan evaluates LIKE. A negative value turns the check off. Prefix patterns ('abc%') and MATCH predicates are not
+// checked. At the default, 1.0, the index is skipped only when it would test more entries than there are rows
+// left to scan.
+CONF_mDouble(gin_like_max_dict_entries_ratio, "1.0");
+
 CONF_Bool(bitmap_filter_enable_not_equal, "false");
 
 // Only 1 and 2 is valid.
