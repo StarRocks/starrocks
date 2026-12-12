@@ -15,8 +15,12 @@
 #pragma once
 
 #include <mutex>
+#include <optional>
 #include <queue>
+#include <string>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "exec/chunk_buffer_memory_manager.h"
 #include "exec_primitive/pipeline/source_operator.h"
@@ -55,11 +59,27 @@ class LocalExchangeSourceOperator final : public SourceOperator {
         std::shared_ptr<ChunkBufferMemoryEntry> memory_entry;
     };
 
+    using PartitionKey = std::vector<std::optional<std::string>>;
+
+    struct PartitionKeyHash {
+        size_t operator()(const PartitionKey& key) const noexcept {
+            size_t seed = key.size();
+            for (const auto& part : key) {
+                size_t h = part.has_value() ? std::hash<std::string>{}(*part) : 0x9e3779b97f4a7c15ULL;
+                seed ^= h + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2);
+            }
+            return seed;
+        }
+    };
+
     struct PartialChunks {
         std::queue<KeyPartitionChunk> queue;
         int64_t num_rows{0};
+        bool in_ready_queue{false};
         std::vector<std::pair<TypeDescriptor, ColumnPtr>> partition_key_datum;
     };
+
+    using PartitionKeyMap = std::unordered_map<PartitionKey, PartialChunks, PartitionKeyHash>;
 
 public:
     LocalExchangeSourceOperator(OperatorFactory* factory, int32_t id, int32_t plan_node_id, int32_t driver_sequence,
@@ -98,25 +118,17 @@ public:
     std::string get_name() const override;
 
 private:
+    size_t _target_chunk_size() const;
+
     ChunkPtr _pull_passthrough_chunk(RuntimeState* state);
 
     ChunkPtr _pull_shuffle_chunk(RuntimeState* state);
 
     ChunkPtr _pull_key_partition_chunk(RuntimeState* state);
 
-    int64_t _key_partition_max_rows() const;
+    PartitionKeyMap::iterator _max_row_partition_chunks();
 
-    std::map<std::vector<std::optional<std::string>>, LocalExchangeSourceOperator::PartialChunks>::iterator
-    _max_row_partition_chunks();
-
-    bool _key_partition_pending_chunk_empty() const {
-        for (const auto& pending_chunks : _partition_key2partial_chunks) {
-            if (!pending_chunks.second.queue.empty()) {
-                return false;
-            }
-        }
-        return true;
-    }
+    bool _key_partition_pending_chunk_empty() const { return _partition_key2partial_chunks.empty(); }
 
     bool _is_finished = false;
     std::queue<PassthroughChunk> _full_chunk_queue;
@@ -126,7 +138,10 @@ private:
     // TODO(KKS): make it lock free
     mutable std::mutex _chunk_lock;
     const std::shared_ptr<ChunkBufferMemoryManager>& _memory_manager;
-    std::map<std::vector<std::optional<std::string>>, PartialChunks> _partition_key2partial_chunks;
+    PartitionKeyMap _partition_key2partial_chunks;
+    // Stores pointer-stable node keys (&it->first) from std::unordered_map so bucket rehashes
+    // triggered by subsequent try_emplace() calls never invalidate queued ready entries.
+    std::queue<const PartitionKey*> _ready_key_partitions;
 };
 
 class LocalExchangeSourceOperatorFactory final : public SourceOperatorFactory {
@@ -153,6 +168,12 @@ public:
     ChunkBufferMemoryManager* memory_manager() { return _memory_manager.get(); }
 
     std::vector<LocalExchangeSourceOperator*>& get_sources() { return _sources; }
+
+    void notify_all_sources() {
+        for (auto* source : _sources) {
+            auto notify = source->defer_notify();
+        }
+    }
 
 private:
     LocalExchanger* _exchanger = nullptr;
