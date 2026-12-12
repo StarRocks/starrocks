@@ -18,6 +18,7 @@
 #include <unordered_map>
 
 #include "common/config_exec_fwd.h"
+#include "connector/iceberg/iceberg_chunk_sink.h"
 #include "connector/iceberg/iceberg_connector.h"
 #include "connector/iceberg/iceberg_row_delta_sink.h"
 #include "connector/iceberg/iceberg_utils.h"
@@ -64,6 +65,16 @@ void set_parquet_data_file_compression_level(const TIcebergTableSink& sink,
 void set_parquet_data_page_version(const TIcebergTableSink& sink, std::map<std::string, std::string>* options) {
     if (sink.__isset.parquet_data_page_version) {
         (*options)[formats::ParquetWriterOptions::DATA_PAGE_VERSION] = sink.parquet_data_page_version;
+    }
+}
+
+void set_parquet_column_encodings(const TIcebergTableSink& sink, connector::IcebergChunkSinkContext* ctx) {
+    if (sink.__isset.parquet_column_dict_encoding_enabled) {
+        ctx->column_dictionary_enabled.insert(sink.parquet_column_dict_encoding_enabled.begin(),
+                                              sink.parquet_column_dict_encoding_enabled.end());
+    }
+    if (sink.__isset.parquet_column_encoding) {
+        ctx->column_encoding.insert(sink.parquet_column_encoding.begin(), sink.parquet_column_encoding.end());
     }
 }
 
@@ -368,6 +379,7 @@ Status IcebergTableSinkPipelineBuilder::create_data_sink_context(
     set_parquet_data_file_size_options(t_iceberg_sink, &data_sink_ctx->options);
     set_parquet_data_file_compression_level(t_iceberg_sink, &data_sink_ctx->options);
     set_parquet_data_page_version(t_iceberg_sink, &data_sink_ctx->options);
+    set_parquet_column_encodings(t_iceberg_sink, data_sink_ctx.get());
     if (t_iceberg_sink.__isset.target_max_file_size) {
         data_sink_ctx->max_file_size = t_iceberg_sink.target_max_file_size;
     }
@@ -629,6 +641,7 @@ Status IcebergTableSinkPipelineBuilder::create_row_delta_sink_context(
     set_parquet_data_file_size_options(t_iceberg_sink, &data_sink_ctx->options);
     set_parquet_data_file_compression_level(t_iceberg_sink, &data_sink_ctx->options);
     set_parquet_data_page_version(t_iceberg_sink, &data_sink_ctx->options);
+    set_parquet_column_encodings(t_iceberg_sink, data_sink_ctx.get());
     if (t_iceberg_sink.__isset.target_max_file_size) {
         data_sink_ctx->max_file_size = t_iceberg_sink.target_max_file_size;
     }

@@ -333,6 +333,12 @@ struct TIcebergTableSink {
     17: optional i32 parquet_compression_level
     // Explicit data-page version for Parquet data files. Unset uses the BE default (v1).
     18: optional string parquet_data_page_version
+    // 19 reserved for parquet_page_row_limit
+    // 20-21 reserved for per-column compression
+    // Per-column dictionary encoding for Parquet data files. Unset keeps Arrow's default (on).
+    22: optional map<string, bool> parquet_column_dict_encoding_enabled
+    // Per-column non-dictionary value encoding for Parquet data files. Unset keeps PLAIN fallback.
+    23: optional map<string, string> parquet_column_encoding
 }
 
 struct THiveTableSink {
