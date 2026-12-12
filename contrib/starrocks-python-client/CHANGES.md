@@ -3,6 +3,7 @@ Version history
 
 **Unreleased**
 
+- Write a bool in table and materialized view `PROPERTIES` and in `ALTER MATERIALIZED VIEW ... SET` as `true` or `false` instead of Python's `True` or `False` (#86806)
 - Fix the `FILES()` storage, unload and format options to write the properties StarRocks reads (by @rad-pat):
   - `AzureBlobStorage` takes `wasb://` and `wasbs://` paths instead of `azure://`, and adds `endpoint`, `storage_account` and `container`.
   - `AzureDataLakeStorage1` takes `adl://` paths and writes `azure.adls1.*` properties. Its `oauth2_client_credential` and `oauth2_client_endpoint` arguments are now `oauth2_credential` and `oauth2_endpoint`; the old names still work but are deprecated.
