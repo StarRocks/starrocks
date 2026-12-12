@@ -977,26 +977,16 @@ class StarrocksSQLApiLib(object):
     def use_database(self, db_name):
         return self.execute_sql("use %s" % db_name)
 
-    def create_iceberg_catalog(self, catalog_name, catalog_type_or_properties):
+    def create_iceberg_catalog(self, catalog_name, catalog_type):
         """
-        Create an iceberg external catalog for SQL tests.
-
-        The preferred form passes a properties dict, mirroring the SQL
-        ``PROPERTIES (...)`` block; the configured object store's credentials
-        are merged in, so a case never writes them:
-
-          create_iceberg_catalog("cat", {"iceberg.catalog.type": "hadoop",
-                                         "iceberg.catalog.warehouse": "..."})
-
-        The legacy string form ("hive" / "hadoop") keeps the older builders
-        that derive their configuration from sr.conf.
+        Create an iceberg external catalog whose configuration comes from
+        sr.conf. Prefer ``create_catalog(name, props)``; this legacy form only
+        keeps the builders that derive the Hive/Hadoop setup from ``[env.oss]``
+        and ``iceberg_*`` test config.
 
         :param catalog_name: catalog name (already ${uuid0}-resolved)
-        :param catalog_type_or_properties: a properties dict, or "hive"/"hadoop"
+        :param catalog_type: "hive" or "hadoop"
         """
-        if isinstance(catalog_type_or_properties, dict):
-            return self._create_iceberg_catalog_from_properties(catalog_name, catalog_type_or_properties)
-        catalog_type = catalog_type_or_properties
         builders = {
             "hive": self._create_iceberg_catalog_hive,
             "hadoop": self._create_iceberg_catalog_hadoop,
@@ -1033,17 +1023,6 @@ class StarrocksSQLApiLib(object):
         sql = "create external catalog %s properties (\n  %s\n)" % (catalog_name, body)
         res = self.execute_sql(sql)
         tools.assert_true(res["status"], "create catalog failed: %s" % res.get("msg"))
-
-    def _create_iceberg_catalog_from_properties(self, catalog_name, properties):
-        """Create a catalog from the case's property dict plus storage credentials."""
-        merged = {"type": "iceberg"}
-        merged.update(properties)
-        body = ",\n  ".join('"%s" = "%s"' % (key, value) for key, value in merged.items())
-        if not any(key.lower().startswith(("aws.", "fs.oss.")) for key in merged):
-            body += ",\n  " + self.storage_props
-        sql = "create external catalog %s properties (\n  %s\n)" % (catalog_name, body)
-        res = self.execute_sql(sql)
-        tools.assert_true(res["status"], "create iceberg catalog failed: %s" % res.get("msg"))
 
     def _create_iceberg_catalog_hive(self, catalog_name):
         """

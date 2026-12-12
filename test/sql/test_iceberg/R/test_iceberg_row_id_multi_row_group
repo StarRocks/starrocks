@@ -1,5 +1,5 @@
 -- name: test_iceberg_row_id_multi_row_group
-function: create_iceberg_catalog("iceberg_rowid_${uuid0}", {"iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_row_id_multi_row_group/${uuid0}/warehouse/"})
+function: create_catalog("iceberg_rowid_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_row_id_multi_row_group/${uuid0}/warehouse/"})
 -- result:
 None
 -- !result
