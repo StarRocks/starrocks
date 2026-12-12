@@ -150,7 +150,9 @@ TEST_F(PersistentIndexSstableTest, test_index_block_restart_interval) {
     std::unique_ptr<sstable::Table> delta;
     ASSERT_OK(sstable::Table::Open(read_options, full_file.get(), full_size, full));
     ASSERT_OK(sstable::Table::Open(read_options, delta_file.get(), delta_size, delta));
-    EXPECT_LT(delta->index_block_memory_usage() * 2, full->index_block_memory_usage());
+    // The index keys are separators shortened to the first byte that differs from the next block, so only part of
+    // each entry is a shared prefix. Expect at least 20% fewer bytes.
+    EXPECT_LT(delta->index_block_memory_usage() * 5, full->index_block_memory_usage() * 4);
 
     // Every key present, plus a key in each gap and past both ends, which must all miss.
     std::vector<std::string> keys;
@@ -230,8 +232,8 @@ TEST_F(PersistentIndexSstableTest, test_index_block_restart_interval_config) {
         CHECK_OK(sst->init(std::move(rf), sstable_pb, cache.get()));
         return sst->index_block_memory_usage();
     };
-    EXPECT_LT(index_block_bytes(16, false) * 2, index_block_bytes(1, false));
-    EXPECT_LT(index_block_bytes(16, true) * 2, index_block_bytes(1, true));
+    EXPECT_LT(index_block_bytes(16, false) * 5, index_block_bytes(1, false) * 4);
+    EXPECT_LT(index_block_bytes(16, true) * 5, index_block_bytes(1, true) * 4);
     // A value below 1 falls back to whole keys.
     EXPECT_EQ(index_block_bytes(0, false), index_block_bytes(1, false));
 }
