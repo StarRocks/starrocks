@@ -74,6 +74,7 @@ set parallel_fragment_exec_instance_num = 16;
 -- !result
 function: create_catalog("hive_sql_test_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 -- result:
+None
 -- !result
 create table t03_${uuid0} (
     col_int int,
