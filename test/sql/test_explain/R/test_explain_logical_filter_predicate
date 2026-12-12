@@ -20,3 +20,18 @@ function: assert_query_contains("EXPLAIN LOGICAL SELECT * FROM (SELECT id, x, su
 -- result:
 None
 -- !result
+CREATE TABLE explain_filter_ts_${uuid0} (id INT NOT NULL, ts DATETIME)
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num' = '1');
+-- result:
+-- !result
+INSERT INTO explain_filter_ts_${uuid0} VALUES (1, '2024-01-01 00:00:00.000001'), (2, '2024-01-01 00:00:00.5');
+-- result:
+-- !result
+function: assert_query_contains("EXPLAIN LOGICAL SELECT * FROM (SELECT id, ts, max(ts) OVER (PARTITION BY id) m FROM explain_filter_ts_${uuid0}) w WHERE m > '2024-01-01 00:00:00.000001'", "- PREDICATE [", "> 2024-01-01 00:00:00.000001]")
+-- result:
+None
+-- !result
+function: assert_query_contains("EXPLAIN LOGICAL SELECT * FROM explain_filter_ts_${uuid0} WHERE ts > '2024-01-01 00:00:00.000001'", "predicate: 2:ts > 2024-01-01 00:00:00.000001")
+-- result:
+None
+-- !result

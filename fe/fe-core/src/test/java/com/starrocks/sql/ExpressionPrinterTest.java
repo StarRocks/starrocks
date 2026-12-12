@@ -29,6 +29,7 @@ import com.starrocks.type.IntegerType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.time.LocalDateTime;
 import java.util.List;
 
 public class ExpressionPrinterTest {
@@ -91,5 +92,20 @@ public class ExpressionPrinterTest {
 
         String plan = new Explain(false, false, "    ", "    ").print(filter, List.of(X, Y));
         Assertions.assertTrue(plan.contains("- PREDICATE [(1:x = 5) = (2:y > 3) AND (1:x > 1 OR 2:y < 2)]"), plan);
+    }
+
+    // Microseconds are zero-padded to six digits: .000001, not a space-padded ".     1".
+    @Test
+    public void testFractionalDatetime() {
+        ConstantOperator micro = ConstantOperator.createDatetime(LocalDateTime.of(2024, 1, 1, 0, 0, 0, 1_000));
+        ConstantOperator half = ConstantOperator.createDatetime(LocalDateTime.of(2024, 1, 1, 0, 0, 0, 500_000_000));
+        ConstantOperator whole = ConstantOperator.createDatetime(LocalDateTime.of(2024, 1, 1, 0, 0, 0));
+
+        Assertions.assertEquals("2024-01-01 00:00:00.000001", print(micro));
+        Assertions.assertEquals("2024-01-01 00:00:00.500000", print(half));
+        Assertions.assertEquals("2024-01-01 00:00:00", print(whole));
+        Assertions.assertEquals("1:x > 2024-01-01 00:00:00.000001", print(BinaryPredicateOperator.gt(X, micro)));
+        // Plan SQL quotes the same text, and it is parsed again.
+        Assertions.assertEquals("'2024-01-01 00:00:00.000001'", new Expr2SQLPrinter<Void>().print(micro));
     }
 }

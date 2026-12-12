@@ -7,3 +7,8 @@ DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'
 INSERT INTO explain_filter_${uuid0} VALUES (1, 5, 4), (2, 10, 3);
 function: assert_query_contains("EXPLAIN LOGICAL SELECT * FROM (SELECT id, x, sum(y) OVER (PARTITION BY id) s FROM explain_filter_${uuid0}) w WHERE (s = 5) = (x > 3)", "- PREDICATE [(", "= 5) = (2:x > 3)]")
 function: assert_query_contains("EXPLAIN LOGICAL SELECT * FROM (SELECT id, x, sum(y) OVER (PARTITION BY id) s FROM explain_filter_${uuid0}) w WHERE s > 1 AND (x > 1 OR s < 2)", "- PREDICATE [", "> 1 AND (2:x > 1 OR ")
+CREATE TABLE explain_filter_ts_${uuid0} (id INT NOT NULL, ts DATETIME)
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num' = '1');
+INSERT INTO explain_filter_ts_${uuid0} VALUES (1, '2024-01-01 00:00:00.000001'), (2, '2024-01-01 00:00:00.5');
+function: assert_query_contains("EXPLAIN LOGICAL SELECT * FROM (SELECT id, ts, max(ts) OVER (PARTITION BY id) m FROM explain_filter_ts_${uuid0}) w WHERE m > '2024-01-01 00:00:00.000001'", "- PREDICATE [", "> 2024-01-01 00:00:00.000001]")
+function: assert_query_contains("EXPLAIN LOGICAL SELECT * FROM explain_filter_ts_${uuid0} WHERE ts > '2024-01-01 00:00:00.000001'", "predicate: 2:ts > 2024-01-01 00:00:00.000001")
