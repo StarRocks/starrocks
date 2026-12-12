@@ -15,6 +15,7 @@
 package com.starrocks.sql.ast.expression;
 
 import com.starrocks.sql.ast.AstVisitor;
+import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.type.StringType;
 import com.starrocks.type.Type;
 
@@ -28,6 +29,12 @@ public class Parameter extends Expr {
 
     public Parameter(int slotId) {
         this.slotId = slotId;
+    }
+
+    public Parameter(int slotId, Expr expr, NodePosition pos) {
+        super(pos);
+        this.slotId = slotId;
+        this.expr = expr;
     }
 
     public Parameter(int slotId, Expr expr) {
@@ -49,7 +56,7 @@ public class Parameter extends Expr {
 
     @Override
     public Expr clone() {
-        return new Parameter(slotId, expr);
+        return new Parameter(slotId, expr, getPos());
     }
 
     @Override
