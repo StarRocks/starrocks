@@ -64,8 +64,10 @@ CONF_mBool(enable_lake_prepared_split_pre_refinement, "true");
 
 // While the remote I/O scheduler is enabled (remote_io_scheduler_enable), a lake query scan opens the segments of all
 // rowsets of a tablet at once on the load segment thread pool, one task per segment, instead of one rowset after
-// another, and builds the rowsets' iterators in parallel. Has no effect while the scheduler is off. Loads, compaction
-// and the other readers keep following enable_load_segment_parallel.
+// another, and builds the rowsets' iterators in parallel. A global late materialization lookup likewise opens the
+// segments of its row locators in parallel on that pool, and starts their read-ahead, before reading them one after
+// another. Has no effect while the scheduler is off. Loads, compaction and the other readers keep following
+// enable_load_segment_parallel.
 CONF_mBool(lake_scan_parallel_segment_open, "true");
 
 // When a query scan reads a tablet's segments one after another (a tablet not split across scan tasks), the next
