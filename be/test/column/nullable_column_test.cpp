@@ -20,8 +20,10 @@
 #include <utility>
 
 #include "base/testutil/parallel_test.h"
+#include "column/array_column.h"
 #include "column/binary_column.h"
 #include "column/fixed_length_column.h"
+#include "column/mysql_row_buffer.h"
 #include "column/sorting/sorting.h"
 
 namespace starrocks {
@@ -464,6 +466,31 @@ PARALLEL_TEST(NullableColumnTest, test_remove_first_n_values) {
     ASSERT_FALSE(column->has_null());
     column->remove_first_n_values(1);
     ASSERT_FALSE(column->has_null());
+}
+
+// NOLINTNEXTLINE
+PARALLEL_TEST(NullableColumnTest, test_binary_row_null_bitmap_after_array) {
+    // Serialize the binary result row (17, [1, -2, 3], NULL).
+    auto number = Int32Column::create();
+    number->append(17);
+    auto array = NullableColumn::create(
+            ArrayColumn::create(NullableColumn::create(Int32Column::create(), NullColumn::create()),
+                                UInt32Column::create()),
+            NullColumn::create());
+    array->append_datum(DatumArray{1, -2, 3});
+    auto text = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
+    text->append_datum({});
+
+    MysqlRowBuffer buf(true);
+    buf.start_binary_row(3);
+    buf.update_field_pos();
+    number->put_mysql_row_buffer(&buf, 0, true);
+    array->put_mysql_row_buffer(&buf, 0, true);
+    text->put_mysql_row_buffer(&buf, 0, true);
+
+    // Byte 0 is the row header. The third column is NULL, so bitmap bit 2 + 2 is set.
+    ASSERT_GE(buf.length(), 2);
+    ASSERT_EQ(0x10, static_cast<uint8_t>(buf.data()[1]));
 }
 
 } // namespace starrocks
