@@ -16,11 +16,13 @@
 
 #include <atomic>
 #include <charconv>
+#include <future>
 #include <set>
 #include <vector>
 
 #include "base/string/string_parser.hpp"
 #include "base/testutil/sync_point.h"
+#include "base/utility/defer_op.h"
 #include "column/chunk.h"
 #include "column/chunk_factory.h"
 #include "column/column_access_path.h"
@@ -30,6 +32,7 @@
 #include "common/config_starlet_fwd.h"
 #include "common/config_storage_fwd.h"
 #include "common/object_pool.h"
+#include "common/thread/threadpool.h"
 #include "compute_env/global_dict/fragment_dict_state.h"
 #include "compute_env/global_dict/parser.h"
 #include "compute_env/query/fragment_runtime_state.h"
@@ -47,9 +50,11 @@
 #include "exprs/expr_factory.h"
 #include "exprs/jsonpath.h"
 #include "fs/fs.h"
+#include "fs/remote_read_context.h"
 #include "platform/key_cache.h"
 #include "runtime/chunk_helper.h"
 #include "runtime/current_thread.h"
+#include "runtime/runtime_env.h"
 #include "runtime/runtime_state.h"
 #include "storage/chunk_helper.h"
 #include "storage/column_predicate_rewriter.h"
@@ -2238,18 +2243,65 @@ StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
         return false;
     }
 
+    // The row counts come from the tablet metadata, which a cold node reads from remote storage: one tablet after
+    // another, that was 70-90 ms for 9 tablets in every first query after a restart. Read them all at once.
+    const size_t num_ranges = scan_ranges.size();
+    std::vector<int64_t> tablet_rows(num_ranges, 0);
+    std::vector<Status> tablet_status(num_ranges);
+    auto load_rows = [&](size_t i) {
+        const auto& internal_scan_range = scan_ranges[i].scan_range.internal_scan_range;
+        auto rows_or = _tablet_manager->get_tablet_num_rows(internal_scan_range.tablet_id,
+                                                            std::stoll(internal_scan_range.version));
+        if (rows_or.ok()) {
+            tablet_rows[i] = static_cast<int64_t>(rows_or.value());
+        } else {
+            tablet_status[i] = rows_or.status();
+        }
+    };
+    {
+        ThreadPool* pool = RuntimeEnv::GetInstance()->load_segment_thread_pool();
+        MemTracker* mem_tracker = CurrentThread::mem_tracker();
+        const RemoteReadContext remote_read = ScopedRemoteReadContext::or_current(RemoteReadContext{});
+        std::vector<std::future<void>> futures;
+        futures.reserve(num_ranges);
+        // The tasks refer to locals of this frame: none may outlive it.
+        DeferOp wait_futures([&futures]() {
+            for (auto& future : futures) {
+                if (future.valid()) {
+                    future.wait();
+                }
+            }
+        });
+        for (size_t i = 1; i < num_ranges; ++i) {
+            auto task = std::make_shared<std::packaged_task<void()>>([&, i, mem_tracker]() {
+                SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(mem_tracker);
+                ScopedRemoteReadContext remote_read_scope(remote_read);
+                load_rows(i);
+            });
+            futures.emplace_back(task->get_future());
+            if (pool == nullptr || !pool->submit_func([task]() { (*task)(); }).ok()) {
+                (*task)();
+            }
+        }
+        if (num_ranges > 0) {
+            load_rows(0);
+        }
+        // get(), not wait(): an exception a task threw is rethrown here, as the serial reads let it through.
+        for (auto& future : futures) {
+            future.get();
+        }
+    }
+
     int64_t num_table_rows = 0;
     int64_t max_tablet_rows = 0;
-    for (const auto& tablet_scan_range : scan_ranges) {
-        const auto& internal_scan_range = tablet_scan_range.scan_range.internal_scan_range;
-        int64_t version = std::stoll(internal_scan_range.version);
-        auto tablet_num_rows_or = _tablet_manager->get_tablet_num_rows(internal_scan_range.tablet_id, version);
-        if (!tablet_num_rows_or.ok()) {
-            return as_lake_meta_version_status(internal_scan_range, version, tablet_num_rows_or.status());
+    for (size_t i = 0; i < num_ranges; ++i) {
+        if (!tablet_status[i].ok()) {
+            const auto& internal_scan_range = scan_ranges[i].scan_range.internal_scan_range;
+            return as_lake_meta_version_status(internal_scan_range, std::stoll(internal_scan_range.version),
+                                               tablet_status[i]);
         }
-        auto tablet_num_rows = tablet_num_rows_or.value();
-        num_table_rows += static_cast<int64_t>(tablet_num_rows);
-        max_tablet_rows = std::max(max_tablet_rows, static_cast<int64_t>(tablet_num_rows));
+        num_table_rows += tablet_rows[i];
+        max_tablet_rows = std::max(max_tablet_rows, tablet_rows[i]);
     }
 
     ASSIGN_OR_RETURN(*splitted_scan_rows, _compute_splitted_scan_rows());
