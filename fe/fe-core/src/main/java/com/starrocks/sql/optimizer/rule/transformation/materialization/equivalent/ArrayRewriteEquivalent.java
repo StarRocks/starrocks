@@ -56,8 +56,8 @@ public class ArrayRewriteEquivalent extends IAggregateRewriteEquivalent {
 
     private static final Map<String, String> MAPPING = ImmutableMap.of(
             COUNT, ARRAY_LENGTH,
-            FunctionSet.MULTI_DISTINCT_COUNT, FunctionSet.ARRAY_LENGTH,
-            FunctionSet.MULTI_DISTINCT_SUM, FunctionSet.ARRAY_SUM,
+            MULTI_DISTINCT_COUNT, ARRAY_LENGTH,
+            MULTI_DISTINCT_SUM, FunctionSet.ARRAY_SUM,
             SUM, FunctionSet.ARRAY_SUM);
 
     @Override
@@ -87,28 +87,24 @@ public class ArrayRewriteEquivalent extends IAggregateRewriteEquivalent {
             COUNT, SUM, ARRAY_AGG
     );
 
+    private static boolean hasSupportedArguments(CallOperator call) {
+        // The MV stores an array for one expression.
+        if (call.getArguments().size() != 1) {
+            return false;
+        }
+        // ARRAY_LENGTH counts NULL elements, which COUNT DISTINCT excludes.
+        String fn = call.getFnName();
+        boolean countsDistinct = MULTI_DISTINCT_COUNT.equalsIgnoreCase(fn)
+                || (COUNT.equalsIgnoreCase(fn) && call.isDistinct());
+        return !countsDistinct || !call.getChild(0).isNullable();
+    }
+
     @Override
     public boolean isSupportPushDownRewrite(CallOperator call) {
         String fn = call.getFnName();
-        // COUNT(DISTINCT x, y, ...) and SUM(DISTINCT x, y, ...) with multiple arguments
-        // cannot be safely rewritten because the MV only stores single-column array_agg_distinct
-        if (call.isDistinct() && call.getArguments().size() > 1) {
-            return false;
-        }
-        // COUNT(DISTINCT x) and MULTI_DISTINCT_COUNT(x) require the column to be non-nullable
-        // because ARRAY_LENGTH counts NULL elements but COUNT(DISTINCT x)/MULTI_DISTINCT_COUNT(x) excludes them
-        if (call.getArguments().size() == 1 && call.getChild(0).isNullable()) {
-            if ((fn.equalsIgnoreCase(COUNT) && call.isDistinct()) || fn.equalsIgnoreCase(MULTI_DISTINCT_COUNT)) {
-                return false;
-            }
-        }
-        if (!call.isDistinct() && SUPPORTED_PUSHDOWN_AGG_FUNCTIONS.contains(fn)) {
-            return true;
-        }
-        if (call.isDistinct() && SUPPORTED_PUSHDOWN_AGG_DISTINCT_FUNCTIONS.contains(fn)) {
-            return true;
-        }
-        return false;
+        return hasSupportedArguments(call)
+                && (call.isDistinct() ? SUPPORTED_PUSHDOWN_AGG_DISTINCT_FUNCTIONS.contains(fn)
+                        : SUPPORTED_PUSHDOWN_AGG_FUNCTIONS.contains(fn));
     }
 
     @Override
@@ -116,43 +112,17 @@ public class ArrayRewriteEquivalent extends IAggregateRewriteEquivalent {
                                   EquivalentShuttleContext shuttleContext,
                                   ColumnRefOperator replace,
                                   ScalarOperator newInput) {
-        ScalarOperator eq = eqContext.getEquivalent();
         CallOperator call = (CallOperator) newInput;
         String fn = call.getFnName();
-        // Reject multi-argument distinct functions since the MV only stores single-column array_agg_distinct
-        if (call.isDistinct() && call.getArguments().size() > 1) {
+        if (!hasSupportedArguments(call) || !call.getChild(0).equals(eqContext.getEquivalent())) {
             return null;
         }
-        // MULTI_DISTINCT_COUNT and MULTI_DISTINCT_SUM with multiple arguments are also rejected
-        // because the MV only stores single-column array_agg_distinct
-        if ((fn.equalsIgnoreCase(MULTI_DISTINCT_COUNT) || fn.equalsIgnoreCase(MULTI_DISTINCT_SUM))
-                && call.getArguments().size() > 1) {
-            return null;
-        }
-        // COUNT(DISTINCT x) and MULTI_DISTINCT_COUNT require the column to be non-nullable because
-        // ARRAY_LENGTH counts NULL elements but COUNT/MULTI_DISTINCT_COUNT excludes them
-        if (call.getArguments().size() == 1 && call.getChild(0).isNullable()) {
-            if ((fn.equalsIgnoreCase(COUNT) && call.isDistinct()) || fn.equalsIgnoreCase(MULTI_DISTINCT_COUNT)) {
-                return null;
-            }
-        }
-        if ((call.isDistinct() && (fn.equalsIgnoreCase(COUNT) || fn.equalsIgnoreCase(SUM)))
-                || fn.equalsIgnoreCase(MULTI_DISTINCT_COUNT) || fn.equalsIgnoreCase(MULTI_DISTINCT_SUM)) {
-            String mapped = MAPPING.get(fn);
-            Preconditions.checkState(mapped != null);
-            ScalarOperator arg0 = call.getChild(0);
-            if (!arg0.equals(eq)) {
-                return null;
-            }
+        if (call.isDistinct() && ARRAY_AGG.equalsIgnoreCase(fn)) {
             return rewriteImpl(shuttleContext, call, replace);
-        } else if (fn.equalsIgnoreCase(ARRAY_AGG)) {
-            if (!call.isDistinct()) {
-                return null;
-            }
-            ScalarOperator arg0 = call.getChild(0);
-            if (!arg0.equals(eq)) {
-                return null;
-            }
+        }
+        if ((call.isDistinct() && (COUNT.equalsIgnoreCase(fn) || SUM.equalsIgnoreCase(fn)))
+                || MULTI_DISTINCT_COUNT.equalsIgnoreCase(fn) || MULTI_DISTINCT_SUM.equalsIgnoreCase(fn)) {
+            Preconditions.checkState(MAPPING.containsKey(fn));
             return rewriteImpl(shuttleContext, call, replace);
         }
         return null;
