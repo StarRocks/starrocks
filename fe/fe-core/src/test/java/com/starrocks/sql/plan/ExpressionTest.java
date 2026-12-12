@@ -65,6 +65,18 @@ public class ExpressionTest extends PlanTestBase {
                 + "  |  <slot 8> : 7: add + 3: v3\n"));
     }
 
+    // Every nested binary arithmetic operand is parenthesized, as MySQL does; the outermost operation is not.
+    @Test
+    public void testExplainKeepsArithmeticGrouping() throws Exception {
+        String sql = "select (v1 + 1) * 2, v1 * 2 + 1, v1 - (v2 - v3), v1 - v2 - v3, v1 + (v2 + v3) from t0";
+        String plan = getFragmentPlan(sql);
+        assertContains(plan, "<slot 4> : (1: v1 + 1) * 2");
+        assertContains(plan, "<slot 5> : (1: v1 * 2) + 1");
+        assertContains(plan, "<slot 6> : 1: v1 - (2: v2 - 3: v3)");
+        assertContains(plan, "<slot 7> : (1: v1 - 2: v2) - 3: v3");
+        assertContains(plan, "<slot 8> : 1: v1 + (2: v2 + 3: v3)");
+    }
+
     // Different select-list items that translate to equal scalar operators share one output column
     // (QueryTransformer.getOrCreateColumnRefOperator). Repeats of one Expr are already merged by ExpressionMapping,
     // so they do not test it.
@@ -779,7 +791,7 @@ public class ExpressionTest extends PlanTestBase {
         plan = getFragmentPlan(sql);
         Assertions.assertTrue(plan.contains("common expressions"));
         Assertions.assertTrue(plan.contains(
-                "array_map(<slot 4> -> CAST(<slot 4> AS BIGINT) + 7: multiply + 7: multiply"));
+                "array_map(<slot 4> -> (CAST(<slot 4> AS BIGINT) + 7: multiply) + 7: multiply"));
 
         // with lambda arguments
         sql = "select array_map(x -> x*2 + x*2, [1,3])";

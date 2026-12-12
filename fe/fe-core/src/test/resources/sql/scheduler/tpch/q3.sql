@@ -171,7 +171,7 @@ PLAN FRAGMENT 1
   |  <slot 10> : 10: o_orderdate
   |  <slot 16> : 16: o_shippriority
   |  <slot 18> : 18: L_ORDERKEY
-  |  <slot 35> : 23: L_EXTENDEDPRICE * 1.0 - 24: L_DISCOUNT
+  |  <slot 35> : 23: L_EXTENDEDPRICE * (1.0 - 24: L_DISCOUNT)
   |  
   10:HASH JOIN
   |  join op: INNER JOIN (BUCKET_SHUFFLE)

@@ -175,7 +175,7 @@ PLAN FRAGMENT 1
   |  <slot 6> : 6: c_acctbal
   |  <slot 8> : 8: c_comment
   |  <slot 36> : 36: n_name
-  |  <slot 39> : 23: L_EXTENDEDPRICE * 1.0 - 24: L_DISCOUNT
+  |  <slot 39> : 23: L_EXTENDEDPRICE * (1.0 - 24: L_DISCOUNT)
   |  
   13:HASH JOIN
   |  join op: INNER JOIN (BROADCAST)

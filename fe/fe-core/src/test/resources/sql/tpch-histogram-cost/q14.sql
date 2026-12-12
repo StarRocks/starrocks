@@ -7,7 +7,7 @@ RESULT SINK
 
 9:Project
 |  output columns:
-|  32 <-> 100.0 * [30: sum, DOUBLE, true] / [31: sum, DOUBLE, true]
+|  32 <-> (100.0 * [30: sum, DOUBLE, true]) / [31: sum, DOUBLE, true]
 |  cardinality: 1
 |  column statistics:
 |  * expr-->[0.0, 12942.348008385745, 0.0, 8.0, 1.0] ESTIMATE

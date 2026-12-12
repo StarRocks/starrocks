@@ -1897,7 +1897,7 @@ public class AggregateTest extends PlanTestBase {
         sql = "select sum(t1c + 1), sum(t1c + 1 + 2), sum(t1d + 1 + 3) from test_all_type";
         plan = getFragmentPlan(sql);
         assertContains(plan, "  2:AGGREGATE (update finalize)\n" +
-                "  |  output: sum(11: expr), sum(18: add + 2), sum(4: t1d + 1 + 3)\n" +
+                "  |  output: sum(11: expr), sum(18: add + 2), sum((4: t1d + 1) + 3)\n" +
                 "  |  group by: \n" +
                 "  |  \n" +
                 "  1:Project\n" +
@@ -2237,13 +2237,14 @@ public class AggregateTest extends PlanTestBase {
         // for each sum(col + 1), should rewrite to sum(col) + count(col) * 1
         assertContains(plan, "  3:Project\n" +
                 "  |  output columns:\n" +
-                "  |  18 <-> [25: sum, BIGINT, true] + [26: count, BIGINT, true] * 1\n" +
-                "  |  19 <-> [27: sum, BIGINT, true] + [28: count, BIGINT, true] * 1\n" +
-                "  |  20 <-> [29: sum, BIGINT, true] + [30: count, BIGINT, true] * 1\n" +
-                "  |  21 <-> [32: sum, DOUBLE, true] + cast([33: count, BIGINT, true] as DOUBLE) * 1.0\n" +
-                "  |  22 <-> [34: sum, DOUBLE, true] + cast([35: count, BIGINT, true] as DOUBLE) * 1.0\n" +
-                "  |  23 <-> [36: sum, BIGINT, true] + [37: count, BIGINT, true] * 1\n" +
-                "  |  24 <-> [38: sum, DECIMAL128(38,2), true] + cast([39: count, BIGINT, true] as DECIMAL128(18,0)) * 1");
+                "  |  18 <-> [25: sum, BIGINT, true] + ([26: count, BIGINT, true] * 1)\n" +
+                "  |  19 <-> [27: sum, BIGINT, true] + ([28: count, BIGINT, true] * 1)\n" +
+                "  |  20 <-> [29: sum, BIGINT, true] + ([30: count, BIGINT, true] * 1)\n" +
+                "  |  21 <-> [32: sum, DOUBLE, true] + (cast([33: count, BIGINT, true] as DOUBLE) * 1.0)\n" +
+                "  |  22 <-> [34: sum, DOUBLE, true] + (cast([35: count, BIGINT, true] as DOUBLE) * 1.0)\n" +
+                "  |  23 <-> [36: sum, BIGINT, true] + ([37: count, BIGINT, true] * 1)\n" +
+                "  |  24 <-> [38: sum, DECIMAL128(38,2), true] + " +
+                "(cast([39: count, BIGINT, true] as DECIMAL128(18,0)) * 1)");
         // if a column can cast to target type safely, we can remove the implicit cast directly.
         // in this case, t1b is SMALLINT,and need to be cast to INT implicitly before calculate sum,
         // after we rewrite sum(add(cast t1b as int), 1),
@@ -2251,7 +2252,7 @@ public class AggregateTest extends PlanTestBase {
         sql = "select sum(t1b+1) from test_all_type";
         plan = getFragmentPlan(sql);
         assertContains(plan, "  2:Project\n" +
-                "  |  <slot 12> : 13: sum + 14: count * 1\n" +
+                "  |  <slot 12> : 13: sum + (14: count * 1)\n" +
                 "  |  \n" +
                 "  1:AGGREGATE (update finalize)\n" +
                 "  |  output: sum(2: t1b), count(2: t1b)\n" +
@@ -2265,7 +2266,7 @@ public class AggregateTest extends PlanTestBase {
         sql = "select sum(t1b+1+1) from test_all_type";
         plan = getFragmentPlan(sql);
         assertContains(plan, "  3:Project\n" +
-                "  |  <slot 12> : 16: sum + 17: count * 1 + 15: count * 1\n" +
+                "  |  <slot 12> : (16: sum + (17: count * 1)) + (15: count * 1)\n" +
                 "  |  \n" +
                 "  2:AGGREGATE (update finalize)\n" +
                 "  |  output: count(2: t1b), count(CAST(2: t1b AS INT) + 1), sum(2: t1b)\n" +
@@ -2280,7 +2281,8 @@ public class AggregateTest extends PlanTestBase {
         sql = "select sum(id_decimal + 1 + 2) from test_all_type";
         plan = getFragmentPlan(sql);
         assertContains(plan, "  3:Project\n" +
-                "  |  <slot 12> : 16: sum + CAST(17: count AS DECIMAL128(18,0)) * 1 + CAST(15: count AS DECIMAL128(18,0)) * 2\n" +
+                "  |  <slot 12> : (16: sum + (CAST(17: count AS DECIMAL128(18,0)) * 1)) + " +
+                "(CAST(15: count AS DECIMAL128(18,0)) * 2)\n" +
                 "  |  \n" +
                 "  2:AGGREGATE (update finalize)\n" +
                 "  |  output: count(10: id_decimal), count(CAST(10: id_decimal AS DECIMAL64(12,2)) + 1), sum(10: id_decimal)\n" +
@@ -2299,8 +2301,8 @@ public class AggregateTest extends PlanTestBase {
         assertContains(plan, "  2:Project\n" +
                 "  |  output columns:\n" +
                 "  |  13 <-> [18: sum, BIGINT, true]\n" +
-                "  |  14 <-> [18: sum, BIGINT, true] + [17: count, BIGINT, true] * 1\n" +
-                "  |  15 <-> [18: sum, BIGINT, true] + [17: count, BIGINT, true] * 2");
+                "  |  14 <-> [18: sum, BIGINT, true] + ([17: count, BIGINT, true] * 1)\n" +
+                "  |  15 <-> [18: sum, BIGINT, true] + ([17: count, BIGINT, true] * 2)");
 
         sql = "select sum(id_decimal), sum(id_decimal+1.0), sum(id_decimal+1.00), sum(id_decimal+1.000), " +
                 "sum(id_decimal+1.000000000000000000) from test_all_type";
@@ -2315,10 +2317,11 @@ public class AggregateTest extends PlanTestBase {
         assertContains(plan, "  2:Project\n" +
                 "  |  output columns:\n" +
                 "  |  15 <-> [20: sum, DECIMAL128(38,2), true]\n" +
-                "  |  16 <-> [20: sum, DECIMAL128(38,2), true] + [28: cast, DECIMAL128(18,0), true] * 1.0\n" +
-                "  |  17 <-> [20: sum, DECIMAL128(38,2), true] + [28: cast, DECIMAL128(18,0), true] * 1.00\n" +
-                "  |  18 <-> [20: sum, DECIMAL128(38,2), true] + [28: cast, DECIMAL128(18,0), true] * 1.000\n" +
-                "  |  19 <-> [20: sum, DECIMAL128(38,2), true] + [28: cast, DECIMAL128(18,0), true] * 1.000000000000000000\n" +
+                "  |  16 <-> [20: sum, DECIMAL128(38,2), true] + ([28: cast, DECIMAL128(18,0), true] * 1.0)\n" +
+                "  |  17 <-> [20: sum, DECIMAL128(38,2), true] + ([28: cast, DECIMAL128(18,0), true] * 1.00)\n" +
+                "  |  18 <-> [20: sum, DECIMAL128(38,2), true] + ([28: cast, DECIMAL128(18,0), true] * 1.000)\n" +
+                "  |  19 <-> [20: sum, DECIMAL128(38,2), true] + " +
+                "([28: cast, DECIMAL128(18,0), true] * 1.000000000000000000)\n" +
                 "  |  common expressions:\n" +
                 "  |  28 <-> cast([21: count, BIGINT, true] as DECIMAL128(18,0))");
 
@@ -2330,7 +2333,7 @@ public class AggregateTest extends PlanTestBase {
                 "  |  12 <-> [12: avg, DOUBLE, true]\n" +
                 "  |  13 <-> [13: max, SMALLINT, true]\n" +
                 "  |  14 <-> [14: sum, BIGINT, true]\n" +
-                "  |  15 <-> [14: sum, BIGINT, true] + [17: count, BIGINT, true] * 1");
+                "  |  15 <-> [14: sum, BIGINT, true] + ([17: count, BIGINT, true] * 1)");
 
         // 4. with group by key
         // if the number of agg function can be reduced after applying this rule, do it
@@ -2340,8 +2343,8 @@ public class AggregateTest extends PlanTestBase {
                 "  |  output columns:\n" +
                 "  |  3 <-> [3: t1c, INT, true]\n" +
                 "  |  13 <-> [18: sum, BIGINT, true]\n" +
-                "  |  14 <-> [18: sum, BIGINT, true] + [17: count, BIGINT, true] * 1\n" +
-                "  |  15 <-> [18: sum, BIGINT, true] + [17: count, BIGINT, true] * 2");
+                "  |  14 <-> [18: sum, BIGINT, true] + ([17: count, BIGINT, true] * 1)\n" +
+                "  |  15 <-> [18: sum, BIGINT, true] + ([17: count, BIGINT, true] * 2)");
         assertContains(plan, "  |  group by: [3: t1c, INT, true]");
         // if the number of agg function cannot be reduced after applying this rule, skip it
         sql = "select t1c, sum(t1b+1),avg(t1b) from test_all_type group by t1c";
@@ -2358,9 +2361,9 @@ public class AggregateTest extends PlanTestBase {
         assertContains(plan, "  2:Project\n" +
                 "  |  output columns:\n" +
                 "  |  3 <-> [3: t1c, INT, true]\n" +
-                "  |  14 <-> [18: sum, BIGINT, true] + [19: count, BIGINT, true] * 1\n" +
+                "  |  14 <-> [18: sum, BIGINT, true] + ([19: count, BIGINT, true] * 1)\n" +
                 "  |  16 <-> [18: sum, BIGINT, true] + 2\n" +
-                "  |  17 <-> [18: sum, BIGINT, true] + [19: count, BIGINT, true] * 2 + 1");
+                "  |  17 <-> ([18: sum, BIGINT, true] + ([19: count, BIGINT, true] * 2)) + 1");
         assertContains(plan, "  |  group by: [3: t1c, INT, true]\n" +
                 "  |  having: [18: sum, BIGINT, true] + [19: count, BIGINT, true] * 1 > 10");
         // 5. agg after join
@@ -2483,7 +2486,7 @@ public class AggregateTest extends PlanTestBase {
                 "  1:Project\n" +
                 "  |  <slot 1> : 1: v4\n" +
                 "  |  <slot 5> : CAST(2: v5 AS LARGEINT)\n" +
-                "  |  <slot 6> : 1: v4 + 2: v5 + 3: v6");
+                "  |  <slot 6> : (1: v4 + 2: v5) + 3: v6");
         // if all group by keys are constant and the query has aggregations
         // we should reserve one key to ensure the correct result
         sql = "select 'a',count(t1b) from test_all_type where t1c>10 group by 'c'";
