@@ -119,6 +119,7 @@ import com.starrocks.sql.optimizer.rule.Rule;
 import com.starrocks.sql.optimizer.rule.RuleType;
 import com.starrocks.sql.optimizer.rule.mv.MVUtils;
 import com.starrocks.sql.optimizer.rule.mv.MaterializedViewWrapper;
+import com.starrocks.sql.optimizer.rule.transformation.SeparateProjectRule;
 import com.starrocks.sql.optimizer.transformer.LogicalPlan;
 import com.starrocks.sql.optimizer.transformer.MVTransformerContext;
 import com.starrocks.sql.optimizer.transformer.RelationTransformer;
@@ -1851,6 +1852,8 @@ public class MvUtils {
                                                  ConnectContext connectContext,
                                                  ColumnRefSet requiredColumns,
                                                  ColumnRefFactory columnRefFactory) {
+        // Expose projection dependencies before pruning columns in rewritten view plans and their lazy fallbacks.
+        logicalTree = new SeparateProjectRule().rewriteImpl(logicalTree);
         OptimizerOptions optimizerOptions = OptimizerOptions.newRuleBaseOpt();
         optimizerOptions.disableRule(RuleType.GP_SINGLE_TABLE_MV_REWRITE);
         optimizerOptions.disableRule(RuleType.GP_MULTI_TABLE_MV_REWRITE);

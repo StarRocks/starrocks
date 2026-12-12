@@ -130,88 +130,109 @@ public class MvRewritePreprocessor {
                 new QueryMaterializationContext() : context.getQueryMaterializationContext();
     }
 
-    public void prepare(OptExpression queryOptExpression) {
-        try (Timer ignored = Tracers.watchScope("MVPreprocess")) {
-            Set<Table> queryTables = MvUtils.getAllTables(queryOptExpression).stream().collect(Collectors.toSet());
-            logMVParams(connectContext, queryTables);
-
-            // use a new context rather than reuse the existed context to avoid cache conflict.
-            try {
-                // 1. get related mvs for all input tables
-                List<MaterializedViewWrapper> relatedMVs =
-                        getRelatedMVs(queryTables, context.getOptimizerOptions().isRuleBased());
-                if (relatedMVs.isEmpty()) {
-                    return;
-                }
-
-                // filter mvs which is set by config: including/excluding mvs
-                List<MaterializedViewWrapper> relatedMVWrappers = getRelatedMVsByConfig(relatedMVs);
-                logMVPrepare(connectContext, "Choose {}/{} mvs after user config", relatedMVWrappers.size(), relatedMVs.size());
-                // add into queryMaterializationContext for later use
-                if (relatedMVWrappers.isEmpty()) {
-                    return;
-                }
-                relatedMVWrappers.forEach(relatedMVWrapper -> {
-                    this.queryMaterializationContext.addRelatedMV(relatedMVWrapper.getMV());
-                });
-
-                // 2. choose best related mvs by user's config or related mv limit
-                List<MaterializedViewWrapper> candidateMVs;
-                try (Timer t1 = Tracers.watchScope("MVChooseCandidates")) {
-                    candidateMVs = chooseBestRelatedMVs(queryTables, relatedMVWrappers, queryOptExpression);
-                }
-                if (candidateMVs.isEmpty()) {
-                    return;
-                }
-
-                // 3. convert to mv with planContext, skip if mv has no valid plan(not SPJG)
-                List<MaterializedViewWrapper> mvWithPlanContexts;
-                try (Timer t2 = Tracers.watchScope("MVGenerateMvPlan")) {
-                    mvWithPlanContexts = getMvWithPlanContext(candidateMVs);
-                }
-                if (mvWithPlanContexts.isEmpty()) {
-                    return;
-                }
-
-                // 4. process related mvs to candidates
-                try (Timer t3 = Tracers.watchScope("MVPrepareRelatedMVs")) {
-                    prepareRelatedMVs(queryTables, mvWithPlanContexts);
-                }
-
-                // To avoid disturbing queries without mv, only initialize materialized view context
-                // when there are candidate mvs.
-                if (CollectionUtils.isNotEmpty(context.getCandidateMvs())) {
-                    // it's safe used in the optimize context here since the query mv context is not shared across the
-                    // connect-context.
-                    connectContext.setQueryMVContext(queryMaterializationContext);
-                    // register queryOptExpression
-                    queryMaterializationContext.registerQueryOptExpression(queryOptExpression);
-                }
-
-                // 5. process relate mvs with views
-                try (Timer t4 = Tracers.watchScope("MVProcessWithView")) {
-                    processPlanWithView(queryMaterializationContext, connectContext, queryOptExpression,
-                            queryColumnRefFactory, requiredColumns);
-                }
-
-                if (queryMaterializationContext.getValidCandidateMVs().size() > 1) {
-                    queryMaterializationContext.setEnableQueryContextCache(true);
-                }
-
-                // record the current MV plan cache stats
-                Tracers.record("MVPlanCacheStats", CachingMvPlanContextBuilder.getMVPlanCacheStats());
-            } catch (Exception e) {
-                try {
-                    List<String> tableNames = queryTables.stream().map(Table::getName).collect(Collectors.toList());
-                    logMVPrepare(connectContext, "Prepare query tables {} for mv failed:{}",
-                            tableNames, DebugUtil.getStackTrace(e));
-                    LOG.warn("Prepare query tables {} for mv failed", tableNames, e);
-                } catch (Throwable traceLogException) {
-                    // ignore all exception in mv rewrite prepare
-                    LOG.warn("Failed to log mv rewrite prepare exception: {}",
-                            DebugUtil.getStackTrace(traceLogException));
-                }
+    /**
+     * Register the original query's related MVs before text matching; returns an empty list if none are eligible.
+     */
+    public List<MaterializedViewWrapper> registerRelatedMVs(OptExpression queryOptExpression) {
+        Set<Table> queryTables = MvUtils.getAllTables(queryOptExpression).stream().collect(Collectors.toSet());
+        logMVParams(connectContext, queryTables);
+        // use a new context rather than reuse the existed context to avoid cache conflict.
+        try {
+            // 1. get related mvs for all input tables
+            List<MaterializedViewWrapper> relatedMVs =
+                    getRelatedMVs(queryTables, context.getOptimizerOptions().isRuleBased());
+            // filter mvs which is set by config: including/excluding mvs
+            List<MaterializedViewWrapper> relatedMVWrappers = getRelatedMVsByConfig(relatedMVs);
+            logMVPrepare(connectContext, "Choose {}/{} mvs after user config", relatedMVWrappers.size(), relatedMVs.size());
+            // add into queryMaterializationContext for later use
+            if (relatedMVWrappers.isEmpty()) {
+                return Collections.emptyList();
             }
+            relatedMVWrappers.forEach(relatedMVWrapper -> {
+                queryMaterializationContext.addRelatedMV(relatedMVWrapper.getMV());
+            });
+            return relatedMVWrappers;
+        } catch (Exception e) {
+            logPreparationFailure(queryTables, e);
+            return Collections.emptyList();
+        }
+    }
+
+    /**
+     * Prepare structural candidates from the original query before text matching.
+     */
+    public void prepareCandidates(OptExpression originalQueryPlan, List<MaterializedViewWrapper> relatedMVs) {
+        try (Timer ignored = Tracers.watchScope("MVPreprocess")) {
+            Set<Table> queryTables = MvUtils.getAllTables(originalQueryPlan).stream().collect(Collectors.toSet());
+            try {
+                prepareCandidates(originalQueryPlan, queryTables, relatedMVs);
+            } catch (Exception e) {
+                logPreparationFailure(queryTables, e);
+            }
+        }
+    }
+
+    private void prepareCandidates(OptExpression queryOptExpression, Set<Table> queryTables,
+                                   List<MaterializedViewWrapper> relatedMVs) {
+        if (relatedMVs.isEmpty()) {
+            return;
+        }
+        // 2. choose best related mvs by user's config or related mv limit
+        List<MaterializedViewWrapper> candidateMVs;
+        try (Timer ignored = Tracers.watchScope("MVChooseCandidates")) {
+            candidateMVs = chooseBestRelatedMVs(queryTables, relatedMVs, queryOptExpression);
+        }
+        if (candidateMVs.isEmpty()) {
+            return;
+        }
+
+        // 3. convert to mv with planContext, skip if mv has no valid plan(not SPJG)
+        List<MaterializedViewWrapper> mvWithPlanContexts;
+        try (Timer ignored = Tracers.watchScope("MVGenerateMvPlan")) {
+            mvWithPlanContexts = getMvWithPlanContext(candidateMVs);
+        }
+        if (mvWithPlanContexts.isEmpty()) {
+            return;
+        }
+
+        // 4. process related mvs to candidates
+        try (Timer ignored = Tracers.watchScope("MVPrepareRelatedMVs")) {
+            prepareRelatedMVs(queryTables, mvWithPlanContexts);
+        }
+        // To avoid disturbing queries without mv, only initialize materialized view context
+        // when there are candidate mvs.
+        if (CollectionUtils.isNotEmpty(context.getCandidateMvs())) {
+            // it's safe used in the optimize context here since the query mv context is not shared across the
+            // connect-context.
+            connectContext.setQueryMVContext(queryMaterializationContext);
+            // register queryOptExpression
+            queryMaterializationContext.registerQueryOptExpression(queryOptExpression);
+        }
+        if (queryMaterializationContext.getValidCandidateMVs().size() > 1) {
+            queryMaterializationContext.setEnableQueryContextCache(true);
+        }
+    }
+
+    public void prepareViewPlan(OptExpression queryOptExpression) {
+        // 5. process relate mvs with views
+        try (Timer ignored = Tracers.watchScope("MVProcessWithView")) {
+            processPlanWithView(queryMaterializationContext, connectContext, queryOptExpression,
+                    queryColumnRefFactory, requiredColumns);
+            // record the current MV plan cache stats
+            Tracers.record("MVPlanCacheStats", CachingMvPlanContextBuilder.getMVPlanCacheStats());
+        } catch (Exception e) {
+            logPreparationFailure(MvUtils.getAllTables(queryOptExpression).stream().collect(Collectors.toSet()), e);
+        }
+    }
+
+    private void logPreparationFailure(Set<Table> queryTables, Exception e) {
+        try {
+            List<String> tableNames = queryTables.stream().map(Table::getName).collect(Collectors.toList());
+            logMVPrepare(connectContext, "Prepare query tables {} for mv failed:{}", tableNames, DebugUtil.getStackTrace(e));
+            LOG.warn("Prepare query tables {} for mv failed", tableNames, e);
+        } catch (Throwable traceLogException) {
+            // ignore all exception in mv rewrite prepare
+            LOG.warn("Failed to log mv rewrite prepare exception: {}", DebugUtil.getStackTrace(traceLogException));
         }
     }
 
