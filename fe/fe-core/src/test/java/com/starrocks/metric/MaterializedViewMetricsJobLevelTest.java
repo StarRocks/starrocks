@@ -264,8 +264,6 @@ public class MaterializedViewMetricsJobLevelTest extends MVTestBase {
             starRocksAssert.dropTable("mjl_reject_t1");
         }
     }
-<<<<<<< HEAD
-=======
 
     /** A CANCEL REFRESH landing after a batch's insert reports the cancel, not a scheduling failure. */
     @Test
@@ -309,51 +307,4 @@ public class MaterializedViewMetricsJobLevelTest extends MVTestBase {
             starRocksAssert.dropTable("mjl_kill_t1");
         }
     }
-
-    @Test
-    public void zeroJobProcessStartTimeSkipsDurationMetric() throws Exception {
-        assertInvalidJobProcessStartTimeSkipsDuration("mjl_zero_t1", "mjl_zero_mv1", "0");
-    }
-
-    @Test
-    public void nonNumericJobProcessStartTimeSkipsDurationMetric() throws Exception {
-        assertInvalidJobProcessStartTimeSkipsDuration("mjl_nan_t1", "mjl_nan_mv1", "not-a-number");
-    }
-
-    private void assertInvalidJobProcessStartTimeSkipsDuration(String table, String mvName, String raw)
-            throws Exception {
-        String partitionTable = "CREATE TABLE " + table + " (dt date, v int)\n" +
-                "PARTITION BY date_trunc('day', dt)";
-        starRocksAssert.withTable(partitionTable);
-        addRangePartition(table, "p1", "2024-04-01", "2024-04-02");
-
-        String mvSql = "CREATE MATERIALIZED VIEW " + mvName + " " +
-                "PARTITION BY date_trunc('day', dt) " +
-                "REFRESH DEFERRED MANUAL " +
-                "PROPERTIES (\"partition_refresh_number\"=\"-1\") " +
-                "AS SELECT dt, sum(v) FROM " + table + " GROUP BY dt";
-        starRocksAssert.withMaterializedView(mvSql);
-        executeInsertSql("insert into " + table + " partition(p1) values('2024-04-01', 1)");
-
-        try {
-            MaterializedView mv = getMv("test", mvName);
-            TaskRun taskRun = buildMVTaskRun(mv, "test");
-            taskRun.getProperties().put(TaskRun.MV_REFRESH_JOB_PROCESS_START_TIME, raw);
-            initAndExecuteTaskRun(taskRun);
-
-            IMaterializedViewMetricsEntity iEntity =
-                    MaterializedViewMetricsRegistry.getInstance().getMetricsEntity(mv.getMvId());
-            Assertions.assertInstanceOf(MaterializedViewMetricsEntity.class, iEntity);
-            MaterializedViewMetricsEntity metrics = (MaterializedViewMetricsEntity) iEntity;
-
-            Assertions.assertEquals(1, metrics.counterRefreshJobSuccessTotal.getValue(),
-                    "invalid duration property must not skip the job-success counter");
-            Assertions.assertEquals(0, metrics.histRefreshJobDuration.getCount(),
-                    "invalid " + TaskRun.MV_REFRESH_JOB_PROCESS_START_TIME + " must skip the duration sample");
-        } finally {
-            starRocksAssert.dropMaterializedView(mvName);
-            starRocksAssert.dropTable(table);
-        }
-    }
->>>>>>> 2a3bb47 ([BugFix] Report a cancelled batched MV refresh as cancelled, not as an unscheduled batch (#86647))
 }
