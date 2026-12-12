@@ -49,3 +49,34 @@ CLEANUP {
   drop database if exists paimon_xfe_recreate_${paimon_ddl_warehouse_id}.db_${paimon_ddl_warehouse_id};
   drop catalog if exists paimon_xfe_recreate_${paimon_ddl_warehouse_id};
 } END CLEANUP
+
+-- name: test_paimon_delete_visible_on_other_fe @multi_fe
+function: create_paimon_ddl_catalog("paimon_xfe_del_${uuid0}", "${uuid0}")
+create database paimon_xfe_del_${uuid0}.db_${uuid0};
+set catalog paimon_xfe_del_${uuid0};
+use db_${uuid0};
+create table t (id bigint not null, p varchar(32) not null, value varchar(64)) primary key(id, p) partition by(p) properties ('bucket'='2', 'bucket-key'='id', 'file.format'='parquet');
+insert into t values (1, 'a', 'one'), (2, 'a', 'two'), (3, 'b', 'three'), (4, 'c', 'four');
+other_fe: sync;
+other_fe: select count(*) from t;
+-- row-level delete on leader is visible immediately on other_fe without manual refresh
+delete from t where p = 'a' and id = 2;
+other_fe: [ORDER]select id, p, value from t order by id;
+-- partition metadata delete forwarded from other_fe invalidates both FEs' caches
+other_fe: delete from t where p = 'b';
+[ORDER]select id, p, value from t order by id;
+other_fe: [ORDER]select id, p, value from t order by id;
+-- whole-table metadata delete forwarded from other_fe
+other_fe: delete from t;
+select count(*) from t;
+other_fe: select count(*) from t;
+drop table t;
+set catalog default_catalog;
+drop database paimon_xfe_del_${uuid0}.db_${uuid0};
+drop catalog paimon_xfe_del_${uuid0};
+CLEANUP {
+  set catalog default_catalog;
+  drop table if exists paimon_xfe_del_${paimon_ddl_warehouse_id}.db_${paimon_ddl_warehouse_id}.t;
+  drop database if exists paimon_xfe_del_${paimon_ddl_warehouse_id}.db_${paimon_ddl_warehouse_id};
+  drop catalog if exists paimon_xfe_del_${paimon_ddl_warehouse_id};
+} END CLEANUP
