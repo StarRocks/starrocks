@@ -448,7 +448,12 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String SKEW_JOIN_OPTIMIZE_USE_MCV_COUNT = "skew_join_use_mcv_count";
     public static final String SKEW_JOIN_DATA_SKEW_THRESHOLD = "skew_join_data_skew_threshold";
     public static final String SKEW_JOIN_MAX_OTHER_SIDE_OVERLAP_ROW_COUNT = "skew_join_max_other_side_overlap_row_count";
+<<<<<<< HEAD
     public static final String ENABLE_SKEW_DETECT_WITH_INACCURATE_STATS = "enable_skew_detect_with_inaccurate_stats";
+=======
+    public static final String SKEW_JOIN_MCV_SINGLE_THRESHOLD = "skew_join_mcv_single_threshold";
+    public static final String SKEW_JOIN_MCV_MIN_INPUT_ROWS = "skew_join_mcv_min_input_rows";
+>>>>>>> e5c84ce ([Enhancement] Add guard to avoid row explosion in skew join rewrite (#72918))
 
     public static final String CHOOSE_EXECUTE_INSTANCES_MODE = "choose_execute_instances_mode";
 
@@ -2727,6 +2732,13 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     // With the default value of `skewJoinRandRange` = 1000, an overlap of 1M leads to 1Bn rows.
     @VarAttr(name = SKEW_JOIN_MAX_OTHER_SIDE_OVERLAP_ROW_COUNT, flag = VariableMgr.INVISIBLE)
     private long skewJoinMaxOtherSideOverlapRowCount = 1_000_000;
+<<<<<<< HEAD
+=======
+
+    // A single MCV value must exceed this total-domain ratio to be considered as a skew value candidate.
+    @VarAttr(name = SKEW_JOIN_MCV_SINGLE_THRESHOLD, flag = VariableMgr.INVISIBLE)
+    private double skewJoinMcvSingleThreshold = 0.1;
+>>>>>>> e5c84ce ([Enhancement] Add guard to avoid row explosion in skew join rewrite (#72918))
 
     // When enabled, skew detection proceeds even when table row count is marked as potentially inaccurate (isTableRowCountMayInaccurate).
     // This allows rules consuming skew info (joins, aggregations, window functions) to fire based on
@@ -5197,6 +5209,17 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public long getSkewJoinMaxOtherSideOverlapRowCount() {
         return skewJoinMaxOtherSideOverlapRowCount;
+<<<<<<< HEAD
+=======
+    }
+
+    public void setSkewJoinMaxOtherSideOverlapRowCount(long skewJoinMaxOtherSideOverlapRowCount) {
+        this.skewJoinMaxOtherSideOverlapRowCount = skewJoinMaxOtherSideOverlapRowCount;
+    }
+
+    public double getSkewJoinMcvSingleThreshold() {
+        return skewJoinMcvSingleThreshold;
+>>>>>>> e5c84ce ([Enhancement] Add guard to avoid row explosion in skew join rewrite (#72918))
     }
 
     public void setSkewJoinMaxOtherSideOverlapRowCount(long skewJoinMaxOtherSideOverlapRowCount) {
