@@ -207,11 +207,13 @@ TEST_F(PersistentIndexSstableTest, test_index_block_restart_interval_config) {
     }
     std::vector<Slice> slices(keys.begin(), keys.end());
     std::unique_ptr<Cache> cache(new_lru_cache(100));
+    int file_seq = 0;
     auto index_block_bytes = [&](int restart_interval, bool tombstone) {
         const int32_t old = config::pk_index_sstable_index_block_restart_interval;
         config::pk_index_sstable_index_block_restart_interval = restart_interval;
         DeferOp restore([&]() { config::pk_index_sstable_index_block_restart_interval = old; });
-        const std::string filename = fmt::format("restart_config_{}_{}.sst", restart_interval, tombstone);
+        const std::string filename =
+                fmt::format("restart_config_{}_{}_{}.sst", restart_interval, tombstone, file_seq++);
         ASSIGN_OR_ABORT(auto wf, fs::new_writable_file(lake::join_path(kTestDir, filename)));
         uint64_t filesize = 0;
         PersistentIndexSstableRangePB range_pb;
