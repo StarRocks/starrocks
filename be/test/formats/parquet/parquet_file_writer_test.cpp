@@ -1105,8 +1105,8 @@ TEST_F(ParquetFileWriterTest, TestDisableDictionaryOnIntColumn) {
     bool has_dict_encoding = false;
     bool has_plain_encoding = false;
     for (auto encoding : column_chunk->encodings()) {
-        has_dict_encoding |= encoding == ::parquet::Encoding::RLE_DICTIONARY ||
-                             encoding == ::parquet::Encoding::PLAIN_DICTIONARY;
+        has_dict_encoding |=
+                encoding == ::parquet::Encoding::RLE_DICTIONARY || encoding == ::parquet::Encoding::PLAIN_DICTIONARY;
         has_plain_encoding |= encoding == ::parquet::Encoding::PLAIN;
     }
     EXPECT_FALSE(has_dict_encoding);
