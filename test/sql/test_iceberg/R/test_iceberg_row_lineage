@@ -1,17 +1,12 @@
 -- name: test_iceberg_v3_row_lineage_read
-shell: ossutil64 mkdir oss://${oss_bucket}/test_catalog/test_iceberg_row_lineage/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_catalog/test_iceberg_row_lineage/${uuid0} > /dev/null
 -- result:
 0
 
 -- !result
-create external catalog `iceberg_rl_${uuid0}`
-properties (
-"type"  =  "iceberg",
-"iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="oss://${oss_bucket}/test_catalog/test_iceberg_row_lineage/${uuid0}",
-"aws.s3.access_key" = "${oss_ak}","aws.s3.secret_key" = "${oss_sk}","aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("iceberg_rl_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_catalog/test_iceberg_row_lineage/${uuid0}"})
 -- result:
+None
 -- !result
 create database iceberg_rl_${uuid0}.iceberg_rl_db_${uuid0};
 -- result:
@@ -54,25 +49,20 @@ drop database iceberg_rl_${uuid0}.iceberg_rl_db_${uuid0};
 drop catalog iceberg_rl_${uuid0};
 -- result:
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_catalog/test_iceberg_row_lineage/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_catalog/test_iceberg_row_lineage/${uuid0} >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 
 -- !result
 -- name: test_iceberg_v3_row_lineage_write_insert
-shell: ossutil64 mkdir oss://${oss_bucket}/test_catalog/test_iceberg_row_lineage_write/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_catalog/test_iceberg_row_lineage_write/${uuid0} > /dev/null
 -- result:
 0
 
 -- !result
-create external catalog `iceberg_rl_w_${uuid0}`
-properties (
-"type"  =  "iceberg",
-"iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="oss://${oss_bucket}/test_catalog/test_iceberg_row_lineage_write/${uuid0}",
-"aws.s3.access_key" = "${oss_ak}","aws.s3.secret_key" = "${oss_sk}","aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("iceberg_rl_w_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_catalog/test_iceberg_row_lineage_write/${uuid0}"})
 -- result:
+None
 -- !result
 create database iceberg_rl_w_${uuid0}.iceberg_rl_w_db_${uuid0};
 -- result:
@@ -118,25 +108,20 @@ drop database iceberg_rl_w_${uuid0}.iceberg_rl_w_db_${uuid0};
 drop catalog iceberg_rl_w_${uuid0};
 -- result:
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_catalog/test_iceberg_row_lineage_write/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_catalog/test_iceberg_row_lineage_write/${uuid0} >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 
 -- !result
 -- name: test_iceberg_v3_row_lineage_write_insert_select
-shell: ossutil64 mkdir oss://${oss_bucket}/test_catalog/test_iceberg_row_lineage_ins_sel/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_catalog/test_iceberg_row_lineage_ins_sel/${uuid0} > /dev/null
 -- result:
 0
 
 -- !result
-create external catalog `iceberg_rl_ins_sel_${uuid0}`
-properties (
-"type"  =  "iceberg",
-"iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="oss://${oss_bucket}/test_catalog/test_iceberg_row_lineage_ins_sel/${uuid0}",
-"aws.s3.access_key" = "${oss_ak}","aws.s3.secret_key" = "${oss_sk}","aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("iceberg_rl_ins_sel_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_catalog/test_iceberg_row_lineage_ins_sel/${uuid0}"})
 -- result:
+None
 -- !result
 create database iceberg_rl_ins_sel_${uuid0}.iceberg_rl_ins_sel_db_${uuid0};
 -- result:
@@ -181,25 +166,20 @@ drop database iceberg_rl_ins_sel_${uuid0}.iceberg_rl_ins_sel_db_${uuid0};
 drop catalog iceberg_rl_ins_sel_${uuid0};
 -- result:
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_catalog/test_iceberg_row_lineage_ins_sel/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_catalog/test_iceberg_row_lineage_ins_sel/${uuid0} >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 
 -- !result
 -- name: test_iceberg_v3_row_lineage_predicate_pushdown
-shell: ossutil64 mkdir oss://${oss_bucket}/test_catalog/test_iceberg_row_lineage_pred/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_catalog/test_iceberg_row_lineage_pred/${uuid0} > /dev/null
 -- result:
 0
 
 -- !result
-create external catalog `iceberg_rl_pred_${uuid0}`
-properties (
-"type"  =  "iceberg",
-"iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="oss://${oss_bucket}/test_catalog/test_iceberg_row_lineage_pred/${uuid0}",
-"aws.s3.access_key" = "${oss_ak}","aws.s3.secret_key" = "${oss_sk}","aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("iceberg_rl_pred_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_catalog/test_iceberg_row_lineage_pred/${uuid0}"})
 -- result:
+None
 -- !result
 create database iceberg_rl_pred_${uuid0}.iceberg_rl_pred_db_${uuid0};
 -- result:
@@ -239,25 +219,20 @@ drop database iceberg_rl_pred_${uuid0}.iceberg_rl_pred_db_${uuid0};
 drop catalog iceberg_rl_pred_${uuid0};
 -- result:
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_catalog/test_iceberg_row_lineage_pred/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_catalog/test_iceberg_row_lineage_pred/${uuid0} >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 
 -- !result
 -- name: test_iceberg_v2_vs_v3_row_lineage
-shell: ossutil64 mkdir oss://${oss_bucket}/test_catalog/test_iceberg_v2_v3/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_catalog/test_iceberg_v2_v3/${uuid0} > /dev/null
 -- result:
 0
 
 -- !result
-create external catalog `iceberg_v2v3_${uuid0}`
-properties (
-"type"  =  "iceberg",
-"iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="oss://${oss_bucket}/test_catalog/test_iceberg_v2_v3/${uuid0}",
-"aws.s3.access_key" = "${oss_ak}","aws.s3.secret_key" = "${oss_sk}","aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("iceberg_v2v3_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_catalog/test_iceberg_v2_v3/${uuid0}"})
 -- result:
+None
 -- !result
 create database iceberg_v2v3_${uuid0}.iceberg_v2v3_db_${uuid0};
 -- result:
@@ -304,25 +279,20 @@ drop database iceberg_v2v3_${uuid0}.iceberg_v2v3_db_${uuid0};
 drop catalog iceberg_v2v3_${uuid0};
 -- result:
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_catalog/test_iceberg_v2_v3/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_catalog/test_iceberg_v2_v3/${uuid0} >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 
 -- !result
 -- name: test_iceberg_v3_row_lineage_compaction
-shell: ossutil64 mkdir oss://${oss_bucket}/test_catalog/test_iceberg_row_lineage_compact/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_catalog/test_iceberg_row_lineage_compact/${uuid0} > /dev/null
 -- result:
 0
 
 -- !result
-create external catalog `iceberg_rl_compact_${uuid0}`
-properties (
-"type"  =  "iceberg",
-"iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="oss://${oss_bucket}/test_catalog/test_iceberg_row_lineage_compact/${uuid0}",
-"aws.s3.access_key" = "${oss_ak}","aws.s3.secret_key" = "${oss_sk}","aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("iceberg_rl_compact_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_catalog/test_iceberg_row_lineage_compact/${uuid0}"})
 -- result:
+None
 -- !result
 create database iceberg_rl_compact_${uuid0}.iceberg_rl_compact_db_${uuid0};
 -- result:
@@ -427,7 +397,7 @@ drop database iceberg_rl_compact_${uuid0}.iceberg_rl_compact_db_${uuid0};
 drop catalog iceberg_rl_compact_${uuid0};
 -- result:
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_catalog/test_iceberg_row_lineage_compact/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_catalog/test_iceberg_row_lineage_compact/${uuid0} >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 

@@ -1,12 +1,6 @@
 -- name: test_external_histogram_batch_insert @sequential
 
-CREATE EXTERNAL CATALOG analyze_hive_batch_${uuid0} PROPERTIES (
-    'type' = 'hive',
-    'hive.metastore.uris' = '${hive_metastore_uris}',
-    'aws.s3.access_key' = '${oss_ak}',
-    'aws.s3.secret_key' = '${oss_sk}',
-    'aws.s3.endpoint' = '${oss_endpoint}'
-);
+function: create_catalog("analyze_hive_batch_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 
 -- All three rows fit in one external histogram statistics INSERT. Keeping one MCV leaves
 -- another distinct date/int value for the real histogram() bucket aggregate.

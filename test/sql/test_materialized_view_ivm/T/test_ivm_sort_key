@@ -1,11 +1,5 @@
 -- name: test_ivm_sort_key
-create external catalog ivm_ice_${uuid0}
-properties
-(
-    "type" = "iceberg",
-    "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}"
-);
+function: create_catalog("ivm_ice_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 set catalog ivm_ice_${uuid0};
 create database ivm_ice_db_${uuid0};
 use ivm_ice_db_${uuid0};

@@ -1,13 +1,9 @@
 -- name: test_iceberg_variant_virtual_column_no_field_id
-create external catalog iceberg_variant_no_field_id_${uuid0}
-PROPERTIES (
-    "type"="iceberg",
-    "iceberg.catalog.type"="hadoop",
-    "iceberg.catalog.warehouse"="oss://${oss_bucket}/test_iceberg_variant_virtual_column_no_field_id/${uuid0}/warehouse/"
-);
+function: create_catalog("iceberg_variant_no_field_id_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_virtual_column_no_field_id/${uuid0}/warehouse/"})
 -- result:
+None
 -- !result
-shell: ossutil64 mkdir oss://${oss_bucket}/test_iceberg_variant_virtual_column_no_field_id/${uuid0}/warehouse/db_${uuid0} > /dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_variant_virtual_column_no_field_id/${uuid0}/warehouse/db_${uuid0} > /dev/null
 -- result:
 0
 
@@ -18,12 +14,12 @@ use iceberg_variant_no_field_id_${uuid0}.db_${uuid0};
 CREATE TABLE t_nested (id BIGINT, data VARIANT) properties('format-version' = '3');
 -- result:
 -- !result
-shell: ossutil64 cp ../be/test/formats/parquet/test_data/variant_shredding_nested_residual.parquet oss://${oss_bucket}/test_iceberg_variant_virtual_column_no_field_id/${uuid0}/data/nested.parquet > /dev/null
+shell: ${storage_cli} cp ../be/test/formats/parquet/test_data/variant_shredding_nested_residual.parquet ${storage_root}/test_iceberg_variant_virtual_column_no_field_id/${uuid0}/data/nested.parquet > /dev/null
 -- result:
 0
 
 -- !result
-alter table t_nested execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_virtual_column_no_field_id/${uuid0}/data/nested.parquet', file_format='parquet');
+alter table t_nested execute add_files(location='${storage_root}/test_iceberg_variant_virtual_column_no_field_id/${uuid0}/data/nested.parquet', file_format='parquet');
 -- result:
 -- !result
 set cbo_variant_path_rewrite = true;
@@ -92,7 +88,7 @@ drop database db_${uuid0};
 drop catalog iceberg_variant_no_field_id_${uuid0};
 -- result:
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_variant_virtual_column_no_field_id/${uuid0}/ > /dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_variant_virtual_column_no_field_id/${uuid0}/ > /dev/null
 -- result:
 0
 

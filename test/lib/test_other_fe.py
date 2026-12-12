@@ -26,9 +26,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from nose.plugins.skip import SkipTest  # noqa: E402
-
-from lib import CLEANUP_FLAG, CONCURRENCY_FLAG, LOOP_FLAG  # noqa: E402
+from lib import CLEANUP_FLAG, CONCURRENCY_FLAG, LOOP_FLAG, check_multi_fe_case  # noqa: E402
 from lib import sr_sql_lib  # noqa: E402
 from lib.sr_sql_lib import StarrocksSQLApiLib, statements_use_other_fe  # noqa: E402
 
@@ -62,7 +60,6 @@ class FakeLib(StarrocksSQLApiLib):
         self.mysql_user, self.mysql_password = "root", ""
         self.other_fe_lib = None
         self.other_fe_endpoint = None
-        self.other_fe_skipped = False
         self._other_fe_session = None
         self.frontends = frontends
         self.processlist = processlist
@@ -94,7 +91,12 @@ class PickOtherFeTest(unittest.TestCase):
     def connect(self, lib):
         with mock.patch.object(sr_sql_lib, "MysqlLib") as mysql_lib, mock.patch.object(sr_sql_lib, "self_print"):
             self.mysql_lib = mysql_lib
-            lib.connect_other_fe()
+            try:
+                lib.connect_other_fe()
+            except unittest.SkipTest as e:
+                # unittest would report the test itself as skipped, not failed
+                self.fail("connect_other_fe skipped the case: %s" % e)
+            self.printed = " ".join(str(c[0][0]) for c in sr_sql_lib.self_print.call_args_list)
         return mysql_lib.return_value.connect.call_args[0][0] if lib.other_fe_lib else None
 
     def test_columns_are_read_by_name(self):
@@ -174,12 +176,14 @@ class PickOtherFeTest(unittest.TestCase):
         lib = FakeLib([fe("127.0.0.1", "LEADER"), fe("10.0.0.2", "OBSERVER")], host="localhost")
         self.assertEqual("10.0.0.2", self.connect(lib)["host"])
 
-    def test_single_fe_skips(self):
+    def test_single_fe_runs_on_the_case_fe(self):
+        # The case and its R file are still checked; the log says nothing was checked across FEs.
         lib = FakeLib([fe("10.0.0.1", "LEADER")])
-        with self.assertRaises(SkipTest):
-            self.connect(lib)
-        self.assertTrue(lib.other_fe_skipped)
-        self.assertIsNone(lib.other_fe_lib)
+        self.assertEqual({"host": "10.0.0.1", "port": "9030", "user": "root", "password": ""}, self.connect(lib))
+        self.assertIsNot(lib.mysql_lib, lib.other_fe_lib)
+        self.assertEqual(name_of("10.0.0.1"), lib.other_fe_endpoint["name"])
+        self.assertIn("none: the cluster has one FE", self.printed)
+        self.assertIn("check nothing across FEs", self.printed)
 
     def test_case_connection_on_another_fe_than_its_address_is_excluded(self):
         # [cluster] gives the leader's address but the case's connection reaches the observer: the
@@ -194,12 +198,12 @@ class PickOtherFeTest(unittest.TestCase):
             self.connect(lib)
         self.mysql_lib.assert_not_called()
 
-    def test_single_fe_registered_under_another_address_skips(self):
+    def test_single_fe_registered_under_another_address_runs_on_the_case_fe(self):
         # e.g. an all-in-one container: the FE registers as 127.0.0.1, the case connects to the container IP
-        lib = FakeLib([fe("127.0.0.1", "LEADER")], host="10.0.0.31")
-        with self.assertRaises(SkipTest):
-            self.connect(lib)
-        self.assertIsNone(lib.other_fe_lib)
+        lib = FakeLib([fe("127.0.0.1", "LEADER")], host="10.0.0.31", case_on=name_of("127.0.0.1"),
+                      processlist=[(name_of("127.0.0.1"), 7, "Query", "show processlist")])
+        self.assertEqual("10.0.0.31", self.connect(lib)["host"])
+        self.assertEqual(name_of("127.0.0.1"), lib.other_fe_endpoint["name"])
 
     def test_case_behind_an_unlisted_address_is_found_by_its_connection(self):
         # e.g. a VIP in front of the leader
@@ -228,29 +232,57 @@ class PickOtherFeTest(unittest.TestCase):
         self.assertEqual(name_of("10.0.0.2"), lib.other_fe_endpoint["name"])
         self.assertEqual([], [sql for sql, used in lib.calls if used is arrow])
 
-    def test_fes_sharing_the_case_fe_address_skip(self):
+    def test_fes_sharing_the_case_fe_address_run_on_the_case_fe(self):
         # SHOW FRONTENDS gives the FEs on the connected FE's host that FE's query port.
         lib = FakeLib([fe("10.0.0.1", "LEADER"), fe("10.0.0.1", "OBSERVER", name="10.0.0.1_9010_2")],
                       case_on=name_of("10.0.0.1"))
-        with self.assertRaisesRegex(SkipTest, "sharing an IP"):
+        self.assertEqual("10.0.0.1", self.connect(lib)["host"])
+        self.assertEqual(name_of("10.0.0.1"), lib.other_fe_endpoint["name"])
+        self.assertIn("every other FE SHOW FRONTENDS lists looks like 10.0.0.1:9030", self.printed)
+
+    def test_connection_for_the_case_fe_landing_elsewhere_fails(self):
+        # The address of FEs sharing an IP can reach either of them.
+        lib = FakeLib([fe("10.0.0.1", "LEADER"), fe("10.0.0.1", "OBSERVER", name="10.0.0.1_9010_2")],
+                      case_on=name_of("10.0.0.1"), processlist=[("10.0.0.1_9010_2", 7, "Query", "show processlist")])
+        with self.assertRaisesRegex(AssertionError, "the case's own FE .* landed on 10.0.0.1_9010_2"):
             self.connect(lib)
-        self.assertTrue(lib.other_fe_skipped)
+        self.assertIsNone(lib.other_fe_lib)
+        self.mysql_lib.return_value.close.assert_called_once_with()
 
     def test_listed_but_dead_second_fe_fails(self):
         lib = FakeLib([fe("10.0.0.1", "LEADER"), fe("10.0.0.2", "OBSERVER", alive=False)])
         with self.assertRaisesRegex(AssertionError, "no FE other than"):
             self.connect(lib)
-        self.assertFalse(lib.other_fe_skipped)
+        self.assertIsNone(lib.other_fe_lib)
 
-    def test_default_session_variables_are_set_on_the_new_connection(self):
+    def test_session_variables_are_set_on_the_new_connection(self):
         lib = FakeLib([fe("10.0.0.1", "LEADER"), fe("10.0.0.2", "OBSERVER")])
         self.connect(lib)
         sets = [sql for sql, used in lib.calls if sql.startswith("SET ")]
-        self.assertEqual(["SET %s" % v for v in sr_sql_lib.DEFAULT_SESSION_VARIABLES], sets)
+        self.assertEqual(["SET %s" % v for v in sr_sql_lib.DEFAULT_SESSION_VARIABLES]
+                         + ["SET follower_query_forward_mode = 'follower'"], sets)
         self.assertTrue(all(used is lib.other_fe_lib for sql, used in lib.calls if sql.startswith("SET ")))
         # the check of where the connection landed runs on the connection itself
         probes = [used for sql, used in lib.calls if sql in ("select connection_id()", "show processlist")]
         self.assertEqual([lib.mysql_lib] * 2 + [lib.other_fe_lib] * 2, probes)
+
+    def test_reads_stay_on_the_case_fe_too(self):
+        lib = FakeLib([fe("10.0.0.1", "LEADER")])
+        self.connect(lib)
+        self.assertIn(("SET follower_query_forward_mode = 'follower'", lib.other_fe_lib), lib.calls)
+
+    def test_connection_that_cannot_keep_reads_on_its_fe_fails(self):
+        # Without the variable a non-leader may forward the read to the leader, and the case pass on it.
+        def answer(sql, used):
+            if "follower_query_forward_mode" in sql:
+                return {"status": False, "result": "", "msg": (1064, "Unknown system variable")}
+            return {"status": True, "result": "", "msg": ""}
+
+        lib = FakeLib([fe("10.0.0.1", "LEADER"), fe("10.0.0.2", "OBSERVER")], answer=answer)
+        with self.assertRaisesRegex(AssertionError, "cannot keep reads on %s" % name_of("10.0.0.2")):
+            self.connect(lib)
+        self.assertIsNone(lib.other_fe_lib)
+        self.mysql_lib.return_value.close.assert_called_once_with()
 
     def test_connects_once_per_case(self):
         lib = FakeLib([fe("10.0.0.1", "LEADER"), fe("10.0.0.2", "OBSERVER")])
@@ -261,22 +293,11 @@ class PickOtherFeTest(unittest.TestCase):
 
 
 class CaseCleanupTest(unittest.TestCase):
-    def make(self, skipped):
-        lib = FakeLib([])
-        lib.other_fe_skipped = skipped
-        lib.execute_single_statement = mock.Mock(side_effect=[None, RuntimeError("boom"), None])
-        return lib
-
     def test_cleanup_runs_every_statement_despite_errors(self):
-        lib = self.make(skipped=False)
+        lib = FakeLib([])
+        lib.execute_single_statement = mock.Mock(side_effect=[None, RuntimeError("boom"), None])
         lib.run_case_cleanup(["a;", "b;", "c;"])
         self.assertEqual(["a;", "b;", "c;"], [c[0][0] for c in lib.execute_single_statement.call_args_list])
-
-    def test_cleanup_of_a_case_skipped_for_want_of_a_second_fe_is_not_run(self):
-        # it ran nothing, so its CLEANUP would undo a setup that never happened
-        lib = self.make(skipped=True)
-        lib.run_case_cleanup(["admin set frontend config ('x' = 'false');", "other_fe: select 1;"])
-        lib.execute_single_statement.assert_not_called()
 
 
 class OtherFeExecuteTest(unittest.TestCase):
@@ -349,6 +370,38 @@ class StatementsUseOtherFeTest(unittest.TestCase):
         self.assertTrue(statements_use_other_fe(
             [{"type": CONCURRENCY_FLAG, "thread": [{"cmd": ["select 1;"]}, {"cmd": ["other_fe: select 1;"]}]}]))
         self.assertFalse(statements_use_other_fe(None))
+
+
+class CheckMultiFeCaseTest(unittest.TestCase):
+    def test_other_fe_statement_may_not_set_the_forward_mode(self):
+        for stmt in ["other_fe: set follower_query_forward_mode = 'leader';",
+                     "[UC]other_fe: SET FOLLOWER_QUERY_FORWARD_MODE = 'default';",
+                     "other_fe: set @@session.follower_query_forward_mode='leader';",
+                     "other_fe: set global follower_query_forward_mode = 'leader';",
+                     "other_fe: set enable_sql_transaction = true, follower_query_forward_mode = 'leader';",
+                     "other_fe: select /*+ SET_VAR(follower_query_forward_mode='leader') */ 1;",
+                     "other_fe: select /*+ SET_VAR(query_timeout = 10, follower_query_forward_mode = 'leader') */ 1;"]:
+            with self.assertRaisesRegex(AssertionError, "test_x in f sets follower_query_forward_mode"):
+                check_multi_fe_case("f", "test_x", ["multi_fe"], ["other_fe: sync;", stmt])
+
+    def test_other_fe_statement_may_read_the_forward_mode(self):
+        # Only an assignment can send the reads to the leader.
+        check_multi_fe_case("f", "test_x", ["multi_fe"], [
+            "other_fe: select @@session.follower_query_forward_mode;",
+            "other_fe: show variables like 'follower_query_forward_mode';",
+            "other_fe: select 'follower_query_forward_mode = leader';",
+            "other_fe: set new_planner_optimize_timeout = 'follower_query_forward_mode=1';",
+            "other_fe: select /*+ SET_VAR(query_timeout = 10) */ 'follower_query_forward_mode';"])
+
+    def test_the_case_fe_may_set_the_forward_mode(self):
+        # Only the other FE's connection keeps it 'follower'; the case's own connection is not checked.
+        check_multi_fe_case("f", "test_x", ["multi_fe"],
+                            ["set follower_query_forward_mode = 'leader';", "other_fe: select 1;"])
+
+    def test_transaction_and_write_statements_are_allowed(self):
+        # A non-leader forwards them to the leader: checking that is what other_fe: is for.
+        check_multi_fe_case("f", "test_x", ["multi_fe"],
+                            ["other_fe: begin;", "other_fe: insert into t values (1);", "other_fe: commit;"])
 
 
 class DispatchTest(unittest.TestCase):

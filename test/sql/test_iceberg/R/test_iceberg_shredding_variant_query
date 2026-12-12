@@ -1,13 +1,9 @@
 -- name: test_iceberg_shredding_variant_query
-create external catalog iceberg_shredding_test_${uuid0}
-PROPERTIES (
-    "type"="iceberg", 
-    "iceberg.catalog.type"="hadoop", 
-    "iceberg.catalog.warehouse"="oss://${oss_bucket}/test_iceberg_shredding_variant_query/${uuid0}/warehouse/"
-);
+function: create_catalog("iceberg_shredding_test_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_shredding_variant_query/${uuid0}/warehouse/"})
 -- result:
+None
 -- !result
-shell: ossutil64 mkdir oss://${oss_bucket}/test_iceberg_shredding_variant_query/${uuid0}/warehouse/zya > /dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_shredding_variant_query/${uuid0}/warehouse/zya > /dev/null
 -- result:
 0
 
@@ -29,12 +25,12 @@ CREATE TABLE test_shredding_variant (
 );
 -- result:
 -- !result
-shell: ossutil64 cp ../be/test/formats/parquet/test_data/variant_shredding.parquet oss://${oss_bucket}/test_iceberg_shredding_variant_query/${uuid0}/data/shredding.parquet > /dev/null
+shell: ${storage_cli} cp ../be/test/formats/parquet/test_data/variant_shredding.parquet ${storage_root}/test_iceberg_shredding_variant_query/${uuid0}/data/shredding.parquet > /dev/null
 -- result:
 0
 
 -- !result
-alter table test_shredding_variant execute add_files(location='oss://${oss_bucket}/test_iceberg_shredding_variant_query/${uuid0}/data/shredding.parquet', file_format='parquet');
+alter table test_shredding_variant execute add_files(location='${storage_root}/test_iceberg_shredding_variant_query/${uuid0}/data/shredding.parquet', file_format='parquet');
 -- result:
 -- !result
 CREATE TABLE test_noshredding_variant (
@@ -47,12 +43,12 @@ CREATE TABLE test_noshredding_variant (
 );
 -- result:
 -- !result
-shell: ossutil64 cp ../be/test/formats/parquet/test_data/variant_noshredding.parquet oss://${oss_bucket}/test_iceberg_shredding_variant_query/${uuid0}/data/noshredding.parquet > /dev/null
+shell: ${storage_cli} cp ../be/test/formats/parquet/test_data/variant_noshredding.parquet ${storage_root}/test_iceberg_shredding_variant_query/${uuid0}/data/noshredding.parquet > /dev/null
 -- result:
 0
 
 -- !result
-alter table test_noshredding_variant execute add_files(location='oss://${oss_bucket}/test_iceberg_shredding_variant_query/${uuid0}/data/noshredding.parquet', file_format='parquet');
+alter table test_noshredding_variant execute add_files(location='${storage_root}/test_iceberg_shredding_variant_query/${uuid0}/data/noshredding.parquet', file_format='parquet');
 -- result:
 -- !result
 SELECT 
@@ -352,7 +348,7 @@ drop table test_shredding_variant force;
 drop table test_noshredding_variant force;
 -- result:
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_shredding_variant_query/${uuid0}/ > /dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_shredding_variant_query/${uuid0}/ > /dev/null
 -- result:
 0
 

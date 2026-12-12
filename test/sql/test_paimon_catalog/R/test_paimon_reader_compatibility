@@ -1,14 +1,7 @@
 -- name: test_paimon_compatibility_json
-create external catalog paimon_boundaries_${uuid0}
-properties (
-"type" = "paimon",
-"paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("paimon_boundaries_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
 -- result:
+None
 -- !result
 set time_zone = 'UTC';
 -- result:
@@ -54,16 +47,9 @@ drop catalog paimon_boundaries_${uuid0};
 -- result:
 -- !result
 -- name: test_paimon_compatibility_per_level
-create external catalog paimon_boundaries_${uuid0}
-properties (
-"type" = "paimon",
-"paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("paimon_boundaries_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
 -- result:
+None
 -- !result
 set time_zone = 'UTC';
 -- result:
@@ -107,16 +93,9 @@ drop catalog paimon_boundaries_${uuid0};
 -- result:
 -- !result
 -- name: test_paimon_compatibility_aggregate_product
-create external catalog paimon_boundaries_${uuid0}
-properties (
-"type" = "paimon",
-"paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("paimon_boundaries_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
 -- result:
+None
 -- !result
 set time_zone = 'UTC';
 -- result:
@@ -175,16 +154,9 @@ drop catalog paimon_boundaries_${uuid0};
 -- result:
 -- !result
 -- name: test_paimon_compatibility_timestamp9
-create external catalog paimon_boundaries_${uuid0}
-properties (
-"type" = "paimon",
-"paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("paimon_boundaries_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
 -- result:
+None
 -- !result
 set time_zone = 'UTC';
 -- result:
@@ -232,16 +204,9 @@ drop catalog paimon_boundaries_${uuid0};
 -- result:
 -- !result
 -- name: test_paimon_compatibility_orc_legacy
-create external catalog paimon_boundaries_${uuid0}
-properties (
-"type" = "paimon",
-"paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("paimon_boundaries_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
 -- result:
+None
 -- !result
 set time_zone = 'UTC';
 -- result:
@@ -289,16 +254,9 @@ drop catalog paimon_boundaries_${uuid0};
 -- result:
 -- !result
 -- name: test_paimon_compatibility_nullable_map_orc
-create external catalog paimon_boundaries_${uuid0}
-properties (
-"type" = "paimon",
-"paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("paimon_boundaries_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
 -- result:
+None
 -- !result
 set time_zone = 'UTC';
 -- result:
@@ -352,16 +310,9 @@ drop catalog paimon_boundaries_${uuid0};
 -- result:
 -- !result
 -- name: test_paimon_compatibility_nullable_map_avro
-create external catalog paimon_boundaries_${uuid0}
-properties (
-"type" = "paimon",
-"paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("paimon_boundaries_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
 -- result:
+None
 -- !result
 set time_zone = 'UTC';
 -- result:
@@ -415,16 +366,9 @@ drop catalog paimon_boundaries_${uuid0};
 -- result:
 -- !result
 -- name: test_paimon_compatibility_schema_cast
-create external catalog paimon_boundaries_${uuid0}
-properties (
-"type" = "paimon",
-"paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("paimon_boundaries_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
 -- result:
+None
 -- !result
 set time_zone = 'UTC';
 -- result:
@@ -470,16 +414,9 @@ drop catalog paimon_boundaries_${uuid0};
 -- result:
 -- !result
 -- name: test_paimon_compatibility_bitmap64
-create external catalog paimon_boundaries_${uuid0}
-properties (
-"type" = "paimon",
-"paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("paimon_boundaries_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
 -- result:
+None
 -- !result
 set time_zone = 'UTC';
 -- result:

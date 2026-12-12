@@ -1,13 +1,8 @@
 -- name: test_iceberg_variant_virtual_column_rewrite
 
-create external catalog iceberg_variant_vc_test_${uuid0}
-PROPERTIES (
-    "type"="iceberg",
-    "iceberg.catalog.type"="hadoop",
-    "iceberg.catalog.warehouse"="oss://${oss_bucket}/test_iceberg_variant_virtual_column_rewrite/${uuid0}/warehouse/"
-);
+function: create_catalog("iceberg_variant_vc_test_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_virtual_column_rewrite/${uuid0}/warehouse/"})
 
-shell: ossutil64 mkdir oss://${oss_bucket}/test_iceberg_variant_virtual_column_rewrite/${uuid0}/warehouse/zya > /dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_variant_virtual_column_rewrite/${uuid0}/warehouse/zya > /dev/null
 
 use iceberg_variant_vc_test_${uuid0}.zya;
 
@@ -18,9 +13,9 @@ CREATE TABLE test_variant_virtual_column (
   'iceberg.enableVariantShredding' = 'true'
 );
 
-shell: ossutil64 cp ../be/test/formats/parquet/test_data/variant_shredding.parquet oss://${oss_bucket}/test_iceberg_variant_virtual_column_rewrite/${uuid0}/data/shredding.parquet > /dev/null
+shell: ${storage_cli} cp ../be/test/formats/parquet/test_data/variant_shredding.parquet ${storage_root}/test_iceberg_variant_virtual_column_rewrite/${uuid0}/data/shredding.parquet > /dev/null
 
-alter table test_variant_virtual_column execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_virtual_column_rewrite/${uuid0}/data/shredding.parquet', file_format='parquet');
+alter table test_variant_virtual_column execute add_files(location='${storage_root}/test_iceberg_variant_virtual_column_rewrite/${uuid0}/data/shredding.parquet', file_format='parquet');
 
 set cbo_variant_path_rewrite = false;
 function: assert_explain_not_contains("select get_variant_int(data, '$.id') from test_variant_virtual_column", "ExtendedColumnAccessPath")
@@ -206,6 +201,6 @@ order by updated_at;
 -- Cleanup: drop the table before removing its storage. The hadoop catalog keeps the metadata under the
 -- warehouse, so a drop after the removal fails once the table is no longer cached in the FE.
 drop table test_variant_virtual_column force;
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_variant_virtual_column_rewrite/${uuid0}/ > /dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_variant_virtual_column_rewrite/${uuid0}/ > /dev/null
 set catalog default_catalog;
 drop catalog iceberg_variant_vc_test_${uuid0};

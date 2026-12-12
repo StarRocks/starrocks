@@ -1,11 +1,6 @@
 -- name: test_iceberg_parse_predicates_1 @slow
 
-create external catalog ice_cat_${uuid0}
-properties (
-    "type" = "iceberg",
-    "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}"
-);
+function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 set catalog ice_cat_${uuid0};
 create database ice_db_${uuid0};
 use ice_db_${uuid0};

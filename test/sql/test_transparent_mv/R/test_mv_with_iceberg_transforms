@@ -8,14 +8,9 @@ create database db_${uuid0};
 use db_${uuid0};
 -- result:
 -- !result
-create external catalog mv_iceberg_${uuid0}
-properties
-(
-    "type" = "iceberg",
-    "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}"
-);
+function: create_catalog("mv_iceberg_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 -- result:
+None
 -- !result
 CREATE MATERIALIZED VIEW test_years
 PARTITION BY (date_trunc('year', l_shipdate))

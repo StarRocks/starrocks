@@ -55,6 +55,76 @@ http_port = 8034
 [replace]
 url = http://${mysql-client:host}:${mysql-client:http_port}
 ```
+
+#### Object storage backend
+
+Cases that need an object store use three template variables instead of
+hard-coding OSS:
+
+* `${storage_root}` - `oss://<bucket>`, `s3://<bucket>` or `file://<path>`
+* `${storage_cli}` - `bin/storage-cli` (on OSS it delegates to `ossutil64`)
+* `${storage_props}` - comma-separated `"aws.s3.*" = "..."` properties for an
+  inline SQL property list such as `files(...)`; `create_catalog` appends the
+  same fragment in Python. It is always non-empty; for `local` it is the inert
+  `"aws.s3.use_instance_profile" = "false"`. If it is embedded in a `function:`
+  argument, write the Python string with single quotes and the SQL with double
+  quotes.
+
+All catalogs are created through `create_catalog(name, properties)`, which
+takes the same properties a case would have written in `PROPERTIES (...)`
+and appends `${storage_props}` unless the case passes its own credentials
+(any `aws.*` or `fs.oss.*` key). A catalog that must not get the test
+backend's credentials, such as one using Glue's own credential chain, simply
+passes the properties it needs:
+
+```sql
+function: create_catalog("iceberg_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/db/warehouse/"})
+```
+
+Select the backend under `[replace]` and keep the credentials in `[env.oss]`:
+
+```ini
+[replace]
+object_store_type = minio   # oss | s3 | minio | local
+#object_store_root = s3://my-bucket/prefix
+
+[env.oss]                   # S3-compatible credential block
+oss_bucket = my-bucket
+oss_ak = minioadmin
+oss_sk = minioadmin
+oss_region = us-east-1
+oss_endpoint = http://127.0.0.1:9000
+```
+
+`bin/storage-cli` implements the ossutil-style `cp/rm/mkdir/cat` commands on top
+of `aws s3` (preferred) or `mc`, so the test statements work unchanged against
+MinIO or S3. CI keeps `object_store_type = oss`; the shim delegates to the real
+`ossutil64`. `mkdir` is best-effort: it creates the bucket/prefix and always
+returns 0, so a case can just write `mkdir <path> > /dev/null` without checking
+the exit code. Upload and `rm` output is silenced by the shim.
+
+Cases that exercise object-store-only behavior (a `:` in a path component,
+presigned URLs, or the storage-volume/auth properties themselves) stay OSS-only;
+they are not converted and are not expected to run against local/MinIO.
+
+For a plain directory (no object store at all), use `object_store_type = local`
+and point `object_store_root` at a path the test runner, FE and BE can all see
+at the same absolute path:
+
+```ini
+[replace]
+object_store_type = local
+object_store_root = file:///tmp/starrocks-sql-test/storage
+# object_store_root is optional; the default is the path above
+
+[env.oss]
+# left empty: local does not use credentials
+```
+
+Cases then use `file://...` paths, and `bin/storage-cli` maps the commands to
+`cp` / `rm` / `mkdir` / `cat`. A local copy creates the destination parent
+first, because unlike S3 a filesystem does not create the prefix implicitly.
+
 ### 5. Test Data
 To use the data `${DATA}` like ssb/tpcds/tpch, you need to download them to the dir: `common/data/[ssb|tpch|tpcds]`. Then you can load them in case like: `function: prepare_data("${DATA}", "${db[0]}")`
 
@@ -583,7 +653,8 @@ other_fe: [ORDER]select k, v from hive_cat_${uuid0}.db_${uuid0}.t order by k;
 
 * The R file records an `other_fe:` statement like any SQL statement: the statement, then its `-- result:` block. `[UC]` goes before the prefix, `[ORDER]` / `[UNORDERED]` after it, `[REGEX]` and `E:` results work as usual.
 * The other FE is an alive non-leader FE from `SHOW FRONTENDS` other than the one in `[cluster]`: writes run on the leader, so only a non-leader shows another FE's stale state. A case whose only other alive FE is the leader fails; point `[cluster]` at the leader. Once connected, the framework looks the connection up in `SHOW PROCESSLIST` to see which FE it landed on, and fails the case if that is the leader or the case's own FE, so a wrong pick cannot pass by reading on the leader. The connection is opened once per case, follows the case's current catalog and database (looked up again only after the case runs `USE` or `SET CATALOG`, so a read follows the statement before it without a round trip in between), and starts with the same default session variables as the case's own connection. Session variables a case `SET`s are not copied; write `other_fe: set ...;` if the other FE needs them.
+* The connection sets `follower_query_forward_mode` to `follower`, so the other FE runs its reads itself. Otherwise a non-leader forwards a query to the leader when the variable is `leader` (it can be set globally) or when its replay lags behind, and the read passes without running on the FE it is meant for. Reading a file fails if an `other_fe:` statement sets the variable, with `SET` or a `SET_VAR` hint. A query inside an explicit transaction (`other_fe: begin;`) still runs on the leader: a non-leader forwards every query of a transaction.
 * `other_fe:` does not run `SYNC`. Metadata kept in the journal (catalogs, internal tables) reaches a non-leader FE asynchronously, by design; write `other_fe: sync;` once after the setup. Do not sync before the reads that check a change: that waits out exactly the delay the case is meant to catch.
-* A cluster with one FE skips the case before it runs anything; in record mode its R is not written. A cluster that lists more than one FE but has no other alive fails the case, and so does one where none of the listed FEs is the `[cluster]` host and port (connected through a VIP, or an FE registered under another name): the "other" FE could be the case's own. FEs that share an IP cannot be told apart in `SHOW FRONTENDS`, so such cases are skipped.
-* Tag such cases `@multi_fe` (`-a multi_fe` runs only them) and keep them in their own T files: a record run without `-p` rewrites every case of a file, and writes an empty section for a case that was skipped. Reading a file fails if a case runs `other_fe:` without the tag, or carries the tag without an `other_fe:` statement.
+* With no other FE to reach, `other_fe:` statements run on the case's own FE, over a connection of their own: a cluster with one FE, or one whose other FEs share the case FE's IP (`SHOW FRONTENDS` gives them its address). The case and its R file are still checked, nothing across FEs is, and the log says so (`[OTHER_FE] none: ...`). A statement that acts on the FE it runs on, e.g. `ADMIN SET FRONTEND CONFIG`, then acts on the case's own FE. A cluster that lists more than one FE but has no other alive fails the case, and so does one whose `SHOW FRONTENDS` does not list the FE the case's connection is on: the "other" FE could be the case's own.
+* Tag such cases `@multi_fe` (`-a multi_fe` runs only them). Reading a file fails if a case runs `other_fe:` without the tag, or carries the tag without an `other_fe:` statement.
 * Put several write-then-read pairs in a case: a stale window can be shorter than the gap between two statements. Do not wrap the reads in `LOOP`, which retries until the stale read goes away. `other_fe:` is not supported inside `CONCURRENCY`.

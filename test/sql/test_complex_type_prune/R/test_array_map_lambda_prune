@@ -1,5 +1,5 @@
 -- name: test_array_map_lambda_prune
-trino: CREATE SCHEMA iceberg.sqltest_db_${uuid0} WITH (location = 'oss://${oss_bucket}/sqltest_db_${uuid0}.db');
+trino: CREATE SCHEMA iceberg.sqltest_db_${uuid0} WITH (location = '${storage_root}/sqltest_db_${uuid0}.db');
 -- result:
 -- !result
 trino: CREATE TABLE iceberg.sqltest_db_${uuid0}.t (id integer, l array(row(a integer, b varchar)), s row(k integer, items array(row(a integer, b varchar)), other array(row(c integer))), m map(integer, row(a integer, b varchar))) WITH (format = 'PARQUET');
@@ -16,13 +16,9 @@ trino: INSERT INTO iceberg.sqltest_db_${uuid0}.t VALUES (4, array[row(4, 'z', 44
 -- result:
 1
 -- !result
-create external catalog ice_cat_${uuid0} properties ("type" = "iceberg", "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 -- result:
+None
 -- !result
 use ice_cat_${uuid0}.sqltest_db_${uuid0};
 -- result:

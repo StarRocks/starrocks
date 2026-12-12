@@ -1,13 +1,5 @@
 -- name: test_paimon_empty_table_auto
-create external catalog paimon_coverage_${uuid0}
-properties (
-"type" = "paimon",
-"paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("paimon_coverage_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
 set paimon_reader_mode = 'auto';
 select count(*), count(id), sum(id), min(id), max(id) from paimon_coverage_${uuid0}.paimon_test.empty_v1;
 select id, value from paimon_coverage_${uuid0}.paimon_test.empty_v1;

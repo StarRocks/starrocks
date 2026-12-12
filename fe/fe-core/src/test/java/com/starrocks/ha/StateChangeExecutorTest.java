@@ -15,6 +15,7 @@
 
 package com.starrocks.ha;
 
+import com.starrocks.common.Config;
 import com.starrocks.server.GlobalStateMgr;
 import mockit.Mock;
 import mockit.MockUp;
@@ -22,6 +23,8 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+
+import java.util.List;
 
 public class StateChangeExecutorTest {
     private static final Logger LOG = LogManager.getLogger(StateChangeExecutorTest.class);
@@ -82,6 +85,37 @@ public class StateChangeExecutorTest {
         }
 
         executor.setStop();
+    }
+
+    @Test
+    public void testToggleGracefulLeaderTransfer() {
+        new MockUp<System>() {
+            @Mock
+            public void exit(int status) {
+                throw new SecurityException("exit " + status);
+            }
+        };
+        StateChangeExecutor executor = new StateChangeExecutor();
+        StateChangeExecutionTest execution = new StateChangeExecutionTest();
+        executor.registerStateChangeExecution(execution);
+        boolean original = Config.enable_graceful_leader_transfer;
+        try {
+            Config.enable_graceful_leader_transfer = false;
+            executor.dispatchStateChange(FrontendNodeType.FOLLOWER, FrontendNodeType.LEADER);
+            Assertions.assertEquals(FrontendNodeType.LEADER, execution.getType());
+            for (FrontendNodeType target : List.of(
+                    FrontendNodeType.FOLLOWER, FrontendNodeType.OBSERVER, FrontendNodeType.UNKNOWN)) {
+                SecurityException exit = Assertions.assertThrows(SecurityException.class,
+                        () -> executor.dispatchStateChange(FrontendNodeType.LEADER, target));
+                Assertions.assertEquals("exit -1", exit.getMessage());
+                Assertions.assertEquals(FrontendNodeType.LEADER, execution.getType());
+            }
+            Config.enable_graceful_leader_transfer = true;
+            executor.dispatchStateChange(FrontendNodeType.LEADER, FrontendNodeType.FOLLOWER);
+            Assertions.assertEquals(FrontendNodeType.FOLLOWER, execution.getType());
+        } finally {
+            Config.enable_graceful_leader_transfer = original;
+        }
     }
 
     @Test

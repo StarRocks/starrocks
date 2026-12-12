@@ -2,9 +2,8 @@
 -- A Hadoop catalog has no Iceberg encryption manager, so a table that declares encryption.key-id on it can
 -- be neither written nor read: StarRocks refuses rather than write plaintext or read without a key. The
 -- table is also format version 3, which is where row-level DELETE is refused.
-create external catalog iceberg_enc_unsupported_${uuid0}
-PROPERTIES ("type"="iceberg", "iceberg.catalog.type"="hadoop", "iceberg.catalog.warehouse"="oss://${oss_bucket}/test_iceberg_encryption_unsupported_catalog/${uuid0}/warehouse/");
-shell: ossutil64 mkdir oss://${oss_bucket}/test_iceberg_encryption_unsupported_catalog/${uuid0}/warehouse/iceberg_enc_db > /dev/null
+function: create_catalog("iceberg_enc_unsupported_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_encryption_unsupported_catalog/${uuid0}/warehouse/"})
+shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_encryption_unsupported_catalog/${uuid0}/warehouse/iceberg_enc_db > /dev/null
 use iceberg_enc_unsupported_${uuid0}.iceberg_enc_db;
 
 CREATE TABLE enc_t (
@@ -32,4 +31,4 @@ drop table enc_t force;
 set catalog default_catalog;
 drop catalog iceberg_enc_unsupported_${uuid0};
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_encryption_unsupported_catalog/${uuid0}/ > /dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_encryption_unsupported_catalog/${uuid0}/ > /dev/null

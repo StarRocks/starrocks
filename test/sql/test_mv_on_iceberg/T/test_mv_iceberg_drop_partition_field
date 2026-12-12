@@ -8,7 +8,7 @@
 --         aligned on month(dt); refresh; DROP partition column
 --         bucket(id, 4); insert new rows; refresh; assert correctness.
 -- Scope: Iceberg partition evolution (DROP) × MV (M3-2).
-function: create_iceberg_catalog("mv_iceberg_${uuid0}", "${iceberg_sql_test_catalog_type}")
+function: create_catalog("mv_iceberg_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 
 set catalog mv_iceberg_${uuid0};
 create database mv_ice_db_${uuid0};

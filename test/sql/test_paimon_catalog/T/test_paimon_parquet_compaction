@@ -1,14 +1,5 @@
 -- name: test_paimon_parquet_compaction
-create external catalog paimon_static_${uuid0}
-properties (
-"type" = "paimon",
-"paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
-"enable_get_stats_from_external_metadata" = "true",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("paimon_static_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/", "enable_get_stats_from_external_metadata": "true"})
 set paimon_reader_mode = 'native';
 [ORDER]select id, amount, flag from paimon_static_${uuid0}.paimon_test.pk_parquet_unmerged_v1 order by id;
 select count(*), sum(amount), count(amount) from paimon_static_${uuid0}.paimon_test.pk_parquet_unmerged_v1;

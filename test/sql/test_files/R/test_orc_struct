@@ -5,29 +5,24 @@ create database db_${uuid0};
 use db_${uuid0};
 -- result:
 -- !result
-shell: ossutil64 mkdir oss://${oss_bucket}/test_files/orc_format/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_files/orc_format/${uuid0} > /dev/null
 -- result:
 0
 
 -- !result
-shell: ossutil64 cp --force ./sql/test_files/orc_format/struct_mix.snappy.orc oss://${oss_bucket}/test_files/orc_format/${uuid0}/ | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} cp --force ./sql/test_files/orc_format/struct_mix.snappy.orc ${storage_root}/test_files/orc_format/${uuid0}/ > /dev/null
 -- result:
 0
 
-Succeed: Total num: 1, size: 17,196. OK num: 1(upload 1 files).
 -- !result
-select count(*) from files("path" = "oss://${oss_bucket}/test_files/orc_format/${uuid0}/*",
-    "fs.oss.endpoint" = "${oss_endpoint}",
-    "fs.oss.accessKeyId" = "${oss_ak}",
-    "fs.oss.accessKeySecret" = "${oss_sk}",
+select count(*) from files("path" = "${storage_root}/test_files/orc_format/${uuid0}/*",
+    ${storage_props},
     "format" = "orc");
 -- result:
 200
 -- !result
-create table t1 as select col_int, col_struct, col_struct.c_date from files("path" = "oss://${oss_bucket}/test_files/orc_format/${uuid0}/*",
-    "fs.oss.endpoint" = "${oss_endpoint}",
-    "fs.oss.accessKeyId" = "${oss_ak}",
-    "fs.oss.accessKeySecret" = "${oss_sk}",
+create table t1 as select col_int, col_struct, col_struct.c_date from files("path" = "${storage_root}/test_files/orc_format/${uuid0}/*",
+    ${storage_props},
     "format" = "orc");
 -- result:
 -- !result
@@ -41,7 +36,7 @@ select count(*) from t1;
 -- result:
 200
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_files/orc_format/${uuid0}/ > /dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/orc_format/${uuid0}/ > /dev/null
 -- result:
 0
 

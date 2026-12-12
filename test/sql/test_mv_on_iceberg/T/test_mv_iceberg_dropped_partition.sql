@@ -5,7 +5,7 @@
 --         grained MV; refresh; delete every row of one sealed day so the partition leaves the
 --         connector's live list; refresh; assert the sealed month matches the base table.
 -- Scope: dropped base partition x roll-up mv x Iceberg (the DefaultTraits half of the fix).
-function: create_iceberg_catalog("mv_icedrop_${uuid0}", "${iceberg_sql_test_catalog_type}")
+function: create_catalog("mv_icedrop_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 
 set catalog mv_icedrop_${uuid0};
 create database ice_drop_db_${uuid0};

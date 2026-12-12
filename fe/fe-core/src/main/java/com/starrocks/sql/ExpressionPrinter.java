@@ -33,6 +33,7 @@ import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.LargeInPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.LikePredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.MatchExprOperator;
+import com.starrocks.sql.optimizer.operator.scalar.PredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperatorVisitor;
 
@@ -63,7 +64,7 @@ public class ExpressionPrinter<C> extends ScalarOperatorVisitor<String, C> {
         if (literal.getType().isDatetime()) {
             LocalDateTime time = (LocalDateTime) Optional.ofNullable(literal.getValue()).orElse(LocalDateTime.MIN);
             if (time.getNano() > 0) {
-                return String.format("%04d-%02d-%02d %02d:%02d:%02d.%6d",
+                return String.format("%04d-%02d-%02d %02d:%02d:%02d.%06d",
                         time.getYear(), time.getMonthValue(), time.getDayOfMonth(),
                         time.getHour(), time.getMinute(), time.getSecond(), time.getNano() / 1000);
             } else {
@@ -102,13 +103,13 @@ public class ExpressionPrinter<C> extends ScalarOperatorVisitor<String, C> {
 
         switch (fnName) {
             case FunctionSet.ADD:
-                return printArithmeticOperand(call, 0, context) + " + " + printArithmeticOperand(call, 1, context);
+                return printOperand(call.getChild(0), context) + " + " + printOperand(call.getChild(1), context);
             case FunctionSet.SUBTRACT:
-                return printArithmeticOperand(call, 0, context) + " - " + printArithmeticOperand(call, 1, context);
+                return printOperand(call.getChild(0), context) + " - " + printOperand(call.getChild(1), context);
             case FunctionSet.MULTIPLY:
-                return printArithmeticOperand(call, 0, context) + " * " + printArithmeticOperand(call, 1, context);
+                return printOperand(call.getChild(0), context) + " * " + printOperand(call.getChild(1), context);
             case FunctionSet.DIVIDE:
-                return printArithmeticOperand(call, 0, context) + " / " + printArithmeticOperand(call, 1, context);
+                return printOperand(call.getChild(0), context) + " / " + printOperand(call.getChild(1), context);
         }
 
         int argumentCount = call.getChildren().size();
@@ -119,11 +120,13 @@ public class ExpressionPrinter<C> extends ScalarOperatorVisitor<String, C> {
                 .map(p -> print(p, context)).collect(Collectors.joining(", ")) + ")";
     }
 
-    // Groups a nested + - * / operand, as MySQL does: (a + 1) * 2, (a + b) + c, a - (b - 1).
-    private String printArithmeticOperand(CallOperator call, int index, C context) {
-        ScalarOperator operand = call.getChild(index);
+    // Prints an operand of + - * /, a comparison or NOT. An operand that is itself an operator is grouped, as MySQL
+    // does: (a + 1) * 2, (a + 1) > 2, (a = 1) = (b > 2), NOT (a AND b). Plan SQL is parsed again, so the grouping
+    // has to survive: a = 1 = b > 2 parses as ((a = 1) = b) > 2, and NOT a AND b as (NOT a) AND b.
+    private String printOperand(ScalarOperator operand, C context) {
         String sql = print(operand, context);
-        if (operand instanceof CallOperator child && isInfixArithmetic(child.getFnName())) {
+        if (operand instanceof PredicateOperator
+                || (operand instanceof CallOperator call && isInfixArithmetic(call.getFnName()))) {
             return "(" + sql + ")";
         }
         return sql;
@@ -157,14 +160,14 @@ public class ExpressionPrinter<C> extends ScalarOperatorVisitor<String, C> {
 
     @Override
     public String visitBinaryPredicate(BinaryPredicateOperator predicate, C context) {
-        return print(predicate.getChild(0), context) + " " + predicate.getBinaryType().toString() + " " +
-                print(predicate.getChild(1), context);
+        return printOperand(predicate.getChild(0), context) + " " + predicate.getBinaryType().toString() + " " +
+                printOperand(predicate.getChild(1), context);
     }
 
     @Override
     public String visitCompoundPredicate(CompoundPredicateOperator predicate, C context) {
         if (CompoundPredicateOperator.CompoundType.NOT.equals(predicate.getCompoundType())) {
-            return "NOT " + print(predicate.getChild(0), context);
+            return "NOT " + printOperand(predicate.getChild(0), context);
         } else if (CompoundPredicateOperator.CompoundType.AND.equals(predicate.getCompoundType())) {
 
             String leftPredicate;

@@ -1,15 +1,10 @@
 -- name: test_iceberg_function_predicate_pruning
-create external catalog iceberg_fn_pred_${uuid0} PROPERTIES ("type"="iceberg",
-    "iceberg.catalog.type"="hive",
-    "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("iceberg_fn_pred_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 -- result:
+None
 -- !result
 create database iceberg_fn_pred_${uuid0}.db_${uuid0} properties (
-    "location" = "oss://${oss_bucket}/test_iceberg_function_predicate_pruning/${uuid0}/db_${uuid0}"
+    "location" = "${storage_root}/test_iceberg_function_predicate_pruning/${uuid0}/db_${uuid0}"
 );
 -- result:
 -- !result
