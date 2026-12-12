@@ -705,7 +705,6 @@ class StarrocksSQLApiLib(object):
         self.object_store_type = config.backend
         self.storage_root = config.root
         self.storage_cli = config.cli
-        self.storage_catalog_props = config.catalog_props
         self.storage_props = config.sql_props
         STORAGE_ENV.update(config.env)
         if secret_key:
@@ -718,7 +717,7 @@ class StarrocksSQLApiLib(object):
             oss = self.component_status.setdefault(
                 "oss", {"status": bool(getattr(self, "oss_bucket", "")), "keys": []}
             )
-            for key in ("storage_root", "storage_cli", "storage_catalog_props", "storage_props"):
+            for key in ("storage_root", "storage_cli", "storage_props"):
                 if key not in oss["keys"]:
                     oss["keys"].append(key)
 
@@ -1019,10 +1018,10 @@ class StarrocksSQLApiLib(object):
             str(merged.get("type", "")).lower() == "iceberg"
             and str(merged.get("iceberg.catalog.type", "")).lower() in ("hive", "hadoop")
         )
-        if is_iceberg_object_store:
-            for key, value in self.storage_catalog_props.items():
-                merged.setdefault(key, value)
         body = ",\n  ".join('"%s" = "%s"' % (key, value) for key, value in merged.items())
+        has_credentials = any(key.lower().startswith(("aws.s3.", "fs.oss.")) for key in merged)
+        if is_iceberg_object_store and not has_credentials:
+            body += ",\n  " + self.storage_props
         sql = "create external catalog %s properties (\n  %s\n)" % (catalog_name, body)
         res = self.execute_sql(sql)
         tools.assert_true(res["status"], "create catalog failed: %s" % res.get("msg"))
@@ -1031,9 +1030,9 @@ class StarrocksSQLApiLib(object):
         """Create a catalog from the case's property dict plus storage credentials."""
         merged = {"type": "iceberg"}
         merged.update(properties)
-        for key, value in self.storage_catalog_props.items():
-            merged.setdefault(key, value)
         body = ",\n  ".join('"%s" = "%s"' % (key, value) for key, value in merged.items())
+        if not any(key.lower().startswith(("aws.s3.", "fs.oss.")) for key in merged):
+            body += ",\n  " + self.storage_props
         sql = "create external catalog %s properties (\n  %s\n)" % (catalog_name, body)
         res = self.execute_sql(sql)
         tools.assert_true(res["status"], "create iceberg catalog failed: %s" % res.get("msg"))

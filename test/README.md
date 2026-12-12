@@ -64,10 +64,11 @@ hard-coding OSS:
 * `${storage_root}` - `oss://<bucket>`, `s3://<bucket>` or `file://<path>`
 * `${storage_cli}` - `bin/storage-cli` (on OSS it delegates to `ossutil64`)
 * `${storage_props}` - comma-separated `"aws.s3.*" = "..."` properties for an
-  inline SQL property list such as `files(...)`. It is always non-empty; for
-  `local` it is the inert `"aws.s3.use_instance_profile" = "false"`. If it is
-  embedded in a `function:` argument, write the Python string with single
-  quotes and the SQL with double quotes.
+  inline SQL property list such as `files(...)`; `create_catalog` appends the
+  same fragment in Python. It is always non-empty; for `local` it is the inert
+  `"aws.s3.use_instance_profile" = "false"`. If it is embedded in a `function:`
+  argument, write the Python string with single quotes and the SQL with double
+  quotes.
 
 Catalog creation goes through `create_catalog(name, properties)`, which takes
 the same properties a case would have written in `PROPERTIES (...)`. For an
