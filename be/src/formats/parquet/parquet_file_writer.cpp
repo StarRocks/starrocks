@@ -30,6 +30,7 @@
 
 #include <charconv>
 #include <future>
+#include <limits>
 #include <ostream>
 #include <sstream>
 #include <string>
@@ -71,6 +72,58 @@ bool contains_boolean(const TypeDescriptor& type) {
         }
     }
     return false;
+}
+
+StatusOr<TCompressionType::type> parse_parquet_codec_name(const std::string& name) {
+    if (boost::iequals(name, "snappy")) {
+        return TCompressionType::SNAPPY;
+    }
+    if (boost::iequals(name, "gzip")) {
+        return TCompressionType::GZIP;
+    }
+    if (boost::iequals(name, "brotli")) {
+        return TCompressionType::BROTLI;
+    }
+    if (boost::iequals(name, "zstd")) {
+        return TCompressionType::ZSTD;
+    }
+    if (boost::iequals(name, "lz4")) {
+        return TCompressionType::LZ4;
+    }
+    if (boost::iequals(name, "uncompressed") || boost::iequals(name, "none")) {
+        return TCompressionType::NO_COMPRESSION;
+    }
+    if (boost::iequals(name, "zlib")) {
+        return TCompressionType::ZLIB;
+    }
+    return Status::InvalidArgument(fmt::format("unsupported parquet compression codec: {}", name));
+}
+
+Status parse_column_compression_options(const std::map<std::string, std::string>& options,
+                                        ParquetWriterOptions* parsed) {
+    for (const auto& [key, value] : options) {
+        if (key.rfind(ParquetWriterOptions::COLUMN_COMPRESSION_CODEC_PREFIX, 0) == 0) {
+            std::string column = key.substr(ParquetWriterOptions::COLUMN_COMPRESSION_CODEC_PREFIX.size());
+            if (column.empty()) {
+                continue;
+            }
+            ASSIGN_OR_RETURN(auto codec, parse_parquet_codec_name(value));
+            parsed->column_compression_codec[std::move(column)] = codec;
+        } else if (key.rfind(ParquetWriterOptions::COLUMN_COMPRESSION_LEVEL_PREFIX, 0) == 0) {
+            std::string column = key.substr(ParquetWriterOptions::COLUMN_COMPRESSION_LEVEL_PREFIX.size());
+            if (column.empty()) {
+                continue;
+            }
+            int level = 0;
+            auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), level);
+            if (error != std::errc{} || end != value.data() + value.size()) {
+                return Status::InvalidArgument(
+                        fmt::format("invalid parquet compression level for column {}: {}", column, value));
+            }
+            parsed->column_compression_level[std::move(column)] = level;
+        }
+    }
+    return Status::OK();
 }
 
 // StarRocks' native Parquet reader cannot decode RLE-encoded BOOLEAN values
@@ -421,6 +474,19 @@ Status ParquetFileWriter::init() {
         builder.compression_level(*_writer_options->compression_level);
     }
 
+    for (const auto& [col_name, codec_type] : _writer_options->column_compression_codec) {
+        ASSIGN_OR_RETURN(auto col_codec, parquet::ParquetBuildHelper::convert_compression_type(codec_type));
+        builder.compression(col_name, col_codec);
+        if (!_writer_options->column_compression_level.contains(col_name)) {
+            // Arrow copies the table-wide level onto a newly configured column path.
+            // Iceberg's fallback uses the overriding codec's default unless the codecs match.
+            builder.compression_level(col_name, std::numeric_limits<int>::min());
+        }
+    }
+    for (const auto& [col_name, level] : _writer_options->column_compression_level) {
+        builder.compression_level(col_name, level);
+    }
+
     // Apply column-level dictionary encoding configuration
     for (const auto& [col_name, enabled] : _writer_options->column_dictionary_enabled) {
         if (enabled) {
@@ -506,6 +572,7 @@ Status ParquetFileWriterFactory::init() {
         }
         _parsed_options->compression_level = level;
     }
+    RETURN_IF_ERROR(parse_column_compression_options(_options, _parsed_options.get()));
     if (auto it = _options.find(ParquetWriterOptions::DATA_PAGE_VERSION); it != _options.end()) {
         if (boost::iequals(it->second, "v1")) {
             _parsed_options->data_page_version = ::parquet::ParquetDataPageVersion::V1;
