@@ -14,7 +14,9 @@
 
 package com.starrocks.qe.scheduler.dag;
 
+import com.starrocks.planner.DeltaLakeTableSink;
 import com.starrocks.planner.PlanFragment;
+import com.starrocks.qe.ConnectContext;
 import org.junit.jupiter.api.Test;
 
 import java.util.Map;
@@ -64,5 +66,25 @@ public class FragmentInstanceTableSinkDopTest {
         FragmentInstance instance = new FragmentInstance(null, execFragment);
 
         assertEquals(4, instance.getTableSinkDop());
+    }
+
+    @Test
+    public void testDeltaLakeSinkUsesPipelineSinkDop() {
+        // Like the Hive and Iceberg sinks, the Delta Lake sink passes the session's pipeline_sink_dop to the BE.
+        PlanFragment fragment = mock(PlanFragment.class);
+        when(fragment.collectScanNodes()).thenReturn(Map.of());
+        when(fragment.forceSetTableSinkDop()).thenReturn(true);
+        when(fragment.getPipelineDop()).thenReturn(4);
+        when(fragment.getSink()).thenReturn(mock(DeltaLakeTableSink.class));
+        ConnectContext context = new ConnectContext();
+        context.getSessionVariable().setPipelineSinkDop(3);
+        context.setThreadLocalInfo();
+        try {
+            FragmentInstance instance = new FragmentInstance(null, new ExecutionFragment(null, fragment, 0));
+            instance.setPipelineDop(2);
+            assertEquals(3, instance.getTableSinkDop());
+        } finally {
+            ConnectContext.remove();
+        }
     }
 }

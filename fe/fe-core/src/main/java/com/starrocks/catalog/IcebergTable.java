@@ -92,6 +92,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -110,6 +111,12 @@ import static org.apache.iceberg.TableProperties.DEFAULT_FILE_FORMAT;
 import static org.apache.iceberg.TableProperties.DEFAULT_FILE_FORMAT_DEFAULT;
 
 public class IcebergTable extends Table {
+    public static final Set<TableWriteTrait> WRITE_TRAITS = Collections.unmodifiableSet(EnumSet.of(
+            TableWriteTrait.CONNECTOR_FILE_SINK, TableWriteTrait.PIPELINE_SINK, TableWriteTrait.TABLE_SINK_FRAGMENT,
+            TableWriteTrait.HIVE_STYLE_STATIC_PARTITION, TableWriteTrait.EXTERNAL_WRITE_TARGET,
+            TableWriteTrait.CONNECTOR_SINK_OVERWRITE, TableWriteTrait.INTERNAL_CATALOG_UNSUPPORTED,
+            TableWriteTrait.NO_LOAD_TRANSACTION));
+
     private static final Logger LOG = LogManager.getLogger(IcebergTable.class);
 
     private static final String PARQUET_FORMAT = "parquet";
@@ -966,5 +973,10 @@ public class IcebergTable extends Table {
             return new IcebergTable(id, srTableName, catalogName, resourceName, catalogDBName, catalogTableName,
                     comment, fullSchema, nativeTable, icebergProperties);
         }
+    }
+
+    @Override
+    public Set<TableWriteTrait> getWriteTraits() {
+        return WRITE_TRAITS;
     }
 }

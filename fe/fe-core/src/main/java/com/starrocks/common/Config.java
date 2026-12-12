@@ -3786,6 +3786,27 @@ public class Config extends ConfigBase {
     public static long delta_lake_scan_stats_planning_budget_ms = -1L;
 
     /**
+     * Whether INSERT INTO may write Delta Lake tables. Milestone 1 appends to existing tables on AWS S3.
+     */
+    @ConfField(mutable = true)
+    public static boolean enable_delta_lake_write = false;
+
+    /**
+     * How many times Delta Kernel retries a Delta Lake INSERT commit that lost the race for a log version to
+     * another writer (it rebases onto the winning commits first). Kernel's own default is 200 retries without backoff.
+     */
+    @ConfField(mutable = true)
+    public static int delta_lake_write_commit_max_retries = 10;
+
+    /**
+     * Comma-separated S3 endpoints (host or host:port, scheme optional) that a Delta Lake INSERT may write to besides
+     * AWS S3. List only an S3-compatible store that has been verified to honour "If-None-Match: *" on PUT, which the
+     * Delta commit relies on for atomicity (for example MinIO in tests). Empty by default.
+     */
+    @ConfField(mutable = true)
+    public static String delta_lake_write_allowed_s3_endpoints = "";
+
+    /**
      * iceberg metadata cache dir
      */
     @ConfField

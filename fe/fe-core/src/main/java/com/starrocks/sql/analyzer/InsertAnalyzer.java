@@ -22,6 +22,7 @@ import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
+import com.starrocks.catalog.DeltaLakeTable;
 import com.starrocks.catalog.ExternalOlapTable;
 import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.IcebergTable;
@@ -32,6 +33,7 @@ import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableFunctionTable;
 import com.starrocks.catalog.TableName;
+import com.starrocks.catalog.TableWriteTrait;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
@@ -41,6 +43,7 @@ import com.starrocks.common.FeConstants;
 import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
+import com.starrocks.connector.delta.DeltaLakeWriteValidator;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.iceberg.IcebergRowLineageUtils;
 import com.starrocks.connector.paimon.PaimonWriteCapabilities;
@@ -214,7 +217,7 @@ public class InsertAnalyzer {
             insertStmt.setTargetPartitionIds(targetPartitionIds);
         }
 
-        if (table.isIcebergTable() || table.isHiveTable() || table.isPaimonTable()) {
+        if (table.getWriteTraits().contains(TableWriteTrait.EXTERNAL_WRITE_TARGET)) {
             validateExternalWriteTarget(insertStmt, table, session);
             if (insertStmt.isStaticKeyPartitionInsert()) {
                 checkStaticKeyPartitionInsert(insertStmt, table, insertStmt.getTargetPartitionNames());
@@ -344,7 +347,7 @@ public class InsertAnalyzer {
         // FILES() takes its schema from the select list, whose names may repeat
         int mentionedColumnSize = table instanceof TableFunctionTable && insertStmt.getTargetColumnNames() == null
                 ? targetColumns.size() : mentionedColumns.size();
-        if ((table.isIcebergTable() || table.isHiveTable() || table.isPaimonTable())
+        if (table.getWriteTraits().contains(TableWriteTrait.EXTERNAL_WRITE_TARGET)
                 && insertStmt.isStaticKeyPartitionInsert()) {
             // full column size = mentioned column size + partition column size for static partition insert
             mentionedColumnSize -= table.getPartitionColumnNames().size();
@@ -399,6 +402,8 @@ public class InsertAnalyzer {
     private static void validateExternalWriteTarget(InsertStmt insertStmt, Table table, ConnectContext session) {
         if (table instanceof PaimonTable paimonTable) {
             validatePaimonTarget(insertStmt, paimonTable, session);
+        } else if (table instanceof DeltaLakeTable deltaLakeTable) {
+            validateDeltaLakeTarget(insertStmt, deltaLakeTable);
         } else if (table instanceof HiveTable hiveTable) {
             if (hiveTable.getHiveTableType() != HiveTable.HiveTableType.MANAGED_TABLE
                     && !session.getSessionVariable().enableWriteHiveExternalTable()) {
@@ -415,8 +420,31 @@ public class InsertAnalyzer {
         }
     }
 
+    // Milestone 1 appends to an existing Delta Lake table: it must be one the sink can write (and writing enabled),
+    // with no PARTITION clause, and the statement must not read the table it writes, so the commit is a blind append.
+    private static void validateDeltaLakeTarget(InsertStmt insertStmt, DeltaLakeTable table) {
+        try {
+            DeltaLakeWriteValidator.validate(table);
+        } catch (StarRocksConnectorException e) {
+            throw new SemanticException("%s", e.getMessage());
+        }
+        if (insertStmt.isStaticKeyPartitionInsert() || insertStmt.isSpecifyPartitionNames()) {
+            throw new SemanticException("INSERT INTO a Delta Lake table with a PARTITION clause is not supported; "
+                    + "put the partition values in the select list");
+        }
+        for (Table source : AnalyzerUtils.collectAllTable(insertStmt.getQueryStatement()).values()) {
+            if (source instanceof DeltaLakeTable deltaSource
+                    && deltaSource.getCatalogName().equals(table.getCatalogName())
+                    && deltaSource.getCatalogDBName().equalsIgnoreCase(table.getCatalogDBName())
+                    && deltaSource.getCatalogTableName().equalsIgnoreCase(table.getCatalogTableName())) {
+                throw new SemanticException("The statement reads the Delta Lake table %s that it writes; "
+                        + "only appends that do not read the target table are supported", table.getName());
+            }
+        }
+    }
+
     private static void validatePartitionColumnsInTargetList(InsertStmt insertStmt, Table table) {
-        if (!(table.isHiveTable() || table.isIcebergTable())) {
+        if (!table.getWriteTraits().contains(TableWriteTrait.HIVE_STYLE_STATIC_PARTITION)) {
             return;
         }
         List<String> partitionColumnNames = table.getPartitionColumnNames();
@@ -972,7 +1000,12 @@ public class InsertAnalyzer {
         }
 
         if (insertStmt.isOverwrite()) {
-            if (!(table instanceof OlapTable) && !table.isIcebergTable() && !table.isHiveTable() && !table.isPaimonTable()) {
+            if (table instanceof DeltaLakeTable) {
+                throw unsupportedException("INSERT OVERWRITE is not supported on Delta Lake tables yet; "
+                        + "use INSERT INTO to append");
+            }
+            if (!(table instanceof OlapTable)
+                    && !table.getWriteTraits().contains(TableWriteTrait.CONNECTOR_SINK_OVERWRITE)) {
                 throw unsupportedException("Only support insert overwrite olap/iceberg/hive/paimon table");
             }
             if (table instanceof OlapTable olapTable && olapTable.getState() != NORMAL
@@ -1000,7 +1033,8 @@ public class InsertAnalyzer {
             throw unsupportedException("Only support insert into olap/mysql/iceberg/hive table");
         }
 
-        if ((table.isHiveTable() || table.isIcebergTable()) && CatalogMgr.isInternalCatalog(catalogName)) {
+        if (table.getWriteTraits().contains(TableWriteTrait.INTERNAL_CATALOG_UNSUPPORTED)
+                && CatalogMgr.isInternalCatalog(catalogName)) {
             throw unsupportedException(String.format("Doesn't support %s table sink in the internal catalog. " +
                     "You need to use %s catalog.", table.getType(), table.getType()));
         }

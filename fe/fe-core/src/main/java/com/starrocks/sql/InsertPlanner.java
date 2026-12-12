@@ -24,6 +24,7 @@ import com.starrocks.alter.reshard.presplit.PreSplitEstimates;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.ColumnId;
 import com.starrocks.catalog.Database;
+import com.starrocks.catalog.DeltaLakeTable;
 import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.MaterializedIndexMeta;
@@ -36,6 +37,7 @@ import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableFunctionTable;
 import com.starrocks.catalog.TableName;
+import com.starrocks.catalog.TableWriteTrait;
 import com.starrocks.common.Config;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReport;
@@ -43,6 +45,7 @@ import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.profile.Timer;
 import com.starrocks.common.profile.Tracers;
+import com.starrocks.connector.delta.DeltaLakeWriteLayout;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.iceberg.IcebergApiConverter;
 import com.starrocks.connector.iceberg.IcebergRowLineageUtils;
@@ -51,6 +54,7 @@ import com.starrocks.connector.paimon.PaimonUtils;
 import com.starrocks.load.Load;
 import com.starrocks.planner.BlackHoleTableSink;
 import com.starrocks.planner.DataSink;
+import com.starrocks.planner.DeltaLakeTableSink;
 import com.starrocks.planner.DescriptorTable;
 import com.starrocks.planner.HiveTableSink;
 import com.starrocks.planner.IcebergTableSink;
@@ -548,6 +552,16 @@ public class InsertPlanner {
         optExprBuilder =
                 castOutputColumnsTypeToTargetColumns(columnRefFactory, insertStmt, outputColumns, optExprBuilder);
 
+        //7a. Delta Lake sink takes the data columns first and the partition columns last
+        if (targetTable instanceof DeltaLakeTable deltaLakeTable) {
+            List<Integer> sinkOrder = DeltaLakeWriteLayout.sinkOrder(outputFullSchema,
+                    deltaLakeTable.getPartitionColumnNames());
+            List<ColumnRefOperator> sinkColumns = DeltaLakeWriteLayout.inSinkOrder(outputColumns, sinkOrder);
+            outputFullSchema = DeltaLakeWriteLayout.inSinkOrder(outputFullSchema, sinkOrder);
+            outputColumns.clear();
+            outputColumns.addAll(sinkColumns);
+        }
+
         //8. Optimize logical plan and build physical plan
         logicalPlan = new LogicalPlan(optExprBuilder, outputColumns, logicalPlan.getCorrelation());
 
@@ -571,8 +585,8 @@ public class InsertPlanner {
             session.getSessionVariable().setEnableLocalShuffleAgg(false);
             session.getSessionVariable().setEnableMaterializedViewRewrite(enableMVRewrite);
             // Enable spill for connector sinks before planning, so the optimizer and the fragments see spill on.
-            if (currentVariable.isEnableConnectorSinkSpill() && (targetTable instanceof IcebergTable
-                    || targetTable instanceof HiveTable || targetTable instanceof TableFunctionTable)) {
+            if (currentVariable.isEnableConnectorSinkSpill()
+                    && targetTable.getWriteTraits().contains(TableWriteTrait.CONNECTOR_FILE_SINK)) {
                 currentVariable.setEnableSpill(true);
                 if (currentVariable.getConnectorSinkSpillMemLimitThreshold() < currentVariable.getSpillMemLimitThreshold()) {
                     currentVariable.setSpillMemLimitThreshold(currentVariable.getConnectorSinkSpillMemLimitThreshold());
@@ -728,6 +742,9 @@ public class InsertPlanner {
             } else if (targetTable instanceof HiveTable) {
                 dataSink = new HiveTableSink((HiveTable) targetTable, tupleDesc,
                         isKeyPartitionStaticInsert(insertStmt, queryRelation), session.getSessionVariable());
+            } else if (targetTable instanceof DeltaLakeTable deltaLakeTable) {
+                dataSink = DeltaLakeTableSink.create(deltaLakeTable, tupleDesc, outputFullSchema,
+                        session.getSessionVariable());
             } else if (targetTable instanceof PaimonTable paimonTable) {
                 try {
                     TPaimonOverwriteMode overwriteMode = paimonOverwriteMode(insertStmt, paimonTable,
@@ -749,8 +766,7 @@ public class InsertPlanner {
 
             ConnectorSinkShuffleSpec.forTable(targetTable).ifPresent(spec -> spec.applyToExecPlan(execPlan, dataSink));
             PlanFragment sinkFragment = execPlan.getFragments().get(0);
-            if (canUsePipeline && (targetTable instanceof OlapTable || targetTable.isIcebergTable() ||
-                    targetTable.isHiveTable() || targetTable.isPaimonTable() || targetTable.isTableFunctionTable())) {
+            if (canUsePipeline && targetTable.getWriteTraits().contains(TableWriteTrait.TABLE_SINK_FRAGMENT)) {
                 if (shuffleServiceEnable) {
                     // For shuffle insert into, we only support tablet sink dop = 1
                     // because for tablet sink dop > 1, local passthourgh exchange will influence the order of sending,
@@ -774,6 +790,8 @@ public class InsertPlanner {
                     sinkFragment.setHasHiveTableSink();
                 } else if (targetTable.isIcebergTable()) {
                     sinkFragment.setHasIcebergTableSink();
+                } else if (targetTable.isDeltalakeTable()) {
+                    sinkFragment.setHasDeltaLakeTableSink();
                 } else if (targetTable.isPaimonTable()) {
                     sinkFragment.setHasPaimonTableSink();
                 } else if (targetTable.isTableFunctionTable()) {
@@ -1455,7 +1473,7 @@ public class InsertPlanner {
     static void checkExternalWriteTypes(Table table, List<Column> columns, List<ColumnRefOperator> outputColumns) {
         Preconditions.checkState(columns.size() == outputColumns.size(),
                 "columns size %s must equal outputColumns size %s", columns.size(), outputColumns.size());
-        if (!table.isIcebergTable() && !table.isHiveTable() && !table.isTableFunctionTable()) {
+        if (!table.getWriteTraits().contains(TableWriteTrait.CONNECTOR_FILE_SINK)) {
             return;
         }
         for (int i = 0; i < columns.size(); i++) {
@@ -1508,7 +1526,7 @@ public class InsertPlanner {
     private boolean isKeyPartitionStaticInsert(InsertStmt insertStmt, QueryRelation queryRelation) {
         Table targetTable = insertStmt.getTargetTable();
 
-        if (!(targetTable.isHiveTable() || targetTable.isIcebergTable())) {
+        if (!targetTable.getWriteTraits().contains(TableWriteTrait.HIVE_STYLE_STATIC_PARTITION)) {
             return false;
         }
 
