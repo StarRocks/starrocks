@@ -87,8 +87,13 @@ concept FloatingPoint = std::is_floating_point_v<T>;
 template <FloatingPoint T>
 struct SorterComparator<T> {
     static int compare(T lhs, T rhs) {
-        lhs = std::isnan(lhs) ? 0 : lhs;
-        rhs = std::isnan(rhs) ? 0 : rhs;
+        // All NaNs compare equal and greater than every numeric value, including infinity.
+        if (std::isnan(lhs)) {
+            return std::isnan(rhs) ? 0 : 1;
+        }
+        if (std::isnan(rhs)) {
+            return -1;
+        }
         if (lhs == rhs) {
             return 0;
         } else if (lhs < rhs) {

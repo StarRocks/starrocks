@@ -1184,6 +1184,18 @@ bool OrcChunkReader::_add_runtime_filter(const uint64_t column_id, const SlotDes
     orc::PredicateDataType pred_type = type_it->second;
     auto minmax = rf->get_min_max_filter();
     if (minmax == nullptr) return false;
+    // ORC statistics predicates use IEEE comparisons, not the TopN sorting order.
+    if (ltype == TYPE_FLOAT) {
+        auto* xrf = dynamic_cast<const MinMaxRuntimeFilter<TYPE_FLOAT>*>(minmax);
+        if (xrf != nullptr && xrf->uses_sorter_comparator()) {
+            return false;
+        }
+    } else if (ltype == TYPE_DOUBLE) {
+        auto* xrf = dynamic_cast<const MinMaxRuntimeFilter<TYPE_DOUBLE>*>(minmax);
+        if (xrf != nullptr && xrf->uses_sorter_comparator()) {
+            return false;
+        }
+    }
     switch (ltype) {
         ADD_RF_BOOLEAN_TYPE(LogicalType::TYPE_BOOLEAN);
         ADD_RF_INT_TYPE(LogicalType::TYPE_TINYINT);

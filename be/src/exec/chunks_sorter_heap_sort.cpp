@@ -16,6 +16,7 @@
 
 #include <functional>
 #include <memory>
+#include <type_traits>
 #include <vector>
 
 #include "base/utility/defer_op.h"
@@ -242,7 +243,10 @@ void ChunksSorterHeapSort::_do_filter_data_for_type(detail::ChunkHolder* chunk_h
                 filter_data[i] = null_compare_flag > 0;
             } else {
                 DCHECK(!null_data[i] && !top_is_null);
-                if (sort_order_flag > 0) {
+                if constexpr (std::is_floating_point_v<RunTimeCppType<TYPE>>) {
+                    const int cmp = SorterComparator<RunTimeCppType<TYPE>>::compare(order_by_data[i], need_filter_data);
+                    filter_data[i] = sort_order_flag > 0 ? cmp < 0 : cmp > 0;
+                } else if (sort_order_flag > 0) {
                     filter_data[i] = order_by_data[i] < need_filter_data;
                 } else {
                     filter_data[i] = order_by_data[i] > need_filter_data;
@@ -270,6 +274,12 @@ void ChunksSorterHeapSort::_do_filter_data_for_type(detail::ChunkHolder* chunk_h
                 for (int i = 0; i < row_sz; ++i) {
                     filter_data[i] = (*order_by_data[i]) > (*need_filter_data);
                 }
+            }
+        } else if constexpr (std::is_floating_point_v<RunTimeCppType<TYPE>>) {
+            const auto& order_by_data = order_by_column->immutable_data();
+            for (int i = 0; i < row_sz; ++i) {
+                const int cmp = SorterComparator<RunTimeCppType<TYPE>>::compare(order_by_data[i], need_filter_data);
+                filter_data[i] = sort_order_flag > 0 ? cmp < 0 : cmp > 0;
             }
         } else {
             const auto& order_by_data = order_by_column->immutable_data();
