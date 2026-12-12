@@ -20,14 +20,17 @@ import com.starrocks.sql.ast.OrderByElement;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.ast.expression.VarBinaryLiteral;
 import com.starrocks.sql.formatter.AST2SQLVisitor;
 import com.starrocks.sql.formatter.FormatOptions;
 import com.starrocks.sql.parser.SqlParser;
+import com.starrocks.sql.spm.SPMAst2SQLBuilder;
 import com.starrocks.type.Type;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.stream.Collectors;
 
@@ -113,6 +116,34 @@ public class AstToSQLBuilderTest {
         String digest = AstToSQLBuilder.toDigest(SqlParser.parseSingleStatement("select DATE '2020-02-02'",
                 SqlModeHelper.MODE_DEFAULT));
         Assertions.assertFalse(digest.contains("DATE"), digest);
+    }
+
+    @Test
+    public void testBinaryLiteralKeepsItsBytesInGeneratedSql() {
+        // A view definition is generated from the AST and parsed again. Without the X prefix the hex digits of a binary
+        // literal read back as a string literal, which holds other bytes: '6161' is four bytes, X'6161' is 'aa'.
+        String sql = "select X'6161' as b, X'' as e, [X'00ff'] as a";
+        String generated = AstToSQLBuilder.toSQL(AnalyzeTestUtil.analyzeSuccess(sql));
+        Assertions.assertTrue(generated.contains("X'6161' AS `b`"), generated);
+        Assertions.assertTrue(generated.contains("X'' AS `e`"), generated);
+        Assertions.assertTrue(generated.contains("X'00FF'"), generated);
+        Assertions.assertEquals(outputTypesOf(sql), outputTypesOf(generated), generated);
+
+        QueryStatement readBack = (QueryStatement) AnalyzeTestUtil.analyzeSuccess(generated);
+        Expr bytes = readBack.getQueryRelation().getOutputExpression().get(0);
+        Assertions.assertInstanceOf(VarBinaryLiteral.class, bytes, generated);
+        Assertions.assertArrayEquals("aa".getBytes(StandardCharsets.UTF_8), ((VarBinaryLiteral) bytes).getValue());
+
+        generated = AstToSQLBuilder.toSQL(AnalyzeTestUtil.analyzeSuccess("select v1 from t0 where X'6161' = X'6262'"));
+        Assertions.assertTrue(generated.contains("X'6161' = X'6262'"), generated);
+
+        // the digests print the literal as ?
+        String digest = AstToSQLBuilder.toDigest(SqlParser.parseSingleStatement("select X'6161'",
+                SqlModeHelper.MODE_DEFAULT));
+        Assertions.assertFalse(digest.contains("6161"), digest);
+        String spmDigest = new SPMAst2SQLBuilder(false, true).build(
+                (QueryStatement) AnalyzeTestUtil.analyzeSuccess("select X'6161'"));
+        Assertions.assertFalse(spmDigest.contains("6161"), spmDigest);
     }
 
     @Test
