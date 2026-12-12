@@ -85,7 +85,7 @@ under the License.
         <protobuf-java.version>3.25.9</protobuf-java.version>
         <paimon.version>2.0.0</paimon.version>
         <fluss.version>1.0.0</fluss.version>
-        <delta-kernel.version>4.3.0</delta-kernel.version>
+        <delta-kernel.version>4.5.0</delta-kernel.version>
         <iceberg.version>1.12.0</iceberg.version>
         <staros.version>4.3-rc3</staros.version>
         <!-- hadoop-azure requires no more than jetty10+ -->
