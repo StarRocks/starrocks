@@ -261,6 +261,46 @@ public class AnalyzeUtilTest {
         Assertions.assertEquals(expectedTables, tableNames);
     }
 
+    // The tables a statement reads, as collectAllTable reports them before analysis (SPM auto capture uses it so).
+    private static Set<String> tablesReadBeforeAnalyze(String sql) {
+        StatementBase statementBase = SqlParser.parse(sql, 0L).get(0);
+        return AnalyzerUtils.collectAllTable(statementBase).keySet().stream()
+                .map(TableName::toString).collect(Collectors.toSet());
+    }
+
+    @Test
+    public void testCollectTableKeepsRecursiveCteUnionWithClauseWithoutAnalyze() {
+        // A recursive CTE that does not read itself falls back to an ordinary CTE: the union's own with clause is
+        // in scope for both operands, so w is that CTE and t1 is the table read.
+        Assertions.assertEquals(Set.of("t1", "t2"), tablesReadBeforeAnalyze(
+                "with recursive q as (with w as (select v1 from t1) select v1 from w union all select v1 from w) " +
+                        "select * from q join t2 on q.v1 = t2.v1"));
+
+        // A CTE of the union's with clause shadows a same-named table for every operand.
+        Assertions.assertEquals(Set.of("t1"), tablesReadBeforeAnalyze(
+                "with recursive q as (with t0 as (select v1 from t1) select v1 from t0 " +
+                        "union all select v1 from t0) select * from q"));
+
+        // A recursive member sees both the union's with clause and the recursive CTE itself.
+        Assertions.assertEquals(Set.of("t1"), tablesReadBeforeAnalyze(
+                "with recursive q(n) as (with w as (select v1 from t1) select v1 from w " +
+                        "union all select q.n + 1 from q join w on q.n = w.v1 where q.n < 10) select * from q"));
+
+        // A CTE of the union's with clause that no operand reads still has its table collected, as visitSetOp does.
+        Assertions.assertEquals(Set.of("t1"), tablesReadBeforeAnalyze(
+                "with recursive q as (with w as (select v1 from t1) select 1 union all select 2) select * from q"));
+
+        // The union's with clause comes before the recursive CTE's name: inside it, q is still a table.
+        Assertions.assertEquals(Set.of("q"), tablesReadBeforeAnalyze(
+                "with recursive q as (with w as (select v1 from q) select v1 from w " +
+                        "union all select v1 from q) select * from q"));
+
+        // The union's scope ends with the recursive CTE: w after it is a table again.
+        Assertions.assertEquals(Set.of("t1", "w"), tablesReadBeforeAnalyze(
+                "with recursive q as (with w as (select v1 from t1) select v1 from w union all select v1 from w) " +
+                        "select * from q join w on q.v1 = w.v1"));
+    }
+
     @Test
     public void testQueryStatementCollectColumns() {
         // base
