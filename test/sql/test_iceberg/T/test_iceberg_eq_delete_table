@@ -1,5 +1,5 @@
 -- name: testIcebergEqDeleteTable
-create external catalog iceberg_sql_test_${uuid0} PROPERTIES ("type"="iceberg", "iceberg.catalog.type"="hive", "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}","enable_iceberg_metadata_cache"="true",${storage_props});
+function: create_catalog("iceberg_sql_test_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}", "enable_iceberg_metadata_cache": "true"})
 
 set new_planner_optimize_timeout = 30000;
 

@@ -2,12 +2,7 @@
 
 shell: ${storage_cli} mkdir ${storage_root}/test_sink/test_iceberg_sink_null_partition/${uuid0} > /dev/null
 
-create external catalog `ice_hadoop${uuid0}`
-properties (
-"type"  =  "iceberg",
-"iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="${storage_root}/test_sink/test_iceberg_sink_null_partition/${uuid0}"
-);
+function: create_catalog("ice_hadoop${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_sink/test_iceberg_sink_null_partition/${uuid0}"})
 
 create database ice_hadoop${uuid0}.ice_hadoop_db${uuid0};
 
@@ -36,12 +31,7 @@ shell: ${storage_cli} rm -rf ${storage_root}/test_catalog/test_iceberg_sink_null
 
 shell: ${storage_cli} mkdir ${storage_root}/test_sink/test_iceberg_sink_case_insensitive/${uuid0} > /dev/null
 
-create external catalog `ice_hadoop${uuid0}`
-properties (
-"type"  =  "iceberg",
-"iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="${storage_root}/test_sink/test_iceberg_sink_case_insensitive/${uuid0}"
-);
+function: create_catalog("ice_hadoop${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_sink/test_iceberg_sink_case_insensitive/${uuid0}"})
 
 create database ice_hadoop${uuid0}.ice_hadoop_db${uuid0};
 

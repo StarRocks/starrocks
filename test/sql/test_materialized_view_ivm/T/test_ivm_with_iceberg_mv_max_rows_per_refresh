@@ -2,13 +2,7 @@
 -- mv_max_rows_per_refresh must split a large incremental delta into multiple bounded task runs
 -- on the asynchronous IVM path. Sync refresh always uses the whole delta, so this drives an
 -- async REFRESH and counts the resulting INCREMENTAL task runs.
-create external catalog mv_iceberg_${uuid0}
-properties
-(
-    "type" = "iceberg",
-    "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}"
-);
+function: create_catalog("mv_iceberg_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 set catalog mv_iceberg_${uuid0};
 create database mv_ice_db_${uuid0};
 use mv_ice_db_${uuid0};

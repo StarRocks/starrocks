@@ -3,12 +3,7 @@
 
 shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_v3_default_value/${uuid0} > /dev/null
 
-create external catalog `ice_def_hadoop${uuid0}`
-properties (
-"type"  =  "iceberg",
-"iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="${storage_root}/test_iceberg_v3_default_value/${uuid0}"
-);
+function: create_catalog("ice_def_hadoop${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_v3_default_value/${uuid0}"})
 
 create database ice_def_hadoop${uuid0}.ice_def_db${uuid0};
 
@@ -38,12 +33,7 @@ shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_v3_default_value/${uui
 
 shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_v3_default_value_insert/${uuid0} > /dev/null
 
-create external catalog `ice_def_insert${uuid0}`
-properties (
-"type"  =  "iceberg",
-"iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="${storage_root}/test_iceberg_v3_default_value_insert/${uuid0}"
-);
+function: create_catalog("ice_def_insert${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_v3_default_value_insert/${uuid0}"})
 
 create database ice_def_insert${uuid0}.ice_def_db${uuid0};
 
@@ -86,12 +76,7 @@ shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_v3_default_value_inser
 
 shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_v3_default_value_alter/${uuid0} > /dev/null
 
-create external catalog `ice_def_alter${uuid0}`
-properties (
-"type"  =  "iceberg",
-"iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="${storage_root}/test_iceberg_v3_default_value_alter/${uuid0}"
-);
+function: create_catalog("ice_def_alter${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_v3_default_value_alter/${uuid0}"})
 
 create database ice_def_alter${uuid0}.ice_def_db${uuid0};
 
@@ -131,12 +116,7 @@ shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_v3_default_value_alter
 
 shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_v3_default_value_types/${uuid0} > /dev/null
 
-create external catalog `ice_def_types${uuid0}`
-properties (
-"type"  =  "iceberg",
-"iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="${storage_root}/test_iceberg_v3_default_value_types/${uuid0}"
-);
+function: create_catalog("ice_def_types${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_v3_default_value_types/${uuid0}"})
 
 create database ice_def_types${uuid0}.ice_def_db${uuid0};
 
@@ -175,12 +155,7 @@ shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_v3_default_value_types
 
 shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_v3_default_value_schema/${uuid0} > /dev/null
 
-create external catalog `ice_def_schema${uuid0}`
-properties (
-"type"  =  "iceberg",
-"iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="${storage_root}/test_iceberg_v3_default_value_schema/${uuid0}"
-);
+function: create_catalog("ice_def_schema${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_v3_default_value_schema/${uuid0}"})
 
 create database ice_def_schema${uuid0}.ice_def_db${uuid0};
 
@@ -229,12 +204,7 @@ shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_v3_default_value_schem
 
 shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_v3_default_value_required/${uuid0} > /dev/null
 
-create external catalog `ice_def_req${uuid0}`
-properties (
-"type"  =  "iceberg",
-"iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="${storage_root}/test_iceberg_v3_default_value_required/${uuid0}"
-);
+function: create_catalog("ice_def_req${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_v3_default_value_required/${uuid0}"})
 
 create database ice_def_req${uuid0}.ice_def_db${uuid0};
 

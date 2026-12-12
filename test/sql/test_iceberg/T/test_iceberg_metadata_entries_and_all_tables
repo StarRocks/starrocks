@@ -2,11 +2,7 @@
 -- The partition column of $files, $entries (including the DELETED entries of an overwrite) and the tables over all
 -- snapshots: $all_data_files, $all_delete_files, $all_manifests and $all_entries.
 
-create external catalog iceberg_meta_${uuid0} PROPERTIES ("type"="iceberg",
-    "iceberg.catalog.type"="hive",
-    "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("iceberg_meta_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 
 create database iceberg_meta_${uuid0}.db_${uuid0};
 set catalog iceberg_meta_${uuid0};

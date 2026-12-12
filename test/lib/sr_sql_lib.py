@@ -1006,6 +1006,27 @@ class StarrocksSQLApiLib(object):
         tools.assert_is_not_none(builder, "unknown iceberg catalog type: %s" % catalog_type)
         return builder(catalog_name)
 
+    def create_catalog(self, catalog_name, properties):
+        """Create an external catalog from a properties dict.
+
+        The dict mirrors the SQL ``PROPERTIES (...)`` block. For an Iceberg
+        Hive/Hadoop catalog the configured object store's credentials are
+        added, so a case never writes them. Other catalog types keep exactly
+        the properties they pass (they may test their own credentials).
+        """
+        merged = dict(properties)
+        is_iceberg_object_store = (
+            str(merged.get("type", "")).lower() == "iceberg"
+            and str(merged.get("iceberg.catalog.type", "")).lower() in ("hive", "hadoop")
+        )
+        if is_iceberg_object_store:
+            for key, value in self.storage_catalog_props.items():
+                merged.setdefault(key, value)
+        body = ",\n  ".join('"%s" = "%s"' % (key, value) for key, value in merged.items())
+        sql = "create external catalog %s properties (\n  %s\n)" % (catalog_name, body)
+        res = self.execute_sql(sql)
+        tools.assert_true(res["status"], "create catalog failed: %s" % res.get("msg"))
+
     def _create_iceberg_catalog_from_properties(self, catalog_name, properties):
         """Create a catalog from the case's property dict plus storage credentials."""
         merged = {"type": "iceberg"}

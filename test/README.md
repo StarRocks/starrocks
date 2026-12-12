@@ -69,13 +69,17 @@ hard-coding OSS:
   embedded in a `function:` argument, write the Python string with single
   quotes and the SQL with double quotes.
 
-Catalog creation goes through `create_iceberg_catalog`, which takes the same
-properties a case would have written in `PROPERTIES (...)` and adds the
-backend's credentials in Python:
+Catalog creation goes through `create_catalog(name, properties)`, which takes
+the same properties a case would have written in `PROPERTIES (...)`. For an
+Iceberg Hive/Hadoop catalog it adds the backend's credentials; other catalog
+types keep exactly the properties they pass:
 
 ```sql
-function: create_iceberg_catalog("iceberg_cat_${uuid0}", {"iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/db/warehouse/"})
+function: create_catalog("iceberg_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/db/warehouse/"})
 ```
+
+`create_iceberg_catalog(name, "hive"|"hadoop")` remains for the legacy form
+that derives its configuration from sr.conf.
 
 Select the backend under `[replace]` and keep the credentials in `[env.oss]`:
 

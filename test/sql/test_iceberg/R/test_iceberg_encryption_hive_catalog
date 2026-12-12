@@ -1,13 +1,7 @@
 -- name: test_iceberg_encryption_hive_catalog
-create external catalog iceberg_enc_hive_${uuid0}
-PROPERTIES ( "type"  =  "iceberg",
-    "iceberg.catalog.type"  =  "hive",
-    "iceberg.catalog.hive.metastore.uris"="${hive_metastore_uris}",
-    ${storage_props},
-    "enable_iceberg_metadata_cache"="false",
-    "encryption.kms-impl"="com.starrocks.connector.iceberg.StaticKeyManagementClient",
-    "encryption.static-kms.keys"="sql-tester-key:c3RhcnJvY2tzLXNxbC10ZXN0ZXItbWFzdGVyLWtleSE=");
+function: create_catalog("iceberg_enc_hive_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${hive_metastore_uris}", "enable_iceberg_metadata_cache": "false", "encryption.kms-impl": "com.starrocks.connector.iceberg.StaticKeyManagementClient", "encryption.static-kms.keys": "sql-tester-key:c3RhcnJvY2tzLXNxbC10ZXN0ZXItbWFzdGVyLWtleSE="})
 -- result:
+None
 -- !result
 create database iceberg_enc_hive_${uuid0}.iceberg_enc_db_${uuid0} properties (
     "location" = "${storage_root}/test_iceberg_encryption_hive_catalog/${uuid0}/iceberg_enc_db_${uuid0}"

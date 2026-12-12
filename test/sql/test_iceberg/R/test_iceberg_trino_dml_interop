@@ -13,11 +13,9 @@ trino: DELETE FROM iceberg.trino_orc_pd_${uuid0}.t WHERE id = 1;
 -- result:
 1
 -- !result
-create external catalog ice_cat_${uuid0} properties ("type" = "iceberg", "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 -- result:
+None
 -- !result
 delete from ice_cat_${uuid0}.trino_orc_pd_${uuid0}.t where v = 'c';
 -- result:
@@ -64,11 +62,9 @@ trino: UPDATE iceberg.trino_lineage_${uuid0}.t SET v = 'a2' WHERE id = 1;
 -- result:
 1
 -- !result
-create external catalog ice_cat_${uuid0} properties ("type" = "iceberg", "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 -- result:
+None
 -- !result
 select id, v, _row_id, _last_updated_sequence_number from ice_cat_${uuid0}.trino_lineage_${uuid0}.t order by id;
 -- result:
@@ -118,11 +114,9 @@ trino: INSERT INTO iceberg.trino_orc_pos_${uuid0}.t SELECT x, 'v' || CAST(x AS v
 -- result:
 10000
 -- !result
-create external catalog ice_cat_${uuid0} properties ("type" = "iceberg", "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 -- result:
+None
 -- !result
 select min(_pos), max(_pos), count(distinct _pos) from ice_cat_${uuid0}.trino_orc_pos_${uuid0}.t;
 -- result:

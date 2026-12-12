@@ -1,12 +1,7 @@
 -- name: test_external_catalog_information_schema_pattern
 shell: ${storage_cli} mkdir ${storage_root}/test_external_catalog_information_schema_pattern/${uuid0} > /dev/null
 
-create external catalog `ice_hadoop${uuid0}`
-properties (
-"type"  =  "iceberg",
-"iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="${storage_root}/test_external_catalog_information_schema_pattern/${uuid0}"
-);
+function: create_catalog("ice_hadoop${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_external_catalog_information_schema_pattern/${uuid0}"})
 
 set catalog ice_hadoop${uuid0};
 

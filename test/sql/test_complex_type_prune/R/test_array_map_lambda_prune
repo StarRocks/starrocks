@@ -16,11 +16,9 @@ trino: INSERT INTO iceberg.sqltest_db_${uuid0}.t VALUES (4, array[row(4, 'z', 44
 -- result:
 1
 -- !result
-create external catalog ice_cat_${uuid0} properties ("type" = "iceberg", "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 -- result:
+None
 -- !result
 use ice_cat_${uuid0}.sqltest_db_${uuid0};
 -- result:

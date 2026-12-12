@@ -1,10 +1,5 @@
 -- name: test_iceberg_stats_source
-create external catalog iceberg_stats_source_${uuid0} PROPERTIES (
-    "type"="iceberg",
-    "iceberg.catalog.type"="hive",
-    "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("iceberg_stats_source_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 
 create database iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0} properties (
     "location" = "${storage_root}/iceberg_stats_source_${uuid0}/test_iceberg_stats_source/${uuid0}"

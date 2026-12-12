@@ -2,11 +2,7 @@
 -- rewrite_data_files also picks a data file above min_file_size_bytes when its file-scoped position deletes delete
 -- at least delete_ratio_threshold of its rows, or when at least delete_file_threshold delete files apply to it. The delete files of a rewritten data file are removed with it; other files are left alone.
 
-create external catalog iceberg_rw_del_${uuid0} PROPERTIES ("type"="iceberg",
-    "iceberg.catalog.type"="hive",
-    "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("iceberg_rw_del_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 
 create database iceberg_rw_del_${uuid0}.db_${uuid0};
 set catalog iceberg_rw_del_${uuid0};

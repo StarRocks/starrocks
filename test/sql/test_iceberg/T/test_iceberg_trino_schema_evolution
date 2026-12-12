@@ -8,10 +8,7 @@ trino: ALTER TABLE iceberg.sqltest_db_${uuid0}.t ADD COLUMN c integer DEFAULT 7;
 trino: ALTER TABLE iceberg.sqltest_db_${uuid0}.t ADD COLUMN tm time(6) DEFAULT TIME '01:02:03';
 trino: ALTER TABLE iceberg.sqltest_db_${uuid0}.t ADD COLUMN tz timestamp(6) with time zone DEFAULT TIMESTAMP '2024-01-01 00:00:01 UTC';
 trino: INSERT INTO iceberg.sqltest_db_${uuid0}.t VALUES (3, 8, TIME '04:05:06', TIMESTAMP '2024-07-01 12:00:00 UTC');
-create external catalog ice_cat_${uuid0} properties ("type" = "iceberg", "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 set time_zone = 'UTC';
 select id, c, tm, tz from ice_cat_${uuid0}.sqltest_db_${uuid0}.t order by id;
 select id from ice_cat_${uuid0}.sqltest_db_${uuid0}.t where c = 7 order by id;
@@ -36,10 +33,7 @@ trino: ALTER TABLE iceberg.sqltest_db_${uuid0}.t DROP COLUMN d;
 trino: ALTER TABLE iceberg.sqltest_db_${uuid0}.t ADD COLUMN d integer;
 trino: ALTER TABLE iceberg.sqltest_db_${uuid0}.t ADD COLUMN s.b integer;
 trino: INSERT INTO iceberg.sqltest_db_${uuid0}.t VALUES (3, 'z', row(300, 3000), 30);
-create external catalog ice_cat_${uuid0} properties ("type" = "iceberg", "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 select id, c1_new, d, s from ice_cat_${uuid0}.sqltest_db_${uuid0}.t order by id;
 select id, s.a_new, s.b from ice_cat_${uuid0}.sqltest_db_${uuid0}.t order by id;
 select id, s.b from ice_cat_${uuid0}.sqltest_db_${uuid0}.t order by id;
@@ -56,10 +50,7 @@ trino: INSERT INTO iceberg.sqltest_db_${uuid0}.t VALUES (1, row('n1', 10), array
 trino: ALTER TABLE iceberg.sqltest_db_${uuid0}.t ADD COLUMN s.b integer;
 trino: ALTER TABLE iceberg.sqltest_db_${uuid0}.t ADD COLUMN l.element.b integer;
 trino: INSERT INTO iceberg.sqltest_db_${uuid0}.t VALUES (3, row('n3', 30, 300), array[row(3, 33)]);
-create external catalog ice_cat_${uuid0} properties ("type" = "iceberg", "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 select id, s, l from ice_cat_${uuid0}.sqltest_db_${uuid0}.t order by id;
 select id, s.b from ice_cat_${uuid0}.sqltest_db_${uuid0}.t order by id;
 select id, array_map(x -> x.b, l) from ice_cat_${uuid0}.sqltest_db_${uuid0}.t order by id;
@@ -79,10 +70,7 @@ trino: ALTER TABLE iceberg.sqltest_db_${uuid0}.t ADD COLUMN c integer DEFAULT 7;
 trino: ALTER TABLE iceberg.sqltest_db_${uuid0}.t ADD COLUMN e varchar DEFAULT '';
 trino: ALTER TABLE iceberg.sqltest_db_${uuid0}.t ADD COLUMN bin varbinary DEFAULT X'616263';
 trino: INSERT INTO iceberg.sqltest_db_${uuid0}.t VALUES (6, row(row(60, 600), 6), 8, 'z', X'00ff');
-create external catalog ice_cat_${uuid0} properties ("type" = "iceberg", "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 select id, n, c, e, hex(bin) from ice_cat_${uuid0}.sqltest_db_${uuid0}.t order by id;
 select id, n.t.b from ice_cat_${uuid0}.sqltest_db_${uuid0}.t order by id;
 select id from ice_cat_${uuid0}.sqltest_db_${uuid0}.t where n.t is null order by id;
@@ -106,10 +94,7 @@ trino: ALTER TABLE iceberg.sqltest_db_${uuid0}.t ADD COLUMN c integer DEFAULT 7;
 trino: ALTER TABLE iceberg.sqltest_db_${uuid0}.t ADD COLUMN e varchar DEFAULT '';
 trino: ALTER TABLE iceberg.sqltest_db_${uuid0}.t ADD COLUMN bin varbinary DEFAULT X'616263';
 trino: INSERT INTO iceberg.sqltest_db_${uuid0}.t VALUES (6, row(row(60, 600), 6), 8, 'z', X'00ff');
-create external catalog ice_cat_${uuid0} properties ("type" = "iceberg", "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 select id, n, c, e, hex(bin) from ice_cat_${uuid0}.sqltest_db_${uuid0}.t order by id;
 select id, n.t.b from ice_cat_${uuid0}.sqltest_db_${uuid0}.t order by id;
 select id from ice_cat_${uuid0}.sqltest_db_${uuid0}.t where n.t is null order by id;

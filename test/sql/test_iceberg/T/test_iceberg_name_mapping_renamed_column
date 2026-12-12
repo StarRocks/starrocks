@@ -2,11 +2,7 @@
 -- Parquet files without field ids (written by a hive table, registered with add_files) are matched by name. After a
 -- rename, the table's schema.name-mapping.default keeps the older name, so the renamed column still reads its values.
 
-create external catalog iceberg_nm_${uuid0} PROPERTIES ("type"="iceberg",
-    "iceberg.catalog.type"="hive",
-    "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("iceberg_nm_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 
 create external catalog hive_nm_${uuid0} PROPERTIES ("type"="hive",
     "hive.metastore.uris"="${hive_metastore_uris}",

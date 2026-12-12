@@ -22,11 +22,9 @@ trino: INSERT INTO iceberg.sqltest_db_${uuid0}.t VALUES (3, 8, TIME '04:05:06', 
 -- result:
 1
 -- !result
-create external catalog ice_cat_${uuid0} properties ("type" = "iceberg", "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 -- result:
+None
 -- !result
 set time_zone = 'UTC';
 -- result:
@@ -103,11 +101,9 @@ trino: INSERT INTO iceberg.sqltest_db_${uuid0}.t VALUES (3, 'z', row(300, 3000),
 -- result:
 1
 -- !result
-create external catalog ice_cat_${uuid0} properties ("type" = "iceberg", "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 -- result:
+None
 -- !result
 select id, c1_new, d, s from ice_cat_${uuid0}.sqltest_db_${uuid0}.t order by id;
 -- result:
@@ -162,11 +158,9 @@ trino: INSERT INTO iceberg.sqltest_db_${uuid0}.t VALUES (3, row('n3', 30, 300), 
 -- result:
 1
 -- !result
-create external catalog ice_cat_${uuid0} properties ("type" = "iceberg", "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 -- result:
+None
 -- !result
 select id, s, l from ice_cat_${uuid0}.sqltest_db_${uuid0}.t order by id;
 -- result:
@@ -227,11 +221,9 @@ trino: INSERT INTO iceberg.sqltest_db_${uuid0}.t VALUES (6, row(row(60, 600), 6)
 -- result:
 1
 -- !result
-create external catalog ice_cat_${uuid0} properties ("type" = "iceberg", "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 -- result:
+None
 -- !result
 select id, n, c, e, hex(bin) from ice_cat_${uuid0}.sqltest_db_${uuid0}.t order by id;
 -- result:
@@ -318,11 +310,9 @@ trino: INSERT INTO iceberg.sqltest_db_${uuid0}.t VALUES (6, row(row(60, 600), 6)
 -- result:
 1
 -- !result
-create external catalog ice_cat_${uuid0} properties ("type" = "iceberg", "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 -- result:
+None
 -- !result
 select id, n, c, e, hex(bin) from ice_cat_${uuid0}.sqltest_db_${uuid0}.t order by id;
 -- result:

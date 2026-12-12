@@ -11,7 +11,7 @@
 --         vs latest-schema reads, with and without predicates.
 -- Scope: Iceberg time travel per-snapshot schema (analyzer read schema / BE descriptor / scan planning)
 
-create external catalog iceberg_sql_test_${uuid0} PROPERTIES ("type"="iceberg", "iceberg.catalog.type"="hive", "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",${storage_props}, "enable_iceberg_metadata_cache"="false");
+function: create_catalog("iceberg_sql_test_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}", "enable_iceberg_metadata_cache": "false"})
 
 create database iceberg_sql_test_${uuid0}.iceberg_db_${uuid0} properties (
     "location" = "${storage_root}/iceberg_tt_schema_${uuid0}/iceberg_db/${uuid0}"

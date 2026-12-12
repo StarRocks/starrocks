@@ -4,11 +4,7 @@
 -- must handle Parquet ones: FE planning (local and on BE), statistics, the metadata tables read on BE, compaction and
 -- snapshot expiry. A v3 table upgraded to v4 keeps its Avro manifests next to the new Parquet ones.
 
-create external catalog iceberg_v4_rw_${uuid0} PROPERTIES ("type"="iceberg",
-    "iceberg.catalog.type"="hive",
-    "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("iceberg_v4_rw_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 
 create database iceberg_v4_rw_${uuid0}.db_${uuid0} properties (
     "location" = "${storage_root}/v4_rw_${uuid0}/db_${uuid0}"

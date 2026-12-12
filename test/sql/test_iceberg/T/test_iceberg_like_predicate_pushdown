@@ -10,7 +10,7 @@
 --         down and therefore carries the answer the pruned scan has to agree with.
 -- Scope: Iceberg predicate pushdown, LIKE conversion in ScalarOperatorToIcebergExpr
 
-create external catalog iceberg_sql_test_${uuid0} PROPERTIES ("type"="iceberg", "iceberg.catalog.type"="hive", "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",${storage_props}, "enable_iceberg_metadata_cache"="false");
+function: create_catalog("iceberg_sql_test_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}", "enable_iceberg_metadata_cache": "false"})
 
 create database iceberg_sql_test_${uuid0}.iceberg_db_${uuid0} properties (
     "location" = "${storage_root}/iceberg_like_pushdown_${uuid0}/iceberg_db/${uuid0}"

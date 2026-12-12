@@ -2,12 +2,7 @@
 
 shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_subfield_cast/${uuid0}/warehouse/db > /dev/null
 
-create external catalog iceberg_subfield_${uuid0}
-properties (
-"type" = "iceberg",
-"iceberg.catalog.type" = "hadoop",
-"iceberg.catalog.warehouse" = "${storage_root}/test_iceberg_subfield_cast/${uuid0}/warehouse"
-);
+function: create_catalog("iceberg_subfield_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_subfield_cast/${uuid0}/warehouse"})
 
 use iceberg_subfield_${uuid0}.db;
 

@@ -1,10 +1,7 @@
 -- name: test_iceberg_add_equality_delete_files
-create external catalog iceberg_add_eq_del_${uuid0} PROPERTIES ("type"="iceberg",
-    "iceberg.catalog.type"="hive",
-    "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("iceberg_add_eq_del_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 -- result:
+None
 -- !result
 create external catalog hive_add_eq_del_${uuid0} PROPERTIES ("type"="hive",
     "hive.metastore.uris"="${hive_metastore_uris}",

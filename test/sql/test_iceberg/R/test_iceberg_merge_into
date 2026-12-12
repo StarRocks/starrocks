@@ -1,11 +1,7 @@
 -- name: test_iceberg_merge_into_unpartitioned
-create external catalog iceberg_merge_unp_${uuid0}
-PROPERTIES ( "type"  =  "iceberg",
-    "iceberg.catalog.type"  =  "hive",
-    "iceberg.catalog.hive.metastore.uris"="${hive_metastore_uris}",
-    ${storage_props},
-    "enable_iceberg_metadata_cache"="false");
+function: create_catalog("iceberg_merge_unp_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${hive_metastore_uris}", "enable_iceberg_metadata_cache": "false"})
 -- result:
+None
 -- !result
 create database iceberg_merge_unp_${uuid0}.iceberg_merge_db_${uuid0} properties (
     "location" = "${storage_root}/test_iceberg_merge_into/${uuid0}/iceberg_merge_db_${uuid0}"
@@ -278,13 +274,9 @@ shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_merge_into/${uuid0} >/
 
 -- !result
 -- name: test_iceberg_merge_into_partitioned
-create external catalog iceberg_merge_part_${uuid0}
-PROPERTIES ( "type"  =  "iceberg",
-    "iceberg.catalog.type"  =  "hive",
-    "iceberg.catalog.hive.metastore.uris"="${hive_metastore_uris}",
-    ${storage_props},
-    "enable_iceberg_metadata_cache"="false");
+function: create_catalog("iceberg_merge_part_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${hive_metastore_uris}", "enable_iceberg_metadata_cache": "false"})
 -- result:
+None
 -- !result
 create database iceberg_merge_part_${uuid0}.iceberg_merge_part_db_${uuid0} properties (
     "location" = "${storage_root}/test_iceberg_merge_into_partitioned/${uuid0}/iceberg_merge_part_db_${uuid0}"

@@ -2,11 +2,7 @@
 -- StarRocks does not write deletion vectors, so a DELETE on a format-version 3 table fails and the rewrite of a
 -- fully deleted data file cannot be reproduced here. Only checks _row_id of a v3 table under distributed planning.
 
-create external catalog iceberg_v3_rw_${uuid0} PROPERTIES ("type"="iceberg",
-    "iceberg.catalog.type"="hive",
-    "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("iceberg_v3_rw_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 
 create database iceberg_v3_rw_${uuid0}.db_${uuid0};
 set catalog iceberg_v3_rw_${uuid0};

@@ -1,11 +1,6 @@
 -- name: test_iceberg_cast_predicate_pushdown
 
-create external catalog iceberg_cast_predicate_${uuid0}
-PROPERTIES (
-    "type" = "iceberg",
-    "iceberg.catalog.type" = "hadoop",
-    "iceberg.catalog.warehouse" = "${storage_root}/test_iceberg_cast_predicate_pushdown/${uuid0}/warehouse/"
-);
+function: create_catalog("iceberg_cast_predicate_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_cast_predicate_pushdown/${uuid0}/warehouse/"})
 
 shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_cast_predicate_pushdown/${uuid0}/warehouse/db > /dev/null
 

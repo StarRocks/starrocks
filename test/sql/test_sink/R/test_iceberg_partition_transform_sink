@@ -1,12 +1,7 @@
 -- name: test_iceberg_partition_transform_sink
-create external catalog iceberg_sink_${uuid0} PROPERTIES (
-    "type"  =  "iceberg",
-    "iceberg.catalog.type"  =  "hive",
-    "iceberg.catalog.hive.metastore.uris"="${hive_metastore_uris}",
-    ${storage_props},
-    "enable_iceberg_metadata_cache" = "false"
-);
+function: create_catalog("iceberg_sink_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${hive_metastore_uris}", "enable_iceberg_metadata_cache": "false"})
 -- result:
+None
 -- !result
 create database iceberg_sink_${uuid0}.iceberg_sink_db_${uuid0} properties (
     "location" = "${storage_root}/iceberg_sink_db_${uuid0}/test_iceberg_partition_transform_sink/${uuid0}"

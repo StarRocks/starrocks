@@ -1,11 +1,6 @@
 -- name: test_iceberg_update_partitioned
 
-create external catalog iceberg_upd_part_${uuid0}
-PROPERTIES ( "type"  =  "iceberg",
-    "iceberg.catalog.type"  =  "hive",
-    "iceberg.catalog.hive.metastore.uris"="${hive_metastore_uris}",
-    ${storage_props},
-    "enable_iceberg_metadata_cache"="false");
+function: create_catalog("iceberg_upd_part_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${hive_metastore_uris}", "enable_iceberg_metadata_cache": "false"})
 
 create database iceberg_upd_part_${uuid0}.iceberg_update_db_${uuid0} properties (
     "location" = "${storage_root}/test_iceberg_update_partitioned/${uuid0}/iceberg_update_db_${uuid0}"

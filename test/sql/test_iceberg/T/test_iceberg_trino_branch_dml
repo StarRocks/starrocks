@@ -3,10 +3,7 @@
 trino: CREATE SCHEMA iceberg.trino_branch_dml_${uuid0} WITH (location = '${storage_root}/trino_branch_dml_${uuid0}.db');
 trino: CREATE TABLE iceberg.trino_branch_dml_${uuid0}.t (id integer, v varchar, p integer) WITH (format = 'PARQUET', format_version = 2, partitioning = ARRAY['p']);
 trino: INSERT INTO iceberg.trino_branch_dml_${uuid0}.t VALUES (1, 'a', 1), (2, 'b', 1), (3, 'c', 2), (4, 'd', 2);
-create external catalog ice_cat_${uuid0} properties ("type" = "iceberg", "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 alter table ice_cat_${uuid0}.trino_branch_dml_${uuid0}.t create branch b1;
 alter table ice_cat_${uuid0}.trino_branch_dml_${uuid0}.t create tag tag1;
 insert into ice_cat_${uuid0}.trino_branch_dml_${uuid0}.t values (5, 'e', 3);
@@ -36,10 +33,7 @@ trino: DROP SCHEMA iceberg.trino_branch_dml_${uuid0};
 trino: CREATE SCHEMA iceberg.trino_branch_schema_${uuid0} WITH (location = '${storage_root}/trino_branch_schema_${uuid0}.db');
 trino: CREATE TABLE iceberg.trino_branch_schema_${uuid0}.t (id integer, c varchar) WITH (format = 'PARQUET', format_version = 2);
 trino: INSERT INTO iceberg.trino_branch_schema_${uuid0}.t VALUES (1, 'x'), (2, 'x'), (3, 'y');
-create external catalog ice_cat_${uuid0} properties ("type" = "iceberg", "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 alter table ice_cat_${uuid0}.trino_branch_schema_${uuid0}.t create branch b1;
 alter table ice_cat_${uuid0}.trino_branch_schema_${uuid0}.t drop column c;
 alter table ice_cat_${uuid0}.trino_branch_schema_${uuid0}.t add column c varchar;
@@ -61,10 +55,7 @@ trino: DROP SCHEMA iceberg.trino_branch_schema_${uuid0};
 trino: CREATE SCHEMA iceberg.trino_branch_spec_${uuid0} WITH (location = '${storage_root}/trino_branch_spec_${uuid0}.db');
 trino: CREATE TABLE iceberg.trino_branch_spec_${uuid0}.t (id integer, v varchar, p integer) WITH (format = 'PARQUET', format_version = 2);
 trino: INSERT INTO iceberg.trino_branch_spec_${uuid0}.t VALUES (1, 'a', 1), (2, 'b', 1), (3, 'c', 2), (4, 'd', 2);
-create external catalog ice_cat_${uuid0} properties ("type" = "iceberg", "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 alter table ice_cat_${uuid0}.trino_branch_spec_${uuid0}.t create branch b1;
 alter table ice_cat_${uuid0}.trino_branch_spec_${uuid0}.t add partition column p;
 merge into ice_cat_${uuid0}.trino_branch_spec_${uuid0}.t for version as of b1 as t

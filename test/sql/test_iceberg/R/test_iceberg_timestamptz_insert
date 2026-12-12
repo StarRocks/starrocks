@@ -4,13 +4,9 @@ shell: python3 -c "import json,os,uuid; b='${storage_root}/test_iceberg_timestam
 0
 
 -- !result
-create external catalog iceberg_tz_${uuid0} PROPERTIES (
-    "type" = "iceberg",
-    "iceberg.catalog.type" = "hadoop",
-    "iceberg.catalog.warehouse" = "${storage_root}/test_iceberg_timestamptz_insert/${uuid0}/warehouse",
-    ${storage_props}
-);
+function: create_catalog("iceberg_tz_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_timestamptz_insert/${uuid0}/warehouse"})
 -- result:
+None
 -- !result
 set catalog iceberg_tz_${uuid0};
 -- result:

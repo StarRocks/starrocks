@@ -1,11 +1,5 @@
 -- name: test_ivm_with_iceberg_abnormal @slow
-create external catalog mv_iceberg_${uuid0}
-properties
-(
-    "type" = "iceberg",
-    "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}"
-);
+function: create_catalog("mv_iceberg_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 set catalog mv_iceberg_${uuid0};
 create database mv_ice_db_${uuid0};
 use mv_ice_db_${uuid0};

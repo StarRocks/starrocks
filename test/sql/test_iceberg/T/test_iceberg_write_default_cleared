@@ -3,11 +3,7 @@
 -- (used by INSERT). Clearing the default drops only the write-default: per the Iceberg spec, INSERT must then
 -- write NULL, while rows from files written before the column existed still read the initial-default.
 
-create external catalog iceberg_wdef_${uuid0} PROPERTIES ("type"="iceberg",
-    "iceberg.catalog.type"="hive",
-    "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("iceberg_wdef_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 
 create database iceberg_wdef_${uuid0}.db_${uuid0};
 set catalog iceberg_wdef_${uuid0};

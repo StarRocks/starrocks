@@ -2,11 +2,7 @@
 -- A runtime filter on an identity partition column skips the equality delete files of the partitions it rejects.
 -- The delete files are written by hive tables and registered with add_equality_delete_files.
 
-create external catalog iceberg_eq_rf_${uuid0} PROPERTIES ("type"="iceberg",
-    "iceberg.catalog.type"="hive",
-    "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("iceberg_eq_rf_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 
 create external catalog hive_eq_rf_${uuid0} PROPERTIES ("type"="hive",
     "hive.metastore.uris"="${hive_metastore_uris}",

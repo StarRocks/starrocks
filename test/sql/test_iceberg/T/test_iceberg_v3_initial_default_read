@@ -4,12 +4,7 @@
 
 shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_v3_initial_default_read/${uuid0} > /dev/null
 
-create external catalog `ice_def_read${uuid0}`
-properties (
-"type"  =  "iceberg",
-"iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="${storage_root}/test_iceberg_v3_initial_default_read/${uuid0}"
-);
+function: create_catalog("ice_def_read${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_v3_initial_default_read/${uuid0}"})
 
 create database ice_def_read${uuid0}.ice_def_db${uuid0};
 

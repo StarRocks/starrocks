@@ -5,13 +5,7 @@
 -- view partitioned on the column, directly or by date_trunc, failed with "is intersected with range"
 -- or "Partition ranges overlap". The view stayed empty.
 
-create external catalog mv_iceberg_${uuid0}
-properties
-(
-    "type" = "iceberg",
-    "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}"
-);
+function: create_catalog("mv_iceberg_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 create database mv_iceberg_${uuid0}.sql_test_db_${uuid0};
 
 create table mv_iceberg_${uuid0}.sql_test_db_${uuid0}.t_dt (v int, dt datetime) partition by (dt);

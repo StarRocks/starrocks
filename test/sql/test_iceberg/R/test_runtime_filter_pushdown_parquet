@@ -1,6 +1,7 @@
 -- name: test_runtime_filter_pushdown_parquet
-create external catalog rf_pushdown_${uuid0} PROPERTIES ("type"="iceberg", "iceberg.catalog.type"="hive", "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}","enable_iceberg_metadata_cache"="true",${storage_props});
+function: create_catalog("rf_pushdown_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}", "enable_iceberg_metadata_cache": "true"})
 -- result:
+None
 -- !result
 set global_runtime_filter_build_min_size=0;
 -- result:

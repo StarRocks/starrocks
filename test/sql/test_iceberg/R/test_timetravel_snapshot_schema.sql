@@ -1,6 +1,7 @@
 -- name: test_timetravel_snapshot_schema @sequential @no_arrow_flight_sql @slow
-create external catalog iceberg_sql_test_${uuid0} PROPERTIES ("type"="iceberg", "iceberg.catalog.type"="hive", "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",${storage_props}, "enable_iceberg_metadata_cache"="false");
+function: create_catalog("iceberg_sql_test_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}", "enable_iceberg_metadata_cache": "false"})
 -- result:
+None
 -- !result
 create database iceberg_sql_test_${uuid0}.iceberg_db_${uuid0} properties (
     "location" = "${storage_root}/iceberg_tt_schema_${uuid0}/iceberg_db/${uuid0}"

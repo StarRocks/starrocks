@@ -1,7 +1,7 @@
 -- name: test_iceberg_function_predicate_row_group_pruning
 -- One Parquet file holds 2400 consecutive days in row groups of 100 rows: file statistics span all the years, so
 -- year(dt) = 2024 cannot prune the file, only its row groups.
-create external catalog iceberg_rg_${uuid0} PROPERTIES ("type"="iceberg", "iceberg.catalog.type"="hive", "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",${storage_props});
+function: create_catalog("iceberg_rg_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 create database iceberg_rg_${uuid0}.rg_db_${uuid0};
 create table iceberg_rg_${uuid0}.rg_db_${uuid0}.t1 (k int, dt date);
 
