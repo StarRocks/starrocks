@@ -15,6 +15,7 @@
 set(EXPR_EXTENSION_LIBS
     ExprDict
     ExprTableFunction
+    ExprGin
     ExprUtility
 )
 

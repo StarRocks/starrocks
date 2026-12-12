@@ -297,6 +297,7 @@ set(STORAGE_FILES
     index/inverted/clucene/clucene_inverted_writer.cpp
     index/inverted/clucene/clucene_inverted_reader.cpp
     index/inverted/clucene/match_operator.cpp
+    index/inverted/gin_row_matcher.cpp
     index/vector/vector_index_cache.cpp
     index/vector/vector_index_cache_metrics.cpp
     index/vector/vector_index_builder_factory.cpp
@@ -313,6 +314,8 @@ set(STORAGE_FILES
     index/inverted/builtin/builtin_inverted_writer.cpp
     index/inverted/builtin/builtin_inverted_reader.cpp
     index/inverted/builtin/builtin_inverted_index_iterator.cpp
+    index/inverted/builtin/builtin_gin_tokenizer.cpp
+    index/inverted/builtin/builtin_gin_wildcard.cpp
     index/inverted/builtin/builtin_simple_analyzer.cpp
     manual_compaction.cpp
     rowset/unique_rowset_id_generator.cpp

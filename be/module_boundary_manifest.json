@@ -109,7 +109,7 @@
       ],
       "forbidden_include_prefixes": ["service/", "service_be/", "agent/", "connector/"],
       "forbidden_includes": [],
-      "allowed_target_deps": ["Storage", "DataWorkflows", "Orchestration", "Runtime", "ComputeEnv", "Exec", "ExecRuntime", "Expr", "ExprDict", "ExprTableFunction", "ExprUtility", "FileSystem", "IO", "Platform", "StoragePrimitive", "Cache", "Common", "Base", "Gutil", "StarRocksGen"],
+      "allowed_target_deps": ["Storage", "DataWorkflows", "Orchestration", "Runtime", "ComputeEnv", "Exec", "ExecRuntime", "Expr", "ExprDict", "ExprTableFunction", "ExprGin", "ExprUtility", "FileSystem", "IO", "Platform", "StoragePrimitive", "Cache", "Common", "Base", "Gutil", "StarRocksGen"],
       "allowed_test_targets": [],
       "allowed_test_link_deps": [],
       "remediation": "Keep BE HTTP pages, actions, download helpers, and web handlers in HttpService; keep reusable lower-level helpers in their owning modules such as Platform and Runtime."
@@ -846,6 +846,29 @@
       "remediation": "Keep table-function extensions in ExprTableFunction; reusable table-function contracts belong in Expr."
     },
     {
+      "id": "exprgin",
+      "doc_label": "ExprGin",
+      "summary": "GIN full-text expression extensions that evaluate MATCH row by row with the storage-owned GIN tokenizers.",
+      "agents_path": "be/src/exprs_ext/gin/AGENTS.md",
+      "owned_targets": ["ExprGin"],
+      "allowed_include_prefixes": [
+        "exprs_ext/gin/",
+        "exprs/",
+        "storage/",
+        "storage_primitive/",
+        "runtime/",
+        "column/",
+        "types/",
+        "common/",
+        "base/",
+        "gutil/",
+        "gen_cpp/"
+      ],
+      "forbidden_include_prefixes": ["service/", "http/", "agent/", "connector/"],
+      "allowed_target_deps": ["Expr", "Storage", "StoragePrimitive", "Runtime", "ChunkCore", "ColumnCore", "Types", "Common", "Base", "Gutil", "StarRocksGen"],
+      "remediation": "Keep GIN-specific expression implementations in ExprGin; tokenization and match semantics belong to the GIN index in Storage, and shared expression contracts belong in Expr."
+    },
+    {
       "id": "exprutility",
       "doc_label": "ExprUtility",
       "summary": "Utility expression functions that need runtime, execution-runtime, platform, or storage-primitive integration.",
@@ -1486,7 +1509,7 @@
         "ComputeEnv",
         "DataWorkflows",
         "Expr",
-        "ExprDict", "ExprTableFunction", "ExprUtility",
+        "ExprDict", "ExprTableFunction", "ExprGin", "ExprUtility",
         "ExecPrimitive",
         "ExecRuntime",
         "ExecSchemaScannerCore",

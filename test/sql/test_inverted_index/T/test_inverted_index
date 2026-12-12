@@ -89,7 +89,7 @@ PROPERTIES (
 INSERT INTO t_gin_var VALUES (1, "abc bcd");
 SELECT * FROM t_gin_var WHERE v1 MATCH "abc";
 SET enable_gin_filter = false;
-function: assert_query_error_contains('SELECT * FROM t_gin_var WHERE v1 MATCH "abc"', 'Match can only used as a pushdown predicate on column with GIN in a single query')
+SELECT * FROM t_gin_var WHERE v1 MATCH "abc";
 SET enable_gin_filter = true;
 SELECT * FROM t_gin_var WHERE v1 MATCH "abc";
 DROP TABLE t_gin_var;
