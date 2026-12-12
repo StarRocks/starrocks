@@ -1005,22 +1005,30 @@ class StarrocksSQLApiLib(object):
         tools.assert_is_not_none(builder, "unknown iceberg catalog type: %s" % catalog_type)
         return builder(catalog_name)
 
+    # Catalog types that read table data through the configured object store.
+    _OBJECT_STORE_CATALOG_TYPES = ("hive", "deltalake", "paimon", "hudi", "unified")
+
+    def _catalog_uses_object_store(self, properties):
+        catalog_type = str(properties.get("type", "")).lower()
+        if catalog_type == "iceberg":
+            return str(properties.get("iceberg.catalog.type", "")).lower() in ("hive", "hadoop")
+        return catalog_type in self._OBJECT_STORE_CATALOG_TYPES
+
     def create_catalog(self, catalog_name, properties):
         """Create an external catalog from a properties dict.
 
-        The dict mirrors the SQL ``PROPERTIES (...)`` block. For an Iceberg
-        Hive/Hadoop catalog the configured object store's credentials are
-        added, so a case never writes them. Other catalog types keep exactly
-        the properties they pass (they may test their own credentials).
+        The dict mirrors the SQL ``PROPERTIES (...)`` block. For a catalog that
+        reads through the object store (hive, deltalake, paimon, hudi, unified,
+        or an iceberg hive/hadoop catalog) the configured store's credentials
+        are added, so a case never writes them. A case that passes its own
+        credentials (any ``aws.*`` or ``fs.oss.*`` key) keeps exactly the
+        properties it passes; so do other catalog types, which may test their
+        own (e.g. Glue or REST) credential handling.
         """
         merged = dict(properties)
-        is_iceberg_object_store = (
-            str(merged.get("type", "")).lower() == "iceberg"
-            and str(merged.get("iceberg.catalog.type", "")).lower() in ("hive", "hadoop")
-        )
         body = ",\n  ".join('"%s" = "%s"' % (key, value) for key, value in merged.items())
-        has_credentials = any(key.lower().startswith(("aws.s3.", "fs.oss.")) for key in merged)
-        if is_iceberg_object_store and not has_credentials:
+        has_credentials = any(key.lower().startswith(("aws.", "fs.oss.")) for key in merged)
+        if self._catalog_uses_object_store(merged) and not has_credentials:
             body += ",\n  " + self.storage_props
         sql = "create external catalog %s properties (\n  %s\n)" % (catalog_name, body)
         res = self.execute_sql(sql)
@@ -1031,7 +1039,7 @@ class StarrocksSQLApiLib(object):
         merged = {"type": "iceberg"}
         merged.update(properties)
         body = ",\n  ".join('"%s" = "%s"' % (key, value) for key, value in merged.items())
-        if not any(key.lower().startswith(("aws.s3.", "fs.oss.")) for key in merged):
+        if not any(key.lower().startswith(("aws.", "fs.oss.")) for key in merged):
             body += ",\n  " + self.storage_props
         sql = "create external catalog %s properties (\n  %s\n)" % (catalog_name, body)
         res = self.execute_sql(sql)

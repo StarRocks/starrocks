@@ -1,11 +1,5 @@
 -- name: test_paimon_schema_versions
-create external catalog paimon_coverage_${uuid0}
-properties (
-"type" = "paimon",
-"paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "${storage_root}/ci_catalog_test_data/paimon/",
-${storage_props}
-);
+function: create_catalog("paimon_coverage_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
 set paimon_reader_mode = 'native';
 [ORDER]select id, amount, note from paimon_coverage_${uuid0}.paimon_test.schema_evolution_v1 order by id;
 [ORDER]select note, id, amount from paimon_coverage_${uuid0}.paimon_test.schema_evolution_v1 order by id;

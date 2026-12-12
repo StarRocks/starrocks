@@ -1,12 +1,5 @@
 -- name: test_paimon_statistics_primary_key
-create external catalog paimon_static_${uuid0}
-properties (
-"type" = "paimon",
-"paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "${storage_root}/ci_catalog_test_data/paimon/",
-"enable_get_stats_from_external_metadata" = "true",
-${storage_props}
-);
+function: create_catalog("paimon_static_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/", "enable_get_stats_from_external_metadata": "true"})
 set disable_table_stats_from_metadata_for_single_table = false;
 set enable_paimon_column_statistics = true;
 function: assert_explain_costs_contains("select id, amount, flag from paimon_static_${uuid0}.paimon_test.pk_parquet_unmerged_v1", "cardinality: 3", "stats source: TABLE_METADATA")

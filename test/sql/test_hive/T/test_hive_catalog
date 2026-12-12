@@ -1,10 +1,7 @@
 -- name: testHiveCatalog
 set enable_dynamic_prune_scan_range=false;
 
-create external catalog hive_sql_test_${uuid0} PROPERTIES ("type"="hive",
-    "hive.metastore.uris"="${hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("hive_sql_test_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 
 -- test drop if exists
 drop table if exists hive_sql_test_${uuid0}.hive_oss_db.not_exist_${uuid0};
@@ -25,11 +22,7 @@ select * from hive_sql_test_${uuid0}.hive_oss_db.string_par_with_null_orc a inne
 -- view definition: CREATE VIEW `test_hive_view` AS with test_cte as (select `base_hive_table`.`k1` from `test_oss`.`base_hive_table`) select `test_cte`.`k1` from test_cte
 select * from hive_sql_test_${uuid0}.test_oss.test_hive_view;
 
-create external catalog unified_catalog_${uuid0} PROPERTIES ("type"="unified",
-    "hive.metastore.uris"="${hive_metastore_uris}",
-    ${storage_props},
-    "unified.metastore.type"="hive"
-);
+function: create_catalog("unified_catalog_${uuid0}", {"type": "unified", "hive.metastore.uris": "${hive_metastore_uris}", "unified.metastore.type": "hive"})
 
 refresh external table unified_catalog_${uuid0}.test_oss.test_hive_view;
 

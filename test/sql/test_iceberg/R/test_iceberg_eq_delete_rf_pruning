@@ -3,11 +3,9 @@ function: create_catalog("iceberg_eq_rf_${uuid0}", {"type": "iceberg", "iceberg.
 -- result:
 None
 -- !result
-create external catalog hive_eq_rf_${uuid0} PROPERTIES ("type"="hive",
-    "hive.metastore.uris"="${hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("hive_eq_rf_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 -- result:
+None
 -- !result
 create database iceberg_eq_rf_${uuid0}.eq_rf_db_${uuid0} properties ("location" = "${storage_root}/eq_rf_db_${uuid0}/iceberg");
 -- result:

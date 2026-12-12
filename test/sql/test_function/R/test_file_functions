@@ -81,15 +81,17 @@ fixture_suffix=SELECT '${uuid0}';
 -- !result
 CREATE STORAGE VOLUME "presign_${uuid0}"
 TYPE = S3
-LOCATIONS = ("${storage_root}/test_presign_${uuid0}/")
+LOCATIONS = ("s3://${oss_bucket}/test_presign_${uuid0}/")
 PROPERTIES
 (
-    ${storage_props}
+    "aws.s3.endpoint" = "${oss_endpoint}",
+    "aws.s3.access_key" = "${oss_ak}",
+    "aws.s3.secret_key" = "${oss_sk}"
 );
 -- result:
 -- !result
 select fl_get_uri(f) like 'http%', fl_get_uri(f) like '%X-Amz-Signature=%', fl_get_uri(f) like '%X-Amz-Expires=3600%', fl_get_offset(f), fl_get_size(f), fl_get_content_type(f), fl_get_checksum(f), fl_get_inline(f) is null
-from (select get_presigned_file('presign_${uuid0}', to_file(named_struct('uri', '${storage_root}/dir/a.png', 'offset', 0, 'size', 12, 'content_type', 'image/png', 'checksum', 'opaque'))) f) t;
+from (select get_presigned_file('presign_${uuid0}', to_file(named_struct('uri', 's3://${oss_bucket}/dir/a.png', 'offset', 0, 'size', 12, 'content_type', 'image/png', 'checksum', 'opaque'))) f) t;
 -- result:
 1	1	1	0	12	image/png	opaque	1
 -- !result
@@ -104,9 +106,9 @@ duplicate key(id) distributed by hash(id) buckets 1 properties("replication_num"
 -- result:
 -- !result
 insert into media values
-(1, '${storage_root}/dir/a.png', 60),
+(1, 's3://${oss_bucket}/dir/a.png', 60),
 (2, NULL, 0),
-(3, '${storage_root}/dir/b c.png', NULL);
+(3, 'oss://${oss_bucket}/dir/b c.png', NULL);
 -- result:
 -- !result
 select id, u is null, u like '%X-Amz-Signature=%', concat(u, '&') like concat('%X-Amz-Expires=', ifnull(ttl, 3600), '&%')

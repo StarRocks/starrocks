@@ -10,11 +10,7 @@
 --   INSERT INTO delta_oss_db.delta_str_date_part VALUES
 --     (1,'2020-01-02'),(2,'2020-06-08'),(3,'2020-06-14'),(4,'2020-06-15'),(5,'2020-06-22');
 
-create external catalog delta_test_${uuid0} PROPERTIES (
-    "type"="deltalake",
-    "hive.metastore.uris"="${deltalake_catalog_hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("delta_test_${uuid0}", {"type": "deltalake", "hive.metastore.uris": "${deltalake_catalog_hive_metastore_uris}"})
 
 set new_planner_optimize_timeout = 30000;
 

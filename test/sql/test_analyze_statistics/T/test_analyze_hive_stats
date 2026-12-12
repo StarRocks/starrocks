@@ -1,9 +1,5 @@
 -- name: test_analyze_hive_stats
-create external catalog analyze_hive_stats PROPERTIES (
-     "type"="hive",
-     "hive.metastore.uris"="${hive_metastore_uris}",
-     ${storage_props}
- );
+function: create_catalog("analyze_hive_stats", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 
 --analyze hive basic stats
 analyze table analyze_hive_stats.hive_oss_db.hive_oss_par_parquet_snappy;

@@ -1,11 +1,7 @@
 -- name: test_delta_lake_checkpoint
 
 -- create catalog
-create external catalog delta_test_${uuid0} PROPERTIES (
-    "type"="deltalake",
-    "hive.metastore.uris"="${deltalake_catalog_hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("delta_test_${uuid0}", {"type": "deltalake", "hive.metastore.uris": "${deltalake_catalog_hive_metastore_uris}"})
 
 
 -- test read parquet with legacy repeated types

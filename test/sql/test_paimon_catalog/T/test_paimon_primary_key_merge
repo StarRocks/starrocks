@@ -1,11 +1,5 @@
 -- name: test_paimon_primary_key_merge
-create external catalog paimon_pk_${uuid0}
-properties (
-"type" = "paimon",
-"paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "${storage_root}/ci_catalog_test_data/paimon/",
-${storage_props}
-);
+function: create_catalog("paimon_pk_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
 set paimon_reader_mode = 'auto';
 [ORDER]select id, amount, note from paimon_pk_${uuid0}.paimon_test.pk_merge_v1 order by id;
 select count(*), sum(amount) from paimon_pk_${uuid0}.paimon_test.pk_merge_v1;
@@ -31,13 +25,7 @@ set catalog default_catalog;
 drop catalog paimon_pk_${uuid0};
 
 -- name: test_paimon_merge_deduplicate_parquet
-create external catalog paimon_matrix_${uuid0}
-properties (
-"type" = "paimon",
-"paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "${storage_root}/ci_catalog_test_data/paimon/",
-${storage_props}
-);
+function: create_catalog("paimon_matrix_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
 set paimon_reader_mode = 'auto';
 [ORDER]select id, amount, score from paimon_matrix_${uuid0}.paimon_test.pk_deduplicate_parquet_v1 order by id;
 [ORDER]select score, id from paimon_matrix_${uuid0}.paimon_test.pk_deduplicate_parquet_v1 order by id;
@@ -57,13 +45,7 @@ set catalog default_catalog;
 drop catalog paimon_matrix_${uuid0};
 
 -- name: test_paimon_merge_deduplicate_orc
-create external catalog paimon_matrix_${uuid0}
-properties (
-"type" = "paimon",
-"paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "${storage_root}/ci_catalog_test_data/paimon/",
-${storage_props}
-);
+function: create_catalog("paimon_matrix_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
 set paimon_reader_mode = 'auto';
 [ORDER]select id, amount, score from paimon_matrix_${uuid0}.paimon_test.pk_deduplicate_orc_v1 order by id;
 [ORDER]select score, id from paimon_matrix_${uuid0}.paimon_test.pk_deduplicate_orc_v1 order by id;
@@ -83,13 +65,7 @@ set catalog default_catalog;
 drop catalog paimon_matrix_${uuid0};
 
 -- name: test_paimon_merge_deduplicate_avro
-create external catalog paimon_matrix_${uuid0}
-properties (
-"type" = "paimon",
-"paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "${storage_root}/ci_catalog_test_data/paimon/",
-${storage_props}
-);
+function: create_catalog("paimon_matrix_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
 set paimon_reader_mode = 'auto';
 [ORDER]select id, amount, score from paimon_matrix_${uuid0}.paimon_test.pk_deduplicate_avro_v1 order by id;
 [ORDER]select score, id from paimon_matrix_${uuid0}.paimon_test.pk_deduplicate_avro_v1 order by id;

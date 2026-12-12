@@ -1,10 +1,7 @@
 -- name: test_orc_nan_min_max
 -- An ORC writer keeps min = max = NaN when the first value of a row group is NaN; such bounds must not skip it.
 
-create external catalog hive_orc_nan_${uuid0} PROPERTIES ("type"="hive",
-    "hive.metastore.uris"="${hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("hive_orc_nan_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 set catalog hive_orc_nan_${uuid0};
 create database hive_db_${uuid0} properties ("location" = "${storage_root}/orc_nan_db_${uuid0}");
 use hive_db_${uuid0};

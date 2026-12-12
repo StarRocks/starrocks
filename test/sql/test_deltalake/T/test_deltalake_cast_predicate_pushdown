@@ -4,11 +4,7 @@
 -- it used to be pushed as col_date < '2024-04-25', which pruned the 2024-04-25 partition.
 -- Fixture (DATE partition, 3 rows for each of 2024-04-24 .. 2024-04-27): delta_oss_db.delta_lake_par_col_date.
 
-create external catalog delta_test_${uuid0} PROPERTIES (
-    "type"="deltalake",
-    "hive.metastore.uris"="${deltalake_catalog_hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("delta_test_${uuid0}", {"type": "deltalake", "hive.metastore.uris": "${deltalake_catalog_hive_metastore_uris}"})
 
 select col_date, count(*) from delta_test_${uuid0}.delta_oss_db.delta_lake_par_col_date where cast(col_date as varchar) < '2024-04-25 00:00:01' group by col_date order by col_date;
 select col_date, count(*) from delta_test_${uuid0}.delta_oss_db.delta_lake_par_col_date where cast(col_date as varchar) >= '2024-04-25 00:00:01' group by col_date order by col_date;

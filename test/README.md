@@ -71,9 +71,12 @@ hard-coding OSS:
   quotes.
 
 Catalog creation goes through `create_catalog(name, properties)`, which takes
-the same properties a case would have written in `PROPERTIES (...)`. For an
-Iceberg Hive/Hadoop catalog it adds the backend's credentials; other catalog
-types keep exactly the properties they pass:
+the same properties a case would have written in `PROPERTIES (...)`. For a
+catalog that reads through the object store (`hive`, `deltalake`, `paimon`,
+`hudi`, `unified`, or an Iceberg Hive/Hadoop catalog) it adds the backend's
+credentials. A case that passes its own credentials (any `aws.*` or
+`fs.oss.*` key) keeps exactly the properties it passes, as do other catalog
+types such as Glue or REST that manage credentials themselves:
 
 ```sql
 function: create_catalog("iceberg_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/db/warehouse/"})

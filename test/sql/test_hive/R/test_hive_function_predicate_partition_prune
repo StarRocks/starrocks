@@ -1,10 +1,7 @@
 -- name: test_hive_function_predicate_partition_prune
-create external catalog hive_preimage_${uuid0} PROPERTIES (
-    "type"="hive",
-    "hive.metastore.uris"="${hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("hive_preimage_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 -- result:
+None
 -- !result
 create database hive_preimage_${uuid0}.hive_db_${uuid0} properties (
     "location" = "${storage_root}/test_hive_function_predicate_partition_prune/${uuid0}"

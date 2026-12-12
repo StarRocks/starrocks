@@ -1,11 +1,6 @@
 -- name: testDeltaLakeCollectStats
 
-create external catalog delta_test_${uuid0} PROPERTIES (
-    "type"="deltalake",
-    "hive.metastore.uris"="${deltalake_catalog_hive_metastore_uris}",
-    ${storage_props},
-    "enable_get_stats_from_external_metadata"="true"
-);
+function: create_catalog("delta_test_${uuid0}", {"type": "deltalake", "hive.metastore.uris": "${deltalake_catalog_hive_metastore_uris}", "enable_get_stats_from_external_metadata": "true"})
 
 set time_zone="Asia/Shanghai";
 set enable_query_trigger_analyze=false;

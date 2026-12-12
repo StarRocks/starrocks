@@ -2,11 +2,9 @@
 set enable_dynamic_prune_scan_range=false;
 -- result:
 -- !result
-create external catalog hive_sql_test_${uuid0} PROPERTIES ("type"="hive",
-    "hive.metastore.uris"="${hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("hive_sql_test_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 -- result:
+None
 -- !result
 drop table if exists hive_sql_test_${uuid0}.hive_oss_db.not_exist_${uuid0};
 -- result:
@@ -39,12 +37,9 @@ select * from hive_sql_test_${uuid0}.test_oss.test_hive_view;
 -- result:
 1
 -- !result
-create external catalog unified_catalog_${uuid0} PROPERTIES ("type"="unified",
-    "hive.metastore.uris"="${hive_metastore_uris}",
-    ${storage_props},
-    "unified.metastore.type"="hive"
-);
+function: create_catalog("unified_catalog_${uuid0}", {"type": "unified", "hive.metastore.uris": "${hive_metastore_uris}", "unified.metastore.type": "hive"})
 -- result:
+None
 -- !result
 refresh external table unified_catalog_${uuid0}.test_oss.test_hive_view;
 -- result:

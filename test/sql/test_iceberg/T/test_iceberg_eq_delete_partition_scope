@@ -4,10 +4,7 @@
 
 function: create_catalog("iceberg_eq_scope_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 
-create external catalog hive_eq_scope_${uuid0} PROPERTIES ("type"="hive",
-    "hive.metastore.uris"="${hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("hive_eq_scope_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 
 create database iceberg_eq_scope_${uuid0}.eq_scope_db_${uuid0} properties (
     "location" = "${storage_root}/eq_scope_db_${uuid0}/db"

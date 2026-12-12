@@ -2,12 +2,9 @@
 update default_catalog.information_schema.be_configs set value = "false" where name = "parquet_late_materialization_enable";
 -- result:
 -- !result
-create external catalog parquet_late_materialization_${uuid0} PROPERTIES (
-    "type"="hive",
-    "hive.metastore.uris" = "${hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("parquet_late_materialization_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 -- result:
+None
 -- !result
 set catalog parquet_late_materialization_${uuid0};
 -- result:

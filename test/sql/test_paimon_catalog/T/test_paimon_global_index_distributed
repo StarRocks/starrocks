@@ -4,13 +4,7 @@
 [UC]saved_paimon_reader_mode=select @@paimon_reader_mode;
 [UC]saved_paimon_force_jni_reader=select @@paimon_force_jni_reader;
 [UC]saved_scan_lake_partition_num_limit=select @@scan_lake_partition_num_limit;
-create external catalog paimon_gi_${uuid0}
-properties (
-"type" = "paimon",
-"paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "${storage_root}/ci_catalog_test_data/paimon/",
-${storage_props}
-);
+function: create_catalog("paimon_gi_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
 set paimon_force_jni_reader = false;
 set paimon_reader_mode = 'auto';
 set scan_lake_partition_num_limit = 0;

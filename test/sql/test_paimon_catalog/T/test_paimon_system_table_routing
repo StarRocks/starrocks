@@ -1,11 +1,5 @@
 -- name: test_paimon_system_table_routing
-create external catalog paimon_matrix_${uuid0}
-properties (
-"type" = "paimon",
-"paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "${storage_root}/ci_catalog_test_data/paimon/",
-${storage_props}
-);
+function: create_catalog("paimon_matrix_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
 set paimon_reader_mode = 'auto';
 select count(*) from paimon_matrix_${uuid0}.paimon_test.`pk_deduplicate_parquet_v1$snapshots`;
 function: assert_paimon_reader("select count(*) from paimon_matrix_${uuid0}.paimon_test.`pk_deduplicate_parquet_v1$snapshots`", "pk_deduplicate_parquet_v1$snapshots", "jni")

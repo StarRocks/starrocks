@@ -143,8 +143,9 @@ drop database iceberg_sql_test_${uuid0}.iceberg_db_${uuid0};
 drop catalog iceberg_sql_test_${uuid0};
 -- result:
 -- !result
-create external catalog iceberg_sql_test_unified_${uuid0} PROPERTIES ("type"="unified", "unified.metastore.type"="hive", "hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}","enable_iceberg_metadata_cache"="true",${storage_props});
+function: create_catalog("iceberg_sql_test_unified_${uuid0}", {"type": "unified", "unified.metastore.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}", "enable_iceberg_metadata_cache": "true"})
 -- result:
+None
 -- !result
 create database iceberg_sql_test_unified_${uuid0}.iceberg_db_${uuid0};
 -- result:

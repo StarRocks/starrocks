@@ -1,10 +1,6 @@
 -- name: test_hive_table_format_openx_json
 
-create external catalog hive_catalog_${uuid0} PROPERTIES (
-    "type"="hive",
-    "hive.metastore.uris"="${hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("hive_catalog_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 
 select * from hive_catalog_${uuid0}.hive_oss_db.t_openx_json order by c1 asc;
 

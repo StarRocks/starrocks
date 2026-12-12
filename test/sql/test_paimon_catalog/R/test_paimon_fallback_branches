@@ -1,12 +1,7 @@
 -- name: test_paimon_fallback_branch_same
-create external catalog paimon_boundaries_${uuid0}
-properties (
-"type" = "paimon",
-"paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "${storage_root}/ci_catalog_test_data/paimon/",
-${storage_props}
-);
+function: create_catalog("paimon_boundaries_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
 -- result:
+None
 -- !result
 set time_zone = 'UTC';
 -- result:
@@ -69,13 +64,7 @@ drop catalog paimon_boundaries_${uuid0};
 -- result:
 -- !result
 -- name: test_paimon_fallback_branch_json
-create external catalog paimon_boundaries_${uuid0}
-properties (
-"type" = "paimon",
-"paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "${storage_root}/ci_catalog_test_data/paimon/",
-${storage_props}
-);
+function: create_catalog("paimon_boundaries_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
 -- result:
 -- !result
 set time_zone = 'UTC';
@@ -133,13 +122,7 @@ drop catalog paimon_boundaries_${uuid0};
 -- result:
 -- !result
 -- name: test_paimon_fallback_branch_schema_mismatch
-create external catalog paimon_boundaries_${uuid0}
-properties (
-"type" = "paimon",
-"paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "${storage_root}/ci_catalog_test_data/paimon/",
-${storage_props}
-);
+function: create_catalog("paimon_boundaries_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
 -- result:
 -- !result
 set time_zone = 'UTC';

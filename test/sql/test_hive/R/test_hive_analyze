@@ -2,11 +2,9 @@
 set enable_query_trigger_analyze = false;
 -- result:
 -- !result
-create external catalog hive_analyze_test_${uuid0} PROPERTIES ("type"="hive",
-    "hive.metastore.uris"="${hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("hive_analyze_test_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 -- result:
+None
 -- !result
 [UC] analyze full table hive_analyze_test_${uuid0}.hive_oss_db.emps(empid);
 -- result:

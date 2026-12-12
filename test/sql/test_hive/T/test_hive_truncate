@@ -1,9 +1,6 @@
 -- name: test_hive_truncate
 
-create external catalog hive_truncate_${uuid0} PROPERTIES ("type"="hive",
-    "hive.metastore.uris"="${hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("hive_truncate_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 
 create database hive_truncate_${uuid0}.hive_db_${uuid0} properties (
     "location" = "${storage_root}/hive_truncate_${uuid0}/hive_db/${uuid0}"

@@ -1,13 +1,7 @@
 -- name: test_paimon_statistics_append_only
-create external catalog paimon_static_${uuid0}
-properties (
-"type" = "paimon",
-"paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "${storage_root}/ci_catalog_test_data/paimon/",
-"enable_get_stats_from_external_metadata" = "true",
-${storage_props}
-);
+function: create_catalog("paimon_static_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/", "enable_get_stats_from_external_metadata": "true"})
 -- result:
+None
 -- !result
 set disable_table_stats_from_metadata_for_single_table = false;
 -- result:

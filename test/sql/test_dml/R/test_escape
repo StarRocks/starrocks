@@ -1,8 +1,7 @@
 -- name: test_escape
-create external catalog hive_catalog_${uuid0} PROPERTIES ("type"="hive", 
-    "hive.metastore.uris"="${hive_metastore_uris}",
-    ${storage_props});
+function: create_catalog("hive_catalog_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 -- result:
+None
 -- !result
 create database hive_catalog_${uuid0}.hive_db_${uuid0} properties (
     "location" = "${storage_root}/hive_db_${uuid0}/test_escape/${uuid0}"

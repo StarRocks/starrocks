@@ -1,9 +1,6 @@
 -- name: test_hive_decimal_partition
 
-create external catalog hive_test_${uuid0} PROPERTIES (
-    "type"="hive", 
-    "hive.metastore.uris"="${hive_metastore_uris}",
-    ${storage_props});
+function: create_catalog("hive_test_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 
 select * from hive_test_${uuid0}.hive_oss_db.t_decimal_part;
 select * from hive_test_${uuid0}.hive_oss_db.t_decimal_part where c1=1;

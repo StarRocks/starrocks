@@ -1,9 +1,7 @@
 -- name: test_hive_write_visible_on_other_fe @multi_fe
-create external catalog hive_xfe_${uuid0} PROPERTIES ("type"="hive",
-    "hive.metastore.uris"="${hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("hive_xfe_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 -- result:
+None
 -- !result
 create database hive_xfe_${uuid0}.hive_db_${uuid0} properties (
     "location" = "${storage_root}/hive_xfe_${uuid0}/hive_db/${uuid0}"
@@ -106,11 +104,9 @@ shell: ${storage_cli} rm -rf ${storage_root}/hive_xfe_${uuid0}/ > /dev/null || e
 
 -- !result
 -- name: test_hive_drop_visible_on_other_fe @multi_fe
-create external catalog hive_xfe_drop_${uuid0} PROPERTIES ("type"="hive",
-    "hive.metastore.uris"="${hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("hive_xfe_drop_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 -- result:
+None
 -- !result
 create database hive_xfe_drop_${uuid0}.hive_db_${uuid0} properties (
     "location" = "${storage_root}/hive_xfe_drop_${uuid0}/hive_db/${uuid0}"
@@ -158,11 +154,9 @@ shell: ${storage_cli} rm -rf ${storage_root}/hive_xfe_drop_${uuid0}/ > /dev/null
 
 -- !result
 -- name: test_hive_recreate_visible_on_other_fe @multi_fe
-create external catalog hive_xfe_recreate_${uuid0} PROPERTIES ("type"="hive",
-    "hive.metastore.uris"="${hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("hive_xfe_recreate_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 -- result:
+None
 -- !result
 create database hive_xfe_recreate_${uuid0}.hive_db_${uuid0} properties (
     "location" = "${storage_root}/hive_xfe_recreate_${uuid0}/hive_db/${uuid0}"
@@ -215,11 +209,9 @@ shell: ${storage_cli} rm -rf ${storage_root}/hive_xfe_recreate_${uuid0}/ > /dev/
 
 -- !result
 -- name: test_hive_add_partition_visible_on_other_fe @multi_fe
-create external catalog hive_xfe_part_${uuid0} PROPERTIES ("type"="hive",
-    "hive.metastore.uris"="${hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("hive_xfe_part_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 -- result:
+None
 -- !result
 create database hive_xfe_part_${uuid0}.hive_db_${uuid0} properties (
     "location" = "${storage_root}/hive_xfe_part_${uuid0}/hive_db/${uuid0}"

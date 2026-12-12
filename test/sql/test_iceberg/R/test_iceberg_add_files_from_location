@@ -3,11 +3,9 @@ function: create_catalog("iceberg_add_files_${uuid0}", {"type": "iceberg", "iceb
 -- result:
 None
 -- !result
-create external catalog hive_add_files_${uuid0} PROPERTIES ("type"="hive",
-    "hive.metastore.uris"="${hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("hive_add_files_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 -- result:
+None
 -- !result
 create database iceberg_add_files_${uuid0}.iceberg_add_files_db_${uuid0};
 -- result:
