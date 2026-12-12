@@ -1274,6 +1274,36 @@ TEST_F(HttpRequestFunctionsTest, isValidJson_InvalidCases) {
 }
 
 //=============================================================================
+// validate_http_headers() Tests
+//=============================================================================
+
+TEST_F(HttpRequestFunctionsTest, validateHttpHeadersValidTest) {
+    EXPECT_OK(validate_http_headers({}));
+    EXPECT_OK(validate_http_headers({{"Content-Type", "application/json"}, {"X-Empty", ""}}));
+    EXPECT_OK(validate_http_headers({{"Authorization", "Bearer a.b-c_d=="}}));
+}
+
+TEST_F(HttpRequestFunctionsTest, validateHttpHeadersRejectsInjectionTest) {
+    // CR/LF in a value would append another header line
+    EXPECT_FALSE(validate_http_headers({{"X-A", "1\r\nX-Injected: yes"}}).ok());
+    EXPECT_FALSE(validate_http_headers({{"X-A", "1\nX-Injected: yes"}}).ok());
+    EXPECT_FALSE(validate_http_headers({{"X-A", "1\rX-Injected: yes"}}).ok());
+    EXPECT_FALSE(validate_http_headers({{"X-A", std::string("a\0b", 3)}}).ok());
+    // Same for names
+    EXPECT_FALSE(validate_http_headers({{"X-A\r\nX-Injected", "1"}}).ok());
+    EXPECT_FALSE(validate_http_headers({{"X-A: 1\r\nX-Injected", "yes"}}).ok());
+    EXPECT_FALSE(validate_http_headers({{"", "1"}}).ok());
+}
+
+// The header value must not be echoed in the error message (it may be a credential)
+TEST_F(HttpRequestFunctionsTest, validateHttpHeadersDoesNotEchoValueTest) {
+    Status st = validate_http_headers({{"Authorization", "Bearer secret-token\r\nX-Injected: yes"}});
+    ASSERT_FALSE(st.ok());
+    EXPECT_TRUE(st.message().find("Authorization") != std::string::npos);
+    EXPECT_TRUE(st.message().find("secret-token") == std::string::npos);
+}
+
+//=============================================================================
 // build_json_response() Tests
 //=============================================================================
 
@@ -1528,6 +1558,21 @@ TEST_F(HttpRequestIntegrationTest, PostEchoBody) {
     // Echo handler returns the body we sent
     EXPECT_TRUE(response.find("\"key\"") != std::string::npos);
     EXPECT_TRUE(response.find("\"value\"") != std::string::npos);
+}
+
+// A header value with CR/LF is rejected and no request is sent
+TEST_F(HttpRequestIntegrationTest, HeaderInjectionRejected) {
+    // "\r\n" below is a JSON escape that decodes to CR LF
+    auto columns =
+            make_columns(s_integ_base_url + "/headers", "GET", "", R"({"X-Custom": "a\r\nAuthorization: injected"})");
+    auto result = HttpRequestFunctions::http_request(_ctx.get(), columns);
+    ASSERT_TRUE(result.ok());
+    ASSERT_FALSE(result.value()->is_null(0));
+
+    std::string response = get_response(result.value());
+    EXPECT_TRUE(response.find("\"status\": -1") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("X-Custom") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("injected") == std::string::npos) << response;
 }
 
 // Custom headers - covers parse_headers_json success path, set_header loop
