@@ -890,6 +890,24 @@ PROPERTIES (
       You can foreshorten this interval by setting a lower value for the FE dynamic configuration `lake_autovacuum_grace_period_minutes`. However, remember to reset the configuration to its original value after you modify the `file_bundling` property.
   :::
 
+### Primary key index memory saving
+
+*Available only for Primary Key tables in shared-data clusters*
+
+`enable_primary_index_memory_saving`: Whether to reduce the memory that the primary key index of the table keeps resident. Valid values: `true` and `false` (Default).
+
+```SQL
+PROPERTIES (
+    "enable_primary_index_memory_saving" = "true"
+)
+```
+
+When this property is set to `true`, a compaction of the primary key index that rewrites a large part of a tablet's index files, that is, a compaction that merges the base level or whose input is at least a quarter of the tablet's index files, writes its output with 6 bloom filter bits per key instead of 10. These large files hold most of the keys, so their bloom filters take up most of the resident index memory. Output of smaller compactions keeps 10 bits per key.
+
+The trade-off is a higher false positive rate of the bloom filters, so loads read slightly more index data from storage when they publish. In internal tests, the resident bloom filter memory of the primary key index dropped by about 23%, while publish read about 5% more SST blocks with no change in latency.
+
+The property takes effect gradually. Existing index files keep their bloom filters until a later primary key index compaction rewrites them, and the same applies after you set the property back to `false`. Setting this property on a table that is not a Primary Key table in a shared-data cluster returns an error. You can change this property with [ALTER TABLE](ALTER_TABLE.md).
+
 ### Fast Schema Evolution
 
 - `fast_schema_evolution`: Whether to enable Fast Schema Evolution for the table. Valid values are `TRUE` or `FALSE` (default). Enabling Fast Schema Evolution can increase the speed of schema changes and reduce resource usage when columns are added or dropped. Currently, this property can only be enabled at table creation, and it cannot be modified using ALTER TABLE after table creation.

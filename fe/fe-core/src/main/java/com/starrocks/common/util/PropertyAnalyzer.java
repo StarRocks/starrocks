@@ -290,6 +290,10 @@ public class PropertyAnalyzer {
 
     public static final String PROPERTIES_COMPACTION_STRATEGY = "compaction_strategy";
 
+    // Shared-data primary key tables only: large primary key index compaction outputs use fewer bloom filter
+    // bits per key, trading a little publish IO for less resident index memory.
+    public static final String PROPERTIES_ENABLE_PRIMARY_INDEX_MEMORY_SAVING = "enable_primary_index_memory_saving";
+
     // Maximum number of parallel compaction subtasks per tablet
     // 0 means disable parallel compaction, positive value enables it
     public static final String PROPERTIES_LAKE_COMPACTION_MAX_PARALLEL = "lake_compaction_max_parallel";
@@ -1927,6 +1931,23 @@ public class PropertyAnalyzer {
             }
         }
         return TCompactionStrategy.DEFAULT;
+    }
+
+    public static boolean analyzeEnablePrimaryIndexMemorySaving(Map<String, String> properties, OlapTable table)
+            throws AnalysisException {
+        if (properties == null || !properties.containsKey(PROPERTIES_ENABLE_PRIMARY_INDEX_MEMORY_SAVING)) {
+            return false;
+        }
+        if (!table.isCloudNativeTable() || table.getKeysType() != KeysType.PRIMARY_KEYS) {
+            throw new AnalysisException("Property " + PROPERTIES_ENABLE_PRIMARY_INDEX_MEMORY_SAVING +
+                    " can only be set for shared-data primary key tables");
+        }
+        String value = properties.remove(PROPERTIES_ENABLE_PRIMARY_INDEX_MEMORY_SAVING);
+        if (!value.equalsIgnoreCase("true") && !value.equalsIgnoreCase("false")) {
+            throw new AnalysisException("Property " + PROPERTIES_ENABLE_PRIMARY_INDEX_MEMORY_SAVING +
+                    " must be bool type(false/true)");
+        }
+        return Boolean.parseBoolean(value);
     }
 
     // Analyze lake_compaction_max_parallel table property.

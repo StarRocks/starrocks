@@ -94,6 +94,7 @@ public class CreateReplicaTask extends AgentTask {
     private long gtid = 0;
     private long timeoutMs = -1;
     private TCompactionStrategy compactionStrategy = TCompactionStrategy.DEFAULT;
+    private boolean enablePrimaryIndexMemorySaving = false;
     private TabletRange range;
 
     // Tracks the send-phase outcome for retry logic. Used to resolve the race between
@@ -132,6 +133,7 @@ public class CreateReplicaTask extends AgentTask {
         this.gtid = builder.getGtid();
         this.timeoutMs = builder.getTimeoutMs();
         this.compactionStrategy = builder.getCompactionStrategy();
+        this.enablePrimaryIndexMemorySaving = builder.isEnablePrimaryIndexMemorySaving();
         this.range = builder.getRange();
     }
 
@@ -257,6 +259,9 @@ public class CreateReplicaTask extends AgentTask {
         if (compactionStrategy != null) {
             createTabletReq.setCompaction_strategy(compactionStrategy);
         }
+        if (enablePrimaryIndexMemorySaving) {
+            createTabletReq.setEnable_primary_index_memory_saving(true);
+        }
         if (range != null) {
             createTabletReq.setRange(range.toThrift());
         }
@@ -292,6 +297,7 @@ public class CreateReplicaTask extends AgentTask {
         private long gtid = 0;
         private long timeoutMs = -1;
         private TCompactionStrategy compactionStrategy = TCompactionStrategy.DEFAULT;
+        private boolean enablePrimaryIndexMemorySaving = false;
         private TabletRange range;
 
         private Builder() {
@@ -528,6 +534,15 @@ public class CreateReplicaTask extends AgentTask {
 
         public Builder setCompactionStrategy(TCompactionStrategy compactionStrategy) {
             this.compactionStrategy = compactionStrategy;
+            return this;
+        }
+
+        public boolean isEnablePrimaryIndexMemorySaving() {
+            return enablePrimaryIndexMemorySaving;
+        }
+
+        public Builder setEnablePrimaryIndexMemorySaving(boolean enablePrimaryIndexMemorySaving) {
+            this.enablePrimaryIndexMemorySaving = enablePrimaryIndexMemorySaving;
             return this;
         }
 

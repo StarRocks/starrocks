@@ -898,6 +898,7 @@ Currently, StarRocks supports modifying the following table properties:
 - `bucket_size` (supported since 3.2)
 - `base_compaction_forbidden_time_ranges` (supported since v3.2.13)
 - `enable_statistic_auto_collect`
+- `enable_primary_index_memory_saving` (Primary Key tables in shared-data clusters only). See [CREATE TABLE](CREATE_TABLE.md#primary-key-index-memory-saving).
 - `tablet_reshard_target_size` (range-distributed tables only; set it to `""` to remove it). See [Modify the tablet size](#modify-the-tablet-size). Supported from v4.2.1 onwards.
 
 :::note
@@ -1360,6 +1361,12 @@ DROP PERSISTENT INDEX ON TABLETS(<tablet_id>[, <tablet_id>, ...]);
 
      ```sql
      ALTER TABLE example_db.my_table SET("default.storage_medium"="SSD");
+     ```
+
+4. Reduce the resident memory of the primary key index of a Primary Key table in a shared-data cluster. The change takes effect gradually as primary key index compaction rewrites the index files.
+
+     ```sql
+     ALTER TABLE example_db.my_pk_table SET ("enable_primary_index_memory_saving" = "true");
      ```
 
 ### Rename

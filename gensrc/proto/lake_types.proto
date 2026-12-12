@@ -394,6 +394,9 @@ message TabletMetadataPB {
     // Completion time of the most recent successfully published base compaction. Used to
     // limit automatic base compaction independently of cumulative compaction.
     optional int64 last_base_compaction_time = 52;
+    // When true, a primary key index compaction that rewrites the base level or at least a quarter of the
+    // tablet's index bytes writes its sstables with fewer bloom filter bits per key.
+    optional bool enable_primary_index_memory_saving = 53;
 }
 
 // Extension point for MetadataUpdateInfoPB. DO NOT MODIFY: do not add fields
@@ -415,6 +418,8 @@ message MetadataUpdateInfoPB {
     optional FlatJsonConfigPB flat_json_config = 6;
     optional TabletRangePB tablet_range = 7;
     optional MetadataUpdateInfoExtPB ext = 8;
+    // Tag 9 is occupied by a downstream distribution.
+    optional bool enable_primary_index_memory_saving = 10;
 }
 
 message BundleTabletMetadataPB {

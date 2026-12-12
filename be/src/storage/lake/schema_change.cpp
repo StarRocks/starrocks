@@ -655,6 +655,11 @@ Status SchemaChangeHandler::do_process_update_tablet_meta(const TTabletMetaInfo&
         metadata_update_info->set_compaction_strategy(compaction_strategy);
     }
 
+    if (tablet_meta_info.__isset.enable_primary_index_memory_saving) {
+        metadata_update_info->set_enable_primary_index_memory_saving(
+                tablet_meta_info.enable_primary_index_memory_saving);
+    }
+
     if (tablet_meta_info.__isset.flat_json_config) {
         FlatJsonConfig cfg;
         cfg.update(tablet_meta_info.flat_json_config);

@@ -452,6 +452,7 @@ public class TabletRepairHelper {
         metadata.persistentIndexType = otherValidMetadata.persistentIndexType;
         metadata.gtid = GlobalStateMgr.getCurrentState().getGtidGenerator().nextGtid();
         metadata.compactionStrategy = otherValidMetadata.compactionStrategy;
+        metadata.enablePrimaryIndexMemorySaving = otherValidMetadata.enablePrimaryIndexMemorySaving;
         metadata.flatJsonConfig = otherValidMetadata.flatJsonConfig;
         return metadata;
     }

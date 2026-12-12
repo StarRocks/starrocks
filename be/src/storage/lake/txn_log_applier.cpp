@@ -275,6 +275,13 @@ Status apply_alter_meta_log(TabletMetadataPB* metadata, const TxnLogPB_OpAlterMe
             metadata->set_compaction_strategy(alter_meta.compaction_strategy());
         }
 
+        if (alter_meta.has_enable_primary_index_memory_saving()) {
+            LOG(INFO) << fmt::format("alter enable_primary_index_memory_saving from {} to {} for tablet id: {}",
+                                     metadata->enable_primary_index_memory_saving(),
+                                     alter_meta.enable_primary_index_memory_saving(), metadata->id());
+            metadata->set_enable_primary_index_memory_saving(alter_meta.enable_primary_index_memory_saving());
+        }
+
         if (alter_meta.has_flat_json_config()) {
             LOG(INFO) << fmt::format("alter flat_json_config from version {} to version {} for tablet id: {}",
                                      metadata->has_flat_json_config() ? metadata->flat_json_config().version() : 0,

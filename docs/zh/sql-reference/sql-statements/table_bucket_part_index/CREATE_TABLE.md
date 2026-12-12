@@ -886,6 +886,24 @@ PROPERTIES (
       您可以通过为 FE 动态配置 `lake_autovacuum_grace_period_minutes` 设置一个较低的值来缩短此间隔。但是，请记住在修改 `file_bundling` 属性后将配置重置为其原始值。
 :::
 
+### 节省主键索引内存
+
+*仅适用于存算分离集群中的主键表*
+
+`enable_primary_index_memory_saving`：是否减少该表主键索引常驻内存的占用。有效值：`true` 和 `false`（默认）。
+
+```SQL
+PROPERTIES (
+    "enable_primary_index_memory_saving" = "true"
+)
+```
+
+开启后，如果一次主键索引 Compaction 需要重写 Tablet 中较大比例的索引文件（即合并 Base Level，或输入文件不少于该 Tablet 索引文件总大小的四分之一），生成的文件中 Bloom Filter 每个 Key 占 6 bit，而不是默认的 10 bit。大部分 Key 都存放在这类大文件中，它们的 Bloom Filter 也就占据了索引常驻内存的大头。规模较小的 Compaction 生成的文件仍按每个 Key 10 bit 写入。
+
+代价是 Bloom Filter 的误判率升高，导入在 Publish 阶段需要从存储多读一些索引数据。在内部测试中，主键索引常驻的 Bloom Filter 内存减少约 23%，Publish 读取的 SST 数据块增加约 5%，延迟没有变化。
+
+该属性逐步生效：已有的索引文件会保留原来的 Bloom Filter，直到后续的主键索引 Compaction 将其重写。将该属性改回 `false` 后同样如此。在存算分离集群主键表以外的表上设置该属性，语句会报错。可以通过 [ALTER TABLE](ALTER_TABLE.md) 修改该属性。
+
 ### 快速 Schema 演进
 
 - `fast_schema_evolution`：是否为表启用快速 Schema 演进。有效值为 `TRUE` 或 `FALSE`（默认）。启用快速 Schema 演进可以提高 Schema 变更的速度，并减少添加或删除列时的资源使用。目前，此属性只能在表创建时启用，创建表后不能使用 ALTER TABLE 进行修改。

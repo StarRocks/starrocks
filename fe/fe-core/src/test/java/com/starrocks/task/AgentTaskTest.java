@@ -361,6 +361,30 @@ public class AgentTaskTest {
     }
 
     @Test
+    public void testCreateReplicaTaskWithPrimaryIndexMemorySaving() {
+        Assertions.assertFalse(((CreateReplicaTask) createReplicaTask).toThrift()
+                .isSetEnable_primary_index_memory_saving());
+
+        CreateReplicaTask task = CreateReplicaTask.newBuilder()
+                .setNodeId(backendId1)
+                .setDbId(dbId)
+                .setTableId(tableId)
+                .setPartitionId(partitionId)
+                .setIndexId(indexId1)
+                .setTabletId(tabletId1)
+                .setVersion(version)
+                .setStorageMedium(TStorageMedium.SSD)
+                .setTabletType(TTabletType.TABLET_TYPE_LAKE)
+                .setCompressionType(TCompressionType.LZ4_FRAME)
+                .setTabletSchema(tabletSchema)
+                .setEnablePrimaryIndexMemorySaving(true)
+                .build();
+        TCreateTabletReq req = task.toThrift();
+        Assertions.assertTrue(req.isSetEnable_primary_index_memory_saving());
+        Assertions.assertTrue(req.isEnable_primary_index_memory_saving());
+    }
+
+    @Test
     public void testCreateReplicaTaskWithRange() throws AnalysisException {
         // Create a TabletRange with values
         List<Variant> lowerBoundValues = new ArrayList<>();

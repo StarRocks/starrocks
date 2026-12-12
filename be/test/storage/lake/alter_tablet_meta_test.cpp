@@ -614,6 +614,34 @@ TEST_F(AlterTabletMetaTest, test_compaction_strategy) {
     ASSERT_EQ(CompactionStrategyPB::REAL_TIME, new_tablet_meta.value()->compaction_strategy());
 }
 
+TEST_F(AlterTabletMetaTest, test_primary_index_memory_saving) {
+    lake::SchemaChangeHandler handler(_tablet_mgr.get());
+    auto tablet_id = _tablet_metadata->id();
+    int64_t version = 1;
+    for (bool enable : {true, false}) {
+        TUpdateTabletMetaInfoReq update_tablet_meta_req;
+        int64_t txn_id = next_id();
+        update_tablet_meta_req.__set_txn_id(txn_id);
+
+        TTabletMetaInfo tablet_meta_info;
+        tablet_meta_info.__set_tablet_id(tablet_id);
+        tablet_meta_info.__set_enable_primary_index_memory_saving(enable);
+        tablet_meta_info.__set_meta_type(TTabletMetaType::ENABLE_PRIMARY_INDEX_MEMORY_SAVING);
+
+        update_tablet_meta_req.tabletMetaInfos.push_back(tablet_meta_info);
+        ASSERT_OK(handler.process_update_tablet_meta(update_tablet_meta_req));
+
+        ASSIGN_OR_ABORT(auto txn_log, _tablet_mgr->get_txn_log(tablet_id, txn_id));
+        ASSERT_TRUE(txn_log->has_op_alter_metadata());
+        const auto& alter_meta = txn_log->op_alter_metadata().metadata_update_infos(0);
+        ASSERT_TRUE(alter_meta.has_enable_primary_index_memory_saving());
+        ASSERT_EQ(enable, alter_meta.enable_primary_index_memory_saving());
+        auto new_tablet_meta = publish_single_version(tablet_id, ++version, txn_id);
+        ASSERT_OK(new_tablet_meta.status());
+        ASSERT_EQ(enable, new_tablet_meta.value()->enable_primary_index_memory_saving());
+    }
+}
+
 namespace {
 
 // Builds a DUP schema PB whose first `num_sort_keys` INT columns are the contiguous sort key

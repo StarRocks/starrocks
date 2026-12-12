@@ -31,6 +31,8 @@ public class LakeTableAlterMetaJob extends LakeTableAlterMetaJobBase {
     @SerializedName(value = "metaType")
     private TTabletMetaType metaType;
 
+    // enable_persistent_index for ENABLE_PERSISTENT_INDEX, enable_primary_index_memory_saving for
+    // ENABLE_PRIMARY_INDEX_MEMORY_SAVING.
     @SerializedName(value = "metaValue")
     private boolean metaValue;
 
@@ -107,6 +109,10 @@ public class LakeTableAlterMetaJob extends LakeTableAlterMetaJobBase {
             return TabletMetadataUpdateAgentTaskFactory.createFlatJsonConfigUpdateTask(nodeId, tablets,
                         flatJsonConfig);
         }
+        if (metaType == TTabletMetaType.ENABLE_PRIMARY_INDEX_MEMORY_SAVING) {
+            return TabletMetadataUpdateAgentTaskFactory.createUpdatePrimaryIndexMemorySavingTask(nodeId, tablets,
+                        metaValue);
+        }
         return null;
     }
 
@@ -150,6 +156,9 @@ public class LakeTableAlterMetaJob extends LakeTableAlterMetaJobBase {
         }
         if (metaType == TTabletMetaType.FLAT_JSON_CONFIG && flatJsonConfig != null) {
             table.setFlatJsonConfig(flatJsonConfig);
+        }
+        if (metaType == TTabletMetaType.ENABLE_PRIMARY_INDEX_MEMORY_SAVING) {
+            table.setEnablePrimaryIndexMemorySaving(metaValue);
         }
     }
 

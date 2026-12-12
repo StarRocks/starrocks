@@ -898,6 +898,7 @@ SET ("key" = "value")
 - `bucket_size`（从3.2起支持）
 - `base_compaction_forbidden_time_ranges`（从v3.2.13起支持）
 - `enable_statistic_auto_collect`
+- `enable_primary_index_memory_saving`（仅适用于存算分离集群中的主键表）。参见 [CREATE TABLE](CREATE_TABLE.md#节省主键索引内存)。
 - `tablet_reshard_target_size`（仅适用于 Range 分布表；设置为 `""` 即可删除）。参见[调整 Tablet 大小](#调整-tablet-大小)。自 v4.2.1 起支持。
 
 :::note
@@ -1361,6 +1362,12 @@ DROP PERSISTENT INDEX ON TABLETS(<tablet_id>[, <tablet_id>, ...]);
 
      ```sql
      ALTER TABLE example_db.my_table SET("default.storage_medium"="SSD");
+     ```
+
+4. 减少存算分离集群中主键表的主键索引常驻内存。修改后，随着主键索引 Compaction 重写索引文件逐步生效。
+
+     ```sql
+     ALTER TABLE example_db.my_pk_table SET ("enable_primary_index_memory_saving" = "true");
      ```
 
 ### 重命名

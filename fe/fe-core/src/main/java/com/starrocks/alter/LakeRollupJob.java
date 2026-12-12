@@ -306,6 +306,7 @@ public class LakeRollupJob extends LakeTableSchemaChangeJobBase implements GsonP
                             .setEnableTabletCreationOptimization(false)
                             .setGtid(gtid)
                             .setCompactionStrategy(table.getCompactionStrategy())
+                            .setEnablePrimaryIndexMemorySaving(table.enablePrimaryIndexMemorySaving())
                             .setRange(table.isRangeDistribution() ? rollupTablet.getRange() : null)
                             .build();
 

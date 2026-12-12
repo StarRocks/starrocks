@@ -328,6 +328,7 @@ public class TabletTaskExecutor {
                         .setEnableTabletCreationOptimization(option.isEnableTabletCreationOptimization())
                         .setGtid(option.getGtid())
                         .setCompactionStrategy(table.getCompactionStrategy())
+                        .setEnablePrimaryIndexMemorySaving(table.enablePrimaryIndexMemorySaving())
                         .setRange(table.isRangeDistribution() ? tablet.getRange() : null)
                         .build();
                 tasks.add(task);

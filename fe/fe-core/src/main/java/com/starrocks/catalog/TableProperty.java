@@ -353,6 +353,8 @@ public class TableProperty implements Writable, GsonPostProcessable {
 
     private TCompactionStrategy compactionStrategy = TCompactionStrategy.DEFAULT;
 
+    private boolean enablePrimaryIndexMemorySaving = false;
+
     // Maximum number of parallel compaction subtasks per tablet
     // 0 means disable parallel compaction, positive value enables it
     // Default: 5, the same as Config.lake_compaction_max_parallel_default
@@ -446,6 +448,7 @@ public class TableProperty implements Writable, GsonPostProcessable {
         this.location = copyLocation(other.location);
         this.fileBundling = other.fileBundling;
         this.compactionStrategy = other.compactionStrategy;
+        this.enablePrimaryIndexMemorySaving = other.enablePrimaryIndexMemorySaving;
         this.lakeCompactionMaxParallel = other.lakeCompactionMaxParallel;
         this.enableStatisticCollectOnFirstLoad = other.enableStatisticCollectOnFirstLoad;
         this.enableStatisticCollectOnFirstLoadSet = other.enableStatisticCollectOnFirstLoadSet;
@@ -1105,6 +1108,12 @@ public class TableProperty implements Writable, GsonPostProcessable {
         return this;
     }
 
+    public TableProperty buildEnablePrimaryIndexMemorySaving() {
+        enablePrimaryIndexMemorySaving = Boolean.parseBoolean(
+                properties.getOrDefault(PropertyAnalyzer.PROPERTIES_ENABLE_PRIMARY_INDEX_MEMORY_SAVING, "false"));
+        return this;
+    }
+
     public TableProperty buildLakeCompactionMaxParallel() {
         String value = properties.get(PropertyAnalyzer.PROPERTIES_LAKE_COMPACTION_MAX_PARALLEL);
         if (value != null) {
@@ -1326,6 +1335,10 @@ public class TableProperty implements Writable, GsonPostProcessable {
 
     public TCompactionStrategy getCompactionStrategy() {
         return compactionStrategy;
+    }
+
+    public boolean enablePrimaryIndexMemorySaving() {
+        return enablePrimaryIndexMemorySaving;
     }
 
     public int getLakeCompactionMaxParallel() {
@@ -1597,6 +1610,8 @@ public class TableProperty implements Writable, GsonPostProcessable {
         buildFileBundling();
         buildMutableBucketNum();
         buildCompactionStrategy();
+        // Rebuilt from the raw map like compaction_strategy, so the flag survives an older FE's checkpoint.
+        buildEnablePrimaryIndexMemorySaving();
         buildLoadInitialOpenPartitionNumber();
         // Rebuilt from the raw map rather than serialized: an older FE that checkpoints after a rollback keeps
         // the map entry but drops unknown fields, which would silently re-enable collection on roll-forward.
