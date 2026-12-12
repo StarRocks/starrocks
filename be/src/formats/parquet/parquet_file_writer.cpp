@@ -175,7 +175,7 @@ int64_t ParquetFileWriter::get_written_bytes() {
 }
 
 int64_t ParquetFileWriter::get_allocated_bytes() {
-    return _memory_pool.bytes_allocated();
+    return _memory_pool->bytes_allocated();
 }
 
 int64_t ParquetFileWriter::get_flush_batch_size() {
@@ -308,7 +308,11 @@ ParquetFileWriter::ParquetFileWriter(std::string location, std::shared_ptr<arrow
           _compression_type(compression_type),
           _writer_options(std::move(writer_options)),
           _nullable(std::move(nullable)),
-          _rollback_action(std::move(rollback_action)) {}
+          _rollback_action(std::move(rollback_action)) {
+    if (auto* async_out = dynamic_cast<parquet::AsyncParquetOutputStream*>(_output_stream.get())) {
+        async_out->set_memory_pool(_memory_pool);
+    }
+}
 
 arrow::Result<std::shared_ptr<::parquet::schema::GroupNode>> ParquetFileWriter::_make_schema(
         const std::vector<std::string>& column_names, const std::vector<TypeDescriptor>& type_descs,
@@ -416,7 +420,7 @@ Status ParquetFileWriter::init() {
             ->dictionary_pagesize_limit(_writer_options->dictionary_pagesize)
             ->compression(compression)
             ->created_by(fmt::format("{} starrocks-{}", CREATED_BY_VERSION, get_short_version()))
-            ->memory_pool(&_memory_pool);
+            ->memory_pool(_memory_pool.get());
     if (_writer_options->compression_level.has_value()) {
         builder.compression_level(*_writer_options->compression_level);
     }

@@ -2037,4 +2037,115 @@ TEST_F(ParquetFileWriterTest, TestLevelBuilderTrimsOversizedScratchBuffers) {
     EXPECT_EQ(retained_after_normal, builder.retained_scratch_bytes());
 }
 
+TEST_F(ParquetFileWriterTest, TestAsyncParquetOutputStreamZeroCopyAndPoolLifetime) {
+    class BlockingRecordingWritableFile final : public WritableFile {
+    public:
+        BlockingRecordingWritableFile(std::shared_future<void> gate, std::vector<size_t>* part_sizes,
+                                      std::string* output)
+                : _gate(std::move(gate)), _part_sizes(part_sizes), _output(output) {}
+
+        Status append(const Slice& data) override {
+            if (_first_append) {
+                _first_append = false;
+                _gate.wait();
+            }
+            _part_sizes->push_back(data.size);
+            _output->append(data.data, data.size);
+            return Status::OK();
+        }
+
+        Status appendv(const Slice* data, size_t cnt) override {
+            for (size_t i = 0; i < cnt; ++i) {
+                RETURN_IF_ERROR(append(data[i]));
+            }
+            return Status::OK();
+        }
+
+        Status pre_allocate(uint64_t /*size*/) override { return Status::OK(); }
+        Status close() override {
+            _closed = true;
+            return Status::OK();
+        }
+        Status flush(FlushMode /*mode*/) override { return Status::OK(); }
+        Status sync() override { return Status::OK(); }
+        uint64_t size() const override { return _output->size(); }
+        const std::string& filename() const override { return _filename; }
+
+    private:
+        std::shared_future<void> _gate;
+        std::vector<size_t>* _part_sizes;
+        std::string* _output;
+        std::string _filename = "/blocking_zero_copy.parquet";
+        bool _first_append = true;
+        bool _closed = false;
+    };
+
+    _runtime_state->init_instance_mem_tracker();
+    PriorityThreadPool io_pool("parquet_zero_copy_ut", 1, 16);
+
+    std::promise<void> release_io_promise;
+    auto release_io_future = release_io_promise.get_future().share();
+    std::vector<size_t> part_sizes;
+    std::string written_bytes;
+
+    auto file = std::make_unique<BlockingRecordingWritableFile>(release_io_future, &part_sizes, &written_bytes);
+    AsyncFlushOutputStream async_stream(std::move(file), &io_pool, _runtime_state);
+
+    auto pool = std::make_shared<ArrowMemoryPool>();
+    std::weak_ptr<ArrowMemoryPool> weak_pool = pool;
+    auto parquet_out = std::make_shared<parquet::AsyncParquetOutputStream>(&async_stream, pool);
+
+    // 1) Small 4-byte header write creates a 64KB-reserved partial SliceChunk.
+    ASSERT_TRUE(parquet_out->Write("PAR1", 4).ok());
+
+    // 2) 36MB Arrow buffer allocated from ArrowMemoryPool + 1024B footer:
+    //    - First (16MB - 4B) tops up and flushes the partial SliceChunk (exact 16MB part #0, blocked on gate).
+    //    - Next 16MB is enqueued zero-copy via arrow::SliceBuffer + PoolPinningBuffer (exact 16MB part #1).
+    //    - Remaining (4MB + 4B) + trailing 1024B footer coalesce in tail SliceChunk and flush on Close() (part #2).
+    constexpr int64_t kLargeBufSize = 36LL * 1024 * 1024;
+    auto alloc_res = arrow::AllocateBuffer(kLargeBufSize, pool.get());
+    ASSERT_TRUE(alloc_res.ok());
+    std::shared_ptr<arrow::Buffer> large_buf = std::move(alloc_res.ValueOrDie());
+    auto* raw_bytes = large_buf->mutable_data();
+    for (int64_t i = 0; i < kLargeBufSize; ++i) {
+        raw_bytes[i] = static_cast<uint8_t>((i * 131 + 17) & 0xFF);
+    }
+
+    ASSERT_TRUE(parquet_out->Write(large_buf).ok());
+    // Drop caller's direct PoolBuffer handle (Write takes const shared_ptr&) so PoolPinningBuffer is sole owner.
+    large_buf.reset();
+    EXPECT_GE(pool->bytes_allocated(), kLargeBufSize);
+
+    std::string footer(1024, 'F');
+    ASSERT_TRUE(parquet_out->Write(footer.data(), static_cast<int64_t>(footer.size())).ok());
+
+    // 3) Close and destroy both AsyncParquetOutputStream and external pool references BEFORE background IO finishes.
+    //    PoolPinningBuffer must keep ArrowMemoryPool alive until the queued zero-copy slice finishes writing.
+    ASSERT_TRUE(parquet_out->Close().ok());
+    parquet_out.reset();
+    pool.reset();
+    EXPECT_FALSE(weak_pool.expired());
+
+    // 4) Unblock background IO and verify exact multipart boundaries, byte integrity, and clean pool release.
+    release_io_promise.set_value();
+    ASSERT_OK(async_stream.io_status().get());
+    EXPECT_EQ(async_stream.releasable_memory(), 0);
+    EXPECT_TRUE(weak_pool.expired());
+
+    ASSERT_EQ(part_sizes.size(), 3);
+    // All non-final parts must have identical BUFFER_MAX_SIZE (16MB) for strict S3 stores (e.g. Cloudflare R2).
+    EXPECT_EQ(part_sizes[0], static_cast<size_t>(AsyncFlushOutputStream::BUFFER_MAX_SIZE));
+    EXPECT_EQ(part_sizes[1], static_cast<size_t>(AsyncFlushOutputStream::BUFFER_MAX_SIZE));
+    EXPECT_EQ(part_sizes[2], static_cast<size_t>(4LL * 1024 * 1024 + 4) + footer.size());
+
+    ASSERT_EQ(written_bytes.size(), static_cast<size_t>(4 + kLargeBufSize) + footer.size());
+    EXPECT_EQ(written_bytes.substr(0, 4), "PAR1");
+    const auto* payload = reinterpret_cast<const uint8_t*>(written_bytes.data() + 4);
+    for (int64_t i = 0; i < kLargeBufSize; i += 4093) {
+        ASSERT_EQ(payload[i], static_cast<uint8_t>((i * 131 + 17) & 0xFF)) << "mismatch at offset " << i;
+    }
+    ASSERT_EQ(payload[kLargeBufSize - 1], static_cast<uint8_t>(((kLargeBufSize - 1) * 131 + 17) & 0xFF));
+    EXPECT_EQ(written_bytes.substr(4 + kLargeBufSize), footer);
+}
+
 } // namespace starrocks::formats

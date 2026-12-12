@@ -85,5 +85,25 @@ TEST_F(AsyncFlushOutputStreamTest, test_append_repeated) {
     EXPECT_EQ(stream.tell(), N * M);
 }
 
+TEST_F(AsyncFlushOutputStreamTest, test_slice_chunk_reservation) {
+    Stream::SliceChunk chunk(Stream::BUFFER_MAX_SIZE, /*reserve_full=*/false);
+    EXPECT_EQ(chunk.capacity(), 0);
+
+    std::vector<uint8_t> small(16, 'x');
+    EXPECT_EQ(chunk.append(small.data(), small.size()), 16);
+    EXPECT_EQ(chunk.capacity(), Stream::INITIAL_SMALL_RESERVE_SIZE);
+
+    std::vector<uint8_t> medium(1024, 'y');
+    EXPECT_EQ(chunk.append(medium.data(), medium.size()), 1024);
+    EXPECT_EQ(chunk.capacity(), Stream::INITIAL_SMALL_RESERVE_SIZE);
+
+    std::vector<uint8_t> grow(128 * 1024, 'z');
+    EXPECT_EQ(chunk.append(grow.data(), grow.size()), 128 * 1024);
+    EXPECT_EQ(chunk.capacity(), Stream::BUFFER_MAX_SIZE);
+
+    Stream::SliceChunk pre_reserved(Stream::BUFFER_MAX_SIZE, /*reserve_full=*/true);
+    EXPECT_EQ(pre_reserved.capacity(), Stream::BUFFER_MAX_SIZE);
+}
+
 } // namespace
 } // namespace starrocks::formats
