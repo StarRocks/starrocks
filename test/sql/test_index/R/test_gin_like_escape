@@ -1,0 +1,132 @@
+-- name: test_gin_like_escape_${uuid0}
+CREATE DATABASE test_gin_like_escape_${uuid0};
+-- result:
+-- !result
+USE test_gin_like_escape_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t_gin_like_escape (
+  id bigint(20) NOT NULL COMMENT "",
+  msg varchar(100) NULL COMMENT "",
+  INDEX idx_msg (msg) USING GIN("imp_lib"="builtin","parser"="none") COMMENT ''
+) ENGINE=OLAP DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ("replication_num"="1");
+-- result:
+-- !result
+INSERT INTO t_gin_like_escape VALUES (1,'a%b'),(2,'50% done'),(3,'a\\%b'),(4,'back\\slash'),(5,'abc'),(6,'a_b'),(7,NULL);
+-- result:
+-- !result
+SET low_cardinality_optimize_v2 = false;
+-- result:
+-- !result
+SET cbo_enable_low_cardinality_optimize = false;
+-- result:
+-- !result
+SET enable_gin_filter = true;
+-- result:
+-- !result
+SELECT id FROM t_gin_like_escape WHERE msg LIKE '50\\%%' ORDER BY id;
+-- result:
+2
+-- !result
+SELECT id FROM t_gin_like_escape WHERE msg LIKE 'a\\%b' ORDER BY id;
+-- result:
+1
+-- !result
+SELECT id FROM t_gin_like_escape WHERE msg LIKE 'back\\\\slash' ORDER BY id;
+-- result:
+4
+-- !result
+SELECT id FROM t_gin_like_escape WHERE msg LIKE '%\\%%' ORDER BY id;
+-- result:
+1
+2
+3
+-- !result
+SELECT id FROM t_gin_like_escape WHERE msg LIKE '%\\b%' ORDER BY id;
+-- result:
+1
+3
+4
+5
+6
+-- !result
+SELECT id FROM t_gin_like_escape WHERE msg LIKE '%\\_%' ORDER BY id;
+-- result:
+6
+-- !result
+SELECT id FROM t_gin_like_escape WHERE msg NOT LIKE '%\\%%' ORDER BY id;
+-- result:
+4
+5
+6
+-- !result
+SELECT id FROM t_gin_like_escape WHERE msg LIKE '%b%' ORDER BY id;
+-- result:
+1
+3
+4
+5
+6
+-- !result
+SELECT id FROM t_gin_like_escape WHERE msg MATCH '%b%' ORDER BY id;
+-- result:
+1
+3
+4
+5
+6
+-- !result
+SET enable_gin_filter = false;
+-- result:
+-- !result
+SELECT id FROM t_gin_like_escape WHERE msg LIKE '50\\%%' ORDER BY id;
+-- result:
+2
+-- !result
+SELECT id FROM t_gin_like_escape WHERE msg LIKE 'a\\%b' ORDER BY id;
+-- result:
+1
+-- !result
+SELECT id FROM t_gin_like_escape WHERE msg LIKE 'back\\\\slash' ORDER BY id;
+-- result:
+4
+-- !result
+SELECT id FROM t_gin_like_escape WHERE msg LIKE '%\\%%' ORDER BY id;
+-- result:
+1
+2
+3
+-- !result
+SELECT id FROM t_gin_like_escape WHERE msg LIKE '%\\b%' ORDER BY id;
+-- result:
+1
+3
+4
+5
+6
+-- !result
+SELECT id FROM t_gin_like_escape WHERE msg LIKE '%\\_%' ORDER BY id;
+-- result:
+6
+-- !result
+SELECT id FROM t_gin_like_escape WHERE msg NOT LIKE '%\\%%' ORDER BY id;
+-- result:
+4
+5
+6
+-- !result
+SELECT id FROM t_gin_like_escape WHERE msg LIKE '%b%' ORDER BY id;
+-- result:
+1
+3
+4
+5
+6
+-- !result
+SET enable_gin_filter = true;
+-- result:
+-- !result
+DROP DATABASE test_gin_like_escape_${uuid0};
+-- result:
+-- !result
