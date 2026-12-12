@@ -58,11 +58,16 @@ url = http://${mysql-client:host}:${mysql-client:http_port}
 
 #### Object storage backend
 
-Cases that need an object store use two template variables instead of
+Cases that need an object store use three template variables instead of
 hard-coding OSS:
 
 * `${storage_root}` - `oss://<bucket>`, `s3://<bucket>` or `file://<path>`
 * `${storage_cli}` - `bin/storage-cli` (on OSS it delegates to `ossutil64`)
+* `${storage_props}` - comma-separated `"aws.s3.*" = "..."` properties for an
+  inline SQL property list such as `files(...)`. It is always non-empty; for
+  `local` it is the inert `"aws.s3.use_instance_profile" = "false"`. If it is
+  embedded in a `function:` argument, write the Python string with single
+  quotes and the SQL with double quotes.
 
 Catalog creation goes through `create_iceberg_catalog`, which takes the same
 properties a case would have written in `PROPERTIES (...)` and adds the
@@ -89,7 +94,14 @@ oss_endpoint = http://127.0.0.1:9000
 
 `bin/storage-cli` implements the ossutil-style `cp/rm/mkdir/cat` commands on top
 of `aws s3` (preferred) or `mc`, so the test statements work unchanged against
-MinIO or S3. CI keeps `object_store_type = oss`; the shim delegates to the real `ossutil64`.
+MinIO or S3. CI keeps `object_store_type = oss`; the shim delegates to the real
+`ossutil64`. `mkdir` is best-effort: it creates the bucket/prefix and always
+returns 0, so a case can just write `mkdir <path> > /dev/null` without checking
+the exit code. Upload and `rm` output is silenced by the shim.
+
+Cases that exercise object-store-only behavior (a `:` in a path component,
+presigned URLs, or the storage-volume/auth properties themselves) stay OSS-only;
+they are not converted and are not expected to run against local/MinIO.
 
 For a plain directory (no object store at all), use `object_store_type = local`
 and point `object_store_root` at a path the test runner, FE and BE can all see

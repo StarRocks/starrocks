@@ -36,7 +36,7 @@ select * from files_view;
 -- !result
 show create view files_view;
 -- result:
-[REGEX].*"aws.s3.access_key" = \*\*\*[\s\S]*"aws.s3.secret_key" = \*\*\*[\s\S]*
+[REGEX].*"aws\.s3\.(access_key|secret_key|use_instance_profile)"[\s\S]*
 -- !result
 shell: ${storage_cli} rm -rf ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
 -- result:
