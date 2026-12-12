@@ -28,6 +28,7 @@
 #include <parquet/statistics.h>
 #include <runtime/current_thread.h>
 
+#include <algorithm>
 #include <charconv>
 #include <future>
 #include <ostream>
@@ -48,6 +49,7 @@
 #include "formats/utils.h"
 #include "fs/fs.h"
 #include "runtime/runtime_state.h"
+#include "types/logical_type.h"
 
 namespace starrocks {
 class Chunk;
@@ -71,6 +73,69 @@ bool contains_boolean(const TypeDescriptor& type) {
         }
     }
     return false;
+}
+
+StatusOr<::parquet::Encoding::type> parquet_value_encoding_from_name(const std::string& name) {
+    if (boost::iequals(name, "PLAIN")) {
+        return ::parquet::Encoding::PLAIN;
+    }
+    if (boost::iequals(name, "DELTA_BINARY_PACKED")) {
+        return ::parquet::Encoding::DELTA_BINARY_PACKED;
+    }
+    if (boost::iequals(name, "DELTA_LENGTH_BYTE_ARRAY")) {
+        return ::parquet::Encoding::DELTA_LENGTH_BYTE_ARRAY;
+    }
+    if (boost::iequals(name, "DELTA_BYTE_ARRAY")) {
+        return ::parquet::Encoding::DELTA_BYTE_ARRAY;
+    }
+    if (boost::iequals(name, "BYTE_STREAM_SPLIT")) {
+        return ::parquet::Encoding::BYTE_STREAM_SPLIT;
+    }
+    return Status::InvalidArgument(
+            fmt::format("write.parquet.encoding.column must be PLAIN, DELTA_BINARY_PACKED, "
+                        "DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY, or BYTE_STREAM_SPLIT: {}",
+                        name));
+}
+
+bool encoding_supported_for_type(::parquet::Encoding::type encoding, LogicalType type) {
+    switch (encoding) {
+    case ::parquet::Encoding::PLAIN:
+        return true;
+    case ::parquet::Encoding::DELTA_BINARY_PACKED:
+        return type == TYPE_TINYINT || type == TYPE_SMALLINT || type == TYPE_INT || type == TYPE_BIGINT ||
+               type == TYPE_DATE || type == TYPE_DATETIME || type == TYPE_TIME || type == TYPE_DECIMAL32 ||
+               type == TYPE_DECIMAL64;
+    case ::parquet::Encoding::DELTA_LENGTH_BYTE_ARRAY:
+    case ::parquet::Encoding::DELTA_BYTE_ARRAY:
+        return type == TYPE_CHAR || type == TYPE_VARCHAR || type == TYPE_BINARY || type == TYPE_VARBINARY;
+    case ::parquet::Encoding::BYTE_STREAM_SPLIT:
+        return type == TYPE_FLOAT || type == TYPE_DOUBLE;
+    default:
+        return false;
+    }
+}
+
+Status check_column_encodings(const std::vector<std::string>& column_names, const std::vector<TypeDescriptor>& types,
+                              const std::unordered_map<std::string, std::string>& encodings) {
+    if (encodings.empty()) {
+        return Status::OK();
+    }
+    for (const auto& [col_name, encoding_name] : encodings) {
+        ASSIGN_OR_RETURN(auto encoding, parquet_value_encoding_from_name(encoding_name));
+        auto it = std::find(column_names.begin(), column_names.end(), col_name);
+        if (it == column_names.end()) {
+            continue;
+        }
+        size_t idx = static_cast<size_t>(std::distance(column_names.begin(), it));
+        if (idx >= types.size()) {
+            continue;
+        }
+        if (!encoding_supported_for_type(encoding, types[idx].type)) {
+            return Status::InvalidArgument(fmt::format("write.parquet.encoding.column.{}={} is not valid for type {}",
+                                                       col_name, encoding_name, type_to_string(types[idx].type)));
+        }
+    }
+    return Status::OK();
 }
 
 // StarRocks' native Parquet reader cannot decode RLE-encoded BOOLEAN values
@@ -353,6 +418,7 @@ Status ParquetFileWriter::init() {
     }
 
     RETURN_IF_ERROR(check_data_page_version(_writer_options->data_page_version, _type_descs));
+    RETURN_IF_ERROR(check_column_encodings(_column_names, _type_descs, _writer_options->column_encoding));
 
     ASSIGN_OR_RETURN(auto compression, parquet::ParquetBuildHelper::convert_compression_type(_compression_type));
 
@@ -421,13 +487,24 @@ Status ParquetFileWriter::init() {
         builder.compression_level(*_writer_options->compression_level);
     }
 
+    // A chosen encoding applies only when the dictionary is off, so encoding wins.
+    for (const auto& [col_name, _] : _writer_options->column_encoding) {
+        builder.disable_dictionary(col_name);
+    }
     // Apply column-level dictionary encoding configuration
     for (const auto& [col_name, enabled] : _writer_options->column_dictionary_enabled) {
+        if (_writer_options->column_encoding.contains(col_name)) {
+            continue;
+        }
         if (enabled) {
             builder.enable_dictionary(col_name);
         } else {
             builder.disable_dictionary(col_name);
         }
+    }
+    for (const auto& [col_name, encoding_name] : _writer_options->column_encoding) {
+        ASSIGN_OR_RETURN(auto encoding, parquet_value_encoding_from_name(encoding_name));
+        builder.encoding(col_name, encoding);
     }
 
     // Parquet Modular Encryption is configured on the writer properties, not passed to
@@ -538,8 +615,9 @@ Status ParquetFileWriterFactory::init() {
 #ifndef BE_TEST
     _parsed_options->time_zone = _runtime_state->timezone();
 #endif
-    // Apply column-level dictionary encoding configuration set via setter
+    // Apply column-level dictionary and value encoding configuration set via setters
     _parsed_options->column_dictionary_enabled = std::move(_column_dictionary_enabled);
+    _parsed_options->column_encoding = std::move(_column_encoding);
     if (_options.contains("encryption_enabled") && boost::iequals(_options.at("encryption_enabled"), "true")) {
         _parsed_options->encryption_enabled = true;
         if (_options.contains("encryption_algorithm")) {
@@ -557,6 +635,7 @@ StatusOr<WriterAndStream> ParquetFileWriterFactory::create(const std::string& pa
     // Reject an unsupported schema before the file exists: a writer that fails init() is never committed, so
     // its rollback action would not run and the empty file would be left behind.
     RETURN_IF_ERROR(check_data_page_version(_parsed_options->data_page_version, types));
+    RETURN_IF_ERROR(check_column_encodings(_column_names, types, _parsed_options->column_encoding));
     auto mode = overwrite_existing() ? FileSystem::CREATE_OR_OPEN_WITH_TRUNCATE : FileSystem::MUST_CREATE;
     ASSIGN_OR_RETURN(auto file, _fs->new_writable_file(WritableFileOptions{.direct_write = true,
                                                                            .mode = mode,
