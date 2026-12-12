@@ -305,6 +305,8 @@ private:
     Status _do_delete(uint32_t del_id, uint32_t del_rssid, const RowsetUpdateStateParams& params,
                       RowsetUpdateState& state, LakePersistentIndex& index, DeletesMap* new_deletes,
                       std::vector<FileMetaPB>* orphan_files);
+    Status _do_auto_increment_delete(const RowsetUpdateState& state, uint32_t segment_id, uint32_t rssid,
+                                     LakePersistentIndex& index, DeletesMap* new_deletes);
 
     // Performs condition-based merge update using parallel chunk-level execution for segments
     // WITHOUT pre-materialized SST files. Unlike the SST-backed sibling, new-row condition values
