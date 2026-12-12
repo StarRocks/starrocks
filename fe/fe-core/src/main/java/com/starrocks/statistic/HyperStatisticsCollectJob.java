@@ -167,8 +167,8 @@ public class HyperStatisticsCollectJob extends StatisticsCollectJob {
 
         int count = 0;
         int maxRetryTimes = 5;
-        StatementBase insertStmt = createInsertStmt();
         do {
+            StatementBase insertStmt = createInsertStmt();
             checkCancelled(analyzeStatus);
             // Calculate and set remaining timeout for this insert task
             calculateAndSetRemainingTimeout(context, analyzeStatus);
@@ -184,7 +184,7 @@ public class HyperStatisticsCollectJob extends StatisticsCollectJob {
             if (context.getState().getStateType() == QueryState.MysqlStateType.ERR) {
                 LOG.warn("Statistics insert fail | {} | Error Message [{}]", DebugUtil.printId(context.getQueryId()),
                         context.getState().getErrorMessage());
-                if (StringUtils.contains(context.getState().getErrorMessage(), TOO_MANY_VERSIONS_MARKER)) {
+                if (StringUtils.containsIgnoreCase(context.getState().getErrorMessage(), TOO_MANY_VERSIONS_MARKER)) {
                     Thread.sleep(Config.statistic_collect_too_many_version_sleep);
                     count++;
                 } else {
