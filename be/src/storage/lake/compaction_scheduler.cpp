@@ -42,6 +42,7 @@
 #include "platform/key_cache.h"
 #include "platform/thrift_rpc_helper.h"
 #include "storage/lake/compaction_task.h"
+#include "storage/lake/lake_compaction_manager.h"
 #include "storage/lake/lake_proto_normalizer.h"
 #include "storage/lake/metacache.h"
 #include "storage/lake/tablet_manager.h"
@@ -186,6 +187,24 @@ void CompactionTaskCallback::finish_task(std::unique_ptr<CompactionTaskContext>&
             normalized.reset();
         }
     }
+    // Autonomous compaction: release the running_inputs reservation and trigger the
+    // next round for this tablet. We release exactly the set that was reserved by
+    // pick_and_reserve_inputs (NOT the set parsed from txn_log, which is null on
+    // failure paths) so the reservation can never leak and over-exclude rowsets
+    // from future picks. Done outside the lock-protected fields so the notification
+    // doesn't deadlock with the dispatcher.
+    if (context->write_to_local_result) {
+        LakeCompactionManager::instance()->notify_task_finished(context->tablet_id,
+                                                                context->autonomous_reserved_inputs);
+        // Self-continuation only when this task actually compacted something: a
+        // no-op round (nothing eligible) must not re-enqueue, or we would spin
+        // until the in-flight/pending tasks that hold the rowsets complete (which
+        // re-enqueue on their own finish). Nor after a failure, which would only
+        // repeat at once; the tablet's next publish enqueues it again.
+        if (!context->autonomous_reserved_inputs.empty() && context->status.ok()) {
+            LakeCompactionManager::instance()->update_tablet_async(context->tablet_id);
+        }
+    }
     DCHECK(_request != nullptr);
     // Assigning a Status is strong-exception-safe, and a status recorded for a tablet whose acceptance
     // then fails is still the right one.
@@ -296,6 +315,11 @@ void CompactionTaskCallback::finish_task(std::unique_ptr<CompactionTaskContext>&
 
 Status CompactionTaskCallback::is_txn_still_valid() {
     RETURN_IF_ERROR(has_error());
+    // An autonomous compaction runs under a txn id of its own, which FE does not know: FE would report it
+    // invalid and abort every such compaction that runs longer than the check interval.
+    if (_request->write_to_local_result()) {
+        return Status::OK();
+    }
     auto check_interval_seconds = 60L * config::lake_compaction_check_valid_interval_minutes;
     if (check_interval_seconds <= 0) {
         return Status::OK();
@@ -416,12 +440,21 @@ void CompactionScheduler::compact(::google::protobuf::RpcController* controller,
         auto context = std::make_unique<CompactionTaskContext>(
                 request->txn_id(), tablet_id, request->version(), request->force_base_compaction(),
                 request->skip_write_txnlog(), cb, 0, 0, request->unshare_segments());
+        // Autonomous compaction EXECUTE-side: divert output to local result file.
+        // base_version for the result equals request->version() (== the visible
+        // version at the moment FE issued the compaction).
+        if (request->write_to_local_result()) {
+            context->write_to_local_result = true;
+            context->local_result_base_version = request->version();
+            context->result_manager = LakeCompactionManager::instance()->result_manager();
+        }
         context->allow_base_compaction = request->allow_base_compaction();
         // Snapshot the parallel-compaction request here, on the bthread. The worker that later plans the
         // subtasks reads these instead of `request`, which it must not touch: `request`/`response` are only
         // guaranteed to outlive the worker while some tablet still has an unfinished context, and once the
         // last finish_task() runs `done` brpc frees them.
-        if (enable_parallel && _parallel_mgr != nullptr) {
+        // Local-result tasks use autonomous input reservations and are executed as regular tasks.
+        if (enable_parallel && _parallel_mgr != nullptr && !context->write_to_local_result) {
             context->parallel_requested = true;
             context->parallel_max_parallel_per_tablet = request->parallel_config().max_parallel_per_tablet();
             context->parallel_max_bytes_per_subtask = request->parallel_config().max_bytes_per_subtask();
@@ -828,6 +861,12 @@ Status CompactionScheduler::do_compaction(std::unique_ptr<CompactionTaskContext>
             context->stats->task_execute_ns += MonotonicNanos() - task_execute_start_ns;
             context->task_execute_start_ns.store(0, std::memory_order_release);
         }
+    } else if (context->write_to_local_result && context->autonomous_nothing_to_do) {
+        // Autonomous compaction found no eligible rowsets this round (all candidates
+        // are in-flight or already held by a pending result). This is expected and
+        // not an error: treat it as a clean no-op so finish_task releases the
+        // (empty) reservation and does not log a spurious failure.
+        status = Status::OK();
     } else {
         status.update(task_or.status());
     }

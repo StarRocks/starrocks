@@ -21,6 +21,9 @@
 
 #include <algorithm>
 #include <set>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #include "agent/agent_server.h"
 #include "base/brpc/brpc.h"
@@ -46,8 +49,10 @@
 #include "gutil/strings/join.h"
 #include "storage/lake/combined_txn_log_writer.h"
 #include "storage/lake/compaction_policy.h"
+#include "storage/lake/compaction_result_manager.h"
 #include "storage/lake/compaction_scheduler.h"
 #include "storage/lake/compaction_task.h"
+#include "storage/lake/lake_compaction_manager.h"
 #include "storage/lake/lake_proto_normalizer.h"
 #include "storage/lake/metacache.h"
 #include "storage/lake/options.h"
@@ -1271,6 +1276,15 @@ void LakeServiceImpl::abort_txn(::google::protobuf::RpcController* controller,
             load_mgr->abort_txn(txn_info.txn_id(), reason);
         }
     }
+    // An aborted autonomous publish replaces none of the inputs of the results its collect merged.
+    if (auto* result_mgr = StorageEnv::GetInstance()->lake_compaction_result_manager(); result_mgr != nullptr) {
+        for (auto txn_id : request->txn_ids()) {
+            result_mgr->release_publishing(txn_id);
+        }
+        for (const auto& txn_info : request->txn_infos()) {
+            result_mgr->release_publishing(txn_info.txn_id());
+        }
+    }
 
     if (!request->has_skip_cleanup() || request->skip_cleanup()) {
         return;
@@ -1773,6 +1787,208 @@ void LakeServiceImpl::restore_snapshots(::google::protobuf::RpcController* contr
     latch.wait();
 }
 
+// Only a publish enqueues a tablet for autonomous compaction, and an idle tablet gets none: its last compaction may have
+// failed or been skipped, and after a CN restart or a metacache eviction its score cannot be taken from cached
+// metadata. FE collects again on its own schedule, so look at the tablet of |visible_version| again here.
+static void enqueue_for_autonomous_compaction(lake::TabletManager* tablet_mgr, int64_t tablet_id,
+                                              int64_t visible_version) {
+    if (!config::enable_lake_autonomous_compaction) {
+        return;
+    }
+    TabletMetadataPtr metadata;
+    if (tablet_mgr->get_latest_cached_tablet_metadata(tablet_id) == nullptr) {
+        auto metadata_or = tablet_mgr->get_tablet_metadata(tablet_id, visible_version);
+        if (!metadata_or.ok()) {
+            LOG(WARNING) << "Fail to read metadata for autonomous compaction tablet=" << tablet_id
+                         << " version=" << visible_version << ": " << metadata_or.status();
+            return;
+        }
+        metadata = std::move(metadata_or).value();
+    }
+    lake::LakeCompactionManager::instance()->update_tablet_async(tablet_id, metadata.get());
+}
+
+// Loads the local autonomous-compaction results of |tablet_id| that a publish on top of |visible_version| can apply,
+// and drops the ones that it never can: a result whose input rowsets are no longer all in that version (another
+// compaction replaced some of them), whose inputs are no longer adjacent there in a non-primary-key tablet, or whose
+// inputs overlap those of a result loaded before it. Applying such a result fails the publish of a non-primary-key
+// tablet on every retry. A dropped result was never published, so its output files are deleted with it.
+// Without the metadata of |visible_version| nothing can be checked: the results stay for the next collect.
+static StatusOr<std::vector<CompactionResultPB>> load_publishable_results(lake::TabletManager* tablet_mgr,
+                                                                          lake::CompactionResultManager* result_mgr,
+                                                                          int64_t tablet_id, int64_t visible_version,
+                                                                          int64_t* num_dropped) {
+    ASSIGN_OR_RETURN(auto results, result_mgr->load_results(tablet_id, visible_version));
+    if (results.empty()) {
+        return results;
+    }
+    ASSIGN_OR_RETURN(auto metadata, tablet_mgr->get_tablet_metadata(tablet_id, visible_version));
+    // A primary key publish finds the input rowsets by id, in any order.
+    const bool check_adjacency = metadata->schema().keys_type() != KeysType::PRIMARY_KEYS;
+    std::unordered_map<uint32_t, int> positions;
+    for (int i = 0; i < metadata->rowsets_size(); i++) {
+        positions.emplace(metadata->rowsets(i).id(), i);
+    }
+    std::unordered_set<uint32_t> taken;
+    std::vector<CompactionResultPB> publishable;
+    std::vector<int64_t> dropped_ids;
+    std::vector<std::string> files_to_delete;
+    for (auto& result : results) {
+        const auto& inputs = result.op_compaction().input_rowsets();
+        bool valid = !inputs.empty();
+        int prev_position = -1;
+        for (int i = 0; valid && i < inputs.size(); i++) {
+            auto it = positions.find(inputs[i]);
+            valid = it != positions.end() && taken.count(inputs[i]) == 0 &&
+                    (!check_adjacency || prev_position < 0 || it->second == prev_position + 1);
+            if (valid) {
+                prev_position = it->second;
+            }
+        }
+        if (valid) {
+            taken.insert(inputs.begin(), inputs.end());
+            publishable.push_back(std::move(result));
+        } else {
+            dropped_ids.push_back(result.result_id());
+            lake::collect_files_in_op_compaction(tablet_mgr, tablet_id, result.op_compaction(), &files_to_delete);
+        }
+    }
+    if (!dropped_ids.empty()) {
+        LOG(WARNING) << "compact_collect_and_publish dropping " << dropped_ids.size()
+                     << " stale local result(s) for tablet=" << tablet_id
+                     << " (input rowsets no longer applicable on visible metadata v=" << visible_version << ")";
+        (void)result_mgr->delete_results(tablet_id, dropped_ids);
+        lake::delete_files_async(std::move(files_to_delete));
+        *num_dropped += static_cast<int64_t>(dropped_ids.size());
+    }
+    return publishable;
+}
+
+void LakeServiceImpl::compact_collect_and_publish(::google::protobuf::RpcController* controller,
+                                                  const ::starrocks::CompactRequest* request,
+                                                  ::starrocks::CompactResponse* response,
+                                                  ::google::protobuf::Closure* done) {
+    brpc::ClosureGuard guard(done);
+    auto cntl = static_cast<brpc::Controller*>(controller);
+
+    if (!request->has_visible_version() || !request->has_new_version()) {
+        cntl->SetFailed("COLLECT_AND_PUBLISH requires visible_version and new_version");
+        return;
+    }
+    if (!request->has_txn_id()) {
+        cntl->SetFailed("missing txn_id");
+        return;
+    }
+    auto* result_mgr = StorageEnv::GetInstance()->lake_compaction_result_manager();
+    if (result_mgr == nullptr) {
+        cntl->SetFailed("CompactionResultManager not initialized on this BE");
+        return;
+    }
+
+    int64_t base_version = request->visible_version();
+    int64_t txn_id = request->txn_id();
+    // Two modes:
+    //  - skip_write_txnlog = false: per-BE flow. BE writes a per-tablet TxnLog
+    //    to remote (put_txn_log). FE later publishes via publish_version RPC.
+    //  - skip_write_txnlog = true:  aggregator flow (used when the table has
+    //    file_bundling=true). This BE returns the merged TxnLog in
+    //    response.txn_logs; the aggregator BE combines all sub-responses into
+    //    a single CombinedTxnLogPB and calls put_combined_txn_log. FE then
+    //    publishes via aggregate_publish_version, which reads the combined log.
+    bool skip_write_txnlog = request->has_skip_write_txnlog() && request->skip_write_txnlog();
+
+    // BE only does the COLLECT half. Actual publish is driven by FE's existing
+    // PublishVersionDaemon, which sends a publish_version (or
+    // aggregate_publish_version when the table uses file bundling) RPC after FE
+    // commits the transaction with forceCommit=true so TxnInfoPB.force_publish=true.
+    // When FE publishes:
+    //   - Tablets with a TxnLog: applied normally (op_compaction or OpParallelCompaction).
+    //   - Tablets without a TxnLog: ignore_txn_log + observe_no_op_apply
+    //     (current transactions.cpp behavior), bumped to the new version uniformly.
+    // FE aborts instead when no tablet reported a merged result in compact_stats.
+    int64_t total_tablets = request->tablet_ids_size();
+    int64_t with_compaction = 0;
+    int64_t without_compaction = 0;
+    int64_t failed = 0;
+    int64_t dropped = 0;
+
+    for (auto tablet_id : request->tablet_ids()) {
+        auto results_or = load_publishable_results(_tablet_mgr, result_mgr, tablet_id, base_version, &dropped);
+        if (!results_or.ok()) {
+            // The results stay for the next collect.
+            LOG(WARNING) << "Fail to collect local compaction results tablet=" << tablet_id << ": "
+                         << results_or.status();
+            ++failed;
+        } else if (results_or.value().empty()) {
+            ++without_compaction;
+            enqueue_for_autonomous_compaction(_tablet_mgr, tablet_id, base_version);
+        }
+        if (!results_or.ok() || results_or.value().empty()) {
+            if (skip_write_txnlog) {
+                // The combined txn log must hold an entry for every tablet of the partition: publish fails a
+                // tablet missing from it ("txn log list does not contain txn log of tablet") on every retry,
+                // force_publish or not. An empty compaction applies as a no-op.
+                auto* empty_log = response->add_txn_logs();
+                empty_log->set_tablet_id(tablet_id);
+                empty_log->set_txn_id(txn_id);
+                empty_log->mutable_op_compaction();
+            } else if (!results_or.ok()) {
+                // force_publish applies the missing txn log as a no-op.
+                response->add_failed_tablets(tablet_id);
+            }
+            continue;
+        }
+        const auto& results = results_or.value();
+
+        std::vector<int64_t> consumed_result_ids;
+        consumed_result_ids.reserve(results.size());
+        for (const auto& r : results) {
+            consumed_result_ids.push_back(r.result_id());
+        }
+
+        // Build the merged TxnLog.
+        auto txn_log = lake::merge_results_to_txn_log(results, tablet_id, txn_id);
+
+        if (skip_write_txnlog) {
+            // Aggregator flow: hand the TxnLog back to the aggregator, do not
+            // write remote storage here. The aggregator will package all
+            // per-tablet TxnLogs into one CombinedTxnLogPB.
+            *response->add_txn_logs() = *txn_log;
+        } else {
+            // Per-BE flow: write remote per-tablet TxnLog.
+            auto put_st = _tablet_mgr->put_txn_log(txn_log);
+            if (!put_st.ok()) {
+                LOG(WARNING) << "Fail to put_txn_log tablet=" << tablet_id << ": " << put_st;
+                response->add_failed_tablets(tablet_id);
+                ++failed;
+                continue;
+            }
+        }
+        ++with_compaction;
+        // Tells FE that this collect has something to publish.
+        auto* stat = response->add_compact_stats();
+        stat->set_tablet_id(tablet_id);
+        stat->set_sub_task_count(static_cast<int32_t>(results.size()));
+        // It is safe to delete local result files now. For per-BE flow the
+        // TxnLog on remote is the canonical record. For aggregator flow we
+        // trust the aggregator's combined log write to succeed; if it fails
+        // we lose the merged metadata but the compaction output rowsets
+        // (produced during the autonomous compact task and already on remote
+        // storage) are intact, so the next autonomous round can re-compact
+        // from them. This mirrors the failure-recovery semantics of the
+        // per-BE flow. Their inputs stay out of new picks until the publish.
+        (void)result_mgr->consume_results(tablet_id, consumed_result_ids, txn_id);
+    }
+    // Always populate at least one field on the response. Otherwise the BRpc
+    // wire payload is zero bytes and the FE-side Future<CompactResponse>.get()
+    // resolves to null, causing CompactionTask.getResult() to NPE on
+    // response.failedTablets and the dispatch daemon thread to spin uselessly.
+    response->mutable_status()->set_status_code(0);
+    LOG(INFO) << "compact_collect_and_publish total=" << total_tablets << " with_compaction=" << with_compaction
+              << " without_compaction=" << without_compaction << " failed=" << failed << " dropped=" << dropped
+              << " base=" << base_version << " txn=" << txn_id << " skip_write_txnlog=" << skip_write_txnlog;
+}
+
 void LakeServiceImpl::compact(::google::protobuf::RpcController* controller, const ::starrocks::CompactRequest* request,
                               ::starrocks::CompactResponse* response, ::google::protobuf::Closure* done) {
     brpc::ClosureGuard guard(done);
@@ -1786,6 +2002,12 @@ void LakeServiceImpl::compact(::google::protobuf::RpcController* controller, con
         cntl->SetFailed("missing txn_id");
         return;
     }
+
+    if (request->mode() == CompactionMode::COLLECT_AND_PUBLISH) {
+        compact_collect_and_publish(controller, request, response, guard.release());
+        return;
+    }
+
     if (!request->has_version()) {
         cntl->SetFailed("missing version");
         return;
