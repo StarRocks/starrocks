@@ -287,8 +287,7 @@ Status IndexedColumnIterator::seek_at_or_after(const void* key, bool* exact_matc
         // past the last value) is a normal miss, after which an IN list goes on with its next value: put the decoder
         // back at the page's position and keep the page, instead of reading it again for the next seek. The pages of
         // an indexed column have no null map, so that position is the decoder's. Any other failure drops the page.
-        if (!st.is_not_found() ||
-            !_data_page->data_decoder()->seek_to_position_in_page(_data_page->offset()).ok()) {
+        if (!st.is_not_found() || !_data_page->data_decoder()->seek_to_position_in_page(_data_page->offset()).ok()) {
             _data_page.reset();
         }
         _seeked = false;
