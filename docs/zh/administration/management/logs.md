@@ -92,7 +92,10 @@ keywords: ['shen ji ri zhi']
 - `profile_log_roll_num`: 控制保留的profile日志文件数量，以防止无限增长和过多磁盘使用。默认是5
 - `profile_log_roll_interval`: 指定轮换频率。默认是DAY，意味着每天轮换。当满足轮换条件时，保留最新的5个文件，删除旧文件
 - `profile_log_delete_age`: 控制旧文件在删除前保留的时间。默认是1天
+<<<<<<< HEAD
 - `profile_log_latency_threshold_ms`: 将 profile 写入日志所需的最小查询延迟（毫秒）。默认是 0，表示记录所有 profile
+=======
+>>>>>>> 8fc3acd ([Enhancement] Add configurable rollover file index and delete count for FE logs (#76760))
 - `profile_log_roll_file_index`: 滚动文件索引策略（`min`、`max` 或 `nomax`）。默认是 `min`
 - `profile_log_delete_count`: 磁盘上保留的滚动归档文件数量的硬性上限，由 Delete 动作强制执行。默认是 `-1`（禁用）。
 
