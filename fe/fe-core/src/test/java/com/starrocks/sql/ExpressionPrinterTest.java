@@ -15,6 +15,10 @@
 package com.starrocks.sql;
 
 import com.starrocks.catalog.FunctionSet;
+import com.starrocks.sql.optimizer.OptExpression;
+import com.starrocks.sql.optimizer.operator.Operator;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalFilterOperator;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalValuesOperator;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
@@ -69,5 +73,23 @@ public class ExpressionPrinterTest {
         Assertions.assertEquals("1:x > 1 AND 2:y < 2", print(CompoundPredicateOperator.and(
                 BinaryPredicateOperator.gt(X, num(1)), BinaryPredicateOperator.lt(Y, num(2)))));
         Assertions.assertEquals("NOT 1:x", print(CompoundPredicateOperator.not(X)));
+    }
+
+    // EXPLAIN LOGICAL prints a standalone filter through the same printer as every other line, so its predicate
+    // keeps the grouping and the 1:x column format.
+    @Test
+    public void testExplainLogicalFilterPredicate() {
+        ScalarOperator compare = BinaryPredicateOperator.eq(BinaryPredicateOperator.eq(X, num(5)),
+                BinaryPredicateOperator.gt(Y, num(3)));
+        ScalarOperator either = CompoundPredicateOperator.or(BinaryPredicateOperator.gt(X, num(1)),
+                BinaryPredicateOperator.lt(Y, num(2)));
+        ScalarOperator predicate = CompoundPredicateOperator.and(compare, either);
+        OptExpression values = OptExpression.create(
+                new PhysicalValuesOperator(List.of(X, Y), List.of(), Operator.DEFAULT_LIMIT, null, null));
+        OptExpression filter = OptExpression.create(
+                new PhysicalFilterOperator(predicate, Operator.DEFAULT_LIMIT, null), values);
+
+        String plan = new Explain(false, false, "    ", "    ").print(filter, List.of(X, Y));
+        Assertions.assertTrue(plan.contains("- PREDICATE [(1:x = 5) = (2:y > 3) AND (1:x > 1 OR 2:y < 2)]"), plan);
     }
 }
