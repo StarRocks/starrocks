@@ -706,6 +706,7 @@ class StarrocksSQLApiLib(object):
         self.storage_root = config.root
         self.storage_cli = config.cli
         self.storage_catalog_props = config.catalog_props
+        self.storage_props = config.sql_props
         STORAGE_ENV.update(config.env)
         if secret_key:
             SECRET_INFOS["storage_secret_key"] = secret_key
@@ -717,7 +718,7 @@ class StarrocksSQLApiLib(object):
             oss = self.component_status.setdefault(
                 "oss", {"status": bool(getattr(self, "oss_bucket", "")), "keys": []}
             )
-            for key in ("storage_root", "storage_cli", "storage_catalog_props"):
+            for key in ("storage_root", "storage_cli", "storage_catalog_props", "storage_props"):
                 if key not in oss["keys"]:
                     oss["keys"].append(key)
 

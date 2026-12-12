@@ -5,28 +5,24 @@ create database db_${uuid0};
 use db_${uuid0};
 -- result:
 -- !result
-shell: ossutil64 mkdir oss://${oss_bucket}/test_files/csv_format/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_files/csv_format/${uuid0} > /dev/null
 -- result:
 0
 
 -- !result
-shell: ossutil64 cp --force ./sql/test_files/csv_format/basic0_column_mismatch.csv oss://${oss_bucket}/test_files/csv_format/${uuid0}/ | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} cp --force ./sql/test_files/csv_format/basic0_column_mismatch.csv ${storage_root}/test_files/csv_format/${uuid0}/ > /dev/null
 -- result:
 0
 
-Succeed: Total num: 1, size: 34. OK num: 1(upload 1 files).
 -- !result
-shell: ossutil64 cp --force ./sql/test_files/csv_format/basic1.csv oss://${oss_bucket}/test_files/csv_format/${uuid0}/ | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} cp --force ./sql/test_files/csv_format/basic1.csv ${storage_root}/test_files/csv_format/${uuid0}/ > /dev/null
 -- result:
 0
 
-Succeed: Total num: 1, size: 52. OK num: 1(upload 1 files).
 -- !result
 desc files(
-    "path" = "oss://${oss_bucket}/test_files/csv_format/${uuid0}/*",
-    "fs.oss.endpoint" = "${oss_endpoint}",
-    "fs.oss.accessKeyId" = "${oss_ak}",
-    "fs.oss.accessKeySecret" = "${oss_sk}",
+    "path" = "${storage_root}/test_files/csv_format/${uuid0}/*",
+    ${storage_props},
     "format" = "csv",
     "csv.column_separator" = ",",
     "csv.row_delimiter" = "\n",
@@ -38,10 +34,8 @@ $3	double	YES
 $4	boolean	YES
 -- !result
 select * from files(
-    "path" = "oss://${oss_bucket}/test_files/csv_format/${uuid0}/*",
-    "fs.oss.endpoint" = "${oss_endpoint}",
-    "fs.oss.accessKeyId" = "${oss_ak}",
-    "fs.oss.accessKeySecret" = "${oss_sk}",
+    "path" = "${storage_root}/test_files/csv_format/${uuid0}/*",
+    ${storage_props},
     "format" = "csv",
     "csv.column_separator" = ",",
     "csv.row_delimiter" = "\n",
@@ -55,10 +49,8 @@ select * from files(
 3	Joke	22.4	1
 -- !result
 select * from files(
-    "path" = "oss://${oss_bucket}/test_files/csv_format/${uuid0}/*",
-    "fs.oss.endpoint" = "${oss_endpoint}",
-    "fs.oss.accessKeyId" = "${oss_ak}",
-    "fs.oss.accessKeySecret" = "${oss_sk}",
+    "path" = "${storage_root}/test_files/csv_format/${uuid0}/*",
+    ${storage_props},
     "format" = "csv",
     "csv.column_separator" = ",",
     "csv.row_delimiter" = "\n",
@@ -72,10 +64,8 @@ create table t1 (k1 bigint, k2 varchar(256), k3 double, k4 boolean);
 -- !result
 insert into t1 
 select * from files(
-    "path" = "oss://${oss_bucket}/test_files/csv_format/${uuid0}/*",
-    "fs.oss.endpoint" = "${oss_endpoint}",
-    "fs.oss.accessKeyId" = "${oss_ak}",
-    "fs.oss.accessKeySecret" = "${oss_sk}",
+    "path" = "${storage_root}/test_files/csv_format/${uuid0}/*",
+    ${storage_props},
     "format" = "csv",
     "csv.column_separator" = ",",
     "csv.row_delimiter" = "\n",
@@ -86,10 +76,8 @@ select * from files(
 -- !result
 insert into t1 properties ("max_filter_ratio" = "0.5") 
 select * from files(
-    "path" = "oss://${oss_bucket}/test_files/csv_format/${uuid0}/*",
-    "fs.oss.endpoint" = "${oss_endpoint}",
-    "fs.oss.accessKeyId" = "${oss_ak}",
-    "fs.oss.accessKeySecret" = "${oss_sk}",
+    "path" = "${storage_root}/test_files/csv_format/${uuid0}/*",
+    ${storage_props},
     "format" = "csv",
     "csv.column_separator" = ",",
     "csv.row_delimiter" = "\n",
@@ -109,10 +97,8 @@ truncate table t1;
 -- !result
 insert into t1 
 select * from files(
-    "path" = "oss://${oss_bucket}/test_files/csv_format/${uuid0}/*",
-    "fs.oss.endpoint" = "${oss_endpoint}",
-    "fs.oss.accessKeyId" = "${oss_ak}",
-    "fs.oss.accessKeySecret" = "${oss_sk}",
+    "path" = "${storage_root}/test_files/csv_format/${uuid0}/*",
+    ${storage_props},
     "format" = "csv",
     "csv.column_separator" = ",",
     "csv.row_delimiter" = "\n",
@@ -129,10 +115,8 @@ select * from t1 order by 1;
 5	Jerry	40.8	0
 -- !result
 select * from files(
-    "path" = "oss://${oss_bucket}/test_files/csv_format/${uuid0}/*",
-    "fs.oss.endpoint" = "${oss_endpoint}",
-    "fs.oss.accessKeyId" = "${oss_ak}",
-    "fs.oss.accessKeySecret" = "${oss_sk}",
+    "path" = "${storage_root}/test_files/csv_format/${uuid0}/*",
+    ${storage_props},
     "format" = "csv",
     "csv.column_separator" = ",",
     "csv.row_delimiter" = "\n",
@@ -141,7 +125,7 @@ select * from files(
 -- result:
 [REGEX].*Invalid fill_mismatch_column_with: 'xxx'. Expected values should be none, null \(case insensitive\).
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_files/csv_format/${uuid0}/ > /dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/csv_format/${uuid0}/ > /dev/null
 -- result:
 0
 

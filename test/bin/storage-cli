@@ -93,7 +93,7 @@ def _main_local(cmd, args):
             os.makedirs(_local_path(path), exist_ok=True)
         return 0
     if cmd == "rm":
-        return _run(["rm", "-rf"] + [_local_path(path) for path in _paths(args)])
+        return _run(["rm", "-rf"] + [_local_path(path) for path in _paths(args)], quiet=True)
     if cmd == "cp":
         raw = _paths(args)
         if _is_recursive(args) and include and len(raw) >= 2:
@@ -108,7 +108,7 @@ def _main_local(cmd, args):
             for path in matched:
                 target = os.path.join(dst, os.path.relpath(path, src))
                 os.makedirs(os.path.dirname(target), exist_ok=True)
-                rc = _run(["cp", "-f", path, target])
+                rc = _run(["cp", "-f", path, target], quiet=True)
                 if rc != 0:
                     return rc
             return 0
@@ -123,7 +123,7 @@ def _main_local(cmd, args):
         argv = ["cp", "-f"]
         if _is_recursive(args):
             argv.append("-r")
-        return _run(argv + paths)
+        return _run(argv + paths, quiet=True)
     if cmd == "cat":
         for path in _paths(args):
             return _run(["cat", _local_path(path)])
@@ -151,19 +151,27 @@ def _main_mc(cmd, args):
     raw_paths = _paths(args)
     paths = [to_mc(path) for path in raw_paths]
     if cmd == "mkdir":
-        # HadoopCatalog treats warehouse sub-directories as namespaces, so the
-        # marker object ("<prefix>/") has to exist. `mc mb` on an existing
-        # bucket creates exactly that directory marker.
+        # mkdir -p semantics: create the bucket if it does not exist, then the
+        # directory marker. HadoopCatalog treats warehouse sub-directories as
+        # namespaces, so the "<prefix>/" marker has to exist.
         for path in paths:
-            rc = _run(["mc", "mb", "--ignore-existing", path.rstrip("/")], env=env, quiet=True)
+            parts = path.rstrip("/").split("/", 2)
+            if len(parts) < 2:
+                return _die("storage-cli: mkdir expects a path, got %s" % path)
+            rc = _run(["mc", "mb", "--ignore-existing", parts[0] + "/" + parts[1]], env=env, quiet=True)
             if rc != 0:
                 return rc
+            if len(parts) == 3 and parts[2]:
+                rc = _run(["mc", "mb", "--ignore-existing",
+                           parts[0] + "/" + parts[1] + "/" + parts[2]], env=env, quiet=True)
+                if rc != 0:
+                    return rc
         return 0
     if cmd == "rm":
-        argv = ["mc", "rm"]
+        argv = ["mc", "rm", "--quiet"]
         if _is_recursive(args):
             argv.append("--recursive")
-        return _run(argv + ["--force"] + paths, env=env)
+        return _run(argv + ["--force"] + paths, env=env, quiet=True)
     if cmd == "cp":
         if _is_recursive(args) and include and len(raw_paths) >= 2 and not raw_paths[0].startswith("s3://"):
             # `mc cp` has no --include; copy the matching files from a local
@@ -176,14 +184,15 @@ def _main_mc(cmd, args):
                 return _die("storage-cli: --include matched nothing under %s" % raw_paths[0])
             for path in matched:
                 rel = os.path.relpath(path, raw_paths[0])
-                rc = _run(["mc", "cp", path, paths[1].rstrip("/") + "/" + rel], env=env)
+                rc = _run(["mc", "cp", "--quiet", path, paths[1].rstrip("/") + "/" + rel],
+                          env=env, quiet=True)
                 if rc != 0:
                     return rc
             return 0
-        argv = ["mc", "cp"]
+        argv = ["mc", "cp", "--quiet"]
         if _is_recursive(args):
             argv.append("--recursive")
-        return _run(argv + paths, env=env)
+        return _run(argv + paths, env=env, quiet=True)
     if cmd == "cat":
         if not paths:
             return _die("storage-cli: cat needs a path")
@@ -202,34 +211,42 @@ def _main_aws(cmd, args):
     base = _aws_base()
     include, args = _split_include(args)
     if cmd == "mkdir":
-        # HadoopCatalog treats warehouse sub-directories as namespaces, so the
-        # marker object ("<prefix>/") has to exist.
+        # mkdir -p semantics: create the bucket if it does not exist, then the
+        # directory marker. HadoopCatalog treats warehouse sub-directories as
+        # namespaces, so the "<prefix>/" marker has to exist.
         for path in _paths(args):
             if not path.startswith("s3://"):
                 return _die("storage-cli: mkdir expects an s3:// path, got %s" % path)
             bucket, _, key = path[len("s3://"):].partition("/")
-            rc = _run(
-                base + ["s3api", "put-object", "--bucket", bucket, "--key", key.rstrip("/") + "/",
-                        "--body", "/dev/null"],
-                env=env,
-            )
-            if rc != 0:
-                return rc
+            head = _run(base + ["s3api", "head-bucket", "--bucket", bucket], env=env, quiet=True)
+            if head != 0:
+                rc = _run(base + ["s3", "mb", "s3://" + bucket], env=env, quiet=True)
+                if rc != 0:
+                    return rc
+            if key.strip("/"):
+                rc = _run(
+                    base + ["s3api", "put-object", "--bucket", bucket, "--key", key.rstrip("/") + "/",
+                            "--body", "/dev/null"],
+                    env=env,
+                    quiet=True,
+                )
+                if rc != 0:
+                    return rc
         return 0
     if cmd == "rm":
-        argv = base + ["s3", "rm"] + _paths(args)
+        argv = base + ["s3", "rm", "--quiet"] + _paths(args)
         if _is_recursive(args):
             argv.append("--recursive")
-        return _run(argv, env=env)
+        return _run(argv, env=env, quiet=True)
     if cmd == "cp":
-        argv = base + ["s3", "cp"] + _paths(args)
+        argv = base + ["s3", "cp", "--quiet"] + _paths(args)
         if _is_recursive(args):
             argv.append("--recursive")
         if include:
             argv += ["--exclude", "*"]
             for pattern in include:
                 argv += ["--include", pattern]
-        return _run(argv, env=env)
+        return _run(argv, env=env, quiet=True)
     if cmd == "cat":
         paths = _paths(args)
         if not paths:
@@ -245,6 +262,12 @@ def main(argv):
     if backend == "oss":
         if shutil.which("ossutil64") is None:
             return _die("storage-cli: ossutil64 not found")
+        if argv[0] == "mkdir":
+            # ossutil64 mkdir has no -p and can fail for an existing prefix;
+            # mkdir is best-effort, so drop -p and ignore the exit code.
+            args = [arg for arg in argv[1:] if arg not in ("-p", "--parents")]
+            _run(["ossutil64", "mkdir"] + args)
+            return 0
         return _run(["ossutil64"] + argv)
     if backend == "local":
         return _main_local(argv[0], argv[1:])

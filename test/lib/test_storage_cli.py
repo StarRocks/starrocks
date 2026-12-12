@@ -66,6 +66,12 @@ class LocalStorageCliTest(unittest.TestCase):
         self.assertEqual(0, self.cli._main_local("cp", [src, "file://" + dst_dir]))
         self.assertTrue(os.path.exists(os.path.join(dst_dir, "src.txt")))
 
+    def test_mkdir_creates_parents_and_is_idempotent(self):
+        path = "file://" + os.path.join(self.root, "a", "b", "c")
+        self.assertEqual(0, self.cli._main_local("mkdir", ["-p", path]))
+        self.assertTrue(os.path.isdir(os.path.join(self.root, "a", "b", "c")))
+        self.assertEqual(0, self.cli._main_local("mkdir", ["-p", path]))
+
     def test_cp_include_copies_only_matching_files(self):
         src = os.path.join(self.root, "src")
         nested = os.path.join(src, "nested")

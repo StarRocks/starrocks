@@ -62,7 +62,7 @@ Cases that need an object store use two template variables instead of
 hard-coding OSS:
 
 * `${storage_root}` - `oss://<bucket>`, `s3://<bucket>` or `file://<path>`
-* `${storage_cli}` - `ossutil64` (CI) or `bin/storage-cli`
+* `${storage_cli}` - `bin/storage-cli` (on OSS it delegates to `ossutil64`)
 
 Catalog creation goes through `create_iceberg_catalog`, which takes the same
 properties a case would have written in `PROPERTIES (...)` and adds the
@@ -89,7 +89,7 @@ oss_endpoint = http://127.0.0.1:9000
 
 `bin/storage-cli` implements the ossutil-style `cp/rm/mkdir/cat` commands on top
 of `aws s3` (preferred) or `mc`, so the test statements work unchanged against
-MinIO or S3. CI keeps `object_store_type = oss` and the real `ossutil64`.
+MinIO or S3. CI keeps `object_store_type = oss`; the shim delegates to the real `ossutil64`.
 
 For a plain directory (no object store at all), use `object_store_type = local`
 and point `object_store_root` at a path the test runner, FE and BE can all see
