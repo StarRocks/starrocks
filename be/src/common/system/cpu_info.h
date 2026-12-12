@@ -163,10 +163,12 @@ public:
         return _resolve_arm_flags(aux_available, aux_flags, procfs_flags);
     }
     static bool TEST_hwcap_available(unsigned long hwcap) { return _hwcap_available(hwcap); }
+#if defined(__linux__)
     static void TEST_parse_sysfs_cache_info(const std::string& sysfs_cache_root, long cache_sizes[NUM_CACHE_LEVELS],
                                             long cache_line_sizes[NUM_CACHE_LEVELS]) {
         _parse_sysfs_cache_info(sysfs_cache_root, cache_sizes, cache_line_sizes);
     }
+#endif
 
 private:
     // OS probes and architecture decoding are supplied by the selected source files.
@@ -217,8 +219,10 @@ private:
     /// The values returned are not reliable in some environments, e.g. RHEL5 on EC2, so
     /// so we will keep this as a private method.
     static void _get_cache_info(long cache_sizes[NUM_CACHE_LEVELS], long cache_line_sizes[NUM_CACHE_LEVELS]);
+#if defined(__linux__)
     static void _parse_sysfs_cache_info(const std::string& sysfs_cache_root, long cache_sizes[NUM_CACHE_LEVELS],
                                         long cache_line_sizes[NUM_CACHE_LEVELS]);
+#endif
     static void _init_cache_info();
 
     static bool initialized_;

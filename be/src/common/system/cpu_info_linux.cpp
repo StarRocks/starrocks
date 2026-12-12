@@ -30,6 +30,7 @@
 #include <system_error>
 
 #include "base/path/file_util.h"
+#include "base/string/parse_util.h"
 #include "base/string/string_parser.hpp"
 #include "base/system/errno.h"
 #include "common/system/cpu_info.h"
@@ -266,6 +267,59 @@ int CpuInfo::get_current_core() {
 #else
     return 0;
 #endif
+}
+
+void CpuInfo::_parse_sysfs_cache_info(const std::string& sysfs_cache_root, long cache_sizes[NUM_CACHE_LEVELS],
+                                      long cache_line_sizes[NUM_CACHE_LEVELS]) {
+    std::error_code ec;
+    std::filesystem::directory_iterator it(sysfs_cache_root, ec);
+    if (ec) {
+        return;
+    }
+
+    for (std::filesystem::directory_iterator end; it != end && !ec; it.increment(ec)) {
+        const auto& entry = *it;
+        std::error_code entry_ec;
+        if (!entry.is_directory(entry_ec) || entry_ec) {
+            continue;
+        }
+        const std::string name = entry.path().filename().string();
+        if (name.rfind("index", 0) != 0) {
+            continue;
+        }
+
+        auto read_attr = [&](const char* attr_name) -> std::string {
+            std::string content;
+            return FileUtil::read_whole_content((entry.path() / attr_name).string(), content)
+                           ? boost::trim_copy(content)
+                           : "";
+        };
+
+        const std::string level_str = read_attr("level");
+        const std::string type_str = read_attr("type");
+        StringParser::ParseResult parse_res;
+        const int level = StringParser::string_to_int<int>(level_str.data(), level_str.size(), &parse_res);
+        if (parse_res != StringParser::PARSE_SUCCESS || level < 1 || level > NUM_CACHE_LEVELS ||
+            (type_str != "Data" && type_str != "Unified")) {
+            continue;
+        }
+
+        const int idx = level - 1;
+        if (cache_sizes[idx] <= 0) {
+            const int64_t bytes = ParseUtil::parse_data_size(read_attr("size"));
+            if (bytes > 0) {
+                cache_sizes[idx] = bytes;
+            }
+        }
+        if (cache_line_sizes[idx] <= 0) {
+            const std::string line_str = read_attr("coherency_line_size");
+            const int64_t line_bytes =
+                    StringParser::string_to_int<int64_t>(line_str.data(), line_str.size(), &parse_res);
+            if (parse_res == StringParser::PARSE_SUCCESS && line_bytes > 0) {
+                cache_line_sizes[idx] = line_bytes;
+            }
+        }
+    }
 }
 
 void CpuInfo::_get_cache_info(long cache_sizes[NUM_CACHE_LEVELS], long cache_line_sizes[NUM_CACHE_LEVELS]) {

@@ -14,11 +14,15 @@
 
 #include "common/system/cpu_info.h"
 
+#if defined(__linux__)
 #include <unistd.h>
+#endif
 
 #include <algorithm>
+#if defined(__linux__)
 #include <filesystem>
 #include <fstream>
+#endif
 #include <iostream>
 #include <sstream>
 
@@ -436,6 +440,7 @@ TEST(ArmCpuInfoDarwin, SysctlProbing) {
 }
 #endif
 
+#if defined(__linux__)
 namespace {
 
 class ScopedTempDir {
@@ -456,7 +461,12 @@ public:
 
     void write_cache_index(int index, const std::string& level, const std::string& type, const std::string& size,
                            const std::string& line_size) const {
-        auto dir = _path / ("index" + std::to_string(index));
+        write_cache_dir("index" + std::to_string(index), level, type, size, line_size);
+    }
+
+    void write_cache_dir(const std::string& subdir, const std::string& level, const std::string& type,
+                         const std::string& size, const std::string& line_size) const {
+        auto dir = _path / subdir;
         std::filesystem::create_directories(dir);
         auto write_file = [&](const std::string& name, const std::string& content) {
             std::ofstream ofs(dir / name);
@@ -542,6 +552,10 @@ TEST(CpuInfoSysfsCacheTest, HandlesMissingDirectoryAndMalformedEntries) {
     tmp.write_cache_index(1, "4\n", "Unified\n", "64M\n", "64\n");
     tmp.write_cache_index(2, "2\n", "Unified\n", "0K\n", "-8\n");
     tmp.write_cache_index(3, "3\n", "Unified\n", "16Z\n", "64\n");
+    tmp.write_cache_index(4, "0\n", "Data\n", "64K\n", "64\n");
+    tmp.write_cache_index(5, "-1\n", "Data\n", "64K\n", "64\n");
+    tmp.write_cache_index(6, "1abc\n", "Data\n", "64K\n", "64\n");
+    tmp.write_cache_index(7, "1\n", "Trace\n", "64K\n", "64\n");
     CpuInfo::TEST_parse_sysfs_cache_info(tmp.path().string(), sizes, line_sizes);
 
     EXPECT_EQ(0L, sizes[CpuInfo::L1_CACHE]);
@@ -552,7 +566,35 @@ TEST(CpuInfoSysfsCacheTest, HandlesMissingDirectoryAndMalformedEntries) {
     EXPECT_EQ(64L, line_sizes[CpuInfo::L3_CACHE]);
 }
 
-#if defined(__linux__)
+TEST(CpuInfoSysfsCacheTest, IgnoresNonIndexEntriesSuffixedLineSizeAndPartialAttributes) {
+    ScopedTempDir tmp("cpuinfo_strict_guards");
+    // Non-index directory and regular file in cache root must be ignored.
+    tmp.write_cache_dir("other", "1\n", "Data\n", "64K\n", "64\n");
+    {
+        std::ofstream ofs(tmp.path() / "uevent");
+        ofs << "foo=bar\n";
+    }
+    long sizes[CpuInfo::NUM_CACHE_LEVELS] = {0, 0, 0};
+    long line_sizes[CpuInfo::NUM_CACHE_LEVELS] = {0, 0, 0};
+    CpuInfo::TEST_parse_sysfs_cache_info(tmp.path().string(), sizes, line_sizes);
+    EXPECT_EQ(0L, sizes[CpuInfo::L1_CACHE]);
+    EXPECT_EQ(0L, line_sizes[CpuInfo::L1_CACHE]);
+
+    // Suffixed/fractional coherency_line_size must be rejected while valid size succeeds,
+    // and partial attributes (size omitted) must still populate coherency_line_size.
+    tmp.write_cache_index(0, "1\n", "Data\n", "64K\n", "64K\n");
+    tmp.write_cache_index(1, "2\n", "Unified\n", "2048K\n", "64.5\n");
+    tmp.write_cache_index(2, "3\n", "Unified\n", "", "128\n");
+    CpuInfo::TEST_parse_sysfs_cache_info(tmp.path().string(), sizes, line_sizes);
+
+    EXPECT_EQ(64L * 1024, sizes[CpuInfo::L1_CACHE]);
+    EXPECT_EQ(2048L * 1024, sizes[CpuInfo::L2_CACHE]);
+    EXPECT_EQ(0L, sizes[CpuInfo::L3_CACHE]);
+    EXPECT_EQ(0L, line_sizes[CpuInfo::L1_CACHE]);
+    EXPECT_EQ(0L, line_sizes[CpuInfo::L2_CACHE]);
+    EXPECT_EQ(128L, line_sizes[CpuInfo::L3_CACHE]);
+}
+
 TEST_F(CpuInfoTest, LinuxCacheInfoDetected) {
     if (!std::filesystem::exists("/sys/devices/system/cpu/cpu0/cache")) {
         GTEST_SKIP() << "sysfs CPU cache topology unavailable in this environment";
