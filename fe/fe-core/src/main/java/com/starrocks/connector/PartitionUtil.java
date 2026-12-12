@@ -606,6 +606,14 @@ public class PartitionUtil {
                                                  PCellSortedSet basePartitionMap,
                                                  PCellSortedSet mvPartitionMap,
                                                  RangePartitionDiffer differ) {
+        return getPartitionDiff(partitionExpr, basePartitionMap, mvPartitionMap, differ, false);
+    }
+
+    public static PartitionDiff getPartitionDiff(Expr partitionExpr,
+                                                 PCellSortedSet basePartitionMap,
+                                                 PCellSortedSet mvPartitionMap,
+                                                 RangePartitionDiffer differ,
+                                                 boolean mirrorBasePartition) {
         if (partitionExpr instanceof SlotRef) {
             return SyncPartitionUtils.getRangePartitionDiffOfSlotRef(basePartitionMap, mvPartitionMap, differ);
         } else if (partitionExpr instanceof FunctionCallExpr) {
@@ -613,7 +621,7 @@ public class PartitionUtil {
             if (functionCallExpr.getFunctionName().equalsIgnoreCase(FunctionSet.DATE_TRUNC) ||
                     functionCallExpr.getFunctionName().equalsIgnoreCase(FunctionSet.STR2DATE)) {
                 return SyncPartitionUtils.getRangePartitionDiffOfExpr(basePartitionMap,
-                        mvPartitionMap, functionCallExpr, differ);
+                        mvPartitionMap, functionCallExpr, differ, mirrorBasePartition);
             } else {
                 throw new SemanticException("Materialized view partition function " +
                         functionCallExpr.getFunctionName() +

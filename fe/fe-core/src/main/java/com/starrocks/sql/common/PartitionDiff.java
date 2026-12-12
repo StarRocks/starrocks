@@ -30,15 +30,25 @@ public class PartitionDiff {
     private final PCellSortedSet adds;
     private final PCellSortedSet deletes;
     private final PCellSortedSet retentionPruned;
+    // Partitions created by a shape change to replace dropped partitions. They must be materialized
+    // before the old partitions' data can be considered gone; refresh planning uses this set to make
+    // sure they are not excluded by auto_refresh_partitions_limit or batching.
+    private final PCellSortedSet replacementAdds;
 
     public PartitionDiff(PCellSortedSet adds, PCellSortedSet deletes) {
-        this(adds, deletes, PCellSortedSet.of());
+        this(adds, deletes, PCellSortedSet.of(), PCellSortedSet.of());
     }
 
     public PartitionDiff(PCellSortedSet adds, PCellSortedSet deletes, PCellSortedSet retentionPruned) {
+        this(adds, deletes, retentionPruned, PCellSortedSet.of());
+    }
+
+    public PartitionDiff(PCellSortedSet adds, PCellSortedSet deletes, PCellSortedSet retentionPruned,
+                         PCellSortedSet replacementAdds) {
         this.adds = adds;
         this.deletes = deletes;
-        this.retentionPruned = retentionPruned;
+        this.retentionPruned = retentionPruned == null ? PCellSortedSet.of() : retentionPruned;
+        this.replacementAdds = replacementAdds == null ? PCellSortedSet.of() : replacementAdds;
     }
 
     public PCellSortedSet getAdds() {
@@ -52,6 +62,10 @@ public class PartitionDiff {
     /** Cells partition_ttl / partition_ttl_number kept out of {@link #getAdds()}; empty for other producers. */
     public PCellSortedSet getRetentionPruned() {
         return retentionPruned;
+    }
+
+    public PCellSortedSet getReplacementAdds() {
+        return replacementAdds;
     }
 
     /**
