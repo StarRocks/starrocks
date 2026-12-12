@@ -23,7 +23,6 @@ import com.starrocks.common.profile.Timer;
 import com.starrocks.common.profile.Tracers;
 import com.starrocks.common.util.DebugUtil;
 import com.starrocks.connector.CatalogConnector;
-import com.starrocks.connector.ConnectorMetadataRequestContext;
 import com.starrocks.connector.GetRemoteFilesParams;
 import com.starrocks.connector.RemoteFileInfo;
 import com.starrocks.connector.exception.StarRocksConnectorException;
@@ -465,14 +464,8 @@ public class PaimonScanNode extends ScanNode {
                     explainExpr(scanNodePredicates.getMinMaxConjuncts())).append("\n");
         }
 
-        List<String> partitionNames = GlobalStateMgr.getCurrentState().getMetadataMgr().listPartitionNames(
-                paimonTable.getCatalogName(), paimonTable.getCatalogDBName(), paimonTable.getCatalogTableName(),
-                ConnectorMetadataRequestContext.DEFAULT);
-
-        output.append(prefix).append(
-                String.format("partitions=%s/%s", scanNodePredicates.getSelectedPartitionIds().size(),
-                        partitionNames.size() == 0 ? 1 : partitionNames.size()));
-        output.append("\n");
+        // Listing all partitions just for EXPLAIN can read every manifest in the table.
+        output.append(prefix).append("partitions=").append(scanNodePredicates.getSelectedPartitionIds().size()).append("\n");
 
         appendGlobalIndexExplain(output, prefix, detailLevel);
 

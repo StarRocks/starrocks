@@ -19,6 +19,7 @@ import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.connector.CatalogConnector;
+import com.starrocks.connector.ConnectorMetadataRequestContext;
 import com.starrocks.connector.GetRemoteFilesParams;
 import com.starrocks.connector.RemoteFileInfo;
 import com.starrocks.connector.exception.StarRocksConnectorException;
@@ -81,6 +82,36 @@ import static org.apache.paimon.io.DataFileMeta.EMPTY_MIN_KEY;
 import static org.apache.paimon.stats.SimpleStats.EMPTY_STATS;
 
 public class PaimonScanNodeTest {
+    @Test
+    public void testExplainDoesNotListPartitions(@Mocked GlobalStateMgr globalStateMgr,
+                                                 @Mocked MetadataMgr metadataMgr,
+                                                 @Mocked PaimonTable table) {
+        new Expectations() {
+            {
+                GlobalStateMgr.getCurrentState();
+                result = globalStateMgr;
+                minTimes = 0;
+                globalStateMgr.getMetadataMgr();
+                result = metadataMgr;
+                minTimes = 0;
+                metadataMgr.listPartitionNames((String) any, (String) any, (String) any,
+                        (ConnectorMetadataRequestContext) any);
+                times = 0;
+            }
+        };
+        TupleDescriptor desc = new TupleDescriptor(new TupleId(0));
+        desc.setTable(table);
+        PaimonScanNode node = new PaimonScanNode(new PlanNodeId(0), desc, "PaimonScanNode");
+
+        for (List<Long> partitions : List.of(List.<Long>of(), List.of(1L, 2L))) {
+            node.getScanNodePredicates().setSelectedPartitionIds(partitions);
+            for (String explain : List.of(node.getExplainString("", "  ", TExplainLevel.NORMAL),
+                    node.getVerboseExplain("", "  "), node.getCostExplain("", "  "))) {
+                Assertions.assertTrue(explain.contains("partitions=" + partitions.size() + "\n"), explain);
+            }
+        }
+    }
+
     @Test
     public void testExplainScanMetricsAcrossReaders(@Mocked GlobalStateMgr globalStateMgr,
                                                    @Mocked MetadataMgr metadataMgr,
