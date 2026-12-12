@@ -38,7 +38,8 @@ ENGINE=file
 PROPERTIES 
 (
     "path" = "${avro_prefix[1]}",
-    "format" = "avro"
+    "format" = "avro",
+    ${storage_props}
 );
 -- result:
 -- !result
@@ -119,7 +120,8 @@ ENGINE=file
 PROPERTIES 
 (
     "path" = "${rcbinary_prefix[1]}",
-    "format" = "rcbinary"
+    "format" = "rcbinary",
+    ${storage_props}
 );
 -- result:
 -- !result
@@ -200,7 +202,8 @@ ENGINE=file
 PROPERTIES 
 (
     "path" = "${rctext_prefix[1]}",
-    "format" = "rctext"
+    "format" = "rctext",
+    ${storage_props}
 );
 -- result:
 -- !result
@@ -276,7 +279,8 @@ ENGINE=file
 PROPERTIES 
 (
     "path" = "${sequence_prefix[1]}",
-    "format" = "sequence"
+    "format" = "sequence",
+    ${storage_props}
 );
 -- result:
 -- !result

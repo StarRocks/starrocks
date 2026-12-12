@@ -12,7 +12,8 @@ ENGINE=file
 PROPERTIES 
 (
     "path" = "${storage_root}/test_parquet_split_task/${uuid0}/",
-    "format" = "parquet"
+    "format" = "parquet",
+    ${storage_props}
 );
 
 set enable_connector_split_io_tasks = true;

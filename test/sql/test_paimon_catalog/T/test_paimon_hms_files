@@ -1,4 +1,5 @@
 -- name: test_paimon_hms_files
+function: require_object_storage_fixture("${paimon_hms_warehouse}", "${paimon_hms_fixture_location}")
 -- Preserve the generated name for CLEANUP, which runs outside UUID substitution.
 paimon_hms_test_id=select '${uuid0}';
 hive: create schema ${paimon_hms_prefix}${uuid0};

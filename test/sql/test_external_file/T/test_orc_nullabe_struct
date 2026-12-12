@@ -12,7 +12,8 @@ ENGINE=file
 PROPERTIES
 (
     "path" = "${storage_root}/test_orc_nullable_struct/${uuid0}/",
-    "format" = "orc"
+    "format" = "orc",
+    ${storage_props}
 );
 
 select * from nullable_struct_test where c1 = 9999;

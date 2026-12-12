@@ -80,6 +80,11 @@ class StorageConfigTest(unittest.TestCase):
         cfg = storage_config.resolve(backend="minio", bucket="b", root_override="s3://other/prefix/")
         self.assertEqual("s3://other/prefix", cfg.root)
 
+    def test_root_with_shell_metacharacters_is_rejected(self):
+        for bad in ("file:///tmp/my storage", "file:///tmp/a;b", "file:///tmp/a b/c"):
+            with self.assertRaises(ValueError):
+                storage_config.resolve(backend="local", root_override=bad)
+
     def test_env_carries_backend_and_credentials(self):
         cfg = storage_config.resolve(
             backend="minio", bucket="b", access_key="AK", secret_key="SK",

@@ -20,7 +20,8 @@ ENGINE=file
 PROPERTIES 
 (
     "path" = "${lzo_prefix[1]}",
-    "format" = "parquet"
+    "format" = "parquet",
+    ${storage_props}
 );
 
 select * from test_parquet_lzo_format where a = '100';
@@ -44,7 +45,8 @@ ENGINE=file
 PROPERTIES
 (
     "path" = "${lz4raw_prefix[1]}",
-    "format" = "parquet"
+    "format" = "parquet",
+    ${storage_props}
 );
 
 select * from test_parquet_lz4raw_format order by 1 limit 1;

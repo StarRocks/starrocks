@@ -12,7 +12,8 @@ ENGINE=file
 PROPERTIES
 (
     "path" = "${storage_root}/test_avro_direct_reader_external/${uuid0}/multiblock.avro",
-    "format" = "avro"
+    "format" = "avro",
+    ${storage_props}
 );
 
 select count(*) from avro_multiblock_direct;

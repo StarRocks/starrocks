@@ -34,7 +34,8 @@ PROPERTIES
 (
     "path" = "${snappy_prefix[1]}",
     "format" = "text",
-    "column_separator" = ","
+    "column_separator" = ",",
+    ${storage_props}
 );
 -- result:
 -- !result
@@ -104,7 +105,8 @@ PROPERTIES
 (
     "path" = "${lzo_prefix[1]}",
     "format" = "text",
-    "column_separator" = ","
+    "column_separator" = ",",
+    ${storage_props}
 );
 -- result:
 -- !result

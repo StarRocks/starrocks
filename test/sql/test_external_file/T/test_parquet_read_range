@@ -14,7 +14,8 @@ CREATE EXTERNAL TABLE read_range_test (
 ENGINE=file
 PROPERTIES (
     "path" = "${storage_root}/test_external_file/test_parquet_read_range/${uuid0}/read_range_test.parquet",
-    "format" = "parquet"
+    "format" = "parquet",
+    ${storage_props}
 );
 
 CREATE EXTERNAL TABLE read_range_big_page_test (
@@ -26,7 +27,8 @@ CREATE EXTERNAL TABLE read_range_big_page_test (
 ENGINE=file
 PROPERTIES (
     "path" = "${storage_root}/test_external_file/test_parquet_read_range/${uuid0}/page_index_big_page.parquet",
-    "format" = "parquet"
+    "format" = "parquet",
+    ${storage_props}
 );
 
 CREATE EXTERNAL TABLE repeated_value (
@@ -37,7 +39,8 @@ CREATE EXTERNAL TABLE repeated_value (
 ENGINE=file
 PROPERTIES (
     "path" = "${storage_root}/test_external_file/test_parquet_read_range/${uuid0}/repeated_value.parquet",
-    "format" = "parquet"
+    "format" = "parquet",
+    ${storage_props}
 );
 
 -- no skip -> read

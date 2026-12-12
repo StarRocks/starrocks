@@ -12,7 +12,8 @@ ENGINE=file
 PROPERTIES
 (
     "path" = "${storage_root}/test_parquet_optional_column_levels/${uuid0}/optional_column_levels.parq",
-    "format" = "parquet"
+    "format" = "parquet",
+    ${storage_props}
 );
 
 select * from opt_col_levels where c0 = 403350;

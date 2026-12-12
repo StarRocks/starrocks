@@ -32,7 +32,8 @@ ENGINE=file
 PROPERTIES 
 (
     "path" = "${storage_root}/test_query_external_file/${uuid0}/dict_two_page.parquet",
-    "format" = "parquet"
+    "format" = "parquet",
+    ${storage_props}
 );
 -- result:
 -- !result
@@ -112,7 +113,8 @@ ENGINE=file
 PROPERTIES
 (
     "path" = "${storage_root}/test_query_external_file/${uuid0}/data_two_page_nullable.parquet",
-    "format" = "parquet"
+    "format" = "parquet",
+    ${storage_props}
 );
 -- result:
 -- !result
@@ -134,7 +136,8 @@ ENGINE=file
 PROPERTIES
 (
     "path" = "${storage_root}/test_query_external_file/${uuid0}/float_double.parquet",
-    "format" = "parquet"
+    "format" = "parquet",
+    ${storage_props}
 );
 -- result:
 -- !result

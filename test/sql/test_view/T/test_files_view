@@ -16,6 +16,6 @@ create view files_view as select * from files(
     "format" = "parquet",
     ${storage_props});
 select * from files_view;
-show create view files_view;
+function: assert_files_view_masks_credentials("files_view")
 
 shell: ${storage_cli} rm -rf ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null

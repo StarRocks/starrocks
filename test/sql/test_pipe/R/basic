@@ -68,7 +68,7 @@ select pipe_name, state from information_schema.pipes where database_name = 'db_
 p1	FINISHED
 -- !result
 select pipe_name, 
-        split(parse_url(file_name, 'FILE'), '/')[4], 
+        regexp_extract(parse_url(file_name, 'FILE'), '[^/]+$', 0), 
         file_size, load_state
     from information_schema.pipe_files where database_name = 'db_${uuid0}' and pipe_name = 'p1';
 -- result:
@@ -81,7 +81,7 @@ select pipe_name, state from information_schema.pipes where database_name = 'db_
 -- result:
 -- !result
 select pipe_name, 
-        split(parse_url(file_name, 'FILE'), '/')[4], 
+        regexp_extract(parse_url(file_name, 'FILE'), '[^/]+$', 0), 
         file_size, load_state
     from information_schema.pipe_files where database_name = 'db_${uuid0}' and pipe_name = 'p1';
 -- result:

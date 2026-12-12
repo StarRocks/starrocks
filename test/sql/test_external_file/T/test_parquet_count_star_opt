@@ -16,7 +16,8 @@ ENGINE=file
 PROPERTIES 
 (
     "path" = "${storage_root}/test_parquet_count_star_opt/${uuid0}/array_data_only/", 
-    "format" = "parquet"
+    "format" = "parquet",
+    ${storage_props}
 );
 
 set enable_count_star_optimization = true;
@@ -35,7 +36,8 @@ ENGINE=file
 PROPERTIES 
 (
     "path" = "${storage_root}/test_parquet_count_star_opt/${uuid0}/map_data_only/", 
-    "format" = "parquet"
+    "format" = "parquet",
+    ${storage_props}
 );
 set enable_count_star_optimization = true;
 select count(*) from map_data_only;
@@ -55,7 +57,8 @@ ENGINE=file
 PROPERTIES 
 (
     "path" = "${storage_root}/test_parquet_count_star_opt/${uuid0}/struct_data_only/", 
-    "format" = "parquet"
+    "format" = "parquet",
+    ${storage_props}
 );
 set enable_count_star_optimization = true;
 select count(*) from struct_data_only;

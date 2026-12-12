@@ -11,7 +11,8 @@ ENGINE=file
 PROPERTIES
 (
     "path" = "${storage_root}/test_parquet_struct_in_array/${uuid0}/test_parquet_struct_in_array.parquet",
-    "format" = "parquet"
+    "format" = "parquet",
+    ${storage_props}
 );
 
 select * from struct_in_array where c0 > 4094 and c0 < 4098;

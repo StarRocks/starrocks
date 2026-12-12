@@ -24,7 +24,8 @@ ENGINE=file
 PROPERTIES 
 (
     "path" = "${storage_root}/test_parquet_dict_with_null_value/${uuid0}/",
-    "format" = "parquet"
+    "format" = "parquet",
+    ${storage_props}
 );
 -- result:
 -- !result

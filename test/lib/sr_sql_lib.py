@@ -995,6 +995,40 @@ class StarrocksSQLApiLib(object):
         res = self.execute_sql(sql)
         tools.assert_true(res["status"], "create catalog failed: %s" % res.get("msg"))
 
+    def require_object_storage_fixture(self, *locations):
+        """Skip a case whose preloaded fixture lives on an unconfigured store.
+
+        Component filtering only sees the ``${...}`` variables a case spells
+        out, so a case that passes an OSS fixture through a helper would run
+        with empty OSS settings and fail in the metastore instead of skipping.
+        """
+        oss_ready = all(getattr(self, key, "") for key in ("oss_bucket", "oss_ak", "oss_sk", "oss_endpoint"))
+        for location in locations:
+            location = str(location)
+            if location.startswith("oss://") and not (oss_ready and self.object_store_type == "oss"):
+                raise SkipTest("fixture %s requires the CI object store" % location)
+            if location.startswith("s3://") and not oss_ready:
+                raise SkipTest("fixture %s requires object storage settings" % location)
+
+    def assert_files_view_masks_credentials(self, view_name):
+        """Assert SHOW CREATE VIEW hides the backend credentials.
+
+        An object-store view stores ``aws.s3.access_key``/``secret_key`` and FE
+        prints both masked; a local view stores neither key. Checking the two
+        keys explicitly keeps the masking assertion strict on object storage
+        instead of accepting any property name.
+        """
+        res = self.execute_sql("show create view %s" % view_name)
+        tools.assert_true(res["status"], "show create view failed: %s" % res.get("msg"))
+        text = "\n".join("\t".join(str(cell) for cell in row) for row in res["result"])
+        for key in ("aws.s3.access_key", "aws.s3.secret_key"):
+            if self.object_store_type == "local":
+                tools.assert_false(key in text, "local view definition contains %s" % key)
+            else:
+                masked = r'"%s"\s*=\s*"\*\*\*"' % re.escape(key)
+                tools.assert_true(re.search(masked, text) is not None,
+                                  "view definition does not mask %s" % key)
+
     def create_paimon_ddl_catalog(self, catalog_name, warehouse_id, catalog_type="filesystem"):
         """Create an isolated Paimon catalog; catalogs in one case share the warehouse."""
         # For CLEANUP blocks that name the warehouse as ${paimon_ddl_warehouse_id}.
@@ -1012,16 +1046,9 @@ class StarrocksSQLApiLib(object):
             os.makedirs(warehouse, exist_ok=True)
             properties["paimon.catalog.warehouse"] = "file://" + warehouse
         else:
-            if not all(getattr(self, key, "") for key in ("oss_bucket", "oss_ak", "oss_sk", "oss_endpoint")):
-                raise SkipTest("Paimon DDL requires OSS settings or paimon_ddl_local_warehouse_root")
             warehouse_root = getattr(self, "paimon_ddl_warehouse_root", "") or (
-                "oss://%s/ci_catalog_test_data/paimon/tmp" % self.oss_bucket)
-            properties.update({
-                "paimon.catalog.warehouse": "%s/%s" % (warehouse_root.rstrip("/"), warehouse_id),
-                "aws.s3.access_key": self.oss_ak,
-                "aws.s3.secret_key": self.oss_sk,
-                "aws.s3.endpoint": self.oss_endpoint,
-            })
+                "%s/ci_catalog_test_data/paimon/tmp" % self.storage_root.rstrip("/"))
+            properties["paimon.catalog.warehouse"] = "%s/%s" % (warehouse_root.rstrip("/"), warehouse_id)
         self.create_catalog(catalog_name, properties)
 
     def assert_paimon_global_index_trace(self, query, required, forbidden):

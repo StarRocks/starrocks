@@ -34,9 +34,9 @@ select * from files_view;
 0	1	2	3.20	2024-10-01	2024-10-01 12:12:12	a	4.3
 1	11	12	13.20	2024-10-02	2024-10-02 13:13:13	b	14.3
 -- !result
-show create view files_view;
+function: assert_files_view_masks_credentials("files_view")
 -- result:
-[REGEX].*"aws\.s3\.(access_key|secret_key|use_instance_profile)"[\s\S]*
+None
 -- !result
 shell: ${storage_cli} rm -rf ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
 -- result:

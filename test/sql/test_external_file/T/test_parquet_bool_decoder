@@ -11,7 +11,8 @@ ENGINE=file
 PROPERTIES 
 (
     "path" = "${storage_root}/test_parquet_bool_decoder/${uuid0}/", 
-    "format" = "parquet"
+    "format" = "parquet",
+    ${storage_props}
 );
 
 select count(*),c_enabled from parquet_bool_decoder group by c_enabled order by c_enabled;

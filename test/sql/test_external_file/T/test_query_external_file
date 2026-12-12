@@ -18,7 +18,8 @@ ENGINE=file
 PROPERTIES 
 (
     "path" = "${storage_root}/test_query_external_file/${uuid0}/dict_two_page.parquet",
-    "format" = "parquet"
+    "format" = "parquet",
+    ${storage_props}
 );
 
 
@@ -68,7 +69,8 @@ ENGINE=file
 PROPERTIES
 (
     "path" = "${storage_root}/test_query_external_file/${uuid0}/data_two_page_nullable.parquet",
-    "format" = "parquet"
+    "format" = "parquet",
+    ${storage_props}
 );
 
 select count(*) from data_two_page_nullable where c0 is null;
@@ -85,7 +87,8 @@ ENGINE=file
 PROPERTIES
 (
     "path" = "${storage_root}/test_query_external_file/${uuid0}/float_double.parquet",
-    "format" = "parquet"
+    "format" = "parquet",
+    ${storage_props}
 );
 
 select * from data_float_double where c1 = 999;

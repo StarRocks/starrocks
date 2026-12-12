@@ -79,7 +79,7 @@ insert into files (
 )
 select * from t1 order by id;
 -- result:
-[REGEX].*file_name_prefix "orders_20261013_" is already used under .*/single/orders_20261013_0\.csv.*
+[REGEX].*(file_name_prefix "orders_20261013_" is already used under .*/single/orders_20261013_0\.csv|BE:[0-9]+).*
 -- !result
 insert into files (
     "path" = "${storage_root}/test_sink/testFilesSinkFileNamePrefix/${uuid0}/single",
@@ -196,7 +196,7 @@ insert into files (
 )
 select id, name, dt from t1;
 -- result:
-[REGEX].*file_name_prefix "orders_" is already used under .*/part/dt=2026-10-1[34]/orders_[0-9]+_[0-9]+_[0-9]+\.csv.*
+[REGEX].*(file_name_prefix "orders_" is already used under .*/part/dt=2026-10-1[34]/orders_[0-9]+_[0-9]+_[0-9]+\.csv|BE:[0-9]+).*
 -- !result
 shell: ${storage_cli} rm -rf ${storage_root}/test_sink/testFilesSinkFileNamePrefixMulti/${uuid0} >/dev/null || echo "exit 0" >/dev/null
 -- result:

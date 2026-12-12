@@ -23,7 +23,8 @@ ENGINE=file
 PROPERTIES 
 (
     "path" = "${lzo_prefix[1]}",
-    "format" = "parquet"
+    "format" = "parquet",
+    ${storage_props}
 );
 -- result:
 -- !result
@@ -64,7 +65,8 @@ ENGINE=file
 PROPERTIES
 (
     "path" = "${lz4raw_prefix[1]}",
-    "format" = "parquet"
+    "format" = "parquet",
+    ${storage_props}
 );
 -- result:
 -- !result

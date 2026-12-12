@@ -18,7 +18,8 @@ ENGINE=file
 PROPERTIES 
 (
     "path" = "${storage_root}/test_orc_split_task/${uuid0}/",
-    "format" = "orc"
+    "format" = "orc",
+    ${storage_props}
 );
 -- result:
 -- !result

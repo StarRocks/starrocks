@@ -19,7 +19,8 @@ ENGINE=file
 PROPERTIES
 (
     "path" = "${storage_root}/test_parquet_struct_in_struct/${uuid0}/test_parquet_struct_in_struct.parquet",
-    "format" = "parquet"
+    "format" = "parquet",
+    ${storage_props}
 );
 -- result:
 -- !result

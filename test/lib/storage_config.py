@@ -42,6 +42,20 @@ def _shim_path():
     return os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "storage-cli"))
 
 
+# `${storage_root}` is spliced into shell commands without quoting, so a root
+# that a shell would split or expand could change the command's meaning (a
+# space alone turns one `rm -rf` target into several).
+_UNSAFE_ROOT_CHARS = set(" \t\r\n\"'`$;&|<>(){}[]*?!\\~#")
+
+
+def _check_root(root):
+    bad = sorted(set(root) & _UNSAFE_ROOT_CHARS)
+    if bad:
+        raise ValueError(
+            "object_store_root must not contain whitespace or shell "
+            "metacharacters (%r): %r" % ("".join(bad), root))
+
+
 def resolve(backend="oss", bucket="", access_key="", secret_key="", endpoint="", region="",
             path_style="", root_override=""):
     """Return the StorageConfig for one backend.
@@ -76,6 +90,8 @@ def resolve(backend="oss", bucket="", access_key="", secret_key="", endpoint="",
         if str(path_style).lower() == "true":
             props["aws.s3.enable_path_style_access"] = "true"
         sql_props = ", ".join('"%s" = "%s"' % (key, value) for key, value in props.items())
+
+    _check_root(root)
 
     # `${storage_cli}` is interpolated into a `shell:` command, so a checkout
     # path containing spaces has to stay a single shell word. Every backend

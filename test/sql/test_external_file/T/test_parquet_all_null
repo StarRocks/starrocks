@@ -14,7 +14,8 @@ ENGINE=file
 PROPERTIES
 (
     "path" = "${storage_root}/test_parquet_all_null_value/${uuid0}/dict_null_page_snappy.parquet",
-    "format" = "parquet"
+    "format" = "parquet",
+    ${storage_props}
 );
 
 select count(c2) from parquet_dict_null_snappy;
@@ -29,7 +30,8 @@ ENGINE=file
 PROPERTIES
 (
     "path" = "${storage_root}/test_parquet_all_null_value/${uuid0}/dict_null_page_uncompress.parquet",
-    "format" = "parquet"
+    "format" = "parquet",
+    ${storage_props}
 );
 
 select count(c2) from parquet_dict_null_uncompress;

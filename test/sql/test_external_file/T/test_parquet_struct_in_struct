@@ -13,7 +13,8 @@ ENGINE=file
 PROPERTIES
 (
     "path" = "${storage_root}/test_parquet_struct_in_struct/${uuid0}/test_parquet_struct_in_struct.parquet",
-    "format" = "parquet"
+    "format" = "parquet",
+    ${storage_props}
 );
 
 select c_struct_struct from struct_in_struct where c_struct_struct.c_struct.c0 = '55' and c0 = 155;

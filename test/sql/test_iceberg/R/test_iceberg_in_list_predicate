@@ -1,5 +1,8 @@
 -- name: test_iceberg_in_list_predicate
 function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
+-- result:
+None
+-- !result
 set catalog ice_cat_${uuid0};
 create database ice_db_${uuid0};
 use ice_db_${uuid0};
@@ -16,7 +19,6 @@ insert into ice_tbl_${uuid0} values ('1d8cf2a2c0e14fa89d8117792be6eb6f', 2000),
   ('abc', 2001),
   (NULL, 2001);
 -- result:
-None
 -- !result
 select col_str from ice_tbl_${uuid0} where col_int=2000 and col_str not in (md5('1d8cf2a2c0e14fa89d8117792be6eb6f'), 'abc');
 -- result:

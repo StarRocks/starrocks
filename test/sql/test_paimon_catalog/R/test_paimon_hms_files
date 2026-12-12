@@ -1,4 +1,8 @@
 -- name: test_paimon_hms_files
+function: require_object_storage_fixture("${paimon_hms_warehouse}", "${paimon_hms_fixture_location}")
+-- result:
+None
+-- !result
 paimon_hms_test_id=select '${uuid0}';
 -- result:
 [REGEX]^[0-9a-f]{32}$

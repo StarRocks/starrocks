@@ -47,7 +47,8 @@ ENGINE=file
 PROPERTIES 
 (
     "path" = "${storage_root}/test_orc_count_star_opt/${uuid0}/array_data_only/", 
-    "format" = "orc"
+    "format" = "orc",
+    ${storage_props}
 );
 -- result:
 -- !result
@@ -80,7 +81,8 @@ ENGINE=file
 PROPERTIES 
 (
     "path" = "${storage_root}/test_orc_count_star_opt/${uuid0}/map_data_only/", 
-    "format" = "orc"
+    "format" = "orc",
+    ${storage_props}
 );
 -- result:
 -- !result
@@ -108,7 +110,8 @@ ENGINE=file
 PROPERTIES 
 (
     "path" = "${storage_root}/test_orc_count_star_opt/${uuid0}/struct_data_only/", 
-    "format" = "orc"
+    "format" = "orc",
+    ${storage_props}
 );
 -- result:
 -- !result
@@ -135,7 +138,8 @@ ENGINE=file
 PROPERTIES 
 (
     "path" = "${storage_root}/test_orc_count_star_opt/${uuid0}/empty_row_index/", 
-    "format" = "orc"
+    "format" = "orc",
+    ${storage_props}
 );
 -- result:
 -- !result

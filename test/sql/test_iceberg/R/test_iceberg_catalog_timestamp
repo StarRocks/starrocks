@@ -1,5 +1,8 @@
 -- name: test_iceberg_catalog_timestamp_type
 function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
+-- result:
+None
+-- !result
 set catalog ice_cat_${uuid0};
 create database ice_db_${uuid0};
 use ice_db_${uuid0};
@@ -9,7 +12,6 @@ create table ice_tbl_${uuid0} (
 );
 insert into ice_tbl_${uuid0} values (1, '2024-01-29 01:00:00'),(2, '2024-01-30 20:10:00'),(3,null);
 -- result:
-None
 -- !result
 select * from ice_cat_${uuid0}.ice_db_${uuid0}.ice_tbl_${uuid0};
 -- result:

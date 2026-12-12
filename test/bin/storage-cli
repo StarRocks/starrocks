@@ -45,6 +45,16 @@ def _local_path(uri):
     return uri[len("file://"):] if uri.startswith("file://") else uri
 
 
+def _local_root():
+    root = os.environ.get("STORAGE_ROOT", "")
+    return os.path.realpath(_local_path(root)) if root.startswith("file://") else ""
+
+
+def _inside(path, root):
+    real = os.path.realpath(path)
+    return real == root or real.startswith(root + os.sep)
+
+
 def _aws_base():
     base = ["aws"]
     endpoint = os.environ.get("STORAGE_ENDPOINT", "")
@@ -93,12 +103,24 @@ def _main_local(cmd, args):
             os.makedirs(_local_path(path), exist_ok=True)
         return 0
     if cmd == "rm":
-        return _run(["rm", "-rf"] + [_local_path(path) for path in _paths(args)], quiet=True)
+        targets = [_local_path(path) for path in _paths(args)]
+        root = _local_root()
+        if not root:
+            # A recursive delete without the configured root has nothing to
+            # check against; refuse instead of trusting the argument.
+            return _die("storage-cli: refusing rm without STORAGE_ROOT")
+        for target in targets:
+            if not _inside(target, root):
+                return _die("storage-cli: refusing to remove %s outside STORAGE_ROOT %s" % (target, root))
+        return _run(["rm", "-rf"] + targets, quiet=True)
     if cmd == "cp":
         raw = _paths(args)
+        root = _local_root()
         if _is_recursive(args) and include and len(raw) >= 2:
             src = _local_path(raw[0])
             dst = _local_path(raw[1])
+            if root and not _inside(dst, root):
+                return _die("storage-cli: refusing to write %s outside STORAGE_ROOT %s" % (dst, root))
             matched = []
             for pattern in include:
                 matched.extend(glob.glob(os.path.join(src, "**", pattern), recursive=True))
@@ -117,6 +139,8 @@ def _main_local(cmd, args):
             # Object stores create the destination prefix implicitly; on a real
             # filesystem the parent has to exist first.
             dest = paths[-1]
+            if root and not _inside(dest, root):
+                return _die("storage-cli: refusing to write %s outside STORAGE_ROOT %s" % (dest, root))
             parent = dest if dest.endswith("/") else os.path.dirname(dest)
             if parent:
                 os.makedirs(parent, exist_ok=True)
