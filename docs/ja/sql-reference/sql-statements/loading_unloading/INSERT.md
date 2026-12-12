@@ -48,7 +48,7 @@ products: [oss, enterprise, cloud, anywhere]
 | BY NAME       | ソースと宛先のカラムを名前で一致させます。**`column_name` と `BY NAME` を両方指定することはできません。** 指定しない場合、宛先カラムは宛先カラム名に関係なく、ソースカラムに順番に1対1でマッピングされます。  |
 | PROPERTIES    | INSERTジョブのプロパティ。各プロパティはキーと値のペアでなければなりません。サポートされているプロパティについては、[PROPERTIES](#properties) を参照してください。 |
 | expression    | カラムに値を割り当てる式。                |
-| DEFAULT       | カラムにデフォルト値を割り当てます。                         |
+| DEFAULT       | カラムにデフォルト値を割り当てます。 StarRocks のネイティブテーブルに対する `INSERT ... VALUES` では、NULL 許容カラムのデフォルト値が `NULL` または未指定の場合、`DEFAULT` は SQL の `NULL` を挿入します。 |
 | query         | 結果が宛先テーブルにロードされるクエリステートメント。StarRocksがサポートする任意のSQLステートメントを使用できます。 |
 | FILES()       | テーブル関数 [FILES()](../../sql-functions/table-functions/files.md)。この関数を使用して、リモートストレージにデータをアンロードできます。 |
 

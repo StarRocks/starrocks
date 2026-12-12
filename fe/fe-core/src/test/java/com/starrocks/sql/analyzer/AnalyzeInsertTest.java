@@ -194,15 +194,17 @@ public class AnalyzeInsertTest {
                 result = new Database();
 
                 icebergTable.getBaseSchema();
-                result = ImmutableList.of(new Column("c1", IntegerType.INT));
+                result = ImmutableList.of(new Column("c1", IntegerType.INT, true));
                 minTimes = 0;
 
                 icebergTable.getFullSchema();
-                result = ImmutableList.of(new Column("c1", IntegerType.INT));
+                result = ImmutableList.of(new Column("c1", IntegerType.INT, true));
                 minTimes = 0;
             }
         };
         analyzeSuccess("insert into iceberg_catalog.db.iceberg_tbl values (1)");
+        analyzeFail("insert into iceberg_catalog.db.iceberg_tbl values (default)",
+                "Column has no default value, column=c1");
     }
 
     @Test
