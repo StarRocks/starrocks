@@ -1,0 +1,12 @@
+-- name: test_spm_parenthesized_query_body
+create table t1 (k1 int, k2 int) duplicate key(k1) distributed by hash(k1) buckets 1 properties("replication_num" = "1");
+create table t2 (k1 int, k2 int) duplicate key(k1) distributed by hash(k1) buckets 1 properties("replication_num" = "1");
+insert into t1 select s1, s1 FROM TABLE(generate_series(1, 10)) s(s1);
+insert into t2 select s1, s1 * 10 FROM TABLE(generate_series(1, 10)) s(s1);
+
+create baseline using with w as (select k1 from t1 where k1 > 5) (select w.k1, t2.k2 from w join t2 on w.k1 = t2.k1);
+
+set enable_spm_rewrite = true;
+explain with w as (select k1 from t1 where k1 > 9) (select w.k1, t2.k2 from w join t2 on w.k1 = t2.k1);
+with w as (select k1 from t1 where k1 > 9) (select w.k1, t2.k2 from w join t2 on w.k1 = t2.k1);
+set enable_spm_rewrite = false;
