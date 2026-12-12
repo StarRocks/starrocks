@@ -40,8 +40,8 @@ public:
     virtual void free_handler_ctx(void* handler_ctx) {}
 
     // Whether this handler requires Basic Auth when `config::enable_http_auth` is on.
-    // Default true. Internal endpoints (BE-to-BE clone, internal load download,
-    // health probe, Prometheus metrics) should override and return false.
+    // Default true. Internal endpoints (BE-to-BE clone, internal load download) override
+    // and return false.
     virtual bool need_auth() const { return true; }
 
     // Additional role/privilege required on top of identity AuthN, evaluated by FE
