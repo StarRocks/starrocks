@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 
 #include <future>
+#include <map>
 #include <optional>
 #include <thread>
 
@@ -39,8 +40,6 @@
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors_ext.h"
 #include "types/type_descriptor.h"
-
-#include <map>
 
 namespace starrocks {
 
