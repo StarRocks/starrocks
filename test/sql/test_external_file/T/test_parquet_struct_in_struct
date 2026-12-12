@@ -1,0 +1,48 @@
+-- name: testParquetStructInStruct
+
+shell: ${storage_cli} mkdir ${storage_root}/test_parquet_struct_in_struct/${uuid0}/ > /dev/null
+shell: ${storage_cli} cp --force ../be/test/formats/parquet/test_data/test_parquet_struct_in_struct.parquet ${storage_root}/test_parquet_struct_in_struct/${uuid0}/test_parquet_struct_in_struct.parquet > /dev/null
+
+CREATE EXTERNAL TABLE struct_in_struct (
+c0 int,
+c1 int,
+c_struct struct<c0 string, c1 string>,
+c_struct_struct struct<c0 string, c_struct struct<c0 string, c1 string>>
+)
+ENGINE=file
+PROPERTIES
+(
+    "path" = "${storage_root}/test_parquet_struct_in_struct/${uuid0}/test_parquet_struct_in_struct.parquet",
+    "format" = "parquet",
+    ${storage_props}
+);
+
+select c_struct_struct from struct_in_struct where c_struct_struct.c_struct.c0 = '55' and c0 = 155;
+
+-- only one no-dict filter
+select * from struct_in_struct where c0 = 100;
+
+-- two no-dict filter
+select * from struct_in_struct where c0 > 100 and c1 > 9899;
+
+-- only one dict filter
+select count(*) from struct_in_struct where c_struct_struct.c_struct.c0 = '55';
+
+-- two dict filter
+select count(*) from struct_in_struct where c_struct_struct.c_struct.c0 in ('55', '56') and c_struct.c0 in ('56', '57');
+
+-- one dict filter and one no-dict filter
+select * from struct_in_struct where c_struct_struct.c_struct.c0 in ('55', '56') and c0 = 155;
+
+select * from struct_in_struct where c_struct_struct.c_struct.c0 in ('55', '56') and c_struct.c0 in ('56', '57') and c0 < 1000;
+
+-- filed is not output column but in conjunct of multi-slot, decode is needed
+select count(*) from struct_in_struct where c_struct_struct.c_struct.c0 in ('55', '56') and c_struct_struct.c_struct.c0 = c_struct.c0;
+
+-- string in struct, lazy_decode -> normal_decode -> lazy_decode
+select * from struct_in_struct where (c0 in (101, 1000)) or (c0 > 5000 and c0 < 5005) or (c0 in (9001, 10000));
+
+-- one subfield appears in two predicates
+select count(*) from struct_in_struct where c_struct_struct.c_struct.c0 < '55' and (c_struct_struct.c_struct.c0 > '15' or c_struct_struct.c_struct.c1 = '90');
+
+shell: ${storage_cli} rm -rf ${storage_root}/test_parquet_struct_in_struct/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null

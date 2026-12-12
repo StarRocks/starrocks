@@ -1,0 +1,147 @@
+-- name: testCSVSnappyFormat
+[UC]shell: snappy_prefix=echo "${storage_root}/test_csv_compression/${uuid0}/snappy_format/"
+-- result:
+0
+oss://starrocks-env-s3-unit-test/test_csv_compression/33a3df9fe78845ae86986f6679d50eb1/snappy_format/
+-- !result
+shell: ${storage_cli} mkdir ${snappy_prefix[1]} > /dev/null || echo "exit 0" >/dev/null
+-- result:
+0
+
+-- !result
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/csv_scanner/decompress_test0.csv.snappy ${snappy_prefix[1]} > /dev/null
+-- result:
+0
+
+-- !result
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/csv_scanner/decompress_test1.csv.snappy ${snappy_prefix[1]} > /dev/null
+-- result:
+0
+
+-- !result
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/csv_scanner/decompress_test_empty.csv.snappy ${snappy_prefix[1]} > /dev/null
+-- result:
+0
+
+-- !result
+CREATE EXTERNAL TABLE test_csv_snappy_format
+(
+    a string,
+    b string
+) 
+ENGINE=file
+PROPERTIES 
+(
+    "path" = "${snappy_prefix[1]}",
+    "format" = "text",
+    "column_separator" = ",",
+    ${storage_props}
+);
+-- result:
+-- !result
+select * from test_csv_snappy_format where a = 'Alice';
+-- result:
+Alice	1
+-- !result
+select * from test_csv_snappy_format where a = 'Bob';
+-- result:
+Bob	2
+-- !result
+select * from test_csv_snappy_format where a = 'CharlieX';
+-- result:
+CharlieX	3
+-- !result
+select * from test_csv_snappy_format where a = '99999';
+-- result:
+99999	100000
+-- !result
+set enable_rewrite_simple_agg_to_hdfs_scan = true;
+-- result:
+-- !result
+select count(*) from test_csv_snappy_format;
+-- result:
+100003
+-- !result
+set enable_rewrite_simple_agg_to_hdfs_scan = false;
+-- result:
+-- !result
+select count(*) from test_csv_snappy_format;
+-- result:
+100003
+-- !result
+shell: ${storage_cli} rm -rf ${snappy_prefix[1]}  >/dev/null || echo "exit 0" >/dev/null
+-- result:
+0
+
+-- !result
+-- name: testCSVLZOFormat
+[UC]shell: lzo_prefix=echo "${storage_root}/test_csv_compression/${uuid0}/lzo_format/"
+-- result:
+0
+oss://starrocks-env-s3-unit-test/test_csv_compression/dea9891381c84ffe8a9b671aa56dc504/lzo_format/
+-- !result
+shell: ${storage_cli} mkdir ${lzo_prefix[1]} /dev/null || echo "exit 0" >/dev/null
+-- result:
+0
+
+-- !result
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/csv_scanner/decompress_test0.csv.lzo ${lzo_prefix[1]} > /dev/null
+-- result:
+0
+
+-- !result
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/csv_scanner/decompress_test1.csv.lzo ${lzo_prefix[1]} > /dev/null
+-- result:
+0
+
+-- !result
+CREATE EXTERNAL TABLE test_csv_lzo_format
+(
+    a string,
+    b string
+) 
+ENGINE=file
+PROPERTIES 
+(
+    "path" = "${lzo_prefix[1]}",
+    "format" = "text",
+    "column_separator" = ",",
+    ${storage_props}
+);
+-- result:
+-- !result
+select * from test_csv_lzo_format where a = 'Alice';
+-- result:
+Alice	1
+-- !result
+select * from test_csv_lzo_format where a = 'Bob';
+-- result:
+Bob	2
+-- !result
+select * from test_csv_lzo_format where a = 'CharlieX';
+-- result:
+CharlieX	3
+-- !result
+select * from test_csv_lzo_format where a = '99999';
+-- result:
+99999	100000
+-- !result
+set enable_rewrite_simple_agg_to_hdfs_scan = true;
+-- result:
+-- !result
+select count(*) from test_csv_lzo_format;
+-- result:
+100003
+-- !result
+set enable_rewrite_simple_agg_to_hdfs_scan = false;
+-- result:
+-- !result
+select count(*) from test_csv_lzo_format;
+-- result:
+100003
+-- !result
+shell: ${storage_cli} rm -rf ${lzo_prefix[1]}  >/dev/null || echo "exit 0" >/dev/null
+-- result:
+0
+
+-- !result

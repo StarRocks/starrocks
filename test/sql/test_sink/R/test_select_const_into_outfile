@@ -1,0 +1,21 @@
+-- name: test_select_const_into_outfile
+select 1 as a, 2 as b
+into outfile "${storage_root}/test_sink/test_select_const_into_outfile/${uuid0}/"
+format as parquet properties (
+    ${storage_props}
+);
+-- result:
+-- !result
+select * from files (
+	"path" = "${storage_root}/test_sink/test_select_const_into_outfile/${uuid0}/*",
+    ${storage_props},
+	"format" = "parquet"
+);
+-- result:
+1	2
+-- !result
+shell: ${storage_cli} rm -rf ${storage_root}/test_sink/test_select_const_into_outfile/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+-- result:
+0
+
+-- !result

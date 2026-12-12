@@ -1,0 +1,54 @@
+-- name: test_files_schema_missing
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/basic_type.parquet ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result
+select k2, nonexistent from files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
+    "format" = "parquet",
+    ${storage_props},
+    "fill_mismatch_column_with" = "null",
+    "schema" = "k2 INT, nonexistent VARCHAR(64)")
+order by k2 limit 3;
+-- result:
+1	None
+11	None
+-- !result
+select nonexistent from files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
+    "format" = "parquet",
+    ${storage_props},
+    "schema" = "nonexistent VARCHAR(64)");
+-- result:
+[REGEX].*Column: nonexistent is not found.*
+-- !result
+shell: ${storage_cli} cp --force ./sql/test_files/orc_format/struct_mix.snappy.orc ${storage_root}/test_files/orc_format/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result
+select col_struct.c_int from files(
+    "path" = "${storage_root}/test_files/orc_format/${uuid0}/*",
+    "format" = "orc",
+    ${storage_props},
+    "schema" = "col_struct STRUCT<c_int INT, c_missing BIGINT>");
+-- result:
+[REGEX].*not found struct subfield c_missing.*
+-- !result
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/orc_format/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result

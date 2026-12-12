@@ -1,0 +1,263 @@
+-- name: test_hive_write_visible_on_other_fe @multi_fe
+function: create_catalog("hive_xfe_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
+-- result:
+None
+-- !result
+create database hive_xfe_${uuid0}.hive_db_${uuid0} properties (
+    "location" = "${storage_root}/hive_xfe_${uuid0}/hive_db/${uuid0}"
+);
+-- result:
+-- !result
+create table hive_xfe_${uuid0}.hive_db_${uuid0}.t1 (k1 int, k2 int);
+-- result:
+-- !result
+create table hive_xfe_${uuid0}.hive_db_${uuid0}.t2 (k1 int, k2 date, k3 string) partition by (k2, k3);
+-- result:
+-- !result
+other_fe: sync;
+-- result:
+-- !result
+insert into hive_xfe_${uuid0}.hive_db_${uuid0}.t1 values (1, 1);
+-- result:
+-- !result
+other_fe: select count(*) from hive_xfe_${uuid0}.hive_db_${uuid0}.t1;
+-- result:
+1
+-- !result
+insert into hive_xfe_${uuid0}.hive_db_${uuid0}.t1 values (2, 2);
+-- result:
+-- !result
+other_fe: select count(*) from hive_xfe_${uuid0}.hive_db_${uuid0}.t1;
+-- result:
+2
+-- !result
+insert into hive_xfe_${uuid0}.hive_db_${uuid0}.t1 values (3, 3);
+-- result:
+-- !result
+other_fe: select count(*) from hive_xfe_${uuid0}.hive_db_${uuid0}.t1;
+-- result:
+3
+-- !result
+insert overwrite hive_xfe_${uuid0}.hive_db_${uuid0}.t1 values (9, 9);
+-- result:
+-- !result
+other_fe: [ORDER]select k1, k2 from hive_xfe_${uuid0}.hive_db_${uuid0}.t1 order by k1;
+-- result:
+9	9
+-- !result
+truncate table hive_xfe_${uuid0}.hive_db_${uuid0}.t1;
+-- result:
+-- !result
+other_fe: select count(*) from hive_xfe_${uuid0}.hive_db_${uuid0}.t1;
+-- result:
+0
+-- !result
+insert into hive_xfe_${uuid0}.hive_db_${uuid0}.t2 values (1, '2020-01-01', 'a'), (2, '2020-01-01', 'b');
+-- result:
+-- !result
+other_fe: [ORDER]select k1, k2, k3 from hive_xfe_${uuid0}.hive_db_${uuid0}.t2 order by k1;
+-- result:
+1	2020-01-01	a
+2	2020-01-01	b
+-- !result
+insert into hive_xfe_${uuid0}.hive_db_${uuid0}.t2 values (3, '2020-01-02', 'a');
+-- result:
+-- !result
+other_fe: [ORDER]select k1, k2, k3 from hive_xfe_${uuid0}.hive_db_${uuid0}.t2 order by k1;
+-- result:
+1	2020-01-01	a
+2	2020-01-01	b
+3	2020-01-02	a
+-- !result
+insert overwrite hive_xfe_${uuid0}.hive_db_${uuid0}.t2 values (4, '2020-01-01', 'a');
+-- result:
+-- !result
+other_fe: [ORDER]select k1, k2, k3 from hive_xfe_${uuid0}.hive_db_${uuid0}.t2 order by k1;
+-- result:
+2	2020-01-01	b
+3	2020-01-02	a
+4	2020-01-01	a
+-- !result
+truncate table hive_xfe_${uuid0}.hive_db_${uuid0}.t2 partition (k2='2020-01-02');
+-- result:
+-- !result
+other_fe: [ORDER]select k1, k2, k3 from hive_xfe_${uuid0}.hive_db_${uuid0}.t2 order by k1;
+-- result:
+2	2020-01-01	b
+4	2020-01-01	a
+-- !result
+drop table hive_xfe_${uuid0}.hive_db_${uuid0}.t1 force;
+-- result:
+-- !result
+drop table hive_xfe_${uuid0}.hive_db_${uuid0}.t2 force;
+-- result:
+-- !result
+drop database hive_xfe_${uuid0}.hive_db_${uuid0};
+-- result:
+-- !result
+drop catalog hive_xfe_${uuid0};
+-- result:
+-- !result
+shell: ${storage_cli} rm -rf ${storage_root}/hive_xfe_${uuid0}/ > /dev/null || echo "exit 0" >/dev/null
+-- result:
+0
+
+-- !result
+-- name: test_hive_drop_visible_on_other_fe @multi_fe
+function: create_catalog("hive_xfe_drop_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
+-- result:
+None
+-- !result
+create database hive_xfe_drop_${uuid0}.hive_db_${uuid0} properties (
+    "location" = "${storage_root}/hive_xfe_drop_${uuid0}/hive_db/${uuid0}"
+);
+-- result:
+-- !result
+set catalog hive_xfe_drop_${uuid0};
+-- result:
+-- !result
+use hive_db_${uuid0};
+-- result:
+-- !result
+create table t (k1 int);
+-- result:
+-- !result
+insert into t values (1);
+-- result:
+-- !result
+other_fe: sync;
+-- result:
+-- !result
+other_fe: select count(*) from t;
+-- result:
+1
+-- !result
+drop table t force;
+-- result:
+-- !result
+other_fe: select count(*) from t;
+-- result:
+[REGEX]^E: .*(Unknown table|NoSuchObject)
+-- !result
+set catalog default_catalog;
+-- result:
+-- !result
+drop database hive_xfe_drop_${uuid0}.hive_db_${uuid0};
+-- result:
+-- !result
+drop catalog hive_xfe_drop_${uuid0};
+-- result:
+-- !result
+shell: ${storage_cli} rm -rf ${storage_root}/hive_xfe_drop_${uuid0}/ > /dev/null || echo "exit 0" >/dev/null
+-- result:
+0
+
+-- !result
+-- name: test_hive_recreate_visible_on_other_fe @multi_fe
+function: create_catalog("hive_xfe_recreate_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
+-- result:
+None
+-- !result
+create database hive_xfe_recreate_${uuid0}.hive_db_${uuid0} properties (
+    "location" = "${storage_root}/hive_xfe_recreate_${uuid0}/hive_db/${uuid0}"
+);
+-- result:
+-- !result
+set catalog hive_xfe_recreate_${uuid0};
+-- result:
+-- !result
+use hive_db_${uuid0};
+-- result:
+-- !result
+create table t (k1 int);
+-- result:
+-- !result
+insert into t values (1);
+-- result:
+-- !result
+other_fe: sync;
+-- result:
+-- !result
+other_fe: select count(*) from t;
+-- result:
+1
+-- !result
+drop table t force;
+-- result:
+-- !result
+create table t (k1 int, s string);
+-- result:
+-- !result
+other_fe: select k1, s from t;
+-- result:
+-- !result
+drop table t force;
+-- result:
+-- !result
+set catalog default_catalog;
+-- result:
+-- !result
+drop database hive_xfe_recreate_${uuid0}.hive_db_${uuid0};
+-- result:
+-- !result
+drop catalog hive_xfe_recreate_${uuid0};
+-- result:
+-- !result
+shell: ${storage_cli} rm -rf ${storage_root}/hive_xfe_recreate_${uuid0}/ > /dev/null || echo "exit 0" >/dev/null
+-- result:
+0
+
+-- !result
+-- name: test_hive_add_partition_visible_on_other_fe @multi_fe
+function: create_catalog("hive_xfe_part_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
+-- result:
+None
+-- !result
+create database hive_xfe_part_${uuid0}.hive_db_${uuid0} properties (
+    "location" = "${storage_root}/hive_xfe_part_${uuid0}/hive_db/${uuid0}"
+);
+-- result:
+-- !result
+set catalog hive_xfe_part_${uuid0};
+-- result:
+-- !result
+use hive_db_${uuid0};
+-- result:
+-- !result
+create table t (k1 int, p string) partition by (p);
+-- result:
+-- !result
+insert into t values (1, 'a');
+-- result:
+-- !result
+other_fe: sync;
+-- result:
+-- !result
+other_fe: select count(*) from t;
+-- result:
+1
+-- !result
+alter table t add partition pb values in ('b');
+-- result:
+-- !result
+other_fe: explain select * from t;
+-- result:
+[REGEX]partitions=\d+/2\b
+-- !result
+drop table t force;
+-- result:
+-- !result
+set catalog default_catalog;
+-- result:
+-- !result
+drop database hive_xfe_part_${uuid0}.hive_db_${uuid0};
+-- result:
+-- !result
+drop catalog hive_xfe_part_${uuid0};
+-- result:
+-- !result
+shell: ${storage_cli} rm -rf ${storage_root}/hive_xfe_part_${uuid0}/ > /dev/null || echo "exit 0" >/dev/null
+-- result:
+0
+
+-- !result

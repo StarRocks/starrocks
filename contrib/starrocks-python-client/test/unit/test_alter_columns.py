@@ -1,0 +1,200 @@
+# Copyright 2021-present StarRocks, Inc. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Coalescing several ADD/DROP COLUMN operations into one StarRocks ``ALTER TABLE`` (one schema-change job)."""
+
+from alembic.autogenerate.api import AutogenContext
+from alembic.operations import ops
+from alembic.runtime.migration import MigrationContext
+from sqlalchemy import Column, MetaData, Table, exc
+from sqlalchemy.testing import expect_raises, fixtures
+from sqlalchemy.testing.assertions import AssertsCompiledSQL
+
+from starrocks import INTEGER, VARCHAR
+from starrocks.alembic.ops import AlterTableColumnsOp, _combine_column_alters
+from starrocks.alembic.render import _render_alter_table_columns
+from starrocks.dialect import StarRocksDialect
+from starrocks.sql.ddl import AlterTableColumns
+
+
+class CombineColumnAltersTest(fixtures.TestBase):
+    def test_multiple_column_ops_collapse_to_one(self):
+        mto = ops.ModifyTableOps(
+            "my_table",
+            ops=[
+                ops.AddColumnOp("my_table", Column("a", INTEGER)),
+                ops.DropColumnOp("my_table", "c"),
+                ops.AddColumnOp("my_table", Column("b", VARCHAR(50))),
+            ],
+            schema="mydb",
+        )
+
+        res = _combine_column_alters(None, None, mto)
+
+        assert len(res.ops) == 1
+        combined = res.ops[0]
+        assert isinstance(combined, AlterTableColumnsOp)
+        assert combined.table_name == "my_table"
+        assert combined.schema == "mydb"
+        assert [c.name for c in combined.adds] == ["a", "b"]
+        assert [c.name for c in combined.drops] == ["c"]
+
+    def test_single_column_op_is_unchanged(self):
+        mto = ops.ModifyTableOps("t2", ops=[ops.AddColumnOp("t2", Column("x", INTEGER))])
+        res = _combine_column_alters(None, None, mto)
+        assert len(res.ops) == 1
+        assert isinstance(res.ops[0], ops.AddColumnOp)
+
+    def test_non_column_op_is_preserved_while_columns_coalesce(self):
+        """A MODIFY on another column is kept, and the ADD and DROP on either side of it still coalesce."""
+        other = ops.AlterColumnOp("t3", "keep", modify_comment="hi")
+        mto = ops.ModifyTableOps(
+            "t3",
+            ops=[
+                ops.AddColumnOp("t3", Column("a", INTEGER)),
+                other,
+                ops.DropColumnOp("t3", "c"),
+            ],
+        )
+        res = _combine_column_alters(None, None, mto)
+
+        assert len(res.ops) == 2
+        assert isinstance(res.ops[0], AlterTableColumnsOp)
+        assert [c.name for c in res.ops[0].adds] == ["a"]
+        assert [c.name for c in res.ops[0].drops] == ["c"]
+        assert res.ops[1] is other
+
+    def test_only_drops_still_collapse(self):
+        mto = ops.ModifyTableOps(
+            "t4",
+            ops=[
+                ops.DropColumnOp("t4", "c1"),
+                ops.DropColumnOp("t4", "c2"),
+            ],
+        )
+        res = _combine_column_alters(None, None, mto)
+        assert len(res.ops) == 1
+        combined = res.ops[0]
+        assert [c.name for c in combined.drops] == ["c1", "c2"]
+        assert combined.adds == []
+
+
+class AlterTableColumnsOpTest(fixtures.TestBase):
+    def test_reverse_swaps_adds_and_drops(self):
+        op = AlterTableColumnsOp("t", adds=[Column("a", INTEGER)], drops=[Column("c", VARCHAR(50))], schema="db")
+
+        rev = op.reverse()
+        assert [c.name for c in rev.adds] == ["c"]
+        assert [c.name for c in rev.drops] == ["a"]
+        assert rev.schema == "db"
+
+    def test_to_diff_tuple(self):
+        op = AlterTableColumnsOp("t", adds=[Column("a", INTEGER)], drops=[Column("c", INTEGER)], schema="db")
+        assert op.to_diff_tuple() == ("alter_table_columns", "db", "t", ["a"], ["c"])
+
+
+class AlterTableColumnsCompileTest(fixtures.TestBase, AssertsCompiledSQL):
+    __dialect__ = StarRocksDialect()
+
+    def test_combined_add_and_drop(self):
+        t = Table(
+            "my_table",
+            MetaData(),
+            Column("a", INTEGER, nullable=True),
+            Column("b", VARCHAR(50), nullable=False),
+            schema="mydb",
+        )
+        self.assert_compile(
+            AlterTableColumns("my_table", adds=[t.c.a, t.c.b], drops=["c"], schema="mydb"),
+            "ALTER TABLE mydb.my_table ADD COLUMN a INTEGER, ADD COLUMN b VARCHAR(50) NOT NULL, DROP COLUMN c",
+        )
+
+    def test_adds_only_no_schema(self):
+        t = Table("t", MetaData(), Column("x", INTEGER))
+        self.assert_compile(AlterTableColumns("t", adds=[t.c.x]), "ALTER TABLE t ADD COLUMN x INTEGER")
+
+    def test_empty_raises(self):
+        with expect_raises(exc.CompileError):
+            AlterTableColumns("t").compile(dialect=self.__dialect__)
+
+
+class RenderAlterTableColumnsTest(fixtures.TestBase):
+    def test_render_add_and_drop(self):
+        autogen_context = AutogenContext(
+            MigrationContext.configure(dialect_name="starrocks"),
+            metadata=MetaData(),
+            opts={
+                "sqlalchemy_module_prefix": "sa.",
+                "alembic_module_prefix": "op.",
+                "user_module_prefix": None,
+                "render_item": None,
+            },
+            autogenerate=False,
+        )
+        op = AlterTableColumnsOp(
+            "my_table",
+            adds=[Column("a", INTEGER), Column("b", VARCHAR(50))],
+            drops=[Column("c", INTEGER)],
+            schema="mydb",
+        )
+        assert _render_alter_table_columns(autogen_context, op) == (
+            "op.alter_table_columns(\n"
+            "    'my_table',\n"
+            "    adds=[sa.Column('a', starrocks.datatype.INTEGER(), nullable=True), "
+            "sa.Column('b', starrocks.datatype.VARCHAR(length=50), nullable=True)],\n"
+            "    drops=[sa.Column('c')],\n"
+            "    schema='mydb'\n"
+            ")"
+        )
+
+
+class RangeSortKeyCoalescingTest(fixtures.TestBase, AssertsCompiledSQL):
+    """Pin the SQL shape the FE rejects on shared-data RANGE-distributed tables.
+
+    ``SchemaChangeHandler`` routes an ADD of a key column or a DROP of a sort-key column on such a table to a
+    dedicated rewrite job, and throws "... can not be combined with other alter operations" when the statement
+    carries more than one clause. These tests record that the rewriter is currently distribution-blind, so it
+    emits exactly that shape; a fix must leave the sort-key drop standalone. The live behaviour is covered by
+    ``test/integration/test_combine_column_alters_range_key.py``.
+    """
+
+    __dialect__ = StarRocksDialect()
+
+    def test_sort_key_drop_is_coalesced_with_another_change(self):
+        """``k2`` stands for a sort-key column of a ``DUPLICATE KEY(k1, k2)`` table."""
+        mto = ops.ModifyTableOps(
+            "t_range",
+            ops=[
+                ops.DropColumnOp("t_range", "k2"),
+                ops.AddColumnOp("t_range", Column("v2", INTEGER)),
+            ],
+            schema="mydb",
+        )
+
+        res = _combine_column_alters(None, None, mto)
+
+        assert len(res.ops) == 1
+        combined = res.ops[0]
+        assert isinstance(combined, AlterTableColumnsOp)
+        assert [c.name for c in combined.drops] == ["k2"]
+        assert [c.name for c in combined.adds] == ["v2"]
+
+    def test_coalesced_ddl_renders_as_one_multi_clause_statement(self):
+        """The added column is bound to a table, as the Alembic implementation does, so its spec can be compiled."""
+        add_col = Column("v2", INTEGER)
+        Table("t_range", MetaData(), add_col, schema="mydb")
+        self.assert_compile(
+            AlterTableColumns("t_range", adds=[add_col], drops=["k2"], schema="mydb"),
+            "ALTER TABLE mydb.t_range ADD COLUMN v2 INTEGER, DROP COLUMN k2",
+        )

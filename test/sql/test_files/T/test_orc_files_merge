@@ -1,0 +1,56 @@
+-- name: test_orc_files_merge
+
+create database db_${uuid0};
+use db_${uuid0};
+
+shell: ${storage_cli} mkdir ${storage_root}/test_files/orc_format/${uuid0} > /dev/null
+
+shell: ${storage_cli} cp --force ./sql/test_files/orc_format/basic_type.orc ${storage_root}/test_files/orc_format/${uuid0}/ > /dev/null
+shell: ${storage_cli} cp --force ./sql/test_files/orc_format/basic_type_k2k5k7.orc ${storage_root}/test_files/orc_format/${uuid0}/ > /dev/null
+
+desc files(
+    "path" = "${storage_root}/test_files/orc_format/${uuid0}/basic_type.orc",
+    "format" = "orc",
+    ${storage_props});
+desc files(
+    "path" = "${storage_root}/test_files/orc_format/${uuid0}/basic_type_k2k5k7.orc",
+    "format" = "orc",
+    ${storage_props});
+
+select * from files(
+    "path" = "${storage_root}/test_files/orc_format/${uuid0}/basic_type.orc",
+    "format" = "orc",
+    ${storage_props});
+select * from files(
+    "path" = "${storage_root}/test_files/orc_format/${uuid0}/basic_type_k2k5k7.orc",
+    "format" = "orc",
+    ${storage_props});
+
+select * from files(
+    "path" = "${storage_root}/test_files/orc_format/${uuid0}/*",
+    "format" = "orc",
+    "fill_mismatch_column_with" = "null",
+    "auto_detect_sample_files" = "2",
+    ${storage_props});
+select k2, k5, k7 from files(
+    "path" = "${storage_root}/test_files/orc_format/${uuid0}/*",
+    "format" = "orc",
+    "fill_mismatch_column_with" = "null",
+    "auto_detect_sample_files" = "2",
+    ${storage_props});
+select k1, k3, k8 from files(
+    "path" = "${storage_root}/test_files/orc_format/${uuid0}/*",
+    "format" = "orc",
+    "fill_mismatch_column_with" = "null",
+    "auto_detect_sample_files" = "2",
+    ${storage_props});
+
+-- column mismatch
+select * from files(
+    "path" = "${storage_root}/test_files/orc_format/${uuid0}/*",
+    "format" = "orc",
+    "fill_mismatch_column_with" = "none",
+    "auto_detect_sample_files" = "2",
+    ${storage_props});
+
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/orc_format/${uuid0}/ > /dev/null

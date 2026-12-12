@@ -1,0 +1,28 @@
+-- name: testParquetSplitTask
+
+shell: ${storage_cli} mkdir ${storage_root}/test_parquet_split_task/${uuid0}/ > /dev/null
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/parquet_scanner/multi_stripes.parquet ${storage_root}/test_parquet_split_task/${uuid0}/multi_stripes.parquet > /dev/null
+
+CREATE EXTERNAL TABLE multi_stripes
+(
+    c0 int,
+    c1 string
+) 
+ENGINE=file
+PROPERTIES 
+(
+    "path" = "${storage_root}/test_parquet_split_task/${uuid0}/",
+    "format" = "parquet",
+    ${storage_props}
+);
+
+set enable_connector_split_io_tasks = true;
+
+set connector_max_split_size = 64;
+select c1, count(1) from multi_stripes where c0 % 26 in (0, 25) group by c1 order by c1;
+
+set connector_max_split_size = 64 * 1024 * 1024;
+select c1, count(1) from multi_stripes where c0 % 26 in (0, 25) group by c1 order by c1;
+
+
+shell: ${storage_cli} rm -rf ${storage_root}/test_parquet_split_task/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null

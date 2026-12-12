@@ -1,0 +1,25 @@
+-- name: testORCBuildSearchArgument
+
+shell: ${storage_cli} mkdir ${storage_root}/test_orc_build_search_argument/${uuid0}/ > /dev/null
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/orc_scanner/multi_stripes.orc ${storage_root}/test_orc_build_search_argument/${uuid0}/multi_stripes.orc > /dev/null
+
+CREATE EXTERNAL TABLE multi_stripes
+(
+    c0 int,
+    c1 string
+)
+ENGINE=file
+PROPERTIES
+(
+    "path" = "${storage_root}/test_orc_build_search_argument/${uuid0}/",
+    "format" = "orc",
+    ${storage_props}
+);
+
+select count(*) from multi_stripes;
+select count(*) from multi_stripes where c1 is not null;
+select count(*) from multi_stripes where c1 is null;
+select count(*) from multi_stripes where c1 like '%smith%';
+select count(*) from multi_stripes where c1 = '%smith%';
+
+shell: ${storage_cli} rm -rf ${storage_root}/test_orc_build_search_argument/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null

@@ -1,0 +1,248 @@
+// Copyright 2021-present StarRocks, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+
+package com.starrocks.connector.jdbc;
+
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Lists;
+import com.starrocks.catalog.Column;
+import com.starrocks.catalog.JDBCTable;
+import com.starrocks.catalog.Table;
+import com.starrocks.common.Config;
+import com.starrocks.common.DdlException;
+import com.starrocks.common.SchemaConstants;
+import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.type.Type;
+
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
+import java.sql.SQLException;
+import java.util.Collection;
+import java.util.List;
+import java.util.Map;
+
+public abstract class JDBCSchemaResolver {
+
+    boolean supportPartitionInformation = false;
+    protected String[] defaultTableTypes = new String[] {"TABLE", "VIEW"};
+
+    /**
+     * Get the query timeout in seconds for JDBC statement execution.
+     *
+     * For jdbc_query_timeout_ms > 0, uses Math.ceil to round up sub-second values to minimum 1 second,
+     * because 0 is a special value meaning "no timeout limit".
+     * It is reasonable because sub-second query timeouts are uncommon in practice.
+     *
+     * @return query timeout in seconds
+     */
+    protected int getQueryTimeoutSeconds() {
+        return (int) Math.ceil(Config.jdbc_query_timeout_ms / 1000.0);
+    }
+
+    public Collection<String> listSchemas(Connection connection) {
+        try (ResultSet resultSet = connection.getMetaData().getSchemas()) {
+            ImmutableSet.Builder<String> schemaNames = ImmutableSet.builder();
+            while (resultSet.next()) {
+                String schemaName = resultSet.getString("TABLE_SCHEM");
+                // skip internal schemas
+                if (!isInternalSchema(schemaName)) {
+                    schemaNames.add(schemaName);
+                }
+            }
+            return schemaNames.build();
+        } catch (SQLException e) {
+            throw new StarRocksConnectorException(e.getMessage());
+        }
+    }
+
+    /**
+     * Check if a schema is an internal system schema that should be hidden from users.
+     * Subclasses can override this method to define their own internal schemas.
+     *
+     * @param schemaName the schema name to check
+     * @return true if the schema is an internal system schema, false otherwise
+     */
+    protected boolean isInternalSchema(String schemaName) {
+        return schemaName.equalsIgnoreCase("information_schema");
+    }
+
+    /**
+     * Check if a database/schema exists in the external JDBC system.
+     *
+     * @param connection JDBC connection
+     * @param dbName database name to check
+     * @return true if database exists, false otherwise
+     * @throws SQLException if a database access error occurs
+     */
+    public boolean databaseExists(Connection connection, String dbName) throws SQLException {
+        // Skip internal schemas to maintain consistency with listSchemas()
+        if (isInternalSchema(dbName)) {
+            return false;
+        }
+        try (ResultSet resultSet = connection.getMetaData().getSchemas()) {
+            while (resultSet.next()) {
+                String schemaName = resultSet.getString("TABLE_SCHEM");
+                if (schemaName.equals(dbName)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    public ResultSet getTables(Connection connection, String dbName) throws SQLException {
+        return connection.getMetaData().getTables(dbName, null, null, defaultTableTypes);
+    }
+
+    public ResultSet getTables(Connection connection, String dbName, String tblName) throws SQLException {
+        return connection.getMetaData().getTables(dbName, null, tblName, defaultTableTypes);
+    }
+
+    public ResultSet getColumns(Connection connection, String dbName, String tblName) throws SQLException {
+        return connection.getMetaData().getColumns(dbName, null, tblName, "%");
+    }
+
+    public Table getTable(long id, String name, List<Column> schema, String dbName,
+                          String catalogName, Map<String, String> properties) throws DdlException {
+        return new JDBCTable(id, name, schema, dbName, catalogName, properties);
+    }
+
+    public Table getTable(long id, String name, List<Column> schema, List<Column> partitionColumns, String dbName,
+                          String catalogName, Map<String, String> properties) throws DdlException {
+        return new JDBCTable(id, name, schema, partitionColumns, dbName, catalogName, properties);
+    }
+
+    /**
+     * Get table comment from JDBC metadata, typically from the "REMARKS" column of DatabaseMetaData#getTables().
+     *
+     * <p>Notes:
+     * - Some JDBC drivers don't support REMARKS or may throw SQLException when accessing it.
+     * - Some drivers return empty REMARKS unless certain connection properties are enabled.
+     */
+    public String getTableComment(Connection connection, String dbName, String tblName) {
+        try (ResultSet resultSet = getTables(connection, dbName, tblName)) {
+            if (!resultSet.next()) {
+                return "";
+            }
+            try {
+                String remarks = resultSet.getString("REMARKS");
+                return remarks != null ? remarks : "";
+            } catch (SQLException ignored) {
+                // ignore
+            }
+        } catch (SQLException ignored) {
+            // ignore
+        }
+        return "";
+    }
+
+    public List<String> listPartitionNames(Connection connection, String databaseName, String tableName) {
+        return Lists.newArrayList();
+    }
+
+    public List<String> listPartitionColumns(Connection connection, String databaseName, String tableName) {
+        return Lists.newArrayList();
+    }
+
+    public List<Partition> getPartitions(Connection connection, Table table) {
+        return Lists.newArrayList();
+    }
+
+    public List<Column> convertToSRTable(ResultSet columnSet) throws SQLException {
+        return convertToSRTable(columnSet, null);
+    }
+
+    public List<Column> convertToSRTable(ResultSet columnSet, Map<String, Integer> originalJdbcTypes) throws SQLException {
+        List<Column> fullSchema = Lists.newArrayList();
+        while (columnSet.next()) {
+            int dataType = columnSet.getInt("DATA_TYPE");
+            String columnName = columnSet.getString("COLUMN_NAME");
+            Type type = convertColumnType(dataType,
+                    columnSet.getString("TYPE_NAME"),
+                    columnSet.getInt("COLUMN_SIZE"),
+                    columnSet.getInt("DECIMAL_DIGITS"));
+
+            if (originalJdbcTypes != null) {
+                originalJdbcTypes.put(columnName.toLowerCase(java.util.Locale.ROOT), dataType);
+            }
+
+            String comment = "";
+            // Add try-cache to prevent exceptions when the metadata of some databases does not contain REMARKS
+            try {
+                if (columnSet.getString("REMARKS") != null) {
+                    comment = columnSet.getString("REMARKS");
+                }
+            } catch (SQLException ignored) { }
+
+            fullSchema.add(new Column(normalizeColumnName(columnSet.getString("COLUMN_NAME")), type,
+                    columnSet.getString("IS_NULLABLE").equals(SchemaConstants.YES), comment));
+        }
+        return fullSchema;
+    }
+
+    public List<Column> convertToSRTable(ResultSetMetaData metaData) throws SQLException {
+        return convertToSRTable(metaData, null);
+    }
+
+    public List<Column> convertToSRTable(ResultSetMetaData metaData, Map<String, Integer> originalJdbcTypes)
+            throws SQLException {
+        List<Column> fullSchema = Lists.newArrayList();
+        for (int i = 1; i <= metaData.getColumnCount(); i++) {
+            Type type = convertColumnType(metaData.getColumnType(i),
+                    metaData.getColumnTypeName(i),
+                    metaData.getPrecision(i),
+                    metaData.getScale(i));
+            String columnName = metaData.getColumnLabel(i);
+            if (columnName == null || columnName.isEmpty()) {
+                columnName = metaData.getColumnName(i);
+            }
+            if (originalJdbcTypes != null) {
+                originalJdbcTypes.put(columnName.toLowerCase(java.util.Locale.ROOT), metaData.getColumnType(i));
+            }
+            boolean nullable = metaData.isNullable(i) != ResultSetMetaData.columnNoNulls;
+            fullSchema.add(new Column(normalizeColumnName(columnName), type, nullable));
+        }
+        return fullSchema;
+    }
+
+    protected String normalizeColumnName(String columnName) {
+        return columnName;
+    }
+
+    public Type convertColumnType(int dataType, String typeName, int columnSize, int digits) throws SQLException {
+        throw new SQLException("should not arrival here");
+    }
+
+    public boolean checkAndSetSupportPartitionInformation(Connection connection) {
+        return false;
+
+    }
+
+    public boolean isSupportPartitionInformation() {
+        return supportPartitionInformation;
+    }
+
+    /**
+     * Return approximate row count for a table. Implementations query cheap catalog metadata
+     * (e.g. information_schema, pg_class) and must NOT run a full COUNT(*).
+     *
+     * @return estimated row count, or -1 if unsupported by this dialect
+     */
+    public long getTableRowCount(Connection connection, String dbName, String tableName) throws SQLException {
+        return -1L;
+    }
+
+}

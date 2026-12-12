@@ -1,0 +1,39 @@
+-- name: test_csv_ip
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+shell: ${storage_cli} mkdir ${storage_root}/test_files/csv_format/${uuid0} > /dev/null
+-- result:
+0
+
+-- !result
+shell: ${storage_cli} cp --force ./sql/test_files/csv_format/ip.csv ${storage_root}/test_files/csv_format/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result
+select * from files("path" = "${storage_root}/test_files/csv_format/${uuid0}/*",
+    ${storage_props},
+    "format" = "csv",
+    "csv.column_separator" = "|",
+    "csv.row_delimiter" = "\n");
+-- result:
+1	10.11.12.13
+-- !result
+desc files("path" = "${storage_root}/test_files/csv_format/${uuid0}/*",
+    ${storage_props},
+    "format" = "csv",
+    "csv.column_separator" = "|",
+    "csv.row_delimiter" = "\n");
+-- result:
+$1	bigint	YES
+$2	varchar(1048576)	YES
+-- !result
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/csv_format/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result

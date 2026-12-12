@@ -1,0 +1,32 @@
+-- name: testExternalCatalogInformationSchema
+shell: ${storage_cli} mkdir ${storage_root}/test_external_catalog_information_schema/${uuid0} > /dev/null
+
+function: create_catalog("ice_hadoop${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_external_catalog_information_schema/${uuid0}"})
+
+create database ice_hadoop${uuid0}.ice_hadoop_db1;
+
+create table ice_hadoop${uuid0}.ice_hadoop_db1.test (
+    c0 int, 
+    c1 string
+);
+
+create database ice_hadoop${uuid0}.ice_hadoop_db2;
+
+create table ice_hadoop${uuid0}.ice_hadoop_db2.test (
+    c0 int, 
+    c1 string
+);
+
+select SCHEMA_NAME from ice_hadoop${uuid0}.information_schema.schemata;
+
+select SCHEMA_NAME, DEFAULT_ENCRYPTION from ice_hadoop${uuid0}.information_schema.schemata;
+
+select TABLE_SCHEMA, TABLE_NAME from ice_hadoop${uuid0}.information_schema.tables;
+
+select TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION from ice_hadoop${uuid0}.information_schema.columns;
+
+select TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION from (select * from ice_hadoop${uuid0}.information_schema.columns limit 100000) t where TABLE_SCHEMA like 'ice_hadoop_db%' order by 1, 2, 4;
+
+drop catalog ice_hadoop${uuid0};
+
+shell: ${storage_cli} rm -rf ${storage_root}/test_external_catalog_information_schema/${uuid0} >/dev/null || echo "exit 0" >/dev/null

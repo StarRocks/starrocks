@@ -1,0 +1,33 @@
+-- name: test_files_schema_pushdown
+
+create database db_${uuid0};
+use db_${uuid0};
+
+-- Target table is BIGINT; FILES schema declares INT. Structural proof of
+-- "push-down skipped" lives in InsertAnalyzerFilesSchemaPushDownTest (Task 9);
+-- this integration test confirms the end-to-end INSERT completes successfully
+-- and the second query fires the validation error.
+create table t_sink_big (x BIGINT)
+distributed by hash(x) buckets 1 properties("replication_num" = "1");
+
+shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/basic_type.parquet ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
+
+-- Case A: default config-level push-down; INSERT must succeed with schema in place.
+insert into t_sink_big
+select k2 from files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
+    "format" = "parquet",
+    ${storage_props},
+    "schema" = "k2 INT");
+
+select count(*) from t_sink_big;
+
+-- Case B: enable_push_down_schema + FILES schema → validation error.
+insert into t_sink_big properties("enable_push_down_schema" = "true")
+select k2 from files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
+    "format" = "parquet",
+    ${storage_props},
+    "schema" = "k2 INT");
+
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null

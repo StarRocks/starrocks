@@ -1,0 +1,46 @@
+-- name: test_avro_logical_type
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+shell: ${storage_cli} mkdir ${storage_root}/test_files/avro_format/${uuid0} > /dev/null
+-- result:
+0
+
+-- !result
+shell: ${storage_cli} cp --force ./sql/test_files/avro_format/logical.avro ${storage_root}/test_files/avro_format/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result
+desc files(
+    "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
+    "format" = "avro",
+    ${storage_props});
+-- result:
+decimal_bytes	decimal(10,2)	YES
+decimal_fixed	decimal(10,2)	YES
+uuid_string	varchar(1048576)	YES
+date	date	YES
+time_millis	int	YES
+time_micros	bigint	YES
+timestamp_millis	datetime	YES
+timestamp_micros	datetime	YES
+local_timestamp_millis	bigint	YES
+local_timestamp_micros	bigint	YES
+duration	varbinary(12)	YES
+-- !result
+select * from files(
+    "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
+    "format" = "avro",
+    ${storage_props});
+-- result:
+1234.56	1234.56	61ed1775-2ce2-4f88-8352-1da6847512d6	2025-04-11	55543806	55543806481	2025-04-11 15:25:43.806000	2025-04-11 15:25:43.806481	1744356343806	1744356343806481	b'\x02\x00\x00\x00\x05\x00\x00\x00Na\xbc\x00'
+-- !result
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/avro_format/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result

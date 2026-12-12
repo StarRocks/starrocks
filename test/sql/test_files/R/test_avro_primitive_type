@@ -1,0 +1,43 @@
+-- name: test_avro_primitive_type
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+shell: ${storage_cli} mkdir ${storage_root}/test_files/avro_format/${uuid0} > /dev/null
+-- result:
+0
+
+-- !result
+shell: ${storage_cli} cp --force ./sql/test_files/avro_format/primitive.avro ${storage_root}/test_files/avro_format/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result
+desc files(
+    "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
+    "format" = "avro",
+    ${storage_props});
+-- result:
+null_field	varchar(1048576)	YES
+bool_field	boolean	YES
+int_field	int	YES
+long_field	bigint	YES
+float_field	float	YES
+double_field	double	YES
+bytes_field	varbinary(1048576)	YES
+string_field	varchar(1048576)	YES
+-- !result
+select * from files(
+    "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
+    "format" = "avro",
+    ${storage_props});
+-- result:
+None	1	123	1234567890123	3.14	2.7182818284	abc	hello avro
+-- !result
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/avro_format/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result

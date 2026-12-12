@@ -1,0 +1,74 @@
+-- name: test_parquet_list_legacy_encoding
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+shell: ${storage_cli} mkdir ${storage_root}/test_files/parquet_format/${uuid0} > /dev/null
+-- result:
+0
+
+-- !result
+shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/list_legacy_encoding.parquet ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result
+shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/list_legacy_encoding_nested.parquet ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result
+shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/list_legacy_encoding_complex.parquet ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result
+desc files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/list_legacy_encoding.parquet",
+    "format" = "parquet",
+    ${storage_props});
+-- result:
+field1	struct<`list1` array<varchar(1048576)>>	YES
+-- !result
+select count(*) from files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/list_legacy_encoding.parquet",
+    "format" = "parquet",
+    ${storage_props});
+-- result:
+100
+-- !result
+desc files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/list_legacy_encoding_nested.parquet",
+    "format" = "parquet",
+    ${storage_props});
+-- result:
+a	array<array<int>>	YES
+-- !result
+select * from files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/list_legacy_encoding_nested.parquet",
+    "format" = "parquet",
+    ${storage_props});
+-- result:
+[[1,2],[3,4]]
+-- !result
+desc files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/list_legacy_encoding_complex.parquet",
+    "format" = "parquet",
+    ${storage_props});
+-- result:
+field1	struct<`list1` array<varchar(1048576)>, `list2` array<array<varchar(1048576)>>, `map1` map<varchar(1048576),array<varchar(1048576)>>>	YES
+-- !result
+select count(*) from files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/list_legacy_encoding_complex.parquet",
+    "format" = "parquet",
+    ${storage_props});
+-- result:
+100
+-- !result
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result

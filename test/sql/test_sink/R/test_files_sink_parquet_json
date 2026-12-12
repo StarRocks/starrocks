@@ -1,0 +1,83 @@
+-- name: test_files_sink_parquet_json @no_arrow_flight_sql
+
+create database db_${uuid0};
+use db_${uuid0};
+
+shell: ${storage_cli} mkdir ${storage_root}/test_files/parquet_format/${uuid0} > /dev/null
+
+create table t1 (k1 int, k2 json);
+-- result:
+-- !result
+
+insert into t1 values (1, parse_json('{"a": 1, "b": true}')), (2, null), (3, parse_json('{"a": 3, "b": false}'));
+-- result:
+-- !result
+
+insert into files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/",
+    "format" = "parquet",
+    "compression" = "zstd",
+    "single" = "true",
+    ${storage_props}) select * from t1;
+-- result:
+-- !result
+
+desc files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
+    "format" = "parquet",
+    ${storage_props});
+-- result:
+k1	int	YES
+k2	json	YES
+-- !result
+
+select * from files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
+    "format" = "parquet",
+    ${storage_props});
+-- result:
+1	{"a": 1, "b": true}
+2	None
+3	{"a": 3, "b": false}
+-- !result
+
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
+
+
+shell: ${storage_cli} mkdir ${storage_root}/test_files/parquet_format/${uuid0} > /dev/null
+
+create table t2 (k1 int, k2 array<json>);
+-- result:
+-- !result
+
+insert into t2 values (1, [parse_json('{"a": 1, "b": "b1"}'), parse_json('{"a": 2, "b": "b2"}')]), (2, null), (3, [parse_json('{"a": 3, "b": "b3"}')]);
+-- result:
+-- !result
+
+insert into files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/",
+    "format" = "parquet",
+    ${storage_props}) select * from t2;
+-- result:
+-- !result
+
+desc files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
+    "format" = "parquet",
+    ${storage_props});
+-- result:
+k1	int	YES
+k2	array<json>	YES
+-- !result
+
+select * from files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
+    "format" = "parquet",
+    ${storage_props});
+-- result:
+1	['{"a": 1, "b": "b1"}','{"a": 2, "b": "b2"}']
+2	None
+3	['{"a": 3, "b": "b3"}']
+-- !result
+
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null

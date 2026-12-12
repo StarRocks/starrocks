@@ -1,0 +1,26 @@
+-- name: testParquetOptionalColumnLevels
+
+shell: ${storage_cli} mkdir ${storage_root}/test_parquet_optional_column_levels/${uuid0}/ > /dev/null
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/parquet_scanner/optional_column_levels.parq ${storage_root}/test_parquet_optional_column_levels/${uuid0}/optional_column_levels.parq > /dev/null
+
+CREATE EXTERNAL TABLE opt_col_levels
+(
+    c0 int,
+    c_struct struct<c1 int>
+)
+ENGINE=file
+PROPERTIES
+(
+    "path" = "${storage_root}/test_parquet_optional_column_levels/${uuid0}/optional_column_levels.parq",
+    "format" = "parquet",
+    ${storage_props}
+);
+
+select * from opt_col_levels where c0 = 403350;
+select * from opt_col_levels where c0 = 403376;
+
+select * from opt_col_levels where current_role() = 'root' and c0 = 403376;
+
+select * from opt_col_levels where current_role() != 'root' and c0 = 403376;
+
+shell: ${storage_cli} rm -rf ${storage_root}/test_parquet_optional_column_levels/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null

@@ -1,0 +1,7 @@
+-- name: test_datacache_auto_populate
+
+function: create_catalog("delta_test_${uuid0}", {"type": "deltalake", "hive.metastore.uris": "${deltalake_catalog_hive_metastore_uris}"})
+
+function: assert_explain_verbose_contains('select col_tinyint from delta_test_${uuid0}.delta_oss_db.delta_lake_data_type', 'dataCacheOptions={populate: true}')
+
+drop catalog delta_test_${uuid0};

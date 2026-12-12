@@ -1,0 +1,34 @@
+-- name: testORCUseColumNames
+
+shell: ${storage_cli} mkdir ${storage_root}/test_orc_build_search_argument/${uuid0}/ > /dev/null
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/orc_scanner/multi_stripes.orc ${storage_root}/test_orc_use_column_names/${uuid0}/multi_stripes.orc > /dev/null
+
+CREATE EXTERNAL TABLE test_orc_column
+(
+    c1 string,
+    c0 string,
+    none_existed string
+)
+ENGINE=file
+PROPERTIES
+(
+    "path" = "${storage_root}/test_orc_use_column_names/${uuid0}/",
+    "format" = "orc",
+    ${storage_props}
+);
+
+select * from test_orc_column where c0 = '199994';
+select * from test_orc_column where none_existed is not null;
+
+SELECT * FROM FILES(
+     "path" = "${storage_root}/test_orc_use_column_names/${uuid0}/multi_stripes.orc",
+     "format" = "orc",
+     ${storage_props}) where c0='199994';
+
+set orc_use_column_names = true;
+
+-- external file table always use orc column names
+select * from test_orc_column where c0 = '199994';
+select * from test_orc_column where none_existed is not null;
+
+shell: ${storage_cli} rm -rf ${storage_root}/test_orc_use_column_names/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null

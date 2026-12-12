@@ -1,0 +1,42 @@
+-- name: test_files_schema_pushdown
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t_sink_big (x BIGINT)
+distributed by hash(x) buckets 1 properties("replication_num" = "1");
+-- result:
+-- !result
+shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/basic_type.parquet ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result
+insert into t_sink_big
+select k2 from files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
+    "format" = "parquet",
+    ${storage_props},
+    "schema" = "k2 INT");
+-- result:
+-- !result
+select count(*) from t_sink_big;
+-- result:
+2
+-- !result
+insert into t_sink_big properties("enable_push_down_schema" = "true")
+select k2 from files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
+    "format" = "parquet",
+    ${storage_props},
+    "schema" = "k2 INT");
+-- result:
+[REGEX].*'enable_push_down_schema'.*'schema'.*
+-- !result
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result

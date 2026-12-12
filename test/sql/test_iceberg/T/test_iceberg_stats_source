@@ -1,0 +1,37 @@
+-- name: test_iceberg_stats_source
+function: create_catalog("iceberg_stats_source_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
+
+create database iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0} properties (
+    "location" = "${storage_root}/iceberg_stats_source_${uuid0}/test_iceberg_stats_source/${uuid0}"
+);
+
+create table iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0}.t1 (
+    c1 int,
+    c2 bigint,
+    c3 date
+) partition by c1;
+
+insert into iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0}.t1 values(1, 2, '2022-01-01'), (2, 3, '2022-02-02'), (3, 4, '2022-03-03');
+
+-- Disable auto analyze so the scan stats can NOT come from ANALYZE, and allow single-table
+-- metadata stats so the row count is read from iceberg manifest metadata (StatsSource=TABLE_METADATA).
+set enable_query_trigger_analyze = false;
+set disable_table_stats_from_metadata_for_single_table = false;
+
+-- Case 1: no analyze -> row count comes from iceberg manifest metadata -> StatsSource is TABLE_METADATA.
+function: assert_stats_source('select * from iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0}.t1', 't1', 'TABLE_METADATA')
+
+-- Case 2: after an explicit analyze, the default hybrid policy still takes the row count from the file-level
+-- metadata of the snapshot read (with the value distribution from ANALYZE), so StatsSource stays TABLE_METADATA.
+[UC] analyze table iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0}.t1;
+function: assert_stats_source('select * from iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0}.t1', 't1', 'TABLE_METADATA')
+
+-- Case 3: with metadata stats disabled for single-table queries, hybrid falls back to the ANALYZE statistics.
+set disable_table_stats_from_metadata_for_single_table = true;
+function: assert_stats_source('select * from iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0}.t1', 't1', 'ANALYZE')
+
+drop table iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0}.t1 force;
+drop database iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0};
+drop catalog iceberg_stats_source_${uuid0};
+
+shell: ${storage_cli} rm -rf ${storage_root}/iceberg_stats_source_${uuid0}/test_iceberg_stats_source/${uuid0} >/dev/null || echo "exit 0" >/dev/null

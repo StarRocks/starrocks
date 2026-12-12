@@ -1,0 +1,70 @@
+-- name: testParquetCountStarOpt
+
+shell: ${storage_cli} mkdir ${storage_root}/test_parquet_count_star_opt/${uuid0}/array_data_only > /dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_parquet_count_star_opt/${uuid0}/map_data_only > /dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_parquet_count_star_opt/${uuid0}/struct_data_only > /dev/null
+
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/parquet_scanner/array_data_only.parquet ${storage_root}/test_parquet_count_star_opt/${uuid0}/array_data_only/array_data_only.parquet > /dev/null
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/parquet_scanner/map_data_only.parquet ${storage_root}/test_parquet_count_star_opt/${uuid0}/map_data_only/map_data_only.parquet > /dev/null
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/parquet_scanner/struct_data_only.parquet ${storage_root}/test_parquet_count_star_opt/${uuid0}/struct_data_only/struct_data_only.parquet > /dev/null
+
+CREATE EXTERNAL TABLE array_data_only
+(
+    data array<int>    
+) 
+ENGINE=file
+PROPERTIES 
+(
+    "path" = "${storage_root}/test_parquet_count_star_opt/${uuid0}/array_data_only/", 
+    "format" = "parquet",
+    ${storage_props}
+);
+
+set enable_count_star_optimization = true;
+select count(*) from array_data_only;
+set enable_count_star_optimization = false;
+select count(*) from array_data_only;
+set enable_rewrite_simple_agg_to_hdfs_scan = true;
+select count(*) from array_data_only;
+
+
+CREATE EXTERNAL TABLE map_data_only
+(
+    data map<string, int>    
+) 
+ENGINE=file
+PROPERTIES 
+(
+    "path" = "${storage_root}/test_parquet_count_star_opt/${uuid0}/map_data_only/", 
+    "format" = "parquet",
+    ${storage_props}
+);
+set enable_count_star_optimization = true;
+select count(*) from map_data_only;
+-- set enable_count_star_optimization = false;
+-- select count(*) from map_data_only;
+set enable_rewrite_simple_agg_to_hdfs_scan = true;
+select count(*) from map_data_only;
+
+
+CREATE EXTERNAL TABLE struct_data_only
+(
+    -- not supported yet.
+    -- data struct<k:int, v:int>
+    data map<string, int>
+) 
+ENGINE=file
+PROPERTIES 
+(
+    "path" = "${storage_root}/test_parquet_count_star_opt/${uuid0}/struct_data_only/", 
+    "format" = "parquet",
+    ${storage_props}
+);
+set enable_count_star_optimization = true;
+select count(*) from struct_data_only;
+-- set enable_count_star_optimization = false;
+-- select count(*) from struct_data_only;
+set enable_rewrite_simple_agg_to_hdfs_scan = true;
+select count(*) from struct_data_only;
+
+shell: ${storage_cli} rm -rf ${storage_root}/test_parquet_count_star_opt/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null

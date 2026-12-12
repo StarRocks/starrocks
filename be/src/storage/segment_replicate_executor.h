@@ -1,0 +1,187 @@
+// Copyright 2021-present StarRocks, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#pragma once
+
+#include <atomic>
+#include <memory>
+#include <vector>
+
+#include "base/brpc/reusable_closure.h"
+#include "base/concurrency/spinlock.h"
+#include "common/brpc/internal_service_recoverable_stub.h"
+#include "common/status.h"
+#include "common/storage_define.h"
+#include "common/thread/threadpool.h"
+#include "gen_cpp/internal_service.pb.h"
+
+namespace starrocks {
+
+class DataDir;
+class MemTracker;
+class SegmentPB;
+class PTabletInfo;
+class FileSystem;
+struct DeltaWriterOptions;
+
+class ReplicateChannel {
+public:
+    ReplicateChannel(const DeltaWriterOptions* opt, std::string host, int32_t port, int64_t node_id);
+    ~ReplicateChannel();
+
+    Status async_segment(SegmentPB* segment, butil::IOBuf& data, bool eos,
+                         std::vector<std::unique_ptr<PTabletInfo>>* replicate_tablet_infos,
+                         std::vector<std::unique_ptr<PTabletInfo>>* failed_tablet_infos);
+
+    void cancel(const Status& status);
+
+    int64_t node_id() { return _node_id; }
+
+    std::string debug_string();
+
+    Status get_status() {
+        std::lock_guard l(_status_lock);
+        return _st;
+    }
+
+private:
+    Status _init();
+    void _send_request(SegmentPB* segment, butil::IOBuf& data, bool eos);
+    Status _wait_response(std::vector<std::unique_ptr<PTabletInfo>>* replicate_tablet_infos,
+                          std::vector<std::unique_ptr<PTabletInfo>>* failed_tablet_infos);
+
+    void _set_status(const Status& status) {
+        std::lock_guard l(_status_lock);
+        if (_st.ok()) _st = status;
+    }
+
+    std::unique_ptr<MemTracker> _mem_tracker;
+
+    const DeltaWriterOptions* _opt;
+    const std::string _host;
+    const int32_t _port;
+    const int64_t _node_id;
+
+    ReusableClosure<PTabletWriterAddSegmentResult>* _closure = nullptr;
+    std::shared_ptr<PInternalService_RecoverableStub> _stub;
+
+    bool _inited = false;
+
+    mutable SpinLock _status_lock;
+    Status _st = Status::OK();
+};
+
+struct SegmentReplicateStat {
+    std::atomic_int32_t num_pending_tasks{0};
+    std::atomic_int32_t num_running_tasks{0};
+    std::atomic_int32_t num_finished_tasks{0};
+    std::atomic_int64_t pending_time_ns{0};
+    std::atomic_int64_t execute_time_ns{0};
+};
+
+class ReplicateToken {
+public:
+    ReplicateToken(std::unique_ptr<ThreadPoolToken> sync_pool_token, const DeltaWriterOptions* opt);
+    ~ReplicateToken() = default;
+
+    Status submit(std::unique_ptr<SegmentPB> segment, bool eos);
+
+    // when error has happpens, so we cancel this token
+    // and remove all tasks in the queue.
+    void cancel(const Status& st);
+
+    void shutdown();
+
+    // wait all tasks in token to be completed.
+    Status wait();
+
+    Status status() const {
+        std::lock_guard l(_status_lock);
+        return _status;
+    }
+
+    void set_status(const Status& status) {
+        if (status.ok()) return;
+        std::lock_guard l(_status_lock);
+        if (_status.ok()) _status = status;
+    }
+
+    Status get_replica_status(int64_t node_id) const;
+
+    std::string debug_string();
+
+    const std::vector<std::unique_ptr<PTabletInfo>>* replicated_tablet_infos() const {
+        return &_replicated_tablet_infos;
+    }
+
+    const std::vector<std::unique_ptr<PTabletInfo>>* failed_tablet_infos() const { return &_failed_tablet_infos; }
+
+    const std::vector<int64_t> replica_node_ids() const { return _replica_node_ids; }
+
+    const std::set<int64_t> failed_node_ids() const { return _failed_node_id; }
+
+    const SegmentReplicateStat& get_stat() const { return _stat; }
+
+private:
+    friend class SegmentReplicateTask;
+
+    void _sync_segment(std::unique_ptr<SegmentPB> segment, bool eos);
+
+    std::unique_ptr<ThreadPoolToken> _replicate_token;
+
+    mutable SpinLock _status_lock;
+    // Records the current flush status of the tablet.
+    Status _status;
+
+    const DeltaWriterOptions* _opt;
+
+    // node id -> channel
+    std::unordered_map<int64_t, std::unique_ptr<ReplicateChannel>> _replicate_channels;
+
+    std::vector<std::unique_ptr<PTabletInfo>> _replicated_tablet_infos;
+    std::vector<std::unique_ptr<PTabletInfo>> _failed_tablet_infos;
+
+    std::unique_ptr<FileSystem> _fs;
+
+    std::set<int64_t> _failed_node_id;
+
+    int64_t _max_fail_replica_num;
+    std::vector<int64_t> _replica_node_ids;
+
+    SegmentReplicateStat _stat;
+};
+
+class SegmentReplicateExecutor {
+public:
+    SegmentReplicateExecutor() = default;
+    ~SegmentReplicateExecutor() = default;
+
+    // init should be called after storage engine is opened,
+    // because it needs path hash of each data dir.
+    Status init(const std::vector<DataDir*>& data_dirs);
+
+    Status update_max_threads(int max_threads);
+
+    ThreadPool* get_thread_pool() { return _replicate_pool.get(); }
+
+    // NOTE: we use SERIAL mode here to ensure all segment from one tablet are synced in order.
+    std::unique_ptr<ReplicateToken> create_replicate_token(
+            const DeltaWriterOptions* opt,
+            ThreadPool::ExecutionMode execution_mode = ThreadPool::ExecutionMode::SERIAL);
+
+private:
+    std::unique_ptr<ThreadPool> _replicate_pool;
+};
+
+} // namespace starrocks

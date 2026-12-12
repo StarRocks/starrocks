@@ -1,0 +1,103 @@
+-- name: test_iceberg_view @sequential
+
+function: create_catalog("iceberg_sql_test_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}", "enable_iceberg_metadata_cache": "true"})
+
+create database iceberg_sql_test_${uuid0}.iceberg_db_${uuid0} properties (
+    "location" = "${storage_root}/test_iceberg_view${uuid0}/iceberg_db/${uuid0}"
+);
+
+ CREATE TABLE iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.`day_partition` (
+  `k1` int(11) DEFAULT NULL,
+  `ts` datetime DEFAULT NULL
+)
+PARTITION BY day(`ts`);
+insert into iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.`day_partition` values (1, '2023-06-01 00:00:00');
+
+create view if not exists iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.test_iceberg_view_${uuid0} as select * from iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.day_partition;
+
+select * from iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.test_iceberg_view_${uuid0};
+
+drop view iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.test_iceberg_view_${uuid0};
+
+ CREATE TABLE iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.`iceberg_v2_parquet_partitioned_table` (
+  `k1` int(11) DEFAULT NULL,
+  `k2` string DEFAULT NULL,
+  `k3` string DEFAULT NULL
+)
+PARTITION BY (`k3`);
+insert into iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.`iceberg_v2_parquet_partitioned_table` values (1, 'beijing', 'zhangsan'), (2, 'shanghai', 'lisi');
+
+create view if not exists iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.test_iceberg_view_with_properties_${uuid0}
+properties ("owner"="alex") as select * from iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.iceberg_v2_parquet_partitioned_table;
+
+select * from iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.test_iceberg_view_with_properties_${uuid0} order by k1;
+
+show create view iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.test_iceberg_view_with_properties_${uuid0};
+
+drop view iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.test_iceberg_view_with_properties_${uuid0};
+
+create view if not exists iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.test_iceberg_view_with_properties_${uuid0}
+properties ("owner"="alex", "comment"="this is a test view") as select * from iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.iceberg_v2_parquet_partitioned_table;
+
+select * from iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.test_iceberg_view_with_properties_${uuid0} order by k1;
+
+show create view iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.test_iceberg_view_with_properties_${uuid0};
+
+drop view iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.test_iceberg_view_with_properties_${uuid0};
+
+create database default_catalog.test_internal_db_${uuid0};
+
+create view if not exists default_catalog.test_internal_db_${uuid0}.test_internal_view_${uuid0} properties ("key"="value") as select 1 from dual;
+
+drop database default_catalog.test_internal_db_${uuid0};
+
+create view if not exists iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.test_alter_iceberg_view_${uuid0} as select k1, k2 from iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.iceberg_v2_parquet_partitioned_table;
+
+select * from iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.test_alter_iceberg_view_${uuid0} order by k1;
+
+alter view iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.test_alter_iceberg_view_${uuid0} add dialect select k1, k2, k3 from iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.iceberg_v2_parquet_partitioned_table;
+
+alter view iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.test_alter_iceberg_view_${uuid0} add dialect starrocks select k1, k2, k3 from iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.iceberg_v2_parquet_partitioned_table;
+
+alter view iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.test_alter_iceberg_view_${uuid0} modify dialect starrocks select k1, k2, k3 from iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.iceberg_v2_parquet_partitioned_table;
+
+select * from iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.test_alter_iceberg_view_${uuid0} order by k1;
+
+alter view iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.test_alter_iceberg_view_${uuid0} set properties ('k1'='v1');
+
+drop view iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.test_alter_iceberg_view_${uuid0};
+
+-- test iceberg view with CTE
+create view if not exists iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.test_iceberg_view_cte_${uuid0} as
+with cte as (select 1 as col1) select * from cte;
+
+select * from iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.test_iceberg_view_cte_${uuid0};
+
+drop view iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.test_iceberg_view_cte_${uuid0};
+
+create view if not exists iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.test_iceberg_view_cte_${uuid0} as
+with cte as (select k1, k2 from iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.iceberg_v2_parquet_partitioned_table) select * from cte;
+
+select * from iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.test_iceberg_view_cte_${uuid0} order by k1;
+
+drop view iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.test_iceberg_view_cte_${uuid0};
+
+drop table iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.day_partition force;
+drop table iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.iceberg_v2_parquet_partitioned_table force;
+drop database iceberg_sql_test_${uuid0}.iceberg_db_${uuid0};
+drop catalog iceberg_sql_test_${uuid0};
+
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_view${uuid0}/iceberg_db/${uuid0} > /dev/null || echo "exit 0" >/dev/null
+
+CLEANUP {
+drop database if exists default_catalog.test_internal_db_${uuid0} force;
+drop view if exists iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.test_iceberg_view_${uuid0};
+drop view if exists iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.test_iceberg_view_with_properties_${uuid0};
+drop view if exists iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.test_alter_iceberg_view_${uuid0};
+drop view if exists iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.test_iceberg_view_cte_${uuid0};
+drop table if exists iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.day_partition force;
+drop table if exists iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.iceberg_v2_parquet_partitioned_table force;
+drop database if exists iceberg_sql_test_${uuid0}.iceberg_db_${uuid0};
+set catalog default_catalog;
+drop catalog if exists iceberg_sql_test_${uuid0};
+} END CLEANUP

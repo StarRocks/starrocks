@@ -1,0 +1,208 @@
+// Copyright 2021-present StarRocks, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+
+package com.starrocks.sql.ast;
+
+import com.google.common.collect.ImmutableList;
+import com.starrocks.catalog.Replica;
+import com.starrocks.catalog.Table;
+import com.starrocks.common.proc.LakeTabletsProcDir;
+import com.starrocks.common.proc.LocalTabletsProcDir;
+import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.ast.expression.LimitElement;
+import com.starrocks.sql.parser.NodePosition;
+
+import java.util.List;
+
+public class ShowTabletStmt extends ShowStmt {
+    private static final ImmutableList<String> SINGLE_TABLET_TITLE_NAMES = new ImmutableList.Builder<String>()
+            .add("DbName").add("TableName").add("PartitionName").add("IndexName")
+            .add("DbId").add("TableId").add("PartitionId").add("IndexId")
+            .add("IsSync").add("DetailCmd")
+            .build();
+
+    private TableRef tableRef;
+    private final long tabletId;
+    private final PartitionRef partitionNames;
+    private final Expr whereClause;
+
+    private long version;
+    private long backendId;
+    private String indexName;
+    private Replica.ReplicaState replicaState;
+    private Boolean isConsistent;
+
+    private Table table;
+
+    public ShowTabletStmt(TableRef tableRef, long tabletId, NodePosition pos) {
+        this(tableRef, tabletId, null, null, null, null, pos);
+    }
+
+    public ShowTabletStmt(TableRef tableRef, long tabletId, PartitionRef partitionNames,
+                          Expr whereClause, List<OrderByElement> orderByElements, LimitElement limitElement) {
+        this(tableRef, tabletId, partitionNames, whereClause, orderByElements, limitElement, NodePosition.ZERO);
+    }
+
+    public ShowTabletStmt(TableRef tableRef, long tabletId, PartitionRef partitionNames,
+                          Expr whereClause, List<OrderByElement> orderByElements, LimitElement limitElement,
+                          NodePosition pos) {
+        super(pos);
+        this.tableRef = tableRef;
+        this.tabletId = tabletId;
+        this.partitionNames = partitionNames;
+        this.whereClause = whereClause;
+        this.orderByElements = orderByElements;
+        this.limitElement = limitElement;
+
+        this.version = -1;
+        this.backendId = -1;
+        this.indexName = null;
+        this.replicaState = null;
+        this.orderByPairs = null;
+    }
+
+    public TableRef getTableRef() {
+        return tableRef;
+    }
+
+    public void setTableRef(TableRef tableRef) {
+        this.tableRef = tableRef;
+    }
+
+    public String getCatalogName() {
+        return tableRef == null ? null : tableRef.getCatalogName();
+    }
+
+    public String getDbName() {
+        return tableRef == null ? null : tableRef.getDbName();
+    }
+
+    public String getTableName() {
+        return tableRef == null ? null : tableRef.getTableName();
+    }
+
+    public long getTabletId() {
+        return tabletId;
+    }
+
+    public boolean isShowSingleTablet() {
+        return tableRef == null;
+    }
+
+    public boolean hasOffset() {
+        return limitElement != null && limitElement.hasOffset();
+    }
+
+    public long getOffset() {
+        return limitElement.getOffset();
+    }
+
+    public boolean hasPartition() {
+        return partitionNames != null;
+    }
+
+    public PartitionRef getPartitionNames() {
+        return partitionNames;
+    }
+
+    public boolean hasLimit() {
+        return limitElement != null && limitElement.hasLimit();
+    }
+
+    public long getLimit() {
+        return limitElement.getLimit();
+    }
+
+    public long getVersion() {
+        return version;
+    }
+
+    public long getBackendId() {
+        return backendId;
+    }
+
+    public String getIndexName() {
+        return indexName;
+    }
+
+    public Boolean getIsConsistent() {
+        return isConsistent;
+    }
+
+    public List<OrderByPair> getOrderByPairs() {
+        return orderByPairs;
+    }
+
+    public Replica.ReplicaState getReplicaState() {
+        return replicaState;
+    }
+
+    public void setVersion(long version) {
+        this.version = version;
+    }
+
+    public void setBackendId(long backendId) {
+        this.backendId = backendId;
+    }
+
+    public void setIndexName(String indexName) {
+        this.indexName = indexName;
+    }
+
+    public void setIsConsistent(Boolean isConsistent) {
+        this.isConsistent = isConsistent;
+    }
+
+    public void setReplicaState(Replica.ReplicaState replicaState) {
+        this.replicaState = replicaState;
+    }
+
+    @Override
+    public void setOrderByPairs(List<OrderByPair> orderByPairs) {
+        this.orderByPairs = orderByPairs;
+    }
+
+    public Expr getWhereClause() {
+        return whereClause;
+    }
+
+    public Table getTable() {
+        return table;
+    }
+
+    public void setTable(Table table) {
+        this.table = table;
+    }
+
+    @Override
+    public <R, C> R accept(AstVisitor<R, C> visitor, C context) {
+        return ((AstVisitorExtendInterface<R, C>) visitor).visitShowTabletStatement(this, context);
+    }
+
+    public ImmutableList<String> getTitleNames() {
+        if (isShowSingleTablet()) {
+            return SINGLE_TABLET_TITLE_NAMES;
+        }
+
+        if (table == null || !table.isNativeTableOrMaterializedView()) {
+            return ImmutableList.of();
+        }
+        if (table.isCloudNativeTableOrMaterializedView()) {
+            return LakeTabletsProcDir.TITLE_NAMES;
+        } else {
+            return LocalTabletsProcDir.TITLE_NAMES;
+        }
+    }
+}

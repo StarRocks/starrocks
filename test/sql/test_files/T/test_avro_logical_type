@@ -1,0 +1,18 @@
+-- name: test_avro_logical_type
+
+create database db_${uuid0};
+use db_${uuid0};
+
+shell: ${storage_cli} mkdir ${storage_root}/test_files/avro_format/${uuid0} > /dev/null
+shell: ${storage_cli} cp --force ./sql/test_files/avro_format/logical.avro ${storage_root}/test_files/avro_format/${uuid0}/ > /dev/null
+
+desc files(
+    "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
+    "format" = "avro",
+    ${storage_props});
+select * from files(
+    "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
+    "format" = "avro",
+    ${storage_props});
+
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/avro_format/${uuid0}/ > /dev/null

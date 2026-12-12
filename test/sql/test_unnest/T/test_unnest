@@ -1,0 +1,6 @@
+-- name: test_array_of_struct_prune_first_subfield
+select c_struct.c1 from TABLE(unnest(array<struct<c1 int, c2 int>>[named_struct('c1', 10, 'c2', 1), named_struct('c1', 20, 'c2', 2)])) t(c_struct);
+-- name: test_array_of_struct_prune_second_subfield
+select c_struct.c2 from TABLE(unnest(array<struct<c1 int, c2 int>>[named_struct('c1', 10, 'c2', 1), named_struct('c1', 20, 'c2', 2)])) t(c_struct);
+-- name: test_array_of_struct_no_prune_all_subfields
+select c_struct.c1, c_struct.c2 from TABLE(unnest(array<struct<c1 int, c2 int>>[named_struct('c1', 10, 'c2', 1), named_struct('c1', 20, 'c2', 2)])) t(c_struct);

@@ -1,0 +1,73 @@
+-- name: test_insert_by_name_from_files
+
+create database db_${uuid0};
+use db_${uuid0};
+
+shell: ${storage_cli} mkdir ${storage_root}/test_files/parquet_format/${uuid0} > /dev/null
+
+
+insert into files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/",
+    "format" = "parquet",
+    ${storage_props})
+select "abc" as k2, 1 as k1;
+-- result:
+-- !result
+
+desc files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
+    "format" = "parquet",
+    ${storage_props});
+-- result:
+k2	varchar(1048576)	YES
+k1	int	YES
+-- !result
+
+
+create table t1 (k1 int, k2 varchar(10));
+-- result:
+-- !result
+
+insert into t1 by name select * from files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
+    "format" = "parquet",
+    ${storage_props});
+-- result:
+-- !result
+
+select * from t1;
+-- result:
+1	abc
+-- !result
+
+
+create table t2 (k1 varchar(10), k2 int);
+-- result:
+-- !result
+
+insert into t2 by name select k2 as k1, k1 as k2 from files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
+    "format" = "parquet",
+    ${storage_props});
+-- result:
+-- !result
+
+select * from t2;
+-- result:
+abc	1
+-- !result
+
+
+-- Test BY NAME with partial columns and data filter
+create table t3 (k1 int, k2 varchar(2));
+
+insert into t3 by name select k2 from files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
+    "format" = "parquet",
+    ${storage_props});
+-- result:
+[REGEX].*Insert has filtered data.*
+-- !result
+
+
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null

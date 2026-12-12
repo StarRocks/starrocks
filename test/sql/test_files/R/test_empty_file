@@ -1,0 +1,92 @@
+-- name: test_empty_file
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+shell: ${storage_cli} mkdir ${storage_root}/test_files/empty_file/${uuid0} > /dev/null
+-- result:
+0
+
+-- !result
+shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/basic_type_empty.parquet ${storage_root}/test_files/empty_file/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result
+shell: ${storage_cli} cp --force ./sql/test_files/orc_format/basic_type_empty.orc ${storage_root}/test_files/empty_file/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result
+shell: ${storage_cli} cp --force ./sql/test_files/avro_format/primitive_empty.avro ${storage_root}/test_files/empty_file/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result
+desc files(
+    "path" = "${storage_root}/test_files/empty_file/${uuid0}/basic_type_empty.parquet",
+    "format" = "parquet",
+    ${storage_props});
+-- result:
+k1	boolean	YES
+k2	int	YES
+k3	bigint	YES
+k4	decimal(10,2)	YES
+k5	date	YES
+k6	datetime	YES
+k7	varchar(1048576)	YES
+k8	double	YES
+-- !result
+select * from files(
+    "path" = "${storage_root}/test_files/empty_file/${uuid0}/basic_type_empty.parquet",
+    "format" = "parquet",
+    ${storage_props});
+-- result:
+-- !result
+desc files(
+    "path" = "${storage_root}/test_files/empty_file/${uuid0}/basic_type_empty.orc",
+    "format" = "orc",
+    ${storage_props});
+-- result:
+k1	boolean	YES
+k2	int	YES
+k3	bigint	YES
+k4	decimal(10,2)	YES
+k5	date	YES
+k6	datetime	YES
+k7	varchar(1048576)	YES
+k8	double	YES
+-- !result
+select * from files(
+    "path" = "${storage_root}/test_files/empty_file/${uuid0}/basic_type_empty.orc",
+    "format" = "orc",
+    ${storage_props});
+-- result:
+-- !result
+desc files(
+    "path" = "${storage_root}/test_files/empty_file/${uuid0}/primitive_empty.avro",
+    "format" = "avro",
+    ${storage_props});
+-- result:
+null_field	varchar(1048576)	YES
+bool_field	boolean	YES
+int_field	int	YES
+long_field	bigint	YES
+float_field	float	YES
+double_field	double	YES
+bytes_field	varbinary(1048576)	YES
+string_field	varchar(1048576)	YES
+-- !result
+select * from files(
+    "path" = "${storage_root}/test_files/empty_file/${uuid0}/primitive_empty.avro",
+    "format" = "avro",
+    ${storage_props});
+-- result:
+-- !result
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/empty_file/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result

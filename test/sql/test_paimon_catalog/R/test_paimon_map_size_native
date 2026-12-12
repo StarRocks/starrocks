@@ -1,0 +1,47 @@
+-- name: test_paimon_map_size_native
+function: create_catalog("paimon_coverage_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
+-- result:
+None
+-- !result
+set paimon_reader_mode = 'native';
+-- result:
+-- !result
+set enable_prune_complex_types = true;
+-- result:
+-- !result
+[ORDER]select id, map_size(attrs) from paimon_coverage_${uuid0}.paimon_test.nested_types_v1 order by id;
+-- result:
+1	2
+2	0
+3	None
+-- !result
+[ORDER]select id, array_sort(map_keys(attrs)) from paimon_coverage_${uuid0}.paimon_test.nested_types_v1 order by id;
+-- result:
+1	["a","b"]
+2	[]
+3	None
+-- !result
+[ORDER]select id, array_sort(map_values(attrs)) from paimon_coverage_${uuid0}.paimon_test.nested_types_v1 order by id;
+-- result:
+1	[null,10]
+2	[]
+3	None
+-- !result
+[ORDER]select id, map_size(attrs), attrs["a"] from paimon_coverage_${uuid0}.paimon_test.nested_types_v1 order by id;
+-- result:
+1	2	10
+2	0	None
+3	None	None
+-- !result
+[ORDER]select id, detail.score from paimon_coverage_${uuid0}.paimon_test.nested_types_v1 order by id;
+-- result:
+1	7
+2	None
+3	None
+-- !result
+set catalog default_catalog;
+-- result:
+-- !result
+drop catalog paimon_coverage_${uuid0};
+-- result:
+-- !result

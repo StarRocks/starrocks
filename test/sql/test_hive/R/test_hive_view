@@ -1,0 +1,23 @@
+-- name: testHiveView
+function: create_catalog("hive_sql_test_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
+-- result:
+None
+-- !result
+select * from hive_sql_test_${uuid0}.hive_oss_db.hive_oss_par_parquet_view order by col_int;
+-- result:
+1	hello world
+1	hello world
+2	hello wrold
+2	hello wrold
+-- !result
+show create view hive_sql_test_${uuid0}.hive_oss_db.hive_oss_par_parquet_view;
+-- result:
+hive_oss_par_parquet_view	CREATE VIEW `hive_oss_par_parquet_view` (`col_int`, `col_string`) AS select col_int, col_string from hive_oss_par_parquet_snappy;
+-- !result
+show create table hive_sql_test_${uuid0}.hive_oss_db.hive_oss_par_parquet_view;
+-- result:
+hive_oss_par_parquet_view	CREATE VIEW `hive_oss_par_parquet_view` (`col_int`, `col_string`) AS select col_int, col_string from hive_oss_par_parquet_snappy;
+-- !result
+drop catalog hive_sql_test_${uuid0};
+-- result:
+-- !result

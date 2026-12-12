@@ -1,0 +1,9 @@
+-- name: test_delta_lake_dv
+
+-- create catalog
+function: create_catalog("delta_test_${uuid0}", {"type": "deltalake", "hive.metastore.uris": "${deltalake_catalog_hive_metastore_uris}"})
+
+select * from delta_test_${uuid0}.delta_oss_db.delta_test_dv order by `key`;
+select count(1) from delta_test_${uuid0}.delta_oss_db.delta_test_par_dv where comment = 'starrocks';
+
+drop catalog delta_test_${uuid0}

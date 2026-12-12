@@ -1,0 +1,37 @@
+-- name: test_escape
+function: create_catalog("hive_catalog_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
+-- result:
+None
+-- !result
+create database hive_catalog_${uuid0}.hive_db_${uuid0} properties (
+    "location" = "${storage_root}/hive_db_${uuid0}/test_escape/${uuid0}"
+);
+-- result:
+-- !result
+CREATE TABLE hive_catalog_${uuid0}.hive_db_${uuid0}.hive_lineorder_par(
+      lo_orderkey int,
+       lo_orderpriority varchar(16))
+       partition by(lo_orderpriority);
+-- result:
+-- !result
+insert into hive_catalog_${uuid0}.hive_db_${uuid0}.hive_lineorder_par values(1, "4-NOT SPECI");
+-- result:
+-- !result
+insert into hive_catalog_${uuid0}.hive_db_${uuid0}.hive_lineorder_par values(2, "4-NOT SPECI");
+-- result:
+-- !result
+insert into hive_catalog_${uuid0}.hive_db_${uuid0}.hive_lineorder_par values(1, "4-NOT SPECI:123");
+-- result:
+-- !result
+insert into hive_catalog_${uuid0}.hive_db_${uuid0}.hive_lineorder_par values(2, "4-NOT SPECI:123");
+-- result:
+-- !result
+drop table hive_catalog_${uuid0}.hive_db_${uuid0}.hive_lineorder_par force;
+-- result:
+-- !result
+drop database hive_catalog_${uuid0}.hive_db_${uuid0};
+-- result:
+-- !result
+drop catalog hive_catalog_${uuid0};
+-- result:
+-- !result

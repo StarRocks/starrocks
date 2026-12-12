@@ -1,0 +1,37 @@
+-- name: test_async_write_parquet_file @sequential
+shell: ${storage_cli} mkdir ${storage_root}/test_async_write_parquet_file/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result
+admin enable failpoint 'async_flush_output_stream_sleep';
+-- result:
+-- !result
+insert into files
+(
+    "path" = "${storage_root}/test_async_write_parquet_file/${uuid0}/000/",
+    "format" = "parquet",
+    ${storage_props}
+)
+select repeat(cast(generate_series as string), 100) from table(generate_series(0,50000));
+-- result:
+-- !result
+admin disable failpoint 'async_flush_output_stream_sleep';
+-- result:
+-- !result
+select count(*) from files(
+    "path" = "${storage_root}/test_async_write_parquet_file/${uuid0}/000/*",
+    "format" = "parquet",
+    ${storage_props}
+);
+-- result:
+50001
+-- !result
+shell: ${storage_cli} rm -rf ${storage_root}/test_async_write_parquet_file/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null
+-- result:
+0
+
+-- !result
+CLEANUP {
+    admin disable failpoint 'async_flush_output_stream_sleep';
+} END CLEANUP

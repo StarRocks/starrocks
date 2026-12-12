@@ -1,0 +1,30 @@
+-- name: test_mv_deltalake_rewrite
+function: create_catalog("delta_test_${uuid0}", {"type": "deltalake", "hive.metastore.uris": "${deltalake_catalog_hive_metastore_uris}"})
+-- result:
+None
+-- !result
+set catalog default_catalog;
+-- result:
+-- !result
+create database delta_mv_${uuid0};
+-- result:
+-- !result
+use delta_mv_${uuid0};
+-- result:
+-- !result
+CREATE MATERIALIZED VIEW test_mv1
+REFRESH DEFERRED MANUAL AS SELECT col_tinyint, col_smallint, col_int
+FROM delta_test_${uuid0}.delta_oss_db.delta_lake_data_type;
+-- result:
+-- !result
+REFRESH MATERIALIZED VIEW test_mv1 WITH SYNC MODE;
+function: check_hit_materialized_view("SELECT col_tinyint, col_smallint, col_int FROM delta_test_${uuid0}.delta_oss_db.delta_lake_data_type", "test_mv1")
+-- result:
+None
+-- !result
+drop database delta_mv_${uuid0};
+-- result:
+-- !result
+drop catalog delta_test_${uuid0};
+-- result:
+-- !result

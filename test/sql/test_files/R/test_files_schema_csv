@@ -1,0 +1,67 @@
+-- name: test_files_schema_csv
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+shell: ${storage_cli} cp --force ./sql/test_files/csv_format/basic1.csv ${storage_root}/test_files/csv_format/${uuid0}/wide/ > /dev/null
+-- result:
+0
+
+-- !result
+select a, b from files(
+    "path" = "${storage_root}/test_files/csv_format/${uuid0}/wide/*",
+    "format" = "csv",
+    "csv.column_separator" = ",",
+    ${storage_props},
+    "schema" = "a BIGINT, b VARCHAR(64)")
+order by a limit 3;
+-- result:
+1	Julia
+2	Andy
+3	Joke
+-- !result
+shell: ${storage_cli} cp --force ./sql/test_files/csv_format/basic0_column_mismatch.csv ${storage_root}/test_files/csv_format/${uuid0}/narrow/ > /dev/null
+-- result:
+0
+
+-- !result
+select a, b, c, d, e from files(
+    "path" = "${storage_root}/test_files/csv_format/${uuid0}/narrow/*",
+    "format" = "csv",
+    "csv.column_separator" = ",",
+    ${storage_props},
+    "fill_mismatch_column_with" = "null",
+    "schema" = "a BIGINT, b VARCHAR(32), c DOUBLE, d VARCHAR(32), e VARCHAR(32)")
+order by a;
+-- result:
+4	Tom	30.4	None	None
+5	Jerry	40.8	false	xxx
+-- !result
+shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/basic_type.parquet ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result
+select `K2` from files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
+    "format" = "parquet",
+    ${storage_props},
+    "fill_mismatch_column_with" = "null",
+    "schema" = "`K2` BIGINT")
+limit 3;
+-- result:
+None
+None
+-- !result
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/csv_format/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result

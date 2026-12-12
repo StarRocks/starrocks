@@ -1,0 +1,45 @@
+-- name: test_csv_compress
+
+create database db_${uuid0};
+use db_${uuid0};
+
+shell: ${storage_cli} mkdir ${storage_root}/test_files/csv_format/${uuid0} > /dev/null
+
+shell: ${storage_cli} cp --force ./sql/test_files/csv_format/basic1.csv.gz ${storage_root}/test_files/csv_format/${uuid0}/ > /dev/null
+shell: ${storage_cli} cp --force ./sql/test_files/csv_format/basic1.csv.bz2 ${storage_root}/test_files/csv_format/${uuid0}/ > /dev/null
+shell: ${storage_cli} cp --force ./sql/test_files/csv_format/basic1.csv.lz4 ${storage_root}/test_files/csv_format/${uuid0}/ > /dev/null
+shell: ${storage_cli} cp --force ./sql/test_files/csv_format/basic1.csv.deflate ${storage_root}/test_files/csv_format/${uuid0}/ > /dev/null
+shell: ${storage_cli} cp --force ./sql/test_files/csv_format/basic1.csv.zst ${storage_root}/test_files/csv_format/${uuid0}/ > /dev/null
+
+select * from files(
+    "path" = "${storage_root}/test_files/csv_format/${uuid0}/basic1.csv.gz",
+    ${storage_props},
+    "format" = "csv",
+    "csv.column_separator" = ",",
+    "csv.row_delimiter" = "\n");
+select * from files(
+    "path" = "${storage_root}/test_files/csv_format/${uuid0}/basic1.csv.bz2",
+    ${storage_props},
+    "format" = "csv",
+    "csv.column_separator" = ",",
+    "csv.row_delimiter" = "\n");
+select * from files(
+    "path" = "${storage_root}/test_files/csv_format/${uuid0}/basic1.csv.lz4",
+    ${storage_props},
+    "format" = "csv",
+    "csv.column_separator" = ",",
+    "csv.row_delimiter" = "\n");
+select * from files(
+    "path" = "${storage_root}/test_files/csv_format/${uuid0}/basic1.csv.deflate",
+    ${storage_props},
+    "format" = "csv",
+    "csv.column_separator" = ",",
+    "csv.row_delimiter" = "\n");
+select * from files(
+    "path" = "${storage_root}/test_files/csv_format/${uuid0}/basic1.csv.zst",
+    ${storage_props},
+    "format" = "csv",
+    "csv.column_separator" = ",",
+    "csv.row_delimiter" = "\n");
+
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/csv_format/${uuid0}/ > /dev/null

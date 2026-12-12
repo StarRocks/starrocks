@@ -1,0 +1,43 @@
+-- name: test_orc_struct
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+shell: ${storage_cli} mkdir ${storage_root}/test_files/orc_format/${uuid0} > /dev/null
+-- result:
+0
+
+-- !result
+shell: ${storage_cli} cp --force ./sql/test_files/orc_format/struct_mix.snappy.orc ${storage_root}/test_files/orc_format/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result
+select count(*) from files("path" = "${storage_root}/test_files/orc_format/${uuid0}/*",
+    ${storage_props},
+    "format" = "orc");
+-- result:
+200
+-- !result
+create table t1 as select col_int, col_struct, col_struct.c_date from files("path" = "${storage_root}/test_files/orc_format/${uuid0}/*",
+    ${storage_props},
+    "format" = "orc");
+-- result:
+-- !result
+desc t1;
+-- result:
+col_int	int	YES	true	None	
+col_struct	struct<`c_int` int(11), `c_float` decimal(38, 9), `c_double` decimal(38, 9), `c_char` varchar(30), `c_varchar` varchar(200), `c_date` date, `c_timestamp` datetime, `c_boolean` boolean>	YES	false	None	
+c_date	date	YES	false	None	
+-- !result
+select count(*) from t1;
+-- result:
+200
+-- !result
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/orc_format/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result

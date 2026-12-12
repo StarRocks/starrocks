@@ -1,0 +1,35 @@
+-- name: testParquetBoolDecoder
+shell: ${storage_cli} mkdir ${storage_root}/test_parquet_bool_decoder/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/parquet_scanner/bool_decoder.parquet ${storage_root}/test_parquet_bool_decoder/${uuid0}/bool_decoder.parquet > /dev/null
+-- result:
+0
+
+-- !result
+CREATE EXTERNAL TABLE parquet_bool_decoder
+(
+    c_enabled boolean
+) 
+ENGINE=file
+PROPERTIES 
+(
+    "path" = "${storage_root}/test_parquet_bool_decoder/${uuid0}/", 
+    "format" = "parquet",
+    ${storage_props}
+);
+-- result:
+-- !result
+select count(*),c_enabled from parquet_bool_decoder group by c_enabled order by c_enabled;
+-- result:
+29967	None
+9948	0
+10085	1
+-- !result
+shell: ${storage_cli} rm -rf ${storage_root}/test_parquet_bool_decoder/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null
+-- result:
+0
+
+-- !result

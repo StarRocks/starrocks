@@ -1,0 +1,34 @@
+-- name: testFilesSinkWithGlobalShuffle
+
+set enable_connector_sink_global_shuffle = true;
+
+insert into files ( 
+	"path" = "${storage_root}/test_sink/test_global_shuffle/${uuid0}/1/", 
+    ${storage_props},
+	"format"="parquet", 
+	"compression" = "uncompressed"
+) 
+select 1 as k1, "A" as k2;
+
+insert into files ( 
+	"path" = "${storage_root}/test_sink/test_global_shuffle/${uuid0}/2/", 
+    ${storage_props},
+	"format"="parquet", 
+	"compression" = "uncompressed",
+	"partition_by"="k1"
+) 
+select 2 as k1, "B" as k2;
+
+select * from files (
+	"path" = "${storage_root}/test_sink/test_global_shuffle/${uuid0}/1/*",
+    ${storage_props},
+	"format" = "parquet"
+);
+
+select * from files (
+	"path" = "${storage_root}/test_sink/test_global_shuffle/${uuid0}/2/k1=2/*",
+    ${storage_props},
+	"format" = "parquet"
+);
+
+shell: ${storage_cli} rm -rf ${storage_root}/test_sink/test_global_shuffle/${uuid0} >/dev/null || echo "exit 0" >/dev/null

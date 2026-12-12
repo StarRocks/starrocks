@@ -1,0 +1,1023 @@
+// Copyright 2021-present StarRocks, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package com.starrocks.sql.optimizer.rule;
+
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Lists;
+import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
+import com.starrocks.catalog.Column;
+import com.starrocks.catalog.HiveTable;
+import com.starrocks.catalog.ListPartitionInfo;
+import com.starrocks.common.AnalysisException;
+import com.starrocks.sql.ast.expression.BinaryType;
+import com.starrocks.sql.ast.expression.DateLiteral;
+import com.starrocks.sql.ast.expression.DecimalLiteral;
+import com.starrocks.sql.ast.expression.IntLiteral;
+import com.starrocks.sql.ast.expression.LiteralExpr;
+import com.starrocks.sql.ast.expression.StringLiteral;
+import com.starrocks.sql.optimizer.Utils;
+import com.starrocks.sql.optimizer.operator.Operator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalHiveScanOperator;
+import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.rewrite.OptExternalPartitionPruner;
+import com.starrocks.sql.optimizer.rule.transformation.ListPartitionPruner;
+import com.starrocks.type.CharType;
+import com.starrocks.type.DateType;
+import com.starrocks.type.FloatType;
+import com.starrocks.type.IntegerType;
+import com.starrocks.type.PrimitiveType;
+import com.starrocks.type.StringType;
+import com.starrocks.type.TypeFactory;
+import com.starrocks.type.VarcharType;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.time.LocalDateTime;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentNavigableMap;
+import java.util.concurrent.ConcurrentSkipListMap;
+
+public class ListPartitionPrunerTest {
+    private Map<ColumnRefOperator, ConcurrentNavigableMap<LiteralExpr, Set<Long>>> columnToPartitionValuesMap;
+    private Map<ColumnRefOperator, Set<Long>> columnToNullPartitions;
+    private List<ScalarOperator> conjuncts;
+    private ColumnRefOperator dateColumn;
+    private ColumnRefOperator intColumn;
+    private ColumnRefOperator stringColumn;
+    private ListPartitionPruner pruner;
+
+    @BeforeEach
+    public void setUp() throws AnalysisException {
+        // date_col=2021-01-01/int_col=0   0
+        // date_col=2021-01-01/int_col=1   1
+        // date_col=2021-01-01/int_col=2   2
+        // date_col=2021-01-02/int_col=0   3
+        // date_col=2021-01-02/int_col=1   4
+        // date_col=2021-01-02/int_col=2   5
+        // date_col=2021-01-03/int_col=0   6
+        // date_col=2021-01-03/int_col=1   7
+        // date_col=2021-01-03/int_col=2   8
+        // date_col=null/int_col=null      9
+        dateColumn = new ColumnRefOperator(1, DateType.DATE, "date_col", true);
+        intColumn = new ColumnRefOperator(2, IntegerType.INT, "int_col", true);
+
+        // column -> partition values
+        columnToPartitionValuesMap = Maps.newConcurrentMap();
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> datePartitionValuesMap = new ConcurrentSkipListMap<>();
+        columnToPartitionValuesMap.put(dateColumn, datePartitionValuesMap);
+        datePartitionValuesMap.put(new DateLiteral(2021, 1, 1), Sets.newHashSet(0L, 1L, 2L));
+        datePartitionValuesMap.put(new DateLiteral(2021, 1, 2), Sets.newHashSet(3L, 4L, 5L));
+        datePartitionValuesMap.put(new DateLiteral(2021, 1, 3), Sets.newHashSet(6L, 7L, 8L));
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> intPartitionValuesMap = new ConcurrentSkipListMap<>();
+        columnToPartitionValuesMap.put(intColumn, intPartitionValuesMap);
+        intPartitionValuesMap.put(new IntLiteral(0, IntegerType.INT), Sets.newHashSet(0L, 3L, 6L));
+        intPartitionValuesMap.put(new IntLiteral(1, IntegerType.INT), Sets.newHashSet(1L, 4L, 7L));
+        intPartitionValuesMap.put(new IntLiteral(2, IntegerType.INT), Sets.newHashSet(2L, 5L, 8L));
+
+        // column -> null partitions
+        columnToNullPartitions = Maps.newHashMap();
+        columnToNullPartitions.put(dateColumn, Sets.newHashSet(9L));
+        columnToNullPartitions.put(intColumn, Sets.newHashSet(9L));
+
+        conjuncts = Lists.newArrayList();
+        pruner = new ListPartitionPruner(columnToPartitionValuesMap, columnToNullPartitions, conjuncts, null, null);
+    }
+
+    private ListPartitionPruner charPruner(ScalarOperator predicate) {
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> values = new ConcurrentSkipListMap<>();
+        values.put(new StringLiteral("hello world"), Sets.newHashSet(1L));
+        values.put(new StringLiteral("hi"), Sets.newHashSet(2L));
+        return new ListPartitionPruner(Map.of(stringColumn, values), Map.of(stringColumn, Set.of(3L)),
+                List.of(predicate), null);
+    }
+
+    @Test
+    public void testTruncatingCharPredicatesRemainForExecution() throws AnalysisException {
+        stringColumn = new ColumnRefOperator(3, VarcharType.VARCHAR, "s", true);
+        CastOperator cast = new CastOperator(new CharType(5), stringColumn);
+        List<ScalarOperator> predicates = Lists.newArrayList();
+        for (BinaryType type : List.of(BinaryType.EQ, BinaryType.EQ_FOR_NULL, BinaryType.NE,
+                BinaryType.LT, BinaryType.LE, BinaryType.GT, BinaryType.GE)) {
+            predicates.add(new BinaryPredicateOperator(type, cast, ConstantOperator.createVarchar("hello")));
+        }
+        predicates.add(new InPredicateOperator(cast, ConstantOperator.createVarchar("hello")));
+        predicates.add(new InPredicateOperator(true, cast, ConstantOperator.createVarchar("hello")));
+        predicates.add(new IsNullPredicateOperator(cast));
+        predicates.add(new BinaryPredicateOperator(BinaryType.EQ, stringColumn,
+                new CastOperator(new CharType(5), ConstantOperator.createVarchar("hello world"))));
+        for (ScalarOperator predicate : predicates) {
+            ListPartitionPruner charPruner = charPruner(predicate);
+            Assertions.assertNull(charPruner.prune(), predicate.toString());
+            Assertions.assertEquals(List.of(predicate), charPruner.getNoEvalConjuncts());
+            Assertions.assertFalse(ListPartitionPruner.canPruneWithConjunct(predicate));
+        }
+    }
+
+    @Test
+    public void testCharCastFallbackComposesWithAndOr() throws AnalysisException {
+        stringColumn = new ColumnRefOperator(3, VarcharType.VARCHAR, "s", true);
+        ScalarOperator truncating = new BinaryPredicateOperator(BinaryType.EQ,
+                new CastOperator(new CharType(5), stringColumn), ConstantOperator.createVarchar("hello"));
+        ScalarOperator plain = new BinaryPredicateOperator(BinaryType.EQ, stringColumn,
+                ConstantOperator.createVarchar("hello world"));
+        ScalarOperator and = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.AND, truncating, plain);
+        ListPartitionPruner andPruner = charPruner(and);
+        Assertions.assertEquals(List.of(1L), andPruner.prune());
+        Assertions.assertEquals(List.of(and), andPruner.getNoEvalConjuncts());
+        ScalarOperator or = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR, truncating, plain);
+        ListPartitionPruner orPruner = charPruner(or);
+        Assertions.assertNull(orPruner.prune());
+        Assertions.assertEquals(List.of(or), orPruner.getNoEvalConjuncts());
+
+        ScalarOperator implicit = new BinaryPredicateOperator(BinaryType.EQ,
+                new CastOperator(new CharType(5), stringColumn, true), ConstantOperator.createVarchar("hello world"));
+        Assertions.assertEquals(List.of(1L), charPruner(implicit).prune());
+        ScalarOperator wildcard = new BinaryPredicateOperator(BinaryType.EQ,
+                new CastOperator(CharType.CHAR, stringColumn), ConstantOperator.createVarchar("hello world"));
+        Assertions.assertEquals(List.of(1L), charPruner(wildcard).prune());
+    }
+
+    @Test
+    public void testCastIsNullKeepsPartitionsWithValuesTheCastTurnsIntoNull() throws AnalysisException {
+        // CAST(city AS INT) IS NULL holds for 'bj' as well as for NULL, so it cannot be pruned to the NULL
+        // partitions the way city IS NULL is (RB-1188)
+        ColumnRefOperator city = new ColumnRefOperator(1, StringType.STRING, "city", true);
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> values = new ConcurrentSkipListMap<>();
+        values.put(new StringLiteral("bj"), Sets.newHashSet(1L));
+        values.put(new StringLiteral("sz"), Sets.newHashSet(2L));
+        values.put(new StringLiteral("10"), Sets.newHashSet(3L));
+        Map<ColumnRefOperator, Set<Long>> nullPartitions = Map.of(city, Set.of(4L));
+        List<ScalarOperator> conjuncts = Lists.newArrayList();
+        ListPartitionPruner pruner = new ListPartitionPruner(Map.of(city, values), nullPartitions, conjuncts, null);
+
+        conjuncts.add(new IsNullPredicateOperator(new CastOperator(IntegerType.INT, city)));
+        Assertions.assertNull(pruner.prune());
+
+        // the bare column still prunes to the NULL partition
+        conjuncts.clear();
+        conjuncts.add(new IsNullPredicateOperator(city));
+        Assertions.assertEquals(Lists.newArrayList(4L), pruner.prune());
+
+        // IS NOT NULL keeps all partitions with a non-NULL value, with or without the cast
+        conjuncts.clear();
+        conjuncts.add(new IsNullPredicateOperator(true, new CastOperator(IntegerType.INT, city)));
+        Assertions.assertEquals(Lists.newArrayList(1L, 2L, 3L), pruner.prune());
+
+        // the statistics drop a conjunct from the estimate of a LIST table only when it prunes, so the cast form,
+        // alone or inside AND / OR, stays in the estimate
+        ScalarOperator castIsNull = new IsNullPredicateOperator(new CastOperator(IntegerType.INT, city));
+        ScalarOperator cityIsNull = new IsNullPredicateOperator(city);
+        Assertions.assertFalse(ListPartitionPruner.canPruneWithConjunct(castIsNull));
+        Assertions.assertFalse(ListPartitionPruner.canPruneWithConjunct(Utils.compoundOr(castIsNull, cityIsNull)));
+        Assertions.assertFalse(ListPartitionPruner.canPruneWithConjunct(Utils.compoundAnd(castIsNull, cityIsNull)));
+        Assertions.assertTrue(ListPartitionPruner.canPruneWithConjunct(cityIsNull));
+        Assertions.assertTrue(ListPartitionPruner.canPruneWithConjunct(
+                new IsNullPredicateOperator(true, new CastOperator(IntegerType.INT, city))));
+    }
+
+    @Test
+    public void testUnconvertedPartitionKeepsPredicateForExecution() throws AnalysisException {
+        // Partition 1 ('hello') cannot be converted to INT, so it is kept. Its rows have not been checked, so the
+        // predicate must stay in noEvalConjuncts; external scans only evaluate those at runtime.
+        stringColumn = new ColumnRefOperator(3, VarcharType.VARCHAR, "s", true);
+        CastOperator castToInt = new CastOperator(IntegerType.INT, stringColumn);
+        ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, castToInt, ConstantOperator.createInt(1));
+        ScalarOperator in = new InPredicateOperator(castToInt, ConstantOperator.createInt(3),
+                ConstantOperator.createInt(4));
+        ScalarOperator plain = new BinaryPredicateOperator(BinaryType.EQ, stringColumn,
+                ConstantOperator.createVarchar("3"));
+        ScalarOperator and = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.AND, eq,
+                new BinaryPredicateOperator(BinaryType.EQ, stringColumn, ConstantOperator.createVarchar("1")));
+        ScalarOperator or = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR, eq, plain);
+
+        Map<ScalarOperator, Set<Long>> expected = new LinkedHashMap<>();
+        expected.put(eq, Set.of(1L, 2L));
+        expected.put(in, Set.of(1L, 3L));
+        expected.put(and, Set.of(2L));
+        expected.put(or, Set.of(1L, 2L, 3L));
+        for (Map.Entry<ScalarOperator, Set<Long>> entry : expected.entrySet()) {
+            ListPartitionPruner pruner = uncastablePruner(entry.getKey());
+            Assertions.assertEquals(entry.getValue(), new HashSet<>(pruner.prune()), entry.getKey().toString());
+            Assertions.assertEquals(List.of(entry.getKey()), pruner.getNoEvalConjuncts(), entry.getKey().toString());
+        }
+
+        // Without a CAST every partition value is compared exactly; nothing is left for execution.
+        ListPartitionPruner plainPruner = uncastablePruner(plain);
+        Assertions.assertEquals(List.of(3L), plainPruner.prune());
+        Assertions.assertTrue(plainPruner.getNoEvalConjuncts().isEmpty());
+    }
+
+    private ListPartitionPruner uncastablePruner(ScalarOperator predicate) {
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> values = new ConcurrentSkipListMap<>();
+        values.put(new StringLiteral("hello"), Sets.newHashSet(1L));
+        values.put(new StringLiteral("1"), Sets.newHashSet(2L));
+        values.put(new StringLiteral("3"), Sets.newHashSet(3L));
+        return new ListPartitionPruner(Map.of(stringColumn, values), Map.of(stringColumn, Set.of()),
+                List.of(predicate), null);
+    }
+
+    @Test
+    public void testEmptyConjunctsOrPartitionColumns() throws AnalysisException {
+        conjuncts.clear();
+        Assertions.assertEquals(null, pruner.prune());
+        columnToPartitionValuesMap.clear();
+        columnToNullPartitions.clear();
+        Assertions.assertEquals(null, pruner.prune());
+    }
+
+    @Test
+    public void testBinaryPredicate() throws AnalysisException {
+        // date_col = "2021-01-01"
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.EQ, dateColumn,
+                ConstantOperator.createDate(LocalDateTime.of(2021, 1, 1, 0, 0, 0))));
+        Assertions.assertEquals(Lists.newArrayList(0L, 1L, 2L), pruner.prune());
+        // date_col < "2021-01-02"
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.LT, dateColumn,
+                ConstantOperator.createDate(LocalDateTime.of(2021, 1, 2, 0, 0, 0))));
+        Assertions.assertEquals(Lists.newArrayList(0L, 1L, 2L), pruner.prune());
+        // date_col >= "2021-01-03" and date_col <= "2021-01-03"
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.GE, dateColumn,
+                ConstantOperator.createDate(LocalDateTime.of(2021, 1, 3, 0, 0, 0))));
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.LE, dateColumn,
+                ConstantOperator.createDate(LocalDateTime.of(2021, 1, 3, 0, 0, 0))));
+        Assertions.assertEquals(Lists.newArrayList(6L, 7L, 8L), pruner.prune());
+        // date_col > "2021-01-03"
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.GT, dateColumn,
+                ConstantOperator.createDate(LocalDateTime.of(2021, 1, 3, 0, 0, 0))));
+        Assertions.assertEquals(Lists.newArrayList(), pruner.prune());
+        // date_col <= "2020-12-31"
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.LE, dateColumn,
+                ConstantOperator.createDate(LocalDateTime.of(2020, 12, 31, 0, 0, 0))));
+        Assertions.assertEquals(Lists.newArrayList(), pruner.prune());
+
+        // int_col = 0
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.EQ, intColumn,
+                ConstantOperator.createInt(0)));
+        Assertions.assertEquals(Lists.newArrayList(0L, 3L, 6L), pruner.prune());
+        // int_col >= 1
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.GE, intColumn,
+                ConstantOperator.createInt(1)));
+        Assertions.assertEquals(Lists.newArrayList(1L, 2L, 4L, 5L, 7L, 8L), pruner.prune());
+        // int_col < 0
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.LT, intColumn,
+                ConstantOperator.createInt(0)));
+        Assertions.assertEquals(Lists.newArrayList(), pruner.prune());
+        // int_col >= 4
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.GE, intColumn,
+                ConstantOperator.createInt(4)));
+        Assertions.assertEquals(Lists.newArrayList(), pruner.prune());
+
+        // date_col >= "2021-01-02" and int_col < 2
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.GE, dateColumn,
+                ConstantOperator.createDate(LocalDateTime.of(2021, 1, 2, 0, 0, 0))));
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.LT, intColumn,
+                ConstantOperator.createInt(2)));
+        Assertions.assertEquals(Lists.newArrayList(3L, 4L, 6L, 7L), pruner.prune());
+    }
+
+    @Test
+    public void testExternalTableBinaryPredicate() throws AnalysisException {
+        // string_col=2021-01-01   1
+        // string_col=2021-01-02   2
+        // string_col=2021-01-03   3
+        // string_col=2021-01-04   4
+
+        ColumnRefOperator stringColumn = new ColumnRefOperator(1, StringType.STRING, "string_col", true);
+
+        // column -> partition values
+        Map<ColumnRefOperator, ConcurrentNavigableMap<LiteralExpr, Set<Long>>> columnToPartitionValuesMap =
+                Maps.newHashMap();
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> stringPartitionValuesMap = new ConcurrentSkipListMap<>();
+        columnToPartitionValuesMap.put(stringColumn, stringPartitionValuesMap);
+        stringPartitionValuesMap.put(new StringLiteral("2021-01-01"), Sets.newHashSet(1L));
+        stringPartitionValuesMap.put(new StringLiteral("2021-01-02"), Sets.newHashSet(2L));
+        stringPartitionValuesMap.put(new StringLiteral("2021-01-03"), Sets.newHashSet(3L));
+        stringPartitionValuesMap.put(new StringLiteral("2021-01-04"), Sets.newHashSet(4L));
+
+        Map<ColumnRefOperator, Set<Long>> columnToNullPartitions = Maps.newHashMap();
+        columnToNullPartitions.put(stringColumn, Sets.newHashSet(9L));
+
+        List<ScalarOperator> conjuncts = Lists.newArrayList();
+        ListPartitionPruner pruner =
+                new ListPartitionPruner(columnToPartitionValuesMap, columnToNullPartitions, conjuncts, null);
+        conjuncts.clear();
+        conjuncts.add(
+                new BinaryPredicateOperator(BinaryType.EQ, stringColumn, ConstantOperator.createVarchar("2021-01-02")));
+        Assertions.assertEquals(Lists.newArrayList(2L), pruner.prune());
+
+        conjuncts.clear();
+        conjuncts.add(
+                new BinaryPredicateOperator(BinaryType.GE, stringColumn, ConstantOperator.createVarchar("2021-01-02")));
+        Assertions.assertEquals(Lists.newArrayList(2L, 3L, 4L), pruner.prune());
+
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.LT, new CastOperator(DateType.DATE, stringColumn),
+                ConstantOperator.createDate(LocalDateTime.of(2021, 1, 3, 0, 0, 0))));
+        Assertions.assertEquals(Lists.newArrayList(1L, 2L), pruner.prune());
+
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.GE, new CastOperator(DateType.DATE, stringColumn),
+                ConstantOperator.createDate(LocalDateTime.of(2021, 1, 4, 0, 0, 0))));
+        Assertions.assertEquals(Lists.newArrayList(4L), pruner.prune());
+
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.EQ, new CastOperator(DateType.DATE, stringColumn),
+                ConstantOperator.createDate(LocalDateTime.of(2021, 1, 1, 0, 0, 0))));
+        Assertions.assertEquals(Lists.newArrayList(1L), pruner.prune());
+    }
+
+    @Test
+    public void testExternalTableBinaryPredicate2() throws AnalysisException {
+        // string_col=01   1
+        // string_col=02   2
+        // string_col=03   3
+        // string_col=1   4
+        // string_col=10   5
+        // string_col=11   6
+        // string_col=12   7
+        // string_col=21   8
+
+        ColumnRefOperator stringColumn = new ColumnRefOperator(1, StringType.STRING, "string_col", true);
+
+        // column -> partition values
+        Map<ColumnRefOperator, ConcurrentNavigableMap<LiteralExpr, Set<Long>>> columnToPartitionValuesMap =
+                Maps.newConcurrentMap();
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> stringPartitionValuesMap = new ConcurrentSkipListMap<>();
+        columnToPartitionValuesMap.put(stringColumn, stringPartitionValuesMap);
+        stringPartitionValuesMap.put(new StringLiteral("01"), Sets.newHashSet(1L));
+        stringPartitionValuesMap.put(new StringLiteral("02"), Sets.newHashSet(2L));
+        stringPartitionValuesMap.put(new StringLiteral("03"), Sets.newHashSet(3L));
+        stringPartitionValuesMap.put(new StringLiteral("1"), Sets.newHashSet(4L));
+        stringPartitionValuesMap.put(new StringLiteral("10"), Sets.newHashSet(5L));
+        stringPartitionValuesMap.put(new StringLiteral("11"), Sets.newHashSet(6L));
+        stringPartitionValuesMap.put(new StringLiteral("12"), Sets.newHashSet(7L));
+        stringPartitionValuesMap.put(new StringLiteral("21"), Sets.newHashSet(8L));
+
+        Map<ColumnRefOperator, Set<Long>> columnToNullPartitions = Maps.newHashMap();
+        columnToNullPartitions.put(stringColumn, Sets.newHashSet(9L));
+
+        List<ScalarOperator> conjuncts = Lists.newArrayList();
+        ListPartitionPruner pruner =
+                new ListPartitionPruner(columnToPartitionValuesMap, columnToNullPartitions, conjuncts, null);
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.EQ, stringColumn, ConstantOperator.createVarchar("01")));
+        Assertions.assertEquals(Lists.newArrayList(1L), pruner.prune());
+
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.EQ, stringColumn, ConstantOperator.createVarchar("1")));
+        Assertions.assertEquals(Lists.newArrayList(4L), pruner.prune());
+
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.GE, stringColumn, ConstantOperator.createVarchar("03")));
+        Assertions.assertEquals(Lists.newArrayList(3L, 4L, 5L, 6L, 7L, 8L), pruner.prune());
+
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.LT, stringColumn, ConstantOperator.createVarchar("03")));
+        Assertions.assertEquals(Lists.newArrayList(1L, 2L), pruner.prune());
+
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.EQ, new CastOperator(IntegerType.INT, stringColumn),
+                ConstantOperator.createInt(1)));
+        Assertions.assertEquals(Lists.newArrayList(1L, 4L), pruner.prune());
+
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.GT, new CastOperator(IntegerType.INT, stringColumn),
+                ConstantOperator.createInt(3)));
+        Assertions.assertEquals(Lists.newArrayList(5L, 6L, 7L, 8L), pruner.prune());
+
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.LT, new CastOperator(IntegerType.INT, stringColumn),
+                ConstantOperator.createInt(3)));
+        Assertions.assertEquals(Lists.newArrayList(1L, 2L, 4L), pruner.prune());
+    }
+
+    @Test
+    public void testExternalTableBinaryPredicate3() throws AnalysisException {
+        // int_col=1   1
+        // int_col=2   2
+        // int_col=3   3
+        // int_col=10   4
+        // int_col=11   5
+        // int_col=12   6
+        // int_col=20   7
+        // int_col=21   8
+
+        ColumnRefOperator intColumn = new ColumnRefOperator(1, IntegerType.INT, "int_col", true);
+
+        // column -> partition values
+        Map<ColumnRefOperator, ConcurrentNavigableMap<LiteralExpr, Set<Long>>> columnToPartitionValuesMap =
+                Maps.newHashMap();
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> intPartitionValuesMap = new ConcurrentSkipListMap<>();
+        columnToPartitionValuesMap.put(intColumn, intPartitionValuesMap);
+        intPartitionValuesMap.put(new IntLiteral(1), Sets.newHashSet(1L));
+        intPartitionValuesMap.put(new IntLiteral(2), Sets.newHashSet(2L));
+        intPartitionValuesMap.put(new IntLiteral(3), Sets.newHashSet(3L));
+        intPartitionValuesMap.put(new IntLiteral(10), Sets.newHashSet(4L));
+        intPartitionValuesMap.put(new IntLiteral(11), Sets.newHashSet(5L));
+        intPartitionValuesMap.put(new IntLiteral(12), Sets.newHashSet(6L));
+        intPartitionValuesMap.put(new IntLiteral(20), Sets.newHashSet(7L));
+        intPartitionValuesMap.put(new IntLiteral(21), Sets.newHashSet(8L));
+
+        Map<ColumnRefOperator, Set<Long>> columnToNullPartitions = Maps.newHashMap();
+        columnToNullPartitions.put(intColumn, Sets.newHashSet(9L));
+
+        List<ScalarOperator> conjuncts = Lists.newArrayList();
+        ListPartitionPruner pruner =
+                new ListPartitionPruner(columnToPartitionValuesMap, columnToNullPartitions, conjuncts, null);
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.EQ, intColumn, ConstantOperator.createInt(1)));
+        Assertions.assertEquals(Lists.newArrayList(1L), pruner.prune());
+
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.GE, intColumn, ConstantOperator.createInt(3)));
+        Assertions.assertEquals(Lists.newArrayList(3L, 4L, 5L, 6L, 7L, 8L), pruner.prune());
+
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.LT, intColumn, ConstantOperator.createInt(3)));
+        Assertions.assertEquals(Lists.newArrayList(1L, 2L), pruner.prune());
+
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.EQ, new CastOperator(StringType.STRING, intColumn),
+                ConstantOperator.createVarchar("1")));
+        Assertions.assertEquals(Lists.newArrayList(1L), pruner.prune());
+
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.GT, new CastOperator(StringType.STRING, intColumn),
+                ConstantOperator.createVarchar("3")));
+        Assertions.assertEquals(Lists.newArrayList(), pruner.prune());
+
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.LT, new CastOperator(StringType.STRING, intColumn),
+                ConstantOperator.createVarchar("2")));
+        Assertions.assertEquals(Lists.newArrayList(1L, 4L, 5L, 6L), pruner.prune());
+    }
+
+    @Test
+    public void testExternalTableBinaryPredicate4() throws AnalysisException {
+        // int_col=20210101   1
+        // int_col=20210102   2
+        // int_col=20210103   3
+        // int_col=20210104   4
+
+        ColumnRefOperator intColumn = new ColumnRefOperator(1, IntegerType.INT, "int_col", true);
+
+        // column -> partition values
+        Map<ColumnRefOperator, ConcurrentNavigableMap<LiteralExpr, Set<Long>>> columnToPartitionValuesMap =
+                Maps.newHashMap();
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> intPartitionValuesMap = new ConcurrentSkipListMap<>();
+        columnToPartitionValuesMap.put(intColumn, intPartitionValuesMap);
+        intPartitionValuesMap.put(new IntLiteral(20210101), Sets.newHashSet(1L));
+        intPartitionValuesMap.put(new IntLiteral(20210102), Sets.newHashSet(2L));
+        intPartitionValuesMap.put(new IntLiteral(20210103), Sets.newHashSet(3L));
+        intPartitionValuesMap.put(new IntLiteral(20210104), Sets.newHashSet(4L));
+
+        Map<ColumnRefOperator, Set<Long>> columnToNullPartitions = Maps.newHashMap();
+        columnToNullPartitions.put(intColumn, Sets.newHashSet(9L));
+
+        List<ScalarOperator> conjuncts = Lists.newArrayList();
+        ListPartitionPruner pruner =
+                new ListPartitionPruner(columnToPartitionValuesMap, columnToNullPartitions, conjuncts, null);
+
+        conjuncts.clear();
+        conjuncts.add(
+                new BinaryPredicateOperator(BinaryType.EQ, intColumn,
+                        new CastOperator(IntegerType.INT, ConstantOperator.createDate(
+                                LocalDateTime.of(2021, 1, 2, 0, 0, 0)))));
+        Assertions.assertEquals(Lists.newArrayList(2L), pruner.prune());
+
+        conjuncts.clear();
+        conjuncts.add(
+                new BinaryPredicateOperator(BinaryType.GE, intColumn,
+                        new CastOperator(IntegerType.INT, ConstantOperator.createDate(
+                                LocalDateTime.of(2021, 1, 2, 0, 0, 0)))));
+        Assertions.assertEquals(Lists.newArrayList(2L, 3L, 4L), pruner.prune());
+
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.LT, intColumn,
+                new CastOperator(IntegerType.INT, ConstantOperator.createDate(
+                        LocalDateTime.of(2021, 1, 2, 0, 0, 0)))));
+        Assertions.assertEquals(Lists.newArrayList(1L), pruner.prune());
+
+        conjuncts.clear();
+        conjuncts.add(
+                new BinaryPredicateOperator(BinaryType.EQ, new CastOperator(FloatType.DOUBLE, intColumn),
+                        new CastOperator(FloatType.DOUBLE, ConstantOperator.createDate(
+                                LocalDateTime.of(2021, 1, 2, 0, 0, 0)))));
+        Assertions.assertEquals(Lists.newArrayList(2L), pruner.prune());
+
+        conjuncts.clear();
+        conjuncts.add(
+                new BinaryPredicateOperator(BinaryType.GE, new CastOperator(FloatType.DOUBLE, intColumn),
+                        new CastOperator(FloatType.DOUBLE, ConstantOperator.createDate(
+                                LocalDateTime.of(2021, 1, 2, 0, 0, 0)))));
+        Assertions.assertEquals(Lists.newArrayList(2L, 3L, 4L), pruner.prune());
+
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.LT, new CastOperator(FloatType.DOUBLE, intColumn),
+                new CastOperator(FloatType.DOUBLE, ConstantOperator.createDate(
+                        LocalDateTime.of(2021, 1, 2, 0, 0, 0)))));
+        Assertions.assertEquals(Lists.newArrayList(1L), pruner.prune());
+    }
+
+    @Test
+    public void testExternalTableBinaryPredicateWithException() throws AnalysisException {
+        // string_col="01"   1
+        // string_col="02"  2
+        // string_col="03"   3
+
+        ColumnRefOperator stringColumn = new ColumnRefOperator(1, StringType.STRING, "string_col", true);
+
+        // column -> partition values
+        Map<ColumnRefOperator, ConcurrentNavigableMap<LiteralExpr, Set<Long>>> columnToPartitionValuesMap =
+                Maps.newConcurrentMap();
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> stringPartitionValuesMap = new ConcurrentSkipListMap<>();
+        columnToPartitionValuesMap.put(stringColumn, stringPartitionValuesMap);
+        stringPartitionValuesMap.put(new StringLiteral("01"), Sets.newHashSet(1L));
+        stringPartitionValuesMap.put(new StringLiteral("02"), Sets.newHashSet(2L));
+        stringPartitionValuesMap.put(new StringLiteral("03"), Sets.newHashSet(3L));
+
+        Map<ColumnRefOperator, Set<Long>> columnToNullPartitions = Maps.newHashMap();
+        columnToNullPartitions.put(stringColumn, Sets.newHashSet(9L));
+
+        List<ScalarOperator> conjuncts = Lists.newArrayList();
+        ListPartitionPruner pruner =
+                new ListPartitionPruner(columnToPartitionValuesMap, columnToNullPartitions, conjuncts, null);
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.EQ, new CastOperator(IntegerType.INT, stringColumn),
+                new CastOperator(IntegerType.INT, ConstantOperator.createVarchar("1.23"))));
+        Assertions.assertNull(pruner.prune());
+    }
+
+    @Test
+    public void testStringCastInPredicate() throws AnalysisException {
+        // string_col="1"   1
+        // string_col="2"  2
+        // string_col="3"   3
+
+        ColumnRefOperator stringColumn = new ColumnRefOperator(1, StringType.STRING, "string_col", true);
+
+        // column -> partition values
+        Map<ColumnRefOperator, ConcurrentNavigableMap<LiteralExpr, Set<Long>>> columnToPartitionValuesMap =
+                Maps.newConcurrentMap();
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> stringPartitionValuesMap = new ConcurrentSkipListMap<>();
+        columnToPartitionValuesMap.put(stringColumn, stringPartitionValuesMap);
+        stringPartitionValuesMap.put(new StringLiteral("1"), Sets.newHashSet(1L));
+        stringPartitionValuesMap.put(new StringLiteral("2"), Sets.newHashSet(2L));
+        stringPartitionValuesMap.put(new StringLiteral("3"), Sets.newHashSet(3L));
+
+        Map<ColumnRefOperator, Set<Long>> columnToNullPartitions = Maps.newHashMap();
+        columnToNullPartitions.put(stringColumn, Sets.newHashSet(9L));
+
+        List<ScalarOperator> conjuncts = Lists.newArrayList();
+        ListPartitionPruner pruner =
+                new ListPartitionPruner(columnToPartitionValuesMap, columnToNullPartitions, conjuncts, null);
+        conjuncts.clear();
+        conjuncts.add(new InPredicateOperator(new CastOperator(IntegerType.INT, stringColumn),
+                ConstantOperator.createInt(2),
+                ConstantOperator.createInt(3)));
+        Assertions.assertEquals(2, pruner.prune().size());
+    }
+
+    @Test
+    public void testSpecifyPartition() throws AnalysisException {
+        // 2 partition columns
+        // int_col1=0/int_col2=10    0
+        // int_col1=0/int_col2=11    1
+        // int_col1=1/int_col2=10    2
+        intColumn = new ColumnRefOperator(2, IntegerType.INT, "int_col", true);
+        ColumnRefOperator intCol1 = new ColumnRefOperator(3, IntegerType.INT, "int_col1", true);
+        ColumnRefOperator intCol2 = new ColumnRefOperator(4, IntegerType.INT, "int_col2", true);
+
+        // column -> partition values
+        columnToPartitionValuesMap = Maps.newHashMap();
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> intPartitionValuesMap1 = new ConcurrentSkipListMap<>();
+        columnToPartitionValuesMap.put(intCol1, intPartitionValuesMap1);
+        intPartitionValuesMap1.put(new IntLiteral(0, IntegerType.INT), Sets.newHashSet(0L, 1L));
+        intPartitionValuesMap1.put(new IntLiteral(1, IntegerType.INT), Sets.newHashSet(2L));
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> intPartitionValuesMap2 = new ConcurrentSkipListMap<>();
+        columnToPartitionValuesMap.put(intCol2, intPartitionValuesMap2);
+        intPartitionValuesMap2.put(new IntLiteral(10, IntegerType.INT), Sets.newHashSet(0L, 2L));
+        intPartitionValuesMap2.put(new IntLiteral(11, IntegerType.INT), Sets.newHashSet(1L));
+
+        // column -> null partitions
+        columnToNullPartitions = Maps.newHashMap();
+        columnToNullPartitions.put(intCol1, Sets.newHashSet());
+        columnToNullPartitions.put(intCol2, Sets.newHashSet());
+
+        List<Long> specifyPartition = Lists.newArrayList(2L);
+        conjuncts = Lists.newArrayList();
+        pruner = new ListPartitionPruner(columnToPartitionValuesMap, columnToNullPartitions, conjuncts,
+                specifyPartition);
+        List<Long> prune = pruner.prune();
+        Assertions.assertNotNull(prune);
+        Assertions.assertEquals(prune.get(0), (Long) 2L);
+    }
+
+    @Test
+    public void testComplexBinaryPredicate() throws AnalysisException {
+        // 2 partition columns
+        // int_col1=0/int_col2=10    0
+        // int_col1=0/int_col2=11    1
+        // int_col1=1/int_col2=10    2
+        intColumn = new ColumnRefOperator(2, IntegerType.INT, "int_col", true);
+        ColumnRefOperator intCol1 = new ColumnRefOperator(3, IntegerType.INT, "int_col1", true);
+        ColumnRefOperator intCol2 = new ColumnRefOperator(4, IntegerType.INT, "int_col2", true);
+        ColumnRefOperator intColNotPart = new ColumnRefOperator(5, IntegerType.INT, "int_col_not_part", true);
+
+        // column -> partition values
+        columnToPartitionValuesMap = Maps.newHashMap();
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> intPartitionValuesMap1 = new ConcurrentSkipListMap<>();
+        columnToPartitionValuesMap.put(intCol1, intPartitionValuesMap1);
+        intPartitionValuesMap1.put(new IntLiteral(0, IntegerType.INT), Sets.newHashSet(0L, 1L));
+        intPartitionValuesMap1.put(new IntLiteral(1, IntegerType.INT), Sets.newHashSet(2L));
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> intPartitionValuesMap2 = new ConcurrentSkipListMap<>();
+        columnToPartitionValuesMap.put(intCol2, intPartitionValuesMap2);
+        intPartitionValuesMap2.put(new IntLiteral(10, IntegerType.INT), Sets.newHashSet(0L, 2L));
+        intPartitionValuesMap2.put(new IntLiteral(11, IntegerType.INT), Sets.newHashSet(1L));
+
+        // column -> null partitions
+        columnToNullPartitions = Maps.newHashMap();
+        columnToNullPartitions.put(intCol1, Sets.newHashSet());
+        columnToNullPartitions.put(intCol2, Sets.newHashSet());
+
+        conjuncts = Lists.newArrayList();
+        pruner = new ListPartitionPruner(columnToPartitionValuesMap, columnToNullPartitions, conjuncts, null);
+
+        // int_col1 + int_col2 = 10
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(
+                BinaryType.EQ,
+                new CallOperator("add", IntegerType.BIGINT, Lists.newArrayList(intCol1, intCol2)),
+                ConstantOperator.createInt(10)));
+        Assertions.assertEquals(null, pruner.prune());
+        // check not eval conjuncts
+        List<ScalarOperator> notEvalConjuncts = pruner.getNoEvalConjuncts();
+        Assertions.assertEquals(1, notEvalConjuncts.size());
+        Assertions.assertEquals(conjuncts.get(0), notEvalConjuncts.get(0));
+
+        // int_col2 + 1 = 11
+        conjuncts.clear();
+        notEvalConjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(
+                BinaryType.EQ,
+                new CallOperator("add", IntegerType.BIGINT, Lists.newArrayList(intCol2, ConstantOperator.createInt(1))),
+                ConstantOperator.createInt(11)));
+        Assertions.assertEquals(null, pruner.prune());
+        // check not eval conjuncts
+        notEvalConjuncts = pruner.getNoEvalConjuncts();
+        Assertions.assertEquals(1, notEvalConjuncts.size());
+        Assertions.assertEquals(conjuncts.get(0), notEvalConjuncts.get(0));
+
+        // int_col2 = 10 and int_col_not_part = 0
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.EQ,
+                Lists.newArrayList(intCol2, ConstantOperator.createInt(10))));
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.EQ, intColNotPart,
+                ConstantOperator.createInt(0)));
+        Assertions.assertEquals(Lists.newArrayList(0L, 2L), pruner.prune());
+    }
+
+    @Test
+    public void testInPredicate() throws AnalysisException {
+        // date_col in ("2021-01-01")
+        conjuncts.clear();
+        conjuncts.add(new InPredicateOperator(dateColumn,
+                ConstantOperator.createDate(LocalDateTime.of(2021, 1, 1, 0, 0, 0))));
+        Assertions.assertEquals(Lists.newArrayList(0L, 1L, 2L), pruner.prune());
+        // date_col in ("2021-01-02", "2021-01-03")
+        conjuncts.clear();
+        conjuncts.add(new InPredicateOperator(dateColumn,
+                ConstantOperator.createDate(LocalDateTime.of(2021, 1, 2, 0, 0, 0)),
+                ConstantOperator.createDate(LocalDateTime.of(2021, 1, 3, 0, 0, 0))));
+        Assertions.assertEquals(Lists.newArrayList(3L, 4L, 5L, 6L, 7L, 8L), pruner.prune());
+        // date_col in ("2021-01-03", "2021-01-04")
+        conjuncts.clear();
+        conjuncts.add(new InPredicateOperator(false, Lists.newArrayList(dateColumn,
+                ConstantOperator.createDate(LocalDateTime.of(2021, 1, 3, 0, 0, 0)),
+                ConstantOperator.createDate(LocalDateTime.of(2021, 1, 4, 0, 0, 0)))));
+        Assertions.assertEquals(Lists.newArrayList(6L, 7L, 8L), pruner.prune());
+        // date_col in ("2021-01-04")
+        conjuncts.clear();
+        conjuncts.add(new InPredicateOperator(false, Lists.newArrayList(dateColumn,
+                ConstantOperator.createDate(LocalDateTime.of(2021, 1, 4, 0, 0, 0)))));
+        Assertions.assertEquals(Lists.newArrayList(), pruner.prune());
+
+        // int_col in (0)
+        conjuncts.clear();
+        conjuncts.add(new InPredicateOperator(false, Lists.newArrayList(intColumn, ConstantOperator.createInt(0))));
+        Assertions.assertEquals(Lists.newArrayList(0L, 3L, 6L), pruner.prune());
+        // int_col in (1, 2)
+        conjuncts.clear();
+        conjuncts.add(new InPredicateOperator(false,
+                Lists.newArrayList(intColumn, ConstantOperator.createInt(1), ConstantOperator.createInt(2))));
+        Assertions.assertEquals(Lists.newArrayList(1L, 2L, 4L, 5L, 7L, 8L), pruner.prune());
+        // int_col not in (1, 2)
+        conjuncts.clear();
+        conjuncts.add(new InPredicateOperator(true,
+                Lists.newArrayList(intColumn, ConstantOperator.createInt(1), ConstantOperator.createInt(2))));
+        Assertions.assertEquals(Lists.newArrayList(0L, 3L, 6L), pruner.prune());
+    }
+
+    @Test
+    public void testNullRejectingPredicatesKeepMixedNullPartition() throws AnalysisException {
+        // city=beijing,null   0   (multi-value partition that merely contains NULL)
+        // city=shanghai       1
+        // city=null           2   (NULL-only partition)
+        ColumnRefOperator city = new ColumnRefOperator(1, VarcharType.VARCHAR, "city", true);
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> cityValues = new ConcurrentSkipListMap<>();
+        cityValues.put(new StringLiteral("beijing"), Sets.newHashSet(0L));
+        cityValues.put(new StringLiteral("shanghai"), Sets.newHashSet(1L));
+        Map<ColumnRefOperator, ConcurrentNavigableMap<LiteralExpr, Set<Long>>> valuesMap = Maps.newHashMap();
+        valuesMap.put(city, cityValues);
+        Map<ColumnRefOperator, Set<Long>> nullPartitions = Maps.newHashMap();
+        nullPartitions.put(city, Sets.newHashSet(0L, 2L));
+        ListPartitionInfo listPartitionInfo = new ListPartitionInfo();
+        listPartitionInfo.setValues(0L, Lists.newArrayList("beijing", "NULL"));
+        listPartitionInfo.setValues(1L, Lists.newArrayList("shanghai"));
+        listPartitionInfo.setValues(2L, Lists.newArrayList("NULL"));
+        List<ScalarOperator> predicates = Lists.newArrayList();
+        ListPartitionPruner mixedPruner =
+                new ListPartitionPruner(valuesMap, nullPartitions, predicates, null, listPartitionInfo);
+
+        // city is not null: only the NULL-only partition can go, the mixed one still holds beijing rows.
+        predicates.add(new IsNullPredicateOperator(true, city));
+        Assertions.assertEquals(Lists.newArrayList(0L, 1L), sorted(mixedPruner.prune()));
+
+        // city is null: both partitions holding NULL stay.
+        predicates.clear();
+        predicates.add(new IsNullPredicateOperator(false, city));
+        Assertions.assertEquals(Lists.newArrayList(0L, 2L), sorted(mixedPruner.prune()));
+
+        // city != 'shanghai': drops the single-value shanghai partition and the NULL-only one.
+        predicates.clear();
+        predicates.add(new BinaryPredicateOperator(BinaryType.NE, city, ConstantOperator.createVarchar("shanghai")));
+        Assertions.assertEquals(Lists.newArrayList(0L), sorted(mixedPruner.prune()));
+
+        // city not in ('shanghai'): same shape as !=.
+        predicates.clear();
+        predicates.add(new InPredicateOperator(true, city, ConstantOperator.createVarchar("shanghai")));
+        Assertions.assertEquals(Lists.newArrayList(0L), sorted(mixedPruner.prune()));
+    }
+
+    private static List<Long> sorted(List<Long> partitions) {
+        List<Long> copy = Lists.newArrayList(partitions);
+        copy.sort(null);
+        return copy;
+    }
+
+    @Test
+    public void testIsNullPredicate() throws AnalysisException {
+        List<Long> notNullPartitions = Lists.newArrayList(0L, 1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L);
+
+        // date_col is null
+        conjuncts.clear();
+        conjuncts.add(new IsNullPredicateOperator(false, dateColumn));
+        Assertions.assertEquals(Lists.newArrayList(9L), pruner.prune());
+
+        // date_col is not null
+        conjuncts.clear();
+        conjuncts.add(new IsNullPredicateOperator(true, dateColumn));
+        Assertions.assertEquals(notNullPartitions, pruner.prune());
+
+        // int_col is null
+        conjuncts.clear();
+        conjuncts.add(new IsNullPredicateOperator(false, intColumn));
+        Assertions.assertEquals(Lists.newArrayList(9L), pruner.prune());
+
+        // int_col is not null
+        conjuncts.clear();
+        conjuncts.add(new IsNullPredicateOperator(true, intColumn));
+        Assertions.assertEquals(notNullPartitions, pruner.prune());
+    }
+
+    @Test
+    public void testCompoundPredicate() throws AnalysisException {
+        // date_col = "2021-01-01" or int_col = 2
+        conjuncts.clear();
+        conjuncts.add(new CompoundPredicateOperator(
+                CompoundPredicateOperator.CompoundType.OR,
+                new BinaryPredicateOperator(BinaryType.EQ, dateColumn,
+                        ConstantOperator.createDate(LocalDateTime.of(2021, 1, 1, 0, 0, 0))),
+                new BinaryPredicateOperator(BinaryType.EQ, intColumn,
+                        ConstantOperator.createInt(2))));
+        Assertions.assertEquals(Lists.newArrayList(0L, 1L, 2L, 5L, 8L), pruner.prune());
+
+        // date_col > "2021-01-02" or int_col is null
+        conjuncts.clear();
+        conjuncts.add(new CompoundPredicateOperator(
+                CompoundPredicateOperator.CompoundType.OR,
+                new BinaryPredicateOperator(BinaryType.GT, dateColumn,
+                        ConstantOperator.createDate(LocalDateTime.of(2021, 1, 2, 0, 0, 0))),
+                new IsNullPredicateOperator(false, intColumn)));
+        Assertions.assertEquals(Lists.newArrayList(6L, 7L, 8L, 9L), pruner.prune());
+
+        // date_col < "2021-01-02" or (int_col is null or int_col in (0))
+        conjuncts.clear();
+        conjuncts.add(new CompoundPredicateOperator(
+                CompoundPredicateOperator.CompoundType.OR,
+                new BinaryPredicateOperator(BinaryType.LT, dateColumn,
+                        ConstantOperator.createDate(LocalDateTime.of(2021, 1, 2, 0, 0, 0))),
+                new CompoundPredicateOperator(
+                        CompoundPredicateOperator.CompoundType.OR,
+                        new IsNullPredicateOperator(false, intColumn),
+                        new InPredicateOperator(false, Lists.newArrayList(intColumn, ConstantOperator.createInt(0)))
+                )));
+        Assertions.assertEquals(Lists.newArrayList(0L, 1L, 2L, 3L, 6L, 9L), pruner.prune());
+
+        // date_col != "2021-01-02" and int_col is not null
+        conjuncts.clear();
+        conjuncts.add(new CompoundPredicateOperator(
+                CompoundPredicateOperator.CompoundType.AND,
+                new BinaryPredicateOperator(BinaryType.NE, dateColumn,
+                        ConstantOperator.createDate(LocalDateTime.of(2021, 1, 2, 0, 0, 0))),
+                new IsNullPredicateOperator(true, intColumn)));
+        Assertions.assertEquals(Lists.newArrayList(0L, 1L, 2L, 6L, 7L, 8L), pruner.prune());
+    }
+
+    @Test
+    public void testGetEffectivePartitionPredicate() {
+        Column dateCol = new Column("date_col", DateType.DATE);
+        Column intCol = new Column("int_col", IntegerType.INT);
+
+        Map<Column, ColumnRefOperator> columnMetaToColRefMap = Maps.newHashMap();
+        columnMetaToColRefMap.put(dateCol, dateColumn);
+        columnMetaToColRefMap.put(intCol, intColumn);
+
+        LogicalHiveScanOperator scanOperator = new LogicalHiveScanOperator(new HiveTable(), Maps.newHashMap(),
+                columnMetaToColRefMap, Operator.DEFAULT_LIMIT, null);
+
+        conjuncts.clear();
+        conjuncts.add(new CompoundPredicateOperator(
+                CompoundPredicateOperator.CompoundType.AND,
+                new BinaryPredicateOperator(BinaryType.NE, dateColumn,
+                        ConstantOperator.createDate(LocalDateTime.of(2021, 1, 2, 0, 0, 0))),
+                new IsNullPredicateOperator(true, intColumn)));
+
+        List<Optional<ScalarOperator>> result = OptExternalPartitionPruner.getEffectivePartitionPredicate(scanOperator,
+                ImmutableList.of(dateCol, intCol), Utils.compoundAnd(conjuncts));
+        Assertions.assertEquals(2, result.size());
+    }
+
+    @Test
+    public void testCastTypePredicate() throws AnalysisException {
+        // date_col = "2021-01-01"
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.EQ,
+                new CastOperator(DateType.DATETIME, dateColumn),
+                ConstantOperator.createDatetime(LocalDateTime.of(2021, 1, 1, 0, 0, 0))));
+        Assertions.assertEquals(Lists.newArrayList(0L, 1L, 2L), pruner.prune());
+        // date_col < "2021-01-02"
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.LT,
+                new CastOperator(DateType.DATETIME, dateColumn),
+                ConstantOperator.createDatetime(LocalDateTime.of(2021, 1, 2, 0, 0, 0))));
+        Assertions.assertEquals(Lists.newArrayList(0L, 1L, 2L), pruner.prune());
+        // date_col >= "2021-01-03" and date_col <= "2021-01-03"
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.GE,
+                new CastOperator(DateType.DATETIME, dateColumn),
+                ConstantOperator.createDatetime(LocalDateTime.of(2021, 1, 3, 0, 0, 0))));
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.LE,
+                new CastOperator(DateType.DATETIME, dateColumn),
+                ConstantOperator.createDatetime(LocalDateTime.of(2021, 1, 3, 0, 0, 0))));
+        Assertions.assertEquals(Lists.newArrayList(6L, 7L, 8L), pruner.prune());
+        // date_col > "2021-01-03"
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.GT,
+                new CastOperator(DateType.DATETIME, dateColumn),
+                ConstantOperator.createDatetime(LocalDateTime.of(2021, 1, 3, 0, 0, 0))));
+        Assertions.assertEquals(Lists.newArrayList(), pruner.prune());
+        // date_col <= "2020-12-31"
+        conjuncts.clear();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.LE,
+                new CastOperator(DateType.DATETIME, dateColumn),
+                ConstantOperator.createDatetime(LocalDateTime.of(2020, 12, 31, 0, 0, 0))));
+        Assertions.assertEquals(Lists.newArrayList(), pruner.prune());
+
+        conjuncts.clear();
+        conjuncts.add(new InPredicateOperator(new CastOperator(DateType.DATETIME, dateColumn),
+                ConstantOperator.createDatetime(LocalDateTime.of(2021, 1, 1, 0, 0, 0))));
+        Assertions.assertEquals(Lists.newArrayList(0L, 1L, 2L), pruner.prune());
+        // date_col in ("2021-01-02", "2021-01-03")
+        conjuncts.clear();
+        conjuncts.add(new InPredicateOperator(new CastOperator(DateType.DATETIME, dateColumn),
+                ConstantOperator.createDatetime(LocalDateTime.of(2021, 1, 2, 0, 0, 0)),
+                ConstantOperator.createDatetime(LocalDateTime.of(2021, 1, 3, 0, 0, 0))));
+        Assertions.assertEquals(Lists.newArrayList(3L, 4L, 5L, 6L, 7L, 8L), pruner.prune());
+        // date_col in ("2021-01-03", "2021-01-04")
+        conjuncts.clear();
+        conjuncts.add(new InPredicateOperator(false, Lists.newArrayList(new CastOperator(DateType.DATETIME, dateColumn),
+                ConstantOperator.createDatetime(LocalDateTime.of(2021, 1, 3, 0, 0, 0)),
+                ConstantOperator.createDatetime(LocalDateTime.of(2021, 1, 4, 0, 0, 0)))));
+        Assertions.assertEquals(Lists.newArrayList(6L, 7L, 8L), pruner.prune());
+        // date_col in ("2021-01-04")
+        conjuncts.clear();
+        conjuncts.add(new InPredicateOperator(false, Lists.newArrayList(new CastOperator(DateType.DATETIME, dateColumn),
+                ConstantOperator.createDatetime(LocalDateTime.of(2021, 1, 4, 0, 0, 0)))));
+        Assertions.assertEquals(Lists.newArrayList(), pruner.prune());
+
+    }
+
+    @Test
+    public void testBinaryPredicateWithEmptyPartition() throws AnalysisException {
+        ColumnRefOperator operator = new ColumnRefOperator(5, VarcharType.VARCHAR, "ds", true);
+        columnToPartitionValuesMap = Maps.newHashMap();
+        columnToPartitionValuesMap.put(operator, new ConcurrentSkipListMap<>());
+        columnToNullPartitions = new HashMap<>();
+        columnToNullPartitions.put(operator, new HashSet<>());
+        conjuncts = Lists.newArrayList();
+        conjuncts.add(new BinaryPredicateOperator(BinaryType.GT, intColumn,
+                ConstantOperator.createInt(1000)));
+        pruner = new ListPartitionPruner(columnToPartitionValuesMap, columnToNullPartitions, conjuncts, null);
+        Assertions.assertNull(pruner.prune());
+    }
+
+    @Test
+    public void testInPredicateWithEmptyPartition() throws AnalysisException {
+        ColumnRefOperator operator = new ColumnRefOperator(5, VarcharType.VARCHAR, "ds", true);
+        columnToPartitionValuesMap = Maps.newHashMap();
+        columnToPartitionValuesMap.put(operator, new ConcurrentSkipListMap<>());
+        columnToNullPartitions = new HashMap<>();
+        columnToNullPartitions.put(operator, new HashSet<>());
+        conjuncts = Lists.newArrayList();
+        conjuncts.add(new InPredicateOperator(false,
+                Lists.newArrayList(intColumn, ConstantOperator.createInt(1000), ConstantOperator.createInt(2000))));
+        pruner = new ListPartitionPruner(columnToPartitionValuesMap, columnToNullPartitions, conjuncts, null);
+        Assertions.assertNull(pruner.prune());
+    }
+
+    @Test
+    public void testNormalizePartitionValueMapForHiveDecimalKeys() {
+        // Partition column has DECIMAL(10, 2) type while Hive metastore still reports raw literal strings.
+        ColumnRefOperator decimalColumnRef =
+                new ColumnRefOperator(6, TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL64, 10, 2),
+                        "decimal_col", true);
+        DecimalLiteral literalOne = new DecimalLiteral("1.234");
+        literalOne.setType(decimalColumnRef.getType());
+        DecimalLiteral literalTwo = new DecimalLiteral("1.555");
+        literalTwo.setType(decimalColumnRef.getType());
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> decimalPartitionValues = new ConcurrentSkipListMap<>();
+        decimalPartitionValues.put(literalOne, Sets.newHashSet(1L));
+        decimalPartitionValues.put(literalTwo, Sets.newHashSet(2L));
+        Map<ColumnRefOperator, ConcurrentNavigableMap<LiteralExpr, Set<Long>>> columnToPartitions = Maps.newHashMap();
+        columnToPartitions.put(decimalColumnRef, decimalPartitionValues);
+        Map<ColumnRefOperator, Set<Long>> columnToNulls = Maps.newHashMap();
+        columnToNulls.put(decimalColumnRef, Sets.newHashSet());
+        ListPartitionPruner decimalPruner =
+                new ListPartitionPruner(columnToPartitions, columnToNulls, Lists.newArrayList(), null);
+        Column decimalColumnMeta = new Column("decimal_col", decimalColumnRef.getType());
+        Map<ColumnRefOperator, Column> colRefToColumn = Maps.newHashMap();
+        colRefToColumn.put(decimalColumnRef, decimalColumnMeta);
+        Map<Column, ColumnRefOperator> columnMetaToColRef = Maps.newHashMap();
+        columnMetaToColRef.put(decimalColumnMeta, decimalColumnRef);
+        LogicalHiveScanOperator scanOperator = new LogicalHiveScanOperator(new HiveTable(),
+                colRefToColumn, columnMetaToColRef, Operator.DEFAULT_LIMIT, null);
+        decimalPruner.setScanOperator(scanOperator);
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> normalized =
+                decimalPruner.normalizePartitionValueMap(decimalPartitionValues);
+        Assertions.assertEquals(2, normalized.size());
+        LiteralExpr normalizedKey = normalized.firstKey();
+        Assertions.assertEquals("1.23", normalizedKey.getStringValue());
+        Assertions.assertEquals("1.56", normalized.lastKey().getStringValue());
+        Assertions.assertEquals(Sets.newHashSet(1L), normalized.get(normalizedKey));
+        Assertions.assertEquals(Sets.newHashSet(2L), normalized.get(normalized.lastKey()));
+    }
+}

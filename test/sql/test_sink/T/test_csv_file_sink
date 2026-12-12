@@ -1,0 +1,68 @@
+-- name: testCsvFilesSink1
+
+insert into files (
+	"path" = "${storage_root}/test_sink/testCsvFilesSink1/${uuid0}/",
+    ${storage_props},
+	"format" = "csv",
+	"compression" = "uncompressed",
+	"csv.column_separator" = ",",
+	"csv.row_delimiter" = "\n"
+)
+select 1 as k1, "A" as k2 union select 2 as k1, "B" as k2;
+
+select * from files (
+	"path" = "${storage_root}/test_sink/testCsvFilesSink1/${uuid0}/*",
+    ${storage_props},
+	"format" = "csv",
+	"csv.column_separator" = ",",
+	"csv.row_delimiter" = "\n"
+);
+
+shell: ${storage_cli} rm -rf ${storage_root}/test_sink/testCsvFilesSink1/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+
+-- name: testCsvFilesSink2
+
+insert into files (
+	"path" = "${storage_root}/test_sink/testCsvFilesSink2/${uuid0}/",
+    ${storage_props},
+	"format" = "csv",
+	"compression" = "uncompressed"
+)
+select 1 as k1, "A" as k2 union select 2 as k1, "B" as k2;
+
+select * from files (
+	"path" = "${storage_root}/test_sink/testCsvFilesSink2/${uuid0}/*",
+    ${storage_props},
+	"format" = "csv"
+) order by 1;
+
+shell: ${storage_cli} rm -rf ${storage_root}/test_sink/testCsvFilesSink2/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+
+-- name: testCsvFilesSinkDuplicateColumnNames
+
+insert into files (
+	"path" = "${storage_root}/test_sink/testCsvFilesSinkDuplicateColumnNames/${uuid0}/",
+    ${storage_props},
+	"format" = "csv",
+	"compression" = "uncompressed",
+	"csv.column_separator" = ",",
+	"csv.include_header" = "true",
+	"single" = "true"
+)
+select * from (select l.*, r.* from (select 1 as id, "x" as name) l join (select 1 as id, "y" as name) r on l.id = r.id) t;
+
+select * from files (
+	"path" = "${storage_root}/test_sink/testCsvFilesSinkDuplicateColumnNames/${uuid0}/*",
+    ${storage_props},
+	"format" = "csv",
+	"csv.column_separator" = ","
+) order by 1;
+
+insert into files (
+	"path" = "${storage_root}/test_sink/testCsvFilesSinkDuplicateColumnNames/${uuid0}/parquet/",
+    ${storage_props},
+	"format" = "parquet"
+)
+select l.*, r.* from (select 1 as id, "x" as name) l join (select 1 as id, "y" as name) r on l.id = r.id;
+
+shell: ${storage_cli} rm -rf ${storage_root}/test_sink/testCsvFilesSinkDuplicateColumnNames/${uuid0} >/dev/null || echo "exit 0" >/dev/null

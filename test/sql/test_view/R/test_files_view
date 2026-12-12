@@ -1,0 +1,45 @@
+-- name: test_files_view
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+shell: ${storage_cli} mkdir ${storage_root}/test_files/parquet_format/${uuid0} > /dev/null
+-- result:
+0
+
+-- !result
+shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/basic_type.parquet ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result
+select * from files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
+    "format" = "parquet",
+    ${storage_props});
+-- result:
+0	1	2	3.20	2024-10-01	2024-10-01 12:12:12	a	4.3
+1	11	12	13.20	2024-10-02	2024-10-02 13:13:13	b	14.3
+-- !result
+create view files_view as select * from files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
+    "format" = "parquet",
+    ${storage_props});
+-- result:
+-- !result
+select * from files_view;
+-- result:
+0	1	2	3.20	2024-10-01	2024-10-01 12:12:12	a	4.3
+1	11	12	13.20	2024-10-02	2024-10-02 13:13:13	b	14.3
+-- !result
+function: assert_files_view_masks_credentials("files_view")
+-- result:
+None
+-- !result
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result

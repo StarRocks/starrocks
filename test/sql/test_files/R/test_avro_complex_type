@@ -1,0 +1,41 @@
+-- name: test_avro_complex_type
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+shell: ${storage_cli} mkdir ${storage_root}/test_files/avro_format/${uuid0} > /dev/null
+-- result:
+0
+
+-- !result
+shell: ${storage_cli} cp --force ./sql/test_files/avro_format/complex.avro ${storage_root}/test_files/avro_format/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result
+desc files(
+    "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
+    "format" = "avro",
+    ${storage_props});
+-- result:
+record_field	struct<`id` int(11), `name` varchar(1048576)>	YES
+enum_field	varchar(1048576)	YES
+array_field	array<varchar(1048576)>	YES
+map_field	map<varchar(1048576),int>	YES
+union_field	bigint	YES
+fixed_field	varbinary(16)	YES
+-- !result
+select * from files(
+    "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
+    "format" = "avro",
+    ${storage_props});
+-- result:
+{"id":1,"name":"avro"}	HEARTS	["one","two","three"]	{"a":1,"b":2}	100	abababababababab
+-- !result
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/avro_format/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result

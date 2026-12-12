@@ -1,0 +1,26 @@
+-- name: test_files_schema_partition
+
+create database db_${uuid0};
+use db_${uuid0};
+
+shell: ${storage_cli} mkdir ${storage_root}/test_files/parquet_format/${uuid0}/dt=2026-04-21/region=us/ > /dev/null
+shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/basic_type.parquet ${storage_root}/test_files/parquet_format/${uuid0}/dt=2026-04-21/region=us/ > /dev/null
+
+-- Compatible case: schema columns lead, path columns trail
+select k2, k7, dt, region from files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*/*/*",
+    "format" = "parquet",
+    ${storage_props},
+    "columns_from_path" = "dt,region",
+    "schema" = "k2 BIGINT, k7 VARCHAR(64)")
+order by k2 limit 3;
+
+-- Conflict case: schema declares 'dt' which also comes from path
+select * from files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*/*/*",
+    "format" = "parquet",
+    ${storage_props},
+    "columns_from_path" = "dt,region",
+    "schema" = "dt BIGINT, k7 VARCHAR(64)");
+
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null

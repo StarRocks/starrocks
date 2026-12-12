@@ -1,0 +1,63 @@
+-- name: test_iceberg_sink_decimal
+function: create_catalog("iceberg_sink_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${hive_metastore_uris}", "enable_iceberg_metadata_cache": "false"})
+-- result:
+None
+-- !result
+create database iceberg_sink_${uuid0}.iceberg_sink_db_${uuid0} properties (
+    "location" = "${storage_root}/iceberg_sink_db_${uuid0}/test_iceberg_sink_decimal/${uuid0}"
+);
+-- result:
+-- !result
+create table iceberg_sink_${uuid0}.iceberg_sink_db_${uuid0}.t1 (
+    c1 decimal(10,3)
+);
+-- result:
+-- !result
+insert into iceberg_sink_${uuid0}.iceberg_sink_db_${uuid0}.t1 values(10.23);
+-- result:
+-- !result
+select * from iceberg_sink_${uuid0}.iceberg_sink_db_${uuid0}.t1 where c1=10.23;
+-- result:
+10.230
+-- !result
+create table iceberg_sink_${uuid0}.iceberg_sink_db_${uuid0}.t2 (
+    c1 decimal(23,3)
+);
+-- result:
+-- !result
+insert into iceberg_sink_${uuid0}.iceberg_sink_db_${uuid0}.t2 values(10);
+-- result:
+-- !result
+select * from iceberg_sink_${uuid0}.iceberg_sink_db_${uuid0}.t2 where c1=10;
+-- result:
+10.000
+-- !result
+insert into iceberg_sink_${uuid0}.iceberg_sink_db_${uuid0}.t2 values(30);
+-- result:
+-- !result
+select * from iceberg_sink_${uuid0}.iceberg_sink_db_${uuid0}.t2 where c1=30;
+-- result:
+30.000
+-- !result
+select * from iceberg_sink_${uuid0}.iceberg_sink_db_${uuid0}.t2 where c1<=30;
+-- result:
+10.000
+30.000
+-- !result
+drop table iceberg_sink_${uuid0}.iceberg_sink_db_${uuid0}.t1 force;
+-- result:
+-- !result
+drop table iceberg_sink_${uuid0}.iceberg_sink_db_${uuid0}.t2 force;
+-- result:
+-- !result
+drop database iceberg_sink_${uuid0}.iceberg_sink_db_${uuid0};
+-- result:
+-- !result
+drop catalog iceberg_sink_${uuid0};
+-- result:
+-- !result
+shell: ${storage_cli} rm -rf ${storage_root}/iceberg_sink_db_${uuid0}/test_iceberg_sink_decimal/${uuid0} > /dev/null || echo "exit 0" >/dev/null
+-- result:
+0
+
+-- !result

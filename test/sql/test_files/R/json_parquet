@@ -1,0 +1,55 @@
+-- name: test_json_parquet
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+shell: ${storage_cli} mkdir ${storage_root}/test_files/parquet_format/${uuid0} > /dev/null
+-- result:
+0
+
+-- !result
+shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/json.parquet ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result
+select * from files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
+    ${storage_props},
+    "format" = "parquet");
+-- result:
+1	["a", "b"]
+2	["c", "d"]
+-- !result
+create table t1 as select * from files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
+    ${storage_props},
+    "format" = "parquet");
+-- result:
+-- !result
+desc t1;
+-- result:
+id	bigint	YES	true	None	
+json_data	json	YES	false	None	
+-- !result
+create table t2 (id bigint, array_col array<varchar(100)>);
+-- result:
+-- !result
+insert into t2 select * from files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
+    ${storage_props},
+    "format" = "parquet");
+-- result:
+-- !result
+select * from t2;
+-- result:
+1	["a","b"]
+2	["c","d"]
+-- !result
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result

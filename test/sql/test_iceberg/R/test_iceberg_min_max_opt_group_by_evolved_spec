@@ -1,0 +1,82 @@
+-- name: test_iceberg_min_max_opt_group_by_evolved_spec
+function: create_catalog("iceberg_sql_test_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}", "enable_iceberg_metadata_cache": "true"})
+-- result:
+None
+-- !result
+create database iceberg_sql_test_${uuid0}.iceberg_db_${uuid0} properties ("location" = "${storage_root}/test_iceberg_min_max_opt_group_by_evolved_spec/${uuid0}/iceberg_db_${uuid0}");
+-- result:
+-- !result
+set catalog iceberg_sql_test_${uuid0};
+-- result:
+-- !result
+use iceberg_sql_test_${uuid0}.iceberg_db_${uuid0};
+-- result:
+-- !result
+create external table t1_${uuid0} (
+    v int,
+    ts datetime
+) partition by (month(ts));
+-- result:
+-- !result
+insert into t1_${uuid0} values (1, '2025-06-01 00:00:00'), (2, '2025-06-15 00:00:00'), (3, '2025-06-29 00:00:00');
+-- result:
+-- !result
+alter table t1_${uuid0} drop partition column month(ts);
+-- result:
+-- !result
+alter table t1_${uuid0} add partition column ts;
+-- result:
+-- !result
+insert into t1_${uuid0} values (4, '2025-06-15 00:00:00');
+-- result:
+-- !result
+set enable_min_max_optimization = true;
+-- result:
+-- !result
+select ts, min(v), max(v) from t1_${uuid0} group by ts order by ts;
+-- result:
+2025-06-01 00:00:00	1	1
+2025-06-15 00:00:00	2	4
+2025-06-29 00:00:00	3	3
+-- !result
+set enable_min_max_optimization = false;
+-- result:
+-- !result
+select ts, min(v), max(v) from t1_${uuid0} group by ts order by ts;
+-- result:
+2025-06-01 00:00:00	1	1
+2025-06-15 00:00:00	2	4
+2025-06-29 00:00:00	3	3
+-- !result
+create external table t2_${uuid0} (
+    v int,
+    c string
+) partition by (c);
+-- result:
+-- !result
+insert into t2_${uuid0} values (1, 'a'), (2, 'a'), (3, 'b');
+-- result:
+-- !result
+set enable_min_max_optimization = true;
+-- result:
+-- !result
+select c, min(v), max(v) from t2_${uuid0} group by c order by c;
+-- result:
+a	1	2
+b	3	3
+-- !result
+drop table t1_${uuid0} force;
+-- result:
+-- !result
+drop table t2_${uuid0} force;
+-- result:
+-- !result
+drop database iceberg_sql_test_${uuid0}.iceberg_db_${uuid0};
+-- result:
+-- !result
+set catalog default_catalog;
+-- result:
+-- !result
+drop catalog iceberg_sql_test_${uuid0};
+-- result:
+-- !result

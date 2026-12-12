@@ -1,0 +1,330 @@
+-- name: test_iceberg_insert_visible_on_other_fe @multi_fe
+function: create_catalog("iceberg_xfe_ins_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
+-- result:
+None
+-- !result
+create database iceberg_xfe_ins_${uuid0}.db_${uuid0};
+-- result:
+-- !result
+set catalog iceberg_xfe_ins_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t (k int, v int);
+-- result:
+-- !result
+other_fe: sync;
+-- result:
+-- !result
+insert into t values (1, 1);
+-- result:
+-- !result
+other_fe: select count(*) from t;
+-- result:
+1
+-- !result
+insert into t values (2, 2);
+-- result:
+-- !result
+other_fe: select count(*) from t;
+-- result:
+2
+-- !result
+insert into t values (3, 3);
+-- result:
+-- !result
+other_fe: select count(*) from t;
+-- result:
+3
+-- !result
+drop table t force;
+-- result:
+-- !result
+set catalog default_catalog;
+-- result:
+-- !result
+drop database iceberg_xfe_ins_${uuid0}.db_${uuid0};
+-- result:
+-- !result
+drop catalog iceberg_xfe_ins_${uuid0};
+-- result:
+-- !result
+-- name: test_iceberg_truncate_visible_on_other_fe @multi_fe
+function: create_catalog("iceberg_xfe_trunc_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
+-- result:
+None
+-- !result
+create database iceberg_xfe_trunc_${uuid0}.db_${uuid0};
+-- result:
+-- !result
+set catalog iceberg_xfe_trunc_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t (k int, v int);
+-- result:
+-- !result
+insert into t values (1, 1), (2, 2), (3, 3);
+-- result:
+-- !result
+other_fe: sync;
+-- result:
+-- !result
+other_fe: select count(*) from t;
+-- result:
+3
+-- !result
+truncate table t;
+-- result:
+-- !result
+other_fe: select count(*) from t;
+-- result:
+0
+-- !result
+drop table t force;
+-- result:
+-- !result
+set catalog default_catalog;
+-- result:
+-- !result
+drop database iceberg_xfe_trunc_${uuid0}.db_${uuid0};
+-- result:
+-- !result
+drop catalog iceberg_xfe_trunc_${uuid0};
+-- result:
+-- !result
+-- name: test_iceberg_metadata_delete_visible_on_other_fe @multi_fe
+function: create_catalog("iceberg_xfe_del_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
+-- result:
+None
+-- !result
+create database iceberg_xfe_del_${uuid0}.db_${uuid0};
+-- result:
+-- !result
+set catalog iceberg_xfe_del_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t (k int, p int) partition by (p);
+-- result:
+-- !result
+insert into t values (1, 1), (2, 2);
+-- result:
+-- !result
+other_fe: sync;
+-- result:
+-- !result
+other_fe: select count(*) from t;
+-- result:
+2
+-- !result
+delete from t where p = 1;
+-- result:
+-- !result
+other_fe: [ORDER]select k, p from t order by k;
+-- result:
+2	2
+-- !result
+drop table t force;
+-- result:
+-- !result
+set catalog default_catalog;
+-- result:
+-- !result
+drop database iceberg_xfe_del_${uuid0}.db_${uuid0};
+-- result:
+-- !result
+drop catalog iceberg_xfe_del_${uuid0};
+-- result:
+-- !result
+-- name: test_iceberg_add_column_visible_on_other_fe @multi_fe
+function: create_catalog("iceberg_xfe_col_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
+-- result:
+None
+-- !result
+create database iceberg_xfe_col_${uuid0}.db_${uuid0};
+-- result:
+-- !result
+set catalog iceberg_xfe_col_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t (k int);
+-- result:
+-- !result
+insert into t values (1);
+-- result:
+-- !result
+other_fe: sync;
+-- result:
+-- !result
+other_fe: select * from t;
+-- result:
+1
+-- !result
+alter table t add column c int;
+-- result:
+-- !result
+other_fe: select k, c from t;
+-- result:
+1	None
+-- !result
+drop table t force;
+-- result:
+-- !result
+set catalog default_catalog;
+-- result:
+-- !result
+drop database iceberg_xfe_col_${uuid0}.db_${uuid0};
+-- result:
+-- !result
+drop catalog iceberg_xfe_col_${uuid0};
+-- result:
+-- !result
+-- name: test_iceberg_rollback_visible_on_other_fe @multi_fe
+function: create_catalog("iceberg_xfe_rb_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
+-- result:
+None
+-- !result
+create database iceberg_xfe_rb_${uuid0}.db_${uuid0};
+-- result:
+-- !result
+set catalog iceberg_xfe_rb_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t (k int);
+-- result:
+-- !result
+insert into t values (1);
+-- result:
+-- !result
+insert into t values (2);
+-- result:
+-- !result
+other_fe: sync;
+-- result:
+-- !result
+other_fe: select count(*) from t;
+-- result:
+2
+-- !result
+[UC]first_snapshot=select snapshot_id from t$snapshots order by committed_at limit 1;
+alter table t execute rollback_to_snapshot(${first_snapshot});
+-- result:
+-- !result
+other_fe: select count(*) from t;
+-- result:
+1
+-- !result
+drop table t force;
+-- result:
+-- !result
+set catalog default_catalog;
+-- result:
+-- !result
+drop database iceberg_xfe_rb_${uuid0}.db_${uuid0};
+-- result:
+-- !result
+drop catalog iceberg_xfe_rb_${uuid0};
+-- result:
+-- !result
+-- name: test_iceberg_create_tag_visible_on_other_fe @multi_fe
+function: create_catalog("iceberg_xfe_tag_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
+-- result:
+None
+-- !result
+create database iceberg_xfe_tag_${uuid0}.db_${uuid0};
+-- result:
+-- !result
+set catalog iceberg_xfe_tag_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t (k int);
+-- result:
+-- !result
+insert into t values (1);
+-- result:
+-- !result
+other_fe: sync;
+-- result:
+-- !result
+other_fe: select count(*) from t;
+-- result:
+1
+-- !result
+alter table t create tag tag_1;
+-- result:
+-- !result
+other_fe: select count(*) from t version as of 'tag_1';
+-- result:
+1
+-- !result
+drop table t force;
+-- result:
+-- !result
+set catalog default_catalog;
+-- result:
+-- !result
+drop database iceberg_xfe_tag_${uuid0}.db_${uuid0};
+-- result:
+-- !result
+drop catalog iceberg_xfe_tag_${uuid0};
+-- result:
+-- !result
+-- name: test_iceberg_drop_visible_on_other_fe @multi_fe
+function: create_catalog("iceberg_xfe_drop_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
+-- result:
+None
+-- !result
+create database iceberg_xfe_drop_${uuid0}.db_${uuid0};
+-- result:
+-- !result
+set catalog iceberg_xfe_drop_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t (k int);
+-- result:
+-- !result
+insert into t values (1);
+-- result:
+-- !result
+other_fe: sync;
+-- result:
+-- !result
+other_fe: select count(*) from t;
+-- result:
+1
+-- !result
+drop table t force;
+-- result:
+-- !result
+other_fe: select count(*) from t;
+-- result:
+[REGEX]^E: .*Unknown table
+-- !result
+set catalog default_catalog;
+-- result:
+-- !result
+drop database iceberg_xfe_drop_${uuid0}.db_${uuid0};
+-- result:
+-- !result
+drop catalog iceberg_xfe_drop_${uuid0};
+-- result:
+-- !result

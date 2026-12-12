@@ -1,0 +1,49 @@
+-- name: test_files_schema_validation
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+select * from files(
+    "path" = "fake://bucket/dir/",
+    "format" = "parquet",
+    "schema" = "a INT",
+    "auto_detect_sample_files" = "2");
+-- result:
+[REGEX].*'auto_detect_sample_files'.*'schema'.*
+-- !result
+desc files(
+    "path" = "fake://bucket/dir/",
+    "format" = "parquet",
+    "schema" = "a INT");
+-- result:
+[REGEX].*'schema' is not supported in DESC FILES.*
+-- !result
+insert into files(
+    "path" = "fake://bucket/dir/",
+    "format" = "parquet",
+    "schema" = "a INT",
+    "compression" = "uncompressed")
+select 1 as a;
+-- result:
+[REGEX].*'schema' is not supported in INSERT INTO FILES.*
+-- !result
+shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/basic_type.parquet ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result
+select count(*) from files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
+    "list_files_only" = "true",
+    "schema" = "a INT",
+    ${storage_props});
+-- result:
+1
+-- !result
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
+-- result:
+0
+
+-- !result

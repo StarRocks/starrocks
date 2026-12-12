@@ -1,0 +1,25 @@
+-- name: test_hive_overwrite
+
+function: create_catalog("hive_sink_test_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
+create database hive_sink_test_${uuid0}.hive_db_${uuid0} PROPERTIES("location" = "${storage_root}/dla_test_data/hive_db_${uuid0}.db");
+
+create table hive_sink_test_${uuid0}.hive_db_${uuid0}.t1(c1 int);
+insert into hive_sink_test_${uuid0}.hive_db_${uuid0}.t1 values(1);
+select * from hive_sink_test_${uuid0}.hive_db_${uuid0}.t1;
+insert overwrite hive_sink_test_${uuid0}.hive_db_${uuid0}.t1 values(2), (3);
+select * from hive_sink_test_${uuid0}.hive_db_${uuid0}.t1;
+
+create table hive_sink_test_${uuid0}.hive_db_${uuid0}.t2 (c1 int, c2 int) partition by c2;
+insert into hive_sink_test_${uuid0}.hive_db_${uuid0}.t2 values(1, 2);
+insert into hive_sink_test_${uuid0}.hive_db_${uuid0}.t2 values(2, 2);
+insert into hive_sink_test_${uuid0}.hive_db_${uuid0}.t2 values(3, 2);
+select * from hive_sink_test_${uuid0}.hive_db_${uuid0}.t2;
+insert overwrite hive_sink_test_${uuid0}.hive_db_${uuid0}.t2 values(1, 1);
+insert overwrite hive_sink_test_${uuid0}.hive_db_${uuid0}.t2 values(4, 2);
+select * from hive_sink_test_${uuid0}.hive_db_${uuid0}.t2;
+
+
+drop table hive_sink_test_${uuid0}.hive_db_${uuid0}.t1 force;
+drop table hive_sink_test_${uuid0}.hive_db_${uuid0}.t2 force;
+drop database hive_sink_test_${uuid0}.hive_db_${uuid0};
+drop catalog hive_sink_test_${uuid0};

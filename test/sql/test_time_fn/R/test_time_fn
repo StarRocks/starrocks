@@ -1,0 +1,79 @@
+-- name: test_dayofweek_iso
+select dayofweek_iso("2023-01-01");
+-- result:
+7
+-- !result
+select dayofweek_iso("2023-01-02");
+-- result:
+1
+-- !result
+select dayofweek_iso("2023-01-03");
+-- result:
+2
+-- !result
+select dayofweek_iso("");
+-- result:
+None
+-- !result
+select dayofweek_iso(NULL);
+-- result:
+None
+-- !result
+
+-- name: test_to_iso8601
+CREATE TABLE IF NOT EXISTS `to_iso8601_test`(
+  `d1` DATE,
+  `d2` DATETIME
+)
+DISTRIBUTED BY HASH(`d1`)
+PROPERTIES(
+  "replication_num" = "1"
+);
+-- result:
+-- !result
+INSERT INTO `to_iso8601_test`(d1, d2)
+VALUES ('2020-01-01','2020-01-01 00:00:00'),
+  ('2020-01-02', '2020-01-01 00:00:00.1'),
+  ('2020-01-03', '2020-01-01 00:00:00.12'),
+  ('2020-01-04', '2020-01-01 00:00:00.123'),
+  ('2020-01-05', '2020-01-01 00:00:00.1234');
+-- result:
+-- !result
+select to_iso8601(d1),to_iso8601(d2) from to_iso8601_test order by d1;
+-- result:
+2020-01-01	2020-01-01T00:00:00.000000
+2020-01-02	2020-01-01T00:00:00.100000
+2020-01-03	2020-01-01T00:00:00.120000
+2020-01-04	2020-01-01T00:00:00.123000
+2020-01-05	2020-01-01T00:00:00.123400
+-- !result
+select to_iso8601(date'2020-01-01'), to_iso8601(datetime'2020-01-01 00:00:00'),to_iso8601(datetime'2020-01-01 00:00:00.1');
+-- result:
+2020-01-01	2020-01-01T00:00:00.000000	2020-01-01T00:00:00.100000
+-- !result
+
+-- name: test_sec_to_time
+select sec_to_time(NULL);
+-- result:
+None
+-- !result
+select sec_to_time(0);
+-- result:
+00:00:00
+-- !result
+select sec_to_time(1);
+-- result:
+00:00:01
+-- !result
+select sec_to_time(-1);
+-- result:
+-00:00:01
+-- !result
+select sec_to_time(3024000);
+-- result:
+839:59:59
+-- !result
+select sec_to_time(-3024000);
+-- result:
+-839:59:59
+-- !result

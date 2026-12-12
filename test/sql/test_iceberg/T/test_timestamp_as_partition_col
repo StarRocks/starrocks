@@ -1,0 +1,15 @@
+-- name: test_timestamp_as_partition_col
+
+function: create_catalog("iceberg_sql_test_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}", "enable_iceberg_metadata_cache": "true"})
+
+set time_zone = 'Asia/Shanghai';
+
+-- null value as partition value
+select * from iceberg_sql_test_${uuid0}.iceberg_oss_db.t_timestamp_partition_null;
+
+-- not null value as partition value
+select * from iceberg_sql_test_${uuid0}.iceberg_oss_db.t_timestamp_partition_not_null;
+set time_zone = 'UTC';
+select * from iceberg_sql_test_${uuid0}.iceberg_oss_db.t_timestamp_partition_not_null;
+
+drop catalog iceberg_sql_test_${uuid0};

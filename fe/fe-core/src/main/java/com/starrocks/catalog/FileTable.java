@@ -1,0 +1,258 @@
+// Copyright 2021-present StarRocks, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package com.starrocks.catalog;
+
+import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Lists;
+import com.google.common.collect.Maps;
+import com.google.gson.annotations.SerializedName;
+import com.starrocks.common.DdlException;
+import com.starrocks.common.util.TimeUtils;
+import com.starrocks.connector.ColumnTypeConverter;
+import com.starrocks.connector.HdfsEnvironment;
+import com.starrocks.connector.RemoteFileDesc;
+import com.starrocks.connector.RemotePathKey;
+import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.connector.hive.HiveRemoteFileIO;
+import com.starrocks.connector.hive.HiveStorageFormat;
+import com.starrocks.connector.hive.TextFileFormatDesc;
+import com.starrocks.connector.share.credential.CloudConfigurationConstants;
+import com.starrocks.planner.DescriptorTable;
+import com.starrocks.thrift.TColumn;
+import com.starrocks.thrift.TFileTable;
+import com.starrocks.thrift.TTableDescriptor;
+import com.starrocks.thrift.TTableType;
+import org.apache.hadoop.conf.Configuration;
+
+import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
+
+public class FileTable extends Table {
+    public static final String JSON_KEY_FILE_PATH = "path";
+    public static final String JSON_KEY_FORMAT = "format";
+    private static final String JSON_RECURSIVE_DIRECTORIES = "enable_recursive_listing";
+    private static final String JSON_ENABLE_WILDCARDS = "enable_wildcards";
+
+    public static final String JSON_KEY_COLUMN_SEPARATOR = "column_separator";
+    public static final String JSON_KEY_ROW_DELIMITER = "row_delimiter";
+    public static final String JSON_KEY_COLLECTION_DELIMITER = "collection_delimiter";
+    public static final String JSON_KEY_MAP_DELIMITER = "map_delimiter";
+
+    private static final ImmutableMap<String, HiveStorageFormat> SUPPORTED_FORMAT = ImmutableMap.of(
+            "parquet", HiveStorageFormat.PARQUET,
+            "orc", HiveStorageFormat.ORC,
+            "text", HiveStorageFormat.TEXTFILE,
+            "avro", HiveStorageFormat.AVRO,
+            "rctext", HiveStorageFormat.RCTEXT,
+            "rcbinary", HiveStorageFormat.RCBINARY,
+            "sequence", HiveStorageFormat.SEQUENCE);
+
+    @SerializedName(value = "fp")
+    private Map<String, String> fileProperties = Maps.newHashMap();
+
+    public FileTable() {
+        super(TableType.FILE);
+    }
+
+    public FileTable(long id, String name, List<Column> fullSchema, Map<String, String> properties)
+            throws DdlException {
+        super(id, name, TableType.FILE, fullSchema);
+        this.fileProperties = properties;
+        validate(properties);
+    }
+
+    private void validate(Map<String, String> properties) throws DdlException {
+        if (properties == null) {
+            throw new DdlException("Please set properties of file table, " + "they are path and format");
+        }
+
+        String path = properties.get(JSON_KEY_FILE_PATH);
+        if (Strings.isNullOrEmpty(path)) {
+            throw new DdlException("path is null. Please add properties(path='xxx') when create table");
+        }
+
+        String format = properties.get(JSON_KEY_FORMAT);
+        if (Strings.isNullOrEmpty(format)) {
+            throw new DdlException("format is null. Please add properties(format='xxx') when create table");
+        }
+
+        if (!SUPPORTED_FORMAT.containsKey(format)) {
+            throw new DdlException("not supported format: " + format);
+        }
+        // Put path into fileProperties, so that we can get storage account in AzureStorageCloudConfiguration
+        fileProperties.put(CloudConfigurationConstants.AZURE_PATH_KEY, path);
+    }
+
+    @Override
+    public String getTableLocation() {
+        return fileProperties.get(JSON_KEY_FILE_PATH);
+    }
+
+    public HiveStorageFormat getFileFormat() {
+        String format = fileProperties.get(JSON_KEY_FORMAT).toLowerCase();
+        return SUPPORTED_FORMAT.getOrDefault(format, HiveStorageFormat.UNSUPPORTED);
+    }
+
+    public Map<String, String> getFileProperties() {
+        return fileProperties;
+    }
+
+    public List<RemoteFileDesc> getFileDescsFromHdfs() throws DdlException {
+        HdfsEnvironment hdfsEnvironment = new HdfsEnvironment(fileProperties);
+        Configuration configuration = hdfsEnvironment.getConfiguration();
+        HiveRemoteFileIO remoteFileIO = new HiveRemoteFileIO(configuration);
+        boolean recursive = Boolean.parseBoolean(fileProperties.getOrDefault(JSON_RECURSIVE_DIRECTORIES, "false"));
+        RemotePathKey pathKey = new RemotePathKey(getTableLocation(), recursive);
+        boolean enableWildCards = Boolean.parseBoolean(fileProperties.getOrDefault(JSON_ENABLE_WILDCARDS, "false"));
+
+        try {
+            Map<RemotePathKey, List<RemoteFileDesc>> result = remoteFileIO.getRemoteFiles(pathKey, enableWildCards);
+            if (result.isEmpty()) {
+                throw new DdlException("No file exists for FileTable: " + this.getName());
+            }
+            List<RemoteFileDesc> remoteFileDescs = result.get(pathKey);
+            if (remoteFileDescs.isEmpty()) {
+                throw new DdlException("No file exists for FileTable: " + this.getName());
+            }
+            for (RemoteFileDesc file : remoteFileDescs) {
+                if (!getTableLocation().endsWith("/") && !checkFileName(file.getFileName())) {
+                    throw new DdlException("the path is a directory but didn't end with '/'");
+                }
+            }
+            return remoteFileDescs;
+        } catch (StarRocksConnectorException e) {
+            throw new DdlException("doesn't get file with path: " + getTableLocation(), e);
+        }
+    }
+
+    public List<RemoteFileDesc> getFileDescs() throws DdlException {
+        List<RemoteFileDesc> fileDescs = getFileDescsFromHdfs();
+
+        HiveStorageFormat format = getFileFormat();
+        TextFileFormatDesc textFileFormatDesc = null;
+        if (format.equals(HiveStorageFormat.TEXTFILE)) {
+            textFileFormatDesc = new TextFileFormatDesc(
+                    fileProperties.getOrDefault(JSON_KEY_COLUMN_SEPARATOR, "\t"),
+                    fileProperties.getOrDefault(JSON_KEY_ROW_DELIMITER, "\n"),
+                    fileProperties.getOrDefault(JSON_KEY_COLLECTION_DELIMITER, ","),
+                    fileProperties.getOrDefault(JSON_KEY_MAP_DELIMITER, ":")
+            );
+        }
+        if (textFileFormatDesc != null) {
+            for (RemoteFileDesc f : fileDescs) {
+                f.setTextFileFormatDesc(textFileFormatDesc);
+            }
+        }
+        return fileDescs;
+    }
+
+    private boolean checkFileName(String fileDescName) {
+        return getTableLocation().endsWith(fileDescName);
+    }
+
+    @Override
+    public TTableDescriptor toThrift(List<DescriptorTable.ReferencedPartitionInfo> partitions) {
+        TFileTable tFileTable = new TFileTable();
+        tFileTable.setLocation(getTableLocation());
+
+        List<TColumn> tColumns = Lists.newArrayList();
+
+        for (Column column : getBaseSchema()) {
+            tColumns.add(column.toThrift());
+        }
+        tFileTable.setColumns(tColumns);
+
+        TTableDescriptor tTableDescriptor = new TTableDescriptor(id, TTableType.FILE_TABLE, fullSchema.size(),
+                0, "", "");
+        tTableDescriptor.setFileTable(tFileTable);
+
+        HiveStorageFormat storageFormat = getFileFormat();
+        tFileTable.setSerde_lib(storageFormat.getSerde());
+        tFileTable.setInput_format(storageFormat.getInputFormat());
+
+        String columnNames = fullSchema.stream().map(Column::getName).collect(Collectors.joining(","));
+        //when create table with string type, sr will change string to varchar(65533) in parser, but hive need string.
+        // we have no choice but to transfer varchar(65533) into string explicitly in external table for avro/rcfile/sequence
+        String columnTypes = fullSchema.stream().map(Column::getType).map(ColumnTypeConverter::toHiveType)
+                .map(type -> type.replace("varchar(65533)", "string"))
+                .collect(Collectors.joining("#"));
+
+        tFileTable.setHive_column_names(columnNames);
+        tFileTable.setHive_column_types(columnTypes);
+        tFileTable.setTime_zone(TimeUtils.getSessionTimeZone());
+
+        return tTableDescriptor;
+    }
+
+    @Override
+    public void onReload() {
+    }
+
+    /**
+     * Not a lock target, although it lives in an internal database. The data is in the file system, and
+     * nothing writes to a published FileTable: ALTER TABLE rejects it and listing files caches nothing on the
+     * object. So the reference a query resolves is already a consistent snapshot, and planning -- which lists
+     * the files for statistics and scan ranges -- runs without the lock.
+     */
+    @Override
+    public boolean isMetaLockTarget() {
+        return false;
+    }
+
+    @Override
+    public boolean isSupported() {
+        return true;
+    }
+
+    public static FileTable.Builder builder() {
+        return new FileTable.Builder();
+    }
+
+    public static class Builder {
+        private long id;
+        private String tableName;
+        private List<Column> fullSchema;
+        private Map<String, String> properties = Maps.newHashMap();
+
+        public Builder() {
+        }
+
+        public FileTable.Builder setId(long id) {
+            this.id = id;
+            return this;
+        }
+
+        public FileTable.Builder setTableName(String tableName) {
+            this.tableName = tableName;
+            return this;
+        }
+
+        public FileTable.Builder setFullSchema(List<Column> fullSchema) {
+            this.fullSchema = fullSchema;
+            return this;
+        }
+
+        public FileTable.Builder setProperties(Map<String, String> properties) {
+            this.properties = properties;
+            return this;
+        }
+
+        public FileTable build() throws DdlException {
+            return new FileTable(id, tableName, fullSchema, properties);
+        }
+    }
+}

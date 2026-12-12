@@ -1,0 +1,99 @@
+-- name: test_paimon_partial_update_groups
+function: create_catalog("paimon_boundaries_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
+set time_zone = 'UTC';
+set enable_count_star_optimization = false;
+set enable_prune_complex_types = true;
+set paimon_reader_mode = 'auto';
+[ORDER]select id,v,w,seq1,seq2,group_seq from paimon_boundaries_${uuid0}.paimon_test.reader_partial_groups_v1 order by id;
+function: assert_paimon_readers("select id,v,w,seq1,seq2,group_seq from paimon_boundaries_${uuid0}.paimon_test.reader_partial_groups_v1 order by id", "reader_partial_groups_v1", "native", "NATIVE_SUPPORTED")
+[ORDER]select v,w from paimon_boundaries_${uuid0}.paimon_test.reader_partial_groups_v1 order by id;
+function: assert_paimon_readers("select v,w from paimon_boundaries_${uuid0}.paimon_test.reader_partial_groups_v1 order by id", "reader_partial_groups_v1", "native", "NATIVE_SUPPORTED")
+function: assert_paimon_native_profile("select v,w from paimon_boundaries_${uuid0}.paimon_test.reader_partial_groups_v1 order by id")
+set paimon_reader_mode = 'native';
+[ORDER]select id,v,w,seq1,seq2,group_seq from paimon_boundaries_${uuid0}.paimon_test.reader_partial_groups_v1 order by id;
+function: assert_paimon_readers("select id,v,w,seq1,seq2,group_seq from paimon_boundaries_${uuid0}.paimon_test.reader_partial_groups_v1 order by id", "reader_partial_groups_v1", "native", "NATIVE_SUPPORTED")
+[ORDER]select v,w from paimon_boundaries_${uuid0}.paimon_test.reader_partial_groups_v1 order by id;
+function: assert_paimon_readers("select v,w from paimon_boundaries_${uuid0}.paimon_test.reader_partial_groups_v1 order by id", "reader_partial_groups_v1", "native", "NATIVE_SUPPORTED")
+function: assert_paimon_native_profile("select v,w from paimon_boundaries_${uuid0}.paimon_test.reader_partial_groups_v1 order by id")
+set paimon_reader_mode = 'jni';
+[ORDER]select id,v,w,seq1,seq2,group_seq from paimon_boundaries_${uuid0}.paimon_test.reader_partial_groups_v1 order by id;
+function: assert_paimon_readers("select id,v,w,seq1,seq2,group_seq from paimon_boundaries_${uuid0}.paimon_test.reader_partial_groups_v1 order by id", "reader_partial_groups_v1", "jni", "EXPLICIT_MODE")
+[ORDER]select v,w from paimon_boundaries_${uuid0}.paimon_test.reader_partial_groups_v1 order by id;
+function: assert_paimon_readers("select v,w from paimon_boundaries_${uuid0}.paimon_test.reader_partial_groups_v1 order by id", "reader_partial_groups_v1", "jni", "EXPLICIT_MODE")
+set catalog default_catalog;
+drop catalog paimon_boundaries_${uuid0};
+
+-- name: test_paimon_partial_update_retract
+function: create_catalog("paimon_boundaries_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
+set time_zone = 'UTC';
+set enable_count_star_optimization = false;
+set enable_prune_complex_types = true;
+set paimon_reader_mode = 'auto';
+[ORDER]select id,v,w,seq1,seq2,group_seq from paimon_boundaries_${uuid0}.paimon_test.reader_partial_retract_v1 order by id;
+function: assert_paimon_readers("select id,v,w,seq1,seq2,group_seq from paimon_boundaries_${uuid0}.paimon_test.reader_partial_retract_v1 order by id", "reader_partial_retract_v1", "native", "NATIVE_SUPPORTED")
+[ORDER]select v,w from paimon_boundaries_${uuid0}.paimon_test.reader_partial_retract_v1 order by id;
+function: assert_paimon_readers("select v,w from paimon_boundaries_${uuid0}.paimon_test.reader_partial_retract_v1 order by id", "reader_partial_retract_v1", "native", "NATIVE_SUPPORTED")
+function: assert_paimon_native_profile("select v,w from paimon_boundaries_${uuid0}.paimon_test.reader_partial_retract_v1 order by id")
+set paimon_reader_mode = 'native';
+[ORDER]select id,v,w,seq1,seq2,group_seq from paimon_boundaries_${uuid0}.paimon_test.reader_partial_retract_v1 order by id;
+function: assert_paimon_readers("select id,v,w,seq1,seq2,group_seq from paimon_boundaries_${uuid0}.paimon_test.reader_partial_retract_v1 order by id", "reader_partial_retract_v1", "native", "NATIVE_SUPPORTED")
+[ORDER]select v,w from paimon_boundaries_${uuid0}.paimon_test.reader_partial_retract_v1 order by id;
+function: assert_paimon_readers("select v,w from paimon_boundaries_${uuid0}.paimon_test.reader_partial_retract_v1 order by id", "reader_partial_retract_v1", "native", "NATIVE_SUPPORTED")
+function: assert_paimon_native_profile("select v,w from paimon_boundaries_${uuid0}.paimon_test.reader_partial_retract_v1 order by id")
+set paimon_reader_mode = 'jni';
+[ORDER]select id,v,w,seq1,seq2,group_seq from paimon_boundaries_${uuid0}.paimon_test.reader_partial_retract_v1 order by id;
+function: assert_paimon_readers("select id,v,w,seq1,seq2,group_seq from paimon_boundaries_${uuid0}.paimon_test.reader_partial_retract_v1 order by id", "reader_partial_retract_v1", "jni", "EXPLICIT_MODE")
+[ORDER]select v,w from paimon_boundaries_${uuid0}.paimon_test.reader_partial_retract_v1 order by id;
+function: assert_paimon_readers("select v,w from paimon_boundaries_${uuid0}.paimon_test.reader_partial_retract_v1 order by id", "reader_partial_retract_v1", "jni", "EXPLICIT_MODE")
+set catalog default_catalog;
+drop catalog paimon_boundaries_${uuid0};
+
+-- name: test_paimon_partial_update_remove_record
+function: create_catalog("paimon_boundaries_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
+set time_zone = 'UTC';
+set enable_count_star_optimization = false;
+set enable_prune_complex_types = true;
+set paimon_reader_mode = 'auto';
+[ORDER]select id,v,seq from paimon_boundaries_${uuid0}.paimon_test.reader_partial_delete_v1 order by id;
+function: assert_paimon_readers("select id,v,seq from paimon_boundaries_${uuid0}.paimon_test.reader_partial_delete_v1 order by id", "reader_partial_delete_v1", "native", "NATIVE_SUPPORTED")
+[ORDER]select v from paimon_boundaries_${uuid0}.paimon_test.reader_partial_delete_v1 order by id;
+function: assert_paimon_readers("select v from paimon_boundaries_${uuid0}.paimon_test.reader_partial_delete_v1 order by id", "reader_partial_delete_v1", "native", "NATIVE_SUPPORTED")
+function: assert_paimon_native_profile("select v from paimon_boundaries_${uuid0}.paimon_test.reader_partial_delete_v1 order by id")
+set paimon_reader_mode = 'native';
+[ORDER]select id,v,seq from paimon_boundaries_${uuid0}.paimon_test.reader_partial_delete_v1 order by id;
+function: assert_paimon_readers("select id,v,seq from paimon_boundaries_${uuid0}.paimon_test.reader_partial_delete_v1 order by id", "reader_partial_delete_v1", "native", "NATIVE_SUPPORTED")
+[ORDER]select v from paimon_boundaries_${uuid0}.paimon_test.reader_partial_delete_v1 order by id;
+function: assert_paimon_readers("select v from paimon_boundaries_${uuid0}.paimon_test.reader_partial_delete_v1 order by id", "reader_partial_delete_v1", "native", "NATIVE_SUPPORTED")
+function: assert_paimon_native_profile("select v from paimon_boundaries_${uuid0}.paimon_test.reader_partial_delete_v1 order by id")
+set paimon_reader_mode = 'jni';
+[ORDER]select id,v,seq from paimon_boundaries_${uuid0}.paimon_test.reader_partial_delete_v1 order by id;
+function: assert_paimon_readers("select id,v,seq from paimon_boundaries_${uuid0}.paimon_test.reader_partial_delete_v1 order by id", "reader_partial_delete_v1", "jni", "EXPLICIT_MODE")
+[ORDER]select v from paimon_boundaries_${uuid0}.paimon_test.reader_partial_delete_v1 order by id;
+function: assert_paimon_readers("select v from paimon_boundaries_${uuid0}.paimon_test.reader_partial_delete_v1 order by id", "reader_partial_delete_v1", "jni", "EXPLICIT_MODE")
+set catalog default_catalog;
+drop catalog paimon_boundaries_${uuid0};
+
+-- name: test_paimon_partial_update_ignore_delete
+function: create_catalog("paimon_boundaries_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
+set time_zone = 'UTC';
+set enable_count_star_optimization = false;
+set enable_prune_complex_types = true;
+set paimon_reader_mode = 'auto';
+[ORDER]select id,v,seq from paimon_boundaries_${uuid0}.paimon_test.reader_partial_ignore_delete_v1 order by id;
+function: assert_paimon_readers("select id,v,seq from paimon_boundaries_${uuid0}.paimon_test.reader_partial_ignore_delete_v1 order by id", "reader_partial_ignore_delete_v1", "native", "NATIVE_SUPPORTED")
+[ORDER]select v from paimon_boundaries_${uuid0}.paimon_test.reader_partial_ignore_delete_v1 order by id;
+function: assert_paimon_readers("select v from paimon_boundaries_${uuid0}.paimon_test.reader_partial_ignore_delete_v1 order by id", "reader_partial_ignore_delete_v1", "native", "NATIVE_SUPPORTED")
+function: assert_paimon_native_profile("select v from paimon_boundaries_${uuid0}.paimon_test.reader_partial_ignore_delete_v1 order by id")
+set paimon_reader_mode = 'native';
+[ORDER]select id,v,seq from paimon_boundaries_${uuid0}.paimon_test.reader_partial_ignore_delete_v1 order by id;
+function: assert_paimon_readers("select id,v,seq from paimon_boundaries_${uuid0}.paimon_test.reader_partial_ignore_delete_v1 order by id", "reader_partial_ignore_delete_v1", "native", "NATIVE_SUPPORTED")
+[ORDER]select v from paimon_boundaries_${uuid0}.paimon_test.reader_partial_ignore_delete_v1 order by id;
+function: assert_paimon_readers("select v from paimon_boundaries_${uuid0}.paimon_test.reader_partial_ignore_delete_v1 order by id", "reader_partial_ignore_delete_v1", "native", "NATIVE_SUPPORTED")
+function: assert_paimon_native_profile("select v from paimon_boundaries_${uuid0}.paimon_test.reader_partial_ignore_delete_v1 order by id")
+set paimon_reader_mode = 'jni';
+[ORDER]select id,v,seq from paimon_boundaries_${uuid0}.paimon_test.reader_partial_ignore_delete_v1 order by id;
+function: assert_paimon_readers("select id,v,seq from paimon_boundaries_${uuid0}.paimon_test.reader_partial_ignore_delete_v1 order by id", "reader_partial_ignore_delete_v1", "jni", "EXPLICIT_MODE")
+[ORDER]select v from paimon_boundaries_${uuid0}.paimon_test.reader_partial_ignore_delete_v1 order by id;
+function: assert_paimon_readers("select v from paimon_boundaries_${uuid0}.paimon_test.reader_partial_ignore_delete_v1 order by id", "reader_partial_ignore_delete_v1", "jni", "EXPLICIT_MODE")
+set catalog default_catalog;
+drop catalog paimon_boundaries_${uuid0};

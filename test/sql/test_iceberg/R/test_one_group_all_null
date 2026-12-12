@@ -1,0 +1,12 @@
+-- name: test_one_group_all_null
+function: create_catalog("test_one_group_all_null_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}", "enable_iceberg_metadata_cache": "true"})
+-- result:
+None
+-- !result
+select count(*) from test_one_group_all_null_${uuid0}.iceberg_oss_db.one_group_all_null where c2 is null;
+-- result:
+3
+-- !result
+drop catalog test_one_group_all_null_${uuid0};
+-- result:
+-- !result

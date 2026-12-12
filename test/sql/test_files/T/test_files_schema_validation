@@ -1,0 +1,35 @@
+-- name: test_files_schema_validation
+
+create database db_${uuid0};
+use db_${uuid0};
+
+-- Mutual exclusion with auto_detect_sample_files
+select * from files(
+    "path" = "fake://bucket/dir/",
+    "format" = "parquet",
+    "schema" = "a INT",
+    "auto_detect_sample_files" = "2");
+
+-- DESC FILES rejection
+desc files(
+    "path" = "fake://bucket/dir/",
+    "format" = "parquet",
+    "schema" = "a INT");
+
+-- UNLOAD rejection: INSERT INTO FILES(...) with schema
+insert into files(
+    "path" = "fake://bucket/dir/",
+    "format" = "parquet",
+    "schema" = "a INT",
+    "compression" = "uncompressed")
+select 1 as a;
+
+-- LIST FILES with schema -> silently ignored, lists files
+shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/basic_type.parquet ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
+select count(*) from files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
+    "list_files_only" = "true",
+    "schema" = "a INT",
+    ${storage_props});
+
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null

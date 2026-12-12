@@ -1,0 +1,188 @@
+-- name: test_create_table @native
+CREATE DATABASE test_create_table;
+USE test_create_table;
+
+CREATE TABLE t ( id BIGINT NOT NULL,  array_data ARRAY<int> NOT NULL, mc INT AS (array_avg(array_data)) ) Primary KEY (id) DISTRIBUTED BY HASH(id) BUCKETS 7 PROPERTIES("replication_num" = "1", "replicated_storage" = "true", "fast_schema_evolution" = "true");
+CREATE TABLE t ( id BIGINT NOT NULL,  array_data ARRAY<int> NOT NULL, mc DOUBLE NOT NULL AS (array_avg(array_data)) ) Primary KEY (id) DISTRIBUTED BY HASH(id) BUCKETS 7 PROPERTIES("replication_num" = "1", "replicated_storage" = "true", "fast_schema_evolution" = "true");
+CREATE TABLE t ( id BIGINT NOT NULL,  array_data ARRAY<int> NOT NULL, mc DOUBLE AUTO_INCREMENT AS (array_avg(array_data)) ) Primary KEY (id) DISTRIBUTED BY HASH(id) BUCKETS 7 PROPERTIES("replication_num" = "1", "replicated_storage" = "true", "fast_schema_evolution" = "true");
+CREATE TABLE t ( id BIGINT NOT NULL,  array_data ARRAY<int> NOT NULL, mc DOUBLE DEFAULT "1.0" AS (array_avg(array_data)) ) Primary KEY (id) DISTRIBUTED BY HASH(id) BUCKETS 7 PROPERTIES("replication_num" = "1", "replicated_storage" = "true", "fast_schema_evolution" = "true");
+CREATE TABLE t ( id BIGINT NOT NULL,  incr BIGINT AUTO_INCREMENT, array_data ARRAY<int> NOT NULL, mc BIGINT AS (incr) ) Primary KEY (id) DISTRIBUTED BY HASH(id) BUCKETS 7 PROPERTIES("replication_num" = "1", "replicated_storage" = "true", "fast_schema_evolution" = "true");
+CREATE TABLE t ( id BIGINT NOT NULL,  array_data ARRAY<int> NOT NULL, mc DOUBLE AS (array_avg(array_data)), mc_1 DOUBLE AS (mc) ) Primary KEY (id) DISTRIBUTED BY HASH(id) BUCKETS 7 PROPERTIES("replication_num" = "1", "replicated_storage" = "true", "fast_schema_evolution" = "true");
+CREATE TABLE t ( id BIGINT NOT NULL,  array_data ARRAY<int> NOT NULL, mc BIGINT AS (sum(id)) ) Primary KEY (id) DISTRIBUTED BY HASH(id) BUCKETS 7 PROPERTIES("replication_num" = "1", "replicated_storage" = "true", "fast_schema_evolution" = "true");
+CREATE TABLE t ( id BIGINT NOT NULL,  array_data ARRAY<int> NOT NULL, mc DOUBLE AS (array_avg(array_data)), job INT NOT NULL ) Primary KEY (id) DISTRIBUTED BY HASH(id) BUCKETS 7 PROPERTIES("replication_num" = "1", "replicated_storage" = "true", "fast_schema_evolution" = "true");
+CREATE TABLE t ( mc INT AS (1) ) PRIMARY KEY (mc) DISTRIBUTED BY HASH(mc) BUCKETS 7 PROPERTIES("replication_num" = "1", "replicated_storage" = "true", "fast_schema_evolution" = "true");
+CREATE TABLE t ( id BIGINT NOT NULL,  array_data ARRAY<int> NOT NULL, mc DOUBLE AS (array_avg(array_data)) ) Primary KEY (id) DISTRIBUTED BY HASH(id) BUCKETS 7 PROPERTIES("replication_num" = "1", "replicated_storage" = "true", "fast_schema_evolution" = "true");
+
+SHOW CREATE TABLE t;
+
+DROP TABLE t;
+
+DROP DATABASE test_create_table;
+
+-- name: test_normal_column_schema_change @native
+CREATE DATABASE test_normal_column_schema_change;
+USE test_normal_column_schema_change;
+
+CREATE TABLE t ( id BIGINT NOT NULL, name BIGINT NOT NULL, job INT NOT NULL, mc INT AS (job) ) Primary KEY (id) DISTRIBUTED BY HASH(id) BUCKETS 7 PROPERTIES("replication_num" = "1", "replicated_storage" = "true", "fast_schema_evolution" = "true");
+
+ALTER TABLE t ADD COLUMN newcol INT DEFAULT "0" AFTER mc;
+ALTER TABLE t MODIFY COLUMN job BIGINT;
+ALTER TABLE t DROP COLUMN job;
+ALTER TABLE t MODIFY COLUMN name BIGINT AFTER mc;
+
+ALTER TABLE t ADD COLUMN newcol INT DEFAULT "0";
+function: wait_alter_table_finish()
+SHOW CREATE TABLE t;
+
+ALTER TABLE t DROP COLUMN mc;
+function: wait_alter_table_finish()
+ALTER TABLE t MODIFY COLUMN job BIGINT;
+function: wait_alter_table_finish()
+ALTER TABLE t DROP COLUMN job;
+function: wait_alter_table_finish()
+
+DROP TABLE t;
+
+DROP DATABASE test_normal_column_schema_change;
+
+-- name: test_add_multiple_column @native
+CREATE DATABASE test_add_multiple_column;
+USE test_add_multiple_column;
+
+CREATE TABLE t ( id BIGINT NOT NULL ) Unique KEY (id) DISTRIBUTED BY HASH(id) BUCKETS 7 PROPERTIES("replication_num" = "1", "replicated_storage" = "true", "fast_schema_evolution" = "true");
+INSERT INTO t VALUES (1), (2), (3);
+ALTER TABLE t ADD COLUMN (newcol1 BIGINT AS id * 10, newcol2 BIGINT AS id * 100);
+function: wait_alter_table_finish()
+SELECT * FROM t ORDER BY id;
+SHOW CREATE TABLE t;
+ALTER TABLE t ADD COLUMN (newcol3 BIGINT DEFAULT "0", newcol4 BIGINT DEFAULT "0");
+function: wait_alter_table_finish()
+SELECT * FROM t ORDER BY id;
+SHOW CREATE TABLE t;
+
+ALTER TABLE t ADD COLUMN (newcol5 BIGINT DEFAULT "0", newcol6 BIGINT AS id * 1000);
+
+DROP DATABASE test_add_multiple_column;
+
+-- name: test_materialized_column_update
+CREATE DATABASE test_update_${uuid0};
+USE test_update_${uuid0};
+
+CREATE TABLE t ( id BIGINT NOT NULL, v1 BIGINT NOT NULL, v2 BIGINT NOT NULL, v3 BIGINT AS v2) Primary KEY (id) DISTRIBUTED BY HASH(id) BUCKETS 7 PROPERTIES("replication_num" = "1", "replicated_storage" = "true", "fast_schema_evolution" = "true");
+INSERT INTO t VALUES (1, 2, 3);
+
+SET partial_update_mode = "row";
+UPDATE t SET v1 = 100 where id = 1;
+SELECT * FROM t;
+UPDATE t SET v1 = 200 where v3 = 3;
+SELECT * FROM t;
+UPDATE t SET v2 = 300 where v3 = 3;
+SELECT * FROM t;
+UPDATE t SET v2 = 400 where v3 = 300;
+SELECT * FROM t;
+
+INSERT INTO t VALUES (1, 2, 3);
+SET partial_update_mode = "column";
+UPDATE t SET v1 = 100 where id = 1;
+SELECT * FROM t;
+UPDATE t SET v1 = 200 where v3 = 3;
+SELECT * FROM t;
+UPDATE t SET v2 = 300 where v3 = 3;
+SELECT * FROM t;
+UPDATE t SET v2 = 400 where v3 = 300;
+SELECT * FROM t;
+
+function: wait_db_transaction_finish("test_update_${uuid0}", 60)
+DROP DATABASE test_update_${uuid0};
+
+-- name: test_schema_change_for_after @native
+CREATE DATABASE test_schema_change_for_after;
+USE test_schema_change_for_after;
+
+CREATE TABLE t0 ( v1 BIGINT NOT NULL, v2 BIGINT NOT NULL, v3 BIGINT NOT NULL) DUPLICATE KEY (v1) DISTRIBUTED BY HASH(v1) BUCKETS 1 PROPERTIES("replication_num" = "1", "replicated_storage" = "true", "fast_schema_evolution" = "true");
+
+alter table t0 add column testcol1 BIGINT after xxx, add column testcol2 BIGINT after testcol1;
+alter table t0 add column testcol1 BIGINT after v1, add column testcol2 BIGINT after xxx;
+alter table t0 add column testcol1 BIGINT after xxx, add column testcol2 BIGINT after xxx;
+alter table t0 add column testcol1 BIGINT as v1 + 10 after xxx, add column testcol2 BIGINT after xxx;
+alter table t0 add column testcol1 BIGINT as v1 + 10 after v1, add column testcol2 BIGINT after v1;
+alter table t0 add column testcol1 BIGINT as v1 + 10, add column testcol2 BIGINT after testcol1;
+
+alter table t0 add column testcol1 BIGINT after v1, add column testcol2 BIGINT after testcol1;
+function: wait_alter_table_finish()
+SHOW CREATE TABLE t0;
+
+alter table t0 add column testcol3 BIGINT after v1, add column testcol4 BIGINT after v1;
+function: wait_alter_table_finish()
+SHOW CREATE TABLE t0;
+
+alter table t0 add column testcol5 BIGINT, add column testcol6 BIGINT as v1 * 10;
+function: wait_alter_table_finish()
+SHOW CREATE TABLE t0;
+
+DROP DATABASE test_schema_change_for_after;
+
+-- name: test_add_normal_and_generated_column_with_data @native
+CREATE DATABASE test_add_normal_and_generated_column_with_data;
+USE test_add_normal_and_generated_column_with_data;
+
+CREATE TABLE t0 ( v1 BIGINT NOT NULL, v2 BIGINT NOT NULL) DUPLICATE KEY (v1) DISTRIBUTED BY HASH(v1) BUCKETS 1 PROPERTIES("replication_num" = "1", "replicated_storage" = "true", "fast_schema_evolution" = "true");
+INSERT INTO t0 VALUES (1, 1), (2, 2), (3, 3);
+
+-- the ordinary column is placed before the generated one, which shifts the generated column's
+-- position in the new schema. Adding it to a table that already has data used to crash the BE.
+alter table t0 add column testcol1 BIGINT, add column testcol2 BIGINT as v1 * 10;
+function: wait_alter_table_finish()
+SHOW CREATE TABLE t0;
+SELECT * FROM t0 ORDER BY v1;
+
+-- two generated columns in one ALTER: their values must land in their own columns, not swapped
+alter table t0 add column testcol3 BIGINT, add column testcol4 BIGINT as v1 * 100, add column testcol5 BIGINT as v1 * 1000;
+function: wait_alter_table_finish()
+SELECT * FROM t0 ORDER BY v1;
+
+DROP DATABASE test_add_normal_and_generated_column_with_data;
+
+-- name: test_compaction_after_adding_generated_column @native
+CREATE DATABASE test_compaction_after_adding_generated_column;
+USE test_compaction_after_adding_generated_column;
+
+CREATE TABLE `t` (
+  `c1` BIGINT NOT NULL COMMENT "",
+  `c2` BIGINT NOT NULL COMMENT "",
+  `c3` BIGINT as `c1` + `c2`
+) ENGINE=OLAP 
+PRIMARY KEY(`c1`)
+DISTRIBUTED BY HASH(`c1`) BUCKETS 1
+PROPERTIES (
+"replication_num" = "1",
+"enable_persistent_index" = "true",
+"replicated_storage" = "true",
+"compression" = "LZ4"
+);
+INSERT INTO t values (1,1),(2,2),(3,3),(4,4);
+ALTER TABLE t drop column c3;
+
+INSERT INTO t values (1,1),(2,2),(3,3),(4,4);
+ALTER TABLE t add column c4 BIGINT as c1 + c2 + 10;
+function: wait_alter_table_finish()
+
+SELECT sleep(10);
+
+[UC]ALTER TABLE t COMPACT;
+SELECT sleep(30);
+
+SELECT * FROM t;
+
+DROP DATABASE test_compaction_after_adding_generated_column;
+
+-- name: test_fix_adding_and_col_partial_update_conflict @native
+CREATE TABLE t_fix_adding_and_col_partial_update_conflict ( id BIGINT NOT NULL, v1 BIGINT NOT NULL, v2 BIGINT NOT NULL) Primary KEY (id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES("replication_num" = "1", "replicated_storage" = "true", "fast_schema_evolution" = "true");
+insert into t_fix_adding_and_col_partial_update_conflict values (1,2,3),(2,3,4),(3,4,5);
+SET partial_update_mode = "column";
+UPDATE t_fix_adding_and_col_partial_update_conflict SET v2 = 400 where id = 2;
+delete from t_fix_adding_and_col_partial_update_conflict where id % 2 = 1;
+alter table t_fix_adding_and_col_partial_update_conflict add column newcol bigint as v2 * 100;
+function: wait_alter_table_finish()
+select * from t_fix_adding_and_col_partial_update_conflict;
+drop table t_fix_adding_and_col_partial_update_conflict;

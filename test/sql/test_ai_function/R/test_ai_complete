@@ -1,0 +1,19 @@
+-- name: test_ai_complete
+fixture_suffix=SELECT '${uuid0}';
+-- result:
+[REGEX]^[0-9a-f]{32}$
+-- !result
+CREATE AI PROVIDER ai_chat_${uuid0} TYPE chat
+PROPERTIES ('endpoint' = 'https://models.example.test/v1/chat/completions',
+'model' = 'chat-model', 'api_key' = 'fixture-not-a-real-key');
+-- result:
+-- !result
+
+EXPLAIN SELECT ai_complete(prompt => 'prompt', provider => 'ai_chat_${uuid0}', model => 'explicit-model');
+-- result:
+[REGEX](?s)^(?!.*fixture-not-a-real-key).*[0-9]+:AIProject
+-- !result
+
+CLEANUP {
+    DROP AI PROVIDER IF EXISTS ai_chat_${fixture_suffix};
+} END CLEANUP
