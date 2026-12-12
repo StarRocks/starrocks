@@ -891,6 +891,12 @@ bool DataStreamRecvr::PipelineSenderQueue::has_output(const int32_t driver_seque
         chunk_queue_state.unpluging = false;
         return false;
     }
+    // A LIMIT is waiting on this exchange: hand over what has arrived. Batching would hold the few rows a selective
+    // scan finds until kUnplugBufferThreshold chunks are queued or every sender has finished, i.e. until all senders
+    // have read all of their input, even though the first rows may already be enough to finish the query.
+    if (_deliver_eagerly.load(std::memory_order_relaxed) && chunk_num > 0) {
+        return true;
+    }
     // 2. if this queue is not in the unplug state, try to batch as much chunk as possible before returning
     // @TODO need an adaptive strategy to determin this threshold
     if (chunk_num >= kUnplugBufferThreshold) {

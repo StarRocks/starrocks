@@ -265,6 +265,15 @@ This topic introduces the following types of BE configurations:
 - Description: Whether to prune data by constant-folding the value of a column that is physically absent from a segment. A column added by fast schema evolution (`ALTER TABLE ... ADD COLUMN`) is not written into pre-existing segments, so every row of it holds the column default (or `NULL`). When this is `true`, a predicate on such a column is evaluated against that constant and the segment is skipped entirely when nothing can match. When set to `false`, those segments are read in full and every batch is re-checked against the delete condition, which is the behavior before this option existed. Set it to `false` to roll back if a query returns unexpected results on a table that has had columns added. This option is deliberately separate from `enable_index_page_level_zonemap_filter`, which does not cover the runtime filter path.
 - Introduced in: v4.2.0
 
+### enable_exchange_eager_delivery_under_limit
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether an exchange below a LIMIT passes rows on as soon as they arrive. When this is `true`, an exchange whose rows a LIMIT above it can use directly (with only projections, UNION, global dictionary decoding, an aggregation that has its own LIMIT and no aggregate functions or HAVING, or the probe side of a join in between) hands each received chunk to the operator above it at once instead of waiting for several chunks to queue up. A query with a small LIMIT, such as `SELECT DISTINCT ... LIMIT 1`, then returns as soon as it has enough rows instead of after the scans below it finish. Set it to `false` to restore the previous behavior. The value is read when a fragment is prepared, so a change applies only to queries that start afterwards.
+- Introduced in: -
+
 ### enable_json_flat
 
 - Default: true
