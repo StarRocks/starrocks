@@ -328,7 +328,7 @@ LIMIT 10
       - `metric_type` が `cosine_similarity` の場合、関数名は `approx_cosine_similarity` でなければなりません。
       - `metric_type` が `inner_product` の場合、関数名は `approx_inner_product` でなければなりません。
     - `<vector_index_distance_func>` のパラメータ要件:
-      - カラムのうちの一つ `constant_array` は、ベクターインデックス `dim` と一致する次元を持つ定数 `ARRAY<FLOAT>` でなければなりません。
+      - カラムのうちの一つ `constant_array` は、ベクターインデックス `dim` と一致する次元を持つ定数 `ARRAY<FLOAT>` でなければなりません。v4.2 以降では、Prepared statement 内で `CAST(? AS ARRAY<FLOAT>)` と記述することもできます。[Prepared statement によるベクター検索](#prepared-statement-によるベクター検索) を参照してください。
       - もう一つのカラム `vector_column` は、ベクターインデックスに対応するカラムでなければなりません。
   - ORDER の方向要件:
     - `metric_type` が `l2_distance` の場合、順序は `ASC` でなければなりません。
@@ -336,7 +336,7 @@ LIMIT 10
     - `metric_type` が `inner_product` の場合、順序は `DESC` でなければなりません。
   - `LIMIT N` 句が必要です。
 - **述語要件:**
-  - すべての述語は `<vector_index_distance_func>` 式でなければならず、`AND` と比較演算子（`>` または `<`）を使用して結合されます。比較演算子の方向は `ASC`/`DESC` の順序と一致している必要があります。具体的には:
+  - `<vector_index_distance_func>` に対する述語は範囲条件でなければならず、`AND` で結合し、比較演算子の方向は `ASC`/`DESC` の順序と一致している必要があります。`<vector_index_distance_func>` に対する述語が次の要件を満たさない場合、ベクターインデックスは使用されません。具体的には:
   - 要件 1:
     - `metric_type` が `l2_distance` の場合: `col_ref <= constant`。
     - `metric_type` が `cosine_similarity` の場合: `col_ref >= constant`。
@@ -346,7 +346,8 @@ LIMIT 10
       - `CAST(approx_l2_distance(v1, [1,2,3]) AS FLOAT)`
       - `CAST(approx_l2_distance(v1, [1,2,3]) AS DOUBLE)`
   - 要件 2:
-    - 述語は `AND` を使用し、各子述語が要件 1 を満たす必要があります。
+    - `<vector_index_distance_func>` に対する述語は `AND` を使用し、各子述語が要件 1 を満たす必要があります。
+  - v4.2 以降では、`WHERE` 句に `<vector_index_distance_func>` を参照しない条件（例: `id = 1`）を含めても、クエリはベクターインデックスを使用します。[スカラーとベクターの結合検索](#スカラーとベクターの結合検索) を参照してください。それより前のバージョンでは、すべての述語が上記の要件を満たす `<vector_index_distance_func>` 式である場合にのみ、ベクターインデックスが使用されます。
 
 #### 準備
 
@@ -419,21 +420,42 @@ ORDER BY approx_l2_distance([1,1,1,1,1], vector)
 LIMIT 1;
 ```
 
+v4.2 以降では、このようなクエリもベクターインデックスを使用します。距離の範囲条件は [範囲検索](#範囲検索) と同様にインデックスにプッシュダウンされ、その他の条件はベクター検索の前に評価されます。各 Segment で、StarRocks は次のように処理します。
+
+1. ストレージ層にプッシュダウンできる条件を評価し、一致する行の正確な集合を取得します。
+2. 一致する行の中だけでベクターインデックスを検索します。そのため、条件に一致しない行が Segment の結果の枠を占めることはありません。
+3. 一致する行数が Segment に要求する候補数（`LIMIT` に [`k_factor`](#候補数と結果のリファインを調整する) を掛けた値）以下の場合、または BE パラメータ [`vector_index_brute_selectivity_threshold`](../../administration/configuration/BE_parameters/query_loading.md#vector_index_brute_selectivity_threshold)（デフォルト: `0.01`）で指定した Segment 全体の行数に対する割合以下の場合は、インデックスを検索せず、一致するすべての行の正確な距離を計算します。一致する行が少ない場合は、インデックスを検索するよりも正確な計算のほうが高速です。
+
+ストレージ層にプッシュダウンできない条件（例: 複数のカラムを含む `col_a + col_b > 50`）と、Join によって生成されるランタイムフィルターは、各 Segment のベクター検索の後に評価されます。また、手順 2 のベクター検索が要求した件数より少ない行を返すこともあります。これらの場合、クエリの結果が `LIMIT` 件未満になることがあります。これを避けるには、BE パラメータ [`enable_vector_index_topk_underfill_fallback`](../../administration/configuration/BE_parameters/query_loading.md#enable_vector_index_topk_underfill_fallback) を `true` に設定します。StarRocks は、このような条件を含むクエリではインデックスを検索せずに正確な距離を計算し、手順 2 で返された行数が要求した件数より少ない場合は一致する行の正確な距離を再計算します。再計算は、距離の範囲条件を含まないクエリにのみ適用されます。正確な計算は CPU リソースを多く消費するため、このパラメータのデフォルトは `false` です。
+
 ##### 範囲検索
 
 ベクターデータに対して範囲検索を実行できます。
 
-次の例では、`score < 40` の条件をインデックスにプッシュダウンし、`score` の範囲でベクトルをフィルタリングします。
+次の例では、`score <= 40` の条件をインデックスにプッシュダウンし、`score` の範囲でベクトルをフィルタリングします。
 
 ```SQL
 SELECT * FROM (
     SELECT id, approx_l2_distance([1,1,1,1,1], vector) score 
     FROM test_hnsw
 ) a 
-WHERE score < 40 
+WHERE score <= 40 
 ORDER BY score 
 LIMIT 1;
 ```
+
+##### Prepared statement によるベクター検索
+
+v4.2 以降では、[Prepared statement](../../sql-reference/sql-statements/prepared_statement.md) 内のベクター検索でもベクターインデックスを使用できます。クエリベクトルは `CAST(? AS ARRAY<FLOAT>)` と記述し、`'[f1, f2, ...]'` 形式の文字列として渡します。
+
+```SQL
+PREPARE ann_stmt FROM 'SELECT id, approx_l2_distance(CAST(? AS ARRAY<FLOAT>), vector) AS score FROM test_hnsw ORDER BY score LIMIT 1';
+
+SET @query_vector = '[1,1,1,1,1]';
+EXECUTE ann_stmt USING @query_vector;
+```
+
+文字列内の値の数は、ベクターインデックスの `dim` と等しくなければなりません。文字列が `[]` で囲まれていない場合、空の要素や末尾のカンマを含む場合、または有限の数値ではない値（例: `NaN`）を含む場合は、エラーが返されます。
 
 ##### 正確な計算
 
