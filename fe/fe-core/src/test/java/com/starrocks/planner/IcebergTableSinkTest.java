@@ -37,6 +37,7 @@ import mockit.Mocked;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
+import org.apache.iceberg.types.Types;
 import org.apache.iceberg.encryption.EncryptedInputFile;
 import org.apache.iceberg.encryption.EncryptedOutputFile;
 import org.apache.iceberg.encryption.EncryptionManager;
@@ -74,6 +75,9 @@ public class IcebergTableSinkTest {
         nativeProps.put(PARQUET_ROW_GROUP_SIZE_BYTES, "1048576");
         nativeProps.put(PARQUET_COMPRESSION_LEVEL, "9");
         nativeProps.put("write.parquet.page-version", "v2");
+        nativeProps.put("write.parquet.dict-encoding-enabled.column.c1", "false");
+        nativeProps.put("write.parquet.encoding.column.c1", "DELTA_BINARY_PACKED");
+        Schema icebergSchema = new Schema(Types.NestedField.required(1, "c1", Types.IntegerType.get()));
 
         CloudConfiguration cc = CloudConfigurationFactory.buildCloudConfigurationForStorage(new HashMap<>());
 
@@ -97,6 +101,10 @@ public class IcebergTableSinkTest {
 
                 nativeTable.properties();
                 result = nativeProps;
+
+                nativeTable.schema();
+                result = icebergSchema;
+                minTimes = 0;
 
                 nativeTable.io();
                 result = fileIO;
@@ -138,6 +146,8 @@ public class IcebergTableSinkTest {
         Assertions.assertEquals("v2", t.getIceberg_table_sink().getParquet_data_page_version());
         Assertions.assertFalse(t.getIceberg_table_sink().isSetParquet_column_compression_codec());
         Assertions.assertFalse(t.getIceberg_table_sink().isSetParquet_column_compression_level());
+        Assertions.assertEquals(false, t.getIceberg_table_sink().getParquet_column_dict_encoding_enabled().get("c1"));
+        Assertions.assertEquals("DELTA_BINARY_PACKED", t.getIceberg_table_sink().getParquet_column_encoding().get("c1"));
     }
 
     @Test
@@ -208,6 +218,8 @@ public class IcebergTableSinkTest {
         Assertions.assertFalse(t.getIceberg_table_sink().isSetParquet_data_page_version());
         Assertions.assertFalse(t.getIceberg_table_sink().isSetParquet_column_compression_codec());
         Assertions.assertFalse(t.getIceberg_table_sink().isSetParquet_column_compression_level());
+        Assertions.assertFalse(t.getIceberg_table_sink().isSetParquet_column_dict_encoding_enabled());
+        Assertions.assertFalse(t.getIceberg_table_sink().isSetParquet_column_encoding());
     }
 
     @Test
@@ -219,6 +231,44 @@ public class IcebergTableSinkTest {
         Assertions.assertNull(IcebergUtil.getParquetDataPageVersion(Map.of()));
         Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetDataPageVersion(
                 Map.of("write.parquet.page-version", "2.6")));
+    }
+
+    @Test
+    public void testParquetColumnDictEncodingValidation() {
+        Assertions.assertEquals(Map.of("c1", false), IcebergUtil.getParquetColumnDictEncodingEnabled(
+                Map.of("write.parquet.dict-encoding-enabled.column.c1", "false")));
+        Assertions.assertEquals(Map.of("c1", true), IcebergUtil.getParquetColumnDictEncodingEnabled(
+                Map.of("write.parquet.dict-encoding-enabled.column.c1", "TRUE")));
+        Assertions.assertNull(IcebergUtil.getParquetColumnDictEncodingEnabled(Map.of()));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetColumnDictEncodingEnabled(
+                Map.of("write.parquet.dict-encoding-enabled.column.c1", "maybe")));
+    }
+
+    @Test
+    public void testParquetColumnEncodingValidation() {
+        Assertions.assertEquals(Map.of("c1", "DELTA_BINARY_PACKED"), IcebergUtil.getParquetColumnEncoding(
+                Map.of("write.parquet.encoding.column.c1", "delta_binary_packed")));
+        Assertions.assertNull(IcebergUtil.getParquetColumnEncoding(Map.of()));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetColumnEncoding(
+                Map.of("write.parquet.encoding.column.c1", "RLE")));
+
+        Map<String, String> encoding = IcebergUtil.getParquetColumnEncoding(
+                Map.of("write.parquet.encoding.column.c1", "DELTA_BINARY_PACKED"));
+        Assertions.assertEquals(Map.of("c1", false),
+                IcebergUtil.mergeParquetColumnDictEncodingEnabled(Map.of("c1", true), encoding));
+        Assertions.assertEquals(Map.of("c1", false),
+                IcebergUtil.mergeParquetColumnDictEncodingEnabled(null, encoding));
+
+        Schema schema = new Schema(Types.NestedField.required(1, "c1", Types.IntegerType.get()),
+                Types.NestedField.required(2, "name", Types.StringType.get()));
+        Assertions.assertEquals(Map.of("c1", "DELTA_BINARY_PACKED"), IcebergUtil.getParquetColumnEncoding(
+                Map.of("write.parquet.encoding.column.c1", "DELTA_BINARY_PACKED"), schema));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetColumnEncoding(
+                Map.of("write.parquet.encoding.column.name", "DELTA_BINARY_PACKED"), schema));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetColumnEncoding(
+                Map.of("write.parquet.encoding.column.missing", "PLAIN"), schema));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetColumnDictEncodingEnabled(
+                Map.of("write.parquet.dict-encoding-enabled.column.missing", "false"), schema));
     }
 
     /**

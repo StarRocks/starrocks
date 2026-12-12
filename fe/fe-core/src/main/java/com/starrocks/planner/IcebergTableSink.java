@@ -54,6 +54,8 @@ public class IcebergTableSink extends DataSink {
     private final Map<String, TCompressionType> parquetColumnCompressionCodec;
     private final Map<String, Integer> parquetColumnCompressionLevel;
     private final String parquetDataPageVersion;
+    private final Map<String, Boolean> parquetColumnDictEncodingEnabled;
+    private final Map<String, String> parquetColumnEncoding;
     private final long targetMaxFileSize;
     private final Integer parquetPageSizeBytes;
     private final Integer parquetDictSizeBytes;
@@ -88,6 +90,11 @@ public class IcebergTableSink extends DataSink {
         this.parquetColumnCompressionLevel = IcebergUtil.getParquetColumnCompressionLevels(
                 nativeTable.properties(), compressionType, parquetCompressionLevel, schema);
         this.parquetDataPageVersion = IcebergUtil.getParquetDataPageVersion(nativeTable.properties());
+        Schema schema = nativeTable.schema();
+        this.parquetColumnEncoding = IcebergUtil.getParquetColumnEncoding(nativeTable.properties(), schema);
+        this.parquetColumnDictEncodingEnabled = IcebergUtil.mergeParquetColumnDictEncodingEnabled(
+                IcebergUtil.getParquetColumnDictEncodingEnabled(nativeTable.properties(), schema),
+                this.parquetColumnEncoding);
         this.targetMaxFileSize = IcebergUtil.resolveTargetMaxFileSize(nativeTable, sessionVariable);
         this.parquetPageSizeBytes = IcebergUtil.getPositiveIntProperty(nativeTable.properties(), PARQUET_PAGE_SIZE_BYTES);
         this.parquetDictSizeBytes = IcebergUtil.getPositiveIntProperty(nativeTable.properties(), PARQUET_DICT_SIZE_BYTES);
@@ -146,6 +153,12 @@ public class IcebergTableSink extends DataSink {
         }
         if (parquetDataPageVersion != null) {
             tIcebergTableSink.setParquet_data_page_version(parquetDataPageVersion);
+        }
+        if (parquetColumnDictEncodingEnabled != null) {
+            tIcebergTableSink.setParquet_column_dict_encoding_enabled(parquetColumnDictEncodingEnabled);
+        }
+        if (parquetColumnEncoding != null) {
+            tIcebergTableSink.setParquet_column_encoding(parquetColumnEncoding);
         }
         tIcebergTableSink.setTarget_max_file_size(targetMaxFileSize);
         if (parquetPageSizeBytes != null) {
