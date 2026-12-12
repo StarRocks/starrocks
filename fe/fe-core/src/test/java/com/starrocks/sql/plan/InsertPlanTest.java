@@ -48,6 +48,8 @@ import com.starrocks.sql.ast.txn.BeginStmt;
 import com.starrocks.sql.ast.txn.RollbackStmt;
 import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.sql.optimizer.dump.QueryDumpInfo;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalValuesOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.thrift.TDataSink;
@@ -460,17 +462,55 @@ public class InsertPlanTest extends PlanTestBase {
         sql = "insert into duplicate_table_with_default values " +
                 "('2020-06-25', '2020-06-25 00:16:23', 'beijing', 'haidian', default, 87, -31785, " +
                 "default, default, -18446744073709550633, default, default, -2.18);";
-        try {
-            getInsertExecPlan(sql);
-        } catch (SemanticException e) {
-            Assertions.assertTrue(e.getMessage().equals("Getting analyzing error. Detail message: " +
-                    "Column has no default value, column=k5."), e.getMessage());
-        }
+        explainString = getInsertExecPlan(sql);
+        assertContains(explainString, "constant exprs: \n" +
+                "         '2020-06-25' | '2020-06-25 00:16:23' | 'beijing' | 'haidian' | NULL | " +
+                "87 | -31785 | 0 | 0 | -18446744073709550633 | -1.0 | 0.0 | -2.18");
 
         sql = "insert into duplicate_table_with_default(K1,k2,k3) " +
                 "values('2020-06-25', '2020-06-25 00:16:23', 'beijing')";
         explainString = getInsertExecPlan(sql);
         Assertions.assertTrue(explainString.contains("<slot 1> : 1: column_0"));
+    }
+
+    @Test
+    public void testInsertNullableDefaults() throws Exception {
+        starRocksAssert.withTable("""
+                CREATE TABLE insert_nullable_defaults (
+                    id INT NOT NULL, a INT NULL DEFAULT NULL, b VARCHAR(100) NULL,
+                    c BOOLEAN NULL, d DATE NULL, e DECIMAL(10,2) NULL,
+                    f INT NULL DEFAULT '100', g INT NOT NULL DEFAULT '200'
+                ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+                PROPERTIES ("replication_num" = "1")
+                """);
+        String sql = "insert into insert_nullable_defaults values (1, default, default, default, default, default, " +
+                "default, default)";
+        InsertStmt stmt = (InsertStmt) SqlParser.parse(sql, connectContext.getSessionVariable().getSqlMode()).get(0);
+        ExecPlan plan = getInsertExecPlanObject(stmt, sql);
+        assertContains(plan.getExplainString(TExplainLevel.NORMAL),
+                "1 | NULL | NULL | NULL | NULL | NULL | 100 | 200");
+
+        PhysicalValuesOperator values =
+                Assertions.assertInstanceOf(PhysicalValuesOperator.class, plan.getPhysicalPlan().getOp());
+        List<ScalarOperator> row = values.getRows().get(0);
+        List<Column> columns = stmt.getTargetTable().getBaseSchema();
+        for (int i = 1; i <= 5; i++) {
+            Assertions.assertTrue(row.get(i).isConstantNull(), columns.get(i).getName());
+            Assertions.assertEquals(columns.get(i).getType(), row.get(i).getType());
+        }
+    }
+
+    @Test
+    public void testInsertNotNullWithoutDefault() throws Exception {
+        starRocksAssert.withTable("""
+                CREATE TABLE insert_not_null_without_default (id INT NOT NULL, required_v INT NOT NULL)
+                DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+                PROPERTIES ("replication_num" = "1")
+                """);
+        SemanticException error = Assertions.assertThrows(SemanticException.class,
+                () -> getInsertExecPlan("insert into insert_not_null_without_default values (1, default)"));
+        Assertions.assertEquals("Getting analyzing error. Detail message: " +
+                "Column has no default value, column=required_v.", error.getMessage());
     }
 
     public static DataSink getDataSink(String originStmt) throws Exception {
@@ -2163,6 +2203,12 @@ public class InsertPlanTest extends PlanTestBase {
         Assertions.assertFalse(plan.isPlainInsertOnEmptyPartitions());
         Assertions.assertNotEquals(TPartialUpdateMode.UNKNOWN_MODE,
                 ((OlapTableSink) plan.getFragments().get(0).getSink()).getPartialUpdateMode());
+        assertContains(getInsertExecPlan("insert into tpk_autoinc values (1, default, 2)"), "1 | NULL | 2");
+        SemanticException nullError = Assertions.assertThrows(SemanticException.class,
+                () -> getInsertExecPlan("insert into tpk_autoinc values (1, null, 2)"));
+        assertContains(nullError.getMessage(),
+                " `NULL` value is not supported for an AUTO_INCREMENT column: id You can use `default` for an" +
+                        " AUTO INCREMENT column");
 
         // An automatic-partition table with no partition yet: nothing has ever been committed to it, the
         // partitions this load creates start at the initial version and the commit check covers them.
