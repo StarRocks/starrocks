@@ -320,6 +320,14 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：ハイブリッド行指向・列指向ストレージ機能を有効にするかどうか。
 - 導入時期：v3.2.3
 
+### `enable_experimental_geo_table`
+
+- デフォルト：false
+- タイプ：Boolean
+- 単位：-
+- 変更可能：No
+- 説明：分離された shared-nothing テストクラスターで、ネイティブ GEO 列を含むテーブルの実験的な作成を有効にします。各 FE の起動前に `fe.conf` で設定します。無効化すると新規作成は拒否されますが、再起動時には既存の GEO メタデータを復元できます。混在バージョンでの運用とダウングレードの互換性は未確認です。
+
 ### `enable_fast_schema_evolution`
 
 - デフォルト：true

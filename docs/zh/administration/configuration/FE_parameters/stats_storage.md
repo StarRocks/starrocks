@@ -320,6 +320,14 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 是否启用混合行存和列存功能。
 - 引入版本: v3.2.3
 
+### `enable_experimental_geo_table`
+
+- 默认值: false
+- 类型: Boolean
+- 单位: -
+- 是否可变: No
+- 描述: 仅在隔离的存算一体测试集群中启用实验性的原生 GEO 建表能力。在每个 FE 启动前在 `fe.conf` 中设置此参数。关闭后禁止新建 GEO 表，重启时仍可恢复已有的 GEO 元数据。混合版本运行和降级兼容性尚未验证。
+
 ### `enable_fast_schema_evolution`
 
 - 默认值: true

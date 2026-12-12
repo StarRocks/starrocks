@@ -1,0 +1,200 @@
+// Copyright 2021-present StarRocks, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package com.starrocks.sql.analyzer;
+
+import com.starrocks.catalog.Column;
+import com.starrocks.catalog.Table;
+import com.starrocks.common.AnalysisException;
+import com.starrocks.common.Config;
+import com.starrocks.common.DdlException;
+import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.ShowExecutor;
+import com.starrocks.server.RunMode;
+import com.starrocks.sql.ast.ShowStmt;
+import com.starrocks.type.GeoType;
+import com.starrocks.type.GeoTypeDescriptor;
+import com.starrocks.type.Type;
+import com.starrocks.type.TypeDeserializer;
+import com.starrocks.utframe.StarRocksAssert;
+import com.starrocks.utframe.UtFrameUtils;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+
+import java.util.List;
+
+import static com.starrocks.type.GeoTypeDescriptor.EdgeAlgorithm.PLANAR;
+import static com.starrocks.type.GeoTypeDescriptor.EdgeAlgorithm.SPHERICAL;
+import static com.starrocks.type.GeoTypeDescriptor.LogicalType.GEOGRAPHY;
+import static com.starrocks.type.GeoTypeDescriptor.LogicalType.GEOMETRY;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class CreateTableGeoColumnTest {
+    private static final String DB = "geo_ddl";
+    private static final String DUPLICATE = " DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1";
+    private static final String REPLICATION = " PROPERTIES('replication_num'='1')";
+    private static final String CREATE = "CREATE TABLE %s (id BIGINT NOT NULL, location GEOGRAPHY NULL DEFAULT NULL,"
+            + " shape GEOMETRY('EPSG:03857'))" + DUPLICATE + REPLICATION;
+    private static ConnectContext context;
+    private static StarRocksAssert sql;
+    private boolean previousGate;
+
+    @BeforeAll
+    static void createDatabase() throws Exception {
+        UtFrameUtils.createMinStarRocksCluster();
+        context = UtFrameUtils.createDefaultCtx();
+        sql = new StarRocksAssert(context).withDatabase(DB).useDatabase(DB);
+    }
+
+    @BeforeEach
+    void openGate() {
+        previousGate = Config.enable_experimental_geo_table;
+        Config.enable_experimental_geo_table = true;
+    }
+
+    @AfterEach
+    void restoreGate() {
+        Config.enable_experimental_geo_table = previousGate;
+    }
+
+    @Test
+    void createsNativeGeoColumnsAndPreservesTheirDescriptors() throws Exception {
+        sql.withTable(CREATE.formatted("locations"));
+        Table table = table("locations");
+        checkColumn(table.getColumn("location"), new GeoTypeDescriptor(GEOGRAPHY, SPHERICAL, "OGC:CRS84", 4326));
+        checkColumn(table.getColumn("shape"), new GeoTypeDescriptor(GEOMETRY, PLANAR, "EPSG:03857", 3857));
+
+        List<List<String>> desc = show("DESC locations");
+        assertEquals("bigint", desc.get(0).get(1));
+        assertEquals("GEOGRAPHY", desc.get(1).get(1));
+        assertEquals("GEOMETRY('EPSG:03857')", desc.get(2).get(1));
+        String ddl = show("SHOW CREATE TABLE locations").get(0).get(1);
+        assertTrue(ddl.contains("`location` GEOGRAPHY"), ddl);
+        assertTrue(ddl.contains("`shape` GEOMETRY('EPSG:03857')"), ddl);
+    }
+
+    private static void checkColumn(Column column, GeoTypeDescriptor descriptor) {
+        GeoType type = assertInstanceOf(GeoType.class, column.getType());
+        assertFalse(type.isSupported());
+        assertFalse(column.isKey());
+        assertTrue(column.isAllowNull());
+        assertNull(column.getDefaultValue());
+        assertEquals(descriptor, type.getGeoDescriptor());
+        assertEquals(descriptor, assertInstanceOf(GeoType.class,
+                TypeDeserializer.fromThrift(column.toThrift().getType_desc())).getGeoDescriptor());
+        assertEquals(descriptor, assertInstanceOf(GeoType.class,
+                Column.fromProto(column.toProto()).getType()).getGeoDescriptor());
+    }
+
+    @Test
+    void rejectsWhenGateIsClosed() {
+        Config.enable_experimental_geo_table = false;
+        rejectCreate(AnalysisException.class, CREATE.formatted("rejected"), "Unsupported data type: GEOGRAPHY");
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "(id BIGINT NOT NULL, g GEOGRAPHY) PRIMARY KEY(id) DISTRIBUTED BY HASH(id) | require a DUPLICATE KEY",
+            "(id BIGINT NOT NULL, g GEOGRAPHY) UNIQUE KEY(id) DISTRIBUTED BY HASH(id) | require a DUPLICATE KEY",
+            "(id BIGINT NOT NULL, g GEOGRAPHY REPLACE) AGGREGATE KEY(id) DISTRIBUTED BY HASH(id) | require a DUPLICATE KEY",
+            "(g GEOGRAPHY NOT NULL, id BIGINT) DUPLICATE KEY(g) DISTRIBUTED BY HASH(id) | Invalid data type of key column 'g'",
+            "(id BIGINT, g GEOGRAPHY) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) ORDER BY(g) | Sort key column[g]",
+            "(id BIGINT, g GEOGRAPHY) DUPLICATE KEY(id) PARTITION BY (g) DISTRIBUTED BY HASH(id) | Invalid partition column 'g'",
+            "(id BIGINT, g GEOGRAPHY, INDEX idx(g) USING BITMAP) DUPLICATE KEY(id) | is not supported in bitmap index",
+            "(id BIGINT, g GEOGRAPHY NOT NULL) DUPLICATE KEY(id) | Native GEO value columns must be nullable",
+            "(id BIGINT, g GEOGRAPHY DEFAULT 'x') DUPLICATE KEY(id) | only support DEFAULT NULL",
+            "(id BIGINT, g GEOGRAPHY AS ST_GeogFromText('POINT (1 2)')) DUPLICATE KEY(id) | Generated columns cannot",
+            "(id BIGINT, g ARRAY<GEOGRAPHY>) DUPLICATE KEY(id) | Nested GEO columns",
+            "(id BIGINT, g MAP<INT, GEOGRAPHY>) DUPLICATE KEY(id) | Nested GEO columns",
+            "(id BIGINT, g MAP<GEOGRAPHY, INT>) DUPLICATE KEY(id) | for map's key",
+            "(id BIGINT, g STRUCT<f GEOGRAPHY>) DUPLICATE KEY(id) | Nested GEO columns"
+    })
+    void rejectsUnsupportedDefinitions(String definition, String message) {
+        rejectCreate(AnalysisException.class, "CREATE TABLE rejected " + definition + REPLICATION, message);
+    }
+
+    @Test
+    void checksNestingDepthBeforeInspectingGeoLeaves() {
+        int depth = Type.MAX_NESTING_DEPTH;
+        String type = "ARRAY<".repeat(depth) + "GEOGRAPHY" + ">".repeat(depth);
+        rejectCreate(AnalysisException.class, "CREATE TABLE rejected (id BIGINT, g " + type + ")" + DUPLICATE + REPLICATION,
+                "Type exceeds the maximum nesting depth");
+    }
+
+    @Test
+    void rejectsUnsupportedStorageRoles() {
+        String prefix = "CREATE TABLE rejected (id BIGINT, g GEOGRAPHY) DUPLICATE KEY(id)";
+        rejectCreate(DdlException.class, prefix + " DISTRIBUTED BY HASH(g) BUCKETS 1" + REPLICATION,
+                "column can not be distribution column");
+        rejectCreate(DdlException.class, prefix + " PARTITION BY RANGE(g) (PARTITION p VALUES LESS THAN (MAXVALUE))"
+                + " DISTRIBUTED BY HASH(id) BUCKETS 1" + REPLICATION, "cannot be a range partition key");
+        rejectCreate(DdlException.class, prefix + " DISTRIBUTED BY HASH(id) BUCKETS 1"
+                + " PROPERTIES('replication_num'='1','bloom_filter_columns'='g')", "Invalid bloom filter column 'g'");
+    }
+
+    @Test
+    void rejectsSharedData() {
+        String previousMode = Config.run_mode;
+        try {
+            Config.run_mode = "shared_data";
+            RunMode.detectRunMode();
+            rejectCreate(AnalysisException.class, CREATE.formatted("rejected"), "require a permanent shared-nothing OLAP table");
+        } finally {
+            Config.run_mode = previousMode;
+            RunMode.detectRunMode();
+        }
+    }
+
+    @Test
+    void otherDdlCannotUseTheCreateTableGate() throws Exception {
+        sql.withTable(CREATE.formatted("geo_source"));
+        rejectAnalysis("CREATE TABLE rejected LIKE geo_source", "CREATE TABLE LIKE does not support native GEO columns");
+        rejectCreate(AnalysisException.class, "CREATE TABLE rejected AS SELECT CAST(NULL AS GEOGRAPHY) AS g",
+                "Unsupported data type: GEOGRAPHY");
+        rejectAnalysis("ALTER TABLE geo_source ADD COLUMN g GEOGRAPHY", "Unsupported data type: GEOGRAPHY");
+        rejectAnalysis("ALTER TABLE geo_source MODIFY COLUMN location GEOGRAPHY", "Unsupported data type: GEOGRAPHY");
+        assertNull(table("rejected"));
+        assertNull(table("geo_source").getColumn("g"));
+    }
+
+    private static void rejectCreate(Class<? extends Exception> error, String ddl, String message) {
+        Exception exception = assertThrows(error, () -> sql.withTable(ddl));
+        assertTrue(exception.getMessage().contains(message), exception::getMessage);
+        assertNull(table("rejected"));
+    }
+
+    private static void rejectAnalysis(String ddl, String message) {
+        AnalysisException exception = assertThrows(AnalysisException.class,
+                () -> UtFrameUtils.parseStmtWithNewParser(ddl, context));
+        assertTrue(exception.getMessage().contains(message), exception::getMessage);
+    }
+
+    private static Table table(String name) {
+        return context.getGlobalStateMgr().getLocalMetastore().getTable(DB, name);
+    }
+
+    private static List<List<String>> show(String ddl) throws Exception {
+        ShowStmt statement = (ShowStmt) UtFrameUtils.parseStmtWithNewParser(ddl, context);
+        return ShowExecutor.execute(statement, context).getResultRows();
+    }
+}

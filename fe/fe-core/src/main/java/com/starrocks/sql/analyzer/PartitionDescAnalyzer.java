@@ -539,7 +539,7 @@ public class PartitionDescAnalyzer {
             for (ColumnDef columnDef : columnDefs) {
                 if (columnDef.getName().equals(partitionCol)) {
                     if (columnDef.getType().isFloatingPointType() || columnDef.getType().isComplexType()
-                            || columnDef.getType().isDecimalOfAnyVersion()) {
+                            || columnDef.getType().isDecimalOfAnyVersion() || columnDef.getType().isGeoType()) {
                         throw new AnalysisException(String.format("Invalid partition column '%s': %s",
                                 columnDef.getName(), "invalid data type " + columnDef.getType()));
                     }

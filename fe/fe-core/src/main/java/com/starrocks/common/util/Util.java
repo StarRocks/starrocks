@@ -46,6 +46,7 @@ import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.GrantRevokePrivilegeObjects;
 import com.starrocks.type.ArrayType;
+import com.starrocks.type.GeoType;
 import com.starrocks.type.MapType;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.ScalarType;
@@ -278,6 +279,11 @@ public class Util {
     }
 
     public static int schemaHash(int schemaVersion, List<Column> columns, Set<String> bfColumns, double bfFpp) {
+        return schemaHash(schemaVersion, columns, bfColumns, bfFpp, false);
+    }
+
+    public static int schemaHash(int schemaVersion, List<Column> columns, Set<String> bfColumns, double bfFpp,
+                                 boolean allowNativeGeo) {
         Adler32 adler32 = new Adler32();
         adler32.update(schemaVersion);
         List<String> indexColumnNames = Lists.newArrayList();
@@ -285,7 +291,8 @@ public class Util {
         // columns
         for (Column column : columns) {
             adler32.update(column.getName().getBytes(StandardCharsets.UTF_8));
-            String typeString = columnHashString(column.getType());
+            Type type = column.getType();
+            String typeString = allowNativeGeo && type instanceof GeoType ? type.toSql() : columnHashString(type);
             if (typeString == null) {
                 throw new SemanticException("Type:%s of column:%s does not support",
                         column.getType().toString(), column.getName());
@@ -347,10 +354,10 @@ public class Util {
         return true;
     }
 
-    public static boolean checkColumnSupported(List<Column> columns) {
+    public static boolean checkColumnSupported(List<Column> columns, boolean allowNativeGeo) {
         for (Column column : columns) {
             Type type = column.getType();
-            if (!checkTypeSupported(type)) {
+            if (!(allowNativeGeo && type instanceof GeoType) && !checkTypeSupported(type)) {
                 throw new SemanticException("Type:%s of column:%s does not support",
                         column.getType().toString(), column.getName());
             }

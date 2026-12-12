@@ -203,6 +203,23 @@ col_name col_type [agg_type] [NULL | NOT NULL] [DEFAULT "default_value"] [AUTO_I
 
 - BITMAP: ビットマップ型は、長さやデフォルト値を指定する必要がありません。符号なしのbigint数値のセットを表します。最大の要素は2^64 - 1まで可能です。
 
+#### 実験的なネイティブ GEO 列
+
+分離された shared-nothing OLAP テストクラスターで、FE の起動前に `fe.conf` の [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table) を `true` に設定します。互換性のある FE と BE のビルドを使用してください。この実験機能の対象はテーブル作成です。データの取り込み、ストレージのライフサイクル、混在バージョンでの運用は対象外です。
+
+DUPLICATE KEY テーブルの NULL 許容スカラー値列をサポートします。`DEFAULT NULL` を指定するか、デフォルト値を省略してください。`GEOGRAPHY` は球面の辺と `OGC:CRS84` を使用し、`GEOMETRY('<CRS>')` は平面の辺を使用して明示した CRS 識別子を保持します。GEO 列をキー列、ソート列、パーティション列、分散列、インデックス列（ブルームフィルターを含む）、生成列には使用できません。CTAS、CREATE TABLE LIKE、ALTER ADD/MODIFY COLUMN、およびネストされた GEO 列は対象外です。
+
+```SQL
+CREATE TABLE locations (
+    id BIGINT NOT NULL,
+    location GEOGRAPHY NULL DEFAULT NULL,
+    shape GEOMETRY('EPSG:03857') NULL DEFAULT NULL
+)
+DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+```
+
 ### `agg_type`
 
 集計タイプ。指定しない場合、このカラムはキーカラムです。

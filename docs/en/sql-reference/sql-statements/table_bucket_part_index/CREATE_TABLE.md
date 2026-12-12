@@ -192,6 +192,23 @@ Specific column information, such as types and ranges:
 - HLL (1~16385 bytes): For HLL type, there's no need to specify length or default value. The length will be controlled within the system according to data aggregation. HLL column can only be queried or used by [hll_union_agg](../../sql-functions/aggregate-functions/hll_union_agg.md), [Hll_cardinality](../../sql-functions/scalar-functions/hll_cardinality.md), and [hll_hash](../../sql-functions/scalar-functions/hll_hash.md).
 - BITMAP: Bitmap type does not require specified length or default value. It represents a set of unsigned bigint numbers. The largest element could be up to 2^64 - 1.
 
+#### Experimental native GEO columns
+
+On an isolated shared-nothing OLAP test cluster, set [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table) to `true` in `fe.conf` before starting the FE. Use compatible FE and BE builds. Ingestion, lifecycle, and mixed-version compatibility are outside this experimental support.
+
+Only nullable scalar value columns in DUPLICATE KEY tables are supported. Use `DEFAULT NULL` or omit the default. `GEOGRAPHY` uses spherical edges and `OGC:CRS84`. `GEOMETRY('<CRS>')` uses planar edges and preserves the explicit CRS identifier. GEO columns cannot be keys, sort, partition or distribution columns, indexed columns (including bloom filters), or generated columns. CTAS, CREATE TABLE LIKE, ALTER ADD/MODIFY COLUMN, and nested GEO columns are outside this scope.
+
+```SQL
+CREATE TABLE locations (
+    id BIGINT NOT NULL,
+    location GEOGRAPHY NULL DEFAULT NULL,
+    shape GEOMETRY('EPSG:03857') NULL DEFAULT NULL
+)
+DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+```
+
 ### `agg_type`
 
 Aggregation type. If not specified, this column is a key column.
