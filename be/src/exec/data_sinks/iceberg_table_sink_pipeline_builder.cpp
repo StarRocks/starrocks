@@ -97,8 +97,7 @@ void set_parquet_column_compression(const TIcebergTableSink& sink, std::map<std:
     }
     if (sink.__isset.parquet_column_compression_level) {
         for (const auto& [column, level] : sink.parquet_column_compression_level) {
-            (*options)[formats::ParquetWriterOptions::COLUMN_COMPRESSION_LEVEL_PREFIX + column] =
-                    std::to_string(level);
+            (*options)[formats::ParquetWriterOptions::COLUMN_COMPRESSION_LEVEL_PREFIX + column] = std::to_string(level);
         }
     }
 }
