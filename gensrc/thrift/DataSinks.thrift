@@ -333,6 +333,11 @@ struct TIcebergTableSink {
     17: optional i32 parquet_compression_level
     // Explicit data-page version for Parquet data files. Unset uses the BE default (v1).
     18: optional string parquet_data_page_version
+    // Field 19 is reserved for parquet_page_row_limit.
+    // Per-column Parquet compression for data files. Unset when no Iceberg
+    // write.parquet.compression-codec.column.* / compression-level.column.* properties are set.
+    20: optional map<string, Types.TCompressionType> parquet_column_compression_codec
+    21: optional map<string, i32> parquet_column_compression_level
 }
 
 struct THiveTableSink {

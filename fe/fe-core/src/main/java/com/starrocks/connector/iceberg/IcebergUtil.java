@@ -26,6 +26,7 @@ import com.starrocks.credential.CloudType;
 import com.starrocks.planner.SlotDescriptor;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.thrift.TCompressionType;
 import com.starrocks.thrift.TExprMinMaxValue;
 import com.starrocks.thrift.TExprNodeType;
 import org.apache.iceberg.FileFormat;
@@ -43,6 +44,7 @@ import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.LocationUtil;
+import org.apache.iceberg.util.PropertyUtil;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -58,6 +60,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
+import static com.starrocks.sql.ast.OutFileClause.PARQUET_COMPRESSION_TYPE_MAP;
+
 public final class IcebergUtil {
     private static final Logger LOG = LogManager.getLogger(IcebergUtil.class);
 
@@ -66,6 +70,12 @@ public final class IcebergUtil {
     // `connector_sink_target_max_file_size` is set. Kept at 1 GiB to preserve
     // StarRocks' historical default; Iceberg's own default is 512 MiB.
     static final long DEFAULT_TARGET_FILE_SIZE_BYTES = 1024L * 1024 * 1024;
+
+    // Iceberg 1.12.0 does not export these TableProperties constants yet.
+    public static final String PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX =
+            "write.parquet.compression-codec.column.";
+    public static final String PARQUET_COLUMN_COMPRESSION_LEVEL_PREFIX =
+            "write.parquet.compression-level.column.";
 
     /** Returns an explicitly configured positive Parquet writer size, or null when absent. */
     public static Integer getPositiveIntProperty(Map<String, String> properties, String key) {
@@ -88,29 +98,83 @@ public final class IcebergUtil {
         if (value == null) {
             return null;
         }
-        final int level;
-        try {
-            level = Integer.parseInt(value);
-        } catch (NumberFormatException e) {
-            throw new IllegalArgumentException("write.parquet.compression-level must be an integer: " + value, e);
+        return parseParquetCompressionLevel(TableProperties.PARQUET_COMPRESSION_LEVEL, value, codec);
+    }
+
+    /**
+     * Per-column Iceberg codec overrides keyed by Iceberg field name (used as the Parquet path).
+     * Unknown column names are skipped with a warning, matching Iceberg's writer.
+     */
+    public static Map<String, TCompressionType> getParquetColumnCompressionCodecs(Map<String, String> properties) {
+        return getParquetColumnCompressionCodecs(properties, null);
+    }
+
+    public static Map<String, TCompressionType> getParquetColumnCompressionCodecs(Map<String, String> properties,
+                                                                                  Schema schema) {
+        Map<String, TCompressionType> result = new HashMap<>();
+        if (properties == null || properties.isEmpty()) {
+            return result;
         }
-        boolean supported;
-        switch (codec.toLowerCase(Locale.ROOT)) {
-            case "zstd":
-                supported = level >= -131072 && level <= 22;
-                break;
-            case "gzip":
-                supported = level >= -1 && level <= 9;
-                break;
-            case "brotli":
-                supported = level >= 0 && level <= 11;
-                break;
-            default:
-                throw new IllegalArgumentException("write.parquet.compression-level is unsupported for codec " + codec);
+        for (Map.Entry<String, String> entry :
+                PropertyUtil.propertiesWithPrefix(properties, PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX).entrySet()) {
+            String column = entry.getKey();
+            if (shouldSkipColumnCompressionOverride(schema, column)) {
+                continue;
+            }
+            String value = entry.getValue();
+            TCompressionType codec = value == null ? null
+                    : PARQUET_COMPRESSION_TYPE_MAP.get(value.toLowerCase(Locale.ROOT));
+            Preconditions.checkArgument(codec != null,
+                    "write.parquet.compression-codec.column.%s has unsupported codec: %s", column, value);
+            result.put(column, codec);
         }
-        Preconditions.checkArgument(supported, "write.parquet.compression-level %s is invalid for codec %s",
-                value, codec);
-        return level;
+        return result;
+    }
+
+    /**
+     * Per-column Iceberg compression-level overrides after Iceberg's codec/level fallback:
+     * if a column overrides the codec but not the level, apply table-wide
+     * {@code write.parquet.compression-level} only when that codec equals the table codec;
+     * otherwise leave the column level unset so the overriding codec's default is used.
+     */
+    public static Map<String, Integer> getParquetColumnCompressionLevels(Map<String, String> properties,
+                                                                         String tableCodec, Integer tableLevel) {
+        return getParquetColumnCompressionLevels(properties, tableCodec, tableLevel, null);
+    }
+
+    public static Map<String, Integer> getParquetColumnCompressionLevels(Map<String, String> properties,
+                                                                         String tableCodec, Integer tableLevel,
+                                                                         Schema schema) {
+        Map<String, Integer> result = new HashMap<>();
+        if (properties == null || properties.isEmpty()) {
+            return result;
+        }
+        Map<String, TCompressionType> columnCodecs = getParquetColumnCompressionCodecs(properties, schema);
+        TCompressionType tableCompression = tableCodec == null ? null
+                : PARQUET_COMPRESSION_TYPE_MAP.get(tableCodec.toLowerCase(Locale.ROOT));
+        for (Map.Entry<String, String> entry :
+                PropertyUtil.propertiesWithPrefix(properties, PARQUET_COLUMN_COMPRESSION_LEVEL_PREFIX).entrySet()) {
+            String column = entry.getKey();
+            if (shouldSkipColumnCompressionOverride(schema, column)) {
+                continue;
+            }
+            TCompressionType effective = columnCodecs.getOrDefault(column, tableCompression);
+            String effectiveCodecName = effective != null ? parquetCompressionCodecName(effective) : tableCodec;
+            result.put(column, parseParquetCompressionLevel(
+                    PARQUET_COLUMN_COMPRESSION_LEVEL_PREFIX + column, entry.getValue(), effectiveCodecName));
+        }
+        if (tableLevel == null || tableCompression == null) {
+            return result;
+        }
+        for (Map.Entry<String, TCompressionType> entry : columnCodecs.entrySet()) {
+            if (result.containsKey(entry.getKey())) {
+                continue;
+            }
+            if (entry.getValue() == tableCompression) {
+                result.put(entry.getKey(), tableLevel);
+            }
+        }
+        return result;
     }
 
     /** Returns an explicit Iceberg Parquet data-page version, or null when absent. */
@@ -122,6 +186,67 @@ public final class IcebergUtil {
         Preconditions.checkArgument("v1".equalsIgnoreCase(value) || "v2".equalsIgnoreCase(value),
                 "write.parquet.page-version must be v1 or v2: %s", value);
         return value.toLowerCase(Locale.ROOT);
+    }
+
+    private static int parseParquetCompressionLevel(String property, String value, String codec) {
+        final int level;
+        try {
+            level = Integer.parseInt(value);
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(property + " must be an integer: " + value, e);
+        }
+        String normalized = codec == null ? "" : codec.toLowerCase(Locale.ROOT);
+        boolean supported;
+        switch (normalized) {
+            case "zstd":
+                supported = level >= -131072 && level <= 22;
+                break;
+            case "gzip":
+                supported = level >= -1 && level <= 9;
+                break;
+            case "brotli":
+                supported = level >= 0 && level <= 11;
+                break;
+            default:
+                throw new IllegalArgumentException(property + " is unsupported for codec " + codec);
+        }
+        Preconditions.checkArgument(supported, "%s %s is invalid for codec %s", property, value, codec);
+        return level;
+    }
+
+    private static boolean shouldSkipColumnCompressionOverride(Schema schema, String column) {
+        if (column == null || column.isEmpty()) {
+            return true;
+        }
+        if (schema == null) {
+            return false;
+        }
+        if (schema.findField(column) == null) {
+            LOG.warn("Skipping per-column Parquet compression config for missing field: {}", column);
+            return true;
+        }
+        return false;
+    }
+
+    private static String parquetCompressionCodecName(TCompressionType codec) {
+        switch (codec) {
+            case SNAPPY:
+                return "snappy";
+            case GZIP:
+                return "gzip";
+            case BROTLI:
+                return "brotli";
+            case ZSTD:
+                return "zstd";
+            case LZ4:
+                return "lz4";
+            case NO_COMPRESSION:
+                return "uncompressed";
+            case ZLIB:
+                return "zlib";
+            default:
+                return codec.name().toLowerCase(Locale.ROOT);
+        }
     }
 
     public static String fileName(String path) {

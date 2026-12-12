@@ -29,6 +29,8 @@ import com.starrocks.thrift.TIcebergTableSink;
 import com.starrocks.thrift.TIcebergWriteMode;
 import org.apache.iceberg.Table;
 
+import java.util.Map;
+
 import static com.starrocks.sql.ast.OutFileClause.PARQUET_COMPRESSION_TYPE_MAP;
 import static org.apache.iceberg.TableProperties.DEFAULT_FILE_FORMAT;
 import static org.apache.iceberg.TableProperties.DEFAULT_FILE_FORMAT_DEFAULT;
@@ -85,6 +87,8 @@ public class IcebergRowDeltaSink extends DataSink {
     private final String dataLocation;
     private final String dataCompressionType;
     private final Integer parquetCompressionLevel;
+    private final Map<String, TCompressionType> parquetColumnCompressionCodec;
+    private final Map<String, Integer> parquetColumnCompressionLevel;
     private final String parquetDataPageVersion;
     private final String deleteCompressionType;
     private final long targetMaxFileSize;
@@ -126,6 +130,10 @@ public class IcebergRowDeltaSink extends DataSink {
         String dataCodec = nativeTable.properties().getOrDefault(PARQUET_COMPRESSION, sessionCodec);
         this.dataCompressionType = dataCodec;
         this.parquetCompressionLevel = IcebergUtil.getParquetCompressionLevel(nativeTable.properties(), dataCodec);
+        this.parquetColumnCompressionCodec =
+                IcebergUtil.getParquetColumnCompressionCodecs(nativeTable.properties(), nativeTable.schema());
+        this.parquetColumnCompressionLevel = IcebergUtil.getParquetColumnCompressionLevels(
+                nativeTable.properties(), dataCodec, parquetCompressionLevel, nativeTable.schema());
         this.parquetDataPageVersion = IcebergUtil.getParquetDataPageVersion(nativeTable.properties());
         this.deleteCompressionType = nativeTable.properties().getOrDefault(DELETE_PARQUET_COMPRESSION, dataCodec);
         this.targetMaxFileSize = IcebergUtil.resolveTargetMaxFileSize(nativeTable, sessionVariable);
@@ -215,6 +223,12 @@ public class IcebergRowDeltaSink extends DataSink {
         tIcebergTableSink.setCompression_type(dataCompression);
         if (parquetCompressionLevel != null) {
             tIcebergTableSink.setParquet_compression_level(parquetCompressionLevel);
+        }
+        if (parquetColumnCompressionCodec != null && !parquetColumnCompressionCodec.isEmpty()) {
+            tIcebergTableSink.setParquet_column_compression_codec(parquetColumnCompressionCodec);
+        }
+        if (parquetColumnCompressionLevel != null && !parquetColumnCompressionLevel.isEmpty()) {
+            tIcebergTableSink.setParquet_column_compression_level(parquetColumnCompressionLevel);
         }
         if (parquetDataPageVersion != null) {
             tIcebergTableSink.setParquet_data_page_version(parquetDataPageVersion);

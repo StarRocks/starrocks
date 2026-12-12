@@ -89,6 +89,9 @@ struct ParquetWriterOptions : FileWriterOptions {
     int64_t write_batch_size = 4096;
     int64_t rowgroup_size = 128L * 1024 * 1024; // 128MB
     std::optional<int> compression_level;
+    // Per-column codec/level overrides. Columns absent from these maps use the table-wide values.
+    std::unordered_map<std::string, TCompressionType::type> column_compression_codec;
+    std::unordered_map<std::string, int> column_compression_level;
     std::optional<std::vector<FileColumnId>> column_ids = std::nullopt;
     std::string time_zone = TimezoneUtils::default_time_zone;
     bool use_legacy_decimal_encoding = false;
@@ -119,6 +122,8 @@ struct ParquetWriterOptions : FileWriterOptions {
     inline static std::string ROW_GROUP_SIZE_BYTES = "write.parquet.row-group-size-bytes";
     inline static std::string COMPRESSION_LEVEL = "write.parquet.compression-level";
     inline static std::string DATA_PAGE_VERSION = "write.parquet.page-version";
+    inline static std::string COLUMN_COMPRESSION_CODEC_PREFIX = "write.parquet.compression-codec.column.";
+    inline static std::string COLUMN_COMPRESSION_LEVEL_PREFIX = "write.parquet.compression-level.column.";
 };
 
 class ParquetFileWriter final : public FileWriter {
