@@ -14,6 +14,7 @@
 
 package com.starrocks.type;
 
+import com.google.common.base.Ascii;
 import com.google.gson.annotations.SerializedName;
 
 import java.util.Objects;
@@ -91,7 +92,45 @@ public final class GeoTypeDescriptor {
 
     public boolean isSemanticallyCompatible(GeoTypeDescriptor other) {
         return other != null && !crs.isEmpty() && logicalType == other.logicalType
-                && edgeAlgorithm == other.edgeAlgorithm && crs.equals(other.crs);
+                && edgeAlgorithm == other.edgeAlgorithm && crsEquals(crs, other.crs);
+    }
+
+    /** Compares CRS identifiers for semantic compatibility. URI spellings match exactly. */
+    public static boolean crsEquals(String left, String right) {
+        return left.equals(right) || (Ascii.equalsIgnoreCase(left, right) && !isUri(left) && !isUri(right));
+    }
+
+    private static boolean isUri(String crs) {
+        if (startsWithIgnoreCase(crs, "urn:")) {
+            return true;
+        }
+        int separator = crs.indexOf(':');
+        if (separator <= 0 || !crs.startsWith("//", separator + 1) || !isAsciiLetter(crs.charAt(0))) {
+            return false;
+        }
+        for (int i = 1; i < separator; i++) {
+            char c = crs.charAt(i);
+            if (!isAsciiLetter(c) && (c < '0' || c > '9') && c != '+' && c != '-' && c != '.') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isAsciiLetter(char c) {
+        return Ascii.isLowerCase(c) || Ascii.isUpperCase(c);
+    }
+
+    private static boolean startsWithIgnoreCase(String text, String lowerCasePrefix) {
+        if (text.length() < lowerCasePrefix.length()) {
+            return false;
+        }
+        for (int i = 0; i < lowerCasePrefix.length(); i++) {
+            if (Ascii.toLowerCase(text.charAt(i)) != lowerCasePrefix.charAt(i)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     @Override
@@ -119,26 +158,26 @@ public final class GeoTypeDescriptor {
     }
 
     private static Integer deriveSrid(String crs) {
-        if (crs.equals("OGC:CRS84")) {
+        if (Ascii.equalsIgnoreCase(crs, "OGC:CRS84")) {
             return 4326;
         }
-        if (!crs.startsWith("EPSG:")) {
+        if (!startsWithIgnoreCase(crs, "epsg:")) {
             return null;
         }
         // Match BE std::from_chars: an optional minus followed by ASCII digits.
         // Other non-empty CRS identifiers remain opaque, with no derived numeric SRID.
-        String suffix = crs.substring("EPSG:".length());
-        int start = suffix.startsWith("-") ? 1 : 0;
-        if (start == suffix.length()) {
+        int prefixLength = "epsg:".length();
+        int start = crs.startsWith("-", prefixLength) ? prefixLength + 1 : prefixLength;
+        if (start == crs.length()) {
             return null;
         }
-        for (int i = start; i < suffix.length(); ++i) {
-            if (suffix.charAt(i) < '0' || suffix.charAt(i) > '9') {
+        for (int i = start; i < crs.length(); ++i) {
+            if (crs.charAt(i) < '0' || crs.charAt(i) > '9') {
                 return null;
             }
         }
         try {
-            return Integer.valueOf(suffix);
+            return Integer.parseInt(crs, prefixLength, crs.length(), 10);
         } catch (NumberFormatException e) {
             return null;
         }

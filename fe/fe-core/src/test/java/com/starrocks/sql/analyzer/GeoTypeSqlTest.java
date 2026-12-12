@@ -17,6 +17,7 @@ package com.starrocks.sql.analyzer;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.expression.CastExpr;
 import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.GeoType;
 import com.starrocks.type.GeoTypeDescriptor;
@@ -91,9 +92,9 @@ class GeoTypeSqlTest {
             assertEquals(expected, result(query).getType());
             assertEquals(expected, result(analyze(AstToSQLBuilder.toSQL(query))).getType());
         }
-        for (String expression : List.of("MAP<INT, GEOMETRY('local:city')>{}",
-                "MAP<INT, GEOMETRY('local:city')>{1:NULL}",
-                "CAST(NULL AS STRUCT<g GEOMETRY('EPSG:03857')>)")) {
+        for (String expression : List.of("MAP<INT, GEOMETRY('Local:City')>{}",
+                "MAP<INT, GEOMETRY('Local:City')>{1:NULL}",
+                "CAST(NULL AS STRUCT<g GEOMETRY('EpSg:03857')>)")) {
             QueryStatement query = analyze("SELECT " + expression + " AS v");
             String sql = AstToSQLBuilder.toSQL(query);
             assertTrue(sql.contains("GEOMETRY("), sql);
@@ -103,8 +104,8 @@ class GeoTypeSqlTest {
 
     @Test
     void typedGeometryArraysRoundTripWithDeclaredCrs() {
-        String typeSql = "ARRAY<GEOMETRY('EPSG:03857')>";
-        GeoTypeDescriptor expected = new GeoTypeDescriptor(GEOMETRY, PLANAR, "EPSG:03857", 3857);
+        String typeSql = "ARRAY<GEOMETRY('EpSg:03857')>";
+        GeoTypeDescriptor expected = new GeoTypeDescriptor(GEOMETRY, PLANAR, "EpSg:03857", 3857);
         for (String elements : List.of("[]", "[NULL]")) {
             QueryStatement query = analyze("SELECT " + typeSql + elements + " AS a");
             String sql = AstToSQLBuilder.toSQL(query);
@@ -128,6 +129,26 @@ class GeoTypeSqlTest {
             GeoType value = assertInstanceOf(GeoType.class, type.getValueType());
             assertEquals(expected, value.getGeoDescriptor(), sql);
         }
+    }
+
+    @Test
+    void compatibleCrsArgumentsKeepTheirOwnTypesAfterRendering() {
+        String first = "ST_GeomFromText('POINT (0 0)', 'EPSG:03857')";
+        String second = "ST_GeomFromText('POINT (3 4)', 'EpSg:03857')";
+        QueryStatement query = analyze("SELECT ST_Distance(" + first + ", " + second + ")");
+        for (QueryStatement statement : List.of(query, analyze(AstToSQLBuilder.toSQL(query)))) {
+            FunctionCallExpr distance = assertInstanceOf(FunctionCallExpr.class, result(statement));
+            assertEquals("GEOMETRY('EPSG:03857')", distance.getChild(0).getType().toSql());
+            assertEquals("GEOMETRY('EpSg:03857')", distance.getChild(1).getType().toSql());
+            assertEquals(distance.getChild(0).getType(), distance.getFn().getArgs()[0]);
+            assertEquals(distance.getChild(1).getType(), distance.getFn().getArgs()[1]);
+        }
+    }
+
+    @Test
+    void incompatibleCrsArgumentsRejectEqualSrids() {
+        AnalyzeTestUtil.analyzeFail("SELECT ST_Distance(ST_GeomFromText('POINT (0 0)', 'EPSG:3857'), " +
+                "ST_GeomFromText('POINT (3 4)', 'epsg:03857'))", "No matching function with signature: st_distance");
     }
 
     @Test

@@ -58,7 +58,7 @@ Status check_geography_boundary(const GeoColumn& column) {
     const auto& descriptor = column.descriptor();
     const auto& type = descriptor.type;
     if (type.logical_type != GEO_LOGICAL_TYPE_GEOGRAPHY || type.edge_algorithm != GEO_EDGE_ALGORITHM_SPHERICAL ||
-        type.crs != "OGC:CRS84" || (type.srid.has_value() && type.srid.value() != kCrs84Srid)) {
+        !geo_crs_equals(type.crs, "OGC:CRS84") || (type.srid.has_value() && type.srid.value() != kCrs84Srid)) {
         return Status::NotSupported("Unsupported GEOGRAPHY SQL boundary descriptor");
     }
     return Status::OK();
@@ -1625,8 +1625,8 @@ constexpr double kWebMercatorMaxLatitude = 85.0511287798066;
 constexpr double kWebMercatorMaxCoordinate = kWebMercatorRadius * kPi + 1e-7;
 
 StatusOr<int32_t> supported_transform_srid(std::string_view crs) {
-    if (crs == "EPSG:4326" || crs == "OGC:CRS84") return 4326;
-    if (crs == "EPSG:3857") return 3857;
+    if (geo_crs_equals(crs, "EPSG:4326") || geo_crs_equals(crs, "OGC:CRS84")) return 4326;
+    if (geo_crs_equals(crs, "EPSG:3857")) return 3857;
     return Status::NotSupported("ST_Transform supports only EPSG:4326 and EPSG:3857");
 }
 

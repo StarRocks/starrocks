@@ -24,4 +24,7 @@ namespace starrocks {
 inline constexpr int32_t kCrs84Srid = 4326;
 std::optional<int32_t> derive_geo_srid(std::string_view crs);
 
+// CRS identifiers compare ASCII letters without regard to case, except scheme:// and urn: identifiers.
+bool geo_crs_equals(std::string_view lhs, std::string_view rhs);
+
 } // namespace starrocks

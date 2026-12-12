@@ -54,7 +54,7 @@ public class IcebergGeoMetadataTest {
     @Test
     public void geographyAlgorithmsSurviveSchemaAndWireRoundTrips() throws Exception {
         for (EdgeAlgorithm edge : EdgeAlgorithm.values()) {
-            for (String crs : new String[] {"OGC:CRS84", "EPSG:4326", "srid:4326"}) {
+            for (String crs : new String[] {"OGC:CRS84", "ogc:crs84", "EPSG:4326", "srid:4326"}) {
                 Types.GeographyType type = Types.GeographyType.of(crs, edge);
                 Schema schema = new Schema(Types.NestedField.optional(1, "shape", type));
                 Schema restored = SchemaParser.fromJson(SchemaParser.toJson(schema));
@@ -67,8 +67,13 @@ public class IcebergGeoMetadataTest {
                 Assertions.assertEquals(TIcebergGeoKind.GEOGRAPHY, geo.getKind());
                 Assertions.assertEquals(crs, geo.getCrs());
                 Assertions.assertEquals(edge.name(), geo.getEdge_algorithm());
-                boolean canonical = crs.equals("OGC:CRS84") && edge == EdgeAlgorithm.SPHERICAL;
-                Assertions.assertEquals(!canonical, ColumnTypeConverter.fromIcebergType(type).isUnknown());
+                boolean supported = (crs.equals("OGC:CRS84") || crs.equals("ogc:crs84"))
+                        && edge == EdgeAlgorithm.SPHERICAL;
+                var mapped = ColumnTypeConverter.fromIcebergType(type);
+                Assertions.assertEquals(!supported, mapped.isUnknown());
+                if (supported) {
+                    Assertions.assertEquals(crs, ((ScalarType) mapped).getGeoDescriptor().crs());
+                }
             }
         }
     }
@@ -95,7 +100,8 @@ public class IcebergGeoMetadataTest {
     @ParameterizedTest
     @CsvSource(value = {"OGC:CRS84, OGC:CRS84, 4326", "NULL, OGC:CRS84, 4326", "EPSG:3857, EPSG:3857, 3857",
             "EPSG:4326, EPSG:4326, 4326", "EPSG:1, EPSG:1, 1", "EPSG:2147483647, EPSG:2147483647, 2147483647",
-            "EPSG:0004326, EPSG:0004326, 4326"}, nullValues = "NULL")
+            "EPSG:0004326, EPSG:0004326, 4326", "EpSg:03857, EpSg:03857, 3857",
+            "ogc:crs84, ogc:crs84, 4326"}, nullValues = "NULL")
     public void geometryTypeAndScanMetadataAgree(String crs, String expectedCrs, int expectedSrid) {
         Types.GeometryType geometry = geometryWithCrs(crs);
         var mapped = ColumnTypeConverter.fromIcebergType(geometry);
@@ -119,7 +125,7 @@ public class IcebergGeoMetadataTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"EPSG:0", "EPSG:-1", "EPSG:+1", "EPSG:1a", "EPSG:2147483648", "IGNF:ATI",
-            "{\"type\":\"ProjectedCRS\"}", "", "epsg:3857", "ogc:crs84"})
+            "{\"type\":\"ProjectedCRS\"}", ""})
     public void unsupportedGeometryCrsMapsToUnknown(String crs) {
         Types.GeometryType geometry = geometryWithCrs(crs);
         Assertions.assertEquals(UnknownType.UNKNOWN_TYPE, ColumnTypeConverter.fromIcebergType(geometry));

@@ -1526,6 +1526,21 @@ TEST_F(geographyFunctionsTest, nativeGeometryInitialFunctionSet) {
     EXPECT_TRUE(distance.is_null(2));
 }
 
+TEST_F(geographyFunctionsTest, nativeGeometryDistanceCrsCase) {
+    auto input = geometry({"POINT (0 0)", "POINT EMPTY", nullptr}, geometry_type("EpSg:03857", 3857));
+    auto rhs = geometry({"POINT (3 4)"}, geometry_type("EPSG:03857", 3857));
+    auto result = GeoFunctions::st_geometry_distance(nullptr, {input, ConstColumn::create(rhs, 3)});
+    ASSERT_TRUE(result.ok()) << result.status();
+    ColumnViewer<TYPE_DOUBLE> distance(std::move(result).value());
+    EXPECT_DOUBLE_EQ(5, distance.value(0));
+    EXPECT_TRUE(distance.is_null(1));
+    EXPECT_TRUE(distance.is_null(2));
+    auto bad = GeoColumn::create(GeoColumnDescriptor{*geometry_type("EpSg:03857", 4326).geo_type});
+    const auto* rhs_data = down_cast<const GeoColumn*>(ColumnHelper::get_data_column(rhs.get()));
+    bad->append_datum(Datum(rhs_data->get_wkb(0)));
+    EXPECT_TRUE(GeoFunctions::st_geometry_srid(nullptr, {bad}).status().is_not_supported());
+}
+
 TEST_F(geographyFunctionsTest, nativeGeometryComputeRejectsUnsupportedInputs) {
     auto line = geometry({"LINESTRING (0 0, 1 1)"});
     auto line_x = GeoFunctions::st_geometry_x(nullptr, {line});
@@ -3335,7 +3350,7 @@ TEST_F(geographyFunctionsTest, nativeGeoUnaryLifecycleReusesPlanConstant) {
     EXPECT_EQ(nullptr, context->get_function_state(FunctionContext::FRAGMENT_LOCAL));
 }
 TEST_F(geographyFunctionsTest, nativeGeoCrsFunctionsPreserveMetadataAndTransformCoordinates) {
-    auto source_type = geometry_type("EPSG:4326", 4326);
+    auto source_type = geometry_type("epsg:4326", 4326);
     auto source = geometry({"POINT (10 20)"}, source_type);
     ColumnViewer<TYPE_INT> source_srid(GeoFunctions::st_geometry_srid(nullptr, {source}).value());
     EXPECT_EQ(4326, source_srid.value(0));
@@ -3383,7 +3398,7 @@ TEST_F(geographyFunctionsTest, nativeGeoCrsFunctionsPreserveMetadataAndTransform
 
     auto inverse_target = ColumnHelper::create_const_column<TYPE_INT>(4326, 1);
     std::unique_ptr<FunctionContext> inverse(
-            FunctionContext::create_test_context({geometry_type(), TYPE_INT_DESC}, source_type));
+            FunctionContext::create_test_context({geometry_type(), TYPE_INT_DESC}, geometry_type("EPSG:4326", 4326)));
     inverse->set_constant_columns({nullptr, inverse_target});
     ASSERT_TRUE(GeoFunctions::native_geo_transform_prepare(inverse.get(), FunctionContext::FRAGMENT_LOCAL).ok());
     auto restored = GeoFunctions::st_geometry_transform(inverse.get(), {*projected, inverse_target});
@@ -3535,7 +3550,7 @@ TEST_F(geographyFunctionsTest, nativeGeoCrsRejectsInvalidAndSharesPreparedContex
                     .ok());
 }
 
-TEST_F(geographyFunctionsTest, nativeGeoCrsRejectsThreeAxisProjectedCrs) {
+TEST_F(geographyFunctionsTest, nativeGeoCrsRejectsUnsupportedProjectedCrs) {
     auto source_type = geometry_type("EPSG:4326", 4326);
     auto three_axis_type = geometry_type("EPSG:9895", 9895);
     auto three_axis_target = ColumnHelper::create_const_column<TYPE_INT>(9895, 1);
@@ -3548,13 +3563,15 @@ TEST_F(geographyFunctionsTest, nativeGeoCrsRejectsThreeAxisProjectedCrs) {
     EXPECT_NE(std::string::npos, target_status.message().find("EPSG:4326 and EPSG:3857"));
 
     auto two_axis_target = ColumnHelper::create_const_column<TYPE_INT>(4326, 1);
-    std::unique_ptr<FunctionContext> invalid_source(
-            FunctionContext::create_test_context({three_axis_type, TYPE_INT_DESC}, source_type));
-    invalid_source->set_constant_columns({nullptr, two_axis_target});
-    auto source_status =
-            GeoFunctions::native_geo_transform_prepare(invalid_source.get(), FunctionContext::FRAGMENT_LOCAL);
-    EXPECT_TRUE(source_status.is_not_supported()) << source_status;
-    EXPECT_NE(std::string::npos, source_status.message().find("EPSG:4326 and EPSG:3857"));
+    for (const auto& unsupported : {three_axis_type, geometry_type("EPSG:03857", 3857)}) {
+        SCOPED_TRACE(unsupported.geo_type->crs);
+        std::unique_ptr<FunctionContext> invalid_source(
+                FunctionContext::create_test_context({unsupported, TYPE_INT_DESC}, source_type));
+        invalid_source->set_constant_columns({nullptr, two_axis_target});
+        auto status = GeoFunctions::native_geo_transform_prepare(invalid_source.get(), FunctionContext::FRAGMENT_LOCAL);
+        EXPECT_TRUE(status.is_not_supported()) << status;
+        EXPECT_NE(std::string::npos, status.message().find("EPSG:4326 and EPSG:3857"));
+    }
 }
 
 TEST_F(geographyFunctionsTest, nativeGeoHistoricalFunctionIds) {
@@ -3661,6 +3678,8 @@ TEST_F(geographyFunctionsTest, nativeGeometryCrsIntegerSyntax) {
     const std::pair<const char*, std::optional<int32_t>> cases[] = {
             {"EPSG:4326", 4326},
             {"EPSG:004326", 4326},
+            {"EpSg:03857", 3857},
+            {"ogc:crs84", 4326},
             {"EPSG:-4326", -4326},
             {"EPSG:-0", 0},
             {"EPSG:2147483647", INT32_MAX},
@@ -3808,6 +3827,34 @@ TEST_F(geographyFunctionsTest, h3CellAndArrayContract) {
     EXPECT_FALSE(GeoFunctions::h3_grid_disk(nullptr, {cell, ColumnHelper::create_const_column<TYPE_INT>(-1, 1)}).ok());
     EXPECT_FALSE(GeoFunctions::h3_to_parent(nullptr, {cell, ColumnHelper::create_const_column<TYPE_INT>(4, 1)}).ok());
     EXPECT_FALSE(GeoFunctions::h3_to_children(nullptr, {cell, ColumnHelper::create_const_column<TYPE_INT>(2, 1)}).ok());
+}
+
+TEST_F(geographyFunctionsTest, h3GeoCrsCasePreservesDescriptor) {
+    constexpr int64_t expected = 0x83754efffffffffLL; // H3 4.5.0: POINT (0 0), resolution 3
+    auto canonical = geography({"POINT (0 0)"});
+    const auto* data = down_cast<const GeoColumn*>(ColumnHelper::get_data_column(canonical.get()));
+    auto type = geography_type();
+    type.geo_type->crs = "ogc:crs84";
+    auto point = GeoColumn::create(GeoColumnDescriptor{*type.geo_type});
+    point->append_wkb(data->get_wkb(0));
+
+    auto res3 = ColumnHelper::create_const_column<TYPE_INT>(3, 1);
+    auto cell = GeoFunctions::h3_from_geo(nullptr, {point, res3});
+    ASSERT_TRUE(cell.ok()) << cell.status();
+    EXPECT_EQ(expected, ColumnViewer<TYPE_BIGINT>(*cell).value(0));
+
+    std::unique_ptr<FunctionContext> context(FunctionContext::create_test_context({TYPE_BIGINT_DESC}, type));
+    auto boundary = GeoFunctions::h3_to_boundary(context.get(), {*cell});
+    ASSERT_TRUE(boundary.ok()) << boundary.status();
+    const auto* result = down_cast<const GeoColumn*>(ColumnHelper::get_data_column(boundary->get()));
+    EXPECT_EQ(*type.geo_type, result->descriptor().type);
+
+    type.geo_type->crs = "EPSG:4326";
+    auto incompatible = GeoColumn::create(GeoColumnDescriptor{*type.geo_type});
+    incompatible->append_wkb(data->get_wkb(0));
+    auto rejected = GeoFunctions::h3_from_geo(nullptr, {incompatible, res3});
+    EXPECT_TRUE(rejected.status().is_not_supported()) << rejected.status();
+    EXPECT_EQ("H3 requires CRS84 GEOGRAPHY with spherical edges", rejected.status().message());
 }
 
 TEST_F(geographyFunctionsTest, h3FromGeoNullableEmptyAndVaryingResolutions) {

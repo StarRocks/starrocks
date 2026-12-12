@@ -1,0 +1,23 @@
+-- name: test_native_geo_crs_case
+SELECT ST_Distance(ST_GeomFromText('POINT (0 0)', 'EPSG:3857'), ST_GeomFromText('POINT (3 4)', 'epsg:3857')), ST_Distance(ST_GeomFromText('POINT (0 0)', 'EpSg:03857'), ST_GeomFromText('POINT (3 4)', 'EPSG:03857'));
+-- result:
+5.0	5.0
+-- !result
+SELECT ST_SRID(ST_GeomFromText('POINT (1 2)', 'EpSg:03857')), ST_SRID(ST_GeomFromText('POINT (1 2)', 'ogc:crs84')), ST_SRID(ST_GeomFromText('POINT (1 2)', 'Local:City'));
+-- result:
+3857	4326	None
+-- !result
+[ORDER]SELECT id, ST_Distance(ST_GeomFromText(wkt, 'LOCAL:City'), ST_GeomFromWKB(UNHEX('010100000000000000000008400000000000001040'), 'local:city')) FROM (SELECT 1 AS id, 'POINT (0 0)' AS wkt UNION ALL SELECT 2, 'POINT EMPTY' UNION ALL SELECT 3, NULL) points ORDER BY id;
+-- result:
+1	5.0
+2	None
+3	None
+-- !result
+function: assert_explain_verbose_contains("SELECT ST_AsText(ST_GeomFromText('POINT (1 2)', 'EpSg:03857'))", "GEOMETRY('EpSg:03857')")
+-- name: test_native_geo_crs_identity_controls
+function: assert_query_error_contains("SELECT ST_Distance(ST_GeomFromText('POINT (0 0)', 'EPSG:3857'), ST_GeomFromText('POINT (3 4)', 'EPSG:03857'))", "No matching function with signature: st_distance")
+function: assert_query_error_contains("SELECT ST_Distance(ST_GeomFromText('POINT (0 0)', 'EPSG:4326'), ST_GeomFromText('POINT (3 4)', 'OGC:CRS84'))", "No matching function with signature: st_distance")
+function: assert_query_error_contains("SELECT ST_Distance(ST_GeomFromText('POINT (0 0)', 'EPSG:3857'), ST_GeomFromText('POINT (3 4)', 'ESRI:3857'))", "No matching function with signature: st_distance")
+function: assert_query_error_contains("SELECT ST_Distance(ST_GeomFromText('POINT (0 0)', 'https://host/City'), ST_GeomFromText('POINT (3 4)', 'https://host/city'))", "No matching function with signature: st_distance")
+function: assert_query_error_contains("SELECT ST_Distance(ST_GeomFromText('POINT (0 0)', 'URN:ogc:def:crs:EPSG::3857'), ST_GeomFromText('POINT (3 4)', 'urn:ogc:def:crs:epsg::3857'))", "No matching function with signature: st_distance")
+function: assert_query_error_contains("SELECT ST_Distance(ST_GeomFromText('POINT (0 0)', 'OGC:CRS84'), ST_GeogFromText('POINT (3 4)'))", "No matching function with signature: st_distance")
