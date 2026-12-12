@@ -1159,6 +1159,13 @@ void collect_files_in_log(TabletManager* tablet_mgr, const TxnLog& txn_log, std:
                 files_to_delete->emplace_back(tablet_mgr->segment_location(tablet_id, entry.index_file()));
             }
         }
+        // The .cols files it rewrote for columns a DCG overlays. As with the .idx files, only this log references
+        // them until publish, and a shared one is referenced by other tablets as well.
+        for (const auto& dcg_entry : txn_log.op_add_index().dcg_entries()) {
+            if (!dcg_entry.shared() && !dcg_entry.column_file().empty()) {
+                files_to_delete->emplace_back(tablet_mgr->segment_location(tablet_id, dcg_entry.column_file()));
+            }
+        }
     }
 
     // Multi-statement transactions cache the .log under the 4-segment key; use the
