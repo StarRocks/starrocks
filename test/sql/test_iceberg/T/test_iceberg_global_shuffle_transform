@@ -1,14 +1,12 @@
 -- name: test_iceberg_global_shuffle_transform
 
-shell: ossutil64 mkdir oss://${oss_bucket}/test_catalog/test_iceberg_global_shuffle_transform/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_catalog/test_iceberg_global_shuffle_transform/${uuid0} > /dev/null
 
 create external catalog iceberg_shuffle_${uuid0} PROPERTIES (
     "type" = "iceberg", 
     "iceberg.catalog.type" = "hadoop", 
-    "iceberg.catalog.warehouse" = "oss://${oss_bucket}/test_catalog/test_iceberg_global_shuffle_transform/${uuid0}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
+    "iceberg.catalog.warehouse" = "${storage_root}/test_catalog/test_iceberg_global_shuffle_transform/${uuid0}",
+    ${storage_props}
 );
 
 create database iceberg_shuffle_${uuid0}.iceberg_shuffle_db_${uuid0};
@@ -150,4 +148,4 @@ drop table iceberg_shuffle_${uuid0}.iceberg_shuffle_db_${uuid0}.multi_transform_
 drop database iceberg_shuffle_${uuid0}.iceberg_shuffle_db_${uuid0};
 drop catalog iceberg_shuffle_${uuid0};
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_catalog/test_iceberg_global_shuffle_transform/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_catalog/test_iceberg_global_shuffle_transform/${uuid0} >/dev/null || echo "exit 0" >/dev/null

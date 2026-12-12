@@ -4,13 +4,11 @@ create external catalog iceberg_del_unp_${uuid0}
 PROPERTIES ( "type"  =  "iceberg",
     "iceberg.catalog.type"  =  "hive",
     "iceberg.catalog.hive.metastore.uris"="${hive_metastore_uris}",
-    "aws.s3.access_key"  =  "${oss_ak}",
-    "aws.s3.secret_key"  =  "${oss_sk}",
-    "aws.s3.endpoint"  =  "${oss_endpoint}",
+    ${storage_props},
     "enable_iceberg_metadata_cache"="false");
 
 create database iceberg_del_unp_${uuid0}.iceberg_delete_db_${uuid0} properties (
-    "location" = "oss://${oss_bucket}/test_iceberg_delete_unpartitioned/${uuid0}/iceberg_delete_db_${uuid0}"
+    "location" = "${storage_root}/test_iceberg_delete_unpartitioned/${uuid0}/iceberg_delete_db_${uuid0}"
 );
 
 -- Test: Non-partitioned table
@@ -167,4 +165,4 @@ drop database iceberg_del_unp_${uuid0}.iceberg_delete_db_${uuid0};
 set catalog default_catalog;
 drop catalog iceberg_del_unp_${uuid0};
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_delete_unpartitioned/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_delete_unpartitioned/${uuid0} >/dev/null || echo "exit 0" >/dev/null

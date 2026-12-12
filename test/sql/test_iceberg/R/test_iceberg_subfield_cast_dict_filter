@@ -1,5 +1,5 @@
 -- name: test_iceberg_subfield_cast_dict_filter
-shell: ossutil64 mkdir oss://${oss_bucket}/test_iceberg_subfield_cast/${uuid0}/warehouse/db >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_subfield_cast/${uuid0}/warehouse/db > /dev/null
 -- result:
 0
 
@@ -8,7 +8,7 @@ create external catalog iceberg_subfield_${uuid0}
 properties (
 "type" = "iceberg",
 "iceberg.catalog.type" = "hadoop",
-"iceberg.catalog.warehouse" = "oss://${oss_bucket}/test_iceberg_subfield_cast/${uuid0}/warehouse"
+"iceberg.catalog.warehouse" = "${storage_root}/test_iceberg_subfield_cast/${uuid0}/warehouse"
 );
 -- result:
 -- !result
@@ -53,7 +53,7 @@ set catalog default_catalog;
 drop catalog iceberg_subfield_${uuid0};
 -- result:
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_subfield_cast/${uuid0}/warehouse >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_subfield_cast/${uuid0}/warehouse >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 

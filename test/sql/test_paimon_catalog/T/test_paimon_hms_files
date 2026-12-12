@@ -10,9 +10,7 @@ properties (
 "paimon.catalog.type" = "hive",
 "hive.metastore.uris" = "${hive_metastore_uris}",
 "paimon.catalog.warehouse" = "${paimon_hms_warehouse}",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
+${storage_props}
 );
 set paimon_reader_mode = 'jni';
 select count(*) > 0, coalesce(sum(record_count), 0) > 0 from ${paimon_hms_prefix}${uuid0}.${paimon_hms_prefix}${uuid0}.`${paimon_hms_prefix}files$files`;

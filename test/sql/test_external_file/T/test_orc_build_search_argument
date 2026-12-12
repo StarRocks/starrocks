@@ -1,7 +1,7 @@
 -- name: testORCBuildSearchArgument
 
-shell: ossutil64 mkdir oss://${oss_bucket}/test_orc_build_search_argument/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null
-shell: ossutil64 cp --force ../be/test/exec/test_data/orc_scanner/multi_stripes.orc oss://${oss_bucket}/test_orc_build_search_argument/${uuid0}/multi_stripes.orc | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} mkdir ${storage_root}/test_orc_build_search_argument/${uuid0}/ > /dev/null
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/orc_scanner/multi_stripes.orc ${storage_root}/test_orc_build_search_argument/${uuid0}/multi_stripes.orc > /dev/null
 
 CREATE EXTERNAL TABLE multi_stripes
 (
@@ -11,11 +11,9 @@ CREATE EXTERNAL TABLE multi_stripes
 ENGINE=file
 PROPERTIES
 (
-    "path" = "oss://${oss_bucket}/test_orc_build_search_argument/${uuid0}/",
+    "path" = "${storage_root}/test_orc_build_search_argument/${uuid0}/",
     "format" = "orc",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
+    ${storage_props}
 );
 
 select count(*) from multi_stripes;
@@ -24,4 +22,4 @@ select count(*) from multi_stripes where c1 is null;
 select count(*) from multi_stripes where c1 like '%smith%';
 select count(*) from multi_stripes where c1 = '%smith%';
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_orc_build_search_argument/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_orc_build_search_argument/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null

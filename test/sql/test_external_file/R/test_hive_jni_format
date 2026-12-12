@@ -1,21 +1,19 @@
 -- name: testHiveAvroFormat
-[UC]shell: avro_prefix=echo "oss://${oss_bucket}/test_hive_format/${uuid0}/avro_format/"
-shell: ossutil64 mkdir ${avro_prefix[1]} > /dev/null || echo "exit 0" >/dev/null
+[UC]shell: avro_prefix=echo "${storage_root}/test_hive_format/${uuid0}/avro_format/"
+shell: ${storage_cli} mkdir ${avro_prefix[1]} > /dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 
 -- !result
-shell: ossutil64 cp --force ../be/test/exec/test_data/jni_scanner/test_hive_format/row_1.avro ${avro_prefix[1]} | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/jni_scanner/test_hive_format/row_1.avro ${avro_prefix[1]} > /dev/null
 -- result:
 0
 
-Succeed: Total num: 1, size: 1,711. OK num: 1(upload 1 files).
 -- !result
-shell: ossutil64 cp --force ../be/test/exec/test_data/jni_scanner/test_hive_format/row_2.avro ${avro_prefix[1]} | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/jni_scanner/test_hive_format/row_2.avro ${avro_prefix[1]} > /dev/null
 -- result:
 0
 
-Succeed: Total num: 1, size: 1,713. OK num: 1(upload 1 files).
 -- !result
 CREATE EXTERNAL TABLE test_hive_avro_format
 (
@@ -76,29 +74,27 @@ select count(*) from test_hive_avro_format;
 -- result:
 2
 -- !result
-shell: ossutil64 rm -rf ${avro_prefix[1]}  >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${avro_prefix[1]}  >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 
 -- !result
 -- name: testHiveRcbinayFormat
-[UC]shell: rcbinary_prefix=echo "oss://${oss_bucket}/test_hive_format/${uuid0}/rcbinary_format/"
-shell: ossutil64 mkdir ${rcbinary_prefix[1]} > /dev/null || echo "exit 0" >/dev/null
+[UC]shell: rcbinary_prefix=echo "${storage_root}/test_hive_format/${uuid0}/rcbinary_format/"
+shell: ${storage_cli} mkdir ${rcbinary_prefix[1]} > /dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 
 -- !result
-shell: ossutil64 cp --force ../be/test/exec/test_data/jni_scanner/test_hive_format/row_1.rcbinary ${rcbinary_prefix[1]} | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/jni_scanner/test_hive_format/row_1.rcbinary ${rcbinary_prefix[1]} > /dev/null
 -- result:
 0
 
-Succeed: Total num: 1, size: 219. OK num: 1(upload 1 files).
 -- !result
-shell: ossutil64 cp --force ../be/test/exec/test_data/jni_scanner/test_hive_format/row_2.rcbinary ${rcbinary_prefix[1]} | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/jni_scanner/test_hive_format/row_2.rcbinary ${rcbinary_prefix[1]} > /dev/null
 -- result:
 0
 
-Succeed: Total num: 1, size: 219. OK num: 1(upload 1 files).
 -- !result
 CREATE EXTERNAL TABLE test_hive_rcbinary_format
 (
@@ -159,29 +155,27 @@ select count(*) from test_hive_rcbinary_format;
 -- result:
 2
 -- !result
-shell: ossutil64 rm -rf ${rcbinary_prefix[1]}  >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${rcbinary_prefix[1]}  >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 
 -- !result
 -- name: testHiveRctextFormat
-[UC]shell: rctext_prefix=echo "oss://${oss_bucket}/test_hive_format/${uuid0}/rctext_format/"
-shell: ossutil64 mkdir ${rctext_prefix[1]} > /dev/null || echo "exit 0" >/dev/null
+[UC]shell: rctext_prefix=echo "${storage_root}/test_hive_format/${uuid0}/rctext_format/"
+shell: ${storage_cli} mkdir ${rctext_prefix[1]} > /dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 
 -- !result
-shell: ossutil64 cp --force ../be/test/exec/test_data/jni_scanner/test_hive_format/row_1.rctext ${rctext_prefix[1]} | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/jni_scanner/test_hive_format/row_1.rctext ${rctext_prefix[1]} > /dev/null
 -- result:
 0
 
-Succeed: Total num: 1, size: 243. OK num: 1(upload 1 files).
 -- !result
-shell: ossutil64 cp --force ../be/test/exec/test_data/jni_scanner/test_hive_format/row_2.rctext ${rctext_prefix[1]} | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/jni_scanner/test_hive_format/row_2.rctext ${rctext_prefix[1]} > /dev/null
 -- result:
 0
 
-Succeed: Total num: 1, size: 244. OK num: 1(upload 1 files).
 -- !result
 CREATE EXTERNAL TABLE test_hive_rctext_format
 (
@@ -237,29 +231,27 @@ select count(*) from test_hive_rctext_format;
 -- result:
 2
 -- !result
-shell: ossutil64 rm -rf ${rctext_prefix[1]}  >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${rctext_prefix[1]}  >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 
 -- !result
 -- name: testHiveSequenceFormat
-[UC]shell: sequence_prefix=echo "oss://${oss_bucket}/test_hive_format/${uuid0}/sequence_format/"
-shell: ossutil64 mkdir ${sequence_prefix[1]} > /dev/null || echo "exit 0" >/dev/null
+[UC]shell: sequence_prefix=echo "${storage_root}/test_hive_format/${uuid0}/sequence_format/"
+shell: ${storage_cli} mkdir ${sequence_prefix[1]} > /dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 
 -- !result
-shell: ossutil64 cp --force ../be/test/exec/test_data/jni_scanner/test_hive_format/row_1.seq ${sequence_prefix[1]} | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/jni_scanner/test_hive_format/row_1.seq ${sequence_prefix[1]} > /dev/null
 -- result:
 0
 
-Succeed: Total num: 1, size: 225. OK num: 1(upload 1 files).
 -- !result
-shell: ossutil64 cp --force ../be/test/exec/test_data/jni_scanner/test_hive_format/row_2.seq ${sequence_prefix[1]} | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/jni_scanner/test_hive_format/row_2.seq ${sequence_prefix[1]} > /dev/null
 -- result:
 0
 
-Succeed: Total num: 1, size: 224. OK num: 1(upload 1 files).
 -- !result
 CREATE EXTERNAL TABLE test_hive_sequence_format
 (
@@ -315,23 +307,22 @@ select count(*) from test_hive_sequence_format;
 -- result:
 2
 -- !result
-shell: ossutil64 rm -rf ${sequence_prefix[1]}  >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${sequence_prefix[1]}  >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 
 -- !result
 -- name: testHiveStructCharAndVarchar
-[UC]shell: struct_prefix=echo "oss://${oss_bucket}/test_hive_format/${uuid0}/strcut/"
-shell: ossutil64 mkdir ${struct_prefix[1]} > /dev/null || echo "exit 0" >/dev/null
+[UC]shell: struct_prefix=echo "${storage_root}/test_hive_format/${uuid0}/strcut/"
+shell: ${storage_cli} mkdir ${struct_prefix[1]} > /dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 
 -- !result
-shell: ossutil64 cp --force ../be/test/exec/test_data/jni_scanner/test_hive_format/struct.seq ${struct_prefix[1]} | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/jni_scanner/test_hive_format/struct.seq ${struct_prefix[1]} > /dev/null
 -- result:
 0
 
-Succeed: Total num: 1, size: 15,266. OK num: 1(upload 1 files).
 -- !result
 CREATE TABLE `hive_hdfs_sequencefile_struct_mix_deflate` (
   `col_int` int,
@@ -350,7 +341,7 @@ select col_int,col_struct from hive_hdfs_sequencefile_struct_mix_deflate order b
 -- result:
 -2144975700	{"c_int":1102434235,"c_float":-9972.251,"c_double":18.68127,"c_char":"(115)699-5565x12614","c_varchar":"Mozilla/5.0 (compatible; MSIE 5.0; Windows 95; Trident/4.1)","c_date":"2000-01-29","c_timestamp":"2000-11-10 11:01:59","c_boolean":1}
 -- !result
-shell: ossutil64 rm -rf ${struct_prefix[1]}  >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${struct_prefix[1]}  >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 

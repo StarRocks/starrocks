@@ -1,9 +1,9 @@
 -- name: testParquetReadRange
 
-shell: ossutil64 mkdir oss://${oss_bucket}/test_external_file/test_parquet_read_range/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null
-shell: ossutil64 cp --force ../be/test/formats/parquet/test_data/read_range_test.parquet oss://${oss_bucket}/test_external_file/test_parquet_read_range/${uuid0}/read_range_test.parquet | grep -Pv "(average|elapsed)"
-shell: ossutil64 cp --force ../be/test/formats/parquet/test_data/page_index_big_page.parquet oss://${oss_bucket}/test_external_file/test_parquet_read_range/${uuid0}/page_index_big_page.parquet | grep -Pv "(average|elapsed)"
-shell: ossutil64 cp --force ../be/test/formats/parquet/test_data/repeated_value.parquet oss://${oss_bucket}/test_external_file/test_parquet_read_range/${uuid0}/repeated_value.parquet | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} mkdir ${storage_root}/test_external_file/test_parquet_read_range/${uuid0}/ > /dev/null
+shell: ${storage_cli} cp --force ../be/test/formats/parquet/test_data/read_range_test.parquet ${storage_root}/test_external_file/test_parquet_read_range/${uuid0}/read_range_test.parquet > /dev/null
+shell: ${storage_cli} cp --force ../be/test/formats/parquet/test_data/page_index_big_page.parquet ${storage_root}/test_external_file/test_parquet_read_range/${uuid0}/page_index_big_page.parquet > /dev/null
+shell: ${storage_cli} cp --force ../be/test/formats/parquet/test_data/repeated_value.parquet ${storage_root}/test_external_file/test_parquet_read_range/${uuid0}/repeated_value.parquet > /dev/null
 
 CREATE EXTERNAL TABLE read_range_test (
     c0 int,
@@ -13,7 +13,7 @@ CREATE EXTERNAL TABLE read_range_test (
 )
 ENGINE=file
 PROPERTIES (
-    "path" = "oss://${oss_bucket}/test_external_file/test_parquet_read_range/${uuid0}/read_range_test.parquet",
+    "path" = "${storage_root}/test_external_file/test_parquet_read_range/${uuid0}/read_range_test.parquet",
     "format" = "parquet"
 );
 
@@ -25,7 +25,7 @@ CREATE EXTERNAL TABLE read_range_big_page_test (
 )
 ENGINE=file
 PROPERTIES (
-    "path" = "oss://${oss_bucket}/test_external_file/test_parquet_read_range/${uuid0}/page_index_big_page.parquet",
+    "path" = "${storage_root}/test_external_file/test_parquet_read_range/${uuid0}/page_index_big_page.parquet",
     "format" = "parquet"
 );
 
@@ -36,7 +36,7 @@ CREATE EXTERNAL TABLE repeated_value (
 )
 ENGINE=file
 PROPERTIES (
-    "path" = "oss://${oss_bucket}/test_external_file/test_parquet_read_range/${uuid0}/repeated_value.parquet",
+    "path" = "${storage_root}/test_external_file/test_parquet_read_range/${uuid0}/repeated_value.parquet",
     "format" = "parquet"
 );
 
@@ -101,4 +101,4 @@ select count(*) from read_range_test where (c0 >= 900 and c0 < 902) or (c0 >= 10
 select count(*) from read_range_test where (c0 >= 900 and c0 < 902);
 update default_catalog.information_schema.be_configs set value = "0G" where name = "datacache_mem_size";
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_external_file/test_parquet_read_range/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_external_file/test_parquet_read_range/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null

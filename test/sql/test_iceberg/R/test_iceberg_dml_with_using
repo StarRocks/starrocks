@@ -2,9 +2,7 @@
 create external catalog iceberg_dml_${uuid0} PROPERTIES ("type"="iceberg",
     "iceberg.catalog.type"="hive",
     "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
+    ${storage_props}
 );
 -- result:
 -- !result
@@ -21,7 +19,7 @@ create table t(
     id int,
     v string,
     p int
-) partition by(p) properties ("format-version" = "2", "location" = "oss://${oss_bucket}/dml_${uuid0}/t");
+) partition by(p) properties ("format-version" = "2", "location" = "${storage_root}/dml_${uuid0}/t");
 -- result:
 -- !result
 insert into t values (1, 'a', 1), (2, 'b', 1), (3, 'c', 2), (4, 'd', 2);
@@ -29,7 +27,7 @@ insert into t values (1, 'a', 1), (2, 'b', 1), (3, 'c', 2), (4, 'd', 2);
 -- !result
 create table k(
     k int
-) properties ("location" = "oss://${oss_bucket}/dml_${uuid0}/k");
+) properties ("location" = "${storage_root}/dml_${uuid0}/k");
 -- result:
 -- !result
 insert into k values (1), (1), (1), (3), (3);

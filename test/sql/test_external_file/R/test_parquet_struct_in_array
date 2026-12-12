@@ -1,14 +1,13 @@
 -- name: testParquetStructInArray
-shell: ossutil64 mkdir oss://${oss_bucket}/test_parquet_struct_in_array/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_parquet_struct_in_array/${uuid0}/ > /dev/null
 -- result:
 0
 
 -- !result
-shell: ossutil64 cp --force ../be/test/formats/parquet/test_data/array_struct.parquet oss://${oss_bucket}/test_parquet_struct_in_array/${uuid0}/test_parquet_struct_in_array.parquet | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} cp --force ../be/test/formats/parquet/test_data/array_struct.parquet ${storage_root}/test_parquet_struct_in_array/${uuid0}/test_parquet_struct_in_array.parquet > /dev/null
 -- result:
 0
 
-Succeed: Total num: 1, size: 63,185. OK num: 1(upload 1 files).
 -- !result
 CREATE EXTERNAL TABLE struct_in_array (
 c0 int,
@@ -17,7 +16,7 @@ c_array array<struct<c1 string, c2 string>>
 ENGINE=file
 PROPERTIES
 (
-    "path" = "oss://${oss_bucket}/test_parquet_struct_in_array/${uuid0}/test_parquet_struct_in_array.parquet",
+    "path" = "${storage_root}/test_parquet_struct_in_array/${uuid0}/test_parquet_struct_in_array.parquet",
     "format" = "parquet"
 );
 -- result:
@@ -28,7 +27,7 @@ select * from struct_in_array where c0 > 4094 and c0 < 4098;
 4096	[{"c1":null,"c2":null},{"c1":"96","c2":null},{"c1":"96","c2":null}]
 4097	[{"c1":null,"c2":null},{"c1":"97","c2":null},{"c1":"97","c2":null}]
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_parquet_struct_in_array/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_parquet_struct_in_array/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 

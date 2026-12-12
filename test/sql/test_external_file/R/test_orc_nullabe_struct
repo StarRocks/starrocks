@@ -1,14 +1,13 @@
 -- name: testORCNullabeStruct
-shell: ossutil64 mkdir oss://${oss_bucket}/test_orc_nullable_struct/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_orc_nullable_struct/${uuid0}/ > /dev/null
 -- result:
 0
 
 -- !result
-shell: ossutil64 cp --force ../be/test/formats/test_data/orc/nullable_struct.orc oss://${oss_bucket}/test_orc_nullable_struct/${uuid0}/nullable_struct.orc | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} cp --force ../be/test/formats/test_data/orc/nullable_struct.orc ${storage_root}/test_orc_nullable_struct/${uuid0}/nullable_struct.orc > /dev/null
 -- result:
 0
 
-Succeed: Total num: 1, size: 498. OK num: 1(upload 1 files).
 -- !result
 CREATE EXTERNAL TABLE nullable_struct_test
 (
@@ -18,7 +17,7 @@ CREATE EXTERNAL TABLE nullable_struct_test
 ENGINE=file
 PROPERTIES
 (
-    "path" = "oss://${oss_bucket}/test_orc_nullable_struct/${uuid0}/",
+    "path" = "${storage_root}/test_orc_nullable_struct/${uuid0}/",
     "format" = "orc"
 );
 -- result:
@@ -27,7 +26,7 @@ select * from nullable_struct_test where c1 = 9999;
 -- result:
 9999	None
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_orc_nullable_struct/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_orc_nullable_struct/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 

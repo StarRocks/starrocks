@@ -5,9 +5,7 @@ create external catalog delta_test_${uuid0} PROPERTIES (
     "enable_deltalake_json_meta_cache" = "false",
     "enable_deltalake_checkpoint_meta_cache" = "false",
     "enable_deltalake_table_cache" = "false",
-    "aws.s3.access_key"="${oss_ak}",
-    "aws.s3.secret_key"="${oss_sk}",
-    "aws.s3.endpoint"="${oss_endpoint}"
+    ${storage_props}
 );
 -- result:
 -- !result
@@ -34,9 +32,7 @@ create external catalog delta_test_${uuid1} PROPERTIES (
     "enable_deltalake_json_meta_cache" = "true",
     "enable_deltalake_checkpoint_meta_cache" = "true",
     "enable_deltalake_table_cache" = "false",
-    "aws.s3.access_key"="${oss_ak}",
-    "aws.s3.secret_key"="${oss_sk}",
-    "aws.s3.endpoint"="${oss_endpoint}"
+    ${storage_props}
 );
 -- result:
 -- !result

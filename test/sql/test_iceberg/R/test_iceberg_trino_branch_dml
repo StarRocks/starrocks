@@ -1,5 +1,5 @@
 -- name: test_iceberg_trino_branch_dml
-trino: CREATE SCHEMA iceberg.trino_branch_dml_${uuid0} WITH (location = 'oss://${oss_bucket}/trino_branch_dml_${uuid0}.db');
+trino: CREATE SCHEMA iceberg.trino_branch_dml_${uuid0} WITH (location = '${storage_root}/trino_branch_dml_${uuid0}.db');
 -- result:
 -- !result
 trino: CREATE TABLE iceberg.trino_branch_dml_${uuid0}.t (id integer, v varchar, p integer) WITH (format = 'PARQUET', format_version = 2, partitioning = ARRAY['p']);
@@ -11,9 +11,7 @@ trino: INSERT INTO iceberg.trino_branch_dml_${uuid0}.t VALUES (1, 'a', 1), (2, '
 -- !result
 create external catalog ice_cat_${uuid0} properties ("type" = "iceberg", "iceberg.catalog.type" = "hive",
     "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
+    ${storage_props}
 );
 -- result:
 -- !result
@@ -98,7 +96,7 @@ trino: DROP SCHEMA iceberg.trino_branch_dml_${uuid0};
 -- result:
 -- !result
 -- name: test_iceberg_trino_branch_dml_after_schema_change
-trino: CREATE SCHEMA iceberg.trino_branch_schema_${uuid0} WITH (location = 'oss://${oss_bucket}/trino_branch_schema_${uuid0}.db');
+trino: CREATE SCHEMA iceberg.trino_branch_schema_${uuid0} WITH (location = '${storage_root}/trino_branch_schema_${uuid0}.db');
 -- result:
 -- !result
 trino: CREATE TABLE iceberg.trino_branch_schema_${uuid0}.t (id integer, c varchar) WITH (format = 'PARQUET', format_version = 2);
@@ -110,9 +108,7 @@ trino: INSERT INTO iceberg.trino_branch_schema_${uuid0}.t VALUES (1, 'x'), (2, '
 -- !result
 create external catalog ice_cat_${uuid0} properties ("type" = "iceberg", "iceberg.catalog.type" = "hive",
     "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
+    ${storage_props}
 );
 -- result:
 -- !result
@@ -172,7 +168,7 @@ trino: DROP SCHEMA iceberg.trino_branch_schema_${uuid0};
 -- result:
 -- !result
 -- name: test_iceberg_trino_branch_dml_after_partition_evolution
-trino: CREATE SCHEMA iceberg.trino_branch_spec_${uuid0} WITH (location = 'oss://${oss_bucket}/trino_branch_spec_${uuid0}.db');
+trino: CREATE SCHEMA iceberg.trino_branch_spec_${uuid0} WITH (location = '${storage_root}/trino_branch_spec_${uuid0}.db');
 -- result:
 -- !result
 trino: CREATE TABLE iceberg.trino_branch_spec_${uuid0}.t (id integer, v varchar, p integer) WITH (format = 'PARQUET', format_version = 2);
@@ -184,9 +180,7 @@ trino: INSERT INTO iceberg.trino_branch_spec_${uuid0}.t VALUES (1, 'a', 1), (2, 
 -- !result
 create external catalog ice_cat_${uuid0} properties ("type" = "iceberg", "iceberg.catalog.type" = "hive",
     "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
+    ${storage_props}
 );
 -- result:
 -- !result

@@ -3,9 +3,7 @@
 CREATE EXTERNAL CATALOG analyze_hive_batch_${uuid0} PROPERTIES (
     'type' = 'hive',
     'hive.metastore.uris' = '${hive_metastore_uris}',
-    'aws.s3.access_key' = '${oss_ak}',
-    'aws.s3.secret_key' = '${oss_sk}',
-    'aws.s3.endpoint' = '${oss_endpoint}'
+    ${storage_props}
 );
 
 -- All three rows fit in one external histogram statistics INSERT. Keeping one MCV leaves

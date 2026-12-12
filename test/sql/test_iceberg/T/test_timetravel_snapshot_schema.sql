@@ -11,10 +11,10 @@
 --         vs latest-schema reads, with and without predicates.
 -- Scope: Iceberg time travel per-snapshot schema (analyzer read schema / BE descriptor / scan planning)
 
-create external catalog iceberg_sql_test_${uuid0} PROPERTIES ("type"="iceberg", "iceberg.catalog.type"="hive", "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}","aws.s3.access_key" = "${oss_ak}","aws.s3.secret_key" = "${oss_sk}","aws.s3.endpoint" = "${oss_endpoint}", "enable_iceberg_metadata_cache"="false");
+create external catalog iceberg_sql_test_${uuid0} PROPERTIES ("type"="iceberg", "iceberg.catalog.type"="hive", "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",${storage_props}, "enable_iceberg_metadata_cache"="false");
 
 create database iceberg_sql_test_${uuid0}.iceberg_db_${uuid0} properties (
-    "location" = "oss://${oss_bucket}/iceberg_tt_schema_${uuid0}/iceberg_db/${uuid0}"
+    "location" = "${storage_root}/iceberg_tt_schema_${uuid0}/iceberg_db/${uuid0}"
 );
 
 -- 1) unpartitioned table: rename column between snapshots
@@ -99,4 +99,4 @@ drop table iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.ice_add_tbl_${uuid0} fo
 drop database iceberg_sql_test_${uuid0}.iceberg_db_${uuid0};
 drop catalog iceberg_sql_test_${uuid0};
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/iceberg_tt_schema_${uuid0}/iceberg_db/${uuid0} > /dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/iceberg_tt_schema_${uuid0}/iceberg_db/${uuid0} > /dev/null || echo "exit 0" >/dev/null

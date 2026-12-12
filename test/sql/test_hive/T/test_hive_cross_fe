@@ -4,13 +4,11 @@
 -- run on the case's FE; the writes run on the leader in any case, and other_fe: reads on another FE.
 create external catalog hive_xfe_${uuid0} PROPERTIES ("type"="hive",
     "hive.metastore.uris"="${hive_metastore_uris}",
-    "aws.s3.access_key"="${oss_ak}",
-    "aws.s3.secret_key"="${oss_sk}",
-    "aws.s3.endpoint"="${oss_endpoint}"
+    ${storage_props}
 );
 
 create database hive_xfe_${uuid0}.hive_db_${uuid0} properties (
-    "location" = "oss://${oss_bucket}/hive_xfe_${uuid0}/hive_db/${uuid0}"
+    "location" = "${storage_root}/hive_xfe_${uuid0}/hive_db/${uuid0}"
 );
 create table hive_xfe_${uuid0}.hive_db_${uuid0}.t1 (k1 int, k2 int);
 create table hive_xfe_${uuid0}.hive_db_${uuid0}.t2 (k1 int, k2 date, k3 string) partition by (k2, k3);
@@ -45,7 +43,7 @@ drop table hive_xfe_${uuid0}.hive_db_${uuid0}.t2 force;
 drop database hive_xfe_${uuid0}.hive_db_${uuid0};
 drop catalog hive_xfe_${uuid0};
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/hive_xfe_${uuid0}/ > /dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/hive_xfe_${uuid0}/ > /dev/null || echo "exit 0" >/dev/null
 
 -- The next cases check the DDL of StarRocks/starrocks#84583: DROP TABLE and ADD PARTITION on a Hive
 -- table return once every FE has dropped its cached copy of the table. Each case works in the catalog
@@ -55,12 +53,10 @@ shell: ossutil64 rm -rf oss://${oss_bucket}/hive_xfe_${uuid0}/ > /dev/null || ec
 -- name: test_hive_drop_visible_on_other_fe @multi_fe
 create external catalog hive_xfe_drop_${uuid0} PROPERTIES ("type"="hive",
     "hive.metastore.uris"="${hive_metastore_uris}",
-    "aws.s3.access_key"="${oss_ak}",
-    "aws.s3.secret_key"="${oss_sk}",
-    "aws.s3.endpoint"="${oss_endpoint}"
+    ${storage_props}
 );
 create database hive_xfe_drop_${uuid0}.hive_db_${uuid0} properties (
-    "location" = "oss://${oss_bucket}/hive_xfe_drop_${uuid0}/hive_db/${uuid0}"
+    "location" = "${storage_root}/hive_xfe_drop_${uuid0}/hive_db/${uuid0}"
 );
 set catalog hive_xfe_drop_${uuid0};
 use hive_db_${uuid0};
@@ -74,17 +70,15 @@ other_fe: select count(*) from t;
 set catalog default_catalog;
 drop database hive_xfe_drop_${uuid0}.hive_db_${uuid0};
 drop catalog hive_xfe_drop_${uuid0};
-shell: ossutil64 rm -rf oss://${oss_bucket}/hive_xfe_drop_${uuid0}/ > /dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/hive_xfe_drop_${uuid0}/ > /dev/null || echo "exit 0" >/dev/null
 
 -- name: test_hive_recreate_visible_on_other_fe @multi_fe
 create external catalog hive_xfe_recreate_${uuid0} PROPERTIES ("type"="hive",
     "hive.metastore.uris"="${hive_metastore_uris}",
-    "aws.s3.access_key"="${oss_ak}",
-    "aws.s3.secret_key"="${oss_sk}",
-    "aws.s3.endpoint"="${oss_endpoint}"
+    ${storage_props}
 );
 create database hive_xfe_recreate_${uuid0}.hive_db_${uuid0} properties (
-    "location" = "oss://${oss_bucket}/hive_xfe_recreate_${uuid0}/hive_db/${uuid0}"
+    "location" = "${storage_root}/hive_xfe_recreate_${uuid0}/hive_db/${uuid0}"
 );
 set catalog hive_xfe_recreate_${uuid0};
 use hive_db_${uuid0};
@@ -100,17 +94,15 @@ drop table t force;
 set catalog default_catalog;
 drop database hive_xfe_recreate_${uuid0}.hive_db_${uuid0};
 drop catalog hive_xfe_recreate_${uuid0};
-shell: ossutil64 rm -rf oss://${oss_bucket}/hive_xfe_recreate_${uuid0}/ > /dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/hive_xfe_recreate_${uuid0}/ > /dev/null || echo "exit 0" >/dev/null
 
 -- name: test_hive_add_partition_visible_on_other_fe @multi_fe
 create external catalog hive_xfe_part_${uuid0} PROPERTIES ("type"="hive",
     "hive.metastore.uris"="${hive_metastore_uris}",
-    "aws.s3.access_key"="${oss_ak}",
-    "aws.s3.secret_key"="${oss_sk}",
-    "aws.s3.endpoint"="${oss_endpoint}"
+    ${storage_props}
 );
 create database hive_xfe_part_${uuid0}.hive_db_${uuid0} properties (
-    "location" = "oss://${oss_bucket}/hive_xfe_part_${uuid0}/hive_db/${uuid0}"
+    "location" = "${storage_root}/hive_xfe_part_${uuid0}/hive_db/${uuid0}"
 );
 set catalog hive_xfe_part_${uuid0};
 use hive_db_${uuid0};
@@ -125,4 +117,4 @@ drop table t force;
 set catalog default_catalog;
 drop database hive_xfe_part_${uuid0}.hive_db_${uuid0};
 drop catalog hive_xfe_part_${uuid0};
-shell: ossutil64 rm -rf oss://${oss_bucket}/hive_xfe_part_${uuid0}/ > /dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/hive_xfe_part_${uuid0}/ > /dev/null || echo "exit 0" >/dev/null

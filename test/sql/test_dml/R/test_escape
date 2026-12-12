@@ -1,13 +1,11 @@
 -- name: test_escape
 create external catalog hive_catalog_${uuid0} PROPERTIES ("type"="hive", 
     "hive.metastore.uris"="${hive_metastore_uris}",
-    "aws.s3.access_key"  =  "${oss_ak}",
-    "aws.s3.secret_key"  =  "${oss_sk}",
-    "aws.s3.endpoint"  =  "${oss_endpoint}");
+    ${storage_props});
 -- result:
 -- !result
 create database hive_catalog_${uuid0}.hive_db_${uuid0} properties (
-    "location" = "oss://${oss_bucket}/hive_db_${uuid0}/test_escape/${uuid0}"
+    "location" = "${storage_root}/hive_db_${uuid0}/test_escape/${uuid0}"
 );
 -- result:
 -- !result

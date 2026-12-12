@@ -33,23 +33,21 @@ drop database test_try_to_file_${uuid0};
 fixture_suffix=SELECT '${uuid0}';
 CREATE STORAGE VOLUME "presign_${uuid0}"
 TYPE = S3
-LOCATIONS = ("s3://${oss_bucket}/test_presign_${uuid0}/")
+LOCATIONS = ("${storage_root}/test_presign_${uuid0}/")
 PROPERTIES
 (
-    "aws.s3.endpoint" = "${oss_endpoint}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}"
+    ${storage_props}
 );
 select fl_get_uri(f) like 'http%', fl_get_uri(f) like '%X-Amz-Signature=%', fl_get_uri(f) like '%X-Amz-Expires=3600%', fl_get_offset(f), fl_get_size(f), fl_get_content_type(f), fl_get_checksum(f), fl_get_inline(f) is null
-from (select get_presigned_file('presign_${uuid0}', to_file(named_struct('uri', 's3://${oss_bucket}/dir/a.png', 'offset', 0, 'size', 12, 'content_type', 'image/png', 'checksum', 'opaque'))) f) t;
+from (select get_presigned_file('presign_${uuid0}', to_file(named_struct('uri', '${storage_root}/dir/a.png', 'offset', 0, 'size', 12, 'content_type', 'image/png', 'checksum', 'opaque'))) f) t;
 create database test_get_presigned_${uuid0};
 use test_get_presigned_${uuid0};
 create table media (id int, uri varchar(256), ttl bigint)
 duplicate key(id) distributed by hash(id) buckets 1 properties("replication_num"="1");
 insert into media values
-(1, 's3://${oss_bucket}/dir/a.png', 60),
+(1, '${storage_root}/dir/a.png', 60),
 (2, NULL, 0),
-(3, 'oss://${oss_bucket}/dir/b c.png', NULL);
+(3, '${storage_root}/dir/b c.png', NULL);
 select id, u is null, u like '%X-Amz-Signature=%', concat(u, '&') like concat('%X-Amz-Expires=', ifnull(ttl, 3600), '&%')
 from (select id, ttl, get_presigned_url('presign_${uuid0}', uri, ttl) u from media) t order by id;
 select count(*) from media where fl_get_uri(get_presigned_file('presign_${uuid0}', try_to_file(named_struct('uri', uri)))) like '%X-Amz-Signature=%';

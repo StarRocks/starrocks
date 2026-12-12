@@ -5,9 +5,7 @@ update default_catalog.information_schema.be_configs set value = "false" where n
 create external catalog parquet_late_materialization_${uuid0} PROPERTIES (
     "type"="hive",
     "hive.metastore.uris" = "${hive_metastore_uris}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
+    ${storage_props}
 );
 -- result:
 -- !result
@@ -15,7 +13,7 @@ set catalog parquet_late_materialization_${uuid0};
 -- result:
 -- !result
 create database hive_db_${uuid0} properties (
-    "location" = "oss://${oss_bucket}/hive_db_${uuid0}/test_parquet_late_materialization/${uuid0}"
+    "location" = "${storage_root}/hive_db_${uuid0}/test_parquet_late_materialization/${uuid0}"
 );
 -- result:
 -- !result

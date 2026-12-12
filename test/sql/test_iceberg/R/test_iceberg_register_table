@@ -1,11 +1,11 @@
 -- name: test_iceberg_register_table
-create external catalog iceberg_sql_test_${uuid0} PROPERTIES ("type"="iceberg", "iceberg.catalog.type"="hive", "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}","aws.s3.access_key" = "${oss_ak}","aws.s3.secret_key" = "${oss_sk}","aws.s3.endpoint" = "${oss_endpoint}");
+create external catalog iceberg_sql_test_${uuid0} PROPERTIES ("type"="iceberg", "iceberg.catalog.type"="hive", "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",${storage_props});
 -- result:
 -- !result
 create database iceberg_sql_test_${uuid0}.iceberg_db_${uuid0};
 -- result:
 -- !result
-call iceberg_sql_test_${uuid0}.system.register_table("iceberg_db_${uuid0}", "iceberg_register_table", "oss://${oss_bucket}/iceberg_ci_db/iceberg_register_table/metadata/00002-c1b32f52-4f2b-42cc-b251-1b2909a52ea6.metadata.json");
+call iceberg_sql_test_${uuid0}.system.register_table("iceberg_db_${uuid0}", "iceberg_register_table", "${storage_root}/iceberg_ci_db/iceberg_register_table/metadata/00002-c1b32f52-4f2b-42cc-b251-1b2909a52ea6.metadata.json");
 -- result:
 -- !result
 select * from iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.iceberg_register_table order by k1;
@@ -17,7 +17,7 @@ select * from iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.iceberg_register_tab
 drop table iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.iceberg_register_table;
 -- result:
 -- !result
-call iceberg_sql_test_${uuid0}.system.register_table(database_name="iceberg_db_${uuid0}",table_name="iceberg_register_table", metadata_file="oss://${oss_bucket}/iceberg_ci_db/iceberg_register_table/metadata/00002-c1b32f52-4f2b-42cc-b251-1b2909a52ea6.metadata.json");
+call iceberg_sql_test_${uuid0}.system.register_table(database_name="iceberg_db_${uuid0}",table_name="iceberg_register_table", metadata_file="${storage_root}/iceberg_ci_db/iceberg_register_table/metadata/00002-c1b32f52-4f2b-42cc-b251-1b2909a52ea6.metadata.json");
 -- result:
 -- !result
 select * from iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.iceberg_register_table order by k1;
@@ -29,7 +29,7 @@ select * from iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.iceberg_register_tab
 drop table iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.iceberg_register_table;
 -- result:
 -- !result
-call iceberg_sql_test_${uuid0}.system.register_table(database_name=>"iceberg_db_${uuid0}",table_name=>"iceberg_register_table", metadata_file=>"oss://${oss_bucket}/iceberg_ci_db/iceberg_register_table/metadata/00002-c1b32f52-4f2b-42cc-b251-1b2909a52ea6.metadata.json");
+call iceberg_sql_test_${uuid0}.system.register_table(database_name=>"iceberg_db_${uuid0}",table_name=>"iceberg_register_table", metadata_file=>"${storage_root}/iceberg_ci_db/iceberg_register_table/metadata/00002-c1b32f52-4f2b-42cc-b251-1b2909a52ea6.metadata.json");
 -- result:
 -- !result
 select * from iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.iceberg_register_table order by k1;
@@ -41,7 +41,7 @@ select * from iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.iceberg_register_tab
 drop table iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.iceberg_register_table;
 -- result:
 -- !result
-call iceberg_sql_test_${uuid0}.system.register_table(table_name=>"iceberg_register_table", database_name=>"iceberg_db_${uuid0}", metadata_file=>"oss://${oss_bucket}/iceberg_ci_db/iceberg_register_table/metadata/00002-c1b32f52-4f2b-42cc-b251-1b2909a52ea6.metadata.json");
+call iceberg_sql_test_${uuid0}.system.register_table(table_name=>"iceberg_register_table", database_name=>"iceberg_db_${uuid0}", metadata_file=>"${storage_root}/iceberg_ci_db/iceberg_register_table/metadata/00002-c1b32f52-4f2b-42cc-b251-1b2909a52ea6.metadata.json");
 -- result:
 -- !result
 select * from iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.iceberg_register_table order by k1;
@@ -53,7 +53,7 @@ select * from iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.iceberg_register_tab
 drop table iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.iceberg_register_table;
 -- result:
 -- !result
-call iceberg_sql_test_${uuid0}.system.register_table(metadata_file="oss://${oss_bucket}/iceberg_ci_db/iceberg_register_table/metadata/00002-c1b32f52-4f2b-42cc-b251-1b2909a52ea6.metadata.json", table_name="iceberg_register_table", database_name="iceberg_db_${uuid0}");
+call iceberg_sql_test_${uuid0}.system.register_table(metadata_file="${storage_root}/iceberg_ci_db/iceberg_register_table/metadata/00002-c1b32f52-4f2b-42cc-b251-1b2909a52ea6.metadata.json", table_name="iceberg_register_table", database_name="iceberg_db_${uuid0}");
 -- result:
 -- !result
 select * from iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.iceberg_register_table order by k1;
@@ -65,7 +65,7 @@ select * from iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.iceberg_register_tab
 drop table iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.iceberg_register_table;
 -- result:
 -- !result
-call iceberg_sql_test_${uuid0}.system.register_table("iceberg_db_${uuid0}", "iceberg_register_table", "oss://${oss_bucket}/iceberg_ci_db/iceberg_register_table/metadata/00001-ce5998c2-b755-478f-94d1-bcd6c57bfbe0.metadata.json");
+call iceberg_sql_test_${uuid0}.system.register_table("iceberg_db_${uuid0}", "iceberg_register_table", "${storage_root}/iceberg_ci_db/iceberg_register_table/metadata/00001-ce5998c2-b755-478f-94d1-bcd6c57bfbe0.metadata.json");
 -- result:
 -- !result
 select * from iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.iceberg_register_table order by k1;
@@ -79,7 +79,7 @@ drop table iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.iceberg_register_table;
 set catalog iceberg_sql_test_${uuid0};
 -- result:
 -- !result
-call system.register_table("iceberg_db_${uuid0}", "iceberg_register_table", "oss://${oss_bucket}/iceberg_ci_db/iceberg_register_table/metadata/00002-c1b32f52-4f2b-42cc-b251-1b2909a52ea6.metadata.json");
+call system.register_table("iceberg_db_${uuid0}", "iceberg_register_table", "${storage_root}/iceberg_ci_db/iceberg_register_table/metadata/00002-c1b32f52-4f2b-42cc-b251-1b2909a52ea6.metadata.json");
 -- result:
 -- !result
 select * from iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.iceberg_register_table order by k1;
@@ -94,7 +94,7 @@ drop table iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.iceberg_register_table;
 set catalog iceberg_sql_test_${uuid0};
 -- result:
 -- !result
-call register_table("iceberg_db_${uuid0}", "iceberg_register_table", "oss://${oss_bucket}/iceberg_ci_db/iceberg_register_table/metadata/00002-c1b32f52-4f2b-42cc-b251-1b2909a52ea6.metadata.json");
+call register_table("iceberg_db_${uuid0}", "iceberg_register_table", "${storage_root}/iceberg_ci_db/iceberg_register_table/metadata/00002-c1b32f52-4f2b-42cc-b251-1b2909a52ea6.metadata.json");
 -- result:
 -- !result
 select * from iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.iceberg_register_table order by k1;
@@ -109,7 +109,7 @@ drop table iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.iceberg_register_table;
 use iceberg_sql_test_${uuid0}.iceberg_db_${uuid0};
 -- result:
 -- !result
-call register_table(table_name="iceberg_register_table", metadata_file="oss://${oss_bucket}/iceberg_ci_db/iceberg_register_table/metadata/00002-c1b32f52-4f2b-42cc-b251-1b2909a52ea6.metadata.json");
+call register_table(table_name="iceberg_register_table", metadata_file="${storage_root}/iceberg_ci_db/iceberg_register_table/metadata/00002-c1b32f52-4f2b-42cc-b251-1b2909a52ea6.metadata.json");
 -- result:
 -- !result
 select * from iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.iceberg_register_table order by k1;
@@ -128,11 +128,11 @@ call register_table("iceberg_db_${uuid0}", "iceberg_register_table");
 -- result:
 E: (1064, 'Getting analyzing error. Detail message: Missing required argument: metadata_file.')
 -- !result
-call register_table("iceberg_db_${uuid0}", "iceberg_register_table", "oss://${oss_bucket}/iceberg_ci_db/iceberg_register_table/metadata/00003-xxxxxx.metadata.json");
+call register_table("iceberg_db_${uuid0}", "iceberg_register_table", "${storage_root}/iceberg_ci_db/iceberg_register_table/metadata/00003-xxxxxx.metadata.json");
 -- result:
 [REGEX].*Failed to register table: (File does not exist|Failed to open input stream for file): oss://starrocks-ci-test/iceberg_ci_db/iceberg_register_table/metadata/00003-xxxxxx.metadata.json.*
 -- !result
-call register_table(database_name="iceberg_db_${uuid0}", metadata_file="oss://${oss_bucket}/iceberg_ci_db/iceberg_register_table/metadata/00002-c1b32f52-4f2b-42cc-b251-1b2909a52ea6.metadata.json");
+call register_table(database_name="iceberg_db_${uuid0}", metadata_file="${storage_root}/iceberg_ci_db/iceberg_register_table/metadata/00002-c1b32f52-4f2b-42cc-b251-1b2909a52ea6.metadata.json");
 -- result:
 E: (1064, 'Getting analyzing error. Detail message: Missing required argument: table_name.')
 -- !result

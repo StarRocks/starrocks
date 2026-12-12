@@ -1,13 +1,13 @@
 -- name: testIcebergV3DefaultValueSupportedTypesOnCreate
 -- Cover supported Iceberg default value types when creating table.
 
-shell: ossutil64 mkdir oss://${oss_bucket}/test_iceberg_v3_default_value_supported_types/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_v3_default_value_supported_types/${uuid0} > /dev/null
 
 create external catalog `ice_def_all_types${uuid0}`
 properties (
 "type"  =  "iceberg",
 "iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="oss://${oss_bucket}/test_iceberg_v3_default_value_supported_types/${uuid0}"
+"iceberg.catalog.warehouse"="${storage_root}/test_iceberg_v3_default_value_supported_types/${uuid0}"
 );
 
 create database ice_def_all_types${uuid0}.ice_def_db${uuid0};
@@ -67,18 +67,18 @@ order by id;
 
 drop catalog ice_def_all_types${uuid0};
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_v3_default_value_supported_types/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_v3_default_value_supported_types/${uuid0} >/dev/null || echo "exit 0" >/dev/null
 
 -- name: testIcebergV3DefaultValueSupportedTypesOnAlter
 -- Cover supported Iceberg default value types when adding columns.
 
-shell: ossutil64 mkdir oss://${oss_bucket}/test_iceberg_v3_default_value_supported_types_alter/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_v3_default_value_supported_types_alter/${uuid0} > /dev/null
 
 create external catalog `ice_def_all_types_alter${uuid0}`
 properties (
 "type"  =  "iceberg",
 "iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="oss://${oss_bucket}/test_iceberg_v3_default_value_supported_types_alter/${uuid0}"
+"iceberg.catalog.warehouse"="${storage_root}/test_iceberg_v3_default_value_supported_types_alter/${uuid0}"
 );
 
 create database ice_def_all_types_alter${uuid0}.ice_def_db${uuid0};
@@ -162,4 +162,4 @@ order by id;
 
 drop catalog ice_def_all_types_alter${uuid0};
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_v3_default_value_supported_types_alter/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_v3_default_value_supported_types_alter/${uuid0} >/dev/null || echo "exit 0" >/dev/null

@@ -3,16 +3,12 @@
 create external catalog iceberg_add_files_${uuid0} PROPERTIES ("type"="iceberg",
     "iceberg.catalog.type"="hive", 
     "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
+    ${storage_props}
 );
 
 create external catalog hive_add_files_${uuid0} PROPERTIES ("type"="hive",
     "hive.metastore.uris"="${hive_metastore_uris}",
-    "aws.s3.access_key"="${oss_ak}",
-    "aws.s3.secret_key"="${oss_sk}",
-    "aws.s3.endpoint"="${oss_endpoint}"
+    ${storage_props}
 );
 
 create database iceberg_add_files_${uuid0}.iceberg_add_files_db_${uuid0};
@@ -22,7 +18,7 @@ create table hive_add_files_${uuid0}.iceberg_add_files_db_${uuid0}.hive_par_tiny
     c_smallint smallint,
     c_int int,
     c_tinyint tinyint
-) partition by(c_tinyint) properties ("location" = "oss://${oss_bucket}/iceberg_add_files_db_${uuid0}/hive_par_tinyint");
+) partition by(c_tinyint) properties ("location" = "${storage_root}/iceberg_add_files_db_${uuid0}/hive_par_tinyint");
 
 insert into hive_add_files_${uuid0}.iceberg_add_files_db_${uuid0}.hive_par_tinyint values(1,1,1),(2,2,2);
 
@@ -44,7 +40,7 @@ create table hive_add_files_${uuid0}.iceberg_add_files_db_${uuid0}.hive_par_date
     c_smallint smallint,
     c_int int,
     c_date date
-) partition by(c_date) properties ("location" = "oss://${oss_bucket}/iceberg_add_files_db_${uuid0}/hive_par_date");
+) partition by(c_date) properties ("location" = "${storage_root}/iceberg_add_files_db_${uuid0}/hive_par_date");
 
 insert into hive_add_files_${uuid0}.iceberg_add_files_db_${uuid0}.hive_par_date values(1, 1, '2020-01-01'),(2, 2, '2020-01-02'),(3,3,'2020-01-03'),(4,4,'2020-01-04'),(5,5,'2020-01-05');
 
@@ -76,7 +72,7 @@ create table hive_add_files_${uuid0}.iceberg_add_files_db_${uuid0}.hive_par_date
     c_int int,
     c_date date,
     c_string string 
-) partition by(c_date, c_string) properties ("location" = "oss://${oss_bucket}/iceberg_add_files_db_${uuid0}/hive_par_date_string");
+) partition by(c_date, c_string) properties ("location" = "${storage_root}/iceberg_add_files_db_${uuid0}/hive_par_date_string");
 insert into hive_add_files_${uuid0}.iceberg_add_files_db_${uuid0}.hive_par_date_string
  values(1, 1, '2020-01-01', '2020-01-01 00:00:00'), (1, 1, '2020-01-02', '2020-01-02 00:00:00');
 
@@ -98,7 +94,7 @@ drop table hive_add_files_${uuid0}.iceberg_add_files_db_${uuid0}.hive_par_date_s
     c_smallint smallint,
     c_int int,
     c_date date
-) partition by(c_date) properties ("location" = "oss://${oss_bucket}/iceberg_add_files_db_${uuid0}/hive_par_date");
+) partition by(c_date) properties ("location" = "${storage_root}/iceberg_add_files_db_${uuid0}/hive_par_date");
 
 insert into hive_add_files_${uuid0}.iceberg_add_files_db_${uuid0}.hive_par_date values (1, 1, '2020-01-01'),(2, 2, '2020-01-02');
 
@@ -119,7 +115,7 @@ create table hive_add_files_${uuid0}.iceberg_add_files_db_${uuid0}.hive_par_date
     c_int int,
     c_date date,
     c_string string 
-) partition by(c_date, c_string) properties ("location" = "oss://${oss_bucket}/iceberg_add_files_db_${uuid0}/hive_par_date_string");
+) partition by(c_date, c_string) properties ("location" = "${storage_root}/iceberg_add_files_db_${uuid0}/hive_par_date_string");
 insert into hive_add_files_${uuid0}.iceberg_add_files_db_${uuid0}.hive_par_date_string
  values(1, 1, '2020-01-01', '2020-01-01 00:00:00'), (1, 1, '2020-01-02', '2020-01-02 00:00:00');
 
@@ -139,7 +135,7 @@ drop table hive_add_files_${uuid0}.iceberg_add_files_db_${uuid0}.hive_par_date_s
     c_smallint smallint,
     c_int int,
     c_date date
-) partition by(c_date) properties ("location" = "oss://${oss_bucket}/iceberg_add_files_db_${uuid0}/hive_par_date");
+) partition by(c_date) properties ("location" = "${storage_root}/iceberg_add_files_db_${uuid0}/hive_par_date");
 
 insert into hive_add_files_${uuid0}.iceberg_add_files_db_${uuid0}.hive_par_date values (1, 1, '2020-01-01'),(2, 2, '2020-01-02');
 
@@ -158,7 +154,7 @@ drop table hive_add_files_${uuid0}.iceberg_add_files_db_${uuid0}.hive_par_date f
     c_smallint smallint,
     c_int int,
     c_date date
-) partition by(c_date) properties ("location" = "oss://${oss_bucket}/iceberg_add_files_db_${uuid0}/hive_par_date");
+) partition by(c_date) properties ("location" = "${storage_root}/iceberg_add_files_db_${uuid0}/hive_par_date");
 insert into hive_add_files_${uuid0}.iceberg_add_files_db_${uuid0}.hive_par_date values(1,2,'2020-01-01'),(2,3,'2020-01-02');
 
 create table iceberg_add_files_${uuid0}.iceberg_add_files_db_${uuid0}.iceberg_unpar(
@@ -186,7 +182,7 @@ drop table hive_add_files_${uuid0}.iceberg_add_files_db_${uuid0}.hive_par_date f
     c_smallint smallint,
     c_int int,
     c_date date
-) partition by(c_date) properties ("location" = "oss://${oss_bucket}/iceberg_add_files_db_${uuid0}/hive_par_date", "file_format" = "orc");
+) partition by(c_date) properties ("location" = "${storage_root}/iceberg_add_files_db_${uuid0}/hive_par_date", "file_format" = "orc");
 insert into hive_add_files_${uuid0}.iceberg_add_files_db_${uuid0}.hive_par_date values(1,2, '2020-01-01'), (2,3, '2020-01-02');
 
 create table iceberg_add_files_${uuid0}.iceberg_add_files_db_${uuid0}.iceberg_par_date(
@@ -206,7 +202,7 @@ create table hive_add_files_${uuid0}.iceberg_add_files_db_${uuid0}.hive_par_date
     c_smallint smallint,
     c_int int,
     c_date date
-) partition by(c_date) properties ("location" = "oss://${oss_bucket}/iceberg_add_files_db_${uuid0}/hive_par_date");
+) partition by(c_date) properties ("location" = "${storage_root}/iceberg_add_files_db_${uuid0}/hive_par_date");
 
 insert into hive_add_files_${uuid0}.iceberg_add_files_db_${uuid0}.hive_par_date values(1, 1, '2020-01-01'),(2, 2, '2020-01-02'),(3,3,'2020-01-03'),(4,4,'2020-01-04'),(5,5,'2020-01-05');
 

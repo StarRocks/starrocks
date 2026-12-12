@@ -1,14 +1,13 @@
 -- name: testExternalParquetDictNullPredicate
-shell: ossutil64 mkdir oss://${oss_bucket}/test_parquet_dict_with_null_value/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_parquet_dict_with_null_value/${uuid0}/ > /dev/null
 -- result:
 0
 
 -- !result
-shell: ossutil64 cp --force ../be/test/exec/test_data/parquet_scanner/dict_with_null_value.parquet oss://${oss_bucket}/test_parquet_dict_with_null_value/${uuid0}/dict_with_null_value.parquet | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/parquet_scanner/dict_with_null_value.parquet ${storage_root}/test_parquet_dict_with_null_value/${uuid0}/dict_with_null_value.parquet > /dev/null
 -- result:
 0
 
-Succeed: Total num: 1, size: 4,374. OK num: 1(upload 1 files).
 -- !result
 CREATE EXTERNAL TABLE tpch_customer_null
 (
@@ -24,7 +23,7 @@ CREATE EXTERNAL TABLE tpch_customer_null
 ENGINE=file
 PROPERTIES 
 (
-    "path" = "oss://${oss_bucket}/test_parquet_dict_with_null_value/${uuid0}/",
+    "path" = "${storage_root}/test_parquet_dict_with_null_value/${uuid0}/",
     "format" = "parquet"
 );
 -- result:
@@ -53,7 +52,7 @@ select dict_merge(c_mktsegment, 255) from tpch_customer_null;
 -- result:
 {"2":{"lst":["str",4,"QVVUT01PQklMRQ","QlVJTERJTkc","RlVSTklUVVJF","TUFDSElORVJZ"]},"3":{"lst":["i32",4,1,2,3,4]}}
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_parquet_dict_with_null_value/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_parquet_dict_with_null_value/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 

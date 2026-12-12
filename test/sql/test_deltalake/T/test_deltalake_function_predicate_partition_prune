@@ -7,9 +7,7 @@
 create external catalog delta_test_${uuid0} PROPERTIES (
     "type"="deltalake",
     "hive.metastore.uris"="${deltalake_catalog_hive_metastore_uris}",
-    "aws.s3.access_key"="${oss_ak}",
-    "aws.s3.secret_key"="${oss_sk}",
-    "aws.s3.endpoint"="${oss_endpoint}"
+    ${storage_props}
 );
 
 select col_date, count(*) from delta_test_${uuid0}.delta_oss_db.delta_lake_par_col_date where date_format(col_date, '%Y-%m-%d %H') = '2024-04-25 00' group by col_date order by col_date;

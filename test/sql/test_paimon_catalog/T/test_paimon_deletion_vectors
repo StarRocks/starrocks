@@ -3,10 +3,8 @@ create external catalog paimon_dv_${uuid0}
 properties (
 "type" = "paimon",
 "paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
+"paimon.catalog.warehouse" = "${storage_root}/ci_catalog_test_data/paimon/",
+${storage_props}
 );
 set paimon_reader_mode = 'auto';
 [ORDER]select id, amount, score from paimon_dv_${uuid0}.paimon_test.pk_dv_parquet_v1 where id in (1, 2, 3, 1001) order by id;
@@ -31,10 +29,8 @@ create external catalog paimon_dv_${uuid0}
 properties (
 "type" = "paimon",
 "paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
+"paimon.catalog.warehouse" = "${storage_root}/ci_catalog_test_data/paimon/",
+${storage_props}
 );
 set paimon_reader_mode = 'auto';
 [ORDER]select id, amount, score from paimon_dv_${uuid0}.paimon_test.pk_dv_orc_v1 where id in (1, 2, 3, 1001) order by id;
@@ -59,10 +55,8 @@ create external catalog paimon_dv_${uuid0}
 properties (
 "type" = "paimon",
 "paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
+"paimon.catalog.warehouse" = "${storage_root}/ci_catalog_test_data/paimon/",
+${storage_props}
 );
 set paimon_reader_mode = 'auto';
 [ORDER]select id, amount, score from paimon_dv_${uuid0}.paimon_test.pk_dv_avro_v1 where id in (1, 2, 3, 1001) order by id;

@@ -3,13 +3,11 @@ create external catalog iceberg_stats_source_${uuid0} PROPERTIES (
     "type"="iceberg",
     "iceberg.catalog.type"="hive",
     "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
+    ${storage_props}
 );
 
 create database iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0} properties (
-    "location" = "oss://${oss_bucket}/iceberg_stats_source_${uuid0}/test_iceberg_stats_source/${uuid0}"
+    "location" = "${storage_root}/iceberg_stats_source_${uuid0}/test_iceberg_stats_source/${uuid0}"
 );
 
 create table iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0}.t1 (
@@ -41,4 +39,4 @@ drop table iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0}.t1 for
 drop database iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0};
 drop catalog iceberg_stats_source_${uuid0};
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/iceberg_stats_source_${uuid0}/test_iceberg_stats_source/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/iceberg_stats_source_${uuid0}/test_iceberg_stats_source/${uuid0} >/dev/null || echo "exit 0" >/dev/null

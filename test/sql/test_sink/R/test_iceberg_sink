@@ -1,5 +1,5 @@
 -- name: testIcebergSinkNullPartition
-shell: ossutil64 mkdir oss://${oss_bucket}/test_sink/test_iceberg_sink_null_partition/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_sink/test_iceberg_sink_null_partition/${uuid0} > /dev/null
 -- result:
 0
 
@@ -8,7 +8,7 @@ create external catalog `ice_hadoop${uuid0}`
 properties (
 "type"  =  "iceberg",
 "iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="oss://${oss_bucket}/test_sink/test_iceberg_sink_null_partition/${uuid0}"
+"iceberg.catalog.warehouse"="${storage_root}/test_sink/test_iceberg_sink_null_partition/${uuid0}"
 );
 -- result:
 -- !result
@@ -47,13 +47,13 @@ select * from ice_hadoop${uuid0}.ice_hadoop_db${uuid0}.test;
 drop catalog ice_hadoop${uuid0};
 -- result:
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_catalog/test_iceberg_sink_null_partition/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_catalog/test_iceberg_sink_null_partition/${uuid0} >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 
 -- !result
 -- name: testIcebergSinkCaseInsensitive
-shell: ossutil64 mkdir oss://${oss_bucket}/test_sink/test_iceberg_sink_case_insensitive/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_sink/test_iceberg_sink_case_insensitive/${uuid0} > /dev/null
 -- result:
 0
 
@@ -62,7 +62,7 @@ create external catalog `ice_hadoop${uuid0}`
 properties (
 "type"  =  "iceberg",
 "iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="oss://${oss_bucket}/test_sink/test_iceberg_sink_case_insensitive/${uuid0}"
+"iceberg.catalog.warehouse"="${storage_root}/test_sink/test_iceberg_sink_case_insensitive/${uuid0}"
 );
 -- result:
 -- !result
@@ -97,7 +97,7 @@ select * from ice_hadoop${uuid0}.ice_hadoop_db${uuid0}.test;
 drop catalog ice_hadoop${uuid0};
 -- result:
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_catalog/test_iceberg_sink_case_insensitive/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_catalog/test_iceberg_sink_case_insensitive/${uuid0} >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 

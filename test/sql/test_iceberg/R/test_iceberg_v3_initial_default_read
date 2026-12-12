@@ -1,5 +1,5 @@
 -- name: testIcebergV3InitialDefaultRead
-shell: ossutil64 mkdir oss://${oss_bucket}/test_iceberg_v3_initial_default_read/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_v3_initial_default_read/${uuid0} > /dev/null
 -- result:
 0
 
@@ -8,7 +8,7 @@ create external catalog `ice_def_read${uuid0}`
 properties (
 "type"  =  "iceberg",
 "iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="oss://${oss_bucket}/test_iceberg_v3_initial_default_read/${uuid0}"
+"iceberg.catalog.warehouse"="${storage_root}/test_iceberg_v3_initial_default_read/${uuid0}"
 );
 -- result:
 -- !result
@@ -91,7 +91,7 @@ set chunk_size = 4096;
 drop catalog ice_def_read${uuid0};
 -- result:
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_v3_initial_default_read/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_v3_initial_default_read/${uuid0} >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 

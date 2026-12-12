@@ -1,14 +1,13 @@
 -- name: testORCSplitTask
-shell: ossutil64 mkdir oss://${oss_bucket}/test_orc_split_task/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_orc_split_task/${uuid0}/ > /dev/null
 -- result:
 0
 
 -- !result
-shell: ossutil64 cp --force ../be/test/exec/test_data/orc_scanner/multi_stripes.orc oss://${oss_bucket}/test_orc_split_task/${uuid0}/multi_stripes.orc | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/orc_scanner/multi_stripes.orc ${storage_root}/test_orc_split_task/${uuid0}/multi_stripes.orc > /dev/null
 -- result:
 0
 
-Succeed: Total num: 1, size: 4,070. OK num: 1(upload 1 files).
 -- !result
 CREATE EXTERNAL TABLE multi_stripes
 (
@@ -18,7 +17,7 @@ CREATE EXTERNAL TABLE multi_stripes
 ENGINE=file
 PROPERTIES 
 (
-    "path" = "oss://${oss_bucket}/test_orc_split_task/${uuid0}/",
+    "path" = "${storage_root}/test_orc_split_task/${uuid0}/",
     "format" = "orc"
 );
 -- result:
@@ -42,7 +41,7 @@ select c1, count(1) from multi_stripes where c0 % 26 in (0, 25) group by c1 orde
 a	7693
 z	7692
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_orc_split_task/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_orc_split_task/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 

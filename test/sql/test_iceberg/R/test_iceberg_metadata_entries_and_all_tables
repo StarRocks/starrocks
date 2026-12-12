@@ -2,9 +2,7 @@
 create external catalog iceberg_meta_${uuid0} PROPERTIES ("type"="iceberg",
     "iceberg.catalog.type"="hive",
     "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
+    ${storage_props}
 );
 -- result:
 -- !result
@@ -21,7 +19,7 @@ create table part_t(
     id int,
     p int,
     d date
-) partition by(p, d) properties ("location" = "oss://${oss_bucket}/meta_${uuid0}/part_t");
+) partition by(p, d) properties ("location" = "${storage_root}/meta_${uuid0}/part_t");
 -- result:
 -- !result
 insert into part_t values (1, 1, '2024-01-01'), (2, 2, '2024-01-02'), (4, 2, '2024-01-02');

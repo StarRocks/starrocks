@@ -2,9 +2,7 @@
 create external catalog hive_catalog_${uuid0} PROPERTIES (
     "type"="hive",
     "hive.metastore.uris"="${hive_metastore_uris}",
-    "aws.s3.access_key"="${oss_ak}",
-    "aws.s3.secret_key"="${oss_sk}",
-    "aws.s3.endpoint"="${oss_endpoint}"
+    ${storage_props}
 );
 -- result:
 -- !result

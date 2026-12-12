@@ -1,9 +1,7 @@
 -- name: testFilesSink
 insert into files ( 
-	"path" = "s3://${oss_bucket}/test_sink/test_files_sink/${uuid0}/", 
-    "aws.s3.endpoint" = "${oss_endpoint}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
+	"path" = "${storage_root}/test_sink/test_files_sink/${uuid0}/", 
+    ${storage_props},
 	"format"="parquet", 
 	"compression" = "uncompressed"
 )
@@ -14,10 +12,8 @@ set pipeline_sink_dop = 1;
 -- result:
 -- !result
 insert into files ( 
-	"path" = "s3://${oss_bucket}/test_sink/test_files_sink/${uuid0}/", 
-    "aws.s3.endpoint" = "${oss_endpoint}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
+	"path" = "${storage_root}/test_sink/test_files_sink/${uuid0}/", 
+    ${storage_props},
 	"format"="parquet", 
 	"compression" = "uncompressed"
 )
@@ -25,17 +21,15 @@ select 2 as k1, "B" as k2;
 -- result:
 -- !result
 select * from files (
-	"path" = "oss://${oss_bucket}/test_sink/test_files_sink/${uuid0}/*",
-    "fs.oss.endpoint" = "${oss_endpoint}",
-    "fs.oss.accessKeyId" = "${oss_ak}",
-    "fs.oss.accessKeySecret" = "${oss_sk}",
+	"path" = "${storage_root}/test_sink/test_files_sink/${uuid0}/*",
+    ${storage_props},
 	"format" = "parquet"
 );
 -- result:
 1	A
 2	B
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_sink/test_files_sink/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_sink/test_files_sink/${uuid0} >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 
@@ -48,10 +42,8 @@ insert into t1 select 1, bitmap_to_binary(bitmap_agg(generate_series)) from TABL
 -- result:
 -- !result
 insert into files (
-	"path" = "s3://${oss_bucket}/test_sink/test_files_sink/${uuid0}/",
-    "aws.s3.endpoint" = "${oss_endpoint}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
+	"path" = "${storage_root}/test_sink/test_files_sink/${uuid0}/",
+    ${storage_props},
 	"format"="parquet",
 	"compression" = "uncompressed"
 ) select * from t1;
@@ -61,10 +53,8 @@ create table t2 (c1 int, c2 binary);
 -- result:
 -- !result
 insert into t2 select * from files (
-    "path" = "oss://${oss_bucket}/test_sink/test_files_sink/${uuid0}/*",
-    "fs.oss.endpoint" = "${oss_endpoint}",
-    "fs.oss.accessKeyId" = "${oss_ak}",
-    "fs.oss.accessKeySecret" = "${oss_sk}",
+    "path" = "${storage_root}/test_sink/test_files_sink/${uuid0}/*",
+    ${storage_props},
     "format" = "parquet"
 );
 -- result:
@@ -77,10 +67,8 @@ create table t3 (c1 int, c2 string);
 -- result:
 -- !result
 insert into t3 select * from files (
-    "path" = "oss://${oss_bucket}/test_sink/test_files_sink/${uuid0}/*",
-    "fs.oss.endpoint" = "${oss_endpoint}",
-    "fs.oss.accessKeyId" = "${oss_ak}",
-    "fs.oss.accessKeySecret" = "${oss_sk}",
+    "path" = "${storage_root}/test_sink/test_files_sink/${uuid0}/*",
+    ${storage_props},
     "format" = "parquet"
 );
 -- result:
@@ -90,10 +78,8 @@ select c1, bitmap_to_string(bitmap_from_binary(c2)) from t3;
 1	1,2,3,4,5,6,7,8,9,10
 -- !result
 create table t4 as select * from files (
-    "path" = "oss://${oss_bucket}/test_sink/test_files_sink/${uuid0}/*",
-    "fs.oss.endpoint" = "${oss_endpoint}",
-    "fs.oss.accessKeyId" = "${oss_ak}",
-    "fs.oss.accessKeySecret" = "${oss_sk}",
+    "path" = "${storage_root}/test_sink/test_files_sink/${uuid0}/*",
+    ${storage_props},
     "format" = "parquet"
 );
 -- result:
@@ -107,7 +93,7 @@ desc t4;
 c1	int	YES	true	None	
 c2	varbinary	YES	true	None	
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_sink/test_files_sink/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_sink/test_files_sink/${uuid0} >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 

@@ -10,15 +10,13 @@ PROPERTIES (
     "type" = "iceberg",
     "iceberg.catalog.type" = "hive",
     "iceberg.catalog.hive.metastore.uris" = "${hive_metastore_uris}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}",
+    ${storage_props},
     "enable_iceberg_metadata_cache"="false"
 );
 
 -- Create database
 create database iceberg_transform_${uuid0}.iceberg_transform_db_${uuid0}
-properties ("location" = "oss://${oss_bucket}/test_transform_delete/${uuid0}/db");
+properties ("location" = "${storage_root}/test_transform_delete/${uuid0}/db");
 
 -- ====================================================
 -- SECTION 2: Year Transform Partition Tests
@@ -328,4 +326,4 @@ drop database iceberg_transform_${uuid0}.iceberg_transform_db_${uuid0};
 set catalog default_catalog;
 drop catalog iceberg_transform_${uuid0};
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_transform_delete/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_transform_delete/${uuid0} >/dev/null || echo "exit 0" >/dev/null

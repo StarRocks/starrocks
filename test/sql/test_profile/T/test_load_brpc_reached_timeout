@@ -41,15 +41,13 @@ shell: env mysql_cmd="${mysql_cmd} -Ddb_${uuid0}" label="label_${uuid0}" bash ${
 select instr(error_msg, '[E1008]Reached timeout=2000ms') > 0 from information_schema.loads where label="label_${uuid1}";
 shell: env mysql_cmd="${mysql_cmd} -Ddb_${uuid0}" label="label_${uuid1}" bash ${root_path}/sql/test_profile/T/test_load_profile_analysis.sh
 
-shell: ossutil64 cp ./sql/test_profile/data/brpc_reached_timeout.csv oss://${oss_bucket}/test_profile/test_load_brpc_reached_timeout/${uuid0}/brpc_reached_timeout.csv >/dev/null
+shell: ${storage_cli} cp ./sql/test_profile/data/brpc_reached_timeout.csv ${storage_root}/test_profile/test_load_brpc_reached_timeout/${uuid0}/brpc_reached_timeout.csv >/dev/null
 LOAD LABEL label_${uuid2} (
-    DATA INFILE("oss://${oss_bucket}/test_profile/test_load_brpc_reached_timeout/${uuid0}/brpc_reached_timeout.csv")
+    DATA INFILE("${storage_root}/test_profile/test_load_brpc_reached_timeout/${uuid0}/brpc_reached_timeout.csv")
     INTO TABLE t0
     COLUMNS TERMINATED BY ","
 ) WITH BROKER (
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
+    ${storage_props}
 )
 PROPERTIES
 (

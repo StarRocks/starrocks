@@ -10,7 +10,7 @@ DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'
 -- result:
 -- !result
 INSERT INTO FILES(
-    'path' = 'oss://${oss_bucket}/test_pipe/${uuid0}/',
+    'path' = '${storage_root}/test_pipe/${uuid0}/',
     'format' = 'parquet',
     'single' = 'true',
     'aws.s3.endpoint' = '${oss_endpoint}',
@@ -25,7 +25,7 @@ CREATE PIPE geo_pipe PROPERTIES('AUTO_INGEST'='TRUE', 'POLL_INTERVAL'='2') AS
 INSERT INTO geo_text
 SELECT id, ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1])
 FROM FILES(
-    'path' = 'oss://${oss_bucket}/test_pipe/${uuid0}/*.parquet',
+    'path' = '${storage_root}/test_pipe/${uuid0}/*.parquet',
     'format' = 'parquet',
     'aws.s3.endpoint' = '${oss_endpoint}',
     'aws.s3.access_key' = '${oss_ak}',
@@ -56,7 +56,7 @@ DROP PIPE geo_pipe;
 DROP DATABASE db_${uuid0};
 -- result:
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_pipe/${uuid0}/ > /dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_pipe/${uuid0}/ > /dev/null
 -- result:
 0
 

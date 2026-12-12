@@ -2,9 +2,7 @@
 create external catalog iceberg_v3_rw_${uuid0} PROPERTIES ("type"="iceberg",
     "iceberg.catalog.type"="hive",
     "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
+    ${storage_props}
 );
 -- result:
 -- !result
@@ -17,7 +15,7 @@ set catalog iceberg_v3_rw_${uuid0};
 use db_${uuid0};
 -- result:
 -- !result
-create table rid_t(id int) properties ("format-version" = "3", "location" = "oss://${oss_bucket}/v3_rw_${uuid0}/rid_t");
+create table rid_t(id int) properties ("format-version" = "3", "location" = "${storage_root}/v3_rw_${uuid0}/rid_t");
 -- result:
 -- !result
 insert into rid_t values (1), (2), (3);
@@ -60,7 +58,7 @@ set catalog default_catalog;
 drop catalog iceberg_v3_rw_${uuid0};
 -- result:
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/v3_rw_${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/v3_rw_${uuid0} >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 

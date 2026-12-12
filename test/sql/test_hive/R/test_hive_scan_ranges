@@ -7,9 +7,7 @@ set connector_incremental_scan_ranges_size = 1;
 -- !result
 create external catalog hive_sql_test_${uuid0} PROPERTIES ("type"="hive",
     "hive.metastore.uris"="${hive_metastore_uris}",
-    "aws.s3.access_key"="${oss_ak}",
-    "aws.s3.secret_key"="${oss_sk}",
-    "aws.s3.endpoint"="${oss_endpoint}"
+    ${storage_props}
 );
 -- result:
 -- !result
@@ -78,9 +76,7 @@ set parallel_fragment_exec_instance_num = 16;
 -- !result
 create external catalog hive_sql_test_${uuid0} PROPERTIES ("type"="hive",
     "hive.metastore.uris"="${hive_metastore_uris}",
-    "aws.s3.access_key"="${oss_ak}",
-    "aws.s3.secret_key"="${oss_sk}",
-    "aws.s3.endpoint"="${oss_endpoint}"
+    ${storage_props}
 );
 -- result:
 -- !result

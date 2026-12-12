@@ -7,16 +7,12 @@
 create external catalog iceberg_del_edge_${uuid0} PROPERTIES ("type"="iceberg",
     "iceberg.catalog.type"="hive",
     "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
+    ${storage_props}
 );
 
 create external catalog hive_del_edge_${uuid0} PROPERTIES ("type"="hive",
     "hive.metastore.uris"="${hive_metastore_uris}",
-    "aws.s3.access_key"="${oss_ak}",
-    "aws.s3.secret_key"="${oss_sk}",
-    "aws.s3.endpoint"="${oss_endpoint}"
+    ${storage_props}
 );
 
 create database iceberg_del_edge_${uuid0}.db_${uuid0};
@@ -35,17 +31,17 @@ insert into groups_t values (1, 10, 'r1'), (1, 20, 'r2'), (2, 10, 'r3'), (2, 20,
 
 create table hive_del_edge_${uuid0}.hdb_${uuid0}.groups_t_by_id(
     id int
-) properties ("location" = "oss://${oss_bucket}/del_edge_${uuid0}/groups_t_by_id");
+) properties ("location" = "${storage_root}/del_edge_${uuid0}/groups_t_by_id");
 insert into hive_del_edge_${uuid0}.hdb_${uuid0}.groups_t_by_id values (3);
 
 create table hive_del_edge_${uuid0}.hdb_${uuid0}.groups_t_by_id_k(
     id int,
     k int
-) properties ("location" = "oss://${oss_bucket}/del_edge_${uuid0}/groups_t_by_id_k");
+) properties ("location" = "${storage_root}/del_edge_${uuid0}/groups_t_by_id_k");
 insert into hive_del_edge_${uuid0}.hdb_${uuid0}.groups_t_by_id_k values (1, 10), (2, 20);
 
-alter table groups_t execute add_equality_delete_files(location="oss://${oss_bucket}/del_edge_${uuid0}/groups_t_by_id", file_format="parquet", equality_columns="id");
-alter table groups_t execute add_equality_delete_files(location="oss://${oss_bucket}/del_edge_${uuid0}/groups_t_by_id_k", file_format="parquet", equality_columns="id,k");
+alter table groups_t execute add_equality_delete_files(location="${storage_root}/del_edge_${uuid0}/groups_t_by_id", file_format="parquet", equality_columns="id");
+alter table groups_t execute add_equality_delete_files(location="${storage_root}/del_edge_${uuid0}/groups_t_by_id_k", file_format="parquet", equality_columns="id,k");
 
 -- expected: r2 r3
 select * from groups_t order by v;
@@ -63,9 +59,9 @@ select * from groups_t order by v;
 create table hive_del_edge_${uuid0}.hdb_${uuid0}.groups_t_by_id_k2(
     id int,
     k int
-) properties ("location" = "oss://${oss_bucket}/del_edge_${uuid0}/groups_t_by_id_k2");
+) properties ("location" = "${storage_root}/del_edge_${uuid0}/groups_t_by_id_k2");
 insert into hive_del_edge_${uuid0}.hdb_${uuid0}.groups_t_by_id_k2 values (1, 10);
-alter table groups_t execute add_equality_delete_files(location="oss://${oss_bucket}/del_edge_${uuid0}/groups_t_by_id_k2", file_format="parquet", equality_columns="id,k");
+alter table groups_t execute add_equality_delete_files(location="${storage_root}/del_edge_${uuid0}/groups_t_by_id_k2", file_format="parquet", equality_columns="id,k");
 -- expected: r2 r3 r6
 select * from groups_t order by v;
 select count(*) from groups_t;
@@ -83,18 +79,18 @@ insert into groups_part_t values (1, 10, 'a1', 'a'), (2, 20, 'a2', 'a'), (1, 10,
 create table hive_del_edge_${uuid0}.hdb_${uuid0}.groups_part_t_by_id(
     id int,
     p string
-) partition by(p) properties ("location" = "oss://${oss_bucket}/del_edge_${uuid0}/groups_part_t_by_id");
+) partition by(p) properties ("location" = "${storage_root}/del_edge_${uuid0}/groups_part_t_by_id");
 insert into hive_del_edge_${uuid0}.hdb_${uuid0}.groups_part_t_by_id values (1, 'a');
 
 create table hive_del_edge_${uuid0}.hdb_${uuid0}.groups_part_t_by_id_k(
     id int,
     k int,
     p string
-) partition by(p) properties ("location" = "oss://${oss_bucket}/del_edge_${uuid0}/groups_part_t_by_id_k");
+) partition by(p) properties ("location" = "${storage_root}/del_edge_${uuid0}/groups_part_t_by_id_k");
 insert into hive_del_edge_${uuid0}.hdb_${uuid0}.groups_part_t_by_id_k values (2, 20, 'b');
 
-alter table groups_part_t execute add_equality_delete_files(location="oss://${oss_bucket}/del_edge_${uuid0}/groups_part_t_by_id", file_format="parquet", equality_columns="id");
-alter table groups_part_t execute add_equality_delete_files(location="oss://${oss_bucket}/del_edge_${uuid0}/groups_part_t_by_id_k", file_format="parquet", equality_columns="id,k");
+alter table groups_part_t execute add_equality_delete_files(location="${storage_root}/del_edge_${uuid0}/groups_part_t_by_id", file_format="parquet", equality_columns="id");
+alter table groups_part_t execute add_equality_delete_files(location="${storage_root}/del_edge_${uuid0}/groups_part_t_by_id_k", file_format="parquet", equality_columns="id,k");
 
 -- expected: a2 b1
 select * from groups_part_t order by v;
@@ -114,8 +110,8 @@ create table rename_t(
 
 insert into rename_t values (1, 'a'), (2, 'b'), (3, 'c');
 
-shell: ossutil64 cp ./sql/test_iceberg/data/add_equality_delete_files/eq_delete_id_1.parquet oss://${oss_bucket}/del_edge_${uuid0}/rename_t_deletes/eq_delete_id_1.parquet > /dev/null
-alter table rename_t execute add_equality_delete_files(location="oss://${oss_bucket}/del_edge_${uuid0}/rename_t_deletes", file_format="parquet", equality_columns="id");
+shell: ${storage_cli} cp ./sql/test_iceberg/data/add_equality_delete_files/eq_delete_id_1.parquet ${storage_root}/del_edge_${uuid0}/rename_t_deletes/eq_delete_id_1.parquet > /dev/null
+alter table rename_t execute add_equality_delete_files(location="${storage_root}/del_edge_${uuid0}/rename_t_deletes", file_format="parquet", equality_columns="id");
 
 alter table rename_t rename column id to id2;
 
@@ -126,9 +122,9 @@ select * from rename_t where id2 = 1;
 
 create table hive_del_edge_${uuid0}.hdb_${uuid0}.rename_t_deletes2(
     id2 int
-) properties ("location" = "oss://${oss_bucket}/del_edge_${uuid0}/rename_t_deletes2");
+) properties ("location" = "${storage_root}/del_edge_${uuid0}/rename_t_deletes2");
 insert into hive_del_edge_${uuid0}.hdb_${uuid0}.rename_t_deletes2 values (2);
-alter table rename_t execute add_equality_delete_files(location="oss://${oss_bucket}/del_edge_${uuid0}/rename_t_deletes2", file_format="parquet", equality_columns="id2");
+alter table rename_t execute add_equality_delete_files(location="${storage_root}/del_edge_${uuid0}/rename_t_deletes2", file_format="parquet", equality_columns="id2");
 
 -- expected: (3, c)
 select * from rename_t order by id2;
@@ -144,9 +140,9 @@ insert into promote_t values (1, 'a'), (2, 'b'), (3, 'c');
 
 create table hive_del_edge_${uuid0}.hdb_${uuid0}.promote_t_deletes(
     id int
-) properties ("location" = "oss://${oss_bucket}/del_edge_${uuid0}/promote_t_deletes");
+) properties ("location" = "${storage_root}/del_edge_${uuid0}/promote_t_deletes");
 insert into hive_del_edge_${uuid0}.hdb_${uuid0}.promote_t_deletes values (1);
-alter table promote_t execute add_equality_delete_files(location="oss://${oss_bucket}/del_edge_${uuid0}/promote_t_deletes", file_format="parquet", equality_columns="id");
+alter table promote_t execute add_equality_delete_files(location="${storage_root}/del_edge_${uuid0}/promote_t_deletes", file_format="parquet", equality_columns="id");
 
 alter table promote_t modify column id bigint;
 
@@ -157,9 +153,9 @@ insert into promote_t values (1, 'new1'), (4294967296, 'big');
 
 create table hive_del_edge_${uuid0}.hdb_${uuid0}.promote_t_deletes2(
     id bigint
-) properties ("location" = "oss://${oss_bucket}/del_edge_${uuid0}/promote_t_deletes2");
+) properties ("location" = "${storage_root}/del_edge_${uuid0}/promote_t_deletes2");
 insert into hive_del_edge_${uuid0}.hdb_${uuid0}.promote_t_deletes2 values (2), (4294967296);
-alter table promote_t execute add_equality_delete_files(location="oss://${oss_bucket}/del_edge_${uuid0}/promote_t_deletes2", file_format="parquet", equality_columns="id");
+alter table promote_t execute add_equality_delete_files(location="${storage_root}/del_edge_${uuid0}/promote_t_deletes2", file_format="parquet", equality_columns="id");
 
 -- the int64 delete hits the old int32 row 2 and the new bigint row. expected: (1, new1) (3, c)
 select * from promote_t order by id;
@@ -177,9 +173,9 @@ alter table travel_v2_t create tag tag_insert;
 
 create table hive_del_edge_${uuid0}.hdb_${uuid0}.travel_v2_t_deletes(
     id int
-) properties ("location" = "oss://${oss_bucket}/del_edge_${uuid0}/travel_v2_t_deletes");
+) properties ("location" = "${storage_root}/del_edge_${uuid0}/travel_v2_t_deletes");
 insert into hive_del_edge_${uuid0}.hdb_${uuid0}.travel_v2_t_deletes values (1);
-alter table travel_v2_t execute add_equality_delete_files(location="oss://${oss_bucket}/del_edge_${uuid0}/travel_v2_t_deletes", file_format="parquet", equality_columns="id");
+alter table travel_v2_t execute add_equality_delete_files(location="${storage_root}/del_edge_${uuid0}/travel_v2_t_deletes", file_format="parquet", equality_columns="id");
 alter table travel_v2_t create tag tag_eq_delete;
 alter table travel_v2_t create branch branch_eq_delete;
 
@@ -216,9 +212,9 @@ insert into compact_v2_t values (1, 'a1', 'a'), (2, 'a2', 'a'), (3, 'a3', 'a'), 
 create table hive_del_edge_${uuid0}.hdb_${uuid0}.compact_v2_t_deletes(
     id int,
     p string
-) partition by(p) properties ("location" = "oss://${oss_bucket}/del_edge_${uuid0}/compact_v2_t_deletes");
+) partition by(p) properties ("location" = "${storage_root}/del_edge_${uuid0}/compact_v2_t_deletes");
 insert into hive_del_edge_${uuid0}.hdb_${uuid0}.compact_v2_t_deletes values (1, 'a'), (1, 'b');
-alter table compact_v2_t execute add_equality_delete_files(location="oss://${oss_bucket}/del_edge_${uuid0}/compact_v2_t_deletes", file_format="parquet", equality_columns="id");
+alter table compact_v2_t execute add_equality_delete_files(location="${storage_root}/del_edge_${uuid0}/compact_v2_t_deletes", file_format="parquet", equality_columns="id");
 
 delete from compact_v2_t where v in ('a2', 'b2');
 -- expected: a3 b3
@@ -240,9 +236,9 @@ select * from compact_v2_t order by v;
 create table hive_del_edge_${uuid0}.hdb_${uuid0}.compact_v2_t_deletes2(
     id int,
     p string
-) partition by(p) properties ("location" = "oss://${oss_bucket}/del_edge_${uuid0}/compact_v2_t_deletes2");
+) partition by(p) properties ("location" = "${storage_root}/del_edge_${uuid0}/compact_v2_t_deletes2");
 insert into hive_del_edge_${uuid0}.hdb_${uuid0}.compact_v2_t_deletes2 values (3, 'a'), (1, 'b');
-alter table compact_v2_t execute add_equality_delete_files(location="oss://${oss_bucket}/del_edge_${uuid0}/compact_v2_t_deletes2", file_format="parquet", equality_columns="id");
+alter table compact_v2_t execute add_equality_delete_files(location="${storage_root}/del_edge_${uuid0}/compact_v2_t_deletes2", file_format="parquet", equality_columns="id");
 -- expected: a1new b3
 select * from compact_v2_t order by v;
 
@@ -269,4 +265,4 @@ drop database hive_del_edge_${uuid0}.hdb_${uuid0};
 drop catalog iceberg_del_edge_${uuid0};
 drop catalog hive_del_edge_${uuid0};
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/del_edge_${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/del_edge_${uuid0} >/dev/null || echo "exit 0" >/dev/null

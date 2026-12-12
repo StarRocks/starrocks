@@ -5,14 +5,12 @@ create external catalog iceberg_enc_hive_${uuid0}
 PROPERTIES ( "type"  =  "iceberg",
     "iceberg.catalog.type"  =  "hive",
     "iceberg.catalog.hive.metastore.uris"="${hive_metastore_uris}",
-    "aws.s3.access_key"  =  "${oss_ak}",
-    "aws.s3.secret_key"  =  "${oss_sk}",
-    "aws.s3.endpoint"  =  "${oss_endpoint}",
+    ${storage_props},
     "enable_iceberg_metadata_cache"="false",
     "encryption.kms-impl"="com.starrocks.connector.iceberg.StaticKeyManagementClient",
     "encryption.static-kms.keys"="sql-tester-key:c3RhcnJvY2tzLXNxbC10ZXN0ZXItbWFzdGVyLWtleSE=");
 create database iceberg_enc_hive_${uuid0}.iceberg_enc_db_${uuid0} properties (
-    "location" = "oss://${oss_bucket}/test_iceberg_encryption_hive_catalog/${uuid0}/iceberg_enc_db_${uuid0}"
+    "location" = "${storage_root}/test_iceberg_encryption_hive_catalog/${uuid0}/iceberg_enc_db_${uuid0}"
 );
 create table iceberg_enc_hive_${uuid0}.iceberg_enc_db_${uuid0}.enc_t (
     id INT,
@@ -23,7 +21,7 @@ PARTITION BY (region)
 properties(
   'format-version' = '3',
   'encryption.key-id' = 'sql-tester-key',
-  'location' = 'oss://${oss_bucket}/test_iceberg_encryption_hive_catalog/${uuid0}/enc_t'
+  'location' = '${storage_root}/test_iceberg_encryption_hive_catalog/${uuid0}/enc_t'
 );
 insert into iceberg_enc_hive_${uuid0}.iceberg_enc_db_${uuid0}.enc_t values (1, 'alpha', 'a'), (2, 'beta', 'a'), (3, 'gamma', 'b');
 insert into iceberg_enc_hive_${uuid0}.iceberg_enc_db_${uuid0}.enc_t values (4, 'delta', 'b');
@@ -35,10 +33,8 @@ select name from iceberg_enc_hive_${uuid0}.iceberg_enc_db_${uuid0}.enc_t where i
 
 -- The data files on storage are encrypted: read directly, with no key, they are refused.
 select * from files(
-    "path" = "oss://${oss_bucket}/test_iceberg_encryption_hive_catalog/${uuid0}/enc_t/data/*/*",
-    "fs.oss.endpoint" = "${oss_endpoint}",
-    "fs.oss.accessKeyId" = "${oss_ak}",
-    "fs.oss.accessKeySecret" = "${oss_sk}",
+    "path" = "${storage_root}/test_iceberg_encryption_hive_catalog/${uuid0}/enc_t/data/*/*",
+    ${storage_props},
     "format" = "parquet");
 
 -- Deleting a whole partition writes no delete file, so it works on an encrypted (format version 3) table.
@@ -51,4 +47,4 @@ drop table iceberg_enc_hive_${uuid0}.iceberg_enc_db_${uuid0}.enc_t force;
 drop database iceberg_enc_hive_${uuid0}.iceberg_enc_db_${uuid0};
 drop catalog iceberg_enc_hive_${uuid0};
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_encryption_hive_catalog/${uuid0}/ > /dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_encryption_hive_catalog/${uuid0}/ > /dev/null

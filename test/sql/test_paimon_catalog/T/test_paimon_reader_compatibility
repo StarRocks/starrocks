@@ -3,10 +3,8 @@ create external catalog paimon_boundaries_${uuid0}
 properties (
 "type" = "paimon",
 "paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
+"paimon.catalog.warehouse" = "${storage_root}/ci_catalog_test_data/paimon/",
+${storage_props}
 );
 set time_zone = 'UTC';
 set enable_count_star_optimization = false;
@@ -26,10 +24,8 @@ create external catalog paimon_boundaries_${uuid0}
 properties (
 "type" = "paimon",
 "paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
+"paimon.catalog.warehouse" = "${storage_root}/ci_catalog_test_data/paimon/",
+${storage_props}
 );
 set time_zone = 'UTC';
 set enable_count_star_optimization = false;
@@ -49,10 +45,8 @@ create external catalog paimon_boundaries_${uuid0}
 properties (
 "type" = "paimon",
 "paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
+"paimon.catalog.warehouse" = "${storage_root}/ci_catalog_test_data/paimon/",
+${storage_props}
 );
 set time_zone = 'UTC';
 set enable_count_star_optimization = false;
@@ -75,10 +69,8 @@ create external catalog paimon_boundaries_${uuid0}
 properties (
 "type" = "paimon",
 "paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
+"paimon.catalog.warehouse" = "${storage_root}/ci_catalog_test_data/paimon/",
+${storage_props}
 );
 set time_zone = 'UTC';
 set enable_count_star_optimization = false;
@@ -98,10 +90,8 @@ create external catalog paimon_boundaries_${uuid0}
 properties (
 "type" = "paimon",
 "paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
+"paimon.catalog.warehouse" = "${storage_root}/ci_catalog_test_data/paimon/",
+${storage_props}
 );
 set time_zone = 'UTC';
 set enable_count_star_optimization = false;
@@ -121,10 +111,8 @@ create external catalog paimon_boundaries_${uuid0}
 properties (
 "type" = "paimon",
 "paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
+"paimon.catalog.warehouse" = "${storage_root}/ci_catalog_test_data/paimon/",
+${storage_props}
 );
 set time_zone = 'UTC';
 set enable_count_star_optimization = false;
@@ -145,10 +133,8 @@ create external catalog paimon_boundaries_${uuid0}
 properties (
 "type" = "paimon",
 "paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
+"paimon.catalog.warehouse" = "${storage_root}/ci_catalog_test_data/paimon/",
+${storage_props}
 );
 set time_zone = 'UTC';
 set enable_count_star_optimization = false;
@@ -169,10 +155,8 @@ create external catalog paimon_boundaries_${uuid0}
 properties (
 "type" = "paimon",
 "paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
+"paimon.catalog.warehouse" = "${storage_root}/ci_catalog_test_data/paimon/",
+${storage_props}
 );
 set time_zone = 'UTC';
 set enable_count_star_optimization = false;
@@ -192,10 +176,8 @@ create external catalog paimon_boundaries_${uuid0}
 properties (
 "type" = "paimon",
 "paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
-"aws.s3.access_key" = "${oss_ak}",
-"aws.s3.secret_key" = "${oss_sk}",
-"aws.s3.endpoint" = "${oss_endpoint}"
+"paimon.catalog.warehouse" = "${storage_root}/ci_catalog_test_data/paimon/",
+${storage_props}
 );
 set time_zone = 'UTC';
 set enable_count_star_optimization = false;
