@@ -64,7 +64,7 @@ public class ExpressionPrinter<C> extends ScalarOperatorVisitor<String, C> {
         if (literal.getType().isDatetime()) {
             LocalDateTime time = (LocalDateTime) Optional.ofNullable(literal.getValue()).orElse(LocalDateTime.MIN);
             if (time.getNano() > 0) {
-                return String.format("%04d-%02d-%02d %02d:%02d:%02d.%6d",
+                return String.format("%04d-%02d-%02d %02d:%02d:%02d.%06d",
                         time.getYear(), time.getMonthValue(), time.getDayOfMonth(),
                         time.getHour(), time.getMinute(), time.getSecond(), time.getNano() / 1000);
             } else {
