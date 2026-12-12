@@ -5998,4 +5998,694 @@ TEST_F(FileReaderTest, test_read_variant_shredding_in_array_reads_objects_with_t
     EXPECT_EQ(R"([{"x":3}])", chunk->get_column_by_index(0)->debug_item(1));
 }
 
+<<<<<<< HEAD
+=======
+namespace {
+
+// A test file is written with Arrow instead of being checked in as a binary: columns `id` (INT32) and `data`, a shredded
+// variant whose object has the shredded fields `age` (INT32, value i) and, if with_price, `price` (DECIMAL(9, 2) stored
+// in an INT32, value i + 0.25). Every row has an empty metadata dictionary and no residual `value`. The row null_age_row
+// (if not negative) has no `age`. The file is cut into row groups of row_group_rows rows and pages of at most
+// rows_per_page rows, with statistics and a page index, so a test can rely on the layout.
+struct ShreddedVariantFileSpec {
+    int64_t rows = 0;
+    int64_t row_group_rows = 0;
+    int64_t rows_per_page = 0;
+    int64_t null_age_row = -1;
+    bool with_price = false;
+};
+
+void check_arrow(const ::arrow::Status& status) {
+    CHECK(status.ok()) << status.ToString();
+}
+
+std::shared_ptr<::arrow::DataType> shredded_leaf_type(const std::shared_ptr<::arrow::DataType>& typed) {
+    return ::arrow::struct_(
+            {::arrow::field("value", ::arrow::binary(), true), ::arrow::field("typed_value", typed, true)});
+}
+
+using ArrowBuilders = std::vector<std::shared_ptr<::arrow::ArrayBuilder>>;
+
+// Builds the columns row by row: every nested builder gets a slot for every row, a null one for an absent field.
+class ShreddedVariantTableBuilder {
+public:
+    explicit ShreddedVariantTableBuilder(bool with_price) : _with_price(with_price) {
+        auto* pool = ::arrow::default_memory_pool();
+        _age_value = std::make_shared<::arrow::BinaryBuilder>();
+        _age_typed = std::make_shared<::arrow::Int32Builder>();
+        _age = std::make_shared<::arrow::StructBuilder>(shredded_leaf_type(::arrow::int32()), pool,
+                                                        ArrowBuilders{_age_value, _age_typed});
+        _price_value = std::make_shared<::arrow::BinaryBuilder>();
+        _price_typed = std::make_shared<::arrow::Decimal128Builder>(_decimal_type);
+        _price = std::make_shared<::arrow::StructBuilder>(shredded_leaf_type(_decimal_type), pool,
+                                                          ArrowBuilders{_price_value, _price_typed});
+        std::vector<std::shared_ptr<::arrow::Field>> typed_fields = {
+                ::arrow::field("age", shredded_leaf_type(::arrow::int32()), true)};
+        ArrowBuilders typed_children = {_age};
+        if (with_price) {
+            typed_fields.push_back(::arrow::field("price", shredded_leaf_type(_decimal_type), true));
+            typed_children.push_back(_price);
+        }
+        const auto typed_type = ::arrow::struct_(typed_fields);
+        _variant_type = ::arrow::struct_({::arrow::field("metadata", ::arrow::binary(), false),
+                                          ::arrow::field("value", ::arrow::binary(), true),
+                                          ::arrow::field("typed_value", typed_type, true)});
+        _metadata = std::make_shared<::arrow::BinaryBuilder>();
+        _value = std::make_shared<::arrow::BinaryBuilder>();
+        _typed = std::make_shared<::arrow::StructBuilder>(typed_type, pool, typed_children);
+        _data = std::make_shared<::arrow::StructBuilder>(_variant_type, pool, ArrowBuilders{_metadata, _value, _typed});
+    }
+
+    void append_row(int32_t id, bool has_age) {
+        constexpr std::string_view kEmptyMetadata("\x01\x00\x00", 3); // version 1, empty dictionary
+        check_arrow(_id.Append(id));
+        check_arrow(_data->Append());
+        check_arrow(_metadata->Append(kEmptyMetadata));
+        check_arrow(_value->AppendNull());
+        check_arrow(_typed->Append());
+        check_arrow(_age->Append(has_age));
+        check_arrow(_age_value->AppendNull());
+        check_arrow(has_age ? _age_typed->Append(id) : _age_typed->AppendNull());
+        if (_with_price) {
+            check_arrow(_price->Append());
+            check_arrow(_price_value->AppendNull());
+            check_arrow(_price_typed->Append(::arrow::Decimal128(static_cast<int64_t>(id) * 100 + 25)));
+        }
+    }
+
+    std::shared_ptr<::arrow::Table> finish() {
+        std::shared_ptr<::arrow::Array> id_array;
+        std::shared_ptr<::arrow::Array> data_array;
+        check_arrow(_id.Finish(&id_array));
+        check_arrow(_data->Finish(&data_array));
+        const auto schema = ::arrow::schema(
+                {::arrow::field("id", ::arrow::int32(), false), ::arrow::field("data", _variant_type, true)});
+        return ::arrow::Table::Make(schema, {id_array, data_array});
+    }
+
+private:
+    const bool _with_price;
+    const std::shared_ptr<::arrow::DataType> _decimal_type = ::arrow::decimal128(9, 2);
+    std::shared_ptr<::arrow::DataType> _variant_type;
+    ::arrow::Int32Builder _id;
+    std::shared_ptr<::arrow::BinaryBuilder> _metadata, _value, _age_value, _price_value;
+    std::shared_ptr<::arrow::Int32Builder> _age_typed;
+    std::shared_ptr<::arrow::Decimal128Builder> _price_typed;
+    std::shared_ptr<::arrow::StructBuilder> _age, _price, _typed, _data;
+};
+
+// Writes the file and returns its size.
+int64_t write_shredded_variant_file(const std::string& path, const ShreddedVariantFileSpec& spec) {
+    ShreddedVariantTableBuilder builder(spec.with_price);
+    for (int64_t i = 0; i < spec.rows; ++i) {
+        builder.append_row(static_cast<int32_t>(i), i != spec.null_age_row);
+    }
+    auto sink = ::arrow::io::FileOutputStream::Open(path).ValueOrDie();
+    ::parquet::WriterProperties::Builder props;
+    props.compression(::parquet::Compression::UNCOMPRESSED)
+            ->disable_dictionary()
+            ->enable_statistics()
+            ->enable_write_page_index()
+            ->max_rows_per_page(spec.rows_per_page)
+            ->enable_store_decimal_as_integer();
+    check_arrow(::parquet::arrow::WriteTable(*builder.finish(), ::arrow::default_memory_pool(), sink,
+                                             spec.row_group_rows, props.build()));
+    check_arrow(sink->Close());
+    return static_cast<int64_t>(std::filesystem::file_size(path));
+}
+
+// Writes a file with one column `data`, a shredded variant whose object has one shredded string field s, one row group
+// and pages of rows_per_page rows, with statistics and a page index. A value is kept as it is, including a trailing
+// newline.
+void write_string_variant_file(const std::string& path, const std::vector<std::string>& values, int64_t rows_per_page) {
+    const auto check = [](const ::arrow::Status& status) { CHECK(status.ok()) << status.ToString(); };
+    const auto leaf_type = ::arrow::struct_(
+            {::arrow::field("value", ::arrow::binary(), true), ::arrow::field("typed_value", ::arrow::utf8(), true)});
+    const auto typed_type = ::arrow::struct_({::arrow::field("s", leaf_type, true)});
+    const auto variant_type = ::arrow::struct_({::arrow::field("metadata", ::arrow::binary(), false),
+                                                ::arrow::field("value", ::arrow::binary(), true),
+                                                ::arrow::field("typed_value", typed_type, true)});
+    auto* pool = ::arrow::default_memory_pool();
+    auto s_value = std::make_shared<::arrow::BinaryBuilder>();
+    auto s_typed = std::make_shared<::arrow::StringBuilder>();
+    auto s = std::make_shared<::arrow::StructBuilder>(
+            leaf_type, pool, std::vector<std::shared_ptr<::arrow::ArrayBuilder>>{s_value, s_typed});
+    auto typed = std::make_shared<::arrow::StructBuilder>(typed_type, pool,
+                                                          std::vector<std::shared_ptr<::arrow::ArrayBuilder>>{s});
+    auto metadata = std::make_shared<::arrow::BinaryBuilder>();
+    auto value = std::make_shared<::arrow::BinaryBuilder>();
+    ::arrow::StructBuilder data(variant_type, pool,
+                                std::vector<std::shared_ptr<::arrow::ArrayBuilder>>{metadata, value, typed});
+
+    constexpr std::string_view kEmptyMetadata("\x01\x00\x00", 3); // version 1, empty dictionary
+    for (const std::string& v : values) {
+        check(data.Append());
+        check(metadata->Append(kEmptyMetadata));
+        check(value->AppendNull());
+        check(typed->Append());
+        check(s->Append());
+        check(s_value->AppendNull());
+        check(s_typed->Append(v));
+    }
+    std::shared_ptr<::arrow::Array> array;
+    check(data.Finish(&array));
+    const auto table = ::arrow::Table::Make(::arrow::schema({::arrow::field("data", variant_type, true)}), {array});
+    auto sink = ::arrow::io::FileOutputStream::Open(path).ValueOrDie();
+    ::parquet::WriterProperties::Builder props;
+    props.compression(::parquet::Compression::UNCOMPRESSED)
+            ->disable_dictionary()
+            ->enable_statistics()
+            ->enable_write_page_index()
+            ->max_rows_per_page(rows_per_page);
+    check(::parquet::arrow::WriteTable(*table, pool, sink, static_cast<int64_t>(values.size()), props.build()));
+    check(sink->Close());
+}
+
+// A file in the temp directory that is removed with the object.
+class ScopedShreddedVariantFile {
+public:
+    explicit ScopedShreddedVariantFile(const std::string& name)
+            : _path((std::filesystem::temp_directory_path() / name).string()) {}
+    ~ScopedShreddedVariantFile() {
+        std::error_code error;
+        std::filesystem::remove(_path, error);
+    }
+    const std::string& path() const { return _path; }
+
+private:
+    std::string _path;
+};
+
+} // namespace
+
+// A predicate on a virtual column of a shredded variant, as the planner emits for get_variant_int(data, '$.age') (a BIGINT
+// slot named data.age whose physical column is `data`), is pushed to the statistics of the INT32 leaf `age`. The file has
+// three row groups of ten rows with age [0, 9], [10, 19] and [20, 28] plus one row without `age`. Each predicate must
+// return exactly the rows that satisfy it, and skip the row groups whose statistics cannot satisfy it. The last row group
+// holds a NULL, and the comparison predicates `=`, `<` and `<=` test the minimum with min_or_null_value(), which is NULL
+// for a group with nulls, so that group is read for them even when its non-null values cannot match.
+TEST_F(FileReaderTest, test_read_variant_virtual_column_skips_row_groups) {
+    ScopedShreddedVariantFile file("variant_shredding_row_groups_ut.parquet");
+    const std::string& file_path = file.path();
+    write_shredded_variant_file(file_path, {.rows = 30, .row_group_rows = 10, .rows_per_page = 10, .null_age_row = 29});
+    constexpr int64_t kNull = std::numeric_limits<int64_t>::min();
+    struct Case {
+        std::string name;
+        std::function<void(SlotId, std::vector<TExpr>*)> make;
+        std::vector<int64_t> expected;
+        int64_t skipped_row_groups;
+    };
+    auto compare = [](TExprOpcode::type opcode, int64_t value) {
+        return [opcode, value](SlotId slot, std::vector<TExpr>* exprs) {
+            ParquetUTBase::append_bigint_conjunct(opcode, slot, value, exprs);
+        };
+    };
+    auto range = [](int64_t first, int64_t last) {
+        std::vector<int64_t> values;
+        for (int64_t v = first; v <= last; ++v) values.push_back(v);
+        return values;
+    };
+    const std::vector<Case> cases = {
+            {"age >= 25", compare(TExprOpcode::GE, 25), range(25, 28), 2},
+            {"age > 28", compare(TExprOpcode::GT, 28), {}, 3},
+            {"age = 15", compare(TExprOpcode::EQ, 15), {15}, 1},
+            {"age < 10", compare(TExprOpcode::LT, 10), range(0, 9), 1},
+            {"age <= 9", compare(TExprOpcode::LE, 9), range(0, 9), 1},
+            {"age >= 0", compare(TExprOpcode::GE, 0),
+             [&] {
+                 auto v = range(0, 28);
+                 return v;
+             }(),
+             0},
+            // operands outside the INT32 range of the leaf are not restated on its statistics (the literal would
+            // wrap): every row group is read and the predicate is evaluated on the values
+            {"age = 5000000000", compare(TExprOpcode::EQ, 5000000000), {}, 0},
+            {"age > 5000000000", compare(TExprOpcode::GT, 5000000000), {}, 0},
+            {"age < 5000000000", compare(TExprOpcode::LT, 5000000000),
+             [&] {
+                 auto v = range(0, 28);
+                 return v;
+             }(),
+             0},
+            {"age <> 5000000000", compare(TExprOpcode::NE, 5000000000),
+             [&] {
+                 auto v = range(0, 28);
+                 return v;
+             }(),
+             0},
+            {"age is null",
+             [](SlotId slot, std::vector<TExpr>* exprs) { ParquetUTBase::is_null_pred(slot, true, exprs); },
+             {kNull},
+             2},
+    };
+
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        auto file_reader = _create_file_reader(file_path);
+        Utils::SlotDesc slot_descs[] = {{"data.age", TYPE_BIGINT_DESC}, {""}};
+        auto ctx = _create_scan_context(slot_descs, file_path);
+
+        // The virtual column reads the physical column `data`.
+        SlotDescriptor* planned = ctx->format_scan_context.materialized_columns[0].slot_desc;
+        TSlotDescriptor thrift_slot;
+        thrift_slot.__set_id(planned->id());
+        thrift_slot.__set_colName("data.age");
+        thrift_slot.__set_col_physical_name("data");
+        thrift_slot.__set_col_unique_id(-1);
+        thrift_slot.__set_slotType(TYPE_BIGINT_DESC.to_thrift());
+        auto* slot = _pool.add(new SlotDescriptor(thrift_slot));
+        ctx->format_scan_context.materialized_columns[0].slot_desc = slot;
+
+        TColumnAccessPath tleaf;
+        tleaf.__set_type(TAccessPathType::FIELD);
+        tleaf.__set_type_desc(TYPE_BIGINT_DESC.to_thrift());
+        TColumnAccessPath troot;
+        troot.__set_type(TAccessPathType::ROOT);
+        troot.__set_extended(true);
+        troot.__set_children({tleaf});
+        std::vector<std::string> resolved = {"data", "age"};
+        size_t resolve_index = 0;
+        auto resolver = [&](const TColumnAccessPath&) -> StatusOr<std::string> { return resolved[resolve_index++]; };
+        ASSIGN_OR_ABORT(auto root, ColumnAccessPath::create(troot, resolver));
+        ctx->format_scan_context.column_access_paths.emplace_back(std::move(root));
+
+        std::vector<TExpr> exprs;
+        c.make(slot->id(), &exprs);
+        auto& conjunct_ctxs = ctx->format_scan_context.conjunct_ctxs_by_slot[slot->id()];
+        ASSERT_OK(ExprFactory::create_expr_trees(&_pool, exprs, &conjunct_ctxs, nullptr));
+        ASSERT_OK(ExprExecutor::prepare(conjunct_ctxs, _runtime_state));
+        ASSERT_OK(ExprExecutor::open(conjunct_ctxs, _runtime_state));
+        // The row group filter reads the predicate tree that the conjuncts manager builds from the conjuncts.
+        TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
+        ParquetUTBase::setup_conjuncts_manager(conjunct_ctxs, nullptr, tuple_desc, _runtime_state, ctx);
+
+        const int64_t skipped_before = g_hdfs_stats.filtered_row_groups;
+        ASSERT_OK(file_reader->init(&ctx->format_scan_context));
+        std::vector<int64_t> actual;
+        while (true) {
+            auto chunk = std::make_shared<Chunk>();
+            chunk->append_column(ColumnHelper::create_column(TYPE_BIGINT_DESC, true), slot->id());
+            Status status = file_reader->get_next(&chunk);
+            if (status.is_end_of_file()) break;
+            ASSERT_OK(status);
+            const ColumnPtr& column = chunk->get_column_by_slot_id(slot->id());
+            for (size_t row = 0; row < chunk->num_rows(); ++row) {
+                actual.push_back(column->is_null(row) ? kNull : column->get(row).get_int64());
+            }
+        }
+        std::sort(actual.begin(), actual.end());
+        std::vector<int64_t> expected = c.expected;
+        std::sort(expected.begin(), expected.end());
+        EXPECT_EQ(expected, actual);
+        EXPECT_EQ(c.skipped_row_groups, g_hdfs_stats.filtered_row_groups - skipped_before);
+    }
+}
+
+// Page-index pruning of a variant virtual column. The file (written by the test) has ONE row group of 2000 rows written as
+// many small pages with a page index; the shredded fields are age (INT32, value i) and price (DECIMAL(9, 2), value i +
+// 0.25), both increasing with the row. The row group statistics cannot skip the group, so a predicate that matches few
+// rows can only be served by skipping pages: raw_rows_read is the number of rows the reader decided to read. Here a BIGINT
+// slot over the INT32 leaf `age`, restated by the variant zone-map reader.
+TEST_F(FileReaderTest, test_read_variant_virtual_column_skips_pages) {
+    ScopedShreddedVariantFile file("variant_shredding_pages_ut.parquet");
+    const std::string& file_path = file.path();
+    write_shredded_variant_file(file_path,
+                                {.rows = 2000, .row_group_rows = 2000, .rows_per_page = 100, .with_price = true});
+    constexpr int64_t kRows = 2000;
+    enum class Pruning { kNone, kSome, kAll };
+    struct Case {
+        std::string name;
+        std::string leaf;     // the shredded field
+        bool decimal = false; // a DECIMAL(27, 9) slot instead of a BIGINT one
+        std::function<void(SlotId, std::vector<TExpr>*)> make;
+        std::vector<double> expected;
+        Pruning pruning;
+    };
+    auto bigint_compare = [](TExprOpcode::type opcode, int64_t value) {
+        return [opcode, value](SlotId slot, std::vector<TExpr>* exprs) {
+            ParquetUTBase::append_bigint_conjunct(opcode, slot, value, exprs);
+        };
+    };
+    auto decimal_compare = [](TExprOpcode::type opcode, const std::string& value) {
+        return [opcode, value](SlotId slot, std::vector<TExpr>* exprs) {
+            ParquetUTBase::append_decimal_conjunct(opcode, slot, value, exprs);
+        };
+    };
+    auto range = [](double first, double last, double step = 1) {
+        std::vector<double> values;
+        for (double v = first; v <= last; v += step) values.push_back(v);
+        return values;
+    };
+    const std::vector<Case> cases = {
+            {"age >= 1900", "age", false, bigint_compare(TExprOpcode::GE, 1900), range(1900, 1999), Pruning::kSome},
+            {"age < 100", "age", false, bigint_compare(TExprOpcode::LT, 100), range(0, 99), Pruning::kSome},
+            {"age = 1234", "age", false, bigint_compare(TExprOpcode::EQ, 1234), {1234}, Pruning::kSome},
+            {"age >= 0", "age", false, bigint_compare(TExprOpcode::GE, 0), range(0, 1999), Pruning::kNone},
+            // an operand outside the INT32 range of the leaf is not restated on its statistics: all pages are read
+            {"age = 5000000000", "age", false, bigint_compare(TExprOpcode::EQ, 5000000000), {}, Pruning::kNone},
+            // a DECIMAL(27, 9) slot over the DECIMAL(9, 2) leaf `price`: the cast is exact, and `=` is two bounds
+            {"price > 1990.0", "price", true, decimal_compare(TExprOpcode::GT, "1990.0"), range(1990.25, 1999.25),
+             Pruning::kSome},
+            {"price < 10.0", "price", true, decimal_compare(TExprOpcode::LT, "10.0"), range(0.25, 9.25),
+             Pruning::kSome},
+            {"price = 500.25", "price", true, decimal_compare(TExprOpcode::EQ, "500.25"), {500.25}, Pruning::kSome},
+            // no row has this price, but the pages that could hold it are read
+            {"price = 500.0", "price", true, decimal_compare(TExprOpcode::EQ, "500.0"), {}, Pruning::kSome},
+            {"price >= 0.0", "price", true, decimal_compare(TExprOpcode::GE, "0.0"), range(0.25, 1999.25),
+             Pruning::kNone},
+    };
+
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        auto file_reader = _create_file_reader(file_path, 4096);
+        const TypeDescriptor slot_type =
+                c.decimal ? TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL128, 27, 9) : TYPE_BIGINT_DESC;
+        const std::string slot_name = "data." + c.leaf;
+        Utils::SlotDesc slot_descs[] = {{slot_name, slot_type}, {""}};
+        auto ctx = _create_scan_context(slot_descs, file_path);
+
+        SlotDescriptor* planned = ctx->format_scan_context.materialized_columns[0].slot_desc;
+        TSlotDescriptor thrift_slot;
+        thrift_slot.__set_id(planned->id());
+        thrift_slot.__set_colName(slot_name);
+        thrift_slot.__set_col_physical_name("data");
+        thrift_slot.__set_col_unique_id(-1);
+        thrift_slot.__set_slotType(slot_type.to_thrift());
+        auto* slot = _pool.add(new SlotDescriptor(thrift_slot));
+        ctx->format_scan_context.materialized_columns[0].slot_desc = slot;
+
+        TColumnAccessPath tleaf;
+        tleaf.__set_type(TAccessPathType::FIELD);
+        tleaf.__set_type_desc(slot_type.to_thrift());
+        TColumnAccessPath troot;
+        troot.__set_type(TAccessPathType::ROOT);
+        troot.__set_extended(true);
+        troot.__set_children({tleaf});
+        std::vector<std::string> resolved = {"data", c.leaf};
+        size_t resolve_index = 0;
+        auto resolver = [&](const TColumnAccessPath&) -> StatusOr<std::string> { return resolved[resolve_index++]; };
+        ASSIGN_OR_ABORT(auto root, ColumnAccessPath::create(troot, resolver));
+        ctx->format_scan_context.column_access_paths.emplace_back(std::move(root));
+
+        std::vector<TExpr> exprs;
+        c.make(slot->id(), &exprs);
+        auto& conjunct_ctxs = ctx->format_scan_context.conjunct_ctxs_by_slot[slot->id()];
+        ASSERT_OK(ExprFactory::create_expr_trees(&_pool, exprs, &conjunct_ctxs, nullptr));
+        ASSERT_OK(ExprExecutor::prepare(conjunct_ctxs, _runtime_state));
+        ASSERT_OK(ExprExecutor::open(conjunct_ctxs, _runtime_state));
+        TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
+        ParquetUTBase::setup_conjuncts_manager(conjunct_ctxs, nullptr, tuple_desc, _runtime_state, ctx);
+
+        const int64_t rows_before = g_hdfs_stats.raw_rows_read;
+        ASSERT_OK(file_reader->init(&ctx->format_scan_context));
+        std::vector<double> actual;
+        while (true) {
+            auto chunk = std::make_shared<Chunk>();
+            chunk->append_column(ColumnHelper::create_column(slot_type, true), slot->id());
+            Status status = file_reader->get_next(&chunk);
+            if (status.is_end_of_file()) break;
+            ASSERT_OK(status);
+            const ColumnPtr& column = chunk->get_column_by_slot_id(slot->id());
+            for (size_t row = 0; row < chunk->num_rows(); ++row) {
+                ASSERT_FALSE(column->is_null(row));
+                actual.push_back(c.decimal ? static_cast<double>(column->get(row).get_int128()) / 1e9
+                                           : static_cast<double>(column->get(row).get_int64()));
+            }
+        }
+        std::sort(actual.begin(), actual.end());
+        EXPECT_EQ(c.expected, actual);
+
+        const int64_t rows_read = g_hdfs_stats.raw_rows_read - rows_before;
+        switch (c.pruning) {
+        case Pruning::kNone:
+            EXPECT_EQ(kRows, rows_read);
+            break;
+        case Pruning::kSome:
+            EXPECT_GT(rows_read, static_cast<int64_t>(c.expected.size()) - 1);
+            EXPECT_LT(rows_read, kRows);
+            break;
+        case Pruning::kAll:
+            EXPECT_EQ(0, rows_read);
+            break;
+        }
+    }
+}
+
+// A DECIMAL(27, 9) virtual column over the shredded DECIMAL(5, 1) leaf c of a file written by Spark
+// (variant_spark/evo_e2_bigint.parquet: one row group of 100 rows, c = 2000.5, 2001.5, .., 2099.5), and a BIGINT virtual
+// column over the INT64 leaf a (9007199254742993 .. 9007199254743092, above 2^53). The row group statistics decide the
+// comparisons that no row can satisfy; every case checks the number of rows returned as well as the number of row groups
+// skipped. A value that lies inside the statistics without being a value of the leaf (2050.25) is
+// decided by the equality bounds; 2099.4 is not skipped, as 2099.5 satisfies a comparison with it.
+TEST_F(FileReaderTest, test_read_variant_virtual_column_skips_row_group_of_spark_decimal_leaf) {
+    const std::string file_path = "./be/test/formats/parquet/test_data/variant_spark/evo_e2_bigint.parquet";
+    struct Case {
+        std::string name;
+        std::string leaf;
+        bool decimal;
+        std::function<void(SlotId, std::vector<TExpr>*)> make;
+        size_t expected_rows;
+        int64_t skipped_row_groups;
+    };
+    auto decimal_compare = [](TExprOpcode::type opcode, const std::string& value) {
+        return [opcode, value](SlotId slot, std::vector<TExpr>* exprs) {
+            ParquetUTBase::append_decimal_conjunct(opcode, slot, value, exprs);
+        };
+    };
+    auto bigint_compare = [](TExprOpcode::type opcode, int64_t value) {
+        return [opcode, value](SlotId slot, std::vector<TExpr>* exprs) {
+            ParquetUTBase::append_bigint_conjunct(opcode, slot, value, exprs);
+        };
+    };
+    const std::vector<Case> cases = {
+            {"c > 2099.5", "c", true, decimal_compare(TExprOpcode::GT, "2099.5"), 0, 1},
+            {"c > 2099.4", "c", true, decimal_compare(TExprOpcode::GT, "2099.4"), 1, 0},
+            {"c < 2000.5", "c", true, decimal_compare(TExprOpcode::LT, "2000.5"), 0, 1},
+            {"c <= 2000.5", "c", true, decimal_compare(TExprOpcode::LE, "2000.5"), 1, 0},
+            {"c = 2050.5", "c", true, decimal_compare(TExprOpcode::EQ, "2050.5"), 1, 0},
+            // inside the statistics, but not a value of a DECIMAL(5, 1) leaf, so no row can equal it
+            {"c = 2050.25", "c", true, decimal_compare(TExprOpcode::EQ, "2050.25"), 0, 1},
+            {"c = 3000", "c", true, decimal_compare(TExprOpcode::EQ, "3000"), 0, 1},
+            {"c >= 2050", "c", true, decimal_compare(TExprOpcode::GE, "2050"), 50, 0},
+            {"a > 9007199254743092", "a", false, bigint_compare(TExprOpcode::GT, 9007199254743092), 0, 1},
+            {"a >= 9007199254743092", "a", false, bigint_compare(TExprOpcode::GE, 9007199254743092), 1, 0},
+            {"a = 9007199254742992", "a", false, bigint_compare(TExprOpcode::EQ, 9007199254742992), 0, 1},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        const TypeDescriptor slot_type = c.decimal ? TYPE_DECIMAL128_DESC : TYPE_BIGINT_DESC;
+        auto file_reader = _create_file_reader(file_path);
+        Utils::SlotDesc slot_descs[] = {{"v." + c.leaf, slot_type}, {""}};
+        auto ctx = _create_scan_context(slot_descs, file_path);
+
+        // The virtual column reads the physical column `v`.
+        SlotDescriptor* planned = ctx->format_scan_context.materialized_columns[0].slot_desc;
+        TSlotDescriptor thrift_slot;
+        thrift_slot.__set_id(planned->id());
+        thrift_slot.__set_colName("v." + c.leaf);
+        thrift_slot.__set_isNullable(true);
+        thrift_slot.__set_col_physical_name("v");
+        thrift_slot.__set_col_unique_id(-1);
+        thrift_slot.__set_slotType(slot_type.to_thrift());
+        auto* slot = _pool.add(new SlotDescriptor(thrift_slot));
+        ctx->format_scan_context.materialized_columns[0].slot_desc = slot;
+
+        TColumnAccessPath tleaf;
+        tleaf.__set_type(TAccessPathType::FIELD);
+        tleaf.__set_type_desc(slot_type.to_thrift());
+        TColumnAccessPath troot;
+        troot.__set_type(TAccessPathType::ROOT);
+        troot.__set_extended(true);
+        troot.__set_children({tleaf});
+        std::vector<std::string> resolved = {"v", c.leaf};
+        size_t resolve_index = 0;
+        auto resolver = [&](const TColumnAccessPath&) -> StatusOr<std::string> { return resolved[resolve_index++]; };
+        ASSIGN_OR_ABORT(auto root, ColumnAccessPath::create(troot, resolver));
+        ctx->format_scan_context.column_access_paths.emplace_back(std::move(root));
+
+        std::vector<TExpr> exprs;
+        c.make(slot->id(), &exprs);
+        auto& conjunct_ctxs = ctx->format_scan_context.conjunct_ctxs_by_slot[slot->id()];
+        ASSERT_OK(ExprFactory::create_expr_trees(&_pool, exprs, &conjunct_ctxs, nullptr));
+        ASSERT_OK(ExprExecutor::prepare(conjunct_ctxs, _runtime_state));
+        ASSERT_OK(ExprExecutor::open(conjunct_ctxs, _runtime_state));
+        TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
+        ParquetUTBase::setup_conjuncts_manager(conjunct_ctxs, nullptr, tuple_desc, _runtime_state, ctx);
+
+        const int64_t skipped_before = g_hdfs_stats.filtered_row_groups;
+        ASSERT_OK(file_reader->init(&ctx->format_scan_context));
+        size_t rows = 0;
+        while (true) {
+            auto chunk = std::make_shared<Chunk>();
+            chunk->append_column(ColumnHelper::create_column(slot_type, true), slot->id());
+            Status status = file_reader->get_next(&chunk);
+            if (status.is_end_of_file()) break;
+            ASSERT_OK(status);
+            rows += chunk->num_rows();
+        }
+        EXPECT_EQ(c.expected_rows, rows);
+        EXPECT_EQ(c.skipped_row_groups, g_hdfs_stats.filtered_row_groups - skipped_before);
+    }
+}
+
+// `LIKE pattern` on a shredded string path, as the planner sends it: a virtual column `v.s` over the column `v`, read
+// through the file reader. The row group statistics are checked alone (the page index and the bloom filter are off), so
+// the number of row groups they skip is `statistics_success_counter`.
+//
+// 1. variant_spark/prune_rowgroups.parquet, written by Spark: the shredded string field s has the values s000000 ..
+//    s002999 in id order, in six row groups with the statistics [s000000, s000644], [s000645, s001212],
+//    [s001213, s001696], [s001697, s002255], [s002256, s002834] and [s002835, s002999]. A pattern with a literal
+//    prefix skips the row groups outside the range of the prefix; a pattern without one, or one that the LIKE
+//    evaluation reads differently from a plain prefix (a dangling escape), reads them all.
+// 2. A file with values that end in a newline. A pattern of plain characters and escaped wildcards is compared for
+//    equality, but one with a backslash before an ordinary character ('a\b') is compiled to `^ab$`, and `$` also
+//    matches before a trailing newline, so 'ab\n' LIKE 'a\b' is true. A pattern without a wildcard must therefore not
+//    be restated as an equality range, with the statistics alone and with the page index on, whose pages hold the
+//    values in pairs.
+TEST_F(FileReaderTest, test_read_variant_virtual_column_like_prefix_skips_row_groups) {
+    // Reads the file with `slot LIKE pattern` and returns the values, sorted, and the row groups that the statistics
+    // skipped.
+    auto read_like = [&](const std::string& file_path, const std::string& pattern, bool page_index,
+                         std::vector<std::string>* actual, int64_t* skipped_row_groups) {
+        // The variant column of the Spark file is `v`, the one of the written file is `data`.
+        const std::string physical_name = file_path.find("variant_spark") != std::string::npos ? "v" : "data";
+        const std::string slot_name = physical_name + ".s";
+        auto file_reader = _create_file_reader(file_path);
+        Utils::SlotDesc slot_descs[] = {{slot_name.c_str(), TYPE_VARCHAR_DESC}, {""}};
+        auto ctx = _create_scan_context(slot_descs, file_path);
+        ctx->format_scan_context.options.parquet_page_index_enable = page_index;
+        ctx->format_scan_context.options.parquet_bloom_filter_enable = false;
+
+        // The virtual column reads the physical column.
+        SlotDescriptor* planned = ctx->format_scan_context.materialized_columns[0].slot_desc;
+        TSlotDescriptor thrift_slot;
+        thrift_slot.__set_id(planned->id());
+        thrift_slot.__set_colName(slot_name);
+        thrift_slot.__set_isNullable(true);
+        thrift_slot.__set_col_physical_name(physical_name);
+        thrift_slot.__set_col_unique_id(-1);
+        thrift_slot.__set_slotType(TYPE_VARCHAR_DESC.to_thrift());
+        auto* slot = _pool.add(new SlotDescriptor(thrift_slot));
+        ctx->format_scan_context.materialized_columns[0].slot_desc = slot;
+
+        TColumnAccessPath tleaf;
+        tleaf.__set_type(TAccessPathType::FIELD);
+        tleaf.__set_type_desc(TYPE_VARCHAR_DESC.to_thrift());
+        TColumnAccessPath troot;
+        troot.__set_type(TAccessPathType::ROOT);
+        troot.__set_extended(true);
+        troot.__set_children({tleaf});
+        std::vector<std::string> resolved = {physical_name, "s"};
+        size_t resolve_index = 0;
+        auto resolver = [&](const TColumnAccessPath&) -> StatusOr<std::string> { return resolved[resolve_index++]; };
+        ASSIGN_OR_ABORT(auto root, ColumnAccessPath::create(troot, resolver));
+        ctx->format_scan_context.column_access_paths.emplace_back(std::move(root));
+
+        // slot LIKE pattern, as the planner sends it
+        TFunction function;
+        TFunctionName function_name;
+        function_name.__set_function_name("like");
+        function.__set_name(function_name);
+        function.__set_binary_type(TFunctionBinaryType::BUILTIN);
+        function.__set_fid(60010);
+        function.__set_has_var_args(false);
+        function.__set_arg_types({gen_type_desc(TPrimitiveType::VARCHAR), gen_type_desc(TPrimitiveType::VARCHAR)});
+        function.__set_ret_type(gen_type_desc(TPrimitiveType::BOOLEAN));
+        TExprNode like_node;
+        like_node.node_type = TExprNodeType::FUNCTION_CALL;
+        like_node.num_children = 2;
+        like_node.type = gen_type_desc(TPrimitiveType::BOOLEAN);
+        like_node.__set_fn(function);
+        TExpr expr;
+        expr.nodes = {like_node, ExprsTestHelper::create_slot_expr_node_t<TYPE_VARCHAR>(0, slot->id(), true),
+                      ExprsTestHelper::create_literal<TYPE_VARCHAR, std::string>(pattern, false)};
+        auto& conjunct_ctxs = ctx->format_scan_context.conjunct_ctxs_by_slot[slot->id()];
+        ASSERT_OK(ExprFactory::create_expr_trees(&_pool, {expr}, &conjunct_ctxs, nullptr));
+        ASSERT_OK(ExprExecutor::prepare(conjunct_ctxs, _runtime_state));
+        ASSERT_OK(ExprExecutor::open(conjunct_ctxs, _runtime_state));
+        TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
+        ParquetUTBase::setup_conjuncts_manager(conjunct_ctxs, nullptr, tuple_desc, _runtime_state, ctx);
+
+        const int64_t skipped_before = g_hdfs_stats.statistics_success_counter;
+        ASSERT_OK(file_reader->init(&ctx->format_scan_context));
+        while (true) {
+            auto chunk = std::make_shared<Chunk>();
+            chunk->append_column(ColumnHelper::create_column(TYPE_VARCHAR_DESC, true), slot->id());
+            Status status = file_reader->get_next(&chunk);
+            if (status.is_end_of_file()) break;
+            ASSERT_OK(status);
+            const ColumnPtr& column = chunk->get_column_by_slot_id(slot->id());
+            for (size_t row = 0; row < chunk->num_rows(); ++row) {
+                // the conjunct is evaluated by the reader; a NULL cannot satisfy a LIKE
+                ASSERT_FALSE(column->is_null(row));
+                actual->push_back(column->get(row).get_slice().to_string());
+            }
+        }
+        std::sort(actual->begin(), actual->end());
+        *skipped_row_groups = g_hdfs_stats.statistics_success_counter - skipped_before;
+    };
+
+    {
+        const std::string file_path = "./be/test/formats/parquet/test_data/variant_spark/prune_rowgroups.parquet";
+        struct Case {
+            std::string pattern;
+            size_t expected_rows;
+            std::string first_value; // the smallest value returned, empty when there is none
+            std::string last_value;  // the largest value returned
+            int64_t skipped_row_groups;
+        };
+        const std::vector<Case> cases = {
+                {"s0029%", 100, "s002900", "s002999", 5},  // inside the last row group
+                {"s000%", 1000, "s000000", "s000999", 4},  // two row groups overlap the range
+                {"s001%", 1000, "s001000", "s001999", 3},  // three row groups overlap the range
+                {"s0%", 3000, "s000000", "s002999", 0},    // every row group overlaps the range
+                {"s002999", 1, "s002999", "s002999", 5},   // no wildcard: the range of the value as a prefix
+                {"s0029\\%", 0, "", "", 5},                // an escaped percent sign: the prefix is "s0029%"
+                {"x%", 0, "", "", 6},                      // after every value
+                {"%99", 30, "s000099", "s002999", 0},      // a leading wildcard: no prefix
+                {"s002999\\", 1, "s002999", "s002999", 0}, // a dangling escape is dropped by the LIKE: no range
+        };
+        for (const auto& c : cases) {
+            SCOPED_TRACE(c.pattern);
+            std::vector<std::string> actual;
+            int64_t skipped = 0;
+            read_like(file_path, c.pattern, /*page_index=*/false, &actual, &skipped);
+            ASSERT_EQ(c.expected_rows, actual.size());
+            if (!actual.empty()) {
+                EXPECT_EQ(c.first_value, actual.front());
+                EXPECT_EQ(c.last_value, actual.back());
+            }
+            EXPECT_EQ(c.skipped_row_groups, skipped);
+        }
+    }
+
+    {
+        ScopedShreddedVariantFile file("variant_like_trailing_newline_ut.parquet");
+        // one row group of six rows in three pages of two: the values ab\n, ab\n | b, b | c, c
+        write_string_variant_file(file.path(), {"ab\n", "ab\n", "b", "b", "c", "c"}, /*rows_per_page=*/2);
+        struct Case {
+            std::string pattern;
+            size_t expected_rows;
+        };
+        const std::vector<Case> cases = {
+                {"a\\b", 2}, // `^ab$`: matches ab\n through `$` before the trailing newline, no wildcard
+                {"ab", 0},   // a plain pattern is an equality: ab\n is not ab
+                {"a%", 2},   // a prefix
+                {"b", 2},    // a plain value
+                {"ac", 0},   // between the values
+                {"d%", 0},   // after every value
+        };
+        for (bool page_index : {false, true}) {
+            for (const auto& c : cases) {
+                SCOPED_TRACE(c.pattern + (page_index ? " with the page index" : " with the statistics only"));
+                std::vector<std::string> actual;
+                int64_t skipped = 0;
+                read_like(file.path(), c.pattern, page_index, &actual, &skipped);
+                EXPECT_EQ(c.expected_rows, actual.size());
+            }
+        }
+    }
+}
+
+>>>>>>> 5176fa5 ([Enhancement] Skip row groups by a LIKE prefix on a shredded string path (#85038))
 } // namespace starrocks::parquet
