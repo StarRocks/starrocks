@@ -343,6 +343,7 @@ public class SplitMultiPhaseAggRule extends SplitAggregateRule {
         return elseOperator;
     }
 
+<<<<<<< HEAD
     /**
      * The builtin if(BOOLEAN, DECIMAL, DECIMAL) signatures declare a wildcard decimal return type,
      * so taking it as-is yields an expression typed DECIMAL(-1,-1). Both branches built above carry
@@ -352,6 +353,17 @@ public class SplitMultiPhaseAggRule extends SplitAggregateRule {
     private static Function rectifyDecimalIfFunction(Function fn, Type branchType) {
         if (!fn.getReturnType().isWildcardDecimal() || !branchType.isDecimalV3() || branchType.isWildcardDecimal()) {
             return fn;
+=======
+    static boolean isThreeStageMoreEfficient(ConnectContext connectContext, OptExpression input,
+                                             List<ColumnRefOperator> groupKeys,
+                                             List<ColumnRefOperator> partitionByColumns) {
+        final SessionVariable sv = connectContext.getSessionVariable();
+        if (sv.getNewPlannerAggStage() == FOUR_STAGE.ordinal()) {
+            return false;
+        }
+        if (sv.getNewPlannerAggStage() == THREE_STAGE.ordinal()) {
+            return true;
+>>>>>>> ccaa6d6 ([Enhancement] Avoid group by skew optimization when high distinct NDV (#74167))
         }
         Function newFn = fn.copy();
         newFn.setArgsType(new Type[] {Type.BOOLEAN, branchType, branchType});
