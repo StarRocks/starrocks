@@ -144,6 +144,10 @@ Parquet データファイルでは、Iceberg テーブルプロパティ `write
 
 Parquet データファイルでは、StarRocks 固有のテーブルプロパティ `write.parquet.encoding.column.<col>` で、辞書を使わない場合の値エンコーディングを列ごとに指定できます。使用できる値は `PLAIN`、`DELTA_BINARY_PACKED`、`DELTA_LENGTH_BYTE_ARRAY`、`DELTA_BYTE_ARRAY`、`BYTE_STREAM_SPLIT` です（大文字と小文字は区別されません）。このプロパティを設定すると、その列の辞書エンコーディングは無効になります。Arrow は辞書がオフのときだけ指定したエンコーディングを適用するためです。無効なエンコーディング名、またはその列の Parquet 物理型と互換性のないエンコーディングを指定すると、書き込みは失敗します。未設定の場合、StarRocks は辞書エンコーディングを維持し、フォールバックは PLAIN です。このプロパティは位置削除ファイルには適用されません。他のエンジンはこのプロパティを無視します。`items.element` のようなネストした Iceberg 名は、Parquet のリーフパス `items.list.element` に変換されます。
 
+### Parquet ページ行数上限
+
+Parquet データファイルでは、Iceberg テーブルプロパティ `write.parquet.page-row-limit` に正の整数を指定できます。ページは、この行数または `write.parquet.page-size-bytes` のうち先に達した方で閉じられます。無効な値の場合は書き込みが失敗します。未設定の場合、ライターのデフォルトである 20,000 行が使用されます。このプロパティは位置削除ファイルには適用されません。
+
 ## DELETE
 
 指定された条件に基づいて Iceberg テーブルからデータを削除するには、DELETE ステートメントを使用できます。この機能は StarRocks v4.1 以降でサポートされています。`WITH` 句、`USING` 句、および `FOR VERSION AS OF` は v4.2 以降でサポートされています。WHERE 句は必須であり、PARTITION 句はサポートされていません。

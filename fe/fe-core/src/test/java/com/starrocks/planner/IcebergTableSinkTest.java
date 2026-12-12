@@ -75,6 +75,7 @@ public class IcebergTableSinkTest {
         nativeProps.put(PARQUET_ROW_GROUP_SIZE_BYTES, "1048576");
         nativeProps.put(PARQUET_COMPRESSION_LEVEL, "9");
         nativeProps.put("write.parquet.page-version", "v2");
+        nativeProps.put("write.parquet.page-row-limit", "1000");
         nativeProps.put("write.parquet.dict-encoding-enabled.column.c1", "false");
         nativeProps.put("write.parquet.encoding.column.c1", "DELTA_BINARY_PACKED");
         Schema icebergSchema = new Schema(Types.NestedField.required(1, "c1", Types.IntegerType.get()));
@@ -144,6 +145,7 @@ public class IcebergTableSinkTest {
         Assertions.assertEquals(1048576, t.getIceberg_table_sink().getParquet_row_group_size_bytes());
         Assertions.assertEquals(9, t.getIceberg_table_sink().getParquet_compression_level());
         Assertions.assertEquals("v2", t.getIceberg_table_sink().getParquet_data_page_version());
+        Assertions.assertEquals(1000, t.getIceberg_table_sink().getParquet_page_row_limit());
         Assertions.assertFalse(t.getIceberg_table_sink().isSetParquet_column_compression_codec());
         Assertions.assertFalse(t.getIceberg_table_sink().isSetParquet_column_compression_level());
         Assertions.assertEquals(false, t.getIceberg_table_sink().getParquet_column_dict_encoding_enabled().get("c1"));
@@ -216,6 +218,7 @@ public class IcebergTableSinkTest {
         Assertions.assertFalse(t.getIceberg_table_sink().isSetParquet_row_group_size_bytes());
         Assertions.assertFalse(t.getIceberg_table_sink().isSetParquet_compression_level());
         Assertions.assertFalse(t.getIceberg_table_sink().isSetParquet_data_page_version());
+        Assertions.assertFalse(t.getIceberg_table_sink().isSetParquet_page_row_limit());
         Assertions.assertFalse(t.getIceberg_table_sink().isSetParquet_column_compression_codec());
         Assertions.assertFalse(t.getIceberg_table_sink().isSetParquet_column_compression_level());
         Assertions.assertFalse(t.getIceberg_table_sink().isSetParquet_column_dict_encoding_enabled());
@@ -378,6 +381,17 @@ public class IcebergTableSinkTest {
                 Map.of("write.parquet.dict-encoding-enabled.column.c1", "false")));
         Assertions.assertFalse(IcebergUtil.hasParquetColumnEncodingProperties(Map.of()));
         Assertions.assertFalse(IcebergUtil.hasParquetColumnEncodingProperties(null));
+    }
+
+    @Test
+    public void testParquetPageRowLimitValidation() {
+        Assertions.assertEquals(20000, IcebergUtil.getParquetPageRowLimit(
+                Map.of("write.parquet.page-row-limit", "20000")));
+        Assertions.assertNull(IcebergUtil.getParquetPageRowLimit(Map.of()));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetPageRowLimit(
+                Map.of("write.parquet.page-row-limit", "0")));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetPageRowLimit(
+                Map.of("write.parquet.page-row-limit", "abc")));
     }
 
     /**

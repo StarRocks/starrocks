@@ -155,6 +155,10 @@ For Parquet data files, the Iceberg table property `write.parquet.dict-encoding-
 
 For Parquet data files, the StarRocks-specific table property `write.parquet.encoding.column.<col>` selects the non-dictionary value encoding for that column. Allowed values are `PLAIN`, `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, and `BYTE_STREAM_SPLIT` (case-insensitive). Setting this property disables dictionary encoding for that column, because Arrow applies a chosen encoding only when the dictionary is off. An invalid encoding name, or an encoding that is not valid for the column's Parquet physical type, rejects the write. If absent, StarRocks keeps dictionary encoding with PLAIN as the fallback. This property does not configure position-delete files. Other engines ignore this property. Nested Iceberg names such as `items.element` are mapped to the Parquet leaf path `items.list.element`.
 
+### Parquet page row limit
+
+For Parquet data files, the Iceberg table property `write.parquet.page-row-limit` accepts a positive integer. A page closes at this row count or at `write.parquet.page-size-bytes`, whichever comes first. An invalid value rejects the write. If absent, StarRocks keeps the writer default of 20,000 rows. This property does not configure position-delete files.
+
 ## DELETE
 
 You can use the DELETE statement to delete data from Iceberg tables based on specified conditions. This feature is supported from v4.1 and later. The `WITH` clause, the `USING` clause, and `FOR VERSION AS OF` are supported from v4.2 and later. The WHERE clause is required, and the PARTITION clause is not supported.
