@@ -70,20 +70,16 @@ hard-coding OSS:
   argument, write the Python string with single quotes and the SQL with double
   quotes.
 
-Catalog creation goes through `create_catalog(name, properties)`, which takes
-the same properties a case would have written in `PROPERTIES (...)`. For a
-catalog that reads through the object store (`hive`, `deltalake`, `paimon`,
-`hudi`, `unified`, or an Iceberg Hive/Hadoop catalog) it adds the backend's
-credentials. A case that passes its own credentials (any `aws.*` or
-`fs.oss.*` key) keeps exactly the properties it passes, as do other catalog
-types such as Glue or REST that manage credentials themselves:
+All catalogs are created through `create_catalog(name, properties)`, which
+takes the same properties a case would have written in `PROPERTIES (...)`
+and appends `${storage_props}` unless the case passes its own credentials
+(any `aws.*` or `fs.oss.*` key). A catalog that must not get the test
+backend's credentials, such as one using Glue's own credential chain, simply
+passes the properties it needs:
 
 ```sql
 function: create_catalog("iceberg_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/db/warehouse/"})
 ```
-
-`create_iceberg_catalog(name, "hive"|"hadoop")` remains for the legacy form
-that derives its configuration from sr.conf.
 
 Select the backend under `[replace]` and keep the credentials in `[env.oss]`:
 
