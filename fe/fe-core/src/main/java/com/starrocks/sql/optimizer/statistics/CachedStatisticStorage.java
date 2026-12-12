@@ -768,6 +768,7 @@ public class CachedStatisticStorage implements StatisticStorage, MemoryTrackable
                 .build();
     }
 
+<<<<<<< HEAD
     private <K, V> Pair<List<Object>, Long> sampleFromCache(AsyncLoadingCache<K, V> cache) {
         Map<K, CompletableFuture<V>> map = cache.asMap();
         if (map.isEmpty()) {
@@ -798,6 +799,8 @@ public class CachedStatisticStorage implements StatisticStorage, MemoryTrackable
         );
     }
 
+=======
+>>>>>>> afd8d66 ([Enhancement] Expose statistics cache stats via metrics (if enabled) (#76044))
     private <K, V> AsyncLoadingCache<K, V> createAsyncLoadingCache(AsyncCacheLoader<K, V> cacheLoader) {
         Caffeine<Object, Object> cacheBuilder = Caffeine.newBuilder()
                 .expireAfterWrite(Config.statistic_update_interval_sec * 2, TimeUnit.SECONDS)
