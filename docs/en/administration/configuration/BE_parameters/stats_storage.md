@@ -1024,6 +1024,15 @@ This parameter predates v4.1; its existence does not imply support for shared-da
 - Description: The sampling interval size for SSTable files in a shared-data cluster. When the size of an SSTable file exceeds this threshold, the system samples keys from the SSTable at this interval to optimize the boundary partitioning of Compaction tasks. For SSTables smaller than this threshold, only the start key is used as the boundary key. The default is 16 MB.
 - Introduced in: -
 
+### pk_index_sstable_index_block_restart_interval
+
+- Default: 16
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The restart interval of the index block in a Primary Key index SSTable that a shared-data cluster writes. With `1`, every key in the index block is stored in full. A larger value stores each key as a delta against the previous key, which shrinks the index block that stays in memory. The setting applies only to newly written SSTables. Every version can read SSTables written with any value, so you can set it back to `1` at any time.
+- Introduced in: -
+
 ### pk_index_target_file_size
 
 - Default: 67108864

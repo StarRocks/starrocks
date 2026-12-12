@@ -881,6 +881,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 説明: ストレージ・コンピューティング分離クラスタにおける、プライマリキーインデックス SSTable ファイルのサンプリング間隔サイズ。SSTable ファイルのサイズがこの閾値を超える場合、システムはこの間隔で SSTable からキーをサンプリングし、コンパクションタスクの境界分割を最適化します。この閾値より小さい SSTable については、開始キーのみが境界キーとして使用されます。デフォルトは 16 MB です。
 - 導入バージョン: -
 
+### pk_index_sstable_index_block_restart_interval
+
+- デフォルト: 16
+- タイプ: Int
+- 単位: -
+- 変更可能: はい
+- 説明: 共有データモードで新しく書き込まれる主キーインデックス SSTable の index block の restart interval。`1` の場合、index block 内のすべてのキーを完全な形で保存します。値を大きくすると、各キーを直前のキーとの差分として保存し、メモリに常駐する index block が小さくなります。新しく書き込まれる SSTable にのみ適用されます。どのバージョンも任意の値で書き込まれた SSTable を読み取れるため、いつでも `1` に戻すことができます。
+- 導入バージョン: -
+
 ### pk_index_target_file_size
 
 - デフォルト: 67108864
