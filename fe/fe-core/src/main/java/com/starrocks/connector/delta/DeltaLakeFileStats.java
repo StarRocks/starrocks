@@ -24,6 +24,7 @@ import io.delta.kernel.types.StringType;
 import io.delta.kernel.types.StructField;
 import io.delta.kernel.types.StructType;
 
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -36,10 +37,10 @@ import java.util.Set;
 import java.util.function.Predicate;
 
 public class DeltaLakeFileStats {
-    private static final DateTimeFormatter TIMESTAMP_NTZ_FORMAT =
-            DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS");
-    private static final DateTimeFormatter TIMESTAMP_ZONE_FORMAT =
-            DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSSXXX");
+    // Spark writes milliseconds; other writers, e.g. Delta Kernel, write no fraction for whole seconds or up to
+    // microseconds.
+    private static final DateTimeFormatter TIMESTAMP_NTZ_FORMAT = DateTimeFormatter.ISO_LOCAL_DATE_TIME;
+    private static final DateTimeFormatter TIMESTAMP_ZONE_FORMAT = DateTimeFormatter.ISO_OFFSET_DATE_TIME;
 
     private final StructType schema;
     private final Set<String> nonPartitionPrimitiveColumns;
@@ -287,13 +288,15 @@ public class DeltaLakeFileStats {
         }
     }
 
-    private static double parseTimestampWithAtZone(String str) {
+    static double parseTimestampWithAtZone(String str) {
         OffsetDateTime time = OffsetDateTime.parse(str, TIMESTAMP_ZONE_FORMAT);
         return time.toEpochSecond();
     }
 
-    private static double parseTimestampNTZ(String str) {
-        LocalDateTime time = LocalDateTime.parse(str, TIMESTAMP_NTZ_FORMAT);
+    static double parseTimestampNTZ(String str) {
+        // Files written before the column was widened from DATE keep DATE stats.
+        LocalDateTime time = str.indexOf('T') < 0 ? LocalDate.parse(str).atStartOfDay()
+                : LocalDateTime.parse(str, TIMESTAMP_NTZ_FORMAT);
         return time.atZone(ZoneOffset.UTC).toEpochSecond();
     }
 

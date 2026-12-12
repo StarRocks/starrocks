@@ -51,6 +51,7 @@ import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 
 import static io.delta.kernel.expressions.AlwaysTrue.ALWAYS_TRUE;
 
@@ -84,7 +85,9 @@ public class ScalarOperationToDeltaLakeExpr {
 
         public DeltaLakeContext(io.delta.kernel.types.StructType schema, Set<String> partitionColumns) {
             this.schema = schema;
-            this.partitionColumns = partitionColumns;
+            // Delta Kernel lower-cases partition column names; predicates name columns as the schema spells them.
+            this.partitionColumns = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+            this.partitionColumns.addAll(partitionColumns);
         }
 
         boolean isPartitionColumn(String column) {
@@ -97,6 +100,12 @@ public class ScalarOperationToDeltaLakeExpr {
             }
             int index = schema.indexOf(columnName);
             if (index < 0) {
+                return null;
+            }
+            // The kernel parses the stats of files written before a DATE column was widened as the new type, and
+            // fails.
+            if (schema.at(index).getTypeChanges().stream()
+                    .anyMatch(change -> change.getFrom() instanceof io.delta.kernel.types.DateType)) {
                 return null;
             }
             return schema.column(index);
@@ -532,9 +541,15 @@ public class ScalarOperationToDeltaLakeExpr {
                 case DOUBLE:
                     return Literal.ofDouble(operator.getDouble());
                 case DATE:
+                    if (DeltaPushdownLimits.beforeKernelCalendarSwitch(operator.getDate())) {
+                        return null;
+                    }
                     return Literal.ofDate((int) operator.getDate().toLocalDate().toEpochDay());
                 case DATETIME:
                     LocalDateTime localDateTime = operator.getDatetime();
+                    if (DeltaPushdownLimits.beforeKernelCalendarSwitch(localDateTime)) {
+                        return null;
+                    }
                     ZoneId zoneOffset = ZoneOffset.UTC;
                     if (type == DeltaDataType.TIMESTAMP) {
                         if (!isPartitionColumn) {
