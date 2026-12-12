@@ -60,12 +60,12 @@ public class PaimonPartitionPruneLimitTest extends ConnectorPlanTestBase {
 
         // variable default value: 0
         String plan1 = getFragmentPlan(sql1);
-        assertContains(plan1, "partitions=10/10");
+        assertContains(plan1, "partitions=10\n");
 
         // variable value > scan partition num
         connectContext.getSessionVariable().setScanLakePartitionNumLimit(20);
         String plan2 = getFragmentPlan(sql1);
-        assertContains(plan2, "partitions=10/10");
+        assertContains(plan2, "partitions=10\n");
 
         // variable value < scan partition num
         connectContext.getSessionVariable().setScanLakePartitionNumLimit(3);
@@ -80,14 +80,14 @@ public class PaimonPartitionPruneLimitTest extends ConnectorPlanTestBase {
 
         connectContext.getSessionVariable().setScanLakePartitionNumLimit(3);
         String plan3 = getFragmentPlan(sql2);
-        assertContains(plan3, "partitions=1/1");
+        assertContains(plan3, "partitions=1\n");
 
         // 3.system table
         String sql3 = "select * from partitioned_table$snapshots;";
 
         connectContext.getSessionVariable().setScanLakePartitionNumLimit(3);
         String plan4 = getFragmentPlan(sql3);
-        assertContains(plan4, "partitions=0/1");
+        assertContains(plan4, "partitions=0\n");
     }
 
     @ParameterizedTest
@@ -124,7 +124,7 @@ public class PaimonPartitionPruneLimitTest extends ConnectorPlanTestBase {
         connectContext.getSessionVariable().setPaimonGlobalIndexMode(mode);
         connectContext.getSessionVariable().setScanLakePartitionNumLimit(1);
         String sql = "select * from partitioned_table where d = '2'";
-        assertContains(getFragmentPlan(sql), "partitions=1/10");
+        assertContains(getFragmentPlan(sql), "partitions=1\n");
 
         indexedSplitCount.set(2);
         ExceptionChecker.expectThrowsWithMsg(StarRocksPlannerException.class,
