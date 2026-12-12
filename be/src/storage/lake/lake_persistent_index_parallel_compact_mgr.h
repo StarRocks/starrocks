@@ -102,6 +102,8 @@ public:
 
     void set_cb(AsyncCompactCB* cb) { _cb = cb; }
 
+    void set_bloom_filter_bits_per_key(int bits_per_key) { _bloom_filter_bits_per_key = bits_per_key; }
+
     void run() override;
 
     void cancel() override;
@@ -127,6 +129,7 @@ private:
     TabletManager* _tablet_mgr = nullptr;
     TabletMetadataPtr _metadata;
     bool _merge_base_level = false;
+    int _bloom_filter_bits_per_key = 10;
     UniqueId _output_fileset_id;
     SstSeekRange _seek_range;
     // Whom the task's reads are for: the work that created it (a compaction, or the publish that compacts the index

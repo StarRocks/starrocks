@@ -27,7 +27,7 @@ struct TableBuilder::Rep {
               data_block(&options),
               index_block(&index_block_options),
               filter_block(opt.filter_policy == nullptr ? nullptr : new FilterBlockBuilder(opt.filter_policy)) {
-        index_block_options.block_restart_interval = 1;
+        index_block_options.block_restart_interval = opt.index_block_restart_interval;
     }
 
     Options options;
@@ -83,7 +83,7 @@ Status TableBuilder::ChangeOptions(const Options& options) {
     // will automatically pick up the updated options.
     rep_->options = options;
     rep_->index_block_options = options;
-    rep_->index_block_options.block_restart_interval = 1;
+    rep_->index_block_options.block_restart_interval = options.index_block_restart_interval;
     return Status::OK();
 }
 
