@@ -333,6 +333,8 @@ struct TIcebergTableSink {
     17: optional i32 parquet_compression_level
     // Explicit data-page version for Parquet data files. Unset uses the BE default (v1).
     18: optional string parquet_data_page_version
+    // Explicit max rows per Parquet data page. Unset uses the Arrow writer default (20000).
+    19: optional i32 parquet_page_row_limit
 }
 
 struct THiveTableSink {

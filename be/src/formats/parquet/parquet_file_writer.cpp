@@ -420,6 +420,9 @@ Status ParquetFileWriter::init() {
     if (_writer_options->compression_level.has_value()) {
         builder.compression_level(*_writer_options->compression_level);
     }
+    if (_writer_options->max_rows_per_page.has_value()) {
+        builder.max_rows_per_page(*_writer_options->max_rows_per_page);
+    }
 
     // Apply column-level dictionary encoding configuration
     for (const auto& [col_name, enabled] : _writer_options->column_dictionary_enabled) {
@@ -514,6 +517,16 @@ Status ParquetFileWriterFactory::init() {
         } else {
             return Status::InvalidArgument(fmt::format("write.parquet.page-version must be v1 or v2: {}", it->second));
         }
+    }
+    if (auto it = _options.find(ParquetWriterOptions::PAGE_ROW_LIMIT); it != _options.end()) {
+        int value = 0;
+        const auto& rows = it->second;
+        auto [end, error] = std::from_chars(rows.data(), rows.data() + rows.size(), value);
+        if (error != std::errc{} || end != rows.data() + rows.size() || value <= 0) {
+            return Status::InvalidArgument(
+                    fmt::format("write.parquet.page-row-limit must be a positive 32-bit row count: {}", rows));
+        }
+        _parsed_options->max_rows_per_page = value;
     }
     if (_options.contains(ParquetWriterOptions::USE_LEGACY_DECIMAL_ENCODING)) {
         _parsed_options->use_legacy_decimal_encoding =

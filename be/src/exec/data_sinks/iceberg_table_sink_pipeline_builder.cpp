@@ -67,6 +67,12 @@ void set_parquet_data_page_version(const TIcebergTableSink& sink, std::map<std::
     }
 }
 
+void set_parquet_page_row_limit(const TIcebergTableSink& sink, std::map<std::string, std::string>* options) {
+    if (sink.__isset.parquet_page_row_limit) {
+        (*options)[formats::ParquetWriterOptions::PAGE_ROW_LIMIT] = std::to_string(sink.parquet_page_row_limit);
+    }
+}
+
 std::unordered_map<std::string, formats::FileColumnId> build_top_level_field_id_map(
         const std::vector<TIcebergSchemaField>& fields) {
     std::unordered_map<std::string, formats::FileColumnId> field_ids_by_name;
@@ -368,6 +374,7 @@ Status IcebergTableSinkPipelineBuilder::create_data_sink_context(
     set_parquet_data_file_size_options(t_iceberg_sink, &data_sink_ctx->options);
     set_parquet_data_file_compression_level(t_iceberg_sink, &data_sink_ctx->options);
     set_parquet_data_page_version(t_iceberg_sink, &data_sink_ctx->options);
+    set_parquet_page_row_limit(t_iceberg_sink, &data_sink_ctx->options);
     if (t_iceberg_sink.__isset.target_max_file_size) {
         data_sink_ctx->max_file_size = t_iceberg_sink.target_max_file_size;
     }
@@ -629,6 +636,7 @@ Status IcebergTableSinkPipelineBuilder::create_row_delta_sink_context(
     set_parquet_data_file_size_options(t_iceberg_sink, &data_sink_ctx->options);
     set_parquet_data_file_compression_level(t_iceberg_sink, &data_sink_ctx->options);
     set_parquet_data_page_version(t_iceberg_sink, &data_sink_ctx->options);
+    set_parquet_page_row_limit(t_iceberg_sink, &data_sink_ctx->options);
     if (t_iceberg_sink.__isset.target_max_file_size) {
         data_sink_ctx->max_file_size = t_iceberg_sink.target_max_file_size;
     }

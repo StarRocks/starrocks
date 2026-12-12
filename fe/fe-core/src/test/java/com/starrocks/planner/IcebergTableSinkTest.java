@@ -66,6 +66,7 @@ public class IcebergTableSinkTest {
         nativeProps.put(PARQUET_ROW_GROUP_SIZE_BYTES, "1048576");
         nativeProps.put(PARQUET_COMPRESSION_LEVEL, "9");
         nativeProps.put("write.parquet.page-version", "v2");
+        nativeProps.put("write.parquet.page-row-limit", "1000");
 
         CloudConfiguration cc = CloudConfigurationFactory.buildCloudConfigurationForStorage(new HashMap<>());
 
@@ -128,6 +129,7 @@ public class IcebergTableSinkTest {
         Assertions.assertEquals(1048576, t.getIceberg_table_sink().getParquet_row_group_size_bytes());
         Assertions.assertEquals(9, t.getIceberg_table_sink().getParquet_compression_level());
         Assertions.assertEquals("v2", t.getIceberg_table_sink().getParquet_data_page_version());
+        Assertions.assertEquals(1000, t.getIceberg_table_sink().getParquet_page_row_limit());
     }
 
     @Test
@@ -196,6 +198,7 @@ public class IcebergTableSinkTest {
         Assertions.assertFalse(t.getIceberg_table_sink().isSetParquet_row_group_size_bytes());
         Assertions.assertFalse(t.getIceberg_table_sink().isSetParquet_compression_level());
         Assertions.assertFalse(t.getIceberg_table_sink().isSetParquet_data_page_version());
+        Assertions.assertFalse(t.getIceberg_table_sink().isSetParquet_page_row_limit());
     }
 
     @Test
@@ -207,6 +210,17 @@ public class IcebergTableSinkTest {
         Assertions.assertNull(IcebergUtil.getParquetDataPageVersion(Map.of()));
         Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetDataPageVersion(
                 Map.of("write.parquet.page-version", "2.6")));
+    }
+
+    @Test
+    public void testParquetPageRowLimitValidation() {
+        Assertions.assertEquals(20000, IcebergUtil.getParquetPageRowLimit(
+                Map.of("write.parquet.page-row-limit", "20000")));
+        Assertions.assertNull(IcebergUtil.getParquetPageRowLimit(Map.of()));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetPageRowLimit(
+                Map.of("write.parquet.page-row-limit", "0")));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetPageRowLimit(
+                Map.of("write.parquet.page-row-limit", "abc")));
     }
 
     /**
