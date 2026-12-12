@@ -1,0 +1,70 @@
+-- name: test_stream_load_csv_simd @sequential
+create database db_${uuid0};
+use db_${uuid0};
+
+CREATE TABLE enclose_on (
+    id INT NOT NULL,
+    a VARCHAR(65533),
+    b VARCHAR(65533),
+    c VARCHAR(65533)
+) DUPLICATE KEY (id)
+DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+CREATE TABLE enclose_off LIKE enclose_on;
+CREATE TABLE plain_on LIKE enclose_on;
+CREATE TABLE plain_off LIKE enclose_on;
+CREATE TABLE fullwidth_on LIKE enclose_on;
+CREATE TABLE fullwidth_off LIKE enclose_on;
+
+-- Each file is loaded twice, with the BE config enable_simd_csv on and off, and the two tables must hold the same
+-- rows. The columns mix lengths from one byte to more than a thousand, UTF-8 text, and enclosed and escaped
+-- delimiters, quotes and line breaks.
+--   csv_simd_enclose.csv: enclose and escape set.
+--   csv_simd_plain.csv: neither set, which is the path that splits a whole line at once.
+--   csv_simd_fullwidth.csv: the column separator is a fullwidth comma, whose first byte also starts other
+--   characters in the columns.
+update information_schema.be_configs set value = "true" where name = "enable_simd_csv";
+select distinct value from information_schema.be_configs where name = "enable_simd_csv";
+
+shell: curl -s --location-trusted -u root: -H "Expect:100-continue" -H "column_separator:," -H 'enclose:"' -H 'escape:\' -T ${root_path}/sql/test_stream_load/data/csv_simd_enclose.csv -XPUT ${url}/api/db_${uuid0}/enclose_on/_stream_load | jq -r '.Status, .NumberLoadedRows, .NumberFilteredRows'
+
+shell: curl -s --location-trusted -u root: -H "Expect:100-continue" -H "column_separator:," -T ${root_path}/sql/test_stream_load/data/csv_simd_plain.csv -XPUT ${url}/api/db_${uuid0}/plain_on/_stream_load | jq -r '.Status, .NumberLoadedRows, .NumberFilteredRows'
+
+shell: curl -s --location-trusted -u root: -H "Expect:100-continue" -H "column_separator:，" -H 'enclose:"' -H 'escape:\' -T ${root_path}/sql/test_stream_load/data/csv_simd_fullwidth.csv -XPUT ${url}/api/db_${uuid0}/fullwidth_on/_stream_load | jq -r '.Status, .NumberLoadedRows, .NumberFilteredRows'
+
+update information_schema.be_configs set value = "false" where name = "enable_simd_csv";
+select distinct value from information_schema.be_configs where name = "enable_simd_csv";
+
+shell: curl -s --location-trusted -u root: -H "Expect:100-continue" -H "column_separator:," -H 'enclose:"' -H 'escape:\' -T ${root_path}/sql/test_stream_load/data/csv_simd_enclose.csv -XPUT ${url}/api/db_${uuid0}/enclose_off/_stream_load | jq -r '.Status, .NumberLoadedRows, .NumberFilteredRows'
+
+shell: curl -s --location-trusted -u root: -H "Expect:100-continue" -H "column_separator:," -T ${root_path}/sql/test_stream_load/data/csv_simd_plain.csv -XPUT ${url}/api/db_${uuid0}/plain_off/_stream_load | jq -r '.Status, .NumberLoadedRows, .NumberFilteredRows'
+
+shell: curl -s --location-trusted -u root: -H "Expect:100-continue" -H "column_separator:，" -H 'enclose:"' -H 'escape:\' -T ${root_path}/sql/test_stream_load/data/csv_simd_fullwidth.csv -XPUT ${url}/api/db_${uuid0}/fullwidth_off/_stream_load | jq -r '.Status, .NumberLoadedRows, .NumberFilteredRows'
+
+update information_schema.be_configs set value = "true" where name = "enable_simd_csv";
+sync;
+
+-- The rows that differ between the two loads of a file: none.
+select count(*) from enclose_on x full join enclose_off y on x.id = y.id where not (x.a <=> y.a and x.b <=> y.b and x.c <=> y.c);
+select count(*) from plain_on x full join plain_off y on x.id = y.id where not (x.a <=> y.a and x.b <=> y.b and x.c <=> y.c);
+select count(*) from fullwidth_on x full join fullwidth_off y on x.id = y.id where not (x.a <=> y.a and x.b <=> y.b and x.c <=> y.c);
+
+-- The number of rows, and the total length and the sum of the checksums of each column.
+select count(*), sum(length(a)), sum(length(b)), sum(length(c)), sum(crc32(a)), sum(crc32(b)), sum(crc32(c)) from enclose_on;
+select count(*), sum(length(a)), sum(length(b)), sum(length(c)), sum(crc32(a)), sum(crc32(b)), sum(crc32(c)) from plain_on;
+select count(*), sum(length(a)), sum(length(b)), sum(length(c)), sum(crc32(a)), sum(crc32(b)), sum(crc32(c)) from fullwidth_on;
+
+select id, a, b, c from enclose_on where id <= 2 order by id;
+select id, a, replace(b, '\\', '<BACKSLASH>'), c from enclose_on where id = 3;
+select id, length(a), length(b), c from enclose_on where id in (4, 5) order by id;
+select id, replace(a, '\n', '<LF>'), length(b), replace(c, '\\', '<BACKSLASH>') from enclose_on where id = 6;
+select id, a, b, c from plain_on where id = 1;
+select id, length(a), length(b), length(c) from plain_on where id in (2, 3, 4) order by id;
+select id, a, b, c from fullwidth_on where id <= 2 order by id;
+select id, length(a), length(b), right(c, 4) from fullwidth_on where id = 3;
+
+drop database db_${uuid0};
+
+CLEANUP {
+    update information_schema.be_configs set value = "true" where name = "enable_simd_csv";
+} END CLEANUP

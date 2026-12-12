@@ -1274,6 +1274,15 @@ This topic introduces the following types of BE configurations:
 - Description: Controls whether to allow object-storage LIST fallback when lake metadata cache misses during random bucketing size checks. `true` means fallback to LIST metadata files to compute base size (historical behavior, more accurate size estimation). `false` means skip LIST and use `base_size = 0`, which reduces LIST object requests but may delay immutable marking due to less accurate size estimation.
 - Introduced in: 4.1.0, 4.0.7, 3.5.15
 
+### enable_simd_csv
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether the CSV reader uses SIMD instructions when it splits rows of CSV data into fields. This item affects only the parsing speed of CSV data; the parsed rows are the same with either value. A change takes effect for data files and Stream Load jobs that are opened after the change.
+- Introduced in: -
+
 ### enable_stream_load_verbose_log
 
 - Default: false
