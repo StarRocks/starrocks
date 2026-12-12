@@ -30,6 +30,7 @@
 #include <system_error>
 
 #include "base/path/file_util.h"
+#include "base/string/parse_util.h"
 #include "base/string/string_parser.hpp"
 #include "base/system/errno.h"
 #include "common/system/cpu_info.h"
@@ -268,10 +269,63 @@ int CpuInfo::get_current_core() {
 #endif
 }
 
+void CpuInfo::_parse_sysfs_cache_info(const std::string& sysfs_cache_root, long cache_sizes[NUM_CACHE_LEVELS],
+                                      long cache_line_sizes[NUM_CACHE_LEVELS]) {
+    std::error_code ec;
+    std::filesystem::directory_iterator it(sysfs_cache_root, ec);
+    if (ec) {
+        return;
+    }
+
+    for (std::filesystem::directory_iterator end; it != end && !ec; it.increment(ec)) {
+        const auto& entry = *it;
+        std::error_code entry_ec;
+        if (!entry.is_directory(entry_ec) || entry_ec) {
+            continue;
+        }
+        const std::string name = entry.path().filename().string();
+        if (name.rfind("index", 0) != 0) {
+            continue;
+        }
+
+        auto read_attr = [&](const char* attr_name) -> std::string {
+            std::string content;
+            return FileUtil::read_whole_content((entry.path() / attr_name).string(), content)
+                           ? boost::trim_copy(content)
+                           : "";
+        };
+
+        const std::string level_str = read_attr("level");
+        const std::string type_str = read_attr("type");
+        StringParser::ParseResult parse_res;
+        const int level = StringParser::string_to_int<int>(level_str.data(), level_str.size(), &parse_res);
+        if (parse_res != StringParser::PARSE_SUCCESS || level < 1 || level > NUM_CACHE_LEVELS ||
+            (type_str != "Data" && type_str != "Unified")) {
+            continue;
+        }
+
+        const int idx = level - 1;
+        if (cache_sizes[idx] <= 0) {
+            const int64_t bytes = ParseUtil::parse_data_size(read_attr("size"));
+            if (bytes > 0) {
+                cache_sizes[idx] = bytes;
+            }
+        }
+        if (cache_line_sizes[idx] <= 0) {
+            const std::string line_str = read_attr("coherency_line_size");
+            const int64_t line_bytes =
+                    StringParser::string_to_int<int64_t>(line_str.data(), line_str.size(), &parse_res);
+            if (parse_res == StringParser::PARSE_SUCCESS && line_bytes > 0) {
+                cache_line_sizes[idx] = line_bytes;
+            }
+        }
+    }
+}
+
 void CpuInfo::_get_cache_info(long cache_sizes[NUM_CACHE_LEVELS], long cache_line_sizes[NUM_CACHE_LEVELS]) {
     // Call sysconf to query for the cache sizes
-    // Note: on some systems (e.g. RHEL 5 on AWS EC2), this returns 0 instead of the
-    // actual cache line size.
+    // Note: on some systems (e.g. RHEL 5 on AWS EC2, or glibc on ARM64 Linux where
+    // sysconf(_SC_LEVEL*_CACHE_SIZE) is unimplemented), this returns 0 or -1.
     cache_sizes[L1_CACHE] = sysconf(_SC_LEVEL1_DCACHE_SIZE);
     cache_sizes[L2_CACHE] = sysconf(_SC_LEVEL2_CACHE_SIZE);
     cache_sizes[L3_CACHE] = sysconf(_SC_LEVEL3_CACHE_SIZE);
@@ -279,6 +333,17 @@ void CpuInfo::_get_cache_info(long cache_sizes[NUM_CACHE_LEVELS], long cache_lin
     cache_line_sizes[L1_CACHE] = sysconf(_SC_LEVEL1_DCACHE_LINESIZE);
     cache_line_sizes[L2_CACHE] = sysconf(_SC_LEVEL2_CACHE_LINESIZE);
     cache_line_sizes[L3_CACHE] = sysconf(_SC_LEVEL3_CACHE_LINESIZE);
+
+    bool missing_cache_info = false;
+    for (int i = 0; i < NUM_CACHE_LEVELS; ++i) {
+        if (cache_sizes[i] <= 0 || cache_line_sizes[i] <= 0) {
+            missing_cache_info = true;
+            break;
+        }
+    }
+    if (missing_cache_info) {
+        _parse_sysfs_cache_info("/sys/devices/system/cpu/cpu0/cache", cache_sizes, cache_line_sizes);
+    }
 }
 
 } // namespace starrocks
