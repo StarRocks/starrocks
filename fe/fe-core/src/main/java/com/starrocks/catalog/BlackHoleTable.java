@@ -14,9 +14,15 @@
 
 package com.starrocks.catalog;
 
+import java.util.Collections;
+import java.util.EnumSet;
 import java.util.List;
+import java.util.Set;
 
 public class BlackHoleTable extends Table {
+    public static final Set<TableWriteTrait> WRITE_TRAITS = Collections.unmodifiableSet(EnumSet.of(
+            TableWriteTrait.PIPELINE_SINK, TableWriteTrait.NO_LOAD_TRANSACTION));
+
     public BlackHoleTable(List<Column> columns) {
         super(TableType.BLACKHOLE);
         super.setNewFullSchema(columns);
@@ -30,5 +36,10 @@ public class BlackHoleTable extends Table {
     @Override
     public boolean isMetaLockTarget() {
         return false;
+    }
+
+    @Override
+    public Set<TableWriteTrait> getWriteTraits() {
+        return WRITE_TRAITS;
     }
 }

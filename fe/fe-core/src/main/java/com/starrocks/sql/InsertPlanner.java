@@ -36,6 +36,7 @@ import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableFunctionTable;
 import com.starrocks.catalog.TableName;
+import com.starrocks.catalog.TableWriteTrait;
 import com.starrocks.common.Config;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReport;
@@ -571,8 +572,8 @@ public class InsertPlanner {
             session.getSessionVariable().setEnableLocalShuffleAgg(false);
             session.getSessionVariable().setEnableMaterializedViewRewrite(enableMVRewrite);
             // Enable spill for connector sinks before planning, so the optimizer and the fragments see spill on.
-            if (currentVariable.isEnableConnectorSinkSpill() && (targetTable instanceof IcebergTable
-                    || targetTable instanceof HiveTable || targetTable instanceof TableFunctionTable)) {
+            if (currentVariable.isEnableConnectorSinkSpill()
+                    && targetTable.getWriteTraits().contains(TableWriteTrait.CONNECTOR_FILE_SINK)) {
                 currentVariable.setEnableSpill(true);
                 if (currentVariable.getConnectorSinkSpillMemLimitThreshold() < currentVariable.getSpillMemLimitThreshold()) {
                     currentVariable.setSpillMemLimitThreshold(currentVariable.getConnectorSinkSpillMemLimitThreshold());
@@ -749,8 +750,7 @@ public class InsertPlanner {
 
             ConnectorSinkShuffleSpec.forTable(targetTable).ifPresent(spec -> spec.applyToExecPlan(execPlan, dataSink));
             PlanFragment sinkFragment = execPlan.getFragments().get(0);
-            if (canUsePipeline && (targetTable instanceof OlapTable || targetTable.isIcebergTable() ||
-                    targetTable.isHiveTable() || targetTable.isPaimonTable() || targetTable.isTableFunctionTable())) {
+            if (canUsePipeline && targetTable.getWriteTraits().contains(TableWriteTrait.TABLE_SINK_FRAGMENT)) {
                 if (shuffleServiceEnable) {
                     // For shuffle insert into, we only support tablet sink dop = 1
                     // because for tablet sink dop > 1, local passthourgh exchange will influence the order of sending,
@@ -1439,7 +1439,7 @@ public class InsertPlanner {
     static void checkExternalWriteTypes(Table table, List<Column> columns, List<ColumnRefOperator> outputColumns) {
         Preconditions.checkState(columns.size() == outputColumns.size(),
                 "columns size %s must equal outputColumns size %s", columns.size(), outputColumns.size());
-        if (!table.isIcebergTable() && !table.isHiveTable() && !table.isTableFunctionTable()) {
+        if (!table.getWriteTraits().contains(TableWriteTrait.CONNECTOR_FILE_SINK)) {
             return;
         }
         for (int i = 0; i < columns.size(); i++) {
@@ -1492,7 +1492,7 @@ public class InsertPlanner {
     private boolean isKeyPartitionStaticInsert(InsertStmt insertStmt, QueryRelation queryRelation) {
         Table targetTable = insertStmt.getTargetTable();
 
-        if (!(targetTable.isHiveTable() || targetTable.isIcebergTable())) {
+        if (!targetTable.getWriteTraits().contains(TableWriteTrait.HIVE_STYLE_STATIC_PARTITION)) {
             return false;
         }
 

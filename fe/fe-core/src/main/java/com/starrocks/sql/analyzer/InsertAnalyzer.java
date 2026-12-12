@@ -32,6 +32,7 @@ import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableFunctionTable;
 import com.starrocks.catalog.TableName;
+import com.starrocks.catalog.TableWriteTrait;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
@@ -214,7 +215,7 @@ public class InsertAnalyzer {
             insertStmt.setTargetPartitionIds(targetPartitionIds);
         }
 
-        if (table.isIcebergTable() || table.isHiveTable() || table.isPaimonTable()) {
+        if (table.getWriteTraits().contains(TableWriteTrait.EXTERNAL_WRITE_TARGET)) {
             validateExternalWriteTarget(insertStmt, table, session);
             if (insertStmt.isStaticKeyPartitionInsert()) {
                 checkStaticKeyPartitionInsert(insertStmt, table, insertStmt.getTargetPartitionNames());
@@ -344,7 +345,7 @@ public class InsertAnalyzer {
         // FILES() takes its schema from the select list, whose names may repeat
         int mentionedColumnSize = table instanceof TableFunctionTable && insertStmt.getTargetColumnNames() == null
                 ? targetColumns.size() : mentionedColumns.size();
-        if ((table.isIcebergTable() || table.isHiveTable() || table.isPaimonTable())
+        if (table.getWriteTraits().contains(TableWriteTrait.EXTERNAL_WRITE_TARGET)
                 && insertStmt.isStaticKeyPartitionInsert()) {
             // full column size = mentioned column size + partition column size for static partition insert
             mentionedColumnSize -= table.getPartitionColumnNames().size();
@@ -417,7 +418,7 @@ public class InsertAnalyzer {
     }
 
     private static void validatePartitionColumnsInTargetList(InsertStmt insertStmt, Table table) {
-        if (!(table.isHiveTable() || table.isIcebergTable())) {
+        if (!table.getWriteTraits().contains(TableWriteTrait.HIVE_STYLE_STATIC_PARTITION)) {
             return;
         }
         List<String> partitionColumnNames = table.getPartitionColumnNames();
@@ -973,7 +974,8 @@ public class InsertAnalyzer {
         }
 
         if (insertStmt.isOverwrite()) {
-            if (!(table instanceof OlapTable) && !table.isIcebergTable() && !table.isHiveTable() && !table.isPaimonTable()) {
+            if (!(table instanceof OlapTable)
+                    && !table.getWriteTraits().contains(TableWriteTrait.CONNECTOR_SINK_OVERWRITE)) {
                 throw unsupportedException("Only support insert overwrite olap/iceberg/hive/paimon table");
             }
             if (table instanceof OlapTable olapTable && olapTable.getState() != NORMAL
@@ -1001,7 +1003,8 @@ public class InsertAnalyzer {
             throw unsupportedException("Only support insert into olap/mysql/iceberg/hive table");
         }
 
-        if ((table.isHiveTable() || table.isIcebergTable()) && CatalogMgr.isInternalCatalog(catalogName)) {
+        if (table.getWriteTraits().contains(TableWriteTrait.INTERNAL_CATALOG_UNSUPPORTED)
+                && CatalogMgr.isInternalCatalog(catalogName)) {
             throw unsupportedException(String.format("Doesn't support %s table sink in the internal catalog. " +
                     "You need to use %s catalog.", table.getType(), table.getType()));
         }

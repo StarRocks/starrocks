@@ -246,6 +246,10 @@ public class AnalyzeInsertTest {
                 icebergTable.isIcebergTable();
                 result = true;
                 minTimes = 0;
+
+                icebergTable.getWriteTraits();
+                result = IcebergTable.WRITE_TRAITS;
+                minTimes = 0;
             }
         };
 
@@ -341,6 +345,10 @@ public class AnalyzeInsertTest {
                 result = true;
                 minTimes = 0;
 
+                icebergTable.getWriteTraits();
+                result = IcebergTable.WRITE_TRAITS;
+                minTimes = 0;
+
                 // Non-partitioned table: no partition columns at all.
                 icebergTable.getPartitionColumnNames();
                 result = Lists.newArrayList();
@@ -400,6 +408,10 @@ public class AnalyzeInsertTest {
                 result = true;
                 minTimes = 0;
 
+                icebergTable.getWriteTraits();
+                result = IcebergTable.WRITE_TRAITS;
+                minTimes = 0;
+
                 icebergTable.getPartitionColumnNames();
                 result = Lists.newArrayList("p1");
                 minTimes = 0;
@@ -456,6 +468,10 @@ public class AnalyzeInsertTest {
 
                 hiveTable.isHiveTable();
                 result = true;
+                minTimes = 0;
+
+                hiveTable.getWriteTraits();
+                result = HiveTable.WRITE_TRAITS;
                 minTimes = 0;
 
                 hiveTable.isUnPartitioned();
