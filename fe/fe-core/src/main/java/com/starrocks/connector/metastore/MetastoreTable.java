@@ -22,6 +22,7 @@ public class MetastoreTable {
     private final String tableLocation;
     private final long createTime;
     private final CloudConfiguration cloudConfiguration;
+    private final String tableIdentifier;
 
     public MetastoreTable(String dbName, String tableName, String tableLocation, long createTime) {
         this(dbName, tableName, tableLocation, createTime, null);
@@ -29,11 +30,17 @@ public class MetastoreTable {
 
     public MetastoreTable(String dbName, String tableName, String tableLocation, long createTime,
                           CloudConfiguration cloudConfiguration) {
+        this(dbName, tableName, tableLocation, createTime, cloudConfiguration, Long.toString(createTime));
+    }
+
+    public MetastoreTable(String dbName, String tableName, String tableLocation, long createTime,
+                          CloudConfiguration cloudConfiguration, String tableIdentifier) {
         this.dbName = dbName;
         this.tableName = tableName;
         this.tableLocation = tableLocation;
         this.createTime = createTime;
         this.cloudConfiguration = cloudConfiguration;
+        this.tableIdentifier = tableIdentifier;
     }
 
     public String getDbName() {
@@ -54,5 +61,9 @@ public class MetastoreTable {
 
     public CloudConfiguration getCloudConfiguration() {
         return cloudConfiguration;
+    }
+
+    public String getTableIdentifier() {
+        return tableIdentifier;
     }
 }

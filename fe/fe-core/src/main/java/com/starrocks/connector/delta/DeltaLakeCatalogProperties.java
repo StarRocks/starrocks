@@ -19,6 +19,9 @@ import org.apache.iceberg.util.PropertyUtil;
 import java.util.Map;
 
 public class DeltaLakeCatalogProperties {
+    public static final String DELTA_LAKE_CATALOG_WAREHOUSE = "deltalake.catalog.warehouse";
+    // Same property name as the Hive catalog. Only the filesystem metastore reads it.
+    public static final String ENABLE_CACHE_LIST_NAMES = "enable_cache_list_names";
     public static final String ENABLE_DELTA_LAKE_TABLE_CACHE = "enable_deltalake_table_cache";
     public static final String ENABLE_DELTA_LAKE_JSON_META_CACHE = "enable_deltalake_json_meta_cache";
     public static final String DELTA_LAKE_JSON_META_CACHE_TTL = "deltalake_json_meta_cache_ttl_sec";

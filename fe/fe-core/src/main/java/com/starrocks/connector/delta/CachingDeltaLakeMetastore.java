@@ -38,6 +38,7 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.Executor;
 
@@ -49,13 +50,32 @@ public class CachingDeltaLakeMetastore extends CachingMetastore implements IDelt
 
     public final IDeltaLakeMetastore delegate;
     private final Map<DatabaseTableName, Long> lastAccessTimeMap;
+    private final boolean listNamesCacheEnabled;
+    private final boolean caseSensitiveTableNames;
     protected LoadingCache<DatabaseTableName, DeltaLakeSnapshot> tableSnapshotCache;
 
     public CachingDeltaLakeMetastore(IDeltaLakeMetastore metastore, Executor executor, long expireAfterWriteSec,
                                      long refreshIntervalSec, long maxSize) {
+        this(metastore, executor, expireAfterWriteSec, refreshIntervalSec, maxSize, false);
+    }
+
+    public CachingDeltaLakeMetastore(IDeltaLakeMetastore metastore, Executor executor, long expireAfterWriteSec,
+                                     long refreshIntervalSec, long maxSize, boolean listNamesCacheEnabled) {
         super(executor, expireAfterWriteSec, refreshIntervalSec, maxSize);
         this.delegate = metastore;
+        this.caseSensitiveTableNames = metastore instanceof FileBasedDeltaLakeMetastore
+                || (metastore instanceof CachingDeltaLakeMetastore
+                && ((CachingDeltaLakeMetastore) metastore).caseSensitiveTableNames);
         this.lastAccessTimeMap = Maps.newConcurrentMap();
+        this.listNamesCacheEnabled = listNamesCacheEnabled;
+        // The base class never caches database and table names. Listing them is cheap on HMS but means
+        // listing directories on object storage for the filesystem metastore, so cache them like tables.
+        if (listNamesCacheEnabled) {
+            databaseNamesCache = newCacheBuilder(expireAfterWriteSec, refreshIntervalSec, maxSize)
+                    .build(asyncReloading(CacheLoader.from(this::loadAllDatabaseNames), executor));
+            tableNamesCache = newCacheBuilder(expireAfterWriteSec, refreshIntervalSec, maxSize)
+                    .build(asyncReloading(CacheLoader.from(this::loadAllTableNames), executor));
+        }
         tableSnapshotCache = newCacheBuilder(expireAfterWriteSec, refreshIntervalSec, maxSize)
                 .build(asyncReloading(CacheLoader.from(dbTableName ->
                         getLatestSnapshot(dbTableName.getDatabaseName(), dbTableName.getTableName())), executor));
@@ -73,7 +93,18 @@ public class CachingDeltaLakeMetastore extends CachingMetastore implements IDelt
     public static CachingDeltaLakeMetastore createCatalogLevelInstance(IDeltaLakeMetastore metastore, Executor executor,
                                                                        long expireAfterWrite, long refreshInterval,
                                                                        long maxSize) {
-        return new CachingDeltaLakeMetastore(metastore, executor, expireAfterWrite, refreshInterval, maxSize);
+        return createCatalogLevelInstance(metastore, executor, expireAfterWrite, refreshInterval, maxSize, false);
+    }
+
+    public static CachingDeltaLakeMetastore createCatalogLevelInstance(IDeltaLakeMetastore metastore, Executor executor,
+                                                                       long expireAfterWrite, long refreshInterval,
+                                                                       long maxSize, boolean listNamesCacheEnabled) {
+        return new CachingDeltaLakeMetastore(metastore, executor, expireAfterWrite, refreshInterval, maxSize,
+                listNamesCacheEnabled);
+    }
+
+    public boolean isListNamesCacheEnabled() {
+        return listNamesCacheEnabled;
     }
 
     @Override
@@ -117,6 +148,7 @@ public class CachingDeltaLakeMetastore extends CachingMetastore implements IDelt
     }
 
     public DeltaLakeSnapshot getCachedSnapshot(DatabaseTableName databaseTableName) {
+        databaseTableName = snapshotCacheKey(databaseTableName.getDatabaseName(), databaseTableName.getTableName());
         // The background refresh only refreshes tables with a recorded access time (getCachedTableNames), so every
         // user statement that reads the table has to record it. That includes a server-side prepared statement,
         // which reaches the FE as COM_STMT_EXECUTE rather than COM_QUERY.
@@ -160,7 +192,7 @@ public class CachingDeltaLakeMetastore extends CachingMetastore implements IDelt
     }
 
     public void refreshTable(String dbName, String tblName, boolean onlyCachedPartitions) {
-        DatabaseTableName databaseTableName = DatabaseTableName.of(dbName, tblName);
+        DatabaseTableName databaseTableName = snapshotCacheKey(dbName, tblName);
         tableNameLockMap.putIfAbsent(databaseTableName, dbName + "_" + tblName + "_lock");
         synchronized (tableNameLockMap.get(databaseTableName)) {
             DeltaLakeSnapshot newSnapshot;
@@ -168,10 +200,13 @@ public class CachingDeltaLakeMetastore extends CachingMetastore implements IDelt
                 newSnapshot = getLatestSnapshot(dbName, tblName);
             } catch (StarRocksConnectorException e) {
                 Throwable cause = e.getCause();
-                if (cause instanceof InvocationTargetException &&
-                        ((InvocationTargetException) cause).getTargetException() instanceof NoSuchObjectException) {
+                if (e instanceof DeltaLakeTableNotFoundException || (cause instanceof InvocationTargetException &&
+                        ((InvocationTargetException) cause).getTargetException() instanceof NoSuchObjectException)) {
                     LOG.error("Failed to refresh table {}.{}: table does not exist", dbName, tblName, e);
                     invalidateTable(dbName, tblName);
+                    if (listNamesCacheEnabled) {
+                        tableNamesCache.invalidate(dbName);
+                    }
                     throw new StarRocksConnectorException(e.getMessage() + ", invalidated cache.", e);
                 } else {
                     LOG.error("Failed to refresh table {}.{}", dbName, tblName, e);
@@ -188,7 +223,7 @@ public class CachingDeltaLakeMetastore extends CachingMetastore implements IDelt
     }
 
     public void refreshTableBackground(String dbName, String tblName) {
-        DatabaseTableName databaseTableName = DatabaseTableName.of(dbName, tblName);
+        DatabaseTableName databaseTableName = snapshotCacheKey(dbName, tblName);
         if (lastAccessTimeMap.containsKey(databaseTableName)) {
             long lastAccessTime = lastAccessTimeMap.get(databaseTableName);
             long intervalSec = (System.currentTimeMillis() - lastAccessTime) / 1000;
@@ -209,7 +244,8 @@ public class CachingDeltaLakeMetastore extends CachingMetastore implements IDelt
 
     @Override
     public boolean isTablePresent(DatabaseTableName tableName) {
-        return tableSnapshotCache.getIfPresent(tableName) != null;
+        return tableSnapshotCache.getIfPresent(
+                snapshotCacheKey(tableName.getDatabaseName(), tableName.getTableName())) != null;
     }
 
     @Override
@@ -231,9 +267,39 @@ public class CachingDeltaLakeMetastore extends CachingMetastore implements IDelt
     @Override
     public synchronized void invalidateTable(String dbName, String tableName) {
         super.invalidateTable(dbName, tableName);
-        DatabaseTableName databaseTableName = DatabaseTableName.of(dbName, tableName);
+        DatabaseTableName databaseTableName = snapshotCacheKey(dbName, tableName);
         tableSnapshotCache.invalidate(databaseTableName);
         lastAccessTimeMap.remove(databaseTableName);
+    }
+
+    private DatabaseTableName snapshotCacheKey(String dbName, String tableName) {
+        return caseSensitiveTableNames
+                ? new CaseSensitiveTableName(dbName, tableName) : DatabaseTableName.of(dbName, tableName);
+    }
+
+    // Filesystem paths distinguish case; HMS cache identities must retain their existing semantics.
+    private static final class CaseSensitiveTableName extends DatabaseTableName {
+        private CaseSensitiveTableName(String dbName, String tableName) {
+            super(dbName, tableName);
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (this == other) {
+                return true;
+            }
+            if (!(other instanceof CaseSensitiveTableName)) {
+                return false;
+            }
+            CaseSensitiveTableName name = (CaseSensitiveTableName) other;
+            return Objects.equals(getDatabaseName(), name.getDatabaseName())
+                    && Objects.equals(getTableName(), name.getTableName());
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(getDatabaseName(), getTableName());
+        }
     }
 
     @Override
