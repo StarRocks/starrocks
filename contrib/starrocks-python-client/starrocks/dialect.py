@@ -46,7 +46,8 @@ from sqlalchemy.dialects.mysql.base import (
 )
 from sqlalchemy.dialects.mysql.pymysql import MySQLDialect_pymysql
 from sqlalchemy.engine import reflection
-#from sqlalchemy.engine.interfaces import ReflectedTableComment
+
+# from sqlalchemy.engine.interfaces import ReflectedTableComment
 from sqlalchemy.engine.row import Row
 from sqlalchemy.sql import sqltypes, bindparam
 from sqlalchemy.sql.expression import Delete, Select, Update, TableClause
@@ -112,7 +113,6 @@ from .sql.ddl import (
     DropMaterializedView,
     DropView,
 )
-
 
 # Register the compiler methods
 # The @compiles decorator is the public API for registering new SQL constructs.
@@ -188,6 +188,7 @@ colspecs = base_colspecs | {
     sqltypes.DECIMAL: DECIMAL,
     sqltypes.Time: TIME,
 }
+
 
 class StarRocksTypeCompiler(MySQLTypeCompiler):
     """
@@ -267,16 +268,35 @@ class StarRocksTypeCompiler(MySQLTypeCompiler):
         return "BINARY"
 
 
+def _render_property_value(key: str, value: Any, context: str) -> str:
+    """Render one property value as the StarRocks literal string.
+
+    A bool is written ``true`` or ``false``, the form StarRocks parses, and a string or number with ``str``.
+    Any other value, ``None``, bytes or an enum among them, is refused rather than written as a string StarRocks
+    would misread. That includes an enum that subclasses ``str`` or ``int``, whose ``str`` can be its member's
+    name. The error names the value's type, not the value, which may be a credential. ``context`` only labels the
+    error message (for example ``"FILES()"`` or ``"PROPERTIES"``); it drives no branching.
+    """
+    from enum import Enum
+
+    if value is None:
+        raise exc.CompileError(f"{context} property {key!r} has no value; StarRocks properties are strings")
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (str, int, float)) and not isinstance(value, Enum):
+        return str(value)
+    raise exc.CompileError(
+        f"{context} property {key!r} is a {type(value).__name__}; StarRocks properties are strings, numbers or "
+        "booleans"
+    )
+
+
 class StarRocksSQLCompiler(MySQLCompiler):
     def visit_delete(self, delete_stmt: Delete, **kw: Any) -> str:
         result: str = super().visit_delete(delete_stmt, **kw)
-        compile_state: Any = delete_stmt._compile_state_factory(
-            delete_stmt, self, **kw
-        )
+        compile_state: Any = delete_stmt._compile_state_factory(delete_stmt, self, **kw)
         delete_stmt = compile_state.statement
-        table: str = self.delete_table_clause(
-            delete_stmt, delete_stmt.table, False
-        )
+        table: str = self.delete_table_clause(delete_stmt, delete_stmt.table, False)
         if not delete_stmt._where_criteria:
             return "TRUNCATE TABLE " + table
         return result
@@ -307,10 +327,7 @@ class StarRocksSQLCompiler(MySQLCompiler):
         return super().visit_typeclause(typeclause, type_, **kw)
 
     def visit_insert_into_files(self, insert_into, **kw):
-        return (
-            f"INSERT INTO {self.process(insert_into.target, **kw)}\n"
-            f" {self.process(insert_into.from_, **kw)}"
-        )
+        return f"INSERT INTO {self.process(insert_into.target, **kw)}\n" f" {self.process(insert_into.from_, **kw)}"
 
     def visit_files_target(self, files: Any, **kw: Any) -> str:
         return self._files_table_function(files, **kw)
@@ -330,33 +347,18 @@ class StarRocksSQLCompiler(MySQLCompiler):
         A ``%`` is doubled for the driver's paramstyle, as SQLAlchemy does for text, so values such as SAS tokens
         (``se=...%3A...&sig=...%3D``) reach StarRocks intact instead of breaking the driver's parameter formatting.
         """
-        return self.post_process_text(',\n'.join([
-            f'{repr(k)} = {repr(self._files_property_text(k, v))}'
-            for k, v in items.items()
-        ]))
+        return self.post_process_text(
+            ",\n".join([f"{repr(k)} = {repr(self._files_property_text(k, v))}" for k, v in items.items()])
+        )
 
     @staticmethod
     def _files_property_text(key: str, value: Any) -> str:
         """Return a FILES() property value as the string StarRocks' grammar requires.
 
-        A bool is written ``true`` or ``false``, the form StarRocks parses, and a string or number with ``str``, so
-        ``trim_space=True`` or a size of ``1024`` is quoted rather than rejected as a syntax error. Any other value,
-        ``None``, bytes or an enum among them, is refused rather than written as a string StarRocks would misread.
-        That includes an enum that subclasses ``str`` or ``int``, whose ``str`` can be its member's name. The error
-        names the value's type, not the value, which may be a credential.
+        Thin wrapper around :func:`_render_property_value`. It keeps the FILES() path's name, signature, call site
+        and error messages unchanged; ``context="FILES()"`` reproduces the previous messages verbatim.
         """
-        from enum import Enum
-
-        if value is None:
-            raise exc.CompileError(f"FILES() property {key!r} has no value; StarRocks properties are strings")
-        if isinstance(value, bool):
-            return "true" if value else "false"
-        if isinstance(value, (str, int, float)) and not isinstance(value, Enum):
-            return str(value)
-        raise exc.CompileError(
-            f"FILES() property {key!r} is a {type(value).__name__}; StarRocks properties are strings, numbers or "
-            "booleans"
-        )
+        return _render_property_value(key, value, "FILES()")
 
     def visit_cloud_storage(self, storage, **kw):
         return self._key_value_format(storage.options)
@@ -377,21 +379,13 @@ class StarRocksSQLCompiler(MySQLCompiler):
         if isinstance(insert_from.columns, str):
             select_str = insert_from.columns
         else:
-            select_str = ",".join(
-                [
-                    self.process(col, **kw)
-                    for col in insert_from.columns
-                ]
-            )
+            select_str = ",".join([self.process(col, **kw) for col in insert_from.columns])
 
-        return (
-            f"INSERT INTO {target}\n"
-            f" SELECT {select_str}\n"
-            f" FROM {self.process(insert_from.from_, **kw)}"
-        )
+        return f"INSERT INTO {target}\n" f" SELECT {select_str}\n" f" FROM {self.process(insert_from.from_, **kw)}"
 
     def visit_files_source(self, files: Any, **kw: Any) -> str:
         return self._files_table_function(files, **kw)
+
 
 class StarRocksDDLCompiler(MySQLDDLCompiler):
     def __init__(self, *args, **kwargs):
@@ -424,11 +418,7 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
         else:
             return self._compile_create_table_original(table, create, **kw)
 
-    def _compile_create_table_original(
-            self,
-            table: sa_schema.Table,
-            create: sa_schema.CreateTable,
-            **kw: Any) -> str:
+    def _compile_create_table_original(self, table: sa_schema.Table, create: sa_schema.CreateTable, **kw: Any) -> str:
         preparer = self.preparer
 
         text = "\nCREATE "
@@ -515,7 +505,7 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
         if not key_str:
             return  # No key defined, nothing to validate
 
-        key_column_names = [k.strip() for k in key_str.split(',')]
+        key_column_names = [k.strip() for k in key_str.split(",")]
         table_column_names = {c.name for c in table.columns}
 
         # 1. Generic Check: Ensure all key columns exist in the table definition.
@@ -613,6 +603,7 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
             A string containing all the compiled table-level DDL clauses.
         """
         import warnings
+
         table_opts: List[str] = []
 
         opts = utils.extract_dialect_options_as_case_insensitive(table)
@@ -621,7 +612,7 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
         # ENGINE
         engine = opts.get(TableInfoKey.ENGINE)
         if engine and engine.upper() != TableEngine.OLAP:
-            table_opts.append(f'ENGINE={engine}')
+            table_opts.append(f"ENGINE={engine}")
 
         # Key / Table Type (Primary key, Duplicate key, Aggregate key, Unique key)
         primary_keys = kw.get("primary_keys", [])
@@ -647,7 +638,7 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
 
         # Partition
         if partition_by := opts.get(TableInfoKey.PARTITION_BY):
-            table_opts.append(f'PARTITION BY {partition_by}')
+            table_opts.append(f"PARTITION BY {partition_by}")
 
         # Distribution
         distributed_by = opts.get(TableInfoKey.DISTRIBUTED_BY)
@@ -668,20 +659,23 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
             parsed_distribution = StarRocksTableDefinitionParser.parse_distribution(distributed_by)
             if parsed_distribution and parsed_distribution.buckets is not None:
                 logger.warning(
-                    "Table %r: BUCKETS is ignored for RANGE distribution, which has no bucket count.", table.name)
+                    "Table %r: BUCKETS is ignored for RANGE distribution, which has no bucket count.", table.name
+                )
             if not key_desc and not opts.get(TableInfoKey.ORDER_BY) and not opts.get(TableInfoKey.REFRESH):
                 logger.warning(
                     "Table %r: RANGE distribution requires a key type or ORDER BY; without one, "
-                    "StarRocks creates the table with RANDOM distribution.", table.name)
+                    "StarRocks creates the table with RANDOM distribution.",
+                    table.name,
+                )
             distributed_by = None
 
         if distributed_by:
-            table_opts.append(f'DISTRIBUTED BY {distributed_by}')
+            table_opts.append(f"DISTRIBUTED BY {distributed_by}")
 
         # Order By
         if order_by := opts.get(TableInfoKey.ORDER_BY):
             order_by = TableAttributeNormalizer.remove_outer_parentheses(order_by)
-            table_opts.append(f'ORDER BY ({order_by})')
+            table_opts.append(f"ORDER BY ({order_by})")
 
         # Handle MV-specific REFRESH clause
         if refresh := opts.get(TableInfoKey.REFRESH):
@@ -694,13 +688,13 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
             if isinstance(properties, (dict, list, tuple)):
                 props_dict = dict(properties)
             else:
-                raise exc.CompileError(
-                    f"Unsupported type for PROPERTIES: {type(properties)}"
-                )
+                raise exc.CompileError(f"Unsupported type for PROPERTIES: {type(properties)}")
         # if self.dialect.test_replication_num and "replication_num" not in props_dict:
         #     props_dict.setdefault("replication_num", str(self.dialect.test_replication_num))
         if props_dict:
-            props = ",\n".join([f'{self.indent}"{k}"="{v}"' for k, v in props_dict.items()])
+            props = ",\n".join(
+                [f'{self.indent}"{k}"="{_render_property_value(k, v, "PROPERTIES")}"' for k, v in props_dict.items()]
+            )
             table_opts.append(f"PROPERTIES(\n{props}\n)")
 
         logger.debug("table opts for table: %s, schema: %s, processed opts: %r", table.name, table.schema, table_opts)
@@ -729,15 +723,20 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
                 logger.debug("get table key info: key_type: %s, key_columns: %s", key_type, key_columns_str)
                 # check if the key columns are valid
                 if primary_keys:
-                    key_columns_set = set(k.strip().strip('`') for k in key_columns_str.split(','))
-                    primary_keys_set = set(k.strip().strip('`') for k in primary_keys)
-                    logger.debug("check constraint keys. primary_key_set: %s, key_columns_set: [%s]", primary_keys, key_columns_str)
+                    key_columns_set = set(k.strip().strip("`") for k in key_columns_str.split(","))
+                    primary_keys_set = set(k.strip().strip("`") for k in primary_keys)
+                    logger.debug(
+                        "check constraint keys. primary_key_set: %s, key_columns_set: [%s]",
+                        primary_keys,
+                        key_columns_str,
+                    )
                     if primary_keys_set != key_columns_set:
-                        raise exc.CompileError(f"Primary key columns doesn't equal to the table KEY columns. "
-                                            f"primary_keys: {primary_keys}, SR's key_columns: ({key_columns_str})")
+                        raise exc.CompileError(
+                            f"Primary key columns doesn't equal to the table KEY columns. "
+                            f"primary_keys: {primary_keys}, SR's key_columns: ({key_columns_str})"
+                        )
                 key_desc = f"{key_type} ({key_columns_str})"
         return key_desc
-
 
     def _has_column_info_key(self, column: sa_schema.Column, key: str) -> bool:
         """Check if column has a specific info key (case-insensitive)."""
@@ -779,9 +778,7 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
         # Get name and type first
         colspec: List[str] = [
             self.preparer.format_column(column),
-            self.dialect.type_compiler.process(
-                column.type, type_expression=column
-            ),
+            self.dialect.type_compiler.process(column.type, type_expression=column),
         ]
 
         # Get and set column-level aggregate information
@@ -802,12 +799,10 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
                 # NOTE: we should not use column.table._autoincrement_column here.
                 # because the column will be auto-incremented when it's set with `primary_key=True`.
                 # column is column.table._autoincrement_column or
-                column.autoincrement is True
+                column.autoincrement
+                is True
             )
-            and (
-                column.server_default is None
-                or isinstance(column.server_default, sa_schema.Identity)
-            )
+            and (column.server_default is None or isinstance(column.server_default, sa_schema.Identity))
             and not (
                 self.dialect.supports_sequences
                 and isinstance(column.default, sa_schema.Sequence)
@@ -835,23 +830,23 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
 
         # Comment
         if column.comment is not None:
-            literal = self.sql_compiler.render_literal_value(
-                column.comment, sqltypes.String()
-            )
+            literal = self.sql_compiler.render_literal_value(column.comment, sqltypes.String())
             colspec.append("COMMENT " + literal)
 
         column_spec_str = " ".join(colspec)
         logger.debug("column spec for column: %s is [%s]", column.name, column_spec_str)
         return column_spec_str
 
-    def get_column_spec_for_alter_column(self,
-            name: str,
-            nullable: Optional[bool],
-            default: Optional[Any],
-            type_: sqltypes.TypeEngine,
-            autoincrement: Optional[bool],
-            comment: Optional[Any],
-             **kw: Any) -> str:
+    def get_column_spec_for_alter_column(
+        self,
+        name: str,
+        nullable: Optional[bool],
+        default: Optional[Any],
+        type_: sqltypes.TypeEngine,
+        autoincrement: Optional[bool],
+        comment: Optional[Any],
+        **kw: Any,
+    ) -> str:
         """Builds ALTER COLUMN DDL for StarRocks, handling StarRocks-specific features.
 
         This method extends the base MySQL compiler to support:
@@ -907,9 +902,7 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
 
         # Comment
         if comment:
-            literal = self.sql_compiler.render_literal_value(
-                comment, sqltypes.String()
-            )
+            literal = self.sql_compiler.render_literal_value(comment, sqltypes.String())
             colspec.append("COMMENT " + literal)
 
         return " ".join(colspec)
@@ -937,7 +930,9 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
             try:
                 # Remove items with value being None, because the `defaults` has all the keys.
                 dialect_options = utils.extract_dialect_options_as_case_insensitive(table)
-                logger.debug("Extract dialect options to get aggr info fot table: %s, options=%s", table.name, dialect_options)
+                logger.debug(
+                    "Extract dialect options to get aggr info fot table: %s, options=%s", table.name, dialect_options
+                )
                 if dialect_options:
                     is_agg_table = TableInfoKey.AGGREGATE_KEY in dialect_options
                     table.info[TableInfoKeyWithPrefix.AGGREGATE_KEY] = is_agg_table
@@ -977,8 +972,7 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
         # Disallow specifying both KEY and agg_type simultaneously.
         if has_is_agg_key and has_agg_type:
             raise exc.CompileError(
-                f"Column '{column.name}' cannot be both KEY and aggregated "
-                f"(has {ColumnAggInfoKey.AGG_TYPE})."
+                f"Column '{column.name}' cannot be both KEY and aggregated " f"(has {ColumnAggInfoKey.AGG_TYPE})."
             )
 
         if has_is_agg_key:
@@ -986,30 +980,22 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
         elif has_agg_type:
             agg_val = str(opt_dict[ColumnAggInfoKey.AGG_TYPE])
             if agg_val.upper() not in ColumnAggType.ALLOWED_ITEMS:
-                raise exc.CompileError(
-                    f"Unsupported aggregate type for column '{column.name}': {agg_val}"
-                )
+                raise exc.CompileError(f"Unsupported aggregate type for column '{column.name}': {agg_val}")
             return agg_val
         return None
 
     def visit_computed_column(self, generated: sa_schema.Computed, **kw: Any) -> str:
-        text = "AS (%s)" % self.sql_compiler.process(
-            generated.sqltext, include_table=False, literal_binds=True
-        )
+        text = "AS (%s)" % self.sql_compiler.process(generated.sqltext, include_table=False, literal_binds=True)
         return text
 
     def visit_set_table_comment(self, create: sa_schema.SetTableComment, **kw: Any) -> str:
         return "ALTER TABLE %s COMMENT=%s" % (
             self.preparer.format_table(create.element),
-            self.sql_compiler.render_literal_value(
-                create.element.comment, sqltypes.String()
-            ),
+            self.sql_compiler.render_literal_value(create.element.comment, sqltypes.String()),
         )
 
     def visit_drop_table_comment(self, drop: sa_schema.DropTableComment, **kw: Any) -> str:
-        return "ALTER TABLE %s COMMENT=''" % (
-            self.preparer.format_table(drop.element)
-        )
+        return "ALTER TABLE %s COMMENT=''" % (self.preparer.format_table(drop.element))
 
     def visit_alter_view(self, alter: AlterView, **kw: Any) -> str:
         view = alter.element
@@ -1042,12 +1028,10 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
         for col in view.columns:
             col_name = self.preparer.quote(col.name)
             if col.comment:
-                comment = self.sql_compiler.render_literal_value(
-                    col.comment, sqltypes.String()
-                )
-                column_clauses.append(f'{self.indent}{col_name} COMMENT {comment}')
+                comment = self.sql_compiler.render_literal_value(col.comment, sqltypes.String())
+                column_clauses.append(f"{self.indent}{col_name} COMMENT {comment}")
             else:
-                column_clauses.append(f'{self.indent}{col_name}')
+                column_clauses.append(f"{self.indent}{col_name}")
         return " (\n%s\n)" % ",\n".join(column_clauses)
 
     def _compile_create_view_from_table(self, table: Table, create: CreateView, **kw: Any) -> str:
@@ -1130,11 +1114,15 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
 
         # ALTER PROPERTIES
         if alter.properties is not None:
-            props_str = ", ".join([f'"{k}" = "{v}"' for k, v in alter.properties.items()])
+            props_str = ", ".join(
+                [f'"{k}" = "{_render_property_value(k, v, "PROPERTIES")}"' for k, v in alter.properties.items()]
+            )
             statements.append(f"ALTER MATERIALIZED VIEW {mv_name} SET ({props_str})")
 
         if not statements:
-            raise exc.CompileError("ALTER MATERIALIZED VIEW requires at least one mutable attribute (refresh or properties)")
+            raise exc.CompileError(
+                "ALTER MATERIALIZED VIEW requires at least one mutable attribute (refresh or properties)"
+            )
 
         # Return statements joined by semicolon
         return ";\n".join(statements)
@@ -1158,8 +1146,8 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
             raise ValueError(f"Materialized view '{table.name}' requires a definition.")
 
         # Handle or_replace and if_not_exists flags
-        or_replace_clause = "OR REPLACE " if getattr(create, 'or_replace', False) else ""
-        if_not_exists_clause = "IF NOT EXISTS " if getattr(create, 'if_not_exists', False) else ""
+        or_replace_clause = "OR REPLACE " if getattr(create, "or_replace", False) else ""
+        if_not_exists_clause = "IF NOT EXISTS " if getattr(create, "if_not_exists", False) else ""
 
         text = f"CREATE {or_replace_clause}MATERIALIZED VIEW {if_not_exists_clause}{mv_name}"
 
@@ -1238,15 +1226,15 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
             clauses.append(f"DROP COLUMN {self.preparer.quote(column_name)}")
 
         if not clauses:
-            raise exc.CompileError(
-                f"ALTER TABLE {table_name} has no column changes to apply."
-            )
+            raise exc.CompileError(f"ALTER TABLE {table_name} has no column changes to apply.")
 
         # notice users about such a time consuming operation
         from_db_clause = f"FROM {alter.schema} " if alter.schema else ""
         show_clause = f"SHOW ALTER TABLE COLUMN {from_db_clause}WHERE TableName='{alter.table_name}'"
-        logger.info(f"You probably should use ({show_clause}) to check the execution status "
-                    f"of the column schema change before doing another ALTER TABLE statement.")
+        logger.info(
+            f"You probably should use ({show_clause}) to check the execution status "
+            f"of the column schema change before doing another ALTER TABLE statement."
+        )
 
         return f"ALTER TABLE {table_name} " + ", ".join(clauses)
 
@@ -1257,7 +1245,8 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
         if utils.is_range_distribution(alter.distribution_method):
             raise exc.CompileError(
                 f"Cannot ALTER table {table_name} to RANGE distribution: StarRocks has no "
-                "DISTRIBUTED BY RANGE syntax. Range distribution can only be set when the table is created.")
+                "DISTRIBUTED BY RANGE syntax. Range distribution can only be set when the table is created."
+            )
         distribution_clause = f"DISTRIBUTED BY {alter.distribution_method}"
         if alter.buckets is not None:
             distribution_clause += f" BUCKETS {alter.buckets}"
@@ -1265,8 +1254,10 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
         # notice users about such a time consuming operation
         from_db_clause = f"FROM {alter.schema} " if alter.schema else ""
         show_clause = f"SHOW ALTER TABLE OPTIMIZE {from_db_clause}WHERE TableName='{alter.table_name}'"
-        logger.info(f"You probably should use ({show_clause}) to check the execution status "
-                    f"of altering DISTRIBUTION before doing another ALTER TABLE statement.")
+        logger.info(
+            f"You probably should use ({show_clause}) to check the execution status "
+            f"of altering DISTRIBUTION before doing another ALTER TABLE statement."
+        )
 
         return f"ALTER TABLE {table_name} {distribution_clause}"
 
@@ -1282,8 +1273,10 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
         # notice users about such a time consuming operation
         from_db_clause = f"FROM {alter.schema} " if alter.schema else ""
         show_clause = f"SHOW ALTER TABLE OPTIMIZE {from_db_clause}WHERE TableName='{alter.table_name}'"
-        logger.info(f"You probably should use ({show_clause}) to check the execution status "
-                    f"of altering ORDER before doing another ALTER TABLE statement.")
+        logger.info(
+            f"You probably should use ({show_clause}) to check the execution status "
+            f"of altering ORDER before doing another ALTER TABLE statement."
+        )
 
         return f"ALTER TABLE {table_name} ORDER BY ({order_by})"
 
@@ -1301,7 +1294,9 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
         def escape_value(value: str) -> str:
             return value.replace('"', '\\"')
 
-        multi_set_statement = "; ".join([f'ALTER TABLE {table_name} SET ("{k}" = "{escape_value(v)}")' for k, v in alter.properties.items()])
+        multi_set_statement = "; ".join(
+            [f'ALTER TABLE {table_name} SET ("{k}" = "{escape_value(v)}")' for k, v in alter.properties.items()]
+        )
         logger.debug("Compiled SQL for AlterTableProperties: \n%s", multi_set_statement)
         return multi_set_statement
 
@@ -1493,26 +1488,14 @@ class StarRocksDialect(MySQLDialect_pymysql):
     def _read_from_information_schema(
         self, connection: Connection, inf_sch_table: str, charset: Optional[str] = None, **kwargs: Any
     ) -> List[_DecodingRow]:
-        st = text(dedent(
-            f"""
+        st = text(dedent(f"""
             SELECT *
             FROM information_schema.{inf_sch_table}
             WHERE {" AND ".join([f"{k} = :{k}" for k in kwargs.keys()])}
-        """
-        )).bindparams(
-            *[
-                bindparam(k, type_=sqltypes.Unicode)
-                for k in kwargs.keys()
-            ]
-        )
+        """)).bindparams(*[bindparam(k, type_=sqltypes.Unicode) for k in kwargs.keys()])
         try:
-            rp = connection.execution_options(
-                skip_user_error_events=False
-            ).execute(st, kwargs)
-            rows: list[_DecodingRow] = [
-                _DecodingRow(row, charset)
-                for row in rp.mappings().fetchall()
-            ]
+            rp = connection.execution_options(skip_user_error_events=False).execute(st, kwargs)
+            rows: list[_DecodingRow] = [_DecodingRow(row, charset) for row in rp.mappings().fetchall()]
             # NOTE: We should not raise NoSuchTableError if the query returns empty rows.
             # if not rows:
             #     raise exc.NoSuchTableError(f"Empty response for query: '{st}'")
@@ -1520,16 +1503,12 @@ class StarRocksDialect(MySQLDialect_pymysql):
 
         except exc.DBAPIError as e:
             if self._extract_error_code(e.orig) == 1146:
-                raise exc.NoSuchTableError(
-                    f"information_schema.{inf_sch_table}"
-                ) from e
+                raise exc.NoSuchTableError(f"information_schema.{inf_sch_table}") from e
             else:
                 raise
 
     @reflection.cache
-    def _setup_parser(
-        self, connection, table_name, schema = None, **kwargs
-    ):
+    def _setup_parser(self, connection, table_name, schema=None, **kwargs):
         """
         Override to return different ReflectedState subclasses based on object type.
 
@@ -1564,21 +1543,20 @@ class StarRocksDialect(MySQLDialect_pymysql):
         table_type = table_rows[0].TABLE_TYPE
 
         # 2. BASE TABLE → "TABLE"
-        if table_type == 'BASE TABLE':
+        if table_type == "BASE TABLE":
             return TableKind.TABLE
 
         # 3. VIEW → Further Distinguish
-        if table_type == 'VIEW':
+        if table_type == "VIEW":
             mv_rows = self._read_from_information_schema(
-                connection, "materialized_views",
-                table_schema=schema, table_name=table_name
+                connection, "materialized_views", table_schema=schema, table_name=table_name
             )
             return TableKind.MATERIALIZED_VIEW if mv_rows else TableKind.VIEW
 
         return TableKind.TABLE  # Default fallback
 
     @reflection.cache
-    def get_table_kind(self, connection, table_name, schema = None, **kwargs):
+    def get_table_kind(self, connection, table_name, schema=None, **kwargs):
         """
         Get the object's table_kind (from cache).
         Reuse _setup_parser's cache via _parsed_state_or_create.
@@ -1588,9 +1566,7 @@ class StarRocksDialect(MySQLDialect_pymysql):
         return parsed_state.table_kind
 
     @reflection.cache
-    def _setup_table_parser(
-        self, connection, table_name, schema = None, **kwargs
-    ):
+    def _setup_table_parser(self, connection, table_name, schema=None, **kwargs):
         charset: Optional[str] = self._connection_charset
         parser: _reflection.StarRocksTableDefinitionParser = self._tabledef_parser
         # logger.debug("setup table parser for table: %s, schema: %s", table_name, schema)
@@ -1608,9 +1584,7 @@ class StarRocksDialect(MySQLDialect_pymysql):
         if not table_rows:
             raise exc.NoSuchTableError(table_name)
         if len(table_rows) > 1:
-            raise exc.InvalidRequestError(
-                f"Multiple tables found with name {table_name} in schema {schema}"
-            )
+            raise exc.InvalidRequestError(f"Multiple tables found with name {table_name} in schema {schema}")
         # logger.debug("reflected table row for table: %s, info: %s", table_name, dict(table_rows[0]))
         try:
             table_config_rows: List[_DecodingRow] = self._read_from_information_schema(
@@ -1621,17 +1595,17 @@ class StarRocksDialect(MySQLDialect_pymysql):
                 table_name=table_name,
             )
         except Exception as e:
-            if 'Unknown table \'information_schema.tables_config\'' in str(e):
-                table_config_rows = [{
-                    'TABLE_ENGINE': table_rows[0].get('ENGINE'),
-                }]
+            if "Unknown table 'information_schema.tables_config'" in str(e):
+                table_config_rows = [
+                    {
+                        "TABLE_ENGINE": table_rows[0].get("ENGINE"),
+                    }
+                ]
             else:
                 raise
         if table_config_rows:
             if len(table_config_rows) > 1:
-                raise exc.InvalidRequestError(
-                    f"Multiple tables found with name {table_name} in schema {schema}"
-                )
+                raise exc.InvalidRequestError(f"Multiple tables found with name {table_name} in schema {schema}")
             table_config_row = table_config_rows[0]
         else:
             table_config_row = {}
@@ -1650,21 +1624,15 @@ class StarRocksDialect(MySQLDialect_pymysql):
         column_autoinc = self._get_autoinc_from_show_create_table(show_create_table)
 
         # Get aggregate info from `SHOW FULL COLUMNS`
-        full_column_rows: List[Row] = self._get_show_full_columns(
-            connection, table_name=table_name, schema=schema
-        )
-        column_2_agg_type: Dict[str, str] = {
-            row.Field: row.Extra.upper()
-            for row in full_column_rows
-            if row.Extra
-        }
+        full_column_rows: List[Row] = self._get_show_full_columns(connection, table_name=table_name, schema=schema)
+        column_2_agg_type: Dict[str, str] = {row.Field: row.Extra.upper() for row in full_column_rows if row.Extra}
 
         partition_clause = self._get_partition_clause_from_create_table(show_create_table)
         # Add the partition info into table_config row for convenience
         # But the row object is immutable, so we convert it to a dictionary to modify it.
         table_config_dict = dict(table_config_row)
         if partition_clause:
-            table_config_dict['PARTITION_CLAUSE'] = partition_clause
+            table_config_dict["PARTITION_CLAUSE"] = partition_clause
 
         return parser.parse_table(
             table=table_rows[0],
@@ -1675,14 +1643,8 @@ class StarRocksDialect(MySQLDialect_pymysql):
             charset=charset,
         )
 
-    def _get_quote_full_table_name(
-        self, table_name: str, schema: Optional[str] = None
-    ) -> str:
-        return ".".join(
-            self.identifier_preparer._quote_free_identifiers(
-                schema, table_name
-            )
-        )
+    def _get_quote_full_table_name(self, table_name: str, schema: Optional[str] = None) -> str:
+        return ".".join(self.identifier_preparer._quote_free_identifiers(schema, table_name))
 
     def _get_autoinc_from_show_create_table(self, create_table: str) -> Dict[str, Any]:
         """
@@ -1698,13 +1660,10 @@ class StarRocksDialect(MySQLDialect_pymysql):
         """
         if create_table.lstrip().startswith("CREATE VIEW"):
             return dict()
-        only_create = create_table.split('ENGINE=')[0]
+        only_create = create_table.split("ENGINE=")[0]
         only_columns = only_create.split("\n")[1:-1]
         only_columns = [c.strip() for c in only_columns if c.strip().startswith("`")]
-        col_autoinc = {
-            c.split(' ')[0].strip('`'): 'AUTO_INCREMENT' in c
-            for c in only_columns
-        }
+        col_autoinc = {c.split(" ")[0].strip("`"): "AUTO_INCREMENT" in c for c in only_columns}
         # logger.debug("get auto increment info from show create table: %s", col_autoinc)
         return col_autoinc
 
@@ -1744,10 +1703,15 @@ class StarRocksDialect(MySQLDialect_pymysql):
             return []
 
     @staticmethod
-    def gen_show_alter_table_statement(table_name: str, alter_type: str,
-            schema: Optional[str] = None, state: Optional[str] = 'RUNNING',
-            order_by: Optional[str] = None, limit: Optional[int] = None,
-            bind_table_name: bool = False) -> str:
+    def gen_show_alter_table_statement(
+        table_name: str,
+        alter_type: str,
+        schema: Optional[str] = None,
+        state: Optional[str] = "RUNNING",
+        order_by: Optional[str] = None,
+        limit: Optional[int] = None,
+        bind_table_name: bool = False,
+    ) -> str:
         """Generate a SHOW ALTER TABLE [ COLUMN | OPTIMIZE ] statement for a table.
 
         Args:
@@ -1767,8 +1731,10 @@ class StarRocksDialect(MySQLDialect_pymysql):
         state_clause = f" AND State='{state}'" if state else ""
         order_by_clause = f" ORDER BY {order_by}" if order_by else ""
         limit_clause = f" LIMIT {int(limit)}" if limit else ""
-        stmt = (f"SHOW ALTER TABLE {alter_type} {from_db_clause}"
-                f"WHERE TableName={table_predicate}{state_clause}{order_by_clause}{limit_clause}")
+        stmt = (
+            f"SHOW ALTER TABLE {alter_type} {from_db_clause}"
+            f"WHERE TableName={table_predicate}{state_clause}{order_by_clause}{limit_clause}"
+        )
         # logger.debug("generate show alter table statement: %s", stmt)
         return stmt
 
@@ -1789,8 +1755,9 @@ class StarRocksDialect(MySQLDialect_pymysql):
         return SchemaChangeJob.from_row(row)
 
     @staticmethod
-    def get_show_alter_table(connection: Connection, table_name: str, alter_type: str,
-            schema: Optional[str] = None, state: str = 'RUNNING') -> Optional[Row]:
+    def get_show_alter_table(
+        connection: Connection, table_name: str, alter_type: str, schema: Optional[str] = None, state: str = "RUNNING"
+    ) -> Optional[Row]:
         """Get the SHOW ALTER TABLE OPTIMIZE statement for a given table."""
         if alter_type.upper() not in ["COLUMN", "OPTIMIZE"]:
             raise exc.NotSupportedError("You can only SHOW ALTER TABLE [ COLUMN | OPTIMIZE ].")
@@ -1809,11 +1776,11 @@ class StarRocksDialect(MySQLDialect_pymysql):
 
     @reflection.cache
     def get_table_comment(
-            self,
-            connection,
-            table_name,
-            schema = None,
-            **kw,
+        self,
+        connection,
+        table_name,
+        schema=None,
+        **kw,
     ):
         """Get the table comment from the parsed state.
         Overrides the mysql's implementation, which will use 'mysql_comment' as the key,
@@ -1827,13 +1794,9 @@ class StarRocksDialect(MySQLDialect_pymysql):
             return ReflectionTableDefaults.table_comment()
 
     @reflection.cache
-    def get_indexes(
-        self, connection, table_name, schema = None, **kwargs
-    ):
+    def get_indexes(self, connection, table_name, schema=None, **kwargs):
 
-        parsed_state: Any = self._parsed_state_or_create(
-            connection, table_name, schema, **kwargs
-        )
+        parsed_state: Any = self._parsed_state_or_create(connection, table_name, schema, **kwargs)
 
         indexes: List[Dict[str, Any]] = []
 
@@ -1854,23 +1817,17 @@ class StarRocksDialect(MySQLDialect_pymysql):
             elif flavor is None:
                 pass
             else:
-                self.logger.info(
-                    "Converting unknown KEY type %s to a plain KEY", flavor
-                )
+                self.logger.info("Converting unknown KEY type %s to a plain KEY", flavor)
                 pass
 
             if spec["parser"]:
-                dialect_options["%s_with_parser" % (self.name)] = spec[
-                    "parser"
-                ]
+                dialect_options["%s_with_parser" % (self.name)] = spec["parser"]
 
             index_d: Dict[str, Any] = {}
 
             index_d["name"] = spec["name"]
             index_d["column_names"] = [s[0] for s in spec["columns"]]
-            mysql_length: Dict[str, Any] = {
-                s[0]: s[1] for s in spec["columns"] if s[1] is not None
-            }
+            mysql_length: Dict[str, Any] = {s[0]: s[1] for s in spec["columns"] if s[1] is not None}
             if mysql_length:
                 dialect_options["%s_length" % self.name] = mysql_length
 
@@ -1885,15 +1842,13 @@ class StarRocksDialect(MySQLDialect_pymysql):
         return indexes
 
     @reflection.cache
-    def has_table(
-        self, connection, table_name, schema = None, **kwargs
-    ):
+    def has_table(self, connection, table_name, schema=None, **kwargs):
         try:
             return super().has_table(connection, table_name, schema, **kwargs)
         except exc.DBAPIError as e:
             if self._extract_error_code(e.orig) in (5501, 5502):
                 return False
-            if 'not exists' in str(e.orig).lower():
+            if "not exists" in str(e.orig).lower():
                 return False
             raise
 
@@ -1912,18 +1867,14 @@ class StarRocksDialect(MySQLDialect_pymysql):
             return []
 
     @reflection.cache
-    def _setup_view_parser(
-        self, connection, view_name, schema = None, **kwargs
-    ):
+    def _setup_view_parser(self, connection, view_name, schema=None, **kwargs):
         """
         Fetches raw data for a view and passes it to the parser.
         """
         if schema is None:
             schema = self.default_schema_name
 
-        view_rows = self._read_from_information_schema(
-            connection, "views", table_schema=schema, table_name=view_name
-        )
+        view_rows = self._read_from_information_schema(connection, "views", table_schema=schema, table_name=view_name)
         if not view_rows:
             raise exc.NoSuchTableError(view_name)
         view_row = view_rows[0]
@@ -1963,7 +1914,8 @@ class StarRocksDialect(MySQLDialect_pymysql):
         parser = self._tabledef_parser
         return parser.parse_view(view_row, table_row, column_rows, create_view_sql)
 
-    def get_view(self, connection: Connection, view_name: str, schema: Optional[str] = None, **kwargs: Any
+    def get_view(
+        self, connection: Connection, view_name: str, schema: Optional[str] = None, **kwargs: Any
     ) -> ReflectedViewState:
         """
         Return a ReflectedViewState object for a single view.
@@ -1974,7 +1926,10 @@ class StarRocksDialect(MySQLDialect_pymysql):
         view_info = self._setup_view_parser(connection, view_name, schema=schema, **kwargs)
         logger.debug(
             "get_view normalized: schema=%s, name=%s, security=%s, definition=(%s)",
-            schema, view_info.name, view_info.security, view_info.definition
+            schema,
+            view_info.name,
+            view_info.security,
+            view_info.definition,
         )
         return ReflectionViewDefaults.apply_info(view_info)
 
@@ -2004,9 +1959,7 @@ class StarRocksDialect(MySQLDialect_pymysql):
             return []
 
     @reflection.cache
-    def _setup_mv_parser(
-        self, connection, view_name, schema = None, **kwargs
-    ):
+    def _setup_mv_parser(self, connection, view_name, schema=None, **kwargs):
         """
         Fetches all raw data for a Materialized View and passes it to the parser.
         """
@@ -2059,8 +2012,12 @@ class StarRocksDialect(MySQLDialect_pymysql):
         Pass kwargs with `info_cache=inspector.info_cache` if you want to use the cache.
         """
         mv_info = self._setup_mv_parser(connection, view_name, schema=schema, **kwargs)
-        logger.debug("get_materialized_view normalized: schema=%s, name=%s, definition=(%s)",
-                     schema, view_name, mv_info.definition)
+        logger.debug(
+            "get_materialized_view normalized: schema=%s, name=%s, definition=(%s)",
+            schema,
+            view_name,
+            mv_info.definition,
+        )
         return ReflectionMVDefaults.apply_info(mv_info)
 
     def get_materialized_view_options(
@@ -2108,26 +2065,37 @@ def _starrocks_change_column(element: MySQLChangeColumn, compiler: StarRocksDDLC
     an MODIFY COLUMN clause, because we don't know whether the column_type is changed, and StarRocks
     doesn't support CHANGE COLUMN.
     """
-    rename_clause = "RENAME COLUMN %s TO %s" % (
-        format_column_name(compiler, element.column_name),
-        format_column_name(compiler, element.newname),
-    ) if element.newname else None
+    rename_clause = (
+        "RENAME COLUMN %s TO %s"
+        % (
+            format_column_name(compiler, element.column_name),
+            format_column_name(compiler, element.newname),
+        )
+        if element.newname
+        else None
+    )
 
-    modify_clause = "MODIFY COLUMN %s %s" % (
-        format_column_name(compiler, element.column_name),
-        compiler.get_column_spec_for_alter_column(
-            name=element.column_name,
-            nullable=element.nullable,
-            default=element.default,
-            type_=element.type_,
-            autoincrement=element.autoincrement,
-            comment=element.comment,
-        ),
-    ) if (element.nullable is not None
+    modify_clause = (
+        "MODIFY COLUMN %s %s"
+        % (
+            format_column_name(compiler, element.column_name),
+            compiler.get_column_spec_for_alter_column(
+                name=element.column_name,
+                nullable=element.nullable,
+                default=element.default,
+                type_=element.type_,
+                autoincrement=element.autoincrement,
+                comment=element.comment,
+            ),
+        )
+        if (
+            element.nullable is not None
             or element.type_ is not None
             or element.autoincrement is not None
             or element.comment is not None
-    ) else None
+        )
+        else None
+    )
 
     alter_claus_header: str = alter_table(compiler, element.table_name, element.schema)
     if rename_clause and modify_clause:
@@ -2146,7 +2114,5 @@ def _starrocks_alter_default(element: MySQLAlterDefault, compiler: StarRocksDDLC
     return "%s MODIFY COLUMN %s %s" % (
         alter_table(compiler, element.table_name, element.schema),
         format_column_name(compiler, element.column_name),
-        (
-            "DEFAULT %s" % format_server_default(compiler, element.default)
-        ),
+        ("DEFAULT %s" % format_server_default(compiler, element.default)),
     )
