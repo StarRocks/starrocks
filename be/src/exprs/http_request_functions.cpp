@@ -505,7 +505,8 @@ Status validate_host_security(const std::string& url, const HttpRequestFunctionS
 // Helper function: Execute HTTP request with HttpRequestConfig
 static StatusOr<std::string> execute_http_request_with_config(HttpClient& client, const Slice& url_slice,
                                                               const HttpRequestConfig& config,
-                                                              const HttpRequestFunctionState* state) {
+                                                              const HttpRequestFunctionState* state,
+                                                              RuntimeState* runtime_state) {
     std::string url_str = url_slice.to_string();
 
     // SSRF protection: Validate host and get resolved IPs for DNS pinning
@@ -611,7 +612,18 @@ static StatusOr<std::string> execute_http_request_with_config(HttpClient& client
         return true;
     };
 
+    // Abort the request while it is in flight if the query is cancelled. Without this, a killed or
+    // timed out query keeps waiting for the response for up to timeout_ms.
+    if (runtime_state != nullptr) {
+        client.set_cancel_checker([runtime_state]() { return runtime_state->is_cancelled(); });
+    }
+
     Status exec_status = client.execute(size_check_callback);
+
+    // Cancellation fails the query; it is not a per-row error.
+    if (exec_status.is_cancelled()) {
+        return exec_status;
+    }
 
     // Get HTTP status code
     long http_status = client.get_http_status();
@@ -706,8 +718,18 @@ StatusOr<ColumnPtr> HttpRequestFunctions::http_request(FunctionContext* context,
     constexpr int32_t MIN_TIMEOUT_MS = 1;
     constexpr int32_t MAX_TIMEOUT_MS = 300000;
 
+    // Requests are sent one row at a time and each one can block for up to MAX_TIMEOUT_MS. Check for
+    // cancellation before every request, and let HttpClient poll it while a request is in flight.
+    // Without this, a query that was killed or timed out kept sending the requests of the remaining
+    // rows.
+    RuntimeState* runtime_state = context->state();
+
     // Process each row
     for (size_t i = 0; i < num_rows; i++) {
+        if (runtime_state != nullptr && runtime_state->is_cancelled()) {
+            return Status::Cancelled("http_request() stopped because the query was cancelled");
+        }
+
         if (url_viewer.is_null(i)) {
             result.append_null();
             continue;
@@ -767,8 +789,11 @@ StatusOr<ColumnPtr> HttpRequestFunctions::http_request(FunctionContext* context,
         }
 
         // Execute HTTP request with config
-        auto response = execute_http_request_with_config(client, url_slice, config, state);
+        auto response = execute_http_request_with_config(client, url_slice, config, state, runtime_state);
 
+        if (response.status().is_cancelled()) {
+            return Status::Cancelled("http_request() stopped because the query was cancelled");
+        }
         if (!response.ok()) {
             result.append_null();
             context->add_warning(std::string(response.status().message()).c_str());

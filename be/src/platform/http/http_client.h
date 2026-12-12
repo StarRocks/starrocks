@@ -111,6 +111,12 @@ public:
     // Default is true (follow redirects). Set to false to disable redirect following,
     // which is important for SSRF protection in http_request() function.
     void set_follow_redirects(bool follow) { curl_easy_setopt(_curl, CURLOPT_FOLLOWLOCATION, follow ? 1L : 0L); }
+    // Optional. When set, |checker| is polled while the request is in flight (libcurl calls it about
+    // once per second while the transfer is idle and more often while data flows). If it returns
+    // true the transfer is aborted and execute() returns Status::Cancelled. Call it after init();
+    // the checker is dropped by the next init(). Requests that do not set a checker are unaffected.
+    void set_cancel_checker(std::function<bool()> checker);
+
     // used to get content length
     int64_t get_content_length() const {
         // CURLINFO_CONTENT_LENGTH_DOWNLOAD is deprecated since v7.55.0
@@ -153,6 +159,8 @@ private:
     // Apply all headers to curl
     void _apply_headers();
 
+    static int _on_progress(void* context, curl_off_t dltotal, curl_off_t dlnow, curl_off_t ultotal, curl_off_t ulnow);
+
 private:
     CURL* _curl = nullptr;
     using HttpCallback = std::function<bool(const void* data, size_t length)>;
@@ -160,6 +168,8 @@ private:
     char _error_buf[CURL_ERROR_SIZE];
     curl_slist* _header_list = nullptr;
     curl_slist* _resolve_list = nullptr; // For CURLOPT_RESOLVE (DNS pinning to prevent rebinding)
+    std::function<bool()> _cancel_checker;
+    bool _cancelled_by_checker = false;
 
     // Store headers for easy management
     std::unordered_map<std::string, std::string> _headers;
