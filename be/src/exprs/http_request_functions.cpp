@@ -28,6 +28,7 @@
 #include "platform/http/http_client.h"
 #include "platform/http/http_method.h"
 #include "runtime/runtime_state.h"
+#include "types/json_value.h"
 
 namespace starrocks {
 
@@ -207,7 +208,7 @@ static StatusOr<std::map<std::string, std::string>> parse_headers_json(const std
     return headers;
 }
 
-// Helper function: Check if string is valid JSON using simdjson
+// Helper function: Check if string is a valid JSON object or array
 bool is_valid_json(const std::string& s) {
     if (s.empty()) return false;
 
@@ -222,11 +223,19 @@ bool is_valid_json(const std::string& s) {
     char first = s[i];
     if (first != '{' && first != '[') return false;
 
-    // Use simdjson for proper validation
-    simdjson::ondemand::parser parser;
+    // Validate the whole document. The on-demand parser only indexes the document and parses values
+    // lazily, so iterate() accepts malformed values ({"a": }), unclosed documents and trailing content.
+    // Such a body would be embedded as-is and make the returned string invalid JSON, or let the remote
+    // server append sibling keys such as a second "status". The DOM parser rejects all of them, but also
+    // some valid JSON that it cannot represent, such as integers beyond 64 bits. A body it rejects is
+    // decided by the parser of the JSON type, which json_query() and the other JSON functions use to read
+    // the result; it is several times slower than the DOM parser, so it only runs for those bodies.
+    simdjson::dom::parser parser;
     simdjson::padded_string padded(s);
-    auto result = parser.iterate(padded);
-    return result.error() == simdjson::SUCCESS;
+    if (parser.parse(padded).error() == simdjson::SUCCESS) {
+        return true;
+    }
+    return JsonValue::parse_json_text(Slice(s)).ok();
 }
 
 // Helper function: Build JSON response string
