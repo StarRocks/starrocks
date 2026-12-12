@@ -247,6 +247,73 @@ void ExchangeNode::debug_string(int indentation_level, std::stringstream* out) c
     *out << ")";
 }
 
+namespace {
+
+// Whether a LIMIT that applies to `node` also lets its `child`-th input stop early: true for nodes that pass rows on
+// as they arrive and can finish once the LIMIT is met.
+bool passes_limit_to_child(const TPlanNode& node, int child) {
+    switch (node.node_type) {
+    case TPlanNodeType::PROJECT_NODE:
+    case TPlanNodeType::UNION_NODE:
+    case TPlanNodeType::DECODE_NODE:
+        return true;
+    case TPlanNodeType::AGGREGATION_NODE:
+        // DISTINCT / GROUP BY without aggregate functions finishes once it holds LIMIT keys -- its own LIMIT, so a
+        // LIMIT further up does not stop it. (SELECT_NODE is not listed: it holds small chunks until it has half a
+        // chunk or its input ends, so rows would not get past it any sooner.)
+        return node.limit != -1 && node.__isset.agg_node && node.agg_node.aggregate_functions.empty() &&
+               node.conjuncts.empty();
+    case TPlanNodeType::HASH_JOIN_NODE:
+    case TPlanNodeType::NESTLOOP_JOIN_NODE:
+        // Only the probe side; the build side is read completely before any row is produced.
+        return child == 0;
+    default:
+        return false;
+    }
+}
+
+// Visits the subtree rooted at nodes[idx] and returns the index just past it.
+size_t collect_exchanges_feeding_limit(const std::vector<TPlanNode>& nodes, size_t idx, bool limit_above,
+                                       std::unordered_set<TPlanNodeId>* exchange_ids) {
+    if (idx >= nodes.size()) {
+        return idx;
+    }
+    const TPlanNode& node = nodes[idx];
+    const bool limited = limit_above || node.limit != -1;
+    if (node.node_type == TPlanNodeType::EXCHANGE_NODE && limited) {
+        exchange_ids->insert(node.node_id);
+    }
+    size_t next = idx + 1;
+    for (int child = 0; child < node.num_children; ++child) {
+        next = collect_exchanges_feeding_limit(nodes, next, limited && passes_limit_to_child(node, child),
+                                               exchange_ids);
+    }
+    return next;
+}
+
+} // namespace
+
+TPlanNodeId ExchangeNode::single_driver_exchange(const std::vector<TPlanNode>& nodes, int64_t max_limit) {
+    if (nodes.empty()) {
+        return -1;
+    }
+    const TPlanNode& root = nodes[0];
+    if (root.node_type != TPlanNodeType::EXCHANGE_NODE || root.limit < 0 || root.limit > max_limit) {
+        return -1;
+    }
+    if (!root.__isset.exchange_node || !root.exchange_node.__isset.partition_type ||
+        root.exchange_node.partition_type != TPartitionType::UNPARTITIONED) {
+        return -1;
+    }
+    return root.node_id;
+}
+
+std::unordered_set<TPlanNodeId> ExchangeNode::exchanges_feeding_limit(const std::vector<TPlanNode>& nodes) {
+    std::unordered_set<TPlanNodeId> exchange_ids;
+    collect_exchanges_feeding_limit(nodes, 0, false, &exchange_ids);
+    return exchange_ids;
+}
+
 StatusOr<pipeline::OpFactories> ExchangeNode::decompose_to_pipeline(pipeline::PipelineBuilderContext* context) {
     using namespace pipeline;
     auto exec_group = context->find_exec_group_by_plan_node_id(_id);
@@ -257,7 +324,9 @@ StatusOr<pipeline::OpFactories> ExchangeNode::decompose_to_pipeline(pipeline::Pi
         auto exchange_source_op = std::make_shared<ExchangeSourceOperatorFactory>(
                 context->next_operator_id(), id(), _texchange_node, _num_senders, _input_record_desc,
                 query_ctx->enable_pipeline_level_shuffle());
-        exchange_source_op->set_degree_of_parallelism(context->degree_of_parallelism());
+        // See single_driver_exchange: a gather exchange at the fragment root with a small LIMIT of its own.
+        exchange_source_op->set_degree_of_parallelism(_single_driver ? 1 : context->degree_of_parallelism());
+        exchange_source_op->set_deliver_eagerly(_feeds_limit);
         operators.emplace_back(exchange_source_op);
 
         if (_offset > 0) {

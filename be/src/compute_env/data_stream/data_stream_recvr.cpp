@@ -332,6 +332,13 @@ void DataStreamRecvr::short_circuit_for_pipeline(const int32_t driver_sequence) 
     return sender_queue->short_circuit(driver_sequence);
 }
 
+void DataStreamRecvr::set_deliver_eagerly(bool deliver_eagerly) {
+    if (!_is_pipeline || _is_merging) {
+        return;
+    }
+    static_cast<PipelineSenderQueue*>(_sender_queues[0])->set_deliver_eagerly(deliver_eagerly);
+}
+
 bool DataStreamRecvr::has_output_for_pipeline(const int32_t driver_sequence) const {
     DCHECK(!_is_merging);
     DCHECK(_is_pipeline);

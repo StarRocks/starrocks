@@ -359,6 +359,16 @@ int FragmentExecutor::_calc_query_expired_seconds(const UnifiedExecPlanFragmentP
     return QueryRuntimeState::DEFAULT_EXPIRE_SECONDS;
 }
 
+// See ExchangeNode::exchanges_feeding_limit.
+static void mark_exchanges_feeding_limit(ExecNode* node, const std::unordered_set<TPlanNodeId>& exchange_ids) {
+    if (node->type() == TPlanNodeType::EXCHANGE_NODE && exchange_ids.count(node->id()) > 0) {
+        down_cast<ExchangeNode*>(node)->set_feeds_limit(true);
+    }
+    for (auto* child : node->children()) {
+        mark_exchanges_feeding_limit(child, exchange_ids);
+    }
+}
+
 // Mark every scan whose output is reduced by a row-filtering operator (a SELECT carrying a residual
 // predicate that could not be pushed into the scan) sitting ABOVE it but below the TopN limit. An ANN
 // top-k scan consumes this so its filter resolver can apply the configured underfill fallback policy.
@@ -462,6 +472,17 @@ Status FragmentExecutor::_prepare_exec_plan(ExecEnv* exec_env, const UnifiedExec
     RETURN_IF_ERROR(ExecFactory::create_tree(runtime_state, obj_pool, _fragment_ctx->tplan(), desc_tbl,
                                              &_fragment_ctx->plan()));
     ExecNode* plan = _fragment_ctx->plan();
+    if (config::enable_exchange_eager_delivery_under_limit) {
+        const auto& plan_nodes = _fragment_ctx->tplan().nodes;
+        const auto exchange_ids = ExchangeNode::exchanges_feeding_limit(plan_nodes);
+        if (!exchange_ids.empty()) {
+            mark_exchanges_feeding_limit(plan, exchange_ids);
+        }
+        if (plan->type() == TPlanNodeType::EXCHANGE_NODE &&
+            ExchangeNode::single_driver_exchange(plan_nodes, runtime_state->chunk_size()) == plan->id()) {
+            down_cast<ExchangeNode*>(plan)->set_single_driver(true);
+        }
+    }
     std::vector<TupleSlotMapping> empty_mappings;
     plan->push_down_tuple_slot_mappings(runtime_state, empty_mappings);
     runtime_state->set_fragment_root_id(plan->id());
