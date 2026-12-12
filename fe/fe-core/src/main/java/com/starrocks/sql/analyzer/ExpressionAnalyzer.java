@@ -179,34 +179,20 @@ public class ExpressionAnalyzer {
 
     private boolean isArrayHighOrderFunction(Expr expr) {
         if (expr instanceof FunctionCallExpr) {
-            if (((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.ARRAY_MAP) ||
-                    ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.ARRAY_FILTER) ||
-                    ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.ANY_MATCH) ||
-                    ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.ALL_MATCH) ||
-                    ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.NONE_MATCH) ||
-                    ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.ARRAY_SORTBY) ||
-                    ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.ARRAY_SORT) ||
-                    ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.ARRAY_SORT_LAMBDA)) {
-                return true;
-            } else if (((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.TRANSFORM)) {
+            String functionName = ((FunctionCallExpr) expr).getFunctionName();
+            if (functionName.equals(FunctionSet.TRANSFORM)) {
                 // transform just a alias of array_map
                 ((FunctionCallExpr) expr).resetFnName("", FunctionSet.ARRAY_MAP);
                 return true;
             }
+            return FunctionSet.ARRAY_HIGH_ORDER_FUNCTIONS.contains(functionName);
         }
         return false;
     }
 
     private boolean isMapHighOrderFunction(Expr expr) {
-        if (expr instanceof FunctionCallExpr) {
-            if (((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.MAP_FILTER) ||
-                    ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.TRANSFORM_VALUES) ||
-                    ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.TRANSFORM_KEYS) ||
-                    ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.MAP_APPLY)) {
-                return true;
-            }
-        }
-        return false;
+        return expr instanceof FunctionCallExpr
+                && FunctionSet.MAP_HIGH_ORDER_FUNCTIONS.contains(((FunctionCallExpr) expr).getFunctionName());
     }
 
     private boolean isHighOrderFunction(Expr expr) {
