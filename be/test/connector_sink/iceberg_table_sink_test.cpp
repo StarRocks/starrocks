@@ -115,6 +115,7 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline) {
     iceberg_table_sink.__set_parquet_row_group_size_bytes(1048576);
     iceberg_table_sink.__set_parquet_compression_level(9);
     iceberg_table_sink.__set_parquet_data_page_version("v2");
+    iceberg_table_sink.__set_parquet_page_row_limit(1000);
     data_sink.iceberg_table_sink = iceberg_table_sink;
 
     std::vector<starrocks::TExpr> exprs = {};
@@ -133,6 +134,7 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline) {
     EXPECT_EQ(sink_ctx->options.at("write.parquet.row-group-size-bytes"), "1048576");
     EXPECT_EQ(sink_ctx->options.at("write.parquet.compression-level"), "9");
     EXPECT_EQ(sink_ctx->options.at("write.parquet.page-version"), "v2");
+    EXPECT_EQ(sink_ctx->options.at("write.parquet.page-row-limit"), "1000");
     EXPECT_EQ(sink_ctx->sort_ordering->sort_key_idxes.size(), 1);
     EXPECT_EQ(sink_ctx->sort_ordering->sort_descs.descs.size(), 1);
 }
@@ -845,6 +847,7 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta_update) {
     iceberg_table_sink.__set_parquet_row_group_size_bytes(1048576);
     iceberg_table_sink.__set_parquet_compression_level(9);
     iceberg_table_sink.__set_parquet_data_page_version("v2");
+    iceberg_table_sink.__set_parquet_page_row_limit(1000);
     data_sink.__set_iceberg_table_sink(iceberg_table_sink);
 
     std::vector<TExpr> exprs = {make_slot_ref_expr(0), make_slot_ref_expr(1), make_slot_ref_expr(2)};
@@ -878,6 +881,7 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta_update) {
     EXPECT_EQ(row_delta_ctx->data_sink_ctx->options.at("write.parquet.row-group-size-bytes"), "1048576");
     EXPECT_EQ(row_delta_ctx->data_sink_ctx->options.at("write.parquet.compression-level"), "9");
     EXPECT_EQ(row_delta_ctx->data_sink_ctx->options.at("write.parquet.page-version"), "v2");
+    EXPECT_EQ(row_delta_ctx->data_sink_ctx->options.at("write.parquet.page-row-limit"), "1000");
 }
 
 // UpdatePlanner derives row-delta data slot nullability from the feeding output expression,

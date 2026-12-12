@@ -49,6 +49,7 @@ public class IcebergTableSink extends DataSink {
     private final String compressionType;
     private final Integer parquetCompressionLevel;
     private final String parquetDataPageVersion;
+    private final Integer parquetPageRowLimit;
     private final long targetMaxFileSize;
     private final Integer parquetPageSizeBytes;
     private final Integer parquetDictSizeBytes;
@@ -78,6 +79,7 @@ public class IcebergTableSink extends DataSink {
                 sessionVariable.getConnectorSinkCompressionCodec());
         this.parquetCompressionLevel = IcebergUtil.getParquetCompressionLevel(nativeTable.properties(), compressionType);
         this.parquetDataPageVersion = IcebergUtil.getParquetDataPageVersion(nativeTable.properties());
+        this.parquetPageRowLimit = IcebergUtil.getParquetPageRowLimit(nativeTable.properties());
         this.targetMaxFileSize = IcebergUtil.resolveTargetMaxFileSize(nativeTable, sessionVariable);
         this.parquetPageSizeBytes = IcebergUtil.getPositiveIntProperty(nativeTable.properties(), PARQUET_PAGE_SIZE_BYTES);
         this.parquetDictSizeBytes = IcebergUtil.getPositiveIntProperty(nativeTable.properties(), PARQUET_DICT_SIZE_BYTES);
@@ -130,6 +132,9 @@ public class IcebergTableSink extends DataSink {
         }
         if (parquetDataPageVersion != null) {
             tIcebergTableSink.setParquet_data_page_version(parquetDataPageVersion);
+        }
+        if (parquetPageRowLimit != null) {
+            tIcebergTableSink.setParquet_page_row_limit(parquetPageRowLimit);
         }
         tIcebergTableSink.setTarget_max_file_size(targetMaxFileSize);
         if (parquetPageSizeBytes != null) {

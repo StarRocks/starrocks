@@ -124,6 +124,23 @@ public final class IcebergUtil {
         return value.toLowerCase(Locale.ROOT);
     }
 
+    /** Returns an explicit Iceberg Parquet page row limit, or null when absent. */
+    public static Integer getParquetPageRowLimit(Map<String, String> properties) {
+        String value = properties.get("write.parquet.page-row-limit");
+        if (value == null) {
+            return null;
+        }
+        try {
+            int limit = Integer.parseInt(value);
+            Preconditions.checkArgument(limit > 0,
+                    "write.parquet.page-row-limit must be a positive 32-bit row count: %s", value);
+            return limit;
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(
+                    "write.parquet.page-row-limit must be a positive 32-bit row count: " + value, e);
+        }
+    }
+
     public static String fileName(String path) {
         return path.substring(path.lastIndexOf('/') + 1);
     }
