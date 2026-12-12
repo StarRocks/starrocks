@@ -124,6 +124,122 @@ TEST_F(PersistentIndexSstableTest, test_generate_sst_seek_and_check) {
     delete iter;
 }
 
+// Delta-encoding the index block keeps every lookup result and shrinks the resident index block. The keys share a
+// long prefix, like a composite primary key whose leading columns have few distinct values.
+TEST_F(PersistentIndexSstableTest, test_index_block_restart_interval) {
+    const int N = 50000;
+    auto key_of = [](int i) { return fmt::format("shard07_rev{:08}_type_gamma_event_{:032X}", i / 10, i * 2); };
+    auto build = [&](int restart_interval, const std::string& filename) {
+        sstable::Options options;
+        options.index_block_restart_interval = restart_interval;
+        ASSIGN_OR_ABORT(auto file, fs::new_writable_file(lake::join_path(kTestDir, filename)));
+        sstable::TableBuilder builder(options, file.get());
+        for (int i = 0; i < N; i++) {
+            IndexValue val(i);
+            CHECK_OK(builder.Add(Slice(key_of(i)), Slice(val.v, 8)));
+        }
+        CHECK_OK(builder.Finish());
+        return builder.FileSize();
+    };
+    const uint64_t full_size = build(1, "restart_1.sst");
+    const uint64_t delta_size = build(16, "restart_16.sst");
+    ASSIGN_OR_ABORT(auto full_file, fs::new_random_access_file(lake::join_path(kTestDir, "restart_1.sst")));
+    ASSIGN_OR_ABORT(auto delta_file, fs::new_random_access_file(lake::join_path(kTestDir, "restart_16.sst")));
+    sstable::Options read_options;
+    std::unique_ptr<sstable::Table> full;
+    std::unique_ptr<sstable::Table> delta;
+    ASSERT_OK(sstable::Table::Open(read_options, full_file.get(), full_size, full));
+    ASSERT_OK(sstable::Table::Open(read_options, delta_file.get(), delta_size, delta));
+    // The index keys are separators shortened to the first byte that differs from the next block, so only part of
+    // each entry is a shared prefix. Expect at least 20% fewer bytes.
+    EXPECT_LT(delta->index_block_memory_usage() * 5, full->index_block_memory_usage() * 4);
+
+    // Every key present, plus a key in each gap and past both ends, which must all miss.
+    std::vector<std::string> keys;
+    for (int i = 0; i < N; i++) {
+        keys.push_back(key_of(i));
+        keys.push_back(fmt::format("shard07_rev{:08}_type_gamma_event_{:032X}", i / 10, i * 2 + 1));
+    }
+    keys.emplace_back("shard06");
+    keys.emplace_back("shard08");
+    std::sort(keys.begin(), keys.end());
+    std::vector<Slice> slices(keys.begin(), keys.end());
+    std::set<size_t> all;
+    for (size_t i = 0; i < keys.size(); i++) {
+        all.insert(i);
+    }
+    std::vector<std::string> full_values(keys.size());
+    std::vector<std::string> delta_values(keys.size());
+    sstable::ReadOptions ropts;
+    ASSERT_OK(full->MultiGet(ropts, slices.data(), all.begin(), all.end(), &full_values));
+    ASSERT_OK(delta->MultiGet(ropts, slices.data(), all.begin(), all.end(), &delta_values));
+    size_t found = 0;
+    for (size_t i = 0; i < keys.size(); i++) {
+        ASSERT_EQ(full_values[i], delta_values[i]) << keys[i];
+        found += !delta_values[i].empty();
+    }
+    ASSERT_EQ(N, found);
+
+    // Seek and a full scan go through the same index block.
+    std::unique_ptr<sstable::Iterator> iter(delta->NewIterator(ropts));
+    for (int i = 0; i < N; i += 997) {
+        iter->Seek(fmt::format("shard07_rev{:08}_type_gamma_event_{:032X}", i / 10, i * 2 - 1));
+        ASSERT_TRUE(iter->Valid());
+        ASSERT_EQ(key_of(i), iter->key().to_string());
+    }
+    int scanned = 0;
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+        ASSERT_EQ(key_of(scanned), iter->key().to_string());
+        scanned++;
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(N, scanned);
+}
+
+// The memtable flush and the tombstone writer follow pk_index_sstable_index_block_restart_interval.
+TEST_F(PersistentIndexSstableTest, test_index_block_restart_interval_config) {
+    const int N = 50000;
+    std::vector<std::string> keys;
+    phmap::btree_map<std::string, IndexValueWithVer, std::less<>> map;
+    for (int i = 0; i < N; i++) {
+        keys.push_back(fmt::format("shard07_rev{:08}_type_gamma_event_{:032X}", i / 10, i));
+        map.emplace(keys.back(), std::make_pair(100, IndexValue(i)));
+    }
+    std::vector<Slice> slices(keys.begin(), keys.end());
+    std::unique_ptr<Cache> cache(new_lru_cache(100));
+    int file_seq = 0;
+    auto index_block_bytes = [&](int restart_interval, bool tombstone) {
+        const int32_t old = config::pk_index_sstable_index_block_restart_interval;
+        config::pk_index_sstable_index_block_restart_interval = restart_interval;
+        DeferOp restore([&]() { config::pk_index_sstable_index_block_restart_interval = old; });
+        const std::string filename =
+                fmt::format("restart_config_{}_{}_{}.sst", restart_interval, tombstone, file_seq++);
+        ASSIGN_OR_ABORT(auto wf, fs::new_writable_file(lake::join_path(kTestDir, filename)));
+        uint64_t filesize = 0;
+        PersistentIndexSstableRangePB range_pb;
+        if (tombstone) {
+            CHECK_OK(PersistentIndexSstable::build_tombstone_sstable(slices.data(), slices.size(), 100, wf.get(),
+                                                                     &filesize, &range_pb));
+        } else {
+            CHECK_OK(PersistentIndexSstable::build_sstable(map, wf.get(), &filesize, &range_pb));
+        }
+        CHECK_OK(wf->close());
+        ASSIGN_OR_ABORT(auto rf, fs::new_random_access_file(lake::join_path(kTestDir, filename)));
+        PersistentIndexSstablePB sstable_pb;
+        sstable_pb.set_filename(filename);
+        sstable_pb.set_filesize(filesize);
+        sstable_pb.mutable_range()->CopyFrom(range_pb);
+        sstable_pb.mutable_fileset_id()->CopyFrom(UniqueId::gen_uid().to_proto());
+        auto sst = std::make_unique<PersistentIndexSstable>();
+        CHECK_OK(sst->init(std::move(rf), sstable_pb, cache.get()));
+        return sst->index_block_memory_usage();
+    };
+    EXPECT_LT(index_block_bytes(16, false) * 5, index_block_bytes(1, false) * 4);
+    EXPECT_LT(index_block_bytes(16, true) * 5, index_block_bytes(1, true) * 4);
+    // A value below 1 falls back to whole keys.
+    EXPECT_EQ(index_block_bytes(0, false), index_block_bytes(1, false));
+}
+
 TEST_F(PersistentIndexSstableTest, test_sample_data_keys_returns_complete_keys) {
     constexpr int kNumKeys = 10000;
     const std::string filename = "test_sample_data_keys.sst";

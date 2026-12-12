@@ -96,6 +96,11 @@ CONF_mInt64(pk_index_parallel_compaction_task_split_threshold_bytes, "33554432")
 // Default is 64MB.
 CONF_mInt64(pk_index_target_file_size, "67108864");
 
+// Restart interval of the index block of a new shared-data primary key index sstable. 1 stores every index key in
+// full; a larger value delta-encodes the keys that share a prefix with the previous one and shrinks the index block
+// that stays in memory. Readers of every version accept any value.
+CONF_mInt32(pk_index_sstable_index_block_restart_interval, "16");
+
 // Compaction score ratio for primary key index in shared-data mode.
 // E.g. if we have N fileset, the compaction score will be N * pk_index_compaction_score_ratio
 // Default is 1.5.

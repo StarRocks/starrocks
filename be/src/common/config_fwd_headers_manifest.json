@@ -855,6 +855,7 @@
         "pk_index_parallel_compaction_threadpool_size",
         "pk_index_parallel_compaction_task_split_threshold_bytes",
         "pk_index_target_file_size",
+        "pk_index_sstable_index_block_restart_interval",
         "pk_index_compaction_score_ratio",
         "pk_index_early_sst_compaction_threshold",
         "pk_index_parallel_execution_min_rows",
