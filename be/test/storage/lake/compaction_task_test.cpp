@@ -25,10 +25,12 @@
 #include "column/schema.h"
 #include "common/config.h"
 #include "common/logging.h"
+#include "fs/fs_util.h"
 #include "runtime/exec_env.h"
 #include "storage/chunk_helper.h"
 #include "storage/lake/compaction_test_utils.h"
 #include "storage/lake/delta_writer.h"
+#include "storage/lake/filenames.h"
 #include "storage/lake/horizontal_compaction_task.h"
 #include "storage/lake/tablet_manager.h"
 #include "storage/lake/tablet_reader.h"
@@ -190,6 +192,129 @@ TEST_P(LakeDuplicateKeyCompactionTest, test1) {
         ASSERT_EQ(1, new_tablet_metadata->cumulative_point());
     }
     ASSERT_EQ(1, new_tablet_metadata->rowsets_size());
+}
+
+// A compaction whose input rowsets were all replaced before it publishes, as a full replication from a shared-nothing
+// cluster does, publishes as a no-op and its output files are deleted.
+TEST_P(LakeDuplicateKeyCompactionTest, test_publish_compaction_with_replaced_inputs) {
+    auto chunk0 = generate_data(kChunkSize);
+    auto indexes = std::vector<uint32_t>(kChunkSize);
+    for (int i = 0; i < kChunkSize; i++) {
+        indexes[i] = i;
+    }
+
+    auto version = 1;
+    auto tablet_id = _tablet_metadata->id();
+    for (int i = 0; i < 3; i++) {
+        auto txn_id = next_id();
+        ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
+                                                   .set_tablet_manager(_tablet_mgr.get())
+                                                   .set_tablet_id(tablet_id)
+                                                   .set_txn_id(txn_id)
+                                                   .set_partition_id(_partition_id)
+                                                   .set_mem_tracker(_mem_tracker.get())
+                                                   .set_schema_id(_tablet_schema->id())
+                                                   .set_profile(&_dummy_runtime_profile)
+                                                   .build());
+        ASSERT_OK(delta_writer->open());
+        ASSERT_OK(delta_writer->write(chunk0, indexes.data(), indexes.size()));
+        ASSERT_OK(delta_writer->finish_with_txnlog());
+        delta_writer->close();
+        ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
+        version++;
+    }
+    ASSIGN_OR_ABORT(auto input_metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+
+    // Two compactions over the same inputs. The first one replaces them.
+    auto txn_id1 = next_id();
+    auto txn_id2 = next_id();
+    for (auto txn_id : {txn_id1, txn_id2}) {
+        auto task_context = std::make_unique<CompactionTaskContext>(txn_id, tablet_id, version, false, false, nullptr);
+        ASSIGN_OR_ABORT(auto task, _tablet_mgr->compact(task_context.get()));
+        ASSERT_OK(task->execute(CompactionTask::kNoCancelFn));
+    }
+    ASSIGN_OR_ABORT(auto metadata1, publish_single_version(tablet_id, version + 1, txn_id1));
+    version++;
+    ASSERT_EQ(1, metadata1->rowsets_size());
+
+    ASSIGN_OR_ABORT(auto txn_log2, _tablet_mgr->get_txn_log(tablet_id, txn_id2));
+    ASSIGN_OR_ABORT(auto metadata2, publish_single_version(tablet_id, version + 1, txn_id2));
+    version++;
+    ASSERT_EQ(1, metadata2->rowsets_size());
+    ASSERT_EQ(metadata1->rowsets(0).id(), metadata2->rowsets(0).id());
+    ASSERT_EQ(metadata1->cumulative_point(), metadata2->cumulative_point());
+    ASSERT_EQ(kChunkSize * 3, read(version));
+
+    // So does a parallel compaction over the same inputs.
+    auto txn_id3 = next_id();
+    auto txn_log3 = std::make_shared<TxnLog>();
+    txn_log3->set_tablet_id(tablet_id);
+    txn_log3->set_txn_id(txn_id3);
+    auto* subtask = txn_log3->mutable_op_parallel_compaction()->add_subtask_compactions();
+    for (const auto& rowset : input_metadata->rowsets()) {
+        subtask->add_input_rowsets(rowset.id());
+    }
+    subtask->mutable_output_rowset()->add_segment_metas()->set_filename(gen_segment_filename(txn_id3));
+    auto output3 = _tablet_mgr->segment_location(tablet_id, subtask->output_rowset().segment_metas(0).filename());
+    {
+        ASSIGN_OR_ABORT(auto file, fs::new_writable_file(output3));
+        ASSERT_OK(file->append("x"));
+        ASSERT_OK(file->close());
+    }
+    ASSERT_OK(_tablet_mgr->put_txn_log(txn_log3));
+    ASSIGN_OR_ABORT(auto metadata3, publish_single_version(tablet_id, version + 1, txn_id3));
+    version++;
+    ASSERT_EQ(1, metadata3->rowsets_size());
+    ASSERT_EQ(metadata1->rowsets(0).id(), metadata3->rowsets(0).id());
+    ASSERT_EQ(metadata1->cumulative_point(), metadata3->cumulative_point());
+    ASSERT_EQ(kChunkSize * 3, read(version));
+
+    // A parallel compaction with one subtask over live inputs is not dropped: it fails as before and keeps its outputs.
+    auto txn_id4 = next_id();
+    auto txn_log4 = std::make_shared<TxnLog>();
+    txn_log4->set_tablet_id(tablet_id);
+    txn_log4->set_txn_id(txn_id4);
+    std::vector<std::string> outputs4;
+    for (const auto* metadata : {input_metadata.get(), metadata3.get()}) {
+        auto* subtask4 = txn_log4->mutable_op_parallel_compaction()->add_subtask_compactions();
+        for (const auto& rowset : metadata->rowsets()) {
+            subtask4->add_input_rowsets(rowset.id());
+        }
+        subtask4->mutable_output_rowset()->add_segment_metas()->set_filename(gen_segment_filename(txn_id4));
+        outputs4.push_back(
+                _tablet_mgr->segment_location(tablet_id, subtask4->output_rowset().segment_metas(0).filename()));
+        ASSIGN_OR_ABORT(auto file, fs::new_writable_file(outputs4.back()));
+        ASSERT_OK(file->append("x"));
+        ASSERT_OK(file->close());
+    }
+    ASSERT_OK(_tablet_mgr->put_txn_log(txn_log4));
+    ASSERT_FALSE(publish_single_version(tablet_id, version + 1, txn_id4).ok());
+
+    // With no rowset left, a compaction over the consumed inputs publishes as a no-op too.
+    auto txn_id5 = next_id();
+    auto txn_id6 = next_id();
+    for (auto txn_id : {txn_id5, txn_id6}) {
+        auto txn_log = std::make_shared<TxnLog>();
+        txn_log->set_tablet_id(tablet_id);
+        txn_log->set_txn_id(txn_id);
+        txn_log->mutable_op_compaction()->add_input_rowsets(metadata3->rowsets(0).id());
+        ASSERT_OK(_tablet_mgr->put_txn_log(txn_log));
+    }
+    ASSIGN_OR_ABORT(auto metadata5, publish_single_version(tablet_id, version + 1, txn_id5));
+    version++;
+    ASSERT_EQ(0, metadata5->rowsets_size());
+    ASSIGN_OR_ABORT(auto metadata6, publish_single_version(tablet_id, version + 1, txn_id6));
+    version++;
+    ASSERT_EQ(0, metadata6->rowsets_size());
+
+    ExecEnv::GetInstance()->delete_file_thread_pool()->wait();
+    for (const auto& segment : txn_log2->op_compaction().output_rowset().segment_metas()) {
+        EXPECT_FALSE(fs::path_exist(_tablet_mgr->segment_location(tablet_id, segment.filename())));
+    }
+    EXPECT_FALSE(fs::path_exist(output3));
+    for (const auto& path : outputs4) {
+        EXPECT_TRUE(fs::path_exist(path)) << path;
+    }
 }
 
 TEST_P(LakeDuplicateKeyCompactionTest, test_skip_write_txnlog) {
