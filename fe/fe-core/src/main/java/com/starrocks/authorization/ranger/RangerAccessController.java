@@ -190,7 +190,7 @@ public abstract class RangerAccessController extends ExternalAccessController im
                                    RangerAccessResultProcessor auditHandler) {
         RangerStarRocksAccessRequest request = RangerStarRocksAccessRequest.createAccessRequest(
                 resource, context.getCurrentUserIdentity(), context.getGroups(),
-                PrivilegeType.SELECT.name().toLowerCase(ENGLISH));
+                PrivilegeType.SELECT.name().toLowerCase(ENGLISH), rangerPlugin.getClusterName());
 
         RangerAccessResult result = rangerPlugin.evalDataMaskPolicies(request, auditHandler);
         if (result != null && result.isMaskEnabled()) {
@@ -233,7 +233,7 @@ public abstract class RangerAccessController extends ExternalAccessController im
                                RangerAccessResultProcessor auditHandler) {
         RangerStarRocksAccessRequest request = RangerStarRocksAccessRequest.createAccessRequest(
                 resource, context.getCurrentUserIdentity(), context.getGroups(),
-                PrivilegeType.SELECT.name().toLowerCase(ENGLISH));
+                PrivilegeType.SELECT.name().toLowerCase(ENGLISH), rangerPlugin.getClusterName());
         RangerAccessResult result = rangerPlugin.evalRowFilterPolicies(request, auditHandler);
         if (result != null && result.isRowFilterEnabled()) {
             return SqlParser.parseSqlToExpr(result.getFilterExpr(), context.getSessionVariable().getSqlMode());
@@ -257,7 +257,8 @@ public abstract class RangerAccessController extends ExternalAccessController im
         }
 
         RangerStarRocksAccessRequest request =
-                RangerStarRocksAccessRequest.createAccessRequest(resource, user, groups, accessType);
+                RangerStarRocksAccessRequest.createAccessRequest(resource, user, groups, accessType,
+                        rangerPlugin.getClusterName());
         RangerAccessResult result = rangerPlugin.isAccessAllowed(request);
         if (result == null || !result.getIsAllowed()) {
             throw new AccessDeniedException();
