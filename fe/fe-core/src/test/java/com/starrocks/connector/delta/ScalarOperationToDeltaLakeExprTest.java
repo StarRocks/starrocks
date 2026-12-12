@@ -856,4 +856,103 @@ public class ScalarOperationToDeltaLakeExprTest {
             ConnectContext.remove();
         }
     }
+
+    private static Predicate convertInZone(String timeZone, ScalarOperator operator,
+                                           ScalarOperationToDeltaLakeExpr.DeltaLakeContext context) {
+        ConnectContext ctx = new ConnectContext();
+        ctx.getSessionVariable().setTimeZone(timeZone);
+        ctx.setThreadLocalInfo();
+        try {
+            return new ScalarOperationToDeltaLakeExpr().convert(new ArrayList<>(List.of(operator)), context);
+        } finally {
+            ConnectContext.remove();
+        }
+    }
+
+    private static Literal micros(LocalDateTime value, ZoneId zone) {
+        return Literal.ofTimestamp(value.atZone(zone).toEpochSecond() * 1000 * 1000);
+    }
+
+    // A TIMESTAMP partition value in the ISO-8601 form is an instant shown in the session zone, one in the standard
+    // form a wall clock that the kernel reads as UTC: outside UTC the filter is pushed so that it holds for both.
+    @Test
+    public void testTimestampPartitionFilterHoldsForBothEncodingsOutsideUtc() {
+        ScalarOperationToDeltaLakeExpr.DeltaLakeContext context =
+                new ScalarOperationToDeltaLakeExpr.DeltaLakeContext(schema, partitionColumns);
+        LocalDateTime value = LocalDateTime.of(2024, 3, 31, 9, 30);
+        Literal wallClock = micros(value, ZoneOffset.UTC);
+        Literal shanghai = micros(value, ZoneId.of("Asia/Shanghai"));
+        Literal newYork = micros(value, ZoneId.of("America/New_York"));
+        ConstantOperator literal = ConstantOperator.createDatetime(value);
+
+        ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, cTimestampCol, literal);
+        Predicate both = new Or(new Predicate("=", cDeltaTimestampCol, wallClock),
+                new Predicate("=", cDeltaTimestampCol, shanghai));
+        Assertions.assertEquals(both.toString(), convertInZone("Asia/Shanghai", eq, context).toString());
+        // East of UTC the instant is earlier than the UTC wall clock: < takes the later one, > the earlier one.
+        Assertions.assertEquals(new Predicate("<", cDeltaTimestampCol, wallClock).toString(), convertInZone(
+                "Asia/Shanghai", new BinaryPredicateOperator(BinaryType.LT, cTimestampCol, literal), context).toString());
+        Assertions.assertEquals(new Predicate(">=", cDeltaTimestampCol, shanghai).toString(), convertInZone(
+                "Asia/Shanghai", new BinaryPredicateOperator(BinaryType.GE, cTimestampCol, literal), context).toString());
+        // West of UTC it is the other way round.
+        Assertions.assertEquals(new Predicate("<=", cDeltaTimestampCol, newYork).toString(), convertInZone(
+                "America/New_York", new BinaryPredicateOperator(BinaryType.LE, cTimestampCol, literal), context)
+                .toString());
+        Assertions.assertEquals(new Predicate(">", cDeltaTimestampCol, wallClock).toString(), convertInZone(
+                "America/New_York", new BinaryPredicateOperator(BinaryType.GT, cTimestampCol, literal), context)
+                .toString());
+        // In UTC both readings are the same.
+        for (String utc : List.of("UTC", "Etc/UTC", "GMT")) {
+            Assertions.assertEquals(new Predicate("=", cDeltaTimestampCol, wallClock).toString(),
+                    convertInZone(utc, eq, context).toString(), utc);
+        }
+
+        // IN: each value in both readings
+        ScalarOperator in = new InPredicateOperator(false, cTimestampCol, literal,
+                ConstantOperator.createDatetime(value.plusHours(1)));
+        Predicate bothLater = new Or(new Predicate("=", cDeltaTimestampCol, micros(value.plusHours(1), ZoneOffset.UTC)),
+                new Predicate("=", cDeltaTimestampCol, micros(value.plusHours(1), ZoneId.of("Asia/Shanghai"))));
+        Assertions.assertEquals(new Or(both, bothLater).toString(),
+                convertInZone("Asia/Shanghai", in, context).toString());
+
+        // <> and anything under NOT would exclude rows that match in the other reading, so they are not pushed down;
+        // AND keeps the both-readings filter.
+        ScalarOperator onData = new BinaryPredicateOperator(BinaryType.EQ, cIntCol, ConstantOperator.createInt(1));
+        for (ScalarOperator notPushed : List.of(
+                new BinaryPredicateOperator(BinaryType.NE, cTimestampCol, literal),
+                new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.NOT, eq),
+                new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.NOT, in))) {
+            Assertions.assertEquals(AlwaysTrue.ALWAYS_TRUE.toString(),
+                    convertInZone("Asia/Shanghai", notPushed, context).toString(), notPushed.toString());
+        }
+        Assertions.assertEquals(new And(both, new Predicate("=", cDeltaIntCol, Literal.ofInt(1))).toString(),
+                convertInZone("Asia/Shanghai",
+                        new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.AND, eq, onData), context)
+                        .toString());
+
+        // A wall time repeated or skipped by DST names no single instant, so it is not pushed down.
+        for (LocalDateTime dst : List.of(LocalDateTime.of(2024, 10, 27, 1, 30), LocalDateTime.of(2024, 3, 31, 1, 30))) {
+            for (BinaryType op : List.of(BinaryType.EQ, BinaryType.LT, BinaryType.GT)) {
+                Assertions.assertEquals(AlwaysTrue.ALWAYS_TRUE.toString(), convertInZone("Europe/London",
+                        new BinaryPredicateOperator(op, cTimestampCol, ConstantOperator.createDatetime(dst)), context)
+                        .toString(), dst + " " + op);
+            }
+        }
+        // IS NULL holds for both encodings alike
+        Assertions.assertEquals(new Predicate("IS_NULL", cDeltaTimestampCol).toString(),
+                convertInZone("Asia/Shanghai", new IsNullPredicateOperator(cTimestampCol), context).toString());
+    }
+
+    @Test
+    public void testTimestampNtzPartitionFilterIsAWallClockOutsideUtc() {
+        // TIMESTAMP_NTZ partition values are never instants
+        ScalarOperationToDeltaLakeExpr.DeltaLakeContext context =
+                new ScalarOperationToDeltaLakeExpr.DeltaLakeContext(schema, Set.of("c_timestamp_ntz"));
+        LocalDateTime value = LocalDateTime.of(2024, 3, 31, 9, 30);
+        ScalarOperator onNtz = new BinaryPredicateOperator(BinaryType.EQ, cTimestampNTZCol,
+                ConstantOperator.createDatetime(value));
+        long utcMicros = value.atZone(ZoneOffset.UTC).toEpochSecond() * 1000 * 1000;
+        Assertions.assertEquals(new Predicate("=", cDeltaTimestampNTZCol, Literal.ofTimestampNtz(utcMicros)).toString(),
+                convertInZone("Asia/Shanghai", onNtz, context).toString());
+    }
 }

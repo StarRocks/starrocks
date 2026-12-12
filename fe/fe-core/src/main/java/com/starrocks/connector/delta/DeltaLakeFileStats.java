@@ -24,6 +24,7 @@ import io.delta.kernel.types.StringType;
 import io.delta.kernel.types.StructField;
 import io.delta.kernel.types.StructType;
 
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -218,7 +219,7 @@ public class DeltaLakeFileStats {
                                       Predicate<Integer> predicate) {
         for (String col : partitionPrimitiveColumns) {
             String newValue = newStat.get(col);
-            if (newValue == null) {
+            if (isNullPartitionValue(newValue)) {
                 continue;
             }
 
@@ -281,10 +282,22 @@ public class DeltaLakeFileStats {
 
     private void updatePartitionNullCount(Map<String, String> partitionValues, long numRecords) {
         for (String col : partitionPrimitiveColumns) {
-            if (partitionValues.containsKey(col) && partitionValues.get(col) == null) {
+            if (partitionValues.containsKey(col) && isNullPartitionValue(partitionValues.get(col))) {
                 nullCounts.merge(col, (double) numRecords, DeltaLakeFileStats::sumNullCount);
             }
         }
+    }
+
+    // The Delta protocol writes a NULL partition value as null or "".
+    private static boolean isNullPartitionValue(String value) {
+        return value == null || value.isEmpty();
+    }
+
+    // A TIMESTAMP partition value in the standard form is a wall clock, which Delta Kernel reads as UTC; one in the
+    // ISO-8601 form (...T...Z) is an instant.
+    private static double parseTimestampPartitionValue(String str) {
+        Instant instant = DeltaScanFiles.parseInstant(str);
+        return instant != null ? instant.getEpochSecond() : parseDate(str);
     }
 
     private static double parseTimestampWithAtZone(String str) {
@@ -341,8 +354,9 @@ public class DeltaLakeFileStats {
             case DOUBLE:
             case DECIMAL:
                 return Double.parseDouble(value);
-            case DATE:
             case TIMESTAMP:
+                return parseTimestampPartitionValue(value);
+            case DATE:
             case TIMESTAMP_NTZ:
                 return parseDate(value);
             default:
