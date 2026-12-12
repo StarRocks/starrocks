@@ -1520,7 +1520,8 @@ TEST_F(BuiltinInvertedIndexTest, test_wildcard_long_keywords) {
             std::unique_ptr<InvertedIndexIterator> iter_guard(iter);
             roaring::Roaring bitmap;
             Slice query(pattern);
-            ASSERT_OK(iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_WILDCARD_QUERY, &bitmap));
+            ASSERT_OK(iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_WILDCARD_QUERY,
+                                                     &bitmap));
             ASSERT_EQ(like_rows(rows, pattern), bitmap) << pattern.substr(0, 40) << ", gram_num " << gram_num;
         }
     }
