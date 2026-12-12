@@ -157,6 +157,8 @@ struct TCreateTabletReq {
     25: optional Descriptors.TFlatJsonConfig flat_json_config;
     26: optional TCompactionStrategy compaction_strategy;
     27: optional Types.TTabletRange range;
+    // Id 29 is occupied by a downstream distribution.
+    30: optional bool enable_primary_index_memory_saving;
 
     // New fields should be added above this comment.
     // NOTE: If you add a new field here that ends up in tablet metadata,
@@ -575,7 +577,8 @@ enum TTabletMetaType {
     BASE_COMPACTION_FORBIDDEN_TIME_RANGES = 12,
     FLAT_JSON_CONFIG = 13,
     ENABLE_FILE_BUNDLING = 14,
-    COMPACTION_STRATEGY = 15
+    COMPACTION_STRATEGY = 15,
+    ENABLE_PRIMARY_INDEX_MEMORY_SAVING = 16
 }
 
 // Extension point for TTabletMetaInfo. DO NOT MODIFY: do not add fields here,
@@ -604,6 +607,8 @@ struct TTabletMetaInfo {
     14: optional TCompactionStrategy compaction_strategy;
     15: optional Types.TTabletRange tablet_range;
     16: optional TTabletMetaInfoExt ext;
+    // Id 17 is occupied by a downstream distribution.
+    18: optional bool enable_primary_index_memory_saving;
 }
 
 struct TUpdateTabletMetaInfoReq {

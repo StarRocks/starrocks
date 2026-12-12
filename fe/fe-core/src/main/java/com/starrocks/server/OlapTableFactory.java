@@ -456,6 +456,14 @@ public class OlapTableFactory implements AbstractTableFactory {
             }
 
             try {
+                if (PropertyAnalyzer.analyzeEnablePrimaryIndexMemorySaving(properties, table)) {
+                    table.setEnablePrimaryIndexMemorySaving(true);
+                }
+            } catch (AnalysisException e) {
+                throw new DdlException(e.getMessage());
+            }
+
+            try {
                 table.setPrimaryIndexCacheExpireSec(PropertyAnalyzer.analyzePrimaryIndexCacheExpireSecProp(properties,
                         PropertyAnalyzer.PROPERTIES_PRIMARY_INDEX_CACHE_EXPIRE_SEC, 0));
             } catch (AnalysisException e) {

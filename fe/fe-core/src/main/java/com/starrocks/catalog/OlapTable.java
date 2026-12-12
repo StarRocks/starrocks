@@ -2604,6 +2604,16 @@ public class OlapTable extends Table {
         tableProperty.buildCompactionStrategy();
     }
 
+    public boolean enablePrimaryIndexMemorySaving() {
+        return tableProperty.enablePrimaryIndexMemorySaving();
+    }
+
+    public void setEnablePrimaryIndexMemorySaving(boolean enable) {
+        tableProperty.modifyTableProperties(PropertyAnalyzer.PROPERTIES_ENABLE_PRIMARY_INDEX_MEMORY_SAVING,
+                Boolean.toString(enable));
+        tableProperty.buildEnablePrimaryIndexMemorySaving();
+    }
+
     public int getLakeCompactionMaxParallel() {
         return tableProperty.getLakeCompactionMaxParallel();
     }
@@ -3688,6 +3698,10 @@ public class OlapTable extends Table {
         if (getCompactionStrategy() != TCompactionStrategy.DEFAULT) {
             properties.put(PropertyAnalyzer.PROPERTIES_COMPACTION_STRATEGY,
                     TableProperty.compactionStrategyToString(getCompactionStrategy()));
+        }
+
+        if (enablePrimaryIndexMemorySaving()) {
+            properties.put(PropertyAnalyzer.PROPERTIES_ENABLE_PRIMARY_INDEX_MEMORY_SAVING, "true");
         }
 
         if (isCloudNativeTable()) {

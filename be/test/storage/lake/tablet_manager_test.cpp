@@ -1225,6 +1225,23 @@ TEST_F(LakeTabletManagerTest, create_tablet_with_compaction_strategy) {
     EXPECT_EQ(CompactionStrategyPB::REAL_TIME, metadata->compaction_strategy());
 }
 
+TEST_F(LakeTabletManagerTest, create_tablet_with_primary_index_memory_saving) {
+    auto tablet_id = next_id();
+    TCreateTabletReq req;
+    req.tablet_id = tablet_id;
+    req.__set_version(1);
+    req.__set_version_hash(0);
+    req.tablet_schema.__set_id(next_id());
+    req.tablet_schema.__set_schema_hash(270068375);
+    req.tablet_schema.__set_short_key_column_count(2);
+    req.tablet_schema.__set_keys_type(TKeysType::DUP_KEYS);
+    req.__set_enable_primary_index_memory_saving(true);
+    EXPECT_OK(_tablet_manager->create_tablet(req));
+    ASSIGN_OR_ABORT(auto tablet, _tablet_manager->get_tablet(tablet_id));
+    ASSIGN_OR_ABORT(auto metadata, tablet.get_metadata(1));
+    EXPECT_TRUE(metadata->enable_primary_index_memory_saving());
+}
+
 TEST_F(LakeTabletManagerTest, create_tablet_with_range) {
     auto fs = FileSystem::Default();
     auto tablet_id = next_id();

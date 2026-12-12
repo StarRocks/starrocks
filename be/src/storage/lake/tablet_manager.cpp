@@ -338,6 +338,10 @@ Status TabletManager::create_tablet(const TCreateTabletReq& req) {
         tablet_metadata_pb->set_compaction_strategy(CompactionStrategyPB::DEFAULT);
     }
 
+    if (req.__isset.enable_primary_index_memory_saving) {
+        tablet_metadata_pb->set_enable_primary_index_memory_saving(req.enable_primary_index_memory_saving);
+    }
+
     auto compress_type = req.__isset.compression_type ? req.compression_type : TCompressionType::LZ4_FRAME;
     RETURN_IF_ERROR(
             convert_t_schema_to_pb_schema(req.tablet_schema, compress_type, tablet_metadata_pb->mutable_schema()));
@@ -515,6 +519,10 @@ StatusOr<TabletMetadataPtr> TabletManager::build_initial_metadata(int64_t tablet
         }
     } else {
         metadata->set_compaction_strategy(CompactionStrategyPB::DEFAULT);
+    }
+
+    if (meta.__isset.enable_primary_index_memory_saving) {
+        metadata->set_enable_primary_index_memory_saving(meta.enable_primary_index_memory_saving);
     }
 
     return metadata;

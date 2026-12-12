@@ -693,6 +693,7 @@ public class LakeTableSchemaChangeJob extends LakeTableSchemaChangeJobBase {
                                 .setEnableTabletCreationOptimization(false)
                                 .setGtid(gtid)
                                 .setCompactionStrategy(table.getCompactionStrategy())
+                                .setEnablePrimaryIndexMemorySaving(table.enablePrimaryIndexMemorySaving())
                                 .setRange(table.isRangeDistribution() ? shadowTablet.getRange() : null)
                                 .build();
                         // For each partition, the schema file is created only when the first Tablet is created

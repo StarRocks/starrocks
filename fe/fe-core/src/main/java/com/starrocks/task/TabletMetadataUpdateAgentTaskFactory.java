@@ -83,6 +83,13 @@ public class TabletMetadataUpdateAgentTaskFactory {
         return new UpdateCompactionStrategyTask(backendId, tablets, compactionStrategy);
     }
 
+    public static TabletMetadataUpdateAgentTask createUpdatePrimaryIndexMemorySavingTask(long backendId,
+                                                                                         Set<Long> tablets,
+                                                                                         boolean enable) {
+        requireNonNull(tablets, "tablets is null");
+        return new UpdatePrimaryIndexMemorySavingTask(backendId, tablets, enable);
+    }
+
     public static TabletMetadataUpdateAgentTask createEnablePersistentIndexUpdateTask(long backend,
                                                                                       List<Pair<Long, Boolean>> valueList) {
         return new UpdateEnablePersistentIndexTask(backend, requireNonNull(valueList, "valueList is null"));
@@ -308,6 +315,35 @@ public class TabletMetadataUpdateAgentTaskFactory {
                     throw new IllegalArgumentException("Unknown compaction strategy: " + compactionStrategy);
                 }
                 metaInfo.setMeta_type(TTabletMetaType.COMPACTION_STRATEGY);
+                metaInfos.add(metaInfo);
+            }
+            return metaInfos;
+        }
+    }
+
+    private static class UpdatePrimaryIndexMemorySavingTask extends TabletMetadataUpdateAgentTask {
+        private final Set<Long> tablets;
+        private final boolean enable;
+
+        private UpdatePrimaryIndexMemorySavingTask(long backendId, Set<Long> tablets, boolean enable) {
+            super(backendId, tablets.hashCode());
+            this.tablets = tablets;
+            this.enable = enable;
+        }
+
+        @Override
+        public Set<Long> getTablets() {
+            return tablets;
+        }
+
+        @Override
+        public List<TTabletMetaInfo> getTTabletMetaInfoList() {
+            List<TTabletMetaInfo> metaInfos = Lists.newArrayList();
+            for (Long tabletId : tablets) {
+                TTabletMetaInfo metaInfo = new TTabletMetaInfo();
+                metaInfo.setTablet_id(tabletId);
+                metaInfo.setEnable_primary_index_memory_saving(enable);
+                metaInfo.setMeta_type(TTabletMetaType.ENABLE_PRIMARY_INDEX_MEMORY_SAVING);
                 metaInfos.add(metaInfo);
             }
             return metaInfos;

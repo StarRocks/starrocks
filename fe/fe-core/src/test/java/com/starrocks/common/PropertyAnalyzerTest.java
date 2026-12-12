@@ -40,12 +40,14 @@ import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.DataProperty;
+import com.starrocks.catalog.OlapTable;
 import com.starrocks.common.util.DateUtils;
 import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.common.util.TimeUtils;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.RunMode;
 import com.starrocks.sql.ast.AggregateType;
+import com.starrocks.sql.ast.KeysType;
 import com.starrocks.sql.ast.expression.DateLiteral;
 import com.starrocks.thrift.TCompactionStrategy;
 import com.starrocks.thrift.TCompressionType;
@@ -61,6 +63,7 @@ import mockit.Mock;
 import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import java.text.SimpleDateFormat;
 import java.util.HashMap;
@@ -470,5 +473,40 @@ public class PropertyAnalyzerTest {
         } catch (AnalysisException e) {
             Assertions.assertTrue(e.getMessage().contains("Invalid compaction strategy: BATCH"));
         }
+    }
+
+    @Test
+    public void testAnalyzeEnablePrimaryIndexMemorySaving() throws AnalysisException {
+        OlapTable lakePk = mockTable(true, KeysType.PRIMARY_KEYS);
+        Assertions.assertFalse(PropertyAnalyzer.analyzeEnablePrimaryIndexMemorySaving(new HashMap<>(), lakePk));
+        Assertions.assertFalse(PropertyAnalyzer.analyzeEnablePrimaryIndexMemorySaving(null, lakePk));
+
+        Map<String, String> properties = new HashMap<>();
+        properties.put(PropertyAnalyzer.PROPERTIES_ENABLE_PRIMARY_INDEX_MEMORY_SAVING, "TRUE");
+        Assertions.assertTrue(PropertyAnalyzer.analyzeEnablePrimaryIndexMemorySaving(properties, lakePk));
+        // Consumed, so CREATE TABLE does not report it as unknown.
+        Assertions.assertTrue(properties.isEmpty());
+
+        properties.put(PropertyAnalyzer.PROPERTIES_ENABLE_PRIMARY_INDEX_MEMORY_SAVING, "false");
+        Assertions.assertFalse(PropertyAnalyzer.analyzeEnablePrimaryIndexMemorySaving(properties, lakePk));
+
+        properties.put(PropertyAnalyzer.PROPERTIES_ENABLE_PRIMARY_INDEX_MEMORY_SAVING, "yes");
+        ExceptionChecker.expectThrowsWithMsg(AnalysisException.class, "must be bool type",
+                () -> PropertyAnalyzer.analyzeEnablePrimaryIndexMemorySaving(properties, lakePk));
+
+        for (OlapTable table : List.of(mockTable(false, KeysType.PRIMARY_KEYS), mockTable(true, KeysType.DUP_KEYS))) {
+            Map<String, String> props = new HashMap<>();
+            props.put(PropertyAnalyzer.PROPERTIES_ENABLE_PRIMARY_INDEX_MEMORY_SAVING, "true");
+            ExceptionChecker.expectThrowsWithMsg(AnalysisException.class,
+                    "can only be set for shared-data primary key tables",
+                    () -> PropertyAnalyzer.analyzeEnablePrimaryIndexMemorySaving(props, table));
+        }
+    }
+
+    private static OlapTable mockTable(boolean cloudNative, KeysType keysType) {
+        OlapTable table = Mockito.mock(OlapTable.class);
+        Mockito.when(table.isCloudNativeTable()).thenReturn(cloudNative);
+        Mockito.when(table.getKeysType()).thenReturn(keysType);
+        return table;
     }
 }

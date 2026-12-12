@@ -799,6 +799,7 @@ public abstract class LakeOnlineRewriteJobBase
                         .setEnableTabletCreationOptimization(false)
                         .setGtid(gtid)
                         .setCompactionStrategy(table.getCompactionStrategy())
+                        .setEnablePrimaryIndexMemorySaving(table.enablePrimaryIndexMemorySaving())
                         .setRange(shadowTablet.getRange())
                         .build();
                 createSchemaFile = false;

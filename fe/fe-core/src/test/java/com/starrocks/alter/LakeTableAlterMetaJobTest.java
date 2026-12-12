@@ -26,6 +26,7 @@ import com.starrocks.catalog.MvId;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PhysicalPartition;
+import com.starrocks.catalog.TableProperty;
 import com.starrocks.catalog.Tablet;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
@@ -51,6 +52,7 @@ import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.LocalMetastore;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
+import com.starrocks.sql.analyzer.AstToStringBuilder;
 import com.starrocks.sql.ast.AlterTableStmt;
 import com.starrocks.sql.ast.CreateDbStmt;
 import com.starrocks.sql.ast.CreateTableStmt;
@@ -59,6 +61,7 @@ import com.starrocks.task.TabletMetadataUpdateAgentTask;
 import com.starrocks.task.TabletMetadataUpdateAgentTaskFactory;
 import com.starrocks.thrift.TCompactionStrategy;
 import com.starrocks.thrift.TPersistentIndexType;
+import com.starrocks.thrift.TTabletMetaInfo;
 import com.starrocks.thrift.TTabletMetaType;
 import com.starrocks.thrift.TTabletType;
 import com.starrocks.thrift.TUpdateTabletMetaInfoReq;
@@ -1103,6 +1106,89 @@ public class LakeTableAlterMetaJobTest {
             Thread.sleep(100);
         }
         Assertions.assertEquals(table2.getCompactionStrategy(), TCompactionStrategy.DEFAULT);
+    }
+
+    private static String showCreateTable(OlapTable table) {
+        List<String> ddl = new ArrayList<>();
+        AstToStringBuilder.getDdlStmt(table, ddl, null, null, false, true /* hide password */);
+        return ddl.get(0);
+    }
+
+    private static void runToFinished(AlterJobV2 job) throws Exception {
+        job.runPendingJob();
+        Assertions.assertEquals(AlterJobV2.JobState.RUNNING, job.getJobState());
+        job.runRunningJob();
+        Assertions.assertEquals(AlterJobV2.JobState.FINISHED_REWRITING, job.getJobState());
+        while (job.getJobState() != AlterJobV2.JobState.FINISHED) {
+            job.runFinishedRewritingJob();
+            Thread.sleep(100);
+        }
+    }
+
+    @Test
+    public void testPrimaryIndexMemorySaving() throws Exception {
+        String printed = "\"" + PropertyAnalyzer.PROPERTIES_ENABLE_PRIMARY_INDEX_MEMORY_SAVING + "\" = \"true\"";
+
+        // Only shared-data primary key tables accept it.
+        ExceptionChecker.expectThrowsWithMsg(DdlException.class, "can only be set for shared-data primary key tables",
+                () -> createTable(connectContext,
+                        "CREATE TABLE ms_dup(c0 INT) DUPLICATE KEY(c0) DISTRIBUTED BY HASH(c0) BUCKETS 1 " +
+                                "PROPERTIES('enable_primary_index_memory_saving'='true')"));
+        LakeTable dupTable = createTable(connectContext,
+                "CREATE TABLE ms_dup(c0 INT) DUPLICATE KEY(c0) DISTRIBUTED BY HASH(c0) BUCKETS 1");
+        ExceptionChecker.expectThrowsWithMsg(Exception.class, "can only be set for shared-data primary key tables",
+                () -> UtFrameUtils.parseStmtWithNewParser(
+                        "alter table test.ms_dup set ('enable_primary_index_memory_saving'='true')", connectContext));
+        Assertions.assertFalse(dupTable.enablePrimaryIndexMemorySaving());
+
+        // CREATE TABLE sets it, and SHOW CREATE TABLE prints it.
+        LakeTable created = createTable(connectContext,
+                "CREATE TABLE ms_on(c0 INT) PRIMARY KEY(c0) DISTRIBUTED BY HASH(c0) BUCKETS 1 " +
+                        "PROPERTIES('enable_primary_index_memory_saving'='true')");
+        Assertions.assertTrue(created.enablePrimaryIndexMemorySaving());
+        Assertions.assertTrue(showCreateTable(created).contains(printed));
+
+        // Off by default, and not printed then.
+        LakeTable table2 = createTable(connectContext,
+                "CREATE TABLE ms_off(c0 INT) PRIMARY KEY(c0) DISTRIBUTED BY HASH(c0) BUCKETS 1");
+        Assertions.assertFalse(table2.enablePrimaryIndexMemorySaving());
+        Assertions.assertFalse(showCreateTable(table2).contains(PropertyAnalyzer.PROPERTIES_ENABLE_PRIMARY_INDEX_MEMORY_SAVING));
+
+        // Setting the current value creates no job.
+        Map<String, String> sameValue = new HashMap<>();
+        sameValue.put(PropertyAnalyzer.PROPERTIES_ENABLE_PRIMARY_INDEX_MEMORY_SAVING, "false");
+        Assertions.assertNull(new SchemaChangeHandler().createAlterMetaJob(
+                new ModifyTablePropertiesClause(sameValue), db, table2));
+
+        // ALTER TABLE SET: the tablet task carries the flag, and the catalog takes it once the job finishes.
+        Map<String, String> properties = new HashMap<>();
+        properties.put(PropertyAnalyzer.PROPERTIES_ENABLE_PRIMARY_INDEX_MEMORY_SAVING, "true");
+        LakeTableAlterMetaJob alterJob = (LakeTableAlterMetaJob) new SchemaChangeHandler().createAlterMetaJob(
+                new ModifyTablePropertiesClause(properties), db, table2);
+        Assertions.assertNotNull(alterJob);
+        PhysicalPartition partition = table2.getPhysicalPartitions().iterator().next();
+        MaterializedIndex index = partition.getLatestBaseIndex();
+        Set<Long> tablets = index.getTablets().stream().map(Tablet::getId).collect(Collectors.toSet());
+        TabletMetadataUpdateAgentTask task = alterJob.createTask(partition, index, 1L, tablets);
+        List<TTabletMetaInfo> metaInfos = task.getTTabletMetaInfoList();
+        Assertions.assertEquals(tablets.size(), metaInfos.size());
+        for (TTabletMetaInfo metaInfo : metaInfos) {
+            Assertions.assertEquals(TTabletMetaType.ENABLE_PRIMARY_INDEX_MEMORY_SAVING, metaInfo.getMeta_type());
+            Assertions.assertTrue(metaInfo.isSetEnable_primary_index_memory_saving());
+            Assertions.assertTrue(metaInfo.isEnable_primary_index_memory_saving());
+        }
+        runToFinished(alterJob);
+        Assertions.assertTrue(table2.enablePrimaryIndexMemorySaving());
+        Assertions.assertTrue(showCreateTable(table2).contains(printed));
+
+        // Persisted: rebuilt from the property map when the image is loaded.
+        String json = GsonUtils.GSON.toJson(table2.getTableProperty());
+        Assertions.assertTrue(GsonUtils.GSON.fromJson(json, TableProperty.class).enablePrimaryIndexMemorySaving());
+
+        // And back off through ALTER TABLE.
+        properties.put(PropertyAnalyzer.PROPERTIES_ENABLE_PRIMARY_INDEX_MEMORY_SAVING, "false");
+        runToFinished(new SchemaChangeHandler().createAlterMetaJob(new ModifyTablePropertiesClause(properties), db, table2));
+        Assertions.assertFalse(table2.enablePrimaryIndexMemorySaving());
     }
 
     @Test

@@ -2560,6 +2560,8 @@ struct TCloudTabletMeta {
     9: optional Types.TCompressionType compression_type;
     10: optional i32 compression_level;
     11: optional TCloudTabletMetaExt ext;
+    // Id 12 is occupied by a downstream distribution.
+    13: optional bool enable_primary_index_memory_saving;
 }
 
 struct TGetTabletMetadataResponse {

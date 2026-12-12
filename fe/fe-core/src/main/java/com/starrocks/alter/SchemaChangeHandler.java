@@ -3628,6 +3628,7 @@ public class SchemaChangeHandler extends AlterHandler {
             boolean enableFileBundling = false;
             TTabletMetaType metaType = TTabletMetaType.ENABLE_PERSISTENT_INDEX;
             String compactionStrategy = "";
+            boolean enablePrimaryIndexMemorySaving = false;
             FlatJsonConfig flatJsonConfig = null;
             if (properties.containsKey(PropertyAnalyzer.PROPERTIES_ENABLE_PERSISTENT_INDEX)) {
                 enablePersistentIndex = PropertyAnalyzer.analyzeBooleanProp(properties,
@@ -3704,6 +3705,15 @@ public class SchemaChangeHandler extends AlterHandler {
                 compactionStrategy = properties.getOrDefault(PropertyAnalyzer.PROPERTIES_COMPACTION_STRATEGY,
                         TableProperty.DEFAULT_COMPACTION_STRATEGY);
                 metaType = TTabletMetaType.COMPACTION_STRATEGY;
+            } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_ENABLE_PRIMARY_INDEX_MEMORY_SAVING)) {
+                enablePrimaryIndexMemorySaving = PropertyAnalyzer.analyzeBooleanProp(properties,
+                        PropertyAnalyzer.PROPERTIES_ENABLE_PRIMARY_INDEX_MEMORY_SAVING, false);
+                if (enablePrimaryIndexMemorySaving == olapTable.enablePrimaryIndexMemorySaving()) {
+                    LOG.info("table: {} enable_primary_index_memory_saving is {}, nothing need to do",
+                            olapTable.getName(), enablePrimaryIndexMemorySaving);
+                    return null;
+                }
+                metaType = TTabletMetaType.ENABLE_PRIMARY_INDEX_MEMORY_SAVING;
             } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_LAKE_COMPACTION_MAX_PARALLEL)) {
                 // lake_compaction_max_parallel is a pure FE property, only needs to update TableProperty
                 // It will be read when FE sends compaction requests to BE
@@ -3769,6 +3779,11 @@ public class SchemaChangeHandler extends AlterHandler {
                         db.getId(),
                         olapTable.getId(), olapTable.getName(), timeoutSecond * 1000 /* should be ms*/,
                         flatJsonConfig);
+            } else if (metaType == TTabletMetaType.ENABLE_PRIMARY_INDEX_MEMORY_SAVING) {
+                alterMetaJob = new LakeTableAlterMetaJob(GlobalStateMgr.getCurrentState().getNextId(),
+                        db.getId(),
+                        olapTable.getId(), olapTable.getName(), timeoutSecond * 1000 /* should be ms*/,
+                        metaType, enablePrimaryIndexMemorySaving, persistentIndexType);
             } else {
                 alterMetaJob = new LakeTableAlterMetaJob(GlobalStateMgr.getCurrentState().getNextId(),
                         db.getId(),

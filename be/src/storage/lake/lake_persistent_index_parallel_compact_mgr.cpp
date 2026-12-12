@@ -236,6 +236,7 @@ Status LakePersistentIndexParallelCompactTask::do_run() {
     auto merger = std::make_unique<KeyValueMerger>(merging_iter->key().to_string(), merging_iter->max_rss_rowid(),
                                                    _merge_base_level, _tablet_mgr, _metadata->id(),
                                                    true /* generate multi outputs*/);
+    merger->set_bloom_filter_bits_per_key(_bloom_filter_bits_per_key);
     while (merging_iter->Valid()) {
         const Slice cur_key = merging_iter->key();
         if (!_seek_range.stop_key.empty() && options.comparator->Compare(cur_key, Slice(_seek_range.stop_key)) >= 0) {
@@ -425,11 +426,37 @@ int32_t LakePersistentIndexParallelCompactMgr::calc_max_threads() const {
     return std::max(1, max_threads);
 }
 
+int LakePersistentIndexParallelCompactMgr::output_bloom_filter_bits_per_key(
+        const std::vector<std::vector<PersistentIndexSstablePB>>& candidates, const TabletMetadataPB& metadata,
+        bool merge_base_level) {
+    if (!metadata.enable_primary_index_memory_saving()) {
+        return kDefaultBloomFilterBitsPerKey;
+    }
+    if (merge_base_level) {
+        return kCompactBloomFilterBitsPerKey;
+    }
+    uint64_t input_bytes = 0;
+    for (const auto& fileset : candidates) {
+        for (const auto& sst : fileset) {
+            input_bytes += sst.filesize();
+        }
+    }
+    uint64_t index_bytes = 0;
+    for (const auto& sst : metadata.sstable_meta().sstables()) {
+        index_bytes += sst.filesize();
+    }
+    return input_bytes * 4 >= index_bytes ? kCompactBloomFilterBitsPerKey : kDefaultBloomFilterBitsPerKey;
+}
+
 StatusOr<AsyncCompactCBPtr> LakePersistentIndexParallelCompactMgr::async_compact(
         const std::vector<std::vector<PersistentIndexSstablePB>>& candidates, const TabletMetadataPtr& metadata,
         bool merge_base_level, const std::function<Status(const std::vector<PersistentIndexSstablePB>&)>& callback) {
     std::vector<std::shared_ptr<LakePersistentIndexParallelCompactTask>> tasks;
     generate_compaction_tasks(candidates, metadata, merge_base_level, &tasks);
+    const int bits_per_key = output_bloom_filter_bits_per_key(candidates, *metadata, merge_base_level);
+    for (auto& task : tasks) {
+        task->set_bloom_filter_bits_per_key(bits_per_key);
+    }
     AsyncCompactCBPtr cb;
     if (tasks.empty()) {
         // do nothing

@@ -4295,6 +4295,9 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 meta.setPersistent_index_type(olapTable.getPersistentIndexType());
             }
             meta.setCompaction_strategy(olapTable.getCompactionStrategy());
+            if (olapTable.enablePrimaryIndexMemorySaving()) {
+                meta.setEnable_primary_index_memory_saving(true);
+            }
             FlatJsonConfig flatJsonConfig = olapTable.getFlatJsonConfig();
             if (flatJsonConfig != null) {
                 meta.setFlat_json_config(flatJsonConfig.toTFlatJsonConfig());

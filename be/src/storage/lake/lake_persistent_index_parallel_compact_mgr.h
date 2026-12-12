@@ -102,6 +102,8 @@ public:
 
     void set_cb(AsyncCompactCB* cb) { _cb = cb; }
 
+    void set_bloom_filter_bits_per_key(int bits_per_key) { _bloom_filter_bits_per_key = bits_per_key; }
+
     void run() override;
 
     void cancel() override;
@@ -127,6 +129,7 @@ private:
     TabletManager* _tablet_mgr = nullptr;
     TabletMetadataPtr _metadata;
     bool _merge_base_level = false;
+    int _bloom_filter_bits_per_key = 10;
     UniqueId _output_fileset_id;
     SstSeekRange _seek_range;
     // Whom the task's reads are for: the work that created it (a compaction, or the publish that compacts the index
@@ -158,6 +161,18 @@ public:
     Status compact(const std::vector<std::vector<PersistentIndexSstablePB>>& candidates,
                    const TabletMetadataPtr& metadata, bool merge_base_level,
                    std::vector<PersistentIndexSstablePB>* output_sstables);
+
+    static constexpr int kDefaultBloomFilterBitsPerKey = 10;
+    static constexpr int kCompactBloomFilterBitsPerKey = 6;
+
+    // Bloom filter bits per key of the sstables a compaction of |candidates| writes. Unless the tablet enables
+    // enable_primary_index_memory_saving, it is always kDefaultBloomFilterBitsPerKey. Otherwise a compaction that
+    // merges the base level, or whose inputs are at least a quarter of the tablet's index bytes, writes the filesets
+    // that hold most keys, whose filters dominate the resident index memory: they get kCompactBloomFilterBitsPerKey,
+    // trading a higher false positive rate for less memory. A lookup probes one filter per fileset, so the small
+    // filesets keep kDefaultBloomFilterBitsPerKey.
+    static int output_bloom_filter_bits_per_key(const std::vector<std::vector<PersistentIndexSstablePB>>& candidates,
+                                                const TabletMetadataPB& metadata, bool merge_base_level);
 
     ThreadPool* thread_pool() { return _thread_pool.get(); }
 
