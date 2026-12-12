@@ -30,6 +30,8 @@
 #include "exec/pipeline/fragment_context.h"
 #include "exec/pipeline/scan/glm_manager.h"
 #include "exprs/column_access_path_resolver.h"
+#include "runtime/current_thread.h"
+#include "runtime/mem_tracker.h"
 #include "runtime/runtime_state.h"
 #include "storage/chunk_helper.h"
 #include "storage/extends_column_utils.h"
@@ -37,6 +39,7 @@
 #include "storage/lake/rowset.h"
 #include "storage/lake/table_schema_service.h"
 #include "storage/lake/tablet.h"
+#include "storage/lake/tablet_reader.h"
 #include "storage/lake/versioned_tablet.h"
 #include "storage/metadata_util.h"
 #include "storage/rowset/rowid_range_option.h"
@@ -149,6 +152,8 @@ public:
 
     StatusOr<ChunkIteratorPtr> get_iterator(int64_t rssid, SparseRange<rowid_t> row_id_range) override;
 
+    const OlapReaderStatistics& stats() const override { return _stats; }
+
 private:
     TabletSharedPtr _tablet;
     TabletSchemaCSPtr _tablet_schema;
@@ -182,6 +187,13 @@ public:
     Status init_read_columns(const std::vector<SlotDescriptor*>& slots) override;
 
     StatusOr<ChunkIteratorPtr> get_iterator(int64_t rssid, SparseRange<rowid_t> row_id_range) override;
+
+    const OlapReaderStatistics& stats() const override { return _stats; }
+
+    // By the rule of the segment opens of a query scan.
+    bool open_row_locators_in_parallel() const override {
+        return lake::should_open_segments_in_parallel(ReaderType::READER_QUERY);
+    }
 
 private:
     lake::VersionedTablet _tablet;
@@ -376,7 +388,29 @@ auto LakeScanTabletAdaptor::get_iterator(int64_t rssid, SparseRange<rowid_t> row
         return Status::InternalError(fmt::format("not found lake rssid:{} in tablet_id:{}", rssid, _tablet_id));
     }
 
-    ASSIGN_OR_RETURN(auto segments, target->segments(_lake_io_opts));
+    // The rows are in one segment: open just that one. Opening the whole rowset would read the footer of every segment
+    // of it, one after another, and reading it would open them again. This takes a rowset whose loaded segments are
+    // indexed by their position in segment_metas() (can_hold_segments()): there |target_segment_idx|, a position in
+    // segment_metas(), is both what load_segment_at() opens and the slot of the segment in the vector that the
+    // prepared read takes, whose other slots stay null and are skipped. A partial-compaction rowset trims the head of
+    // that vector and a segment-range rowset starts it at its range, so those keep opening and reading the rowset.
+    std::vector<lake::SegmentPtr> segments;
+    const bool segments_indexed_by_meta_pos = target->can_hold_segments();
+    if (segments_indexed_by_meta_pos) {
+        if (target_segment_idx < 0 || target_segment_idx >= target->num_segments()) {
+            return Status::InternalError(
+                    fmt::format("invalid segment index:{} for lake rssid:{}", target_segment_idx, rssid));
+        }
+#if !defined(BE_TEST)
+        // Rowset::load_segments() checks the memory limit before it opens segments; so does this path.
+        RETURN_IF_ERROR(tls_thread_status.mem_tracker()->check_mem_limit("LoadSegments"));
+#endif
+        segments.resize(target->num_segments());
+        ASSIGN_OR_RETURN(segments[target_segment_idx],
+                         target->load_segment_at(target_segment_idx, _lake_io_opts, &_stats));
+    } else {
+        ASSIGN_OR_RETURN(segments, target->segments(_lake_io_opts));
+    }
     if (target_segment_idx < 0 || target_segment_idx >= segments.size()) {
         return Status::InternalError(
                 fmt::format("invalid segment index:{} for lake rssid:{}", target_segment_idx, rssid));
@@ -416,7 +450,13 @@ auto LakeScanTabletAdaptor::get_iterator(int64_t rssid, SparseRange<rowid_t> row
     }
     rs_opts.rowid_range_option->add(target.get(), segment, rowid_range, true);
 
-    ASSIGN_OR_RETURN(auto iters, target->read(_read_schema, rs_opts));
+    std::vector<ChunkIteratorPtr> iters;
+    if (segments_indexed_by_meta_pos) {
+        // Reads only the non-null prepared segment, the one opened above.
+        ASSIGN_OR_RETURN(iters, target->read(_read_schema, rs_opts, segments));
+    } else {
+        ASSIGN_OR_RETURN(iters, target->read(_read_schema, rs_opts));
+    }
     DCHECK_EQ(1, iters.size());
     if (iters.size() != 1) {
         return Status::InternalError("unexpected iterators from lake rowset");

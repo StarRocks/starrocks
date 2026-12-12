@@ -95,7 +95,7 @@ static bool cancel_requested(const std::atomic<bool>* flag) {
 
 // lake_scan_parallel_segment_open applies to the query scans of a tablet while the remote I/O scheduler is on.
 // Loads, compaction and the other readers keep following enable_load_segment_parallel.
-static bool should_open_segments_in_parallel(ReaderType reader_type) {
+bool should_open_segments_in_parallel(ReaderType reader_type) {
     return config::lake_scan_parallel_segment_open && reader_type == ReaderType::READER_QUERY &&
            remote_io_scheduler_enabled();
 }
@@ -119,9 +119,8 @@ static Status check_segment_open_mem_limit(MemTracker* mem_tracker) {
 // queued once |is_cancelled| is set, or once the caller's memory tracker is over its limit, does not start its IO, and
 // no task is submitted after the cancel. The tasks charge their memory to the caller's tracker. Returns the first error
 // in task order, or Cancelled when the cancel stopped the submission first.
-static Status run_on_load_segment_pool(std::vector<std::function<Status()>>& tasks,
-                                       const RemoteReadContext& query_remote_read,
-                                       const std::atomic<bool>* is_cancelled) {
+Status run_on_load_segment_pool(std::vector<std::function<Status()>>& tasks, const RemoteReadContext& query_remote_read,
+                                const std::atomic<bool>* is_cancelled) {
     const RemoteReadContext remote_read = ScopedRemoteReadContext::or_current(query_remote_read);
     MemTracker* mem_tracker = CurrentThread::mem_tracker();
     std::vector<std::future<Status>> futures;

@@ -45,6 +45,13 @@ public:
 
     using ChunkIteratorPtr = std::shared_ptr<ChunkIterator>;
     virtual StatusOr<ChunkIteratorPtr> get_iterator(int64_t rssid, SparseRange<rowid_t> row_id_range) = 0;
+
+    // What the reads through this adaptor have added up so far, over every get_iterator() call.
+    virtual const OlapReaderStatistics& stats() const = 0;
+
+    // Whether a lookup of several row locators opens them in parallel, each through an adaptor of its own, and starts
+    // their read-ahead before reading them one after another.
+    virtual bool open_row_locators_in_parallel() const { return false; }
 };
 
 using LookUpTabletAdaptorPtr = std::unique_ptr<LookUpTabletAdaptor>;
