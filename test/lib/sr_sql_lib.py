@@ -1010,21 +1010,27 @@ class StarrocksSQLApiLib(object):
             if location.startswith("s3://") and not oss_ready:
                 raise SkipTest("fixture %s requires object storage settings" % location)
 
-    def assert_files_view_keeps_credentials(self, view_name):
-        """Assert SHOW CREATE VIEW keeps the backend credential wiring.
+    def assert_files_view_masks_credentials(self, view_name):
+        """Assert SHOW CREATE VIEW masks the backend credentials.
 
-        An object-store view carries ``aws.s3.access_key``/``secret_key``, so
-        the definition must still contain both keys (the FE decides how to
-        render the value). A local view stores neither key.
+        An object-store view carries ``aws.s3.access_key``/``secret_key``; FE
+        prints both masked (``***``). A local view stores neither key, so the
+        local branch asserts the keys are absent instead.
         """
         res = self.execute_sql("show create view %s" % view_name)
         tools.assert_true(res["status"], "show create view failed: %s" % res.get("msg"))
-        text = "\n".join("\t".join(str(cell) for cell in row) for row in res["result"])
-        for key in ("aws.s3.access_key", "aws.s3.secret_key"):
+        # execute_sql() already joins the rows into one newline-separated text.
+        text = str(res["result"])
+        for key, value in (("aws.s3.access_key", getattr(self, "oss_ak", "")),
+                           ("aws.s3.secret_key", getattr(self, "oss_sk", ""))):
             if self.object_store_type == "local":
                 tools.assert_false(key in text, "local view definition contains %s" % key)
-            else:
-                tools.assert_true(key in text, "view definition does not contain %s" % key)
+                continue
+            masked = r'"%s"\s*=\s*\*\*\*' % re.escape(key)
+            tools.assert_true(re.search(masked, text) is not None,
+                              "view definition does not mask %s" % key)
+            if value and not value.startswith("${"):
+                tools.assert_false(value in text, "view definition exposes %s" % key)
 
     def create_paimon_ddl_catalog(self, catalog_name, warehouse_id, catalog_type="filesystem"):
         """Create an isolated Paimon catalog; catalogs in one case share the warehouse."""
