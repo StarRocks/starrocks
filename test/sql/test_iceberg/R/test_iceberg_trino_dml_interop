@@ -1,5 +1,5 @@
 -- name: test_iceberg_trino_orc_position_delete
-trino: CREATE SCHEMA iceberg.trino_orc_pd_${uuid0} WITH (location = 'oss://${oss_bucket}/trino_orc_pd_${uuid0}.db');
+trino: CREATE SCHEMA iceberg.trino_orc_pd_${uuid0} WITH (location = '${storage_root}/trino_orc_pd_${uuid0}.db');
 -- result:
 -- !result
 trino: CREATE TABLE iceberg.trino_orc_pd_${uuid0}.t (id integer, v varchar) WITH (format = 'ORC', format_version = 2);
@@ -13,13 +13,9 @@ trino: DELETE FROM iceberg.trino_orc_pd_${uuid0}.t WHERE id = 1;
 -- result:
 1
 -- !result
-create external catalog ice_cat_${uuid0} properties ("type" = "iceberg", "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 -- result:
+None
 -- !result
 delete from ice_cat_${uuid0}.trino_orc_pd_${uuid0}.t where v = 'c';
 -- result:
@@ -44,7 +40,7 @@ trino: DROP SCHEMA iceberg.trino_orc_pd_${uuid0};
 -- result:
 -- !result
 -- name: test_iceberg_trino_row_lineage
-trino: CREATE SCHEMA iceberg.trino_lineage_${uuid0} WITH (location = 'oss://${oss_bucket}/trino_lineage_${uuid0}.db');
+trino: CREATE SCHEMA iceberg.trino_lineage_${uuid0} WITH (location = '${storage_root}/trino_lineage_${uuid0}.db');
 -- result:
 -- !result
 trino: CREATE TABLE iceberg.trino_lineage_${uuid0}.t (id integer, v varchar) WITH (format = 'PARQUET', format_version = 3);
@@ -66,13 +62,9 @@ trino: UPDATE iceberg.trino_lineage_${uuid0}.t SET v = 'a2' WHERE id = 1;
 -- result:
 1
 -- !result
-create external catalog ice_cat_${uuid0} properties ("type" = "iceberg", "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 -- result:
+None
 -- !result
 select id, v, _row_id, _last_updated_sequence_number from ice_cat_${uuid0}.trino_lineage_${uuid0}.t order by id;
 -- result:
@@ -112,7 +104,7 @@ trino: SET SESSION iceberg.orc_writer_min_stripe_size = '1kB';
 trino: SET SESSION iceberg.orc_writer_max_stripe_size = '4kB';
 -- result:
 -- !result
-trino: CREATE SCHEMA iceberg.trino_orc_pos_${uuid0} WITH (location = 'oss://${oss_bucket}/trino_orc_pos_${uuid0}.db');
+trino: CREATE SCHEMA iceberg.trino_orc_pos_${uuid0} WITH (location = '${storage_root}/trino_orc_pos_${uuid0}.db');
 -- result:
 -- !result
 trino: CREATE TABLE iceberg.trino_orc_pos_${uuid0}.t (id bigint, v varchar) WITH (format = 'ORC', format_version = 2);
@@ -122,13 +114,9 @@ trino: INSERT INTO iceberg.trino_orc_pos_${uuid0}.t SELECT x, 'v' || CAST(x AS v
 -- result:
 10000
 -- !result
-create external catalog ice_cat_${uuid0} properties ("type" = "iceberg", "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 -- result:
+None
 -- !result
 select min(_pos), max(_pos), count(distinct _pos) from ice_cat_${uuid0}.trino_orc_pos_${uuid0}.t;
 -- result:

@@ -7,7 +7,7 @@
 -- gets first_row_id=1500. A row-group-level base would shift _row_id past the first
 -- row group of each file.
 
-function: create_iceberg_catalog("iceberg_rowid_${uuid0}", {"iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_row_id_multi_row_group/${uuid0}/warehouse/"})
+function: create_catalog("iceberg_rowid_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_row_id_multi_row_group/${uuid0}/warehouse/"})
 
 shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_row_id_multi_row_group/${uuid0}/warehouse/rowid_db > /dev/null
 

@@ -1,13 +1,7 @@
 -- name: test_ivm_with_iceberg_same_name_join
 -- Regression: an incremental MV joining two base tables that share the same unqualified name
 -- across databases used to fail every incremental refresh with a "Duplicate key" error.
-create external catalog mv_iceberg_${uuid0}
-properties
-(
-    "type" = "iceberg",
-    "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}"
-);
+function: create_catalog("mv_iceberg_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 set catalog mv_iceberg_${uuid0};
 
 create database mv_ice_db_a_${uuid0};
@@ -64,13 +58,7 @@ drop database mv_iceberg_${uuid0}.mv_ice_db_b_${uuid0} force;
 -- Regression: a partitioned, NON-incremental (PCT) MV joining two base tables that share the same
 -- unqualified name across databases used to fail refresh with a "Duplicate key" error in the PCT
 -- refresh-scope calculator. Mirrors the IVM case but exercises the pure PCT refresh path.
-create external catalog mv_iceberg_${uuid0}
-properties
-(
-    "type" = "iceberg",
-    "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}"
-);
+function: create_catalog("mv_iceberg_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 set catalog mv_iceberg_${uuid0};
 
 create database mv_ice_db_a_${uuid0};
@@ -123,13 +111,7 @@ drop database mv_iceberg_${uuid0}.mv_ice_db_b_${uuid0} force;
 -- Guards self-join after the same-name-join fix re-keyed relations by table identifier: the two
 -- aliases of a self-join share one identifier, so they must still be treated as one base table
 -- (one refresh-scope entry / a self-join), not mistaken for two distinct tables.
-create external catalog mv_iceberg_${uuid0}
-properties
-(
-    "type" = "iceberg",
-    "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}"
-);
+function: create_catalog("mv_iceberg_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 set catalog mv_iceberg_${uuid0};
 
 create database mv_ice_db_${uuid0};

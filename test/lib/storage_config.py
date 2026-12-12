@@ -14,16 +14,16 @@
 
 """Resolve the object-storage backend used by the SQL test templates.
 
-The tests write ``${storage_root}`` and ``${storage_cli}`` instead of
-hard-coding OSS. Catalog creation goes through ``create_iceberg_catalog``,
-which takes the location as an argument and appends ``catalog_props`` in
-Python. It deliberately has no imports from the test framework so it can be
+The tests write ``${storage_root}``, ``${storage_cli}`` and
+``${storage_props}`` instead of hard-coding OSS. Catalog creation goes through
+``create_catalog``, which appends the same ``sql_props`` fragment in Python.
+It deliberately has no imports from the test framework so it can be
 unit-tested without cup, a driver or a cluster.
 
 CI keeps ``object_store_type=oss``:
-  ${storage_root} -> oss://<bucket>
-  ${storage_cli}  -> bin/storage-cli (delegates to ossutil64)
-  catalog_props   -> aws.s3.* credentials
+  ${storage_root}  -> oss://<bucket>
+  ${storage_cli}   -> bin/storage-cli (delegates to ossutil64)
+  ${storage_props} -> aws.s3.* credentials
 
 Local runs flip it to s3/minio/local and reuse the same test files.
 """
@@ -35,25 +35,36 @@ from collections import namedtuple
 BACKENDS = ("oss", "s3", "minio", "local")
 DEFAULT_LOCAL_ROOT = "file:///tmp/starrocks-sql-test/storage"
 
-StorageConfig = namedtuple(
-    "StorageConfig", ["backend", "root", "cli", "catalog_props", "sql_props", "env"]
-)
+StorageConfig = namedtuple("StorageConfig", ["backend", "root", "cli", "sql_props", "env"])
 
 
 def _shim_path():
     return os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "storage-cli"))
 
 
+# `${storage_root}` is spliced into shell commands without quoting, so a root
+# that a shell would split or expand could change the command's meaning (a
+# space alone turns one `rm -rf` target into several).
+_UNSAFE_ROOT_CHARS = set(" \t\r\n\"'`$;&|<>(){}[]*?!\\~#")
+
+
+def _check_root(root):
+    bad = sorted(set(root) & _UNSAFE_ROOT_CHARS)
+    if bad:
+        raise ValueError(
+            "object_store_root must not contain whitespace or shell "
+            "metacharacters (%r): %r" % ("".join(bad), root))
+
+
 def resolve(backend="oss", bucket="", access_key="", secret_key="", endpoint="", region="",
             path_style="", root_override=""):
     """Return the StorageConfig for one backend.
 
-    ``catalog_props`` is a dict of catalog properties (IAM credentials, endpoint
-    and path style) for an object store; it is empty for local disk.
-    ``sql_props`` is the same list as a comma-separated SQL fragment and is
-    always non-empty, so it can be spliced into a ``files(...)`` property list.
-    It uses double quotes; a ``function:`` argument that embeds it should be a
-    single-quoted Python string.
+    ``sql_props`` is a comma-separated SQL property fragment (IAM credentials,
+    endpoint and path style) for an object store. It is always non-empty (local
+    uses an inert property) and is used both by ``files(...)`` and by
+    ``create_catalog``. It uses double quotes; a ``function:`` argument that
+    embeds it should be a single-quoted Python string.
     ``env`` is exported to every ``shell:`` command.
     """
     backend = (backend or "oss").strip().lower()
@@ -62,7 +73,6 @@ def resolve(backend="oss", bucket="", access_key="", secret_key="", endpoint="",
 
     if backend == "local":
         root = (root_override or DEFAULT_LOCAL_ROOT).rstrip("/")
-        catalog_props = {}
         # `${storage_props}` is spliced into a property list, so it can never
         # be empty; a filesystem has no credentials, so use an inert property.
         sql_props = '"aws.s3.use_instance_profile" = "false"'
@@ -79,8 +89,9 @@ def resolve(backend="oss", bucket="", access_key="", secret_key="", endpoint="",
             props["aws.s3.region"] = region
         if str(path_style).lower() == "true":
             props["aws.s3.enable_path_style_access"] = "true"
-        catalog_props = props
         sql_props = ", ".join('"%s" = "%s"' % (key, value) for key, value in props.items())
+
+    _check_root(root)
 
     # `${storage_cli}` is interpolated into a `shell:` command, so a checkout
     # path containing spaces has to stay a single shell word. Every backend
@@ -96,4 +107,4 @@ def resolve(backend="oss", bucket="", access_key="", secret_key="", endpoint="",
         "STORAGE_ENDPOINT": endpoint,
         "STORAGE_REGION": region,
     }
-    return StorageConfig(backend, root, cli, catalog_props, sql_props, env)
+    return StorageConfig(backend, root, cli, sql_props, env)

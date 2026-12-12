@@ -4,13 +4,7 @@
 -- Fixtures: delta_oss_db.delta_lake_par_col_date (DATE partition, 3 rows for each of 2024-04-24 .. 2024-04-27),
 -- delta_oss_db.delta_lake_par_col_string (STRING partition value1 .. value3).
 
-create external catalog delta_test_${uuid0} PROPERTIES (
-    "type"="deltalake",
-    "hive.metastore.uris"="${deltalake_catalog_hive_metastore_uris}",
-    "aws.s3.access_key"="${oss_ak}",
-    "aws.s3.secret_key"="${oss_sk}",
-    "aws.s3.endpoint"="${oss_endpoint}"
-);
+function: create_catalog("delta_test_${uuid0}", {"type": "deltalake", "hive.metastore.uris": "${deltalake_catalog_hive_metastore_uris}"})
 
 -- IN
 function: assert_explain_verbose_contains("select * from delta_test_${uuid0}.delta_oss_db.delta_lake_par_col_date where col_date in ('2024-04-24', '2024-04-25')", "partitions=2/4")

@@ -689,7 +689,7 @@ class StarrocksSQLApiLib(object):
         derived values match what the tests used to hard-code. Local runs set
         object_store_type to s3/minio/local and reuse the same test files; the
         credential fields are read from [env.oss], the S3-compatible block.
-        create_iceberg_catalog consumes the property dict; cases never see it.
+        create_catalog consumes the property string; cases never see it.
         """
         secret_key = getattr(self, "oss_sk", "")
         config = storage_config.resolve(
@@ -705,7 +705,6 @@ class StarrocksSQLApiLib(object):
         self.object_store_type = config.backend
         self.storage_root = config.root
         self.storage_cli = config.cli
-        self.storage_catalog_props = config.catalog_props
         self.storage_props = config.sql_props
         STORAGE_ENV.update(config.env)
         if secret_key:
@@ -718,7 +717,7 @@ class StarrocksSQLApiLib(object):
             oss = self.component_status.setdefault(
                 "oss", {"status": bool(getattr(self, "oss_bucket", "")), "keys": []}
             )
-            for key in ("storage_root", "storage_cli", "storage_catalog_props", "storage_props"):
+            for key in ("storage_root", "storage_cli", "storage_props"):
                 if key not in oss["keys"]:
                     oss["keys"].append(key)
 
@@ -978,92 +977,60 @@ class StarrocksSQLApiLib(object):
     def use_database(self, db_name):
         return self.execute_sql("use %s" % db_name)
 
-    def create_iceberg_catalog(self, catalog_name, catalog_type_or_properties):
+    def create_catalog(self, catalog_name, properties):
+        """Create an external catalog from a properties dict.
+
+        The dict mirrors the SQL ``PROPERTIES (...)`` block and is the only way
+        a case creates a catalog. ``${storage_props}`` is appended unless the
+        case passes its own credentials (any ``aws.*`` or ``fs.oss.*`` key), so
+        a catalog that does not want the test backend's credentials must pass
+        the properties it needs itself.
         """
-        Create an iceberg external catalog for SQL tests.
-
-        The preferred form passes a properties dict, mirroring the SQL
-        ``PROPERTIES (...)`` block; the configured object store's credentials
-        are merged in, so a case never writes them:
-
-          create_iceberg_catalog("cat", {"iceberg.catalog.type": "hadoop",
-                                         "iceberg.catalog.warehouse": "..."})
-
-        The legacy string form ("hive" / "hadoop") keeps the older builders
-        that derive their configuration from sr.conf.
-
-        :param catalog_name: catalog name (already ${uuid0}-resolved)
-        :param catalog_type_or_properties: a properties dict, or "hive"/"hadoop"
-        """
-        if isinstance(catalog_type_or_properties, dict):
-            return self._create_iceberg_catalog_from_properties(catalog_name, catalog_type_or_properties)
-        catalog_type = catalog_type_or_properties
-        builders = {
-            "hive": self._create_iceberg_catalog_hive,
-            "hadoop": self._create_iceberg_catalog_hadoop,
-        }
-        builder = builders.get(catalog_type)
-        tools.assert_is_not_none(builder, "unknown iceberg catalog type: %s" % catalog_type)
-        return builder(catalog_name)
-
-    def _create_iceberg_catalog_from_properties(self, catalog_name, properties):
-        """Create a catalog from the case's property dict plus storage credentials."""
-        merged = {"type": "iceberg"}
-        merged.update(properties)
-        for key, value in self.storage_catalog_props.items():
-            merged.setdefault(key, value)
+        merged = dict(properties)
         body = ",\n  ".join('"%s" = "%s"' % (key, value) for key, value in merged.items())
+        has_credentials = any(key.lower().startswith(("aws.", "fs.oss.")) for key in merged)
+        if not has_credentials:
+            body += ",\n  " + self.storage_props
         sql = "create external catalog %s properties (\n  %s\n)" % (catalog_name, body)
         res = self.execute_sql(sql)
-        tools.assert_true(res["status"], "create iceberg catalog failed: %s" % res.get("msg"))
+        tools.assert_true(res["status"], "create catalog failed: %s" % res.get("msg"))
 
-    def _create_iceberg_catalog_hive(self, catalog_name):
-        """
-        Hive-metastore-backed iceberg catalog over OSS S3. Consumes:
-          ${iceberg_catalog_hive_metastore_uris}, ${oss_ak}, ${oss_sk},
-          ${oss_endpoint} — all shipped in [env] of the stock sr.conf.
-        An optional [replace] iceberg_catalog_hive_warehouse selects the
-        client-side warehouse for isolated HMS fixtures. Omit it to retain
-        the cluster's existing warehouse configuration.
-        """
-        sql = (
-            'create external catalog %s properties ('
-            '"type" = "iceberg", '
-            '"iceberg.catalog.type" = "hive", '
-            '"iceberg.catalog.hive.metastore.uris" = "%s", '
-            '"aws.s3.access_key" = "%s", '
-            '"aws.s3.secret_key" = "%s", '
-            '"aws.s3.endpoint" = "%s"'
-        ) % (catalog_name, self.iceberg_catalog_hive_metastore_uris,
-             self.oss_ak, self.oss_sk, self.oss_endpoint)
-        warehouse = getattr(self, "iceberg_catalog_hive_warehouse", "")
-        if warehouse:
-            sql += ', "warehouse" = %s' % json.dumps(warehouse)
-        sql += ')'
-        res = self.execute_sql(sql)
-        tools.assert_true(res["status"], "create hive iceberg catalog failed: %s" % res.get("msg"))
+    def require_object_storage_fixture(self, *locations):
+        """Skip a case whose preloaded fixture lives on an unconfigured store.
 
-    def _create_iceberg_catalog_hadoop(self, catalog_name):
+        Component filtering only sees the ``${...}`` variables a case spells
+        out, so a case that passes an OSS fixture through a helper would run
+        with empty OSS settings and fail in the metastore instead of skipping.
         """
-        Local-disk hadoop iceberg catalog. Consumes:
-          ${iceberg_local_warehouse_root} + ${uuid0}.
-        ${iceberg_local_warehouse_root} is NOT shipped in sr.conf; local devs
-        wanting to run against hadoop-on-file add it to their [replace]:
-          iceberg_local_warehouse_root = /tmp/starrocks-sql-test/iceberg
-        The warehouse sub-directory is mkdir'd before FE initializes the
-        catalog, since Iceberg HadoopCatalog's FE-side validation expects the
-        warehouse path to exist.
+        oss_ready = all(getattr(self, key, "") for key in ("oss_bucket", "oss_ak", "oss_sk", "oss_endpoint"))
+        for location in locations:
+            location = str(location)
+            if location.startswith("oss://") and not (oss_ready and self.object_store_type == "oss"):
+                raise SkipTest("fixture %s requires the CI object store" % location)
+            if location.startswith("s3://") and not oss_ready:
+                raise SkipTest("fixture %s requires object storage settings" % location)
+
+    def assert_files_view_masks_credentials(self, view_name):
+        """Assert SHOW CREATE VIEW masks the backend credentials.
+
+        An object-store view carries ``aws.s3.access_key``/``secret_key``; FE
+        prints both masked (``***``). A local view stores neither key, so the
+        local branch asserts the keys are absent instead.
         """
-        warehouse = "%s/sql_test/%s" % (self.iceberg_local_warehouse_root, catalog_name)
-        os.makedirs(warehouse, exist_ok=True)
-        sql = (
-            'create external catalog %s properties ('
-            '"type" = "iceberg", '
-            '"iceberg.catalog.type" = "hadoop", '
-            '"iceberg.catalog.warehouse" = "file://%s")'
-        ) % (catalog_name, warehouse)
-        res = self.execute_sql(sql)
-        tools.assert_true(res["status"], "create hadoop iceberg catalog failed: %s" % res.get("msg"))
+        res = self.execute_sql("show create view %s" % view_name)
+        tools.assert_true(res["status"], "show create view failed: %s" % res.get("msg"))
+        # execute_sql() already joins the rows into one newline-separated text.
+        text = str(res["result"])
+        for key, value in (("aws.s3.access_key", getattr(self, "oss_ak", "")),
+                           ("aws.s3.secret_key", getattr(self, "oss_sk", ""))):
+            if self.object_store_type == "local":
+                tools.assert_false(key in text, "local view definition contains %s" % key)
+                continue
+            masked = r'"%s"\s*=\s*\*\*\*' % re.escape(key)
+            tools.assert_true(re.search(masked, text) is not None,
+                              "view definition does not mask %s" % key)
+            if value and not value.startswith("${"):
+                tools.assert_false(value in text, "view definition exposes %s" % key)
 
     def create_paimon_ddl_catalog(self, catalog_name, warehouse_id, catalog_type="filesystem"):
         """Create an isolated Paimon catalog; catalogs in one case share the warehouse."""
@@ -1082,20 +1049,10 @@ class StarrocksSQLApiLib(object):
             os.makedirs(warehouse, exist_ok=True)
             properties["paimon.catalog.warehouse"] = "file://" + warehouse
         else:
-            if not all(getattr(self, key, "") for key in ("oss_bucket", "oss_ak", "oss_sk", "oss_endpoint")):
-                raise SkipTest("Paimon DDL requires OSS settings or paimon_ddl_local_warehouse_root")
             warehouse_root = getattr(self, "paimon_ddl_warehouse_root", "") or (
-                "oss://%s/ci_catalog_test_data/paimon/tmp" % self.oss_bucket)
-            properties.update({
-                "paimon.catalog.warehouse": "%s/%s" % (warehouse_root.rstrip("/"), warehouse_id),
-                "aws.s3.access_key": self.oss_ak,
-                "aws.s3.secret_key": self.oss_sk,
-                "aws.s3.endpoint": self.oss_endpoint,
-            })
-        sql = "create external catalog `%s` properties (%s)" % (
-            catalog_name, ", ".join('"%s" = "%s"' % (key, value) for key, value in properties.items()))
-        result = self.execute_sql(sql)
-        tools.assert_true(result["status"], "create Paimon DDL catalog failed: %s" % result.get("msg"))
+                "%s/ci_catalog_test_data/paimon/tmp" % self.storage_root.rstrip("/"))
+            properties["paimon.catalog.warehouse"] = "%s/%s" % (warehouse_root.rstrip("/"), warehouse_id)
+        self.create_catalog(catalog_name, properties)
 
     def assert_paimon_global_index_trace(self, query, required, forbidden):
         """Check positive and negative Global Index evidence from one planning run."""

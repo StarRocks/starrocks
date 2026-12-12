@@ -1,16 +1,10 @@
 -- name: test_iceberg_collect_stats
-create external catalog iceberg_collect_stats_${uuid0} PROPERTIES (
-    "type"="iceberg",
-    "iceberg.catalog.type"="hive", 
-    "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("iceberg_collect_stats_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 -- result:
+None
 -- !result
 create database iceberg_collect_stats_${uuid0}.iceberg_collect_stats_db_${uuid0} properties (
-    "location" = "oss://${oss_bucket}/iceberg_collect_stats_${uuid0}/test_iceberg_partition_transform/${uuid0}"
+    "location" = "${storage_root}/iceberg_collect_stats_${uuid0}/test_iceberg_partition_transform/${uuid0}"
 );
 -- result:
 -- !result
@@ -150,7 +144,7 @@ drop database iceberg_collect_stats_${uuid0}.iceberg_collect_stats_db_${uuid0};
 drop catalog iceberg_collect_stats_${uuid0};
 -- result:
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/iceberg_collect_stats_${uuid0}/test_iceberg_partition_transform/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/iceberg_collect_stats_${uuid0}/test_iceberg_partition_transform/${uuid0} >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 

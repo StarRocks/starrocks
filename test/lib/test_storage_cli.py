@@ -72,6 +72,28 @@ class LocalStorageCliTest(unittest.TestCase):
         self.assertTrue(os.path.isdir(os.path.join(self.root, "a", "b", "c")))
         self.assertEqual(0, self.cli._main_local("mkdir", ["-p", path]))
 
+    def test_rm_stays_inside_storage_root(self):
+        storage_root = os.path.join(self.root, "root")
+        outside = os.path.join(self.root, "outside")
+        inside = os.path.join(storage_root, "dir")
+        os.makedirs(outside)
+        os.makedirs(inside)
+        old = os.environ.get("STORAGE_ROOT")
+        os.environ["STORAGE_ROOT"] = "file://" + storage_root
+        try:
+            self.assertEqual(2, self.cli._main_local("rm", ["-rf", "file://" + outside]))
+            self.assertTrue(os.path.isdir(outside))
+            self.assertEqual(0, self.cli._main_local("rm", ["-rf", "file://" + inside]))
+            self.assertFalse(os.path.exists(inside))
+            os.environ.pop("STORAGE_ROOT", None)
+            self.assertEqual(2, self.cli._main_local("rm", ["-rf", "file://" + outside]))
+            self.assertTrue(os.path.isdir(outside))
+        finally:
+            if old is None:
+                os.environ.pop("STORAGE_ROOT", None)
+            else:
+                os.environ["STORAGE_ROOT"] = old
+
     def test_cp_include_copies_only_matching_files(self):
         src = os.path.join(self.root, "src")
         nested = os.path.join(src, "nested")

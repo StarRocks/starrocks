@@ -4,16 +4,10 @@
 -- must handle Parquet ones: FE planning (local and on BE), statistics, the metadata tables read on BE, compaction and
 -- snapshot expiry. A v3 table upgraded to v4 keeps its Avro manifests next to the new Parquet ones.
 
-create external catalog iceberg_v4_rw_${uuid0} PROPERTIES ("type"="iceberg",
-    "iceberg.catalog.type"="hive",
-    "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("iceberg_v4_rw_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 
 create database iceberg_v4_rw_${uuid0}.db_${uuid0} properties (
-    "location" = "oss://${oss_bucket}/v4_rw_${uuid0}/db_${uuid0}"
+    "location" = "${storage_root}/v4_rw_${uuid0}/db_${uuid0}"
 );
 set catalog iceberg_v4_rw_${uuid0};
 use db_${uuid0};
@@ -93,4 +87,4 @@ drop database db_${uuid0};
 set catalog default_catalog;
 drop catalog iceberg_v4_rw_${uuid0};
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/v4_rw_${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/v4_rw_${uuid0} >/dev/null || echo "exit 0" >/dev/null

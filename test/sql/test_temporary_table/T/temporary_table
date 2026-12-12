@@ -90,7 +90,7 @@ create temporary table `t` (
     `c1` int,
     `c2` int
 ) engine=OLAP primary key(`c1`) distributed by hash(`c1`) buckets 3 properties("replication_num" = "1");
-select * from `t` into outfile "oss://${oss_bucket}/test_temporary_table/${uuid0}/" properties("aws.s3.access_key"="${oss_ak}","aws.s3.secret_key"="${oss_sk}","aws.s3.endpoint"="${oss_endpoint}");
+select * from `t` into outfile "${storage_root}/test_temporary_table/${uuid0}/" properties(${storage_props});
 
 -- name: test_export
 create temporary table `t` (
@@ -98,12 +98,10 @@ create temporary table `t` (
     `c2` int
 ) engine=OLAP primary key(`c1`) distributed by hash(`c1`) buckets 3 properties("replication_num" = "1");
 export table `t`
-TO "oss://${oss_bucket}/test_temporary_table/${uuid0}/"
+TO "${storage_root}/test_temporary_table/${uuid0}/"
 WITH BROKER
 (
-    "fs.oss.accessKeyId" = "${oss_ak}",
-    "fs.oss.accessKeySecret" = "${oss_sk}",
-    "fs.oss.endpoint" = "${oss_endpoint}"
+    ${storage_props}
 );
 
 -- name: test_sys_temp_tables @native

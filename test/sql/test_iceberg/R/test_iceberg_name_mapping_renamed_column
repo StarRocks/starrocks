@@ -1,22 +1,13 @@
 -- name: test_iceberg_name_mapping_renamed_column
-create external catalog iceberg_nm_${uuid0} PROPERTIES ("type"="iceberg",
-    "iceberg.catalog.type"="hive",
-    "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("iceberg_nm_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 -- result:
+None
 -- !result
-create external catalog hive_nm_${uuid0} PROPERTIES ("type"="hive",
-    "hive.metastore.uris"="${hive_metastore_uris}",
-    "aws.s3.access_key"="${oss_ak}",
-    "aws.s3.secret_key"="${oss_sk}",
-    "aws.s3.endpoint"="${oss_endpoint}"
-);
+function: create_catalog("hive_nm_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 -- result:
+None
 -- !result
-create database iceberg_nm_${uuid0}.nm_db_${uuid0} properties ("location" = "oss://${oss_bucket}/nm_db_${uuid0}/iceberg");
+create database iceberg_nm_${uuid0}.nm_db_${uuid0} properties ("location" = "${storage_root}/nm_db_${uuid0}/iceberg");
 -- result:
 -- !result
 create table hive_nm_${uuid0}.nm_db_${uuid0}.src(
@@ -24,7 +15,7 @@ create table hive_nm_${uuid0}.nm_db_${uuid0}.src(
     c1 string,
     c2 int,
     c3 int
-) properties ("file_format" = "parquet", "location" = "oss://${oss_bucket}/nm_db_${uuid0}/src");
+) properties ("file_format" = "parquet", "location" = "${storage_root}/nm_db_${uuid0}/src");
 -- result:
 -- !result
 insert into hive_nm_${uuid0}.nm_db_${uuid0}.src values (1, 'a', 10, 100), (2, 'b', 20, 200);
@@ -38,7 +29,7 @@ create table iceberg_nm_${uuid0}.nm_db_${uuid0}.t(
 );
 -- result:
 -- !result
-alter table iceberg_nm_${uuid0}.nm_db_${uuid0}.t execute add_files(location="oss://${oss_bucket}/nm_db_${uuid0}/src", file_format="parquet");
+alter table iceberg_nm_${uuid0}.nm_db_${uuid0}.t execute add_files(location="${storage_root}/nm_db_${uuid0}/src", file_format="parquet");
 -- result:
 -- !result
 alter table iceberg_nm_${uuid0}.nm_db_${uuid0}.t set ("schema.name-mapping.default" = '[{"field-id": 1, "names": ["id"]}, {"field-id": 2, "names": ["c1"]}, {"field-id": 3, "names": ["c2"]}, {"field-id": 4, "names": ["c3"]}]');
@@ -92,7 +83,7 @@ drop catalog iceberg_nm_${uuid0};
 drop catalog hive_nm_${uuid0};
 -- result:
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/nm_db_${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/nm_db_${uuid0} >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 
