@@ -989,14 +989,13 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
                 .getStorageVolumeIdOfTable(table.getId());
 
         try {
-            onCreate(db, table, storageVolumeId, stmt.isSetIfNotExists());
+            return onCreate(db, table, storageVolumeId, stmt.isSetIfNotExists());
         } catch (DdlException e) {
             if (table.isCloudNativeTable()) {
                 GlobalStateMgr.getCurrentState().getStorageVolumeMgr().unbindTableToStorageVolume(table.getId());
             }
             throw e;
         }
-        return true;
     }
 
     @Override
@@ -2347,7 +2346,8 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
         table.setStorageInfo(pathInfo, dataCacheInfo);
     }
 
-    public void onCreate(Database db, Table table, String storageVolumeId, boolean isSetIfNotExists)
+    // Returns false if IF NOT EXISTS found the name taken and the built table was discarded.
+    public boolean onCreate(Database db, Table table, String storageVolumeId, boolean isSetIfNotExists)
             throws DdlException {
         // check database exists again, because database can be dropped when creating table
         if (!tryLock(false)) {
@@ -2391,6 +2391,7 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
         // anything to roll back.
         boolean journaled = false;
         boolean createFinished = false;
+        boolean lostIfNotExistsRace = false;
         try {
             try {
                 if (!db.isExist()) {
@@ -2403,8 +2404,12 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
                         ErrorReport.reportDdlException(ErrorCode.ERR_CANT_CREATE_TABLE, table.getName(),
                                 "table already exists");
                     } else {
-                        LOG.info("Create table[{}] which already exists", table.getName());
-                        return;
+                        // Lost a concurrent IF NOT EXISTS race: discard the built table after unlocking,
+                        // or its replicas are orphaned.
+                        LOG.info("Create table[{}] which already exists, discard the table built for it, tableId: {}",
+                                table.getName(), table.getId());
+                        lostIfNotExistsRace = true;
+                        return false;
                     }
                 }
 
@@ -2452,6 +2457,26 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
             if (journaled && !createFinished) {
                 rollbackJournaledCreate(db, table);
             }
+            if (lostIfNotExistsRace) {
+                discardUnregisteredTable(db, table);
+            }
+        }
+        return true;
+    }
+
+    private void discardUnregisteredTable(Database db, Table table) {
+        String tableName = table.getName();
+        try {
+            if (table.isCloudNativeTableOrMaterializedView()) {
+                // As LakeTableHelper.deleteTable, but without evicting a recycle-bin entry of the same name.
+                ((OlapTable) table).removeTableBinds(false);
+                recycleBin.recycleUnregisteredTable(db.getId(), table);
+            } else {
+                table.delete(db.getId(), false);
+            }
+        } catch (Throwable t) {
+            LOG.warn("failed to discard table {}.{} (id {}) after losing an IF NOT EXISTS race",
+                    db.getFullName(), tableName, table.getId(), t);
         }
     }
 
@@ -3785,7 +3810,9 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
                 storageVolumeId = GlobalStateMgr.getCurrentState().getStorageVolumeMgr()
                         .getStorageVolumeIdOfTable(materializedView.getId());
             }
-            onCreate(db, materializedView, storageVolumeId, stmt.isIfNotExists());
+            if (!onCreate(db, materializedView, storageVolumeId, stmt.isIfNotExists())) {
+                return; // lost an IF NOT EXISTS race, no refresh task for the discarded MV
+            }
         } catch (DdlException e) {
             if (materializedView.isCloudNativeMaterializedView()) {
                 GlobalStateMgr.getCurrentState().getStorageVolumeMgr().unbindTableToStorageVolume(materializedView.getId());
@@ -5454,8 +5481,9 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
             if (stmt.isSecurity()) {
                 view.setSecurity(stmt.isSecurity());
             }
-            onCreate(db, view, "", stmt.isSetIfNotExists());
-            LOG.info("successfully create view[" + tableName + "-" + view.getId() + "]");
+            if (onCreate(db, view, "", stmt.isSetIfNotExists())) {
+                LOG.info("successfully create view[" + tableName + "-" + view.getId() + "]");
+            }
         }
     }
 
