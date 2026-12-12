@@ -111,6 +111,31 @@ public class SecurityIntegrationTest {
         Analyzer.analyze(parseAlter("\"authentication_ldap_simple_server_host\" = \"ldap.example.com\""), ctx);
     }
 
+    /**
+     * CREATE SECURITY INTEGRATION IF NOT EXISTS must be accepted by the analyzer when the integration
+     * already exists, while the plain form must still be rejected.
+     */
+    @Test
+    public void testCreateIfNotExists() {
+        Map<String, String> properties = new HashMap<>();
+        properties.put("type", "authentication_ldap_simple");
+        authenticationMgr.replayCreateSecurityIntegration("ldap_si", properties);
+
+        String props = " ldap_si PROPERTIES(\"type\" = \"authentication_jwt\", \"jwks_url\" = \"jwks.json\", "
+                + "\"principal_field\" = \"sub\")";
+        CreateSecurityIntegrationStatement plain = (CreateSecurityIntegrationStatement) SqlParser.parseSingleStatement(
+                "CREATE SECURITY INTEGRATION" + props, ctx.getSessionVariable().getSqlMode());
+        Assertions.assertFalse(plain.isIfNotExists());
+        SemanticException e = Assertions.assertThrows(SemanticException.class, () -> Analyzer.analyze(plain, ctx));
+        Assertions.assertTrue(e.getMessage().contains("already exists"), e.getMessage());
+
+        CreateSecurityIntegrationStatement ifNotExists =
+                (CreateSecurityIntegrationStatement) SqlParser.parseSingleStatement(
+                        "CREATE SECURITY INTEGRATION IF NOT EXISTS" + props, ctx.getSessionVariable().getSqlMode());
+        Assertions.assertTrue(ifNotExists.isIfNotExists());
+        Analyzer.analyze(ifNotExists, ctx);
+    }
+
     private AlterSecurityIntegrationStatement parseAlter(String setClause) {
         return (AlterSecurityIntegrationStatement) SqlParser.parseSingleStatement(
                 "ALTER SECURITY INTEGRATION ldap_si SET (" + setClause + ")",

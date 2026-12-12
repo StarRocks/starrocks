@@ -1757,7 +1757,7 @@ public class RedirectStatusTest {
 
     @Test
     public void testCreateSecurityIntegrationStatement() {
-        CreateSecurityIntegrationStatement stmt = new CreateSecurityIntegrationStatement(null, null, null);
+        CreateSecurityIntegrationStatement stmt = new CreateSecurityIntegrationStatement(false, null, null, null);
         Assertions.assertEquals(RedirectStatus.FORWARD_WITH_SYNC, RedirectStatus.getRedirectStatus(stmt));
     }
 
@@ -1938,7 +1938,7 @@ public class RedirectStatusTest {
 
     @Test
     public void testCreateSecurityIntegrationStatementCoverage() {
-        CreateSecurityIntegrationStatement stmt = new CreateSecurityIntegrationStatement(null, null, null);
+        CreateSecurityIntegrationStatement stmt = new CreateSecurityIntegrationStatement(false, null, null, null);
         Assertions.assertEquals(RedirectStatus.FORWARD_WITH_SYNC, RedirectStatus.getRedirectStatus(stmt));
     }
 
