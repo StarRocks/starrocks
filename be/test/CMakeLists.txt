@@ -11,6 +11,7 @@ set(EXEC_FILES
         ./connector_sink/iceberg_table_sink_test.cpp
         ./platform/fs_broker_test.cpp
         ./exec/pipeline/schedule/observer_test.cpp
+        ./exec/pipeline/aggregate_distinct_limit_test.cpp
         ./compute_env/spill/spill_observable_test.cpp
         ./exec/pipeline/spill_process_channel_test.cpp
         ./exec/pipeline/hash_join_build_chunk_slicer_test.cpp

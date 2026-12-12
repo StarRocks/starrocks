@@ -26,10 +26,12 @@ public:
     AggregateDistinctBlockingSinkOperator(AggregatorPtr aggregator, OperatorFactory* factory, int32_t id,
                                           int32_t plan_node_id, int32_t driver_sequence,
                                           std::atomic<int64_t>& shared_limit_countdown,
+                                          Observable& shared_limit_observable,
                                           const char* name = "aggregate_distinct_blocking_sink")
             : Operator(factory, id, name, plan_node_id, false, driver_sequence),
               _aggregator(std::move(aggregator)),
-              _shared_limit_countdown(shared_limit_countdown) {
+              _shared_limit_countdown(shared_limit_countdown),
+              _shared_limit_observable(shared_limit_observable) {
         _aggregator->set_aggr_phase(AggrPhase2);
         _aggregator->ref();
     }
@@ -37,8 +39,12 @@ public:
     ~AggregateDistinctBlockingSinkOperator() override = default;
 
     bool has_output() const override { return false; }
-    bool need_input() const override { return !is_finished(); }
-    bool is_finished() const override { return _is_finished || _aggregator->is_finished(); }
+    // Not !is_finished(): once the shared LIMIT is filled the sink reports finished but still takes a chunk, and
+    // push_chunk then finishes it without adding keys. An operator that wraps this sink and finishes it only from
+    // push_chunk or at the end of its input (BucketProcessSinkOperator, MultilaneOperator) would otherwise stop
+    // pushing and wait forever.
+    bool need_input() const override { return !_is_finished && !_aggregator->is_finished(); }
+    bool is_finished() const override { return _is_finished || _aggregator->is_finished() || _shared_limit_reached(); }
     Status set_finishing(RuntimeState* state) override;
 
     Status prepare(RuntimeState* state) override;
@@ -59,10 +65,18 @@ protected:
     AggregatorPtr _aggregator = nullptr;
 
 private:
+    // Whether the sinks of this aggregation together already hold as many keys as the LIMIT needs. The input of a
+    // blocking distinct sink is partitioned by key, so a key is counted by one sink only.
+    bool _shared_limit_reached() const;
+    // Whether this aggregation has written keys to its spiller (only spillable sinks have one).
+    bool _spilled() const;
+
     DECLARE_ONCE_DETECTOR(_set_finishing_once)
     // Whether prev operator has no output
     bool _is_finished = false;
     std::atomic<int64_t>& _shared_limit_countdown;
+    // The other sinks sharing _shared_limit_countdown, woken when it runs out (see push_chunk).
+    Observable& _shared_limit_observable;
 };
 
 class AggregateDistinctBlockingSinkOperatorFactory final : public OperatorFactory {
@@ -85,7 +99,7 @@ public:
     OperatorPtr create(int32_t degree_of_parallelism, int32_t driver_sequence) override {
         return std::make_shared<AggregateDistinctBlockingSinkOperator>(
                 _aggregator_factory->get_or_create(driver_sequence), this, _id, _plan_node_id, driver_sequence,
-                _aggregator_factory->get_shared_limit_countdown());
+                _aggregator_factory->get_shared_limit_countdown(), _aggregator_factory->shared_limit_observable());
     }
 
     AggregatorFactoryPtr& aggregator_factory() { return _aggregator_factory; }

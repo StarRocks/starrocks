@@ -22,7 +22,18 @@ namespace starrocks::pipeline {
 Status AggregateDistinctBlockingSinkOperator::prepare(RuntimeState* state) {
     RETURN_IF_ERROR(Operator::prepare(state));
     _aggregator->attach_sink_observer(state, this->_observer);
+    _shared_limit_observable.add_observer(state, this->_observer);
     return Status::OK();
+}
+
+bool AggregateDistinctBlockingSinkOperator::_shared_limit_reached() const {
+    return _aggregator->limit() != -1 && _aggregator->params()->enable_pipeline_share_limit &&
+           _shared_limit_countdown.load(std::memory_order_relaxed) <= 0;
+}
+
+bool AggregateDistinctBlockingSinkOperator::_spilled() const {
+    const auto& spiller = _aggregator->spiller();
+    return spiller != nullptr && spiller->spilled();
 }
 
 Status AggregateDistinctBlockingSinkOperator::prepare_local_state(RuntimeState* state) {
@@ -73,27 +84,49 @@ StatusOr<ChunkPtr> AggregateDistinctBlockingSinkOperator::pull_chunk(RuntimeStat
 
 Status AggregateDistinctBlockingSinkOperator::push_chunk(RuntimeState* state, const ChunkPtr& chunk) {
     DCHECK_LE(chunk->num_rows(), state->chunk_size());
+    // Without aggregate functions a key is final once it is in the hash set, so when the set (or, with a shared
+    // limit, all drivers together) holds as many keys as the LIMIT needs, no later input can change the result.
+    const bool limit_with_no_agg = _aggregator->limit() != -1;
+    auto reached_limit = [&]() {
+        return limit_with_no_agg &&
+               (_aggregator->hash_set_variant().size() >= _aggregator->limit() || _shared_limit_reached());
+    };
     {
         SCOPED_TIMER(_aggregator->agg_compute_timer());
-        bool limit_with_no_agg = _aggregator->limit() != -1;
         auto size = _aggregator->hash_set_variant().size();
-        if (limit_with_no_agg) {
-            if (size >= _aggregator->limit() || (_aggregator->params()->enable_pipeline_share_limit &&
-                                                 _shared_limit_countdown.load(std::memory_order_relaxed) <= 0)) {
-                (void)set_finishing(state);
-                return Status::OK();
-            }
+        if (reached_limit()) {
+            (void)set_finishing(state);
+            return Status::OK();
         }
         RETURN_IF_ERROR(_aggregator->evaluate_groupby_exprs(chunk.get()));
         TRY_CATCH_BAD_ALLOC(_aggregator->build_hash_set(chunk->num_rows()));
         if (limit_with_no_agg && _aggregator->params()->enable_pipeline_share_limit) {
-            _shared_limit_countdown.fetch_sub(_aggregator->hash_set_variant().size() - size, std::memory_order_relaxed);
+            const auto inserted = static_cast<int64_t>(_aggregator->hash_set_variant().size() - size);
+            const int64_t before = _shared_limit_countdown.fetch_sub(inserted, std::memory_order_relaxed);
+            if (before > 0 && before <= inserted) {
+                // This chunk used up the LIMIT that all sinks of this aggregation share. The input is partitioned by
+                // key, so the other sinks may get no more input at all and never run push_chunk to see it: wake
+                // them. They report finished (is_finished) and end, and once every sink has ended the local exchange
+                // feeding them stops its producer, which otherwise reads to the end of its input.
+                _shared_limit_observable.notify_sink_observers();
+            }
         }
         TRY_CATCH_BAD_ALLOC(_aggregator->try_convert_to_two_level_set());
 
         _aggregator->update_num_input_rows(chunk->num_rows());
     }
 
+    // Finish as soon as this chunk fills the LIMIT, not when the next one arrives: the upstream exchange may send
+    // nothing more until every sender has read all of its input.
+    //
+    // Not once the aggregation has spilled: its source then restores keys from the spill only, and the keys of this
+    // chunk are spilled by the caller after push_chunk returns (the push_chunk of
+    // SpillableAggregateDistinctBlockingSinkOperator and SpillablePartitionWiseDistinctSinkOperator), and not at all
+    // once the sink is finished. Finishing here would drop them, so a spilled sink keeps reading to the end of its
+    // input, as before.
+    if (reached_limit() && !_spilled()) {
+        return set_finishing(state);
+    }
     return Status::OK();
 }
 Status AggregateDistinctBlockingSinkOperator::reset_state(RuntimeState* state,
