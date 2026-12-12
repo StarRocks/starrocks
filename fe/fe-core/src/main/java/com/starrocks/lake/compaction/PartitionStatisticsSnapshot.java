@@ -22,12 +22,15 @@ public class PartitionStatisticsSnapshot {
     private final PartitionIdentifier partition;
     // deep copy
     private final PartitionStatistics.CompactionPriority priority;
+    private final long priorityRevision;
     // deep copy
     private final Quantiles compactionScore;
 
     public PartitionStatisticsSnapshot(@NotNull PartitionStatistics ps) {
         this.partition = ps.getPartition();
-        this.priority = ps.getPriority();
+        PartitionStatistics.PrioritySnapshot prioritySnapshot = ps.snapshotPriority();
+        this.priority = prioritySnapshot.priority();
+        this.priorityRevision = prioritySnapshot.revision();
         this.compactionScore = new Quantiles(ps.getCompactionScore());
     }
 
@@ -37,6 +40,10 @@ public class PartitionStatisticsSnapshot {
 
     PartitionStatistics.CompactionPriority getPriority() {
         return priority;
+    }
+
+    long getPriorityRevision() {
+        return priorityRevision;
     }
 
     Quantiles getCompactionScore() {

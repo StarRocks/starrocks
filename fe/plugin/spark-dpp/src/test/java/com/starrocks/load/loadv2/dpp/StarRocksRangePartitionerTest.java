@@ -171,14 +171,10 @@ public class StarRocksRangePartitionerTest {
 
     @Test
     public void testUnpartitionedPartitioner() {
-        List<String> partitionColumns = new ArrayList<>();
         List<String> bucketColumns = new ArrayList<>();
         bucketColumns.add("key");
         EtlJobConfig.EtlPartitionInfo partitionInfo = new EtlJobConfig.EtlPartitionInfo(
                 "UNPARTITIONED", null, bucketColumns, null);
-        List<StarRocksRangePartitioner.PartitionRangeKey> partitionRangeKeys = new ArrayList<>();
-        List<Class> partitionSchema = new ArrayList<>();
-        partitionSchema.add(Integer.class);
         List<Integer> partitionKeyIndexes = new ArrayList<>();
         partitionKeyIndexes.add(0);
         StarRocksRangePartitioner rangePartitioner = new StarRocksRangePartitioner(partitionInfo, partitionKeyIndexes, null);

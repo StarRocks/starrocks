@@ -1583,8 +1583,6 @@ public class CompactionSchedulerTest {
 
     @Test
     public void testScheduleNewCompactionAbortsCancelledRunningJob() throws Exception {
-        // An empty CompactionMgr so scheduleNewCompaction starts no new compactions and only processes the
-        // running one below.
         CompactionMgr compactionManager = new CompactionMgr();
 
         MockedWarehouseManager mockedWarehouseManager = new MockedWarehouseManager();
@@ -1622,12 +1620,15 @@ public class CompactionSchedulerTest {
             }
         };
         compactionScheduler.getRunningCompactions().put(partitionId, job);
+        // A new request arrives before the scheduler retires the current job.
+        PartitionStatistics nextRequest = compactionManager.triggerManualCompaction(partitionId);
 
         compactionScheduler.runOneCycle();
 
         // The cancelled but still-running compaction is removed and its transaction aborted on the
         // scheduler thread.
         Assertions.assertFalse(compactionScheduler.getRunningCompactions().containsKey(partitionId));
+        Assertions.assertEquals(PartitionStatistics.CompactionPriority.MANUAL_COMPACT, nextRequest.getPriority());
         new Verifications() {
             {
                 globalTransactionMgr.abortTransaction(anyLong, 100L, anyString, (List) any, (List) any, null);
