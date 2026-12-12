@@ -89,6 +89,24 @@ function: assert_equal_result("select id from mixed where variant_query(v, '$.i'
 -- result:
 None
 -- !result
+set cbo_variant_path_rewrite = true;
+-- result:
+-- !result
+function: assert_equal_result("select id from mixed where get_variant_int(v, '$.i') between 5 and 160 order by id", "select id from plain where get_variant_int(v, '$.i') between 5 and 160 order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from mixed where get_variant_string(v, '$.s') in ('alpha', 'r150', 'ten') order by id", "select id from plain where get_variant_string(v, '$.s') in ('alpha', 'r150', 'ten') order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from mixed where variant_query(v, '$.i') is null order by id", "select id from plain where variant_query(v, '$.i') is null order by id")
+-- result:
+None
+-- !result
+set cbo_variant_path_rewrite = false;
+-- result:
+-- !result
 function: assert_equal_result("select variant_typeof(variant_query(v, '$.i')), count(*), sum(get_variant_int(v, '$.i')) from mixed group by 1 order by 1", "select variant_typeof(variant_query(v, '$.i')), count(*), sum(get_variant_int(v, '$.i')) from plain group by 1 order by 1")
 -- result:
 None
@@ -342,6 +360,52 @@ set cbo_variant_path_rewrite = false;
 function: assert_equal_result("select id from evo where get_variant_string(v, '$.a') in ('a5001', 'a7001') order by id", "select id from evo_plain where get_variant_string(v, '$.a') in ('a5001', 'a7001') order by id")
 -- result:
 None
+-- !result
+set cbo_variant_path_rewrite = true;
+-- result:
+-- !result
+function: assert_equal_result("select id from evo where get_variant_int(v, '$.a') = 5 order by id", "select id from evo_plain where get_variant_int(v, '$.a') = 5 order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo where get_variant_int(v, '$.a') between 20 and 30 order by id", "select id from evo_plain where get_variant_int(v, '$.a') between 20 and 30 order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo where get_variant_int(v, '$.a') > 100000 order by id", "select id from evo_plain where get_variant_int(v, '$.a') > 100000 order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo where get_variant_int(v, '$.a') = 9007199254742993 order by id", "select id from evo_plain where get_variant_int(v, '$.a') = 9007199254742993 order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo where get_variant_int(v, '$.a') < 0 order by id", "select id from evo_plain where get_variant_int(v, '$.a') < 0 order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo where get_variant_string(v, '$.a') = 'a5001' order by id", "select id from evo_plain where get_variant_string(v, '$.a') = 'a5001' order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo where get_variant_string(v, '$.a') in ('a5001', 'a7001') order by id", "select id from evo_plain where get_variant_string(v, '$.a') in ('a5001', 'a7001') order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo where get_variant_string(v, '$.a') > 'a5050' order by id", "select id from evo_plain where get_variant_string(v, '$.a') > 'a5050' order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo where get_variant_string(v, '$.b') = 'b1050' order by id", "select id from evo_plain where get_variant_string(v, '$.b') = 'b1050' order by id")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from evo where get_variant_string(v, '$.b') >= 'b4090' order by id", "select id from evo_plain where get_variant_string(v, '$.b') >= 'b4090' order by id")
+-- result:
+None
+-- !result
+set cbo_variant_path_rewrite = false;
+-- result:
 -- !result
 function: assert_equal_result("select id, cast(v as string) from evo order by id % 7, id", "select id, cast(v as string) from evo_plain order by id % 7, id")
 -- result:

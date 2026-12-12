@@ -214,6 +214,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -1591,6 +1592,9 @@ public class IcebergMetadata implements ConnectorMetadata {
                 scalarOperators, identityStringPartitionColumns(icebergTable));
         boolean existPartitionTransformedEvolution = icebergTable.hasPartitionTransformedEvolution();
         Expression icebergPredicate = convertPredicate(icebergTable, residual.pushable);
+        // Files whose bounds of a variant path exclude the comparison of a rewritten variant path are skipped.
+        List<VariantBoundsPruner.PathPredicate> variantPredicates =
+                VariantBoundsPruner.extract(scalarOperators, icebergTable.getReadSchema());
 
         List<FileScanTask> icebergScanTasks = Lists.newArrayList();
         try (CloseableIterator<FileScanTask> iterator =
@@ -1601,6 +1605,9 @@ public class IcebergMetadata implements ConnectorMetadata {
                 FileScanTask scanTask = iterator.next();
                 if (residual.hasResidual() && !PartitionCastPredicatePruner.partitionMayMatch(residual.residual,
                         icebergPartitionValues(scanTask, icebergTable, existPartitionTransformedEvolution))) {
+                    continue;
+                }
+                if (!VariantBoundsPruner.mayMatch(scanTask.file(), variantPredicates)) {
                     continue;
                 }
 
@@ -1810,6 +1817,12 @@ public class IcebergMetadata implements ConnectorMetadata {
             baseSource = filterByPartitionResidual(baseSource, residual.residual, icebergTable,
                     icebergTable.hasPartitionTransformedEvolution());
         }
+        // Files whose bounds of a variant path exclude the comparison of a rewritten variant path are skipped.
+        List<VariantBoundsPruner.PathPredicate> variantPredicates =
+                VariantBoundsPruner.extract(scalarOperators, icebergTable.getReadSchema());
+        if (!variantPredicates.isEmpty()) {
+            baseSource = filterByVariantBounds(baseSource, variantPredicates);
+        }
 
         IcebergTableMORParams tableFullMORParams = param.getTableFullMORParams();
         if (tableFullMORParams.isEmpty()) {
@@ -1870,6 +1883,45 @@ public class IcebergMetadata implements ConnectorMetadata {
                     iterator.close();
                 } catch (Exception ignore) {
                 }
+            }
+        };
+    }
+
+    // Wraps a streaming source, dropping files whose bounds of a variant path exclude a comparison of that path.
+    private RemoteFileInfoSource filterByVariantBounds(RemoteFileInfoSource base,
+                                                       List<VariantBoundsPruner.PathPredicate> predicates) {
+        return new RemoteFileInfoSource() {
+            private RemoteFileInfo next;
+
+            private void advance() {
+                while (next == null && base.hasMoreOutput()) {
+                    RemoteFileInfo candidate = base.getOutput();
+                    if (candidate instanceof IcebergRemoteFileInfo &&
+                            !VariantBoundsPruner.mayMatch(
+                                    ((IcebergRemoteFileInfo) candidate).getFileScanTask().file(), predicates)) {
+                        continue;
+                    }
+                    next = candidate;
+                }
+            }
+
+            @Override
+            public RemoteFileInfo getOutput() {
+                advance();
+                RemoteFileInfo result = next;
+                next = null;
+                return result;
+            }
+
+            @Override
+            public boolean hasMoreOutput() {
+                advance();
+                return next != null;
+            }
+
+            @Override
+            public void close() throws Exception {
+                base.close();
             }
         };
     }
@@ -2097,17 +2149,34 @@ public class IcebergMetadata implements ConnectorMetadata {
                     .planWith(planningExecutor);
         }
 
+        // The bounds of a variant column are needed to skip files by the comparisons of its paths. The paths are bound
+        // to the schema that the scan reads, which is not the latest schema of the table for a time travel, while the
+        // statistics are requested by name against the schema of the scan, which an incremental scan takes from the
+        // current table. So the paths keep their field ids and each id is resolved to a name in the schema of the scan;
+        // a field that it does not have is left out, and the request of the caller stays as it is.
+        Schema scanSchema = scan.schema();
+        List<String> variantColumns = VariantBoundsPruner.variantColumnNames(
+                VariantBoundsPruner.extract(Utils.extractConjuncts(params.getPredicate()), icebergTable.getReadSchema()),
+                scanSchema);
+
         if (enableCollectColumnStats) {
             // Request the statistics of the given columns only (e.g. the min/max optimization), so the scan can be
-            // served from the manifest cache when it keeps them. Without stats columns (the column-statistics path),
-            // or when a name does not resolve against the scan schema, request all.
-            Schema scanSchema = scan.schema();
-            if (statsColumnNames != null && !statsColumnNames.isEmpty() &&
-                    statsColumnNames.stream().allMatch(name -> scanSchema.findField(name) != null)) {
-                scan = (Scan) scan.includeColumnStats(statsColumnNames);
+            // served from the manifest cache when it keeps them, plus the variant columns that the predicate reads.
+            // Without stats columns (the column-statistics path), or when a name does not resolve against the scan
+            // schema, request all.
+            Set<String> requestedColumnNames = statsColumnNames;
+            if (requestedColumnNames != null && !requestedColumnNames.isEmpty() && !variantColumns.isEmpty()) {
+                requestedColumnNames = new LinkedHashSet<>(requestedColumnNames);
+                requestedColumnNames.addAll(variantColumns);
+            }
+            if (requestedColumnNames != null && !requestedColumnNames.isEmpty() &&
+                    requestedColumnNames.stream().allMatch(name -> scanSchema.findField(name) != null)) {
+                scan = (Scan) scan.includeColumnStats(requestedColumnNames);
             } else {
                 scan = (Scan) scan.includeColumnStats();
             }
+        } else if (!variantColumns.isEmpty()) {
+            scan = (Scan) scan.includeColumnStats(variantColumns);
         }
 
         if (icebergPredicate.op() != Expression.Operation.TRUE) {
