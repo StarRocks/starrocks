@@ -1,5 +1,5 @@
 -- name: test_iceberg_partition_expression_prune
-function: create_iceberg_catalog("ice_cat_${uuid0}", {"iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
+function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 -- result:
 None
 -- !result
@@ -242,8 +242,9 @@ function: assert_explain_verbose_contains("select c1 from t_evo_${uuid0} where i
 -- result:
 None
 -- !result
-create external catalog hive_cat_${uuid0} PROPERTIES ("type"="hive", "hive.metastore.uris"="${hive_metastore_uris}", ${storage_props});
+function: create_catalog("hive_cat_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 -- result:
+None
 -- !result
 create table t_eq_${uuid0} (id int, v string, s string, i int) partition by (s, i) properties ("format-version" = "2");
 -- result:
