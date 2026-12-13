@@ -190,7 +190,7 @@ public abstract class RangerAccessController extends ExternalAccessController im
                                    RangerAccessResultProcessor auditHandler) {
         RangerStarRocksAccessRequest request = RangerStarRocksAccessRequest.createAccessRequest(
                 resource, context.getCurrentUserIdentity(), context.getGroups(),
-                PrivilegeType.SELECT.name().toLowerCase(ENGLISH), rangerPlugin.getClusterName());
+                PrivilegeType.SELECT.name().toLowerCase(ENGLISH), rangerPlugin.getClusterName(), context);
 
         RangerAccessResult result = rangerPlugin.evalDataMaskPolicies(request, auditHandler);
         if (result != null && result.isMaskEnabled()) {
@@ -233,7 +233,7 @@ public abstract class RangerAccessController extends ExternalAccessController im
                                RangerAccessResultProcessor auditHandler) {
         RangerStarRocksAccessRequest request = RangerStarRocksAccessRequest.createAccessRequest(
                 resource, context.getCurrentUserIdentity(), context.getGroups(),
-                PrivilegeType.SELECT.name().toLowerCase(ENGLISH), rangerPlugin.getClusterName());
+                PrivilegeType.SELECT.name().toLowerCase(ENGLISH), rangerPlugin.getClusterName(), context);
         RangerAccessResult result = rangerPlugin.evalRowFilterPolicies(request, auditHandler);
         if (result != null && result.isRowFilterEnabled()) {
             return SqlParser.parseSqlToExpr(result.getFilterExpr(), context.getSessionVariable().getSqlMode());
@@ -242,8 +242,24 @@ public abstract class RangerAccessController extends ExternalAccessController im
         }
     }
 
+    /**
+     * Checks the privilege for the user of {@code context}; the Ranger access cluster name is resolved from this
+     * same session, so the check does not depend on the thread-local {@link ConnectContext}.
+     */
+    protected void hasPermission(RangerAccessResourceImpl resource, ConnectContext context,
+                                 PrivilegeType privilegeType)
+            throws AccessDeniedException {
+        hasPermission(resource, context.getCurrentUserIdentity(), context.getGroups(), privilegeType, context);
+    }
+
     protected void hasPermission(RangerAccessResourceImpl resource, UserIdentity user, Set<String> groups,
                                  PrivilegeType privilegeType)
+            throws AccessDeniedException {
+        hasPermission(resource, user, groups, privilegeType, null);
+    }
+
+    private void hasPermission(RangerAccessResourceImpl resource, UserIdentity user, Set<String> groups,
+                               PrivilegeType privilegeType, ConnectContext session)
             throws AccessDeniedException {
         // root user bypasses Ranger authorization entirely
         if (UserIdentity.ROOT.equals(user)) {
@@ -258,7 +274,7 @@ public abstract class RangerAccessController extends ExternalAccessController im
 
         RangerStarRocksAccessRequest request =
                 RangerStarRocksAccessRequest.createAccessRequest(resource, user, groups, accessType,
-                        rangerPlugin.getClusterName());
+                        rangerPlugin.getClusterName(), session);
         RangerAccessResult result = rangerPlugin.isAccessAllowed(request);
         if (result == null || !result.getIsAllowed()) {
             throw new AccessDeniedException();

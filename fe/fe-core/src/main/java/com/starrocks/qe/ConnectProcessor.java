@@ -47,6 +47,7 @@ import com.starrocks.catalog.Table;
 import com.starrocks.catalog.UserIdentity;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
+import com.starrocks.common.DdlException;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReport;
 import com.starrocks.common.ErrorReportException;
@@ -201,12 +202,14 @@ public class ConnectProcessor {
             replaceDiagnosticsForCommand();
             return;
         }
-        handleResetConnection();
+        // a different user may have been authenticated, so nothing of the previous session is kept
+        resetConnectionSession(false);
+        ctx.getState().setOk();
     }
 
     // COM_RESET_CONNECTION: reset current connection session variables
     private void handleResetConnection() throws IOException {
-        resetConnectionSession();
+        resetConnectionSession(true);
         ctx.getState().setOk();
     }
 
@@ -215,12 +218,17 @@ public class ConnectProcessor {
         ctx.getState().setOk();
     }
 
-    private void resetConnectionSession() {
+    private void resetConnectionSession(boolean keepRangerAccessClusterName) {
         // reconstruct serializer
         ctx.getSerializer().reset();
         ctx.getSerializer().setCapability(ctx.getCapability());
         // reset session variable
-        ctx.resetSessionVariable();
+        if (keepRangerAccessClusterName) {
+            // same user, not re-authenticated: the pinned Ranger cluster name must survive
+            ctx.resetSessionVariableKeepingRangerAccessClusterName();
+        } else {
+            ctx.resetSessionVariable();
+        }
         // drop the previous logical session's diagnostics: COM_CHANGE_USER re-authenticates a
         // different user on this same ConnectContext, and the statements that preserve the
         // diagnostics area (SHOW, SET, transaction control) would otherwise let the new user
@@ -1478,6 +1486,13 @@ public class ConnectProcessor {
                 executor = StmtExecutor.newInternalExecutor(ctx, statement);
                 executor.setProxy();
                 executor.execute();
+                // The forwarded statement must not run under a different Ranger access context than
+                // the one pinned on the follower, so a failed replay of it aborts the statement.
+                if (ctx.getState().getStateType() == QueryState.MysqlStateType.ERR
+                        && StringUtils.containsIgnoreCase(request.modified_variables_sql,
+                        SessionVariable.RANGER_ACCESS_CLUSTER_NAME)) {
+                    throw new DdlException(ctx.getState().getErrorMessage());
+                }
             }
             // 0 for compatibility.
             int idx = request.isSetStmtIdx() ? request.getStmtIdx() : 0;

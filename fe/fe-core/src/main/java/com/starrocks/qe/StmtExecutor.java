@@ -319,6 +319,7 @@ import java.nio.ByteBuffer;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -1559,6 +1560,16 @@ public class StmtExecutor {
         return hintedWarehouse != null && !StringUtils.equalsIgnoreCase(hintedWarehouse, context.getCurrentWarehouseName());
     }
 
+    // The Ranger cluster name is chosen once per session by a trusted front end, never per query.
+    private static void rejectRangerAccessClusterNameHint(Collection<String> names) throws DdlException {
+        for (String name : names) {
+            if (SessionVariable.RANGER_ACCESS_CLUSTER_NAME.equalsIgnoreCase(name)) {
+                throw new DdlException(SessionVariable.RANGER_ACCESS_CLUSTER_NAME
+                        + " cannot be set with a SET_VAR hint");
+            }
+        }
+    }
+
     public void processQueryScopeSetVarHint() throws DdlException {
         Map<String, String> hintSvs = collectQueryScopeSetVarHints(parsedStmt);
 
@@ -1566,6 +1577,7 @@ public class StmtExecutor {
             return;
         }
 
+        rejectRangerAccessClusterNameHint(hintSvs.keySet());
         SessionVariable clonedSessionVariable = context.sessionVariable.clone();
         // apply warehouse
         if (hintSvs.containsKey(SessionVariable.WAREHOUSE_NAME)) {
@@ -1595,6 +1607,7 @@ public class StmtExecutor {
                     if (clonedSessionVariable == null) {
                         clonedSessionVariable = context.sessionVariable.clone();
                     }
+                    rejectRangerAccessClusterNameHint(hint.getValue().keySet());
                     for (Map.Entry<String, String> entry : hint.getValue().entrySet()) {
                         if (entry.getKey().equalsIgnoreCase(SessionVariable.WAREHOUSE_NAME)) {
                             context.applyWarehouseSessionVariable(entry.getValue(), clonedSessionVariable);

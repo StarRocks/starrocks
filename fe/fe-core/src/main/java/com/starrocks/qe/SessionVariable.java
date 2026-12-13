@@ -329,6 +329,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
      */
     public static final String SQL_MODE_STORAGE_NAME = "sql_mode_v2";
     public static final String RESOURCE_GROUP = "resource_group";
+    public static final String RANGER_ACCESS_CLUSTER_NAME = "ranger_access_cluster_name";
     public static final String AUTO_COMMIT = "autocommit";
     public static final String TX_ISOLATION = "tx_isolation";
     public static final String TX_READ_ONLY = "tx_read_only";
@@ -1590,6 +1591,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     // The specified resource group of this session
     @VariableMgr.VarAttr(name = RESOURCE_GROUP, flag = VariableMgr.SESSION_ONLY)
     private String resourceGroup = "";
+
+    // The cluster name sent to Apache Ranger on access requests of this session, matched by policy
+    // conditions such as `accessed-from-cluster`. Empty means the Ranger plugin's configured cluster name.
+    // Only a SET statement by a login user listed in Config.ranger_access_cluster_name_setters can set it,
+    // once per session and never as GLOBAL (see ConnectContext#modifySystemVariable), so that a trusted
+    // front end such as a gateway can pin it and the client cannot change it afterwards.
+    @VariableMgr.VarAttr(name = RANGER_ACCESS_CLUSTER_NAME, flag = VariableMgr.SESSION_ONLY)
+    private String rangerAccessClusterName = "";
 
     // this is used to make mysql client happy
     @VariableMgr.VarAttr(name = AUTO_COMMIT)
@@ -4655,6 +4664,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public String getResourceGroup() {
         return resourceGroup;
+    }
+
+    public String getRangerAccessClusterName() {
+        return rangerAccessClusterName;
+    }
+
+    public void setRangerAccessClusterName(String rangerAccessClusterName) {
+        this.rangerAccessClusterName = rangerAccessClusterName;
     }
 
     public void setResourceGroup(String resourceGroup) {
