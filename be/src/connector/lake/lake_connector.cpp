@@ -2237,6 +2237,16 @@ StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
     if (!force_split && num_total_scan_ranges >= pipeline_dop && !_enable_lake_prepared_physical_split_scan) {
         return false;
     }
+    // With the count gate met, the metadata reads below only serve the skew check. Screen with the planner's
+    // tablet row counts first: when they show no skewed big tablet, skip the reads, which run serially here
+    // and cost one remote GET per tablet on a cold node.
+    if (!force_split && num_total_scan_ranges >= pipeline_dop) {
+        ASSIGN_OR_RETURN(bool may_have_skew,
+                         _may_have_skewed_big_tablet_by_planner_row_counts(scan_ranges, pipeline_dop));
+        if (!may_have_skew) {
+            return false;
+        }
+    }
 
     int64_t num_table_rows = 0;
     int64_t max_tablet_rows = 0;
@@ -2254,24 +2264,9 @@ StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
 
     ASSIGN_OR_RETURN(*splitted_scan_rows, _compute_splitted_scan_rows());
 
-    // Skew detection (only meaningful under prepared-physical-split, see the gate above). A tablet is a
-    // straggler worth splitting when it is BOTH (a) big enough that TabletReader::open will actually split
-    // it -- same lake_tablet_rows_splitted_ratio threshold, so "gate lets it through" matches "reader
-    // really splits it", no wasted pass; AND (b) larger than its per-driver ideal share by skew_split_ratio.
-    // The ideal-share denominator is scan_ranges.size() -- THIS call's slice -- NOT the fragment-wide
-    // num_total_scan_ranges: under group execution / colocate, convert_scan_range_to_morsel_queue_builder
-    // runs once per driver sequence with only that driver's slice of ranges (see
-    // ScanNode::convert_scan_range_to_morsel_queue_factory), while num_total_scan_ranges stays the global
-    // total. num_table_rows/max_tablet_rows above are summed over the slice, so the denominator must share
-    // that scope -- otherwise a uniform layout with one big tablet per driver (slice_rows / global_dop) would
-    // look skewed and split when it should not. In the non-group path scan_ranges.size() equals
-    // num_total_scan_ranges, so this is unchanged there.
-    const int64_t effective_dop = std::max<int64_t>(1, std::min<int64_t>(scan_ranges.size(), pipeline_dop));
-    const int64_t ideal_share_rows = num_table_rows / effective_dop;
-    const bool has_skewed_big_tablet =
-            _enable_lake_prepared_physical_split_scan &&
-            max_tablet_rows >= *splitted_scan_rows * config::lake_tablet_rows_splitted_ratio &&
-            max_tablet_rows > ideal_share_rows * _runtime_state->lake_tablet_internal_parallel_skew_split_ratio();
+    // Skew detection (only meaningful under prepared-physical-split, see the gate above).
+    const bool has_skewed_big_tablet = _has_skewed_big_tablet(num_table_rows, max_tablet_rows, scan_ranges.size(),
+                                                              pipeline_dop, *splitted_scan_rows);
 
     // Count-based gate, now overridable by a skewed big tablet.
     if (!force_split && num_total_scan_ranges >= pipeline_dop && !has_skewed_big_tablet) {
@@ -2294,6 +2289,45 @@ StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
     }
 
     return could;
+}
+
+bool LakeDataSourceProvider::_has_skewed_big_tablet(int64_t num_table_rows, int64_t max_tablet_rows,
+                                                    size_t num_scan_ranges, int32_t pipeline_dop,
+                                                    int64_t splitted_scan_rows) const {
+    // A tablet is a straggler worth splitting when it is BOTH (a) big enough that TabletReader::open will actually
+    // split it -- same lake_tablet_rows_splitted_ratio threshold, so "gate lets it through" matches "reader
+    // really splits it", no wasted pass; AND (b) larger than its per-driver ideal share by skew_split_ratio.
+    // The ideal-share denominator is the number of scan ranges in THIS call's slice -- NOT the fragment-wide
+    // num_total_scan_ranges: under group execution / colocate, convert_scan_range_to_morsel_queue_builder
+    // runs once per driver sequence with only that driver's slice of ranges (see
+    // ScanNode::convert_scan_range_to_morsel_queue_factory), while num_total_scan_ranges stays the global
+    // total. The row counts are summed over the slice, so the denominator must share that scope -- otherwise
+    // a uniform layout with one big tablet per driver (slice_rows / global_dop) would look skewed and split
+    // when it should not. In the non-group path the slice equals num_total_scan_ranges.
+    const int64_t effective_dop = std::max<int64_t>(1, std::min<int64_t>(num_scan_ranges, pipeline_dop));
+    const int64_t ideal_share_rows = num_table_rows / effective_dop;
+    return _enable_lake_prepared_physical_split_scan &&
+           max_tablet_rows >= splitted_scan_rows * config::lake_tablet_rows_splitted_ratio &&
+           max_tablet_rows > ideal_share_rows * _runtime_state->lake_tablet_internal_parallel_skew_split_ratio();
+}
+
+StatusOr<bool> LakeDataSourceProvider::_may_have_skewed_big_tablet_by_planner_row_counts(
+        const std::vector<TScanRangeParams>& scan_ranges, int32_t pipeline_dop) const {
+    int64_t num_table_rows = 0;
+    int64_t max_tablet_rows = 0;
+    for (const auto& tablet_scan_range : scan_ranges) {
+        const auto& internal_scan_range = tablet_scan_range.scan_range.internal_scan_range;
+        // FE reports 0 until its tablet statistics cover the tablet; treat that like a missing count and let
+        // the metadata decide.
+        if (!internal_scan_range.__isset.row_count || internal_scan_range.row_count <= 0) {
+            return true;
+        }
+        num_table_rows += internal_scan_range.row_count;
+        max_tablet_rows = std::max(max_tablet_rows, internal_scan_range.row_count);
+    }
+    ASSIGN_OR_RETURN(auto splitted_scan_rows, _compute_splitted_scan_rows());
+    return _has_skewed_big_tablet(num_table_rows, max_tablet_rows, scan_ranges.size(), pipeline_dop,
+                                  splitted_scan_rows);
 }
 
 StatusOr<int64_t> LakeDataSourceProvider::_compute_splitted_scan_rows() const {

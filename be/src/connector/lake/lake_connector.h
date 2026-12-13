@@ -458,6 +458,12 @@ protected:
 private:
     Status validate_grouped_scan() const;
     Status validate_scan_range(const TScanRange& range) const;
+    // True when, by the planner's per-tablet row counts, the slice may hold a skewed big tablet; also true
+    // when a count is missing, so that the caller reads the tablet metadata.
+    StatusOr<bool> _may_have_skewed_big_tablet_by_planner_row_counts(const std::vector<TScanRangeParams>& scan_ranges,
+                                                                     int32_t pipeline_dop) const;
+    bool _has_skewed_big_tablet(int64_t num_table_rows, int64_t max_tablet_rows, size_t num_scan_ranges,
+                                int32_t pipeline_dop, int64_t splitted_scan_rows) const;
     StatusOr<bool> _could_tablet_internal_parallel(const std::vector<TScanRangeParams>& scan_ranges,
                                                    int32_t pipeline_dop, size_t num_total_scan_ranges,
                                                    TTabletInternalParallelMode::type tablet_internal_parallel_mode,

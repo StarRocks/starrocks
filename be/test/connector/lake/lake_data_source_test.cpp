@@ -987,6 +987,69 @@ TEST_F(LakeDataSourceTest, could_tablet_internal_parallel_skew_gate) {
     EXPECT_FALSE(could_off_lowdop);
 }
 
+// With enough scan ranges to fill pipeline_dop, the skew check first uses the planner's tablet row counts and
+// reads the tablet metadata only when they flag a skewed big tablet or a count is missing. The ranges below
+// name a tablet version that does not exist, so a metadata read surfaces as LakeMetaVersionNotFound.
+TEST_F(LakeDataSourceTest, could_tablet_internal_parallel_skew_gate_uses_planner_row_counts) {
+    auto saved_min_rows = config::tablet_internal_parallel_min_splitted_scan_rows;
+    auto saved_cap_rows = config::lake_prepared_split_max_splitted_scan_rows;
+    auto saved_bytes = config::tablet_internal_parallel_max_splitted_scan_bytes;
+    config::tablet_internal_parallel_min_splitted_scan_rows = 1;
+    config::lake_prepared_split_max_splitted_scan_rows = 4;
+    config::tablet_internal_parallel_max_splitted_scan_bytes = 32;
+    DeferOp restore([&]() {
+        config::tablet_internal_parallel_min_splitted_scan_rows = saved_min_rows;
+        config::lake_prepared_split_max_splitted_scan_rows = saved_cap_rows;
+        config::tablet_internal_parallel_max_splitted_scan_bytes = saved_bytes;
+    });
+
+    auto runtime_state = create_runtime_state_for_test();
+    auto plan_node = create_lake_plan_node();
+    connector::LakeDataSourceProvider provider(plan_node);
+    provider.set_lake_tablet_manager(_tablet_mgr);
+    provider.set_estimated_scan_row_bytes(sizeof(int32_t));
+    provider._runtime_state = runtime_state.get();
+    provider._enable_lake_prepared_physical_split_scan = true;
+
+    const int pipeline_dop = 2;
+    const auto mode = TTabletInternalParallelMode::type::AUTO;
+    auto make_ranges = [&](const std::vector<int64_t>& row_counts) {
+        auto ranges = create_scan_ranges(std::vector<TabletMetadata*>(row_counts.size(), _tablet_metadata.get()));
+        for (size_t i = 0; i < ranges.size(); ++i) {
+            auto& internal_scan_range = ranges[i].scan_range.internal_scan_range;
+            internal_scan_range.__set_version(std::to_string(_tablet_metadata->version() + 100));
+            if (row_counts[i] >= 0) {
+                internal_scan_range.__set_row_count(row_counts[i]);
+            }
+        }
+        return ranges;
+    };
+
+    int64_t scan_parallelism = 0;
+    int64_t splitted_scan_rows = 0;
+
+    // Uniform planner counts: no skew, so no metadata read and no split.
+    auto uniform = make_ranges({50, 50});
+    ASSIGN_OR_ABORT(auto could_uniform,
+                    provider._could_tablet_internal_parallel(uniform, pipeline_dop, uniform.size(), mode,
+                                                             &scan_parallelism, &splitted_scan_rows));
+    EXPECT_FALSE(could_uniform);
+
+    // Skewed planner counts: the metadata decides.
+    auto skewed = make_ranges({100, 2});
+    auto could_skewed = provider._could_tablet_internal_parallel(skewed, pipeline_dop, skewed.size(), mode,
+                                                                 &scan_parallelism, &splitted_scan_rows);
+    EXPECT_TRUE(could_skewed.status().is_lake_meta_version_not_found()) << could_skewed.status();
+
+    // A missing or zero planner count: the metadata decides.
+    for (int64_t unknown : {int64_t{-1}, int64_t{0}}) {
+        auto partial = make_ranges({50, unknown});
+        auto could_partial = provider._could_tablet_internal_parallel(partial, pipeline_dop, partial.size(), mode,
+                                                                      &scan_parallelism, &splitted_scan_rows);
+        EXPECT_TRUE(could_partial.status().is_lake_meta_version_not_found()) << could_partial.status();
+    }
+}
+
 TEST_F(LakeDataSourceTest, get_tablet_schema) {
     SyncPoint::GetInstance()->EnableProcessing();
     DeferOp defer([&]() {
