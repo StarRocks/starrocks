@@ -1055,6 +1055,15 @@ protected:
         return meta;
     }
 
+    // Drop every tablet metadata from the metacache, so that reading it goes to storage.
+    void make_all_cold() { _tablet_mgr->prune_metacache(); }
+
+    // Put the metadata of |meta| in the metacache.
+    void make_hot(const TabletMetadata& meta) {
+        CHECK_OK(_tablet_mgr->get_tablet_metadata(meta.id(), meta.version()).status());
+        CHECK(_tablet_mgr->is_tablet_metadata_cached(meta.id(), meta.version()));
+    }
+
     // The thread and mem tracker of every tablet metadata read.
     void record_metadata_reads() {
         SyncPoint::GetInstance()->EnableProcessing();
@@ -1084,7 +1093,7 @@ protected:
     std::vector<MemTracker*> _read_trackers;
 };
 
-TEST_F(LakeTabletRowCountReadTest, many_tablets_are_read_on_the_pool_with_the_query_tracker) {
+TEST_F(LakeTabletRowCountReadTest, many_cold_tablets_are_read_on_the_pool_with_the_query_tracker) {
     std::vector<std::unique_ptr<TabletMetadata>> tablets;
     std::vector<TabletMetadata*> metas;
     int64_t total_rows = 0;
@@ -1094,6 +1103,7 @@ TEST_F(LakeTabletRowCountReadTest, many_tablets_are_read_on_the_pool_with_the_qu
         total_rows += i * 10;
     }
     auto scan_ranges = create_scan_ranges(metas);
+    make_all_cold();
     record_metadata_reads();
 
     MemTracker query_tracker(-1, "query");
@@ -1106,7 +1116,7 @@ TEST_F(LakeTabletRowCountReadTest, many_tablets_are_read_on_the_pool_with_the_qu
     EXPECT_EQ(total_rows / 8, _scan_parallelism);
 
     ASSERT_EQ(9, _read_threads.size());
-    // The first tablet is read by the caller, the others by the pool.
+    // The first cold tablet is read by the caller, the others by the pool.
     EXPECT_EQ(8, std::count_if(_read_threads.begin(), _read_threads.end(),
                                [](const auto& id) { return id != std::this_thread::get_id(); }));
     for (auto* tracker : _read_trackers) {
@@ -1114,9 +1124,10 @@ TEST_F(LakeTabletRowCountReadTest, many_tablets_are_read_on_the_pool_with_the_qu
     }
 }
 
-TEST_F(LakeTabletRowCountReadTest, single_tablet_is_read_by_the_caller) {
+TEST_F(LakeTabletRowCountReadTest, single_cold_tablet_is_read_by_the_caller) {
     auto tablet = make_tablet(40);
     auto scan_ranges = create_scan_ranges({tablet.get()});
+    make_all_cold();
     record_metadata_reads();
 
     ASSIGN_OR_ABORT(auto could, could_split(scan_ranges));
@@ -1124,6 +1135,52 @@ TEST_F(LakeTabletRowCountReadTest, single_tablet_is_read_by_the_caller) {
     EXPECT_EQ(40 / 8, _scan_parallelism);
     ASSERT_EQ(1, _read_threads.size());
     EXPECT_EQ(std::this_thread::get_id(), _read_threads[0]);
+}
+
+// Cached metadata is read on the calling thread, and the pool is taken only when more than 5 tablets are cold.
+TEST_F(LakeTabletRowCountReadTest, pool_is_used_only_for_more_than_five_cold_tablets) {
+    std::vector<std::unique_ptr<TabletMetadata>> tablets;
+    std::vector<TabletMetadata*> metas;
+    for (int i = 0; i < 9; ++i) {
+        tablets.push_back(make_tablet(10));
+        metas.push_back(tablets.back().get());
+    }
+    auto scan_ranges = create_scan_ranges(metas);
+    auto pool_reads = [this]() {
+        return std::count_if(_read_threads.begin(), _read_threads.end(),
+                             [](const auto& id) { return id != std::this_thread::get_id(); });
+    };
+
+    // 5 cold, 4 cached: every tablet is read by the caller.
+    make_all_cold();
+    for (int i = 0; i < 4; ++i) {
+        make_hot(*tablets[i]);
+    }
+    record_metadata_reads();
+    ASSIGN_OR_ABORT(auto could, could_split(scan_ranges));
+    EXPECT_TRUE(could);
+    EXPECT_EQ(90 / 8, _scan_parallelism);
+    ASSERT_EQ(9, _read_threads.size());
+    EXPECT_EQ(0, pool_reads());
+
+    // 6 cold, 3 cached: the caller reads the cached ones and one cold one, the pool the other 5.
+    make_all_cold();
+    for (int i = 0; i < 3; ++i) {
+        make_hot(*tablets[i]);
+    }
+    _read_threads.clear();
+    ASSIGN_OR_ABORT(could, could_split(scan_ranges));
+    EXPECT_TRUE(could);
+    EXPECT_EQ(90 / 8, _scan_parallelism);
+    ASSERT_EQ(9, _read_threads.size());
+    EXPECT_EQ(5, pool_reads());
+
+    // All cached: no pool.
+    _read_threads.clear();
+    ASSIGN_OR_ABORT(could, could_split(scan_ranges));
+    EXPECT_TRUE(could);
+    ASSERT_EQ(9, _read_threads.size());
+    EXPECT_EQ(0, pool_reads());
 }
 
 // As when the tablets were read one after another: the failure of the first failing tablet in scan range order,
@@ -1136,6 +1193,7 @@ TEST_F(LakeTabletRowCountReadTest, missing_version_reports_the_first_failing_tab
         metas.push_back(tablets.back().get());
     }
     auto scan_ranges = create_scan_ranges(metas);
+    make_all_cold();
     const int64_t missing_version = 100;
     scan_ranges[3].scan_range.internal_scan_range.__set_version(std::to_string(missing_version));
     scan_ranges[6].scan_range.internal_scan_range.__set_version(std::to_string(missing_version));
@@ -1155,6 +1213,7 @@ TEST_F(LakeTabletRowCountReadTest, other_read_failure_keeps_its_status) {
         metas.push_back(tablets.back().get());
     }
     auto scan_ranges = create_scan_ranges(metas);
+    make_all_cold();
     SyncPoint::GetInstance()->EnableProcessing();
     SyncPoint::GetInstance()->SetCallBack("TabletManager::get_tablet_metadata", [](void* arg) {
         *static_cast<Status*>(arg) = Status::Corruption("bad tablet metadata");
@@ -1175,6 +1234,7 @@ TEST_F(LakeTabletRowCountReadTest, exception_of_a_pool_read_reaches_the_caller) 
         metas.push_back(tablets.back().get());
     }
     auto scan_ranges = create_scan_ranges(metas);
+    make_all_cold();
     const auto caller = std::this_thread::get_id();
     SyncPoint::GetInstance()->EnableProcessing();
     SyncPoint::GetInstance()->SetCallBack("TabletManager::get_tablet_metadata", [caller](void*) {

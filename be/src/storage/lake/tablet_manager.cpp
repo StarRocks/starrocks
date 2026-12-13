@@ -276,6 +276,12 @@ void TabletManager::update_segment_cache_size(const FileInfo& file, size_t mem_c
     _metacache->update_segment_cache_size(MetacacheKey::segment(file), mem_cost, segment);
 }
 
+bool TabletManager::is_tablet_metadata_cached(int64_t tablet_id, int64_t version) {
+    return _metacache->lookup_tablet_metadata(
+                   MetacacheKey::tablet_metadata(tablet_metadata_location(tablet_id, version)),
+                   /*count_stats=*/false) != nullptr;
+}
+
 void TabletManager::prune_metacache() {
     _metacache->prune();
 }

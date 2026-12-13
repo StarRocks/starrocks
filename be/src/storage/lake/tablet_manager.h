@@ -406,6 +406,10 @@ public:
     // the local data cache or remote storage.
     bool lookup_cached_bundled_metadata_partition_marker(int64_t tablet_id);
 
+    // Whether get_tablet_metadata(tablet_id, version) would be answered by the process-local metacache. Reads
+    // nothing and leaves the metacache hit and miss counters alone.
+    bool is_tablet_metadata_cached(int64_t tablet_id, int64_t version);
+
     std::string tablet_metadata_location(int64_t tablet_id, int64_t version) const;
 
     std::string tablet_initial_metadata_location(int64_t tablet_id) const;

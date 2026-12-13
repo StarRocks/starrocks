@@ -80,6 +80,9 @@ namespace starrocks::connector {
 
 namespace {
 
+// _could_tablet_internal_parallel reads the row counts of more cold tablets than this on the load segment pool.
+constexpr size_t kMinColdTabletsToReadInParallel = 5;
+
 lake::TabletManager* lake_tablet_manager() {
     return StorageEnv::GetInstance()->lake_tablet_manager();
 }
@@ -2243,15 +2246,25 @@ StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
         return false;
     }
 
-    // The row counts come from the tablet metadata, which a cold node reads from remote storage: one tablet after
-    // another, that was 70-90 ms for 9 tablets in every first query after a restart. Read them all at once.
+    // The row counts come from the tablet metadata. One that is not in the metacache is read from remote storage:
+    // one tablet after another, that was 70-90 ms for 9 tablets in every first query after a restart. When more
+    // than kMinColdTabletsToReadInParallel tablets are cold, read those on the load segment pool at once; the
+    // cached ones, and a few cold ones, stay on this thread so they never wait behind the pool's queue.
     const size_t num_ranges = scan_ranges.size();
+    std::vector<int64_t> versions(num_ranges);
+    std::vector<size_t> cold_ranges;
+    for (size_t i = 0; i < num_ranges; ++i) {
+        const auto& internal_scan_range = scan_ranges[i].scan_range.internal_scan_range;
+        versions[i] = std::stoll(internal_scan_range.version);
+        if (!_tablet_manager->is_tablet_metadata_cached(internal_scan_range.tablet_id, versions[i])) {
+            cold_ranges.push_back(i);
+        }
+    }
     std::vector<int64_t> tablet_rows(num_ranges, 0);
     std::vector<Status> tablet_status(num_ranges);
     auto load_rows = [&](size_t i) {
-        const auto& internal_scan_range = scan_ranges[i].scan_range.internal_scan_range;
-        auto rows_or = _tablet_manager->get_tablet_num_rows(internal_scan_range.tablet_id,
-                                                            std::stoll(internal_scan_range.version));
+        auto rows_or = _tablet_manager->get_tablet_num_rows(scan_ranges[i].scan_range.internal_scan_range.tablet_id,
+                                                            versions[i]);
         if (rows_or.ok()) {
             tablet_rows[i] = static_cast<int64_t>(rows_or.value());
         } else {
@@ -2259,11 +2272,8 @@ StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
         }
     };
     {
-        ThreadPool* pool = RuntimeEnv::GetInstance()->load_segment_thread_pool();
-        MemTracker* mem_tracker = CurrentThread::mem_tracker();
-        const RemoteReadContext remote_read = ScopedRemoteReadContext::or_current(RemoteReadContext{});
+        std::vector<bool> on_pool(num_ranges, false);
         std::vector<std::future<void>> futures;
-        futures.reserve(num_ranges);
         // The tasks refer to locals of this frame: none may outlive it.
         DeferOp wait_futures([&futures]() {
             for (auto& future : futures) {
@@ -2272,19 +2282,30 @@ StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
                 }
             }
         });
-        for (size_t i = 1; i < num_ranges; ++i) {
-            auto task = std::make_shared<std::packaged_task<void()>>([&, i, mem_tracker]() {
-                SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(mem_tracker);
-                ScopedRemoteReadContext remote_read_scope(remote_read);
-                load_rows(i);
-            });
-            futures.emplace_back(task->get_future());
-            if (pool == nullptr || !pool->submit_func([task]() { (*task)(); }).ok()) {
-                (*task)();
+        if (cold_ranges.size() > kMinColdTabletsToReadInParallel) {
+            ThreadPool* pool = RuntimeEnv::GetInstance()->load_segment_thread_pool();
+            MemTracker* mem_tracker = CurrentThread::mem_tracker();
+            const RemoteReadContext remote_read = ScopedRemoteReadContext::or_current(RemoteReadContext{});
+            futures.reserve(cold_ranges.size() - 1);
+            // The first cold tablet is left to this thread.
+            for (size_t k = 1; k < cold_ranges.size(); ++k) {
+                const size_t i = cold_ranges[k];
+                on_pool[i] = true;
+                auto task = std::make_shared<std::packaged_task<void()>>([&, i, mem_tracker]() {
+                    SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(mem_tracker);
+                    ScopedRemoteReadContext remote_read_scope(remote_read);
+                    load_rows(i);
+                });
+                futures.emplace_back(task->get_future());
+                if (pool == nullptr || !pool->submit_func([task]() { (*task)(); }).ok()) {
+                    (*task)();
+                }
             }
         }
-        if (num_ranges > 0) {
-            load_rows(0);
+        for (size_t i = 0; i < num_ranges; ++i) {
+            if (!on_pool[i]) {
+                load_rows(i);
+            }
         }
         // get(), not wait(): an exception a task threw is rethrown here, as the serial reads let it through.
         for (auto& future : futures) {
@@ -2297,8 +2318,7 @@ StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
     for (size_t i = 0; i < num_ranges; ++i) {
         if (!tablet_status[i].ok()) {
             const auto& internal_scan_range = scan_ranges[i].scan_range.internal_scan_range;
-            return as_lake_meta_version_status(internal_scan_range, std::stoll(internal_scan_range.version),
-                                               tablet_status[i]);
+            return as_lake_meta_version_status(internal_scan_range, versions[i], tablet_status[i]);
         }
         num_table_rows += tablet_rows[i];
         max_tablet_rows = std::max(max_tablet_rows, tablet_rows[i]);

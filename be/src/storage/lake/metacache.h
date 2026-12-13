@@ -54,7 +54,9 @@ public:
 
     DISALLOW_COPY_AND_MOVE(Metacache);
 
-    std::shared_ptr<const TabletMetadataPB> lookup_tablet_metadata(const MetacacheKey& key);
+    // |count_stats| false leaves the lookup out of the metadata cache hit and miss counters, for a probe that is
+    // followed by a real lookup of the same key.
+    std::shared_ptr<const TabletMetadataPB> lookup_tablet_metadata(const MetacacheKey& key, bool count_stats = true);
 
     std::shared_ptr<const TxnLogPB> lookup_txn_log(const MetacacheKey& key);
 

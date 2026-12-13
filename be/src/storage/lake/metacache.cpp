@@ -190,10 +190,12 @@ void Metacache::insert(Cache* cache, std::string_view key, CacheValue* ptr, size
     cache->release(handle);
 }
 
-std::shared_ptr<const TabletMetadataPB> Metacache::lookup_tablet_metadata(const MetacacheKey& key) {
+std::shared_ptr<const TabletMetadataPB> Metacache::lookup_tablet_metadata(const MetacacheKey& key, bool count_stats) {
     auto handle = _tablet_metadata_cache->lookup(CacheKey(key.view()));
     if (handle == nullptr) {
-        g_metadata_cache_miss << 1;
+        if (count_stats) {
+            g_metadata_cache_miss << 1;
+        }
         return nullptr;
     }
     DeferOp defer([this, handle]() { _tablet_metadata_cache->release(handle); });
@@ -201,7 +203,9 @@ std::shared_ptr<const TabletMetadataPB> Metacache::lookup_tablet_metadata(const 
     try {
         auto value = static_cast<CacheValue*>(_tablet_metadata_cache->value(handle));
         auto metadata = std::get<std::shared_ptr<const TabletMetadataPB>>(*value);
-        g_metadata_cache_hit << 1;
+        if (count_stats) {
+            g_metadata_cache_hit << 1;
+        }
         return metadata;
     } catch (const std::bad_variant_access& e) {
         return nullptr;
