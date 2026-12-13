@@ -862,14 +862,14 @@ public class InsertOverwriteJobRunner {
                     // replaceMatchPartitions swaps by name only; refuse a swap that would leave two formal
                     // partitions with overlapping ranges, which reads and later loads cannot tell apart
                     targetTable.checkReplaceMatchPartitions(tmpPartitionNames);
-                    ensureTempPartitionsVisible(targetTable, tmpPartitionIds);
+                    ensureTempPartitionsVisible(targetTable, tmpPartitionIds, isReplay);
                     targetTable.replaceMatchPartitions(dbId, tmpPartitionNames);
                 } else {
-                    ensureTempPartitionsVisible(targetTable, tmpPartitionIds);
+                    ensureTempPartitionsVisible(targetTable, tmpPartitionIds, isReplay);
                     targetTable.replaceTempPartitions(dbId, sourcePartitionNames, tmpPartitionNames, true, false);
                 }
             } else if (partitionInfo instanceof SinglePartitionInfo) {
-                ensureTempPartitionsVisible(targetTable, tmpPartitionIds);
+                ensureTempPartitionsVisible(targetTable, tmpPartitionIds, isReplay);
                 targetTable.replacePartition(dbId, sourcePartitionNames.get(0), tmpPartitionNames.get(0));
             } else {
                 throw new DdlException("partition type " + partitionInfo.getType() + " is not supported");
@@ -1090,10 +1090,13 @@ public class InsertOverwriteJobRunner {
         gc(isReplay);
     }
 
-    protected void ensureTempPartitionsVisible(OlapTable targetTable, List<Long> partitionIds) {
-        if (partitionIds == null) {
+    protected void ensureTempPartitionsVisible(OlapTable targetTable, List<Long> partitionIds, boolean isReplay) {
+        // Older FEs could log a successful swap with an unpublished write on a physical child.
+        // Replay must apply that recorded swap. Check visibility only for new swaps.
+        if (isReplay || partitionIds == null) {
             return;
         }
+        List<Partition> partitions = new ArrayList<>(partitionIds.size());
         for (Long partitionId : partitionIds) {
             if (partitionId == null) {
                 continue;
@@ -1102,15 +1105,16 @@ public class InsertOverwriteJobRunner {
             if (partition == null) {
                 throw new DmlException("temp partition id:%s does not exist", partitionId);
             }
-            if (hasCommittedNotVisible(partitionId)) {
+            partitions.add(partition);
+        }
+
+        Set<Long> unpublishedPartitionIds =
+                PartitionUtils.getPartitionsWithCommittedNotVisibleTxn(dbId, tableId, partitions);
+        for (Partition partition : partitions) {
+            if (unpublishedPartitionIds.contains(partition.getId())) {
                 throw new DmlException("temp partition %s still has committed transactions not visible",
                         partition.getName());
             }
         }
-    }
-
-    protected boolean hasCommittedNotVisible(long partitionId) {
-        return GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
-                .existCommittedTxns(dbId, tableId, partitionId);
     }
 }
