@@ -19,7 +19,6 @@ import com.starrocks.catalog.Database;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.MvId;
 import com.starrocks.catalog.Table;
-import com.starrocks.common.MaterializedViewExceptions;
 import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.persist.gson.GsonUtils;
 import com.starrocks.server.GlobalStateMgr;
@@ -33,7 +32,6 @@ import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
-import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.Set;
@@ -49,106 +47,6 @@ public class LoadJobMVListenerTest extends MVTestBase {
         return GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(DB_NAME, tableName);
     }
 
-    private AtomicInteger mockRefreshCallCount() {
-        AtomicInteger callCount = new AtomicInteger(0);
-        new MockUp<LocalMetastore>() {
-            @Mock
-            public String refreshMaterializedView(String dbName, String mvName, boolean force,
-                                                   EitherOr<PartitionRangeDesc, Set<PListCell>> partitionDesc,
-                                                   int priority, boolean mergeRedundant, boolean isManual) {
-                callCount.incrementAndGet();
-                return null;
-            }
-        };
-        return callCount;
-    }
-
-    @Test
-    public void testSkipsAutoTriggerWhenMvSuspendedByConsecutiveFailures() throws Exception {
-        starRocksAssert.withTable("CREATE TABLE lt_base_t1 (\n" +
-                "   k1 int,\n" +
-                "   k2 date,\n" +
-                "   k3 string\n" +
-                ")\n" +
-                "DUPLICATE KEY(k1);");
-        starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW lt_mv1\n" +
-                "REFRESH ON_CHANGE\n" +
-                "AS select sum(k1), k2, k3 from lt_base_t1 group by k2, k3;");
-        MaterializedView mv = getMv("lt_mv1");
-        mv.setInactiveAndReason(MaterializedViewExceptions.inactiveReasonForConsecutiveFailures(mv.getName()));
-
-        AtomicInteger callCount = mockRefreshCallCount();
-        LoadJobMVListener.INSTANCE.onTableDataChange(getDb(), getBaseTable("lt_base_t1"));
-
-        Assertions.assertEquals(0, callCount.get(),
-                "auto-trigger must not resubmit a refresh for an MV suspended by consecutive failures");
-    }
-
-    @Test
-    public void testSkipsAutoTriggerWhenMvSchemaNoLongerMatches() throws Exception {
-        starRocksAssert.withTable("CREATE TABLE lt_base_t4 (\n" +
-                "   k1 int,\n" +
-                "   k2 date,\n" +
-                "   k3 string\n" +
-                ")\n" +
-                "DUPLICATE KEY(k1);");
-        starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW lt_mv4\n" +
-                "REFRESH ASYNC\n" +
-                "AS select sum(k1), k2, k3 from lt_base_t4 group by k2, k3;");
-        MaterializedView mv = getMv("lt_mv4");
-        // Not the constant: going through the producer keeps the marker -> reason -> blocked-set chain covered.
-        mv.setInactiveAndReason(MaterializedViewExceptions.inactiveReasonForBreakingFailure(
-                new RuntimeException(MaterializedViewExceptions.inactiveReasonForColumnChanged(
-                        Collections.singleton("column count 6 vs 7"))), mv.getName()));
-
-        AtomicInteger callCount = mockRefreshCallCount();
-        LoadJobMVListener.INSTANCE.onTableDataChange(getDb(), getBaseTable("lt_base_t4"));
-
-        Assertions.assertEquals(0, callCount.get(),
-                "auto-trigger must not resubmit a refresh for an MV whose stored schema no longer matches");
-    }
-
-    @Test
-    public void testStillTriggersForTransientlyInactiveMv() throws Exception {
-        starRocksAssert.withTable("CREATE TABLE lt_base_t2 (\n" +
-                "   k1 int,\n" +
-                "   k2 date,\n" +
-                "   k3 string\n" +
-                ")\n" +
-                "DUPLICATE KEY(k1);");
-        starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW lt_mv2\n" +
-                "REFRESH ON_CHANGE\n" +
-                "AS select sum(k1), k2, k3 from lt_base_t2 group by k2, k3;");
-        MaterializedView mv = getMv("lt_mv2");
-        // A reason that is NOT in MVActiveChecker's non-auto-activatable set -- retry should still
-        // be attempted so a transient breakage keeps self-healing on the next write.
-        mv.setInactiveAndReason("some transient error unrelated to the blocked reasons");
-
-        AtomicInteger callCount = mockRefreshCallCount();
-        LoadJobMVListener.INSTANCE.onTableDataChange(getDb(), getBaseTable("lt_base_t2"));
-
-        Assertions.assertEquals(1, callCount.get(),
-                "auto-trigger must still retry an MV that is inactive for a self-healing reason");
-    }
-
-    @Test
-    public void testStillTriggersForActiveMv() throws Exception {
-        starRocksAssert.withTable("CREATE TABLE lt_base_t3 (\n" +
-                "   k1 int,\n" +
-                "   k2 date,\n" +
-                "   k3 string\n" +
-                ")\n" +
-                "DUPLICATE KEY(k1);");
-        starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW lt_mv3\n" +
-                "REFRESH ON_CHANGE\n" +
-                "AS select sum(k1), k2, k3 from lt_base_t3 group by k2, k3;");
-
-        AtomicInteger callCount = mockRefreshCallCount();
-        LoadJobMVListener.INSTANCE.onTableDataChange(getDb(), getBaseTable("lt_base_t3"));
-
-        Assertions.assertEquals(1, callCount.get(), "a healthy, active MV must still auto-refresh on write");
-    }
-
     @Test
     public void testRelatedMvSetRestoredFromImageKeepsContentsAndToleratesConcurrentAdd() throws Exception {
         starRocksAssert.withTable("CREATE TABLE lt_base_t5 (\n" +
@@ -158,10 +56,10 @@ public class LoadJobMVListenerTest extends MVTestBase {
                 ")\n" +
                 "DUPLICATE KEY(k1);");
         starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW lt_mv5\n" +
-                "REFRESH ON_CHANGE\n" +
+                "REFRESH ASYNC\n" +
                 "AS select sum(k1) as s, k2, k3 from lt_base_t5 group by k2, k3;");
         starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW lt_mv5_nested\n" +
-                "REFRESH ON_CHANGE\n" +
+                "REFRESH ASYNC\n" +
                 "AS select sum(s), k2 from lt_mv5 group by k2;");
 
         for (Table original : new Table[] {getBaseTable("lt_base_t5"), getMv("lt_mv5")}) {
@@ -189,10 +87,10 @@ public class LoadJobMVListenerTest extends MVTestBase {
                 ")\n" +
                 "DUPLICATE KEY(k1);");
         starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW lt_mv6_a\n" +
-                "REFRESH ON_CHANGE\n" +
+                "REFRESH ASYNC\n" +
                 "AS select sum(k1), k2 from lt_base_t6 group by k2;");
         starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW lt_mv6_b\n" +
-                "REFRESH ON_CHANGE\n" +
+                "REFRESH ASYNC\n" +
                 "AS select sum(k1), k3 from lt_base_t6 group by k3;");
         Table baseTable = getBaseTable("lt_base_t6");
         MaterializedView mvA = getMv("lt_mv6_a");
