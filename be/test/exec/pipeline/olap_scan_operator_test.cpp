@@ -20,14 +20,20 @@
 #include "exec/exec_env.h"
 #include "exec/olap_scan_node.h"
 #include "exec/pipeline/query_context.h"
+#include "exec/pipeline/scan/chunk_source.h"
 #include "exec/pipeline/scan/olap_chunk_source.h"
 #include "exec/pipeline/scan/olap_scan_prepare_operator.h"
+#include "exec_primitive/pipeline/runtime_filter_hub.h"
 #include "exec_primitive/pipeline/scan/scan_morsel.h"
+#include "exprs/column_ref.h"
+#include "exprs/expr_context.h"
+#include "exprs/in_const_predicate.hpp"
 #include "gtest/gtest.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
 #include "storage/query/olap_fixed_morsel_queue.h"
 #include "storage/tablet_schema_helper.h"
+#include "testutil/column_test_helper.h"
 
 namespace starrocks::pipeline {
 
@@ -237,6 +243,108 @@ TEST_F(OlapScanOperatorTest, sample_counters_report_their_own_statistic) {
     expect_sample_counter(profile, "SamplePopulationSize", TUnit::UNIT, 444);
     expect_sample_counter(profile, "SampleBuildHistogramCount", TUnit::UNIT, 555);
 
+    scan_node.close(&_runtime_state);
+}
+
+namespace {
+
+// Stands in for a storage reader: it returns the queued chunks, which carry only physical slots.
+class FixedChunkSource final : public ChunkSource {
+public:
+    FixedChunkSource(ScanOperator* op, RuntimeProfile* profile, BalancedChunkBuffer& buffer,
+                     std::vector<ChunkPtr> chunks)
+            : ChunkSource(op, profile, std::make_unique<ScanMorsel>(0, TScanRange()), buffer),
+              _chunks(std::move(chunks)) {}
+
+    void close(RuntimeState* state) override {}
+
+protected:
+    Status _read_chunk(RuntimeState* state, ChunkPtr* chunk) override {
+        *chunk = _chunks[_next++];
+        return _next == _chunks.size() ? Status::EndOfFile("") : Status::OK();
+    }
+
+private:
+    std::vector<ChunkPtr> _chunks;
+    size_t _next = 0;
+};
+
+} // namespace
+
+// The storage layer cannot see heavy-expression slots, so a runtime IN filter on one must be kept out of
+// it and applied by ChunkSource right after the heavy expressions are materialized.
+TEST_F(OlapScanOperatorTest, heavy_runtime_in_filter_is_applied_after_materialization) {
+    OlapScanNode scan_node(&_object_pool, _tnode, *_tbl);
+    // Heavy slot 2 is materialized from physical slot 1.
+    auto* heavy_expr = _object_pool.add(new ExprContext(_object_pool.add(new ColumnRef(TYPE_INT_DESC, 1))));
+    ASSERT_TRUE(heavy_expr->prepare(&_runtime_state).ok());
+    ASSERT_TRUE(heavy_expr->open(&_runtime_state).ok());
+    scan_node.set_heavy_expr_slot_ids({2});
+    scan_node.get_heavy_expr_ctxs().push_back(heavy_expr);
+    scan_node._io_tasks_per_scan_operator = 0;
+
+    auto scan_ctx_factory =
+            std::make_shared<OlapScanContextFactory>(&scan_node, 1, false, false, std::move(_chunk_buffer_limiter));
+    OlapScanOperatorFactory factory(1, &scan_node, scan_ctx_factory);
+    RuntimeFilterHub hub;
+    factory._runtime_filter_hub = &hub;
+
+    auto make_filter = [&](SlotId slot, int32_t value) {
+        auto* ref = _object_pool.add(new ColumnRef(TYPE_INT_DESC, slot));
+        VectorizedInConstPredicateBuilder builder(&_runtime_state, &_object_pool, ref);
+        builder.use_as_join_runtime_filter();
+        EXPECT_TRUE(builder.create().ok());
+        builder.add_values(ColumnTestHelper::build_column(std::vector<int32_t>{value}), 0);
+        auto* filter = builder.get_in_const_predicate();
+        EXPECT_TRUE(filter->prepare(&_runtime_state).ok());
+        EXPECT_TRUE(filter->open(&_runtime_state).ok());
+        return filter;
+    };
+    // The physical-slot filter belongs to the storage layer. It matches nothing, so the test fails if
+    // ChunkSource applies it too.
+    auto* physical_filter = make_filter(1, 99);
+    auto* heavy_filter = make_filter(2, 20);
+    factory.get_runtime_in_filters() = {physical_filter, heavy_filter};
+
+    auto scan_ctx = scan_ctx_factory->get_or_create(0);
+    auto op = std::make_shared<OlapScanOperator>(&factory, 1, 0, 1, &scan_node, scan_ctx);
+    op->set_precondition_ready(&_runtime_state);
+    ASSERT_EQ(op->runtime_in_filters(), (std::vector<ExprContext*>{physical_filter, heavy_filter}));
+
+    // This check decides which filters the storage layer receives and which ChunkSource applies.
+    EXPECT_FALSE(scan_node.uses_heavy_expr_slot(physical_filter));
+    EXPECT_TRUE(scan_node.uses_heavy_expr_slot(heavy_filter));
+
+    auto first = std::make_shared<Chunk>();
+    first->append_column(ColumnTestHelper::build_column(std::vector<int32_t>{10, 20, 30}), 1);
+    // The last chunk is filtered out completely but must still be delivered to carry the EOS flag.
+    auto last = std::make_shared<Chunk>();
+    last->append_column(ColumnTestHelper::build_column(std::vector<int32_t>{7}), 1);
+
+    RuntimeProfile profile("chunk_source");
+    auto& buffer = scan_ctx->get_chunk_buffer();
+    FixedChunkSource source(op.get(), &profile, buffer, {first, last});
+    ASSERT_TRUE(source.prepare(&_runtime_state).ok());
+    auto st = source.buffer_next_batch_chunks_blocking(&_runtime_state, 2, nullptr);
+    ASSERT_TRUE(st.is_end_of_file()) << st;
+
+    ChunkPtr out;
+    ASSERT_TRUE(buffer.try_get(0, &out));
+    ASSERT_EQ(out->num_rows(), 1);
+    EXPECT_EQ(out->get_column_by_slot_id(1)->get(0).get_int32(), 20);
+    EXPECT_EQ(out->get_column_by_slot_id(2)->get(0).get_int32(), 20);
+    EXPECT_FALSE(out->owner_info().is_last_chunk());
+
+    ASSERT_TRUE(buffer.try_get(0, &out));
+    EXPECT_TRUE(out->is_empty());
+    EXPECT_TRUE(out->owner_info().is_last_chunk());
+
+    EXPECT_EQ(profile.get_counter("HeavyExprRuntimeInFilterInputRows")->value(), 4);
+    EXPECT_EQ(profile.get_counter("HeavyExprRuntimeInFilterOutputRows")->value(), 1);
+
+    physical_filter->close(&_runtime_state);
+    heavy_filter->close(&_runtime_state);
+    heavy_expr->close(&_runtime_state);
     scan_node.close(&_runtime_state);
 }
 
