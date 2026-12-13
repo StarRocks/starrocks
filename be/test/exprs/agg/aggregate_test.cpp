@@ -1701,6 +1701,47 @@ TEST_F(AggregateTest, test_histogram_group_by_update) {
     ASSERT_FALSE(result_column->is_null(0));
 }
 
+TEST_F(AggregateTest, test_histogram_group_by_update_out_of_order) {
+    std::vector<TypeDescriptor> arg_types = {TYPE_BIGINT_DESC, TYPE_INT_DESC, TYPE_DOUBLE_DESC};
+    std::unique_ptr<FunctionContext> local_ctx(
+            FunctionContext::create_test_context(std::move(arg_types), TYPE_VARCHAR_DESC));
+
+    const AggregateFunction* histogram_function = get_aggregate_function("histogram", TYPE_BIGINT, TYPE_VARCHAR, true);
+    auto state = ManagedAggrState::create(ctx, histogram_function);
+
+    auto data_column = gen_histogram_column<int64_t>();
+    auto const1 = ColumnHelper::create_const_column<TYPE_INT>(10, data_column->size());
+    auto const2 = ColumnHelper::create_const_column<TYPE_DOUBLE>(1, data_column->size());
+
+    Columns const_columns;
+    const_columns.emplace_back(data_column);
+    const_columns.emplace_back(const1);
+    const_columns.emplace_back(const2);
+    local_ctx->set_constant_columns(const_columns);
+
+    std::vector<const Column*> raw_columns;
+    raw_columns.resize(3);
+    raw_columns[0] = data_column.get();
+    raw_columns[1] = const1.get();
+    raw_columns[2] = const2.get();
+
+    // A group of a single-stage GROUP BY aggregation receives its rows in an arbitrary order, so the buckets
+    // have to be built from the values in ascending order regardless of the arrival order.
+    for (size_t i = data_column->size(); i > 0; i--) {
+        histogram_function->update(local_ctx.get(), raw_columns.data(), state->state(), i - 1);
+    }
+    ASSERT_FALSE(local_ctx->has_error());
+
+    auto result_column = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
+    histogram_function->finalize_to_column(local_ctx.get(), state->state(), result_column.get());
+    ASSERT_EQ(
+            "['[[\"0\",\"100\",\"102\",\"2\"],[\"101\",\"201\",\"204\",\"1\"],[\"202\",\"303\",\"306\",\"1\"],[\"304\","
+            "\"405\",\"408\",\"1\"],[\"406\",\"507\",\"510\",\"1\"],[\"508\",\"609\",\"612\",\"1\"],[\"610\",\"711\","
+            "\"714\",\"1\"],[\"712\",\"813\",\"816\",\"1\"],[\"814\",\"915\",\"918\",\"1\"],[\"916\",\"1017\",\"1020\","
+            "\"1\"],[\"1018\",\"1023\",\"1026\",\"1\"]]']",
+            result_column->debug_string());
+}
+
 TEST_F(AggregateTest, test_histogram_sample) {
     std::vector<std::string> estimators = {"DUJ1", "LINEAR", "POLYNOMIAL", "GEE"};
     for (const std::string& estimator : estimators) {
