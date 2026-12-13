@@ -1513,6 +1513,8 @@ void LakeDataSource::init_counter(RuntimeState* state) {
             ADD_CHILD_COUNTER(_runtime_profile, "PreparedRowsets", TUnit::UNIT, prepared_split_name);
     _lake_prepared_segments_counter =
             ADD_CHILD_COUNTER(_runtime_profile, "PreparedSegments", TUnit::UNIT, prepared_split_name);
+    _lake_prepared_split_classic_tablets_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "ClassicSplitTablets", TUnit::UNIT, prepared_split_name);
     _lake_prepared_scan_rows_counter =
             ADD_CHILD_COUNTER(_runtime_profile, "PreparedScanRows", TUnit::UNIT, prepared_split_name);
     _lake_prepared_scan_ranges_counter =
@@ -1773,6 +1775,7 @@ void LakeDataSource::update_counter(RuntimeState* state) {
     COUNTER_UPDATE(_block_seek_counter, reader_stats.block_seek_num);
     COUNTER_UPDATE(_lake_prepared_rowsets_counter, reader_stats.lake_prepared_rowsets);
     COUNTER_UPDATE(_lake_prepared_segments_counter, reader_stats.lake_prepared_segments);
+    COUNTER_UPDATE(_lake_prepared_split_classic_tablets_counter, reader_stats.lake_prepared_split_classic_tablets);
     COUNTER_UPDATE(_lake_prepared_scan_rows_counter, reader_stats.lake_prepared_scan_rows);
     COUNTER_UPDATE(_lake_prepared_scan_ranges_counter, reader_stats.lake_prepared_scan_ranges);
     COUNTER_UPDATE(_lake_prerefinement_coarse_counter, _lake_prerefinement_coarse_splits);

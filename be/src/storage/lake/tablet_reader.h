@@ -163,7 +163,7 @@ private:
                                             const RowsetReadOptions& rowset_read_options,
                                             const LakeIOOptions& lake_io_opts,
                                             const PreparedTabletReadStatePtr& prepared_tablet_read_state,
-                                            OlapReaderStatistics* prepare_stats);
+                                            OlapReaderStatistics* prepare_stats, bool* use_prepared_split);
     // Counts in SegmentsMetadataFiltered and SegmentMetadataFilterRows the segments of |state| that were not opened
     // because SegmentMetadataFilter excludes them by |prune_tree|, for a split plan none of whose splits reports them.
     void count_metadata_filtered_segments(const PreparedTabletReadState& state, const PredicateTree* prune_tree);

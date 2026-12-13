@@ -240,6 +240,8 @@ struct OlapReaderStatistics {
 
     int64_t lake_prepared_rowsets = 0;
     int64_t lake_prepared_segments = 0;
+    // Tablets the prepared physical split left to the CLASSIC split (TabletReader::build_initial_coarse_split_tasks).
+    int64_t lake_prepared_split_classic_tablets = 0;
     int64_t lake_prepared_scan_rows = 0;
     int64_t lake_prepared_scan_ranges = 0;
     int64_t lake_reusable_segment_iter_created = 0;
@@ -435,6 +437,8 @@ struct OlapReaderStatistics {
         segments_opened += current.segments_opened - previous.segments_opened;
         lake_prepared_rowsets += current.lake_prepared_rowsets - previous.lake_prepared_rowsets;
         lake_prepared_segments += current.lake_prepared_segments - previous.lake_prepared_segments;
+        lake_prepared_split_classic_tablets +=
+                current.lake_prepared_split_classic_tablets - previous.lake_prepared_split_classic_tablets;
         lake_prepared_scan_rows += current.lake_prepared_scan_rows - previous.lake_prepared_scan_rows;
         lake_prepared_scan_ranges += current.lake_prepared_scan_ranges - previous.lake_prepared_scan_ranges;
         lake_reusable_segment_iter_created +=
@@ -678,6 +682,7 @@ struct OlapReaderStatistics {
         segment_read_ahead_started += other.segment_read_ahead_started;
         lake_prepared_rowsets += other.lake_prepared_rowsets;
         lake_prepared_segments += other.lake_prepared_segments;
+        lake_prepared_split_classic_tablets += other.lake_prepared_split_classic_tablets;
         lake_prepared_scan_rows += other.lake_prepared_scan_rows;
         lake_prepared_scan_ranges += other.lake_prepared_scan_ranges;
         lake_reusable_segment_iter_created += other.lake_reusable_segment_iter_created;
