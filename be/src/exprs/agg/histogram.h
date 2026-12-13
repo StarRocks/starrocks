@@ -14,6 +14,9 @@
 
 #pragma once
 
+#include <algorithm>
+#include <vector>
+
 #include "base/stats/ndv_estimator.h"
 #include "column/column_helper.h"
 #include "column/column_viewer.h"
@@ -182,6 +185,36 @@ private:
                 false);
     }
 
+    // The bucket bounds are derived by walking the retained rows in arrival order, so the state has to be
+    // ascending. The documented usage orders the rows before the aggregation, but a single-stage GROUP BY
+    // aggregation hands the rows of one group over in whatever order they arrive, so the values of a group
+    // are sorted before the buckets are built. Checking the order first keeps the sorted case sort-free.
+    ColumnPtr get_ascending_values(ConstAggDataPtr __restrict state) const {
+        const ColumnPtr& column = this->data(state).column;
+        if (is_ascending(*column)) {
+            return column;
+        }
+        std::vector<uint32_t> rows(column->size());
+        for (size_t i = 0; i < rows.size(); i++) {
+            rows[i] = static_cast<uint32_t>(i);
+        }
+        std::stable_sort(rows.begin(), rows.end(), [&column](uint32_t lhs, uint32_t rhs) {
+            return column->compare_at(lhs, rhs, *column, -1) < 0;
+        });
+        auto sorted = column->clone_empty();
+        sorted->append_selective(*column, rows);
+        return std::move(sorted);
+    }
+
+    static bool is_ascending(const Column& column) {
+        for (size_t i = 1; i < column.size(); i++) {
+            if (column.compare_at(i - 1, i, column, -1) > 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     void finalize_to_column_without_ndv(FunctionContext* ctx __attribute__((unused)), ConstAggDataPtr __restrict state,
                                         Column* to) const {
         auto bucket_num = ColumnHelper::get_const_value<TYPE_INT>(ctx->get_constant_column(1));
@@ -190,11 +223,12 @@ private:
         // bucket_num is a user-supplied constant; FunctionAnalyzer rejects bucket_num <= 0 at FE
         // analysis, so by the time we get here it is always positive. Assert the invariant.
         DCHECK_GT(bucket_num, 0);
-        int bucket_size = this->data(state).column->size() / bucket_num;
+        ColumnPtr values = get_ascending_values(state);
+        int bucket_size = values->size() / bucket_num;
 
         // Build bucket
         std::vector<Bucket<LT>> buckets;
-        ColumnViewer<LT> viewer(this->data(state).column);
+        ColumnViewer<LT> viewer(values);
         for (size_t i = 0; i < viewer.size(); ++i) {
             auto v = viewer.value(i);
             if (viewer.is_null(i)) {
@@ -256,7 +290,8 @@ private:
         // bucket_num is a user-supplied constant; FunctionAnalyzer rejects bucket_num <= 0 at FE
         // analysis, so by the time we get here it is always positive. Assert the invariant.
         DCHECK_GT(bucket_num, 0);
-        int bucket_size = this->data(state).column->size() / bucket_num;
+        ColumnPtr values = get_ascending_values(state);
+        int bucket_size = values->size() / bucket_num;
 
         // prepare ndv estimation
         auto ndv_estimator = NDVEstimatorBuilder::build(ndv_estimator_name);
@@ -266,7 +301,7 @@ private:
 
         // Build bucket
         std::vector<Bucket<LT>> buckets;
-        ColumnViewer<LT> viewer(this->data(state).column);
+        ColumnViewer<LT> viewer(values);
         for (size_t i = 0; i < viewer.size(); ++i) {
             auto v = viewer.value(i);
             if (viewer.is_null(i)) {
