@@ -1659,8 +1659,8 @@ TEST_F(AggregateTest, test_histogram_unsupported_aggregation_stage) {
     // A window frame is not supported either.
     {
         std::unique_ptr<FunctionContext> local_ctx = create_ctx();
-        histogram_function->update_batch_single_state_with_frame(local_ctx.get(), state->state(), raw_columns.data(),
-                                                                 0, 0, 0, 0);
+        histogram_function->update_batch_single_state_with_frame(local_ctx.get(), state->state(), raw_columns.data(), 0,
+                                                                 0, 0, 0);
         ASSERT_TRUE(local_ctx->has_error());
     }
 }
