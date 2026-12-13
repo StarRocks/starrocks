@@ -47,9 +47,11 @@ select count(*), sum(id) from v2_t;
 alter table v2_t execute rewrite_data_files(delete_ratio_threshold = 1.5);
 alter table v2_t execute rewrite_data_files(delete_file_threshold = 0);
 
-drop table v2_t force;
-drop database db_${uuid0};
+CLEANUP {
+drop table if exists iceberg_rw_del_${uuid0}.db_${uuid0}.v3_t force;
+drop table if exists iceberg_rw_del_${uuid0}.db_${uuid0}.v2_t force;
+drop database if exists iceberg_rw_del_${uuid0}.db_${uuid0};
 set catalog default_catalog;
-drop catalog iceberg_rw_del_${uuid0};
-
+drop catalog if exists iceberg_rw_del_${uuid0};
 shell: ${storage_cli} rm -rf ${storage_root}/rw_del_${uuid0} >/dev/null || echo "exit 0" >/dev/null
+} END CLEANUP
