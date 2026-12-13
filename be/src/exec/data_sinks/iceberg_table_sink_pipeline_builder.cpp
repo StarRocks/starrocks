@@ -544,7 +544,39 @@ Status IcebergTableSinkPipelineBuilder::create_row_delta_sink_context(
                 fmt::format("Invalid Iceberg row delta write_mode: {}", static_cast<int>(write_mode)));
     }
     const bool has_routing_column = write_mode == TIcebergWriteMode::ROW_DELTA_MIXED;
-    const int32_t op_code_index = has_routing_column ? static_cast<int32_t>(total_slots) - 1 : -1;
+
+    // Extract the slot_id of the op_code column from the last output expression.
+    // The op_code column is appended as a routing column by the FE planner and
+    // appears as the last slot in the tuple. We extract its slot_id to ensure
+    // correct column access when operators like DictDecodeOperator reorder columns
+    // in the chunk. Using slot_id instead of positional index is stable across
+    // column reordering.
+    int32_t op_code_slot_id = -1;
+    if (has_routing_column) {
+        const auto& op_code_expr = output_exprs.back();
+        if (op_code_expr.nodes.empty() || op_code_expr.nodes.front().node_type != TExprNodeType::SLOT_REF) {
+            return Status::InternalError("Iceberg row delta op column expression is not a SLOT_REF");
+        }
+        if (!op_code_expr.nodes.front().__isset.slot_ref) {
+            return Status::InternalError("Iceberg row delta op column expression slot_ref is not set");
+        }
+        if (!op_code_expr.nodes.front().slot_ref.__isset.slot_id) {
+            return Status::InternalError("Iceberg row delta op column expression slot_id is not set");
+        }
+        op_code_slot_id = op_code_expr.nodes.front().slot_ref.slot_id;
+
+        // Validate the op_code column type
+        const SlotDescriptor* op_code_slot = tuple_desc->get_slot_by_id(op_code_slot_id);
+        if (op_code_slot == nullptr) {
+            return Status::InternalError(
+                    fmt::format("Op_code slot_id {} not found in tuple descriptor", op_code_slot_id));
+        }
+        if (op_code_slot->type().type != TYPE_TINYINT) {
+            return Status::InternalError(fmt::format("Iceberg row delta op column must be TINYINT, actual={}",
+                                                     type_to_string(op_code_slot->type().type)));
+        }
+    }
+
     const int32_t data_column_end =
             has_routing_column ? static_cast<int32_t>(total_slots) - 1 : static_cast<int32_t>(total_slots);
 
@@ -553,13 +585,6 @@ Status IcebergTableSinkPipelineBuilder::create_row_delta_sink_context(
                 fmt::format("Iceberg row delta layout has no data columns: total_slots={}, data_column_start={}, "
                             "write_mode={}",
                             total_slots, data_column_start, static_cast<int>(write_mode)));
-    }
-
-    if (has_routing_column) {
-        if (slots[op_code_index]->type().type != TYPE_TINYINT) {
-            return Status::InternalError(fmt::format("Iceberg row delta op column must be TINYINT, actual={}",
-                                                     type_to_string(slots[op_code_index]->type().type)));
-        }
     }
 
     // --- Create delete sub-context ---
@@ -601,7 +626,7 @@ Status IcebergTableSinkPipelineBuilder::create_row_delta_sink_context(
     // Since we pass the full original chunk to sub-sinks (not sub-chunks),
     // all slot_ids are available at runtime.
     for (int32_t i = 0; i < static_cast<int32_t>(total_slots); ++i) {
-        if (i == op_code_index) {
+        if (slots[i]->id() == op_code_slot_id) {
             continue;
         }
         const auto* slot = slots[i];
@@ -731,7 +756,7 @@ Status IcebergTableSinkPipelineBuilder::create_row_delta_sink_context(
     auto row_delta_ctx = std::make_shared<connector::IcebergRowDeltaSinkContext>();
     row_delta_ctx->delete_sink_ctx = delete_sink_ctx;
     row_delta_ctx->data_sink_ctx = data_sink_ctx;
-    row_delta_ctx->op_code_index = op_code_index;
+    row_delta_ctx->op_code_slot_id = op_code_slot_id;
 
     connector::IcebergConnector iceberg_connector;
     ASSIGN_OR_RETURN(auto provider, iceberg_connector.create_sink_provider(

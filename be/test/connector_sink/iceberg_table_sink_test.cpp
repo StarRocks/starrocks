@@ -863,7 +863,7 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta_update) {
     ASSERT_NE(row_delta_provider, nullptr);
     auto* row_delta_ctx = row_delta_provider->_ctx.get();
     ASSERT_NE(row_delta_ctx, nullptr);
-    EXPECT_EQ(row_delta_ctx->op_code_index, -1);
+    EXPECT_EQ(row_delta_ctx->op_code_slot_id, -1);
 
     EXPECT_EQ(row_delta_ctx->delete_sink_ctx->output_exprs.size(), 3);
     EXPECT_EQ(row_delta_ctx->delete_sink_ctx->column_slot_map.size(), 3);
@@ -1054,7 +1054,7 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta_update_complex_type
 //   - the row-delta dispatch branch in decompose_to_pipeline
 //   - IcebergConnector::create_sink_provider()
 //   - the bulk of create_row_delta_sink_context() (delete sub-context, data
-//     sub-context, override_tuple_desc, op_code_index, and the unpartitioned
+//     sub-context, override_tuple_desc, op_code_slot_id, and the unpartitioned
 //     branch)
 //   - IcebergRowDeltaSinkProvider::create_sink() success path, which in
 //     turn drives IcebergDeleteSinkProvider and IcebergChunkSinkProvider
@@ -1138,7 +1138,7 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta) {
     ASSERT_NE(row_delta_ctx, nullptr);
     ASSERT_NE(row_delta_ctx->delete_sink_ctx, nullptr);
     ASSERT_NE(row_delta_ctx->data_sink_ctx, nullptr);
-    EXPECT_EQ(row_delta_ctx->op_code_index, 3);
+    EXPECT_EQ(row_delta_ctx->op_code_slot_id, 3);
 
     // delete sub-context: tagged "delete", carries the full output_exprs (one
     // per slot) so IcebergDeleteSinkProvider's strict 1:1 DCHECK holds, and
