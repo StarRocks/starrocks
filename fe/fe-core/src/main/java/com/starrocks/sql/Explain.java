@@ -642,7 +642,7 @@ public class Explain {
         @Override
         public OperatorStr visitPhysicalFilter(OptExpression optExpression, OperatorPrinter.ExplainContext context) {
             PhysicalFilterOperator filter = (PhysicalFilterOperator) optExpression.getOp();
-            return new OperatorStr("- PREDICATE [" + filter.getPredicate() + "]", context.step,
+            return new OperatorStr("- PREDICATE [" + EXPR_PRINTER.print(filter.getPredicate()) + "]", context.step,
                     buildChildOperatorStr(optExpression, context.step));
         }
 
