@@ -686,6 +686,12 @@ FROM test;
 * 默认值：true
 * 引入版本：v4.2.0
 
+### enable_fluss_function_predicate_pruning
+
+* 描述：Fluss 表分区列上不是简单比较的谓词，是否用于裁剪分区。对日期或日期时间分区列取函数后的谓词，会转换为该列本身的条件，例如把 `year(dt) = 2024` 转换为 `dt >= '2024-01-01' AND dt < '2025-01-01'`。其他只引用分区列的确定性谓词，例如 `substr(category, 1, 1) = 'p'` 或 `concat(y, m, d) = '20260901'`，会代入每个分区的值求值，只有确定不满足时才跳过该分区。原谓词仍会对数据行求值。设置为 `false` 时按原方式规划这类查询，例如用于对比结果。
+* 默认值：true
+* 引入版本：v26.3
+
 ### enable_force_rule_based_mv_rewrite
 
 * 描述：在优化器的 RBO（rule-based optimization）阶段是否针对多表查询启用查询改写。启用此功能将提高查询改写的鲁棒性。但如果查询未命中物化视图，则会增加优化耗时。
@@ -743,7 +749,7 @@ FROM test;
 
 ### enable_hive_function_predicate_pruning
 
-* 描述：对 Hive 表日期或日期时间列取函数后的谓词，是否用于裁剪分区。StarRocks 会把这类谓词转换为该列本身的条件，例如把 `year(dt) = 2024` 转换为 `dt >= '2024-01-01' AND dt < '2025-01-01'`，从而在分区列上裁剪分区，并通过 row group 的列统计信息跳过 row group。适用于 `enable_iceberg_function_predicate_pruning` 中列出的日期和时间函数。原谓词仍会对数据行求值。设置为 `false` 时按原方式规划这类查询，例如用于对比结果。
+* 描述：对 Hive 或 Hudi 表日期或日期时间列取函数后的谓词，是否用于裁剪分区。StarRocks 会把这类谓词转换为该列本身的条件，例如把 `year(dt) = 2024` 转换为 `dt >= '2024-01-01' AND dt < '2025-01-01'`，从而在分区列上裁剪分区，并通过 row group 的列统计信息跳过 row group。适用于 `enable_iceberg_function_predicate_pruning` 中列出的日期和时间函数。其他只引用分区列的确定性谓词，例如 `concat(y, m, d) = '20260901'` 或 `p % 2 = 0`，会代入每个分区的值求值，只有确定不满足时才跳过该分区。原谓词仍会对数据行求值。设置为 `false` 时按原方式规划这类查询，例如用于对比结果。
 * 默认值：true
 * 引入版本：v4.2.1
 
@@ -913,6 +919,12 @@ FROM test;
 * **默认值**: `false`
 * **数据类型**: boolean
 * **引入版本**: v3.2.0
+
+### enable_paimon_function_predicate_pruning
+
+* 描述：对 Paimon 表列取函数后的谓词，是否用于裁剪数据。对日期或日期时间列取函数、或对字符串列取前缀函数后的谓词，会转换为该列本身的条件，例如把 `year(dt) = 2024` 转换为 `dt >= '2024-01-01' AND dt < '2025-01-01'`，由 Paimon 据此跳过分区和文件。适用于 `enable_iceberg_function_predicate_pruning` 中列出的字符串函数及日期或日期时间列上的函数。其他只引用字符串、整数或日期类型分区列的确定性谓词，例如 `concat(y, m, d) = '20260901'`，会代入每个分区的值求值，只有确定不满足时才跳过该分区的 split。原谓词仍会对数据行求值。设置为 `false` 时按原方式规划这类查询，例如用于对比结果。
+* 默认值：true
+* 引入版本：v26.3
 
 ### enable_parallel_merge
 

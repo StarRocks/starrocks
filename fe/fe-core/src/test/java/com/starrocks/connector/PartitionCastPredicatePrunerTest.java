@@ -221,6 +221,14 @@ public class PartitionCastPredicatePrunerTest {
         Map<String, String> withNull = new HashMap<>();
         withNull.put("c2", null);
         Assertions.assertFalse(PartitionCastPredicatePruner.partitionDefinitelyMatches(residual, withNull));
+
+        // a non-ASCII constant elsewhere in the conjunct does not make a matching file indeterminate: a metadata
+        // DELETE must still drop it
+        List<ScalarOperator> withNonAscii = Lists.newArrayList(
+                eq(castTo(strPartCol, DateType.DATETIME), datetime("2020-06-14 00:00:00")),
+                new BinaryPredicateOperator(BinaryType.NE, strPartCol, ConstantOperator.createVarchar("é")));
+        Assertions.assertTrue(PartitionCastPredicatePruner.partitionDefinitelyMatches(
+                withNonAscii, singletonMap("c2", "2020-06-14")));
     }
 
     private LocalDateTime dt(int y, int m, int d) {

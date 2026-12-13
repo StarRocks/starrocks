@@ -1057,13 +1057,20 @@ public class PaimonMetadata implements ConnectorMetadata {
         ReadBuilder readBuilder = paimonNativeTable.newReadBuilder();
         List<String> nativeFieldNames = paimonNativeTable.rowType().getFieldNames();
         int[] projected = params.getFieldNames().stream().mapToInt(nativeFieldNames::indexOf).toArray();
-        List<Predicate> predicates = extractPredicates(paimonNativeTable, params.getPredicate());
+        List<ScalarOperator> conjuncts = Utils.extractConjuncts(params.getPredicate());
+        PaimonPredicateConverter converter = new PaimonPredicateConverter(paimonNativeTable.rowType());
+        List<Predicate> predicates = extractPredicates(converter, conjuncts);
         // withLimit stops at the first splits that pass the pushed filter, so it is only safe when every
         // partition conjunct was converted: one left to the BE (e.g. LIKE 'a_c%') would let Paimon pick
         // splits the BE then filters out entirely, while splits that match are never scanned.
         boolean pruneManifestsByLimit = params.getLimit() != -1 && params.getLimit() < Integer.MAX_VALUE
                 && onlyHasPartitionPredicate(paimonTable, params.getPredicate())
-                && predicates.size() == Utils.extractConjuncts(params.getPredicate()).size();
+                && predicates.size() == conjuncts.size();
+        // Pruning only: the column preimages of function predicates, and the partition expressions the converter
+        // drops, folded per split partition below. The original predicate is still evaluated on the rows.
+        predicates.addAll(extractPredicates(converter, PaimonPartitionPredicates.preimages(paimonNativeTable, conjuncts)));
+        List<ScalarOperator> partitionResidual = PaimonPartitionPredicates.partitionResidual(paimonNativeTable,
+                conjuncts, conjunct -> converter.convert(conjunct) != null);
         readBuilder = readBuilder.withFilter(predicates).withProjection(projected);
 
         if (pruneManifestsByLimit) {
@@ -1130,6 +1137,7 @@ public class PaimonMetadata implements ConnectorMetadata {
                 planInfo = new PaimonGlobalIndexPlanInfo(mode, Result.SKIPPED, Reason.NO_INDEX_REQUEST, null);
             }
         }
+        splits = PaimonPartitionPredicates.pruneSplits(paimonNativeTable, splits, partitionResidual);
         traceScanMetrics(paimonMetricRegistry, splits, paimonTable.getCatalogTableName(), predicates);
 
         return new PaimonSplitsInfo(predicates, splits, paimonNativeTable, planInfo);
@@ -1362,11 +1370,9 @@ public class PaimonMetadata implements ConnectorMetadata {
         return rowCount;
     }
 
-    private List<Predicate> extractPredicates(org.apache.paimon.table.Table nativeTable, ScalarOperator predicate) {
-        List<ScalarOperator> scalarOperators = Utils.extractConjuncts(predicate);
+    private static List<Predicate> extractPredicates(PaimonPredicateConverter converter,
+                                                     List<ScalarOperator> scalarOperators) {
         List<Predicate> predicates = new ArrayList<>(scalarOperators.size());
-
-        PaimonPredicateConverter converter = new PaimonPredicateConverter(nativeTable.rowType());
         for (ScalarOperator operator : scalarOperators) {
             Predicate filter = converter.convert(operator);
             if (filter != null) {
