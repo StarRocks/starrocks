@@ -132,12 +132,7 @@ public:
                              BundleWritableFileContext* bundle_writable_file_context,
                              GlobalDictByNameMaps* global_dicts, bool is_multi_statements_txn, bool multi_node_write,
                              std::shared_ptr<const TabletSchema> tablet_schema, bool force_build_vector_index_inline,
-<<<<<<< HEAD
-                             std::shared_ptr<FlatJsonConfig> flat_json_config)
-=======
-                             std::shared_ptr<FlatJsonConfig> flat_json_config, bool enable_tablet_write_log,
-                             std::optional<PositionDeleteParams> position_delete)
->>>>>>> 54b6f6c860a... [Enhancement][RB-2332] Support enabling the tablet write log per table (#72583)
+                             std::shared_ptr<FlatJsonConfig> flat_json_config, bool enable_tablet_write_log)
             : _tablet_manager(tablet_manager),
               _tablet_id(tablet_id),
               _txn_id(txn_id),
@@ -162,13 +157,8 @@ public:
               _is_multi_statements_txn(is_multi_statements_txn),
               _multi_node_write(multi_node_write),
               _force_build_vector_index_inline(force_build_vector_index_inline),
-<<<<<<< HEAD
-              _flat_json_config(std::move(flat_json_config)) {}
-=======
               _flat_json_config(std::move(flat_json_config)),
-              _enable_tablet_write_log(enable_tablet_write_log),
-              _position_delete(std::move(position_delete)) {}
->>>>>>> 54b6f6c860a... [Enhancement][RB-2332] Support enabling the tablet write log per table (#72583)
+              _enable_tablet_write_log(enable_tablet_write_log) {}
 
     ~DeltaWriterImpl() = default;
 
@@ -400,15 +390,9 @@ private:
     bool _force_build_vector_index_inline = false;
     // Table flat_json.* settings from the load request; forwarded to the tablet writer when set.
     std::shared_ptr<FlatJsonConfig> _flat_json_config;
-<<<<<<< HEAD
-=======
     // The table's enable_tablet_write_log property from the load request: record this write in
     // be_tablet_write_log even when config::enable_tablet_write_log is off.
     bool _enable_tablet_write_log = false;
-    // Set for a writer of a position delete, which writes no segment: its memtables flush into a
-    // PositionDeleteMemTableSink, its |_mem_table_sink|.
-    std::optional<PositionDeleteParams> _position_delete;
->>>>>>> 54b6f6c860a... [Enhancement][RB-2332] Support enabling the tablet write log per table (#72583)
 
     // Record the time when DeltaWriter is opened
     int64_t _begin_time_ms = 0;
@@ -1353,65 +1337,6 @@ StatusOr<TxnLogPtr> DeltaWriterImpl::finish_with_txnlog(DeltaWriterFinishMode mo
     return txn_log;
 }
 
-<<<<<<< HEAD
-=======
-StatusOr<TxnLogPtr> DeltaWriterImpl::finish_position_delete(DeltaWriterFinishMode mode) {
-    auto cancel_st = current_cancel_status();
-    if (!cancel_st.ok()) {
-        return cancel_st;
-    }
-    FAIL_POINT_TRIGGER_EXECUTE(lake_position_delete_before_finish, {});
-    _eos = true;
-    // A writer that got no row makes its memtable sink here, and finishes with an empty op.
-    RETURN_IF_ERROR(build_schema_and_writer());
-    // Timed as a write of rows is, into the same profile counters: waiting for the flushes, preparing the txn log, and
-    // putting or caching it, which the txn commit duration metric also counts.
-    MonotonicStopWatch watch;
-    watch.start();
-    // The last memtable, flushed as the end of the write, and every flush before it; then the merge of the rows the
-    // flushes spilled, timed with the flushes, as for a load that spills.
-    RETURN_IF_ERROR(flush());
-    auto op_write_or = position_delete_sink()->finish();
-    if (!op_write_or.ok()) {
-        // cancel() stops the merges, which then fail: the write fails with the status it was cancelled with.
-        RETURN_IF_ERROR(current_cancel_status());
-        return op_write_or.status();
-    }
-    auto op_write = std::move(op_write_or).value();
-    auto wait_flush_ts = watch.elapsed_time();
-    ADD_COUNTER_RELAXED(_stats.finish_wait_flush_time_ns, wait_flush_ts);
-    // A cancel that came after the merges fails the write before its txn log is put.
-    RETURN_IF_ERROR(current_cancel_status());
-    auto txn_log = std::make_shared<TxnLog>();
-    txn_log->set_tablet_id(_tablet_id);
-    txn_log->set_txn_id(_txn_id);
-    txn_log->set_partition_id(_partition_id);
-    *txn_log->mutable_op_write() = std::move(op_write);
-    auto prepare_txn_log_ts = watch.elapsed_time();
-    ADD_COUNTER_RELAXED(_stats.finish_prepare_txn_log_time_ns, prepare_txn_log_ts - wait_flush_ts);
-    if (mode == kWriteTxnLog) {
-        ASSIGN_OR_RETURN(auto tablet, _tablet_manager->get_tablet(_tablet_id));
-        RETURN_IF_ERROR(tablet.put_txn_log(txn_log));
-    } else {
-        auto cache_key = _tablet_manager->txn_log_location(_tablet_id, _txn_id);
-        _tablet_manager->metacache()->cache_txn_log(MetacacheKey::txn_log(cache_key), txn_log);
-    }
-    auto commit_txn_duration_ns = watch.elapsed_time() - prepare_txn_log_ts;
-    ADD_COUNTER_RELAXED(_stats.finish_put_txn_log_time_ns, commit_txn_duration_ns);
-    StorageMetrics::instance()->delta_writer_txn_commit_duration_us.increment(commit_txn_duration_ns /
-                                                                              NANOSECS_PER_USEC);
-    if (config::enable_tablet_write_log || _enable_tablet_write_log) {
-        // Recorded as a write of rows is: the rows it got, and the segments and the primary key index sstables it
-        // wrote, of which a position delete writes none. Neither counts a del file or its tombstone sstable.
-        TabletWriteLogManager::instance()->add_load_log(get_backend_id().value_or(0), _txn_id, _tablet_id, _table_id,
-                                                        _partition_id, _stats.row_count, _stats.input_bytes, 0, 0, 0,
-                                                        UniqueId(_load_id).to_string(), _begin_time_ms, UnixMillis());
-    }
-    VLOG(2) << "Wrote the position delete of tablet=" << _tablet_id << " txn=" << _txn_id;
-    return txn_log;
-}
-
->>>>>>> 54b6f6c860a... [Enhancement][RB-2332] Support enabling the tablet write log per table (#72583)
 Status DeltaWriterImpl::fill_auto_increment_id(Chunk& chunk) {
     ASSIGN_OR_RETURN(auto tablet, _tablet_manager->get_tablet(_tablet_id));
     // 1. get pk column from chunk
@@ -1750,11 +1675,7 @@ StatusOr<DeltaWriterBuilder::DeltaWriterPtr> DeltaWriterBuilder::build() {
             _db_id, _table_id, _immutable_tablet_size, _mem_tracker, _max_buffer_size, _schema_id, _partial_update_mode,
             _flexible_partial_update, _column_to_expr_value, _load_id, _profile, _bundle_writable_file_context,
             _global_dicts, _is_multi_statements_txn, _multi_node_write, _tablet_schema,
-<<<<<<< HEAD
-            _force_build_vector_index_inline, _flat_json_config);
-=======
-            _force_build_vector_index_inline, _flat_json_config, _enable_tablet_write_log, _position_delete);
->>>>>>> 54b6f6c860a... [Enhancement][RB-2332] Support enabling the tablet write log per table (#72583)
+            _force_build_vector_index_inline, _flat_json_config, _enable_tablet_write_log);
     return std::make_unique<DeltaWriter>(impl);
 }
 

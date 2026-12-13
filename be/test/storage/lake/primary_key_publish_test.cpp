@@ -66,11 +66,7 @@
 #include "storage/lake/scoped_local_disk_cache.h"
 #include "storage/lake/tablet_manager.h"
 #include "storage/lake/tablet_reader.h"
-<<<<<<< HEAD
-=======
-#include "storage/lake/tablet_reshard_helper.h"
 #include "storage/lake/tablet_write_log_manager.h"
->>>>>>> 54b6f6c860a... [Enhancement][RB-2332] Support enabling the tablet write log per table (#72583)
 #include "storage/lake/tablet_writer.h"
 #include "storage/lake/test_util.h"
 #include "storage/query/split_scan_morsel.h"
@@ -2387,9 +2383,9 @@ TEST_P(LakePrimaryKeyPublishTest, test_publish_tablet_write_log_enabled_by_reque
         delta_writer->close();
 
         auto txns = std::vector<TxnInfoPB>{TEST_txn_info(txn_id, time(nullptr), false)};
-        ASSERT_OK(publish_version(_tablet_mgr.get(), PublishTabletInfo(tablet_id), version, version + 1, txns, false,
-                                  std::nullopt, 0, InitialMetadataOrder::kPerTabletFirst, nullptr,
-                                  /*is_retry_publish=*/false, /*enable_tablet_write_log=*/enable)
+        ASSERT_OK(publish_version(_tablet_mgr.get(), PublishTabletInfo(tablet_id), version, version + 1, txns, false, 0,
+                                  InitialMetadataOrder::kPerTabletFirst, /*is_retry_publish=*/false,
+                                  /*enable_tablet_write_log=*/enable)
                           .status());
         version++;
 

@@ -2743,8 +2743,6 @@ public class OlapTable extends Table {
         return tableProperty.enableLoadProfile();
     }
 
-<<<<<<< HEAD
-=======
     public boolean enableTabletWriteLog() {
         return tableProperty != null && tableProperty.enableTabletWriteLog();
     }
@@ -2755,18 +2753,6 @@ public class OlapTable extends Table {
         tableProperty.buildEnableTabletWriteLog();
     }
 
-    /**
-     * What this table has set for a publish to carry. Never null.
-     *
-     * <p>A table built without any property carries no table property object at all, so every publish
-     * path that asked through that object would need the same null guard. Answering with the never-set
-     * instance says the same thing once, here.
-     */
-    public PublishProperty getPublishProperty() {
-        return tableProperty == null ? PublishProperty.NEVER_SET : tableProperty.getPublishProperty();
-    }
-
->>>>>>> 54b6f6c860a... [Enhancement][RB-2332] Support enabling the tablet write log per table (#72583)
     public int getLoadInitialOpenPartitionNumber() {
         return tableProperty == null ? TableProperty.INVALID : tableProperty.getLoadInitialOpenPartitionNumber();
     }

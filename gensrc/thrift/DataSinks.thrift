@@ -277,20 +277,11 @@ struct TOlapTableSink {
     // update different column subsets. The plan carries a hidden "__cset__" SMALLINT slot (the per-row
     // column-set id) immediately before the "__op" slot, so "__op" stays the last column.
     300: optional bool flexible_partial_update
-<<<<<<< HEAD
-=======
-
-    // Set only for a DELETE that deletes the rows it reads by their positions instead of by their keys: each row
-    // brings the _tablet_id_, _rss_id_ and _row_id_ the scan gave it, goes back to that tablet, and the tablet's writer
-    // turns the positions into a position delete. Holds the version each physical partition was read at, by physical
-    // partition id.
-    301: optional map<i64, i64> position_delete_read_versions
 
     // Shared-data only: the destination table's enable_tablet_write_log property. The CN writers
     // record their writes in be_tablet_write_log even when the CN's enable_tablet_write_log config
     // is off.
     302: optional bool enable_tablet_write_log
->>>>>>> 54b6f6c860a... [Enhancement][RB-2332] Support enabling the tablet write log per table (#72583)
 }
 
 struct TSchemaTableSink {

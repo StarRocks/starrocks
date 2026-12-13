@@ -202,27 +202,12 @@ message PTabletWriterOpenRequest {
         // the physical shape of JSON columns the delta writer produces, replacing the lookup in the
         // tablet metadata cache (empty before a tablet's first publish under light_weight_tablet_creation).
         optional FlatJsonConfigPB flat_json_config = 6;
-<<<<<<< HEAD
-=======
-
-        // Set when the senders send, instead of rows to write, the positions of the rows a DELETE read: each row's
-        // primary key and the _rss_id_ and _row_id_ the scan gave it. The delta writers of the channel then write
-        // position deletes instead of rows: the writer of each tablet of a partition the senders wrote finishes with
-        // one, empty when the tablet got no row. A message rather than a bare map, so that it is told apart from a
-        // write of rows even when it has no version.
-        message PositionDelete {
-            // The version each partition was read at, by partition id. A partition the DELETE did not read is
-            // missing, and no row of it is sent.
-            map<int64, int64> read_versions = 1;
-        }
-        optional PositionDelete position_delete = 50;
 
         // Enterprise-only fields start at 300, reserve some fields for upstream StarRocks so a sync
         // never collides on ordinals.
         // The destination table's enable_tablet_write_log property: its delta writers record their
         // writes in be_tablet_write_log even when the CN's enable_tablet_write_log config is off.
         optional bool enable_tablet_write_log = 300;
->>>>>>> 54b6f6c860a... [Enhancement][RB-2332] Support enabling the tablet write log per table (#72583)
     };
 
     required PUniqueId id = 1;

@@ -1105,11 +1105,7 @@ Status LakeTabletsChannel::_create_delta_writers(const PTabletWriterOpenRequest&
                                               .set_is_multi_statements_txn(multi_stmt)
                                               .set_multi_node_write(multi_node_write)
                                               .set_flat_json_config(flat_json_config)
-<<<<<<< HEAD
-=======
                                               .set_enable_tablet_write_log(enable_tablet_write_log)
-                                              .set_position_delete(writer_position_delete)
->>>>>>> 54b6f6c860a... [Enhancement][RB-2332] Support enabling the tablet write log per table (#72583)
                                               .build());
         mutable_delta_writers()->emplace(tablet.tablet_id(), std::move(writer));
         tablet_ids.emplace_back(tablet.tablet_id());

@@ -476,26 +476,16 @@ bool TxnLogApplier::drop_compaction_with_replaced_inputs(const Tablet& tablet, c
 class PrimaryKeyTxnLogApplier : public TxnLogApplier {
 public:
     PrimaryKeyTxnLogApplier(const Tablet& tablet, MutableTabletMetadataPtr metadata, int64_t new_version,
-<<<<<<< HEAD
-                            bool rebuild_pindex, bool skip_write_tablet_metadata, TabletMetadataPtr base_metadata)
-=======
-                            bool rebuild_pindex, bool skip_write_tablet_metadata,
-                            std::optional<PublishPropertyPBRef> publish_property, TabletMetadataPtr base_metadata,
+                            bool rebuild_pindex, bool skip_write_tablet_metadata, TabletMetadataPtr base_metadata,
                             bool enable_tablet_write_log)
->>>>>>> 54b6f6c860a... [Enhancement][RB-2332] Support enabling the tablet write log per table (#72583)
             : _tablet(tablet),
               _metadata(std::move(metadata)),
               _base_metadata(std::move(base_metadata)),
               _base_version(_metadata->version()),
               _new_version(new_version),
               _builder(_tablet, _metadata),
-<<<<<<< HEAD
-              _rebuild_pindex(rebuild_pindex) {
-=======
-              _publish_property(publish_property),
               _rebuild_pindex(rebuild_pindex),
               _enable_tablet_write_log(enable_tablet_write_log) {
->>>>>>> 54b6f6c860a... [Enhancement][RB-2332] Support enabling the tablet write log per table (#72583)
         // The index rebuild and the delete vector lookups would ignore any other metadata and read the base
         // version back from storage.
         DCHECK(_base_metadata == nullptr ||
@@ -1725,20 +1715,12 @@ private:
 
 std::unique_ptr<TxnLogApplier> new_txn_log_applier(const Tablet& tablet, MutableTabletMetadataPtr metadata,
                                                    int64_t new_version, bool rebuild_pindex,
-<<<<<<< HEAD
-                                                   bool skip_write_tablet_metadata, TabletMetadataPtr base_metadata) {
+                                                   bool skip_write_tablet_metadata, TabletMetadataPtr base_metadata,
+                                                   bool enable_tablet_write_log) {
     if (metadata->schema().keys_type() == PRIMARY_KEYS) {
         return std::make_unique<PrimaryKeyTxnLogApplier>(tablet, std::move(metadata), new_version, rebuild_pindex,
-                                                         skip_write_tablet_metadata, std::move(base_metadata));
-=======
-                                                   bool skip_write_tablet_metadata,
-                                                   std::optional<PublishPropertyPBRef> publish_property,
-                                                   TabletMetadataPtr base_metadata, bool enable_tablet_write_log) {
-    if (metadata->schema().keys_type() == PRIMARY_KEYS) {
-        return std::make_unique<PrimaryKeyTxnLogApplier>(tablet, std::move(metadata), new_version, rebuild_pindex,
-                                                         skip_write_tablet_metadata, publish_property,
-                                                         std::move(base_metadata), enable_tablet_write_log);
->>>>>>> 54b6f6c860a... [Enhancement][RB-2332] Support enabling the tablet write log per table (#72583)
+                                                         skip_write_tablet_metadata, std::move(base_metadata),
+                                                         enable_tablet_write_log);
     }
     return std::make_unique<NonPrimaryKeyTxnLogApplier>(tablet, std::move(metadata), new_version,
                                                         skip_write_tablet_metadata);

@@ -341,8 +341,6 @@ public:
         return *this;
     }
 
-<<<<<<< HEAD
-=======
     // The destination table's enable_tablet_write_log property carried by the load request. When set,
     // the writer records its write in be_tablet_write_log whatever config::enable_tablet_write_log says.
     DeltaWriterBuilder& set_enable_tablet_write_log(bool enable_tablet_write_log) {
@@ -350,14 +348,6 @@ public:
         return *this;
     }
 
-    // See PositionDeleteParams. The slots must then hold one slot per primary key column, named as the column, and
-    // the `_rss_id_` and `_row_id_` slots.
-    DeltaWriterBuilder& set_position_delete(std::optional<PositionDeleteParams> position_delete) {
-        _position_delete = position_delete;
-        return *this;
-    }
-
->>>>>>> 54b6f6c860a... [Enhancement][RB-2332] Support enabling the tablet write log per table (#72583)
     StatusOr<DeltaWriterPtr> build();
 
 private:
@@ -386,11 +376,7 @@ private:
     std::shared_ptr<const TabletSchema> _tablet_schema;
     bool _force_build_vector_index_inline = false;
     std::shared_ptr<FlatJsonConfig> _flat_json_config;
-<<<<<<< HEAD
-=======
     bool _enable_tablet_write_log = false;
-    std::optional<PositionDeleteParams> _position_delete;
->>>>>>> 54b6f6c860a... [Enhancement][RB-2332] Support enabling the tablet write log per table (#72583)
 };
 
 } // namespace starrocks::lake

@@ -8204,8 +8204,8 @@ TEST_F(TabletParallelCompactionManagerTest, test_parallel_subtasks_record_tablet
 
     pool.release();
     ASSERT_TRUE(closure.wait_finish());
-    EXPECT_EQ(1, _manager->task_success_total());
-    EXPECT_EQ(st.value(), _manager->subtask_success_total());
+    EXPECT_EQ(0, response.status().status_code());
+    ASSERT_EQ(0, response.failed_tablets_size());
 
     // Each subtask reads every input rowset and writes the rows of its own key range, so the outputs add up to the
     // tablet.

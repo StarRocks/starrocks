@@ -486,59 +486,6 @@ public class UtilsTest {
         Assertions.assertEquals(23456L, talkTimeoutAtSend.get());
     }
 
-<<<<<<< HEAD
-=======
-    @Test
-    public void testRetryPublishRetainsPropertiesOnDirectAndAggregateRequests() throws Exception {
-        ComputeNode node = new ComputeNode(1003L, "127.0.0.1", 9040);
-        node.setBrpcPort(9050);
-        PublishTabletsInfo tabletsInfo = new PublishTabletsInfo();
-        tabletsInfo.addTabletId(101L);
-        mockSingleNodePublish(node, tabletsInfo);
-        new MockUp<LakeAggregator>() {
-            @Mock
-            public ComputeNode chooseAggregatorNode(ComputeResource computeResource,
-                                                    Collection<ComputeNode> candidateNodes) {
-                return node;
-            }
-        };
-        List<PublishVersionRequest> requests = new ArrayList<>();
-        new MockUp<LakeServiceWithMetrics>() {
-            @Mock
-            public Future<PublishVersionResponse> publishVersion(PublishVersionRequest request) {
-                requests.add(request);
-                return response();
-            }
-
-            @Mock
-            public Future<PublishVersionResponse> aggregatePublishVersion(AggregatePublishVersionRequest request) {
-                requests.addAll(request.getPublishReqs());
-                return response();
-            }
-
-            private Future<PublishVersionResponse> response() {
-                PublishVersionResponse response = new PublishVersionResponse();
-                response.status = new StatusPB();
-                response.status.statusCode = 0;
-                return CompletableFuture.completedFuture(response);
-            }
-        };
-        PublishProperty property = new PublishProperty(42L, Map.of("pk_index_memtable_max_count", "4"));
-        for (boolean aggregate : List.of(false, true)) {
-            Utils.publishVersion(Lists.newArrayList(), new TxnInfoPB(), 1L, 2L, null,
-                    null, WarehouseManager.DEFAULT_RESOURCE, null, aggregate, null, true, property, true);
-            // Alter jobs use the simplified overload; it must retain the same property and retry flag.
-            Utils.publishVersion(Lists.newArrayList(), new TxnInfoPB(), 1L, 2L,
-                    WarehouseManager.DEFAULT_RESOURCE, aggregate, property, true);
-        }
-        Assertions.assertEquals(4, requests.size());
-        for (PublishVersionRequest request : requests) {
-            Assertions.assertEquals(Boolean.TRUE, request.isRetryPublish);
-            Assertions.assertEquals(42L, request.publishProperty.revision.longValue());
-            Assertions.assertEquals(Map.of("pk_index_memtable_max_count", "4"), request.publishProperty.properties);
-        }
-    }
-
     // A publish carries the enable_tablet_write_log property of the table its tablets belong to, on the direct path and
     // on every sub-request of an aggregate publish, so that the CN records the primary key index sstables the publish
     // flushes whatever its own config says. A tablet whose table cannot be found sends false.
@@ -632,9 +579,9 @@ public class UtilsTest {
 
         for (boolean aggregate : List.of(false, true)) {
             Utils.publishVersion(Lists.<Tablet>newArrayList(new LakeTablet(101L)), new TxnInfoPB(), 1L, 2L,
-                    WarehouseManager.DEFAULT_RESOURCE, aggregate, PublishProperty.NEVER_SET, false);
+                    WarehouseManager.DEFAULT_RESOURCE, aggregate, false);
             Utils.publishVersion(Lists.<Tablet>newArrayList(new LakeTablet(102L)), new TxnInfoPB(), 1L, 2L,
-                    WarehouseManager.DEFAULT_RESOURCE, aggregate, PublishProperty.NEVER_SET, false);
+                    WarehouseManager.DEFAULT_RESOURCE, aggregate, false);
         }
         Assertions.assertEquals(4, requests.size());
         Assertions.assertEquals(Boolean.TRUE, requests.get(0).enableTabletWriteLog);
@@ -643,7 +590,6 @@ public class UtilsTest {
         Assertions.assertEquals(Boolean.FALSE, requests.get(3).enableTabletWriteLog);
     }
 
->>>>>>> 54b6f6c860a... [Enhancement][RB-2332] Support enabling the tablet write log per table (#72583)
     private void mockSingleNodePublish(ComputeNode node, PublishTabletsInfo tabletsInfo) {
         new MockUp<DnsCache>() {
             @Mock

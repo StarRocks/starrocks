@@ -304,19 +304,9 @@ void NodeChannel::_open(int64_t index_id, RefCountClosure<PTabletWriterOpenResul
         if (_parent->_has_flat_json_config) {
             request.mutable_lake_tablet_params()->mutable_flat_json_config()->CopyFrom(_parent->_flat_json_config);
         }
-<<<<<<< HEAD
-=======
         if (_parent->_enable_tablet_write_log) {
             request.mutable_lake_tablet_params()->set_enable_tablet_write_log(true);
         }
-        if (_parent->_position_delete_read_versions.has_value()) {
-            auto* read_versions =
-                    request.mutable_lake_tablet_params()->mutable_position_delete()->mutable_read_versions();
-            for (const auto& [partition_id, version] : *_parent->_position_delete_read_versions) {
-                (*read_versions)[partition_id] = version;
-            }
-        }
->>>>>>> 54b6f6c860a... [Enhancement][RB-2332] Support enabling the tablet write log per table (#72583)
     }
     request.set_is_replicated_storage(_parent->_enable_replicated_storage);
     request.set_node_id(_node_id);

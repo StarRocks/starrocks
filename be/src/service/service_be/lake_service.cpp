@@ -575,14 +575,8 @@ void run_publish_tablet_task(PublishVersionContext* ctx, const lake::PublishTabl
     StatusOr<TabletMetadataPtr> res;
     if (auto st = ctx->check_deadline(); st.ok()) {
         res = lake::publish_version(ctx->tablet_mgr, tablet_info, base_version, new_version, txns,
-<<<<<<< HEAD
                                     ctx->skip_write_tablet_metadata, fe_built_version, ctx->base_version_order,
-                                    request->is_retry_publish());
-=======
-                                    ctx->skip_write_tablet_metadata, ctx->publish_property, fe_built_version,
-                                    ctx->base_version_order, &tablet_files_to_delete, request->is_retry_publish(),
-                                    request->enable_tablet_write_log());
->>>>>>> 54b6f6c860a... [Enhancement][RB-2332] Support enabling the tablet write log per table (#72583)
+                                    request->is_retry_publish(), request->enable_tablet_write_log());
     } else {
         res = std::move(st);
     }

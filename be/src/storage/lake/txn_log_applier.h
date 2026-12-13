@@ -81,12 +81,7 @@ protected:
 std::unique_ptr<TxnLogApplier> new_txn_log_applier(const Tablet& tablet, MutableTabletMetadataPtr metadata,
                                                    int64_t new_version, bool rebuild_pindex,
                                                    bool skip_write_tablet_metadata,
-<<<<<<< HEAD
-                                                   TabletMetadataPtr base_metadata = nullptr);
-=======
-                                                   std::optional<PublishPropertyPBRef> publish_property,
                                                    TabletMetadataPtr base_metadata = nullptr,
                                                    bool enable_tablet_write_log = false);
->>>>>>> 54b6f6c860a... [Enhancement][RB-2332] Support enabling the tablet write log per table (#72583)
 
 } // namespace starrocks::lake
