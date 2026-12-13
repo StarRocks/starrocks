@@ -18,7 +18,6 @@ import com.starrocks.catalog.Column;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.optimizer.Utils;
-import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
@@ -49,14 +48,6 @@ import java.util.function.Predicate;
 public final class ExternalScanPredicates {
     private static final Logger LOG = LogManager.getLogger(ExternalScanPredicates.class);
 
-    // Functions whose FE folding reads the session (time zone, sql_mode) or the JVM time zone. The residual may be
-    // folded on a thread without the query's ConnectContext (e.g. a remote file source pulled while scan ranges are
-    // deployed), where the FE falls back to the global default and could fold differently from the backend.
-    private static final Set<String> SESSION_DEPENDENT_FUNCTIONS = Set.of(
-            "from_unixtime", "from_unixtime_ms", "unix_timestamp", "to_datetime", "jodatime_format",
-            "str_to_date", "str2date", "current_timezone", "now", "current_timestamp", "localtime",
-            "localtimestamp", "curdate", "current_date", "curtime", "current_time", "utc_timestamp");
-
     private ExternalScanPredicates() {
     }
 
@@ -66,7 +57,9 @@ public final class ExternalScanPredicates {
     public enum Connector {
         ICEBERG(SessionVariable::isEnableIcebergFunctionPredicatePruning),
         DELTA_LAKE(SessionVariable::isEnableDeltaLakeFunctionPredicatePruning),
-        HIVE(SessionVariable::isEnableHiveFunctionPredicatePruning);
+        HIVE(SessionVariable::isEnableHiveFunctionPredicatePruning),
+        FLUSS(SessionVariable::isEnableFlussFunctionPredicatePruning),
+        PAIMON(SessionVariable::isEnablePaimonFunctionPredicatePruning);
 
         private final Predicate<SessionVariable> enabled;
 
@@ -265,36 +258,13 @@ public final class ExternalScanPredicates {
      * Whether {@code conjunct} is evaluated against each file's partition values by
      * {@link #splitPartitionResidual}: every column it references is in {@code identityPartitionColumns} (lower-cased),
      * it is deterministic (it is folded once per partition value, not per row), its folding does not read session
-     * state (see {@link #SESSION_DEPENDENT_FUNCTIONS}), and the native engine does not prune with it by itself
+     * state (see {@link PartitionExpressionEvaluator#isEvaluable}), and the native engine does not prune with it by itself
      * ({@code nativelyConverted} is false).
      */
     public static boolean isPartitionExpressionResidual(ScalarOperator conjunct, Set<String> identityPartitionColumns,
                                                         Predicate<ScalarOperator> nativelyConverted) {
-        List<ColumnRefOperator> refs = conjunct.getColumnRefs();
-        if (refs.isEmpty()) {
-            return false;
-        }
-        for (ColumnRefOperator ref : refs) {
-            if (!identityPartitionColumns.contains(ref.getName().toLowerCase(Locale.ROOT))) {
-                return false;
-            }
-        }
-        return !Utils.hasNonDeterministicFunc(conjunct) && !callsSessionDependentFunction(conjunct)
+        return PartitionExpressionEvaluator.isEvaluable(conjunct, identityPartitionColumns)
                 && !nativelyConverted.test(conjunct);
-    }
-
-    private static boolean callsSessionDependentFunction(ScalarOperator operator) {
-        if (operator instanceof CallOperator
-                && SESSION_DEPENDENT_FUNCTIONS.contains(
-                        ((CallOperator) operator).getFnName().toLowerCase(Locale.ROOT))) {
-            return true;
-        }
-        for (ScalarOperator child : operator.getChildren()) {
-            if (callsSessionDependentFunction(child)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     /**

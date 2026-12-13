@@ -736,6 +736,8 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String ENABLE_DELTA_LAKE_FUNCTION_PREDICATE_PRUNING =
             "enable_delta_lake_function_predicate_pruning";
     public static final String ENABLE_HIVE_FUNCTION_PREDICATE_PRUNING = "enable_hive_function_predicate_pruning";
+    public static final String ENABLE_FLUSS_FUNCTION_PREDICATE_PRUNING = "enable_fluss_function_predicate_pruning";
+    public static final String ENABLE_PAIMON_FUNCTION_PREDICATE_PRUNING = "enable_paimon_function_predicate_pruning";
 
     public static final String DISABLE_TABLE_STATS_FROM_METADATA_FOR_SINGLE_TABLE =
             "disable_table_stats_from_metadata_for_single_table";
@@ -3640,10 +3642,34 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = ENABLE_DELTA_LAKE_FUNCTION_PREDICATE_PRUNING)
     private boolean enableDeltaLakeFunctionPredicatePruning = true;
 
-    // Prune Hive partitions and row groups on the column preimage of predicates on functions of it (year(), ...).
+    // Prune Hive and Hudi partitions and row groups on the column preimage of predicates on functions of it
+    // (year(), ...), and prune their partitions by any expression over partition columns.
     @VarAttr(name = ENABLE_HIVE_FUNCTION_PREDICATE_PRUNING)
     private boolean enableHiveFunctionPredicatePruning = true;
 
+<<<<<<< HEAD
+=======
+    // Prune Fluss partitions on the column preimage of predicates on functions of it (year(), ...) and by any
+    // expression over partition columns.
+    @VarAttr(name = ENABLE_FLUSS_FUNCTION_PREDICATE_PRUNING)
+    private boolean enableFlussFunctionPredicatePruning = true;
+
+    // Prune Paimon files on the column preimage of predicates on functions of it (year(), ...), and Paimon splits
+    // by any expression over partition columns.
+    @VarAttr(name = ENABLE_PAIMON_FUNCTION_PREDICATE_PRUNING)
+    private boolean enablePaimonFunctionPredicatePruning = true;
+
+    // Salt buckets that spread one partition of an Iceberg V3 UPDATE / MERGE INTO over more sink drivers. All rows of
+    // one data file get the same salt. 1 means no salt.
+    @VarAttr(name = ICEBERG_ROW_DELTA_SALT_BUCKETS, flag = VariableMgr.INVISIBLE)
+    private int icebergRowDeltaSaltBuckets = 1;
+
+    // Spreads the rows an Iceberg V3 MERGE INTO inserts into one partition over all workers, as a plain INSERT does.
+    // Off: they go with the partition's salt-0 rows, which keeps one new file per partition.
+    @VarAttr(name = ENABLE_ICEBERG_MERGE_INSERT_SPREAD, flag = VariableMgr.INVISIBLE)
+    private boolean enableIcebergMergeInsertSpread = false;
+
+>>>>>>> f0469c4623a... [Enhancement][RB-1306] Prune Hive, Hudi, Fluss and Paimon partitions by partition expressions and function preimages (#73693)
     @VarAttr(name = ENABLE_DELTA_LAKE_COLUMN_STATISTICS)
     private boolean enableDeltaLakeColumnStatistics = false;
 
@@ -3850,6 +3876,41 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.enableHiveFunctionPredicatePruning = enableHiveFunctionPredicatePruning;
     }
 
+<<<<<<< HEAD
+=======
+    public boolean isEnableFlussFunctionPredicatePruning() {
+        return enableFlussFunctionPredicatePruning;
+    }
+
+    public void setEnableFlussFunctionPredicatePruning(boolean enableFlussFunctionPredicatePruning) {
+        this.enableFlussFunctionPredicatePruning = enableFlussFunctionPredicatePruning;
+    }
+
+    public boolean isEnablePaimonFunctionPredicatePruning() {
+        return enablePaimonFunctionPredicatePruning;
+    }
+
+    public void setEnablePaimonFunctionPredicatePruning(boolean enablePaimonFunctionPredicatePruning) {
+        this.enablePaimonFunctionPredicatePruning = enablePaimonFunctionPredicatePruning;
+    }
+
+    public int getIcebergRowDeltaSaltBuckets() {
+        return Math.max(1, icebergRowDeltaSaltBuckets);
+    }
+
+    public void setIcebergRowDeltaSaltBuckets(int icebergRowDeltaSaltBuckets) {
+        this.icebergRowDeltaSaltBuckets = icebergRowDeltaSaltBuckets;
+    }
+
+    public boolean isEnableIcebergMergeInsertSpread() {
+        return enableIcebergMergeInsertSpread;
+    }
+
+    public void setEnableIcebergMergeInsertSpread(boolean enableIcebergMergeInsertSpread) {
+        this.enableIcebergMergeInsertSpread = enableIcebergMergeInsertSpread;
+    }
+
+>>>>>>> f0469c4623a... [Enhancement][RB-1306] Prune Hive, Hudi, Fluss and Paimon partitions by partition expressions and function preimages (#73693)
     public boolean enablePaimonColumnStatistics() {
         return enablePaimonColumnStatistics;
     }
