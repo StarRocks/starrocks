@@ -2231,21 +2231,8 @@ Status LakeDataSourceProvider::validate_scan_range(const TScanRange& range) cons
     return Status::OK();
 }
 
-StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
-        const std::vector<TScanRangeParams>& scan_ranges, int32_t pipeline_dop, size_t num_total_scan_ranges,
-        TTabletInternalParallelMode::type tablet_internal_parallel_mode, int64_t* scan_parallelism,
-        int64_t* splitted_scan_rows) const {
-    bool force_split = tablet_internal_parallel_mode == TTabletInternalParallelMode::type::FORCE_SPLIT;
-    // Enough tablets to fill pipeline_dop normally means no split is needed. But that count-based gate is
-    // blind to tablet-size skew: a single oversized tablet becomes an un-splittable morsel that one driver
-    // scans with a single io task (its sibling io-task slots idle), turning it into a long-tail straggler.
-    // Only the lake prepared-physical-split scan can break such a tablet into parallel sub-range morsels,
-    // so the skew override is gated on that optimization; with it off we keep the original count-based gate
-    // verbatim (and pay no extra tablet-metadata lookups).
-    if (!force_split && num_total_scan_ranges >= pipeline_dop && !_enable_lake_prepared_physical_split_scan) {
-        return false;
-    }
-
+StatusOr<std::vector<int64_t>> LakeDataSourceProvider::_get_tablet_num_rows(
+        const std::vector<TScanRangeParams>& scan_ranges) const {
     // The row counts come from the tablet metadata. One that is not in the metacache is read from remote storage:
     // one tablet after another, that was 70-90 ms for 9 tablets in every first query after a restart. When more
     // than kMinColdTabletsToReadInParallel tablets are cold, read those on the load segment pool at once; the
@@ -2313,15 +2300,36 @@ StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
         }
     }
 
-    int64_t num_table_rows = 0;
-    int64_t max_tablet_rows = 0;
     for (size_t i = 0; i < num_ranges; ++i) {
         if (!tablet_status[i].ok()) {
-            const auto& internal_scan_range = scan_ranges[i].scan_range.internal_scan_range;
-            return as_lake_meta_version_status(internal_scan_range, versions[i], tablet_status[i]);
+            return as_lake_meta_version_status(scan_ranges[i].scan_range.internal_scan_range, versions[i],
+                                               tablet_status[i]);
         }
-        num_table_rows += tablet_rows[i];
-        max_tablet_rows = std::max(max_tablet_rows, tablet_rows[i]);
+    }
+    return tablet_rows;
+}
+
+StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
+        const std::vector<TScanRangeParams>& scan_ranges, int32_t pipeline_dop, size_t num_total_scan_ranges,
+        TTabletInternalParallelMode::type tablet_internal_parallel_mode, int64_t* scan_parallelism,
+        int64_t* splitted_scan_rows) const {
+    bool force_split = tablet_internal_parallel_mode == TTabletInternalParallelMode::type::FORCE_SPLIT;
+    // Enough tablets to fill pipeline_dop normally means no split is needed. But that count-based gate is
+    // blind to tablet-size skew: a single oversized tablet becomes an un-splittable morsel that one driver
+    // scans with a single io task (its sibling io-task slots idle), turning it into a long-tail straggler.
+    // Only the lake prepared-physical-split scan can break such a tablet into parallel sub-range morsels,
+    // so the skew override is gated on that optimization; with it off we keep the original count-based gate
+    // verbatim (and pay no extra tablet-metadata lookups).
+    if (!force_split && num_total_scan_ranges >= pipeline_dop && !_enable_lake_prepared_physical_split_scan) {
+        return false;
+    }
+
+    ASSIGN_OR_RETURN(auto tablet_rows, _get_tablet_num_rows(scan_ranges));
+    int64_t num_table_rows = 0;
+    int64_t max_tablet_rows = 0;
+    for (int64_t rows : tablet_rows) {
+        num_table_rows += rows;
+        max_tablet_rows = std::max(max_tablet_rows, rows);
     }
 
     ASSIGN_OR_RETURN(*splitted_scan_rows, _compute_splitted_scan_rows());

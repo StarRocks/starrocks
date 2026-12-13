@@ -462,6 +462,8 @@ private:
                                                    int32_t pipeline_dop, size_t num_total_scan_ranges,
                                                    TTabletInternalParallelMode::type tablet_internal_parallel_mode,
                                                    int64_t* scan_dop, int64_t* splitted_scan_rows) const;
+    // The row count of each scan range's tablet, in scan range order, or the error of the first tablet that fails.
+    StatusOr<std::vector<int64_t>> _get_tablet_num_rows(const std::vector<TScanRangeParams>& scan_ranges) const;
     StatusOr<int64_t> _compute_splitted_scan_rows() const;
     StatusOr<bool> _could_split_tablet_physically(const std::vector<TScanRangeParams>& scan_ranges) const;
 
