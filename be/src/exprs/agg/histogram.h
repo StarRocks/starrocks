@@ -118,7 +118,8 @@ public:
 
     void update(FunctionContext* ctx, const Column** columns, AggDataPtr __restrict state,
                 size_t row_num) const override {
-        CHECK(false);
+        // GROUP BY aggregation feeds one row of a single group at a time.
+        this->data(state).column->as_mutable_raw_ptr()->append(*columns[0], row_num, 1);
     }
 
     void update_batch_single_state(FunctionContext* ctx, size_t chunk_size, const Column** columns,
@@ -129,25 +130,21 @@ public:
     void update_batch_single_state_with_frame(FunctionContext* ctx, AggDataPtr __restrict state, const Column** columns,
                                               int64_t peer_group_start, int64_t peer_group_end, int64_t frame_start,
                                               int64_t frame_end) const override {
-        //Histogram aggregation function only support one stage Agg
-        CHECK(false);
+        report_unsupported_plan(ctx);
     }
 
     void merge(FunctionContext* ctx, const Column* column, AggDataPtr __restrict state, size_t row_num) const override {
-        //Histogram aggregation function only support one stage Agg
-        CHECK(false);
+        report_unsupported_plan(ctx);
     }
 
     void serialize_to_column(FunctionContext* ctx __attribute__((unused)), ConstAggDataPtr __restrict state,
                              Column* to) const override {
-        //Histogram aggregation function only support one stage Agg
-        CHECK(false);
+        report_unsupported_plan(ctx);
     }
 
     void convert_to_serialize_format(FunctionContext* ctx, const Columns& src, size_t chunk_size,
                                      MutableColumnPtr& dst) const override {
-        //Histogram aggregation function only support one stage Agg
-        CHECK(false);
+        report_unsupported_plan(ctx);
     }
 
     std::string toBucketJson(const std::string& lower, const std::string& upper, size_t count, size_t upper_repeats,
@@ -174,6 +171,17 @@ public:
     std::string get_name() const override { return "histogram"; }
 
 private:
+    // histogram() keeps the raw input column as its intermediate state, so it can only be finalized by the
+    // stage that consumed those rows: the state cannot be merged or serialized, and the bucket layout depends
+    // on the input order. Report an ordinary query error instead of aborting the whole backend when a plan
+    // requires one of those paths.
+    static void report_unsupported_plan(FunctionContext* ctx) {
+        ctx->set_error(
+                "histogram() supports only single-stage aggregation and cannot be merged, serialized, or evaluated "
+                "over a window frame. Set new_planner_agg_stage = 1 to run it in a single stage",
+                false);
+    }
+
     void finalize_to_column_without_ndv(FunctionContext* ctx __attribute__((unused)), ConstAggDataPtr __restrict state,
                                         Column* to) const {
         auto bucket_num = ColumnHelper::get_const_value<TYPE_INT>(ctx->get_constant_column(1));
