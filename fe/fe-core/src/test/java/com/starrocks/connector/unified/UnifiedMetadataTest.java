@@ -49,6 +49,12 @@ import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Expectations;
 import mockit.Mocked;
+<<<<<<< HEAD
+=======
+import org.apache.hadoop.hive.metastore.api.NoSuchObjectException;
+import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.FileContent;
+>>>>>>> a64bbd9 ([BugFix] Fix Iceberg equality deletes in unified catalogs and metadata count/min/max under multi-column partition filters (#86816))
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -57,6 +63,7 @@ import org.wildfly.common.Assert;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 import static com.starrocks.catalog.Table.TableType.DELTALAKE;
 import static com.starrocks.catalog.Table.TableType.HIVE;
@@ -582,5 +589,26 @@ public class UnifiedMetadataTest {
         };
 
         assertEquals(expected, unifiedMetadata.getVersionCommitTimeMillis("test_db", icebergTable, 42L));
+    }
+
+    @Test
+    public void testGetDeleteFilesRoutesToIcebergConnector(@Mocked IcebergTable icebergTable,
+                                                          @Mocked DeleteFile deleteFile) {
+        Set<DeleteFile> expected = Set.of(deleteFile);
+        new Expectations() {
+            {
+                icebergTable.getType();
+                result = ICEBERG;
+                minTimes = 1;
+            }
+            {
+                icebergMetadata.getDeleteFiles(icebergTable, 42L, null, FileContent.EQUALITY_DELETES);
+                result = expected;
+                times = 1;
+            }
+        };
+
+        // Through the catalog wrapper, as MetadataMgr reaches it when planning equality deletes.
+        assertSame(expected, unifiedCatalog().getDeleteFiles(icebergTable, 42L, null, FileContent.EQUALITY_DELETES));
     }
 }
