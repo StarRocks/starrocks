@@ -96,6 +96,14 @@ CONF_mInt64(pk_index_parallel_compaction_task_split_threshold_bytes, "33554432")
 // Default is 64MB.
 CONF_mInt64(pk_index_target_file_size, "67108864");
 
+// Restart interval of the index block of a new shared-data primary key index sstable. 1 keeps every index key
+// whole; 16 delta-encodes the keys that share a prefix and shrinks the index block that stays in memory.
+CONF_mInt32(pk_index_sstable_index_block_restart_interval, "1");
+
+// Bloom filter bits per key of the sstables that a base-level primary key index compaction writes in shared-data
+// mode. The base fileset holds most keys of a tablet, so its filter dominates the resident index memory.
+CONF_mInt32(pk_index_base_sstable_bloom_filter_bits_per_key, "10");
+
 // Compaction score ratio for primary key index in shared-data mode.
 // E.g. if we have N fileset, the compaction score will be N * pk_index_compaction_score_ratio
 // Default is 1.5.
@@ -211,6 +219,10 @@ CONF_mInt32(primary_key_index_memory_high_percent, "75");
 // When a shared-data primary key publish fails because it exceeds the update memory limit, the primary key
 // index cache is shrunk to this percentage of its capacity, so that the retry has memory to work with.
 CONF_mInt32(primary_key_index_memory_middle_percent, "50");
+
+// Experimental: count the other update memory consumers (block cache, update states, compaction states) against the
+// shared-data primary key index cache levels, and trim the cache to the urgent level right after a cold index load.
+CONF_mBool(lake_pk_index_cache_admission, "false");
 
 CONF_mInt32(lake_pk_index_sst_min_compaction_versions, "2");
 

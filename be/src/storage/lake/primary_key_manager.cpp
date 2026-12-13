@@ -229,6 +229,7 @@ StatusOr<IndexEntry*> PrimaryKeyManager::prepare_primary_index(
     auto index_entry = _index_cache.get_or_create(metadata->id());
     index_entry->update_expire_time(MonotonicMillis() + get_cache_expire_ms());
     auto& index = index_entry->value();
+    const bool was_loaded = index.is_loaded();
     // Fetch lock guard before `lake_load`. Acquiring this per-tablet index lock
     // can block on a concurrent apply/compaction/point-lookup that already holds
     // it; that wait happens before `lake_load` and is otherwise invisible in the
@@ -257,6 +258,11 @@ StatusOr<IndexEntry*> PrimaryKeyManager::prepare_primary_index(
         return Status::InternalError(msg);
     }
     _block_cache->update_memory_usage();
+    if (!was_loaded && config::lake_pk_index_cache_admission && config::enable_auto_evict_update_cache) {
+        // A cold load just added a whole index to the cache. Make room for it now, before this publish allocates,
+        // instead of after the publish: the entry in use is pinned and stays.
+        evict_cache(config::primary_key_index_memory_urgent_percent);
+    }
     // Stamps the version onto every memtable entry this publish writes. Nothing left to fail: the
     // only way the old prepare() could was an unloaded index, and the load above succeeded.
     index.set_publish_version(new_version);
@@ -2221,8 +2227,14 @@ void PrimaryKeyManager::expire_cache() {
 void PrimaryKeyManager::evict_cache(int32_t percent) {
     percent = std::max(std::min(100, percent), 0);
     // Divide first: an unlimited update memory tracker leaves the capacity at SIZE_MAX.
-    const size_t target = _index_cache.capacity() / 100 * percent;
+    size_t target = _index_cache.capacity() / 100 * percent;
     const size_t orig_size = _index_cache.size();
+    if (config::lake_pk_index_cache_admission) {
+        // The block cache, update states and compaction states share the update memory limit with the index
+        // cache, so leave the index cache only what they do not hold of the level.
+        const int64_t others = std::max<int64_t>(0, _primary_key_mem_tracker->consumption() - (int64_t)orig_size);
+        target = target > (size_t)others ? target - others : 0;
+    }
     if (orig_size <= target) {
         return;
     }

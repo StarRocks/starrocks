@@ -144,6 +144,7 @@ Status PersistentIndexSstable::build_sstable(const Map& map, WritableFile* wf, u
     filter_policy.reset(const_cast<sstable::FilterPolicy*>(sstable::NewBloomFilterPolicy(10)));
     sstable::Options options;
     options.filter_policy = filter_policy.get();
+    options.index_block_restart_interval = config::pk_index_sstable_index_block_restart_interval;
     sstable::TableBuilder builder(options, wf);
     for (const auto& [k, v] : map) {
         IndexValuesWithVerPB index_value_pb;
@@ -180,6 +181,7 @@ Status PersistentIndexSstable::build_tombstone_sstable(const Slice* sorted_keys,
     filter_policy.reset(const_cast<sstable::FilterPolicy*>(sstable::NewBloomFilterPolicy(10)));
     sstable::Options options;
     options.filter_policy = filter_policy.get();
+    options.index_block_restart_interval = config::pk_index_sstable_index_block_restart_interval;
     sstable::TableBuilder builder(options, wf);
     // The tombstone value is identical for every key (|version| + the NullIndexValue split), so serialize
     // it once and reuse the same bytes for every Add. Over a large delete this avoids a per-key protobuf
@@ -426,6 +428,7 @@ PersistentIndexSstableStreamBuilder::PersistentIndexSstableStreamBuilder(std::un
     _filter_policy.reset(const_cast<sstable::FilterPolicy*>(sstable::NewBloomFilterPolicy(10)));
     sstable::Options options;
     options.filter_policy = _filter_policy.get();
+    options.index_block_restart_interval = config::pk_index_sstable_index_block_restart_interval;
     _table_builder = std::make_unique<sstable::TableBuilder>(options, _wf.get());
 }
 

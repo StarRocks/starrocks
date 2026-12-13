@@ -236,6 +236,7 @@ Status LakePersistentIndexParallelCompactTask::do_run() {
     auto merger = std::make_unique<KeyValueMerger>(merging_iter->key().to_string(), merging_iter->max_rss_rowid(),
                                                    _merge_base_level, _tablet_mgr, _metadata->id(),
                                                    true /* generate multi outputs*/);
+    merger->set_bloom_filter_bits_per_key(_bloom_filter_bits_per_key);
     while (merging_iter->Valid()) {
         const Slice cur_key = merging_iter->key();
         if (!_seek_range.stop_key.empty() && options.comparator->Compare(cur_key, Slice(_seek_range.stop_key)) >= 0) {
@@ -425,11 +426,37 @@ int32_t LakePersistentIndexParallelCompactMgr::calc_max_threads() const {
     return std::max(1, max_threads);
 }
 
+// A merge that rewrites the base level or a quarter of the tablet's index bytes or more writes the filesets that hold
+// most keys, whose filters dominate the resident index memory. Their filters trade a higher false positive rate for
+// fewer bits per key; a lookup probes one filter per fileset, so the small filesets keep the full 10 bits.
+static int output_bloom_filter_bits_per_key(const std::vector<std::vector<PersistentIndexSstablePB>>& candidates,
+                                            const TabletMetadataPtr& metadata, bool merge_base_level) {
+    const int large_bits = config::pk_index_base_sstable_bloom_filter_bits_per_key;
+    if (merge_base_level) {
+        return large_bits;
+    }
+    uint64_t input_bytes = 0;
+    for (const auto& fileset : candidates) {
+        for (const auto& sst : fileset) {
+            input_bytes += sst.filesize();
+        }
+    }
+    uint64_t index_bytes = 0;
+    for (const auto& sst : metadata->sstable_meta().sstables()) {
+        index_bytes += sst.filesize();
+    }
+    return input_bytes * 4 >= index_bytes ? large_bits : 10;
+}
+
 StatusOr<AsyncCompactCBPtr> LakePersistentIndexParallelCompactMgr::async_compact(
         const std::vector<std::vector<PersistentIndexSstablePB>>& candidates, const TabletMetadataPtr& metadata,
         bool merge_base_level, const std::function<Status(const std::vector<PersistentIndexSstablePB>&)>& callback) {
     std::vector<std::shared_ptr<LakePersistentIndexParallelCompactTask>> tasks;
     generate_compaction_tasks(candidates, metadata, merge_base_level, &tasks);
+    const int bits_per_key = output_bloom_filter_bits_per_key(candidates, metadata, merge_base_level);
+    for (auto& task : tasks) {
+        task->set_bloom_filter_bits_per_key(bits_per_key);
+    }
     AsyncCompactCBPtr cb;
     if (tasks.empty()) {
         // do nothing
