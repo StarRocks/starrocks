@@ -1,18 +1,11 @@
 -- name: test_iceberg_unified_equality_delete
 -- An Iceberg v2 table with equality deletes, read through a unified catalog on the same metastore.
 
-function: create_iceberg_catalog("iceberg_uni_eq_${uuid0}", {"iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${hive_metastore_uris}"})
+function: create_catalog("iceberg_uni_eq_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${hive_metastore_uris}"})
 
-create external catalog hive_uni_eq_${uuid0} PROPERTIES ("type"="hive",
-    "hive.metastore.uris"="${hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("hive_uni_eq_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 
-create external catalog unified_uni_eq_${uuid0} PROPERTIES ("type"="unified",
-    "unified.metastore.type"="hive",
-    "hive.metastore.uris"="${hive_metastore_uris}",
-    ${storage_props}
-);
+function: create_catalog("unified_uni_eq_${uuid0}", {"type": "unified", "unified.metastore.type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 
 create database iceberg_uni_eq_${uuid0}.uni_eq_db_${uuid0} properties (
     "location" = "${storage_root}/test_iceberg_unified_equality_delete/${uuid0}/db"

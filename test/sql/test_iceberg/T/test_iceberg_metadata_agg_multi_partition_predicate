@@ -2,7 +2,7 @@
 -- count(*) and min/max are answered from file metadata when the filter is on identity partition columns only.
 -- A filter over two partition columns (p1 + p2 = 3) cannot be applied per file, so the rows must be read.
 
-function: create_iceberg_catalog("iceberg_meta_agg_${uuid0}", {"iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_metadata_agg_multi_partition_predicate/${uuid0}/warehouse/"})
+function: create_catalog("iceberg_meta_agg_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_metadata_agg_multi_partition_predicate/${uuid0}/warehouse/"})
 
 shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_metadata_agg_multi_partition_predicate/${uuid0}/warehouse/meta_agg_db > /dev/null
 
