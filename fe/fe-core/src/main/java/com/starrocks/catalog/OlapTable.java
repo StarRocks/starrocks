@@ -1836,6 +1836,9 @@ public class OlapTable extends Table {
         }
 
         lastSchemaUpdateTime = new AtomicLong(-1);
+
+        relatedMaterializedViews = relatedMaterializedViews == null
+                ? Sets.newConcurrentHashSet() : Sets.newConcurrentHashSet(relatedMaterializedViews);
     }
 
     public OlapTable selectiveCopy(Collection<String> reservedPartitions, boolean resetState, IndexExtState extState) {
