@@ -23,9 +23,10 @@ function: assert_query_contains("show create table ice_def_hadoop${uuid0}.ice_de
 -- Test case 4: Desc table should show default values
 desc ice_def_hadoop${uuid0}.ice_def_db${uuid0}.default_value_test;
 
-drop catalog ice_def_hadoop${uuid0};
-
+CLEANUP {
+drop catalog if exists ice_def_hadoop${uuid0};
 shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_v3_default_value/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+} END CLEANUP
 
 -- name: testIcebergV3DefaultValueInsertAndRead
 -- Test case 5: Insert data without specifying column value, should use default value
@@ -67,9 +68,10 @@ insert into ice_def_insert${uuid0}.ice_def_db${uuid0}.insert_test values (4, 'da
 -- Test case 5: Check inserted data, missing column should use default value
 select * from ice_def_insert${uuid0}.ice_def_db${uuid0}.insert_test order by id;
 
-drop catalog ice_def_insert${uuid0};
-
+CLEANUP {
+drop catalog if exists ice_def_insert${uuid0};
 shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_v3_default_value_insert/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+} END CLEANUP
 
 -- name: testIcebergV3DefaultValueAlterColumn
 -- Test case 3: Alter table to modify default value of existing column
@@ -107,9 +109,10 @@ insert into ice_def_alter${uuid0}.ice_def_db${uuid0}.alter_test (id, name) value
 -- Check data - old data should keep original default, new data should use new default
 select * from ice_def_alter${uuid0}.ice_def_db${uuid0}.alter_test order by id;
 
-drop catalog ice_def_alter${uuid0};
-
+CLEANUP {
+drop catalog if exists ice_def_alter${uuid0};
 shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_v3_default_value_alter/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+} END CLEANUP
 
 -- name: testIcebergV3DefaultValueMultipleTypes
 -- Test default values with different data types
@@ -146,9 +149,10 @@ insert into ice_def_types${uuid0}.ice_def_db${uuid0}.types_test (id, int_col, st
 -- Check all default values are applied correctly
 select * from ice_def_types${uuid0}.ice_def_db${uuid0}.types_test order by id;
 
-drop catalog ice_def_types${uuid0};
-
+CLEANUP {
+drop catalog if exists ice_def_types${uuid0};
 shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_v3_default_value_types/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+} END CLEANUP
 
 -- name: testIcebergV3DefaultValueSchemaEvolution
 -- Test case 6: Schema evolution with default values - reading old data after adding column
@@ -195,9 +199,10 @@ alter table ice_def_schema${uuid0}.ice_def_db${uuid0}.schema_test add column cat
 -- Test case 6: Read after multiple schema changes
 select * from ice_def_schema${uuid0}.ice_def_db${uuid0}.schema_test order by id;
 
-drop catalog ice_def_schema${uuid0};
-
+CLEANUP {
+drop catalog if exists ice_def_schema${uuid0};
 shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_v3_default_value_schema/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+} END CLEANUP
 
 -- name: testIcebergV3RequiredColumnWithDefault
 -- A NOT NULL column with a default can be added to a v3 table; INSERT ... DEFAULT writes the write-default
@@ -248,6 +253,8 @@ create table ice_def_req${uuid0}.ice_def_db${uuid0}.required_v2 (
 );
 alter table ice_def_req${uuid0}.ice_def_db${uuid0}.required_v2 add column age int not null default "20";
 
-drop catalog ice_def_req${uuid0};
-
+CLEANUP {
+drop catalog if exists ice_def_req${uuid0};
 shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_v3_default_value_required/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+} END CLEANUP
+

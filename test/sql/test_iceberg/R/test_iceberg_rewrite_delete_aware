@@ -81,20 +81,11 @@ alter table v2_t execute rewrite_data_files(delete_file_threshold = 0);
 -- result:
 E: (1064, 'invalid argument type for delete_file_threshold, expected positive BIGINT')
 -- !result
-drop table v2_t force;
--- result:
--- !result
-drop database db_${uuid0};
--- result:
--- !result
+CLEANUP {
+drop table if exists iceberg_rw_del_${uuid0}.db_${uuid0}.v3_t force;
+drop table if exists iceberg_rw_del_${uuid0}.db_${uuid0}.v2_t force;
+drop database if exists iceberg_rw_del_${uuid0}.db_${uuid0};
 set catalog default_catalog;
--- result:
--- !result
-drop catalog iceberg_rw_del_${uuid0};
--- result:
--- !result
+drop catalog if exists iceberg_rw_del_${uuid0};
 shell: ${storage_cli} rm -rf ${storage_root}/rw_del_${uuid0} >/dev/null || echo "exit 0" >/dev/null
--- result:
-0
-
--- !result
+} END CLEANUP

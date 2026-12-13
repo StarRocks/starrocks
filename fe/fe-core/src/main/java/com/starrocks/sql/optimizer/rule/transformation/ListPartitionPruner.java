@@ -49,6 +49,7 @@ import com.starrocks.sql.optimizer.operator.scalar.OperatorFunctionChecker;
 import com.starrocks.sql.optimizer.operator.scalar.PredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperatorVisitor;
+import com.starrocks.sql.optimizer.rewrite.PartitionExpressionEvaluator;
 import com.starrocks.sql.optimizer.rewrite.ReplaceColumnRefRewriter;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriter;
 import com.starrocks.sql.optimizer.transformer.SqlToScalarOperatorTranslator;
@@ -59,6 +60,8 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -109,6 +112,8 @@ public class ListPartitionPruner implements PartitionPruner {
     private final ListPartitionInfo listPartitionInfo;
 
     private boolean deduceExtraConjuncts = false;
+    // see enablePartitionExpressionPruning
+    private boolean partitionExpressionPruning = false;
     private LogicalScanOperator scanOperator;
 
     public ListPartitionPruner(
@@ -184,6 +189,7 @@ public class ListPartitionPruner implements PartitionPruner {
         }
 
         Set<Long> matches = null;
+        List<ScalarOperator> expressionConjuncts = new ArrayList<>();
         for (ScalarOperator operator : partitionConjuncts) {
             List<ColumnRefOperator> columnRefOperatorList = Utils.extractColumnRef(operator);
             if (columnRefOperatorList.retainAll(this.partitionColumnRefs)) {
@@ -205,7 +211,20 @@ public class ListPartitionPruner implements PartitionPruner {
                     noEvalConjuncts.add(operator);
                 }
             } else {
+                if (partitionExpressionPruning) {
+                    expressionConjuncts.add(operator);
+                }
                 noEvalConjuncts.add(operator);
+            }
+        }
+        // Fold the expression conjuncts only over the partitions the value maps kept.
+        for (ScalarOperator operator : expressionConjuncts) {
+            if (matches != null && matches.isEmpty()) {
+                break;
+            }
+            Set<Long> expressionMatches = evalPartitionExpression(operator, matches == null ? allPartitions : matches);
+            if (expressionMatches != null) {
+                matches = expressionMatches;
             }
         }
         // Null represents the full set. If a partition is specified,
@@ -301,6 +320,15 @@ public class ListPartitionPruner implements PartitionPruner {
     public void prepareDeduceExtraConjuncts(LogicalScanOperator scanOperator) {
         this.deduceExtraConjuncts = true;
         this.scanOperator = scanOperator;
+    }
+
+    /**
+     * Also prune with conjuncts on partition columns that the value-map evaluation cannot handle, e.g.
+     * {@code concat(y, m, d) = '20260901'} or {@code p1 + p2 = 3}, by folding them per partition (see
+     * {@link PartitionExpressionEvaluator}). Such a conjunct still goes to noEvalConjuncts.
+     */
+    public void enablePartitionExpressionPruning() {
+        this.partitionExpressionPruning = true;
     }
 
     public void setScanOperator(LogicalScanOperator scanOperator) {
@@ -533,6 +561,83 @@ public class ListPartitionPruner implements PartitionPruner {
             existNoEval = true;
         }
         return matches == null ? Pair.create(null, true) : Pair.create(matches, existNoEval);
+    }
+
+    /**
+     * The partitions among {@code candidates} that may satisfy {@code conjunct}, by folding it once per distinct tuple
+     * of the partition values it references; null if it cannot be evaluated this way. A partition is kept unless the
+     * conjunct definitely folds to false or NULL for it: a NULL value, a value that does not bind, or a partition with
+     * several values for a referenced column keeps it.
+     */
+    private Set<Long> evalPartitionExpression(ScalarOperator conjunct, Collection<Long> candidates) {
+        if (containsTruncatingCharCast(conjunct)
+                || !PartitionExpressionEvaluator.isEvaluable(conjunct, columnToPartitionValuesMap::containsKey)
+                || !PartitionExpressionEvaluator.isFoldSafe(conjunct)) {
+            return null;
+        }
+        Set<Long> candidateSet = candidates instanceof Set<Long> set ? set : new HashSet<>(candidates);
+        List<ColumnRefOperator> refs = conjunct.getColumnRefs().stream().distinct().collect(Collectors.toList());
+        Map<Long, ConstantOperator[]> partitionValues = new HashMap<>();
+        Set<Long> unbound = Sets.newHashSet();
+        for (int i = 0; i < refs.size(); i++) {
+            ColumnRefOperator ref = refs.get(i);
+            for (Map.Entry<LiteralExpr, Set<Long>> entry : columnToPartitionValuesMap.get(ref).entrySet()) {
+                ConstantOperator value = null;
+                boolean bound = false;
+                for (Long id : entry.getValue()) {
+                    if (!candidateSet.contains(id)) {
+                        continue;
+                    }
+                    if (!bound) {
+                        value = bindPartitionValue(entry.getKey(), ref.getType());
+                        bound = true;
+                    }
+                    ConstantOperator[] values = partitionValues.computeIfAbsent(id, k -> new ConstantOperator[refs.size()]);
+                    if (value == null || values[i] != null) {
+                        // not bindable, or a partition with several values (a multi-value list partition)
+                        unbound.add(id);
+                    }
+                    values[i] = value;
+                }
+            }
+        }
+
+        // partition value tuple -> partitions, so the conjunct is folded once per tuple
+        Map<List<ConstantOperator>, List<Long>> tupleToPartitions = new HashMap<>();
+        for (Map.Entry<Long, ConstantOperator[]> entry : partitionValues.entrySet()) {
+            ConstantOperator[] values = entry.getValue();
+            if (!unbound.contains(entry.getKey()) && Arrays.stream(values).allMatch(v -> v != null)) {
+                tupleToPartitions.computeIfAbsent(Arrays.asList(values), k -> new ArrayList<>()).add(entry.getKey());
+            }
+        }
+        // Partitions not in a tuple (NULL or unbound values) are kept.
+        Set<Long> matches = Sets.newHashSet(candidateSet);
+        Map<ColumnRefOperator, ConstantOperator> binding = new HashMap<>();
+        for (Map.Entry<List<ConstantOperator>, List<Long>> entry : tupleToPartitions.entrySet()) {
+            for (int i = 0; i < refs.size(); i++) {
+                binding.put(refs.get(i), entry.getKey().get(i));
+            }
+            if (!PartitionExpressionEvaluator.mayMatch(conjunct, binding)) {
+                entry.getValue().forEach(matches::remove);
+            }
+        }
+        LOG.debug("prune by partition expression: {}, {} of {} partitions, {} tuples folded", conjunct,
+                matches.size(), candidateSet.size(), tupleToPartitions.size());
+        return matches;
+    }
+
+    // The partition value as a constant of the column's type, or null when it does not convert.
+    private static ConstantOperator bindPartitionValue(LiteralExpr literal, Type type) {
+        if (ExprUtils.IS_NULL_LITERAL.apply(literal)) {
+            return null;
+        }
+        try {
+            return PartitionExpressionEvaluator.asType(
+                    ConstantOperator.createObject(literal.getRealObjectValue(), literal.getType()), type);
+        } catch (RuntimeException e) {
+            LOG.debug("partition value {} does not bind as {}", literal, type, e);
+            return null;
+        }
     }
 
     private static boolean containsTruncatingCharCast(ScalarOperator operator) {

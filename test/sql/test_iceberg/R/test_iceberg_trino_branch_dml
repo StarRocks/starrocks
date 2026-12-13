@@ -84,15 +84,11 @@ select count(*) from ice_cat_${uuid0}.trino_branch_dml_${uuid0}.t$snapshots;
 -- result:
 7
 -- !result
-drop catalog ice_cat_${uuid0};
--- result:
--- !result
-trino: DROP TABLE iceberg.trino_branch_dml_${uuid0}.t;
--- result:
--- !result
-trino: DROP SCHEMA iceberg.trino_branch_dml_${uuid0};
--- result:
--- !result
+CLEANUP {
+drop catalog if exists ice_cat_${uuid0};
+trino: DROP TABLE if exists iceberg.trino_branch_dml_${uuid0}.t;
+trino: DROP SCHEMA if exists iceberg.trino_branch_dml_${uuid0};
+} END CLEANUP
 -- name: test_iceberg_trino_branch_dml_after_schema_change
 trino: CREATE SCHEMA iceberg.trino_branch_schema_${uuid0} WITH (location = '${storage_root}/trino_branch_schema_${uuid0}.db');
 -- result:
@@ -154,15 +150,11 @@ trino: SELECT * FROM iceberg.trino_branch_schema_${uuid0}.t ORDER BY id;
 2	None
 3	None
 -- !result
-drop catalog ice_cat_${uuid0};
--- result:
--- !result
-trino: DROP TABLE iceberg.trino_branch_schema_${uuid0}.t;
--- result:
--- !result
-trino: DROP SCHEMA iceberg.trino_branch_schema_${uuid0};
--- result:
--- !result
+CLEANUP {
+drop catalog if exists ice_cat_${uuid0};
+trino: DROP TABLE if exists iceberg.trino_branch_schema_${uuid0}.t;
+trino: DROP SCHEMA if exists iceberg.trino_branch_schema_${uuid0};
+} END CLEANUP
 -- name: test_iceberg_trino_branch_dml_after_partition_evolution
 trino: CREATE SCHEMA iceberg.trino_branch_spec_${uuid0} WITH (location = '${storage_root}/trino_branch_spec_${uuid0}.db');
 -- result:
@@ -229,12 +221,8 @@ trino: SELECT * FROM iceberg.trino_branch_spec_${uuid0}.t ORDER BY id;
 3	c	2
 4	d	2
 -- !result
-drop catalog ice_cat_${uuid0};
--- result:
--- !result
-trino: DROP TABLE iceberg.trino_branch_spec_${uuid0}.t;
--- result:
--- !result
-trino: DROP SCHEMA iceberg.trino_branch_spec_${uuid0};
--- result:
--- !result
+CLEANUP {
+drop catalog if exists ice_cat_${uuid0};
+trino: DROP TABLE if exists iceberg.trino_branch_spec_${uuid0}.t;
+trino: DROP SCHEMA if exists iceberg.trino_branch_spec_${uuid0};
+} END CLEANUP

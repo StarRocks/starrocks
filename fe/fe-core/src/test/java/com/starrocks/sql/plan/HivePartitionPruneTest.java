@@ -234,4 +234,33 @@ public class HivePartitionPruneTest extends ConnectorPlanTestBase {
         plan = getFragmentPlan("select * from hive0.tpch.lineitem where year(l_shipdate) in (1995, 1997)");
         assertNotContains(plan, "l_shipdate >= '1995-01-01'");
     }
+
+    @Test
+    public void testPartitionExpressionPrunesPartitions() throws Exception {
+        // par_col is an INT partition column with values 0, 1, 2
+        String plan = getFragmentPlan("select * from t1 where par_col % 2 = 0");
+        assertContains(plan, "NO EVAL-PARTITION PREDICATES: 4: par_col % 2 = 0", "partitions=2/3");
+        assertContains(getFragmentPlan("select * from t1 where par_col + 1 = 2"), "partitions=1/3");
+        assertContains(getFragmentPlan("select * from t1 where par_col * 2 in (2, 4)"), "partitions=2/3");
+        // abs has no FE folding: indeterminate, so every partition is kept
+        assertContains(getFragmentPlan("select * from t1 where abs(par_col) = 1"), "partitions=3/3");
+
+        // multi-column expressions over a DATE and a STRING partition column (6 of 9 partitions on 1998-01-01..04)
+        plan = getFragmentPlan("select * from lineitem_mul_par2 "
+                + "where concat(l_returnflag, '-', cast(l_shipdate as varchar)) = 'A-1998-01-02'");
+        assertContains(plan, "partitions=1/");
+        plan = getFragmentPlan("select * from lineitem_mul_par2 "
+                + "where cast(concat(year(l_shipdate), month(l_shipdate), day(l_shipdate)) as int) = 199811");
+        assertContains(plan, "partitions=3/");
+        plan = getFragmentPlan("select * from lineitem_mul_par2 "
+                + "where concat(l_returnflag, day(l_shipdate)) in ('A1', 'R2', 'X9')");
+        assertContains(plan, "partitions=2/");
+
+        connectContext.getSessionVariable().setEnableHiveFunctionPredicatePruning(false);
+        try {
+            assertContains(getFragmentPlan("select * from t1 where par_col % 2 = 0"), "partitions=3/3");
+        } finally {
+            connectContext.getSessionVariable().setEnableHiveFunctionPredicatePruning(true);
+        }
+    }
 }

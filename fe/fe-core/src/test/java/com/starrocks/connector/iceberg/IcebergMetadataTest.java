@@ -25,6 +25,7 @@ import com.google.common.collect.Sets;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.ColumnBuilder;
 import com.starrocks.catalog.Database;
+import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.IcebergPartitionKey;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.PartitionKey;
@@ -118,6 +119,7 @@ import com.starrocks.sql.ast.TableRenameClause;
 import com.starrocks.sql.ast.TruncateTableStmt;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.ast.expression.ExprToSql;
+import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.sql.ast.expression.NullLiteral;
@@ -3239,6 +3241,77 @@ public class IcebergMetadataTest extends TableTestBase {
                 GetRemoteFilesParams.newBuilder().setTableVersionRange(TvrTableSnapshot.of(Optional.of(snapshotId)))
                         .setPredicate(noMatch).setFieldNames(Lists.newArrayList()).setLimit(10).build());
         Assertions.assertEquals(0, empty.size());
+    }
+
+    @Test
+    public void testGetRemoteFileFunctionOverPartitionColumnsPrune() throws Exception {
+        // Conjuncts on identity partition columns the Iceberg expression cannot express (a function over them) are
+        // evaluated against each file's partition values, an INT column bound as a number.
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA_J).identity("k1").identity("k2").build();
+        TestTables.TestTable table = create(SCHEMA_J, spec, "tbFunctionOverPartition", 1);
+        DataFile file1 = DataFiles.builder(spec)
+                .withPath("/path/to/data-1.parquet").withFileSizeInBytes(20)
+                .withPartitionPath("k1=1/k2=2020-06-14").withRecordCount(3).build();
+        DataFile file2 = DataFiles.builder(spec)
+                .withPath("/path/to/data-2.parquet").withFileSizeInBytes(20)
+                .withPartitionPath("k1=2/k2=2020-06-15").withRecordCount(4).build();
+        table.newAppend().appendFile(file1).appendFile(file2).commit();
+        table.refresh();
+        long snapshotId = table.currentSnapshot().snapshotId();
+
+        IcebergHiveCatalog icebergHiveCatalog = new IcebergHiveCatalog(CATALOG_NAME, new Configuration(), DEFAULT_CONFIG);
+        List<Column> columns = Lists.newArrayList(new Column("id", INT), new Column("k1", INT), new Column("k2", VARCHAR));
+        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergHiveCatalog,
+                Executors.newSingleThreadExecutor(), DEFAULT_CATALOG_PROPERTIES);
+        IcebergTable icebergTable = new IcebergTable(1, "srTableName", CATALOG_NAME, "resource_name", "iceberg_db",
+                "iceberg_table", "", columns, table, Maps.newHashMap());
+
+        ColumnRefOperator k1 = new ColumnRefOperator(2, INT, "k1", true);
+        ColumnRefOperator k2 = new ColumnRefOperator(3, VARCHAR, "k2", true);
+        com.starrocks.catalog.Function concat = ExprUtils.getBuiltinFunction(FunctionSet.CONCAT,
+                new com.starrocks.type.Type[] {VARCHAR},
+                com.starrocks.catalog.Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF);
+        // concat(k2, '#') = '2020-06-14#'
+        ScalarOperator onString = new BinaryPredicateOperator(BinaryType.EQ,
+                new CallOperator(FunctionSet.CONCAT, VARCHAR, List.of(k2, ConstantOperator.createVarchar("#")), concat),
+                ConstantOperator.createVarchar("2020-06-14#"));
+        // CAST(concat(CAST(k1 AS VARCHAR), '0') AS INT) = 20
+        ScalarOperator onInt = new BinaryPredicateOperator(BinaryType.EQ,
+                new CastOperator(INT, new CallOperator(FunctionSet.CONCAT, VARCHAR,
+                        List.of(new CastOperator(VARCHAR, k1), ConstantOperator.createVarchar("0")), concat)),
+                ConstantOperator.createInt(20));
+
+        ConnectContext previous = ConnectContext.get();
+        ConnectContext.set(connectContext);
+        boolean enabled = connectContext.getSessionVariable().isEnableIcebergFunctionPredicatePruning();
+        try {
+            connectContext.getSessionVariable().setEnableIcebergFunctionPredicatePruning(true);
+            List<RemoteFileInfo> res = metadata.getRemoteFiles(icebergTable, GetRemoteFilesParams.newBuilder()
+                    .setTableVersionRange(TvrTableSnapshot.of(Optional.of(snapshotId)))
+                    .setPredicate(onString).setFieldNames(Lists.newArrayList()).build());
+            Assertions.assertEquals(1, res.size());
+            Assertions.assertEquals(3, ((IcebergRemoteFileInfo) res.get(0)).getFileScanTask().file().recordCount());
+
+            res = metadata.getRemoteFiles(icebergTable, GetRemoteFilesParams.newBuilder()
+                    .setTableVersionRange(TvrTableSnapshot.of(Optional.of(snapshotId)))
+                    .setPredicate(onInt).setFieldNames(Lists.newArrayList()).build());
+            Assertions.assertEquals(1, res.size());
+            Assertions.assertEquals(4, ((IcebergRemoteFileInfo) res.get(0)).getFileScanTask().file().recordCount());
+
+            // switched off: the conjunct prunes no file
+            connectContext.getSessionVariable().setEnableIcebergFunctionPredicatePruning(false);
+            res = metadata.getRemoteFiles(icebergTable, GetRemoteFilesParams.newBuilder()
+                    .setTableVersionRange(TvrTableSnapshot.of(Optional.of(snapshotId)))
+                    .setPredicate(onString).setFieldNames(Lists.newArrayList()).build());
+            Assertions.assertEquals(2, res.size());
+        } finally {
+            connectContext.getSessionVariable().setEnableIcebergFunctionPredicatePruning(enabled);
+            if (previous == null) {
+                ConnectContext.remove();
+            } else {
+                ConnectContext.set(previous);
+            }
+        }
     }
 
     @Test

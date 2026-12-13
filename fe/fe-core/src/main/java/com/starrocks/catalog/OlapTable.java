@@ -2139,6 +2139,9 @@ public class OlapTable extends Table {
 
         lastSchemaUpdateTime = new AtomicLong(-1);
 
+        relatedMaterializedViews = relatedMaterializedViews == null
+                ? Sets.newConcurrentHashSet() : Sets.newConcurrentHashSet(relatedMaterializedViews);
+
         // Keep the FE metadata of shared-data primary-key tables on the cloud-native persistent
         // index after an image load (mirrors the BE normalization). See the method for details.
         normalizeCloudNativePersistentIndex();
