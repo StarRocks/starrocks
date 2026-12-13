@@ -64,12 +64,8 @@ import com.starrocks.utframe.UtFrameUtils;
 import mockit.Expectations;
 import mockit.Mocked;
 import org.apache.hadoop.hive.metastore.api.NoSuchObjectException;
-<<<<<<< HEAD
-=======
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
-import org.junit.jupiter.api.Assertions;
->>>>>>> ba8816bc2e4... [BugFix][RB-2628] Fix Iceberg equality deletes in unified catalogs and metadata count/min/max under multi-column partition filters (#73676)
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
