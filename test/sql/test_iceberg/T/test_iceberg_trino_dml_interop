@@ -8,9 +8,11 @@ function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalo
 delete from ice_cat_${uuid0}.trino_orc_pd_${uuid0}.t where v = 'c';
 select * from ice_cat_${uuid0}.trino_orc_pd_${uuid0}.t order by id;
 trino: SELECT * FROM iceberg.trino_orc_pd_${uuid0}.t ORDER BY id;
-drop catalog ice_cat_${uuid0};
-trino: DROP TABLE iceberg.trino_orc_pd_${uuid0}.t;
-trino: DROP SCHEMA iceberg.trino_orc_pd_${uuid0};
+CLEANUP {
+drop catalog if exists ice_cat_${uuid0};
+trino: DROP TABLE if exists iceberg.trino_orc_pd_${uuid0}.t;
+trino: DROP SCHEMA if exists iceberg.trino_orc_pd_${uuid0};
+} END CLEANUP
 
 -- name: test_iceberg_trino_row_lineage
 -- Row lineage across engines on a v3 table: StarRocks reads the _row_id and sequence number Trino keeps for an updated
@@ -26,9 +28,11 @@ select id, v, _row_id, _last_updated_sequence_number from ice_cat_${uuid0}.trino
 delete from ice_cat_${uuid0}.trino_lineage_${uuid0}.t where id = 3;
 select id, v, _row_id, _last_updated_sequence_number from ice_cat_${uuid0}.trino_lineage_${uuid0}.t order by id;
 trino: SELECT id, v, "$row_id", "$last_updated_sequence_number" FROM iceberg.trino_lineage_${uuid0}.t ORDER BY id;
-drop catalog ice_cat_${uuid0};
-trino: DROP TABLE iceberg.trino_lineage_${uuid0}.t;
-trino: DROP SCHEMA iceberg.trino_lineage_${uuid0};
+CLEANUP {
+drop catalog if exists ice_cat_${uuid0};
+trino: DROP TABLE if exists iceberg.trino_lineage_${uuid0}.t;
+trino: DROP SCHEMA if exists iceberg.trino_lineage_${uuid0};
+} END CLEANUP
 
 -- name: test_iceberg_trino_orc_row_position
 -- _pos of an ORC data file with many stripes: it is the row's position in the file, and predicates on it filter rows,
@@ -46,6 +50,8 @@ select count(*) from ice_cat_${uuid0}.trino_orc_pos_${uuid0}.t where abs(_pos - 
 delete from ice_cat_${uuid0}.trino_orc_pos_${uuid0}.t where _pos % 2 = 0;
 select count(*) from ice_cat_${uuid0}.trino_orc_pos_${uuid0}.t;
 trino: SELECT count(*) FROM iceberg.trino_orc_pos_${uuid0}.t;
-drop catalog ice_cat_${uuid0};
-trino: DROP TABLE iceberg.trino_orc_pos_${uuid0}.t;
-trino: DROP SCHEMA iceberg.trino_orc_pos_${uuid0};
+CLEANUP {
+drop catalog if exists ice_cat_${uuid0};
+trino: DROP TABLE if exists iceberg.trino_orc_pos_${uuid0}.t;
+trino: DROP SCHEMA if exists iceberg.trino_orc_pos_${uuid0};
+} END CLEANUP

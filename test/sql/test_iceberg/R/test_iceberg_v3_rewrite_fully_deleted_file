@@ -43,20 +43,12 @@ select id, _row_id from rid_t order by id;
 4	3
 5	4
 -- !result
-drop table rid_t force;
--- result:
--- !result
-drop database db_${uuid0};
--- result:
--- !result
+CLEANUP {
+drop table if exists iceberg_v3_rw_${uuid0}.db_${uuid0}.part_t force;
+drop table if exists iceberg_v3_rw_${uuid0}.db_${uuid0}.one_t force;
+drop table if exists iceberg_v3_rw_${uuid0}.db_${uuid0}.rid_t force;
+drop database if exists iceberg_v3_rw_${uuid0}.db_${uuid0};
 set catalog default_catalog;
--- result:
--- !result
-drop catalog iceberg_v3_rw_${uuid0};
--- result:
--- !result
+drop catalog if exists iceberg_v3_rw_${uuid0};
 shell: ${storage_cli} rm -rf ${storage_root}/v3_rw_${uuid0} >/dev/null || echo "exit 0" >/dev/null
--- result:
-0
-
--- !result
+} END CLEANUP
