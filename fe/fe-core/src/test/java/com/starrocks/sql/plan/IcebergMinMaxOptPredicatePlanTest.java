@@ -63,4 +63,13 @@ public class IcebergMinMaxOptPredicatePlanTest extends ConnectorPlanTestBase {
         Assertions.assertFalse(usesMinMaxOpt("select min(id), max(id) from " +
                 "iceberg0.partitioned_transforms_db.t0_date_month_identity_evolution where ts = '2022-01-01 00:00:00'"));
     }
+
+    @Test
+    public void testGroupByIdentityAfterTransformEvolutionDisablesMinMaxOpt() throws Exception {
+        // the read spec groups by identity(ts), but files of the month spec hold many ts values
+        Assertions.assertFalse(usesMinMaxOpt("select ts, min(id), max(id) from " +
+                "iceberg0.partitioned_transforms_db.t0_month_to_identity_evolution group by ts"));
+        Assertions.assertTrue(usesMinMaxOpt(
+                "select date, min(id), max(id) from iceberg0.partitioned_db.t1 group by date"));
+    }
 }

@@ -167,6 +167,10 @@ Uses JUnit 5 (Jupiter) with Mockito for mocking.
 ./run-fe-ut.sh -j 8
 ```
 
+### Cross-FE Behavior
+
+A unit test runs one FE. If a change touches logic that spans FEs (statement forwarding to the leader, metadata or cache sync between FEs, behavior on a follower or observer), also add a `@multi_fe` SQL case and label the PR `multi-fe`: without the label the PR pipeline deploys one FE and skips the case. Details: `test/README.md`, "RUN A STATEMENT ON ANOTHER FE".
+
 ### Writing Tests
 
 ```java

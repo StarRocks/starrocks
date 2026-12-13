@@ -337,6 +337,21 @@ public class StarRocksIcebergTableScan
         return dataFileCache != null && shouldReturnColumnStats() && cacheKeepsStatsColumns(columnsToKeepStats());
     }
 
+    /**
+     * The columns of `columnIds` whose statistics every manifest entry this scan's catalog serves keeps: all of them
+     * without a manifest cache (every manifest is read from storage with its statistics), none when the cache keeps
+     * no statistics.
+     */
+    public Set<Integer> statsColumnIdsServedFromCache(Set<Integer> columnIds) {
+        if (dataFileCache == null) {
+            return columnIds;
+        }
+        if (!scanContext.isDataFileCacheWithMetrics()) {
+            return Set.of();
+        }
+        return statsColumnIdsKeptByCache(table(), tableSchema(), cacheStatsColumnLimit, columnIds);
+    }
+
     // Whether every manifest cache entry keeps the statistics of `columnIds`: the cache always keeps the keep-set
     // (statsKeepColumnIds) and fills the rest of the cacheStatsColumnLimit budget, which the keep-set columns with
     // statistics count against, with the lowest ranked other columns that have statistics in the manifest. So a

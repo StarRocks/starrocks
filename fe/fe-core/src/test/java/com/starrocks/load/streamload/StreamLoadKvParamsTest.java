@@ -14,6 +14,7 @@
 
 package com.starrocks.load.streamload;
 
+import com.starrocks.common.Config;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.thrift.TFileFormatType;
 import com.starrocks.thrift.TFileType;
@@ -61,6 +62,7 @@ import static com.starrocks.load.streamload.StreamLoadHttpHeader.HTTP_WHERE;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -376,8 +378,6 @@ public class StreamLoadKvParamsTest extends StreamLoadParamsTestBase {
         assertNotEquals(params1.hashCode(), params3.hashCode());
         assertNotEquals(params1, params3);
     }
-<<<<<<< HEAD
-=======
 
     // Merge commit and the transaction stream loads the FE plans itself (with channels, or a table of a multi-table
     // transaction) read these parameters and plan no flexible partial update, so partial_update_mode=flexible /
@@ -420,5 +420,4 @@ public class StreamLoadKvParamsTest extends StreamLoadParamsTestBase {
             Config.enable_flexible_partial_update = saved;
         }
     }
->>>>>>> 3cb4997 ([Enhancement] Support flexible partial update on transaction stream load without channels (#86089))
 }

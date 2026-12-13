@@ -56,6 +56,16 @@ namespace starrocks {
 
 namespace {
 bvar::Adder<int64_t> g_threadpool_task_exception_total("threadpool_task_exception_total");
+
+// What a finished wait reports when a shutdown discarded 'num_dropped_tasks' queued tasks. Built after the pool lock
+// is released, since a non-OK status allocates.
+Status dropped_tasks_status(int64_t num_dropped_tasks) {
+    if (num_dropped_tasks > 0) {
+        return Status::Aborted(strings::Substitute(
+                "$0 queued tasks were dropped by a thread pool shutdown without running", num_dropped_tasks));
+    }
+    return Status::OK();
+}
 } // namespace
 
 using std::string;
@@ -147,6 +157,7 @@ void ThreadPoolToken::shutdown() {
 
     to_release = std::move(_entries);
     _pool->_total_queued_tasks -= to_release.size();
+    _num_dropped_tasks += to_release.size();
 
     switch (state()) {
     case State::IDLE:
@@ -187,17 +198,29 @@ void ThreadPoolToken::shutdown() {
     }
 }
 
-void ThreadPoolToken::wait() {
-    std::unique_lock l(_pool->_lock);
-    _pool->check_not_pool_thread_unlocked();
-    _not_running_cond.wait(l, [&]() { return !is_active(); });
+Status ThreadPoolToken::wait() {
+    int64_t num_dropped_tasks = 0;
+    {
+        std::unique_lock l(_pool->_lock);
+        _pool->check_not_pool_thread_unlocked();
+        _not_running_cond.wait(l, [&]() { return !is_active(); });
+        num_dropped_tasks = _num_dropped_tasks;
+    }
+    return dropped_tasks_status(num_dropped_tasks);
 }
 
-bool ThreadPoolToken::wait_for(const MonoDelta& delta) {
-    std::unique_lock l(_pool->_lock);
-    _pool->check_not_pool_thread_unlocked();
-    return _not_running_cond.wait_for(l, std::chrono::nanoseconds(delta.ToNanoseconds()),
-                                      [&]() { return !is_active(); });
+ThreadPoolToken::WaitResult ThreadPoolToken::wait_for(const MonoDelta& delta) {
+    int64_t num_dropped_tasks = 0;
+    {
+        std::unique_lock l(_pool->_lock);
+        _pool->check_not_pool_thread_unlocked();
+        if (!_not_running_cond.wait_for(l, std::chrono::nanoseconds(delta.ToNanoseconds()),
+                                        [&]() { return !is_active(); })) {
+            return WaitResult{false, Status::OK()};
+        }
+        num_dropped_tasks = _num_dropped_tasks;
+    }
+    return WaitResult{true, dropped_tasks_status(num_dropped_tasks)};
 }
 
 void ThreadPoolToken::transition(State new_state) {
@@ -332,6 +355,7 @@ void ThreadPool::shutdown() {
     _queue.clear();
     for (auto* t : _tokens) {
         if (!t->_entries.empty()) {
+            t->_num_dropped_tasks += t->_entries.size();
             to_release.emplace_back(std::move(t->_entries));
         }
         switch (t->state()) {

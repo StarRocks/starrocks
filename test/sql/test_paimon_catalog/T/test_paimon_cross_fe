@@ -1,0 +1,51 @@
+-- DROP TABLE on a Paimon table returns once every FE has dropped its cached copy of the table
+-- (StarRocks/starrocks#84480), so another FE reads neither the dropped table nor, after a CREATE under
+-- the same name, the old schema. Each case changes the table through the case's FE and reads it right
+-- away on another FE (other_fe:), in the catalog and database the case switched to; before the DDL the
+-- other FE reads the table once, so it holds a cached copy. The tables stay empty: the DDL is what is
+-- checked. The writes and TRUNCATE that #84480 also covers are left to its FE unit tests: a Paimon scan
+-- plans against the table's latest snapshot, so a stale cached table does not show in a read.
+
+-- name: test_paimon_drop_visible_on_other_fe @multi_fe
+function: create_paimon_ddl_catalog("paimon_xfe_drop_${uuid0}", "${uuid0}")
+create database paimon_xfe_drop_${uuid0}.db_${uuid0};
+set catalog paimon_xfe_drop_${uuid0};
+use db_${uuid0};
+create table t (k int);
+other_fe: sync;
+other_fe: select count(*) from t;
+drop table t;
+-- the other FE must not read the dropped table
+other_fe: select count(*) from t;
+set catalog default_catalog;
+drop database paimon_xfe_drop_${uuid0}.db_${uuid0};
+drop catalog paimon_xfe_drop_${uuid0};
+CLEANUP {
+  set catalog default_catalog;
+  drop table if exists paimon_xfe_drop_${paimon_ddl_warehouse_id}.db_${paimon_ddl_warehouse_id}.t;
+  drop database if exists paimon_xfe_drop_${paimon_ddl_warehouse_id}.db_${paimon_ddl_warehouse_id};
+  drop catalog if exists paimon_xfe_drop_${paimon_ddl_warehouse_id};
+} END CLEANUP
+
+-- name: test_paimon_recreate_visible_on_other_fe @multi_fe
+function: create_paimon_ddl_catalog("paimon_xfe_recreate_${uuid0}", "${uuid0}")
+create database paimon_xfe_recreate_${uuid0}.db_${uuid0};
+set catalog paimon_xfe_recreate_${uuid0};
+use db_${uuid0};
+create table t (k int);
+other_fe: sync;
+other_fe: select count(*) from t;
+drop table t;
+create table t (k int, s string);
+-- the other FE reads the new table, not the dropped one
+other_fe: select k, s from t;
+drop table t;
+set catalog default_catalog;
+drop database paimon_xfe_recreate_${uuid0}.db_${uuid0};
+drop catalog paimon_xfe_recreate_${uuid0};
+CLEANUP {
+  set catalog default_catalog;
+  drop table if exists paimon_xfe_recreate_${paimon_ddl_warehouse_id}.db_${paimon_ddl_warehouse_id}.t;
+  drop database if exists paimon_xfe_recreate_${paimon_ddl_warehouse_id}.db_${paimon_ddl_warehouse_id};
+  drop catalog if exists paimon_xfe_recreate_${paimon_ddl_warehouse_id};
+} END CLEANUP

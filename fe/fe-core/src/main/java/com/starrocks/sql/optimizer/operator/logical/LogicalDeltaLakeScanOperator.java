@@ -18,11 +18,13 @@ import com.google.common.base.Preconditions;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.DeltaLakeTable;
 import com.starrocks.catalog.Table;
+import com.starrocks.connector.delta.DeltaLakeAppliedConjunctResolver;
 import com.starrocks.sql.optimizer.operator.OperatorType;
 import com.starrocks.sql.optimizer.operator.OperatorVisitor;
 import com.starrocks.sql.optimizer.operator.ScanOperatorPredicates;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.statistics.scan.AppliedConjunctResolver;
 
 import java.util.Map;
 
@@ -79,5 +81,10 @@ public class LogicalDeltaLakeScanOperator extends LogicalScanOperator {
             builder.predicates = scanOperator.predicates.clone();
             return this;
         }
+    }
+
+    @Override
+    public AppliedConjunctResolver appliedConjunctResolver() {
+        return DeltaLakeAppliedConjunctResolver.INSTANCE;
     }
 }

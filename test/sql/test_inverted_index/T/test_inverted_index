@@ -282,3 +282,32 @@ select id, k from t_gin_del_prune_${uuid0} where v like '%red%' order by id;
 select count(*) from t_gin_del_prune_${uuid0};
 
 DROP TABLE t_gin_del_prune_${uuid0};
+
+-- name: test_gin_or_match_union
+CREATE TABLE `t_gin_or_match_${uuid0}` (
+  `id` bigint NOT NULL,
+  `k`  bigint NOT NULL,
+  `v`  varchar(255) NULL,
+  INDEX gin_v (`v`) USING GIN ("imp_lib" = "builtin", "parser" = "english")
+) ENGINE=OLAP
+DUPLICATE KEY(`id`)
+DISTRIBUTED BY HASH(`id`) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+
+insert into t_gin_or_match_${uuid0} values
+  (1, 0, "error failed order"), (2, 1, "error charge card"), (3, 0, "payment failed"),
+  (4, 1, "all good"), (5, 1, NULL), (6, 0, "charge pending");
+
+-- every OR branch is a MATCH: the inverted index answers the whole OR
+select id from t_gin_or_match_${uuid0} where v match_all 'error failed' or v match_all 'error charge' order by id;
+select id from t_gin_or_match_${uuid0} where v match_all 'error failed' or v match 'charge' order by id;
+select id from t_gin_or_match_${uuid0} where (v match 'error' and v match 'failed') or v match 'pending' order by id;
+select id from t_gin_or_match_${uuid0} where v not match 'error' or v match 'charge' order by id;
+select count(*) from t_gin_or_match_${uuid0} where v match 'failed' or v match 'charge';
+select id, v from t_gin_or_match_${uuid0} where v match 'failed' or v match 'charge' order by id;
+select id from t_gin_or_match_${uuid0} where k = 0 and (v match 'failed' or v match 'charge') order by id;
+-- an OR branch the index cannot answer keeps the per-row evaluation
+select id from t_gin_or_match_${uuid0} where v match 'failed' or k = 1 order by id;
+select id from t_gin_or_match_${uuid0} where (v match 'error' and k = 1) or v match 'pending' order by id;
+
+DROP TABLE t_gin_or_match_${uuid0};

@@ -1723,6 +1723,12 @@ public class ExpressionAnalyzer {
             node.getPartitionExprs().forEach(e -> visit(e, context));
             node.getOrderByElements().stream().map(OrderByElement::getExpr).forEach(e -> visit(e, context));
             if (node.getSkewColumn() != null) {
+                // Same rule as the join skew hint: the skew column is not a child of the AnalyticExpr, so an
+                // expression here would only have its top node visited and reach the planner half-analyzed.
+                if (!(node.getSkewColumn() instanceof SlotRef)) {
+                    throw new SemanticException("Window skew column must be a column reference",
+                            node.getSkewColumn().getPos());
+                }
                 visit(node.getSkewColumn(), context);
             }
             verifyAnalyticExpression(node);
@@ -2140,6 +2146,10 @@ public class ExpressionAnalyzer {
                 Preconditions.checkArgument(typeTriple != null);
                 Type[] args = {typeTriple.lhsTargetType, typeTriple.rhsTargetType};
                 Function fn = ExprUtils.getBuiltinFunction(op.getName(), args, Function.CompareMode.IS_IDENTICAL);
+                if (fn == null) {
+                    throw new SemanticException(String.format("No matching function with signature: %s(%s, %s)",
+                            op.getName(), args[0].toSql(), args[1].toSql()), node.getPos());
+                }
                 // In resolved function instance, it's argTypes and resultType are wildcard decimal type
                 // (both precision and and scale are -1, only used in function instance resolution), it's
                 // illegal for a function and expression to has a wildcard decimal type as its type in BE,

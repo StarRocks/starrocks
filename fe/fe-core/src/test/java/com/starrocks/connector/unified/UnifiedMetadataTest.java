@@ -34,7 +34,6 @@ import com.starrocks.connector.CatalogConnectorMetadata;
 import com.starrocks.connector.ConnectorMetadata;
 import com.starrocks.connector.ConnectorMetadataRequestContext;
 import com.starrocks.connector.GetRemoteFilesParams;
-import com.starrocks.connector.MetaPreparationItem;
 import com.starrocks.connector.PartitionInfo;
 import com.starrocks.connector.RemoteFileInfo;
 import com.starrocks.connector.delta.DeltaLakeMetadata;
@@ -57,11 +56,16 @@ import com.starrocks.sql.ast.CreateTableStmt;
 import com.starrocks.sql.ast.QualifiedName;
 import com.starrocks.sql.ast.TableRef;
 import com.starrocks.sql.ast.TruncateTableStmt;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsWork;
 import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Expectations;
 import mockit.Mocked;
 import org.apache.hadoop.hive.metastore.api.NoSuchObjectException;
+import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.FileContent;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -75,6 +79,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import static com.starrocks.catalog.Table.TableType.DELTALAKE;
 import static com.starrocks.catalog.Table.TableType.HIVE;
@@ -467,11 +472,6 @@ public class UnifiedMetadataTest {
                 times = 1;
             }
 
-            {
-                icebergMetadata.prepareMetadata((MetaPreparationItem) any, null, null);
-                result = true;
-                times = 1;
-            }
         };
 
         Table table = unifiedMetadata.getTable(new ConnectContext(), "test_db", "test_tbl");
@@ -489,8 +489,6 @@ public class UnifiedMetadataTest {
         unifiedMetadata.finishSink("test_db", "test_tbl", ImmutableList.of(), null);
         createTableStmt.setEngineName("iceberg");
         assertTrue(unifiedMetadata.createTable(connectContext, createTableStmt));
-        Assert.assertTrue(unifiedMetadata.prepareMetadata(new MetaPreparationItem(icebergTable, null,
-                -1, TvrTableSnapshot.empty()), null, null));
         Assert.assertNotNull(unifiedMetadata.getSerializedMetaSpec("test_db", "test_tbl", -1, null, null));
     }
 
@@ -740,6 +738,20 @@ public class UnifiedMetadataTest {
     }
 
     @Test
+    public void testPlanPartitionStatisticsRoutesByTableType() {
+        // Mockito, not JMockit: the request and plan are records, which JMockit cannot redefine.
+        IcebergMetadata iceberg = Mockito.mock(IcebergMetadata.class);
+        IcebergTable table = Mockito.mock(IcebergTable.class);
+        Mockito.when(table.getType()).thenReturn(ICEBERG);
+        ScanStatsRequest request = new ScanStatsRequest(null, "unified", table, Map.of(), List.of(), null,
+                -1, TvrTableSnapshot.empty());
+        ScanStatsPlan expected = new ScanStatsPlan(null, new ScanStatsWork(0, 3, false), null, deadline -> null);
+        Mockito.when(iceberg.planFileStatistics(request)).thenReturn(expected);
+        UnifiedMetadata unified = new UnifiedMetadata(ImmutableMap.of(HIVE, hiveMetadata, ICEBERG, iceberg));
+        assertEquals(expected, unified.planFileStatistics(request));
+    }
+
+    @Test
     public void testTruncateTableRoutesToIcebergConnector(@Mocked HiveTable hiveTable) throws DdlException {
         TruncateTableStmt stmt = new TruncateTableStmt(
                 new TableRef(QualifiedName.of(Lists.newArrayList("test_db", "test_tbl")), null, NodePosition.ZERO));
@@ -917,5 +929,26 @@ public class UnifiedMetadataTest {
         };
 
         assertEquals(expected, unifiedMetadata.getVersionCommitTimeMillis("test_db", icebergTable, 42L));
+    }
+
+    @Test
+    public void testGetDeleteFilesRoutesToIcebergConnector(@Mocked IcebergTable icebergTable,
+                                                          @Mocked DeleteFile deleteFile) {
+        Set<DeleteFile> expected = Set.of(deleteFile);
+        new Expectations() {
+            {
+                icebergTable.getType();
+                result = ICEBERG;
+                minTimes = 1;
+            }
+            {
+                icebergMetadata.getDeleteFiles(icebergTable, 42L, null, FileContent.EQUALITY_DELETES);
+                result = expected;
+                times = 1;
+            }
+        };
+
+        // Through the catalog wrapper, as MetadataMgr reaches it when planning equality deletes.
+        assertSame(expected, unifiedCatalog().getDeleteFiles(icebergTable, 42L, null, FileContent.EQUALITY_DELETES));
     }
 }

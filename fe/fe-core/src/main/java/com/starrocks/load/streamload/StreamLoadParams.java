@@ -48,8 +48,6 @@ public interface StreamLoadParams {
     Optional<Long> getLogRejectedRecordNum();
     Optional<Boolean> getPartialUpdate();
     Optional<TPartialUpdateMode> getPartialUpdateMode();
-<<<<<<< HEAD
-=======
 
     /**
      * Flexible partial update: each row updates only the columns present in it. Only the thrift request of a
@@ -59,7 +57,6 @@ public interface StreamLoadParams {
     default Optional<Boolean> isFlexiblePartialUpdate() {
         return Optional.empty();
     }
->>>>>>> 3cb4997 ([Enhancement] Support flexible partial update on transaction stream load without channels (#86089))
     Optional<String> getPayloadCompressionType();
     Optional<String> getWarehouse();
 

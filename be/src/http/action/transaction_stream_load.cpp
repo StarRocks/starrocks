@@ -538,8 +538,6 @@ Status TransactionStreamLoadAction::_parse_request(HttpRequest* http_req, Stream
             request.__set_partial_update_mode(TPartialUpdateMode::type::AUTO_MODE);
         } else if (http_req->header(HTTP_PARTIAL_UPDATE_MODE) == "column") {
             request.__set_partial_update_mode(TPartialUpdateMode::type::COLUMN_UPSERT_MODE);
-<<<<<<< HEAD
-=======
         } else if (http_req->header(HTTP_PARTIAL_UPDATE_MODE) == "flexible" ||
                    http_req->header(HTTP_PARTIAL_UPDATE_MODE) == "flexible_row") {
             // A channel context belongs to a load the FE plans itself: a transaction with channels, or one table
@@ -568,7 +566,6 @@ Status TransactionStreamLoadAction::_parse_request(HttpRequest* http_req, Stream
             // dictionary.
             request.__set_partial_update_mode(TPartialUpdateMode::type::ROW_MODE);
             request.__set_flexible_partial_update(true);
->>>>>>> 3cb4997 ([Enhancement] Support flexible partial update on transaction stream load without channels (#86089))
         }
     }
     if (!http_req->header(HTTP_TRANSMISSION_COMPRESSION_TYPE).empty()) {

@@ -1,5 +1,10 @@
 -- name: test_broker_load_pre_split @cloud @sequential
+[UC]function: original_pre_split_target_size=execute_sql("admin show frontend config like 'tablet_pre_split_target_size'", True)["result"][0][2]
+[UC]function: original_min_split_size=execute_sql("admin show frontend config like 'tablet_reshard_min_split_size'", True)["result"][0][2]
 admin set frontend config ("tablet_pre_split_target_size" = "1048576");
+-- result:
+-- !result
+admin set frontend config ("tablet_reshard_min_split_size" = "65536");
 -- result:
 -- !result
 create database db_${uuid0};
@@ -153,9 +158,6 @@ select count(*), count(distinct k), min(k), max(k), sum(k), min(v), max(v) from 
 -- result:
 100000	100000	1	100000	5000050000	1000000001	1000100000
 -- !result
-admin set frontend config ("tablet_pre_split_target_size" = "0");
--- result:
--- !result
 shell: ossutil64 rm -rf oss://${oss_bucket}/test_tablet_pre_split/${uuid0} >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
@@ -164,3 +166,7 @@ shell: ossutil64 rm -rf oss://${oss_bucket}/test_tablet_pre_split/${uuid0} >/dev
 drop database db_${uuid0} force;
 -- result:
 -- !result
+CLEANUP {
+    admin set frontend config ("tablet_pre_split_target_size" = "${original_pre_split_target_size}");
+    admin set frontend config ("tablet_reshard_min_split_size" = "${original_min_split_size}");
+} END CLEANUP

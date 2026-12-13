@@ -144,8 +144,6 @@ public:
         }
     }
 
-<<<<<<< HEAD
-=======
     // One partial_update_mode header probe. `partial_update` / `format` are the sibling headers the
     // parser consults for the auto token; nullptr leaves the header out of the request.
     struct PartialUpdateModeCase {
@@ -172,7 +170,6 @@ public:
         result->__isset.params = true;
     }
 
->>>>>>> 3cb4997 ([Enhancement] Support flexible partial update on transaction stream load without channels (#86089))
 protected:
     ExecEnv _env;
     ComputeEnv _compute_env;
@@ -184,8 +181,6 @@ protected:
     bool _owns_platform_env = false;
 };
 
-<<<<<<< HEAD
-=======
 void TransactionStreamLoadActionTest::run_partial_update_mode_case(const PartialUpdateModeCase& tc, int channel_id) {
     k_response_str = "";
     k_stream_load_put_result = TStreamLoadPutResult();
@@ -258,7 +253,6 @@ void TransactionStreamLoadActionTest::run_partial_update_mode_case(const Partial
     }
 }
 
->>>>>>> 3cb4997 ([Enhancement] Support flexible partial update on transaction stream load without channels (#86089))
 // `need_auth() == false` for both handlers is pinned in handler_required_privilege_test.cpp
 // (BeHandlerNeedAuthTest.transaction_endpoints_skip_framework_auth). This file focuses on
 // the txn dispatch semantics under various auth/label combinations below.
@@ -1966,8 +1960,6 @@ TEST_F(TransactionStreamLoadActionTest, csv_format_headers_must_match_across_loa
     }
 }
 
-<<<<<<< HEAD
-=======
 // With enable_flexible_partial_update off, flexible_row is refused instead of being ignored and run as a plain
 // partial update that overwrites the columns a row omits with NULL. The column-mode token is refused either way.
 // The other tokens behave as before, an unknown one is still ignored, and none of them sets the flexible bit.
@@ -2124,5 +2116,4 @@ TEST_F(TransactionStreamLoadActionTest, flexible_partial_update_mode_cannot_chan
     }
 }
 
->>>>>>> 3cb4997 ([Enhancement] Support flexible partial update on transaction stream load without channels (#86089))
 } // namespace starrocks

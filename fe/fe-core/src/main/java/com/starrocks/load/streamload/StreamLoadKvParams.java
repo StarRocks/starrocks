@@ -262,8 +262,6 @@ public class StreamLoadKvParams implements StreamLoadParams {
             case "row":
                 mode = TPartialUpdateMode.ROW_MODE;
                 break;
-<<<<<<< HEAD
-=======
             case "flexible":
             case "flexible_row":
                 // These parameters come from merge commit and from the transaction stream loads the FE plans
@@ -276,7 +274,6 @@ public class StreamLoadKvParams implements StreamLoadParams {
                         + " is not supported by merge commit, transaction stream load with channels or multi-table "
                         + "transaction; use stream load or transaction stream load without channels, with "
                         + "enable_flexible_partial_update enabled, instead");
->>>>>>> 3cb4997 ([Enhancement] Support flexible partial update on transaction stream load without channels (#86089))
         }
         return Optional.ofNullable(mode);
     }

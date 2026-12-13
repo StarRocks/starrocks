@@ -354,6 +354,24 @@ public class HistogramStatisticsTest {
         Assertions.assertTrue(joined.isEmpty());
     }
 
+    private static ColumnStatistic uniformInts(long rows) {
+        // ids 0..99, equally frequent, plus the value 7 as an MCV holding a hundredth of the rows
+        Histogram histogram = new Histogram(List.of(new Bucket(0, 99, rows - rows / 100, rows / 100)),
+                new HashMap<>(Map.of("7", rows / 100)));
+        return ColumnStatistic.builder().setMinValue(0).setMaxValue(99).setDistinctValuesCount(100)
+                .setNullsFraction(0).setHistogram(histogram).build();
+    }
+
+    @Test
+    public void testJoinHistogramDeclinesCountsWhoseProductOverflows() {
+        // 4e9 x 4e9 rows: a product of counts would pass Long.MAX_VALUE and turn the selectivity negative
+        Assertions.assertTrue(BinaryPredicateStatisticCalculator.updateHistWithJoin(uniformInts(4_000_000_000L),
+                IntegerType.BIGINT, uniformInts(4_000_000_000L), IntegerType.BIGINT).isEmpty());
+        // 1e8 x 1e8 rows stay within a long
+        Assertions.assertTrue(BinaryPredicateStatisticCalculator.updateHistWithJoin(uniformInts(100_000_000L),
+                IntegerType.BIGINT, uniformInts(100_000_000L), IntegerType.BIGINT).isPresent());
+    }
+
     @Test
     public void testStringPlaceholderBucketJoinWithOverlappingMcvFallsBackToNdv() {
         ColumnRefOperator leftColumnRefOperator = new ColumnRefOperator(0, VarcharType.VARCHAR, "s1", true);

@@ -28,6 +28,8 @@ TRINO_FLAG = "trino: "
 SPARK_FLAG = "spark: "
 HIVE_FLAG = "hive: "
 ARROW_FLAG = "arrow: "
+# Run the statement on another FE of the cluster, see README "RUN A STATEMENT ON ANOTHER FE".
+OTHER_FE_FLAG = "other_fe: "
 FUNCTION_FLAG = "function: "
 NAME_FLAG = "-- name: "
 UNCHECK_FLAG = "[UC]"
@@ -52,6 +54,51 @@ END_CLEANUP_FLAG = "END CLEANUP"
 # set_var -- end set_var
 SET_VAR_FLAG = "SET_VAR"
 END_SET_VAR_FLAG = "END SET_VAR"
+
+# Session variables every case connection starts with: not ready for production, useful for testing.
+DEFAULT_SESSION_VARIABLES = [
+    "new_planner_optimize_timeout = 10000",
+]
+# The tag of a case that runs other_fe: statements; only such a case carries it.
+MULTI_FE_TAG = "multi_fe"
+
+
+def statements_use_other_fe(statements) -> bool:
+    """Whether any statement of a case, including LOOP/CONCURRENCY/CLEANUP/SET_VAR blocks, is other_fe:."""
+    flat = []
+    for each in statements or []:
+        if isinstance(each, str):
+            flat.append(each)
+        elif isinstance(each, dict):
+            flat.extend(each.get("stat", []))
+            flat.extend(each.get("cmd", []))
+            for thread in each.get("thread", []):
+                flat.extend(thread.get("cmd", []))
+    for stmt in flat:
+        if not isinstance(stmt, str):
+            continue
+        stmt = stmt.lstrip()
+        if stmt.startswith(UNCHECK_FLAG):
+            stmt = stmt[len(UNCHECK_FLAG) :]
+        if stmt.startswith(OTHER_FE_FLAG):
+            return True
+    return False
+
+
+def check_multi_fe_tag(file, name, tags, statements):
+    """Fail a case that runs other_fe: statements without the @multi_fe tag, or carries the tag without them.
+
+    Untagged, the case is not picked by `-a multi_fe` and ends up in a file of one-FE cases; tagged with
+    no other_fe: statement, a one-FE case passes for a cross-FE check.
+    """
+    uses = statements_use_other_fe(statements)
+    tagged = MULTI_FE_TAG in (tags or [])
+    if uses and not tagged:
+        raise AssertionError("case %s in %s runs other_fe: statements but is not tagged @%s"
+                             % (name, file, MULTI_FE_TAG))
+    if tagged and not uses:
+        raise AssertionError("case %s in %s is tagged @%s but runs no other_fe: statement"
+                             % (name, file, MULTI_FE_TAG))
 
 
 def close_conn(conn, conn_type):

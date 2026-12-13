@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <unordered_set>
 #include <vector>
 
 #include "base/testutil/assert.h"
@@ -400,6 +401,125 @@ TEST_F(InvertedIndexFallbackPredicateTest, fallback_only_inside_or) {
     auto tree = make_or_tree({&fallback, sibling.get()});
 
     EXPECT_FALSE(remaining_predicates_require_column(tree, /*cid=*/7));
+}
+
+// ---------------------------------------------------------------------------
+// OrMatchIndexEvaluator tests
+// ---------------------------------------------------------------------------
+//
+// The evaluator runs after OrMatchFallbackVisitor, so its MATCH leaves are
+// InvertedIndexFallbackPredicates carrying the rows on which the MATCH is TRUE.
+
+class OrMatchIndexEvaluatorTest : public InvertedIndexFallbackPredicateTest {
+protected:
+    // A MATCH leaf on `cid` that is TRUE on `rows`.
+    const ColumnPredicate* match(ColumnId cid, std::initializer_list<uint32_t> rows) {
+        auto* wrapped = pool.add(make_wrapped(cid));
+        return pool.add(new InvertedIndexFallbackPredicate(wrapped, roaring::Roaring(rows), &rowids));
+    }
+    // A leaf the inverted index cannot answer.
+    const ColumnPredicate* ordinary(ColumnId cid) {
+        return pool.add(new_column_eq_predicate(get_type_info(TYPE_INT), cid, "1"));
+    }
+
+    ObjectPool pool;
+    std::vector<rowid_t> rowids;
+};
+
+// A OR B OR C over MATCHes is the union of their rows, and needs no per-row evaluation.
+TEST_F(OrMatchIndexEvaluatorTest, or_of_matches_is_exact_union) {
+    PredicateOrNode or_node;
+    or_node.add_child(PredicateColumnNode(match(0, {1, 2})));
+    or_node.add_child(PredicateColumnNode(match(0, {2, 5})));
+    or_node.add_child(PredicateColumnNode(match(1, {9})));
+
+    auto result = or_node.visit(OrMatchIndexEvaluator{});
+    EXPECT_TRUE(result.exact);
+    ASSERT_TRUE(result.rows.has_value());
+    EXPECT_EQ(roaring::Roaring({1, 2, 5, 9}), *result.rows);
+}
+
+// (A AND B) OR C intersects inside the AND and unions at the OR.
+TEST_F(OrMatchIndexEvaluatorTest, nested_and_is_exact_intersection) {
+    PredicateAndNode and_node;
+    and_node.add_child(PredicateColumnNode(match(0, {1, 2, 3})));
+    and_node.add_child(PredicateColumnNode(match(1, {2, 3, 4})));
+    PredicateOrNode or_node;
+    or_node.add_child(std::move(and_node));
+    or_node.add_child(PredicateColumnNode(match(0, {7})));
+
+    auto result = or_node.visit(OrMatchIndexEvaluator{});
+    EXPECT_TRUE(result.exact);
+    ASSERT_TRUE(result.rows.has_value());
+    EXPECT_EQ(roaring::Roaring({2, 3, 7}), *result.rows);
+}
+
+// A OR x = 1: x = 1 may be TRUE on any row, so the index cannot bound the OR.
+TEST_F(OrMatchIndexEvaluatorTest, or_with_ordinary_leaf_is_unbounded) {
+    PredicateOrNode or_node;
+    or_node.add_child(PredicateColumnNode(match(0, {1})));
+    or_node.add_child(PredicateColumnNode(ordinary(1)));
+
+    auto result = or_node.visit(OrMatchIndexEvaluator{});
+    EXPECT_FALSE(result.exact);
+    EXPECT_FALSE(result.rows.has_value());
+}
+
+// (A AND x = 1) OR C: the rows of A bound the AND from above, so A | C bounds the OR,
+// but x = 1 still has to be evaluated per row.
+TEST_F(OrMatchIndexEvaluatorTest, and_with_ordinary_leaf_is_bounded_superset) {
+    PredicateAndNode and_node;
+    and_node.add_child(PredicateColumnNode(match(0, {1, 2})));
+    and_node.add_child(PredicateColumnNode(ordinary(1)));
+    PredicateOrNode or_node;
+    or_node.add_child(std::move(and_node));
+    or_node.add_child(PredicateColumnNode(match(0, {8})));
+
+    auto result = or_node.visit(OrMatchIndexEvaluator{});
+    EXPECT_FALSE(result.exact);
+    ASSERT_TRUE(result.rows.has_value());
+    EXPECT_EQ(roaring::Roaring({1, 2, 8}), *result.rows);
+}
+
+// An AND whose leaves are all ordinary bounds nothing, and makes the enclosing OR unbounded.
+TEST_F(OrMatchIndexEvaluatorTest, and_of_ordinary_leaves_is_unbounded) {
+    PredicateAndNode and_node;
+    and_node.add_child(PredicateColumnNode(ordinary(1)));
+    and_node.add_child(PredicateColumnNode(ordinary(2)));
+    PredicateOrNode or_node;
+    or_node.add_child(std::move(and_node));
+    or_node.add_child(PredicateColumnNode(match(0, {8})));
+
+    auto result = or_node.visit(OrMatchIndexEvaluator{});
+    EXPECT_FALSE(result.exact);
+    EXPECT_FALSE(result.rows.has_value());
+}
+
+// MATCHes with no matching row resolve the OR to no row at all.
+TEST_F(OrMatchIndexEvaluatorTest, or_of_empty_matches_is_exact_empty) {
+    PredicateOrNode or_node;
+    or_node.add_child(PredicateColumnNode(match(0, {})));
+    or_node.add_child(PredicateColumnNode(match(1, {})));
+
+    auto result = or_node.visit(OrMatchIndexEvaluator{});
+    EXPECT_TRUE(result.exact);
+    ASSERT_TRUE(result.rows.has_value());
+    EXPECT_TRUE(result.rows->isEmpty());
+}
+
+// The collector reports every leaf column of a nested subtree, which decides the
+// columns that become prunable once the subtree is dropped.
+TEST_F(OrMatchIndexEvaluatorTest, collects_leaf_column_ids) {
+    PredicateAndNode and_node;
+    and_node.add_child(PredicateColumnNode(match(3, {1})));
+    and_node.add_child(PredicateColumnNode(ordinary(4)));
+    PredicateOrNode or_node;
+    or_node.add_child(std::move(and_node));
+    or_node.add_child(PredicateColumnNode(match(5, {2})));
+
+    std::unordered_set<ColumnId> cids;
+    or_node.visit(PredicateColumnIdCollector{&cids});
+    EXPECT_EQ((std::unordered_set<ColumnId>{3, 4, 5}), cids);
 }
 
 } // namespace starrocks

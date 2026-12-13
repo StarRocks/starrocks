@@ -34,15 +34,22 @@
 #include "common/config_rowset_fwd.h"
 #include "common/config_scan_io_fwd.h"
 #include "common/object_pool.h"
+#include "exprs/expr_context.h"
+#include "exprs/expr_executor.h"
+#include "exprs/expr_factory.h"
 #include "fs/fs.h"
 #include "fs/fs_factory.h"
 #include "fs/fs_memory.h"
 #include "fs/remote_read_context.h"
 #include "gen_cpp/tablet_schema.pb.h"
 #include "gtest/gtest.h"
+#include "runtime/descriptor_helper.h"
+#include "runtime/descriptors.h"
+#include "runtime/runtime_state.h"
 #include "storage/chunk_helper.h"
 #include "storage/column_predicate_rewriter.h"
 #include "storage/delta_column_group.h"
+#include "storage/index/inverted/inverted_index_common.h"
 #include "storage/olap_common.h"
 #include "storage/options.h"
 #include "storage/rowset/column_iterator.h"
@@ -54,6 +61,9 @@
 #include "storage/seek_range.h"
 #include "storage/seek_tuple.h"
 #include "storage/tablet_schema_helper.h"
+#include "storage_primitive/column_expr_predicate.h"
+#include "storage_primitive/zone_map_detail.h"
+#include "testutil/exprs_test_helper.h"
 #include "types/logical_type.h"
 
 namespace starrocks {
@@ -775,6 +785,291 @@ TEST_F(SegmentIteratorTest, TestPredicateLateMaterializationMaterializesRestColu
     ASSERT_TRUE(chunk_iter->get_next(res_chunk.get()).is_end_of_file());
 }
 
+// A lookup by key that finds no rows in a segment opens only the key column. When it finds rows, the key column it
+// opened is still read through a decoder by late materialization, also by an iterator reused after a lookup that
+// found none.
+TEST_F(SegmentIteratorTest, KeyRangesWithoutRowsOpenOnlyKeyColumns) {
+    using namespace starrocks::test;
+
+    auto prev_ratio = config::late_materialization_ratio;
+    config::late_materialization_ratio = 1000;
+    DeferOp reset_ratio([&]() { config::late_materialization_ratio = prev_ratio; });
+
+    TabletSchemaBuilder builder;
+    std::shared_ptr<TabletSchema> tablet_schema = builder.create(1, false, TYPE_INT, true)
+                                                          .create(2, false, TYPE_INT, false)
+                                                          .create(3, false, TYPE_INT, false)
+                                                          .build();
+    const int32_t chunk_size = 64;
+    const int32_t num_rows = 200;
+    auto chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(tablet_schema), num_rows);
+    for (int32_t i = 0; i < num_rows; ++i) {
+        chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(2 * i)); // even keys only
+        chunk->get_column_by_index(1)->as_mutable_ptr()->append_datum(Datum(i % 10));
+        chunk->get_column_by_index(2)->as_mutable_ptr()->append_datum(Datum(1000 + i));
+    }
+    auto segment = write_and_open_segment(_fs, kSegmentDir + "/key_ranges_without_rows", tablet_schema, *chunk, 32);
+    ASSERT_EQ(static_cast<uint32_t>(num_rows), segment->num_rows());
+
+    auto key_field = std::make_shared<Field>(0, "c0", TYPE_INT, -1, -1, false);
+    key_field->set_uid(0);
+    key_field->set_is_key(true);
+    key_field->set_short_key_length(4);
+    Schema key_schema({key_field});
+    auto point_ranges = [&](const std::vector<int32_t>& keys) {
+        std::vector<SeekRange> ranges;
+        for (int32_t k : keys) {
+            ranges.emplace_back(SeekTuple(key_schema, {Datum(k)}), SeekTuple(key_schema, {Datum(k)}));
+            ranges.back().set_inclusive_lower(true);
+            ranges.back().set_inclusive_upper(true);
+        }
+        return ranges;
+    };
+
+    VecSchemaBuilder schema_builder;
+    schema_builder.add(0, "c0", TYPE_INT).add(1, "c1", TYPE_INT).add(2, "c2", TYPE_INT);
+    auto vec_schema = schema_builder.build();
+    // The predicate is on c1, so c0 and c2 are late materialized.
+    std::unique_ptr<ColumnPredicate> predicate(new_column_lt_predicate(get_type_info(TYPE_INT), 1, "5"));
+    auto make_opts = [&](const std::vector<SeekRange>& ranges, OlapReaderStatistics* stats) {
+        PredicateAndNode pred_root;
+        pred_root.add_child(PredicateColumnNode{predicate.get()});
+        SegmentReadOptions o;
+        o.fs = _fs;
+        o.stats = stats;
+        o.tablet_schema = tablet_schema;
+        o.chunk_size = chunk_size;
+        o.ranges = ranges;
+        o.enable_predicate_col_late_materialize = true;
+        o.pred_tree = PredicateTree::create(std::move(pred_root));
+        return o;
+    };
+    // Returns the (c0, c1, c2) rows of a scan.
+    auto drain = [&](const ChunkIteratorPtr& it, bool init_schemas) {
+        if (init_schemas) {
+            CHECK_OK(it->init_encoded_schema(EMPTY_GLOBAL_DICTMAPS));
+            CHECK_OK(it->init_output_schema(std::unordered_set<uint32_t>()));
+        }
+        std::vector<std::vector<int32_t>> rows;
+        auto chunk = ChunkFactory::new_chunk(it->output_schema(), chunk_size);
+        while (true) {
+            chunk->reset();
+            auto st = it->get_next(chunk.get());
+            if (st.is_end_of_file()) {
+                break;
+            }
+            CHECK_OK(st);
+            for (size_t i = 0; i < chunk->num_rows(); ++i) {
+                std::vector<int32_t> row;
+                for (int32_t c = 0; c < 3; ++c) {
+                    row.push_back(chunk->get_column_by_id(c)->get(i).get_int32());
+                }
+                rows.push_back(std::move(row));
+            }
+        }
+        return rows;
+    };
+    // Keys 22 and 104 are rows 11 and 52 (c1 = 1, 2); key 10 is row 5 (c1 = 5, filtered out); odd keys are absent.
+    const std::vector<std::vector<int32_t>> expected{{22, 1, 1011}, {104, 2, 1052}};
+
+    // No rows: only the key column is opened.
+    {
+        OlapReaderStatistics stats;
+        auto iter = new_segment_iterator(segment, vec_schema, make_opts(point_ranges({51, 99, 301}), &stats));
+        ASSERT_TRUE(drain(iter, true).empty());
+        iter->close();
+        ASSERT_EQ(segment->column(0)->num_data_pages(), stats.total_columns_data_page_count);
+    }
+    // Rows found: every column is opened, and c0 is read through its decoder.
+    {
+        OlapReaderStatistics stats;
+        auto iter = new_segment_iterator(segment, vec_schema, make_opts(point_ranges({10, 22, 51, 104}), &stats));
+        ASSERT_EQ(expected, drain(iter, true));
+        iter->close();
+        int64_t all_pages = 0;
+        for (size_t c = 0; c < 3; ++c) {
+            all_pages += segment->column(c)->num_data_pages();
+        }
+        ASSERT_EQ(all_pages, stats.total_columns_data_page_count);
+    }
+    // A reused iterator whose first lookup found no rows.
+    {
+        OlapReaderStatistics stats;
+        ChunkIteratorPtr reusable_slot;
+        ASSIGN_OR_ABORT(auto iter1,
+                        segment->new_reusable_iterator(vec_schema, vec_schema, make_opts(point_ranges({51}), &stats),
+                                                       &reusable_slot));
+        ASSERT_TRUE(drain(iter1, false).empty());
+        iter1->close();
+        void* underlying = reusable_slot.get();
+        ASSIGN_OR_ABORT(auto iter2,
+                        segment->new_reusable_iterator(vec_schema, vec_schema,
+                                                       make_opts(point_ranges({10, 22, 104}), &stats), &reusable_slot));
+        ASSERT_EQ(underlying, reusable_slot.get());
+        ASSERT_EQ(expected, drain(iter2, false));
+        iter2->close();
+    }
+}
+
+// Opening the key column for the key lookup first keeps the predicate on a low cardinality column rewritten into dict
+// codes.
+TEST_F(SegmentIteratorTest, KeyRangesKeepDictCodePredicates) {
+    using namespace starrocks::test;
+
+    TabletSchemaBuilder builder;
+    std::shared_ptr<TabletSchema> tablet_schema =
+            builder.create(1, false, TYPE_INT, true).create(2, false, TYPE_VARCHAR).build();
+    const int32_t num_rows = 200;
+    std::vector<std::string> values;
+    for (int i = 0; i < 8; ++i) {
+        values.push_back("lowcard-" + std::to_string(i));
+    }
+    auto chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(tablet_schema), num_rows);
+    for (int32_t i = 0; i < num_rows; ++i) {
+        chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(2 * i));
+        chunk->get_column_by_index(1)->as_mutable_ptr()->append_datum(Datum(Slice(values[i % 8])));
+    }
+    auto segment = write_and_open_segment(_fs, kSegmentDir + "/key_ranges_dict_code", tablet_schema, *chunk, 32);
+
+    auto key_field = std::make_shared<Field>(0, "c0", TYPE_INT, -1, -1, false);
+    key_field->set_uid(0);
+    key_field->set_is_key(true);
+    key_field->set_short_key_length(4);
+    Schema key_schema({key_field});
+    std::vector<SeekRange> ranges;
+    // Keys 6, 22 and 54 are rows 3, 11 and 27, which hold values[3]; key 10 is row 5; key 101 is absent.
+    for (int32_t k : {6, 10, 22, 54, 101}) {
+        ranges.emplace_back(SeekTuple(key_schema, {Datum(k)}), SeekTuple(key_schema, {Datum(k)}));
+        ranges.back().set_inclusive_lower(true);
+        ranges.back().set_inclusive_upper(true);
+    }
+
+    VecSchemaBuilder schema_builder;
+    schema_builder.add(0, "c0", TYPE_INT).add(1, "c1", TYPE_VARCHAR);
+    auto vec_schema = schema_builder.build();
+    std::unique_ptr<ColumnPredicate> predicate(
+            new_column_eq_predicate(get_type_info(TYPE_VARCHAR), 1, Slice(values[3])));
+    PredicateAndNode pred_root;
+    pred_root.add_child(PredicateColumnNode{predicate.get()});
+    OlapReaderStatistics stats;
+    SegmentReadOptions seg_opts;
+    seg_opts.fs = _fs;
+    seg_opts.stats = &stats;
+    seg_opts.tablet_schema = tablet_schema;
+    seg_opts.ranges = ranges;
+    seg_opts.pred_tree = PredicateTree::create(std::move(pred_root));
+
+    auto iter = new_segment_iterator(segment, vec_schema, seg_opts);
+    ASSERT_OK(iter->init_encoded_schema(EMPTY_GLOBAL_DICTMAPS));
+    ASSERT_OK(iter->init_output_schema(std::unordered_set<uint32_t>()));
+    std::vector<std::pair<int32_t, std::string>> rows;
+    auto res = ChunkFactory::new_chunk(iter->output_schema(), config::vector_chunk_size);
+    while (true) {
+        res->reset();
+        auto st = iter->get_next(res.get());
+        if (st.is_end_of_file()) {
+            break;
+        }
+        ASSERT_OK(st);
+        for (size_t i = 0; i < res->num_rows(); ++i) {
+            rows.emplace_back(res->get_column_by_id(0)->get(i).get_int32(),
+                              res->get_column_by_id(1)->get(i).get_slice().to_string());
+        }
+    }
+    iter->close();
+    const std::vector<std::pair<int32_t, std::string>> expected{{6, values[3]}, {22, values[3]}, {54, values[3]}};
+    ASSERT_EQ(expected, rows);
+    // The predicate column is read as dict codes and decoded for the output.
+    ASSERT_GT(stats.decode_dict_count, 0);
+}
+
+// An iterator reused after a lookup by key that found no rows checks again that its open key column is not dict
+// encoded, so a predicate on that column is not read as dict codes.
+TEST_F(SegmentIteratorTest, ReusedIteratorRechecksDictEncodingOfKeyColumn) {
+    using namespace starrocks::test;
+
+    TabletSchemaBuilder builder;
+    std::shared_ptr<TabletSchema> tablet_schema =
+            builder.create(1, false, TYPE_VARCHAR, true).create(2, false, TYPE_INT).build();
+    // Distinct keys are written in plain encoding.
+    const int32_t num_rows = 400;
+    auto key_of = [](int32_t i) { return fmt::format("key-{:05d}", i); };
+    auto chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(tablet_schema), num_rows);
+    for (int32_t i = 0; i < num_rows; ++i) {
+        const std::string key = key_of(2 * i);
+        chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(Slice(key)));
+        chunk->get_column_by_index(1)->as_mutable_ptr()->append_datum(Datum(i));
+    }
+    auto segment = write_and_open_segment(_fs, kSegmentDir + "/reused_plain_key", tablet_schema, *chunk, 32);
+    ASSERT_FALSE(segment->column(0)->all_dict_encoded());
+
+    auto key_field = std::make_shared<Field>(0, "c0", TYPE_VARCHAR, -1, -1, false);
+    key_field->set_uid(0);
+    key_field->set_is_key(true);
+    key_field->set_short_key_length(16);
+    Schema key_schema({key_field});
+    // The seek tuples point into these.
+    const std::vector<std::string> absent_keys{key_of(51)};
+    const std::vector<std::string> present_keys{key_of(10), key_of(22)};
+    auto point_ranges = [&](const std::vector<std::string>& keys) {
+        std::vector<SeekRange> ranges;
+        for (const std::string& key : keys) {
+            ranges.emplace_back(SeekTuple(key_schema, {Datum(Slice(key))}), SeekTuple(key_schema, {Datum(Slice(key))}));
+            ranges.back().set_inclusive_lower(true);
+            ranges.back().set_inclusive_upper(true);
+        }
+        return ranges;
+    };
+
+    VecSchemaBuilder schema_builder;
+    schema_builder.add(0, "c0", TYPE_VARCHAR).add(1, "c1", TYPE_INT);
+    auto vec_schema = schema_builder.build();
+    std::unique_ptr<ColumnPredicate> predicate(new_column_ge_predicate(get_type_info(TYPE_VARCHAR), 0, "key-"));
+    OlapReaderStatistics stats;
+    auto make_opts = [&](const std::vector<SeekRange>& ranges) {
+        PredicateAndNode pred_root;
+        pred_root.add_child(PredicateColumnNode{predicate.get()});
+        SegmentReadOptions o;
+        o.fs = _fs;
+        o.stats = &stats;
+        o.tablet_schema = tablet_schema;
+        o.ranges = ranges;
+        o.pred_tree = PredicateTree::create(std::move(pred_root));
+        return o;
+    };
+    auto drain = [&](const ChunkIteratorPtr& it) {
+        std::vector<std::pair<std::string, int32_t>> rows;
+        auto res = ChunkFactory::new_chunk(it->output_schema(), config::vector_chunk_size);
+        while (true) {
+            res->reset();
+            auto st = it->get_next(res.get());
+            if (st.is_end_of_file()) {
+                break;
+            }
+            CHECK_OK(st);
+            for (size_t i = 0; i < res->num_rows(); ++i) {
+                rows.emplace_back(res->get_column_by_id(0)->get(i).get_slice().to_string(),
+                                  res->get_column_by_id(1)->get(i).get_int32());
+            }
+        }
+        return rows;
+    };
+
+    ChunkIteratorPtr reusable_slot;
+    // Odd keys are absent.
+    ASSIGN_OR_ABORT(auto iter1, segment->new_reusable_iterator(vec_schema, vec_schema,
+                                                               make_opts(point_ranges(absent_keys)), &reusable_slot));
+    ASSERT_TRUE(drain(iter1).empty());
+    iter1->close();
+    void* underlying = reusable_slot.get();
+    ASSIGN_OR_ABORT(auto iter2, segment->new_reusable_iterator(vec_schema, vec_schema,
+                                                               make_opts(point_ranges(present_keys)), &reusable_slot));
+    ASSERT_EQ(underlying, reusable_slot.get());
+    const std::vector<std::pair<std::string, int32_t>> expected{{key_of(10), 5}, {key_of(22), 11}};
+    ASSERT_EQ(expected, drain(iter2));
+    iter2->close();
+}
+
 // Verify `_only_output_one_predicate_col_with_filter_push_down` fast path.
 TEST_F(SegmentIteratorTest, TestPredicateLateMaterializationSingleColumnPushdown) {
     using namespace starrocks::test;
@@ -1296,6 +1591,277 @@ TEST_F(SegmentIteratorTest, testCharToVarcharZoneMapFilter) {
 // (c1 = 1 AND (c2 IN (1, 2))) OR (c1 = 2 AND c2 = 3), with bitmap indexes on c1 and c2. The inner OR fails the
 // bitmap selectivity gate (2 of 10 c2 values) while both AND chains pass it, so the outer OR is used and the second
 // chain is fully erased. The residual must still keep that chain, or row 3001 (c1 = 2, c2 = 3) is lost.
+// Expression predicates over (c0 INT, c1 INT, c2 VARCHAR) for the zone map tree that ZonemapPredicatesRewriter builds.
+class ZoneMapTreeTest : public SegmentIteratorTest {
+public:
+    void SetUp() override {
+        SegmentIteratorTest::SetUp();
+        _state.init_instance_mem_tracker();
+        TDescriptorTableBuilder table_builder;
+        TTupleDescriptorBuilder tuple_builder;
+        tuple_builder.add_slot(
+                TSlotDescriptorBuilder().type(TYPE_INT).column_name("c0").column_pos(0).nullable(false).build());
+        tuple_builder.add_slot(
+                TSlotDescriptorBuilder().type(TYPE_INT).column_name("c1").column_pos(1).nullable(false).build());
+        tuple_builder.add_slot(
+                TSlotDescriptorBuilder().string_type(64).column_name("c2").column_pos(2).nullable(false).build());
+        tuple_builder.build(&table_builder);
+        DescriptorTbl* tbl = nullptr;
+        ASSERT_OK(DescriptorTbl::create(&_state, &_pool, table_builder.desc_tbl(), &tbl, /*chunk_size=*/4096));
+        _slots = tbl->get_tuple_descriptor(0)->slots();
+    }
+
+protected:
+    // `c<cid> = value` as an expression predicate. With monotonic operands it has a zone map rewrite (`>=` and `<=`)
+    // even if the `=` itself is not monotonic.
+    const ColumnPredicate* int_eq_expr(ColumnId cid, int32_t value, bool monotonic) {
+        return int_eq_expr(cid, value, monotonic, monotonic);
+    }
+    const ColumnPredicate* int_eq_expr(ColumnId cid, int32_t value, bool monotonic, bool operands_monotonic) {
+        TExpr t_expr;
+        t_expr.nodes.emplace_back(ExprsTestHelper::create_binary_pred_node(TPrimitiveType::INT, TExprOpcode::EQ));
+        t_expr.nodes.emplace_back(ExprsTestHelper::create_slot_expr_node_t<TYPE_INT>(0, _slots[cid]->id(), false));
+        t_expr.nodes.emplace_back(ExprsTestHelper::create_literal<TYPE_INT, int32_t>(value, false));
+        for (auto& node : t_expr.nodes) {
+            node.__set_is_monotonic(operands_monotonic);
+        }
+        t_expr.nodes[0].__set_is_monotonic(monotonic);
+        return make_expr_pred(t_expr, TYPE_INT, cid);
+    }
+
+    // `c2 MATCH 'error'`.
+    const ColumnPredicate* match_expr(bool monotonic) {
+        TExprNode match;
+        match.node_type = TExprNodeType::MATCH_EXPR;
+        match.__set_opcode(TExprOpcode::MATCH);
+        match.type = gen_type_desc(TPrimitiveType::BOOLEAN);
+        match.num_children = 2;
+        match.is_nullable = false;
+        TExprNode literal;
+        literal.node_type = TExprNodeType::STRING_LITERAL;
+        literal.type = gen_type_desc(TPrimitiveType::VARCHAR);
+        literal.num_children = 0;
+        TStringLiteral string_literal;
+        string_literal.value = "error";
+        literal.__set_string_literal(string_literal);
+        literal.is_nullable = false;
+        TExpr t_expr;
+        t_expr.nodes.emplace_back(match);
+        t_expr.nodes.emplace_back(ExprsTestHelper::create_slot_expr_node_t<TYPE_VARCHAR>(0, _slots[2]->id(), false));
+        t_expr.nodes.emplace_back(literal);
+        for (auto& node : t_expr.nodes) {
+            node.__set_is_monotonic(monotonic);
+        }
+        return make_expr_pred(t_expr, TYPE_VARCHAR, 2);
+    }
+
+    const ColumnPredicate* make_expr_pred(const TExpr& t_expr, LogicalType type, ColumnId cid) {
+        std::vector<ExprContext*> ctxs;
+        CHECK_OK(ExprFactory::create_expr_trees(&_pool, std::vector<TExpr>{t_expr}, &ctxs, &_state));
+        CHECK_OK(ExprExecutor::prepare(ctxs, &_state));
+        CHECK_OK(ExprExecutor::open(ctxs, &_state));
+        ASSIGN_OR_ABORT(ColumnExprPredicate * pred, ColumnExprPredicate::make_column_expr_predicate(
+                                                            get_type_info(type), cid, &_state, ctxs[0], _slots[cid]));
+        return _pool.add(pred);
+    }
+
+    const ColumnPredicate* int_pred(ColumnPredicate* pred) { return _pool.add(pred); }
+
+    PredicateTree zone_map_tree(const PredicateTree& tree) {
+        PredicateTree zone_map_tree;
+        CHECK_OK(ZonemapPredicatesRewriter::rewrite_predicate_tree(&_pool, tree, zone_map_tree));
+        return zone_map_tree;
+    }
+
+    RuntimeState _state;
+    ObjectPool _pool;
+    std::vector<SlotDescriptor*> _slots;
+};
+
+// A MATCH keeps every page whatever the zone map holds: not monotonic, it is not evaluated; monotonic, evaluating it
+// on min/max fails. So leaving it out of the zone map tree changes no result.
+TEST_F(ZoneMapTreeTest, MatchKeepsEveryPage) {
+    for (bool monotonic : {false, true}) {
+        const auto* match = match_expr(monotonic);
+        ASSERT_TRUE(down_cast<const ColumnExprPredicate*>(match)->is_match_expr());
+        EXPECT_TRUE(match->zone_map_filter(ZoneMapDetail(Datum(Slice("a")), Datum(Slice("b")))));
+        EXPECT_TRUE(match->zone_map_filter(ZoneMapDetail(Datum(Slice("x")), Datum(Slice("z")))));
+    }
+}
+
+// Under an AND, a MATCH and a non-monotonic expression without a rewrite are dropped; the rest stay.
+TEST_F(ZoneMapTreeTest, AndDropsLeavesNoZoneMapCanFilter) {
+    const auto type_int = get_type_info(TYPE_INT);
+    PredicateAndNode root;
+    root.add_child(PredicateColumnNode{int_pred(new_column_ge_predicate(type_int, 0, "1"))});
+    root.add_child(PredicateColumnNode{match_expr(false)});
+    root.add_child(PredicateColumnNode{match_expr(true)});
+    root.add_child(PredicateColumnNode{int_eq_expr(1, 5, /*monotonic=*/false)});
+    auto tree = PredicateTree::create(std::move(root));
+
+    auto zm_tree = zone_map_tree(tree);
+    EXPECT_EQ((std::unordered_set<ColumnId>{0}), zm_tree.column_ids());
+    EXPECT_EQ(1, zm_tree.size());
+}
+
+// A monotonic expression, or a non-monotonic `=` with monotonic operands, is kept (rewritten into `>=` and `<=`): a zone
+// map can drop pages for it.
+TEST_F(ZoneMapTreeTest, KeepsExpressionsAZoneMapCanFilter) {
+    for (bool monotonic : {true, false}) {
+        const auto* eq =
+                down_cast<const ColumnExprPredicate*>(int_eq_expr(1, 5, monotonic, /*operands_monotonic=*/true));
+        EXPECT_TRUE(eq->has_zone_map_rewrite());
+        PredicateAndNode root;
+        root.add_child(PredicateColumnNode{eq});
+        auto tree = PredicateTree::create(std::move(root));
+
+        auto zm_tree = zone_map_tree(tree);
+        EXPECT_EQ((std::unordered_set<ColumnId>{1}), zm_tree.column_ids());
+        EXPECT_EQ(2, zm_tree.size());
+    }
+    EXPECT_FALSE(down_cast<const ColumnExprPredicate*>(int_eq_expr(1, 5, /*monotonic=*/false))->has_zone_map_rewrite());
+    EXPECT_FALSE(down_cast<const ColumnExprPredicate*>(match_expr(true))->has_zone_map_rewrite());
+}
+
+// An OR holding a MATCH keeps every page, so it is dropped whole. Dropping only the MATCH would leave `c1 = 5`, which
+// would wrongly drop the pages where only the MATCH holds.
+TEST_F(ZoneMapTreeTest, OrHoldingMatchIsDroppedWhole) {
+    const auto type_int = get_type_info(TYPE_INT);
+    PredicateOrNode match_or;
+    match_or.add_child(PredicateColumnNode{match_expr(false)});
+    match_or.add_child(PredicateColumnNode{int_pred(new_column_eq_predicate(type_int, 1, "5"))});
+    PredicateOrNode plain_or;
+    plain_or.add_child(PredicateColumnNode{int_pred(new_column_eq_predicate(type_int, 1, "6"))});
+    plain_or.add_child(PredicateColumnNode{int_pred(new_column_eq_predicate(type_int, 1, "7"))});
+    PredicateAndNode root;
+    root.add_child(PredicateColumnNode{int_pred(new_column_ge_predicate(type_int, 0, "1"))});
+    root.add_child(std::move(match_or));
+    root.add_child(std::move(plain_or));
+    auto tree = PredicateTree::create(std::move(root));
+
+    auto zm_tree = zone_map_tree(tree);
+    EXPECT_EQ((std::unordered_set<ColumnId>{0, 1}), zm_tree.column_ids());
+    // c0 >= 1, and c1 = 6 OR c1 = 7.
+    EXPECT_EQ(3, zm_tree.size());
+    ASSERT_EQ(1, zm_tree.root().compound_children().size());
+    EXPECT_EQ(2, zm_tree.root().compound_children()[0].num_children());
+}
+
+// Nesting: an AND keeps every page only if all its children do, and an OR if any child does.
+TEST_F(ZoneMapTreeTest, NestedAndOr) {
+    const auto type_int = get_type_info(TYPE_INT);
+    {
+        // OR(AND(MATCH, non-monotonic), c0 = 1): the inner AND keeps every page, so the OR does too.
+        PredicateAndNode useless_and;
+        useless_and.add_child(PredicateColumnNode{match_expr(false)});
+        useless_and.add_child(PredicateColumnNode{int_eq_expr(1, 5, /*monotonic=*/false)});
+        PredicateOrNode outer_or;
+        outer_or.add_child(std::move(useless_and));
+        outer_or.add_child(PredicateColumnNode{int_pred(new_column_eq_predicate(type_int, 0, "1"))});
+        PredicateAndNode root;
+        root.add_child(std::move(outer_or));
+        auto tree = PredicateTree::create(std::move(root));
+
+        EXPECT_TRUE(zone_map_tree(tree).empty());
+    }
+    {
+        // OR(AND(MATCH, c1 = 5), c0 = 1): `c1 = 5` can drop a page for the inner AND, so the OR stays, without the MATCH.
+        PredicateAndNode inner_and;
+        inner_and.add_child(PredicateColumnNode{match_expr(false)});
+        inner_and.add_child(PredicateColumnNode{int_pred(new_column_eq_predicate(type_int, 1, "5"))});
+        PredicateOrNode outer_or;
+        outer_or.add_child(std::move(inner_and));
+        outer_or.add_child(PredicateColumnNode{int_pred(new_column_eq_predicate(type_int, 0, "1"))});
+        PredicateAndNode root;
+        root.add_child(std::move(outer_or));
+        auto tree = PredicateTree::create(std::move(root));
+
+        auto zm_tree = zone_map_tree(tree);
+        EXPECT_EQ((std::unordered_set<ColumnId>{0, 1}), zm_tree.column_ids());
+        EXPECT_EQ(2, zm_tree.size());
+    }
+    {
+        // A root that keeps every page leaves an empty tree.
+        PredicateAndNode root;
+        root.add_child(PredicateColumnNode{match_expr(true)});
+        auto tree = PredicateTree::create(std::move(root));
+
+        EXPECT_TRUE(zone_map_tree(tree).empty());
+    }
+}
+
+// Reading a segment with the zone map tree returns the same rows as reading without one: the dropped OR never dropped a
+// page, and `c0 >= 2048` still drops the pages below it.
+TEST_F(ZoneMapTreeTest, DroppedOrKeepsScanResult) {
+    using namespace starrocks::test;
+
+    // Small data pages, so that c0's zone maps can drop some of them.
+    const auto saved_page_size = config::data_page_size;
+    config::data_page_size = 4096;
+    DeferOp restore([&] { config::data_page_size = saved_page_size; });
+
+    std::shared_ptr<TabletSchema> tablet_schema =
+            TabletSchemaBuilder().create(0, false, TYPE_INT, true).create(1, false, TYPE_INT, false).build();
+    auto chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(tablet_schema), 4096);
+    for (int32_t i = 0; i < 4096; i++) {
+        chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(i));
+        chunk->get_column_by_index(1)->as_mutable_ptr()->append_datum(Datum(i % 1024));
+    }
+    auto segment = write_and_open_segment(_fs, kSegmentDir + "/zone_map_tree_dropped_or", tablet_schema, *chunk, 1024);
+    auto vec_schema = VecSchemaBuilder().add(0, "c0", TYPE_INT).add(1, "c1", TYPE_INT).build();
+
+    auto make_tree = [&]() {
+        const auto type_int = get_type_info(TYPE_INT);
+        // c0 >= 2048 AND (c1 = 5 [not monotonic] OR c0 = 3000)
+        PredicateOrNode or_node;
+        or_node.add_child(PredicateColumnNode{int_eq_expr(1, 5, /*monotonic=*/false)});
+        or_node.add_child(PredicateColumnNode{int_pred(new_column_eq_predicate(type_int, 0, "3000"))});
+        PredicateAndNode root;
+        root.add_child(PredicateColumnNode{int_pred(new_column_ge_predicate(type_int, 0, "2048"))});
+        root.add_child(std::move(or_node));
+        return PredicateTree::create(std::move(root));
+    };
+
+    auto scan = [&](bool use_zone_map, OlapReaderStatistics* stats) {
+        SegmentReadOptions seg_opts;
+        seg_opts.fs = _fs;
+        seg_opts.stats = stats;
+        seg_opts.tablet_schema = tablet_schema;
+        seg_opts.pred_tree = make_tree();
+        if (use_zone_map) {
+            seg_opts.pred_tree_for_zone_map = zone_map_tree(seg_opts.pred_tree);
+            EXPECT_EQ((std::unordered_set<ColumnId>{0}), seg_opts.pred_tree_for_zone_map.column_ids());
+        }
+        auto chunk_iter = new_segment_iterator(segment, vec_schema, seg_opts);
+        CHECK_OK(chunk_iter->init_encoded_schema(EMPTY_GLOBAL_DICTMAPS));
+        CHECK_OK(chunk_iter->init_output_schema(std::unordered_set<uint32_t>()));
+        std::vector<int32_t> ids;
+        auto res_chunk = ChunkFactory::new_chunk(chunk_iter->output_schema(), config::vector_chunk_size);
+        while (true) {
+            res_chunk->reset();
+            auto st = chunk_iter->get_next(res_chunk.get());
+            if (st.is_end_of_file()) {
+                break;
+            }
+            CHECK_OK(st);
+            auto id_col = ColumnHelper::cast_to_raw<TYPE_INT>(res_chunk->get_column_by_index(0));
+            for (size_t i = 0; i < res_chunk->num_rows(); i++) {
+                ids.push_back(id_col->get_data()[i]);
+            }
+        }
+        return ids;
+    };
+
+    const std::vector<int32_t> expected{2053, 3000, 3077};
+    OlapReaderStatistics no_zone_map_stats;
+    EXPECT_EQ(expected, scan(false, &no_zone_map_stats));
+    EXPECT_EQ(0, no_zone_map_stats.rows_stats_filtered);
+    OlapReaderStatistics zone_map_stats;
+    EXPECT_EQ(expected, scan(true, &zone_map_stats));
+    EXPECT_GT(zone_map_stats.rows_stats_filtered, 0);
+    EXPECT_LE(zone_map_stats.rows_stats_filtered, 2048);
+}
+
 TEST_F(SegmentIteratorTest, BitmapIndexKeepsPartiallyErasedOr) {
     using namespace starrocks::test;
 
@@ -1965,6 +2531,108 @@ TEST_F(SegmentIteratorTest, ReuseSegmentIteratorAcrossScans) {
     ASSERT_EQ(underlying, reusable_slot.get());
     ASSERT_EQ(precomputed_rows, drain(iter3));
     iter3->close();
+}
+
+// A reused iterator must not prune a column for the previous scan's inverted-index result. The first scan lets
+// the index answer `c1 = 'b'`, erases the predicate and prunes c1, which is not an output column. The second scan
+// reuses the iterator with a precomputed range: it skips the inverted-index stage and keeps the predicate, so it
+// must read c1 again to evaluate it.
+TEST_F(SegmentIteratorTest, ReusedIteratorDoesNotKeepInvertedIndexPrunedColumns) {
+    using namespace starrocks::test;
+
+    TabletSchemaPB pb;
+    pb.set_keys_type(DUP_KEYS);
+    pb.set_num_short_key_columns(1);
+    pb.set_next_column_unique_id(2);
+    auto* key = pb.add_column();
+    key->set_unique_id(0);
+    key->set_name("c0");
+    key->set_type("INT");
+    key->set_is_key(true);
+    key->set_is_nullable(false);
+    key->set_length(4);
+    key->set_index_length(4);
+    auto* value = pb.add_column();
+    value->set_unique_id(1);
+    value->set_name("c1");
+    value->set_type("VARCHAR");
+    value->set_is_key(false);
+    value->set_is_nullable(false);
+    value->set_length(32);
+    auto* index = pb.add_table_indices();
+    index->set_index_id(100);
+    index->set_index_name("gin_c1");
+    index->set_index_type(GIN);
+    index->add_col_unique_id(1);
+    index->set_index_properties(R"({"common_properties":{")" + INVERTED_IMP_KEY + R"(":")" + TYPE_BUILTIN + R"("}})");
+    auto tablet_schema = std::make_shared<TabletSchema>(pb);
+
+    const int32_t num_rows = 100;
+    auto chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(tablet_schema), num_rows);
+    for (int32_t i = 0; i < num_rows; ++i) {
+        chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(i));
+        chunk->get_column_by_index(1)->as_mutable_ptr()->append_datum(Datum(Slice(i % 4 == 0 ? "b" : "a")));
+    }
+    auto segment = write_and_open_segment(_fs, kSegmentDir + "/reused_gin_pruned_column", tablet_schema, *chunk, 32);
+
+    VecSchemaBuilder read_builder;
+    read_builder.add(0, "c0", TYPE_INT).add(1, "c1", TYPE_VARCHAR);
+    auto read_schema = read_builder.build();
+    VecSchemaBuilder output_builder;
+    output_builder.add(0, "c0", TYPE_INT);
+    auto output_schema = output_builder.build();
+
+    std::unique_ptr<ColumnPredicate> predicate(new_column_eq_predicate(get_type_info(TYPE_VARCHAR), 1, "b"));
+    OlapReaderStatistics stats;
+    auto make_opts = [&]() {
+        PredicateAndNode pred_root;
+        pred_root.add_child(PredicateColumnNode{predicate.get()});
+        SegmentReadOptions o;
+        o.fs = _fs;
+        o.stats = &stats;
+        o.tablet_schema = tablet_schema;
+        o.pred_tree = PredicateTree::create(std::move(pred_root));
+        o.enable_gin_filter = true;
+        o.prune_column_after_index_filter = true;
+        return o;
+    };
+    auto drain = [&](const ChunkIteratorPtr& it) {
+        std::vector<int32_t> keys;
+        auto res = ChunkFactory::new_chunk(it->output_schema(), config::vector_chunk_size);
+        while (true) {
+            res->reset();
+            auto st = it->get_next(res.get());
+            if (st.is_end_of_file()) {
+                break;
+            }
+            CHECK_OK(st);
+            for (size_t i = 0; i < res->num_rows(); ++i) {
+                keys.push_back(res->get_column_by_id(0)->get(i).get_int32());
+            }
+        }
+        return keys;
+    };
+    std::vector<int32_t> expected;
+    for (int32_t i = 0; i < num_rows; i += 4) {
+        expected.push_back(i);
+    }
+
+    ChunkIteratorPtr reusable_slot;
+    ASSIGN_OR_ABORT(auto iter1,
+                    segment->new_reusable_iterator(read_schema, output_schema, make_opts(), &reusable_slot));
+    ASSERT_EQ(expected, drain(iter1));
+    ASSERT_GT(stats.rows_gin_filtered, 0) << "the first scan must be answered by the inverted index";
+    iter1->close();
+    void* underlying = reusable_slot.get();
+
+    auto precomputed = std::make_shared<SparseRange<>>();
+    precomputed->add(Range<rowid_t>(0, num_rows));
+    auto opts2 = make_opts();
+    opts2.read_state_cache.scan_range = precomputed; // borrowed during the scan; must outlive iter2
+    ASSIGN_OR_ABORT(auto iter2, segment->new_reusable_iterator(read_schema, output_schema, opts2, &reusable_slot));
+    ASSERT_EQ(underlying, reusable_slot.get());
+    ASSERT_EQ(expected, drain(iter2));
+    iter2->close();
 }
 
 // A reused iterator keeps its column files open across the scans it serves, and their statistics are cumulative. Each

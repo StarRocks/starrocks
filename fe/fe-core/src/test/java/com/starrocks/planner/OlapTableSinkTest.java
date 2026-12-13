@@ -52,6 +52,7 @@ import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.lake.LakeTable;
 import com.starrocks.lake.LakeTablet;
 import com.starrocks.lake.qe.scheduler.DefaultSharedDataWorkerProvider;
+import com.starrocks.load.Load;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
@@ -2040,6 +2041,58 @@ public class OlapTableSinkTest {
         }
     }
 
+    // complete() writes the flexible partial update flag onto the thrift sink, and leaves it unset otherwise.
+    @Test
+    public void testCompleteWritesFlexiblePartialUpdateFlag(@Mocked GlobalStateMgr globalStateMgr,
+                                                            @Mocked GlobalTransactionMgr globalTransactionMgr)
+            throws StarRocksException {
+        TupleDescriptor tuple = getTuple();
+        SinglePartitionInfo partInfo = new SinglePartitionInfo();
+        partInfo.setReplicationNum(2, (short) 3);
+        MaterializedIndex index = new MaterializedIndex(2, MaterializedIndex.IndexState.NORMAL);
+        HashDistributionInfo distInfo = new HashDistributionInfo(
+                2, Lists.newArrayList(new Column("k1", IntegerType.BIGINT)));
+        Partition partition = new Partition(2, 22, "p1", index, distInfo);
+
+        new Expectations() {
+            {
+                GlobalStateMgr.getCurrentState();
+                result = globalStateMgr;
+                globalStateMgr.getGlobalTransactionMgr();
+                result = globalTransactionMgr;
+                globalTransactionMgr.reserveExplicitTransactionLayout(anyLong, anyLong, anyLong);
+                result = null;
+                globalTransactionMgr.getTransactionState(anyLong, anyLong);
+                result = new TransactionState();
+                globalStateMgr.getNodeMgr().getClusterInfo();
+                result = new SystemInfoService();
+                dstTable.getId();
+                result = 1;
+                dstTable.getPartitionInfo();
+                result = partInfo;
+                dstTable.getPartitions();
+                result = Lists.newArrayList(partition);
+                dstTable.getPartition(2L);
+                result = partition;
+                dstTable.getDefaultDistributionInfo();
+                result = distInfo;
+            }
+        };
+
+        OlapTableSink flexibleSink = new OlapTableSink(dstTable, tuple, Lists.newArrayList(2L),
+                TWriteQuorumType.MAJORITY, false, false, false);
+        flexibleSink.setFlexiblePartialUpdate(true);
+        flexibleSink.init(new TUniqueId(1, 2), 3, 4, 1000);
+        flexibleSink.complete();
+        Assertions.assertTrue(flexibleSink.toThrift().getOlap_table_sink().isFlexible_partial_update());
+
+        OlapTableSink plainSink = new OlapTableSink(dstTable, tuple, Lists.newArrayList(2L),
+                TWriteQuorumType.MAJORITY, false, false, false);
+        plainSink.init(new TUniqueId(1, 2), 3, 4, 1000);
+        plainSink.complete();
+        Assertions.assertFalse(plainSink.toThrift().getOlap_table_sink().isSetFlexible_partial_update());
+    }
+
     // Build the sink output tuple from the table schema, mirroring how
     // StreamLoadPlanner/InsertPlanner bind one materialized slot per column.
     private static TupleDescriptor buildOutputTuple(List<Column> schema) {
@@ -2597,6 +2650,155 @@ public class OlapTableSinkTest {
         int streamingWidth = Deencapsulation.invoke(sink, "writerNodeCount", new TOlapTableSink(), txnState);
         Assertions.assertEquals(OlapTableSink.NO_MULTI_NODE_WRITE, streamingWidth,
                 "a stream or routine load must stay on one node whatever the mode says");
+    }
+
+    @Test
+    public void testFlexiblePartialUpdateFlagDefaultsOffAndFollowsSetter() {
+        OlapTableSink sink = new OlapTableSink(dstTable, getTuple(), Lists.newArrayList(1L),
+                TWriteQuorumType.MAJORITY, false, false, false);
+        Assertions.assertFalse(sink.isFlexiblePartialUpdate(), "a new sink is not a flexible partial update");
+
+        sink.setFlexiblePartialUpdate(true);
+        Assertions.assertTrue(sink.isFlexiblePartialUpdate());
+
+        sink.setFlexiblePartialUpdate(false);
+        Assertions.assertFalse(sink.isFlexiblePartialUpdate());
+    }
+
+    // A PRIMARY_KEYS table with two index metas over the same schema, so the hidden column names are
+    // checked on every index column list createSchema emits, not only on the base one.
+    private static final long FLEXIBLE_BASE_INDEX_ID = 50L;
+    private static final long FLEXIBLE_OTHER_INDEX_ID = 60L;
+
+    private List<Column> flexiblePrimaryKeySchema() {
+        return Lists.newArrayList(
+                new Column("k1", IntegerType.INT, true, null, false, null, ""),
+                new Column("v1", IntegerType.INT, false, null, true, null, ""),
+                new Column("v2", IntegerType.BIGINT, false, null, true, null, ""));
+    }
+
+    private void expectFlexiblePrimaryKeySchema(List<Column> schema) {
+        MaterializedIndexMeta baseMeta = new MaterializedIndexMeta(FLEXIBLE_BASE_INDEX_ID, schema, 0, 0,
+                (short) 1, TStorageType.COLUMN, KeysType.PRIMARY_KEYS, null);
+        MaterializedIndexMeta otherMeta = new MaterializedIndexMeta(FLEXIBLE_OTHER_INDEX_ID, schema, 0, 0,
+                (short) 1, TStorageType.COLUMN, KeysType.PRIMARY_KEYS, null);
+        Map<Long, MaterializedIndexMeta> indexMetaIdToMeta = Maps.newLinkedHashMap();
+        indexMetaIdToMeta.put(FLEXIBLE_BASE_INDEX_ID, baseMeta);
+        indexMetaIdToMeta.put(FLEXIBLE_OTHER_INDEX_ID, otherMeta);
+
+        new Expectations() {
+            {
+                dstTable.getId();
+                result = 1L;
+                dstTable.getBaseIndexMetaId();
+                result = FLEXIBLE_BASE_INDEX_ID;
+                dstTable.getIndexMetaByMetaId(FLEXIBLE_BASE_INDEX_ID);
+                result = baseMeta;
+                dstTable.getIndexMetaIdToMeta();
+                result = indexMetaIdToMeta;
+                dstTable.getKeysType();
+                result = KeysType.PRIMARY_KEYS;
+                dstTable.getIndexes();
+                result = Lists.newArrayList();
+                dstTable.getBfColumnIds();
+                result = Sets.newHashSet();
+                dstTable.isRangeDistribution();
+                result = false;
+                minTimes = 0;
+            }
+        };
+    }
+
+    // The sink tuple of a primary-key load as LoadPlanner lays it out: the table's columns, then (flexible
+    // only) the hidden per-row column-set slot, then "__op" last.
+    private static TupleDescriptor buildPrimaryKeyLoadTuple(List<Column> schema, boolean flexiblePartialUpdate) {
+        List<Column> columns = Lists.newArrayList(schema);
+        if (flexiblePartialUpdate) {
+            columns.add(new Column(Load.LOAD_CSET_COLUMN, IntegerType.SMALLINT));
+        }
+        columns.add(new Column(Load.LOAD_OP_COLUMN, IntegerType.TINYINT));
+        return buildOutputTuple(columns);
+    }
+
+    @Test
+    public void testFlexiblePartialUpdateSchemaNamesCsetRightBeforeOp() {
+        List<Column> schema = flexiblePrimaryKeySchema();
+        expectFlexiblePrimaryKeySchema(schema);
+        TupleDescriptor tuple = buildPrimaryKeyLoadTuple(schema, true);
+
+        TOlapTableSchemaParam schemaParam = OlapTableSink.createSchema(1L, dstTable, tuple, null, true, true);
+
+        List<String> expected = Lists.newArrayList("k1", "v1", "v2", Load.LOAD_CSET_COLUMN, Load.LOAD_OP_COLUMN);
+        Assertions.assertEquals(2, schemaParam.getIndexes().size());
+        for (TOlapTableIndexSchema indexSchema : schemaParam.getIndexes()) {
+            Assertions.assertEquals(expected, indexSchema.getColumns(),
+                    "a flexible primary-key index lists the column-set column right before __op, which stays last");
+            // Both hidden columns are only named in the list; the column descriptors stay the table's own.
+            Assertions.assertEquals(schema.size(), indexSchema.getColumn_param().getColumns().size());
+        }
+
+        // The index column list names the hidden slots in the same order the tuple carries them.
+        List<TSlotDescriptor> slotDescs = schemaParam.getSlot_descs();
+        Assertions.assertEquals(Load.LOAD_CSET_COLUMN, slotDescs.get(slotDescs.size() - 2).getColName());
+        Assertions.assertEquals(Load.LOAD_OP_COLUMN, slotDescs.get(slotDescs.size() - 1).getColName());
+    }
+
+    @Test
+    public void testNonFlexibleSchemaKeepsOpLastWithoutCset() {
+        List<Column> schema = flexiblePrimaryKeySchema();
+        expectFlexiblePrimaryKeySchema(schema);
+        TupleDescriptor tuple = buildPrimaryKeyLoadTuple(schema, false);
+
+        TOlapTableSchemaParam explicitlyOff = OlapTableSink.createSchema(1L, dstTable, tuple, null, true, false);
+        // The 5-arg overload every non-flexible caller uses must behave exactly like flexible == false.
+        TOlapTableSchemaParam fiveArg = OlapTableSink.createSchema(1L, dstTable, tuple, null, true);
+
+        List<String> expected = Lists.newArrayList("k1", "v1", "v2", Load.LOAD_OP_COLUMN);
+        for (TOlapTableSchemaParam schemaParam : Lists.newArrayList(explicitlyOff, fiveArg)) {
+            Assertions.assertEquals(2, schemaParam.getIndexes().size());
+            for (TOlapTableIndexSchema indexSchema : schemaParam.getIndexes()) {
+                Assertions.assertEquals(expected, indexSchema.getColumns(),
+                        "a non-flexible primary-key index has no column-set column and keeps __op last");
+                Assertions.assertFalse(indexSchema.getColumns().contains(Load.LOAD_CSET_COLUMN));
+            }
+        }
+    }
+
+    /**
+     * A flexible partial update never spreads a tablet's write, independently of the streaming flag: its
+     * per-row column-set dictionary is delivered on the assumption that one node writes each tablet. The
+     * control arm (same sink, same table, same settings, flag off) does spread, so the assertion is about
+     * the flag and not some unrelated precondition.
+     */
+    @Test
+    public void testFlexiblePartialUpdateNeverSpreadsAcrossNodes(@Injectable OlapTable table) {
+        new Expectations() {
+            {
+                table.isCloudNativeTableOrMaterializedView();
+                result = true;
+                minTimes = 0;
+                table.isFileBundling();
+                result = true;
+                minTimes = 0;
+            }
+        };
+
+        TransactionState txnState = new TransactionState();
+        txnState.setUseCombinedTxnLog(true);
+
+        OlapTableSink sink = new OlapTableSink(table, getTuple(), Lists.newArrayList(1L),
+                TWriteQuorumType.MAJORITY, false, false, false);
+        sink.setMultiNodeWriteSettings(new OlapTableSink.MultiNodeWriteSettings(
+                SessionVariable.MultiNodeTabletWriteMode.FORCE, 6, 0));
+
+        int spreadWidth = Deencapsulation.invoke(sink, "writerNodeCount", new TOlapTableSink(), txnState);
+        Assertions.assertEquals(6, spreadWidth,
+                "control: a non-flexible load with every precondition met spreads to the node bound");
+
+        sink.setFlexiblePartialUpdate(true);
+        int flexibleWidth = Deencapsulation.invoke(sink, "writerNodeCount", new TOlapTableSink(), txnState);
+        Assertions.assertEquals(OlapTableSink.NO_MULTI_NODE_WRITE, flexibleWidth,
+                "a flexible partial update must stay on one node per tablet whatever the mode says");
     }
 
 }

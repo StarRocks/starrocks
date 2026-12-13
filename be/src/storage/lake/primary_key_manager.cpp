@@ -552,7 +552,12 @@ Status PrimaryKeyManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_
     bool skip_early_sst_compact = false;
     const bool is_row_mode_partial_update =
             op_write.has_txn_meta() && op_write.rewrite_segments_meta_size() > 0 && op_write.rowset().num_rows() > 0;
-    const bool use_parallel_partial_update = is_row_mode_partial_update && local_segments > 1;
+    // A flexible partial update (flexible_row) publishes its segments one by one: a segment whose rows repeat
+    // a key of an earlier segment of this load must read that segment's merged row as the current value of
+    // the columns its own rows do not declare, which only exists once the earlier segment is in the index.
+    const bool flexible_partial_update = op_write.has_txn_meta() && op_write.txn_meta().flexible_partial_update();
+    const bool use_parallel_partial_update =
+            is_row_mode_partial_update && local_segments > 1 && !flexible_partial_update;
 
     // 2. Process segments in batches. In parallel mode, each batch runs Phase 1 (parallel
     // load+rewrite) then Phase 2 (sequential _do_update), releasing upserts per batch to
@@ -1673,10 +1678,11 @@ Status PrimaryKeyManager::_do_update_with_condition(const RowsetUpdateStateParam
         // One slot per upserted chunk; each owns the compacted key bytes its deferred lookup reads,
         // so they all have to stay alive until the join below.
         std::vector<std::unique_ptr<ParallelPublishSlot>> slots;
-        // Join before unwinding: the deferred lookups point into `slots` and `upsert_ctx`, which are
-        // destroyed before `upsert_runner` on scope exit, so its own destructor would join too late.
-        // Declared last so it runs first. Covers the RETURN_IF_ERROR inside the loop.
-        DeferOp join_before_unwind([&] { (void)upsert_runner.join(); });
+        // Wait before unwinding: the deferred lookups point into `slots` and `upsert_ctx`, which are
+        // destroyed before `upsert_runner` on scope exit, so its own destructor would wait too late.
+        // Declared last so it runs first. Covers the RETURN_IF_ERROR inside the loop. wait(), not
+        // join(): this may run while unwinding, where building join()'s status could throw.
+        DeferOp wait_before_unwind([&] { upsert_runner.wait(); });
         for (const auto& result : chunk_results) {
             // pk_column is guaranteed non-null when the compare task returned OK; if any task
             // had failed we would have bailed at the RETURN_IF_ERROR(status) above the barrier.

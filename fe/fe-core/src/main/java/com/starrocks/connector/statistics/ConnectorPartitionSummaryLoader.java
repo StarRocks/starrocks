@@ -21,7 +21,6 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonParser;
 import com.starrocks.catalog.Table;
-import com.starrocks.common.Config;
 import com.starrocks.common.util.DateUtils;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SimpleExecutor;
@@ -60,42 +59,63 @@ public final class ConnectorPartitionSummaryLoader {
                String min, String max) {
     }
 
+    // The most analyzed partitions of a column whose rows and value ranges are kept; a column with more plans from the
+    // whole-table aggregate.
+    @VisibleForTesting
+    static long maxPartitions = 200_000L;
+
+    // Rows one load reads at most, over all its columns (a row per partition and column): room for two columns at
+    // the default partition limit.
+    static final long MAX_ROWS_PER_LOAD = 400_000L;
+
     /**
      * The summary of each of {@code columns} that has statistics rows; a column with more partitions than
-     * {@link Config#external_analyzed_partition_stats_max_partitions} or whose rows cannot be read is left out, and
-     * so is every column when the query fails: the aggregate alone still plans the table.
+     * {@link #maxPartitions} or whose rows cannot be read is left out: the
+     * aggregate alone still plans the table.
+     *
+     * <p>Each column is read by its own query, so one column with too many partitions costs only its own summary
+     * instead of every column of the load. The rows one load reads in total stay within {@link #MAX_ROWS_PER_LOAD}:
+     * a column that would take more than what is left is left out.
      */
-    // Rows one load reads at most (a row per partition and column).
-    static final long MAX_ROWS_PER_LOAD = 200_000L;
-
     public static Map<String, ConnectorPartitionSummary> load(ConnectContext context, Table table, String tableUUID,
                                                               List<String> columns) {
-        long maxPartitions = Config.external_analyzed_partition_stats_max_partitions;
-        if (maxPartitions <= 0 || columns.isEmpty()) {
+        return load(context, table, tableUUID, columns, MAX_ROWS_PER_LOAD);
+    }
+
+    @VisibleForTesting
+    static Map<String, ConnectorPartitionSummary> load(ConnectContext context, Table table, String tableUUID,
+                                                       List<String> columns, long maxRowsPerLoad) {
+        if (columns.isEmpty()) {
             return Map.of();
         }
-        try {
-            long limit = Math.min(maxPartitions * columns.size(), MAX_ROWS_PER_LOAD) + 1;
-            String sql = StatisticSQLBuilder.buildQueryExternalPartitionSummarySQL(tableUUID, columns, limit);
-            List<Row> rows = new ArrayList<>();
-            List<TResultBatch> batches = SimpleExecutor.getRepoExecutor().executeDQL(sql, context);
-            for (TResultBatch batch : ListUtils.emptyIfNull(batches)) {
-                for (ByteBuffer buffer : batch.getRows()) {
-                    String json = Unpooled.copiedBuffer(buffer).toString(StandardCharsets.UTF_8);
-                    JsonArray data = JsonParser.parseString(json).getAsJsonObject().get("data").getAsJsonArray();
-                    rows.add(new Row(string(data, 0), string(data, 1), number(data, 2), number(data, 3),
-                            number(data, 4), string(data, 5), string(data, 6)));
+        Map<String, ConnectorPartitionSummary> result = new HashMap<>();
+        long remainingRows = maxRowsPerLoad;
+        for (String column : columns) {
+            long columnLimit = Math.min(maxPartitions, remainingRows);
+            if (columnLimit <= 0) {
+                break;
+            }
+            try {
+                // one row past the limit tells a column that is over it from one that is exactly at it
+                String sql = StatisticSQLBuilder.buildQueryExternalPartitionSummarySQL(tableUUID, List.of(column),
+                        columnLimit + 1);
+                List<Row> rows = new ArrayList<>();
+                List<TResultBatch> batches = SimpleExecutor.getRepoExecutor().executeDQL(sql, context);
+                for (TResultBatch batch : ListUtils.emptyIfNull(batches)) {
+                    for (ByteBuffer buffer : batch.getRows()) {
+                        String json = Unpooled.copiedBuffer(buffer).toString(StandardCharsets.UTF_8);
+                        JsonArray data = JsonParser.parseString(json).getAsJsonObject().get("data").getAsJsonArray();
+                        rows.add(new Row(string(data, 0), string(data, 1), number(data, 2), number(data, 3),
+                                number(data, 4), string(data, 5), string(data, 6)));
+                    }
                 }
+                remainingRows -= rows.size();
+                result.putAll(build(table, rows, columnLimit));
+            } catch (Exception e) {
+                LOG.warn("Failed to load the per-partition statistics of {}.{}", table.getName(), column, e);
             }
-            if (rows.size() > MAX_ROWS_PER_LOAD) {
-                // the rows are materialized on the FE before any summary is built: past the cap keep none
-                return Map.of();
-            }
-            return build(table, rows, maxPartitions);
-        } catch (Exception e) {
-            LOG.warn("Failed to load the per-partition statistics of {}", table.getName(), e);
-            return Map.of();
         }
+        return result;
     }
 
     // rows come ordered by (column_name, partition_name)
@@ -123,7 +143,8 @@ public final class ConnectorPartitionSummaryLoader {
     }
 
     // null when the column's min / max cannot be compared reliably, the estimate then keeps the table-wide statistics
-    private static ConnectorPartitionSummary buildColumn(Type type, List<Row> rows) {
+    @VisibleForTesting
+    static ConnectorPartitionSummary buildColumn(Type type, List<Row> rows) {
         // a double tells wide decimals apart no better than it does big integers
         if (type.isDecimalOfAnyVersion() && type.getPrecision() > 15) {
             return null;
@@ -149,20 +170,24 @@ public final class ConnectorPartitionSummaryLoader {
             nullCounts[i] = row.nullCount();
             distinctCounts[i] = row.distinctCount();
             if (isString) {
-                // an empty bound is either an empty string value or a missing one, and the two cannot be told apart
-                if (row.rowCount() > row.nullCount()
-                        && ((row.min() == null || row.min().isEmpty()) || (row.max() == null || row.max().isEmpty()))) {
-                    return null;
-                }
-                stringMins[i] = emptyToNull(row.min());
-                stringMaxs[i] = emptyToNull(row.max());
+                // ANALYZE writes a missing bound as '' (IFNULL(MIN(..), '')). With a non-empty max, an empty min is
+                // the empty string itself, the smallest string; an empty max leaves the partition's bounds unknown
+                // (null), which keeps the partition in every estimate and out of the covered spans.
+                boolean knownBounds = row.rowCount() > row.nullCount() && row.min() != null
+                        && row.max() != null && !row.max().isEmpty();
+                stringMins[i] = knownBounds ? row.min() : null;
+                stringMaxs[i] = knownBounds ? row.max() : null;
             } else {
                 mins[i] = toDouble(type, row.min());
                 maxs[i] = toDouble(type, row.max());
             }
         }
+        long[] nameHashes = new long[n];
+        for (int i = 0; i < n; i++) {
+            nameHashes[i] = ConnectorPartitionSummary.hashPartitionName(rows.get(i).partitionName());
+        }
         return new ConnectorPartitionSummary(rowCounts, nullCounts, distinctCounts, mins, maxs, stringMins,
-                stringMaxs, hasher.hash().asLong());
+                stringMaxs, hasher.hash().asLong(), nameHashes);
     }
 
     // The same domain ColumnBasicStatsCacheLoader gives a column's min / max; NaN when absent or unreadable.
@@ -186,10 +211,6 @@ public final class ConnectorPartitionSummaryLoader {
     private static boolean hasFraction(String value) {
         int dot = value == null ? -1 : value.indexOf('.');
         return dot >= 0 && value.substring(dot + 1).chars().anyMatch(ch -> ch >= '1' && ch <= '9');
-    }
-
-    private static String emptyToNull(String value) {
-        return value == null || value.isEmpty() ? null : value;
     }
 
     private static String string(JsonArray data, int i) {

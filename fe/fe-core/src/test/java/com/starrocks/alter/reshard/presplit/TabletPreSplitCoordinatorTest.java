@@ -572,6 +572,74 @@ public class TabletPreSplitCoordinatorTest {
     }
 
     @Test
+    public void preSplitFloorIsTwiceTheSmallerOfMinSplitAndTargetSize() {
+        Config.tablet_pre_split_target_size = 0L;
+        Assertions.assertEquals(4L * DebugUtil.GIGABYTE,
+                TabletPreSplitCoordinator.preSplitFloorBytes(tableWithoutOverride()));
+
+        Config.tablet_pre_split_target_size = 512L * DebugUtil.MEGABYTE;
+        Assertions.assertEquals(DebugUtil.GIGABYTE,
+                TabletPreSplitCoordinator.preSplitFloorBytes(tableWithoutOverride()));
+
+        Assertions.assertEquals(2L * DebugUtil.GIGABYTE,
+                TabletPreSplitCoordinator.preSplitFloorBytes(tableWithTargetSize()));
+    }
+
+    @Test
+    public void preSplitFloorSaturates() {
+        Config.tablet_reshard_min_split_size = Long.MAX_VALUE;
+        Config.tablet_reshard_target_size = Long.MAX_VALUE;
+        Config.tablet_pre_split_target_size = 0L;
+        Assertions.assertEquals(Long.MAX_VALUE,
+                TabletPreSplitCoordinator.preSplitFloorBytes(tableWithoutOverride()));
+    }
+
+    @Test
+    public void aNonPositiveSizeTurnsTheFloorOff() {
+        OlapTable plain = tableWithoutOverride();
+        Config.tablet_pre_split_target_size = 0L;
+
+        Config.tablet_reshard_min_split_size = 0L;
+        assertFloorOff(plain);
+
+        Config.tablet_reshard_min_split_size = -1L;
+        assertFloorOff(plain);
+
+        Config.tablet_reshard_min_split_size = 2L * DebugUtil.GIGABYTE;
+        Config.tablet_reshard_target_size = 0L;
+        assertFloorOff(plain);
+    }
+
+    private static void assertFloorOff(OlapTable table) {
+        Assertions.assertEquals(0L, TabletPreSplitCoordinator.preSplitFloorBytes(table));
+        Assertions.assertFalse(TabletPreSplitCoordinator.skipBelowPreSplitFloor(table, 1L, "test"));
+    }
+
+    @Test
+    public void skipBelowPreSplitFloorIsStrictAndTreatsZeroAsUnknown() {
+        Config.tablet_pre_split_target_size = 0L;
+        OlapTable plain = tableWithoutOverride();
+        long floor = TabletPreSplitCoordinator.preSplitFloorBytes(plain);
+        boolean savedHasInit = MetricRepo.hasInit;
+        MetricRepo.hasInit = true;
+        PreSplitProfile profile = new PreSplitProfile();
+        try (PreSplitProfile.Scope ignored = PreSplitProfile.startAttempt(profile, LoadKind.INSERT_FROM_FILES)) {
+            long baseline = MetricRepo.COUNTER_TABLET_PRE_SPLIT_ELIGIBILITY_SKIPPED
+                    .getMetric("input_too_small").getValue();
+
+            Assertions.assertTrue(TabletPreSplitCoordinator.skipBelowPreSplitFloor(plain, floor - 1, "test"));
+            Assertions.assertFalse(TabletPreSplitCoordinator.skipBelowPreSplitFloor(plain, floor, "test"));
+            Assertions.assertFalse(TabletPreSplitCoordinator.skipBelowPreSplitFloor(plain, 0L, "test"));
+
+            Assertions.assertEquals(baseline + 1L, MetricRepo.COUNTER_TABLET_PRE_SPLIT_ELIGIBILITY_SKIPPED
+                    .getMetric("input_too_small").getValue().longValue());
+            Assertions.assertEquals("SKIPPED: INPUT_TOO_SMALL", profile.toRuntimeProfile().getInfoString("Outcomes"));
+        } finally {
+            MetricRepo.hasInit = savedHasInit;
+        }
+    }
+
+    @Test
     public void testPreSplitPrefersTableTarget() {
         OlapTable overriding = tableWithTargetSize();
         OlapTable plain = tableWithoutOverride();
@@ -1000,6 +1068,37 @@ public class TabletPreSplitCoordinatorTest {
             Assertions.assertEquals(samplerFailedBaseline,
                     MetricRepo.COUNTER_TABLET_PRE_SPLIT_SAMPLER_FAILED.getMetric(label).getValue().longValue(),
                     "derived admission rejection must not bump the sampler-failed family");
+        });
+    }
+
+    @Test
+    public void testUnsupportedSourceIsRecordedInTheEligibilityFamily() {
+        withCoordinatorMetricsWired(ignoredHardCapCounter -> {
+            String label = SkipReason.UNSUPPORTED_LOAD_SOURCE.name().toLowerCase();
+            long eligibilityBaseline = MetricRepo.COUNTER_TABLET_PRE_SPLIT_ELIGIBILITY_SKIPPED
+                    .getMetric(label).getValue();
+            String failedLabel = SkipReason.SAMPLE_FAILED.name().toLowerCase();
+            long sampleFailedBaseline = MetricRepo.COUNTER_TABLET_PRE_SPLIT_SAMPLER_FAILED
+                    .getMetric(failedLabel).getValue();
+
+            FakePipeline pipeline = new FakePipeline();
+            pipeline.preSubmitThrow =
+                    new PreSplitSourceUnsupportedException(SkipReason.UNSUPPORTED_LOAD_SOURCE, "broker-backed");
+            PreSplitOutcome outcome;
+            try {
+                outcome = invokeRunPreSplit(pipeline);
+            } catch (PreSplitPostSubmitTimeoutException impossible) {
+                throw new AssertionError("post-submit timeout cannot fire before submit", impossible);
+            }
+
+            assertSkipped(outcome, SkipReason.UNSUPPORTED_LOAD_SOURCE);
+            Assertions.assertEquals(eligibilityBaseline + 1L,
+                    MetricRepo.COUNTER_TABLET_PRE_SPLIT_ELIGIBILITY_SKIPPED.getMetric(label).getValue().longValue(),
+                    "an unsupported source belongs to the eligibility family");
+            Assertions.assertEquals(sampleFailedBaseline,
+                    MetricRepo.COUNTER_TABLET_PRE_SPLIT_SAMPLER_FAILED.getMetric(failedLabel).getValue().longValue(),
+                    "an unsupported source is not a sampler failure");
+            Assertions.assertEquals(0, pipeline.submitCalls);
         });
     }
 

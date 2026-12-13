@@ -328,10 +328,15 @@ StatusOr<bool> AsyncCompactCB::wait_for(int timeout_ms) {
         return true;
     }
     bool succ = true;
+    // Aborted when a shutdown dropped tasks. The status their cancellation sets and the counts below already catch
+    // those tasks with more precise messages, so this only takes effect if they do not.
+    Status dropped;
     if (timeout_ms < 0) {
-        _thread_pool_token->wait();
+        dropped = _thread_pool_token->wait();
     } else {
-        succ = _thread_pool_token->wait_for(MonoDelta::FromMilliseconds(timeout_ms));
+        auto waited = _thread_pool_token->wait_for(MonoDelta::FromMilliseconds(timeout_ms));
+        succ = waited.idle;
+        dropped = std::move(waited.status);
     }
     if (succ) {
         ADOPT_TRACE(_trace_guard.get());
@@ -351,6 +356,7 @@ StatusOr<bool> AsyncCompactCB::wait_for(int timeout_ms) {
                                             "down",
                                             _num_submitted - _num_done, _num_submitted)));
             }
+            _status.update(dropped);
             status = _status;
         }
         RETURN_IF_ERROR(status);

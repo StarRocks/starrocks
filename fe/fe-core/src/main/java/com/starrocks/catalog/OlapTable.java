@@ -2120,6 +2120,9 @@ public class OlapTable extends Table {
 
         lastSchemaUpdateTime = new AtomicLong(-1);
 
+        relatedMaterializedViews = relatedMaterializedViews == null
+                ? Sets.newConcurrentHashSet() : Sets.newConcurrentHashSet(relatedMaterializedViews);
+
         // Keep the FE metadata of shared-data primary-key tables on the cloud-native persistent
         // index after an image load (mirrors the BE normalization). See the method for details.
         normalizeCloudNativePersistentIndex();
@@ -3366,6 +3369,23 @@ public class OlapTable extends Table {
                             indexMeta.getIndexMetaId(), getName(), e);
                 }
             }
+        }
+    }
+
+    public void analyzeRollupIndexMetasBestEffort() {
+        indexMetaIdToMeta.values().forEach(this::analyzeRollupIndexMetaBestEffort);
+    }
+
+    /** Recover a journaled rollup without preventing replay of the remaining metadata. */
+    public void analyzeRollupIndexMetaBestEffort(MaterializedIndexMeta indexMeta) {
+        if (indexMeta.getIndexMetaId() == baseIndexMetaId) {
+            return;
+        }
+        try {
+            analyzeRollupIndexMeta(indexMeta);
+        } catch (Exception e) {
+            LOG.warn("Analyze rollup index meta failed, index id: {}, table:{}",
+                    indexMeta.getIndexMetaId(), getName(), e);
         }
     }
 

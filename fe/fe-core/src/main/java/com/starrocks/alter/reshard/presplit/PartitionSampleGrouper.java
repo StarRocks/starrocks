@@ -199,10 +199,13 @@ public final class PartitionSampleGrouper {
         boolean manualRange = isManualRangePartitioned(table);
         Map<String, String> scopedCatalogNames = new LinkedHashMap<>();
         List<MergedGroup> mergedGroups;
+        // The partition ranges, by lower bound, that take in the input-size tuples no sampled row carries.
+        TreeMap<PartitionKey, Entry<String, Range<PartitionKey>>> attributionRanges;
         if (manualRange) {
             // Every partition a manual target can write already exists; resolve against those
             // ranges only, so a sampled value outside all of them never becomes a new partition.
-            mergedGroups = groupByExistingRange(table, dbId, rawGroups.values(), partitionColumns, partitionScope);
+            attributionRanges = existingRanges(table, dbId, partitionScope);
+            mergedGroups = groupByExistingRange(attributionRanges, rawGroups.values(), partitionColumns);
             if (mergedGroups.isEmpty()) {
                 PreSplitMetrics.recordEligibilitySkip(SkipReason.GROUPER_EMPTY);
                 return Collections.emptyList();
@@ -271,13 +274,15 @@ public final class PartitionSampleGrouper {
             } else {
                 mergedGroups = new ArrayList<>(byPartitionName.values());
             }
+            attributionRanges = analyzedRanges(mergedGroups, partitionColumns);
         }
 
         // Cap phase (no lock): rank merged groups heaviest-first and trim to the
         // per-load cap BEFORE the catalog lock so both analyzer (already done) and
         // catalog work are bounded for high-cardinality loads.
         // Heaviest means the most input bytes when the sample knows them exactly, else the most sampled rows.
-        Map<MergedGroup, Long> exactBytes = exactPartitionBytes(samples, mergedGroups, formatters, table);
+        Map<MergedGroup, Long> exactBytes =
+                exactPartitionBytes(samples, mergedGroups, formatters, table, attributionRanges, partitionColumns);
         mergedGroups.sort(exactBytes == null
                 ? (left, right) -> Integer.compare(right.rows.size(), left.rows.size())
                 : (left, right) -> Long.compare(exactBytes.get(right), exactBytes.get(left)));
@@ -424,7 +429,7 @@ public final class PartitionSampleGrouper {
             PartitionKey upper = PartitionKey.createPartitionKey(keyDesc.getUpperValues(), partitionColumns);
             return Range.closedOpen(lower, upper);
         } catch (Throwable invalidRange) {
-            LOG.debug("Pre-split: cannot resolve analyzed range for explicit partition {}: {}",
+            LOG.debug("Pre-split: cannot resolve analyzed range for partition {}: {}",
                     desc.getPartitionName(), invalidRange.getMessage());
             return null;
         }
@@ -487,11 +492,41 @@ public final class PartitionSampleGrouper {
      * what the load itself would refuse to do.
      */
     private static List<MergedGroup> groupByExistingRange(
-            OlapTable table, long dbId, Collection<RawGroup> rawGroups, List<Column> partitionColumns,
-            PreSplitPartitionScope partitionScope) {
+            TreeMap<PartitionKey, Entry<String, Range<PartitionKey>>> rangesByLowerBound,
+            Collection<RawGroup> rawGroups, List<Column> partitionColumns) {
+        Map<String, MergedGroup> byPartitionName = new LinkedHashMap<>();
+        for (RawGroup rawGroup : rawGroups) {
+            String partitionName;
+            try {
+                partitionName = containingRangePartition(rangesByLowerBound, rawGroup.formattedValues, partitionColumns);
+            } catch (AnalysisException | RuntimeException invalidKey) {
+                LOG.debug("Pre-split: cannot build partition key from {}: {}",
+                        rawGroup.formattedValues, invalidKey.getMessage());
+                PreSplitMetrics.recordEligibilitySkip(SkipReason.INVALID_PARTITION_VALUE);
+                continue;
+            }
+            if (partitionName == null) {
+                PreSplitMetrics.recordEligibilitySkip(SkipReason.NO_MATCHING_PARTITION);
+                continue;
+            }
+            MergedGroup merged = byPartitionName.get(partitionName);
+            if (merged == null) {
+                merged = new MergedGroup(partitionName, rawGroup.formattedValues, null);
+                byPartitionName.put(partitionName, merged);
+            }
+            merged.rows.addAll(rawGroup.rows);
+        }
+        return new ArrayList<>(byPartitionName.values());
+    }
+
+    /**
+     * The ranges of the existing partitions a load into a manual target may write, by lower bound. Declared ranges
+     * of one partition set never overlap, so the partition that can contain a key is the one with the greatest
+     * lower bound not above it.
+     */
+    private static TreeMap<PartitionKey, Entry<String, Range<PartitionKey>>> existingRanges(
+            OlapTable table, long dbId, PreSplitPartitionScope partitionScope) {
         RangePartitionInfo rangePartitionInfo = (RangePartitionInfo) table.getPartitionInfo();
-        // Declared ranges of one partition set never overlap, so the partition that can contain a key
-        // is the one with the greatest lower bound not above it.
         TreeMap<PartitionKey, Entry<String, Range<PartitionKey>>> rangesByLowerBound = new TreeMap<>();
         try (AutoCloseableLock ignored = new AutoCloseableLock(
                 new Locker(), dbId, Lists.newArrayList(table.getId()), LockType.READ)) {
@@ -502,36 +537,36 @@ public final class PartitionSampleGrouper {
                 }
             }
         }
+        return rangesByLowerBound;
+    }
 
-        Map<String, MergedGroup> byPartitionName = new LinkedHashMap<>();
-        for (RawGroup rawGroup : rawGroups) {
-            PartitionKey key;
-            try {
-                List<PartitionValue> values = new ArrayList<>(rawGroup.formattedValues.size());
-                for (String formattedValue : rawGroup.formattedValues) {
-                    values.add(new PartitionValue(formattedValue));
-                }
-                key = PartitionKey.createPartitionKey(values, partitionColumns);
-            } catch (AnalysisException | RuntimeException invalidKey) {
-                LOG.debug("Pre-split: cannot build partition key from {}: {}",
-                        rawGroup.formattedValues, invalidKey.getMessage());
-                PreSplitMetrics.recordEligibilitySkip(SkipReason.INVALID_PARTITION_VALUE);
-                continue;
+    /**
+     * The range each group's analyzed clause declares, by lower bound. A clause that declares no single fixed
+     * range, such as a list partition's, adds none.
+     */
+    private static TreeMap<PartitionKey, Entry<String, Range<PartitionKey>>> analyzedRanges(
+            List<MergedGroup> groups, List<Column> partitionColumns) {
+        TreeMap<PartitionKey, Entry<String, Range<PartitionKey>>> rangesByLowerBound = new TreeMap<>();
+        for (MergedGroup group : groups) {
+            Range<PartitionKey> range = rangeFromAnalyzedClause(group.clause, partitionColumns);
+            if (range != null) {
+                rangesByLowerBound.put(range.lowerEndpoint(), Map.entry(group.partitionName, range));
             }
-            Entry<PartitionKey, Entry<String, Range<PartitionKey>>> floor = rangesByLowerBound.floorEntry(key);
-            if (floor == null || !floor.getValue().getValue().contains(key)) {
-                PreSplitMetrics.recordEligibilitySkip(SkipReason.NO_MATCHING_PARTITION);
-                continue;
-            }
-            String partitionName = floor.getValue().getKey();
-            MergedGroup merged = byPartitionName.get(partitionName);
-            if (merged == null) {
-                merged = new MergedGroup(partitionName, rawGroup.formattedValues, null);
-                byPartitionName.put(partitionName, merged);
-            }
-            merged.rows.addAll(rawGroup.rows);
         }
-        return new ArrayList<>(byPartitionName.values());
+        return rangesByLowerBound;
+    }
+
+    /** The partition whose range contains {@code formattedValues}, or null when none does. */
+    private static String containingRangePartition(
+            TreeMap<PartitionKey, Entry<String, Range<PartitionKey>>> rangesByLowerBound,
+            List<String> formattedValues, List<Column> partitionColumns) throws AnalysisException {
+        List<PartitionValue> values = new ArrayList<>(formattedValues.size());
+        for (String formattedValue : formattedValues) {
+            values.add(new PartitionValue(formattedValue));
+        }
+        PartitionKey key = PartitionKey.createPartitionKey(values, partitionColumns);
+        Entry<PartitionKey, Entry<String, Range<PartitionKey>>> floor = rangesByLowerBound.floorEntry(key);
+        return floor == null || !floor.getValue().getValue().contains(key) ? null : floor.getValue().getKey();
     }
 
     /**
@@ -547,15 +582,23 @@ public final class PartitionSampleGrouper {
     }
 
     /**
-     * Each group's exact input bytes when the sample carries them per partition-source tuple
+     * Each group's input bytes when the sample carries them per partition-source tuple
      * ({@link Estimates#partitionSourceBytes}), or {@code null} when it does not or a sampled tuple has no
      * entry. The data tier carries them when it scanned a subset of the files and read the partition
      * source from each file's path: every file's partition is then known, while the sample's share of rows
      * per partition is skewed by the per-partition file quotas. A group's bytes are the sum over the
      * distinct tuples of its rows, so a partition that several path values map into counts all of them.
+     * A tuple that no sampled row carries, such as a path value whose files the file cap left unscanned, adds
+     * to the group whose range in {@code attributionRanges} contains it, if any. Only range containment
+     * attributes such a tuple, never under list partitioning, where a distinct value is its own partition;
+     * it creates no group, so the groups' bytes can sum to less than the sample's total estimate. The bytes
+     * are exact for an unfiltered sample and the filtered estimate for a sample of the rows that pass the
+     * load's filter.
      */
     private static Map<MergedGroup, Long> exactPartitionBytes(
-            SampleSet samples, List<MergedGroup> groups, PartitionValueFormatter[] formatters, OlapTable table) {
+            SampleSet samples, List<MergedGroup> groups, PartitionValueFormatter[] formatters, OlapTable table,
+            TreeMap<PartitionKey, Entry<String, Range<PartitionKey>>> attributionRanges,
+            List<Column> partitionColumns) {
         List<Estimates.PartitionSourceBytes> partitionSourceBytes = samples.getEstimates().partitionSourceBytes();
         if (partitionSourceBytes.isEmpty()) {
             return null;
@@ -567,24 +610,42 @@ public final class PartitionSampleGrouper {
                 bytesByTuple.merge(formatted, entry.bytes(), Long::sum);
             }
         }
-        Map<MergedGroup, Long> bytesByGroup = new HashMap<>();
+        Map<MergedGroup, Set<List<String>>> tuplesByGroup = new HashMap<>();
+        Map<String, MergedGroup> groupByPartitionName = new HashMap<>();
+        Set<List<String>> sampledTuples = new HashSet<>();
         for (MergedGroup group : groups) {
             Set<List<String>> tuples = new HashSet<>();
             for (SampleRow row : group.rows) {
-                tuples.add(formatPartitionTuple(row.partitionSourceTuple(), formatters));
-            }
-            long bytes = 0L;
-            for (List<String> tuple : tuples) {
-                Long tupleBytes = bytesByTuple.get(tuple);
-                if (tupleBytes == null) {
+                List<String> tuple = formatPartitionTuple(row.partitionSourceTuple(), formatters);
+                if (!bytesByTuple.containsKey(tuple)) {
                     LOG.info("Pre-split: a sampled partition value of table {} has no exact input size; "
                             + "sizing every partition from its share of the sample", table.getName());
                     return null;
                 }
-                bytes += tupleBytes;
+                tuples.add(tuple);
             }
-            bytesByGroup.put(group, bytes);
+            tuplesByGroup.put(group, tuples);
+            groupByPartitionName.put(group.partitionName, group);
+            sampledTuples.addAll(tuples);
         }
+        for (List<String> tuple : bytesByTuple.keySet()) {
+            if (sampledTuples.contains(tuple)) {
+                continue;
+            }
+            String partitionName;
+            try {
+                partitionName = containingRangePartition(attributionRanges, tuple, partitionColumns);
+            } catch (AnalysisException | RuntimeException invalidKey) {
+                continue;
+            }
+            MergedGroup group = partitionName == null ? null : groupByPartitionName.get(partitionName);
+            if (group != null) {
+                tuplesByGroup.get(group).add(tuple);
+            }
+        }
+        Map<MergedGroup, Long> bytesByGroup = new HashMap<>();
+        tuplesByGroup.forEach((group, tuples) ->
+                bytesByGroup.put(group, tuples.stream().mapToLong(bytesByTuple::get).sum()));
         return bytesByGroup;
     }
 
