@@ -283,12 +283,7 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         DeltaLakeFileStats stats = null;
         // the iterator stops at the deadline itself: it may read many files before it returns one that matches
         try (CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> iterator =
-<<<<<<< HEAD
-                buildFileScanTaskIterator(table, predicate, enableCollectColumnStats, deadline)) {
-=======
-                buildFileScanTaskIterator(table, DeltaScanContext.of(table), predicate, enableCollectColumnStats,
-                        deadline, false)) {
->>>>>>> 81860be341e... [Enhancement][RB-1306] Prune Delta Lake and Iceberg files by partition-only expressions the native converter drops (#73677)
+                buildFileScanTaskIterator(table, predicate, enableCollectColumnStats, deadline, false)) {
             while (iterator.hasNext()) {
                 Pair<FileScanTask, DeltaLakeAddFileStatsSerDe> pair = iterator.next();
                 stats = statisticProvider.accumulate(stats, table, pair.first, pair.second,
@@ -309,17 +304,9 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         }
     }
 
-<<<<<<< HEAD
     CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> buildFileScanTaskIterator(
             Table table, ScalarOperator operator, boolean enableCollectColumnStats) {
-        return buildFileScanTaskIterator(table, operator, enableCollectColumnStats, ScanStatsDeadline.NONE);
-=======
-    // With the snapshot and engine passed explicitly, for a connector whose engine is not reachable through the Table.
-    protected CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> buildFileScanTaskIterator(
-            Table table, DeltaScanContext context, ScalarOperator operator, boolean enableCollectColumnStats) {
-        return buildFileScanTaskIterator(table, context, operator, enableCollectColumnStats, ScanStatsDeadline.NONE,
-                true);
->>>>>>> 81860be341e... [Enhancement][RB-1306] Prune Delta Lake and Iceberg files by partition-only expressions the native converter drops (#73677)
+        return buildFileScanTaskIterator(table, operator, enableCollectColumnStats, ScanStatsDeadline.NONE, true);
     }
 
     // `deadline`: checked before each batch and each file read, past it the iterator throws DeadlinePassed.
@@ -327,12 +314,8 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
     // (ExternalScanPredicates.splitPartitionResidual). The scan does; the statistics do not, so their row count still
     // includes those rows, which the optimizer then estimates the conjuncts over (DeltaLakeAppliedConjunctResolver).
     private CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> buildFileScanTaskIterator(
-<<<<<<< HEAD
-            Table table, ScalarOperator operator, boolean enableCollectColumnStats, ScanStatsDeadline deadline) {
-=======
-            Table table, DeltaScanContext context, ScalarOperator operator, boolean enableCollectColumnStats,
-            ScanStatsDeadline deadline, boolean partitionExpressionResidual) {
->>>>>>> 81860be341e... [Enhancement][RB-1306] Prune Delta Lake and Iceberg files by partition-only expressions the native converter drops (#73677)
+            Table table, ScalarOperator operator, boolean enableCollectColumnStats, ScanStatsDeadline deadline,
+            boolean partitionExpressionResidual) {
         DeltaLakeTable deltaLakeTable = (DeltaLakeTable) table;
         Metadata metadata = deltaLakeTable.getDeltaMetadata();
         DeltaLakeEngine engine = (DeltaLakeEngine) deltaLakeTable.getDeltaEngine();
