@@ -566,9 +566,6 @@ Status IcebergTableSinkPipelineBuilder::create_row_delta_sink_context(
         if (!op_code_expr.nodes.front().__isset.slot_ref) {
             return Status::InternalError("Iceberg row delta op column expression slot_ref is not set");
         }
-        if (!op_code_expr.nodes.front().slot_ref.__isset.slot_id) {
-            return Status::InternalError("Iceberg row delta op column expression slot_id is not set");
-        }
         op_code_slot_id = op_code_expr.nodes.front().slot_ref.slot_id;
 
         const auto* op_code_slot = slots.back();
