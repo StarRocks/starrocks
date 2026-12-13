@@ -541,6 +541,15 @@ void HiveDataSource::_init_tuples_and_slots(RuntimeState* state) {
     if (!_scan_range.delete_files.empty()) {
         _scanner_ctx.options.use_min_max_opt = false;
     }
+
+    // The count and min/max short circuits answer from file metadata without running the scanner, so only the
+    // conjuncts applied per scan range in _init_partition_values()/_init_extended_values() take effect. A conjunct
+    // left for the scanner (e.g. one over two Iceberg identity partition columns, p1 + p2 = 3) would be dropped
+    // and every kept file counted whole, so read the rows instead.
+    if (!_scanner_ctx.conjuncts.scanner_ctxs.empty()) {
+        _scanner_ctx.options.use_count_opt = false;
+        _scanner_ctx.options.use_min_max_opt = false;
+    }
 }
 
 Status HiveDataSource::_decompose_conjunct_ctxs(RuntimeState* state) {

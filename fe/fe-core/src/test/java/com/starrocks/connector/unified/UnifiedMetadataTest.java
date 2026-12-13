@@ -49,6 +49,8 @@ import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Expectations;
 import mockit.Mocked;
+import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.FileContent;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -57,6 +59,7 @@ import org.wildfly.common.Assert;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 import static com.starrocks.catalog.Table.TableType.DELTALAKE;
 import static com.starrocks.catalog.Table.TableType.HIVE;
@@ -582,5 +585,26 @@ public class UnifiedMetadataTest {
         };
 
         assertEquals(expected, unifiedMetadata.getVersionCommitTimeMillis("test_db", icebergTable, 42L));
+    }
+
+    @Test
+    public void testGetDeleteFilesRoutesToIcebergConnector(@Mocked IcebergTable icebergTable,
+                                                          @Mocked DeleteFile deleteFile) {
+        Set<DeleteFile> expected = Set.of(deleteFile);
+        new Expectations() {
+            {
+                icebergTable.getType();
+                result = ICEBERG;
+                minTimes = 1;
+            }
+            {
+                icebergMetadata.getDeleteFiles(icebergTable, 42L, null, FileContent.EQUALITY_DELETES);
+                result = expected;
+                times = 1;
+            }
+        };
+
+        // Through the catalog wrapper, as MetadataMgr reaches it when planning equality deletes.
+        assertEquals(expected, unifiedMetadata.getDeleteFiles(icebergTable, 42L, null, FileContent.EQUALITY_DELETES));
     }
 }
