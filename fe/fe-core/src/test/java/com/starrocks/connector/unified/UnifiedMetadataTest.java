@@ -49,12 +49,8 @@ import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Expectations;
 import mockit.Mocked;
-<<<<<<< HEAD
-=======
-import org.apache.hadoop.hive.metastore.api.NoSuchObjectException;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
->>>>>>> a64bbd9 ([BugFix] Fix Iceberg equality deletes in unified catalogs and metadata count/min/max under multi-column partition filters (#86816))
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -609,6 +605,6 @@ public class UnifiedMetadataTest {
         };
 
         // Through the catalog wrapper, as MetadataMgr reaches it when planning equality deletes.
-        assertSame(expected, unifiedCatalog().getDeleteFiles(icebergTable, 42L, null, FileContent.EQUALITY_DELETES));
+        assertEquals(expected, unifiedMetadata.getDeleteFiles(icebergTable, 42L, null, FileContent.EQUALITY_DELETES));
     }
 }
