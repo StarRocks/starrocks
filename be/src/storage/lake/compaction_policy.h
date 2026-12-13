@@ -59,6 +59,16 @@ public:
                                                 bool force_base_compaction, bool is_unshare = false,
                                                 bool allow_base_compaction = true);
 
+    // The pick of this policy's kind among the rowsets of its tablet from position |first| on, as if the tablet held
+    // only those. Autonomous compaction uses it to compact the rowsets after those an unpublished result or a running
+    // task holds. Never a base compaction. The returned rowsets belong to this policy's metadata: Rowset::index() is
+    // their position in the whole tablet, which compaction readers key delete predicates by.
+    StatusOr<std::vector<RowsetPtr>> pick_rowsets_from(int first);
+
+    // A policy of the same kind on |tablet_metadata|, which holds the newest rowsets of this policy's tablet; it never
+    // picks a base compaction, the first rowset it sees not being the first rowset of the tablet.
+    virtual StatusOr<CompactionPolicyPtr> create_for(std::shared_ptr<const TabletMetadataPB> tablet_metadata) const;
+
     // Whether a compaction asked for with `is_unshare` runs as UNSHARE on this tablet. ALTER TABLE ... COMPACT asks
     // every tablet of a range primary-key partition for UNSHARE together with a forced base compaction, and a tablet
     // that holds nothing an UNSHARE would rewrite runs that manual compaction instead. A split's own UNSHARE does not

@@ -272,6 +272,9 @@ struct CompactionTaskContext : public butil::LinkNode<CompactionTaskContext> {
     // (all candidate rowsets are already in-flight or held by a pending result).
     // do_compaction treats this as a benign no-op rather than a compaction error.
     bool autonomous_nothing_to_do = false;
+    // Autonomous compaction: the inputs were picked among the rowsets after those an unpublished result or a
+    // running task holds, not from the whole tablet, so the task is never a base compaction.
+    bool autonomous_tail_pick = false;
 
     void reset_attempt_stats();
     void publish_stats_snapshot();

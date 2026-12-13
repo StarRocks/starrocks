@@ -14,6 +14,8 @@
 
 #include "storage/lake/compaction_policy.h"
 
+#include <fmt/format.h>
+
 #include <algorithm>
 #include <ctime>
 #include <unordered_map>
@@ -709,6 +711,39 @@ StatusOr<CompactionPolicyPtr> CompactionPolicy::create(TabletManager* tablet_mgr
         return std::make_shared<BaseAndCumulativeCompactionPolicy>(tablet_mgr, std::move(tablet_metadata),
                                                                    force_base_compaction, allow_base_compaction);
     }
+}
+
+StatusOr<CompactionPolicyPtr> CompactionPolicy::create_for(
+        std::shared_ptr<const TabletMetadataPB> tablet_metadata) const {
+    return create(_tablet_mgr, std::move(tablet_metadata), /*force_base_compaction=*/false, /*is_unshare=*/false,
+                  /*allow_base_compaction=*/false);
+}
+
+StatusOr<std::vector<RowsetPtr>> CompactionPolicy::pick_rowsets_from(int first) {
+    if (first <= 0 || first >= _tablet_metadata->rowsets_size()) {
+        return Status::InvalidArgument(
+                fmt::format("pick from rowset {} of {}", first, _tablet_metadata->rowsets_size()));
+    }
+    auto tail = std::make_shared<TabletMetadataPB>(*_tablet_metadata);
+    tail->mutable_rowsets()->DeleteSubrange(0, first);
+    ASSIGN_OR_RETURN(auto tail_policy, create_for(std::move(tail)));
+    ASSIGN_OR_RETURN(auto tail_rowsets, tail_policy->pick_rowsets());
+    // A rowset of the tail is numbered from the tail's start. Rebuild it on the whole tablet: a compaction reader keys
+    // the delete predicates by the position in the tablet, and a rowset numbered from the tail would be read with
+    // every delete predicate of the rowsets before it.
+    std::vector<RowsetPtr> rowsets;
+    rowsets.reserve(tail_rowsets.size());
+    for (const auto& r : tail_rowsets) {
+        const int index = first + r->index();
+        if (r->is_segment_range_mode() || index >= _tablet_metadata->rowsets_size() ||
+            _tablet_metadata->rowsets(index).id() != r->id()) {
+            return Status::InternalError(
+                    fmt::format("rowset {} picked from position {} does not map to the tablet", r->id(), first));
+        }
+        rowsets.push_back(std::make_shared<Rowset>(_tablet_mgr, _tablet_metadata, index,
+                                                   r->partial_segments_compaction() ? r->num_segments() : 0));
+    }
+    return rowsets;
 }
 
 StatusOr<bool> CompactionPolicy::runs_as_unshare(const TabletMetadataPB& metadata, bool is_unshare,

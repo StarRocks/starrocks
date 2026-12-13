@@ -2071,7 +2071,8 @@ StatusOr<CompactionTaskPtr> TabletManager::compact(CompactionTaskContext* contex
     } else {
         ASSIGN_OR_RETURN(input_rowsets, compaction_policy->pick_rowsets());
     }
-    context->is_base_compaction = compaction_policy->picked_base_compaction();
+    // Inputs picked after the rowsets held by other tasks and results never include the first rowset of the tablet.
+    context->is_base_compaction = !context->autonomous_tail_pick && compaction_policy->picked_base_compaction();
     return compact(context, std::move(input_rowsets));
 }
 

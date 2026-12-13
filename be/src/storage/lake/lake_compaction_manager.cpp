@@ -185,46 +185,72 @@ StatusOr<std::vector<RowsetPtr>> LakeCompactionManager::pick_and_reserve_inputs(
     // block all-or-nothing below.
     ASSIGN_OR_RETURN(auto picked, policy->pick_rowsets());
 
+    // The rowset ids that are off-limits: those held by an in-flight task on this tablet (running_inputs) plus those
+    // held by a not-yet-published local result (excluded_inputs). This is THE invariant that prevents the same rowsets
+    // from being compacted twice between an autonomous EXECUTE and the eventual FE COLLECT_AND_PUBLISH. Read them
+    // under _mu: a task records its result before notify_task_finished releases its reservation under _mu, so every
+    // rowset of a finishing task is in one of the two sets.
+    auto held_inputs_locked = [&]() {
+        std::unordered_set<uint32_t> held;
+        if (_result_mgr != nullptr) {
+            held = _result_mgr->excluded_inputs(tablet_id, metadata);
+        }
+        auto it = _running_inputs.find(tablet_id);
+        if (it != _running_inputs.end()) {
+            held.insert(it->second.begin(), it->second.end());
+        }
+        return held;
+    };
+    // All-or-nothing: if ANY rowset of the block is held, another task is (or will be) compacting an overlapping
+    // range, so the block is not reserved; this keeps input sets disjoint AND each block adjacent.
     std::vector<RowsetPtr> reserved;
+    auto reserve_if_free_locked = [&](const std::vector<RowsetPtr>& block, const std::unordered_set<uint32_t>& held) {
+        if (block.empty()) return;
+        for (auto& r : block) {
+            if (held.count(r->id()) > 0) return;
+        }
+        auto& running = _running_inputs[tablet_id];
+        for (auto& r : block) {
+            running.insert(r->id());
+            reserved.push_back(r);
+        }
+    };
+
+    std::unordered_set<uint32_t> held;
     {
         std::lock_guard<std::mutex> guard(_mu);
-        auto& running = _running_inputs[tablet_id];
         // A memory-limit retry runs the same context again without finish_task: give back what its earlier
         // attempt reserved, or the retry conflicts with that reservation and leaves it held forever.
-        for (uint32_t rid : context->autonomous_reserved_inputs) {
-            auto it = running.find(rid);
-            if (it != running.end()) running.erase(it);
+        auto it = _running_inputs.find(tablet_id);
+        if (it != _running_inputs.end()) {
+            for (uint32_t rid : context->autonomous_reserved_inputs) {
+                auto rit = it->second.find(rid);
+                if (rit != it->second.end()) it->second.erase(rit);
+            }
+            if (it->second.empty()) _running_inputs.erase(it);
         }
         context->autonomous_reserved_inputs.clear();
-        // The rowset ids that are off-limits: those held by an in-flight task on this tablet (running_inputs)
-        // plus those held by a not-yet-published local result (excluded_inputs). This is THE invariant that
-        // prevents the same rowsets from being compacted twice between an autonomous EXECUTE and the eventual
-        // FE COLLECT_AND_PUBLISH. Read them under _mu: a task records its result before notify_task_finished
-        // releases its reservation under _mu, so every rowset of a finishing task is in one of the two sets.
-        std::unordered_set<uint32_t> excluded;
-        if (_result_mgr != nullptr) {
-            excluded = _result_mgr->excluded_inputs(tablet_id, metadata);
+        held = held_inputs_locked();
+        reserve_if_free_locked(picked, held);
+    }
+
+    // The natural pick overlaps rowsets that a running task or an unpublished result holds. A result is held until
+    // the next publish of its partition, at least lake_compaction_interval_ms_on_success later, while loads keep
+    // adding rowsets behind it; waiting for that publish leaves the tablet uncompacted for a whole publish interval.
+    // Pick again among the rowsets after the last held one: loads append rowsets, so these are adjacent in the tablet,
+    // as the apply path requires, and no other task or result holds any of them.
+    context->autonomous_tail_pick = false;
+    if (reserved.empty() && !picked.empty() && !held.empty()) {
+        int first = 0;
+        for (int i = 0; i < metadata.rowsets_size(); i++) {
+            if (held.count(metadata.rowsets(i).id()) > 0) first = i + 1;
         }
-        // All-or-nothing: if ANY rowset in the picked block is already in-flight or
-        // pending, another task is (or will be) compacting an overlapping range —
-        // skip this round to keep input sets disjoint AND each block adjacent.
-        bool conflict = picked.empty();
-        for (auto& r : picked) {
-            uint32_t rid = r->id();
-            if (running.count(rid) > 0 || excluded.count(rid) > 0) {
-                conflict = true;
-                break;
-            }
-        }
-        if (!conflict) {
-            reserved.reserve(picked.size());
-            for (auto& r : picked) {
-                running.insert(r->id());
-                reserved.push_back(r);
-            }
-        }
-        if (running.empty()) {
-            _running_inputs.erase(tablet_id);
+        if (first > 0 && metadata.rowsets_size() - first >= 2) {
+            ASSIGN_OR_RETURN(auto tail_picked, policy->pick_rowsets_from(first));
+            std::lock_guard<std::mutex> guard(_mu);
+            // Another task may have reserved some of them since `held` was read.
+            reserve_if_free_locked(tail_picked, held_inputs_locked());
+            context->autonomous_tail_pick = !reserved.empty();
         }
     }
 

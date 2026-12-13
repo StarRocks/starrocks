@@ -41,14 +41,39 @@ public:
             : CompactionPolicy(tablet_mgr, std::move(metadata), /*force_base_compaction=*/false) {}
 
     StatusOr<std::vector<RowsetPtr>> pick_rowsets() override {
+        // Like the real policies, each rowset keeps the metadata alive: a policy made by create_for is gone by the
+        // time the caller uses its pick.
         std::vector<RowsetPtr> rowsets;
         for (int i = 0; i < _tablet_metadata->rowsets_size(); i++) {
-            rowsets.push_back(std::make_shared<Rowset>(_tablet_mgr, _tablet_metadata->id(),
-                                                       &_tablet_metadata->rowsets(i), i, nullptr));
+            rowsets.push_back(std::make_shared<Rowset>(_tablet_mgr, _tablet_metadata, i, 0));
         }
         return rowsets;
     }
+
+    StatusOr<CompactionPolicyPtr> create_for(std::shared_ptr<const TabletMetadataPB> metadata) const override {
+        return std::make_shared<FixedPickPolicy>(_tablet_mgr, std::move(metadata));
+    }
 };
+
+std::shared_ptr<TabletMetadataPB> make_metadata(int64_t tablet_id, std::initializer_list<uint32_t> rowset_ids) {
+    auto metadata = std::make_shared<TabletMetadataPB>();
+    metadata->set_id(tablet_id);
+    auto* schema = metadata->mutable_schema();
+    schema->set_id(tablet_id); // TabletSchemaMap::emplace DCHECKs id != invalid_id()
+    schema->set_keys_type(DUP_KEYS);
+    for (uint32_t id : rowset_ids) {
+        metadata->add_rowsets()->set_id(id);
+    }
+    return metadata;
+}
+
+std::unordered_set<uint32_t> ids(const std::vector<RowsetPtr>& rowsets) {
+    std::unordered_set<uint32_t> res;
+    for (auto& r : rowsets) {
+        res.insert(r->id());
+    }
+    return res;
+}
 } // namespace
 
 class LakeCompactionManagerTest : public ::testing::Test {
@@ -217,11 +242,7 @@ TEST_F(LakeCompactionManagerTest, notify_consumed_rowsets_without_reservation_is
 TEST_F(LakeCompactionManagerTest, retry_takes_over_its_own_reservation) {
     auto* tablet_mgr = StorageEnv::GetInstance()->lake_tablet_manager();
     ASSERT_NE(nullptr, tablet_mgr);
-    auto metadata = std::make_shared<TabletMetadataPB>();
-    metadata->set_id(901);
-    for (uint32_t id : {1, 2, 3}) {
-        metadata->add_rowsets()->set_id(id);
-    }
+    auto metadata = make_metadata(901, {1, 2, 3});
     FixedPickPolicy policy(tablet_mgr, metadata);
     CompactionTaskContext context(/*txn_id=*/1, /*tablet_id=*/901, /*version=*/2, /*force_base_compaction=*/false,
                                   /*skip_write_txnlog=*/false, nullptr);
@@ -250,6 +271,90 @@ TEST_F(LakeCompactionManagerTest, retry_takes_over_its_own_reservation) {
     mgr->notify_task_finished(901, other.autonomous_reserved_inputs);
     mgr->notify_task_finished(901, context.autonomous_reserved_inputs);
     EXPECT_TRUE(mgr->running_inputs(901).empty());
+}
+
+// Loads keep appending rowsets while the oldest ones are held by a running task or an unpublished result. The natural
+// pick overlaps the held rowsets; the task then compacts the rowsets after them instead of waiting for the next
+// publish, and never as a base compaction.
+TEST_F(LakeCompactionManagerTest, picks_the_rowsets_after_the_held_ones) {
+    auto* tablet_mgr = StorageEnv::GetInstance()->lake_tablet_manager();
+    ASSERT_NE(nullptr, tablet_mgr);
+    auto* mgr = LakeCompactionManager::instance();
+    // Task A holds rowsets 1-3.
+    auto older = make_metadata(902, {1, 2, 3});
+    FixedPickPolicy older_policy(tablet_mgr, older);
+    CompactionTaskContext a(/*txn_id=*/1, /*tablet_id=*/902, /*version=*/2, /*force_base_compaction=*/false,
+                            /*skip_write_txnlog=*/false, nullptr);
+    ASSIGN_OR_ABORT(auto picked_a, mgr->pick_and_reserve_inputs(&a, &older_policy, *older));
+    EXPECT_EQ((std::unordered_set<uint32_t>{1, 2, 3}), ids(picked_a));
+    EXPECT_FALSE(a.autonomous_tail_pick);
+
+    // Rowsets 4-6 arrived since. Task B's natural pick (1-6) overlaps A's, so B takes 4-6.
+    auto metadata = make_metadata(902, {1, 2, 3, 4, 5, 6});
+    FixedPickPolicy policy(tablet_mgr, metadata);
+    CompactionTaskContext b(/*txn_id=*/2, /*tablet_id=*/902, /*version=*/3, /*force_base_compaction=*/false,
+                            /*skip_write_txnlog=*/false, nullptr);
+    ASSIGN_OR_ABORT(auto picked_b, mgr->pick_and_reserve_inputs(&b, &policy, *metadata));
+    EXPECT_EQ((std::unordered_set<uint32_t>{4, 5, 6}), ids(picked_b));
+    // They are rowsets of the whole tablet: a compaction reader keys the delete predicates by this position, and a
+    // rowset numbered from the tail would be read with the delete predicates of the rowsets before it.
+    for (const auto& r : picked_b) {
+        EXPECT_EQ(metadata->rowsets(r->index()).id(), r->id());
+    }
+    EXPECT_TRUE(b.autonomous_tail_pick);
+    EXPECT_FALSE(b.autonomous_nothing_to_do);
+    EXPECT_EQ((std::unordered_set<uint32_t>{1, 2, 3, 4, 5, 6}), mgr->running_inputs(902));
+
+    // Nothing follows the held rowsets now: task C finds nothing to do.
+    CompactionTaskContext c(/*txn_id=*/3, /*tablet_id=*/902, /*version=*/3, /*force_base_compaction=*/false,
+                            /*skip_write_txnlog=*/false, nullptr);
+    ASSIGN_OR_ABORT(auto picked_c, mgr->pick_and_reserve_inputs(&c, &policy, *metadata));
+    EXPECT_TRUE(picked_c.empty());
+    EXPECT_TRUE(c.autonomous_nothing_to_do);
+    EXPECT_FALSE(c.autonomous_tail_pick);
+
+    mgr->notify_task_finished(902, b.autonomous_reserved_inputs);
+    mgr->notify_task_finished(902, a.autonomous_reserved_inputs);
+    EXPECT_TRUE(mgr->running_inputs(902).empty());
+}
+
+// The rowsets picked instead must follow the LAST held rowset: rowsets before a held one are not adjacent to those
+// after it, and a single rowset after it is nothing to compact.
+TEST_F(LakeCompactionManagerTest, picks_only_after_the_last_held_rowset) {
+    auto* tablet_mgr = StorageEnv::GetInstance()->lake_tablet_manager();
+    ASSERT_NE(nullptr, tablet_mgr);
+    auto* mgr = LakeCompactionManager::instance();
+    // A task holds rowsets 3-4 in the middle of 1-6.
+    auto middle = make_metadata(903, {3, 4});
+    FixedPickPolicy middle_policy(tablet_mgr, middle);
+    CompactionTaskContext a(/*txn_id=*/1, /*tablet_id=*/903, /*version=*/2, /*force_base_compaction=*/false,
+                            /*skip_write_txnlog=*/false, nullptr);
+    ASSIGN_OR_ABORT(auto picked_a, mgr->pick_and_reserve_inputs(&a, &middle_policy, *middle));
+    ASSERT_EQ(2u, picked_a.size());
+
+    auto metadata = make_metadata(903, {1, 2, 3, 4, 5, 6});
+    FixedPickPolicy policy(tablet_mgr, metadata);
+    CompactionTaskContext b(/*txn_id=*/2, /*tablet_id=*/903, /*version=*/3, /*force_base_compaction=*/false,
+                            /*skip_write_txnlog=*/false, nullptr);
+    ASSIGN_OR_ABORT(auto picked_b, mgr->pick_and_reserve_inputs(&b, &policy, *metadata));
+    EXPECT_EQ((std::unordered_set<uint32_t>{5, 6}), ids(picked_b));
+    for (const auto& r : picked_b) {
+        EXPECT_EQ(metadata->rowsets(r->index()).id(), r->id());
+    }
+    EXPECT_TRUE(b.autonomous_tail_pick);
+
+    // A task holding 5-6 too leaves only rowset 7 after the held ones once it arrives.
+    auto newest = make_metadata(903, {1, 2, 3, 4, 5, 6, 7});
+    FixedPickPolicy newest_policy(tablet_mgr, newest);
+    CompactionTaskContext c(/*txn_id=*/3, /*tablet_id=*/903, /*version=*/4, /*force_base_compaction=*/false,
+                            /*skip_write_txnlog=*/false, nullptr);
+    ASSIGN_OR_ABORT(auto picked_c, mgr->pick_and_reserve_inputs(&c, &newest_policy, *newest));
+    EXPECT_TRUE(picked_c.empty());
+    EXPECT_TRUE(c.autonomous_nothing_to_do);
+
+    mgr->notify_task_finished(903, b.autonomous_reserved_inputs);
+    mgr->notify_task_finished(903, a.autonomous_reserved_inputs);
+    EXPECT_TRUE(mgr->running_inputs(903).empty());
 }
 
 // A tablet whose publish comes while max_tasks_per_tablet of its tasks run is taken off the queue. Those tasks may all
