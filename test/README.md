@@ -562,3 +562,28 @@ SET_VAR {
 * In **validate mode** (`-v`), the framework executes the block once per combination and checks every run against the same expected results from the R file.
 * The `[UC]` (uncheck), `[ORDER]`, `[UNORDERED]`, and `[REGEX]` flags are supported on individual statements inside the block.
 * `SET_VAR` blocks must NOT be nested inside `LOOP` blocks.
+
+### 12. RUN A STATEMENT ON ANOTHER FE
+
+A statement prefixed with `other_fe:` runs on another FE of the cluster instead of the one in `[cluster]`. Use it to check that a change made through one FE is visible through the others, e.g. that a write to an external table invalidates the table's cache on every FE.
+
+```sql
+-- name: test_hive_write_visible_on_other_fe @multi_fe
+create external catalog hive_cat_${uuid0} properties ("type"="hive", "hive.metastore.uris"="${hive_metastore_uris}");
+create database hive_cat_${uuid0}.db_${uuid0};
+create table hive_cat_${uuid0}.db_${uuid0}.t (k int, v int);
+-- once, after the setup: let the other FE replay the catalog from the journal
+other_fe: sync;
+
+insert into hive_cat_${uuid0}.db_${uuid0}.t values (1, 1);
+-- right after the write, no sync: the write must be visible when it returns
+other_fe: select count(*) from hive_cat_${uuid0}.db_${uuid0}.t;
+other_fe: [ORDER]select k, v from hive_cat_${uuid0}.db_${uuid0}.t order by k;
+```
+
+* The R file records an `other_fe:` statement like any SQL statement: the statement, then its `-- result:` block. `[UC]` goes before the prefix, `[ORDER]` / `[UNORDERED]` after it, `[REGEX]` and `E:` results work as usual.
+* The other FE is an alive non-leader FE from `SHOW FRONTENDS` other than the one in `[cluster]`: writes run on the leader, so only a non-leader shows another FE's stale state. A case whose only other alive FE is the leader fails; point `[cluster]` at the leader. Once connected, the framework looks the connection up in `SHOW PROCESSLIST` to see which FE it landed on, and fails the case if that is the leader or the case's own FE, so a wrong pick cannot pass by reading on the leader. The connection is opened once per case, follows the case's current catalog and database (looked up again only after the case runs `USE` or `SET CATALOG`, so a read follows the statement before it without a round trip in between), and starts with the same default session variables as the case's own connection. Session variables a case `SET`s are not copied; write `other_fe: set ...;` if the other FE needs them.
+* `other_fe:` does not run `SYNC`. Metadata kept in the journal (catalogs, internal tables) reaches a non-leader FE asynchronously, by design; write `other_fe: sync;` once after the setup. Do not sync before the reads that check a change: that waits out exactly the delay the case is meant to catch.
+* A cluster with one FE skips the case before it runs anything; in record mode its R is not written. A cluster that lists more than one FE but has no other alive fails the case, and so does one where none of the listed FEs is the `[cluster]` host and port (connected through a VIP, or an FE registered under another name): the "other" FE could be the case's own. FEs that share an IP cannot be told apart in `SHOW FRONTENDS`, so such cases are skipped.
+* Tag such cases `@multi_fe` (`-a multi_fe` runs only them) and keep them in their own T files: a record run without `-p` rewrites every case of a file, and writes an empty section for a case that was skipped. Reading a file fails if a case runs `other_fe:` without the tag, or carries the tag without an `other_fe:` statement.
+* Put several write-then-read pairs in a case: a stale window can be shorter than the gap between two statements. Do not wrap the reads in `LOOP`, which retries until the stale read goes away. `other_fe:` is not supported inside `CONCURRENCY`.
