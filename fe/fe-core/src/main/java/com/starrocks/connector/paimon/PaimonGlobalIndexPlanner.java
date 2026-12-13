@@ -27,16 +27,20 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.IndexManifestEntry;
+import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ScanMode;
 import org.apache.paimon.table.source.Split;
+import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.utils.Filter;
 import org.apache.paimon.utils.Range;
 
 import java.util.ArrayList;
@@ -74,41 +78,92 @@ public final class PaimonGlobalIndexPlanner {
         TableSchema schema = table.schema();
         Map<String, DataField> schemaFields = schema.fields().stream()
                 .collect(Collectors.toMap(DataField::name, field -> field));
+        Set<String> partitionKeys = Set.copyOf(schema.partitionKeys());
+        PaimonPredicateConverter partitionConverter = partitionKeys.isEmpty()
+                ? null : new PaimonPredicateConverter(schema.logicalPartitionType());
         List<Candidate> candidates = new ArrayList<>();
+        List<Predicate> partitionFilters = new ArrayList<>();
         for (ScalarOperator conjunct : Utils.extractConjuncts(predicate)) {
+            if (conjunct.getColumnRefs().isEmpty()) {
+                continue;
+            }
             Map<Integer, DataField> fields = new HashMap<>();
-            boolean compatible = !conjunct.getColumnRefs().isEmpty();
+            boolean scalarCompatible = true;
+            boolean partitionCompatible = !partitionKeys.isEmpty();
             for (ColumnRefOperator column : conjunct.getColumnRefs()) {
                 // Resolve the scan's actual column, not an alias or a same-named column from another scan.
                 DataField field = schemaFields.get(columnNames.get(column.getId()));
-                if (field == null || schema.partitionKeys().contains(field.name()) || !supportedKey(field.type())) {
-                    compatible = false;
+                if (field == null) {
+                    scalarCompatible = false;
+                    partitionCompatible = false;
                     break;
+                }
+                boolean isPartition = partitionKeys.contains(field.name());
+                if (isPartition || !supportedKey(field.type())) {
+                    scalarCompatible = false;
+                }
+                if (!isPartition || field.type().getTypeRoot() == DataTypeRoot.CHAR) {
+                    partitionCompatible = false;
                 }
                 fields.put(column.getId(), field);
             }
-            if (!compatible) {
-                // A top-level AND conjunct may be omitted, but never prune only part of an OR.
-                continue;
+            if (scalarCompatible) {
+                try {
+                    ScalarOperator bound = bindColumnNames(conjunct.clone(), fields);
+                    Map<Integer, Integer> fieldIds = fields.entrySet().stream()
+                            .collect(Collectors.toMap(Map.Entry::getKey, entry -> entry.getValue().id()));
+                    var candidate = PaimonGlobalIndexRequest.create(table.location().toString(), "main", snapshotId,
+                            schema.id(), schema.timeMillis(), bound, fieldIds);
+                    // Reuse the request validator so the local filter accepts exactly the supported predicate shapes.
+                    candidate.validatePredicate(schema);
+                    candidates.add(new Candidate(bound, fieldIds));
+                } catch (IllegalArgumentException ignored) {
+                    // Unsupported expressions remain normal data-scan predicates.
+                }
+            } else if (partitionCompatible) {
+                try {
+                    ScalarOperator bound = bindColumnNames(conjunct.clone(), fields);
+                    Predicate filter = partitionConverter.convert(bound);
+                    if (filter != null) {
+                        partitionFilters.add(filter);
+                    }
+                } catch (RuntimeException ignored) {
+                    // Unsupported partition expressions remain normal scan predicates.
+                }
             }
-            try {
-                ScalarOperator bound = bindColumnNames(conjunct.clone(), fields);
-                Map<Integer, Integer> fieldIds = fields.entrySet().stream()
-                        .collect(Collectors.toMap(Map.Entry::getKey, entry -> entry.getValue().id()));
-                var candidate = PaimonGlobalIndexRequest.create(table.location().toString(), "main", snapshotId,
-                        schema.id(), schema.timeMillis(), bound, fieldIds);
-                // Reuse the request validator so the local filter accepts exactly the supported predicate shapes.
-                candidate.validatePredicate(schema);
-                candidates.add(new Candidate(bound, fieldIds));
-            } catch (IllegalArgumentException ignored) {
-                // Unsupported expressions remain normal data-scan predicates.
-            }
+            // A top-level AND conjunct may be omitted, but never prune only part of an OR.
         }
         if (candidates.isEmpty()) {
             return null;
         }
         // Only access the snapshot and index manifest after finding a locally usable predicate.
-        Set<Integer> indexedFields = btreeFields(table, snapshotId);
+        Snapshot snapshot = table.snapshotManager().snapshot(snapshotId);
+        Predicate partitionFilter = null;
+        if (!partitionFilters.isEmpty()) {
+            TableSchema snapshotSchema = snapshot.schemaId() == schema.id()
+                    ? schema
+                    : (table.schemaManager() == null ? null : table.schemaManager().schema(snapshot.schemaId()));
+            if (snapshotSchema != null && schema.logicalPartitionType().equals(snapshotSchema.logicalPartitionType())) {
+                partitionFilter = PredicateBuilder.and(partitionFilters);
+            }
+        }
+        Set<Integer> indexedFields = btreeFields(table, snapshot, partitionFilter);
+        try {
+            return buildRequest(table, snapshotId, schema, candidates, indexedFields, partitionFilter);
+        } catch (IllegalArgumentException e) {
+            if (partitionFilter == null) {
+                throw e;
+            }
+            // The partition filter could not fit in the FE transport envelope. Re-run index discovery
+            // without partition pruning so excluded partitions' mixed/missing providers are respected.
+            Set<Integer> unprunedFields = btreeFields(table, snapshot, null);
+            return buildRequest(table, snapshotId, schema, candidates, unprunedFields, null);
+        }
+    }
+
+    private static PaimonGlobalIndexRequest buildRequest(FileStoreTable table, long snapshotId, TableSchema schema,
+                                                         List<Candidate> candidates, Set<Integer> indexedFields,
+                                                         Predicate partitionFilter) {
         List<ScalarOperator> supported = new ArrayList<>();
         Map<Integer, Integer> bindings = new HashMap<>();
         for (Candidate candidate : candidates) {
@@ -117,8 +172,11 @@ public final class PaimonGlobalIndexPlanner {
                 bindings.putAll(candidate.fieldIds());
             }
         }
-        return supported.isEmpty() ? null : PaimonGlobalIndexRequest.create(table.location().toString(), "main", snapshotId,
-                schema.id(), schema.timeMillis(), Utils.compoundAnd(supported), bindings);
+        if (supported.isEmpty()) {
+            return null;
+        }
+        return PaimonGlobalIndexRequest.create(table.location().toString(), "main", snapshotId,
+                schema.id(), schema.timeMillis(), Utils.compoundAnd(supported), bindings, partitionFilter);
     }
 
     // Only the request's cloned predicate is renamed. The original predicate remains on the data scan.
@@ -136,19 +194,22 @@ public final class PaimonGlobalIndexPlanner {
         return predicate;
     }
 
-    private static Set<Integer> btreeFields(FileStoreTable table, long snapshotId) {
+    private static Filter<IndexManifestEntry> indexFilter(Predicate partitionFilter) {
+        return entry -> entry.indexFile().globalIndexMeta() != null
+                && (partitionFilter == null || partitionFilter.test(entry.partition()));
+    }
+
+    private static Set<Integer> btreeFields(FileStoreTable table, Snapshot snapshot, Predicate partitionFilter) {
         try (Timer ignored = Tracers.watchScope(EXTERNAL, "PaimonGlobalIndex.DiscoverIndexes")) {
-            Snapshot snapshot = table.snapshotManager().snapshot(snapshotId);
             Set<Integer> fields = new HashSet<>();
             Set<Integer> unsupported = new HashSet<>();
-            for (IndexManifestEntry entry : table.store().newIndexFileHandler().scan(snapshot, unused -> true)) {
+            for (IndexManifestEntry entry : table.store().newIndexFileHandler()
+                    .scan(snapshot, indexFilter(partitionFilter))) {
                 GlobalIndexMeta index = entry.indexFile().globalIndexMeta();
-                if (index != null) {
-                    if ("btree".equals(entry.indexFile().indexType())) {
-                        fields.add(index.indexFieldId());
-                    } else {
-                        unsupported.add(index.indexFieldId());
-                    }
+                if ("btree".equals(entry.indexFile().indexType())) {
+                    fields.add(index.indexFieldId());
+                } else {
+                    unsupported.add(index.indexFieldId());
                 }
             }
             fields.removeAll(unsupported);
@@ -185,15 +246,21 @@ public final class PaimonGlobalIndexPlanner {
                     || fields.stream().anyMatch(id -> !supportedKey(schema.idToFieldMap().get(id).type()))) {
                 throw new IllegalArgumentException("Paimon Global Index has incompatible key schema");
             }
+            Predicate partitionFilter = null;
+            if (request.hasPartitionPredicate()) {
+                if (!table.schema().logicalPartitionType().equals(schema.logicalPartitionType())) {
+                    throw new IllegalArgumentException("Paimon Global Index partition schema changed");
+                }
+                partitionFilter = request.resolvePartitionPredicate(schema.logicalPartitionType());
+            }
             Map<Integer, List<Range>> indexes = new HashMap<>();
             List<TPaimonGlobalIndexFile> files = new ArrayList<>();
             long fileMetadataBytes = 0;
             var handler = table.store().newIndexFileHandler();
-            for (IndexManifestEntry entry : handler.scan(snapshot, unused -> true)) {
+            Filter<IndexManifestEntry> entryFilter = indexFilter(partitionFilter)
+                    .and(entry -> fields.contains(entry.indexFile().globalIndexMeta().indexFieldId()));
+            for (IndexManifestEntry entry : handler.scan(snapshot, entryFilter)) {
                 GlobalIndexMeta index = entry.indexFile().globalIndexMeta();
-                if (index == null || !fields.contains(index.indexFieldId())) {
-                    continue;
-                }
                 if (!"btree".equals(entry.indexFile().indexType())) {
                     throw new IllegalArgumentException("Paimon Global Index has mixed providers");
                 }
@@ -224,9 +291,16 @@ public final class PaimonGlobalIndexPlanner {
                 throw new IllegalArgumentException("Paimon Global Index has no BTree index for a required field");
             }
             List<Range> dataRanges = new ArrayList<>();
-            for (Split split : table.newSnapshotReader().withSnapshot(snapshot).withMode(ScanMode.ALL).read().splits()) {
+            SnapshotReader reader = table.newSnapshotReader().withSnapshot(snapshot).withMode(ScanMode.ALL);
+            if (partitionFilter != null) {
+                reader = reader.withPartitionFilter(partitionFilter);
+            }
+            for (Split split : reader.read().splits()) {
                 if (!(split instanceof DataSplit data)) {
                     throw new IllegalArgumentException("Unsupported Paimon data split");
+                }
+                if (partitionFilter != null && !partitionFilter.test(data.partition())) {
+                    continue;
                 }
                 for (DataFileMeta file : data.dataFiles()) {
                     if (file.firstRowId() == null) {
