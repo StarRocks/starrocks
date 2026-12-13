@@ -17,22 +17,11 @@ package com.starrocks.scheduler.mv;
 import com.starrocks.catalog.BaseTableInfo;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.Table;
-<<<<<<< HEAD
-import com.starrocks.common.tvr.TvrVersionRange;
-=======
 import com.starrocks.common.Config;
-import com.starrocks.common.tvr.TvrTableSnapshot;
-import com.starrocks.common.tvr.TvrVersion;
 import com.starrocks.common.tvr.TvrVersionRange;
-import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.common.util.concurrent.lock.LockTimeoutException;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
-import com.starrocks.lake.bookmark.AdvancedPartitions;
-import com.starrocks.lake.bookmark.BookmarkHolder;
-import com.starrocks.lake.bookmark.NativeBookmark;
-import com.starrocks.lake.ivm.MvBookmarkOps;
->>>>>>> 29bb48cc9eb... [BugFix][RB-2529] Stage the IVM change window under the MV write lock (#73347)
 import com.starrocks.server.GlobalStateMgr;
 
 import java.util.Map;

@@ -343,20 +343,9 @@ public final class MVIVMRefreshProcessor extends MVRefreshProcessor {
         try {
             try (Timer ignored = Tracers.watchScope("MVRefreshMaterializedView")) {
                 logger.info("staged tvr delta map: {}", stagedTvrDeltaMap);
-<<<<<<< HEAD
-                mvRefreshContext.replaceTempBaseTableInfoTvrDeltaMap(owner, stagedTvrDeltaMap);
+                MVRefreshPinState.updateTempTvrState(mv, mvRefreshContext ->
+                        mvRefreshContext.replaceTempBaseTableInfoTvrDeltaMap(owner, stagedTvrDeltaMap));
                 executor.executePlan(execPlan, insertStmt);
-=======
-                MVRefreshPinState.updateTempTvrState(mv, mvRefreshContext -> {
-                    mvRefreshContext.replaceTempBaseTableInfoTvrDeltaMap(owner, stagedTvrDeltaMap);
-                    abortIfVersionMapResetSinceStart(mvRefreshContext, owner);
-                });
-                try {
-                    executor.executePlan(execPlan, insertStmt);
-                } catch (Exception e) {
-                    throw translateBackendFailure(e, mv);
-                }
->>>>>>> 29bb48cc9eb... [BugFix][RB-2529] Stage the IVM change window under the MV write lock (#73347)
             }
 
             writeVisible = waitForWriteVisible(insertStmt.getTxnId());

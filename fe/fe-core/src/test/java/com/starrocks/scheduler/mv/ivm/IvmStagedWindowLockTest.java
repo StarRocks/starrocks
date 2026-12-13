@@ -26,7 +26,6 @@ import com.starrocks.load.loadv2.IVMInsertLoadTxnCallback;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.scheduler.MVTaskRunProcessor;
 import com.starrocks.scheduler.mv.MVRefreshPinState;
-import com.starrocks.scheduler.mv.MVVersionManager;
 import com.starrocks.scheduler.persist.MVTaskRunExtraMessage;
 import com.starrocks.sql.ast.AlterMaterializedViewStmt;
 import com.starrocks.transaction.InsertTxnCommitAttachment;
@@ -36,7 +35,6 @@ import com.starrocks.utframe.UtFrameUtils;
 import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
-import org.apache.logging.log4j.Logger;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -72,11 +70,10 @@ public class IvmStagedWindowLockTest extends MVIVMIcebergTestBase {
         AtomicReference<Throwable> alterError = new AtomicReference<>();
         AtomicReference<Thread> alterThread = new AtomicReference<>();
 
-        new MockUp<MVVersionManager>() {
+        new MockUp<MaterializedView>() {
             @Mock
-            public void publishRefreshScheme(Invocation inv, MaterializedView target,
-                                             MaterializedView.MvRefreshScheme copiedScheme,
-                                             long observedEpoch, Logger logger) throws Exception {
+            public void setRefreshScheme(Invocation inv, MaterializedView.MvRefreshScheme copiedScheme)
+                    throws Exception {
                 if (ALTER_THREAD.equals(Thread.currentThread().getName())) {
                     // The ALTER holds the MV write lock and has taken its copy. Publish once the refresh has either
                     // staged or parked waiting for that lock.
