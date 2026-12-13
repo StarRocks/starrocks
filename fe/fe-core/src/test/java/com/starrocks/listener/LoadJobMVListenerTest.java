@@ -33,12 +33,8 @@ import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
-<<<<<<< HEAD
-=======
-import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
->>>>>>> 594a6eb ([BugFix] Keep a restored table's related-MV set concurrent so load triggers don't drop MVs (#86648))
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -137,10 +133,10 @@ public class LoadJobMVListenerTest extends MVTestBase {
                 ")\n" +
                 "DUPLICATE KEY(k1);");
         starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW lt_mv5\n" +
-                "REFRESH ON_CHANGE\n" +
+                "REFRESH ASYNC\n" +
                 "AS select sum(k1) as s, k2, k3 from lt_base_t5 group by k2, k3;");
         starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW lt_mv5_nested\n" +
-                "REFRESH ON_CHANGE\n" +
+                "REFRESH ASYNC\n" +
                 "AS select sum(s), k2 from lt_mv5 group by k2;");
 
         for (Table original : new Table[] {getBaseTable("lt_base_t5"), getMv("lt_mv5")}) {
@@ -168,10 +164,10 @@ public class LoadJobMVListenerTest extends MVTestBase {
                 ")\n" +
                 "DUPLICATE KEY(k1);");
         starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW lt_mv6_a\n" +
-                "REFRESH ON_CHANGE\n" +
+                "REFRESH ASYNC\n" +
                 "AS select sum(k1), k2 from lt_base_t6 group by k2;");
         starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW lt_mv6_b\n" +
-                "REFRESH ON_CHANGE\n" +
+                "REFRESH ASYNC\n" +
                 "AS select sum(k1), k3 from lt_base_t6 group by k3;");
         Table baseTable = getBaseTable("lt_base_t6");
         MaterializedView mvA = getMv("lt_mv6_a");
