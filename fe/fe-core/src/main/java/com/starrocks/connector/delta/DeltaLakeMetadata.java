@@ -52,6 +52,7 @@ import com.starrocks.sql.optimizer.statistics.scan.ScanStatsDeadline;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsWork;
+import com.starrocks.type.Type;
 import io.delta.kernel.data.FilteredColumnarBatch;
 import io.delta.kernel.data.Row;
 import io.delta.kernel.expressions.Predicate;
@@ -282,7 +283,12 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         DeltaLakeFileStats stats = null;
         // the iterator stops at the deadline itself: it may read many files before it returns one that matches
         try (CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> iterator =
+<<<<<<< HEAD
                 buildFileScanTaskIterator(table, predicate, enableCollectColumnStats, deadline)) {
+=======
+                buildFileScanTaskIterator(table, DeltaScanContext.of(table), predicate, enableCollectColumnStats,
+                        deadline, false)) {
+>>>>>>> 81860be341e... [Enhancement][RB-1306] Prune Delta Lake and Iceberg files by partition-only expressions the native converter drops (#73677)
             while (iterator.hasNext()) {
                 Pair<FileScanTask, DeltaLakeAddFileStatsSerDe> pair = iterator.next();
                 stats = statisticProvider.accumulate(stats, table, pair.first, pair.second,
@@ -303,14 +309,30 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         }
     }
 
+<<<<<<< HEAD
     CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> buildFileScanTaskIterator(
             Table table, ScalarOperator operator, boolean enableCollectColumnStats) {
         return buildFileScanTaskIterator(table, operator, enableCollectColumnStats, ScanStatsDeadline.NONE);
+=======
+    // With the snapshot and engine passed explicitly, for a connector whose engine is not reachable through the Table.
+    protected CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> buildFileScanTaskIterator(
+            Table table, DeltaScanContext context, ScalarOperator operator, boolean enableCollectColumnStats) {
+        return buildFileScanTaskIterator(table, context, operator, enableCollectColumnStats, ScanStatsDeadline.NONE,
+                true);
+>>>>>>> 81860be341e... [Enhancement][RB-1306] Prune Delta Lake and Iceberg files by partition-only expressions the native converter drops (#73677)
     }
 
     // `deadline`: checked before each batch and each file read, past it the iterator throws DeadlinePassed.
+    // `partitionExpressionResidual`: also prune with the partition expressions the kernel predicate cannot express
+    // (ExternalScanPredicates.splitPartitionResidual). The scan does; the statistics do not, so their row count still
+    // includes those rows, which the optimizer then estimates the conjuncts over (DeltaLakeAppliedConjunctResolver).
     private CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> buildFileScanTaskIterator(
+<<<<<<< HEAD
             Table table, ScalarOperator operator, boolean enableCollectColumnStats, ScanStatsDeadline deadline) {
+=======
+            Table table, DeltaScanContext context, ScalarOperator operator, boolean enableCollectColumnStats,
+            ScanStatsDeadline deadline, boolean partitionExpressionResidual) {
+>>>>>>> 81860be341e... [Enhancement][RB-1306] Prune Delta Lake and Iceberg files by partition-only expressions the native converter drops (#73677)
         DeltaLakeTable deltaLakeTable = (DeltaLakeTable) table;
         Metadata metadata = deltaLakeTable.getDeltaMetadata();
         DeltaLakeEngine engine = (DeltaLakeEngine) deltaLakeTable.getDeltaEngine();
@@ -324,10 +346,16 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         // ScalarOperationToDeltaLakeExpr into a string-domain comparison, which never equals a 'yyyy-MM-dd'
         // partition value and would prune every file (wrong empty result / under-estimated cardinality). Keep them
         // out of the pushed predicate and evaluate them StarRocks-side against each file's partition values below.
-        ExternalScanPredicates.PartitionResidual residual = ExternalScanPredicates.splitStringPartitionCast(
-                scalarOperators, identityStringPartitionColumns(deltaLakeTable, partitionColumns));
+        // So are the conjuncts on partition columns the kernel predicate cannot express, e.g.
+        // CAST(concat(year, month, day) AS INT) = 20260901, which the converter would otherwise drop.
         ScalarOperationToDeltaLakeExpr.DeltaLakeContext deltaLakeContext =
                 new ScalarOperationToDeltaLakeExpr.DeltaLakeContext(schema, partitionColumns);
+        ScalarOperationToDeltaLakeExpr converter = new ScalarOperationToDeltaLakeExpr();
+        ExternalScanPredicates.PartitionResidual residual = ExternalScanPredicates.splitPartitionResidual(
+                ExternalScanPredicates.Connector.DELTA_LAKE, scalarOperators,
+                identityStringPartitionColumns(deltaLakeTable, partitionColumns),
+                partitionExpressionResidual ? identityPartitionColumns(deltaLakeTable, partitionColumns) : Set.of(),
+                conjunct -> converter.canConvert(conjunct, deltaLakeContext));
         List<ScalarOperator> pushable = residual.pushable;
         // column predicates implied by function predicates (year(c) = 2024 -> c >= ... and c < ...), so the kernel
         // skips files on them
@@ -336,7 +364,7 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
             pushable = new ArrayList<>(pushable);
             pushable.addAll(preimages);
         }
-        Predicate deltaLakePredicate = new ScalarOperationToDeltaLakeExpr().convert(pushable, deltaLakeContext);
+        Predicate deltaLakePredicate = converter.convert(pushable, deltaLakeContext);
 
         ScanBuilderImpl scanBuilder = (ScanBuilderImpl) snapshot.getScanBuilder();
         ScanImpl scan = (ScanImpl) scanBuilder.withFilter(deltaLakePredicate).build();
@@ -479,6 +507,17 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
     // an identity string partition column for ExternalScanPredicates.splitStringPartitionCast. Also used by the
     // scan statistics to tell which conjuncts this residual prunes.
     public static Set<String> identityStringPartitionColumns(DeltaLakeTable table, Set<String> partitionColumns) {
+        return partitionColumnsOfType(table, partitionColumns, Type::isStringType);
+    }
+
+    // Partition columns whose partition value PartitionCastPredicatePruner binds to a typed constant (lower-cased),
+    // for ExternalScanPredicates.splitPartitionResidual.
+    static Set<String> identityPartitionColumns(DeltaLakeTable table, Set<String> partitionColumns) {
+        return partitionColumnsOfType(table, partitionColumns, PartitionCastPredicatePruner::isBindableType);
+    }
+
+    private static Set<String> partitionColumnsOfType(DeltaLakeTable table, Set<String> partitionColumns,
+                                                      java.util.function.Predicate<Type> typeFilter) {
         Set<String> lowerPartitionColumns = new HashSet<>();
         for (String name : partitionColumns) {
             lowerPartitionColumns.add(name.toLowerCase(Locale.ROOT));
@@ -486,7 +525,7 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         Set<String> result = new HashSet<>();
         for (Column column : table.getColumns()) {
             if (lowerPartitionColumns.contains(column.getName().toLowerCase(Locale.ROOT))
-                    && column.getType().isStringType()) {
+                    && typeFilter.test(column.getType())) {
                 result.add(column.getName().toLowerCase(Locale.ROOT));
             }
         }
