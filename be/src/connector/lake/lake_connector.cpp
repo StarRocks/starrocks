@@ -14,6 +14,7 @@
 
 #include "connector/lake/lake_connector.h"
 
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <set>
@@ -47,6 +48,7 @@
 #include "exprs/expr_factory.h"
 #include "exprs/jsonpath.h"
 #include "fs/fs.h"
+#include "fs/remote_read_context.h"
 #include "platform/key_cache.h"
 #include "runtime/chunk_helper.h"
 #include "runtime/current_thread.h"
@@ -186,6 +188,12 @@ std::string LakeDataSource::name() const {
     return "LakeDataSource";
 }
 
+static bool has_gin_index(const TabletSchema& tablet_schema) {
+    const auto* indexes = tablet_schema.indexes();
+    return std::any_of(indexes->begin(), indexes->end(),
+                       [](const TabletIndex& index) { return index.index_type() == IndexType::GIN; });
+}
+
 Status LakeDataSource::open(RuntimeState* state) {
     RETURN_IF_ERROR(_scan_range_status);
     if (_provider->is_grouped_scan()) {
@@ -275,6 +283,9 @@ Status LakeDataSource::open(RuntimeState* state) {
     }
     RETURN_IF_ERROR(rebuild_scan_conjuncts(state));
     RETURN_IF_ERROR(init_tablet_reader(_runtime_state));
+    if (_params.enable_gin_filter && _tablet_schema != nullptr && has_gin_index(*_tablet_schema)) {
+        _init_gin_counters();
+    }
     if (prepared_split_enabled) {
         refresh_reusable_reader_key();
         remember_runtime_filter_snapshots(std::move(runtime_filter_snapshots));
@@ -1412,6 +1423,11 @@ void LakeDataSource::init_counter(RuntimeState* state) {
     _seg_init_timer = ADD_TIMER(_runtime_profile, segment_init_name);
     _bi_filter_timer = ADD_CHILD_TIMER(_runtime_profile, "BitmapIndexFilter", segment_init_name);
     _bi_filtered_counter = ADD_CHILD_COUNTER(_runtime_profile, "BitmapIndexFilterRows", TUnit::UNIT, segment_init_name);
+    // lake_scan_warm_index: the bitmap index pages the lookups asked for all at once ahead of reading them.
+    _bi_prefetch_pages_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "BitmapIndexPrefetchPages", TUnit::UNIT, "BitmapIndexFilter");
+    _bi_prefetch_blocks_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "BitmapIndexPrefetchBlocks", TUnit::UNIT, "BitmapIndexFilter");
     _bf_filtered_counter = ADD_CHILD_COUNTER(_runtime_profile, "BloomFilterFilterRows", TUnit::UNIT, segment_init_name);
     _seg_zm_filtered_counter =
             ADD_CHILD_COUNTER(_runtime_profile, "SegmentZoneMapFilterRows", TUnit::UNIT, segment_init_name);
@@ -1470,6 +1486,10 @@ void LakeDataSource::init_counter(RuntimeState* state) {
 
     if (_provider->enable_lake_prepared_physical_split_scan()) {
         _init_prepared_split_counters();
+    } else if (remote_io_scheduler_enabled() || config::enable_lake_segment_metadata_filter) {
+        // A scan without the prepared split still opens a tablet's segments ahead of its splits for
+        // lake_scan_parallel_segment_open, lake_scan_warm_index and the segment metadata filter.
+        _init_tablet_prepare_counters();
     }
 
     // IO statistics
@@ -1509,10 +1529,33 @@ void LakeDataSource::init_counter(RuntimeState* state) {
     _prefetch_hit_counter = ADD_CHILD_COUNTER(_runtime_profile, "PrefetchHitCount", TUnit::UNIT, io_statistics_name);
     _prefetch_wait_finish_timer = ADD_CHILD_TIMER(_runtime_profile, "PrefetchWaitFinishTime", io_statistics_name);
     _prefetch_pending_timer = ADD_CHILD_TIMER(_runtime_profile, "PrefetchPendingTime", io_statistics_name);
+    _remote_io_queue_wait_timer = ADD_CHILD_TIMER(_runtime_profile, "RemoteIOQueueWaitTime", io_statistics_name);
+    _remote_io_fill_wait_timer = ADD_CHILD_TIMER(_runtime_profile, "RemoteIOFillWaitTime", io_statistics_name);
+    _remote_io_fill_join_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "RemoteIOFillJoinCount", TUnit::UNIT, io_statistics_name);
+    _segment_first_chunk_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "SegmentFirstChunks", TUnit::UNIT, io_statistics_name);
+    _segment_first_chunk_timer = ADD_CHILD_TIMER(_runtime_profile, "SegmentFirstChunkTime", io_statistics_name);
+    _segment_read_ahead_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "SegmentReadAheadStarted", TUnit::UNIT, io_statistics_name);
+    _remote_prefetch_block_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "RemotePrefetchBlocks", TUnit::UNIT, io_statistics_name);
+    _remote_prefetch_rejected_block_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "RemotePrefetchRejectedBlocks", TUnit::UNIT, io_statistics_name);
+    _remote_prefetch_range_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "RemotePrefetchRanges", TUnit::UNIT, io_statistics_name);
+    _remote_prefetch_cached_page_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "RemotePrefetchCachedPages", TUnit::UNIT, io_statistics_name);
+    _remote_prefetch_idle_window_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "RemotePrefetchIdleWindows", TUnit::UNIT, io_statistics_name);
+    _remote_prefetch_late_read_ahead_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "RemotePrefetchLateReadAhead", TUnit::UNIT, io_statistics_name);
 }
 
 // The counters of an optional feature are added only when a scan can use the feature: every scan range opens its
-// own LakeDataSource, so each counter is created, merged and destroyed once per scan range of a query.
+// own LakeDataSource, so each counter is created, merged and destroyed once per scan range of a query. The
+// decision depends only on the query, the table and the configuration, never on what one scan range recorded:
+// time counters merge as an average, and a counter missing from some profiles would leave out their zeros.
 void LakeDataSource::_init_vector_index_counters() {
     const std::string segment_init_name = "SegmentInit";
     const std::string vector_index_name = "VectorIndex";
@@ -1543,7 +1586,7 @@ void LakeDataSource::_init_vector_index_counters() {
             ADD_CHILD_COUNTER(_runtime_profile, "VectorIndexFilterRows", TUnit::UNIT, vector_index_search_name);
 }
 
-// GinFilter and its children appear once the GIN index filtered something, see _update_gin_counters().
+// Added by open() once the tablet schema is known: only a column with a GIN index is filtered by one.
 void LakeDataSource::_init_gin_counters() {
     const std::string segment_init_name = "SegmentInit";
     const std::string gin_filter_name = "GinFilter";
@@ -1636,9 +1679,6 @@ void LakeDataSource::_init_seed_vector_index_counters() {
                                                                  TUnit::UNIT, seed_vector_index_search_name);
 }
 
-// TabletPrepareTime also covers the segments a scan without the prepared split opens ahead of its splits (segment
-// metadata filter, lake_scan_parallel_segment_open, lake_scan_warm_index), so it is added on demand as well, see
-// _update_tablet_prepare_counters().
 void LakeDataSource::_init_tablet_prepare_counters() {
     const std::string prepared_split_name = "LakePreparedSplit";
     ADD_COUNTER(_runtime_profile, prepared_split_name, TUnit::NONE);
@@ -1675,16 +1715,6 @@ void LakeDataSource::_init_tablet_prepare_counters() {
             _runtime_profile, "TabletPrepareIndexWarmPrunedSegments", TUnit::UNIT, tablet_prepare_name);
     _lake_tablet_prepare_inline_rowsets_counter =
             ADD_CHILD_COUNTER(_runtime_profile, "TabletPrepareInlineRowsets", TUnit::UNIT, tablet_prepare_name);
-}
-
-// Adds |value| to the child counter |name| of |parent|, which is created on the first non-zero value only.
-void LakeDataSource::_update_counter_if_nonzero(const std::string& name, TUnit::type type, const std::string& parent,
-                                                int64_t value) {
-    if (value != 0) {
-        COUNTER_UPDATE(
-                _runtime_profile->add_child_counter(name, type, RuntimeProfile::Counter::create_strategy(type), parent),
-                value);
-    }
 }
 
 void LakeDataSource::update_realtime_counter(Chunk* chunk) {
@@ -1773,10 +1803,8 @@ void LakeDataSource::update_counter(RuntimeState* state) {
 
     COUNTER_UPDATE(_bi_filtered_counter, reader_stats.rows_bitmap_index_filtered);
     COUNTER_UPDATE(_bi_filter_timer, reader_stats.bitmap_index_filter_timer);
-    _update_counter_if_nonzero("BitmapIndexPrefetchPages", TUnit::UNIT, "BitmapIndexFilter",
-                               reader_stats.bitmap_index_prefetch_pages);
-    _update_counter_if_nonzero("BitmapIndexPrefetchBlocks", TUnit::UNIT, "BitmapIndexFilter",
-                               reader_stats.bitmap_index_prefetch_blocks);
+    COUNTER_UPDATE(_bi_prefetch_pages_counter, reader_stats.bitmap_index_prefetch_pages);
+    COUNTER_UPDATE(_bi_prefetch_blocks_counter, reader_stats.bitmap_index_prefetch_blocks);
     _update_vector_index_counters(reader_stats);
     COUNTER_UPDATE(_block_seek_counter, reader_stats.block_seek_num);
     _update_prepared_split_counters(reader_stats);
@@ -1845,31 +1873,18 @@ void LakeDataSource::update_counter(RuntimeState* state) {
     COUNTER_UPDATE(_prefetch_hit_counter, reader_stats.prefetch_hit_count);
     COUNTER_UPDATE(_prefetch_wait_finish_timer, reader_stats.prefetch_wait_finish_ns);
     COUNTER_UPDATE(_prefetch_pending_timer, reader_stats.prefetch_pending_ns);
-    const std::string io_statistics_name = "IOStatistics";
-    _update_counter_if_nonzero("RemoteIOQueueWaitTime", TUnit::TIME_NS, io_statistics_name,
-                               reader_stats.remote_io_queue_wait_ns);
-    _update_counter_if_nonzero("RemoteIOFillWaitTime", TUnit::TIME_NS, io_statistics_name,
-                               reader_stats.remote_io_fill_wait_ns);
-    _update_counter_if_nonzero("RemoteIOFillJoinCount", TUnit::UNIT, io_statistics_name,
-                               reader_stats.remote_io_fill_joins);
-    _update_counter_if_nonzero("SegmentFirstChunks", TUnit::UNIT, io_statistics_name,
-                               reader_stats.segment_first_chunks);
-    _update_counter_if_nonzero("SegmentFirstChunkTime", TUnit::TIME_NS, io_statistics_name,
-                               reader_stats.segment_first_chunk_ns);
-    _update_counter_if_nonzero("SegmentReadAheadStarted", TUnit::UNIT, io_statistics_name,
-                               reader_stats.segment_read_ahead_started);
-    _update_counter_if_nonzero("RemotePrefetchBlocks", TUnit::UNIT, io_statistics_name,
-                               reader_stats.remote_prefetch_blocks);
-    _update_counter_if_nonzero("RemotePrefetchRejectedBlocks", TUnit::UNIT, io_statistics_name,
-                               reader_stats.remote_prefetch_rejected_blocks);
-    _update_counter_if_nonzero("RemotePrefetchRanges", TUnit::UNIT, io_statistics_name,
-                               reader_stats.remote_prefetch_ranges);
-    _update_counter_if_nonzero("RemotePrefetchCachedPages", TUnit::UNIT, io_statistics_name,
-                               reader_stats.remote_prefetch_cached_pages);
-    _update_counter_if_nonzero("RemotePrefetchIdleWindows", TUnit::UNIT, io_statistics_name,
-                               reader_stats.remote_prefetch_idle_windows);
-    _update_counter_if_nonzero("RemotePrefetchLateReadAhead", TUnit::UNIT, io_statistics_name,
-                               reader_stats.remote_prefetch_late_read_ahead);
+    COUNTER_UPDATE(_remote_io_queue_wait_timer, reader_stats.remote_io_queue_wait_ns);
+    COUNTER_UPDATE(_remote_io_fill_wait_timer, reader_stats.remote_io_fill_wait_ns);
+    COUNTER_UPDATE(_remote_io_fill_join_counter, reader_stats.remote_io_fill_joins);
+    COUNTER_UPDATE(_segment_first_chunk_counter, reader_stats.segment_first_chunks);
+    COUNTER_UPDATE(_segment_first_chunk_timer, reader_stats.segment_first_chunk_ns);
+    COUNTER_UPDATE(_segment_read_ahead_counter, reader_stats.segment_read_ahead_started);
+    COUNTER_UPDATE(_remote_prefetch_block_counter, reader_stats.remote_prefetch_blocks);
+    COUNTER_UPDATE(_remote_prefetch_rejected_block_counter, reader_stats.remote_prefetch_rejected_blocks);
+    COUNTER_UPDATE(_remote_prefetch_range_counter, reader_stats.remote_prefetch_ranges);
+    COUNTER_UPDATE(_remote_prefetch_cached_page_counter, reader_stats.remote_prefetch_cached_pages);
+    COUNTER_UPDATE(_remote_prefetch_idle_window_counter, reader_stats.remote_prefetch_idle_windows);
+    COUNTER_UPDATE(_remote_prefetch_late_read_ahead_counter, reader_stats.remote_prefetch_late_read_ahead);
 
     // update cache related info for CACHE SELECT
     if (_runtime_state->query_options().__isset.query_type &&
@@ -2076,26 +2091,7 @@ void LakeDataSource::_update_seed_vector_index_counters(const OlapReaderStatisti
 
 void LakeDataSource::_update_tablet_prepare_counters(const OlapReaderStatistics& reader_stats) {
     if (_lake_prepared_tablet_timer == nullptr) {
-        const bool used = reader_stats.lake_prepared_tablet_bytes_read_remote != 0 ||
-                          reader_stats.lake_prepared_tablet_cached_segments != 0 ||
-                          reader_stats.lake_prepared_tablet_inline_rowsets != 0 ||
-                          reader_stats.lake_prepared_tablet_io_count != 0 ||
-                          reader_stats.lake_prepared_tablet_io_count_remote != 0 ||
-                          reader_stats.lake_prepared_tablet_io_ns != 0 ||
-                          reader_stats.lake_prepared_tablet_io_remote_ns != 0 ||
-                          reader_stats.lake_prepared_tablet_prepare_ns != 0 ||
-                          reader_stats.lake_prepared_tablet_segment_open_ns != 0 ||
-                          reader_stats.lake_prepared_tablet_segments != 0 ||
-                          reader_stats.lake_prepared_tablet_segments_opened != 0 ||
-                          reader_stats.lake_prepared_tablet_warm_index_blocks != 0 ||
-                          reader_stats.lake_prepared_tablet_warm_index_pruned_segments != 0 ||
-                          reader_stats.lake_prepared_tablet_warm_index_ranges != 0 ||
-                          reader_stats.lake_prepared_tablet_warm_index_segments != 0 ||
-                          reader_stats.lake_prepared_tablet_warm_index_skipped != 0;
-        if (!used) {
-            return;
-        }
-        _init_tablet_prepare_counters();
+        return;
     }
     COUNTER_UPDATE(_lake_prepared_tablet_timer, reader_stats.lake_prepared_tablet_prepare_ns);
     COUNTER_UPDATE(_lake_tablet_prepare_segment_open_timer, reader_stats.lake_prepared_tablet_segment_open_ns);
@@ -2120,15 +2116,7 @@ void LakeDataSource::_update_tablet_prepare_counters(const OlapReaderStatistics&
 
 void LakeDataSource::_update_gin_counters(const OlapReaderStatistics& reader_stats) {
     if (_gin_filtered_timer == nullptr) {
-        const bool used = reader_stats.gin_dict_count != 0 || reader_stats.gin_index_filter_ns != 0 ||
-                          reader_stats.gin_ngram_dict_count != 0 || reader_stats.gin_ngram_dict_filtered != 0 ||
-                          reader_stats.gin_ngram_filter_dict_ns != 0 || reader_stats.gin_predicate_dict_filtered != 0 ||
-                          reader_stats.gin_predicate_filter_dict_ns != 0 || reader_stats.gin_prefix_filter_ns != 0 ||
-                          reader_stats.rows_gin_filtered != 0;
-        if (!used) {
-            return;
-        }
-        _init_gin_counters();
+        return;
     }
     COUNTER_UPDATE(_gin_filtered_timer, reader_stats.gin_index_filter_ns);
     COUNTER_UPDATE(_gin_filtered_counter, reader_stats.rows_gin_filtered);

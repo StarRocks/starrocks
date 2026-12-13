@@ -125,8 +125,6 @@ private:
     void _init_prepared_split_counters();
     void _init_seed_vector_index_counters();
     void _init_tablet_prepare_counters();
-    void _update_counter_if_nonzero(const std::string& name, TUnit::type type, const std::string& parent,
-                                    int64_t value);
     void _update_vector_index_counters(const OlapReaderStatistics& reader_stats);
     void _update_prepared_split_counters(const OlapReaderStatistics& reader_stats);
     void _update_seed_vector_index_counters(const OlapReaderStatistics& reader_stats);
@@ -258,6 +256,8 @@ private:
     RuntimeProfile::Counter* _block_fetch_timer = nullptr;
     RuntimeProfile::Counter* _bi_filtered_counter = nullptr;
     RuntimeProfile::Counter* _bi_filter_timer = nullptr;
+    RuntimeProfile::Counter* _bi_prefetch_pages_counter = nullptr;
+    RuntimeProfile::Counter* _bi_prefetch_blocks_counter = nullptr;
     RuntimeProfile::Counter* _vector_index_timer = nullptr;
     RuntimeProfile::Counter* _vector_index_load_timer = nullptr;
     RuntimeProfile::Counter* _get_row_ranges_by_vector_index_timer = nullptr;
@@ -373,6 +373,18 @@ private:
     RuntimeProfile::Counter* _prefetch_hit_counter = nullptr;
     RuntimeProfile::Counter* _prefetch_wait_finish_timer = nullptr;
     RuntimeProfile::Counter* _prefetch_pending_timer = nullptr;
+    RuntimeProfile::Counter* _remote_io_queue_wait_timer = nullptr;
+    RuntimeProfile::Counter* _remote_io_fill_wait_timer = nullptr;
+    RuntimeProfile::Counter* _remote_io_fill_join_counter = nullptr;
+    RuntimeProfile::Counter* _segment_first_chunk_counter = nullptr;
+    RuntimeProfile::Counter* _segment_read_ahead_counter = nullptr;
+    RuntimeProfile::Counter* _segment_first_chunk_timer = nullptr;
+    RuntimeProfile::Counter* _remote_prefetch_block_counter = nullptr;
+    RuntimeProfile::Counter* _remote_prefetch_rejected_block_counter = nullptr;
+    RuntimeProfile::Counter* _remote_prefetch_range_counter = nullptr;
+    RuntimeProfile::Counter* _remote_prefetch_cached_page_counter = nullptr;
+    RuntimeProfile::Counter* _remote_prefetch_idle_window_counter = nullptr;
+    RuntimeProfile::Counter* _remote_prefetch_late_read_ahead_counter = nullptr;
 
     RuntimeProfile::Counter* _pushdown_access_paths_counter = nullptr;
 };
