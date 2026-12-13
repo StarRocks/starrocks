@@ -18,8 +18,9 @@ The dialect puts each column on its own indented line and each table clause on i
 drops the line breaks, so each expected string literal below is one line of the generated DDL.
 """
 
-from enum import Enum
+
 import logging
+from enum import Enum
 
 from sqlalchemy import BigInteger, Column, Computed, Date, DateTime, Integer, MetaData, String, Table, exc, testing
 from sqlalchemy.schema import CreateTable
@@ -78,7 +79,11 @@ class CreateTableCompileTest(fixtures.TestBase, AssertsCompiledSQL):
         )
         self.assert_compile(
             CreateTable(tbl),
-            "CREATE TABLE key_tbl (" "    k1 INTEGER" ")" f"{key_clause}" "DISTRIBUTED BY HASH(k1)",
+            "CREATE TABLE key_tbl ("
+            "    k1 INTEGER"
+            ")"
+            f"{key_clause}"
+            "DISTRIBUTED BY HASH(k1)",
         )
 
     def test_column_comment(self):
@@ -284,7 +289,11 @@ class CreateTableCompileTest(fixtures.TestBase, AssertsCompiledSQL):
         with caplog.at_level(logging.WARNING, logger="starrocks.dialect"):
             self.assert_compile(
                 CreateTable(tbl),
-                "CREATE TABLE dist_range_tbl (" "    k1 INTEGER, " "    v INTEGER" ")" "DUPLICATE KEY (k1)",
+                "CREATE TABLE dist_range_tbl ("
+                "    k1 INTEGER, "
+                "    v INTEGER"
+                ")"
+                "DUPLICATE KEY (k1)",
             )
         assert ("BUCKETS is ignored" in caplog.text) == ("BUCKETS" in distributed_by)
         assert "requires a key type or ORDER BY" not in caplog.text
@@ -301,7 +310,10 @@ class CreateTableCompileTest(fixtures.TestBase, AssertsCompiledSQL):
         with caplog.at_level(logging.WARNING, logger="starrocks.dialect"):
             self.assert_compile(
                 CreateTable(tbl),
-                "CREATE TABLE dist_range_order_tbl (" "    k1 INTEGER" ")" "ORDER BY (k1)",
+                "CREATE TABLE dist_range_order_tbl ("
+                "    k1 INTEGER"
+                ")"
+                "ORDER BY (k1)",
             )
         assert "requires a key type or ORDER BY" not in caplog.text
 
@@ -311,7 +323,9 @@ class CreateTableCompileTest(fixtures.TestBase, AssertsCompiledSQL):
         with caplog.at_level(logging.WARNING, logger="starrocks.dialect"):
             self.assert_compile(
                 CreateTable(tbl),
-                "CREATE TABLE dist_range_nokey_tbl (" "    k1 INTEGER" ")",
+                "CREATE TABLE dist_range_nokey_tbl ("
+                "    k1 INTEGER"
+                ")",
             )
         assert "requires a key type or ORDER BY" in caplog.text
 
