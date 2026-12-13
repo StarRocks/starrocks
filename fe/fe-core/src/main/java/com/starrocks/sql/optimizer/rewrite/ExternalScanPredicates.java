@@ -215,9 +215,6 @@ public final class ExternalScanPredicates {
         return new PartitionResidual(pushable, residual);
     }
 
-<<<<<<< HEAD
-    /** Result of {@link #splitStringPartitionCast}. */
-=======
     // ------------------------------------------------------------------------------------------------------------
     // expressions over identity partition columns the native engine cannot evaluate
     // ------------------------------------------------------------------------------------------------------------
@@ -274,7 +271,6 @@ public final class ExternalScanPredicates {
      * Result of {@link #splitStringPartitionCast} or {@link #splitPartitionResidual}. A residual conjunct may also be
      * in {@code pushable} (see {@link #splitPartitionResidual}).
      */
->>>>>>> 7f67cdf ([Enhancement] Prune Hive, Hudi, Fluss and Paimon partitions by partition expressions and function preimages (#86843))
     public static class PartitionResidual {
         public final List<ScalarOperator> pushable;
         public final List<ScalarOperator> residual;
