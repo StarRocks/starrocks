@@ -101,21 +101,21 @@ public:
     void update_batch_single_state_with_frame(FunctionContext* ctx, AggDataPtr __restrict state, const Column** columns,
                                               int64_t peer_group_start, int64_t peer_group_end, int64_t frame_start,
                                               int64_t frame_end) const override {
-        CHECK(false);
+        report_unsupported_plan(ctx);
     }
 
     void merge(FunctionContext* ctx, const Column* column, AggDataPtr __restrict state, size_t row_num) const override {
-        CHECK(false);
+        report_unsupported_plan(ctx);
     }
 
     void serialize_to_column([[maybe_unused]] FunctionContext* ctx, ConstAggDataPtr __restrict state,
                              Column* to) const override {
-        CHECK(false);
+        report_unsupported_plan(ctx);
     }
 
     void convert_to_serialize_format([[maybe_unused]] FunctionContext* ctx, const Columns& src, size_t chunk_size,
                                      MutableColumnPtr& dst) const override {
-        CHECK(false);
+        report_unsupported_plan(ctx);
     }
 
     std::string toBucketJson(const std::string& lower, const std::string& upper, size_t count, size_t upper_repeats,
@@ -157,6 +157,17 @@ public:
     }
 
     std::string get_name() const override { return "histogram_hll_ndv"; }
+
+private:
+    // Like histogram(), this aggregate consumes every input row in the stage that evaluates it, so the state
+    // cannot be merged or serialized across stages. Report an ordinary query error instead of aborting the
+    // whole backend when a plan requires one of those paths.
+    static void report_unsupported_plan(FunctionContext* ctx) {
+        ctx->set_error(
+                "histogram_hll_ndv() supports only single-stage aggregation and cannot be merged, serialized, or "
+                "evaluated over a window frame",
+                false);
+    }
 };
 
 } // namespace starrocks
