@@ -343,9 +343,25 @@ public abstract class MVRefreshProcessor {
         return owner != null && owner.equals(getStartTaskRunId());
     }
 
+<<<<<<< HEAD
     // Hydrate pinnedTvrMap and each PCTTableSnapshotInfo.pinnedRange from the persistent temp
     // TVR map. Must run after syncAndCheckPCTPartitions (snapshotBaseTables ready) and after
     // afterSyncHook (owner installed, if any). No-op for non-pinned runs.
+=======
+    /**
+     * Freeze the base-table snapshot the scan will read, before partitions are aligned against it.
+     * Only the PCT path pins: the temp TVR map is also written by an in-flight IVM execution, so
+     * hydrating it here unconditionally would let a failed IVM attempt's staged delta be retried as
+     * a pin.
+     */
+    public void freezeSnapshotBeforePartitionAlign() throws LockTimeoutException {
+    }
+
+    // Hydrate pinnedTvrMap and each PCTTableSnapshotInfo.pinnedRange from the run's frozen TVR map.
+    // Must run after the base-table snapshots are collected (snapshotBaseTables ready) and
+    // after the freeze hook (owner installed, if any), and before partitions are aligned against the
+    // pinned ranges. No-op for non-pinned runs.
+>>>>>>> 9d76568 ([BugFix] Stage the IVM change window under the MV write lock (#86651))
     protected void setupPinnedRangesIfNeeded() {
         if (!isPinnedMode()) {
             return;

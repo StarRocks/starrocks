@@ -52,6 +52,7 @@ import com.starrocks.scheduler.TaskRunBuilder;
 import com.starrocks.scheduler.TaskRunContext;
 import com.starrocks.scheduler.mv.BaseTableSnapshotInfo;
 import com.starrocks.scheduler.mv.MVRefreshExecutor;
+import com.starrocks.scheduler.mv.MVRefreshPinState;
 import com.starrocks.scheduler.mv.MVRefreshProcessor;
 import com.starrocks.scheduler.persist.MVTaskRunExtraMessage;
 import com.starrocks.server.GlobalStateMgr;
@@ -332,11 +333,14 @@ public final class MVIVMRefreshProcessor extends MVRefreshProcessor {
         ctx.getSessionVariable().setTvrTargetMvid(GsonUtils.GSON.toJson(mv.getMvId()));
         try {
             try (Timer ignored = Tracers.watchScope("MVRefreshMaterializedView")) {
-                MaterializedView.AsyncRefreshContext mvRefreshContext =
-                        mv.getRefreshScheme().getAsyncRefreshContext();
                 logger.info("staged tvr delta map: {}", stagedTvrDeltaMap);
+<<<<<<< HEAD
                 String owner = mvContext.getStatus().getStartTaskRunId();
                 mvRefreshContext.replaceTempBaseTableInfoTvrDeltaMap(owner, stagedTvrDeltaMap);
+=======
+                MVRefreshPinState.updateTempTvrState(mv, mvRefreshContext ->
+                        mvRefreshContext.replaceTempBaseTableInfoTvrDeltaMap(owner, stagedTvrDeltaMap));
+>>>>>>> 9d76568 ([BugFix] Stage the IVM change window under the MV write lock (#86651))
                 executor.executePlan(execPlan, insertStmt);
             }
 
