@@ -1119,8 +1119,11 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta) {
     iceberg_table_sink.__set_target_max_file_size(128LL * 1024 * 1024);
     data_sink.__set_iceberg_table_sink(iceberg_table_sink);
 
+    // The FE can assign an input slot ID distinct from the sink tuple's slot ID.
+    constexpr int32_t input_op_code_slot_id = 19;
     std::vector<TExpr> exprs = {make_slot_ref_expr(0, TYPE_VARCHAR_DESC), make_slot_ref_expr(1, TYPE_BIGINT_DESC),
-                                make_slot_ref_expr(2, TYPE_INT_DESC), make_slot_ref_expr(3, TYPE_TINYINT_DESC)};
+                                make_slot_ref_expr(2, TYPE_INT_DESC),
+                                make_slot_ref_expr(input_op_code_slot_id, TYPE_TINYINT_DESC)};
 
     IcebergTableSink sink(&_pool, exprs);
     pipeline::OpFactories prev_operators{std::make_shared<pipeline::EmptySetOperatorFactory>(11, 11)};
@@ -1138,7 +1141,7 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta) {
     ASSERT_NE(row_delta_ctx, nullptr);
     ASSERT_NE(row_delta_ctx->delete_sink_ctx, nullptr);
     ASSERT_NE(row_delta_ctx->data_sink_ctx, nullptr);
-    EXPECT_EQ(row_delta_ctx->op_code_slot_id, 3);
+    EXPECT_EQ(row_delta_ctx->op_code_slot_id, input_op_code_slot_id);
 
     // delete sub-context: tagged "delete", carries the full output_exprs (one
     // per slot) so IcebergDeleteSinkProvider's strict 1:1 DCHECK holds, and
@@ -1151,6 +1154,8 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta) {
     EXPECT_EQ(row_delta_ctx->delete_sink_ctx->column_slot_map.size(), 3);
     EXPECT_TRUE(row_delta_ctx->delete_sink_ctx->column_slot_map.count("_file") == 1);
     EXPECT_TRUE(row_delta_ctx->delete_sink_ctx->column_slot_map.count("_pos") == 1);
+    EXPECT_EQ(row_delta_ctx->delete_sink_ctx->column_slot_map.count("c1"), 1);
+    EXPECT_EQ(row_delta_ctx->delete_sink_ctx->column_slot_map.count("op_code"), 0);
 
     // data sub-context: tagged "data", path resolves to data_location when set,
     // and override_tuple_desc has only data columns (op_code excluded).
