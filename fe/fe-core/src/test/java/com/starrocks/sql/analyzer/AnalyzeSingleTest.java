@@ -507,6 +507,13 @@ public class AnalyzeSingleTest {
     public void testDual() {
         analyzeSuccess("select 1,2,3 from dual");
         analyzeFail("select * from dual", "No tables used");
+        // Without any FROM clause SELECT * expanded to the hidden column of the dual row
+        analyzeFail("select *", "No tables used");
+        analyzeFail("select *, 1", "No tables used");
+        analyzeFail("select count(*) from (select *) t", "No tables used");
+        analyzeSuccess("select 1, 2");
+        analyzeSuccess("select count(*)");
+        analyzeSuccess("select * from (select 1 a) t");
     }
 
     @Test

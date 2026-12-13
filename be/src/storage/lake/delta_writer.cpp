@@ -549,11 +549,25 @@ Status DeltaWriterImpl::build_schema_and_writer() {
                     "Failed to create flush token for delta writer, tablet_id={}, txn_id={}", _tablet_id, _txn_id));
         }
         _write_schema_for_mem_table = MemTable::convert_schema(_write_schema, _slots);
+        if (_flexible_partial_update) {
+            // init_write_schema() appends "__cset__" as the last column of _write_schema, and "__op", when
+            // the load has it, follows it in the memtable schema.
+            const int cset_column = static_cast<int>(_write_schema->num_columns()) - 1;
+            const int last_field = static_cast<int>(_write_schema_for_mem_table.num_fields()) - 1;
+            DCHECK_EQ(LOAD_CSET_COLUMN, _write_schema_for_mem_table.field(cset_column)->name());
+            const int op_column = last_field > cset_column ? last_field : -1;
+            _flexible_row_merger =
+                    std::make_unique<FlexibleRowMerger>(_txn_id, _write_schema_for_mem_table, cset_column, op_column);
+        }
 
-        DCHECK_LE(_write_schema->num_columns(), _tablet_schema->num_columns());
+        // A flexible partial update appends a synthetic "__cset__" column to _write_schema that maps to
+        // no tablet column, so _write_schema may hold one column more than the tablet schema and
+        // _write_column_ids is exactly one shorter than _write_schema.
+        const size_t synthetic_columns = _flexible_partial_update ? 1 : 0;
+        DCHECK_LE(_write_schema->num_columns(), _tablet_schema->num_columns() + synthetic_columns);
         DCHECK_GE(_write_schema_for_mem_table.num_fields(), _write_schema->num_columns());
         if (_write_schema->num_columns() < _tablet_schema->num_columns()) {
-            DCHECK_EQ(_write_column_ids.size(), _write_schema->num_columns());
+            DCHECK_EQ(_write_column_ids.size() + synthetic_columns, _write_schema->num_columns());
         }
 
         if (_tablet_schema->keys_type() == KeysType::PRIMARY_KEYS && is_partial_update() &&
@@ -575,51 +589,6 @@ Status DeltaWriterImpl::build_schema_and_writer() {
     return Status::OK();
 }
 
-<<<<<<< HEAD
-=======
-void DeltaWriterImpl::init_memtable_schema() {
-    _write_schema_for_mem_table = MemTable::convert_schema(_write_schema, _slots);
-    if (_flexible_partial_update) {
-        // init_write_schema() appends "__cset__" as the last column of _write_schema, and "__op", when
-        // the load has it, follows it in the memtable schema.
-        const int cset_column = static_cast<int>(_write_schema->num_columns()) - 1;
-        const int last_field = static_cast<int>(_write_schema_for_mem_table.num_fields()) - 1;
-        DCHECK_EQ(LOAD_CSET_COLUMN, _write_schema_for_mem_table.field(cset_column)->name());
-        const int op_column = last_field > cset_column ? last_field : -1;
-        _flexible_row_merger =
-                std::make_unique<FlexibleRowMerger>(_txn_id, _write_schema_for_mem_table, cset_column, op_column);
-    }
-
-    // A flexible partial update appends a synthetic "__cset__" column to _write_schema that maps to
-    // no tablet column, so _write_schema may hold one column more than the tablet schema and
-    // _write_column_ids is exactly one shorter than _write_schema.
-    const size_t synthetic_columns = _flexible_partial_update ? 1 : 0;
-    DCHECK_LE(_write_schema->num_columns(), _tablet_schema->num_columns() + synthetic_columns);
-    DCHECK_GE(_write_schema_for_mem_table.num_fields(), _write_schema->num_columns());
-    if (_write_schema->num_columns() < _tablet_schema->num_columns()) {
-        DCHECK_EQ(_write_column_ids.size() + synthetic_columns, _write_schema->num_columns());
-    }
-}
-
-void DeltaWriterImpl::init_partial_update_buffer_limit() {
-    if (_tablet_schema->keys_type() == KeysType::PRIMARY_KEYS && is_partial_update() &&
-        _partial_update_mode != PartialUpdateMode::COLUMN_UPDATE_MODE &&
-        _partial_update_mode != PartialUpdateMode::COLUMN_UPSERT_MODE) {
-        // calucate max buffer rows for partial update (row mode).
-        int64_t avg_row_size = _tablet_manager->get_average_row_size_from_latest_metadata(_tablet_id);
-        if (avg_row_size <= 0) {
-            // If tablet is a new created tablet and has no historical data, average_row_size is 0
-            // And we use schema size as average row size. If there are complex type(i.e. BITMAP/ARRAY) or varchar,
-            // we will consider it as 16 bytes.
-            avg_row_size = _tablet_schema->estimate_row_size(16);
-        }
-        if (avg_row_size > 0) {
-            _max_buffer_rows = _max_buffer_size / avg_row_size;
-        }
-    }
-}
-
->>>>>>> cd4b606 ([Enhancement] Support flexible partial update in row mode for shared-data primary key tables (experimental, default off) (#85324))
 inline Status DeltaWriterImpl::reset_memtable() {
     RETURN_IF_ERROR(build_schema_and_writer());
     // Install the memtable only once prepare() accepts it. write() skips this function while _mem_table is set, so a

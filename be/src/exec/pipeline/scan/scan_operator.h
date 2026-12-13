@@ -286,6 +286,9 @@ protected:
     std::vector<std::shared_ptr<RuntimeProfile>> _chunk_source_profiles;
 
     bool _is_finished = false;
+    // Set by ~ScanOperator: the sibling drivers and their observers may already be destroyed, so closing a chunk
+    // source must not wake them.
+    bool _destroying = false;
 
     std::atomic<int> _num_running_io_tasks = 0;
     mutable std::shared_mutex _task_mutex; // Protects the chunk-source from concurrent close and read

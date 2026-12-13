@@ -14,6 +14,7 @@
 
 #include "exprs/string_functions.h"
 
+#include "base/hs_platform.h"
 #include "base/utility/defer_op.h"
 #include "column/bytes.h"
 #include "function_context.h"
@@ -3465,7 +3466,7 @@ int StringFunctions::index_of(const char* source, int source_count, const char* 
 Status StringFunctions::hs_compile_and_alloc_scratch(const std::string& pattern, StringFunctionsState* state,
                                                      FunctionContext* context, const Slice& slice) {
     if (hs_compile(pattern.c_str(), HS_FLAG_ALLOWEMPTY | HS_FLAG_DOTALL | HS_FLAG_UTF8 | HS_FLAG_SOM_LEFTMOST,
-                   HS_MODE_BLOCK, nullptr, &state->database, &state->compile_err) != HS_SUCCESS) {
+                   HS_MODE_BLOCK, hs_per_row_platform(), &state->database, &state->compile_err) != HS_SUCCESS) {
         std::stringstream error;
         error << "Invalid regex expression: " << slice << ": " << state->compile_err->message;
         context->set_error(error.str().c_str());

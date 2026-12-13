@@ -15,7 +15,9 @@
 package com.starrocks.sql.analyzer;
 
 import com.starrocks.catalog.Column;
+import com.starrocks.catalog.MaterializedIndexMeta;
 import com.starrocks.catalog.MaterializedView;
+import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.View;
 import com.starrocks.common.AnalysisException;
@@ -32,6 +34,7 @@ import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.TableFunctionRelation;
 import com.starrocks.sql.ast.TableRelation;
 import com.starrocks.sql.ast.UnitIdentifier;
+import com.starrocks.sql.ast.expression.ArrayExpr;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.sql.ast.expression.IntLiteral;
@@ -153,6 +156,9 @@ class SavedSqlGeoValidatorTest {
                 + "SELECT id," + scalar + " AS keep_value,wkt AS removable" + BASE);
         analyze("CREATE MATERIALIZED VIEW sync_scalar AS " + query);
         analyze("CREATE FUNCTION f_scalar(wkt STRING) RETURNS " + scalar);
+        analyze("CREATE FUNCTION f_geo(wkt STRING) RETURNS " + geo);
+        reject("CREATE FUNCTION f_geo_array(wkt STRING) RETURNS [" + geo + "]");
+        reject("CREATE FUNCTION f_geo_subscript(wkt STRING) RETURNS [" + geo + "][1]");
         sql.ddl(CREATE_TABLE.formatted(table, column) + TABLE_OPTIONS);
         analyze("ALTER TABLE " + table + " MODIFY COLUMN " + column);
         analyze("ALTER TABLE " + table + " ADD COLUMN " + column.replace("v VARCHAR", "v1 VARCHAR"));
@@ -172,15 +178,15 @@ class SavedSqlGeoValidatorTest {
             String nestedView = view + "_nested";
             sql.ddl("CREATE OR REPLACE VIEW " + nestedView + " AS " + nested);
             analyze("SELECT v FROM " + nestedView);
-            reject("CREATE MATERIALIZED VIEW bad_sync AS " + nested);
-            reject("CREATE FUNCTION bad_f(wkt STRING) RETURNS " + expr);
-            reject(CREATE_TABLE.formatted("bad_gc", "v " + generated) + TABLE_OPTIONS);
-            reject("ALTER TABLE " + table + " ADD COLUMN added " + generated);
-            reject("ALTER TABLE " + table + " ADD COLUMN (added " + generated + ")");
-            reject("ALTER TABLE " + table + " MODIFY COLUMN v " + generated);
+            analyze("CREATE MATERIALIZED VIEW sync_nested AS " + nested);
+            sql.ddl("CREATE OR REPLACE FUNCTION f_nested(wkt STRING) RETURNS " + expr);
+            analyze("SELECT f_nested(wkt)" + BASE);
+            analyze(CREATE_TABLE.formatted("nested_gc", "v " + generated) + TABLE_OPTIONS);
+            analyze("ALTER TABLE " + table + " ADD COLUMN added " + generated);
+            analyze("ALTER TABLE " + table + " ADD COLUMN (added " + generated + ")");
+            analyze("ALTER TABLE " + table + " MODIFY COLUMN v " + generated);
             reject("CREATE BASELINE USING " + nested);
             reject("CREATE BASELINE ON " + nested + " USING " + query);
-            reject(PIPE + expr.replace("wkt", "col_string") + " IS NOT NULL");
             assertEquals(savedTable, sql.showCreateTable("SHOW CREATE TABLE " + table));
         }
 
@@ -210,6 +216,20 @@ class SavedSqlGeoValidatorTest {
                 () -> roundTrip(savedMv));
     }
 
+    @Test
+    void restoresGeneratedColumnGeoExpressionFromCatalog() throws Exception {
+        String tableName = "gc_geo_descriptor";
+        sql.ddl(CREATE_TABLE.formatted(tableName,
+                "v VARCHAR(128) AS (ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1]))") + TABLE_OPTIONS);
+        Table table = context.getGlobalStateMgr().getLocalMetastore().getTable("saved_geo", tableName);
+        Column restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(table.getColumn("v")), Column.class);
+        Expr expression = restored.getGeneratedColumnExpr(table.getIdToColumn());
+        Scope scope = new Scope(RelationId.anonymous(), new RelationFields(table.getBaseSchema().stream()
+                .map(column -> new Field(column.getName(), column.getType(), null, null)).toList()));
+        ExpressionAnalyzer.analyzeExpression(expression, new AnalyzeState(), scope, context);
+        assertGeometryDescriptor(expression);
+    }
+
     private static void assertMaterializedViewArrayDescriptor(MaterializedView mv, GeoTypeDescriptor descriptor)
             throws Exception {
         assertNotNull(mv.getColumn("added"));
@@ -222,6 +242,57 @@ class SavedSqlGeoValidatorTest {
         ArrayType arrayType = assertInstanceOf(ArrayType.class, array.getType());
         GeoType item = assertInstanceOf(GeoType.class, arrayType.getItemType());
         assertEquals(descriptor, item.getGeoDescriptor());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ST_GeogFromText(wkt)", "ST_GeomFromText(wkt,'EPSG:03857')"})
+    void rejectsSyncMvGeoColumns(String geo) {
+        for (String expr : List.of(geo, "[" + geo + "]")) {
+            StatementBase stmt = SqlParser.parseSingleStatement(
+                    "CREATE MATERIALIZED VIEW bad_sync AS SELECT id," + expr + " AS v" + BASE,
+                    context.getSessionVariable().getSqlMode());
+            SemanticException error = assertThrows(SemanticException.class, () -> Analyzer.analyze(stmt, context));
+            assertTrue(error.getMessage().contains(
+                    "GEOGRAPHY/GEOMETRY types are not supported as synchronous materialized view columns"),
+                    error::getMessage);
+        }
+    }
+
+    @Test
+    void restoresSyncMvGeoExpressionsFromIndexMetadata() throws Exception {
+        String mvName = "sync_geo_len";
+        sql.withMaterializedView("CREATE MATERIALIZED VIEW " + mvName + " AS SELECT id,"
+                + "length(ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1])) AS n" + BASE);
+        try {
+            var metastore = context.getGlobalStateMgr().getLocalMetastore();
+            OlapTable table = assertInstanceOf(OlapTable.class, metastore.getTable("saved_geo", "geo_src"));
+            MaterializedIndexMeta index = table.getIndexMetaByMetaId(table.getIndexMetaIdByName(mvName));
+            MaterializedIndexMeta restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(index),
+                    MaterializedIndexMeta.class);
+            String savedSql = restored.getViewDefineSql();
+            assertTrue(savedSql.contains("ARRAY<GEOMETRY('EPSG:03857')>"), savedSql);
+            QueryStatement query = (QueryStatement) analyze(savedSql);
+            assertGeometryDescriptor(query.getQueryRelation().getOutputExpression().get(1));
+
+            table.analyzeRollupIndexMeta(restored);
+            Column column = restored.getSchema().stream().filter(c -> c.getName().equals("mv_n"))
+                    .findFirst().orElseThrow();
+            assertGeometryDescriptor(column.getDefineExpr());
+        } finally {
+            sql.dropMaterializedView(mvName);
+        }
+    }
+
+    private static void assertGeometryDescriptor(Expr expression) {
+        List<ArrayExpr> arrays = new ArrayList<>();
+        expression.collect(ArrayExpr.class, arrays);
+        assertEquals(1, arrays.size());
+        ArrayExpr array = arrays.get(0);
+        ArrayType type = assertInstanceOf(ArrayType.class, array.getType());
+        GeoTypeDescriptor expected = new GeoTypeDescriptor(GeoTypeDescriptor.LogicalType.GEOMETRY,
+                GeoTypeDescriptor.EdgeAlgorithm.PLANAR, "EPSG:03857", 3857);
+        assertEquals(expected, assertInstanceOf(GeoType.class, type.getItemType()).getGeoDescriptor());
+        assertEquals(expected, assertInstanceOf(GeoType.class, array.getChild(0).getType()).getGeoDescriptor());
     }
 
     private static void checkQueryTraversal(String geo, String view) throws Exception {

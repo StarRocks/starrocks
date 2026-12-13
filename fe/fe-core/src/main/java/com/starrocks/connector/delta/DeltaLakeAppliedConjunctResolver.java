@@ -35,7 +35,13 @@ import java.util.function.Predicate;
  * still includes the rows they filter out. The exception is a string-to-temporal cast on string partition columns,
  * which the connector prunes files with separately.
  */
-public class DeltaLakeAppliedConjunctResolver implements AppliedConjunctResolver {
+public final class DeltaLakeAppliedConjunctResolver implements AppliedConjunctResolver {
+    // stateless: one instance serves every scan
+    public static final DeltaLakeAppliedConjunctResolver INSTANCE = new DeltaLakeAppliedConjunctResolver();
+
+    private DeltaLakeAppliedConjunctResolver() {
+    }
+
     @Override
     public Predicate<ScalarOperator> resolve(LogicalScanOperator scan, Statistics scanStatistics,
                                              SessionVariable sessionVariable) {

@@ -26,6 +26,7 @@
 #include <map>
 #include <mutex>
 #include <numeric>
+#include <random>
 #include <set>
 #include <thread>
 #include <tuple>
@@ -39,6 +40,7 @@
 #include "cache/datacache.h"
 #include "cache/mem_cache/lrucache_engine.h"
 #include "cache/mem_cache/page_cache.h"
+#include "column/binary_column.h"
 #include "column/chunk.h"
 #include "column/chunk_factory.h"
 #include "column/datum_tuple.h"
@@ -5602,6 +5604,109 @@ void LakeTabletReaderSpit::check_warm_ranges_of_bundled_segment(bool encrypted) 
     EXPECT_EQ(22, rows);
     reader->close();
     for (const auto& handle : handles) EXPECT_TRUE(handle.expired());
+}
+
+// The dictionary page of a read column whose data pages are all dictionary-encoded is warmed with the index roots. It
+// is written before the column's data pages, so in a column larger than a cache block it is in another block than the
+// ordinal index root, and the column iterator reads it when it opens.
+TEST_F(LakeTabletReaderSpit, test_index_warm_includes_dict_pages) {
+    auto* c1 = _tablet_metadata->mutable_schema()->mutable_column(1);
+    c1->set_type("VARCHAR");
+    c1->set_length(64);
+    _tablet_schema = TabletSchema::create(_tablet_metadata->schema());
+    _schema = std::make_shared<Schema>(ChunkHelper::convert_schema(_tablet_schema));
+
+    // 16 distinct values in random order: dictionary-encoded, over several data pages.
+    constexpr int kRows = 100000;
+    std::mt19937 rng(20261210);
+    std::vector<std::string> values;
+    for (int i = 0; i < 16; ++i) {
+        values.push_back("value-" + std::to_string(i));
+    }
+    auto keys = Int32Column::create();
+    auto strings = BinaryColumn::create();
+    for (int i = 0; i < kRows; ++i) {
+        keys->append(i);
+        strings->append(Slice(values[rng() % values.size()]));
+    }
+    Chunk chunk({std::move(keys), std::move(strings)}, _schema);
+    VersionedTablet tablet(_tablet_mgr.get(), _tablet_metadata);
+    ASSIGN_OR_ABORT(auto writer, tablet.new_writer(kHorizontal, next_id()));
+    ASSERT_OK(writer->open());
+    ASSERT_OK(writer->write(chunk));
+    ASSERT_OK(writer->finish());
+    ASSERT_EQ(1, writer->segments().size());
+    auto* rowset = _tablet_metadata->add_rowsets();
+    rowset->set_overlapped(false);
+    rowset->set_id(1);
+    rowset->set_num_rows(kRows);
+    auto* segment_meta = rowset->add_segment_metas();
+    segment_meta->set_filename(writer->segments()[0].path);
+    segment_meta->set_size(writer->segments()[0].size.value());
+    writer->close();
+    _tablet_metadata->set_version(2);
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
+
+    constexpr int32_t kBlockSize = 4096;
+#ifdef USE_STAROS
+    ConfigResetGuard<int32_t> block_guard(&config::starlet_star_cache_block_size_bytes, kBlockSize);
+#endif
+    ConfigResetGuard<bool> warm_guard(&config::lake_scan_warm_index, true);
+    ConfigResetGuard<bool> open_guard(&config::lake_scan_parallel_segment_open, false);
+    const bool old_scheduler = g_remote_io_scheduler_enabled.exchange(true);
+    auto* sync = SyncPoint::GetInstance();
+    sync->EnableProcessing();
+    DeferOp cleanup([&] {
+        sync->ClearAllCallBacks();
+        sync->DisableProcessing();
+        g_remote_io_scheduler_enabled.store(old_scheduler);
+    });
+    std::vector<std::pair<int64_t, size_t>> ranges;
+    sync->SetCallBack("TabletReader::warm_prepared_indexes::warm", [&](void* arg) {
+        auto* call = static_cast<IndexWarmCall*>(arg);
+        ranges.emplace_back(std::get<0>(*call), std::get<1>(*call));
+        *std::get<2>(*call) = std::make_shared<FakeIndexWarmHandle>();
+    });
+
+    _tablet_mgr->metacache()->prune();
+    std::unique_ptr<ColumnPredicate> pred(new_column_lt_predicate(get_type_info(TYPE_INT), 0, "10"));
+    auto reader = std::make_shared<TabletReader>(_tablet_mgr.get(), _tablet_metadata, *_schema);
+    ASSERT_OK(reader->prepare());
+    TabletReaderParams params;
+    params.reader_type = READER_QUERY;
+    PredicateAndNode root;
+    root.add_child(PredicateColumnNode(pred.get()));
+    params.pred_tree = PredicateTree::create(std::move(root));
+    ASSERT_OK(reader->open(params));
+    auto out = ChunkFactory::new_chunk(*_schema, 1024);
+    int64_t rows = 0;
+    while (true) {
+        out->reset();
+        auto st = reader->get_next(out.get());
+        if (st.is_end_of_file()) break;
+        ASSERT_OK(st);
+        rows += out->num_rows();
+    }
+    EXPECT_EQ(10, rows);
+    reader->close();
+    EXPECT_EQ(1, reader->stats().lake_prepared_tablet_warm_index_segments);
+
+    auto rowsets = Rowset::get_rowsets(_tablet_mgr.get(), _tablet_metadata);
+    ASSERT_EQ(1, rowsets.size());
+    ASSIGN_OR_ABORT(auto segments, rowsets[0]->segments(false));
+    ASSERT_EQ(1, segments.size());
+    const ColumnReader* column = segments[0]->column(1);
+    ASSERT_TRUE(column->all_dict_encoded());
+    const PagePointer dict = column->get_dict_page_pointer();
+    ASSERT_GT(dict.size, 0);
+#ifdef USE_STAROS
+    // Otherwise the block of the ordinal index root would cover it anyway.
+    ASSERT_NE(dict.offset / kBlockSize, column->index_root_pages().ordinal.offset / kBlockSize);
+#endif
+    EXPECT_TRUE(std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) {
+        return range.first <= static_cast<int64_t>(dict.offset) &&
+               static_cast<int64_t>(dict.offset + dict.size) <= range.first + static_cast<int64_t>(range.second);
+    }));
 }
 
 } // namespace starrocks::lake

@@ -1,0 +1,91 @@
+// Copyright 2021-present StarRocks, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package com.starrocks.connector.iceberg;
+
+import com.starrocks.catalog.IcebergTable;
+import com.starrocks.sql.ast.expression.BinaryType;
+import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.type.IntegerType;
+import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
+
+import java.util.List;
+import java.util.Set;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+public class IcebergPartitionPredicatesTest {
+    @Test
+    public void testOnPartitionSourceColumns() {
+        ColumnRefOperator tenant = new ColumnRefOperator(1, IntegerType.INT, "Tenant", true);
+        ColumnRefOperator v = new ColumnRefOperator(2, IntegerType.INT, "v", true);
+        Set<String> partitionColumns = Set.of("tenant");
+        assertTrue(IcebergPartitionPredicates.onPartitionSourceColumns(
+                new BinaryPredicateOperator(BinaryType.EQ, tenant, ConstantOperator.createInt(1)), partitionColumns));
+        assertFalse(IcebergPartitionPredicates.onPartitionSourceColumns(
+                new BinaryPredicateOperator(BinaryType.EQ, tenant, v), partitionColumns));
+        assertFalse(IcebergPartitionPredicates.onPartitionSourceColumns(ConstantOperator.TRUE, partitionColumns));
+        BinaryPredicateOperator derived =
+                new BinaryPredicateOperator(BinaryType.GE, tenant, ConstantOperator.createInt(1));
+        derived.setNotEvalEstimate(true);
+        assertFalse(IcebergPartitionPredicates.onPartitionSourceColumns(derived, partitionColumns));
+    }
+
+    // The facts the file-level source and the applied-conjunct resolver both read from one place.
+    @Test
+    public void testClassifyPartitionConjunct() {
+        IcebergTable table = Mockito.mock(IcebergTable.class);
+        Mockito.when(table.getPartitionSourceColumnNames()).thenReturn(Set.of("tenant"));
+        Mockito.when(table.getPartitionColumnNames()).thenReturn(List.of("tenant"));
+        Set<String> identityInEverySpec = Set.of("tenant");
+        ColumnRefOperator tenant = new ColumnRefOperator(1, IntegerType.INT, "Tenant", true);
+        ColumnRefOperator v = new ColumnRefOperator(2, IntegerType.INT, "v", true);
+
+        IcebergPartitionPredicates.PartitionConjunct identity = IcebergPartitionPredicates.classify(
+                new BinaryPredicateOperator(BinaryType.EQ, tenant, ConstantOperator.createInt(1)), table,
+                identityInEverySpec);
+        assertEquals("tenant", identity.name());
+        assertTrue(identity.bareColumn());
+        assertTrue(identity.onSourceColumns());
+        assertTrue(identity.prunable());
+        assertTrue(identity.resolvedByPartitionValues());
+        assertTrue(identity.identityInEverySpec());
+
+        // a cast names the same source column but the partition values do not decide the conjunct
+        IcebergPartitionPredicates.PartitionConjunct cast = IcebergPartitionPredicates.classify(
+                new BinaryPredicateOperator(BinaryType.EQ, new CastOperator(IntegerType.BIGINT, tenant),
+                        ConstantOperator.createInt(1)), table, identityInEverySpec);
+        assertEquals("tenant", cast.name());
+        assertFalse(cast.bareColumn());
+        assertTrue(cast.onSourceColumns());
+        assertFalse(cast.resolvedByPartitionValues());
+        assertTrue(cast.identityInEverySpec());
+
+        assertFalse(IcebergPartitionPredicates.classify(
+                new BinaryPredicateOperator(BinaryType.EQ, v, ConstantOperator.createInt(1)), table,
+                identityInEverySpec)
+                .onSourceColumns());
+        IcebergPartitionPredicates.PartitionConjunct leaf =
+                IcebergPartitionPredicates.classify(ConstantOperator.TRUE, table, identityInEverySpec);
+        assertNull(leaf.column());
+        assertNull(leaf.name());
+    }
+}

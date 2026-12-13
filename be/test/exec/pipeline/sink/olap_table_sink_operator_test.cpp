@@ -27,6 +27,8 @@
 #include "base/testutil/assert.h"
 #include "base/testutil/sync_point.h"
 #include "base/utility/defer_op.h"
+#include "column/chunk.h"
+#include "column/fixed_length_column.h"
 #include "common/thread/threadpool.h"
 #include "exec/exec_env.h"
 #include "exec/pipeline/fragment_context.h"
@@ -39,7 +41,8 @@ namespace {
 using namespace std::chrono_literals;
 
 // An AsyncDataSink whose channels are closed as soon as is_close_done() is asked, and whose final close() can be
-// held until the test releases it, standing in for a slow combined txn log write.
+// held until the test releases it, standing in for a slow combined txn log write. Its first eagain_sends sends return
+// EAgain, as a send waiting for a partition request does, and is_full() answers full.
 class SlowCloseSink final : public AsyncDataSink {
 public:
     Status prepare(RuntimeState* state) override { return Status::OK(); }
@@ -48,9 +51,16 @@ public:
     Status try_open(RuntimeState* state) override { return Status::OK(); }
     bool is_open_done() override { return true; }
     Status open_wait() override { return Status::OK(); }
-    bool is_full() override { return false; }
-    Status send_chunk_nonblocking(RuntimeState* state, Chunk* chunk) override { return Status::OK(); }
-    Status try_close(RuntimeState* state) override { return Status::OK(); }
+    bool is_full() override { return full; }
+    Status send_chunk_nonblocking(RuntimeState* state, Chunk* chunk) override {
+        return sends++ < eagain_sends ? Status::EAgain("") : Status::OK();
+    }
+    Status try_close(RuntimeState* state) override {
+        if (try_close_calls++ == 0) {
+            sends_before_try_close = sends;
+        }
+        return Status::OK();
+    }
     Status close_wait(RuntimeState* state, Status close_status) override { return close_status; }
     bool is_close_done() override { return channels_closed; }
     void set_profile(RuntimeProfile* profile) override {}
@@ -72,6 +82,11 @@ public:
     }
 
     std::atomic<bool> channels_closed = true;
+    std::atomic<bool> full = false;
+    int eagain_sends = 0;
+    std::atomic<int> sends = 0;
+    std::atomic<int> try_close_calls = 0;
+    int sends_before_try_close = -1;
     bool hold_close = false;
     Status close_result = Status::OK();
 
@@ -112,6 +127,14 @@ protected:
         _op = std::make_shared<OlapTableSinkOperator>(&_factory, 0, Operator::s_pseudo_plan_node_id_for_final_sink, 0,
                                                       0, &_sink, _fragment_ctx, _num_sinkers);
         ASSERT_OK(_op->prepare(_runtime_state));
+    }
+
+    static ChunkPtr one_row_chunk() {
+        auto chunk = std::make_shared<Chunk>();
+        auto column = Int32Column::create();
+        column->append(1);
+        chunk->append_column(std::move(column), 0);
+        return chunk;
     }
 
     // Polls pending_finish() the way the pipeline poller does, until it reports the driver can finish.
@@ -163,6 +186,39 @@ TEST_F(OlapTableSinkOperatorTest, close_does_not_block_the_caller) {
     ASSERT_TRUE(wait_until_close_finished());
     EXPECT_EQ(1, _sink.close_calls);
     EXPECT_FALSE(_sink.concurrent_close);
+    EXPECT_FALSE(_runtime_state->is_cancelled());
+}
+
+// The last chunk waits for a partition request: its send returned EAgain, and the sink is full until the request is
+// done. pending_finish() runs on the pipeline poller: it must keep the chunk while the sink is full, then send it once,
+// and close only after that.
+TEST_F(OlapTableSinkOperatorTest, resends_the_last_chunk_once_the_partition_request_is_done) {
+    _sink.channels_closed = false;
+    _sink.eagain_sends = 1;
+    ASSERT_OK(_op->push_chunk(_runtime_state, one_row_chunk()));
+    EXPECT_EQ(1, _sink.sends);
+
+    _sink.full = true;
+    // Not the last sinker, which would report audit statistics through a workgroup this fragment lacks.
+    _num_sinkers = 2;
+    ASSERT_OK(_op->set_finishing(_runtime_state));
+    EXPECT_TRUE(_op->pending_finish());
+    EXPECT_TRUE(_op->pending_finish());
+    EXPECT_EQ(1, _sink.sends);
+    EXPECT_EQ(0, _sink.try_close_calls);
+    EXPECT_EQ(0, _sink.close_calls);
+
+    _sink.full = false;
+    EXPECT_TRUE(_op->pending_finish());
+    EXPECT_EQ(2, _sink.sends);
+    // The channels were closed only after the chunk went out.
+    EXPECT_EQ(1, _sink.try_close_calls);
+    EXPECT_EQ(2, _sink.sends_before_try_close);
+
+    _sink.channels_closed = true;
+    ASSERT_TRUE(wait_until_close_finished());
+    EXPECT_EQ(2, _sink.sends);
+    EXPECT_EQ(1, _sink.close_calls);
     EXPECT_FALSE(_runtime_state->is_cancelled());
 }
 

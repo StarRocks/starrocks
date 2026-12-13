@@ -23,6 +23,7 @@ import com.starrocks.common.tvr.TvrTableDelta;
 import com.starrocks.common.tvr.TvrTableDeltaTrait;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.tvr.TvrVersionRange;
+import com.starrocks.connector.iceberg.IcebergAppliedConjunctResolver;
 import com.starrocks.connector.iceberg.IcebergDeleteSchema;
 import com.starrocks.connector.iceberg.IcebergMORParams;
 import com.starrocks.connector.iceberg.IcebergTableMORParams;
@@ -31,6 +32,7 @@ import com.starrocks.sql.optimizer.operator.OperatorVisitor;
 import com.starrocks.sql.optimizer.operator.ScanOperatorPredicates;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.statistics.scan.AppliedConjunctResolver;
 
 import java.util.HashSet;
 import java.util.Map;
@@ -173,5 +175,10 @@ public class LogicalIcebergScanOperator extends LogicalScanOperator {
             builder.tableFullMORParams = scanOperator.tableFullMORParams;
             return this;
         }
+    }
+
+    @Override
+    public AppliedConjunctResolver appliedConjunctResolver() {
+        return IcebergAppliedConjunctResolver.INSTANCE;
     }
 }

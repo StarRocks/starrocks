@@ -767,8 +767,6 @@ public class Load {
         LOG.debug("after init column, exprMap: {}", exprsByName);
     }
 
-<<<<<<< HEAD
-=======
     /**
      * Reject a flexible partial update (each row updates only the columns present in it) that cannot be applied
      * correctly. A shape that slips through would not fail: the load would report success and leave some column
@@ -785,10 +783,7 @@ public class Load {
      * <li>a table with an auto-increment column;</li>
      * <li>a table that a schema change is rewriting a column of: the shadow column is filled through a mapping,
      * so it is in no row's column set;</li>
-     * <li>a table with a column named {@link #LOAD_CSET_COLUMN}, which the plan addresses by name;</li>
-     * <li>a table with a vector index column that has no valid default vector, unless {@link #LOAD_OP_COLUMN} is
-     * the constant delete: a row may omit it even when the columns header names it, and a new key would then get
-     * an empty vector, which the vector index rejects at publish.</li>
+     * <li>a table with a column named {@link #LOAD_CSET_COLUMN}, which the plan addresses by name.</li>
      * </ul>
      */
     public static void checkFlexiblePartialUpdate(Table tbl, String mergeCondition,
@@ -854,25 +849,6 @@ public class Load {
                         + LOAD_CSET_COLUMN + " (the name is used for the hidden per-row column-set column)");
             }
         }
-        // getPartialUpateColumns runs this check on the columns header of a plain partial update. A flexible row
-        // may omit any column but the keys, so here every row has to be taken as carrying only the keys. As there,
-        // a load whose __op is the constant delete writes no rows, so it cannot leave a new key without a vector.
-        if (columnExprDescs == null || !isConstantDeleteLoad(columnExprDescs)) {
-            List<String> keyColumns = new ArrayList<>();
-            for (Column col : olapTable.getBaseSchema()) {
-                if (col.isKey()) {
-                    keyColumns.add(col.getName());
-                }
-            }
-            Optional<String> vectorIndexError =
-                    IndexAnalyzer.findPartialUpdateVectorIndexError(olapTable, keyColumns);
-            if (vectorIndexError.isPresent()) {
-                throw new DdlException("Flexible partial update is not supported on a table with a vector index"
-                        + " column that has no valid default vector, because any row may omit the column. Give the"
-                        + " column a default vector the index accepts, or use a plain partial update whose columns"
-                        + " include it. Detail: " + vectorIndexError.get());
-            }
-        }
     }
 
     /**
@@ -896,19 +872,6 @@ public class Load {
         return true;
     }
 
-    private static boolean isConstantDeleteLoad(List<ImportColumnDesc> columnExprs) {
-        for (ImportColumnDesc desc : columnExprs) {
-            if (LOAD_OP_COLUMN.equalsIgnoreCase(desc.getColumnName())) {
-                Expr expr = desc.getExpr();
-                return (expr instanceof StringLiteral
-                        && "delete".equalsIgnoreCase(((StringLiteral) expr).getStringValue()))
-                        || (expr instanceof IntLiteral && ((IntLiteral) expr).getValue() == TOpType.DELETE.getValue());
-            }
-        }
-        return false;
-    }
-
->>>>>>> cd4b606 ([Enhancement] Support flexible partial update in row mode for shared-data primary key tables (experimental, default off) (#85324))
     public static List<Column> getPartialUpateColumns(Table tbl, List<ImportColumnDesc> columnExprs,
                                                       List<Boolean> missAutoIncrementColumn) throws StarRocksException {
         Set<String> specified = columnExprs.stream()

@@ -568,7 +568,6 @@ StatusOr<bool> RowsetUpdateState::file_exist(const std::string& full_path) {
 // materializing one per segment.
 static const Filter kNoRowSelector;
 
-<<<<<<< HEAD
 // The table-level flat JSON config the rewritten segment must be written with. It is read from the
 // version-pinned publish metadata, not from TabletManager's metadata cache: a cache miss there would
 // silently fall back to the be.conf globals and undo the table's own flat_json properties. Returns
@@ -580,7 +579,8 @@ std::shared_ptr<FlatJsonConfig> publish_flat_json_config(const RowsetUpdateState
     auto config = std::make_shared<FlatJsonConfig>();
     config->update(params.metadata->flat_json_config());
     return config;
-=======
+}
+
 Status RowsetUpdateState::_rewrite_flexible_segment(uint32_t segment_id, const RowsetUpdateStateParams& params,
                                                     const FileInfo& src,
                                                     const std::shared_ptr<FlatJsonConfig>& flat_json_config,
@@ -683,7 +683,6 @@ Status RowsetUpdateState::_rewrite_flexible_segment(uint32_t segment_id, const R
     return SegmentRewriter::rewrite_full_row_lake(src, file_info, params.tablet_schema, flat_json_config,
                                                   value_column_ids, write_columns, segment_id, params.tablet,
                                                   std::move(vector_index_opts), &file_info->vector_index_ids);
->>>>>>> cd4b606 ([Enhancement] Support flexible partial update in row mode for shared-data primary key tables (experimental, default off) (#85324))
 }
 
 Status RowsetUpdateState::rewrite_segment(uint32_t segment_id, int64_t txn_id, const RowsetUpdateStateParams& params,
@@ -830,7 +829,7 @@ Status RowsetUpdateState::rewrite_segment(uint32_t segment_id, int64_t txn_id, c
             SegmentFileInfo file_info;
             file_info.path = params.tablet->segment_location(dest_path);
             // No table flat JSON config: like the other partial update rewrites here, the new segment follows be.conf.
-            RETURN_IF_ERROR(_rewrite_flexible_segment(segment_id, params, src, nullptr, unmodified_column_ids,
+            RETURN_IF_ERROR(_rewrite_flexible_segment(segment_id, params, src, flat_json_config, unmodified_column_ids,
                                                       std::move(vector_index_opts), &file_info));
             file_info.path = dest_path;
             // Every column goes through a column writer, so a synchronous vector index of the dest has been

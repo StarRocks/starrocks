@@ -20,11 +20,13 @@ import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.tvr.TvrVersionRange;
+import com.starrocks.connector.paimon.PaimonAppliedConjunctResolver;
 import com.starrocks.sql.optimizer.operator.OperatorType;
 import com.starrocks.sql.optimizer.operator.OperatorVisitor;
 import com.starrocks.sql.optimizer.operator.ScanOperatorPredicates;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.statistics.scan.AppliedConjunctResolver;
 
 import java.util.Map;
 
@@ -95,5 +97,10 @@ public class LogicalPaimonScanOperator extends LogicalScanOperator {
             builder.predicates = scanOperator.predicates.clone();
             return this;
         }
+    }
+
+    @Override
+    public AppliedConjunctResolver appliedConjunctResolver() {
+        return PaimonAppliedConjunctResolver.INSTANCE;
     }
 }

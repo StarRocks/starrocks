@@ -58,7 +58,7 @@ public class Statistics {
     // conjunct that keeps some partitions only in part, counted by the share of their range it covers. Never null.
     private final List<ScalarOperator> estimatedConjuncts;
     public enum RowCountGranularity {
-        TABLE, MANIFEST, PARTITION, FILE
+        TABLE, MANIFEST, PARTITION
     }
 
     private final RowCountGranularity rowCountGranularity;
@@ -202,6 +202,15 @@ public class Statistics {
     }
 
     /**
+     * Whether the source that computed these statistics reported the applied conjuncts. A source that reports none
+     * reports an empty list: that is not the same as not reporting at all, where the connector's resolver still
+     * derives them (see ScanAppliedConjuncts).
+     */
+    public boolean hasReportedAppliedConjuncts() {
+        return appliedConjuncts != null;
+    }
+
+    /**
      * The applied conjuncts whose selectivity the row count includes as an estimate (a partition conjunct matching
      * some partitions only in part) rather than exactly; empty when none.
      */
@@ -209,19 +218,12 @@ public class Statistics {
         return estimatedConjuncts;
     }
 
-    /**
-     * Whether the row count was counted from the individual files the scan reads.
-     */
-    public boolean isFileGranularRowCount() {
-        return rowCountGranularity == RowCountGranularity.FILE;
-    }
-
     public RowCountGranularity getRowCountGranularity() {
         return rowCountGranularity;
     }
 
     public boolean isPartitionGranularRowCount() {
-        return rowCountGranularity == RowCountGranularity.PARTITION || isFileGranularRowCount();
+        return rowCountGranularity == RowCountGranularity.PARTITION;
     }
 
     public ColumnRefSet getUsedColumns() {
@@ -420,11 +422,6 @@ public class Statistics {
         /** The applied conjuncts (see {@link #setAppliedConjuncts}) the row count includes only as an estimate. */
         public Builder setEstimatedConjuncts(List<ScalarOperator> estimatedConjuncts) {
             this.estimatedConjuncts = estimatedConjuncts == null ? List.of() : List.copyOf(estimatedConjuncts);
-            return this;
-        }
-
-        public Builder setFileGranularRowCount(boolean fileGranularRowCount) {
-            this.rowCountGranularity = fileGranularRowCount ? RowCountGranularity.FILE : RowCountGranularity.TABLE;
             return this;
         }
 

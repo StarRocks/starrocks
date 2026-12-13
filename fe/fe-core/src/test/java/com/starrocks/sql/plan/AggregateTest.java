@@ -2205,6 +2205,29 @@ public class AggregateTest extends PlanTestBase {
         assertContains(plan, "args: BOOLEAN; result: BIGINT");
     }
 
+    // sum over a DECIMAL256 returns DECIMAL256, so sum(x + c) is rewritten to sum(x) + count(x) * c in DECIMAL256:
+    // both the new sum and count(x) * c keep that width instead of falling back to DECIMAL128.
+    @Test
+    public void testRewriteSumByAssociativeOnDecimal256() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE t_sum_dec256 (k int NOT NULL, d256 decimal(76, 2)) " +
+                "DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        try {
+            for (String sum : new String[] {"sum(d256 + 1)", "sum(d256 - 1)", "sum(1 + d256)", "sum(d256 + 1.555)"}) {
+                String plan = getVerboseExplain("select " + sum + " from t_sum_dec256");
+                assertContains(plan, "count[");
+                assertContains(plan, "args: DECIMAL256; result: DECIMAL256(76,");
+                assertNotContains(plan, "DECIMAL128");
+            }
+        } finally {
+            starRocksAssert.dropTable("t_sum_dec256");
+        }
+        // the cast to DECIMAL256 stays: sum(DECIMAL64) returns DECIMAL128, not the DECIMAL256 of the original sum
+        String plan = getVerboseExplain("select sum(cast(id_decimal as decimal(76, 2)) + 1) from test_all_type");
+        assertContains(plan, "count[");
+        assertContains(plan, "args: DECIMAL256; result: DECIMAL256(76,2)");
+        assertNotContains(plan, "args: DECIMAL64; result: DECIMAL256");
+    }
+
     @Test
     public void testRewriteSumByAssociativeRule() throws Exception {
         // 1. different types

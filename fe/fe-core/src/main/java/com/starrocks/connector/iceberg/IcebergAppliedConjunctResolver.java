@@ -18,8 +18,6 @@ import com.starrocks.catalog.IcebergTable;
 import com.starrocks.connector.PartitionCastPredicatePruner;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.optimizer.operator.logical.LogicalScanOperator;
-import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
-import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates;
 import com.starrocks.sql.optimizer.statistics.Statistics;
@@ -43,7 +41,13 @@ import java.util.function.Predicate;
  * manifest and the file path: the CAST(c AS DATETIME) &lt;op&gt; &lt;temporal const&gt; shape the manifest range
  * check handles, on a table without partition transform evolution (whose file partition values are not read).
  */
-public class IcebergAppliedConjunctResolver implements AppliedConjunctResolver {
+public final class IcebergAppliedConjunctResolver implements AppliedConjunctResolver {
+    // stateless: one instance serves every scan
+    public static final IcebergAppliedConjunctResolver INSTANCE = new IcebergAppliedConjunctResolver();
+
+    private IcebergAppliedConjunctResolver() {
+    }
+
     @Override
     public Predicate<ScalarOperator> resolve(LogicalScanOperator scan, Statistics scanStatistics,
                                              SessionVariable sessionVariable) {
@@ -98,19 +102,20 @@ public class IcebergAppliedConjunctResolver implements AppliedConjunctResolver {
         }
         Set<String> identityPartitionColumns = identityColumns;
         boolean castResidualPrunes = !table.hasPartitionTransformedEvolution();
+        Set<String> partitionSourceColumns = table.getPartitionSourceColumnNames();
         ScalarOperatorToIcebergExpr.IcebergContext context =
                 new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct());
         ScalarOperatorToIcebergExpr converter = new ScalarOperatorToIcebergExpr();
         return conjunct -> {
-            // a leaf (TRUE, a bare boolean column) has no operand
-            ScalarOperator column = conjunct.getChildren().isEmpty() ? null : conjunct.getChild(0);
-            if (column == null
-                    || (!column.isColumnRef() && !(column instanceof CastOperator && column.getChild(0).isColumnRef()))) {
+            IcebergPartitionPredicates.PartitionConjunct partitionConjunct =
+                    IcebergPartitionPredicates.classify(conjunct, table, identityPartitionColumns,
+                            partitionSourceColumns);
+            String name = partitionConjunct.name();
+            // a leaf (TRUE, a bare boolean column) names no column
+            if (name == null) {
                 return false;
             }
-            ColumnRefOperator ref = column.isColumnRef() ? (ColumnRefOperator) column : column.getChild(0).cast();
-            String name = StringUtils.lowerCase(ref.getName());
-            if (!identityPartitionColumns.contains(name)) {
+            if (!partitionConjunct.identityInEverySpec()) {
                 return false;
             }
             if (multiValuedIdentityColumns.contains(name)) {
