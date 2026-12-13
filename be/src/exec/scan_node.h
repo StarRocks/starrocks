@@ -154,6 +154,18 @@ public:
 
     std::vector<ExprContext*>& get_heavy_expr_ctxs() { return _heavy_expr_ctxs; }
 
+<<<<<<< HEAD
+=======
+    bool uses_heavy_expr_slot(ExprContext* context) const;
+
+    // Set once at fragment setup (FragmentExecutor tree walk): true when a row-reducing operator
+    // (e.g. a SELECT for a residual predicate that could not be pushed into this scan) sits ABOVE
+    // this scan but below the TopN limit. An ANN top-k scan reads this so the vector filter resolver
+    // can route to exact brute-force when the top-k underfill fallback is enabled.
+    virtual void set_filtered_above_iterator(bool v) { _filtered_above_iterator = v; }
+    bool is_filtered_above_iterator() const { return _filtered_above_iterator; }
+
+>>>>>>> 9934228 ([BugFix] Apply heavy-slot runtime IN filters after scan heavy expressions are materialized (#86688))
 protected:
     RuntimeProfile::Counter* _bytes_read_counter = nullptr; // # bytes read from the scanner
     // # rows/tuples read from the scanner (including those discarded by eval_conjucts())
