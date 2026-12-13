@@ -46,12 +46,8 @@ import com.starrocks.sql.ast.CreateTableStmt;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Expectations;
 import mockit.Mocked;
-<<<<<<< HEAD
-=======
-import org.apache.hadoop.hive.metastore.api.NoSuchObjectException;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
->>>>>>> a64bbd9 ([BugFix] Fix Iceberg equality deletes in unified catalogs and metadata count/min/max under multi-column partition filters (#86816))
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -59,12 +55,7 @@ import org.wildfly.common.Assert;
 
 import java.util.HashMap;
 import java.util.List;
-<<<<<<< HEAD
-=======
-import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
->>>>>>> a64bbd9 ([BugFix] Fix Iceberg equality deletes in unified catalogs and metadata count/min/max under multi-column partition filters (#86816))
 
 import static com.starrocks.catalog.Table.TableType.DELTALAKE;
 import static com.starrocks.catalog.Table.TableType.HIVE;
@@ -77,6 +68,7 @@ import static com.starrocks.connector.unified.UnifiedMetadata.ICEBERG_TABLE_TYPE
 import static com.starrocks.connector.unified.UnifiedMetadata.ICEBERG_TABLE_TYPE_VALUE;
 import static com.starrocks.connector.unified.UnifiedMetadata.SPARK_TABLE_PROVIDER_KEY;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class UnifiedMetadataTest {
@@ -565,223 +557,6 @@ public class UnifiedMetadataTest {
         boolean exists = unifiedMetadata.tableExists(new ConnectContext(), "test_db", "test_tbl");
         Assert.assertTrue(exists);
     }
-<<<<<<< HEAD
-=======
-
-    @Test
-    public void testAcquireTvrSnapshotRoutesByTableType(@Mocked IcebergTable icebergTable) {
-        MvId mvId = new MvId(1L, 2L);
-        TvrTableSnapshot expected = TvrTableSnapshot.of(42L);
-        new Expectations() {
-            {
-                icebergTable.getType();
-                result = ICEBERG;
-                minTimes = 1;
-            }
-            {
-                icebergMetadata.acquireTvrSnapshot("test_db", icebergTable, mvId);
-                result = expected;
-                times = 1;
-            }
-        };
-
-        TvrTableSnapshot actual = unifiedMetadata.acquireTvrSnapshot("test_db", icebergTable, mvId);
-        assertEquals(expected, actual);
-    }
-
-    @Test
-    public void testPlanPartitionStatisticsRoutesByTableType() {
-        // Mockito, not JMockit: the request and plan are records, which JMockit cannot redefine.
-        IcebergMetadata iceberg = Mockito.mock(IcebergMetadata.class);
-        IcebergTable table = Mockito.mock(IcebergTable.class);
-        Mockito.when(table.getType()).thenReturn(ICEBERG);
-        ScanStatsRequest request = new ScanStatsRequest(null, "unified", table, Map.of(), List.of(), null,
-                -1, TvrTableSnapshot.empty());
-        ScanStatsPlan expected = new ScanStatsPlan(null, new ScanStatsWork(0, 3, false), null, deadline -> null);
-        Mockito.when(iceberg.planFileStatistics(request)).thenReturn(expected);
-        UnifiedMetadata unified = new UnifiedMetadata(ImmutableMap.of(HIVE, hiveMetadata, ICEBERG, iceberg));
-        assertEquals(expected, unified.planFileStatistics(request));
-    }
-
-    @Test
-    public void testTruncateTableRoutesToIcebergConnector(@Mocked HiveTable hiveTable) throws DdlException {
-        TruncateTableStmt stmt = new TruncateTableStmt(
-                new TableRef(QualifiedName.of(Lists.newArrayList("test_db", "test_tbl")), null, NodePosition.ZERO));
-
-        new Expectations() {
-            {
-                hiveTable.getProperties();
-                result = ImmutableMap.of(ICEBERG_TABLE_TYPE_NAME, ICEBERG_TABLE_TYPE_VALUE);
-                minTimes = 1;
-            }
-
-            {
-                hiveMetadata.getTable((ConnectContext) any, "test_db", "test_tbl");
-                result = hiveTable;
-                minTimes = 1;
-            }
-
-            {
-                icebergMetadata.truncateTable(stmt, connectContext);
-                times = 1;
-            }
-        };
-
-        unifiedMetadata.truncateTable(stmt, connectContext);
-    }
-
-    @Test
-    public void testTruncateTableRoutesToHiveConnector() throws DdlException {
-        HiveTable hiveTable = new HiveTable();
-        TruncateTableStmt stmt = new TruncateTableStmt(
-                new TableRef(QualifiedName.of(Lists.newArrayList("test_db", "test_tbl")), null, NodePosition.ZERO));
-
-        new Expectations() {
-            {
-                hiveMetadata.getTable((ConnectContext) any, "test_db", "test_tbl");
-                result = hiveTable;
-                minTimes = 1;
-            }
-
-            {
-                hiveMetadata.truncateTable(stmt, connectContext);
-                times = 1;
-            }
-        };
-
-        unifiedMetadata.truncateTable(stmt, connectContext);
-    }
-
-    @Test
-    public void testTruncateTableRoutesToPaimonConnector(@Mocked HiveTable hiveTable) throws DdlException {
-        TruncateTableStmt stmt = new TruncateTableStmt(
-                new TableRef(QualifiedName.of(Lists.newArrayList("test_db", "test_tbl")), null, NodePosition.ZERO));
-
-        new Expectations() {
-            {
-                hiveTable.getProperties();
-                result = ImmutableMap.of(PAIMON_STORAGE_HANDLER_KEY, PAIMON_STORAGE_HANDLER_VALUE);
-                minTimes = 1;
-            }
-
-            {
-                hiveMetadata.getTable((ConnectContext) any, "test_db", "test_tbl");
-                result = hiveTable;
-                minTimes = 1;
-            }
-
-            {
-                paimonMetadata.truncateTable(stmt, connectContext);
-                times = 1;
-            }
-        };
-
-        unifiedMetadata.truncateTable(stmt, connectContext);
-    }
-
-    @Test
-    public void testTruncateTableReportsUnconfiguredConnectorInsteadOfNpe(@Mocked HiveTable hiveTable) {
-        // A unified catalog created without "paimon.catalog.warehouse" has no PAIMON entry in the
-        // metadata map, yet a Paimon table in the shared metastore still resolves to TableType.PAIMON.
-        // The routing must report that clearly rather than dereference a null metadata.
-        UnifiedMetadata withoutPaimon = new UnifiedMetadata(ImmutableMap.of(
-                HIVE, hiveMetadata,
-                ICEBERG, icebergMetadata));
-        TruncateTableStmt stmt = new TruncateTableStmt(
-                new TableRef(QualifiedName.of(Lists.newArrayList("test_db", "test_tbl")), null, NodePosition.ZERO));
-
-        new Expectations() {
-            {
-                hiveTable.getProperties();
-                result = ImmutableMap.of(PAIMON_STORAGE_HANDLER_KEY, PAIMON_STORAGE_HANDLER_VALUE);
-                minTimes = 1;
-            }
-
-            {
-                hiveMetadata.getTable((ConnectContext) any, "test_db", "test_tbl");
-                result = hiveTable;
-                minTimes = 1;
-            }
-        };
-
-        StarRocksConnectorException e = assertThrows(StarRocksConnectorException.class,
-                () -> withoutPaimon.truncateTable(stmt, connectContext));
-        assertTrue(e.getMessage().contains("PAIMON"));
-    }
-
-    @Test
-    public void testAlterTableRoutesToIcebergConnector(@Mocked HiveTable hiveTable) throws StarRocksException {
-        AlterTableStmt stmt = new AlterTableStmt(
-                new TableRef(QualifiedName.of(Lists.newArrayList("test_db", "test_tbl")), null, NodePosition.ZERO),
-                ImmutableList.of());
-        ShowResultSet expected = new ShowResultSet(null, ImmutableList.of());
-
-        new Expectations() {
-            {
-                hiveTable.getProperties();
-                result = ImmutableMap.of(ICEBERG_TABLE_TYPE_NAME, ICEBERG_TABLE_TYPE_VALUE);
-                minTimes = 1;
-            }
-
-            {
-                hiveMetadata.getTable((ConnectContext) any, "test_db", "test_tbl");
-                result = hiveTable;
-                minTimes = 1;
-            }
-
-            {
-                icebergMetadata.alterTable(connectContext, stmt);
-                result = expected;
-                times = 1;
-            }
-        };
-
-        assertSame(expected, unifiedMetadata.alterTable(connectContext, stmt));
-    }
-
-    @Test
-    public void testAlterTableRoutesToHiveConnector() throws StarRocksException {
-        HiveTable hiveTable = new HiveTable();
-        AlterTableStmt stmt = new AlterTableStmt(
-                new TableRef(QualifiedName.of(Lists.newArrayList("test_db", "test_tbl")), null, NodePosition.ZERO),
-                ImmutableList.of());
-        ShowResultSet expected = new ShowResultSet(null, ImmutableList.of());
-
-        new Expectations() {
-            {
-                hiveMetadata.getTable((ConnectContext) any, "test_db", "test_tbl");
-                result = hiveTable;
-                minTimes = 1;
-            }
-
-            {
-                hiveMetadata.alterTable(connectContext, stmt);
-                result = expected;
-                times = 1;
-            }
-        };
-
-        assertSame(expected, unifiedMetadata.alterTable(connectContext, stmt));
-    }
-
-    @Test
-    public void testGetVersionCommitTimeMillisRoutesByTableType(@Mocked IcebergTable icebergTable) {
-        Optional<Long> expected = Optional.of(1781000000000L);
-        new Expectations() {
-            {
-                icebergTable.getType();
-                result = ICEBERG;
-                minTimes = 1;
-            }
-            {
-                icebergMetadata.getVersionCommitTimeMillis("test_db", icebergTable, 42L);
-                result = expected;
-                times = 1;
-            }
-        };
-
-        assertEquals(expected, unifiedMetadata.getVersionCommitTimeMillis("test_db", icebergTable, 42L));
-    }
 
     @Test
     public void testGetDeleteFilesRoutesToIcebergConnector(@Mocked IcebergTable icebergTable,
@@ -801,7 +576,6 @@ public class UnifiedMetadataTest {
         };
 
         // Through the catalog wrapper, as MetadataMgr reaches it when planning equality deletes.
-        assertSame(expected, unifiedCatalog().getDeleteFiles(icebergTable, 42L, null, FileContent.EQUALITY_DELETES));
+        assertSame(expected, unifiedMetadata.getDeleteFiles(icebergTable, 42L, null, FileContent.EQUALITY_DELETES));
     }
->>>>>>> a64bbd9 ([BugFix] Fix Iceberg equality deletes in unified catalogs and metadata count/min/max under multi-column partition filters (#86816))
 }

@@ -16,11 +16,7 @@ package com.starrocks.connector.unified;
 
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
-<<<<<<< HEAD
-=======
 import com.starrocks.catalog.IcebergTable;
-import com.starrocks.catalog.MvId;
->>>>>>> a64bbd9 ([BugFix] Fix Iceberg equality deletes in unified catalogs and metadata count/min/max under multi-column partition filters (#86816))
 import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.AlreadyExistsException;
@@ -202,20 +198,12 @@ public class UnifiedMetadata implements ConnectorMetadata {
     }
 
     @Override
-<<<<<<< HEAD
-=======
-    public ConnectorMetadata delegateFor(Table table) {
-        return metadataOfTable(table);
-    }
-
-    @Override
     public Set<DeleteFile> getDeleteFiles(IcebergTable table, Long snapshotId, ScalarOperator predicate,
                                           FileContent content) {
         return metadataOfTable(table).getDeleteFiles(table, snapshotId, predicate, content);
     }
 
     @Override
->>>>>>> a64bbd9 ([BugFix] Fix Iceberg equality deletes in unified catalogs and metadata count/min/max under multi-column partition filters (#86816))
     public List<PartitionInfo> getPartitions(Table table, List<String> partitionNames) {
         ConnectorMetadata metadata = metadataOfTable(table);
         return metadata.getPartitions(table, partitionNames);
