@@ -256,6 +256,21 @@ public:
         return *this;
     }
 
+<<<<<<< HEAD
+=======
+    // See DeltaWriterBuilder::set_enable_tablet_write_log.
+    AsyncDeltaWriterBuilder& set_enable_tablet_write_log(bool enable_tablet_write_log) {
+        _enable_tablet_write_log = enable_tablet_write_log;
+        return *this;
+    }
+
+    // See PositionDeleteParams.
+    AsyncDeltaWriterBuilder& set_position_delete(std::optional<PositionDeleteParams> position_delete) {
+        _position_delete = position_delete;
+        return *this;
+    }
+
+>>>>>>> 54b6f6c860a... [Enhancement][RB-2332] Support enabling the tablet write log per table (#72583)
     StatusOr<AsyncDeltaWriterPtr> build();
 
 private:
@@ -281,6 +296,11 @@ private:
     bool _is_multi_statements_txn = false;
     bool _multi_node_write = false;
     std::shared_ptr<FlatJsonConfig> _flat_json_config;
+<<<<<<< HEAD
+=======
+    bool _enable_tablet_write_log = false;
+    std::optional<PositionDeleteParams> _position_delete;
+>>>>>>> 54b6f6c860a... [Enhancement][RB-2332] Support enabling the tablet write log per table (#72583)
 };
 
 } // namespace starrocks::lake

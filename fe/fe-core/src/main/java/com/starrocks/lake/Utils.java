@@ -25,7 +25,13 @@ import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PhysicalPartition;
+<<<<<<< HEAD
+=======
+import com.starrocks.catalog.PublishProperty;
+import com.starrocks.catalog.Table;
+>>>>>>> 54b6f6c860a... [Enhancement][RB-2332] Support enabling the tablet write log per table (#72583)
 import com.starrocks.catalog.Tablet;
+import com.starrocks.catalog.TabletMeta;
 import com.starrocks.catalog.TabletRange;
 import com.starrocks.common.Config;
 import com.starrocks.common.NoAliveBackendException;
@@ -334,6 +340,11 @@ public class Utils {
 
         // Pre-compute once per batch so per-node requests can slice cheaply.
         Map<Long, Long> batchBuiltVersions = buildTabletBuiltVersionsFromTablets(tablets);
+<<<<<<< HEAD
+=======
+        Optional<PublishPropertyPB> publishPropertyPB = toPublishPropertyPB(publishProperty);
+        boolean enableTabletWriteLog = tabletWriteLogEnabled(tablets);
+>>>>>>> 54b6f6c860a... [Enhancement][RB-2332] Support enabling the tablet write log per table (#72583)
 
         List<Future<PublishVersionResponse>> responseList = Lists.newArrayListWithCapacity(nodeToPublishTabletsInfo.size());
         List<ComputeNode> nodeList = Lists.newArrayListWithCapacity(nodeToPublishTabletsInfo.size());
@@ -356,6 +367,11 @@ public class Utils {
             request.reshardingTabletInfos = publishTabletInfo.getReshardingTablets();
             request.tabletBuiltVersions = sliceTabletBuiltVersions(batchBuiltVersions,
                     publishTabletInfo.getTabletIds());
+<<<<<<< HEAD
+=======
+            publishPropertyPB.ifPresent(property -> request.publishProperty = property);
+            request.enableTabletWriteLog = enableTabletWriteLog;
+>>>>>>> 54b6f6c860a... [Enhancement][RB-2332] Support enabling the tablet write log per table (#72583)
 
             LakeService lakeService = BrpcProxy.getLakeService(node.getHost(), node.getBrpcPort());
             // @ProtobufRPC can only carry a compile-time constant, so the configured timeout is applied
@@ -631,6 +647,11 @@ public class Utils {
 
         // Pre-compute once per batch so per-node requests can slice cheaply.
         Map<Long, Long> batchBuiltVersions = buildTabletBuiltVersionsFromTablets(tablets);
+<<<<<<< HEAD
+=======
+        Optional<PublishPropertyPB> publishPropertyPB = toPublishPropertyPB(publishProperty);
+        boolean enableTabletWriteLog = tabletWriteLogEnabled(tablets);
+>>>>>>> 54b6f6c860a... [Enhancement][RB-2332] Support enabling the tablet write log per table (#72583)
 
         List<ComputeNodePB> computeNodes = new ArrayList<>();
         List<PublishVersionRequest> publishReqs = new ArrayList<>();
@@ -655,6 +676,11 @@ public class Utils {
             singleReq.setReshardingTabletInfos(publishTabletInfo.getReshardingTablets());
             singleReq.setTabletBuiltVersions(sliceTabletBuiltVersions(batchBuiltVersions,
                     publishTabletInfo.getTabletIds()));
+<<<<<<< HEAD
+=======
+            publishPropertyPB.ifPresent(singleReq::setPublishProperty);
+            singleReq.setEnableTabletWriteLog(enableTabletWriteLog);
+>>>>>>> 54b6f6c860a... [Enhancement][RB-2332] Support enabling the tablet write log per table (#72583)
 
             ComputeNodePB computeNodePB = new ComputeNodePB();
             // Send the resolved IP, not the hostname: the aggregator turns each entry into a brpc
@@ -981,6 +1007,46 @@ public class Utils {
         return Optional.of(node.getWarehouseId());
     }
 
+<<<<<<< HEAD
+=======
+    // What the table set, in the form a publish request carries. Empty when the table has never set a
+    // publish property: a CN that receives nothing keeps whatever it has, which for such a table is
+    // nothing. Once it has set one, removing every property still leaves a higher revision with an
+    // empty set, which does go out -- otherwise a CN would keep serving the values the user deleted.
+    //
+    // Callers are expected to pass PublishProperty.NEVER_SET rather than null for a table they could
+    // not read. Null is treated the same way anyway, because this is the one place the value is read:
+    // a caller that got it wrong should send no property, not fail the publish. Several callers report
+    // failure by catching every exception, so an NPE here would surface as an unexplained publish
+    // failure rather than as the mistake it is.
+    private static Optional<PublishPropertyPB> toPublishPropertyPB(PublishProperty publishProperty) {
+        if (publishProperty == null || publishProperty.isNeverSet()) {
+            return Optional.empty();
+        }
+        PublishPropertyPB result = new PublishPropertyPB();
+        result.revision = publishProperty.getRevision();
+        result.properties = publishProperty.getProperties();
+        return Optional.of(result);
+    }
+
+    // Whether the table of |tablets| set enable_tablet_write_log. Every tablet of one publish belongs to one table, so
+    // the first tablet answers for the batch: one lookup per publish, not one per tablet. A tablet the inverted index
+    // no longer knows, or a table dropped in between, reads as false and leaves the decision to the CN's config.
+    private static boolean tabletWriteLogEnabled(List<Tablet> tablets) {
+        if (tablets.isEmpty()) {
+            return false;
+        }
+        TabletMeta tabletMeta =
+                GlobalStateMgr.getCurrentState().getTabletInvertedIndex().getTabletMeta(tablets.get(0).getId());
+        if (tabletMeta == null) {
+            return false;
+        }
+        Table table = GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable(tabletMeta.getDbId(), tabletMeta.getTableId());
+        return table instanceof OlapTable olapTable && olapTable.enableTabletWriteLog();
+    }
+
+>>>>>>> 54b6f6c860a... [Enhancement][RB-2332] Support enabling the tablet write log per table (#72583)
     // Build a per-batch map of tabletId -> vectorIndexBuiltVersion from the Tablet objects
     // already in hand. Avoids a TabletInvertedIndex + db + table + partition + index
     // traversal per tablet on the publish hot path.
