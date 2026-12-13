@@ -209,7 +209,9 @@ Status LakeDataSource::open(RuntimeState* state) {
         _needs_reopen = false;
         auto runtime_filter_snapshots = capture_runtime_filter_snapshots();
         if (needs_late_runtime_filter_reinit(runtime_filter_snapshots)) {
-            COUNTER_UPDATE(_lake_late_rf_reinit_counter, 1);
+            if (_lake_late_rf_reinit_counter != nullptr) {
+                COUNTER_UPDATE(_lake_late_rf_reinit_counter, 1);
+            }
             return reinit_reader_with_late_runtime_filters(state, std::move(runtime_filter_snapshots));
         }
         return reopen_reader(state);
@@ -1410,11 +1412,6 @@ void LakeDataSource::init_counter(RuntimeState* state) {
     _seg_init_timer = ADD_TIMER(_runtime_profile, segment_init_name);
     _bi_filter_timer = ADD_CHILD_TIMER(_runtime_profile, "BitmapIndexFilter", segment_init_name);
     _bi_filtered_counter = ADD_CHILD_COUNTER(_runtime_profile, "BitmapIndexFilterRows", TUnit::UNIT, segment_init_name);
-    // lake_scan_warm_index: the bitmap index pages the lookups asked for all at once ahead of reading them.
-    _bi_prefetch_pages_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "BitmapIndexPrefetchPages", TUnit::UNIT, "BitmapIndexFilter");
-    _bi_prefetch_blocks_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "BitmapIndexPrefetchBlocks", TUnit::UNIT, "BitmapIndexFilter");
     _bf_filtered_counter = ADD_CHILD_COUNTER(_runtime_profile, "BloomFilterFilterRows", TUnit::UNIT, segment_init_name);
     _seg_zm_filtered_counter =
             ADD_CHILD_COUNTER(_runtime_profile, "SegmentZoneMapFilterRows", TUnit::UNIT, segment_init_name);
@@ -1445,45 +1442,9 @@ void LakeDataSource::init_counter(RuntimeState* state) {
     _rows_key_range_filter_timer = ADD_CHILD_TIMER(_runtime_profile, "ShortKeyFilter", segment_init_name);
     _bf_filter_timer = ADD_CHILD_TIMER(_runtime_profile, "BloomFilterFilter", segment_init_name);
 
-    const std::string vector_index_name = "VectorIndex";
-    const std::string vector_index_load_name = "VectorIndexLoad";
-    const std::string vector_index_cache_lookup_name = "VectorIndexCacheLookup";
-    const std::string vector_index_search_name = "VectorIndexSearch";
-    _vector_index_timer = ADD_CHILD_TIMER(_runtime_profile, vector_index_name, segment_init_name);
-    _vector_index_load_timer = ADD_CHILD_TIMER(_runtime_profile, vector_index_load_name, vector_index_name);
-    _get_row_ranges_by_vector_index_timer =
-            ADD_CHILD_TIMER(_runtime_profile, vector_index_search_name, vector_index_name);
-    _vector_index_cache_lookup_timer =
-            ADD_CHILD_TIMER(_runtime_profile, vector_index_cache_lookup_name, vector_index_load_name);
-    _vector_index_file_open_timer =
-            ADD_CHILD_TIMER(_runtime_profile, "VectorIndexFileOpenAndGetSize", vector_index_load_name);
-    _vector_index_read_file_timer = ADD_CHILD_TIMER(_runtime_profile, "VectorIndexFileRead", vector_index_load_name);
-    _vector_index_init_index_timer =
-            ADD_CHILD_TIMER(_runtime_profile, "VectorIndexDeserialize", vector_index_load_name);
-    _vector_index_searcher_init_timer =
-            ADD_CHILD_TIMER(_runtime_profile, "VectorIndexSearcherCreate", vector_index_load_name);
-    _vector_index_cache_hit_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "VectorIndexCacheHit", TUnit::UNIT, vector_index_cache_lookup_name);
-    _vector_index_cache_miss_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "VectorIndexCacheMiss", TUnit::UNIT, vector_index_cache_lookup_name);
-    _vector_search_timer = ADD_CHILD_TIMER(_runtime_profile, "VectorANNSearch", vector_index_search_name);
-    _process_vector_distance_and_id_timer =
-            ADD_CHILD_TIMER(_runtime_profile, "VectorResultProcess", vector_index_search_name);
-    _vector_index_filtered_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "VectorIndexFilterRows", TUnit::UNIT, vector_index_search_name);
-
-    const std::string gin_filter_name = "GinFilter";
-    _gin_filtered_timer = ADD_CHILD_TIMER(_runtime_profile, gin_filter_name, segment_init_name);
-    _gin_filtered_counter = ADD_CHILD_COUNTER(_runtime_profile, "GinFilterRows", TUnit::UNIT, gin_filter_name);
-    _gin_prefix_filter_timer = ADD_CHILD_TIMER(_runtime_profile, "GinPrefixFilter", gin_filter_name);
-    _gin_ngram_dict_filter_timer = ADD_CHILD_TIMER(_runtime_profile, "GinNgramDictFilter", gin_filter_name);
-    _gin_predicate_dict_filter_timer = ADD_CHILD_TIMER(_runtime_profile, "GinDictFilter", gin_filter_name);
-    _gin_dict_counter = ADD_CHILD_COUNTER(_runtime_profile, "GinDictNum", TUnit::UNIT, gin_filter_name);
-    _gin_ngram_dict_counter = ADD_CHILD_COUNTER(_runtime_profile, "GinNGramDictNum", TUnit::UNIT, gin_filter_name);
-    _gin_ngram_dict_filtered_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "GinNGramFilteredDictNum", TUnit::UNIT, gin_filter_name);
-    _gin_predicate_dict_filtered_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "GinPredicateFilteredDictNum", TUnit::UNIT, gin_filter_name);
+    if (_use_vector_index) {
+        _init_vector_index_counters();
+    }
 
     // SegmentRead
     const std::string segment_read_name = "SegmentRead";
@@ -1507,106 +1468,9 @@ void LakeDataSource::init_counter(RuntimeState* state) {
     _total_columns_data_page_count =
             ADD_CHILD_COUNTER(_runtime_profile, "TotalColumnsDataPageCount", TUnit::UNIT, segment_read_name);
 
-    const std::string prepared_split_name = "LakePreparedSplit";
-    ADD_COUNTER(_runtime_profile, prepared_split_name, TUnit::NONE);
-    _lake_prepared_rowsets_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "PreparedRowsets", TUnit::UNIT, prepared_split_name);
-    _lake_prepared_segments_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "PreparedSegments", TUnit::UNIT, prepared_split_name);
-    _lake_prepared_scan_rows_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "PreparedScanRows", TUnit::UNIT, prepared_split_name);
-    _lake_prepared_scan_ranges_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "PreparedScanRanges", TUnit::UNIT, prepared_split_name);
-    _lake_prerefinement_coarse_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "PreRefinementCoarseMorsels", TUnit::UNIT, prepared_split_name);
-    _lake_reusable_segment_iter_created_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "ReusableSegmentIterCreated", TUnit::UNIT, prepared_split_name);
-    _lake_reusable_segment_iter_reused_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "ReusableSegmentIterReused", TUnit::UNIT, prepared_split_name);
-    _lake_late_rf_reinit_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "LateRuntimeFilterReinit", TUnit::UNIT, prepared_split_name);
-    _lake_prepared_seed_timer = ADD_CHILD_TIMER(_runtime_profile, "SeedPrepareTime", prepared_split_name);
-    _lake_prepared_tablet_timer = ADD_CHILD_TIMER(_runtime_profile, "TabletPrepareTime", prepared_split_name);
-    _lake_initial_coarse_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "InitialCoarseMorsels", TUnit::UNIT, prepared_split_name);
-    _lake_refined_counter = ADD_CHILD_COUNTER(_runtime_profile, "RefinedMorsels", TUnit::UNIT, prepared_split_name);
-    // Breakdown of SeedPrepareTime: where the seed's one-time per-segment prune spends its time / IO.
-    _lake_seed_io_timer = ADD_CHILD_TIMER(_runtime_profile, "SeedIOTime", "SeedPrepareTime");
-    _lake_seed_io_count_counter = ADD_CHILD_COUNTER(_runtime_profile, "SeedIOCount", TUnit::UNIT, "SeedPrepareTime");
-    _lake_seed_io_remote_timer = ADD_CHILD_TIMER(_runtime_profile, "SeedIOTimeRemote", "SeedPrepareTime");
-    _lake_seed_io_count_remote_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "SeedIOCountRemote", TUnit::UNIT, "SeedPrepareTime");
-    _lake_seed_bytes_read_remote_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "SeedBytesReadRemote", TUnit::BYTES, "SeedPrepareTime");
-    // Breakdown of TabletPrepareTime: opening the segments of every rowset and loading their short key indexes.
-    const std::string tablet_prepare_name = "TabletPrepareTime";
-    _lake_tablet_prepare_segment_open_timer =
-            ADD_CHILD_TIMER(_runtime_profile, "TabletPrepareSegmentOpenTime", tablet_prepare_name);
-    _lake_tablet_prepare_segments_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "TabletPrepareSegments", TUnit::UNIT, tablet_prepare_name);
-    _lake_tablet_prepare_segments_opened_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "TabletPrepareSegmentsOpened", TUnit::UNIT, tablet_prepare_name);
-    _lake_tablet_prepare_io_timer = ADD_CHILD_TIMER(_runtime_profile, "TabletPrepareIOTime", tablet_prepare_name);
-    _lake_tablet_prepare_io_count_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "TabletPrepareIOCount", TUnit::UNIT, tablet_prepare_name);
-    _lake_tablet_prepare_io_remote_timer =
-            ADD_CHILD_TIMER(_runtime_profile, "TabletPrepareIOTimeRemote", tablet_prepare_name);
-    _lake_tablet_prepare_io_count_remote_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "TabletPrepareIOCountRemote", TUnit::UNIT, tablet_prepare_name);
-    _lake_tablet_prepare_bytes_read_remote_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "TabletPrepareBytesReadRemote", TUnit::BYTES, tablet_prepare_name);
-    _lake_tablet_prepare_cached_segments_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "TabletPrepareCachedSegments", TUnit::UNIT, tablet_prepare_name);
-    // lake_scan_warm_index: the index pages a query scan started warming once it opened the tablet's segments.
-    _lake_tablet_prepare_warm_index_segments_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "TabletPrepareIndexWarmSegments", TUnit::UNIT, tablet_prepare_name);
-    _lake_tablet_prepare_warm_index_ranges_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "TabletPrepareIndexWarmRanges", TUnit::UNIT, tablet_prepare_name);
-    _lake_tablet_prepare_warm_index_blocks_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "TabletPrepareIndexWarmBlocks", TUnit::UNIT, tablet_prepare_name);
-    _lake_tablet_prepare_warm_index_skipped_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "TabletPrepareIndexWarmSkipped", TUnit::UNIT, tablet_prepare_name);
-    _lake_tablet_prepare_warm_index_pruned_segments_counter = ADD_CHILD_COUNTER(
-            _runtime_profile, "TabletPrepareIndexWarmPrunedSegments", TUnit::UNIT, tablet_prepare_name);
-    _lake_tablet_prepare_inline_rowsets_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "TabletPrepareInlineRowsets", TUnit::UNIT, tablet_prepare_name);
-    _lake_seed_segment_init_timer = ADD_CHILD_TIMER(_runtime_profile, "SeedSegmentInitTime", "SeedPrepareTime");
-
-    const std::string seed_vector_index_name = "SeedVectorIndex";
-    const std::string seed_vector_index_load_name = "SeedVectorIndexLoad";
-    const std::string seed_vector_index_cache_lookup_name = "SeedVectorIndexCacheLookup";
-    const std::string seed_vector_index_search_name = "SeedVectorIndexSearch";
-    _lake_seed_vector_index_timer = ADD_CHILD_TIMER(_runtime_profile, seed_vector_index_name, "SeedSegmentInitTime");
-    _lake_seed_vector_index_load_timer =
-            ADD_CHILD_TIMER(_runtime_profile, seed_vector_index_load_name, seed_vector_index_name);
-    _lake_seed_get_row_ranges_by_vector_index_timer =
-            ADD_CHILD_TIMER(_runtime_profile, seed_vector_index_search_name, seed_vector_index_name);
-    _lake_seed_vector_index_cache_lookup_timer =
-            ADD_CHILD_TIMER(_runtime_profile, seed_vector_index_cache_lookup_name, seed_vector_index_load_name);
-    _lake_seed_vector_index_file_open_timer =
-            ADD_CHILD_TIMER(_runtime_profile, "SeedVectorIndexFileOpenAndGetSize", seed_vector_index_load_name);
-    _lake_seed_vector_index_read_file_timer =
-            ADD_CHILD_TIMER(_runtime_profile, "SeedVectorIndexFileRead", seed_vector_index_load_name);
-    _lake_seed_vector_index_init_index_timer =
-            ADD_CHILD_TIMER(_runtime_profile, "SeedVectorIndexDeserialize", seed_vector_index_load_name);
-    _lake_seed_vector_index_searcher_init_timer =
-            ADD_CHILD_TIMER(_runtime_profile, "SeedVectorIndexSearcherCreate", seed_vector_index_load_name);
-    _lake_seed_vector_index_cache_hit_counter = ADD_CHILD_COUNTER(_runtime_profile, "SeedVectorIndexCacheHit",
-                                                                  TUnit::UNIT, seed_vector_index_cache_lookup_name);
-    _lake_seed_vector_index_cache_miss_counter = ADD_CHILD_COUNTER(_runtime_profile, "SeedVectorIndexCacheMiss",
-                                                                   TUnit::UNIT, seed_vector_index_cache_lookup_name);
-    _lake_seed_vector_search_timer =
-            ADD_CHILD_TIMER(_runtime_profile, "SeedVectorANNSearch", seed_vector_index_search_name);
-    _lake_seed_process_vector_distance_and_id_timer =
-            ADD_CHILD_TIMER(_runtime_profile, "SeedVectorResultProcess", seed_vector_index_search_name);
-    _lake_seed_vector_index_filtered_counter = ADD_CHILD_COUNTER(_runtime_profile, "SeedVectorIndexFilterRows",
-                                                                 TUnit::UNIT, seed_vector_index_search_name);
-    _lake_seed_zonemap_timer = ADD_CHILD_TIMER(_runtime_profile, "SeedZoneMapFilterTime", "SeedPrepareTime");
-    _lake_seed_zonemap_filtered_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "SeedZoneMapFilteredRows", TUnit::UNIT, "SeedPrepareTime");
-    _lake_seed_bf_timer = ADD_CHILD_TIMER(_runtime_profile, "SeedBloomFilterTime", "SeedPrepareTime");
-    _lake_seed_bf_filtered_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "SeedBloomFilteredRows", TUnit::UNIT, "SeedPrepareTime");
+    if (_provider->enable_lake_prepared_physical_split_scan()) {
+        _init_prepared_split_counters();
+    }
 
     // IO statistics
     // IOTime
@@ -1645,27 +1509,182 @@ void LakeDataSource::init_counter(RuntimeState* state) {
     _prefetch_hit_counter = ADD_CHILD_COUNTER(_runtime_profile, "PrefetchHitCount", TUnit::UNIT, io_statistics_name);
     _prefetch_wait_finish_timer = ADD_CHILD_TIMER(_runtime_profile, "PrefetchWaitFinishTime", io_statistics_name);
     _prefetch_pending_timer = ADD_CHILD_TIMER(_runtime_profile, "PrefetchPendingTime", io_statistics_name);
-    _remote_io_queue_wait_timer = ADD_CHILD_TIMER(_runtime_profile, "RemoteIOQueueWaitTime", io_statistics_name);
-    _remote_io_fill_wait_timer = ADD_CHILD_TIMER(_runtime_profile, "RemoteIOFillWaitTime", io_statistics_name);
-    _remote_io_fill_join_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "RemoteIOFillJoinCount", TUnit::UNIT, io_statistics_name);
-    _segment_first_chunk_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "SegmentFirstChunks", TUnit::UNIT, io_statistics_name);
-    _segment_first_chunk_timer = ADD_CHILD_TIMER(_runtime_profile, "SegmentFirstChunkTime", io_statistics_name);
-    _segment_read_ahead_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "SegmentReadAheadStarted", TUnit::UNIT, io_statistics_name);
-    _remote_prefetch_block_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "RemotePrefetchBlocks", TUnit::UNIT, io_statistics_name);
-    _remote_prefetch_rejected_block_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "RemotePrefetchRejectedBlocks", TUnit::UNIT, io_statistics_name);
-    _remote_prefetch_range_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "RemotePrefetchRanges", TUnit::UNIT, io_statistics_name);
-    _remote_prefetch_cached_page_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "RemotePrefetchCachedPages", TUnit::UNIT, io_statistics_name);
-    _remote_prefetch_idle_window_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "RemotePrefetchIdleWindows", TUnit::UNIT, io_statistics_name);
-    _remote_prefetch_late_read_ahead_counter =
-            ADD_CHILD_COUNTER(_runtime_profile, "RemotePrefetchLateReadAhead", TUnit::UNIT, io_statistics_name);
+}
+
+// The counters of an optional feature are added only when a scan can use the feature: every scan range opens its
+// own LakeDataSource, so each counter is created, merged and destroyed once per scan range of a query.
+void LakeDataSource::_init_vector_index_counters() {
+    const std::string segment_init_name = "SegmentInit";
+    const std::string vector_index_name = "VectorIndex";
+    const std::string vector_index_load_name = "VectorIndexLoad";
+    const std::string vector_index_cache_lookup_name = "VectorIndexCacheLookup";
+    const std::string vector_index_search_name = "VectorIndexSearch";
+    _vector_index_timer = ADD_CHILD_TIMER(_runtime_profile, vector_index_name, segment_init_name);
+    _vector_index_load_timer = ADD_CHILD_TIMER(_runtime_profile, vector_index_load_name, vector_index_name);
+    _get_row_ranges_by_vector_index_timer =
+            ADD_CHILD_TIMER(_runtime_profile, vector_index_search_name, vector_index_name);
+    _vector_index_cache_lookup_timer =
+            ADD_CHILD_TIMER(_runtime_profile, vector_index_cache_lookup_name, vector_index_load_name);
+    _vector_index_file_open_timer =
+            ADD_CHILD_TIMER(_runtime_profile, "VectorIndexFileOpenAndGetSize", vector_index_load_name);
+    _vector_index_read_file_timer = ADD_CHILD_TIMER(_runtime_profile, "VectorIndexFileRead", vector_index_load_name);
+    _vector_index_init_index_timer =
+            ADD_CHILD_TIMER(_runtime_profile, "VectorIndexDeserialize", vector_index_load_name);
+    _vector_index_searcher_init_timer =
+            ADD_CHILD_TIMER(_runtime_profile, "VectorIndexSearcherCreate", vector_index_load_name);
+    _vector_index_cache_hit_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "VectorIndexCacheHit", TUnit::UNIT, vector_index_cache_lookup_name);
+    _vector_index_cache_miss_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "VectorIndexCacheMiss", TUnit::UNIT, vector_index_cache_lookup_name);
+    _vector_search_timer = ADD_CHILD_TIMER(_runtime_profile, "VectorANNSearch", vector_index_search_name);
+    _process_vector_distance_and_id_timer =
+            ADD_CHILD_TIMER(_runtime_profile, "VectorResultProcess", vector_index_search_name);
+    _vector_index_filtered_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "VectorIndexFilterRows", TUnit::UNIT, vector_index_search_name);
+}
+
+// GinFilter and its children appear once the GIN index filtered something, see _update_gin_counters().
+void LakeDataSource::_init_gin_counters() {
+    const std::string segment_init_name = "SegmentInit";
+    const std::string gin_filter_name = "GinFilter";
+    _gin_filtered_timer = ADD_CHILD_TIMER(_runtime_profile, gin_filter_name, segment_init_name);
+    _gin_filtered_counter = ADD_CHILD_COUNTER(_runtime_profile, "GinFilterRows", TUnit::UNIT, gin_filter_name);
+    _gin_prefix_filter_timer = ADD_CHILD_TIMER(_runtime_profile, "GinPrefixFilter", gin_filter_name);
+    _gin_ngram_dict_filter_timer = ADD_CHILD_TIMER(_runtime_profile, "GinNgramDictFilter", gin_filter_name);
+    _gin_predicate_dict_filter_timer = ADD_CHILD_TIMER(_runtime_profile, "GinDictFilter", gin_filter_name);
+    _gin_dict_counter = ADD_CHILD_COUNTER(_runtime_profile, "GinDictNum", TUnit::UNIT, gin_filter_name);
+    _gin_ngram_dict_counter = ADD_CHILD_COUNTER(_runtime_profile, "GinNGramDictNum", TUnit::UNIT, gin_filter_name);
+    _gin_ngram_dict_filtered_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "GinNGramFilteredDictNum", TUnit::UNIT, gin_filter_name);
+    _gin_predicate_dict_filtered_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "GinPredicateFilteredDictNum", TUnit::UNIT, gin_filter_name);
+}
+
+void LakeDataSource::_init_prepared_split_counters() {
+    const std::string prepared_split_name = "LakePreparedSplit";
+    ADD_COUNTER(_runtime_profile, prepared_split_name, TUnit::NONE);
+    _lake_prepared_rowsets_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "PreparedRowsets", TUnit::UNIT, prepared_split_name);
+    _lake_prepared_segments_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "PreparedSegments", TUnit::UNIT, prepared_split_name);
+    _lake_prepared_scan_rows_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "PreparedScanRows", TUnit::UNIT, prepared_split_name);
+    _lake_prepared_scan_ranges_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "PreparedScanRanges", TUnit::UNIT, prepared_split_name);
+    _lake_prerefinement_coarse_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "PreRefinementCoarseMorsels", TUnit::UNIT, prepared_split_name);
+    _lake_reusable_segment_iter_created_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "ReusableSegmentIterCreated", TUnit::UNIT, prepared_split_name);
+    _lake_reusable_segment_iter_reused_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "ReusableSegmentIterReused", TUnit::UNIT, prepared_split_name);
+    _lake_late_rf_reinit_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "LateRuntimeFilterReinit", TUnit::UNIT, prepared_split_name);
+    _lake_prepared_seed_timer = ADD_CHILD_TIMER(_runtime_profile, "SeedPrepareTime", prepared_split_name);
+    _lake_initial_coarse_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "InitialCoarseMorsels", TUnit::UNIT, prepared_split_name);
+    _lake_refined_counter = ADD_CHILD_COUNTER(_runtime_profile, "RefinedMorsels", TUnit::UNIT, prepared_split_name);
+    // Breakdown of SeedPrepareTime: where the seed's one-time per-segment prune spends its time / IO.
+    _lake_seed_io_timer = ADD_CHILD_TIMER(_runtime_profile, "SeedIOTime", "SeedPrepareTime");
+    _lake_seed_io_count_counter = ADD_CHILD_COUNTER(_runtime_profile, "SeedIOCount", TUnit::UNIT, "SeedPrepareTime");
+    _lake_seed_io_remote_timer = ADD_CHILD_TIMER(_runtime_profile, "SeedIOTimeRemote", "SeedPrepareTime");
+    _lake_seed_io_count_remote_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "SeedIOCountRemote", TUnit::UNIT, "SeedPrepareTime");
+    _lake_seed_bytes_read_remote_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "SeedBytesReadRemote", TUnit::BYTES, "SeedPrepareTime");
+    _lake_seed_segment_init_timer = ADD_CHILD_TIMER(_runtime_profile, "SeedSegmentInitTime", "SeedPrepareTime");
+    _lake_seed_zonemap_timer = ADD_CHILD_TIMER(_runtime_profile, "SeedZoneMapFilterTime", "SeedPrepareTime");
+    _lake_seed_zonemap_filtered_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "SeedZoneMapFilteredRows", TUnit::UNIT, "SeedPrepareTime");
+    _lake_seed_bf_timer = ADD_CHILD_TIMER(_runtime_profile, "SeedBloomFilterTime", "SeedPrepareTime");
+    _lake_seed_bf_filtered_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "SeedBloomFilteredRows", TUnit::UNIT, "SeedPrepareTime");
+    _init_tablet_prepare_counters();
+    if (_use_vector_index) {
+        _init_seed_vector_index_counters();
+    }
+}
+
+void LakeDataSource::_init_seed_vector_index_counters() {
+    const std::string seed_vector_index_name = "SeedVectorIndex";
+    const std::string seed_vector_index_load_name = "SeedVectorIndexLoad";
+    const std::string seed_vector_index_cache_lookup_name = "SeedVectorIndexCacheLookup";
+    const std::string seed_vector_index_search_name = "SeedVectorIndexSearch";
+    _lake_seed_vector_index_timer = ADD_CHILD_TIMER(_runtime_profile, seed_vector_index_name, "SeedSegmentInitTime");
+    _lake_seed_vector_index_load_timer =
+            ADD_CHILD_TIMER(_runtime_profile, seed_vector_index_load_name, seed_vector_index_name);
+    _lake_seed_get_row_ranges_by_vector_index_timer =
+            ADD_CHILD_TIMER(_runtime_profile, seed_vector_index_search_name, seed_vector_index_name);
+    _lake_seed_vector_index_cache_lookup_timer =
+            ADD_CHILD_TIMER(_runtime_profile, seed_vector_index_cache_lookup_name, seed_vector_index_load_name);
+    _lake_seed_vector_index_file_open_timer =
+            ADD_CHILD_TIMER(_runtime_profile, "SeedVectorIndexFileOpenAndGetSize", seed_vector_index_load_name);
+    _lake_seed_vector_index_read_file_timer =
+            ADD_CHILD_TIMER(_runtime_profile, "SeedVectorIndexFileRead", seed_vector_index_load_name);
+    _lake_seed_vector_index_init_index_timer =
+            ADD_CHILD_TIMER(_runtime_profile, "SeedVectorIndexDeserialize", seed_vector_index_load_name);
+    _lake_seed_vector_index_searcher_init_timer =
+            ADD_CHILD_TIMER(_runtime_profile, "SeedVectorIndexSearcherCreate", seed_vector_index_load_name);
+    _lake_seed_vector_index_cache_hit_counter = ADD_CHILD_COUNTER(_runtime_profile, "SeedVectorIndexCacheHit",
+                                                                  TUnit::UNIT, seed_vector_index_cache_lookup_name);
+    _lake_seed_vector_index_cache_miss_counter = ADD_CHILD_COUNTER(_runtime_profile, "SeedVectorIndexCacheMiss",
+                                                                   TUnit::UNIT, seed_vector_index_cache_lookup_name);
+    _lake_seed_vector_search_timer =
+            ADD_CHILD_TIMER(_runtime_profile, "SeedVectorANNSearch", seed_vector_index_search_name);
+    _lake_seed_process_vector_distance_and_id_timer =
+            ADD_CHILD_TIMER(_runtime_profile, "SeedVectorResultProcess", seed_vector_index_search_name);
+    _lake_seed_vector_index_filtered_counter = ADD_CHILD_COUNTER(_runtime_profile, "SeedVectorIndexFilterRows",
+                                                                 TUnit::UNIT, seed_vector_index_search_name);
+}
+
+// TabletPrepareTime also covers the segments a scan without the prepared split opens ahead of its splits (segment
+// metadata filter, lake_scan_parallel_segment_open, lake_scan_warm_index), so it is added on demand as well, see
+// _update_tablet_prepare_counters().
+void LakeDataSource::_init_tablet_prepare_counters() {
+    const std::string prepared_split_name = "LakePreparedSplit";
+    ADD_COUNTER(_runtime_profile, prepared_split_name, TUnit::NONE);
+    _lake_prepared_tablet_timer = ADD_CHILD_TIMER(_runtime_profile, "TabletPrepareTime", prepared_split_name);
+    // Breakdown of TabletPrepareTime: opening the segments of every rowset and loading their short key indexes.
+    const std::string tablet_prepare_name = "TabletPrepareTime";
+    _lake_tablet_prepare_segment_open_timer =
+            ADD_CHILD_TIMER(_runtime_profile, "TabletPrepareSegmentOpenTime", tablet_prepare_name);
+    _lake_tablet_prepare_segments_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "TabletPrepareSegments", TUnit::UNIT, tablet_prepare_name);
+    _lake_tablet_prepare_segments_opened_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "TabletPrepareSegmentsOpened", TUnit::UNIT, tablet_prepare_name);
+    _lake_tablet_prepare_io_timer = ADD_CHILD_TIMER(_runtime_profile, "TabletPrepareIOTime", tablet_prepare_name);
+    _lake_tablet_prepare_io_count_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "TabletPrepareIOCount", TUnit::UNIT, tablet_prepare_name);
+    _lake_tablet_prepare_io_remote_timer =
+            ADD_CHILD_TIMER(_runtime_profile, "TabletPrepareIOTimeRemote", tablet_prepare_name);
+    _lake_tablet_prepare_io_count_remote_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "TabletPrepareIOCountRemote", TUnit::UNIT, tablet_prepare_name);
+    _lake_tablet_prepare_bytes_read_remote_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "TabletPrepareBytesReadRemote", TUnit::BYTES, tablet_prepare_name);
+    _lake_tablet_prepare_cached_segments_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "TabletPrepareCachedSegments", TUnit::UNIT, tablet_prepare_name);
+    // lake_scan_warm_index: the index pages a query scan started warming once it opened the tablet's segments.
+    _lake_tablet_prepare_warm_index_segments_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "TabletPrepareIndexWarmSegments", TUnit::UNIT, tablet_prepare_name);
+    _lake_tablet_prepare_warm_index_ranges_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "TabletPrepareIndexWarmRanges", TUnit::UNIT, tablet_prepare_name);
+    _lake_tablet_prepare_warm_index_blocks_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "TabletPrepareIndexWarmBlocks", TUnit::UNIT, tablet_prepare_name);
+    _lake_tablet_prepare_warm_index_skipped_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "TabletPrepareIndexWarmSkipped", TUnit::UNIT, tablet_prepare_name);
+    _lake_tablet_prepare_warm_index_pruned_segments_counter = ADD_CHILD_COUNTER(
+            _runtime_profile, "TabletPrepareIndexWarmPrunedSegments", TUnit::UNIT, tablet_prepare_name);
+    _lake_tablet_prepare_inline_rowsets_counter =
+            ADD_CHILD_COUNTER(_runtime_profile, "TabletPrepareInlineRowsets", TUnit::UNIT, tablet_prepare_name);
+}
+
+// Adds |value| to the child counter |name| of |parent|, which is created on the first non-zero value only.
+void LakeDataSource::_update_counter_if_nonzero(const std::string& name, TUnit::type type, const std::string& parent,
+                                                int64_t value) {
+    if (value != 0) {
+        COUNTER_UPDATE(
+                _runtime_profile->add_child_counter(name, type, RuntimeProfile::Counter::create_strategy(type), parent),
+                value);
+    }
 }
 
 void LakeDataSource::update_realtime_counter(Chunk* chunk) {
@@ -1754,96 +1773,15 @@ void LakeDataSource::update_counter(RuntimeState* state) {
 
     COUNTER_UPDATE(_bi_filtered_counter, reader_stats.rows_bitmap_index_filtered);
     COUNTER_UPDATE(_bi_filter_timer, reader_stats.bitmap_index_filter_timer);
-    COUNTER_UPDATE(_bi_prefetch_pages_counter, reader_stats.bitmap_index_prefetch_pages);
-    COUNTER_UPDATE(_bi_prefetch_blocks_counter, reader_stats.bitmap_index_prefetch_blocks);
-    COUNTER_UPDATE(_vector_index_timer,
-                   reader_stats.vector_index_load_ns + reader_stats.get_row_ranges_by_vector_index_timer);
-    COUNTER_UPDATE(_vector_index_load_timer, reader_stats.vector_index_load_ns);
-    COUNTER_UPDATE(_get_row_ranges_by_vector_index_timer, reader_stats.get_row_ranges_by_vector_index_timer);
-    COUNTER_UPDATE(_vector_index_cache_lookup_timer, reader_stats.vector_index_cache_lookup_ns);
-    COUNTER_UPDATE(_vector_index_file_open_timer, reader_stats.vector_index_file_open_ns);
-    COUNTER_UPDATE(_vector_index_read_file_timer, reader_stats.vector_index_read_file_ns);
-    COUNTER_UPDATE(_vector_index_init_index_timer, reader_stats.vector_index_init_index_ns);
-    COUNTER_UPDATE(_vector_index_searcher_init_timer, reader_stats.vector_index_searcher_init_ns);
-    COUNTER_UPDATE(_vector_index_cache_hit_counter, reader_stats.vector_index_cache_hit_count);
-    COUNTER_UPDATE(_vector_index_cache_miss_counter, reader_stats.vector_index_cache_miss_count);
-    COUNTER_UPDATE(_vector_search_timer, reader_stats.vector_search_timer);
-    COUNTER_UPDATE(_process_vector_distance_and_id_timer, reader_stats.process_vector_distance_and_id_timer);
-    COUNTER_UPDATE(_vector_index_filtered_counter, reader_stats.rows_vector_index_filtered);
+    _update_counter_if_nonzero("BitmapIndexPrefetchPages", TUnit::UNIT, "BitmapIndexFilter",
+                               reader_stats.bitmap_index_prefetch_pages);
+    _update_counter_if_nonzero("BitmapIndexPrefetchBlocks", TUnit::UNIT, "BitmapIndexFilter",
+                               reader_stats.bitmap_index_prefetch_blocks);
+    _update_vector_index_counters(reader_stats);
     COUNTER_UPDATE(_block_seek_counter, reader_stats.block_seek_num);
-    COUNTER_UPDATE(_lake_prepared_rowsets_counter, reader_stats.lake_prepared_rowsets);
-    COUNTER_UPDATE(_lake_prepared_segments_counter, reader_stats.lake_prepared_segments);
-    COUNTER_UPDATE(_lake_prepared_scan_rows_counter, reader_stats.lake_prepared_scan_rows);
-    COUNTER_UPDATE(_lake_prepared_scan_ranges_counter, reader_stats.lake_prepared_scan_ranges);
-    COUNTER_UPDATE(_lake_prerefinement_coarse_counter, _lake_prerefinement_coarse_splits);
-    COUNTER_UPDATE(_lake_initial_coarse_counter, _lake_initial_coarse_splits);
-    COUNTER_UPDATE(_lake_refined_counter, _lake_refined_splits);
-    COUNTER_UPDATE(_lake_reusable_segment_iter_created_counter, reader_stats.lake_reusable_segment_iter_created);
-    COUNTER_UPDATE(_lake_reusable_segment_iter_reused_counter, reader_stats.lake_reusable_segment_iter_reused);
-    COUNTER_UPDATE(_lake_prepared_seed_timer, reader_stats.lake_prepared_seed_ns);
-    COUNTER_UPDATE(_lake_prepared_tablet_timer, reader_stats.lake_prepared_tablet_prepare_ns);
-    COUNTER_UPDATE(_lake_tablet_prepare_segment_open_timer, reader_stats.lake_prepared_tablet_segment_open_ns);
-    COUNTER_UPDATE(_lake_tablet_prepare_segments_counter, reader_stats.lake_prepared_tablet_segments);
-    COUNTER_UPDATE(_lake_tablet_prepare_segments_opened_counter, reader_stats.lake_prepared_tablet_segments_opened);
-    COUNTER_UPDATE(_lake_tablet_prepare_io_timer, reader_stats.lake_prepared_tablet_io_ns);
-    COUNTER_UPDATE(_lake_tablet_prepare_io_count_counter, reader_stats.lake_prepared_tablet_io_count);
-    COUNTER_UPDATE(_lake_tablet_prepare_io_remote_timer, reader_stats.lake_prepared_tablet_io_remote_ns);
-    COUNTER_UPDATE(_lake_tablet_prepare_io_count_remote_counter, reader_stats.lake_prepared_tablet_io_count_remote);
-    COUNTER_UPDATE(_lake_tablet_prepare_bytes_read_remote_counter, reader_stats.lake_prepared_tablet_bytes_read_remote);
-    COUNTER_UPDATE(_lake_tablet_prepare_cached_segments_counter, reader_stats.lake_prepared_tablet_cached_segments);
-    COUNTER_UPDATE(_lake_tablet_prepare_warm_index_segments_counter,
-                   reader_stats.lake_prepared_tablet_warm_index_segments);
-    COUNTER_UPDATE(_lake_tablet_prepare_warm_index_ranges_counter, reader_stats.lake_prepared_tablet_warm_index_ranges);
-    COUNTER_UPDATE(_lake_tablet_prepare_warm_index_blocks_counter, reader_stats.lake_prepared_tablet_warm_index_blocks);
-    COUNTER_UPDATE(_lake_tablet_prepare_warm_index_skipped_counter,
-                   reader_stats.lake_prepared_tablet_warm_index_skipped);
-    COUNTER_UPDATE(_lake_tablet_prepare_warm_index_pruned_segments_counter,
-                   reader_stats.lake_prepared_tablet_warm_index_pruned_segments);
-    COUNTER_UPDATE(_lake_tablet_prepare_inline_rowsets_counter, reader_stats.lake_prepared_tablet_inline_rowsets);
-    COUNTER_UPDATE(_lake_seed_io_timer, reader_stats.lake_prepared_seed_io_ns);
-    COUNTER_UPDATE(_lake_seed_io_count_counter, reader_stats.lake_prepared_seed_io_count);
-    COUNTER_UPDATE(_lake_seed_io_remote_timer, reader_stats.lake_prepared_seed_io_remote_ns);
-    COUNTER_UPDATE(_lake_seed_io_count_remote_counter, reader_stats.lake_prepared_seed_io_count_remote);
-    COUNTER_UPDATE(_lake_seed_bytes_read_remote_counter, reader_stats.lake_prepared_seed_bytes_read_remote);
-    COUNTER_UPDATE(_lake_seed_segment_init_timer, reader_stats.lake_prepared_seed_segment_init_ns);
-
-    COUNTER_UPDATE(_lake_seed_vector_index_timer,
-                   reader_stats.lake_prepared_seed_vector_index_load_ns +
-                           reader_stats.lake_prepared_seed_get_row_ranges_by_vector_index_ns);
-    COUNTER_UPDATE(_lake_seed_vector_index_load_timer, reader_stats.lake_prepared_seed_vector_index_load_ns);
-    COUNTER_UPDATE(_lake_seed_get_row_ranges_by_vector_index_timer,
-                   reader_stats.lake_prepared_seed_get_row_ranges_by_vector_index_ns);
-    COUNTER_UPDATE(_lake_seed_vector_index_cache_lookup_timer,
-                   reader_stats.lake_prepared_seed_vector_index_cache_lookup_ns);
-    COUNTER_UPDATE(_lake_seed_vector_index_file_open_timer, reader_stats.lake_prepared_seed_vector_index_file_open_ns);
-    COUNTER_UPDATE(_lake_seed_vector_index_read_file_timer, reader_stats.lake_prepared_seed_vector_index_read_file_ns);
-    COUNTER_UPDATE(_lake_seed_vector_index_init_index_timer,
-                   reader_stats.lake_prepared_seed_vector_index_init_index_ns);
-    COUNTER_UPDATE(_lake_seed_vector_index_searcher_init_timer,
-                   reader_stats.lake_prepared_seed_vector_index_searcher_init_ns);
-    COUNTER_UPDATE(_lake_seed_vector_index_cache_hit_counter,
-                   reader_stats.lake_prepared_seed_vector_index_cache_hit_count);
-    COUNTER_UPDATE(_lake_seed_vector_index_cache_miss_counter,
-                   reader_stats.lake_prepared_seed_vector_index_cache_miss_count);
-    COUNTER_UPDATE(_lake_seed_vector_search_timer, reader_stats.lake_prepared_seed_vector_search_ns);
-    COUNTER_UPDATE(_lake_seed_process_vector_distance_and_id_timer,
-                   reader_stats.lake_prepared_seed_process_vector_distance_and_id_ns);
-    COUNTER_UPDATE(_lake_seed_vector_index_filtered_counter,
-                   reader_stats.lake_prepared_seed_rows_vector_index_filtered);
-    COUNTER_UPDATE(_lake_seed_zonemap_timer, reader_stats.lake_prepared_seed_zonemap_ns);
-    COUNTER_UPDATE(_lake_seed_zonemap_filtered_counter, reader_stats.lake_prepared_seed_zonemap_filtered_rows);
-    COUNTER_UPDATE(_lake_seed_bf_timer, reader_stats.lake_prepared_seed_bf_ns);
-    COUNTER_UPDATE(_lake_seed_bf_filtered_counter, reader_stats.lake_prepared_seed_bf_filtered_rows);
-
-    COUNTER_UPDATE(_gin_filtered_timer, reader_stats.gin_index_filter_ns);
-    COUNTER_UPDATE(_gin_filtered_counter, reader_stats.rows_gin_filtered);
-    COUNTER_UPDATE(_gin_prefix_filter_timer, reader_stats.gin_prefix_filter_ns);
-    COUNTER_UPDATE(_gin_ngram_dict_filter_timer, reader_stats.gin_ngram_filter_dict_ns);
-    COUNTER_UPDATE(_gin_predicate_dict_filter_timer, reader_stats.gin_predicate_filter_dict_ns);
-    COUNTER_UPDATE(_gin_dict_counter, reader_stats.gin_dict_count);
-    COUNTER_UPDATE(_gin_ngram_dict_counter, reader_stats.gin_ngram_dict_count);
-    COUNTER_UPDATE(_gin_ngram_dict_filtered_counter, reader_stats.gin_ngram_dict_filtered);
-    COUNTER_UPDATE(_gin_predicate_dict_filtered_counter, reader_stats.gin_predicate_dict_filtered);
+    _update_prepared_split_counters(reader_stats);
+    _update_tablet_prepare_counters(reader_stats);
+    _update_gin_counters(reader_stats);
 
     COUNTER_UPDATE(_rowsets_read_count, reader_stats.rowsets_read_count);
     COUNTER_UPDATE(_segments_read_count, reader_stats.segments_read_count);
@@ -1907,18 +1845,31 @@ void LakeDataSource::update_counter(RuntimeState* state) {
     COUNTER_UPDATE(_prefetch_hit_counter, reader_stats.prefetch_hit_count);
     COUNTER_UPDATE(_prefetch_wait_finish_timer, reader_stats.prefetch_wait_finish_ns);
     COUNTER_UPDATE(_prefetch_pending_timer, reader_stats.prefetch_pending_ns);
-    COUNTER_UPDATE(_remote_io_queue_wait_timer, reader_stats.remote_io_queue_wait_ns);
-    COUNTER_UPDATE(_remote_io_fill_wait_timer, reader_stats.remote_io_fill_wait_ns);
-    COUNTER_UPDATE(_remote_io_fill_join_counter, reader_stats.remote_io_fill_joins);
-    COUNTER_UPDATE(_segment_first_chunk_counter, reader_stats.segment_first_chunks);
-    COUNTER_UPDATE(_segment_first_chunk_timer, reader_stats.segment_first_chunk_ns);
-    COUNTER_UPDATE(_segment_read_ahead_counter, reader_stats.segment_read_ahead_started);
-    COUNTER_UPDATE(_remote_prefetch_block_counter, reader_stats.remote_prefetch_blocks);
-    COUNTER_UPDATE(_remote_prefetch_rejected_block_counter, reader_stats.remote_prefetch_rejected_blocks);
-    COUNTER_UPDATE(_remote_prefetch_range_counter, reader_stats.remote_prefetch_ranges);
-    COUNTER_UPDATE(_remote_prefetch_cached_page_counter, reader_stats.remote_prefetch_cached_pages);
-    COUNTER_UPDATE(_remote_prefetch_idle_window_counter, reader_stats.remote_prefetch_idle_windows);
-    COUNTER_UPDATE(_remote_prefetch_late_read_ahead_counter, reader_stats.remote_prefetch_late_read_ahead);
+    const std::string io_statistics_name = "IOStatistics";
+    _update_counter_if_nonzero("RemoteIOQueueWaitTime", TUnit::TIME_NS, io_statistics_name,
+                               reader_stats.remote_io_queue_wait_ns);
+    _update_counter_if_nonzero("RemoteIOFillWaitTime", TUnit::TIME_NS, io_statistics_name,
+                               reader_stats.remote_io_fill_wait_ns);
+    _update_counter_if_nonzero("RemoteIOFillJoinCount", TUnit::UNIT, io_statistics_name,
+                               reader_stats.remote_io_fill_joins);
+    _update_counter_if_nonzero("SegmentFirstChunks", TUnit::UNIT, io_statistics_name,
+                               reader_stats.segment_first_chunks);
+    _update_counter_if_nonzero("SegmentFirstChunkTime", TUnit::TIME_NS, io_statistics_name,
+                               reader_stats.segment_first_chunk_ns);
+    _update_counter_if_nonzero("SegmentReadAheadStarted", TUnit::UNIT, io_statistics_name,
+                               reader_stats.segment_read_ahead_started);
+    _update_counter_if_nonzero("RemotePrefetchBlocks", TUnit::UNIT, io_statistics_name,
+                               reader_stats.remote_prefetch_blocks);
+    _update_counter_if_nonzero("RemotePrefetchRejectedBlocks", TUnit::UNIT, io_statistics_name,
+                               reader_stats.remote_prefetch_rejected_blocks);
+    _update_counter_if_nonzero("RemotePrefetchRanges", TUnit::UNIT, io_statistics_name,
+                               reader_stats.remote_prefetch_ranges);
+    _update_counter_if_nonzero("RemotePrefetchCachedPages", TUnit::UNIT, io_statistics_name,
+                               reader_stats.remote_prefetch_cached_pages);
+    _update_counter_if_nonzero("RemotePrefetchIdleWindows", TUnit::UNIT, io_statistics_name,
+                               reader_stats.remote_prefetch_idle_windows);
+    _update_counter_if_nonzero("RemotePrefetchLateReadAhead", TUnit::UNIT, io_statistics_name,
+                               reader_stats.remote_prefetch_late_read_ahead);
 
     // update cache related info for CACHE SELECT
     if (_runtime_state->query_options().__isset.query_type &&
@@ -2046,6 +1997,148 @@ void LakeDataSource::update_counter(RuntimeState* state) {
     if (state != nullptr && state->query_runtime_state() != nullptr) {
         state->query_runtime_state()->incr_read_stats(reader_stats.io_count_local_disk, reader_stats.io_count_remote);
     }
+}
+
+void LakeDataSource::_update_vector_index_counters(const OlapReaderStatistics& reader_stats) {
+    if (_vector_index_timer == nullptr) {
+        return;
+    }
+    COUNTER_UPDATE(_vector_index_timer,
+                   reader_stats.vector_index_load_ns + reader_stats.get_row_ranges_by_vector_index_timer);
+    COUNTER_UPDATE(_vector_index_load_timer, reader_stats.vector_index_load_ns);
+    COUNTER_UPDATE(_get_row_ranges_by_vector_index_timer, reader_stats.get_row_ranges_by_vector_index_timer);
+    COUNTER_UPDATE(_vector_index_cache_lookup_timer, reader_stats.vector_index_cache_lookup_ns);
+    COUNTER_UPDATE(_vector_index_file_open_timer, reader_stats.vector_index_file_open_ns);
+    COUNTER_UPDATE(_vector_index_read_file_timer, reader_stats.vector_index_read_file_ns);
+    COUNTER_UPDATE(_vector_index_init_index_timer, reader_stats.vector_index_init_index_ns);
+    COUNTER_UPDATE(_vector_index_searcher_init_timer, reader_stats.vector_index_searcher_init_ns);
+    COUNTER_UPDATE(_vector_index_cache_hit_counter, reader_stats.vector_index_cache_hit_count);
+    COUNTER_UPDATE(_vector_index_cache_miss_counter, reader_stats.vector_index_cache_miss_count);
+    COUNTER_UPDATE(_vector_search_timer, reader_stats.vector_search_timer);
+    COUNTER_UPDATE(_process_vector_distance_and_id_timer, reader_stats.process_vector_distance_and_id_timer);
+    COUNTER_UPDATE(_vector_index_filtered_counter, reader_stats.rows_vector_index_filtered);
+}
+
+void LakeDataSource::_update_prepared_split_counters(const OlapReaderStatistics& reader_stats) {
+    if (_lake_prepared_rowsets_counter == nullptr) {
+        return;
+    }
+    COUNTER_UPDATE(_lake_prepared_rowsets_counter, reader_stats.lake_prepared_rowsets);
+    COUNTER_UPDATE(_lake_prepared_segments_counter, reader_stats.lake_prepared_segments);
+    COUNTER_UPDATE(_lake_prepared_scan_rows_counter, reader_stats.lake_prepared_scan_rows);
+    COUNTER_UPDATE(_lake_prepared_scan_ranges_counter, reader_stats.lake_prepared_scan_ranges);
+    COUNTER_UPDATE(_lake_prerefinement_coarse_counter, _lake_prerefinement_coarse_splits);
+    COUNTER_UPDATE(_lake_initial_coarse_counter, _lake_initial_coarse_splits);
+    COUNTER_UPDATE(_lake_refined_counter, _lake_refined_splits);
+    COUNTER_UPDATE(_lake_reusable_segment_iter_created_counter, reader_stats.lake_reusable_segment_iter_created);
+    COUNTER_UPDATE(_lake_reusable_segment_iter_reused_counter, reader_stats.lake_reusable_segment_iter_reused);
+    COUNTER_UPDATE(_lake_prepared_seed_timer, reader_stats.lake_prepared_seed_ns);
+    COUNTER_UPDATE(_lake_seed_io_timer, reader_stats.lake_prepared_seed_io_ns);
+    COUNTER_UPDATE(_lake_seed_io_count_counter, reader_stats.lake_prepared_seed_io_count);
+    COUNTER_UPDATE(_lake_seed_io_remote_timer, reader_stats.lake_prepared_seed_io_remote_ns);
+    COUNTER_UPDATE(_lake_seed_io_count_remote_counter, reader_stats.lake_prepared_seed_io_count_remote);
+    COUNTER_UPDATE(_lake_seed_bytes_read_remote_counter, reader_stats.lake_prepared_seed_bytes_read_remote);
+    COUNTER_UPDATE(_lake_seed_segment_init_timer, reader_stats.lake_prepared_seed_segment_init_ns);
+    COUNTER_UPDATE(_lake_seed_zonemap_timer, reader_stats.lake_prepared_seed_zonemap_ns);
+    COUNTER_UPDATE(_lake_seed_zonemap_filtered_counter, reader_stats.lake_prepared_seed_zonemap_filtered_rows);
+    COUNTER_UPDATE(_lake_seed_bf_timer, reader_stats.lake_prepared_seed_bf_ns);
+    COUNTER_UPDATE(_lake_seed_bf_filtered_counter, reader_stats.lake_prepared_seed_bf_filtered_rows);
+    if (_lake_seed_vector_index_timer != nullptr) {
+        _update_seed_vector_index_counters(reader_stats);
+    }
+}
+
+void LakeDataSource::_update_seed_vector_index_counters(const OlapReaderStatistics& reader_stats) {
+    COUNTER_UPDATE(_lake_seed_vector_index_timer,
+                   reader_stats.lake_prepared_seed_vector_index_load_ns +
+                           reader_stats.lake_prepared_seed_get_row_ranges_by_vector_index_ns);
+    COUNTER_UPDATE(_lake_seed_vector_index_load_timer, reader_stats.lake_prepared_seed_vector_index_load_ns);
+    COUNTER_UPDATE(_lake_seed_get_row_ranges_by_vector_index_timer,
+                   reader_stats.lake_prepared_seed_get_row_ranges_by_vector_index_ns);
+    COUNTER_UPDATE(_lake_seed_vector_index_cache_lookup_timer,
+                   reader_stats.lake_prepared_seed_vector_index_cache_lookup_ns);
+    COUNTER_UPDATE(_lake_seed_vector_index_file_open_timer, reader_stats.lake_prepared_seed_vector_index_file_open_ns);
+    COUNTER_UPDATE(_lake_seed_vector_index_read_file_timer, reader_stats.lake_prepared_seed_vector_index_read_file_ns);
+    COUNTER_UPDATE(_lake_seed_vector_index_init_index_timer,
+                   reader_stats.lake_prepared_seed_vector_index_init_index_ns);
+    COUNTER_UPDATE(_lake_seed_vector_index_searcher_init_timer,
+                   reader_stats.lake_prepared_seed_vector_index_searcher_init_ns);
+    COUNTER_UPDATE(_lake_seed_vector_index_cache_hit_counter,
+                   reader_stats.lake_prepared_seed_vector_index_cache_hit_count);
+    COUNTER_UPDATE(_lake_seed_vector_index_cache_miss_counter,
+                   reader_stats.lake_prepared_seed_vector_index_cache_miss_count);
+    COUNTER_UPDATE(_lake_seed_vector_search_timer, reader_stats.lake_prepared_seed_vector_search_ns);
+    COUNTER_UPDATE(_lake_seed_process_vector_distance_and_id_timer,
+                   reader_stats.lake_prepared_seed_process_vector_distance_and_id_ns);
+    COUNTER_UPDATE(_lake_seed_vector_index_filtered_counter,
+                   reader_stats.lake_prepared_seed_rows_vector_index_filtered);
+}
+
+void LakeDataSource::_update_tablet_prepare_counters(const OlapReaderStatistics& reader_stats) {
+    if (_lake_prepared_tablet_timer == nullptr) {
+        const bool used = reader_stats.lake_prepared_tablet_bytes_read_remote != 0 ||
+                          reader_stats.lake_prepared_tablet_cached_segments != 0 ||
+                          reader_stats.lake_prepared_tablet_inline_rowsets != 0 ||
+                          reader_stats.lake_prepared_tablet_io_count != 0 ||
+                          reader_stats.lake_prepared_tablet_io_count_remote != 0 ||
+                          reader_stats.lake_prepared_tablet_io_ns != 0 ||
+                          reader_stats.lake_prepared_tablet_io_remote_ns != 0 ||
+                          reader_stats.lake_prepared_tablet_prepare_ns != 0 ||
+                          reader_stats.lake_prepared_tablet_segment_open_ns != 0 ||
+                          reader_stats.lake_prepared_tablet_segments != 0 ||
+                          reader_stats.lake_prepared_tablet_segments_opened != 0 ||
+                          reader_stats.lake_prepared_tablet_warm_index_blocks != 0 ||
+                          reader_stats.lake_prepared_tablet_warm_index_pruned_segments != 0 ||
+                          reader_stats.lake_prepared_tablet_warm_index_ranges != 0 ||
+                          reader_stats.lake_prepared_tablet_warm_index_segments != 0 ||
+                          reader_stats.lake_prepared_tablet_warm_index_skipped != 0;
+        if (!used) {
+            return;
+        }
+        _init_tablet_prepare_counters();
+    }
+    COUNTER_UPDATE(_lake_prepared_tablet_timer, reader_stats.lake_prepared_tablet_prepare_ns);
+    COUNTER_UPDATE(_lake_tablet_prepare_segment_open_timer, reader_stats.lake_prepared_tablet_segment_open_ns);
+    COUNTER_UPDATE(_lake_tablet_prepare_segments_counter, reader_stats.lake_prepared_tablet_segments);
+    COUNTER_UPDATE(_lake_tablet_prepare_segments_opened_counter, reader_stats.lake_prepared_tablet_segments_opened);
+    COUNTER_UPDATE(_lake_tablet_prepare_io_timer, reader_stats.lake_prepared_tablet_io_ns);
+    COUNTER_UPDATE(_lake_tablet_prepare_io_count_counter, reader_stats.lake_prepared_tablet_io_count);
+    COUNTER_UPDATE(_lake_tablet_prepare_io_remote_timer, reader_stats.lake_prepared_tablet_io_remote_ns);
+    COUNTER_UPDATE(_lake_tablet_prepare_io_count_remote_counter, reader_stats.lake_prepared_tablet_io_count_remote);
+    COUNTER_UPDATE(_lake_tablet_prepare_bytes_read_remote_counter, reader_stats.lake_prepared_tablet_bytes_read_remote);
+    COUNTER_UPDATE(_lake_tablet_prepare_cached_segments_counter, reader_stats.lake_prepared_tablet_cached_segments);
+    COUNTER_UPDATE(_lake_tablet_prepare_warm_index_segments_counter,
+                   reader_stats.lake_prepared_tablet_warm_index_segments);
+    COUNTER_UPDATE(_lake_tablet_prepare_warm_index_ranges_counter, reader_stats.lake_prepared_tablet_warm_index_ranges);
+    COUNTER_UPDATE(_lake_tablet_prepare_warm_index_blocks_counter, reader_stats.lake_prepared_tablet_warm_index_blocks);
+    COUNTER_UPDATE(_lake_tablet_prepare_warm_index_skipped_counter,
+                   reader_stats.lake_prepared_tablet_warm_index_skipped);
+    COUNTER_UPDATE(_lake_tablet_prepare_warm_index_pruned_segments_counter,
+                   reader_stats.lake_prepared_tablet_warm_index_pruned_segments);
+    COUNTER_UPDATE(_lake_tablet_prepare_inline_rowsets_counter, reader_stats.lake_prepared_tablet_inline_rowsets);
+}
+
+void LakeDataSource::_update_gin_counters(const OlapReaderStatistics& reader_stats) {
+    if (_gin_filtered_timer == nullptr) {
+        const bool used = reader_stats.gin_dict_count != 0 || reader_stats.gin_index_filter_ns != 0 ||
+                          reader_stats.gin_ngram_dict_count != 0 || reader_stats.gin_ngram_dict_filtered != 0 ||
+                          reader_stats.gin_ngram_filter_dict_ns != 0 || reader_stats.gin_predicate_dict_filtered != 0 ||
+                          reader_stats.gin_predicate_filter_dict_ns != 0 || reader_stats.gin_prefix_filter_ns != 0 ||
+                          reader_stats.rows_gin_filtered != 0;
+        if (!used) {
+            return;
+        }
+        _init_gin_counters();
+    }
+    COUNTER_UPDATE(_gin_filtered_timer, reader_stats.gin_index_filter_ns);
+    COUNTER_UPDATE(_gin_filtered_counter, reader_stats.rows_gin_filtered);
+    COUNTER_UPDATE(_gin_prefix_filter_timer, reader_stats.gin_prefix_filter_ns);
+    COUNTER_UPDATE(_gin_ngram_dict_filter_timer, reader_stats.gin_ngram_filter_dict_ns);
+    COUNTER_UPDATE(_gin_predicate_dict_filter_timer, reader_stats.gin_predicate_filter_dict_ns);
+    COUNTER_UPDATE(_gin_dict_counter, reader_stats.gin_dict_count);
+    COUNTER_UPDATE(_gin_ngram_dict_counter, reader_stats.gin_ngram_dict_count);
+    COUNTER_UPDATE(_gin_ngram_dict_filtered_counter, reader_stats.gin_ngram_dict_filtered);
+    COUNTER_UPDATE(_gin_predicate_dict_filtered_counter, reader_stats.gin_predicate_dict_filtered);
 }
 
 // ================================

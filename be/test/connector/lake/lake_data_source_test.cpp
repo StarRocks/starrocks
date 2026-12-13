@@ -2105,8 +2105,10 @@ TEST_F(LakeDataSourceTest, apply_child_split_context_trims_coarse_by_pruned_rang
 // ---------------------------------------------------------------------------
 TEST_F(LakeDataSourceTest, init_counter_registers_prepared_split_counters) {
     auto provider = make_split_provider(/*could_split_physically=*/false);
+    provider._enable_lake_prepared_physical_split_scan = true;
     TScanRange scan_range;
     connector::LakeDataSource ds(&provider, scan_range);
+    ds._use_vector_index = true;
     RuntimeProfile parent("LakeDataSourceTest");
     ds.set_runtime_profile(&parent);
     auto rs = create_runtime_state_for_test();
@@ -2191,6 +2193,108 @@ TEST_F(LakeDataSourceTest, init_counter_registers_prepared_split_counters) {
                         "         - VectorANNSearch: 0.000ns\n"),
               std::string::npos)
             << text;
+}
+
+// Every scan range opens its own LakeDataSource, so a scan that can not use a feature must not pay for the counters
+// of that feature.
+TEST_F(LakeDataSourceTest, init_counter_skips_counters_of_unused_features) {
+    auto provider = make_split_provider(/*could_split_physically=*/false);
+    TScanRange scan_range;
+    connector::LakeDataSource ds(&provider, scan_range);
+    RuntimeProfile parent("LakeDataSourceTest");
+    ds.set_runtime_profile(&parent);
+    auto rs = create_runtime_state_for_test();
+    ds.init_counter(rs.get());
+
+    RuntimeProfile* profile = ds._runtime_profile;
+    ASSERT_NE(profile, nullptr);
+    for (const auto* name : {"SegmentInit", "ShortKeyFilter", "SegmentRead", "IOStatistics", "PrefetchPendingTime"}) {
+        EXPECT_NE(profile->get_counter(name), nullptr) << name;
+    }
+    for (const auto* name : {"LakePreparedSplit", "PreparedRowsets", "SeedPrepareTime", "TabletPrepareTime",
+                             "TabletPrepareIndexWarmBlocks", "VectorIndex", "VectorIndexFilterRows", "SeedVectorIndex",
+                             "GinFilter", "GinFilterRows", "BitmapIndexPrefetchPages", "RemoteIOQueueWaitTime",
+                             "SegmentFirstChunks", "RemotePrefetchBlocks"}) {
+        EXPECT_EQ(profile->get_counter(name), nullptr) << name;
+    }
+    EXPECT_EQ(ds._lake_late_rf_reinit_counter, nullptr);
+
+    // The prepared split without a vector index adds its own counters and the tablet prepare breakdown only.
+    auto split_provider = make_split_provider(/*could_split_physically=*/false);
+    split_provider._enable_lake_prepared_physical_split_scan = true;
+    connector::LakeDataSource split_ds(&split_provider, scan_range);
+    RuntimeProfile split_parent("LakeDataSourceTest");
+    split_ds.set_runtime_profile(&split_parent);
+    split_ds.init_counter(rs.get());
+    RuntimeProfile* split_profile = split_ds._runtime_profile;
+    for (const auto* name : {"LakePreparedSplit", "PreparedRowsets", "SeedPrepareTime", "TabletPrepareTime",
+                             "TabletPrepareIndexWarmBlocks", "LateRuntimeFilterReinit"}) {
+        EXPECT_NE(split_profile->get_counter(name), nullptr) << name;
+    }
+    for (const auto* name : {"VectorIndex", "SeedVectorIndex", "GinFilter"}) {
+        EXPECT_EQ(split_profile->get_counter(name), nullptr) << name;
+    }
+}
+
+// The counters a scan reports without the prepared split, or only now and then, appear with their first non-zero
+// value, under the same parents as before.
+TEST_F(LakeDataSourceTest, optional_counters_appear_on_first_non_zero_value) {
+    auto provider = make_split_provider(/*could_split_physically=*/false);
+    TScanRange scan_range;
+    connector::LakeDataSource ds(&provider, scan_range);
+    RuntimeProfile parent("LakeDataSourceTest");
+    ds.set_runtime_profile(&parent);
+    auto rs = create_runtime_state_for_test();
+    ds.init_counter(rs.get());
+    RuntimeProfile* profile = ds._runtime_profile;
+
+    OlapReaderStatistics stats;
+    ds._update_vector_index_counters(stats);
+    ds._update_prepared_split_counters(stats);
+    ds._update_tablet_prepare_counters(stats);
+    ds._update_gin_counters(stats);
+    ds._update_counter_if_nonzero("RemotePrefetchBlocks", TUnit::UNIT, "IOStatistics", 0);
+    for (const auto* name :
+         {"LakePreparedSplit", "TabletPrepareTime", "GinFilter", "VectorIndex", "RemotePrefetchBlocks"}) {
+        EXPECT_EQ(profile->get_counter(name), nullptr) << name;
+    }
+
+    // lake_scan_warm_index without the prepared split.
+    stats.lake_prepared_tablet_warm_index_segments = 3;
+    stats.lake_prepared_tablet_warm_index_blocks = 7;
+    ds._update_tablet_prepare_counters(stats);
+    ds._update_tablet_prepare_counters(stats);
+    {
+        auto it = profile->_counter_map.find("TabletPrepareIndexWarmSegments");
+        ASSERT_NE(it, profile->_counter_map.end());
+        EXPECT_EQ(it->second.second, "TabletPrepareTime");
+        EXPECT_EQ(it->second.first->value(), 6);
+        EXPECT_EQ(profile->get_counter("TabletPrepareIndexWarmBlocks")->value(), 14);
+        EXPECT_EQ(profile->get_counter("TabletPrepareSegments")->value(), 0);
+        auto tablet_it = profile->_counter_map.find("TabletPrepareTime");
+        ASSERT_NE(tablet_it, profile->_counter_map.end());
+        EXPECT_EQ(tablet_it->second.second, "LakePreparedSplit");
+    }
+    EXPECT_EQ(profile->get_counter("PreparedRowsets"), nullptr);
+
+    stats.rows_gin_filtered = 5;
+    ds._update_gin_counters(stats);
+    {
+        auto it = profile->_counter_map.find("GinFilterRows");
+        ASSERT_NE(it, profile->_counter_map.end());
+        EXPECT_EQ(it->second.second, "GinFilter");
+        EXPECT_EQ(it->second.first->value(), 5);
+        EXPECT_EQ(profile->_counter_map.find("GinFilter")->second.second, "SegmentInit");
+    }
+
+    ds._update_counter_if_nonzero("RemotePrefetchBlocks", TUnit::UNIT, "IOStatistics", 4);
+    ds._update_counter_if_nonzero("RemotePrefetchBlocks", TUnit::UNIT, "IOStatistics", 2);
+    {
+        auto it = profile->_counter_map.find("RemotePrefetchBlocks");
+        ASSERT_NE(it, profile->_counter_map.end());
+        EXPECT_EQ(it->second.second, "IOStatistics");
+        EXPECT_EQ(it->second.first->value(), 6);
+    }
 }
 
 TEST_F(LakeDataSourceTest, reopen_reader_requires_initialized_reader) {
