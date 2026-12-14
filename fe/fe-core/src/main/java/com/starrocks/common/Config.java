@@ -3786,6 +3786,15 @@ public class Config extends ConfigBase {
     public static long delta_lake_scan_stats_planning_budget_ms = -1L;
 
     /**
+     * The planning time, in milliseconds, one Paimon scan may spend planning its splits for its row count when the
+     * table has no ANALYZE statistics (and no native table statistics are used). The SDK planning is not interrupted:
+     * a result finished past the budget by half again is dropped and the scan is planned with the default statistics.
+     * A negative value sets no limit; 0 turns these statistics off.
+     */
+    @ConfField(mutable = true)
+    public static long paimon_scan_stats_planning_budget_ms = -1L;
+
+    /**
      * iceberg metadata cache dir
      */
     @ConfField
