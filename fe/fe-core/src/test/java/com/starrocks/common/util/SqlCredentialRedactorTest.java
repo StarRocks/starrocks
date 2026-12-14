@@ -77,6 +77,23 @@ public class SqlCredentialRedactorTest {
         Assertions.assertEquals("f(password /* c */ => -- d\n '***')",
                 SqlCredentialRedactor.redact("f(password /* c */ => -- d\n 'p')"));
 
+        // The body of an inline UDF ($$ ... $$) is one token as well, so a "=>" or a quote in it does not start
+        // an argument or a literal
+        Assertions.assertEquals("CREATE FUNCTION f(STRING) RETURNS STRING PROPERTIES (\"type\" = \"Python\") AS $$\n"
+                        + "# password => '\nq = \"SET PASSWORD = '***'\"\n$$",
+                SqlCredentialRedactor.redact("CREATE FUNCTION f(STRING) RETURNS STRING PROPERTIES (\"type\" = \"Python\") "
+                        + "AS $$\n# password => '\nq = \"SET PASSWORD = 'secret'\"\n$$"));
+        Assertions.assertEquals("SELECT $$ x' $$ AS c, f(password => '***')",
+                SqlCredentialRedactor.redact("SELECT $$ x' $$ AS c, f(password => 'p')"));
+        // U+3000 is a letter as well as whitespace, so U+3000 followed by "$$" is an identifier, also at the start
+        // of a line after a "--" comment
+        Assertions.assertEquals("\u3000$$ ' $$ password => ' SET PASSWORD = '***'",
+                SqlCredentialRedactor.redact("\u3000$$ ' $$ password => ' SET PASSWORD = 'secret'"));
+        Assertions.assertEquals("-- c\n\u3000$$ ' $$ password => ' SET PASSWORD = '***'",
+                SqlCredentialRedactor.redact("-- c\n\u3000$$ ' $$ password => ' SET PASSWORD = 'secret'"));
+        // A "/*" that is not closed is not a comment
+        Assertions.assertEquals("/* f(password => '***')", SqlCredentialRedactor.redact("/* f(password => 'p')"));
+
         // The quoted key/value form is still redacted next to a named argument
         String mixed = SqlCredentialRedactor.redact("f(password => 'named-secret') /* 'password' = 'kv-secret' */");
         Assertions.assertFalse(mixed.contains("named-secret"));

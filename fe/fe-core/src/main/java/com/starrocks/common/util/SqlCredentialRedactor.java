@@ -255,9 +255,10 @@ public class SqlCredentialRedactor {
     // The key is a bare (or backquoted) identifier followed by "=>", so KEY_VALUE_PATTERN, which
     // needs a quoted key and "=", does not match it. Only string literal values are redacted.
     // The statement is read token by token with the rules of the SQL lexer (StarRocksLex.g4), so a "=>"
-    // or a quote inside a comment, a string literal or a backquoted identifier is not taken for part of
-    // an argument. Otherwise a quote in a comment could open a "literal" that ends at the opening quote
-    // of a later password and hide it from the clause patterns that run after this pass.
+    // or a quote inside a comment, a string literal, a backquoted identifier or the body of an inline UDF
+    // ($$ ... $$) is not taken for part of an argument. Otherwise a quote in a comment could open a "literal"
+    // that ends at the opening quote of a later password and hide it from the clause patterns that run after
+    // this pass.
     private static String redactNamedArgumentCredentials(String sql) {
         if (!sql.contains("=>")) {
             return sql;
@@ -273,19 +274,42 @@ public class SqlCredentialRedactor {
         String valueKey = null;
         // The last token was a ".", so an identifier is part of a qualified name
         boolean afterDot = false;
+        // The lexer reads a "/*" that is not closed as "/" and "*". Once no "*/" follows, none follows later either.
+        boolean commentCanClose = true;
         int i = 0;
         while (i < length) {
             char c = sql.charAt(i);
             char next = i + 1 < length ? sql.charAt(i + 1) : 0;
-            if (isLexerWhitespace(c)) {
-                i++;
+            int identifierEnd = i;
+            while (identifierEnd < length && isLexerIdentifierChar(sql.charAt(identifierEnd))) {
+                identifierEnd++;
+            }
+            int whitespaceEnd = i;
+            while (whitespaceEnd < length && isLexerWhitespace(sql.charAt(whitespaceEnd))) {
+                whitespaceEnd++;
+            }
+            int commentEnd = -1;
+            if (c == '/' && next == '*' && commentCanClose) {
+                commentEnd = sql.indexOf("*/", i + 2);
+                commentCanClose = commentEnd >= 0;
+            }
+            // U+3000 is whitespace and a letter: the lexer takes the longer token, and the identifier when both
+            // have the same length, so U+3000 followed by "$$" is an identifier
+            if (whitespaceEnd > identifierEnd) {
+                i = whitespaceEnd;
             } else if (c == '-' && next == '-') {
+                // up to the end of the line, with the line break
                 while (i < length && sql.charAt(i) != '\n' && sql.charAt(i) != '\r') {
                     i++;
                 }
-            } else if (c == '/' && next == '*') {
-                int end = sql.indexOf("*/", i + 2);
-                i = end < 0 ? length : end + 2;
+                if (i < length && sql.charAt(i) == '\r') {
+                    i++;
+                }
+                if (i < length && sql.charAt(i) == '\n') {
+                    i++;
+                }
+            } else if (commentEnd >= 0) {
+                i = commentEnd + 2;
             } else if (c == '\'' || c == '"') {
                 int close = quotedTextEnd(sql, i);
                 if (valueKey != null && isCredentialKey(valueKey)) {
@@ -307,14 +331,18 @@ public class SqlCredentialRedactor {
                 i = close + 1;
                 valueKey = null;
                 afterDot = false;
-            } else if (isLexerIdentifierChar(c)) {
-                int end = i + 1;
-                while (end < length && isLexerIdentifierChar(sql.charAt(end))) {
-                    end++;
+            } else if (identifierEnd > i) {
+                // "$$ ... $$", the body of an inline UDF, is one token (ATTACHMENT) when it is longer than the
+                // identifier
+                int attachmentEnd = c == '$' && next == '$' ? sql.indexOf("$$", i + 2) : -1;
+                if (attachmentEnd >= 0 && attachmentEnd + 2 > identifierEnd) {
+                    keyStart = -1;
+                    i = attachmentEnd + 2;
+                } else {
+                    keyStart = afterDot ? -1 : i;
+                    keyEnd = identifierEnd;
+                    i = identifierEnd;
                 }
-                keyStart = afterDot ? -1 : i;
-                keyEnd = end;
-                i = end;
                 valueKey = null;
                 afterDot = false;
             } else if (c == '=' && next == '>') {
