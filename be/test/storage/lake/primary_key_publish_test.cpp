@@ -481,8 +481,6 @@ public:
         return oracle;
     }
 
-<<<<<<< HEAD
-=======
     static std::vector<int32_t> key_range(int32_t first, int32_t count) {
         std::vector<int32_t> keys(count);
         std::iota(keys.begin(), keys.end(), first);
@@ -524,16 +522,6 @@ public:
         return txn_id;
     }
 
-    // Starts a compaction of the tablet at |version|: it reads its inputs now, and the txn returned commits it.
-    int64_t start_compaction(int64_t tablet_id, int64_t version) {
-        ConfigResetGuard<int64_t> min_input_guard(&config::lake_pk_compaction_min_input_segments, 1);
-        const int64_t txn_id = next_id();
-        auto task_context = std::make_unique<CompactionTaskContext>(txn_id, tablet_id, version, false, false, nullptr);
-        ASSIGN_OR_ABORT(auto task, _tablet_mgr->compact(task_context.get()));
-        CHECK_OK(task->execute(CompactionTask::kNoCancelFn));
-        return txn_id;
-    }
-
     // Plans a merge of the primary key index sstables at |version|, as CloudNativeIndexCompactionTask does, and
     // stores its txn log without publishing it.
     std::shared_ptr<TxnLogPB> plan_index_compaction(int64_t tablet_id, int64_t version) {
@@ -546,12 +534,6 @@ public:
         CHECK_GT(log->op_compaction().input_sstables_size(), 0);
         CHECK_OK(_tablet_mgr->put_txn_log(log));
         return log;
-    }
-
-    // Merges every sstable of the primary key index at |version| and publishes the result as the next version.
-    void compact_primary_index(int64_t tablet_id, int64_t version) {
-        auto log = plan_index_compaction(tablet_id, version);
-        ASSERT_OK(publish_single_version(tablet_id, version + 1, log->txn_id()).status());
     }
 
     // Plans what the parallel compaction's move path makes of the fileset |fileset_id| at |version|: its sstables,
@@ -688,17 +670,6 @@ public:
         return rows;
     }
 
-    // The mask ids that |page|, the mask page of a position delete's candidate set in |metadata|, holds.
-    std::vector<uint32_t> mask_ids_in_page(const TabletMetadata& metadata, const DelvecPagePB& page) {
-        DelVector delvec;
-        CHECK_OK(get_del_vec(_tablet_mgr.get(), metadata, page, false /* fill cache */, LakeIOOptions{}, &delvec));
-        std::vector<uint32_t> mask_ids(delvec.cardinality());
-        if (!mask_ids.empty()) {
-            delvec.roaring()->toUint32Array(mask_ids.data());
-        }
-        return mask_ids;
-    }
-
     static const PersistentIndexSstablePB* find_sstable(const TabletMetadataPB& metadata, const std::string& filename) {
         for (const auto& sstable : metadata.sstable_meta().sstables()) {
             if (sstable.filename() == filename) {
@@ -729,58 +700,6 @@ public:
         }
     }
 
-    // Checks the index loaded cold from |metadata|: the keys of |deleted| read as deleted, and each key of |located|
-    // at the index value it maps to.
-    void expect_cold_index(const TabletMetadataPtr& metadata, const std::vector<int32_t>& deleted,
-                           const std::map<int32_t, uint64_t>& located = {}) {
-        ASSERT_TRUE(_primary_key_mgr->try_remove_primary_index_cache(metadata->id()));
-        for (int32_t key : deleted) {
-            EXPECT_EQ(NullIndexValue, prepare_and_point_get(metadata, metadata->version(), key).get_value()) << key;
-        }
-        for (const auto& [key, value] : located) {
-            EXPECT_EQ(value, prepare_and_point_get(metadata, metadata->version(), key).get_value()) << key;
-        }
-    }
-
-    // Builds, on |tablet_id| from its empty version 1, the case most position delete tests start from. Version 2
-    // loads keys 0..11 into segment 1, key k at rowid k with value k * 3, and the rows of keys 1, 3, 5 and 7 are read
-    // at version 2. Returns the position delete of those candidate rows, stored as the txn log of |txn_id| and not
-    // yet published.
-    TxnLogPtr pick(int64_t tablet_id, int64_t txn_id, const PositionDeleteWriteOptions& options = {}) {
-        CHECK_OK(publish_single_version(tablet_id, 2, write_load(tablet_id, keys_chunk(key_range(0, 12)))).status());
-        ASSIGN_OR_ABORT(auto snapshot, _tablet_mgr->get_tablet_metadata(tablet_id, 2));
-        ASSIGN_OR_ABORT(auto log,
-                        write_position_delete_sets(_tablet_mgr.get(), txn_id, snapshot,
-                                                   {CandidateSet{{1, {{1, 1}, {3, 3}, {5, 5}, {7, 7}}}}}, options));
-        return log;
-    }
-
-    // That case, with version 3 then upserting key 5 with value 500 into segment 2.
-    TxnLogPtr pick_then_upsert(int64_t tablet_id, int64_t txn_id, const PositionDeleteWriteOptions& options = {}) {
-        auto log = pick(tablet_id, txn_id, options);
-        CHECK_OK(publish_single_version(tablet_id, 3, write_single_upsert_txn(tablet_id, 5, 500)).status());
-        return log;
-    }
-
-    // What that position delete leaves of the rows: keys 1, 3 and 7 are gone, and key 5 keeps its new value.
-    static std::map<int32_t, int32_t> rows_left_by_position_delete() {
-        return {{0, 0}, {2, 6}, {4, 12}, {5, 500}, {6, 18}, {8, 24}, {9, 27}, {10, 30}, {11, 33}};
-    }
-
-    // Checks the index of that case at |metadata|, loaded cold from it: keys 1, 3 and 7 read as deleted, and key 5
-    // at rowid 0 of segment 2 while that segment is there.
-    void expect_index_after_position_delete(const TabletMetadataPtr& metadata) {
-        expect_cold_index(metadata, {1, 3, 7});
-        const uint64_t key5 = prepare_and_point_get(metadata, metadata->version(), 5).get_value();
-        EXPECT_NE(NullIndexValue, key5);
-        const bool has_segment_2 = std::any_of(metadata->rowsets().begin(), metadata->rowsets().end(),
-                                               [](const RowsetMetadataPB& rowset) { return rowset.id() == 2; });
-        if (has_segment_2) {
-            EXPECT_EQ(uint64_t{2} << 32, key5);
-        }
-    }
-
->>>>>>> dc50d2a4a14... [BugFix][RB-2556] Drop lake primary key index compactions whose input sstables were all replaced (#73422)
 protected:
     // Suffix with PID so concurrent processes (e.g. gtest-parallel) never share this dir.
     inline static const std::string kTestGroupPath = "test_lake_primary_key_" + std::to_string(getpid());
@@ -5827,67 +5746,6 @@ TEST_P(LakePrimaryKeyPublishTest, test_index_compaction_after_index_rebuild) {
     ASSERT_OK(publish_single_version(tablet_id, version + 1, write_load(tablet_id, keys_chunk(keys))).status());
     version++;
     EXPECT_EQ(static_cast<int64_t>(keys.size()), read_rows(tablet_id, version));
-}
-
-// The metadata of a version can be written although its publish failed. An FE retry that also asks for an index
-// rebuild replays the logs of that version: it drops the index compaction the written metadata applied. The output
-// sstables must outlive such a replay that fails before writing the metadata, and also one that succeeds, until vacuum
-// runs.
-TEST_P(LakePrimaryKeyPublishTest, test_index_compaction_rebuild_replay_keeps_outputs) {
-    if (GetParam().persistent_index_type != PersistentIndexTypePB::CLOUD_NATIVE ||
-        !GetParam().enable_persistent_index) {
-        GTEST_SKIP() << "This test only applies to cloud native persistent index";
-    }
-    const auto tablet_id = _tablet_metadata->id();
-    int64_t version = 1;
-    const auto keys = write_index_filesets(tablet_id, &version);
-    auto merge = plan_index_compaction(tablet_id, version);
-    const auto outputs = new_output_sstables(merge->op_compaction());
-    ASSERT_FALSE(outputs.empty());
-    {
-        ScopedFailPointArm arm("lake_publish_meta_written_then_fail");
-        auto st = publish_single_version(tablet_id, version + 1, merge->txn_id()).status();
-        ASSERT_NE(std::string::npos, st.to_string().find("lake_publish_meta_written_then_fail")) << st;
-    }
-    auto expect_written_version_intact = [&]() {
-        _tablet_mgr->prune_metacache();
-        ASSIGN_OR_ABORT(auto written, _tablet_mgr->get_tablet_metadata(tablet_id, version + 1, /*fill_cache=*/false));
-        for (const auto& name : outputs) {
-            EXPECT_NE(nullptr, find_sstable(*written, name)) << name;
-            EXPECT_TRUE(fs::path_exist(_tablet_mgr->sst_location(tablet_id, name))) << name;
-        }
-    };
-    expect_written_version_intact();
-    // The retry reaches a node with neither the metadata nor the index of the new version cached. The rebuild flag
-    // skips the shortcut for a written version, so the node replays the log.
-    ASSERT_TRUE(_primary_key_mgr->try_remove_primary_index_cache(tablet_id));
-    auto retry = [&]() {
-        std::vector<TxnInfoPB> txns{TEST_txn_info(merge->txn_id(), time(nullptr), /*rebuild_pindex=*/true)};
-        return publish_version(_tablet_mgr.get(), PublishTabletInfo(tablet_id), version, version + 1, txns,
-                               /*skip_write_tablet_metadata=*/false, std::nullopt, /*fe_built_version=*/0,
-                               InitialMetadataOrder::kPerTabletFirst, /*collected_files_to_delete=*/nullptr,
-                               /*is_retry_publish=*/true);
-    };
-    {
-        // Fails after the index commit and before the metadata write. Nonfatal: without the drop the replay fails
-        // earlier, and the test goes on to the stale publish below.
-        ScopedFailPointArm arm("lake_pk_publish_index_committed_meta_not_written");
-        auto st = retry().status();
-        EXPECT_NE(std::string::npos, st.to_string().find("lake_pk_publish_index_committed_meta_not_written")) << st;
-    }
-    StorageEngine::instance()->wait_storage_cleanup_tasks();
-    expect_written_version_intact();
-
-    ASSERT_OK(retry().status());
-    version++;
-    StorageEngine::instance()->wait_storage_cleanup_tasks();
-    _tablet_mgr->prune_metacache();
-    ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version, /*fill_cache=*/false));
-    expect_orphaned(*metadata, outputs);
-    for (const auto& name : outputs) {
-        EXPECT_TRUE(fs::path_exist(_tablet_mgr->sst_location(tablet_id, name))) << name;
-    }
-    EXPECT_EQ(rows_of(keys), key_values(tablet_id, version));
 }
 
 // Two index compactions on the same inputs in one batch publish. FE does not schedule a second compaction of a
