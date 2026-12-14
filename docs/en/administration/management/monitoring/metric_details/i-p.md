@@ -950,6 +950,25 @@ Latency metrics expose percentile series such as `merge_commit_request_latency_9
 
 This metric includes local pass-through buffers tracked by `passthrough_mem_bytes`. The pass-through metric is a component of the process total, not additional memory; do not add the two metrics when calculating total usage. This accounting metric is not container RSS.
 
+## `process_memory_bytes`
+
+- Unit: Bytes
+- Type: Instantaneous
+- Description: Resident set size (RSS) of the FE process, which is the `VmRSS` value in `/proc/self/status`. It covers the part of the Java heap that has been used and all memory outside the heap, such as direct buffers, Metaspace, and thread stacks.
+  - In the Prometheus output of the FE, this metric is named `starrocks_fe_process_memory_bytes`. In `information_schema.fe_metrics`, it is named `process_memory_bytes`.
+  - The value is `-1` if RSS cannot be read, for example, on an operating system other than Linux.
+
+## `process_memory_ratio`
+
+- Unit: Percent
+- Type: Instantaneous
+- Description: `process_memory_bytes` as a percentage of the memory limit of the FE process, from 0 to 100, rounded to two decimal places. The memory limit is the cgroup memory limit of the FE process (for example, the memory limit of its container) when one is set and is lower than the physical memory of the machine. Otherwise, it is the physical memory of the machine.
+  - In the Prometheus output of the FE, this metric is named `starrocks_fe_process_memory_ratio`. In `information_schema.fe_metrics`, it is named `process_memory_ratio`.
+  - Unlike `heap_memory_ratio`, this metric also follows the memory outside the Java heap. It does not show how full the heap is once the heap has been used throughout.
+  - The memory limit is read once, when the FE starts. A limit that is changed while the FE is running takes effect in this metric after the FE is restarted.
+  - A memory limit that is set only on a parent cgroup, and not on the cgroup of the FE process itself, is not detected.
+  - The value is `-1` if RSS or the memory limit cannot be read, for example, on an operating system other than Linux.
+
 ## `process_thread_num`
 
 - Unit: Count

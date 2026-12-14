@@ -930,6 +930,25 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 
 このメトリクスには、`passthrough_mem_bytes` が追跡するローカル pass-through バッファのメモリが含まれます。pass-through メトリクスはプロセス合計の一部であり、追加のメモリではありません。合計使用量を計算する際に両者を加算しないでください。このメモリ計上値はコンテナの RSS とは異なります。
 
+## `process_memory_bytes`
+
+- 単位: バイト
+- タイプ: 瞬時値
+- 説明: FE プロセスの常駐メモリ（RSS）。`/proc/self/status` の `VmRSS` の値です。Java ヒープのうち使用されたことのある部分と、direct buffer、Metaspace、スレッドスタックなどヒープ外のすべてのメモリを含みます。
+  - FE の Prometheus 出力でのメトリクス名は `starrocks_fe_process_memory_bytes`、`information_schema.fe_metrics` での名前は `process_memory_bytes` です。
+  - RSS を読み取れない場合（Linux 以外のオペレーティングシステムなど）、値は `-1` です。
+
+## `process_memory_ratio`
+
+- 単位: パーセント
+- タイプ: 瞬時値
+- 説明: FE プロセスのメモリ上限に対する `process_memory_bytes` の割合。値の範囲は 0～100 で、小数点以下 2 桁に丸められます。FE プロセスの cgroup にメモリ上限（コンテナのメモリ制限など）が設定されており、かつその上限がマシンの物理メモリより小さい場合は、その cgroup の上限をメモリ上限とします。それ以外の場合は、マシンの物理メモリをメモリ上限とします。
+  - FE の Prometheus 出力でのメトリクス名は `starrocks_fe_process_memory_ratio`、`information_schema.fe_metrics` での名前は `process_memory_ratio` です。
+  - `heap_memory_ratio` と異なり、このメトリクスは Java ヒープ外のメモリも反映します。ただし、ヒープ全体が一度使用された後は、ヒープ内の使用状況は反映しません。
+  - メモリ上限は FE の起動時に一度だけ読み取られます。FE の実行中にメモリ上限を変更した場合、このメトリクスに反映されるのは FE の再起動後です。
+  - FE プロセス自身の cgroup ではなく、その親 cgroup にのみ設定されたメモリ上限は検出されません。
+  - RSS またはメモリ上限を読み取れない場合（Linux 以外のオペレーティングシステムなど）、値は `-1` です。
+
 ## `process_thread_num`
 
 - 単位: カウント
