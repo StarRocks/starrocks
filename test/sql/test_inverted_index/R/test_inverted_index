@@ -161,9 +161,9 @@ SELECT * FROM t_gin_var WHERE v1 MATCH "abc";
 SET enable_gin_filter = false;
 -- result:
 -- !result
-function: assert_query_error_contains('SELECT * FROM t_gin_var WHERE v1 MATCH "abc"', 'Match can only used as a pushdown predicate on column with GIN in a single query')
+SELECT * FROM t_gin_var WHERE v1 MATCH "abc";
 -- result:
-None
+1	abc bcd
 -- !result
 SET enable_gin_filter = true;
 -- result:

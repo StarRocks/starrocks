@@ -143,6 +143,7 @@ Status OlapTableSink::init(const TDataSink& t_sink, RuntimeState* state) {
         flat_json_config.to_pb(&_flat_json_config);
         _has_flat_json_config = true;
     }
+    _enable_tablet_write_log = table_sink.__isset.enable_tablet_write_log && table_sink.enable_tablet_write_log;
     _enable_lake_per_partition_coordinator_txn_log = table_sink.enable_lake_per_partition_coordinator_txn_log;
     _keys_type = table_sink.keys_type;
     if (table_sink.__isset.null_expr_in_auto_increment) {

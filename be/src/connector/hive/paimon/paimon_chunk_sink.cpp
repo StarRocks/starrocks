@@ -37,6 +37,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <new>
 #include <set>
 #include <string_view>
 #include <utility>
@@ -682,71 +683,87 @@ StatusOr<paimon::FieldType> bucket_native_type(const std::shared_ptr<arrow::Data
 
 class NativeBucketCalculator final : public PaimonBucketCalculator {
 public:
-    Status init(const std::string& configuration, const TypeDescriptor& keys, MemTracker* tracker) {
-        rapidjson::Document config;
-        config.Parse<rapidjson::kParseIterativeFlag>(configuration.data(), configuration.size());
-        if (config.HasParseError() || !config.IsObject() || !config.HasMember("version") ||
-            !config["version"].IsInt() || config["version"].GetInt() != 1 || !config.HasMember("bucket_count") ||
-            !config["bucket_count"].IsInt() || config["bucket_count"].GetInt() <= 0 || !config.HasMember("is_pk") ||
-            !config["is_pk"].IsBool() || !config.HasMember("fields") || !config["fields"].IsArray() ||
-            !config.HasMember("algorithm") || !config["algorithm"].IsString() || !config.HasMember("time_zone") ||
-            !config["time_zone"].IsString() || !config.HasMember("memory_limit") ||
-            !config["memory_limit"].IsString()) {
-            return Status::InvalidArgument("Invalid Paimon bucket function configuration");
-        }
-        count = config["bucket_count"].GetInt();
-        const auto& fields = config["fields"];
-        if (keys.type != TYPE_STRUCT || fields.Size() > 4096 ||
-            (fields.Size() > 0 && fields.Size() != keys.children.size())) {
-            return Status::InvalidArgument("Paimon bucket key arity mismatch");
-        }
-        std::map<std::string, std::string> limits{{"memory", config["memory_limit"].GetString()}};
-        ASSIGN_OR_RETURN(auto limit, positive_option(limits, "memory", 256L << 20, 4L << 30));
-        auto budget = std::make_shared<WriteMemoryBudget>(limit);
-        pool = std::make_shared<WriteNativePool>(tracker, budget);
-        arrow_pool = std::make_unique<WriteArrowPool>(tracker, budget);
-        arrow::FieldVector arrow_fields;
-        for (size_t i = 0; i < fields.Size(); ++i) {
-            const auto& field = fields[i];
-            if (!field.IsObject() || !field.HasMember("name") || !field["name"].IsString() || !field.HasMember("type"))
-                return Status::InvalidArgument("Invalid Paimon bucket field");
-            ASSIGN_OR_RETURN(auto converted, bucket_field(field["name"].GetString(), field["type"]));
-            arrow_fields.push_back(std::move(converted));
-            types.push_back(keys.children[i]);
-        }
-        schema = arrow::schema(std::move(arrow_fields));
-        zone = config["time_zone"].GetString();
-        auto algorithm = std::string(config["algorithm"].GetString());
-        std::transform(algorithm.begin(), algorithm.end(), algorithm.begin(),
-                       [](unsigned char c) { return std::tolower(c); });
-        bool pk = config["is_pk"].GetBool();
-        if (algorithm == "default") {
-            ASSIGN_OR_RETURN(calculator, native_result(paimon::BucketIdCalculator::Create(pk, count, pool),
-                                                       "create bucket calculator"));
-        } else if (algorithm == "mod") {
-            if (schema->num_fields() != 1) return Status::InvalidArgument("MOD bucket function requires one key");
-            ASSIGN_OR_RETURN(auto type, bucket_native_type(schema->field(0)->type()));
-            ASSIGN_OR_RETURN(calculator, native_result(paimon::BucketIdCalculator::CreateMod(pk, count, type, pool),
-                                                       "create MOD calculator"));
-        } else if (algorithm == "hive") {
-            std::vector<paimon::HiveFieldInfo> info;
-            for (const auto& field : schema->fields()) {
-                ASSIGN_OR_RETURN(auto type, bucket_native_type(field->type()));
-                if (field->type()->id() == arrow::Type::DECIMAL128) {
-                    auto decimal = std::static_pointer_cast<arrow::Decimal128Type>(field->type());
-                    info.emplace_back(type, decimal->precision(), decimal->scale());
-                } else
-                    info.emplace_back(type);
+    Status init(const std::string& configuration, const TypeDescriptor& keys, MemTracker* tracker) override {
+        try {
+            calculator.reset();
+            schema.reset();
+            types.clear();
+            zone.clear();
+            count = 0;
+            rapidjson::Document config;
+            config.Parse<rapidjson::kParseIterativeFlag>(configuration.data(), configuration.size());
+            if (config.HasParseError() || !config.IsObject() || !config.HasMember("version") ||
+                !config["version"].IsInt() || config["version"].GetInt() != 1 || !config.HasMember("bucket_count") ||
+                !config["bucket_count"].IsInt() || config["bucket_count"].GetInt() <= 0 || !config.HasMember("is_pk") ||
+                !config["is_pk"].IsBool() || !config.HasMember("fields") || !config["fields"].IsArray() ||
+                !config.HasMember("algorithm") || !config["algorithm"].IsString() || !config.HasMember("time_zone") ||
+                !config["time_zone"].IsString() || !config.HasMember("memory_limit") ||
+                !config["memory_limit"].IsString()) {
+                return Status::InvalidArgument("Invalid Paimon bucket function configuration");
             }
-            ASSIGN_OR_RETURN(calculator, native_result(paimon::BucketIdCalculator::CreateHive(pk, count, info, pool),
-                                                       "create HIVE calculator"));
-        } else
-            return Status::NotSupported("Unsupported Paimon bucket algorithm");
-        return Status::OK();
+            count = config["bucket_count"].GetInt();
+            const auto& fields = config["fields"];
+            if (keys.type != TYPE_STRUCT || fields.Size() > 4096 ||
+                (fields.Size() > 0 && fields.Size() != keys.children.size())) {
+                return Status::InvalidArgument("Paimon bucket key arity mismatch");
+            }
+            std::map<std::string, std::string> limits{{"memory", config["memory_limit"].GetString()}};
+            ASSIGN_OR_RETURN(auto limit, positive_option(limits, "memory", 256L << 20, 4L << 30));
+            auto budget = std::make_shared<WriteMemoryBudget>(limit);
+            pool = std::make_shared<WriteNativePool>(tracker, budget);
+            arrow_pool = std::make_unique<WriteArrowPool>(tracker, budget);
+            arrow::FieldVector arrow_fields;
+            for (size_t i = 0; i < fields.Size(); ++i) {
+                const auto& field = fields[i];
+                if (!field.IsObject() || !field.HasMember("name") || !field["name"].IsString() ||
+                    !field.HasMember("type"))
+                    return Status::InvalidArgument("Invalid Paimon bucket field");
+                ASSIGN_OR_RETURN(auto converted, bucket_field(field["name"].GetString(), field["type"]));
+                arrow_fields.push_back(std::move(converted));
+                types.push_back(keys.children[i]);
+            }
+            schema = arrow::schema(std::move(arrow_fields));
+            zone = config["time_zone"].GetString();
+            auto algorithm = std::string(config["algorithm"].GetString());
+            std::transform(algorithm.begin(), algorithm.end(), algorithm.begin(),
+                           [](unsigned char c) { return std::tolower(c); });
+            bool pk = config["is_pk"].GetBool();
+            if (algorithm == "default") {
+                ASSIGN_OR_RETURN(calculator, native_result(paimon::BucketIdCalculator::Create(pk, count, pool),
+                                                           "create bucket calculator"));
+            } else if (algorithm == "mod") {
+                if (schema->num_fields() != 1) return Status::InvalidArgument("MOD bucket function requires one key");
+                ASSIGN_OR_RETURN(auto type, bucket_native_type(schema->field(0)->type()));
+                ASSIGN_OR_RETURN(calculator, native_result(paimon::BucketIdCalculator::CreateMod(pk, count, type, pool),
+                                                           "create MOD calculator"));
+            } else if (algorithm == "hive") {
+                std::vector<paimon::HiveFieldInfo> info;
+                for (const auto& field : schema->fields()) {
+                    ASSIGN_OR_RETURN(auto type, bucket_native_type(field->type()));
+                    if (field->type()->id() == arrow::Type::DECIMAL128) {
+                        auto decimal = std::static_pointer_cast<arrow::Decimal128Type>(field->type());
+                        info.emplace_back(type, decimal->precision(), decimal->scale());
+                    } else
+                        info.emplace_back(type);
+                }
+                ASSIGN_OR_RETURN(calculator,
+                                 native_result(paimon::BucketIdCalculator::CreateHive(pk, count, info, pool),
+                                               "create HIVE calculator"));
+            } else
+                return Status::NotSupported("Unsupported Paimon bucket algorithm");
+            return Status::OK();
+        } catch (const std::bad_alloc&) {
+            return Status::MemoryLimitExceeded("Paimon bucket initialization allocation failed");
+        } catch (const std::exception&) {
+            return Status::InvalidArgument("Paimon bucket initialization failed");
+        }
     }
 
     StatusOr<ColumnPtr> calculate(const ColumnPtr& keys) override {
         try {
+            if (calculator == nullptr) {
+                return Status::InvalidArgument("Paimon bucket calculator is not initialized");
+            }
             const Column* input = keys.get();
             bool constant = input->is_constant();
             while (input->is_constant()) input = down_cast<const ConstColumn*>(input)->data_column().get();
@@ -793,17 +810,8 @@ private:
 };
 } // namespace
 
-extern "C" StatusOr<std::unique_ptr<PaimonBucketCalculator>> starrocks_paimon_bucket_calculator_v1(
-        const std::string& config, const TypeDescriptor& keys, MemTracker* tracker) {
-    try {
-        auto result = std::make_unique<NativeBucketCalculator>();
-        RETURN_IF_ERROR(result->init(config, keys, tracker));
-        return std::unique_ptr<PaimonBucketCalculator>(std::move(result));
-    } catch (const std::bad_alloc&) {
-        return Status::MemoryLimitExceeded("Paimon bucket initialization allocation failed");
-    } catch (const std::exception&) {
-        return Status::InvalidArgument("Paimon bucket initialization failed");
-    }
+extern "C" PaimonBucketCalculator* starrocks_paimon_bucket_calculator_v1() {
+    return new (std::nothrow) NativeBucketCalculator();
 }
 
 namespace connector {

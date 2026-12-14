@@ -22,7 +22,8 @@ Map the SQL-tester framework and the end-to-end regression surface used to valid
 ## Guardrails
 
 - Use `${uuid0}` for objects that must be unique across runs.
-- Clean up created objects in each case.
+- Put a case's final drops and storage removal in its `CLEANUP { ... } END CLEANUP` block, not at the end of the case body; a drop that is a step of the test stays in the body.
+- Never hard-code object storage (`oss://`, `${oss_bucket}`, `ossutil64`, credentials); use `${storage_root}`, `${storage_cli}`, `create_catalog`, and `${storage_props}`. Rules and example: `test/AGENTS.md`, "Cleanup" and "External Storage and Catalogs".
 - Prefer focused tags and filters over whole-tree runs during iteration.
 
 ## Test and Validation

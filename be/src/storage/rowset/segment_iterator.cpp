@@ -5150,8 +5150,9 @@ Status SegmentIterator::_init_inverted_index_iterators() {
                         // Standalone (CLucene) inverted indexes are not produced by the DCG
                         // writer, and the base segment's copy is stale for this column, so no
                         // index is served. Ordinary predicates (e.g. equality) then evaluate
-                        // on the fresh column data. MATCH predicates cannot be evaluated
-                        // without an index and fail with an explicit error -- preferable to
+                        // on the fresh column data, and so does a MATCH that carries the GIN
+                        // index properties (evaluated row by row with the index's tokenizer);
+                        // one without them fails with an explicit error -- preferable to
                         // silently filtering on pre-update values. Compaction rewrites the
                         // base segment and restores index acceleration.
                         continue;

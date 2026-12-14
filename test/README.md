@@ -96,7 +96,7 @@ oss_region = us-east-1
 oss_endpoint = http://127.0.0.1:9000
 ```
 
-`bin/storage-cli` implements the ossutil-style `cp/rm/mkdir/cat` commands on top
+`bin/storage-cli` implements the ossutil-style `cp/rm/mkdir/cat/ls` commands on top
 of `aws s3` (preferred) or `mc`, so the test statements work unchanged against
 MinIO or S3. CI keeps `object_store_type = oss`; the shim delegates to the real
 `ossutil64`. `mkdir` is best-effort: it creates the bucket/prefix and always

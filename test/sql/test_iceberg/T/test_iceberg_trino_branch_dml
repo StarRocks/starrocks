@@ -23,9 +23,11 @@ trino: SELECT * FROM iceberg.trino_branch_dml_${uuid0}.t ORDER BY id;
 delete from ice_cat_${uuid0}.trino_branch_dml_${uuid0}.t for version as of tag1 where id = 1;
 update ice_cat_${uuid0}.trino_branch_dml_${uuid0}.t for version as of no_such_branch set v = 'x' where id = 1;
 select count(*) from ice_cat_${uuid0}.trino_branch_dml_${uuid0}.t$snapshots;
-drop catalog ice_cat_${uuid0};
-trino: DROP TABLE iceberg.trino_branch_dml_${uuid0}.t;
-trino: DROP SCHEMA iceberg.trino_branch_dml_${uuid0};
+CLEANUP {
+drop catalog if exists ice_cat_${uuid0};
+trino: DROP TABLE if exists iceberg.trino_branch_dml_${uuid0}.t;
+trino: DROP SCHEMA if exists iceberg.trino_branch_dml_${uuid0};
+} END CLEANUP
 
 -- name: test_iceberg_trino_branch_dml_after_schema_change
 -- A column is dropped and re-added under the same name after the branch head. The branch is read with the current
@@ -45,9 +47,11 @@ select * from ice_cat_${uuid0}.trino_branch_schema_${uuid0}.t for version as of 
 select * from ice_cat_${uuid0}.trino_branch_schema_${uuid0}.t order by id;
 trino: SELECT * FROM iceberg.trino_branch_schema_${uuid0}.t FOR VERSION AS OF 'b1' ORDER BY id;
 trino: SELECT * FROM iceberg.trino_branch_schema_${uuid0}.t ORDER BY id;
-drop catalog ice_cat_${uuid0};
-trino: DROP TABLE iceberg.trino_branch_schema_${uuid0}.t;
-trino: DROP SCHEMA iceberg.trino_branch_schema_${uuid0};
+CLEANUP {
+drop catalog if exists ice_cat_${uuid0};
+trino: DROP TABLE if exists iceberg.trino_branch_schema_${uuid0}.t;
+trino: DROP SCHEMA if exists iceberg.trino_branch_schema_${uuid0};
+} END CLEANUP
 
 -- name: test_iceberg_trino_branch_dml_after_partition_evolution
 -- The table is partitioned after the branch head, so the branch holds only unpartitioned files. DML on the branch
@@ -69,6 +73,8 @@ select * from ice_cat_${uuid0}.trino_branch_spec_${uuid0}.t for version as of 'b
 select * from ice_cat_${uuid0}.trino_branch_spec_${uuid0}.t order by id;
 trino: SELECT * FROM iceberg.trino_branch_spec_${uuid0}.t FOR VERSION AS OF 'b1' ORDER BY id;
 trino: SELECT * FROM iceberg.trino_branch_spec_${uuid0}.t ORDER BY id;
-drop catalog ice_cat_${uuid0};
-trino: DROP TABLE iceberg.trino_branch_spec_${uuid0}.t;
-trino: DROP SCHEMA iceberg.trino_branch_spec_${uuid0};
+CLEANUP {
+drop catalog if exists ice_cat_${uuid0};
+trino: DROP TABLE if exists iceberg.trino_branch_spec_${uuid0}.t;
+trino: DROP SCHEMA if exists iceberg.trino_branch_spec_${uuid0};
+} END CLEANUP

@@ -241,12 +241,17 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
         initContext(context);
     }
 
+    // A MATCH reads its column as a string in the storage layer, so the rewrite must not hand it dict codes. A column
+    // the scan reads with a global dict stays a string for the MATCH (initContext skips it); a column no dict column
+    // defines is never encoded. Only a column defined on a dict column elsewhere, such as through a view's
+    // projection, cannot be kept a string: then the rewrite is skipped altogether.
     public boolean isValidMatchChildren() {
-        if (matchChildren.isEmpty()) {
-            return true;
+        for (int cid : matchChildren.getColumnIds()) {
+            if (!scanColumnRefSet.contains(cid) && stringRefToDefineExprMap.containsKey(cid)) {
+                return false;
+            }
         }
-
-        return scanColumnRefSet.containsAll(matchChildren);
+        return true;
     }
 
     private void fillDisableStringColumns() {
