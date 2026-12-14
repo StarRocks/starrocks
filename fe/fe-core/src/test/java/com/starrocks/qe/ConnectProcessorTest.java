@@ -42,7 +42,13 @@ import com.starrocks.authentication.AuthenticationException;
 import com.starrocks.authentication.AuthenticationMgr;
 import com.starrocks.authentication.AuthenticationProvider;
 import com.starrocks.authentication.PlainPasswordAuthenticationProvider;
+<<<<<<< HEAD
+=======
+import com.starrocks.authentication.UserProperty;
+import com.starrocks.authorization.AccessDeniedException;
+>>>>>>> 5e7380c66c3... [BugFix][RB-2366] Check warehouse USAGE and switch for real on every way of choosing a warehouse (#72733)
 import com.starrocks.authorization.PrivilegeBuiltinConstants;
+import com.starrocks.authorization.PrivilegeType;
 import com.starrocks.catalog.InternalCatalog;
 import com.starrocks.catalog.UserIdentity;
 import com.starrocks.common.Config;
@@ -68,8 +74,10 @@ import com.starrocks.plugin.AuditEvent.AuditEventBuilder;
 import com.starrocks.proto.PQueryStatistics;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
+import com.starrocks.server.WarehouseManager;
 import com.starrocks.service.arrow.flight.sql.ArrowFlightSqlConnectProcessor;
 import com.starrocks.sql.analyzer.AnalyzerUtils;
+import com.starrocks.sql.analyzer.Authorizer;
 import com.starrocks.sql.analyzer.DDLTestBase;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.PrepareStmt;
@@ -530,6 +538,58 @@ public class ConnectProcessorTest extends DDLTestBase {
         processor.processOnce();
         Assertions.assertEquals(MysqlCommand.COM_INIT_DB, myContext.getCommand());
         Assertions.assertFalse(myContext.getState().toResponsePacket() instanceof MysqlErrPacket);
+    }
+
+    // A driver that switches with COM_INIT_DB "warehouse <name>" (pymysql select_db, mysql_select_db) needs the
+    // same USAGE as SET WAREHOUSE, and none for the default warehouse.
+    @Test
+    public void testInitWarehouseChecksUsage() throws IOException {
+        List<String> checked = new ArrayList<>();
+        new MockUp<WarehouseManager>() {
+            @Mock
+            public boolean warehouseExists(String name) {
+                return true;
+            }
+        };
+        new MockUp<Authorizer>() {
+            @Mock
+            public void checkWarehouseAction(ConnectContext context, String name, PrivilegeType privilegeType)
+                    throws AccessDeniedException {
+                checked.add(name);
+                throw new AccessDeniedException();
+            }
+        };
+        UserIdentity user = UserIdentity.createAnalyzedUserIdentWithIp("wh_user", "%");
+
+        MysqlSerializer serializer = MysqlSerializer.newInstance();
+        serializer.writeInt1(2);
+        serializer.writeEofString("warehouse wh_secret");
+        ConnectContext denied = initMockContext(mockChannel(serializer.toByteBuffer()),
+                GlobalStateMgr.getCurrentState());
+        denied.setCurrentUserIdentity(user);
+        denied.setQualifiedUser("wh_user");
+        Mockito.doNothing().when(denied).setCurrentWarehouse(Mockito.anyString());
+        new ConnectProcessor(denied).processOnce();
+        Assertions.assertEquals(MysqlCommand.COM_INIT_DB, myContext.getCommand());
+        Assertions.assertTrue(myContext.getState().isError());
+        Assertions.assertTrue(myContext.getState().getErrorMessage().contains("USAGE"),
+                myContext.getState().getErrorMessage());
+        Assertions.assertEquals(List.of("wh_secret"), checked);
+        Mockito.verify(denied, Mockito.never()).setCurrentWarehouse(Mockito.anyString());
+
+        serializer = MysqlSerializer.newInstance();
+        serializer.writeInt1(2);
+        serializer.writeEofString("warehouse default_warehouse");
+        ConnectContext toDefault = initMockContext(mockChannel(serializer.toByteBuffer()),
+                GlobalStateMgr.getCurrentState());
+        toDefault.setCurrentUserIdentity(user);
+        toDefault.setQualifiedUser("wh_user");
+        Mockito.doNothing().when(toDefault).setCurrentWarehouse(Mockito.anyString());
+        new ConnectProcessor(toDefault).processOnce();
+        Assertions.assertTrue(myContext.getState().toResponsePacket() instanceof MysqlOkPacket,
+                myContext.getState().getErrorMessage());
+        Assertions.assertEquals(List.of("wh_secret"), checked);
+        Mockito.verify(toDefault).setCurrentWarehouse(WarehouseManager.DEFAULT_WAREHOUSE_NAME);
     }
 
     @Test

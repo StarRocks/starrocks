@@ -3509,6 +3509,210 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
     }
 
     @Test
+<<<<<<< HEAD
+=======
+    public void testWarehouse() throws Exception {
+        new MockUp<RunMode>() {
+            @Mock
+            public RunMode getCurrentRunMode() {
+                return RunMode.SHARED_DATA;
+            }
+        };
+
+        verifyGrantRevoke(
+                "create warehouse wbb",
+                "grant create warehouse on system to test",
+                "revoke create warehouse on system from test",
+                "Access denied; you need (at least one of) the CREATE WAREHOUSE privilege(s) on SYSTEM for this operation");
+
+        new MockUp<WarehouseManagerEPack>() {
+            @Mock
+            public Warehouse getWarehouseAllowNull(String warehouseName) {
+                return new LocalWarehouse(12343L, "waa", null, "no comments");
+            }
+        };
+
+        verifyGrantRevoke(
+                "suspend warehouse waa",
+                "grant alter on warehouse waa to test",
+                "revoke alter on warehouse waa from test",
+                "Access denied; you need (at least one of) the ALTER privilege(s) on WAREHOUSE waa for this operation");
+
+        verifyGrantRevoke(
+                "resume warehouse waa",
+                "grant alter on warehouse waa to test",
+                "revoke alter on warehouse waa from test",
+                "Access denied; you need (at least one of) the ALTER privilege(s) on WAREHOUSE waa for this operation");
+
+        verifyGrantRevoke(
+                "drop warehouse waa",
+                "grant drop on warehouse waa to test",
+                "revoke drop on warehouse waa from test",
+                "Access denied; you need (at least one of) the DROP privilege(s) on WAREHOUSE waa for this operation");
+
+        verifyGrantRevoke(
+                "set warehouse waa",
+                "grant USAGE on warehouse waa to test",
+                "revoke USAGE on warehouse waa from test",
+                "Access denied; you need (at least one of) the USAGE privilege(s) on WAREHOUSE waa for this operation");
+        // switching back to the default warehouse needs no privilege
+        ctxToTestUser();
+        Authorizer.check(UtFrameUtils.parseStmtWithNewParser("set warehouse default_warehouse",
+                starRocksAssert.getCtx()), starRocksAssert.getCtx());
+
+        // test all warehouses
+        verifyGrantRevoke(
+                "drop warehouse waa",
+                "grant drop on all warehouses to test",
+                "revoke drop on all warehouses from test",
+                "Access denied; you need (at least one of) the DROP privilege(s) on WAREHOUSE waa for this operation");
+    }
+
+    @Test
+    public void testFailoverGroup() throws Exception {
+        verifyGrantRevoke(
+                "create failover group test_group as replica of \"127.0.0.1:9020\"",
+                "grant create failover group on system to test",
+                "revoke create failover group on system from test",
+                "Access denied; you need (at least one of) the CREATE FAILOVER GROUP privilege(s) on SYSTEM for this operation");
+
+        new MockUp<FailoverGroupMgr>() {
+                @Mock
+                public FailoverGroup getFailoverGroup(String name) {
+                    CreateSecondaryFailoverGroupStmt stmt = new CreateSecondaryFailoverGroupStmt(
+                            false, name, "127.0.0.1:19020", null);
+                    try {
+                        return new FailoverGroup(1, stmt);
+                    } catch (DdlException e) {
+                        e.printStackTrace();
+                        Assertions.fail();
+                        return null;
+                    }
+                }
+        };
+
+        verifyGrantRevoke(
+                "desc failover group test_group",
+                "grant usage on failover group test_group to test",
+                "revoke usage on failover group test_group from test",
+                "Access denied; you need (at least one of) the USAGE privilege(s) " +
+                        "on FAILOVER GROUP test_group for this operation");
+
+        verifyGrantRevoke(
+                "alter failover group test_group suspend",
+                "grant alter on failover group test_group to test",
+                "revoke alter on failover group test_group from test",
+                "Access denied; you need (at least one of) the ALTER privilege(s) " +
+                        "on FAILOVER GROUP test_group for this operation");
+
+        verifyGrantRevoke(
+                "alter failover group test_group resume",
+                "grant alter on failover group test_group to test",
+                "revoke alter on failover group test_group from test",
+                "Access denied; you need (at least one of) the ALTER privilege(s) " +
+                        "on FAILOVER GROUP test_group for this operation");
+
+        verifyGrantRevoke(
+                "drop failover group test_group",
+                "grant drop on failover group test_group to test",
+                "revoke drop on failover group test_group from test",
+                "Access denied; you need (at least one of) the DROP privilege(s) " +
+                        "on FAILOVER GROUP test_group for this operation");
+
+        // test all failover groups
+        verifyGrantRevoke(
+                "drop failover group test_group",
+                "grant drop on all failover groups to test",
+                "revoke drop on all failover groups from test",
+                "Access denied; you need (at least one of) the DROP privilege(s) " +
+                        "on FAILOVER GROUP test_group for this operation");
+    }
+
+    @Test
+    public void testSetWarehouseVar(@Mocked StarOSAgentEpack starOSAgent) throws Exception {
+        new MockUp<RunMode>() {
+            @Mock
+            public RunMode getCurrentRunMode() {
+                return RunMode.SHARED_DATA;
+            }
+        };
+
+        new MockUp<LocalWarehouse>() {
+            @Mock
+            public void initCluster() throws DdlException {
+
+            }
+        };
+
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public StarOSAgent getStarOSAgent() {
+                return starOSAgent;
+            }
+        };
+
+        new Expectations() {
+            {
+                starOSAgent.deleteWorkerGroup(anyLong);
+                result = null;
+                minTimes = 0;
+
+                starOSAgent.createWorkerGroup(anyString, 1 /* replicaNumber */, null);
+                result = -1L;
+                minTimes = 0;
+            }
+        };
+
+        grantRevokeSqlAsRoot("grant SELECT on db1.tbl1 TO test");
+
+        String createWarehouseStmtStr1 = "create warehouse aaa";
+        starRocksAssert.withWarehouse(createWarehouseStmtStr1);
+
+        verifyGrantRevoke(
+                "select /*+ set_var(warehouse='aaa') */ * from db1.tbl1",
+                "grant USAGE on warehouse aaa to test",
+                "revoke USAGE on warehouse aaa from test",
+                "Access denied; you need (at least one of) the USAGE privilege(s) on WAREHOUSE aaa for this operation");
+
+        // the warehouse variable inside a SET statement needs the same USAGE as SET WAREHOUSE
+        for (String setSql : List.of("set @@session.warehouse = 'aaa'", "set warehouse = 'aaa', query_timeout = 60")) {
+            verifyGrantRevoke(
+                    setSql,
+                    "grant USAGE on warehouse aaa to test",
+                    "revoke USAGE on warehouse aaa from test",
+                    "Access denied; you need (at least one of) the USAGE privilege(s) on WAREHOUSE aaa " +
+                            "for this operation");
+        }
+        // switching back to the default warehouse needs no privilege
+        ctxToTestUser();
+        Authorizer.check(UtFrameUtils.parseStmtWithNewParser("set @@session.warehouse = 'default_warehouse'",
+                starRocksAssert.getCtx()), starRocksAssert.getCtx());
+
+        // test set_var in "create materialized view" sql
+        Config.enable_experimental_mv = true;
+        grantRevokeSqlAsRoot("grant create materialized view on DATABASE db1 to test");
+
+        String createSql = "create materialized view db1.mv1 " +
+                "distributed by hash(k2)" +
+                "refresh async START('9999-12-31') EVERY(INTERVAL 3 SECOND) " +
+                "PROPERTIES (\n" +
+                "\"replication_num\" = \"1\"\n" +
+                ") " +
+                "as select /*+ set_var(warehouse='bbb') */ k1, db1.tbl1.k2 from db1.tbl1;";
+
+        String createWarehouseStmtStr2 = "create warehouse bbb";
+        starRocksAssert.withWarehouse(createWarehouseStmtStr2);
+
+        verifyGrantRevoke(
+                createSql,
+                "grant USAGE on warehouse bbb to test",
+                "revoke USAGE on warehouse bbb from test",
+                "Access denied; you need (at least one of) the USAGE privilege(s) on WAREHOUSE bbb for this operation");
+
+    }
+
+    @Test
+>>>>>>> 5e7380c66c3... [BugFix][RB-2366] Check warehouse USAGE and switch for real on every way of choosing a warehouse (#72733)
     public void testStorageVolumeStatement() throws Exception {
         String createSql = "create storage volume local type = s3 " +
                 "locations = ('s3://starrocks-cloud-data-zhangjiakou/luzijie/') comment 'comment' properties " +
