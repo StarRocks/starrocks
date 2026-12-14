@@ -413,24 +413,7 @@ static DelInterleavePlan build_del_interleave_plan(const TxnLogPB_OpWrite& op_wr
 }
 
 DEFINE_FAIL_POINT(hook_publish_primary_key_tablet);
-<<<<<<< HEAD
-=======
-// Failure injection inside the shared-data primary key apply path. Every point below sits on a call
-// site that already returns a Status, so arming one only makes publish take an error path the product
-// must already handle (publish fails -> FE retries it) -- none of them skips work or fabricates state,
-// which is what separates them from the skip_*/hook_* points above.
-DEFINE_FAIL_POINT(lake_pk_apply_load_rowset_update_state_failed);
-DEFINE_FAIL_POINT(lake_pk_apply_load_deletes_failed);
-DEFINE_FAIL_POINT(lake_pk_apply_index_delete_failed);
-DEFINE_FAIL_POINT(lake_pk_apply_load_segments_failed);
-DEFINE_FAIL_POINT(lake_pk_apply_rewrite_segment_failed);
-DEFINE_FAIL_POINT(lake_pk_apply_index_upsert_failed);
-DEFINE_FAIL_POINT(lake_pk_apply_index_condition_upsert_failed);
-DEFINE_FAIL_POINT(lake_pk_apply_ingest_sst_failed);
-DEFINE_FAIL_POINT(lake_pk_apply_get_del_vec_failed);
 DEFINE_FAIL_POINT(lake_pk_apply_delvec_inconsistent);
-DEFINE_FAIL_POINT(lake_pk_apply_commit_internal_error);
->>>>>>> b973aac9361... [UT][RB-588] Add a failpoint for lake primary key recovery (#73559)
 // |metadata| contain last tablet meta info with new version
 Status PrimaryKeyManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_write, int64_t txn_id,
                                                      const TabletMetadataPtr& metadata, Tablet* tablet,
