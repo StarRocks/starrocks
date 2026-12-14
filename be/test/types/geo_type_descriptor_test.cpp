@@ -118,56 +118,24 @@ TEST(GeoTypeDescriptorTest, WireOrdinalsRemainStable) {
     EXPECT_EQ(1, GeoColumnDescPB::kTypeFieldNumber);
 }
 
-TEST(GeoTypeDescriptorTest, CanonicalCrsIsRestoredFromWire) {
-    struct Case {
-        const char* left;
-        const char* right;
-        bool compatible;
+TEST(GeoTypeDescriptorTest, CanonicalCrsRoundTrips) {
+    const auto geometry = [](const char* crs, std::optional<int32_t> srid) {
+        return GeoColumnDescriptor{{GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, crs, srid}};
     };
-    const Case cases[] = {{"EPSG:3857", "epsg:3857", true},
-                          {"EPSG:03857", "EpSg:03857", true},
-                          {"OGC:CRS84", "ogc:crs84", true},
-                          {"LOCAL:City", "local:city", true},
-                          {"Custom_CRS", "CUSTOM_CRS", true},
-                          {"LOCAL:City", "LOCAL:City", true},
-                          {"EPSG:3857", "EPSG:03857", false},
-                          {"EPSG:3857", "EPSG:4326", false},
-                          {"EPSG:4326", "OGC:CRS84", false},
-                          {"EPSG:3857", "ESRI:3857", false},
-                          {"LOCAL:City", "LOCAL:Region", false},
-                          {"LOCAL:City", "LOCAL:City ", false},
-                          {"LOCAL:\xc3\x84", "LOCAL:\xc3\xa4", false},
-                          {"OGC:CR\u017f84", "OGC:CRS84", false}};
-    const auto geometry = [](const char* crs) {
-        const auto canonical = canonicalize_geo_crs(crs);
-        const auto srid = derive_geo_srid(canonical);
-        auto thrift =
-                GeoTypeDescriptor{GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, canonical, srid}.to_thrift();
-        thrift.__set_crs(crs);
-        auto protobuf = GeoTypeDescriptor::from_thrift(thrift).to_protobuf();
-        protobuf.set_crs(crs);
-        if (canonical != crs) {
-            thrift.__isset.srid = false;
-            protobuf.clear_srid();
-        }
-        const auto restored = GeoTypeDescriptor::from_thrift(thrift);
-        EXPECT_EQ(canonical, restored.crs);
-        EXPECT_EQ(srid, restored.srid);
-        EXPECT_EQ(restored, GeoTypeDescriptor::from_protobuf(protobuf));
-        return GeoColumnDescriptor{restored};
-    };
-    for (const auto& [left, right, compatible] : cases) {
-        SCOPED_TRACE(::testing::Message() << left << " / " << right);
-        EXPECT_EQ(compatible, is_geo_compute_compatible(geometry(left), geometry(right)));
-        EXPECT_EQ(compatible, is_geo_compute_compatible(geometry(right), geometry(left)));
+    const auto epsg = geometry("EPSG:3857", 3857);
+    const auto padded = geometry("EPSG:03857", 3857);
+    const auto epsg4326 = geometry("EPSG:4326", 4326);
+    const auto crs84 = geometry("OGC:CRS84", 4326);
+    const auto custom = geometry("LOCAL:CITY", std::nullopt);
+    for (const auto& descriptor : {epsg, padded, epsg4326, crs84, custom}) {
+        SCOPED_TRACE(descriptor.type.crs);
+        EXPECT_EQ(descriptor.type.srid, derive_geo_srid(descriptor.type.crs));
+        check_round_trip(descriptor.type);
+        check_round_trip(descriptor);
+        EXPECT_TRUE(is_geo_compute_compatible(descriptor, descriptor));
     }
-    auto mixed = geometry("EpSg:03857");
-    EXPECT_EQ(3857, mixed.type.srid);
-    EXPECT_EQ(4326, geometry("ogc:crs84").type.srid);
-    EXPECT_EQ(std::nullopt, derive_geo_srid("OGC:CR\u017f84"));
-    EXPECT_EQ(mixed, geometry("EPSG:03857"));
-    check_round_trip(mixed.type);
-    check_round_trip(mixed);
+    EXPECT_FALSE(is_geo_compute_compatible(epsg, padded));
+    EXPECT_FALSE(is_geo_compute_compatible(epsg4326, crs84));
 }
 
 TEST(GeoTypeDescriptorTest, AlgorithmsRemainDistinctForCompatibility) {

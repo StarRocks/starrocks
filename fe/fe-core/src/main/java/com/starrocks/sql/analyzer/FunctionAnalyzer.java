@@ -1243,10 +1243,8 @@ public class FunctionAnalyzer {
             fn = ExprUtils.getBuiltinFunction(fnName, argumentTypes,
                     Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF);
             if (fn != null) {
-                GeoType type = GeoType.createGeometryType(crs);
-                node.setChild(1, new StringLiteral(type.getGeoDescriptor().crs(), node.getChild(1).getPos()));
                 fn = fn.copy();
-                fn.setRetType(type);
+                fn.setRetType(GeoType.createGeometryType(crs));
             }
         } else if (FunctionSet.CONCAT.equals(fnName) && node.getChildren().stream().anyMatch(child ->
                 child.getType().isArrayType())) {

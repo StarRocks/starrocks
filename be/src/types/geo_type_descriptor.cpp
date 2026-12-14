@@ -33,12 +33,6 @@ static_assert(static_cast<int>(TGeoEdgeAlgorithm::ANDOYER) == GEO_EDGE_ALGORITHM
 static_assert(static_cast<int>(TGeoEdgeAlgorithm::KARNEY) == GEO_EDGE_ALGORITHM_KARNEY);
 static_assert(static_cast<int>(TGeoEdgeAlgorithm::PLANAR) == GEO_EDGE_ALGORITHM_PLANAR);
 
-void restore_crs(GeoTypeDescriptor& descriptor, std::string_view crs, std::optional<int32_t> srid) {
-    descriptor.crs = canonicalize_geo_crs(std::string(crs));
-    // An older writer could leave SRID absent for a noncanonical spelling.
-    descriptor.srid = !srid && descriptor.crs != crs ? derive_geo_srid(descriptor.crs) : srid;
-}
-
 } // namespace
 
 std::string canonicalize_geo_crs(std::string crs) {
@@ -68,8 +62,8 @@ GeoTypeDescriptor GeoTypeDescriptor::from_thrift(const TGeoTypeDesc& thrift) {
     result.edge_algorithm = thrift.__isset.edge_algorithm && GeoEdgeAlgorithmPB_IsValid(thrift.edge_algorithm)
                                     ? static_cast<GeoEdgeAlgorithmPB>(thrift.edge_algorithm)
                                     : GEO_EDGE_ALGORITHM_UNKNOWN;
-    restore_crs(result, thrift.__isset.crs ? std::string_view(thrift.crs) : std::string_view(),
-                thrift.__isset.srid ? std::optional(thrift.srid) : std::nullopt);
+    if (thrift.__isset.crs) result.crs = thrift.crs;
+    if (thrift.__isset.srid) result.srid = thrift.srid;
     return result;
 }
 
@@ -77,7 +71,8 @@ GeoTypeDescriptor GeoTypeDescriptor::from_protobuf(const GeoTypeDescPB& protobuf
     GeoTypeDescriptor result;
     result.logical_type = protobuf.logical_type();
     result.edge_algorithm = protobuf.edge_algorithm();
-    restore_crs(result, protobuf.crs(), protobuf.has_srid() ? std::optional(protobuf.srid()) : std::nullopt);
+    result.crs = protobuf.crs();
+    if (protobuf.has_srid()) result.srid = protobuf.srid();
     return result;
 }
 

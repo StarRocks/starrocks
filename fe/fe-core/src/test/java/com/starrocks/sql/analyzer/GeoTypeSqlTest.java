@@ -18,6 +18,7 @@ import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.expression.CastExpr;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
+import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.GeoType;
 import com.starrocks.type.GeoTypeDescriptor;
@@ -128,6 +129,32 @@ class GeoTypeSqlTest {
             assertEquals(IntegerType.INT, type.getKeyType(), sql);
             GeoType value = assertInstanceOf(GeoType.class, type.getValueType());
             assertEquals(expected, value.getGeoDescriptor(), sql);
+        }
+    }
+
+    @Test
+    void geometryConstructorsPreserveCrsLiteralAfterRendering() {
+        record CrsCase(String literal, String canonical, Integer srid) {
+        }
+        List<CrsCase> cases = List.of(new CrsCase("EpSg:03857", "EPSG:03857", 3857),
+                new CrsCase("Local:City", "LOCAL:CITY", null));
+        List<String> constructors = List.of("ST_GeomFromText('POINT (1 2)', '%s')",
+                "ST_GeomFromWKB(X'0101000000000000000000F03F0000000000000040', '%s')");
+        for (CrsCase crs : cases) {
+            for (String constructor : constructors) {
+                QueryStatement query = analyze("SELECT " + constructor.formatted(crs.literal()));
+                String sql = AstToSQLBuilder.toSQL(query);
+                assertTrue(sql.contains("'" + crs.literal() + "'"), sql);
+                for (QueryStatement statement : List.of(query, analyze(sql))) {
+                    FunctionCallExpr call = assertInstanceOf(FunctionCallExpr.class, result(statement));
+                    StringLiteral literal = assertInstanceOf(StringLiteral.class, call.getChild(1));
+                    assertEquals(crs.literal(), literal.getStringValue(), sql);
+                    GeoType type = assertInstanceOf(GeoType.class, call.getType());
+                    assertEquals("GEOMETRY('" + crs.canonical() + "')", type.toSql(), sql);
+                    assertEquals(crs.srid(), type.getGeoDescriptor().srid(), sql);
+                    assertEquals(type, call.getFn().getReturnType(), sql);
+                }
+            }
         }
     }
 

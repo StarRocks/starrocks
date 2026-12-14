@@ -698,13 +698,8 @@ public class NativeGeoTypeTest {
         assertEquals(1, new HashSet<>(List.of(lower, upper)).size());
         assertEquals("GEOMETRY('EPSG:03857')", lower.toSql());
         assertEquals(Integer.valueOf(3857), lower.getGeoDescriptor().srid());
-        var thrift = TypeSerializer.toThrift(lower);
-        thrift.types.get(0).scalar_type.geo.setCrs("EpSg:03857").unsetSrid();
-        assertEquals(lower, TypeDeserializer.fromThrift(thrift));
-        var protobuf = TypeSerializer.toProtobuf(lower);
-        protobuf.types.get(0).scalarType.geo.crs = "EpSg:03857";
-        protobuf.types.get(0).scalarType.geo.srid = null;
-        assertEquals(lower, TypeDeserializer.fromProtobuf(protobuf));
+        assertEquals(lower, TypeDeserializer.fromThrift(TypeSerializer.toThrift(lower)));
+        assertEquals(lower, TypeDeserializer.fromProtobuf(TypeSerializer.toProtobuf(lower)));
         assertEquals(lower, GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(lower, Type.class), Type.class));
         assertEquals(lower, TypeProtoConverter.fromProto(TypeProtoConverter.toProto(lower)));
         assertFalse(lower.getGeoDescriptor().isSemanticallyCompatible(GeoTypeDescriptor.geography("EpSg:03857")));
