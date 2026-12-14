@@ -83,8 +83,31 @@ public final class ScanPredicateStatistics {
                     narrowRemovedPredicateColumns(predicate, selectivityPredicate, statistics));
         }
         Statistics estimated = estimator.apply(ImmutableList.of(selectivityPredicate), statistics);
-        return selectivityPredicate == predicate ? estimated
-                : keepRemovedPredicateColumnStatistics(predicate, selectivityPredicate, statistics, estimated);
+        if (selectivityPredicate == predicate) {
+            return estimated;
+        }
+        ScalarOperator refinePredicate = withoutFullyAppliedExpressions(predicate, selectivityPredicate, operator);
+        return refinePredicate == null ? estimated
+                : keepRemovedPredicateColumnStatistics(refinePredicate, selectivityPredicate, statistics, estimated);
+    }
+
+    // A partition expression conjunct the pruner applied exactly (e.g. p * 2 IN (2, 4)) implies no refinement the
+    // estimator can derive for its columns: estimating it only applies a default selectivity again and caps their NDV
+    // with it. The removed conjuncts that refine their columns, without those; null when none is left.
+    private static ScalarOperator withoutFullyAppliedExpressions(ScalarOperator predicate, ScalarOperator kept,
+                                                                 Operator operator) {
+        List<ScalarOperator> fullyApplied = ScanAppliedConjuncts.fullyAppliedPartitionConjuncts(operator);
+        if (fullyApplied.isEmpty()) {
+            return predicate;
+        }
+        List<ScalarOperator> keptConjuncts = Utils.extractConjuncts(kept);
+        List<ScalarOperator> conjuncts = Utils.extractConjuncts(predicate).stream()
+                .filter(conjunct -> keptConjuncts.contains(conjunct) || !fullyApplied.contains(conjunct))
+                .collect(Collectors.toList());
+        if (conjuncts.stream().allMatch(keptConjuncts::contains)) {
+            return null;
+        }
+        return Utils.compoundAnd(conjuncts);
     }
 
     /**
