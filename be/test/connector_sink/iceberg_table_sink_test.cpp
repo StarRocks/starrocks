@@ -1125,8 +1125,15 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta) {
                                 make_slot_ref_expr(2, TYPE_INT_DESC),
                                 make_slot_ref_expr(input_op_code_slot_id, TYPE_TINYINT_DESC)};
 
-    IcebergTableSink sink(&_pool, exprs);
     pipeline::OpFactories prev_operators{std::make_shared<pipeline::EmptySetOperatorFactory>(11, 11)};
+    auto invalid_exprs = exprs;
+    invalid_exprs.back() = make_slot_ref_expr(input_op_code_slot_id);
+    IcebergTableSink invalid_sink(&_pool, invalid_exprs);
+    const auto status = decompose_iceberg_table_sink_to_pipeline(invalid_sink, prev_operators, data_sink, context.get());
+    ASSERT_FALSE(status.ok());
+    EXPECT_THAT(std::string(status.message()), testing::HasSubstr("row delta op column expression must be TINYINT"));
+
+    IcebergTableSink sink(&_pool, exprs);
 
     EXPECT_OK(decompose_iceberg_table_sink_to_pipeline(sink, prev_operators, data_sink, context.get()));
 
