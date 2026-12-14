@@ -14,7 +14,6 @@
 
 package com.starrocks.scheduler.mv.ivm;
 
-import com.starrocks.alter.AlterMVJobExecutor;
 import com.starrocks.catalog.BaseTableInfo;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.common.tvr.TvrTableSnapshot;
@@ -27,11 +26,9 @@ import com.starrocks.qe.ConnectContext;
 import com.starrocks.scheduler.MVTaskRunProcessor;
 import com.starrocks.scheduler.mv.MVRefreshPinState;
 import com.starrocks.scheduler.persist.MVTaskRunExtraMessage;
-import com.starrocks.sql.ast.AlterMaterializedViewStmt;
 import com.starrocks.transaction.InsertTxnCommitAttachment;
 import com.starrocks.transaction.TransactionException;
 import com.starrocks.transaction.TransactionState;
-import com.starrocks.utframe.UtFrameUtils;
 import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
@@ -52,38 +49,38 @@ import java.util.concurrent.atomic.AtomicReference;
 public class IvmStagedWindowLockTest extends MVIVMIcebergTestBase {
     private static final String BASE_TABLE = "iceberg0.unpartitioned_db.t0";
     private static final String MV_QUERY = "SELECT id, data, date FROM `iceberg0`.`unpartitioned_db`.`t0` as a;";
-    private static final String ALTER_THREAD = "alter-refresh-manual";
+    private static final String PUBLISH_THREAD = "publish-refresh-scheme";
 
     @Test
-    public void testStagingWaitsForAlterRefreshSchemeToPublish() throws Exception {
+    public void testStagingWaitsForLockedRefreshSchemePublish() throws Exception {
         MaterializedView mv = createMaterializedViewWithRefreshMode(MV_QUERY, "incremental");
         seedTvrBaselineAtVersionZero(mv);
         advanceTableVersionTo(1L);
         mockListTableDeltaTraitsPerVersion(0L, 0L);
 
         Thread refreshThread = Thread.currentThread();
-        CountDownLatch alterCopied = new CountDownLatch(1);
+        CountDownLatch schemeCopied = new CountDownLatch(1);
         AtomicBoolean refreshResumed = new AtomicBoolean();
         AtomicBoolean staged = new AtomicBoolean();
-        AtomicBoolean stagedBeforeAlterPublished = new AtomicBoolean();
+        AtomicBoolean stagedBeforePublish = new AtomicBoolean();
         AtomicBoolean armed = new AtomicBoolean(true);
-        AtomicReference<Throwable> alterError = new AtomicReference<>();
-        AtomicReference<Thread> alterThread = new AtomicReference<>();
+        AtomicReference<Throwable> publishError = new AtomicReference<>();
+        AtomicReference<Thread> publishThread = new AtomicReference<>();
 
         new MockUp<MaterializedView>() {
             @Mock
             public void setRefreshScheme(Invocation inv, MaterializedView.MvRefreshScheme copiedScheme)
                     throws Exception {
-                if (ALTER_THREAD.equals(Thread.currentThread().getName())) {
-                    // The ALTER holds the MV write lock and has taken its copy. Publish once the refresh has either
+                if (PUBLISH_THREAD.equals(Thread.currentThread().getName())) {
+                    // The writer holds the MV write lock and has taken its copy. Publish once the refresh has either
                     // staged or parked waiting for that lock.
-                    alterCopied.countDown();
+                    schemeCopied.countDown();
                     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
                     while (!staged.get() && !(refreshResumed.get() && isParked(refreshThread))) {
                         Assertions.assertTrue(System.nanoTime() < deadline, "the refresh neither staged nor waited");
                         Thread.sleep(10);
                     }
-                    stagedBeforeAlterPublished.set(staged.get());
+                    stagedBeforePublish.set(staged.get());
                 }
                 inv.proceed();
             }
@@ -103,32 +100,33 @@ public class IvmStagedWindowLockTest extends MVIVMIcebergTestBase {
                 if (owner == null || !armed.getAndSet(false)) {
                     return;
                 }
-                // Right before the refresh stages: start an ALTER and let it take its copy first.
+                // Right before the refresh stages: start a writer that copies the scheme under the MV write lock and
+                // publishes the copy, the way MVVersionManager does, and let it take its copy first.
                 Thread t = new Thread(() -> {
+                    MaterializedView liveMv = getMv("test_mv1");
+                    Locker locker = new Locker();
+                    locker.lockTableWithIntensiveDbLock(liveMv.getDbId(), liveMv.getId(), LockType.WRITE);
                     try {
-                        ConnectContext ctx = UtFrameUtils.createDefaultCtx();
-                        ctx.setThreadLocalInfo();
-                        String sql = "alter materialized view `test`.`test_mv1` refresh manual";
-                        AlterMaterializedViewStmt stmt =
-                                (AlterMaterializedViewStmt) UtFrameUtils.parseStmtWithNewParser(sql, ctx);
-                        new AlterMVJobExecutor().process(stmt, ctx);
+                        liveMv.setRefreshScheme(liveMv.getRefreshScheme().copy());
                     } catch (Throwable e) {
-                        alterError.set(e);
-                        alterCopied.countDown();
+                        publishError.set(e);
+                        schemeCopied.countDown();
+                    } finally {
+                        locker.unLockTableWithIntensiveDbLock(liveMv.getDbId(), liveMv.getId(), LockType.WRITE);
                     }
-                }, ALTER_THREAD);
-                alterThread.set(t);
+                }, PUBLISH_THREAD);
+                publishThread.set(t);
                 t.start();
-                Assertions.assertTrue(alterCopied.await(30, TimeUnit.SECONDS));
+                Assertions.assertTrue(schemeCopied.await(30, TimeUnit.SECONDS));
                 refreshResumed.set(true);
             }
         };
 
         MVTaskRunProcessor run1 = getMVTaskRunProcessor(mv);
-        alterThread.get().join(TimeUnit.SECONDS.toMillis(30));
-        Assertions.assertNull(alterError.get(), () -> "alter failed: " + alterError.get());
-        Assertions.assertFalse(alterThread.get().isAlive());
-        Assertions.assertFalse(stagedBeforeAlterPublished.get(), "the refresh staged while the ALTER held the lock");
+        publishThread.get().join(TimeUnit.SECONDS.toMillis(30));
+        Assertions.assertNull(publishError.get(), () -> "publish failed: " + publishError.get());
+        Assertions.assertFalse(publishThread.get().isAlive());
+        Assertions.assertFalse(stagedBeforePublish.get(), "the refresh staged while the writer held the lock");
         Assertions.assertEquals(Map.of("start", "0", "end", "1"), consumedWindow(run1));
 
         String owner = run1.getMvTaskRunContext().getStatus().getStartTaskRunId();
@@ -139,7 +137,7 @@ public class IvmStagedWindowLockTest extends MVIVMIcebergTestBase {
         IVMInsertLoadTxnCallback callback =
                 new IVMInsertLoadTxnCallback(mv.getMvId().getDbId(), mv.getId(), owner);
         callback.beforeCommitted(txnState);
-        callback.afterCommitted(txnState);
+        callback.afterCommitted(txnState, true);
         Assertions.assertEquals(TvrTableSnapshot.of(1L), committedBookmark());
 
         advanceTableVersionTo(2L);

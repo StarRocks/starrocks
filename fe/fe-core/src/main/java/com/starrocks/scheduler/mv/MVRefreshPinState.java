@@ -16,17 +16,11 @@ package com.starrocks.scheduler.mv;
 
 import com.starrocks.catalog.BaseTableInfo;
 import com.starrocks.catalog.MaterializedView;
-<<<<<<< HEAD
-import com.starrocks.common.tvr.TvrVersionRange;
-=======
-import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.common.tvr.TvrVersionRange;
 import com.starrocks.common.util.concurrent.lock.LockTimeoutException;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
-import com.starrocks.server.GlobalStateMgr;
->>>>>>> 9d76568 ([BugFix] Stage the IVM change window under the MV write lock (#86651))
 
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
