@@ -290,6 +290,9 @@ private:
                       LakePrimaryIndex& index, DeletesMap* new_deletes, bool read_only, bool is_cloud_native_index);
     Status _do_delete(uint32_t del_id, uint32_t del_rssid, const RowsetUpdateStateParams& params,
                       RowsetUpdateState& state, LakePrimaryIndex& index, DeletesMap* new_deletes);
+    Status _do_auto_increment_delete(const TabletMetadataPtr& metadata, const RowsetUpdateState& state,
+                                     uint32_t segment_id, uint32_t rssid, LakePrimaryIndex& index,
+                                     DeletesMap* new_deletes);
 
     // Performs condition-based merge update using parallel chunk-level execution for segments
     // WITHOUT pre-materialized SST files. Unlike the SST-backed sibling, new-row condition values
