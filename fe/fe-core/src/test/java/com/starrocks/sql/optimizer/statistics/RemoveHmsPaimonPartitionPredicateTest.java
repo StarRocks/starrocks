@@ -20,6 +20,7 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.PaimonTable;
 import com.starrocks.connector.hive.HiveStorageFormat;
+import com.starrocks.connector.paimon.PaimonMetadata;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.OptimizerContext;
@@ -29,13 +30,18 @@ import com.starrocks.sql.optimizer.operator.ScanOperatorPredicates;
 import com.starrocks.sql.optimizer.operator.logical.LogicalHiveScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalPaimonScanOperator;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.statistics.scan.ScanAppliedConjuncts;
+import com.starrocks.sql.optimizer.statistics.scan.ScanPredicateStatistics;
 import com.starrocks.type.DateType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.StringType;
+import com.starrocks.type.VarcharType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
@@ -44,6 +50,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -51,8 +58,6 @@ import java.util.Map;
 // Hive / Hudi and Paimon scans whose metadata row count already reflects partition pruning do not apply the
 // pruned partition conjuncts a second time in the selectivity.
 public class RemoveHmsPaimonPartitionPredicateTest {
-    private static final Statistics TABLE_METADATA =
-            Statistics.builder().setStatsSource(Statistics.StatsSource.TABLE_METADATA).build();
     private static final Statistics ANALYZE =
             Statistics.builder().setStatsSource(Statistics.StatsSource.ANALYZE).build();
     private static final Statistics NONE = Statistics.builder().build();
@@ -102,6 +107,23 @@ public class RemoveHmsPaimonPartitionPredicateTest {
                 predicate);
     }
 
+    // The metadata statistics of a Hive scan as the HMS path reports them: counted on the kept partitions, with the
+    // conjuncts the pruner kept them by (StatisticsCalculator#computeHMSTableScanNode).
+    private static Statistics hiveCounted(LogicalHiveScanOperator scan, ScalarOperator predicate) {
+        return Statistics.builder().setStatsSource(Statistics.StatsSource.TABLE_METADATA)
+                .setAppliedConjuncts(ScanAppliedConjuncts.prunedPartitions(scan, predicate)).build();
+    }
+
+    // The statistics of the Paimon splits planned with the predicate, as the connector reports them.
+    private static Statistics paimonCounted(org.apache.paimon.table.Table nativeTable, ScalarOperator predicate) {
+        return Statistics.builder().setStatsSource(Statistics.StatsSource.TABLE_METADATA)
+                .setAppliedConjuncts(PaimonMetadata.appliedConjuncts(nativeTable, predicate)).build();
+    }
+
+    private Statistics paimonCounted(ScalarOperator predicate) {
+        return paimonCounted(((PaimonTable) paimonScan(predicate).getTable()).getNativeTable(), predicate);
+    }
+
     // What OptExternalPartitionPruner leaves on the scan: the partition conjuncts and those it could not evaluate.
     private static void prune(LogicalHiveScanOperator scan, List<ScalarOperator> partitionConjuncts,
                               List<ScalarOperator> noEvalConjuncts) {
@@ -123,7 +145,7 @@ public class RemoveHmsPaimonPartitionPredicateTest {
 
         LogicalHiveScanOperator scan = hiveScan(predicate);
         prune(scan, List.of(dtRange, castRange), List.of());
-        Assertions.assertEquals(idEq, calculator.removePartitionPredicate(predicate, scan, TABLE_METADATA));
+        Assertions.assertEquals(idEq, calculator.removePartitionPredicate(predicate, scan, hiveCounted(scan, predicate)));
     }
 
     @Test
@@ -137,18 +159,76 @@ public class RemoveHmsPaimonPartitionPredicateTest {
         // the pruner could not evaluate the cast conjunct, so the row count still holds the rows it filters out
         LogicalHiveScanOperator scan = hiveScan(predicate);
         prune(scan, List.of(dtRange, castRange), List.of(castRange));
-        Assertions.assertEquals(castRange, calculator.removePartitionPredicate(predicate, scan, TABLE_METADATA));
+        Assertions.assertEquals(castRange, calculator.removePartitionPredicate(predicate, scan, hiveCounted(scan, predicate)));
 
         // not partition-pruned: the row count is the whole table's
         LogicalHiveScanOperator unpruned = hiveScan(predicate);
         unpruned.getScanOperatorPredicates().getPartitionConjuncts().addAll(List.of(dtRange, castRange));
-        Assertions.assertEquals(predicate, calculator.removePartitionPredicate(predicate, unpruned, TABLE_METADATA));
+        Assertions.assertEquals(predicate,
+                calculator.removePartitionPredicate(predicate, unpruned, hiveCounted(unpruned, predicate)));
 
         // ANALYZE statistics and the default row count (column stats off) are not per selected partition
         LogicalHiveScanOperator pruned = hiveScan(predicate);
         prune(pruned, List.of(dtRange, castRange), List.of());
         Assertions.assertEquals(predicate, calculator.removePartitionPredicate(predicate, pruned, ANALYZE));
         Assertions.assertEquals(predicate, calculator.removePartitionPredicate(predicate, pruned, NONE));
+    }
+
+    @Test
+    public void testHiveFullyAppliedPartitionExpressionIsRemoved() {
+        StatisticsCalculator calculator = new StatisticsCalculator();
+        // a function on the partition column: the value maps cannot evaluate it, the expression pruning folds it
+        ScalarOperator upperEq = eq(new CallOperator("upper", StringType.STRING, Lists.newArrayList(dt)),
+                ConstantOperator.createVarchar("2026-11-01"));
+        ScalarOperator idEq = eq(id, ConstantOperator.createInt(1));
+        ScalarOperator predicate = Utils.compoundAnd(upperEq, idEq);
+
+        // folded to a definite result on every partition: the kept partitions hold exactly its rows, though the
+        // backend still evaluates it
+        LogicalHiveScanOperator scan = hiveScan(predicate);
+        prune(scan, List.of(upperEq), List.of(upperEq));
+        scan.getScanOperatorPredicates().getFullyAppliedPartitionConjuncts().add(upperEq);
+        Assertions.assertEquals(idEq, calculator.removePartitionPredicate(predicate, scan, hiveCounted(scan, predicate)));
+
+        // a partition kept for an indeterminate result (e.g. a NULL value) leaves it in the estimate
+        LogicalHiveScanOperator partial = hiveScan(predicate);
+        prune(partial, List.of(upperEq), List.of(upperEq));
+        Assertions.assertEquals(predicate,
+                calculator.removePartitionPredicate(predicate, partial, hiveCounted(partial, predicate)));
+
+        // ANALYZE statistics are not per selected partition
+        Assertions.assertEquals(predicate, calculator.removePartitionPredicate(predicate, scan, ANALYZE));
+    }
+
+    @Test
+    public void testHiveFullyAppliedPartitionExpressionRefinesNoColumn() {
+        ScalarOperator upperEq = eq(new CallOperator("upper", StringType.STRING, Lists.newArrayList(dt)),
+                ConstantOperator.createVarchar("2026-11-01"));
+        ScalarOperator dtRange = ge(dt, ConstantOperator.createVarchar("2026-11-01"));
+        ScalarOperator idEq = eq(id, ConstantOperator.createInt(1));
+        List<ScalarOperator> estimated = new ArrayList<>();
+        ScanPredicateStatistics statistics = new ScanPredicateStatistics((conjuncts, stats) -> {
+            estimated.addAll(conjuncts);
+            return stats;
+        }, null);
+
+        // only the exactly applied expression is removed: the rest is estimated once, and the expression is not
+        // estimated again to refine its column
+        ScalarOperator predicate = Utils.compoundAnd(upperEq, idEq);
+        LogicalHiveScanOperator scan = hiveScan(predicate);
+        prune(scan, List.of(upperEq), List.of(upperEq));
+        scan.getScanOperatorPredicates().getFullyAppliedPartitionConjuncts().add(upperEq);
+        statistics.estimate(predicate, scan, hiveCounted(scan, predicate));
+        Assertions.assertEquals(List.of(idEq), estimated);
+
+        // an ordinary pruned conjunct still refines its column, estimated without the expression
+        estimated.clear();
+        predicate = Utils.compoundAnd(upperEq, dtRange, idEq);
+        scan = hiveScan(predicate);
+        prune(scan, List.of(upperEq, dtRange), List.of(upperEq));
+        scan.getScanOperatorPredicates().getFullyAppliedPartitionConjuncts().add(upperEq);
+        statistics.estimate(predicate, scan, hiveCounted(scan, predicate));
+        Assertions.assertEquals(List.of(idEq, Utils.compoundAnd(dtRange, idEq)), estimated);
     }
 
     private LogicalPaimonScanOperator paimonScan(ScalarOperator predicate) {
@@ -182,7 +262,7 @@ public class RemoveHmsPaimonPartitionPredicateTest {
         ScalarOperator predicate = Utils.compoundAnd(dtEq, dtRange, idEq, castRange);
 
         Assertions.assertEquals(Utils.compoundAnd(idEq, castRange),
-                calculator(false).removePartitionPredicate(predicate, paimonScan(predicate), TABLE_METADATA));
+                calculator(false).removePartitionPredicate(predicate, paimonScan(predicate), paimonCounted(predicate)));
     }
 
     @Test
@@ -210,7 +290,8 @@ public class RemoveHmsPaimonPartitionPredicateTest {
         ScalarOperator predicate = Utils.compoundAnd(ltzRange, tsRange);
         LogicalPaimonScanOperator scan = new LogicalPaimonScanOperator(table, refToColumn, columnToRef(refToColumn),
                 Operator.DEFAULT_LIMIT, predicate);
-        Assertions.assertEquals(ltzRange, calculator(false).removePartitionPredicate(predicate, scan, TABLE_METADATA));
+        Assertions.assertEquals(ltzRange,
+                calculator(false).removePartitionPredicate(predicate, scan, paimonCounted(nativeTable, predicate)));
     }
 
     @Test
@@ -237,6 +318,26 @@ public class RemoveHmsPaimonPartitionPredicateTest {
         ScalarOperator idEq = eq(id, ConstantOperator.createInt(1));
         ScalarOperator predicate = Utils.compoundAnd(dtRange, idEq);
         Assertions.assertEquals(idEq,
-                calculator(true).removePartitionPredicate(predicate, paimonScan(predicate), TABLE_METADATA));
+                calculator(true).removePartitionPredicate(predicate, paimonScan(predicate), paimonCounted(predicate)));
+    }
+
+    @Test
+    public void testPaimonWholeOrIsRemovedPartialIsKept() {
+        ScalarOperator either = CompoundPredicateOperator.or(eq(dt, ConstantOperator.createVarchar("2026-10-01")),
+                eq(dt, ConstantOperator.createVarchar("2026-10-02")));
+        // the converter keeps only dt = '2026-10-01' of the AND: the splits of that partition stay, beyond its rows
+        ScalarOperator partial = CompoundPredicateOperator.or(
+                CompoundPredicateOperator.and(eq(dt, ConstantOperator.createVarchar("2026-10-01")),
+                        eq(new CallOperator("concat", VarcharType.VARCHAR, List.of(dt, dt)),
+                                ConstantOperator.createVarchar("x"))),
+                eq(dt, ConstantOperator.createVarchar("2026-10-02")));
+        // on a data column: the splits are only skipped by their file statistics
+        ScalarOperator idOr = CompoundPredicateOperator.or(eq(id, ConstantOperator.createInt(1)),
+                eq(id, ConstantOperator.createInt(2)));
+        ScalarOperator predicate = Utils.compoundAnd(either, partial, idOr);
+        Assertions.assertEquals(List.of(either), PaimonMetadata.appliedConjuncts(
+                ((PaimonTable) paimonScan(predicate).getTable()).getNativeTable(), predicate));
+        Assertions.assertEquals(Utils.compoundAnd(partial, idOr),
+                calculator(false).removePartitionPredicate(predicate, paimonScan(predicate), paimonCounted(predicate)));
     }
 }

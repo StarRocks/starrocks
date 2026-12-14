@@ -630,6 +630,16 @@ CONF_mInt64(pk_index_parallel_compaction_task_split_threshold_bytes, "33554432")
 // Target file size for primary key index in shared-data mode.
 // Default is 64MB.
 CONF_mInt64(pk_index_target_file_size, "67108864");
+// Bloom filter bits per key of the sstables that a large shared-data primary key index compaction writes: one that
+// merges the base level, or whose inputs are at least a quarter of the tablet's index bytes. Those filesets hold most
+// keys, so their filters take most of the resident index memory. A lower value saves memory and raises the false
+// positive rate, so lookups of keys that do not exist (inserts, deletes of missing keys) read more blocks; 8 saves
+// about 18% of the filter memory. Smaller compaction outputs and memtable flushes always use 10.
+CONF_mInt32(pk_index_large_sstable_bloom_filter_bits_per_key, "10");
+// Prefix-compress the index block of new shared-data primary key index sstables (restart interval 16 instead of 1).
+// It shrinks the index block that stays in memory; a lookup of a key that is not in the sstable costs a little more.
+// Readers of every version accept both layouts.
+CONF_mBool(enable_pk_index_sstable_index_block_prefix_compression, "false");
 // Compaction score ratio for primary key index in shared-data mode.
 // E.g. if we have N fileset, the compaction score will be N * pk_index_compaction_score_ratio
 // Default is 1.5.
@@ -2918,7 +2928,8 @@ CONF_Int32(compaction_parallel_merge_init_threads, "16");
 // this pool, so increasing the count can increase CPU and memory contention as well as IO concurrency.
 CONF_Int32(compaction_parallel_merge_init_pool_threads, "64");
 
-// Enable tablet write log tracking for write amplification analysis
+// Enable tablet write log tracking for write amplification analysis, for every table on this node. A single
+// table is tracked with its enable_tablet_write_log property, whatever this config says.
 CONF_mBool(enable_tablet_write_log, "false");
 // Maximum number of log entries to keep in memory buffer (per CN/BE)
 CONF_mInt32(tablet_write_log_buffer_size, "100000");
