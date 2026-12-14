@@ -42,17 +42,12 @@ public final class GeoTypeDescriptor {
         UNKNOWN, SPHERICAL, VINCENTY, THOMAS, ANDOYER, KARNEY, PLANAR
     }
 
-    public GeoTypeDescriptor(LogicalType logicalType, EdgeAlgorithm edgeAlgorithm, String crs, Integer srid) {
-        this(logicalType, edgeAlgorithm, crs, srid, false);
-    }
-
-    private GeoTypeDescriptor(LogicalType logicalType, EdgeAlgorithm edgeAlgorithm, String crs,
-                              Integer srid, boolean deriveSrid) {
+    /** Creates a descriptor from a canonical CRS and its optional SRID. */
+    public GeoTypeDescriptor(LogicalType logicalType, EdgeAlgorithm edgeAlgorithm, String canonicalCrs, Integer srid) {
         this.logicalType = Objects.requireNonNull(logicalType);
         this.edgeAlgorithm = Objects.requireNonNull(edgeAlgorithm);
-        this.crs = Ascii.toUpperCase(Objects.requireNonNull(crs));
-        // An older writer could leave SRID absent because it did not recognize the lowercase CRS.
-        this.srid = srid == null && (deriveSrid || !this.crs.equals(crs)) ? deriveSrid(this.crs) : srid;
+        this.crs = Objects.requireNonNull(canonicalCrs);
+        this.srid = srid;
     }
 
     public LogicalType logicalType() {
@@ -72,11 +67,17 @@ public final class GeoTypeDescriptor {
     }
 
     public static GeoTypeDescriptor geography(String crs) {
-        return new GeoTypeDescriptor(LogicalType.GEOGRAPHY, EdgeAlgorithm.SPHERICAL, crs, null, true);
+        return createWithDerivedSrid(LogicalType.GEOGRAPHY, EdgeAlgorithm.SPHERICAL, crs);
     }
 
     public static GeoTypeDescriptor geometry(String crs) {
-        return new GeoTypeDescriptor(LogicalType.GEOMETRY, EdgeAlgorithm.PLANAR, crs, null, true);
+        return createWithDerivedSrid(LogicalType.GEOMETRY, EdgeAlgorithm.PLANAR, crs);
+    }
+
+    private static GeoTypeDescriptor createWithDerivedSrid(
+            LogicalType logicalType, EdgeAlgorithm edgeAlgorithm, String crs) {
+        String canonicalCrs = Ascii.toUpperCase(crs);
+        return new GeoTypeDescriptor(logicalType, edgeAlgorithm, canonicalCrs, deriveSrid(canonicalCrs));
     }
 
     public void validate(PrimitiveType primitive) {

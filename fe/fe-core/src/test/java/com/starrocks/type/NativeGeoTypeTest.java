@@ -157,7 +157,7 @@ public class NativeGeoTypeTest {
         assertEquals(new GeoType(PrimitiveType.GEOGRAPHY, descriptor(PrimitiveType.GEOGRAPHY)),
                 GeoType.createGeographyType("OGC:CRS84"));
         assertEquals(new GeoTypeDescriptor(GeoTypeDescriptor.LogicalType.GEOGRAPHY,
-                GeoTypeDescriptor.EdgeAlgorithm.SPHERICAL, "custom:local", null),
+                GeoTypeDescriptor.EdgeAlgorithm.SPHERICAL, "CUSTOM:LOCAL", null),
                 GeoType.createGeographyType("custom:local").getGeoDescriptor());
         GeoType geometry = GeoType.createGeometryType("EPSG:3857");
         assertEquals(PrimitiveType.GEOMETRY, geometry.getPrimitiveType());
@@ -704,7 +704,7 @@ public class NativeGeoTypeTest {
         assertEquals(lower, TypeProtoConverter.fromProto(TypeProtoConverter.toProto(lower)));
         assertFalse(lower.getGeoDescriptor().isSemanticallyCompatible(GeoTypeDescriptor.geography("EpSg:03857")));
         assertThrows(IllegalArgumentException.class, () -> GeoType.createGeometryType(new GeoTypeDescriptor(
-                GeoTypeDescriptor.LogicalType.GEOMETRY, GeoTypeDescriptor.EdgeAlgorithm.PLANAR, "epsg:3857", 4326)));
+                GeoTypeDescriptor.LogicalType.GEOMETRY, GeoTypeDescriptor.EdgeAlgorithm.PLANAR, "EPSG:3857", 4326)));
     }
 
     @Test

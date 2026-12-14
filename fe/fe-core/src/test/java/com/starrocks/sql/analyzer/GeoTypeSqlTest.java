@@ -53,10 +53,10 @@ class GeoTypeSqlTest {
         checkIdentity("GEOMETRY('EPSG:03857')", "ST_GeomFromText('POINT (1 2)', 'EPSG:03857')", PrimitiveType.GEOMETRY,
                 new GeoTypeDescriptor(GEOMETRY, PLANAR, "EPSG:03857", 3857));
         checkIdentity("GEOMETRY('LOCAL:CITY')", "ST_GeomFromText('POINT (1 2)', 'local:city')", PrimitiveType.GEOMETRY,
-                new GeoTypeDescriptor(GEOMETRY, PLANAR, "local:city", null));
+                new GeoTypeDescriptor(GEOMETRY, PLANAR, "LOCAL:CITY", null));
         String escapedType = "GEOMETRY('LOCAL:BOB''S\\\\GRID')";
         checkIdentity(escapedType, "CAST(NULL AS " + escapedType + ")", PrimitiveType.GEOMETRY,
-                new GeoTypeDescriptor(GEOMETRY, PLANAR, "local:Bob's\\grid", null));
+                new GeoTypeDescriptor(GEOMETRY, PLANAR, "LOCAL:BOB'S\\GRID", null));
     }
 
     private static void checkIdentity(String typeSql, String value, PrimitiveType primitive, GeoTypeDescriptor expected) {
@@ -106,7 +106,7 @@ class GeoTypeSqlTest {
     @Test
     void typedGeometryArraysRoundTripWithDeclaredCrs() {
         String typeSql = "ARRAY<GEOMETRY('EPSG:03857')>";
-        GeoTypeDescriptor expected = new GeoTypeDescriptor(GEOMETRY, PLANAR, "EpSg:03857", 3857);
+        GeoTypeDescriptor expected = new GeoTypeDescriptor(GEOMETRY, PLANAR, "EPSG:03857", 3857);
         for (String elements : List.of("[]", "[NULL]")) {
             QueryStatement query = analyze("SELECT ARRAY<GEOMETRY('EpSg:03857')>" + elements + " AS a");
             String sql = AstToSQLBuilder.toSQL(query);
