@@ -28,6 +28,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BiFunction;
@@ -91,23 +92,52 @@ public final class ScanPredicateStatistics {
                 : keepRemovedPredicateColumnStatistics(refinePredicate, selectivityPredicate, statistics, estimated);
     }
 
-    // A partition expression conjunct the pruner applied exactly (e.g. p * 2 IN (2, 4)) implies no refinement the
-    // estimator can derive for its columns: estimating it only applies a default selectivity again and caps their NDV
-    // with it. The removed conjuncts that refine their columns, without those; null when none is left.
+    // The removed conjuncts whose refinement of their columns the estimator can derive, null when none is left:
+    // - a partition expression conjunct the pruner applied exactly (e.g. p * 2 IN (2, 4)) implies no refinement the
+    //   estimator can derive: estimating it only applies a default selectivity again and caps their NDV with it, so it
+    //   is left out;
+    // - a function conjunct with a preimage on the partition columns of a Hive or Hudi scan (e.g. year(p) = 2024) is
+    //   replaced by the range of its preimage (p >= 2024-01-01, p < 2025-01-01), which narrows the column's min/max
+    //   as the function cannot. A preimage that is an OR of ranges (an IN list) is left out like the above: the
+    //   estimator fits the OR to the column's whole min/max and caps its NDV with that, though the gaps between the
+    //   ranges hold no partition the row count counted.
     private static ScalarOperator withoutFullyAppliedExpressions(ScalarOperator predicate, ScalarOperator kept,
                                                                  Operator operator) {
         List<ScalarOperator> fullyApplied = ScanAppliedConjuncts.fullyAppliedPartitionConjuncts(operator);
-        if (fullyApplied.isEmpty()) {
+        if (fullyApplied.isEmpty() && !ScanAppliedConjuncts.hasPreimagePieces(operator)) {
             return predicate;
         }
         List<ScalarOperator> keptConjuncts = Utils.extractConjuncts(kept);
-        List<ScalarOperator> conjuncts = Utils.extractConjuncts(predicate).stream()
-                .filter(conjunct -> keptConjuncts.contains(conjunct) || !fullyApplied.contains(conjunct))
-                .collect(Collectors.toList());
+        List<ScalarOperator> conjuncts = new ArrayList<>();
+        boolean changed = false;
+        for (ScalarOperator conjunct : Utils.extractConjuncts(predicate)) {
+            if (keptConjuncts.contains(conjunct)) {
+                conjuncts.add(conjunct);
+                continue;
+            }
+            List<ScalarOperator> pieces = ScanAppliedConjuncts.preimagePieces(operator, conjunct);
+            if (!pieces.isEmpty()) {
+                if (pieces.stream().allMatch(ScanPredicateStatistics::isRange)) {
+                    pieces.stream().filter(piece -> !conjuncts.contains(piece)).forEach(conjuncts::add);
+                }
+                changed = true;
+            } else if (fullyApplied.contains(conjunct)) {
+                changed = true;
+            } else {
+                conjuncts.add(conjunct);
+            }
+        }
+        if (!changed) {
+            return predicate;
+        }
         if (conjuncts.stream().allMatch(keptConjuncts::contains)) {
             return null;
         }
         return Utils.compoundAnd(conjuncts);
+    }
+
+    private static boolean isRange(ScalarOperator conjunct) {
+        return conjunct instanceof BinaryPredicateOperator binary && binary.getBinaryType().isRange();
     }
 
     /**
