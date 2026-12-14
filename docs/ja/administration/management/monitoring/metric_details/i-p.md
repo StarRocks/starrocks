@@ -291,6 +291,12 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 - 単位: 件数
 - 説明: 成功したストレージ・コンピュート分離（lake）コンパクションジョブのカウンタ。
 
+## `lake_pk_index_compaction_dropped_total`
+
+- 単位: 件数
+- タイプ: 累積
+- 説明: 共有データモード専用。Publish 時に適用されずに破棄された主キーインデックスの Compaction 結果（並列 Compaction の SST 部分を含む）の数。Compaction の入力となった SST ファイルのグループが、tablet の主キーインデックスに 1 つも見つからなくなっていた場合に破棄されます。想定される原因は、Compaction タスクの開始後に起きた次のいずれかです。クロスクラスターデータ移行ツールが共有なしクラスターから tablet を全量コピーした、主キーインデックスが再構築された（`DROP PERSISTENT INDEX` による再構築など）、またはそれより前の Compaction が同じ SST ファイルをすでに置き換えたか、グループを組み替えていた。破棄された結果のために書き出された SST ファイルは Vacuum による削除の対象になります。破棄された結果 1 つにつき 1 回数えられ、1 回の Publish で複数の結果が破棄されることもあります。Publish が再試行されると、再生中に破棄された結果はすべてもう一度数えられます。以前の試行ですでに数えられた結果も含みます。これらの原因で説明できない増加は調査が必要です。主キーインデックスが SST ファイルを失っている可能性があります。BE ログで対応する WARNING `Drop index compaction whose input sstables were all replaced` を探すと、tablet とトランザクションがわかります。
+
 ## `lake_vacuum_del_file_batch_size_minute`
 
 - 単位: 件数（バッチあたりファイル数）
