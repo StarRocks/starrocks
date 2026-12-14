@@ -34,14 +34,20 @@
 
 #include "storage/rowset/bloom_filter_index_writer.h"
 
-#include <map>
+#include <cstdint>
 #include <memory>
+#include <set>
+#include <string>
 #include <utility>
+#include <vector>
 
+#include "base/hash/murmur_hash3.h"
 #include "base/hash/unaligned_access.h"
+#include "base/phmap/phmap.h"
 #include "base/string/slice.h"
 #include "base/string/utf8.h"
 #include "common/bloom_filter.h" // for BloomFilterOptions, BloomFilter
+#include "common/logging.h"
 #include "fs/fs.h"
 #include "runtime/type_info_allocator_adapter.h"
 #include "storage/rowset/encoding_info.h"
@@ -135,18 +141,16 @@ public:
     Status flush() override {
         std::unique_ptr<BloomFilter> bf;
         RETURN_IF_ERROR(BloomFilter::create(BLOCK_BLOOM_FILTER, &bf));
-        RETURN_IF_ERROR(bf->init(_values.size(), _bf_options.fpp, _bf_options.strategy));
+        RETURN_IF_ERROR(bf->init(num_pending(), _bf_options.fpp, _bf_options.strategy));
         bf->set_has_null(_has_null);
-        for (auto& v : _values) {
-            update_bf<field_type>(bf.get(), v);
-        }
+        add_pending_to(bf.get());
         _bf_buffer_size += bf->size();
         _bfs.push_back(std::move(bf));
-        _values.clear();
+        clear_pending();
         return Status::OK();
     }
     Status finish(WritableFile* wfile, ColumnIndexMetaPB* index_meta) override {
-        if (!_values.empty()) {
+        if (num_pending() > 0) {
             RETURN_IF_ERROR(flush());
         }
         index_meta->set_type(BLOOM_FILTER_INDEX);
@@ -177,6 +181,15 @@ public:
     }
 
 protected:
+    // Distinct values collected for the current page: count, populate page bloom filter, and reset.
+    virtual size_t num_pending() const { return _values.size(); }
+    virtual void add_pending_to(BloomFilter* bf) {
+        for (auto& v : _values) {
+            update_bf<field_type>(bf, v);
+        }
+    }
+    virtual void clear_pending() { _values.clear(); }
+
     BloomFilterOptions _bf_options;
     // distinct values
     ValueDict _values;
@@ -206,48 +219,105 @@ template <LogicalType field_type>
 class NgramBloomFilterIndexWriterImpl<field_type, std::enable_if_t<is_slice_type<field_type>()>>
         : public OriginalBloomFilterIndexWriterImpl<field_type> {
 public:
-    using CppType = StorageCppType<field_type>;
-    using OriginalBloomFilterIndexWriterImpl<field_type>::_values;
     explicit NgramBloomFilterIndexWriterImpl(const BloomFilterOptions& bf_options, TypeInfoPtr typeinfo)
             : OriginalBloomFilterIndexWriterImpl<field_type>(bf_options, std::move(typeinfo)) {}
 
     void add_values(const void* values, size_t count) override {
-        size_t gram_num = this->_bf_options.gram_num;
+        const size_t gram_num = this->_bf_options.gram_num;
+        const bool case_sensitive = this->_bf_options.case_sensitive;
         const auto* cur_slice = reinterpret_cast<const Slice*>(values);
-        for (int i = 0; i < count; ++i) {
+        for (size_t i = 0; i < count; ++i, ++cur_slice) {
+            Slice value = *cur_slice;
+            if (validate_ascii_fast(value.get_data(), value.get_size())) {
+                if (value.get_size() < gram_num) {
+                    continue;
+                }
+                if (!case_sensitive) {
+                    value = value.tolower(_lower_buf);
+                }
+                // Every ASCII byte is one UTF-8 character, and ASCII tolower preserves 1-byte width.
+                for (size_t j = 0; j + gram_num <= value.get_size(); ++j) {
+                    add_gram(value.get_data() + j, gram_num);
+                }
+                continue;
+            }
+
             // For a case-insensitive index, lowercase the whole value once and build ngrams from the
             // folded copy. The reader lowercases the whole needle before splitting it, so the writer
             // must split in the same order: folding each ngram after slicing would disagree with the
             // reader for context-dependent or length-changing case mappings (e.g. Turkish 'İ').
-            Slice value = *cur_slice;
-            std::string lower_buf;
-            if (!this->_bf_options.case_sensitive) {
-                if (validate_ascii_fast(value.get_data(), value.get_size())) {
-                    value.tolower(lower_buf);
-                } else {
-                    utf8_tolower(value.get_data(), value.get_size(), lower_buf);
-                }
-                value = Slice(lower_buf.data(), lower_buf.size());
+            if (!case_sensitive) {
+                utf8_tolower(value.get_data(), value.get_size(), _lower_buf);
+                value = Slice(_lower_buf.data(), _lower_buf.size());
             }
 
-            std::vector<size_t> index;
-            size_t slice_gram_num = get_utf8_index(value, &index);
-
-            for (size_t j = 0; j + gram_num <= slice_gram_num; j++) {
-                // find next ngram
-                size_t cur_ngram_length =
-                        j + gram_num < slice_gram_num ? index[j + gram_num] - index[j] : value.get_size() - index[j];
-                Slice cur_ngram = Slice(value.get_data() + index[j], cur_ngram_length);
-
-                // add this ngram into set
-                if (_values.find(unaligned_load<CppType>(&cur_ngram)) == _values.end()) {
-                    _values.insert(get_value<field_type>(&cur_ngram, this->_typeinfo, &this->_type_info_allocator));
-                }
+            _index.clear();
+            const size_t slice_gram_num = get_utf8_index(value, &_index);
+            for (size_t j = 0; j + gram_num <= slice_gram_num; ++j) {
+                const size_t cur_ngram_length =
+                        j + gram_num < slice_gram_num ? _index[j + gram_num] - _index[j] : value.get_size() - _index[j];
+                add_gram(value.get_data() + _index[j], cur_ngram_length);
             }
-            // move to next row
-            ++cur_slice;
         }
     }
+
+    uint64_t size() override {
+        const size_t lower_heap_bytes = _lower_buf.capacity() > std::string().capacity() ? _lower_buf.capacity() : 0;
+        return OriginalBloomFilterIndexWriterImpl<field_type>::size() +
+               _hashes.capacity() * (sizeof(uint64_t) + sizeof(uint8_t)) + _index.capacity() * sizeof(size_t) +
+               lower_heap_bytes;
+    }
+
+protected:
+    size_t num_pending() const override { return _hashes.size(); }
+
+    void add_pending_to(BloomFilter* bf) override {
+        for (uint64_t h : _hashes) {
+            bf->add_hash(h);
+        }
+    }
+
+    void clear_pending() override {
+        // Keep room for a page similar to the one just flushed so the next page does not rehash
+        // while growing. phmap::clear() returns early on an already-empty set without freeing its
+        // backing array, so swap out any retained table whenever an empty page is flushed.
+        const size_t last = _hashes.size();
+        if (_hashes.empty()) {
+            if (_hashes.capacity() > 0) {
+                phmap::flat_hash_set<uint64_t>().swap(_hashes);
+            }
+        } else {
+            _hashes.clear();
+            _hashes.reserve(last);
+        }
+        if (_index.capacity() > kMaxRetainedIndexEntries) {
+            std::vector<size_t>().swap(_index);
+        }
+        if (_lower_buf.capacity() > kMaxRetainedScratchBytes) {
+            std::string().swap(_lower_buf);
+        }
+    }
+
+private:
+    // Cap per-writer scratch buffers across pages after an unusually large non-ASCII / folded row.
+    static constexpr size_t kMaxRetainedScratchBytes = 512 * 1024;
+    static constexpr size_t kMaxRetainedIndexEntries = kMaxRetainedScratchBytes / sizeof(size_t);
+
+    // Dedup by the 64-bit hash that BloomFilter::add_bytes() computes: add_bytes(s) is
+    // add_hash(hash(s)), and bloom filter bit insertion is order-independent, so every page without
+    // a within-page 64-bit hash collision produces a bit-identical bloom filter without copying
+    // distinct ngram strings into MemPool. Even on a 64-bit collision, colliding ngrams share the
+    // same hash and bit positions, so false negatives cannot occur.
+    void add_gram(const char* data, size_t size) {
+        DCHECK_EQ(this->_bf_options.strategy, HASH_MURMUR3_X64_64);
+        uint64_t h = 0;
+        murmur_hash3_x64_64(data, static_cast<uint32_t>(size), BloomFilter::DEFAULT_SEED, &h);
+        _hashes.insert(h);
+    }
+
+    phmap::flat_hash_set<uint64_t> _hashes;
+    std::vector<size_t> _index;
+    std::string _lower_buf;
 };
 } // namespace
 

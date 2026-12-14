@@ -34,6 +34,14 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdio>
+#include <cstring>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "base/hash/murmur_hash3.h"
+#include "base/string/utf8.h"
 #include "base/testutil/assert.h"
 #include "common/bloom_filter.h"
 #include "common/logging.h"
@@ -517,6 +525,296 @@ TEST_F(BloomFilterIndexReaderWriterTest, test_ngram_utf8_case_insensitive_length
     // -split no longer produces it.
     EXPECT_FALSE(bf->test_bytes("\x61\x69\xcc\x87", 4));
 
+    delete reader;
+}
+
+// Reference implementation mirroring the pre-optimization algorithm on main (whole-value case
+// folding when case_sensitive=false, ordered set of distinct ngrams per page, then add_bytes()
+// each distinct ngram). The hash-dedup writer must produce a byte-identical bloom filter per page.
+static std::unique_ptr<BloomFilter> build_reference_ngram_bf(const std::vector<std::string>& rows,
+                                                             const BloomFilterOptions& opts, bool has_null = false) {
+    std::set<std::string> grams;
+    for (const auto& row : rows) {
+        Slice value(row);
+        std::string lower_buf;
+        if (!opts.case_sensitive) {
+            if (validate_ascii_fast(value.get_data(), value.get_size())) {
+                value.tolower(lower_buf);
+            } else {
+                utf8_tolower(value.get_data(), value.get_size(), lower_buf);
+            }
+            value = Slice(lower_buf.data(), lower_buf.size());
+        }
+        std::vector<size_t> index;
+        size_t n = get_utf8_index(value, &index);
+        for (size_t j = 0; j + opts.gram_num <= n; ++j) {
+            size_t len = j + opts.gram_num < n ? index[j + opts.gram_num] - index[j] : value.get_size() - index[j];
+            grams.emplace(value.get_data() + index[j], len);
+        }
+    }
+    std::unique_ptr<BloomFilter> bf;
+    CHECK(BloomFilter::create(BLOCK_BLOOM_FILTER, &bf).ok());
+    CHECK(bf->init(grams.size(), opts.fpp, opts.strategy).ok());
+    bf->set_has_null(has_null);
+    for (const auto& g : grams) {
+        bf->add_bytes(g.data(), g.size());
+    }
+    return bf;
+}
+
+static std::vector<std::vector<std::string>> make_ngram_test_pages() {
+    std::vector<std::vector<std::string>> pages;
+    // Page 0: plain ASCII with mixed case and heavy repetition.
+    pages.push_back({"GET /index.php?id=1 union select 1,2,3", "GET /index.php?id=1 UNION SELECT 1,2,3", "/etc/passwd",
+                     "<script>alert(1)</script>", "a", "", "ab", "abc", "abc"});
+    // Page 1: multi-byte UTF-8 (2/3/4-byte chars, length-changing Turkish 'İ' and German 'ß', Cyrillic)
+    // mixed with ASCII and rows shorter than gram_num.
+    pages.push_back(
+            {"用户登录失败", "deviceId=设备号123", "Ünïcödé ÀÉÎ Straße Aİ ПРИВЕТ", "emoji😀😁😂end", "中", "中文"});
+    // Page 2: arbitrary binary bytes with embedded NUL, high bytes, and truncated UTF-8 tails.
+    std::string bin1("\x00\x01\x02\x00\xff\xfe\x80\x81zz\x00", 11);
+    std::string bin2("abc\xe4\xb8", 5);
+    std::string bin3("\xf0\x9f\x98", 3);
+    pages.push_back({bin1, bin2, bin3, std::string(64, '\0')});
+    // Page 3: a long mixed-UTF-8 row followed by short rows in the same page.
+    std::string long_row;
+    for (int i = 0; i < 20000; ++i) {
+        long_row.push_back(static_cast<char>('a' + (i * 7919) % 26));
+        if (i % 97 == 0) {
+            long_row += "汉字";
+        }
+    }
+    pages.push_back({long_row, "xy", "Hello", "hello", "HELLO"});
+    // Page 4: rows containing only short values (0 ngrams when gram_num >= 2).
+    pages.push_back({"a", "b", "", "c"});
+    // Page 5: trailing unflushed page finalized directly via finish().
+    pages.push_back({"trailing_page_ASCII_123", "尾页UTF8测试Aİ"});
+    return pages;
+}
+
+template <LogicalType FType>
+static void check_ngram_writer_matches_reference(MemoryFileSystem* fs, size_t gram_num, bool case_sensitive) {
+    BloomFilterOptions opts;
+    opts.use_ngram = true;
+    opts.gram_num = gram_num;
+    opts.case_sensitive = case_sensitive;
+    opts.fpp = 0.01;
+
+    std::unique_ptr<BloomFilterIndexWriter> writer;
+    ASSERT_OK(BloomFilterIndexWriter::create(opts, get_type_info(FType), &writer));
+
+    auto pages = make_ngram_test_pages();
+    for (size_t p = 0; p < pages.size(); ++p) {
+        auto& rows = pages[p];
+        std::vector<Slice> slices(rows.begin(), rows.end());
+        // Split each page across two add_values() batches to exercise multi-batch page accumulation.
+        size_t half = slices.size() / 2;
+        writer->add_values(slices.data(), half);
+        writer->add_values(slices.data() + half, slices.size() - half);
+        if (p == 2) {
+            writer->add_nulls(1);
+        }
+        // Leave the final page unflushed so finish() flushes pending hashes automatically.
+        if (p + 1 < pages.size()) {
+            ASSERT_OK(writer->flush());
+        }
+    }
+
+    std::string fname = kTestDir + "/ngram_ref_" + std::to_string(static_cast<int>(FType)) + "_" +
+                        std::to_string(gram_num) + "_" + std::to_string(case_sensitive);
+    ColumnIndexMetaPB meta;
+    {
+        ASSIGN_OR_ABORT(auto wfile, fs->new_writable_file(fname));
+        ASSERT_OK(writer->finish(wfile.get(), &meta));
+        ASSERT_OK(wfile->close());
+    }
+
+    ASSIGN_OR_ABORT(auto rfile, fs->new_random_access_file(fname));
+    OlapReaderStatistics stats;
+    IndexReadOptions ropts;
+    ropts.use_page_cache = false;
+    ropts.stats = &stats;
+    ropts.read_file = rfile.get();
+    BloomFilterIndexReader reader;
+    ASSIGN_OR_ABORT(auto loaded, reader.load(ropts, meta.bloom_filter_index()));
+    ASSERT_TRUE(loaded);
+    std::unique_ptr<BloomFilterIndexIterator> iter;
+    ASSERT_OK(reader.new_iterator(ropts, &iter));
+
+    for (size_t p = 0; p < pages.size(); ++p) {
+        std::unique_ptr<BloomFilter> actual;
+        ASSERT_OK(iter->read_bloom_filter(p, &actual));
+        // Note: OriginalBloomFilterIndexWriterImpl carries _has_null across subsequent pages once set.
+        auto expected = build_reference_ngram_bf(pages[p], opts, p >= 2);
+        ASSERT_EQ(expected->size(), actual->size()) << "type=" << FType << " gram_num=" << gram_num
+                                                    << " case_sensitive=" << case_sensitive << " page=" << p;
+        ASSERT_EQ(0, memcmp(expected->data(), actual->data(), expected->size()))
+                << "type=" << FType << " gram_num=" << gram_num << " case_sensitive=" << case_sensitive
+                << " page=" << p;
+    }
+}
+
+TEST_F(BloomFilterIndexReaderWriterTest, test_ngram_bloom_filter_matches_reference) {
+    for (size_t gram_num = 1; gram_num <= 5; ++gram_num) {
+        for (bool case_sensitive : {true, false}) {
+            check_ngram_writer_matches_reference<TYPE_VARCHAR>(_fs.get(), gram_num, case_sensitive);
+            check_ngram_writer_matches_reference<TYPE_CHAR>(_fs.get(), gram_num, case_sensitive);
+        }
+    }
+}
+
+// Verifies that NGRAMBF writer does not accumulate per-page distinct ngram strings in MemPool across
+// pages, and releases oversized per-row scratch buffers (_index / _lower_buf) and hash-set capacity
+// once subsequent pages are empty.
+TEST_F(BloomFilterIndexReaderWriterTest, test_ngram_bloom_filter_scratch_memory_bounded_across_pages) {
+    BloomFilterOptions opts;
+    opts.use_ngram = true;
+    opts.gram_num = 4;
+    opts.case_sensitive = false;
+    opts.fpp = 0.05;
+
+    std::unique_ptr<BloomFilterIndexWriter> writer;
+    ASSERT_OK(BloomFilterIndexWriter::create(opts, get_type_info(TYPE_VARCHAR), &writer));
+
+    constexpr size_t kNormalPages = 32;
+    for (size_t p = 0; p < kNormalPages; ++p) {
+        std::vector<std::string> rows;
+        rows.reserve(256);
+        for (size_t r = 0; r < 256; ++r) {
+            rows.push_back("page_" + std::to_string(p) + "_row_" + std::to_string(r) + "_payload_ABCD_1234");
+        }
+        std::vector<Slice> slices(rows.begin(), rows.end());
+        writer->add_values(slices.data(), slices.size());
+        ASSERT_OK(writer->flush());
+    }
+
+    // One page containing an oversized non-ASCII UTF-8 row (> 65,536 code points, and src_len * 2 >
+    // 512 KiB temporary ICU buffer in _lower_buf) plus 256 distinct rows (> 127 hash capacity) to
+    // exercise _index, _lower_buf, and _hashes growth and post-flush cap release.
+    std::vector<std::string> huge_page_rows;
+    huge_page_rows.reserve(257);
+    std::string huge_utf8;
+    huge_utf8.reserve(120000 * 3);
+    for (int i = 0; i < 120000; ++i) {
+        huge_utf8 += (i % 2 == 0) ? "漢" : "İ";
+    }
+    huge_page_rows.push_back(std::move(huge_utf8));
+    for (size_t r = 0; r < 256; ++r) {
+        huge_page_rows.push_back("huge_tail_row_" + std::to_string(r) + "_distinct_token");
+    }
+    std::vector<Slice> huge_page_slices(huge_page_rows.begin(), huge_page_rows.end());
+    writer->add_values(huge_page_slices.data(), huge_page_slices.size());
+    EXPECT_GT(writer->size(), 512 * 1024);
+    ASSERT_OK(writer->flush());
+
+    // Flushing an empty page must also release the reserved hash table from the previous page.
+    writer->add_values(nullptr, 0);
+    ASSERT_OK(writer->flush());
+
+    const uint64_t writer_size_after_empty_page = writer->size();
+
+    const std::string file_name = "bloom_filter_ngram_mem_bound";
+    const std::string fname = kTestDir + "/" + file_name;
+    ColumnIndexMetaPB meta;
+    {
+        ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(fname));
+        ASSERT_OK(writer->finish(wfile.get(), &meta));
+        ASSERT_OK(wfile->close());
+    }
+
+    std::unique_ptr<RandomAccessFile> rfile;
+    BloomFilterIndexReader* reader = nullptr;
+    std::unique_ptr<BloomFilterIndexIterator> iter;
+    get_bloom_filter_reader_iter(file_name, meta, &rfile, &reader, &iter);
+
+    uint64_t persisted_bf_bytes = 0;
+    const size_t total_pages = kNormalPages + 2;
+    for (size_t p = 0; p < total_pages; ++p) {
+        std::unique_ptr<BloomFilter> bf;
+        ASSERT_OK(iter->read_bloom_filter(p, &bf));
+        persisted_bf_bytes += bf->size();
+    }
+    delete reader;
+
+    // With hash dedup and scratch capping, zero MemPool bytes accumulate across pages and oversized
+    // scratch capacity is released, so writer->size() equals exact buffered BloomFilter bytes.
+    EXPECT_EQ(persisted_bf_bytes, writer_size_after_empty_page);
+}
+
+// Exercises >= 8-byte ngram windows starting at unaligned byte offsets (1..7) for both ASCII and
+// multi-byte UTF-8 so murmur_hash3_x64_64's 8-byte block loop is tested on unaligned addresses.
+TEST_F(BloomFilterIndexReaderWriterTest, test_ngram_bloom_filter_unaligned_long_grams) {
+    static constexpr char kPattern[] = "0123456789abcdefABCDEF_unaligned_payload";
+    alignas(16) char aligned_buf[64] = {};
+    for (size_t len : {1UL, 7UL, 8UL, 9UL, 15UL, 16UL, 23UL}) {
+        std::memcpy(aligned_buf, kPattern, len);
+        uint64_t expected = 0;
+        murmur_hash3_x64_64(aligned_buf, static_cast<uint32_t>(len), BloomFilter::DEFAULT_SEED, &expected);
+        for (size_t offset = 1; offset < 8; ++offset) {
+            std::memset(aligned_buf, 0x5a, sizeof(aligned_buf));
+            std::memcpy(aligned_buf + offset, kPattern, len);
+            uint64_t actual = 0;
+            murmur_hash3_x64_64(aligned_buf + offset, static_cast<uint32_t>(len), BloomFilter::DEFAULT_SEED, &actual);
+            ASSERT_EQ(expected, actual) << "len=" << len << " offset=" << offset;
+        }
+    }
+
+    for (size_t gram_num : {3UL, 8UL, 9UL}) {
+        for (bool case_sensitive : {true, false}) {
+            check_ngram_writer_matches_reference<TYPE_VARCHAR>(_fs.get(), gram_num, case_sensitive);
+        }
+    }
+}
+
+// Verifies collision safety when two distinct 9-grams on the same page share the same 64-bit
+// MurmurHash3_x64_64 value under BloomFilter::DEFAULT_SEED ("000000220" and "As@]:ZC<l" both hash
+// to 0xce6382b0efb07629), including right across a power-of-two bloom-filter sizing boundary.
+TEST_F(BloomFilterIndexReaderWriterTest, test_ngram_bloom_filter_hash_collision_no_false_negative) {
+    const std::string kCollideA = "000000220";
+    const std::string kCollideB = "As@]:ZC<l";
+    uint64_t h_a = 0;
+    uint64_t h_b = 0;
+    murmur_hash3_x64_64(kCollideA.data(), static_cast<uint32_t>(kCollideA.size()), BloomFilter::DEFAULT_SEED, &h_a);
+    murmur_hash3_x64_64(kCollideB.data(), static_cast<uint32_t>(kCollideB.size()), BloomFilter::DEFAULT_SEED, &h_b);
+    ASSERT_EQ(h_a, h_b);
+
+    BloomFilterOptions opts;
+    opts.use_ngram = true;
+    opts.gram_num = 9;
+    opts.case_sensitive = true;
+    opts.fpp = 0.01;
+
+    std::vector<std::string> rows = {kCollideA, kCollideB};
+    for (int i = 0; i < 25; ++i) {
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "0001%05d", i);
+        rows.emplace_back(buf, 9);
+    }
+    std::vector<Slice> slices(rows.begin(), rows.end());
+
+    const std::string file_name = "bloom_filter_ngram_collision";
+    const std::string fname = kTestDir + "/" + file_name;
+    ColumnIndexMetaPB meta;
+    {
+        ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(fname));
+        std::unique_ptr<BloomFilterIndexWriter> writer;
+        ASSERT_OK(BloomFilterIndexWriter::create(opts, get_type_info(TYPE_VARCHAR), &writer));
+        writer->add_values(slices.data(), slices.size());
+        ASSERT_OK(writer->flush());
+        ASSERT_OK(writer->finish(wfile.get(), &meta));
+        ASSERT_OK(wfile->close());
+    }
+
+    std::unique_ptr<RandomAccessFile> rfile;
+    BloomFilterIndexReader* reader = nullptr;
+    std::unique_ptr<BloomFilterIndexIterator> iter;
+    get_bloom_filter_reader_iter(file_name, meta, &rfile, &reader, &iter);
+
+    std::unique_ptr<BloomFilter> bf;
+    ASSERT_OK(iter->read_bloom_filter(0, &bf));
+    for (const auto& g : rows) {
+        EXPECT_TRUE(bf->test_bytes(g.data(), static_cast<uint32_t>(g.size()))) << "false negative on " << g;
+    }
     delete reader;
 }
 
