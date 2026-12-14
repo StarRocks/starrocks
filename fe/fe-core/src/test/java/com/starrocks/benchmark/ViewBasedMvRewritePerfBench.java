@@ -17,20 +17,50 @@ package com.starrocks.benchmark;
 import com.starrocks.common.Config;
 import com.starrocks.sql.optimizer.CachingMvPlanContextBuilder;
 import com.starrocks.sql.optimizer.rule.transformation.materialization.MVTestBase;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Test;
 import org.openjdk.jmh.annotations.Benchmark;
+import org.openjdk.jmh.annotations.BenchmarkMode;
+import org.openjdk.jmh.annotations.Fork;
+import org.openjdk.jmh.annotations.Level;
 import org.openjdk.jmh.annotations.Measurement;
+import org.openjdk.jmh.annotations.Mode;
+import org.openjdk.jmh.annotations.OutputTimeUnit;
+import org.openjdk.jmh.annotations.Scope;
+import org.openjdk.jmh.annotations.Setup;
+import org.openjdk.jmh.annotations.State;
+import org.openjdk.jmh.annotations.TearDown;
 import org.openjdk.jmh.annotations.Warmup;
+import org.openjdk.jmh.runner.RunnerException;
 
-public class ViewBasedMvRewritePerfTest extends MVTestBase {
+import java.util.concurrent.TimeUnit;
+
+/**
+ * JMH benchmark of view-based MV rewrite, with {@code enable_view_based_mv_rewrite} on and off. Run {@link #main}
+ * from the IDE with the fe-core test classpath.
+ *
+ * <p>This is not a unit test and must not get {@code @Test} methods: JMH generates subclasses of this class, and the
+ * FE UT run would execute every one of them. Each benchmark still asserts the expected plan, so that a scenario that
+ * stops rewriting as intended fails instead of timing a different plan.
+ */
+@State(Scope.Benchmark)
+@BenchmarkMode(Mode.AverageTime)
+@OutputTimeUnit(TimeUnit.MILLISECONDS)
+@Warmup(iterations = 3)
+@Measurement(iterations = 20)
+@Fork(1)
+public class ViewBasedMvRewritePerfBench extends MVTestBase {
 
     private static final int MV_NUM = 4;
 
-    @BeforeAll
-    public static void beforeClass() throws Exception {
+    private static final String T2_VIEW_JOIN_QUERY = "select v1.v1, total1, total2 " +
+            "from t2_view_1 v1 join t2_view_2 v2 " +
+            "on v1.v1 = v2.v1";
+
+    public static void main(String[] args) throws RunnerException {
+        MockedClusterBenchRunner.run(ViewBasedMvRewritePerfBench.class);
+    }
+
+    @Setup(Level.Trial)
+    public void setUpTrial() throws Exception {
         MVTestBase.beforeClass();
 
         // Env
@@ -74,7 +104,7 @@ public class ViewBasedMvRewritePerfTest extends MVTestBase {
 
         starRocksAssert.withView("create view t2_view_1 as select v1, sum(v2) as total1 from t2 group by v1");
         starRocksAssert.withView("create view t2_view_2 as select v1, sum(v3) as total2 from t2 group by v1");
-        // 40 MV with same schema
+        // MV_NUM MVs with same schema
         for (int i = 0; i < MV_NUM; i++) {
             // join MV
             String joinMV = "mv_candidate_join_" + i;
@@ -84,105 +114,63 @@ public class ViewBasedMvRewritePerfTest extends MVTestBase {
 
             String viewJoinMv = "mv_candidate_view_join_" + i;
             starRocksAssert.withRefreshedMaterializedView("create materialized view " + viewJoinMv +
-                    " refresh async as " +
-                    " select v1.v1, total1, total2 " +
-                    " from t2_view_1 v1 join t2_view_2 v2 " +
-                    " on v1.v1 = v2.v1");
+                    " refresh async as " + T2_VIEW_JOIN_QUERY);
         }
     }
 
-    @BeforeEach
-    public void before() throws Exception {
-        super.before();
+    @TearDown(Level.Trial)
+    public void tearDownTrial() throws Exception {
+        MVTestBase.tearDown();
+    }
+
+    @Setup(Level.Iteration)
+    public void setUpIteration() throws Exception {
+        before();
         starRocksAssert.getCtx().getSessionVariable().setEnableQueryDump(false);
         connectContext.getSessionVariable().setEnableViewBasedMvRewrite(true);
     }
 
-    @AfterEach
-    public void after() throws Exception {
-        super.after();
+    @TearDown(Level.Iteration)
+    public void tearDownIteration() throws Exception {
+        after();
     }
 
-    // round: 0.02 [+- 0.00], round.block: 0.00 [+- 0.00], round.gc: 0.00 [+- 0.00], GC.calls: 1, GC.time: 0.01,
-    // time.total: 0.35, time.warmup: 0.05, time.bench: 0.30
-    @Test
     @Benchmark
-    @Warmup(iterations = 3)
-    @Measurement(iterations = 20)
-    public void testViewBaseRewrite_Basic() throws Exception {
-        final String query = "select * from join_view_1";
-        starRocksAssert.query(query).explainContains("mv_agg_join_1");
+    public void basic() throws Exception {
+        starRocksAssert.query("select * from join_view_1").explainContains("mv_agg_join_1");
     }
 
-    // round: 0.01 [+- 0.00], round.block: 0.00 [+- 0.00], round.gc: 0.00 [+- 0.00], GC.calls: 0, GC.time: 0.00,
-    // time.total: 0.36, time.warmup: 0.06, time.bench: 0.30
-    @Test
     @Benchmark
-    @Warmup(iterations = 3)
-    @Measurement(iterations = 20)
-    public void testViewBaseRewrite_Basic_Disable() throws Exception {
+    public void basicDisabled() throws Exception {
         connectContext.getSessionVariable().setEnableViewBasedMvRewrite(false);
-        final String query = "select * from join_view_1";
-        starRocksAssert.query(query).explainWithout("mv_agg_join_1");
+        starRocksAssert.query("select * from join_view_1").explainWithout("mv_agg_join_1");
     }
 
-    // the following two tests test whether use view based mv rewrite or original SPJG mv rewrite
-    // round: 0.01 [+- 0.00], round.block: 0.00 [+- 0.00], round.gc: 0.00 [+- 0.00], GC.calls: 0, GC.time: 0.00,
-    // time.total: 0.29, time.warmup: 0.11, time.bench: 0.18
-    @Test
+    // the following two benchmarks compare view based mv rewrite with the original SPJG mv rewrite
     @Benchmark
-    @Warmup(iterations = 3)
-    @Measurement(iterations = 20)
-    public void testViewBaseRewrite_ViewBased_VS_Spjg() throws Exception {
-        final String query = "select * from t0_view_1";
-        starRocksAssert.query(query).explainContains("mv_agg_1");
+    public void viewBasedVsSpjg() throws Exception {
+        starRocksAssert.query("select * from t0_view_1").explainContains("mv_agg_1");
     }
 
-    // round: 0.01 [+- 0.00], round.block: 0.00 [+- 0.00], round.gc: 0.00 [+- 0.00], GC.calls: 0, GC.time: 0.00,
-    // time.total: 0.19, time.warmup: 0.03, time.bench: 0.16
-    @Test
     @Benchmark
-    @Warmup(iterations = 3)
-    @Measurement(iterations = 20)
-    public void testViewBaseRewrite_ViewBased_VS_Spjg_DisableView() throws Exception {
+    public void viewBasedVsSpjgDisabled() throws Exception {
         connectContext.getSessionVariable().setEnableViewBasedMvRewrite(false);
-        final String query = "select * from t0_view_1";
-        starRocksAssert.query(query).explainContains("mv_agg_1");
+        starRocksAssert.query("select * from t0_view_1").explainContains("mv_agg_1");
     }
 
-    // round: 0.03 [+- 0.01], round.block: 0.00 [+- 0.00], round.gc: 0.00 [+- 0.00], GC.calls: 1, GC.time: 0.01,
-    // time.total: 0.74, time.warmup: 0.12, time.bench: 0.62
-    @Test
     @Benchmark
-    @Warmup(iterations = 3)
-    @Measurement(iterations = 20)
-    public void testViewBaseRewrite_ViewBased_withManyMvs() throws Exception {
-        final String query = "select * from join_view_2";
-        starRocksAssert.query(query).explainContains("mv_candidate_join_");
+    public void manyMvs() throws Exception {
+        starRocksAssert.query("select * from join_view_2").explainContains("mv_candidate_join_");
     }
 
-    // round: 0.02 [+- 0.01], round.block: 0.00 [+- 0.00], round.gc: 0.00 [+- 0.00], GC.calls: 1, GC.time: 0.02,
-    // time.total: 1.05, time.warmup: 0.67, time.bench: 0.38
-    @Test
     @Benchmark
-    @Warmup(iterations = 3)
-    @Measurement(iterations = 20)
-    public void testViewBaseRewrite_ViewBased_withManyMvs_Disable() throws Exception {
+    public void manyMvsDisabled() throws Exception {
         connectContext.getSessionVariable().setEnableViewBasedMvRewrite(false);
-        final String query = "select * from join_view_2";
-        starRocksAssert.query(query).explainWithout("mv_candidate_join_");
+        starRocksAssert.query("select * from join_view_2").explainWithout("mv_candidate_join_");
     }
 
-    // round: 0.03 [+- 0.01], round.block: 0.00 [+- 0.00], round.gc: 0.00 [+- 0.00], GC.calls: 1, GC.time: 0.02,
-    // time.total: 1.08, time.warmup: 0.52, time.bench: 0.56
-    @Test
     @Benchmark
-    @Warmup(iterations = 3)
-    @Measurement(iterations = 20)
-    public void testViewBaseRewrite_ViewBased_withManyMvs_join() throws Exception {
-        final String query = "select v1.v1, total1, total2 " +
-                "from t2_view_1 v1 join t2_view_2 v2 " +
-                "on v1.v1 = v2.v1";
-        starRocksAssert.query(query).explainContains("mv_candidate_view_join_");
+    public void manyMvsJoin() throws Exception {
+        starRocksAssert.query(T2_VIEW_JOIN_QUERY).explainContains("mv_candidate_view_join_");
     }
 }

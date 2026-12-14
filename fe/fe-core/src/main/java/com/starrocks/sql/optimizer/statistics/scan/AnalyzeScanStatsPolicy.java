@@ -39,8 +39,8 @@ public class AnalyzeScanStatsPolicy implements ScanStatsPolicy {
     static final String PARTITION_ROWS_TRACE = "ScanStats.partitionRows";
 
     @Override
-    public ScanStatsResult estimate(ScanStatsRequest request, ScanStatsSources sources) {
-        return estimate(request, sources, ScanStatsSwitches.read(request, sources));
+    public ScanStatsResult estimate(ScanStatsRequest request, ScanStatsSources sources, boolean metadataBlocked) {
+        return estimate(request, sources, ScanStatsSwitches.read(request, metadataBlocked));
     }
 
     ScanStatsResult estimate(ScanStatsRequest request, ScanStatsSources sources, ScanStatsSwitches switches) {
@@ -57,7 +57,8 @@ public class AnalyzeScanStatsPolicy implements ScanStatsPolicy {
                 decisions.add("single-table query: default statistics");
                 table = StatisticsUtils.buildDefaultStatistics(request.columns().keySet());
             } else {
-                Statistics metadata = new StatsCollectionRunner(request, sources, switches).fileMetadata();
+                Statistics metadata = new FileStatsCollectionRunner(request, switches,
+                        sources.fileSourceBudgetMs(request)).collect(() -> sources.fileMetadata(request));
                 if (metadata != null) {
                     decisions.add("row count from the file-level metadata");
                 } else {

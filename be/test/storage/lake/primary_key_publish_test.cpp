@@ -66,6 +66,7 @@
 #include "storage/lake/scoped_local_disk_cache.h"
 #include "storage/lake/tablet_manager.h"
 #include "storage/lake/tablet_reader.h"
+#include "storage/lake/tablet_write_log_manager.h"
 #include "storage/lake/tablet_writer.h"
 #include "storage/lake/test_util.h"
 #include "storage/query/split_scan_morsel.h"
@@ -2351,6 +2352,60 @@ TEST_P(LakePrimaryKeyPublishTest, test_write_largedata) {
         EXPECT_EQ(new_tablet_metadata->rowsets(i).num_dels(), 0);
     }
     config::l0_max_mem_usage = old_config;
+}
+
+// The table's enable_tablet_write_log property, carried by the publish request, makes a publish that flushes primary
+// key index sstables record them in be_tablet_write_log while config::enable_tablet_write_log is off. A publish
+// without it records nothing.
+TEST_P(LakePrimaryKeyPublishTest, test_publish_tablet_write_log_enabled_by_request) {
+    ConfigResetGuard<bool> write_log_guard(&config::enable_tablet_write_log, false);
+    // Every publish fills the index memtable, and flushes it at once rather than on the flush thread pool, so that the
+    // sstable is counted by the time the publish records it.
+    ConfigResetGuard<int64_t> mem_usage_guard(&config::l0_max_mem_usage, 10);
+    ConfigResetGuard<int32_t> max_count_guard(&config::pk_index_memtable_max_count, 1);
+    auto version = 1;
+    auto tablet_id = _tablet_metadata->id();
+    for (bool enable : {false, true}) {
+        auto [chunk0, indexes] = gen_data_and_index(kChunkSize, version, true, true);
+        int64_t txn_id = next_id();
+        ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
+                                                   .set_tablet_manager(_tablet_mgr.get())
+                                                   .set_tablet_id(tablet_id)
+                                                   .set_txn_id(txn_id)
+                                                   .set_partition_id(_partition_id)
+                                                   .set_mem_tracker(_mem_tracker.get())
+                                                   .set_schema_id(_tablet_schema->id())
+                                                   .set_profile(&_dummy_runtime_profile)
+                                                   .build());
+        ASSERT_OK(delta_writer->open());
+        ASSERT_OK(delta_writer->write(*chunk0, indexes.data(), indexes.size()));
+        ASSERT_OK(delta_writer->finish_with_txnlog());
+        delta_writer->close();
+
+        auto txns = std::vector<TxnInfoPB>{TEST_txn_info(txn_id, time(nullptr), false)};
+        ASSERT_OK(publish_version(_tablet_mgr.get(), PublishTabletInfo(tablet_id), version, version + 1, txns, false, 0,
+                                  InitialMetadataOrder::kPerTabletFirst, /*is_retry_publish=*/false,
+                                  /*enable_tablet_write_log=*/enable)
+                          .status());
+        version++;
+
+        std::vector<TabletWriteLogEntry> records;
+        const auto publish_type = static_cast<int64_t>(LogType::PUBLISH);
+        auto publish_logs = TabletWriteLogManager::instance()->get_logs(-1, -1, tablet_id, publish_type);
+        for (auto& entry : publish_logs) {
+            if (entry.txn_id == txn_id) {
+                records.push_back(std::move(entry));
+            }
+        }
+        if (!enable) {
+            EXPECT_TRUE(records.empty());
+            continue;
+        }
+        ASSERT_EQ(1, records.size());
+        EXPECT_EQ(_partition_id, records[0].partition_id);
+        EXPECT_GT(records[0].sst_output_files, 0);
+        EXPECT_GT(records[0].sst_output_bytes, 0);
+    }
 }
 
 TEST_P(LakePrimaryKeyPublishTest, test_recover) {

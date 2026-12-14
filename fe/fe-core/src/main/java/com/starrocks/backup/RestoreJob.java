@@ -99,6 +99,7 @@ import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.fs.HdfsUtil;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.persist.ColocatePersistInfo;
+import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.analyzer.SemanticException;
@@ -207,6 +208,10 @@ public class RestoreJob extends AbstractJob {
 
     // store some remote table ids that is skipped to restore, eg: mv is active in local db
     protected Set<Long> skipRestoreRemoteTableIds = Sets.newHashSet();
+
+    // catalog name -> the catalog of that name before this job replaced it, or null if there was none.
+    // Only catalogs this job has touched are here, so cancelling rolls back exactly these.
+    private Map<String, Catalog> catalogsBeforeRestore = Maps.newLinkedHashMap();
 
     private MvRestoreContext mvRestoreContext;
 
@@ -511,18 +516,29 @@ public class RestoreJob extends AbstractJob {
     private void checkAndPrepareMeta() {
         MetricRepo.COUNTER_UNFINISHED_RESTORE_JOB.increase(1L);
         if (backupMeta != null && !backupMeta.getCatalogs().isEmpty()) {
-            // short cut for external catalog restore
-            try {
-                for (Catalog catalog : backupMeta.getCatalogs()) {
-                    globalStateMgr.getCatalogMgr().createCatalogForRestore(catalog);
+            // short cut for external catalog restore.
+            // Hold the job lock, so that cancel() rolls back either none or all of the catalogs replaced here.
+            synchronized (this) {
+                if (isDone()) {
+                    return;
                 }
-            } catch (DdlException e) {
-                status = new Status(ErrCode.COMMON_ERROR,
-                        "Failed to restore external catalog, errmsg: " + e.getMessage());
-                return;
-            }
+                CatalogMgr catalogMgr = globalStateMgr.getCatalogMgr();
+                try {
+                    for (Catalog catalog : backupMeta.getCatalogs()) {
+                        String catalogName = catalog.getName();
+                        if (!catalogsBeforeRestore.containsKey(catalogName)) {
+                            catalogsBeforeRestore.put(catalogName, catalogMgr.getCatalogByName(catalogName));
+                        }
+                        catalogMgr.createCatalogForRestore(catalog);
+                    }
+                } catch (DdlException e) {
+                    status = new Status(ErrCode.COMMON_ERROR,
+                            "Failed to restore external catalog, errmsg: " + e.getMessage());
+                    return;
+                }
 
-            persistStateChange(RestoreJobState.COMMITTING);
+                persistStateChange(RestoreJobState.COMMITTING);
+            }
             return;
         }
 
@@ -2186,10 +2202,9 @@ public class RestoreJob extends AbstractJob {
             }
         }
 
-        if (backupMeta != null && !backupMeta.getCatalogs().isEmpty()) {
-            for (Catalog catalog : backupMeta.getCatalogs()) {
-                globalStateMgr.getCatalogMgr().dropCatalogForRestore(catalog, isReplay);
-            }
+        // CatalogMgr journals each catalog change by itself, so a replayed cancel has no catalog to roll back
+        if (!isReplay) {
+            rollbackRestoredCatalogs();
         }
 
         for (ColocatePersistInfo colocatePersistInfo : colocatePersistInfos) {
@@ -2217,6 +2232,24 @@ public class RestoreJob extends AbstractJob {
         WarehouseIdleChecker.updateJobLastFinishTime(WarehouseManager.DEFAULT_WAREHOUSE_ID,
                 "RestoreJob: jobId[" + jobId + "] label[" + label + "]");
         LOG.info("finished to cancel restore job. is replay: {}. {}", isReplay, this);
+    }
+
+    private synchronized void rollbackRestoredCatalogs() {
+        CatalogMgr catalogMgr = globalStateMgr.getCatalogMgr();
+        for (Map.Entry<String, Catalog> entry : catalogsBeforeRestore.entrySet()) {
+            String catalogName = entry.getKey();
+            Catalog previous = entry.getValue();
+            try {
+                catalogMgr.dropCatalogForRestore(catalogName);
+                if (previous != null) {
+                    catalogMgr.createCatalog(previous.getType(), catalogName, previous.getComment(), previous.getConfig());
+                }
+                LOG.info("rolled back catalog {} when cancelling restore job {}", catalogName, label);
+            } catch (Exception e) {
+                LOG.warn("failed to roll back catalog {} when cancelling restore job {}", catalogName, label, e);
+            }
+        }
+        catalogsBeforeRestore.clear();
     }
 
     private void setTableStateToNormal(Database db) {

@@ -417,10 +417,10 @@ std::shared_ptr<staros::starlet::Starlet> get_starlet() {
     return std::atomic_load(&g_starlet);
 }
 
-void init_staros_worker(const std::shared_ptr<starcache::StarCache>& star_cache,
-                        TableMetricsManager* table_metrics_mgr) {
+Status init_staros_worker(const std::shared_ptr<starcache::StarCache>& star_cache,
+                          TableMetricsManager* table_metrics_mgr) {
     if (std::atomic_load(&g_starlet) != nullptr) {
-        return;
+        return Status::OK();
     }
 
     if (star_cache) {
@@ -486,7 +486,7 @@ void init_staros_worker(const std::shared_ptr<starcache::StarCache>& star_cache,
     fslib::FLAGS_star_cache_block_size_bytes = config::starlet_star_cache_block_size_bytes;
 
     // Before the starlet runtime exists, so that no read stream is ever created unscheduled.
-    EXIT_IF_ERROR(enable_remote_io_scheduler());
+    RETURN_IF_ERROR(enable_remote_io_scheduler());
 
     staros::starlet::StarletConfig starlet_config;
     starlet_config.rpc_port = config::starlet_port;
@@ -498,6 +498,7 @@ void init_staros_worker(const std::shared_ptr<starcache::StarCache>& star_cache,
     std::atomic_store(&g_worker, std::move(worker));
     starlet->init(starlet_config);
     starlet->start();
+    return Status::OK();
 }
 
 void shutdown_staros_worker() {

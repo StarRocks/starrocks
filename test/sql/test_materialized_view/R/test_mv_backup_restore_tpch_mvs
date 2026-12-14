@@ -570,8 +570,8 @@ select count(*) from query4_mv;
 -- result:
 2400
 -- !result
-create repository repo_${uuid0} with broker on location "oss://${oss_bucket}/test_mv_backup_restore_tpch_mvs/repo_${uuid0}"
-properties ("aws.s3.access_key" = "${oss_ak}", "aws.s3.secret_key" = "${oss_sk}", "aws.s3.endpoint" = "${oss_endpoint}");
+create repository repo_${uuid0} with broker on location "${storage_root}/test_mv_backup_restore_tpch_mvs/repo_${uuid0}"
+properties (${storage_props});
 -- result:
 -- !result
 backup snapshot db_${uuid0}.snap_${uuid0} to repo_${uuid0};

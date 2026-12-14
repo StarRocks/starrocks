@@ -37,6 +37,7 @@
 namespace starrocks {
 
 class RuntimeState;
+class SlotDescriptor;
 class TupleDescriptor;
 class LoadChunkSpiller;
 class LoadSpillBlockManager;
@@ -72,6 +73,8 @@ struct SpillPartitionChunkWriterContext : PartitionChunkWriterContext {
     TupleDescriptor* tuple_desc = nullptr;
     std::shared_ptr<std::vector<std::unique_ptr<ColumnEvaluator>>> column_evaluators;
     std::shared_ptr<SortOrdering> sort_ordering;
+    // A column the merge chunk cannot hold (e.g. VARIANT); set by SpillPartitionChunkWriterFactory::init.
+    const SlotDescriptor* unmergeable_slot = nullptr;
 };
 
 class PartitionChunkWriter {
@@ -238,6 +241,7 @@ private:
     SchemaPtr _schema;
     std::unordered_map<int, int> _col_index_map; // result chunk index -> chunk index
     bool _spill_mode = false;
+    const SlotDescriptor* _unmergeable_slot = nullptr;
 
     static const int64_t kWaitMilliseconds;
 };
@@ -278,7 +282,7 @@ public:
 
     ~SpillPartitionChunkWriterFactory() override = default;
 
-    Status init() override { return _ctx->file_writer_factory->init(); }
+    Status init() override;
 
     PartitionChunkWriterPtr create(std::string partition,
                                    std::vector<int8_t> partition_field_null_list) const override {

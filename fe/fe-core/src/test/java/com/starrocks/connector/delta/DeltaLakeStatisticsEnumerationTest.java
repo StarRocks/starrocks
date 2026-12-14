@@ -72,7 +72,9 @@ public class DeltaLakeStatisticsEnumerationTest {
         ctx = new ConnectContext();
         ctx.setThreadLocalInfo();
         ctx.getSessionVariable().setEnableConnectorIncrementalScanRanges(incremental);
-        return OptimizerFactory.mockContext(ctx, new ColumnRefFactory());
+        OptimizerContext oc = OptimizerFactory.mockContext(ctx, new ColumnRefFactory());
+        oc.getSessionVariable().setDisableTableStatsFromMetadataForSingleTable(false);
+        return oc;
     }
 
     private static Map<ColumnRefOperator, Column> columns(DeltaLakePlanningBench.Env env, OptimizerContext oc) {
@@ -83,16 +85,22 @@ public class DeltaLakeStatisticsEnumerationTest {
         return columns;
     }
 
+    // The scan's statistics as the policy plans them: the file-level source is a ScanStatsPlan, and the shared runner
+    // owns the budget, the query cache and the deadline.
     private static Statistics stats(DeltaLakeMetadata metadata, DeltaLakePlanningBench.Env env, OptimizerContext oc,
                                     Map<ColumnRefOperator, Column> columns) {
-        return metadata.getTableStatistics(oc, env.table, columns, null, null, -1,
-                TvrTableSnapshot.of(env.table.getDeltaSnapshot().getVersion()));
+        return stats(metadata, env, oc, columns, null);
     }
 
     private static Statistics stats(DeltaLakeMetadata metadata, DeltaLakePlanningBench.Env env, OptimizerContext oc,
                                     Map<ColumnRefOperator, Column> columns, ScalarOperator predicate) {
-        return metadata.getTableStatistics(oc, env.table, columns, null, predicate, -1,
-                TvrTableSnapshot.of(env.table.getDeltaSnapshot().getVersion()));
+        return DeltaLakePlanningBench.plannedStatistics(metadata, env, oc, columns, predicate);
+    }
+
+    private static String cacheKey(DeltaLakePlanningBench.Env env, boolean columnStatistics,
+                                   Map<ColumnRefOperator, Column> columns, ScalarOperator predicate) {
+        return DeltaLakeMetadata.statisticsCacheKey(env.table, env.table.getDeltaSnapshot().getVersion(), predicate,
+                columns.values(), columnStatistics);
     }
 
     private static GetRemoteFilesParams scanParams(DeltaLakePlanningBench.Env env) {
@@ -137,16 +145,19 @@ public class DeltaLakeStatisticsEnumerationTest {
 
     @Test
     public void testStatisticsReusedInQuery() throws Exception {
+        Config.delta_lake_scan_stats_planning_budget_ms = -1;
         OptimizerContext oc = optimizerContext(true);
         DeltaLakePlanningBench.Env env = DeltaLakePlanningBench.openTable(path);
         Map<ColumnRefOperator, Column> columns = columns(env, oc);
         DeltaLakeMetadata metadata = DeltaLakePlanningBench.newMetadata();
+        boolean columnStatistics = oc.getSessionVariable().enableDeltaLakeColumnStatistics();
 
         Statistics first = stats(metadata, env, oc, columns);
         Assertions.assertEquals(Statistics.StatsSource.TABLE_METADATA, first.getStatsSource());
-        // from here on a scan that is not served from the query's statistics gets the defaults
-        Config.delta_lake_scan_stats_planning_budget_ms = 0;
-        // the same scan derived again in the query
+        Assertions.assertNotNull(oc.getExternalScanStatsCache().collected(
+                cacheKey(env, columnStatistics, columns, null)));
+
+        // the same scan derived again in the query is served from the query's cache
         Statistics again = stats(metadata, env, oc, columns);
         Assertions.assertEquals(Statistics.StatsSource.TABLE_METADATA, again.getStatsSource());
         Assertions.assertEquals(first.getOutputRowCount(), again.getOutputRowCount());
@@ -156,18 +167,27 @@ public class DeltaLakeStatisticsEnumerationTest {
         Assertions.assertEquals(Statistics.StatsSource.TABLE_METADATA, otherStats.getStatsSource());
         Assertions.assertEquals(first.getOutputRowCount(), otherStats.getOutputRowCount());
         Assertions.assertEquals(other.keySet(), otherStats.getColumnStatistics().keySet());
+
+        // with the source turned off a scan is not served from the cache either
+        Config.delta_lake_scan_stats_planning_budget_ms = 0;
+        Assertions.assertEquals(Statistics.StatsSource.NONE, stats(metadata, env, oc, columns).getStatsSource());
+
         // another query is planned from scratch
+        Config.delta_lake_scan_stats_planning_budget_ms = -1;
         OptimizerContext next = OptimizerFactory.mockContext(ctx, new ColumnRefFactory());
-        Assertions.assertEquals(Statistics.StatsSource.NONE,
-                stats(metadata, env, next, columns(env, next)).getStatsSource());
+        Statistics nextStats = stats(metadata, env, next, columns(env, next));
+        Assertions.assertEquals(Statistics.StatsSource.TABLE_METADATA, nextStats.getStatsSource());
+        Assertions.assertEquals(first.getOutputRowCount(), nextStats.getOutputRowCount());
     }
 
     @Test
     public void testPredicateGroupingKeepsStatisticsApart() throws Exception {
+        Config.delta_lake_scan_stats_planning_budget_ms = -1;
         OptimizerContext oc = optimizerContext(true);
         DeltaLakePlanningBench.Env env = DeltaLakePlanningBench.openTable(path);
         Map<ColumnRefOperator, Column> columns = columns(env, oc);
         DeltaLakeMetadata metadata = DeltaLakePlanningBench.newMetadata();
+        boolean columnStatistics = oc.getSessionVariable().enableDeltaLakeColumnStatistics();
         List<ColumnRefOperator> refs = new ArrayList<>(columns.keySet());
         ScalarOperator p = new IsNullPredicateOperator(refs.get(0));
         ScalarOperator q = new IsNullPredicateOperator(refs.get(1));
@@ -179,16 +199,20 @@ public class DeltaLakeStatisticsEnumerationTest {
 
         Assertions.assertEquals(Statistics.StatsSource.TABLE_METADATA,
                 stats(metadata, env, oc, columns, orFirst).getStatsSource());
-        // from here on a scan that is not served from the query's statistics gets the defaults
-        Config.delta_lake_scan_stats_planning_budget_ms = 0;
+        Assertions.assertNotNull(oc.getExternalScanStatsCache().collected(
+                cacheKey(env, columnStatistics, columns, orFirst)));
+        // the other grouping printed the same: the cache does not conflate them
+        Assertions.assertNull(oc.getExternalScanStatsCache().collected(
+                cacheKey(env, columnStatistics, columns, andFirst)));
         Assertions.assertEquals(Statistics.StatsSource.TABLE_METADATA,
-                stats(metadata, env, oc, columns, orFirst).getStatsSource());
-        Assertions.assertEquals(Statistics.StatsSource.NONE,
                 stats(metadata, env, oc, columns, andFirst).getStatsSource());
+        Assertions.assertNotNull(oc.getExternalScanStatsCache().collected(
+                cacheKey(env, columnStatistics, columns, andFirst)));
     }
 
     @Test
     public void testRowCountReusedAcrossProjections() throws Exception {
+        Config.delta_lake_scan_stats_planning_budget_ms = -1;
         OptimizerContext oc = optimizerContext(true);
         oc.getSessionVariable().setEnableDeltaLakeColumnStatistics(false);
         DeltaLakePlanningBench.Env env = DeltaLakePlanningBench.openTable(path);
@@ -199,9 +223,9 @@ public class DeltaLakeStatisticsEnumerationTest {
 
         Statistics firstStats = stats(metadata, env, oc, first);
         Assertions.assertEquals(Statistics.StatsSource.TABLE_METADATA, firstStats.getStatsSource());
-        // from here on a scan that is not served from the query's statistics gets the defaults
-        Config.delta_lake_scan_stats_planning_budget_ms = 0;
-        // another projection of the same snapshot (SELECT a ... UNION ALL SELECT b ...): the same row count
+        Assertions.assertNotNull(oc.getExternalScanStatsCache().collected(cacheKey(env, false, first, null)));
+        // another projection of the same snapshot (SELECT a ... UNION ALL SELECT b ...): the same row count,
+        // rebuilt on its own column
         Statistics secondStats = stats(metadata, env, oc, second);
         Assertions.assertEquals(Statistics.StatsSource.TABLE_METADATA, secondStats.getStatsSource());
         Assertions.assertEquals(firstStats.getOutputRowCount(), secondStats.getOutputRowCount());

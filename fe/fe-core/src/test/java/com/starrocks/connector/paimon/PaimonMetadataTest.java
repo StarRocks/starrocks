@@ -1102,7 +1102,8 @@ public class PaimonMetadataTest {
         result = metadata.getRemoteFiles(metadata.getTable(connectContext, "test_db", "test_table"), params);
         assertEquals(1, result.size());
         assertEquals(1, result.get(0).getFiles().size());
-        assertEquals(6, ((PaimonRemoteFileDesc) result.get(0).getFiles().get(0))
+        // not converted, so no limit pruning; folded per partition value it keeps the 2 splits of one partition
+        assertEquals(2, ((PaimonRemoteFileDesc) result.get(0).getFiles().get(0))
                 .getPaimonSplitsInfo().getPaimonSplits().size());
 
         // partition LIKE that cannot be pushed down ('_' is a wildcard), limit 1: no limit pruning, otherwise

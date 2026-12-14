@@ -15,9 +15,11 @@
 package com.starrocks.sql.optimizer.statistics.scan;
 
 import com.starrocks.catalog.OlapTable;
+import com.starrocks.common.AnalysisException;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.Operator;
+import com.starrocks.sql.optimizer.operator.ScanOperatorPredicates;
 import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalScanOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
@@ -46,7 +48,10 @@ import java.util.function.Predicate;
  *       ({@link Statistics#getEstimatedConjuncts()}), whose selectivity is in the row count all the same;</li>
  *   <li>statistics from table metadata ({@link Statistics.StatsSource#TABLE_METADATA}) of an external table: the
  *       prunable partition conjuncts that the scan's {@link LogicalScanOperator#appliedConjunctResolver()} accepts:
- *       the table format's own resolver, the generic {@link PrunedPartitionConjunctResolver}, or none;</li>
+ *       the table format's own resolver, the generic {@link PrunedPartitionConjunctResolver}, or none. A partition
+ *       expression conjunct the scan's pruner applied exactly
+ *       ({@link com.starrocks.sql.optimizer.operator.ScanOperatorPredicates#getFullyAppliedPartitionConjuncts()})
+ *       counts as prunable although it is not a column-op-constant comparison;</li>
  *   <li>anything else (ANALYZE whole-table or default statistics): none.</li>
  * </ul>
  */
@@ -72,18 +77,41 @@ public final class ScanAppliedConjuncts {
         }
         // A source that reports the conjuncts its row count includes is taken at its word (within the prunable
         // partition conjuncts); the format's resolver only stands in for sources that do not report them.
-        Predicate<ScalarOperator> applied = scanStatistics != null && scanStatistics.getAppliedConjuncts() != null
+        Predicate<ScalarOperator> applied = scanStatistics != null && scanStatistics.hasReportedAppliedConjuncts()
                 ? scanStatistics.getAppliedConjuncts()::contains
                 : resolvePrunedPartitionConjuncts(scan, scanStatistics, sessionVariable);
         if (applied == null) {
             return List.of();
         }
         Set<String> partitionColumns = partitionColumnNames(scan);
+        List<ScalarOperator> fullyApplied = fullyAppliedPartitionConjuncts(scan);
         return conjuncts.stream()
-                .filter(conjunct -> ListPartitionPruner.canPruneWithConjunct(conjunct)
-                        && isPartitionColumn(conjunct.getChild(0), partitionColumns)
+                .filter(conjunct -> (fullyApplied.contains(conjunct)
+                        || ListPartitionPruner.canPruneWithConjunct(conjunct)
+                        && isPartitionColumn(conjunct.getChild(0), partitionColumns))
                         && applied.test(conjunct))
                 .toList();
+    }
+
+    // The partition expression conjuncts (e.g. p * 2 IN (2, 4)) the scan's pruner applied exactly; they are not in the
+    // column-op-constant shape the check above accepts, but the kept partitions hold exactly their rows all the same.
+    static List<ScalarOperator> fullyAppliedPartitionConjuncts(Operator operator) {
+        if (!(operator instanceof LogicalScanOperator scan) || scan instanceof LogicalOlapScanOperator) {
+            return List.of();
+        }
+        return fullyAppliedPartitionConjuncts(scan);
+    }
+
+    private static List<ScalarOperator> fullyAppliedPartitionConjuncts(LogicalScanOperator scan) {
+        if (scan instanceof LogicalOlapScanOperator) {
+            return List.of();
+        }
+        try {
+            ScanOperatorPredicates predicates = scan.getScanOperatorPredicates();
+            return predicates == null ? List.of() : predicates.getFullyAppliedPartitionConjuncts();
+        } catch (AnalysisException e) {
+            return List.of();
+        }
     }
 
     private static Predicate<ScalarOperator> resolvePrunedPartitionConjuncts(LogicalScanOperator scan,

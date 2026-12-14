@@ -24,56 +24,61 @@ import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 /**
  * Runs one file-level metadata statistics collection of a scan: the planning budget, the deadline, the per-query
  * cache and the trace. The policy decides whether the source should run and the source does the reading; this class
  * owns only the budget mechanics every file-level source shares.
  */
-final class StatsCollectionRunner {
+final class FileStatsCollectionRunner {
     static final String TRACE = "ScanStats.fileSource";
 
     private final ScanStatsRequest request;
-    private final ScanStatsSources sources;
     private final ScanStatsSwitches switches;
+    private final long budgetMillis;
+    // One key per collection attempt: the source's table and the attempt's number in the query, so the scans of one
+    // query (a join of two formats, the same table twice) do not overwrite each other's trace.
+    private final String traceKey;
 
-    StatsCollectionRunner(ScanStatsRequest request, ScanStatsSources sources) {
-        this(request, sources, ScanStatsSwitches.read(request, sources));
-    }
-
-    StatsCollectionRunner(ScanStatsRequest request, ScanStatsSources sources, ScanStatsSwitches switches) {
+    FileStatsCollectionRunner(ScanStatsRequest request, ScanStatsSwitches switches, long budgetMillis) {
         this.request = request;
-        this.sources = sources;
         this.switches = switches;
-    }
-
-    /** The file-level metadata statistics of the scan, within the planning budget; null when not collected. */
-    Statistics fileMetadata() {
-        return fileMetadata(applied -> true);
-    }
-
-    /**
-     * Skips the collection when the caller would not use a row count that applies exactly these conjuncts.
-     */
-    Statistics fileMetadata(Predicate<List<ScalarOperator>> usable) {
-        return fileMetadata(usable, () -> true);
+        this.budgetMillis = budgetMillis;
+        this.traceKey = TRACE + "." + request.table().getName()
+                + (request.estimateId() > 0 ? "." + request.estimateId() : "");
     }
 
     /**
-     * {@code interpolate} says, asked only when the source may count a partly kept partition as an estimate, whether
-     * the caller would use such an estimate. When not, the source counts exactly or declines at the first partly kept
-     * partition.
+     * The file-level metadata statistics of the scan, within the planning budget; null when not collected. The plan
+     * is asked for only once the collection starts, so a scan that skips it does not prepare one.
      */
-    Statistics fileMetadata(Predicate<List<ScalarOperator>> usable, BooleanSupplier interpolate) {
+    Statistics collect(Supplier<ScanStatsPlan> plans) {
+        return collect(plans, applied -> true, () -> true);
+    }
+
+    /**
+     * {@code usable} says whether the caller would use a row count that applies exactly these conjuncts (the
+     * collection is skipped otherwise); {@code interpolate} says, asked only when the source may count a partly kept
+     * partition as an estimate, whether the caller would use such an estimate. When not, the source counts exactly or
+     * declines at the first partly kept partition.
+     */
+    Statistics collect(Supplier<ScanStatsPlan> plans, Predicate<List<ScalarOperator>> usable,
+                       BooleanSupplier interpolate) {
         // 0 turns the source off; a negative budget sets no limit (tests that want the file-level statistics always)
-        long budget = ScanStatsSwitches.configuredFileSourceBudgetMs();
+        long budget = budgetMillis;
         if (budget == 0 || switches.fileSourceOff()) {
+            // A separate key: the entrance skip says nothing about the collection another scan of the query did.
+            Tracers.record(Tracers.Module.EXTERNAL, traceKey + ".skipped",
+                    "declined: " + (switches.incrementalRead() ? DeclineReason.INCREMENTAL_READ : DeclineReason.OFF)
+                            + ": " + (budget == 0 ? "budget = 0"
+                            : switches.incrementalRead() ? "incremental read" : "scan has a limit"));
             return null;
         }
         // One deadline from here: planning the source (listing and filtering the manifests) counts too.
         long start = System.nanoTime();
         ScanStatsDeadline deadline = ScanStatsDeadline.forBudget(budget);
-        ScanStatsPlan plan = sources.fileMetadata(request);
+        ScanStatsPlan plan = plans.get();
         if (plan == null) {
             // the source records why it cannot answer
             return null;
@@ -85,7 +90,7 @@ final class StatsCollectionRunner {
         boolean exact = plan.interpolableConjuncts() != null && !plan.interpolableConjuncts().isEmpty()
                 && !interpolate.getAsBoolean();
         if (exact) {
-            Tracers.record(Tracers.Module.EXTERNAL, TRACE,
+            Tracers.record(Tracers.Module.EXTERNAL, traceKey,
                     "exact count asked: an estimate would not be used");
         }
         // the exact collection may decline where the estimating one answers: they are cached apart
@@ -93,8 +98,8 @@ final class StatsCollectionRunner {
         ExternalScanStatsCache cache = queryCache(request);
         Statistics collected = cache.collected(cacheKey);
         if (collected != null) {
-            Tracers.record(Tracers.Module.EXTERNAL, TRACE, "reused");
-            return collected;
+            Tracers.record(Tracers.Module.EXTERNAL, traceKey, "reused");
+            return plan.requestView().apply(collected);
         }
         if (cache.timedOut(cacheKey, budget)) {
             // the same scan derived again in this query: it would run out of time again
@@ -102,8 +107,8 @@ final class StatsCollectionRunner {
             return null;
         }
         double predicted = plan.work().estimateMillis();
-        Tracers.record(Tracers.Module.EXTERNAL, TRACE + ".work", plan.work().toString());
-        Tracers.record(Tracers.Module.EXTERNAL, TRACE + ".predictedMs",
+        Tracers.record(Tracers.Module.EXTERNAL, traceKey + ".work", plan.work().toString());
+        Tracers.record(Tracers.Module.EXTERNAL, traceKey + ".predictedMs",
                 String.format(Locale.ROOT, "%.1f of %d", predicted, budget));
         if (budget > 0 && predicted > budget) {
             decline(DeclineReason.OVER_BUDGET, "over budget");
@@ -111,7 +116,7 @@ final class StatsCollectionRunner {
         }
         Statistics statistics = deadline.passed() ? null
                 : plan.collector().collect(deadline, !exact);
-        Tracers.record(Tracers.Module.EXTERNAL, TRACE + ".actualMs",
+        Tracers.record(Tracers.Module.EXTERNAL, traceKey + ".actualMs",
                 String.valueOf(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)));
         if (deadline.passed()) {
             // a result finished past the deadline is dropped too, so the budget bounds what is published
@@ -120,16 +125,16 @@ final class StatsCollectionRunner {
             return null;
         }
         if (statistics == null) {
-            Tracers.record(Tracers.Module.EXTERNAL, TRACE, "declined while collecting");
+            Tracers.record(Tracers.Module.EXTERNAL, traceKey, "declined while collecting");
             return null;
         }
-        Tracers.record(Tracers.Module.EXTERNAL, TRACE, "collected");
+        Tracers.record(Tracers.Module.EXTERNAL, traceKey, "collected");
         cache.remember(cacheKey, statistics);
-        return statistics;
+        return plan.requestView().apply(statistics);
     }
 
-    private static void decline(DeclineReason reason, String detail) {
-        Tracers.record(Tracers.Module.EXTERNAL, TRACE, "declined: " + reason + ": " + detail);
+    private void decline(DeclineReason reason, String detail) {
+        Tracers.record(Tracers.Module.EXTERNAL, traceKey, "declined: " + reason + ": " + detail);
     }
 
     // The cache of the query planning the scan; a request without an optimizer context has one of its own.

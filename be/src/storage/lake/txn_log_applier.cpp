@@ -476,14 +476,16 @@ bool TxnLogApplier::drop_compaction_with_replaced_inputs(const Tablet& tablet, c
 class PrimaryKeyTxnLogApplier : public TxnLogApplier {
 public:
     PrimaryKeyTxnLogApplier(const Tablet& tablet, MutableTabletMetadataPtr metadata, int64_t new_version,
-                            bool rebuild_pindex, bool skip_write_tablet_metadata, TabletMetadataPtr base_metadata)
+                            bool rebuild_pindex, bool skip_write_tablet_metadata, TabletMetadataPtr base_metadata,
+                            bool enable_tablet_write_log)
             : _tablet(tablet),
               _metadata(std::move(metadata)),
               _base_metadata(std::move(base_metadata)),
               _base_version(_metadata->version()),
               _new_version(new_version),
               _builder(_tablet, _metadata),
-              _rebuild_pindex(rebuild_pindex) {
+              _rebuild_pindex(rebuild_pindex),
+              _enable_tablet_write_log(enable_tablet_write_log) {
         // The index rebuild and the delete vector lookups would ignore any other metadata and read the base
         // version back from storage.
         DCHECK(_base_metadata == nullptr ||
@@ -674,7 +676,7 @@ public:
                                                          /*wait_inflight_flushes=*/_index_rebuilt));
             _tablet.primary_key_mgr()->update_index_cache_size(_index_entry);
             // Record publish-phase SST flush stats
-            if (config::enable_tablet_write_log) {
+            if (config::enable_tablet_write_log || _enable_tablet_write_log) {
                 int32_t sst_count = _index_entry->value().publish_sst_flush_count();
                 int64_t sst_bytes = _index_entry->value().publish_sst_flush_bytes();
                 if (sst_count > 0) {
@@ -1146,6 +1148,9 @@ private:
     // Table/partition IDs extracted from txn_logs during apply (for publish SST logging)
     int64_t _table_id{0};
     int64_t _partition_id{0};
+    // The table's enable_tablet_write_log property from the publish request: record the publish SST flush
+    // even when config::enable_tablet_write_log is off.
+    bool _enable_tablet_write_log = false;
 };
 
 class NonPrimaryKeyTxnLogApplier : public TxnLogApplier {
@@ -1710,10 +1715,12 @@ private:
 
 std::unique_ptr<TxnLogApplier> new_txn_log_applier(const Tablet& tablet, MutableTabletMetadataPtr metadata,
                                                    int64_t new_version, bool rebuild_pindex,
-                                                   bool skip_write_tablet_metadata, TabletMetadataPtr base_metadata) {
+                                                   bool skip_write_tablet_metadata, TabletMetadataPtr base_metadata,
+                                                   bool enable_tablet_write_log) {
     if (metadata->schema().keys_type() == PRIMARY_KEYS) {
         return std::make_unique<PrimaryKeyTxnLogApplier>(tablet, std::move(metadata), new_version, rebuild_pindex,
-                                                         skip_write_tablet_metadata, std::move(base_metadata));
+                                                         skip_write_tablet_metadata, std::move(base_metadata),
+                                                         enable_tablet_write_log);
     }
     return std::make_unique<NonPrimaryKeyTxnLogApplier>(tablet, std::move(metadata), new_version,
                                                         skip_write_tablet_metadata);

@@ -1587,8 +1587,9 @@ public class IcebergMetadata implements ConnectorMetadata {
         // Cast-on-string-partition-column conjuncts (e.g. CAST(c AS DATETIME) = <ts>) are pruned unsoundly
         // by Iceberg's native string comparison, so keep them out of the pushed predicate and evaluate them
         // here against each file's partition values (consistent with the backend filter).
-        ExternalScanPredicates.PartitionResidual residual = ExternalScanPredicates.splitStringPartitionCast(
-                scalarOperators, identityStringPartitionColumns(icebergTable));
+        // So are the conjuncts on identity partition columns the Iceberg expression cannot express (see
+        // splitScanPartitionResidual).
+        ExternalScanPredicates.PartitionResidual residual = splitScanPartitionResidual(icebergTable, scalarOperators);
         boolean existPartitionTransformedEvolution = icebergTable.hasPartitionTransformedEvolution();
         Expression icebergPredicate = convertPredicate(icebergTable, residual.pushable);
 
@@ -1802,8 +1803,7 @@ public class IcebergMetadata implements ConnectorMetadata {
         List<ScalarOperator> scalarOperators = Utils.extractConjuncts(params.getPredicate());
         // See planIcebergScanTasks: keep cast-on-string-partition conjuncts out of the pushed predicate and evaluate
         // them here so pruning stays consistent with the backend filter.
-        ExternalScanPredicates.PartitionResidual residual = ExternalScanPredicates.splitStringPartitionCast(
-                scalarOperators, identityStringPartitionColumns(icebergTable));
+        ExternalScanPredicates.PartitionResidual residual = splitScanPartitionResidual(icebergTable, scalarOperators);
         Expression icebergPredicate = convertPredicate(icebergTable, residual.pushable);
         baseSource = buildRemoteInfoSource(icebergTable, icebergPredicate, predicateSearchKey);
         if (residual.hasResidual()) {
@@ -1921,6 +1921,17 @@ public class IcebergMetadata implements ConnectorMetadata {
     // Identity partition columns of string type (lower-cased names). Only these can be residual-pruned here:
     // their partition value round-trips through the same string cast the predicate carries.
     private static Set<String> identityStringPartitionColumns(IcebergTable table) {
+        return identityPartitionColumnsOfType(table, com.starrocks.type.Type::isStringType);
+    }
+
+    // Identity partition columns whose partition value PartitionCastPredicatePruner binds to a typed constant
+    // (lower-cased names).
+    private static Set<String> identityPartitionColumns(IcebergTable table) {
+        return identityPartitionColumnsOfType(table, PartitionCastPredicatePruner::isBindableType);
+    }
+
+    private static Set<String> identityPartitionColumnsOfType(IcebergTable table,
+                                                              Predicate<com.starrocks.type.Type> typeFilter) {
         Set<String> names = new HashSet<>();
         org.apache.iceberg.Table nativeTable = table.getNativeTable();
         for (PartitionField field : nativeTable.spec().fields()) {
@@ -1929,11 +1940,24 @@ public class IcebergMetadata implements ConnectorMetadata {
             }
             String name = table.getPartitionSourceName(nativeTable.schema(), field);
             Column column = table.getColumn(name);
-            if (column != null && column.getType().isStringType()) {
+            if (column != null && typeFilter.test(column.getType())) {
                 names.add(name.toLowerCase(Locale.ROOT));
             }
         }
         return names;
+    }
+
+    // The partition residual of a scan: the string-to-temporal casts of splitStringPartitionCast, and with function
+    // predicate pruning on, the conjuncts on identity partition columns the Iceberg expression converter rejects
+    // (e.g. CAST(concat(year, month, day) AS INT) = 20260901), which would otherwise prune no file.
+    private static ExternalScanPredicates.PartitionResidual splitScanPartitionResidual(IcebergTable table,
+                                                                                      List<ScalarOperator> conjuncts) {
+        ScalarOperatorToIcebergExpr converter = new ScalarOperatorToIcebergExpr();
+        ScalarOperatorToIcebergExpr.IcebergContext context =
+                new ScalarOperatorToIcebergExpr.IcebergContext(table.getReadSchema().asStruct());
+        return ExternalScanPredicates.splitPartitionResidual(ExternalScanPredicates.Connector.ICEBERG, conjuncts,
+                identityStringPartitionColumns(table), identityPartitionColumns(table),
+                conjunct -> converter.convertStrict(List.of(conjunct), context) != null);
     }
 
     // Raw string partition values for the file, keyed by (identity) partition column name. Returns an empty map
@@ -2595,9 +2619,10 @@ public class IcebergMetadata implements ConnectorMetadata {
         // string-domain comparison; pushing them here would drop equality-delete files whose 'yyyy-MM-dd' partition
         // value never equals the rendered '...00:00:00' string, so the deletes would not be applied and already
         // deleted rows would leak back into the result. Keep such conjuncts out of the pushed predicate and instead
-        // filter the returned delete files against their partition values StarRocks-side.
-        ExternalScanPredicates.PartitionResidual residual = ExternalScanPredicates.splitStringPartitionCast(
-                scalarOperators, identityStringPartitionColumns(icebergTable));
+        // filter the returned delete files against their partition values StarRocks-side. The same residual as the
+        // data file planning (splitScanPartitionResidual) is used, so a delete file is dropped only with the data
+        // files of its partition.
+        ExternalScanPredicates.PartitionResidual residual = splitScanPartitionResidual(icebergTable, scalarOperators);
         Expression icebergPredicate = convertPredicate(icebergTable, residual.pushable);
 
         StarRocksIcebergTableScanContext scanContext = new StarRocksIcebergTableScanContext(
@@ -2752,7 +2777,7 @@ public class IcebergMetadata implements ConnectorMetadata {
             statistics = getTableStatisticsInternal(session, table, columns, partitionKeys, predicate, limit, version);
         }
         // The manifest-list estimate reports its applied conjuncts itself (getStatisticsFromManifest).
-        if (statistics != null && statistics.getAppliedConjuncts() != null) {
+        if (statistics != null && statistics.hasReportedAppliedConjuncts()) {
             return statistics;
         }
         return withAppliedConjuncts((IcebergTable) table, predicate, statistics, Set.of());
@@ -2896,7 +2921,7 @@ public class IcebergMetadata implements ConnectorMetadata {
             // holds one value of its column, otherwise its selectivity is still to be applied.
             Statistics withApplied = withAppliedConjuncts(icebergTable, predicate, statistics,
                     manifestRowCount.multiValuedIdentityColumns());
-            return withApplied.getAppliedConjuncts() != null ? withApplied
+            return withApplied.hasReportedAppliedConjuncts() ? withApplied
                     : Statistics.buildFrom(withApplied).setAppliedConjuncts(List.of()).build();
         }
     }
