@@ -58,6 +58,7 @@
 #include "testutil/assert.h"
 #include "testutil/id_generator.h"
 #include "util/defer_op.h"
+#include "util/starrocks_metrics.h"
 #include "util/trace.h"
 
 namespace starrocks::lake {
@@ -325,7 +326,7 @@ public:
         auto log = std::make_shared<TxnLogPB>();
         log->set_tablet_id(tablet_id);
         log->set_txn_id(next_id());
-        CHECK_OK(LakePersistentIndex::parallel_major_compact(StorageEnv::GetInstance()->parallel_compact_mgr(),
+        CHECK_OK(LakePersistentIndex::parallel_major_compact(ExecEnv::GetInstance()->parallel_compact_mgr(),
                                                              _tablet_mgr.get(), metadata, log.get()));
         CHECK_GT(log->op_compaction().input_sstables_size(), 0);
         CHECK_OK(_tablet_mgr->put_txn_log(log));
@@ -4366,14 +4367,14 @@ TEST_P(LakePrimaryKeyPublishTest, test_index_compaction_after_full_replication) 
     auto move = plan_move(tablet_id, version, UniqueId(merge->op_compaction().input_sstables(0).fileset_id()), &page);
     const auto replicated_keys = key_range(1000, kChunkSize);
     publish_full_replication(tablet_id, &version, replicated_keys);
-    auto& dropped = StorageMetrics::instance()->lake_pk_index_compaction_dropped_total;
+    auto& dropped = StarRocksMetrics::instance()->lake_pk_index_compaction_dropped_total;
     const int64_t dropped_before = dropped.value();
 
     ASSERT_OK(publish_single_version(tablet_id, version + 1, merge->txn_id()).status());
     version++;
     ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
     expect_orphaned(*metadata, outputs);
-    EXPECT_EQ(version, _primary_key_mgr->get_primary_index_data_version(tablet_id));
+    EXPECT_EQ(version, _update_mgr->get_primary_index_data_version(tablet_id));
     EXPECT_EQ(dropped_before + 1, dropped.value());
 
     ASSERT_OK(publish_single_version(tablet_id, version + 1, move->txn_id()).status());
@@ -4485,7 +4486,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_index_compaction_after_move_of_its_inputs
     }
     // A second move of the first fileset, planned on that version too.
     auto stale_move = plan_move(tablet_id, version, UniqueId(merge->op_compaction().input_sstables(0).fileset_id()));
-    auto& dropped = StorageMetrics::instance()->lake_pk_index_compaction_dropped_total;
+    auto& dropped = StarRocksMetrics::instance()->lake_pk_index_compaction_dropped_total;
     const int64_t dropped_before = dropped.value();
     for (const auto& move : moves) {
         ASSERT_OK(publish_single_version(tablet_id, version + 1, move->txn_id()).status());
@@ -4532,7 +4533,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_parallel_compaction_sstables_after_full_r
     ASSERT_OK(_tablet_mgr->put_txn_log(log));
     const auto replicated_keys = key_range(1000, kChunkSize);
     publish_full_replication(tablet_id, &version, replicated_keys);
-    auto& dropped = StorageMetrics::instance()->lake_pk_index_compaction_dropped_total;
+    auto& dropped = StarRocksMetrics::instance()->lake_pk_index_compaction_dropped_total;
     const int64_t dropped_before = dropped.value();
 
     ASSERT_OK(publish_single_version(tablet_id, version + 1, log->txn_id()).status());

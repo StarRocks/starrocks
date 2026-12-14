@@ -983,17 +983,10 @@ Status LakePersistentIndex::major_compact(TabletManager* tablet_mgr, const Table
 }
 
 Status LakePersistentIndex::apply_opcompaction(const TabletMetadataPtr& metadata,
-<<<<<<< HEAD
-                                               const TxnLogPB_OpCompaction& op_compaction) {
-=======
                                                const TxnLogPB_OpCompaction& op_compaction, bool* applied) {
     if (applied != nullptr) {
         *applied = true;
     }
-    if (_memtable == nullptr) {
-        return Status::OK(); // nothing built yet; a no-op, as before the merge
-    }
->>>>>>> 0d6db68 ([BugFix] Drop lake primary key index compactions whose input sstables were all replaced (#86913))
     if (op_compaction.input_sstables().empty()) {
         return Status::OK();
     }

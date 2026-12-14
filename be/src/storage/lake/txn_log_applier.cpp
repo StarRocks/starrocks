@@ -33,16 +33,12 @@
 #include "storage/lake/tablet_write_log_manager.h"
 #include "storage/lake/update_manager.h"
 #include "storage/lake/vacuum.h"
-<<<<<<< HEAD
 #include "testutil/sync_point.h"
 #include "util/dynamic_cache.h"
 #include "util/phmap/phmap_fwd_decl.h"
+#include "util/starrocks_metrics.h"
 #include "util/time.h"
 #include "util/trace.h"
-=======
-#include "storage/storage_metrics.h"
-#include "storage/tablet_schema.h"
->>>>>>> 0d6db68 ([BugFix] Drop lake primary key index compactions whose input sstables were all replaced (#86913))
 
 namespace starrocks::lake {
 
@@ -807,7 +803,7 @@ private:
         for (const auto& sstable : op.output_sstables()) {
             add_orphan(sstable);
         }
-        StorageMetrics::instance()->lake_pk_index_compaction_dropped_total.increment(1);
+        StarRocksMetrics::instance()->lake_pk_index_compaction_dropped_total.increment(1);
         LOG(WARNING) << "Drop index compaction whose input sstables were all replaced, tablet=" << _tablet.id()
                      << " txn=" << txn_id << ", orphan " << orphans.size() << " output sstable(s): ["
                      << JoinStrings(orphans, ", ") << "]";
