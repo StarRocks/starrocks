@@ -1452,7 +1452,7 @@ public class CoordinatedRoundExecutorTest {
 
     // registers the job of the task with the RoutineLoadMgr of the test, where the scheduler looks the task up
     private void register(KafkaTaskInfo task) {
-        routineLoadMgr.unprotectedAddJob(task.getJob());
+        Deencapsulation.invoke(routineLoadMgr, "unprotectedAddJob", task.getJob());
     }
 
     // The scheduler runs the round of a coordinated job coordinated: it takes the slots of the instances, begins the

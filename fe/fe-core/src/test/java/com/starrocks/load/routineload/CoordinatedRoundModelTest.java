@@ -766,7 +766,7 @@ public class CoordinatedRoundModelTest {
             for (int partition : PARTITIONS) {
                 job.setPartitionOffset(partition, SOURCE_END);
             }
-            routineLoadMgr.unprotectedAddJob(job);
+            Deencapsulation.invoke(routineLoadMgr, "unprotectedAddJob", job);
             job.divideRoutineLoadJob(1);
             epoch = resets;
             adopt();
