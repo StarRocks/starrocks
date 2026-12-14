@@ -46,6 +46,7 @@
 #include "storage/lake/txn_log.h"
 #include "storage/rowset/segment.h"
 #include "storage/rowset/segment_options.h"
+#include "storage/storage_engine.h"
 #include "storage/tablet_schema.h"
 #include "test_util.h"
 #include "testutil/assert.h"
@@ -1799,7 +1800,7 @@ public:
 protected:
     void SetUp() override {
         clear_and_init_test_dir();
-        StorageEnv::GetInstance()->parallel_compact_mgr()->TEST_set_tablet_mgr(_tablet_mgr.get());
+        ExecEnv::GetInstance()->parallel_compact_mgr()->TEST_set_tablet_mgr(_tablet_mgr.get());
         CHECK_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
     }
 
@@ -1862,7 +1863,7 @@ protected:
         std::map<std::string, int64_t> ids;
         *num_rows = 0;
         while (true) {
-            auto chunk = ChunkFactory::new_chunk(*_schema, 128);
+            auto chunk = ChunkHelper::new_chunk(*_schema, 128);
             auto st = reader->get_next(chunk.get());
             if (st.is_end_of_file()) {
                 break;
@@ -1914,7 +1915,7 @@ TEST_F(PkTabletSSTAutoIncrementTest, test_publish_prebuilt_sst_over_rows_in_memt
     ASSERT_GT(txn_log->op_write().ssts_size(), 0);
     ASSERT_TRUE(txn_log->op_write().txn_meta().has_auto_increment_partial_update_column_id());
 
-    _primary_key_mgr->unload_primary_index(tablet_id);
+    _update_mgr->unload_primary_index(tablet_id);
     ASSERT_OK(publish_single_version(tablet_id, 3, bulk_txn_id).status());
 
     int64_t num_rows = 0;
@@ -1935,7 +1936,7 @@ TEST_F(PkTabletSSTAutoIncrementTest, test_publish_prebuilt_sst_over_rows_in_memt
     // Load keys of both loads again and publish on a cold index: each replaces its row and keeps its id.
     const int64_t again_txn_id = next_id();
     load_without_auto_increment_column(again_txn_id, kRowsPerChunk / 2, 1);
-    _primary_key_mgr->unload_primary_index(tablet_id);
+    _update_mgr->unload_primary_index(tablet_id);
     ASSERT_OK(publish_single_version(tablet_id, 4, again_txn_id).status());
     int64_t num_rows_again = 0;
     EXPECT_EQ(ids, read_ids(4, &num_rows_again));
@@ -1976,7 +1977,7 @@ TEST_F(PkTabletSSTAutoIncrementTest, test_publish_prebuilt_ssts_erases_zero_id_k
     // The erased key loads again as a new row with a new id, and no other row changes.
     const int64_t again_txn_id = next_id();
     load_without_auto_increment_column(again_txn_id, 0, 1);
-    _primary_key_mgr->unload_primary_index(tablet_id);
+    _update_mgr->unload_primary_index(tablet_id);
     ASSERT_OK(publish_single_version(tablet_id, 3, again_txn_id).status());
     int64_t num_rows_again = 0;
     auto ids_again = read_ids(3, &num_rows_again);
@@ -2026,10 +2027,10 @@ TEST_F(PkTabletSSTAutoIncrementTest, test_publish_prebuilt_sst_persists_zero_id_
     EXPECT_FALSE(ids.contains(key(10 * kRowsPerChunk)));
 
     // Load the erased key again on an index loaded from the metadata alone.
-    _primary_key_mgr->unload_primary_index(tablet_id);
+    _update_mgr->unload_primary_index(tablet_id);
     const int64_t again_txn_id = next_id();
     load_without_auto_increment_column(again_txn_id, 10 * kRowsPerChunk, 1);
-    _primary_key_mgr->unload_primary_index(tablet_id);
+    _update_mgr->unload_primary_index(tablet_id);
     ASSERT_OK(publish_single_version(tablet_id, 4, again_txn_id).status());
     int64_t num_rows_again = 0;
     auto ids_again = read_ids(4, &num_rows_again);
