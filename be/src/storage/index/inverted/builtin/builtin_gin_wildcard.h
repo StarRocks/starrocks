@@ -48,4 +48,11 @@ private:
     bool _ends_with_wildcard = false;
 };
 
+// Whether `term` matches the MATCH `pattern` as a builtin english index reads it: '%' matches any run of
+// characters and '_' exactly one (UTF-8) character; every other byte is literal. An english index keeps only
+// letters and digits in its terms, so a '_' there can never match itself.
+//
+// Shared by the index and the row-by-row MATCH evaluation, like BuiltinGinWildcardPattern.
+bool builtin_gin_single_char_match(const Slice& term, const Slice& pattern);
+
 } // namespace starrocks

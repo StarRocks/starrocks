@@ -14,6 +14,10 @@
 
 #include "storage/index/inverted/builtin/builtin_gin_wildcard.h"
 
+#include <algorithm>
+#include <cstdint>
+#include <string>
+
 namespace starrocks {
 
 BuiltinGinWildcardPattern::BuiltinGinWildcardPattern(const Slice& pattern) {
@@ -83,6 +87,48 @@ bool BuiltinGinWildcardPattern::matches(const Slice& term) const {
         last_pos += keyword.get_size();
     }
     return true;
+}
+
+namespace {
+
+// The bytes of the UTF-8 character that starts with |lead|; a stray continuation byte counts as one.
+size_t utf8_char_size(uint8_t lead) {
+    if (lead < 0xC0) return 1;
+    if (lead < 0xE0) return 2;
+    if (lead < 0xF0) return 3;
+    return 4;
+}
+
+} // namespace
+
+bool builtin_gin_single_char_match(const Slice& term, const Slice& pattern) {
+    size_t t = 0;
+    size_t p = 0;
+    size_t star_p = std::string::npos;
+    size_t star_t = 0;
+    while (t < term.size) {
+        if (p < pattern.size && pattern[p] == '_') {
+            t += std::min(utf8_char_size(static_cast<uint8_t>(term[t])), term.size - t);
+            ++p;
+        } else if (p < pattern.size && pattern[p] == '%') {
+            star_p = p++;
+            star_t = t;
+        } else if (p < pattern.size && pattern[p] == term[t]) {
+            ++t;
+            ++p;
+        } else if (star_p != std::string::npos) {
+            // Let the last '%' take one more character and retry the rest of the pattern after it.
+            star_t += std::min(utf8_char_size(static_cast<uint8_t>(term[star_t])), term.size - star_t);
+            t = star_t;
+            p = star_p + 1;
+        } else {
+            return false;
+        }
+    }
+    while (p < pattern.size && pattern[p] == '%') {
+        ++p;
+    }
+    return p == pattern.size;
 }
 
 } // namespace starrocks

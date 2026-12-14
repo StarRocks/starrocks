@@ -101,6 +101,9 @@ const std::vector<std::string> kQueries = {
         "f%x",
         "a_c",
         "a?c",
+        "a_?",
+        "_bc",
+        "%_c",
         "abc%",
         "a%c",
         "%c",
@@ -339,6 +342,11 @@ TEST_F(GinRowMatcherTest, explicit_semantics) {
     EXPECT_FALSE(match(TExprOpcode::MATCH, "quick%fox", "The Quick FOX"));
     EXPECT_TRUE(match(TExprOpcode::MATCH, "%", "!!"));
     EXPECT_FALSE(match(TExprOpcode::MATCH, "%%", "!!"));
+    // On an english index '_' is one character, and an english term never holds '_' itself.
+    EXPECT_TRUE(match(TExprOpcode::MATCH, "c_che", "cache hit"));
+    EXPECT_FALSE(match(TExprOpcode::MATCH, "c_che", "cche"));
+    EXPECT_TRUE(match(TExprOpcode::MATCH, "%_ache", "nocache"));
+    EXPECT_FALSE(match(TExprOpcode::MATCH, "snake_case", "snake_case"));
     // An empty query matches nothing.
     EXPECT_FALSE(match(TExprOpcode::MATCH, "", "The Quick FOX"));
 }
