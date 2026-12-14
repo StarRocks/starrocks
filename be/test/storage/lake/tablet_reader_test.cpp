@@ -2484,51 +2484,6 @@ TEST_F(LakeTabletReaderSpit, test_prepared_physical_split_gate_off) {
     reader->close();
 }
 
-// Gate on, but the segments average fewer coarse rows than one split: per-segment prepared seeds would only add
-// morsels, so the tablet takes the CLASSIC split and reports it in lake_prepared_split_classic_tablets.
-TEST_F(LakeTabletReaderSpit, test_prepared_physical_split_falls_back_to_classic_on_small_segments) {
-    std::vector<int> keys{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22};
-    std::vector<int> vals{2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44};
-    VersionedTablet tablet(_tablet_mgr.get(), _tablet_metadata);
-    const int rows_per_segment = build_split_test_tablet(tablet, _schema, _tablet_metadata, keys, vals);
-    _tablet_metadata->set_version(2);
-    CHECK_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
-
-    TInternalScanRange internal_scan_range;
-    internal_scan_range.__set_tablet_id(_tablet_metadata->id());
-    internal_scan_range.__set_version(std::to_string(_tablet_metadata->version()));
-    TScanRange scan_range;
-    scan_range.__set_internal_scan_range(internal_scan_range);
-
-    auto open_and_check = [&](int64_t splitted_scan_rows, bool expect_prepared) {
-        auto reader = std::make_shared<TabletReader>(_tablet_mgr.get(), _tablet_metadata, *_schema,
-                                                     /*need_split=*/true, /*could_split_physically=*/true);
-        auto params = generate_tablet_reader_params(&scan_range);
-        params.enable_prepared_physical_split_scan = true;
-        params.splitted_scan_rows = splitted_scan_rows;
-        ASSERT_OK(reader->prepare());
-        ASSERT_OK(reader->open(params));
-
-        std::vector<pipeline::ScanSplitContextPtr> split_tasks;
-        reader->get_split_tasks(&split_tasks);
-        ASSERT_GT(split_tasks.size(), 0);
-        for (auto& task : split_tasks) {
-            auto* ctx = dynamic_cast<pipeline::LakeSplitContext*>(task.get());
-            ASSERT_NE(nullptr, ctx);
-            EXPECT_EQ(expect_prepared, ctx->is_prepared_physical_split());
-        }
-        EXPECT_EQ(expect_prepared ? 0 : 1, reader->stats().lake_prepared_split_classic_tablets);
-        EXPECT_EQ(expect_prepared ? 1 : 0, reader->stats().lake_prepared_rowsets);
-        reader->close();
-    };
-
-    // 4 segments of 22 rows: a split of 22 rows still gives every segment a full split -> prepared.
-    open_and_check(rows_per_segment, /*expect_prepared=*/true);
-    // A split of 30 rows exceeds what a segment holds on average (the tablet still has more than 1.5 splits,
-    // so it is split at all) -> CLASSIC.
-    open_and_check(30, /*expect_prepared=*/false);
-}
-
 // End-to-end correctness contract: the INITIAL_COARSE seed children (which read their coarse range
 // and refine) plus the REFINED children they append must together reproduce EXACTLY the full-scan
 // result -- no missing rows, no duplicates. This drives refine_initial_coarse_split_and_append_refined_tasks,

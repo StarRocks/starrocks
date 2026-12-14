@@ -1139,9 +1139,7 @@ Status TabletReader::open(const TabletReaderParams& read_params) {
         RETURN_IF_ERROR(init_rowset_read_options_for_split(read_params, &split_read_options, &split_io_opts));
         const PredicateTree* prune_tree = SegmentMetadataFilter::filter_tree(split_read_options);
 
-        bool use_prepared_split = false;
         if (_could_split_physically && read_params.enable_prepared_physical_split_scan) {
-            use_prepared_split = true;
             auto prepared_tablet_read_state = std::make_shared<PreparedTabletReadState>();
             OlapReaderStatistics prepare_stats;
             {
@@ -1151,21 +1149,15 @@ Status TabletReader::open(const TabletReaderParams& read_params) {
                 RETURN_IF_ERROR(build_prepared_tablet_read_state(read_params, prepared_tablet_read_state.get(),
                                                                  &prepare_stats, prune_tree));
                 RETURN_IF_ERROR(build_initial_coarse_split_tasks(read_params, split_read_options, split_io_opts,
-                                                                 prepared_tablet_read_state, &prepare_stats,
-                                                                 &use_prepared_split));
+                                                                 prepared_tablet_read_state, &prepare_stats));
             }
-            if (use_prepared_split) {
-                if (_split_tasks.empty()) {
-                    _need_split = false;
-                    return init_collector(read_params);
-                }
-                // A prepared split reads only its own segment, so no split reports the segments the plan did not
-                // open.
-                count_metadata_filtered_segments(*prepared_tablet_read_state, prune_tree);
-                return Status::OK();
+            if (_split_tasks.empty()) {
+                _need_split = false;
+                return init_collector(read_params);
             }
-            // Fall through to the CLASSIC split below.
-            _stats.lake_prepared_split_classic_tablets++;
+            // A prepared split reads only its own segment, so no split reports the segments the plan did not open.
+            count_metadata_filtered_segments(*prepared_tablet_read_state, prune_tree);
+            return Status::OK();
         }
 
         // lake_scan_parallel_segment_open: open the segments of every rowset at once before the splitter loads
@@ -1701,7 +1693,7 @@ Status TabletReader::build_initial_coarse_split_tasks(const TabletReaderParams& 
                                                       const RowsetReadOptions& rowset_read_options,
                                                       const LakeIOOptions& lake_io_opts,
                                                       const PreparedTabletReadStatePtr& prepared_tablet_read_state,
-                                                      OlapReaderStatistics* prepare_stats, bool* use_prepared_split) {
+                                                      OlapReaderStatistics* prepare_stats) {
     if (prepared_tablet_read_state == nullptr) {
         return Status::InvalidArgument("prepared tablet read state is null");
     }
@@ -1712,14 +1704,8 @@ Status TabletReader::build_initial_coarse_split_tasks(const TabletReaderParams& 
 
     warm_index_pages(prepared_tablet_read_state.get(), params, rowset_read_options, lake_io_opts);
 
-    struct CoarseSegment {
-        size_t rowset_idx;
-        size_t segment_idx;
-        SparseRange<> scan_range;
-    };
-    std::vector<CoarseSegment> coarse_segments;
-    size_t coarse_rows = 0;
-    int64_t num_rowsets = 0;
+    _split_tasks.clear();
+    const auto split_rows = rows_per_split(params);
     // Rows of the segments their zone maps exclude, which no split reports.
     int64_t zone_map_filtered_rows = 0;
     for (size_t rowset_idx = 0; rowset_idx < prepared_tablet_read_state->rowsets.size(); ++rowset_idx) {
@@ -1732,7 +1718,7 @@ Status TabletReader::build_initial_coarse_split_tasks(const TabletReaderParams& 
         if (segments.size() != segment_states.size()) {
             return Status::InvalidArgument("prepared tablet read state has inconsistent segment state");
         }
-        num_rowsets++;
+        _stats.lake_prepared_rowsets++;
         ASSIGN_OR_RETURN(auto shared_segment_range, rowset->get_seek_range());
 
         for (size_t segment_idx = 0; segment_idx < segments.size(); ++segment_idx) {
@@ -1742,6 +1728,7 @@ Status TabletReader::build_initial_coarse_split_tasks(const TabletReaderParams& 
             if (segment == nullptr || segment->num_rows() == 0) {
                 continue;
             }
+            const auto& segment_state = segment_states[segment_idx];
             const auto delete_predicates =
                     rowset_read_options.delete_predicates != nullptr
                             ? rowset_read_options.delete_predicates->get_predicates(rowset->index())
@@ -1760,45 +1747,23 @@ Status TabletReader::build_initial_coarse_split_tasks(const TabletReaderParams& 
             if (coarse_scan_range.span_size() == 0) {
                 continue;
             }
-            coarse_rows += coarse_scan_range.span_size();
-            coarse_segments.push_back({rowset_idx, segment_idx, std::move(coarse_scan_range)});
+            init_coarse_split_allocation_state(segment_state, coarse_scan_range);
+
+            RowidRangeOptionPtr seed_rowid_range;
+            if (!allocate_initial_coarse_split(segment_state, rowset.get(), segment.get(), split_rows,
+                                               &seed_rowid_range)) {
+                continue;
+            }
+
+            auto ctx = std::make_unique<pipeline::LakeSplitContext>();
+            ctx->rowid_range = std::move(seed_rowid_range);
+            ctx->rowid_range_source = pipeline::LakeSplitContext::RowidRangeSource::INITIAL_COARSE;
+            ctx->prepared_tablet_read_state = prepared_tablet_read_state;
+            ctx->prepared_segment_read_state = segment_state;
+            ctx->rowset_index = rowset_idx;
+            ctx->segment_index = segment_idx;
+            _split_tasks.emplace_back(std::move(ctx));
         }
-    }
-
-    _split_tasks.clear();
-    const auto split_rows = rows_per_split(params);
-    // Every segment the scan reaches gets at least one morsel of its own, and each morsel costs a reader open and a
-    // segment iterator. When the segments average less than one split of rows, that per-segment floor multiplies the
-    // morsels of the CLASSIC split, which cuts the same rows across segments, without making the scan any more
-    // parallel: a short query on a hot tablet then loses throughput under concurrency. Leave such a tablet to the
-    // CLASSIC split, whose read counts the zone-map filtered rows itself.
-    *use_prepared_split = coarse_rows >= coarse_segments.size() * static_cast<size_t>(split_rows);
-    if (!*use_prepared_split) {
-        return Status::OK();
-    }
-    _stats.lake_prepared_rowsets += num_rowsets;
-
-    for (auto& coarse_segment : coarse_segments) {
-        const auto rowset_idx = coarse_segment.rowset_idx;
-        const auto segment_idx = coarse_segment.segment_idx;
-        const auto& rowset = prepared_tablet_read_state->rowsets[rowset_idx];
-        const auto& segment = prepared_tablet_read_state->rowset_segments[rowset_idx][segment_idx];
-        const auto& segment_state = prepared_tablet_read_state->rowset_prepared_states[rowset_idx][segment_idx];
-        init_coarse_split_allocation_state(segment_state, coarse_segment.scan_range);
-
-        RowidRangeOptionPtr seed_rowid_range;
-        if (!allocate_initial_coarse_split(segment_state, rowset.get(), segment.get(), split_rows, &seed_rowid_range)) {
-            continue;
-        }
-
-        auto ctx = std::make_unique<pipeline::LakeSplitContext>();
-        ctx->rowid_range = std::move(seed_rowid_range);
-        ctx->rowid_range_source = pipeline::LakeSplitContext::RowidRangeSource::INITIAL_COARSE;
-        ctx->prepared_tablet_read_state = prepared_tablet_read_state;
-        ctx->prepared_segment_read_state = segment_state;
-        ctx->rowset_index = rowset_idx;
-        ctx->segment_index = segment_idx;
-        _split_tasks.emplace_back(std::move(ctx));
     }
     // With no split, the caller reads the tablet unsplit, and that read counts these rows.
     if (!_split_tasks.empty()) {

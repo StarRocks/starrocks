@@ -293,7 +293,6 @@ private:
     RuntimeProfile::Counter* _read_pk_index_timer = nullptr;
     RuntimeProfile::Counter* _lake_prepared_rowsets_counter = nullptr;
     RuntimeProfile::Counter* _lake_prepared_segments_counter = nullptr;
-    RuntimeProfile::Counter* _lake_prepared_split_classic_tablets_counter = nullptr;
     RuntimeProfile::Counter* _lake_prepared_scan_rows_counter = nullptr;
     RuntimeProfile::Counter* _lake_prepared_scan_ranges_counter = nullptr;
     RuntimeProfile::Counter* _lake_prerefinement_coarse_counter = nullptr;
