@@ -514,6 +514,32 @@ public class InsertPlanTest extends PlanTestBase {
                 "Column has no default value, column=required_v.", error.getMessage());
     }
 
+    @Test
+    public void testInsertIntegerLiteralOutOfColumnRange() throws Exception {
+        starRocksAssert.withTable("""
+                CREATE TABLE insert_int_literal_range (id BIGINT, ti TINYINT, si SMALLINT, i INT)
+                DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+                PROPERTIES ("replication_num" = "1")
+                """);
+        String plan = getInsertExecPlan("insert into insert_int_literal_range values " +
+                "(1, 127, 32767, 2147483647), (2, -128, -32768, -2147483648)");
+        assertContains(plan, "1 | 127 | 32767 | 2147483647", "2 | -128 | -32768 | -2147483648");
+        assertNotContains(plan, "CAST(");
+
+        String[][] outOfRange = {
+                {"ti", "128", "TINYINT"}, {"ti", "-129", "TINYINT"},
+                {"si", "32768", "SMALLINT"}, {"si", "-32769", "SMALLINT"},
+                {"i", "2147483648", "INT"}, {"i", "-2147483649", "INT"},
+                {"i", "11000000000", "INT"}, {"i", "1900000000000000000", "INT"},
+        };
+        for (String[] c : outOfRange) {
+            String sql = "insert into insert_int_literal_range (id, " + c[0] + ") values (1, 1), (2, " + c[1] + ")";
+            SemanticException error = Assertions.assertThrows(SemanticException.class,
+                    () -> getInsertExecPlan(sql), sql);
+            assertContains(error.getMessage(), "Number out of range[" + c[1] + "]. type: " + c[2]);
+        }
+    }
+
     public static DataSink getDataSink(String originStmt) throws Exception {
         connectContext.setQueryId(UUIDUtil.genUUID());
         connectContext.setExecutionId(UUIDUtil.toTUniqueId(connectContext.getQueryId()));

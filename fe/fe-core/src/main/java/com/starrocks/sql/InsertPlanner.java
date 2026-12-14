@@ -84,6 +84,7 @@ import com.starrocks.sql.ast.expression.CastExpr;
 import com.starrocks.sql.ast.expression.DefaultValueExpr;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.ExprUtils;
+import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.NullLiteral;
 import com.starrocks.sql.ast.expression.SlotRef;
@@ -936,10 +937,23 @@ public class InsertPlanner {
                                 IcebergApiConverter.resolveInsertDefaultValue(targetTable, targetColumn, session));
                     }
                 }
-                row.set(valueIdx, TypeManager.addCastExpr(value, targetColumn.getType()));
+                row.set(valueIdx, castLiteralToColumnType(value, targetColumn.getType()));
             }
             fields.getFieldByIndex(valueIdx).setType(targetColumn.getType());
         }
+    }
+
+    private static Expr castLiteralToColumnType(Expr value, Type targetType) {
+        // A narrowing cast of an integer literal would otherwise become a runtime CAST that silently yields NULL
+        // on overflow, so validate the value against the column type here, as is already done for LARGEINT literals.
+        if (value instanceof IntLiteral intLiteral && targetType.isFixedPointType() && !targetType.isLargeint()) {
+            try {
+                return new IntLiteral(intLiteral.getLongValue(), targetType);
+            } catch (ArithmeticException e) {
+                throw new SemanticException(e.getMessage());
+            }
+        }
+        return TypeManager.addCastExpr(value, targetType);
     }
 
     private OptExprBuilder fillDefaultValue(LogicalPlan logicalPlan, ColumnRefFactory columnRefFactory,
