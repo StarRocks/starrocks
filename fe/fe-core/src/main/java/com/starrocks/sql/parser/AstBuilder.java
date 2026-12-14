@@ -612,9 +612,7 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
 
     private List<Parameter> parameters;
 
-    private ParseTree parameterRoot;
-
-    private Map<StarRocksParser.ParameterContext, Parameter> parametersByContext;
+    private Map<StarRocksParser.ParameterContext, Parameter> parametersByContext = Collections.emptyMap();
 
     private static final BigInteger LONG_MAX = new BigInteger("9223372036854775807"); // 2^63 - 1
 
@@ -691,8 +689,7 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
 
     private void resetParameters() {
         parameters = null;
-        parameterRoot = null;
-        parametersByContext = null;
+        parametersByContext = Collections.emptyMap();
     }
 
     @Override
@@ -9862,18 +9859,21 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
 
     @Override
     public ParseNode visitParameter(com.starrocks.sql.parser.StarRocksParser.ParameterContext ctx) {
+        // Walking to the root for every placeholder is quadratic for a long chain of AND or OR.
+        Parameter parameter = parametersByContext.get(ctx);
+        if (parameter != null) {
+            return parameter;
+        }
+
         ParseTree root = ctx;
-        while (root.getParent() != null && !(root instanceof StarRocksParser.SingleStatementContext)) {
+        while (!(root instanceof StarRocksParser.SingleStatementContext) && root.getParent() != null) {
             root = root.getParent();
         }
-        if (parameterRoot != root) {
-            initializeParameters(root);
-        }
+        initializeParameters(root);
         return parametersByContext.get(ctx);
     }
 
     private void initializeParameters(ParseTree root) {
-        parameterRoot = root;
         parameters = new ArrayList<>();
         parametersByContext = new IdentityHashMap<>();
         // Parse-tree children follow source order, unlike clause visits in the AST builder.

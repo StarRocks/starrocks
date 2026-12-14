@@ -26,6 +26,7 @@ import com.starrocks.sql.ast.expression.Parameter;
 import com.starrocks.sql.ast.expression.StringLiteral;
 import org.antlr.v4.runtime.CharStreams;
 import org.antlr.v4.runtime.CommonTokenStream;
+import org.antlr.v4.runtime.ParserRuleContext;
 import org.junit.jupiter.api.Test;
 
 import java.util.IdentityHashMap;
@@ -37,6 +38,26 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
 class PreparedParameterParserTest {
+    @Test
+    void testRegisteredParameterSkipsParentTraversal() {
+        ParserRuleContext root = new ParserRuleContext();
+        StarRocksParser.LiteralExpressionContext literal = new StarRocksParser.LiteralExpressionContext(root, -1);
+        StarRocksParser.ParameterContext first = new StarRocksParser.ParameterContext(literal);
+        StarRocksParser.ParameterContext second = new StarRocksParser.ParameterContext(literal) {
+            @Override
+            public ParserRuleContext getParent() {
+                throw new AssertionError("A registered parameter should not walk back to the root");
+            }
+        };
+        root.addChild(first);
+        root.addChild(second);
+        AstBuilder builder = new AstBuilder(SqlModeHelper.MODE_DEFAULT, GlobalVariable.enableTableNameCaseInsensitive,
+                new IdentityHashMap<>());
+
+        builder.visitParameter(first);
+        assertSame(builder.getParameters().get(1), builder.visitParameter(second));
+    }
+
     @Test
     void testParameterSlotsResetBetweenStatementsAndPreservePositions() {
         String sql = "select ?\nfrom t where c0 = ?\norder by concat(c0, ?); select 1; select ?";
