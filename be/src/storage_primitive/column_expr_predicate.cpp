@@ -37,7 +37,10 @@ std::optional<InvertedIndexQueryType> choose_inverted_index_query_type(bool vali
     if (valid_like && pattern.find('_') != std::string_view::npos) {
         return std::nullopt;
     }
-    bool has_wildcard = pattern.find('%') != std::string_view::npos;
+    // A MATCH pattern with '_' goes to the wildcard lookup, which reads '_' as one character on an english index
+    // (whose tokens never hold '_') and as itself on the others.
+    bool has_wildcard =
+            pattern.find('%') != std::string_view::npos || (valid_match && pattern.find('_') != std::string_view::npos);
     return has_wildcard ? InvertedIndexQueryType::MATCH_WILDCARD_QUERY : InvertedIndexQueryType::EQUAL_QUERY;
 }
 

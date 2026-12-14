@@ -425,6 +425,104 @@ TEST_F(BuiltinInvertedIndexTest, test_get_next_prefix) {
     ASSERT_EQ("", get_next_prefix(Slice("")));
 }
 
+// On an english index '_' in a wildcard pattern matches exactly one character; elsewhere it is itself.
+TEST_F(BuiltinInvertedIndexTest, test_single_char_wildcard_query) {
+    std::vector<std::unique_ptr<RandomAccessFile>> files;
+    auto open_index = [&](const std::string& parser, int gram_num, const std::vector<std::string>& values,
+                          const std::string& name, InvertedIndexIterator** iter,
+                          std::unique_ptr<InvertedReader>* reader) {
+        std::vector<Slice> slices;
+        for (const auto& v : values) {
+            slices.emplace_back(v.data(), v.size());
+        }
+        TabletIndex tablet_index;
+        tablet_index.add_index_properties(INVERTED_INDEX_PARSER_KEY, parser);
+        if (gram_num > 0) {
+            tablet_index.add_index_properties(INVERTED_INDEX_DICT_GRAM_NUM_KEY, std::to_string(gram_num));
+        }
+        TypeInfoPtr type_info = get_type_info(TYPE_VARCHAR);
+        std::string file_name = kTestDir + "/" + name;
+        ColumnMetaPB meta;
+        {
+            ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(file_name));
+            std::unique_ptr<InvertedWriter> writer;
+            ASSERT_OK(BuiltinInvertedWriter::create(type_info, &tablet_index, &writer));
+            ASSERT_OK(writer->init());
+            writer->add_values(slices.data(), slices.size());
+            writer->add_nulls(0);
+            ASSERT_OK(writer->finish(wfile.get(), &meta));
+            ASSERT_TRUE(wfile->close().ok());
+        }
+        ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(file_name));
+        files.emplace_back(std::move(rfile));
+        _opts.read_file = files.back().get();
+        _opts.segment_rows = slices.size();
+        auto tablet_index_sp = std::make_shared<TabletIndex>(tablet_index);
+        ASSERT_OK(BuiltinInvertedReader::create(tablet_index_sp, TYPE_VARCHAR, reader));
+        BuiltinInvertedIndexPB builtin_meta_copy = meta.indexes(0).builtin_inverted_index();
+        ASSERT_OK((*reader)->load(_opts, &builtin_meta_copy));
+        ASSERT_OK((*reader)->new_iterator(tablet_index_sp, iter, _opts));
+    };
+    auto rows = [](InvertedIndexIterator* iter, const char* pattern) {
+        roaring::Roaring bitmap;
+        Slice query(pattern);
+        CHECK(iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_WILDCARD_QUERY, &bitmap).ok());
+        return bitmap;
+    };
+
+    // Without an ngram dictionary every term in range is matched; with one, the literal fragments narrow the terms
+    // first. Each pattern runs twice to read the fragment terms cached by the first run.
+    for (int gram_num : {0, 2}) {
+        SCOPED_TRACE(gram_num);
+        // Rows: 0 "cache hit", 1 "caache", 2 "cche", 3 "c4che miss", 4 "niche cache", 5 "nocache".
+        InvertedIndexIterator* iter = nullptr;
+        std::unique_ptr<InvertedReader> reader;
+        open_index(INVERTED_INDEX_PARSER_ENGLISH, gram_num,
+                   {"cache hit", "caache", "cche", "c4che miss", "niche cache", "nocache"},
+                   "single_char_english_" + std::to_string(gram_num), &iter, &reader);
+        ASSERT_NE(nullptr, iter);
+        EXPECT_EQ(roaring::Roaring({0, 3, 4}), rows(iter, "c_che"));
+        EXPECT_EQ(roaring::Roaring({1}), rows(iter, "c__che"));
+        EXPECT_EQ(roaring::Roaring({0, 1, 2, 3, 4, 5}), rows(iter, "%che"));
+        EXPECT_EQ(roaring::Roaring({0, 1, 4, 5}), rows(iter, "%_ache"));
+        EXPECT_EQ(roaring::Roaring({0, 4}), rows(iter, "_ache"));
+        EXPECT_EQ(roaring::Roaring({0}), rows(iter, "%i_"));
+        EXPECT_EQ(roaring::Roaring({2}), rows(iter, "c_he"));
+        EXPECT_EQ(roaring::Roaring({0, 4}), rows(iter, "_a_he"));
+        EXPECT_TRUE(rows(iter, "c_hit").isEmpty());
+        EXPECT_TRUE(rows(iter, "_xyz").isEmpty());
+        // Again, now from the fragment terms cached by the iterator.
+        EXPECT_EQ(roaring::Roaring({0, 3, 4}), rows(iter, "c_che"));
+        EXPECT_EQ(roaring::Roaring({0, 1, 4, 5}), rows(iter, "%_ache"));
+        EXPECT_TRUE(rows(iter, "_xyz").isEmpty());
+        delete iter;
+    }
+    for (int gram_num : {0, 2}) {
+        SCOPED_TRACE(gram_num);
+        // No value holds a token, so the dictionary has no terms: a '_' pattern finds no row and no error.
+        InvertedIndexIterator* iter = nullptr;
+        std::unique_ptr<InvertedReader> reader;
+        open_index(INVERTED_INDEX_PARSER_ENGLISH, gram_num, {"", "!!", "- -"},
+                   "single_char_empty_dict_" + std::to_string(gram_num), &iter, &reader);
+        ASSERT_NE(nullptr, iter);
+        EXPECT_TRUE(rows(iter, "_").isEmpty());
+        EXPECT_TRUE(rows(iter, "%_").isEmpty());
+        EXPECT_TRUE(rows(iter, "a_c").isEmpty());
+        delete iter;
+    }
+    {
+        // Untokenized values may hold '_': it matches only itself.
+        InvertedIndexIterator* iter = nullptr;
+        std::unique_ptr<InvertedReader> reader;
+        open_index(INVERTED_INDEX_PARSER_NONE, 0, {"a_b", "axb", "a_bc"}, "single_char_none", &iter, &reader);
+        ASSERT_NE(nullptr, iter);
+        EXPECT_EQ(roaring::Roaring({0}), rows(iter, "a_b"));
+        EXPECT_EQ(roaring::Roaring({0, 2}), rows(iter, "a_b%"));
+        EXPECT_TRUE(rows(iter, "a_").isEmpty());
+        delete iter;
+    }
+}
+
 // Test wildcard query with various prefixes to verify range calculation and truncation
 TEST_F(BuiltinInvertedIndexTest, test_prefix_overflow_query) {
     std::vector<std::string> values = {
