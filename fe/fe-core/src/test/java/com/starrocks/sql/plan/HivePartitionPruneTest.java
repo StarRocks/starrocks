@@ -14,14 +14,29 @@
 
 package com.starrocks.sql.plan;
 
+import com.starrocks.catalog.Column;
+import com.starrocks.catalog.PartitionKey;
 import com.starrocks.common.DdlException;
 import com.starrocks.planner.HdfsScanNode;
 import com.starrocks.planner.ScanNode;
+import com.starrocks.server.MetadataMgr;
+import com.starrocks.sql.optimizer.OptExpression;
+import com.starrocks.sql.optimizer.OptimizerContext;
+import com.starrocks.sql.optimizer.Utils;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalHiveScanOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
+import com.starrocks.sql.optimizer.statistics.Statistics;
+import mockit.Mock;
+import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 
 public class HivePartitionPruneTest extends ConnectorPlanTestBase {
     @BeforeEach
@@ -31,6 +46,121 @@ public class HivePartitionPruneTest extends ConnectorPlanTestBase {
             connectContext.changeCatalogDb("hive0.partitioned_db");
         } catch (DdlException e) {
             throw new RuntimeException(e);
+        }
+    }
+
+    // The metastore statistics as HiveMetadata computes them: counted on the partition keys passed in (rowsPerKey each).
+    private static void mockStatisticsPerPartitionKey(double rowsPerKey) {
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public Statistics getTableStatistics(OptimizerContext session, String catalogName,
+                                                 com.starrocks.catalog.Table table,
+                                                 Map<ColumnRefOperator, Column> columns,
+                                                 List<PartitionKey> partitionKeys, ScalarOperator predicate) {
+                Statistics.Builder builder = Statistics.builder()
+                        .setOutputRowCount(rowsPerKey * partitionKeys.size())
+                        .setStatsSource(Statistics.StatsSource.TABLE_METADATA);
+                // the partition column's range is the table's, its NDV the keys'; every column is known, so a row count
+                // estimate caps the NDV
+                columns.keySet().forEach(column -> builder.addColumnStatistic(column,
+                        column.getName().equals("o_orderdate")
+                                ? new ColumnStatistic(DATE_MIN, DATE_MAX, 0, 4, partitionKeys.size())
+                                : new ColumnStatistic(1, 1000000, 0, 8, 1000)));
+                return builder.build();
+            }
+        };
+    }
+
+    private static final double DATE_MIN = Utils.getLongFromDateTime(LocalDateTime.of(1992, 1, 1, 0, 0));
+    private static final double DATE_MAX = Utils.getLongFromDateTime(LocalDateTime.of(1998, 8, 2, 0, 0));
+
+    private ColumnStatistic orderDateStatistic(String sql) throws Exception {
+        OptExpression scan = hiveScanExpression(getExecPlan(sql).getPhysicalPlan());
+        Assertions.assertNotNull(scan, sql);
+        ColumnRefOperator orderDate = ((PhysicalHiveScanOperator) scan.getOp()).getColRefToColumnMetaMap().keySet()
+                .stream().filter(ref -> ref.getName().equals("o_orderdate")).findFirst().orElseThrow();
+        return scan.getStatistics().getColumnStatistic(orderDate);
+    }
+
+    private static OptExpression hiveScanExpression(OptExpression expression) {
+        if (expression.getOp() instanceof PhysicalHiveScanOperator) {
+            return expression;
+        }
+        for (OptExpression input : expression.getInputs()) {
+            OptExpression scan = hiveScanExpression(input);
+            if (scan != null) {
+                return scan;
+            }
+        }
+        return null;
+    }
+
+    private static PhysicalHiveScanOperator hiveScan(OptExpression expression, double[] rowCount) {
+        if (expression.getOp() instanceof PhysicalHiveScanOperator scan) {
+            rowCount[0] = expression.getStatistics().getOutputRowCount();
+            return scan;
+        }
+        for (OptExpression input : expression.getInputs()) {
+            PhysicalHiveScanOperator scan = hiveScan(input, rowCount);
+            if (scan != null) {
+                return scan;
+            }
+        }
+        return null;
+    }
+
+    private double scanRowCount(String sql, int selectedPartitions) throws Exception {
+        double[] rowCount = new double[1];
+        PhysicalHiveScanOperator scan = hiveScan(getExecPlan(sql).getPhysicalPlan(), rowCount);
+        Assertions.assertNotNull(scan, sql);
+        Assertions.assertEquals(selectedPartitions, scan.getScanOperatorPredicates().getSelectedPartitionIds().size(),
+                sql);
+        return rowCount[0];
+    }
+
+    @Test
+    public void testPreimageKeepsPartitionColumnStatistics() throws Exception {
+        // one row per partition: an OR of two months estimated over the table's whole range of dates would keep about
+        // 62 * 62 / 2400 rows and cap the NDV with that
+        mockStatisticsPerPartitionKey(1);
+        ColumnStatistic months = orderDateStatistic("select * from orders "
+                + "where date_trunc('month', o_orderdate) in ('1992-01-01', '1993-03-01')");
+        Assertions.assertEquals(62, months.getDistinctValuesCount(), 1e-6);
+        // a single range narrows the column's min/max and keeps the NDV of the kept keys
+        ColumnStatistic january = orderDateStatistic("select * from orders "
+                + "where date_trunc('month', o_orderdate) = '1992-01-01'");
+        Assertions.assertEquals(31, january.getDistinctValuesCount(), 1e-6);
+        Assertions.assertTrue(january.getMaxValue() <= Utils.getLongFromDateTime(LocalDateTime.of(1992, 2, 1, 0, 0)),
+                january.toString());
+    }
+
+    @Test
+    public void testFunctionPredicatePrunedByPreimageIsNotEstimatedAgain() throws Exception {
+        mockStatisticsPerPartitionKey(1000);
+        // the OR of the two month ranges keeps their 62 days: the row count of those partitions is the scan's
+        Assertions.assertEquals(62000, scanRowCount("select * from orders "
+                + "where date_trunc('month', o_orderdate) in ('1992-01-01', '1993-03-01')", 62), 1e-6);
+        // a single range, as an equality
+        Assertions.assertEquals(31000, scanRowCount("select * from orders "
+                + "where date_trunc('month', o_orderdate) = '1992-01-01'", 31), 1e-6);
+        // a function the pruner also folds exactly on the partition values: applied once, not twice
+        double year = scanRowCount("select * from orders where year(o_orderdate) = 1992", 366);
+        Assertions.assertEquals(366000, year, 1e-6);
+        // the rest of the predicate is still estimated
+        Assertions.assertTrue(scanRowCount("select * from orders where date_trunc('month', o_orderdate) "
+                + "in ('1992-01-01', '1993-03-01') and o_custkey = 1", 62) < 62000);
+
+        // with function pruning off the preimage prunes nothing, and the function keeps its selectivity
+        connectContext.getSessionVariable().setEnableHiveFunctionPredicatePruning(false);
+        try {
+            String sql = "select * from orders where date_trunc('month', o_orderdate) = '1992-01-01'";
+            double[] rowCount = new double[1];
+            PhysicalHiveScanOperator scan = hiveScan(getExecPlan(sql).getPhysicalPlan(), rowCount);
+            Assertions.assertNotNull(scan);
+            Assertions.assertTrue(rowCount[0] < 1000.0 * scan.getScanOperatorPredicates().getSelectedPartitionIds().size(),
+                    String.valueOf(rowCount[0]));
+        } finally {
+            connectContext.getSessionVariable().setEnableHiveFunctionPredicatePruning(true);
         }
     }
 
