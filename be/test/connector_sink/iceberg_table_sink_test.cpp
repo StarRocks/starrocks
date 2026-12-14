@@ -1129,7 +1129,8 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta) {
     auto invalid_exprs = exprs;
     invalid_exprs.back() = make_slot_ref_expr(input_op_code_slot_id);
     IcebergTableSink invalid_sink(&_pool, invalid_exprs);
-    const auto status = decompose_iceberg_table_sink_to_pipeline(invalid_sink, prev_operators, data_sink, context.get());
+    const auto status =
+            decompose_iceberg_table_sink_to_pipeline(invalid_sink, prev_operators, data_sink, context.get());
     ASSERT_FALSE(status.ok());
     EXPECT_THAT(std::string(status.message()), testing::HasSubstr("row delta op column expression must be TINYINT"));
 
