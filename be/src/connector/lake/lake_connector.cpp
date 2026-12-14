@@ -2347,15 +2347,29 @@ StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
     if (!force_split && num_total_scan_ranges >= pipeline_dop && !_enable_lake_prepared_physical_split_scan) {
         return false;
     }
-    // With the count gate met, the metadata reads below only serve the skew check. Screen with the planner's
-    // tablet row counts first: when they show no skewed big tablet, skip the reads, which run serially here
-    // and cost one remote GET per tablet on a cold node.
+    // With the count gate met, only a skewed big tablet can justify a split. The skew check is best effort, so it
+    // uses the planner's tablet row counts and reads no tablet metadata, which here would run serially and cost one
+    // remote GET per tablet on a cold node. A planner count can lag the queried version (FE refreshes it on a first
+    // load, a range-distributed publish and the periodic tablet statistics), and a missing one counts as an empty
+    // tablet: a stale count can only miss or add the split of a big tablet, never change the rows read.
     if (!force_split && num_total_scan_ranges >= pipeline_dop) {
-        ASSIGN_OR_RETURN(bool may_have_skew,
-                         _may_have_skewed_big_tablet_by_planner_row_counts(scan_ranges, pipeline_dop));
-        if (!may_have_skew) {
+        int64_t num_table_rows = 0;
+        int64_t max_tablet_rows = 0;
+        for (const auto& tablet_scan_range : scan_ranges) {
+            const auto& internal_scan_range = tablet_scan_range.scan_range.internal_scan_range;
+            const int64_t tablet_rows =
+                    internal_scan_range.__isset.row_count ? std::max<int64_t>(0, internal_scan_range.row_count) : 0;
+            num_table_rows += tablet_rows;
+            max_tablet_rows = std::max(max_tablet_rows, tablet_rows);
+        }
+        ASSIGN_OR_RETURN(*splitted_scan_rows, _compute_splitted_scan_rows());
+        if (!_has_skewed_big_tablet(num_table_rows, max_tablet_rows, scan_ranges.size(), pipeline_dop,
+                                    *splitted_scan_rows)) {
             return false;
         }
+        // A skewed big tablet justifies the split on its own, whatever the row-sum-based scan_parallelism.
+        *scan_parallelism = num_table_rows / *splitted_scan_rows;
+        return true;
     }
 
     int64_t num_table_rows = 0;
@@ -2419,25 +2433,6 @@ bool LakeDataSourceProvider::_has_skewed_big_tablet(int64_t num_table_rows, int6
     return _enable_lake_prepared_physical_split_scan &&
            max_tablet_rows >= splitted_scan_rows * config::lake_tablet_rows_splitted_ratio &&
            max_tablet_rows > ideal_share_rows * _runtime_state->lake_tablet_internal_parallel_skew_split_ratio();
-}
-
-StatusOr<bool> LakeDataSourceProvider::_may_have_skewed_big_tablet_by_planner_row_counts(
-        const std::vector<TScanRangeParams>& scan_ranges, int32_t pipeline_dop) const {
-    int64_t num_table_rows = 0;
-    int64_t max_tablet_rows = 0;
-    for (const auto& tablet_scan_range : scan_ranges) {
-        const auto& internal_scan_range = tablet_scan_range.scan_range.internal_scan_range;
-        // FE reports 0 until its tablet statistics cover the tablet; treat that like a missing count and let
-        // the metadata decide.
-        if (!internal_scan_range.__isset.row_count || internal_scan_range.row_count <= 0) {
-            return true;
-        }
-        num_table_rows += internal_scan_range.row_count;
-        max_tablet_rows = std::max(max_tablet_rows, internal_scan_range.row_count);
-    }
-    ASSIGN_OR_RETURN(auto splitted_scan_rows, _compute_splitted_scan_rows());
-    return _has_skewed_big_tablet(num_table_rows, max_tablet_rows, scan_ranges.size(), pipeline_dop,
-                                  splitted_scan_rows);
 }
 
 StatusOr<int64_t> LakeDataSourceProvider::_compute_splitted_scan_rows() const {
