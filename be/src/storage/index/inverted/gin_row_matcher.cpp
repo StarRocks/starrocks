@@ -65,6 +65,7 @@ public:
                          std::string query)
             : _tokenizer(parser_type, lower_case),
               _whole_value_is_term(parser_type == InvertedIndexParserType::PARSER_NONE),
+              _is_english(parser_type == InvertedIndexParserType::PARSER_ENGLISH),
               _query_type(query_type),
               _query(std::move(query)) {}
 
@@ -76,6 +77,8 @@ public:
             // A lone '%' is answered with every non-NULL row, even one without any term
             // (BuiltinInvertedIndexIterator::_wildcard_query); any other pattern is tested term by term.
             _match_every_row = _query == "%";
+            // On an english index '_' matches one character (BuiltinInvertedIndexIterator::_wildcard_query).
+            _single_char = _is_english && _query.find('_') != std::string::npos;
             _pattern = std::make_unique<BuiltinGinWildcardPattern>(Slice(_query));
             return Status::OK();
         case InvertedIndexQueryType::MATCH_ANY_QUERY:
@@ -103,8 +106,10 @@ public:
         case InvertedIndexQueryType::EQUAL_QUERY:
             return contains(_terms, _query);
         case InvertedIndexQueryType::MATCH_WILDCARD_QUERY:
-            return std::any_of(_terms.begin(), _terms.end(),
-                               [this](const std::string& term) { return _pattern->matches(Slice(term)); });
+            return std::any_of(_terms.begin(), _terms.end(), [this](const std::string& term) {
+                return _single_char ? builtin_gin_single_char_match(Slice(term), Slice(_query))
+                                    : _pattern->matches(Slice(term));
+            });
         case InvertedIndexQueryType::MATCH_ANY_QUERY:
             return std::any_of(_query_terms.begin(), _query_terms.end(),
                                [this](const std::string& term) { return contains(_terms, term); });
@@ -137,10 +142,12 @@ private:
 
     BuiltinGinTokenizer _tokenizer;
     const bool _whole_value_is_term;
+    const bool _is_english;
     const InvertedIndexQueryType _query_type;
     const std::string _query;
     std::unique_ptr<BuiltinGinWildcardPattern> _pattern;
     bool _match_every_row = false;
+    bool _single_char = false;
     std::vector<std::string> _query_terms;
     std::vector<std::string> _terms;
 };
@@ -202,6 +209,12 @@ public:
                 _filter_terms.push_back(std::move(query));
                 return Status::OK();
             case InvertedIndexQueryType::MATCH_WILDCARD_QUERY:
+                if (query.find('%') == std::string::npos) {
+                    // A MATCH holding '_' but no '%' is one exact term (FullTextCLuceneInvertedReader::query).
+                    _query_type = InvertedIndexQueryType::EQUAL_QUERY;
+                    _filter_terms.push_back(std::move(query));
+                    return Status::OK();
+                }
                 std::replace(_wquery.begin(), _wquery.end(), L'%', L'*');
                 return Status::OK();
             case InvertedIndexQueryType::MATCH_ANY_QUERY:
@@ -293,7 +306,7 @@ private:
     }
 
     const InvertedIndexParserType _parser_type;
-    const InvertedIndexQueryType _query_type;
+    InvertedIndexQueryType _query_type;
     const std::string _query;
     std::unique_ptr<lucene::analysis::Analyzer> _analyzer;
     std::unique_ptr<lucene::util::StringReader> _reader;

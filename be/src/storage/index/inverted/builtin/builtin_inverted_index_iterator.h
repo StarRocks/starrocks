@@ -17,6 +17,7 @@
 #include <CLucene.h>
 
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 #include "base/string/slice.h"
@@ -46,11 +47,17 @@ private:
     Status _equal_query(const Slice* search_query, roaring::Roaring* bit_map);
 
     Status _wildcard_query(const Slice* search_query, roaring::Roaring* bit_map);
+    // A wildcard query whose '_' matches one character and '%' any run, on an english index.
+    Status _single_char_wildcard_query(const Slice* search_query, roaring::Roaring* bit_map);
+    // The ordinal of the first dictionary term at or after |bound|, or |end| if there is none.
+    StatusOr<rowid_t> _seek_dict_ordinal(const Slice& bound, rowid_t end);
 
     // Reused tokenizer for MATCH_ANY / MATCH_ALL queries, the one the writer splits values with.
     BuiltinGinTokenizer _query_tokenizer;
     std::unique_ptr<SegmentBitmapIndexIterator> _bitmap_itr;
     size_t _segment_rows;
+    // The dictionary terms holding every ngram of a literal fragment of a '_' pattern, by fragment.
+    std::unordered_map<std::string, roaring::Roaring> _ngram_terms_cache;
 };
 
 } // namespace starrocks
