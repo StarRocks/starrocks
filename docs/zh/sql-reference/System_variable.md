@@ -1090,6 +1090,17 @@ FROM test;
 * 默认值：false
 * 引入版本：v3.2.3
 
+### enable_skew_join_broadcast_guard
+
+* 描述：在自动执行 v1 数据倾斜 Join 改写时，如果当前右侧输入的预估大小适合广播，是否跳过符合条件的 INNER JOIN 和 LEFT OUTER JOIN 的加盐改写。这是一种启发式判断，不会强制使用广播，优化器仍可能选择 Shuffle。
+* 默认值：`false`
+* 数据类型：Boolean
+* 作用范围：Session、Global
+* 前提条件：`enable_optimize_skew_join_v1=true`、`enable_optimize_skew_join_v2=false` 且 `enable_stats_to_optimize_skew_join=true`。
+* 判断条件：两侧输入的行数均未被标记为不准确。右侧输入的预估字节数必须大于零，且预估行数不超过取正值的 `broadcast_row_limit`。复制后的总大小为 `buildBytes * max(1, aliveBEs + aliveCNs)`，其中节点数包含存活的 BE 和 CN。左侧输入的预估字节数必须至少为该复制总大小乘以 `broadcast_right_table_scale_factor`。
+* 内存预算：复制后的总大小不得超过 [broadcast_mem_threshold](#broadcast_mem_threshold)。此处该阈值表示**所有节点的复制字节总预算**，与常规广播成本估算中按单个 BE 计算的含义不同。增大该阈值后，复制总大小更大的输入也可能跳过加盐改写。
+* Hint 行为：`SHUFFLE`、`BUCKET` 和 `COLOCATE` Hint 会绕过此判断；显式 `SKEW` Hint 也不受此变量影响。
+
 ### enable_sort_aggregate
 
 * 描述：是否开启 sorted streaming 聚合。`true` 表示开启 sorted streaming 聚合功能，对流中的数据进行排序。

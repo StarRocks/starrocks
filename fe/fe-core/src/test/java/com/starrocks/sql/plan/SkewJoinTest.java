@@ -15,14 +15,23 @@
 package com.starrocks.sql.plan;
 
 import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.Table;
+import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.RunMode;
 import com.starrocks.sql.common.StarRocksPlannerException;
+import com.starrocks.sql.optimizer.base.ColumnRefSet;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.EmptyStatisticStorage;
 import com.starrocks.sql.optimizer.statistics.Histogram;
+import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.statistic.MockHistogramStatisticStorage;
+import com.starrocks.system.SystemInfoService;
 import com.starrocks.type.IntegerType;
+import mockit.Invocation;
+import mockit.Mock;
+import mockit.MockUp;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -35,6 +44,7 @@ import java.util.Map;
 
 import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 public class SkewJoinTest extends PlanTestBase {
@@ -322,6 +332,112 @@ public class SkewJoinTest extends PlanTestBase {
         sqlPlan = getFragmentPlan(sql);
         assertCContains(sqlPlan, "equal join conjunct: 20: rand_col = 27: rand_col\n" +
                 "  |  equal join conjunct: 7: C_MKTSEGMENT = 11: P_NAME");
+    }
+
+    @Test
+    public void testBroadcastGuard() throws Exception {
+        // Keep the mocked cardinalities through partition pruning.
+        new MockUp<Partition>() {
+            @Mock
+            public boolean hasData() {
+                return true;
+            }
+        };
+        final var oldStatisticsStorage = connectContext.getGlobalStateMgr().getStatisticStorage();
+        final var oldSessionVariable = connectContext.getSessionVariable();
+        final var sessionVariable = (SessionVariable) oldSessionVariable.clone();
+        final String sql = "select /*+ SET_VAR(cbo_debug_alive_backend_number=%d) */ * " +
+                "from test.customer left join %s test.region on c_mktsegment = r_name";
+        // Use MCV skew for INNER JOIN because upstream does not salt null-safe predicates.
+        final String innerSql = "select /*+ SET_VAR(cbo_debug_alive_backend_number=3) */ * " +
+                "from test.customer join test.region on c_name = r_name";
+        final var customer = (OlapTable) connectContext.getGlobalStateMgr().getLocalMetastore()
+                .getDb("test").getTable("customer");
+        final long oldCustomerRows = customer.getRowCount();
+        try {
+            connectContext.setSessionVariable(sessionVariable);
+            connectContext.getGlobalStateMgr().setStatisticStorage(new EmptyStatisticStorage() {
+                @Override
+                public ColumnStatistic getColumnStatistic(Table table, String column) {
+                    if (column.equalsIgnoreCase("c_name")) {
+                        return ColumnStatistic.builder().setAverageRowSize(16)
+                                .setHistogram(new Histogram(List.of(), Map.of("AFRICA", oldCustomerRows * 4 / 5))).build();
+                    }
+                    return ColumnStatistic.builder().setAverageRowSize(16)
+                            .setNullsFraction(column.equalsIgnoreCase("c_mktsegment") ? 0.8 : 0).build();
+                }
+            });
+            sessionVariable.setEnableStatsToOptimizeSkewJoin(true);
+            sessionVariable.setBroadcastRowCountLimit(5);
+            sessionVariable.setBroadcastMemThreshold(1024);
+            sessionVariable.setEnableSkewJoinBroadcastGuard(false);
+            assertCContains(getFragmentPlan(sql.formatted(3, "")), "rand_col = ");
+            assertCContains(getFragmentPlan(innerSql), "rand_col = ");
+
+            sessionVariable.setEnableSkewJoinBroadcastGuard(true);
+            String plan = getFragmentPlan(sql.formatted(3, ""));
+            assertNotContains(plan, "rand_col", "generate_serials");
+            assertCContains(plan, "LEFT OUTER JOIN (BROADCAST)");
+            plan = getFragmentPlan(innerSql);
+            assertNotContains(plan, "rand_col", "generate_serials");
+            assertCContains(plan, "INNER JOIN (BROADCAST)");
+
+            // The build still fits both limits, but replicating it is too costly relative to a small probe.
+            setTableStatistics(customer, 5);
+            assertCContains(getFragmentPlan(sql.formatted(3, "")), "rand_col = ");
+            setTableStatistics(customer, oldCustomerRows);
+
+            // The same five-row build exceeds the replicated-byte budget on more backends.
+            assertCContains(getFragmentPlan(sql.formatted(30, "")), "rand_col = ");
+            sessionVariable.setBroadcastRowCountLimit(4);
+            assertCContains(getFragmentPlan(sql.formatted(3, "")), "rand_col = ");
+            sessionVariable.setBroadcastRowCountLimit(5);
+            for (String hint : List.of("[shuffle]", "[bucket]", "[colocate]", "[skew|customer.c_mktsegment('BUILDING')]")) {
+                assertCContains(getFragmentPlan(sql.formatted(3, hint)), "rand_col = ");
+            }
+
+            // CNs count toward replicated bytes even in shared-nothing mode.
+            assertFalse(RunMode.isSharedDataMode());
+            new MockUp<SystemInfoService>() {
+                @Mock
+                public int getAliveComputeNodeNumber() {
+                    return 30;
+                }
+            };
+            assertCContains(getFragmentPlan(sql.formatted(3, "")), "rand_col = ");
+
+            // A missing build-size estimate must not make broadcasting appear free.
+            sessionVariable.setBroadcastMemThreshold(1024 * 1024);
+            assertNotContains(getFragmentPlan(sql.formatted(3, "")), "rand_col");
+            final var statisticsMock = new MockUp<Statistics>() {
+                boolean missingBuildSize = true;
+                boolean inaccurateProbe;
+
+                @Mock
+                public double getOutputSize(Invocation invocation, ColumnRefSet outputColumns) {
+                    Statistics statistics = invocation.getInvokedInstance();
+                    return missingBuildSize && statistics.getOutputRowCount() == 5 ? 0 : invocation.proceed(outputColumns);
+                }
+
+                @Mock
+                public boolean isTableRowCountMayInaccurate(Invocation invocation) {
+                    Statistics statistics = invocation.getInvokedInstance();
+                    return (inaccurateProbe && statistics.getOutputRowCount() == oldCustomerRows) ||
+                            invocation.<Boolean>proceed();
+                }
+            };
+            assertCContains(getFragmentPlan(sql.formatted(3, "")), "rand_col = ");
+
+            // Allow skew detection with inaccurate stats, but do not trust them to skip salting.
+            statisticsMock.missingBuildSize = false;
+            statisticsMock.inaccurateProbe = true;
+            sessionVariable.setEnableSkewDetectWithInaccurateStats(true);
+            assertCContains(getFragmentPlan(sql.formatted(3, "")), "rand_col = ");
+        } finally {
+            setTableStatistics(customer, oldCustomerRows);
+            connectContext.setSessionVariable(oldSessionVariable);
+            connectContext.getGlobalStateMgr().setStatisticStorage(oldStatisticsStorage);
+        }
     }
 
     @Test

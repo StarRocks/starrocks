@@ -660,6 +660,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public static final String SKEW_JOIN_RAND_RANGE = "skew_join_rand_range";
     public static final String ENABLE_STATS_TO_OPTIMIZE_SKEW_JOIN = "enable_stats_to_optimize_skew_join";
+    public static final String ENABLE_SKEW_JOIN_BROADCAST_GUARD = "enable_skew_join_broadcast_guard";
     public static final String SKEW_JOIN_OPTIMIZE_USE_MCV_COUNT = "skew_join_use_mcv_count";
     public static final String SKEW_JOIN_DATA_SKEW_THRESHOLD = "skew_join_data_skew_threshold";
     public static final String SKEW_JOIN_MAX_OTHER_SIDE_OVERLAP_ROW_COUNT = "skew_join_max_other_side_overlap_row_count";
@@ -3677,6 +3678,12 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = ENABLE_STATS_TO_OPTIMIZE_SKEW_JOIN)
     private boolean enableStatsToOptimizeSkewJoin = false;
 
+    // Skip automatic skew rewriting when the current right input fits broadcast_row_limit and
+    // its positive byte estimate times the alive execution-node count fits broadcast_mem_threshold.
+    // The probe must be at least broadcast_right_table_scale_factor times that replicated size. Does not force broadcast.
+    @VarAttr(name = ENABLE_SKEW_JOIN_BROADCAST_GUARD)
+    private boolean enableSkewJoinBroadcastGuard = false;
+
     // mcv means most common value in histogram statistics
     @VarAttr(name = SKEW_JOIN_OPTIMIZE_USE_MCV_COUNT, flag = VariableMgr.INVISIBLE)
     private int skewJoinOptimizeUseMCVCount = 5;
@@ -6666,6 +6673,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnableStatsToOptimizeSkewJoin(boolean enableStatsToOptimizeSkewJoin) {
         this.enableStatsToOptimizeSkewJoin = enableStatsToOptimizeSkewJoin;
+    }
+
+    public boolean isEnableSkewJoinBroadcastGuard() {
+        return enableSkewJoinBroadcastGuard;
+    }
+
+    public void setEnableSkewJoinBroadcastGuard(boolean enableSkewJoinBroadcastGuard) {
+        this.enableSkewJoinBroadcastGuard = enableSkewJoinBroadcastGuard;
     }
 
     public boolean isEnableSkewDetectWithInaccurateStats() {
