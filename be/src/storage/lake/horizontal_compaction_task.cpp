@@ -332,9 +332,11 @@ StatusOr<int32_t> HorizontalCompactionTask::calculate_chunk_size() {
                              << _tablet.id() << ", rowset: " << rowset->id();
                 continue;
             }
-            for (size_t i = 0; i < segment->num_columns(); ++i) {
-                auto uid = _tablet_schema->column(i).unique_id();
-                const auto* column_reader = segment->column_with_uid(uid);
+            // Walk the output schema and look each column's reader up by unique id. The segment's readers
+            // follow its rowset's own schema, so after a fast DROP COLUMN an older segment has more readers
+            // than the output schema has columns.
+            for (const auto& column : _tablet_schema->columns()) {
+                const auto* column_reader = segment->column_with_uid(column.unique_id());
                 if (column_reader == nullptr) {
                     continue;
                 }
