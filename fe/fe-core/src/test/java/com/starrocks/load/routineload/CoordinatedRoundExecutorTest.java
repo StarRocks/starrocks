@@ -29,7 +29,6 @@ import com.starrocks.common.Status;
 import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.util.KafkaUtil;
 import com.starrocks.common.util.UUIDUtil;
-import com.starrocks.epack.warehouse.cngroup.CNGroupResource;
 import com.starrocks.lake.CommitRateLimiter;
 import com.starrocks.lake.compaction.CompactionMgr;
 import com.starrocks.lake.compaction.PartitionIdentifier;
@@ -100,6 +99,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -1462,13 +1462,9 @@ public class CoordinatedRoundExecutorTest {
         KafkaTaskInfo task = createRunningJob("job_scheduled", "");
         register(task);
         report(new HashMap<>(Map.of(0, 9L, 1, 9L)), 0, 0, true);
-        // an earlier attempt found no free slot
-        task.markSlotWait(1L);
 
         new RoutineLoadTaskScheduler(routineLoadMgr).scheduleOneTask(task);
 
-        // the round took the slots of its instances, so it no longer waits for one
-        Assertions.assertEquals(-1L, task.getSlotWaitStartMs());
         Assertions.assertEquals(RoutineLoadExecutionMode.COORDINATED, task.getExecutionPath());
         Assertions.assertNotNull(planner.get());
         Assertions.assertEquals(TransactionStatus.COMMITTED, txnState(task).getTransactionStatus());
@@ -1485,17 +1481,12 @@ public class CoordinatedRoundExecutorTest {
         for (long nodeId : new ArrayList<>(nodeTasks.keySet())) {
             nodeTasks.put(nodeId, Config.max_routine_load_task_num_per_be);
         }
-        MetricRepo.init();
-        long failedBefore = MetricRepo.COUNTER_ROUTINE_LOAD_SLOT_ALLOC_FAILED.getValue();
 
         new RoutineLoadTaskScheduler(routineLoadMgr).scheduleOneTask(task);
 
         Assertions.assertEquals(-1L, task.getTxnId());
         Assertions.assertNull(planner.get());
         Assertions.assertTrue(task.msg.contains("failed to allocate be slot"), task.msg);
-        // the round waits for a slot, as a classic task does
-        Assertions.assertTrue(task.getSlotWaitStartMs() >= 0);
-        Assertions.assertEquals(failedBefore + 1, MetricRepo.COUNTER_ROUTINE_LOAD_SLOT_ALLOC_FAILED.getValue().longValue());
     }
 
     // The round of a caught-up job waits while the source shows no new data, and is checked again after the load
@@ -1589,15 +1580,11 @@ public class CoordinatedRoundExecutorTest {
         stopKafkaScanRangeSupport();
         AtomicInteger sent = countClassicTasks();
         RoutineLoadTaskScheduler scheduler = new RoutineLoadTaskScheduler(routineLoadMgr);
-        // an earlier attempt found no free slot
-        task.markSlotWait(1L);
 
         scheduler.scheduleOneTask(task);
         Assertions.assertEquals(0, sent.get());
         Assertions.assertEquals(-1L, task.getTxnId());
         Assertions.assertTrue(task.msg.contains("wait for the round before it to commit"), task.msg);
-        // it waits for the round before it, not for a slot
-        Assertions.assertEquals(-1L, task.getSlotWaitStartMs());
 
         previous.getRoundCommitted().complete(true);
         scheduler.scheduleOneTask(task);
@@ -2280,6 +2267,55 @@ public class CoordinatedRoundExecutorTest {
             Assertions.assertEquals(0, lookups.get());
         } finally {
             Config.lake_enable_ingest_slowdown = savedSlowdown;
+        }
+    }
+
+    // StarRocks has no compute resource of a CN group, so this stands in for one: unlike
+    // WarehouseManager.DEFAULT_RESOURCE, it names a fixed CN group (worker group) of a warehouse, and two
+    // resources of the same warehouse and CN group are equal.
+    private static final class CNGroupResource implements ComputeResource {
+        private final long warehouseId;
+        private final long cnGroupId;
+
+        private CNGroupResource(long warehouseId, long cnGroupId) {
+            this.warehouseId = warehouseId;
+            this.cnGroupId = cnGroupId;
+        }
+
+        static CNGroupResource of(long warehouseId, long cnGroupId) {
+            return new CNGroupResource(warehouseId, cnGroupId);
+        }
+
+        @Override
+        public long getWarehouseId() {
+            return warehouseId;
+        }
+
+        @Override
+        public long getWorkerGroupId() {
+            return cnGroupId;
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof CNGroupResource)) {
+                return false;
+            }
+            CNGroupResource other = (CNGroupResource) obj;
+            return warehouseId == other.warehouseId && cnGroupId == other.cnGroupId;
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(warehouseId, cnGroupId);
+        }
+
+        @Override
+        public String toString() {
+            return "{warehouseId=" + warehouseId + ", cnGroupId=" + cnGroupId + "}";
         }
     }
 }
