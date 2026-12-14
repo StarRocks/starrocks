@@ -1,0 +1,42 @@
+-- Each case runs an explicit transaction in a session on another FE (other_fe:), a non-leader, which
+-- forwards BEGIN, COMMIT and ROLLBACK to the leader. The session turns enable_sql_transaction off before it
+-- ends the transaction. The leader still ends it, and the session must take the leader's answer: no
+-- transaction any more (RB-2104). Before, the session kept the ended transaction's id, so every later
+-- statement an explicit transaction does not allow (TRUNCATE, INSERT OVERWRITE, DDL) failed in it with
+-- error 5305. A session on the leader was not affected.
+
+-- name: test_txn_commit_with_sql_transaction_off_on_other_fe @multi_fe
+create database db_${uuid0};
+use db_${uuid0};
+create table t_txn(k int) primary key(k);
+other_fe: sync;
+other_fe: set enable_sql_transaction = true;
+other_fe: begin;
+other_fe: insert into t_txn values (1);
+other_fe: set enable_sql_transaction = false;
+other_fe: commit;
+select * from t_txn order by k;
+-- the other FE's session is out of the transaction
+other_fe: truncate table t_txn;
+other_fe: insert overwrite t_txn values (2);
+other_fe: create table t_txn_like like t_txn;
+other_fe: drop table t_txn_like;
+select * from t_txn order by k;
+drop database db_${uuid0} force;
+
+-- name: test_txn_rollback_with_sql_transaction_off_on_other_fe @multi_fe
+create database db_${uuid0};
+use db_${uuid0};
+create table t_txn(k int) primary key(k);
+insert into t_txn values (1);
+other_fe: sync;
+other_fe: set enable_sql_transaction = true;
+other_fe: begin;
+other_fe: insert into t_txn values (2);
+other_fe: set enable_sql_transaction = false;
+other_fe: rollback;
+select * from t_txn order by k;
+-- the other FE's session is out of the transaction
+other_fe: truncate table t_txn;
+select count(*) from t_txn;
+drop database db_${uuid0} force;
