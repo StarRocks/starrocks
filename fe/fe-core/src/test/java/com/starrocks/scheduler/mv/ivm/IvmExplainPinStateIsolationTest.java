@@ -122,10 +122,11 @@ public class IvmExplainPinStateIsolationTest extends MVIVMIcebergTestBase {
         new IVMInsertLoadTxnCallback(mv.getDbId(), mv.getId(), "this-run").beforeCommitted(own);
         Assertions.assertNotNull(commitInfoOf(own));
 
-        // A window cleared under the run (ALTER ... ACTIVE / INACTIVE) still commits with nothing to install.
+        // A window cleared under the run (ALTER ... ACTIVE / INACTIVE) fails the commit instead of applying it unrecorded.
         context.clearTempBaseTableInfoTvrDeltaState();
         TransactionState cleared = insertTxnState();
-        new IVMInsertLoadTxnCallback(mv.getDbId(), mv.getId(), "this-run").beforeCommitted(cleared);
+        Assertions.assertThrows(TransactionException.class,
+                () -> new IVMInsertLoadTxnCallback(mv.getDbId(), mv.getId(), "this-run").beforeCommitted(cleared));
         Assertions.assertNull(commitInfoOf(cleared));
     }
 
