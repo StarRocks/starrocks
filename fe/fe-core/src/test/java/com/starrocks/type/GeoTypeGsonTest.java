@@ -32,7 +32,7 @@ public class GeoTypeGsonTest {
     @Test
     public void testConcreteRoundTrip() {
         for (PrimitiveType primitive : List.of(PrimitiveType.GEOGRAPHY, PrimitiveType.GEOMETRY)) {
-            for (String crs : List.of("OGC:CRS84", "EPSG:4326", "EPSG:3857", "EPSG:004326", "CUSTOM:LOCAL", " X ")) {
+            for (String crs : List.of("OGC:CRS84", "EPSG:4326", "EPSG:3857", "EPSG:004326", "custom:local", " x ")) {
                 for (GeoTypeDescriptor.EdgeAlgorithm edge : GeoTypeDescriptor.EdgeAlgorithm.values()) {
                     if (edge == GeoTypeDescriptor.EdgeAlgorithm.UNKNOWN
                             || (primitive == PrimitiveType.GEOMETRY) != (edge == GeoTypeDescriptor.EdgeAlgorithm.PLANAR)) {
@@ -48,7 +48,7 @@ public class GeoTypeGsonTest {
         ScalarType absent = geo(PrimitiveType.GEOMETRY, "EPSG:3857", GeoTypeDescriptor.EdgeAlgorithm.PLANAR, null);
         assertNotEquals(roundTrip(present), roundTrip(absent));
         for (int srid : new int[] {Integer.MIN_VALUE, -1, 0, Integer.MAX_VALUE}) {
-            assertScalarRoundTrip(geo(PrimitiveType.GEOMETRY, "CUSTOM:LOCAL", GeoTypeDescriptor.EdgeAlgorithm.PLANAR, srid));
+            assertScalarRoundTrip(geo(PrimitiveType.GEOMETRY, "custom:local", GeoTypeDescriptor.EdgeAlgorithm.PLANAR, srid));
         }
         ScalarType explicitNull = (ScalarType) GsonUtils.GSON.fromJson(json("GEOMETRY",
                 "{\"logicalType\":\"GEOMETRY\",\"crs\":\"EPSG:3857\",\"edgeAlgorithm\":\"PLANAR\",\"srid\":null}"),

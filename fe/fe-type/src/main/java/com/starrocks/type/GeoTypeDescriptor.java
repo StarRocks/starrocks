@@ -42,11 +42,11 @@ public final class GeoTypeDescriptor {
         UNKNOWN, SPHERICAL, VINCENTY, THOMAS, ANDOYER, KARNEY, PLANAR
     }
 
-    /** Creates a descriptor from a canonical CRS and its optional SRID. */
-    public GeoTypeDescriptor(LogicalType logicalType, EdgeAlgorithm edgeAlgorithm, String canonicalCrs, Integer srid) {
+    /** Creates a descriptor by canonicalizing the CRS and preserving the supplied optional SRID. */
+    public GeoTypeDescriptor(LogicalType logicalType, EdgeAlgorithm edgeAlgorithm, String crs, Integer srid) {
         this.logicalType = Objects.requireNonNull(logicalType);
         this.edgeAlgorithm = Objects.requireNonNull(edgeAlgorithm);
-        this.crs = Objects.requireNonNull(canonicalCrs);
+        this.crs = Ascii.toUpperCase(Objects.requireNonNull(crs));
         this.srid = srid;
     }
 

@@ -35,6 +35,8 @@ import com.starrocks.thrift.TTypeDesc;
 import org.apache.thrift.TDeserializer;
 import org.apache.thrift.TSerializer;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.util.HashSet;
 import java.util.HexFormat;
@@ -703,8 +705,32 @@ public class NativeGeoTypeTest {
         assertEquals(lower, GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(lower, Type.class), Type.class));
         assertEquals(lower, TypeProtoConverter.fromProto(TypeProtoConverter.toProto(lower)));
         assertFalse(lower.getGeoDescriptor().isSemanticallyCompatible(GeoTypeDescriptor.geography("EpSg:03857")));
-        assertThrows(IllegalArgumentException.class, () -> GeoType.createGeometryType(new GeoTypeDescriptor(
-                GeoTypeDescriptor.LogicalType.GEOMETRY, GeoTypeDescriptor.EdgeAlgorithm.PLANAR, "EPSG:3857", 4326)));
+    }
+
+    @ParameterizedTest
+    @CsvSource(value = {
+            "epsg:3857, EPSG:3857, 3857",
+            "EpSg:03857, EPSG:03857, 3857",
+            "Local:City, LOCAL:CITY, NULL",
+            "epsg:3857, EPSG:3857, NULL"
+    }, nullValues = "NULL")
+    public void testConstructorCanonicalizesCrsAndPreservesSrid(String crs, String expectedCrs, Integer srid) {
+        var logicalType = GeoTypeDescriptor.LogicalType.GEOMETRY;
+        var edgeAlgorithm = GeoTypeDescriptor.EdgeAlgorithm.PLANAR;
+        var descriptor = new GeoTypeDescriptor(logicalType, edgeAlgorithm, crs, srid);
+        var expected = new GeoTypeDescriptor(logicalType, edgeAlgorithm, expectedCrs, srid);
+        assertEquals(expectedCrs, descriptor.crs());
+        assertEquals(srid, descriptor.srid());
+        assertEquals(expected, descriptor);
+        assertEquals(expected.hashCode(), descriptor.hashCode());
+    }
+
+    @Test
+    public void testTypeValidationRejectsConflictingSridFromConstructor() {
+        var descriptor = new GeoTypeDescriptor(GeoTypeDescriptor.LogicalType.GEOMETRY,
+                GeoTypeDescriptor.EdgeAlgorithm.PLANAR, "epsg:3857", 4326);
+        assertEquals(Integer.valueOf(4326), descriptor.srid());
+        assertThrows(IllegalArgumentException.class, () -> GeoType.createGeometryType(descriptor));
     }
 
     @Test
