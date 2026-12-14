@@ -571,6 +571,14 @@ public class OptExternalPartitionPruner {
 
             scanOperatorPredicates.setSelectedPartitionIds(selectedPartitionIds);
             scanOperatorPredicates.getNoEvalPartitionConjuncts().addAll(partitionPruner.getNoEvalConjuncts());
+<<<<<<< HEAD
+=======
+            scanOperatorPredicates.getFullyAppliedPartitionConjuncts()
+                    .addAll(partitionPruner.getFullyAppliedExpressionConjuncts());
+        } else if (table instanceof StarRocksExternalTable) {
+            computeStarRocksPartitionInfo(operator, (StarRocksExternalTable) table,
+                    columnToPartitionValuesMap, columnToNullPartitions);
+>>>>>>> 80f63f6cb21... [BugFix][RB-1306] Do not reapply the selectivity of partition expressions the pruner fully applied (#73734)
         } else if (table instanceof PaimonTable) {
             List<String> fieldNames = operator.getColRefToColumnMetaMap().keySet().stream()
                     .map(ColumnRefOperator::getName)
