@@ -41,6 +41,10 @@ public class ScanOperatorPredicates {
     private List<ScalarOperator> partitionConjuncts = Lists.newArrayList();
     // After partition pruner prune, conjuncts that are not evaled will be sent to backend.
     private List<ScalarOperator> noEvalPartitionConjuncts = Lists.newArrayList();
+    // Conjuncts of noEvalPartitionConjuncts that the pruner nonetheless applied exactly: the selected partitions hold
+    // exactly the rows that satisfy them (see ListPartitionPruner#getFullyAppliedExpressionConjuncts). They are still
+    // evaluated by the backend; statistics over the selected partitions need not apply their selectivity again.
+    private List<ScalarOperator> fullyAppliedPartitionConjuncts = Lists.newArrayList();
     // nonPartitionConjuncts contains non-partition filters, and will be sent to backend.
     private List<ScalarOperator> nonPartitionConjuncts = Lists.newArrayList();
     // List of conjuncts for min/max values that are used to skip data when scanning Parquet/Orc files.
@@ -79,6 +83,10 @@ public class ScanOperatorPredicates {
         return noEvalPartitionConjuncts;
     }
 
+    public List<ScalarOperator> getFullyAppliedPartitionConjuncts() {
+        return fullyAppliedPartitionConjuncts;
+    }
+
     /**
      * TODO: it's better to record pruned partition predicates directly.
      * @return: Return pruned partition conjuncts after OptPartitionPruner.
@@ -109,6 +117,7 @@ public class ScanOperatorPredicates {
         selectedPartitionIds.clear();
         partitionConjuncts.clear();
         noEvalPartitionConjuncts.clear();
+        fullyAppliedPartitionConjuncts.clear();
         nonPartitionConjuncts.clear();
         minMaxConjuncts.clear();
         minMaxColumnRefMap.clear();
@@ -131,6 +140,7 @@ public class ScanOperatorPredicates {
         other.selectedPartitionIds.addAll(this.selectedPartitionIds);
         other.partitionConjuncts.addAll(this.partitionConjuncts);
         other.noEvalPartitionConjuncts.addAll(this.noEvalPartitionConjuncts);
+        other.fullyAppliedPartitionConjuncts.addAll(this.fullyAppliedPartitionConjuncts);
         other.nonPartitionConjuncts.addAll(this.nonPartitionConjuncts);
         other.minMaxConjuncts.addAll(this.minMaxConjuncts);
         other.minMaxColumnRefMap.putAll(this.minMaxColumnRefMap);
@@ -152,6 +162,7 @@ public class ScanOperatorPredicates {
                 Objects.equals(selectedPartitionIds, that.selectedPartitionIds) &&
                 Objects.equals(partitionConjuncts, that.partitionConjuncts) &&
                 Objects.equals(noEvalPartitionConjuncts, that.noEvalPartitionConjuncts) &&
+                Objects.equals(fullyAppliedPartitionConjuncts, that.fullyAppliedPartitionConjuncts) &&
                 Objects.equals(nonPartitionConjuncts, that.nonPartitionConjuncts) &&
                 Objects.equals(minMaxConjuncts, that.minMaxConjuncts) &&
                 Objects.equals(minMaxColumnRefMap, that.minMaxColumnRefMap);
@@ -160,7 +171,7 @@ public class ScanOperatorPredicates {
     @Override
     public int hashCode() {
         return Objects.hash(idToPartitionKey, selectedPartitionIds, partitionConjuncts, noEvalPartitionConjuncts,
-                nonPartitionConjuncts, minMaxConjuncts, minMaxColumnRefMap);
+                fullyAppliedPartitionConjuncts, nonPartitionConjuncts, minMaxConjuncts, minMaxColumnRefMap);
     }
 
     @Override
@@ -190,6 +201,8 @@ public class ScanOperatorPredicates {
     public void duplicate(ReplaceColumnRefRewriter rewriter) {
         this.partitionConjuncts = this.partitionConjuncts.stream().map(x -> rewriter.rewrite(x)).collect(Collectors.toList());
         this.noEvalPartitionConjuncts = this.noEvalPartitionConjuncts.stream()
+                .map(x -> rewriter.rewrite(x)).collect(Collectors.toList());
+        this.fullyAppliedPartitionConjuncts = this.fullyAppliedPartitionConjuncts.stream()
                 .map(x -> rewriter.rewrite(x)).collect(Collectors.toList());
         this.nonPartitionConjuncts = nonPartitionConjuncts.stream().map(x -> rewriter.rewrite(x)).collect(Collectors.toList());
         this.minMaxConjuncts = minMaxConjuncts.stream().map(x -> rewriter.rewrite(x)).collect(Collectors.toList());

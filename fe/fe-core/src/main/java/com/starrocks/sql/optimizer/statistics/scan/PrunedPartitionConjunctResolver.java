@@ -27,7 +27,9 @@ import java.util.function.Predicate;
 /**
  * The generic rule for metadata statistics that count the rows of the partitions the scan keeps (the statistics
  * calculator passes their keys once the scan is partition-pruned): a partition conjunct the pruner evaluated is already
- * in the row count. Conjuncts the pruner could not evaluate (noEvalPartitionConjuncts) are not. Hive and Hudi use it.
+ * in the row count. Conjuncts the pruner could not evaluate (noEvalPartitionConjuncts) are not, except a partition
+ * expression conjunct it applied exactly (fullyAppliedPartitionConjuncts): the backend still evaluates it, but the kept
+ * partitions hold exactly its rows. Hive and Hudi use it.
  */
 public final class PrunedPartitionConjunctResolver implements AppliedConjunctResolver {
     public static final PrunedPartitionConjunctResolver INSTANCE = new PrunedPartitionConjunctResolver();
@@ -49,6 +51,8 @@ public final class PrunedPartitionConjunctResolver implements AppliedConjunctRes
         }
         List<ScalarOperator> partitionConjuncts = predicates.getPartitionConjuncts();
         List<ScalarOperator> noEvalConjuncts = predicates.getNoEvalPartitionConjuncts();
-        return conjunct -> partitionConjuncts.contains(conjunct) && !noEvalConjuncts.contains(conjunct);
+        List<ScalarOperator> fullyApplied = predicates.getFullyAppliedPartitionConjuncts();
+        return conjunct -> partitionConjuncts.contains(conjunct)
+                && (!noEvalConjuncts.contains(conjunct) || fullyApplied.contains(conjunct));
     }
 }

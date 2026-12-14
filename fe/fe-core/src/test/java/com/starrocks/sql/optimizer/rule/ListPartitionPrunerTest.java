@@ -1048,6 +1048,8 @@ public class ListPartitionPrunerTest {
         // the NULL partition 9 is kept, and the conjunct still goes to the scan
         Assertions.assertEquals(Sets.newHashSet(1L, 4L, 7L, 9L), new HashSet<>(pruner.prune()));
         Assertions.assertEquals(List.of(addOne), pruner.getNoEvalConjuncts());
+        // the NULL partition is kept for an indeterminate result, so the conjunct is not applied exactly
+        Assertions.assertTrue(pruner.getFullyAppliedExpressionConjuncts().isEmpty());
 
         // two partition columns: int_col = day(date_col) - 1, and intersected with a value-map conjunct
         ScalarOperator twoColumns = new BinaryPredicateOperator(BinaryType.EQ,
@@ -1065,6 +1067,8 @@ public class ListPartitionPrunerTest {
         // (2021-01-01, 0) = 0, (2021-01-02, 1) = 4, (2021-01-03, 2) = 8; date_col >= 2021-01-02 drops 0 and 9
         Assertions.assertEquals(Sets.newHashSet(4L, 8L), new HashSet<>(pruner.prune()));
         Assertions.assertEquals(List.of(twoColumns), pruner.getNoEvalConjuncts());
+        // every candidate folded to a definite result: the kept partitions hold exactly the conjunct's rows
+        Assertions.assertEquals(List.of(twoColumns), pruner.getFullyAppliedExpressionConjuncts());
 
         // a value that does not bind to the column type keeps its partition
         ColumnRefOperator city = new ColumnRefOperator(3, IntegerType.INT, "city", true);
@@ -1080,6 +1084,7 @@ public class ListPartitionPrunerTest {
                 Lists.newArrayList(cityPlusOne), null);
         cityPruner.enablePartitionExpressionPruning();
         Assertions.assertEquals(Sets.newHashSet(1L, 3L), new HashSet<>(cityPruner.prune()));
+        Assertions.assertTrue(cityPruner.getFullyAppliedExpressionConjuncts().isEmpty());
 
         // the expression is folded only over the partitions the value maps kept: none here
         ScalarOperator dateGeFuture = new BinaryPredicateOperator(BinaryType.GE, dateColumn,
@@ -1102,5 +1107,6 @@ public class ListPartitionPrunerTest {
         pruner = new ListPartitionPruner(columnToPartitionValuesMap, columnToNullPartitions, conjuncts, null, null);
         pruner.enablePartitionExpressionPruning();
         Assertions.assertNull(pruner.prune());
+        Assertions.assertTrue(pruner.getFullyAppliedExpressionConjuncts().isEmpty());
     }
 }

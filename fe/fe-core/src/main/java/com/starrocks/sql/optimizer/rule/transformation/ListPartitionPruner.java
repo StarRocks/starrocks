@@ -105,6 +105,9 @@ public class ListPartitionPruner implements PartitionPruner {
     private final List<ScalarOperator> partitionConjuncts;
     // Conjuncts that not eval in partition pruner, and will be sent to backend.
     private final List<ScalarOperator> noEvalConjuncts = Lists.newArrayList();
+    // Partition expression conjuncts (also in noEvalConjuncts) that fold to a definite result on every candidate
+    // partition, so the selected partitions hold exactly the rows that satisfy them.
+    private final List<ScalarOperator> fullyAppliedExpressionConjuncts = Lists.newArrayList();
 
     private final Set<Long> allPartitions;
     private final List<ColumnRefOperator> partitionColumnRefs;
@@ -162,6 +165,15 @@ public class ListPartitionPruner implements PartitionPruner {
 
     public List<ScalarOperator> getPartitionConjuncts() {
         return partitionConjuncts;
+    }
+
+    /**
+     * The partition expression conjuncts the pruning applied exactly: each one folds to a definite true or false on
+     * every partition it was evaluated on, so no partition was kept for an indeterminate result (a NULL or unbound
+     * value, a multi-value partition, a fold failure). They stay in {@link #getNoEvalConjuncts()} all the same.
+     */
+    public List<ScalarOperator> getFullyAppliedExpressionConjuncts() {
+        return fullyAppliedExpressionConjuncts;
     }
 
     /**
@@ -612,14 +624,23 @@ public class ListPartitionPruner implements PartitionPruner {
         }
         // Partitions not in a tuple (NULL or unbound values) are kept.
         Set<Long> matches = Sets.newHashSet(candidateSet);
+        int tupledPartitions = 0;
+        boolean definite = true;
         Map<ColumnRefOperator, ConstantOperator> binding = new HashMap<>();
         for (Map.Entry<List<ConstantOperator>, List<Long>> entry : tupleToPartitions.entrySet()) {
             for (int i = 0; i < refs.size(); i++) {
                 binding.put(refs.get(i), entry.getKey().get(i));
             }
-            if (!PartitionExpressionEvaluator.mayMatch(conjunct, binding)) {
+            tupledPartitions += entry.getValue().size();
+            Boolean result = PartitionExpressionEvaluator.evaluate(conjunct, binding);
+            if (result == null) {
+                definite = false;
+            } else if (!result) {
                 entry.getValue().forEach(matches::remove);
             }
+        }
+        if (definite && tupledPartitions == candidateSet.size()) {
+            fullyAppliedExpressionConjuncts.add(conjunct);
         }
         LOG.debug("prune by partition expression: {}, {} of {} partitions, {} tuples folded", conjunct,
                 matches.size(), candidateSet.size(), tupleToPartitions.size());
