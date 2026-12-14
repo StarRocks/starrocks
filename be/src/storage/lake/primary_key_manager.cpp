@@ -413,6 +413,7 @@ static DelInterleavePlan build_del_interleave_plan(const TxnLogPB_OpWrite& op_wr
 }
 
 DEFINE_FAIL_POINT(hook_publish_primary_key_tablet);
+DEFINE_FAIL_POINT(lake_pk_apply_delvec_inconsistent);
 // |metadata| contain last tablet meta info with new version
 Status PrimaryKeyManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_write, int64_t txn_id,
                                                      const TabletMetadataPtr& metadata, Tablet* tablet,
@@ -756,9 +757,11 @@ Status PrimaryKeyManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_
             size_t cur_old = old_del_vec->cardinality();
             size_t cur_add = new_delete.second.size();
             size_t cur_new = new_del_vecs[idx].second->cardinality();
-            // For test purpose, we can set recover flag to test recover mode.
+            // Test hooks can force recovery and retry after building the new delete vector.
             Status test_status = Status::OK();
             TEST_SYNC_POINT_CALLBACK("delvec_inconsistent", &test_status);
+            FAIL_POINT_TRIGGER_EXECUTE(lake_pk_apply_delvec_inconsistent,
+                                       { test_status = Status::InternalError("injected DelVec inconsistency"); });
             if (!test_status.ok()) {
                 builder->set_recover_flag(RecoverFlag::RECOVER_WITH_PUBLISH);
                 return test_status;
