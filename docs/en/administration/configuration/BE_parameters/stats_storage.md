@@ -1024,6 +1024,14 @@ This parameter predates v4.1; its existence does not imply support for shared-da
 - Description: The sampling interval size for SSTable files in a shared-data cluster. When the size of an SSTable file exceeds this threshold, the system samples keys from the SSTable at this interval to optimize the boundary partitioning of Compaction tasks. For SSTables smaller than this threshold, only the start key is used as the boundary key. The default is 16 MB.
 - Introduced in: -
 
+### enable_pk_index_sstable_index_block_prefix_compression
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether to prefix-compress the index block of the Primary Key index SSTables that a shared-data cluster writes. When enabled, each key in the index block is stored as a delta against the previous key, with a full key every 16 entries, which shrinks the index block that stays in memory. A lookup of a key that is not in the SSTable costs slightly more. The setting applies only to newly written SSTables. Every version can read SSTables written with either setting, so you can turn it off at any time.
+- Introduced in: -
 ### pk_index_target_file_size
 
 - Default: 67108864
