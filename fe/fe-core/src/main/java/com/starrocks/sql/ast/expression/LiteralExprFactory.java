@@ -63,6 +63,8 @@ public final class LiteralExprFactory {
                     literalExpr = new DecimalLiteral(value);
                     break;
                 case CHAR:
+                    literalExpr = new StringLiteral(cutCharAtNul(value));
+                    break;
                 case VARCHAR:
                 case BINARY:
                 case VARBINARY:
@@ -91,6 +93,15 @@ public final class LiteralExprFactory {
 
         Preconditions.checkNotNull(literalExpr);
         return literalExpr;
+    }
+
+    // A CHAR value ends at its first NUL in StarRocks: BE NUL-pads it in storage and cuts it at the first NUL
+    // wherever it reads one (datum_from_string, the page decoder, the partition router), so 'a' and 'a\0b' are
+    // the same CHAR value there. Cut it the same way here (as StringVariant does), so CHAR partition values and
+    // defaults compare in FE as BE sees them; StringLiteral itself compares every byte.
+    static String cutCharAtNul(String value) {
+        int nul = value.indexOf('\0');
+        return nul < 0 ? value : value.substring(0, nul);
     }
 
     public static LiteralExpr createInfinity(Type type, boolean isMax) throws AnalysisException {

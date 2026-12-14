@@ -34,6 +34,7 @@ import com.starrocks.type.FloatType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.ScalarType;
+import com.starrocks.type.TypeFactory;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -353,4 +354,35 @@ public class LiteralExprCompareTest {
         Assertions.assertEquals(0, shanghai.compareLiteral(new StringLiteral("上海")));
     }
 
+    @Test
+    public void nulStringTest() throws AnalysisException {
+        // A NUL is an ordinary byte, as in BE's memcmp: a VARCHAR that only differs by a NUL-led tail is a
+        // different, larger value. These used to compare equal when the longer value went on with a NUL.
+        LiteralExpr a = new StringLiteral("a");
+        LiteralExpr aNul = new StringLiteral("a\0");
+        LiteralExpr aNulB = new StringLiteral("a\0b");
+        LiteralExpr aNulC = new StringLiteral("a\0c");
+        LiteralExpr aNulNulX = new StringLiteral("a\0\0x");
+
+        Assertions.assertEquals(-1, a.compareLiteral(aNul));
+        Assertions.assertEquals(1, aNul.compareLiteral(a));
+        Assertions.assertEquals(-1, a.compareLiteral(aNulB));
+        Assertions.assertEquals(1, aNulB.compareLiteral(a));
+        Assertions.assertEquals(-1, aNulB.compareLiteral(aNulC));
+        Assertions.assertEquals(-1, aNul.compareLiteral(aNulNulX));
+        Assertions.assertEquals(-1, aNul.compareLiteral(aNulB));
+        Assertions.assertEquals(0, aNulB.compareLiteral(new StringLiteral("a\0b")));
+        Assertions.assertNotEquals(a, aNul);
+        Assertions.assertNotEquals(a, aNulB);
+
+        // A CHAR value is cut at its first NUL when it is created, as BE reads it, so it still equals the
+        // value without the tail; a VARCHAR value keeps its bytes.
+        LiteralExpr charANulB = LiteralExprFactory.create("a\0b", TypeFactory.createCharType(5));
+        Assertions.assertEquals("a", charANulB.getStringValue());
+        Assertions.assertEquals(0, charANulB.compareLiteral(a));
+        Assertions.assertEquals("", LiteralExprFactory.create("\0a", TypeFactory.createCharType(5)).getStringValue());
+        Assertions.assertEquals("ab", LiteralExprFactory.create("ab", TypeFactory.createCharType(5)).getStringValue());
+        Assertions.assertEquals("a\0b",
+                LiteralExprFactory.create("a\0b", TypeFactory.createVarcharType(5)).getStringValue());
+    }
 }

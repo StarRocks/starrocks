@@ -19,6 +19,7 @@ import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.type.VarcharType;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Objects;
 
 public class StringLiteral extends LiteralExpr {
@@ -60,34 +61,13 @@ public class StringLiteral extends LiteralExpr {
         if (expr == MaxLiteral.MAX_VALUE) {
             return -1;
         }
-        // Compare the UTF-8 bytes as unsigned values, the way BE and the storage engine compare strings
-        // (memcmp). Java bytes are signed, so a plain byte compare puts every non-ASCII value before 'A'.
+        // Compare the UTF-8 bytes as unsigned values, then the lengths, the way BE and the storage engine compare
+        // strings (memcmp, a prefix first). Java bytes are signed, so a plain byte compare puts every non-ASCII value
+        // before 'A'. A NUL is an ordinary byte here: 'a' and 'a\0b' are two VARCHAR values, so 'a' sorts first.
+        // A CHAR value is cut at its first NUL when it is created (LiteralExprFactory), as BE does.
         byte[] thisBytes = value.getBytes(StandardCharsets.UTF_8);
         byte[] otherBytes = expr.getStringValue().getBytes(StandardCharsets.UTF_8);
-
-        int minLength = Math.min(thisBytes.length, otherBytes.length);
-        int i;
-        for (i = 0; i < minLength; i++) {
-            int cmp = Integer.compare(Byte.toUnsignedInt(thisBytes[i]), Byte.toUnsignedInt(otherBytes[i]));
-            if (cmp != 0) {
-                return cmp < 0 ? -1 : 1;
-            }
-        }
-        if (thisBytes.length > otherBytes.length) {
-            if (thisBytes[i] == 0x00) {
-                return 0;
-            } else {
-                return 1;
-            }
-        } else if (thisBytes.length < otherBytes.length) {
-            if (otherBytes[i] == 0x00) {
-                return 0;
-            } else {
-                return -1;
-            }
-        } else {
-            return 0;
-        }
+        return Integer.signum(Arrays.compareUnsigned(thisBytes, otherBytes));
     }
 
     @Override
