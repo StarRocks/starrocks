@@ -20,6 +20,7 @@ import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -161,6 +162,39 @@ public final class ExternalScanPredicates {
             }
         }
         return false;
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
+    // the conjuncts a partition-pruned row count includes
+    // ------------------------------------------------------------------------------------------------------------
+
+    /**
+     * Whether {@code conjunct} references only the given partition columns (lower-cased), and at least one: pruning by
+     * partition values then keeps exactly the rows that satisfy it, once it is converted whole.
+     */
+    public static boolean onlyOnColumns(ScalarOperator conjunct, Set<String> lowerCaseColumns) {
+        List<ColumnRefOperator> refs = conjunct.getColumnRefs();
+        return !refs.isEmpty() && refs.stream()
+                .allMatch(ref -> lowerCaseColumns.contains(ref.getName().toLowerCase(Locale.ROOT)));
+    }
+
+    /**
+     * Whether a native converter turns {@code conjunct} into a predicate with nothing dropped. A converter may push
+     * only the side of an AND that converts (AND(a, b) implies a, so pruning stays correct), at any depth: the
+     * conjunct then converts to a weaker predicate, and the rows it keeps are not those of the conjunct. So every AND
+     * and OR in it must convert both sides. A NOT is taken as converted: the converters convert nothing in part under
+     * a NOT.
+     *
+     * @param converts whether the converter converts an expression (at the top level, outside a NOT)
+     */
+    public static boolean convertsWhole(ScalarOperator conjunct, Predicate<ScalarOperator> converts) {
+        if (!converts.test(conjunct)) {
+            return false;
+        }
+        if (conjunct instanceof CompoundPredicateOperator compound && !compound.isNot()) {
+            return convertsWhole(compound.getChild(0), converts) && convertsWhole(compound.getChild(1), converts);
+        }
+        return true;
     }
 
     private static boolean allColumnsAreIdentityStringPartition(ScalarOperator conjunct,

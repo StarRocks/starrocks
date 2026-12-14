@@ -165,7 +165,9 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.PredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.SubfieldOperator;
+import com.starrocks.sql.optimizer.statistics.scan.ScanAppliedConjuncts;
 import com.starrocks.sql.optimizer.statistics.scan.ScanPredicateStatistics;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatisticsPredicates;
 import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.statistic.columns.PredicateColumnsMgr;
 import com.starrocks.thrift.TBrokerFileStatus;
@@ -281,6 +283,12 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         PredicateColumnsMgr.getInstance().recordPredicateColumns(predicate, optimizerContext.getColumnRefFactory(),
                 context.getOptExpression());
 
+        // the statistics of an external scan estimate a function predicate by its preimage (ScanStatisticsPredicates)
+        Table scanTable = node instanceof LogicalScanOperator logicalScan ? logicalScan.getTable()
+                : node instanceof PhysicalScanOperator physicalScan ? physicalScan.getTable() : null;
+        if (scanTable != null) {
+            predicate = ScanStatisticsPredicates.estimated(scanTable, predicate);
+        }
         // a scan's statistics may already include some conjuncts of its predicate (ScanPredicateStatistics)
         Statistics statistics = scanPredicateStatistics().estimate(predicate, node, context.getStatistics(),
                 predicateEstimated);
@@ -609,7 +617,7 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
             if (icebergMORParams == IcebergMORParams.EMPTY || icebergMORParams == IcebergMORParams.DATA_FILE_WITHOUT_EQ_DELETE) {
                 statistics = GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
                         optimizerContext, catalogName, table, colRefToColumnMetaMap, null,
-                        node.getPredicate(), node.getLimit(), version);
+                        ScanStatisticsPredicates.estimated(table, node.getPredicate()), node.getLimit(), version);
             } else {
                 statistics = StatisticsUtils.buildDefaultStatistics(colRefToColumnMetaMap.keySet());
             }
@@ -641,7 +649,8 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
             String catalogName = table.getCatalogName();
             Statistics stats = GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
                     optimizerContext, catalogName, table, columnRefOperatorColumnMap, null,
-                    node.getPredicate(), node.getLimit(), TvrTableSnapshot.empty());
+                    ScanStatisticsPredicates.estimated(table, node.getPredicate()), node.getLimit(),
+                    TvrTableSnapshot.empty());
             context.setStatistics(stats);
 
             if (node.isLogical()) {
@@ -771,6 +780,8 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
                                        TvrVersionRange tvrVersionRange) {
         if (context.getStatistics() == null) {
             String catalogName = table.getCatalogName();
+            // the scan predicate itself: the splits are planned once for the statistics and the scan (a split cache
+            // keyed by the predicate), and Paimon reports the preimages it derived from it
             Statistics stats = GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
                     optimizerContext, catalogName, table, columnRefOperatorColumnMap, null,
                     node.getPredicate(), node.getLimit(), tvrVersionRange);
@@ -925,6 +936,14 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
             // can, and leave them out of that selectivity (ScanAppliedConjuncts).
             Statistics statistics = GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
                     optimizerContext, catalogName, table, colRefToColumnMetaMap, partitionKeys, node.getPredicate());
+            // The metadata statistics count the rows of the partitions whose keys they were given: report the
+            // conjuncts the pruner kept those partitions by, which their row count therefore includes.
+            if (node.isLogical() && statistics.getStatsSource() == Statistics.StatsSource.TABLE_METADATA
+                    && !statistics.hasReportedAppliedConjuncts()) {
+                statistics = Statistics.buildFrom(statistics).setAppliedConjuncts(
+                        ScanAppliedConjuncts.prunedPartitions((LogicalScanOperator) node, node.getPredicate()))
+                        .build();
+            }
             context.setStatistics(statistics);
 
             if (node.isLogical()) {

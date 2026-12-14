@@ -107,6 +107,7 @@ import com.starrocks.sql.ast.TruncateTableStmt;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates;
@@ -2801,13 +2802,116 @@ public class IcebergMetadata implements ConnectorMetadata {
                 || statistics.getStatsSource() != Statistics.StatsSource.TABLE_METADATA) {
             return statistics;
         }
-        Predicate<ScalarOperator> applied =
-                IcebergAppliedConjunctResolver.appliedBy(table, statistics, multiValuedIdentityColumns);
-        List<ScalarOperator> conjuncts = applied == null ? List.of()
-                : Utils.extractConjuncts(predicate).stream()
-                .filter(conjunct -> ListPartitionPruner.canPruneWithConjunct(conjunct) && applied.test(conjunct))
-                .collect(Collectors.toList());
+        List<ScalarOperator> conjuncts = manifestAppliedConjuncts(table, predicate, statistics,
+                multiValuedIdentityColumns);
         return Statistics.buildFrom(statistics).setAppliedConjuncts(conjuncts).build();
+    }
+
+    /**
+     * The conjuncts of {@code predicate} the manifest-pruned row count of {@code statistics} includes. Iceberg prunes by
+     * partition transform: a conjunct on the source column of a bucket / truncate / time transform only narrows the
+     * row count to whole transformed partitions (a range on a bucket column does not prune at all), so only a
+     * comparison of a column with constants is included when its column is identity-partitioned in every partition
+     * spec, every counted manifest holds one value of it (it is not in {@code multiValuedIdentityColumns}: a kept
+     * manifest is counted whole), and the Iceberg converter takes it strictly. A string-to-temporal cast on an identity
+     * string partition column is not converted, but the connector prunes with it outside the converted predicate (the
+     * partition residual of ExternalScanPredicates.splitStringPartitionCast); it is included only when that residual
+     * prunes on both the manifest and the file path: the CAST(c AS DATETIME) &lt;op&gt; &lt;temporal const&gt; shape
+     * the manifest range check handles, on a table without partition transform evolution.
+     * <p>
+     * An OR (or an AND inside it) is included when the converter takes it whole and strictly and each of its
+     * comparisons is on an identity column as above: the counted manifests then hold exactly its rows.
+     */
+    @VisibleForTesting
+    public static List<ScalarOperator> manifestAppliedConjuncts(IcebergTable table, ScalarOperator predicate,
+                                                                Statistics statistics,
+                                                                Set<String> multiValuedIdentityColumns) {
+        org.apache.iceberg.Table nativeTable;
+        try {
+            nativeTable = table.getNativeTable();
+        } catch (Exception e) {
+            return List.of();
+        }
+        if (nativeTable == null) {
+            return List.of();
+        }
+        org.apache.iceberg.Schema schema = nativeTable.schema();
+        Set<String> identityColumns = null;
+        for (PartitionSpec spec : nativeTable.specs().values()) {
+            Set<String> specIdentityColumns = new HashSet<>();
+            for (PartitionField field : spec.fields()) {
+                String name = schema.findColumnName(field.sourceId());
+                if (name == null) {
+                    continue;
+                }
+                if (field.transform().isIdentity()) {
+                    specIdentityColumns.add(name.toLowerCase(Locale.ROOT));
+                }
+            }
+            if (identityColumns == null) {
+                identityColumns = specIdentityColumns;
+            } else {
+                identityColumns.retainAll(specIdentityColumns);
+            }
+        }
+        if (identityColumns == null || identityColumns.isEmpty()) {
+            return List.of();
+        }
+        Set<String> identityPartitionColumns = identityColumns;
+        boolean castResidualPrunes = !table.hasPartitionTransformedEvolution();
+        Set<String> partitionSourceColumns = table.getPartitionSourceColumnNames();
+        ScalarOperatorToIcebergExpr.IcebergContext context =
+                new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct());
+        ScalarOperatorToIcebergExpr converter = new ScalarOperatorToIcebergExpr();
+        Predicate<ScalarOperator> comparisonApplied = conjunct -> {
+            if (!ListPartitionPruner.canPruneWithConjunct(conjunct)) {
+                return false;
+            }
+            IcebergPartitionPredicates.PartitionConjunct partitionConjunct =
+                    IcebergPartitionPredicates.classify(conjunct, table, identityPartitionColumns,
+                            partitionSourceColumns);
+            String name = partitionConjunct.name();
+            // a leaf (TRUE, a bare boolean column) names no column
+            if (name == null) {
+                return false;
+            }
+            if (!partitionConjunct.identityInEverySpec()) {
+                return false;
+            }
+            if (multiValuedIdentityColumns.contains(name)) {
+                return false;
+            }
+            if (ExternalScanPredicates.containsStringToTemporalCast(conjunct)) {
+                // the cast column is the identity partition column checked above, the other side a constant
+                return castResidualPrunes && PartitionCastPredicatePruner.isRangePrunable(conjunct);
+            }
+            return converter.convertStrict(List.of(conjunct), context) != null;
+        };
+        List<ScalarOperator> applied = new ArrayList<>();
+        for (ScalarOperator conjunct : Utils.extractConjuncts(predicate)) {
+            if (conjunct instanceof CompoundPredicateOperator compound && compound.isOr()) {
+                List<ScalarOperator> comparisons = new ArrayList<>();
+                if (andOrLeaves(compound, comparisons)
+                        && !ExternalScanPredicates.containsStringToTemporalCast(compound)
+                        && converter.convertStrict(List.of(compound), context) != null
+                        && comparisons.stream().allMatch(comparisonApplied)) {
+                    applied.add(conjunct);
+                }
+            } else if (comparisonApplied.test(conjunct)) {
+                applied.add(conjunct);
+            }
+        }
+        return applied;
+    }
+
+    // The leaves of an AND / OR tree, false when there is a NOT in it.
+    private static boolean andOrLeaves(ScalarOperator operator, List<ScalarOperator> leaves) {
+        if (operator instanceof CompoundPredicateOperator compound) {
+            return !compound.isNot() && andOrLeaves(compound.getChild(0), leaves)
+                    && andOrLeaves(compound.getChild(1), leaves);
+        }
+        leaves.add(operator);
+        return true;
     }
 
     private Statistics getTableStatisticsInternal(OptimizerContext session,
