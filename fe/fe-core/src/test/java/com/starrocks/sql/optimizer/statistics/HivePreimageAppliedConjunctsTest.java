@@ -51,8 +51,6 @@ import java.util.stream.Collectors;
 // date_trunc('month', dt) IN (...), pruned by the OR of its month ranges on dt) is already in the row count of the
 // kept partitions: its selectivity is not applied a second time.
 public class HivePreimageAppliedConjunctsTest {
-    private static final Statistics TABLE_METADATA =
-            Statistics.builder().setStatsSource(Statistics.StatsSource.TABLE_METADATA).build();
     private static final Statistics ANALYZE =
             Statistics.builder().setStatsSource(Statistics.StatsSource.ANALYZE).build();
 
@@ -123,6 +121,13 @@ public class HivePreimageAppliedConjunctsTest {
         predicates.setSelectedPartitionIds(List.of(1L));
     }
 
+    // The metadata statistics of the scan as the HMS path reports them: counted on the kept partitions, with the
+    // conjuncts the pruner kept them by (StatisticsCalculator#computeHMSTableScanNode).
+    private static Statistics counted(LogicalHiveScanOperator scan, ScalarOperator predicate) {
+        return Statistics.builder().setStatsSource(Statistics.StatsSource.TABLE_METADATA)
+                .setAppliedConjuncts(ScanAppliedConjuncts.prunedPartitions(scan, predicate)).build();
+    }
+
     private static List<ScalarOperator> concat(ScalarOperator first, List<ScalarOperator> rest) {
         List<ScalarOperator> result = new ArrayList<>();
         result.add(first);
@@ -143,7 +148,7 @@ public class HivePreimageAppliedConjunctsTest {
         Assertions.assertTrue(FunctionPreimage.isDisjunction(pieces.get(0)), pieces.toString());
 
         prune(scan, concat(truncIn, pieces), List.of(truncIn));
-        Assertions.assertEquals(idEq, calculator.removePartitionPredicate(predicate, scan, TABLE_METADATA));
+        Assertions.assertEquals(idEq, calculator.removePartitionPredicate(predicate, scan, counted(scan, predicate)));
 
         // ANALYZE statistics are not counted on the kept partitions
         Assertions.assertEquals(predicate, calculator.removePartitionPredicate(predicate, scan, ANALYZE));
@@ -160,7 +165,7 @@ public class HivePreimageAppliedConjunctsTest {
         Assertions.assertEquals(List.of("3: dt >= 1992-01-01", "3: dt < 1993-01-01"),
                 pieces.stream().map(ScalarOperator::toString).collect(Collectors.toList()));
         prune(scan, concat(yearEq, pieces), List.of(yearEq));
-        Assertions.assertEquals(idEq, calculator.removePartitionPredicate(predicate, scan, TABLE_METADATA));
+        Assertions.assertEquals(idEq, calculator.removePartitionPredicate(predicate, scan, counted(scan, predicate)));
     }
 
     @Test
@@ -173,13 +178,13 @@ public class HivePreimageAppliedConjunctsTest {
         LogicalHiveScanOperator scan = hiveScan(predicate);
         List<ScalarOperator> pieces = ScanAppliedConjuncts.preimagePieces(scan, truncIn);
         prune(scan, concat(truncIn, pieces), concat(truncIn, pieces));
-        Assertions.assertEquals(predicate, calculator.removePartitionPredicate(predicate, scan, TABLE_METADATA));
+        Assertions.assertEquals(predicate, calculator.removePartitionPredicate(predicate, scan, counted(scan, predicate)));
 
         // the preimage was not classified (pruning by function predicates off when the scan was pruned)
         LogicalHiveScanOperator unclassified = hiveScan(predicate);
         prune(unclassified, List.of(truncIn), List.of(truncIn));
         Assertions.assertEquals(predicate,
-                calculator.removePartitionPredicate(predicate, unclassified, TABLE_METADATA));
+                calculator.removePartitionPredicate(predicate, unclassified, counted(unclassified, predicate)));
     }
 
     @Test
@@ -193,7 +198,7 @@ public class HivePreimageAppliedConjunctsTest {
 
         ConnectContext.get().getSessionVariable().setEnableHiveFunctionPredicatePruning(false);
         Assertions.assertTrue(ScanAppliedConjuncts.preimagePieces(scan, yearEq).isEmpty());
-        Assertions.assertEquals(predicate, calculator.removePartitionPredicate(predicate, scan, TABLE_METADATA));
+        Assertions.assertEquals(predicate, calculator.removePartitionPredicate(predicate, scan, counted(scan, predicate)));
     }
 
     @Test
@@ -209,7 +214,7 @@ public class HivePreimageAppliedConjunctsTest {
         Assertions.assertTrue(ScanAppliedConjuncts.preimagePieces(scan, tsYear).isEmpty());
         Assertions.assertTrue(ScanAppliedConjuncts.preimagePieces(scan, monthEq).isEmpty());
         prune(scan, List.of(monthEq), List.of(monthEq));
-        Assertions.assertEquals(predicate, calculator.removePartitionPredicate(predicate, scan, TABLE_METADATA));
+        Assertions.assertEquals(predicate, calculator.removePartitionPredicate(predicate, scan, counted(scan, predicate)));
     }
 
     @Test
@@ -226,7 +231,7 @@ public class HivePreimageAppliedConjunctsTest {
         prune(scan, concat(yearEq, pieces), List.of(yearEq));
 
         // the rest is estimated once; dt is refined by the preimage's range, not by the function's default selectivity
-        statistics.estimate(predicate, scan, TABLE_METADATA);
+        statistics.estimate(predicate, scan, counted(scan, predicate));
         Assertions.assertEquals(List.of(idEq, Utils.compoundAnd(pieces.get(0), pieces.get(1), idEq)), estimated);
 
         // an IN list's OR of ranges does not refine dt: only the rest is estimated
@@ -235,7 +240,7 @@ public class HivePreimageAppliedConjunctsTest {
         predicate = Utils.compoundAnd(truncIn, idEq);
         scan = hiveScan(predicate);
         prune(scan, concat(truncIn, ScanAppliedConjuncts.preimagePieces(scan, truncIn)), List.of(truncIn));
-        statistics.estimate(predicate, scan, TABLE_METADATA);
+        statistics.estimate(predicate, scan, counted(scan, predicate));
         Assertions.assertEquals(List.of(idEq), estimated);
     }
 }

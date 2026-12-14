@@ -42,10 +42,12 @@ import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.ExpressionPrinter;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.Utils;
+import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates;
+import com.starrocks.sql.optimizer.rule.transformation.ListPartitionPruner;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsDeadline;
@@ -195,14 +197,69 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         // The add files are read as a stream and folded as they come; their number is not known before the log is
         // read, so the deadline (not a predicted work value) bounds the collection.
         ScanStatsWork work = new ScanStatsWork(0, 0, false);
-        Function<Statistics, Statistics> requestView = collected -> columnStatistics
+        // The conjuncts the collected row count includes, on the request's own column references: a collection
+        // reused from another scan (keyed by column names) is reported against this scan's predicate.
+        List<ScalarOperator> applied = appliedConjuncts(table, request.predicate());
+        Function<Statistics, Statistics> requestView = collected -> Statistics.buildFrom(columnStatistics
                 ? onColumnRefs(collected, columns)
                 : statisticProvider.getTableStatistics(schema,
-                        new DeltaLakeFileStats((long) collected.getOutputRowCount()), columns);
+                        new DeltaLakeFileStats((long) collected.getOutputRowCount()), columns))
+                .setAppliedConjuncts(applied).build();
         return new ScanStatsPlan(cacheKey, work, null, List.of(),
                 (deadline, interpolate) -> collectFileStatistics(table, schema, columns, request.predicate(),
                         columnStatistics, deadline),
                 requestView);
+    }
+
+    /**
+     * The conjuncts of {@code predicate} the row count of the files the statistics plan with it includes: those
+     * pruning whole partitions. Delta partitioning is identity, so a conjunct on partition columns only that prunes
+     * files by their partition values keeps exactly its rows:
+     * <ul>
+     *   <li>one the kernel predicate takes whole: the converter may take only one side of an AND, which keeps more
+     *       partitions than the conjunct;</li>
+     *   <li>a comparison of a string partition column cast to a temporal type with a constant, which the kernel
+     *       predicate leaves out and the planning evaluates on each file's partition values
+     *       (ExternalScanPredicates.splitStringPartitionCast).</li>
+     * </ul>
+     * A conjunct on a data column only skips files by their min/max and is not included.
+     */
+    @VisibleForTesting
+    public static List<ScalarOperator> appliedConjuncts(DeltaLakeTable table, ScalarOperator predicate) {
+        if (predicate == null) {
+            return List.of();
+        }
+        Metadata metadata = table.getDeltaMetadata();
+        Set<String> partitionColumns = new HashSet<>();
+        metadata.getPartitionColNames().forEach(name -> partitionColumns.add(name.toLowerCase(Locale.ROOT)));
+        Set<String> stringPartitionColumns = identityStringPartitionColumns(table, metadata.getPartitionColNames());
+        ScalarOperationToDeltaLakeExpr.DeltaLakeContext context =
+                new ScalarOperationToDeltaLakeExpr.DeltaLakeContext(metadata.getSchema(),
+                        metadata.getPartitionColNames());
+        ScalarOperationToDeltaLakeExpr converter = new ScalarOperationToDeltaLakeExpr();
+        return Utils.extractConjuncts(predicate).stream()
+                .filter(conjunct -> ExternalScanPredicates.onlyOnColumns(conjunct, partitionColumns))
+                .filter(conjunct -> ExternalScanPredicates.containsStringToTemporalCast(conjunct)
+                        ? isCastComparison(conjunct, stringPartitionColumns)
+                        : ExternalScanPredicates.convertsWhole(conjunct,
+                                expression -> converter.canConvert(expression, context)))
+                .collect(Collectors.toList());
+    }
+
+    // A residual the planning evaluates whole on each file's partition values: a comparison of one string partition
+    // column, cast or not, with a constant (CAST(p AS DATETIME) >= '2024-01-01'). Not an OR or a LIKE: a file is kept
+    // whenever the residual does not fold to false, so one side it cannot evaluate (a NULL partition value of another
+    // column, a LIKE pattern) keeps files the conjunct filters out.
+    private static boolean isCastComparison(ScalarOperator conjunct, Set<String> stringPartitionColumns) {
+        if (!ListPartitionPruner.canPruneWithConjunct(conjunct) || conjunct instanceof CompoundPredicateOperator) {
+            return false;
+        }
+        ScalarOperator operand = conjunct.getChild(0);
+        if (operand instanceof CastOperator) {
+            operand = operand.getChild(0);
+        }
+        return operand instanceof ColumnRefOperator column
+                && stringPartitionColumns.contains(column.getName().toLowerCase(Locale.ROOT));
     }
 
     // The statistics of the add files the scan keeps: the row count alone, or with the columns aggregated, when the
@@ -312,7 +369,7 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
     // `deadline`: checked before each batch and each file read, past it the iterator throws DeadlinePassed.
     // `partitionExpressionResidual`: also prune with the partition expressions the kernel predicate cannot express
     // (ExternalScanPredicates.splitPartitionResidual). The scan does; the statistics do not, so their row count still
-    // includes those rows, which the optimizer then estimates the conjuncts over (DeltaLakeAppliedConjunctResolver).
+    // includes those rows, which the optimizer then estimates the conjuncts over (appliedConjuncts).
     private CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> buildFileScanTaskIterator(
             Table table, ScalarOperator operator, boolean enableCollectColumnStats, ScanStatsDeadline deadline,
             boolean partitionExpressionResidual) {
