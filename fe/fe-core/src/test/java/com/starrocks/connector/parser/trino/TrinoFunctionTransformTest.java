@@ -576,7 +576,17 @@ public class TrinoFunctionTransformTest extends TrinoTestBase {
         assertPlanContains(sql, "<slot 12> : hll_hash(CAST(3: tc AS VARCHAR))");
 
         sql = "select merge(approx_set(\"tc\")) from tall";
-        assertPlanContains(sql, "hll_raw_agg(hll_hash(CAST(3: tc AS VARCHAR)))");
+        // the translation itself; with enable_rewrite_hll_union_to_hll_sketch_agg on, the optimizer then
+        // rewrites hll_raw_agg(hll_hash(x)) to hll_sketch_agg(x)
+        boolean rewrite = connectContext.getSessionVariable().isEnableRewriteHllUnionToHllSketchAgg();
+        try {
+            connectContext.getSessionVariable().setEnableRewriteHllUnionToHllSketchAgg(false);
+            assertPlanContains(sql, "hll_raw_agg(hll_hash(CAST(3: tc AS VARCHAR)))");
+            connectContext.getSessionVariable().setEnableRewriteHllUnionToHllSketchAgg(true);
+            assertPlanContains(sql, "hll_sketch_agg(CAST(3: tc AS VARCHAR))");
+        } finally {
+            connectContext.getSessionVariable().setEnableRewriteHllUnionToHllSketchAgg(rewrite);
+        }
     }
 
     @Test
