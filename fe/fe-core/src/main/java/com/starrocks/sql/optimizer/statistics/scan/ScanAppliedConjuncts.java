@@ -46,17 +46,13 @@ import java.util.function.Predicate;
  * the predicate afterwards, as the derivation could not follow the source's own counting rules:
  * <ul>
  *   <li>statistics from per-partition ANALYZE rows ({@link Statistics.StatsSource#ANALYZE_PARTITIONS}): the
-<<<<<<< HEAD
- *       conjuncts those rows were filtered with;</li>
-=======
- *       conjuncts those rows were filtered with, as they report them ({@link Statistics#getAppliedConjuncts()});</li>
+ *       conjuncts those rows were filtered with ({@link AnalyzedPartitionAppliedConjunctResolver});</li>
  *   <li>statistics that report their applied conjuncts ({@link Statistics#getAppliedConjuncts()}): those, including
  *       the ones the row count includes as an estimate ({@link Statistics#getEstimatedConjuncts()}), whose
  *       selectivity is in the row count all the same. A source reports only a conjunct it counted with whole: one it
  *       used only in part (an OR missing a branch, an AND missing a side) or only to skip files by their min/max is
  *       not in its row count. The metadata statistics of a Hive or Hudi scan report through {@link #prunedPartitions};
  *       </li>
->>>>>>> f18c631 ([BugFix] Report the conjuncts an external row count includes from the counter, and estimate function predicates by their preimages (#86937))
  *   <li>an OLAP list-partitioned table: the row count is the sum of the selected partitions, so every prunable
  *       partition conjunct;</li>
  *   <li>anything else (ANALYZE whole-table or default statistics, a source that does not report): none.</li>
@@ -78,21 +74,17 @@ public final class ScanAppliedConjuncts {
             return List.of();
         }
         List<ScalarOperator> conjuncts = Utils.extractConjuncts(predicate);
-<<<<<<< HEAD
-        if (scanStatistics != null && scanStatistics.getStatsSource() == Statistics.StatsSource.ANALYZE_PARTITIONS) {
-            Predicate<ScalarOperator> applied = ANALYZED_PARTITIONS.resolve(scan, scanStatistics, sessionVariable);
-            return applied == null ? List.of() : conjuncts.stream().filter(applied).toList();
-=======
         // A source that reports the conjuncts its row count includes is taken at its word. Per-partition ANALYZE rows
         // report the conjuncts they were filtered with, on the partition columns whose rows they used; a conjunct on
         // another partition column stays in the estimate.
         if (scanStatistics != null && scanStatistics.hasReportedAppliedConjuncts()) {
             List<ScalarOperator> applied = scanStatistics.getAppliedConjuncts();
             return conjuncts.stream().filter(applied::contains).toList();
->>>>>>> f18c631 ([BugFix] Report the conjuncts an external row count includes from the counter, and estimate function predicates by their preimages (#86937))
         }
         if (scanStatistics != null && scanStatistics.getStatsSource() == Statistics.StatsSource.ANALYZE_PARTITIONS) {
-            return List.of();
+            // The per-partition ANALYZE rows of this branch do not report their applied conjuncts.
+            Predicate<ScalarOperator> applied = ANALYZED_PARTITIONS.resolve(scan, scanStatistics, sessionVariable);
+            return applied == null ? List.of() : conjuncts.stream().filter(applied).toList();
         }
         // A list partition holds one value per partition (a range partition does not), so only the partition
         // conjuncts of a list partitioned table are fully reflected in the selected partitions' row count.

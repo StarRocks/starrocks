@@ -366,12 +366,6 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
     }
 
     // `deadline`: checked before each batch and each file read, past it the iterator throws DeadlinePassed.
-<<<<<<< HEAD
-=======
-    // `partitionExpressionResidual`: also prune with the partition expressions the kernel predicate cannot express
-    // (ExternalScanPredicates.splitPartitionResidual). The scan does; the statistics do not, so their row count still
-    // includes those rows, which the optimizer then estimates the conjuncts over (appliedConjuncts).
->>>>>>> f18c631 ([BugFix] Report the conjuncts an external row count includes from the counter, and estimate function predicates by their preimages (#86937))
     private CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> buildFileScanTaskIterator(
             Table table, ScalarOperator operator, boolean enableCollectColumnStats, ScanStatsDeadline deadline) {
         DeltaLakeTable deltaLakeTable = (DeltaLakeTable) table;

@@ -955,44 +955,7 @@ public class StatisticsCalculatorTest {
             Assertions.assertEquals(ge, calculator.removePartitionPredicate(ge, scan, icebergCounted(scan, ge)), t[0]);
         }
 
-<<<<<<< HEAD
         // identity partitioned in the current spec only: files of the older month(ts) spec are not pruned exactly
-        LogicalIcebergScanOperator evolved = icebergScan("partitioned_transforms_db", "t0_date_month_identity_evolution");
-        ScalarOperator tsEq = new BinaryPredicateOperator(BinaryType.EQ, icebergColumn(evolved, "ts"),
-                ConstantOperator.createDatetime(LocalDateTime.of(2024, 1, 1, 0, 0)));
-        Assertions.assertEquals(tsEq, calculator.removePartitionPredicate(tsEq, evolved, ICEBERG_TABLE_METADATA));
-=======
-        // a comparison on the source column of a time transform is extrapolated into each manifest's row count
-        LogicalIcebergScanOperator day = icebergScan("partitioned_transforms_db", "t0_day");
-        ScalarOperator dayGe = new BinaryPredicateOperator(BinaryType.GE, icebergColumn(day, "ts"),
-                ConstantOperator.createDatetime(LocalDateTime.of(2024, 1, 1, 0, 0)));
-        Assertions.assertEquals(ConstantOperator.TRUE,
-                calculator.removePartitionPredicate(dayGe, day, icebergCounted(day, dayGe)));
-        Assertions.assertEquals(dayGe, calculator.removePartitionPredicate(dayGe, day, null));
-        // with a known column statistic of ts the range still narrows rows inside the kept days, so it stays
-        Statistics dayWithColumnStats = Statistics.builder().setStatsSource(Statistics.StatsSource.TABLE_METADATA)
-                .addColumnStatistic(icebergColumn(day, "ts"),
-                        ColumnStatistic.builder().setMinValue(0).setMaxValue(1e9).setDistinctValuesCount(1000)
-                                .setNullsFraction(0).setAverageRowSize(8).build())
-                .build();
-        Assertions.assertEquals(dayGe,
-                calculator.removePartitionPredicate(dayGe, day, icebergCounted(day, dayGe, dayWithColumnStats)));
-        // ... but not an equality (it selects much less than its day), a shape the extrapolation does not read (!=),
-        // nor a cast of the column
-        ScalarOperator dayEq = new BinaryPredicateOperator(BinaryType.EQ, icebergColumn(day, "ts"),
-                ConstantOperator.createDatetime(LocalDateTime.of(2024, 1, 1, 10, 0)));
-        Assertions.assertEquals(dayEq, calculator.removePartitionPredicate(dayEq, day, icebergCounted(day, dayEq)));
-        ScalarOperator dayNe = new BinaryPredicateOperator(BinaryType.NE, icebergColumn(day, "ts"),
-                ConstantOperator.createDatetime(LocalDateTime.of(2024, 1, 1, 0, 0)));
-        Assertions.assertEquals(dayNe, calculator.removePartitionPredicate(dayNe, day, icebergCounted(day, dayNe)));
-        ScalarOperator castDayGe = new BinaryPredicateOperator(BinaryType.GE,
-                new CastOperator(DateType.DATE, icebergColumn(day, "ts")),
-                ConstantOperator.createDate(LocalDateTime.of(2024, 1, 1, 0, 0)));
-        Assertions.assertEquals(castDayGe,
-                calculator.removePartitionPredicate(castDayGe, day, icebergCounted(day, castDayGe)));
-
-        // identity partitioned in the current spec only: files of the older month(ts) spec are not pruned exactly,
-        // and an identity field is not extrapolated
         LogicalIcebergScanOperator evolved = icebergScan("partitioned_transforms_db", "t0_date_month_identity_evolution");
         ScalarOperator tsEq = new BinaryPredicateOperator(BinaryType.EQ, icebergColumn(evolved, "ts"),
                 ConstantOperator.createDatetime(LocalDateTime.of(2024, 1, 1, 0, 0)));
@@ -1000,7 +963,6 @@ public class StatisticsCalculatorTest {
         ScalarOperator tsGe = new BinaryPredicateOperator(BinaryType.GE, icebergColumn(evolved, "ts"),
                 ConstantOperator.createDatetime(LocalDateTime.of(2024, 1, 1, 0, 0)));
         Assertions.assertEquals(tsGe, calculator.removePartitionPredicate(tsGe, evolved, icebergCounted(evolved, tsGe)));
->>>>>>> f18c631 ([BugFix] Report the conjuncts an external row count includes from the counter, and estimate function predicates by their preimages (#86937))
 
         // after a partition transform evolution the file partition values are not read, so the cast residual keeps
         // every file and the cast stays
