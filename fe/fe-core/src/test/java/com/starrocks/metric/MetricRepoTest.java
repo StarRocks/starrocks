@@ -26,13 +26,7 @@ import com.starrocks.common.Version;
 import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.http.rest.MetricsAction;
 import com.starrocks.journal.JournalType;
-<<<<<<< HEAD
-=======
-import com.starrocks.lake.compaction.CompactionMgr;
-import com.starrocks.lake.compaction.PartitionIdentifier;
-import com.starrocks.lake.compaction.Quantiles;
 import com.starrocks.memory.ProcessMemoryStats;
->>>>>>> ee004940615... [Enhancement] Add FE metrics for the heap after GC and for the memory of the process (#72484)
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ConnectScheduler;
 import com.starrocks.rpc.BrpcProxy;
@@ -40,6 +34,8 @@ import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.service.ExecuteEnv;
 import com.starrocks.sql.plan.PlanTestBase;
 import com.starrocks.thrift.TNetworkAddress;
+import mockit.Mock;
+import mockit.MockUp;
 import org.apache.commons.lang3.StringUtils;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
