@@ -1294,10 +1294,17 @@ protected:
                             int32_t unique_id) {
         TColumn column;
         column.column_name = name;
-        column.column_type.type = type;
+        TScalarType scalar_type;
+        scalar_type.__set_type(type);
         if (type == TPrimitiveType::VARCHAR) {
-            column.column_type.__set_len(3);
+            scalar_type.__set_len(3);
         }
+        TTypeNode type_node;
+        type_node.__set_type(TTypeNodeType::SCALAR);
+        type_node.__set_scalar_type(scalar_type);
+        TTypeDesc type_desc;
+        type_desc.types.push_back(type_node);
+        column.__set_type_desc(type_desc);
         column.__set_is_key(is_key);
         column.__set_is_allow_null(allow_null);
         if (!is_key) {
