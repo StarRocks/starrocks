@@ -1033,6 +1033,15 @@ SELECT * FROM information_schema.be_configs WHERE NAME LIKE "%<name_pattern>%"
 - 描述：存算分离集群中，主键索引的目标文件大小。
 - 引入版本：-
 
+### pk_index_large_sstable_bloom_filter_bits_per_key
+
+- 默认值：10
+- 类型：Int
+- 单位：-
+- 是否动态：是
+- 描述：存算分离集群中，主键索引大规模 Compaction 输出的 SST 文件里，Bloom Filter 每个 key 占用的 bit 数。合并 base 层的 Compaction，或者输入达到 tablet 索引文件总大小四分之一及以上的 Compaction，都算大规模 Compaction。这些文件存放了绝大多数 key，它们的 Bloom Filter 占了常驻索引内存的大头。其余 Compaction 的输出以及内存表刷盘生成的文件始终使用 10 bit。调小该值可以省内存，但误判率会升高：导入时如果要查找尚不存在的 key（例如写入新 key、删除不存在的 key），Publish 阶段会多读索引块。内部测试中，设为 `8` 时常驻 Bloom Filter 内存减少约 18%，对 Publish 延迟几乎没有影响；设为 `6` 时减少约 26%，但写入新 key 时读取的索引块增加到约 3 倍。修改后只对之后 Compaction 写出的 SST 文件生效，已有文件要等 Compaction 重写后才会用上新值。
+- 引入版本：-
+
 ### pk_index_eager_build_threshold_bytes
 
 - 默认值：104857600

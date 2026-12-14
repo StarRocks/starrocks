@@ -219,7 +219,7 @@ Status KeyValueMerger::create_table_builder() {
     ASSIGN_OR_RETURN(auto wf, fs::new_writable_file(wopts, location));
     sstable::Options options;
     std::unique_ptr<sstable::FilterPolicy> filter_policy;
-    filter_policy.reset(const_cast<sstable::FilterPolicy*>(sstable::NewBloomFilterPolicy(10)));
+    filter_policy.reset(const_cast<sstable::FilterPolicy*>(sstable::NewBloomFilterPolicy(_bloom_filter_bits_per_key)));
     options.filter_policy = filter_policy.get();
     std::unique_ptr<sstable::TableBuilder> table_builder = std::make_unique<sstable::TableBuilder>(options, wf.get());
     _output_builders.emplace_back(TableBuilderWrapper{filename, encryption_meta, std::move(wf),
