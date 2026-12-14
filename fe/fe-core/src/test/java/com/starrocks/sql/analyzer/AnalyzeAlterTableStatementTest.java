@@ -244,7 +244,7 @@ public class AnalyzeAlterTableStatementTest {
                     "alter table t0 add column if not exists " + columnName + " varbinary");
             AddColumnClause singleClause = (AddColumnClause) single.getAlterClauseList().get(0);
             Assertions.assertTrue(singleClause.isIfNotExists());
-            Assertions.assertEquals(TypeFactory.getMaxVarbinaryLength(),
+            Assertions.assertEquals(TypeFactory.getOlapMaxVarcharLength(),
                     ((ScalarType) singleClause.getColumnDef().getType()).getLength());
 
             AlterTableStmt multiple = (AlterTableStmt) analyzeSuccess(
@@ -252,7 +252,7 @@ public class AnalyzeAlterTableStatementTest {
             AddColumnsClause multipleClause = (AddColumnsClause) multiple.getAlterClauseList().get(0);
             Assertions.assertTrue(multipleClause.isIfNotExists());
             Assertions.assertEquals(2, multipleClause.getColumnDefs().size());
-            Assertions.assertEquals(TypeFactory.getMaxVarbinaryLength(),
+            Assertions.assertEquals(TypeFactory.getOlapMaxVarcharLength(),
                     ((ScalarType) multipleClause.getColumnDefs().get(0).getType()).getLength());
         }
 

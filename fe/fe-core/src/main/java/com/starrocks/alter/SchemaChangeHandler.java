@@ -3247,17 +3247,12 @@ public class SchemaChangeHandler extends AlterHandler {
                 throw new DdlException("Can not alter table when there are temp partitions in table");
             }
 
-<<<<<<< HEAD
-=======
-            checkColumnNotUsedByRowTtl(olapTable, alterClause);
-
             alterClause = skipExistingAddColumns(alterClause, olapTable, indexMetaIdToSchema);
             if (alterClause == null) {
                 continue;
             }
             effectiveAlterClauses.add(alterClause);
 
->>>>>>> 6daf50670ff... [Enhancement][RB-632] Support ALTER TABLE ADD COLUMN IF NOT EXISTS (#66455)
             if (alterClause instanceof AddColumnClause) {
                 // add column
                 fastSchemaEvolution &=
