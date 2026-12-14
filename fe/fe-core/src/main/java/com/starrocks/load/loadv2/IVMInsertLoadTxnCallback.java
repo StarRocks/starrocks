@@ -83,11 +83,12 @@ public class IVMInsertLoadTxnCallback implements InsertLoadTxnCallback {
         }
         this.capturedOwner = asyncRefreshContext.getTempTvrOwnerStartTaskRunId();
         // The window is read back from the MV at commit time. If another run has put its own there, that window ends
-        // past what this insert read, and committing it would skip the changes in between for good.
-        if (!Strings.isNullOrEmpty(stagingOwner) && capturedOwner != null && !capturedOwner.equals(stagingOwner)) {
+        // past what this insert read, and committing it would skip the changes in between for good. If none is there,
+        // committing would apply the window without recording it, and the next refresh would read it again.
+        if (!Strings.isNullOrEmpty(stagingOwner) && !stagingOwner.equals(capturedOwner)) {
             throw new TransactionException(String.format("Materialized view %s cannot commit its incremental refresh: "
-                    + "task run %s replaced the change window that task run %s staged",
-                    mv.getName(), capturedOwner, stagingOwner));
+                    + "the change window that task run %s staged is %s", mv.getName(), stagingOwner,
+                    capturedOwner == null ? "gone" : "replaced by task run " + capturedOwner));
         }
 
         // apply the delta into baseTableInfoTvrDeltaMap
