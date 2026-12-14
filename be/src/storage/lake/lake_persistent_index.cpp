@@ -833,7 +833,10 @@ Status LakePersistentIndex::parallel_major_compact(lake::LakePersistentIndexPara
 }
 
 Status LakePersistentIndex::apply_opcompaction(const TabletMetadataPtr& metadata,
-                                               const TxnLogPB_OpCompaction& op_compaction) {
+                                               const TxnLogPB_OpCompaction& op_compaction, bool* applied) {
+    if (applied != nullptr) {
+        *applied = true;
+    }
     if (_memtable == nullptr) {
         return Status::OK(); // nothing built yet; a no-op, as before the merge
     }
@@ -844,6 +847,51 @@ Status LakePersistentIndex::apply_opcompaction(const TabletMetadataPtr& metadata
     if (block_cache == nullptr) {
         return Status::InternalError("Block cache is null.");
     }
+
+    // The input filesets are looked up before the outputs are opened: a moved output keeps its input's delete
+    // vector, which cannot be loaded once a full replication replaced the delete vector files.
+    // Collect all input sstable filenames unconditionally, so that standalone filesets
+    // (which match by filename) can always be found — even when the input sstable has a
+    // fileset_id. This handles the case where an sstable was written with fileset_id but
+    // the in-memory fileset is classified as standalone (no range field), which would
+    // previously cause "no matching sstable fileset found" errors.
+    std::unordered_set<std::string> input_sstable_filenames;
+    std::unordered_set<UniqueId> fileset_ids;
+    for (const auto& input_sstable : op_compaction.input_sstables()) {
+        input_sstable_filenames.insert(input_sstable.filename());
+        if (input_sstable.has_fileset_id()) {
+            fileset_ids.insert(input_sstable.fileset_id());
+        }
+    }
+    // Whether contains this fileset.
+    // Standalone filesets (no range) are matched by filename; non-standalone by fileset_id.
+    auto fileset_contains_func = [&](const std::unique_ptr<PersistentIndexSstableFileset>& fileset) {
+        if (fileset->is_standalone_sstable()) {
+            return input_sstable_filenames.contains(fileset->standalone_sstable_filename());
+        }
+        return fileset_ids.contains(fileset->fileset_id());
+    };
+    // 1. Find the starting position of the contiguous sstable fileset to be removed.
+    auto start_it = std::find_if(_sstable_filesets.begin(), _sstable_filesets.end(),
+                                 [&](const std::unique_ptr<PersistentIndexSstableFileset>& fileset) {
+                                     return fileset_contains_func(fileset);
+                                 });
+    if (start_it == _sstable_filesets.end()) {
+        if (applied != nullptr) {
+            *applied = false;
+            return Status::OK();
+        }
+        return Status::InternalError(
+                fmt::format("no matching sstable fileset found for compaction in tablet {}", _tablet_id));
+    }
+
+    // 2. Find the end position of the contiguous range.
+    // Since the sstable filesets are guaranteed to be contiguous, we just need to find the first one
+    // after start_it that is NOT in filenames.
+    auto end_it = std::find_if(start_it, _sstable_filesets.end(),
+                               [&](const std::unique_ptr<PersistentIndexSstableFileset>& fileset) {
+                                   return !fileset_contains_func(fileset);
+                               });
 
     // A compaction output sstable may carry an embedded delete vector (the parallel-compaction
     // "move" path keeps the input sstable's); loading it needs the tablet metadata, like init() --
@@ -874,45 +922,6 @@ Status LakePersistentIndex::apply_opcompaction(const TabletMetadataPtr& metadata
         new_sstable_fileset = std::make_unique<PersistentIndexSstableFileset>();
         RETURN_IF_ERROR(new_sstable_fileset->init(new_sstables));
     }
-
-    // Collect all input sstable filenames unconditionally, so that standalone filesets
-    // (which match by filename) can always be found — even when the input sstable has a
-    // fileset_id. This handles the case where an sstable was written with fileset_id but
-    // the in-memory fileset is classified as standalone (no range field), which would
-    // previously cause "no matching sstable fileset found" errors.
-    std::unordered_set<std::string> input_sstable_filenames;
-    std::unordered_set<UniqueId> fileset_ids;
-    for (const auto& input_sstable : op_compaction.input_sstables()) {
-        input_sstable_filenames.insert(input_sstable.filename());
-        if (input_sstable.has_fileset_id()) {
-            fileset_ids.insert(input_sstable.fileset_id());
-        }
-    }
-    // Whether contains this fileset.
-    // Standalone filesets (no range) are matched by filename; non-standalone by fileset_id.
-    auto fileset_contains_func = [&](const std::unique_ptr<PersistentIndexSstableFileset>& fileset) {
-        if (fileset->is_standalone_sstable()) {
-            return input_sstable_filenames.contains(fileset->standalone_sstable_filename());
-        }
-        return fileset_ids.contains(fileset->fileset_id());
-    };
-    // 1. Find the starting position of the contiguous sstable fileset to be removed.
-    auto start_it = std::find_if(_sstable_filesets.begin(), _sstable_filesets.end(),
-                                 [&](const std::unique_ptr<PersistentIndexSstableFileset>& fileset) {
-                                     return fileset_contains_func(fileset);
-                                 });
-    if (start_it == _sstable_filesets.end()) {
-        return Status::InternalError(
-                fmt::format("no matching sstable fileset found for compaction in tablet {}", _tablet_id));
-    }
-
-    // 2. Find the end position of the contiguous range.
-    // Since the sstable filesets are guaranteed to be contiguous, we just need to find the first one
-    // after start_it that is NOT in filenames.
-    auto end_it = std::find_if(start_it, _sstable_filesets.end(),
-                               [&](const std::unique_ptr<PersistentIndexSstableFileset>& fileset) {
-                                   return !fileset_contains_func(fileset);
-                               });
 
     // 3. Erase the range [start_it, end_it).
     // The erase method returns an iterator pointing to the position immediately following
