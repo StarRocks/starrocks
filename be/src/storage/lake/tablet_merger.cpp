@@ -2079,6 +2079,7 @@ StatusOr<LegacyRebuildOutputWriter> open_legacy_rebuild_output(TabletManager* ta
     sstable::Options builder_options;
     writer.filter_policy.reset(const_cast<sstable::FilterPolicy*>(sstable::NewBloomFilterPolicy(10)));
     builder_options.filter_policy = writer.filter_policy.get();
+    builder_options.index_block_restart_interval = PersistentIndexSstable::index_block_restart_interval();
     writer.table_builder = std::make_unique<sstable::TableBuilder>(builder_options, writer.writable_file.get());
     return writer;
 }
