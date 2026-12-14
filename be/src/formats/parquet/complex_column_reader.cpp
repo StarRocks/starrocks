@@ -17,11 +17,7 @@
 #include <fmt/core.h>
 
 #include <algorithm>
-<<<<<<< HEAD
-=======
 #include <boost/algorithm/string/predicate.hpp>
-#include <limits>
->>>>>>> 5176fa5 ([Enhancement] Skip row groups by a LIKE prefix on a shredded string path (#85038))
 #include <optional>
 #include <string_view>
 #include <unordered_set>
