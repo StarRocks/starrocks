@@ -31,8 +31,12 @@ public:
     // default is infinite.
     SeekTuple() = default;
 
-    SeekTuple(Schema schema, std::vector<Datum> values)
-            : _rep(std::make_shared<const Rep>(Rep{std::move(schema), std::move(values)})) {
+    SeekTuple(Schema schema, std::vector<Datum> values) {
+        auto rep = std::make_shared<Rep>(Rep{std::move(schema), std::move(values)});
+        // Copying a Schema marks the source as sharing its name index. Do it once here, before the tuple is
+        // shared, so that copies of schema() made by concurrent readers only read the source.
+        { [[maybe_unused]] Schema mark_shared(rep->schema); }
+        _rep = std::move(rep);
 #ifndef NDEBUG
         const Schema& s = _rep->schema;
         if (s.sort_key_idxes().empty()) {
