@@ -149,18 +149,18 @@ public class ScanStatisticsPredicatesTest {
     }
 
     @Test
-    public void testPaimonReportsThePreimagesItPlansWith() {
-        // Paimon counts with the scan predicate itself, so the statistics and the scan share one split plan, and
-        // reports the preimages its planning derives: what the estimate takes the function predicates as
+    public void testPaimonAcceptsThePreimagesOfTheEstimate() {
+        // the split count accepts the preimages of the estimated predicate: what the estimate takes the function
+        // predicates as
         PaimonTable table = paimonTable();
         ScalarOperator yearEq = eq(call("year", dt), 2024);
         ScalarOperator monthEq = eq(call("month", dt), 3);
         for (ScalarOperator predicate : List.of(yearEq, Utils.compoundAnd(yearEq, monthEq))) {
             List<ScalarOperator> estimated = Utils.extractConjuncts(ScanStatisticsPredicates.estimated(table, predicate));
-            Assertions.assertEquals(estimated, PaimonMetadata.appliedConjuncts(table.getNativeTable(), predicate));
+            Assertions.assertEquals(estimated, PaimonMetadata.acceptedConjuncts(table.getNativeTable(), estimated));
         }
-        // a data column is not reported, nor is its function predicate
+        // a data column is not accepted, nor is its function predicate
         ScalarOperator idAbs = eq(call("abs", id), 1);
-        Assertions.assertEquals(List.of(), PaimonMetadata.appliedConjuncts(table.getNativeTable(), idAbs));
+        Assertions.assertEquals(List.of(), PaimonMetadata.acceptedConjuncts(table.getNativeTable(), List.of(idAbs)));
     }
 }

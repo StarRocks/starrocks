@@ -33,7 +33,6 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
-import com.starrocks.sql.optimizer.operator.scalar.LikePredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.type.DateType;
@@ -303,7 +302,7 @@ public class DeltaLakeStatisticsEnumerationTest {
             long one = (long) stats(metadata, env, oc, columns, eq(dt, "2025-0001")).getOutputRowCount();
             long two = (long) stats(metadata, env, oc, columns, eq(dt, "2025-0002")).getOutputRowCount();
             ScalarOperator either = CompoundPredicateOperator.or(eq(dt, "2025-0001"), eq(dt, "2025-0002"));
-            // a data column only skips files by their min/max
+            // a data column comparison is accepted and interpolated by each file's min/max
             ScalarOperator dataRange = new BinaryPredicateOperator(BinaryType.GT, c1, ConstantOperator.createBigint(1));
             // only one side of the AND is converted: the files of dt = '2025-0001' stay, beyond the conjunct's rows
             ScalarOperator partial = CompoundPredicateOperator.or(
@@ -314,7 +313,8 @@ public class DeltaLakeStatisticsEnumerationTest {
             Statistics collected = stats(metadata, env, oc, columns, Utils.compoundAnd(either, partial));
             Assertions.assertEquals(one + two, (long) collected.getOutputRowCount());
             Assertions.assertEquals(List.of(either), collected.getAppliedConjuncts());
-            Assertions.assertEquals(List.of(either), stats(metadata, env, oc, columns, predicate).getAppliedConjuncts());
+            Assertions.assertEquals(List.of(either, dataRange),
+                    stats(metadata, env, oc, columns, predicate).getAppliedConjuncts());
 
             // another scan of the snapshot with the same predicate reuses the collection: reported on its references
             Map<ColumnRefOperator, Column> other = columns(env, oc);
@@ -328,20 +328,17 @@ public class DeltaLakeStatisticsEnumerationTest {
     }
 
     @Test
-    public void testReportsAStringPartitionCastComparisonOnly() throws Exception {
+    public void testDoesNotAcceptAStringPartitionCast() throws Exception {
         OptimizerContext oc = optimizerContext(true);
         DeltaLakePlanningBench.Env env = DeltaLakePlanningBench.openTable(path);
         ColumnRefOperator dt = ref(columns(env, oc), "dt");
-        // dt is a string partition column: the planning evaluates its casts on each file's partition value
+        // dt is a string partition column: the scan evaluates its casts on each file's partition value, keeping a
+        // file it cannot fold, so the count cannot promise the cast's rows
         ScalarOperator castGe = new BinaryPredicateOperator(BinaryType.GE, new CastOperator(DateType.DATETIME, dt),
                 ConstantOperator.createDatetime(LocalDateTime.of(2025, 1, 1, 0, 0)));
-        Assertions.assertEquals(List.of(castGe), DeltaLakeMetadata.appliedConjuncts(env.table, castGe));
-        // an OR the residual may not fold (a LIKE, or a NULL partition value) keeps files: not reported
-        ScalarOperator castOrLike = CompoundPredicateOperator.or(castGe, new LikePredicateOperator(
-                LikePredicateOperator.LikeType.LIKE, dt, ConstantOperator.createVarchar("2025_03%")));
+        Assertions.assertEquals(List.of(), DeltaLakeMetadata.acceptedConjuncts(env.table, castGe));
         ScalarOperator castOrEq = CompoundPredicateOperator.or(castGe, eq(dt, "2025-0001"));
-        Assertions.assertEquals(List.of(), DeltaLakeMetadata.appliedConjuncts(env.table,
-                Utils.compoundAnd(castOrLike, castOrEq)));
+        Assertions.assertEquals(List.of(), DeltaLakeMetadata.acceptedConjuncts(env.table, castOrEq));
         ConnectContext.remove();
     }
 }

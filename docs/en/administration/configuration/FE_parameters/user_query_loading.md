@@ -692,6 +692,15 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Description: The planning time one Iceberg scan may spend reading table metadata for its file-level statistics (the manifest entries of a snapshot: the row count of the selected partitions with deletion vectors subtracted and, with the session variable `enable_iceberg_column_statistics`, the aggregated column bounds). Only the manifest entries the scan planner keeps in memory are read: a scan whose manifests are not in memory keeps the cheaper estimates, so the first query on a table may not get file-level statistics until a query has cached its manifests. The time is predicted before anything is read, from the manifests to open and the entries to decode; a scan predicted above the budget keeps the cheaper estimates (manifest list, ANALYZE statistics, or defaults), and a collection running past the budget by half again gives up. The entries are read as a stream and no file list is kept, so the scan's incremental scan range delivery is not affected. Incremental reads and scans with LIMIT do not use it. `0` turns file-level statistics off; a negative value such as `-1` sets no limit and also reads the manifests not in memory (for tests that need stable file-level statistics). It takes precedence over `external_scan_stats_planning_budget_ms`, which is kept for compatibility and still applies while this parameter is at its default.
 - Introduced in: -
 
+### `paimon_scan_stats_planning_budget_ms`
+
+- Default: -1
+- Type: Long
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: The planning time one Paimon scan may spend planning its splits for its row count when the table has no ANALYZE statistics and no native Paimon table statistics are used. The split planning is not interrupted: a result finished past the budget by half again is dropped and the scan is planned with the default statistics. A negative value such as `-1` sets no limit; `0` turns these statistics off.
+- Introduced in: -
+
 ### `histogram_batch_insert_buffer_size`
 
 - Default: 20971520
