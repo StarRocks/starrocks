@@ -504,7 +504,7 @@ StatusOr<WriterAndStream> ORCFileWriterFactory::create(const string& path) const
                                                                            .content_type = http::ContentType::ORC},
                                                        path));
     auto rollback_action = [fs = _fs, path = path]() {
-        WARN_IF_ERROR(ignore_not_found(fs->delete_file(path)), "fail to delete file");
+        WARN_IF_ERROR(ignore_not_found(fs->delete_file(path)), "Failed to delete " + path);
     };
     auto column_evaluators = ColumnEvaluator::clone(_column_evaluators);
     auto types = ColumnEvaluator::types(_column_evaluators);
@@ -517,6 +517,7 @@ StatusOr<WriterAndStream> ORCFileWriterFactory::create(const string& path) const
     return WriterAndStream{
             .stream = std::move(async_output_stream),
             .writer = std::move(writer),
+            .rollback_action = std::move(rollback_action),
     };
 }
 
