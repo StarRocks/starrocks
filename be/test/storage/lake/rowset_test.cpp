@@ -3271,6 +3271,37 @@ TEST_F(LakeRowsetTest, test_read_with_runtime_state_not_cancelled) {
     ASSERT_EQ(count_rows_from_iters(iters), 3 * (22 + 12));
 }
 
+// Test: an aborted op_parallel_compaction gives back the new files of every subtask, and the rows mappers that a
+// compaction leaves only its txn log referring to.
+TEST_F(LakeRowsetTest, test_collect_files_in_log_op_parallel_compaction) {
+    TxnLogPB txn_log;
+    txn_log.set_tablet_id(_tablet_metadata->id());
+    txn_log.set_txn_id(next_id());
+    auto* op_parallel = txn_log.mutable_op_parallel_compaction();
+    for (int i = 0; i < 2; i++) {
+        auto* subtask = op_parallel->add_subtask_compactions();
+        subtask->add_input_rowsets(i + 1);
+        subtask->mutable_output_rowset()->add_segment_metas()->set_filename(fmt::format("sub{}.dat", i));
+        subtask->set_new_segment_offset(0);
+        subtask->set_new_segment_count(1);
+        subtask->add_ssts()->set_name(fmt::format("sub{}.sst", i));
+        subtask->mutable_lcrm_file()->set_name(fmt::format("sub{}.lcrm", i));
+    }
+    op_parallel->add_orphan_lcrm_files()->set_name("merged.lcrm");
+
+    std::vector<std::string> files_to_delete;
+    collect_files_in_log(_tablet_mgr.get(), txn_log, &files_to_delete);
+
+    auto contains = [&](const std::string& substr) {
+        return std::any_of(files_to_delete.begin(), files_to_delete.end(),
+                           [&](const std::string& f) { return f.find(substr) != std::string::npos; });
+    };
+    EXPECT_EQ(7u, files_to_delete.size());
+    for (const auto* name : {"sub0.dat", "sub1.dat", "sub0.sst", "sub1.sst", "sub0.lcrm", "sub1.lcrm", "merged.lcrm"}) {
+        EXPECT_TRUE(contains(name)) << name;
+    }
+}
+
 // Test: collect_files_in_log collects .vi files for op_write abort
 TEST_F(LakeRowsetTest, test_collect_files_in_log_op_write_vi_files) {
     TxnLogPB txn_log;

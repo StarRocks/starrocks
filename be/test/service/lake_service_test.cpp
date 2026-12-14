@@ -55,9 +55,11 @@
 #include "service/brpc_service_test_util.h"
 #include "storage/chunk_helper.h"
 #include "storage/del_vector.h"
+#include "storage/lake/compaction_result_manager.h"
 #include "storage/lake/filenames.h"
 #include "storage/lake/fixed_location_provider.h"
 #include "storage/lake/join_path.h"
+#include "storage/lake/lake_compaction_manager.h"
 #include "storage/lake/meta_file.h"
 #include "storage/lake/metacache.h"
 #include "storage/lake/schema_change.h"
@@ -7190,6 +7192,383 @@ TEST_F(LakeServiceTest, test_build_vector_index_request_built_version_floor) {
     ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
     ASSERT_EQ(0, response.status().status_code());
     EXPECT_EQ(1, response.new_built_version());
+}
+
+// ===== Autonomous compaction COLLECT_AND_PUBLISH path =====
+// These tests drive LakeServiceImpl::compact_collect_and_publish against the
+// real lake fixture (real TabletManager + real CompactionResultManager from
+// ExecEnv) so we cover the request validation, the result-mgr load/merge/
+// delete loop, and the response.status_code = 0 final write. The BE Coverage
+// Report previously flagged this method at 1.96% (1/51 lines).
+
+TEST_F(LakeServiceTest, test_compact_collect_and_publish_missing_visible_version) {
+    brpc::Controller cntl;
+    CompactRequest request;
+    CompactResponse response;
+    request.add_tablet_ids(_tablet_id);
+    request.set_txn_id(next_id());
+    request.set_new_version(2);
+    // visible_version intentionally missing
+    _lake_service.compact_collect_and_publish(&cntl, &request, &response, nullptr);
+    ASSERT_TRUE(cntl.Failed());
+    ASSERT_NE(std::string::npos, cntl.ErrorText().find("visible_version"));
+}
+
+TEST_F(LakeServiceTest, test_compact_collect_and_publish_missing_new_version) {
+    brpc::Controller cntl;
+    CompactRequest request;
+    CompactResponse response;
+    request.add_tablet_ids(_tablet_id);
+    request.set_txn_id(next_id());
+    request.set_visible_version(1);
+    // new_version intentionally missing
+    _lake_service.compact_collect_and_publish(&cntl, &request, &response, nullptr);
+    ASSERT_TRUE(cntl.Failed());
+    ASSERT_NE(std::string::npos, cntl.ErrorText().find("visible_version"));
+}
+
+TEST_F(LakeServiceTest, test_compact_collect_and_publish_missing_txn_id) {
+    brpc::Controller cntl;
+    CompactRequest request;
+    CompactResponse response;
+    request.add_tablet_ids(_tablet_id);
+    request.set_visible_version(1);
+    request.set_new_version(2);
+    // txn_id intentionally missing
+    _lake_service.compact_collect_and_publish(&cntl, &request, &response, nullptr);
+    ASSERT_TRUE(cntl.Failed());
+    ASSERT_EQ("missing txn_id", cntl.ErrorText());
+}
+
+TEST_F(LakeServiceTest, test_compact_collect_and_publish_no_local_results) {
+    // result_mgr has nothing for _tablet_id -> the tablet is counted as
+    // "without_compaction"; no put_txn_log call, response succeeds with
+    // status_code = 0 (so the FE-side Future<CompactResponse> does NOT see
+    // a null payload). No failed_tablets entries.
+    brpc::Controller cntl;
+    CompactRequest request;
+    CompactResponse response;
+    int64_t fresh_tablet = next_id();
+    request.add_tablet_ids(fresh_tablet);
+    request.set_txn_id(next_id());
+    request.set_visible_version(1);
+    request.set_new_version(2);
+    _lake_service.compact_collect_and_publish(&cntl, &request, &response, nullptr);
+    ASSERT_FALSE(cntl.Failed());
+    ASSERT_EQ(0, response.failed_tablets_size());
+    ASSERT_TRUE(response.has_status());
+    ASSERT_EQ(0, response.status().status_code());
+}
+
+// Only a publish enqueues a tablet for autonomous compaction, so an idle tablet whose compaction failed or was skipped
+// gets no other chance: a collect that finds no result for a tablet enqueues it, also when its metadata is not cached.
+TEST_F(LakeServiceTest, test_compact_collect_and_publish_enqueues_tablets_without_results) {
+    auto* mgr = lake::LakeCompactionManager::instance();
+    mgr->stop();
+    mgr->start(_tablet_mgr, nullptr);
+    const bool saved_enabled = config::enable_lake_autonomous_compaction;
+    const double saved_threshold = config::lake_autonomous_compaction_score_threshold;
+    config::enable_lake_autonomous_compaction = true;
+    config::lake_autonomous_compaction_score_threshold = 0;
+    std::atomic<int> dispatched{0};
+    SyncPoint::GetInstance()->SetCallBack("LakeCompactionManager::try_dispatch_one_locked:compact", [&](void* arg) {
+        *static_cast<bool*>(arg) = true;
+        dispatched.fetch_add(1);
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp restore([&] {
+        SyncPoint::GetInstance()->DisableProcessing();
+        SyncPoint::GetInstance()->ClearAllCallBacks();
+        config::enable_lake_autonomous_compaction = saved_enabled;
+        config::lake_autonomous_compaction_score_threshold = saved_threshold;
+        mgr->stop();
+        mgr->start(_tablet_mgr, StorageEnv::GetInstance()->lake_compaction_result_manager());
+    });
+
+    auto collect = [&] {
+        brpc::Controller cntl;
+        CompactRequest request;
+        CompactResponse response;
+        request.add_tablet_ids(_tablet_id);
+        request.set_txn_id(next_id());
+        request.set_visible_version(1);
+        request.set_new_version(2);
+        _lake_service.compact_collect_and_publish(&cntl, &request, &response, nullptr);
+        ASSERT_FALSE(cntl.Failed());
+        ASSERT_EQ(0, response.compact_stats_size());
+    };
+    auto wait_dispatched = [&](int n) {
+        for (int i = 0; i < 500 && dispatched.load() < n; i++) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return dispatched.load();
+    };
+
+    collect();
+    EXPECT_EQ(1, wait_dispatched(1));
+    mgr->notify_task_finished(_tablet_id, {});
+
+    // As after a CN restart: the collect reads the metadata itself.
+    _tablet_mgr->erase_latest_cached_tablet_metadata(_tablet_id);
+    collect();
+    EXPECT_EQ(2, wait_dispatched(2));
+    mgr->notify_task_finished(_tablet_id, {});
+}
+
+TEST_F(LakeServiceTest, test_compact_collect_and_publish_with_local_results) {
+    // Seed a CompactionResultPB for _tablet_id at base_version=1, then call
+    // compact_collect_and_publish with visible_version=1 / new_version=2.
+    // After the call:
+    //   - put_txn_log must have produced a TxnLog (merge_results_to_txn_log path),
+    //   - local result file must be deleted (delete_results path),
+    //   - response.status_code must be 0,
+    //   - no failed_tablets.
+    auto* result_mgr = StorageEnv::GetInstance()->lake_compaction_result_manager();
+    ASSERT_NE(nullptr, result_mgr);
+
+    int64_t base_version = 1;
+    int64_t txn_id = next_id();
+
+    starrocks::CompactionResultPB seed;
+    seed.set_tablet_id(_tablet_id);
+    seed.set_base_version(base_version);
+    seed.set_result_id(result_mgr->next_result_id(_tablet_id));
+    seed.set_finish_time_ms(time(nullptr) * 1000);
+    auto* op = seed.mutable_op_compaction();
+    op->set_compact_version(base_version);
+    op->add_input_rowsets(1);
+    ASSERT_OK(result_mgr->append_result(seed));
+    // Sanity: the result is now tracked.
+    ASSERT_EQ(1u, result_mgr->list_results_for_tablet(_tablet_id).size());
+
+    brpc::Controller cntl;
+    CompactRequest request;
+    CompactResponse response;
+    request.add_tablet_ids(_tablet_id);
+    request.set_txn_id(txn_id);
+    request.set_visible_version(base_version);
+    request.set_new_version(base_version + 1);
+    _lake_service.compact_collect_and_publish(&cntl, &request, &response, nullptr);
+    ASSERT_FALSE(cntl.Failed());
+    ASSERT_EQ(0, response.failed_tablets_size());
+    ASSERT_TRUE(response.has_status());
+    ASSERT_EQ(0, response.status().status_code());
+    // The local result must be deleted now that the TxnLog is the canonical record.
+    EXPECT_EQ(0u, result_mgr->list_results_for_tablet(_tablet_id).size());
+}
+
+TEST_F(LakeServiceTest, test_compact_collect_and_publish_via_compact_dispatch) {
+    // The public compact() entry point must dispatch COLLECT_AND_PUBLISH mode
+    // straight through to compact_collect_and_publish (line 1421 in lake_service.cpp).
+    // We verify the dispatch by setting mode and observing that the validation
+    // applied is the COLLECT_AND_PUBLISH one (requires visible_version), not the
+    // EXECUTE one (requires version).
+    brpc::Controller cntl;
+    CompactRequest request;
+    CompactResponse response;
+    request.add_tablet_ids(_tablet_id);
+    request.set_txn_id(next_id());
+    request.set_mode(starrocks::CompactionMode::COLLECT_AND_PUBLISH);
+    // visible_version intentionally missing — COLLECT_AND_PUBLISH path must reject.
+    CountDownLatch latch(1);
+    auto* cb = ::google::protobuf::NewCallback(&latch, &CountDownLatch::count_down);
+    _lake_service.compact(&cntl, &request, &response, cb);
+    latch.wait();
+    ASSERT_TRUE(cntl.Failed());
+    ASSERT_NE(std::string::npos, cntl.ErrorText().find("visible_version"));
+}
+
+// Puts version 2 of _tablet_id holding rowsets with the given ids, in this order.
+static void put_version_2_with_rowsets(lake::TabletManager* tablet_mgr, int64_t tablet_id,
+                                       const std::vector<uint32_t>& rowset_ids) {
+    auto base = tablet_mgr->get_tablet_metadata(tablet_id, 1);
+    ASSERT_OK(base.status());
+    auto metadata = std::make_shared<TabletMetadataPB>(*base.value());
+    metadata->set_version(2);
+    for (uint32_t id : rowset_ids) {
+        auto* rowset = metadata->add_rowsets();
+        rowset->set_id(id);
+        rowset->set_num_rows(1);
+        metadata->set_next_rowset_id(std::max<uint32_t>(metadata->next_rowset_id(), id + 1));
+    }
+    ASSERT_OK(tablet_mgr->put_tablet_metadata(metadata));
+}
+
+static int64_t seed_local_result(lake::CompactionResultManager* result_mgr, int64_t tablet_id, int64_t base_version,
+                                 const std::vector<uint32_t>& input_rowsets) {
+    CompactionResultPB result;
+    result.set_tablet_id(tablet_id);
+    result.set_base_version(base_version);
+    result.set_result_id(result_mgr->next_result_id(tablet_id));
+    result.set_finish_time_ms(time(nullptr) * 1000);
+    auto* op = result.mutable_op_compaction();
+    op->set_compact_version(base_version);
+    for (uint32_t id : input_rowsets) {
+        op->add_input_rowsets(id);
+    }
+    CHECK_OK(result_mgr->append_result(result));
+    return result.result_id();
+}
+
+// Two disjoint, adjacent results become one op_parallel_compaction txn log, are reported in compact_stats for FE,
+// and their inputs stay out of new picks until the publish.
+TEST_F(LakeServiceTest, test_compact_collect_and_publish_merges_results) {
+    auto* result_mgr = StorageEnv::GetInstance()->lake_compaction_result_manager();
+    ASSERT_NE(nullptr, result_mgr);
+    put_version_2_with_rowsets(_tablet_mgr, _tablet_id, {1, 2, 3, 4});
+    seed_local_result(result_mgr, _tablet_id, 2, {1, 2});
+    seed_local_result(result_mgr, _tablet_id, 2, {3, 4});
+
+    brpc::Controller cntl;
+    CompactRequest request;
+    CompactResponse response;
+    int64_t txn_id = next_id();
+    request.add_tablet_ids(_tablet_id);
+    request.set_txn_id(txn_id);
+    request.set_visible_version(2);
+    request.set_new_version(3);
+    _lake_service.compact_collect_and_publish(&cntl, &request, &response, nullptr);
+    ASSERT_FALSE(cntl.Failed());
+    ASSERT_EQ(0, response.failed_tablets_size());
+    ASSERT_EQ(1, response.compact_stats_size());
+    EXPECT_EQ(_tablet_id, response.compact_stats(0).tablet_id());
+    EXPECT_EQ(2, response.compact_stats(0).sub_task_count());
+
+    auto txn_log = _tablet_mgr->get_txn_log(_tablet_mgr->txn_log_location(_tablet_id, txn_id), false);
+    ASSERT_OK(txn_log.status());
+    ASSERT_TRUE(txn_log.value()->has_op_parallel_compaction());
+    EXPECT_EQ(2, txn_log.value()->op_parallel_compaction().subtask_compactions_size());
+    EXPECT_TRUE(result_mgr->list_results_for_tablet(_tablet_id).empty());
+    auto version_2 = _tablet_mgr->get_tablet_metadata(_tablet_id, 2);
+    ASSERT_OK(version_2.status());
+    EXPECT_EQ((std::unordered_set<uint32_t>{1, 2, 3, 4}), result_mgr->excluded_inputs(_tablet_id, *version_2.value()));
+}
+
+// A result over rowsets that are no longer adjacent, or that overlap an earlier result, can never be applied to a
+// duplicate key tablet: the collect drops it instead of wedging the publish.
+TEST_F(LakeServiceTest, test_compact_collect_and_publish_drops_unapplicable_results) {
+    auto* result_mgr = StorageEnv::GetInstance()->lake_compaction_result_manager();
+    ASSERT_NE(nullptr, result_mgr);
+    put_version_2_with_rowsets(_tablet_mgr, _tablet_id, {1, 2, 3, 4});
+    seed_local_result(result_mgr, _tablet_id, 2, {1, 2});
+    seed_local_result(result_mgr, _tablet_id, 2, {2, 3}); // overlaps the first
+    seed_local_result(result_mgr, _tablet_id, 2, {3, 5}); // rowset 5 is gone
+    seed_local_result(result_mgr, _tablet_id, 2, {3, 4});
+    seed_local_result(result_mgr, _tablet_id, 2, {1, 4}); // not adjacent, and overlaps
+
+    brpc::Controller cntl;
+    CompactRequest request;
+    CompactResponse response;
+    int64_t txn_id = next_id();
+    request.add_tablet_ids(_tablet_id);
+    request.set_txn_id(txn_id);
+    request.set_visible_version(2);
+    request.set_new_version(3);
+    _lake_service.compact_collect_and_publish(&cntl, &request, &response, nullptr);
+    ASSERT_FALSE(cntl.Failed());
+    ASSERT_EQ(1, response.compact_stats_size());
+    EXPECT_EQ(2, response.compact_stats(0).sub_task_count());
+    auto txn_log = _tablet_mgr->get_txn_log(_tablet_mgr->txn_log_location(_tablet_id, txn_id), false);
+    ASSERT_OK(txn_log.status());
+    const auto& op = txn_log.value()->op_parallel_compaction();
+    ASSERT_EQ(2, op.subtask_compactions_size());
+    EXPECT_EQ(1u, op.subtask_compactions(0).input_rowsets(0));
+    EXPECT_EQ(3u, op.subtask_compactions(1).input_rowsets(0));
+    EXPECT_TRUE(result_mgr->list_results_for_tablet(_tablet_id).empty());
+}
+
+// In the file bundling flow the aggregator writes one combined txn log for the partition. Publish fails a tablet
+// that the combined log has no entry for, so every requested tablet gets one: an empty compaction when it has
+// nothing to apply.
+TEST_F(LakeServiceTest, test_compact_collect_and_publish_returns_a_log_for_every_tablet) {
+    auto* result_mgr = StorageEnv::GetInstance()->lake_compaction_result_manager();
+    ASSERT_NE(nullptr, result_mgr);
+    put_version_2_with_rowsets(_tablet_mgr, _tablet_id, {1, 2});
+    seed_local_result(result_mgr, _tablet_id, 2, {1, 2});
+    int64_t idle_tablet = next_id();
+
+    brpc::Controller cntl;
+    CompactRequest request;
+    CompactResponse response;
+    int64_t txn_id = next_id();
+    request.add_tablet_ids(_tablet_id);
+    request.add_tablet_ids(idle_tablet);
+    request.set_txn_id(txn_id);
+    request.set_visible_version(2);
+    request.set_new_version(3);
+    request.set_skip_write_txnlog(true);
+    _lake_service.compact_collect_and_publish(&cntl, &request, &response, nullptr);
+    ASSERT_FALSE(cntl.Failed());
+    ASSERT_EQ(0, response.status().status_code());
+    ASSERT_EQ(2, response.txn_logs_size());
+    EXPECT_EQ(_tablet_id, response.txn_logs(0).tablet_id());
+    ASSERT_TRUE(response.txn_logs(0).has_op_compaction());
+    EXPECT_EQ(2, response.txn_logs(0).op_compaction().input_rowsets_size());
+    EXPECT_EQ(idle_tablet, response.txn_logs(1).tablet_id());
+    EXPECT_EQ(txn_id, response.txn_logs(1).txn_id());
+    ASSERT_TRUE(response.txn_logs(1).has_op_compaction());
+    EXPECT_EQ(0, response.txn_logs(1).op_compaction().input_rowsets_size());
+    // Only the tablet with a merged result counts for FE.
+    ASSERT_EQ(1, response.compact_stats_size());
+    EXPECT_EQ(_tablet_id, response.compact_stats(0).tablet_id());
+    // Nothing went to object storage: the aggregator writes the combined log.
+    EXPECT_TRUE(
+            _tablet_mgr->get_txn_log(_tablet_mgr->txn_log_location(_tablet_id, txn_id), false).status().is_not_found());
+}
+
+// Without the metadata of the visible version no result can be checked: they stay for the next collect, and the
+// tablet is reported failed, which FE publishes as a no-op.
+TEST_F(LakeServiceTest, test_compact_collect_and_publish_keeps_results_without_metadata) {
+    auto* result_mgr = StorageEnv::GetInstance()->lake_compaction_result_manager();
+    ASSERT_NE(nullptr, result_mgr);
+    seed_local_result(result_mgr, _tablet_id, 1, {1});
+
+    brpc::Controller cntl;
+    CompactRequest request;
+    CompactResponse response;
+    request.add_tablet_ids(_tablet_id);
+    request.set_txn_id(next_id());
+    request.set_visible_version(5); // no such version
+    request.set_new_version(6);
+    _lake_service.compact_collect_and_publish(&cntl, &request, &response, nullptr);
+    ASSERT_FALSE(cntl.Failed());
+    ASSERT_EQ(1, response.failed_tablets_size());
+    EXPECT_EQ(_tablet_id, response.failed_tablets(0));
+    EXPECT_EQ(0, response.compact_stats_size());
+    EXPECT_EQ(1u, result_mgr->list_results_for_tablet(_tablet_id).size());
+}
+
+// FE aborts the txn of a collect, e.g. because its commit failed: the inputs of the results the collect took may be
+// compacted again at once.
+TEST_F(LakeServiceTest, test_abort_txn_releases_collected_inputs) {
+    auto* result_mgr = StorageEnv::GetInstance()->lake_compaction_result_manager();
+    ASSERT_NE(nullptr, result_mgr);
+    put_version_2_with_rowsets(_tablet_mgr, _tablet_id, {1, 2, 3});
+    seed_local_result(result_mgr, _tablet_id, 2, {1, 2});
+
+    int64_t txn_id = next_id();
+    {
+        brpc::Controller cntl;
+        CompactRequest request;
+        CompactResponse response;
+        request.add_tablet_ids(_tablet_id);
+        request.set_txn_id(txn_id);
+        request.set_visible_version(2);
+        request.set_new_version(3);
+        _lake_service.compact_collect_and_publish(&cntl, &request, &response, nullptr);
+        ASSERT_FALSE(cntl.Failed());
+        ASSERT_EQ(1, response.compact_stats_size());
+    }
+    ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(_tablet_id, 2));
+    EXPECT_EQ((std::unordered_set<uint32_t>{1, 2}), result_mgr->excluded_inputs(_tablet_id, *metadata));
+
+    AbortTxnRequest request;
+    request.add_tablet_ids(_tablet_id);
+    request.add_txn_ids(txn_id);
+    request.set_skip_cleanup(false);
+    AbortTxnResponse response;
+    _lake_service.abort_txn(nullptr, &request, &response, nullptr);
+    EXPECT_TRUE(result_mgr->excluded_inputs(_tablet_id, *metadata).empty());
 }
 
 TEST_F(LakeServiceTest, test_compute_tablet_stats) {

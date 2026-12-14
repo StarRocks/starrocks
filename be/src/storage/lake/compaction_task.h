@@ -96,6 +96,10 @@ public:
 protected:
     int32_t prefetch_blocks_per_segment() const;
 
+    // Autonomous compaction: keeps |txn_log| as a local result. When that fails, deletes the output files of
+    // |txn_log|: nothing else refers to them, and every retry would leave another copy of the inputs.
+    Status persist_local_result(const TxnLogPB& txn_log);
+
     // Remote reads of this task are one background flow of the remote I/O scheduler.
     RemoteReadContext remote_read_context() const {
         return RemoteReadContext::for_background(RemoteReadContext::Workload::COMPACTION,
