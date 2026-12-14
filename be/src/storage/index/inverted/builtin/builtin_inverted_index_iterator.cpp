@@ -28,6 +28,7 @@
 #include "exprs/function_context.h"
 #include "exprs/like_predicate.h"
 #include "storage/chunk_helper.h"
+#include "storage/index/inverted/builtin/builtin_gin_wildcard.h"
 #include "storage/index/inverted/inverted_index_option.h"
 
 namespace starrocks {
@@ -36,72 +37,9 @@ BuiltinInvertedIndexIterator::BuiltinInvertedIndexIterator(const std::shared_ptr
                                                            std::unique_ptr<SegmentBitmapIndexIterator>& bitmap_itr,
                                                            const size_t& segment_rows)
         : SegmentInvertedIndexIterator(index_meta, reader, stats),
+          _query_tokenizer(_analyser_type, get_lower_case_from_properties(_index_meta->index_properties())),
           _bitmap_itr(std::move(bitmap_itr)),
-          _segment_rows(segment_rows) {
-    if (_analyser_type == InvertedIndexParserType::PARSER_ENGLISH) {
-        bool lower_case = get_lower_case_from_properties(_index_meta->index_properties());
-        _builtin_query_analyzer = std::make_unique<SimpleAnalyzer>(lower_case);
-    } else if (_analyser_type == InvertedIndexParserType::PARSER_STANDARD) {
-        _query_analyzer = std::make_unique<lucene::analysis::standard::StandardAnalyzer>();
-    } else if (_analyser_type == InvertedIndexParserType::PARSER_CHINESE) {
-        auto chinese_analyzer = _CLNEW lucene::analysis::LanguageBasedAnalyzer();
-        chinese_analyzer->setLanguage(L"cjk");
-        _query_analyzer.reset(chinese_analyzer);
-    }
-
-    if (_query_analyzer != nullptr) {
-        _query_string_reader = std::make_unique<lucene::util::StringReader>(L"");
-    }
-}
-
-Status BuiltinInvertedIndexIterator::_tokenize_query_by_parser(const Slice& query, std::vector<std::string>* tokens) {
-    tokens->clear();
-    std::string query_str = query.to_string();
-    if (query_str.empty()) {
-        return Status::OK();
-    }
-
-    switch (_analyser_type) {
-    case InvertedIndexParserType::PARSER_NONE:
-        tokens->emplace_back(std::move(query_str));
-        return Status::OK();
-    case InvertedIndexParserType::PARSER_ENGLISH: {
-        std::vector<SliceToken> slice_tokens;
-        _builtin_query_analyzer->tokenize(query_str.data(), query_str.size(), slice_tokens);
-        tokens->reserve(slice_tokens.size());
-        for (const auto& token : slice_tokens) {
-            if (!token.empty()) {
-                tokens->emplace_back(token.text.to_string());
-            }
-        }
-        return Status::OK();
-    }
-    case InvertedIndexParserType::PARSER_STANDARD:
-    case InvertedIndexParserType::PARSER_CHINESE: {
-        try {
-            std::wstring wquery = boost::locale::conv::utf_to_utf<TCHAR>(query_str);
-            _query_string_reader->init(wquery.c_str(), wquery.size(), false);
-            auto stream = _query_analyzer->reusableTokenStream(L"", _query_string_reader.get());
-            lucene::analysis::Token token;
-            while (stream->next(&token)) {
-                if (token.termLength() == 0) {
-                    continue;
-                }
-                tokens->emplace_back(boost::locale::conv::utf_to_utf<char>(token.termBuffer(),
-                                                                           token.termBuffer() + token.termLength()));
-            }
-        } catch (const boost::locale::conv::conversion_error& e) {
-            return Status::InvalidArgument(fmt::format("Invalid UTF-8 query for inverted index: {}", e.what()));
-        } catch (const std::exception& e) {
-            return Status::InternalError(fmt::format("Failed to tokenize inverted index query with parser {}: {}",
-                                                     inverted_index_parser_type_to_string(_analyser_type), e.what()));
-        }
-        return Status::OK();
-    }
-    default:
-        return Status::NotSupported("Unsupported parser type for builtin inverted query tokenization");
-    }
-}
+          _segment_rows(segment_rows) {}
 
 std::string get_next_prefix(const Slice& prefix_s) {
     std::string next_prefix = prefix_s.to_string();
@@ -197,38 +135,20 @@ Status BuiltinInvertedIndexIterator::_wildcard_query(const Slice* search_query, 
     roaring::Roaring filtered_key_words;
     filtered_key_words.addRange(0, _bitmap_itr->num_dictionaries());
 
-    std::vector<std::pair<Slice, std::vector<size_t>>> keywords;
+    // Parse a wildcard query like '%%key%word%%' into ['key', 'word'].
+    const BuiltinGinWildcardPattern pattern(*search_query);
 
     _stats->gin_dict_count = _bitmap_itr->num_dictionaries();
     _stats->gin_ngram_dict_count = _bitmap_itr->ngram_bitmap_nums();
 
     {
         SCOPED_RAW_TIMER(&_stats->gin_ngram_filter_dict_ns);
-        // Parse wildcard query like '%%key%word%%' into ['key', 'word'], then use ngram to filter each word.
-        // Start from the beginning to search: the left boundary may consist of several '%' characters. Therefore,
-        // if the left boundary is '%', move the left boundary to the right. After finding the first non-'%' character,
-        // locate the first '%' that appears after this position, and use it as the right boundary. The segment between
-        // these two positions is the keyword. Then, set the right boundary as the new left boundary and continue
-        // searching for the next right boundary following the same logic.
-        int64_t left = 0, right = 0;
-        while (0 <= left && left < search_query->get_size()) {
-            while (0 <= left && left < search_query->get_size() && (*search_query)[left] == '%') {
-                ++left;
-            }
-            if (left < 0 || left >= search_query->get_size()) {
+        // Use the ngram index to keep only the dictionary words that contain every keyword.
+        for (size_t i = 0; i < pattern.num_keywords(); ++i) {
+            if (_bitmap_itr->ngram_bitmap_nums() == 0) {
                 break;
             }
-            right = left;
-            left = search_query->find('%', right);
-
-            auto sub_query = left != -1 ? Slice(search_query->data + right, left - right)
-                                        : Slice(search_query->data + right, search_query->get_size() - right);
-            keywords.emplace_back(sub_query, sub_query.build_next());
-
-            if (_bitmap_itr->ngram_bitmap_nums() == 0) {
-                continue;
-            }
-
+            Slice sub_query = pattern.keyword(i);
             roaring::Roaring tmp;
             if (auto st = _bitmap_itr->seek_dict_by_ngram(&sub_query, &tmp); !st.ok()) {
                 if (st.is_not_found()) {
@@ -258,49 +178,7 @@ Status BuiltinInvertedIndexIterator::_wildcard_query(const Slice* search_query, 
     Buffer<rowid_t> hit_rowids;
     {
         SCOPED_RAW_TIMER(&_stats->gin_predicate_filter_dict_ns);
-        // Check if pattern starts/ends with '%' to enforce SQL LIKE semantics
-        bool pattern_starts_with_wildcard = (*search_query)[0] == '%';
-        bool pattern_ends_with_wildcard = (*search_query)[search_query->get_size() - 1] == '%';
-
-        auto predicate = [&keywords, pattern_starts_with_wildcard,
-                          pattern_ends_with_wildcard](const Slice* dict) -> bool {
-            if (keywords.empty()) {
-                return true;
-            }
-
-            // Find each keyword in order, checking start/end constraints
-            int64_t last_pos = 0;
-            for (size_t i = 0; i < keywords.size(); ++i) {
-                const auto& [keyword, next_array] = keywords[i];
-
-                if (i == keywords.size() - 1 && !pattern_ends_with_wildcard) {
-                    // The last keyword must align to the end. Use the last possible position instead of
-                    // the first occurrence to avoid rejecting cases like "a%c" on "acc".
-                    if (!dict->ends_with(keyword)) {
-                        return false;
-                    }
-                    int64_t required_pos = dict->get_size() - keyword.get_size();
-                    if (required_pos < last_pos) {
-                        return false;
-                    }
-                    last_pos = required_pos + keyword.get_size();
-                    continue;
-                }
-
-                last_pos = dict->find(keyword, next_array, last_pos);
-                if (last_pos == -1) {
-                    return false;
-                }
-
-                // First keyword must be at start if pattern doesn't start with '%'
-                if (i == 0 && !pattern_starts_with_wildcard && last_pos != 0) {
-                    return false;
-                }
-
-                last_pos += keyword.get_size();
-            }
-            return true;
-        };
+        auto predicate = [&pattern](const Slice* dict) -> bool { return pattern.matches(*dict); };
         ASSIGN_OR_RETURN(hit_rowids, _bitmap_itr->filter_dict_by_predicate(&filtered_key_words, predicate));
         _stats->gin_predicate_dict_filtered = filtered_key_words.cardinality() - hit_rowids.size();
     }
@@ -325,7 +203,7 @@ Status BuiltinInvertedIndexIterator::read_from_inverted_index(const std::string_
     case InvertedIndexQueryType::MATCH_ALL_QUERY:
     case InvertedIndexQueryType::MATCH_ANY_QUERY: {
         std::vector<std::string> predicates;
-        RETURN_IF_ERROR(_tokenize_query_by_parser(*search_query, &predicates));
+        RETURN_IF_ERROR(_query_tokenizer.tokenize(*search_query, &predicates));
         if (predicates.empty()) {
             return Status::OK();
         }
