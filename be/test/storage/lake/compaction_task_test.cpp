@@ -17,12 +17,7 @@
 #include <memory>
 #include <numeric>
 #include <random>
-<<<<<<< HEAD
-=======
 #include <string_view>
-#include <tuple>
-#include <vector>
->>>>>>> dca4cd1 ([BugFix] Stop lake horizontal compaction from reading past the output schema after a fast column drop (#86962))
 
 #include "column/chunk.h"
 #include "column/datum_tuple.h"
@@ -41,11 +36,7 @@
 #include "storage/lake/rowset.h"
 #include "storage/lake/tablet_manager.h"
 #include "storage/lake/tablet_reader.h"
-<<<<<<< HEAD
-=======
-#include "storage/lake/tablet_write_log_manager.h"
 #include "storage/lake/txn_log.h"
->>>>>>> dca4cd1 ([BugFix] Stop lake horizontal compaction from reading past the output schema after a fast column drop (#86962))
 #include "storage/lake/vertical_compaction_task.h"
 #include "storage/tablet_schema.h"
 #include "test_util.h"
@@ -1198,7 +1189,7 @@ protected:
         auto reader = std::make_shared<TabletReader>(_tablet_mgr.get(), metadata, read_schema);
         ASSERT_OK(reader->prepare());
         ASSERT_OK(reader->open(TabletReaderParams()));
-        auto chunk = ChunkFactory::new_chunk(read_schema, 128);
+        auto chunk = ChunkHelper::new_chunk(read_schema, 128);
         std::vector<bool> seen(num_rows, false);
         while (true) {
             auto st = reader->get_next(chunk.get());
