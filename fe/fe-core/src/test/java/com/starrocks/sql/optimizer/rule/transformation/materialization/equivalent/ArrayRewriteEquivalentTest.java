@@ -41,9 +41,11 @@ class ArrayRewriteEquivalentTest {
     }
 
     @Test
-    void requiresNonNullableArgumentForDistinctCounts() {
-        assertRejected(new CallOperator(COUNT, IntegerType.BIGINT, List.of(nullable), null, true));
-        assertRejected(new CallOperator(MULTI_DISTINCT_COUNT, IntegerType.BIGINT, List.of(nullable)));
+    void supportsNullableArgumentForDistinctCounts() {
+        assertTrue(equivalent.isSupportPushDownRewrite(
+                new CallOperator(COUNT, IntegerType.BIGINT, List.of(nullable), null, true)));
+        assertTrue(equivalent.isSupportPushDownRewrite(
+                new CallOperator(MULTI_DISTINCT_COUNT, IntegerType.BIGINT, List.of(nullable))));
         assertTrue(equivalent.isSupportPushDownRewrite(
                 new CallOperator(COUNT, IntegerType.BIGINT, List.of(required), null, true)));
         assertTrue(equivalent.isSupportPushDownRewrite(
