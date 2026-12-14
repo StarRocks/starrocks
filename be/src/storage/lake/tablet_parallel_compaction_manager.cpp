@@ -1889,6 +1889,7 @@ void TabletParallelCompactionManager::execute_subtask(int64_t tablet_id, int64_t
     auto context = CompactionTaskContext::create_for_subtask(txn_id, tablet_id, version, force_base_compaction,
                                                              true /* skip_write_txnlog */, state->callback, subtask_id,
                                                              state->is_unshare);
+    context->enable_tablet_write_log = state->callback != nullptr && state->callback->enable_tablet_write_log();
 
     auto start_time = ::time(nullptr);
     auto start_time_ns = MonotonicNanos();
@@ -2976,6 +2977,7 @@ void TabletParallelCompactionManager::execute_subtask_segment_range(int64_t tabl
     auto context = CompactionTaskContext::create_for_subtask(txn_id, tablet_id, version, force_base_compaction,
                                                              true /* skip_write_txnlog */, state->callback, subtask_id,
                                                              state->is_unshare);
+    context->enable_tablet_write_log = state->callback != nullptr && state->callback->enable_tablet_write_log();
 
     auto start_time = ::time(nullptr);
     auto start_time_ns = MonotonicNanos();
@@ -3551,6 +3553,7 @@ void TabletParallelCompactionManager::execute_subtask_range_split(
     auto context = CompactionTaskContext::create_for_subtask(txn_id, tablet_id, version, force_base_compaction,
                                                              true /* skip_write_txnlog */, state->callback, subtask_id,
                                                              state->is_unshare);
+    context->enable_tablet_write_log = state->callback != nullptr && state->callback->enable_tablet_write_log();
 
     auto start_time = ::time(nullptr);
     auto start_time_ns = MonotonicNanos();

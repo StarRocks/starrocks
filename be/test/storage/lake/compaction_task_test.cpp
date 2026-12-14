@@ -36,6 +36,7 @@
 #include "common/config_compaction_fwd.h"
 #include "common/config_json_flat_fwd.h"
 #include "common/config_lake_fwd.h"
+#include "common/config_storage_fwd.h"
 #include "common/logging.h"
 #include "fs/fs_util.h"
 #include "storage/chunk_helper.h"
@@ -46,6 +47,7 @@
 #include "storage/lake/horizontal_compaction_task.h"
 #include "storage/lake/tablet_manager.h"
 #include "storage/lake/tablet_reader.h"
+#include "storage/lake/tablet_write_log_manager.h"
 #include "storage/lake/vertical_compaction_task.h"
 #include "storage/rowset/segment_options.h"
 #include "storage/storage_engine.h"
@@ -514,6 +516,67 @@ TEST_P(LakeDuplicateKeyCompactionTest, test_skip_write_txnlog) {
     EXPECT_EQ(100, task_context->progress.value());
     EXPECT_TRUE(task_context->skip_write_txnlog);
     EXPECT_TRUE(task_context->txn_log != nullptr);
+}
+
+// The table's enable_tablet_write_log property, carried by CompactRequest onto the task context, makes the task record
+// its compaction in be_tablet_write_log while config::enable_tablet_write_log is off. A task without it records nothing.
+TEST_P(LakeDuplicateKeyCompactionTest, test_tablet_write_log_enabled_by_request) {
+    ConfigResetGuard<bool> guard(&config::enable_tablet_write_log, false);
+    auto chunk0 = generate_data(kChunkSize);
+    auto indexes = std::vector<uint32_t>(kChunkSize);
+    for (int i = 0; i < kChunkSize; i++) {
+        indexes[i] = i;
+    }
+
+    auto version = 1;
+    auto tablet_id = _tablet_metadata->id();
+    for (int i = 0; i < 3; i++) {
+        auto txn_id = next_id();
+        ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
+                                                   .set_tablet_manager(_tablet_mgr.get())
+                                                   .set_tablet_id(tablet_id)
+                                                   .set_txn_id(txn_id)
+                                                   .set_partition_id(_partition_id)
+                                                   .set_mem_tracker(_mem_tracker.get())
+                                                   .set_schema_id(_tablet_schema->id())
+                                                   .set_profile(&_dummy_runtime_profile)
+                                                   .build());
+        ASSERT_OK(delta_writer->open());
+        ASSERT_OK(delta_writer->write(chunk0, indexes.data(), indexes.size()));
+        ASSERT_OK(delta_writer->finish_with_txnlog());
+        delta_writer->close();
+        ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
+        version++;
+    }
+
+    const int64_t table_id = 102;
+    for (bool enable : {false, true}) {
+        auto txn_id = next_id();
+        auto task_context = std::make_unique<CompactionTaskContext>(txn_id, tablet_id, version, false, true, nullptr,
+                                                                    table_id, _partition_id);
+        task_context->enable_tablet_write_log = enable;
+        ASSIGN_OR_ABORT(auto task, _tablet_mgr->compact(task_context.get()));
+        check_task(task);
+        ASSERT_OK(task->execute(CompactionTask::kNoCancelFn));
+
+        std::vector<TabletWriteLogEntry> records;
+        for (auto& entry : TabletWriteLogManager::instance()->get_logs(-1, -1, tablet_id)) {
+            if (entry.txn_id == txn_id) {
+                records.push_back(std::move(entry));
+            }
+        }
+        if (!enable) {
+            EXPECT_TRUE(records.empty());
+            continue;
+        }
+        ASSERT_EQ(1, records.size());
+        EXPECT_EQ(LogType::COMPACTION, records[0].log_type);
+        EXPECT_EQ(table_id, records[0].table_id);
+        EXPECT_EQ(_partition_id, records[0].partition_id);
+        EXPECT_EQ(kChunkSize * 3, records[0].input_rows);
+        EXPECT_EQ(kChunkSize * 3, records[0].output_rows);
+        EXPECT_EQ(GetParam().algorithm == VERTICAL_COMPACTION ? "vertical" : "horizontal", records[0].compaction_type);
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(LakeDuplicateKeyCompactionTest, LakeDuplicateKeyCompactionTest,

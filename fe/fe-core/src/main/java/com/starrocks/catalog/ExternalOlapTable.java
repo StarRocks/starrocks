@@ -368,8 +368,10 @@ public class ExternalOlapTable extends OlapTable {
         tableProperty.buildDynamicProperty();
         tableProperty.buildWriteQuorum();
         tableProperty.buildReplicatedStorage();
-        // A sink into this table forwards the flat_json.* settings to the writing CNs (OlapTableSink).
+        // A sink into this table forwards the flat_json.* settings and enable_tablet_write_log to the writing CNs
+        // (OlapTableSink).
         tableProperty.buildFlatJsonConfig();
+        tableProperty.buildEnableTabletWriteLog();
 
         indexes = null;
         if (meta.isSetIndex_infos()) {
