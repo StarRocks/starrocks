@@ -36,6 +36,7 @@
 #include "runtime/runtime_state.h"
 #include "runtime/service_contexts.h"
 #include "types/logical_type.h"
+#include "types/type_descriptor.h"
 
 namespace starrocks {
 
@@ -565,6 +566,11 @@ Status IcebergTableSinkPipelineBuilder::create_row_delta_sink_context(
         }
         if (!op_code_expr.nodes.front().__isset.slot_ref) {
             return Status::InternalError("Iceberg row delta op column expression slot_ref is not set");
+        }
+        const auto op_code_type = TypeDescriptor::from_thrift(op_code_expr.nodes.front().type).type;
+        if (op_code_type != TYPE_TINYINT) {
+            return Status::InternalError(fmt::format("Iceberg row delta op column expression must be TINYINT, actual={}",
+                                                     type_to_string(op_code_type)));
         }
         op_code_slot_id = op_code_expr.nodes.front().slot_ref.slot_id;
 

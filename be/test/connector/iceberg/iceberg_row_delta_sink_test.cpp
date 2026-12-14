@@ -502,7 +502,8 @@ TEST_F(IcebergRowDeltaSinkTest, op_code_slot_id_with_reordered_columns) {
 
     // Column 6: slot 3 (decoded kind from DictDecodeOperator) - PHYSICALLY AT INDEX 6
     auto kind_col = FixedLengthColumn<int8_t>::create();
-    for (int8_t k : {0, 1, 2, 3}) kind_col->append(k);
+    // These values are deliberately outside the range of valid op codes.
+    for (int8_t k : {10, 11, 12, 13}) kind_col->append(k);
     chunk->append_column(kind_col, 3); // slot_id 3 - decoded kind
 
     // Verify column count is correct
@@ -568,13 +569,13 @@ TEST_F(IcebergRowDeltaSinkTest, op_code_slot_id_with_reordered_columns) {
     // Verify decoded_kind column is also correctly accessible via slot_id 3
     auto* del_kind_col = down_cast<const FixedLengthColumn<int8_t>*>(del_chunk->get_column_by_slot_id(3).get());
     ASSERT_NE(del_kind_col, nullptr);
-    EXPECT_EQ(del_kind_col->get_data()[0], 1);
-    EXPECT_EQ(del_kind_col->get_data()[1], 2);
+    EXPECT_EQ(del_kind_col->get_data()[0], 11);
+    EXPECT_EQ(del_kind_col->get_data()[1], 12);
 
     auto* dat_kind_col = down_cast<const FixedLengthColumn<int8_t>*>(dat_chunk->get_column_by_slot_id(3).get());
     ASSERT_NE(dat_kind_col, nullptr);
-    EXPECT_EQ(dat_kind_col->get_data()[0], 2);
-    EXPECT_EQ(dat_kind_col->get_data()[1], 3);
+    EXPECT_EQ(dat_kind_col->get_data()[0], 12);
+    EXPECT_EQ(dat_kind_col->get_data()[1], 13);
 
     // Verify data column values in data chunk (slot 18, physical index 4)
     auto* dat_col = down_cast<const BinaryColumn*>(dat_chunk->get_column_by_slot_id(18).get());
