@@ -24,6 +24,7 @@
 #include "fs/key_cache.h"
 #include "runtime/mem_tracker.h"
 #include "storage/lake/filenames.h"
+#include "storage/lake/persistent_index_sstable.h"
 #include "storage/lake/tablet_manager.h"
 #include "storage/lake/update_manager.h"
 #include "storage/lake/vacuum.h"
@@ -227,6 +228,7 @@ Status PkTabletUnsortSSTWriter::flush_map_to_intermediate_sst() {
     filter_policy.reset(const_cast<sstable::FilterPolicy*>(sstable::NewBloomFilterPolicy(10)));
     sstable::Options options;
     options.filter_policy = filter_policy.get();
+    options.index_block_restart_interval = PersistentIndexSstable::index_block_restart_interval();
     sstable::TableBuilder builder(options, wf.get());
     // Intermediate SST stores both rowid and the dedup order (in the value's version field) so the
     // final merge can pick the winner across intermediate SSTs.
@@ -341,6 +343,7 @@ StatusOr<std::pair<FileInfo, PersistentIndexSstableRangePB>> PkTabletUnsortSSTWr
     filter_policy.reset(const_cast<sstable::FilterPolicy*>(sstable::NewBloomFilterPolicy(10)));
     sstable::Options options;
     options.filter_policy = filter_policy.get();
+    options.index_block_restart_interval = PersistentIndexSstable::index_block_restart_interval();
     sstable::TableBuilder builder(options, _wf.get());
     if (_intermediate_ssts.empty()) {
         // Whole segment fit in memory: write the sorted map directly. Keys are added in encoded-PK

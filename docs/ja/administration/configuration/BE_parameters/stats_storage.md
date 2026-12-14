@@ -839,6 +839,14 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 説明: ストレージ・コンピューティング分離クラスタにおける、プライマリキーインデックス SSTable ファイルのサンプリング間隔サイズ。SSTable ファイルのサイズがこの閾値を超える場合、システムはこの間隔で SSTable からキーをサンプリングし、コンパクションタスクの境界分割を最適化します。この閾値より小さい SSTable については、開始キーのみが境界キーとして使用されます。デフォルトは 16 MB です。
 - 導入バージョン: -
 
+### enable_pk_index_sstable_index_block_prefix_compression
+
+- デフォルト: false
+- タイプ: Boolean
+- 単位: -
+- 変更可能: はい
+- 説明: 共有データモードで新しく書き込まれる主キーインデックス SSTable の index block をプレフィックス圧縮するかどうか。有効にすると、index block 内の各キーを直前のキーとの差分として保存し、16 キーごとに完全なキーを保持するため、メモリに常駐する index block が小さくなります。SSTable に存在しないキーの検索コストはわずかに増えます。新しく書き込まれる SSTable にのみ適用されます。どのバージョンもいずれの設定で書き込まれた SSTable も読み取れるため、いつでも無効にできます。
+- 導入バージョン: -
 ### pk_index_target_file_size
 
 - デフォルト: 67108864
