@@ -25,14 +25,23 @@ import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.optimizer.CachingMvPlanContextBuilder;
 import com.starrocks.sql.optimizer.rule.transformation.materialization.MVTestBase;
 import org.junit.jupiter.api.Assertions;
-import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Disabled;
-import org.junit.jupiter.api.Test;
+import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
+import org.openjdk.jmh.annotations.Fork;
+import org.openjdk.jmh.annotations.Level;
+import org.openjdk.jmh.annotations.Measurement;
+import org.openjdk.jmh.annotations.Mode;
+import org.openjdk.jmh.annotations.OutputTimeUnit;
+import org.openjdk.jmh.annotations.Scope;
+import org.openjdk.jmh.annotations.Setup;
+import org.openjdk.jmh.annotations.State;
+import org.openjdk.jmh.annotations.TearDown;
+import org.openjdk.jmh.annotations.Warmup;
+import org.openjdk.jmh.runner.RunnerException;
 
 import java.util.List;
 import java.util.Random;
+import java.util.concurrent.TimeUnit;
 
 /**
  * This is a test in which:
@@ -40,10 +49,25 @@ import java.util.Random;
  * y mvs which contains x/2 tables and uses `union all` to concatenate them
  *
  * refresh mvs with concurrency to test lock and performance
+ *
+ * <p>Each benchmark builds its tables and MVs, refreshes them and drops them again, so it runs once per fork
+ * ({@link Mode#SingleShotTime}, no warmup): the point is that the concurrent refreshes finish, not the time they take.
+ * Run {@link #main} from the IDE with the fe-core test classpath. This is not a unit test and must not get
+ * {@code @Test} methods: JMH generates subclasses of this class, and the FE UT run would execute every one of them.
  */
-@Disabled
-@BenchmarkMode(org.openjdk.jmh.annotations.Mode.AverageTime)
-public class MvRefreshConcurrencyTest extends MVTestBase {
+@State(Scope.Benchmark)
+@BenchmarkMode(Mode.SingleShotTime)
+@OutputTimeUnit(TimeUnit.SECONDS)
+@Warmup(iterations = 0)
+@Measurement(iterations = 1)
+@Fork(1)
+public class MvRefreshConcurrencyBench extends MVTestBase {
+
+    private int defaultTaskRunsConcurrency;
+
+    public static void main(String[] args) throws RunnerException {
+        MockedClusterBenchRunner.run(MvRefreshConcurrencyBench.class);
+    }
 
     private static String buildDbName(int idx) {
         return "mock_db_" + idx;
@@ -57,18 +81,23 @@ public class MvRefreshConcurrencyTest extends MVTestBase {
         return "mock_mv_" + idx;
     }
 
-    @BeforeAll
-    public static void beforeClass() throws Exception {
+    @Setup(Level.Trial)
+    public void setUpTrial() throws Exception {
+        // The FE's own async-profiler sampling would add to the measured time, and it can crash the forked JVM on macOS
+        Config.proc_profile_cpu_enable = false;
         MVTestBase.beforeClass();
 
         // Env
         Config.mv_plan_cache_max_size = 1024;
         CachingMvPlanContextBuilder.getInstance().rebuildCache();
         starRocksAssert.getCtx().setDumpInfo(null);
+        defaultTaskRunsConcurrency = Config.task_runs_concurrency;
     }
 
-    @BeforeEach
-    public void before() {
+    @TearDown(Level.Trial)
+    public void tearDownTrial() throws Exception {
+        Config.task_runs_concurrency = defaultTaskRunsConcurrency;
+        MVTestBase.tearDown();
     }
 
     private static String buildMV(Random rnd, List<MTable> tables, int mvIdx) {
@@ -145,37 +174,30 @@ public class MvRefreshConcurrencyTest extends MVTestBase {
         });
     }
 
-    @Test
-    @Disabled
+    @Benchmark
     public void testWithTables2_c4() {
         testRefreshWithConcurrency(4, 2);
     }
 
-    @Test
-    @Disabled
+    @Benchmark
     public void testWithTables10_c4() {
         testRefreshWithConcurrency(10, 4);
     }
 
-    @Test
-    @Disabled
+    @Benchmark
     public void testWithTables20_c4() {
         testRefreshWithConcurrency(20, 10);
     }
 
-    @Test
-    @Disabled
+    @Benchmark
     public void testWithTables50_c16() {
         Config.task_runs_concurrency = 16;
         testRefreshWithConcurrency(50, 50);
-        Config.task_runs_concurrency = 4;
     }
 
-    @Test
-    @Disabled
+    @Benchmark
     public void testWithTables50_c50() {
         Config.task_runs_concurrency = 50;
         testRefreshWithConcurrency(50, 50);
-        Config.task_runs_concurrency = 4;
     }
 }
