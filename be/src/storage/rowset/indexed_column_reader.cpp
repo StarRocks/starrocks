@@ -187,8 +187,15 @@ Status IndexedColumnIterator::seek_at_or_after(const void* key, bool* exact_matc
         RETURN_IF_ERROR(_read_data_page(data_page_pp));
     }
 
-    // seek inside data page
-    RETURN_IF_ERROR(_data_page->data_decoder()->seek_at_or_after_value(key, exact_match));
+    // The value index stores each page's first key. If the key falls in the gap
+    // between pages, the lower bound is the first entry of the next page.
+    auto st = _data_page->data_decoder()->seek_at_or_after_value(key, exact_match);
+    if (st.is_not_found() && _reader->_has_index_page && _value_iter.move_next()) {
+        RETURN_IF_ERROR(_read_data_page(_value_iter.current_page_pointer()));
+        *exact_match = false;
+    } else {
+        RETURN_IF_ERROR(st);
+    }
     RETURN_IF_ERROR(_data_page->seek(_data_page->data_decoder()->current_index()));
     _current_ordinal = _data_page->first_ordinal() + _data_page->offset();
     DCHECK(_data_page->contains(_current_ordinal));
