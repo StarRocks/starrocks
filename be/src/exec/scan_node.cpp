@@ -34,27 +34,12 @@
 
 #include "exec/scan_node.h"
 
-<<<<<<< HEAD
+#include <algorithm>
+
 #include "exec/pipeline/query_context.h"
 #include "exec/pipeline/scan/morsel.h"
-=======
-#include <algorithm>
-#include <optional>
-#include <unordered_map>
-
-#include "common/config_scan_io_fwd.h"
-#include "exec/pipeline/query_context.h"
-#include "exec/pipeline/scan/morsel_queue_factory.h"
-#include "exec_primitive/pipeline/scan/morsel_queue_builder.h"
-#include "exec_primitive/pipeline/scan/scan_morsel.h"
 #include "exprs/expr.h"
 #include "exprs/expr_context.h"
-#include "exprs/expr_factory.h"
-#include "runtime/runtime_state.h"
-#include "storage/query/olap_dynamic_morsel_queue.h"
-#include "storage/query/olap_fixed_morsel_queue_builder.h"
-#include "storage/query/range_group_task.h"
->>>>>>> 9934228 ([BugFix] Apply heavy-slot runtime IN filters after scan heavy expressions are materialized (#86688))
 
 namespace starrocks {
 
@@ -69,11 +54,6 @@ const std::string ScanNode::_s_scanner_thread_total_wallclock_time = "ScannerThr
 
 const string ScanNode::_s_num_scanner_threads_started = "NumScannerThreadsStarted";
 
-<<<<<<< HEAD
-=======
-ScanNode::ScanNode(ObjectPool* pool, const TPlanNode& tnode, const DescriptorTbl& descs)
-        : ExecNode(pool, tnode, descs), _io_tasks_per_scan_operator(config::io_tasks_per_scan_operator) {}
-
 bool ScanNode::uses_heavy_expr_slot(ExprContext* context) const {
     if (_heavy_expr_slot_ids.empty()) {
         return false;
@@ -86,7 +66,6 @@ bool ScanNode::uses_heavy_expr_slot(ExprContext* context) const {
     return found;
 }
 
->>>>>>> 9934228 ([BugFix] Apply heavy-slot runtime IN filters after scan heavy expressions are materialized (#86688))
 Status ScanNode::init(const TPlanNode& tnode, RuntimeState* state) {
     RETURN_IF_ERROR(ExecNode::init(tnode, state));
     if (tnode.__isset.common && tnode.common.__isset.heavy_exprs && !tnode.common.heavy_exprs.empty()) {
