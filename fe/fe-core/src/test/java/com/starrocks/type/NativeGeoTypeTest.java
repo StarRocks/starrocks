@@ -705,9 +705,7 @@ public class NativeGeoTypeTest {
         protobuf.types.get(0).scalarType.geo.crs = "EpSg:03857";
         protobuf.types.get(0).scalarType.geo.srid = null;
         assertEquals(lower, TypeDeserializer.fromProtobuf(protobuf));
-        String legacy = GsonUtils.GSON.toJson(lower, Type.class)
-                .replace("EPSG:03857", "EpSg:03857").replace(",\"srid\":3857", "");
-        assertEquals(lower, GsonUtils.GSON.fromJson(legacy, Type.class));
+        assertEquals(lower, GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(lower, Type.class), Type.class));
         assertEquals(lower, TypeProtoConverter.fromProto(TypeProtoConverter.toProto(lower)));
         assertFalse(lower.getGeoDescriptor().isSemanticallyCompatible(GeoTypeDescriptor.geography("EpSg:03857")));
         assertThrows(IllegalArgumentException.class, () -> GeoType.createGeometryType(new GeoTypeDescriptor(

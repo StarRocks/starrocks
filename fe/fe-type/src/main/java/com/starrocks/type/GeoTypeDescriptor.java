@@ -15,16 +15,8 @@
 package com.starrocks.type;
 
 import com.google.common.base.Ascii;
-import com.google.gson.Gson;
-import com.google.gson.TypeAdapter;
-import com.google.gson.TypeAdapterFactory;
-import com.google.gson.annotations.JsonAdapter;
 import com.google.gson.annotations.SerializedName;
-import com.google.gson.reflect.TypeToken;
-import com.google.gson.stream.JsonReader;
-import com.google.gson.stream.JsonWriter;
 
-import java.io.IOException;
 import java.util.Objects;
 
 /**
@@ -32,7 +24,6 @@ import java.util.Objects;
  * <p>
  * A plain class rather than a record: FE's GSON version cannot read a record back from FE metadata.
  */
-@JsonAdapter(GeoTypeDescriptor.AdapterFactory.class)
 public final class GeoTypeDescriptor {
     @SerializedName(value = "logicalType")
     private final LogicalType logicalType;
@@ -134,32 +125,6 @@ public final class GeoTypeDescriptor {
                 + ", srid=" + srid + "]";
     }
 
-    // Gson restores fields directly. Reuse the constructor for legacy descriptors on read.
-    static final class AdapterFactory implements TypeAdapterFactory {
-        @Override
-        public <T> TypeAdapter<T> create(Gson gson, TypeToken<T> type) {
-            TypeAdapter<T> delegate = gson.getDelegateAdapter(this, type);
-            return new TypeAdapter<>() {
-                @Override
-                public void write(JsonWriter out, T value) throws IOException {
-                    delegate.write(out, value);
-                }
-
-                @Override
-                @SuppressWarnings("unchecked")
-                public T read(JsonReader in) throws IOException {
-                    T value = delegate.read(in);
-                    if (value instanceof GeoTypeDescriptor descriptor && descriptor.crs != null
-                            && descriptor.logicalType != null && descriptor.edgeAlgorithm != null) {
-                        return (T) new GeoTypeDescriptor(
-                                descriptor.logicalType, descriptor.edgeAlgorithm, descriptor.crs, descriptor.srid);
-                    }
-                    return value;
-                }
-            };
-        }
-    }
-
     private static Integer deriveSrid(String crs) {
         if (crs.equals("OGC:CRS84")) {
             return 4326;
@@ -169,18 +134,18 @@ public final class GeoTypeDescriptor {
         }
         // Match BE std::from_chars: an optional minus followed by ASCII digits.
         // Other non-empty CRS identifiers remain opaque, with no derived numeric SRID.
-        int prefixLength = "EPSG:".length();
-        int start = crs.startsWith("-", prefixLength) ? prefixLength + 1 : prefixLength;
-        if (start == crs.length()) {
+        String suffix = crs.substring("EPSG:".length());
+        int start = suffix.startsWith("-") ? 1 : 0;
+        if (start == suffix.length()) {
             return null;
         }
-        for (int i = start; i < crs.length(); ++i) {
-            if (crs.charAt(i) < '0' || crs.charAt(i) > '9') {
+        for (int i = start; i < suffix.length(); ++i) {
+            if (suffix.charAt(i) < '0' || suffix.charAt(i) > '9') {
                 return null;
             }
         }
         try {
-            return Integer.parseInt(crs, prefixLength, crs.length(), 10);
+            return Integer.valueOf(suffix);
         } catch (NumberFormatException e) {
             return null;
         }
