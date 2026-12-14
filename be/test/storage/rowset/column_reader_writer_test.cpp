@@ -34,14 +34,9 @@
 
 #include <gtest/gtest.h>
 
-<<<<<<< HEAD
-=======
-#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
-#include <functional>
->>>>>>> f1b558ee6e5... [BugFix][RB-2427] Keep the bits of ±0.0 and NaN in FLOAT/DOUBLE dictionaries and leave NaN out of their zone maps (#73092)
 #include <iostream>
 #include <limits>
 #include <list>

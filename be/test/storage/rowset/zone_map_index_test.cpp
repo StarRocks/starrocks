@@ -49,11 +49,7 @@
 #include "fs/fs_memory.h"
 #include "storage/rowset/column_writer.h"
 #include "storage/tablet_schema_helper.h"
-<<<<<<< HEAD
-=======
-#include "types/type_descriptor.h"
 #include "types/type_info.h"
->>>>>>> f1b558ee6e5... [BugFix][RB-2427] Keep the bits of ±0.0 and NaN in FLOAT/DOUBLE dictionaries and leave NaN out of their zone maps (#73092)
 
 namespace starrocks {
 

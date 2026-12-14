@@ -307,19 +307,7 @@ template <LogicalType type>
 void ZoneMapIndexWriterImpl<type>::add_values(const void* values, size_t count) {
     if (count > 0) {
         const auto* vals = reinterpret_cast<const CppType*>(values);
-<<<<<<< HEAD
-        auto [pmin, pmax] = std::minmax_element(vals, vals + count);
-=======
-        if constexpr (is_string_type(type)) {
-            for (size_t i = 0; i < count; ++i) {
-                if (vals[i].size > TypeDescriptor::LARGE_VARCHAR_LENGTH_THRESHOLD) {
-                    _invalidate();
-                    return;
-                }
-            }
-        }
         auto [pmin, pmax] = zone_map_minmax_element(vals, count);
->>>>>>> f1b558ee6e5... [BugFix][RB-2427] Keep the bits of ±0.0 and NaN in FLOAT/DOUBLE dictionaries and leave NaN out of their zone maps (#73092)
 
         if (_page_zone_map.has_not_null) {
             if (zone_map_replaces(unaligned_load<CppType>(pmin), _page_zone_map.min_value.value, std::less<>())) {
