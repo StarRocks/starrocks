@@ -538,6 +538,28 @@ public class InsertPlanTest extends PlanTestBase {
                     () -> getInsertExecPlan(sql), sql);
             assertContains(error.getMessage(), "Number out of range[" + c[1] + "]. type: " + c[2]);
         }
+
+        // Non-strict mode keeps the runtime CAST, which yields NULL on overflow.
+        String[][] nonStrict = {
+                {"ti", "128", "TINYINT"}, {"si", "32768", "SMALLINT"}, {"i", "2147483648", "INT"},
+        };
+        connectContext.getSessionVariable().setEnableInsertStrict(false);
+        try {
+            for (String[] c : nonStrict) {
+                plan = getInsertExecPlan("insert into insert_int_literal_range (id, " + c[0] + ") values (1, " +
+                        c[1] + ")");
+                assertContains(plan, "CAST(" + c[1] + " AS " + c[2] + ")");
+            }
+            SemanticException error = Assertions.assertThrows(SemanticException.class,
+                    () -> getInsertExecPlan("insert into insert_int_literal_range (id, i) " +
+                            "properties (\"strict_mode\" = \"true\") values (1, 2147483648)"));
+            assertContains(error.getMessage(), "Number out of range[2147483648]. type: INT");
+        } finally {
+            connectContext.getSessionVariable().setEnableInsertStrict(true);
+        }
+        plan = getInsertExecPlan("insert into insert_int_literal_range (id, i) " +
+                "properties (\"strict_mode\" = \"false\") values (1, 2147483648)");
+        assertContains(plan, "CAST(2147483648 AS INT)");
     }
 
     public static DataSink getDataSink(String originStmt) throws Exception {

@@ -75,6 +75,7 @@ import com.starrocks.sql.analyzer.Scope;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.InsertStmt;
 import com.starrocks.sql.ast.KeysType;
+import com.starrocks.sql.ast.LoadStmt;
 import com.starrocks.sql.ast.QueryRelation;
 import com.starrocks.sql.ast.SelectListItem;
 import com.starrocks.sql.ast.SelectRelation;
@@ -899,6 +900,8 @@ public class InsertPlanner {
         RelationFields fields = insertStatement.getQueryStatement().getQueryRelation().getRelationFields();
         Table targetTable = insertStatement.getTargetTable();
         List<String> targetColumnNames = insertStatement.getTargetColumnNames();
+        boolean strictMode = Boolean.parseBoolean(insertStatement.getProperties().getOrDefault(LoadStmt.STRICT_MODE,
+                String.valueOf(session.getSessionVariable().getEnableInsertStrict())));
 
         // The values rows do not contain the columns skipped by needToSkip() (e.g. partition columns of
         // a static partition insert, which may be at any position for Iceberg tables) nor generated
@@ -937,20 +940,22 @@ public class InsertPlanner {
                                 IcebergApiConverter.resolveInsertDefaultValue(targetTable, targetColumn, session));
                     }
                 }
-                row.set(valueIdx, castLiteralToColumnType(value, targetColumn.getType()));
+                row.set(valueIdx, castLiteralToColumnType(value, targetColumn.getType(), strictMode));
             }
             fields.getFieldByIndex(valueIdx).setType(targetColumn.getType());
         }
     }
 
-    private static Expr castLiteralToColumnType(Expr value, Type targetType) {
-        // A narrowing cast of an integer literal would otherwise become a runtime CAST that silently yields NULL
-        // on overflow, so validate the value against the column type here, as is already done for LARGEINT literals.
+    private static Expr castLiteralToColumnType(Expr value, Type targetType, boolean strictMode) {
+        // A narrowing cast of an integer literal becomes a runtime CAST that yields NULL on overflow. In strict mode,
+        // validate the value against the column type here instead, as is already done for LARGEINT literals.
         if (value instanceof IntLiteral intLiteral && targetType.isFixedPointType() && !targetType.isLargeint()) {
             try {
                 return new IntLiteral(intLiteral.getLongValue(), targetType);
             } catch (ArithmeticException e) {
-                throw new SemanticException(e.getMessage());
+                if (strictMode) {
+                    throw new SemanticException(e.getMessage());
+                }
             }
         }
         return TypeManager.addCastExpr(value, targetType);
