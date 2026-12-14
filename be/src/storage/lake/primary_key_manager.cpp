@@ -413,6 +413,7 @@ static DelInterleavePlan build_del_interleave_plan(const TxnLogPB_OpWrite& op_wr
 }
 
 DEFINE_FAIL_POINT(hook_publish_primary_key_tablet);
+DEFINE_FAIL_POINT(lake_pk_apply_delvec_inconsistent);
 // |metadata| contain last tablet meta info with new version
 Status PrimaryKeyManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_write, int64_t txn_id,
                                                      const TabletMetadataPtr& metadata, Tablet* tablet,
@@ -640,12 +641,6 @@ Status PrimaryKeyManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_
                 RETURN_IF_ERROR(_do_update_with_condition(params, rowset_id, global_segment_id, condition_column,
                                                           state.upserts(local_id), index, &new_deletes));
             }
-            if (state.auto_increment_deletes(local_id) != nullptr) {
-                RETURN_IF_ERROR(index.erase(*state.auto_increment_deletes(local_id), &new_deletes, del_rebuild_rssid));
-            }
-            update_index_cache_size(index_entry);
-            state.release_segment(local_id);
-            _update_state_cache.update_object_size(state_entry, state.memory_usage());
             if (has_prebuilt_sst(op_write, local_id)) {
                 DelvecPagePB delvec_page_pb = builder->delvec_page(rowset_id + global_segment_id);
                 delvec_page_pb.set_version(metadata->version());
@@ -653,6 +648,12 @@ Status PrimaryKeyManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_
                                                  rowset_id + global_segment_id, metadata->version(), delvec_page_pb,
                                                  dv_generated_during_merge_update));
             }
+            // Only now that this segment's rows, its prebuilt sstable included, are in the index.
+            RETURN_IF_ERROR(
+                    _do_auto_increment_delete(state, local_id, rowset_id + global_segment_id, index, &new_deletes));
+            update_index_cache_size(index_entry);
+            state.release_segment(local_id);
+            _update_state_cache.update_object_size(state_entry, state.memory_usage());
             // Apply del files that logically follow this segment, right after its index update, so the
             // upsert/delete order within this transaction is preserved.
             if (auto it = del_plan.dels_after_segment.find(global_segment_id);
@@ -756,9 +757,11 @@ Status PrimaryKeyManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_
             size_t cur_old = old_del_vec->cardinality();
             size_t cur_add = new_delete.second.size();
             size_t cur_new = new_del_vecs[idx].second->cardinality();
-            // For test purpose, we can set recover flag to test recover mode.
+            // Test hooks can force recovery and retry after building the new delete vector.
             Status test_status = Status::OK();
             TEST_SYNC_POINT_CALLBACK("delvec_inconsistent", &test_status);
+            FAIL_POINT_TRIGGER_EXECUTE(lake_pk_apply_delvec_inconsistent,
+                                       { test_status = Status::InternalError("injected DelVec inconsistency"); });
             if (!test_status.ok()) {
                 builder->set_recover_flag(RecoverFlag::RECOVER_WITH_PUBLISH);
                 return test_status;
@@ -1310,6 +1313,30 @@ Status PrimaryKeyManager::_do_delete(uint32_t del_id, uint32_t del_rssid, const 
         }
     }
     state.release_delete(del_id);
+    return Status::OK();
+}
+
+// Erase the keys the auto-increment fill gave a 0 id in segment |segment_id|, whose rssid is |rssid|. Call it once
+// that segment's rows are in the index, its prebuilt sstable included, so the erase finds them there as it does in
+// the memtable. The delete is ordered right after the segment, like a del file that follows it: its tombstone sorts
+// after the sstable (rowid UINT32_MAX vs UINT32_MAX - 1) and before the next segment. The erase moves the memtable's
+// max_rss_rowid even with no key to erase, so erasing before the ingest, or at the rssid of the last segment, let the
+// memtable flushed by the next ingest_sst outrank that sstable, and commit failed with "sstables are not ordered" on
+// every retry.
+Status PrimaryKeyManager::_do_auto_increment_delete(const RowsetUpdateState& state, uint32_t segment_id, uint32_t rssid,
+                                                    LakePersistentIndex& index, DeletesMap* new_deletes) {
+    const auto& keys = state.auto_increment_deletes(segment_id);
+    if (!keys) {
+        return Status::OK();
+    }
+    RETURN_IF_ERROR(index.erase(*keys, new_deletes, rssid));
+    // No del file records these deletes, so a cold rebuild gets them back only by replaying the segment with its
+    // delete vector, and it does not replay a segment an sstable already covers (an ingested one always does).
+    // Flush the tombstones now so this publish persists them; otherwise a reload finds the key again, at the row
+    // its delete vector deletes.
+    if (!keys->empty()) {
+        RETURN_IF_ERROR(index.sync_flush_all_memtables(config::pk_index_memtable_max_wait_flush_timeout_ms * 1000));
+    }
     return Status::OK();
 }
 

@@ -815,7 +815,12 @@ ConnectorChunkSource::ConnectorChunkSource(ScanOperator* op, RuntimeProfile* run
           _runtime_bloom_filters(op->get_factory()->get_runtime_bloom_filters()),
           _enable_adaptive_io_tasks(enable_adaptive_io_tasks) {
     _conjunct_ctxs = scan_node->conjunct_ctxs();
-    _conjunct_ctxs.insert(_conjunct_ctxs.end(), _runtime_in_filters.begin(), _runtime_in_filters.end());
+    for (auto* filter : _runtime_in_filters) {
+        // Filters on heavy-expression slots run in ChunkSource once those slots are materialized.
+        if (!scan_node->uses_heavy_expr_slot(filter)) {
+            _conjunct_ctxs.push_back(filter);
+        }
+    }
     auto* scan_morsel = (ScanMorsel*)_morsel.get();
     TScanRange* scan_range = scan_morsel->get_scan_range();
     ScanSplitContext* split_context = scan_morsel->get_split_context();

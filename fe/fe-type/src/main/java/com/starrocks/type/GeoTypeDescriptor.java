@@ -14,6 +14,7 @@
 
 package com.starrocks.type;
 
+import com.google.common.base.Ascii;
 import com.google.gson.annotations.SerializedName;
 
 import java.util.Objects;
@@ -41,10 +42,11 @@ public final class GeoTypeDescriptor {
         UNKNOWN, SPHERICAL, VINCENTY, THOMAS, ANDOYER, KARNEY, PLANAR
     }
 
+    /** Creates a descriptor by canonicalizing the CRS and preserving the supplied optional SRID. */
     public GeoTypeDescriptor(LogicalType logicalType, EdgeAlgorithm edgeAlgorithm, String crs, Integer srid) {
         this.logicalType = Objects.requireNonNull(logicalType);
         this.edgeAlgorithm = Objects.requireNonNull(edgeAlgorithm);
-        this.crs = Objects.requireNonNull(crs);
+        this.crs = Ascii.toUpperCase(Objects.requireNonNull(crs));
         this.srid = srid;
     }
 
@@ -65,11 +67,17 @@ public final class GeoTypeDescriptor {
     }
 
     public static GeoTypeDescriptor geography(String crs) {
-        return new GeoTypeDescriptor(LogicalType.GEOGRAPHY, EdgeAlgorithm.SPHERICAL, crs, deriveSrid(crs));
+        return createWithDerivedSrid(LogicalType.GEOGRAPHY, EdgeAlgorithm.SPHERICAL, crs);
     }
 
     public static GeoTypeDescriptor geometry(String crs) {
-        return new GeoTypeDescriptor(LogicalType.GEOMETRY, EdgeAlgorithm.PLANAR, crs, deriveSrid(crs));
+        return createWithDerivedSrid(LogicalType.GEOMETRY, EdgeAlgorithm.PLANAR, crs);
+    }
+
+    private static GeoTypeDescriptor createWithDerivedSrid(
+            LogicalType logicalType, EdgeAlgorithm edgeAlgorithm, String crs) {
+        String canonicalCrs = Ascii.toUpperCase(crs);
+        return new GeoTypeDescriptor(logicalType, edgeAlgorithm, canonicalCrs, deriveSrid(canonicalCrs));
     }
 
     public void validate(PrimitiveType primitive) {

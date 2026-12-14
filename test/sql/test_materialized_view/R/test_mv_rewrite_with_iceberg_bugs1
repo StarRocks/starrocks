@@ -1,7 +1,7 @@
 -- name: test_mv_rewrite_with_iceberg_bugs1 @slow
 -- Test Point: Cover month-partition MV rewrite over Iceberg string-date partitions.
 -- Method: Assert refresh success, plan selection, stale MV data, and independent base-table results.
-function: create_iceberg_catalog('mv_iceberg_${uuid0}', 'hive')
+function: create_catalog("mv_iceberg_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 -- result:
 -- !result
 set catalog mv_iceberg_${uuid0};

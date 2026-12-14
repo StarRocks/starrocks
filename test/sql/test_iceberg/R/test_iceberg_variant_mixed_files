@@ -1,18 +1,14 @@
 -- name: test_iceberg_variant_mixed_files
-create external catalog iceberg_variant_mixed_${uuid0}
-PROPERTIES (
-    "type"="iceberg",
-    "iceberg.catalog.type"="hadoop",
-    "iceberg.catalog.warehouse"="oss://${oss_bucket}/test_iceberg_variant_mixed_files/${uuid0}/warehouse/"
-);
+function: create_catalog("iceberg_variant_mixed_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_mixed_files/${uuid0}/warehouse/"})
 -- result:
+None
 -- !result
-shell: ossutil64 mkdir oss://${oss_bucket}/test_iceberg_variant_mixed_files/${uuid0}/warehouse/db > /dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_variant_mixed_files/${uuid0}/warehouse/db > /dev/null
 -- result:
 0
 
 -- !result
-shell: ossutil64 cp -r ../be/test/formats/parquet/test_data/variant_spark/ oss://${oss_bucket}/test_iceberg_variant_mixed_files/${uuid0}/data/ --include "*.parquet" > /dev/null
+shell: ${storage_cli} cp -r ../be/test/formats/parquet/test_data/variant_spark/ ${storage_root}/test_iceberg_variant_mixed_files/${uuid0}/data/ --include "*.parquet" > /dev/null
 -- result:
 0
 
@@ -29,40 +25,40 @@ create table mixed (id int, v variant) properties ('format-version' = '3');
 create table plain (id int, v variant) properties ('format-version' = '3');
 -- result:
 -- !result
-alter table mixed execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_mixed_files/${uuid0}/data/shred_01_typed.parquet', file_format='parquet');
+alter table mixed execute add_files(location='${storage_root}/test_iceberg_variant_mixed_files/${uuid0}/data/shred_01_typed.parquet', file_format='parquet');
 -- result:
 -- !result
-alter table mixed execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_mixed_files/${uuid0}/data/noshred_02_conflict.parquet', file_format='parquet');
+alter table mixed execute add_files(location='${storage_root}/test_iceberg_variant_mixed_files/${uuid0}/data/noshred_02_conflict.parquet', file_format='parquet');
 -- result:
 -- !result
-alter table mixed execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_mixed_files/${uuid0}/data/api_shred_03_nulls.parquet', file_format='parquet');
+alter table mixed execute add_files(location='${storage_root}/test_iceberg_variant_mixed_files/${uuid0}/data/api_shred_03_nulls.parquet', file_format='parquet');
 -- result:
 -- !result
-alter table mixed execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_mixed_files/${uuid0}/data/noshred_04_scalars.parquet', file_format='parquet');
+alter table mixed execute add_files(location='${storage_root}/test_iceberg_variant_mixed_files/${uuid0}/data/noshred_04_scalars.parquet', file_format='parquet');
 -- result:
 -- !result
-alter table mixed execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_mixed_files/${uuid0}/data/shred_05_inference.parquet', file_format='parquet');
+alter table mixed execute add_files(location='${storage_root}/test_iceberg_variant_mixed_files/${uuid0}/data/shred_05_inference.parquet', file_format='parquet');
 -- result:
 -- !result
-alter table mixed execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_mixed_files/${uuid0}/data/noshred_06_top_int.parquet', file_format='parquet');
+alter table mixed execute add_files(location='${storage_root}/test_iceberg_variant_mixed_files/${uuid0}/data/noshred_06_top_int.parquet', file_format='parquet');
 -- result:
 -- !result
-alter table plain execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_mixed_files/${uuid0}/data/noshred_01_typed.parquet', file_format='parquet');
+alter table plain execute add_files(location='${storage_root}/test_iceberg_variant_mixed_files/${uuid0}/data/noshred_01_typed.parquet', file_format='parquet');
 -- result:
 -- !result
-alter table plain execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_mixed_files/${uuid0}/data/noshred_02_conflict.parquet', file_format='parquet');
+alter table plain execute add_files(location='${storage_root}/test_iceberg_variant_mixed_files/${uuid0}/data/noshred_02_conflict.parquet', file_format='parquet');
 -- result:
 -- !result
-alter table plain execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_mixed_files/${uuid0}/data/noshred_03_nulls.parquet', file_format='parquet');
+alter table plain execute add_files(location='${storage_root}/test_iceberg_variant_mixed_files/${uuid0}/data/noshred_03_nulls.parquet', file_format='parquet');
 -- result:
 -- !result
-alter table plain execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_mixed_files/${uuid0}/data/noshred_04_scalars.parquet', file_format='parquet');
+alter table plain execute add_files(location='${storage_root}/test_iceberg_variant_mixed_files/${uuid0}/data/noshred_04_scalars.parquet', file_format='parquet');
 -- result:
 -- !result
-alter table plain execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_mixed_files/${uuid0}/data/noshred_05_inference.parquet', file_format='parquet');
+alter table plain execute add_files(location='${storage_root}/test_iceberg_variant_mixed_files/${uuid0}/data/noshred_05_inference.parquet', file_format='parquet');
 -- result:
 -- !result
-alter table plain execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_mixed_files/${uuid0}/data/noshred_06_top_int.parquet', file_format='parquet');
+alter table plain execute add_files(location='${storage_root}/test_iceberg_variant_mixed_files/${uuid0}/data/noshred_06_top_int.parquet', file_format='parquet');
 -- result:
 -- !result
 select count(*), count(v), min(id), max(id) from mixed;
@@ -115,26 +111,22 @@ drop table plain force;
 drop catalog iceberg_variant_mixed_${uuid0};
 -- result:
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_variant_mixed_files/${uuid0}/ > /dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_variant_mixed_files/${uuid0}/ > /dev/null
 -- result:
 0
 
 -- !result
 -- name: test_iceberg_variant_schema_evolution
-create external catalog iceberg_variant_evo_${uuid0}
-PROPERTIES (
-    "type"="iceberg",
-    "iceberg.catalog.type"="hadoop",
-    "iceberg.catalog.warehouse"="oss://${oss_bucket}/test_iceberg_variant_schema_evolution/${uuid0}/warehouse/"
-);
+function: create_catalog("iceberg_variant_evo_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_schema_evolution/${uuid0}/warehouse/"})
 -- result:
+None
 -- !result
-shell: ossutil64 mkdir oss://${oss_bucket}/test_iceberg_variant_schema_evolution/${uuid0}/warehouse/db > /dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_variant_schema_evolution/${uuid0}/warehouse/db > /dev/null
 -- result:
 0
 
 -- !result
-shell: ossutil64 cp -r ../be/test/formats/parquet/test_data/variant_spark/ oss://${oss_bucket}/test_iceberg_variant_schema_evolution/${uuid0}/data/ --include "evo_*.parquet" > /dev/null
+shell: ${storage_cli} cp -r ../be/test/formats/parquet/test_data/variant_spark/ ${storage_root}/test_iceberg_variant_schema_evolution/${uuid0}/data/ --include "evo_*.parquet" > /dev/null
 -- result:
 0
 
@@ -151,46 +143,46 @@ create table evo (id int, v variant) properties ('format-version' = '3');
 create table evo_plain (id int, v variant) properties ('format-version' = '3');
 -- result:
 -- !result
-alter table evo execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_schema_evolution/${uuid0}/data/evo_e1_int.parquet', file_format='parquet');
+alter table evo execute add_files(location='${storage_root}/test_iceberg_variant_schema_evolution/${uuid0}/data/evo_e1_int.parquet', file_format='parquet');
 -- result:
 -- !result
-alter table evo execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_schema_evolution/${uuid0}/data/evo_e2_bigint.parquet', file_format='parquet');
+alter table evo execute add_files(location='${storage_root}/test_iceberg_variant_schema_evolution/${uuid0}/data/evo_e2_bigint.parquet', file_format='parquet');
 -- result:
 -- !result
-alter table evo execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_schema_evolution/${uuid0}/data/evo_e3_double.parquet', file_format='parquet');
+alter table evo execute add_files(location='${storage_root}/test_iceberg_variant_schema_evolution/${uuid0}/data/evo_e3_double.parquet', file_format='parquet');
 -- result:
 -- !result
-alter table evo execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_schema_evolution/${uuid0}/data/evo_e4_array.parquet', file_format='parquet');
+alter table evo execute add_files(location='${storage_root}/test_iceberg_variant_schema_evolution/${uuid0}/data/evo_e4_array.parquet', file_format='parquet');
 -- result:
 -- !result
-alter table evo execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_schema_evolution/${uuid0}/data/evo_e5_string.parquet', file_format='parquet');
+alter table evo execute add_files(location='${storage_root}/test_iceberg_variant_schema_evolution/${uuid0}/data/evo_e5_string.parquet', file_format='parquet');
 -- result:
 -- !result
-alter table evo execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_schema_evolution/${uuid0}/data/evo_e6_object.parquet', file_format='parquet');
+alter table evo execute add_files(location='${storage_root}/test_iceberg_variant_schema_evolution/${uuid0}/data/evo_e6_object.parquet', file_format='parquet');
 -- result:
 -- !result
-alter table evo execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_schema_evolution/${uuid0}/data/evo_e7_mixed.parquet', file_format='parquet');
+alter table evo execute add_files(location='${storage_root}/test_iceberg_variant_schema_evolution/${uuid0}/data/evo_e7_mixed.parquet', file_format='parquet');
 -- result:
 -- !result
-alter table evo_plain execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_schema_evolution/${uuid0}/data/evo_noshred_e1_int.parquet', file_format='parquet');
+alter table evo_plain execute add_files(location='${storage_root}/test_iceberg_variant_schema_evolution/${uuid0}/data/evo_noshred_e1_int.parquet', file_format='parquet');
 -- result:
 -- !result
-alter table evo_plain execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_schema_evolution/${uuid0}/data/evo_noshred_e2_bigint.parquet', file_format='parquet');
+alter table evo_plain execute add_files(location='${storage_root}/test_iceberg_variant_schema_evolution/${uuid0}/data/evo_noshred_e2_bigint.parquet', file_format='parquet');
 -- result:
 -- !result
-alter table evo_plain execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_schema_evolution/${uuid0}/data/evo_noshred_e3_double.parquet', file_format='parquet');
+alter table evo_plain execute add_files(location='${storage_root}/test_iceberg_variant_schema_evolution/${uuid0}/data/evo_noshred_e3_double.parquet', file_format='parquet');
 -- result:
 -- !result
-alter table evo_plain execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_schema_evolution/${uuid0}/data/evo_noshred_e4_array.parquet', file_format='parquet');
+alter table evo_plain execute add_files(location='${storage_root}/test_iceberg_variant_schema_evolution/${uuid0}/data/evo_noshred_e4_array.parquet', file_format='parquet');
 -- result:
 -- !result
-alter table evo_plain execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_schema_evolution/${uuid0}/data/evo_noshred_e5_string.parquet', file_format='parquet');
+alter table evo_plain execute add_files(location='${storage_root}/test_iceberg_variant_schema_evolution/${uuid0}/data/evo_noshred_e5_string.parquet', file_format='parquet');
 -- result:
 -- !result
-alter table evo_plain execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_schema_evolution/${uuid0}/data/evo_noshred_e6_object.parquet', file_format='parquet');
+alter table evo_plain execute add_files(location='${storage_root}/test_iceberg_variant_schema_evolution/${uuid0}/data/evo_noshred_e6_object.parquet', file_format='parquet');
 -- result:
 -- !result
-alter table evo_plain execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_schema_evolution/${uuid0}/data/evo_noshred_e7_mixed.parquet', file_format='parquet');
+alter table evo_plain execute add_files(location='${storage_root}/test_iceberg_variant_schema_evolution/${uuid0}/data/evo_noshred_e7_mixed.parquet', file_format='parquet');
 -- result:
 -- !result
 select count(*), count(v), count(distinct id) from evo;
@@ -368,31 +360,27 @@ drop table evo_plain force;
 drop catalog iceberg_variant_evo_${uuid0};
 -- result:
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_variant_schema_evolution/${uuid0}/ > /dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_variant_schema_evolution/${uuid0}/ > /dev/null
 -- result:
 0
 
 -- !result
 -- name: test_iceberg_variant_shredded_pruning
-create external catalog iceberg_variant_prune_${uuid0}
-PROPERTIES (
-    "type"="iceberg",
-    "iceberg.catalog.type"="hadoop",
-    "iceberg.catalog.warehouse"="oss://${oss_bucket}/test_iceberg_variant_shredded_pruning/${uuid0}/warehouse/"
-);
+function: create_catalog("iceberg_variant_prune_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_shredded_pruning/${uuid0}/warehouse/"})
 -- result:
+None
 -- !result
-shell: ossutil64 mkdir oss://${oss_bucket}/test_iceberg_variant_shredded_pruning/${uuid0}/warehouse/db > /dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_variant_shredded_pruning/${uuid0}/warehouse/db > /dev/null
 -- result:
 0
 
 -- !result
-shell: ossutil64 cp ../be/test/formats/parquet/test_data/variant_spark/prune_rowgroups.parquet oss://${oss_bucket}/test_iceberg_variant_shredded_pruning/${uuid0}/data/prune_rowgroups.parquet > /dev/null
+shell: ${storage_cli} cp ../be/test/formats/parquet/test_data/variant_spark/prune_rowgroups.parquet ${storage_root}/test_iceberg_variant_shredded_pruning/${uuid0}/data/prune_rowgroups.parquet > /dev/null
 -- result:
 0
 
 -- !result
-shell: ossutil64 cp ../be/test/formats/parquet/test_data/variant_spark/prune_int16.parquet oss://${oss_bucket}/test_iceberg_variant_shredded_pruning/${uuid0}/data/prune_int16.parquet > /dev/null
+shell: ${storage_cli} cp ../be/test/formats/parquet/test_data/variant_spark/prune_int16.parquet ${storage_root}/test_iceberg_variant_shredded_pruning/${uuid0}/data/prune_int16.parquet > /dev/null
 -- result:
 0
 
@@ -403,7 +391,7 @@ use iceberg_variant_prune_${uuid0}.db;
 create table prune (id int, v variant) properties ('format-version' = '3');
 -- result:
 -- !result
-alter table prune execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_shredded_pruning/${uuid0}/data/prune_rowgroups.parquet', file_format='parquet');
+alter table prune execute add_files(location='${storage_root}/test_iceberg_variant_shredded_pruning/${uuid0}/data/prune_rowgroups.parquet', file_format='parquet');
 -- result:
 -- !result
 select count(*), min(id), max(id) from prune where get_variant_string(v, '$.s') = 's001234';
@@ -521,7 +509,7 @@ select count(*) from prune where get_variant_int(v, '$.n') in (1, 2, 3) or get_v
 create table prune_int16 (id int, v variant) properties ('format-version' = '3');
 -- result:
 -- !result
-alter table prune_int16 execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_shredded_pruning/${uuid0}/data/prune_int16.parquet', file_format='parquet');
+alter table prune_int16 execute add_files(location='${storage_root}/test_iceberg_variant_shredded_pruning/${uuid0}/data/prune_int16.parquet', file_format='parquet');
 -- result:
 -- !result
 select count(*), min(id), max(id) from prune_int16 where get_variant_int(v, '$.w') = 2234;
@@ -569,7 +557,7 @@ drop table prune_int16 force;
 drop catalog iceberg_variant_prune_${uuid0};
 -- result:
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_variant_shredded_pruning/${uuid0}/ > /dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_variant_shredded_pruning/${uuid0}/ > /dev/null
 -- result:
 0
 

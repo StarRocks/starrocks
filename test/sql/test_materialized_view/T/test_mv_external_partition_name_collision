@@ -5,13 +5,7 @@
 -- 'a-b' and 'ab': the second partition replaced the first, its rows never reached the view, and every
 -- query rewritten onto the view silently lost them.
 
-create external catalog mv_iceberg_${uuid0}
-properties
-(
-    "type" = "iceberg",
-    "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}"
-);
+function: create_catalog("mv_iceberg_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 create database mv_iceberg_${uuid0}.sql_test_db_${uuid0};
 
 create table mv_iceberg_${uuid0}.sql_test_db_${uuid0}.t_int (v int, k int) partition by (k);

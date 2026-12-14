@@ -13,7 +13,7 @@
 -- off so we stay on the manifest path (Path C); query-trigger-analyze is off so cached column
 -- statistics do not flip the estimate to ESTIMATE mid-run.
 
-create external catalog ice_cat_${uuid0} PROPERTIES ("type"="iceberg", "iceberg.catalog.type"="hive", "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}");
+function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 create database ice_cat_${uuid0}.ice_db_${uuid0};
 set catalog ice_cat_${uuid0};
 use ice_cat_${uuid0}.ice_db_${uuid0};

@@ -5,11 +5,9 @@ create table t1 (c1 int, c2 binary);
 insert into t1 select 1, bitmap_to_binary(bitmap_agg(generate_series)) from TABLE(generate_series(1,10));
 -- result:
 -- !result
-select * from t1 into outfile "oss://${oss_bucket}/test_sink/test_files_sink/${uuid0}/"
+select * from t1 into outfile "${storage_root}/test_sink/test_files_sink/${uuid0}/"
     format as parquet properties (
-        "fs.oss.endpoint" = "${oss_endpoint}",
-        "fs.oss.accessKeyId" = "${oss_ak}",
-        "fs.oss.accessKeySecret" = "${oss_sk}"
+        ${storage_props}
     );
 -- result:
 -- !result
@@ -17,10 +15,8 @@ create table t2 (c1 int, c2 binary);
 -- result:
 -- !result
 insert into t2 select * from files (
-    "path" = "oss://${oss_bucket}/test_sink/test_files_sink/${uuid0}/*",
-    "fs.oss.endpoint" = "${oss_endpoint}",
-    "fs.oss.accessKeyId" = "${oss_ak}",
-    "fs.oss.accessKeySecret" = "${oss_sk}",
+    "path" = "${storage_root}/test_sink/test_files_sink/${uuid0}/*",
+    ${storage_props},
     "format" = "parquet"
 );
 -- result:
@@ -29,7 +25,7 @@ select c1, bitmap_to_string(bitmap_from_binary(c2)) from t2;
 -- result:
 1	1,2,3,4,5,6,7,8,9,10
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_sink/test_files_sink/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_sink/test_files_sink/${uuid0} >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 

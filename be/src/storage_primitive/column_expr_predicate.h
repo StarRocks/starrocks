@@ -47,6 +47,8 @@ public:
     Status evaluate_or(const Column* column, uint8_t* sel, uint16_t from, uint16_t to) const override;
 
     bool is_match_expr() const;
+    // False when an expression of it is not monotonic: then its zone_map_filter never drops a page.
+    bool is_monotonic() const { return _monotonic; }
     bool zone_map_filter(const ZoneMapDetail& detail) const override;
     bool support_original_bloom_filter() const override { return false; }
     bool support_ngram_bloom_filter() const override { return _expr_ctxs[0]->support_ngram_bloom_filter(); }
@@ -66,6 +68,8 @@ public:
     // otherwise, it will contain one or more predicates which form the conjunction normal form
     Status try_to_rewrite_for_zone_map_filter(starrocks::ObjectPool* pool,
                                               std::vector<const ColumnExprPredicate*>* output) const;
+    // Whether try_to_rewrite_for_zone_map_filter() produces predicates, checked without building them.
+    bool has_zone_map_rewrite() const;
     Status seek_inverted_index(const std::string& column_name, InvertedIndexIterator* iterator,
                                roaring::Roaring* row_bitmap) const override;
 

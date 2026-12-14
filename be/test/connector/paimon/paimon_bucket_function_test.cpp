@@ -40,9 +40,20 @@ std::string configuration(const std::string& fields, const std::string& algorith
            algorithm + "\",\"time_zone\":\"UTC\",\"memory_limit\":\"268435456\",\"fields\":" + fields + "}";
 }
 
+StatusOr<std::unique_ptr<PaimonBucketCalculator>> create_calculator(const std::string& config,
+                                                                    const TypeDescriptor& type,
+                                                                    MemTracker* tracker = nullptr) {
+    std::unique_ptr<PaimonBucketCalculator> calculator(starrocks_paimon_bucket_calculator_v1());
+    if (calculator == nullptr) {
+        return Status::MemoryLimitExceeded("Paimon bucket initialization allocation failed");
+    }
+    RETURN_IF_ERROR(calculator->init(config, type, tracker));
+    return calculator;
+}
+
 void compare_sdk(const std::string& config, const ColumnPtr& keys, const TypeDescriptor& type,
                  const std::shared_ptr<arrow::Schema>& schema, std::unique_ptr<paimon::BucketIdCalculator> sdk) {
-    auto calculator = starrocks_paimon_bucket_calculator_v1(config, type, nullptr);
+    auto calculator = create_calculator(config, type);
     ASSERT_TRUE(calculator.ok()) << calculator.status();
     auto expanded = ColumnHelper::unpack_and_duplicate_const_column(keys->size(), keys);
     const auto* structure = down_cast<const StructColumn*>(expanded.get());
@@ -270,8 +281,31 @@ TEST_F(PaimonBucketFunctionTest, RejectsMalformedConfigurationAndUnsupportedAlgo
          {std::string("{}"), configuration("[]", "unknown"), configuration(R"([{"name":"id","type":"INT"}])", "mod")}) {
         auto wrong_type = type;
         if (config.find("mod") != std::string::npos) wrong_type.children.clear();
-        EXPECT_FALSE(starrocks_paimon_bucket_calculator_v1(config, wrong_type, nullptr).ok());
+        EXPECT_FALSE(create_calculator(config, wrong_type).ok());
     }
+}
+
+TEST_F(PaimonBucketFunctionTest, RejectsUninitializedCalculatorAndNullFactoryResult) {
+    std::unique_ptr<PaimonBucketCalculator> uninitialized(starrocks_paimon_bucket_calculator_v1());
+    ASSERT_NE(nullptr, uninitialized);
+    auto ids = Int32Column::create();
+    ids->append(1);
+    ColumnPtr keys = StructColumn::create(Columns{ids}, {"id"});
+    EXPECT_TRUE(uninitialized->calculate(keys).status().is_invalid_argument());
+
+    SyncPoint::GetInstance()->SetCallBack("PaimonFunctions::load_calculator", [](void* arg) {
+        *static_cast<CreatePaimonBucketCalculator*>(arg) = +[]() -> PaimonBucketCalculator* { return nullptr; };
+    });
+    auto type = TypeDescriptor::create_struct_type({"id"}, {TypeDescriptor(TYPE_INT)});
+    std::unique_ptr<FunctionContext> context(
+            FunctionContext::create_test_context({TypeDescriptor(TYPE_VARCHAR), type}, TypeDescriptor(TYPE_INT)));
+    auto text = BinaryColumn::create();
+    text->append(configuration(R"([{"name":"id","type":"INT"}])", "mod", true));
+    ColumnPtr config = ConstColumn::create(text, 1);
+    context->set_constant_columns({config, nullptr});
+    ASSERT_OK(PaimonFunctions::prepare(context.get(), FunctionContext::FRAGMENT_LOCAL));
+    EXPECT_TRUE(PaimonFunctions::bucket(context.get(), {config, keys}).status().is_mem_limit_exceeded());
+    ASSERT_OK(PaimonFunctions::close(context.get(), FunctionContext::FRAGMENT_LOCAL));
 }
 } // namespace
 } // namespace starrocks

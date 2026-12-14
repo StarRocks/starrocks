@@ -434,6 +434,12 @@ products: [oss, enterprise, cloud, anywhere]
 - 类型：瞬时值
 - 描述：仅存算分离模式。本 BE 上已缓存的主键索引中，MemTable（包括正在写入的和正在 Flush 的）占用的内存。`lake_pk_index_cache_index_block_bytes`、`lake_pk_index_cache_filter_bytes` 与本指标之和，即主键索引缓存计入的内存；`information_schema.be_tablets` 的 `INDEX_MEM` 按 tablet 给出的就是这部分内存。
 
+## `lake_pk_index_compaction_dropped_total`
+
+- 单位：计数
+- 类型：累积
+- 描述：仅存算分离模式。Publish 时被丢弃、未生效的主键索引 Compaction 结果数（包括并行 Compaction 中的 SST 部分）。丢弃的条件是：这次 Compaction 输入的各组 SST 文件，在 tablet 的主键索引中一组都找不到了。正常情况下，这是因为 Compaction 任务开始后发生了下列情况之一：跨集群数据迁移工具从存算一体集群全量复制了该 tablet；主键索引被重建，例如 `DROP PERSISTENT INDEX` 触发的重建；更早的一次 Compaction 已经替换了同一批 SST 文件，或者对它们重新分了组。被丢弃的结果写出的 SST 文件留给 Vacuum 清理。每丢弃一个结果计一次，一次 Publish 可能丢弃多个。Publish 重试时，重放中丢弃的每个结果都会再计一次，即使之前的尝试已经计过。如果该值的增长无法用上述原因解释，就需要排查，因为主键索引可能丢失了 SST 文件。可以在 BE 日志中查找对应的 WARNING `Drop index compaction whose input sstables were all replaced`，其中记录了 tablet 和事务。
+
 ## `lake_pk_index_load_duration_us`
 
 - 单位：us

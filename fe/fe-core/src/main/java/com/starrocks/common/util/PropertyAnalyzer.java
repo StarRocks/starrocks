@@ -198,6 +198,10 @@ public class PropertyAnalyzer {
 
     public static final String PROPERTIES_ENABLE_LOAD_PROFILE = "enable_load_profile";
 
+    // Shared-data only: record the table's loads, publishes and compactions in be_tablet_write_log even when
+    // the CN config enable_tablet_write_log is off.
+    public static final String PROPERTIES_ENABLE_TABLET_WRITE_LOG = "enable_tablet_write_log";
+
     public static final String PROPERTIES_BASE_COMPACTION_FORBIDDEN_TIME_RANGES = "base_compaction_forbidden_time_ranges";
 
     public static final String PROPERTIES_PRIMARY_INDEX_CACHE_EXPIRE_SEC = "primary_index_cache_expire_sec";

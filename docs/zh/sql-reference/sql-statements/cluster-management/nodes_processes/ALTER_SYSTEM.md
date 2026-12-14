@@ -49,6 +49,8 @@ products: [oss, enterprise, cloud, anywhere]
     ALTER SYSTEM TRANSFER LEADER TO "host:edit_log_port" [FORCE]
     ```
 
+    该语句要求 FE 动态参数 [`enable_graceful_leader_transfer`](../../../../administration/configuration/FE_parameters/log_server_meta.md#enable_graceful_leader_transfer) 为 `true`（默认值）。
+
     目标必须是存活的 Follower FE。该语句在当前 Leader FE 上执行，将 Leader 角色交接给目标 Follower，原 Leader 随后原地降级为 Follower（而非重启）。可通过 `SHOW PROC '/frontends'\G` 确认新的 Leader。指定 `FORCE` 时会抢占一个 BDBJE 层已在进行中的 Leader 切换；不指定 `FORCE` 时，若存在此类切换则该语句失败。并发执行的 `TRANSFER LEADER` 语句在 Leader 上串行执行：排队中的语句会等待前一条完成，轮到执行时若当前 FE 已不再是 Leader，则直接报错（不会触发第二次切换）。
 
     失败语义：若切换本身失败（例如目标在内部 30 秒窗口内未能追平日志，或其集群成员资格尚未完全确认），语句报错且当前 Leader 保持不变——这是安全结果，重试即可。若切换成功但原 Leader 未能在 `leader_demotion_drain_timeout_sec` 内排空在途工作，原 Leader 进程会退出并以 Follower 身份重启，新 Leader 不受影响。

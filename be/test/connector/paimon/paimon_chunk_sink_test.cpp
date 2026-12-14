@@ -306,12 +306,12 @@ TEST_F(PaimonChunkSinkTest, NativeFixedBucketRoutingMatchesPublicCalculatorAndCh
     auto* expr = pool.add(new ExprContext(pool.add(new ColumnRef(TypeDescriptor(TYPE_INT), 0))));
     ASSERT_OK(ExprExecutor::prepare(expr, &state));
     ASSERT_OK(ExprExecutor::open(expr, &state));
-    auto calculator = starrocks_paimon_bucket_calculator_v1(
+    std::unique_ptr<PaimonBucketCalculator> calculator(starrocks_paimon_bucket_calculator_v1());
+    ASSERT_NE(nullptr, calculator);
+    ASSERT_OK(calculator->init(
             R"({"version":1,"bucket_count":8,"is_pk":false,"algorithm":"default","time_zone":"UTC","memory_limit":"268435456","fields":[]})",
-            TypeDescriptor::create_struct_type({"dummy"}, {TypeDescriptor(TYPE_INT)}), nullptr);
-    ASSERT_TRUE(calculator.ok()) << calculator.status();
-    auto routed =
-            calculator.value()->calculate(StructColumn::create(Columns{rows->get_column_by_slot_id(0)}, {"dummy"}));
+            TypeDescriptor::create_struct_type({"dummy"}, {TypeDescriptor(TYPE_INT)}), nullptr));
+    auto routed = calculator->calculate(StructColumn::create(Columns{rows->get_column_by_slot_id(0)}, {"dummy"}));
     ASSERT_TRUE(routed.ok()) << routed.status();
     auto native_pool = paimon::GetDefaultPool();
     auto calc = paimon::BucketIdCalculator::Create(false, 8, native_pool);
@@ -343,12 +343,12 @@ TEST_F(PaimonChunkSinkTest, FixedBucketSinkUsesRoutedBucket) {
     auto* expr = pool.add(new ExprContext(pool.add(new ColumnRef(TypeDescriptor(TYPE_INT), 0))));
     ASSERT_OK(ExprExecutor::prepare(expr, &state));
     ASSERT_OK(ExprExecutor::open(expr, &state));
-    auto calculator = starrocks_paimon_bucket_calculator_v1(
+    std::unique_ptr<PaimonBucketCalculator> calculator(starrocks_paimon_bucket_calculator_v1());
+    ASSERT_NE(nullptr, calculator);
+    ASSERT_OK(calculator->init(
             R"({"version":1,"bucket_count":8,"is_pk":false,"algorithm":"default","time_zone":"UTC","memory_limit":"268435456","fields":[]})",
-            TypeDescriptor::create_struct_type({"dummy"}, {TypeDescriptor(TYPE_INT)}), nullptr);
-    ASSERT_TRUE(calculator.ok()) << calculator.status();
-    auto calculated =
-            calculator.value()->calculate(StructColumn::create(Columns{rows->get_column_by_slot_id(0)}, {"dummy"}));
+            TypeDescriptor::create_struct_type({"dummy"}, {TypeDescriptor(TYPE_INT)}), nullptr));
+    auto calculated = calculator->calculate(StructColumn::create(Columns{rows->get_column_by_slot_id(0)}, {"dummy"}));
     ASSERT_TRUE(calculated.ok()) << calculated.status();
     // An intentionally different in-range route isolates whether the sink consumes the route
     // column. Real routing must always calculate the native bucket before the exchange.
