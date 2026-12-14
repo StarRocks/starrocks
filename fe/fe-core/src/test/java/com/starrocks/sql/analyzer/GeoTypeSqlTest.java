@@ -51,9 +51,9 @@ class GeoTypeSqlTest {
                 new GeoTypeDescriptor(GEOMETRY, PLANAR, "EPSG:3857", 3857));
         checkIdentity("GEOMETRY('EPSG:03857')", "ST_GeomFromText('POINT (1 2)', 'EPSG:03857')", PrimitiveType.GEOMETRY,
                 new GeoTypeDescriptor(GEOMETRY, PLANAR, "EPSG:03857", 3857));
-        checkIdentity("GEOMETRY('local:city')", "ST_GeomFromText('POINT (1 2)', 'local:city')", PrimitiveType.GEOMETRY,
+        checkIdentity("GEOMETRY('LOCAL:CITY')", "ST_GeomFromText('POINT (1 2)', 'local:city')", PrimitiveType.GEOMETRY,
                 new GeoTypeDescriptor(GEOMETRY, PLANAR, "local:city", null));
-        String escapedType = "GEOMETRY('local:Bob''s\\\\grid')";
+        String escapedType = "GEOMETRY('LOCAL:BOB''S\\\\GRID')";
         checkIdentity(escapedType, "CAST(NULL AS " + escapedType + ")", PrimitiveType.GEOMETRY,
                 new GeoTypeDescriptor(GEOMETRY, PLANAR, "local:Bob's\\grid", null));
     }
@@ -104,10 +104,10 @@ class GeoTypeSqlTest {
 
     @Test
     void typedGeometryArraysRoundTripWithDeclaredCrs() {
-        String typeSql = "ARRAY<GEOMETRY('EpSg:03857')>";
+        String typeSql = "ARRAY<GEOMETRY('EPSG:03857')>";
         GeoTypeDescriptor expected = new GeoTypeDescriptor(GEOMETRY, PLANAR, "EpSg:03857", 3857);
         for (String elements : List.of("[]", "[NULL]")) {
-            QueryStatement query = analyze("SELECT " + typeSql + elements + " AS a");
+            QueryStatement query = analyze("SELECT ARRAY<GEOMETRY('EpSg:03857')>" + elements + " AS a");
             String sql = AstToSQLBuilder.toSQL(query);
             assertTrue(sql.contains(typeSql + "["), sql);
             for (QueryStatement statement : List.of(query, analyze(sql))) {
@@ -132,14 +132,14 @@ class GeoTypeSqlTest {
     }
 
     @Test
-    void compatibleCrsArgumentsKeepTheirOwnTypesAfterRendering() {
+    void compatibleCrsArgumentsUseOneCanonicalTypeAfterRendering() {
         String first = "ST_GeomFromText('POINT (0 0)', 'EPSG:03857')";
         String second = "ST_GeomFromText('POINT (3 4)', 'EpSg:03857')";
         QueryStatement query = analyze("SELECT ST_Distance(" + first + ", " + second + ")");
         for (QueryStatement statement : List.of(query, analyze(AstToSQLBuilder.toSQL(query)))) {
             FunctionCallExpr distance = assertInstanceOf(FunctionCallExpr.class, result(statement));
             assertEquals("GEOMETRY('EPSG:03857')", distance.getChild(0).getType().toSql());
-            assertEquals("GEOMETRY('EpSg:03857')", distance.getChild(1).getType().toSql());
+            assertEquals(distance.getChild(0).getType(), distance.getChild(1).getType());
             assertEquals(distance.getChild(0).getType(), distance.getFn().getArgs()[0]);
             assertEquals(distance.getChild(1).getType(), distance.getFn().getArgs()[1]);
         }

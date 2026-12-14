@@ -58,7 +58,7 @@ Status check_geography_boundary(const GeoColumn& column) {
     const auto& descriptor = column.descriptor();
     const auto& type = descriptor.type;
     if (type.logical_type != GEO_LOGICAL_TYPE_GEOGRAPHY || type.edge_algorithm != GEO_EDGE_ALGORITHM_SPHERICAL ||
-        !geo_crs_equals(type.crs, "OGC:CRS84") || (type.srid.has_value() && type.srid.value() != kCrs84Srid)) {
+        type.crs != "OGC:CRS84" || (type.srid.has_value() && type.srid.value() != kCrs84Srid)) {
         return Status::NotSupported("Unsupported GEOGRAPHY SQL boundary descriptor");
     }
     return Status::OK();
@@ -1391,9 +1391,9 @@ StatusOr<ColumnPtr> construct_geometry(FunctionContext* context, const Columns& 
     ColumnViewer<TYPE_VARCHAR> crs(columns[1]);
     if (crs.is_null(0)) return Status::InvalidArgument("GEOMETRY constructor requires a non-empty CRS");
     const Slice crs_value = crs.value(0);
-    const auto& return_type = context->get_return_type();
-    if (!return_type.geo_type.has_value() ||
-        return_type.geo_type->crs != std::string_view(crs_value.data, crs_value.size)) {
+    const std::string_view crs_text(crs_value.data, crs_value.size);
+    const auto& type = context->get_return_type().geo_type;
+    if (!type || (type->crs != crs_text && type->crs != canonicalize_geo_crs(std::string(crs_text)))) {
         return Status::InvalidArgument("GEOMETRY constructor CRS does not match its return descriptor");
     }
 
@@ -1625,8 +1625,8 @@ constexpr double kWebMercatorMaxLatitude = 85.0511287798066;
 constexpr double kWebMercatorMaxCoordinate = kWebMercatorRadius * kPi + 1e-7;
 
 StatusOr<int32_t> supported_transform_srid(std::string_view crs) {
-    if (geo_crs_equals(crs, "EPSG:4326") || geo_crs_equals(crs, "OGC:CRS84")) return 4326;
-    if (geo_crs_equals(crs, "EPSG:3857")) return 3857;
+    if (crs == "EPSG:4326" || crs == "OGC:CRS84") return 4326;
+    if (crs == "EPSG:3857") return 3857;
     return Status::NotSupported("ST_Transform supports only EPSG:4326 and EPSG:3857");
 }
 

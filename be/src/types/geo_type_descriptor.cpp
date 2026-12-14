@@ -14,7 +14,6 @@
 
 #include "types/geo_type_descriptor.h"
 
-#include <algorithm>
 #include <charconv>
 
 #include "gutil/strings/ascii_ctype.h"
@@ -34,22 +33,25 @@ static_assert(static_cast<int>(TGeoEdgeAlgorithm::ANDOYER) == GEO_EDGE_ALGORITHM
 static_assert(static_cast<int>(TGeoEdgeAlgorithm::KARNEY) == GEO_EDGE_ALGORITHM_KARNEY);
 static_assert(static_cast<int>(TGeoEdgeAlgorithm::PLANAR) == GEO_EDGE_ALGORITHM_PLANAR);
 
-bool ascii_equals_ignore_case(std::string_view lhs, std::string_view rhs) {
-    return std::equal(lhs.begin(), lhs.end(), rhs.begin(), rhs.end(), [](unsigned char left, unsigned char right) {
-        return ascii_tolower(left) == ascii_tolower(right);
-    });
+void restore_crs(GeoTypeDescriptor& descriptor, std::string_view crs, std::optional<int32_t> srid) {
+    descriptor.crs = canonicalize_geo_crs(std::string(crs));
+    // An older writer could leave SRID absent for a noncanonical spelling.
+    descriptor.srid = !srid && descriptor.crs != crs ? derive_geo_srid(descriptor.crs) : srid;
 }
 
 } // namespace
 
-bool geo_crs_equals(std::string_view lhs, std::string_view rhs) {
-    return lhs == rhs || ascii_equals_ignore_case(lhs, rhs);
+std::string canonicalize_geo_crs(std::string crs) {
+    for (char& c : crs) {
+        c = ascii_toupper(static_cast<unsigned char>(c));
+    }
+    return crs;
 }
 
 std::optional<int32_t> derive_geo_srid(std::string_view crs) {
-    if (ascii_equals_ignore_case(crs, "OGC:CRS84")) return kCrs84Srid;
+    if (crs == "OGC:CRS84") return kCrs84Srid;
     constexpr std::string_view prefix = "EPSG:";
-    if (!ascii_equals_ignore_case(crs.substr(0, prefix.size()), prefix)) return std::nullopt;
+    if (!crs.starts_with(prefix)) return std::nullopt;
     int32_t srid;
     const auto* begin = crs.data() + prefix.size();
     const auto* end = crs.data() + crs.size();
@@ -66,8 +68,8 @@ GeoTypeDescriptor GeoTypeDescriptor::from_thrift(const TGeoTypeDesc& thrift) {
     result.edge_algorithm = thrift.__isset.edge_algorithm && GeoEdgeAlgorithmPB_IsValid(thrift.edge_algorithm)
                                     ? static_cast<GeoEdgeAlgorithmPB>(thrift.edge_algorithm)
                                     : GEO_EDGE_ALGORITHM_UNKNOWN;
-    if (thrift.__isset.crs) result.crs = thrift.crs;
-    if (thrift.__isset.srid) result.srid = thrift.srid;
+    restore_crs(result, thrift.__isset.crs ? std::string_view(thrift.crs) : std::string_view(),
+                thrift.__isset.srid ? std::optional(thrift.srid) : std::nullopt);
     return result;
 }
 
@@ -75,8 +77,7 @@ GeoTypeDescriptor GeoTypeDescriptor::from_protobuf(const GeoTypeDescPB& protobuf
     GeoTypeDescriptor result;
     result.logical_type = protobuf.logical_type();
     result.edge_algorithm = protobuf.edge_algorithm();
-    result.crs = protobuf.crs();
-    if (protobuf.has_srid()) result.srid = protobuf.srid();
+    restore_crs(result, protobuf.crs(), protobuf.has_srid() ? std::optional(protobuf.srid()) : std::nullopt);
     return result;
 }
 
@@ -111,7 +112,7 @@ GeoColumnDescPB GeoColumnDescriptor::to_protobuf() const {
 bool is_geo_semantically_compatible(const GeoTypeDescriptor& lhs, const GeoTypeDescriptor& rhs) {
     return lhs.logical_type != GEO_LOGICAL_TYPE_UNKNOWN && lhs.edge_algorithm != GEO_EDGE_ALGORITHM_UNKNOWN &&
            !lhs.crs.empty() && lhs.logical_type == rhs.logical_type && lhs.edge_algorithm == rhs.edge_algorithm &&
-           geo_crs_equals(lhs.crs, rhs.crs);
+           lhs.crs == rhs.crs;
 }
 
 bool is_geo_compute_compatible(const GeoColumnDescriptor& lhs, const GeoColumnDescriptor& rhs) {

@@ -667,14 +667,12 @@ public class NativeGeoTypeTest {
     }
 
     @Test
-    public void testSemanticCrsComparisonPreservesMetadataIdentity() {
+    public void testCanonicalCrsDefinesTypeIdentity() {
         List<List<String>> compatible = List.of(
                 List.of("EPSG:3857", "epsg:3857"),
                 List.of("EPSG:03857", "EpSg:03857"),
                 List.of("OGC:CRS84", "ogc:crs84"),
-                List.of("LOCAL:City", "local:city"),
-                List.of("Custom_CRS", "CUSTOM_CRS"),
-                List.of("LOCAL:City", "LOCAL:City"));
+                List.of("LOCAL:CITY", "Local:City"));
         List<List<String>> incompatible = List.of(
                 List.of("EPSG:3857", "EPSG:03857"),
                 List.of("EPSG:3857", "EPSG:4326"),
@@ -685,24 +683,31 @@ public class NativeGeoTypeTest {
                 List.of("LOCAL:Ä", "LOCAL:ä"),
                 List.of("OGC:CRſ84", "OGC:CRS84"));
         for (List<String> pair : compatible) {
-            GeoTypeDescriptor left = GeoTypeDescriptor.geometry(pair.get(0));
-            GeoTypeDescriptor right = GeoTypeDescriptor.geometry(pair.get(1));
-            assertTrue(left.isSemanticallyCompatible(right), pair.toString());
-            assertTrue(right.isSemanticallyCompatible(left), pair.toString());
+            GeoType left = GeoType.createGeometryType(pair.get(0));
+            GeoType right = GeoType.createGeometryType(pair.get(1));
+            assertEquals(pair.get(0), right.getGeoDescriptor().crs());
+            assertEquals(left, right);
+            assertEquals(left.hashCode(), right.hashCode());
         }
         for (List<String> pair : incompatible) {
-            assertFalse(GeoTypeDescriptor.geometry(pair.get(0)).isSemanticallyCompatible(
-                    GeoTypeDescriptor.geometry(pair.get(1))), pair.toString());
+            assertNotEquals(GeoTypeDescriptor.geometry(pair.get(0)), GeoTypeDescriptor.geometry(pair.get(1)));
         }
 
         GeoType lower = GeoType.createGeometryType("EpSg:03857");
         GeoType upper = GeoType.createGeometryType("EPSG:03857");
-        assertEquals(2, new HashSet<>(List.of(lower, upper, GeoType.createGeometryType("EpSg:03857"))).size());
-        assertEquals("GEOMETRY('EpSg:03857')", lower.toSql());
+        assertEquals(1, new HashSet<>(List.of(lower, upper)).size());
+        assertEquals("GEOMETRY('EPSG:03857')", lower.toSql());
         assertEquals(Integer.valueOf(3857), lower.getGeoDescriptor().srid());
-        assertEquals(lower, TypeDeserializer.fromThrift(TypeSerializer.toThrift(lower)));
-        assertEquals(lower, TypeDeserializer.fromProtobuf(TypeSerializer.toProtobuf(lower)));
-        assertEquals(lower, GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(lower, Type.class), Type.class));
+        var thrift = TypeSerializer.toThrift(lower);
+        thrift.types.get(0).scalar_type.geo.setCrs("EpSg:03857").unsetSrid();
+        assertEquals(lower, TypeDeserializer.fromThrift(thrift));
+        var protobuf = TypeSerializer.toProtobuf(lower);
+        protobuf.types.get(0).scalarType.geo.crs = "EpSg:03857";
+        protobuf.types.get(0).scalarType.geo.srid = null;
+        assertEquals(lower, TypeDeserializer.fromProtobuf(protobuf));
+        String legacy = GsonUtils.GSON.toJson(lower, Type.class)
+                .replace("EPSG:03857", "EpSg:03857").replace(",\"srid\":3857", "");
+        assertEquals(lower, GsonUtils.GSON.fromJson(legacy, Type.class));
         assertEquals(lower, TypeProtoConverter.fromProto(TypeProtoConverter.toProto(lower)));
         assertFalse(lower.getGeoDescriptor().isSemanticallyCompatible(GeoTypeDescriptor.geography("EpSg:03857")));
         assertThrows(IllegalArgumentException.class, () -> GeoType.createGeometryType(new GeoTypeDescriptor(
@@ -719,7 +724,7 @@ public class NativeGeoTypeTest {
         assertEquals(Integer.valueOf(Integer.MIN_VALUE), GeoTypeDescriptor.geometry("EPSG:-2147483648").srid());
         assertEquals(Integer.valueOf(Integer.MAX_VALUE), GeoTypeDescriptor.geometry("EPSG:2147483647").srid());
         for (String crs : List.of("EPSG:+4326", "EPSG:４３２６", "EPSG: 4326", "EPSG:4326 ",
-                "EPSG:", "EPSG:-", "EPSG:2147483648", "EPSG:-2147483649", "custom:local", "OGC:CRſ84")) {
+                "EPSG:", "EPSG:-", "EPSG:2147483648", "EPSG:-2147483649", "CUSTOM:LOCAL", "OGC:CRſ84")) {
             GeoTypeDescriptor descriptor = GeoTypeDescriptor.geometry(crs);
             assertNull(descriptor.srid(), crs);
             assertEquals(crs, descriptor.crs());

@@ -35,7 +35,6 @@ import com.starrocks.type.AnyStructType;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.BooleanType;
 import com.starrocks.type.FloatType;
-import com.starrocks.type.GeoType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.MapType;
 import com.starrocks.type.ScalarType;
@@ -495,7 +494,6 @@ public class PolymorphicFunctionAnalyzer {
         Type typeElement;
 
         List<Type> allRealElementType = Lists.newArrayList();
-        boolean hasGeoArgument = false;
         int size = fn.hasVarArgs() ? paramTypes.length : declTypes.length;
         for (int i = 0; i < size; i++) {
             Type declType = i >= declTypes.length ? fn.getVarArgsType() : declTypes[i];
@@ -511,8 +509,12 @@ public class PolymorphicFunctionAnalyzer {
                     continue;
                 }
                 allRealElementType.add(realType);
-            } else if (declType instanceof AnyGeographyType || declType instanceof AnyGeometryType) {
-                hasGeoArgument = true;
+            } else if (declType instanceof AnyGeographyType) {
+                if (realType.isNull()) {
+                    continue;
+                }
+                allRealElementType.add(realType);
+            } else if (declType instanceof AnyGeometryType) {
                 if (realType.isNull()) {
                     continue;
                 }
@@ -535,12 +537,6 @@ public class PolymorphicFunctionAnalyzer {
                     }
                     if ((nextType instanceof AnyGeographyType || nextType instanceof AnyGeometryType) &&
                             nextType.matchesType(commonType)) {
-                        continue;
-                    }
-                    if (hasGeoArgument && commonType instanceof GeoType left && nextType instanceof GeoType right) {
-                        if (!left.getGeoDescriptor().isSemanticallyCompatible(right.getGeoDescriptor())) {
-                            return null;
-                        }
                         continue;
                     }
                     commonType = TypeManager.getCommonSuperType(commonType, nextType);
@@ -576,9 +572,10 @@ public class PolymorphicFunctionAnalyzer {
                 realTypes[i] = typeArray;
             } else if (declTypes[i] instanceof AnyElementType) {
                 realTypes[i] = typeElement;
-            } else if (declTypes[i] instanceof AnyGeographyType || declTypes[i] instanceof AnyGeometryType) {
-                // Keep the descriptor of each operand. Only NULL needs the common GEO type.
-                realTypes[i] = paramTypes[i] instanceof GeoType ? paramTypes[i] : typeElement;
+            } else if (declTypes[i] instanceof AnyGeographyType) {
+                realTypes[i] = typeElement;
+            } else if (declTypes[i] instanceof AnyGeometryType) {
+                realTypes[i] = typeElement;
             } else {
                 realTypes[i] = declTypes[i];
             }

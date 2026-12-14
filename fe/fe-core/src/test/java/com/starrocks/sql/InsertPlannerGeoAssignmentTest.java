@@ -98,8 +98,9 @@ public class InsertPlannerGeoAssignmentTest {
     }
 
     @Test
-    public void testRejectDifferentGeoDescriptors() {
-        assertThrows(SemanticException.class, () -> assign(geometry("EPSG:3857"), geometry("EPSG:4326")));
+    public void testGeoAssignmentUsesCanonicalCrs() {
+        assertDoesNotThrow(() -> assign(geometry("EpSg:3857"), geometry("EPSG:3857")));
+        assertThrows(SemanticException.class, () -> assign(geometry("EPSG:3857"), geometry("EPSG:03857")));
         assertThrows(SemanticException.class, () ->
                 assign(new ArrayType(geometry("EPSG:3857")), new ArrayType(geometry("EPSG:4326"))));
     }

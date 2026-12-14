@@ -118,7 +118,7 @@ TEST(GeoTypeDescriptorTest, WireOrdinalsRemainStable) {
     EXPECT_EQ(1, GeoColumnDescPB::kTypeFieldNumber);
 }
 
-TEST(GeoTypeDescriptorTest, SemanticCrsComparisonPreservesMetadataIdentity) {
+TEST(GeoTypeDescriptorTest, CanonicalCrsIsRestoredFromWire) {
     struct Case {
         const char* left;
         const char* right;
@@ -139,7 +139,22 @@ TEST(GeoTypeDescriptorTest, SemanticCrsComparisonPreservesMetadataIdentity) {
                           {"LOCAL:\xc3\x84", "LOCAL:\xc3\xa4", false},
                           {"OGC:CR\u017f84", "OGC:CRS84", false}};
     const auto geometry = [](const char* crs) {
-        return GeoColumnDescriptor{{GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, crs, derive_geo_srid(crs)}};
+        const auto canonical = canonicalize_geo_crs(crs);
+        const auto srid = derive_geo_srid(canonical);
+        auto thrift =
+                GeoTypeDescriptor{GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, canonical, srid}.to_thrift();
+        thrift.__set_crs(crs);
+        auto protobuf = GeoTypeDescriptor::from_thrift(thrift).to_protobuf();
+        protobuf.set_crs(crs);
+        if (canonical != crs) {
+            thrift.__isset.srid = false;
+            protobuf.clear_srid();
+        }
+        const auto restored = GeoTypeDescriptor::from_thrift(thrift);
+        EXPECT_EQ(canonical, restored.crs);
+        EXPECT_EQ(srid, restored.srid);
+        EXPECT_EQ(restored, GeoTypeDescriptor::from_protobuf(protobuf));
+        return GeoColumnDescriptor{restored};
     };
     for (const auto& [left, right, compatible] : cases) {
         SCOPED_TRACE(::testing::Message() << left << " / " << right);
@@ -148,9 +163,9 @@ TEST(GeoTypeDescriptorTest, SemanticCrsComparisonPreservesMetadataIdentity) {
     }
     auto mixed = geometry("EpSg:03857");
     EXPECT_EQ(3857, mixed.type.srid);
-    EXPECT_EQ(4326, derive_geo_srid("ogc:crs84"));
+    EXPECT_EQ(4326, geometry("ogc:crs84").type.srid);
     EXPECT_EQ(std::nullopt, derive_geo_srid("OGC:CR\u017f84"));
-    EXPECT_NE(mixed, geometry("EPSG:03857"));
+    EXPECT_EQ(mixed, geometry("EPSG:03857"));
     check_round_trip(mixed.type);
     check_round_trip(mixed);
 }

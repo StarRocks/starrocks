@@ -72,7 +72,7 @@ public class IcebergGeoMetadataTest {
                 var mapped = ColumnTypeConverter.fromIcebergType(type);
                 Assertions.assertEquals(!supported, mapped.isUnknown());
                 if (supported) {
-                    Assertions.assertEquals(crs, ((ScalarType) mapped).getGeoDescriptor().crs());
+                    Assertions.assertEquals("OGC:CRS84", ((ScalarType) mapped).getGeoDescriptor().crs());
                 }
             }
         }
@@ -100,8 +100,8 @@ public class IcebergGeoMetadataTest {
     @ParameterizedTest
     @CsvSource(value = {"OGC:CRS84, OGC:CRS84, 4326", "NULL, OGC:CRS84, 4326", "EPSG:3857, EPSG:3857, 3857",
             "EPSG:4326, EPSG:4326, 4326", "EPSG:1, EPSG:1, 1", "EPSG:2147483647, EPSG:2147483647, 2147483647",
-            "EPSG:0004326, EPSG:0004326, 4326", "EpSg:03857, EpSg:03857, 3857",
-            "ogc:crs84, ogc:crs84, 4326"}, nullValues = "NULL")
+            "EPSG:0004326, EPSG:0004326, 4326", "EpSg:03857, EPSG:03857, 3857",
+            "ogc:crs84, OGC:CRS84, 4326"}, nullValues = "NULL")
     public void geometryTypeAndScanMetadataAgree(String crs, String expectedCrs, int expectedSrid) {
         Types.GeometryType geometry = geometryWithCrs(crs);
         var mapped = ColumnTypeConverter.fromIcebergType(geometry);
@@ -119,7 +119,8 @@ public class IcebergGeoMetadataTest {
         Assertions.assertEquals(1, field.getField_id());
         TIcebergGeoMetadata geo = field.getGeo_metadata();
         Assertions.assertEquals(descriptor.logicalType().name(), geo.getKind().name());
-        Assertions.assertEquals(descriptor.crs(), geo.getCrs());
+        Assertions.assertEquals(expectedCrs, descriptor.crs());
+        Assertions.assertEquals(crs == null ? "OGC:CRS84" : crs, geo.getCrs());
         Assertions.assertEquals(descriptor.edgeAlgorithm().name(), geo.getEdge_algorithm());
     }
 

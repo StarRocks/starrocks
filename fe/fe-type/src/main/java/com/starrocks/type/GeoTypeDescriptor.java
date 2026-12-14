@@ -15,8 +15,16 @@
 package com.starrocks.type;
 
 import com.google.common.base.Ascii;
+import com.google.gson.Gson;
+import com.google.gson.TypeAdapter;
+import com.google.gson.TypeAdapterFactory;
+import com.google.gson.annotations.JsonAdapter;
 import com.google.gson.annotations.SerializedName;
+import com.google.gson.reflect.TypeToken;
+import com.google.gson.stream.JsonReader;
+import com.google.gson.stream.JsonWriter;
 
+import java.io.IOException;
 import java.util.Objects;
 
 /**
@@ -24,6 +32,7 @@ import java.util.Objects;
  * <p>
  * A plain class rather than a record: FE's GSON version cannot read a record back from FE metadata.
  */
+@JsonAdapter(GeoTypeDescriptor.AdapterFactory.class)
 public final class GeoTypeDescriptor {
     @SerializedName(value = "logicalType")
     private final LogicalType logicalType;
@@ -43,10 +52,16 @@ public final class GeoTypeDescriptor {
     }
 
     public GeoTypeDescriptor(LogicalType logicalType, EdgeAlgorithm edgeAlgorithm, String crs, Integer srid) {
+        this(logicalType, edgeAlgorithm, crs, srid, false);
+    }
+
+    private GeoTypeDescriptor(LogicalType logicalType, EdgeAlgorithm edgeAlgorithm, String crs,
+                              Integer srid, boolean deriveSrid) {
         this.logicalType = Objects.requireNonNull(logicalType);
         this.edgeAlgorithm = Objects.requireNonNull(edgeAlgorithm);
-        this.crs = Objects.requireNonNull(crs);
-        this.srid = srid;
+        this.crs = Ascii.toUpperCase(Objects.requireNonNull(crs));
+        // An older writer could leave SRID absent because it did not recognize the lowercase CRS.
+        this.srid = srid == null && (deriveSrid || !this.crs.equals(crs)) ? deriveSrid(this.crs) : srid;
     }
 
     public LogicalType logicalType() {
@@ -66,11 +81,11 @@ public final class GeoTypeDescriptor {
     }
 
     public static GeoTypeDescriptor geography(String crs) {
-        return new GeoTypeDescriptor(LogicalType.GEOGRAPHY, EdgeAlgorithm.SPHERICAL, crs, deriveSrid(crs));
+        return new GeoTypeDescriptor(LogicalType.GEOGRAPHY, EdgeAlgorithm.SPHERICAL, crs, null, true);
     }
 
     public static GeoTypeDescriptor geometry(String crs) {
-        return new GeoTypeDescriptor(LogicalType.GEOMETRY, EdgeAlgorithm.PLANAR, crs, deriveSrid(crs));
+        return new GeoTypeDescriptor(LogicalType.GEOMETRY, EdgeAlgorithm.PLANAR, crs, null, true);
     }
 
     public void validate(PrimitiveType primitive) {
@@ -92,24 +107,7 @@ public final class GeoTypeDescriptor {
 
     public boolean isSemanticallyCompatible(GeoTypeDescriptor other) {
         return other != null && !crs.isEmpty() && logicalType == other.logicalType
-                && edgeAlgorithm == other.edgeAlgorithm && crsEquals(crs, other.crs);
-    }
-
-    /** Compares CRS identifiers for semantic compatibility, ignoring ASCII letter case. */
-    public static boolean crsEquals(String left, String right) {
-        return left.equals(right) || Ascii.equalsIgnoreCase(left, right);
-    }
-
-    private static boolean startsWithIgnoreCase(String text, String lowerCasePrefix) {
-        if (text.length() < lowerCasePrefix.length()) {
-            return false;
-        }
-        for (int i = 0; i < lowerCasePrefix.length(); i++) {
-            if (Ascii.toLowerCase(text.charAt(i)) != lowerCasePrefix.charAt(i)) {
-                return false;
-            }
-        }
-        return true;
+                && edgeAlgorithm == other.edgeAlgorithm && crs.equals(other.crs);
     }
 
     @Override
@@ -136,16 +134,42 @@ public final class GeoTypeDescriptor {
                 + ", srid=" + srid + "]";
     }
 
+    // Gson restores fields directly. Reuse the constructor for legacy descriptors on read.
+    static final class AdapterFactory implements TypeAdapterFactory {
+        @Override
+        public <T> TypeAdapter<T> create(Gson gson, TypeToken<T> type) {
+            TypeAdapter<T> delegate = gson.getDelegateAdapter(this, type);
+            return new TypeAdapter<>() {
+                @Override
+                public void write(JsonWriter out, T value) throws IOException {
+                    delegate.write(out, value);
+                }
+
+                @Override
+                @SuppressWarnings("unchecked")
+                public T read(JsonReader in) throws IOException {
+                    T value = delegate.read(in);
+                    if (value instanceof GeoTypeDescriptor descriptor && descriptor.crs != null
+                            && descriptor.logicalType != null && descriptor.edgeAlgorithm != null) {
+                        return (T) new GeoTypeDescriptor(
+                                descriptor.logicalType, descriptor.edgeAlgorithm, descriptor.crs, descriptor.srid);
+                    }
+                    return value;
+                }
+            };
+        }
+    }
+
     private static Integer deriveSrid(String crs) {
-        if (Ascii.equalsIgnoreCase(crs, "OGC:CRS84")) {
+        if (crs.equals("OGC:CRS84")) {
             return 4326;
         }
-        if (!startsWithIgnoreCase(crs, "epsg:")) {
+        if (!crs.startsWith("EPSG:")) {
             return null;
         }
         // Match BE std::from_chars: an optional minus followed by ASCII digits.
         // Other non-empty CRS identifiers remain opaque, with no derived numeric SRID.
-        int prefixLength = "epsg:".length();
+        int prefixLength = "EPSG:".length();
         int start = crs.startsWith("-", prefixLength) ? prefixLength + 1 : prefixLength;
         if (start == crs.length()) {
             return null;
