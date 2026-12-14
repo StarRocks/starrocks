@@ -340,7 +340,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 
 ### lake_prepared_split_max_splitted_scan_rows
 
-- デフォルト: 1048576
+- デフォルト: 262144
 - タイプ: Int
 - 単位: 行
 - 変更可能: はい

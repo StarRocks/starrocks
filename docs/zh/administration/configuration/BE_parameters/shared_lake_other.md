@@ -337,7 +337,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 
 ### lake_prepared_split_max_splitted_scan_rows
 
-- 默认值：1048576
+- 默认值：262144
 - 类型：Int
 - 单位：行
 - 是否动态：是

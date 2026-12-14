@@ -340,7 +340,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 
 ### lake_prepared_split_max_splitted_scan_rows
 
-- Default: 1048576
+- Default: 262144
 - Type: Int
 - Unit: Rows
 - Is mutable: Yes
