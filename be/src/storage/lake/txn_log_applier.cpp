@@ -33,11 +33,16 @@
 #include "storage/lake/tablet_write_log_manager.h"
 #include "storage/lake/update_manager.h"
 #include "storage/lake/vacuum.h"
+<<<<<<< HEAD
 #include "testutil/sync_point.h"
 #include "util/dynamic_cache.h"
 #include "util/phmap/phmap_fwd_decl.h"
 #include "util/time.h"
 #include "util/trace.h"
+=======
+#include "storage/storage_metrics.h"
+#include "storage/tablet_schema.h"
+>>>>>>> 0d6db68 ([BugFix] Drop lake primary key index compactions whose input sstables were all replaced (#86913))
 
 namespace starrocks::lake {
 
@@ -751,21 +756,62 @@ private:
 
         if (op_compaction.input_rowsets().empty()) {
             DCHECK(!op_compaction.has_output_rowset() || op_compaction.output_rowset().num_rows() == 0);
-            // Apply the compaction operation to the cloud native pk index.
-            // This ensures that the pk index is updated with the compaction changes.
-            _builder.remove_compacted_sst(op_compaction);
             if (op_compaction.input_sstables().empty()) {
                 return Status::OK();
             }
             RETURN_IF_ERROR(prepare_primary_index());
-            RETURN_IF_ERROR(_index_entry->value().apply_opcompaction(_metadata, op_compaction));
-            return Status::OK();
+            return apply_sstable_compaction(op_compaction, txn_id);
         }
         RETURN_IF_ERROR(prepare_primary_index());
 
         // Single output compaction
         return _tablet.update_mgr()->publish_primary_compaction(op_compaction, txn_id, _metadata, _tablet, _index_entry,
                                                                 &_builder, _base_version);
+    }
+
+    // Applies the sstables of an index compaction to the primary index. A full replication from a shared-nothing
+    // cluster, or the index rebuild of this publish, replaces every sstable of the tablet, so an index compaction
+    // planned before it finds none of its input sstables in the index and can never apply. It is dropped then, and
+    // its output sstables, which only it wrote, go to orphan_files: vacuum deletes them after this metadata is
+    // written. Deleting them right away is not safe: a retry that rebuilds the index replays the logs of versions
+    // whose metadata may already be written and reference them. For the same reason they are stamped with the base
+    // version of this publish, so that vacuum keeps them while a version from the base version up to, but not
+    // including, the new version is retained, as it keeps the sstables the index rebuild hands to it.
+    Status apply_sstable_compaction(const TxnLogPB_OpCompaction& op, int64_t txn_id) {
+        bool applied = true;
+        RETURN_IF_ERROR(_index_entry->value().apply_opcompaction(_metadata, op, &applied));
+        if (applied) {
+            _builder.remove_compacted_sst(op);
+            return Status::OK();
+        }
+        std::unordered_set<std::string> inputs;
+        for (const auto& sstable : op.input_sstables()) {
+            inputs.insert(sstable.filename());
+        }
+        std::vector<std::string> orphans;
+        auto add_orphan = [&](const PersistentIndexSstablePB& sstable) {
+            // The parallel compaction's move path lists an input file as an output too.
+            if (inputs.contains(sstable.filename())) {
+                return;
+            }
+            auto* file = _metadata->add_orphan_files();
+            file->set_name(sstable.filename());
+            file->set_size(sstable.filesize());
+            file->set_shared(sstable.shared());
+            file->set_version(_base_version);
+            orphans.push_back(sstable.filename());
+        };
+        if (op.has_output_sstable()) {
+            add_orphan(op.output_sstable());
+        }
+        for (const auto& sstable : op.output_sstables()) {
+            add_orphan(sstable);
+        }
+        StorageMetrics::instance()->lake_pk_index_compaction_dropped_total.increment(1);
+        LOG(WARNING) << "Drop index compaction whose input sstables were all replaced, tablet=" << _tablet.id()
+                     << " txn=" << txn_id << ", orphan " << orphans.size() << " output sstable(s): ["
+                     << JoinStrings(orphans, ", ") << "]";
+        return Status::OK();
     }
 
     // Apply parallel compaction log: process multiple subtask compactions
@@ -817,8 +863,7 @@ private:
             for (const auto& output_sst : op_parallel.output_sstables()) {
                 sst_op.add_output_sstables()->CopyFrom(output_sst);
             }
-            RETURN_IF_ERROR(_index_entry->value().apply_opcompaction(_metadata, sst_op));
-            _builder.remove_compacted_sst(sst_op);
+            RETURN_IF_ERROR(apply_sstable_compaction(sst_op, txn_id));
         }
 
         // Cleanup orphan lcrm files from merged large rowset split subtasks

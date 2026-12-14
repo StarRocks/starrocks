@@ -291,6 +291,143 @@ For more information on how to build a monitoring service for your StarRocks clu
 - Unit: Count
 - Description: Counter of successful lake compaction jobs.
 
+<<<<<<< HEAD
+=======
+## `lake_idg_files_missing_total`
+
+- Unit: Operations
+- Type: Counter
+- Description: In shared-data mode, counts missing-file fallbacks during Index Delta Group (IDG) `.idx` initialization and the first missing lazy page read per bitmap-index iterator. Lazy bloom-filter page failures are excluded. Reopening the same missing file can increment the counter again; this is not a distinct-file count. An increase indicates reduced index pruning, for example after vacuum races with a query or after a downgrade and re-upgrade.
+- Introduced in: v4.2.1
+
+## `lake_pk_index_cache_delvec_bytes`
+
+- Unit: Bytes
+- Type: Instantaneous
+- Description: Shared-data only. Memory used by the delete vectors attached to the Primary Key index SST files of the tablets whose Primary Key index is cached on this BE. Only SST files ingested together with a delete vector, such as compaction output, carry one. This memory is not charged to the Primary Key index cache, so `INDEX_MEM` in `information_schema.be_tablets` does not include it.
+
+## `lake_pk_index_cache_filter_bytes`
+
+- Unit: Bytes
+- Type: Instantaneous
+- Description: Shared-data only. Memory used by the Bloom filters of the Primary Key index SST files of the tablets whose Primary Key index is cached on this BE. `lake_pk_index_cache_memtable_bytes`, `lake_pk_index_cache_index_block_bytes`, and this metric add up to the memory charged to the Primary Key index cache, which `INDEX_MEM` in `information_schema.be_tablets` reports per tablet.
+
+## `lake_pk_index_cache_hit_total`
+
+- Unit: Count
+- Type: Cumulative
+- Description: Shared-data only. Number of times a publish on a Primary Key table found the tablet's Primary Key index already loaded in the Primary Key index cache. Together with `lake_pk_index_load_total`, the hit ratio of the cache is `hit / (hit + load)`.
+
+## `lake_pk_index_cache_index_block_bytes`
+
+- Unit: Bytes
+- Type: Instantaneous
+- Description: Shared-data only. Memory used by the index blocks of the Primary Key index SST files of the tablets whose Primary Key index is cached on this BE. `lake_pk_index_cache_memtable_bytes`, `lake_pk_index_cache_filter_bytes`, and this metric add up to the memory charged to the Primary Key index cache, which `INDEX_MEM` in `information_schema.be_tablets` reports per tablet.
+
+## `lake_pk_index_cache_memtable_bytes`
+
+- Unit: Bytes
+- Type: Instantaneous
+- Description: Shared-data only. Memory used by the MemTables, both active and being flushed, of the Primary Key indexes cached on this BE. `lake_pk_index_cache_index_block_bytes`, `lake_pk_index_cache_filter_bytes`, and this metric add up to the memory charged to the Primary Key index cache, which `INDEX_MEM` in `information_schema.be_tablets` reports per tablet.
+
+## `lake_pk_index_compaction_dropped_total`
+
+- Unit: Count
+- Type: Cumulative
+- Description: Shared-data only. Number of Primary Key index Compaction results, including the SST part of a parallel Compaction, that a publish discarded instead of applying because none of the input SST file groups of the Compaction could be found in the tablet's Primary Key index any more. Expected causes, each happening after the Compaction task started: the Cross-cluster Data Migration Tool copied the tablet in full from a shared-nothing cluster; the Primary Key index was rebuilt, for example at the request of `DROP PERSISTENT INDEX`; or an earlier Compaction already replaced or regrouped the same SST files. The SST files written for a discarded result are left to vacuum. Each discarded result counts once, and a single publish can discard several. A retried publish counts every result it discards again, including results an earlier attempt already counted. Increases that none of these causes explains are worth investigating, because the Primary Key index may have lost SST files. The matching `Drop index compaction whose input sstables were all replaced` WARNING in the BE log names the tablet and the transaction.
+
+## `lake_pk_index_load_duration_us`
+
+- Unit: us
+- Type: Cumulative
+- Description: Shared-data only. Total time spent on the Primary Key index loads counted by `lake_pk_index_load_total`. Divide it by `lake_pk_index_load_total` to get the average time to load the index of one tablet.
+
+## `lake_pk_index_load_total`
+
+- Unit: Count
+- Type: Cumulative
+- Description: Shared-data only. Number of times a publish on a Primary Key table had to load the whole Primary Key index of a tablet because the index was not in the Primary Key index cache, either because it had not been loaded since the BE started or because it had been evicted. A load opens all Primary Key index SST files of the tablet and replays the rowsets those files do not cover yet. Failed loads are also counted. If this value keeps rising while the set of tablets being loaded into does not change, indexes are being evicted and loaded again.
+
+## `lake_publish_batch_retry_total`
+
+- Unit: Count
+- Type: Cumulative
+- Description: Total number of batch publishes in shared-data clusters that retry an attempt that did not finish, that is, whose first transaction was already sent by an earlier attempt. When `lake_enable_batch_publish_retry_freeze` is `true`, such a retry contains only the transactions of the earlier attempt. Only the Leader FE increments this counter.
+- Introduced in: v4.2.1
+
+## `lake_publish_partial_meta_written`
+
+- Unit: Count
+- Type: Gauge
+- Description: Cumulative number of times since this BE/CN started that it wrote a tablet's publish result to its local data cache. Counted only when the BE configuration item `lake_enable_publish_partial_meta` is `true`, and only for tables with file bundling. A result is written when the tablet's publish finished more than the publish RPC timeout plus 3 seconds after the request arrived, or when the publish is a retry; a retry answered from the kept result writes it again. A later retry on the same node reads it back instead of applying again, see `lake_publish_skipped_by_partial_meta`. Shared-data clusters only. Exported through `/metrics` when `dump_metrics_with_bvar` is enabled.
+- Introduced in: v4.2.1
+
+## `lake_publish_skipped_by_partial_meta`
+
+- Unit: Count
+- Type: Gauge
+- Description: Cumulative number of tablet publishes since this BE/CN started that a retried publish answered from the tablet's publish result kept in this node's local data cache (see `lake_publish_partial_meta_written`), instead of applying the transactions again. Counted only when the BE configuration item `lake_enable_publish_partial_meta` is `true`, and only for tables with file bundling. Shared-data clusters only. Exported through `/metrics` when `dump_metrics_with_bvar` is enabled.
+- Introduced in: v4.2.1
+
+## `lake_publish_version_skipped_durable`
+
+- Unit: Count
+- Type: Gauge
+- Description: Cumulative number of tablet publishes since this BE/CN started that a retried publish answered from the new version's tablet metadata already written in storage, instead of applying the transactions again. Only a retry (a publish of a partition whose earlier request was sent and did not finish) whose new version is not in the metadata cache is counted; tablets answered from the metadata cache and first attempts are not. Shared-data clusters only. Exported through `/metrics` when `dump_metrics_with_bvar` is enabled.
+- Introduced in: v4.2.1
+
+## `lake_scan_read_ahead_blocks`
+
+- Unit: Count
+- Type: Instantaneous
+- Description: Shared-data only. Cache blocks that the query scans on this BE/CN have asked to fetch ahead of their reads and have not read yet, all scans together. This covers the read-ahead window of each segment (`remote_prefetch_window_blocks`) and the segments started early (`lake_scan_read_ahead_segments`). `lake_scan_read_ahead_max_blocks` limits it.
+- Introduced in: v4.2.1
+
+## `lake_scan_read_ahead_capped_total`
+
+- Unit: Count
+- Type: Cumulative
+- Description: Shared-data only. Number of times a query scan on this BE/CN asked for fewer blocks ahead, or did not start the next segment early, because the node already held `lake_scan_read_ahead_max_blocks` blocks ahead, or the segment already held its share of them. A steadily growing value means the limit is holding read-ahead back; those reads fetch their data when they reach it.
+- Introduced in: v4.2.1
+
+## `lake_scan_read_ahead_windows`
+
+- Unit: Count
+- Type: Instantaneous
+- Description: Shared-data only. Segments of the query scans on this BE/CN that are reading ahead. While `lake_scan_read_ahead_max_blocks` is set, each of them keeps at most that limit divided by this number of blocks ahead.
+- Introduced in: v4.2.1
+
+## `lake_segment_cache_hit_minute`
+
+- Unit: Count
+- Type: Gauge
+- Description: Number of segment metadata cache lookup hits in the last 60 seconds on shared-data clusters. A hit returns a cached candidate, which can subsequently be rejected if its schema is incompatible with the request. Exported through `/metrics` when `dump_metrics_with_bvar` is enabled.
+
+## `lake_segment_cache_miss_minute`
+
+- Unit: Count
+- Type: Gauge
+- Description: Number of segment metadata cache lookups that find no cache entry in the last 60 seconds on shared-data clusters. Exported through `/metrics` when `dump_metrics_with_bvar` is enabled.
+
+## `lake_segment_cache_schema_reject_total`
+
+- Unit: Count
+- Type: Gauge
+- Description: Cumulative number of cached segment candidates rejected since this BE/CN started because their schema is missing or incompatible with the requested schema. When cache filling is enabled, a rejected entry is atomically replaced only if it still refers to the same segment; existing readers keep their segment. Otherwise, the request opens a private segment. Includes incompatible candidates returned by concurrent cache insertion after a lookup miss, so this value cannot be subtracted directly from lookup hits. Exported through `/metrics` when `dump_metrics_with_bvar` is enabled.
+
+## `lake_tablet_location_handoff_entries`
+
+- Unit: Count
+- Type: Instantaneous
+- Description: Shared-data only. Number of tablet storage locations this BE holds for tablets it does not own, as handed over by their owners for writing combined transaction logs (see the BE configuration item `lake_shard_info_cache_ttl_sec`). They are kept in an LRU cache of 16 MiB, shared with the locations counted in `staros_shard_info_fallback_cache_entries`: an entry is used for `lake_shard_info_cache_ttl_sec` after its last refresh and is evicted when the cache needs room, so the value reflects cache occupancy rather than whether the handoff is in use.
+
+## `lake_tablet_location_handoff_hits_total`
+
+- Unit: Count
+- Type: Cumulative
+- Description: Shared-data only. Number of times this BE resolved the storage location of a tablet it does not own from a location handed over by the tablet's owner instead of requesting it from StarMgr. Each increment is one StarMgr GetShard RPC avoided. It rises on the nodes that coordinate loads into tables with `file_bundling` enabled. Together with `staros_shard_info_fallback_total`, the share answered by the handoff is `hits / (hits + fallback)`.
+
+>>>>>>> 0d6db68 ([BugFix] Drop lake primary key index compactions whose input sstables were all replaced (#86913))
 ## `lake_vacuum_del_file_batch_size_minute`
 
 - Unit: Count (files per batch)

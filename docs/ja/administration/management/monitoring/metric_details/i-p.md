@@ -291,6 +291,143 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 - 単位: 件数
 - 説明: 成功したストレージ・コンピュート分離（lake）コンパクションジョブのカウンタ。
 
+<<<<<<< HEAD
+=======
+## `lake_idg_files_missing_total`
+
+- 単位: 操作回数
+- タイプ: Counter
+- 説明: 共有データモードで、Index Delta Group（IDG）の `.idx` 初期化時のファイル欠落によるフォールバックと、各ビットマップインデックスイテレータが遅延ページ読み取りで最初に検出したファイル欠落を計上します。ブルームフィルタページの遅延読み取り失敗は含みません。同じ欠落ファイルを再度開くと再計上されるため、ファイルの重複を除いた件数ではありません。値の増加はインデックスによる絞り込みの低下を示し、例えば Vacuum とクエリの競合や、ダウングレード後の再アップグレードで発生することがあります。
+- 導入バージョン: v4.2.1
+
+## `lake_pk_index_cache_delvec_bytes`
+
+- 単位: バイト
+- タイプ: 瞬時値
+- 説明: 共有データモード専用。この BE で主キーインデックスがキャッシュされている tablet について、主キーインデックスの SST ファイルに付随する DelVector が使用するメモリ。DelVector を伴って取り込まれた SST ファイル（Compaction の出力など）だけが DelVector を持ちます。このメモリは主キーインデックスキャッシュには計上されないため、`information_schema.be_tablets` の `INDEX_MEM` にも含まれません。
+
+## `lake_pk_index_cache_filter_bytes`
+
+- 単位: バイト
+- タイプ: 瞬時値
+- 説明: 共有データモード専用。この BE で主キーインデックスがキャッシュされている tablet について、主キーインデックスの SST ファイルのブルームフィルターが使用するメモリ。`lake_pk_index_cache_memtable_bytes`、`lake_pk_index_cache_index_block_bytes` とこの指標の合計が、主キーインデックスキャッシュに計上されるメモリです。`information_schema.be_tablets` の `INDEX_MEM` は、このメモリを tablet ごとに示します。
+
+## `lake_pk_index_cache_hit_total`
+
+- 単位: 件数
+- タイプ: 累積
+- 説明: 共有データモード専用。主キーテーブルの Publish 時に、tablet の主キーインデックスがすでに主キーインデックスキャッシュにロードされていた回数。`lake_pk_index_load_total` と合わせると、キャッシュのヒット率は `hit / (hit + load)` で求められます。
+
+## `lake_pk_index_cache_index_block_bytes`
+
+- 単位: バイト
+- タイプ: 瞬時値
+- 説明: 共有データモード専用。この BE で主キーインデックスがキャッシュされている tablet について、主キーインデックスの SST ファイルのインデックスブロックが使用するメモリ。`lake_pk_index_cache_memtable_bytes`、`lake_pk_index_cache_filter_bytes` とこの指標の合計が、主キーインデックスキャッシュに計上されるメモリです。`information_schema.be_tablets` の `INDEX_MEM` は、このメモリを tablet ごとに示します。
+
+## `lake_pk_index_cache_memtable_bytes`
+
+- 単位: バイト
+- タイプ: 瞬時値
+- 説明: 共有データモード専用。この BE でキャッシュされている主キーインデックスの MemTable（書き込み中のものとフラッシュ中のものの両方）が使用するメモリ。`lake_pk_index_cache_index_block_bytes`、`lake_pk_index_cache_filter_bytes` とこの指標の合計が、主キーインデックスキャッシュに計上されるメモリです。`information_schema.be_tablets` の `INDEX_MEM` は、このメモリを tablet ごとに示します。
+
+## `lake_pk_index_compaction_dropped_total`
+
+- 単位: 件数
+- タイプ: 累積
+- 説明: 共有データモード専用。Publish 時に適用されずに破棄された主キーインデックスの Compaction 結果（並列 Compaction の SST 部分を含む）の数。Compaction の入力となった SST ファイルのグループが、tablet の主キーインデックスに 1 つも見つからなくなっていた場合に破棄されます。想定される原因は、Compaction タスクの開始後に起きた次のいずれかです。クロスクラスターデータ移行ツールが共有なしクラスターから tablet を全量コピーした、主キーインデックスが再構築された（`DROP PERSISTENT INDEX` による再構築など）、またはそれより前の Compaction が同じ SST ファイルをすでに置き換えたか、グループを組み替えていた。破棄された結果のために書き出された SST ファイルは Vacuum による削除の対象になります。破棄された結果 1 つにつき 1 回数えられ、1 回の Publish で複数の結果が破棄されることもあります。Publish が再試行されると、再生中に破棄された結果はすべてもう一度数えられます。以前の試行ですでに数えられた結果も含みます。これらの原因で説明できない増加は調査が必要です。主キーインデックスが SST ファイルを失っている可能性があります。BE ログで対応する WARNING `Drop index compaction whose input sstables were all replaced` を探すと、tablet とトランザクションがわかります。
+
+## `lake_pk_index_load_duration_us`
+
+- 単位: us
+- タイプ: 累積
+- 説明: 共有データモード専用。`lake_pk_index_load_total` で数えられる主キーインデックスのロードに費やされた合計時間。`lake_pk_index_load_total` で割ると、tablet 1 つあたりのインデックスの平均ロード時間が得られます。
+
+## `lake_pk_index_load_total`
+
+- 単位: 件数
+- タイプ: 累積
+- 説明: 共有データモード専用。主キーテーブルの Publish 時に、tablet の主キーインデックスが主キーインデックスキャッシュになく、インデックス全体をロードする必要があった回数。インデックスがキャッシュにないのは、BE の起動後にまだロードされていないか、削除（evict）されたためです。ロードでは、その tablet のすべての主キーインデックス SST ファイルを開き、それらのファイルがまだカバーしていない rowset を再生します。失敗したロードも数えられます。ロード先の tablet が変わらないのにこの値が増え続ける場合、インデックスの削除と再ロードが繰り返されています。
+
+## `lake_publish_batch_retry_total`
+
+- 単位: 件数
+- タイプ: 累積
+- 説明: 共有データクラスタで、完了しなかった試行を再試行したバッチ発行の回数。つまり、バッチの最初のトランザクションが以前の試行ですでに送信されていたものです。`lake_enable_batch_publish_retry_freeze` が `true` の場合、このような再試行には以前の試行のトランザクションだけが含まれます。このカウンタを増加させるのは Leader FE のみです。
+- 導入バージョン: v4.2.1
+
+## `lake_publish_partial_meta_written`
+
+- 単位: 件数
+- タイプ: Gauge
+- 説明: この BE/CN の起動以降、tablet の publish 結果をこのノードの Data Cache に書き込んだ累積回数。BE 設定項目 `lake_enable_publish_partial_meta` が `true` の場合のみ、File Bundling が有効なテーブルについてカウントされます。tablet の publish がリクエスト到着から publish RPC タイムアウト + 3 秒を超えて完了した場合、または publish が再試行の場合に結果を書き込みます。保持済みの結果を使った再試行でも、もう一度書き込みます。同じノードでの後続の再試行は、再適用せずにこの結果を読み出します（`lake_publish_skipped_by_partial_meta` を参照）。共有データクラスタのみ。`dump_metrics_with_bvar` が有効な場合に `/metrics` で公開されます。
+- 導入バージョン: v4.2.1
+
+## `lake_publish_skipped_by_partial_meta`
+
+- 単位: 件数
+- タイプ: Gauge
+- 説明: この BE/CN の起動以降、再試行された publish が、このノードの Data Cache に保持された tablet の publish 結果（`lake_publish_partial_meta_written` を参照）を使い、トランザクションを再適用しなかった tablet の累積回数。BE 設定項目 `lake_enable_publish_partial_meta` が `true` の場合のみ、File Bundling が有効なテーブルについてカウントされます。共有データクラスタのみ。`dump_metrics_with_bvar` が有効な場合に `/metrics` で公開されます。
+- 導入バージョン: v4.2.1
+
+## `lake_publish_version_skipped_durable`
+
+- 単位: 件数
+- タイプ: Gauge
+- 説明: この BE/CN の起動以降、再試行された publish が、ストレージにすでに書き込まれている新しいバージョンの tablet メタデータを使い、トランザクションを再適用しなかった tablet の累積回数。再試行（そのパーティションの以前の publish リクエストが送信され、完了しなかった場合）で、新しいバージョンがメタデータキャッシュにない場合のみカウントされます。メタデータキャッシュでヒットした tablet と初回の publish はカウントされません。共有データクラスタのみ。`dump_metrics_with_bvar` が有効な場合に `/metrics` で公開されます。
+- 導入バージョン: v4.2.1
+
+## `lake_scan_read_ahead_blocks`
+
+- 単位: 個
+- タイプ: 瞬時値
+- 説明: 共有データモード専用。この BE/CN 上のすべてのクエリスキャンが先読みとして取得を要求し、まだ読んでいないキャッシュブロックの合計数。各 Segment の先読みウィンドウ（`remote_prefetch_window_blocks`）と、早めに開始した Segment（`lake_scan_read_ahead_segments`）を含みます。上限は `lake_scan_read_ahead_max_blocks` で制御します。
+- 導入バージョン: v4.2.1
+
+## `lake_scan_read_ahead_capped_total`
+
+- 単位: 件数
+- タイプ: 累積
+- 説明: 共有データモード専用。この BE/CN がすでに `lake_scan_read_ahead_max_blocks` 個の先読みブロックを保持していた、または Segment が自分の分をすでに保持していたため、クエリスキャンが先読みを減らした、または次の Segment を早めに開始しなかった回数。値が増え続ける場合は上限が先読みを抑えており、該当するデータは読む時点で取得されます。
+- 導入バージョン: v4.2.1
+
+## `lake_scan_read_ahead_windows`
+
+- 単位: 個
+- タイプ: 瞬時値
+- 説明: 共有データモード専用。この BE/CN 上のクエリスキャンで先読み中の Segment の数。`lake_scan_read_ahead_max_blocks` が設定されている場合、各 Segment が保持できる先読みブロックは、その上限をこの数で割った数までです。
+- 導入バージョン: v4.2.1
+
+## `lake_segment_cache_hit_minute`
+
+- 単位: 件数
+- タイプ: Gauge
+- 説明: 共有データクラスタにおける、直近 60 秒間の segment メタデータキャッシュのルックアップヒット数。ヒットはキャッシュ内の候補が見つかったことを示しますが、そのスキーマがリクエストと互換性を持たない場合、再利用が拒否されることがあります。`dump_metrics_with_bvar` が有効な場合に `/metrics` で公開されます。
+
+## `lake_segment_cache_miss_minute`
+
+- 単位: 件数
+- タイプ: Gauge
+- 説明: 共有データクラスタにおける、直近 60 秒間の segment メタデータキャッシュのルックアップで、キャッシュエントリが見つからなかった回数。`dump_metrics_with_bvar` が有効な場合に `/metrics` で公開されます。
+
+## `lake_segment_cache_schema_reject_total`
+
+- 単位: 件数
+- タイプ: Gauge
+- 説明: この BE/CN の起動以降、スキーマが存在しない、または要求されたスキーマと互換性がないために、キャッシュ済み segment 候補の再利用が拒否された累積回数。キャッシュへの追加が有効な場合、拒否されたエントリが引き続き同じ segment を参照しているときに限り、アトミックに置き換えます。既存のリーダーは元の segment を引き続き使用します。それ以外の場合、リクエストはプライベート segment を開きます。ルックアップミス後の並行キャッシュ挿入で互換性のない候補が返された場合も含むため、この値をルックアップヒット数から直接差し引くことはできません。`dump_metrics_with_bvar` が有効な場合に `/metrics` で公開されます。
+
+## `lake_tablet_location_handoff_entries`
+
+- 単位: 件数
+- タイプ: 瞬時値
+- 説明: 共有データモード専用。この BE が所有していない tablet について保持しているストレージロケーションの件数。これらは combined txn log を書き込むために、ロード時に tablet の所有ノードから引き渡されたものです（BE 設定項目 `lake_shard_info_cache_ttl_sec` を参照）。エントリは `staros_shard_info_fallback_cache_entries` で数えられるエントリと共有する 16 MiB の LRU キャッシュに保持され、最後の更新から `lake_shard_info_cache_ttl_sec` の間有効で、キャッシュに空きが必要になったときに削除されます。そのため、この値は引き渡しが現在使われているかどうかではなく、キャッシュの占有量を表します。
+
+## `lake_tablet_location_handoff_hits_total`
+
+- 単位: 件数
+- タイプ: 累積
+- 説明: 共有データモード専用。この BE が所有していない tablet のストレージロケーションを、StarMgr に問い合わせる代わりに所有ノードから引き渡されたロケーションで解決した回数。1 回増えるごとに StarMgr の GetShard RPC が 1 回省かれます。`file_bundling` が有効なテーブルへのロードを調整するノードで増加します。`staros_shard_info_fallback_total` と合わせると、引き渡しのヒット率は `hits / (hits + fallback)` で求められます。
+
+>>>>>>> 0d6db68 ([BugFix] Drop lake primary key index compactions whose input sstables were all replaced (#86913))
 ## `lake_vacuum_del_file_batch_size_minute`
 
 - 単位: 件数（バッチあたりファイル数）
