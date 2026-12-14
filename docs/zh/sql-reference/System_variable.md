@@ -1070,6 +1070,8 @@ FROM test;
 * **数据类型**: boolean
 * **引入版本**: v3.2.0
 
+包含哈希连接的执行片段不使用运行时自适应 DOP。
+
 ### enable_runtime_filter_scan_range_pruning
 
 * **范围**: Session

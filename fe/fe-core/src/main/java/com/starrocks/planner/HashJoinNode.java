@@ -280,10 +280,7 @@ public class HashJoinNode extends JoinNode {
 
     @Override
     public boolean canUseRuntimeAdaptiveDop() {
-        if (joinOp.isRightJoin() || joinOp.isFullOuterJoin()) {
-            return false;
-        }
-
-        return getChildren().stream().allMatch(PlanNode::canUseRuntimeAdaptiveDop);
+        // StarRocks can create probe drivers before the adaptive build creates its drivers. See #68768.
+        return false;
     }
 }

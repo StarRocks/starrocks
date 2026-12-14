@@ -1058,6 +1058,8 @@ StarRocks は 2 種類の RF を提供します：ローカル RF とグロー�
 * **データ型**: boolean
 * **導入バージョン**: v3.2.0
 
+ハッシュ結合を含むフラグメントでは、ランタイム adaptive DOP は無効になります。
+
 ### enable_runtime_filter_scan_range_pruning
 
 * **スコープ**: Session

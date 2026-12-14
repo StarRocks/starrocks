@@ -20,6 +20,9 @@ import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.common.ExceptionChecker;
 import com.starrocks.common.FeConstants;
+import com.starrocks.planner.HashJoinNode;
+import com.starrocks.planner.PlanFragment;
+import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.sql.analyzer.SemanticException;
@@ -33,7 +36,34 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+
 public class JoinTest extends PlanTestBase {
+
+    @Test
+    public void testRuntimeAdaptiveDopSkipsHashJoinFragments() throws Exception {
+        SessionVariable original = connectContext.getSessionVariable();
+        SessionVariable session = original.clone();
+        session.setEnablePipelineEngine(true);
+        session.setEnableSpill(false);
+        session.setEnableQueryCache(false);
+        session.setEnableRuntimeAdaptiveDop(true);
+        connectContext.setSessionVariable(session);
+        try {
+            ExecPlan joinPlan = getExecPlan("select t0.v1 from t0 join [broadcast] t1 on t0.v1 = t1.v4");
+            List<PlanFragment> joinFragments = joinPlan.getFragments().stream()
+                    .filter(fragment -> fragment.getPlanRoot()
+                            .contains(node -> node instanceof HashJoinNode join && join.getFragment() == fragment))
+                    .toList();
+            Assertions.assertFalse(joinFragments.isEmpty());
+            Assertions.assertTrue(joinFragments.stream().noneMatch(PlanFragment::isUseRuntimeAdaptiveDop));
+
+            ExecPlan scanPlan = getExecPlan("select v1 from t0");
+            Assertions.assertTrue(scanPlan.getFragments().stream().anyMatch(PlanFragment::isUseRuntimeAdaptiveDop));
+        } finally {
+            connectContext.setSessionVariable(original);
+        }
+    }
 
     @Test
     public void testIsNullPredicatePushdownClear() throws Exception {
