@@ -15,6 +15,7 @@
 package com.starrocks.connector.delta;
 
 import com.starrocks.catalog.Column;
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.type.CharType;
 import io.delta.kernel.types.IntegerType;
@@ -188,19 +189,34 @@ public class DeltaLakeFileStatsTest {
         Assertions.assertEquals(0.5, p.getNullsFraction());
     }
 
-    // A TIMESTAMP partition value in the standard form is a wall clock read as UTC, one in the ISO-8601 form an
-    // instant; neither depends on the FE's time zone.
+    // A TIMESTAMP partition value in the standard form is a wall clock, the same in every session; one in the
+    // ISO-8601 form is an instant, which a scan reads as its wall clock in the session zone. Both bounds are that
+    // wall clock, encoded as UTC, whatever the FE's time zone.
     @Test
     public void testTimestampPartitionValueStats() {
+        assertTimestampPartitionBounds("UTC", "2024-03-31T01:30:00Z", "2024-03-31T02:30:00Z");
+        // 2024-03-31T01:30:00Z is 09:30 in Asia/Shanghai, past the standard-form 02:30
+        assertTimestampPartitionBounds("Asia/Shanghai", "2024-03-31T02:30:00Z", "2024-03-31T09:30:00Z");
+    }
+
+    private static void assertTimestampPartitionBounds(String timeZone, String min, String max) {
         StructType partitioned = new StructType().add("c_int", IntegerType.INTEGER).add("p", TimestampType.TIMESTAMP);
         DeltaLakeAddFileStatsSerDe stat = new DeltaLakeAddFileStatsSerDe(10, Map.<String, Object>of("c_int", 1),
                 Map.<String, Object>of("c_int", 9), Map.<String, Object>of("c_int", 0d));
-        DeltaLakeFileStats stats = new DeltaLakeFileStats(partitioned, Set.of("c_int"), Set.of("p"), stat,
-                Map.of("p", "2024-03-31T01:30:00.000000Z"), 10, 4096);
-        stats.update(stat, Map.of("p", "2024-03-31 02:30:00"), 10, 4096);
+        ConnectContext ctx = new ConnectContext();
+        ctx.getSessionVariable().setTimeZone(timeZone);
+        ctx.setThreadLocalInfo();
+        DeltaLakeFileStats stats;
+        try {
+            stats = new DeltaLakeFileStats(partitioned, Set.of("c_int"), Set.of("p"), stat,
+                    Map.of("p", "2024-03-31T01:30:00.000000Z"), 10, 4096);
+            stats.update(stat, Map.of("p", "2024-03-31 02:30:00"), 10, 4096);
+        } finally {
+            ConnectContext.remove();
+        }
 
         ColumnStatistic p = stats.fillColumnStats(new Column("p", com.starrocks.type.DateType.DATETIME));
-        Assertions.assertEquals((double) Instant.parse("2024-03-31T01:30:00Z").getEpochSecond(), p.getMinValue());
-        Assertions.assertEquals((double) Instant.parse("2024-03-31T02:30:00Z").getEpochSecond(), p.getMaxValue());
+        Assertions.assertEquals((double) Instant.parse(min).getEpochSecond(), p.getMinValue(), timeZone);
+        Assertions.assertEquals((double) Instant.parse(max).getEpochSecond(), p.getMaxValue(), timeZone);
     }
 }

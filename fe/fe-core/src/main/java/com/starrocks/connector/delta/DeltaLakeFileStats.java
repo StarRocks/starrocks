@@ -16,6 +16,7 @@ package com.starrocks.connector.delta;
 
 import com.starrocks.catalog.Column;
 import com.starrocks.common.util.DateUtils;
+import com.starrocks.common.util.TimeUtils;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.type.Type;
 import io.delta.kernel.types.BinaryType;
@@ -27,6 +28,7 @@ import io.delta.kernel.types.StructType;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.Comparator;
@@ -52,6 +54,8 @@ public class DeltaLakeFileStats {
     private final Map<String, Double> nullCounts;
     private final Set<String> corruptedStats;
     private boolean hasValidColumnMetrics;
+    // The session zone, in which a scan reads an ISO-8601 TIMESTAMP partition value (DeltaScanFiles).
+    private final ZoneId sessionZone;
 
     public DeltaLakeFileStats(StructType schema, Set<String> nonPartitionPrimitiveColumns,
                               Set<String> partitionPrimitiveColumns,
@@ -63,6 +67,7 @@ public class DeltaLakeFileStats {
         this.partitionPrimitiveColumns = partitionPrimitiveColumns;
         this.recordCount = numRecords;
         this.size = fileSize;
+        this.sessionZone = TimeUtils.getTimeZone().toZoneId();
 
         if (fileStat == null || fileStat.minValues == null || fileStat.maxValues == null
                 || fileStat.nullCount == null) {
@@ -96,6 +101,7 @@ public class DeltaLakeFileStats {
         this.partitionPrimitiveColumns = null;
         this.recordCount = recordCount;
         this.size = 0;
+        this.sessionZone = null;
         this.minValues = null;
         this.maxValues = null;
         this.nullCounts = null;
@@ -293,11 +299,13 @@ public class DeltaLakeFileStats {
         return value == null || value.isEmpty();
     }
 
-    // A TIMESTAMP partition value in the standard form is a wall clock, which Delta Kernel reads as UTC; one in the
-    // ISO-8601 form (...T...Z) is an instant.
-    private static double parseTimestampPartitionValue(String str) {
+    // A TIMESTAMP partition value in the standard form is a wall clock, encoded like any other as UTC; one in the
+    // ISO-8601 form (...T...Z) is an instant, which a scan reads as its wall clock in the session zone
+    // (DeltaScanFiles.toSessionWallClock): its bound is that wall clock, encoded the same way.
+    private double parseTimestampPartitionValue(String str) {
         Instant instant = DeltaScanFiles.parseInstant(str);
-        return instant != null ? instant.getEpochSecond() : parseDate(str);
+        return instant != null ? LocalDateTime.ofInstant(instant, sessionZone).toEpochSecond(ZoneOffset.UTC)
+                : parseDate(str);
     }
 
     private static double parseTimestampWithAtZone(String str) {
