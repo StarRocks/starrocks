@@ -902,6 +902,18 @@ public class InsertPlanner {
         List<String> targetColumnNames = insertStatement.getTargetColumnNames();
         boolean strictMode = Boolean.parseBoolean(insertStatement.getProperties().getOrDefault(LoadStmt.STRICT_MODE,
                 String.valueOf(session.getSessionVariable().getEnableInsertStrict())));
+        double maxFilterRatio = session.getSessionVariable().getInsertMaxFilterRatio();
+        String maxFilterRatioProperty = insertStatement.getProperties().get(LoadStmt.MAX_FILTER_RATIO_PROPERTY);
+        if (maxFilterRatioProperty != null) {
+            try {
+                maxFilterRatio = Double.parseDouble(maxFilterRatioProperty);
+            } catch (NumberFormatException e) {
+                // keep the session value, as StmtExecutor.getMaxFilterRatio() does
+            }
+        }
+        // With a non-zero max_filter_ratio, out-of-range values must stay row-level failures that the sink can
+        // filter within the ratio, rather than failing the whole statement.
+        boolean rejectOutOfRange = strictMode && maxFilterRatio <= 0;
 
         // The values rows do not contain the columns skipped by needToSkip() (e.g. partition columns of
         // a static partition insert, which may be at any position for Iceberg tables) nor generated
@@ -940,20 +952,20 @@ public class InsertPlanner {
                                 IcebergApiConverter.resolveInsertDefaultValue(targetTable, targetColumn, session));
                     }
                 }
-                row.set(valueIdx, castLiteralToColumnType(value, targetColumn.getType(), strictMode));
+                row.set(valueIdx, castLiteralToColumnType(value, targetColumn.getType(), rejectOutOfRange));
             }
             fields.getFieldByIndex(valueIdx).setType(targetColumn.getType());
         }
     }
 
-    private static Expr castLiteralToColumnType(Expr value, Type targetType, boolean strictMode) {
-        // A narrowing cast of an integer literal becomes a runtime CAST that yields NULL on overflow. In strict mode,
+    private static Expr castLiteralToColumnType(Expr value, Type targetType, boolean rejectOutOfRange) {
+        // A narrowing cast of an integer literal becomes a runtime CAST that yields NULL on overflow. When requested,
         // validate the value against the column type here instead, as is already done for LARGEINT literals.
         if (value instanceof IntLiteral intLiteral && targetType.isFixedPointType() && !targetType.isLargeint()) {
             try {
                 return new IntLiteral(intLiteral.getLongValue(), targetType);
             } catch (ArithmeticException e) {
-                if (strictMode) {
+                if (rejectOutOfRange) {
                     throw new SemanticException(e.getMessage());
                 }
             }

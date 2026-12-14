@@ -560,6 +560,21 @@ public class InsertPlanTest extends PlanTestBase {
         plan = getInsertExecPlan("insert into insert_int_literal_range (id, i) " +
                 "properties (\"strict_mode\" = \"false\") values (1, 2147483648)");
         assertContains(plan, "CAST(2147483648 AS INT)");
+
+        // With a non-zero max_filter_ratio, the overflowing row stays a row-level failure filtered within the ratio.
+        String ratioSql = "insert into insert_int_literal_range (id, ti) %s values (1, 1), (2, 128)";
+        plan = getInsertExecPlan(String.format(ratioSql, "properties (\"max_filter_ratio\" = \"0.5\")"));
+        assertContains(plan, "CAST(128 AS TINYINT)");
+        connectContext.getSessionVariable().setInsertMaxFilterRatio(0.5);
+        try {
+            plan = getInsertExecPlan(String.format(ratioSql, ""));
+            assertContains(plan, "CAST(128 AS TINYINT)");
+            SemanticException error = Assertions.assertThrows(SemanticException.class,
+                    () -> getInsertExecPlan(String.format(ratioSql, "properties (\"max_filter_ratio\" = \"0\")")));
+            assertContains(error.getMessage(), "Number out of range[128]. type: TINYINT");
+        } finally {
+            connectContext.getSessionVariable().setInsertMaxFilterRatio(0);
+        }
     }
 
     public static DataSink getDataSink(String originStmt) throws Exception {
