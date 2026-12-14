@@ -81,7 +81,10 @@ bool is_peer_closed_while_idle(Poco::Net::HTTPClientSession& session) {
     try {
         return session.socket().poll(Poco::Timespan(0),
                                      Poco::Net::Socket::SELECT_READ | Poco::Net::Socket::SELECT_ERROR);
-    } catch (...) {
+    } catch (const Poco::Exception&) {
+        // SocketImpl::poll reports its failures as Poco exceptions: InvalidSocketException, or what SocketImpl::error
+        // raises (NetException, IOException, ...) when epoll_create, epoll_ctl or epoll_wait fails. Treat the session
+        // as unusable and reconnect. Anything else, e.g. std::bad_alloc, is left to the caller.
         return true;
     }
 }
