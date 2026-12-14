@@ -21,9 +21,12 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.starrocks.alter.SchemaChangeHandler;
 import com.starrocks.alter.reshard.presplit.PreSplitEstimates;
+import com.starrocks.authorization.DmlTargetPolicyCheck;
+import com.starrocks.authorization.SecurityPolicyRewriteRule;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.ColumnId;
 import com.starrocks.catalog.Database;
+import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.MaterializedIndexMeta;
@@ -39,6 +42,7 @@ import com.starrocks.catalog.TableName;
 import com.starrocks.common.Config;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReport;
+import com.starrocks.common.ErrorReportException;
 import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.profile.Timer;
@@ -65,6 +69,7 @@ import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.AnalyzeState;
+import com.starrocks.sql.analyzer.Authorizer;
 import com.starrocks.sql.analyzer.ExpressionAnalyzer;
 import com.starrocks.sql.analyzer.Field;
 import com.starrocks.sql.analyzer.IndexAnalyzer;
@@ -80,10 +85,12 @@ import com.starrocks.sql.ast.SelectListItem;
 import com.starrocks.sql.ast.SelectRelation;
 import com.starrocks.sql.ast.TableRef;
 import com.starrocks.sql.ast.ValuesRelation;
+import com.starrocks.sql.ast.expression.BoolLiteral;
 import com.starrocks.sql.ast.expression.CastExpr;
 import com.starrocks.sql.ast.expression.DefaultValueExpr;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.ExprUtils;
+import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.NullLiteral;
 import com.starrocks.sql.ast.expression.SlotRef;
@@ -548,6 +555,9 @@ public class InsertPlanner {
         optExprBuilder =
                 castOutputColumnsTypeToTargetColumns(columnRefFactory, insertStmt, outputColumns, optExprBuilder);
 
+        //7.1 Fail a client's INSERT on a row its user's row access policy on the target filters out
+        optExprBuilder = checkRowAccessPolicy(columnRefFactory, insertStmt, outputColumns, optExprBuilder, session);
+
         //8. Optimize logical plan and build physical plan
         logicalPlan = new LogicalPlan(optExprBuilder, outputColumns, logicalPlan.getCorrelation());
 
@@ -1007,6 +1017,50 @@ public class InsertPlanner {
             }
         }
         return logicalPlan.getRootBuilder().withNewRoot(new LogicalProjectOperator(new HashMap<>(columnRefMap)));
+    }
+
+    /**
+     * An INSERT from a client writes only rows its user may see: as Trino does, every row is checked, as it will be
+     * stored (defaults filled in, cast to the column types), against the user's row access policy on the target, and
+     * the statement fails on the first one the policy filters out, or that it evaluates to NULL.
+     * DmlTargetPolicyCheck refused the INSERTs that could change a row already in the table.
+     */
+    private OptExprBuilder checkRowAccessPolicy(ColumnRefFactory columnRefFactory, InsertStmt insertStatement,
+                                                List<ColumnRefOperator> outputColumns, OptExprBuilder root,
+                                                ConnectContext session) {
+        if (!SecurityPolicyRewriteRule.isTargetUnderPolicy(insertStatement) || session.getCurrentUserIdentity() == null) {
+            return root;
+        }
+        TableName tableName = DmlTargetPolicyCheck.targetName(insertStatement, session);
+        Expr rowFilter = tableName == null ? null : Authorizer.getRowAccessPolicy(session, tableName);
+        if (rowFilter == null) {
+            return root;
+        }
+        // DmlTargetPolicyCheck refused these already; a session that bypasses it must not get a wrong check either.
+        String unchecked = DmlTargetPolicyCheck.whyNotCheckableOnInsert(rowFilter, insertStatement.getTargetTable());
+        if (unchecked != null) {
+            throw ErrorReportException.report(ErrorCode.ERR_ACCESS_DENIED_INSERT_UNDER_UNCHECKABLE_POLICY,
+                    tableName.toString(), unchecked);
+        }
+        Expr check = new FunctionCallExpr(FunctionSet.ASSERT_TRUE, Lists.newArrayList(
+                new FunctionCallExpr(FunctionSet.COALESCE, Lists.newArrayList(rowFilter, new BoolLiteral(false))),
+                new StringLiteral("Access denied; a row written into " + tableName
+                        + " does not satisfy the row access policy that applies to it for this user")));
+        // The row as it will be stored: field i of the scope is column i of outputFullSchema, i.e. outputColumns[i].
+        // Resolving the policy's columns through the scope leaves the arguments of a lambda in it to the lambda.
+        Scope rowScope = new Scope(RelationId.anonymous(), new RelationFields(outputFullSchema.stream()
+                .map(col -> new Field(col.getName(), col.getType(), tableName, null))
+                .collect(Collectors.toList())));
+        ExpressionAnalyzer.analyzeExpression(check, new AnalyzeState(), rowScope, session);
+        ExpressionMapping expressionMapping =
+                new ExpressionMapping(rowScope, new ArrayList<>(outputColumns.subList(0, outputFullSchema.size())));
+        ScalarOperator assertion = SqlToScalarOperatorTranslator.translate(check, expressionMapping, columnRefFactory);
+
+        // assert_true is evaluated even though no column reads it (PruneProjectColumnsRule, MergeTwoProjectRule).
+        Map<ColumnRefOperator, ScalarOperator> columnRefMap = new HashMap<>();
+        outputColumns.forEach(column -> columnRefMap.put(column, column));
+        columnRefMap.put(columnRefFactory.create(assertion, assertion.getType(), assertion.isNullable()), assertion);
+        return root.withNewRoot(new LogicalProjectOperator(columnRefMap));
     }
 
     private OptExprBuilder fillGeneratedColumns(ColumnRefFactory columnRefFactory, InsertStmt insertStatement,

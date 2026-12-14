@@ -16,6 +16,7 @@ package com.starrocks.sql.analyzer;
 
 import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
+import com.starrocks.authorization.SecurityPolicyRewriteRule;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.MaterializedView;
@@ -262,6 +263,9 @@ public class DeleteAnalyzer {
         // Create table relation with WHERE predicate
         TableRelation tableRelation = new TableRelation(tableName);
         AnalyzerUtils.setIcebergWriteBranch(tableRelation, table, deleteStatement.getTargetBranch());
+        // A DELETE from a client removes only the rows its user may see: the target's row access policy applies to
+        // the rows it reads (DmlTargetPolicyCheck refuses it when a column mask applies).
+        tableRelation.setNeedRewrittenByPolicy(SecurityPolicyRewriteRule.isTargetUnderPolicy(deleteStatement));
         Relation relation = tableRelation;
         if (deleteStatement.getUsingRelations() != null) {
             for (Relation r : deleteStatement.getUsingRelations()) {
@@ -354,7 +358,10 @@ public class DeleteAnalyzer {
             throw new SemanticException("analyze delete failed", e);
         }
 
-        Relation relation = new TableRelation(tableName);
+        TableRelation targetRelation = new TableRelation(tableName);
+        // As for an Iceberg target: the row access policy applies to the rows a client's DELETE reads.
+        targetRelation.setNeedRewrittenByPolicy(SecurityPolicyRewriteRule.isTargetUnderPolicy(deleteStatement));
+        Relation relation = targetRelation;
         if (deleteStatement.getUsingRelations() != null) {
             for (Relation r : deleteStatement.getUsingRelations()) {
                 relation = new JoinRelation(null, relation, r, null, false);

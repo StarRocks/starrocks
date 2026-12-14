@@ -15,6 +15,7 @@ package com.starrocks.sql.analyzer;
 
 import com.google.common.base.Strings;
 import com.google.common.collect.Maps;
+import com.starrocks.authorization.SecurityPolicyRewriteRule;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.InternalCatalog;
@@ -605,6 +606,14 @@ public class PlannerMetaLocker implements AutoCloseable {
             TableName tableName = TableName.fromTableRef(tableRef);
             Pair<Database, Table> dbAndTable = resolveTable(session, tableName);
             put(dbAndTable);
+            // A client's DELETE reads its target through the user's row access policy (DeleteAnalyzer), as the
+            // analyzer reads a relation it rewrites: lock what the policy reads too. A policy that refuses the DELETE
+            // instead (DmlTargetPolicyCheck) is looked up here for nothing, as for a SELECT it refuses.
+            if (dbAndTable != null && !analyzed && !externalPoliciesOnly
+                    && SecurityPolicyRewriteRule.isTargetUnderPolicy(node)) {
+                visitPolicyBodies(new TableName(InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME,
+                        dbAndTable.first.getFullName(), dbAndTable.second.getName()), dbAndTable.second);
+            }
             // See the UPDATE override: the raw USING clause, the CTEs and the where predicate's subqueries
             // are where a DELETE's other tables are before the analyzer builds its query statement.
             visitRawDmlClauses(node.getCommonTableExpressions(), node.getUsingRelations(),

@@ -273,6 +273,25 @@ StarRocks 集成 Apache Ranger 后可以实现以下权限控制方式：
    - 未设置该属性时，Catalog 跟随 FE 配置项 `ranger_hive_catalog_prefix_enabled`（默认 `false`）。未设置 `ranger.plugin.hive.service.name` 的 Catalog 会忽略该属性。
    - Catalog 名与库名之间的分隔符由 FE 配置项 `ranger_hive_catalog_prefix_separator` 决定（默认 `_`）。共用同一个 Ranger Service 的所有 Catalog 必须使用相同的分隔符，因此该项只在全局配置。
 
+## 写入语句上的脱敏与行级过滤策略
+
+对某个用户生效的表上的脱敏策略或行级过滤策略，同样约束该用户在这张表上执行的 INSERT、UPDATE、DELETE 和 MERGE INTO 语句。Default Catalog 与 External Catalog 中的表均适用。
+
+| 目标表上的策略 | INSERT | UPDATE | DELETE | MERGE INTO |
+| -------------- | ------ | ------ | ------ | ---------- |
+| 脱敏 | 拒绝 | 拒绝 | 拒绝 | 拒绝 |
+| 行级过滤 | 逐行检查写入的数据是否满足过滤条件 | 拒绝 | 只删除过滤条件允许该用户看到的行 | 拒绝 |
+
+- 行级过滤下的 INSERT 遇到第一条不满足过滤条件的行（包括过滤条件结果为 NULL 的行）即失败，不写入任何数据。
+- 在行级过滤下，以下 INSERT 语句可能改变已存在的行，因此会被拒绝：
+  - INSERT OVERWRITE。
+  - 写入主键表、更新表或聚合表的 INSERT。
+  - 写入明细表、Iceberg 表、Hive 表以外的其他表的 INSERT。
+- 如果行级过滤条件读取其他表（包含子查询）或读取 AUTO_INCREMENT 列，由于无法在写入前对行进行检查，INSERT 同样会被拒绝。
+- 行级过滤下，明细表、聚合表或更新表上的 DELETE 会被拒绝，因为这类 DELETE 按条件删除数据而不读取行。
+- UPDATE ... FROM、DELETE ... USING、MERGE INTO ... USING 及其子查询读取的表，会像查询中一样应用过滤与脱敏。
+- 被拒绝的语句返回错误 5210 或 5211。
+
 ## 后续步骤
 
 添加完 StarRocks Service 后，您可以点击该服务，为服务创建权限策略，给不同的用户或用户组分配不同的权限。后续用户在访问 StarRocks 数据时，会根据这些策略进行访问控制。

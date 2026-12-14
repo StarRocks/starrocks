@@ -19,6 +19,7 @@ import com.google.common.collect.Lists;
 import com.starrocks.authorization.AccessDeniedException;
 import com.starrocks.authorization.AuthorizationMgr;
 import com.starrocks.authorization.ColumnPrivilege;
+import com.starrocks.authorization.DmlTargetPolicyCheck;
 import com.starrocks.authorization.ObjectType;
 import com.starrocks.authorization.PrivilegeBuiltinConstants;
 import com.starrocks.authorization.PrivilegeException;
@@ -298,6 +299,7 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
 
     public void check(StatementBase statement, ConnectContext context) {
         visit(statement, context);
+        DmlTargetPolicyCheck.check(statement, context);
     }
 
     // --------------------------------- Query Statement -------------------------------------
