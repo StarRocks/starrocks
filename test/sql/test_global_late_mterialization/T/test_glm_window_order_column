@@ -1,0 +1,22 @@
+-- name: test_glm_window_order_column
+-- A window whose ORDER BY column is fetched below its sort and whose function column is fetched between the sort
+-- and the window: the second fetch must pass the ORDER BY column through.
+create database test_db_${uuid0};
+use test_db_${uuid0};
+CREATE TABLE t3 (
+  k_int INT NOT NULL,
+  k_varchar VARCHAR(50) NOT NULL,
+  k_date DATE NOT NULL,
+  c_varchar_nn VARCHAR(50) NOT NULL
+) DUPLICATE KEY(k_int, k_varchar, k_date) DISTRIBUTED BY HASH(k_int) BUCKETS 3 PROPERTIES("replication_num"="1");
+INSERT INTO t3 VALUES
+ (1,'k01','2024-01-01','a'),(2,'k02','2024-01-02','b'),(3,'k03','2024-01-03','c'),
+ (4,'k04','2024-01-04','d'),(5,'k05','2024-01-05','e'),(6,'k06','2024-01-06','f');
+set enable_global_late_materialization = true;
+set enable_global_late_materialization_cost_based = false;
+SELECT sum(k_int) OVER (PARTITION BY c_varchar_nn NOT IN (SELECT k_varchar FROM t3 tr5), EXISTS (SELECT k_varchar FROM t3 tr6) ORDER BY k_date) FROM t3;
+SELECT sum(k_int) OVER (PARTITION BY c_varchar_nn IN (SELECT k_varchar FROM t3 tr4), EXISTS (SELECT k_varchar FROM t3 tr6) ORDER BY k_date) FROM t3;
+SELECT k_date, sum(k_int) OVER (PARTITION BY c_varchar_nn NOT IN (SELECT k_varchar FROM t3 tr5), EXISTS (SELECT k_varchar FROM t3 tr6) ORDER BY k_date) FROM t3;
+set enable_global_late_materialization_cost_based = true;
+SELECT k_date, sum(k_int) OVER (PARTITION BY c_varchar_nn NOT IN (SELECT k_varchar FROM t3 tr5), EXISTS (SELECT k_varchar FROM t3 tr6) ORDER BY k_date) FROM t3;
+drop database test_db_${uuid0};

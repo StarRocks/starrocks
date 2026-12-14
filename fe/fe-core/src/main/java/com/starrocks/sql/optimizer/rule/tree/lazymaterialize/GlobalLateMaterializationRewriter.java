@@ -1099,7 +1099,12 @@ public class GlobalLateMaterializationRewriter {
 
     private static void rewriteProperties(OptExpression optExpression, RewriteContext context,
                                           ColumnRefFactory columnRefFactory) {
-        LogicalProperty logicalProperty = optExpression.getLogicalProperty();
+        // Rewrite a copy. Operators of one memo group share one LogicalProperty object, e.g. the exchange and the
+        // sort enforced below a window. Rewriting the exchange in place also stripped the columns it still defers
+        // from the sort's output, so a FETCH introduced above the sort dropped the window's ORDER BY column that a
+        // FETCH below the sort had already materialized.
+        LogicalProperty logicalProperty = new LogicalProperty(optExpression.getLogicalProperty());
+        optExpression.setLogicalProperty(logicalProperty);
         List<ColumnRefOperator> outputColumns
                 = logicalProperty.getOutputColumns().getColumnRefOperators(columnRefFactory);
         Set<RowLocator> usedRowLocators = Sets.newHashSet();
