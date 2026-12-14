@@ -162,7 +162,7 @@ insert into hive_cat_${uuid0}.db_${uuid0}.t values (1, 1);
 other_fe: select count(*) from hive_cat_${uuid0}.db_${uuid0}.t;
 ```
 
-`other_fe:` runs a statement on another FE, never the leader. Tag the case `@multi_fe` (reading the file fails if the tag and `other_fe:` do not come together) and keep it in its own T file; sync once after the setup, never before the reads that check a change; a one-FE cluster skips the case. Details: `test/README.md`, "RUN A STATEMENT ON ANOTHER FE".
+`other_fe:` runs a statement on another FE, never the leader, and keeps its reads there (`follower_query_forward_mode` is `follower`; do not set it in an `other_fe:` statement). Tag the case `@multi_fe` (reading the file fails if the tag and `other_fe:` do not come together); sync once after the setup, never before the reads that check a change. On a one-FE cluster the statements run on the case's own FE: the case is checked, nothing across FEs is. Details: `test/README.md`, "RUN A STATEMENT ON ANOTHER FE".
 
 #### When a Case Needs Another FE
 
@@ -175,7 +175,7 @@ Every FE keeps its own copy of the metadata and its own caches, and a non-leader
 
 If either answer is yes, add a `@multi_fe` case for the cross-FE part. If both are no, as for most changes, a one-FE case is enough: planner rules, expressions and functions, BE execution and storage formats return the same result on every FE.
 
-Keep the one-FE checks in ordinary cases even when you add a `@multi_fe` case. The PR pipeline deploys a second FE only for a PR labeled `multi-fe`; without the label it skips `@multi_fe` cases.
+Keep the one-FE checks in ordinary cases even when you add a `@multi_fe` case. The PR pipeline deploys a second FE only for a PR labeled `multi-fe`; without the label `@multi_fe` cases run on one FE and check nothing across FEs.
 
 ### Cluster Mode Tags
 
