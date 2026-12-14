@@ -1289,6 +1289,7 @@ Status SegmentIterator::start_read_ahead(bool* started) {
 }
 
 int32_t SegmentIterator::_read_ahead_blocks() const {
+#ifdef USE_STAROS
     const auto& opts = _opts.lake_io_opts;
     if (!remote_io_scheduler_enabled() || _context == nullptr || !opts.remote_read.is_set ||
         _segment->lake_tablet_manager() == nullptr || !opts.fill_data_cache || opts.skip_disk_cache ||
@@ -1303,6 +1304,7 @@ int32_t SegmentIterator::_read_ahead_blocks() const {
     if (opts.remote_read.workload == RemoteReadContext::Workload::COMPACTION && !_context->_late_materialize) {
         return opts.compaction_prefetch_blocks;
     }
+#endif
     return 0;
 }
 
@@ -1333,6 +1335,7 @@ void SegmentIterator::_init_prefetch_window(rowid_t start_row) {
     // runtime filter narrowing the scan range as the read starts) still probes.
     const bool probe = _prefetch_window == nullptr || _prefetch_window->probing();
     _reset_prefetch_window();
+#ifdef USE_STAROS
     const int32_t blocks = _read_ahead_blocks();
     if (blocks <= 0) {
         return;
@@ -1398,6 +1401,9 @@ void SegmentIterator::_init_prefetch_window(rowid_t start_row) {
             std::move(columns), &_scan_range, start_row, blocks, config::remote_prefetch_late_read_ahead_ratio,
             config::starlet_star_cache_block_size_bytes, _opts.stats, query ? ReadAheadBudget::instance() : nullptr,
             std::move(probe_columns));
+#else
+    (void)start_row;
+#endif // USE_STAROS
 }
 
 Status SegmentIterator::_init_reused_scan() {

@@ -131,7 +131,7 @@ def _load_parser():
 choose_cases = _load_parser()
 
 
-def parse(content):
+def parse(content, case_regex=None):
     """The (name, statements, results) read_t_r_file takes from this file content.
 
     `attr` is read from the environment and split unconditionally, so it has to be set
@@ -148,7 +148,7 @@ def parse(content):
         case = object.__new__(choose_cases.ChooseCase)
         case.case_list = []
         case.t, case.r = [], []
-        case.read_t_r_file(path, None, True)
+        case.read_t_r_file(path, case_regex, True)
         return [(each.name, each.sql, each.result) for each in case.case_list]
     finally:
         if saved_attr is _MISSING:
@@ -234,8 +234,6 @@ class ResultTerminatorTest(unittest.TestCase):
         self.assertEqual([name for name, _, _ in parsed], ["test_set_var"])
 
 
-<<<<<<< HEAD
-=======
 class MultiFeTagTest(unittest.TestCase):
     """A case runs other_fe: statements if and only if it is tagged @multi_fe, and they keep reads on the other FE."""
 
@@ -305,7 +303,6 @@ class MultiFeTagTest(unittest.TestCase):
         self.assertEqual([name for name, _, _ in parsed], ["test_one_fe"])
 
 
->>>>>>> 24d103b ([Tool] SQL-tester: keep other_fe: reads on the other FE, run them on a one-FE cluster (#86684))
 class ImportIsolationTest(unittest.TestCase):
     """Importing this module must leave the process able to import the real thing."""
 

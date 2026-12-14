@@ -2075,10 +2075,11 @@ build_paimon_cpp() {
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX=$TP_INSTALL_DIR/paimon-cpp \
         -DCMAKE_INSTALL_LIBDIR=lib \
+        '-DCMAKE_INSTALL_RPATH=$ORIGIN' \
         -DPAIMON_BUILD_STATIC=OFF \
         -DPAIMON_ENABLE_ORC=ON \
         -DPAIMON_ENABLE_AVRO=ON \
-        -DPAIMON_ENABLE_LUMINA=OFF \
+        -DPAIMON_ENABLE_LUMINA=ON \
         -DPAIMON_ENABLE_LUCENE=OFF \
         -DPAIMON_ENABLE_FULL_TEXT=OFF \
         -DPAIMON_ENABLE_JINDO=OFF \
@@ -2090,10 +2091,13 @@ build_paimon_cpp() {
     ${BUILD_SYSTEM} -j$PARALLEL
     ${BUILD_SYSTEM} install
     # be/ resolves paimon strictly from <prefix>/lib (CMAKE_INSTALL_LIBDIR pinned above).
-    if [[ ! -f "${TP_INSTALL_DIR}/paimon-cpp/lib/libpaimon.so" ]]; then
-        echo "Error: ${TP_INSTALL_DIR}/paimon-cpp/lib/libpaimon.so not found after install; CMAKE_INSTALL_LIBDIR=lib was not honored" >&2
-        exit 1
-    fi
+    local library
+    for library in libpaimon.so libpaimon_lumina_index.so liblumina.so; do
+        if [[ ! -f "${TP_INSTALL_DIR}/paimon-cpp/lib/${library}" ]]; then
+            echo "Error: ${TP_INSTALL_DIR}/paimon-cpp/lib/${library} not found after install" >&2
+            exit 1
+        fi
+    done
     restore_compile_flags
 }
 

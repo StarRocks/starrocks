@@ -1,0 +1,98 @@
+-- name: test_paimon_drop_visible_on_other_fe @multi_fe
+function: create_paimon_ddl_catalog("paimon_xfe_drop_${uuid0}", "${uuid0}")
+-- result:
+None
+-- !result
+create database paimon_xfe_drop_${uuid0}.db_${uuid0};
+-- result:
+-- !result
+set catalog paimon_xfe_drop_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t (k int);
+-- result:
+-- !result
+other_fe: sync;
+-- result:
+-- !result
+other_fe: select count(*) from t;
+-- result:
+0
+-- !result
+drop table t;
+-- result:
+-- !result
+other_fe: select count(*) from t;
+-- result:
+[REGEX]^E: .*Unknown table
+-- !result
+set catalog default_catalog;
+-- result:
+-- !result
+drop database paimon_xfe_drop_${uuid0}.db_${uuid0};
+-- result:
+-- !result
+drop catalog paimon_xfe_drop_${uuid0};
+-- result:
+-- !result
+CLEANUP {
+  set catalog default_catalog;
+  drop table if exists paimon_xfe_drop_${paimon_ddl_warehouse_id}.db_${paimon_ddl_warehouse_id}.t;
+  drop database if exists paimon_xfe_drop_${paimon_ddl_warehouse_id}.db_${paimon_ddl_warehouse_id};
+  drop catalog if exists paimon_xfe_drop_${paimon_ddl_warehouse_id};
+} END CLEANUP
+
+-- name: test_paimon_recreate_visible_on_other_fe @multi_fe
+function: create_paimon_ddl_catalog("paimon_xfe_recreate_${uuid0}", "${uuid0}")
+-- result:
+None
+-- !result
+create database paimon_xfe_recreate_${uuid0}.db_${uuid0};
+-- result:
+-- !result
+set catalog paimon_xfe_recreate_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t (k int);
+-- result:
+-- !result
+other_fe: sync;
+-- result:
+-- !result
+other_fe: select count(*) from t;
+-- result:
+0
+-- !result
+drop table t;
+-- result:
+-- !result
+create table t (k int, s string);
+-- result:
+-- !result
+other_fe: select k, s from t;
+-- result:
+-- !result
+drop table t;
+-- result:
+-- !result
+set catalog default_catalog;
+-- result:
+-- !result
+drop database paimon_xfe_recreate_${uuid0}.db_${uuid0};
+-- result:
+-- !result
+drop catalog paimon_xfe_recreate_${uuid0};
+-- result:
+-- !result
+CLEANUP {
+  set catalog default_catalog;
+  drop table if exists paimon_xfe_recreate_${paimon_ddl_warehouse_id}.db_${paimon_ddl_warehouse_id}.t;
+  drop database if exists paimon_xfe_recreate_${paimon_ddl_warehouse_id}.db_${paimon_ddl_warehouse_id};
+  drop catalog if exists paimon_xfe_recreate_${paimon_ddl_warehouse_id};
+} END CLEANUP

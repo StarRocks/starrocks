@@ -57,7 +57,9 @@ public final class ExternalScanPredicates {
     public enum Connector {
         ICEBERG(SessionVariable::isEnableIcebergFunctionPredicatePruning),
         DELTA_LAKE(SessionVariable::isEnableDeltaLakeFunctionPredicatePruning),
-        HIVE(SessionVariable::isEnableHiveFunctionPredicatePruning);
+        HIVE(SessionVariable::isEnableHiveFunctionPredicatePruning),
+        FLUSS(SessionVariable::isEnableFlussFunctionPredicatePruning),
+        PAIMON(SessionVariable::isEnablePaimonFunctionPredicatePruning);
 
         private final Predicate<SessionVariable> enabled;
 
@@ -213,7 +215,62 @@ public final class ExternalScanPredicates {
         return new PartitionResidual(pushable, residual);
     }
 
-    /** Result of {@link #splitStringPartitionCast}. */
+    // ------------------------------------------------------------------------------------------------------------
+    // expressions over identity partition columns the native engine cannot evaluate
+    // ------------------------------------------------------------------------------------------------------------
+
+    /**
+     * As {@link #splitStringPartitionCast}, and with function pruning enabled for {@code connector} also adds to
+     * {@code residual} every pushable conjunct that {@link #isPartitionExpressionResidual is a partition expression
+     * residual}, e.g. {@code CAST(concat(year, month, day) AS INT) = 20260901} on identity partition columns
+     * {@code year, month, day}. The native converter drops such a conjunct, so without the residual no file is pruned
+     * by it. These conjuncts stay in {@code pushable} as well, so the predicate pushed to the native engine is the
+     * same as with {@link #splitStringPartitionCast}; the residual only drops files on top of it.
+     *
+     * @param identityPartitionColumns identity partition columns whose partition value can be bound to a typed
+     *                                 constant (see {@link com.starrocks.connector.PartitionCastPredicatePruner
+     *                                 #isBindableType}), lower-cased.
+     * @param nativelyConverted        whether the native engine prunes with the conjunct by itself.
+     */
+    public static PartitionResidual splitPartitionResidual(Connector connector, List<ScalarOperator> conjuncts,
+                                                           Set<String> identityStringPartitionColumns,
+                                                           Set<String> identityPartitionColumns,
+                                                           Predicate<ScalarOperator> nativelyConverted) {
+        PartitionResidual split = splitStringPartitionCast(conjuncts, identityStringPartitionColumns);
+        if (identityPartitionColumns.isEmpty() || !isFunctionPruningEnabled(connector)) {
+            return split;
+        }
+        List<ScalarOperator> residual = new ArrayList<>(split.residual);
+        for (ScalarOperator conjunct : split.pushable) {
+            try {
+                if (isPartitionExpressionResidual(conjunct, identityPartitionColumns, nativelyConverted)) {
+                    residual.add(conjunct);
+                }
+            } catch (RuntimeException e) {
+                // the residual only adds pruning: a conjunct that cannot be classified is just not used for it
+                LOG.debug("failed to classify {} partition expression residual {}", connector, conjunct, e);
+            }
+        }
+        return residual.size() == split.residual.size() ? split : new PartitionResidual(split.pushable, residual);
+    }
+
+    /**
+     * Whether {@code conjunct} is evaluated against each file's partition values by
+     * {@link #splitPartitionResidual}: every column it references is in {@code identityPartitionColumns} (lower-cased),
+     * it is deterministic (it is folded once per partition value, not per row), its folding does not read session
+     * state (see {@link PartitionExpressionEvaluator#isEvaluable}), and the native engine does not prune with it by itself
+     * ({@code nativelyConverted} is false).
+     */
+    public static boolean isPartitionExpressionResidual(ScalarOperator conjunct, Set<String> identityPartitionColumns,
+                                                        Predicate<ScalarOperator> nativelyConverted) {
+        return PartitionExpressionEvaluator.isEvaluable(conjunct, identityPartitionColumns)
+                && !nativelyConverted.test(conjunct);
+    }
+
+    /**
+     * Result of {@link #splitStringPartitionCast} or {@link #splitPartitionResidual}. A residual conjunct may also be
+     * in {@code pushable} (see {@link #splitPartitionResidual}).
+     */
     public static class PartitionResidual {
         public final List<ScalarOperator> pushable;
         public final List<ScalarOperator> residual;
