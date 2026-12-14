@@ -1738,6 +1738,8 @@ void LakeDataSource::_init_tablet_prepare_counters() {
             ADD_CHILD_COUNTER(_runtime_profile, "TabletPrepareIndexWarmSkipped", TUnit::UNIT, tablet_prepare_name);
     _lake_tablet_prepare_warm_index_pruned_segments_counter = ADD_CHILD_COUNTER(
             _runtime_profile, "TabletPrepareIndexWarmPrunedSegments", TUnit::UNIT, tablet_prepare_name);
+    _lake_tablet_prepare_warm_index_zone_map_pruned_segments_counter = ADD_CHILD_COUNTER(
+            _runtime_profile, "TabletPrepareIndexWarmZoneMapPrunedSegments", TUnit::UNIT, tablet_prepare_name);
     _lake_tablet_prepare_inline_rowsets_counter =
             ADD_CHILD_COUNTER(_runtime_profile, "TabletPrepareInlineRowsets", TUnit::UNIT, tablet_prepare_name);
 }
@@ -2136,6 +2138,8 @@ void LakeDataSource::_update_tablet_prepare_counters(const OlapReaderStatistics&
                    reader_stats.lake_prepared_tablet_warm_index_skipped);
     COUNTER_UPDATE(_lake_tablet_prepare_warm_index_pruned_segments_counter,
                    reader_stats.lake_prepared_tablet_warm_index_pruned_segments);
+    COUNTER_UPDATE(_lake_tablet_prepare_warm_index_zone_map_pruned_segments_counter,
+                   reader_stats.lake_prepared_tablet_warm_index_zone_map_pruned_segments);
     COUNTER_UPDATE(_lake_tablet_prepare_inline_rowsets_counter, reader_stats.lake_prepared_tablet_inline_rowsets);
 }
 
