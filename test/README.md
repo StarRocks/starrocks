@@ -562,8 +562,6 @@ SET_VAR {
 * In **validate mode** (`-v`), the framework executes the block once per combination and checks every run against the same expected results from the R file.
 * The `[UC]` (uncheck), `[ORDER]`, `[UNORDERED]`, and `[REGEX]` flags are supported on individual statements inside the block.
 * `SET_VAR` blocks must NOT be nested inside `LOOP` blocks.
-<<<<<<< HEAD
-=======
 
 ### 12. RUN A STATEMENT ON ANOTHER FE
 
@@ -590,4 +588,3 @@ other_fe: [ORDER]select k, v from hive_cat_${uuid0}.db_${uuid0}.t order by k;
 * With no other FE to reach, `other_fe:` statements run on the case's own FE, over a connection of their own: a cluster with one FE, or one whose other FEs share the case FE's IP (`SHOW FRONTENDS` gives them its address). The case and its R file are still checked, nothing across FEs is, and the log says so (`[OTHER_FE] none: ...`). A statement that acts on the FE it runs on, e.g. `ADMIN SET FRONTEND CONFIG`, then acts on the case's own FE. A cluster that lists more than one FE but has no other alive fails the case, and so does one whose `SHOW FRONTENDS` does not list the FE the case's connection is on: the "other" FE could be the case's own.
 * Tag such cases `@multi_fe` (`-a multi_fe` runs only them). Reading a file fails if a case runs `other_fe:` without the tag, or carries the tag without an `other_fe:` statement.
 * Put several write-then-read pairs in a case: a stale window can be shorter than the gap between two statements. Do not wrap the reads in `LOOP`, which retries until the stale read goes away. `other_fe:` is not supported inside `CONCURRENCY`.
->>>>>>> 24d103b ([Tool] SQL-tester: keep other_fe: reads on the other FE, run them on a one-FE cluster (#86684))

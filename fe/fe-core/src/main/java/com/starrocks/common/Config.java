@@ -1025,6 +1025,10 @@ public class Config extends ConfigBase {
     @ConfField
     public static boolean start_with_incomplete_meta = false;
 
+    @ConfField(mutable = true, comment = "Allow in-place leader demotion in shared-nothing clusters. "
+            + "When disabled, ALTER SYSTEM TRANSFER LEADER is rejected and a leader FE exits on losing leadership.")
+    public static volatile boolean enable_graceful_leader_transfer = true;
+
     /**
      * Timeout, in seconds, used during leader demotion to seal and stop the journal writer and to
      * wait for in-flight leader WAL applies to drain (see {@code GlobalStateMgr.sealJournalWriter}).
@@ -4257,6 +4261,17 @@ public class Config extends ConfigBase {
 
     @ConfField(mutable = true)
     public static boolean enable_experimental_rowstore = false;
+
+    /**
+     * Experimental. Plan JSON stream loads with partial_update_mode=flexible_row as flexible partial updates:
+     * each row updates only the columns present in it and the omitted columns keep their current value.
+     * Shared-data primary key tables only; the BE config of the same name must be enabled too. Enable it only
+     * after every BE/CN of the cluster runs a version that supports it: a node that does not understand the
+     * per-row column sets would apply such a load as a plain partial update and overwrite the omitted columns
+     * with NULL.
+     */
+    @ConfField(mutable = true)
+    public static boolean enable_flexible_partial_update = false;
 
     @ConfField(mutable = true)
     public static boolean enable_experimental_mv = true;

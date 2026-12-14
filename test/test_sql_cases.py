@@ -101,13 +101,10 @@ class TestSQLCases(sr_sql_lib.StarrocksSQLApiLib):
         self.connect_starrocks()
         self.create_starrocks_conn_pool()
         self.check_cluster_status()
-<<<<<<< HEAD
-=======
         cleanup = getattr(self.case_info, "cleanup", None) or []
         if sr_sql_lib.statements_use_other_fe(list(self.case_info.sql) + list(cleanup)):
             # Before the case changes anything: a cluster whose other FEs are all dead fails it here.
             self.connect_other_fe()
->>>>>>> 24d103b ([Tool] SQL-tester: keep other_fe: reads on the other FE, run them on a one-FE cluster (#86684))
         self._init_global_configs()
         self._init_global_session_variables()
 
@@ -130,10 +127,7 @@ class TestSQLCases(sr_sql_lib.StarrocksSQLApiLib):
         """
         Session variables that are not ready for production but it can be used for testing.
         """
-        session_variables = [
-            "new_planner_optimize_timeout = 10000",
-        ]
-        for session_variable in session_variables:
+        for session_variable in DEFAULT_SESSION_VARIABLES:
             sql = "SET %s;" % session_variable
             self.execute_sql(sql)
 
@@ -145,18 +139,9 @@ class TestSQLCases(sr_sql_lib.StarrocksSQLApiLib):
 
         log.info("[TearDown begin]: %s" % self.case_info.name)
 
-<<<<<<< HEAD
-        # run custom cleanup (always)
-=======
         # run the case's CLEANUP as _init_data left it
->>>>>>> 24d103b ([Tool] SQL-tester: keep other_fe: reads on the other FE, run them on a one-FE cluster (#86684))
         try:
-            if hasattr(self.case_info, "cleanup"):
-                for stmt in self.case_info.cleanup:
-                    try:
-                        self.execute_single_statement(stmt, -1, False)
-                    except Exception as e:
-                        log.warning(f"cleanup stmt error: {e}")
+            self.run_case_cleanup(self.case_cleanup)
         except Exception as e:
             log.warning(f"cleanup error: {e}")
 
@@ -181,6 +166,7 @@ class TestSQLCases(sr_sql_lib.StarrocksSQLApiLib):
         self.close_trino()
         self.close_spark()
         self.close_hive()
+        self.close_other_fe()
 
         if record_mode:
             tools.assert_true(res, "Save %s.%s result error" % (self.case_info.file, self.case_info.name))
@@ -190,6 +176,7 @@ class TestSQLCases(sr_sql_lib.StarrocksSQLApiLib):
     def _init_data(self, sql_list: List) -> List:
         self.db = list()
         self.resource = list()
+        self.case_cleanup = list()
 
         sql_list = self._replace_uuid_variables(sql_list)
 
@@ -225,6 +212,8 @@ class TestSQLCases(sr_sql_lib.StarrocksSQLApiLib):
                             self.resource.append(resource_name)
             elif isinstance(sql, dict) and sql.get("type", "") == CLEANUP_FLAG:
                 tools.assert_in("cmd", sql, "CLEANUP STATEMENT FORMAT ERROR!")
+                # tearDown runs these: they carry the uuids this run gave the case's other statements.
+                self.case_cleanup.extend(sql["cmd"])
                 for each_cmd in sql["cmd"]:
                     db_name = self._get_db_name(each_cmd)
                     if len(db_name) > 0:

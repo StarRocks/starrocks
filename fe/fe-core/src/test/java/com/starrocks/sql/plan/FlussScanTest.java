@@ -174,15 +174,26 @@ public class FlussScanTest extends PlanTestBase {
 
     @Test
     public void testNoEvalPartitionPrune() throws Exception {
-        String plan = getVerboseExplain(
-                "select * from fluss0.fluss_db.log_part_string where substr(category, 1, 1) = 'p'");
+        // the expression is folded per partition value: only category=phone may match; it is still evaluated on rows
+        String sql = "select * from fluss0.fluss_db.log_part_string where substr(category, 1, 1) = 'p'";
+        String plan = getVerboseExplain(sql);
 
         Assertions.assertFalse(plan.contains("EMPTYSET"), plan);
         assertContains(plan, "FlussScanNode", "TABLE: log_part_string",
-                "NO EVAL-PARTITION PREDICATES: substr(4: category, 1, 1) = 'p'", "partitions=3/3");
+                "NO EVAL-PARTITION PREDICATES: substr(4: category, 1, 1) = 'p'", "partitions=1/3");
         GetRemoteFilesParams params = mockedFlussMetadata.getLastParams();
         Assertions.assertEquals("substr(4: category, 1, 1) = p", params.getPredicate().toString());
-        Assertions.assertEquals(3, params.getPartitionKeys().size());
+        Assertions.assertEquals(1, params.getPartitionKeys().size());
+        Assertions.assertEquals("category=phone", toPartitionName(params.getPartitionKeys().get(0)));
+
+        connectContext.getSessionVariable().setEnableFlussFunctionPredicatePruning(false);
+        try {
+            plan = getVerboseExplain(sql);
+            assertContains(plan, "NO EVAL-PARTITION PREDICATES: substr(4: category, 1, 1) = 'p'", "partitions=3/3");
+            Assertions.assertEquals(3, mockedFlussMetadata.getLastParams().getPartitionKeys().size());
+        } finally {
+            connectContext.getSessionVariable().setEnableFlussFunctionPredicatePruning(true);
+        }
     }
 
     /**

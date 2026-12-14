@@ -41,6 +41,8 @@ import com.starrocks.sql.analyzer.AstToSQLBuilder;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.expression.CastExpr;
 import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.ast.expression.FunctionCallExpr;
+import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.TypeDef;
@@ -219,17 +221,44 @@ public final class SyncMaterializedViewDefinition {
 
     private static Expr preserveTypes(Expr expr) {
         for (int i = 0; i < expr.getChildren().size(); i++) {
-            expr.setChild(i, preserveTypes(expr.getChild(i)));
+            if (!isSliceInterval(expr, i)) {
+                expr.setChild(i, preserveTypes(expr.getChild(i)));
+            }
         }
         if (expr instanceof SlotRef) {
             ((SlotRef) expr).setTblName(null);
         } else if (expr instanceof CastExpr && ((CastExpr) expr).isImplicit()) {
             return new CastExpr(new TypeDef(expr.getType()), expr.getChild(0));
+        } else if (expr instanceof LiteralExpr && reparsesToSameLiteral((LiteralExpr) expr)) {
+            // Keep it bare: a CAST adds nothing, and some arguments must stay literals to pass analysis, such as
+            // the date_trunc unit, the ST_GeomFromText CRS, a struct subscript or the array_generate step. The
+            // round and truncate scale must stay an integer literal, or they return DOUBLE instead of DECIMAL.
+            return expr;
         } else if (expr instanceof LiteralExpr && expr.getType().isValid() &&
                 expr.getType().isScalarType() && !expr.getType().isNull() && expr.getType().getAggStateDesc() == null) {
             // Bare literals lose analyzed width/precision, including COUNT's BIGINT 0/1 arms.
             return new CastExpr(new TypeDef(expr.getType()), expr);
         }
         return expr;
+    }
+
+    // Whether restore() parses the rendered literal back to a literal of the same class and type.
+    private static boolean reparsesToSameLiteral(LiteralExpr literal) {
+        try {
+            Expr reparsed = parse(AstToSQLBuilder.toSQL(literal));
+            return reparsed.getClass() == literal.getClass() && reparsed.getType().equals(literal.getType());
+        } catch (SemanticException e) {
+            return false;
+        }
+    }
+
+    // time_slice and date_slice render their interval as INTERVAL <n> <unit>, and the parser rebuilds <n> as the
+    // same INT literal. Keep it bare: the analyzer requires an integer literal there.
+    private static boolean isSliceInterval(Expr parent, int childIndex) {
+        if (childIndex != 1 || !(parent instanceof FunctionCallExpr) || !(parent.getChild(1) instanceof IntLiteral)) {
+            return false;
+        }
+        String name = ((FunctionCallExpr) parent).getFunctionName();
+        return FunctionSet.TIME_SLICE.equalsIgnoreCase(name) || FunctionSet.DATE_SLICE.equalsIgnoreCase(name);
     }
 }

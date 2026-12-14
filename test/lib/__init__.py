@@ -29,6 +29,8 @@ TRINO_FLAG = "trino: "
 SPARK_FLAG = "spark: "
 HIVE_FLAG = "hive: "
 ARROW_FLAG = "arrow: "
+# Run the statement on another FE of the cluster, see README "RUN A STATEMENT ON ANOTHER FE".
+OTHER_FE_FLAG = "other_fe: "
 FUNCTION_FLAG = "function: "
 NAME_FLAG = "-- name: "
 UNCHECK_FLAG = "[UC]"
@@ -54,8 +56,6 @@ END_CLEANUP_FLAG = "END CLEANUP"
 SET_VAR_FLAG = "SET_VAR"
 END_SET_VAR_FLAG = "END SET_VAR"
 
-<<<<<<< HEAD
-=======
 # Session variables every case connection starts with: not ready for production, useful for testing.
 DEFAULT_SESSION_VARIABLES = [
     "new_planner_optimize_timeout = 10000",
@@ -122,7 +122,6 @@ def check_multi_fe_case(file, name, tags, statements):
                                  "it 'follower' so that its reads are not forwarded to the leader: %s"
                                  % (name, file, FOLLOWER_QUERY_FORWARD_MODE, stmt.strip()))
 
->>>>>>> 24d103b ([Tool] SQL-tester: keep other_fe: reads on the other FE, run them on a one-FE cluster (#86684))
 
 def close_conn(conn, conn_type):
     log.info(f"Try to close {conn_type} connection...")

@@ -301,6 +301,9 @@ public class TableProperty implements Writable, GsonPostProcessable {
 
     private boolean enableLoadProfile = false;
 
+    // Not serialized: rebuilt from the raw map, see gsonPostProcess().
+    private boolean enableTabletWriteLog = false;
+
     // Per-table override for OlapTableSink.getOpenPartitions().
     // INVALID (default) means use the partition-type aware default plus global Config fallback.
     // 0 opens all partitions; positive N opens the latest N partitions.
@@ -446,6 +449,7 @@ public class TableProperty implements Writable, GsonPostProcessable {
         this.enableStatisticCollectOnFirstLoad = other.enableStatisticCollectOnFirstLoad;
         this.enableStatisticCollectOnFirstLoadSet = other.enableStatisticCollectOnFirstLoadSet;
         this.enableStatisticAutoCollect = other.enableStatisticAutoCollect;
+        this.enableTabletWriteLog = other.enableTabletWriteLog;
         this.tableQueryTimeout = other.tableQueryTimeout;
         this.cloudNativeFastSchemaEvolutionV2 = other.cloudNativeFastSchemaEvolutionV2;
     }
@@ -540,6 +544,7 @@ public class TableProperty implements Writable, GsonPostProcessable {
                 buildDataCacheEnable();
                 buildLoadInitialOpenPartitionNumber();
                 buildTabletReshardTargetSize();
+                buildEnableTabletWriteLog();
                 break;
             case OperationType.OP_MODIFY_TABLE_CONSTRAINT_PROPERTY:
                 buildConstraint();
@@ -1340,6 +1345,10 @@ public class TableProperty implements Writable, GsonPostProcessable {
         return enableStatisticAutoCollect;
     }
 
+    public boolean enableTabletWriteLog() {
+        return enableTabletWriteLog;
+    }
+
     public boolean isSetEnableStatisticCollectOnFirstLoad() {
         // Older versions persisted "false" only when the user explicitly disabled this table property,
         // but also wrote the default "true" on table creation. Preserve explicit false while avoiding
@@ -1505,6 +1514,12 @@ public class TableProperty implements Writable, GsonPostProcessable {
         return this;
     }
 
+    public TableProperty buildEnableTabletWriteLog() {
+        enableTabletWriteLog = Boolean.parseBoolean(
+                properties.getOrDefault(PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG, "false"));
+        return this;
+    }
+
     public TableProperty buildEnableStatisticAutoCollect() {
         enableStatisticAutoCollect = Boolean.parseBoolean(
                 properties.getOrDefault(PropertyAnalyzer.PROPERTIES_ENABLE_STATISTIC_AUTO_COLLECT, "true"));
@@ -1601,6 +1616,9 @@ public class TableProperty implements Writable, GsonPostProcessable {
         // map entry but drops unknown fields, so a serialized value would be lost on roll-forward while the map
         // still lists the property. Rebuilding also drops the empty value an older FE stores when it replays a clear.
         buildTabletReshardTargetSize();
+        // Rebuilt from the raw map rather than serialized, for the reason buildEnableStatisticAutoCollect() is: an
+        // older FE that checkpoints after a rollback keeps the map entry but drops unknown fields.
+        buildEnableTabletWriteLog();
         // NOTE: new properties should not be built here, just add SerializedName to the field.
     }
 }

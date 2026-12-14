@@ -152,8 +152,6 @@ hello
 function: wait_load_finish("label")
 ```
 
-<<<<<<< HEAD
-=======
 ### Reads on Another FE
 
 ```sql
@@ -179,7 +177,6 @@ If either answer is yes, add a `@multi_fe` case for the cross-FE part. If both a
 
 Keep the one-FE checks in ordinary cases even when you add a `@multi_fe` case. The PR pipeline deploys a second FE only for a PR labeled `multi-fe`; without the label `@multi_fe` cases run on one FE and check nothing across FEs.
 
->>>>>>> 24d103b ([Tool] SQL-tester: keep other_fe: reads on the other FE, run them on a one-FE cluster (#86684))
 ### Cluster Mode Tags
 
 ```sql

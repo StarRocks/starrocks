@@ -80,6 +80,11 @@ public:
     // itself. The parallel compaction manager consults this to decide how to deliver the merged log.
     bool skip_write_txnlog() const;
 
+    // The table's enable_tablet_write_log property carried by the originating FE request. Taken from the
+    // request when it arrives, so that the parallel subtasks, which hold this callback but not the request,
+    // can ask for it.
+    bool enable_tablet_write_log() const { return _enable_tablet_write_log; }
+
     void set_last_check_time(int64_t now) {
         std::lock_guard l(_txn_valid_check_mutex);
         _last_check_time = now;
@@ -107,6 +112,7 @@ private:
     ::google::protobuf::Closure* _done;
     Status _status;
     int64_t _timeout_deadline_ms;
+    bool _enable_tablet_write_log = false;
     // compaction's last check time in second, initialized when first put into task queue,
     // used to help check whether it's valid periodically, task's in queue time is considered
     int64_t _last_check_time{INT64_MAX};

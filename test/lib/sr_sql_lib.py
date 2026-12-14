@@ -244,6 +244,8 @@ class StarrocksSQLApiLib(object):
         self.data_path = common_data_path
         self.db = list()
         self.resource = list()
+        # The case's CLEANUP statements with this run's uuids, set by _init_data; empty until then.
+        self.case_cleanup = list()
         self.arrow_sql_lib = ArrowSqlLib()
         # The alter statement each thread last ran, see _remember_alter.
         self._last_alter_local = threading.local()
@@ -254,13 +256,10 @@ class StarrocksSQLApiLib(object):
         self.trino_lib = TrinoLib()
         self.spark_lib = SparkLib()
         self.hive_lib = HiveLib()
-<<<<<<< HEAD
-=======
         # The connection other_fe: statements run on, opened by connect_other_fe.
         self.other_fe_lib = None
         self.other_fe_endpoint = None
         self._other_fe_session = None
->>>>>>> 24d103b ([Tool] SQL-tester: keep other_fe: reads on the other FE, run them on a one-FE cluster (#86684))
         self.be_num = 0
         self.mysql_host = ""
         self.mysql_port = ""
@@ -723,8 +722,6 @@ class StarrocksSQLApiLib(object):
     def close_hive(self):
         self.hive_lib.close()
 
-<<<<<<< HEAD
-=======
     # ------------------------------------------------------------------
     # other_fe: run a statement on another FE of the cluster
     # ------------------------------------------------------------------
@@ -919,7 +916,6 @@ class StarrocksSQLApiLib(object):
         if re.match(r"\s*(use\s|set\s+catalog\b)", statement, re.IGNORECASE):
             self._other_fe_session = None
 
->>>>>>> 24d103b ([Tool] SQL-tester: keep other_fe: reads on the other FE, run them on a one-FE cluster (#86684))
     def create_database(self, database_name, tolerate_exist=False):
         """
         create starrocks database if tolerate exist
@@ -994,7 +990,7 @@ class StarrocksSQLApiLib(object):
 
     def create_paimon_ddl_catalog(self, catalog_name, warehouse_id, catalog_type="filesystem"):
         """Create an isolated Paimon catalog; catalogs in one case share the warehouse."""
-        # CLEANUP runs outside the normal statement UUID substitution.
+        # For CLEANUP blocks that name the warehouse as ${paimon_ddl_warehouse_id}.
         self.paimon_ddl_warehouse_id = warehouse_id
         properties = {"type": "paimon", "paimon.catalog.type": catalog_type}
         if catalog_type == "hive":
@@ -1175,10 +1171,16 @@ class StarrocksSQLApiLib(object):
             file_path_list.append(os.path.join(data_path, file_name))
         return file_path_list
 
-    def execute_sql(self, sql, ori=False, conn=None):
-        """execute query"""
+    def execute_sql(self, sql, ori=False, conn=None, lib: BaseConnectionLib = None):
+        """execute query
+
+        `conn` is a raw connection wrapped in the case's protocol; `lib` is a connection lib used as is
+        (other_fe: always talks MySQL, even in an Arrow Flight case).
+        """
         try:
-            if conn is None:
+            if lib is not None:
+                conn: BaseConnectionLib = lib
+            elif conn is None:
                 conn: BaseConnectionLib = self.mysql_lib
             else:
                 conn: BaseConnectionLib = self.mysql_lib.wrapper(conn)
@@ -1672,6 +1674,31 @@ class StarrocksSQLApiLib(object):
             # pretreatment actual res
             actual_res, actual_res_log = self.pretreatment_res(actual_res)
 
+        elif statement.startswith(OTHER_FE_FLAG):
+            # The other FE's connection is per case, threads cannot share it.
+            tools.assert_is_none(conn, "other_fe: is not supported inside CONCURRENCY")
+            statement = statement[len(OTHER_FE_FLAG) :]
+            if statement.startswith(ORDER_FLAG):
+                order = True
+                statement = statement[len(ORDER_FLAG) :]
+            elif statement.startswith(UNORDERED_FLAG):
+                unordered = True
+                statement = statement[len(UNORDERED_FLAG) :]
+
+            # analyse var set
+            var, statement = self.analyse_var(statement, thread_key=var_key)
+            self_print("[OTHER_FE]: %s" % statement)
+            log.info("[%s] OTHER_FE: %s" % (sql_id, statement))
+            actual_res = self.other_fe_execute_sql(statement)
+
+            if record_mode:
+                self.treatment_record_res(statement, actual_res, res_container, sort_rows=unordered)
+
+            actual_res = actual_res["result"] if actual_res["status"] else "E: %s" % str(actual_res["msg"])
+
+            # pretreatment actual res
+            actual_res, actual_res_log = self.pretreatment_res(actual_res)
+
         # execute command in files
         elif statement.startswith(SHELL_FLAG):
             statement = statement[len(SHELL_FLAG) :]
@@ -1724,6 +1751,8 @@ class StarrocksSQLApiLib(object):
                 self._remember_alter((statement, conn, alter_key))
 
             actual_res = self.execute_sql(statement, conn=conn)
+            if conn is None:
+                self.other_fe_session_changed(statement)
             self_print(statement)
 
             if record_mode:
@@ -2070,8 +2099,6 @@ class StarrocksSQLApiLib(object):
     def save_r_into_file(self, part=False):
         """save r into file from db"""
         self.connect_starrocks()
-<<<<<<< HEAD
-=======
         exists = self.execute_sql("show databases like '%s'" % T_R_DB, True)
         if exists["status"] and not exists["result"]:
             # The first saved case creates the db: none was saved when every case was skipped.
@@ -2079,7 +2106,6 @@ class StarrocksSQLApiLib(object):
             self_print("No case result was recorded, R files are left unchanged", ColorEnum.YELLOW)
             self.close_starrocks()
             return
->>>>>>> 24d103b ([Tool] SQL-tester: keep other_fe: reads on the other FE, run them on a one-FE cluster (#86684))
         use_res = self.use_database(T_R_DB)
         tools.assert_true(use_res["status"], "use db: [%s] error" % T_R_DB)
 
