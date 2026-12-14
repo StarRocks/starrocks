@@ -27,6 +27,7 @@
 #include "storage/lake/tablet.h"
 #include "storage/lake/tablet_reshard_helper.h"
 #include "storage/lake/tablet_writer.h"
+#include "storage/rowset/segment.h"
 
 namespace starrocks::lake {
 
@@ -142,6 +143,20 @@ int32_t CompactionTask::chunk_size_with_held_segments(int64_t held_segments_byte
         retained_segments_bytes += rowset->held_segments_bytes();
     }
     return chunk_size_for_resident_segments(retained_segments_bytes);
+}
+
+int64_t CompactionTask::num_rows_for_chunk_size(const Rowset& rowset, const std::vector<SegmentPtr>& segments) {
+    if (!rowset.is_segment_range_mode()) {
+        return rowset.num_rows();
+    }
+    int64_t num_rows = 0;
+    for (const auto& segment : segments) {
+        // A lost segment (experimental_lake_ignore_lost_segment) is a null slot, which adds no footprint either.
+        if (segment != nullptr) {
+            num_rows += segment->num_rows();
+        }
+    }
+    return num_rows;
 }
 
 Status CompactionTask::execute_index_major_compaction(TxnLogPB* txn_log) {
