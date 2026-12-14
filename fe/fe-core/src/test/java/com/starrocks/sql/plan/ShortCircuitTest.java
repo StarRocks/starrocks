@@ -127,11 +127,8 @@ public class ShortCircuitTest extends PlanTestBase {
     @Test
     public void testShortCircuitKeepsDatetimeKeysThatDifferBelowDoublePrecision() throws Exception {
         // A DATETIME key column stores microseconds, and two values a microsecond apart are two
-        // rows. The dedup above must not merge them: LiteralExpr.equals goes through
-        // DateLiteral.compareLiteral, which compares getDoubleValue(), and at the 10^13 magnitude
-        // of yyyyMMddHHmmss a double's ulp is about 0.004 -- so every sub-millisecond difference,
-        // and most differences up to a few milliseconds, compares equal. Merging them would drop a
-        // key tuple and silently lose a row, which is worse than the duplicate this dedup fixes.
+        // rows. The dedup above must not merge them: merging would drop a key tuple and silently
+        // lose a row, which is worse than the duplicate this dedup fixes.
         starRocksAssert.withTable("CREATE TABLE `tprimary_dt` (\n" +
                 "  `pk1` datetime NOT NULL COMMENT \"\",\n" +
                 "  `v1` int NOT NULL\n" +
@@ -146,7 +143,7 @@ public class ShortCircuitTest extends PlanTestBase {
         try {
             assertKeyTupleCount("select * from tprimary_dt where pk1 in " +
                     "('2025-01-01 00:00:00.000001', '2025-01-01 00:00:00.000002')", 2);
-            // a millisecond apart is still inside one ulp
+            // and so are two values a millisecond apart
             assertKeyTupleCount("select * from tprimary_dt where pk1 in " +
                     "('2025-01-01 00:00:00.001000', '2025-01-01 00:00:00.002000')", 2);
             // the same instant written twice is still one key
