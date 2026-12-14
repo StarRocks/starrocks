@@ -19,13 +19,16 @@
 #include "column/geo_column.h"
 #include "column/nullable_column.h"
 #include "common/config_rowset_fwd.h"
+#include "exprs/cast_expr.h"
 #include "gtest/gtest.h"
 #include "storage/rowset/column_iterator.h"
 #include "storage/tablet_schema.h"
 #include "storage/types.h"
 #include "storage_primitive/column_or_predicate.h"
 #include "storage_primitive/column_predicate_factory.h"
+#include "types/decimalv3.h"
 #include "types/geo_type_info.h"
+#include "types/json_value.h"
 #include "types/type_descriptor.h"
 
 namespace starrocks {
@@ -729,4 +732,215 @@ TEST_F(DefaultValueColumnIteratorTest, char_default_value_keeps_declared_padding
     }
 }
 
+<<<<<<< HEAD
+=======
+// A NOT NULL column with a default value: the destination is not nullable.
+TEST_F(DefaultValueColumnIteratorTest, offsets_only_array_not_null_default) {
+    auto path = make_path(TAccessPathType::type::OFFSET);
+    DefaultValueColumnIterator iter(true, R"(["x"])", false, array_varchar_type_info(), 24, 10, path.get());
+    ASSERT_TRUE(iter.init(ColumnIteratorOptions()).ok());
+
+    MutableColumnPtr column = ColumnHelper::create_column(kArrayVarchar, false);
+    size_t n = 4;
+    ASSERT_TRUE(iter.next_batch(&n, column.get()).ok());
+
+    auto* array = down_cast<ArrayColumn*>(column.get());
+    ASSERT_EQ(4, array->size());
+    ASSERT_EQ(4, array->offsets().get_data().back());
+    ASSERT_TRUE(array->elements_column()->is_constant());
+    ASSERT_EQ(4, array->elements_column()->size());
+}
+
+// The default value of an ARRAY, MAP or STRUCT column reaches the iterator as the JSON form of the evaluated
+// default expression, in which a NULL element, MAP value or STRUCT field is a JSON null. A segment that does not
+// store the column must read it back as NULL, as a segment that stores the default value does.
+TEST_F(DefaultValueColumnIteratorTest, null_inside_complex_default_value) {
+    const TypeDescriptor array_int = TypeDescriptor::create_array_type(TYPE_INT_DESC);
+    const TypeDescriptor array_decimal =
+            TypeDescriptor::create_array_type(TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL64, 10, 2));
+    const TypeDescriptor array_boolean = TypeDescriptor::create_array_type(TYPE_BOOLEAN_DESC);
+    const TypeDescriptor array_date = TypeDescriptor::create_array_type(TYPE_DATE_DESC);
+    const TypeDescriptor array_datetime = TypeDescriptor::create_array_type(TYPE_DATETIME_DESC);
+    const TypeDescriptor array_array_int = TypeDescriptor::create_array_type(array_int);
+    const TypeDescriptor struct_int_varchar =
+            TypeDescriptor::create_struct_type({"f1", "f2"}, {TYPE_INT_DESC, TypeDescriptor::create_varchar_type(64)});
+
+    struct Case {
+        TypeDescriptor desc;
+        std::string default_value;
+        Datum expected;
+    };
+    std::vector<Case> cases = {
+            {kArrayVarchar, R"(["a", null])", Datum(DatumArray{Datum(Slice("a")), Datum()})},
+            {kArrayVarchar, "[null]", Datum(DatumArray{Datum()})},
+            {array_int, "[1, null, 3]", Datum(DatumArray{Datum(int32_t{1}), Datum(), Datum(int32_t{3})})},
+            {array_boolean, "[true, null]", Datum(DatumArray{Datum(true), Datum()})},
+            {array_decimal, R"(["1.50", null])", Datum(DatumArray{Datum(int64_t{150}), Datum()})},
+            {array_date, R"(["2024-01-02", null])", Datum(DatumArray{Datum(DateValue::create(2024, 1, 2)), Datum()})},
+            {array_datetime, R"([null, "2024-01-02 03:04:05"])",
+             Datum(DatumArray{Datum(), Datum(TimestampValue::create(2024, 1, 2, 3, 4, 5, 0))})},
+            {array_array_int, "[[1, null], null]",
+             Datum(DatumArray{Datum(DatumArray{Datum(int32_t{1}), Datum()}), Datum()})},
+            {kMapVarcharInt, R"({"a": null, "b": 2})",
+             Datum(DatumMap{{DatumKey(Slice("a")), Datum()}, {DatumKey(Slice("b")), Datum(int32_t{2})}})},
+            {struct_int_varchar, R"([null, "x"])", Datum(DatumStruct{Datum(), Datum(Slice("x"))})},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.default_value);
+        MutableColumnPtr expected = ColumnHelper::create_column(c.desc, true);
+        expected->append_datum(c.expected);
+        ASSERT_EQ(1, expected->size());
+
+        DefaultValueColumnIterator iter(true, c.default_value, true, get_type_info(c.desc), 24, 10);
+        ASSERT_TRUE(iter.init(ColumnIteratorOptions()).ok());
+        ASSERT_FALSE(iter.only_nulls());
+        MutableColumnPtr column = ColumnHelper::create_column(c.desc, true);
+        size_t n = 2;
+        ASSERT_TRUE(iter.next_batch(&n, column.get()).ok());
+        ASSERT_TRUE(iter.next_batch(SparseRange<>(2, 3), column.get()).ok());
+
+        ASSERT_EQ(3, column->size());
+        for (size_t i = 0; i < column->size(); ++i) {
+            ASSERT_FALSE(column->is_null(i));
+            ASSERT_EQ(expected->debug_item(0), column->debug_item(i));
+        }
+    }
+}
+
+// A default value whose text the column type cannot parse makes the whole default NULL.
+TEST_F(DefaultValueColumnIteratorTest, unparsable_complex_default_value_is_null) {
+    const TypeDescriptor array_int = TypeDescriptor::create_array_type(TYPE_INT_DESC);
+    const TypeDescriptor array_decimal =
+            TypeDescriptor::create_array_type(TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL64, 10, 2));
+    const TypeDescriptor map_decimal_int = TypeDescriptor::create_map_type(
+            TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL64, 10, 2), TYPE_INT_DESC);
+    for (const auto& [desc, default_value] :
+         std::vector<std::pair<TypeDescriptor, std::string>>{{array_decimal, R"(["1.50", "x"])"},
+                                                             {map_decimal_int, R"({"x": 1})"},
+                                                             {array_int, "[[1]]"},
+                                                             {array_int, R"([{"a": 1}])"}}) {
+        SCOPED_TRACE(default_value);
+        DefaultValueColumnIterator iter(true, default_value, true, get_type_info(desc), 24, 10);
+        ASSERT_TRUE(iter.init(ColumnIteratorOptions()).ok());
+        ASSERT_TRUE(iter.only_nulls());
+        MutableColumnPtr column = ColumnHelper::create_column(desc, true);
+        size_t n = 2;
+        ASSERT_TRUE(iter.next_batch(&n, column.get()).ok());
+        ASSERT_EQ(2, column->size());
+        ASSERT_TRUE(column->is_null(0));
+        ASSERT_TRUE(column->is_null(1));
+    }
+}
+
+namespace {
+
+// Encodes |value| as the default value of a column of type |desc| is stored, with cast_type_to_json_str on a
+// one-row column, then reads it back from a segment that lacks the column. The value read must be |value|.
+void expect_default_round_trip(const TypeDescriptor& desc, const Datum& value) {
+    MutableColumnPtr mutable_original = ColumnHelper::create_column(desc, true);
+    mutable_original->append_datum(value);
+    ColumnPtr original = std::move(mutable_original);
+    auto json_or = cast_type_to_json_str(original, 0, true);
+    ASSERT_TRUE(json_or.ok()) << json_or.status();
+    SCOPED_TRACE(json_or.value());
+
+    DefaultValueColumnIterator iter(true, json_or.value(), true, get_type_info(desc), 24, 10);
+    ASSERT_TRUE(iter.init(ColumnIteratorOptions()).ok());
+    ASSERT_FALSE(iter.only_nulls());
+    MutableColumnPtr column = ColumnHelper::create_column(desc, true);
+    size_t n = 2;
+    ASSERT_TRUE(iter.next_batch(&n, column.get()).ok());
+    ASSERT_EQ(2, column->size());
+    for (size_t i = 0; i < column->size(); ++i) {
+        ASSERT_EQ(original->debug_item(0), column->debug_item(i));
+    }
+}
+
+} // namespace
+
+// Every scalar type a complex default value can hold reads back as the value cast_type_to_json_str wrote.
+TEST_F(DefaultValueColumnIteratorTest, complex_default_value_round_trip) {
+    auto array_of_type = [](const TypeDescriptor& element) { return TypeDescriptor::create_array_type(element); };
+    auto array_datum = [](std::vector<Datum> elements) { return Datum(DatumArray(std::move(elements))); };
+    const TypeDescriptor largeint(TYPE_LARGEINT);
+    const TypeDescriptor json(TYPE_JSON);
+    const TypeDescriptor decimal32 = TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 9, 9);
+    const TypeDescriptor decimal64 = TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL64, 18, 4);
+    const TypeDescriptor decimal128 = TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL128, 38, 0);
+    const TypeDescriptor decimal256 = TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL256, 76, 20);
+    const DateValue date = DateValue::create(2024, 1, 2);
+    const int128_t int128_max = std::numeric_limits<int128_t>::max();
+    const int128_t int128_min = std::numeric_limits<int128_t>::min();
+    const int128_t decimal128_max = get_scale_factor<int128_t>(38) - 1;
+    const int256_t decimal256_max = get_scale_factor<int256_t>(76) - int256_t(1);
+    JsonValue json_value = JsonValue::parse(R"({"a": [1, "x"]})").value();
+
+    struct Case {
+        TypeDescriptor desc;
+        Datum value;
+    };
+    std::vector<Case> cases = {
+            {array_of_type(TYPE_BOOLEAN_DESC), array_datum({Datum(true), Datum(false), Datum()})},
+            {array_of_type(TYPE_TINYINT_DESC), array_datum({Datum(int8_t{-128}), Datum(int8_t{127})})},
+            {array_of_type(TYPE_SMALLINT_DESC), array_datum({Datum(int16_t{-32768}), Datum(int16_t{32767})})},
+            {array_of_type(TYPE_INT_DESC),
+             array_datum({Datum(std::numeric_limits<int32_t>::min()), Datum(std::numeric_limits<int32_t>::max())})},
+            {array_of_type(TYPE_BIGINT_DESC),
+             array_datum({Datum(std::numeric_limits<int64_t>::min()), Datum(std::numeric_limits<int64_t>::max())})},
+            {array_of_type(largeint), array_datum({Datum(int128_min), Datum(int128_max), Datum(int128_t{0})})},
+            {array_of_type(TYPE_FLOAT_DESC),
+             array_datum({Datum(1.5f), Datum(-3.25e-20f), Datum(std::numeric_limits<float>::max())})},
+            {array_of_type(TYPE_DOUBLE_DESC),
+             array_datum({Datum(1e300), Datum(-2.5e-300), Datum(0.1), Datum(std::numeric_limits<double>::max())})},
+            {array_of_type(decimal32), array_datum({Datum(int32_t{999999999}), Datum(int32_t{-999999999})})},
+            {array_of_type(decimal64),
+             array_datum({Datum(int64_t{999999999999999999}), Datum(int64_t{-999999999999999999})})},
+            {array_of_type(decimal128), array_datum({Datum(decimal128_max), Datum(int128_t{-decimal128_max})})},
+            {array_of_type(decimal256), array_datum({Datum(decimal256_max), Datum(int256_t{-decimal256_max})})},
+            {array_of_type(TYPE_DATE_DESC),
+             array_datum({Datum(DateValue::create(1, 1, 1)), Datum(DateValue::create(9999, 12, 31))})},
+            {array_of_type(TYPE_DATETIME_DESC), array_datum({Datum(TimestampValue::create(2024, 1, 2, 3, 4, 5, 123456)),
+                                                             Datum(TimestampValue::create(2024, 1, 2, 3, 4, 5, 0))})},
+            {array_of_type(TypeDescriptor::create_char_type(10)), array_datum({Datum(Slice("ab")), Datum()})},
+            {array_of_type(TypeDescriptor::create_varchar_type(64)),
+             array_datum({Datum(Slice("")), Datum(Slice("a\"b\\c")), Datum(Slice("\xe4\xb8\xad"))})},
+            {array_of_type(json), array_datum({Datum(&json_value)})},
+            {array_of_type(array_of_type(TYPE_DATE_DESC)),
+             array_datum({array_datum({Datum(date), Datum()}), Datum(), array_datum({})})},
+            {TypeDescriptor::create_map_type(TYPE_INT_DESC, TypeDescriptor::create_varchar_type(64)),
+             Datum(DatumMap{{DatumKey(int32_t{-2}), Datum()}, {DatumKey(int32_t{1}), Datum(Slice("a"))}})},
+            {TypeDescriptor::create_map_type(TYPE_DATE_DESC, TYPE_INT_DESC),
+             Datum(DatumMap{{DatumKey(date.julian()), Datum(int32_t{1})}})},
+            {TypeDescriptor::create_map_type(largeint, TYPE_INT_DESC),
+             Datum(DatumMap{{DatumKey(int128_min), Datum(int32_t{1})}})},
+            {TypeDescriptor::create_map_type(decimal64, TYPE_INT_DESC),
+             Datum(DatumMap{{DatumKey(int64_t{-12345}), Datum(int32_t{1})}})},
+            {TypeDescriptor::create_map_type(TypeDescriptor::create_varchar_type(64), array_of_type(TYPE_INT_DESC)),
+             Datum(DatumMap{{DatumKey(Slice("a")), Datum()}, {DatumKey(Slice("b")), array_datum({Datum()})}})},
+            {TypeDescriptor::create_struct_type(
+                     {"a", "b", "c"}, {TYPE_INT_DESC, TYPE_DATE_DESC, TypeDescriptor::create_varchar_type(64)}),
+             Datum(DatumStruct{Datum(int32_t{1}), Datum(), Datum(Slice("x"))})},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.desc.debug_string());
+        expect_default_round_trip(c.desc, c.value);
+    }
+}
+
+// Reading only the offsets of an ARRAY default value with a NULL element counts the NULL element.
+TEST_F(DefaultValueColumnIteratorTest, offsets_only_array_default_with_null_element) {
+    auto path = make_path(TAccessPathType::type::OFFSET);
+    DefaultValueColumnIterator iter(true, R"(["a", null])", true, array_varchar_type_info(), 24, 10, path.get());
+    ASSERT_TRUE(iter.init(ColumnIteratorOptions()).ok());
+
+    MutableColumnPtr column = ColumnHelper::create_column(kArrayVarchar, true);
+    size_t n = 3;
+    ASSERT_TRUE(iter.next_batch(&n, column.get()).ok());
+
+    ASSERT_EQ(3, column->size());
+    ASSERT_FALSE(column->has_null());
+    ASSERT_EQ(6, array_of(column.get())->offsets().get_data().back());
+}
+
+>>>>>>> b48c1fb4925... [BugFix][RB-2371] Decode complex default values with datum_from_string so NULL and DATE/DATETIME leaves read back (#72873)
 } // namespace starrocks
