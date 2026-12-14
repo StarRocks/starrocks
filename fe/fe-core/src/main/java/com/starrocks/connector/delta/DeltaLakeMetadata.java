@@ -349,8 +349,8 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
     private FileCount countFiles(DeltaLakeTable table, Map<ColumnRefOperator, Column> columns,
                                  List<ScalarOperator> partitionAccepted, List<ScalarOperator> dataAccepted,
                                  boolean columnStatistics, ScanStatsDeadline deadline) {
-        DeltaScanContext context = DeltaScanContext.of(table);
-        Metadata metadata = context.metadata();
+        Metadata metadata = table.getDeltaMetadata();
+        DeltaLakeEngine engine = (DeltaLakeEngine) table.getDeltaEngine();
         StructType schema = metadata.getSchema();
         Set<String> partitionColumns = metadata.getPartitionColNames();
         List<String> fieldNames = columns.values().stream().map(Column::getName).collect(Collectors.toList());
@@ -377,12 +377,8 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         DeltaLakeFileStats stats = null;
         // the iterator stops at the deadline itself: it may read many files before it returns one that matches
         try (CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> iterator =
-<<<<<<< HEAD
-                buildFileScanTaskIterator(table, predicate, enableCollectColumnStats, deadline, false)) {
-=======
-                ((DeltaLakeEngine) context.engine()).withFileSystemAccess(scanFiles(table, context, kernelPredicate,
+                engine.withFileSystemAccess(scanFiles(table, kernelPredicate,
                         columnStatistics || fraction != null, deadline))) {
->>>>>>> 630ca72fed2... [Enhancement][RB-1306] Count external file-level sources with the conjuncts they accept (#73885)
             while (iterator.hasNext()) {
                 Pair<FileScanTask, DeltaLakeAddFileStatsSerDe> pair = iterator.next();
                 double share = 1;
@@ -426,35 +422,23 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         }
     }
 
-<<<<<<< HEAD
     CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> buildFileScanTaskIterator(
             Table table, ScalarOperator operator, boolean enableCollectColumnStats) {
         return buildFileScanTaskIterator(table, operator, enableCollectColumnStats, ScanStatsDeadline.NONE, true);
     }
 
+    // The scan's files: pruned with every conjunct the kernel predicate takes, the preimages of function predicates,
+    // and the partition conjuncts it cannot express, evaluated on each file's partition values
+    // (ExternalScanPredicates.splitPartitionResidual). The statistics count with their accepted conjuncts only
+    // (countFiles), not through this method.
     // `deadline`: checked before each batch and each file read, past it the iterator throws DeadlinePassed.
-    // `partitionExpressionResidual`: also prune with the partition expressions the kernel predicate cannot express
-    // (ExternalScanPredicates.splitPartitionResidual). The scan does; the statistics do not, so their row count still
-    // includes those rows, which the optimizer then estimates the conjuncts over (appliedConjuncts).
+    // `partitionExpressionResidual`: also prune with the partition expressions the kernel predicate cannot express.
     private CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> buildFileScanTaskIterator(
             Table table, ScalarOperator operator, boolean enableCollectColumnStats, ScanStatsDeadline deadline,
             boolean partitionExpressionResidual) {
         DeltaLakeTable deltaLakeTable = (DeltaLakeTable) table;
         Metadata metadata = deltaLakeTable.getDeltaMetadata();
         DeltaLakeEngine engine = (DeltaLakeEngine) deltaLakeTable.getDeltaEngine();
-        SnapshotImpl snapshot = (SnapshotImpl) deltaLakeTable.getDeltaSnapshot();
-=======
-    // With the snapshot and engine passed explicitly, for a connector whose engine is not reachable through the Table.
-    // The scan's files: pruned with every conjunct the kernel predicate takes, the preimages of function predicates,
-    // and the partition conjuncts it cannot express, evaluated on each file's partition values
-    // (ExternalScanPredicates.splitPartitionResidual). The statistics count with their accepted conjuncts only
-    // (collectFileStats).
-    protected CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> buildFileScanTaskIterator(
-            Table table, DeltaScanContext context, ScalarOperator operator, boolean enableCollectColumnStats) {
-        DeltaLakeTable deltaLakeTable = (DeltaLakeTable) table;
-        Metadata metadata = context.metadata();
-        DeltaLakeEngine engine = (DeltaLakeEngine) context.engine();
->>>>>>> 630ca72fed2... [Enhancement][RB-1306] Count external file-level sources with the conjuncts they accept (#73885)
 
         StructType schema = metadata.getSchema();
         Set<String> partitionColumns = metadata.getPartitionColNames();
@@ -472,7 +456,7 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         ExternalScanPredicates.PartitionResidual residual = ExternalScanPredicates.splitPartitionResidual(
                 ExternalScanPredicates.Connector.DELTA_LAKE, scalarOperators,
                 identityStringPartitionColumns(deltaLakeTable, partitionColumns),
-                identityPartitionColumns(deltaLakeTable, partitionColumns),
+                partitionExpressionResidual ? identityPartitionColumns(deltaLakeTable, partitionColumns) : Set.of(),
                 conjunct -> converter.canConvert(conjunct, deltaLakeContext));
         List<ScalarOperator> pushable = residual.pushable;
         // column predicates implied by function predicates (year(c) = 2024 -> c >= ... and c < ...), so the kernel
@@ -485,7 +469,7 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         Predicate deltaLakePredicate = converter.convert(pushable, deltaLakeContext);
 
         CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> baseIterator =
-                scanFiles(table, context, deltaLakePredicate, enableCollectColumnStats, ScanStatsDeadline.NONE);
+                scanFiles(table, deltaLakePredicate, enableCollectColumnStats, deadline);
 
         if (residual.residual.isEmpty()) {
             return engine.withFileSystemAccess(baseIterator);
@@ -546,20 +530,15 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
     // `needStats`. `deadline`: checked before each batch and each file read, past it the iterator throws
     // DeadlinePassed. The caller wraps it with the engine's file system access.
     private CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> scanFiles(
-            Table table, DeltaScanContext context, Predicate deltaLakePredicate, boolean needStats,
-            ScanStatsDeadline deadline) {
-        Metadata metadata = context.metadata();
-        DeltaLakeEngine engine = (DeltaLakeEngine) context.engine();
-        SnapshotImpl snapshot = context.snapshot();
+            Table table, Predicate deltaLakePredicate, boolean needStats, ScanStatsDeadline deadline) {
+        DeltaLakeTable deltaLakeTable = (DeltaLakeTable) table;
+        Metadata metadata = deltaLakeTable.getDeltaMetadata();
+        DeltaLakeEngine engine = (DeltaLakeEngine) deltaLakeTable.getDeltaEngine();
+        SnapshotImpl snapshot = (SnapshotImpl) deltaLakeTable.getDeltaSnapshot();
         ScanBuilderImpl scanBuilder = (ScanBuilderImpl) snapshot.getScanBuilder();
         ScanImpl scan = (ScanImpl) scanBuilder.withFilter(deltaLakePredicate).build();
-<<<<<<< HEAD
         long estimateRowSize = table.getColumns().stream().mapToInt(column -> column.getType().getTypeSize()).sum();
-        CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> baseIterator = new CloseableIterator<>() {
-=======
-        long estimateRowSize = estimateRowSize(table, context);
         return new CloseableIterator<>() {
->>>>>>> 630ca72fed2... [Enhancement][RB-1306] Count external file-level sources with the conjuncts they accept (#73885)
             CloseableIterator<FilteredColumnarBatch> scanFilesAsBatches;
             CloseableIterator<Row> scanFileRows;
             ScanFileUtils.RowContext rowContext;
