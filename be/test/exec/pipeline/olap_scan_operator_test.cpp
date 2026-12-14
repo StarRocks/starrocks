@@ -15,29 +15,21 @@
 #include "exec/pipeline/scan/olap_scan_operator.h"
 
 #include "exec/olap_scan_node.h"
-<<<<<<< HEAD
 #include "exec/pipeline/fragment_context.h"
-#include "exec/pipeline/scan/olap_chunk_source.h"
-#include "exec/pipeline/scan/olap_scan_prepare_operator.h"
-=======
 #include "exec/pipeline/query_context.h"
+#include "exec/pipeline/runtime_filter_types.h"
 #include "exec/pipeline/scan/chunk_source.h"
+#include "exec/pipeline/scan/morsel.h"
 #include "exec/pipeline/scan/olap_chunk_source.h"
 #include "exec/pipeline/scan/olap_scan_prepare_operator.h"
-#include "exec_primitive/pipeline/runtime_filter_hub.h"
-#include "exec_primitive/pipeline/scan/scan_morsel.h"
 #include "exprs/column_ref.h"
 #include "exprs/expr_context.h"
 #include "exprs/in_const_predicate.hpp"
->>>>>>> 9934228 ([BugFix] Apply heavy-slot runtime IN filters after scan heavy expressions are materialized (#86688))
 #include "gtest/gtest.h"
 #include "runtime/descriptors.h"
 #include "storage/tablet_schema_helper.h"
-<<<<<<< HEAD
-#include "util/table_metrics.h"
-=======
 #include "testutil/column_test_helper.h"
->>>>>>> 9934228 ([BugFix] Apply heavy-slot runtime IN filters after scan heavy expressions are materialized (#86688))
+#include "util/table_metrics.h"
 
 namespace starrocks::pipeline {
 

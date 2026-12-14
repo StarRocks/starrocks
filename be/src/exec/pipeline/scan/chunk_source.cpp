@@ -16,16 +16,13 @@
 
 #include "column/column_helper.h"
 #include "column/nullable_column.h"
+#include "exec/exec_node.h"
 #include "exec/pipeline/scan/balanced_chunk_buffer.h"
 #include "exec/pipeline/scan/scan_operator.h"
 #include "exec/scan_node.h"
-<<<<<<< HEAD
 #include "exec/workgroup/scan_task_queue.h"
 #include "exec/workgroup/work_group.h"
-=======
-#include "exprs/chunk_predicate_evaluator.h"
 #include "gutil/casts.h"
->>>>>>> 9934228 ([BugFix] Apply heavy-slot runtime IN filters after scan heavy expressions are materialized (#86688))
 #include "runtime/runtime_state.h"
 #include "util/failpoint/fail_point.h"
 
@@ -127,8 +124,7 @@ Status ChunkSource::buffer_next_batch_chunks_blocking(RuntimeState* state, size_
                 // storage layer can run now, on the IO thread and before the chunk takes up buffer space.
                 if (!_heavy_expr_runtime_in_filters.empty()) {
                     COUNTER_UPDATE(_heavy_expr_rf_input_rows, chunk->num_rows());
-                    RETURN_IF_ERROR(
-                            ChunkPredicateEvaluator::eval_conjuncts(_heavy_expr_runtime_in_filters, chunk.get()));
+                    RETURN_IF_ERROR(ExecNode::eval_conjuncts(_heavy_expr_runtime_in_filters, chunk.get()));
                     COUNTER_UPDATE(_heavy_expr_rf_output_rows, chunk->num_rows());
                 }
             }
