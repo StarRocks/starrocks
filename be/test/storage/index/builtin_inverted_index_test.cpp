@@ -34,6 +34,7 @@
 #include "storage/index/inverted/inverted_index_common.h"
 #include "storage/index/inverted/inverted_index_option.h"
 #include "storage/rowset/bitmap_index_reader.h"
+#include "storage/rowset/options.h"
 #include "storage/tablet_index.h"
 #include "storage/types.h"
 #include "storage_primitive/column_predicate.h"
@@ -251,6 +252,54 @@ TEST_F(BuiltinInvertedIndexTest, test_english_parser_queries) {
     }
 
     delete iter;
+}
+
+TEST_F(BuiltinInvertedIndexTest, test_prefix_bounds_between_dictionary_pages) {
+    // Fill the first page with one term so that "charge" starts the next page.
+    // Both "charg" (lower bound of charg%) and "b" (upper bound of a%) fall in the gap.
+    std::string first_term(PageBuilderOptions().data_page_size, 'a');
+    std::vector<Slice> values{Slice(first_term), Slice("charge"), Slice("charging"), Slice("order")};
+    auto index = std::make_shared<TabletIndex>();
+    index->add_index_properties(INVERTED_INDEX_PARSER_KEY, INVERTED_INDEX_PARSER_ENGLISH);
+    index->add_index_properties(INVERTED_INDEX_DICT_GRAM_NUM_KEY, "3");
+    const auto file_name = kTestDir + "/prefix_bounds";
+    ColumnMetaPB meta;
+    {
+        ASSIGN_OR_ABORT(auto file, _fs->new_writable_file(file_name));
+        std::unique_ptr<InvertedWriter> writer;
+        ASSERT_OK(BuiltinInvertedWriter::create(get_type_info(TYPE_VARCHAR), index.get(), &writer));
+        ASSERT_OK(writer->init());
+        writer->add_values(values.data(), values.size());
+        ASSERT_OK(writer->finish(file.get(), &meta));
+        ASSERT_OK(file->close());
+    }
+
+    auto builtin_meta = meta.indexes(0).builtin_inverted_index();
+    ASSERT_FALSE(builtin_meta.bitmap_index().dict_column().value_index_meta().is_root_data_page());
+    ASSIGN_OR_ABORT(auto file, _fs->new_random_access_file(file_name));
+    _opts.read_file = file.get();
+    _opts.segment_rows = values.size();
+    std::unique_ptr<InvertedReader> reader;
+    ASSERT_OK(BuiltinInvertedReader::create(index, TYPE_VARCHAR, &reader));
+    ASSERT_OK(reader->load(_opts, &builtin_meta));
+    InvertedIndexIterator* raw_iter = nullptr;
+    ASSERT_OK(reader->new_iterator(index, &raw_iter, _opts));
+    std::unique_ptr<InvertedIndexIterator> iter(raw_iter);
+
+    auto check = [&](Slice query, const roaring::Roaring& expected,
+                     InvertedIndexQueryType type = InvertedIndexQueryType::MATCH_WILDCARD_QUERY) {
+        roaring::Roaring rows;
+        ASSERT_OK(iter->read_from_inverted_index("c0", &query, type, &rows));
+        EXPECT_EQ(expected, rows) << query.to_string();
+    };
+    check("charg%", roaring::Roaring::bitmapOf(2, 1, 2));
+    check("charg%%", roaring::Roaring::bitmapOf(2, 1, 2));
+    check("charg", {}, InvertedIndexQueryType::EQUAL_QUERY);
+    check("charge", roaring::Roaring::bitmapOf(1, 1), InvertedIndexQueryType::EQUAL_QUERY);
+    check("a%", roaring::Roaring::bitmapOf(1, 0));
+    check("b%", {});
+    check("ord%", roaring::Roaring::bitmapOf(1, 3));
+    check("z%", {});
 }
 
 // Test MATCH_ANY and MATCH_ALL semantics for english parser, with and without wildcard tokens.

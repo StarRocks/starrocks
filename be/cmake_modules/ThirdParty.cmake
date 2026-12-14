@@ -519,6 +519,7 @@ if (${WITH_PAIMON_CPP} STREQUAL "ON")
         paimon_blob_file_format
         paimon_file_index
         paimon_global_index
+        paimon_lumina_index
         paimon_local_file_system)
     foreach(PAIMON_PLUGIN ${PAIMON_CPP_PLUGINS})
         find_library(${PAIMON_PLUGIN}_SHARED_LIBRARY NAMES ${PAIMON_PLUGIN}
