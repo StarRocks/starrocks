@@ -999,8 +999,8 @@ TEST_F(LakeDataSourceTest, could_tablet_internal_parallel_skew_gate) {
 }
 
 // With enough scan ranges to fill pipeline_dop, the skew check decides with the planner's tablet row counts and
-// reads no tablet metadata. The ranges below name a tablet version that does not exist, so a metadata read would
-// surface as LakeMetaVersionNotFound.
+// reads no tablet metadata; without them it reads the metadata. The ranges below name a tablet version that does
+// not exist, so a metadata read surfaces as LakeMetaVersionNotFound.
 TEST_F(LakeDataSourceTest, could_tablet_internal_parallel_skew_gate_uses_planner_row_counts) {
     auto saved_min_rows = config::tablet_internal_parallel_min_splitted_scan_rows;
     auto saved_cap_rows = config::lake_prepared_split_max_splitted_scan_rows;
@@ -1055,20 +1055,23 @@ TEST_F(LakeDataSourceTest, could_tablet_internal_parallel_skew_gate_uses_planner
     EXPECT_EQ(config::lake_prepared_split_max_splitted_scan_rows, splitted_scan_rows);
     EXPECT_EQ(102 / splitted_scan_rows, scan_parallelism);
 
-    // A missing or zero planner count counts as an empty tablet: next to a big tablet it still flags the skew, and
-    // with no count at all there is nothing to split.
-    for (int64_t unknown : {int64_t{-1}, int64_t{0}}) {
-        auto partial = make_ranges({100, unknown});
-        ASSIGN_OR_ABORT(auto could_partial,
-                        provider._could_tablet_internal_parallel(partial, pipeline_dop, partial.size(), mode,
-                                                                 &scan_parallelism, &splitted_scan_rows));
-        EXPECT_TRUE(could_partial);
-        auto none = make_ranges({unknown, unknown});
-        ASSIGN_OR_ABORT(auto could_none,
-                        provider._could_tablet_internal_parallel(none, pipeline_dop, none.size(), mode,
-                                                                 &scan_parallelism, &splitted_scan_rows));
-        EXPECT_FALSE(could_none);
-    }
+    // A zero planner count (FE has no statistics of the tablet yet) counts as an empty tablet: next to a big tablet it
+    // still flags the skew, and with every count zero there is nothing to split.
+    auto zero = make_ranges({100, 0});
+    ASSIGN_OR_ABORT(auto could_zero, provider._could_tablet_internal_parallel(zero, pipeline_dop, zero.size(), mode,
+                                                                              &scan_parallelism, &splitted_scan_rows));
+    EXPECT_TRUE(could_zero);
+    auto all_zero = make_ranges({0, 0});
+    ASSIGN_OR_ABORT(auto could_all_zero,
+                    provider._could_tablet_internal_parallel(all_zero, pipeline_dop, all_zero.size(), mode,
+                                                             &scan_parallelism, &splitted_scan_rows));
+    EXPECT_FALSE(could_all_zero);
+
+    // A range without a planner count: the metadata decides.
+    auto missing = make_ranges({100, -1});
+    auto could_missing = provider._could_tablet_internal_parallel(missing, pipeline_dop, missing.size(), mode,
+                                                                  &scan_parallelism, &splitted_scan_rows);
+    EXPECT_TRUE(could_missing.status().is_lake_meta_version_not_found()) << could_missing.status();
 }
 
 TEST_F(LakeDataSourceTest, get_tablet_schema) {

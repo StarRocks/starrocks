@@ -2347,18 +2347,20 @@ StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
     if (!force_split && num_total_scan_ranges >= pipeline_dop && !_enable_lake_prepared_physical_split_scan) {
         return false;
     }
-    // With the count gate met, only a skewed big tablet can justify a split. The skew check is best effort, so it
-    // uses the planner's tablet row counts and reads no tablet metadata, which here would run serially and cost one
-    // remote GET per tablet on a cold node. A planner count can lag the queried version (FE refreshes it on a first
-    // load, a range-distributed publish and the periodic tablet statistics), and a missing one counts as an empty
-    // tablet: a stale count can only miss or add the split of a big tablet, never change the rows read.
-    if (!force_split && num_total_scan_ranges >= pipeline_dop) {
+    // With the count gate met, only a skewed big tablet can justify a split. The skew check is best effort, so when
+    // the planner sent its tablet row counts it uses them and reads no tablet metadata, which here would run serially
+    // and cost one remote GET per tablet on a cold node. A planner count can lag the queried version (FE refreshes it
+    // on a first load, a range-distributed publish and the periodic tablet statistics): a stale count can only miss
+    // or add the split of a big tablet, never change the rows read. Without the counts, the metadata below decides.
+    const bool has_planner_row_counts = std::all_of(
+            scan_ranges.begin(), scan_ranges.end(),
+            [](const TScanRangeParams& range) { return range.scan_range.internal_scan_range.__isset.row_count; });
+    if (!force_split && num_total_scan_ranges >= pipeline_dop && has_planner_row_counts) {
         int64_t num_table_rows = 0;
         int64_t max_tablet_rows = 0;
         for (const auto& tablet_scan_range : scan_ranges) {
-            const auto& internal_scan_range = tablet_scan_range.scan_range.internal_scan_range;
             const int64_t tablet_rows =
-                    internal_scan_range.__isset.row_count ? std::max<int64_t>(0, internal_scan_range.row_count) : 0;
+                    std::max<int64_t>(0, tablet_scan_range.scan_range.internal_scan_range.row_count);
             num_table_rows += tablet_rows;
             max_tablet_rows = std::max(max_tablet_rows, tablet_rows);
         }
