@@ -190,9 +190,25 @@ StatusOr<int32_t> HorizontalCompactionTask::calculate_chunk_size() {
                 .fill_data_cache = false, .buffer_size = _stream_buffer_size, .fill_metadata_cache = false};
         ASSIGN_OR_RETURN(auto segments, rowset->segments(lake_io_opts));
         for (auto& segment : segments) {
+<<<<<<< HEAD
             for (size_t i = 0; i < segment->num_columns(); ++i) {
                 auto uid = _tablet_schema->column(i).unique_id();
                 const auto* column_reader = segment->column_with_uid(uid);
+=======
+            // A null placeholder slot means a segment produced no reader (e.g. a lost segment dropped by
+            // experimental_lake_ignore_lost_segment). This chunk-size estimate is position-agnostic, so
+            // just skip it whatever the cause.
+            if (segment == nullptr) {
+                LOG(WARNING) << "horizontal compaction chunk-size estimation skips a null (lost) segment, tablet: "
+                             << _tablet.id() << ", rowset: " << rowset->id();
+                continue;
+            }
+            // Walk the output schema and look each column's reader up by unique id. The segment's readers
+            // follow its rowset's own schema, so after a fast DROP COLUMN an older segment has more readers
+            // than the output schema has columns.
+            for (const auto& column : _tablet_schema->columns()) {
+                const auto* column_reader = segment->column_with_uid(column.unique_id());
+>>>>>>> dca4cd1 ([BugFix] Stop lake horizontal compaction from reading past the output schema after a fast column drop (#86962))
                 if (column_reader == nullptr) {
                     continue;
                 }
