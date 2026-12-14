@@ -270,6 +270,18 @@ struct TOlapTableSink {
     // The CN writer takes them from here instead of from its tablet metadata cache, which is empty
     // for a tablet's first write under light_weight_tablet_creation.
     37: optional Descriptors.TFlatJsonConfig flat_json_config
+
+    // Enterprise-only fields start at 300, reserve some fields for upstream StarRocks so a sync
+    // never collides on ordinals.
+    // Flexible partial update (shared-data primary key tables only): different rows of one load may
+    // update different column subsets. The plan carries a hidden "__cset__" SMALLINT slot (the per-row
+    // column-set id) immediately before the "__op" slot, so "__op" stays the last column.
+    300: optional bool flexible_partial_update
+
+    // Shared-data only: the destination table's enable_tablet_write_log property. The CN writers
+    // record their writes in be_tablet_write_log even when the CN's enable_tablet_write_log config
+    // is off.
+    302: optional bool enable_tablet_write_log
 }
 
 struct TSchemaTableSink {

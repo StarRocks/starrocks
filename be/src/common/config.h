@@ -611,6 +611,16 @@ CONF_mInt64(pk_index_parallel_compaction_task_split_threshold_bytes, "33554432")
 // Target file size for primary key index in shared-data mode.
 // Default is 64MB.
 CONF_mInt64(pk_index_target_file_size, "67108864");
+// Bloom filter bits per key of the sstables that a large shared-data primary key index compaction writes: one that
+// merges the base level, or whose inputs are at least a quarter of the tablet's index bytes. Those filesets hold most
+// keys, so their filters take most of the resident index memory. A lower value saves memory and raises the false
+// positive rate, so lookups of keys that do not exist (inserts, deletes of missing keys) read more blocks; 8 saves
+// about 18% of the filter memory. Smaller compaction outputs and memtable flushes always use 10.
+CONF_mInt32(pk_index_large_sstable_bloom_filter_bits_per_key, "10");
+// Prefix-compress the index block of new shared-data primary key index sstables (restart interval 16 instead of 1).
+// It shrinks the index block that stays in memory; a lookup of a key that is not in the sstable costs a little more.
+// Readers of every version accept both layouts.
+CONF_mBool(enable_pk_index_sstable_index_block_prefix_compression, "false");
 // Compaction score ratio for primary key index in shared-data mode.
 // E.g. if we have N fileset, the compaction score will be N * pk_index_compaction_score_ratio
 // Default is 1.5.
@@ -918,12 +928,13 @@ CONF_mBool(enable_lake_segment_metadata_filter, "true");
 
 // Once a query scan of a lake tablet has opened its segments, split or not, start filling the local cache with the
 // index pages its reads need next -- the short key index of every segment, the zone map, bloom filter and bitmap
-// index roots of the predicate columns and the ordinal index roots of the read columns -- asynchronously, without
-// waiting for them. The reads then join those fills instead of fetching one page after another. The bitmap index
-// lookups of EQ and IN predicates likewise ask for the dictionary pages of all their values at once, and then for the
-// pages of all the bitmaps they selected, before reading them. Takes effect only for queries and only while the remote
-// I/O scheduler is enabled and initialized (remote_io_scheduler_enable); otherwise, and when a file cannot be warmed,
-// the scan reads its index pages as before. Independent of lake_scan_parallel_segment_open.
+// index roots of the predicate columns, and the ordinal index roots of the read columns and the dictionary pages of
+// those whose data pages are all dictionary-encoded -- asynchronously, without waiting for them. The reads then join
+// those fills instead of fetching one page after another. The bitmap index lookups of EQ and IN predicates likewise
+// ask for the dictionary pages of all their values at once, and then for the pages of all the bitmaps they selected,
+// before reading them. Takes effect only for queries and only while the remote I/O scheduler is enabled and
+// initialized (remote_io_scheduler_enable); otherwise, and when a file cannot be warmed, the scan reads its index pages
+// as before. Independent of lake_scan_parallel_segment_open.
 CONF_mBool(lake_scan_warm_index, "true");
 
 // When a prepared-split scan's main morsel queue is momentarily empty (its seed page-pruning is still
@@ -2574,6 +2585,14 @@ CONF_mInt32(finish_publish_version_internal, "100");
 
 CONF_mBool(enable_stream_load_verbose_log, "false");
 
+// Experimental. Accept flexible partial update loads on this node: a JSON stream load with
+// partial_update_mode=flexible_row, where each row updates only the columns present in it and the
+// omitted columns keep their current value. Shared-data primary key tables only, and the FE
+// config of the same name must be enabled too. Turn it on only after every BE/CN of the cluster runs
+// a version that supports it: a node that does not understand the per-row column sets would apply
+// such a load as a plain partial update and overwrite the omitted columns with NULL.
+CONF_mBool(enable_flexible_partial_update, "false");
+
 CONF_mInt32(get_txn_status_internal_sec, "10");
 
 CONF_mBool(dump_metrics_with_bvar, "true");
@@ -2888,7 +2907,8 @@ CONF_Int32(compaction_parallel_merge_init_threads, "16");
 // this pool, so increasing the count can increase CPU and memory contention as well as IO concurrency.
 CONF_Int32(compaction_parallel_merge_init_pool_threads, "64");
 
-// Enable tablet write log tracking for write amplification analysis
+// Enable tablet write log tracking for write amplification analysis, for every table on this node. A single
+// table is tracked with its enable_tablet_write_log property, whatever this config says.
 CONF_mBool(enable_tablet_write_log, "false");
 // Maximum number of log entries to keep in memory buffer (per CN/BE)
 CONF_mInt32(tablet_write_log_buffer_size, "100000");

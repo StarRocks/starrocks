@@ -187,7 +187,6 @@ class SavedSqlGeoValidatorTest {
             analyze("ALTER TABLE " + table + " MODIFY COLUMN v " + generated);
             reject("CREATE BASELINE USING " + nested);
             reject("CREATE BASELINE ON " + nested + " USING " + query);
-            reject(PIPE + expr.replace("wkt", "col_string") + " IS NOT NULL");
             assertEquals(savedTable, sql.showCreateTable("SHOW CREATE TABLE " + table));
         }
 

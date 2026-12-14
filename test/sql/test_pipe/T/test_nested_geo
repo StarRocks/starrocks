@@ -1,0 +1,45 @@
+-- name: test_pipe_nested_geo
+
+CREATE DATABASE db_${uuid0};
+USE db_${uuid0};
+
+CREATE TABLE geo_text (id INT NOT NULL, txt VARCHAR(80))
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1');
+
+INSERT INTO FILES(
+    'path' = 'oss://${oss_bucket}/test_pipe/${uuid0}/',
+    'format' = 'parquet',
+    'single' = 'true',
+    'aws.s3.endpoint' = '${oss_endpoint}',
+    'aws.s3.access_key' = '${oss_ak}',
+    'aws.s3.secret_key' = '${oss_sk}'
+)
+SELECT CAST(1 AS INT) AS id, 'POINT (1 2)' AS wkt
+UNION ALL SELECT CAST(2 AS INT), 'POINT (3 4)';
+
+CREATE PIPE geo_pipe PROPERTIES('AUTO_INGEST'='TRUE', 'POLL_INTERVAL'='2') AS
+INSERT INTO geo_text
+SELECT id, ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1])
+FROM FILES(
+    'path' = 'oss://${oss_bucket}/test_pipe/${uuid0}/*.parquet',
+    'format' = 'parquet',
+    'aws.s3.endpoint' = '${oss_endpoint}',
+    'aws.s3.access_key' = '${oss_ak}',
+    'aws.s3.secret_key' = '${oss_sk}'
+)
+WHERE ST_AsText([ST_GeogFromText(wkt)][1]) <> 'POINT (3 4)';
+
+LOOP {
+  PROPERTY: {"interval": 1, "desc": "wait for the Parquet file to finish loading"}
+  finished=SELECT count(*) FROM information_schema.pipe_files
+    WHERE database_name = 'db_${uuid0}' AND pipe_name = 'geo_pipe' AND load_state = 'FINISHED';
+  CHECK: int(${finished}[-1][0]) == 1
+} END LOOP
+
+SELECT id, txt FROM geo_text ORDER BY id;
+SELECT pipe_name, load_state FROM information_schema.pipe_files
+WHERE database_name = 'db_${uuid0}' AND pipe_name = 'geo_pipe';
+
+DROP PIPE geo_pipe;
+DROP DATABASE db_${uuid0};
+shell: ossutil64 rm -rf oss://${oss_bucket}/test_pipe/${uuid0}/ > /dev/null

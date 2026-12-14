@@ -46,7 +46,7 @@ You can submit an asynchronous INSERT task using [SUBMIT TASK](ETL/SUBMIT_TASK.m
 | BY NAME       | To match the source and destination columns by their names. **You cannot specify both `column_name` and `BY NAME`.** If it is not specified, the destination columns are mapped one on one in sequence to the source columns, regardless of what the destination column names are.  |
 | PROPERTIES    | Properties of the INSERT job. Each property must be a key-value pair. For supported properties, see [PROPERTIES](#properties). |
 | expression    | Expression that assigns values to the column.                |
-| DEFAULT       | Assigns default value to the column.                         |
+| DEFAULT       | Assigns default value to the column. In `INSERT ... VALUES` into a native StarRocks table, `DEFAULT` inserts SQL `NULL` for a nullable column whose default is `NULL` or unspecified. |
 | query         | Query statement whose result will be loaded into the destination table. It can be any SQL statement supported by StarRocks. |
 | FILES()       | Table function [FILES()](../../sql-functions/table-functions/files.md). You can use this function to unload data into remote storage. |
 

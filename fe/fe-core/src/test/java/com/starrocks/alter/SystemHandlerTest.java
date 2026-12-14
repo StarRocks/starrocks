@@ -22,6 +22,7 @@ import com.starrocks.catalog.DiskInfo;
 import com.starrocks.catalog.FakeEditLog;
 import com.starrocks.catalog.FakeGlobalStateMgr;
 import com.starrocks.catalog.GlobalStateMgrTestUtil;
+import com.starrocks.common.Config;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ExceptionChecker;
 import com.starrocks.common.StarRocksException;
@@ -93,6 +94,22 @@ public class SystemHandlerTest {
                 () -> systemHandler.process(clauses, null, null));
         assertThat(e.getMessage(), containsString("not supported in shared-data mode"));
         assertThat(e.getMessage(), containsString("restart the current leader FE"));
+    }
+
+    @Test
+    public void testTransferLeaderRejectedWhenDisabled() {
+        boolean original = Config.enable_graceful_leader_transfer;
+        try {
+            Config.enable_graceful_leader_transfer = false;
+            for (boolean force : List.of(false, true)) {
+                TransferLeaderClause clause = new TransferLeaderClause("127.0.0.1:9010", force);
+                RuntimeException e = assertThrows(RuntimeException.class,
+                        () -> systemHandler.process(List.of(clause), null, null));
+                assertThat(e.getMessage(), containsString("enable_graceful_leader_transfer=false"));
+            }
+        } finally {
+            Config.enable_graceful_leader_transfer = original;
+        }
     }
 
     @Test

@@ -57,11 +57,13 @@ import com.starrocks.sql.parser.AstBuilder;
 import com.starrocks.sql.parser.ParsingException;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.sql.ast.KeysType;
+import com.starrocks.thrift.TBrokerScanRangeParams;
 import com.starrocks.thrift.TDescriptorTable;
 import com.starrocks.thrift.TEnvelopeType;
 import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.thrift.TFileFormatType;
 import com.starrocks.thrift.TFileType;
+import com.starrocks.thrift.TPartialUpdateMode;
 import com.starrocks.thrift.TPlanNode;
 import com.starrocks.thrift.TPrimitiveType;
 import com.starrocks.thrift.TSlotDescriptor;
@@ -227,6 +229,67 @@ public class StreamLoadScanNodeTest {
         TPlanNode planNode = new TPlanNode();
         scanNode.toThrift(planNode);
         Assertions.assertEquals(1, scanNode.getScanRangeLocations(0).size());
+    }
+
+    // Plan a JSON partial update scan of the base schema, flexible or not, the way StreamLoadPlanner does: no
+    // backend is assigned, and the request carries the load's txn id.
+    private TBrokerScanRangeParams planJsonPartialUpdateScan(boolean flexible) throws StarRocksException {
+        DescriptorTable descTbl = new DescriptorTable();
+        List<Column> columns = getBaseSchema();
+        TupleDescriptor dstDesc = descTbl.createTupleDescriptor("DstTableDesc");
+        for (Column column : columns) {
+            SlotDescriptor slot = descTbl.addSlotDescriptor(dstDesc);
+            slot.setColumn(column);
+            slot.setIsMaterialized(true);
+            slot.setIsNullable(column.isAllowNull());
+        }
+
+        TStreamLoadPutRequest request = getBaseRequest();
+        request.setTxnId(1234);
+        request.setFormatType(TFileFormatType.FORMAT_JSON);
+        request.setPartial_update(true);
+        request.setPartial_update_mode(TPartialUpdateMode.ROW_MODE);
+        if (flexible) {
+            request.setFlexible_partial_update(true);
+        }
+        StreamLoadScanNode scanNode = getStreamLoadScanNode(dstDesc, request);
+        new Expectations() {{
+            dstTable.getBaseSchema();
+            minTimes = 0;
+            result = columns;
+            dstTable.getFullSchema();
+            minTimes = 0;
+            result = columns;
+            dstTable.getColumn("k1");
+            minTimes = 0;
+            result = columns.get(0);
+            dstTable.getColumn("k2");
+            minTimes = 0;
+            result = columns.get(1);
+            dstTable.getColumn("v1");
+            minTimes = 0;
+            result = columns.get(2);
+            dstTable.getColumn("v2");
+            minTimes = 0;
+            result = columns.get(3);
+        }};
+        scanNode.init(descTbl);
+        scanNode.finalizeStats();
+        Assertions.assertEquals(1, scanNode.getScanRangeLocations(0).size());
+        return scanNode.getScanRangeLocations(0).get(0).getScan_range().getBroker_scan_range().getParams();
+    }
+
+    // A flexible scan tells the BE json scanner to fill the per-row column-set slot. With no backend assigned it
+    // also carries the load's txn id: the scanner and the tablet writers share the column-set dictionary under it.
+    @Test
+    public void testFlexiblePartialUpdateScanParams() throws StarRocksException {
+        TBrokerScanRangeParams flexibleParams = planJsonPartialUpdateScan(true);
+        Assertions.assertTrue(flexibleParams.isFlexible_partial_update());
+        Assertions.assertEquals(1234L, flexibleParams.getTxn_id());
+
+        TBrokerScanRangeParams plainParams = planJsonPartialUpdateScan(false);
+        Assertions.assertFalse(plainParams.isSetFlexible_partial_update());
+        Assertions.assertFalse(plainParams.isSetTxn_id());
     }
 
     @Test
