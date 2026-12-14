@@ -201,33 +201,27 @@ public class AggregatePushDownUtils {
         Preconditions.checkArgument(newArg0 != null, "Aggregation's arg0 is null after " +
                 "remapping, aggColRef:{}, aggCall:{}", origAggColRef, aggCall);
         if (!newAggregate.isAggregate()) {
-            int foundIndex = 0;
-            if (!newAggregate.isAggregate()) {
-                foundIndex = -1;
-                for (int i = 0; i < newAggregate.getChildren().size(); i++) {
-                    if (newAggregate.getChild(i) instanceof CallOperator) {
-                        CallOperator call = (CallOperator) newAggregate.getChild(i);
-                        if (call.isAggregate()) {
-                            foundIndex = i;
-                            realAggregate = call;
-                            break;
-                        }
-                    }
-                }
-                if (foundIndex == -1) {
-                    logMVRewrite(mvRewriteContext,
-                            "no aggregate functions found: " + newAggregate.getChildren());
-                    return false;
-                }
+            List<Integer> aggregatePath = Lists.newArrayList();
+            if (!findAggregatePath(newAggregate, aggregatePath)) {
+                logMVRewrite(mvRewriteContext, "no aggregate functions found: " + newAggregate.getChildren());
+                return false;
             }
-            realAggregate = replaceAggFuncArgument(mvRewriteContext, realAggregate, newArg0, foundIndex);
+            CallOperator projection = (CallOperator) newAggregate.clone();
+            CallOperator parent = projection;
+            for (int depth = 0; depth < aggregatePath.size() - 1; depth++) {
+                int childIndex = aggregatePath.get(depth);
+                CallOperator child = (CallOperator) parent.getChild(childIndex).clone();
+                parent.setChild(childIndex, child);
+                parent = child;
+            }
+            int aggregateIndex = aggregatePath.get(aggregatePath.size() - 1);
+            realAggregate = replaceAggFuncArgument(mvRewriteContext, (CallOperator) parent.getChild(aggregateIndex),
+                    newArg0, aggregateIndex);
             ColumnRefOperator newAggColRef = queryColumnRefFactory.create(realAggregate,
                     realAggregate.getType(), realAggregate.isNullable());
             newAggregations.put(newAggColRef, realAggregate);
-            CallOperator copyProject = (CallOperator) newAggregate.clone();
-            copyProject.setChild(foundIndex, newAggColRef);
-            // replace original projection to newProjColRef.
-            aggColRefToAggMap.put(origAggColRef, copyProject);
+            parent.setChild(aggregateIndex, newAggColRef);
+            aggColRefToAggMap.put(origAggColRef, projection);
         } else {
             realAggregate = replaceAggFuncArgument(mvRewriteContext, realAggregate, newArg0, 0);
             ColumnRefOperator newAggColRef = queryColumnRefFactory.create(realAggregate,
@@ -237,6 +231,22 @@ public class AggregatePushDownUtils {
             aggColRefToAggMap.put(origAggColRef, genRollupProject(aggCall, newAggColRef, true));
         }
         return true;
+    }
+
+    private static boolean findAggregatePath(CallOperator call, List<Integer> path) {
+        if (call.isAggregate()) {
+            return true;
+        }
+        for (int i = 0; i < call.getChildren().size(); i++) {
+            if (call.getChild(i) instanceof CallOperator child) {
+                path.add(i);
+                if (findAggregatePath(child, path)) {
+                    return true;
+                }
+                path.remove(path.size() - 1);
+            }
+        }
+        return false;
     }
 
     private static CallOperator getRollupFinalAggregate(MvRewriteContext mvRewriteContext,
