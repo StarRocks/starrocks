@@ -2743,6 +2743,16 @@ public class OlapTable extends Table {
         return tableProperty.enableLoadProfile();
     }
 
+    public boolean enableTabletWriteLog() {
+        return tableProperty != null && tableProperty.enableTabletWriteLog();
+    }
+
+    public void setEnableTabletWriteLog(boolean enable) {
+        tableProperty.modifyTableProperties(PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG,
+                Boolean.toString(enable));
+        tableProperty.buildEnableTabletWriteLog();
+    }
+
     public int getLoadInitialOpenPartitionNumber() {
         return tableProperty == null ? TableProperty.INVALID : tableProperty.getLoadInitialOpenPartitionNumber();
     }
@@ -3645,6 +3655,10 @@ public class OlapTable extends Table {
         Boolean enableLoadProfile = enableLoadProfile();
         if (enableLoadProfile) {
             properties.put(PropertyAnalyzer.PROPERTIES_ENABLE_LOAD_PROFILE, "true");
+        }
+
+        if (enableTabletWriteLog()) {
+            properties.put(PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG, "true");
         }
 
         if (isSetEnableStatisticCollectOnFirstLoad()) {

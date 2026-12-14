@@ -2918,7 +2918,8 @@ CONF_Int32(compaction_parallel_merge_init_threads, "16");
 // this pool, so increasing the count can increase CPU and memory contention as well as IO concurrency.
 CONF_Int32(compaction_parallel_merge_init_pool_threads, "64");
 
-// Enable tablet write log tracking for write amplification analysis
+// Enable tablet write log tracking for write amplification analysis, for every table on this node. A single
+// table is tracked with its enable_tablet_write_log property, whatever this config says.
 CONF_mBool(enable_tablet_write_log, "false");
 // Maximum number of log entries to keep in memory buffer (per CN/BE)
 CONF_mInt32(tablet_write_log_buffer_size, "100000");

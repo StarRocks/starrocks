@@ -304,6 +304,9 @@ void NodeChannel::_open(int64_t index_id, RefCountClosure<PTabletWriterOpenResul
         if (_parent->_has_flat_json_config) {
             request.mutable_lake_tablet_params()->mutable_flat_json_config()->CopyFrom(_parent->_flat_json_config);
         }
+        if (_parent->_enable_tablet_write_log) {
+            request.mutable_lake_tablet_params()->set_enable_tablet_write_log(true);
+        }
     }
     request.set_is_replicated_storage(_parent->_enable_replicated_storage);
     request.set_node_id(_node_id);
