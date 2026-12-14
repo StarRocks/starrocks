@@ -153,7 +153,7 @@ public class FileBasedDeltaLakeMetastoreTest {
     }
 
     @Test
-    public void testGetMetastoreTable() throws IOException {
+    public void testGetMetastoreTable() {
         MetastoreTable orders = metastore.getMetastoreTable("sales", "orders");
         Assertions.assertEquals("sales", orders.getDbName());
         Assertions.assertEquals("orders", orders.getTableName());
@@ -352,14 +352,16 @@ public class FileBasedDeltaLakeMetastoreTest {
 
     @Test
     public void testWarehouseIsRequired() {
+        HdfsEnvironment hdfsEnvironment = new HdfsEnvironment();
+        Map<String, String> noWarehouse = ImmutableMap.of("hive.metastore.type", "filesystem");
         StarRocksConnectorException e = Assertions.assertThrows(StarRocksConnectorException.class,
-                () -> new DeltaLakeInternalMgr("delta0",
-                        ImmutableMap.of("hive.metastore.type", "filesystem"), new HdfsEnvironment()));
+                () -> new DeltaLakeInternalMgr("delta0", noWarehouse, hdfsEnvironment));
         Assertions.assertTrue(e.getMessage().contains(DELTA_LAKE_CATALOG_WAREHOUSE), e.getMessage());
 
+        Map<String, String> noScheme = ImmutableMap.of("hive.metastore.type", "FileSystem",
+                DELTA_LAKE_CATALOG_WAREHOUSE, "no/scheme");
         e = Assertions.assertThrows(StarRocksConnectorException.class,
-                () -> new DeltaLakeInternalMgr("delta0", ImmutableMap.of("hive.metastore.type", "FileSystem",
-                        DELTA_LAKE_CATALOG_WAREHOUSE, "no/scheme"), new HdfsEnvironment()));
+                () -> new DeltaLakeInternalMgr("delta0", noScheme, hdfsEnvironment));
         Assertions.assertTrue(e.getMessage().contains("scheme"), e.getMessage());
     }
 
@@ -490,9 +492,9 @@ public class FileBasedDeltaLakeMetastoreTest {
             Map<String, String> properties = ImmutableMap.of("type", type,
                     "hive.metastore.type", "filesystem",
                     DELTA_LAKE_CATALOG_WAREHOUSE, warehouse.toUri().toString());
+            ConnectorContext context = new ConnectorContext(type + "0", type, properties);
             StarRocksConnectorException e = Assertions.assertThrows(StarRocksConnectorException.class,
-                    () -> ConnectorFactory.createConnector(new ConnectorContext(type + "0", type, properties), false),
-                    type);
+                    () -> ConnectorFactory.createConnector(context, false), type);
             Assertions.assertTrue(e.getMessage().contains("is not supported"), e.getMessage());
         }
     }
