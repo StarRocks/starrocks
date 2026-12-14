@@ -872,10 +872,10 @@ public class IcebergApiConverter {
             Set<Integer> boundFieldIds = new HashSet<>(lowerBounds.keySet());
             boundFieldIds.addAll(upperBounds.keySet());
             for (int fieldId : boundFieldIds) {
-                if (!(schema.findType(fieldId) instanceof Types.DecimalType)) {
+                if (!(schema.findType(fieldId) instanceof Types.DecimalType decimalType)) {
                     continue;
                 }
-                if (((Types.DecimalType) schema.findType(fieldId)).precision() <= 18) {
+                if (decimalType.precision() <= 18) {
                     //change to BigEndian
                     reverseBuffer(lowerBounds.get(fieldId));
                     reverseBuffer(upperBounds.get(fieldId));

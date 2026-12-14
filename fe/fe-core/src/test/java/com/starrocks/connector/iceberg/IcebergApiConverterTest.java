@@ -828,9 +828,10 @@ public class IcebergApiConverterTest {
         assertFalse(metrics.upperBounds().containsKey(2));
     }
 
-    // BE reports bounds for every Parquet leaf column, including fields nested in a struct. Those decimal bounds
-    // must be converted the same way as top-level ones: left little-endian, a reader decodes decimal(9,2) bound
-    // -123.45 as a different value and may skip a file that matches. Non-decimal bounds stay as they are.
+    // BE reports bounds for every Parquet leaf column, including fields nested in a struct, list elements and map
+    // values. Those decimal bounds must be converted the same way as top-level ones: left little-endian, a reader
+    // decodes decimal(9,2) bound -123.45 as a different value and may skip a file that matches. Non-decimal bounds
+    // stay as they are.
     @Test
     public void testBuildDataFileMetricsNestedDecimalBounds() {
         Schema schema = new Schema(
@@ -838,7 +839,10 @@ public class IcebergApiConverterTest {
                 Types.NestedField.optional(2, "s", Types.StructType.of(
                         Types.NestedField.optional(3, "d32", Types.DecimalType.of(9, 2)),
                         Types.NestedField.optional(4, "d64", Types.DecimalType.of(18, 5)),
-                        Types.NestedField.optional(5, "d128", Types.DecimalType.of(38, 5)))));
+                        Types.NestedField.optional(5, "d128", Types.DecimalType.of(38, 5)))),
+                Types.NestedField.optional(6, "l", Types.ListType.ofOptional(7, Types.DecimalType.of(9, 2))),
+                Types.NestedField.optional(8, "m", Types.MapType.ofOptional(9, 10, Types.StringType.get(),
+                        Types.DecimalType.of(18, 5))));
         Table nativeTable = mock(Table.class);
         when(nativeTable.schema()).thenReturn(schema);
 
@@ -852,6 +856,11 @@ public class IcebergApiConverterTest {
         upperBounds.put(4, rawLittleEndianStat(999999999999L, 8));
         lowerBounds.put(5, rawPaddedBigEndianStat(-150000L, 16));
         upperBounds.put(5, rawPaddedBigEndianStat(250000L, 16));
+        // keyed by the list element id and the map value id
+        lowerBounds.put(7, rawLittleEndianStat(-500L, 4));
+        upperBounds.put(7, rawLittleEndianStat(77777L, 4));
+        lowerBounds.put(10, rawLittleEndianStat(12L, 8));
+        upperBounds.put(10, rawLittleEndianStat(4000000000L, 8));
 
         TIcebergColumnStats columnStats = new TIcebergColumnStats();
         columnStats.setLower_bounds(lowerBounds);
@@ -868,6 +877,10 @@ public class IcebergApiConverterTest {
         assertMinimalDecimalBound(metrics.upperBounds().get(4), 18, 5, 999999999999L);
         assertMinimalDecimalBound(metrics.lowerBounds().get(5), 38, 5, -150000L);
         assertMinimalDecimalBound(metrics.upperBounds().get(5), 38, 5, 250000L);
+        assertMinimalDecimalBound(metrics.lowerBounds().get(7), 9, 2, -500L);
+        assertMinimalDecimalBound(metrics.upperBounds().get(7), 9, 2, 77777L);
+        assertMinimalDecimalBound(metrics.lowerBounds().get(10), 18, 5, 12L);
+        assertMinimalDecimalBound(metrics.upperBounds().get(10), 18, 5, 4000000000L);
         assertEquals(7, (int) Conversions.fromByteBuffer(Types.IntegerType.get(), metrics.lowerBounds().get(1)));
         assertEquals(70000, (int) Conversions.fromByteBuffer(Types.IntegerType.get(), metrics.upperBounds().get(1)));
     }
