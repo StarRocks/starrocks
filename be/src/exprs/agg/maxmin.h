@@ -278,31 +278,32 @@ public:
     }
 
     // The batch updates look up the input column once. update() goes through GetContainer::get_data(column, row),
-    // which unwraps the column with virtual calls for every row.
+    // which unwraps the column with virtual calls for every row. The callers of the batch updates materialize a
+    // constant first argument, so it is never a ConstColumn here.
     void update_batch(FunctionContext* ctx, size_t chunk_size, size_t state_offset, const Column** columns,
                       AggDataPtr* states) const override {
+        DCHECK(!columns[0]->is_constant());
         const auto& datas = GetContainer<LT>::get_data(columns[0]);
-        const bool is_const = columns[0]->is_constant();
         for (size_t i = 0; i < chunk_size; ++i) {
-            OP()(this->data(states[i] + state_offset), datas[is_const ? 0 : i]);
+            OP()(this->data(states[i] + state_offset), datas[i]);
         }
     }
 
     void update_batch_selectively(FunctionContext* ctx, size_t chunk_size, size_t state_offset, const Column** columns,
                                   AggDataPtr* states, const Filter& filter) const override {
+        DCHECK(!columns[0]->is_constant());
         const auto& datas = GetContainer<LT>::get_data(columns[0]);
-        const bool is_const = columns[0]->is_constant();
         agg_selective::for_each_selected(filter, chunk_size, [&](size_t i) {
-            OP()(this->data(states[i] + state_offset), datas[is_const ? 0 : i]);
+            OP()(this->data(states[i] + state_offset), datas[i]);
         });
     }
 
     void update_batch_single_state(FunctionContext* ctx, size_t chunk_size, const Column** columns,
                                    AggDataPtr __restrict state) const override {
+        DCHECK(!columns[0]->is_constant());
         const auto& datas = GetContainer<LT>::get_data(columns[0]);
-        const bool is_const = columns[0]->is_constant();
         for (size_t i = 0; i < chunk_size; ++i) {
-            OP()(this->data(state), datas[is_const ? 0 : i]);
+            OP()(this->data(state), datas[i]);
         }
     }
 
