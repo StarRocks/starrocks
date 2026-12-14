@@ -129,7 +129,7 @@ TEST(GeoTypeDescriptorTest, SemanticCrsComparisonPreservesMetadataIdentity) {
                           {"OGC:CRS84", "ogc:crs84", true},
                           {"LOCAL:City", "local:city", true},
                           {"Custom_CRS", "CUSTOM_CRS", true},
-                          {"LOCAL_Grid://host/City", "local_grid://host/city", true},
+                          {"LOCAL:City", "LOCAL:City", true},
                           {"EPSG:3857", "EPSG:03857", false},
                           {"EPSG:3857", "EPSG:4326", false},
                           {"EPSG:4326", "OGC:CRS84", false},
@@ -137,11 +137,7 @@ TEST(GeoTypeDescriptorTest, SemanticCrsComparisonPreservesMetadataIdentity) {
                           {"LOCAL:City", "LOCAL:Region", false},
                           {"LOCAL:City", "LOCAL:City ", false},
                           {"LOCAL:\xc3\x84", "LOCAL:\xc3\xa4", false},
-                          {"x+1.a-b://host/City", "x+1.a-b://host/city", false},
-                          {"HTTPS://host/City", "https://host/City", false},
-                          {"https://host/City", "https://host/City", true},
-                          {"UrN:ogc:def:crs:EPSG::3857", "urn:ogc:def:crs:epsg::3857", false},
-                          {"urn:ogc:def:crs:EPSG::3857", "urn:ogc:def:crs:EPSG::3857", true}};
+                          {"OGC:CR\u017f84", "OGC:CRS84", false}};
     const auto geometry = [](const char* crs) {
         return GeoColumnDescriptor{{GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, crs, derive_geo_srid(crs)}};
     };
@@ -153,6 +149,7 @@ TEST(GeoTypeDescriptorTest, SemanticCrsComparisonPreservesMetadataIdentity) {
     auto mixed = geometry("EpSg:03857");
     EXPECT_EQ(3857, mixed.type.srid);
     EXPECT_EQ(4326, derive_geo_srid("ogc:crs84"));
+    EXPECT_EQ(std::nullopt, derive_geo_srid("OGC:CR\u017f84"));
     EXPECT_NE(mixed, geometry("EPSG:03857"));
     check_round_trip(mixed.type);
     check_round_trip(mixed);

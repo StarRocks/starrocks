@@ -95,30 +95,9 @@ public final class GeoTypeDescriptor {
                 && edgeAlgorithm == other.edgeAlgorithm && crsEquals(crs, other.crs);
     }
 
-    /** Compares CRS identifiers for semantic compatibility. URI spellings match exactly. */
+    /** Compares CRS identifiers for semantic compatibility, ignoring ASCII letter case. */
     public static boolean crsEquals(String left, String right) {
-        return left.equals(right) || (Ascii.equalsIgnoreCase(left, right) && !isUri(left) && !isUri(right));
-    }
-
-    private static boolean isUri(String crs) {
-        if (startsWithIgnoreCase(crs, "urn:")) {
-            return true;
-        }
-        int separator = crs.indexOf(':');
-        if (separator <= 0 || !crs.startsWith("//", separator + 1) || !isAsciiLetter(crs.charAt(0))) {
-            return false;
-        }
-        for (int i = 1; i < separator; i++) {
-            char c = crs.charAt(i);
-            if (!isAsciiLetter(c) && (c < '0' || c > '9') && c != '+' && c != '-' && c != '.') {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private static boolean isAsciiLetter(char c) {
-        return Ascii.isLowerCase(c) || Ascii.isUpperCase(c);
+        return left.equals(right) || Ascii.equalsIgnoreCase(left, right);
     }
 
     private static boolean startsWithIgnoreCase(String text, String lowerCasePrefix) {

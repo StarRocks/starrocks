@@ -674,9 +674,7 @@ public class NativeGeoTypeTest {
                 List.of("OGC:CRS84", "ogc:crs84"),
                 List.of("LOCAL:City", "local:city"),
                 List.of("Custom_CRS", "CUSTOM_CRS"),
-                List.of("LOCAL_Grid://host/City", "local_grid://host/city"),
-                List.of("https://host/City", "https://host/City"),
-                List.of("urn:ogc:def:crs:EPSG::3857", "urn:ogc:def:crs:EPSG::3857"));
+                List.of("LOCAL:City", "LOCAL:City"));
         List<List<String>> incompatible = List.of(
                 List.of("EPSG:3857", "EPSG:03857"),
                 List.of("EPSG:3857", "EPSG:4326"),
@@ -685,9 +683,7 @@ public class NativeGeoTypeTest {
                 List.of("LOCAL:City", "LOCAL:Region"),
                 List.of("LOCAL:City", "LOCAL:City "),
                 List.of("LOCAL:Ä", "LOCAL:ä"),
-                List.of("x+1.a-b://host/City", "x+1.a-b://host/city"),
-                List.of("HTTPS://host/City", "https://host/City"),
-                List.of("UrN:ogc:def:crs:EPSG::3857", "urn:ogc:def:crs:epsg::3857"));
+                List.of("OGC:CRſ84", "OGC:CRS84"));
         for (List<String> pair : compatible) {
             GeoTypeDescriptor left = GeoTypeDescriptor.geometry(pair.get(0));
             GeoTypeDescriptor right = GeoTypeDescriptor.geometry(pair.get(1));
@@ -723,7 +719,7 @@ public class NativeGeoTypeTest {
         assertEquals(Integer.valueOf(Integer.MIN_VALUE), GeoTypeDescriptor.geometry("EPSG:-2147483648").srid());
         assertEquals(Integer.valueOf(Integer.MAX_VALUE), GeoTypeDescriptor.geometry("EPSG:2147483647").srid());
         for (String crs : List.of("EPSG:+4326", "EPSG:４３２６", "EPSG: 4326", "EPSG:4326 ",
-                "EPSG:", "EPSG:-", "EPSG:2147483648", "EPSG:-2147483649", "custom:local")) {
+                "EPSG:", "EPSG:-", "EPSG:2147483648", "EPSG:-2147483649", "custom:local", "OGC:CRſ84")) {
             GeoTypeDescriptor descriptor = GeoTypeDescriptor.geometry(crs);
             assertNull(descriptor.srid(), crs);
             assertEquals(crs, descriptor.crs());

@@ -40,22 +40,10 @@ bool ascii_equals_ignore_case(std::string_view lhs, std::string_view rhs) {
     });
 }
 
-bool is_uri(std::string_view crs) {
-    constexpr std::string_view urn_prefix = "urn:";
-    if (ascii_equals_ignore_case(crs.substr(0, urn_prefix.size()), urn_prefix)) return true;
-    const size_t separator = crs.find(':');
-    if (separator == std::string_view::npos || separator == 0 || !crs.substr(separator).starts_with("://") ||
-        !ascii_isalpha(crs.front())) {
-        return false;
-    }
-    return std::all_of(crs.begin() + 1, crs.begin() + separator,
-                       [](unsigned char c) { return ascii_isalnum(c) || c == '+' || c == '-' || c == '.'; });
-}
-
 } // namespace
 
 bool geo_crs_equals(std::string_view lhs, std::string_view rhs) {
-    return lhs == rhs || (ascii_equals_ignore_case(lhs, rhs) && !is_uri(lhs) && !is_uri(rhs));
+    return lhs == rhs || ascii_equals_ignore_case(lhs, rhs);
 }
 
 std::optional<int32_t> derive_geo_srid(std::string_view crs) {
