@@ -82,7 +82,7 @@ namespace starrocks::connector {
 namespace {
 
 // _could_tablet_internal_parallel reads the row counts of more cold tablets than this on the load segment pool.
-constexpr size_t kMinColdTabletsToReadInParallel = 5;
+constexpr size_t kMinColdTabletsToReadInParallel = 10;
 
 lake::TabletManager* lake_tablet_manager() {
     return StorageEnv::GetInstance()->lake_tablet_manager();

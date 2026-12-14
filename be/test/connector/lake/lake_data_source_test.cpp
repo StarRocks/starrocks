@@ -1099,7 +1099,7 @@ TEST_F(LakeTabletRowCountReadTest, many_cold_tablets_are_read_on_the_pool_with_t
     std::vector<std::unique_ptr<TabletMetadata>> tablets;
     std::vector<TabletMetadata*> metas;
     int64_t total_rows = 0;
-    for (int i = 1; i <= 9; ++i) {
+    for (int i = 1; i <= 12; ++i) {
         tablets.push_back(make_tablet(i * 10));
         metas.push_back(tablets.back().get());
         total_rows += i * 10;
@@ -1117,10 +1117,10 @@ TEST_F(LakeTabletRowCountReadTest, many_cold_tablets_are_read_on_the_pool_with_t
     ASSERT_EQ(8, _splitted_scan_rows);
     EXPECT_EQ(total_rows / 8, _scan_parallelism);
 
-    ASSERT_EQ(9, _read_threads.size());
+    ASSERT_EQ(12, _read_threads.size());
     // The first cold tablet is read by the caller, the others by the pool.
-    EXPECT_EQ(8, std::count_if(_read_threads.begin(), _read_threads.end(),
-                               [](const auto& id) { return id != std::this_thread::get_id(); }));
+    EXPECT_EQ(11, std::count_if(_read_threads.begin(), _read_threads.end(),
+                                [](const auto& id) { return id != std::this_thread::get_id(); }));
     for (auto* tracker : _read_trackers) {
         EXPECT_EQ(&query_tracker, tracker);
     }
@@ -1139,11 +1139,11 @@ TEST_F(LakeTabletRowCountReadTest, single_cold_tablet_is_read_by_the_caller) {
     EXPECT_EQ(std::this_thread::get_id(), _read_threads[0]);
 }
 
-// Cached metadata is read on the calling thread, and the pool is taken only when more than 5 tablets are cold.
-TEST_F(LakeTabletRowCountReadTest, pool_is_used_only_for_more_than_five_cold_tablets) {
+// Cached metadata is read on the calling thread, and the pool is taken only when more than 10 tablets are cold.
+TEST_F(LakeTabletRowCountReadTest, pool_is_used_only_for_more_than_ten_cold_tablets) {
     std::vector<std::unique_ptr<TabletMetadata>> tablets;
     std::vector<TabletMetadata*> metas;
-    for (int i = 0; i < 9; ++i) {
+    for (int i = 0; i < 14; ++i) {
         tablets.push_back(make_tablet(10));
         metas.push_back(tablets.back().get());
     }
@@ -1153,7 +1153,7 @@ TEST_F(LakeTabletRowCountReadTest, pool_is_used_only_for_more_than_five_cold_tab
                              [](const auto& id) { return id != std::this_thread::get_id(); });
     };
 
-    // 5 cold, 4 cached: every tablet is read by the caller.
+    // 10 cold, 4 cached: every tablet is read by the caller.
     make_all_cold();
     for (int i = 0; i < 4; ++i) {
         make_hot(*tablets[i]);
@@ -1161,11 +1161,11 @@ TEST_F(LakeTabletRowCountReadTest, pool_is_used_only_for_more_than_five_cold_tab
     record_metadata_reads();
     ASSIGN_OR_ABORT(auto could, could_split(scan_ranges));
     EXPECT_TRUE(could);
-    EXPECT_EQ(90 / 8, _scan_parallelism);
-    ASSERT_EQ(9, _read_threads.size());
+    EXPECT_EQ(140 / 8, _scan_parallelism);
+    ASSERT_EQ(14, _read_threads.size());
     EXPECT_EQ(0, pool_reads());
 
-    // 6 cold, 3 cached: the caller reads the cached ones and one cold one, the pool the other 5.
+    // 11 cold, 3 cached: the caller reads the cached ones and one cold one, the pool the other 10.
     make_all_cold();
     for (int i = 0; i < 3; ++i) {
         make_hot(*tablets[i]);
@@ -1173,15 +1173,15 @@ TEST_F(LakeTabletRowCountReadTest, pool_is_used_only_for_more_than_five_cold_tab
     _read_threads.clear();
     ASSIGN_OR_ABORT(could, could_split(scan_ranges));
     EXPECT_TRUE(could);
-    EXPECT_EQ(90 / 8, _scan_parallelism);
-    ASSERT_EQ(9, _read_threads.size());
-    EXPECT_EQ(5, pool_reads());
+    EXPECT_EQ(140 / 8, _scan_parallelism);
+    ASSERT_EQ(14, _read_threads.size());
+    EXPECT_EQ(10, pool_reads());
 
     // All cached: no pool.
     _read_threads.clear();
     ASSIGN_OR_ABORT(could, could_split(scan_ranges));
     EXPECT_TRUE(could);
-    ASSERT_EQ(9, _read_threads.size());
+    ASSERT_EQ(14, _read_threads.size());
     EXPECT_EQ(0, pool_reads());
 }
 
@@ -1190,7 +1190,7 @@ TEST_F(LakeTabletRowCountReadTest, pool_is_used_only_for_more_than_five_cold_tab
 TEST_F(LakeTabletRowCountReadTest, missing_version_reports_the_first_failing_tablet) {
     std::vector<std::unique_ptr<TabletMetadata>> tablets;
     std::vector<TabletMetadata*> metas;
-    for (int i = 0; i < 9; ++i) {
+    for (int i = 0; i < 12; ++i) {
         tablets.push_back(make_tablet(10));
         metas.push_back(tablets.back().get());
     }
@@ -1210,7 +1210,7 @@ TEST_F(LakeTabletRowCountReadTest, missing_version_reports_the_first_failing_tab
 TEST_F(LakeTabletRowCountReadTest, other_read_failure_keeps_its_status) {
     std::vector<std::unique_ptr<TabletMetadata>> tablets;
     std::vector<TabletMetadata*> metas;
-    for (int i = 0; i < 9; ++i) {
+    for (int i = 0; i < 12; ++i) {
         tablets.push_back(make_tablet(10));
         metas.push_back(tablets.back().get());
     }
@@ -1231,7 +1231,7 @@ TEST_F(LakeTabletRowCountReadTest, other_read_failure_keeps_its_status) {
 TEST_F(LakeTabletRowCountReadTest, exception_of_a_pool_read_reaches_the_caller) {
     std::vector<std::unique_ptr<TabletMetadata>> tablets;
     std::vector<TabletMetadata*> metas;
-    for (int i = 0; i < 9; ++i) {
+    for (int i = 0; i < 12; ++i) {
         tablets.push_back(make_tablet(10));
         metas.push_back(tablets.back().get());
     }
