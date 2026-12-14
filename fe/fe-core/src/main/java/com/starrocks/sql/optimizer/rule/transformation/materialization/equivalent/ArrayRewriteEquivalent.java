@@ -25,6 +25,7 @@ import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.optimizer.operator.OperatorType;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperatorUtil;
 import com.starrocks.type.ArrayType;
@@ -45,8 +46,7 @@ import static com.starrocks.catalog.FunctionSet.SUM;
  * 1. count(distinct x) => array_length(array_agg_distinct(x))
  * 2. sum(distinct x) => array_sum(array_agg_distinct(x))
  * Note: COUNT(DISTINCT x) excludes NULLs, but ARRAY_AGG_DISTINCT(x) retains NULLs in the array,
- * and ARRAY_LENGTH counts all elements including NULLs. Therefore, we reject the rewrite when
- * the input column might contain NULL values.
+ * so remove NULL elements before measuring the array length for a nullable input.
  * Multi-argument distinct functions (e.g., count(distinct x, y)) are not supported because
  * the MV only stores single-column array_agg_distinct.
  */
@@ -87,22 +87,10 @@ public class ArrayRewriteEquivalent extends IAggregateRewriteEquivalent {
             COUNT, SUM, ARRAY_AGG
     );
 
-    private static boolean hasSupportedArguments(CallOperator call) {
-        // The MV stores an array for one expression.
-        if (call.getArguments().size() != 1) {
-            return false;
-        }
-        // ARRAY_LENGTH counts NULL elements, which COUNT DISTINCT excludes.
-        String fn = call.getFnName();
-        boolean countsDistinct = MULTI_DISTINCT_COUNT.equalsIgnoreCase(fn)
-                || (COUNT.equalsIgnoreCase(fn) && call.isDistinct());
-        return !countsDistinct || !call.getChild(0).isNullable();
-    }
-
     @Override
     public boolean isSupportPushDownRewrite(CallOperator call) {
         String fn = call.getFnName();
-        return hasSupportedArguments(call)
+        return call.getArguments().size() == 1
                 && (call.isDistinct() ? SUPPORTED_PUSHDOWN_AGG_DISTINCT_FUNCTIONS.contains(fn)
                         : SUPPORTED_PUSHDOWN_AGG_FUNCTIONS.contains(fn));
     }
@@ -114,7 +102,7 @@ public class ArrayRewriteEquivalent extends IAggregateRewriteEquivalent {
                                   ScalarOperator newInput) {
         CallOperator call = (CallOperator) newInput;
         String fn = call.getFnName();
-        if (!hasSupportedArguments(call) || !call.getChild(0).equals(eqContext.getEquivalent())) {
+        if (call.getArguments().size() != 1 || !call.getChild(0).equals(eqContext.getEquivalent())) {
             return null;
         }
         if (call.isDistinct() && ARRAY_AGG.equalsIgnoreCase(fn)) {
@@ -141,34 +129,38 @@ public class ArrayRewriteEquivalent extends IAggregateRewriteEquivalent {
 
     CallOperator makeRollupAggFunc(ScalarOperator replace, CallOperator call,
                                    Function.CompareMode compareMode, String mapped) {
-        Type newInputArgType = call.getChild(0).getType();
-        Type[] argTypes = new Type[] {new ArrayType(newInputArgType)};
-        Function replaced = ExprUtils.getBuiltinFunction(mapped, argTypes, compareMode);
-        if (replaced == null) {
-            return null;
-        }
-        Function rollup = ExprUtils.getBuiltinFunction(FunctionSet.ARRAY_UNIQUE_AGG, argTypes, compareMode);
+        CallOperator rollup = makeArrayUniqAggFunc(replace, call, compareMode);
         if (rollup == null) {
             return null;
         }
-        rollup = ScalarOperatorUtil.withConcreteTypes(rollup, argTypes, argTypes[0]);
-        CallOperator res = new CallOperator(
-                FunctionSet.ARRAY_UNIQUE_AGG,
-                new ArrayType(newInputArgType),
-                Lists.newArrayList(replace),
-                rollup);
-        return new CallOperator(mapped, call.getType(), Lists.newArrayList(res), replaced);
+        return finishArrayAggregate(rollup, call, compareMode, mapped);
     }
 
     CallOperator makeNoRollupAggFunc(ScalarOperator replace, CallOperator call,
                                    Function.CompareMode compareMode, String mapped) {
-        Type newInputArgType = call.getChild(0).getType();
-        Type[] argTypes = new Type[] {new ArrayType(newInputArgType)};
+        return finishArrayAggregate(replace, call, compareMode, mapped);
+    }
+
+    private CallOperator finishArrayAggregate(ScalarOperator array, CallOperator call,
+                                              Function.CompareMode compareMode, String mapped) {
+        Type[] argTypes = {array.getType()};
         Function replaced = ExprUtils.getBuiltinFunction(mapped, argTypes, compareMode);
         if (replaced == null) {
             return null;
         }
-        return new CallOperator(mapped, call.getType(), Lists.newArrayList(replace), replaced);
+        if (ARRAY_LENGTH.equals(mapped) && call.getChild(0).isNullable()) {
+            // ARRAY_AGG_DISTINCT retains NULL elements, which COUNT DISTINCT excludes.
+            Type elementType = call.getChild(0).getType();
+            Type[] removeTypes = {array.getType(), elementType};
+            Function remove = ExprUtils.getBuiltinFunction(FunctionSet.ARRAY_REMOVE, removeTypes, compareMode);
+            if (remove == null) {
+                return null;
+            }
+            remove = ScalarOperatorUtil.withConcreteTypes(remove, removeTypes, array.getType());
+            array = new CallOperator(FunctionSet.ARRAY_REMOVE, array.getType(),
+                    Lists.newArrayList(array, ConstantOperator.createNull(elementType)), remove);
+        }
+        return new CallOperator(mapped, call.getType(), Lists.newArrayList(array), replaced);
     }
 
     @Override
