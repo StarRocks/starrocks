@@ -60,6 +60,7 @@
 #include "common/storage_define.h"
 #include "exprs/binary_function.h"
 #include "exprs/math_functions.h"
+#include "exprs/prev_pattern_regex.h"
 #include "exprs/regexp_split.h"
 #include "exprs/unary_function.h"
 #include "gutil/strings/escaping.h"
@@ -3601,6 +3602,8 @@ static ColumnPtr regexp_extract_general(FunctionContext* context, re2::RE2::Opti
 
     auto size = columns[0]->size();
     ColumnBuilder<TYPE_VARCHAR> result(size);
+    PrevPatternRegex pattern_cache;
+
     for (int row = 0; row < size; ++row) {
         if (content_viewer.is_null(row) || ptn_viewer.is_null(row) || field_viewer.is_null(row)) {
             result.append_null();
@@ -3613,13 +3616,14 @@ static ColumnPtr regexp_extract_general(FunctionContext* context, re2::RE2::Opti
             continue;
         }
 
-        std::string ptn_value = ptn_viewer.value(row).to_string();
-        re2::RE2 local_re(ptn_value, *options);
-        if (!local_re.ok()) {
-            context->set_error(strings::Substitute("Invalid regex: $0", ptn_value).c_str());
+        auto ptn_value = ptn_viewer.value(row);
+        const re2::RE2* local_re_ptr = pattern_cache.get(ptn_value, *options);
+        if (local_re_ptr == nullptr) {
+            context->set_error(strings::Substitute("Invalid regex: $0", ptn_value.to_string()).c_str());
             result.append_null();
             continue;
         }
+        const re2::RE2& local_re = *local_re_ptr;
 
         int max_matches = 1 + local_re.NumberOfCapturingGroups();
         if (field_value >= max_matches) {
@@ -3761,6 +3765,8 @@ static ColumnPtr regexp_extract_all_general(FunctionContext* context, re2::RE2::
     offset_col->append(0);
     uint32_t index = 0;
 
+    PrevPatternRegex pattern_cache;
+
     for (int row = 0; row < size; ++row) {
         if (content_viewer.is_null(row) || ptn_viewer.is_null(row) || group_viewer.is_null(row)) {
             offset_col->append(index);
@@ -3768,14 +3774,15 @@ static ColumnPtr regexp_extract_all_general(FunctionContext* context, re2::RE2::
             continue;
         }
 
-        std::string ptn_value = ptn_viewer.value(row).to_string();
-        re2::RE2 local_re(ptn_value, *options);
-        if (!local_re.ok()) {
-            context->set_error(strings::Substitute("Invalid regex: $0", ptn_value).c_str());
+        auto ptn_value = ptn_viewer.value(row);
+        const re2::RE2* local_re_ptr = pattern_cache.get(ptn_value, *options);
+        if (local_re_ptr == nullptr) {
+            context->set_error(strings::Substitute("Invalid regex: $0", ptn_value.to_string()).c_str());
             offset_col->append(index);
             nl_col->append(1);
             continue;
         }
+        const re2::RE2& local_re = *local_re_ptr;
 
         nl_col->append(0);
         auto group = group_viewer.value(row);
@@ -3920,19 +3927,22 @@ static ColumnPtr regexp_replace_general(FunctionContext* context, re2::RE2::Opti
 
     auto size = columns[0]->size();
     ColumnBuilder<TYPE_VARCHAR> result(size);
+    PrevPatternRegex pattern_cache;
+
     for (int row = 0; row < size; ++row) {
         if (str_viewer.is_null(row) || ptn_viewer.is_null(row) || rpl_viewer.is_null(row)) {
             result.append_null();
             continue;
         }
 
-        std::string ptn_value = ptn_viewer.value(row).to_string();
-        re2::RE2 local_re(ptn_value, *options);
-        if (!local_re.ok()) {
-            context->set_error(strings::Substitute("Invalid regex: $0", ptn_value).c_str());
+        auto ptn_value = ptn_viewer.value(row);
+        const re2::RE2* local_re_ptr = pattern_cache.get(ptn_value, *options);
+        if (local_re_ptr == nullptr) {
+            context->set_error(strings::Substitute("Invalid regex: $0", ptn_value.to_string()).c_str());
             result.append_null();
             continue;
         }
+        const re2::RE2& local_re = *local_re_ptr;
 
         auto rpl_value = rpl_viewer.value(row);
         re2::StringPiece rpl_str = re2::StringPiece(rpl_value.get_data(), rpl_value.get_size());
@@ -4408,6 +4418,8 @@ static StatusOr<ColumnPtr> regexp_split_general(FunctionContext* context, re2::R
 
     RegexpSplit regexpSplit;
 
+    PrevPatternRegex pattern_cache;
+
     for (int row = 0; row < size; ++row) {
         if (content_viewer.is_null(row) || ptn_viewer.is_null(row)) {
             offset_col->append(index);
@@ -4415,13 +4427,14 @@ static StatusOr<ColumnPtr> regexp_split_general(FunctionContext* context, re2::R
             continue;
         }
 
-        std::string ptn_value = ptn_viewer.value(row).to_string();
-        std::unique_ptr<re2::RE2> local_re;
+        auto ptn_value = ptn_viewer.value(row);
+        // An empty pattern means "no regex" here, so it stays null rather than being compiled.
+        re2::RE2* local_re = nullptr;
 
-        if (ptn_value.size()) {
-            local_re = std::make_unique<re2::RE2>(ptn_value, *options);
-            if (!local_re.get()->ok()) {
-                context->set_error(strings::Substitute("Invalid regex: $0", ptn_value).c_str());
+        if (ptn_value.size > 0) {
+            local_re = pattern_cache.get(ptn_value, *options);
+            if (local_re == nullptr) {
+                context->set_error(strings::Substitute("Invalid regex: $0", ptn_value.to_string()).c_str());
                 offset_col->append(index);
                 nl_col->append(1);
                 continue;
@@ -4432,7 +4445,7 @@ static StatusOr<ColumnPtr> regexp_split_general(FunctionContext* context, re2::R
         auto max_split = max_split_viewer.value(row);
         auto str_value = content_viewer.value(row);
 
-        regexpSplit.init(local_re.get(), max_split);
+        regexpSplit.init(local_re, max_split);
         regexpSplit.set(str_value.get_data(), str_value.get_data() + str_value.get_size());
 
         while (regexpSplit.get(token_begin, token_end)) {
@@ -4566,6 +4579,7 @@ static ColumnPtr regexp_count_general(FunctionContext* context, re2::RE2::Option
         return ColumnHelper::create_const_null_column(size);
     }
 
+    PrevPatternRegex pattern_cache;
     for (int row = 0; row < size; ++row) {
         if (str_viewer.is_null(row) || pattern_viewer.is_null(row)) {
             result.append_null();
@@ -4581,14 +4595,13 @@ static ColumnPtr regexp_count_general(FunctionContext* context, re2::RE2::Option
             continue;
         }
 
-        std::string pattern_str(pattern.data, pattern.size);
-        re2::RE2 re(pattern_str, *options);
-
         // return null invalid pattern
-        if (!re.ok()) {
+        re2::RE2* re_ptr = pattern_cache.get(pattern, *options);
+        if (re_ptr == nullptr) {
             result.append_null();
             continue;
         }
+        const re2::RE2& re = *re_ptr;
 
         re2::StringPiece input(value.data, value.size);
 
@@ -4747,6 +4760,8 @@ static StatusOr<ColumnPtr> regexp_position_general(FunctionContext* context, re2
     auto size = columns[0]->size();
     ColumnBuilder<TYPE_INT> result(size);
 
+    PrevPatternRegex pattern_cache;
+
     for (int row = 0; row < size; ++row) {
         if (str_viewer.is_null(row) || pattern_viewer.is_null(row) || start_viewer.is_null(row) ||
             occurrence_viewer.is_null(row)) {
@@ -4765,12 +4780,12 @@ static StatusOr<ColumnPtr> regexp_position_general(FunctionContext* context, re2
         auto str_value = str_viewer.value(row);
         auto pattern_value = pattern_viewer.value(row);
 
-        std::string pattern_str = pattern_value.to_string();
-        // compile the pattern for each new row, keep in stack memory
-        re2::RE2 local_re(pattern_str, *options);
-        if (!local_re.ok()) {
-            return Status::InvalidArgument(strings::Substitute("Invalid regex expression: $0", pattern_str));
+        const re2::RE2* local_re_ptr = pattern_cache.get(pattern_value, *options);
+        if (local_re_ptr == nullptr) {
+            return Status::InvalidArgument(
+                    strings::Substitute("Invalid regex expression: $0", pattern_value.to_string()));
         }
+        const re2::RE2& local_re = *local_re_ptr;
 
         int utf8_length = utf8_len(str_value.data, str_value.data + str_value.size);
 

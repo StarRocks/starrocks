@@ -15,6 +15,8 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <optional>
+
 #include "butil/time.h"
 #include "column/chunk.h"
 #include "common/bloom_filter.h"
@@ -1072,4 +1074,63 @@ TEST_F(LikeTest, issue76417RegexpAlternation) {
         ASSERT_TRUE(LikePredicate::regex_close(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
     }
 }
+
+namespace {
+
+using LikeFn = StatusOr<ColumnPtr> (*)(FunctionContext*, const Columns&);
+using LikeStateFn = Status (*)(FunctionContext*, FunctionContext::FunctionStateScope);
+
+ColumnPtr call_like_fn(LikeFn fn, LikeStateFn prepare, LikeStateFn close, const Columns& columns) {
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+    ctx->set_constant_columns(columns);
+    EXPECT_TRUE(prepare(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+    auto result = fn(ctx.get(), columns);
+    EXPECT_TRUE(close(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+    EXPECT_TRUE(result.ok()) << result.status();
+    return result.ok() ? std::move(result).value() : nullptr;
+}
+
+// Evaluates `fn` over all rows in one call and over each row on its own, and checks that they agree.
+// A non-constant pattern on the regex path is compiled only when it differs from the previous row's,
+// so a stale regex would show up as a batched result that differs from the row evaluated alone.
+void expect_like_batch_matches_rows(LikeFn fn, LikeStateFn prepare, LikeStateFn close,
+                                    const std::vector<std::string>& values,
+                                    const std::vector<std::optional<std::string>>& patterns) {
+    auto make_columns = [&](size_t begin, size_t end) {
+        auto value_column = BinaryColumn::create();
+        auto pattern_column = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
+        for (size_t i = begin; i < end; ++i) {
+            value_column->append(values[i]);
+            if (patterns[i].has_value()) {
+                pattern_column->append_datum(Datum(Slice(*patterns[i])));
+            } else {
+                pattern_column->append_nulls(1);
+            }
+        }
+        return Columns{std::move(value_column), std::move(pattern_column)};
+    };
+    auto batched = call_like_fn(fn, prepare, close, make_columns(0, values.size()));
+    ASSERT_NE(nullptr, batched);
+    for (size_t row = 0; row < values.size(); ++row) {
+        auto single = call_like_fn(fn, prepare, close, make_columns(row, row + 1));
+        ASSERT_NE(nullptr, single);
+        ASSERT_EQ(single->debug_item(0), batched->debug_item(row)) << "row " << row;
+    }
+}
+
+} // namespace
+
+TEST_F(LikeTest, rowsPatternLikeRegexPathRepeated) {
+    // '_' inside the pattern sends these rows down the regex path rather than a substring fast path.
+    expect_like_batch_matches_rows(&LikePredicate::like, &LikePredicate::like_prepare, &LikePredicate::like_close,
+                                   {"abc", "axc", "abd", "abc", "xbyd", "abc", "abc", "abbc", "abc"},
+                                   {"a_c", "a_c", "%b_d", "a_c", "%b_d", std::nullopt, "a_c", "a__c", "a_c"});
+}
+
+TEST_F(LikeTest, rowsPatternRegexRepeated) {
+    expect_like_batch_matches_rows(&LikePredicate::regex, &LikePredicate::regex_prepare, &LikePredicate::regex_close,
+                                   {"abc", "xbc", "abc", "a(b", "(((", "xbz", "abc", "abc"},
+                                   {"b.", "b.", "^a", "(", "(", "b.", std::nullopt, "b."});
+}
+
 } // namespace starrocks

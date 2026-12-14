@@ -17,6 +17,7 @@
 
 #include <limits>
 #include <memory>
+#include <optional>
 #include <random>
 
 #include "base/testutil/assert.h"
@@ -4626,6 +4627,139 @@ PARALLEL_TEST(VecStringFunctionsTest, replaceManyMatches) {
     // loop shifted the whole remaining tail once per match.
     EXPECT_EQ(std::vector<std::string>({std::string(8192, 'b')}),
               eval_replace_const({std::string(4096, 'a')}, "a", "bb"));
+}
+
+namespace {
+
+using VectorizedRegexpFn = StatusOr<ColumnPtr> (*)(FunctionContext*, const Columns&);
+using RegexpStateFn = Status (*)(FunctionContext*, FunctionContext::FunctionStateScope);
+
+ColumnPtr call_regexp_fn(VectorizedRegexpFn fn, RegexpStateFn prepare, RegexpStateFn close, const Columns& columns) {
+    // Some prepare functions check the argument count, which a test context only knows from its arg types.
+    std::vector<FunctionContext::TypeDesc> arg_types(columns.size(), TYPE_VARCHAR_DESC);
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context(std::move(arg_types), TYPE_VARCHAR_DESC));
+    ctx->set_constant_columns(columns);
+    EXPECT_TRUE(prepare(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+    auto result = fn(ctx.get(), columns);
+    EXPECT_TRUE(close(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+    EXPECT_TRUE(result.ok()) << result.status();
+    return result.ok() ? std::move(result).value() : nullptr;
+}
+
+Columns take_row(const Columns& columns, size_t row) {
+    Columns out;
+    for (const auto& column : columns) {
+        auto one = column->clone_empty();
+        one->append(*column, row, 1);
+        out.emplace_back(std::move(one));
+    }
+    return out;
+}
+
+// Evaluates `fn` over all rows in one call and over each row on its own, and checks that they agree.
+// A non-constant pattern is compiled only when it differs from the previous row's, so a pattern
+// column whose rows repeat, alternate, fail to compile and are NULL would expose a stale regex as a
+// batched result that differs from the row evaluated alone.
+void expect_batch_matches_rows(VectorizedRegexpFn fn, RegexpStateFn prepare, RegexpStateFn close,
+                               const Columns& columns) {
+    auto batched = call_regexp_fn(fn, prepare, close, columns);
+    ASSERT_NE(nullptr, batched);
+    ASSERT_EQ(columns[0]->size(), batched->size());
+    for (size_t row = 0; row < columns[0]->size(); ++row) {
+        auto single = call_regexp_fn(fn, prepare, close, take_row(columns, row));
+        ASSERT_NE(nullptr, single);
+        // A call whose rows are all NULL may return a constant NULL column, which prints differently.
+        ASSERT_EQ(single->is_null(0), batched->is_null(row)) << "row " << row;
+        if (!single->is_null(0)) {
+            ASSERT_EQ(single->debug_item(0), batched->debug_item(row)) << "row " << row;
+        }
+    }
+}
+
+struct PatternRows {
+    ColumnPtr subjects;
+    ColumnPtr patterns;
+    size_t size;
+};
+
+// Runs of the same pattern, a switch back to an earlier one, an empty pattern, an invalid pattern
+// twice in a row, and a NULL pattern between two rows of the same pattern.
+PatternRows make_pattern_rows(bool with_invalid) {
+    std::vector<std::pair<std::string, std::optional<std::string>>> rows = {
+            {"abc123def45", "([0-9]+)"},
+            {"x9y88z777", "([0-9]+)"},
+            {"hello world", "([a-z]+)"},
+            {"abc123def45", "([0-9]+)"},
+            {"a1b22", ""},
+            {"abc", "(b)(c)"},
+            {"zz9", "([0-9]+)"},
+            {"q1", std::nullopt},
+            {"7up", "([0-9]+)"},
+    };
+    if (with_invalid) {
+        rows.insert(rows.begin() + 5, {{"a(b", "("}, {"(((", "("}});
+    }
+    auto subjects = BinaryColumn::create();
+    auto patterns = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
+    for (const auto& [subject, pattern] : rows) {
+        subjects->append(subject);
+        if (pattern.has_value()) {
+            patterns->append_datum(Datum(Slice(*pattern)));
+        } else {
+            patterns->append_nulls(1);
+        }
+    }
+    return {std::move(subjects), std::move(patterns), rows.size()};
+}
+
+} // namespace
+
+PARALLEL_TEST(VecStringFunctionsTest, regexpPerRowPatternExtract) {
+    auto rows = make_pattern_rows(true);
+    expect_batch_matches_rows(&StringFunctions::regexp_extract, &StringFunctions::regexp_extract_prepare,
+                              &StringFunctions::regexp_close,
+                              {rows.subjects, rows.patterns, Int64Column::create(rows.size, 1)});
+    expect_batch_matches_rows(&StringFunctions::regexp_extract_all, &StringFunctions::regexp_extract_prepare,
+                              &StringFunctions::regexp_close,
+                              {rows.subjects, rows.patterns, Int64Column::create(rows.size, 1)});
+}
+
+PARALLEL_TEST(VecStringFunctionsTest, regexpPerRowPatternReplace) {
+    auto rows = make_pattern_rows(true);
+    auto replacements = BinaryColumn::create();
+    for (size_t i = 0; i < rows.size; ++i) {
+        replacements->append("<\\1>");
+    }
+    expect_batch_matches_rows(&StringFunctions::regexp_replace, &StringFunctions::regexp_replace_prepare,
+                              &StringFunctions::regexp_close, {rows.subjects, rows.patterns, std::move(replacements)});
+}
+
+PARALLEL_TEST(VecStringFunctionsTest, regexpPerRowPatternSplitAndCount) {
+    auto rows = make_pattern_rows(true);
+    expect_batch_matches_rows(&StringFunctions::regexp_split, &StringFunctions::regexp_extract_prepare,
+                              &StringFunctions::regexp_close, {rows.subjects, rows.patterns});
+    expect_batch_matches_rows(&StringFunctions::regexp_count, &StringFunctions::regexp_count_prepare,
+                              &StringFunctions::regexp_close, {rows.subjects, rows.patterns});
+}
+
+PARALLEL_TEST(VecStringFunctionsTest, regexpPerRowPatternPosition) {
+    // regexp_position fails the whole call on an invalid pattern, so the rows here all compile.
+    auto rows = make_pattern_rows(false);
+    expect_batch_matches_rows(
+            &StringFunctions::regexp_position, &StringFunctions::regexp_position_prepare,
+            &StringFunctions::regexp_position_close,
+            {rows.subjects, rows.patterns, Int32Column::create(rows.size, 1), Int32Column::create(rows.size, 1)});
+
+    auto invalid = make_pattern_rows(true);
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+    Columns columns{invalid.subjects, invalid.patterns, Int32Column::create(invalid.size, 1),
+                    Int32Column::create(invalid.size, 1)};
+    ctx->set_constant_columns(columns);
+    ASSERT_TRUE(StringFunctions::regexp_position_prepare(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
+                        .ok());
+    ASSERT_FALSE(StringFunctions::regexp_position(ctx.get(), columns).ok());
+    ASSERT_TRUE(StringFunctions::regexp_position_close(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
+                        .ok());
 }
 
 } // namespace starrocks

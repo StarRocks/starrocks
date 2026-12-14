@@ -20,6 +20,7 @@
 #include "base/string/volnitsky.h"
 #include "base/utility/defer_op.h"
 #include "exprs/binary_function.h"
+#include "exprs/prev_pattern_regex.h"
 #include "glog/logging.h"
 #include "gutil/strings/substitute.h"
 
@@ -549,6 +550,7 @@ StatusOr<ColumnPtr> LikePredicate::regex_match_full(FunctionContext* context, co
     opts.set_dot_nl(true);
     opts.set_log_errors(false);
 
+    PrevPatternRegex pattern_cache;
     for (int row = 0; row < num_rows; ++row) {
         if (value_viewer.is_null(row) || pattern_viewer.is_null(row)) {
             result.append_null();
@@ -595,14 +597,18 @@ StatusOr<ColumnPtr> LikePredicate::regex_match_full(FunctionContext* context, co
         }
         case FastPathType::REGEX: {
             auto* like_state = shared_state(context);
-            auto re_pattern =
-                    LikePredicate::template convert_like_pattern<false>(context, pattern, like_state->escape_char);
-
-            re2::RE2 re(re_pattern, opts);
-            if (!re.ok()) {
-                return Status::InvalidArgument(strings::Substitute("Invalid regex: $0", re_pattern));
+            // escape_char comes from the state and is fixed for the whole call, so keying the
+            // cache on the untranslated LIKE pattern is sound.
+            re2::RE2* re_ptr = pattern_cache.get_translated(pattern, opts, [&](const Slice& p) {
+                return LikePredicate::template convert_like_pattern<false>(context, p, like_state->escape_char);
+            });
+            if (re_ptr == nullptr) {
+                return Status::InvalidArgument(
+                        strings::Substitute("Invalid regex: $0", LikePredicate::template convert_like_pattern<false>(
+                                                                         context, pattern, like_state->escape_char)));
             }
-            auto v = RE2::FullMatch(re2::StringPiece(value_viewer.value(row).data, value_viewer.value(row).size), re);
+            auto v = RE2::FullMatch(re2::StringPiece(value_viewer.value(row).data, value_viewer.value(row).size),
+                                    *re_ptr);
             result.append(v);
             break;
         }
@@ -637,23 +643,24 @@ StatusOr<ColumnPtr> LikePredicate::regex_match_partial(FunctionContext* context,
     opts.set_dot_nl(true);
     opts.set_log_errors(false);
 
+    PrevPatternRegex pattern_cache;
     for (int row = 0; row < num_rows; ++row) {
         if (value_viewer.is_null(row) || pattern_viewer.is_null(row)) {
             result.append_null();
             continue;
         }
 
-        auto re_pattern = pattern_viewer.value(row).to_string();
+        Slice re_pattern = pattern_viewer.value(row);
 
-        re2::RE2 re(re_pattern, opts);
-
-        if (!re.ok()) {
-            context->set_error(strings::Substitute("Invalid regex: $0", re_pattern).c_str());
+        re2::RE2* re_ptr = pattern_cache.get(re_pattern, opts);
+        if (re_ptr == nullptr) {
+            context->set_error(strings::Substitute("Invalid regex: $0", re_pattern.to_string()).c_str());
             result.append_null();
             continue;
         }
 
-        auto v = RE2::PartialMatch(re2::StringPiece(value_viewer.value(row).data, value_viewer.value(row).size), re);
+        auto v = RE2::PartialMatch(re2::StringPiece(value_viewer.value(row).data, value_viewer.value(row).size),
+                                   *re_ptr);
         result.append(v);
     }
 
