@@ -71,7 +71,9 @@ public:
         _enable_persistent_index = enable_persistent_index;
     }
 
-    Status apply_opcompaction(const TabletMetadataPtr& metadata, const TxnLogPB_OpCompaction& op_compaction);
+    // |applied| as in LakePersistentIndex::apply_opcompaction; left untouched when there is no persistent index.
+    Status apply_opcompaction(const TabletMetadataPtr& metadata, const TxnLogPB_OpCompaction& op_compaction,
+                              bool* applied = nullptr);
 
     // |wait_inflight_flushes|: see LakePersistentIndex::commit().
     Status commit(const TabletMetadataPtr& metadata, MetaFileBuilder* builder, int64_t generation_version = 0,

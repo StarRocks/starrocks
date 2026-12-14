@@ -291,6 +291,12 @@ For more information on how to build a monitoring service for your StarRocks clu
 - Unit: Count
 - Description: Counter of successful lake compaction jobs.
 
+## `lake_pk_index_compaction_dropped_total`
+
+- Unit: Count
+- Type: Cumulative
+- Description: Shared-data only. Number of Primary Key index Compaction results, including the SST part of a parallel Compaction, that a publish discarded instead of applying because none of the input SST file groups of the Compaction could be found in the tablet's Primary Key index any more. Expected causes, each happening after the Compaction task started: the Cross-cluster Data Migration Tool copied the tablet in full from a shared-nothing cluster; the Primary Key index was rebuilt, for example at the request of `DROP PERSISTENT INDEX`; or an earlier Compaction already replaced or regrouped the same SST files. The SST files written for a discarded result are left to vacuum. Each discarded result counts once, and a single publish can discard several. A retried publish counts every result it discards again, including results an earlier attempt already counted. Increases that none of these causes explains are worth investigating, because the Primary Key index may have lost SST files. The matching `Drop index compaction whose input sstables were all replaced` WARNING in the BE log names the tablet and the transaction.
+
 ## `lake_vacuum_del_file_batch_size_minute`
 
 - Unit: Count (files per batch)
