@@ -577,13 +577,6 @@ Status UpdateManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_writ
                 RETURN_IF_ERROR(_do_update_with_condition(params, rowset_id, global_segment_id, condition_column,
                                                           state.upserts(local_id), index, &new_deletes));
             }
-            if (state.auto_increment_deletes(local_id) != nullptr) {
-                RETURN_IF_ERROR(index.erase(metadata, *state.auto_increment_deletes(local_id), &new_deletes,
-                                            del_rebuild_rssid));
-            }
-            _index_cache.update_object_size(index_entry, index.memory_usage());
-            state.release_segment(local_id);
-            _update_state_cache.update_object_size(state_entry, state.memory_usage());
             if (op_write.ssts_size() > 0 && use_cloud_native_pk_index(*metadata)) {
                 DelvecPagePB delvec_page_pb = builder->delvec_page(rowset_id + global_segment_id);
                 delvec_page_pb.set_version(metadata->version());
@@ -591,6 +584,12 @@ Status UpdateManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_writ
                                                  rowset_id + global_segment_id, metadata->version(), delvec_page_pb,
                                                  dv_generated_during_merge_update));
             }
+            // Only now that this segment's rows, its prebuilt sstable included, are in the index.
+            RETURN_IF_ERROR(_do_auto_increment_delete(metadata, state, local_id, rowset_id + global_segment_id, index,
+                                                      &new_deletes));
+            _index_cache.update_object_size(index_entry, index.memory_usage());
+            state.release_segment(local_id);
+            _update_state_cache.update_object_size(state_entry, state.memory_usage());
             // Apply del files that logically follow this segment, right after its index update, so the
             // upsert/delete order within this transaction is preserved.
             if (auto it = del_plan.dels_after_segment.find(global_segment_id);
@@ -1214,6 +1213,31 @@ Status UpdateManager::_do_delete(uint32_t del_id, uint32_t del_rssid, const Rows
         RETURN_IF_ERROR(index.erase(params.metadata, *state.deletes(del_id), new_deletes, del_rssid));
     }
     state.release_delete(del_id);
+    return Status::OK();
+}
+
+// Erase the keys the auto-increment fill gave a 0 id in segment |segment_id|, whose rssid is |rssid|. Call it once
+// that segment's rows are in the index, its prebuilt sstable included, so the erase finds them there as it does in
+// the memtable. The delete is ordered right after the segment, like a del file that follows it: its tombstone sorts
+// after the sstable (rowid UINT32_MAX vs UINT32_MAX - 1) and before the next segment. The erase moves the memtable's
+// max_rss_rowid even with no key to erase, so erasing before the ingest, or at the rssid of the last segment, let the
+// memtable flushed by the next ingest_sst outrank that sstable, and commit failed with "sstables are not ordered" on
+// every retry.
+Status UpdateManager::_do_auto_increment_delete(const TabletMetadataPtr& metadata, const RowsetUpdateState& state,
+                                                uint32_t segment_id, uint32_t rssid, LakePrimaryIndex& index,
+                                                DeletesMap* new_deletes) {
+    const auto& keys = state.auto_increment_deletes(segment_id);
+    if (!keys) {
+        return Status::OK();
+    }
+    RETURN_IF_ERROR(index.erase(metadata, *keys, new_deletes, rssid));
+    // No del file records these deletes, so a cold rebuild gets them back only by replaying the segment with its
+    // delete vector, and it does not replay a segment an sstable already covers (an ingested one always does).
+    // Flush the tombstones now so this publish persists them; otherwise a reload finds the key again, at the row
+    // its delete vector deletes.
+    if (!keys->empty()) {
+        RETURN_IF_ERROR(index.sync_flush_persistent_index(config::pk_index_memtable_max_wait_flush_timeout_ms * 1000));
+    }
     return Status::OK();
 }
 
