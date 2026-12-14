@@ -14,6 +14,7 @@
 
 package com.starrocks.connector.paimon;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import com.starrocks.catalog.Column;
@@ -72,6 +73,7 @@ import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.thrift.TPaimonOverwriteMode;
@@ -107,6 +109,7 @@ import org.apache.paimon.table.system.SnapshotsTable;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeChecks;
+import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.DateType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.DateTimeUtils;
@@ -129,6 +132,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -1289,15 +1293,67 @@ public class PaimonMetadata implements ConnectorMetadata {
                         .setTableVersionRange(versionRange).setFieldNames(fieldNames).setLimit(limit).build();
         List<RemoteFileInfo> fileInfos = planRemoteFiles(table, params, false);
         PaimonRemoteFileDesc remoteFileDesc = (PaimonRemoteFileDesc) fileInfos.get(0).getFiles().get(0);
-        List<Split> splits = remoteFileDesc.getPaimonSplitsInfo().getPaimonSplits();
+        PaimonSplitsInfo splitsInfo = remoteFileDesc.getPaimonSplitsInfo();
+        List<Split> splits = splitsInfo.getPaimonSplits();
         long rowCount = getRowCount(splits);
         if (rowCount == 0) {
             builder.setOutputRowCount(1);
         } else {
             builder.setOutputRowCount(rowCount);
         }
+        // the splits were planned with the predicate: report the conjuncts they kept whole partitions by
+        org.apache.paimon.table.Table plannedTable = splitsInfo.getNativeTable() != null ? splitsInfo.getNativeTable()
+                : ((PaimonTable) table).getNativeTable();
+        builder.setAppliedConjuncts(plannedTable == null ? List.of() : appliedConjuncts(plannedTable, predicate));
         return builder.build();
+    }
 
+    /**
+     * The conjuncts of {@code predicate} the row count of the splits planned with it includes: those Paimon prunes
+     * whole partitions by. A conjunct on partition columns only, which the converter takes whole into the read
+     * filter, keeps exactly the partitions of its rows. Not included:
+     * <ul>
+     *   <li>one the converter takes only in part (one side of an AND), which keeps more partitions;</li>
+     *   <li>one on a data column, which only skips files by their statistics;</li>
+     *   <li>one on a TIMESTAMP WITH LOCAL TIME ZONE column: the converter passes the session wall clock as the
+     *       instant, which is not the BE filter (off by the zone offset, and ambiguous in a DST overlap or gap).</li>
+     * </ul>
+     * The preimages of its function predicates the planning prunes with are reported the same way, so the statistics
+     * that estimate a function predicate by its preimage (ScanStatisticsPredicates) find them.
+     */
+    @VisibleForTesting
+    public static List<ScalarOperator> appliedConjuncts(org.apache.paimon.table.Table nativeTable,
+                                                        ScalarOperator predicate) {
+        if (predicate == null || nativeTable.partitionKeys().isEmpty()) {
+            return List.of();
+        }
+        RowType rowType = nativeTable.rowType();
+        Set<String> partitionColumns = new HashSet<>();
+        for (String key : nativeTable.partitionKeys()) {
+            DataField field = rowType.getField(key);
+            if (!field.type().is(DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE)) {
+                partitionColumns.add(key.toLowerCase(Locale.ROOT));
+            }
+        }
+        PaimonPredicateConverter converter = new PaimonPredicateConverter(rowType);
+        // the conjuncts and the preimages the split planning derives from them (planSplits), which prune as well
+        List<ScalarOperator> conjuncts = Utils.extractConjuncts(predicate);
+        List<ScalarOperator> candidates = new ArrayList<>(conjuncts);
+        for (ScalarOperator piece : PaimonPartitionPredicates.preimages(nativeTable, conjuncts)) {
+            if (!candidates.contains(piece)) {
+                candidates.add(piece);
+            }
+        }
+        return candidates.stream()
+                .filter(conjunct -> ExternalScanPredicates.onlyOnColumns(conjunct, partitionColumns))
+                .filter(conjunct -> ExternalScanPredicates.convertsWhole(conjunct, expression -> {
+                    try {
+                        return converter.convert(expression) != null;
+                    } catch (RuntimeException e) {
+                        return false;
+                    }
+                }))
+                .collect(Collectors.toList());
     }
 
     private ColumnStatistic buildColumnStatistic(Column column, Map<String, ColStats<?>> colStatsMap,
