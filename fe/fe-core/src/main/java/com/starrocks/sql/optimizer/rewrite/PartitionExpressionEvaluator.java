@@ -163,25 +163,34 @@ public final class PartitionExpressionEvaluator {
      * ({@code lower_upper_support_utf8}).
      */
     public static boolean mayMatch(ScalarOperator conjunct, Map<ColumnRefOperator, ConstantOperator> binding) {
+        Boolean result = evaluate(conjunct, binding);
+        return result == null || result;
+    }
+
+    /**
+     * The definite result of {@code conjunct} for a partition whose column values are {@code binding}: {@code true}
+     * when every row of the partition satisfies it, {@code false} when none does, and {@code null} when it is
+     * indeterminate under the conditions of {@link #mayMatch}.
+     */
+    public static Boolean evaluate(ScalarOperator conjunct, Map<ColumnRefOperator, ConstantOperator> binding) {
         if (!isFoldSafe(conjunct)) {
-            return true;
+            return null;
         }
         for (ColumnRefOperator ref : conjunct.getColumnRefs()) {
             ConstantOperator value = binding.get(ref);
             if (value == null || value.isNull() || hasNonAsciiString(value)) {
-                return true;
+                return null;
             }
         }
         try {
             ScalarOperator bound = new ReplaceColumnRefRewriter(binding).rewrite(conjunct);
             if (!boundInputsAgree(bound)) {
-                return true;
+                return null;
             }
-            Boolean result = foldBound(bound);
-            return result == null || result;
+            return foldBound(bound);
         } catch (Exception e) {
             LOG.debug("partition expression not foldable: {}", conjunct, e);
-            return true;
+            return null;
         }
     }
 
