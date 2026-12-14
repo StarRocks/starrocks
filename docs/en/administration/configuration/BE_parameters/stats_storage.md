@@ -982,6 +982,15 @@ This parameter predates v4.1; its existence does not imply support for shared-da
 - Description: The target file size for Primary Key index in a shared-data cluster.
 - Introduced in: -
 
+### pk_index_large_sstable_bloom_filter_bits_per_key
+
+- Default: 10
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The bloom filter bits per key of the SST files that a large Primary Key index compaction writes in a shared-data cluster. A compaction is large when it merges the base level, or when its input is at least a quarter of the tablet's index files. These files hold most of the keys, so their bloom filters take up most of the resident index memory. Output of smaller compactions and memtable flushes always uses 10 bits per key. A lower value saves memory but raises the false positive rate, so loads that look up keys that do not exist yet, such as inserts of new keys and deletes of missing keys, read more index blocks when they publish. In internal tests, `8` reduced the resident bloom filter memory by about 18% with little effect on publish latency, while `6` reduced it by about 26% but tripled the index block reads of inserts of new keys. A new value applies to SST files that later compactions write. Existing files keep their bloom filters until a compaction rewrites them.
+- Introduced in: -
+
 ### pk_index_eager_build_threshold_bytes
 
 - Default: 104857600
