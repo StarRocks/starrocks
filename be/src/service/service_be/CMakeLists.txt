@@ -24,6 +24,7 @@ ADD_BE_LIB(ServiceBE
     internal_service.cpp
     lake_service.cpp
     starrocks_be.cpp
+    start_failure.cpp
     arrow_flight_sql_service.cpp
     arrow_flight_auth_server_middleware.cpp
 )
