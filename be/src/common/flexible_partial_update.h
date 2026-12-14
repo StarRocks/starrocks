@@ -105,7 +105,8 @@ using ColumnSetDictPtr = std::shared_ptr<ColumnSetDict>;
 // delta writers, which decode the set-ids when their memtables flush. txn_id is the key because it is the
 // one load identifier that the scanner (TBrokerScanRangeParams.txn_id), the sink and the writers all see.
 // A load must have ONE scanner-side dictionary, or two nodes would give the same set-id to different sets:
-// FE plans flexible partial update only for stream load, whose scan runs on a single node.
+// FE plans flexible partial update only for stream load and transaction stream load without channels, whose
+// scan runs on the single node that received the load (all the load calls of a transaction feed that one scan).
 //
 // An entry is reference-counted by its holders, because several pipelines of one node share a txn_id and
 // none of them can tell it is the last: every json reader of the load, the sink of each plan (which must
