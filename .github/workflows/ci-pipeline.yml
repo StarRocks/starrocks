@@ -931,6 +931,8 @@ jobs:
     needs: basic-checker
     name: SQL-Tester Lib UT
     if: needs.basic-checker.outputs.PASS == 'true'
+    # The SQL-tester runs on Python 3.9 (ci-tool bin/run-sql-tester.sh); setup-python has no 3.9 build for ubuntu-latest
+    container: python:3.9-slim
     steps:
       - uses: dorny/paths-filter@v3
         id: path-filter
@@ -944,12 +946,6 @@ jobs:
 
       - uses: actions/checkout@v6
         if: steps.path-filter.outputs.sqltester_lib == 'true'
-
-      # The SQL-tester runs on Python 3.9 (ci-tool bin/run-sql-tester.sh)
-      - uses: actions/setup-python@v5
-        if: steps.path-filter.outputs.sqltester_lib == 'true'
-        with:
-          python-version: '3.9'
 
       - name: SQL-Tester Lib Unit Tests
         if: steps.path-filter.outputs.sqltester_lib == 'true'
