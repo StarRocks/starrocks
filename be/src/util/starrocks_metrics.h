@@ -321,6 +321,9 @@ public:
     METRIC_DEFINE_INT_COUNTER(primary_key_wait_apply_done_total, MetricUnit::REQUESTS);
     METRIC_DEFINE_INT_COUNTER(pk_index_sst_read_error_total, MetricUnit::REQUESTS);
     METRIC_DEFINE_INT_COUNTER(pk_index_sst_write_error_total, MetricUnit::REQUESTS);
+    // One per index compaction, or sstable part of a parallel compaction, that a publish attempt drops because none of
+    // its input sstable filesets is in the index. Counted because filesets lost to a bug are dropped the same way.
+    METRIC_DEFINE_INT_COUNTER(lake_pk_index_compaction_dropped_total, MetricUnit::OPERATIONS);
 
     // StarOS shared-data fallback metrics. Incremented when StarOSWorker issues
     // a starlet get_shard_info() RPC to starmgr because the local cache did
