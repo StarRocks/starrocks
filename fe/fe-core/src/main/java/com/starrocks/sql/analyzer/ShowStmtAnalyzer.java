@@ -465,7 +465,7 @@ public class ShowStmtAnalyzer {
                                                 // In Mysql, the Type column should lowercase, and the Null column should uppercase.
                                                 // If you do not follow this specification, it may cause the BI system,
                                                 // such as superset, to fail to recognize the column type.
-                                                IndexSchemaProcNode.formatColumnType(column),
+                                                IndexSchemaProcNode.formatColumnType(column.getType()),
                                                 column.isAllowNull() ? SchemaConstants.YES : SchemaConstants.NO,
                                                 ((Boolean) column.isKey()).toString(),
                                                 defaultStr,
@@ -545,7 +545,7 @@ public class ShowStmtAnalyzer {
                                         // In Mysql, the Type column should lowercase, and the Null column should uppercase.
                                         // If you do not follow this specification, it may cause the BI system,
                                         // such as superset, to fail to recognize the column type.
-                                        IndexSchemaProcNode.formatColumnType(column),
+                                        IndexSchemaProcNode.formatColumnType(column.getType()),
                                         column.isAllowNull() ? SchemaConstants.YES : SchemaConstants.NO,
                                         ((Boolean) column.isKey()).toString(),
                                         defaultStr,

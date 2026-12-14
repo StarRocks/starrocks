@@ -208,18 +208,21 @@ col_name col_type [agg_type] [NULL | NOT NULL] [DEFAULT "default_value"] [AUTO_I
 
 在隔离的存算一体 OLAP 测试集群中，于 FE 启动前在 `fe.conf` 中将 [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table) 设为 `true`。请使用兼容的 FE 和 BE 构建。此实验功能仅覆盖建表，数据导入、存储生命周期和混合版本兼容性尚未纳入支持范围。
 
-仅支持 DUPLICATE KEY 表中允许 NULL 的标量值列。可指定 `DEFAULT NULL` 或省略默认值。`GEOGRAPHY` 使用球面边和 `OGC:CRS84`。`GEOMETRY('<CRS>')` 使用平面边并保留显式指定的 CRS 标识。GEO 列不能用作键列、排序列、分区列、分桶列、索引列（包括布隆过滤器）或生成列。暂不支持通过 CTAS、CREATE TABLE LIKE、ALTER ADD/MODIFY COLUMN 创建或修改 GEO 列，也不支持嵌套 GEO 列。
+仅支持 DUPLICATE KEY 表中允许 NULL 的标量值列。可指定 `DEFAULT NULL` 或省略默认值。`GEOGRAPHY` 使用球面边和 `OGC:CRS84`。`GEOMETRY('<CRS>')` 使用平面边，并将显式指定的 CRS 标识以 ASCII 大写形式存储。GEO 列不能用作键列、排序列、分区列、分桶列、索引列（包括布隆过滤器）或生成列。暂不支持通过 CTAS、CREATE TABLE LIKE、ALTER ADD/MODIFY COLUMN 创建或修改 GEO 列，也不支持嵌套 GEO 列。
 
 ```SQL
 CREATE TABLE locations (
     id BIGINT NOT NULL,
-    location GEOGRAPHY NULL DEFAULT NULL,
-    shape GEOMETRY('EPSG:03857') NULL DEFAULT NULL
+    location GEOGRAPHY NULL,
+    shape GEOMETRY('EpSg:03857') NULL,
+    custom_shape GEOMETRY('Local:City') NULL DEFAULT NULL
 )
 DUPLICATE KEY(id)
 DISTRIBUTED BY HASH(id) BUCKETS 1
 PROPERTIES ("replication_num" = "1");
 ```
+
+例如，`EpSg:03857` 存储为 `EPSG:03857`，SRID 为 3857；`Local:City` 存储为 `LOCAL:CITY`，无 SRID。`EPSG:03857` 与 `EPSG:3857` 是不同的标识，`EPSG:4326` 与 `OGC:CRS84` 也是不同的标识。
 
 ### `agg_type`
 

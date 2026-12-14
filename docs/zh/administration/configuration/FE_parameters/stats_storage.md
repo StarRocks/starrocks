@@ -326,7 +326,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Boolean
 - 单位: -
 - 是否可变: No
-- 描述: 仅在隔离的存算一体测试集群中启用实验性的原生 GEO 建表能力。在每个 FE 启动前在 `fe.conf` 中设置此参数。关闭后禁止新建 GEO 表，重启时仍可恢复已有的 GEO 元数据。混合版本运行和降级兼容性尚未验证。
+- 描述: 仅在隔离的存算一体测试集群中启用实验性的原生 GEO 建表能力。在每个 FE 启动前在 `fe.conf` 中设置此参数。关闭后禁止新建 GEO 表，重启时仍可恢复已有的 GEO 元数据。GEOMETRY 的 CRS 标识以 ASCII 大写形式存储（例如 `EpSg:03857` 转为 `EPSG:03857`，`Local:City` 转为 `LOCAL:CITY`）。混合版本运行和降级兼容性尚未验证。
 
 ### `enable_fast_schema_evolution`
 

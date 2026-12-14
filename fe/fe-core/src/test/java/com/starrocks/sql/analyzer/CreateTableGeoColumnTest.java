@@ -45,6 +45,7 @@ import static com.starrocks.type.GeoTypeDescriptor.LogicalType.GEOMETRY;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -53,8 +54,9 @@ class CreateTableGeoColumnTest {
     private static final String DB = "geo_ddl";
     private static final String DUPLICATE = " DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1";
     private static final String REPLICATION = " PROPERTIES('replication_num'='1')";
-    private static final String CREATE = "CREATE TABLE %s (id BIGINT NOT NULL, location GEOGRAPHY NULL DEFAULT NULL,"
-            + " shape GEOMETRY('EPSG:03857'))" + DUPLICATE + REPLICATION;
+    private static final String CREATE = "CREATE TABLE %s (id BIGINT NOT NULL, location GEOGRAPHY NULL,"
+            + " shape GEOMETRY('EpSg:03857') NULL, custom_shape GEOMETRY('Local:City') NULL DEFAULT NULL)"
+            + DUPLICATE + REPLICATION;
     private static ConnectContext context;
     private static StarRocksAssert sql;
     private boolean previousGate;
@@ -78,19 +80,39 @@ class CreateTableGeoColumnTest {
     }
 
     @Test
-    void createsNativeGeoColumnsAndPreservesTheirDescriptors() throws Exception {
+    void createsNativeGeoColumnsWithCanonicalDescriptors() throws Exception {
         sql.withTable(CREATE.formatted("locations"));
-        Table table = table("locations");
-        checkColumn(table.getColumn("location"), new GeoTypeDescriptor(GEOGRAPHY, SPHERICAL, "OGC:CRS84", 4326));
-        checkColumn(table.getColumn("shape"), new GeoTypeDescriptor(GEOMETRY, PLANAR, "EPSG:03857", 3857));
+        checkGeoColumns(table("locations"));
 
         List<List<String>> desc = show("DESC locations");
         assertEquals("bigint", desc.get(0).get(1));
         assertEquals("GEOGRAPHY", desc.get(1).get(1));
         assertEquals("GEOMETRY('EPSG:03857')", desc.get(2).get(1));
+        assertEquals("GEOMETRY('LOCAL:CITY')", desc.get(3).get(1));
         String ddl = show("SHOW CREATE TABLE locations").get(0).get(1);
         assertTrue(ddl.contains("`location` GEOGRAPHY"), ddl);
         assertTrue(ddl.contains("`shape` GEOMETRY('EPSG:03857')"), ddl);
+        assertTrue(ddl.contains("`custom_shape` GEOMETRY('LOCAL:CITY')"), ddl);
+
+        assertTrue(ddl.startsWith("CREATE TABLE `locations`"), ddl);
+        sql.withTable(ddl.replaceFirst("^CREATE TABLE `locations`", "CREATE TABLE `locations_copy`"));
+        checkGeoColumns(table("locations_copy"));
+    }
+
+    @Test
+    void preservesDistinctGeometryCrsIdentifiers() throws Exception {
+        sql.withTable("CREATE TABLE crs_identity (id BIGINT NOT NULL,"
+                + " shape GEOMETRY('EpSg:03857'), without_zero GEOMETRY('EPSG:3857'),"
+                + " epsg4326 GEOMETRY('EPSG:4326'), crs84 GEOMETRY('OGC:CRS84'))" + DUPLICATE + REPLICATION);
+        Table table = table("crs_identity");
+        assertNotEquals(table.getColumn("shape").getType(), table.getColumn("without_zero").getType());
+        assertNotEquals(table.getColumn("epsg4326").getType(), table.getColumn("crs84").getType());
+    }
+
+    private static void checkGeoColumns(Table table) {
+        checkColumn(table.getColumn("location"), new GeoTypeDescriptor(GEOGRAPHY, SPHERICAL, "OGC:CRS84", 4326));
+        checkColumn(table.getColumn("shape"), new GeoTypeDescriptor(GEOMETRY, PLANAR, "EPSG:03857", 3857));
+        checkColumn(table.getColumn("custom_shape"), new GeoTypeDescriptor(GEOMETRY, PLANAR, "LOCAL:CITY", null));
     }
 
     private static void checkColumn(Column column, GeoTypeDescriptor descriptor) {

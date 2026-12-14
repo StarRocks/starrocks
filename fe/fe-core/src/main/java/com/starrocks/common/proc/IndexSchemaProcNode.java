@@ -41,6 +41,7 @@ import com.starrocks.catalog.Column;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.SchemaConstants;
+import com.starrocks.type.Type;
 import org.apache.commons.lang.StringUtils;
 
 import java.util.Arrays;
@@ -99,7 +100,7 @@ public class IndexSchemaProcNode implements ProcNodeInterface {
             // such as superset, to fail to recognize the column type.
 
             List<String> rowList = Arrays.asList(column.getName(),
-                    formatColumnType(column),
+                    formatColumnType(column.getType()),
                     column.isAllowNull() ? SchemaConstants.YES : SchemaConstants.NO,
                     ((Boolean) column.isKey()).toString(),
                     defaultStr,
@@ -109,8 +110,8 @@ public class IndexSchemaProcNode implements ProcNodeInterface {
         return result;
     }
 
-    public static String formatColumnType(Column column) {
-        return column.getType().isGeoType() ? column.getType().toSql() : column.getType().canonicalName().toLowerCase();
+    public static String formatColumnType(Type type) {
+        return type.isGeoType() ? type.toSql() : type.canonicalName().toLowerCase();
     }
 
 }
