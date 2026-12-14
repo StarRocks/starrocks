@@ -216,7 +216,7 @@ public class AggregatePushDownUtils {
             }
             int aggregateIndex = aggregatePath.get(aggregatePath.size() - 1);
             realAggregate = replaceAggFuncArgument(mvRewriteContext, (CallOperator) parent.getChild(aggregateIndex),
-                    newArg0, aggregateIndex);
+                    newArg0, 0);
             ColumnRefOperator newAggColRef = queryColumnRefFactory.create(realAggregate,
                     realAggregate.getType(), realAggregate.isNullable());
             newAggregations.put(newAggColRef, realAggregate);
