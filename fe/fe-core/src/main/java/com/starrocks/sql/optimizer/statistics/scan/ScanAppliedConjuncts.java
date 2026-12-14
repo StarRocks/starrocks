@@ -15,11 +15,8 @@
 package com.starrocks.sql.optimizer.statistics.scan;
 
 import com.starrocks.catalog.OlapTable;
-<<<<<<< HEAD
-import com.starrocks.connector.statistics.AnalyzedPartitionAppliedConjunctResolver;
-=======
 import com.starrocks.common.AnalysisException;
->>>>>>> 5358b3a ([BugFix] Do not reapply the selectivity of partition expressions the pruner fully applied (#86850))
+import com.starrocks.connector.statistics.AnalyzedPartitionAppliedConjunctResolver;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.Operator;
