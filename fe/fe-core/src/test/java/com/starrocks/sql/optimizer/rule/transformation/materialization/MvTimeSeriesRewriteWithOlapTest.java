@@ -304,8 +304,7 @@ public class MvTimeSeriesRewriteWithOlapTest extends MVTestBase {
     }
 
     @Test
-    public void testAggregateTimeSeriesWithCountDistinctNullableRejected() throws Exception {
-        // COUNT(DISTINCT) with nullable column should NOT be rewritten (Bug A fix)
+    public void testAggregateTimeSeriesWithCountDistinctNullable() throws Exception {
         starRocksAssert.withRefreshedMaterializedView("create MATERIALIZED VIEW test_mv2\n" +
                 "PARTITION BY (dt)\n" +
                 "DISTRIBUTED BY RANDOM\n" +
@@ -318,12 +317,10 @@ public class MvTimeSeriesRewriteWithOlapTest extends MVTestBase {
                 "from t0 " +
                 "where k1 >= '2024-01-01 01:00:00'";
         String plan = getFragmentPlan(query);
-        // Should NOT contain the MV - rewrite should be rejected
-        PlanTestBase.assertNotContains(plan, "TABLE: test_mv2");
-        // Should scan base table t0
-        PlanTestBase.assertContains(plan, "     TABLE: t0");
-        // Should NOT contain array_length since rewrite is rejected for nullable column
-        PlanTestBase.assertNotContains(plan, "array_length");
+        PlanTestBase.assertContains(plan, "TABLE: test_mv2");
+        PlanTestBase.assertContains(plan, "TABLE: t0");
+        PlanTestBase.assertContains(plan, "array_length");
+        PlanTestBase.assertContains(plan, "array_remove");
         starRocksAssert.dropMaterializedView("test_mv2");
     }
 
@@ -351,8 +348,7 @@ public class MvTimeSeriesRewriteWithOlapTest extends MVTestBase {
     }
 
     @Test
-    public void testAggregateTimeSeriesWithMultiDistinctCountRejected() throws Exception {
-        // MULTI_DISTINCT_COUNT with nullable column should NOT be rewritten (same NULL semantics as COUNT DISTINCT)
+    public void testAggregateTimeSeriesWithNullableMultiDistinctCount() throws Exception {
         starRocksAssert.withRefreshedMaterializedView("create MATERIALIZED VIEW test_mv4\n" +
                 "PARTITION BY (dt)\n" +
                 "DISTRIBUTED BY RANDOM\n" +
@@ -365,10 +361,10 @@ public class MvTimeSeriesRewriteWithOlapTest extends MVTestBase {
                 "from t0 " +
                 "where k1 >= '2024-01-01 01:00:00'";
         String plan = getFragmentPlan(query);
-        // Should NOT contain the MV - rewrite should be rejected for nullable column
-        PlanTestBase.assertNotContains(plan, "TABLE: test_mv4");
-        // Should scan base table t0
-        PlanTestBase.assertContains(plan, "     TABLE: t0");
+        PlanTestBase.assertContains(plan, "TABLE: test_mv4");
+        PlanTestBase.assertContains(plan, "TABLE: t0");
+        PlanTestBase.assertContains(plan, "array_length");
+        PlanTestBase.assertContains(plan, "array_remove");
         starRocksAssert.dropMaterializedView("test_mv4");
     }
 
