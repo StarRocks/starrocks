@@ -952,7 +952,9 @@ public class QueryAnalyzer {
                             throw new SemanticException(Type.NOT_SUPPORT_JOIN_ERROR_MSG);
                         }
                         
-                        Type compatibleType = TypeManager.getCompatibleTypeForBinary(true, leftType, rightType);
+                        // USING is an equi-join, so ask for the equality compatible type, as the merged output
+                        // column does below; the range one has no common type for MAP or STRUCT.
+                        Type compatibleType = TypeManager.getCompatibleTypeForBinary(false, leftType, rightType);
                         if (!canCastTo(leftType, compatibleType) || !canCastTo(rightType, compatibleType)) {
                             throw new SemanticException(
                                     "USING column '%s' has incompatible types: %s and %s",
