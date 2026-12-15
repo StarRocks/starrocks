@@ -116,7 +116,9 @@ namespace {
 class PoolPinningBuffer final : public arrow::Buffer {
 public:
     PoolPinningBuffer(std::shared_ptr<arrow::Buffer> inner, std::shared_ptr<arrow::MemoryPool> pool)
-            : arrow::Buffer(inner->data(), inner->size()), _pool(std::move(pool)), _inner(std::move(inner)) {}
+            : arrow::Buffer(inner->data(), inner->size()), _pool(std::move(pool)), _inner(std::move(inner)) {
+        capacity_ = _inner->capacity();
+    }
 
     ~PoolPinningBuffer() override { _inner.reset(); }
 
@@ -139,6 +141,9 @@ arrow::Status AsyncParquetOutputStream::Write(const std::shared_ptr<arrow::Buffe
     }
     if (data == nullptr || data->size() == 0) {
         return arrow::Status::OK();
+    }
+    if (data->size() < formats::AsyncFlushOutputStream::BUFFER_MAX_SIZE) {
+        return Write(data->data(), data->size());
     }
     std::shared_ptr<arrow::Buffer> pinned =
             (_memory_pool != nullptr) ? std::make_shared<PoolPinningBuffer>(data, _memory_pool) : data;

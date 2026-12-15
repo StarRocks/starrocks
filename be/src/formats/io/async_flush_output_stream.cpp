@@ -160,12 +160,19 @@ Status AsyncFlushOutputStream::write(const std::shared_ptr<arrow::Buffer>& data)
 
     // 2. Directly enqueue fixed BUFFER_MAX_SIZE (16MB) zero-copy slices so every non-final
     //    multipart upload part has identical size (required by strict S3-compatible stores such as Cloudflare R2).
+    //    Tasks for a stream are enqueued in strict FIFO order, so account the full pinned buffer size on the
+    //    final zero-copy slice (when the last shared_ptr reference is actually released).
+    const int64_t pinned_bytes = std::max(data->size(), data->capacity());
     while (remaining >= BUFFER_MAX_SIZE) {
         constexpr int64_t part_size = BUFFER_MAX_SIZE;
+        const bool is_last_zero_copy_slice = (remaining - part_size) < BUFFER_MAX_SIZE;
+        const int64_t accounted_bytes = is_last_zero_copy_slice ? pinned_bytes : 0;
         std::shared_ptr<arrow::Buffer> part_buf =
                 (offset == 0 && part_size == data->size()) ? data : arrow::SliceBuffer(data, offset, part_size);
-        _releasable_bytes.fetch_add(part_size);
-        to_enqueue_tasks.emplace_back([this, buf = std::move(part_buf), part_size]() mutable {
+        if (accounted_bytes > 0) {
+            _releasable_bytes.fetch_add(accounted_bytes);
+        }
+        to_enqueue_tasks.emplace_back([this, buf = std::move(part_buf), accounted_bytes]() mutable {
             Status status;
             {
                 SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(
@@ -174,9 +181,11 @@ Status AsyncFlushOutputStream::write(const std::shared_ptr<arrow::Buffer>& data)
                     CurrentThread::current().set_query_id(_runtime_state->query_id());
                     CurrentThread::current().set_fragment_instance_id(_runtime_state->fragment_instance_id());
                 }
-                DeferOp op([this, &buf, part_size] {
-                    _releasable_bytes.fetch_sub(part_size);
+                DeferOp op([this, &buf, accounted_bytes] {
                     buf.reset();
+                    if (accounted_bytes > 0) {
+                        _releasable_bytes.fetch_sub(accounted_bytes);
+                    }
                     FAIL_POINT_TRIGGER_EXECUTE(async_flush_output_stream_sleep, { sleep(2); });
                 });
                 status = _file->append(Slice(buf->data(), buf->size()));
