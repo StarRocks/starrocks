@@ -89,8 +89,9 @@ public class PartitionValue implements ParseNode {
     /**
      * The value of a partition of a native table. BE NUL-pads a CHAR value in storage and cuts it at the first
      * NUL wherever it reads or routes one (the page decoder, datum_from_string, the partition router), so
-     * 'a\0b' is the CHAR value 'a' in a native table, and only a partition value cut the same way ever gets a
-     * row. External partition values name files and directories, so they keep their text and use getValue.
+     * 'a\0b' is the CHAR value 'a' in a native table: pruning and the duplicate check use the value cut the same
+     * way. BE's LIST router still compares the uncut row value, so OlapTableSink sends it the uncut value.
+     * External partition values name files and directories, so they keep their text and use getValue.
      * Only the uncut value is checked against the NULL partition marker: a CHAR value that merely starts with it,
      * such as '__STARROCKS_DEFAULT_PARTITION__\0b', is a non-null value and is cut to the marker's text.
      */

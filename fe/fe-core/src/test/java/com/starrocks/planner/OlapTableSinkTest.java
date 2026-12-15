@@ -684,6 +684,69 @@ public class OlapTableSinkTest {
         Assertions.assertTrue(sink.toThrift() instanceof TDataSink);
     }
 
+    // FE cuts a native CHAR LIST partition value at its first NUL, but BE routes a row by its uncut value, so the
+    // sink sends BE the values the partition was defined with: the row 'a\0b' still finds VALUES IN ('a\0b').
+    @Test
+    public void testCharListPartitionSendsDefinedValues(@Mocked GlobalStateMgr globalStateMgr,
+                                                        @Mocked GlobalTransactionMgr globalTransactionMgr)
+            throws StarRocksException {
+        TupleDescriptor tuple = getTuple();
+        Column charColumn = new Column("c", TypeFactory.createCharType(5));
+        ListPartitionInfo listPartitionInfo = new ListPartitionInfo(PartitionType.LIST,
+                Lists.newArrayList(charColumn));
+        Map<ColumnId, Column> idToColumn = Maps.newTreeMap(ColumnId.CASE_INSENSITIVE_ORDER);
+        idToColumn.put(ColumnId.create("c"), charColumn);
+        List<String> definedValues = Lists.newArrayList("a\0b", "x");
+        listPartitionInfo.setValues(1, definedValues);
+        listPartitionInfo.setLiteralExprValues(idToColumn, 1, definedValues);
+        listPartitionInfo.setReplicationNum(1, (short) 3);
+        Assertions.assertEquals("a", listPartitionInfo.getLiteralExprValues().get(1L).get(0).getStringValue());
+        MaterializedIndex index = new MaterializedIndex(1, MaterializedIndex.IndexState.NORMAL);
+        HashDistributionInfo distInfo = new HashDistributionInfo(
+                3, Lists.newArrayList(new Column("id", IntegerType.BIGINT)));
+        Partition partition = new Partition(1, 11, "p1", index, distInfo);
+
+        new Expectations() {
+            {
+                GlobalStateMgr.getCurrentState();
+                result = globalStateMgr;
+                globalStateMgr.getGlobalTransactionMgr();
+                result = globalTransactionMgr;
+                globalTransactionMgr.reserveExplicitTransactionLayout(anyLong, anyLong, anyLong);
+                result = null;
+                globalTransactionMgr.getTransactionState(anyLong, anyLong);
+                result = new TransactionState();
+                globalStateMgr.getNodeMgr().getClusterInfo();
+                result = new SystemInfoService();
+                dstTable.getId();
+                result = 1;
+                dstTable.getPartitions();
+                result = Lists.newArrayList(partition);
+                dstTable.getPartition(1L);
+                result = partition;
+                dstTable.getPartitionInfo();
+                result = listPartitionInfo;
+                dstTable.getPartitionColumns();
+                result = Lists.newArrayList(charColumn);
+                dstTable.getIdToColumn();
+                result = idToColumn;
+                dstTable.getDefaultDistributionInfo();
+                result = distInfo;
+            }
+        };
+
+        OlapTableSink sink = new OlapTableSink(dstTable, tuple, Lists.newArrayList(1L),
+                TWriteQuorumType.MAJORITY, false, false, false);
+        sink.init(new TUniqueId(1, 2), 3, 4, 1000);
+        sink.complete();
+
+        List<List<TExprNode>> inKeys =
+                sink.toThrift().getOlap_table_sink().getPartition().getPartitions().get(0).getIn_keys();
+        Assertions.assertEquals(2, inKeys.size());
+        Assertions.assertEquals("a\0b", inKeys.get(0).get(0).getString_literal().getValue());
+        Assertions.assertEquals("x", inKeys.get(1).get(0).getString_literal().getValue());
+    }
+
     private OlapTableSink buildSinkForReplicaCountTest(TupleDescriptor tuple, short replicationNum) {
         return buildSinkForReplicaCountTest(tuple, dstTable, replicationNum);
     }

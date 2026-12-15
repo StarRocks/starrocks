@@ -93,6 +93,7 @@ import com.starrocks.sql.analyzer.SelectAnalyzer;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.IndexDef.IndexType;
 import com.starrocks.sql.ast.KeysType;
+import com.starrocks.sql.ast.PartitionValue;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.ExprSubstitutionMap;
 import com.starrocks.sql.ast.expression.ExprSubstitutionVisitor;
@@ -124,6 +125,7 @@ import com.starrocks.thrift.TUniqueId;
 import com.starrocks.thrift.TWriteQuorumType;
 import com.starrocks.transaction.GlobalTransactionMgr;
 import com.starrocks.transaction.TransactionState;
+import com.starrocks.type.Type;
 import com.starrocks.warehouse.cngroup.ComputeResource;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -1257,7 +1259,7 @@ public class OlapTableSink extends DataSink {
                         ++selectNum;
                         TOlapTablePartition tPartition = new TOlapTablePartition();
                         tPartition.setId(physicalPartition.getId());
-                        setListPartitionValues(listPartitionInfo, partition, tPartition);
+                        setListPartitionValues(table, listPartitionInfo, partition, tPartition);
                         List<MaterializedIndex> indexes = selectWriteIndexes(
                                 table, physicalPartition, txnState, targetWriteIndexId);
                         setMaterializedIndexes(tPartition, indexes);
@@ -1330,23 +1332,56 @@ public class OlapTableSink extends DataSink {
                 .collect(Collectors.toList());
     }
 
-    private static void setListPartitionValues(ListPartitionInfo listPartitionInfo, Partition partition,
-                                               TOlapTablePartition tPartition) {
+    // TODO: Send the cut CHAR partition values (the LiteralExprs) once BE cuts a CHAR row value at its first NUL
+    //  before the LIST lookup (OlapTablePartitionParam::_find_tablets_with_list_partition), as the RANGE router
+    //  already does. FE cuts a native CHAR partition value at its first NUL (PartitionValue.getNativeValue), but BE
+    //  routes a row by its uncut value before padding it, so a cut key would turn away the row 'a\0b' that the
+    //  partition VALUES IN ('a\0b') takes today. Until then BE gets the uncut values the partition was defined with.
+    private static List<LiteralExpr> toInKey(List<String> definedValues, List<LiteralExpr> values,
+                                             List<Column> partitionColumns) throws StarRocksException {
+        if (definedValues == null || definedValues.size() != values.size()
+                || partitionColumns.size() != values.size()) {
+            return values;
+        }
+        List<LiteralExpr> inKey = new ArrayList<>(values.size());
+        for (int i = 0; i < values.size(); i++) {
+            Type type = partitionColumns.get(i).getType();
+            inKey.add(type.isChar() ? new PartitionValue(definedValues.get(i)).getValue(type) : values.get(i));
+        }
+        return inKey;
+    }
+
+    private static void setListPartitionValues(OlapTable table, ListPartitionInfo listPartitionInfo,
+                                               Partition partition, TOlapTablePartition tPartition)
+            throws StarRocksException {
         List<List<TExprNode>> inKeysExprNodes = new ArrayList<>();
+        List<Column> partitionColumns = table.getPartitionColumns();
+        boolean hasCharColumn = partitionColumns.stream().anyMatch(column -> column.getType().isChar());
 
         List<List<LiteralExpr>> multiValues = listPartitionInfo.getMultiLiteralExprValues().get(partition.getId());
         if (multiValues != null && !multiValues.isEmpty()) {
-            inKeysExprNodes = multiValues.stream()
-                    .map(OlapTableSink::literalExprsToTExprNodes)
-                    .collect(Collectors.toList());
+            List<List<String>> definedMultiValues = listPartitionInfo.getIdToMultiValues().get(partition.getId());
+            for (int i = 0; i < multiValues.size(); i++) {
+                List<LiteralExpr> inKey = multiValues.get(i);
+                if (hasCharColumn && definedMultiValues != null && definedMultiValues.size() == multiValues.size()) {
+                    inKey = toInKey(definedMultiValues.get(i), inKey, partitionColumns);
+                }
+                inKeysExprNodes.add(literalExprsToTExprNodes(inKey));
+            }
             tPartition.setIn_keys(inKeysExprNodes);
         }
 
         List<LiteralExpr> values = listPartitionInfo.getLiteralExprValues().get(partition.getId());
         if (values != null && !values.isEmpty()) {
-            inKeysExprNodes = values.stream()
-                    .map(value -> OlapTableSink.literalExprsToTExprNodes(Lists.newArrayList(value)))
-                    .collect(Collectors.toList());
+            List<String> definedValues = listPartitionInfo.getIdToValues().get(partition.getId());
+            inKeysExprNodes = new ArrayList<>(values.size());
+            for (int i = 0; i < values.size(); i++) {
+                List<LiteralExpr> inKey = Lists.newArrayList(values.get(i));
+                if (hasCharColumn && definedValues != null && definedValues.size() == values.size()) {
+                    inKey = toInKey(Lists.newArrayList(definedValues.get(i)), inKey, partitionColumns);
+                }
+                inKeysExprNodes.add(literalExprsToTExprNodes(inKey));
+            }
         }
 
         if (!inKeysExprNodes.isEmpty()) {
