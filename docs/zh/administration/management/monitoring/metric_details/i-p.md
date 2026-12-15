@@ -420,6 +420,12 @@ products: [oss, enterprise, cloud, anywhere]
 - 类型：瞬时值
 - 描述：仅存算分离模式。本 BE 上已缓存的主键索引中，MemTable（包括正在写入的和正在 Flush 的）占用的内存。`lake_pk_index_cache_index_block_bytes`、`lake_pk_index_cache_filter_bytes` 与本指标之和，即主键索引缓存计入的内存；`information_schema.be_tablets` 的 `INDEX_MEM` 按 tablet 给出的就是这部分内存。
 
+## `lake_pk_index_compaction_dropped_total`
+
+- 单位：计数
+- 类型：累积
+- 描述：仅存算分离模式。Publish 时被丢弃、未生效的主键索引 Compaction 结果数（包括并行 Compaction 中的 SST 部分）。丢弃的条件是：这次 Compaction 输入的各组 SST 文件，在 tablet 的主键索引中一组都找不到了。正常情况下，这是因为 Compaction 任务开始后发生了下列情况之一：跨集群数据迁移工具从存算一体集群全量复制了该 tablet；主键索引被重建，例如 `DROP PERSISTENT INDEX` 触发的重建；更早的一次 Compaction 已经替换了同一批 SST 文件，或者对它们重新分了组。被丢弃的结果写出的 SST 文件留给 Vacuum 清理。每丢弃一个结果计一次，一次 Publish 可能丢弃多个。Publish 重试时，重放中丢弃的每个结果都会再计一次，即使之前的尝试已经计过。如果该值的增长无法用上述原因解释，就需要排查，因为主键索引可能丢失了 SST 文件。可以在 BE 日志中查找对应的 WARNING `Drop index compaction whose input sstables were all replaced`，其中记录了 tablet 和事务。
+
 ## `lake_pk_index_load_duration_us`
 
 - 单位：us
@@ -778,7 +784,7 @@ products: [oss, enterprise, cloud, anywhere]
 - 单位：计数
 - 类型：累计
 - 标签：`request`（`put_object`、`head_object` 或 `get_object`），`result`（`expired`、`resend_fast`、`resend_slow`、`resend_error` 或 `no_budget`）
-- 描述：发往存算分离对象存储的小请求的快速重发（`enable_object_storage_fast_retry`）的事件数。`expired`：带短超时的一次发送没有及时收到响应，被中止；对 `get_object` 来说，是一次发送超过空闲时间限制都没有收到数据。`resend_fast`：一次重发在短超时内收到响应。`resend_slow`：一次重发收到了响应，但用时超过短超时。`resend_error`：一次重发以网络错误结束，之后由 SDK 按原来的方式重试。`no_budget`：预算（`object_storage_fast_retry_budget_percent`）用完，一次发送没有带短超时；对 `get_object` 来说，是一次发送超过了空闲时间限制，但因为预算用完没有被中止。在 `enable_poco_client_for_aws_sdk` 为 `false` 时注册。
+- 描述：发往存算分离对象存储的小请求的快速重发（`enable_object_storage_fast_retry`）的事件数。`expired`：带短超时的一次发送没有及时收到响应，被中止；对 `get_object` 来说，是一次发送超过空闲时间限制都没有收到数据。`resend_fast`：一次重发在短超时内收到响应。`resend_slow`：一次重发收到了响应，但用时超过短超时。`resend_error`：一次重发以网络错误结束，之后由 SDK 按原来的方式重试。`no_budget`：预算（`object_storage_fast_retry_budget_percent`、`object_storage_fast_retry_budget_max_tokens`）用完，一次发送没有带短超时；对 `get_object` 来说，是一次发送超过了空闲时间限制，但因为预算用完没有被中止。在 `enable_poco_client_for_aws_sdk` 为 `false` 时注册。
 - 引入版本：v4.2.1
 
 ## `object_storage_new_socket_total`
@@ -935,6 +941,25 @@ products: [oss, enterprise, cloud, anywhere]
 - 描述：此进程使用的内存。
 
 此指标包含 `passthrough_mem_bytes` 统计的本机 pass-through 缓冲内存。pass-through 指标是进程总量的组成部分，而非额外内存；计算总用量时不要将两个指标相加。此记账指标不等同于容器 RSS。
+
+## `process_memory_bytes`
+
+- 单位：字节
+- 类型：瞬时值
+- 描述：FE 进程的常驻内存（RSS），取自 `/proc/self/status` 中的 `VmRSS`。它包含 Java 堆中已经使用过的部分，以及堆以外的全部内存，例如 direct buffer、Metaspace 和线程栈。
+  - 在 FE 的 Prometheus 输出中，该指标名为 `starrocks_fe_process_memory_bytes`；在 `information_schema.fe_metrics` 中，名为 `process_memory_bytes`。
+  - 无法读取 RSS 时（例如在非 Linux 操作系统上），该值为 `-1`。
+
+## `process_memory_ratio`
+
+- 单位：百分比
+- 类型：瞬时值
+- 描述：`process_memory_bytes` 占 FE 进程内存上限的百分比，取值范围为 0～100，保留两位小数。如果 FE 进程所在的 cgroup 设置了内存上限（例如容器的内存限制）且该上限小于机器的物理内存，内存上限取该 cgroup 上限，否则取机器的物理内存。
+  - 在 FE 的 Prometheus 输出中，该指标名为 `starrocks_fe_process_memory_ratio`；在 `information_schema.fe_metrics` 中，名为 `process_memory_ratio`。
+  - 与 `heap_memory_ratio` 不同，该指标也反映 Java 堆以外的内存。但堆被整体使用过之后，它不再反映堆内的占用情况。
+  - 内存上限只在 FE 启动时读取一次。FE 运行期间修改了内存上限的，需要重启 FE 后该指标才会按新的上限计算。
+  - 只设置在上级 cgroup 上、而没有设置在 FE 进程自身所在 cgroup 上的内存上限，不会被识别。
+  - 无法读取 RSS 或内存上限时（例如在非 Linux 操作系统上），该值为 `-1`。
 
 ## `process_thread_num`
 

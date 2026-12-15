@@ -63,6 +63,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -323,5 +324,17 @@ public class DeltaLakeMetadataTest {
         // The next read loads the latest snapshot, past the query-level cache too.
         metadata.getTable(new ConnectContext(), "db1", "table1");
         Assertions.assertEquals(2, snapshotLoads.get());
+    }
+
+    // Delta Lake partitions are identity partitions, so the per-partition ANALYZE rows can estimate a scan
+    @Test
+    public void testPartitionColumnGranules() {
+        DeltaLakeTable table = new DeltaLakeTable(1, "delta0", "db1", "table1", Lists.newArrayList(),
+                Lists.newArrayList("Dt", "region"), null, null,
+                new MetastoreTable("db1", "table1", "path/to/table", 123));
+        Assertions.assertEquals(Map.of("dt", 0.0, "region", 0.0), table.getPartitionColumnGranules());
+        DeltaLakeTable unpartitioned = new DeltaLakeTable(1, "delta0", "db1", "table1", Lists.newArrayList(),
+                Lists.newArrayList(), null, null, new MetastoreTable("db1", "table1", "path/to/table", 123));
+        Assertions.assertTrue(unpartitioned.getPartitionColumnGranules().isEmpty());
     }
 }

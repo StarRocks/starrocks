@@ -549,6 +549,19 @@ public class OlapTableFactory implements AbstractTableFactory {
                 }
             }
 
+            if (properties != null && properties.containsKey(PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG)) {
+                if (!table.isCloudNativeTable()) {
+                    throw new DdlException("Property " + PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG +
+                            " can only be set for cloud native tables");
+                }
+                try {
+                    table.setEnableTabletWriteLog(PropertyAnalyzer.analyzeBooleanPropStrictly(properties,
+                            PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG, false));
+                } catch (SemanticException e) {
+                    throw new DdlException(e.getMessage(), e);
+                }
+            }
+
             try {
                 String forbiddenTimeRanges = PropertyAnalyzer.analyzeBaseCompactionForbiddenTimeRanges(properties);
                 CompactionControlScheduler.toQuartzExpression(forbiddenTimeRanges);

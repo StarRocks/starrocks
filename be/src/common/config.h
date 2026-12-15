@@ -611,6 +611,16 @@ CONF_mInt64(pk_index_parallel_compaction_task_split_threshold_bytes, "33554432")
 // Target file size for primary key index in shared-data mode.
 // Default is 64MB.
 CONF_mInt64(pk_index_target_file_size, "67108864");
+// Bloom filter bits per key of the sstables that a large shared-data primary key index compaction writes: one that
+// merges the base level, or whose inputs are at least a quarter of the tablet's index bytes. Those filesets hold most
+// keys, so their filters take most of the resident index memory. A lower value saves memory and raises the false
+// positive rate, so lookups of keys that do not exist (inserts, deletes of missing keys) read more blocks; 8 saves
+// about 18% of the filter memory. Smaller compaction outputs and memtable flushes always use 10.
+CONF_mInt32(pk_index_large_sstable_bloom_filter_bits_per_key, "10");
+// Prefix-compress the index block of new shared-data primary key index sstables (restart interval 16 instead of 1).
+// It shrinks the index block that stays in memory; a lookup of a key that is not in the sstable costs a little more.
+// Readers of every version accept both layouts.
+CONF_mBool(enable_pk_index_sstable_index_block_prefix_compression, "false");
 // Compaction score ratio for primary key index in shared-data mode.
 // E.g. if we have N fileset, the compaction score will be N * pk_index_compaction_score_ratio
 // Default is 1.5.
@@ -918,12 +928,13 @@ CONF_mBool(enable_lake_segment_metadata_filter, "true");
 
 // Once a query scan of a lake tablet has opened its segments, split or not, start filling the local cache with the
 // index pages its reads need next -- the short key index of every segment, the zone map, bloom filter and bitmap
-// index roots of the predicate columns and the ordinal index roots of the read columns -- asynchronously, without
-// waiting for them. The reads then join those fills instead of fetching one page after another. The bitmap index
-// lookups of EQ and IN predicates likewise ask for the dictionary pages of all their values at once, and then for the
-// pages of all the bitmaps they selected, before reading them. Takes effect only for queries and only while the remote
-// I/O scheduler is enabled and initialized (remote_io_scheduler_enable); otherwise, and when a file cannot be warmed,
-// the scan reads its index pages as before. Independent of lake_scan_parallel_segment_open.
+// index roots of the predicate columns, and the ordinal index roots of the read columns and the dictionary pages of
+// those whose data pages are all dictionary-encoded -- asynchronously, without waiting for them. The reads then join
+// those fills instead of fetching one page after another. The bitmap index lookups of EQ and IN predicates likewise
+// ask for the dictionary pages of all their values at once, and then for the pages of all the bitmaps they selected,
+// before reading them. Takes effect only for queries and only while the remote I/O scheduler is enabled and
+// initialized (remote_io_scheduler_enable); otherwise, and when a file cannot be warmed, the scan reads its index pages
+// as before. Independent of lake_scan_parallel_segment_open.
 CONF_mBool(lake_scan_warm_index, "true");
 
 // When a prepared-split scan's main morsel queue is momentarily empty (its seed page-pruning is still
@@ -1675,12 +1686,24 @@ CONF_mInt32(object_storage_fast_retry_get_short_attempts, "1");
 CONF_mInt64(object_storage_fast_retry_get_max_bytes, "1048576");
 // Upper bound of the extra requests that fast retry sends, in percent of the requests of each class on each
 // client. When sends that time out use up this budget, requests go without the short timeout until enough
-// requests complete normally. Each client starts with 100 tokens per class and holds at most 100. A request takes a
-// token before it is sent with the short timeout and gives it back unless that send times out, so concurrent
-// requests cannot exceed the budget; a request that finds no token goes without the short timeout. A GetObject takes
-// its token only when its idle limit runs out, to abort the send, and without one it is not aborted. 0 turns fast
-// retry off.
+// requests complete normally. Each client starts with object_storage_fast_retry_budget_max_tokens tokens per class,
+// and the tokens left never exceed that many. A request takes a token before it is sent with the short timeout and
+// gives it back unless that send times out, so concurrent requests cannot overdraw the budget; a request that finds
+// no token goes without the short timeout. Requests that complete normally earn tokens also while other sends hold
+// tokens, so the sends that hold a token at the same time can outnumber object_storage_fast_retry_budget_max_tokens.
+// A GetObject takes its token only when its idle limit runs out, to abort the send, and without one it is not
+// aborted. 0 turns fast retry off.
 CONF_mInt32(object_storage_fast_retry_budget_percent, "2");
+// Most tokens that the fast retry budget of each class holds on each client, and the tokens that each client starts
+// with. It bounds the extra requests that a burst of timeouts sends before object_storage_fast_retry_budget_percent
+// takes over. A PutObject or a HeadObject holds its token while its send carries the short timeout, so many such
+// sends in flight on one client can use up the tokens; the next ones then go without the short timeout until tokens
+// are given back or earned again. A change applies to the requests sent after it, also on the clients that exist
+// already; requests already in flight keep the value they started with. The tokens left are the value that a
+// request reads when it starts minus the tokens in use, that is taken and not yet given back or earned again, and
+// never less than 0. A change does not clear the tokens in use: with 10 of them, a value of 5 or 8 leaves no token,
+// 12 leaves 2 and 100 leaves 90. 0 turns fast retry off.
+CONF_mInt32(object_storage_fast_retry_budget_max_tokens, "100");
 
 // default: 16MB
 CONF_mInt64(experimental_s3_max_single_part_size, "16777216");
@@ -1785,7 +1808,7 @@ CONF_Int32(starlet_s3_client_num_instances_per_cache, "1");
 CONF_mBool(starlet_fs_read_prefetch_enable, "false");
 // prefetch threadpool size
 CONF_mInt32(starlet_fs_read_prefetch_threadpool_size, "128");
-// Remote I/O scheduler for shared-data reads (off by default). When enabled, every GET that a lake read issues to the
+// Remote I/O scheduler for shared-data reads (on by default). When enabled, every GET that a lake read issues to the
 // object store after a local cache miss is queued in one process-wide scheduler, which hands out the IOs -- one IO is a
 // GET of a cache block -- by weight: queries, loads, compaction and other background work share by
 // remote_read_*_weight, the resource groups of the queries share by their cpu_weight, and the queries of a group share
@@ -1795,7 +1818,7 @@ CONF_mInt32(starlet_fs_read_prefetch_threadpool_size, "128");
 // logs a warning and the remote reads keep their old paths. While enabled, io_coalesce_lake_read_enable is set to false
 // at startup and starlet_fs_read_prefetch_enable is forced off without changing its value; be.conf is not changed, so
 // a restart with the scheduler disabled restores both. Read once at startup.
-CONF_Bool(remote_io_scheduler_enable, "false");
+CONF_Bool(remote_io_scheduler_enable, "true");
 // Threads that run the scheduled remote GETs. The pool size caps how many GETs are in flight on the node. 0 (the
 // default) means as many as the lake scan threads (pipeline_connector_scan_thread_num_per_cpu x cores), following an
 // update of that config too, which must then leave at least one thread. Only used when remote_io_scheduler_enable is true. Like the other remote_read_* configs it
@@ -2562,6 +2585,14 @@ CONF_mInt32(finish_publish_version_internal, "100");
 
 CONF_mBool(enable_stream_load_verbose_log, "false");
 
+// Experimental. Accept flexible partial update loads on this node: a JSON stream load with
+// partial_update_mode=flexible_row, where each row updates only the columns present in it and the
+// omitted columns keep their current value. Shared-data primary key tables only, and the FE
+// config of the same name must be enabled too. Turn it on only after every BE/CN of the cluster runs
+// a version that supports it: a node that does not understand the per-row column sets would apply
+// such a load as a plain partial update and overwrite the omitted columns with NULL.
+CONF_mBool(enable_flexible_partial_update, "false");
+
 CONF_mInt32(get_txn_status_internal_sec, "10");
 
 CONF_mBool(dump_metrics_with_bvar, "true");
@@ -2876,7 +2907,8 @@ CONF_Int32(compaction_parallel_merge_init_threads, "16");
 // this pool, so increasing the count can increase CPU and memory contention as well as IO concurrency.
 CONF_Int32(compaction_parallel_merge_init_pool_threads, "64");
 
-// Enable tablet write log tracking for write amplification analysis
+// Enable tablet write log tracking for write amplification analysis, for every table on this node. A single
+// table is tracked with its enable_tablet_write_log property, whatever this config says.
 CONF_mBool(enable_tablet_write_log, "false");
 // Maximum number of log entries to keep in memory buffer (per CN/BE)
 CONF_mInt32(tablet_write_log_buffer_size, "100000");

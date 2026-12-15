@@ -514,6 +514,14 @@ StatusOr<std::unique_ptr<SizeTieredLevel>> SizeTieredCompactionPolicy::pick_max_
                                              selected_level->score);
 }
 
+// The fewest effective segments a size-tiered level needs before an automatic compaction picks it.
+// size_tiered_compaction_score() applies the same bound to the level it selects, so a level below it
+// scores 0 instead of the segment count that would make FE schedule a compaction picking nothing.
+static int64_t size_tiered_min_compaction_segment_num() {
+    return std::max<int64_t>(
+            2, std::min(config::min_cumulative_compaction_num_singleton_deltas, config::size_tiered_level_multiple));
+}
+
 StatusOr<std::vector<RowsetPtr>> SizeTieredCompactionPolicy::pick_rowsets() {
     bool forced_base_compaction = false;
     ASSIGN_OR_RETURN(auto selected_level, pick_max_level(*_tablet_metadata, _force_base_compaction,
@@ -522,9 +530,7 @@ StatusOr<std::vector<RowsetPtr>> SizeTieredCompactionPolicy::pick_rowsets() {
     if (selected_level == nullptr) {
         return input_rowsets;
     }
-    int64_t level_multiple = config::size_tiered_level_multiple;
-    auto min_compaction_segment_num =
-            std::max<int64_t>(2, std::min(config::min_cumulative_compaction_num_singleton_deltas, level_multiple));
+    auto min_compaction_segment_num = size_tiered_min_compaction_segment_num();
     if (_force_base_compaction) { // make sure there is only one rowset
         min_compaction_segment_num = 2;
     }
@@ -598,6 +604,13 @@ double size_tiered_compaction_score(const std::shared_ptr<const TabletMetadataPB
     }
     auto selected_level = std::move(selected_level_or).value();
     if (selected_level == nullptr) {
+        return 0;
+    }
+    // An automatic compaction leaves a level below the minimum alone (see pick_rowsets()). Scoring it
+    // anyway lets FE schedule the partition whenever lake_compaction_score_selector_min_score is at or
+    // below that score, and every such compaction then commits a version with no input rowsets and
+    // leaves the score as it was, so FE schedules it again after lake_compaction_interval_ms_on_success.
+    if (selected_level->segment_num < size_tiered_min_compaction_segment_num()) {
         return 0;
     }
     return selected_level->segment_num;

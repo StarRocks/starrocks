@@ -24,7 +24,6 @@ import com.starrocks.catalog.AggregateFunction;
 import com.starrocks.catalog.ColocateTableIndex;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.ColumnAccessPath;
-import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.JDBCTable;
@@ -57,6 +56,7 @@ import com.starrocks.common.LocalExchangerType;
 import com.starrocks.common.Pair;
 import com.starrocks.common.PatternMatcher;
 import com.starrocks.common.StarRocksException;
+import com.starrocks.common.VectorSearchOptions;
 import com.starrocks.connector.BucketProperty;
 import com.starrocks.connector.delta.DeltaLakePreimagePredicates;
 import com.starrocks.connector.iceberg.ScalarOperatorToIcebergExpr;
@@ -274,7 +274,6 @@ import java.util.stream.Stream;
 
 import static com.starrocks.catalog.Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF;
 import static com.starrocks.sql.common.ErrorType.INTERNAL_ERROR;
-import static com.starrocks.sql.common.ErrorType.UNSUPPORTED;
 import static com.starrocks.sql.common.UnsupportedException.unsupportedException;
 import static com.starrocks.sql.optimizer.operator.scalar.ScalarOperator.isColumnEqualConstant;
 import static com.starrocks.thrift.PlanNodesConstants.ROW_ID_COLUMN_NAME;
@@ -715,8 +714,12 @@ public class PlanFragmentBuilder {
                     .collect(Collectors.toSet());
             // Empty outputColumnIds means that the expression after ScanNode does not need any column from ScanNode.
             // However, at least one column needs to be output, so choose one column as the row carrier.
-            if (requiredColumns.isEmpty()) {
-                SlotDescriptor carrier = chooseRowCarrierSlot(node, scanNode, predicates, referenceTable, context);
+            // The ANN distance column is filled in by the BE after the storage read, so a scan that outputs nothing
+            // else still needs a carrier: without one its storage schema is empty.
+            Set<Integer> syntheticSlotIds = getSyntheticSlotIds(node);
+            if (syntheticSlotIds.containsAll(requiredColumns)) {
+                SlotDescriptor carrier =
+                        chooseRowCarrierSlot(node, scanNode, predicates, referenceTable, context, syntheticSlotIds);
                 if (carrier != null) {
                     requiredColumns.add(carrier.getId().asInt());
                 }
@@ -755,11 +758,22 @@ public class PlanFragmentBuilder {
             scanNode.setUnUsedOutputStringColumns(unUsedOutputColumnIds);
         }
 
+        private Set<Integer> getSyntheticSlotIds(PhysicalOlapScanOperator node) {
+            Set<Integer> ids = new HashSet<>();
+            VectorSearchOptions vectorSearchOptions = node.getVectorSearchOptions();
+            if (vectorSearchOptions != null && vectorSearchOptions.isEnableUseANN()) {
+                ids.add(vectorSearchOptions.getDistanceSlotId());
+            }
+            return ids;
+        }
+
         // Keeping the carrier off the wide predicate columns is what leaves them prunable after an index filter.
         private SlotDescriptor chooseRowCarrierSlot(PhysicalOlapScanOperator node, OlapScanNode scanNode,
                                                     List<ScalarOperator> predicates, OlapTable referenceTable,
-                                                    ExecPlan context) {
-            List<SlotDescriptor> slots = scanNode.getSlots();
+                                                    ExecPlan context, Set<Integer> syntheticSlotIds) {
+            List<SlotDescriptor> slots = scanNode.getSlots().stream()
+                    .filter(slot -> !syntheticSlotIds.contains(slot.getId().asInt()))
+                    .collect(Collectors.toList());
             if (slots.isEmpty()) {
                 return null;
             }
@@ -777,7 +791,9 @@ public class PlanFragmentBuilder {
                 return cheapest;
             }
 
-            SlotDescriptor rowIdCarrier = addRowIdCarrierSlot(scanNode, predicates, referenceTable, context);
+            // The ANN read path has not been taught to carry a virtual row id; use a real column there.
+            SlotDescriptor rowIdCarrier = syntheticSlotIds.isEmpty() ?
+                    addRowIdCarrierSlot(scanNode, predicates, referenceTable, context) : null;
             return rowIdCarrier != null ? rowIdCarrier : slots.get(0);
         }
 
@@ -3058,7 +3074,6 @@ public class PlanFragmentBuilder {
                             new AggregationNode(context.getNextNodeId(), inputFragment.getPlanRoot(),
                                     aggInfo);
                 } else if (!node.isSplit()) {
-                    rewriteAggDistinctFirstStageFunction(aggregateExprList);
                     AggregateInfo aggInfo = AggregateInfo.create(
                             groupingExpressions,
                             aggregateExprList,
@@ -3246,56 +3261,6 @@ public class PlanFragmentBuilder {
                 hasColocateChild |= hasColocateScanChild(child);
             }
             return hasColocateChild;
-        }
-
-        public void rewriteAggDistinctFirstStageFunction(List<FunctionCallExpr> aggregateExprList) {
-            int singleDistinctCount = 0;
-            int singleDistinctIndex = 0;
-            FunctionCallExpr functionCallExpr = null;
-            for (int i = 0; i < aggregateExprList.size(); ++i) {
-                FunctionCallExpr callExpr = aggregateExprList.get(i);
-                if (callExpr.isDistinct()) {
-                    ++singleDistinctCount;
-                    functionCallExpr = callExpr;
-                    singleDistinctIndex = i;
-                }
-            }
-            if (singleDistinctCount == 1) {
-                FunctionCallExpr replaceExpr = null;
-                final String functionName = functionCallExpr.getFunctionName();
-                if (functionName.equalsIgnoreCase(FunctionSet.COUNT)) {
-                    replaceExpr = new FunctionCallExpr(FunctionSet.MULTI_DISTINCT_COUNT, functionCallExpr.getParams());
-                    replaceExpr.setFn(ExprUtils.getBuiltinFunction(FunctionSet.MULTI_DISTINCT_COUNT,
-                            functionCallExpr.getFn().getArgs(),
-                            IS_NONSTRICT_SUPERTYPE_OF));
-                    replaceExpr.getParams().setIsDistinct(false);
-                    replaceExpr.setType(functionCallExpr.getType());
-                } else if (functionName.equalsIgnoreCase(FunctionSet.SUM)) {
-                    replaceExpr = new FunctionCallExpr(FunctionSet.MULTI_DISTINCT_SUM, functionCallExpr.getParams());
-                    Function multiDistinctSum = DecimalV3FunctionAnalyzer.convertSumToMultiDistinctSum(
-                            functionCallExpr.getFn(), functionCallExpr.getChild(0).getType());
-                    replaceExpr.setFn(multiDistinctSum);
-                    replaceExpr.getParams().setIsDistinct(false);
-                    replaceExpr.setType(functionCallExpr.getType());
-                } else if (functionName.equals(FunctionSet.ARRAY_AGG)) {
-                    replaceExpr = new FunctionCallExpr(FunctionSet.ARRAY_AGG_DISTINCT, functionCallExpr.getParams());
-                    AggregateFunction fn = (AggregateFunction) ExprUtils.getArrayAggDistinctFunction(
-                            functionCallExpr.getFn().getArgs());
-                    if (fn == null) {
-                        throw new StarRocksPlannerException(UNSUPPORTED,
-                                "array_agg(distinct) does not support type %s", functionCallExpr.getChild(0).getType());
-                    }
-                    fn = DecimalV3FunctionAnalyzer.rectifyAggregationFunction(
-                            fn, functionCallExpr.getFn().getArgs()[0], functionCallExpr.getFn().getReturnType());
-
-                    replaceExpr.setFn(fn);
-                    replaceExpr.getParams().setIsDistinct(false);
-                    replaceExpr.setType(functionCallExpr.getType());
-                }
-
-                Preconditions.checkState(replaceExpr != null, functionName + " does not support distinct");
-                aggregateExprList.set(singleDistinctIndex, replaceExpr);
-            }
         }
 
         // For SQL: select count(id_int) as a, sum(DISTINCT id_bigint) as b from test_basic group by id_int;

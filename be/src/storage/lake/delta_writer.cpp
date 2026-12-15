@@ -30,6 +30,7 @@
 #include "common/config_lake_fwd.h"
 #include "common/config_primary_key_fwd.h"
 #include "common/config_storage_fwd.h"
+#include "common/flexible_partial_update.h"
 #include "common/system/master_info.h"
 #include "compute_env/load_spill/load_spill_block_manager.h"
 #include "fs/bundle_file.h"
@@ -41,6 +42,7 @@
 #include "storage/chunk_helper.h"
 #include "storage/del_vector.h"
 #include "storage/delta_writer.h"
+#include "storage/flexible_row_merger.h"
 #include "storage/lake/filenames.h"
 #include "storage/lake/load_spill_pipeline_merge_context.h"
 #include "storage/lake/meta_file.h"
@@ -125,11 +127,12 @@ public:
                              bool miss_auto_increment_column, int64_t db_id, int64_t table_id,
                              int64_t immutable_tablet_size, MemTracker* mem_tracker, int64_t max_buffer_size,
                              int64_t schema_id, const PartialUpdateMode& partial_update_mode,
-                             const std::map<string, string>* column_to_expr_value, PUniqueId load_id,
-                             RuntimeProfile* profile, BundleWritableFileContext* bundle_writable_file_context,
+                             bool flexible_partial_update, const std::map<string, string>* column_to_expr_value,
+                             PUniqueId load_id, RuntimeProfile* profile,
+                             BundleWritableFileContext* bundle_writable_file_context,
                              GlobalDictByNameMaps* global_dicts, bool is_multi_statements_txn, bool multi_node_write,
                              std::shared_ptr<const TabletSchema> tablet_schema, bool force_build_vector_index_inline,
-                             std::shared_ptr<FlatJsonConfig> flat_json_config)
+                             std::shared_ptr<FlatJsonConfig> flat_json_config, bool enable_tablet_write_log)
             : _tablet_manager(tablet_manager),
               _tablet_id(tablet_id),
               _txn_id(txn_id),
@@ -145,6 +148,7 @@ public:
               _merge_condition(std::move(merge_condition)),
               _miss_auto_increment_column(miss_auto_increment_column),
               _partial_update_mode(partial_update_mode),
+              _flexible_partial_update(flexible_partial_update),
               _column_to_expr_value(column_to_expr_value),
               _load_id(std::move(load_id)),
               _profile(profile),
@@ -153,7 +157,8 @@ public:
               _is_multi_statements_txn(is_multi_statements_txn),
               _multi_node_write(multi_node_write),
               _force_build_vector_index_inline(force_build_vector_index_inline),
-              _flat_json_config(std::move(flat_json_config)) {}
+              _flat_json_config(std::move(flat_json_config)),
+              _enable_tablet_write_log(enable_tablet_write_log) {}
 
     ~DeltaWriterImpl() = default;
 
@@ -260,6 +265,9 @@ private:
 
     bool is_partial_update() const;
 
+    // Flexible partial update: record the load's per-row column-set dictionary in the txn meta.
+    Status fold_column_set_dict(TxnLogPB_OpWrite* op_write) const;
+
     Status merge_blocks_to_segments();
 
     bool should_enable_load_spill() const;
@@ -299,9 +307,16 @@ private:
     // _write_schema->num_columns() < _tablet_schema->num_columns() means this is a partial update
     std::shared_ptr<const TabletSchema> _write_schema;
 
-    // Subscripts in _tablet_schema for each column in _write_schema
-    // Would be empty if the _write_schema is the same as _tablet_schema, otherwise
-    // _write_column_ids.size() == _write_schema->num_columns()
+    // Subscripts in _tablet_schema for each column in _write_schema.
+    // Empty when _write_schema equals _tablet_schema. Otherwise it holds one entry per REAL tablet
+    // column of _write_schema, in the same order, so _write_column_ids[i] describes _write_schema
+    // column i.
+    //
+    // A flexible partial update breaks the "sizes are equal" form of that: _write_schema carries a
+    // trailing synthetic "__cset__" set-id column that maps to no tablet column and therefore has no
+    // entry here, so num_columns() is one LARGER. Code that walks _write_schema and indexes into this
+    // vector is only safe because "__cset__" is appended LAST and skipped by uid -- moving it
+    // anywhere else would silently misalign every column after it (wrong column ids, not a crash).
     std::vector<int32_t> _write_column_ids;
 
     // Converted from |_write_schema|.
@@ -322,8 +337,6 @@ private:
 
     PartialUpdateMode _partial_update_mode;
     bool _partial_schema_with_sort_key_conflict = false;
-<<<<<<< HEAD
-=======
     // Flexible partial update: the explicit PTabletWriterOpenRequest.flexible_partial_update flag threaded
     // in through DeltaWriterBuilder::set_flexible_partial_update (never inferred from the slot names).
     // When true FE has injected the hidden "__cset__" slot directly before "__op".
@@ -340,7 +353,6 @@ private:
     static constexpr int32_t kSetDeclaresSortKey = -1;
     static constexpr int32_t kSetUnchecked = -2;
     std::vector<int32_t> _omitted_sort_key_column_of_set;
->>>>>>> ce8177c ([Enhancement] Allow flexible partial update on a table whose sort key holds a value column (#85848))
 
     int64_t _last_write_ts = 0;
 
@@ -370,6 +382,9 @@ private:
     bool _force_build_vector_index_inline = false;
     // Table flat_json.* settings from the load request; forwarded to the tablet writer when set.
     std::shared_ptr<FlatJsonConfig> _flat_json_config;
+    // The table's enable_tablet_write_log property from the load request: record this write in
+    // be_tablet_write_log even when config::enable_tablet_write_log is off.
+    bool _enable_tablet_write_log = false;
 
     // Record the time when DeltaWriter is opened
     int64_t _begin_time_ms = 0;
@@ -552,11 +567,28 @@ Status DeltaWriterImpl::build_schema_and_writer() {
                     "Failed to create flush token for delta writer, tablet_id={}, txn_id={}", _tablet_id, _txn_id));
         }
         _write_schema_for_mem_table = MemTable::convert_schema(_write_schema, _slots);
+        if (_flexible_partial_update) {
+            // init_write_schema() appends "__cset__" as the last column of _write_schema, and "__op", when
+            // the load has it, follows it in the memtable schema.
+            const int cset_column = static_cast<int>(_write_schema->num_columns()) - 1;
+            const int last_field = static_cast<int>(_write_schema_for_mem_table.num_fields()) - 1;
+            DCHECK_EQ(LOAD_CSET_COLUMN, _write_schema_for_mem_table.field(cset_column)->name());
+            const int op_column = last_field > cset_column ? last_field : -1;
+            _flexible_row_merger =
+                    std::make_unique<FlexibleRowMerger>(_txn_id, _write_schema_for_mem_table, cset_column, op_column);
+            // MemTable::insert() fills memtable column i from slot i.
+            _cset_slot_id = (*_slots)[cset_column]->id();
+            _op_slot_id = op_column >= 0 ? (*_slots)[op_column]->id() : -1;
+        }
 
-        DCHECK_LE(_write_schema->num_columns(), _tablet_schema->num_columns());
+        // A flexible partial update appends a synthetic "__cset__" column to _write_schema that maps to
+        // no tablet column, so _write_schema may hold one column more than the tablet schema and
+        // _write_column_ids is exactly one shorter than _write_schema.
+        const size_t synthetic_columns = _flexible_partial_update ? 1 : 0;
+        DCHECK_LE(_write_schema->num_columns(), _tablet_schema->num_columns() + synthetic_columns);
         DCHECK_GE(_write_schema_for_mem_table.num_fields(), _write_schema->num_columns());
         if (_write_schema->num_columns() < _tablet_schema->num_columns()) {
-            DCHECK_EQ(_write_column_ids.size(), _write_schema->num_columns());
+            DCHECK_EQ(_write_column_ids.size() + synthetic_columns, _write_schema->num_columns());
         }
 
         if (_tablet_schema->keys_type() == KeysType::PRIMARY_KEYS && is_partial_update() &&
@@ -578,54 +610,6 @@ Status DeltaWriterImpl::build_schema_and_writer() {
     return Status::OK();
 }
 
-<<<<<<< HEAD
-=======
-void DeltaWriterImpl::init_memtable_schema() {
-    _write_schema_for_mem_table = MemTable::convert_schema(_write_schema, _slots);
-    if (_flexible_partial_update) {
-        // init_write_schema() appends "__cset__" as the last column of _write_schema, and "__op", when
-        // the load has it, follows it in the memtable schema.
-        const int cset_column = static_cast<int>(_write_schema->num_columns()) - 1;
-        const int last_field = static_cast<int>(_write_schema_for_mem_table.num_fields()) - 1;
-        DCHECK_EQ(LOAD_CSET_COLUMN, _write_schema_for_mem_table.field(cset_column)->name());
-        const int op_column = last_field > cset_column ? last_field : -1;
-        _flexible_row_merger =
-                std::make_unique<FlexibleRowMerger>(_txn_id, _write_schema_for_mem_table, cset_column, op_column);
-        // MemTable::insert() fills memtable column i from slot i.
-        _cset_slot_id = (*_slots)[cset_column]->id();
-        _op_slot_id = op_column >= 0 ? (*_slots)[op_column]->id() : -1;
-    }
-
-    // A flexible partial update appends a synthetic "__cset__" column to _write_schema that maps to
-    // no tablet column, so _write_schema may hold one column more than the tablet schema and
-    // _write_column_ids is exactly one shorter than _write_schema.
-    const size_t synthetic_columns = _flexible_partial_update ? 1 : 0;
-    DCHECK_LE(_write_schema->num_columns(), _tablet_schema->num_columns() + synthetic_columns);
-    DCHECK_GE(_write_schema_for_mem_table.num_fields(), _write_schema->num_columns());
-    if (_write_schema->num_columns() < _tablet_schema->num_columns()) {
-        DCHECK_EQ(_write_column_ids.size() + synthetic_columns, _write_schema->num_columns());
-    }
-}
-
-void DeltaWriterImpl::init_partial_update_buffer_limit() {
-    if (_tablet_schema->keys_type() == KeysType::PRIMARY_KEYS && is_partial_update() &&
-        _partial_update_mode != PartialUpdateMode::COLUMN_UPDATE_MODE &&
-        _partial_update_mode != PartialUpdateMode::COLUMN_UPSERT_MODE) {
-        // calucate max buffer rows for partial update (row mode).
-        int64_t avg_row_size = _tablet_manager->get_average_row_size_from_latest_metadata(_tablet_id);
-        if (avg_row_size <= 0) {
-            // If tablet is a new created tablet and has no historical data, average_row_size is 0
-            // And we use schema size as average row size. If there are complex type(i.e. BITMAP/ARRAY) or varchar,
-            // we will consider it as 16 bytes.
-            avg_row_size = _tablet_schema->estimate_row_size(16);
-        }
-        if (avg_row_size > 0) {
-            _max_buffer_rows = _max_buffer_size / avg_row_size;
-        }
-    }
-}
-
->>>>>>> ce8177c ([Enhancement] Allow flexible partial update on a table whose sort key holds a value column (#85848))
 inline Status DeltaWriterImpl::reset_memtable() {
     RETURN_IF_ERROR(build_schema_and_writer());
     // Install the memtable only once prepare() accepts it. write() skips this function while _mem_table is set, so a
@@ -638,6 +622,10 @@ inline Status DeltaWriterImpl::reset_memtable() {
     } else {
         mem_table = std::make_unique<MemTable>(_tablet_id, &_write_schema_for_mem_table, _mem_table_sink.get(),
                                                _max_buffer_size, _mem_tracker);
+    }
+
+    if (_flexible_row_merger != nullptr) {
+        mem_table->set_flexible_row_merger(_flexible_row_merger.get());
     }
 
     PrimaryKeyEncodingType pk_encoding_type = PrimaryKeyEncodingType::PK_ENCODING_TYPE_NONE;
@@ -939,10 +927,6 @@ Status DeltaWriterImpl::init_write_schema() {
     const auto has_op_column = (this->_slots->size() > 0 && this->_slots->back()->col_name() == "__op");
     const auto write_columns = has_op_column ? _slots->size() - 1 : _slots->size();
 
-<<<<<<< HEAD
-    // maybe partial update, change to partial tablet schema
-    if (_tablet_schema->keys_type() == KeysType::PRIMARY_KEYS && write_columns < _tablet_schema->num_columns()) {
-=======
     // Flexible partial update: _flexible_partial_update is the explicit PTabletWriterOpenRequest flag, and
     // when it is set FE has injected the hidden "__cset__" SMALLINT slot directly before "__op". FE plans
     // it only for primary key tables, in row mode and without merge_condition; reject anything else here,
@@ -972,10 +956,14 @@ Status DeltaWriterImpl::init_write_schema() {
     // chunk would have one column fewer than _slots.
     if (_tablet_schema->keys_type() == KeysType::PRIMARY_KEYS &&
         (write_columns < _tablet_schema->num_columns() || _flexible_partial_update)) {
->>>>>>> ce8177c ([Enhancement] Allow flexible partial update on a table whose sort key holds a value column (#85848))
         _write_column_ids.reserve(write_columns);
         for (auto i = 0; i < write_columns; ++i) {
             const auto& slot_col_name = (*_slots)[i]->col_name();
+            // "__cset__" is not a tablet column: it stays out of _write_column_ids (which keeps meaning
+            // the real columns this load writes) and is appended to the write schema below.
+            if (_flexible_partial_update && slot_col_name == LOAD_CSET_COLUMN) {
+                continue;
+            }
             int32_t index = _tablet_schema->field_index(slot_col_name);
             if (index < 0) {
                 return Status::InvalidArgument(strings::Substitute("Invalid column name: $0", slot_col_name));
@@ -986,7 +974,17 @@ Status DeltaWriterImpl::init_write_schema() {
         std::sort(sort_key_idxes.begin(), sort_key_idxes.end());
         _partial_schema_with_sort_key_conflict = starrocks::DeltaWriter::is_partial_update_with_sort_key_conflict(
                 _partial_update_mode, _write_column_ids, sort_key_idxes, _tablet_schema->num_key_columns());
-        _write_schema = TabletSchema::create(_tablet_schema, _write_column_ids);
+        auto write_schema = TabletSchema::create(_tablet_schema, _write_column_ids);
+        if (_flexible_partial_update) {
+            // The per-row set-id travels into the written segment as a real column under a reserved
+            // unique id, LAST, so it shifts no real column (see _write_column_ids).
+            TabletColumn cset_col(STORAGE_AGGREGATE_REPLACE, LogicalType::TYPE_SMALLINT, /*is_nullable=*/false);
+            cset_col.set_name(LOAD_CSET_COLUMN);
+            cset_col.set_unique_id(kCsetReservedColumnUid);
+            cset_col.set_length(sizeof(int16_t));
+            write_schema->append_column(cset_col);
+        }
+        _write_schema = write_schema;
     }
 
     auto sort_key_idxes = _write_schema->sort_key_idxes();
@@ -1008,7 +1006,40 @@ Status DeltaWriterImpl::init_write_schema() {
 }
 
 bool DeltaWriterImpl::is_partial_update() const {
-    return _write_schema->num_columns() < _tablet_schema->num_columns();
+    // A flexible load is a partial update even when the union of its column sets covers every column:
+    // _write_schema (those columns plus "__cset__") is then not narrower than the tablet schema, but each
+    // row still writes only the columns it declares.
+    return _flexible_partial_update || _write_schema->num_columns() < _tablet_schema->num_columns();
+}
+
+Status DeltaWriterImpl::fold_column_set_dict(TxnLogPB_OpWrite* op_write) const {
+    // Every flushed row carries a set id of this writer's dictionary (FlexibleRowMerger), which the merge of
+    // each memtable filled from the load's dictionary. A missing dictionary cannot be read as "no column
+    // sets": applied as a plain partial update, the load would overwrite every column a row did not
+    // declare with its NULL placeholder. Fail the load instead.
+    const auto column_sets = _flexible_row_merger != nullptr ? _flexible_row_merger->column_sets()
+                                                             : std::vector<std::vector<uint32_t>>();
+    if (column_sets.empty()) {
+        if (op_write->rowset().num_rows() > 0) {
+            return Status::InternalError(fmt::format(
+                    "flexible partial update: the per-row column-set dictionary of txn {} is missing on this node",
+                    _txn_id));
+        }
+        // Nothing was written, so there is no set-id to decode.
+        return Status::OK();
+    }
+    auto* txn_meta = op_write->mutable_txn_meta();
+    for (const auto& columns : column_sets) {
+        auto* set_pb = txn_meta->add_distinct_column_sets();
+        for (auto column : columns) {
+            // The sets hold memtable columns, the first of which are the columns of _write_schema; the
+            // merger never lists "__cset__" or "__op".
+            DCHECK_LT(column, _write_schema->num_columns());
+            set_pb->add_column_unique_ids(_write_schema->column(column).unique_id());
+        }
+    }
+    txn_meta->set_flexible_partial_update(true);
+    return Status::OK();
 }
 
 Status DeltaWriterImpl::merge_blocks_to_segments() {
@@ -1169,6 +1200,18 @@ StatusOr<TxnLogPtr> DeltaWriterImpl::finish_with_txnlog(DeltaWriterFinishMode mo
             op_write->mutable_txn_meta()->CopyFrom(*rowset_txn_meta);
             for (auto i = 0; i < _write_schema->columns().size(); ++i) {
                 const auto& tablet_column = _write_schema->column(i);
+                // The synthetic "__cset__" column is physical in the written segment but maps to no
+                // tablet column, so it stays out of partial_update_column_ids / unique_ids, which keep
+                // meaning the union of the columns the rows write.
+                if (_flexible_partial_update && tablet_column.unique_id() == kCsetReservedColumnUid) {
+                    continue;
+                }
+                // Indexing _write_column_ids with a _write_schema subscript lines up only because
+                // "__cset__" is the LAST column, so the skip above fires at the one index without an
+                // entry. Moving it earlier would not crash; it would emit the wrong column id for every
+                // column after it.
+                DCHECK_LT(i, static_cast<int>(_write_column_ids.size()))
+                        << "the synthetic __cset__ column must be last in _write_schema";
                 op_write->mutable_txn_meta()->add_partial_update_column_ids(_write_column_ids[i]);
                 op_write->mutable_txn_meta()->add_partial_update_column_unique_ids(tablet_column.unique_id());
             }
@@ -1184,6 +1227,9 @@ StatusOr<TxnLogPtr> DeltaWriterImpl::finish_with_txnlog(DeltaWriterFinishMode mo
                 for (auto& [name, value] : (*_column_to_expr_value)) {
                     op_write->mutable_txn_meta()->mutable_column_to_expr_value()->insert({name, value});
                 }
+            }
+            if (_flexible_partial_update) {
+                RETURN_IF_ERROR(fold_column_set_dict(op_write));
             }
         }
         // handle condition update
@@ -1247,7 +1293,7 @@ StatusOr<TxnLogPtr> DeltaWriterImpl::finish_with_txnlog(DeltaWriterFinishMode mo
                                                                               NANOSECS_PER_USEC);
     VLOG(2) << "txn_log: " << txn_log->DebugString();
 
-    if (config::enable_tablet_write_log) {
+    if (config::enable_tablet_write_log || _enable_tablet_write_log) {
         int64_t finish_time = UnixMillis();
         int32_t sst_output_files = static_cast<int32_t>(_tablet_writer->ssts().size());
         int64_t sst_output_bytes = 0;
@@ -1597,12 +1643,12 @@ StatusOr<DeltaWriterBuilder::DeltaWriterPtr> DeltaWriterBuilder::build() {
         return Status::InvalidArgument(
                 fmt::format("tablet_schema id {} mismatches schema_id {}", _tablet_schema->id(), _schema_id));
     }
-    auto impl =
-            new DeltaWriterImpl(_tablet_mgr, _tablet_id, _txn_id, _partition_id, _slots, _merge_condition,
-                                _miss_auto_increment_column, _db_id, _table_id, _immutable_tablet_size, _mem_tracker,
-                                _max_buffer_size, _schema_id, _partial_update_mode, _column_to_expr_value, _load_id,
-                                _profile, _bundle_writable_file_context, _global_dicts, _is_multi_statements_txn,
-                                _multi_node_write, _tablet_schema, _force_build_vector_index_inline, _flat_json_config);
+    auto impl = new DeltaWriterImpl(
+            _tablet_mgr, _tablet_id, _txn_id, _partition_id, _slots, _merge_condition, _miss_auto_increment_column,
+            _db_id, _table_id, _immutable_tablet_size, _mem_tracker, _max_buffer_size, _schema_id, _partial_update_mode,
+            _flexible_partial_update, _column_to_expr_value, _load_id, _profile, _bundle_writable_file_context,
+            _global_dicts, _is_multi_statements_txn, _multi_node_write, _tablet_schema,
+            _force_build_vector_index_inline, _flat_json_config, _enable_tablet_write_log);
     return std::make_unique<DeltaWriter>(impl);
 }
 

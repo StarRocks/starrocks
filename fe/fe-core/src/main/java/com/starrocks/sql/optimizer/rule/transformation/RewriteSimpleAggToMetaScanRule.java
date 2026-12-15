@@ -460,7 +460,6 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
         }
 
         aggregationOperator.getGroupingKeys().forEach(c -> constantMap.put(c, c));
-        LogicalProjectOperator project = new LogicalProjectOperator(constantMap);
 
         if (constantMap.size() == aggregationOperator.getAggregations().size()) {
             // all aggregations can be replaced
@@ -468,10 +467,13 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
             ColumnRefOperator dummy = factory.create("dummy", IntegerType.BIGINT, true);
             LogicalValuesOperator row = new LogicalValuesOperator(List.of(dummy),
                     List.of(List.of(ConstantOperator.createExampleValueByType(IntegerType.BIGINT))));
-            return Optional.of(OptExpression.create(project, OptExpression.create(row)));
+            return Optional.of(OptExpression.create(new LogicalProjectOperator(constantMap), OptExpression.create(row)));
         }
 
-        // some aggregations can be replaced, but not all
+        // some aggregations can be replaced, but not all: the project above the remaining aggregation must still
+        // output the aggregations it keeps, a sort or window above may read them
+        newAggCalls.keySet().forEach(c -> constantMap.put(c, c));
+        LogicalProjectOperator project = new LogicalProjectOperator(constantMap);
         LogicalAggregationOperator newAgg = LogicalAggregationOperator.builder()
                 .withOperator(aggregationOperator)
                 .setAggregations(newAggCalls)

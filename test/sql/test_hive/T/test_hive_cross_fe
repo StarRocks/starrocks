@@ -1,0 +1,128 @@
+-- name: test_hive_write_visible_on_other_fe @multi_fe
+-- A write to a Hive table returns once every FE has dropped its cached copy of the table, so a read on
+-- another FE right after the write sees it (StarRocks/starrocks#84419). The statements without a prefix
+-- run on the case's FE; the writes run on the leader in any case, and other_fe: reads on another FE.
+create external catalog hive_xfe_${uuid0} PROPERTIES ("type"="hive",
+    "hive.metastore.uris"="${hive_metastore_uris}",
+    "aws.s3.access_key"="${oss_ak}",
+    "aws.s3.secret_key"="${oss_sk}",
+    "aws.s3.endpoint"="${oss_endpoint}"
+);
+
+create database hive_xfe_${uuid0}.hive_db_${uuid0} properties (
+    "location" = "oss://${oss_bucket}/hive_xfe_${uuid0}/hive_db/${uuid0}"
+);
+create table hive_xfe_${uuid0}.hive_db_${uuid0}.t1 (k1 int, k2 int);
+create table hive_xfe_${uuid0}.hive_db_${uuid0}.t2 (k1 int, k2 date, k3 string) partition by (k2, k3);
+-- The catalog is metadata the other FE replays from the journal; wait for it once, here. The reads
+-- after each write must not wait for anything: the write has to be visible when it returns.
+other_fe: sync;
+
+-- unpartitioned table: INSERT, INSERT OVERWRITE, TRUNCATE, each read on the other FE right away
+insert into hive_xfe_${uuid0}.hive_db_${uuid0}.t1 values (1, 1);
+other_fe: select count(*) from hive_xfe_${uuid0}.hive_db_${uuid0}.t1;
+insert into hive_xfe_${uuid0}.hive_db_${uuid0}.t1 values (2, 2);
+other_fe: select count(*) from hive_xfe_${uuid0}.hive_db_${uuid0}.t1;
+insert into hive_xfe_${uuid0}.hive_db_${uuid0}.t1 values (3, 3);
+other_fe: select count(*) from hive_xfe_${uuid0}.hive_db_${uuid0}.t1;
+insert overwrite hive_xfe_${uuid0}.hive_db_${uuid0}.t1 values (9, 9);
+other_fe: [ORDER]select k1, k2 from hive_xfe_${uuid0}.hive_db_${uuid0}.t1 order by k1;
+truncate table hive_xfe_${uuid0}.hive_db_${uuid0}.t1;
+other_fe: select count(*) from hive_xfe_${uuid0}.hive_db_${uuid0}.t1;
+
+-- partitioned table: new partitions, overwrite of one partition, truncate of one partition
+insert into hive_xfe_${uuid0}.hive_db_${uuid0}.t2 values (1, '2020-01-01', 'a'), (2, '2020-01-01', 'b');
+other_fe: [ORDER]select k1, k2, k3 from hive_xfe_${uuid0}.hive_db_${uuid0}.t2 order by k1;
+insert into hive_xfe_${uuid0}.hive_db_${uuid0}.t2 values (3, '2020-01-02', 'a');
+other_fe: [ORDER]select k1, k2, k3 from hive_xfe_${uuid0}.hive_db_${uuid0}.t2 order by k1;
+insert overwrite hive_xfe_${uuid0}.hive_db_${uuid0}.t2 values (4, '2020-01-01', 'a');
+other_fe: [ORDER]select k1, k2, k3 from hive_xfe_${uuid0}.hive_db_${uuid0}.t2 order by k1;
+truncate table hive_xfe_${uuid0}.hive_db_${uuid0}.t2 partition (k2='2020-01-02');
+other_fe: [ORDER]select k1, k2, k3 from hive_xfe_${uuid0}.hive_db_${uuid0}.t2 order by k1;
+
+drop table hive_xfe_${uuid0}.hive_db_${uuid0}.t1 force;
+drop table hive_xfe_${uuid0}.hive_db_${uuid0}.t2 force;
+drop database hive_xfe_${uuid0}.hive_db_${uuid0};
+drop catalog hive_xfe_${uuid0};
+
+shell: ossutil64 rm -rf oss://${oss_bucket}/hive_xfe_${uuid0}/ > /dev/null || echo "exit 0" >/dev/null
+
+-- The next cases check the DDL of StarRocks/starrocks#84583: DROP TABLE and ADD PARTITION on a Hive
+-- table return once every FE has dropped its cached copy of the table. Each case works in the catalog
+-- and database it switched to, and other_fe: statements follow it there. Before the DDL the other FE
+-- reads the table once, so it holds a cached copy.
+
+-- name: test_hive_drop_visible_on_other_fe @multi_fe
+create external catalog hive_xfe_drop_${uuid0} PROPERTIES ("type"="hive",
+    "hive.metastore.uris"="${hive_metastore_uris}",
+    "aws.s3.access_key"="${oss_ak}",
+    "aws.s3.secret_key"="${oss_sk}",
+    "aws.s3.endpoint"="${oss_endpoint}"
+);
+create database hive_xfe_drop_${uuid0}.hive_db_${uuid0} properties (
+    "location" = "oss://${oss_bucket}/hive_xfe_drop_${uuid0}/hive_db/${uuid0}"
+);
+set catalog hive_xfe_drop_${uuid0};
+use hive_db_${uuid0};
+create table t (k1 int);
+insert into t values (1);
+other_fe: sync;
+other_fe: select count(*) from t;
+drop table t force;
+-- the other FE must not read the dropped table
+other_fe: select count(*) from t;
+set catalog default_catalog;
+drop database hive_xfe_drop_${uuid0}.hive_db_${uuid0};
+drop catalog hive_xfe_drop_${uuid0};
+shell: ossutil64 rm -rf oss://${oss_bucket}/hive_xfe_drop_${uuid0}/ > /dev/null || echo "exit 0" >/dev/null
+
+-- name: test_hive_recreate_visible_on_other_fe @multi_fe
+create external catalog hive_xfe_recreate_${uuid0} PROPERTIES ("type"="hive",
+    "hive.metastore.uris"="${hive_metastore_uris}",
+    "aws.s3.access_key"="${oss_ak}",
+    "aws.s3.secret_key"="${oss_sk}",
+    "aws.s3.endpoint"="${oss_endpoint}"
+);
+create database hive_xfe_recreate_${uuid0}.hive_db_${uuid0} properties (
+    "location" = "oss://${oss_bucket}/hive_xfe_recreate_${uuid0}/hive_db/${uuid0}"
+);
+set catalog hive_xfe_recreate_${uuid0};
+use hive_db_${uuid0};
+create table t (k1 int);
+insert into t values (1);
+other_fe: sync;
+other_fe: select count(*) from t;
+drop table t force;
+create table t (k1 int, s string);
+-- the other FE reads the new table, not the dropped one
+other_fe: select k1, s from t;
+drop table t force;
+set catalog default_catalog;
+drop database hive_xfe_recreate_${uuid0}.hive_db_${uuid0};
+drop catalog hive_xfe_recreate_${uuid0};
+shell: ossutil64 rm -rf oss://${oss_bucket}/hive_xfe_recreate_${uuid0}/ > /dev/null || echo "exit 0" >/dev/null
+
+-- name: test_hive_add_partition_visible_on_other_fe @multi_fe
+create external catalog hive_xfe_part_${uuid0} PROPERTIES ("type"="hive",
+    "hive.metastore.uris"="${hive_metastore_uris}",
+    "aws.s3.access_key"="${oss_ak}",
+    "aws.s3.secret_key"="${oss_sk}",
+    "aws.s3.endpoint"="${oss_endpoint}"
+);
+create database hive_xfe_part_${uuid0}.hive_db_${uuid0} properties (
+    "location" = "oss://${oss_bucket}/hive_xfe_part_${uuid0}/hive_db/${uuid0}"
+);
+set catalog hive_xfe_part_${uuid0};
+use hive_db_${uuid0};
+create table t (k1 int, p string) partition by (p);
+insert into t values (1, 'a');
+other_fe: sync;
+other_fe: select count(*) from t;
+alter table t add partition pb values in ('b');
+-- the other FE plans with both partitions
+other_fe: explain select * from t;
+drop table t force;
+set catalog default_catalog;
+drop database hive_xfe_part_${uuid0}.hive_db_${uuid0};
+drop catalog hive_xfe_part_${uuid0};
+shell: ossutil64 rm -rf oss://${oss_bucket}/hive_xfe_part_${uuid0}/ > /dev/null || echo "exit 0" >/dev/null

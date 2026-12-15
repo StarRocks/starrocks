@@ -117,7 +117,6 @@ public class CreateSyncMVStmtAnalyzer {
         } finally {
             context.getSessionVariable().setSqlSelectLimit(originSelectLimit);
         }
-        SavedSqlGeoValidator.validate(queryStatement);
         verifyNoAIFunctions(queryStatement);
 
         boolean hasTemporaryTable = AnalyzerUtils.hasTemporaryTables(queryStatement);
@@ -324,6 +323,12 @@ public class CreateSyncMVStmtAnalyzer {
                         "The materialized view currently does not support * in select statement");
             }
             Expr selectListItemExpr = selectListItem.getExpr();
+            Type outputType = selectListItemExpr.getType();
+            if (outputType.isGeoType() || outputType.hasNestedGeoType()) {
+                throw new SemanticException(
+                        "GEOGRAPHY/GEOMETRY types are not supported as synchronous materialized view columns",
+                        selectListItemExpr.getPos());
+            }
             List<SlotRef> slots = Lists.newArrayList();
             selectListItemExpr.collect(SlotRef.class, slots);
             if (!stmt.isReplay()) {

@@ -14,6 +14,7 @@
 
 #include "exprs/string_functions.h"
 
+#include "base/hs_platform.h"
 #include "base/utility/defer_op.h"
 #include "column/bytes.h"
 #include "function_context.h"
@@ -3103,12 +3104,13 @@ static inline ColumnPtr concat_const_not_null(Columns const& columns, const Bina
     auto& tail = state->tail;
     const auto tail_begin = (uint8_t*)tail.data();
     const auto tail_size = tail.size();
+    const size_t max_length = get_olap_string_max_length();
     size_t dst_off = 0;
     // first pass: compute offsets and nulls
     for (int i = 0; i < num_rows; ++i) {
         auto s = src->get_slice(i);
         const auto dst_slice_size = s.size + tail_size;
-        if (LIKELY(dst_slice_size <= get_olap_string_max_length())) {
+        if (LIKELY(dst_slice_size <= max_length)) {
             dst_off += dst_slice_size;
             dst_offsets.set(i + 1, dst_off);
         } else {
@@ -3126,7 +3128,7 @@ static inline ColumnPtr concat_const_not_null(Columns const& columns, const Bina
     for (int i = 0; i < num_rows; ++i) {
         auto s = src->get_slice(i);
         const auto dst_slice_size = s.size + tail_size;
-        if (LIKELY(dst_slice_size <= get_olap_string_max_length())) {
+        if (LIKELY(dst_slice_size <= max_length)) {
             strings::memcpy_inlined(dst_begin + dst_off, s.data, s.size);
             dst_off += s.size;
             strings::memcpy_inlined(dst_begin + dst_off, tail_begin, tail_size);
@@ -3465,7 +3467,7 @@ int StringFunctions::index_of(const char* source, int source_count, const char* 
 Status StringFunctions::hs_compile_and_alloc_scratch(const std::string& pattern, StringFunctionsState* state,
                                                      FunctionContext* context, const Slice& slice) {
     if (hs_compile(pattern.c_str(), HS_FLAG_ALLOWEMPTY | HS_FLAG_DOTALL | HS_FLAG_UTF8 | HS_FLAG_SOM_LEFTMOST,
-                   HS_MODE_BLOCK, nullptr, &state->database, &state->compile_err) != HS_SUCCESS) {
+                   HS_MODE_BLOCK, hs_per_row_platform(), &state->database, &state->compile_err) != HS_SUCCESS) {
         std::stringstream error;
         error << "Invalid regex expression: " << slice << ": " << state->compile_err->message;
         context->set_error(error.str().c_str());

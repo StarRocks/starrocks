@@ -15,16 +15,33 @@
 package com.starrocks.statistic;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Stopwatch;
 import com.google.common.collect.Maps;
 import com.google.gson.JsonArray;
 import com.starrocks.catalog.Database;
+import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.Table;
+import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
+import com.starrocks.common.util.DebugUtil;
 import com.starrocks.common.util.SqlUtils;
+import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.connector.ConnectorPartitionTraits;
+import com.starrocks.connector.PartitionUtil;
+import com.starrocks.connector.iceberg.IcebergApiConverter;
+import com.starrocks.connector.partitiontraits.IcebergPartitionTraits;
 import com.starrocks.connector.statistics.StatisticsUtils;
+import com.starrocks.qe.AuditInternalLog;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.QueryState;
+import com.starrocks.qe.StmtExecutor;
+import com.starrocks.sql.ast.ColumnDef;
+import com.starrocks.sql.ast.StatementBase;
+import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.type.Type;
+import org.apache.commons.lang.StringUtils;
+import org.apache.iceberg.PartitionField;
+import org.apache.iceberg.Schema;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -33,10 +50,13 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
+
+import static com.starrocks.connector.PartitionUtil.ICEBERG_DEFAULT_PARTITION;
 
 public class ExternalSampleStatisticsCollectJob extends ExternalFullStatisticsCollectJob {
     private static final Logger LOG = LogManager.getLogger(ExternalSampleStatisticsCollectJob.class);
@@ -100,8 +120,8 @@ public class ExternalSampleStatisticsCollectJob extends ExternalFullStatisticsCo
 
         int parallelism = Math.max(1, context.getSessionVariable().getStatisticCollectParallelism());
         resolveResumableCollectedPartitions();
-        List<CollectTask> directValueTasks = buildCollectSQLListForColumns(allPartitionNames, directValueColumnNames,
-                directValueColumnTypes, parallelism);
+        List<CollectTask> directValueTasks = buildDirectValueTasks(directValueColumnNames, directValueColumnTypes,
+                parallelism, jobId);
         List<CollectTask> restTasks = buildCollectSQLListForColumns(partitionNames, restColumnNames, restColumnTypes,
                 parallelism);
         long totalCollectSQL = directValueTasks.size() + restTasks.size();
@@ -128,6 +148,231 @@ public class ExternalSampleStatisticsCollectJob extends ExternalFullStatisticsCo
         cleanupDroppedPartitionStats(context, jobId);
         reportToleratedFailures(analyzeStatus, jobId);
     }
+
+    // Partitions and VALUES text per metadata query: the query reads only its own VALUES list, so these bound
+    // the statement size (long string partition values make a row longer), not any scan.
+    @VisibleForTesting
+    static final int METADATA_PARTITIONS_PER_QUERY = 2000;
+    private static final int METADATA_BYTES_PER_QUERY = 1 << 20;
+
+    // Queries for the direct-value columns over every partition. On a large Iceberg table each partition's row
+    // is built from the connector's partition metadata instead of a scan: an identity partition column holds
+    // exactly the partition value in every row of the partition, so its row count, null count, distinct count
+    // and min / max follow from the value and the partition's live row count. Scanning every partition for
+    // that is what kept a sampled ANALYZE of a table with many partitions from ever finishing: the cost grew
+    // with the partitions and files, not with the sample.
+    //
+    // The rows still go through a query - over a constant VALUES list, reading nothing - so the backend
+    // computes the sketch and bounds with the same functions as a scan: rows written this way and by a scan
+    // merge into the same distinct count. A partition the metadata cannot answer for (no live row count, e.g.
+    // under equality deletes, or a value that does not parse) and a column of a type not handled here keep
+    // the scan.
+    @VisibleForTesting
+    List<CollectTask> buildDirectValueTasks(List<String> columns, List<Type> types, int parallelism, long jobId) {
+        if (columns.isEmpty() || !(table instanceof IcebergTable icebergTable)
+                || allPartitionNames.size() <= Config.statistic_sample_collect_partition_size) {
+            return buildCollectSQLListForColumns(allPartitionNames, columns, types, parallelism);
+        }
+        Map<String, Long> rowCounts;
+        try {
+            rowCounts = ((IcebergPartitionTraits) ConnectorPartitionTraits.build(table))
+                    .getExactPartitionRowCounts(allPartitionNames);
+        } catch (Exception e) {
+            LOG.warn("[ExternalStats] failed to read partition row counts, scanning direct-value columns | " +
+                    "jobId={} table={}", jobId, table.getName(), e);
+            rowCounts = Collections.emptyMap();
+        }
+        List<PartitionField> fields = icebergTable.getReadSpec().fields();
+        List<CollectTask> tasks = new ArrayList<>();
+        List<String> scanColumns = new ArrayList<>();
+        List<Type> scanTypes = new ArrayList<>();
+        // Partitions that some metadata column could not be answered for, scanned for those columns.
+        Map<String, List<String>> fallbackByColumn = new LinkedHashMap<>();
+        int metadataPartitions = 0;
+        for (int c = 0; c < columns.size(); c++) {
+            String column = columns.get(c);
+            Type type = types.get(c);
+            int fieldIndex = identityFieldIndex(icebergTable, fields, column);
+            if (fieldIndex < 0 || !supportsMetadataValue(type) || rowCounts.isEmpty()) {
+                scanColumns.add(column);
+                scanTypes.add(type);
+                continue;
+            }
+            List<String> rows = new ArrayList<>();
+            List<String> chunk = new ArrayList<>();
+            List<String> fallback = new ArrayList<>();
+            long chunkBytes = 0;
+            for (String partition : allPartitionNames) {
+                if (ICEBERG_DEFAULT_PARTITION.equals(partition)) {
+                    continue;
+                }
+                String row = metadataValuesRow(partition, rowCounts.get(partition), fieldIndex, fields.size(), type);
+                if (row == null) {
+                    fallback.add(partition);
+                    continue;
+                }
+                rows.add(row);
+                chunk.add(partition);
+                chunkBytes += row.length();
+                if (chunk.size() >= METADATA_PARTITIONS_PER_QUERY || chunkBytes >= METADATA_BYTES_PER_QUERY) {
+                    tasks.add(metadataTask(chunk, column, type, rows));
+                    rows = new ArrayList<>();
+                    chunk = new ArrayList<>();
+                    chunkBytes = 0;
+                }
+            }
+            if (!chunk.isEmpty()) {
+                tasks.add(metadataTask(chunk, column, type, rows));
+            }
+            metadataPartitions = Math.max(metadataPartitions, allPartitionNames.size() - fallback.size());
+            if (!fallback.isEmpty()) {
+                fallbackByColumn.put(column, fallback);
+            }
+        }
+        int metadataTasks = tasks.size();
+        tasks.addAll(buildCollectSQLListForColumns(allPartitionNames, scanColumns, scanTypes, parallelism));
+        for (Map.Entry<String, List<String>> entry : fallbackByColumn.entrySet()) {
+            tasks.addAll(buildCollectSQLListForColumns(entry.getValue(), List.of(entry.getKey()),
+                    List.of(types.get(columns.indexOf(entry.getKey()))), parallelism));
+        }
+        LOG.info("[ExternalStats] direct-value columns from partition metadata | jobId={} catalog={} db={} " +
+                        "table={} partitions={} metadataPartitions={} metadataQueries={} scannedColumns={} " +
+                        "fallbackPartitions={}", jobId, getCatalogName(), db.getOriginName(), table.getName(),
+                allPartitionNames.size(), metadataPartitions, metadataTasks, scanColumns,
+                fallbackByColumn.entrySet().stream().collect(Collectors.toMap(Map.Entry::getKey,
+                        e -> e.getValue().size())));
+        return tasks;
+    }
+
+    private CollectTask metadataTask(List<String> partitions, String column, Type type, List<String> valuesRows) {
+        String sql = buildMetadataSQL(column, type, valuesRows);
+        metadataInsertSqls.add(sql);
+        return new CollectTask(partitions, List.of(column), sql);
+    }
+
+    // Index of the column's identity field in the read spec, or -1.
+    private static int identityFieldIndex(IcebergTable table, List<PartitionField> fields, String column) {
+        Schema schema = table.getReadSpec().schema();
+        for (int i = 0; i < fields.size(); i++) {
+            PartitionField field = fields.get(i);
+            if (field.transform().isIdentity() && column.equalsIgnoreCase(schema.findColumnName(field.sourceId()))) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    // Types whose partition value text casts back to the very value a scan reads.
+    @VisibleForTesting
+    static boolean supportsMetadataValue(Type type) {
+        return type.canStatistic() && !type.isCollectionType()
+                && (type.isIntegerType() || type.getPrimitiveType().isCharFamily() || type.isDate());
+    }
+
+    // One row (partition name, value, live rows) of the metadata query's VALUES list, or null when the
+    // partition's row count or value is not known.
+    @VisibleForTesting
+    static String metadataValuesRow(String partition, Long rowCount, int fieldIndex, int fieldCount, Type type) {
+        if (rowCount == null || rowCount <= 0) {
+            return null;
+        }
+        List<String> values = PartitionUtil.toPartitionValues(partition);
+        if (values.size() != fieldCount) {
+            return null;
+        }
+        String value = values.get(fieldIndex);
+        // Every supported type casts by its plain name; strings take no cast at all except for NULL.
+        String castType = type.getPrimitiveType().isCharFamily() ? "VARCHAR" : type.getPrimitiveType().toString();
+        String valueExpr;
+        if (IcebergApiConverter.PARTITION_NULL_VALUE.equals(value)) {
+            valueExpr = "cast(NULL as " + castType + ")";
+        } else if (type.getPrimitiveType().isCharFamily()) {
+            valueExpr = "'" + SqlUtils.escapeSqlString(value) + "'";
+        } else if (type.isIntegerType()) {
+            if (!value.matches("[-+]?\\d+")) {
+                return null;
+            }
+            valueExpr = "cast(" + value + " as " + castType + ")";
+        } else {
+            valueExpr = "cast('" + SqlUtils.escapeSqlString(value) + "' as " + castType + ")";
+        }
+        // An Iceberg partition name is stored as it is (see partitionNameLiteral).
+        return "('" + SqlUtils.escapeSqlString(partition) + "', "
+                + valueExpr + ", " + rowCount + ")";
+    }
+
+    // Writes the statistics rows of one direct-value column for the partitions in `valuesRows`, the same row a
+    // scan would write: every row of a partition holds its value, so the value stands for the partition's rows.
+    // The rows are computed and written by one INSERT ... SELECT, not fetched and sent back: a statement carrying
+    // thousands of literal sketches is what a table of many partitions spends its time deploying.
+    @VisibleForTesting
+    String buildMetadataSQL(String column, Type type, List<String> valuesRows) {
+        String dataSize = type.getPrimitiveType().isCharFamily()
+                ? "rc * IFNULL(MAX(CHAR_LENGTH(v)), 0)" : "rc * " + type.getTypeSize();
+        List<String> targetColumns = StatisticUtils.buildStatsColumnDef(
+                StatsConstants.EXTERNAL_FULL_STATISTICS_TABLE_NAME).stream().map(ColumnDef::getName).toList();
+        return "INSERT INTO " + StatsConstants.STATISTICS_DB_NAME + "."
+                + StatsConstants.EXTERNAL_FULL_STATISTICS_TABLE_NAME + "(" + String.join(", ", targetColumns) + ") "
+                + "SELECT '" + StatisticUtils.hashTableUuidForPkStorage(table.getUUID()) + "', p, '"
+                + SqlUtils.escapeSqlString(column) + "', '" + SqlUtils.escapeSqlString(getCatalogName())
+                + "', '" + SqlUtils.escapeSqlString(db.getOriginName()) + "', '"
+                + SqlUtils.escapeSqlString(table.getName()) + "', rc, " + dataSize + ", "
+                + "IFNULL(hll_raw(v), hll_empty()), if(COUNT(v) = 0, rc, 0), "
+                + getMinMaxFunction(type, "v", true) + ", " + getMinMaxFunction(type, "v", false) + ", now()"
+                + " FROM (VALUES " + String.join(", ", valuesRows) + ") t(p, v, rc) GROUP BY p, rc";
+    }
+
+    // The metadata queries built for this job (see buildDirectValueTasks): they write their rows themselves.
+    private final Set<String> metadataInsertSqls = new HashSet<>();
+
+    @Override
+    public void collectStatisticSync(String sql, ConnectContext context, AnalyzeStatus analyzeStatus)
+            throws Exception {
+        if (!metadataInsertSqls.contains(sql)) {
+            super.collectStatisticSync(sql, context, analyzeStatus);
+            return;
+        }
+        setDefaultSessionVariable(context);
+        // The same retry the buffered statistics insert makes when the table has too many versions to load. Every
+        // attempt runs within what is left of the job's deadline and the per-query cap, and a KILL or the deadline
+        // ends the retries, including while waiting between attempts.
+        for (int attempt = 0; ; attempt++) {
+            checkCancelled(analyzeStatus);
+            int remainingTimeoutS = calculateAndSetRemainingTimeout(context, analyzeStatus);
+            if (Config.connector_table_analyze_query_timeout > 0) {
+                int capped = (int) Math.min(remainingTimeoutS, Config.connector_table_analyze_query_timeout);
+                context.getSessionVariable().setQueryTimeoutS(capped);
+                context.getSessionVariable().setInsertTimeoutS(capped);
+            }
+            Stopwatch watch = Stopwatch.createStarted();
+            StatementBase insert = SqlParser.parse(sql, context.getSessionVariable()).get(0);
+            StmtExecutor executor = StmtExecutor.newInternalExecutor(context, insert);
+            context.setExecutor(executor);
+            context.setQueryId(UUIDUtil.genUUID());
+            context.setStartTime();
+            executor.execute();
+            if (context.getState().getStateType() != QueryState.MysqlStateType.ERR) {
+                // Recorded like the collection query it replaces (see StatisticExecutor#executeDQL), as a DML.
+                AuditInternalLog.handleInternalLog(AuditInternalLog.InternalType.DML,
+                        DebugUtil.printId(context.getQueryId()), sql, watch);
+                return;
+            }
+            String errorMessage = context.getState().getErrorMessage();
+            LOG.warn("[ExternalStats] statistics insert failed | jobId={} queryId={} attempt={} error={}",
+                    analyzeStatus.getId(), DebugUtil.printId(context.getQueryId()), attempt + 1, errorMessage);
+            if (attempt >= MAX_INSERT_RETRIES || !StringUtils.contains(errorMessage, TOO_MANY_VERSIONS_MARKER)) {
+                throw new DdlException(errorMessage);
+            }
+            long deadline = System.currentTimeMillis() + Math.min(Config.statistic_collect_too_many_version_sleep,
+                    remainingTimeoutS * 1000L);
+            while (System.currentTimeMillis() < deadline) {
+                checkCancelled(analyzeStatus);
+                Thread.sleep(Math.min(1000L, Math.max(1L, deadline - System.currentTimeMillis())));
+            }
+        }
+    }
+
+    private static final int MAX_INSERT_RETRIES = 5;
 
     // Size of every partition of the table, from the connector's metadata: rows when it knows them for every
     // partition, else data bytes; null when it knows neither, and then the sample is not stratified.

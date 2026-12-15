@@ -20,6 +20,7 @@ import com.starrocks.scheduler.TaskRun;
 import com.starrocks.scheduler.mv.pct.MVPCTRefreshProcessor;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.optimizer.rule.transformation.materialization.MVTestBase;
+import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
@@ -241,8 +242,9 @@ public class MaterializedViewMetricsJobLevelTest extends MVTestBase {
             MaterializedView mv = getMv("test", "mjl_reject_mv1");
             TaskRun taskRun = buildMVTaskRun(mv, "test");
 
-            Assertions.assertThrows(Exception.class, () -> initAndExecuteTaskRun(taskRun),
+            Exception e = Assertions.assertThrows(Exception.class, () -> initAndExecuteTaskRun(taskRun),
                     "an incomplete refresh (successor rejected) must fail the run");
+            Assertions.assertTrue(e.getMessage().contains("a pending batch could not be scheduled"), e.getMessage());
 
             IMaterializedViewMetricsEntity iEntity =
                     MaterializedViewMetricsRegistry.getInstance().getMetricsEntity(mv.getMvId());
@@ -260,6 +262,49 @@ public class MaterializedViewMetricsJobLevelTest extends MVTestBase {
         } finally {
             starRocksAssert.dropMaterializedView("mjl_reject_mv1");
             starRocksAssert.dropTable("mjl_reject_t1");
+        }
+    }
+
+    /** A CANCEL REFRESH landing after a batch's insert reports the cancel, not a scheduling failure. */
+    @Test
+    public void killedAfterBatchWithMoreBatchesPendingReportsCancel() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE mjl_kill_t1 (dt date, v int)\n" +
+                "PARTITION BY date_trunc('day', dt)");
+        addRangePartition("mjl_kill_t1", "p1", "2024-05-01", "2024-05-02");
+        addRangePartition("mjl_kill_t1", "p2", "2024-05-02", "2024-05-03");
+        starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW mjl_kill_mv1 " +
+                "PARTITION BY date_trunc('day', dt) " +
+                "REFRESH DEFERRED MANUAL " +
+                "PROPERTIES (\"partition_refresh_number\"=\"1\") " +
+                "AS SELECT dt, sum(v) FROM mjl_kill_t1 GROUP BY dt");
+        executeInsertSql("insert into mjl_kill_t1 partition(p1) values('2024-05-01', 1)");
+        executeInsertSql("insert into mjl_kill_t1 partition(p2) values('2024-05-02', 2)");
+
+        try {
+            MaterializedView mv = getMv("test", "mjl_kill_mv1");
+            TaskRun taskRun = buildMVTaskRun(mv, "test");
+            new MockUp<MVPCTRefreshProcessor>() {
+                @Mock
+                public boolean generateNextTaskRunIfNeeded(Invocation invocation) {
+                    MVPCTRefreshProcessor processor = invocation.getInvokedInstance();
+                    Assertions.assertTrue(processor.hasNextBatchRun(), "p2 must remain after the first batch");
+                    taskRun.kill();
+                    return invocation.proceed();
+                }
+            };
+
+            Exception e = Assertions.assertThrows(Exception.class, () -> initAndExecuteTaskRun(taskRun));
+            Assertions.assertTrue(e.getMessage().contains("cancelled manually"), e.getMessage());
+            Assertions.assertFalse(e.getMessage().contains("could not be scheduled"), e.getMessage());
+
+            MaterializedViewMetricsEntity metrics = (MaterializedViewMetricsEntity)
+                    MaterializedViewMetricsRegistry.getInstance().getMetricsEntity(mv.getMvId());
+            Assertions.assertEquals(1, metrics.counterRefreshJobTotal.getValue());
+            Assertions.assertEquals(1, metrics.counterRefreshJobFailedTotal.getValue());
+            Assertions.assertEquals(0, metrics.counterRefreshJobSuccessTotal.getValue());
+        } finally {
+            starRocksAssert.dropMaterializedView("mjl_kill_mv1");
+            starRocksAssert.dropTable("mjl_kill_t1");
         }
     }
 }

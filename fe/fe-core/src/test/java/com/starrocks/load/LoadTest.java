@@ -17,13 +17,16 @@ package com.starrocks.load;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.starrocks.alter.SchemaChangeHandler;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.FunctionSet;
+import com.starrocks.catalog.MaterializedIndexMeta;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.RandomDistributionInfo;
 import com.starrocks.catalog.SinglePartitionInfo;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.AnalysisException;
+import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.ExceptionChecker;
 import com.starrocks.common.StarRocksException;
@@ -52,6 +55,7 @@ import com.starrocks.thrift.TBrokerScanRangeParams;
 import com.starrocks.thrift.TFileFormatType;
 import com.starrocks.thrift.TOpType;
 import com.starrocks.thrift.TRoutineLoadMetaColumn;
+import com.starrocks.thrift.TStorageType;
 import com.starrocks.thrift.TStreamSourceMetaKind;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.BitmapType;
@@ -815,8 +819,6 @@ public class LoadTest {
         Assertions.assertNull(exprsByName.get(Load.LOAD_OP_COLUMN));
         Assertions.assertNull(slotDescByName.get(Load.LOAD_OP_COLUMN));
     }
-<<<<<<< HEAD
-=======
 
     // A flexible partial update declares the hidden per-row column-set id as a source field, typed as a
     // materialized SMALLINT, so that the json scanner has a slot to fill and the destination slot maps to it.
@@ -1055,87 +1057,6 @@ public class LoadTest {
                 () -> Load.checkFlexiblePartialUpdate(cnShadow, null, plain));
     }
 
-    // A flexible row may omit any value column, so a vector index column with no valid default vector is rejected
-    // even when the columns header names it: a new key omitting it would get an empty vector, which the vector
-    // index rejects at publish. A default that is a valid vector for the index (dim elements) passes.
-    @Test
-    public void testCheckFlexiblePartialUpdateVectorIndex(@Mocked OlapTable cnNoDefault,
-                                                          @Mocked OlapTable cnValidDefault) {
-        Column pk = new Column("pk", IntegerType.BIGINT, true, null, false, null, "");
-        ArrayType vectorType = new ArrayType(FloatType.FLOAT);
-        Column emb = new Column("emb", vectorType, false, null, false, null, "");
-        Column embWithDefault = new Column("emb", vectorType, false, null, false,
-                new ColumnDef.DefaultValueDef(true, new ArrayExpr(vectorType, Lists.newArrayList(
-                        new FloatLiteral(0.6, FloatType.FLOAT), new FloatLiteral(0.8, FloatType.FLOAT)))), "");
-        Index vectorIndex = new Index("vidx", Lists.newArrayList(ColumnId.create("emb")), IndexDef.IndexType.VECTOR,
-                "", Map.of("dim", "2"));
-
-        new Expectations() {
-            {
-                cnNoDefault.isCloudNativeTableOrMaterializedView();
-                result = true;
-                minTimes = 0;
-                cnNoDefault.getKeysType();
-                result = KeysType.PRIMARY_KEYS;
-                minTimes = 0;
-                cnNoDefault.getName();
-                result = "t_vec";
-                minTimes = 0;
-                cnNoDefault.getBaseSchema();
-                result = Lists.newArrayList(pk, emb);
-                minTimes = 0;
-                cnNoDefault.getIndexes();
-                result = Lists.newArrayList(vectorIndex);
-                minTimes = 0;
-                cnNoDefault.getIdToColumn();
-                result = Map.of(ColumnId.create("pk"), pk, ColumnId.create("emb"), emb);
-                minTimes = 0;
-
-                cnValidDefault.isCloudNativeTableOrMaterializedView();
-                result = true;
-                minTimes = 0;
-                cnValidDefault.getKeysType();
-                result = KeysType.PRIMARY_KEYS;
-                minTimes = 0;
-                cnValidDefault.getName();
-                result = "t_vec_default";
-                minTimes = 0;
-                cnValidDefault.getBaseSchema();
-                result = Lists.newArrayList(pk, embWithDefault);
-                minTimes = 0;
-                cnValidDefault.getIndexes();
-                result = Lists.newArrayList(vectorIndex);
-                minTimes = 0;
-                cnValidDefault.getIdToColumn();
-                result = Map.of(ColumnId.create("pk"), pk, ColumnId.create("emb"), embWithDefault);
-                minTimes = 0;
-            }
-        };
-
-        String rejected = "Flexible partial update is not supported on a table with a vector index column";
-        List<ImportColumnDesc> plain = Lists.newArrayList(new ImportColumnDesc("pk"), new ImportColumnDesc("emb"));
-        ExceptionChecker.expectThrowsWithMsg(DdlException.class, rejected,
-                () -> Load.checkFlexiblePartialUpdate(cnNoDefault, null, plain));
-        ExceptionChecker.expectThrowsWithMsg(DdlException.class, rejected,
-                () -> Load.checkFlexiblePartialUpdate(cnNoDefault, null, null));
-        // A per-row __op read from the data may upsert some rows.
-        List<ImportColumnDesc> perRowOp = Lists.newArrayList(new ImportColumnDesc("pk"), new ImportColumnDesc("emb"),
-                new ImportColumnDesc(Load.LOAD_OP_COLUMN));
-        ExceptionChecker.expectThrowsWithMsg(DdlException.class, rejected,
-                () -> Load.checkFlexiblePartialUpdate(cnNoDefault, null, perRowOp));
-        ExceptionChecker.expectThrowsNoException(() -> Load.checkFlexiblePartialUpdate(cnValidDefault, null, plain));
-
-        // As in getPartialUpateColumns, a constant delete writes no rows, so it cannot leave a new key without a vector.
-        List<ImportColumnDesc> deleteByName = Lists.newArrayList(new ImportColumnDesc("pk"),
-                new ImportColumnDesc(Load.LOAD_OP_COLUMN, new StringLiteral("delete")));
-        ExceptionChecker.expectThrowsNoException(
-                () -> Load.checkFlexiblePartialUpdate(cnNoDefault, null, deleteByName));
-        List<ImportColumnDesc> deleteByValue = Lists.newArrayList(new ImportColumnDesc("pk"),
-                new ImportColumnDesc(Load.LOAD_OP_COLUMN, new IntLiteral(TOpType.DELETE.getValue())));
-        ExceptionChecker.expectThrowsNoException(
-                () -> Load.checkFlexiblePartialUpdate(cnNoDefault, null, deleteByValue));
-    }
-
     // resolveFlexiblePartialUpdate either plans the flexible bit or fails the load; it never drops the bit.
     @Test
     public void testResolveFlexiblePartialUpdate(@Mocked OlapTable localTbl, @Mocked OlapTable cnValid)
@@ -1180,5 +1101,4 @@ public class LoadTest {
             Config.enable_flexible_partial_update = saved;
         }
     }
->>>>>>> ce8177c ([Enhancement] Allow flexible partial update on a table whose sort key holds a value column (#85848))
 }

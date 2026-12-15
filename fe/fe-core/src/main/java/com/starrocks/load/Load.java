@@ -49,6 +49,7 @@ import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
 import com.starrocks.catalog.UserIdentity;
 import com.starrocks.common.AnalysisException;
+import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.ErrorReport;
 import com.starrocks.common.Pair;
@@ -121,6 +122,11 @@ public class Load {
     public static final String VERSION = "v1";
 
     public static final String LOAD_OP_COLUMN = "__op";
+    // Flexible partial update: the hidden per-row column-set id. A SMALLINT whose value indexes the load's
+    // column-set dictionary (RowsetTxnMetaPB.distinct_column_sets on the BE), so that each row updates only the
+    // columns it declares. Placed immediately before "__op", which stays the last column. Present only in a
+    // flexible plan.
+    public static final String LOAD_CSET_COLUMN = "__cset__";
 
     // load job meta
     private LoadErrorHub.Param loadErrorHubParam = new LoadErrorHub.Param();
@@ -336,6 +342,21 @@ public class Load {
                                    List<String> columnsFromPath, boolean isLoadJson,
                                    boolean partialUpdate, String routineLoadSourceType,
                                    ImportMetadataStmt metadata) throws StarRocksException {
+        initColumns(tbl, columnExprs, columnToHadoopFunction, exprsByName, descriptorTable,
+                srcTupleDesc, slotDescByName, params, needInitSlotAndAnalyzeExprs, useVectorizedLoad,
+                columnsFromPath, isLoadJson, partialUpdate, false, routineLoadSourceType, metadata);
+    }
+
+    // `flexible`: the load is a flexible partial update (see checkFlexiblePartialUpdate), so the source tuple
+    // also carries the hidden per-row column-set id LOAD_CSET_COLUMN.
+    public static void initColumns(Table tbl, List<ImportColumnDesc> columnExprs,
+                                   Map<String, Pair<String, List<String>>> columnToHadoopFunction,
+                                   Map<String, Expr> exprsByName, DescriptorTable descriptorTable, TupleDescriptor srcTupleDesc,
+                                   Map<String, SlotDescriptor> slotDescByName, TBrokerScanRangeParams params,
+                                   boolean needInitSlotAndAnalyzeExprs, boolean useVectorizedLoad,
+                                   List<String> columnsFromPath, boolean isLoadJson,
+                                   boolean partialUpdate, boolean flexible, String routineLoadSourceType,
+                                   ImportMetadataStmt metadata) throws StarRocksException {
         // check mapping column exist in schema
         // !! all column mappings are in columnExprs !!
         Set<String> importColumnNames = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
@@ -463,6 +484,12 @@ public class Load {
                 metaByName.put(b.hiddenName, b);
                 copiedColumnExprs.add(new ImportColumnDesc(b.hiddenName));
             }
+        }
+        // Flexible partial update: declare the hidden per-row column-set id as a source field, like "__op".
+        // The json scanner does not read it from the data; it fills it with the id of the set of columns
+        // present in each row. The destination slot of the same name maps to it.
+        if (flexible) {
+            copiedColumnExprs.add(new ImportColumnDesc(Load.LOAD_CSET_COLUMN, null));
         }
 
         // generate a map for checking easily
@@ -620,6 +647,12 @@ public class Load {
                         slotDesc.setType(metaType);
                         slotDesc.setColumn(new Column(columnName, metaType));
                         slotDesc.setIsMaterialized(true);
+                    } else if (flexible && columnName.equals(Load.LOAD_CSET_COLUMN)) {
+                        // The hidden per-row column-set id of a flexible partial update, filled by the json
+                        // scanner.
+                        slotDesc.setType(IntegerType.SMALLINT);
+                        slotDesc.setColumn(new Column(columnName, IntegerType.SMALLINT));
+                        slotDesc.setIsMaterialized(true);
                     } else {
                         slotDesc.setType(VarcharType.VARCHAR);
                         slotDesc.setColumn(new Column(columnName, VarcharType.VARCHAR));
@@ -733,8 +766,6 @@ public class Load {
         LOG.debug("after init column, exprMap: {}", exprsByName);
     }
 
-<<<<<<< HEAD
-=======
     /**
      * Reject a flexible partial update (each row updates only the columns present in it) that cannot be applied
      * correctly. A shape that slips through would not fail: the load would report success and leave some column
@@ -751,10 +782,7 @@ public class Load {
      * <li>a table with an auto-increment column;</li>
      * <li>a table that a schema change is rewriting a column of: the shadow column is filled through a mapping,
      * so it is in no row's column set;</li>
-     * <li>a table with a column named {@link #LOAD_CSET_COLUMN}, which the plan addresses by name;</li>
-     * <li>a table with a vector index column that has no valid default vector, unless {@link #LOAD_OP_COLUMN} is
-     * the constant delete: a row may omit it even when the columns header names it, and a new key would then get
-     * an empty vector, which the vector index rejects at publish.</li>
+     * <li>a table with a column named {@link #LOAD_CSET_COLUMN}, which the plan addresses by name.</li>
      * </ul>
      * <p>A table whose sort key (ORDER BY) holds value columns is accepted. The BE orders the rows of a segment by
      * their sort key before the publish fills in the columns a row omits, so a row that omitted a sort key
@@ -809,25 +837,6 @@ public class Load {
                         + LOAD_CSET_COLUMN + " (the name is used for the hidden per-row column-set column)");
             }
         }
-        // getPartialUpateColumns runs this check on the columns header of a plain partial update. A flexible row
-        // may omit any column but the keys, so here every row has to be taken as carrying only the keys. As there,
-        // a load whose __op is the constant delete writes no rows, so it cannot leave a new key without a vector.
-        if (columnExprDescs == null || !isConstantDeleteLoad(columnExprDescs)) {
-            List<String> keyColumns = new ArrayList<>();
-            for (Column col : olapTable.getBaseSchema()) {
-                if (col.isKey()) {
-                    keyColumns.add(col.getName());
-                }
-            }
-            Optional<String> vectorIndexError =
-                    IndexAnalyzer.findPartialUpdateVectorIndexError(olapTable, keyColumns);
-            if (vectorIndexError.isPresent()) {
-                throw new DdlException("Flexible partial update is not supported on a table with a vector index"
-                        + " column that has no valid default vector, because any row may omit the column. Give the"
-                        + " column a default vector the index accepts, or use a plain partial update whose columns"
-                        + " include it. Detail: " + vectorIndexError.get());
-            }
-        }
     }
 
     /**
@@ -851,19 +860,6 @@ public class Load {
         return true;
     }
 
-    private static boolean isConstantDeleteLoad(List<ImportColumnDesc> columnExprs) {
-        for (ImportColumnDesc desc : columnExprs) {
-            if (LOAD_OP_COLUMN.equalsIgnoreCase(desc.getColumnName())) {
-                Expr expr = desc.getExpr();
-                return (expr instanceof StringLiteral
-                        && "delete".equalsIgnoreCase(((StringLiteral) expr).getStringValue()))
-                        || (expr instanceof IntLiteral && ((IntLiteral) expr).getValue() == TOpType.DELETE.getValue());
-            }
-        }
-        return false;
-    }
-
->>>>>>> ce8177c ([Enhancement] Allow flexible partial update on a table whose sort key holds a value column (#85848))
     public static List<Column> getPartialUpateColumns(Table tbl, List<ImportColumnDesc> columnExprs,
                                                       List<Boolean> missAutoIncrementColumn) throws StarRocksException {
         Set<String> specified = columnExprs.stream()

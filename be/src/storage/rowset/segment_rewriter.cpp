@@ -574,8 +574,6 @@ Status SegmentRewriter::rewrite_auto_increment_lake(
     return Status::OK();
 }
 
-<<<<<<< HEAD
-=======
 // Zero-pads every non-NULL value of the CHAR column |column| to the column's length and leaves every NULL cell
 // empty. ChunkHelper::padding_char_column() gives a NULL cell the full length too, which no reader needs: the
 // indexes skip a NULL row, and a scan returns NULL whatever bytes the row holds. The merged columns of a segment of
@@ -755,5 +753,4 @@ Status SegmentRewriter::rewrite_full_row_lake(const FileInfo& src, FileInfo* des
     return Status::OK();
 }
 
->>>>>>> ce8177c ([Enhancement] Allow flexible partial update on a table whose sort key holds a value column (#85848))
 } // namespace starrocks

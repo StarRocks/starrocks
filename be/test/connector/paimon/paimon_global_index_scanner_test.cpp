@@ -535,9 +535,56 @@ TEST_F(PaimonGlobalIndexScannerTest, ReportsLazySerializationFailureAndReaderFai
     status = next(&chunk);
     EXPECT_TRUE(status.is_internal_error());
     EXPECT_NE(std::string::npos, status.message().find("injected reader failure"));
-    reader->fail_with(paimon::Status::OK());
-    reader->set_return_null(true);
-    EXPECT_TRUE(next(&chunk).is_not_supported());
+}
+
+TEST_F(PaimonGlobalIndexScannerTest, FallsBackToFullShardRangeWhenReaderSkipsPruning) {
+    ASSERT_OK(_scanner.do_open(&_state));
+    auto skipped = std::make_shared<FakeGlobalIndexReader>(result_from_ranges({{100, 101}}));
+    skipped->set_return_null(true);
+    PaimonGlobalIndexScannerTestAccessor::set_reader(&_scanner, 17, skipped);
+    ChunkPtr chunk = std::make_shared<Chunk>();
+    ASSERT_OK(next(&chunk));
+    expect_chunk_rows(chunk, {100, 101, 102, 103});
+
+    // AND(skipped_col, pruned_col) keeps the pruned column's result.
+    ASSERT_NO_FATAL_FAILURE(add_segment(18, "v", 100, {1, 2, 3, 2}));
+    change_request(&request(), [&](auto& d) {
+        auto binding = parse_json(R"({"fieldId":18,"provider":"btree"})");
+        d["indexes"].AddMember("v", rapidjson::Value(binding, d.GetAllocator()), d.GetAllocator());
+        auto predicate = parse_json(R"({"o":"cp","ct":"AND","c":[
+            {"o":"b","b":"GT","c":[{"o":"cr","t":"int","n":"k"},{"o":"co","t":"int","v":5}]},
+            {"o":"b","b":"EQ","c":[{"o":"cr","t":"int","n":"v"},{"o":"co","t":"int","v":2}]}]})");
+        d["predicate"].CopyFrom(predicate, d.GetAllocator());
+    });
+    PaimonGlobalIndexScanner and_scanner;
+    ASSERT_OK(and_scanner.init(&_state, &_context));
+    DeferOp close_and_scanner([&] { and_scanner.do_close(&_state); });
+    ASSERT_OK(and_scanner.do_open(&_state));
+    PaimonGlobalIndexScannerTestAccessor::set_reader(&and_scanner, 17, skipped);
+    ChunkPtr and_chunk = std::make_shared<Chunk>();
+    ASSERT_OK(and_scanner.do_get_next(&_state, &and_chunk));
+    expect_chunk_rows(and_chunk, {101, 103});
+
+    // Real paimon-cpp 0.4.0 BTreeGlobalIndexer configured with fallback-scan-max-size=0B returns
+    // OK + nullptr on range scans; verify SegmentedIndexReader + evaluator propagate it cleanly.
+    auto disabled_fallback_indexer =
+            paimon::GlobalIndexerFactory::Get("btree", {{"btree-index.fallback-scan-max-size", "0B"}});
+    ASSERT_TRUE(disabled_fallback_indexer.ok()) << disabled_fallback_indexer.status().ToString();
+    const auto& file = request().index_files[0];
+    auto meta_bytes = std::make_shared<paimon::Bytes>(file.metadata, paimon::GetDefaultPool().get());
+    std::vector<paimon::GlobalIndexIOMeta> metas{{file.path, file.file_size, -1, meta_bytes}};
+    auto real_reader = paimon_global_index::create_segment_reader(*disabled_fallback_indexer.value(), "k", "int",
+                                                                  _files, metas, 4, paimon::GetDefaultPool());
+    ASSERT_TRUE(real_reader.ok()) << real_reader.status().ToString();
+    auto segmented = std::make_shared<paimon_global_index::SegmentedIndexReader>();
+    segmented->add(std::move(real_reader).value(), 100);
+    PaimonGlobalIndexEvaluator evaluator(
+            [&](std::string_view) -> StatusOr<std::shared_ptr<paimon::GlobalIndexReader>> { return segmented; },
+            [](std::string_view) -> StatusOr<std::string> { return "int"; });
+    auto gt_pred = parse_json(R"({"o":"b","b":"GT","c":[{"o":"cr","t":"int","n":"k"},{"o":"co","t":"int","v":5}]})");
+    auto eval_result = evaluator.evaluate(gt_pred);
+    ASSERT_TRUE(eval_result.ok()) << eval_result.status();
+    EXPECT_EQ(nullptr, eval_result.value());
 }
 
 TEST_F(PaimonGlobalIndexScannerTest, RejectsUnboundPredicateColumns) {

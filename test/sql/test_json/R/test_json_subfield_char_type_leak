@@ -252,6 +252,10 @@ select distinct typeof(cast(j->'$.s' as varchar)) from agg_${uuid0};
 -- result:
 varchar
 -- !result
+function: wait_global_dict_ready("get_json_string(j, '$.s')", 'agg_${uuid0}')
+-- result:
+
+-- !result
 [ORDER]select cast(j->'$.s' as char) as s from agg_${uuid0} order by s;
 -- result:
 alpha
@@ -266,6 +270,69 @@ world
 select min(cast(j->'$.s' as char)), max(cast(j->'$.s' as char)) from agg_${uuid0};
 -- result:
 alpha	world
+-- !result
+[ORDER]select upper(s) from (select cast(j->'$.s' as char) as s from agg_${uuid0} group by s) x order by 1;
+-- result:
+ALPHA
+BRAVO
+CHARLIE
+DELTA
+ECHO
+FOXTROT
+HELLO
+WORLD
+-- !result
+[ORDER]select concat(s, '_x'), length(s) from (select cast(j->'$.s' as char) as s from agg_${uuid0} group by s) x order by 1;
+-- result:
+alpha_x	5
+bravo_x	5
+charlie_x	7
+delta_x	5
+echo_x	4
+foxtrot_x	7
+hello_x	5
+world_x	5
+-- !result
+[ORDER]select s from (select cast(j->'$.s' as char) as s from agg_${uuid0} order by s limit 5) x where s like 'a%' order by s;
+-- result:
+alpha
+-- !result
+[ORDER]select s, case when s = 'hello' then 1 else 0 end from (select cast(j->'$.s' as char) as s from agg_${uuid0} group by s) x order by s;
+-- result:
+alpha	0
+bravo	0
+charlie	0
+delta	0
+echo	0
+foxtrot	0
+hello	1
+world	0
+-- !result
+select max(upper(s)) from (select cast(j->'$.s' as char) as s from agg_${uuid0} group by s) x;
+-- result:
+WORLD
+-- !result
+[ORDER]select id, named_struct('k', cast(j->'$.s' as char)) from agg_${uuid0} order by id;
+-- result:
+1	{"k":"hello"}
+2	{"k":"world"}
+3	{"k":"alpha"}
+4	{"k":"bravo"}
+5	{"k":"charlie"}
+6	{"k":"delta"}
+7	{"k":"echo"}
+8	{"k":"foxtrot"}
+-- !result
+[ORDER]select id, row(cast(j->'$.s' as char), id) from agg_${uuid0} order by id;
+-- result:
+1	{"col1":"hello","col2":1}
+2	{"col1":"world","col2":2}
+3	{"col1":"alpha","col2":3}
+4	{"col1":"bravo","col2":4}
+5	{"col1":"charlie","col2":5}
+6	{"col1":"delta","col2":6}
+7	{"col1":"echo","col2":7}
+8	{"col1":"foxtrot","col2":8}
 -- !result
 drop table agg_${uuid0};
 -- result:

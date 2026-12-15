@@ -426,6 +426,7 @@ static DelInterleavePlan build_del_interleave_plan(const TxnLogPB_OpWrite& op_wr
 }
 
 DEFINE_FAIL_POINT(hook_publish_primary_key_tablet);
+DEFINE_FAIL_POINT(lake_pk_apply_delvec_inconsistent);
 // |metadata| contain last tablet meta info with new version
 Status PrimaryKeyManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_write, int64_t txn_id,
                                                      const TabletMetadataPtr& metadata, Tablet* tablet,
@@ -552,7 +553,12 @@ Status PrimaryKeyManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_
     bool skip_early_sst_compact = false;
     const bool is_row_mode_partial_update =
             op_write.has_txn_meta() && op_write.rewrite_segments_meta_size() > 0 && op_write.rowset().num_rows() > 0;
-    const bool use_parallel_partial_update = is_row_mode_partial_update && local_segments > 1;
+    // A flexible partial update (flexible_row) publishes its segments one by one: a segment whose rows repeat
+    // a key of an earlier segment of this load must read that segment's merged row as the current value of
+    // the columns its own rows do not declare, which only exists once the earlier segment is in the index.
+    const bool flexible_partial_update = op_write.has_txn_meta() && op_write.txn_meta().flexible_partial_update();
+    const bool use_parallel_partial_update =
+            is_row_mode_partial_update && local_segments > 1 && !flexible_partial_update;
 
     // 2. Process segments in batches. In parallel mode, each batch runs Phase 1 (parallel
     // load+rewrite) then Phase 2 (sequential _do_update), releasing upserts per batch to
@@ -648,12 +654,6 @@ Status PrimaryKeyManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_
                 RETURN_IF_ERROR(_do_update_with_condition(params, rowset_id, global_segment_id, condition_column,
                                                           state.upserts(local_id), index, &new_deletes));
             }
-            if (state.auto_increment_deletes(local_id) != nullptr) {
-                RETURN_IF_ERROR(index.erase(*state.auto_increment_deletes(local_id), &new_deletes, del_rebuild_rssid));
-            }
-            update_index_cache_size(index_entry);
-            state.release_segment(local_id);
-            _update_state_cache.update_object_size(state_entry, state.memory_usage());
             if (has_prebuilt_sst(op_write, local_id)) {
                 DelvecPagePB delvec_page_pb = builder->delvec_page(rowset_id + global_segment_id);
                 delvec_page_pb.set_version(metadata->version());
@@ -661,6 +661,12 @@ Status PrimaryKeyManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_
                                                  rowset_id + global_segment_id, metadata->version(), delvec_page_pb,
                                                  dv_generated_during_merge_update));
             }
+            // Only now that this segment's rows, its prebuilt sstable included, are in the index.
+            RETURN_IF_ERROR(
+                    _do_auto_increment_delete(state, local_id, rowset_id + global_segment_id, index, &new_deletes));
+            update_index_cache_size(index_entry);
+            state.release_segment(local_id);
+            _update_state_cache.update_object_size(state_entry, state.memory_usage());
             // Apply del files that logically follow this segment, right after its index update, so the
             // upsert/delete order within this transaction is preserved.
             if (auto it = del_plan.dels_after_segment.find(global_segment_id);
@@ -764,9 +770,11 @@ Status PrimaryKeyManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_
             size_t cur_old = old_del_vec->cardinality();
             size_t cur_add = new_delete.second.size();
             size_t cur_new = new_del_vecs[idx].second->cardinality();
-            // For test purpose, we can set recover flag to test recover mode.
+            // Test hooks can force recovery and retry after building the new delete vector.
             Status test_status = Status::OK();
             TEST_SYNC_POINT_CALLBACK("delvec_inconsistent", &test_status);
+            FAIL_POINT_TRIGGER_EXECUTE(lake_pk_apply_delvec_inconsistent,
+                                       { test_status = Status::InternalError("injected DelVec inconsistency"); });
             if (!test_status.ok()) {
                 builder->set_recover_flag(RecoverFlag::RECOVER_WITH_PUBLISH);
                 return test_status;
@@ -1321,6 +1329,30 @@ Status PrimaryKeyManager::_do_delete(uint32_t del_id, uint32_t del_rssid, const 
     return Status::OK();
 }
 
+// Erase the keys the auto-increment fill gave a 0 id in segment |segment_id|, whose rssid is |rssid|. Call it once
+// that segment's rows are in the index, its prebuilt sstable included, so the erase finds them there as it does in
+// the memtable. The delete is ordered right after the segment, like a del file that follows it: its tombstone sorts
+// after the sstable (rowid UINT32_MAX vs UINT32_MAX - 1) and before the next segment. The erase moves the memtable's
+// max_rss_rowid even with no key to erase, so erasing before the ingest, or at the rssid of the last segment, let the
+// memtable flushed by the next ingest_sst outrank that sstable, and commit failed with "sstables are not ordered" on
+// every retry.
+Status PrimaryKeyManager::_do_auto_increment_delete(const RowsetUpdateState& state, uint32_t segment_id, uint32_t rssid,
+                                                    LakePersistentIndex& index, DeletesMap* new_deletes) {
+    const auto& keys = state.auto_increment_deletes(segment_id);
+    if (!keys) {
+        return Status::OK();
+    }
+    RETURN_IF_ERROR(index.erase(*keys, new_deletes, rssid));
+    // No del file records these deletes, so a cold rebuild gets them back only by replaying the segment with its
+    // delete vector, and it does not replay a segment an sstable already covers (an ingested one always does).
+    // Flush the tombstones now so this publish persists them; otherwise a reload finds the key again, at the row
+    // its delete vector deletes.
+    if (!keys->empty()) {
+        RETURN_IF_ERROR(index.sync_flush_all_memtables(config::pk_index_memtable_max_wait_flush_timeout_ms * 1000));
+    }
+    return Status::OK();
+}
+
 // Handles condition-based merge for a single chunk of primary keys during parallel publish.
 // This function is invoked concurrently for different chunks to compare condition column values
 // between new and existing rows, deciding which version should be retained.
@@ -1673,10 +1705,11 @@ Status PrimaryKeyManager::_do_update_with_condition(const RowsetUpdateStateParam
         // One slot per upserted chunk; each owns the compacted key bytes its deferred lookup reads,
         // so they all have to stay alive until the join below.
         std::vector<std::unique_ptr<ParallelPublishSlot>> slots;
-        // Join before unwinding: the deferred lookups point into `slots` and `upsert_ctx`, which are
-        // destroyed before `upsert_runner` on scope exit, so its own destructor would join too late.
-        // Declared last so it runs first. Covers the RETURN_IF_ERROR inside the loop.
-        DeferOp join_before_unwind([&] { (void)upsert_runner.join(); });
+        // Wait before unwinding: the deferred lookups point into `slots` and `upsert_ctx`, which are
+        // destroyed before `upsert_runner` on scope exit, so its own destructor would wait too late.
+        // Declared last so it runs first. Covers the RETURN_IF_ERROR inside the loop. wait(), not
+        // join(): this may run while unwinding, where building join()'s status could throw.
+        DeferOp wait_before_unwind([&] { upsert_runner.wait(); });
         for (const auto& result : chunk_results) {
             // pk_column is guaranteed non-null when the compare task returned OK; if any task
             // had failed we would have bailed at the RETURN_IF_ERROR(status) above the barrier.

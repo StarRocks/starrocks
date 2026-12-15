@@ -49,6 +49,7 @@
 #include "common/logging.h"
 #include "common/status.h"
 #include "fs/fs.h"
+#include "gen_cpp/FrontendService_types.h"
 #include "platform/http/http_channel.h"
 #include "platform/http/http_headers.h"
 #include "platform/http/http_request.h"
@@ -173,6 +174,23 @@ Status parse_int64_param(const std::string& name, const std::string& value, int6
     }
     *result = parsed;
     return Status::OK();
+}
+
+Status check_planned_as_flexible_partial_update(const TStreamLoadPutRequest& request,
+                                                const TExecPlanFragmentParams& plan) {
+    if (!request.__isset.flexible_partial_update || !request.flexible_partial_update) {
+        return Status::OK();
+    }
+    if (plan.__isset.fragment && plan.fragment.__isset.output_sink) {
+        const auto& sink = plan.fragment.output_sink;
+        if (sink.__isset.olap_table_sink && sink.olap_table_sink.__isset.flexible_partial_update &&
+            sink.olap_table_sink.flexible_partial_update) {
+            return Status::OK();
+        }
+    }
+    return Status::NotSupported(
+            "the FE did not plan this load as a flexible partial update; set enable_flexible_partial_update to "
+            "true only after every FE supports it");
 }
 
 } // namespace starrocks

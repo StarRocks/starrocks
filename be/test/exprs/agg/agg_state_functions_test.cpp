@@ -32,6 +32,8 @@
 #include "exprs/agg/combinator/state_function.h"
 #include "exprs/agg/combinator/state_merge_function.h"
 #include "exprs/agg/combinator/state_union_function.h"
+#include "exprs/agg/minmax_n.h"
+#include "exprs/agg/nullable_aggregate.h"
 #include "testutil/column_test_helper.h"
 #include "types/logical_type.h"
 #include "types/tdigest.h"
@@ -1953,6 +1955,16 @@ TEST_F(AggStateFunctionsTest, test_state_combinators_keep_min_max_n) {
         ASSERT_EQ(merge_and_finalize(func, ctx, first_state, ret_type)->debug_item(0),
                   merge_and_finalize(func, ctx, unioned.value(), ret_type)->debug_item(0));
     }
+}
+
+// AggStateCombine updates row by row with both arguments, which the unary nullable wrapper rejects.
+TEST_F(AggStateFunctionsTest, test_min_max_n_use_variadic_nullable_wrapper) {
+    using MaxNWrapper = NullableAggregateFunctionVariadic<
+            NullableAggregateFunctionState<MinMaxNAggregateState<TYPE_INT, false>, false>>;
+    using MinNWrapper = NullableAggregateFunctionVariadic<
+            NullableAggregateFunctionState<MinMaxNAggregateState<TYPE_INT, true>, false>>;
+    ASSERT_NE(nullptr, dynamic_cast<const MaxNWrapper*>(get_aggregate_function("max_n", TYPE_INT, TYPE_ARRAY, true)));
+    ASSERT_NE(nullptr, dynamic_cast<const MinNWrapper*>(get_aggregate_function("min_n", TYPE_INT, TYPE_ARRAY, true)));
 }
 
 double serialized_compression(const ColumnPtr& states, size_t row, size_t digest_offset) {

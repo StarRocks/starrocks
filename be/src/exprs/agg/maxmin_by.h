@@ -394,6 +394,36 @@ public:
         OP()(this->data(state), (Column*)columns[0], row_num, rhs);
     }
 
+    // The batch updates look up the column compared on once: update() unwraps it with virtual calls for every row.
+    void update_batch(FunctionContext* ctx, size_t chunk_size, size_t state_offset, const Column** columns,
+                      AggDataPtr* states) const override {
+        _update_rows(
+                columns, [&](size_t i) { return states[i] + state_offset; },
+                [&](auto&& row) {
+                    for (size_t i = 0; i < chunk_size; ++i) {
+                        row(i);
+                    }
+                });
+    }
+
+    void update_batch_selectively(FunctionContext* ctx, size_t chunk_size, size_t state_offset, const Column** columns,
+                                  AggDataPtr* states, const Filter& filter) const override {
+        _update_rows(
+                columns, [&](size_t i) { return states[i] + state_offset; },
+                [&](auto&& row) { agg_selective::for_each_selected(filter, chunk_size, row); });
+    }
+
+    void update_batch_single_state(FunctionContext* ctx, size_t chunk_size, const Column** columns,
+                                   AggDataPtr __restrict state) const override {
+        _update_rows(
+                columns, [&](size_t) { return state; },
+                [&](auto&& row) {
+                    for (size_t i = 0; i < chunk_size; ++i) {
+                        row(i);
+                    }
+                });
+    }
+
     void update_batch_single_state_with_frame(FunctionContext* ctx, AggDataPtr __restrict state, const Column** columns,
                                               int64_t peer_group_start, int64_t peer_group_end, int64_t frame_start,
                                               int64_t frame_end) const override {
@@ -639,6 +669,27 @@ public:
     }
 
     std::string get_name() const override { return "maxmin_by"; }
+
+private:
+    // Calls OP for the rows for_each visits, skipping a NULL in the column compared on, as update() does.
+    template <typename StateOf, typename ForEach>
+    void _update_rows(const Column** columns, StateOf&& state_of, ForEach&& for_each) const {
+        const Column* by = columns[1];
+        // A constant NULL may wrap a column of another type, and no row of it updates the state.
+        if (by->only_null()) {
+            return;
+        }
+        const auto* by_column = down_cast<const InputColumnType*>(ColumnHelper::get_data_column(by));
+        const auto& by_data = by_column->immutable_data();
+        const uint8_t* nulls = ColumnHelper::get_null_data_ptr(by);
+        const bool is_const = by->is_constant();
+        for_each([&](size_t i) {
+            const size_t idx = is_const ? 0 : i;
+            if (nulls == nullptr || !nulls[idx]) {
+                OP()(this->data(state_of(i)), (Column*)columns[0], i, by_data[idx]);
+            }
+        });
+    }
 };
 
 template <LogicalType LT, typename State, class OP>

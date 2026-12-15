@@ -403,6 +403,13 @@ public abstract class JoinNode extends PlanNode implements RuntimeFilterBuildNod
             return Optional.empty();
         }
 
+        // A null-safe filter passes null keys. An outer join outputs a null for the probe column of its null-supplying
+        // side on every preserved row without a match, so the row passes the filter above this join; pushed into an
+        // input, the filter would test the preserved row's own key or drop the unmatched row's partner instead.
+        if (context.getDescription().getEqualForNull() && isNullSuppliedSlot(probeExpr)) {
+            return Optional.empty();
+        }
+
         // for join types except null-aware-left-anti-join and cross join
         // runtime-filer probe expr uses join column, it can always be push down to both side of the join.
         boolean hasPushedDown = pushDownRuntimeFiltersForChild(context, probeExpr, partitionByExprs, 0);
@@ -410,6 +417,13 @@ public abstract class JoinNode extends PlanNode implements RuntimeFilterBuildNod
         return Optional.of(hasPushedDown);
     }
 
+    // whether the outer join outputs expr as null for the preserved rows that find no match
+    private boolean isNullSuppliedSlot(Expr expr) {
+        return (joinOp.isAnyLeftOuterJoin() || joinOp.isFullOuterJoin())
+                && ExprUtils.isBoundByTupleIds(expr, getChild(1).getTupleIds())
+                || (joinOp.isRightOuterJoin() || joinOp.isFullOuterJoin())
+                && ExprUtils.isBoundByTupleIds(expr, getChild(0).getTupleIds());
+    }
 
     // A filter from an ancestor join may also reach the delete side of an Iceberg equality-delete anti join through a
     // `<=>` on an identity partition column. Dropping the deletes of a rejected partition lets its data rows through

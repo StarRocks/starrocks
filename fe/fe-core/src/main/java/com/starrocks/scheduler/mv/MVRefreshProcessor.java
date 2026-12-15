@@ -343,6 +343,28 @@ public abstract class MVRefreshProcessor {
         return owner != null && owner.equals(getStartTaskRunId());
     }
 
+    /**
+     * Updates the temp TVR state of {@code mv}'s live refresh scheme under the MV write lock. Every writer that
+     * replaces the scheme copies it and publishes the copy under that lock, so an update made outside it can land
+     * between the copy and the publish and be lost.
+     */
+    public static void updateTempTvrState(MaterializedView mv,
+                                          Consumer<MaterializedView.AsyncRefreshContext> update)
+            throws LockTimeoutException {
+        Locker locker = new Locker();
+        if (!locker.tryLockTableWithIntensiveDbLock(mv.getDbId(), mv.getId(), LockType.WRITE,
+                Config.mv_refresh_try_lock_timeout_ms, TimeUnit.MILLISECONDS)) {
+            throw new LockTimeoutException(String.format("Materialized view %s refresh failed: failed to acquire "
+                    + "its write lock within %d ms to update its staged change window", mv.getName(),
+                    Config.mv_refresh_try_lock_timeout_ms));
+        }
+        try {
+            update.accept(mv.getRefreshScheme().getAsyncRefreshContext());
+        } finally {
+            locker.unLockTableWithIntensiveDbLock(mv.getDbId(), mv.getId(), LockType.WRITE);
+        }
+    }
+
     // Hydrate pinnedTvrMap and each PCTTableSnapshotInfo.pinnedRange from the persistent temp
     // TVR map. Must run after syncAndCheckPCTPartitions (snapshotBaseTables ready) and after
     // afterSyncHook (owner installed, if any). No-op for non-pinned runs.

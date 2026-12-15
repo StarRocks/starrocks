@@ -81,8 +81,7 @@ struct MinNDispatcher {
             // min_n(value, n) returns array(value)
             AggregateFunctionPtr func = AggregateFactory::MakeMinNAggregateFunction<lt>();
             using MinNState = MinMaxNAggregateState<lt, true>;
-            // Use add_aggregate_mapping with IgnoreNull=false to support nullable array elements
-            resolver->add_aggregate_mapping<lt, TYPE_ARRAY, MinNState>("min_n", false, func);
+            resolver->add_aggregate_mapping_variadic<lt, TYPE_ARRAY, MinNState>("min_n", false, func);
         }
     }
 };
@@ -95,8 +94,7 @@ struct MaxNDispatcher {
             // max_n(value, n) returns array(value)
             AggregateFunctionPtr func = AggregateFactory::MakeMaxNAggregateFunction<lt>();
             using MaxNState = MinMaxNAggregateState<lt, false>;
-            // Use add_aggregate_mapping with IgnoreNull=false to support nullable array elements
-            resolver->add_aggregate_mapping<lt, TYPE_ARRAY, MaxNState>("max_n", false, func);
+            resolver->add_aggregate_mapping_variadic<lt, TYPE_ARRAY, MaxNState>("max_n", false, func);
         }
     }
 };

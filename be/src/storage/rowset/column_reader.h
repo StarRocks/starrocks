@@ -37,6 +37,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <utility>
 
 #include "base/concurrency/once.h"
@@ -203,6 +204,13 @@ public:
     int32_t num_data_pages() const { return _ordinal_index ? _ordinal_index->num_data_pages() : 0; }
     // Return the total size of all data pages
     int64_t data_page_footprint() const;
+
+    // The bytes of the file a read of every row of this column goes through: the data pages and the dictionary
+    // pages of the column and of each of its sub columns, including those a read may skip, such as the fields
+    // dropped from a STRUCT. The indexes a read only consults (zone map, bloom filter, ...) are not counted. Reads
+    // nothing, so it is unknown (nullopt) while a column of the tree has more than one data page and the ordinal
+    // index that lists them is not loaded.
+    std::optional<int64_t> read_footprint() const;
 
     // Return the ordinal range of a page
     std::pair<ordinal_t, ordinal_t> get_page_range(size_t page_index);

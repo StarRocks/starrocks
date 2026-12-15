@@ -69,6 +69,7 @@ CompactionTaskCallback::CompactionTaskCallback(CompactionScheduler* scheduler, c
     CHECK(_request != nullptr);
     CHECK(_response != nullptr);
     _timeout_deadline_ms = butil::gettimeofday_ms() + timeout_ms();
+    _enable_tablet_write_log = request->enable_tablet_write_log();
     _contexts.reserve(request->tablet_ids_size());
 }
 
@@ -417,6 +418,7 @@ void CompactionScheduler::compact(::google::protobuf::RpcController* controller,
                 request->txn_id(), tablet_id, request->version(), request->force_base_compaction(),
                 request->skip_write_txnlog(), cb, 0, 0, request->unshare_segments());
         context->allow_base_compaction = request->allow_base_compaction();
+        context->enable_tablet_write_log = request->enable_tablet_write_log();
         // Snapshot the parallel-compaction request here, on the bthread. The worker that later plans the
         // subtasks reads these instead of `request`, which it must not touch: `request`/`response` are only
         // guaranteed to outlive the worker while some tablet still has an unfinished context, and once the
