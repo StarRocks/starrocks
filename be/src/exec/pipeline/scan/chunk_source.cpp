@@ -104,6 +104,13 @@ Status ChunkSource::buffer_next_batch_chunks_blocking(RuntimeState* state, size_
                 const size_t num_rows = chunk->num_rows();
                 for (auto k = 0; k < slot_ids.size(); ++k) {
                     ASSIGN_OR_RETURN(auto col, expr_ctxs[k]->evaluate(chunk.get()));
+                    // An expression may hand back one of the chunk's own columns (a bare column ref, or a
+                    // function that returns its input unchanged). Chunk::filter filters every column in
+                    // place, so a column shared by two slots would be filtered twice; give the heavy slot
+                    // its own copy.
+                    if (col->use_count() > 1) {
+                        col = col->clone();
+                    }
                     // The heavy expr result must follow the slot's declared type/nullability, the same
                     // way ProjectOperator normalizes its own evaluated columns. Without this the column
                     // implementation drifts across chunks -- a chunk whose rows all evaluate non-null
