@@ -96,3 +96,82 @@ CLEANUP {
   drop database if exists paimon_xfe_recreate_${paimon_ddl_warehouse_id}.db_${paimon_ddl_warehouse_id};
   drop catalog if exists paimon_xfe_recreate_${paimon_ddl_warehouse_id};
 } END CLEANUP
+
+-- name: test_paimon_delete_visible_on_other_fe @multi_fe
+function: create_paimon_ddl_catalog("paimon_xfe_del_${uuid0}", "${uuid0}")
+-- result:
+None
+-- !result
+create database paimon_xfe_del_${uuid0}.db_${uuid0};
+-- result:
+-- !result
+set catalog paimon_xfe_del_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t (id bigint not null, p varchar(32) not null, value varchar(64)) primary key(id, p) partition by(p) properties ('bucket'='2', 'bucket-key'='id', 'file.format'='parquet');
+-- result:
+-- !result
+insert into t values (1, 'a', 'one'), (2, 'a', 'two'), (3, 'b', 'three'), (4, 'c', 'four');
+-- result:
+-- !result
+other_fe: sync;
+-- result:
+-- !result
+other_fe: select count(*) from t;
+-- result:
+4
+-- !result
+delete from t where p = 'a' and id = 2;
+-- result:
+-- !result
+other_fe: [ORDER]select id, p, value from t order by id;
+-- result:
+1	a	one
+3	b	three
+4	c	four
+-- !result
+other_fe: delete from t where p = 'b';
+-- result:
+-- !result
+[ORDER]select id, p, value from t order by id;
+-- result:
+1	a	one
+4	c	four
+-- !result
+other_fe: [ORDER]select id, p, value from t order by id;
+-- result:
+1	a	one
+4	c	four
+-- !result
+other_fe: delete from t;
+-- result:
+-- !result
+select count(*) from t;
+-- result:
+0
+-- !result
+other_fe: select count(*) from t;
+-- result:
+0
+-- !result
+drop table t;
+-- result:
+-- !result
+set catalog default_catalog;
+-- result:
+-- !result
+drop database paimon_xfe_del_${uuid0}.db_${uuid0};
+-- result:
+-- !result
+drop catalog paimon_xfe_del_${uuid0};
+-- result:
+-- !result
+CLEANUP {
+  set catalog default_catalog;
+  drop table if exists paimon_xfe_del_${paimon_ddl_warehouse_id}.db_${paimon_ddl_warehouse_id}.t;
+  drop database if exists paimon_xfe_del_${paimon_ddl_warehouse_id}.db_${paimon_ddl_warehouse_id};
+  drop catalog if exists paimon_xfe_del_${paimon_ddl_warehouse_id};
+} END CLEANUP
