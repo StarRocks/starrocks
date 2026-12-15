@@ -58,7 +58,7 @@ public class MultiItemListPartitionDesc extends SinglePartitionDesc {
             for (int i = 0; i < values.size(); i++) {
                 String value = values.get(i);
                 Type type = this.columnDefList.get(i).getType();
-                LiteralExpr partitionValue = new PartitionValue(value).getValue(type);
+                LiteralExpr partitionValue = new PartitionValue(value).getNativeValue(type);
                 partitionValues.add(partitionValue);
             }
             multiPartitionValues.add(partitionValues);

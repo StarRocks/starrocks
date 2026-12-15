@@ -64,7 +64,7 @@ public class StringLiteral extends LiteralExpr {
         // Compare the UTF-8 bytes as unsigned values, then the lengths, the way BE and the storage engine compare
         // strings (memcmp, a prefix first). Java bytes are signed, so a plain byte compare puts every non-ASCII value
         // before 'A'. A NUL is an ordinary byte here: 'a' and 'a\0b' are two VARCHAR values, so 'a' sorts first.
-        // A CHAR value is cut at its first NUL when it is created (LiteralExprFactory), as BE does.
+        // A native CHAR partition value is cut at its first NUL (PartitionValue.getNativeValue), as BE does.
         byte[] thisBytes = value.getBytes(StandardCharsets.UTF_8);
         byte[] otherBytes = expr.getStringValue().getBytes(StandardCharsets.UTF_8);
         return Integer.signum(Arrays.compareUnsigned(thisBytes, otherBytes));

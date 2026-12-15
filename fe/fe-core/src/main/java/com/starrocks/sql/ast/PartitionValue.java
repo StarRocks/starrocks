@@ -86,6 +86,22 @@ public class PartitionValue implements ParseNode {
         }
     }
 
+    /**
+     * The value of a partition of a native table. BE NUL-pads a CHAR value in storage and cuts it at the first
+     * NUL wherever it reads or routes one (the page decoder, datum_from_string, the partition router), so
+     * 'a\0b' is the CHAR value 'a' in a native table, and only a partition value cut the same way ever gets a
+     * row. External partition values name files and directories, so they keep their text and use getValue.
+     */
+    public LiteralExpr getNativeValue(Type type) throws AnalysisException {
+        if (type.isChar() && !isMax() && value != null) {
+            int nul = value.indexOf('\0');
+            if (nul >= 0) {
+                return new PartitionValue(value.substring(0, nul)).getValue(type);
+            }
+        }
+        return getValue(type);
+    }
+
     public boolean isMax() {
         return this == MAX_VALUE;
     }

@@ -62,7 +62,7 @@ public class SingleItemListPartitionDesc extends SinglePartitionDesc {
         for (String value : this.values) {
             //there only one partition column for single partition list
             Type type = this.columnDefList.get(0).getType();
-            LiteralExpr partitionValue = new PartitionValue(value).getValue(type);
+            LiteralExpr partitionValue = new PartitionValue(value).getNativeValue(type);
             partitionValues.add(partitionValue);
         }
         return partitionValues;

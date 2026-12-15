@@ -218,7 +218,7 @@ public class ListPartitionInfo extends PartitionInfo {
         for (String value : values) {
             //there only one partition column for single partition list
             Type type = idToColumn.get(partitionColumnIds.get(0)).getType();
-            LiteralExpr partitionValue = new PartitionValue(value).getValue(type);
+            LiteralExpr partitionValue = new PartitionValue(value).getNativeValue(type);
             partitionValues.add(partitionValue);
         }
         this.idToLiteralExprValues.put(partitionId, partitionValues);
@@ -288,7 +288,7 @@ public class ListPartitionInfo extends PartitionInfo {
             for (int i = 0; i < values.size(); i++) {
                 String value = values.get(i);
                 Type type = partitionColumns.get(i).getType();
-                LiteralExpr partitionValue = new PartitionValue(value).getValue(type);
+                LiteralExpr partitionValue = new PartitionValue(value).getNativeValue(type);
                 partitionValues.add(partitionValue);
             }
             multiPartitionValues.add(partitionValues);
@@ -570,7 +570,7 @@ public class ListPartitionInfo extends PartitionInfo {
             String value = values.get(i);
             Type type = partitionColumn.getType();
             try {
-                result.add(new PartitionValue(value).getValue(type));
+                result.add(new PartitionValue(value).getNativeValue(type));
             } catch (AnalysisException e) {
                 throw new SemanticException(e.getMessage());
             }
@@ -585,7 +585,7 @@ public class ListPartitionInfo extends PartitionInfo {
             String value = values.get(i);
             Type type = partitionColumns.get(i).getType();
             try {
-                result.add(new PartitionValue(value).getValue(type));
+                result.add(new PartitionValue(value).getNativeValue(type));
             } catch (AnalysisException e) {
                 throw new SemanticException(e.getMessage());
             }

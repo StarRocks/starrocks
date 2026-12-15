@@ -84,6 +84,21 @@ public class PartitionUtilTest {
     }
 
     @Test
+    public void testCharPartitionNameRoundTrip() throws AnalysisException {
+        // A Hive CHAR partition value keeps its text, a NUL included: the scan turns the key back into the
+        // partition name to ask the metastore for it, so c=a%00b must not come back as c=a.
+        List<Column> charColumns = Lists.newArrayList(new Column("c", TypeFactory.createCharType(5)));
+        for (String partitionName : Lists.newArrayList("c=a%00b", "c=%00a", "c=a%00", "c=ab")) {
+            List<String> values = toPartitionValues(partitionName);
+            PartitionKey partitionKey = createPartitionKey(values, charColumns, Table.TableType.HIVE);
+            Assertions.assertEquals(values, fromPartitionKey(partitionKey));
+            Assertions.assertEquals(partitionName,
+                    PartitionUtil.toHivePartitionName(Lists.newArrayList("c"), partitionKey));
+        }
+        Assertions.assertEquals(Lists.newArrayList("a\0b"), toPartitionValues("c=a%00b"));
+    }
+
+    @Test
     public void testCreateHudiPartitionKey() throws AnalysisException {
         PartitionKey partitionKey = createPartitionKey(
                 Lists.newArrayList("1", "a", "3.0", HiveMetaClient.HUDI_PARTITION_NULL_VALUE), partColumns,

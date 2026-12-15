@@ -19,6 +19,7 @@ package com.starrocks.analysis;
 
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.util.DateUtils;
+import com.starrocks.sql.ast.PartitionValue;
 import com.starrocks.sql.ast.expression.BoolLiteral;
 import com.starrocks.sql.ast.expression.DateLiteral;
 import com.starrocks.sql.ast.expression.DecimalLiteral;
@@ -375,14 +376,22 @@ public class LiteralExprCompareTest {
         Assertions.assertNotEquals(a, aNul);
         Assertions.assertNotEquals(a, aNulB);
 
-        // A CHAR value is cut at its first NUL when it is created, as BE reads it, so it still equals the
-        // value without the tail; a VARCHAR value keeps its bytes.
-        LiteralExpr charANulB = LiteralExprFactory.create("a\0b", TypeFactory.createCharType(5));
-        Assertions.assertEquals("a", charANulB.getStringValue());
-        Assertions.assertEquals(0, charANulB.compareLiteral(a));
-        Assertions.assertEquals("", LiteralExprFactory.create("\0a", TypeFactory.createCharType(5)).getStringValue());
-        Assertions.assertEquals("ab", LiteralExprFactory.create("ab", TypeFactory.createCharType(5)).getStringValue());
+        // A literal keeps every byte, CHAR included: external partition values name files and directories.
+        Assertions.assertEquals("a\0b",
+                LiteralExprFactory.create("a\0b", TypeFactory.createCharType(5)).getStringValue());
         Assertions.assertEquals("a\0b",
                 LiteralExprFactory.create("a\0b", TypeFactory.createVarcharType(5)).getStringValue());
+
+        // A native CHAR partition value is cut at its first NUL, as BE reads and routes a CHAR value, so it
+        // equals the value without the tail; a native VARCHAR partition value keeps its bytes.
+        LiteralExpr charANulB = new PartitionValue("a\0b").getNativeValue(TypeFactory.createCharType(5));
+        Assertions.assertEquals("a", charANulB.getStringValue());
+        Assertions.assertEquals(0, charANulB.compareLiteral(a));
+        Assertions.assertEquals("", new PartitionValue("\0a").getNativeValue(TypeFactory.createCharType(5))
+                .getStringValue());
+        Assertions.assertEquals("ab", new PartitionValue("ab").getNativeValue(TypeFactory.createCharType(5))
+                .getStringValue());
+        Assertions.assertEquals("a\0b", new PartitionValue("a\0b").getNativeValue(TypeFactory.createVarcharType(5))
+                .getStringValue());
     }
 }
