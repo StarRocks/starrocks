@@ -55,19 +55,11 @@ import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.ImportColumnDesc;
-<<<<<<< HEAD
-import com.starrocks.sql.ast.expression.FunctionCallExpr;
-=======
 import com.starrocks.sql.ast.IndexDef;
-import com.starrocks.sql.ast.KeysType;
 import com.starrocks.sql.ast.expression.ArithmeticExpr;
-import com.starrocks.sql.ast.expression.ArrayExpr;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
-import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.sql.ast.expression.SlotRef;
-import com.starrocks.sql.ast.expression.StringLiteral;
->>>>>>> 574503c51d2... [Enhancement][RB-101] Take flexible partial update columns from the JSON keys, keep columns for mappings and refuse where (#70978)
 import com.starrocks.sql.parser.AstBuilder;
 import com.starrocks.sql.parser.ParsingException;
 import com.starrocks.sql.parser.SqlParser;
@@ -84,17 +76,15 @@ import com.starrocks.thrift.TPrimitiveType;
 import com.starrocks.thrift.TSlotDescriptor;
 import com.starrocks.thrift.TStreamLoadPutRequest;
 import com.starrocks.thrift.TTypeNode;
+import com.starrocks.type.ArrayType;
+import com.starrocks.type.BitmapType;
 import com.starrocks.type.DecimalType;
 import com.starrocks.type.FloatType;
 import com.starrocks.type.HLLType;
 import com.starrocks.type.IntegerType;
-<<<<<<< HEAD
-=======
 import com.starrocks.type.PercentileType;
 import com.starrocks.type.StructField;
 import com.starrocks.type.StructType;
-import com.starrocks.type.Type;
->>>>>>> 574503c51d2... [Enhancement][RB-101] Take flexible partial update columns from the JSON keys, keep columns for mappings and refuse where (#70978)
 import com.starrocks.type.TypeFactory;
 import mockit.Expectations;
 import mockit.Injectable;
@@ -106,6 +96,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertThrows;
 

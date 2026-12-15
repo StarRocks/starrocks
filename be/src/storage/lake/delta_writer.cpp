@@ -730,20 +730,12 @@ inline Status DeltaWriterImpl::reset_memtable() {
     // memtable left behind by a failed prepare() -- e.g. slots that do not match the write schema -- would take the
     // next write as is, from another sink instance or a later batch of this writer's queue.
     std::unique_ptr<MemTable> mem_table;
-<<<<<<< HEAD
-    if (_slots != nullptr || !_merge_condition.empty()) {
-=======
     std::shared_ptr<const MemTable::FlexibleColumns> memtable_columns;
-    if (_position_delete.has_value()) {
-        mem_table = std::make_unique<MemTable>(_tablet_id, position_delete_sink()->memtable_schema(),
-                                               position_delete_sink()->memtable_slots(), _mem_table_sink.get(),
-                                               _mem_tracker);
-    } else if (_flexible_row_merger != nullptr) {
+    if (_flexible_row_merger != nullptr) {
         ASSIGN_OR_RETURN(memtable_columns, flexible_columns());
         mem_table = std::make_unique<MemTable>(_tablet_id, memtable_columns->schema.get(), &memtable_columns->slots,
                                                _mem_table_sink.get(), _merge_condition, _mem_tracker);
     } else if (_slots != nullptr || !_merge_condition.empty()) {
->>>>>>> 574503c51d2... [Enhancement][RB-101] Take flexible partial update columns from the JSON keys, keep columns for mappings and refuse where (#70978)
         mem_table = std::make_unique<MemTable>(_tablet_id, &_write_schema_for_mem_table, _slots, _mem_table_sink.get(),
                                                _merge_condition, _mem_tracker);
     } else {

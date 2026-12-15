@@ -223,8 +223,8 @@ private:
     size_t _num_rows = 0;
     // The chunk column indices of the keys of the current row, when _lazy_null_fill.
     std::vector<int> _row_parsed_indices;
-    // The chunk column indices that take a value in a row that has no key for them: "__op", the metadata
-    // columns and the columns with an absent key default. Built once, when _lazy_null_fill.
+    // The chunk column indices that take a value in a row that has no key for them: "__op" and the metadata
+    // columns. Built once, when _lazy_null_fill.
     std::vector<int> _per_row_fill_cols;
     // Appends NULLs to every column of `chunk` that holds fewer than _num_rows rows.
     void _pad_columns(Chunk* chunk);

@@ -456,9 +456,7 @@ JsonReader::JsonReader(RuntimeState* state, ScannerCounter* counter, JsonScanner
             if (i == _cset_col_index) {
                 continue;
             }
-            if (i == _op_col_index || _meta_col_by_index.count(i) > 0 ||
-                (_default_expr_for_absent_key != nullptr &&
-                 _default_expr_for_absent_key->count(_dense_index_to_slot_id[i]) > 0)) {
+            if (i == _op_col_index || _meta_col_by_index.count(i) > 0) {
                 _per_row_fill_cols.push_back(i);
             }
         }
@@ -929,8 +927,6 @@ Status JsonReader::_construct_row_without_jsonpath(simdjson::ondemand::object* r
         } else if (auto it = _meta_col_by_index.find(i); it != _meta_col_by_index.end()) {
             // Fill from meta (NULL when the buffer carries none).
             RETURN_IF_ERROR(fill_stream_source_meta_column(it->second.kind, meta, column));
-        } else if (i < static_cast<int>(_dense_index_to_slot_id.size())) {
-            RETURN_IF_ERROR(_fill_default_or_null(_dense_index_to_slot_id[i], column));
         } else {
             column->append_nulls(1);
         }
@@ -957,27 +953,7 @@ Status JsonReader::_construct_row_without_jsonpath(simdjson::ondemand::object* r
             continue;
         }
         if (!_parsed_columns[i]) {
-<<<<<<< HEAD
-            auto* column = chunk->get_column_raw_ptr_by_index(i);
-            if (UNLIKELY(i == _op_col_index)) {
-                // special treatment for __op column, fill default value rather than null.
-                // For Debezium CDC format, use the op from the CDC envelope (0=upsert, 1=delete).
-                DCHECK(_envelope_type != TEnvelopeType::DEBEZIUM || _cdc_op != 0xFF);
-                uint8_t op_val = _envelope_type != TEnvelopeType::NONE ? _cdc_op : 0;
-                if (column->is_binary()) {
-                    (void)column->append_strings(&kCdcOpSlices[op_val], 1);
-                } else {
-                    column->append_datum(Datum(op_val));
-                }
-            } else if (auto it = _meta_col_by_index.find(i); it != _meta_col_by_index.end()) {
-                // Fill from meta (NULL when the buffer carries none).
-                RETURN_IF_ERROR(fill_stream_source_meta_column(it->second.kind, meta, column));
-            } else {
-                column->append_nulls(1);
-            }
-=======
             RETURN_IF_ERROR(fill_absent_column(i));
->>>>>>> 574503c51d2... [Enhancement][RB-101] Take flexible partial update columns from the JSON keys, keep columns for mappings and refuse where (#70978)
         }
     }
     return Status::OK();

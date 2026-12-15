@@ -345,14 +345,6 @@ struct TBrokerScanRangeParams {
     // Flexible partial update: the plan carries the hidden "__cset__" slot and the JSON scanner must fill
     // it with each row's column-set id. Set only when FE planned the load as a flexible partial update.
     300: optional bool flexible_partial_update
-<<<<<<< HEAD
-=======
-
-    // Source slot id -> the destination column's DEFAULT as an expression, for columns that should
-    // fall back to their default when the row's JSON object has no key for them. Only populated
-    // when fill_default_on_absent_key is set on the load.
-    // Enterprise-only, so it lives in the 300 range and a sync from StarRocks never lands on this number.
-    301: optional map<Types.TSlotId, Exprs.TExpr> default_expr_of_src_slot
 
     // Flexible partial update: destination slot id -> the source slots read by the `columns` mapping expression
     // that computes it. A row updates the column only when it carries every one of these source columns; an
@@ -360,7 +352,6 @@ struct TBrokerScanRangeParams {
     // source slots, but is never a column of a row's set. A destination copied from a source slot is in
     // dest_sid_to_src_sid_without_trans instead. Only set when flexible_partial_update is.
     302: optional map<Types.TSlotId, list<Types.TSlotId>> flexible_dest_sid_to_src_sids
->>>>>>> 574503c51d2... [Enhancement][RB-101] Take flexible partial update columns from the JSON keys, keep columns for mappings and refuse where (#70978)
 }
 
 // The Kafka partitions that one instance of a routine load round consumes in the coordinated execution mode. The BE

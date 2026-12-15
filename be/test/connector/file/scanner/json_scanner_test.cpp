@@ -56,14 +56,9 @@ protected:
             const std::vector<TypeDescriptor>& types, const std::vector<TBrokerRangeDesc>& ranges,
             const std::vector<std::string>& col_names, size_t file_size_limit = 1024 * 1024,
             const std::vector<TRoutineLoadMetaColumn>& meta_cols = {}, int64_t flexible_partial_update_txn_id = -1,
-<<<<<<< HEAD
-            const std::vector<std::string>& dest_col_names = {}, const std::vector<bool>& dest_nullables = {}) {
-=======
             const std::vector<std::string>& dest_col_names = {}, const std::vector<bool>& dest_nullables = {},
-            const std::map<TSlotId, TExpr>& default_expr_of_src_slot = {},
             const std::set<int>& src_slots_without_dest = {},
             const std::map<TSlotId, std::vector<TSlotId>>& flexible_dest_sid_to_src_sids = {}) {
->>>>>>> 574503c51d2... [Enhancement][RB-101] Take flexible partial update columns from the JSON keys, keep columns for mappings and refuse where (#70978)
         /// Init DescriptorTable
         TDescriptorTableBuilder desc_tbl_builder;
         TTupleDescriptorBuilder tuple_desc_builder;
@@ -611,7 +606,7 @@ TEST_F(JsonScannerTest, test_flexible_partial_update_rejects_unwritable_column) 
 
     const int64_t txn_id = 987654324;
     const std::vector<std::string> col_names = {"k", "c1", "h", LOAD_CSET_COLUMN, "__op"};
-    auto scanner = create_json_scanner(types, ranges, col_names, 1024 * 1024, {}, txn_id, col_names, {}, {}, {2});
+    auto scanner = create_json_scanner(types, ranges, col_names, 1024 * 1024, {}, txn_id, col_names, {}, {2});
     ASSERT_OK(scanner->open());
 
     auto st = scanner->get_next();
@@ -667,8 +662,8 @@ TEST_F(JsonScannerTest, test_flexible_partial_update_mapped_columns) {
     const std::vector<std::string> dest_names = {"k", "c1", "tmp_out", "m", "cst", LOAD_CSET_COLUMN, "__op"};
     // Destination slot ids start after the 7 source slots: m is slot 10, cst is slot 11.
     const std::map<TSlotId, std::vector<TSlotId>> mapped = {{10, {1, 2}}, {11, {}}};
-    auto scanner = create_json_scanner(types, ranges, src_names, 1024 * 1024, {}, txn_id, dest_names, {}, {}, {2, 3, 4},
-                                       mapped);
+    auto scanner =
+            create_json_scanner(types, ranges, src_names, 1024 * 1024, {}, txn_id, dest_names, {}, {2, 3, 4}, mapped);
     ASSERT_OK(scanner->open());
 
     auto st = scanner->get_next();
@@ -711,7 +706,7 @@ TEST_F(JsonScannerTest, test_flexible_partial_update_mapping_of_unknown_source_s
     // m is destination slot 5; source slot 99 does not exist.
     const std::map<TSlotId, std::vector<TSlotId>> mapped = {{5, {99}}};
     auto scanner =
-            create_json_scanner(types, ranges, col_names, 1024 * 1024, {}, 987654326, col_names, {}, {}, {1}, mapped);
+            create_json_scanner(types, ranges, col_names, 1024 * 1024, {}, 987654326, col_names, {}, {1}, mapped);
     Status st = scanner->open();
     ASSERT_FALSE(st.ok());
     EXPECT_TRUE(st.message().find("which the scan does not read") != std::string::npos) << st.to_string();
@@ -720,9 +715,9 @@ TEST_F(JsonScannerTest, test_flexible_partial_update_mapping_of_unknown_source_s
 // Flexible partial update: a row puts a value only into the columns of its keys, and the reader adds the NULL
 // placeholders of the others in runs, before a column's next value and when read_chunk() returns. Every column
 // still holds one cell per row: a column only the first row names ("first"), one only the last row names
-// ("last"), one some rows name ("alt"), one no row names ("never"), a column with an absent key default, filled in
-// every row ("def"), and a row that fails after it put values into some columns: it names "h", which the load
-// cannot write. Two rows per chunk, so that the runs of one chunk stay in it.
+// ("last"), one some rows name ("alt"), one no row names ("never"), one only the second row names ("def"), and a
+// row that fails after it put values into some columns: it names "h", which the load cannot write. Two rows per
+// chunk, so that the runs of one chunk stay in it.
 TEST_F(JsonScannerTest, test_flexible_partial_update_fills_placeholders_in_runs) {
     std::string filename = "./be/test/exec/test_data/json_scanner/flexible_partial_update_runs_test.json";
     std::string json_data = R"(
@@ -741,7 +736,7 @@ TEST_F(JsonScannerTest, test_flexible_partial_update_fills_placeholders_in_runs)
     types.emplace_back(TYPE_INT);          // alt
     types.emplace_back(TYPE_INT);          // last
     types.emplace_back(TYPE_INT);          // never
-    types.emplace_back(TYPE_INT);          // def, DEFAULT 7
+    types.emplace_back(TYPE_INT);          // def
     types.emplace_back(TYPE_VARCHAR_DESC); // h, no destination
     types.emplace_back(TYPE_SMALLINT);     // __cset__
     types.emplace_back(TYPE_TINYINT);      // __op
@@ -758,9 +753,7 @@ TEST_F(JsonScannerTest, test_flexible_partial_update_fills_placeholders_in_runs)
     std::vector<std::string> col_names = {"k", "first", "alt", "last", "never", "def", "h"};
     col_names.emplace_back(LOAD_CSET_COLUMN);
     col_names.emplace_back("__op");
-    std::map<TSlotId, TExpr> defaults;
-    defaults[5] = string_literal_expr("7");
-    auto scanner = create_json_scanner(types, ranges, col_names, 1024 * 1024, {}, txn_id, col_names, {}, defaults, {6});
+    auto scanner = create_json_scanner(types, ranges, col_names, 1024 * 1024, {}, txn_id, col_names, {}, {6});
     ASSERT_OK(scanner->open());
 
     std::vector<std::string> rows;
@@ -781,8 +774,8 @@ TEST_F(JsonScannerTest, test_flexible_partial_update_fills_placeholders_in_runs)
     EXPECT_EQ(1, scanner->TEST_scanner_counter()->num_rows_filtered);
     // Set 0 = {alt, first, k}, set 1 = {def, k}, set 2 = {alt, k}, set 3 = {k, last}.
     const std::vector<std::string> expected_rows = {
-            "[1, 11, 101, NULL, NULL, 7, NULL, 0, 0]", "[2, NULL, NULL, NULL, NULL, 22, NULL, 1, 0]",
-            "[4, NULL, 104, NULL, NULL, 7, NULL, 2, 1]", "[5, NULL, NULL, 55, NULL, 7, NULL, 3, 0]"};
+            "[1, 11, 101, NULL, NULL, NULL, NULL, 0, 0]", "[2, NULL, NULL, NULL, NULL, 22, NULL, 1, 0]",
+            "[4, NULL, 104, NULL, NULL, NULL, NULL, 2, 1]", "[5, NULL, NULL, 55, NULL, NULL, NULL, 3, 0]"};
     EXPECT_EQ(expected_rows, rows);
 
     auto dict = FlexiblePartialUpdateRegistry::instance()->get(txn_id);
