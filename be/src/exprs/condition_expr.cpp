@@ -160,7 +160,9 @@ public:
 
         ASSIGN_OR_RETURN(auto rhs, _children[1]->evaluate_checked(context, ptr));
         if (ColumnHelper::count_nulls(rhs) == rhs->size()) {
-            return lhs;
+            // lhs may be a column of the input chunk. Callers wrap the result in a NullableColumn or filter it in
+            // place, so returning lhs itself would let them change that column through the result as well.
+            return lhs->clone();
         }
 
         Columns list = {lhs, rhs};
