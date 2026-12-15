@@ -534,6 +534,12 @@ public class HiveMetadata implements ConnectorMetadata {
         if (!properties.enableGetTableStatsFromExternalMetadata()) {
             return StatisticsUtils.buildDefaultStatistics(columns.keySet());
         }
+        if (partitionKeys == null && !table.isUnPartitioned()) {
+            // No partition keys for a partitioned table: the scan's kept partitions are not those of the conjuncts
+            // the statistics would report, and counting every partition could list the whole table while planning
+            // (StatisticsCalculator#computeHMSTableScanNode). No statistics: the caller falls back to the default.
+            return null;
+        }
 
         Statistics statistics = null;
         List<ColumnRefOperator> columnRefOperators = Lists.newArrayList(columns.keySet());

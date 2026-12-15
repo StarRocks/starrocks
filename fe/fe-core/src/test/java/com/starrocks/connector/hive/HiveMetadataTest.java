@@ -306,6 +306,17 @@ public class HiveMetadataTest {
     }
 
     @Test
+    public void testGetTableStatisticsWithoutPartitionKeysDeclines() {
+        // a partitioned table given no partition keys has no statistics: counting every partition could list the
+        // whole table while planning
+        HiveTable hiveTable = (HiveTable) hiveMetadata.getTable(new ConnectContext(), "db1", "table1");
+        Map<ColumnRefOperator, Column> columns = new HashMap<>();
+        columns.put(new ColumnRefOperator(0, IntegerType.INT, "col1", true), null);
+        Assertions.assertNull(hiveMetadata.getTableStatistics(optimizerContext, hiveTable, columns, null, null, -1,
+                TvrTableSnapshot.empty()));
+    }
+
+    @Test
     public void testShowCreateHiveTbl() {
         HiveTable hiveTable = (HiveTable) hiveMetadata.getTable(new ConnectContext(), "db1", "table1");
         Assertions.assertEquals("CREATE TABLE `table1` (\n" +

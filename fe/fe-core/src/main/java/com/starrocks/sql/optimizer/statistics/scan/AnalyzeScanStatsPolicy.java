@@ -62,6 +62,11 @@ public class AnalyzeScanStatsPolicy implements ScanStatsPolicy {
                 } else {
                     metadata = sources.connectorMetadata(request);
                 }
+                if (metadata == null) {
+                    // the connector has no statistics for this scan: the default statistics, applying nothing
+                    decisions.add("no table metadata: default statistics");
+                    metadata = StatisticsUtils.buildDefaultStatistics(request.columns().keySet());
+                }
                 if (metadata != null && analyzed != null && analyzed.getColumnStatistics().values().stream()
                         .anyMatch(statistic -> statistic.getHistogram() != null)) {
                     decisions.add("table metadata with ANALYZE histograms");
