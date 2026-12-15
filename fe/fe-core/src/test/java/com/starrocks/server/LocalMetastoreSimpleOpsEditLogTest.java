@@ -570,8 +570,8 @@ public class LocalMetastoreSimpleOpsEditLogTest {
                 GlobalStateMgr.getCurrentState(), new CatalogRecycleBin(),
                 new com.starrocks.catalog.ColocateTableIndex());
         followerMetastore.unprotectCreateDb(new Database(db.getId(), db.getFullName()));
-        followerMetastore.replayCreateTable(new CreateTableInfoEPack(db, older, null, null, null));
-        followerMetastore.replayCreateTable(new CreateTableInfoEPack(db, newer, null, null, null));
+        followerMetastore.replayCreateTable(new CreateTableInfo(db.getFullName(), older, null));
+        followerMetastore.replayCreateTable(new CreateTableInfo(db.getFullName(), newer, null));
 
         TemporaryTableMgr temporaryTableMgr = GlobalStateMgr.getCurrentState().getTemporaryTableMgr();
         Assertions.assertEquals(Long.valueOf(newer.getId()), temporaryTableMgr.getTable(sessionId, DB_ID, tableName));

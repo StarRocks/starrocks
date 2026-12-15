@@ -95,13 +95,21 @@ public class TemporaryTableImageLoadTest {
         Path image = Path.of(GlobalStateMgr.getCurrentState().dumpImage());
         String imageName = image.getFileName().toString();
         String journalId = imageName.substring(imageName.lastIndexOf('.') + 1);
-        Path v2 = Files.createDirectories(imageDir.resolve("v2"));
+        // loadImage() reads the image directory under meta_dir, so the new state reads a meta_dir of its own.
+        Path metaDir = imageDir.resolve("meta");
+        Path v2 = Files.createDirectories(Path.of(metaDir + GlobalStateMgr.IMAGE_DIR, "v2"));
         Files.move(image, v2.resolve(imageName), StandardCopyOption.REPLACE_EXISTING);
         Files.move(Path.of(Config.meta_dir, Storage.CHECKSUM + "." + journalId),
                 v2.resolve(Storage.CHECKSUM + "." + journalId), StandardCopyOption.REPLACE_EXISTING);
 
         GlobalStateMgr state = new GlobalStateMgr(new NodeMgr());
-        state.loadImage(imageDir.toString());
+        String metaDirOfThisFe = Config.meta_dir;
+        Config.meta_dir = metaDir.toString();
+        try {
+            state.loadImage();
+        } finally {
+            Config.meta_dir = metaDirOfThisFe;
+        }
         return state;
     }
 
