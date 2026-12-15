@@ -204,6 +204,16 @@ public class StreamLoadScanNodeTest {
         return scanNode;
     }
 
+    // The same node on the given path: stream load plans on the vectorized one (StreamLoadPlanner), while the
+    // constructor default, which the older tests of this class run on, is the other.
+    private StreamLoadScanNode getStreamLoadScanNode(TupleDescriptor dstDesc, TStreamLoadPutRequest request,
+                                                     boolean useVectorizedLoad)
+            throws StarRocksException {
+        StreamLoadScanNode scanNode = getStreamLoadScanNode(dstDesc, request);
+        scanNode.setUseVectorizedLoad(useVectorizedLoad);
+        return scanNode;
+    }
+
     @Test
     public void testNormal() throws StarRocksException {
         
