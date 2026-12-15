@@ -2168,9 +2168,17 @@ public class ConnectProcessorTest extends DDLTestBase {
                 // A flagged statement followed by one that is not flagged, in one request.
                 Arguments.of("SELECT * FROM " + AUDIT_TEST_FILES + "; SELECT 1"),
                 Arguments.of("PREPARE s1 FROM 'SELECT * FROM " + AUDIT_TEST_FILES.replace('\'', '"') + "'"),
-                // The line separators are folded before the credentials are redacted.
+                // The credentials are redacted before the line separators are folded.
                 Arguments.of("SELECT *\nFROM t0\nJOIN " + AUDIT_TEST_FILES.replace(", ", ",\n") +
                         " f\nON t0.k1 = f.k1"),
+                Arguments.of("SELECT * FROM t0 JOIN " + AUDIT_TEST_FILES.replace("'='", "'=/* c */\n'") +
+                        " f ON t0.k1 = f.k1"),
+                // Folding the line separators takes the quote in "it's" for the end of the first literal and joins
+                // the next line to the comment.
+                Arguments.of("SELECT 'C:\\\\temp\\\\' AS dir -- it's a path\n" +
+                        ", http_request(url => 'http://x/', password => '" + AUDIT_TEST_SECRET_KEY + "')"),
+                Arguments.of("SELECT http_request(url => 'http://x/', body => '\"password\"=abc', password => '" +
+                        AUDIT_TEST_SECRET_KEY + "')"),
                 // Credential keys that AuditEncryptionChecker does not look for, in a plain FROM.
                 Arguments.of("SELECT * FROM FILES('path'='gs://bucket/dir/*.parquet', 'format'='parquet', " +
                         "'gcp.gcs.service_account_email'='sa@example.iam.gserviceaccount.com', " +

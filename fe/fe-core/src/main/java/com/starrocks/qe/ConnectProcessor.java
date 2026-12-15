@@ -430,8 +430,10 @@ public class ConnectProcessor {
             return SqlCredentialRedactor.redact(origStmt);
         } else {
             // Always redact credentials as defense in depth - raw SQL may contain
-            // credentials that AuditEncryptionChecker does not yet recognize
-            return SqlCredentialRedactor.redact(LogUtil.removeLineSeparator(origStmt));
+            // credentials that AuditEncryptionChecker does not yet recognize.
+            // Redact before the line separators are removed: without its line break, a "--" comment
+            // can take in the next line, and the redactor skips comments.
+            return LogUtil.removeLineSeparator(SqlCredentialRedactor.redact(origStmt));
         }
     }
 

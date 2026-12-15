@@ -94,10 +94,23 @@ public class SqlCredentialRedactorTest {
         // A "/*" that is not closed is not a comment
         Assertions.assertEquals("/* f(password => '***')", SqlCredentialRedactor.redact("/* f(password => 'p')"));
 
+        // "key"=value inside the literal of another argument: the key/value redaction also removes the closing quote
+        // of that literal, which must not hide the next argument
+        Assertions.assertEquals("f(body => '\"password\" = ***, password => '***')",
+                SqlCredentialRedactor.redact("f(body => '\"password\"=abc', password => 'secret')"));
+
         // The quoted key/value form is still redacted next to a named argument
         String mixed = SqlCredentialRedactor.redact("f(password => 'named-secret') /* 'password' = 'kv-secret' */");
         Assertions.assertFalse(mixed.contains("named-secret"));
         Assertions.assertFalse(mixed.contains("kv-secret"));
+    }
+
+    @Test
+    public void testRedactKeyValueCredentialsAfterComment() {
+        Assertions.assertEquals("PROPERTIES (\"password\" = ***)",
+                SqlCredentialRedactor.redact("PROPERTIES (\"password\" = /* c */\n\"secret\")"));
+        Assertions.assertEquals("PROPERTIES (\"password\" = ***)",
+                SqlCredentialRedactor.redact("PROPERTIES (\"password\" = /* a, b */ /* c */ \"secret\")"));
     }
 
     @Test

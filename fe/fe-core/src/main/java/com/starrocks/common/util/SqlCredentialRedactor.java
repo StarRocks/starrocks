@@ -132,7 +132,7 @@ public class SqlCredentialRedactor {
             "([\"'])" +                                    // quote
                     "([^\"'=\\s,()]{1," + MAX_KEY_LENGTH + "})" + // key
                     "([\"'])" +                                  // quote
-                    "\\s*=\\s*" +                                 // =
+                    "\\s*=(?:\\s|/\\*.*?\\*/)*" +                 // =, and comments before the value
                     "(?:'((?:[^'\\\\]|\\\\.)*)'|\"((?:[^\"\\\\]|\\\\.)*)\"|([^,()\\n]*))",
             Pattern.DOTALL | Pattern.MULTILINE
     );
@@ -205,8 +205,10 @@ public class SqlCredentialRedactor {
             return sql;
         }
 
-        sql = redactKeyValueCredentials(sql);
+        // First, while the quotes are still as written: for "key"=value inside a string literal, the next pass
+        // takes the closing quote of that literal as part of the value and removes it.
         sql = redactNamedArgumentCredentials(sql);
+        sql = redactKeyValueCredentials(sql);
         sql = redactSqlCredentialClause(sql, IDENTIFIED_BY_PATTERN, 1, 2, 3);
         sql = redactIdentifiedWithClause(sql);
         sql = redactSqlCredentialClause(sql, SET_PASSWORD_PATTERN, 1, 2, 3, 4);
