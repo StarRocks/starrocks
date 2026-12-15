@@ -143,9 +143,14 @@ public class PaimonTable extends Table {
     }
 
     @Override
+    public boolean supportsUpdate() {
+        return paimonNativeTable instanceof FileStoreTable && !paimonNativeTable.primaryKeys().isEmpty();
+    }
+
+    @Override
     public Set<TableOperation> getSupportedOperations() {
         return Sets.newHashSet(TableOperation.READ, TableOperation.CREATE, TableOperation.INSERT,
-                TableOperation.DELETE, TableOperation.DROP, TableOperation.ALTER);
+                TableOperation.UPDATE, TableOperation.DELETE, TableOperation.DROP, TableOperation.ALTER);
     }
 
     @Override

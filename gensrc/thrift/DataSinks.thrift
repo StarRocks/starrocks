@@ -372,7 +372,8 @@ enum TPaimonOverwriteMode {
 
 enum TPaimonDmlType {
     INSERT = 0,
-    DELETE = 1
+    DELETE = 1,
+    UPDATE = 2
 }
 
 // Frozen write contract. Native schema JSON retains field ids, nested nullability and

@@ -794,7 +794,7 @@ PROPERTIES (
 
 - `DISTRIBUTED BY`、`ORDER BY`、`ROLLUP`、生成列、集約列、`AUTO_INCREMENT` はサポートされていません。
 - NULL 以外の列デフォルト値はサポートされていません。
-- `CREATE TABLE LIKE` および `UPDATE` によるデータの書き込みはサポートされていません。
+- `CREATE TABLE LIKE` はサポートされていません。
 
 ### CREATE TABLE AS SELECT
 
@@ -870,11 +870,16 @@ SELECT 2, 'two';
 
 `INSERT OVERWRITE` はデフォルトでテーブル全体を上書きします。`PARTITION` を指定すると対象パーティションのみを上書きします。`dynamic_overwrite = true` でパーティションを指定しない場合は、入力に含まれるパーティションのみを上書きします。入力が空の場合、全体または静的パーティションの上書きでは対象を消去し、動的上書きではデータを変更しません。
 
-主キーテーブルでは `DELETE` もサポートされています。
+主キーテーブルでは `UPDATE` と `DELETE` もサポートされています。
 
+- `UPDATE <table_name> SET <col> = <expr> [, ...] WHERE <condition>` は、主キーテーブルで条件に一致する行を更新します。`WHERE` 句が必須であり、主キー列、パーティション列、バケットキー列、および `sequence.field` 列は更新できません。`FROM` 句、`WITH` 句、Unified Catalog 対象、`deletion-vectors.enabled = true` または `rowkind.field` が設定されたテーブル、および精度 6 を超える `TIMESTAMP` や `TIMESTAMP_LTZ` 列を含むテーブルはサポートされていません。
 - `DELETE FROM <table_name> [WHERE <condition>]` は、主キーテーブルから条件に一致する行を削除します。`WHERE` 句を省略した場合、または `WHERE` 句が `AND` で結合された `partition_col = literal` の等価述語のみで構成されている場合（かつ `delete.force-produce-changelog` が有効でない場合）、StarRocks はメタデータレベルでテーブル全体または対象パーティションを切り詰めます。それ以外の場合は行レベルの削除レコードを書き込みます。`PARTITION (...)`、`USING`、`WITH` 句、および `ignore-delete = true` が設定されたテーブルはサポートされていません。また、主キーまたは `sequence.field` に精度 6 を超える `TIMESTAMP` や `TIMESTAMP_LTZ` が含まれる場合、行レベルの `DELETE` はサポートされていません（メタデータレベルのテーブル全体およびパーティション削除は影響を受けません）。
 
 ```sql
+UPDATE paimon_catalog_fs.ddl_demo.pk_demo
+SET payload = 'updated'
+WHERE dt = DATE '2026-10-29' AND id = 1;
+
 DELETE FROM paimon_catalog_fs.ddl_demo.pk_demo
 WHERE dt = DATE '2026-10-29' AND id = 2;
 ```

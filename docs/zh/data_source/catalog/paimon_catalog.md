@@ -794,7 +794,7 @@ PROPERTIES (
 
 - 不支持 `DISTRIBUTED BY`、`ORDER BY`、`ROLLUP`、生成列、聚合列和 `AUTO_INCREMENT`。
 - 不支持非 NULL 的列默认值。
-- 不支持 `CREATE TABLE LIKE`，也不支持通过 `UPDATE` 写入数据。
+- 不支持 `CREATE TABLE LIKE`。
 
 ### CREATE TABLE AS SELECT
 
@@ -870,11 +870,16 @@ SELECT 2, 'two';
 
 `INSERT OVERWRITE` 默认覆盖整张表。指定 `PARTITION` 时仅覆盖该分区。设置 `dynamic_overwrite = true` 且未指定分区时，仅覆盖输入数据涉及的分区。输入为空时，全表或静态分区覆盖会清空目标；动态分区覆盖不会修改数据。
 
-主键表还支持 `DELETE`：
+主键表还支持 `UPDATE` 和 `DELETE`：
 
+- `UPDATE <table_name> SET <col> = <expr> [, ...] WHERE <condition>` 更新主键表中满足条件的行。必须指定 `WHERE` 子句，且不允许更新主键列、分区列、分桶列或 `sequence.field` 列；暂不支持 `FROM`、`WITH` 子句、Unified Catalog 目标、设置了 `deletion-vectors.enabled = true` 或 `rowkind.field` 的表，以及包含精度大于 6 的 `TIMESTAMP` 或 `TIMESTAMP_LTZ` 列的表。
 - `DELETE FROM <table_name> [WHERE <condition>]` 删除主键表中满足条件的行。当省略 `WHERE` 子句，或 `WHERE` 子句仅由 `AND` 连接的 `partition_col = literal` 分区等值谓词组成（且未启用 `delete.force-produce-changelog`）时，StarRocks 会直接执行元数据级整表或分区清空；否则写入行级删除记录。暂不支持 `PARTITION (...)`、`USING`、`WITH` 子句，以及设置了 `ignore-delete = true` 的表；此外，当主键列或 `sequence.field` 包含精度大于 6 的 `TIMESTAMP` 或 `TIMESTAMP_LTZ` 时，不支持行级 `DELETE`（元数据级整表及分区删除不受影响）。
 
 ```sql
+UPDATE paimon_catalog_fs.ddl_demo.pk_demo
+SET payload = 'updated'
+WHERE dt = DATE '2026-10-29' AND id = 1;
+
 DELETE FROM paimon_catalog_fs.ddl_demo.pk_demo
 WHERE dt = DATE '2026-10-29' AND id = 2;
 ```

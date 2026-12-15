@@ -17,15 +17,23 @@ package com.starrocks.sql.analyzer;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.starrocks.catalog.Catalog;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.DefaultExpr;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.MaterializedIndexMeta;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
+import com.starrocks.connector.ConnectorType;
+import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.connector.paimon.PaimonUtils;
+import com.starrocks.connector.paimon.PaimonWriteCapabilities;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.server.CatalogMgr;
+import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.SelectAnalyzer.RewriteAliasVisitor;
 import com.starrocks.sql.ast.ColumnAssignment;
 import com.starrocks.sql.ast.JoinRelation;
@@ -45,11 +53,15 @@ import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.sql.common.TypeManager;
 import com.starrocks.type.NullType;
+import org.apache.paimon.CoreOptions;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.types.DataField;
 
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -299,6 +311,139 @@ public class UpdateAnalyzer {
         updateStmt.setQueryStatement(queryStatement);
     }
 
+    private static void analyzePaimonTable(UpdateStmt updateStmt, PaimonTable paimonTable,
+                                           ConnectContext session) {
+        if (CatalogMgr.isInternalCatalog(paimonTable.getCatalogName())) {
+            throw new SemanticException("Paimon writes require an external Paimon catalog");
+        }
+        Catalog catalog = GlobalStateMgr.getCurrentState().getCatalogMgr()
+                .getCatalogByName(paimonTable.getCatalogName());
+        if (catalog != null && !ConnectorType.PAIMON.getName().equalsIgnoreCase(catalog.getType())) {
+            throw new SemanticException("Paimon UPDATE is not supported in %s catalog. Use a Paimon catalog instead",
+                    catalog.getType());
+        }
+        if (session.getTxnId() != 0) {
+            throw new SemanticException("Paimon writes are not supported in an explicit transaction");
+        }
+        if (updateStmt.getTargetBranch() != null) {
+            throw new SemanticException("Only an Iceberg table can be written on a branch");
+        }
+        PaimonUtils.validateWriteTarget(paimonTable);
+        if (paimonTable.getPrimaryKeyColumnNames().isEmpty()) {
+            throw new SemanticException("Paimon UPDATE is only supported for primary-key tables");
+        }
+        try {
+            PaimonWriteCapabilities.validateRowLevelUpdate(paimonTable.getNativeTable());
+        } catch (StarRocksConnectorException e) {
+            throw new SemanticException(e.getMessage(), e);
+        }
+        if (updateStmt.getWherePredicate() == null) {
+            throw new SemanticException("Update must specify where clause to prevent full table update");
+        }
+        if (updateStmt.getFromRelations() != null) {
+            throw new SemanticException("Update for Paimon table does not support `from` clause");
+        }
+        if (updateStmt.getCommonTableExpressions() != null) {
+            throw new SemanticException("Update for Paimon table does not support `with` clause");
+        }
+
+        List<ColumnAssignment> assignmentList = updateStmt.getAssignments();
+        Map<String, ColumnAssignment> assignmentByColName = new HashMap<>();
+        for (ColumnAssignment assignment : assignmentList) {
+            String key = assignment.getColumn().toLowerCase(Locale.ROOT);
+            if (assignmentByColName.put(key, assignment) != null) {
+                throw new SemanticException("Duplicate assignment to column '%s'", assignment.getColumn());
+            }
+        }
+
+        TableName tableName = TableName.fromTableRef(updateStmt.getTableRef());
+        List<String> primaryKeys = paimonTable.getPrimaryKeyColumnNames();
+        List<String> partitionCols = paimonTable.getPartitionColumnNames();
+        List<String> bucketKeys = ((FileStoreTable) paimonTable.getNativeTable()).schema().bucketKeys();
+        List<String> sequenceFields = new CoreOptions(paimonTable.getNativeTable().options()).sequenceField();
+        for (String colName : assignmentByColName.keySet()) {
+            Column col = paimonTable.getColumn(colName);
+            if (col == null) {
+                throw new SemanticException("table '%s' does not have column '%s'", tableName.getTbl(), colName);
+            }
+            if (col.isHidden()) {
+                throw new SemanticException("Updating metadata column '%s' is not allowed", colName);
+            }
+            if (primaryKeys.stream().anyMatch(pk -> pk.equalsIgnoreCase(col.getName()))) {
+                throw new SemanticException("Update for Paimon table does not support updating primary key column: "
+                        + col.getName());
+            }
+            if (partitionCols.stream().anyMatch(part -> part.equalsIgnoreCase(col.getName()))) {
+                throw new SemanticException("Update for Paimon table does not support updating partition column: "
+                        + col.getName());
+            }
+            if (bucketKeys.stream().anyMatch(bk -> bk.equalsIgnoreCase(col.getName()))) {
+                throw new SemanticException("Update for Paimon table does not support updating bucket key column: "
+                        + col.getName());
+            }
+            if (sequenceFields.stream().anyMatch(seq -> seq.equalsIgnoreCase(col.getName()))) {
+                throw new SemanticException("Update for Paimon table does not support updating sequence.field column: "
+                        + col.getName());
+            }
+        }
+
+        PaimonTable writeTarget = paimonTable.hasNativeWriteIdentity() ? paimonTable : paimonTable.copyForWrite();
+        List<Column> targetColumns = writeTarget.getFullSchema();
+        List<DataField> nativeFields = writeTarget.getNativeTable().rowType().getFields();
+        SelectList selectList = new SelectList();
+        for (int i = 0; i < targetColumns.size(); i++) {
+            Column col = targetColumns.get(i);
+            DataField nativeField = nativeFields.get(i);
+            ColumnAssignment assign = assignmentByColName.get(col.getName().toLowerCase(Locale.ROOT));
+            if (assign != null) {
+                Expr assignExpr = assign.getExpr();
+                if (assignExpr instanceof DefaultValueExpr) {
+                    if (nativeField.defaultValue() != null) {
+                        throw new SemanticException("Paimon native default values are not supported for column '%s'; "
+                                + "provide an explicit value", col.getName());
+                    }
+                    if (!nativeField.type().isNullable()) {
+                        throw new SemanticException("Column has no default value, column=%s", col.getName());
+                    }
+                    assignExpr = TypeManager.addCastExpr(new NullLiteral(), col.getType());
+                }
+                selectList.addItem(new SelectListItem(assignExpr, col.getName()));
+            } else {
+                selectList.addItem(new SelectListItem(new SlotRef(tableName, col.getName()), col.getName()));
+            }
+        }
+
+        TableRelation tableRelation = new TableRelation(tableName);
+        tableRelation.setTable(writeTarget);
+        SelectRelation selectRelation = new SelectRelation(
+                selectList,
+                tableRelation,
+                updateStmt.getWherePredicate(),
+                null,
+                null
+        );
+        QueryStatement queryStatement = new QueryStatement(selectRelation);
+        queryStatement.setIsExplain(updateStmt.isExplain(), updateStmt.getExplainLevel());
+        new QueryAnalyzer(session).analyze(queryStatement);
+
+        List<Expr> outputExprs = queryStatement.getQueryRelation().getOutputExpression();
+        List<Expr> castOutputExprs = Lists.newArrayListWithCapacity(targetColumns.size());
+        for (int i = 0; i < targetColumns.size(); i++) {
+            Expr expr = outputExprs.get(i);
+            Column col = targetColumns.get(i);
+            if (!nativeFields.get(i).type().isNullable() && (expr instanceof NullLiteral || expr.getType().isNull())) {
+                throw new SemanticException("Column '%s' does not allow NULL values", col.getName());
+            }
+            castOutputExprs.add(TypeManager.addCastExpr(expr, col.getType()));
+        }
+        ((SelectRelation) queryStatement.getQueryRelation()).setOutputExpr(castOutputExprs);
+        ((SelectRelation) queryStatement.getQueryRelation()).setColumnOutputNames(
+                targetColumns.stream().map(Column::getName).collect(Collectors.toList()));
+
+        updateStmt.setTable(writeTarget);
+        updateStmt.setQueryStatement(queryStatement);
+    }
+
     public static void analyze(UpdateStmt updateStmt, ConnectContext session) {
         analyzeProperties(updateStmt, session);
 
@@ -316,6 +461,12 @@ public class UpdateAnalyzer {
         // Handle Iceberg table UPDATE separately (like DeleteAnalyzer does for DELETE)
         if (table instanceof IcebergTable) {
             analyzeIcebergTable(updateStmt, (IcebergTable) table, session);
+            return;
+        }
+
+        // Handle Paimon table UPDATE separately
+        if (table instanceof PaimonTable paimonTable) {
+            analyzePaimonTable(updateStmt, paimonTable, session);
             return;
         }
 
