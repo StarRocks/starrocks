@@ -114,10 +114,12 @@ public class RemoveHmsPaimonPartitionPredicateTest {
                 .setAppliedConjuncts(ScanAppliedConjuncts.prunedPartitions(scan, predicate)).build();
     }
 
-    // The statistics of the Paimon splits planned with the predicate, as the connector reports them.
+    // The statistics of the Paimon splits counted with the conjuncts the connector accepts, which it reports (the
+    // predicates here have no function predicate: their estimated predicate is themselves).
     private static Statistics paimonCounted(org.apache.paimon.table.Table nativeTable, ScalarOperator predicate) {
         return Statistics.builder().setStatsSource(Statistics.StatsSource.TABLE_METADATA)
-                .setAppliedConjuncts(PaimonMetadata.appliedConjuncts(nativeTable, predicate)).build();
+                .setAppliedConjuncts(PaimonMetadata.acceptedConjuncts(nativeTable, Utils.extractConjuncts(predicate)))
+                .build();
     }
 
     private Statistics paimonCounted(ScalarOperator predicate) {
@@ -312,8 +314,8 @@ public class RemoveHmsPaimonPartitionPredicateTest {
 
     @Test
     public void testPaimonColumnStatisticsMissingRemovesPrunedConjuncts() {
-        // column statistics asked for but missing in the table: the row count is planned from the splits the scan
-        // predicate pruned, so its partition conjuncts are not applied again
+        // column statistics asked for but missing in the table: the row count is counted from the splits the accepted
+        // partition conjuncts keep, so they are not applied again
         ScalarOperator dtRange = ge(dt, ConstantOperator.createVarchar("2026-10-01"));
         ScalarOperator idEq = eq(id, ConstantOperator.createInt(1));
         ScalarOperator predicate = Utils.compoundAnd(dtRange, idEq);
@@ -335,8 +337,8 @@ public class RemoveHmsPaimonPartitionPredicateTest {
         ScalarOperator idOr = CompoundPredicateOperator.or(eq(id, ConstantOperator.createInt(1)),
                 eq(id, ConstantOperator.createInt(2)));
         ScalarOperator predicate = Utils.compoundAnd(either, partial, idOr);
-        Assertions.assertEquals(List.of(either), PaimonMetadata.appliedConjuncts(
-                ((PaimonTable) paimonScan(predicate).getTable()).getNativeTable(), predicate));
+        Assertions.assertEquals(List.of(either), PaimonMetadata.acceptedConjuncts(
+                ((PaimonTable) paimonScan(predicate).getTable()).getNativeTable(), Utils.extractConjuncts(predicate)));
         Assertions.assertEquals(Utils.compoundAnd(partial, idOr),
                 calculator(false).removePartitionPredicate(predicate, paimonScan(predicate), paimonCounted(predicate)));
     }

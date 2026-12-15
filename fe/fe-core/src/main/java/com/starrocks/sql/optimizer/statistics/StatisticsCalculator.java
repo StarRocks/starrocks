@@ -780,11 +780,11 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
                                        TvrVersionRange tvrVersionRange) {
         if (context.getStatistics() == null) {
             String catalogName = table.getCatalogName();
-            // the scan predicate itself: the splits are planned once for the statistics and the scan (a split cache
-            // keyed by the predicate), and Paimon reports the preimages it derived from it
+            // the statistics predicate (function predicates replaced by their preimages), the one the estimate of
+            // the remaining conjuncts uses too
             Statistics stats = GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
                     optimizerContext, catalogName, table, columnRefOperatorColumnMap, null,
-                    node.getPredicate(), node.getLimit(), tvrVersionRange);
+                    ScanStatisticsPredicates.estimated(table, node.getPredicate()), node.getLimit(), tvrVersionRange);
             context.setStatistics(stats);
             if (node.isLogical()) {
                 boolean hasUnknownColumns = stats.getColumnStatistics().values().stream()

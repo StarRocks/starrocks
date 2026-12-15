@@ -36,7 +36,8 @@ import java.util.function.Function;
  *                         applied conjunct is counted exactly
  * @param collector        reads the metadata (see {@link Collector})
  * @param requestView      maps the collected statistics (the cache's canonical form) onto the request's own column
- *                         references; identity when the collector already returns them
+ *                         references and conjuncts; identity when the collector already returns them. Null when the
+ *                         collected report does not map onto the request: a cached result is then not reused
  */
 public record ScanStatsPlan(String cacheKey, ScanStatsWork work, List<ScalarOperator> appliedConjuncts,
                             List<ScalarOperator> interpolableConjuncts, Collector collector,
