@@ -174,6 +174,49 @@ public class PaimonDeletePlanTest extends PlanTestBase {
                 .option("bucket", "2")
                 .option("file.format", "orc")
                 .build());
+        register("pk_ts9", Schema.newBuilder()
+                .column("p", DataTypes.DATE().notNull())
+                .column("ts", DataTypes.TIMESTAMP(9).notNull())
+                .column("value", DataTypes.STRING())
+                .partitionKeys("p")
+                .primaryKey("p", "ts")
+                .option("bucket", "2")
+                .build());
+        register("pk_ltz", Schema.newBuilder()
+                .column("p", DataTypes.DATE().notNull())
+                .column("ts", DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(6).notNull())
+                .column("value", DataTypes.STRING())
+                .partitionKeys("p")
+                .primaryKey("p", "ts")
+                .option("bucket", "2")
+                .build());
+        register("pk_seq_ts9", Schema.newBuilder()
+                .column("p", DataTypes.DATE().notNull())
+                .column("id", DataTypes.INT().notNull())
+                .column("seq_ts", DataTypes.TIMESTAMP(9))
+                .partitionKeys("p")
+                .primaryKey("p", "id")
+                .option("bucket", "2")
+                .option("sequence.field", "seq_ts")
+                .build());
+        register("pk_seq_ltz", Schema.newBuilder()
+                .column("p", DataTypes.DATE().notNull())
+                .column("id", DataTypes.INT().notNull())
+                .column("seq_ts", DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(6))
+                .partitionKeys("p")
+                .primaryKey("p", "id")
+                .option("bucket", "2")
+                .option("sequence.field", "seq_ts")
+                .build());
+        register("pk_ts6_seq", Schema.newBuilder()
+                .column("p", DataTypes.DATE().notNull())
+                .column("ts", DataTypes.TIMESTAMP(6).notNull())
+                .column("seq_ts", DataTypes.TIMESTAMP(6))
+                .partitionKeys("p")
+                .primaryKey("p", "ts")
+                .option("bucket", "2")
+                .option("sequence.field", "seq_ts")
+                .build());
 
         PaimonMetadata paimonDelegate = mock(PaimonMetadata.class);
         when(paimonDelegate.canDeleteUsingMetadata(org.mockito.ArgumentMatchers.any(),
@@ -399,6 +442,49 @@ public class PaimonDeletePlanTest extends PlanTestBase {
             }
         } finally {
             Config.enable_experimental_external_table_preparse = originalPreparse;
+        }
+    }
+
+    @Test
+    public void testRowLevelDeleteRejectsLossyTimestampKeysAndSequenceFieldsButAllowsMetadataDelete() {
+        for (String tableName : List.of("pk_ts9", "pk_ltz")) {
+            ExecPlan wholePlan = planRaw("delete from " + target(tableName));
+            Assertions.assertTrue(wholePlan.isPaimonMetadataDelete(), tableName);
+            ExecPlan partPlan = planRaw("delete from " + target(tableName) + " where p = date '2026-10-29'");
+            Assertions.assertTrue(partPlan.isPaimonMetadataDelete(), tableName);
+
+            SemanticException err = Assertions.assertThrows(SemanticException.class,
+                    () -> planRaw("delete from " + target(tableName) + " where value = 'x'"));
+            Assertions.assertTrue(err.getMessage().contains("primary key"), err.getMessage());
+        }
+        for (String tableName : List.of("pk_seq_ts9", "pk_seq_ltz")) {
+            ExecPlan wholePlan = planRaw("delete from " + target(tableName));
+            Assertions.assertTrue(wholePlan.isPaimonMetadataDelete(), tableName);
+            ExecPlan partPlan = planRaw("delete from " + target(tableName) + " where p = date '2026-10-29'");
+            Assertions.assertTrue(partPlan.isPaimonMetadataDelete(), tableName);
+
+            SemanticException err = Assertions.assertThrows(SemanticException.class,
+                    () -> planRaw("delete from " + target(tableName) + " where id = 1"));
+            Assertions.assertTrue(err.getMessage().contains("sequence.field"), err.getMessage());
+        }
+
+        // TIMESTAMP(6) PK + sequence.field remains supported for row-level DELETE.
+        Planned allowed = planSink("delete from " + target("pk_ts6_seq") + " where ts = '2026-10-29 12:00:00'");
+        Assertions.assertEquals(TPaimonDmlType.DELETE, allowed.sink().getPaimonSinkExtra().getDmlType());
+    }
+
+    @Test
+    public void testMetadataDeleteExplainLevelsDoNotThrowNpe() {
+        ExecPlan plan = planRaw("delete from " + target("pk_part") + " where p = date '2026-10-29'");
+        Assertions.assertTrue(plan.isPaimonMetadataDelete());
+        for (StatementBase.ExplainLevel level : List.of(
+                StatementBase.ExplainLevel.NORMAL,
+                StatementBase.ExplainLevel.LOGICAL,
+                StatementBase.ExplainLevel.VERBOSE,
+                StatementBase.ExplainLevel.COSTS,
+                StatementBase.ExplainLevel.SCHEDULER)) {
+            String explain = plan.getExplainString(level);
+            Assertions.assertTrue(explain.contains("PAIMON METADATA DELETE"), level + ": " + explain);
         }
     }
 

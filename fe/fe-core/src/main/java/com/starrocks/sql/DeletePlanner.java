@@ -160,13 +160,13 @@ public class DeletePlanner {
                 ConnectorMetadata metadata = connectorMetadata.get();
                 if (deleteStatement.getWherePredicate() == null) {
                     if (metadata.canDeleteUsingMetadata(paimonTable, null)) {
-                        return createPaimonMetadataDeletePlan(paimonTable, null);
+                        return createPaimonMetadataDeletePlan(paimonTable, null, session);
                     }
                 } else {
                     ScalarOperator predicate = extractPredicateFromOptExpression(
                             logicalPlan.getRoot(), LogicalPaimonScanOperator.class);
                     if (predicate != null && metadata.canDeleteUsingMetadata(paimonTable, predicate)) {
-                        return createPaimonMetadataDeletePlan(paimonTable, predicate);
+                        return createPaimonMetadataDeletePlan(paimonTable, predicate, session);
                     }
                 }
             }
@@ -304,10 +304,14 @@ public class DeletePlanner {
         return plan;
     }
 
-    private ExecPlan createPaimonMetadataDeletePlan(PaimonTable table, ScalarOperator predicate) {
-        ExecPlan plan = new ExecPlan();
+    private ExecPlan createPaimonMetadataDeletePlan(PaimonTable table, ScalarOperator predicate,
+                                                    ConnectContext session) {
         PaimonMetadataDeleteNode node = new PaimonMetadataDeleteNode(new PlanNodeId(0), table, predicate);
         PlanFragment fragment = new PlanFragment(new PlanFragmentId(0), node, DataPartition.UNPARTITIONED);
+        if (session != null) {
+            return new ExecPlan(session, Collections.singletonList(fragment));
+        }
+        ExecPlan plan = new ExecPlan();
         plan.getFragments().add(fragment);
         return plan;
     }

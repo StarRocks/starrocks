@@ -3687,6 +3687,40 @@ public class StmtExecutor {
         boolean isSchedulerExplain = parsedStmt.isExplain()
                 && StatementBase.ExplainLevel.SCHEDULER.equals(parsedStmt.getExplainLevel());
 
+        // Handle metadata-level delete for Paimon before generic EXPLAIN handling,
+        // because metadata-only delete plans have no physical optimizer tree (physicalPlan == null).
+        if (stmt instanceof DeleteStmt && execPlan != null && execPlan.isPaimonMetadataDelete()) {
+            if (isExplainAnalyze) {
+                Preconditions.checkState(false, "explain analyze only supports insert into olap native table");
+            }
+            if (isSchedulerExplain || stmt.isExplain() || parsedStmt.isExplain()) {
+                StatementBase.ExplainLevel effectiveLevel = parsedStmt.getExplainLevel();
+                if (effectiveLevel != StatementBase.ExplainLevel.NORMAL
+                        && effectiveLevel != StatementBase.ExplainLevel.VERBOSE
+                        && effectiveLevel != StatementBase.ExplainLevel.COSTS) {
+                    effectiveLevel = StatementBase.ExplainLevel.NORMAL;
+                }
+                String explainPrefix = isSchedulerExplain ? "EXECUTE IN FE\n" : "";
+                handleExplainStmt(explainPrefix + buildExplainString(execPlan, parsedStmt, context,
+                        ResourceGroupClassifier.QueryType.INSERT, effectiveLevel));
+                return;
+            }
+            PaimonMetadataDeleteNode node = (PaimonMetadataDeleteNode) execPlan.getTopFragment().getPlanRoot();
+            PaimonTable table = node.getTable();
+            ScalarOperator predicate = node.getPredicate();
+
+            Optional<ConnectorMetadata> connectorMetadata = GlobalStateMgr.getCurrentState()
+                    .getMetadataMgr().getOptionalMetadata(table.getCatalogName());
+            if (connectorMetadata.isPresent()) {
+                connectorMetadata.get().executeMetadataDelete(table, predicate, context);
+            } else {
+                throw new StarRocksConnectorException("Can not find {} connector metadata for table: {}",
+                        table.getCatalogName(), table.getName());
+            }
+            context.getState().setOk();
+            return;
+        }
+
         if (isExplainAnalyze) {
             context.getSessionVariable().setEnableProfile(true);
             context.getSessionVariable().setEnableAsyncProfile(false);
@@ -3712,32 +3746,6 @@ public class StmtExecutor {
             // Execute metadata-level delete
             IcebergMetadataDeleteNode node = (IcebergMetadataDeleteNode) execPlan.getTopFragment().getPlanRoot();
             IcebergTable table = node.getTable();
-            ScalarOperator predicate = node.getPredicate();
-
-            Optional<ConnectorMetadata> connectorMetadata = GlobalStateMgr.getCurrentState()
-                    .getMetadataMgr().getOptionalMetadata(table.getCatalogName());
-            if (connectorMetadata.isPresent()) {
-                connectorMetadata.get().executeMetadataDelete(table, predicate, context);
-            } else {
-                throw new StarRocksConnectorException("Can not find {} connector metadata for table: {}",
-                        table.getCatalogName(), table.getName());
-            }
-            context.getState().setOk();
-            return;
-        }
-
-        // Handle metadata-level delete for Paimon
-        if (stmt instanceof DeleteStmt && execPlan != null && execPlan.isPaimonMetadataDelete()) {
-            if (isExplainAnalyze) {
-                Preconditions.checkState(false, "explain analyze only supports insert into olap native table");
-            }
-            if (isSchedulerExplain || stmt.isExplain() || parsedStmt.isExplain()) {
-                handleExplainStmt("EXECUTE IN FE\n" + buildExplainString(execPlan, parsedStmt, context,
-                        ResourceGroupClassifier.QueryType.INSERT, StatementBase.ExplainLevel.NORMAL));
-                return;
-            }
-            PaimonMetadataDeleteNode node = (PaimonMetadataDeleteNode) execPlan.getTopFragment().getPlanRoot();
-            PaimonTable table = node.getTable();
             ScalarOperator predicate = node.getPredicate();
 
             Optional<ConnectorMetadata> connectorMetadata = GlobalStateMgr.getCurrentState()

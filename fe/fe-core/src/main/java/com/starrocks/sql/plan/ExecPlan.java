@@ -371,9 +371,10 @@ public class ExecPlan {
             }
         }
 
-        if (level == null) {
+        if (level == null && physicalPlan != null) {
             str.append(Explain.toString(physicalPlan, outputColumns));
         } else {
+            TExplainLevel fragmentLevel = level != null ? level : TExplainLevel.NORMAL;
             if (planCount != 0) {
                 str.append("There are ").append(planCount).append(" plans in optimizer search space\n");
             }
@@ -387,10 +388,10 @@ public class ExecPlan {
                     // a blank line between plan fragments
                     str.append("\n");
                 }
-                if (level.equals(TExplainLevel.NORMAL)) {
+                if (fragmentLevel.equals(TExplainLevel.NORMAL)) {
                     str.append("PLAN FRAGMENT ").append(i).append("\n");
                     str.append(fragment.getExplainString(TExplainLevel.NORMAL));
-                } else if (level.equals(TExplainLevel.COSTS)) {
+                } else if (fragmentLevel.equals(TExplainLevel.COSTS)) {
                     str.append("PLAN FRAGMENT ").append(i).append("(").append(fragment.getFragmentId()).append(")\n");
                     str.append(fragment.getCostExplain());
                 } else {

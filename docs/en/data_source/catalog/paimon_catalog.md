@@ -872,7 +872,7 @@ An explicit column list and `BY NAME` are supported. For a static partition, omi
 
 Primary-key tables also support `DELETE`:
 
-- `DELETE FROM <table_name> [WHERE <condition>]` deletes matching rows from a primary-key table. When `WHERE` is omitted, or when `WHERE` consists only of `AND`-connected `partition_col = literal` equality predicates (and `delete.force-produce-changelog` is not enabled), StarRocks truncates the table or matching partitions at the metadata level; otherwise it writes row-level delete records. `PARTITION (...)`, `USING`, `WITH`, and tables with `ignore-delete = true` are not supported.
+- `DELETE FROM <table_name> [WHERE <condition>]` deletes matching rows from a primary-key table. When `WHERE` is omitted, or when `WHERE` consists only of `AND`-connected `partition_col = literal` equality predicates (and `delete.force-produce-changelog` is not enabled), StarRocks truncates the table or matching partitions at the metadata level; otherwise it writes row-level delete records. `PARTITION (...)`, `USING`, `WITH`, and tables with `ignore-delete = true` are not supported. Row-level `DELETE` is also not supported when a primary-key or `sequence.field` column uses `TIMESTAMP(p > 6)` or `TIMESTAMP_LTZ` (metadata-level whole-table and partition deletes remain supported).
 
 ```sql
 DELETE FROM paimon_catalog_fs.ddl_demo.pk_demo

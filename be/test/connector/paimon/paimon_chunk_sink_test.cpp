@@ -553,8 +553,15 @@ TEST_F(PaimonChunkSinkTest, PrimaryKeyDeleteWritesDeleteValueKindAndAdvancesSequ
         route->append(0);
         rows->append_column(std::move(route), 99);
         const auto previous_reports = state.sink_commit_infos().size();
+        RuntimeProfile run_profile("paimon_dml_run");
         connector::PaimonChunkSink sink(ctx, 0);
-        ASSERT_OK(sink.init(nullptr, &profile, &manager));
+        ASSERT_OK(sink.init(nullptr, &run_profile, &manager));
+        const std::string expected_writer = dml_type == TPaimonDmlType::INSERT
+                                                    ? "native-cpp/protocol-1; FE publishes snapshots"
+                                                    : "native-cpp/protocol-2; FE publishes snapshots";
+        const auto writer_info = run_profile.get_info_string("PaimonWriter");
+        ASSERT_TRUE(writer_info.has_value());
+        EXPECT_EQ(expected_writer, *writer_info);
         ASSERT_OK(sink.add(rows));
         ASSERT_OK(sink.finish());
         ASSERT_TRUE(await(sink));
@@ -665,6 +672,69 @@ TEST_F(PaimonChunkSinkTest, RejectsInvalidDeleteContractsBeforePreparingFiles) {
     ignore_ctx->sink.__set_dml_type(TPaimonDmlType::DELETE);
     connector::PaimonChunkSink delete_sink(ignore_ctx, 0);
     EXPECT_TRUE(delete_sink.init(nullptr, &profile, &manager).is_not_supported());
+
+    // Reject lossy TIMESTAMP(9) / TIMESTAMP_LTZ in primary key or sequence.field for row-level DELETE.
+    auto make_ts_delete_ctx = [&](const std::string& fields_json, const std::vector<std::string>& col_names,
+                                  const std::vector<std::string>& pks, const std::string& extra_option_json,
+                                  const std::map<std::string, std::string>& extra_options) {
+        auto ctx = context(true, false, true);
+        ctx->sink.__set_writer_protocol_version(2);
+        ctx->sink.__set_dml_type(TPaimonDmlType::DELETE);
+        ctx->sink.__set_column_names(col_names);
+        ctx->sink.__set_primary_key_columns(pks);
+        ctx->sink.__set_bucket_columns(pks);
+        for (const auto& [k, v] : extra_options) {
+            ctx->sink.options[k] = v;
+        }
+        std::string pk_json = "[";
+        for (size_t i = 0; i < pks.size(); ++i) {
+            if (i > 0) pk_json += ",";
+            pk_json += "\"" + pks[i] + "\"";
+        }
+        pk_json += "]";
+        const std::string schema = "{\"version\":3,\"id\":0,\"fields\":[" + fields_json +
+                                   "],\"highestFieldId\":" + std::to_string(col_names.size() - 1) +
+                                   ",\"partitionKeys\":[],\"primaryKeys\":" + pk_json +
+                                   ",\"options\":{\"bucket\":\"1\",\"file.format\":\"parquet\"" + extra_option_json +
+                                   "},\"timeMillis\":0}";
+        ctx->sink.__set_schema_json(schema);
+        WritableFileOptions opts;
+        opts.mode = FileSystem::CREATE_OR_OPEN_WITH_TRUNCATE;
+        auto file = fs->new_writable_file(opts, root + "/schema/schema-0");
+        EXPECT_TRUE(file.ok());
+        if (file.ok()) {
+            EXPECT_OK(file.value()->append(schema));
+            EXPECT_OK(file.value()->close());
+        }
+        ctx->output_exprs.clear();
+        for (size_t i = 0; i < col_names.size(); ++i) {
+            ctx->output_exprs.push_back(slot_expr(
+                    static_cast<int>(i), TypeDescriptor(i == 0 && col_names[0] == "id" ? TYPE_INT : TYPE_DATETIME)));
+        }
+        return ctx;
+    };
+
+    auto ts9_pk_ctx = make_ts_delete_ctx(R"json({"id":0,"name":"ts","type":"TIMESTAMP(9) NOT NULL"})json", {"ts"},
+                                         {"ts"}, "", {});
+    connector::PaimonChunkSink ts9_pk_sink(ts9_pk_ctx, 0);
+    EXPECT_TRUE(ts9_pk_sink.init(nullptr, &profile, &manager).is_not_supported());
+
+    auto ltz_pk_ctx = make_ts_delete_ctx(R"json({"id":0,"name":"ts","type":"TIMESTAMP_LTZ(6) NOT NULL"})json", {"ts"},
+                                         {"ts"}, "", {});
+    connector::PaimonChunkSink ltz_pk_sink(ltz_pk_ctx, 0);
+    EXPECT_TRUE(ltz_pk_sink.init(nullptr, &profile, &manager).is_not_supported());
+
+    auto ts9_seq_ctx = make_ts_delete_ctx(
+            R"json({"id":0,"name":"id","type":"INT NOT NULL"},{"id":1,"name":"seq","type":"TIMESTAMP(9)"})json",
+            {"id", "seq"}, {"id"}, R"(,"sequence.field":"seq")", {{"sequence.field", "seq"}});
+    connector::PaimonChunkSink ts9_seq_sink(ts9_seq_ctx, 0);
+    EXPECT_TRUE(ts9_seq_sink.init(nullptr, &profile, &manager).is_not_supported());
+
+    auto ltz_seq_ctx = make_ts_delete_ctx(
+            R"json({"id":0,"name":"id","type":"INT NOT NULL"},{"id":1,"name":"seq","type":"TIMESTAMP_LTZ(3)"})json",
+            {"id", "seq"}, {"id"}, R"(,"sequence.field":"seq")", {{"sequence.field", "seq"}});
+    connector::PaimonChunkSink ltz_seq_sink(ltz_seq_ctx, 0);
+    EXPECT_TRUE(ltz_seq_sink.init(nullptr, &profile, &manager).is_not_supported());
 }
 
 TEST_F(PaimonChunkSinkTest, LoaderReturnsDeferredSinkRatherThanFailingProviderValueAccess) {

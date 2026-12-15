@@ -121,9 +121,12 @@ public final class PaimonSinkExtra {
             if (!partition.isEmpty()) {
                 throw new StarRocksConnectorException("Paimon %s does not support static partition target", dmlType);
             }
-            if (dmlType == TPaimonDmlType.DELETE && new CoreOptions(nativeTable.options()).ignoreDelete()) {
-                throw new StarRocksConnectorException(
-                        "Paimon DELETE is not supported when table option 'ignore-delete' is true");
+            if (dmlType == TPaimonDmlType.DELETE) {
+                if (new CoreOptions(nativeTable.options()).ignoreDelete()) {
+                    throw new StarRocksConnectorException(
+                            "Paimon DELETE is not supported when table option 'ignore-delete' is true");
+                }
+                PaimonWriteCapabilities.validateRowLevelDelete(nativeTable);
             }
         }
         if (!nativeTable.partitionKeys().containsAll(partition.keySet())) {

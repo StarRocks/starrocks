@@ -37,10 +37,12 @@ import com.starrocks.load.loadv2.LoadMgr;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.mysql.MysqlChannel;
 import com.starrocks.mysql.MysqlSerializer;
+import com.starrocks.planner.DataPartition;
 import com.starrocks.planner.DescriptorTable;
 import com.starrocks.planner.PaimonMetadataDeleteNode;
 import com.starrocks.planner.PaimonTableSink;
 import com.starrocks.planner.PlanFragment;
+import com.starrocks.planner.PlanFragmentId;
 import com.starrocks.planner.PlanNode;
 import com.starrocks.planner.PlanNodeId;
 import com.starrocks.qe.scheduler.QueryRuntimeProfile;
@@ -490,6 +492,19 @@ public class PaimonOperationPublicationTest {
             StmtExecutor analyzeExecutor = new StmtExecutor(fixture.context, analyzeExplain);
             assertThrows(IllegalStateException.class,
                     () -> analyzeExecutor.handleDMLStmt(fixture.plan, analyzeExplain));
+            verify(paimon, never()).executeMetadataDelete(any(), any(), any());
+
+            // Real metadata-delete ExecPlan (physicalPlan == null) under EXPLAIN LOGICAL must not throw NPE.
+            ExecPlan realMetaPlan = new ExecPlan(fixture.context, List.of(
+                    new PlanFragment(new PlanFragmentId(0), node, DataPartition.UNPARTITIONED)));
+            DeleteStmt logicalExplain = new DeleteStmt(ref, null, null);
+            logicalExplain.setTable(targetTable);
+            logicalExplain.setIsExplain(true, StatementBase.ExplainLevel.LOGICAL);
+            logicalExplain.setOrigStmt(new OriginStatement("explain logical delete from p.db.t", 0));
+
+            StmtExecutor logicalExecutor = new StmtExecutor(fixture.context, logicalExplain);
+            logicalExecutor.handleDMLStmt(realMetaPlan, logicalExplain);
+            assertEquals(QueryState.MysqlStateType.EOF, fixture.queryState.getStateType());
             verify(paimon, never()).executeMetadataDelete(any(), any(), any());
         }
     }
