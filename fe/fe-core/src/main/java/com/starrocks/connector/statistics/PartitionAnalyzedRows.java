@@ -305,25 +305,13 @@ public final class PartitionAnalyzedRows {
                 return Double.NaN;
             }
         }
-<<<<<<< HEAD
-=======
-        constraints = constraints.stream().filter(constraint -> summaries.containsKey(constraint.column))
-                .collect(Collectors.toList());
         // A partition with non-NULL values but no min / max (not collected, or not parsed) cannot be told to match or
         // not; counting it whole would count rows the conjuncts may remove.
         for (Constraint constraint : constraints) {
             if (missesBounds(constraint, summaries.get(constraint.column))) {
-                return PartitionRowsEstimate.declined(DeclineReason.NO_PARTITION_SUMMARY);
+                return Double.NaN;
             }
         }
-        ConnectorPartitionSummary reference = summaries.get(constraints.get(0).column);
-        Set<String> covered = new TreeSet<>(summaries.keySet());
-        // the conjuncts themselves, in predicate order: only those on the columns used are in the row count
-        List<ScalarOperator> applied = new ArrayList<>();
-        covered.forEach(column -> applied.addAll(handledByColumn.get(column)));
-        applied.sort(Comparator.comparingInt(conjunct -> indexOf(conjuncts, conjunct)));
-        TableChangesSince changes = changesSince.apply(covered);
->>>>>>> d871e24 ([Enhancement] Count external partition-level sources with the conjuncts they accept (#86974))
 
         // every point is looked up in every partition: bound the work of a long IN list over many partitions
         long work = 0;

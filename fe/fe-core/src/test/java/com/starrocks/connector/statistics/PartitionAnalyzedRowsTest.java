@@ -219,9 +219,6 @@ public class PartitionAnalyzedRowsTest {
                 null, null, 1);
         ScalarOperator predicate = new BinaryPredicateOperator(BinaryType.GE, TENANT, ConstantOperator.createBigint(0));
         assertTrue(Double.isNaN(est(List.of(predicate), byColumn("tenant_id", stats(summary, 200)), Map.of())));
-        PartitionRowsEstimate estimate = PartitionAnalyzedRows.estimate(List.of(predicate), PARTITION_COLUMNS,
-                byColumn("tenant_id", stats(summary, 200)), Map.of(), Map.of("event_ts", DAY), Double.NaN);
-        assertEquals(DeclineReason.NO_PARTITION_SUMMARY, estimate.declinedReason());
     }
 
     @Test

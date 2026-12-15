@@ -18,13 +18,8 @@
 -- off so we stay on the manifest path (Path C); query-trigger-analyze is off so cached column
 -- statistics do not flip the estimate to ESTIMATE mid-run.
 
-<<<<<<< HEAD
-create external catalog ice_cat_${uuid0} PROPERTIES ("type"="iceberg", "iceberg.catalog.type"="hive", "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}");
-create database ice_cat_${uuid0}.ice_db_${uuid0};
-=======
 function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 create database ice_cat_${uuid0}.ice_db_${uuid0} properties ("location" = "${storage_root}/test_iceberg_string_date_partition_cardinality/${uuid0}/ice_db_${uuid0}");
->>>>>>> d871e24 ([Enhancement] Count external partition-level sources with the conjuncts they accept (#86974))
 set catalog ice_cat_${uuid0};
 use ice_cat_${uuid0}.ice_db_${uuid0};
 
