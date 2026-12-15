@@ -70,7 +70,8 @@ struct OrMatchFallbackVisitor {
             return Status::OK();
         }
         InvertedIndexIterator* iter = iterators[pred->column_id()];
-        if (iter == nullptr) {
+        if (iter == nullptr || !expr_pred->is_answered_exactly_by_inverted_index()) {
+            // An index that cannot answer the MATCH exactly leaves it to be evaluated per row.
             return Status::OK();
         }
         // Seed with the whole segment and let seek_inverted_index narrow it to the
