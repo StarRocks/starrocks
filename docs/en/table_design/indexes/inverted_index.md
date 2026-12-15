@@ -170,6 +170,7 @@ For a nullable indexed column, rows whose value is `NULL` are not returned by `N
     ```
 
     The inverted index does not keep the positions of the keywords. It narrows the rows down to those containing every keyword, and StarRocks checks the order of the keywords in those rows. `MATCH_PHRASE` is not supported on an index whose `parser` is `none`.
+
 **Notes:**
 
 - During queries, keywords can be matched fuzzily using `%`, in the format of `%keyword%`. However, the keyword must contain a part of a word. For example, if the keyword is `starrocks `, it cannot match the word `starrocks` because it contains spaces.

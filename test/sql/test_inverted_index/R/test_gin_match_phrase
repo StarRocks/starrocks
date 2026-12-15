@@ -115,9 +115,10 @@ SELECT id FROM docs WHERE tag MATCH_PHRASE 'quick fox';
 -- result:
 E: (1064, "Getting analyzing error. Detail message: MATCH_PHRASE requires a GIN index with a parser on column 'tag'.")
 -- !result
-DROP DATABASE db_${uuid0};
--- result:
--- !result
+CLEANUP {
+    DROP DATABASE IF EXISTS db_${uuid0} FORCE;
+} END CLEANUP
+
 -- name: test_gin_match_phrase_clucene @native
 CREATE DATABASE db_${uuid0};
 -- result:
@@ -247,6 +248,6 @@ SELECT id FROM docs WHERE tag MATCH_PHRASE 'quick fox';
 -- result:
 E: (1064, "Getting analyzing error. Detail message: MATCH_PHRASE requires a GIN index with a parser on column 'tag'.")
 -- !result
-DROP DATABASE db_${uuid0};
--- result:
--- !result
+CLEANUP {
+    DROP DATABASE IF EXISTS db_${uuid0} FORCE;
+} END CLEANUP
