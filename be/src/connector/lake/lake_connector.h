@@ -469,8 +469,6 @@ protected:
 private:
     Status validate_grouped_scan() const;
     Status validate_scan_range(const TScanRange& range) const;
-    bool _has_skewed_big_tablet(int64_t num_table_rows, int64_t max_tablet_rows, size_t num_scan_ranges,
-                                int32_t pipeline_dop, int64_t splitted_scan_rows) const;
     StatusOr<bool> _could_tablet_internal_parallel(const std::vector<TScanRangeParams>& scan_ranges,
                                                    int32_t pipeline_dop, size_t num_total_scan_ranges,
                                                    TTabletInternalParallelMode::type tablet_internal_parallel_mode,
