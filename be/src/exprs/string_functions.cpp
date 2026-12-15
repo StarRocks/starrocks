@@ -3105,12 +3105,13 @@ static inline ColumnPtr concat_const_not_null(Columns const& columns, const Bina
     auto& tail = state->tail;
     const auto tail_begin = (uint8_t*)tail.data();
     const auto tail_size = tail.size();
+    const size_t max_length = get_olap_string_max_length();
     size_t dst_off = 0;
     // first pass: compute offsets and nulls
     for (int i = 0; i < num_rows; ++i) {
         auto s = src->get_slice(i);
         const auto dst_slice_size = s.size + tail_size;
-        if (LIKELY(dst_slice_size <= get_olap_string_max_length())) {
+        if (LIKELY(dst_slice_size <= max_length)) {
             dst_off += dst_slice_size;
             dst_offsets.set(i + 1, dst_off);
         } else {
@@ -3128,7 +3129,7 @@ static inline ColumnPtr concat_const_not_null(Columns const& columns, const Bina
     for (int i = 0; i < num_rows; ++i) {
         auto s = src->get_slice(i);
         const auto dst_slice_size = s.size + tail_size;
-        if (LIKELY(dst_slice_size <= get_olap_string_max_length())) {
+        if (LIKELY(dst_slice_size <= max_length)) {
             strings::memcpy_inlined(dst_begin + dst_off, s.data, s.size);
             dst_off += s.size;
             strings::memcpy_inlined(dst_begin + dst_off, tail_begin, tail_size);
