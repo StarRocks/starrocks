@@ -1055,12 +1055,23 @@ public class AstBuilder extends StarRocksBaseVisitor<ParseNode> {
             String functionName = functionCallExpr.getFnName().getFunction().toLowerCase();
             List<Expr> paramsExpr = functionCallExpr.getParams().exprs();
             if (PARTITION_FUNCTIONS.contains(functionName)) {
+<<<<<<< HEAD
                 // A partition function with no arguments (e.g. RANGE(substr(k)) parsed with an
                 // empty arg list) must surface a clean "unsupported expression" error instead of
                 // a raw IndexOutOfBoundsException from paramsExpr.get(0) below.
                 if (paramsExpr.isEmpty()) {
                     throw new ParsingException(PARSER_ERROR_MSG.unsupportedExprWithInfo(expr.toSql(), "PARTITION BY"),
                             pos);
+=======
+                // A partition function with no arguments, or substr / substring without the 2 or 3
+                // arguments it takes (e.g. RANGE(substr(k))), must surface a clean "unsupported
+                // expression" error instead of a raw IndexOutOfBoundsException from paramsExpr.get(0)
+                // below or from PartitionExprAnalyzer.
+                boolean isSubstr = functionName.equals(FunctionSet.SUBSTR) || functionName.equals(FunctionSet.SUBSTRING);
+                if (paramsExpr.isEmpty() || (isSubstr && paramsExpr.size() != 2 && paramsExpr.size() != 3)) {
+                    throw new ParsingException(
+                            PARSER_ERROR_MSG.unsupportedExprWithInfo(ExprToSql.toSql(expr), "PARTITION BY"), pos);
+>>>>>>> 17d1ad2 ([BugFix] Keep the arguments of substr / substring called with a wrong argument count (#86990))
                 }
                 Expr firstExpr = paramsExpr.get(0);
                 if (firstExpr instanceof SlotRef) {
@@ -7831,6 +7842,9 @@ public class AstBuilder extends StarRocksBaseVisitor<ParseNode> {
                 exprs.add(e1);
                 addArgumentUseTypeInt(e2, exprs);
                 addArgumentUseTypeInt(e3, exprs);
+            } else {
+                // keep the arguments, so that function lookup reports the signature the user wrote
+                exprs = visit(context.expression(), Expr.class);
             }
             return new FunctionCallExpr(fnName, exprs, pos);
         }
