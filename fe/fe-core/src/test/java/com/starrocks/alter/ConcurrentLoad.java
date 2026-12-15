@@ -242,7 +242,7 @@ public class ConcurrentLoad {
      */
     public static void loadExplicit(ConnectContext session, Database db, OlapTable table) throws StarRocksException {
         GlobalTransactionMgr txnMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
-        txnMgr.registerExplicitTransactionState(session.getTxnId(), db.getId(), List.of(table.getId()));
+        txnMgr.registerExplicitTransactionState(session.getTxnId(), db.getId());
         ExplicitTxnState explicitTxnState =
                 txnMgr.activateExplicitTransactionTable(session.getTxnId(), db.getId(), table.getId());
         ExplicitTxnState.ExplicitTxnStateItem item = new ExplicitTxnState.ExplicitTxnStateItem();

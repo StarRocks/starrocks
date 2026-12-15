@@ -53,7 +53,7 @@ public final class LakeAlterWaitGuard {
      * while it makes transactions visible and updates the compaction scores. For a LakeTableSchemaChangeJobBase job
      * that transaction may also be an explicit transaction that has not written the table yet, as such a job waits
      * for those too, and any job waits for a transaction of the database whose table list is still empty
-     * (TransactionState#intersectsTableIds), such as an explicit one that has registered with the database but not
+     * (DatabaseTransactionMgr#isIntersectionNotEmpty), such as an explicit one that has registered with the database but not
      * yet added the table its statement writes. The message gives the label only of a transaction whose table list
      * holds the table, and names any other by id only: its label is that of a load the readers of the job (SHOW
      * ALTER) may not be allowed to see, so only the log carries it.
@@ -94,7 +94,7 @@ public final class LakeAlterWaitGuard {
             }
             partition = rejecting.get();
         }
-        String waitedForText = !waitedForExplicitOnly && waitedFor.containsTableId(tableId)
+        String waitedForText = !waitedForExplicitOnly && waitedFor.getTableIdList().contains(tableId)
                 ? String.format(Locale.ROOT, "transaction %d (label %s, %s)",
                         waitedFor.getTransactionId(), waitedFor.getLabel(), waitedFor.getTransactionStatus())
                 : String.format(Locale.ROOT, "%s %d, which began before this job,",

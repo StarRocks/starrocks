@@ -79,11 +79,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
-<<<<<<< HEAD
-=======
 import java.util.function.LongFunction;
-import java.util.function.Predicate;
->>>>>>> 5fda1d14885... [BugFix][RB-1928] Make lake alter jobs wait for explicit transactions begun before the watershed (#72380)
 import javax.annotation.Nullable;
 import javax.validation.constraints.NotNull;
 

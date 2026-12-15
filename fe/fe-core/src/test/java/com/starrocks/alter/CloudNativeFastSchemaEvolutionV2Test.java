@@ -482,7 +482,7 @@ public class CloudNativeFastSchemaEvolutionV2Test extends LakeFastSchemaChangeTe
         ExplicitTxnState explicitTxnState = new ExplicitTxnState();
         explicitTxnState.setTransactionState(explicitTxn);
         txnMgr.addTransactionState(explicitTxnId, explicitTxnState);
-        txnMgr.registerExplicitTransactionState(explicitTxnId, db.getId(), List.of(side.getId()));
+        txnMgr.registerExplicitTransactionState(explicitTxnId, db.getId());
         txnMgr.activateExplicitTransactionTable(explicitTxnId, db.getId(), side.getId());
 
         LakeTableAddIndexJob job = new LakeTableAddIndexJob(

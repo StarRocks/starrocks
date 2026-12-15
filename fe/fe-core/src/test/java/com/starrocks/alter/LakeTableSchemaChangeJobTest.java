@@ -843,7 +843,7 @@ public class LakeTableSchemaChangeJobTest {
         try {
             long txnId = session.getTxnId();
             // What INSERT INTO side does inside the transaction: register it with the database, then add side.
-            txnMgr.registerExplicitTransactionState(txnId, db.getId(), List.of(side.getId()));
+            txnMgr.registerExplicitTransactionState(txnId, db.getId());
             txnMgr.activateExplicitTransactionTable(txnId, db.getId(), side.getId());
 
             LakeTableSchemaChangeJob schemaChangeJob = alterTableAddColumn();
@@ -982,7 +982,7 @@ public class LakeTableSchemaChangeJobTest {
 
             // INSERT INTO t0 inside the transaction, then a COMMIT that returns COMMITTED: the commit covers every
             // tablet, the publish is held back, and the explicit state is cleared as COMMIT does once it has committed.
-            txnMgr.registerExplicitTransactionState(txnId, db.getId(), List.of(table.getId()));
+            txnMgr.registerExplicitTransactionState(txnId, db.getId());
             txnMgr.activateExplicitTransactionTable(txnId, db.getId(), table.getId());
             TransactionState committed = ConcurrentLoad.commit(db, table, txnId);
             Assertions.assertEquals(TransactionStatus.COMMITTED, committed.getTransactionStatus());
@@ -1151,7 +1151,7 @@ public class LakeTableSchemaChangeJobTest {
         int oldLabelKeepMaxNum = Config.label_keep_max_num;
         try {
             long txnId = session.getTxnId();
-            txnMgr.registerExplicitTransactionState(txnId, db.getId(), List.of(side.getId()));
+            txnMgr.registerExplicitTransactionState(txnId, db.getId());
             txnMgr.activateExplicitTransactionTable(txnId, db.getId(), side.getId());
             txnMgr.abortTransaction(db.getId(), txnId, "cancelled elsewhere");
             Assertions.assertEquals(TransactionStatus.ABORTED,
@@ -1215,7 +1215,7 @@ public class LakeTableSchemaChangeJobTest {
         try {
             // INSERT INTO side inside the transaction, up to registering the transaction with the database.
             TransactionState registered =
-                    txnMgr.registerExplicitTransactionState(session.getTxnId(), db.getId(), List.of(side.getId()));
+                    txnMgr.registerExplicitTransactionState(session.getTxnId(), db.getId());
             Assertions.assertTrue(registered.getTableIdList().isEmpty());
             TransactionState scanned =
                     txnMgr.getOldestPreviousRunningTransaction(Long.MAX_VALUE, db.getId(), List.of(table.getId()));
@@ -1278,7 +1278,7 @@ public class LakeTableSchemaChangeJobTest {
         ConnectContext laterSession = null;
         try {
             long otherDbTxnId = otherDbSession.getTxnId();
-            txnMgr.registerExplicitTransactionState(otherDbTxnId, otherDb.getId(), List.of(otherTable.getId()));
+            txnMgr.registerExplicitTransactionState(otherDbTxnId, otherDb.getId());
             txnMgr.activateExplicitTransactionTable(otherDbTxnId, otherDb.getId(), otherTable.getId());
 
             LakeTableSchemaChangeJob schemaChangeJob = alterTableAddColumn();
