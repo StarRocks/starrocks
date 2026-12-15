@@ -23,6 +23,7 @@
 #include "base/string/slice.h"
 #include "butil/time.h"
 #include "column/array_column.h"
+#include "column/chunk.h"
 #include "column/column_viewer.h"
 #include "column/const_column.h"
 #include "column/fixed_length_column.h"
@@ -34,6 +35,8 @@
 #include "column/variant_encoder.h"
 #include "column/variant_path_parser.h"
 #include "column/vectorized_fwd.h"
+#include "common/object_pool.h"
+#include "exprs/column_ref.h"
 #include "exprs/exprs_test_helper.h"
 #include "exprs/mock_vectorized_expr.h"
 #include "gen_cpp/Exprs_types.h"
@@ -682,6 +685,53 @@ TEST_F(VectorizedCastExprTest, intCastString) {
         // error cast
         ASSERT_EQ(nullptr, Int64Column::dynamic_pointer_cast(ptr));
     }
+}
+
+// Casts `values` to VARCHAR through a ColumnRef, so each row can hold a different value.
+template <LogicalType LT>
+static void check_int_cast_to_string(const std::vector<RunTimeCppType<LT>>& values) {
+    ObjectPool pool;
+    TypeDescriptor from(LT);
+    auto* ref = pool.add(new ColumnRef(from, 0));
+    Expr* expr = VectorizedCastExprFactory::from_type(from, TypeDescriptor::create_varchar_type(65533), ref, &pool);
+    ASSERT_NE(nullptr, expr);
+
+    auto input = RunTimeColumnType<LT>::create();
+    for (auto v : values) {
+        input->append(v);
+    }
+    Chunk chunk;
+    chunk.append_column(std::move(input), 0);
+
+    auto result = expr->evaluate_checked(nullptr, &chunk);
+    ASSERT_TRUE(result.ok()) << result.status();
+    ASSERT_TRUE(result.value()->is_binary());
+    const auto* binary = down_cast<const BinaryColumn*>(result.value().get());
+    ASSERT_EQ(values.size(), binary->size());
+    for (size_t i = 0; i < values.size(); ++i) {
+        // std::to_string promotes int8_t/uint8_t to int, so it prints them as numbers.
+        ASSERT_EQ(std::to_string(values[i]), binary->get_slice(i).to_string()) << "row " << i;
+    }
+}
+
+template <LogicalType LT>
+static void check_int_cast_to_string_extremes() {
+    using T = RunTimeCppType<LT>;
+    constexpr T lo = std::numeric_limits<T>::min();
+    constexpr T hi = std::numeric_limits<T>::max();
+    // Mixed lengths in one column, including the longest value at both ends.
+    check_int_cast_to_string<LT>({lo, 0, hi, static_cast<T>(-1), static_cast<T>(7), lo, hi});
+    // Every row at the longest length fills the bytes reserved for the column exactly.
+    check_int_cast_to_string<LT>(std::vector<T>(4096, lo));
+    check_int_cast_to_string<LT>({});
+}
+
+TEST_F(VectorizedCastExprTest, intCastStringExtremes) {
+    check_int_cast_to_string<TYPE_BOOLEAN>({0, 1, 1, 0});
+    check_int_cast_to_string_extremes<TYPE_TINYINT>();
+    check_int_cast_to_string_extremes<TYPE_SMALLINT>();
+    check_int_cast_to_string_extremes<TYPE_INT>();
+    check_int_cast_to_string_extremes<TYPE_BIGINT>();
 }
 
 TEST_F(VectorizedCastExprTest, bigintCastCharTruncate) {

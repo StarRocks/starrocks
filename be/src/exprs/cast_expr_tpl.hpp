@@ -57,6 +57,7 @@
 #include "exprs/expr_context.h"
 #include "exprs/unary_function.h"
 #include "gutil/casts.h"
+#include "gutil/strings/fastmem.h"
 #include "runtime/exception.h"
 #include "runtime/runtime_state.h"
 #include "types/datetime_value.h"
@@ -1478,22 +1479,34 @@ DEFINE_STRING_UNARY_FN_WITH_IMPL(DoubleCastToString, v) {
 // CastToString will copy string when returning value,
 // it will consume 400ms when casting 10^8 rows.
 // It's better to eliminate the CastToString overload.
+// Sizes the bytes for the longest possible value up front and writes each row straight into
+// them, like the temporal casts below: appending row by row with bytes.insert() costs an
+// out-of-line vector range insert per row, plus regrowth whenever a value outgrows the
+// reserve.
 #define DEFINE_INT_CAST_TO_STRING(FROM_TYPE, TO_TYPE)                                                       \
     template <>                                                                                             \
     template <>                                                                                             \
     inline ColumnPtr StringUnaryFunction<CastToString>::evaluate<FROM_TYPE, TO_TYPE>(const ColumnPtr& v1) { \
+        using FromCppType = RunTimeCppType<FROM_TYPE>;                                                      \
+        /* digits10 + 1 digits, plus a sign */                                                              \
+        constexpr size_t kMaxLen = std::numeric_limits<FromCppType>::digits10 + 2;                          \
         auto& r1 = ColumnHelper::cast_to_raw<FROM_TYPE>(v1)->get_data();                                    \
         auto result = RunTimeColumnType<TO_TYPE>::create();                                                 \
-        auto& offset = result->get_offset();                                                                \
-        offset.resize(v1->size() + 1);                                                                      \
-        auto& bytes = result->get_bytes();                                                                  \
-        bytes.reserve(sizeof(RunTimeColumnType<FROM_TYPE>) * v1->size());                                   \
         int size = v1->size();                                                                              \
+        auto& offset = result->get_offset();                                                                \
+        offset.resize(size + 1);                                                                            \
+        auto& bytes = result->get_bytes();                                                                  \
+        bytes.resize(kMaxLen * size);                                                                       \
+        char* dst = reinterpret_cast<char*>(bytes.data());                                                  \
+        size_t off = 0;                                                                                     \
         for (int i = 0; i < size; ++i) {                                                                    \
             auto f = fmt::format_int(r1[i]);                                                                \
-            bytes.insert(bytes.end(), (uint8_t*)f.data(), (uint8_t*)f.data() + f.size());                   \
-            offset.set(i + 1, bytes.size());                                                               \
+            DCHECK_LE(f.size(), kMaxLen);                                                                   \
+            strings::memcpy_inlined(dst + off, f.data(), f.size());                                         \
+            off += f.size();                                                                                \
+            offset.set(i + 1, off);                                                                         \
         }                                                                                                   \
+        bytes.resize(off);                                                                                  \
         return result;                                                                                      \
     }
 // clang-format on
