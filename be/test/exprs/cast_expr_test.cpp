@@ -3665,6 +3665,55 @@ TEST_F(VectorizedCastExprTest, variant_cast_shredded_rows_to_struct) {
 }
 
 // In throw mode a field value that cannot be cast fails the struct cast with the generic cast's error.
+// Rebuilt (shredded) rows are released after their selected fields are copied out. Their nested struct and array
+// fields must still be read with the metadata of the owned field value, not with the rebuilt row's empty
+// placeholder metadata.
+TEST_F(VectorizedCastExprTest, variant_cast_shredded_rebuilt_rows_resolve_nested_fields) {
+    const std::string big(64 * 1024, 'x');
+    const std::vector<std::string> remains = {
+            R"({"b":{"x":1},"arr":[{"y":7}],"big":")" + big + R"("})",
+            R"({"b":{"x":2},"arr":[{"y":8}]})",
+            R"({"b":{"x":3},"arr":[{"y":9}]})",
+    };
+    auto metadata = BinaryColumn::create();
+    auto remain = BinaryColumn::create();
+    for (const auto& json : remains) {
+        VariantRowValue row = make_variant_row_from_json(json);
+        auto row_metadata = row.get_metadata().raw();
+        auto row_value = row.get_value().raw();
+        metadata->append(Slice(row_metadata.data(), row_metadata.size()));
+        remain->append(Slice(row_value.data(), row_value.size()));
+    }
+    auto typed_a = NullableColumn::create(Int64Column::create(), NullColumn::create());
+    typed_a->append_datum(Datum(int64_t(10)));
+    typed_a->append_nulls(1);
+    typed_a->append_datum(Datum(int64_t(30)));
+    MutableColumns typed;
+    typed.emplace_back(std::move(typed_a));
+    auto variants = VariantColumn::create();
+    variants->set_shredded_columns({"a"}, {TYPE_BIGINT_DESC}, std::move(typed), std::move(metadata), std::move(remain));
+
+    // Rows 0 and 2 must be rebuilt; row 1 can be viewed in place.
+    VariantRowRef ref;
+    ASSERT_FALSE(variants->try_get_row_ref(0, &ref));
+    ASSERT_TRUE(variants->try_get_row_ref(1, &ref));
+    ASSERT_FALSE(variants->try_get_row_ref(2, &ref));
+
+    ColumnPtr input = std::move(variants);
+    TypeDescriptor type = TypeDescriptor::create_struct_type(
+            {"a", "b", "arr"},
+            {TYPE_BIGINT_DESC, TypeDescriptor::create_struct_type({"x"}, {TYPE_INT_DESC}),
+             TypeDescriptor::create_array_type(TypeDescriptor::create_struct_type({"y"}, {TYPE_INT_DESC}))});
+    auto result = cast_from_variant(type.to_thrift(), input);
+    ASSERT_EQ(3, result->size());
+    for (size_t row = 0; row < 3; ++row) {
+        EXPECT_FALSE(result->is_null(row)) << "row " << row;
+    }
+    EXPECT_EQ("{a:10,b:{x:1},arr:[{y:7}]}", result->debug_item(0));
+    EXPECT_EQ("{a:NULL,b:{x:2},arr:[{y:8}]}", result->debug_item(1));
+    EXPECT_EQ("{a:30,b:{x:3},arr:[{y:9}]}", result->debug_item(2));
+}
+
 TEST_F(VectorizedCastExprTest, variant_cast_to_struct_throw_mode_matches_generic_cast) {
     for (const auto& [type, value] : std::vector<std::pair<TypeDescriptor, std::string>>{
                  {TYPE_INT_DESC, R"("bad")"},
@@ -3737,6 +3786,81 @@ TEST_F(VectorizedCastExprTest, root_typed_only_array_cast_from_variant) {
             {DatumArray{Datum((int32_t)1), Datum((int32_t)2)}, DatumArray{}}, {0, 1});
     auto result = cast_from_variant(gen_array_type_desc(TPrimitiveType::INT), variant_col);
     ASSERT_EQ("[[1,2], NULL]", result->debug_string());
+}
+
+// The element cast does not take views here, so a rebuilt array row must be expanded and released while it is
+// resolved instead of being retained for the whole batch.
+TEST_F(VectorizedCastExprTest, root_typed_only_array_cast_to_varchar_from_variant) {
+    TypeDescriptor array_type = TypeDescriptor::create_array_type(TYPE_VARCHAR_DESC);
+    auto array_col = ColumnHelper::create_column(array_type, true);
+    array_col->append_datum(Datum(DatumArray{Datum(Slice("aa")), Datum(Slice("bb"))}));
+    array_col->append_nulls(1);
+    auto variant_col = cast_to_variant(array_type, array_col);
+    auto result = cast_from_variant(array_type.to_thrift(), variant_col);
+    ASSERT_EQ("[['aa','bb'], NULL]", result->debug_string());
+}
+
+// An ARRAY<STRUCT<...>> cast over a shredded variant column: the elements are views of the base payload and share
+// its decoded dictionary. (A rebuilt array root cannot carry an object-path overlay, so this path is always
+// borrowed; the rebuilt array path is covered by the root typed-only ARRAY<INT> case.)
+TEST_F(VectorizedCastExprTest, variant_cast_shredded_array_of_struct_rows) {
+    const std::vector<std::string> remains = {
+            R"([{"a":1,"b":2},{"a":3,"b":4}])",
+            R"([{"a":5,"b":6}])",
+    };
+    auto metadata = BinaryColumn::create();
+    auto remain = BinaryColumn::create();
+    for (const auto& json : remains) {
+        VariantRowValue row = make_variant_row_from_json(json);
+        auto row_metadata = row.get_metadata().raw();
+        auto row_value = row.get_value().raw();
+        metadata->append(Slice(row_metadata.data(), row_metadata.size()));
+        remain->append(Slice(row_value.data(), row_value.size()));
+    }
+    auto typed_a = NullableColumn::create(Int64Column::create(), NullColumn::create());
+    typed_a->append_nulls(2);
+    MutableColumns typed;
+    typed.emplace_back(std::move(typed_a));
+    auto variants = VariantColumn::create();
+    variants->set_shredded_columns({"a"}, {TYPE_BIGINT_DESC}, std::move(typed), std::move(metadata), std::move(remain));
+
+    VariantRowRef ref;
+    ASSERT_TRUE(variants->try_get_row_ref(0, &ref));
+    ASSERT_TRUE(variants->try_get_row_ref(1, &ref));
+
+    ColumnPtr input = std::move(variants);
+    TypeDescriptor element_type = TypeDescriptor::create_struct_type({"a", "b"}, {TYPE_BIGINT_DESC, TYPE_BIGINT_DESC});
+    TypeDescriptor array_type = TypeDescriptor::create_array_type(element_type);
+    auto result = cast_from_variant(array_type.to_thrift(), input);
+    ASSERT_EQ(2, result->size());
+    EXPECT_EQ("[{a:1,b:2},{a:3,b:4}]", result->debug_item(0));
+    EXPECT_EQ("[{a:5,b:6}]", result->debug_item(1));
+}
+
+// A damaged dictionary must not be read out of bounds when the array cast decodes it up front: the array payload is
+// still valid, so the elements come out with NULL fields instead of failing the query.
+TEST_F(VectorizedCastExprTest, variant_cast_truncated_metadata_keeps_null_elements) {
+    VariantRowValue row =
+            make_variant_row_from_json(R"([{"a":1,"b":2,"c":3,"d":4,"e":5},{"a":6,"b":7,"c":8,"d":9,"e":10}])");
+    auto raw_metadata = row.get_metadata().raw();
+    std::string truncated_metadata(raw_metadata.data(), 3);
+    auto metadata = BinaryColumn::create();
+    metadata->append(Slice(truncated_metadata));
+    auto raw_value = row.get_value().raw();
+    auto remain = BinaryColumn::create();
+    remain->append(Slice(raw_value.data(), raw_value.size()));
+    auto variants = VariantColumn::create();
+    variants->set_shredded_columns({}, {}, {}, std::move(metadata), std::move(remain));
+
+    ColumnPtr input = std::move(variants);
+    TypeDescriptor element_type = TypeDescriptor::create_struct_type(
+            {"a", "b", "c", "d", "e"}, {TYPE_INT_DESC, TYPE_INT_DESC, TYPE_INT_DESC, TYPE_INT_DESC, TYPE_INT_DESC});
+    TypeDescriptor array_type = TypeDescriptor::create_array_type(element_type);
+    auto result = cast_from_variant(array_type.to_thrift(), input);
+    ASSERT_EQ(1, result->size());
+    // Five projected fields and five object fields take the position-table path, which must not read the truncated
+    // dictionary: the elements themselves stay non-null, their fields do not resolve.
+    EXPECT_EQ("[{a:NULL,b:NULL,c:NULL,d:NULL,e:NULL},{a:NULL,b:NULL,c:NULL,d:NULL,e:NULL}]", result->debug_item(0));
 }
 
 // Verifies base_shredded root scalar keeps cast semantics equivalent to typed-only on same/different target types.
@@ -3982,6 +4106,90 @@ TEST_F(VectorizedCastExprTest, const_json_to_nested_keeps_row_count) {
             EXPECT_FALSE((*json_result)->is_null(i)) << "row " << i;
             EXPECT_EQ(R"({"c": 7})", (*json_result)->debug_item(i)) << "row " << i;
         }
+    }
+}
+
+namespace {
+
+TTypeDesc gen_array_of_struct_type_desc(size_t num_fields) {
+    std::vector<TTypeNode> types_list;
+    TTypeDesc type_desc;
+
+    TTypeNode type_array;
+    type_array.type = TTypeNodeType::ARRAY;
+    types_list.push_back(type_array);
+
+    TTypeNode type_struct;
+    type_struct.type = TTypeNodeType::STRUCT;
+    std::vector<TStructField> fields;
+    for (size_t i = 0; i < num_fields; i++) {
+        TStructField field;
+        field.__set_name("c" + std::to_string(i));
+        fields.push_back(field);
+    }
+    type_struct.__set_struct_fields(fields);
+    types_list.push_back(type_struct);
+
+    for (size_t i = 0; i < num_fields; i++) {
+        TTypeNode type_scalar;
+        TScalarType scalar_type;
+        scalar_type.__set_type(TPrimitiveType::INT);
+        scalar_type.__set_precision(0);
+        scalar_type.__set_scale(0);
+        scalar_type.__set_len(0);
+        type_scalar.__set_scalar_type(scalar_type);
+        types_list.push_back(type_scalar);
+    }
+
+    type_desc.__set_types(types_list);
+    return type_desc;
+}
+
+} // namespace
+
+// The struct cast resolves every field of every element up front unless that matrix exceeds its budget. 2100
+// elements x 128 fields is larger than the 4 MiB budget, so this exercises the on-demand resolution path.
+TEST_F(VectorizedCastExprTest, variant_array_to_wide_struct_uses_bounded_resolution) {
+    constexpr size_t kElements = 2100;
+    constexpr size_t kFields = 128;
+    std::string json = "[";
+    json.reserve(kElements * 12 + 2);
+    for (size_t i = 0; i < kElements; i++) {
+        if (i > 0) {
+            json += ",";
+        }
+        json += (i % 2 == 0) ? R"({"c0":1})" : R"({"c1":2})";
+    }
+    json += "]";
+
+    auto encoded = VariantEncoder::encode_json_text_to_variant(json);
+    ASSERT_TRUE(encoded.ok());
+    auto input = VariantColumn::create();
+    input->append(encoded.value());
+    auto result = cast_from_variant(gen_array_of_struct_type_desc(kFields), input);
+    ASSERT_NE(nullptr, result);
+    // A non-nullable input keeps the nullable array result, like the pre-existing two-pass cast.
+    ASSERT_TRUE(result->is_nullable());
+
+    const auto* arrays = down_cast<const ArrayColumn*>(ColumnHelper::get_data_column(result.get()));
+    ASSERT_EQ(1, arrays->size());
+    ASSERT_EQ(kElements, arrays->offsets().get_data().back());
+    const auto* elements =
+            down_cast<const StructColumn*>(ColumnHelper::get_data_column(arrays->elements_column().get()));
+    ASSERT_EQ(kElements, elements->size());
+    const Column* c0 = elements->field_column_raw_ptr(0);
+    const Column* c1 = elements->field_column_raw_ptr(1);
+    for (size_t i = 0; i < kElements; i++) {
+        if (i % 2 == 0) {
+            EXPECT_EQ("1", c0->debug_item(i));
+            EXPECT_TRUE(c1->is_null(i));
+        } else {
+            EXPECT_TRUE(c0->is_null(i));
+            EXPECT_EQ("2", c1->debug_item(i));
+        }
+    }
+    for (size_t field_idx = 2; field_idx < kFields; field_idx++) {
+        EXPECT_TRUE(elements->field_column_raw_ptr(field_idx)->is_null(0));
     }
 }
 

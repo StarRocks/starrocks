@@ -19,6 +19,7 @@ import com.google.common.collect.Lists;
 import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.planner.TupleId;
+import com.starrocks.sql.Explain;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.ast.expression.CastExpr;
@@ -2286,5 +2287,54 @@ public class ExpressionTest extends PlanTestBase {
         plan = getFragmentPlan("select count(*) from t0 where X'01' = X'01'");
         assertNotContains(plan, "EMPTYSET");
         Assertions.assertEquals(getFragmentPlan("select count(*) from t0 where 1 = 1"), plan);
+    }
+
+    private static final String VB_EQ_TABLE = "create table vb_eq_t (k int, c1 int, c2 int, c3 int, vb varbinary) " +
+            "duplicate key(k) distributed by hash(k) buckets 1 properties('replication_num'='1')";
+
+    private static String scanPredicates(String plan) {
+        return plan.lines().map(String::trim).filter(line -> line.startsWith("PREDICATES:")).findFirst().orElse("");
+    }
+
+    @Test
+    public void testGroupByVarbinaryExpressionReusedInSelect() {
+        starRocksAssert.withTable(VB_EQ_TABLE, () -> {
+            // The X'AB' in SELECT and the one in GROUP BY are separate literals. With four grouping keys the
+            // expression mapping is large enough to be looked up by hash.
+            assertContains(getFragmentPlan("select vb = X'AB', count(*) from vb_eq_t group by vb = X'AB'"),
+                    "AGGREGATE");
+            assertContains(getFragmentPlan(
+                    "select vb = X'AB', count(*) from vb_eq_t group by vb = X'AB', c1, c2, c3"), "AGGREGATE");
+        });
+    }
+
+    @Test
+    public void testVarbinaryEqualityAndInListKeepMatchingRows() {
+        starRocksAssert.withTable(VB_EQ_TABLE, () -> {
+            // Intersecting the equality with the IN list must keep X'AB' instead of turning into a NULL predicate
+            String plan = getFragmentPlan("select * from vb_eq_t where vb = X'AB' and vb in (X'AB', X'CD')");
+            Assertions.assertEquals("PREDICATES: 5: vb = 'AB'", scanPredicates(plan), plan);
+        });
+    }
+
+    @Test
+    public void testDuplicateVarbinaryPredicatesAreMerged() {
+        starRocksAssert.withTable(VB_EQ_TABLE, () -> {
+            String plan = getFragmentPlan("select * from vb_eq_t where vb = X'01' or vb = X'01'");
+            Assertions.assertEquals("PREDICATES: 5: vb = '01'", scanPredicates(plan), plan);
+        });
+    }
+
+    // EXPLAIN LOGICAL groups every nested arithmetic operand, as MySQL does; the outermost operation is not.
+    @Test
+    public void testExplainLogicalKeepsArithmeticGrouping() throws Exception {
+        ExecPlan execPlan = getExecPlan(
+                "select (v1 + 1) * 2, v1 * 2 + 1, v1 - (v2 - v3), v1 - v2 - v3, v1 + (v2 + v3) from t0");
+        String plan = Explain.toString(execPlan.getPhysicalPlan(), execPlan.getOutputColumns());
+        assertContains(plan, "4:expr := (1:v1 + 1) * 2");
+        assertContains(plan, "5:expr := (1:v1 * 2) + 1");
+        assertContains(plan, "6:expr := 1:v1 - (2:v2 - 3:v3)");
+        assertContains(plan, "7:expr := (1:v1 - 2:v2) - 3:v3");
+        assertContains(plan, "8:expr := 1:v1 + (2:v2 + 3:v3)");
     }
 }

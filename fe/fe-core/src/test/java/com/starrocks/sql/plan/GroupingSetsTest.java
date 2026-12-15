@@ -957,7 +957,6 @@ public class GroupingSetsTest extends PlanTestBase {
         }
     }
 
-<<<<<<< HEAD
     private static int countOf(String plan, String needle) {
         int count = 0;
         for (int i = plan.indexOf(needle); i >= 0; i = plan.indexOf(needle, i + needle.length())) {
@@ -1061,7 +1060,9 @@ public class GroupingSetsTest extends PlanTestBase {
         } finally {
             connectContext.getSessionVariable().setCboPushDownGroupingSetCascadeLevel(5);
             connectContext.getSessionVariable().setCboPushDownGroupingSet(false);
-=======
+        }
+    }
+
     @Test
     public void testRewriteGroupingSetsByCteKeepsHavingOnGroupingKeys() throws Exception {
         boolean old = connectContext.getSessionVariable().isEnableRewriteGroupingsetsToUnionAll();
@@ -1098,7 +1099,6 @@ public class GroupingSetsTest extends PlanTestBase {
                     "  8:EXCHANGE");
         } finally {
             connectContext.getSessionVariable().setEnableRewriteGroupingSetsToUnionAll(old);
->>>>>>> 866913817df... [BugFix][RB-2358] Keep a HAVING on grouping keys when grouping sets are rewritten to union all (#72711)
         }
     }
 }

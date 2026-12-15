@@ -277,6 +277,9 @@ public class OlapTableSink extends DataSink {
         if (writesToCloudNativeTable() && dstTable.getFlatJsonConfig() != null) {
             tSink.setFlat_json_config(dstTable.getFlatJsonConfig().toTFlatJsonConfig());
         }
+        if (writesToCloudNativeTable() && dstTable.enableTabletWriteLog()) {
+            tSink.setEnable_tablet_write_log(true);
+        }
         tSink.setEnable_lake_per_partition_coordinator_txn_log(
                 Config.lake_enable_per_partition_coordinator_txn_log);
         Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(dbId);

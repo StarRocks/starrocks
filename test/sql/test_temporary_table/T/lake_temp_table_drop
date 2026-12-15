@@ -1,0 +1,29 @@
+-- name: test_lake_temp_table_drop_binding @cloud @multi_fe
+create database temp_binding_${uuid0};
+use temp_binding_${uuid0};
+create temporary table tmp (k int) duplicate key(k) distributed by hash(k) buckets 1;
+[UC]tid=admin execute on frontend 'out.append(metastore.getDb("temp_binding_${uuid0}").getTemporaryTables().first().getId())';
+admin execute on frontend 'out.append(globalState.getStorageVolumeMgr().getStorageVolumeIdOfTable(${tid}L) != null)';
+other_fe: sync;
+other_fe: admin execute on frontend 'out.append(globalState.getStorageVolumeMgr().getStorageVolumeIdOfTable(${tid}L) != null)';
+drop temporary table tmp;
+admin execute on frontend 'out.append(globalState.getStorageVolumeMgr().getStorageVolumeIdOfTable(${tid}L) == null)';
+other_fe: admin execute on frontend 'out.append(globalState.getStorageVolumeMgr().getStorageVolumeIdOfTable(${tid}L) == null)';
+CLEANUP {
+drop database if exists temp_binding_${uuid0} force;
+} END CLEANUP
+
+-- name: test_lake_temp_table_recover_permanent @cloud
+create database temp_recover_${uuid0};
+use temp_recover_${uuid0};
+create table tmp (k int) duplicate key(k) distributed by hash(k) buckets 1;
+insert into tmp values (100);
+drop table tmp;
+create temporary table tmp (k int) duplicate key(k) distributed by hash(k) buckets 1;
+insert into tmp values (200);
+drop temporary table tmp;
+recover table tmp;
+select k from tmp;
+CLEANUP {
+drop database if exists temp_recover_${uuid0} force;
+} END CLEANUP

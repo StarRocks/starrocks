@@ -20,7 +20,6 @@ import com.starrocks.catalog.Database;
 import com.starrocks.catalog.DeltaLakeTable;
 import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.Table;
-import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.common.profile.Timer;
 import com.starrocks.common.profile.Tracers;
@@ -40,17 +39,19 @@ import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.qe.ConnectContext;
-import com.starrocks.sql.ExpressionPrinter;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
-import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
-import com.starrocks.sql.optimizer.statistics.scan.ExternalScanStatsCache;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsDeadline;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsReportKey;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsWork;
+import com.starrocks.type.Type;
 import io.delta.kernel.data.FilteredColumnarBatch;
 import io.delta.kernel.data.Row;
 import io.delta.kernel.expressions.Predicate;
@@ -75,6 +76,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static com.starrocks.common.profile.Tracers.Module.EXTERNAL;
@@ -85,16 +87,6 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
     private final DeltaMetastoreOperations deltaOps;
     private final HdfsEnvironment hdfsEnvironment;
     private final DeltaLakeCacheUpdateProcessor cacheUpdateProcessor;
-    // Renders a predicate for the statistics cache key with every AND / OR / NOT grouped, so that two predicate trees
-    // that only group alike (the operators' toString drops the grouping) never share a key.
-    private static final ExpressionPrinter<Void> PREDICATE_KEY = new ExpressionPrinter<>() {
-        @Override
-        public String visitCompoundPredicate(CompoundPredicateOperator predicate, Void context) {
-            return predicate.getCompoundType() + "(" + predicate.getChildren().stream()
-                    .map(child -> print(child, context)).collect(Collectors.joining(", ")) + ")";
-        }
-    };
-
     private final DeltaStatisticProvider statisticProvider = new DeltaStatisticProvider();
     private final ConnectorProperties properties;
 
@@ -163,80 +155,157 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
     public Statistics getTableStatistics(OptimizerContext session, Table table, Map<ColumnRefOperator, Column> columns,
                                          List<PartitionKey> partitionKeys, ScalarOperator predicate, long limit,
                                          TvrVersionRange versionRange) {
-        if (!properties.enableGetTableStatsFromExternalMetadata()) {
-            return StatisticsUtils.buildDefaultStatistics(columns.keySet());
-        }
+        // The file-level statistics of a Delta scan are a ScanStatsPlan (planFileStatistics); without them the scan
+        // has no estimate from table metadata.
+        return StatisticsUtils.buildDefaultStatistics(columns.keySet());
+    }
 
-        DeltaLakeTable deltaLakeTable = (DeltaLakeTable) table;
-        SnapshotImpl snapshot = (SnapshotImpl) deltaLakeTable.getDeltaSnapshot();
-        StructType schema = deltaLakeTable.getDeltaMetadata().getSchema();
+    @Override
+    public ScanStatsPlan planFileStatistics(ScanStatsRequest request) {
+        if (!properties.enableGetTableStatsFromExternalMetadata()
+                || !(request.table() instanceof DeltaLakeTable table)) {
+            return null;
+        }
+        SnapshotImpl snapshot = (SnapshotImpl) table.getDeltaSnapshot();
+        if (snapshot == null) {
+            return null;
+        }
+        StructType schema = table.getDeltaMetadata().getSchema();
         DeltaUtils.checkProtocolAndMetadata(snapshot.getProtocol(), snapshot.getMetadata());
-
-        boolean columnStatistics = session.getSessionVariable().enableDeltaLakeColumnStatistics();
+        boolean columnStatistics = request.session() != null
+                && request.session().getSessionVariable().enableDeltaLakeColumnStatistics();
+        Map<ColumnRefOperator, Column> columns = request.columns();
+        List<ScalarOperator> conjuncts = Utils.extractConjuncts(request.predicate());
+        List<ScalarOperator> partitionAccepted = acceptedConjuncts(table, conjuncts, false);
+        List<ScalarOperator> dataAccepted = acceptedConjuncts(table, conjuncts, true).stream()
+                .filter(conjunct -> !partitionAccepted.contains(conjunct)).collect(Collectors.toList());
         // Keyed by column names, not references: another scan of the same snapshot with the same predicate (a
-        // self-join without a filter) reuses the collection, rebuilt on its own column references. Without column
-        // statistics only the row count is collected, which no column changes; with them, the columns aggregated
-        // are part of the key. Each name is length-prefixed, so that no two column sets write the same key.
-        String cacheKey = statisticsCacheKey(deltaLakeTable, snapshot.getVersion(), predicate, columns.values(),
+        // self-join) reuses the collection, its report mapped onto its own conjuncts. Without column statistics only
+        // the row count is collected, which no column changes; with them, the columns aggregated are part of the key.
+        String cacheKey = statisticsCacheKey(table, snapshot.getVersion(), request.predicate(), columns.values(),
                 columnStatistics);
-        ExternalScanStatsCache cache = session.getExternalScanStatsCache();
-        if (cache == null) {
-            cache = new ExternalScanStatsCache();
-        }
-        Statistics collected = cache.collected(cacheKey);
-        if (collected != null) {
-            if (columnStatistics) {
-                return onColumnRefs(collected, columns);
+        // The add files are read as a stream and folded as they come; their number is not known before the log is
+        // read, so the deadline (not a predicted work value) bounds the collection.
+        ScanStatsWork work = new ScanStatsWork(0, 0, false);
+        // What the collected statistics report is mapped onto this request's conjuncts, whichever scan collected it:
+        // a report that does not map (another scan's predicate) is not used.
+        Function<Statistics, Statistics> requestView = collected -> {
+            List<ScalarOperator> applied = ScanStatsReportKey.onConjuncts(collected.getAppliedConjuncts(), conjuncts);
+            List<ScalarOperator> estimated =
+                    ScanStatsReportKey.onConjuncts(collected.getEstimatedConjuncts(), conjuncts);
+            if (applied == null || estimated == null) {
+                return null;
             }
-            DeltaLakeFileStats rows = new DeltaLakeFileStats((long) collected.getOutputRowCount());
-            return statisticProvider.getTableStatistics(schema, rows, columns);
-        }
-        long budget = Config.delta_lake_scan_stats_planning_budget_ms;
-        if (budget == 0) {
-            Tracers.record(EXTERNAL, "DELTA_LAKE.fileStats", "off: delta_lake_scan_stats_planning_budget_ms = 0");
-            return StatisticsUtils.buildDefaultStatistics(columns.keySet());
-        }
-        if (cache.timedOut(cacheKey, budget)) {
-            // the same scan derived again in this query: it would run out of time again
-            return StatisticsUtils.buildDefaultStatistics(columns.keySet());
-        }
-        ScanStatsDeadline deadline = ScanStatsDeadline.forBudget(budget);
+            return Statistics.buildFrom(columnStatistics
+                            ? onColumnRefs(collected, columns)
+                            : statisticProvider.getTableStatistics(schema,
+                                    new DeltaLakeFileStats((long) collected.getOutputRowCount()), columns))
+                    .setOutputRowCount(collected.getOutputRowCount())
+                    .setAppliedConjuncts(applied).setEstimatedConjuncts(estimated).build();
+        };
+        List<ScalarOperator> accepted = new ArrayList<>(partitionAccepted);
+        accepted.addAll(dataAccepted);
+        return new ScanStatsPlan(cacheKey, work, accepted, dataAccepted,
+                (deadline, interpolate) -> collectFileStatistics(table, schema, columns, partitionAccepted,
+                        interpolate ? dataAccepted : List.of(), columnStatistics, deadline),
+                requestView);
+    }
 
+    /**
+     * The conjuncts of {@code predicate} a count of the scan's files accepts: those on partition columns it keeps
+     * whole partitions with, and those on data columns it interpolates by each file's min/max (DeltaLakeRangeFraction).
+     */
+    @VisibleForTesting
+    public static List<ScalarOperator> acceptedConjuncts(DeltaLakeTable table, ScalarOperator predicate) {
+        List<ScalarOperator> conjuncts = Utils.extractConjuncts(predicate);
+        List<ScalarOperator> accepted = acceptedConjuncts(table, conjuncts, false);
+        acceptedConjuncts(table, conjuncts, true).stream().filter(conjunct -> !accepted.contains(conjunct))
+                .forEach(accepted::add);
+        return accepted;
+    }
+
+    /**
+     * The conjuncts a count of the scan's files can keep its promise on (the accept protocol): the count includes
+     * exactly the rows of the files they keep.
+     * <ul>
+     *   <li>{@code dataColumns} false: the conjuncts on partition columns the kernel predicate takes whole. Delta
+     *       partitioning is identity, so the kernel keeps whole partitions; the converter may take only one side of
+     *       an AND, which keeps more partitions than the conjunct. A cast of a string partition column (the scan
+     *       evaluates it on each file's partition value, keeping a file it cannot fold) and a partition expression
+     *       the kernel cannot take are left to the optimizer.</li>
+     *   <li>{@code dataColumns} true: the comparisons of a data column with a constant that the kernel predicate
+     *       takes and DeltaLakeRangeFraction interpolates by each file's min/max.</li>
+     * </ul>
+     */
+    private static List<ScalarOperator> acceptedConjuncts(DeltaLakeTable table, List<ScalarOperator> conjuncts,
+                                                          boolean dataColumns) {
+        Metadata metadata = table.getDeltaMetadata();
+        Set<String> partitionColumns = new HashSet<>();
+        metadata.getPartitionColNames().forEach(name -> partitionColumns.add(name.toLowerCase(Locale.ROOT)));
+        ScalarOperationToDeltaLakeExpr.DeltaLakeContext context =
+                new ScalarOperationToDeltaLakeExpr.DeltaLakeContext(metadata.getSchema(),
+                        metadata.getPartitionColNames());
+        ScalarOperationToDeltaLakeExpr converter = new ScalarOperationToDeltaLakeExpr();
+        return conjuncts.stream()
+                .filter(conjunct -> dataColumns
+                        ? DeltaLakeRangeFraction.interpolableColumn(conjunct, metadata.getSchema(),
+                                metadata.getPartitionColNames()) != null
+                        : ExternalScanPredicates.onlyOnColumns(conjunct, partitionColumns)
+                                && !ExternalScanPredicates.containsStringToTemporalCast(conjunct))
+                .filter(conjunct -> ExternalScanPredicates.convertsWhole(conjunct,
+                        expression -> converter.canConvert(expression, context)))
+                .collect(Collectors.toCollection(ArrayList::new));
+    }
+
+    // The statistics of the add files the count keeps: the row count alone, or with the columns aggregated, when the
+    // session asks for column statistics; they report the conjuncts the count accepted. A file without the min/max
+    // the data conjuncts are interpolated by declines that count, and the files are counted again with the partition
+    // conjuncts only. Null when the deadline passed first.
+    private Statistics collectFileStatistics(DeltaLakeTable table, StructType schema,
+                                             Map<ColumnRefOperator, Column> columns,
+                                             List<ScalarOperator> partitionAccepted,
+                                             List<ScalarOperator> dataAccepted,
+                                             boolean columnStatistics, ScanStatsDeadline deadline) {
+        // The timer the TRACE TIMER profile shows for a real collection; a cached one returns before this is called.
         String traceLabel = columnStatistics ? "DELTA_LAKE.getTableStatistics." + table.getName()
                 : "DELTA_LAKE.getCardinalityStats." + table.getName();
         try (Timer ignored = Tracers.watchScope(EXTERNAL, traceLabel)) {
-            DeltaLakeFileStats fileStats =
-                    collectFileStats(deltaLakeTable, predicate, columns, columnStatistics, deadline);
-            if (fileStats == null) {
-                cache.rememberTimedOut(cacheKey, budget);
-                Tracers.record(EXTERNAL, "DELTA_LAKE.fileStats", "declined: deadline");
-                return StatisticsUtils.buildDefaultStatistics(columns.keySet());
+            FileCount count = countFiles(table, columns, partitionAccepted, dataAccepted, columnStatistics, deadline);
+            if (count == FileCount.NO_BOUNDS) {
+                Tracers.record(EXTERNAL, "DELTA_LAKE.fileStats." + table.getName(),
+                        "declined: a file without the min/max of an accepted data column; counted by partition");
+                count = countFiles(table, columns, partitionAccepted, List.of(), columnStatistics, deadline);
             }
-            if (!columnStatistics) {
-                // the row count alone: the column estimates of any column set follow from it
-                cache.remember(cacheKey, Statistics.builder().setOutputRowCount(fileStats.getRecordCount())
-                        .setStatsSource(Statistics.StatsSource.TABLE_METADATA).build());
-                return statisticProvider.getTableStatistics(schema, fileStats, columns);
+            if (count == null || count == FileCount.NO_BOUNDS) {
+                return null;
             }
-            // cached on references named after the columns, so that another scan can rebuild it on its own
-            Map<String, Column> distinct = new LinkedHashMap<>();
-            columns.values().forEach(column -> distinct.putIfAbsent(column.getName(), column));
-            Map<ColumnRefOperator, Column> named = new HashMap<>();
-            int id = 0;
-            for (Column column : distinct.values()) {
-                named.put(new ColumnRefOperator(id++, column.getType(), column.getName(), column.isAllowNull()), column);
-            }
-            Statistics statistics = statisticProvider.getTableStatistics(schema, fileStats, named);
-            cache.remember(cacheKey, statistics);
-            return onColumnRefs(statistics, columns);
+            Statistics.Builder builder = columnStatistics
+                    ? Statistics.buildFrom(statisticProvider.getTableStatistics(schema, count.stats,
+                            namedColumns(columns)))
+                    : Statistics.builder().setStatsSource(Statistics.StatsSource.TABLE_METADATA);
+            return builder.setOutputRowCount(count.rows)
+                    .setAppliedConjuncts(count.accepted)
+                    .setEstimatedConjuncts(count.interpolated).build();
         }
+    }
+
+    // The scan's columns on references named after them, so a collection can be reused by another scan.
+    private static Map<ColumnRefOperator, Column> namedColumns(Map<ColumnRefOperator, Column> columns) {
+        Map<String, Column> distinct = new LinkedHashMap<>();
+        columns.values().forEach(column -> distinct.putIfAbsent(column.getName(), column));
+        Map<ColumnRefOperator, Column> named = new HashMap<>();
+        int id = 0;
+        for (Column column : distinct.values()) {
+            named.put(new ColumnRefOperator(id++, column.getType(), column.getName(), column.isAllowNull()), column);
+        }
+        return named;
     }
 
     @VisibleForTesting
     static String statisticsCacheKey(DeltaLakeTable table, long version, ScalarOperator predicate,
                                      Collection<Column> columns, boolean columnStatistics) {
         return table.getCatalogName() + "." + table.getCatalogDBName() + "." + table.getCatalogTableName() + "@"
-                + version + "|" + (predicate == null ? "" : PREDICATE_KEY.print(predicate)) + "|"
+                + version + "|" + ScanStatsReportKey.print(predicate) + "|"
                 + (columnStatistics ? "columns|" + columns.stream().map(Column::getName).distinct().sorted()
                 .map(name -> name.length() + ":" + name).collect(Collectors.joining(",")) : "rows");
     }
@@ -253,12 +322,35 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         return builder.build();
     }
 
-    // The planned files of the scan folded into one aggregate as they are read; none of them is kept. Null when the
-    // deadline passed first.
-    private DeltaLakeFileStats collectFileStats(DeltaLakeTable table, ScalarOperator predicate,
-                                                Map<ColumnRefOperator, Column> columns,
-                                                boolean enableCollectColumnStats, ScanStatsDeadline deadline) {
+    // One count of the scan's files with its accepted conjuncts.
+    private static final class FileCount {
+        // the count declined: a file has no min/max to interpolate an accepted data conjunct by
+        static final FileCount NO_BOUNDS = new FileCount(null, 0, List.of(), List.of());
+
+        final DeltaLakeFileStats stats;
+        final double rows;
+        final List<ScalarOperator> accepted;
+        // the accepted data conjuncts a file was kept in part by
+        final List<ScalarOperator> interpolated;
+
+        FileCount(DeltaLakeFileStats stats, double rows, List<ScalarOperator> accepted,
+                  List<ScalarOperator> interpolated) {
+            this.stats = stats;
+            this.rows = rows;
+            this.accepted = accepted;
+            this.interpolated = interpolated;
+        }
+    }
+
+    // The files the kernel keeps with the accepted conjuncts only, folded into one aggregate as they are read; none
+    // of them is kept. A file a data conjunct keeps in part counts the share of its rows DeltaLakeRangeFraction
+    // estimates (its column statistics count whole). NO_BOUNDS when a file has no min/max to interpolate by; null
+    // when the deadline passed first.
+    private FileCount countFiles(DeltaLakeTable table, Map<ColumnRefOperator, Column> columns,
+                                 List<ScalarOperator> partitionAccepted, List<ScalarOperator> dataAccepted,
+                                 boolean columnStatistics, ScanStatsDeadline deadline) {
         Metadata metadata = table.getDeltaMetadata();
+        DeltaLakeEngine engine = (DeltaLakeEngine) table.getDeltaEngine();
         StructType schema = metadata.getSchema();
         Set<String> partitionColumns = metadata.getPartitionColNames();
         List<String> fieldNames = columns.values().stream().map(Column::getName).collect(Collectors.toList());
@@ -273,21 +365,54 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
                         && partitionColumns.contains(column))
                 .collect(Collectors.toSet());
 
+        List<ScalarOperator> accepted = new ArrayList<>(partitionAccepted);
+        accepted.addAll(dataAccepted);
+        Predicate kernelPredicate = new ScalarOperationToDeltaLakeExpr().convert(accepted,
+                new ScalarOperationToDeltaLakeExpr.DeltaLakeContext(schema, partitionColumns));
+        DeltaLakeRangeFraction fraction = dataAccepted.isEmpty() ? null
+                : DeltaLakeRangeFraction.of(dataAccepted, schema);
+        Set<String> interpolatedColumns = new HashSet<>();
+        double rows = 0;
+        boolean kept = false;
         DeltaLakeFileStats stats = null;
         // the iterator stops at the deadline itself: it may read many files before it returns one that matches
         try (CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> iterator =
-                buildFileScanTaskIterator(table, predicate, enableCollectColumnStats, deadline)) {
+                engine.withFileSystemAccess(scanFiles(table, kernelPredicate,
+                        columnStatistics || fraction != null, deadline))) {
             while (iterator.hasNext()) {
                 Pair<FileScanTask, DeltaLakeAddFileStatsSerDe> pair = iterator.next();
-                stats = statisticProvider.accumulate(stats, table, pair.first, pair.second,
-                        nonPartitionPrimitiveColumns, partitionPrimitiveColumns);
+                double share = 1;
+                if (fraction != null) {
+                    share = fraction.of(pair.second);
+                    if (Double.isNaN(share)) {
+                        return FileCount.NO_BOUNDS;
+                    }
+                    if (share < 1) {
+                        interpolatedColumns.addAll(fraction.columns());
+                    }
+                }
+                rows += share * pair.first.getRecords();
+                kept |= share > 0 && pair.first.getRecords() > 0;
+                if (columnStatistics) {
+                    stats = statisticProvider.accumulate(stats, table, pair.first, pair.second,
+                            nonPartitionPrimitiveColumns, partitionPrimitiveColumns);
+                }
             }
         } catch (DeadlinePassed e) {
             return null;
         } catch (IOException e) {
             throw new StarRocksConnectorException("Failed to iter deltalake file scan iterator", e);
         }
-        return deadline.passed() ? null : (stats == null ? new DeltaLakeFileStats(0) : stats);
+        if (deadline.passed()) {
+            return null;
+        }
+        List<ScalarOperator> interpolated = dataAccepted.stream()
+                .filter(conjunct -> interpolatedColumns.contains(
+                        DeltaLakeRangeFraction.interpolableColumn(conjunct, schema, partitionColumns)))
+                .collect(Collectors.toList());
+        // a file kept in part keeps at least a row
+        return new FileCount(stats == null ? new DeltaLakeFileStats(0) : stats, kept ? Math.max(rows, 1) : rows,
+                accepted, interpolated);
     }
 
     // Thrown by a file iterator whose deadline passed; the iterator is closed on the way out.
@@ -299,16 +424,21 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
 
     CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> buildFileScanTaskIterator(
             Table table, ScalarOperator operator, boolean enableCollectColumnStats) {
-        return buildFileScanTaskIterator(table, operator, enableCollectColumnStats, ScanStatsDeadline.NONE);
+        return buildFileScanTaskIterator(table, operator, enableCollectColumnStats, ScanStatsDeadline.NONE, true);
     }
 
+    // The scan's files: pruned with every conjunct the kernel predicate takes, the preimages of function predicates,
+    // and the partition conjuncts it cannot express, evaluated on each file's partition values
+    // (ExternalScanPredicates.splitPartitionResidual). The statistics count with their accepted conjuncts only
+    // (countFiles), not through this method.
     // `deadline`: checked before each batch and each file read, past it the iterator throws DeadlinePassed.
+    // `partitionExpressionResidual`: also prune with the partition expressions the kernel predicate cannot express.
     private CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> buildFileScanTaskIterator(
-            Table table, ScalarOperator operator, boolean enableCollectColumnStats, ScanStatsDeadline deadline) {
+            Table table, ScalarOperator operator, boolean enableCollectColumnStats, ScanStatsDeadline deadline,
+            boolean partitionExpressionResidual) {
         DeltaLakeTable deltaLakeTable = (DeltaLakeTable) table;
         Metadata metadata = deltaLakeTable.getDeltaMetadata();
         DeltaLakeEngine engine = (DeltaLakeEngine) deltaLakeTable.getDeltaEngine();
-        SnapshotImpl snapshot = (SnapshotImpl) deltaLakeTable.getDeltaSnapshot();
 
         StructType schema = metadata.getSchema();
         Set<String> partitionColumns = metadata.getPartitionColNames();
@@ -318,10 +448,16 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         // ScalarOperationToDeltaLakeExpr into a string-domain comparison, which never equals a 'yyyy-MM-dd'
         // partition value and would prune every file (wrong empty result / under-estimated cardinality). Keep them
         // out of the pushed predicate and evaluate them StarRocks-side against each file's partition values below.
-        ExternalScanPredicates.PartitionResidual residual = ExternalScanPredicates.splitStringPartitionCast(
-                scalarOperators, identityStringPartitionColumns(deltaLakeTable, partitionColumns));
+        // So are the conjuncts on partition columns the kernel predicate cannot express, e.g.
+        // CAST(concat(year, month, day) AS INT) = 20260901, which the converter would otherwise drop.
         ScalarOperationToDeltaLakeExpr.DeltaLakeContext deltaLakeContext =
                 new ScalarOperationToDeltaLakeExpr.DeltaLakeContext(schema, partitionColumns);
+        ScalarOperationToDeltaLakeExpr converter = new ScalarOperationToDeltaLakeExpr();
+        ExternalScanPredicates.PartitionResidual residual = ExternalScanPredicates.splitPartitionResidual(
+                ExternalScanPredicates.Connector.DELTA_LAKE, scalarOperators,
+                identityStringPartitionColumns(deltaLakeTable, partitionColumns),
+                partitionExpressionResidual ? identityPartitionColumns(deltaLakeTable, partitionColumns) : Set.of(),
+                conjunct -> converter.canConvert(conjunct, deltaLakeContext));
         List<ScalarOperator> pushable = residual.pushable;
         // column predicates implied by function predicates (year(c) = 2024 -> c >= ... and c < ...), so the kernel
         // skips files on them
@@ -330,90 +466,10 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
             pushable = new ArrayList<>(pushable);
             pushable.addAll(preimages);
         }
-        Predicate deltaLakePredicate = new ScalarOperationToDeltaLakeExpr().convert(pushable, deltaLakeContext);
+        Predicate deltaLakePredicate = converter.convert(pushable, deltaLakeContext);
 
-        ScanBuilderImpl scanBuilder = (ScanBuilderImpl) snapshot.getScanBuilder();
-        ScanImpl scan = (ScanImpl) scanBuilder.withFilter(deltaLakePredicate).build();
-        long estimateRowSize = table.getColumns().stream().mapToInt(column -> column.getType().getTypeSize()).sum();
-        CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> baseIterator = new CloseableIterator<>() {
-            CloseableIterator<FilteredColumnarBatch> scanFilesAsBatches;
-            CloseableIterator<Row> scanFileRows;
-            ScanFileUtils.RowContext rowContext;
-            boolean hasMore = true;
-
-            @Override
-            public boolean hasNext() {
-                if (hasMore) {
-                    ensureOpen();
-                }
-                return hasMore;
-            }
-
-            @Override
-            public Pair<FileScanTask, DeltaLakeAddFileStatsSerDe> next() {
-                ensureOpen();
-                checkDeadline();
-                Row scanFileRow = scanFileRows.next();
-
-                DeletionVectorDescriptor dv = InternalScanFileUtils.getDeletionVectorDescriptorFromRow(scanFileRow);
-                if (rowContext == null) {
-                    rowContext = new ScanFileUtils.RowContext(metadata);
-                }
-                return ScanFileUtils.convertFromRowToFileScanTask(enableCollectColumnStats, scanFileRow, rowContext,
-                        estimateRowSize, dv);
-            }
-
-            private void checkDeadline() {
-                if (deadline.passed()) {
-                    throw new DeadlinePassed();
-                }
-            }
-
-            private void ensureOpen() {
-                try {
-                    if (scanFilesAsBatches == null) {
-                        checkDeadline();
-                        scanFilesAsBatches = scan.getScanFiles(engine, true);
-                    }
-                    while (scanFileRows == null || !scanFileRows.hasNext()) {
-                        checkDeadline();
-                        if (!scanFilesAsBatches.hasNext()) {
-                            scanFilesAsBatches.close();
-                            hasMore = false;
-                            break;
-                        }
-                        if (scanFileRows != null) {
-                            scanFileRows.close();
-                        }
-                        FilteredColumnarBatch scanFileBatch = scanFilesAsBatches.next();
-                        scanFileRows = scanFileBatch.getRows();
-                    }
-                } catch (IOException e) {
-                    LOG.error("Failed to get delta lake scan files", e);
-                    throw new StarRocksConnectorException("Failed to get delta lake scan files", e);
-                }
-            }
-
-            @Override
-            public void close() {
-                try {
-                    if (scanFileRows != null) {
-                        scanFileRows.close();
-                    }
-                } catch (Exception ignored) {
-                }
-                try {
-                    if (scanFilesAsBatches != null) {
-                        scanFilesAsBatches.close();
-                    }
-                } catch (Exception ignored) {
-                } finally {
-                    scanFileRows = null;
-                    scanFilesAsBatches = null;
-                    hasMore = false;
-                }
-            }
-        };
+        CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> baseIterator =
+                scanFiles(table, deltaLakePredicate, enableCollectColumnStats, deadline);
 
         if (residual.residual.isEmpty()) {
             return engine.withFileSystemAccess(baseIterator);
@@ -469,10 +525,115 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         });
     }
 
+
+    // The add files the kernel keeps with `deltaLakePredicate`, as file scan tasks with their stats when
+    // `needStats`. `deadline`: checked before each batch and each file read, past it the iterator throws
+    // DeadlinePassed. The caller wraps it with the engine's file system access.
+    private CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> scanFiles(
+            Table table, Predicate deltaLakePredicate, boolean needStats, ScanStatsDeadline deadline) {
+        DeltaLakeTable deltaLakeTable = (DeltaLakeTable) table;
+        Metadata metadata = deltaLakeTable.getDeltaMetadata();
+        DeltaLakeEngine engine = (DeltaLakeEngine) deltaLakeTable.getDeltaEngine();
+        SnapshotImpl snapshot = (SnapshotImpl) deltaLakeTable.getDeltaSnapshot();
+        ScanBuilderImpl scanBuilder = (ScanBuilderImpl) snapshot.getScanBuilder();
+        ScanImpl scan = (ScanImpl) scanBuilder.withFilter(deltaLakePredicate).build();
+        long estimateRowSize = table.getColumns().stream().mapToInt(column -> column.getType().getTypeSize()).sum();
+        return new CloseableIterator<>() {
+            CloseableIterator<FilteredColumnarBatch> scanFilesAsBatches;
+            CloseableIterator<Row> scanFileRows;
+            ScanFileUtils.RowContext rowContext;
+            boolean hasMore = true;
+
+            @Override
+            public boolean hasNext() {
+                if (hasMore) {
+                    ensureOpen();
+                }
+                return hasMore;
+            }
+
+            @Override
+            public Pair<FileScanTask, DeltaLakeAddFileStatsSerDe> next() {
+                ensureOpen();
+                checkDeadline();
+                Row scanFileRow = scanFileRows.next();
+
+                DeletionVectorDescriptor dv = InternalScanFileUtils.getDeletionVectorDescriptorFromRow(scanFileRow);
+                if (rowContext == null) {
+                    rowContext = new ScanFileUtils.RowContext(metadata);
+                }
+                return ScanFileUtils.convertFromRowToFileScanTask(needStats, scanFileRow, rowContext,
+                        estimateRowSize, dv);
+            }
+
+            private void checkDeadline() {
+                if (deadline.passed()) {
+                    throw new DeadlinePassed();
+                }
+            }
+
+            private void ensureOpen() {
+                try {
+                    if (scanFilesAsBatches == null) {
+                        checkDeadline();
+                        scanFilesAsBatches = scan.getScanFiles(engine, true);
+                    }
+                    while (scanFileRows == null || !scanFileRows.hasNext()) {
+                        checkDeadline();
+                        if (!scanFilesAsBatches.hasNext()) {
+                            scanFilesAsBatches.close();
+                            hasMore = false;
+                            break;
+                        }
+                        if (scanFileRows != null) {
+                            scanFileRows.close();
+                        }
+                        FilteredColumnarBatch scanFileBatch = scanFilesAsBatches.next();
+                        scanFileRows = scanFileBatch.getRows();
+                    }
+                } catch (IOException e) {
+                    LOG.error("Failed to get delta lake scan files", e);
+                    throw new StarRocksConnectorException("Failed to get delta lake scan files", e);
+                }
+            }
+
+            @Override
+            public void close() {
+                try {
+                    if (scanFileRows != null) {
+                        scanFileRows.close();
+                    }
+                } catch (Exception ignored) {
+                }
+                try {
+                    if (scanFilesAsBatches != null) {
+                        scanFilesAsBatches.close();
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    scanFileRows = null;
+                    scanFilesAsBatches = null;
+                    hasMore = false;
+                }
+            }
+        };
+    }
+
     // Partition columns of string type. Delta partitioning is always identity, so every string partition column is
     // an identity string partition column for ExternalScanPredicates.splitStringPartitionCast. Also used by the
     // scan statistics to tell which conjuncts this residual prunes.
     public static Set<String> identityStringPartitionColumns(DeltaLakeTable table, Set<String> partitionColumns) {
+        return partitionColumnsOfType(table, partitionColumns, Type::isStringType);
+    }
+
+    // Partition columns whose partition value PartitionCastPredicatePruner binds to a typed constant (lower-cased),
+    // for ExternalScanPredicates.splitPartitionResidual.
+    static Set<String> identityPartitionColumns(DeltaLakeTable table, Set<String> partitionColumns) {
+        return partitionColumnsOfType(table, partitionColumns, PartitionCastPredicatePruner::isBindableType);
+    }
+
+    private static Set<String> partitionColumnsOfType(DeltaLakeTable table, Set<String> partitionColumns,
+                                                      java.util.function.Predicate<Type> typeFilter) {
         Set<String> lowerPartitionColumns = new HashSet<>();
         for (String name : partitionColumns) {
             lowerPartitionColumns.add(name.toLowerCase(Locale.ROOT));
@@ -480,7 +641,7 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         Set<String> result = new HashSet<>();
         for (Column column : table.getColumns()) {
             if (lowerPartitionColumns.contains(column.getName().toLowerCase(Locale.ROOT))
-                    && column.getType().isStringType()) {
+                    && typeFilter.test(column.getType())) {
                 result.add(column.getName().toLowerCase(Locale.ROOT));
             }
         }

@@ -105,6 +105,7 @@ import com.starrocks.sql.ast.expression.BoolLiteral;
 import com.starrocks.sql.ast.expression.CaseExpr;
 import com.starrocks.sql.ast.expression.CaseWhenClause;
 import com.starrocks.sql.ast.expression.CompoundPredicate;
+import com.starrocks.sql.ast.expression.DefaultValueExpr;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.ExprToSql;
 import com.starrocks.sql.ast.expression.ExprUtils;
@@ -205,6 +206,14 @@ public class QueryAnalyzer {
 
     public void preResolvePaimonInsertTarget(InsertStmt statement) {
         new ExternalTablesOnlyVisitor(false).preResolveInsertTarget(statement, true);
+    }
+
+    public void preResolvePaimonWriteTarget(StatementBase statement) {
+        if (statement instanceof InsertStmt insertStmt) {
+            preResolvePaimonInsertTarget(insertStmt);
+        } else if (statement instanceof DeleteStmt deleteStmt) {
+            new ExternalTablesOnlyVisitor(false).preResolveExternalWriteTarget(deleteStmt.getTableRef(), true, true);
+        }
     }
 
     public void analyze(StatementBase node, Scope parent) {
@@ -1896,7 +1905,13 @@ public class QueryAnalyzer {
 
                 List<Expr> firstRow = node.getRow(0);
                 firstRow.forEach(e -> analyzeExpression(e, analyzeState, scope));
-                outputTypes = firstRow.stream().map(Expr::getType).toArray(Type[]::new);
+                outputTypes = new Type[firstRow.size()];
+                for (int fieldIdx = 0; fieldIdx < firstRow.size(); ++fieldIdx) {
+                    Expr value = firstRow.get(fieldIdx);
+                    if (!(value instanceof DefaultValueExpr)) {
+                        outputTypes[fieldIdx] = value.getType();
+                    }
+                }
                 nullableColumns = new boolean[outputTypes.length];
                 for (List<Expr> row : rows) {
                     if (row.size() != firstRow.size()) {
@@ -1905,21 +1920,30 @@ public class QueryAnalyzer {
                     for (int fieldIdx = 0; fieldIdx < row.size(); ++fieldIdx) {
                         Expr value = row.get(fieldIdx);
                         analyzeExpression(value, analyzeState, scope);
-                        Type commonType = TypeManager.getCommonSuperType(outputTypes[fieldIdx], value.getType());
+                        nullableColumns[fieldIdx] |= value.isNullable();
+                        if (value instanceof DefaultValueExpr) {
+                            continue;
+                        }
+                        Type valueType = value.getType();
+                        Type previousType = outputTypes[fieldIdx];
+                        Type commonType = previousType == null ? valueType
+                                : TypeManager.getCommonSuperType(previousType, valueType);
                         if (!commonType.isValid()) {
                             throw new SemanticException(String.format("Incompatible return types '%s' and '%s'",
                                     outputTypes[fieldIdx], value.getType()));
                         }
                         outputTypes[fieldIdx] = commonType;
-                        nullableColumns[fieldIdx] |= value.isNullable();
                     }
                 }
             }
 
             List<Field> fields = new ArrayList<>();
             for (int fieldIdx = 0; fieldIdx < outputTypes.length; ++fieldIdx) {
-                fields.add(new Field(node.getColumnOutputNames().get(fieldIdx), outputTypes[fieldIdx],
-                        node.getResolveTableName(), rows.isEmpty() ? null : rows.get(0).get(fieldIdx),
+                Expr firstValue = rows.isEmpty() ? null : rows.get(0).get(fieldIdx);
+                // A column containing only DEFAULT keeps the placeholder's analyzed type until INSERT planning.
+                Type outputType = outputTypes[fieldIdx] == null ? firstValue.getType() : outputTypes[fieldIdx];
+                fields.add(new Field(node.getColumnOutputNames().get(fieldIdx), outputType,
+                        node.getResolveTableName(), firstValue,
                         true, nullableColumns[fieldIdx]));
             }
 
@@ -2006,8 +2030,30 @@ public class QueryAnalyzer {
                     List<CaseWhenClause> clauses = Lists.newArrayList(caseWhenClause);
 
                     CaseExpr caseWhen = new CaseExpr(null, clauses, null);
-                    FunctionCallExpr functionCallExpr = new FunctionCallExpr(
-                            pivotAggregation.getFunctionCallExpr().getFnName().toString(), Lists.newArrayList(caseWhen));
+                    // Keep DISTINCT and the constant arguments after the first, as in count(DISTINCT x) or
+                    // percentile_approx(x, 0.5); they were dropped, so count(DISTINCT x) counted every row.
+                    // Only the first argument is limited to the rows of the pivot value, so a later argument that
+                    // reads a column, as in max_by(x, y), would see every row: reject it.
+                    // The ORDER BY of the measure (array_agg(x ORDER BY y)) is kept: it only orders the rows, so
+                    // reading every row there does not change the result.
+                    FunctionCallExpr measure = pivotAggregation.getFunctionCallExpr();
+                    FunctionParams measureParams = measure.getParams();
+                    List<Expr> args = Lists.newArrayList(caseWhen);
+                    if (measureParams.exprs() != null) {
+                        // the ORDER BY keys of the measure follow its arguments
+                        int argCount = measureParams.exprs().size() - measureParams.getOrderByElemNum();
+                        for (int j = 1; j < argCount; j++) {
+                            Expr arg = measure.getChild(j);
+                            if (!arg.isConstant()) {
+                                throw new SemanticException("PIVOT aggregate function %s supports a column only in " +
+                                        "its first argument, got %s", measure.getFnName(), ExprToSql.toSql(arg));
+                            }
+                            args.add(arg);
+                        }
+                        args.addAll(measureParams.exprs().subList(argCount, measureParams.exprs().size()));
+                    }
+                    FunctionCallExpr functionCallExpr = new FunctionCallExpr(measure.getFnName().toString(),
+                            new FunctionParams(measure.isDistinct(), args, measureParams.getOrderByElements()));
                     analyzeExpression(functionCallExpr, analyzeState, queryScope);
                     node.addRewrittenAggFunction(functionCallExpr);
                 }
@@ -2067,6 +2113,15 @@ public class QueryAnalyzer {
 
             String[] namesArray = null;
             if (names != null && !names.isEmpty()) {
+                // A repeated name (start => 1, start => 2) matches no signature, so report it as the scalar
+                // function path does instead of as an unknown table function
+                Set<String> seenNames = new HashSet<>();
+                for (String name : names) {
+                    if (!seenNames.add(name)) {
+                        throw new SemanticException(String.format("%s() duplicate parameter '%s'",
+                                node.getFunctionName().getFunction(), name));
+                    }
+                }
                 namesArray = names.toArray(String[]::new);
             }
             Function fn = ExprUtils.getBuiltinFunction(node.getFunctionName().getFunction(), argTypes, namesArray,
@@ -2387,7 +2442,7 @@ public class QueryAnalyzer {
 
         @Override
         public Void visitDeleteStatement(DeleteStmt node, Void context) {
-            preResolveExternalWriteTarget(node.getTableRef());
+            preResolveExternalWriteTarget(node.getTableRef(), true, false);
             if (node.getQueryStatement() != null) {
                 return super.visitDeleteStatement(node, context);
             }
@@ -2485,7 +2540,7 @@ public class QueryAnalyzer {
             }
         }
 
-        private void preResolveExternalWriteTarget(TableRef tableRef, boolean insertTarget, boolean paimonOnly) {
+        private void preResolveExternalWriteTarget(TableRef tableRef, boolean paimonWriteTarget, boolean paimonOnly) {
             if (tableRef == null) {
                 return;
             }
@@ -2515,12 +2570,14 @@ public class QueryAnalyzer {
                     // Leave lookup errors to the analyzer so it can report them in the usual way.
                     return;
                 }
-                if (insertTarget && table instanceof PaimonTable paimonTable && paimonTable.supportInsert()) {
+                if (paimonWriteTarget && table instanceof PaimonTable paimonTable && paimonTable.supportInsert()) {
                     // Capture the schema and identity from one native table before entering the metadata lock.
                     table = paimonTable.copyForWrite();
                 }
                 if (table != null) {
                     session.getPreResolvedState().put(PreResolvedState.WRITE_TARGET, tableName, table);
+                    Authorizer.preResolvePolicyTarget(session,
+                            new TableName(tableName.getCatalog(), tableName.getDb(), tableName.getTbl()), table);
                 }
             }
         }

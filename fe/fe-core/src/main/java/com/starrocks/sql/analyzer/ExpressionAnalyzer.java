@@ -494,6 +494,11 @@ public class ExpressionAnalyzer {
             List<String> rightNames = Lists.newArrayList();
             Type tmpType = child.getType();
             for (String fieldName : fieldNames) {
+                if (!tmpType.isStructType()) {
+                    // a field in the middle of the chain, e.g. `a` in named_struct('a', 1).a.b, is not a struct
+                    throw new SemanticException(String.format("Cannot resolve subfield '%s' of type %s, " +
+                            "it is not a struct type", fieldName, tmpType.toSql()), node.getPos());
+                }
                 StructType structType = (StructType) tmpType;
                 StructField structField = structType.getField(fieldName);
                 if (structField == null) {

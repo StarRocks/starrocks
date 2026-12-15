@@ -379,6 +379,14 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
         } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_ENABLE_STATISTIC_AUTO_COLLECT)) {
             PropertyAnalyzer.parseBooleanStrictly(PropertyAnalyzer.PROPERTIES_ENABLE_STATISTIC_AUTO_COLLECT,
                     properties.get(PropertyAnalyzer.PROPERTIES_ENABLE_STATISTIC_AUTO_COLLECT));
+        } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG)) {
+            if (!table.isCloudNativeTable()) {
+                ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
+                        "Property " + PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG +
+                                " can only be set for cloud native tables");
+            }
+            PropertyAnalyzer.parseBooleanStrictly(PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG,
+                    properties.get(PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG));
         } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_BASE_COMPACTION_FORBIDDEN_TIME_RANGES)) {
             if (table instanceof OlapTable) {
                 OlapTable olapTable = (OlapTable) table;
@@ -766,8 +774,17 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
         return null;
     }
 
+    // Only SchemaChangeHandler skips the columns that already exist. A connector runs the ADD as written, so a rerun
+    // would fail there; reject IF NOT EXISTS on tables other than native tables.
+    private void checkAddColumnIfNotExistsSupported(boolean ifNotExists, AlterClause clause) {
+        if (ifNotExists && !table.isOlapOrCloudNativeTable()) {
+            throw new SemanticException("ADD COLUMN IF NOT EXISTS is only supported for native tables", clause.getPos());
+        }
+    }
+
     @Override
     public Void visitAddColumnClause(AddColumnClause clause, ConnectContext context) {
+        checkAddColumnIfNotExistsSupported(clause.isIfNotExists(), clause);
         ColumnDef columnDef = clause.getColumnDef();
         if (columnDef == null) {
             throw new SemanticException("No column definition in add column clause.");
@@ -872,6 +889,7 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
 
     @Override
     public Void visitAddColumnsClause(AddColumnsClause clause, ConnectContext context) {
+        checkAddColumnIfNotExistsSupported(clause.isIfNotExists(), clause);
         List<ColumnDef> columnDefs = clause.getColumnDefs();
         if (columnDefs == null || columnDefs.isEmpty()) {
             throw new SemanticException("Columns is empty in add columns clause.");

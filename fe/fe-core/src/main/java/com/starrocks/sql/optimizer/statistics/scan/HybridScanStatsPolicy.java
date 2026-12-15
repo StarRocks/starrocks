@@ -58,9 +58,9 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
     private final AnalyzeScanStatsPolicy fallback = new AnalyzeScanStatsPolicy();
 
     @Override
-    public ScanStatsResult estimate(ScanStatsRequest request, ScanStatsSources sources) {
+    public ScanStatsResult estimate(ScanStatsRequest request, ScanStatsSources sources, boolean metadataBlocked) {
         // Only Iceberg reports a per-file row count; another format's metadata would be read and thrown away.
-        ScanStatsSwitches switches = ScanStatsSwitches.read(request, sources);
+        ScanStatsSwitches switches = ScanStatsSwitches.read(request, metadataBlocked);
         if (!request.table().isIcebergTable() || switches.incrementalRead() || !switches.metadataAllowed()) {
             return fallback.estimate(request, sources, switches);
         }
@@ -73,9 +73,12 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
         // A partition count the check below would reject is not worth reading the manifests for. An estimate for a
         // partly kept partition is only wanted when the per-partition ANALYZE rows cannot estimate it. The bounds of the
         // other conjuncts' columns over the counted files narrow the ANALYZE distribution to the counted rows.
-        Statistics metadata = new StatsCollectionRunner(request.withPredicateColumnBounds(), sources, switches)
-                .fileMetadata(applied -> !hasPartitionConjunctNotAbsorbed(request, applied, true),
-                partitionRows::cannotAnswer);
+        ScanStatsRequest fileRequest = request.withPredicateColumnBounds();
+        Statistics metadata = new FileStatsCollectionRunner(fileRequest, switches,
+                sources.fileSourceBudgetMs(fileRequest))
+                .collect(() -> sources.fileMetadata(fileRequest),
+                        applied -> !hasPartitionConjunctNotAbsorbed(request, applied, true),
+                        partitionRows::cannotAnswer);
         if (metadata == null) {
             metadata = sources.connectorMetadata(request);
         }
@@ -112,7 +115,7 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
     // that path. A conjunct derived only to help pruning is never estimated, so it does not count.
     static boolean hasPartitionConjunctNotAbsorbed(ScanStatsRequest request, Statistics metadata,
                                                    boolean absorbEstimated) {
-        List<ScalarOperator> applied = metadata.getAppliedConjuncts() == null ? List.of()
+        List<ScalarOperator> applied = !metadata.hasReportedAppliedConjuncts() ? List.of()
                 : metadata.getAppliedConjuncts().stream()
                 .filter(conjunct -> absorbEstimated || !metadata.getEstimatedConjuncts().contains(conjunct)).toList();
         return hasPartitionConjunctNotAbsorbed(request, applied,

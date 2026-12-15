@@ -1168,7 +1168,7 @@ optimizeClause
      ;
 
 addColumnClause
-    : ADD COLUMN columnDesc (FIRST | AFTER identifier)? ((TO | IN) rollupName=identifier)? properties?
+    : ADD COLUMN ifNotExists columnDesc (FIRST | AFTER identifier)? ((TO | IN) rollupName=identifier)? properties?
     ;
 
 addPartitionColumnClause
@@ -1176,7 +1176,7 @@ addPartitionColumnClause
     ;
 
 addColumnsClause
-    : ADD COLUMN '(' columnDesc (',' columnDesc)* ')' ((TO | IN) rollupName=identifier)? properties?
+    : ADD COLUMN ifNotExists '(' columnDesc (',' columnDesc)* ')' ((TO | IN) rollupName=identifier)? properties?
     ;
 
 dropColumnClause

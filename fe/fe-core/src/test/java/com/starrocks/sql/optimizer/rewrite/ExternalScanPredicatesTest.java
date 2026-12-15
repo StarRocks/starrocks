@@ -171,6 +171,68 @@ public class ExternalScanPredicatesTest {
     }
 
     @Test
+    public void testPartitionExpressionResidual() {
+        // CAST(concat(sp, sp) AS INT) = 20260901: only partition columns, the native engine cannot convert it
+        ScalarOperator concatCast = new BinaryPredicateOperator(BinaryType.EQ,
+                new CastOperator(IntegerType.INT, new CallOperator("concat", VarcharType.VARCHAR, List.of(SP, SP))),
+                ConstantOperator.createInt(20260901));
+        // rand() < 0.5 AND-ed with sp: non-deterministic
+        ScalarOperator random = new BinaryPredicateOperator(BinaryType.LT,
+                new CallOperator("rand", IntegerType.INT, List.of()), new CastOperator(IntegerType.INT, SP));
+        // year(dt) IN (...) is natively converted in this test
+        List<ScalarOperator> conjuncts = List.of(YEAR_IN, YEAR_EQ, CAST_EQ, concatCast, random);
+        Set<String> partitionColumns = Set.of("sp", "dt");
+
+        ExternalScanPredicates.PartitionResidual split = ExternalScanPredicates.splitPartitionResidual(
+                Connector.DELTA_LAKE, conjuncts, Set.of("sp"), partitionColumns, c -> c == YEAR_IN);
+        // the pushed conjuncts are those of splitStringPartitionCast
+        Assertions.assertEquals(List.of(YEAR_IN, YEAR_EQ, concatCast, random), split.pushable);
+        Assertions.assertEquals(List.of(CAST_EQ, concatCast), split.residual);
+
+        // a conjunct on a data column, or one the native engine converts, is not a residual
+        Assertions.assertFalse(ExternalScanPredicates.isPartitionExpressionResidual(YEAR_EQ, partitionColumns,
+                c -> false));
+        Assertions.assertTrue(ExternalScanPredicates.isPartitionExpressionResidual(YEAR_IN, partitionColumns,
+                c -> false));
+        Assertions.assertFalse(ExternalScanPredicates.isPartitionExpressionResidual(YEAR_IN, partitionColumns,
+                c -> true));
+        // a column-less conjunct names no partition
+        Assertions.assertFalse(ExternalScanPredicates.isPartitionExpressionResidual(ConstantOperator.TRUE,
+                partitionColumns, c -> false));
+        // a function whose folding reads the session time zone, also nested
+        ScalarOperator fromUnixtime = new BinaryPredicateOperator(BinaryType.EQ,
+                new CallOperator("from_unixtime", VarcharType.VARCHAR,
+                        List.of(new CastOperator(IntegerType.BIGINT, SP))),
+                ConstantOperator.createVarchar("1970-01-01 08:00:07"));
+        Assertions.assertFalse(ExternalScanPredicates.isPartitionExpressionResidual(fromUnixtime, partitionColumns,
+                c -> false));
+        ScalarOperator nestedStrToDate = new BinaryPredicateOperator(BinaryType.EQ,
+                new CallOperator("concat", VarcharType.VARCHAR, List.of(SP,
+                        new CastOperator(VarcharType.VARCHAR, new CallOperator("STR_TO_DATE", DateType.DATETIME,
+                                List.of(SP, ConstantOperator.createVarchar("%Y%m%d")))))),
+                ConstantOperator.createVarchar("x"));
+        Assertions.assertFalse(ExternalScanPredicates.isPartitionExpressionResidual(nestedStrToDate,
+                partitionColumns, c -> false));
+
+        // switched off: only the string-to-temporal cast
+        ConnectContext.get().getSessionVariable().setEnableDeltaLakeFunctionPredicatePruning(false);
+        split = ExternalScanPredicates.splitPartitionResidual(Connector.DELTA_LAKE, conjuncts, Set.of("sp"),
+                partitionColumns, c -> false);
+        Assertions.assertEquals(List.of(CAST_EQ), split.residual);
+        // the switch is per connector
+        split = ExternalScanPredicates.splitPartitionResidual(Connector.ICEBERG, conjuncts, Set.of("sp"),
+                partitionColumns, c -> false);
+        Assertions.assertEquals(List.of(CAST_EQ, YEAR_IN, concatCast), split.residual);
+
+        // a classification error only drops the conjunct from the residual
+        split = ExternalScanPredicates.splitPartitionResidual(Connector.ICEBERG, conjuncts, Set.of("sp"),
+                partitionColumns, c -> {
+                    throw new IllegalStateException("boom");
+                });
+        Assertions.assertEquals(List.of(CAST_EQ), split.residual);
+    }
+
+    @Test
     public void testResolverErrorDerivesNothing() {
         FunctionPreimage.ColumnResolver failing = (operand, kind) -> {
             throw new IllegalStateException("boom");

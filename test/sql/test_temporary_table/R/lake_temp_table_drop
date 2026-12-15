@@ -1,0 +1,72 @@
+-- name: test_lake_temp_table_drop_binding @cloud @multi_fe
+create database temp_binding_${uuid0};
+-- result:
+-- !result
+use temp_binding_${uuid0};
+-- result:
+-- !result
+create temporary table tmp (k int) duplicate key(k) distributed by hash(k) buckets 1;
+-- result:
+-- !result
+[UC]tid=admin execute on frontend 'out.append(metastore.getDb("temp_binding_${uuid0}").getTemporaryTables().first().getId())';
+admin execute on frontend 'out.append(globalState.getStorageVolumeMgr().getStorageVolumeIdOfTable(${tid}L) != null)';
+-- result:
+true
+-- !result
+other_fe: sync;
+-- result:
+-- !result
+other_fe: admin execute on frontend 'out.append(globalState.getStorageVolumeMgr().getStorageVolumeIdOfTable(${tid}L) != null)';
+-- result:
+true
+-- !result
+drop temporary table tmp;
+-- result:
+-- !result
+admin execute on frontend 'out.append(globalState.getStorageVolumeMgr().getStorageVolumeIdOfTable(${tid}L) == null)';
+-- result:
+true
+-- !result
+other_fe: admin execute on frontend 'out.append(globalState.getStorageVolumeMgr().getStorageVolumeIdOfTable(${tid}L) == null)';
+-- result:
+true
+-- !result
+CLEANUP {
+drop database if exists temp_binding_${uuid0} force;
+} END CLEANUP
+
+-- name: test_lake_temp_table_recover_permanent @cloud
+create database temp_recover_${uuid0};
+-- result:
+-- !result
+use temp_recover_${uuid0};
+-- result:
+-- !result
+create table tmp (k int) duplicate key(k) distributed by hash(k) buckets 1;
+-- result:
+-- !result
+insert into tmp values (100);
+-- result:
+-- !result
+drop table tmp;
+-- result:
+-- !result
+create temporary table tmp (k int) duplicate key(k) distributed by hash(k) buckets 1;
+-- result:
+-- !result
+insert into tmp values (200);
+-- result:
+-- !result
+drop temporary table tmp;
+-- result:
+-- !result
+recover table tmp;
+-- result:
+-- !result
+select k from tmp;
+-- result:
+100
+-- !result
+CLEANUP {
+drop database if exists temp_recover_${uuid0} force;
+} END CLEANUP

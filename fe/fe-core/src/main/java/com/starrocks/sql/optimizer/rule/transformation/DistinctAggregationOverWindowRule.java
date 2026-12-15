@@ -428,7 +428,12 @@ public class DistinctAggregationOverWindowRule implements TreeRewriteRule {
                                 .orElseGet(() -> child.getRowOutputInfo().getColumnRefMap().entrySet()
                                         .stream().collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getKey)));
 
-                pushDownDistinctArgs.forEach((k, v) -> childColRefMap.put(v, k));
+                // The arguments read the output of the child, but its projection is evaluated over the input of the
+                // child; when the child has a projection, express them in its input first
+                ReplaceColumnRefRewriter childOutputRewriter = child.getOp().getProjection() == null ? null :
+                        new ReplaceColumnRefRewriter(Maps.newHashMap(childColRefMap));
+                pushDownDistinctArgs.forEach((k, v) -> childColRefMap.put(v,
+                        childOutputRewriter == null ? k : childOutputRewriter.rewrite(k)));
                 child.getOp().setProjection(new Projection(childColRefMap));
             }
 

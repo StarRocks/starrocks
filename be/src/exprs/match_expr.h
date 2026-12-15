@@ -20,7 +20,10 @@
 
 namespace starrocks {
 
-class MatchExpr final : public Expr {
+// `col MATCH|MATCH_ANY|MATCH_ALL 'query'`. The core expression can only be answered by the column's GIN index
+// during the scan; evaluating it fails. When the FE attaches the index properties (match_gin_properties), the
+// expression factory builds an extension subclass that evaluates it row by row instead.
+class MatchExpr : public Expr {
 public:
     MatchExpr(const TExprNode& node) : Expr(node) {}
     ~MatchExpr() override = default;

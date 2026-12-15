@@ -836,12 +836,15 @@ if [ ${BUILD_BE} -eq 1 ]; then
     fi
     if [ "${WITH_PAIMON_CPP}" == "ON" ]; then
         # All paimon-cpp libraries live in be/lib/paimon-cpp-lib
-        paimon_cpp_libs=(${STARROCKS_THIRDPARTY}/installed/paimon-cpp/lib/libpaimon*.so*)
-        if (( ${#paimon_cpp_libs[@]} == 0 )); then
-            echo "Error: WITH_PAIMON_CPP=ON but no libpaimon shared libraries found under ${STARROCKS_THIRDPARTY}/installed/paimon-cpp, run thirdparty/build-thirdparty.sh paimon_cpp first"
-            exit 1
-        fi
-        mkdir -p ${STARROCKS_OUTPUT}/be/lib/paimon-cpp-lib
+        paimon_cpp_dir="${STARROCKS_THIRDPARTY}/installed/paimon-cpp"
+        for library in libpaimon.so libpaimon_lumina_index.so liblumina.so; do
+            if [[ ! -f "${paimon_cpp_dir}/lib/${library}" ]]; then
+                echo "Error: WITH_PAIMON_CPP=ON but ${library} is missing under ${paimon_cpp_dir}/lib, run thirdparty/build-thirdparty.sh paimon_cpp first" >&2
+                exit 1
+            fi
+        done
+        paimon_cpp_libs=("${paimon_cpp_dir}"/lib/libpaimon*.so* "${paimon_cpp_dir}"/lib/liblumina.so*)
+        mkdir -p "${STARROCKS_OUTPUT}/be/lib/paimon-cpp-lib"
         cp -r -p ${STARROCKS_HOME}/be/output/lib/paimon-cpp-lib/. ${STARROCKS_OUTPUT}/be/lib/paimon-cpp-lib/
         cp -r -p "${paimon_cpp_libs[@]}" ${STARROCKS_OUTPUT}/be/lib/paimon-cpp-lib/
     fi
@@ -889,8 +892,8 @@ if [ ${BUILD_BE} -eq 1 ]; then
         objcopy --only-keep-debug $BE_BIN $BE_BIN_DEBUGINFO
         strip --strip-debug $BE_BIN
         objcopy --add-gnu-debuglink=$BE_BIN_DEBUGINFO $BE_BIN
-        # The thirdparty libpaimon*.so ship with debug info (>1 GB unstripped); strip them in place.
-        for so in paimon-cpp-lib/libpaimon*.so; do
+        # The thirdparty libpaimon*.so and liblumina.so ship with debug info (>1 GB unstripped); strip them in place.
+        for so in paimon-cpp-lib/libpaimon*.so paimon-cpp-lib/liblumina.so; do
             [[ -f ${so} ]] || continue
             echo "Strip $so debug symbol ..."
             strip --strip-debug $so

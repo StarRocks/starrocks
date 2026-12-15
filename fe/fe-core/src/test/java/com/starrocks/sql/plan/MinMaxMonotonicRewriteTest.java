@@ -139,6 +139,60 @@ public class MinMaxMonotonicRewriteTest extends PlanTestBase {
         }
     }
 
+    // The rewritten min/max output is only produced by the projection of the aggregation afterwards, so an
+    // expression of that projection which reads it must be rewritten to read f(new min/max); left as is it read a
+    // column the aggregation does not produce, and the BE crashed looking up its slot.
+    @ParameterizedTest
+    @CsvSource(
+            delimiter = '|',
+            value = {
+                    "select t1a, concat(max(from_unixtime(t1d)), '!'), count(*) + 1 from test_all_type group by t1a" +
+                            "| concat(from_unixtime(",
+                    "select t1a, date(max(from_unixtime(t1d))) from test_all_type group by t1a" +
+                            "| date(CAST(from_unixtime(",
+                    "select concat(max(from_unixtime(t1d)), '!'), max(from_unixtime(t1d)) from test_all_type" +
+                            "| concat(15: from_unixtime, '!')",
+                    "select date_diff('millisecond', min(to_datetime(t1d)), max(to_datetime(t1d))) " +
+                            "from test_all_type group by t1a" +
+                            "| date_diff('millisecond', to_datetime(",
+            })
+    public void testRewriteMinMaxMonotonicUnderExpression(String sql, String expected) throws Exception {
+        new MockUp<ColumnMinMaxMgr>() {
+            @Mock
+            public Optional<IMinMaxStatsMgr.ColumnMinMax> getStats(ColumnIdentifier identifier,
+                                                                   StatsVersion version) {
+                return Optional.of(new IMinMaxStatsMgr.ColumnMinMax("1", "100"));
+            }
+        };
+        String plan = getFragmentPlan(sql);
+        assertContains(plan, expected);
+    }
+
+    // Once its min/max is rewritten, f(x) is no longer evaluated before the aggregation unless something else
+    // there still reads it.
+    @Test
+    public void testRewriteMinMaxMonotonicDropsUnusedPreAggFunction() throws Exception {
+        new MockUp<ColumnMinMaxMgr>() {
+            @Mock
+            public Optional<IMinMaxStatsMgr.ColumnMinMax> getStats(ColumnIdentifier identifier,
+                                                                   StatsVersion version) {
+                return Optional.of(new IMinMaxStatsMgr.ColumnMinMax("1", "100"));
+            }
+        };
+        String plan = getFragmentPlan("select t1a, concat(max(from_unixtime(t1d)), '!') from test_all_type " +
+                "group by t1a");
+        assertContains(plan, "output: max(4: t1d)");
+        assertNotContains(plan, "from_unixtime(4: t1d)");
+
+        plan = getFragmentPlan("select min(to_datetime(t1d)), max(to_datetime(t1d)) from test_all_type");
+        assertContains(plan, "output: min(4: t1d), max(4: t1d)");
+        assertNotContains(plan, "to_datetime(4: t1d)");
+
+        // Still an argument of another aggregate function.
+        plan = getFragmentPlan("select max(from_unixtime(t1d)), count(from_unixtime(t1d)) from test_all_type");
+        assertContains(plan, "output: count(from_unixtime(4: t1d)), max(4: t1d)");
+    }
+
     @ParameterizedTest
     @CsvSource(
             delimiter = '|',
