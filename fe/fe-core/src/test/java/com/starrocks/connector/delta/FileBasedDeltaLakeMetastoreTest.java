@@ -48,7 +48,13 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
 import static com.starrocks.connector.delta.DeltaLakeCatalogProperties.DELTA_LAKE_CATALOG_WAREHOUSE;
@@ -597,6 +603,79 @@ public class FileBasedDeltaLakeMetastoreTest {
                     Assertions.assertEquals(0, CountingFileSystem.CLOSED.get(), scenario);
                 }
             }
+        }
+    }
+
+    @Test
+    public void testInFlightNameLoadCannotResurrectDeletedTable() throws Exception {
+        FileBasedDeltaLakeMetastore storage = Mockito.mock(FileBasedDeltaLakeMetastore.class);
+        AtomicReference<List<String>> onStorage = new AtomicReference<>(List.of("orders", "t1"));
+        AtomicInteger loads = new AtomicInteger();
+        CountDownLatch loading = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Mockito.when(storage.getAllTableNames("sales")).thenAnswer(invocation -> {
+            List<String> listed = onStorage.get();
+            if (loads.getAndIncrement() == 0) {
+                loading.countDown();
+                Assertions.assertTrue(release.await(30, TimeUnit.SECONDS));
+            }
+            return listed;
+        });
+        ExecutorService readers = Executors.newSingleThreadExecutor();
+        try {
+            CachingDeltaLakeMetastore cache = CachingDeltaLakeMetastore.createCatalogLevelInstance(
+                    storage, Runnable::run, 3600, 60, 100, true);
+            // A cold SHOW TABLES has listed t1 but not stored it yet when t1 is deleted and refreshed.
+            Future<List<String>> cold = readers.submit(() -> cache.getAllTableNames("sales"));
+            Assertions.assertTrue(loading.await(30, TimeUnit.SECONDS));
+            onStorage.set(List.of("orders"));
+            Assertions.assertTrue(cache.refreshDeletedTable("sales", "t1"));
+            release.countDown();
+
+            Assertions.assertEquals(List.of("orders"), cold.get(30, TimeUnit.SECONDS));
+            Assertions.assertEquals(List.of("orders"), cache.getAllTableNames("sales"));
+            Assertions.assertEquals(2, loads.get());
+        } finally {
+            release.countDown();
+            readers.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testBackgroundNameReloadCannotResurrectDeletedTable() throws Exception {
+        FileBasedDeltaLakeMetastore storage = Mockito.mock(FileBasedDeltaLakeMetastore.class);
+        AtomicReference<List<String>> onStorage = new AtomicReference<>(List.of("orders", "t1"));
+        AtomicInteger loads = new AtomicInteger();
+        CountDownLatch reloading = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Mockito.when(storage.getAllTableNames("sales")).thenAnswer(invocation -> {
+            List<String> listed = onStorage.get();
+            if (loads.getAndIncrement() == 1) {
+                reloading.countDown();
+                Assertions.assertTrue(release.await(30, TimeUnit.SECONDS));
+            }
+            return listed;
+        });
+        ExecutorService refresher = Executors.newSingleThreadExecutor();
+        try {
+            CachingDeltaLakeMetastore cache = CachingDeltaLakeMetastore.createCatalogLevelInstance(
+                    storage, refresher, 3600, 1, 100, true);
+            Assertions.assertEquals(List.of("orders", "t1"), cache.getAllTableNames("sales"));
+            Thread.sleep(1100);
+            // Past the refresh interval: the read returns the cached list and reloads it in the background.
+            Assertions.assertEquals(List.of("orders", "t1"), cache.getAllTableNames("sales"));
+            Assertions.assertTrue(reloading.await(30, TimeUnit.SECONDS));
+            onStorage.set(List.of("orders"));
+            Assertions.assertTrue(cache.refreshDeletedTable("sales", "t1"));
+            release.countDown();
+            // The reload has stored its stale result once the single refresh thread runs the next task.
+            refresher.submit(() -> { }).get(30, TimeUnit.SECONDS);
+
+            Assertions.assertEquals(List.of("orders"), cache.getAllTableNames("sales"));
+            Assertions.assertEquals(3, loads.get());
+        } finally {
+            release.countDown();
+            refresher.shutdownNow();
         }
     }
 

@@ -14,6 +14,7 @@
 
 package com.starrocks.connector.delta;
 
+import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.CacheLoader;
 import com.google.common.cache.LoadingCache;
 import com.google.common.collect.Maps;
@@ -41,6 +42,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
 
 import static com.google.common.cache.CacheLoader.asyncReloading;
 import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
@@ -53,6 +56,9 @@ public class CachingDeltaLakeMetastore extends CachingMetastore implements IDelt
     private final boolean listNamesCacheEnabled;
     // Filesystem metastore: names are case-sensitive paths, and a refresh can drop a deleted table by name.
     private final boolean fileBasedMetastore;
+    // Used instead of the base class name caches when listNamesCacheEnabled.
+    private final NameListCache databaseNames;
+    private final NameListCache tableNames;
     protected LoadingCache<DatabaseTableName, DeltaLakeSnapshot> tableSnapshotCache;
 
     public CachingDeltaLakeMetastore(IDeltaLakeMetastore metastore, Executor executor, long expireAfterWriteSec,
@@ -72,10 +78,13 @@ public class CachingDeltaLakeMetastore extends CachingMetastore implements IDelt
         // The base class never caches database and table names. Listing them is cheap on HMS but means
         // listing directories on object storage for the filesystem metastore, so cache them like tables.
         if (listNamesCacheEnabled) {
-            databaseNamesCache = newCacheBuilder(expireAfterWriteSec, refreshIntervalSec, maxSize)
-                    .build(asyncReloading(CacheLoader.from(this::loadAllDatabaseNames), executor));
-            tableNamesCache = newCacheBuilder(expireAfterWriteSec, refreshIntervalSec, maxSize)
-                    .build(asyncReloading(CacheLoader.from(this::loadAllTableNames), executor));
+            databaseNames = new NameListCache(newCacheBuilder(expireAfterWriteSec, refreshIntervalSec, maxSize),
+                    ignored -> loadAllDatabaseNames(), executor);
+            tableNames = new NameListCache(newCacheBuilder(expireAfterWriteSec, refreshIntervalSec, maxSize),
+                    this::loadAllTableNames, executor);
+        } else {
+            databaseNames = null;
+            tableNames = null;
         }
         tableSnapshotCache = newCacheBuilder(expireAfterWriteSec, refreshIntervalSec, maxSize)
                 .build(asyncReloading(CacheLoader.from(dbTableName ->
@@ -115,7 +124,7 @@ public class CachingDeltaLakeMetastore extends CachingMetastore implements IDelt
 
     @Override
     public List<String> getAllDatabaseNames() {
-        return get(databaseNamesCache, "");
+        return listNamesCacheEnabled ? databaseNames.get("") : get(databaseNamesCache, "");
     }
 
     @Override
@@ -125,7 +134,7 @@ public class CachingDeltaLakeMetastore extends CachingMetastore implements IDelt
 
     @Override
     public List<String> getAllTableNames(String dbName) {
-        return get(tableNamesCache, dbName);
+        return listNamesCacheEnabled ? tableNames.get(dbName) : get(tableNamesCache, dbName);
     }
 
     @Override
@@ -244,7 +253,7 @@ public class CachingDeltaLakeMetastore extends CachingMetastore implements IDelt
     private void invalidateDeletedTable(String dbName, String tblName) {
         invalidateTable(dbName, tblName);
         if (listNamesCacheEnabled) {
-            tableNamesCache.invalidate(dbName);
+            tableNames.invalidate(dbName);
         }
     }
 
@@ -281,6 +290,10 @@ public class CachingDeltaLakeMetastore extends CachingMetastore implements IDelt
     @Override
     public void invalidateAll() {
         super.invalidateAll();
+        if (listNamesCacheEnabled) {
+            databaseNames.invalidateAll();
+            tableNames.invalidateAll();
+        }
         tableSnapshotCache.invalidateAll();
         if (delegate instanceof DeltaLakeMetastore) {
             ((DeltaLakeMetastore) delegate).invalidateAll();
@@ -305,6 +318,56 @@ public class CachingDeltaLakeMetastore extends CachingMetastore implements IDelt
     private DatabaseTableName snapshotCacheKey(String dbName, String tableName) {
         return fileBasedMetastore
                 ? new CaseSensitiveTableName(dbName, tableName) : DatabaseTableName.of(dbName, tableName);
+    }
+
+    /**
+     * A cache of name lists that an invalidation cannot lose to a load already in flight. Guava keeps a load that
+     * is running when its key is invalidated and still stores its result, which would bring back a name the
+     * invalidation dropped. So each value records the generation of its key when its load started, an
+     * invalidation advances the generation, and a value of an older generation is dropped and loaded again.
+     */
+    private static final class NameListCache {
+        private final AtomicLong epoch = new AtomicLong();
+        private final Map<String, Long> generations = Maps.newConcurrentMap();
+        private final LoadingCache<String, Names> cache;
+
+        private record Names(long epoch, long generation, List<String> names) {
+        }
+
+        NameListCache(CacheBuilder<Object, Object> builder, Function<String, List<String>> loader, Executor executor) {
+            cache = builder.build(asyncReloading(CacheLoader.from(key -> {
+                long loadEpoch = epoch.get();
+                long loadGeneration = generations.getOrDefault(key, 0L);
+                return new Names(loadEpoch, loadGeneration, loader.apply(key));
+            }), executor));
+        }
+
+        List<String> get(String key) {
+            while (true) {
+                Names names = CachingMetastore.get(cache, key);
+                if (names.epoch() == epoch.get() && names.generation() == generations.getOrDefault(key, 0L)) {
+                    return names.names();
+                }
+                // Loaded before an invalidation. Remove only this value, not a newer one stored meanwhile.
+                cache.asMap().remove(key, names);
+            }
+        }
+
+        void invalidate(String key) {
+            generations.merge(key, 1L, Long::sum);
+            cache.invalidate(key);
+        }
+
+        void invalidateAll() {
+            // The new epoch rejects every older value, so the per-key generations are no longer needed.
+            epoch.incrementAndGet();
+            generations.clear();
+            cache.invalidateAll();
+        }
+
+        Map<String, Names> asMap() {
+            return cache.asMap();
+        }
     }
 
     // Filesystem paths distinguish case; HMS cache identities must retain their existing semantics.
@@ -347,6 +410,8 @@ public class CachingDeltaLakeMetastore extends CachingMetastore implements IDelt
         return Estimator.estimate(databaseCache.asMap(), 20, SKIPPED_IN_ESTIMATE)
                 + Estimator.estimate(databaseNamesCache.asMap(), 20, SKIPPED_IN_ESTIMATE)
                 + Estimator.estimate(tableNamesCache.asMap(), 20, SKIPPED_IN_ESTIMATE)
+                + (listNamesCacheEnabled ? Estimator.estimate(databaseNames.asMap(), 20, SKIPPED_IN_ESTIMATE)
+                        + Estimator.estimate(tableNames.asMap(), 20, SKIPPED_IN_ESTIMATE) : 0)
                 + Estimator.estimate(tableSnapshotCache.asMap(), 20, SKIPPED_IN_ESTIMATE)
                 + Estimator.estimate(tableCache.asMap(), 20, SKIPPED_IN_ESTIMATE)
                 + delegate.estimateSize();
