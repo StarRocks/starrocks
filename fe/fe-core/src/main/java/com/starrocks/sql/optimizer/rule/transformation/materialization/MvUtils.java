@@ -1345,9 +1345,10 @@ public class MvUtils {
                 builder.withOperator(inlineViewOp);
                 if (viewScanOperator.getPredicate() != null) {
                     // If viewScanOperator contains predicate, we need to rewrite them, otherwise predicate will be
-                    // lost.
+                    // lost. The root of the inlined plan may carry a predicate of its own (the view's WHERE or
+                    // HAVING), and both have to hold.
                     ScalarOperator rewrittenPredicate = rewriter.rewrite(viewScanOperator.getPredicate());
-                    builder.setPredicate(rewrittenPredicate);
+                    builder.setPredicate(Utils.compoundAnd(inlineViewOp.getPredicate(), rewrittenPredicate));
                 }
                 // rewrite projection
                 if (viewScanOperator.getProjection() != null) {
