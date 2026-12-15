@@ -26,11 +26,10 @@ set cbo_cte_reuse_rate = 0;
 set enable_global_late_materialization = true;
 set enable_global_late_materialization_cost_based = false;
 -- Pin the low-cardinality rewrite off. It is unrelated to what this tests, and leaving it on
--- makes the outcome depend on whether a global dictionary happened to be collected for v1/v2:
+-- makes the outcome depend on whether a global dictionary happened to be collected:
 -- where one was, these statements failed with "Dict Decode failed, Dict can't take cover all
 -- key", which is a separate defect in the dictionary-plus-late-materialization path.
 set cbo_enable_low_cardinality_optimize = false;
-set low_cardinality_optimize_v2 = false;
 -- A CTE consumed on both sides of an outer join whose ON clause reads a late-materialized
 -- column of the left side. The fetch of that column used to be pushed into whichever child
 -- merely depended on the same scan -- the right side, which consumes the same CTE -- and was

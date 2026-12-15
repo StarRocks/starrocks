@@ -1344,7 +1344,7 @@ Broker Load も、ジョブプロパティ `load_mem_limit` が指定されて�
 ### low_cardinality_optimize_v2
 
 * **スコープ**: Session
-* **説明**: オプティマイザが適用する low-cardinality 最適化のどのリライトを選択するかを制御するセッションレベルの boolean。`true` の場合、オプティマイザは `LowCardinalityRewriteRule` によって実装された新しい V2 リライト（`DecodeCollector` / `DecodeRewriter` を使用して low-cardinality な VARCHAR カラムをエンコード/デコード）を試行します。`false` の場合、オプティマイザは `AddDecodeNodeForDictStringRule` によって実装されたレガシーなリライトにフォールバックします。どちらのリライトを実行する場合でも `enableLowCardinalityOptimize` が有効である必要があり、`enableLowCardinalityOptimize` が無効な場合は low-cardinality のリライトは実行されません。この変数は適切な変換を選択するためにオプティマイザのツリー書き換え経路でチェックされます。
+* **説明**: 非推奨であり、効果はありません。レガシーな low-cardinality リライト（`AddDecodeNodeForDictStringRule`）は削除され、`cbo_enable_low_cardinality_optimize` が有効な場合、オプティマイザは常に `LowCardinalityRewriteRule` を使用します。既存の `SET` 文が引き続き成功するように、この変数は残されています。
 * **デフォルト**: `true`
 * **タイプ**: boolean
 * **導入バージョン**: v3.3.0, v3.4.0, v3.5.0

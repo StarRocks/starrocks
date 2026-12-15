@@ -84,7 +84,6 @@ public class LowCardinalityStructTest extends PlanTestBase {
         connectContext.getSessionVariable().setSqlMode(2);
         connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
         connectContext.getSessionVariable().setCboCteReuse(false);
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
         connectContext.getSessionVariable().setEnableStructLowCardinalityOptimize(true);
         connectContext.getSessionVariable().setEnableArrayAggLowCardinalityOptimize(true);
     }
@@ -94,7 +93,6 @@ public class LowCardinalityStructTest extends PlanTestBase {
         FeConstants.USE_MOCK_DICT_MANAGER = false;
         connectContext.getSessionVariable().setSqlMode(0);
         connectContext.getSessionVariable().setEnableLowCardinalityOptimize(false);
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(false);
         connectContext.getSessionVariable().setEnableStructLowCardinalityOptimize(false);
         connectContext.getSessionVariable().setEnableArrayAggLowCardinalityOptimize(false);
     }
