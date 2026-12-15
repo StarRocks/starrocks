@@ -31,7 +31,9 @@ SELECT id FROM docs WHERE NOT (en MATCH_PHRASE 'quick brown') ORDER BY id;
 SELECT id FROM docs WHERE zh MATCH_PHRASE '数据库' ORDER BY id;
 SET enable_gin_filter = true;
 SELECT id FROM docs WHERE tag MATCH_PHRASE 'quick fox';
-DROP DATABASE db_${uuid0};
+CLEANUP {
+    DROP DATABASE IF EXISTS db_${uuid0} FORCE;
+} END CLEANUP
 
 -- name: test_gin_match_phrase_clucene @native
 -- MATCH_PHRASE keeps the rows whose value holds the query's terms in order and next to each other, as tokenized
@@ -69,4 +71,6 @@ SELECT id FROM docs WHERE NOT (en MATCH_PHRASE 'quick brown') ORDER BY id;
 SELECT id FROM docs WHERE zh MATCH_PHRASE '数据库' ORDER BY id;
 SET enable_gin_filter = true;
 SELECT id FROM docs WHERE tag MATCH_PHRASE 'quick fox';
-DROP DATABASE db_${uuid0};
+CLEANUP {
+    DROP DATABASE IF EXISTS db_${uuid0} FORCE;
+} END CLEANUP
