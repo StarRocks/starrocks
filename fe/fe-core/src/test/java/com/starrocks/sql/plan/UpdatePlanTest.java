@@ -43,12 +43,7 @@ import com.starrocks.sql.UpdatePlanner;
 import com.starrocks.sql.analyzer.Analyzer;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.UpdateStmt;
-<<<<<<< HEAD
-=======
-import com.starrocks.sql.ast.expression.NullLiteral;
-import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.common.StarRocksPlannerException;
->>>>>>> 16a5b2a545b... [BugFix][RB-2305] Write only the set columns for an auto-mode UPDATE with a WHERE clause (#72383)
 import com.starrocks.sql.optimizer.dump.QueryDumpInfo;
 import com.starrocks.thrift.TDataSink;
 import com.starrocks.thrift.TDataSinkType;
