@@ -97,6 +97,8 @@ public class TypeSerializer {
                 return TPrimitiveType.VARIANT;
             case FILE:
                 return TPrimitiveType.FILE;
+            case TIMESTAMPTZ:
+                return TPrimitiveType.TIMESTAMPTZ;
             case FUNCTION:
                 return TPrimitiveType.FUNCTION;
             case BINARY:

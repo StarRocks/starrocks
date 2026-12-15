@@ -341,6 +341,9 @@ public class MysqlCodec {
                 }
                 // utf8 charset
                 return charLength * 3;
+            case TIMESTAMPTZ:
+                // "yyyy-MM-dd HH:mm:ss.ffffff" and a zone name such as "America/Argentina/ComodRivadavia".
+                return 64;
             default:
                 // Treat ARRAY/MAP/STRUCT as VARCHAR(-1)
                 return 60;
@@ -360,7 +363,7 @@ public class MysqlCodec {
         } else {
             return switch (type.getPrimitiveType()) {
                 // Because mysql does not have a large int type, mysql will treat it as hex after exceeding bigint
-                case CHAR, VARCHAR, HLL, BITMAP, LARGEINT, JSON, FILE -> CHARSET_UTF8;
+                case CHAR, VARCHAR, HLL, BITMAP, LARGEINT, JSON, FILE, TIMESTAMPTZ -> CHARSET_UTF8;
                 default -> CHARSET_BINARY;
             };
         }

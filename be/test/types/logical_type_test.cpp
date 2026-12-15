@@ -31,12 +31,14 @@ TEST(LogicalTypeTest, StringToLogicalType) {
     EXPECT_EQ(TYPE_DATE, string_to_logical_type("DATE"));
     EXPECT_EQ(TYPE_DATE, string_to_logical_type("DATE_V2"));
     EXPECT_EQ(TYPE_VARBINARY, string_to_logical_type("VARBINARY"));
+    EXPECT_EQ(TYPE_TIMESTAMPTZ, string_to_logical_type("TimestampTz"));
     EXPECT_EQ(TYPE_UNKNOWN, string_to_logical_type("not_a_type"));
 }
 
 TEST(LogicalTypeTest, LogicalTypeToString) {
     EXPECT_STREQ("INT", logical_type_to_string(TYPE_INT));
     EXPECT_STREQ("DATE_V2", logical_type_to_string(TYPE_DATE));
+    EXPECT_STREQ("TIMESTAMPTZ", logical_type_to_string(TYPE_TIMESTAMPTZ));
     EXPECT_STREQ("TIMESTAMP", logical_type_to_string(TYPE_DATETIME));
     EXPECT_STREQ("UNKNOWN", logical_type_to_string(TYPE_UNKNOWN));
 }
