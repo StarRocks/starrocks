@@ -942,6 +942,25 @@ products: [oss, enterprise, cloud, anywhere]
 
 此指标包含 `passthrough_mem_bytes` 统计的本机 pass-through 缓冲内存。pass-through 指标是进程总量的组成部分，而非额外内存；计算总用量时不要将两个指标相加。此记账指标不等同于容器 RSS。
 
+## `process_memory_bytes`
+
+- 单位：字节
+- 类型：瞬时值
+- 描述：FE 进程的常驻内存（RSS），取自 `/proc/self/status` 中的 `VmRSS`。它包含 Java 堆中已经使用过的部分，以及堆以外的全部内存，例如 direct buffer、Metaspace 和线程栈。
+  - 在 FE 的 Prometheus 输出中，该指标名为 `starrocks_fe_process_memory_bytes`；在 `information_schema.fe_metrics` 中，名为 `process_memory_bytes`。
+  - 无法读取 RSS 时（例如在非 Linux 操作系统上），该值为 `-1`。
+
+## `process_memory_ratio`
+
+- 单位：百分比
+- 类型：瞬时值
+- 描述：`process_memory_bytes` 占 FE 进程内存上限的百分比，取值范围为 0～100，保留两位小数。如果 FE 进程所在的 cgroup 设置了内存上限（例如容器的内存限制）且该上限小于机器的物理内存，内存上限取该 cgroup 上限，否则取机器的物理内存。
+  - 在 FE 的 Prometheus 输出中，该指标名为 `starrocks_fe_process_memory_ratio`；在 `information_schema.fe_metrics` 中，名为 `process_memory_ratio`。
+  - 与 `heap_memory_ratio` 不同，该指标也反映 Java 堆以外的内存。但堆被整体使用过之后，它不再反映堆内的占用情况。
+  - 内存上限只在 FE 启动时读取一次。FE 运行期间修改了内存上限的，需要重启 FE 后该指标才会按新的上限计算。
+  - 只设置在上级 cgroup 上、而没有设置在 FE 进程自身所在 cgroup 上的内存上限，不会被识别。
+  - 无法读取 RSS 或内存上限时（例如在非 Linux 操作系统上），该值为 `-1`。
+
 ## `process_thread_num`
 
 - 单位：计数
