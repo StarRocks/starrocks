@@ -23,6 +23,7 @@
 #include <set>
 
 #include "base/debug/trace.h"
+#include "base/failpoint/fail_point.h"
 #include "base/testutil/assert.h"
 #include "base/testutil/id_generator.h"
 #include "base/utility/defer_op.h"
@@ -2920,6 +2921,39 @@ TEST_P(LakePrimaryKeyPublishTest, test_recover_with_dels_v2_encoding) {
     for (int i = 0; i < 6; i++) {
         EXPECT_EQ(new_tablet_metadata->rowsets(i).del_files_size(), i % 2);
     }
+}
+
+TEST_P(LakePrimaryKeyPublishTest, test_recover_from_delvec_failpoint) {
+    constexpr int32_t kKey = 5;
+    constexpr int32_t kOldValue = 50;
+    constexpr int32_t kNewValue = 500;
+    ConfigResetGuard<bool> recover_guard(&config::enable_primary_key_recover, true);
+    const auto tablet_id = _tablet_metadata->id();
+    ASSERT_OK(publish_single_version(tablet_id, 2, write_single_upsert_txn(tablet_id, kKey, kOldValue)).status());
+    const int64_t txn_id = write_single_upsert_txn(tablet_id, kKey, kNewValue);
+
+    auto* fp = failpoint::FailPointRegistry::GetInstance()->get("lake_pk_apply_delvec_inconsistent");
+    ASSERT_NE(nullptr, fp);
+    PFailPointTriggerMode mode;
+    mode.set_mode(FailPointTriggerModeType::ENABLE_N_TIMES);
+    mode.set_n_times(1);
+    fp->setMode(mode);
+    DeferOp disarm([&] {
+        mode.set_mode(FailPointTriggerModeType::DISABLE);
+        fp->setMode(mode);
+    });
+    const auto trigger_count = fp->to_pb().trigger_count();
+
+    ASSIGN_OR_ABORT(auto published, publish_single_version(tablet_id, 3, txn_id));
+    EXPECT_EQ(trigger_count + 1, fp->to_pb().trigger_count());
+    ASSERT_EQ(2, published->rowsets_size());
+    const IndexValue new_row(uint64_t{published->rowsets(1).id()} << 32);
+    auto visible = visible_oracle(tablet_id, 3, kKey);
+    EXPECT_EQ(1, visible.row_count);
+    EXPECT_EQ(std::optional<int32_t>(kNewValue), visible.target_value);
+    EXPECT_EQ(new_row, cached_point_get(tablet_id, kKey));
+    _primary_key_mgr->unload_and_remove_primary_index(tablet_id);
+    EXPECT_EQ(new_row, prepare_and_point_get(published, 3, kKey));
 }
 
 // A publish that asks for recovery has already written to the cached index: the delete vector check fails
