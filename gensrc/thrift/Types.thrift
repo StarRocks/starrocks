@@ -583,6 +583,9 @@ struct TUserIdentity {
     // The groups of the session (directory memberOf, token claims, group providers), so that an FE rebuilding the
     // caller from this identity also grants the roles mapped to those groups.
     6: optional list<string> groups
+    // The session's ranger_access_cluster_name, so that Ranger checks made for the caller carry the same cluster name
+    // as the session's own checks. Empty or unset means the cluster name configured for the Ranger plugin.
+    7: optional string ranger_access_cluster_name
 }
 
 const i32 TSNAPSHOT_REQ_VERSION1 = 3; // corresponding to alpha rowset

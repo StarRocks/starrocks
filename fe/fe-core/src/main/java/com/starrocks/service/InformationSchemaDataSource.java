@@ -229,6 +229,8 @@ public class InformationSchemaDataSource {
             context.setCurrentUserIdentity(authContext.getCurrentUserIdentity());
             context.setCurrentRoleIds(authContext.getCurrentRoleIds());
             context.setGroups(authContext.getGroups());
+            context.getSessionVariable().setRangerAccessClusterName(
+                    authContext.getSessionVariable().getRangerAccessClusterName());
             return context;
         }
     }
