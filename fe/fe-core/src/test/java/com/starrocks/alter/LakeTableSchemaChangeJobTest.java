@@ -1207,7 +1207,7 @@ public class LakeTableSchemaChangeJobTest {
      */
     @Test
     public void testCancelledWhileWaitingForTransactionWithoutTablesOnceCommitsAreRejected() throws Exception {
-        LakeTable side = createTable(connectContext,
+        createTable(connectContext,
                 "CREATE TABLE side(c0 INT) duplicate key(c0) distributed by hash(c0) buckets 1");
         GlobalTransactionMgr txnMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
         String label = "rb1928_registered_" + UUID.randomUUID();
