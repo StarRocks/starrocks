@@ -63,6 +63,10 @@ public final class LiteralExprFactory {
                     literalExpr = new DecimalLiteral(value);
                     break;
                 case CHAR:
+                    // Typed CHAR so that it compares with CHAR semantics (StringLiteral.compareLiteral).
+                    literalExpr = new StringLiteral(value);
+                    literalExpr.setType(type);
+                    break;
                 case VARCHAR:
                 case BINARY:
                 case VARBINARY:
