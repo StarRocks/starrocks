@@ -4407,6 +4407,23 @@ out.append("${{dictMgr.NO_DICT_STRING_COLUMNS.contains(cid)}}")
                 "assert expect %s is not found in plan:\n %s" % (expect, plan_string),
             )
 
+    def assert_explain_costs_cardinality_between(self, query, low, high):
+        """
+        assert every scan node's estimated cardinality (`cardinality=N` in explain costs) lies in [low, high].
+        For an estimate that may legitimately move within bounds (e.g. a predicate left to a default selectivity),
+        where pinning the exact number makes the case brittle.
+        """
+        sql = "explain costs %s" % query
+        res = self.execute_sql(sql, True)
+        plan_string = "\n".join(item[0] for item in res["result"])
+        cardinalities = [int(value) for value in re.findall(r"cardinality=(\d+)", plan_string)]
+        tools.assert_true(len(cardinalities) > 0, "no scan cardinality found in plan:\n %s" % plan_string)
+        for cardinality in cardinalities:
+            tools.assert_true(
+                low <= cardinality <= high,
+                "cardinality %d is not in [%d, %d] in plan:\n %s" % (cardinality, low, high, plan_string),
+            )
+
     def get_col_stats_from_explain_costs(self, query, col_name):
         """
         Run EXPLAIN COSTS and return the column statistics line for the given column.

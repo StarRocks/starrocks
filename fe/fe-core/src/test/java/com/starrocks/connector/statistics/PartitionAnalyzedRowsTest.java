@@ -211,6 +211,17 @@ public class PartitionAnalyzedRowsTest {
     }
 
     @Test
+    public void testMissingBoundsOnNonNullPartitionDeclines() {
+        // the second partition has values but no min / max: it cannot be told to match, so no estimate
+        long[] rows = {100, 100};
+        ConnectorPartitionSummary summary = new ConnectorPartitionSummary(rows, new long[2],
+                new double[] {100, 100}, new double[] {10, Double.NaN}, new double[] {20, Double.NaN},
+                null, null, 1);
+        ScalarOperator predicate = new BinaryPredicateOperator(BinaryType.GE, TENANT, ConstantOperator.createBigint(0));
+        assertTrue(Double.isNaN(est(List.of(predicate), byColumn("tenant_id", stats(summary, 200)), Map.of())));
+    }
+
+    @Test
     public void testFallbacks() {
         ConnectorTableColumnStats stats = dayStats(100, 100, 100);
         ScalarOperator predicate = ge(TS, "2026-10-02T00:00:00");
