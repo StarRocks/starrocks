@@ -46,6 +46,10 @@ public class TypeCompatibilityMatrix {
         // A pair belongs in the section of its smaller type. TypeCompatibilityMatrixTest checks the lower triangle.
         // A missing upper cell is not "incompatible" but a NullPointerException in TypeManager, raised even when a
         // function lookup only tries a candidate signature (LAG(VARBINARY) and LAG(TIME) tried LAG(BITMAP)).
+        // TypeManager.getAssignmentCompatibleType returns before the lookup when the two types are equal or either one
+        // is NULL_TYPE, UNKNOWN_TYPE, GEOGRAPHY, GEOMETRY, FILE, HLL, CHAR, VARCHAR, DECIMALV2, DECIMAL32..256 or
+        // FUNCTION (BINARY is never created: SQL BINARY parses to VARBINARY), so a pair with one of those needs no
+        // cell. Every other pair must have one; a section with nothing left to write keeps a comment saying so.
         for (int i = 0; i < PrimitiveType.values().length; ++i) {
             COMPATIBILITY_MATRIX[i][i] = PrimitiveType.values()[i];
         }
