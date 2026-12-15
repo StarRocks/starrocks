@@ -1128,7 +1128,7 @@ public class PlanFragmentBuilder {
 
             OlapScanNode scanNode = new OlapScanNode(context.getNextNodeId(), tupleDescriptor, "OlapScanNode",
                     node.getSelectedIndexMetaId(), context.getConnectContext().getCurrentComputeResource());
-            // Use the same decision for aggregation, top-n and direct output, even if
+            // Use the same decision for aggregation and direct output, even if
             // histogram loading finishes or predicates are rewritten after optimization.
             if (referenceTable.isRangeDistribution() && node.getSelectedTabletId() != null
                     && node.getSelectedTabletId().size() == 1

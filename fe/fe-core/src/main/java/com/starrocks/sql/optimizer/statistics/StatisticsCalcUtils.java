@@ -67,8 +67,9 @@ public class StatisticsCalcUtils {
     }
 
     public static boolean isSmallSingleTabletRange(LogicalOlapScanOperator scan, long maxTabletRows) {
+        // The current histogram cannot bound the rows visible at a historical GTID.
         if (maxTabletRows <= 0 || !(scan.getTable() instanceof OlapTable table) || !table.isRangeDistribution()
-                || scan.isBookmarkScoped() || scan.getColumnFilters().isEmpty()) {
+                || scan.getGtid() != 0 || scan.getColumnFilters().isEmpty()) {
             return false;
         }
         // Only the leading routing column bounds the scan independently. A residual filter,

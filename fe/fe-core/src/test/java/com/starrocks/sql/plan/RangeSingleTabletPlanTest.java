@@ -26,13 +26,23 @@ import com.starrocks.catalog.TabletRange;
 import com.starrocks.catalog.Tuple;
 import com.starrocks.catalog.Variant;
 import com.starrocks.common.Range;
+import com.starrocks.common.util.UUIDUtil;
+import com.starrocks.planner.OlapScanNode;
+import com.starrocks.qe.PrepareStmtContext;
 import com.starrocks.qe.SessionVariable;
+import com.starrocks.sql.PrepareStmtPlanner;
+import com.starrocks.sql.analyzer.Analyzer;
+import com.starrocks.sql.ast.ExecuteStmt;
+import com.starrocks.sql.ast.PrepareStmt;
+import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.sql.optimizer.statistics.Bucket;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Histogram;
 import com.starrocks.sql.optimizer.statistics.StatisticStorage;
 import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.type.IntegerType;
+import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -42,6 +52,9 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class RangeSingleTabletPlanTest extends DistributedEnvPlanTestBase {
     private Histogram tenants = new Histogram(
@@ -141,6 +154,13 @@ public class RangeSingleTabletPlanTest extends DistributedEnvPlanTestBase {
     }
 
     @Test
+    public void testHistoricalScanUsesTabletRowCount() throws Exception {
+        assertSingle("tenant = 100");
+        assertContains(getFragmentPlan(query("events_range before '12345'", "tenant = 100")),
+                "tabletRatio=1/2", "AGGREGATE (update serialize)", "EXCHANGE");
+    }
+
+    @Test
     public void testLargeIntegerRange() throws Exception {
         // The hot key rounds to the excluded lower bound when represented as a double.
         tenants = new Histogram(List.of(), Map.of("9007199254740993", 20_000_000L, "9007199254740994", 1L));
@@ -155,11 +175,59 @@ public class RangeSingleTabletPlanTest extends DistributedEnvPlanTestBase {
 
     @Test
     public void testDirectOutput() throws Exception {
+        // Use plain scans so no other operator imposes its own gather.
+        assertContains(getFragmentPlan("select kind from events_range where tenant = 10"), "EXCHANGE");
+        ExecPlan small = getExecPlan("select kind from events_range where tenant = 100");
+        assertNotContains(small.getExplainString(TExplainLevel.NORMAL), "EXCHANGE");
+        assertEquals(1, small.getFragments().size());
+
         // A selective non-key predicate or a limit cannot discount the leading key.
-        assertContains(getFragmentPlan("select kind from events_range where tenant = 10 and kind = 1 limit 2"), "EXCHANGE");
-        assertNotContains(getFragmentPlan("select kind from events_range where tenant = 100 order by kind limit 2"), "EXCHANGE");
-        assertContains(getFragmentPlan("select kind from events_range where tenant = 10 order by kind limit 2"),
-                "MERGING-EXCHANGE");
+        ExecPlan limited = getExecPlan("select kind from events_range where tenant = 10 and kind = 1 limit 2");
+        assertTrue(((OlapScanNode) limited.getScanNodes().get(0)).getSingleTabletRangeTooLarge().orElseThrow());
+        assertContains(limited.getExplainString(TExplainLevel.NORMAL), "EXCHANGE");
+    }
+
+    @Test
+    public void testTopNScanSize() throws Exception {
+        // Split Top-N builds its own merge exchange before the direct-output check.
+        // Check the scan decision independently of that ordering requirement.
+        String sql = "select kind from events_range where tenant = %d order by kind limit 2";
+        ExecPlan small = getExecPlan(String.format(sql, 100));
+        ExecPlan hot = getExecPlan(String.format(sql, 10));
+        assertFalse(((OlapScanNode) small.getScanNodes().get(0)).getSingleTabletRangeTooLarge().orElseThrow());
+        assertTrue(((OlapScanNode) hot.getScanNodes().get(0)).getSingleTabletRangeTooLarge().orElseThrow());
+        assertContains(hot.getExplainString(TExplainLevel.NORMAL), "MERGING-EXCHANGE");
+    }
+
+    @Test
+    public void testCachedPointQueryRechecksRangeSize() throws Exception {
+        connectContext.getSessionVariable().setEnablePrepareStmt(true);
+        PrepareStmt stmt = (PrepareStmt) UtFrameUtils.parseStmtWithNewParser(
+                "prepare range_lookup from select kind from events_range where tenant = ? and ts = ?", connectContext);
+        connectContext.putPreparedStmt(stmt.getName(), new PrepareStmtContext(stmt, connectContext, null));
+        try {
+            // Both tenants prune to the same tablet, but only the smaller one can use direct output.
+            ExecPlan hot = executeLookup(stmt, 10);
+            assertContains(hot.getExplainString(TExplainLevel.NORMAL), "tabletRatio=1/2", "EXCHANGE");
+            ExecPlan small = executeLookup(stmt, 100);
+            assertSame(hot.getPhysicalPlan(), small.getPhysicalPlan());
+            assertNotContains(small.getExplainString(TExplainLevel.NORMAL), "EXCHANGE");
+            ExecPlan hotAgain = executeLookup(stmt, 10);
+            assertSame(hot.getPhysicalPlan(), hotAgain.getPhysicalPlan());
+            assertContains(hotAgain.getExplainString(TExplainLevel.NORMAL), "EXCHANGE");
+        } finally {
+            connectContext.removePreparedStmt(stmt.getName());
+        }
+    }
+
+    private static ExecPlan executeLookup(PrepareStmt stmt, long tenant) {
+        connectContext.setQueryId(UUIDUtil.genUUID());
+        connectContext.setExecutionId(UUIDUtil.toTUniqueId(connectContext.getQueryId()));
+        connectContext.setThreadLocalInfo();
+        List<Expr> params = List.of(new IntLiteral(tenant, IntegerType.BIGINT), new IntLiteral(1, IntegerType.BIGINT));
+        ExecuteStmt execute = new ExecuteStmt(stmt.getName(), params);
+        Analyzer.analyze(execute, connectContext);
+        return PrepareStmtPlanner.plan(execute, stmt.assignValues(params), connectContext);
     }
 
     @Test
