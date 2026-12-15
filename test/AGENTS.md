@@ -181,7 +181,7 @@ Every FE keeps its own copy of the metadata and its own caches, and a non-leader
 
 If either answer is yes, add a `@multi_fe` case for the cross-FE part. If both are no, as for most changes, a one-FE case is enough: planner rules, expressions and functions, BE execution and storage formats return the same result on every FE.
 
-Keep the one-FE checks in ordinary cases even when you add a `@multi_fe` case. The PR pipeline deploys a second FE only for a PR labeled `multi-fe`; without the label `@multi_fe` cases run on one FE and check nothing across FEs.
+Keep the one-FE checks in ordinary cases even when you add a `@multi_fe` case. The PR pipeline deploys a second FE only for a PR labeled `multi-fe`; without the label `@multi_fe` cases run on one FE and check nothing across FEs. The inspection's Release/Ubuntu runs deploy a second FE.
 
 ### Cleanup (MUST)
 
