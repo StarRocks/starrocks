@@ -434,7 +434,7 @@ TEST(BuiltinGinWildcardPatternTest, single_char_matches) {
     EXPECT_FALSE(matches("caache", "c_che"));
     EXPECT_FALSE(matches("cche", "c_che"));
     EXPECT_TRUE(matches("nocache", "%_ache"));
-    EXPECT_TRUE(matches("abac", "%a_c"));
+    EXPECT_TRUE(matches("aabc", "%a_c"));
     EXPECT_FALSE(matches("cache", "c_ch"));
     EXPECT_TRUE(matches("", "%"));
     EXPECT_FALSE(matches("", "_"));
