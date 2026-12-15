@@ -118,15 +118,10 @@ public class RewriteToVectorPlanRule extends TransformationRule {
         }
 
         opts.setEnableUseANN(true);
-<<<<<<< HEAD
         String indexType = info.index.getProperties().get(VectorIndexParams.CommonIndexParamKey.INDEX_TYPE.name().toLowerCase());
         opts.setUseIVFPQ(VectorIndexParams.VectorIndexType.IVFPQ.name().equalsIgnoreCase(indexType));
-        opts.setLimitK(topNOp.getLimit());
-=======
-        opts.setRefineDistance(doRefine);
         // The TopN above still skips OFFSET rows, so each segment has to return LIMIT + OFFSET candidates.
         opts.setLimitK(topNOp.getLimit() + Math.max(0L, topNOp.getOffset()));
->>>>>>> 68ec08c ([BugFix] Skip MV rewrite for ANN queries and count OFFSET toward ANN candidates (#86696))
         opts.setResultOrder(info.isAscending);
         opts.setDistanceColumnName("__vector_" + info.outColumnRef.getName());
         opts.setQueryVector(info.vectorQuery);
