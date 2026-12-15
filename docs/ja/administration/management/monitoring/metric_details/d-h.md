@@ -465,15 +465,6 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 - ラベル: `fstype` (`cachefs`)
 - 説明: 共有データクラスタでクラウドネイティブテーブルのファイルを読み取る際の、データキャッシュの累積ミス数。1 回の読み取りは最大で 1 つのキャッシュブロックを対象とします。バイト数ベースのメトリクスについては `default_cache_miss_bytes` を参照してください。
 
-<<<<<<< HEAD
-=======
-## `gtid_timestamp_ahead_of_clock_ms`
-
-- 単位: ミリ秒
-- タイプ: 瞬間
-- ラベル: `is_leader`
-- 説明: Leader FE 上の gtid ジェネレーターの直近タイムスタンプがローカル壁時計よりどれだけ進んでいるか（`max(0, lastTimestamp - now)`）。正の値はジェネレーターがこの FE の時計より進んでいることを示します。フェイルオーバー直後は通常 `gtid_batch_window_ms` 以下で、壁時計が追いつくと `0` に戻ります。ウィンドウを大きく上回る値が長く続く場合、過去に発行したタイムスタンプがこの FE の時計より大幅に進んでおり、メタデータに永続化済みです。Leader FE のみが報告します（`is_leader="true"`）。まだ gtid を発行していない場合、および壁時計が追いついた場合は `0` です。
-
 ## `heap_actual_size_bytes`
 
 - 単位: バイト
@@ -494,7 +485,6 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
   - direct buffer や Metaspace など、Java ヒープ外のメモリは含まれません。
   - FE の起動後、Old 世代のガベージコレクションがまだ実行されていない場合は `0`、計算に必要な値を JVM が提供しない場合は `-1` です。
 
->>>>>>> a079c01 ([Enhancement] Add FE metrics for the heap after GC and for the memory of the process (#86895))
 ## `hive_write_bytes`
 
 - 単位: バイト
