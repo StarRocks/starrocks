@@ -36,6 +36,12 @@
 
 #include <bthread/sys_futex.h>
 
+#include <algorithm>
+#include <cmath>
+#include <functional>
+#include <type_traits>
+#include <utility>
+
 #include "base/hash/unaligned_access.h"
 #include "column/chunk_factory.h"
 #include "column/column_helper.h"
@@ -253,19 +259,63 @@ void ZoneMapIndexWriterImpl<LT>::_truncate_string_minmax_if_needed(ZoneMap<LT>* 
     }
 }
 
+// FLOAT and DOUBLE zone maps leave NaN out of the minimum and maximum: NaN compares false with every value, so
+// std::minmax_element and plain `<` / `>` would let one NaN hide the real minimum or maximum, and MIN and MAX skip
+// NaN as well. A zone whose non-null values are all NaN has NaN as its minimum and maximum until a non-NaN value
+// arrives. No FLOAT or DOUBLE filter prunes by zone map today: WHERE conjuncts on these columns are not pushed down
+// to storage, and the join runtime filters that are pushed down are evaluated row by row. If one ever prunes by
+// zone map, `!=` and NOT IN must not drop a zone whose minimum and maximum are both v, since it may still hold NaN
+// rows and NaN != v is true.
+
+// The positions of the minimum and the maximum of vals[0, count), count > 0. For FLOAT and DOUBLE they skip
+// NaN, and both point to a NaN when every value is NaN.
+template <typename T>
+static std::pair<const T*, const T*> zone_map_minmax_element(const T* vals, size_t count) {
+    if constexpr (std::is_floating_point_v<T>) {
+        const T* pmin = nullptr;
+        const T* pmax = nullptr;
+        for (const T* p = vals; p != vals + count; ++p) {
+            if (std::isnan(*p)) {
+                continue;
+            }
+            if (pmin == nullptr) {
+                pmin = pmax = p;
+            } else if (*p < *pmin) {
+                pmin = p;
+            } else if (*p > *pmax) {
+                pmax = p;
+            }
+        }
+        return pmin == nullptr ? std::make_pair(vals, vals) : std::make_pair(pmin, pmax);
+    } else {
+        return std::minmax_element(vals, vals + count);
+    }
+}
+
+// Whether `value` replaces `bound`, the minimum (cmp is std::less) or the maximum (std::greater) of a zone
+// that already has non-null values.
+template <typename T, typename Cmp>
+static bool zone_map_replaces(const T& value, const T& bound, Cmp cmp) {
+    if constexpr (std::is_floating_point_v<T>) {
+        return !std::isnan(value) && (std::isnan(bound) || cmp(value, bound));
+    } else {
+        return cmp(value, bound);
+    }
+}
+
 template <LogicalType type>
 void ZoneMapIndexWriterImpl<type>::add_values(const void* values, size_t count) {
     if (count > 0) {
         const auto* vals = reinterpret_cast<const CppType*>(values);
-        auto [pmin, pmax] = std::minmax_element(vals, vals + count);
+        auto [pmin, pmax] = zone_map_minmax_element(vals, count);
 
         if (_page_zone_map.has_not_null) {
-            if (unaligned_load<CppType>(pmin) < _page_zone_map.min_value.value) {
+            if (zone_map_replaces(unaligned_load<CppType>(pmin), _page_zone_map.min_value.value, std::less<>())) {
                 _page_zone_map.min_value.resize_container_for_fit(_type_info, pmin);
                 _type_info->direct_copy(&_page_zone_map.min_value.value, pmin);
                 _truncate_string_minmax_if_needed(&_page_zone_map);
             }
-            if (unaligned_load<CppType>(pmax) > _page_zone_map.max_value.value) {
+            if (zone_map_replaces(unaligned_load<CppType>(pmax), _page_zone_map.max_value.value, std::greater<>())) {
                 _page_zone_map.max_value.resize_container_for_fit(_type_info, pmax);
                 _type_info->direct_copy(&_page_zone_map.max_value.value, pmax);
                 _truncate_string_minmax_if_needed(&_page_zone_map);
@@ -287,12 +337,13 @@ Status ZoneMapIndexWriterImpl<type>::flush() {
     // Update segment zone map.
     if (_page_zone_map.has_not_null) {
         if (_segment_zone_map.has_not_null) {
-            if (_page_zone_map.min_value.value < _segment_zone_map.min_value.value) {
+            if (zone_map_replaces(_page_zone_map.min_value.value, _segment_zone_map.min_value.value, std::less<>())) {
                 _segment_zone_map.min_value.resize_container_for_fit(_type_info, &_page_zone_map.min_value.value);
                 _type_info->direct_copy(&_segment_zone_map.min_value.value, &_page_zone_map.min_value.value);
                 _truncate_string_minmax_if_needed(&_segment_zone_map);
             }
-            if (_page_zone_map.max_value.value > _segment_zone_map.max_value.value) {
+            if (zone_map_replaces(_page_zone_map.max_value.value, _segment_zone_map.max_value.value,
+                                  std::greater<>())) {
                 _segment_zone_map.max_value.resize_container_for_fit(_type_info, &_page_zone_map.max_value.value);
                 _type_info->direct_copy(&_segment_zone_map.max_value.value, &_page_zone_map.max_value.value);
                 _truncate_string_minmax_if_needed(&_segment_zone_map);

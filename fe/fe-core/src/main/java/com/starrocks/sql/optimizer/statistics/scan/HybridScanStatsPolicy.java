@@ -16,13 +16,12 @@ package com.starrocks.sql.optimizer.statistics.scan;
 
 import com.starrocks.catalog.Column;
 import com.starrocks.common.Pair;
+import com.starrocks.connector.statistics.PartitionAnalyzedRows;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -48,28 +47,38 @@ import java.util.Set;
  * A partition column predicate is either absorbed exactly by the metadata (an identity partition equality over the
  * planned files) or estimated by the per-partition ANALYZE rows of the analyze policy; the metadata row count of the
  * pruned partitions is never combined with a whole-table distribution of the column, which describes other rows.
+ * <p>
+ * A partition that the predicate keeps only in part (a few hours of a day partition) is estimated by the per-partition
+ * ANALYZE rows when they can answer the predicate: the metadata is then asked for an exact count only, which stops at
+ * the first partly kept partition. When they cannot (a bound they do not resolve, such as a sub-second timestamp),
+ * the metadata's estimate ({@link Statistics#getEstimatedConjuncts()}, the partly kept partitions interpolated over
+ * their range) is absorbed like an exact count instead of falling back to a whole-table selectivity.
  */
 public class HybridScanStatsPolicy implements ScanStatsPolicy {
-    private static final Logger LOG = LogManager.getLogger(HybridScanStatsPolicy.class);
-
-    private final ScanStatsPolicy fallback = new AnalyzeScanStatsPolicy();
+    private final AnalyzeScanStatsPolicy fallback = new AnalyzeScanStatsPolicy();
 
     @Override
-    public ScanStatsResult estimate(ScanStatsRequest request, ScanStatsSources sources) {
+    public ScanStatsResult estimate(ScanStatsRequest request, ScanStatsSources sources, boolean metadataBlocked) {
         // Only Iceberg reports a per-file row count; another format's metadata would be read and thrown away.
-        if (!request.table().isIcebergTable() || request.isIncrementalRead()
-                || sources.isMetadataStatisticsBlocked(request)
-                || (request.session().getSessionVariable().disableTableStatsFromMetadataForSingleTable()
-                && request.session().getSourceTablesCount() == 1)) {
-            return fallback.estimate(request, sources);
+        ScanStatsSwitches switches = ScanStatsSwitches.read(request, metadataBlocked);
+        if (!request.table().isIcebergTable() || switches.incrementalRead() || !switches.metadataAllowed()) {
+            return fallback.estimate(request, sources, switches);
         }
         Statistics analyzed = sources.analyzed(request);
         if (analyzed == null || analyzed.getColumnStatistics().values().stream().allMatch(ColumnStatistic::isUnknown)) {
-            return fallback.estimate(request, sources);
+            return fallback.estimate(request, sources, switches);
         }
-        // A partition count the check below would reject is not worth reading the manifests for.
-        Statistics metadata = ScanStatsPolicy.fileMetadata(request, sources,
-                applied -> !hasPartitionConjunctNotAbsorbed(request, applied, true));
+        PartitionSourceRanges ranges = new PartitionSourceRanges(request, sources);
+        PartitionRows partitionRows = new PartitionRows(request, sources, analyzed, ranges);
+        // A partition count the check below would reject is not worth reading the manifests for. An estimate for a
+        // partly kept partition is only wanted when the per-partition ANALYZE rows cannot estimate it. The bounds of the
+        // other conjuncts' columns over the counted files narrow the ANALYZE distribution to the counted rows.
+        ScanStatsRequest fileRequest = request.withPredicateColumnBounds();
+        Statistics metadata = new FileStatsCollectionRunner(fileRequest, switches,
+                sources.fileSourceBudgetMs(fileRequest))
+                .collect(() -> sources.fileMetadata(fileRequest),
+                        applied -> !hasPartitionConjunctNotAbsorbed(request, applied, true),
+                        partitionRows::cannotAnswer);
         if (metadata == null) {
             metadata = sources.connectorMetadata(request);
         }
@@ -79,42 +88,77 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
             // A row count of coarser units (whole manifests) cannot tell the partitions inside one unit apart, where
             // the per-partition ANALYZE rows can. Without a predicate it counts the whole snapshot, which is current
             // where the ANALYZE row count is as of its collection.
-            return fallback.estimate(request, sources);
+            return fallback.estimate(request, sources, switches);
         }
-        if (hasPartitionConjunctNotAbsorbed(request, metadata)) {
+        if (hasPartitionConjunctNotAbsorbed(request, metadata,
+                !metadata.getEstimatedConjuncts().isEmpty() && partitionRows.cannotAnswer())) {
             // The metadata only pruned by it (whole day partitions for an hour range or an IN list, the NULL partition
-            // for IS NULL, a bucket): its selectivity inside the kept partitions is for the per-partition ANALYZE rows
-            // to estimate, as the analyze policy does. The metadata row count with a whole-table distribution would
-            // apply it twice.
-            return fallback.estimate(request, sources);
-        }
-        Map<String, Pair<Double, Double>> ranges;
-        try {
-            ranges = sources.partitionSourceColumnRanges(request);
-        } catch (Exception e) {
-            LOG.warn("Failed to get partition source column ranges of {}.{}", request.catalogName(),
-                    request.table().getName(), e);
-            ranges = Map.of();
+            // for IS NULL, a bucket) or only interpolated it where the per-partition ANALYZE rows can estimate it:
+            // its selectivity inside the kept partitions is for those rows to estimate, as the analyze policy does.
+            // The metadata row count with a whole-table distribution would apply it twice.
+            return fallback.estimate(request, sources, switches);
         }
         List<String> decisions = new ArrayList<>();
-        decisions.add("table metadata row count with the ANALYZE value distribution");
+        decisions.add(metadata.getEstimatedConjuncts().isEmpty()
+                ? "table metadata row count with the ANALYZE value distribution"
+                : "table metadata row count, partly kept partitions interpolated, with the ANALYZE value distribution");
+        Map<String, Pair<Double, Double>> columnRanges = ranges.get();
         Statistics merged = ScanStatsCombiner.metadataWithAnalyzedDistribution(metadata, analyzed, request.columns(),
-                ranges);
+                columnRanges == null ? Map.of() : columnRanges);
         // Like other metadata statistics, the dump records them as planned: replay serves them back as they are.
         return new ScanStatsResult(merged, merged, false, decisions);
     }
 
-    // A partition source reports only conditions fully resolved by partition values, including aligned transforms.
-    // Legacy file statistics also report interpolated transform ranges as applied: accept only identity conditions
-    // from that path. A conjunct derived only to help pruning is never estimated, so it does not count.
-    static boolean hasPartitionConjunctNotAbsorbed(ScanStatsRequest request, Statistics metadata) {
-        return hasPartitionConjunctNotAbsorbed(request,
-                metadata.getAppliedConjuncts() == null ? List.of() : metadata.getAppliedConjuncts(),
+    // A partition-granular source reports exactly applied conditions (identity, aligned transforms) apart from those
+    // it interpolated (getEstimatedConjuncts), which are absorbed only when `absorbEstimated`. Legacy file statistics
+    // report interpolated transform ranges as applied without telling them apart: accept only identity conditions from
+    // that path. A conjunct derived only to help pruning is never estimated, so it does not count.
+    static boolean hasPartitionConjunctNotAbsorbed(ScanStatsRequest request, Statistics metadata,
+                                                   boolean absorbEstimated) {
+        List<ScalarOperator> applied = !metadata.hasReportedAppliedConjuncts() ? List.of()
+                : metadata.getAppliedConjuncts().stream()
+                .filter(conjunct -> absorbEstimated || !metadata.getEstimatedConjuncts().contains(conjunct)).toList();
+        return hasPartitionConjunctNotAbsorbed(request, applied,
                 metadata.getRowCountGranularity() == Statistics.RowCountGranularity.PARTITION);
     }
 
-    // A partition-granular count applies a transform conjunct exactly (it declines partial matches), so an applied
-    // conjunct on a transformed column counts as absorbed there too.
+    // Whether the per-partition ANALYZE rows can estimate every partition conjunct of the scan predicate they handle,
+    // asked at most once per scan. Rows that use only some partition columns (the others' summaries sampled) leave a
+    // partly kept partition of the other columns to the metadata's interpolation.
+    private static final class PartitionRows {
+        private final ScanStatsRequest request;
+        private final ScanStatsSources sources;
+        private final Statistics analyzed;
+        private final PartitionSourceRanges ranges;
+        private Boolean cannotAnswer;
+
+        PartitionRows(ScanStatsRequest request, ScanStatsSources sources, Statistics analyzed,
+                      PartitionSourceRanges ranges) {
+            this.request = request;
+            this.sources = sources;
+            this.analyzed = analyzed;
+            this.ranges = ranges;
+        }
+
+        boolean cannotAnswer() {
+            if (cannotAnswer == null) {
+                PartitionRowsEstimate estimate = request.predicate() == null ? null
+                        : CollectedFreshnessRule.apply(sources.analyzedPartitionRows(request, analyzed, ranges));
+                cannotAnswer = !PartitionRowsEstimate.answers(estimate) || !coversEveryHandledConjunct(request, estimate);
+            }
+            return cannotAnswer;
+        }
+
+        private static boolean coversEveryHandledConjunct(ScanStatsRequest request, PartitionRowsEstimate estimate) {
+            Set<String> partitionColumns = request.table().getPartitionColumnGranules().keySet();
+            return Utils.extractConjuncts(request.predicate()).stream()
+                    .filter(conjunct -> PartitionAnalyzedRows.isHandled(conjunct, partitionColumns))
+                    .allMatch(conjunct -> estimate.appliedConjuncts().stream().anyMatch(applied -> applied == conjunct));
+        }
+    }
+
+    // `applied`: the conjuncts applied exactly. A partition-granular count applies them exactly whatever the
+    // transform, so an applied conjunct on a transformed column counts as absorbed there too.
     static boolean hasPartitionConjunctNotAbsorbed(ScanStatsRequest request, List<ScalarOperator> applied,
                                                    boolean partitionGranular) {
         if (request.predicate() == null) {

@@ -70,6 +70,7 @@ import com.starrocks.connector.ConnectorPartitionTraits;
 import com.starrocks.lake.DataCacheInfo;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SqlModeHelper;
+import com.starrocks.qe.VariableMgr;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.StorageVolumeMgr;
@@ -196,6 +197,10 @@ public class PropertyAnalyzer {
     public static final String PROPERTIES_MUTABLE_BUCKET_NUM = "mutable_bucket_num";
 
     public static final String PROPERTIES_ENABLE_LOAD_PROFILE = "enable_load_profile";
+
+    // Shared-data only: record the table's loads, publishes and compactions in be_tablet_write_log even when
+    // the CN config enable_tablet_write_log is off.
+    public static final String PROPERTIES_ENABLE_TABLET_WRITE_LOG = "enable_tablet_write_log";
 
     public static final String PROPERTIES_BASE_COMPACTION_FORBIDDEN_TIME_RANGES = "base_compaction_forbidden_time_ranges";
 
@@ -2337,6 +2342,9 @@ public class PropertyAnalyzer {
                 for (Map.Entry<String, String> entry : properties.entrySet()) {
                     SystemVariable variable = getMVSystemVariable(properties, entry);
                     GlobalStateMgr.getCurrentState().getVariableMgr().checkSystemVariableExist(variable);
+                    if (!FeConstants.isReplayFromQueryDump) {
+                        checkMVSessionVariableApplies(variable);
+                    }
                     setListItems.add(variable);
                 }
                 SetStmtAnalyzer.analyze(new SetStmt(setListItems), null);
@@ -2406,6 +2414,18 @@ public class PropertyAnalyzer {
                 PropertyAnalyzer.PROPERTIES_MATERIALIZED_VIEW_SESSION_PREFIX.length());
         SystemVariable variable = new SystemVariable(varKey, new StringLiteral(entry.getValue()));
         return variable;
+    }
+
+    /** Rejects a {@code session.} property value that a refresh, applying it the same way, would skip. */
+    public static void checkMVSessionVariableApplies(SystemVariable variable) throws AnalysisException {
+        VariableMgr variableMgr = GlobalStateMgr.getCurrentState().getVariableMgr();
+        try {
+            variableMgr.setSystemVariable(variableMgr.newSessionVariable(), variable, true);
+        } catch (DdlException e) {
+            throw new AnalysisException(String.format("Invalid value '%s' for materialized view property '%s%s': %s",
+                    variable.getResolvedExpression().getStringValue(), PROPERTIES_MATERIALIZED_VIEW_SESSION_PREFIX,
+                    variable.getVariable(), e.getMessage()));
+        }
     }
 
     public static DataProperty analyzeMVDataProperty(MaterializedView materializedView,

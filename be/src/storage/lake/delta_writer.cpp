@@ -132,7 +132,7 @@ public:
                              BundleWritableFileContext* bundle_writable_file_context,
                              GlobalDictByNameMaps* global_dicts, bool is_multi_statements_txn, bool multi_node_write,
                              std::shared_ptr<const TabletSchema> tablet_schema, bool force_build_vector_index_inline,
-                             std::shared_ptr<FlatJsonConfig> flat_json_config)
+                             std::shared_ptr<FlatJsonConfig> flat_json_config, bool enable_tablet_write_log)
             : _tablet_manager(tablet_manager),
               _tablet_id(tablet_id),
               _txn_id(txn_id),
@@ -157,7 +157,8 @@ public:
               _is_multi_statements_txn(is_multi_statements_txn),
               _multi_node_write(multi_node_write),
               _force_build_vector_index_inline(force_build_vector_index_inline),
-              _flat_json_config(std::move(flat_json_config)) {}
+              _flat_json_config(std::move(flat_json_config)),
+              _enable_tablet_write_log(enable_tablet_write_log) {}
 
     ~DeltaWriterImpl() = default;
 
@@ -389,6 +390,9 @@ private:
     bool _force_build_vector_index_inline = false;
     // Table flat_json.* settings from the load request; forwarded to the tablet writer when set.
     std::shared_ptr<FlatJsonConfig> _flat_json_config;
+    // The table's enable_tablet_write_log property from the load request: record this write in
+    // be_tablet_write_log even when config::enable_tablet_write_log is off.
+    bool _enable_tablet_write_log = false;
 
     // Record the time when DeltaWriter is opened
     int64_t _begin_time_ms = 0;
@@ -1316,7 +1320,7 @@ StatusOr<TxnLogPtr> DeltaWriterImpl::finish_with_txnlog(DeltaWriterFinishMode mo
                                                                               NANOSECS_PER_USEC);
     VLOG(2) << "txn_log: " << txn_log->DebugString();
 
-    if (config::enable_tablet_write_log) {
+    if (config::enable_tablet_write_log || _enable_tablet_write_log) {
         int64_t finish_time = UnixMillis();
         int32_t sst_output_files = static_cast<int32_t>(_tablet_writer->ssts().size());
         int64_t sst_output_bytes = 0;
@@ -1671,7 +1675,7 @@ StatusOr<DeltaWriterBuilder::DeltaWriterPtr> DeltaWriterBuilder::build() {
             _db_id, _table_id, _immutable_tablet_size, _mem_tracker, _max_buffer_size, _schema_id, _partial_update_mode,
             _flexible_partial_update, _column_to_expr_value, _load_id, _profile, _bundle_writable_file_context,
             _global_dicts, _is_multi_statements_txn, _multi_node_write, _tablet_schema,
-            _force_build_vector_index_inline, _flat_json_config);
+            _force_build_vector_index_inline, _flat_json_config, _enable_tablet_write_log);
     return std::make_unique<DeltaWriter>(impl);
 }
 

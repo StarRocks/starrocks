@@ -291,12 +291,19 @@ public class Database extends MetaObject implements Writable {
                 }
                 ErrorReport.reportDdlException(ErrorCode.ERR_BAD_TABLE_ERROR, tableName);
             }
-            DropInfo info = new DropInfo(id, table.getId(), -1L, isForce);
+            // A temporary table cannot be recovered. Journal a force drop for lake tables so
+            // followers and checkpoint replay also unbind the volume and schedule cleanup.
+            boolean forceCleanup = isForce || table.isCloudNativeTable();
+            DropInfo info = new DropInfo(id, table.getId(), -1L, forceCleanup);
             GlobalStateMgr.getCurrentState().getEditLog().logDropTable(info, wal -> {
-                unprotectDropTemporaryTable(tableId, isForce, false);
+                unprotectDropTemporaryTable(tableId, forceCleanup, false);
             });
         } finally {
             locker.unLockDatabase(id, LockType.WRITE);
+        }
+
+        if (table.isCloudNativeTable()) {
+            table.delete(getId(), false);
         }
     }
 

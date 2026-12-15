@@ -28,6 +28,7 @@ import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.TimestampType;
 
+import java.util.List;
 import java.util.Map;
 
 /** Capabilities of the Paimon C++ writer, not of Paimon DDL in general. */
@@ -46,6 +47,64 @@ public final class PaimonWriteCapabilities {
             throw e;
         } catch (RuntimeException e) {
             throw new StarRocksConnectorException("Invalid or unsupported Paimon write configuration");
+        }
+    }
+
+    /**
+     * Validate row-level DELETE restrictions that do not apply to metadata-only truncation.
+     * Row-level DELETE round-trips matched rows through StarRocks DATETIME (microsecond, no zone offset),
+     * so primary keys or sequence.field columns using TIMESTAMP(p > 6) or TIMESTAMP_LTZ would produce
+     * lossy tombstones.
+     */
+    public static void validateRowLevelDelete(Table nativeTable) {
+        validateWrite(nativeTable);
+        FileStoreTable table = (FileStoreTable) nativeTable;
+        TableSchema schema = table.schema();
+        if (schema.primaryKeys().isEmpty()) {
+            throw new StarRocksConnectorException("Paimon DELETE requires a primary-key table");
+        }
+        Map<String, org.apache.paimon.types.DataField> fields = schema.nameToFieldMap();
+        for (String pk : schema.primaryKeys()) {
+            org.apache.paimon.types.DataField field = fields.get(pk);
+            if (field == null) {
+                throw new StarRocksConnectorException("Paimon primary-key column does not exist: %s", pk);
+            }
+            validateRowLevelDeleteKeyType("primary key", pk, field.type());
+        }
+        List<String> sequenceFields = new CoreOptions(table.options()).sequenceField();
+        for (String seqField : sequenceFields) {
+            org.apache.paimon.types.DataField field = fields.get(seqField);
+            if (field == null) {
+                throw new StarRocksConnectorException("Paimon sequence.field column does not exist: %s", seqField);
+            }
+            validateRowLevelDeleteKeyType("sequence.field", seqField, field.type());
+        }
+    }
+
+    private static void validateRowLevelDeleteKeyType(String role, String name, DataType type) {
+        switch (type.getTypeRoot()) {
+            case TIMESTAMP_WITHOUT_TIME_ZONE:
+                int precision = ((TimestampType) type).getPrecision();
+                if (precision > 6) {
+                    throw new StarRocksConnectorException(
+                            "Paimon row-level DELETE does not support %s column '%s' of type TIMESTAMP(%d)",
+                            role, name, precision);
+                }
+                break;
+            case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
+                throw new StarRocksConnectorException(
+                        "Paimon row-level DELETE does not support %s column '%s' of type TIMESTAMP_LTZ",
+                        role, name);
+            default:
+                break;
+        }
+        if (type instanceof ArrayType) {
+            validateRowLevelDeleteKeyType(role, name, ((ArrayType) type).getElementType());
+        } else if (type instanceof MapType) {
+            validateRowLevelDeleteKeyType(role, name, ((MapType) type).getKeyType());
+            validateRowLevelDeleteKeyType(role, name, ((MapType) type).getValueType());
+        } else if (type instanceof RowType) {
+            ((RowType) type).getFields().forEach(field -> validateRowLevelDeleteKeyType(role, name, field.type()));
         }
     }
 

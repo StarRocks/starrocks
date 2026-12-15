@@ -4,13 +4,7 @@
 -- partitions were dropped from the base Iceberg table in LOOSE and FORCE_MV modes.
 
 -- create iceberg catalog
-create external catalog mv_iceberg_${uuid0}
-properties
-(
-    "type" = "iceberg",
-    "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}"
-);
+function: create_catalog("mv_iceberg_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 
 set new_planner_optimize_timeout=10000;
 set enable_materialized_view_transparent_union_rewrite = true;

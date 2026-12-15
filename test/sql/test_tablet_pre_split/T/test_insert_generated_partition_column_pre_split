@@ -7,16 +7,25 @@
 -- As in test_static_insert_overwrite_pre_split, the sampled tier's tablet count follows the cluster's
 -- compute-node count, so only the widening is asserted, right after each load returns and before the
 -- background split/merge daemon (minutes cadence) could have split anything.
+--
+-- Pre-split skips a partition whose share of the input is smaller than twice the lesser of
+-- tablet_reshard_min_split_size and the pre-split target size, measured here by the source's stored
+-- size. The other columns compress to about 40 KB per partition, so src also carries pad, about 3 MB of
+-- incompressible md5 text per partition that no statement below reads, and the minimum is lowered to 64 KiB.
+[UC]function: original_pre_split_target_size=execute_sql("admin show frontend config like 'tablet_pre_split_target_size'", True)["result"][0][2]
+[UC]function: original_min_split_size=execute_sql("admin show frontend config like 'tablet_reshard_min_split_size'", True)["result"][0][2]
 admin set frontend config ("tablet_pre_split_target_size" = "1048576");
+admin set frontend config ("tablet_reshard_min_split_size" = "65536");
 
 create database db_${uuid0};
 use db_${uuid0};
 
-create table src (account_id bigint, activity_date datetime, tenant_id bigint) properties('replication_num' = '1');
+create table src (account_id bigint, activity_date datetime, tenant_id bigint, pad varchar(32)) properties('replication_num' = '1');
 insert into src
-select x, hours_add(days_add(cast('2025-11-01 00:00:00' as datetime), x % 60), x % 24), 1 + x % 2
+select x, hours_add(days_add(cast('2025-11-01 00:00:00' as datetime), x % 60), x % 24), 1 + x % 2,
+    md5(cast(x as varchar))
 from table(generate_series(1, 400000)) as g(x);
-insert into src values (400001, NULL, 1);
+insert into src values (400001, NULL, 1, NULL);
 select count(*), sum(account_id), count(activity_date) from src;
 
 set enable_range_distribution = true;
@@ -73,8 +82,14 @@ ORDER BY PARTITION_NAME;
 select tenant_id, activity_date_month, count(*), sum(account_id) from dst_overwrite
 group by tenant_id, activity_date_month order by tenant_id, activity_date_month;
 
-admin set frontend config ("tablet_pre_split_target_size" = "0");
 drop table dst_overwrite;
 drop table dst;
 drop table src;
 drop database db_${uuid0};
+
+-- CLEANUP restores the values captured at the top, so they come back even when an assertion above
+-- fails; otherwise the lowered sizes would leak into every later sequential case.
+CLEANUP {
+    admin set frontend config ("tablet_pre_split_target_size" = "${original_pre_split_target_size}");
+    admin set frontend config ("tablet_reshard_min_split_size" = "${original_min_split_size}");
+} END CLEANUP

@@ -17,6 +17,7 @@
 #include <fmt/core.h>
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <utility>
@@ -127,15 +128,64 @@ LevelBuilder::LevelBuilder(TypeDescriptor type_desc, ::parquet::schema::NodePtr 
           _use_legacy_decimal_encoding(use_legacy_decimal_encoding),
           _use_int96_timestamp_encoding(use_int96_timestamp_encoding) {}
 
+LevelBuilder::LevelBuilder(TypeDescriptor type_desc, ::parquet::schema::NodePtr root, cctz::time_zone ctz,
+                           bool use_legacy_decimal_encoding, bool use_int96_timestamp_encoding)
+        : _type_desc(std::move(type_desc)),
+          _root(std::move(root)),
+          _ctz(ctz),
+          _use_legacy_decimal_encoding(use_legacy_decimal_encoding),
+          _use_int96_timestamp_encoding(use_int96_timestamp_encoding) {}
+
+LevelBuilder::~LevelBuilder() = default;
+
 Status LevelBuilder::init() {
     if (!TimezoneUtils::find_cctz_time_zone(_timezone, _ctz)) {
-        return Status::InternalError(fmt::format("can not find cctz time zone {}", timezone));
+        return Status::InternalError(fmt::format("can not find cctz time zone {}", _timezone));
     }
     return Status::OK();
 }
 
+namespace {
+template <typename Vec>
+inline size_t vector_capacity_bytes(const Vec& v) {
+    return v.capacity() * sizeof(typename Vec::value_type);
+}
+
+template <typename Vec>
+inline void trim_if_oversized(Vec& v, size_t max_bytes) {
+    if (UNLIKELY(vector_capacity_bytes(v) > max_bytes)) {
+        Vec{}.swap(v);
+    }
+}
+} // namespace
+
+TzOffsetCache& LevelBuilder::_get_tz_offset_cache() {
+    if (UNLIKELY(_tz_offset_cache == nullptr)) {
+        _tz_offset_cache = std::make_unique<TzOffsetCache>();
+    }
+    return *_tz_offset_cache;
+}
+
+size_t LevelBuilder::retained_scratch_bytes() const {
+    return vector_capacity_bytes(_scratch_values) + vector_capacity_bytes(_scratch_flba) +
+           vector_capacity_bytes(_scratch_null_bitset) + vector_capacity_bytes(_leaf_def_levels) +
+           vector_capacity_bytes(_all_ones_def_levels) + vector_capacity_bytes(_scratch_day_seconds) +
+           vector_capacity_bytes(_scratch_tz_offsets) + (_tz_offset_cache != nullptr ? sizeof(TzOffsetCache) : 0);
+}
+
+void LevelBuilder::_trim_oversized_scratch_buffers() {
+    trim_if_oversized(_scratch_values, kMaxRetainedScratchBytesPerBuffer);
+    trim_if_oversized(_scratch_flba, kMaxRetainedScratchBytesPerBuffer);
+    trim_if_oversized(_scratch_null_bitset, kMaxRetainedScratchBytesPerBuffer);
+    trim_if_oversized(_leaf_def_levels, kMaxRetainedScratchBytesPerBuffer);
+    trim_if_oversized(_all_ones_def_levels, kMaxRetainedScratchBytesPerBuffer);
+    trim_if_oversized(_scratch_day_seconds, kMaxRetainedScratchBytesPerBuffer);
+    trim_if_oversized(_scratch_tz_offsets, kMaxRetainedScratchBytesPerBuffer);
+}
+
 Status LevelBuilder::write(const LevelBuilderContext& ctx, const ColumnPtr& col,
                            const CallbackFunction& write_leaf_callback) {
+    DeferOp trim_guard([this] { _trim_oversized_scratch_buffers(); });
     return _write_column_chunk(ctx, _type_desc, _root, col, write_leaf_callback);
 }
 
@@ -234,28 +284,27 @@ Status LevelBuilder::_write_column_chunk(const LevelBuilderContext& ctx, const T
 Status LevelBuilder::_write_boolean_column_chunk(const LevelBuilderContext& ctx, const TypeDescriptor& type_desc,
                                                  const ::parquet::schema::NodePtr& node, const ColumnPtr& col,
                                                  const CallbackFunction& write_leaf_callback) {
-    const auto* data_col = get_raw_data_column<TYPE_BOOLEAN>(col);
+    const auto* __restrict data_col = get_raw_data_column<TYPE_BOOLEAN>(col);
     const auto* null_col = get_raw_null_column(col);
+    const size_t col_size = col->size();
 
     // Use the rep_levels in the context from caller since node is primitive.
     auto& rep_levels = ctx._rep_levels;
-    auto def_levels = _make_def_levels(ctx, node, null_col, col->size());
-    auto null_bitset = _make_null_bitset(ctx, null_col, col->size());
+    int16_t* def_levels = _make_leaf_def_levels(ctx, node, null_col, col_size);
+    uint8_t* null_bitset = _make_leaf_null_bitset(ctx, null_col, col_size);
 
     // sizeof(bool) depends on implementation, thus we cast values to ensure correctness
-    auto values = new bool[col->size()];
-    DeferOp defer([&] { delete[] values; });
-
-    for (int i = 0; i < col->size(); i++) {
-        values[i] = static_cast<bool>(data_col[i]);
+    bool* __restrict values = _alloc_scratch_values<bool>(col_size);
+    for (size_t i = 0; i < col_size; i++) {
+        values[i] = (data_col[i] != 0);
     }
 
     write_leaf_callback(LevelBuilderResult{
             .num_levels = ctx._num_levels,
-            .def_levels = def_levels ? def_levels->data() : nullptr,
+            .def_levels = def_levels,
             .rep_levels = rep_levels ? rep_levels->data() : nullptr,
             .values = reinterpret_cast<uint8_t*>(values),
-            .null_bitset = null_bitset ? null_bitset->data() : nullptr,
+            .null_bitset = null_bitset,
     });
 
     return Status::OK();
@@ -265,13 +314,14 @@ template <LogicalType lt, ::parquet::Type::type pt>
 Status LevelBuilder::_write_int_column_chunk(const LevelBuilderContext& ctx, const TypeDescriptor& type_desc,
                                              const ::parquet::schema::NodePtr& node, const ColumnPtr& col,
                                              const CallbackFunction& write_leaf_callback) {
-    const auto* data_col = get_raw_data_column<lt>(col);
+    const auto* __restrict data_col = get_raw_data_column<lt>(col);
     const auto* null_col = get_raw_null_column(col);
+    const size_t col_size = col->size();
 
     // Use the rep_levels in the context from caller since node is primitive.
     auto& rep_levels = ctx._rep_levels;
-    auto def_levels = _make_def_levels(ctx, node, null_col, col->size());
-    auto null_bitset = _make_null_bitset(ctx, null_col, col->size());
+    int16_t* def_levels = _make_leaf_def_levels(ctx, node, null_col, col_size);
+    uint8_t* null_bitset = _make_leaf_null_bitset(ctx, null_col, col_size);
 
     using source_type = RunTimeCppType<lt>;
     using target_type = typename ::parquet::type_traits<pt>::value_type;
@@ -281,19 +331,17 @@ Status LevelBuilder::_write_int_column_chunk(const LevelBuilderContext& ctx, con
         // If leaf column has null entries, provide a bitset to denote not-null entries.
         write_leaf_callback(LevelBuilderResult{
                 .num_levels = ctx._num_levels,
-                .def_levels = def_levels ? def_levels->data() : nullptr,
+                .def_levels = def_levels,
                 .rep_levels = rep_levels ? rep_levels->data() : nullptr,
                 .values = const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(data_col)),
-                .null_bitset = null_bitset ? null_bitset->data() : nullptr,
+                .null_bitset = null_bitset,
         });
     } else {
-        // If two types are different, cast values
-        auto values = new target_type[col->size()];
-        DeferOp defer([&] { delete[] values; });
+        // If two types are different, cast values into reusable scratch storage.
+        target_type* __restrict values = _alloc_scratch_values<target_type>(col_size);
 
         // SIMD widening for the two common parquet-int cases; rle_simd takes int32
         // counts, so fall back to scalar when col_size doesn't fit.
-        const size_t col_size = col->size();
         if constexpr (std::is_same_v<source_type, int8_t> && std::is_same_v<target_type, int32_t>) {
             if (col_size <= static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
                 simd_widen_int8_to_int32(values, data_col, static_cast<int32_t>(col_size));
@@ -318,10 +366,10 @@ Status LevelBuilder::_write_int_column_chunk(const LevelBuilderContext& ctx, con
 
         write_leaf_callback(LevelBuilderResult{
                 .num_levels = ctx._num_levels,
-                .def_levels = def_levels ? def_levels->data() : nullptr,
+                .def_levels = def_levels,
                 .rep_levels = rep_levels ? rep_levels->data() : nullptr,
                 .values = reinterpret_cast<uint8_t*>(values),
-                .null_bitset = null_bitset ? null_bitset->data() : nullptr,
+                .null_bitset = null_bitset,
         });
     }
 
@@ -334,38 +382,43 @@ Status LevelBuilder::_write_decimal_to_flba_column_chunk(const LevelBuilderConte
                                                          const ::parquet::schema::NodePtr& node, const ColumnPtr& col,
                                                          const CallbackFunction& write_leaf_callback) {
     static_assert(lt_is_decimal<lt>);
-    const auto* data_col = get_raw_data_column<lt>(col);
+    const auto* __restrict data_col = get_raw_data_column<lt>(col);
     const auto* null_col = get_raw_null_column(col);
+    const size_t col_size = col->size();
 
     // Use the rep_levels in the context from caller since node is primitive.
     auto& rep_levels = ctx._rep_levels;
-    auto def_levels = _make_def_levels(ctx, node, null_col, col->size());
-    auto null_bitset = _make_null_bitset(ctx, null_col, col->size());
+    int16_t* def_levels = _make_leaf_def_levels(ctx, node, null_col, col_size);
+    uint8_t* null_bitset = _make_leaf_null_bitset(ctx, null_col, col_size);
 
     using cpp_type = RunTimeCppType<lt>;
-    auto values = new cpp_type[col->size()];
-    DeferOp defer([&] { delete[] values; });
+    cpp_type* __restrict values = _alloc_scratch_values<cpp_type>(col_size);
 
-    for (size_t i = 0; i < col->size(); i++) {
+    for (size_t i = 0; i < col_size; i++) {
         // unscaled number must be encoded as two's complement using big-endian byte order (the most significant byte
         // is the zeroth element). See https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#decimal
         values[i] = BitUtil::big_endian<cpp_type>(data_col[i]);
     }
 
-    auto flba_values = new ::parquet::FixedLenByteArray[col->size()];
-    DeferOp flba_defer([&] { delete[] flba_values; });
+    static_assert(sizeof(::parquet::FixedLenByteArray) == sizeof(uint64_t));
+    static_assert(alignof(::parquet::FixedLenByteArray) <= alignof(uint64_t));
+    const size_t min_flba_slots = std::max<size_t>(1, col_size);
+    if (UNLIKELY(_scratch_flba.size() < min_flba_slots)) {
+        _scratch_flba.resize(min_flba_slots);
+    }
+    auto* __restrict flba_values = reinterpret_cast<::parquet::FixedLenByteArray*>(_scratch_flba.data());
 
     size_t padding = sizeof(cpp_type) - ParquetUtils::decimal_precision_to_byte_count(type_desc.precision);
-    for (size_t i = 0; i < col->size(); i++) {
+    for (size_t i = 0; i < col_size; i++) {
         flba_values[i].ptr = reinterpret_cast<const uint8_t*>(values + i) + padding;
     }
 
     write_leaf_callback(LevelBuilderResult{
             .num_levels = ctx._num_levels,
-            .def_levels = def_levels ? def_levels->data() : nullptr,
+            .def_levels = def_levels,
             .rep_levels = rep_levels ? rep_levels->data() : nullptr,
             .values = reinterpret_cast<uint8_t*>(flba_values),
-            .null_bitset = null_bitset ? null_bitset->data() : nullptr,
+            .null_bitset = null_bitset,
     });
 
     return Status::OK();
@@ -374,29 +427,26 @@ Status LevelBuilder::_write_decimal_to_flba_column_chunk(const LevelBuilderConte
 Status LevelBuilder::_write_date_column_chunk(const LevelBuilderContext& ctx, const TypeDescriptor& type_desc,
                                               const ::parquet::schema::NodePtr& node, const ColumnPtr& col,
                                               const CallbackFunction& write_leaf_callback) {
-    const auto* data_col = get_raw_data_column<TYPE_DATE>(col);
+    const auto* __restrict data_col = get_raw_data_column<TYPE_DATE>(col);
     const auto* null_col = get_raw_null_column(col);
+    const size_t col_size = col->size();
 
     // Use the rep_levels in the context from caller since node is primitive.
     auto& rep_levels = ctx._rep_levels;
-    auto def_levels = _make_def_levels(ctx, node, null_col, col->size());
-    auto null_bitset = _make_null_bitset(ctx, null_col, col->size());
+    int16_t* def_levels = _make_leaf_def_levels(ctx, node, null_col, col_size);
+    uint8_t* null_bitset = _make_leaf_null_bitset(ctx, null_col, col_size);
 
-    auto unix_epoch_date = DateValue::create(1970, 1, 1); // base date to subtract
-
-    auto values = new int32_t[col->size()];
-    DeferOp defer([&] { delete[] values; });
-
-    for (size_t i = 0; i < col->size(); i++) {
-        values[i] = data_col[i]._julian - unix_epoch_date._julian;
+    int32_t* __restrict values = _alloc_scratch_values<int32_t>(col_size);
+    for (size_t i = 0; i < col_size; i++) {
+        values[i] = data_col[i]._julian - date::UNIX_EPOCH_JULIAN;
     }
 
     write_leaf_callback(LevelBuilderResult{
             .num_levels = ctx._num_levels,
-            .def_levels = def_levels ? def_levels->data() : nullptr,
+            .def_levels = def_levels,
             .rep_levels = rep_levels ? rep_levels->data() : nullptr,
             .values = reinterpret_cast<uint8_t*>(values),
-            .null_bitset = null_bitset ? null_bitset->data() : nullptr,
+            .null_bitset = null_bitset,
     });
 
     return Status::OK();
@@ -405,26 +455,26 @@ Status LevelBuilder::_write_date_column_chunk(const LevelBuilderContext& ctx, co
 Status LevelBuilder::_write_time_column_chunk(const LevelBuilderContext& ctx, const TypeDescriptor& type_desc,
                                               const ::parquet::schema::NodePtr& node, const ColumnPtr& col,
                                               const CallbackFunction& write_leaf_callback) {
-    const auto* data_col = get_raw_data_column<TYPE_TIME>(col);
+    const auto* __restrict data_col = get_raw_data_column<TYPE_TIME>(col);
     const auto* null_col = get_raw_null_column(col);
+    const size_t col_size = col->size();
 
     // Use the rep_levels in the context from caller since node is primitive.
     auto& rep_levels = ctx._rep_levels;
-    auto def_levels = _make_def_levels(ctx, node, null_col, col->size());
-    auto null_bitset = _make_null_bitset(ctx, null_col, col->size());
+    int16_t* def_levels = _make_leaf_def_levels(ctx, node, null_col, col_size);
+    uint8_t* null_bitset = _make_leaf_null_bitset(ctx, null_col, col_size);
 
-    auto values = new int64_t[col->size()];
-    DeferOp defer([&] { delete[] values; });
-    for (size_t i = 0; i < col->size(); i++) {
+    int64_t* __restrict values = _alloc_scratch_values<int64_t>(col_size);
+    for (size_t i = 0; i < col_size; i++) {
         values[i] = data_col[i] * 1000000;
     }
 
     write_leaf_callback(LevelBuilderResult{
             .num_levels = ctx._num_levels,
-            .def_levels = def_levels ? def_levels->data() : nullptr,
+            .def_levels = def_levels,
             .rep_levels = rep_levels ? rep_levels->data() : nullptr,
             .values = reinterpret_cast<uint8_t*>(values),
-            .null_bitset = null_bitset ? null_bitset->data() : nullptr,
+            .null_bitset = null_bitset,
     });
 
     return Status::OK();
@@ -434,28 +484,31 @@ template <bool use_int96_timestamp_encoding>
 Status LevelBuilder::_write_datetime_column_chunk(const LevelBuilderContext& ctx, const TypeDescriptor& type_desc,
                                                   const ::parquet::schema::NodePtr& node, const ColumnPtr& col,
                                                   const CallbackFunction& write_leaf_callback) {
-    const auto data_col = get_raw_data_column<TYPE_DATETIME>(col);
-    const auto null_col = get_raw_null_column(col);
+    const auto* __restrict data_col = get_raw_data_column<TYPE_DATETIME>(col);
+    const auto* null_col = get_raw_null_column(col);
+    const size_t col_size = col->size();
 
     // Use the rep_levels in the context from caller since node is primitive.
-    auto rep_levels = ctx._rep_levels;
-    auto def_levels = _make_def_levels(ctx, node, null_col, col->size());
-    auto null_bitset = _make_null_bitset(ctx, null_col, col->size());
+    auto& rep_levels = ctx._rep_levels;
+    int16_t* def_levels = _make_leaf_def_levels(ctx, node, null_col, col_size);
+    uint8_t* null_bitset = _make_leaf_null_bitset(ctx, null_col, col_size);
 
     using cpp_type = std::conditional_t<use_int96_timestamp_encoding, ::parquet::Int96, int64_t>;
-    auto values = new cpp_type[col->size()];
-    DeferOp defer([&] { delete[] values; });
+    cpp_type* __restrict values = _alloc_scratch_values<cpp_type>(col_size);
 
     // INT96 stores UTC: a value is shifted by the offset in force at 00:00 of its day read as UTC.
     // INT64 with isAdjustedToUTC=true stores UTC epoch microseconds converted from session local time;
     // INT64 with isAdjustedToUTC=false stores the wall clock as-is.
     if constexpr (use_int96_timestamp_encoding) {
         int64_t fixed_offset = 0;
-        std::vector<int64_t> offsets;
-        std::vector<int64_t> day_seconds(col->size());
+        bool use_per_row_offsets = false;
+        if (UNLIKELY(_scratch_day_seconds.size() < col_size)) {
+            _scratch_day_seconds.resize(col_size);
+        }
+        int64_t* __restrict day_seconds = _scratch_day_seconds.data();
         int64_t lo = std::numeric_limits<int64_t>::max();
         int64_t hi = std::numeric_limits<int64_t>::min();
-        for (size_t i = 0; i < col->size(); i++) {
+        for (size_t i = 0; i < col_size; i++) {
             if (null_col == nullptr || !null_col[i]) {
                 day_seconds[i] =
                         (static_cast<int64_t>(timestamp::to_julian(data_col[i]._timestamp)) - date::UNIX_EPOCH_JULIAN) *
@@ -464,14 +517,18 @@ Status LevelBuilder::_write_datetime_column_chunk(const LevelBuilderContext& ctx
                 hi = std::max(hi, day_seconds[i]);
             }
         }
-        TzOffsetCache offset_cache;
+        auto& offset_cache = _get_tz_offset_cache();
         if (lo <= hi && !offset_cache.uniform_offset_for_unix(lo, hi, _ctz, &fixed_offset)) {
-            offsets.resize(col->size());
-            offset_cache.offsets_for_unix(day_seconds.data(), null_col, col->size(), _ctz, offsets.data());
+            use_per_row_offsets = true;
+            if (UNLIKELY(_scratch_tz_offsets.size() < col_size)) {
+                _scratch_tz_offsets.resize(col_size);
+            }
+            offset_cache.offsets_for_unix(day_seconds, null_col, col_size, _ctz, _scratch_tz_offsets.data());
         }
-        for (size_t i = 0; i < col->size(); i++) {
+        const int64_t* __restrict tz_offsets = _scratch_tz_offsets.data();
+        for (size_t i = 0; i < col_size; i++) {
             Timestamp timestamp = data_col[i]._timestamp;
-            timestamp = timestamp::sub<TimeUnit::SECOND>(timestamp, offsets.empty() ? fixed_offset : offsets[i]);
+            timestamp = timestamp::sub<TimeUnit::SECOND>(timestamp, use_per_row_offsets ? tz_offsets[i] : fixed_offset);
             auto date = reinterpret_cast<int32_t*>(&values[i].value[2]);
             auto nanosecond = reinterpret_cast<int64_t*>(&values[i].value[0]);
             *date = timestamp::to_julian(timestamp);
@@ -484,8 +541,8 @@ Status LevelBuilder::_write_datetime_column_chunk(const LevelBuilderContext& ctx
                 std::static_pointer_cast<const ::parquet::TimestampLogicalType>(logical_type)->is_adjusted_to_utc() &&
                 (_ctz != cctz::utc_time_zone());
         if (convert_int64_to_utc) {
-            TzOffsetCache offset_cache;
-            for (size_t i = 0; i < col->size(); i++) {
+            auto& offset_cache = _get_tz_offset_cache();
+            for (size_t i = 0; i < col_size; i++) {
                 if (null_col != nullptr && null_col[i]) {
                     values[i] = 0;
                     continue;
@@ -497,7 +554,7 @@ Status LevelBuilder::_write_datetime_column_chunk(const LevelBuilderContext& ctx
                 values[i] = unix_second * USECS_PER_SEC + usec;
             }
         } else {
-            for (size_t i = 0; i < col->size(); i++) {
+            for (size_t i = 0; i < col_size; i++) {
                 Timestamp timestamp = data_col[i]._timestamp;
                 int64_t value = timestamp::to_julian(timestamp);
                 value *= USECS_PER_DAY;
@@ -510,10 +567,10 @@ Status LevelBuilder::_write_datetime_column_chunk(const LevelBuilderContext& ctx
 
     write_leaf_callback(LevelBuilderResult{
             .num_levels = ctx._num_levels,
-            .def_levels = def_levels ? def_levels->data() : nullptr,
+            .def_levels = def_levels,
             .rep_levels = rep_levels ? rep_levels->data() : nullptr,
             .values = reinterpret_cast<uint8_t*>(values),
-            .null_bitset = null_bitset ? null_bitset->data() : nullptr,
+            .null_bitset = null_bitset,
     });
 
     return Status::OK();
@@ -527,29 +584,30 @@ Status LevelBuilder::_write_byte_array_column_chunk(const LevelBuilderContext& c
     const auto* null_col = get_raw_null_column(col);
     const auto& vo = data_col->get_offset();
     auto vb = data_col->get_immutable_bytes();
+    const size_t col_size = col->size();
 
     // Use the rep_levels in the context from caller since node is primitive.
     auto& rep_levels = ctx._rep_levels;
-    auto def_levels = _make_def_levels(ctx, node, null_col, col->size());
-    auto null_bitset = _make_null_bitset(ctx, null_col, col->size());
+    int16_t* def_levels = _make_leaf_def_levels(ctx, node, null_col, col_size);
+    uint8_t* null_bitset = _make_leaf_null_bitset(ctx, null_col, col_size);
 
-    auto values = new ::parquet::ByteArray[col->size()];
-    DeferOp defer([&] { delete[] values; });
+    auto* __restrict values = _alloc_scratch_values<::parquet::ByteArray>(col_size);
 
     vo.visit_storage([&](const auto& offsets_buf) {
         const auto* __restrict offsets = offsets_buf.data();
-        for (size_t i = 0; i < col->size(); i++) {
+        const auto* __restrict base_ptr = reinterpret_cast<const uint8_t*>(vb.data());
+        for (size_t i = 0; i < col_size; i++) {
             values[i].len = static_cast<uint32_t>(offsets[i + 1] - offsets[i]);
-            values[i].ptr = reinterpret_cast<const uint8_t*>(vb.data() + offsets[i]);
+            values[i].ptr = base_ptr + offsets[i];
         }
     });
 
     write_leaf_callback(LevelBuilderResult{
             .num_levels = ctx._num_levels,
-            .def_levels = def_levels ? def_levels->data() : nullptr,
+            .def_levels = def_levels,
             .rep_levels = rep_levels ? rep_levels->data() : nullptr,
             .values = reinterpret_cast<uint8_t*>(values),
-            .null_bitset = null_bitset ? null_bitset->data() : nullptr,
+            .null_bitset = null_bitset,
     });
 
     return Status::OK();
@@ -760,18 +818,18 @@ Status LevelBuilder::_write_json_column_chunk(const LevelBuilderContext& ctx, co
                                               const CallbackFunction& write_leaf_callback) {
     const auto* data_col = down_cast<const JsonColumn*>(ColumnHelper::get_data_column(col.get()));
     const auto* null_col = get_raw_null_column(col);
+    const size_t col_size = col->size();
 
     // Use the rep_levels in the context from caller since node is primitive.
     auto& rep_levels = ctx._rep_levels;
-    auto def_levels = _make_def_levels(ctx, node, null_col, col->size());
-    auto null_bitset = _make_null_bitset(ctx, null_col, col->size());
+    int16_t* def_levels = _make_leaf_def_levels(ctx, node, null_col, col_size);
+    uint8_t* null_bitset = _make_leaf_null_bitset(ctx, null_col, col_size);
 
-    auto values = new ::parquet::ByteArray[col->size()];
-    DeferOp defer([&] { delete[] values; });
+    auto* __restrict values = _alloc_scratch_values<::parquet::ByteArray>(col_size);
 
     std::vector<std::string> datas;
-    datas.reserve(col->size());
-    for (size_t i = 0; i < col->size(); i++) {
+    datas.reserve(col_size);
+    for (size_t i = 0; i < col_size; i++) {
         auto json_value = data_col->get_object(i);
         datas.emplace_back(json_value->to_string_uncheck());
         const std::string& v = datas.back();
@@ -781,10 +839,10 @@ Status LevelBuilder::_write_json_column_chunk(const LevelBuilderContext& ctx, co
 
     write_leaf_callback(LevelBuilderResult{
             .num_levels = ctx._num_levels,
-            .def_levels = def_levels ? def_levels->data() : nullptr,
+            .def_levels = def_levels,
             .rep_levels = rep_levels ? rep_levels->data() : nullptr,
             .values = reinterpret_cast<uint8_t*>(values),
-            .null_bitset = null_bitset ? null_bitset->data() : nullptr,
+            .null_bitset = null_bitset,
     });
 
     return Status::OK();
@@ -823,15 +881,15 @@ Status LevelBuilder::_write_variant_column_chunk(const LevelBuilderContext& ctx,
     }
 
     auto write_binary_leaf = [&](const ::parquet::schema::NodePtr& child_node, bool write_metadata) -> Status {
-        auto child_def_levels = _make_def_levels(derived_ctx, child_node, null_col, col->size());
-        auto null_bitset = _make_null_bitset(derived_ctx, null_col, col->size());
+        const size_t col_size = col->size();
+        int16_t* child_def_levels = _make_leaf_def_levels(derived_ctx, child_node, null_col, col_size);
+        uint8_t* null_bitset = _make_leaf_null_bitset(derived_ctx, null_col, col_size);
 
-        auto values = new ::parquet::ByteArray[col->size()];
-        DeferOp defer([&] { delete[] values; });
+        auto* __restrict values = _alloc_scratch_values<::parquet::ByteArray>(col_size);
         std::vector<std::string> datas;
-        datas.reserve(col->size());
+        datas.reserve(col_size);
 
-        for (size_t i = 0; i < col->size(); ++i) {
+        for (size_t i = 0; i < col_size; ++i) {
             VariantRowValue variant_buffer;
             const VariantRowValue* variant = variant_col->get_row_value(i, &variant_buffer);
 
@@ -848,10 +906,10 @@ Status LevelBuilder::_write_variant_column_chunk(const LevelBuilderContext& ctx,
 
         write_leaf_callback(LevelBuilderResult{
                 .num_levels = derived_ctx._num_levels,
-                .def_levels = child_def_levels ? child_def_levels->data() : nullptr,
+                .def_levels = child_def_levels,
                 .rep_levels = derived_ctx._rep_levels ? derived_ctx._rep_levels->data() : nullptr,
                 .values = reinterpret_cast<uint8_t*>(values),
-                .null_bitset = null_bitset ? null_bitset->data() : nullptr,
+                .null_bitset = null_bitset,
         });
         return Status::OK();
     };
@@ -861,16 +919,20 @@ Status LevelBuilder::_write_variant_column_chunk(const LevelBuilderContext& ctx,
     return Status::OK();
 }
 
-// Bit-pack null column into an LSB-first bitmap. Note the 0/1 values are flipped.
-std::shared_ptr<std::vector<uint8_t>> LevelBuilder::_make_null_bitset(const LevelBuilderContext& ctx,
-                                                                      const uint8_t* nulls,
-                                                                      const size_t col_size) const {
+// Bit-pack null column into an LSB-first bitmap into reusable scratch storage. Note the 0/1 values are flipped.
+uint8_t* LevelBuilder::_make_leaf_null_bitset(const LevelBuilderContext& ctx, const uint8_t* nulls,
+                                              const size_t col_size) {
+    const size_t num_bytes = (col_size + 7) / 8;
+    const size_t alloc_bytes = std::max<size_t>(1, num_bytes);
     if (ctx._repeated_ancestor_def_level == ctx._max_def_level) {
         if (nulls == nullptr) {
             return nullptr;
         }
 
-        auto bitset = std::make_shared<std::vector<uint8_t>>((col_size + 7) / 8);
+        if (UNLIKELY(_scratch_null_bitset.size() < alloc_bytes)) {
+            _scratch_null_bitset.resize(alloc_bytes);
+        }
+        uint8_t* __restrict bitset = _scratch_null_bitset.data();
 #ifdef __AVX2__
         {
             const __m256i zero_vec = _mm256_setzero_si256();
@@ -882,10 +944,13 @@ std::shared_ptr<std::vector<uint8_t>> LevelBuilder::_make_null_bitset(const Leve
                 __m256i nulls_vec = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(nulls + i));
                 __m256i not_null = _mm256_cmpeq_epi8(nulls_vec, zero_vec);
                 uint32_t mask = _mm256_movemask_epi8(not_null);
-                std::memcpy(bitset->data() + (i >> 3), &mask, sizeof(mask));
+                std::memcpy(bitset + (i >> 3), &mask, sizeof(mask));
             }
-            for (; i < col_size; i++) {
-                (*bitset)[i >> 3] |= (1 - nulls[i]) << (i & 0b111);
+            if (i < col_size) {
+                std::memset(bitset + (i >> 3), 0, num_bytes - (i >> 3));
+                for (; i < col_size; i++) {
+                    bitset[i >> 3] |= (1 - nulls[i]) << (i & 0b111);
+                }
             }
         }
 #elif defined(__ARM_NEON) && defined(__aarch64__)
@@ -902,35 +967,129 @@ std::shared_ptr<std::vector<uint8_t>> LevelBuilder::_make_null_bitset(const Leve
                 uint8x8_t sum1 = vpadd_u8(masked, masked);
                 uint8x8_t sum2 = vpadd_u8(sum1, sum1);
                 uint8x8_t sum3 = vpadd_u8(sum2, sum2);
-                (*bitset)[i >> 3] = vget_lane_u8(sum3, 0);
+                bitset[i >> 3] = vget_lane_u8(sum3, 0);
             }
-            for (; i < col_size; i++) {
-                (*bitset)[i >> 3] |= (1 - nulls[i]) << (i & 0b111);
+            if (i < col_size) {
+                bitset[i >> 3] = 0;
+                for (; i < col_size; i++) {
+                    bitset[i >> 3] |= (1 - nulls[i]) << (i & 0b111);
+                }
             }
         }
 #else
+        if (num_bytes > 0) {
+            std::memset(bitset, 0, num_bytes);
+        }
         for (size_t i = 0; i < col_size; i++) {
-            (*bitset)[i >> 3] |= (1 - nulls[i]) << (i & 0b111);
+            bitset[i >> 3] |= (1 - nulls[i]) << (i & 0b111);
         }
 #endif
         return bitset;
     }
 
     // slow path
-    auto bitset = std::make_shared<std::vector<uint8_t>>((col_size + 7) / 8);
+    if (UNLIKELY(_scratch_null_bitset.size() < alloc_bytes)) {
+        _scratch_null_bitset.resize(alloc_bytes);
+    }
+    uint8_t* __restrict bitset = _scratch_null_bitset.data();
+    std::memset(bitset, 0, alloc_bytes);
     size_t col_offset = 0;
-    for (size_t i = 0; i < ctx._num_levels; i++) {
+    for (size_t i = 0; i < static_cast<size_t>(ctx._num_levels); i++) {
         int16_t level = ctx._def_levels ? (*ctx._def_levels)[i] : 0;
         if (level < ctx._repeated_ancestor_def_level) {
             continue;
         }
         uint8_t is_null = nulls != nullptr ? nulls[col_offset] : 0;
         is_null |= (level < ctx._max_def_level); // undefined but having a slot in leaf column
-        (*bitset)[col_offset >> 3] |= (1 - is_null) << (col_offset & 0b111);
+        bitset[col_offset >> 3] |= (1 - is_null) << (col_offset & 0b111);
         col_offset++;
     }
     DCHECK(col_size == col_offset);
     return bitset;
+}
+
+int16_t* LevelBuilder::_make_leaf_def_levels(const LevelBuilderContext& ctx, const ::parquet::schema::NodePtr& node,
+                                             const uint8_t* nulls, const size_t col_size) {
+    DCHECK(!node->is_repeated());
+    if (node->is_required()) {
+        return ctx._def_levels ? ctx._def_levels->data() : nullptr;
+    }
+
+    const size_t num_levels = static_cast<size_t>(ctx._num_levels);
+    const size_t alloc_levels = std::max<size_t>(1, num_levels);
+    if (ctx._max_def_level == 0) {
+        if (nulls == nullptr) {
+            if (UNLIKELY(_all_ones_def_levels.size() < alloc_levels)) {
+                _all_ones_def_levels.resize(alloc_levels, 1);
+            }
+            return _all_ones_def_levels.data();
+        }
+
+        DCHECK(ctx._max_rep_level == 0);
+        if (UNLIKELY(_leaf_def_levels.size() < alloc_levels)) {
+            _leaf_def_levels.resize(alloc_levels);
+        }
+        int16_t* __restrict dst = _leaf_def_levels.data();
+        size_t i = 0;
+#ifdef __AVX2__
+        const __m256i ones_8 = _mm256_set1_epi8(1);
+        for (; i + 32 <= num_levels; i += 32) {
+            __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(nulls + i));
+            __m256i diff = _mm256_sub_epi8(ones_8, v);
+            __m128i lo8 = _mm256_castsi256_si128(diff);
+            __m128i hi8 = _mm256_extracti128_si256(diff, 1);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm256_cvtepi8_epi16(lo8));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 16), _mm256_cvtepi8_epi16(hi8));
+        }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+        const int8x16_t ones_8 = vdupq_n_s8(1);
+        for (; i + 16 <= num_levels; i += 16) {
+            int8x16_t v = vreinterpretq_s8_u8(vld1q_u8(nulls + i));
+            int8x16_t diff = vsubq_s8(ones_8, v);
+            vst1q_s16(dst + i, vmovl_s8(vget_low_s8(diff)));
+            vst1q_s16(dst + i + 8, vmovl_s8(vget_high_s8(diff)));
+        }
+#endif
+        for (; i < num_levels; i++) {
+            dst[i] = static_cast<int16_t>(1 - nulls[i]);
+        }
+        return dst;
+    }
+
+    DCHECK(ctx._def_levels != nullptr);
+    if (UNLIKELY(_leaf_def_levels.size() < alloc_levels)) {
+        _leaf_def_levels.resize(alloc_levels);
+    }
+    const int16_t* __restrict src = ctx._def_levels->data();
+    int16_t* __restrict dst = _leaf_def_levels.data();
+
+    size_t col_offset = 0;
+    size_t level_offset = 0;
+    if (nulls != nullptr) {
+        while (level_offset < num_levels && col_offset < col_size) {
+            int16_t level = src[level_offset];
+            uint8_t defined = (level == ctx._max_def_level);
+            uint8_t not_null = defined & (1 - nulls[col_offset]);
+            level += not_null;
+            dst[level_offset] = level;
+            col_offset += (level >= ctx._repeated_ancestor_def_level);
+            level_offset++;
+        }
+    } else {
+        while (level_offset < num_levels && col_offset < col_size) {
+            int16_t level = src[level_offset];
+            uint8_t defined = (level == ctx._max_def_level);
+            level += defined;
+            dst[level_offset] = level;
+            col_offset += (level >= ctx._repeated_ancestor_def_level);
+            level_offset++;
+        }
+    }
+    if (level_offset < num_levels) {
+        std::memcpy(dst + level_offset, src + level_offset, (num_levels - level_offset) * sizeof(int16_t));
+    }
+    DCHECK(col_offset == col_size);
+    return dst;
 }
 
 // Make definition levels in terms of repetition and nullity.

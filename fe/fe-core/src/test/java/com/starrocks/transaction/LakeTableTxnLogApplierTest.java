@@ -30,6 +30,9 @@ import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.lake.LakeTable;
 import com.starrocks.lake.LakeTablet;
 import com.starrocks.lake.compaction.CompactionTxnCommitAttachment;
+import com.starrocks.lake.compaction.PartitionIdentifier;
+import com.starrocks.lake.compaction.PartitionStatistics;
+import com.starrocks.lake.compaction.Quantiles;
 import com.starrocks.proto.TabletStatPB;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.optimizer.statistics.IDictManager;
@@ -124,6 +127,65 @@ public class LakeTableTxnLogApplierTest extends LakeTableTestHelper {
         Assertions.assertEquals(partitionCommitInfo.getVersionTime(),
                 table.getPartition(partitionId).getDefaultPhysicalPartition()
                         .getVisibleVersionTime());
+    }
+
+    @Test
+    public void testApplyVisibleLogReleasesCompactionScore() {
+        for (boolean compaction : new boolean[] {false, true}) {
+            LakeTable table = buildLakeTable();
+            TransactionState state = compaction ? newCompactionTransactionState() : newTransactionState();
+            state.setTransactionStatus(TransactionStatus.VISIBLE);
+            Quantiles score = new Quantiles(1.0, 2.0, 3.0);
+            PartitionCommitInfo partitionCommitInfo = new PartitionCommitInfo(physicalPartitionId, 2, 200);
+            partitionCommitInfo.setCompactionScore(score);
+            TableCommitInfo tableCommitInfo = new TableCommitInfo(tableId);
+            tableCommitInfo.addPartitionCommitInfo(partitionCommitInfo);
+
+            new LakeTableTxnLogApplier(table).applyVisibleLog(state, tableCommitInfo, /*unused*/null);
+
+            // CompactionMgr has taken the score over, and the transaction does not hold it any longer.
+            Assertions.assertSame(score, compactionScoreInCompactionMgr());
+            Assertions.assertNull(partitionCommitInfo.getCompactionScore());
+        }
+    }
+
+    @Test
+    public void testApplyVisibleLogBatchReleasesCompactionScore() {
+        LakeTable table = buildLakeTable();
+        List<PartitionCommitInfo> partitionCommitInfos = Lists.newArrayList();
+        List<TransactionState> states = Lists.newArrayList();
+        for (long version = 2; version <= 4; version++) {
+            TransactionState state = newTransactionState();
+            state.setTransactionStatus(TransactionStatus.VISIBLE);
+            PartitionCommitInfo partitionCommitInfo = new PartitionCommitInfo(physicalPartitionId, version, 200 + version);
+            partitionCommitInfo.setCompactionScore(new Quantiles(version, version, version));
+            partitionCommitInfos.add(partitionCommitInfo);
+            TableCommitInfo tableCommitInfo = new TableCommitInfo(tableId);
+            tableCommitInfo.addPartitionCommitInfo(partitionCommitInfo);
+            state.putIdToTableCommitInfo(tableId, tableCommitInfo);
+            states.add(state);
+        }
+        Quantiles lastScore = partitionCommitInfos.get(2).getCompactionScore();
+
+        new LakeTableTxnLogApplier(table).applyVisibleLogBatch(new TransactionStateBatch(states), /*unused*/null);
+
+        // The batch publishes the version from its last commit info once every transaction is applied, which
+        // has to keep working after the scores are released.
+        Assertions.assertEquals(4, table.getPartition(partitionId).getDefaultPhysicalPartition().getVisibleVersion());
+        Assertions.assertSame(lastScore, compactionScoreInCompactionMgr());
+        for (PartitionCommitInfo partitionCommitInfo : partitionCommitInfos) {
+            Assertions.assertNull(partitionCommitInfo.getCompactionScore());
+        }
+    }
+
+    private Quantiles compactionScoreInCompactionMgr() {
+        PartitionIdentifier identifier = new PartitionIdentifier(dbId, tableId, physicalPartitionId);
+        for (PartitionStatistics statistics : GlobalStateMgr.getCurrentState().getCompactionMgr().getAllStatistics()) {
+            if (statistics.getPartition().equals(identifier)) {
+                return statistics.getCompactionScore();
+            }
+        }
+        return null;
     }
 
     @Test

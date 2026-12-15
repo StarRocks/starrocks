@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // Compare FIRST_VALUE/LAST_VALUE IGNORE NULLS input retention using the real Analytor,
-// with pipeline_analytic_enable_ignore_nulls_streaming disabled (legacy) and enabled.
+// with pipeline_analytic_enable_streaming_process disabled (legacy) and enabled.
 // Like analytor_lead_lag_bench, use one partition of ~1M nullable INT rows, 4096-row
 // input chunks, four-chunk eviction batches, and drain output after each input chunk.
 //
@@ -122,18 +122,15 @@ ColumnPtr make_value_column(Pattern pattern, int64_t begin, int64_t count) {
 
 void BM_FirstLastValueIgnoreNulls(benchmark::State& bstate, Fn fn, Pattern pattern, Frame frame, bool streaming) {
     const auto old_streaming = config::pipeline_analytic_enable_streaming_process;
-    const auto old_ignore_nulls_streaming = config::pipeline_analytic_enable_ignore_nulls_streaming;
     const auto old_removable_chunks = config::pipeline_analytic_removable_chunk_num;
     DeferOp restore_config([&] {
         config::pipeline_analytic_enable_streaming_process = old_streaming;
-        config::pipeline_analytic_enable_ignore_nulls_streaming = old_ignore_nulls_streaming;
         config::pipeline_analytic_removable_chunk_num = old_removable_chunks;
     });
 
     for (auto _ : bstate) {
         bstate.PauseTiming();
-        config::pipeline_analytic_enable_streaming_process = true;
-        config::pipeline_analytic_enable_ignore_nulls_streaming = streaming;
+        config::pipeline_analytic_enable_streaming_process = streaming;
         config::pipeline_analytic_removable_chunk_num = 4;
 
         ObjectPool pool;

@@ -27,6 +27,7 @@ import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.LiteralExprFactory;
 import com.starrocks.sql.ast.expression.NullLiteral;
 import com.starrocks.sql.ast.expression.StringLiteral;
+import com.starrocks.sql.ast.expression.VarBinaryLiteral;
 import com.starrocks.type.BooleanType;
 import com.starrocks.type.CharType;
 import com.starrocks.type.DateType;
@@ -34,6 +35,8 @@ import com.starrocks.type.DecimalType;
 import com.starrocks.type.FloatType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.NullType;
+import com.starrocks.type.PrimitiveType;
+import com.starrocks.type.ScalarType;
 import com.starrocks.type.Type;
 import com.starrocks.type.VarcharType;
 import org.junit.jupiter.api.Assertions;
@@ -41,6 +44,8 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigInteger;
+import java.util.HashSet;
+import java.util.List;
 import java.util.TimeZone;
 
 public class LiteralExprTest {
@@ -144,6 +149,22 @@ public class LiteralExprTest {
         LiteralExpr expr = LiteralExprFactory.createDefault(type);
         Assertions.assertTrue(expr instanceof DateLiteral);
         Assertions.assertEquals("1970-01-01 00:00:00", ((DateLiteral) expr).getStringValue());
+    }
+
+    @Test
+    public void testVarBinaryLiteralEqualsAndHashByBytes() {
+        // Literals parsed separately hold separate arrays; equal bytes must give equal hash codes
+        VarBinaryLiteral a = new VarBinaryLiteral(new byte[] {0x01, (byte) 0xAB});
+        VarBinaryLiteral b = new VarBinaryLiteral(new byte[] {0x01, (byte) 0xAB});
+        VarBinaryLiteral c = new VarBinaryLiteral(new byte[] {0x01});
+        Assertions.assertEquals(a, b);
+        Assertions.assertEquals(a.hashCode(), b.hashCode());
+        Assertions.assertEquals(1, new HashSet<>(List.of(a, b)).size());
+        Assertions.assertNotEquals(a, c);
+        // equality ignores the type, so the hash must too
+        b.setType(new ScalarType(PrimitiveType.BINARY));
+        Assertions.assertEquals(a, b);
+        Assertions.assertEquals(a.hashCode(), b.hashCode());
     }
 
 }

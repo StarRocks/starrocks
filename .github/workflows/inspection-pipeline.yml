@@ -386,6 +386,55 @@ jobs:
           rm -f ${{ steps.run_build.outputs.RES_LOG }}
           rm -rf ${{ github.workspace }}
 
+  # CI builds BE only with shared-data (--use-staros), while build.sh defaults to without it,
+  # so code that compiles only with shared-data slips through every check. This compiles BE
+  # the default way and posts to Slack when it does not compile. It uploads no package and
+  # no other job needs it. The rest of the inspection failing is routine; this failing is not.
+  build-without-shared-data:
+    runs-on: [self-hosted, normal]
+    name: BUILD BE (without shared-data)
+    needs:
+      - info
+    if: github.event_name == 'schedule' || inputs.IS_REBUILD
+    env:
+      BRANCH: ${{ needs.info.outputs.BRANCH }}
+      PR_NUMBER: ${{ needs.info.outputs.PR_NUMBER }}
+    steps:
+      - name: CLEAN
+        run: |
+          git -C ${{ github.workspace }} clean -ffdxq 2>/dev/null || { rm -rf ${{ github.workspace }}; mkdir -p ${{ github.workspace }}; }
+
+      - name: UPDATE ECI & BUILD BE WITHOUT SHARED-DATA
+        id: run_build
+        shell: bash
+        timeout-minutes: 90
+        run: |
+          rm -rf ./ci-tool && cp -rf /var/lib/ci-tool ./ci-tool && cd ci-tool && (git pull || true) && source lib/init.sh
+          ./bin/elastic-build.sh --repository ${{ github.repository }} --branch "${BRANCH}" --pr "${PR_NUMBER}" \
+            --build Release --linuxdistro ubuntu --be --without-shared-data
+
+      - name: Notify compile failure
+        if: failure() && steps.run_build.outcome == 'failure'
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+        run: |
+          python3 ./ci-tool/lib/notify_build_failure.py --title "BE build without shared-data" \
+            --repo ${{ github.repository }} --branch "${BRANCH}" --commit "${PR_NUMBER}" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --res-file "${{ steps.run_build.outputs.RES_FILE }}" --log-file "${{ steps.run_build.outputs.RES_LOG }}"
+
+      - name: clean ECI
+        if: always() && steps.run_build.outputs.ECI_ID != ''
+        run: |
+          eci rm ${{ steps.run_build.outputs.ECI_ID }}
+
+      - name: Clean ENV
+        if: always()
+        run: |
+          rm -f ${{ steps.run_build.outputs.RES_FILE }}
+          rm -f ${{ steps.run_build.outputs.RES_LOG }}
+          git -C ${{ github.workspace }} clean -ffdxq 2>/dev/null || rm -rf ${{ github.workspace }}/*
+
   test_filter:
     runs-on: [self-hosted, normal]
     name: FILTER

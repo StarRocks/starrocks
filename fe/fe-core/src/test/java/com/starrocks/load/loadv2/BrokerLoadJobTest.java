@@ -62,6 +62,7 @@ import com.starrocks.persist.NextIdLog;
 import com.starrocks.persist.WALApplier;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.LeaderLease;
 import com.starrocks.server.LocalMetastore;
 import com.starrocks.sql.ast.AlterLoadStmt;
 import com.starrocks.sql.ast.BrokerDesc;
@@ -785,6 +786,7 @@ public class BrokerLoadJobTest {
         Deencapsulation.setField(brokerLoadJob, "label", "profile-carry-through");
         Map<Long, LoadTask> idToTasks = Deencapsulation.getField(brokerLoadJob, "idToTasks");
         idToTasks.put(1L, pendingTask);
+        holdLeaderLease(() -> true);
 
         Deencapsulation.invoke(brokerLoadJob, "createLoadingTask", db, attachment);
 
@@ -1667,6 +1669,8 @@ public class BrokerLoadJobTest {
 
     /** Points in an attempt at which a test can step in, for example to retry the job there. */
     private static final class AttemptHooks {
+        // This FE leads under ATTEMPT_LEASE until a test revokes it.
+        boolean leaderLeaseValid = true;
         Runnable onPreSplit = () -> { };
         AttemptStep onPrepareLoadingTask = () -> { };
         Runnable onSubmitLoadingTask = () -> { };
@@ -1680,6 +1684,7 @@ public class BrokerLoadJobTest {
     private static BrokerLoadJob newJobOfOneTable(GlobalTransactionMgr globalTransactionMgr, Database db,
                                                   OlapTable table, AttemptHooks hooks) throws Exception {
         GlobalStateMgr.getCurrentState().setEditLog(new EditLog(new ArrayBlockingQueue<>(100)));
+        holdLeaderLease(() -> hooks.leaderLeaseValid);
         new MockUp<EditLog>() {
             @Mock
             public void logSaveNextId(long nextId, WALApplier walApplier) {
@@ -1758,6 +1763,23 @@ public class BrokerLoadJobTest {
         return job;
     }
 
+    private static final LeaderLease ATTEMPT_LEASE = new LeaderLease(1L, 1L);
+
+    /** This FE holds the leader lease ATTEMPT_LEASE while {@code valid} answers true. */
+    private static void holdLeaderLease(BooleanSupplier valid) {
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public LeaderLease captureLeaderLease() {
+                return valid.getAsBoolean() ? ATTEMPT_LEASE : LeaderLease.INVALID;
+            }
+
+            @Mock
+            public boolean isLeaderLeaseValid(LeaderLease lease) {
+                return valid.getAsBoolean() && ATTEMPT_LEASE.equals(lease);
+            }
+        };
+    }
+
     /** The job runs a new attempt that has only its pending task: nothing of a replaced attempt leaked into it. */
     private static void assertOnlyNewPendingAttempt(BrokerLoadJob job, long replacedPendingTaskId) {
         Assertions.assertEquals(JobState.PENDING, job.getState());
@@ -1805,6 +1827,33 @@ public class BrokerLoadJobTest {
 
         assertOnlyNewPendingAttempt(job, replacedPendingTaskId);
         Assertions.assertTrue(hooks.submittedLoadingTaskIds.isEmpty());
+    }
+
+    @Test
+    public void testLeaderLeaseLostDuringPreSplitBeginsNoTransaction(@Mocked GlobalTransactionMgr globalTransactionMgr,
+                                                                    @Mocked Locker locker,
+                                                                    @Injectable Database db,
+                                                                    @Injectable OlapTable table) throws Exception {
+        // This FE loses its leader lease while the pre-split hook waits, and the wait returns at once. The
+        // attempt must stop there: it may neither begin a transaction nor send loading tasks to the compute nodes.
+        // The job stays PENDING, the state the next leader runs again.
+        AttemptHooks hooks = new AttemptHooks();
+        BrokerLoadJob job = newJobOfOneTable(globalTransactionMgr, db, table, hooks);
+        hooks.onPreSplit = () -> hooks.leaderLeaseValid = false;
+
+        job.onTaskFinished(pendingTaskResult(currentPendingTaskId(job)));
+
+        Assertions.assertEquals(JobState.PENDING, job.getState());
+        Assertions.assertFalse(job.hasBegunTransaction());
+        Assertions.assertTrue(hooks.submittedLoadingTaskIds.isEmpty());
+        new Verifications() {
+            {
+                globalTransactionMgr.beginTransaction(anyLong, (List<Long>) any, anyString, (TUniqueId) any,
+                        (TransactionState.TxnCoordinator) any,
+                        (TransactionState.LoadJobSourceType) any, anyLong, anyLong, (ComputeResource) any);
+                times = 0;
+            }
+        };
     }
 
     @Test

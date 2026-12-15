@@ -207,6 +207,15 @@ public class CatalogRecycleBin extends LeaderDaemon implements Writable, MemoryT
             LOG.error("table[{}-{}] already in recycle bin.", table.getId(), table.getName());
             return;
         }
+        // Lake temporary tables use the recycle bin only for asynchronous cleanup.
+        // Keep the original name available for RECOVER TABLE on a permanent table.
+        if (table.isCloudNativeTable() && table.isTemporaryTable()) {
+            String cleanupName = uniqueIllegalTableName(table.getName(), table.getId());
+            while (nameToTableInfo.contains(dbId, cleanupName)) {
+                cleanupName = uniqueIllegalTableName(cleanupName, table.getId());
+            }
+            table.setName(cleanupName);
+        }
         String tableName = table.getName();
         RecycleTableInfo newTableInfo = new RecycleTableInfo(dbId, table, recoverable);
         RecycleTableInfo oldTableInfo = nameToTableInfo.get(dbId, tableName);
@@ -1080,6 +1089,9 @@ public class CatalogRecycleBin extends LeaderDaemon implements Writable, MemoryT
 
             Table table = tableInfo.getTable();
             db.registerTableUnlocked(table);
+            if (table instanceof OlapTable olapTable) {
+                olapTable.analyzeRollupIndexMetasBestEffort();
+            }
             LOG.info("Recovered table '{}' to database '{}'. tableId: {} dbId: {}", table.getName(),
                     db.getOriginName(), table.getId(), dbId);
             iterator.remove();
@@ -1123,6 +1135,9 @@ public class CatalogRecycleBin extends LeaderDaemon implements Writable, MemoryT
         RecoverInfo recoverInfo = new RecoverInfo(dbId, table.getId(), -1L);
         GlobalStateMgr.getCurrentState().getEditLog().logRecoverTable(recoverInfo, wal -> {
             db.registerTableUnlocked(table);
+            if (table instanceof OlapTable olapTable) {
+                olapTable.analyzeRollupIndexMetasBestEffort();
+            }
             nameToTableInfoDbLevel.remove(tableName);
             idToTableInfo.row(dbId).remove(table.getId());
             removeRecycleMarkers(table.getId());
@@ -1139,6 +1154,9 @@ public class CatalogRecycleBin extends LeaderDaemon implements Writable, MemoryT
         Preconditions.checkState(tableInfo.getDbId() == db.getId());
         Table table = tableInfo.getTable();
         db.registerTableUnlocked(table);
+        if (table instanceof OlapTable olapTable) {
+            olapTable.analyzeRollupIndexMetasBestEffort();
+        }
         nameToTableInfo.row(dbId).remove(table.getName());
         idToTableInfoDbLevel.remove(tableId);
         idToRecycleTime.remove(tableInfo.getTable().getId());

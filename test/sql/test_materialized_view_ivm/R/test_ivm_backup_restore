@@ -1,12 +1,7 @@
 -- name: test_ivm_backup_restore @native
-create external catalog mv_iceberg_${uuid0}
-properties
-(
-    "type" = "iceberg",
-    "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}"
-);
+function: create_catalog("mv_iceberg_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 -- result:
+None
 -- !result
 create database mv_iceberg_${uuid0}.mv_ice_db_${uuid0};
 -- result:
@@ -38,8 +33,8 @@ as select k, sum(v) as s from t2 group by k;
 -- result:
 -- !result
 refresh materialized view pct_mv with sync mode;
-create repository repo_${uuid0} with broker on location "oss://${oss_bucket}/test_ivm_backup_restore/repo_${uuid0}"
-properties ("aws.s3.access_key" = "${oss_ak}", "aws.s3.secret_key" = "${oss_sk}", "aws.s3.endpoint" = "${oss_endpoint}");
+create repository repo_${uuid0} with broker on location "${storage_root}/test_ivm_backup_restore/repo_${uuid0}"
+properties (${storage_props});
 -- result:
 -- !result
 backup snapshot db_${uuid0}.snap_ivm_${uuid0} to repo_${uuid0} on (materialized view ivm_mv);

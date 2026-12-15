@@ -284,8 +284,12 @@ StatusOr<ExprContext*> BoxedExprContext::expr_context(ObjectPool* obj_pool, Runt
 
 template <BoxedExprType E, CompoundNodeType Type>
 ChunkPredicateBuilder<E, Type>::ChunkPredicateBuilder(const ScanConjunctsManagerOptions& opts, std::vector<E> exprs,
-                                                      bool is_root_builder)
-        : _opts(opts), _exprs(std::move(exprs)), _is_root_builder(is_root_builder), _normalized_exprs(_exprs.size()) {}
+                                                      bool is_root_builder, std::optional<bool> exempt_from_or_limit)
+        : _opts(opts),
+          _exprs(std::move(exprs)),
+          _is_root_builder(is_root_builder),
+          _exempt_from_or_limit(exempt_from_or_limit),
+          _normalized_exprs(_exprs.size()) {}
 
 template <BoxedExprType E, CompoundNodeType Type>
 StatusOr<bool> ChunkPredicateBuilder<E, Type>::parse_conjuncts() {
@@ -319,18 +323,43 @@ size_t ChunkPredicateBuilder<E, Type>::num_predicates() const {
     return num;
 }
 
+namespace {
+
+// Whether |expr| holds a MATCH. Only the inverted index evaluates a MATCH, so a compound predicate holding one must be
+// pushed down whatever its size: left above the scan, the query fails.
+bool contains_match_expr(const Expr* expr) {
+    if (expr->node_type() == TExprNodeType::MATCH_EXPR) {
+        return true;
+    }
+    return std::any_of(expr->children().begin(), expr->children().end(), contains_match_expr);
+}
+
+} // namespace
+
 template <BoxedExprType E, CompoundNodeType Type>
 StatusOr<bool> ChunkPredicateBuilder<E, Type>::_normalize_compound_predicates() {
     size_t num_normalized_preds = SIMD::contain_nonzero(_normalized_exprs);
 
-    std::vector<size_t> normalized_compound_preds;
+    // A compound predicate holding a MATCH is exempt from max_pushdown_or_predicates, and so are the builders under
+    // it: it counts nothing against the limit and stays pushed down when the others are undone. Only the root scans
+    // its expressions for a MATCH; the builders under it inherit the answer instead of scanning their subtrees again.
+    //
+    // The compound predicates counted against the limit, and their positions in _child_builders.
+    std::vector<size_t> limited_compound_preds;
+    std::vector<size_t> limited_child_builders;
+    bool over_limit = false;
     const size_t num_preds = _exprs.size();
     for (size_t i = 0; i < num_preds; i++) {
         if (_normalized_exprs[i]) {
             continue;
         }
+        const bool exempt =
+                _exempt_from_or_limit.has_value() ? *_exempt_from_or_limit : contains_match_expr(_exprs[i].root());
+        if (over_limit && !exempt) {
+            continue;
+        }
 
-        ASSIGN_OR_RETURN(const bool normalized, _normalize_compound_predicate(_exprs[i].root()));
+        ASSIGN_OR_RETURN(const bool normalized, _normalize_compound_predicate(_exprs[i].root(), exempt));
         if (!normalized) {
             if (_is_root_builder) {
                 continue;
@@ -340,27 +369,50 @@ StatusOr<bool> ChunkPredicateBuilder<E, Type>::_normalize_compound_predicates() 
             }
         }
 
-        num_normalized_preds += std::visit([](auto& c) { return c.num_predicates(); }, _child_builders.back());
-        if (num_normalized_preds > _opts.pred_tree_params.max_pushdown_or_predicates) {
-            for (size_t compound_pred_idx : normalized_compound_preds) {
-                _normalized_exprs[compound_pred_idx] = false;
+        if (!exempt) {
+            num_normalized_preds += std::visit([](auto& c) { return c.num_predicates(); }, _child_builders.back());
+            if (num_normalized_preds > _opts.pred_tree_params.max_pushdown_or_predicates) {
+                if (!_is_root_builder) {
+                    return false;
+                }
+                // Undo every compound predicate counted against the limit, but keep normalizing those exempt from it.
+                _child_builders.pop_back();
+                over_limit = true;
+                continue;
             }
-            _child_builders.clear();
-            return false;
+            limited_compound_preds.emplace_back(i);
+            limited_child_builders.emplace_back(_child_builders.size() - 1);
         }
 
         _normalized_exprs[i] = true;
-        normalized_compound_preds.emplace_back(i);
     }
 
+    if (over_limit) {
+        for (size_t compound_pred_idx : limited_compound_preds) {
+            _normalized_exprs[compound_pred_idx] = false;
+        }
+        std::vector<bool> undone(_child_builders.size(), false);
+        for (size_t child_builder_idx : limited_child_builders) {
+            undone[child_builder_idx] = true;
+        }
+        decltype(_child_builders) kept;
+        for (size_t k = 0; k < _child_builders.size(); k++) {
+            if (!undone[k]) {
+                kept.emplace_back(std::move(_child_builders[k]));
+            }
+        }
+        _child_builders = std::move(kept);
+        return false;
+    }
     return true;
 }
 
 template <BoxedExprType E, CompoundNodeType Type>
-StatusOr<bool> ChunkPredicateBuilder<E, Type>::_normalize_compound_predicate(const Expr* root_expr) {
+StatusOr<bool> ChunkPredicateBuilder<E, Type>::_normalize_compound_predicate(const Expr* root_expr,
+                                                                             bool exempt_from_or_limit) {
     auto process = [&]<CompoundNodeType ChildType>() -> StatusOr<bool> {
         ChunkPredicateBuilder<BoxedExpr, ChildType> child_builder(
-                _opts, build_raw_expr_containers(root_expr->children()), false);
+                _opts, build_raw_expr_containers(root_expr->children()), false, exempt_from_or_limit);
         auto normalized_result = child_builder.parse_conjuncts();
         if (!normalized_result.ok()) {
             if (is_not_push_down_predicate_status(normalized_result.status())) {

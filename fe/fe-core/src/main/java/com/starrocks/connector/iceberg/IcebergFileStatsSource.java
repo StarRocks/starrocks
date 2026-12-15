@@ -15,8 +15,8 @@
 package com.starrocks.connector.iceberg;
 
 import com.google.common.collect.Sets;
+import com.starrocks.catalog.Column;
 import com.starrocks.catalog.IcebergTable;
-import com.starrocks.common.Config;
 import com.starrocks.common.profile.Tracers;
 import com.starrocks.connector.iceberg.cost.IcebergFileStats;
 import com.starrocks.connector.iceberg.cost.IcebergStatisticProvider;
@@ -25,12 +25,13 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
-import com.starrocks.sql.optimizer.rule.transformation.ListPartitionPruner;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
+import com.starrocks.sql.optimizer.statistics.scan.DeclineReason;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsDeadline;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsSwitches;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsWork;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DataFile;
@@ -64,9 +65,12 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /**
- * File-level statistics of an Iceberg scan read from the manifest entries of its snapshot: the exact live row count of
- * the data files the partition predicate keeps, after their deletion vectors, and with
- * {@code enable_iceberg_column_statistics} the column bounds aggregated over those files.
+ * File-level statistics of an Iceberg scan read from the manifest entries of its snapshot: the live row count of the
+ * data files the partition predicate keeps, after the deletion vectors of those files, and with
+ * {@code enable_iceberg_column_statistics} the column bounds aggregated over those files (without it, those of the
+ * columns of the conjuncts the count does not apply, when the request asks for them). The count is exact for the
+ * partitions the predicate keeps whole; a partition it keeps only in part (a few hours of a day partition) counts by
+ * the share of its range the predicate covers.
  * <p>
  * Only the entries the scan planner keeps in memory are read: a manifest not kept declines the source before anything
  * is read, so planning never waits on remote storage here (except with a budget without a limit, for tests). Only
@@ -203,7 +207,7 @@ final class IcebergFileStatsSource {
         org.apache.iceberg.Table nativeTable = table.getNativeTable();
         Snapshot snapshot = nativeTable.snapshot(request.versionRange().end().get());
         if (snapshot == null) {
-            return decline("snapshot not found");
+            return decline(DeclineReason.NO_METADATA, "snapshot not found");
         }
         // A read bound to a historical schema (time travel across a column rename) may name other columns than the
         // current schema the partition specs bind to: its columns resolve by the read schema, but its partition
@@ -218,33 +222,28 @@ final class IcebergFileStatsSource {
         ScalarOperatorToIcebergExpr.IcebergContext context =
                 new ScalarOperatorToIcebergExpr.IcebergContext(nativeTable.schema().asStruct());
         for (ScalarOperator conjunct : Utils.extractConjuncts(request.predicate())) {
-            // A conjunct on other columns is left to the selectivity of the counted rows.
-            if (conjunct.isNotEvalEstimate() || Utils.extractColumnRef(conjunct).isEmpty()
-                    || Utils.extractColumnRef(conjunct).stream()
-                    .anyMatch(ref -> !partitionColumns.contains(ref.getName().toLowerCase(Locale.ROOT)))) {
+            IcebergPartitionPredicates.PartitionConjunct partitionConjunct =
+                    IcebergPartitionPredicates.classify(conjunct, table, null, partitionColumns);
+            if (!partitionConjunct.onSourceColumns()) {
                 continue;
             }
             if (!currentSchema) {
-                return decline("partition predicate on a historical read schema");
+                return decline(DeclineReason.HISTORICAL_SCHEMA, "partition predicate on a historical read schema");
             }
-            // Match the applied-conjunct contract consumed by StatisticsCalculator. Compound predicates and
-            // function/cast operands can be converted by Iceberg but would remain in optimizer selectivity.
-            if (conjunct.getChildren().isEmpty() || !conjunct.getChild(0).isColumnRef()
-                    || !ListPartitionPruner.canPruneWithConjunct(conjunct)
-                    || !table.getPartitionColumnNames().stream()
-                    .anyMatch(name -> name.equalsIgnoreCase(((ColumnRefOperator) conjunct.getChild(0)).getName()))) {
-                return decline("partition predicate not resolved by partition values");
+            if (!partitionConjunct.resolvedByPartitionValues()) {
+                return decline(DeclineReason.PARTITION_PREDICATE_NOT_CONVERTIBLE,
+                        "partition predicate not resolved by partition values");
             }
             // Every file's partition is checked against the whole filter, so a long IN list costs per file.
             if (conjunct instanceof InPredicateOperator) {
                 inValues += conjunct.getChildren().size() - 1;
                 if (inValues > MAX_IN_VALUES) {
-                    return decline("too many IN values");
+                    return decline(DeclineReason.PARTITION_PREDICATE_NOT_CONVERTIBLE, "too many IN values");
                 }
             }
             Expression converted = converter.convertStrict(List.of(conjunct), context);
             if (converted == null) {
-                return decline("partition predicate not convertible");
+                return decline(DeclineReason.PARTITION_PREDICATE_NOT_CONVERTIBLE, "partition predicate not convertible");
             }
             // SQL never matches NULL with a comparison, but Iceberg's residual comparisons order NULL first, so a
             // NULL partition would pass `p < 2` or `p != 1`. Only IS NULL itself may keep it.
@@ -252,7 +251,7 @@ final class IcebergFileStatsSource {
                 Expression notNull = converter.convertStrict(
                         List.of(new IsNullPredicateOperator(true, conjunct.getChild(0))), context);
                 if (notNull == null) {
-                    return decline("partition predicate not convertible");
+                    return decline(DeclineReason.PARTITION_PREDICATE_NOT_CONVERTIBLE, "partition predicate not convertible");
                 }
                 converted = Expressions.and(converted, notNull);
             }
@@ -266,7 +265,7 @@ final class IcebergFileStatsSource {
                 snapshot.deleteManifests(nativeTable.io()), nativeTable, filter);
         // Only manifests in memory are read: checked per manifest, without visiting its entries, before anything is
         // read. A budget without a limit (tests that want stable statistics) reads the others from storage too.
-        long budget = Config.external_scan_stats_planning_budget_ms;
+        long budget = ScanStatsSwitches.configuredIcebergFileSourceBudgetMs();
         long coldManifests = 0;
         long coldEntries = 0;
         long memoryEntries = 0;
@@ -275,22 +274,25 @@ final class IcebergFileStatsSource {
             ManifestFile manifest = data ? dataManifests.get(i) : deleteManifests.get(i - dataManifests.size());
             long entries = manifestEntries(List.of(manifest));
             if (entries < 0) {
-                return decline("manifest file counts missing");
+                return decline(DeclineReason.NO_ROW_COUNTS, "manifest file counts missing");
             }
             if (data ? cached.holdsDataFiles(manifest) : cached.holdsDeleteFiles(manifest)) {
                 memoryEntries += entries;
             } else if (budget > 0) {
-                return decline((data ? "data" : "delete") + " manifest not in memory");
+                return decline(DeclineReason.MANIFEST_NOT_IN_MEMORY,
+                        (data ? "data" : "delete") + " manifest not in memory");
             } else {
                 coldManifests++;
                 coldEntries += entries;
             }
         }
 
-        boolean bounds = request.session() != null
-                && request.session().getSessionVariable().enableIcebergColumnStatistics()
-                && !request.columns().isEmpty();
-        Set<Integer> requestedFieldIds = bounds ? requestedFieldIds(request, readSchema) : Set.of();
+        boolean allColumns = request.session() != null
+                && request.session().getSessionVariable().enableIcebergColumnStatistics();
+        Set<Integer> requestedFieldIds = request.columns().isEmpty() ? Set.of()
+                : allColumns ? requestedFieldIds(request, readSchema)
+                : request.predicateColumnBounds() && !applied.isEmpty()
+                ? residualFieldIds(request, readSchema, applied, partitionColumns) : Set.of();
         // Only the columns whose statistics the cached entries keep are aggregated, from every manifest alike: the
         // other requested columns stay unknown rather than turning the bounds of all of them off.
         Set<Integer> boundsFieldIds = requestedFieldIds.isEmpty() ? Set.of()
@@ -298,13 +300,21 @@ final class IcebergFileStatsSource {
         if (boundsFieldIds.size() < requestedFieldIds.size()) {
             Tracers.record(Tracers.Module.EXTERNAL, TRACE + ".bounds",
                     boundsFieldIds.size() + " of " + requestedFieldIds.size() + " columns kept by the manifest cache");
-            bounds = !boundsFieldIds.isEmpty();
         }
+        boolean bounds = !boundsFieldIds.isEmpty() || (allColumns && !request.columns().isEmpty()
+                && requestedFieldIds.isEmpty());
         ScanStatsWork work = new ScanStatsWork(coldManifests, coldEntries, memoryEntries, bounds);
+        if (!allColumns && bounds && budget > 0 && work.estimateMillis() > budget) {
+            // the bounds of the predicate's columns are asked for on top of the row count: not at its expense
+            Tracers.record(Tracers.Module.EXTERNAL, TRACE + ".bounds", "over the planning budget: rows only");
+            bounds = false;
+            boundsFieldIds = Set.of();
+            work = new ScanStatsWork(coldManifests, coldEntries, memoryEntries, false);
+        }
         Tracers.record(Tracers.Module.EXTERNAL, TRACE + ".plan", work.toString());
         // Known from the manifest list alone, so a scan over the budget reads nothing.
         if (budget > 0 && work.estimateMillis() > budget) {
-            return decline("over the planning budget");
+            return decline(DeclineReason.OVER_BUDGET, "over the planning budget");
         }
 
         // The statistics are those of the request's own column references: another scan of the same table (a
@@ -319,13 +329,35 @@ final class IcebergFileStatsSource {
         Expression partitionFilter = filter;
         List<ScalarOperator> appliedConjuncts = List.copyOf(applied);
         Set<Integer> collectedFieldIds = bounds ? boundsFieldIds : null;
-        Set<Integer> unknownFieldIds = bounds ? Set.copyOf(Sets.difference(requestedFieldIds, boundsFieldIds)) : Set.of();
+        // with only the predicate's columns asked for, the scan's other columns stay unknown, as without bounds
+        Set<Integer> unknownFieldIds = !bounds ? Set.of() : Set.copyOf(Sets.difference(
+                allColumns ? requestedFieldIds : columnFieldIds(request, readSchema), boundsFieldIds));
         ManifestEntries cachedEntries = cached;
         boolean readsStorage = coldManifests > 0;
-        return new ScanStatsPlan(cacheKey, work, appliedConjuncts,
-                deadline -> collect(request, table, dataManifests, deleteManifests, partitionFilter, appliedConjuncts,
+        // A conjunct on a column some spec partitions by a non-identity transform may keep a partition in part.
+        Set<Integer> rangePartitioned = nativeTable.specs().values().stream()
+                .flatMap(spec -> spec.fields().stream())
+                .filter(field -> !field.transform().isIdentity())
+                .map(PartitionField::sourceId)
+                .collect(Collectors.toSet());
+        List<ScalarOperator> interpolable = appliedConjuncts.stream()
+                .filter(conjunct -> {
+                    Types.NestedField field = conjunctField(conjunct, nativeTable.schema());
+                    return field != null && rangePartitioned.contains(field.fieldId());
+                })
+                .collect(Collectors.toList());
+        return new ScanStatsPlan(cacheKey, work, appliedConjuncts, interpolable, (deadline, interpolate) ->
+                collect(request, table, dataManifests, deleteManifests, partitionFilter, appliedConjuncts,
                         readsStorage ? ManifestEntries.orRead(cachedEntries, nativeTable, collectedFieldIds, deadline)
-                                : cachedEntries, provider, collectedFieldIds, unknownFieldIds, deadline));
+                                : cachedEntries, provider, collectedFieldIds, unknownFieldIds, interpolate, deadline));
+    }
+
+    // The column of an applied conjunct (a comparison of a column with constants), or null.
+    private static Types.NestedField conjunctField(ScalarOperator conjunct, Schema schema) {
+        if (conjunct.getChildren().isEmpty() || !(conjunct.getChild(0) instanceof ColumnRefOperator column)) {
+            return null;
+        }
+        return schema.caseInsensitiveFindField(column.getName());
     }
 
     // Deleted entries also have to be decoded by a reader even though they do not contribute rows.
@@ -351,28 +383,30 @@ final class IcebergFileStatsSource {
                                       List<ManifestFile> deleteManifests, Expression filter,
                                       List<ScalarOperator> applied, ManifestEntries cached,
                                       IcebergStatisticProvider provider, Set<Integer> boundsFieldIds,
-                                      Set<Integer> unknownFieldIds, ScanStatsDeadline deadline) {
+                                      Set<Integer> unknownFieldIds, boolean interpolate,
+                                      ScanStatsDeadline deadline) {
         org.apache.iceberg.Table nativeTable = table.getNativeTable();
         Map<Integer, PartitionSpec> specs = nativeTable.specs();
         Counter counter = new Counter(deadline);
-        // Deletion vectors first: their rows are subtracted from the data files they belong to.
-        long deletedRows = 0;
+        // Deletion vectors first, by the data file they belong to: a vector left behind by a removed data file (some
+        // writers keep it) matches no live file and subtracts nothing.
+        Map<String, Long> deletionVectors = new HashMap<>();
         boolean otherDeletes = false;
         for (ManifestFile manifest : deleteManifests) {
             Set<DeleteFile> deleteFiles = cached.deleteFiles(manifest);
             if (deleteFiles == null) {
-                return declineCollect("delete manifest no longer in memory");
+                return declineCollect(DeclineReason.MANIFEST_NOT_IN_MEMORY, "delete manifest no longer in memory");
             }
             ResidualEvaluator evaluator = ResidualEvaluator.of(specs.get(manifest.partitionSpecId()), filter, true);
             for (DeleteFile deleteFile : deleteFiles) {
                 if (!counter.next()) {
-                    return declineCollect("deadline");
+                    return declineCollect(DeclineReason.DEADLINE, "deadline");
                 }
                 if (evaluator.residualFor(deleteFile.partition()).op() == Expression.Operation.FALSE) {
                     continue;
                 }
-                if (ContentFileUtil.isDV(deleteFile)) {
-                    deletedRows += deleteFile.recordCount();
+                if (ContentFileUtil.isDV(deleteFile) && deleteFile.referencedDataFile() != null) {
+                    deletionVectors.merge(deleteFile.referencedDataFile(), deleteFile.recordCount(), Long::sum);
                 } else {
                     // A position delete can repeat a position or outlive its data file and an equality delete
                     // overlaps the data in an unknown way: their rows stay counted (an upper bound).
@@ -387,33 +421,52 @@ final class IcebergFileStatsSource {
         boolean partitionNdv = request.session() != null
                 && request.session().getSessionVariable().enableReadIcebergPuffinNdv();
         BoundsAccumulator accumulator = boundsFieldIds == null ? null
-                : new BoundsAccumulator(nativeTable, provider, deletedRows, partitionNdv);
-        long rows = 0;
+                : new BoundsAccumulator(nativeTable, provider, partitionNdv, boundsFieldIds);
+        RowCount count = new RowCount(deletionVectors, interpolate);
         for (ManifestFile manifest : dataManifests) {
             Set<DataFile> files = cached.dataFiles(manifest);
             if (files == null) {
-                return declineCollect("data manifest no longer in memory");
+                return declineCollect(DeclineReason.MANIFEST_NOT_IN_MEMORY, "data manifest no longer in memory");
             }
-            ResidualEvaluator evaluator = ResidualEvaluator.of(specs.get(manifest.partitionSpecId()), filter, true);
-            long manifestRows = countRows(files, manifest.partitionSpecId(), evaluator, counter, accumulator);
-            if (manifestRows == DEADLINE) {
-                return declineCollect("deadline");
+            PartitionSpec spec = specs.get(manifest.partitionSpecId());
+            ResidualEvaluator evaluator = ResidualEvaluator.of(spec, filter, true);
+            CountResult result = countRows(files, manifest.partitionSpecId(), spec, evaluator, counter, accumulator,
+                    count);
+            if (result == CountResult.DEADLINE) {
+                return declineCollect(DeclineReason.DEADLINE, "deadline");
             }
-            if (manifestRows == OTHER_SPEC) {
+            if (result == CountResult.OTHER_SPEC) {
                 // the evaluator is bound to the manifest's spec
-                return declineCollect("a cached file of another partition spec");
+                return declineCollect(DeclineReason.NOT_APPLICABLE, "a cached file of another partition spec");
             }
-            if (manifestRows < 0) {
-                return declineCollect("partition predicate only partly matched by a file's partition");
+            if (result == CountResult.UNKNOWN) {
+                return declineCollect(DeclineReason.PARTIAL_PARTITION_NOT_INTERPOLABLE, interpolate
+                        ? "partition predicate only partly matched by a file's partition, without a range to interpolate"
+                        : "partition predicate only partly matched by a file's partition, exact count asked");
             }
-            rows = Math.addExact(rows, manifestRows);
+        }
+        long rows = Math.round(count.rows);
+        long deletedRows = Math.round(count.deletedRows);
+        // A conjunct on an interpolated column is in the row count as an estimate: reported apart from the exact
+        // ones, so a policy can tell an interpolated count from an exact one.
+        Schema schema = nativeTable.schema();
+        List<ScalarOperator> estimated = applied.stream()
+                .filter(conjunct -> {
+                    Types.NestedField field = conjunctField(conjunct, schema);
+                    return field != null && count.interpolatedFieldIds.contains(field.fieldId());
+                })
+                .collect(Collectors.toList());
+        if (count.partialFiles > 0) {
+            Tracers.record(Tracers.Module.EXTERNAL, TRACE + ".interpolated",
+                    count.partialFiles + " files partly matched by " + estimated);
         }
 
         long liveRows = Math.max(rows - deletedRows, 0);
         Statistics.Builder builder = Statistics.builder().setOutputRowCount(Math.max(liveRows, 1))
                 .setStatsSource(Statistics.StatsSource.TABLE_METADATA)
                 .setRowCountGranularity(Statistics.RowCountGranularity.PARTITION)
-                .setAppliedConjuncts(applied);
+                .setAppliedConjuncts(applied)
+                .setEstimatedConjuncts(estimated);
         IcebergFileStats stats = accumulator == null ? null : accumulator.stats;
         Map<ColumnRefOperator, ColumnStatistic> columnStatistics = provider.buildFileLevelColumnStatistics(table,
                 request.columns(), request.session(), request.versionRange(), stats,
@@ -435,40 +488,77 @@ final class IcebergFileStatsSource {
         return builder.build();
     }
 
-    private static final long DEADLINE = Long.MIN_VALUE;
-    private static final long OTHER_SPEC = Long.MIN_VALUE + 1;
+    enum CountResult { OK, DEADLINE, OTHER_SPEC, UNKNOWN }
 
-    // A retained partition must satisfy the entire partition predicate. Partial transform matches decline (-1), leaving
-    // the existing estimator in charge instead of applying a whole-table selectivity to already-pruned rows. DEADLINE
-    // when the collection ran out of time, OTHER_SPEC for a file not of `specId` (negative: not checked), which the
-    // evaluator is not bound to.
-    static long countRows(Iterable<DataFile> files, int specId, ResidualEvaluator evaluator, Counter counter,
-                          BoundsAccumulator accumulator) {
-        long rows = 0;
+    // The rows of the counted data files and of their deletion vectors, both scaled by the share of each file the
+    // partition predicate keeps.
+    static final class RowCount {
+        private final Map<String, Long> deletionVectors;
+        // false: a partly matched file is UNKNOWN, as the caller wants an exact count or none
+        private final boolean interpolate;
+        double rows;
+        double deletedRows;
+        long partialFiles;
+        // the columns of the partition predicate interpolated for a partly matched file
+        final Set<Integer> interpolatedFieldIds = new HashSet<>();
+
+        RowCount(Map<String, Long> deletionVectors, boolean interpolate) {
+            this.deletionVectors = deletionVectors;
+            this.interpolate = interpolate;
+        }
+    }
+
+    // A retained partition must satisfy the entire partition predicate, or else the file's rows are scaled by the
+    // share of its range the predicate keeps (IcebergRangeFraction): the predicate is applied to every file, so it is
+    // reported applied and not estimated again. A partial match that cannot be interpolated (a bucket, a string)
+    // gives UNKNOWN, leaving the existing estimator in charge instead of applying a whole-table selectivity to
+    // already-pruned rows. DEADLINE when the collection ran out of time, OTHER_SPEC for a file not of `specId`
+    // (negative: not checked), which the evaluator is not bound to.
+    static CountResult countRows(Iterable<DataFile> files, int specId, PartitionSpec spec, ResidualEvaluator evaluator,
+                                 Counter counter, BoundsAccumulator accumulator, RowCount count) {
         for (DataFile file : files) {
             if (counter != null && !counter.next()) {
-                return DEADLINE;
+                return CountResult.DEADLINE;
             }
             if (specId >= 0 && file.specId() != specId) {
-                return OTHER_SPEC;
+                return CountResult.OTHER_SPEC;
             }
             Expression residual = evaluator.residualFor(file.partition());
             if (residual.op() == Expression.Operation.FALSE) {
                 continue;
             }
-            if (residual.op() != Expression.Operation.TRUE || file.recordCount() < 0) {
-                return -1;
+            if (file.recordCount() < 0) {
+                return CountResult.UNKNOWN;
             }
-            rows = Math.addExact(rows, file.recordCount());
-            if (accumulator != null) {
-                accumulator.add(file);
+            double fraction = 1;
+            Set<Integer> interpolated = Set.of();
+            if (residual.op() != Expression.Operation.TRUE) {
+                if (!count.interpolate) {
+                    return CountResult.UNKNOWN;
+                }
+                interpolated = new HashSet<>();
+                fraction = IcebergRangeFraction.of(residual, file, spec, interpolated);
+                if (Double.isNaN(fraction)) {
+                    return CountResult.UNKNOWN;
+                }
+                count.interpolatedFieldIds.addAll(interpolated);
+                count.partialFiles++;
+            }
+            long deleted = count.deletionVectors.getOrDefault(file.location(), 0L);
+            count.rows += fraction * file.recordCount();
+            count.deletedRows += fraction * Math.min(deleted, file.recordCount());
+            if (accumulator != null && fraction > 0) {
+                accumulator.add(file, deleted, fraction, interpolated);
             }
         }
-        return rows;
+        return CountResult.OK;
     }
 
-    static long countRows(Iterable<DataFile> files, ResidualEvaluator evaluator) {
-        return countRows(files, -1, evaluator, null, null);
+    // The rows `files` keep under `evaluator`, or -1 when they cannot be estimated.
+    static long countRows(Iterable<DataFile> files, PartitionSpec spec, ResidualEvaluator evaluator) {
+        RowCount count = new RowCount(Map.of(), true);
+        return countRows(files, -1, spec, evaluator, null, null, count) == CountResult.OK
+                ? Math.round(count.rows) : -1;
     }
 
     private static Set<Integer> requestedFieldIds(ScanStatsRequest request, Schema readSchema) {
@@ -479,13 +569,45 @@ final class IcebergFileStatsSource {
                 .collect(Collectors.toSet());
     }
 
-    private static ScanStatsPlan decline(String reason) {
-        Tracers.record(Tracers.Module.EXTERNAL, TRACE + ".declined", reason);
+    // The field ids of the request's columns, of any type.
+    private static Set<Integer> columnFieldIds(ScanStatsRequest request, Schema readSchema) {
+        return request.columns().values().stream()
+                .map(column -> readSchema.findField(column.getName()))
+                .filter(field -> field != null)
+                .map(Types.NestedField::fieldId)
+                .collect(Collectors.toSet());
+    }
+
+    // The primitive columns, other than partition source columns, of the conjuncts the row count does not apply.
+    private static Set<Integer> residualFieldIds(ScanStatsRequest request, Schema readSchema,
+                                                 List<ScalarOperator> applied, Set<String> partitionColumns) {
+        Set<Integer> fieldIds = new HashSet<>();
+        for (ScalarOperator conjunct : Utils.extractConjuncts(request.predicate())) {
+            if (conjunct.isNotEvalEstimate() || applied.contains(conjunct)) {
+                continue;
+            }
+            for (ColumnRefOperator ref : Utils.extractColumnRef(conjunct)) {
+                Column column = request.columns().get(ref);
+                String name = column != null ? column.getName() : ref.getName();
+                if (partitionColumns.contains(name.toLowerCase(Locale.ROOT))) {
+                    continue;
+                }
+                Types.NestedField field = readSchema.findField(name);
+                if (field != null && field.type().isPrimitiveType()) {
+                    fieldIds.add(field.fieldId());
+                }
+            }
+        }
+        return fieldIds;
+    }
+
+    private static ScanStatsPlan decline(DeclineReason reason, String detail) {
+        Tracers.record(Tracers.Module.EXTERNAL, TRACE + ".declined", reason + ": " + detail);
         return null;
     }
 
-    private static Statistics declineCollect(String reason) {
-        Tracers.record(Tracers.Module.EXTERNAL, TRACE + ".declined", reason);
+    private static Statistics declineCollect(DeclineReason reason, String detail) {
+        Tracers.record(Tracers.Module.EXTERNAL, TRACE + ".declined", reason + ": " + detail);
         return null;
     }
 
@@ -513,7 +635,6 @@ final class IcebergFileStatsSource {
         private final List<PartitionField> partitionFields;
         private final Map<Integer, Type.PrimitiveType> idToTypeMapping;
         private final List<Types.NestedField> nonPartitionPrimitiveColumns;
-        private final long deletedRows;
         private final Map<Integer, PartitionSpec> specs;
         // the distinct values of each identity partition column, by source column id; null when not wanted
         private final Map<Integer, Set<Object>> identityValues;
@@ -521,13 +642,22 @@ final class IcebergFileStatsSource {
         private final Set<Integer> specIds = new HashSet<>();
         private IcebergFileStats stats;
 
-        BoundsAccumulator(org.apache.iceberg.Table nativeTable, IcebergStatisticProvider provider, long deletedRows,
+        BoundsAccumulator(org.apache.iceberg.Table nativeTable, IcebergStatisticProvider provider,
                           boolean partitionNdv) {
+            this(nativeTable, provider, partitionNdv, null);
+        }
+
+        // `fieldIds`: the columns whose bounds are aggregated, null for all. The bounds of the other columns an entry
+        // keeps are not decoded: those columns are reported unknown.
+        BoundsAccumulator(org.apache.iceberg.Table nativeTable, IcebergStatisticProvider provider,
+                          boolean partitionNdv, Set<Integer> fieldIds) {
             this.provider = provider;
             this.specs = nativeTable.specs();
             this.identityValues = partitionNdv ? new HashMap<>() : null;
             this.partitionFields = nativeTable.spec().fields();
-            List<Types.NestedField> columns = nativeTable.schema().columns();
+            List<Types.NestedField> columns = nativeTable.schema().columns().stream()
+                    .filter(column -> fieldIds == null || fieldIds.contains(column.fieldId()))
+                    .collect(Collectors.toList());
             this.idToTypeMapping = columns.stream()
                     .filter(column -> column.type().isPrimitiveType())
                     .collect(Collectors.toMap(Types.NestedField::fieldId, column -> column.type().asPrimitiveType()));
@@ -538,21 +668,75 @@ final class IcebergFileStatsSource {
             this.nonPartitionPrimitiveColumns = columns.stream()
                     .filter(column -> !identityPartitionIds.contains(column.fieldId()) && column.type().isPrimitiveType())
                     .collect(Collectors.toList());
-            this.deletedRows = deletedRows;
         }
 
-        void add(ContentFile<?> file) {
-            boolean first = stats == null;
-            stats = provider.accumulate(stats, (DataFile) file, partitionFields, idToTypeMapping,
-                    nonPartitionPrimitiveColumns, 0);
-            if (first && stats != null) {
-                // the deletion vectors of all counted files, subtracted from the aggregate's live rows once
-                stats.incrementDeletionVectorRowCount(deletedRows);
-            }
+        // `deletedRows`: the rows of the file's deletion vectors; `fraction`: the share of the file's rows the
+        // partition predicate keeps, over the range of the `interpolated` columns. A partly kept file counts with its
+        // row, null and size counts scaled to that share, so the null fractions and sizes describe the rows the scan
+        // counts, and with no NULLs in the interpolated columns, which the predicate does not keep; its bounds stay
+        // those of the whole file.
+        void add(ContentFile<?> file, long deletedRows, double fraction, Set<Integer> interpolated) {
+            DataFile dataFile = fraction < 1 ? scaled((DataFile) file, fraction, interpolated) : (DataFile) file;
+            stats = provider.accumulate(stats, dataFile, partitionFields, idToTypeMapping,
+                    nonPartitionPrimitiveColumns, Math.round(deletedRows * fraction));
             if (identityValues != null && file.recordCount() > 0) {
                 specIds.add(file.specId());
                 addIdentityValues(file);
             }
+        }
+
+        // The aggregate of the counted files so far; null before the first one.
+        IcebergFileStats stats() {
+            return stats;
+        }
+
+        private static DataFile scaled(DataFile file, double fraction, Set<Integer> interpolated) {
+            long rows = Math.max(Math.round(file.recordCount() * fraction), 1);
+            return new DataFileWrapper(file) {
+                @Override
+                public long recordCount() {
+                    return rows;
+                }
+
+                @Override
+                public Map<Integer, Long> nullValueCounts() {
+                    Map<Integer, Long> counts = scaleRows(super.nullValueCounts());
+                    if (counts != null) {
+                        interpolated.forEach(id -> counts.computeIfPresent(id, (key, value) -> 0L));
+                    }
+                    return counts;
+                }
+
+                @Override
+                public Map<Integer, Long> valueCounts() {
+                    return scaleRows(super.valueCounts());
+                }
+
+                @Override
+                public Map<Integer, Long> columnSizes() {
+                    // bytes, not rows: no row cap
+                    Map<Integer, Long> sizes = super.columnSizes();
+                    if (sizes == null) {
+                        return null;
+                    }
+                    Map<Integer, Long> scaled = new HashMap<>();
+                    sizes.forEach((id, value) -> scaled.put(id, value == null ? null : Math.round(value * fraction)));
+                    return scaled;
+                }
+
+                // counts of rows, at most the scaled rows
+                private Map<Integer, Long> scaleRows(Map<Integer, Long> counts) {
+                    if (counts == null) {
+                        return null;
+                    }
+                    Map<Integer, Long> scaled = new HashMap<>();
+                    // a column all NULL stays all NULL: its count is the file's
+                    long fileRows = file.recordCount();
+                    counts.forEach((id, value) -> scaled.put(id, value == null ? null
+                            : value == fileRows ? rows : Math.min(Math.round(value * fraction), rows)));
+                    return scaled;
+                }
+            };
         }
 
         // Only an identity partition value is a value of its source column (bucket(16, id) has 16 values for a column

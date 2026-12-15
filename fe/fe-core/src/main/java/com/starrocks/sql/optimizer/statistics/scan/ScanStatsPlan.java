@@ -31,7 +31,39 @@ import java.util.function.Function;
  * @param work             what collect will read, for the cost model
  * @param appliedConjuncts the conjuncts a collected row count will report as applied, known before collection so a
  *                         policy that would not use the result can skip it
+ * @param interpolableConjuncts the applied conjuncts that may keep a partition only in part, so that collect counts
+ *                         them as an estimate (see {@link Statistics#getEstimatedConjuncts()}); empty when every
+ *                         applied conjunct is counted exactly
+ * @param collector        reads the metadata (see {@link Collector})
+ * @param requestView      maps the collected statistics (the cache's canonical form) onto the request's own column
+ *                         references and conjuncts; identity when the collector already returns them. Null when the
+ *                         collected report does not map onto the request: a cached result is then not reused
  */
 public record ScanStatsPlan(String cacheKey, ScanStatsWork work, List<ScalarOperator> appliedConjuncts,
-                            Function<ScanStatsDeadline, Statistics> collect) {
+                            List<ScalarOperator> interpolableConjuncts, Collector collector,
+                            Function<Statistics, Statistics> requestView) {
+    /** The reading half of a plan: what the policy invokes once the plan's predicted work fits the budget. */
+    @FunctionalInterface
+    public interface Collector {
+        /**
+         * @param interpolate estimate a partly kept partition where the source can; when false, decline at the first
+         *                    partly kept partition instead, for a policy that would not use an estimate: the source
+         *                    does not read on past that point
+         * @return the collected statistics, or null when the deadline passed or the scan cannot be answered
+         */
+        Statistics collect(ScanStatsDeadline deadline, boolean interpolate);
+    }
+
+    /** A plan whose collected statistics are already on the request's own column references. */
+    public ScanStatsPlan(String cacheKey, ScanStatsWork work, List<ScalarOperator> appliedConjuncts,
+                         List<ScalarOperator> interpolableConjuncts, Collector collector) {
+        this(cacheKey, work, appliedConjuncts, interpolableConjuncts, collector, Function.identity());
+    }
+
+    /** A plan whose applied conjuncts are all counted exactly. */
+    public ScanStatsPlan(String cacheKey, ScanStatsWork work, List<ScalarOperator> appliedConjuncts,
+                         Function<ScanStatsDeadline, Statistics> collect) {
+        this(cacheKey, work, appliedConjuncts, List.of(),
+                (deadline, interpolate) -> collect.apply(deadline), Function.identity());
+    }
 }

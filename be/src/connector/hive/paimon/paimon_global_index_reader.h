@@ -149,7 +149,10 @@ private:
         for (const auto& [reader, offset] : _segments) {
             auto local = action(reader);
             if (!local.ok()) return local.status();
-            if (local.value() == nullptr) return paimon::Status::Invalid("BTree reader returned a null result");
+            // paimon-cpp 0.4.0 returns OK + nullptr when an index skips pruning (e.g., BTree
+            // fallback scans exceeding the size cap). Any unpruned segment makes the whole union
+            // unpruned on this shard, so short-circuit and propagate nullptr cleanly.
+            if (local.value() == nullptr) return std::shared_ptr<paimon::GlobalIndexResult>();
             auto global = local.value()->AddOffset(offset);
             if (!global.ok()) return global.status();
             if (merged == nullptr) {

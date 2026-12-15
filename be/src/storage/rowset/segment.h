@@ -282,6 +282,10 @@ public:
     static void toggle_batch_update_cache_mode(bool enabled) { _s_allow_batch_update_mode = enabled; }
 #endif
 
+    // Whether the segment-level zone maps exclude the whole segment for |read_options|.pred_tree_for_zone_map: the
+    // test new_iterator() applies before it reads anything. It reads only the footer, which an open segment holds.
+    bool pruned_by_segment_zone_map(const SegmentReadOptions& read_options);
+
 private:
     friend struct SegmentZoneMapPruner;
 
