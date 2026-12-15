@@ -465,6 +465,26 @@ products: [oss, enterprise, cloud, anywhere]
 - 标签：`fstype`（`cachefs`）
 - 描述：存算分离集群读取云原生表文件时 Data Cache 的累计未命中次数。每次读取最多涉及一个缓存块。按字节统计的指标参见 `default_cache_miss_bytes`。
 
+## `heap_actual_size_bytes`
+
+- 单位：字节
+- 类型：瞬时
+- 描述：FE JVM 老年代在最近一次被回收的 GC 结束时仍占用的内存。老年代的当前占用（FE 指标中 `type="used"` 的 `jvm_old_size_bytes`）还包含这次 GC 之后新产生的垃圾，该指标不包含，因此更接近 FE 实际需要的内存。该指标用于排查问题，不建议配置告警。
+  - 在 FE 的 Prometheus 输出中，该指标名为 `starrocks_fe_heap_actual_size_bytes`；在 `information_schema.fe_metrics` 中，名为 `heap_actual_size_bytes`。
+  - 该值多久更新一次取决于垃圾回收器。G1 在老年代占用达到触发并发标记的阈值之后才开始回收老年代，在此之前该值不会更新。此后，每个并发标记周期结束时以及每次 Mixed GC 或 Full GC 之后，该值都会更新。
+  - 垃圾回收器不分代时（例如非分代模式的 ZGC 或 Shenandoah），该值为最近一次 GC 结束时整个堆的占用。
+  - FE 启动后还没有发生过这样的 GC 时，该值为 `0`；JVM 不提供该数据时，该值为 `-1`。
+
+## `heap_memory_ratio`
+
+- 单位：百分比
+- 类型：瞬时
+- 描述：`heap_actual_size_bytes` 占 FE JVM 最大堆（即 `-Xmx` 的值）的百分比，取值范围为 0～100，保留两位小数。该指标反映老年代在最近一次 GC 之后仍占用的内存占了多少堆。
+  - 在 FE 的 Prometheus 输出中，该指标名为 `starrocks_fe_heap_memory_ratio`；在 `information_schema.fe_metrics` 中，名为 `heap_memory_ratio`。
+  - 该值只在 `heap_actual_size_bytes` 更新时才更新。
+  - 该值不包含 Java 堆以外的内存，例如 direct buffer 和 Metaspace。
+  - FE 启动后老年代还没有被回收过时，该值为 `0`；JVM 不提供计算所需的数据时，该值为 `-1`。
+
 ## `hive_write_bytes`
 
 - 单位: 字节
