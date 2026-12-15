@@ -25,6 +25,7 @@ import java.util.List;
  * An ANN (approx_* vector function) query over a table that MVs cover skips MV rewrite: a union with compensation
  * from the base table, or an MV without the same vector index, loses the ANN index. Queries without these functions
  * still use MVs.
+ * On this branch, non-vector predicates prevent ANN index scans; those queries still need to skip MV rewrite.
  */
 public class IndexTopNMvRewriteTest extends MaterializedViewTestBase {
 
@@ -74,10 +75,10 @@ public class IndexTopNMvRewriteTest extends MaterializedViewTestBase {
 
     @Test
     public void testAnnTopNKeepsTheBaseTableWhenAnMvCoversIt() throws Exception {
-        // The MV answers k < 10000 on its own; the ANN search still runs on the base table's vector index.
+        // The MV answers k < 10000 on its own; the approx_* query still needs to stay on the base table.
         String plan = getVerboseExplain("SELECT k FROM t_index_topn WHERE k < 10000" + ANN_ORDER_BY);
-        assertNotContains(plan, "UNION", "mv_index_topn", "VECTORINDEX: OFF");
-        assertContains(plan, "table: t_index_topn", "VECTORINDEX: ON");
+        assertNotContains(plan, "UNION", "mv_index_topn");
+        assertContains(plan, "table: t_index_topn");
     }
 
     @Test
@@ -87,8 +88,8 @@ public class IndexTopNMvRewriteTest extends MaterializedViewTestBase {
         try {
             String plan = getVerboseExplain("SELECT k FROM (SELECT k, content, embedding FROM t_index_topn "
                     + "WHERE k < 20000) t" + ANN_ORDER_BY);
-            assertNotContains(plan, "mv_index_topn", "VECTORINDEX: OFF");
-            assertContains(plan, "table: t_index_topn", "VECTORINDEX: ON");
+            assertNotContains(plan, "mv_index_topn");
+            assertContains(plan, "table: t_index_topn");
         } finally {
             connectContext.getSessionVariable().setEnableMaterializedViewTextMatchRewrite(false);
         }
@@ -108,8 +109,8 @@ public class IndexTopNMvRewriteTest extends MaterializedViewTestBase {
         // A CTE referenced once is inlined when the plan is built, so the distance is computed in the query.
         String plan = getVerboseExplain("WITH c AS (SELECT k, embedding FROM t_index_topn WHERE k < 30000) "
                 + "SELECT k FROM c" + ANN_ORDER_BY);
-        assertNotContains(plan, "UNION", "mv_index_topn", "VECTORINDEX: OFF");
-        assertContains(plan, "table: t_index_topn", "VECTORINDEX: ON");
+        assertNotContains(plan, "UNION", "mv_index_topn");
+        assertContains(plan, "table: t_index_topn");
     }
 
     @Test
@@ -144,8 +145,8 @@ public class IndexTopNMvRewriteTest extends MaterializedViewTestBase {
         try {
             String plan = getVerboseExplain("SELECT k FROM v_index_topn WHERE k >= 31000 AND k < 32000"
                     + ANN_ORDER_BY);
-            assertNotContains(plan, "mv_view_topn", "VECTORINDEX: OFF");
-            assertContains(plan, "table: t_index_topn", "VECTORINDEX: ON");
+            assertNotContains(plan, "mv_view_topn");
+            assertContains(plan, "table: t_index_topn");
         } finally {
             starRocksAssert.dropMaterializedView("mv_view_topn");
             starRocksAssert.dropView("v_index_topn");
