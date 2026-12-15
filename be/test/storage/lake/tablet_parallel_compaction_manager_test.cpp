@@ -34,6 +34,7 @@
 #include "common/config_lake_fwd.h"
 #include "common/config_primary_key_fwd.h"
 #include "common/config_rowset_fwd.h"
+#include "common/config_storage_fwd.h"
 #include "common/runtime_profile.h"
 #include "common/thread/threadpool.h"
 #include "fs/fs_factory.h"
@@ -46,6 +47,7 @@
 #include "storage/lake/sort_key_bounds_test_util.h"
 #include "storage/lake/tablet_reader.h"
 #include "storage/lake/tablet_splitter.h"
+#include "storage/lake/tablet_write_log_manager.h"
 #include "storage/lake/test_util.h"
 #include "storage/lake/versioned_tablet.h"
 #include "storage/rows_mapper.h"
@@ -8136,6 +8138,91 @@ TEST_F(TabletParallelCompactionManagerTest, test_create_parallel_tasks_range_spl
         _manager->execute_subtask_range_split(99999, 99999, 0, std::move(empty_rowsets), lower, upper, true, true, true,
                                               true, 1, false, [](bool) {});
     }
+}
+
+// The table's enable_tablet_write_log property reaches every subtask of a parallel compaction through the request
+// callback, which is all a subtask holds: with config::enable_tablet_write_log off, each subtask that compacted a key
+// range of the tablet of test_create_parallel_tasks_range_split records its compaction.
+TEST_F(TabletParallelCompactionManagerTest, test_parallel_subtasks_record_tablet_write_log_of_request) {
+    int64_t tablet_id = 10268;
+    constexpr int kNumRowsets = 5;
+    constexpr int32_t kRowsPerRowset = 250;
+    constexpr int64_t kLogicalRowsetSize = 50 * 1024 * 1024;
+
+    ConfigResetGuard<bool> write_log_guard(&config::enable_tablet_write_log, false);
+    auto old_enable = config::enable_lake_compaction_range_split;
+    config::enable_lake_compaction_range_split = true;
+    DeferOp restore_range_split([&]() { config::enable_lake_compaction_range_split = old_enable; });
+
+    auto metadata = generate_simple_tablet_metadata(DUP_KEYS);
+    metadata->set_id(tablet_id);
+    metadata->set_version(kNumRowsets + 1);
+    metadata->set_next_rowset_id(kNumRowsets);
+
+    for (int i = 0; i < kNumRowsets; i++) {
+        const int32_t start_key = static_cast<int32_t>(i * kRowsPerRowset);
+        auto* rowset = metadata->add_rowsets();
+        rowset->set_id(i);
+        rowset->set_overlapped(true);
+        rowset->set_num_rows(kRowsPerRowset);
+        rowset->set_data_size(kLogicalRowsetSize);
+
+        std::string segment_name = fmt::format("rs_write_log_seg_{}.dat", i);
+        const uint64_t segment_size =
+                write_int_key_segment(tablet_id, metadata->schema(), segment_name, kRowsPerRowset, start_key);
+        auto* segment_meta = rowset->add_segment_metas();
+        segment_meta->set_filename(segment_name);
+        segment_meta->set_size(segment_size);
+        segment_meta->mutable_deprecated_sort_key_min()->CopyFrom(make_int_tuple(start_key));
+        segment_meta->mutable_deprecated_sort_key_max()->CopyFrom(make_int_tuple(start_key + kRowsPerRowset - 1));
+        segment_meta->set_num_rows(kRowsPerRowset);
+    }
+
+    CHECK_OK(_tablet_mgr->put_tablet_metadata(*metadata));
+
+    int64_t txn_id = 20268;
+    int64_t version = kNumRowsets + 1;
+
+    TabletParallelConfig pconfig;
+    pconfig.set_max_parallel_per_tablet(3);
+    pconfig.set_max_bytes_per_subtask(80 * 1024 * 1024);
+
+    CompactRequest request;
+    request.set_skip_write_txnlog(true);
+    request.set_enable_tablet_write_log(true);
+    request.add_tablet_ids(tablet_id);
+    CompactResponse response;
+    TestClosure closure;
+    auto callback = std::make_shared<CompactionTaskCallback>(nullptr, &request, &response, &closure);
+
+    BlockedThreadPool pool;
+
+    auto st = _manager->create_parallel_tasks(
+            tablet_id, txn_id, version, pconfig, callback, false, pool.get(), []() { return true; }, [](bool) {});
+    ASSERT_OK(st.status());
+    ASSERT_GT(st.value(), 1);
+
+    pool.release();
+    ASSERT_TRUE(closure.wait_finish());
+    EXPECT_EQ(0, response.status().status_code());
+    ASSERT_EQ(0, response.failed_tablets_size());
+
+    // Each subtask reads every input rowset and writes the rows of its own key range, so the outputs add up to the
+    // tablet.
+    int64_t output_rows = 0;
+    int records = 0;
+    for (const auto& entry : TabletWriteLogManager::instance()->get_logs(-1, -1, tablet_id)) {
+        if (entry.txn_id != txn_id) {
+            continue;
+        }
+        EXPECT_EQ(LogType::COMPACTION, entry.log_type);
+        output_rows += entry.output_rows;
+        records++;
+    }
+    EXPECT_EQ(st.value(), records);
+    EXPECT_EQ(kNumRowsets * kRowsPerRowset, output_rows);
+
+    _manager->cleanup_tablet(tablet_id, txn_id);
 }
 
 // A range-split plan that needs more limiter tokens than are free is cut again for the tokens obtained: the

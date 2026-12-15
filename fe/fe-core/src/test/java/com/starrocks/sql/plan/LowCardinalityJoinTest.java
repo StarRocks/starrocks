@@ -42,7 +42,6 @@ public class LowCardinalityJoinTest extends PlanTestBase {
                 "PROPERTIES (\"replication_num\" = \"1\");");
         FeConstants.USE_MOCK_DICT_MANAGER = true;
         connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
         connectContext.getSessionVariable().setCboCteReuse(false);
     }
 

@@ -1,0 +1,22 @@
+-- name: test_sum_associative_decimal256
+-- sum(x + c) is rewritten to sum(x) + count(x) * c. For a DECIMAL256 sum both parts must stay DECIMAL256;
+-- every result below must match the same query with the rewrite turned off.
+CREATE TABLE t_sum_${uuid0} (k INT NOT NULL, d128 DECIMAL(38, 2), d256 DECIMAL(76, 2)) DUPLICATE KEY(k)
+DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t_sum_${uuid0} VALUES (1, 1.50, 1.50), (1, 2.50, 123456789012345678901234567890123456789012345678.25),
+(2, -3.75, -98765432109876543210987654321098765432109876543.75), (2, NULL, NULL), (3, 0.01, 0.01);
+SELECT sum(d256 + 1) FROM t_sum_${uuid0};
+SELECT sum(d256 - 1) FROM t_sum_${uuid0};
+SELECT sum(1 + d256) FROM t_sum_${uuid0};
+SELECT sum(d256 + 1.555), sum(d256 - 100000000000000000000000000000000000000000.5) FROM t_sum_${uuid0};
+SELECT sum(cast(d128 AS DECIMAL(76, 2)) + 1) FROM t_sum_${uuid0};
+SELECT k, sum(d256 + 1), sum(d256 - 2), sum(d256) FROM t_sum_${uuid0} GROUP BY k ORDER BY k;
+SET enable_rewrite_sum_by_associative_rule = false;
+SELECT sum(d256 + 1) FROM t_sum_${uuid0};
+SELECT sum(d256 - 1) FROM t_sum_${uuid0};
+SELECT sum(1 + d256) FROM t_sum_${uuid0};
+SELECT sum(d256 + 1.555), sum(d256 - 100000000000000000000000000000000000000000.5) FROM t_sum_${uuid0};
+SELECT sum(cast(d128 AS DECIMAL(76, 2)) + 1) FROM t_sum_${uuid0};
+SELECT k, sum(d256 + 1), sum(d256 - 2), sum(d256) FROM t_sum_${uuid0} GROUP BY k ORDER BY k;
+SET enable_rewrite_sum_by_associative_rule = true;
+DROP TABLE t_sum_${uuid0};

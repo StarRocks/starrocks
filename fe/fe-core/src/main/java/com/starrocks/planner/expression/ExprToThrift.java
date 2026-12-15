@@ -538,6 +538,9 @@ public final class ExprToThrift {
         public Void visitMatchExpr(MatchExpr node, TExprNode msg) {
             msg.node_type = TExprNodeType.MATCH_EXPR;
             msg.setOpcode(ExprOpcodeRegistry.getMatchOpcode(node.getMatchOperator()));
+            if (node.getGinProperties() != null) {
+                msg.setMatch_gin_properties(node.getGinProperties());
+            }
             return null;
         }
 

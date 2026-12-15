@@ -161,7 +161,7 @@ public class TrinoFunctionTransformTest extends TrinoTestBase {
         assertPlanContains(sql, "array_agg_distinct(1: v1)");
 
         sql = "select array_agg(distinct v1 order by v2) from t0";
-        assertPlanContains(sql, "array_agg(1: v1, 2: v2)");
+        assertPlanContains(sql, "array_agg(DISTINCT 1: v1, 2: v2)");
     }
 
     @Test

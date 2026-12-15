@@ -1028,6 +1028,10 @@ public class Config extends ConfigBase {
     @ConfField
     public static boolean start_with_incomplete_meta = false;
 
+    @ConfField(mutable = true, comment = "Allow in-place leader demotion in shared-nothing clusters. "
+            + "When disabled, ALTER SYSTEM TRANSFER LEADER is rejected and a leader FE exits on losing leadership.")
+    public static volatile boolean enable_graceful_leader_transfer = true;
+
     /**
      * Timeout, in seconds, used during leader demotion to seal and stop the journal writer and to
      * wait for in-flight leader WAL applies to drain (see {@code GlobalStateMgr.sealJournalWriter}).
@@ -3780,6 +3784,15 @@ public class Config extends ConfigBase {
      */
     @ConfField(mutable = true)
     public static long delta_lake_scan_stats_planning_budget_ms = -1L;
+
+    /**
+     * The planning time, in milliseconds, one Paimon scan may spend planning its splits for its row count when the
+     * table has no ANALYZE statistics (and no native table statistics are used). The SDK planning is not interrupted:
+     * a result finished past the budget by half again is dropped and the scan is planned with the default statistics.
+     * A negative value sets no limit; 0 turns these statistics off.
+     */
+    @ConfField(mutable = true)
+    public static long paimon_scan_stats_planning_budget_ms = -1L;
 
     /**
      * iceberg metadata cache dir

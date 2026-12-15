@@ -317,6 +317,24 @@ TEST_F(LakeCompactionSchedulerTest, test_submit_compact_after_stop) {
     EXPECT_EQ(response.status().status_code(), TStatusCode::ABORTED);
 }
 
+// The callback takes the table's enable_tablet_write_log property from the request when it is built: a parallel
+// subtask holds the callback, not the request, and reads the property there.
+TEST_F(LakeCompactionSchedulerTest, test_callback_enable_tablet_write_log) {
+    CompactResponse response;
+    {
+        CompactRequest request;
+        auto cb = std::make_shared<CompactionTaskCallback>(nullptr, &request, &response, nullptr);
+        EXPECT_FALSE(cb->enable_tablet_write_log());
+    }
+    {
+        CompactRequest request;
+        request.set_enable_tablet_write_log(true);
+        auto cb = std::make_shared<CompactionTaskCallback>(nullptr, &request, &response, nullptr);
+        request.set_enable_tablet_write_log(false);
+        EXPECT_TRUE(cb->enable_tablet_write_log());
+    }
+}
+
 TEST_F(LakeCompactionSchedulerTest, test_compaction_cancel) {
     CompactRequest request;
     CompactResponse response;

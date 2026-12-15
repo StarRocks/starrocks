@@ -2928,7 +2928,8 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
         } finally {
             locker.unLockDatabase(db.getId(), LockType.WRITE);
         }
-        if (table != null && isForceDrop) {
+        // A temporary table is deleted on every drop, forced or not, as on the leader (Database#dropTemporaryTable).
+        if (table != null && (isForceDrop || table.isTemporaryTable())) {
             table.delete(db.getId(), true);
         }
     }
@@ -4568,6 +4569,18 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
         appliers.add(() -> table.setEnableStatisticAutoCollect(enable));
     }
 
+    private void alterEnableTabletWriteLog(OlapTable table,
+                                           Map<String, String> properties,
+                                           List<Runnable> appliers) throws DdlException {
+        if (!table.isCloudNativeTable()) {
+            throw new DdlException("Property " + PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG +
+                    " can only be set for cloud native tables");
+        }
+        boolean enable = PropertyAnalyzer.analyzeBooleanPropStrictly(properties,
+                PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG, false);
+        appliers.add(() -> table.setEnableTabletWriteLog(enable));
+    }
+
     private void alterCloudNativeFastSchemaEvolutionV2(OlapTable table,
                                                        Map<String, String> properties,
                                                        List<Runnable> appliers) {
@@ -4772,6 +4785,9 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
         }
         if (propertiesToPersist.containsKey(PropertyAnalyzer.PROPERTIES_ENABLE_STATISTIC_AUTO_COLLECT)) {
             alterEnableStatisticAutoCollect(table, properties, appliers);
+        }
+        if (propertiesToPersist.containsKey(PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG)) {
+            alterEnableTabletWriteLog(table, properties, appliers);
         }
         if (propertiesToPersist.containsKey(PropertyAnalyzer.PROPERTIES_CLOUD_NATIVE_FAST_SCHEMA_EVOLUTION_V2)) {
             alterCloudNativeFastSchemaEvolutionV2(table, properties, appliers);

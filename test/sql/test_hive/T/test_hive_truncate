@@ -1,14 +1,9 @@
 -- name: test_hive_truncate
 
-create external catalog hive_truncate_${uuid0} PROPERTIES ("type"="hive",
-    "hive.metastore.uris"="${hive_metastore_uris}",
-    "aws.s3.access_key"="${oss_ak}",
-    "aws.s3.secret_key"="${oss_sk}",
-    "aws.s3.endpoint"="${oss_endpoint}"
-);
+function: create_catalog("hive_truncate_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 
 create database hive_truncate_${uuid0}.hive_db_${uuid0} properties (
-    "location" = "oss://${oss_bucket}/hive_truncate_${uuid0}/hive_db/${uuid0}"
+    "location" = "${storage_root}/hive_truncate_${uuid0}/hive_db/${uuid0}"
 );
 
 -- Each round uses its own table: the statistics a round's INSERT triggers are collected asynchronously,
@@ -54,4 +49,4 @@ drop table hive_truncate_${uuid0}.hive_db_${uuid0}.hive_tbl_par${uuid0} force;
 drop database hive_truncate_${uuid0}.hive_db_${uuid0};
 drop catalog hive_truncate_${uuid0};
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/hive_truncate_${uuid0}/hive_db/${uuid0} > /dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/hive_truncate_${uuid0}/hive_db/${uuid0} > /dev/null || echo "exit 0" >/dev/null

@@ -17,6 +17,8 @@ package com.starrocks.sql.analyzer;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.expression.CastExpr;
 import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.ast.expression.FunctionCallExpr;
+import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.GeoType;
 import com.starrocks.type.GeoTypeDescriptor;
@@ -50,11 +52,11 @@ class GeoTypeSqlTest {
                 new GeoTypeDescriptor(GEOMETRY, PLANAR, "EPSG:3857", 3857));
         checkIdentity("GEOMETRY('EPSG:03857')", "ST_GeomFromText('POINT (1 2)', 'EPSG:03857')", PrimitiveType.GEOMETRY,
                 new GeoTypeDescriptor(GEOMETRY, PLANAR, "EPSG:03857", 3857));
-        checkIdentity("GEOMETRY('local:city')", "ST_GeomFromText('POINT (1 2)', 'local:city')", PrimitiveType.GEOMETRY,
-                new GeoTypeDescriptor(GEOMETRY, PLANAR, "local:city", null));
-        String escapedType = "GEOMETRY('local:Bob''s\\\\grid')";
+        checkIdentity("GEOMETRY('LOCAL:CITY')", "ST_GeomFromText('POINT (1 2)', 'local:city')", PrimitiveType.GEOMETRY,
+                new GeoTypeDescriptor(GEOMETRY, PLANAR, "LOCAL:CITY", null));
+        String escapedType = "GEOMETRY('LOCAL:BOB''S\\\\GRID')";
         checkIdentity(escapedType, "CAST(NULL AS " + escapedType + ")", PrimitiveType.GEOMETRY,
-                new GeoTypeDescriptor(GEOMETRY, PLANAR, "local:Bob's\\grid", null));
+                new GeoTypeDescriptor(GEOMETRY, PLANAR, "LOCAL:BOB'S\\GRID", null));
     }
 
     private static void checkIdentity(String typeSql, String value, PrimitiveType primitive, GeoTypeDescriptor expected) {
@@ -91,9 +93,9 @@ class GeoTypeSqlTest {
             assertEquals(expected, result(query).getType());
             assertEquals(expected, result(analyze(AstToSQLBuilder.toSQL(query))).getType());
         }
-        for (String expression : List.of("MAP<INT, GEOMETRY('local:city')>{}",
-                "MAP<INT, GEOMETRY('local:city')>{1:NULL}",
-                "CAST(NULL AS STRUCT<g GEOMETRY('EPSG:03857')>)")) {
+        for (String expression : List.of("MAP<INT, GEOMETRY('Local:City')>{}",
+                "MAP<INT, GEOMETRY('Local:City')>{1:NULL}",
+                "CAST(NULL AS STRUCT<g GEOMETRY('EpSg:03857')>)")) {
             QueryStatement query = analyze("SELECT " + expression + " AS v");
             String sql = AstToSQLBuilder.toSQL(query);
             assertTrue(sql.contains("GEOMETRY("), sql);
@@ -106,7 +108,7 @@ class GeoTypeSqlTest {
         String typeSql = "ARRAY<GEOMETRY('EPSG:03857')>";
         GeoTypeDescriptor expected = new GeoTypeDescriptor(GEOMETRY, PLANAR, "EPSG:03857", 3857);
         for (String elements : List.of("[]", "[NULL]")) {
-            QueryStatement query = analyze("SELECT " + typeSql + elements + " AS a");
+            QueryStatement query = analyze("SELECT ARRAY<GEOMETRY('EpSg:03857')>" + elements + " AS a");
             String sql = AstToSQLBuilder.toSQL(query);
             assertTrue(sql.contains(typeSql + "["), sql);
             for (QueryStatement statement : List.of(query, analyze(sql))) {
@@ -128,6 +130,52 @@ class GeoTypeSqlTest {
             GeoType value = assertInstanceOf(GeoType.class, type.getValueType());
             assertEquals(expected, value.getGeoDescriptor(), sql);
         }
+    }
+
+    @Test
+    void geometryConstructorsPreserveCrsLiteralAfterRendering() {
+        record CrsCase(String literal, String canonical, Integer srid) {
+        }
+        List<CrsCase> cases = List.of(new CrsCase("EpSg:03857", "EPSG:03857", 3857),
+                new CrsCase("Local:City", "LOCAL:CITY", null));
+        List<String> constructors = List.of("ST_GeomFromText('POINT (1 2)', '%s')",
+                "ST_GeomFromWKB(X'0101000000000000000000F03F0000000000000040', '%s')");
+        for (CrsCase crs : cases) {
+            for (String constructor : constructors) {
+                QueryStatement query = analyze("SELECT " + constructor.formatted(crs.literal()));
+                String sql = AstToSQLBuilder.toSQL(query);
+                assertTrue(sql.contains("'" + crs.literal() + "'"), sql);
+                for (QueryStatement statement : List.of(query, analyze(sql))) {
+                    FunctionCallExpr call = assertInstanceOf(FunctionCallExpr.class, result(statement));
+                    StringLiteral literal = assertInstanceOf(StringLiteral.class, call.getChild(1));
+                    assertEquals(crs.literal(), literal.getStringValue(), sql);
+                    GeoType type = assertInstanceOf(GeoType.class, call.getType());
+                    assertEquals("GEOMETRY('" + crs.canonical() + "')", type.toSql(), sql);
+                    assertEquals(crs.srid(), type.getGeoDescriptor().srid(), sql);
+                    assertEquals(type, call.getFn().getReturnType(), sql);
+                }
+            }
+        }
+    }
+
+    @Test
+    void compatibleCrsArgumentsUseOneCanonicalTypeAfterRendering() {
+        String first = "ST_GeomFromText('POINT (0 0)', 'EPSG:03857')";
+        String second = "ST_GeomFromText('POINT (3 4)', 'EpSg:03857')";
+        QueryStatement query = analyze("SELECT ST_Distance(" + first + ", " + second + ")");
+        for (QueryStatement statement : List.of(query, analyze(AstToSQLBuilder.toSQL(query)))) {
+            FunctionCallExpr distance = assertInstanceOf(FunctionCallExpr.class, result(statement));
+            assertEquals("GEOMETRY('EPSG:03857')", distance.getChild(0).getType().toSql());
+            assertEquals(distance.getChild(0).getType(), distance.getChild(1).getType());
+            assertEquals(distance.getChild(0).getType(), distance.getFn().getArgs()[0]);
+            assertEquals(distance.getChild(1).getType(), distance.getFn().getArgs()[1]);
+        }
+    }
+
+    @Test
+    void incompatibleCrsArgumentsRejectEqualSrids() {
+        AnalyzeTestUtil.analyzeFail("SELECT ST_Distance(ST_GeomFromText('POINT (0 0)', 'EPSG:3857'), " +
+                "ST_GeomFromText('POINT (3 4)', 'epsg:03857'))", "No matching function with signature: st_distance");
     }
 
     @Test

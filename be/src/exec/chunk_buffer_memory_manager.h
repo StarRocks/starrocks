@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <limits>
@@ -86,6 +87,11 @@ public:
 
     bool is_half_full() const { return _memory_usage * 2 >= _max_memory_usage; }
 
+    bool is_half_full_for_drivers(size_t active_drivers) const {
+        size_t active_limit = std::min(_max_memory_usage.load(), active_drivers * _max_memory_usage_per_driver);
+        return _memory_usage * 2 >= static_cast<int64_t>(active_limit);
+    }
+
     size_t get_max_input_dop() const { return _max_input_dop; }
 
     void update_max_memory_usage(size_t max_memory_usage) {
@@ -95,6 +101,13 @@ public:
         // "full" state that never existed, while the concurrent refund compared against the old limit and saw no
         // falling edge. Record an event so the caller's notify_sink() makes every sink re-check the current state.
         _full_events_changed.store(true, std::memory_order_release);
+    }
+
+    void cap_max_memory_usage(size_t cap) {
+        DCHECK(cap > 0);
+        size_t current = _max_memory_usage.load(std::memory_order_relaxed);
+        while (current > cap && !_max_memory_usage.compare_exchange_weak(current, cap, std::memory_order_relaxed)) {
+        }
     }
 
     void clear() {
