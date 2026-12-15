@@ -161,15 +161,24 @@ public class CatalogRecycleBin extends FrontendDaemon implements Writable, Memor
             LOG.error("table[{}-{}] already in recycle bin.", table.getId(), table.getName());
             return;
         }
+        if (table.isTemporaryTable()) {
+            // A temporary table can never be recovered, and may have the name of a table of its database or of
+            // another session's temporary table. It is kept by its id alone and as unrecoverable, out of the names
+            // that RECOVER TABLE looks up and that the rule below renames: it neither displaces a dropped table of the
+            // same name that RECOVER TABLE or RECOVER DATABASE can still bring back, nor is recovered in its place.
+            idToRecycleTime.put(table.getId(), System.currentTimeMillis());
+            idToTableInfo.put(dbId, table.getId(), new RecycleTableInfo(dbId, table, false));
+            LOG.info("Finished put table '{}' to recycle bin. tableId: {}", table.getName(), table.getId());
+            return;
+        }
         String tableName = table.getName();
         RecycleTableInfo newTableInfo = new RecycleTableInfo(dbId, table, recoverable);
         RecycleTableInfo oldTableInfo = nameToTableInfo.get(dbId, tableName);
 
         // There's already a table with the same name in the recycle bin.
         if (oldTableInfo != null) {
-            // Our serialization rules require `idToTableInfo` and `nameToTableInfo` to be the same size, so
-            // we need to make sure that tables with different ids have different names (in the recycle bin), so
-            // here we rename the previous table's name.
+            // A load rebuilds `nameToTableInfo` from the names of the tables in `idToTableInfo` other than the
+            // temporary ones, so no two of those may share a name: here we rename the previous table.
             Table oldTable = oldTableInfo.getTable();
             oldTable.setName(uniqueIllegalTableName(tableName, oldTable.getId()));
             // Mark the renamed table as unrecoverable, as if it had been force dropped, to maintain a similar
@@ -569,7 +578,10 @@ public class CatalogRecycleBin extends FrontendDaemon implements Writable, Memor
             RecycleTableInfo tableInfo = idToTableInfo.remove(dbId, tableId);
             if (tableInfo != null) {
                 removedTableInfos.add(tableInfo);
-                nameToTableInfo.remove(dbId, tableInfo.table.getName());
+                // A temporary table is not among the names, and may share its name with a table that is.
+                if (nameToTableInfo.get(dbId, tableInfo.table.getName()) == tableInfo) {
+                    nameToTableInfo.remove(dbId, tableInfo.table.getName());
+                }
             }
             removeRecycleMarkers(tableId);
             // Clean up any table-deletion partitions that were converted from this table.
@@ -1516,7 +1528,13 @@ public class CatalogRecycleBin extends FrontendDaemon implements Writable, Memor
 
         reader.readCollection(RecycleTableInfo.class, recycleTableInfo -> {
             idToTableInfo.put(recycleTableInfo.dbId, recycleTableInfo.table.getId(), recycleTableInfo);
-            nameToTableInfo.put(recycleTableInfo.getDbId(), recycleTableInfo.getTable().getName(), recycleTableInfo);
+            if (recycleTableInfo.getTable().isTemporaryTable()) {
+                // As recycleTable keeps it, also when an older version recycled it under its name or as recoverable.
+                recycleTableInfo.setRecoverable(false);
+            } else {
+                nameToTableInfo.put(recycleTableInfo.getDbId(), recycleTableInfo.getTable().getName(),
+                        recycleTableInfo);
+            }
         });
 
         reader.readCollection(RecyclePartitionInfoV2.class, recyclePartitionInfo -> {

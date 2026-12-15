@@ -48,6 +48,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.stream.Collectors;
 
@@ -581,6 +582,50 @@ public class CatalogRecycleBinTest {
         Assertions.assertNull(recycleBin.getTable(dbId, table2.getId()));
         Assertions.assertEquals(0, recycleBin.idToRecycleTime.size());
         Assertions.assertEquals(0, recycleBin.enableEraseLater.size());
+    }
+
+    @Test
+    public void testRecycleTemporaryTableByIdOnly() throws Exception {
+        // A temporary table may have the name of a table of its database, and DROP DATABASE recycles it as
+        // recoverable like the other tables of the database.
+        long dbId = 91001;
+        OlapTable table = newOlapTable(91002, "t");
+        OlapTable temporaryTable = newOlapTable(91004, "t");
+        temporaryTable.setSessionId(UUID.randomUUID());
+        CatalogRecycleBin recycleBin = new CatalogRecycleBin();
+        recycleBin.recycleTable(dbId, table, true);
+        recycleBin.recycleTable(dbId, temporaryTable, true);
+
+        // The temporary table is kept by its id alone, under its own name and as unrecoverable; the table keeps its
+        // name and stays recoverable.
+        Assertions.assertEquals("t", temporaryTable.getName());
+        Assertions.assertFalse(recycleBin.isTableRecoverable(dbId, temporaryTable.getId()));
+        Assertions.assertEquals("t", table.getName());
+        Assertions.assertTrue(recycleBin.isTableRecoverable(dbId, table.getId()));
+
+        // So it is once loaded from an image, also from one that an older version wrote with it recoverable.
+        recycleBin.getRecycleTableInfo(temporaryTable.getId()).setRecoverable(true);
+        UtFrameUtils.PseudoImage image = new UtFrameUtils.PseudoImage();
+        recycleBin.save(image.getImageWriter());
+        CatalogRecycleBin loadedRecycleBin = new CatalogRecycleBin();
+        loadedRecycleBin.load(image.getMetaBlockReader());
+        Assertions.assertFalse(loadedRecycleBin.isTableRecoverable(dbId, temporaryTable.getId()));
+
+        // Erasing the temporary table leaves the table to RECOVER TABLE.
+        loadedRecycleBin.removeTableFromRecycleBin(List.of(temporaryTable.getId()));
+        Database db = new Database(dbId, "db_with_temporary_table");
+        Assertions.assertTrue(loadedRecycleBin.recoverTable(db, "t"));
+        Assertions.assertEquals(table.getId(), db.getTable("t").getId());
+    }
+
+    private static OlapTable newOlapTable(long id, String name) {
+        long baseIndexMetaId = id + 1;
+        List<Column> columns = Lists.newArrayList(new Column("k1", IntegerType.INT, true, null, "", ""));
+        OlapTable table = new OlapTable(id, name, columns, KeysType.DUP_KEYS, new SinglePartitionInfo(),
+                new RandomDistributionInfo(1));
+        table.setIndexMeta(baseIndexMetaId, name, columns, 0, 0, (short) 1, TStorageType.COLUMN, KeysType.DUP_KEYS);
+        table.setBaseIndexMetaId(baseIndexMetaId);
+        return table;
     }
 
     @Test
