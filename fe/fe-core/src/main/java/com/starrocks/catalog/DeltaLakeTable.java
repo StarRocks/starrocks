@@ -21,6 +21,7 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.starrocks.connector.delta.DeltaUtils;
 import com.starrocks.connector.metastore.MetastoreTable;
+import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.planner.DescriptorTable;
 import com.starrocks.planner.expression.ExprToThrift;
@@ -110,6 +111,11 @@ public class DeltaLakeTable extends Table {
     @Override
     public String getUUID() {
         if (CatalogMgr.isExternalCatalog(catalogName)) {
+            if (metastoreTable.hasTableIdentifier()) {
+                // Directory names can contain dots, e.g. Spark's <db>.db layout, so they are encoded.
+                return StatisticsUtils.buildEncodedTableUUID(catalogName, dbName, tableName,
+                        metastoreTable.getTableIdentifier());
+            }
             return String.join(".", catalogName, dbName, tableName, metastoreTable.getTableIdentifier());
         } else {
             return Long.toString(id);

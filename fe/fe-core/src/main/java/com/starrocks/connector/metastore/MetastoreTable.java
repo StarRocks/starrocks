@@ -30,9 +30,13 @@ public class MetastoreTable {
 
     public MetastoreTable(String dbName, String tableName, String tableLocation, long createTime,
                           CloudConfiguration cloudConfiguration) {
-        this(dbName, tableName, tableLocation, createTime, cloudConfiguration, Long.toString(createTime));
+        this(dbName, tableName, tableLocation, createTime, cloudConfiguration, null);
     }
 
+    /**
+     * @param tableIdentifier identifies the table from the table format's own metadata, so a recreated table gets
+     *                        a new one; null to identify it by {@code createTime}.
+     */
     public MetastoreTable(String dbName, String tableName, String tableLocation, long createTime,
                           CloudConfiguration cloudConfiguration, String tableIdentifier) {
         this.dbName = dbName;
@@ -64,6 +68,10 @@ public class MetastoreTable {
     }
 
     public String getTableIdentifier() {
-        return tableIdentifier;
+        return tableIdentifier != null ? tableIdentifier : Long.toString(createTime);
+    }
+
+    public boolean hasTableIdentifier() {
+        return tableIdentifier != null;
     }
 }
