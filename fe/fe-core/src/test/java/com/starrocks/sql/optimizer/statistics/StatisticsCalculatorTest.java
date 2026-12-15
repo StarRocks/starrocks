@@ -959,9 +959,6 @@ public class StatisticsCalculatorTest {
             Assertions.assertEquals(ge, calculator.removePartitionPredicate(ge, scan, icebergCounted(scan, ge)), t[0]);
         }
 
-<<<<<<< HEAD
-        // identity partitioned in the current spec only: files of the older month(ts) spec are not pruned exactly
-=======
         // a comparison on the source column of a time transform is not accepted by the manifest count, so it stays
         LogicalIcebergScanOperator day = icebergScan("partitioned_transforms_db", "t0_day");
         ScalarOperator dayGe = new BinaryPredicateOperator(BinaryType.GE, icebergColumn(day, "ts"),
@@ -991,7 +988,6 @@ public class StatisticsCalculatorTest {
 
         // identity partitioned in the current spec only: files of the older month(ts) spec are not pruned exactly,
         // and an identity field is not extrapolated
->>>>>>> 6575129 ([Enhancement] Count external file-level sources with the conjuncts they accept (#86964))
         LogicalIcebergScanOperator evolved = icebergScan("partitioned_transforms_db", "t0_date_month_identity_evolution");
         ScalarOperator tsEq = new BinaryPredicateOperator(BinaryType.EQ, icebergColumn(evolved, "ts"),
                 ConstantOperator.createDatetime(LocalDateTime.of(2024, 1, 1, 0, 0)));

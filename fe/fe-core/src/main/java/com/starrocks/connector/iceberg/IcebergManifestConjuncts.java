@@ -37,7 +37,9 @@ import org.apache.iceberg.types.Types;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -90,9 +92,8 @@ public final class IcebergManifestConjuncts {
         if (nativeTable == null) {
             return List.of();
         }
-        IcebergPartitionPredicates.ColumnsInEverySpec everySpec =
-                IcebergPartitionPredicates.columnsInEverySpec(nativeTable, nativeTable.schema());
-        if (everySpec == null || everySpec.isEmpty()) {
+        Set<String> identityInEverySpec = identityColumnsInEverySpec(nativeTable, nativeTable.schema());
+        if (identityInEverySpec == null || identityInEverySpec.isEmpty()) {
             return List.of();
         }
         Set<String> partitionSourceColumns = table.getPartitionSourceColumnNames();
@@ -103,12 +104,33 @@ public final class IcebergManifestConjuncts {
                 .filter(IcebergManifestConjuncts::isAcceptedShape)
                 .filter(conjunct -> {
                     IcebergPartitionPredicates.PartitionConjunct partitionConjunct =
-                            IcebergPartitionPredicates.classify(conjunct, table, everySpec, partitionSourceColumns);
+                            IcebergPartitionPredicates.classify(conjunct, table, identityInEverySpec,
+                                    partitionSourceColumns);
                     return partitionConjunct.name() != null && partitionConjunct.bareColumn()
                             && partitionConjunct.identityInEverySpec();
                 })
                 .filter(conjunct -> converter.convertStrict(List.of(conjunct), context) != null)
                 .collect(Collectors.toList());
+    }
+
+    // The lower-cased source columns identity-partitioned in every partition spec; null when the table has no spec.
+    private static Set<String> identityColumnsInEverySpec(org.apache.iceberg.Table nativeTable, Schema schema) {
+        Set<String> identityColumns = null;
+        for (PartitionSpec spec : nativeTable.specs().values()) {
+            Set<String> specIdentityColumns = new HashSet<>();
+            for (PartitionField field : spec.fields()) {
+                String name = schema.findColumnName(field.sourceId());
+                if (name != null && field.transform().isIdentity()) {
+                    specIdentityColumns.add(name.toLowerCase(Locale.ROOT));
+                }
+            }
+            if (identityColumns == null) {
+                identityColumns = specIdentityColumns;
+            } else {
+                identityColumns.retainAll(specIdentityColumns);
+            }
+        }
+        return identityColumns;
     }
 
     /** The decision over the manifests of the table for {@code accepted} (each from {@link #accepted}). */

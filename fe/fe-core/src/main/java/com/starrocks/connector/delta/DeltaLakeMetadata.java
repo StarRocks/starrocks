@@ -376,12 +376,8 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         DeltaLakeFileStats stats = null;
         // the iterator stops at the deadline itself: it may read many files before it returns one that matches
         try (CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> iterator =
-<<<<<<< HEAD
-                buildFileScanTaskIterator(table, predicate, enableCollectColumnStats, deadline)) {
-=======
                 engine.withFileSystemAccess(scanFiles(table, kernelPredicate,
                         columnStatistics || fraction != null, deadline))) {
->>>>>>> 6575129 ([Enhancement] Count external file-level sources with the conjuncts they accept (#86964))
             while (iterator.hasNext()) {
                 Pair<FileScanTask, DeltaLakeAddFileStatsSerDe> pair = iterator.next();
                 double share = 1;
@@ -435,10 +431,6 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
     // (ExternalScanPredicates.splitPartitionResidual). The statistics count with their accepted conjuncts only
     // (countFiles), not through this method.
     // `deadline`: checked before each batch and each file read, past it the iterator throws DeadlinePassed.
-<<<<<<< HEAD
-=======
-    // `partitionExpressionResidual`: also prune with the partition expressions the kernel predicate cannot express.
->>>>>>> 6575129 ([Enhancement] Count external file-level sources with the conjuncts they accept (#86964))
     private CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> buildFileScanTaskIterator(
             Table table, ScalarOperator operator, boolean enableCollectColumnStats, ScanStatsDeadline deadline) {
         DeltaLakeTable deltaLakeTable = (DeltaLakeTable) table;
