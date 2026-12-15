@@ -25,10 +25,12 @@ import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.SqlFunction;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
+import com.starrocks.common.InvertedIndexParams;
 import com.starrocks.common.Pair;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.ExpressionAnalyzer;
+import com.starrocks.sql.analyzer.IndexAnalyzer;
 import com.starrocks.sql.analyzer.IntervalSeconds;
 import com.starrocks.sql.analyzer.RelationFields;
 import com.starrocks.sql.analyzer.RelationId;
@@ -805,7 +807,8 @@ public final class SqlToScalarOperatorTranslator {
                     .map(child -> visit(child, context.clone(node)))
                     .toArray(ScalarOperator[]::new);
             MatchExpr.MatchOperator matchOperator = node.getMatchOperator();
-            return new MatchExprOperator(matchOperator, resolveMatchGinProperties(children[0]), children);
+            return new MatchExprOperator(matchOperator, resolveMatchGinProperties(matchOperator, children[0]),
+                    children);
         }
 
         /**
@@ -815,7 +818,8 @@ public final class SqlToScalarOperatorTranslator {
          * the MATCH to be answered by the index as before. A base column without a GIN index can never
          * answer a MATCH, so that is rejected here instead of failing on the BE.
          */
-        private Map<String, String> resolveMatchGinProperties(ScalarOperator left) {
+        private Map<String, String> resolveMatchGinProperties(MatchExpr.MatchOperator matchOperator,
+                                                              ScalarOperator left) {
             if (!(left instanceof ColumnRefOperator) || columnRefFactory == null) {
                 return null;
             }
@@ -830,12 +834,28 @@ public final class SqlToScalarOperatorTranslator {
                     for (Index index : indexes) {
                         if (index.getIndexType() == IndexDef.IndexType.GIN && index.getColumns().stream()
                                 .anyMatch(id -> id.equalsIgnoreCase(column.getColumnId()))) {
-                            return index.getProperties() == null ? Map.of() : Map.copyOf(index.getProperties());
+                            Map<String, String> properties =
+                                    index.getProperties() == null ? Map.of() : Map.copyOf(index.getProperties());
+                            if (matchOperator == MatchExpr.MatchOperator.MATCH_PHRASE && isUntokenized(properties)) {
+                                // The index keeps each value as one term, so it holds no phrase to match.
+                                throw new SemanticException("MATCH_PHRASE requires a GIN index with a parser on column '"
+                                        + column.getName() + "'");
+                            }
+                            return properties;
                         }
                     }
                 }
             }
             throw new SemanticException("MATCH requires a GIN index on column '" + column.getName() + "'");
+        }
+
+        private boolean isUntokenized(Map<String, String> ginProperties) {
+            for (Map.Entry<String, String> entry : ginProperties.entrySet()) {
+                if (entry.getKey().equalsIgnoreCase(InvertedIndexParams.IndexParamsKey.PARSER.name())) {
+                    return entry.getValue().equalsIgnoreCase(IndexAnalyzer.INVERTED_INDEX_PARSER_NONE);
+                }
+            }
+            return true;
         }
 
         @Override

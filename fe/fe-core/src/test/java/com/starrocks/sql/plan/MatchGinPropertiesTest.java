@@ -30,6 +30,9 @@ public class MatchGinPropertiesTest extends PlanTestBase {
         starRocksAssert.withTable("CREATE TABLE gin_docs (k INT, content VARCHAR(200), plain VARCHAR(200), " +
                 "INDEX gin_content(content) USING GIN(\"parser\"=\"english\",\"imp_lib\"=\"builtin\")) " +
                 "DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES(\"replication_num\"=\"1\")");
+        starRocksAssert.withTable("CREATE TABLE gin_untokenized (k INT, content VARCHAR(200), " +
+                "INDEX gin_content(content) USING GIN(\"parser\"=\"none\",\"imp_lib\"=\"builtin\")) " +
+                "DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES(\"replication_num\"=\"1\")");
         starRocksAssert.withTable("CREATE TABLE gin_tags (k INT, tag INT) " +
                 "DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES(\"replication_num\"=\"1\")");
     }
@@ -76,6 +79,36 @@ public class MatchGinPropertiesTest extends PlanTestBase {
         e = Assertions.assertThrows(SemanticException.class,
                 () -> getFragmentPlan("SELECT k, plain MATCH_ANY 'fox' FROM gin_docs"));
         Assertions.assertTrue(e.getMessage().contains("MATCH requires a GIN index on column 'plain'"), e.getMessage());
+    }
+
+    @Test
+    public void testMatchPhrase() throws Exception {
+        String sql = "SELECT k FROM gin_docs WHERE content MATCH_PHRASE 'quick brown fox'";
+        assertContains(getFragmentPlan(sql), "MATCH_PHRASE 'quick brown fox'");
+        String thrift = getThriftPlan(sql);
+        Assertions.assertTrue(thrift.contains("opcode:MATCH_PHRASE"), thrift);
+        Assertions.assertTrue(thrift.contains("match_gin_properties:"), thrift);
+
+        thrift = getThriftPlan("SELECT k, NOT (content MATCH_PHRASE 'brown fox') FROM gin_docs");
+        Assertions.assertTrue(thrift.contains("opcode:MATCH_PHRASE"), thrift);
+        Assertions.assertTrue(thrift.contains("match_gin_properties:"), thrift);
+    }
+
+    @Test
+    public void testMatchPhraseOnUntokenizedIndexIsRejected() throws Exception {
+        SemanticException e = Assertions.assertThrows(SemanticException.class,
+                () -> getFragmentPlan("SELECT k FROM gin_untokenized WHERE content MATCH_PHRASE 'quick fox'"));
+        Assertions.assertTrue(
+                e.getMessage().contains("MATCH_PHRASE requires a GIN index with a parser on column 'content'"),
+                e.getMessage());
+        // The other MATCH operators still apply to an untokenized index.
+        assertContains(getFragmentPlan("SELECT k FROM gin_untokenized WHERE content MATCH 'quick fox'"),
+                "MATCH 'quick fox'");
+    }
+
+    @Test
+    public void testMatchPhraseIsNotReserved() throws Exception {
+        assertContains(getFragmentPlan("SELECT k AS match_phrase FROM gin_docs"), "OUTPUT EXPRS");
     }
 
     @Test
