@@ -633,6 +633,33 @@ MutableColumnPtr cut_char_column_at_nul(Column* column) {
     return cut;
 }
 
+// OlapTableSink routes a row before it pads the row's CHAR slots, so a CHAR row value can still carry a NUL and the
+// bytes after it. FE cuts a CHAR LIST partition value at its first NUL (PartitionValue.getNativeValue), as BE reads a
+// CHAR value, so a row is looked up by its value cut the same way: 'a' and 'a\0b' are both the CHAR value 'a' and both
+// go to the partition VALUES IN ('a'), which VALUES IN ('a\0b') also is. Returns the partition columns with each CHAR
+// column cut that way and the others shared, or no columns if no partition column is CHAR: the caller then looks rows
+// up by partition_columns itself.
+MutableColumns cut_char_partition_columns(const std::vector<SlotDescriptor*>& partition_slot_descs,
+                                          const MutableColumns& partition_columns) {
+    MutableColumns cut_columns;
+    bool has_char_column = false;
+    for (auto* slot_desc : partition_slot_descs) {
+        has_char_column |= slot_desc->type().type == TYPE_CHAR;
+    }
+    if (!has_char_column) {
+        return cut_columns;
+    }
+    cut_columns.reserve(partition_columns.size());
+    for (size_t j = 0; j < partition_columns.size(); ++j) {
+        if (partition_slot_descs[j]->type().type == TYPE_CHAR) {
+            cut_columns.emplace_back(cut_char_column_at_nul(partition_columns[j].get()));
+        } else {
+            cut_columns.emplace_back(partition_columns[j]->as_mutable_ptr());
+        }
+    }
+    return cut_columns;
+}
+
 } // namespace
 
 Status OlapTablePartitionParam::_find_tablets_with_list_partition(
@@ -641,27 +668,9 @@ Status OlapTablePartitionParam::_find_tablets_with_list_partition(
         std::vector<int>* invalid_row_indexs, std::vector<std::vector<std::string>>* partition_not_exist_row_values) {
     size_t num_rows = chunk->num_rows();
 
-    // OlapTableSink routes a row before it pads the row's CHAR slots, so a CHAR row value can still carry a NUL and
-    // the bytes after it. FE cuts a CHAR LIST partition value at its first NUL (PartitionValue.getNativeValue), as BE
-    // reads a CHAR value, so look the row up by its value cut the same way: 'a' and 'a\0b' are both the CHAR value
-    // 'a' and both go to the partition VALUES IN ('a'), which VALUES IN ('a\0b') also is.
-    MutableColumns cut_columns;
-    const MutableColumns* lookup_columns = &partition_columns;
-    bool has_char_column = false;
-    for (auto* slot_desc : _partition_slot_descs) {
-        has_char_column |= slot_desc->type().type == TYPE_CHAR;
-    }
-    if (has_char_column) {
-        cut_columns.reserve(partition_columns.size());
-        for (size_t j = 0; j < partition_columns.size(); ++j) {
-            if (_partition_slot_descs[j]->type().type == TYPE_CHAR) {
-                cut_columns.emplace_back(cut_char_column_at_nul(partition_columns[j].get()));
-            } else {
-                cut_columns.emplace_back(partition_columns[j]->as_mutable_ptr());
-            }
-        }
-        lookup_columns = &cut_columns;
-    }
+    // A CHAR row value is looked up cut at its first NUL, as FE cuts a CHAR LIST partition value.
+    MutableColumns cut_columns = cut_char_partition_columns(_partition_slot_descs, partition_columns);
+    const MutableColumns* lookup_columns = cut_columns.empty() ? &partition_columns : &cut_columns;
     ChunkRow row(lookup_columns, 0);
 
     // A row no partition takes asks FE for a partition with its own value, uncut: FE cuts a CHAR value itself, and
