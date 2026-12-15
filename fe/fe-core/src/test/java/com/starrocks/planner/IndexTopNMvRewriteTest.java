@@ -14,6 +14,7 @@
 
 package com.starrocks.planner;
 
+import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -38,6 +39,7 @@ public class IndexTopNMvRewriteTest extends MaterializedViewTestBase {
     @BeforeAll
     public static void beforeClass() throws Exception {
         MaterializedViewTestBase.beforeClass();
+        Config.enable_experimental_vector = true;
         FeConstants.enablePruneEmptyOutputScan = false;
 
         starRocksAssert.withTable("CREATE TABLE t_index_topn ("

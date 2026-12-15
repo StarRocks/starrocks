@@ -14,6 +14,7 @@
 
 package com.starrocks.sql.optimizer.rule.transformation.materialization;
 
+import com.starrocks.common.Config;
 import com.starrocks.sql.plan.PlanTestBase;
 import com.starrocks.thrift.TExplainLevel;
 import org.junit.jupiter.api.BeforeAll;
@@ -31,6 +32,7 @@ public class IndexSearchMvPartitionRewriteTest extends MVTestBase {
     @BeforeAll
     public static void beforeClass() throws Exception {
         MVTestBase.beforeClass();
+        Config.enable_experimental_vector = true;
         starRocksAssert.withTable("CREATE TABLE t_vec_pt (k1 INT NOT NULL, embedding ARRAY<FLOAT> NOT NULL, "
                 + VECTOR_INDEX + ") DUPLICATE KEY(k1) "
                 + "PARTITION BY RANGE(k1) (PARTITION p1 VALUES LESS THAN ('3'), "
