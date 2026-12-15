@@ -611,6 +611,9 @@ public:
 template <LogicalType LT, typename State, typename Derived>
 class UnaryAggregateFunctionBatchHelper : public AggregateFunctionBatchHelper<State, Derived> {
 public:
+    // The type update_value() reads its first argument as, for a wrapper that unwraps the column itself.
+    static constexpr LogicalType unary_input_type = LT;
+
     void update(FunctionContext* ctx, const Column** columns, AggDataPtr __restrict state,
                 size_t row_num) const override {
         _derived().update_value(ctx, columns, state, GetContainer<LT>::get_data(columns[0], row_num));
