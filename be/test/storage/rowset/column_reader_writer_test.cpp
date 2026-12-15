@@ -34,9 +34,15 @@
 
 #include <gtest/gtest.h>
 
+#include <bit>
+#include <cmath>
+#include <cstdint>
 #include <iostream>
+#include <limits>
 #include <list>
 #include <random>
+#include <type_traits>
+#include <vector>
 
 #include "base/coding.h"
 #include "base/compression/block_compression.h"
@@ -57,6 +63,7 @@
 #include "column/fixed_length_column.h"
 #include "column/geo_column.h"
 #include "column/nullable_column.h"
+#include "column/runtime_type_traits.h"
 #include "column/vectorized_fwd.h"
 #include "common/config_rowset_fwd.h"
 #include "fs/fs_memory.h"
@@ -108,6 +115,23 @@ protected:
 
     template <uint32_t version>
     void test_int_array(const std::string& null_encoding = "0");
+
+    template <LogicalType type, uint32_t version>
+    void test_dict_encoded_float_bits(const std::vector<RunTimeCppType<type>>& values);
+
+    template <LogicalType type, uint32_t version>
+    void test_zone_map_skips_nan();
+
+    // A column of |num_rows| rows that cycles through |cycle|.
+    template <typename T>
+    static std::vector<T> repeat_cycle(const std::vector<T>& cycle, size_t num_rows) {
+        std::vector<T> values;
+        values.reserve(num_rows);
+        for (size_t i = 0; i < num_rows; i++) {
+            values.push_back(cycle[i % cycle.size()]);
+        }
+        return values;
+    }
 
     template <LogicalType type>
     MutableColumnPtr numeric_data(int null_ratio);
@@ -1004,6 +1028,156 @@ TEST_F(ColumnReaderWriterTest, test_datetime) {
     test_nullable_data<TYPE_DATETIME, BIT_SHUFFLE, 1>(*col, "0");
     test_nullable_data<TYPE_DATETIME, BIT_SHUFFLE, 2>(*col, "0");
     test_nullable_data<TYPE_DATETIME, BIT_SHUFFLE, 2>(*col, "1");
+}
+
+// Writes |values| as a nullable FLOAT or DOUBLE column, every 7th row null, with dictionary encoding on for
+// non-string columns, so the column goes through DictColumnWriter. Checks that the writer chose dictionary
+// encoding and kept it for every page, and that every non-null value reads back with the bits it was written
+// with. type_info->cmp() is not used here: it takes +0.0 and -0.0 as equal.
+template <LogicalType type, uint32_t version>
+void ColumnReaderWriterTest::test_dict_encoded_float_bits(const std::vector<RunTimeCppType<type>>& values) {
+    using CppType = RunTimeCppType<type>;
+    static_assert(std::is_floating_point_v<CppType>);
+    using Bits = std::conditional_t<sizeof(CppType) == sizeof(uint32_t), uint32_t, uint64_t>;
+
+    const double old_ratio = config::dictionary_encoding_ratio_for_non_string_column;
+    config::dictionary_encoding_ratio_for_non_string_column = 0.7;
+    DeferOp reset_ratio([&]() { config::dictionary_encoding_ratio_for_non_string_column = old_ratio; });
+
+    auto src = ChunkFactory::column_from_field_type(type, true);
+    for (size_t i = 0; i < values.size(); i++) {
+        if (i % 7 == 6) {
+            src->append_nulls(1);
+        } else {
+            ASSERT_EQ(1u, src->append_numbers(&values[i], sizeof(CppType)));
+        }
+    }
+
+    ColumnMetaPB meta;
+    const std::string fname = TEST_DIR + "/" + generate_uuid_string() + ".data";
+    {
+        ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(fname));
+        ColumnWriterOptions writer_opts = make_writer_opts<type, DEFAULT_ENCODING, version>(&meta);
+        TabletColumn column(STORAGE_AGGREGATE_NONE, type);
+        ASSIGN_OR_ABORT(auto writer, ColumnWriter::create(writer_opts, &column, wfile.get()));
+        ASSERT_OK(writer->init());
+        ASSERT_OK(writer->append(*src));
+        flush_column_writer(writer.get());
+        ASSERT_OK(wfile->close());
+    }
+    ASSERT_EQ(DICT_ENCODING, meta.encoding());
+    ASSERT_TRUE(meta.all_dict_encoded());
+
+    auto segment = create_dummy_segment(fname);
+    auto iter = create_and_init_iterator(meta, segment.get(), fname);
+    ASSERT_OK(iter->seek_to_first());
+    auto dst = ChunkFactory::column_from_field_type(type, true);
+    size_t rows_read = src->size();
+    ASSERT_OK(iter->next_batch(&rows_read, dst.get()));
+    ASSERT_EQ(src->size(), rows_read);
+    ASSERT_EQ(src->size(), dst->size());
+    const auto decoded = GetStorageContainer<type>::get_data(dst);
+    for (size_t i = 0; i < values.size(); i++) {
+        ASSERT_EQ(src->is_null(i), dst->is_null(i)) << "row " << i;
+        if (!src->is_null(i)) {
+            ASSERT_EQ(std::bit_cast<Bits>(values[i]), std::bit_cast<Bits>(decoded[i])) << "row " << i;
+        }
+    }
+}
+
+// +0.0 and -0.0, whichever comes first, and NaNs of either sign and with a payload keep their bits through a
+// dictionary encoded DOUBLE column. A column of one repeated NaN is dictionary encoded as well: its copies take
+// one dictionary entry, so they count as one value when the writer decides the encoding.
+// NOLINTNEXTLINE
+TEST_F(ColumnReaderWriterTest, test_dict_encoded_double_keeps_bits) {
+    const double quiet_nan = std::numeric_limits<double>::quiet_NaN();
+    const double negative_nan = std::bit_cast<double>(std::bit_cast<uint64_t>(quiet_nan) | (uint64_t{1} << 63));
+    const double payload_nan = std::bit_cast<double>(std::bit_cast<uint64_t>(quiet_nan) | uint64_t{0x123});
+    const double inf = std::numeric_limits<double>::infinity();
+    ASSERT_TRUE(std::isnan(negative_nan));
+    ASSERT_TRUE(std::isnan(payload_nan));
+
+    const auto positive_zero_first =
+            repeat_cycle<double>({0.0, -0.0, quiet_nan, 1.5, negative_nan, payload_nan, -2.25, inf, -inf}, 2000);
+    test_dict_encoded_float_bits<TYPE_DOUBLE, 1>(positive_zero_first);
+    test_dict_encoded_float_bits<TYPE_DOUBLE, 2>(positive_zero_first);
+
+    const auto negative_zero_first =
+            repeat_cycle<double>({-0.0, 0.0, payload_nan, 1.5, quiet_nan, negative_nan, -2.25, -inf, inf}, 2000);
+    test_dict_encoded_float_bits<TYPE_DOUBLE, 1>(negative_zero_first);
+    test_dict_encoded_float_bits<TYPE_DOUBLE, 2>(negative_zero_first);
+
+    const std::vector<double> one_nan(2000, quiet_nan);
+    test_dict_encoded_float_bits<TYPE_DOUBLE, 1>(one_nan);
+    test_dict_encoded_float_bits<TYPE_DOUBLE, 2>(one_nan);
+}
+
+// NOLINTNEXTLINE
+TEST_F(ColumnReaderWriterTest, test_dict_encoded_float_keeps_bits) {
+    const float quiet_nan = std::numeric_limits<float>::quiet_NaN();
+    const float negative_nan = std::bit_cast<float>(std::bit_cast<uint32_t>(quiet_nan) | (uint32_t{1} << 31));
+    ASSERT_TRUE(std::isnan(negative_nan));
+
+    const auto positive_zero_first = repeat_cycle<float>({0.0f, -0.0f, quiet_nan, 1.5f, negative_nan}, 2000);
+    test_dict_encoded_float_bits<TYPE_FLOAT, 1>(positive_zero_first);
+    test_dict_encoded_float_bits<TYPE_FLOAT, 2>(positive_zero_first);
+
+    const auto negative_zero_first = repeat_cycle<float>({-0.0f, 0.0f, negative_nan, 1.5f, quiet_nan}, 2000);
+    test_dict_encoded_float_bits<TYPE_FLOAT, 1>(negative_zero_first);
+    test_dict_encoded_float_bits<TYPE_FLOAT, 2>(negative_zero_first);
+
+    const std::vector<float> one_nan(2000, quiet_nan);
+    test_dict_encoded_float_bits<TYPE_FLOAT, 1>(one_nan);
+    test_dict_encoded_float_bits<TYPE_FLOAT, 2>(one_nan);
+}
+
+// The zone map of a FLOAT or DOUBLE column leaves NaN out of the minimum and maximum. ScalarColumnWriter hands the
+// rows [1, NULL, 100, NaN] to the zone map as the runs [1] and [100, NaN]; std::minmax_element took the NaN as the
+// maximum of the second run, NaN > 1 is false, and the column recorded the maximum 1.
+template <LogicalType type, uint32_t version>
+void ColumnReaderWriterTest::test_zone_map_skips_nan() {
+    using CppType = RunTimeCppType<type>;
+    const CppType one = 1;
+    const CppType hundred = 100;
+    const CppType nan = std::numeric_limits<CppType>::quiet_NaN();
+    auto src = ChunkFactory::column_from_field_type(type, true);
+    ASSERT_EQ(1u, src->append_numbers(&one, sizeof(CppType)));
+    src->append_nulls(1);
+    ASSERT_EQ(1u, src->append_numbers(&hundred, sizeof(CppType)));
+    ASSERT_EQ(1u, src->append_numbers(&nan, sizeof(CppType)));
+
+    ColumnMetaPB meta;
+    const std::string fname = TEST_DIR + "/" + generate_uuid_string() + ".data";
+    {
+        ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(fname));
+        ColumnWriterOptions writer_opts = make_writer_opts<type, BIT_SHUFFLE, version>(&meta);
+        TabletColumn column(STORAGE_AGGREGATE_NONE, type);
+        ASSIGN_OR_ABORT(auto writer, ColumnWriter::create(writer_opts, &column, wfile.get()));
+        ASSERT_OK(writer->init());
+        ASSERT_OK(writer->append(*src));
+        flush_column_writer(writer.get());
+        ASSERT_OK(wfile->close());
+    }
+
+    const ZoneMapPB* segment_zone_map = nullptr;
+    for (const auto& index : meta.indexes()) {
+        if (index.type() == ZONE_MAP_INDEX) {
+            segment_zone_map = &index.zone_map_index().segment_zone_map();
+        }
+    }
+    ASSERT_NE(nullptr, segment_zone_map);
+    EXPECT_EQ("1", segment_zone_map->min());
+    EXPECT_EQ("100", segment_zone_map->max());
+    EXPECT_TRUE(segment_zone_map->has_null());
+    EXPECT_TRUE(segment_zone_map->has_not_null());
+}
+
+// NOLINTNEXTLINE
+TEST_F(ColumnReaderWriterTest, test_zone_map_skips_nan) {
+    test_zone_map_skips_nan<TYPE_DOUBLE, 1>();
+    test_zone_map_skips_nan<TYPE_DOUBLE, 2>();
+    test_zone_map_skips_nan<TYPE_FLOAT, 1>();
+    test_zone_map_skips_nan<TYPE_FLOAT, 2>();
 }
 
 TEST_F(ColumnReaderWriterTest, geo_v2_corruption_preserves_previous_page) {

@@ -36,8 +36,10 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "base/string/slice.h"
 #include "base/testutil/assert.h"
@@ -47,6 +49,7 @@
 #include "fs/fs_memory.h"
 #include "storage/rowset/column_writer.h"
 #include "storage/tablet_schema_helper.h"
+#include "types/type_info.h"
 
 namespace starrocks {
 
@@ -115,6 +118,71 @@ protected:
 
         ASSERT_EQ(true, zone_maps[2].has_null());
         ASSERT_EQ(false, zone_maps[2].has_not_null());
+    }
+
+    // FLOAT and DOUBLE zone maps leave NaN out of the minimum and maximum. std::minmax_element and plain `<` / `>`
+    // used to let a NaN hide the real bound: the runs [1], NULL, [100, NaN] gave the page the maximum 1.
+    template <typename T>
+    void test_floating_point_nan(const std::string& testname, LogicalType type) {
+        const T nan = std::numeric_limits<T>::quiet_NaN();
+        TypeInfoPtr type_info = get_type_info(type);
+        auto writer = ZoneMapIndexWriter::create(type_info.get());
+        auto add = [&](std::vector<T> values) { writer->add_values(values.data(), values.size()); };
+
+        // Page 0 has only NaN and NULL, so the segment starts without an ordered value.
+        add({nan, nan});
+        writer->add_nulls(1);
+        ASSERT_OK(writer->flush());
+        // Page 1: ScalarColumnWriter splits [1, NULL, 100, NaN] into the runs [1] and [100, NaN].
+        add({1});
+        writer->add_nulls(1);
+        add({100, nan});
+        ASSERT_OK(writer->flush());
+        // Page 2: std::minmax_element took the NaN at the end as the maximum.
+        add({1, 100, nan});
+        ASSERT_OK(writer->flush());
+        // Page 3: std::minmax_element took the NaN at the start as the minimum.
+        add({nan, -2.5, 7});
+        ASSERT_OK(writer->flush());
+        // Page 4: the first run is all NaN, a later run brings the first ordered value.
+        add({nan});
+        add({3});
+        ASSERT_OK(writer->flush());
+
+        std::string filename = kTestDir + "/" + testname;
+        ColumnIndexMetaPB index_meta;
+        write_file(*writer, index_meta, filename);
+        ZoneMapIndexReader reader;
+        load_zone_map(reader, index_meta, filename);
+
+        ASSERT_EQ(5, reader.num_pages());
+        const auto& zone_maps = reader.page_zone_maps();
+        // NaN is not NULL: a page whose non-null values are all NaN has non-null values, and NaN bounds.
+        check_result(zone_maps[0], true, true, "nan", "nan", true, true);
+        check_result(zone_maps[1], true, true, "1", "100", true, true);
+        check_result(zone_maps[2], true, true, "1", "100", false, true);
+        check_result(zone_maps[3], true, true, "-2.5", "7", false, true);
+        check_result(zone_maps[4], true, true, "3", "3", false, true);
+        check_result(index_meta.zone_map_index().segment_zone_map(), true, true, "-2.5", "100", true, true);
+
+        // A segment whose non-null values are all NaN keeps NaN bounds.
+        auto all_nan_writer = ZoneMapIndexWriter::create(type_info.get());
+        std::vector<T> all_nan = {nan, nan, nan};
+        all_nan_writer->add_values(all_nan.data(), all_nan.size());
+        ASSERT_OK(all_nan_writer->flush());
+        all_nan_writer->add_nulls(2);
+        ASSERT_OK(all_nan_writer->flush());
+
+        std::string all_nan_filename = filename + "_all_nan";
+        ColumnIndexMetaPB all_nan_meta;
+        write_file(*all_nan_writer, all_nan_meta, all_nan_filename);
+        ZoneMapIndexReader all_nan_reader;
+        load_zone_map(all_nan_reader, all_nan_meta, all_nan_filename);
+
+        ASSERT_EQ(2, all_nan_reader.num_pages());
+        check_result(all_nan_reader.page_zone_maps()[0], true, true, "nan", "nan", false, true);
+        check_result(all_nan_reader.page_zone_maps()[1], false, false, "", "", true, false);
+        check_result(all_nan_meta.zone_map_index().segment_zone_map(), true, true, "nan", "nan", true, true);
     }
 
     void write_file(ZoneMapIndexWriter& builder, ColumnIndexMetaPB& meta, std::string filename);
@@ -364,6 +432,16 @@ TEST_F(ColumnZoneMapTest, NormalTestIntPage) {
     check_result(zone_maps[0], true, true, "1", "22", false, true);
     check_result(zone_maps[1], true, true, "2", "31", true, true);
     check_result(zone_maps[2], false, false, "", "", true, false);
+}
+
+// NOLINTNEXTLINE
+TEST_F(ColumnZoneMapTest, DoubleNaN) {
+    test_floating_point_nan<double>("DoubleNaN", TYPE_DOUBLE);
+}
+
+// NOLINTNEXTLINE
+TEST_F(ColumnZoneMapTest, FloatNaN) {
+    test_floating_point_nan<float>("FloatNaN", TYPE_FLOAT);
 }
 
 // Test for string
