@@ -226,6 +226,22 @@ public final class FunctionPreimage {
      * Preimages that need several conjuncts together: {@code year(c) = Y and month(c) = M} (or {@code quarter(c)}).
      */
     public static List<ScalarOperator> deriveConjuncts(List<ScalarOperator> conjuncts, ColumnResolver resolver) {
+        return deriveJoint(conjuncts, resolver).stream().map(Joint::preimage).toList();
+    }
+
+    /**
+     * A preimage of several conjuncts together, with the conjuncts it was derived from: {@code year(c) = 2024} and
+     * {@code month(c) = 3} give the March range, which is exactly their conjunction (each input's own preimage, the
+     * year range, is implied by it).
+     */
+    public record Joint(List<ScalarOperator> inputs, ScalarOperator preimage) {
+    }
+
+    /**
+     * {@link #deriveConjuncts} with the conjuncts each preimage was derived from, so a caller can treat them as one
+     * group: replace them together, or count with them together.
+     */
+    public static List<Joint> deriveJoint(List<ScalarOperator> conjuncts, ColumnResolver resolver) {
         return YearMonthPreimage.derive(conjuncts, resolver);
     }
 
@@ -466,10 +482,12 @@ public final class FunctionPreimage {
     // ------------------------------------------------------------------------------------------------------------
 
     private static final class YearMonthPreimage {
-        static List<ScalarOperator> derive(List<ScalarOperator> conjuncts, ColumnResolver resolver) {
-            // keyed by the column operand, in conjunct order
+        static List<Joint> derive(List<ScalarOperator> conjuncts, ColumnResolver resolver) {
+            // keyed by the column operand, in conjunct order; the conjunct each year and part came from
             Map<ScalarOperator, Integer> years = new LinkedHashMap<>();
+            Map<ScalarOperator, ScalarOperator> yearInputs = new LinkedHashMap<>();
             Map<ScalarOperator, List<int[]>> parts = new LinkedHashMap<>();
+            Map<ScalarOperator, ScalarOperator> partInputs = new LinkedHashMap<>();
             for (ScalarOperator conjunct : conjuncts) {
                 CallOperator call;
                 List<ScalarOperator> values;
@@ -512,6 +530,7 @@ public final class FunctionPreimage {
                 if (months == 0) {
                     if (ints.size() == 1) {
                         years.put(column, ints.get(0));
+                        yearInputs.put(column, conjunct);
                     }
                 } else {
                     // [first month, months spanned] per value; an out-of-range value matches nothing, so skip it
@@ -523,10 +542,11 @@ public final class FunctionPreimage {
                     }
                     if (ranges.size() == ints.size() && !parts.containsKey(column)) {
                         parts.put(column, ranges);
+                        partInputs.put(column, conjunct);
                     }
                 }
             }
-            List<ScalarOperator> result = new ArrayList<>();
+            List<Joint> result = new ArrayList<>();
             for (Map.Entry<ScalarOperator, List<int[]>> entry : parts.entrySet()) {
                 Integer year = years.get(entry.getKey());
                 if (year == null || year < 1 || year > 9998) {
@@ -545,7 +565,8 @@ public final class FunctionPreimage {
                             : new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR, expr, one);
                 }
                 if (expr != null) {
-                    result.add(expr);
+                    result.add(new Joint(List.of(yearInputs.get(entry.getKey()), partInputs.get(entry.getKey())),
+                            expr));
                 }
             }
             return result;

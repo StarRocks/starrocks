@@ -3581,8 +3581,8 @@ public class IcebergMetadataTest extends TableTestBase {
 
     @Test
     public void testManifestListStatisticsCountYearAndMonthTogether() {
-        // one manifest per day partition of d: the statistics count with year(d) = 2024 AND month(d) = 3 and their
-        // preimages next to them, so the manifests keep the March days the two prune together
+        // one manifest per day partition of d: the statistics count with the March range year(d) = 2024 AND
+        // month(d) = 3 derive together, so the manifests keep the March days
         Schema schema = new Schema(required(1, "id", Types.IntegerType.get()), optional(2, "d", Types.DateType.get()));
         PartitionSpec spec = PartitionSpec.builderFor(schema).identity("d").build();
         TestTables.TestTable table = create(schema, spec, "tbYearMonth", 2);
@@ -3611,10 +3611,11 @@ public class IcebergMetadataTest extends TableTestBase {
         Statistics statistics = newStatsMetadata().getTableStatistics(context, icebergTable, colMap, null,
                 predicate, -1, versionRange);
         Assertions.assertEquals(7.0, statistics.getOutputRowCount(), 0.001);
-        // month(d) = 3 is estimated as the March range it derives with year(d) = 2024, and both ranges are in the
-        // count: nothing is left to estimate on it
+        // year(d) = 2024 and month(d) = 3 are estimated as the March range they derive together, without the year
+        // range next to it, and the range is in the count: nothing is left to estimate on them
         List<ScalarOperator> estimated = Utils.extractConjuncts(predicate);
-        Assertions.assertEquals(4, estimated.size(), estimated.toString());
+        Assertions.assertEquals(List.of("2: d >= 2024-03-01", "2: d < 2024-04-01"),
+                estimated.stream().map(ScalarOperator::toString).toList());
         Assertions.assertFalse(estimated.contains(monthEq) || estimated.contains(yearEq), estimated.toString());
         Assertions.assertEquals(estimated, statistics.getAppliedConjuncts());
         ConnectContext.remove();

@@ -4409,14 +4409,28 @@ out.append("${{dictMgr.NO_DICT_STRING_COLUMNS.contains(cid)}}")
 
     def assert_explain_costs_cardinality_between(self, query, low, high):
         """
-        assert every scan node's estimated cardinality (`cardinality=N` in explain costs) lies in [low, high].
+        assert every scan node's estimated cardinality in explain costs (`cardinality=N`, or `cardinality: N` as an
+        HDFS scan prints it) lies in [low, high]; the cardinalities of the other nodes are not checked.
         For an estimate that may legitimately move within bounds (e.g. a predicate left to a default selectivity),
         where pinning the exact number makes the case brittle.
         """
         sql = "explain costs %s" % query
         res = self.execute_sql(sql, True)
         plan_string = "\n".join(item[0] for item in res["result"])
-        cardinalities = [int(value) for value in re.findall(r"cardinality=(\d+)", plan_string)]
+        # split the plan into node blocks at the node headers (`  0:HdfsScanNode`, `  |----3:EXCHANGE`) and read the
+        # first cardinality of each scan node's block
+        cardinalities = []
+        in_scan = False
+        for line in plan_string.split("\n"):
+            header = re.match(r"^[\s|-]*\d+:(\S+)", line)
+            if header:
+                in_scan = header.group(1).endswith("ScanNode")
+                continue
+            if in_scan:
+                found = re.search(r"cardinality(?:=|: )(\d+)", line)
+                if found:
+                    cardinalities.append(int(found.group(1)))
+                    in_scan = False
         tools.assert_true(len(cardinalities) > 0, "no scan cardinality found in plan:\n %s" % plan_string)
         for cardinality in cardinalities:
             tools.assert_true(
