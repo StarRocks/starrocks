@@ -137,50 +137,6 @@ public class SPMPlanBindTest extends PlanTestBase {
     }
 
     @Test
-<<<<<<< HEAD
-=======
-    public void testSemanticSqlBaselineIsUnsupported() {
-        // SPM analyzes its statements as ordinary SQL, which refuses a Semantic query body.
-        String semanticSql = "grain: v1 "
-                + "select dimensions: v1 metrics: sum(v3) AS total from t0";
-
-        SemanticException usingException = Assertions.assertThrows(
-                SemanticException.class,
-                () -> SPMStmtExecutor.execute(connectContext, createBaselinePlanStmt(semanticSql)));
-        assertContains(usingException.getMessage(), "top-level semantic query");
-
-        SemanticException onException = Assertions.assertThrows(
-                SemanticException.class,
-                () -> SPMStmtExecutor.execute(
-                        connectContext, createBaselinePlanStmt(semanticSql, "select * from t0")));
-        assertContains(onException.getMessage(), "top-level semantic query");
-    }
-
-    @Test
-    public void testSemanticSqlShowBaselineIsUnsupported() {
-        ShowBaselinePlanStmt show = (ShowBaselinePlanStmt) SqlParser.parse("show baseline on grain: v1 "
-                + "select dimensions: v1 metrics: sum(v3) AS total from t0", connectContext.getSessionVariable()).get(0);
-
-        SemanticException exception = Assertions.assertThrows(
-                SemanticException.class, () -> SPMStmtExecutor.execute(connectContext, show));
-        assertContains(exception.getMessage(), "top-level semantic query");
-    }
-
-    @Test
-    public void testNestedSemanticSqlFallsThroughSpmAndFailsInQueryAnalyzer() {
-        String semanticSql = "grain: v1 select dimensions: v1 from t0";
-        StatementBase statement = SqlParser.parse(
-                "SELECT * FROM t0 WHERE v1 = (" + semanticSql + ")",
-                connectContext.getSessionVariable()).get(0);
-
-        Assertions.assertSame(statement, new SPMPlanner(connectContext).plan(statement));
-        SemanticException failure = Assertions.assertThrows(
-                SemanticException.class, () -> Analyzer.analyze(statement, connectContext));
-        assertContains(failure.getMessage(), "top-level semantic query");
-    }
-
-    @Test
->>>>>>> 076f45d049a... [BugFix][RB-1096] Reject aggregates, window functions and subqueries in the ORDER BY of a set operation (#72984)
     public void testBindScan() {
         SPMFunctions.enableSPMParamsPrint = false;
         CreateBaselinePlanStmt stmt = createBaselinePlanStmt("select * from t0 where v2 = 1");
