@@ -1,0 +1,34 @@
+-- name: test_reuse_fusion_virtual_column
+CREATE DATABASE test_reuse_fusion_virtual_column_${uuid0};
+-- result:
+-- !result
+USE test_reuse_fusion_virtual_column_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t_vcol (g VARCHAR(10), k INT, v INT) DUPLICATE KEY(g) DISTRIBUTED BY HASH(g) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t_vcol VALUES ('a', 1, 10), ('a', 1, 20), ('a', 2, 30), ('b', 1, 40);
+-- result:
+-- !result
+SELECT count(*), sum(s) FROM (SELECT _tablet_id_, sum(v) AS s FROM t_vcol GROUP BY _tablet_id_ UNION ALL SELECT _tablet_id_, sum(v) AS s FROM t_vcol GROUP BY _tablet_id_) u;
+-- result:
+2	200
+-- !result
+SELECT count(*) FROM (SELECT g, sum(v) AS s FROM t_vcol GROUP BY g UNION ALL SELECT g, sum(v) AS s FROM t_vcol GROUP BY g) u;
+-- result:
+4
+-- !result
+SET cbo_extract_common_plan = false;
+-- result:
+-- !result
+SELECT count(*), sum(s) FROM (SELECT _tablet_id_, sum(v) AS s FROM t_vcol GROUP BY _tablet_id_ UNION ALL SELECT _tablet_id_, sum(v) AS s FROM t_vcol GROUP BY _tablet_id_) u;
+-- result:
+2	200
+-- !result
+SET cbo_extract_common_plan = true;
+-- result:
+-- !result
+DROP DATABASE test_reuse_fusion_virtual_column_${uuid0} FORCE;
+-- result:
+-- !result

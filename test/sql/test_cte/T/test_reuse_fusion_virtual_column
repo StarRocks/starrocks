@@ -1,0 +1,13 @@
+-- name: test_reuse_fusion_virtual_column
+-- Two identical aggregations over a virtual column are fused into one scan by the common-plan extraction; the fused
+-- scan used to have no column for the virtual column and the planner failed with a NullPointerException.
+CREATE DATABASE test_reuse_fusion_virtual_column_${uuid0};
+USE test_reuse_fusion_virtual_column_${uuid0};
+CREATE TABLE t_vcol (g VARCHAR(10), k INT, v INT) DUPLICATE KEY(g) DISTRIBUTED BY HASH(g) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t_vcol VALUES ('a', 1, 10), ('a', 1, 20), ('a', 2, 30), ('b', 1, 40);
+SELECT count(*), sum(s) FROM (SELECT _tablet_id_, sum(v) AS s FROM t_vcol GROUP BY _tablet_id_ UNION ALL SELECT _tablet_id_, sum(v) AS s FROM t_vcol GROUP BY _tablet_id_) u;
+SELECT count(*) FROM (SELECT g, sum(v) AS s FROM t_vcol GROUP BY g UNION ALL SELECT g, sum(v) AS s FROM t_vcol GROUP BY g) u;
+SET cbo_extract_common_plan = false;
+SELECT count(*), sum(s) FROM (SELECT _tablet_id_, sum(v) AS s FROM t_vcol GROUP BY _tablet_id_ UNION ALL SELECT _tablet_id_, sum(v) AS s FROM t_vcol GROUP BY _tablet_id_) u;
+SET cbo_extract_common_plan = true;
+DROP DATABASE test_reuse_fusion_virtual_column_${uuid0} FORCE;
