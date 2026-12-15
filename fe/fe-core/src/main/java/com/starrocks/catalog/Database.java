@@ -282,11 +282,25 @@ public class Database extends MetaObject implements Writable {
                 }
                 ErrorReport.reportDdlException(ErrorCode.ERR_BAD_TABLE_ERROR, tableName);
             }
+<<<<<<< HEAD
             unprotectDropTemporaryTable(tableId, isForce, false);
             DropInfo info = new DropInfo(id, table.getId(), -1L, isForce);
             GlobalStateMgr.getCurrentState().getEditLog().logDropTable(info);
+=======
+            // A temporary table cannot be recovered. Journal a force drop for lake tables so
+            // followers and checkpoint replay also unbind the volume and schedule cleanup.
+            boolean forceCleanup = isForce || table.isCloudNativeTable();
+            DropInfo info = new DropInfo(id, table.getId(), -1L, forceCleanup);
+            GlobalStateMgr.getCurrentState().getEditLog().logDropTable(info, wal -> {
+                unprotectDropTemporaryTable(tableId, forceCleanup, false);
+            });
+>>>>>>> 796c27e ([BugFix] Release storage volume bindings when dropping lake temporary tables (#86907))
         } finally {
             locker.unLockDatabase(id, LockType.WRITE);
+        }
+
+        if (table.isCloudNativeTable()) {
+            table.delete(getId(), false);
         }
     }
 
