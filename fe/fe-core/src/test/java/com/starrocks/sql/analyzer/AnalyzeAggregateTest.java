@@ -552,4 +552,109 @@ public class AnalyzeAggregateTest {
         analyzeSuccess("select count(distinct b1) from test_object");
         analyzeSuccess("select count(distinct h1) from test_object");
     }
+<<<<<<< HEAD
+=======
+
+    @Test
+    public void testArrayAggDistinctRejectsMetricValues() {
+        for (String value : List.of("to_bitmap(v1)", "hll_hash(cast(v1 as varchar))",
+                "percentile_hash(cast(v1 as double))")) {
+            String error = "DISTINCT ARRAY_AGG is not supported for";
+            analyzeFail("select array_agg(distinct " + value + ") from t0", error);
+            analyzeFail("select array_agg(distinct " + value + " order by v2) from t0", error);
+            analyzeFail("select array_agg(distinct " + value + "), array_agg(distinct " +
+                    value + " order by v2) from t0", error);
+            analyzeFail("select array_agg(distinct " + value + ") over (partition by v2) from t0", error);
+            analyzeSuccess("select array_agg(" + value + ") from t0");
+        }
+        // These different singleton bitmaps collide in the native DISTINCT hash. They must never reach its
+        // unsupported equality implementation, which would report one value in release builds or assert in debug.
+        analyzeFail("select /*+set_var(new_planner_agg_stage=1) */ array_agg(distinct to_bitmap(x)) " +
+                        "from (values (878205294), (325291348)) t(x)",
+                "DISTINCT ARRAY_AGG is not supported for BITMAP type");
+    }
+
+    @Test
+    public void testArrayAggDistinctRejectsNestedMetricValues() {
+        for (String value : List.of("to_bitmap(v1)", "hll_hash(cast(v1 as varchar))",
+                "percentile_hash(cast(v1 as double))")) {
+            for (String nested : List.of("[" + value + "]", "named_struct('x', " + value + ")",
+                    "map(1, " + value + ")", "named_struct('x', [map(1, " + value + ")])")) {
+                String error = "DISTINCT ARRAY_AGG is not supported for";
+                analyzeFail("select array_agg(distinct " + nested + ") from t0", error);
+                analyzeFail("select array_agg(distinct " + nested + ") over (partition by v2) from t0", error);
+                analyzeSuccess("select array_agg(" + nested + ") from t0");
+            }
+        }
+    }
+
+    @Test
+    public void testMetricArrayCheckPreservesOtherDistinctPaths() {
+        analyzeSuccess("select count(distinct b1), count(distinct h1) from test_object");
+        analyzeSuccess("select count(distinct cast(v1 as variant)) from t0");
+        analyzeSuccess("select group_concat(distinct cast(v1 as variant)) from t0");
+        analyzeSuccess("select array_agg(distinct cast(v1 as variant)) from t0");
+        analyzeSuccess("select array_agg(distinct cast(v1 as variant) order by v2) from t0");
+        analyzeSuccess("select array_agg(distinct to_binary(cast(v1 as varchar))) from t0");
+        analyzeSuccess("select array_agg(distinct curtime()) from t0");
+    }
+
+    @Test
+    public void testDistinctOverGeo() {
+        for (String constructor : List.of("ST_GeogFromText(%s)", "ST_GeomFromText(%s, 'EPSG:3857')")) {
+            String geoTypeSql = constructor.startsWith("ST_Geog") ? "GEOGRAPHY" : "GEOMETRY('EPSG:3857')";
+            String error = "DISTINCT aggregation is not supported for " + geoTypeSql + " type";
+            String source = " from (select v1, v2, "
+                    + String.format(constructor, "if(v1 IS NULL, NULL, 'POINT (1 2)')") + " g from t0) t";
+            analyzeFail("select count(distinct v1, g)" + source, error);
+            analyzeFail("select count(distinct v1, g, v2)" + source, error);
+            analyzeFail("select 1" + source + " having count(distinct v1, g) > 0", error);
+            analyzeFail("select count(*)" + source + " order by count(distinct v1, g)", error);
+            analyzeFail("select count(distinct v1, g) over (partition by v2)" + source, error);
+            analyzeFail("select count(distinct g) over (partition by v2)" + source,
+                    "No matching function with signature: count(");
+            analyzeFail("select 1" + source + " having count(distinct g) > 0",
+                    "No matching function with signature: count(");
+            analyzeFail("select array_agg(distinct g)" + source, error);
+            for (String value : List.of("NULL", "'POINT EMPTY'", "'POINT (1 2)'")) {
+                analyzeFail("select count(distinct 1, " + String.format(constructor, value) + ")", error);
+            }
+            analyzeSuccess("select count(distinct ST_AsText(g)), count(distinct ST_AsBinary(g))" + source);
+        }
+        analyzeSuccess("select count(distinct v1, v2) from t0");
+        // Legacy one-argument ST_GeomFromText returns VARCHAR.
+        analyzeSuccess("select count(distinct ST_GeomFromText('POINT (1 2)'))");
+    }
+
+    @Test
+    public void testDistinctOverTypedNestedGeo() {
+        for (String geoSql : List.of("ST_GeogFromText('POINT (1 2)')",
+                "ST_GeomFromText('POINT (1 2)', 'EPSG:3857')")) {
+            Type geo = ((QueryStatement) analyzeSuccess("select " + geoSql)).getQueryRelation()
+                    .getRelationFields().getFieldByIndex(0).getType();
+            String geoTypeSql = geoSql.startsWith("ST_Geog") ? "GEOGRAPHY" : "GEOMETRY('EPSG:3857')";
+            for (Type type : List.of(geo, new ArrayType(geo), new MapType(VarcharType.VARCHAR, geo),
+                    new StructType(List.of(geo)), new ArrayType(new StructType(List.of(geo))))) {
+                SlotRef argument = new SlotRef(null, "g");
+                argument.setType(type);
+                FunctionCallExpr call = new FunctionCallExpr("count",
+                        new FunctionParams(true, List.of(new IntLiteral(1), argument)));
+                call.setFn(FunctionAnalyzer.getAnalyzedFunction(AnalyzeTestUtil.getConnectContext(), call,
+                        new Type[] {call.getChild(0).getType(), type}));
+                Assertions.assertNotNull(call.getFn());
+                // Call the owning guard directly: SQL analysis rejects nested geo earlier via 7.0a.
+                SemanticException error = Assertions.assertThrows(SemanticException.class,
+                        () -> FunctionAnalyzer.analyze(call));
+                String expectedPrefix = "DISTINCT aggregation is not supported for ";
+                if (type.isGeoType()) {
+                    expectedPrefix += geoTypeSql + " type";
+                } else if (type.isArrayType() && ((ArrayType) type).getItemType().isGeoType()) {
+                    expectedPrefix += "ARRAY<" + geoTypeSql + "> type";
+                }
+                Assertions.assertTrue(error.getMessage().contains(expectedPrefix), error.getMessage());
+                Assertions.assertTrue(error.getMessage().contains(geoTypeSql), error.getMessage());
+            }
+        }
+    }
+>>>>>>> 48b2aab ([BugFix] Fix DISTINCT execution for split and multi-call aggregates (#86958))
 }
