@@ -24,7 +24,10 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
+import java.io.Closeable;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.net.URI;
@@ -53,6 +56,7 @@ import static com.starrocks.connector.delta.DeltaLakeCatalogProperties.DELTA_LAK
  * </ul>
  */
 public class FileBasedDeltaLakeMetastore extends DeltaLakeMetastore {
+    private static final Logger LOG = LogManager.getLogger(FileBasedDeltaLakeMetastore.class);
 
     public FileBasedDeltaLakeMetastore(String catalogName, String warehouse, Configuration hdfsConfiguration,
                                        DeltaLakeCatalogProperties properties) {
@@ -128,8 +132,8 @@ public class FileBasedDeltaLakeMetastore extends DeltaLakeMetastore {
 
         @Override
         public List<String> getAllDatabaseNames() {
-            try {
-                FileSystem fs = getFileSystem();
+            try (FileSystemScope scope = openFileSystem()) {
+                FileSystem fs = scope.fileSystem();
                 List<String> databases = new ArrayList<>();
                 for (Path dir : listVisibleDirectories(fs, warehouse)) {
                     if (!isDeltaTable(fs, dir)) {
@@ -153,8 +157,8 @@ public class FileBasedDeltaLakeMetastore extends DeltaLakeMetastore {
             if (dbPath == null) {
                 return tables;
             }
-            try {
-                FileSystem fs = getFileSystem();
+            try (FileSystemScope scope = openFileSystem()) {
+                FileSystem fs = scope.fileSystem();
                 // A table directory is not a database. Checking first also avoids listing its data files.
                 if (isDeltaTable(fs, dbPath)) {
                     return tables;
@@ -181,8 +185,8 @@ public class FileBasedDeltaLakeMetastore extends DeltaLakeMetastore {
             if (dbPath == null) {
                 throw new StarRocksConnectorException("Database %s does not exist", dbName);
             }
-            try {
-                FileSystem fs = getFileSystem();
+            try (FileSystemScope scope = openFileSystem()) {
+                FileSystem fs = scope.fileSystem();
                 FileStatus status = getFileStatusOrNull(fs, dbPath);
                 if (status == null || !status.isDirectory() || isDeltaTable(fs, dbPath)) {
                     throw new StarRocksConnectorException("Database %s does not exist", dbName);
@@ -207,8 +211,8 @@ public class FileBasedDeltaLakeMetastore extends DeltaLakeMetastore {
             if (tablePath == null) {
                 throw new DeltaLakeTableNotFoundException(dbName, tableName);
             }
-            try {
-                FileSystem fs = getFileSystem();
+            try (FileSystemScope scope = openFileSystem()) {
+                FileSystem fs = scope.fileSystem();
                 Path deltaLog = new Path(tablePath, DELTA_LOG_DIR);
                 FileStatus deltaLogStatus = getFileStatusOrNull(fs, deltaLog);
                 if (deltaLogStatus == null || !deltaLogStatus.isDirectory()) {
@@ -228,8 +232,8 @@ public class FileBasedDeltaLakeMetastore extends DeltaLakeMetastore {
             if (tablePath == null) {
                 return false;
             }
-            try {
-                return isDeltaTable(getFileSystem(), tablePath);
+            try (FileSystemScope scope = openFileSystem()) {
+                return isDeltaTable(scope.fileSystem(), tablePath);
             } catch (IOException e) {
                 throw new StarRocksConnectorException(String.format("Failed to check table %s.%s at %s: %s",
                         dbName, tableName, tablePath, e.getMessage()), e);
@@ -281,8 +285,43 @@ public class FileBasedDeltaLakeMetastore extends DeltaLakeMetastore {
                     && childUri.getPath().equals(parentPath + "/" + name);
         }
 
-        private FileSystem getFileSystem() throws IOException {
-            return warehouse.getFileSystem(hdfsConfiguration);
+        /**
+         * Returns the shared, cached client unless the warehouse scheme disables the Hadoop FileSystem cache. Then
+         * every lookup would create a client nobody closes, so this creates one that the scope closes.
+         */
+        FileSystemScope openFileSystem() throws IOException {
+            URI uri = warehouse.toUri();
+            if (hdfsConfiguration.getBoolean(String.format("fs.%s.impl.disable.cache", uri.getScheme()), false)) {
+                return new FileSystemScope(FileSystem.newInstance(uri, hdfsConfiguration), true);
+            }
+            return new FileSystemScope(FileSystem.get(uri, hdfsConfiguration), false);
+        }
+
+        static final class FileSystemScope implements Closeable {
+            private final FileSystem fileSystem;
+            private final boolean owned;
+
+            FileSystemScope(FileSystem fileSystem, boolean owned) {
+                this.fileSystem = fileSystem;
+                this.owned = owned;
+            }
+
+            FileSystem fileSystem() {
+                return fileSystem;
+            }
+
+            @Override
+            public void close() {
+                if (!owned) {
+                    return;
+                }
+                try {
+                    fileSystem.close();
+                } catch (IOException e) {
+                    // A close failure must not hide the result or the error of the lookup itself.
+                    LOG.warn("Failed to close file system {}", fileSystem.getUri(), e);
+                }
+            }
         }
 
         private static List<Path> listVisibleDirectories(FileSystem fs, Path dir) throws IOException {

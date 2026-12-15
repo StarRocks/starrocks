@@ -28,6 +28,8 @@ import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.metastore.MetastoreTable;
 import io.delta.kernel.defaults.engine.DefaultEngine;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.FileStatus;
+import org.apache.hadoop.fs.RawLocalFileSystem;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -46,6 +48,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import static com.starrocks.connector.delta.DeltaLakeCatalogProperties.DELTA_LAKE_CATALOG_WAREHOUSE;
@@ -410,6 +413,94 @@ public class FileBasedDeltaLakeMetastoreTest {
         Assertions.assertTrue(e.getMessage().contains("invalidated cache"), e.getMessage());
         Assertions.assertFalse(cachingMetastore.isTablePresent(orders));
         Assertions.assertFalse(cachingMetastore.getAllTableNames("sales").contains("orders"));
+    }
+
+    /**
+     * A local file system under its own scheme that counts the clients created and closed, and can fail lookups.
+     */
+    public static class CountingFileSystem extends RawLocalFileSystem {
+        static final AtomicInteger CREATED = new AtomicInteger();
+        static final AtomicInteger CLOSED = new AtomicInteger();
+        static volatile boolean failStatus = false;
+
+        public CountingFileSystem() {
+            CREATED.incrementAndGet();
+        }
+
+        @Override
+        public URI getUri() {
+            return URI.create("countfs:///");
+        }
+
+        @Override
+        public String getScheme() {
+            return "countfs";
+        }
+
+        @Override
+        public FileStatus getFileStatus(org.apache.hadoop.fs.Path path) throws IOException {
+            if (failStatus) {
+                throw new IOException("injected failure");
+            }
+            return super.getFileStatus(path);
+        }
+
+        @Override
+        public void close() throws IOException {
+            CLOSED.incrementAndGet();
+            super.close();
+        }
+    }
+
+    private static Configuration countingConfiguration(boolean disableCache) {
+        Configuration conf = new Configuration();
+        conf.set("fs.countfs.impl", CountingFileSystem.class.getName());
+        conf.setBoolean("fs.countfs.impl.disable.cache", disableCache);
+        return conf;
+    }
+
+    private String countingWarehouse() {
+        return "countfs://" + warehouse.toUri().getPath();
+    }
+
+    @Test
+    public void testFileSystemClientsAreClosedOnlyWhenOwned() {
+        for (boolean disableCache : new boolean[] {true, false}) {
+            FileBasedDeltaLakeMetastore.FileSystemMetastore counting = new FileBasedDeltaLakeMetastore.FileSystemMetastore(
+                    FileBasedDeltaLakeMetastore.parseWarehouse(countingWarehouse()), countingConfiguration(disableCache));
+            List<Runnable> lookups = List.of(
+                    counting::getAllDatabaseNames,
+                    () -> counting.getAllTableNames("sales"),
+                    () -> counting.getDb("sales"),
+                    () -> counting.getMetastoreTable("sales", "orders"),
+                    () -> counting.tableExists("sales", "orders"));
+            for (boolean fail : new boolean[] {false, true}) {
+                CountingFileSystem.CREATED.set(0);
+                CountingFileSystem.CLOSED.set(0);
+                CountingFileSystem.failStatus = fail;
+                try {
+                    for (Runnable lookup : lookups) {
+                        if (fail) {
+                            Assertions.assertThrows(StarRocksConnectorException.class, lookup::run);
+                        } else {
+                            lookup.run();
+                        }
+                    }
+                } finally {
+                    CountingFileSystem.failStatus = false;
+                }
+                String scenario = "disableCache=" + disableCache + ", fail=" + fail;
+                if (disableCache) {
+                    // One client per lookup, each closed on success and on failure.
+                    Assertions.assertEquals(lookups.size(), CountingFileSystem.CREATED.get(), scenario);
+                    Assertions.assertEquals(lookups.size(), CountingFileSystem.CLOSED.get(), scenario);
+                } else {
+                    // The shared, cached client is reused and left open.
+                    Assertions.assertTrue(CountingFileSystem.CREATED.get() <= 1, scenario);
+                    Assertions.assertEquals(0, CountingFileSystem.CLOSED.get(), scenario);
+                }
+            }
+        }
     }
 
     @Test
