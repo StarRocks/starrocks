@@ -2118,7 +2118,9 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VariableMgr.VarAttr(name = ENABLE_LOW_CARDINALITY_OPTIMIZE_FOR_UNION_ALL)
     private boolean enableLowCardinalityOptimizeForUnionAll = true;
 
-    @VariableMgr.VarAttr(name = LOW_CARDINALITY_OPTIMIZE_V2)
+    // Deprecated: the v1 global dict rewrite was removed and v2 is always used.
+    // Kept as a no-op so existing SET statements and query dumps still work.
+    @VariableMgr.VarAttr(name = LOW_CARDINALITY_OPTIMIZE_V2, flag = VariableMgr.INVISIBLE)
     private boolean useLowCardinalityOptimizeV2 = true;
 
     // Deprecated: global dict on lake was removed. Kept as a no-op so existing SET statements still work.
@@ -5622,14 +5624,6 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnableLowCardinalityOptimizeForUnionAll(boolean enableLowCardinalityOptimizeForUnionAll) {
         this.enableLowCardinalityOptimizeForUnionAll = enableLowCardinalityOptimizeForUnionAll;
-    }
-
-    public boolean isUseLowCardinalityOptimizeV2() {
-        return useLowCardinalityOptimizeV2;
-    }
-
-    public void setUseLowCardinalityOptimizeV2(boolean useLowCardinalityOptimizeV2) {
-        this.useLowCardinalityOptimizeV2 = useLowCardinalityOptimizeV2;
     }
 
     public boolean isEnableRewriteGroupingsetsToUnionAll() {

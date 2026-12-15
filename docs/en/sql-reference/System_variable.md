@@ -1598,7 +1598,7 @@ Specifies the maximum number of unqualified data rows that can be logged. Valid 
 ### low_cardinality_optimize_v2
 
 * **Scope**: Session
-* **Description**: Session-level boolean that selects which low-cardinality optimization rewrite strategy the optimizer applies. When `true` the optimizer will attempt the V2 rewrite strategy implemented by `LowCardinalityRewriteRule` (uses `DecodeCollector` / `DecodeRewriter` to encode/decode low-cardinality VARCHAR columns). When `false` the optimizer falls back to the legacy rewrite strategy implemented by `AddDecodeNodeForDictStringRule`. Execution of either rewrite also requires `enableLowCardinalityOptimize` to be enabled; if `enableLowCardinalityOptimize` is disabled, no low-cardinality rewrite is performed. The variable is checked in optimizer tree-rewrite paths to choose the appropriate transformation.
+* **Description**: Deprecated and has no effect. The legacy low-cardinality rewrite (`AddDecodeNodeForDictStringRule`) was removed, and the optimizer always uses `LowCardinalityRewriteRule` when `cbo_enable_low_cardinality_optimize` is enabled. The variable is kept so that existing `SET` statements still succeed.
 * **Default**: `true`
 * **Data Type**: boolean
 * **Introduced in**: v3.3.0, v3.4.0, v3.5.0
