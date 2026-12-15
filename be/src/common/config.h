@@ -2972,6 +2972,9 @@ CONF_mInt32(merge_commit_txn_state_poll_interval_ms, "2000");
 CONF_mInt32(merge_commit_txn_state_poll_max_fail_times, "2");
 
 CONF_mBool(enable_load_spill, "true");
+// Allow load spilling to fall back to remote storage when local allocation or writes fail.
+// Read when each load spill block manager is initialized; false keeps load spilling on local disk only.
+CONF_mBool(enable_load_spill_to_remote_storage, "true");
 // Max chunk bytes which allow to spill per flush. Default is 10MB.
 CONF_mInt64(load_spill_max_chunk_bytes, "10485760");
 // Max merge input bytes during spill merge. Default is 1024MB.
