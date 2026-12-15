@@ -65,6 +65,7 @@
 #include "storage/rowset/bitmap_index_writer.h"
 #include "storage/rowset/bitshuffle_page.h"
 #include "storage/rowset/bloom_filter_index_writer.h"
+#include "storage/rowset/dict_page.h"
 #include "storage/rowset/encoding_info.h"
 #include "storage/rowset/json_column_writer.h"
 #include "storage/rowset/map_column_writer.h"
@@ -1299,7 +1300,11 @@ inline EncodingTypePB DictColumnWriter::speculate_encoding(const Column& column)
 
     if (row_count > dictionary_min_rowcount) {
         using CppType = typename RunTimeTypeTraits<Type>::CppType;
-        phmap::flat_hash_set<CppType> hash_set;
+        // Count distinct values the way DictPageBuilder keys its dictionary, so the count matches the number of
+        // entries the dictionary will take (for FLOAT and DOUBLE, +0.0 and -0.0 are two values and the copies of
+        // one NaN are one).
+        phmap::flat_hash_set<CppType, typename DictKeyTraits<CppType>::Hash, typename DictKeyTraits<CppType>::Eq>
+                hash_set;
         for (size_t i = 0; i < row_count; i++) {
             CppType value = numerical_col->immutable_data()[i];
             hash_set.insert(value);
