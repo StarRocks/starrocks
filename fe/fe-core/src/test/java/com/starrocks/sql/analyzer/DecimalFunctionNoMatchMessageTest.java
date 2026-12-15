@@ -35,7 +35,7 @@ public class DecimalFunctionNoMatchMessageTest {
     @Test
     public void testIfWithIncompatibleBranches() {
         analyzeFail("select if(v1 > 1, v_varbinary, cast(v1 as decimal(10, 2))) from tbinary, t0",
-                "No matching function with signature: if(boolean, varbinary(1048576), decimal(10, 2))");
+                "No matching function with signature: if(boolean, varbinary, decimal(10, 2))");
     }
 
     @Test
