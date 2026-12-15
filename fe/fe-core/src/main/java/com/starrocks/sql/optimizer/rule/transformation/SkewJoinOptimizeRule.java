@@ -21,6 +21,7 @@ import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.TableFunction;
 import com.starrocks.common.Pair;
 import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.ast.HintNode;
 import com.starrocks.sql.ast.JoinOperator;
 import com.starrocks.sql.ast.expression.BinaryType;
@@ -238,11 +239,45 @@ public class SkewJoinOptimizeRule extends TransformationRule {
                 }
             }
 
+            if (context.getSessionVariable().isEnableSkewJoinBroadcastGuard() && hasSmallBroadcastBuildSide(input, context)) {
+                return false;
+            }
             joinOperator.setSkewColumn(skewJoinColumn);
             joinOperator.setSkewValues(skewValues);
             return true;
         }
         return false;
+    }
+
+    private static boolean hasSmallBroadcastBuildSide(OptExpression input, OptimizerContext context) {
+        LogicalJoinOperator join = (LogicalJoinOperator) input.getOp();
+        String hint = join.getJoinHint();
+        if (HintNode.HINT_JOIN_SHUFFLE.equals(hint) || HintNode.HINT_JOIN_BUCKET.equals(hint) ||
+                HintNode.HINT_JOIN_COLOCATE.equals(hint)) {
+            return false;
+        }
+        SessionVariable sessionVariable = context.getSessionVariable();
+        OptExpression build = input.inputAt(1);
+        Statistics stats = build.getStatistics();
+        if (sessionVariable.getBroadcastRowCountLimit() <= 0 || stats == null || stats.isTableRowCountMayInaccurate()) {
+            return false;
+        }
+        double rows = stats.getOutputRowCount();
+        double bytes = stats.getOutputSize(build.getOutputColumns());
+        OptExpression probe = input.inputAt(0);
+        if (probe.getStatistics().isTableRowCountMayInaccurate()) {
+            return false;
+        }
+        double probeBytes = probe.getStatistics().getOutputSize(probe.getOutputColumns());
+        var connectContext = context.getConnectContext();
+        int nodeCount = Math.max(1, connectContext.getAliveBackendNumber() + connectContext.getAliveComputeNumber());
+        double replicatedBytes = bytes * nodeCount;
+        // Use the memory threshold as a total replicated-byte budget for this guard.
+        // Require the probe to be substantially larger than the replicated build.
+        // This is an eligibility heuristic; the optimizer can still choose shuffle.
+        return bytes > 0 && rows <= sessionVariable.getBroadcastRowCountLimit() &&
+                replicatedBytes <= sessionVariable.getBroadcastMemThreshold() &&
+                probeBytes >= replicatedBytes * sessionVariable.getBroadcastRightTableScaleFactor();
     }
 
     @Override

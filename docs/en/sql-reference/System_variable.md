@@ -1252,6 +1252,17 @@ If a Join (other than Broadcast Join and Replicated Join) has multiple equi-join
 * **Default**: false
 * **Introduced in**: v3.2.3
 
+### enable_skew_join_broadcast_guard
+
+* **Description**: Whether automatic v1 skew-join rewriting skips salting for eligible INNER and LEFT OUTER joins when the current right input is estimated to be small enough to broadcast. This is a heuristic: it does not force broadcast, and the optimizer may still choose shuffle.
+* **Default**: `false`
+* **Data type**: Boolean
+* **Scope**: Session, Global
+* **Prerequisites**: `enable_optimize_skew_join_v1=true`, `enable_optimize_skew_join_v2=false`, and `enable_stats_to_optimize_skew_join=true`.
+* **Eligibility**: Neither input's row count may be flagged inaccurate. The right input must have a positive estimated byte size and a row count within a positive `broadcast_row_limit`. Its replicated size is `buildBytes * max(1, aliveBEs + aliveCNs)`, counting alive backend and compute nodes. The left input's estimated byte size must be at least this replicated size multiplied by `broadcast_right_table_scale_factor`.
+* **Memory budget**: The replicated size must not exceed [broadcast_mem_threshold](#broadcast_mem_threshold). This guard uses that threshold as a **total replicated-byte budget across nodes**, unlike its per-backend meaning in ordinary broadcast costing. Increasing it allows the guard to skip salting for larger replicated inputs.
+* **Hints**: `SHUFFLE`, `BUCKET`, and `COLOCATE` hints bypass the guard. Explicit `SKEW` hints are also unaffected by the guard.
+
 ### enable_sort_aggregate
 
 * **Description**: Specifies whether to enable sorted streaming. `true` indicates sorted streaming is enabled to sort data in data streams.
