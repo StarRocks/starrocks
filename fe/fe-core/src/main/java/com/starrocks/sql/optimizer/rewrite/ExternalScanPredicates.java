@@ -123,6 +123,46 @@ public final class ExternalScanPredicates {
     }
 
     /**
+     * A preimage of several conjuncts together ({@link FunctionPreimage#deriveJoint}), split into conjuncts.
+     */
+    public record JointPreimage(List<ScalarOperator> inputs, List<ScalarOperator> pieces) {
+    }
+
+    /**
+     * The preimages among {@link #forFileSkipping} that come from several conjuncts together, with the conjuncts
+     * they come from: the statistics replace those conjuncts as a group.
+     */
+    public static List<JointPreimage> jointForFileSkipping(Connector connector, List<ScalarOperator> conjuncts,
+                                                           FunctionPreimage.ColumnResolver resolver) {
+        if (conjuncts.isEmpty() || !isFunctionPruningEnabled(connector)) {
+            return List.of();
+        }
+        try {
+            List<JointPreimage> result = new ArrayList<>();
+            for (FunctionPreimage.Joint joint : FunctionPreimage.deriveJoint(conjuncts, resolver)) {
+                result.add(new JointPreimage(joint.inputs(), Utils.extractConjuncts(joint.preimage())));
+            }
+            return result;
+        } catch (RuntimeException e) {
+            LOG.debug("failed to derive {} joint preimages", connector, e);
+            return List.of();
+        }
+    }
+
+    /**
+     * The preimages among {@link #forPartitionPruning} that come from several conjuncts together, with the conjuncts
+     * they come from; one with a disjunction the partition pruning leaves out is left out too.
+     */
+    public static List<JointPreimage> jointForPartitionPruning(Connector connector, List<ScalarOperator> conjuncts,
+                                                               FunctionPreimage.ColumnResolver resolver,
+                                                               Set<ColumnRefOperator> partitionColumns) {
+        return jointForFileSkipping(connector, conjuncts, resolver).stream()
+                .filter(joint -> joint.pieces().stream().allMatch(piece -> !FunctionPreimage.isDisjunction(piece)
+                        || partitionColumns.containsAll(Utils.extractColumnRef(piece))))
+                .toList();
+    }
+
+    /**
      * Predicates to add to the BE scan conjuncts, so the BE prunes row groups (it only does so on a bare column);
      * without disjunctions, see {@link FunctionPreimage#deriveRangePredicates}.
      */

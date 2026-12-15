@@ -68,26 +68,39 @@ public final class PaimonPartitionPredicates {
      * The column predicates implied by the function predicates among {@code conjuncts}, on columns of {@code table}.
      */
     public static List<ScalarOperator> preimages(Table table, List<ScalarOperator> conjuncts) {
-        RowType rowType = table.rowType();
         return ExternalScanPredicates.forFileSkipping(ExternalScanPredicates.Connector.PAIMON, conjuncts,
-                (operand, kind) -> {
-                    if (!(operand instanceof ColumnRefOperator ref)) {
-                        return false;
-                    }
-                    DataType type = fieldType(rowType, ref.getName());
-                    if (type == null) {
-                        return false;
-                    }
-                    DataTypeRoot root = type.getTypeRoot();
-                    // A TIMESTAMP above microsecond precision is truncated to microseconds when read through JNI, so a
-                    // range derived from the stored value could exclude a row that matches as read. A CHAR value is
-                    // stored padded and may be read unpadded (ORC), so it is not used either.
-                    return switch (kind) {
-                        case TEMPORAL -> root == DataTypeRoot.DATE || (root == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE
-                                && DataTypeChecks.getPrecision(type) <= MAX_TIMESTAMP_PRECISION);
-                        case STRING -> root == DataTypeRoot.VARCHAR;
-                    };
-                });
+                preimageResolver(table));
+    }
+
+    /**
+     * The preimages among {@link #preimages} that come from several conjuncts together, with those conjuncts.
+     */
+    public static List<ExternalScanPredicates.JointPreimage> jointPreimages(Table table,
+                                                                            List<ScalarOperator> conjuncts) {
+        return ExternalScanPredicates.jointForFileSkipping(ExternalScanPredicates.Connector.PAIMON, conjuncts,
+                preimageResolver(table));
+    }
+
+    private static FunctionPreimage.ColumnResolver preimageResolver(Table table) {
+        RowType rowType = table.rowType();
+        return (operand, kind) -> {
+            if (!(operand instanceof ColumnRefOperator ref)) {
+                return false;
+            }
+            DataType type = fieldType(rowType, ref.getName());
+            if (type == null) {
+                return false;
+            }
+            DataTypeRoot root = type.getTypeRoot();
+            // A TIMESTAMP above microsecond precision is truncated to microseconds when read through JNI, so a
+            // range derived from the stored value could exclude a row that matches as read. A CHAR value is
+            // stored padded and may be read unpadded (ORC), so it is not used either.
+            return switch (kind) {
+                case TEMPORAL -> root == DataTypeRoot.DATE || (root == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE
+                        && DataTypeChecks.getPrecision(type) <= MAX_TIMESTAMP_PRECISION);
+                case STRING -> root == DataTypeRoot.VARCHAR;
+            };
+        };
     }
 
     /**
