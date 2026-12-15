@@ -399,7 +399,7 @@ static StatusOr<TabletMetadataPtr> do_publish_version(TabletManager* tablet_mgr,
                                                       int64_t base_version, int64_t new_version,
                                                       std::span<const TxnInfoPB> txns, bool skip_write_tablet_metadata,
                                                       int64_t fe_built_version, InitialMetadataOrder base_version_order,
-                                                      bool is_retry_publish) {
+                                                      bool is_retry_publish, bool enable_tablet_write_log) {
     if (txns.size() == 1 && (txns[0].txn_id() == EMPTY_TXNLOG_TXNID || txns[0].txn_type() == TXN_TABLET_RESHARD)) {
         LOG(INFO) << "publish version tablet_info: " << tablet_info << ", txn: " << txns[0].DebugString()
                   << ", base_version: " << base_version << ", new_version: " << new_version;
@@ -627,7 +627,7 @@ static StatusOr<TabletMetadataPtr> do_publish_version(TabletManager* tablet_mgr,
             // reading that version back from storage.
             log_applier = new_txn_log_applier(Tablet(tablet_mgr, tablet_info.get_tablet_id_in_metadata()), new_metadata,
                                               new_version, txns[i].rebuild_pindex(), skip_write_tablet_metadata,
-                                              base_metadata);
+                                              base_metadata, enable_tablet_write_log);
 
             if (new_metadata->compaction_inputs_size() > 0) {
                 new_metadata->mutable_compaction_inputs()->Clear();
@@ -828,13 +828,14 @@ static StatusOr<TabletMetadataPtr> do_publish_version(TabletManager* tablet_mgr,
 StatusOr<TabletMetadataPtr> publish_version(TabletManager* tablet_mgr, const PublishTabletInfo& tablet_info,
                                             int64_t base_version, int64_t new_version, std::span<const TxnInfoPB> txns,
                                             bool skip_write_tablet_metadata, int64_t fe_built_version,
-                                            InitialMetadataOrder base_version_order, bool is_retry_publish) {
+                                            InitialMetadataOrder base_version_order, bool is_retry_publish,
+                                            bool enable_tablet_write_log) {
     // What a publish reads -- tablet metadata, txn logs, delete files, primary key indexes, the rows a partial update
     // completes -- is the remote I/O of a load, one flow per transaction whatever tablets it publishes. A batch reads as
     // its first transaction, except in the steps of one transaction (see do_publish_version).
     ScopedRemoteReadContext remote_read_scope(RemoteReadContext::for_load(txns.empty() ? 0 : txns[0].txn_id()));
     auto res = do_publish_version(tablet_mgr, tablet_info, base_version, new_version, txns, skip_write_tablet_metadata,
-                                  fe_built_version, base_version_order, is_retry_publish);
+                                  fe_built_version, base_version_order, is_retry_publish, enable_tablet_write_log);
     // A primary key publish fails with MemoryLimitExceeded when it runs past the update memory limit. Its failed
     // applier has already dropped this tablet's index from the cache; shrink the indexes other tablets keep so
     // that the retry has memory to load into. Any other publish only checks the urgent level: the background

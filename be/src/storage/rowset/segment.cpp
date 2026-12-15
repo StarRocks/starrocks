@@ -378,11 +378,14 @@ struct SegmentZoneMapPruner {
     const SegmentReadOptions& read_options;
 };
 
+bool Segment::pruned_by_segment_zone_map(const SegmentReadOptions& read_options) {
+    return config::enable_index_segment_level_zonemap_filter &&
+           read_options.pred_tree_for_zone_map.visit(SegmentZoneMapPruner{this, read_options});
+}
+
 Status Segment::_prune_by_segment_zone_map(const SegmentReadOptions& read_options) {
     SCOPED_RAW_TIMER(&read_options.stats->segment_zone_map_filter_ns);
-    const auto pruned = config::enable_index_segment_level_zonemap_filter &&
-                        read_options.pred_tree_for_zone_map.visit(SegmentZoneMapPruner{this, read_options});
-    if (pruned) {
+    if (pruned_by_segment_zone_map(read_options)) {
         if (read_options.is_first_split_of_segment) {
             read_options.stats->segment_stats_filtered += num_rows();
         }

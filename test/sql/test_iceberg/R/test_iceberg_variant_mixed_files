@@ -1,5 +1,5 @@
 -- name: test_iceberg_variant_mixed_files
-function: create_iceberg_catalog("iceberg_variant_mixed_${uuid0}", {"iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_mixed_files/${uuid0}/warehouse/"})
+function: create_catalog("iceberg_variant_mixed_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_mixed_files/${uuid0}/warehouse/"})
 -- result:
 None
 -- !result
@@ -117,7 +117,7 @@ shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_variant_mixed_files/${
 
 -- !result
 -- name: test_iceberg_variant_schema_evolution
-function: create_iceberg_catalog("iceberg_variant_evo_${uuid0}", {"iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_schema_evolution/${uuid0}/warehouse/"})
+function: create_catalog("iceberg_variant_evo_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_schema_evolution/${uuid0}/warehouse/"})
 -- result:
 None
 -- !result
@@ -366,7 +366,7 @@ shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_variant_schema_evoluti
 
 -- !result
 -- name: test_iceberg_variant_shredded_pruning
-function: create_iceberg_catalog("iceberg_variant_prune_${uuid0}", {"iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_shredded_pruning/${uuid0}/warehouse/"})
+function: create_catalog("iceberg_variant_prune_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_shredded_pruning/${uuid0}/warehouse/"})
 -- result:
 None
 -- !result

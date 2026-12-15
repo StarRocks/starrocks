@@ -202,6 +202,12 @@ message PTabletWriterOpenRequest {
         // the physical shape of JSON columns the delta writer produces, replacing the lookup in the
         // tablet metadata cache (empty before a tablet's first publish under light_weight_tablet_creation).
         optional FlatJsonConfigPB flat_json_config = 6;
+
+        // Enterprise-only fields start at 300, reserve some fields for upstream StarRocks so a sync
+        // never collides on ordinals.
+        // The destination table's enable_tablet_write_log property: its delta writers record their
+        // writes in be_tablet_write_log even when the CN's enable_tablet_write_log config is off.
+        optional bool enable_tablet_write_log = 300;
     };
 
     required PUniqueId id = 1;

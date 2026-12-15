@@ -736,6 +736,8 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String ENABLE_DELTA_LAKE_FUNCTION_PREDICATE_PRUNING =
             "enable_delta_lake_function_predicate_pruning";
     public static final String ENABLE_HIVE_FUNCTION_PREDICATE_PRUNING = "enable_hive_function_predicate_pruning";
+    public static final String ENABLE_FLUSS_FUNCTION_PREDICATE_PRUNING = "enable_fluss_function_predicate_pruning";
+    public static final String ENABLE_PAIMON_FUNCTION_PREDICATE_PRUNING = "enable_paimon_function_predicate_pruning";
 
     public static final String DISABLE_TABLE_STATS_FROM_METADATA_FOR_SINGLE_TABLE =
             "disable_table_stats_from_metadata_for_single_table";
@@ -2116,7 +2118,9 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VariableMgr.VarAttr(name = ENABLE_LOW_CARDINALITY_OPTIMIZE_FOR_UNION_ALL)
     private boolean enableLowCardinalityOptimizeForUnionAll = true;
 
-    @VariableMgr.VarAttr(name = LOW_CARDINALITY_OPTIMIZE_V2)
+    // Deprecated: the v1 global dict rewrite was removed and v2 is always used.
+    // Kept as a no-op so existing SET statements and query dumps still work.
+    @VariableMgr.VarAttr(name = LOW_CARDINALITY_OPTIMIZE_V2, flag = VariableMgr.INVISIBLE)
     private boolean useLowCardinalityOptimizeV2 = true;
 
     // Deprecated: global dict on lake was removed. Kept as a no-op so existing SET statements still work.
@@ -3640,9 +3644,20 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = ENABLE_DELTA_LAKE_FUNCTION_PREDICATE_PRUNING)
     private boolean enableDeltaLakeFunctionPredicatePruning = true;
 
-    // Prune Hive partitions and row groups on the column preimage of predicates on functions of it (year(), ...).
+    // Prune Hive and Hudi partitions and row groups on the column preimage of predicates on functions of it
+    // (year(), ...), and prune their partitions by any expression over partition columns.
     @VarAttr(name = ENABLE_HIVE_FUNCTION_PREDICATE_PRUNING)
     private boolean enableHiveFunctionPredicatePruning = true;
+
+    // Prune Fluss partitions on the column preimage of predicates on functions of it (year(), ...) and by any
+    // expression over partition columns.
+    @VarAttr(name = ENABLE_FLUSS_FUNCTION_PREDICATE_PRUNING)
+    private boolean enableFlussFunctionPredicatePruning = true;
+
+    // Prune Paimon files on the column preimage of predicates on functions of it (year(), ...), and Paimon splits
+    // by any expression over partition columns.
+    @VarAttr(name = ENABLE_PAIMON_FUNCTION_PREDICATE_PRUNING)
+    private boolean enablePaimonFunctionPredicatePruning = true;
 
     @VarAttr(name = ENABLE_DELTA_LAKE_COLUMN_STATISTICS)
     private boolean enableDeltaLakeColumnStatistics = false;
@@ -3848,6 +3863,22 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnableHiveFunctionPredicatePruning(boolean enableHiveFunctionPredicatePruning) {
         this.enableHiveFunctionPredicatePruning = enableHiveFunctionPredicatePruning;
+    }
+
+    public boolean isEnableFlussFunctionPredicatePruning() {
+        return enableFlussFunctionPredicatePruning;
+    }
+
+    public void setEnableFlussFunctionPredicatePruning(boolean enableFlussFunctionPredicatePruning) {
+        this.enableFlussFunctionPredicatePruning = enableFlussFunctionPredicatePruning;
+    }
+
+    public boolean isEnablePaimonFunctionPredicatePruning() {
+        return enablePaimonFunctionPredicatePruning;
+    }
+
+    public void setEnablePaimonFunctionPredicatePruning(boolean enablePaimonFunctionPredicatePruning) {
+        this.enablePaimonFunctionPredicatePruning = enablePaimonFunctionPredicatePruning;
     }
 
     public boolean enablePaimonColumnStatistics() {
@@ -5593,14 +5624,6 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnableLowCardinalityOptimizeForUnionAll(boolean enableLowCardinalityOptimizeForUnionAll) {
         this.enableLowCardinalityOptimizeForUnionAll = enableLowCardinalityOptimizeForUnionAll;
-    }
-
-    public boolean isUseLowCardinalityOptimizeV2() {
-        return useLowCardinalityOptimizeV2;
-    }
-
-    public void setUseLowCardinalityOptimizeV2(boolean useLowCardinalityOptimizeV2) {
-        this.useLowCardinalityOptimizeV2 = useLowCardinalityOptimizeV2;
     }
 
     public boolean isEnableRewriteGroupingsetsToUnionAll() {

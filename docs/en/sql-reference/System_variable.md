@@ -789,6 +789,12 @@ Used for MySQL client compatibility. No practical usage.
 * **Data Type**: boolean
 * **Introduced in**: v3.2.0
 
+### enable_fluss_function_predicate_pruning
+
+* **Description**: Whether predicates on the partition columns of a Fluss table that are not plain comparisons can prune partitions. A predicate on a function of a date or datetime partition column is converted into a condition on the column itself, for example `year(dt) = 2024` into `dt >= '2024-01-01' AND dt < '2025-01-01'`. Any other deterministic predicate that references only partition columns, for example `substr(category, 1, 1) = 'p'` or `concat(y, m, d) = '20260901'`, is evaluated against each partition's values, and a partition is skipped only when the predicate is definitely false for it. The original predicate is still evaluated on the rows. Set it to `false` to plan such queries as before, for example to compare results.
+* **Default**: true
+* **Introduced in**: v26.3
+
 ### enable_force_rule_based_mv_rewrite
 
 * **Description**: Whether to enable query rewrite for queries against multiple tables in the optimizer's rule-based optimization phase. Enabling this feature will improve the robustness of the query rewrite. However, it will also increase the time consumption if the query misses the materialized view.
@@ -849,7 +855,7 @@ Default value: `true`, which means global RF is enabled. If this feature is disa
 
 ### enable_hive_function_predicate_pruning
 
-* **Description**: Whether a predicate on a function of a date or datetime column of a Hive table can prune partitions. StarRocks converts such a predicate into a condition on the column itself, for example `year(dt) = 2024` into `dt >= '2024-01-01' AND dt < '2025-01-01'`, so that partitions are pruned on a partition column and row groups are skipped through their column statistics. It applies to the date and time functions listed for `enable_iceberg_function_predicate_pruning`. The original predicate is still evaluated on the rows. Set it to `false` to plan such queries as before, for example to compare results.
+* **Description**: Whether a predicate on a function of a date or datetime column of a Hive or Hudi table can prune partitions. StarRocks converts such a predicate into a condition on the column itself, for example `year(dt) = 2024` into `dt >= '2024-01-01' AND dt < '2025-01-01'`, so that partitions are pruned on a partition column and row groups are skipped through their column statistics. It applies to the date and time functions listed for `enable_iceberg_function_predicate_pruning`. Any other deterministic predicate that references only partition columns, for example `concat(y, m, d) = '20260901'` or `p % 2 = 0`, is evaluated against each partition's values, and a partition is skipped only when the predicate is definitely false for it. The original predicate is still evaluated on the rows. Set it to `false` to plan such queries as before, for example to compare results.
 * **Default**: true
 * **Introduced in**: v4.2.1
 
@@ -1050,6 +1056,12 @@ If a Join (other than Broadcast Join and Replicated Join) has multiple equi-join
 * **Default**: `false`
 * **Data Type**: boolean
 * **Introduced in**: -
+
+### enable_paimon_function_predicate_pruning
+
+* **Description**: Whether predicates on functions of Paimon columns can prune data. A predicate on a function of a date or datetime column, or a string prefix function of a string column, is converted into a condition on the column itself, for example `year(dt) = 2024` into `dt >= '2024-01-01' AND dt < '2025-01-01'`, so that Paimon skips partitions and files with it. It applies to the string and date/datetime-column functions listed for `enable_iceberg_function_predicate_pruning`. Any other deterministic predicate that references only string, integer, or date partition columns, for example `concat(y, m, d) = '20260901'`, is evaluated against each partition's values, and the splits of a partition are skipped only when the predicate is definitely false for it. The original predicate is still evaluated on the rows. Set it to `false` to plan such queries as before, for example to compare results.
+* **Default**: true
+* **Introduced in**: v26.3
 
 ### enable_parallel_merge
 
@@ -1586,7 +1598,7 @@ Specifies the maximum number of unqualified data rows that can be logged. Valid 
 ### low_cardinality_optimize_v2
 
 * **Scope**: Session
-* **Description**: Session-level boolean that selects which low-cardinality optimization rewrite strategy the optimizer applies. When `true` the optimizer will attempt the V2 rewrite strategy implemented by `LowCardinalityRewriteRule` (uses `DecodeCollector` / `DecodeRewriter` to encode/decode low-cardinality VARCHAR columns). When `false` the optimizer falls back to the legacy rewrite strategy implemented by `AddDecodeNodeForDictStringRule`. Execution of either rewrite also requires `enableLowCardinalityOptimize` to be enabled; if `enableLowCardinalityOptimize` is disabled, no low-cardinality rewrite is performed. The variable is checked in optimizer tree-rewrite paths to choose the appropriate transformation.
+* **Description**: Deprecated and has no effect. The legacy low-cardinality rewrite (`AddDecodeNodeForDictStringRule`) was removed, and the optimizer always uses `LowCardinalityRewriteRule` when `cbo_enable_low_cardinality_optimize` is enabled. The variable is kept so that existing `SET` statements still succeed.
 * **Default**: `true`
 * **Data Type**: boolean
 * **Introduced in**: v3.3.0, v3.4.0, v3.5.0

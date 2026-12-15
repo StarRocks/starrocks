@@ -110,7 +110,6 @@ import com.starrocks.sql.optimizer.rule.transformation.pruner.RboTablePruneRule;
 import com.starrocks.sql.optimizer.rule.transformation.pruner.UniquenessBasedTablePruneRule;
 import com.starrocks.sql.optimizer.rule.tree.AIFunctionLoweringRule;
 import com.starrocks.sql.optimizer.rule.tree.AIQuantifiedApplyLoweringRule;
-import com.starrocks.sql.optimizer.rule.tree.AddDecodeNodeForDictStringRule;
 import com.starrocks.sql.optimizer.rule.tree.AddIndexOnlyPredicateRule;
 import com.starrocks.sql.optimizer.rule.tree.ApplyMinMaxStatisticRule;
 import com.starrocks.sql.optimizer.rule.tree.ApplyTuningGuideRule;
@@ -390,6 +389,13 @@ public class QueryOptimizer extends Optimizer {
         if (MvUtils.containsTimeTravelScan(logicOperatorTree)) {
             OptimizerTraceUtil.logMVPrepare(connectContext,
                     "Skip mv rewrite because the query reads a table at an explicit time-travel version");
+            return null;
+        }
+        // MV rewrite would change the plan of an ANN search (approx_* vector function): the search needs the scanned
+        // table's vector index, which a union with an MV, or an MV without that index, does not offer.
+        if (MvUtils.containsApproxVectorFunction(logicOperatorTree)) {
+            OptimizerTraceUtil.logMVPrepare(connectContext,
+                    "Skip mv rewrite because the query runs an ANN search (approx_* vector function)");
             return null;
         }
         return new MvRewritePreprocessor(connectContext, columnRefFactory, context, requiredColumns);
@@ -1094,7 +1100,6 @@ public class QueryOptimizer extends Optimizer {
         result = new PruneShuffleDistributionNodeRule().rewrite(result, rootTaskContext);
         result = new PruneShuffleColumnRule().rewrite(result, rootTaskContext);
         result = new PhysicalDistributionAggOptRule().rewrite(result, rootTaskContext);
-        result = new AddDecodeNodeForDictStringRule().rewrite(result, rootTaskContext);
         result = new LowCardinalityRewriteRule().rewrite(result, rootTaskContext);
         result = new ApplyMinMaxStatisticRule().rewrite(result, rootTaskContext);
         // Put before ScalarOperatorsReuseRule

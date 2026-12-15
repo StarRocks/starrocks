@@ -29,16 +29,14 @@ class MemTracker;
 class PaimonBucketCalculator {
 public:
     virtual ~PaimonBucketCalculator() = default;
+    virtual Status init(const std::string& config, const TypeDescriptor& keys, MemTracker* tracker) = 0;
     virtual StatusOr<ColumnPtr> calculate(const ColumnPtr& keys) = 0;
 };
 
 #define STARROCKS_PAIMON_BUCKET_CALCULATOR_SYMBOL "starrocks_paimon_bucket_calculator_v1"
-using CreatePaimonBucketCalculator = StatusOr<std::unique_ptr<PaimonBucketCalculator>> (*)(const std::string&,
-                                                                                           const TypeDescriptor&,
-                                                                                           MemTracker*);
+using CreatePaimonBucketCalculator = PaimonBucketCalculator* (*)();
 
-extern "C" StatusOr<std::unique_ptr<PaimonBucketCalculator>> starrocks_paimon_bucket_calculator_v1(
-        const std::string&, const TypeDescriptor&, MemTracker*);
+extern "C" PaimonBucketCalculator* starrocks_paimon_bucket_calculator_v1();
 
 class PaimonFunctions {
 public:

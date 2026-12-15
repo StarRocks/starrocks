@@ -130,20 +130,20 @@ public class DeltaLakeStatisticsDeadlineTest {
         Mockito.when(scan.getScanFiles(engine, true)).thenReturn(empty(), batches);
 
         Method build = DeltaLakeMetadata.class.getDeclaredMethod("buildFileScanTaskIterator", Table.class,
-                ScalarOperator.class, boolean.class, ScanStatsDeadline.class);
+                ScalarOperator.class, boolean.class, ScanStatsDeadline.class, boolean.class);
         build.setAccessible(true);
         // A cold first pass (class loading, the Hadoop filesystem access setup) can outlast a 50 ms deadline before
         // the iterator opens the batches at all, so it would throw without ever reading or closing them. Run that
         // pass once without a deadline first.
         try (CloseableIterator<?> warmUp = (CloseableIterator<?>) build.invoke(metadata, table,
-                ConstantOperator.TRUE, false, ScanStatsDeadline.NONE)) {
+                ConstantOperator.TRUE, false, ScanStatsDeadline.NONE, false)) {
             Assertions.assertFalse(warmUp.hasNext());
         }
 
         @SuppressWarnings("unchecked")
         CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> iterator =
                 (CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>>) build.invoke(metadata, table,
-                        ConstantOperator.TRUE, false, ScanStatsDeadline.afterMillis(50));
+                        ConstantOperator.TRUE, false, ScanStatsDeadline.afterMillis(50), false);
 
         // reading every batch takes about 2 s; the iterator gives up at the deadline instead, inside one hasNext()
         RuntimeException e = Assertions.assertThrows(RuntimeException.class, iterator::hasNext);

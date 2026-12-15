@@ -1,5 +1,5 @@
 -- name: test_external_geo_writes
-function: create_iceberg_catalog("geo_write_${uuid0}", "${iceberg_sql_test_catalog_type}")
+function: create_catalog("geo_write_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 CREATE DATABASE geo_write_${uuid0}.db_${uuid0};
 CREATE TABLE geo_write_${uuid0}.db_${uuid0}.sink (wkt VARCHAR(64), wkb VARBINARY);
 INSERT INTO geo_write_${uuid0}.db_${uuid0}.sink VALUES ('ordinary', NULL);

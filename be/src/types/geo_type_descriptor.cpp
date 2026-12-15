@@ -16,6 +16,7 @@
 
 #include <charconv>
 
+#include "gutil/strings/ascii_ctype.h"
 #include "types/geo_srid.h"
 
 namespace starrocks {
@@ -33,6 +34,13 @@ static_assert(static_cast<int>(TGeoEdgeAlgorithm::KARNEY) == GEO_EDGE_ALGORITHM_
 static_assert(static_cast<int>(TGeoEdgeAlgorithm::PLANAR) == GEO_EDGE_ALGORITHM_PLANAR);
 
 } // namespace
+
+std::string canonicalize_geo_crs(std::string crs) {
+    for (char& c : crs) {
+        c = ascii_toupper(static_cast<unsigned char>(c));
+    }
+    return crs;
+}
 
 std::optional<int32_t> derive_geo_srid(std::string_view crs) {
     if (crs == "OGC:CRS84") return kCrs84Srid;

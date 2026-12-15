@@ -2,7 +2,7 @@
 
 -- iceberg catalog on hive does not variant yet.
 
-function: create_iceberg_catalog("iceberg_sql_test_${uuid0}", {"iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_query_4/${uuid0}/warehouse/"})
+function: create_catalog("iceberg_sql_test_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_query_4/${uuid0}/warehouse/"})
 
 shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_variant_query_4/${uuid0}/warehouse/iceberg_variant > /dev/null
 
