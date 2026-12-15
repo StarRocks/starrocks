@@ -379,6 +379,10 @@ public class TypeCompatibilityMatrix {
         COMPATIBILITY_MATRIX[VariantType.VARIANT.ordinal()][VarbinaryType.VARBINARY.ordinal()] = PrimitiveType.INVALID_TYPE;
         COMPATIBILITY_MATRIX[VariantType.VARIANT.ordinal()][UnknownType.UNKNOWN_TYPE.ordinal()] = PrimitiveType.INVALID_TYPE;
 
+        // VARBINARY
+        // Nothing to write: its pairs with smaller types are in their sections, and TypeManager returns before the
+        // lookup for the larger ones (GEOGRAPHY, GEOMETRY, UNKNOWN_TYPE).
+
         // Check all the necessary entries that should be filled.
         for (int i = 0; i < PrimitiveType.values().length - 2; ++i) {
             for (int j = i; j < PrimitiveType.values().length - 2; ++j) {
