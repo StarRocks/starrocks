@@ -15,6 +15,7 @@
 package com.starrocks.benchmark;
 
 import com.starrocks.common.Pair;
+import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.sql.optimizer.dump.QueryDumpInfo;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.sql.plan.ReplayFromDumpTestBase;
@@ -71,8 +72,12 @@ public class QueryDumpPlannerBench extends ReplayFromDumpTestBase {
     }
 
     @Setup(Level.Iteration)
-    public void setUpIteration() throws Exception {
-        before();
+    public void setUpIteration() {
+        // Not before(): it resets BackendResourceStat, dropping the BE core counts setUpTestDump loaded from the dump.
+        // It also forces cbo_push_down_aggregate_mode, which the dump's session variables should decide here.
+        connectContext.setQueryId(UUIDUtil.genUUID());
+        connectContext.setExecutionId(UUIDUtil.toTUniqueId(connectContext.getQueryId()));
+        collectTables(starRocksAssert, existedTables);
         connectContext.setThreadLocalInfo();
     }
 
