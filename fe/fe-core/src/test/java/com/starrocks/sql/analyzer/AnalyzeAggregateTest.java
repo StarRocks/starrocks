@@ -645,13 +645,9 @@ public class AnalyzeAggregateTest {
         // group by all with where clause
         analyzeSuccess("select v1, sum(v2) from t0 where v3 > 0 group by all");
 
-        // window function in select — window expr should NOT be a group by key
-        analyzeFail("select v1, sum(v2) over(), sum(v3) from t0 group by all",
-                "GROUP BY clause cannot contain window function");
-
-        // group by all should reject window functions as group by keys
-        analyzeFail("select v1, sum(v2) over() from t0 group by all",
-                "GROUP BY clause cannot contain window function");
+        // window function in select — window expr should NOT be a group by key; what it reads (v2) is
+        analyzeSuccess("select v1, sum(v2) over(), sum(v3) from t0 group by all");
+        analyzeSuccess("select v1, sum(v2) over() from t0 group by all");
 
         // group by all with star projection should be supported
         analyzeSuccess("select *, sum(v1) from t0 group by all");
