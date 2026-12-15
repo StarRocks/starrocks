@@ -1602,8 +1602,6 @@ public class ScalarOperatorFunctionsTest {
     }
 
     @Test
-<<<<<<< HEAD
-=======
     public void testSubStringCountsCharacters() {
         // positions and lengths count characters, as in the BE, not UTF-16 code units
         assertEquals("a", substr("😀a", 2, 1));
@@ -1626,13 +1624,6 @@ public class ScalarOperatorFunctionsTest {
     }
 
     @Test
-    public void testStringLengthCountsUtf8Bytes() {
-        assertEquals(4, ScalarOperatorFunctions.stringLength(ConstantOperator.createVarchar("PAID")).getInt());
-        assertEquals(3, ScalarOperatorFunctions.stringLength(ConstantOperator.createVarchar("中")).getInt());
-    }
-
-    @Test
->>>>>>> 404ea36817e... [BugFix][RB-2669] Order string constants by code point and fold substr by character in the FE (#73869)
     public void testUrlExtractParameter() {
         assertEquals("100", ScalarOperatorFunctions.urlExtractParameter(
                 new ConstantOperator("https://starrocks.com/doc?k1=100&k2=3", VarcharType.VARCHAR),
