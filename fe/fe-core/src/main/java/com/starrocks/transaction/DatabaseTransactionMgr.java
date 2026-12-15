@@ -2571,8 +2571,16 @@ public class DatabaseTransactionMgr {
         readLock();
         try {
             for (Map.Entry<Long, TransactionState> entry : idToRunningTransactionState.entrySet()) {
+<<<<<<< HEAD
                 if (entry.getValue().getDbId() != dbId || !isIntersectionNotEmpty(entry.getValue().getTableIdList(),
                         tableIdList) || !entry.getValue().isRunning()) {
+=======
+                // An explicit transaction adds a table to its list only when one of its statements writes it, so one
+                // passed over here may still write these tables. A caller that must not miss it also waits for the
+                // explicit transactions (GlobalTransactionMgr#getOldestExplicitTransactionBefore).
+                if (entry.getValue().getDbId() != dbId || !entry.getValue().intersectsTableIds(tableIdList)
+                        || !entry.getValue().isRunning()) {
+>>>>>>> 5fda1d14885... [BugFix][RB-1928] Make lake alter jobs wait for explicit transactions begun before the watershed (#72380)
                     continue;
                 }
                 if (excludeTransactionIds.contains(entry.getKey())) {
