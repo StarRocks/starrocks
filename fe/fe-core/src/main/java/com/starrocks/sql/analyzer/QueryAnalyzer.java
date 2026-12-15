@@ -112,9 +112,11 @@ import com.starrocks.sql.ast.expression.FieldReference;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.sql.ast.expression.FunctionParams;
 import com.starrocks.sql.ast.expression.IntLiteral;
+import com.starrocks.sql.ast.expression.LimitElement;
 import com.starrocks.sql.ast.expression.LiteralExprFactory;
 import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.StringLiteral;
+import com.starrocks.sql.ast.expression.UserVariableExpr;
 import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.sql.common.TypeManager;
 import com.starrocks.sql.optimizer.dump.HiveMetaStoreTableDumpInfo;
@@ -1683,6 +1685,7 @@ public class QueryAnalyzer {
             Scope scope = new Scope(RelationId.of(subquery), new RelationFields(outputFields.build()));
 
             analyzeOrderByClause(subquery, scope);
+            analyzeLimitClause(subquery);
             subquery.setScope(scope);
 
             GeneratedColumnExprMappingCollector collector = new GeneratedColumnExprMappingCollector();
@@ -1715,6 +1718,29 @@ public class QueryAnalyzer {
                 }
 
                 orderByElement.setExpr(expression);
+            }
+        }
+
+        // The LIMIT / OFFSET of a set operation or a parenthesized query belongs to that relation, and SelectAnalyzer
+        // only analyzes the LIMIT of a SELECT. A user variable there (LIMIT @v) has to be analyzed here, which fills
+        // in the value LimitElement.getLimit() / getOffset() read, and checked to be an integer, as
+        // SelectAnalyzer.analyzeLimit does.
+        private void analyzeLimitClause(QueryRelation query) {
+            LimitElement limitElement = query.getLimit();
+            if (limitElement == null) {
+                return;
+            }
+            analyzeLimitUserVariable(limitElement.getLimitExpr(), "LIMIT");
+            analyzeLimitUserVariable(limitElement.getOffsetExpr(), "OFFSET");
+        }
+
+        private void analyzeLimitUserVariable(Expr expr, String clause) {
+            if (!(expr instanceof UserVariableExpr)) {
+                return;
+            }
+            ExpressionAnalyzer.analyzeExpressionIgnoreSlot(expr, session);
+            if (!(((UserVariableExpr) expr).getValue() instanceof IntLiteral)) {
+                throw new SemanticException("%s clause %s must be number", clause, ExprToSql.toMySql(expr));
             }
         }
 
@@ -1883,6 +1909,7 @@ public class QueryAnalyzer {
             Scope setOpOutputScope = new Scope(RelationId.of(node), new RelationFields(fields));
 
             analyzeOrderByClause(node, setOpOutputScope);
+            analyzeLimitClause(node);
             node.setScope(setOpOutputScope);
             return setOpOutputScope;
         }
