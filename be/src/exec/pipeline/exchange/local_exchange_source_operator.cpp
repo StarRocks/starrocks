@@ -68,11 +68,9 @@ Status LocalExchangeSourceOperator::add_chunk(const std::vector<std::optional<st
     if (chunk == nullptr || chunk->num_rows() == 0) {
         return Status::OK();
     }
-    bool notify_siblings = false;
-    auto notify = DeferOp([this, &notify_siblings]() {
-        if (notify_siblings) {
-            down_cast<LocalExchangeSourceOperatorFactory*>(_factory)->notify_all_sources();
-        } else {
+    bool should_notify = false;
+    auto notify = DeferOp([this, &should_notify]() {
+        if (should_notify) {
             _observable.notify_source_observers();
         }
     });
@@ -84,10 +82,8 @@ Status LocalExchangeSourceOperator::add_chunk(const std::vector<std::optional<st
     // unpack chunk's const column, since Chunk#append_selective cannot be const column
     chunk->unpack_and_duplicate_const_columns();
     auto num_rows = chunk->num_rows();
-    const bool was_half_full = _memory_manager->is_half_full();
     auto memory_entry =
             std::make_shared<ChunkBufferMemoryEntry>(_memory_manager.get(), chunk->memory_usage(), num_rows);
-    notify_siblings = !was_half_full && _memory_manager->is_half_full();
 
     auto [it, inserted] = _partition_key2partial_chunks.try_emplace(partition_key);
     auto& partial = it->second;
@@ -96,10 +92,13 @@ Status LocalExchangeSourceOperator::add_chunk(const std::vector<std::optional<st
     }
     partial.queue.push(KeyPartitionChunk{std::move(chunk), std::move(memory_entry)});
     partial.num_rows += num_rows;
+    bool newly_ready = false;
     if (!partial.in_ready_queue && partial.num_rows >= static_cast<int64_t>(_target_chunk_size())) {
         partial.in_ready_queue = true;
         _ready_key_partitions.push(&it->first);
+        newly_ready = true;
     }
+    should_notify = newly_ready || _memory_manager->is_half_full() || _memory_manager->is_full();
     return Status::OK();
 }
 

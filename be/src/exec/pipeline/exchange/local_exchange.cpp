@@ -433,6 +433,12 @@ Status KeyPartitionExchanger::accept(const ChunkPtr& chunk, const int32_t sink_d
 
     const uint32_t hash_seed = (_exchange_hash_function_version == 1) ? HashUtil::XXH3_SEED_32 : HashUtil::FNV_SEED;
 
+    auto notify_on_pressure = [&]() {
+        if (_memory_manager->is_half_full() || _memory_manager->is_full()) {
+            _source->notify_all_sources();
+        }
+    };
+
     // Fast path 1: 1-row chunk or all partition columns are constant / only-null.
     if (num_rows == 1 || non_const_columns.empty()) {
         uint32_t hash0 = hash_seed;
@@ -450,8 +456,10 @@ Status KeyPartitionExchanger::accept(const ChunkPtr& chunk, const int32_t sink_d
         auto partition_datum = make_datum_for_row(0);
         auto single_chunk = chunk->clone_empty_with_slot(num_rows);
         single_chunk->append(*chunk, 0, num_rows);
-        return _source->get_sources()[hash0 % source_op_cnt]->add_chunk(partition_key, partition_datum,
-                                                                        std::move(single_chunk));
+        RETURN_IF_ERROR(_source->get_sources()[hash0 % source_op_cnt]->add_chunk(partition_key, partition_datum,
+                                                                                 std::move(single_chunk)));
+        notify_on_pressure();
+        return Status::OK();
     }
 
     std::vector<uint32_t> hash_values(num_rows, hash_seed);
@@ -480,8 +488,10 @@ Status KeyPartitionExchanger::accept(const ChunkPtr& chunk, const int32_t sink_d
         auto partition_datum = make_datum_for_row(0);
         auto single_chunk = chunk->clone_empty_with_slot(num_rows);
         single_chunk->append(*chunk, 0, num_rows);
-        return _source->get_sources()[hash0 % source_op_cnt]->add_chunk(partition_key, partition_datum,
-                                                                        std::move(single_chunk));
+        RETURN_IF_ERROR(_source->get_sources()[hash0 % source_op_cnt]->add_chunk(partition_key, partition_datum,
+                                                                                 std::move(single_chunk)));
+        notify_on_pressure();
+        return Status::OK();
     }
 
     // Multi-partition path: group rows by distinct raw partition values using precomputed hash_values
@@ -554,6 +564,7 @@ Status KeyPartitionExchanger::accept(const ChunkPtr& chunk, const int32_t sink_d
                 _source->get_sources()[shuffle_channel_id]->add_chunk(key, group.datum, std::move(partial_chunk)));
     }
 
+    notify_on_pressure();
     return Status::OK();
 }
 
