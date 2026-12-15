@@ -72,6 +72,18 @@ void update_paimon_io_profile(RuntimeProfile* profile, const PaimonFileSystemSta
     update_counter("PaimonFSAsyncReadTime", TUnit::TIME_NS, io_stats.async_read_ns);
 }
 
+bool contains_char_type(const TypeDescriptor& type) {
+    if (type.type == TYPE_CHAR) {
+        return true;
+    }
+    for (const auto& child : type.children) {
+        if (contains_char_type(child)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 PaimonScanner::~PaimonScanner() = default;
@@ -357,9 +369,12 @@ Status PaimonScanner::_append_arrow_record_batch_to_chunk(ChunkPtr& chunk) {
     for (size_t i = 0; i < materialized_columns.size(); ++i) {
         SlotDescriptor* slot_desc = materialized_columns[i].slot_desc;
         _convert_context.set_current_column(slot_desc->col_name(), slot_desc->type());
-        if (slot_desc->type().type == TYPE_VARCHAR) {
-            // Read Paimon VARCHAR as STRING, without revalidating its declared character count.
-            // Retain only Arrow UTF-8's signed 32-bit byte limit.
+        if (slot_desc->type().type == TYPE_VARCHAR || contains_char_type(slot_desc->type())) {
+            // Read Paimon CHAR/VARCHAR without revalidating their declared character count in bytes.
+            // Paimon CHAR(n)/VARCHAR(n) bounds are in Unicode characters, whereas ArrowConverter
+            // compares current_type_length (and binary_max_length<TYPE_CHAR>=255 for nested CHAR)
+            // against UTF-8 byte length; retaining only Arrow UTF-8's signed 32-bit byte limit
+            // prevents silently filtering valid multibyte CHAR/VARCHAR rows.
             _convert_context.current_type_length = std::numeric_limits<int32_t>::max();
         }
         Column* column = chunk->get_column_raw_ptr_by_slot_id(slot_desc->id());
