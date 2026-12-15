@@ -1274,11 +1274,17 @@ public class PaimonMetadata implements ConnectorMetadata {
         }
     }
 
-    // The table's native statistics of the version read; null when it has none.
+    // The table's native statistics of the snapshot read; null when it has none, or for an incremental read, which the
+    // whole table's statistics do not count.
     private Statistics nativeStatistics(Table table, Map<ColumnRefOperator, Column> columns,
                                         TvrVersionRange versionRange) {
-        org.apache.paimon.table.Table nativeTable = getNativeTable(((PaimonTable) table).getNativeTable(),
+        if (isIncremental(versionRange)) {
+            return null;
+        }
+        // The SDK reads the statistics of the snapshot the table travels to, the latest one unless it is pinned.
+        org.apache.paimon.table.Table versioned = getNativeTable(((PaimonTable) table).getNativeTable(),
                 versionRange, table.getCatalogDBName(), table.getCatalogTableName());
+        org.apache.paimon.table.Table nativeTable = pinEndSnapshot(versioned, versionRange, new HashMap<>());
         Optional<org.apache.paimon.stats.Statistics> statistics = nativeTable.statistics();
         if (!statistics.isPresent() || statistics.get().colStats() == null
                 || !statistics.get().mergedRecordCount().isPresent()) {
@@ -1311,7 +1317,7 @@ public class PaimonMetadata implements ConnectorMetadata {
             return null;
         }
         TvrVersionRange versionRange = request.versionRange();
-        if (versionRange != null && versionRange.start().isPresent() && versionRange.end().isPresent()) {
+        if (isIncremental(versionRange)) {
             // an incremental read: the pinned snapshot would count the whole table, not the range read
             return null;
         }
@@ -1344,12 +1350,26 @@ public class PaimonMetadata implements ConnectorMetadata {
                 branchTable(paimonTable, PaimonVersionRange.branchOf(versionRange)), versionRange,
                 paimonTable.getCatalogDBName(), paimonTable.getCatalogTableName());
         Map<String, String> options = new HashMap<>();
+        options.put("global-index.enabled", "false");
+        return pinEndSnapshot(versioned, versionRange, options);
+    }
+
+    private static boolean isIncremental(TvrVersionRange versionRange) {
+        return versionRange != null && versionRange.start().isPresent() && versionRange.end().isPresent();
+    }
+
+    // The table with the end snapshot of the version range pinned (none pinned without one) and the options added.
+    private static org.apache.paimon.table.Table pinEndSnapshot(org.apache.paimon.table.Table table,
+                                                                TvrVersionRange versionRange,
+                                                                Map<String, String> options) {
         if (versionRange != null && versionRange.end().isPresent() && versionRange.end().get() >= 0) {
             options.put(CoreOptions.SCAN_SNAPSHOT_ID.key(), String.valueOf(versionRange.end().get()));
         }
-        options.put("global-index.enabled", "false");
-        return versioned instanceof FileStoreTable fileStore
-                ? fileStore.copyWithoutTimeTravel(options) : versioned.copy(options);
+        if (options.isEmpty()) {
+            return table;
+        }
+        return table instanceof FileStoreTable fileStore
+                ? fileStore.copyWithoutTimeTravel(options) : table.copy(options);
     }
 
     // What the split count depends on: the table's location and branch, its read schema, the version range read, and

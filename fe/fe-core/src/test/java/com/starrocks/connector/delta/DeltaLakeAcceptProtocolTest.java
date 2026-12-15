@@ -48,6 +48,7 @@ import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -337,5 +338,30 @@ public class DeltaLakeAcceptProtocolTest {
                 schema, partitions));
         Assertions.assertEquals(new ArrayList<>(List.of("x")),
                 new ArrayList<>(DeltaLakeRangeFraction.of(List.of(xGt), schema).columns()));
+    }
+
+    // A TIMESTAMP_NTZ beyond the microseconds a double holds exactly has no one-value step: a constant there is not
+    // interpolated, and a file whose bound is there (its truncated max included) has no fraction, so the count declines.
+    @Test
+    public void testRangeFractionOfTimestampsBeyondExactMicros() {
+        StructType schema = new StructType().add("ts", TimestampNTZType.TIMESTAMP_NTZ);
+        ColumnRefOperator ts = new ColumnRefOperator(1, com.starrocks.type.DateType.DATETIME, "ts", true);
+        for (int year : List.of(2300, 9999, 1600)) {
+            Assertions.assertNull(DeltaLakeRangeFraction.interpolableColumn(cmp(BinaryType.EQ, ts,
+                    ConstantOperator.createDatetime(LocalDateTime.of(year, 1, 1, 0, 0))), schema, Set.of()), "" + year);
+        }
+        ScalarOperator tsEq = cmp(BinaryType.EQ, ts, ConstantOperator.createDatetime(LocalDateTime.of(2025, 1, 1, 0, 0)));
+        Assertions.assertEquals("ts", DeltaLakeRangeFraction.interpolableColumn(tsEq, schema, Set.of()));
+        DeltaLakeRangeFraction fraction = DeltaLakeRangeFraction.of(List.of(tsEq), schema);
+        // a usual file: one microsecond of a second's width
+        Assertions.assertEquals(1e-6, fraction.of(fileStats(10, "ts", "2025-01-01T00:00:00.000",
+                "2025-01-01T00:00:00.999", 0)), 1e-9);
+        // a file reaching past the exact microseconds
+        Assertions.assertTrue(Double.isNaN(fraction.of(fileStats(10, "ts", "2025-01-01T00:00:00.000",
+                "2300-01-01T00:00:00.000", 0))));
+        // a max exact itself, but not once the 999us its truncation dropped are added back
+        String lastExactMillis = LocalDateTime.ofEpochSecond(9_007_199_254L, 740_000_000, ZoneOffset.UTC).toString();
+        Assertions.assertTrue(Double.isNaN(fraction.of(fileStats(10, "ts", "2025-01-01T00:00:00.000",
+                lastExactMillis, 0))));
     }
 }
