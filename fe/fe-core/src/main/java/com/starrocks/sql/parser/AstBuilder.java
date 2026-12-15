@@ -5528,7 +5528,8 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
             }
         }
 
-        return new AddColumnClause(columnDef, columnPosition, rollupName, properties, createPos(context));
+        return new AddColumnClause(columnDef, columnPosition, rollupName, properties,
+                context.ifNotExists().IF() != null, createPos(context));
     }
 
     @Override
@@ -5580,7 +5581,8 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
                 }
             }
         }
-        return new AddColumnsClause(columnDefs, rollupName, getCaseSensitiveProperties(context.properties()), createPos(context));
+        return new AddColumnsClause(columnDefs, rollupName, properties,
+                context.ifNotExists().IF() != null, createPos(context));
     }
 
     @Override

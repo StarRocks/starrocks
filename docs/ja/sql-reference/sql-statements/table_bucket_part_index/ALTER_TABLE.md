@@ -524,7 +524,7 @@ v4.2.1 以降、共有データクラスターのレンジ分散テーブルで�
 
 ```sql
 ALTER TABLE [<db_name>.]<tbl_name>
-ADD COLUMN column_name column_type [KEY | agg_type] [DEFAULT "default_value"]
+ADD COLUMN [IF NOT EXISTS] column_name column_type [KEY | agg_type] [DEFAULT "default_value"]
 [AFTER column_name|FIRST]
 [TO rollup_index_name]
 [PROPERTIES ("key"="value", ...)]
@@ -537,6 +537,19 @@ ADD COLUMN column_name column_type [KEY | agg_type] [DEFAULT "default_value"]
 3. 基本インデックスに既に存在する列をロールアップに追加することはできません。（必要に応じてロールアップを再作成できます。）
 4. 共有データクラスタの Range 分散テーブルでは、Range ソートキーに加わるキー列の追加が、重複キー（Duplicate Key）テーブル、集計（Aggregate）テーブル、およびユニークキー（Unique Key）テーブルで v4.2 以降サポートされます。この操作はオンラインの書き換えをトリガーし、追加するキー列には定数の `DEFAULT` 値を指定する必要があります。主キー（Primary Key）テーブル、またはロールアップや同期マテリアライズドビューを持つテーブルではサポートされません。
 
+`IF NOT EXISTS` を指定すると、StarRocks は大文字と小文字を区別せずに列名を比較し、対象インデックスに既に存在する列をスキップします。既存の列の型、デフォルト値、位置は変更されません。この句を指定しない場合、基本インデックスに既に存在する列を追加すると、従来どおりエラーになります。
+
+括弧内の列リストでは、各列を個別に確認し、既存の列をスキップして存在しない列を追加します。同じ ALTER TABLE 文内で先に追加された列にも適用されます。各 ADD COLUMN 句に `IF NOT EXISTS` を個別に指定する必要があります。文のすべての列がスキップされ、文に他の句がない場合、その文は何も変更しません。`PROPERTIES` は適用されず、スキーマ変更タスクも作成されません。
+
+文は通常の構文、列定義、対象インデックス、権限のチェックを引き続き満たす必要があり、`AFTER` で指定する列も存在する必要があります。スキップされた列は現在の位置のままです。`FIRST` や `AFTER` によって移動されることはなく、テーブルのキー列と値列の順序もチェックされません。たとえば重複キーテーブルでは、`v1` が存在しない場合、値列をキー列より前に配置できないため `ADD COLUMN IF NOT EXISTS v1 INT FIRST` はエラーになりますが、`v1` が既に存在する場合は何も変更せずに成功します。`IF NOT EXISTS` を指定しても、同じテーブルでスキーマ変更を同時に実行することはできません。進行中の変更が完了してから再実行してください。
+
+`IF NOT EXISTS` は StarRocks ネイティブテーブルでのみサポートされます。
+
+```sql
+ALTER TABLE site_access ADD COLUMN IF NOT EXISTS new_col INT DEFAULT "0";
+ALTER TABLE site_access ADD COLUMN IF NOT EXISTS (new_col INT DEFAULT "0", another_col INT DEFAULT "1");
+```
+
 #### 指定されたインデックスに複数の列を追加する
 
 構文:
@@ -545,7 +558,7 @@ ADD COLUMN column_name column_type [KEY | agg_type] [DEFAULT "default_value"]
 
   ```sql
   ALTER TABLE [<db_name>.]<tbl_name>
-  ADD COLUMN (column_name1 column_type [KEY | agg_type] DEFAULT "default_value", ...)
+  ADD COLUMN [IF NOT EXISTS] (column_name1 column_type [KEY | agg_type] DEFAULT "default_value", ...)
   [TO rollup_index_name]
   [PROPERTIES ("key"="value", ...)]
   ```
@@ -554,8 +567,8 @@ ADD COLUMN column_name column_type [KEY | agg_type] [DEFAULT "default_value"]
 
   ```sql
   ALTER TABLE [<db_name>.]<tbl_name>
-  ADD COLUMN column_name1 column_type [KEY | agg_type] DEFAULT "default_value" AFTER column_name,
-  ADD COLUMN column_name2 column_type [KEY | agg_type] DEFAULT "default_value" AFTER column_name
+  ADD COLUMN [IF NOT EXISTS] column_name1 column_type [KEY | agg_type] DEFAULT "default_value" AFTER column_name,
+  ADD COLUMN [IF NOT EXISTS] column_name2 column_type [KEY | agg_type] DEFAULT "default_value" AFTER column_name
   [, ...]
   [TO rollup_index_name]
   [PROPERTIES ("key"="value", ...)]
@@ -577,7 +590,7 @@ ADD COLUMN column_name column_type [KEY | agg_type] [DEFAULT "default_value"]
 
 ```sql
 ALTER TABLE [<db_name>.]<tbl_name>
-ADD COLUMN col_name data_type [NULL] AS generation_expr [COMMENT 'string']
+ADD COLUMN [IF NOT EXISTS] col_name data_type [NULL] AS generation_expr [COMMENT 'string']
 ```
 
 生成列を追加し、その式を指定できます。[生成列](../generated_columns.md) は、式の結果を事前に計算して保存するために使用でき、同じ複雑な式を持つクエリを大幅に高速化します。v3.1 以降、StarRocks は生成列をサポートしています。
