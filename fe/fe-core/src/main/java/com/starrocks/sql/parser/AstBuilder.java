@@ -1088,10 +1088,12 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
             String functionName = functionCallExpr.getFunctionName().toLowerCase();
             List<Expr> paramsExpr = functionCallExpr.getParams().exprs();
             if (PARTITION_FUNCTIONS.contains(functionName)) {
-                // A partition function with no arguments (e.g. RANGE(substr(k)) parsed with an
-                // empty arg list) must surface a clean "unsupported expression" error instead of
-                // a raw IndexOutOfBoundsException from paramsExpr.get(0) below.
-                if (paramsExpr.isEmpty()) {
+                // A partition function with no arguments, or substr / substring without the 2 or 3
+                // arguments it takes (e.g. RANGE(substr(k))), must surface a clean "unsupported
+                // expression" error instead of a raw IndexOutOfBoundsException from paramsExpr.get(0)
+                // below or from PartitionExprAnalyzer.
+                boolean isSubstr = functionName.equals(FunctionSet.SUBSTR) || functionName.equals(FunctionSet.SUBSTRING);
+                if (paramsExpr.isEmpty() || (isSubstr && paramsExpr.size() != 2 && paramsExpr.size() != 3)) {
                     throw new ParsingException(
                             PARSER_ERROR_MSG.unsupportedExprWithInfo(ExprToSql.toSql(expr), "PARTITION BY"), pos);
                 }
@@ -8238,6 +8240,9 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
                 exprs.add(e1);
                 addArgumentUseTypeInt(e2, exprs);
                 addArgumentUseTypeInt(e3, exprs);
+            } else {
+                // keep the arguments, so that function lookup reports the signature the user wrote
+                exprs = visit(context.expression(), Expr.class);
             }
             return new FunctionCallExpr(fullFunctionName, exprs, pos);
         }
