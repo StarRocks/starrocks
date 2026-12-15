@@ -149,7 +149,8 @@ final class DeltaLakeRangeFraction {
         return value instanceof Number number ? number.doubleValue() : 0;
     }
 
-    // A file's min (or max) of the column in the domain of literal(); NaN when absent or not parsed.
+    // A file's min (or max) of the column in the domain of literal(); NaN when absent, not parsed, or not exact in a
+    // double (see literal()).
     private static double bound(Map<String, Object> values, String column, DataType type, boolean max) {
         if (values == null) {
             return Double.NaN;
@@ -166,8 +167,8 @@ final class DeltaLakeRangeFraction {
                 if (!(value instanceof String s)) {
                     return Double.NaN;
                 }
-                double micros = micros(LocalDateTime.parse(s));
-                return max ? micros + TRUNCATED_MAX_MICROS : micros;
+                long micros = micros(LocalDateTime.parse(s));
+                return InterpolationRange.exact(max ? micros + TRUNCATED_MAX_MICROS : micros, unit(type));
             }
         } catch (DateTimeParseException e) {
             return Double.NaN;
@@ -179,7 +180,8 @@ final class DeltaLakeRangeFraction {
     }
 
     // The constant in the domain of the column's bounds: the number itself, a DATE's epoch day, a TIMESTAMP_NTZ's
-    // epoch microseconds (UTC, as Delta writes them); NaN for a constant of another type.
+    // epoch microseconds (UTC, as Delta writes them); NaN for a constant of another type, or a discrete value a double
+    // cannot hold exactly (a TIMESTAMP_NTZ outside the years 1685 to 2255), whose one-value step would vanish.
     private static double literal(ConstantOperator constant, DataType type) {
         if (constant.isNull()) {
             return Double.NaN;
@@ -189,7 +191,8 @@ final class DeltaLakeRangeFraction {
             return constantType.isDate() ? constant.getDate().toLocalDate().toEpochDay() : Double.NaN;
         }
         if (type instanceof TimestampNTZType) {
-            return constantType.isDatetime() ? micros(constant.getDatetime()) : Double.NaN;
+            return constantType.isDatetime()
+                    ? InterpolationRange.exact(micros(constant.getDatetime()), unit(type)) : Double.NaN;
         }
         double unit = unit(type);
         if (unit > 0) {
@@ -207,8 +210,9 @@ final class DeltaLakeRangeFraction {
         return Double.NaN;
     }
 
-    private static double micros(LocalDateTime time) {
-        return (double) time.toEpochSecond(ZoneOffset.UTC) * MICROS_PER_SECOND + time.getNano() / 1000;
+    // Exact in a long for any year a TIMESTAMP_NTZ holds; the callers check it is exact in a double too.
+    private static long micros(LocalDateTime time) {
+        return time.toEpochSecond(ZoneOffset.UTC) * MICROS_PER_SECOND + time.getNano() / 1000;
     }
 
     // The width of one value of a discrete type, 0 for a continuous one, NaN for a type not interpolated.

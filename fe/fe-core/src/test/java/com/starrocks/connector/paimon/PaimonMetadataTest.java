@@ -155,6 +155,7 @@ import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.StreamTableCommit;
 import org.apache.paimon.table.sink.StreamTableWrite;
 import org.apache.paimon.table.sink.StreamWriteBuilder;
+import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.InnerTableScan;
 import org.apache.paimon.table.source.ReadBuilder;
@@ -1802,6 +1803,72 @@ public class PaimonMetadataTest {
         ScanStatsPlan plan = metadata.planFileStatistics(new ScanStatsRequest(optimizer, table.getCatalogName(), table,
                 columns, null, predicate, -1, version));
         return plan.requestView().apply(plan.collector().collect(ScanStatsDeadline.NONE, true));
+    }
+
+    // The native statistics are the ones of the snapshot read, not the latest snapshot's; an older snapshot without them
+    // is counted by its splits, and an incremental read does not take the whole table's statistics.
+    @Test
+    public void testNativeStatisticsOfTheSnapshotRead() throws Exception {
+        java.nio.file.Path tmpDir = Files.createTempDirectory("paimon_native_stats_");
+        ConnectContext context = UtFrameUtils.createDefaultCtx();
+        context.setQueryId(java.util.UUID.randomUUID());
+        context.setThreadLocalInfo();
+        try (Catalog catalog = CatalogFactory.createCatalog(CatalogContext.create(new Path(tmpDir.toString())))) {
+            catalog.createDatabase("test_db", true);
+            Identifier identifier = Identifier.create("test_db", "analyzed");
+            catalog.createTable(identifier, Schema.newBuilder()
+                    .column("id", DataTypes.INT())
+                    .option(CoreOptions.BUCKET.key(), "-1")
+                    .build(), false);
+            FileStoreTable nativeTable = (FileStoreTable) catalog.getTable(identifier);
+            writeRows(nativeTable, GenericRow.of(1));
+            long unanalyzed = nativeTable.latestSnapshot().orElseThrow().id();
+            long first = analyze(nativeTable, 1);
+            writeRows(nativeTable, GenericRow.of(2), GenericRow.of(3));
+            long second = analyze(nativeTable, 3);
+
+            PaimonMetadata metadata = new PaimonMetadata("paimon", new HdfsEnvironment(), catalog,
+                    new ConnectorProperties(ConnectorType.PAIMON));
+            PaimonTable table = (PaimonTable) metadata.getTable(context, "test_db", "analyzed");
+            context.getSessionVariable().setEnablePaimonColumnStatistics(true);
+            OptimizerContext optimizer = OptimizerFactory.mockContext(context, new ColumnRefFactory());
+            ColumnRefOperator id = new ColumnRefOperator(1, INT, "id", true);
+            Map<ColumnRefOperator, Column> columns = Map.of(id, new Column("id", INT));
+
+            for (long[] snapshotAndRows : List.of(new long[] {first, 1}, new long[] {second, 3})) {
+                TvrVersionRange version = TvrTableSnapshot.of(snapshotAndRows[0]);
+                com.starrocks.sql.optimizer.statistics.Statistics statistics = metadata.getTableStatistics(
+                        optimizer, table, columns, List.of(), null, -1, version);
+                assertEquals(snapshotAndRows[1], statistics.getOutputRowCount());
+                assertEquals(com.starrocks.sql.optimizer.statistics.Statistics.StatsSource.TABLE_METADATA,
+                        statistics.getStatsSource());
+                // the native statistics answer: no split count
+                assertNull(metadata.planFileStatistics(new ScanStatsRequest(optimizer, table.getCatalogName(), table,
+                        columns, null, null, -1, version)));
+            }
+            // the snapshot before any analysis has no native statistics, though the latest one does
+            TvrVersionRange old = TvrTableSnapshot.of(unanalyzed);
+            assertNotEquals(com.starrocks.sql.optimizer.statistics.Statistics.StatsSource.TABLE_METADATA,
+                    metadata.getTableStatistics(optimizer, table, columns, List.of(), null, -1, old).getStatsSource());
+            assertEquals(1, splitStatistics(metadata, optimizer, table, columns, null, old).getOutputRowCount());
+            // an incremental read: not the whole table's native statistics
+            com.starrocks.sql.optimizer.statistics.Statistics incremental = metadata.getTableStatistics(optimizer,
+                    table, columns, List.of(), null, -1, TvrTableDelta.of(Optional.of(first), Optional.of(second)));
+            assertNotEquals(com.starrocks.sql.optimizer.statistics.Statistics.StatsSource.TABLE_METADATA,
+                    incremental.getStatsSource());
+        } finally {
+            ConnectContext.remove();
+            FileUtils.deleteDirectory(tmpDir.toFile());
+        }
+    }
+
+    // Commits native statistics of the given record count onto the latest snapshot; returns the snapshot they are in.
+    private static long analyze(FileStoreTable table, long rowCount) throws Exception {
+        long snapshot = table.latestSnapshot().orElseThrow().id();
+        try (TableCommitImpl commit = (TableCommitImpl) table.newBatchWriteBuilder().newCommit()) {
+            commit.updateStatistics(new Statistics(snapshot, table.schema().id(), rowCount, rowCount * 8));
+        }
+        return table.latestSnapshot().orElseThrow().id();
     }
 
     // The split count uses only the partition conjuncts it accepts, reports them, and is reused by another scan of
