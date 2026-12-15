@@ -3874,6 +3874,13 @@ public class OlapTable extends Table {
             if (!Strings.isNullOrEmpty(flatJsonColumnMax)) {
                 properties.put(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX, flatJsonColumnMax);
             }
+
+            // Shown only when on, so the definition of a table left at the default still runs on a version
+            // without this property.
+            String zeroNullSlots = tableProperties.get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS);
+            if ("true".equalsIgnoreCase(zeroNullSlots)) {
+                properties.put(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS, zeroNullSlots);
+            }
         }
     }
 
