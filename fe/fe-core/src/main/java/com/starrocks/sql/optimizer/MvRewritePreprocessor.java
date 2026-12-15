@@ -138,7 +138,7 @@ public class MvRewritePreprocessor {
         logMVParams(connectContext, queryTables);
         // use a new context rather than reuse the existed context to avoid cache conflict.
         try {
-            // 1. get related mvs for all input tables
+            // get related mvs for all input tables
             List<MaterializedViewWrapper> relatedMVs =
                     getRelatedMVs(queryTables, context.getOptimizerOptions().isRuleBased());
             // filter mvs which is set by config: including/excluding mvs
@@ -177,7 +177,7 @@ public class MvRewritePreprocessor {
         if (relatedMVs.isEmpty()) {
             return;
         }
-        // 2. choose best related mvs by user's config or related mv limit
+        // choose best related mvs by user's config or related mv limit
         List<MaterializedViewWrapper> candidateMVs;
         try (Timer ignored = Tracers.watchScope("MVChooseCandidates")) {
             candidateMVs = chooseBestRelatedMVs(queryTables, relatedMVs, queryOptExpression);
@@ -186,7 +186,7 @@ public class MvRewritePreprocessor {
             return;
         }
 
-        // 3. convert to mv with planContext, skip if mv has no valid plan(not SPJG)
+        // convert to mv with planContext, skip if mv has no valid plan(not SPJG)
         List<MaterializedViewWrapper> mvWithPlanContexts;
         try (Timer ignored = Tracers.watchScope("MVGenerateMvPlan")) {
             mvWithPlanContexts = getMvWithPlanContext(candidateMVs);
@@ -195,7 +195,7 @@ public class MvRewritePreprocessor {
             return;
         }
 
-        // 4. process related mvs to candidates
+        // process related mvs to candidates
         try (Timer ignored = Tracers.watchScope("MVPrepareRelatedMVs")) {
             prepareRelatedMVs(queryTables, mvWithPlanContexts);
         }
@@ -214,7 +214,7 @@ public class MvRewritePreprocessor {
     }
 
     public void prepareViewPlan(OptExpression queryOptExpression) {
-        // 5. process relate mvs with views
+        // process relate mvs with views
         try (Timer ignored = Tracers.watchScope("MVProcessWithView")) {
             processPlanWithView(queryMaterializationContext, connectContext, queryOptExpression,
                     queryColumnRefFactory, requiredColumns);

@@ -44,7 +44,6 @@ import com.starrocks.sql.optimizer.rule.ivm.IvmRewriter;
 import com.starrocks.sql.optimizer.rule.join.JoinReorderFactory;
 import com.starrocks.sql.optimizer.rule.join.ReorderJoinRule;
 import com.starrocks.sql.optimizer.rule.mv.MaterializedViewRule;
-import com.starrocks.sql.optimizer.rule.mv.MaterializedViewWrapper;
 import com.starrocks.sql.optimizer.rule.transformation.AIFunctionExtractor;
 import com.starrocks.sql.optimizer.rule.transformation.ApplyExceptionRule;
 import com.starrocks.sql.optimizer.rule.transformation.ArrayDistinctAfterAggRule;
@@ -157,7 +156,6 @@ import org.apache.commons.collections4.CollectionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -166,6 +164,7 @@ import static com.starrocks.sql.optimizer.operator.OpRuleBit.OP_MV_TRANSPARENT_R
 import static com.starrocks.sql.optimizer.operator.OpRuleBit.OP_MV_UNION_REWRITE;
 import static com.starrocks.sql.optimizer.operator.OpRuleBit.OP_PARTITION_PRUNED;
 import static com.starrocks.sql.optimizer.rule.RuleType.TF_MATERIALIZED_VIEW;
+
 /**
  * QueryOptimizer's entrance class
  */
@@ -213,9 +212,8 @@ public class QueryOptimizer extends Optimizer {
             OptExpression originalQueryPlan = logicOperatorTree;
             MvRewritePreprocessor mvRewritePreprocessor = createMvRewritePreprocessor(context.getConnectContext(),
                     originalQueryPlan, context.getColumnRefFactory(), requiredColumns);
-            List<MaterializedViewWrapper> relatedMVs = mvRewritePreprocessor == null ? Collections.emptyList() :
-                    mvRewritePreprocessor.registerRelatedMVs(originalQueryPlan);
             if (mvRewritePreprocessor != null) {
+                var relatedMVs = mvRewritePreprocessor.registerRelatedMVs(originalQueryPlan);
                 mvRewritePreprocessor.prepareCandidates(originalQueryPlan, relatedMVs);
             }
             try (Timer ignored = Tracers.watchScope("MVTextRewrite")) {
