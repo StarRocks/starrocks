@@ -42,11 +42,7 @@ import com.starrocks.authentication.AuthenticationException;
 import com.starrocks.authentication.AuthenticationMgr;
 import com.starrocks.authentication.AuthenticationProvider;
 import com.starrocks.authentication.PlainPasswordAuthenticationProvider;
-<<<<<<< HEAD
-=======
-import com.starrocks.authentication.UserProperty;
 import com.starrocks.authorization.AccessDeniedException;
->>>>>>> 5e7380c66c3... [BugFix][RB-2366] Check warehouse USAGE and switch for real on every way of choosing a warehouse (#72733)
 import com.starrocks.authorization.PrivilegeBuiltinConstants;
 import com.starrocks.authorization.PrivilegeType;
 import com.starrocks.catalog.InternalCatalog;

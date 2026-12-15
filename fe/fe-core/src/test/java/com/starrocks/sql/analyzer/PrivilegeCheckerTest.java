@@ -74,6 +74,7 @@ import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.qe.StmtExecutor;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.MetadataMgr;
+import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.service.ExecuteEnv;
 import com.starrocks.sql.ast.AstTraverser;
@@ -3509,8 +3510,6 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
     }
 
     @Test
-<<<<<<< HEAD
-=======
     public void testWarehouse() throws Exception {
         new MockUp<RunMode>() {
             @Mock
@@ -3525,10 +3524,10 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
                 "revoke create warehouse on system from test",
                 "Access denied; you need (at least one of) the CREATE WAREHOUSE privilege(s) on SYSTEM for this operation");
 
-        new MockUp<WarehouseManagerEPack>() {
+        new MockUp<WarehouseManager>() {
             @Mock
             public Warehouse getWarehouseAllowNull(String warehouseName) {
-                return new LocalWarehouse(12343L, "waa", null, "no comments");
+                return new DefaultWarehouse(12343L, "waa");
             }
         };
 
@@ -3569,67 +3568,7 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
     }
 
     @Test
-    public void testFailoverGroup() throws Exception {
-        verifyGrantRevoke(
-                "create failover group test_group as replica of \"127.0.0.1:9020\"",
-                "grant create failover group on system to test",
-                "revoke create failover group on system from test",
-                "Access denied; you need (at least one of) the CREATE FAILOVER GROUP privilege(s) on SYSTEM for this operation");
-
-        new MockUp<FailoverGroupMgr>() {
-                @Mock
-                public FailoverGroup getFailoverGroup(String name) {
-                    CreateSecondaryFailoverGroupStmt stmt = new CreateSecondaryFailoverGroupStmt(
-                            false, name, "127.0.0.1:19020", null);
-                    try {
-                        return new FailoverGroup(1, stmt);
-                    } catch (DdlException e) {
-                        e.printStackTrace();
-                        Assertions.fail();
-                        return null;
-                    }
-                }
-        };
-
-        verifyGrantRevoke(
-                "desc failover group test_group",
-                "grant usage on failover group test_group to test",
-                "revoke usage on failover group test_group from test",
-                "Access denied; you need (at least one of) the USAGE privilege(s) " +
-                        "on FAILOVER GROUP test_group for this operation");
-
-        verifyGrantRevoke(
-                "alter failover group test_group suspend",
-                "grant alter on failover group test_group to test",
-                "revoke alter on failover group test_group from test",
-                "Access denied; you need (at least one of) the ALTER privilege(s) " +
-                        "on FAILOVER GROUP test_group for this operation");
-
-        verifyGrantRevoke(
-                "alter failover group test_group resume",
-                "grant alter on failover group test_group to test",
-                "revoke alter on failover group test_group from test",
-                "Access denied; you need (at least one of) the ALTER privilege(s) " +
-                        "on FAILOVER GROUP test_group for this operation");
-
-        verifyGrantRevoke(
-                "drop failover group test_group",
-                "grant drop on failover group test_group to test",
-                "revoke drop on failover group test_group from test",
-                "Access denied; you need (at least one of) the DROP privilege(s) " +
-                        "on FAILOVER GROUP test_group for this operation");
-
-        // test all failover groups
-        verifyGrantRevoke(
-                "drop failover group test_group",
-                "grant drop on all failover groups to test",
-                "revoke drop on all failover groups from test",
-                "Access denied; you need (at least one of) the DROP privilege(s) " +
-                        "on FAILOVER GROUP test_group for this operation");
-    }
-
-    @Test
-    public void testSetWarehouseVar(@Mocked StarOSAgentEpack starOSAgent) throws Exception {
+    public void testSetWarehouseVar() throws Exception {
         new MockUp<RunMode>() {
             @Mock
             public RunMode getCurrentRunMode() {
@@ -3637,36 +3576,28 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
             }
         };
 
-        new MockUp<LocalWarehouse>() {
+        Map<String, Long> warehouseIds = Map.of("aaa", 12344L, "bbb", 12345L);
+        new MockUp<WarehouseManager>() {
             @Mock
-            public void initCluster() throws DdlException {
-
+            public Warehouse getWarehouse(Invocation inv, String name) {
+                return warehouseIds.containsKey(name)
+                        ? new DefaultWarehouse(warehouseIds.get(name), name) : inv.proceed(name);
             }
-        };
 
-        new MockUp<GlobalStateMgr>() {
             @Mock
-            public StarOSAgent getStarOSAgent() {
-                return starOSAgent;
+            public Warehouse getWarehouseAllowNull(Invocation inv, String name) {
+                return warehouseIds.containsKey(name)
+                        ? new DefaultWarehouse(warehouseIds.get(name), name) : inv.proceed(name);
             }
-        };
 
-        new Expectations() {
-            {
-                starOSAgent.deleteWorkerGroup(anyLong);
-                result = null;
-                minTimes = 0;
-
-                starOSAgent.createWorkerGroup(anyString, 1 /* replicaNumber */, null);
-                result = -1L;
-                minTimes = 0;
+            @Mock
+            public Warehouse getWarehouseAllowNull(Invocation inv, long id) {
+                return warehouseIds.entrySet().stream().filter(e -> e.getValue() == id).findFirst()
+                        .<Warehouse>map(e -> new DefaultWarehouse(e.getValue(), e.getKey())).orElseGet(() -> inv.proceed(id));
             }
         };
 
         grantRevokeSqlAsRoot("grant SELECT on db1.tbl1 TO test");
-
-        String createWarehouseStmtStr1 = "create warehouse aaa";
-        starRocksAssert.withWarehouse(createWarehouseStmtStr1);
 
         verifyGrantRevoke(
                 "select /*+ set_var(warehouse='aaa') */ * from db1.tbl1",
@@ -3700,9 +3631,6 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
                 ") " +
                 "as select /*+ set_var(warehouse='bbb') */ k1, db1.tbl1.k2 from db1.tbl1;";
 
-        String createWarehouseStmtStr2 = "create warehouse bbb";
-        starRocksAssert.withWarehouse(createWarehouseStmtStr2);
-
         verifyGrantRevoke(
                 createSql,
                 "grant USAGE on warehouse bbb to test",
@@ -3712,7 +3640,6 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
     }
 
     @Test
->>>>>>> 5e7380c66c3... [BugFix][RB-2366] Check warehouse USAGE and switch for real on every way of choosing a warehouse (#72733)
     public void testStorageVolumeStatement() throws Exception {
         String createSql = "create storage volume local type = s3 " +
                 "locations = ('s3://starrocks-cloud-data-zhangjiakou/luzijie/') comment 'comment' properties " +

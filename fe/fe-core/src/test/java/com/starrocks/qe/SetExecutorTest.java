@@ -24,10 +24,6 @@ import com.starrocks.common.AnalysisException;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.util.DateUtils;
-import com.starrocks.epack.lake.StarOSAgentEpack;
-import com.starrocks.epack.warehouse.LocalWarehouse;
-import com.starrocks.lake.StarOSAgent;
-import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.analyzer.SemanticException;
@@ -61,9 +57,11 @@ import com.starrocks.type.Type;
 import com.starrocks.type.TypeFactory;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
+import com.starrocks.warehouse.DefaultWarehouse;
+import com.starrocks.warehouse.Warehouse;
+import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
-import mockit.Mocked;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.MethodOrderer.MethodName;
@@ -320,27 +318,26 @@ public class SetExecutorTest {
     }
 
     @Test
-    public void testSetWarehouseVariableSwitches(@Mocked StarOSAgentEpack starOSAgent) throws Exception {
+    public void testSetWarehouseVariableSwitches() throws Exception {
         new MockUp<RunMode>() {
             @Mock
             public RunMode getCurrentRunMode() {
                 return RunMode.SHARED_DATA;
             }
         };
-        new MockUp<LocalWarehouse>() {
+        new MockUp<WarehouseManager>() {
             @Mock
-            public void initCluster() throws DdlException {
+            public boolean warehouseExists(Invocation inv, String name) {
+                return "wh_setvar".equals(name) || inv.<Boolean>proceed(name);
             }
-        };
-        new MockUp<GlobalStateMgr>() {
+
             @Mock
-            public StarOSAgent getStarOSAgent() {
-                return starOSAgent;
+            public Warehouse getWarehouse(Invocation inv, String name) {
+                return "wh_setvar".equals(name) ? new DefaultWarehouse(12346L, name) : inv.proceed(name);
             }
         };
         ConnectContext ctx = starRocksAssert.getCtx();
         ctxToRoot();
-        starRocksAssert.withWarehouse("create warehouse wh_setvar");
         try {
             // SET @@session.warehouse switches, as SET WAREHOUSE does, and is not kept for replay on the leader
             new SetExecutor(ctx, (SetStmt) UtFrameUtils.parseStmtWithNewParser(
