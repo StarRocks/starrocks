@@ -1,0 +1,25 @@
+-- name: test_lambda_string_literal_body
+select array_map(x -> 'mr', ['a', 'b']);
+-- result:
+["mr","mr"]
+-- !result
+select array_map((x) -> 'mr', ['a', 'b']);
+-- result:
+["mr","mr"]
+-- !result
+select array_map([1, 2], x -> 'k');
+-- result:
+["k","k"]
+-- !result
+select transform([1], x -> 'a');
+-- result:
+["a"]
+-- !result
+select array_sortby(x -> 'k', ['a']);
+-- result:
+["a"]
+-- !result
+select parse_json('{"a": 1}') -> '$.a';
+-- result:
+1
+-- !result

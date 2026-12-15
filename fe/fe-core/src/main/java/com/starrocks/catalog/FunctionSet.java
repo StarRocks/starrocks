@@ -834,6 +834,13 @@ public class FunctionSet {
                     .add(FunctionSet.IS_VARIANT_NULL)
                     .build();
 
+    // The high-order functions, which take a lambda as their first or last argument; TRANSFORM is an alias of
+    // ARRAY_MAP. Read by the parser (a lambda with a string literal body) and by ExpressionAnalyzer.
+    public static final Set<String> ARRAY_HIGH_ORDER_FUNCTIONS = ImmutableSet.of(ARRAY_MAP, TRANSFORM, ARRAY_FILTER,
+            ANY_MATCH, ALL_MATCH, NONE_MATCH, ARRAY_SORTBY, ARRAY_SORT, ARRAY_SORT_LAMBDA);
+    public static final Set<String> MAP_HIGH_ORDER_FUNCTIONS =
+            ImmutableSet.of(MAP_FILTER, TRANSFORM_VALUES, TRANSFORM_KEYS, MAP_APPLY);
+
     public static final Set<String> DECIMAL_ROUND_FUNCTIONS =
             ImmutableSet.<String>builder()
                     .add(TRUNCATE)
