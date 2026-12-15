@@ -48,7 +48,7 @@ public:
 
     // Whether a lookup of several row locators opens them in parallel, each through an adaptor of its own, and starts
     // their read-ahead before reading them one after another.
-    virtual bool open_row_locators_in_parallel() const { return false; }
+    virtual bool should_open_row_locators_in_parallel() const { return false; }
 };
 
 using LookUpTabletAdaptorPtr = std::unique_ptr<LookUpTabletAdaptor>;

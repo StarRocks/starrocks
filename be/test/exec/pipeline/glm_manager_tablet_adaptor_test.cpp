@@ -231,15 +231,15 @@ TEST(LookUpTabletAdaptorFactoryTest, OpenRowLocatorsInParallel) {
 
     g_remote_io_scheduler_enabled.store(true);
     config::lake_scan_parallel_segment_open = true;
-    EXPECT_FALSE(olap_adaptor->open_row_locators_in_parallel());
-    EXPECT_TRUE(lake_adaptor->open_row_locators_in_parallel());
+    EXPECT_FALSE(olap_adaptor->should_open_row_locators_in_parallel());
+    EXPECT_TRUE(lake_adaptor->should_open_row_locators_in_parallel());
 
     config::lake_scan_parallel_segment_open = false;
-    EXPECT_FALSE(lake_adaptor->open_row_locators_in_parallel());
+    EXPECT_FALSE(lake_adaptor->should_open_row_locators_in_parallel());
 
     config::lake_scan_parallel_segment_open = true;
     g_remote_io_scheduler_enabled.store(false);
-    EXPECT_FALSE(lake_adaptor->open_row_locators_in_parallel());
+    EXPECT_FALSE(lake_adaptor->should_open_row_locators_in_parallel());
 }
 
 TEST(LookUpTabletAdaptorFactoryTest, UnsupportedType) {

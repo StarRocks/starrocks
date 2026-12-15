@@ -187,7 +187,7 @@ public:
     StatusOr<ChunkIteratorPtr> get_iterator(int64_t rssid, SparseRange<rowid_t> row_id_range) override;
 
     // By the rule of the segment opens of a query scan.
-    bool open_row_locators_in_parallel() const override {
+    bool should_open_row_locators_in_parallel() const override {
         return lake::should_open_segments_in_parallel(ReaderType::READER_QUERY);
     }
 

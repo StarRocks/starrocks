@@ -868,7 +868,7 @@ auto NativeLookUpTask::_late_materialize_by_row_locators(RuntimeState* state, co
     // (segment footers, the ordinal index of each fetched column, the data pages), so preparing the locators one
     // after another adds those chains up: prepare them in parallel. Either way the rows are read in locator order,
     // which the permutation relies on, and each chunk is pushed into the accumulator as soon as it is read.
-    if (row_locators.size() > 1 && _tablet_adaptor->open_row_locators_in_parallel()) {
+    if (row_locators.size() > 1 && _tablet_adaptor->should_open_row_locators_in_parallel()) {
         RETURN_IF_ERROR(_read_row_locators_in_parallel(state, glm_ctx, slots, row_locators, &accumulator));
     } else {
         for (const auto& row_locator : row_locators) {
