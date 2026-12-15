@@ -1,0 +1,37 @@
+-- name: test_set_operation_order_by_aggregate
+CREATE DATABASE test_set_operation_order_by_aggregate_${uuid0};
+-- result:
+-- !result
+USE test_set_operation_order_by_aggregate_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t1 (k INT, v INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t1 VALUES (1, 10), (2, 20), (3, 30);
+-- result:
+-- !result
+SELECT k FROM t1 UNION SELECT v FROM t1 ORDER BY sum(k);
+-- result:
+E: (1064, 'Getting analyzing error from line 1, column 49 to line 1, column 54. Detail message: ORDER BY clause cannot contain aggregations.')
+-- !result
+(SELECT k FROM t1) ORDER BY sum(k);
+-- result:
+E: (1064, 'Getting analyzing error from line 1, column 28 to line 1, column 33. Detail message: ORDER BY clause cannot contain aggregations.')
+-- !result
+SELECT k FROM t1 UNION ALL SELECT v FROM t1 ORDER BY count(*);
+-- result:
+E: (1064, 'Getting analyzing error from line 1, column 53 to line 1, column 60. Detail message: ORDER BY clause cannot contain aggregations.')
+-- !result
+SELECT k FROM t1 UNION ALL SELECT v FROM t1 ORDER BY k DESC LIMIT 2;
+-- result:
+30
+20
+-- !result
+(SELECT sum(k) AS s FROM t1) ORDER BY s;
+-- result:
+6
+-- !result
+DROP DATABASE test_set_operation_order_by_aggregate_${uuid0} FORCE;
+-- result:
+-- !result
