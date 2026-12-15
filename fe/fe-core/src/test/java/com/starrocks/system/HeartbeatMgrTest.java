@@ -41,6 +41,7 @@ import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.util.LeaderDaemon;
 import com.starrocks.common.util.Util;
 import com.starrocks.ha.FrontendNodeType;
+import com.starrocks.memory.ProcessMemoryStats;
 import com.starrocks.persist.HbPackage;
 import com.starrocks.rpc.ThriftConnectionPool;
 import com.starrocks.server.GlobalStateMgr;
@@ -152,6 +153,75 @@ public class HeartbeatMgrTest {
     }
 
     @Test
+<<<<<<< HEAD
+=======
+    public void testFrontendHbHandlerReadsLakeIndexPayloadRebuild() {
+        new MockUp<Util>() {
+            @Mock
+            public String getResultForUrl(String urlStr, String encodedAuthInfo, int connectTimeoutMs,
+                                          int readTimeoutMs) {
+                String reply = "{\"replayedJournalId\":191224,\"queryPort\":9131,\"rpcPort\":9121,\"status\":\"OK\","
+                        + "\"msg\":\"Success\",\"feStartTime\":1637288321250,\"feVersion\":\"2.0-ac45651a\"";
+                // An FE from before the rebuild does not send the key.
+                return urlStr.contains("192.168.1.1") ? reply + "}" : reply + ",\"rebuildsLakeIndexPayload\":true}";
+            }
+        };
+
+        HeartbeatResponse olderFe = new FrontendHeartbeatHandler(
+                new Frontend(FrontendNodeType.FOLLOWER, "older", "192.168.1.1", 9010), 0, "abcd").call();
+        Assertions.assertEquals(HbStatus.OK, olderFe.getStatus());
+        Assertions.assertFalse(((FrontendHbResponse) olderFe).rebuildsLakeIndexPayload());
+
+        HeartbeatResponse upgradedFe = new FrontendHeartbeatHandler(
+                new Frontend(FrontendNodeType.FOLLOWER, "upgraded", "192.168.1.2", 9010), 0, "abcd").call();
+        Assertions.assertEquals(HbStatus.OK, upgradedFe.getStatus());
+        Assertions.assertTrue(((FrontendHbResponse) upgradedFe).rebuildsLakeIndexPayload());
+
+        // The heartbeat to the FE itself does not go over HTTP.
+        HeartbeatResponse self = new FrontendHeartbeatHandler(
+                new Frontend(FrontendNodeType.FOLLOWER, "self", "192.168.1.3", 9010), 0, "abcd").call();
+        Assertions.assertEquals(HbStatus.OK, self.getStatus());
+        Assertions.assertTrue(((FrontendHbResponse) self).rebuildsLakeIndexPayload());
+    }
+
+    @Test
+    public void testFrontendHbHandlerReadsHeapMemoryRatio() {
+        new MockUp<Util>() {
+            @Mock
+            public String getResultForUrl(String urlStr, String encodedAuthInfo, int connectTimeoutMs,
+                                          int readTimeoutMs) {
+                String reply = "{\"replayedJournalId\":191224,\"queryPort\":9131,\"rpcPort\":9121,\"status\":\"OK\","
+                        + "\"msg\":\"Success\",\"feStartTime\":1637288321250,\"feVersion\":\"2.0-ac45651a\"";
+                // An FE from before the value does not send the key.
+                return urlStr.contains("192.168.1.1") ? reply + "}" : reply + ",\"heapMemoryRatio\":37.5}";
+            }
+        };
+        new MockUp<ProcessMemoryStats>() {
+            @Mock
+            public double getHeapMemoryUsedPercent() {
+                return 12.34;
+            }
+        };
+
+        HeartbeatResponse olderFe = new FrontendHeartbeatHandler(
+                new Frontend(FrontendNodeType.FOLLOWER, "older", "192.168.1.1", 9010), 0, "abcd").call();
+        Assertions.assertEquals(HbStatus.OK, olderFe.getStatus());
+        Assertions.assertEquals((double) ProcessMemoryStats.UNKNOWN, ((FrontendHbResponse) olderFe).getHeapMemoryRatio());
+
+        HeartbeatResponse upgradedFe = new FrontendHeartbeatHandler(
+                new Frontend(FrontendNodeType.FOLLOWER, "upgraded", "192.168.1.2", 9010), 0, "abcd").call();
+        Assertions.assertEquals(HbStatus.OK, upgradedFe.getStatus());
+        Assertions.assertEquals(37.5, ((FrontendHbResponse) upgradedFe).getHeapMemoryRatio());
+
+        // The heartbeat to the FE itself does not go over HTTP, it reads the value of this JVM.
+        HeartbeatResponse self = new FrontendHeartbeatHandler(
+                new Frontend(FrontendNodeType.FOLLOWER, "self", "192.168.1.3", 9010), 0, "abcd").call();
+        Assertions.assertEquals(HbStatus.OK, self.getStatus());
+        Assertions.assertEquals(12.34, ((FrontendHbResponse) self).getHeapMemoryRatio());
+    }
+
+    @Test
+>>>>>>> eadf480 ([Enhancement] Show the heap memory ratio of each FE in SHOW FRONTENDS (#86977))
     public void testBrokerHbHandler(@Mocked TFileBrokerService.Client client) throws Exception {
         TBrokerOperationStatus status = new TBrokerOperationStatus();
         status.setStatusCode(TBrokerOperationStatusCode.OK);
