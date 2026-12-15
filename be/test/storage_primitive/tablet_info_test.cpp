@@ -358,7 +358,6 @@ TEST_F(OlapTablePartitionParamTest, removePartition) {
     ASSERT_TRUE(part.remove_partitions({11, 12}).ok());
 }
 
-
 namespace {
 
 // A LIST partitioned table (c1 INT, c2 CHAR(5)) partitioned by c2, with the partitions 10 VALUES IN ('a') and
@@ -450,8 +449,8 @@ struct CharListPartitionTable {
 TEST_F(OlapTablePartitionParamTest, list_partition_cuts_char_row_at_nul) {
     for (bool nullable : {false, true}) {
         CharListPartitionTable table(nullable);
-        auto chunk = table.chunk({"a", std::string("a\0b", 3), std::string("b\0", 2), "c", std::string("\0a", 2)},
-                                 nullable);
+        auto chunk =
+                table.chunk({"a", std::string("a\0b", 3), std::string("b\0", 2), "c", std::string("\0a", 2)}, nullable);
         std::vector<OlapTablePartition*> partitions;
         std::vector<uint32_t> hashes;
         std::vector<uint8_t> selection(chunk->num_rows(), 1);
