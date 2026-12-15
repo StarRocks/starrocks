@@ -220,15 +220,16 @@ S3ClientFactory::S3ClientPtr S3ClientFactory::new_client(const TCloudConfigurati
     }
     if (in_flight.valid()) return in_flight.get();
 
+    // Removes the in-flight entry before inserting, so a failed insert still lets later misses retry.
     auto finish_build = [&](const S3ClientPtr& client) {
         std::lock_guard l(_lock);
-        if (client) _put_client(client_cache_key, client, max_items);
         for (size_t i = 0; i < _building.size(); i++) {
             if (_building[i].first == client_cache_key) {
                 _building.erase(_building.begin() + i);
                 break;
             }
         }
+        if (client) _put_client(client_cache_key, client, max_items);
     };
 
     S3ClientPtr client;
@@ -248,8 +249,9 @@ S3ClientFactory::S3ClientPtr S3ClientFactory::new_client(const TCloudConfigurati
         throw;
     }
 
-    finish_build(client);
+    // Waiters get the client before the cache insert, so an insert that throws fails only this caller.
     build_promise->set_value(client);
+    finish_build(client);
     return client;
 }
 
