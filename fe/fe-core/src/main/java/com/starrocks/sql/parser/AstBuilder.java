@@ -8279,8 +8279,8 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
     @Override
     public ParseNode visitOdbcFunctionCallExpression(
             com.starrocks.sql.parser.StarRocksParser.OdbcFunctionCallExpressionContext context) {
-        FunctionCallExpr functionCallExpr = (FunctionCallExpr) visit(context.functionCall());
-        OdbcScalarFunctionCall odbcScalarFunctionCall = new OdbcScalarFunctionCall(functionCallExpr);
+        Expr function = (Expr) visit(context.functionCall());
+        OdbcScalarFunctionCall odbcScalarFunctionCall = new OdbcScalarFunctionCall(function);
         return odbcScalarFunctionCall.mappingFunction();
     }
 
