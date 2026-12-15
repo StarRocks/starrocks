@@ -1,0 +1,15 @@
+-- name: test_skew_join_hint_in_fused_union
+CREATE TABLE t_skew_hint (
+  k INT NOT NULL,
+  v INT NULL
+) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 3 PROPERTIES ("replication_num" = "1");
+INSERT INTO t_skew_hint SELECT generate_series, generate_series FROM TABLE(generate_series(1, 30));
+
+set cbo_extract_common_plan = true;
+SELECT count(*) FROM t_skew_hint a JOIN [skew|a.k(1)] t_skew_hint b ON a.k = b.k UNION ALL SELECT count(*) FROM t_skew_hint a JOIN [skew|a.k(1)] t_skew_hint b ON a.k = b.k;
+SELECT * FROM (SELECT count(*) FROM t_skew_hint a JOIN [skew|a.k(1)] t_skew_hint b ON a.k = b.k) x UNION ALL SELECT * FROM (SELECT count(*) FROM t_skew_hint a JOIN [skew|a.k(1)] t_skew_hint b ON a.k = b.k) y;
+SELECT count(*) FROM t_skew_hint a JOIN [skew|a.k(1)] t_skew_hint b ON a.k = b.k UNION ALL SELECT count(*) FROM t_skew_hint a JOIN [skew|a.k(2)] t_skew_hint b ON a.k = b.k;
+SELECT count(*) FROM t_skew_hint a JOIN [skew|a.k(1)] t_skew_hint b ON a.k = b.k UNION ALL SELECT count(*) FROM t_skew_hint a JOIN t_skew_hint b ON a.k = b.k;
+SELECT count(*) FROM t_skew_hint a JOIN t_skew_hint b ON a.k = b.k UNION ALL SELECT count(*) FROM t_skew_hint a JOIN [skew|a.k(1)] t_skew_hint b ON a.k = b.k;
+
+DROP TABLE t_skew_hint;
