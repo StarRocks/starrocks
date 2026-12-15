@@ -1,0 +1,13 @@
+-- name: test_set_operation_order_by_aggregate
+-- An aggregate in the ORDER BY of a set operation or a parenthesized query has nothing to aggregate there; it used to
+-- fail with a BE "operator not supported" error, a ClassCastException or an IndexOutOfBoundsException.
+CREATE DATABASE test_set_operation_order_by_aggregate_${uuid0};
+USE test_set_operation_order_by_aggregate_${uuid0};
+CREATE TABLE t1 (k INT, v INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t1 VALUES (1, 10), (2, 20), (3, 30);
+SELECT k FROM t1 UNION SELECT v FROM t1 ORDER BY sum(k);
+(SELECT k FROM t1) ORDER BY sum(k);
+SELECT k FROM t1 UNION ALL SELECT v FROM t1 ORDER BY count(*);
+SELECT k FROM t1 UNION ALL SELECT v FROM t1 ORDER BY k DESC LIMIT 2;
+(SELECT sum(k) AS s FROM t1) ORDER BY s;
+DROP DATABASE test_set_operation_order_by_aggregate_${uuid0} FORCE;
