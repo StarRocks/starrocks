@@ -18,11 +18,7 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.DeltaLakeTable;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.PaimonTable;
-<<<<<<< HEAD
-=======
-import com.starrocks.catalog.StarRocksExternalTable;
 import com.starrocks.catalog.Table;
->>>>>>> 28d3df1a0e9... [Enhancement][RB-1306] Replace or accept the conjuncts of a joint preimage as a group in scan statistics (#73962)
 import com.starrocks.connector.paimon.PaimonMetadata;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.ast.expression.BinaryType;
