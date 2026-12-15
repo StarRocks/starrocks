@@ -2515,7 +2515,7 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
                 if (table.isTemporaryTable()) {
                     TemporaryTableMgr temporaryTableMgr = GlobalStateMgr.getCurrentState().getTemporaryTableMgr();
                     UUID sessionId = ((OlapTable) table).getSessionId();
-                    temporaryTableMgr.addTemporaryTable(sessionId, db.getId(), table.getName(), table.getId());
+                    temporaryTableMgr.addLoadedTemporaryTable(sessionId, db.getId(), table.getName(), table.getId());
                 }
             } finally {
                 locker.unLockDatabase(db.getId(), LockType.WRITE);
@@ -2921,7 +2921,7 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
                 table = db.unprotectDropTemporaryTable(tableId, isForceDrop, true);
                 UUID sessionId = ((OlapTable) table).getSessionId();
                 TemporaryTableMgr temporaryTableMgr = GlobalStateMgr.getCurrentState().getTemporaryTableMgr();
-                temporaryTableMgr.dropTemporaryTable(sessionId, db.getId(), table.getName());
+                temporaryTableMgr.dropTemporaryTable(sessionId, db.getId(), table.getName(), tableId);
             } else {
                 table = db.unprotectDropTable(tableId, isForceDrop, true);
             }
