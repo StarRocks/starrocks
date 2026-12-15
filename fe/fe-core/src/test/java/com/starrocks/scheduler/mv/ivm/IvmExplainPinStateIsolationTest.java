@@ -269,10 +269,11 @@ public class IvmExplainPinStateIsolationTest extends MVIVMIcebergTestBase {
         commitCallback(mv, "this-run").beforeCommitted(own);
         Assertions.assertNotNull(commitInfoOf(own));
 
-        // A window cleared under the run (ALTER ... ACTIVE / INACTIVE) still commits, with nothing to record.
+        // A window cleared under the run (ALTER ... ACTIVE / INACTIVE) fails the commit instead of applying it unrecorded.
         refreshContext(mv).clearTempBaseTableInfoTvrDeltaState();
         TransactionState cleared = insertTxnState();
-        commitCallback(mv, "this-run").beforeCommitted(cleared);
+        Assertions.assertThrows(TransactionException.class,
+                () -> commitCallback(mv, "this-run").beforeCommitted(cleared));
         Assertions.assertNull(commitInfoOf(cleared));
     }
 

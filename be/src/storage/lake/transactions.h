@@ -63,7 +63,8 @@ class PublishTabletInfo;
 StatusOr<TabletMetadataPtr> publish_version(
         TabletManager* tablet_mgr, const PublishTabletInfo& tablet_info, int64_t base_version, int64_t new_version,
         std::span<const TxnInfoPB> txns, bool skip_write_tablet_metadata, int64_t fe_built_version = 0,
-        InitialMetadataOrder base_version_order = InitialMetadataOrder::kPerTabletFirst, bool is_retry_publish = false);
+        InitialMetadataOrder base_version_order = InitialMetadataOrder::kPerTabletFirst, bool is_retry_publish = false,
+        bool enable_tablet_write_log = false);
 
 // Publish a batch new versions of transaction logs.
 //

@@ -74,6 +74,7 @@ import com.starrocks.qe.QeProcessorImpl;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.qe.scheduler.Coordinator;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.LeaderLease;
 import com.starrocks.service.FrontendOptions;
 import com.starrocks.sql.ast.AlterLoadStmt;
 import com.starrocks.sql.ast.BrokerDesc;
@@ -342,8 +343,17 @@ public class BrokerLoadJob extends BulkLoadJob {
         // shouldAbort = this::isTxnDone: if the job goes terminal during the wait
         // (processTimeout, user cancel), the hook releases the pending-task scheduler
         // slot promptly instead of holding it until the post-submit deadline expires.
+        LeaderLease leaderLease = GlobalStateMgr.getCurrentState().captureLeaderLease();
         firePreSplitHooks(context, db, brokerDesc, computeResource, perTableInputs, sessionVariables,
                 this::isTxnDone, currentPreSplitProfile, partialUpdate);
+        // The pre-split wait returns as soon as this FE loses its leader lease, which can be before demotion stops
+        // the load executors. Begin no transaction then; the job stays PENDING for the next leader.
+        if (!GlobalStateMgr.getCurrentState().isLeaderLeaseValid(leaderLease)) {
+            LOG.info(new LogBuilder(LogKey.LOAD_JOB, id)
+                    .add("msg", "this FE lost its leader lease during the pre-split hook; skip beginTxn")
+                    .build());
+            return;
+        }
 
         long attemptTxnId = beginTransaction(attachment.getTaskId());
         if (attemptTxnId == 0L) {
@@ -631,7 +641,7 @@ public class BrokerLoadJob extends BulkLoadJob {
 
     /**
      * Fire the Sample-Based Tablet Pre-Split hook for each per-table input
-     * snapshot. The hook sync-awaits the reshard daemon's FINISHED transition
+     * snapshot. The hook waits until the reshard job's new layout is installed
      * (single- and multi-partition paths) — see
      * {@link BrokerLoadPreSplitHook}. We bind the job's {@link ConnectContext}
      * so everything below reads the load's session, not whatever stale

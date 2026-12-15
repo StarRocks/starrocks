@@ -307,11 +307,6 @@ Status Analytor::prepare(RuntimeState* state, ObjectPool* pool, RuntimeProfile* 
                 // "in" means "ignore nulls", we use first_value_in/last_value_in instead of first_value/last_value
                 // to find right AggregateFunction to support ignore nulls.
                 real_fn_name += "_in";
-                // All supported IGNORE NULLS functions can stream, subject to frame-level requirements.
-                // Keep the config-controlled materializing fallback.
-                if (!config::pipeline_analytic_enable_ignore_nulls_streaming) {
-                    _need_partition_materializing = true;
-                }
             }
             auto real_arg_type = arg_type.type;
             if (fname == "max_by" || fname == "min_by" || fname == "max_by_v2" || fname == "min_by_v2") {

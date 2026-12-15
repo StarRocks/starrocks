@@ -355,7 +355,7 @@ public abstract class MVRefreshProcessor {
      * hydrating it here unconditionally would let a failed IVM attempt's staged delta be retried as
      * a pin.
      */
-    public void freezeSnapshotBeforePartitionAlign() {
+    public void freezeSnapshotBeforePartitionAlign() throws LockTimeoutException {
     }
 
     // Hydrate pinnedTvrMap and each PCTTableSnapshotInfo.pinnedRange from the run's frozen TVR map.

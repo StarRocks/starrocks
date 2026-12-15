@@ -1,14 +1,13 @@
 -- name: testParquetSplitTask
-shell: ossutil64 mkdir oss://${oss_bucket}/test_parquet_split_task/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_parquet_split_task/${uuid0}/ > /dev/null
 -- result:
 0
 
 -- !result
-shell: ossutil64 cp --force ../be/test/exec/test_data/parquet_scanner/multi_stripes.parquet oss://${oss_bucket}/test_parquet_split_task/${uuid0}/multi_stripes.parquet | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/parquet_scanner/multi_stripes.parquet ${storage_root}/test_parquet_split_task/${uuid0}/multi_stripes.parquet > /dev/null
 -- result:
 0
 
-Succeed: Total num: 1, size: 13,616. OK num: 1(upload 1 files).
 -- !result
 CREATE EXTERNAL TABLE multi_stripes
 (
@@ -18,8 +17,9 @@ CREATE EXTERNAL TABLE multi_stripes
 ENGINE=file
 PROPERTIES 
 (
-    "path" = "oss://${oss_bucket}/test_parquet_split_task/${uuid0}/",
-    "format" = "parquet"
+    "path" = "${storage_root}/test_parquet_split_task/${uuid0}/",
+    "format" = "parquet",
+    ${storage_props}
 );
 -- result:
 -- !result
@@ -42,7 +42,7 @@ select c1, count(1) from multi_stripes where c0 % 26 in (0, 25) group by c1 orde
 a	77
 z	76
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_parquet_split_task/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_parquet_split_task/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 

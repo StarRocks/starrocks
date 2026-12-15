@@ -550,11 +550,59 @@ class AbstractSqlSampleSubqueryExecutorTest {
         return context;
     }
 
+    @Test
+    void aHitFlagSpecMovesThePredicateIntoTheLastProjection() throws Exception {
+        StringBuilder capturedSql = new StringBuilder();
+        fixedSpecExecutor(new AbstractSqlSampleSubqueryExecutor.SampleSpec("t", "`k` > 1", 100L,
+                mock(ComputeResource.class), List.of("`k`"), List.of("`p`"), List.of(bigintColumn("k")),
+                List.of(bigintColumn("p")), 0L, false, 100L, List.of(), SampleSessionSemantics.NONE, true), capturedSql)
+                .execute(new SampleRequest(PresplitTestSupport.DUMMY_CONTEXT, List.of(bigintColumn("k")),
+                        Long.MAX_VALUE, 0L));
+
+        Assertions.assertEquals("SELECT `k`, `p`, CASE WHEN (`k` > 1) THEN 1 ELSE 0 END FROM t WHERE rand(0) < 1.0 "
+                + "ORDER BY rand(6510615555426900570) LIMIT 200000", capturedSql.toString());
+    }
+
+    @Test
+    void theHitFlagCannotBeCombinedWithTheFilteredInputEstimate() {
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new AbstractSqlSampleSubqueryExecutor.SampleSpec(
+                "t", "k > 1", 100L, mock(ComputeResource.class), List.of("`k`"), List.of(),
+                List.of(bigintColumn("k")), List.of(), 10L, true, 100L, List.of(), SampleSessionSemantics.NONE, true));
+    }
+
+    @Test
+    void theHitFlagNeedsAPredicate() {
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new AbstractSqlSampleSubqueryExecutor.SampleSpec(
+                "t", null, 100L, mock(ComputeResource.class), List.of("`k`"), List.of(),
+                List.of(bigintColumn("k")), List.of(), 0L, false, 100L, List.of(), SampleSessionSemantics.NONE, true));
+    }
+
+    @Test
+    void allHitEntriesNearLongMaxKeepTheirBytes() throws Exception {
+        List<Estimates.PartitionSourceBytes> breakdown = List.of(
+                new Estimates.PartitionSourceBytes(List.of(Variant.of(VarcharType.VARCHAR, "a")), Long.MAX_VALUE - 1),
+                new Estimates.PartitionSourceBytes(List.of(Variant.of(VarcharType.VARCHAR, "b")), 1L));
+        SampleSubqueryExecutor.SampleExecution execution = fixedSpecExecutor(
+                new AbstractSqlSampleSubqueryExecutor.SampleSpec("t", "`k` > 1", Long.MAX_VALUE,
+                        mock(ComputeResource.class), List.of("`k`"), List.of("`p`"), List.of(bigintColumn("k")),
+                        List.of(new Column("p", VarcharType.VARCHAR)), 0L, false, 100L, breakdown,
+                        SampleSessionSemantics.NONE, true),
+                new StringBuilder(), "{\"data\":[5,\"a\",1]}", "{\"data\":[6,\"b\",1]}")
+                .execute(new SampleRequest(PresplitTestSupport.DUMMY_CONTEXT, List.of(bigintColumn("k")),
+                        Long.MAX_VALUE, 0L));
+
+        Assertions.assertEquals(Long.MAX_VALUE, execution.estimates().totalBytes());
+        Assertions.assertEquals(List.of(Long.MAX_VALUE - 1, 1L),
+                execution.estimates().partitionSourceBytes().stream()
+                        .map(Estimates.PartitionSourceBytes::bytes).toList());
+        Assertions.assertEquals(2, Lists.newArrayList(execution.rows()).size());
+    }
+
     private static AbstractSqlSampleSubqueryExecutor fixedSpecExecutor(
-            AbstractSqlSampleSubqueryExecutor.SampleSpec spec, StringBuilder capturedSql) {
+            AbstractSqlSampleSubqueryExecutor.SampleSpec spec, StringBuilder capturedSql, String... rowJsons) {
         return new AbstractSqlSampleSubqueryExecutor("test ", (sql, computeResource, ignoredTimeout) -> {
             capturedSql.append(sql);
-            return List.of();
+            return rowJsons.length == 0 ? List.of() : List.of(jsonResultBatch(rowJsons));
         }) {
             @Override
             protected SampleSpec resolveSampleSpec(SampleRequest request) {

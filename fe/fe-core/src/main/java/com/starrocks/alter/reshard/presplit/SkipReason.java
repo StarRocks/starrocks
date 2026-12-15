@@ -116,6 +116,11 @@ public enum SkipReason {
     /** Planner concluded no useful split exists (no distinct cuts above the minimum). */
     NO_USEFUL_CUTS,
     /**
+     * The estimated input, or the partition's share of it, is below twice the smaller of
+     * {@code tablet_reshard_min_split_size} and the pre-split target size: too small to fill two tablets.
+     */
+    INPUT_TOO_SMALL,
+    /**
      * Submission of the reshard job to {@code TabletReshardJobMgr} failed (state check, journal, etc.).
      * On the derived tier this also covers the reshard-job factory refusing to build the job at all —
      * by then the cuts exist, so it is not a {@link #DERIVATION_FAILED}.

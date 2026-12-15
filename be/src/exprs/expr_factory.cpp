@@ -67,6 +67,11 @@ ExprFactory::ExprCreateHook& non_core_create_post_hook() {
     return hook;
 }
 
+ExprFactory::MatchExprCreator& match_expr_creator() {
+    static ExprFactory::MatchExprCreator creator = nullptr;
+    return creator;
+}
+
 bool has_ai_function(const TExprNode& node) {
     return node.__isset.fn && node.fn.binary_type == TFunctionBinaryType::AI;
 }
@@ -249,7 +254,12 @@ Status create_vectorized_expr(ObjectPool* pool, const TExprNode& texpr_node, Exp
         RETURN_IF_ERROR(try_non_core_create_post_hook(pool, texpr_node, expr, state));
         break;
     case TExprNodeType::MATCH_EXPR:
-        *expr = pool->add(new MatchExpr(texpr_node));
+        if (texpr_node.__isset.match_gin_properties && match_expr_creator() != nullptr) {
+            *expr = match_expr_creator()(pool, texpr_node);
+        }
+        if (*expr == nullptr) {
+            *expr = pool->add(new MatchExpr(texpr_node));
+        }
         break;
     case TExprNodeType::ARRAY_SLICE_EXPR:
     case TExprNodeType::AGG_EXPR:
@@ -324,6 +334,10 @@ Status create_tree_from_thrift_with_jit(ObjectPool* pool, const std::vector<TExp
 
 void ExprFactory::set_non_core_create_post_hook(ExprCreateHook hook) {
     non_core_create_post_hook() = hook;
+}
+
+void ExprFactory::set_match_expr_creator(MatchExprCreator creator) {
+    match_expr_creator() = creator;
 }
 
 Status ExprFactory::create_expr_tree(ObjectPool* pool, const TExpr& texpr, Expr** root_expr, RuntimeState* state,

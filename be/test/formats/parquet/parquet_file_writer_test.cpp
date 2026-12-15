@@ -28,8 +28,11 @@
 #include "base/testutil/assert.h"
 #include "base/time/timezone_utils.h"
 #include "column/array_column.h"
+#include "column/binary_column.h"
 #include "column/chunk.h"
 #include "column/column_helper.h"
+#include "column/decimalv3_column.h"
+#include "column/fixed_length_column.h"
 #include "column/map_column.h"
 #include "column/nullable_column.h"
 #include "column/struct_column.h"
@@ -1774,6 +1777,264 @@ TEST_F(ParquetFileWriterTest, TestWriteTimestamptzAdjustedToUtc) {
     auto read_chunk = _read_all_rows(type_descs, column_names);
     ASSERT_TRUE(read_chunk != nullptr);
     parquet::Utils::assert_equal_chunk(chunk.get(), read_chunk.get());
+}
+
+TEST_F(ParquetFileWriterTest, TestArrowMemoryPoolZeroSizeAllocation) {
+    ArrowMemoryPool pool;
+    uint8_t* ptr = nullptr;
+    ASSERT_TRUE(pool.Allocate(0, 64, &ptr).ok());
+    ASSERT_NE(ptr, nullptr);
+    EXPECT_EQ(0, pool.bytes_allocated());
+    EXPECT_EQ(0, pool.num_allocations());
+
+    uint8_t* zero_ptr = ptr;
+    ASSERT_TRUE(pool.Reallocate(0, 128, 64, &ptr).ok());
+    ASSERT_NE(ptr, nullptr);
+    EXPECT_NE(zero_ptr, ptr);
+    EXPECT_EQ(128, pool.bytes_allocated());
+    EXPECT_EQ(1, pool.num_allocations());
+
+    ASSERT_TRUE(pool.Reallocate(128, 0, 64, &ptr).ok());
+    EXPECT_EQ(zero_ptr, ptr);
+    EXPECT_EQ(0, pool.bytes_allocated());
+
+    pool.Free(ptr, 0, 64);
+    EXPECT_EQ(0, pool.bytes_allocated());
+}
+
+TEST_F(ParquetFileWriterTest, TestGetWrittenBytesExceeds2GB) {
+    class CountingOutputStream final : public arrow::io::OutputStream {
+    public:
+        CountingOutputStream() { set_mode(arrow::io::FileMode::WRITE); }
+        void advance(int64_t nbytes) { _offset += nbytes; }
+        arrow::Status Write(const void* /*data*/, int64_t nbytes) override {
+            _offset += nbytes;
+            return arrow::Status::OK();
+        }
+        arrow::Status Close() override {
+            _closed = true;
+            return arrow::Status::OK();
+        }
+        arrow::Result<int64_t> Tell() const override { return _offset; }
+        bool closed() const override { return _closed; }
+
+    private:
+        int64_t _offset = 0;
+        bool _closed = false;
+    };
+
+    constexpr int64_t kThreeGB = 3LL * 1024 * 1024 * 1024;
+    auto stream = std::make_shared<CountingOutputStream>();
+    std::vector<TypeDescriptor> type_descs{TYPE_BIGINT_DESC};
+    auto column_evaluators = ColumnSlotIdEvaluator::from_types(type_descs);
+    auto writer = std::make_unique<ParquetFileWriter>("/large_offset.parquet", stream, _make_type_names(type_descs),
+                                                      type_descs, std::move(column_evaluators), _compression_type,
+                                                      _writer_options, [] {});
+    ASSERT_OK(writer->init());
+    stream->advance(kThreeGB);
+
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(ColumnTestHelper::build_nullable_column<int64_t>({1, 2, 3, 4}), 0);
+    ASSERT_OK(writer->write(chunk.get()));
+
+    EXPECT_GT(writer->get_written_bytes(), kThreeGB);
+    auto commit = writer->close();
+    ASSERT_OK(commit.io_status);
+    EXPECT_GT(commit.file_statistics.file_size, kThreeGB);
+}
+
+TEST_F(ParquetFileWriterTest, TestChunkWriterBufferReuseAcrossMixedChunks) {
+    // Exercises persistent LevelBuilder & scratch buffer reuse across multiple chunks in the same row group:
+    // 1) all-non-null chunk -> 2) unaligned (77-row) mixed-null chunk (SIMD + scalar tail) ->
+    // 3) all-null chunk -> 4) larger (131-row) mixed-null chunk forcing scratch buffer growth.
+    TypeDescriptor dec128_desc = TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL128, 28, 6);
+    TypeDescriptor array_str_desc = TypeDescriptor::create_array_type(TYPE_VARCHAR_DESC);
+    std::vector<TypeDescriptor> type_descs{
+            TYPE_BOOLEAN_DESC, TYPE_TINYINT_DESC,  TYPE_SMALLINT_DESC, TYPE_INT_DESC,     TYPE_BIGINT_DESC,
+            TYPE_DATE_DESC,    TYPE_DATETIME_DESC, dec128_desc,        TYPE_VARCHAR_DESC, array_str_desc,
+    };
+    _writer_options->time_zone = "+08:00";
+    _writer_options->use_legacy_decimal_encoding = true;
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs));
+
+    enum class NullMode { kNone, kMixed, kAll };
+    auto build_batch = [&](size_t rows, int seed, NullMode mode) {
+        auto chunk = std::make_shared<Chunk>();
+        auto is_null_at = [&](size_t i, int col_salt) -> bool {
+            if (mode == NullMode::kNone) return false;
+            if (mode == NullMode::kAll) return true;
+            return ((i * 7 + seed + col_salt) % 5) == 0;
+        };
+
+        auto c_bool = BooleanColumn::create();
+        auto n_bool = NullColumn::create();
+        auto c_i8 = Int8Column::create();
+        auto n_i8 = NullColumn::create();
+        auto c_i16 = Int16Column::create();
+        auto n_i16 = NullColumn::create();
+        auto c_i32 = Int32Column::create();
+        auto n_i32 = NullColumn::create();
+        auto c_i64 = Int64Column::create();
+        auto n_i64 = NullColumn::create();
+        auto c_date = DateColumn::create();
+        auto n_date = NullColumn::create();
+        auto c_dt = TimestampColumn::create();
+        auto n_dt = NullColumn::create();
+        auto c_dec = Decimal128Column::create(28, 6);
+        auto n_dec = NullColumn::create();
+        auto c_str = BinaryColumn::create();
+        auto n_str = NullColumn::create();
+
+        auto arr_elems = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
+        auto arr_offsets = UInt32Column::create();
+        arr_offsets->append(0);
+        auto n_arr = NullColumn::create();
+        uint32_t cur_off = 0;
+
+        for (size_t i = 0; i < rows; ++i) {
+            c_bool->append(static_cast<uint8_t>((i + seed) & 1));
+            n_bool->append(is_null_at(i, 0));
+
+            c_i8->append(static_cast<int8_t>((i * 3 + seed) % 120 - 60));
+            n_i8->append(is_null_at(i, 1));
+
+            c_i16->append(static_cast<int16_t>((i * 17 + seed) % 30000 - 15000));
+            n_i16->append(is_null_at(i, 2));
+
+            c_i32->append(static_cast<int32_t>(i * 101 + seed));
+            n_i32->append(is_null_at(i, 3));
+
+            c_i64->append(static_cast<int64_t>(i) * 1000003LL + seed);
+            n_i64->append(is_null_at(i, 4));
+
+            c_date->append(DateValue::create(2025, static_cast<int>((i % 12) + 1), static_cast<int>((i % 28) + 1)));
+            n_date->append(is_null_at(i, 5));
+
+            c_dt->append(TimestampValue::create(2026, static_cast<int>((i % 12) + 1), static_cast<int>((i % 28) + 1),
+                                                static_cast<int>(i % 24), static_cast<int>(i % 60),
+                                                static_cast<int>(i % 60), static_cast<int>((i * 13) % 1000000)));
+            n_dt->append(is_null_at(i, 6));
+
+            int128_t dec_val = (static_cast<int128_t>(i) - 50) * 123456789LL + seed;
+            c_dec->append(dec_val);
+            n_dec->append(is_null_at(i, 7));
+
+            std::string s = "str_" + std::to_string(seed) + "_" + std::to_string(i % 23);
+            c_str->append(Slice(s));
+            n_str->append(is_null_at(i, 8));
+
+            if (is_null_at(i, 9)) {
+                n_arr->append(1);
+                arr_offsets->append(cur_off);
+            } else {
+                n_arr->append(0);
+                size_t len = i % 3;
+                for (size_t k = 0; k < len; ++k) {
+                    if (((i + k) % 4) == 0) {
+                        arr_elems->append_nulls(1);
+                    } else {
+                        std::string item = "elem_" + std::to_string(i) + "_" + std::to_string(k);
+                        arr_elems->append_datum(Datum(Slice(item)));
+                    }
+                    ++cur_off;
+                }
+                arr_offsets->append(cur_off);
+            }
+        }
+
+        chunk->append_column(NullableColumn::create(std::move(c_bool), std::move(n_bool)), 0);
+        chunk->append_column(NullableColumn::create(std::move(c_i8), std::move(n_i8)), 1);
+        chunk->append_column(NullableColumn::create(std::move(c_i16), std::move(n_i16)), 2);
+        chunk->append_column(NullableColumn::create(std::move(c_i32), std::move(n_i32)), 3);
+        chunk->append_column(NullableColumn::create(std::move(c_i64), std::move(n_i64)), 4);
+        chunk->append_column(NullableColumn::create(std::move(c_date), std::move(n_date)), 5);
+        chunk->append_column(NullableColumn::create(std::move(c_dt), std::move(n_dt)), 6);
+        chunk->append_column(NullableColumn::create(std::move(c_dec), std::move(n_dec)), 7);
+        chunk->append_column(NullableColumn::create(std::move(c_str), std::move(n_str)), 8);
+        auto arr_col = ArrayColumn::create(std::move(arr_elems), std::move(arr_offsets));
+        chunk->append_column(NullableColumn::create(std::move(arr_col), std::move(n_arr)), 9);
+        return chunk;
+    };
+
+    auto b0 = build_batch(100, 1, NullMode::kNone);
+    auto b1 = build_batch(77, 2, NullMode::kMixed);
+    auto b2 = build_batch(50, 3, NullMode::kAll);
+    auto b3 = build_batch(131, 4, NullMode::kMixed);
+
+    ASSERT_OK(writer->write(b0.get()));
+    ASSERT_OK(writer->write(b1.get()));
+    ASSERT_OK(writer->write(b2.get()));
+    ASSERT_OK(writer->write(b3.get()));
+    auto commit = writer->close();
+    ASSERT_OK(commit.io_status);
+    ASSERT_EQ(358, commit.file_statistics.record_count);
+
+    auto expected = build_batch(100, 1, NullMode::kNone);
+    expected->append(*b1);
+    expected->append(*b2);
+    expected->append(*b3);
+
+    auto actual = _read_all_rows(type_descs);
+    ASSERT_TRUE(actual != nullptr);
+    ASSERT_EQ(358, actual->num_rows());
+    parquet::Utils::assert_equal_chunk(expected.get(), actual.get());
+}
+
+TEST_F(ParquetFileWriterTest, TestLevelBuilderTrimsOversizedScratchBuffers) {
+    TypeDescriptor array_str_desc = TypeDescriptor::create_array_type(TYPE_VARCHAR_DESC);
+    auto elem_node = ::parquet::schema::PrimitiveNode::Make(
+            "element", ::parquet::Repetition::OPTIONAL, ::parquet::LogicalType::String(), ::parquet::Type::BYTE_ARRAY);
+    auto list_node = ::parquet::schema::GroupNode::Make("list", ::parquet::Repetition::REPEATED, {elem_node});
+    auto array_node = ::parquet::schema::GroupNode::Make("arr", ::parquet::Repetition::OPTIONAL, {list_node},
+                                                         ::parquet::LogicalType::List());
+
+    parquet::LevelBuilder builder(array_str_desc, array_node, "+08:00", false, false);
+    ASSERT_OK(builder.init());
+
+    auto build_array_col = [](size_t num_rows, size_t elems_per_row) -> ColumnPtr {
+        auto elems = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
+        auto offsets = UInt32Column::create();
+        offsets->append(0);
+        auto nulls = NullColumn::create();
+        uint32_t cur = 0;
+        for (size_t r = 0; r < num_rows; ++r) {
+            nulls->append(0);
+            for (size_t e = 0; e < elems_per_row; ++e) {
+                elems->append_datum(Datum(Slice("val")));
+                ++cur;
+            }
+            offsets->append(cur);
+        }
+        return NullableColumn::create(ArrayColumn::create(std::move(elems), std::move(offsets)), std::move(nulls));
+    };
+
+    // 1) Normal chunk (100 rows * 2 elems = 200 ByteArrays << 256 KB): scratch buffers are retained for reuse.
+    auto normal_col = build_array_col(100, 2);
+    size_t observed_levels = 0;
+    ASSERT_OK(builder.write(parquet::LevelBuilderContext(100), normal_col,
+                            [&](const parquet::LevelBuilderResult& res) { observed_levels = res.num_levels; }));
+    EXPECT_EQ(200U, observed_levels);
+    const size_t retained_after_normal = builder.retained_scratch_bytes();
+    EXPECT_GT(retained_after_normal, 0U);
+    EXPECT_LE(retained_after_normal, parquet::LevelBuilder::kMaxRetainedScratchBytesPerBuffer);
+
+    // 2) Oversized nested chunk (100 rows * 1500 elems = 150,000 elems -> ~2.4 MB values & 300 KB def_levels > 256 KB):
+    //    succeeds during write(), then releases all oversized scratch buffers back to 0 on return.
+    auto huge_col = build_array_col(100, 1500);
+    ASSERT_OK(builder.write(parquet::LevelBuilderContext(100), huge_col, [&](const parquet::LevelBuilderResult& res) {
+        observed_levels = res.num_levels;
+        auto* values = reinterpret_cast<const ::parquet::ByteArray*>(res.values);
+        EXPECT_EQ(3U, values[0].len);
+        EXPECT_EQ(3U, values[149999].len);
+    }));
+    EXPECT_EQ(150000U, observed_levels);
+    EXPECT_EQ(0U, builder.retained_scratch_bytes());
+
+    // 3) Subsequent normal chunk re-allocates normal capacity cleanly.
+    ASSERT_OK(builder.write(parquet::LevelBuilderContext(100), normal_col,
+                            [&](const parquet::LevelBuilderResult& res) { observed_levels = res.num_levels; }));
+    EXPECT_EQ(200U, observed_levels);
+    EXPECT_EQ(retained_after_normal, builder.retained_scratch_bytes());
 }
 
 } // namespace starrocks::formats

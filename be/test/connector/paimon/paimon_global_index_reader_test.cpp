@@ -125,23 +125,43 @@ TEST(PaimonGlobalIndexReaderTest, ForwardsAllScalarOperationsToEverySegment) {
 }
 
 TEST(PaimonGlobalIndexReaderTest, PreservesReaderOffsetAndUnionFailures) {
-    for (int fault = 0; fault < 4; ++fault) {
+    for (const auto& [fault, expected] :
+         {std::pair{0, "reader failure"}, std::pair{2, "offset failure"}, std::pair{3, "union failure"}}) {
         SCOPED_TRACE(fault);
         auto first = std::make_shared<FakeGlobalIndexReader>(std::make_shared<FailingIndexResult>(fault == 2));
         if (fault == 0) first->fail_with(paimon::Status::IOError("injected reader failure"));
-        if (fault == 1) first->set_return_null(true);
         auto second = std::make_shared<FakeGlobalIndexReader>(result_from_ranges({{0, 0}}));
         SegmentedIndexReader reader;
         reader.add(first, 100);
         reader.add(second, 200);
         auto result = reader.VisitIsNull();
         ASSERT_FALSE(result.ok());
-        const char* reason[] = {"reader failure", "null result", "offset failure", "union failure"};
-        EXPECT_NE(std::string::npos, result.status().ToString().find(reason[fault]));
+        EXPECT_NE(std::string::npos, result.status().ToString().find(expected));
         if (fault < 3) {
             EXPECT_TRUE(second->last_operation().empty());
         }
     }
+}
+
+TEST(PaimonGlobalIndexReaderTest, PropagatesNullResultWhenSegmentSkipsPruning) {
+    auto skipped = std::make_shared<FakeGlobalIndexReader>(result_from_ranges({{0, 0}}));
+    skipped->set_return_null(true);
+    auto following = std::make_shared<FakeGlobalIndexReader>(result_from_ranges({{0, 0}}));
+    SegmentedIndexReader reader;
+    reader.add(skipped, 100);
+    reader.add(following, 200);
+    auto result = reader.VisitGreaterThan(paimon::Literal(10));
+    ASSERT_TRUE(result.ok()) << result.status().ToString();
+    EXPECT_EQ(nullptr, result.value());
+    EXPECT_TRUE(following->last_operation().empty());
+
+    SegmentedIndexReader second_skipped;
+    auto first = std::make_shared<FakeGlobalIndexReader>(result_from_ranges({{0, 1}}));
+    second_skipped.add(first, 100);
+    second_skipped.add(skipped, 200);
+    auto second_result = second_skipped.VisitLessThan(paimon::Literal(10));
+    ASSERT_TRUE(second_result.ok()) << second_result.status().ToString();
+    EXPECT_EQ(nullptr, second_result.value());
 }
 
 TEST(PaimonGlobalIndexReaderTest, RejectsTruncatedNegativeAndOversizedMetadataLengths) {

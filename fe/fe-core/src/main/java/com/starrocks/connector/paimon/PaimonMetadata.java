@@ -14,6 +14,7 @@
 
 package com.starrocks.connector.paimon;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import com.starrocks.catalog.Column;
@@ -53,6 +54,7 @@ import com.starrocks.connector.paimon.PaimonGlobalIndexPlanInfo.Reason;
 import com.starrocks.connector.paimon.PaimonGlobalIndexPlanInfo.Result;
 import com.starrocks.connector.statistics.ConnectorNdvEstimator;
 import com.starrocks.connector.statistics.StatisticsUtils;
+import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SimpleExecutor;
@@ -71,8 +73,13 @@ import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsReportKey;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsWork;
 import com.starrocks.thrift.TPaimonOverwriteMode;
 import com.starrocks.thrift.TSinkCommitInfo;
 import org.apache.logging.log4j.LogManager;
@@ -106,6 +113,7 @@ import org.apache.paimon.table.system.SnapshotsTable;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeChecks;
+import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.DateType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.DateTimeUtils;
@@ -116,6 +124,7 @@ import org.apache.paimon.utils.TagManager;
 import org.apache.paimon.view.View;
 import org.apache.paimon.view.ViewImpl;
 
+import java.io.FileNotFoundException;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -127,11 +136,13 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static com.starrocks.common.profile.Tracers.Module.EXTERNAL;
@@ -675,6 +686,66 @@ public class PaimonMetadata implements ConnectorMetadata {
         }
     }
 
+    // Snapshots read on the planning thread at most: a longer history since ANALYZE is not told.
+    static final int MAX_SNAPSHOTS_SINCE_ANALYZE = 100;
+
+    // From the latest snapshot of the main branch back to the one before it, the snapshots committed after ANALYZE
+    // wrote its statistics. Only an append-only table without deletion vectors tells its writes apart: there an APPEND
+    // commit adds its delta records and nothing else, while ANALYZE commits and its compactions leave the rows
+    // unchanged. In a primary-key table an APPEND commit may update rows it does not add and a compaction may drop
+    // expired records, and deletion vectors delete rows in APPEND commits and apply them in compactions; those, an
+    // OVERWRITE, a read of another snapshot or branch, a snapshot no longer kept before reaching that time, or a
+    // history longer than MAX_SNAPSHOTS_SINCE_ANALYZE cannot be told.
+    @Override
+    public TableChangesSince getChangesSinceAnalyze(Table table, TvrVersionRange version, long analyzedAtMillis) {
+        // a plain read of the table resolves to its latest snapshot (getTableVersionRange); a version or branch the
+        // query names comes as another range
+        if (!(table instanceof PaimonTable paimonTable) || !(version instanceof TvrTableSnapshot)
+                || version.isEmpty() || !version.end().isPresent() || version.end().get() < 0) {
+            return TableChangesSince.UNKNOWN;
+        }
+        try {
+            org.apache.paimon.table.Table nativeTable = paimonTable.getNativeTable();
+            if (!(nativeTable instanceof DataTable dataTable)) {
+                return TableChangesSince.UNKNOWN;
+            }
+            boolean appendOnly = nativeTable.primaryKeys().isEmpty()
+                    && !CoreOptions.fromMap(nativeTable.options()).deletionVectorsEnabled();
+            SnapshotManager snapshotManager = dataTable.snapshotManager();
+            long appended = 0;
+            long id = version.end().get();
+            for (int read = 0; ; read++) {
+                Snapshot snapshot;
+                try {
+                    snapshot = read < MAX_SNAPSHOTS_SINCE_ANALYZE ? snapshotManager.tryGetSnapshot(id) : null;
+                } catch (FileNotFoundException e) {
+                    snapshot = null;
+                }
+                if (snapshot == null) {
+                    // the history ran out (or is too long to read) before reaching ANALYZE
+                    return TableChangesSince.UNKNOWN;
+                }
+                if (snapshot.timeMillis() <= analyzedAtMillis) {
+                    return TableChangesSince.appended(appended);
+                }
+                Snapshot.CommitKind kind = snapshot.commitKind();
+                if (kind == Snapshot.CommitKind.APPEND) {
+                    if (!appendOnly || snapshot.deltaRecordCount() <= 0) {
+                        return TableChangesSince.UNKNOWN;
+                    }
+                    appended += snapshot.deltaRecordCount();
+                } else if (!(kind == Snapshot.CommitKind.COMPACT && appendOnly)
+                        && kind != Snapshot.CommitKind.ANALYZE) {
+                    return TableChangesSince.UNKNOWN;
+                }
+                id--;
+            }
+        } catch (Exception e) {
+            LOG.debug("Failed to read the changes of {} since ANALYZE", table.getName(), e);
+            return TableChangesSince.UNKNOWN;
+        }
+    }
+
     private static String getRequestedBranch(ConnectorTableVersion version) {
         ConstantOperator value = version.getConstantOperator();
         if (version.getPointerType() == PointerType.VERSION && value.getType().isStringType()) {
@@ -897,22 +968,26 @@ public class PaimonMetadata implements ConnectorMetadata {
         return planRemoteFiles(table, params, params instanceof PaimonScanRangeParams);
     }
 
+    // The native table of the branch read (a system table as it is).
+    private org.apache.paimon.table.Table branchTable(PaimonTable paimonTable, String branch) {
+        if (new Identifier(paimonTable.getCatalogDBName(), paimonTable.getCatalogTableName()).isSystemTable()) {
+            return paimonTable.getNativeTable();
+        }
+        try {
+            return paimonNativeCatalog.getTable(new Identifier(paimonTable.getCatalogDBName(),
+                    paimonTable.getCatalogTableName(), branch));
+        } catch (Catalog.TableNotExistException e) {
+            throw new StarRocksConnectorException("%s does not include branch: %s",
+                    paimonTable.getCatalogTableName(), branch);
+        }
+    }
+
     private List<RemoteFileInfo> planRemoteFiles(Table table, GetRemoteFilesParams params, boolean forScan) {
         RemoteFileInfo remoteFileInfo = new RemoteFileInfo();
         PaimonTable paimonTable = (PaimonTable) table;
         TvrVersionRange tvrVersionRange = params.getTableVersionRange();
         String currentBranch = PaimonVersionRange.branchOf(tvrVersionRange);
-        org.apache.paimon.table.Table resolvedTable = paimonTable.getNativeTable();
-        Identifier identifier = new Identifier(paimonTable.getCatalogDBName(),
-                paimonTable.getCatalogTableName(), currentBranch);
-        if (!new Identifier(paimonTable.getCatalogDBName(), paimonTable.getCatalogTableName()).isSystemTable()) {
-            try {
-                resolvedTable = paimonNativeCatalog.getTable(identifier);
-            } catch (Catalog.TableNotExistException e) {
-                throw new StarRocksConnectorException("%s does not include branch: %s",
-                        paimonTable.getCatalogTableName(), currentBranch);
-            }
-        }
+        org.apache.paimon.table.Table resolvedTable = branchTable(paimonTable, currentBranch);
         long snapshotId = tvrVersionRange.end().isPresent() ? tvrVersionRange.end().get() : -1L;
 
         org.apache.paimon.table.Table versionedPaimonTable = getNativeTable(resolvedTable,
@@ -995,13 +1070,20 @@ public class PaimonMetadata implements ConnectorMetadata {
         ReadBuilder readBuilder = paimonNativeTable.newReadBuilder();
         List<String> nativeFieldNames = paimonNativeTable.rowType().getFieldNames();
         int[] projected = params.getFieldNames().stream().mapToInt(nativeFieldNames::indexOf).toArray();
-        List<Predicate> predicates = extractPredicates(paimonNativeTable, params.getPredicate());
+        List<ScalarOperator> conjuncts = Utils.extractConjuncts(params.getPredicate());
+        PaimonPredicateConverter converter = new PaimonPredicateConverter(paimonNativeTable.rowType());
+        List<Predicate> predicates = extractPredicates(converter, conjuncts);
         // withLimit stops at the first splits that pass the pushed filter, so it is only safe when every
         // partition conjunct was converted: one left to the BE (e.g. LIKE 'a_c%') would let Paimon pick
         // splits the BE then filters out entirely, while splits that match are never scanned.
         boolean pruneManifestsByLimit = params.getLimit() != -1 && params.getLimit() < Integer.MAX_VALUE
                 && onlyHasPartitionPredicate(paimonTable, params.getPredicate())
-                && predicates.size() == Utils.extractConjuncts(params.getPredicate()).size();
+                && predicates.size() == conjuncts.size();
+        // Pruning only: the column preimages of function predicates, and the partition expressions the converter
+        // drops, folded per split partition below. The original predicate is still evaluated on the rows.
+        predicates.addAll(extractPredicates(converter, PaimonPartitionPredicates.preimages(paimonNativeTable, conjuncts)));
+        List<ScalarOperator> partitionResidual = PaimonPartitionPredicates.partitionResidual(paimonNativeTable,
+                conjuncts, conjunct -> converter.convert(conjunct) != null);
         readBuilder = readBuilder.withFilter(predicates).withProjection(projected);
 
         if (pruneManifestsByLimit) {
@@ -1068,6 +1150,7 @@ public class PaimonMetadata implements ConnectorMetadata {
                 planInfo = new PaimonGlobalIndexPlanInfo(mode, Result.SKIPPED, Reason.NO_INDEX_REQUEST, null);
             }
         }
+        splits = PaimonPartitionPredicates.pruneSplits(paimonNativeTable, splits, partitionResidual);
         traceScanMetrics(paimonMetricRegistry, splits, paimonTable.getCatalogTableName(), predicates);
 
         return new PaimonSplitsInfo(predicates, splits, paimonNativeTable, planInfo);
@@ -1170,6 +1253,11 @@ public class PaimonMetadata implements ConnectorMetadata {
         Tracers.record(EXTERNAL, prefix + tableName + "." + "resultedDataFilesSize", resultedTableFilesSize.get() + " B");
     }
 
+    /**
+     * The native statistics of the version read, the whole table's, with no conjunct of the scan predicate in them, when
+     * the session asks for column statistics and the table has them; otherwise the default statistics. The count of the
+     * splits a predicate keeps is the file-level source (planFileStatistics), which the policy tries first.
+     */
     @Override
     public Statistics getTableStatistics(OptimizerContext session,
                                          Table table,
@@ -1179,54 +1267,157 @@ public class PaimonMetadata implements ConnectorMetadata {
                                          long limit,
                                          TvrVersionRange versionRange) {
         try (Timer ignored = Tracers.watchScope(EXTERNAL, "GetPaimonTableStatistics")) {
-            if (!properties.enableGetTableStatsFromExternalMetadata()) {
-                return StatisticsUtils.buildDefaultStatistics(columns.keySet());
-            }
-
-            Statistics.Builder builder = Statistics.builder()
-                    .setStatsSource(Statistics.StatsSource.TABLE_METADATA);
-            if (!session.getSessionVariable().enablePaimonColumnStatistics()) {
-                return defaultStatistics(columns, table, predicate, limit, versionRange);
-            }
-            org.apache.paimon.table.Table nativeTable = getNativeTable(((PaimonTable) table).getNativeTable(),
-                    versionRange, table.getCatalogDBName(), table.getCatalogTableName());
-            Optional<org.apache.paimon.stats.Statistics> statistics = nativeTable.statistics();
-            if (!statistics.isPresent() || statistics.get().colStats() == null
-                    || !statistics.get().mergedRecordCount().isPresent()) {
-                return defaultStatistics(columns, table, predicate, limit, versionRange);
-            }
-            long rowCount = statistics.get().mergedRecordCount().getAsLong();
-            builder.setOutputRowCount(rowCount);
-            Map<String, ColStats<?>> colStatsMap = statistics.get().colStats();
-            for (ColumnRefOperator column : columns.keySet()) {
-                builder.addColumnStatistic(column, buildColumnStatistic(columns.get(column), colStatsMap, rowCount));
-            }
-            return builder.build();
+            Statistics statistics = properties.enableGetTableStatsFromExternalMetadata()
+                    && session.getSessionVariable().enablePaimonColumnStatistics()
+                    ? nativeStatistics(table, columns, versionRange) : null;
+            return statistics != null ? statistics : StatisticsUtils.buildDefaultStatistics(columns.keySet());
         }
     }
 
-    private Statistics defaultStatistics(Map<ColumnRefOperator, Column> columns, Table table, ScalarOperator predicate,
-                                         long limit, TvrVersionRange versionRange) {
-        Statistics.Builder builder = Statistics.builder()
-                .setStatsSource(Statistics.StatsSource.TABLE_METADATA);
-        for (ColumnRefOperator columnRefOperator : columns.keySet()) {
-            builder.addColumnStatistic(columnRefOperator, ColumnStatistic.unknown());
+    // The table's native statistics of the version read; null when it has none.
+    private Statistics nativeStatistics(Table table, Map<ColumnRefOperator, Column> columns,
+                                        TvrVersionRange versionRange) {
+        org.apache.paimon.table.Table nativeTable = getNativeTable(((PaimonTable) table).getNativeTable(),
+                versionRange, table.getCatalogDBName(), table.getCatalogTableName());
+        Optional<org.apache.paimon.stats.Statistics> statistics = nativeTable.statistics();
+        if (!statistics.isPresent() || statistics.get().colStats() == null
+                || !statistics.get().mergedRecordCount().isPresent()) {
+            return null;
         }
-        List<String> fieldNames = columns.keySet().stream().map(ColumnRefOperator::getName).collect(Collectors.toList());
-        GetRemoteFilesParams params =
-                GetRemoteFilesParams.newBuilder().setPredicate(predicate)
-                        .setTableVersionRange(versionRange).setFieldNames(fieldNames).setLimit(limit).build();
-        List<RemoteFileInfo> fileInfos = planRemoteFiles(table, params, false);
-        PaimonRemoteFileDesc remoteFileDesc = (PaimonRemoteFileDesc) fileInfos.get(0).getFiles().get(0);
-        List<Split> splits = remoteFileDesc.getPaimonSplitsInfo().getPaimonSplits();
-        long rowCount = getRowCount(splits);
-        if (rowCount == 0) {
-            builder.setOutputRowCount(1);
-        } else {
-            builder.setOutputRowCount(rowCount);
+        long rowCount = statistics.get().mergedRecordCount().getAsLong();
+        // the whole table's record count: no conjunct of the scan predicate is in it
+        Statistics.Builder builder = Statistics.builder().setStatsSource(Statistics.StatsSource.TABLE_METADATA)
+                .setOutputRowCount(rowCount).setAppliedConjuncts(List.of());
+        Map<String, ColStats<?>> colStatsMap = statistics.get().colStats();
+        for (ColumnRefOperator column : columns.keySet()) {
+            builder.addColumnStatistic(column, buildColumnStatistic(columns.get(column), colStatsMap, rowCount));
         }
         return builder.build();
+    }
 
+    /**
+     * The row count of the splits the accepted conjuncts keep, planned on their own for the statistics, apart from the
+     * scan's splits and without a limit. Null when the native table statistics answer instead (getTableStatistics).
+     */
+    @Override
+    public ScanStatsPlan planFileStatistics(ScanStatsRequest request) {
+        if (!properties.enableGetTableStatsFromExternalMetadata()
+                || !(request.table() instanceof PaimonTable paimonTable)) {
+            return null;
+        }
+        OptimizerContext session = request.session();
+        if (session != null && session.getSessionVariable().enablePaimonColumnStatistics()
+                && nativeStatistics(paimonTable, request.columns(), request.versionRange()) != null) {
+            return null;
+        }
+        TvrVersionRange versionRange = request.versionRange();
+        if (versionRange != null && versionRange.start().isPresent() && versionRange.end().isPresent()) {
+            // an incremental read: the pinned snapshot would count the whole table, not the range read
+            return null;
+        }
+        org.apache.paimon.table.Table nativeTable = statisticsTable(paimonTable, versionRange);
+        List<ScalarOperator> conjuncts = Utils.extractConjuncts(request.predicate());
+        List<ScalarOperator> accepted = acceptedConjuncts(nativeTable, conjuncts);
+        Map<ColumnRefOperator, Column> columns = request.columns();
+        // The count depends on the accepted conjuncts only: another scan accepting the same ones reuses it, its report
+        // mapped onto its own conjuncts.
+        Function<Statistics, Statistics> requestView = collected -> {
+            List<ScalarOperator> applied = ScanStatsReportKey.onConjuncts(collected.getAppliedConjuncts(), conjuncts);
+            if (applied == null) {
+                return null;
+            }
+            Statistics.Builder builder = Statistics.builder().setStatsSource(Statistics.StatsSource.TABLE_METADATA)
+                    .setOutputRowCount(collected.getOutputRowCount()).setAppliedConjuncts(applied);
+            columns.keySet().forEach(column -> builder.addColumnStatistic(column, ColumnStatistic.unknown()));
+            return builder.build();
+        };
+        // The SDK plans the splits in one call, not interrupted: the deadline drops a result finished past it.
+        return new ScanStatsPlan(splitStatisticsCacheKey(paimonTable, nativeTable, versionRange, accepted),
+                new ScanStatsWork(0, 0, false), accepted, List.of(),
+                (deadline, interpolate) -> countSplits(paimonTable, nativeTable, accepted), requestView);
+    }
+
+    // The native table of the version read for the statistics: the snapshot pinned, no global index evaluated (the
+    // count prunes by partition only).
+    private org.apache.paimon.table.Table statisticsTable(PaimonTable paimonTable, TvrVersionRange versionRange) {
+        org.apache.paimon.table.Table versioned = getNativeTable(
+                branchTable(paimonTable, PaimonVersionRange.branchOf(versionRange)), versionRange,
+                paimonTable.getCatalogDBName(), paimonTable.getCatalogTableName());
+        Map<String, String> options = new HashMap<>();
+        if (versionRange != null && versionRange.end().isPresent() && versionRange.end().get() >= 0) {
+            options.put(CoreOptions.SCAN_SNAPSHOT_ID.key(), String.valueOf(versionRange.end().get()));
+        }
+        options.put("global-index.enabled", "false");
+        return versioned instanceof FileStoreTable fileStore
+                ? fileStore.copyWithoutTimeTravel(options) : versioned.copy(options);
+    }
+
+    // What the split count depends on: the table's location and branch, its read schema, the version range read, and
+    // the accepted conjuncts.
+    @VisibleForTesting
+    static String splitStatisticsCacheKey(PaimonTable table, org.apache.paimon.table.Table nativeTable,
+                                          TvrVersionRange versionRange, List<ScalarOperator> accepted) {
+        FileStoreTable fileStore = nativeTable instanceof FileStoreTable ? (FileStoreTable) nativeTable : null;
+        return table.getCatalogName() + "." + table.getCatalogDBName() + "." + table.getCatalogTableName()
+                + "|" + (fileStore == null ? nativeTable.fullName() : fileStore.location().toString())
+                + "|" + PaimonVersionRange.branchOf(versionRange)
+                + "|" + (fileStore == null ? -1 : fileStore.schema().id())
+                + ":" + (fileStore == null ? -1 : fileStore.schema().timeMillis())
+                + "|" + (versionRange == null ? "" : versionRange.start() + "," + versionRange.end())
+                + "|" + accepted.stream().map(ScanStatsReportKey::print).collect(Collectors.joining(" AND "));
+    }
+
+    // The row count of the splits the accepted conjuncts keep, reporting them.
+    private Statistics countSplits(PaimonTable table, org.apache.paimon.table.Table nativeTable,
+                                   List<ScalarOperator> accepted) {
+        try (Timer ignored = Tracers.watchScope(EXTERNAL, "PAIMON.splitStatistics." + table.getCatalogTableName())) {
+            PaimonPredicateConverter converter = new PaimonPredicateConverter(nativeTable.rowType());
+            ReadBuilder readBuilder = nativeTable.newReadBuilder().withFilter(extractPredicates(converter, accepted));
+            long rowCount = getRowCount(planDataSplits(readBuilder, new PaimonMetricRegistry(), null));
+            return Statistics.builder().setStatsSource(Statistics.StatsSource.TABLE_METADATA)
+                    .setOutputRowCount(Math.max(rowCount, 1)).setAppliedConjuncts(accepted).build();
+        }
+    }
+
+    /**
+     * The conjuncts a count of the splits keeps its promise on (the accept protocol): those Paimon prunes whole
+     * partitions by. A conjunct on partition columns only, which the converter takes whole into the read filter,
+     * keeps exactly the partitions of its rows; the preimages of function predicates are conjuncts of the estimated
+     * predicate already (ScanStatisticsPredicates). Not accepted:
+     * <ul>
+     *   <li>one the converter takes only in part (one side of an AND), which keeps more partitions;</li>
+     *   <li>one on a data column, which only skips files by their statistics;</li>
+     *   <li>a partition expression the converter cannot take, which the scan folds per split partition
+     *       (PaimonPartitionPredicates.partitionResidual);</li>
+     *   <li>one on a TIMESTAMP WITH LOCAL TIME ZONE column: the converter passes the session wall clock as the
+     *       instant, which is not the BE filter (off by the zone offset, and ambiguous in a DST overlap or gap).</li>
+     * </ul>
+     */
+    @VisibleForTesting
+    public static List<ScalarOperator> acceptedConjuncts(org.apache.paimon.table.Table nativeTable,
+                                                         List<ScalarOperator> conjuncts) {
+        if (nativeTable.partitionKeys().isEmpty()) {
+            return List.of();
+        }
+        RowType rowType = nativeTable.rowType();
+        Set<String> partitionColumns = new HashSet<>();
+        for (String key : nativeTable.partitionKeys()) {
+            DataField field = rowType.getField(key);
+            if (!field.type().is(DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE)) {
+                partitionColumns.add(key.toLowerCase(Locale.ROOT));
+            }
+        }
+        PaimonPredicateConverter converter = new PaimonPredicateConverter(rowType);
+        return conjuncts.stream()
+                .filter(conjunct -> ExternalScanPredicates.onlyOnColumns(conjunct, partitionColumns))
+                .filter(conjunct -> ExternalScanPredicates.convertsWhole(conjunct, expression -> {
+                    try {
+                        return converter.convert(expression) != null;
+                    } catch (RuntimeException e) {
+                        return false;
+                    }
+                }))
+                .collect(Collectors.toList());
     }
 
     private ColumnStatistic buildColumnStatistic(Column column, Map<String, ColStats<?>> colStatsMap,
@@ -1299,11 +1490,9 @@ public class PaimonMetadata implements ConnectorMetadata {
         return rowCount;
     }
 
-    private List<Predicate> extractPredicates(org.apache.paimon.table.Table nativeTable, ScalarOperator predicate) {
-        List<ScalarOperator> scalarOperators = Utils.extractConjuncts(predicate);
+    private static List<Predicate> extractPredicates(PaimonPredicateConverter converter,
+                                                     List<ScalarOperator> scalarOperators) {
         List<Predicate> predicates = new ArrayList<>(scalarOperators.size());
-
-        PaimonPredicateConverter converter = new PaimonPredicateConverter(nativeTable.rowType());
         for (ScalarOperator operator : scalarOperators) {
             Predicate filter = converter.convert(operator);
             if (filter != null) {

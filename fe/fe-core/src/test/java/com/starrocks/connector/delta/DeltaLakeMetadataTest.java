@@ -63,6 +63,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -286,6 +287,23 @@ public class DeltaLakeMetadataTest {
     }
 
     @Test
+    public void testIdentityPartitionColumns() {
+        // Partition columns whose value binds to a typed constant: string, integer and DATE, not DATETIME.
+        List<Column> schema = Lists.newArrayList(
+                new Column("c1", com.starrocks.type.IntegerType.INT, true),      // non-partition int -> excluded
+                new Column("C2", com.starrocks.type.StringType.STRING, true),    // partition string -> kept
+                new Column("c3", com.starrocks.type.IntegerType.BIGINT, true),   // partition bigint -> kept
+                new Column("c4", com.starrocks.type.DateType.DATE, true),        // partition date -> kept
+                new Column("c5", com.starrocks.type.DateType.DATETIME, true));   // partition datetime -> excluded
+        DeltaLakeTable table = new DeltaLakeTable(1, "delta0", "db1", "table1", schema,
+                Lists.newArrayList("C2", "c3", "c4", "c5"), null, null,
+                new MetastoreTable("db1", "table1", "path/to/table", 123));
+
+        Assertions.assertEquals(Sets.newHashSet("c2", "c3", "c4"),
+                DeltaLakeMetadata.identityPartitionColumns(table, Sets.newHashSet("C2", "c3", "c4", "c5")));
+    }
+
+    @Test
     public void testInvalidateTableForReadDoesNoRemoteLoad() {
         AtomicInteger snapshotLoads = new AtomicInteger();
         new MockUp<DeltaLakeMetastore>() {
@@ -323,5 +341,17 @@ public class DeltaLakeMetadataTest {
         // The next read loads the latest snapshot, past the query-level cache too.
         metadata.getTable(new ConnectContext(), "db1", "table1");
         Assertions.assertEquals(2, snapshotLoads.get());
+    }
+
+    // Delta Lake partitions are identity partitions, so the per-partition ANALYZE rows can estimate a scan
+    @Test
+    public void testPartitionColumnGranules() {
+        DeltaLakeTable table = new DeltaLakeTable(1, "delta0", "db1", "table1", Lists.newArrayList(),
+                Lists.newArrayList("Dt", "region"), null, null,
+                new MetastoreTable("db1", "table1", "path/to/table", 123));
+        Assertions.assertEquals(Map.of("dt", 0.0, "region", 0.0), table.getPartitionColumnGranules());
+        DeltaLakeTable unpartitioned = new DeltaLakeTable(1, "delta0", "db1", "table1", Lists.newArrayList(),
+                Lists.newArrayList(), null, null, new MetastoreTable("db1", "table1", "path/to/table", 123));
+        Assertions.assertTrue(unpartitioned.getPartitionColumnGranules().isEmpty());
     }
 }

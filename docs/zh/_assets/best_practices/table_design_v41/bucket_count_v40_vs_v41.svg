@@ -17,5 +17,5 @@
 <text x="450" y="201" font-size="14" fill="#1f2933" text-anchor="middle" font-weight="bold">分桶数</text>
 <line x1="535" y1="195" x2="585" y2="195" stroke="#2f6fd6" stroke-width="2" marker-end="url(#ah)"/>
 <rect x="590" y="170" width="290" height="50" rx="6" fill="#dff3e6" stroke="#2e9d5b" stroke-width="1.5"/>
-<text x="735" y="201" font-size="13" fill="#1f2933" text-anchor="middle" font-weight="normal">校验 Tablet 大小：10–50 GB，不超过 100 GB</text>
+<text x="735" y="201" font-size="13" fill="#1f2933" text-anchor="middle" font-weight="normal">校验 Tablet 大小：10–20 GB，不超过 50 GB</text>
 </svg>

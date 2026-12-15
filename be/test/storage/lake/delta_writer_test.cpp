@@ -32,6 +32,7 @@
 #include "column/schema.h"
 #include "common/config_ingest_fwd.h"
 #include "common/config_json_flat_fwd.h"
+#include "common/config_storage_fwd.h"
 #include "common/logging.h"
 #include "fs/bundle_file.h"
 #include "fs/fs_factory.h"
@@ -46,6 +47,7 @@
 #include "storage/lake/multi_node_write_txn_log.h"
 #include "storage/lake/tablet_manager.h"
 #include "storage/lake/tablet_reader.h"
+#include "storage/lake/tablet_write_log_manager.h"
 #include "storage/lake/tablet_writer.h"
 #include "storage/lake/txn_log.h"
 #include "storage/lake/versioned_tablet.h"
@@ -482,6 +484,57 @@ TEST_F(LakeDeltaWriterTest, test_finish_without_write_txn_log) {
         return true;
     }));
     ASSERT_EQ(1, segment_files) << segment_files;
+}
+
+// The table's enable_tablet_write_log property, carried by the load request, makes the writer record its write in
+// be_tablet_write_log while config::enable_tablet_write_log is off. A writer without it records nothing.
+TEST_F(LakeDeltaWriterTest, test_tablet_write_log_enabled_by_load_request) {
+    ConfigResetGuard<bool> guard(&config::enable_tablet_write_log, false);
+    static const int kChunkSize = 16;
+    auto chunk0 = generate_data(kChunkSize);
+    auto indexes = std::vector<uint32_t>(kChunkSize);
+    for (int i = 0; i < kChunkSize; i++) {
+        indexes[i] = i;
+    }
+
+    auto tablet_id = _tablet_metadata->id();
+    const int64_t table_id = 102;
+    for (bool enable : {false, true}) {
+        auto txn_id = next_id();
+        ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
+                                                   .set_tablet_manager(_tablet_mgr.get())
+                                                   .set_tablet_id(tablet_id)
+                                                   .set_txn_id(txn_id)
+                                                   .set_table_id(table_id)
+                                                   .set_partition_id(_partition_id)
+                                                   .set_mem_tracker(_mem_tracker.get())
+                                                   .set_schema_id(_tablet_schema->id())
+                                                   .set_profile(&_dummy_runtime_profile)
+                                                   .set_enable_tablet_write_log(enable)
+                                                   .build());
+        ASSERT_OK(delta_writer->open());
+        ASSERT_OK(delta_writer->write(chunk0, indexes.data(), indexes.size()));
+        ASSERT_OK(delta_writer->finish_with_txnlog());
+        delta_writer->close();
+
+        std::vector<TabletWriteLogEntry> records;
+        for (auto& entry : TabletWriteLogManager::instance()->get_logs(-1, -1, tablet_id)) {
+            if (entry.txn_id == txn_id) {
+                records.push_back(std::move(entry));
+            }
+        }
+        if (!enable) {
+            EXPECT_TRUE(records.empty());
+            continue;
+        }
+        ASSERT_EQ(1, records.size());
+        EXPECT_EQ(LogType::LOAD, records[0].log_type);
+        EXPECT_EQ(table_id, records[0].table_id);
+        EXPECT_EQ(_partition_id, records[0].partition_id);
+        EXPECT_EQ(kChunkSize, records[0].input_rows);
+        EXPECT_EQ(kChunkSize, records[0].output_rows);
+        EXPECT_EQ(1, records[0].output_segments);
+    }
 }
 
 TEST_F(LakeDeltaWriterTest, test_empty_write) {

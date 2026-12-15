@@ -80,11 +80,15 @@ StatusOr<ColumnPtr> PaimonFunctions::bucket(FunctionContext* context, const Colu
         if (!create.ok()) {
             state->status = create.status();
         } else {
-            auto result = create.value()(config->json, config->keys, CurrentThread::mem_tracker());
-            if (!result.ok())
-                state->status = result.status();
-            else
-                state->calculator = std::move(result).value();
+            std::unique_ptr<PaimonBucketCalculator> calculator(create.value()());
+            if (calculator == nullptr) {
+                state->status = Status::MemoryLimitExceeded("Paimon bucket initialization allocation failed");
+            } else {
+                state->status = calculator->init(config->json, config->keys, CurrentThread::mem_tracker());
+                if (state->status.ok()) {
+                    state->calculator = std::move(calculator);
+                }
+            }
         }
         return state;
     });

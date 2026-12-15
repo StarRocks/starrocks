@@ -91,12 +91,14 @@ final class PreSplitFlow {
      * (rollup) whose sort key the multi-partition data-tier sampler should project alongside
      * the base sort key -- empty for single-index targets; sessionPreSplitEnabled is the
      * enable_tablet_pre_split opt-out the calling load resolved for itself, or null to leave every
-     * gate below reading the session the flow runs under.
+     * gate below reading the session the flow runs under; estimateMayBeStale marks an
+     * estimatedBytes that may predate the source's latest load: it still sizes and seeds the sample,
+     * but no pre-split floor check holds the load, or any estimate derived from it, to the floor.
      */
     record Prepared(ScanContext scanContext, List<Column> sortKeyColumns,
                     List<Column> partitionColumns, long estimatedBytes,
                     ComputeResource computeResource, List<SecondaryIndexSpec> secondaryIndexSpecs,
-                    Boolean sessionPreSplitEnabled) {
+                    Boolean sessionPreSplitEnabled, boolean estimateMayBeStale) {
 
         /**
          * For a caller planning on the very session that decided the opt-out -- every INSERT shape.
@@ -106,7 +108,7 @@ final class PreSplitFlow {
                  List<Column> partitionColumns, long estimatedBytes,
                  ComputeResource computeResource, List<SecondaryIndexSpec> secondaryIndexSpecs) {
             this(scanContext, sortKeyColumns, partitionColumns, estimatedBytes, computeResource,
-                    secondaryIndexSpecs, null);
+                    secondaryIndexSpecs, null, false);
         }
     }
 
@@ -168,11 +170,15 @@ final class PreSplitFlow {
      */
     static void runSinglePartitionFlow(PreSplitTargets.EligibleTarget target, Prepared prepared,
                                        LoadKind loadKind, BooleanSupplier shouldAbort) {
+        if (!prepared.estimateMayBeStale() && TabletPreSplitCoordinator.skipBelowPreSplitFloor(
+                target.olapTable(), prepared.estimatedBytes(), "before sampling")) {
+            return;
+        }
         PreSplitProfile.recordTargetPartitions(1L);
         int activeComputeNodeCount = TabletReshardUtils.computeNodeCount(prepared.computeResource());
         DefaultPreSplitPipeline pipeline = DefaultPreSplitPipeline.forLoadKind(
                 target.database(), target.olapTable(), target.indexTargets(), prepared.estimatedBytes(), loadKind,
-                prepared.computeResource());
+                prepared.computeResource(), prepared.estimateMayBeStale());
         submitAndAwait(target, pipeline, prepared.scanContext(), loadKind,
                 activeComputeNodeCount, shouldAbort, prepared.sessionPreSplitEnabled());
     }
@@ -352,16 +358,39 @@ final class PreSplitFlow {
         if (outcome instanceof PreSplitOutcome.Submitted submitted) {
             if (submitted.preparedJob().payload() instanceof TabletReshardJob reshardJob) {
                 PreSplitProfile.recordReshardJobId(reshardJob.getJobId());
+                if (waitsOnlyForLayout(loadKind)) {
+                    TabletPreSplitCoordinator.awaitCombinedJobLayoutReadyAllowingFallback(
+                            loadKind, gateTarget.olapTable(), reshardJob, shouldAbort,
+                            reshardJob.getAdmissionLease());
+                    return;
+                }
             }
             TabletPreSplitCoordinator.awaitFinishedAllowingFallback(
                     loadKind, gateTarget.olapTable(), pipeline, submitted.preparedJob(), shouldAbort);
         }
     }
 
+    /**
+     * Whether the load needs only the new layout of the partitions it splits, rather than the end of the job.
+     *
+     * <p>After a successful wait, the new layout of those partitions is installed and journaled. Broker Load begins
+     * its transaction only after the hook returns and plans under a fresh database READ lock, so for those partitions
+     * it writes only the new tablets. It does not need the end of CLEANING, which waits for every earlier
+     * transaction on the table, including long loads into other partitions. INSERT also begins its transaction after
+     * the hook, but keeps waiting for the end of the job here.
+     */
+    private static boolean waitsOnlyForLayout(LoadKind loadKind) {
+        return loadKind == LoadKind.BROKER_LOAD;
+    }
+
     private static void runMultiPartitionFlow(
             Database database, OlapTable table, Prepared prepared, LoadKind loadKind,
             BooleanSupplier shouldAbort, ConnectContext context, long overwriteTransactionId,
             PreSplitPartitionScope partitionScope) {
+        if (!prepared.estimateMayBeStale()
+                && TabletPreSplitCoordinator.skipBelowPreSplitFloor(table, prepared.estimatedBytes(), "before sampling")) {
+            return;
+        }
         int activeComputeNodeCount = TabletReshardUtils.computeNodeCount(prepared.computeResource());
         // Try the meta tier first (row-group footer statistics, no data scan), mirroring the
         // single-partition flow's meta-tier-first routing; fall back to the exact data tier for
@@ -402,6 +431,9 @@ final class PreSplitFlow {
             PreSplitProfile.recordOutcome("SKIPPED: GROUPER_EMPTY");
             return;
         }
+        if (prepared.estimateMayBeStale()) {
+            groups = groups.stream().map(PartitionSamples::withEstimateMayBeStale).toList();
+        }
         PreSplitOutcome outcome = overwriteTransactionId > 0
                 ? TabletPreSplitCoordinator.submitForTemporaryPartitionsCombined(
                         database, table, groups, activeComputeNodeCount, context, prepared.computeResource(),
@@ -418,7 +450,7 @@ final class PreSplitFlow {
         PreSplitProfile.recordOutcome(outcome);
         if (outcome instanceof PreSplitOutcome.SubmittedCombined submittedCombined) {
             PreSplitProfile.recordReshardJobId(submittedCombined.combinedJob().getJobId());
-            if (overwriteTransactionId > 0) {
+            if (overwriteTransactionId > 0 || waitsOnlyForLayout(loadKind)) {
                 TabletPreSplitCoordinator.awaitCombinedJobLayoutReadyAllowingFallback(
                         loadKind, table, submittedCombined.combinedJob(), shouldAbort,
                         submittedCombined.combinedJob().getAdmissionLease());
