@@ -50,6 +50,7 @@ public:
     virtual Status visit(const FloatColumn& column);
     virtual Status visit(const DateColumn& column);
     virtual Status visit(const TimestampColumn& column);
+    virtual Status visit(const TimestampTzColumn& column);
     virtual Status visit(const DecimalColumn& column);
     virtual Status visit(const Decimal32Column& column);
     virtual Status visit(const Decimal64Column& column);
@@ -82,6 +83,7 @@ public:
     virtual Status visit(const FixedLengthColumnBase<DateValue>& column);
     virtual Status visit(const FixedLengthColumnBase<DecimalV2Value>& column);
     virtual Status visit(const FixedLengthColumnBase<TimestampValue>& column);
+    virtual Status visit(const FixedLengthColumnBase<TimestampTzValue>& column);
     virtual Status visit(const FixedLengthColumnBase<int96_t>& column);
     virtual Status visit(const FixedLengthColumnBase<uint24_t>& column);
     virtual Status visit(const FixedLengthColumnBase<decimal12_t>& column);
