@@ -11,7 +11,7 @@ CREATE TABLE t (k INT NOT NULL, s VARCHAR(20) NOT NULL, p VARCHAR(20) NOT NULL) 
 INSERT INTO t VALUES (1, '1', '1.5'), (2, '0', '1.5'), (3, '1', '2.5'), (4, '3', '2.5'), (5, 'b', '1.5'), (6, '3', '3.5');
 -- result:
 -- !result
-SELECT k, count(DISTINCT s :: BOOLEAN) OVER (ORDER BY upper(s), k) FROM t ORDER BY k;
+SELECT k, count(DISTINCT CAST(s AS BOOLEAN)) OVER (ORDER BY upper(s), k) FROM t ORDER BY k;
 -- result:
 1	2
 2	1
@@ -20,7 +20,7 @@ SELECT k, count(DISTINCT s :: BOOLEAN) OVER (ORDER BY upper(s), k) FROM t ORDER 
 5	2
 6	2
 -- !result
-SELECT k, count(DISTINCT s :: BOOLEAN) OVER (PARTITION BY CAST(p AS DECIMAL(10,2)) ORDER BY upper(s), k) FROM t ORDER BY k;
+SELECT k, count(DISTINCT CAST(s AS BOOLEAN)) OVER (PARTITION BY CAST(p AS DECIMAL(10,2)) ORDER BY upper(s), k) FROM t ORDER BY k;
 -- result:
 1	2
 2	1
@@ -29,7 +29,7 @@ SELECT k, count(DISTINCT s :: BOOLEAN) OVER (PARTITION BY CAST(p AS DECIMAL(10,2
 5	2
 6	1
 -- !result
-SELECT k, count(DISTINCT s :: BOOLEAN) OVER (ORDER BY upper(s), k), sum(DISTINCT CAST(s AS INT)) OVER (ORDER BY upper(s), k) FROM t ORDER BY k;
+SELECT k, count(DISTINCT CAST(s AS BOOLEAN)) OVER (ORDER BY upper(s), k), sum(DISTINCT CAST(s AS INT)) OVER (ORDER BY upper(s), k) FROM t ORDER BY k;
 -- result:
 1	2	1
 2	1	0
@@ -38,7 +38,7 @@ SELECT k, count(DISTINCT s :: BOOLEAN) OVER (ORDER BY upper(s), k), sum(DISTINCT
 5	2	4
 6	2	4
 -- !result
-SELECT count(*) FROM (SELECT k, count(DISTINCT s :: BOOLEAN) OVER (ORDER BY upper(s), k) AS c FROM t) a JOIN (SELECT k, count(DISTINCT b) OVER (ORDER BY u, k) AS c FROM (SELECT k, s :: BOOLEAN AS b, upper(s) AS u FROM t) x) b ON a.k = b.k AND a.c = b.c;
+SELECT count(*) FROM (SELECT k, count(DISTINCT CAST(s AS BOOLEAN)) OVER (ORDER BY upper(s), k) AS c FROM t) a JOIN (SELECT k, count(DISTINCT b) OVER (ORDER BY u, k) AS c FROM (SELECT k, CAST(s AS BOOLEAN) AS b, upper(s) AS u FROM t) x) b ON a.k = b.k AND a.c = b.c;
 -- result:
 6
 -- !result

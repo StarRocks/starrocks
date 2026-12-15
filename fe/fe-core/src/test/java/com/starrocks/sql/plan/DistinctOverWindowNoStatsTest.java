@@ -36,10 +36,10 @@ public class DistinctOverWindowNoStatsTest extends PlanTestBase {
     }
 
     private static final String[] SQLS = {
-            "select count(distinct k_varchar :: boolean) over (partition by cast(c_varchar_nn as decimal(10,2)) " +
+            "select count(distinct cast(k_varchar as boolean)) over (partition by cast(c_varchar_nn as decimal(10,2)) " +
                     "order by upper(k_varchar)) from t_distinct_expr_win",
-            "select count(distinct k_varchar :: boolean) over (order by upper(k_varchar)) from t_distinct_expr_win",
-            "select count(distinct k_varchar :: boolean) over (order by upper(k_varchar)), " +
+            "select count(distinct cast(k_varchar as boolean)) over (order by upper(k_varchar)) from t_distinct_expr_win",
+            "select count(distinct cast(k_varchar as boolean)) over (order by upper(k_varchar)), " +
                     "sum(distinct cast(k_varchar as int)) over (order by upper(k_varchar)) from t_distinct_expr_win",
             "select count(distinct c_int_nn) over (partition by cast(c_varchar_nn as decimal(10,2)) " +
                     "order by upper(k_varchar)) from t_distinct_expr_win",
@@ -59,7 +59,7 @@ public class DistinctOverWindowNoStatsTest extends PlanTestBase {
             for (String sql : SQLS) {
                 String plan = getFragmentPlan(sql);
                 assertContains(plan, "ANALYTIC");
-                if (sql.contains("k_varchar :: ") || sql.contains("cast(k_varchar")) {
+                if (sql.contains("cast(k_varchar")) {
                     // the pushed-down DISTINCT argument reads the scanned column
                     assertContains(plan, "CAST(2: k_varchar AS ");
                 }
