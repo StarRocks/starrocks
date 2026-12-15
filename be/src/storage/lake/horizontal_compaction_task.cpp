@@ -302,7 +302,6 @@ StatusOr<int32_t> HorizontalCompactionTask::calculate_chunk_size() {
     int64_t total_mem_footprint = 0;
     int64_t held_segments_bytes = 0;
     for (auto& rowset : _input_rowsets) {
-        total_num_rows += rowset->num_rows();
         // This pass only touches segment footers and column indexes, never column data, so the
         // data cache stays off. With hold_segments the read pass in execute() reuses the Segment
         // objects held on the Rowset instance, so the shared metadata cache is not filled — that
@@ -318,6 +317,7 @@ StatusOr<int32_t> HorizontalCompactionTask::calculate_chunk_size() {
                                    .hold_segments = _hold_input_segments,
                                    .remote_read = remote_read_context()};
         ASSIGN_OR_RETURN(auto segments, rowset->segments(lake_io_opts));
+        total_num_rows += num_rows_for_chunk_size(*rowset, segments);
         // Ask the rowset what it actually pins rather than re-measuring the vector: a rowset that
         // could not hold (segment-range / partial compaction) or that has given holding up reports
         // zero, and one whose held set is still pinned by the get_segments_checked() memo after a
