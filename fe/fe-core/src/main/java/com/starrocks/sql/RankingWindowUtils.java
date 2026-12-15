@@ -25,6 +25,7 @@ import com.starrocks.sql.optimizer.operator.logical.LogicalWindowOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.rewrite.AggregateDistinctUtils;
 import com.starrocks.type.Type;
 
 import java.util.List;
@@ -48,6 +49,9 @@ public class RankingWindowUtils {
     // maybe has high cardinality which is bad case, so we only support same partition columns case right now.
     public static boolean satisfyRankingPreAggOptimization(LogicalWindowOperator operator,
                                                            LogicalWindowOperator rankRelatedOperator) {
+        if (operator.isInputIsBinary()) {
+            return false;
+        }
         // if partition expr is empty, we don't support pre-Agg optimization.
         // TODO(JYJ): support this case in the future. which need to modify PartitionSort Sink/Source Operator
         if (rankRelatedOperator.getPartitionExpressions().isEmpty() || operator.getPartitionExpressions().isEmpty()) {
@@ -73,6 +77,9 @@ public class RankingWindowUtils {
 
         for (Map.Entry<ColumnRefOperator, CallOperator> entry : operator.getWindowCall().entrySet()) {
             CallOperator callOperator = entry.getValue();
+            if (!AggregateDistinctUtils.canSplitWindowAggregate(callOperator)) {
+                return false;
+            }
             AggregateFunction function = (AggregateFunction) callOperator.getFunction();
             // if any function is only window function, we can't support this optimization.
             if (!function.isAggregateFn()) {
@@ -102,12 +109,15 @@ public class RankingWindowUtils {
         for (Map.Entry<ColumnRefOperator, CallOperator> entry : windowCall.entrySet()) {
             ColumnRefOperator originalOutputColumnRefOp = entry.getKey();
             CallOperator aggregation = entry.getValue();
+            Preconditions.checkState(AggregateDistinctUtils.canSplitWindowAggregate(aggregation),
+                    "Cannot split unresolved DISTINCT window aggregate: %s", aggregation);
 
             Type intermediateType = getIntermediateType(aggregation);
 
             CallOperator localCallOperator =
                     new CallOperator(aggregation.getFnName(), intermediateType, aggregation.getChildren(),
                             aggregation.getFunction(), aggregation.isDistinct(), aggregation.isRemovedDistinct());
+            localCallOperator.setIgnoreNulls(aggregation.getIgnoreNulls());
 
             // local output column always nullable
             // localOutputColumnRefOp must have new ColumnId, which is different from two phase agg
@@ -122,7 +132,8 @@ public class RankingWindowUtils {
             Function newFn = aggregation.getFunction().copy();
             CallOperator glocalCallOperator =
                     new CallOperator(aggregation.getFnName(), aggregation.getType(), arguments,
-                            newFn);
+                            newFn, aggregation.isDistinct(), aggregation.isRemovedDistinct());
+            glocalCallOperator.setIgnoreNulls(aggregation.getIgnoreNulls());
             ColumnRefOperator globalColumnRefOp =
                     new ColumnRefOperator(originalOutputColumnRefOp.getId(), originalOutputColumnRefOp.getType(),
                             originalOutputColumnRefOp.getName(), originalOutputColumnRefOp.isNullable());

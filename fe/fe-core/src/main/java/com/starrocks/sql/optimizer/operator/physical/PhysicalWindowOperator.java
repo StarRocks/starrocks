@@ -14,6 +14,7 @@
 
 package com.starrocks.sql.optimizer.operator.physical;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.starrocks.sql.ast.expression.AnalyticWindow;
 import com.starrocks.sql.optimizer.OptExpression;
@@ -28,6 +29,8 @@ import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 
+import java.util.BitSet;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -90,6 +93,24 @@ public class PhysicalWindowOperator extends PhysicalOperator {
 
     public Map<ColumnRefOperator, CallOperator> getAnalyticCall() {
         return analyticCall;
+    }
+
+    /** Copy execution bindings without weakening the immutability of window settings. */
+    public PhysicalWindowOperator withAnalyticCalls(Map<ColumnRefOperator, CallOperator> calls) {
+        PhysicalWindowOperator result = new PhysicalWindowOperator(ImmutableMap.copyOf(calls), partitionExpressions,
+                orderByElements, analyticWindow, enforceOrderBy, useHashBasedPartition, isSkewed, skewColumn,
+                skewValues, forceMergeSort, inputIsBinary, limit, predicate, projection);
+        result.orderSpec = orderSpec;
+        result.distributionSpec = distributionSpec;
+        result.predicateCommonOperators = predicateCommonOperators;
+        result.salt = salt;
+        result.equivalentOp = equivalentOp;
+        result.opRuleBits = (BitSet) opRuleBits.clone();
+        result.opAppliedMVs = new HashSet<>(opAppliedMVs);
+        result.planNodeId = planNodeId;
+        result.operatorId = operatorId;
+        // Leave rowOutputInfo and domainProperty unset: these derived caches must describe the new bindings.
+        return result;
     }
 
     public List<ScalarOperator> getPartitionExpressions() {
