@@ -609,6 +609,7 @@ void register_config_update_hooks(ExecEnv* exec_env, const RuntimeEnv& runtime_e
     registry->register_callback("pipeline_connector_scan_thread_num_per_cpu", [=]() -> Status {
         LOG(INFO) << "set pipeline_connector_scan_thread_num_per_cpu:"
                   << config::pipeline_connector_scan_thread_num_per_cpu;
+#ifdef USE_STAROS
         // remote_read_io_threads = 0 sizes a running remote I/O scheduler as the lake scan threads: keep it in step.
         // First, so that a refused update leaves the scan threads as they were too. A value that leaves no scan thread
         // is refused then: the scan threads would keep their size while the scheduler went down to one thread.
@@ -620,6 +621,7 @@ void register_config_update_hooks(ExecEnv* exec_env, const RuntimeEnv& runtime_e
             }
             RETURN_IF_ERROR(apply_remote_io_scheduler_config_update());
         }
+#endif // USE_STAROS
         if (config::pipeline_connector_scan_thread_num_per_cpu > 0) {
             ExecEnv::GetInstance()->workgroup_manager()->change_num_connector_scan_threads(
                     config::pipeline_connector_scan_thread_num_per_cpu * CpuInfo::num_cores());

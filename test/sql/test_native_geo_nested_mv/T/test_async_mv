@@ -1,0 +1,15 @@
+-- name: test_async_mv_geo_geometry
+CREATE DATABASE geo_async_mv_${uuid0};
+USE geo_async_mv_${uuid0};
+CREATE TABLE src (id INT NOT NULL, wkt VARCHAR(80)) DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1');
+INSERT INTO src VALUES (1, 'POINT (1 2)');
+CREATE MATERIALIZED VIEW mv_geo DISTRIBUTED BY HASH(id) BUCKETS 1
+REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1') AS
+SELECT id, cardinality([ST_GeomFromText(wkt, 'EPSG:03857')]) AS n FROM src;
+REFRESH MATERIALIZED VIEW mv_geo WITH SYNC MODE;
+SELECT id, n FROM mv_geo ORDER BY id;
+INSERT INTO src VALUES (2, 'POINT (3 4)');
+REFRESH MATERIALIZED VIEW mv_geo WITH SYNC MODE;
+SELECT id, n FROM mv_geo ORDER BY id;
+DROP DATABASE geo_async_mv_${uuid0};

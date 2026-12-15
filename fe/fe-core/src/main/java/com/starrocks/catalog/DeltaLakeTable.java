@@ -37,7 +37,10 @@ import io.delta.kernel.engine.Engine;
 import io.delta.kernel.internal.SnapshotImpl;
 import io.delta.kernel.internal.actions.Metadata;
 
+import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -133,6 +136,16 @@ public class DeltaLakeTable extends Table {
 
     public List<String> getPartitionColumnNames() {
         return partColumnNames;
+    }
+
+    // Delta Lake partitions are identity partitions: a partition holds one value of every partition column.
+    @Override
+    public Map<String, Double> getPartitionColumnGranules() {
+        Map<String, Double> granules = new HashMap<>();
+        for (String name : getPartitionColumnNames()) {
+            granules.put(name.toLowerCase(Locale.ROOT), 0.0);
+        }
+        return granules;
     }
 
     public boolean isUnPartitioned() {

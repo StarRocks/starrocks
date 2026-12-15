@@ -17,7 +17,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <map>
+#include <mutex>
 #include <sstream>
+#include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "base/testutil/assert.h"
@@ -27,9 +31,11 @@
 #include "column/chunk.h"
 #include "column/chunk_factory.h"
 #include "column/fixed_length_column.h"
+#include "column/json_column.h"
 #include "column/schema.h"
 #include "column/vectorized_fwd.h"
 #include "common/config_exec_fwd.h"
+#include "common/config_lake_fwd.h"
 #include "common/config_scan_io_fwd.h"
 #include "common/config_storage_fwd.h"
 #include "common/logging.h"
@@ -45,6 +51,7 @@
 #include "exec_primitive/runtime_filter/runtime_filter_probe.h"
 #include "fs/fs_factory.h"
 #include "fs/fs_util.h"
+#include "fs/remote_read_context.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
 #include "runtime/descriptors_ext.h"
@@ -69,9 +76,12 @@
 #include "storage/rowset/short_key_range_option.h"
 #include "storage/tablet_schema.h"
 #include "storage_primitive/vector_search_option.h"
+#include "types/json_value.h"
+#include "types/type_descriptor.h"
 
 // Query-local range task validation.
 #include "storage/query/range_group_task.h"
+#include "testutil/exprs_test_helper.h"
 
 namespace starrocks::lake {
 
@@ -1073,14 +1083,14 @@ TEST_F(LakeDataSourceTest, get_tablet_schema) {
 
         TColumn c0;
         c0.__set_column_name("c0");
-        c0.column_type.__set_type(TPrimitiveType::INT);
+        c0.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::INT));
         c0.__set_is_key(true);
         c0.__set_is_allow_null(false);
         t_schema.columns.push_back(c0);
 
         TColumn c1;
         c1.__set_column_name("c1");
-        c1.column_type.__set_type(TPrimitiveType::INT);
+        c1.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::INT));
         c1.__set_is_key(false);
         c1.__set_is_allow_null(false);
         t_schema.columns.push_back(c1);
@@ -1400,14 +1410,14 @@ TEST_F(LakeDataSourceTest, open_with_vector_search_options) {
 
         TColumn c0;
         c0.__set_column_name("c0");
-        c0.column_type.__set_type(TPrimitiveType::INT);
+        c0.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::INT));
         c0.__set_is_key(true);
         c0.__set_is_allow_null(false);
         t_schema.columns.push_back(c0);
 
         TColumn c1;
         c1.__set_column_name("c1");
-        c1.column_type.__set_type(TPrimitiveType::INT);
+        c1.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::INT));
         c1.__set_is_key(false);
         c1.__set_is_allow_null(false);
         t_schema.columns.push_back(c1);
@@ -1455,6 +1465,57 @@ TEST_F(LakeDataSourceTest, open_with_vector_search_options) {
     EXPECT_FLOAT_EQ(params.vector_search_option->query_vector[0], 0.1f);
     EXPECT_TRUE(params.vector_search_option->has_vector_range);
     EXPECT_DOUBLE_EQ(params.vector_search_option->vector_range, -1.5);
+}
+
+// The ANN distance slot is filled in after the storage read, so it cannot carry rows. An FE that marks every real
+// column unused when a scan outputs only the distance would leave the storage schema empty; init_scanner_columns
+// keeps the lowest real column then, and leaves the unused set alone when a real column is already output.
+TEST_F(LakeDataSourceTest, distance_only_output_keeps_a_row_carrier) {
+    TabletSchemaPB schema_pb;
+    schema_pb.set_id(next_id());
+    schema_pb.set_num_short_key_columns(1);
+    schema_pb.set_keys_type(DUP_KEYS);
+    schema_pb.set_num_rows_per_row_block(65535);
+    for (const char* name : {"c0", "c1", "c2"}) {
+        auto* c = schema_pb.add_column();
+        c->set_unique_id(next_id());
+        c->set_name(name);
+        c->set_type("INT");
+        c->set_is_key(std::string_view(name) == "c0");
+        c->set_is_nullable(false);
+    }
+    auto tablet_schema = TabletSchema::create(schema_pb);
+
+    // The distance slot comes first and c2 before c1, so the carrier is picked by column id, not slot order.
+    constexpr SlotId kDistanceSlotId = 9;
+    ObjectPool pool;
+    auto make_slot = [&](SlotId id, const std::string& name, LogicalType type) {
+        return pool.add(new SlotDescriptor(TSlotDescriptorBuilder().id(id).type(type).column_name(name).build()));
+    };
+    const std::vector<SlotDescriptor*> slots{make_slot(kDistanceSlotId, "__distance", TYPE_FLOAT),
+                                             make_slot(2, "c2", TYPE_INT), make_slot(1, "c1", TYPE_INT)};
+    constexpr uint32_t c1 = 1;
+    constexpr uint32_t c2 = 2;
+
+    starrocks::connector::LakeDataSourceProvider provider(create_lake_plan_node());
+    auto init_scanner_columns = [&](std::unordered_set<uint32_t> unused) {
+        TScanRange scan_range;
+        starrocks::connector::LakeDataSource ds(&provider, scan_range);
+        ds._tablet_schema = tablet_schema;
+        ds._slots = &slots;
+        ds._params.skip_aggregation = true;
+        ds._unused_output_column_ids = std::move(unused);
+        ds._use_vector_index = true;
+        ds._vector_slot_id = kDistanceSlotId;
+        ds._params.vector_search_option = std::make_shared<VectorSearchOption>();
+        std::vector<uint32_t> scanner_columns;
+        std::vector<uint32_t> reader_columns;
+        EXPECT_OK(ds.init_scanner_columns(scanner_columns, reader_columns));
+        return ds._unused_output_column_ids;
+    };
+
+    EXPECT_EQ(std::unordered_set<uint32_t>({c2}), init_scanner_columns({c1, c2}));
+    EXPECT_EQ(std::unordered_set<uint32_t>({c1}), init_scanner_columns({c1}));
 }
 
 TEST_F(LakeDataSourceTest, test_has_all_pk_columns_selected) {
@@ -2098,8 +2159,10 @@ TEST_F(LakeDataSourceTest, apply_child_split_context_trims_coarse_by_pruned_rang
 // ---------------------------------------------------------------------------
 TEST_F(LakeDataSourceTest, init_counter_registers_prepared_split_counters) {
     auto provider = make_split_provider(/*could_split_physically=*/false);
+    provider._enable_lake_prepared_physical_split_scan = true;
     TScanRange scan_range;
     connector::LakeDataSource ds(&provider, scan_range);
+    ds._use_vector_index = true;
     RuntimeProfile parent("LakeDataSourceTest");
     ds.set_runtime_profile(&parent);
     auto rs = create_runtime_state_for_test();
@@ -2184,6 +2247,108 @@ TEST_F(LakeDataSourceTest, init_counter_registers_prepared_split_counters) {
                         "         - VectorANNSearch: 0.000ns\n"),
               std::string::npos)
             << text;
+}
+
+// Every scan range opens its own LakeDataSource, so a scan that can not use a feature must not pay for the counters
+// of that feature. The decision depends on the query and the configuration only, so that every scan range of a query
+// registers the same counters.
+TEST_F(LakeDataSourceTest, init_counter_skips_counters_of_unused_features) {
+    const bool old_metadata_filter = config::enable_lake_segment_metadata_filter;
+    DeferOp restore([&] { config::enable_lake_segment_metadata_filter = old_metadata_filter; });
+    ASSERT_FALSE(remote_io_scheduler_enabled());
+    auto rs = create_runtime_state_for_test();
+    TScanRange scan_range;
+
+    config::enable_lake_segment_metadata_filter = false;
+    auto provider = make_split_provider(/*could_split_physically=*/false);
+    connector::LakeDataSource ds(&provider, scan_range);
+    RuntimeProfile parent("LakeDataSourceTest");
+    ds.set_runtime_profile(&parent);
+    ds.init_counter(rs.get());
+    RuntimeProfile* profile = ds._runtime_profile;
+    ASSERT_NE(profile, nullptr);
+    for (const auto* name : {"SegmentInit", "ShortKeyFilter", "SegmentRead", "IOStatistics", "BitmapIndexPrefetchPages",
+                             "RemotePrefetchBlocks", "SegmentFirstChunks"}) {
+        EXPECT_NE(profile->get_counter(name), nullptr) << name;
+    }
+    for (const auto* name : {"LakePreparedSplit", "PreparedRowsets", "SeedPrepareTime", "TabletPrepareTime",
+                             "VectorIndex", "VectorIndexFilterRows", "SeedVectorIndex", "GinFilter", "GinFilterRows"}) {
+        EXPECT_EQ(profile->get_counter(name), nullptr) << name;
+    }
+    EXPECT_EQ(ds._lake_late_rf_reinit_counter, nullptr);
+    // Updating the counters of a feature that registered none is a no-op.
+    OlapReaderStatistics stats;
+    stats.lake_prepared_tablet_prepare_ns = 1;
+    stats.rows_gin_filtered = 1;
+    stats.vector_index_load_ns = 1;
+    ds._update_vector_index_counters(stats);
+    ds._update_prepared_split_counters(stats);
+    ds._update_tablet_prepare_counters(stats);
+    ds._update_gin_counters(stats);
+    EXPECT_EQ(profile->get_counter("TabletPrepareTime"), nullptr);
+
+    // The segment metadata filter opens segments ahead of the splits without the prepared split.
+    config::enable_lake_segment_metadata_filter = true;
+    connector::LakeDataSource filter_ds(&provider, scan_range);
+    RuntimeProfile filter_parent("LakeDataSourceTest");
+    filter_ds.set_runtime_profile(&filter_parent);
+    filter_ds.init_counter(rs.get());
+    RuntimeProfile* filter_profile = filter_ds._runtime_profile;
+    for (const auto* name : {"LakePreparedSplit", "TabletPrepareTime", "TabletPrepareIndexWarmBlocks"}) {
+        EXPECT_NE(filter_profile->get_counter(name), nullptr) << name;
+    }
+    for (const auto* name : {"PreparedRowsets", "SeedPrepareTime", "LateRuntimeFilterReinit"}) {
+        EXPECT_EQ(filter_profile->get_counter(name), nullptr) << name;
+    }
+
+    // The prepared split without a vector index adds its own counters and the tablet prepare breakdown only.
+    auto split_provider = make_split_provider(/*could_split_physically=*/false);
+    split_provider._enable_lake_prepared_physical_split_scan = true;
+    connector::LakeDataSource split_ds(&split_provider, scan_range);
+    RuntimeProfile split_parent("LakeDataSourceTest");
+    split_ds.set_runtime_profile(&split_parent);
+    split_ds.init_counter(rs.get());
+    RuntimeProfile* split_profile = split_ds._runtime_profile;
+    for (const auto* name : {"LakePreparedSplit", "PreparedRowsets", "SeedPrepareTime", "TabletPrepareTime",
+                             "TabletPrepareIndexWarmBlocks", "LateRuntimeFilterReinit"}) {
+        EXPECT_NE(split_profile->get_counter(name), nullptr) << name;
+    }
+    for (const auto* name : {"VectorIndex", "SeedVectorIndex", "GinFilter"}) {
+        EXPECT_EQ(split_profile->get_counter(name), nullptr) << name;
+    }
+}
+
+// Time counters merge as an average: a scan range that recorded nothing for a registered feature still contributes
+// its zero, because every scan range of the query registers the same counters.
+TEST_F(LakeDataSourceTest, optional_counters_merge_with_zero_contributions) {
+    const bool old_metadata_filter = config::enable_lake_segment_metadata_filter;
+    DeferOp restore([&] { config::enable_lake_segment_metadata_filter = old_metadata_filter; });
+    config::enable_lake_segment_metadata_filter = true;
+    auto rs = create_runtime_state_for_test();
+    auto provider = make_split_provider(/*could_split_physically=*/false);
+    TScanRange scan_range;
+    connector::LakeDataSource busy(&provider, scan_range);
+    connector::LakeDataSource idle(&provider, scan_range);
+    RuntimeProfile busy_parent("LakeDataSourceTest");
+    RuntimeProfile idle_parent("LakeDataSourceTest");
+    busy.set_runtime_profile(&busy_parent);
+    idle.set_runtime_profile(&idle_parent);
+    busy.init_counter(rs.get());
+    idle.init_counter(rs.get());
+
+    OlapReaderStatistics stats;
+    stats.lake_prepared_tablet_prepare_ns = 100;
+    busy._update_tablet_prepare_counters(stats);
+    idle._update_tablet_prepare_counters(OlapReaderStatistics());
+
+    ObjectPool pool;
+    std::vector<RuntimeProfile*> profiles{busy._runtime_profile, idle._runtime_profile};
+    auto* merged = RuntimeProfile::merge_isomorphic_profiles(&pool, profiles);
+    auto* tablet_prepare = merged->get_counter("TabletPrepareTime");
+    ASSERT_NE(tablet_prepare, nullptr);
+    EXPECT_EQ(tablet_prepare->value(), 50);
+    ASSERT_TRUE(tablet_prepare->min_value().has_value());
+    EXPECT_EQ(tablet_prepare->min_value().value(), 0);
 }
 
 TEST_F(LakeDataSourceTest, reopen_reader_requires_initialized_reader) {
@@ -2556,6 +2721,255 @@ TEST_F(LakeDataSourceTest, no_glm_context_when_late_materialization_disabled) {
 
     // get_ctx() DCHECKs on an unknown scan node id, so assert on the map itself.
     EXPECT_TRUE(glm_mgr._ctx_map.empty());
+}
+
+namespace {
+
+// The name of one node of a column access path, as the FE sends it: a VARCHAR string literal.
+TExpr access_path_name(const std::string& name) {
+    TExprNode node;
+    node.node_type = TExprNodeType::STRING_LITERAL;
+    node.type = TYPE_VARCHAR_DESC.to_thrift();
+    node.num_children = 0;
+    node.__set_is_nullable(false);
+    TStringLiteral literal;
+    literal.value = name;
+    node.__set_string_literal(literal);
+    TExpr expr;
+    expr.nodes.emplace_back(std::move(node));
+    return expr;
+}
+
+// The access path of the JSON subfield `column`.`field`: a ROOT node named after the column with one FIELD child.
+// With `extended` set it is the path of an extended column, the one JsonPathRewriteRule emits for
+// get_json_int(column, '$.field'); without it, an ordinary subfield path.
+TColumnAccessPath json_subfield_access_path(const std::string& column, const std::string& field,
+                                            const TypeDescriptor& value_type, bool extended) {
+    TColumnAccessPath leaf;
+    leaf.__set_type(TAccessPathType::FIELD);
+    leaf.__set_path(access_path_name(field));
+    leaf.__set_from_predicate(false);
+    leaf.__set_extended(false);
+    leaf.__set_type_desc(value_type.to_thrift());
+
+    TColumnAccessPath root;
+    root.__set_type(TAccessPathType::ROOT);
+    root.__set_path(access_path_name(column));
+    root.__set_from_predicate(false);
+    root.__set_extended(extended);
+    root.__set_type_desc(value_type.to_thrift());
+    root.__set_children({leaf});
+    return root;
+}
+
+// Keeps the text of every glog message logged while it is alive.
+class ScopedLogCapture final : public google::LogSink {
+public:
+    ScopedLogCapture() { google::AddLogSink(this); }
+    ~ScopedLogCapture() override { google::RemoveLogSink(this); }
+
+    void send(google::LogSeverity, const char*, const char*, int, const google::LogMessageTime&, const char* message,
+              size_t message_len) override {
+        std::lock_guard lock(_mutex);
+        _messages.emplace_back(message, message_len);
+    }
+
+    size_t count(const std::string& message) const {
+        std::lock_guard lock(_mutex);
+        return static_cast<size_t>(std::count(_messages.begin(), _messages.end(), message));
+    }
+
+private:
+    mutable std::mutex _mutex;
+    std::vector<std::string> _messages;
+};
+
+} // namespace
+
+// SELECT get_json_int(j, '$.a'), get_json_int(j, '$.b') FROM t reads the extended columns j.a and j.b that the FE
+// rewrote the functions into, but not the JSON column j itself, so j is not in the read schema. The extended paths
+// must still be kept for their columns, without logging "failed to find column in schema: j" for each of them on
+// every tablet: 105K lines for one query with 2,194 such columns over 24 tablets. An ordinary path of a column the
+// scan does not read is still logged.
+TEST_F(LakeDataSourceTest, extended_paths_of_unread_json_column_are_kept_without_warning) {
+    // 1) A tablet | c0 INT key | j JSON | k JSON |, one segment.
+    auto json_metadata = std::make_unique<TabletMetadata>();
+    json_metadata->set_id(next_id());
+    json_metadata->set_version(1);
+    auto* schema_pb = json_metadata->mutable_schema();
+    schema_pb->set_id(next_id());
+    schema_pb->set_num_short_key_columns(1);
+    schema_pb->set_keys_type(DUP_KEYS);
+    schema_pb->set_num_rows_per_row_block(65535);
+    const std::vector<std::pair<std::string, std::string>> columns = {{"c0", "INT"}, {"j", "JSON"}, {"k", "JSON"}};
+    for (size_t i = 0; i < columns.size(); i++) {
+        auto* column = schema_pb->add_column();
+        column->set_unique_id(next_id());
+        column->set_name(columns[i].first);
+        column->set_type(columns[i].second);
+        column->set_is_key(i == 0);
+        column->set_is_nullable(false);
+        if (i > 0) {
+            column->set_aggregation("NONE");
+        }
+    }
+    CHECK_OK(_tablet_mgr->put_tablet_metadata(*json_metadata));
+
+    constexpr int kNumRows = 16;
+    {
+        auto c0 = Int32Column::create();
+        auto j = JsonColumn::create();
+        auto k = JsonColumn::create();
+        for (int i = 0; i < kNumRows; i++) {
+            c0->append(i);
+            ASSIGN_OR_ABORT(auto j_value, JsonValue::parse("{\"a\": " + std::to_string(i) +
+                                                           ", \"b\": " + std::to_string(i * 3) + "}"));
+            j->append(&j_value);
+            ASSIGN_OR_ABORT(auto k_value, JsonValue::parse("{\"x\": " + std::to_string(i) + "}"));
+            k->append(&k_value);
+        }
+        Columns cols;
+        cols.emplace_back(std::move(c0));
+        cols.emplace_back(std::move(j));
+        cols.emplace_back(std::move(k));
+        auto chunk_schema = std::make_shared<Schema>(ChunkHelper::convert_schema(TabletSchema::create(*schema_pb)));
+        Chunk chunk(std::move(cols), chunk_schema);
+
+        ASSIGN_OR_ABORT(auto tablet, _tablet_mgr->get_tablet(json_metadata->id()));
+        ASSIGN_OR_ABORT(auto writer, tablet.new_writer(kHorizontal, next_id()));
+        ASSERT_OK(writer->open());
+        ASSERT_OK(writer->write(chunk));
+        ASSERT_OK(writer->finish());
+        auto* rowset = json_metadata->add_rowsets();
+        rowset->set_overlapped(false);
+        rowset->set_id(1);
+        rowset->set_num_rows(kNumRows);
+        for (const auto& file : writer->segments()) {
+            rowset->add_segment_metas()->set_filename(file.path);
+        }
+        writer->close();
+    }
+    json_metadata->set_version(2);
+    CHECK_OK(_tablet_mgr->put_tablet_metadata(*json_metadata));
+
+    // 2) The scan reads c0, j.a and j.b. The FE sends an extended path for each of j.a and j.b, and an ordinary path
+    //    of k, which the scan does not read either.
+    TLakeScanNode lake_scan_node;
+    lake_scan_node.__set_tuple_id(0);
+    lake_scan_node.__set_is_preaggregation(true);
+    lake_scan_node.__set_column_access_paths({
+            json_subfield_access_path("j", "a", TYPE_BIGINT_DESC, true),
+            json_subfield_access_path("j", "b", TYPE_BIGINT_DESC, true),
+            json_subfield_access_path("k", "x", TYPE_BIGINT_DESC, false),
+    });
+    TPlanNode plan_node;
+    plan_node.__set_node_id(0);
+    plan_node.__set_lake_scan_node(lake_scan_node);
+
+    auto runtime_state = create_runtime_state_for_test();
+    TDescriptorTableBuilder desc_tbl_builder;
+    TTupleDescriptorBuilder tuple_desc_builder;
+    tuple_desc_builder.add_slot(TSlotDescriptorBuilder()
+                                        .id(0)
+                                        .type(LogicalType::TYPE_INT)
+                                        .column_name("c0")
+                                        .column_pos(0)
+                                        .nullable(false)
+                                        .build());
+    // An extended column is named after its path, and the scan binds its slot by that name.
+    tuple_desc_builder.add_slot(TSlotDescriptorBuilder()
+                                        .id(1)
+                                        .type(LogicalType::TYPE_BIGINT)
+                                        .column_name("j.a")
+                                        .column_pos(1)
+                                        .nullable(true)
+                                        .build());
+    tuple_desc_builder.add_slot(TSlotDescriptorBuilder()
+                                        .id(2)
+                                        .type(LogicalType::TYPE_BIGINT)
+                                        .column_name("j.b")
+                                        .column_pos(2)
+                                        .nullable(true)
+                                        .build());
+    tuple_desc_builder.build(&desc_tbl_builder);
+    DescriptorTbl* desc_tbl = nullptr;
+    ASSERT_OK(DescriptorTbl::create(runtime_state.get(), runtime_state->obj_pool(), desc_tbl_builder.desc_tbl(),
+                                    &desc_tbl, config::vector_chunk_size));
+    runtime_state->set_desc_tbl(desc_tbl);
+
+    TTableDescriptor table_descriptor;
+    table_descriptor.__set_id(0);
+    table_descriptor.__set_tableType(TTableType::OLAP_TABLE);
+    table_descriptor.__set_tableName("json_table");
+    table_descriptor.__set_dbName("test_db");
+    auto* table_desc = runtime_state->obj_pool()->add(new OlapTableDescriptor(table_descriptor));
+    desc_tbl->get_tuple_descriptor(0)->set_table_desc(table_desc);
+
+    connector::LakeDataSourceProvider provider(plan_node);
+    provider.set_lake_tablet_manager(_tablet_mgr);
+
+    TInternalScanRange internal_scan_range;
+    internal_scan_range.__set_tablet_id(json_metadata->id());
+    internal_scan_range.__set_version(std::to_string(json_metadata->version()));
+    TScanRange scan_range;
+    scan_range.__set_internal_scan_range(internal_scan_range);
+
+    ASSIGN_OR_ABORT(auto tablet, _tablet_mgr->get_tablet(json_metadata->id(), json_metadata->version()));
+    std::vector<BaseRowsetSharedPtr> base_rowsets;
+    for (auto& rowset : tablet.get_rowsets()) {
+        base_rowsets.emplace_back(rowset);
+    }
+    pipeline::ScanMorsel morsel(plan_node.node_id, scan_range);
+    morsel.set_rowsets(base_rowsets);
+
+    connector::LakeDataSource ds(&provider, scan_range);
+    RuntimeProfile profile("LakeDataSourceTest");
+    ds.set_runtime_profile(&profile);
+    ds.set_morsel(&morsel);
+    DeferOp close_guard([&] { ds.close(runtime_state.get()); });
+
+    // 3) open() builds the reader. Each extended path used to be logged by both init_column_access_paths and
+    //    prune_schema_by_access_paths: four lines for this one tablet.
+    {
+        ScopedLogCapture logs;
+        ASSERT_OK(ds.open(runtime_state.get()));
+        EXPECT_EQ(0u, logs.count("failed to find column in schema: j"));
+        EXPECT_EQ(1u, logs.count("failed to find column in schema: k"));
+    }
+
+    // 4) Both extended paths are kept for their columns; the ordinary path of k is dropped.
+    const auto* kept_paths = ds.TEST_params().column_access_paths;
+    ASSERT_NE(nullptr, kept_paths);
+    std::vector<std::string> kept;
+    for (const auto& path : *kept_paths) {
+        kept.emplace_back(path->linear_path());
+    }
+    std::sort(kept.begin(), kept.end());
+    EXPECT_EQ((std::vector<std::string>{"j.a", "j.b"}), kept);
+
+    // 5) The extended columns are read out of j although j itself is not read.
+    std::map<int32_t, std::pair<int64_t, int64_t>> values;
+    while (true) {
+        ChunkPtr chunk;
+        auto st = ds.get_next(runtime_state.get(), &chunk);
+        if (st.is_end_of_file()) {
+            break;
+        }
+        ASSERT_OK(st);
+        const auto& c0 = chunk->get_column_by_slot_id(0);
+        const auto& a = chunk->get_column_by_slot_id(1);
+        const auto& b = chunk->get_column_by_slot_id(2);
+        for (size_t i = 0; i < chunk->num_rows(); ++i) {
+            ASSERT_FALSE(a->is_null(i));
+            ASSERT_FALSE(b->is_null(i));
+            values[c0->get(i).get_int32()] = {a->get(i).get_int64(), b->get(i).get_int64()};
+        }
+    }
+    ASSERT_EQ(static_cast<size_t>(kNumRows), values.size());
+    for (const auto& [key, value] : values) {
+        EXPECT_EQ(key, value.first);
+        EXPECT_EQ(key * 3, value.second);
+    }
 }
 
 } // namespace starrocks::lake

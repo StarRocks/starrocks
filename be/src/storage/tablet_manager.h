@@ -255,12 +255,13 @@ private:
     TabletSharedPtr _get_tablet_unlocked(TTabletId tablet_id);
     TabletSharedPtr _get_tablet_unlocked(TTabletId tablet_id, bool include_deleted, std::string* err);
 
-    TabletSharedPtr _internal_create_tablet_unlocked(AlterTabletType alter_type, const TCreateTabletReq& request,
-                                                     bool is_schema_change, const Tablet* base_tablet,
-                                                     const std::vector<DataDir*>& data_dirs);
-    TabletSharedPtr _create_tablet_meta_and_dir_unlocked(const TCreateTabletReq& request, bool is_schema_change,
-                                                         const Tablet* base_tablet,
-                                                         const std::vector<DataDir*>& data_dirs);
+    StatusOr<TabletSharedPtr> _internal_create_tablet_unlocked(AlterTabletType alter_type,
+                                                               const TCreateTabletReq& request, bool is_schema_change,
+                                                               const Tablet* base_tablet,
+                                                               const std::vector<DataDir*>& data_dirs);
+    StatusOr<TabletSharedPtr> _create_tablet_meta_and_dir_unlocked(const TCreateTabletReq& request,
+                                                                   bool is_schema_change, const Tablet* base_tablet,
+                                                                   const std::vector<DataDir*>& data_dirs);
     Status _create_tablet_meta_unlocked(const TCreateTabletReq& request, DataDir* store, bool is_schema_change_tablet,
                                         const Tablet* base_tablet, TabletMetaSharedPtr* tablet_meta);
 

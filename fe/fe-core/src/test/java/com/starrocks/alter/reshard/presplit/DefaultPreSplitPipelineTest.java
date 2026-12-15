@@ -30,10 +30,14 @@ import com.starrocks.catalog.Variant;
 import com.starrocks.common.Config;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.util.DebugUtil;
+import com.starrocks.load.BrokerFileGroup;
 import com.starrocks.metric.LongCounterMetric;
 import com.starrocks.metric.Metric.MetricUnit;
 import com.starrocks.metric.MetricRepo;
+import com.starrocks.sql.ast.BrokerDesc;
+import com.starrocks.sql.ast.ImportColumnDesc;
 import com.starrocks.type.VarcharType;
+import com.starrocks.warehouse.cngroup.ComputeResource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -51,11 +55,14 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static com.starrocks.alter.reshard.presplit.PresplitTestSupport.DUMMY_CONTEXT;
 import static com.starrocks.alter.reshard.presplit.PresplitTestSupport.bigintColumn;
 import static com.starrocks.alter.reshard.presplit.PresplitTestSupport.bigintTuple;
+import static com.starrocks.alter.reshard.presplit.PresplitTestSupport.brokerFileStatus;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
@@ -79,6 +86,7 @@ public class DefaultPreSplitPipelineTest {
 
     private long savedConfigTargetSize;
     private int savedConfigMaxSplitCount;
+    private long savedConfigMinSplitSize;
     private Database database;
     private OlapTable table;
     private TabletReshardJobMgr tabletReshardJobManager;
@@ -90,6 +98,10 @@ public class DefaultPreSplitPipelineTest {
         savedConfigMaxSplitCount = Config.tablet_reshard_max_split_count;
         Config.tablet_reshard_target_size = 10L * DebugUtil.GIGABYTE;
         Config.tablet_reshard_max_split_count = 1024;
+        // The pre-split floor is 2 x this = 1024 = FILE_TOTAL_BYTES, so the fixture's samples sit at the
+        // floor and still plan; 1024 / 512 = 2 also keeps every tablet count the fixture expects.
+        savedConfigMinSplitSize = Config.tablet_reshard_min_split_size;
+        Config.tablet_reshard_min_split_size = 512L;
 
         database = mock(Database.class);
         when(database.getId()).thenReturn(500L);
@@ -108,6 +120,7 @@ public class DefaultPreSplitPipelineTest {
     public void tearDown() {
         Config.tablet_reshard_target_size = savedConfigTargetSize;
         Config.tablet_reshard_max_split_count = savedConfigMaxSplitCount;
+        Config.tablet_reshard_min_split_size = savedConfigMinSplitSize;
     }
 
     private DefaultPreSplitPipeline newPipeline(MetaTierSampler metaTierSampler, Sampler dataTierSampler, Clock clock) {
@@ -582,6 +595,37 @@ public class DefaultPreSplitPipelineTest {
     }
 
     @Test
+    public void aBaseIndexWhoseKeysAreNotReadFromTheFilesStopsTheSinglePartitionPipeline() {
+        // COLUMNS (ts2) COLUMNS FROM PATH AS (ts): the base sorts by ts, which the load takes from the path, and the
+        // rollup by ts2, which it reads from the files. Footers carry neither path values nor the base key.
+        stubVisibleIndexMetas(BASE_INDEX_META_ID, ROLLUP_INDEX_META_ID);
+        BrokerFileGroup fileGroup = mock(BrokerFileGroup.class);
+        when(fileGroup.getFileFormat()).thenReturn("parquet");
+        when(fileGroup.getColumnsFromPath()).thenReturn(List.of("ts"));
+        when(fileGroup.getColumnExprList()).thenReturn(List.of(new ImportColumnDesc("ts2"), new ImportColumnDesc("ts")));
+        BrokerLoadScanContext scanContext = new BrokerLoadScanContext(new BrokerDesc(Map.of()), List.of(fileGroup),
+                List.of(List.of(brokerFileStatus("s3://b/ts=7/x.parquet", FILE_TOTAL_BYTES))), mock(ComputeResource.class),
+                "UTC", List.of(), Map.of(), Map.of("ts", "`ts`"), List.of(), SampleSessionSemantics.NONE, null, List.of(),
+                List.of("ts"), null, List.of("ts"));
+        MetaTierSampler metaTier = (request, requestedTabletCount) -> {
+            throw new MetaTierUnavailableException("test: no footer carries a path value");
+        };
+        AtomicInteger runnerCalls = new AtomicInteger();
+        Sampler dataTier = new ReservoirSampler(new BrokerLoadSampleSubqueryExecutor(
+                (sql, computeResource, queryTimeoutSeconds) -> {
+                    runnerCalls.incrementAndGet();
+                    return List.of();
+                }));
+        DefaultPreSplitPipeline pipeline = newPipeline(baseAndRollupTargets(), metaTier, dataTier, Clock.systemUTC());
+        SampleRequest request = new SampleRequest(scanContext, BASE_SORT_KEY, 16L * DebugUtil.MEGABYTE, 0L);
+
+        PreSplitSourceUnsupportedException thrown = Assertions.assertThrows(PreSplitSourceUnsupportedException.class,
+                () -> pipeline.preSubmit(request, ACTIVE_COMPUTE_NODES, PRE_SUBMIT_TIMEOUT));
+        Assertions.assertEquals(SkipReason.UNSUPPORTED_LOAD_SOURCE, thrown.reason());
+        Assertions.assertEquals(0, runnerCalls.get(), "the base request declined; the rollup request was never built");
+    }
+
+    @Test
     public void preSubmit_rollupNoCuts_baseOnly() throws Exception {
         // The rollup's own sort key yields NO_SPLIT while the base still produces cuts -- the
         // map ends up with only the base entry (a base-only submit is allowed).
@@ -808,7 +852,7 @@ public class DefaultPreSplitPipelineTest {
         when(table.getPartitionInfo()).thenReturn(partitionInfo);
 
         DefaultPreSplitPipeline pipeline = DefaultPreSplitPipeline.forLoadKind(
-                database, table, singleBaseTarget(), FILE_TOTAL_BYTES, LoadKind.INSERT_FROM_TABLE, null);
+                database, table, singleBaseTarget(), FILE_TOTAL_BYTES, LoadKind.INSERT_FROM_TABLE, null, false);
 
         Assertions.assertThrows(MetaTierUnavailableException.class,
                 () -> pipeline.getMetaTierSamplerForTest().tryPlan(sampleRequest, 3),
@@ -848,7 +892,7 @@ public class DefaultPreSplitPipelineTest {
                     throw new AssertionError("data tier must not be invoked on the derived path");
                 },
                 tabletReshardJobManager, database, table, indexTargets, FILE_TOTAL_BYTES,
-                POLL_INTERVAL, Clock.systemUTC(), null, derivedBoundarySource);
+                POLL_INTERVAL, Clock.systemUTC(), null, derivedBoundarySource, /*estimateMayBeStale=*/ false);
     }
 
     @Test
@@ -1017,6 +1061,210 @@ public class DefaultPreSplitPipelineTest {
             Assertions.assertEquals(baselineSkip + 1, eligibilitySkipCount(SkipReason.DERIVATION_FAILED));
             Assertions.assertEquals(0, MetricRepo.HISTO_TABLET_PRE_SPLIT_BOUNDARIES_PLANNED.getCount(),
                     "validation must reject the cuts before the pipeline builds and records any range");
+        });
+    }
+
+    private static final long TWO_GIB = 2L * DebugUtil.GIGABYTE;
+
+    /** Meta tier that always falls through to the data tier. */
+    private static MetaTierSampler metaTierAlwaysUnavailable() {
+        return (request, requestedTabletCount) -> {
+            throw new MetaTierUnavailableException("test: meta tier unavailable");
+        };
+    }
+
+    /** Data tier returning four distinct tuples, with the estimate for call i taken from {@code estimates}. */
+    private static Sampler countingDataTier(AtomicInteger calls, long... estimates) {
+        return request -> {
+            int call = calls.getAndIncrement();
+            return new SampleSet(
+                    List.of(bigintTuple(10), bigintTuple(20), bigintTuple(30), bigintTuple(40)),
+                    new Estimates(estimates[Math.min(call, estimates.length - 1)], 4L));
+        };
+    }
+
+    @Test
+    public void preSubmit_baseBelowTheFloorPreparesNoJob() throws Exception {
+        Config.tablet_reshard_min_split_size = TWO_GIB;
+        long floor = TabletPreSplitCoordinator.preSplitFloorBytes(table);
+        stubVisibleIndexMetas(BASE_INDEX_META_ID, ROLLUP_INDEX_META_ID);
+        AtomicInteger calls = new AtomicInteger();
+
+        withTestLocalPreSplitMetrics("base_below_floor", () -> {
+            String dataTier = DefaultPreSplitPipeline.TIER_LABEL_DATA_TIER;
+            long baselineSkip = eligibilitySkipCount(SkipReason.INPUT_TOO_SMALL);
+            long baselineTier = MetricRepo.COUNTER_TABLET_PRE_SPLIT_TIER_USED.getMetric(dataTier).getValue();
+
+            try (MockedStatic<SplitTabletJobFactory> factory = Mockito.mockStatic(SplitTabletJobFactory.class)) {
+                DefaultPreSplitPipeline pipeline = newPipeline(baseAndRollupTargets(), metaTierAlwaysUnavailable(),
+                        countingDataTier(calls, floor - 1), Clock.systemUTC());
+                Optional<PreSplitPipeline.PreparedReshardJob> prepared =
+                        pipeline.preSubmit(sampleRequest, ACTIVE_COMPUTE_NODES, PRE_SUBMIT_TIMEOUT);
+
+                Assertions.assertTrue(prepared.isEmpty());
+                Assertions.assertEquals(SkipReason.INPUT_TOO_SMALL, pipeline.emptyPreSubmitReason());
+                Assertions.assertEquals(1, calls.get(), "the rollup must not be sampled once the base is too small");
+                factory.verifyNoInteractions();
+            }
+
+            Assertions.assertEquals(baselineSkip + 1, eligibilitySkipCount(SkipReason.INPUT_TOO_SMALL));
+            Assertions.assertEquals(0, MetricRepo.HISTO_TABLET_PRE_SPLIT_BOUNDARIES_PLANNED.getCount());
+            Assertions.assertEquals(baselineTier,
+                    MetricRepo.COUNTER_TABLET_PRE_SPLIT_TIER_USED.getMetric(dataTier).getValue().longValue());
+        });
+    }
+
+    @Test
+    public void preSubmit_baseAtTheFloorStillPlans() throws Exception {
+        Config.tablet_reshard_min_split_size = TWO_GIB;
+        long floor = TabletPreSplitCoordinator.preSplitFloorBytes(table);
+        stubVisibleIndexMetas(BASE_INDEX_META_ID, ROLLUP_INDEX_META_ID);
+        AtomicInteger calls = new AtomicInteger();
+
+        withTestLocalPreSplitMetrics("base_at_floor", () -> {
+            long baselineSkip = eligibilitySkipCount(SkipReason.INPUT_TOO_SMALL);
+            TabletReshardJob fakeJob = mock(TabletReshardJob.class);
+            try (MockedStatic<SplitTabletJobFactory> factory = Mockito.mockStatic(SplitTabletJobFactory.class)) {
+                factory.when(() -> SplitTabletJobFactory.forExternalBoundaries(
+                        eq(database), eq(table), any())).thenReturn(fakeJob);
+
+                Optional<PreSplitPipeline.PreparedReshardJob> prepared =
+                        newPipeline(baseAndRollupTargets(), metaTierAlwaysUnavailable(),
+                                countingDataTier(calls, floor), Clock.systemUTC())
+                                .preSubmit(sampleRequest, ACTIVE_COMPUTE_NODES, PRE_SUBMIT_TIMEOUT);
+
+                Assertions.assertTrue(prepared.isPresent());
+                Assertions.assertSame(fakeJob, prepared.get().payload());
+                factory.verify(() -> SplitTabletJobFactory.forExternalBoundaries(
+                        eq(database), eq(table), any()), Mockito.times(1));
+            }
+            Assertions.assertEquals(2, calls.get());
+            Assertions.assertEquals(baselineSkip, eligibilitySkipCount(SkipReason.INPUT_TOO_SMALL));
+        });
+    }
+
+    @Test
+    public void preSubmit_aStaleEstimateBelowTheFloorStillPlans() throws Exception {
+        // The same base sample as preSubmit_baseBelowTheFloorPreparesNoJob, but the load's estimate may predate
+        // its source's latest load, so the sample derived from it is not held to the floor.
+        Config.tablet_reshard_min_split_size = TWO_GIB;
+        long floor = TabletPreSplitCoordinator.preSplitFloorBytes(table);
+        stubVisibleIndexMetas(BASE_INDEX_META_ID, ROLLUP_INDEX_META_ID);
+        AtomicInteger calls = new AtomicInteger();
+
+        withTestLocalPreSplitMetrics("stale_base_below_floor", () -> {
+            long baselineSkip = eligibilitySkipCount(SkipReason.INPUT_TOO_SMALL);
+            TabletReshardJob fakeJob = mock(TabletReshardJob.class);
+            try (MockedStatic<SplitTabletJobFactory> factory = Mockito.mockStatic(SplitTabletJobFactory.class)) {
+                factory.when(() -> SplitTabletJobFactory.forExternalBoundaries(
+                        eq(database), eq(table), any())).thenReturn(fakeJob);
+                DefaultPreSplitPipeline pipeline = new DefaultPreSplitPipeline(
+                        metaTierAlwaysUnavailable(), countingDataTier(calls, floor - 1), tabletReshardJobManager,
+                        database, table, baseAndRollupTargets(), FILE_TOTAL_BYTES, POLL_INTERVAL, Clock.systemUTC(),
+                        null, /*derivedBoundarySource=*/ null, /*estimateMayBeStale=*/ true);
+
+                Optional<PreSplitPipeline.PreparedReshardJob> prepared =
+                        pipeline.preSubmit(sampleRequest, ACTIVE_COMPUTE_NODES, PRE_SUBMIT_TIMEOUT);
+
+                Assertions.assertTrue(prepared.isPresent());
+                Assertions.assertSame(fakeJob, prepared.get().payload());
+            }
+            Assertions.assertEquals(2, calls.get());
+            Assertions.assertEquals(baselineSkip, eligibilitySkipCount(SkipReason.INPUT_TOO_SMALL));
+        });
+    }
+
+    @Test
+    public void preSubmit_aRollupBelowTheFloorDoesNotDiscardTheJob() throws Exception {
+        Config.tablet_reshard_min_split_size = TWO_GIB;
+        long floor = TabletPreSplitCoordinator.preSplitFloorBytes(table);
+        stubVisibleIndexMetas(BASE_INDEX_META_ID, ROLLUP_INDEX_META_ID);
+        AtomicInteger calls = new AtomicInteger();
+
+        withTestLocalPreSplitMetrics("rollup_below_floor", () -> {
+            long baselineSkip = eligibilitySkipCount(SkipReason.INPUT_TOO_SMALL);
+            TabletReshardJob fakeJob = mock(TabletReshardJob.class);
+            try (MockedStatic<SplitTabletJobFactory> factory = Mockito.mockStatic(SplitTabletJobFactory.class)) {
+                @SuppressWarnings("unchecked")
+                ArgumentCaptor<Map<Long, List<TabletRange>>> mapCaptor = ArgumentCaptor.forClass(Map.class);
+                factory.when(() -> SplitTabletJobFactory.forExternalBoundaries(
+                        eq(database), eq(table), mapCaptor.capture())).thenReturn(fakeJob);
+
+                Optional<PreSplitPipeline.PreparedReshardJob> prepared =
+                        newPipeline(baseAndRollupTargets(), metaTierAlwaysUnavailable(),
+                                countingDataTier(calls, floor, floor - 1), Clock.systemUTC())
+                                .preSubmit(sampleRequest, ACTIVE_COMPUTE_NODES, PRE_SUBMIT_TIMEOUT);
+
+                Assertions.assertTrue(prepared.isPresent());
+                Assertions.assertEquals(Set.of(OLD_TABLET_ID, ROLLUP_TABLET_ID), mapCaptor.getValue().keySet());
+            }
+            Assertions.assertEquals(baselineSkip, eligibilitySkipCount(SkipReason.INPUT_TOO_SMALL));
+        });
+    }
+
+    @Test
+    public void preSubmit_aRepeatCallDoesNotReportAStaleFloorSkip() throws Exception {
+        Config.tablet_reshard_min_split_size = TWO_GIB;
+        long floor = TabletPreSplitCoordinator.preSplitFloorBytes(table);
+        AtomicInteger calls = new AtomicInteger();
+        Sampler dataTier = request -> calls.getAndIncrement() == 0
+                ? new SampleSet(List.of(bigintTuple(10), bigintTuple(20)), new Estimates(floor - 1, 2L))
+                : new SampleSet(List.of(), List.of(), Estimates.ZERO);
+
+        withTestLocalPreSplitMetrics("repeat_call", () -> {
+            DefaultPreSplitPipeline pipeline =
+                    newPipeline(metaTierAlwaysUnavailable(), dataTier, Clock.systemUTC());
+
+            try (MockedStatic<SplitTabletJobFactory> factory = Mockito.mockStatic(SplitTabletJobFactory.class)) {
+                factory.when(() -> SplitTabletJobFactory.forExternalBoundaries(any(), any(), any()))
+                        .thenReturn(mock(TabletReshardJob.class));
+                Assertions.assertTrue(
+                        pipeline.preSubmit(sampleRequest, ACTIVE_COMPUTE_NODES, PRE_SUBMIT_TIMEOUT).isEmpty());
+                Assertions.assertEquals(SkipReason.INPUT_TOO_SMALL, pipeline.emptyPreSubmitReason());
+                Assertions.assertTrue(
+                        pipeline.preSubmit(sampleRequest, ACTIVE_COMPUTE_NODES, PRE_SUBMIT_TIMEOUT).isEmpty());
+                Assertions.assertEquals(SkipReason.NO_USEFUL_CUTS, pipeline.emptyPreSubmitReason());
+            }
+        });
+    }
+
+    @Test
+    public void preSubmit_anEmptySampleIsNotHeldToTheFloor() throws Exception {
+        // Single base target only: with rollups the existing loop goes on to them after an empty base sample.
+        Config.tablet_reshard_min_split_size = TWO_GIB;
+        Sampler dataTier = request -> new SampleSet(List.of(), List.of(), Estimates.ZERO);
+
+        withTestLocalPreSplitMetrics("empty_sample", () -> {
+            long baselineSkip = eligibilitySkipCount(SkipReason.INPUT_TOO_SMALL);
+            DefaultPreSplitPipeline pipeline =
+                    newPipeline(metaTierAlwaysUnavailable(), dataTier, Clock.systemUTC());
+
+            Assertions.assertTrue(pipeline.preSubmit(sampleRequest, ACTIVE_COMPUTE_NODES, PRE_SUBMIT_TIMEOUT).isEmpty());
+            Assertions.assertEquals(SkipReason.NO_USEFUL_CUTS, pipeline.emptyPreSubmitReason());
+            Assertions.assertEquals(baselineSkip, eligibilitySkipCount(SkipReason.INPUT_TOO_SMALL));
+        });
+    }
+
+    @Test
+    public void preSubmit_derivedSourceIsNotHeldToThePreSplitFloor() throws Exception {
+        Config.tablet_reshard_min_split_size = TWO_GIB;
+        DerivedBoundarySource derived = (indexTarget, requestedTabletCount) -> DerivedBoundarySource.Result.of(
+                new BoundaryPlannerResult(List.of(bigintTuple(100), bigintTuple(200))));
+
+        withTestLocalPreSplitMetrics("derived_floor", () -> {
+            long baselineSkip = eligibilitySkipCount(SkipReason.INPUT_TOO_SMALL);
+            TabletReshardJob fakeJob = mock(TabletReshardJob.class);
+            try (MockedStatic<SplitTabletJobFactory> factory = Mockito.mockStatic(SplitTabletJobFactory.class)) {
+                factory.when(() -> SplitTabletJobFactory.forExternalBoundaries(
+                        eq(database), eq(table), any())).thenReturn(fakeJob);
+
+                Optional<PreSplitPipeline.PreparedReshardJob> prepared =
+                        newDerivedPipeline(singleBaseTarget(), derived)
+                                .preSubmit(sampleRequest, ACTIVE_COMPUTE_NODES, PRE_SUBMIT_TIMEOUT);
+
+                Assertions.assertTrue(prepared.isPresent());
+            }
+            Assertions.assertEquals(baselineSkip, eligibilitySkipCount(SkipReason.INPUT_TOO_SMALL));
         });
     }
 

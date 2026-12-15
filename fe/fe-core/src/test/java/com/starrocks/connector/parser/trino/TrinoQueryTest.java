@@ -1111,6 +1111,26 @@ public class TrinoQueryTest extends TrinoTestBase {
     }
 
     @Test
+    public void testTryUrlDecode() throws Exception {
+        assertPlanContains("select try(url_decode(ta)) from tall", "try_url_decode(1: ta)");
+        assertPlanContains("select TRY(URL_DECODE(ta)) from tall", "try_url_decode(1: ta)");
+        assertPlanContains("select coalesce(try(url_decode(ta)), ta) from tall",
+                "coalesce(try_url_decode(1: ta), 1: ta)");
+        assertPlanContains("select try(try(url_decode(ta))) from tall", "try_url_decode(1: ta)");
+        assertPlanContains("select try(url_decode('bad% P'))", "try_url_decode('bad% P')");
+        assertPlanContains("select coalesce(try(url_decode(case when lower(ta) in ('', 'none') " +
+                "then null else ta end)), ta) from tall", "try_url_decode(");
+
+        // Only a direct URL decoder is handled; bare calls and unrelated TRY forms keep their behavior.
+        String barePlan = getFragmentPlan("select url_decode(ta) from tall");
+        Assertions.assertTrue(barePlan.contains("url_decode(1: ta)"));
+        Assertions.assertFalse(barePlan.contains("try_url_decode"));
+        String nestedPlan = getFragmentPlan("select try(lower(url_decode(ta))) from tall");
+        Assertions.assertTrue(nestedPlan.contains("lower(url_decode(1: ta))"));
+        Assertions.assertFalse(nestedPlan.contains("try_url_decode"));
+    }
+
+    @Test
     public void testUnaryExpression() throws Exception {
         String sql = "select -abs(1);";
         assertPlanContains(sql, "-1 * CAST(abs(1) AS INT)");

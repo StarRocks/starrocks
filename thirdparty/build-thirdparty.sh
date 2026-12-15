@@ -985,16 +985,20 @@ build_flatbuffers() {
 build_brotli() {
     check_if_source_exist $BROTLI_SOURCE
     cd $TP_SOURCE_DIR/$BROTLI_SOURCE
+    rm -rf $BUILD_DIR
     mkdir -p $BUILD_DIR
     cd $BUILD_DIR
-    ${CMAKE_CMD} .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$TP_INSTALL_DIR -DCMAKE_INSTALL_LIBDIR=lib64
+    ${CMAKE_CMD} .. -G "${CMAKE_GENERATOR}" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=$TP_INSTALL_DIR \
+        -DCMAKE_INSTALL_LIBDIR=lib64 \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DBROTLI_DISABLE_TESTS=ON \
+        -DBROTLI_BUNDLED_MODE=OFF
     ${BUILD_SYSTEM} -j$PARALLEL
     ${BUILD_SYSTEM} install
-    mv -f $TP_INSTALL_DIR/lib64/libbrotlienc-static.a $TP_INSTALL_DIR/lib64/libbrotlienc.a
-    mv -f $TP_INSTALL_DIR/lib64/libbrotlidec-static.a $TP_INSTALL_DIR/lib64/libbrotlidec.a
-    mv -f $TP_INSTALL_DIR/lib64/libbrotlicommon-static.a $TP_INSTALL_DIR/lib64/libbrotlicommon.a
-    rm $TP_INSTALL_DIR/lib64/libbrotli*.so
-    rm $TP_INSTALL_DIR/lib64/libbrotli*.so.*
+    rm -f $TP_INSTALL_DIR/lib64/libbrotli*.so $TP_INSTALL_DIR/lib64/libbrotli*.so.*
 }
 
 # arrow
@@ -2071,12 +2075,13 @@ build_paimon_cpp() {
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX=$TP_INSTALL_DIR/paimon-cpp \
         -DCMAKE_INSTALL_LIBDIR=lib \
+        '-DCMAKE_INSTALL_RPATH=$ORIGIN' \
         -DPAIMON_BUILD_STATIC=OFF \
         -DPAIMON_ENABLE_ORC=ON \
         -DPAIMON_ENABLE_AVRO=ON \
-        -DPAIMON_ENABLE_LUMINA=OFF \
+        -DPAIMON_ENABLE_LUMINA=ON \
         -DPAIMON_ENABLE_LUCENE=OFF \
-        -DPAIMON_ENABLE_TANTIVY=OFF \
+        -DPAIMON_ENABLE_FULL_TEXT=OFF \
         -DPAIMON_ENABLE_JINDO=OFF \
         -DPAIMON_DEPENDENCY_SOURCE=BUNDLED \
         -DProtobuf_SOURCE=SYSTEM \
@@ -2086,10 +2091,13 @@ build_paimon_cpp() {
     ${BUILD_SYSTEM} -j$PARALLEL
     ${BUILD_SYSTEM} install
     # be/ resolves paimon strictly from <prefix>/lib (CMAKE_INSTALL_LIBDIR pinned above).
-    if [[ ! -f "${TP_INSTALL_DIR}/paimon-cpp/lib/libpaimon.so" ]]; then
-        echo "Error: ${TP_INSTALL_DIR}/paimon-cpp/lib/libpaimon.so not found after install; CMAKE_INSTALL_LIBDIR=lib was not honored" >&2
-        exit 1
-    fi
+    local library
+    for library in libpaimon.so libpaimon_lumina_index.so liblumina.so; do
+        if [[ ! -f "${TP_INSTALL_DIR}/paimon-cpp/lib/${library}" ]]; then
+            echo "Error: ${TP_INSTALL_DIR}/paimon-cpp/lib/${library} not found after install" >&2
+            exit 1
+        fi
+    done
     restore_compile_flags
 }
 

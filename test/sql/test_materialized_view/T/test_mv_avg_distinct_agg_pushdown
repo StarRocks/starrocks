@@ -1,0 +1,13 @@
+-- name: test_mv_avg_distinct_agg_pushdown
+-- The MV aggregate push-down rewrite split avg(DISTINCT v) into a non-distinct sum / count pair, so an MV storing
+-- sum(v) and count(v) answered it with avg(v) inside a UNION ALL (RB-1191).
+create table t1 (k int, v int) duplicate key(k) distributed by hash(k) buckets 1 properties ("replication_num" = "1");
+insert into t1 values (1, 2), (1, 2), (2, 2), (2, 4), (3, 10);
+create materialized view mv1 distributed by hash(k) buckets 1 refresh deferred manual properties ("replication_num" = "1") as select k, sum(v) as sum_v, count(v) as cnt_v from t1 group by k;
+refresh materialized view mv1 with sync mode;
+set enable_materialized_view_agg_pushdown_rewrite = true;
+select avg(distinct v) from t1;
+select avg(distinct v) from t1 union all select avg(distinct v) from t1;
+select c1 from (select avg(distinct v) from t1) s(c1) where c1 is null union all select c1 from (select avg(distinct v) from t1) s(c1) where not (c1 is null);
+select * from (select avg(v) from t1 union all select avg(distinct v) from t1) u order by 1;
+select k, avg(distinct v) from t1 group by k union all select k, avg(distinct v) from t1 group by k order by 1, 2;

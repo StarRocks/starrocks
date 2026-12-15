@@ -465,6 +465,7 @@
         "send_channel_buffer_limit",
         "enable_http_stream_load_limit",
         "enable_stream_load_verbose_log",
+        "enable_flexible_partial_update",
         "enable_load_spill",
         "load_spill_max_chunk_bytes",
         "load_spill_max_merge_bytes",
@@ -658,6 +659,7 @@
         "aws_sdk_enable_compliant_rfc3986_encoding",
         "enable_poco_client_for_aws_sdk",
         "enable_object_storage_fast_retry",
+        "enable_object_storage_shared_dns_cache",
         "object_storage_fast_retry_put_timeout_ms",
         "object_storage_fast_retry_put_short_attempts",
         "object_storage_fast_retry_put_max_bytes",
@@ -666,7 +668,8 @@
         "object_storage_fast_retry_get_idle_ms",
         "object_storage_fast_retry_get_short_attempts",
         "object_storage_fast_retry_get_max_bytes",
-        "object_storage_fast_retry_budget_percent"
+        "object_storage_fast_retry_budget_percent",
+        "object_storage_fast_retry_budget_max_tokens"
       ]
     },
     {
@@ -850,6 +853,8 @@
         "pk_index_parallel_compaction_threadpool_size",
         "pk_index_parallel_compaction_task_split_threshold_bytes",
         "pk_index_target_file_size",
+        "pk_index_large_sstable_bloom_filter_bits_per_key",
+        "enable_pk_index_sstable_index_block_prefix_compression",
         "pk_index_compaction_score_ratio",
         "pk_index_early_sst_compaction_threshold",
         "pk_index_parallel_execution_min_rows",

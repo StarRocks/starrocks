@@ -418,7 +418,8 @@ public class ScalarOperatorToExpr {
             if (predicate.isRegexp()) {
                 expr = new LikePredicate(LikePredicate.Operator.REGEXP, child1, child2);
             } else {
-                expr = new LikePredicate(LikePredicate.Operator.LIKE, child1, child2);
+                expr = new LikePredicate(LikePredicate.Operator.LIKE, child1, child2,
+                        com.starrocks.sql.parser.NodePosition.ZERO, predicate.hasExplicitEscape());
             }
 
             expr.setType(BooleanType.BOOLEAN);

@@ -1168,7 +1168,7 @@ optimizeClause
      ;
 
 addColumnClause
-    : ADD COLUMN columnDesc (FIRST | AFTER identifier)? ((TO | IN) rollupName=identifier)? properties?
+    : ADD COLUMN ifNotExists columnDesc (FIRST | AFTER identifier)? ((TO | IN) rollupName=identifier)? properties?
     ;
 
 addPartitionColumnClause
@@ -1176,7 +1176,7 @@ addPartitionColumnClause
     ;
 
 addColumnsClause
-    : ADD COLUMN '(' columnDesc (',' columnDesc)* ')' ((TO | IN) rollupName=identifier)? properties?
+    : ADD COLUMN ifNotExists '(' columnDesc (',' columnDesc)* ')' ((TO | IN) rollupName=identifier)? properties?
     ;
 
 dropColumnClause
@@ -3330,6 +3330,8 @@ baseType
     | VARIANT
     | VARBINARY typeParameter?
     | BINARY typeParameter?
+    | GEOGRAPHY
+    | GEOMETRY '(' SINGLE_QUOTED_TEXT ')'
     ;
 
 decimalType
@@ -3415,7 +3417,7 @@ nonReserved
     | ENABLE | END | ENGINE | ENGINES | ERRORS | EVENTS | EXECUTE | EXTERNAL | EXTRACT | EVERY | ENCLOSE | ESCAPE | EXPORT
     | FAILPOINT | FAILPOINTS | FIELDS | FILE | FILTER | FIRST | FLOOR | FOLLOWING | FORMAT | FN | FRONTEND | FRONTENDS | FOLLOWER | FREE
     | FUNCTIONS
-    | GLOBAL | GRANTS | GROUP_CONCAT
+    | GEOGRAPHY | GEOMETRY | GLOBAL | GRANTS | GROUP_CONCAT
     | HASH | HISTOGRAM | HELP | HLL_UNION | HOST | HOUR | HOURS | HUB
     | IDENTIFIED | IMAGE | IMPERSONATE | INACTIVE | INCLUDE | INCREMENTAL | INDEXES | INSTALL | INTEGRATION | INTEGRATIONS | INTERMEDIATE
     | INTERVAL | ISOLATION

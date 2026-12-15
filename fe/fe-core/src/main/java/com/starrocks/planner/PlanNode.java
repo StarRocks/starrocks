@@ -174,7 +174,7 @@ abstract public class PlanNode extends TreeNode<PlanNode> {
      */
     protected PlanNode(PlanNodeId id, PlanNode node, String planNodeName) {
         this.id = id;
-        this.limit = node.limit;
+        this.limit = node.getOutputLimit();
         this.tupleIds = Lists.newArrayList(node.tupleIds);
         this.nullableTupleIds = Sets.newHashSet(node.nullableTupleIds);
         this.conjuncts = ExprUtils.cloneList(node.conjuncts, null);
@@ -268,6 +268,15 @@ abstract public class PlanNode extends TreeNode<PlanNode> {
 
     public boolean hasLimit() {
         return limit > -1;
+    }
+
+    /**
+     * The most rows this node emits in total, or -1 if unbounded. A node above it that takes over its limit (an
+     * exchange, a project) must use this, not {@link #getLimit()}: the limit of a node is what it applies, which is
+     * not always a bound on what it emits (see {@link SortNode#getOutputLimit()}).
+     */
+    public long getOutputLimit() {
+        return limit;
     }
 
     public long getCardinality() {

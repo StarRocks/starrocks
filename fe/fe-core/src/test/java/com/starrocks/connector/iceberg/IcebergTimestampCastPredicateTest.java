@@ -39,6 +39,7 @@ import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
@@ -199,6 +200,103 @@ public class IcebergTimestampCastPredicateTest {
                     }
                 }
             });
+        }
+    }
+
+    @Test
+    public void testDateOnlyUtcBoundsPruneAtSessionMidnight() {
+        for (String sessionZone : List.of("UTC", "Asia/Kolkata", "+08:00", "America/Los_Angeles")) {
+            withSessionZone(sessionZone, () -> {
+                for (Types.TimestampType type : List.of(Types.TimestampType.withoutZone(),
+                        Types.TimestampType.withZone())) {
+                    Schema schema = new Schema(Types.NestedField.optional(1, "ts", type));
+                    ZoneId zone = type.shouldAdjustToUTC() ? ZoneId.of(sessionZone) : ZoneOffset.UTC;
+                    LocalDateTime lower = LocalDateTime.of(2026, 10, 27, 0, 0);
+                    LocalDateTime upper = LocalDateTime.of(2026, 11, 3, 0, 0);
+                    long lowerMicros = lower.atZone(zone).toEpochSecond() * 1_000_000L;
+                    long upperMicros = upper.atZone(zone).toEpochSecond() * 1_000_000L;
+                    CastOperator lowerCast = timestampCast("2026-10-27 UTC");
+                    CastOperator upperCast = timestampCast("2026-11-03 UTC");
+                    ScalarOperatorToIcebergExpr.IcebergContext context =
+                            new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct());
+                    Expression before = converter.convert(List.of(
+                            new BinaryPredicateOperator(BinaryType.GE, TS, lowerCast),
+                            new BinaryPredicateOperator(BinaryType.LT, TS, upperCast)), context);
+                    Assertions.assertEquals(Expression.Operation.TRUE, before.op());
+                    Expression after = converter.convert(List.of(
+                            new BinaryPredicateOperator(BinaryType.GE, TS, fold.apply(lowerCast, null)),
+                            new BinaryPredicateOperator(BinaryType.LT, TS, fold.apply(upperCast, null))), context);
+                    Expression expected = Expressions.and(Expressions.greaterThanOrEqual("ts", lowerMicros),
+                            Expressions.lessThan("ts", upperMicros));
+                    Assertions.assertEquals(expected.toString(), after.toString(), sessionZone + type);
+                    List<DataFile> files = List.of(
+                            dataFile("before-day", type, lowerMicros - 86_400_000_000L, lowerMicros - 1),
+                            dataFile("before-micro", type, lowerMicros - 1, lowerMicros - 1),
+                            dataFile("before-two-micros", type, lowerMicros - 2, lowerMicros - 2),
+                            dataFile("at-lower", type, lowerMicros, lowerMicros),
+                            dataFile("inside", type, lowerMicros + 1_000_000L, lowerMicros + 1_000_000L),
+                            dataFile("at-upper-minus-micro", type, upperMicros - 1, upperMicros - 1),
+                            dataFile("at-upper", type, upperMicros, upperMicros),
+                            dataFile("after-upper", type, upperMicros + 1, upperMicros + 1),
+                            DataFiles.builder(PartitionSpec.unpartitioned()).withPath("/missing.parquet")
+                                    .withFormat(FileFormat.PARQUET).withFileSizeInBytes(1024).withRecordCount(10).build());
+                    InclusiveMetricsEvaluator original = new InclusiveMetricsEvaluator(schema, before);
+                    InclusiveMetricsEvaluator pruned = new InclusiveMetricsEvaluator(schema, after);
+                    Assertions.assertEquals(9, files.stream().filter(original::eval).count());
+                    Assertions.assertEquals(4, files.stream().filter(pruned::eval).count());
+                    Evaluator evaluator = new Evaluator(schema.asStruct(), after);
+                    for (long point : new long[] {lowerMicros - 1, lowerMicros, lowerMicros + 1,
+                            upperMicros - 1, upperMicros, upperMicros + 1}) {
+                        Assertions.assertEquals(point >= lowerMicros && point < upperMicros,
+                                evaluator.eval(row(point)), sessionZone + type + point);
+                    }
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testDateOnlyUtcComparisonBoundariesAndInvalidResiduals() {
+        for (String value : List.of("0001-01-01", "1600-02-29", "1969-12-31", "1970-01-01", "2262-04-11",
+                "9999-12-31")) {
+            LocalDateTime midnight = LocalDate.parse(value).atStartOfDay();
+            ConstantOperator constant = (ConstantOperator) foldedTimestamp(value + " UTC");
+            Assertions.assertEquals(midnight, constant.getDatetime());
+            long bound = micros(midnight);
+            for (BinaryType comparison : List.of(BinaryType.LT, BinaryType.LE, BinaryType.GT, BinaryType.GE,
+                    BinaryType.EQ)) {
+                Expression pushed = converter.convert(List.of(new BinaryPredicateOperator(comparison, TS, constant)),
+                        new ScalarOperatorToIcebergExpr.IcebergContext(SCHEMA.asStruct()));
+                Assertions.assertNotEquals(Expression.Operation.TRUE, pushed.op());
+                Evaluator evaluator = new Evaluator(SCHEMA.asStruct(), pushed);
+                for (long point : new long[] {bound - 1, bound, bound + 1}) {
+                    boolean matches = switch (comparison) {
+                        case LT -> point < bound;
+                        case LE -> point <= bound;
+                        case GT -> point > bound;
+                        case GE -> point >= bound;
+                        case EQ -> point == bound;
+                        default -> throw new AssertionError(comparison);
+                    };
+                    Assertions.assertEquals(matches, evaluator.eval(row(point)), value + comparison + point);
+                    DataFile file = dataFile(value + point, Types.TimestampType.withoutZone(), point, point);
+                    Assertions.assertEquals(matches, new InclusiveMetricsEvaluator(SCHEMA, pushed).eval(file));
+                }
+            }
+        }
+        for (String value : List.of("2026-02-29 UTC", "0000-01-01 UTC", "2026-10-27 utc", "2026-10-27 UTCjunk",
+                "2026-10-27  UTC", "2026-10-27+00:00")) {
+            CastOperator cast = timestampCast(value);
+            if (value.equals("2026-10-27+00:00")) {
+                Assertions.assertEquals(ConstantOperator.createNull(DateType.DATETIME), fold.apply(cast, null));
+                CastOperator implicit = new CastOperator(DateType.DATETIME, ConstantOperator.createVarchar(value), true);
+                Assertions.assertSame(implicit, fold.apply(implicit, null));
+            } else {
+                Assertions.assertSame(cast, fold.apply(cast, null));
+            }
+            Assertions.assertEquals(Expression.Operation.TRUE, converter.convert(List.of(
+                    new BinaryPredicateOperator(BinaryType.GE, TS, cast)),
+                    new ScalarOperatorToIcebergExpr.IcebergContext(SCHEMA.asStruct())).op());
         }
     }
 

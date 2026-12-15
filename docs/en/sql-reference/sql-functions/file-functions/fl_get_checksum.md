@@ -13,6 +13,8 @@ import Experimental from '../../../_assets/commonMarkdown/_experimental.mdx'
 
 Extracts the `checksum` field of a [FILE](../../data-types/other-data-types/FILE.md) value.
 
+This function is supported from v4.2.1 onwards.
+
 ## Syntax
 
 ```sql

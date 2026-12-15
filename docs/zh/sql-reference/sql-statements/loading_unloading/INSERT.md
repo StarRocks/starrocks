@@ -48,7 +48,7 @@ products: [oss, enterprise, cloud, anywhere]
 | BY NAME     | 系统根据列名匹配相同名称的列。**不可同时指定 `column_name` 和 `BY NAME`。**如果未指定 `BY NAME`，则目标列的对应关系与列名无关，但与其顺序一一对应。|
 | PROPERTIES  | INSERT 作业的属性Properties of the INSERT job. 每个属性必须为一对键值。关于支持的属性，参考 [PROPERTIES](#properties)。 |
 | expression  | 表达式，用以为对应列赋值。                                   |
-| DEFAULT     | 为对应列赋予默认值。                                         |
+| DEFAULT     | 为对应列赋予默认值。 向 StarRocks 原生表执行 `INSERT ... VALUES` 时，如果可空列的默认值为 `NULL` 或未指定默认值，`DEFAULT` 会插入 SQL `NULL`。 |
 | query       | 查询语句，查询的结果会导入至目标表中。查询语句支持任意 StarRocks 支持的 SQL 查询语法。 |
 | FILES()       | 表函数 [FILES()](../../sql-functions/table-functions/files.md)。您可以通过该函数将数据导出至远端存储。更多信息，请参考 [使用 INSERT INTO FILES() 导出数据](../../../unloading/unload_using_insert_into_files.md). |
 
@@ -85,7 +85,7 @@ INSERT statements support configuring PROPERTIES from v3.4.0 onwards.
 
 当覆盖整个分区表时，新数据会替换对应分区中的数据。但未涉及的分区会保留，而不会被清空或删除。如果新数据对应不存在的分区，系统会自动创建该分区。
 
-默认禁用动态覆盖。将 `dynamic_overwrite` 设置为 `true` 可为 StarRocks 内表启用动态覆盖。对 Paimon 分区表执行 `INSERT OVERWRITE` 时，如果省略 `PARTITION` 子句，也可以通过该变量启用动态覆盖。对 Iceberg 表执行 `INSERT OVERWRITE` 时，无论该变量如何设置，始终只覆盖写入了新数据的分区。
+默认禁用动态覆盖。将 `dynamic_overwrite` 设置为 `true` 可为 StarRocks 内表启用动态覆盖。自 v4.2.1 起，对 Paimon 分区表执行 `INSERT OVERWRITE` 时，如果省略 `PARTITION` 子句，也可以通过该变量启用动态覆盖。对 Iceberg 表执行 `INSERT OVERWRITE` 时，无论该变量如何设置，始终只覆盖写入了新数据的分区。
 
 在当前 Session 中启用 Dynamic Overwrite:
 

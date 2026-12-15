@@ -23,10 +23,13 @@
 #include "base/phmap/phmap.h"
 #include "base/testutil/sync_point.h"
 #include "base/utility/defer_op.h"
+#include "column/chunk_factory.h"
 #include "column/datum_convert.h"
+#include "column/fixed_length_column.h"
 #include "common/config_exec_fwd.h"
 #include "common/config_ingest_fwd.h"
 #include "common/config_lake_fwd.h"
+#include "common/flexible_partial_update.h"
 #include "fs/fs_factory.h"
 #include "runtime/current_thread.h"
 #include "runtime/runtime_env.h"
@@ -874,8 +877,6 @@ StatusOr<std::vector<ChunkIteratorPtr>> Rowset::get_each_segment_iterator(const 
     return seg_iterators;
 }
 
-<<<<<<< HEAD
-=======
 StatusOr<ChunkIteratorPtr> Rowset::get_segment_iterator_with_schema(int index, const Schema& schema,
                                                                     const TabletSchemaCSPtr& segment_schema,
                                                                     bool file_data_cache, OlapReaderStatistics* stats) {
@@ -997,7 +998,6 @@ StatusOr<std::vector<int16_t>> Rowset::read_column_set_ids(int index) {
     return set_ids;
 }
 
->>>>>>> 58916e6 ([BugFix] Keep the sort key out of the schema that reads a flexible load's column-set ids (#85567))
 StatusOr<std::vector<ChunkIteratorPtr>> Rowset::get_each_segment_iterator_with_delvec(
         const Schema& schema, int64_t version, const MetaFileBuilder* builder, OlapReaderStatistics* stats,
         const std::vector<SparseRangePtr>* rowid_range_per_segment,

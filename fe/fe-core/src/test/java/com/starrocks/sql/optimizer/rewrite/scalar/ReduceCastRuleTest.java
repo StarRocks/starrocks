@@ -106,6 +106,34 @@ public class ReduceCastRuleTest {
     }
 
     @Test
+    public void testCastToBooleanIsNotReduced() {
+        // x -> boolean maps every non-zero value to 1, so the middle cast must stay (RB-1115, RB-1524)
+        ScalarOperatorRewriteRule rule = new ReduceCastRule();
+        ScalarOperator intColumn = new ColumnRefOperator(0, IntegerType.INT, "i", true);
+        ScalarOperator tinyintColumn = new ColumnRefOperator(1, IntegerType.TINYINT, "v", true);
+        ScalarOperator[] operators = {
+                new CastOperator(IntegerType.TINYINT, new CastOperator(BooleanType.BOOLEAN, intColumn)),
+                new CastOperator(IntegerType.INT, new CastOperator(BooleanType.BOOLEAN, tinyintColumn)),
+                new CastOperator(IntegerType.BIGINT, new CastOperator(BooleanType.BOOLEAN, intColumn)),
+                new CastOperator(VarcharType.VARCHAR, new CastOperator(BooleanType.BOOLEAN, intColumn)),
+                new CastOperator(IntegerType.INT, new CastOperator(BooleanType.BOOLEAN, ConstantOperator.createInt(2))),
+        };
+        for (ScalarOperator operator : operators) {
+            ScalarOperator result = rule.apply(operator, null);
+            assertTrue(result instanceof CastOperator, result.toString());
+            assertTrue(result.getChild(0) instanceof CastOperator, result.toString());
+            assertTrue(result.getChild(0).getType().isBoolean(), result.toString());
+        }
+
+        // boolean -> tinyint -> int does not change the value and is still reduced
+        ScalarOperator boolColumn = new ColumnRefOperator(2, BooleanType.BOOLEAN, "b", true);
+        ScalarOperator result = rule.apply(
+                new CastOperator(IntegerType.INT, new CastOperator(IntegerType.TINYINT, boolColumn)), null);
+        assertTrue(result instanceof CastOperator);
+        assertEquals(boolColumn, result.getChild(0));
+    }
+
+    @Test
     public void testFloatToIntegralCastIsNotReduced() {
         ScalarOperatorRewriteRule rule = new ReduceCastRule();
         ScalarOperator doubleColumn = new ColumnRefOperator(0, FloatType.DOUBLE, "id_double", false);

@@ -1391,9 +1391,9 @@ StatusOr<ColumnPtr> construct_geometry(FunctionContext* context, const Columns& 
     ColumnViewer<TYPE_VARCHAR> crs(columns[1]);
     if (crs.is_null(0)) return Status::InvalidArgument("GEOMETRY constructor requires a non-empty CRS");
     const Slice crs_value = crs.value(0);
-    const auto& return_type = context->get_return_type();
-    if (!return_type.geo_type.has_value() ||
-        return_type.geo_type->crs != std::string_view(crs_value.data, crs_value.size)) {
+    const std::string_view crs_text(crs_value.data, crs_value.size);
+    const auto& type = context->get_return_type().geo_type;
+    if (!type || (type->crs != crs_text && type->crs != canonicalize_geo_crs(std::string(crs_text)))) {
         return Status::InvalidArgument("GEOMETRY constructor CRS does not match its return descriptor");
     }
 

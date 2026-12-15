@@ -56,6 +56,14 @@ public class StatisticsCalcUtils {
 
     }
 
+    /**
+     * A scan can also read synthetic columns, such as JSON paths introduced by cbo_json_v2_rewrite. They have
+     * no collected statistics and must not enter the storage's batch load, which resolves table column types.
+     */
+    public static boolean hasCollectableStatistics(Table table, Column column) {
+        return table.getColumn(column.getName()) != null;
+    }
+
     public static Statistics.Builder estimateScanColumns(Table table,
                                                          Map<ColumnRefOperator, Column> colRefToColumnMetaMap) {
         return estimateScanColumns(table, colRefToColumnMetaMap, null);
@@ -68,24 +76,31 @@ public class StatisticsCalcUtils {
         List<ColumnRefOperator> requiredColumnRefs = new ArrayList<>(colRefToColumnMetaMap.keySet());
         List<String> columns = new ArrayList<>(colRefToColumnMetaMap.values())
                 .stream().map(Column::getName).collect(Collectors.toList());
-        List<ColumnStatistic> columnStatisticList =
-                GlobalStateMgr.getCurrentState().getStatisticStorage().getColumnStatistics(table, columns);
+        List<String> tableColumns = colRefToColumnMetaMap.values().stream()
+                .filter(column -> hasCollectableStatistics(table, column)).map(Column::getName).distinct()
+                .collect(Collectors.toList());
+        List<ColumnStatistic> tableColumnStatistics =
+                GlobalStateMgr.getCurrentState().getStatisticStorage().getColumnStatistics(table, tableColumns);
+        Map<String, ColumnStatistic> storedStatistics = new HashMap<>();
+        for (int i = 0; i < tableColumns.size(); ++i) {
+            storedStatistics.put(tableColumns.get(i), tableColumnStatistics.get(i));
+        }
 
         Map<String, Histogram> histogramStatistics =
-                GlobalStateMgr.getCurrentState().getStatisticStorage().getHistogramStatistics(table, columns);
+                GlobalStateMgr.getCurrentState().getStatisticStorage().getHistogramStatistics(table, tableColumns);
 
         for (int i = 0; i < requiredColumnRefs.size(); ++i) {
+            ColumnStatistic storedStatistic = storedStatistics.getOrDefault(columns.get(i), ColumnStatistic.unknown());
             ColumnStatistic columnStatistic;
             if (histogramStatistics.containsKey(requiredColumnRefs.get(i).getName())) {
-                columnStatistic = ColumnStatistic.buildFrom(columnStatisticList.get(i)).setHistogram(
+                columnStatistic = ColumnStatistic.buildFrom(storedStatistic).setHistogram(
                         histogramStatistics.get(requiredColumnRefs.get(i).getName())).build();
             } else {
-                columnStatistic = columnStatisticList.get(i);
+                columnStatistic = storedStatistic;
             }
             builder.addColumnStatistic(requiredColumnRefs.get(i), columnStatistic);
             if (optimizerContext != null && optimizerContext.getDumpInfo() != null) {
-                // Dump the histogram-merged statistic (not the base columnStatisticList entry), so the
-                // histogram is captured in the query dump and can be replayed. See QueryDumpSerializer.
+                // Dump the histogram-merged statistic so it can be replayed. See QueryDumpSerializer.
                 optimizerContext.getDumpInfo()
                         .addTableStatistics(table, requiredColumnRefs.get(i).getName(), columnStatistic);
             }
@@ -169,7 +184,8 @@ public class StatisticsCalcUtils {
         List<Long> partitionIdList = selectedPartitions.stream().map(Partition::getId).collect(Collectors.toList());
 
         // column stats
-        List<String> columnNames = columns.values().stream().map(Column::getName).collect(Collectors.toList());
+        List<String> columnNames = columns.values().stream().filter(column -> hasCollectableStatistics(table, column))
+                .map(Column::getName).collect(Collectors.toList());
         Map<Long, List<ColumnStatistic>> columnStatistics =
                 GlobalStateMgr.getCurrentState().getStatisticStorage().getColumnStatisticsOfPartitionLevel(table,
                         partitionIdList, columnNames);
@@ -201,6 +217,13 @@ public class StatisticsCalcUtils {
                 }
                 builder.addColumnStatistic(ref, columnStatistic);
             }
+            // Synthetic columns retain their table-level fallback in each partition.
+            columns.forEach((ref, column) -> {
+                if (!hasCollectableStatistics(table, column)) {
+                    ColumnStatistic tableLevel = statistics.getColumnStatistics(ref);
+                    builder.addColumnStatistic(ref, tableLevel != null ? tableLevel : ColumnStatistic.unknown());
+                }
+            });
             long partitionRow = partitionRows.get(entry.getKey());
             if (partitionRow == 1) {
                 builder.setTableRowCountMayInaccurate(true);

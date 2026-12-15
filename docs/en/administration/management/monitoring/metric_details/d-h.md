@@ -419,6 +419,12 @@ For more information on how to build a monitoring service for your StarRocks clu
 - Type: Cumulative
 - Description: Number of fallback attempts to plain JSON after flattening fails during compaction. This excludes normal plain-JSON merges and memory-budget fallbacks counted by `flat_json_compaction_plain_fallback_total`.
 
+## `flat_json_write_declined_total`
+
+- Unit: Count
+- Type: Cumulative
+- Description: Number of segment-column writes where JSON flattening is declined because the configured NULL-row threshold is exceeded. All-NULL columns and ordinary results with no useful paths are excluded.
+
 ## `flat_json_write_fallback_total`
 
 - Unit: Count
@@ -458,6 +464,26 @@ For more information on how to build a monitoring service for your StarRocks clu
 - Type: Counter
 - Labels: `fstype` (`cachefs`)
 - Description: Cumulative number of Data Cache misses when reading the files of cloud-native tables in a shared-data cluster. Each read covers at most one cache block. For the byte-based metrics, see `default_cache_miss_bytes`.
+
+## `heap_actual_size_bytes`
+
+- Unit: Bytes
+- Type: Instantaneous
+- Description: Memory that the old generation of the FE JVM still held at the end of the last garbage collection that collected it. The current usage of the old generation (`jvm_old_size_bytes` with `type="used"` in the FE metrics) also counts the garbage that has accumulated since that collection, while this metric does not, so it is closer to the memory the FE really needs. It is for diagnosis and is not meant to be alerted on.
+  - In the Prometheus output of the FE, this metric is named `starrocks_fe_heap_actual_size_bytes`. In `information_schema.fe_metrics`, it is named `heap_actual_size_bytes`.
+  - How often the value is refreshed depends on the garbage collector. G1 starts to collect the old generation only after its occupancy reaches the threshold that triggers concurrent marking, so the value is not refreshed before that. After that, it is refreshed at the end of every concurrent marking cycle and after every mixed or full collection.
+  - With a garbage collector that has no generations, such as ZGC or Shenandoah in non-generational mode, the value is the usage of the whole heap after the last collection.
+  - The value is `0` until the first such collection after the FE starts, and `-1` if the JVM does not report it.
+
+## `heap_memory_ratio`
+
+- Unit: Percent
+- Type: Instantaneous
+- Description: `heap_actual_size_bytes` as a percentage of the maximum heap size of the FE JVM (the value of `-Xmx`), from 0 to 100, rounded to two decimal places. It shows how much of the heap is taken by what the old generation still held after its last garbage collection.
+  - In the Prometheus output of the FE, this metric is named `starrocks_fe_heap_memory_ratio`. In `information_schema.fe_metrics`, it is named `heap_memory_ratio`.
+  - The value is refreshed only when `heap_actual_size_bytes` is.
+  - Memory outside the Java heap, such as direct buffers and Metaspace, is not counted.
+  - The value is `0` until the first garbage collection of the old generation after the FE starts, and `-1` if the JVM does not report the values it is calculated from.
 
 ## `hive_write_bytes`
 

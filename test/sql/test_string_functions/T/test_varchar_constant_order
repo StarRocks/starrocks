@@ -1,0 +1,32 @@
+-- name: test_varchar_constant_order
+-- The FE orders string constants by code point, the order the BE compares bytes in: '，' (U+FF0C) < '😀' (U+1F600).
+create database db_${uuid0};
+use db_${uuid0};
+select '，' < '😀', '，' > '😀', 'ｚ' < '😀', '😀' < '𠀀', '，' < '，a';
+-- substr counts characters, not UTF-16 code units
+select substr('😀a', 2, 1), substr('a😀b', 2, 1), substr('😀abc', 2), substr('abc', 2, 2147483647);
+create table t_s (id int not null, s varchar(20)) duplicate key(id) distributed by hash(id) buckets 1 properties ("replication_num" = "1");
+insert into t_s values (1, '，'), (2, 'ｚ'), (3, '😀'), (4, 'a'), (5, '𠀀');
+-- the BE agrees with the folded comparisons
+select id, s < '😀', s > '，' from t_s order by id;
+-- the BE substr on stored values, for comparison with the folded literals above
+create table t_sub (id int not null, s varchar(20)) duplicate key(id) distributed by hash(id) buckets 1 properties ("replication_num" = "1");
+insert into t_sub values (1, '😀a'), (2, 'a😀b'), (3, '😀abc'), (4, 'abc');
+select id, substr(s, 2, 1), substr(s, -2), substr(s, 2, 2147483647) from t_sub order by id;
+select id from t_s where s >= '，' and s <= '😀' order by id;
+-- the join derives r.s >= '，' from the IN list, not r.s >= '😀'
+select l.id, r.id from t_s l join t_s r on l.s < r.s where l.s in ('，', '😀') order by l.id, r.id;
+-- only the partition at or above '😀' is dropped
+create table t_lp (region varchar(20) not null, v int) duplicate key(region) partition by list(region) (partition p_fullwidth values in ('，'), partition p_emoji values in ('😀'), partition p_a values in ('a')) distributed by hash(v) buckets 1 properties ("replication_num" = "1");
+insert into t_lp values ('，', 1), ('😀', 2), ('a', 3);
+alter table t_lp drop partitions where region >= '😀';
+select region, v from t_lp order by v;
+-- substr(region, 2, 1) is 'a' for '😀a', '，' for 'a，' and '😀' for '😀😀'; only '😀a' stays
+create table t_lp2 (region varchar(20) not null, v int) duplicate key(region) partition by list(region) (partition p_emoji_a values in ('😀a'), partition p_a_fullwidth values in ('a，'), partition p_emoji_emoji values in ('😀😀')) distributed by hash(v) buckets 1 properties ("replication_num" = "1");
+insert into t_lp2 values ('😀a', 1), ('a，', 2), ('😀😀', 3);
+alter table t_lp2 drop partitions where substr(region, 2, 1) >= '，';
+select region, v from t_lp2 order by v;
+
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP

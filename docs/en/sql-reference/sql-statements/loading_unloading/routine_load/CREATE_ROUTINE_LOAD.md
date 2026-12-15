@@ -108,13 +108,13 @@ Required. The properties of the load job. Syntax:
 PROPERTIES ("<key1>" = "<value1>"[, "<key2>" = "<value2>" ...])
 ```
 
-The following properties can also be set by a descriptive name. A statement cannot set both names of the same property. SHOW CREATE ROUTINE LOAD returns a property under the name that it was last set with. Once a property of a job has been set by a descriptive name, the `JobProperties` field returned by [SHOW ROUTINE LOAD](SHOW_ROUTINE_LOAD.md) contains the descriptive keys, such as `loadInterval`, beside the legacy keys, such as `maxBatchIntervalS`. Both show the values in effect, that is, after rounding.
+From v4.2.1 onwards, the following properties can also be set by a descriptive name. A statement cannot set both names of the same property. SHOW CREATE ROUTINE LOAD returns a property under the name that it was last set with. Once a property of a job has been set by a descriptive name, or the job runs in the `coordinated` execution mode, the `JobProperties` field returned by [SHOW ROUTINE LOAD](SHOW_ROUTINE_LOAD.md) contains the descriptive keys, such as `loadInterval`, beside the legacy keys, such as `maxBatchIntervalS`. Both show the values in effect, that is, after rounding.
 
 | Descriptive name | Legacy name | Value of the descriptive name |
 | ---------------- | ----------- | ----------------------------- |
 | `max_concurrency` | `desired_concurrent_number` | The same as the legacy name. |
 | `max_error_rows` | `max_error_number` | The same as the legacy name. |
-| `load_interval` | `max_batch_interval` | A duration with the unit `ms` or `s`, such as `"500ms"` or `"10s"`. Minimum value: `5s`. The value is rounded up to whole seconds. |
+| `load_interval` | `max_batch_interval` | A duration with the unit `ms` or `s`, such as `"500ms"` or `"10s"`. Minimum value: `5s` in the `classic` execution mode and `200ms` in the `coordinated` execution mode. The `classic` execution mode rounds the value up to whole seconds. |
 | `error_window_rows` | `max_batch_rows` | The number of rows in the error detection window, that is, `10 * max_batch_rows`. Minimum value: `2000000`. The value is divided by 10 and rounded up. |
 | `max_consume_duration` | `task_consume_second` | A duration with the unit `ms` or `s`. The value is rounded up to whole seconds. |
 | `load_timeout` | `task_timeout_second` | A duration with the unit `ms` or `s`. The value is rounded up to whole seconds and must remain larger than `max_consume_duration` after rounding. |
@@ -122,6 +122,16 @@ The following properties can also be set by a descriptive name. A statement cann
 A duration without a unit, such as `"10"`, is rejected.
 
 Only versions that support the descriptive names accept them. A statement that uses them, including the output of SHOW CREATE ROUTINE LOAD for a job with a property set by a descriptive name, fails on an earlier version with an error such as `load_interval is invalid property`. During a rolling upgrade, use the descriptive names after the Leader FE is upgraded.
+
+#### `execution_mode`
+
+**Required**: No\
+**Description**: How the job loads data. Valid values:
+
+- `coordinated`: Each round of the job loads, in one transaction, the partitions that have new data. The FE splits the partitions into instances that consume them on several nodes, and commits the transaction. While the job keeps up with the data, it checks for new data every `load_interval` (default `1s`, minimum `200ms`); while it falls behind, the next round starts as soon as the previous one commits. `desired_concurrent_number` (or `max_concurrency`) is the maximum number of instances in a round. A job starts with at most one instance per node. While it falls behind, the number of instances doubles up to this maximum and can exceed the number of nodes. Each instance takes one task slot of a node (the FE parameter `max_routine_load_task_num_per_be` sets the number of task slots of each node), and the FE parameter `max_routine_load_task_concurrent_num` does not limit the value that a job sets. Only Kafka jobs support this mode.
+- `classic`: Each task of the job loads some of the partitions on one BE, which commits the task's transaction.
+
+Default value: the value of the FE parameter `routine_load_default_execution_mode` when the job is created (`classic` unless changed). Jobs created before this property existed run in `classic` mode. You can change this property with ALTER ROUTINE LOAD while the job is paused; the job continues from its consumption progress after it is resumed. When not all nodes support the `coordinated` mode, for example during a rolling upgrade, a round of a `coordinated` job runs in the `classic` way.
 
 #### `desired_concurrent_number`
 
@@ -133,12 +143,12 @@ Only versions that support the descriptive names accept them. A statement that u
 - `desired_concurrent_number`: the expected task parallelism of a single Routine Load  job. Default value: `3`.
 - `max_routine_load_task_concurrent_num`: the default maximum task parallelism of a Routine Load job, which is `5`. See [FE dynamic parameter](../../../../administration/configuration/FE_parameters/FE_parameters.md#configure-fe-dynamic-parameters).
 
-The maximum actual task parallelism is determined by either the number of alive BE nodes or the number of partitions to be consumed.
+The maximum actual task parallelism is determined by either the number of alive BE nodes or the number of partitions to be consumed. The preceding description applies to the `classic` execution mode. For the `coordinated` execution mode, see `execution_mode`.
 
 #### `max_batch_interval`
 
 **Required**: No\
-**Description**:  The scheduling interval for a task, that is, how often a task is executed. Unit: seconds. Value range: `5` ~ `60`. Default value: `10`. It is recommended to set a value larger than `10`. If the scheduling is shorter than 10 seconds, too many tablet versions are generated due to an excessively high loading frequency. 
+**Description**:  The scheduling interval for a task, that is, how often a task is executed. Unit: seconds. Value range: `5` ~ `60`. Default value: `10`. It is recommended to set a value larger than `10`. If the scheduling is shorter than 10 seconds, too many tablet versions are generated due to an excessively high loading frequency. In the `coordinated` execution mode, the default value is `1` and the minimum value is `1`, and `load_interval` can set an interval shorter than one second. 
 
 #### `max_batch_rows`
 

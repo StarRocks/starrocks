@@ -445,6 +445,9 @@ public interface IcebergCatalog extends MemoryTrackable {
                                     readPartitionLong(row, PARTITION_POSITION_DELETE_RECORD_COUNT_COLUMN_INDEX));
                             partition.setEqualityDeleteRecordCount(
                                     readPartitionLong(row, PARTITION_EQUALITY_DELETE_RECORD_COUNT_COLUMN_INDEX));
+                            partition.setDataFileCount(readPartitionNumber(row, PARTITION_FILE_COUNT_COLUMN_INDEX));
+                            partition.setDataFileSizeInBytes(
+                                    readPartitionNumber(row, PARTITION_TOTAL_DATA_FILE_SIZE_COLUMN_INDEX));
                             partitionMap.put(partitionName, partition);
                         }
                     }
@@ -465,6 +468,19 @@ public interface IcebergCatalog extends MemoryTrackable {
         try {
             Long recordCount = row.get(columnIndex, Long.class);
             return recordCount == null ? -1 : recordCount;
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    // file_count is an int column and total_data_file_size_in_bytes a long one; read either as a long.
+    private long readPartitionNumber(StructLike row, int columnIndex) {
+        if (row == null) {
+            return -1;
+        }
+        try {
+            Number value = row.get(columnIndex, Number.class);
+            return value == null ? -1 : value.longValue();
         } catch (Exception e) {
             return -1;
         }

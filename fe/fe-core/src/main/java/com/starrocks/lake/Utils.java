@@ -25,7 +25,9 @@ import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PhysicalPartition;
+import com.starrocks.catalog.Table;
 import com.starrocks.catalog.Tablet;
+import com.starrocks.catalog.TabletMeta;
 import com.starrocks.catalog.TabletRange;
 import com.starrocks.common.Config;
 import com.starrocks.common.NoAliveBackendException;
@@ -338,6 +340,7 @@ public class Utils {
 
         // Pre-compute once per batch so per-node requests can slice cheaply.
         Map<Long, Long> batchBuiltVersions = buildTabletBuiltVersionsFromTablets(tablets);
+        boolean enableTabletWriteLog = tabletWriteLogEnabled(tablets);
 
         List<Future<PublishVersionResponse>> responseList = Lists.newArrayListWithCapacity(nodeToPublishTabletsInfo.size());
         List<ComputeNode> nodeList = Lists.newArrayListWithCapacity(nodeToPublishTabletsInfo.size());
@@ -360,6 +363,7 @@ public class Utils {
             request.reshardingTabletInfos = publishTabletInfo.getReshardingTablets();
             request.tabletBuiltVersions = sliceTabletBuiltVersions(batchBuiltVersions,
                     publishTabletInfo.getTabletIds());
+            request.enableTabletWriteLog = enableTabletWriteLog;
 
             LakeService lakeService = BrpcProxy.getLakeService(node.getHost(), node.getBrpcPort());
             // @ProtobufRPC can only carry a compile-time constant, so the configured timeout is applied
@@ -635,6 +639,7 @@ public class Utils {
 
         // Pre-compute once per batch so per-node requests can slice cheaply.
         Map<Long, Long> batchBuiltVersions = buildTabletBuiltVersionsFromTablets(tablets);
+        boolean enableTabletWriteLog = tabletWriteLogEnabled(tablets);
 
         List<ComputeNodePB> computeNodes = new ArrayList<>();
         List<PublishVersionRequest> publishReqs = new ArrayList<>();
@@ -659,15 +664,16 @@ public class Utils {
             singleReq.setReshardingTabletInfos(publishTabletInfo.getReshardingTablets());
             singleReq.setTabletBuiltVersions(sliceTabletBuiltVersions(batchBuiltVersions,
                     publishTabletInfo.getTabletIds()));
+            singleReq.setEnableTabletWriteLog(enableTabletWriteLog);
 
             ComputeNodePB computeNodePB = new ComputeNodePB();
             // Send the resolved IP, not the hostname: the aggregator turns each entry into a brpc
             // stub via LakeServiceBrpcStubCache::get_stub(), whose cache key is the resolved
             // EndPoint, so a hostname there costs one getaddrinfo per sub-request per publish with
-            // no caching on the BE side. FE resolves through the JVM DNS cache instead. Same
-            // convention as the query/load path (see ExecutionDAG#getBrpcIpAddress, PR #32062).
-            // getIP() falls back to the hostname when resolution fails, so this only ever degrades
-            // to the previous behavior.
+            // no caching on the BE side. FE serves the IP from DnsCache instead. Same convention as
+            // the query/load path (see ExecutionDAG#getBrpcIpAddress, PR #32062). getIP() returns the
+            // hostname only for a node it has not resolved yet, which degrades to the previous
+            // behavior.
             computeNodePB.setHost(entry.getKey().getIP());
             computeNodePB.setBrpcPort(entry.getKey().getBrpcPort());
             // Record the node id so that the aggregator-selection step later can prefer
@@ -983,6 +989,23 @@ public class Utils {
         }
 
         return Optional.of(node.getWarehouseId());
+    }
+
+    // Whether the table of |tablets| set enable_tablet_write_log. Every tablet of one publish belongs to one table, so
+    // the first tablet answers for the batch: one lookup per publish, not one per tablet. A tablet the inverted index
+    // no longer knows, or a table dropped in between, reads as false and leaves the decision to the CN's config.
+    private static boolean tabletWriteLogEnabled(List<Tablet> tablets) {
+        if (tablets.isEmpty()) {
+            return false;
+        }
+        TabletMeta tabletMeta =
+                GlobalStateMgr.getCurrentState().getTabletInvertedIndex().getTabletMeta(tablets.get(0).getId());
+        if (tabletMeta == null) {
+            return false;
+        }
+        Table table = GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable(tabletMeta.getDbId(), tabletMeta.getTableId());
+        return table instanceof OlapTable olapTable && olapTable.enableTabletWriteLog();
     }
 
     // Build a per-batch map of tabletId -> vectorIndexBuiltVersion from the Tablet objects

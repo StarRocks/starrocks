@@ -7,6 +7,7 @@ set(EXEC_FILES
         ./agent/heartbeat_server_test.cpp
         ./agent/resource_group_usage_recorder_test.cpp
         ./common/uri_test.cpp
+        ./common/flexible_partial_update_test.cpp
         ./connector_sink/iceberg_table_sink_test.cpp
         ./platform/fs_broker_test.cpp
         ./exec/pipeline/schedule/observer_test.cpp
@@ -170,6 +171,7 @@ set(EXEC_FILES
         ./base/auth/auth_info_test.cpp
         ./service/service_be/http_auth_response_test.cpp
         ./service/service_be/internal_service_test.cpp
+        ./service/service_be/start_failure_test.cpp
         )
 
 if (NOT APPLE)
@@ -280,6 +282,7 @@ SET(DW_TEST_FILES
     ./storage/del_vector_test.cpp
     ./storage/dictionary_cache_manager_test.cpp
     ./storage/fast_schema_evolution_test.cpp
+    ./storage/flexible_row_merger_test.cpp
     ./storage/get_use_pk_index_test.cpp
     ./storage/index/vector_index_test.cpp
     ./storage/index/vector_search_test.cpp
@@ -314,6 +317,7 @@ SET(DW_TEST_FILES
     ./storage/lake/metacache_adjuster_test.cpp
     ./storage/lake/meta_file_test.cpp
     ./storage/lake/lake_proto_normalizer_test.cpp
+    ./storage/lake/flexible_partial_update_test.cpp
     ./storage/lake/partial_update_test.cpp
     ./storage/lake/partial_update_vector_index_test.cpp
     ./storage/lake/persistent_index_memtable_test.cpp
@@ -384,6 +388,7 @@ SET(DW_TEST_FILES
     ./storage/rowset/binary_plain_page_test.cpp
     ./storage/rowset/binary_prefix_page_test.cpp
     ./storage/rowset/bitmap_index_test.cpp
+    ./storage/rowset/bitshuffle_block_decoder_test.cpp
     ./storage/rowset/bitshuffle_page_test.cpp
     ./storage/rowset/bloom_filter_index_reader_writer_test.cpp
     ./storage/rowset/cast_column_iterator_test.cpp
@@ -430,6 +435,7 @@ SET(DW_TEST_FILES
     ./storage/size_tiered_compaction_policy_test.cpp
     ./storage/snapshot_manager_test.cpp
     ./storage/snapshot_meta_test.cpp
+    ./storage/seek_tuple_test.cpp
     ./storage/sort_key_bounds_test.cpp
     ./storage/sort_key_sampler_test.cpp
     ./storage/sstable/concatenating_iterator_test.cpp
@@ -505,6 +511,7 @@ if ("${WITH_PAIMON_CPP}" STREQUAL "ON")
         connector/paimon/paimon_bucket_function_test.cpp
         connector/paimon/paimon_chunk_sink_test.cpp
         connector/paimon/paimon_file_system_write_test.cpp
+        connector/paimon/paimon_sdk_compat_test.cpp
         connector/paimon/paimon_write_column_converter_test.cpp
     )
     target_link_libraries(paimon_cpp_test paimon_cpp_test_support paimon)

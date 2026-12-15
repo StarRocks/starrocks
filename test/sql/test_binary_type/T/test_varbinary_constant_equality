@@ -1,0 +1,13 @@
+-- name: test_varbinary_constant_equality
+-- Two VARBINARY constants with the same bytes are equal. The FE used to hash or compare them by array identity:
+-- a SELECT item could not be matched to the same expression in GROUP BY, and vb = X'AB' AND vb IN (X'AB', X'CD')
+-- was rewritten to a NULL predicate that returned no rows.
+create database db_${uuid0};
+use db_${uuid0};
+create table t_vbe (id int not null, vb varbinary, c1 int, c2 int, c3 int) duplicate key(id) distributed by hash(id) buckets 1 properties ("replication_num" = "1");
+insert into t_vbe values (1, X'AB', 1, 1, 1), (2, X'AB', 1, 1, 1), (3, X'CD', 1, 1, 1), (4, NULL, 2, 2, 2);
+[ORDER]select vb = X'AB', count(*) from t_vbe group by vb = X'AB', c1, c2, c3 order by 1 nulls first, 2;
+select vb = X'AB', count(*) from t_vbe group by vb = X'AB', c1, c2, c3 having vb = X'AB';
+select count(*) from t_vbe where vb = X'AB' and vb in (X'AB', X'CD');
+select count(*) from t_vbe where vb = X'AB' or vb = X'AB';
+drop database db_${uuid0} force;

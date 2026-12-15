@@ -1602,6 +1602,28 @@ public class ScalarOperatorFunctionsTest {
     }
 
     @Test
+    public void testSubStringCountsCharacters() {
+        // positions and lengths count characters, as in the BE, not UTF-16 code units
+        assertEquals("a", substr("😀a", 2, 1));
+        assertEquals("abc", substr("😀abc", 2));
+        assertEquals("😀", substr("a😀b", 2, 1));
+        assertEquals("😀b", substr("a😀b", -2));
+        assertEquals("b", substr("a😀b", -1, 1));
+        assertEquals("😁", substr("😀😁", 2));
+        assertEquals("😀", substr("😀", 1, 1));
+        assertEquals("", substr("😀", 2, 1));
+        assertEquals("中😀", substr("一中😀", 2, 5));
+        // the end position does not overflow for a large length
+        assertEquals("bc", substr("abc", 2, Integer.MAX_VALUE));
+    }
+
+    private static String substr(String value, int... index) {
+        ConstantOperator[] args = Arrays.stream(index).mapToObj(ConstantOperator::createInt)
+                .toArray(ConstantOperator[]::new);
+        return ScalarOperatorFunctions.substring(ConstantOperator.createVarchar(value), args).getVarchar();
+    }
+
+    @Test
     public void testUrlExtractParameter() {
         assertEquals("100", ScalarOperatorFunctions.urlExtractParameter(
                 new ConstantOperator("https://starrocks.com/doc?k1=100&k2=3", VarcharType.VARCHAR),

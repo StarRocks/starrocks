@@ -77,6 +77,7 @@
 #include "storage_primitive/chunk_iterator.h"
 #include "storage_primitive/empty_iterator.h"
 #include "storage_primitive/union_iterator.h"
+#include "testutil/exprs_test_helper.h"
 
 using std::string;
 
@@ -178,33 +179,33 @@ protected:
         TColumn k1;
         k1.column_name = "k1";
         k1.__set_is_key(true);
-        k1.column_type.type = TPrimitiveType::INT;
+        k1.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.push_back(k1);
 
         TColumn k2;
         k2.column_name = "k2";
         k2.__set_is_key(true);
-        k2.column_type.type = TPrimitiveType::INT;
+        k2.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.push_back(k2);
 
         TColumn v1;
         v1.column_name = "v1";
         v1.__set_is_key(false);
-        v1.column_type.type = TPrimitiveType::INT;
+        v1.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         v1.aggregation_type = TAggregationType::REPLACE;
         request.tablet_schema.columns.push_back(v1);
 
         TColumn v2;
         v2.column_name = "v2";
         v2.__set_is_key(false);
-        v2.column_type.type = TPrimitiveType::INT;
+        v2.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         v2.aggregation_type = TAggregationType::REPLACE;
         request.tablet_schema.columns.push_back(v2);
 
         TColumn v3;
         v3.column_name = "v3";
         v3.__set_is_key(false);
-        v3.column_type.type = TPrimitiveType::INT;
+        v3.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         v3.aggregation_type = TAggregationType::REPLACE;
         request.tablet_schema.columns.push_back(v3);
 
@@ -1028,7 +1029,8 @@ TEST_F(RowsetTest, SegmentRewriterAutoIncrementTest) {
 
     std::vector<uint32_t> column_ids{3};
     ASSERT_OK(SegmentRewriter::rewrite_auto_increment(file_name, dst_file_name, tablet_schema,
-                                                      auto_increment_partial_update_state, column_ids, &write_columns));
+                                                      /*flat_json_config=*/nullptr, auto_increment_partial_update_state,
+                                                      column_ids, &write_columns));
 
     auto segment = *Segment::open(fs, FileInfo{dst_file_name}, 0, tablet_schema);
     ASSERT_EQ(segment->num_rows(), num_rows);
@@ -1094,7 +1096,8 @@ TEST_F(RowsetTest, SegmentRewriterAutoIncrementReadErrorTest) {
     SyncPoint::GetInstance()->SetCallBack("SegmentRewriter::rewrite_auto_increment:get_next",
                                           [](void* arg) { *(Status*)arg = Status::Corruption("injected read error"); });
     auto st = SegmentRewriter::rewrite_auto_increment(file_name, dst_file_name, tablet_schema,
-                                                      auto_increment_partial_update_state, column_ids, &write_columns);
+                                                      /*flat_json_config=*/nullptr, auto_increment_partial_update_state,
+                                                      column_ids, &write_columns);
     SyncPoint::GetInstance()->ClearCallBack("SegmentRewriter::rewrite_auto_increment:get_next");
     SyncPoint::GetInstance()->DisableProcessing();
     ASSERT_FALSE(st.ok()) << "rewrite_auto_increment must not swallow a partial-segment read error";
@@ -1159,7 +1162,8 @@ TEST_F(RowsetTest, SegmentRewriterAutoIncrementRowCountMismatchTest) {
     SyncPoint::GetInstance()->SetCallBack("SegmentRewriter::rewrite_auto_increment:read_chunk",
                                           [](void* arg) { ((Chunk*)arg)->reset(); });
     auto st = SegmentRewriter::rewrite_auto_increment(file_name, dst_file_name, tablet_schema,
-                                                      auto_increment_partial_update_state, column_ids, &write_columns);
+                                                      /*flat_json_config=*/nullptr, auto_increment_partial_update_state,
+                                                      column_ids, &write_columns);
     SyncPoint::GetInstance()->ClearCallBack("SegmentRewriter::rewrite_auto_increment:read_chunk");
     SyncPoint::GetInstance()->DisableProcessing();
     ASSERT_FALSE(st.ok()) << "rewrite_auto_increment must reject a short partial-segment read";

@@ -3090,6 +3090,9 @@ TEST_F(GroupReaderTest, FillDstChunkProjectsVirtualColumnWhenVirtualSlotPrecedes
 TEST_F(GroupReaderTest, CollectIORangesDeduplicatesIdenticalRangesAcrossReaders) {
     auto* file = _create_file();
     auto* param = _create_group_reader_param();
+    // A physical _row_id (a compacted file) is read with the active columns, so its ranges are collected too.
+    param->scan_ctx->reserved_field_slots = {
+            _pool.add(new SlotDescriptor(100, formats::kIcebergRowIdColumnName, TYPE_BIGINT_DESC))};
 
     FileMetaData* file_meta;
     ASSERT_TRUE(_create_filemeta(&file_meta, param).ok());
@@ -3111,19 +3114,23 @@ TEST_F(GroupReaderTest, CollectIORangesDeduplicatesIdenticalRangesAcrossReaders)
     group_reader->_column_readers.emplace(
             1, std::make_unique<MockIORangeColumnReader>(
                        std::vector<SharedBufferedInputStream::IORange>{{100, 20}, {200, 10}}));
+    group_reader->_column_readers.emplace(
+            100, std::make_unique<MockIORangeColumnReader>(std::vector<SharedBufferedInputStream::IORange>{{300, 30}}));
 
     std::vector<SharedBufferedInputStream::IORange> ranges;
     int64_t end_offset = 0;
     group_reader->collect_io_ranges(&ranges, &end_offset, ColumnIOType::PAGES);
 
-    ASSERT_EQ(2, ranges.size());
+    ASSERT_EQ(3, ranges.size());
     EXPECT_EQ(100, ranges[0].offset);
     EXPECT_EQ(20, ranges[0].size);
     EXPECT_TRUE(ranges[0].is_active);
     EXPECT_EQ(200, ranges[1].offset);
     EXPECT_EQ(10, ranges[1].size);
     EXPECT_FALSE(ranges[1].is_active);
-    EXPECT_EQ(210, end_offset);
+    EXPECT_EQ(300, ranges[2].offset);
+    EXPECT_TRUE(ranges[2].is_active);
+    EXPECT_EQ(330, end_offset);
 }
 
 TEST_F(GroupReaderTest, ProcessColumnsDefersVirtualColumnConjunctsUntilAfterProjection) {

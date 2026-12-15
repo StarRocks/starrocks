@@ -220,6 +220,25 @@ TEST_F(PaimonWriteColumnConverterTest, NativeVarcharCharacterBoundOverridesSourc
     EXPECT_EQ(static_cast<const arrow::StringArray&>(*(*batch)->column(0)).GetString(0), "中文");
 }
 
+TEST_F(PaimonWriteColumnConverterTest, NativeCharCharacterBoundsSupportMultibyteUtf8) {
+    const auto field =
+            arrow::field("c", arrow::utf8(), false, arrow::key_value_metadata({"starrocks.paimon.length"}, {"1"}));
+    auto valid = BinaryColumn::create();
+    valid->append(Slice("中"));
+    valid->append(Slice("😀"));
+    auto batch = convert_one(valid, TypeDescriptor::create_char_type(1), field);
+    ASSERT_TRUE(batch.ok()) << batch.status().to_string();
+    const auto& out = static_cast<const arrow::StringArray&>(*(*batch)->column(0));
+    EXPECT_EQ(out.GetString(0), "中");
+    EXPECT_EQ(out.GetString(1), "😀");
+
+    auto oversized = BinaryColumn::create();
+    oversized->append(Slice("中文"));
+    auto result = convert_one(oversized, TypeDescriptor::create_char_type(1), field);
+    ASSERT_FALSE(result.ok());
+    EXPECT_NE(result.status().to_string().find("character length exceeded"), std::string::npos);
+}
+
 TEST_F(PaimonWriteColumnConverterTest, BinaryBoundsRemainByteBased) {
     const auto field =
             arrow::field("b", arrow::binary(), false, arrow::key_value_metadata({"starrocks.paimon.length"}, {"2"}));

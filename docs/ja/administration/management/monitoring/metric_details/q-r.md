@@ -164,12 +164,14 @@ products: [oss, enterprise, cloud, anywhere]
 - 単位: カウント
 - タイプ: Counter
 - 説明: `coordinated` 実行モードのルーチンロードジョブで、失敗後にバックオフを待ってから再試行したラウンドの累計数。FE メトリクス。
+- 導入バージョン: v4.2.1
 
 ## `routine_load_rounds`
 
 - 単位: カウント
 - タイプ: Counter
 - 説明: 開始したルーチンロードジョブのラウンド（タスク）の累計数。実際の実行方法ごとに集計されます。ラベル `execution_path`: `coordinated` または `classic`。増加率はクラスターのラウンド頻度です。FE メトリクス。
+- 導入バージョン: v4.2.1
 
 ## `routine_load_task_count`
 

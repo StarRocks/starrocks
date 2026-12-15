@@ -235,6 +235,16 @@ public abstract class ConnectorPartitionTraits {
     }
 
     /**
+     * Data file count, total data file bytes and pre-delete data file rows per partition ({files, bytes, rows};
+     * rows is -1 when unknown), when metadata carries them.
+     * Lets external statistics collection keep a query that covers several partitions within the per-query
+     * scan caps. Default: empty - every partition is then collected on its own.
+     */
+    public Map<String, long[]> getPartitionScanSizes(List<String> names) {
+        return Collections.emptyMap();
+    }
+
+    /**
      * The max refresh/modified timestamp over the table's partitions, in EPOCH MILLISECONDS.
      * Implementations must convert the connector's native modified-time unit (see
      * {@link com.starrocks.connector.PartitionInfo#getModifiedTimeUnit()}) to milliseconds, because

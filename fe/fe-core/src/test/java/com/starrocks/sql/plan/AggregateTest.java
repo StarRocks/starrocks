@@ -2184,6 +2184,50 @@ public class AggregateTest extends PlanTestBase {
                 "  |  <slot 3> : -9223372036854775808");
     }
 
+    // RewriteSumByAssociativeRule removes the cast around the summed column when sum(fromType) exists, but that
+    // lookup ignores the result type: it stripped cast(BOOLEAN AS DOUBLE / DECIMAL) and cast(INT AS LARGEINT) and
+    // built sum(BOOLEAN) -> DOUBLE or sum(INT) -> LARGEINT, which the BE rejects with "Invalid agg function plan".
+    @Test
+    public void testRewriteSumByAssociativeKeepsCastForUnsupportedSum() throws Exception {
+        String[][] cases = {
+                {"sum(cast(cast(t1c as boolean) as int) + (3 / 2))", "args: BOOLEAN; result: DOUBLE"},
+                {"sum(cast(t1c as boolean) + 1.5)", "args: BOOLEAN; result: DECIMAL128"},
+                {"sum(cast(t1c as largeint) + 1)", "args: INT; result: LARGEINT"},
+        };
+        for (String[] c : cases) {
+            String plan = getVerboseExplain("select " + c[0] + " from test_all_type");
+            assertNotContains(plan, c[1]);
+            // the rule still applies: sum(x + c) -> sum(x) + count(x) * c
+            assertContains(plan, "count[");
+        }
+        // a cast whose sum keeps the result type is still removed: sum(BOOLEAN) -> BIGINT
+        String plan = getVerboseExplain("select sum(cast(t1c as boolean) + 1) from test_all_type");
+        assertContains(plan, "args: BOOLEAN; result: BIGINT");
+    }
+
+    // sum over a DECIMAL256 returns DECIMAL256, so sum(x + c) is rewritten to sum(x) + count(x) * c in DECIMAL256:
+    // both the new sum and count(x) * c keep that width instead of falling back to DECIMAL128.
+    @Test
+    public void testRewriteSumByAssociativeOnDecimal256() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE t_sum_dec256 (k int NOT NULL, d256 decimal(76, 2)) " +
+                "DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        try {
+            for (String sum : new String[] {"sum(d256 + 1)", "sum(d256 - 1)", "sum(1 + d256)", "sum(d256 + 1.555)"}) {
+                String plan = getVerboseExplain("select " + sum + " from t_sum_dec256");
+                assertContains(plan, "count[");
+                assertContains(plan, "args: DECIMAL256; result: DECIMAL256(76,");
+                assertNotContains(plan, "DECIMAL128");
+            }
+        } finally {
+            starRocksAssert.dropTable("t_sum_dec256");
+        }
+        // the cast to DECIMAL256 stays: sum(DECIMAL64) returns DECIMAL128, not the DECIMAL256 of the original sum
+        String plan = getVerboseExplain("select sum(cast(id_decimal as decimal(76, 2)) + 1) from test_all_type");
+        assertContains(plan, "count[");
+        assertContains(plan, "args: DECIMAL256; result: DECIMAL256(76,2)");
+        assertNotContains(plan, "args: DECIMAL64; result: DECIMAL256");
+    }
+
     @Test
     public void testRewriteSumByAssociativeRule() throws Exception {
         // 1. different types
@@ -3444,7 +3488,7 @@ public class AggregateTest extends PlanTestBase {
             // '1' is the aggregated value, so it is not re-appended to the merge phase args --
             // only the remaining constant args ('2' and the separator) are carried over.
             assertContains(plan, "  2:AGGREGATE (merge finalize)\n" +
-                    "  |  output: group_concat(4: group_concat, '2', ',')\n" +
+                    "  |  output: group_concat(DISTINCT 4: group_concat, '2', ',')\n" +
                     "  |  group by: 1: v1\n" +
                     "  |  \n" +
                     "  1:AGGREGATE (update serialize)\n" +

@@ -116,7 +116,12 @@ public class CachingDeltaLakeMetastore extends CachingMetastore implements IDelt
     }
 
     public DeltaLakeSnapshot getCachedSnapshot(DatabaseTableName databaseTableName) {
-        if (ConnectContext.get() != null && ConnectContext.get().getCommand() == MysqlCommand.COM_QUERY) {
+        // The background refresh only refreshes tables with a recorded access time (getCachedTableNames), so every
+        // user statement that reads the table has to record it. That includes a server-side prepared statement,
+        // which reaches the FE as COM_STMT_EXECUTE rather than COM_QUERY.
+        ConnectContext context = ConnectContext.get();
+        if (context != null && (context.getCommand() == MysqlCommand.COM_QUERY
+                || context.getCommand() == MysqlCommand.COM_STMT_EXECUTE)) {
             lastAccessTimeMap.put(databaseTableName, System.currentTimeMillis());
         }
         return get(tableSnapshotCache, databaseTableName);

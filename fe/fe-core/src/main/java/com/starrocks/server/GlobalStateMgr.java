@@ -239,6 +239,7 @@ import com.starrocks.system.ComputeNode;
 import com.starrocks.system.Frontend;
 import com.starrocks.system.HeartbeatMgr;
 import com.starrocks.system.HistoricalNodeMgr;
+import com.starrocks.system.NodeAddressRefresher;
 import com.starrocks.system.PortConnectivityChecker;
 import com.starrocks.system.SystemInfoService;
 import com.starrocks.task.LeaderTaskExecutor;
@@ -430,6 +431,7 @@ public class GlobalStateMgr {
     private AuthorizationMgr authorizationMgr;
 
     private DomainResolver domainResolver;
+    private final NodeAddressRefresher nodeAddressRefresher = new NodeAddressRefresher();
 
     private final TabletSchedulerStat stat;
 
@@ -1986,6 +1988,8 @@ public class GlobalStateMgr {
 
         // domain resolver
         domainResolver.start();
+        // keeps the IPs of all nodes resolved, so request paths never wait on DNS
+        nodeAddressRefresher.start();
         if (RunMode.isSharedDataMode()) {
             compactionMgr.start();
             StarMgrServer.getCurrentState().startCheckpointWorker();

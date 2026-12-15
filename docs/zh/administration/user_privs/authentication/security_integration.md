@@ -365,7 +365,7 @@ ADMIN SET FRONTEND CONFIG (
 :::note
 - StarRocks 会优先使用本地用户进行验证。如本地不存在同名用户，则按照`authentication_chain`的配置顺序进行认证。如果使用身份验证方法登录失败，集群将按照指定的顺序尝试下一个身份验证方法。
 - 您可以在 `authentication_chain` 中指定多个安全集成，但不能指定多个 OAuth 2.0 安全集成或将其与其他安全集成一起指定。
-- `authentication_chain` 可以同时包含 LDAP 和 JWT 安全集成，但在 MySQL 协议下只是部分支持，见[在一条认证链中混用 LDAP 与 JWT 安全集成](#在一条认证链中混用-ldap-与-jwt-安全集成)。
+- 自 v4.2.1 起，`authentication_chain` 可以同时包含 LDAP 和 JWT 安全集成，但在 MySQL 协议下只是部分支持，见[在一条认证链中混用 LDAP 与 JWT 安全集成](#在一条认证链中混用-ldap-与-jwt-安全集成)。
 :::
 
 您可以使用以下语句检查 `authentication_chain` 的值：
@@ -375,6 +375,8 @@ ADMIN SHOW FRONTEND CONFIG LIKE 'authentication_chain';
 ```
 
 ### 在一条认证链中混用 LDAP 与 JWT 安全集成
+
+该功能自 v4.2.1 起支持。
 
 在 HTTP 和 Arrow Flight 上，同一条 `authentication_chain` 里的 LDAP 和 JWT 安全集成可以并存，因为凭据本身就说明了自己是什么：`Basic`（用户名和口令）交给 LDAP 安全集成验证，`Bearer`（token）交给 JWT 和 OAuth 2.0 安全集成验证。参见[通过 HTTP 和 Arrow Flight 连接](#通过-http-和-arrow-flight-连接)。
 

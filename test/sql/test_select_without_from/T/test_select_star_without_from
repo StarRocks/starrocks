@@ -1,0 +1,10 @@
+-- name: test_select_star_without_from
+-- SELECT * without a FROM clause expanded to the hidden column of the single dual row and returned a made-up NULL row,
+-- while SELECT * FROM DUAL is rejected. Both are rejected now.
+select *;
+select *, 1;
+select count(*) from (select *) t;
+select * from dual;
+select 1, 2;
+select count(*);
+select * from (select 1 a) t;

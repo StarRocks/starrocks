@@ -736,6 +736,8 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String ENABLE_DELTA_LAKE_FUNCTION_PREDICATE_PRUNING =
             "enable_delta_lake_function_predicate_pruning";
     public static final String ENABLE_HIVE_FUNCTION_PREDICATE_PRUNING = "enable_hive_function_predicate_pruning";
+    public static final String ENABLE_FLUSS_FUNCTION_PREDICATE_PRUNING = "enable_fluss_function_predicate_pruning";
+    public static final String ENABLE_PAIMON_FUNCTION_PREDICATE_PRUNING = "enable_paimon_function_predicate_pruning";
 
     public static final String DISABLE_TABLE_STATS_FROM_METADATA_FOR_SINGLE_TABLE =
             "disable_table_stats_from_metadata_for_single_table";
@@ -3524,10 +3526,12 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = CROSS_JOIN_COST_PENALTY, flag = VariableMgr.INVISIBLE)
     private long crossJoinCostPenalty = 1000000;
 
-    @VarAttr(name = CBO_PREPARE_METADATA_THREAD_POOL_SIZE)
+    // Deprecated: parallel metadata preparation was removed. Kept as no-ops so existing SET statements and
+    // SET_VAR hints still work.
+    @VarAttr(name = CBO_PREPARE_METADATA_THREAD_POOL_SIZE, flag = VariableMgr.INVISIBLE)
     private int prepareMetadataPoolSize = 16;
 
-    @VarAttr(name = CBO_ENABLE_PARALLEL_PREPARE_METADATA)
+    @VarAttr(name = CBO_ENABLE_PARALLEL_PREPARE_METADATA, flag = VariableMgr.INVISIBLE)
     private boolean enableParallelPrepareMetadata = false;
 
     // The percentage of rows that need to be contained in MCVs so that MCV propagation through operators is enabled
@@ -3559,22 +3563,6 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnableVectorIndexRefine(boolean enableVectorIndexRefine) {
         this.enableVectorIndexRefine = enableVectorIndexRefine;
-    }
-
-    public int getPrepareMetadataPoolSize() {
-        return prepareMetadataPoolSize;
-    }
-
-    public void setPrepareMetadataPoolSize(int prepareMetadataPoolSize) {
-        this.prepareMetadataPoolSize = prepareMetadataPoolSize;
-    }
-
-    public boolean enableParallelPrepareMetadata() {
-        return enableParallelPrepareMetadata;
-    }
-
-    public void setEnableParallelPrepareMetadata(boolean enableParallelPrepareMetadata) {
-        this.enableParallelPrepareMetadata = enableParallelPrepareMetadata;
     }
 
     public void setAnnParams(String annParams) {
@@ -3639,9 +3627,20 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = ENABLE_DELTA_LAKE_FUNCTION_PREDICATE_PRUNING)
     private boolean enableDeltaLakeFunctionPredicatePruning = true;
 
-    // Prune Hive partitions and row groups on the column preimage of predicates on functions of it (year(), ...).
+    // Prune Hive and Hudi partitions and row groups on the column preimage of predicates on functions of it
+    // (year(), ...), and prune their partitions by any expression over partition columns.
     @VarAttr(name = ENABLE_HIVE_FUNCTION_PREDICATE_PRUNING)
     private boolean enableHiveFunctionPredicatePruning = true;
+
+    // Prune Fluss partitions on the column preimage of predicates on functions of it (year(), ...) and by any
+    // expression over partition columns.
+    @VarAttr(name = ENABLE_FLUSS_FUNCTION_PREDICATE_PRUNING)
+    private boolean enableFlussFunctionPredicatePruning = true;
+
+    // Prune Paimon files on the column preimage of predicates on functions of it (year(), ...), and Paimon splits
+    // by any expression over partition columns.
+    @VarAttr(name = ENABLE_PAIMON_FUNCTION_PREDICATE_PRUNING)
+    private boolean enablePaimonFunctionPredicatePruning = true;
 
     @VarAttr(name = ENABLE_DELTA_LAKE_COLUMN_STATISTICS)
     private boolean enableDeltaLakeColumnStatistics = false;
@@ -3847,6 +3846,22 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnableHiveFunctionPredicatePruning(boolean enableHiveFunctionPredicatePruning) {
         this.enableHiveFunctionPredicatePruning = enableHiveFunctionPredicatePruning;
+    }
+
+    public boolean isEnableFlussFunctionPredicatePruning() {
+        return enableFlussFunctionPredicatePruning;
+    }
+
+    public void setEnableFlussFunctionPredicatePruning(boolean enableFlussFunctionPredicatePruning) {
+        this.enableFlussFunctionPredicatePruning = enableFlussFunctionPredicatePruning;
+    }
+
+    public boolean isEnablePaimonFunctionPredicatePruning() {
+        return enablePaimonFunctionPredicatePruning;
+    }
+
+    public void setEnablePaimonFunctionPredicatePruning(boolean enablePaimonFunctionPredicatePruning) {
+        this.enablePaimonFunctionPredicatePruning = enablePaimonFunctionPredicatePruning;
     }
 
     public boolean enablePaimonColumnStatistics() {

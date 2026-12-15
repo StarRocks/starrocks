@@ -1264,6 +1264,91 @@ public class CompactionSchedulerTest {
         }
     }
 
+    /**
+     * The table's enable_tablet_write_log property travels on every CompactRequest, on the regular path and on each
+     * sub-request of an aggregate compaction, so that the CN records the compaction whatever its own config says.
+     */
+    @Test
+    public void testCompactRequestCarriesEnableTabletWriteLog() throws Exception {
+        long currentVersion = 1000L;
+        long txnId = 5000L;
+        Map<Long, List<Long>> beToTablets = new HashMap<>();
+        beToTablets.put(1001L, Lists.newArrayList(101L, 102L));
+        beToTablets.put(1002L, Lists.newArrayList(201L, 202L));
+        PartitionStatistics.CompactionPriority priority = PartitionStatistics.CompactionPriority.DEFAULT;
+
+        ComputeNode node1 = new ComputeNode(1001L, "192.168.0.1", 9040);
+        node1.setBrpcPort(9050);
+        ComputeNode node2 = new ComputeNode(1002L, "192.168.0.2", 9040);
+        node2.setBrpcPort(9050);
+        new Expectations() {
+            {
+                systemInfoService.getBackendOrComputeNode(1001L);
+                result = node1;
+                minTimes = 0;
+                systemInfoService.getBackendOrComputeNode(1002L);
+                result = node2;
+                minTimes = 0;
+            }
+        };
+        new MockUp<BrpcProxy>() {
+            @Mock
+            public LakeService getLakeService(String host, int port) {
+                return lakeService;
+            }
+        };
+        new MockUp<LakeAggregator>() {
+            @Mock
+            public ComputeNode chooseAggregatorNode(ComputeResource computeResource,
+                                                    java.util.Collection<ComputeNode> candidateNodes) {
+                return node1;
+            }
+        };
+
+        CompactionScheduler scheduler = new CompactionScheduler(new CompactionMgr(), systemInfoService,
+                globalTransactionMgr, globalStateMgr, "");
+
+        OlapTable mockTable = Mockito.mock(OlapTable.class);
+        Mockito.when(mockTable.getTableProperty()).thenReturn(new TableProperty(new HashMap<>()));
+        Mockito.when(mockTable.getBaseCompactionForbiddenTimeRanges()).thenReturn("");
+        Mockito.when(mockTable.enableTabletWriteLog()).thenReturn(true);
+
+        Method createTasks = CompactionScheduler.class.getDeclaredMethod("createCompactionTasks",
+                long.class, Map.class, long.class, boolean.class, PartitionStatistics.CompactionPriority.class, boolean.class,
+                OlapTable.class);
+        createTasks.setAccessible(true);
+        List<CompactionTask> tasks = (List<CompactionTask>) createTasks.invoke(scheduler, currentVersion, beToTablets,
+                txnId, false, priority, false, mockTable);
+        Field requestField = CompactionTask.class.getDeclaredField("request");
+        requestField.setAccessible(true);
+        Assertions.assertEquals(2, tasks.size());
+        for (CompactionTask task : tasks) {
+            Assertions.assertTrue(((CompactRequest) requestField.get(task)).enableTabletWriteLog);
+        }
+
+        Method createAggregateTask = CompactionScheduler.class.getDeclaredMethod("createAggregateCompactionTask",
+                long.class, Map.class, long.class, PartitionStatistics.CompactionPriority.class, boolean.class,
+                ComputeResource.class, long.class, OlapTable.class);
+        createAggregateTask.setAccessible(true);
+        CompactionTask aggregateTask = (CompactionTask) createAggregateTask.invoke(scheduler, currentVersion,
+                beToTablets, txnId, priority, false, WarehouseManager.DEFAULT_RESOURCE, 99L, mockTable);
+        Field aggRequestField = AggregateCompactionTask.class.getDeclaredField("request");
+        aggRequestField.setAccessible(true);
+        AggregateCompactRequest aggRequest = (AggregateCompactRequest) aggRequestField.get(aggregateTask);
+        Assertions.assertEquals(2, aggRequest.requests.size());
+        for (CompactRequest req : aggRequest.requests) {
+            Assertions.assertTrue(req.enableTabletWriteLog);
+        }
+
+        // A table that did not set the property leaves the CN to its own config.
+        Mockito.when(mockTable.enableTabletWriteLog()).thenReturn(false);
+        tasks = (List<CompactionTask>) createTasks.invoke(scheduler, currentVersion, beToTablets, txnId, false,
+                priority, false, mockTable);
+        for (CompactionTask task : tasks) {
+            Assertions.assertFalse(((CompactRequest) requestField.get(task)).enableTabletWriteLog);
+        }
+    }
+
     @Test
     public void testBeginTransactionRegistersLoadedIndexes() throws Exception {
         long dbId = 100L;

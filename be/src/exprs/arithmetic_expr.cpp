@@ -238,6 +238,10 @@ public:
         ASSIGN_OR_RETURN(auto column, evaluate_internal<TYPE_DECIMAL128>(context, ptr));  \
         return CastFunction::evaluate<TYPE_DECIMAL128, LogicalType::TYPE_BIGINT>(column); \
     }                                                                                     \
+    case TYPE_DECIMAL256: {                                                               \
+        ASSIGN_OR_RETURN(auto column, evaluate_internal<TYPE_DECIMAL256>(context, ptr));  \
+        return CastFunction::evaluate<TYPE_DECIMAL256, LogicalType::TYPE_BIGINT>(column); \
+    }                                                                                     \
     default:                                                                              \
         return evaluate_internal<Type>(context, ptr);                                     \
     }

@@ -368,7 +368,8 @@ public class InsertAnalyzer {
                     Column.DefaultValueType defaultValueType = column.getDefaultValueType();
                     if (row.get(columnIdx) instanceof DefaultValueExpr &&
                             defaultValueType == Column.DefaultValueType.NULL &&
-                            !column.isAutoIncrement()) {
+                            !column.isAutoIncrement() &&
+                            !(table.isNativeTable() && column.isAllowNull())) {
                         throw new SemanticException("Column has no default value, column=%s", column.getName());
                     }
 

@@ -12,7 +12,7 @@ SHOW ROUTINE LOAD shows the execution information of Routine Load jobs.
 
 <RoutineLoadPrivNote />
 
-SHOW ROUTINE LOAD displays a Routine Load job if you hold at least one privilege on its target table, or the OPERATE privilege. Unless you hold the SELECT privilege on the target table, `JobProperties`, `DataSourceProperties`, `CustomProperties`, `ErrorLogUrls`, `TrackingSQL`, and `OtherMsg` are NULL, and `ReasonOfStateChanged` keeps only the error code. The `root` user can see all Routine Load jobs in full. A Routine Load job whose target table has been dropped is shown in full only to the `root` user, and with these fields hidden to users with the OPERATE privilege.
+From v4.2.1 onwards, SHOW ROUTINE LOAD displays a Routine Load job if you hold at least one privilege on its target table, or the OPERATE privilege. Unless you hold the SELECT privilege on the target table, `JobProperties`, `DataSourceProperties`, `CustomProperties`, `ErrorLogUrls`, `TrackingSQL`, and `OtherMsg` are NULL, and `ReasonOfStateChanged` keeps only the error code. The `root` user can see all Routine Load jobs in full. A Routine Load job whose target table has been dropped is shown in full only to the `root` user, and with these fields hidden to users with the OPERATE privilege.
 
 ## Syntax
 
@@ -58,7 +58,7 @@ You can add the `\G` option to the statement (such as `SHOW ROUTINE LOAD FOR <jo
 | JobProperties        | The properties of the load job, such as partitions to be consumed and column mapping. |
 | DataSourceProperties | The properties of the data source, such as Topic and the list of addresses and ports of brokers in the Kafka cluster. |
 | CustomProperties     | The additional data source-related properties defined in the load job. |
-| Statistic            | The statistic of loading data, such as successfully loaded rows, total rows, and received data volume. |
+| Statistic            | The statistic of loading data, such as successfully loaded rows, total rows, and received data volume. For a Kafka job, it also shows `executionMode` (the execution mode of the job), `executionPath` (the way the last round ran), and `currentParallelism` (the number of instances of the last round); in the `coordinated` execution mode, it also shows `effectiveLoadIntervalMs` (the current interval, including the retry wait after failures) and `consecutiveFailures`. |
 | Progress             | The progress (measured in the offset) of consuming messages in partitions of the topic. |
 | TimestampProgress    | The progress (measured in the timestamp) of consuming messages in partitions of the topic. |
 | ReasonOfStateChanged | The reasons for the load job being in CANCELLED or PAUSED state. |

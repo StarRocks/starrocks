@@ -202,7 +202,7 @@ public class AlterJobV2CopyForPersistTest {
                 "tmpPartitionNames");
         assertFieldsEqual(job, copy,
                 "watershedTxnId",
-                "allPartitionOptimized",
+                "updateDefaultDistribution",
                 "distributionInfo",
                 "optimizeOperation");
         assertCollectionsIndependent(AlterJobV2CopyForPersistTest::newOptimizeJobV2,
@@ -503,7 +503,7 @@ public class AlterJobV2CopyForPersistTest {
         setField(job, "sourcePartitionNames", Lists.newArrayList("p1"));
         setField(job, "tmpPartitionNames", Lists.newArrayList("tmp_p1"));
         setField(job, "watershedTxnId", 77L);
-        setField(job, "allPartitionOptimized", true);
+        setField(job, job instanceof OptimizeJobV2 ? "updateDefaultDistribution" : "allPartitionOptimized", true);
         setField(job, "distributionInfo", new RandomDistributionInfo(3));
         setField(job, "optimizeOperation", "TEST");
     }

@@ -25,7 +25,7 @@ Paimon クラスターで SQL ワークロードを成功させるには、StarR
 
 ## 使用上の注意
 
-Paimon catalog では、データのクエリ、Paimon データベースとテーブルの作成・削除、および INSERT INTO、INSERT OVERWRITE、CREATE TABLE AS SELECT による書き込みができます。UPDATE、DELETE、CREATE TABLE LIKE はサポートされていません。
+Paimon catalog では、データをクエリできます。v4.2.1 以降は、Paimon データベースとテーブルの作成・削除、および INSERT INTO、INSERT OVERWRITE、CREATE TABLE AS SELECT による書き込みもできます。UPDATE、DELETE、CREATE TABLE LIKE はサポートされていません。
 
 ## Paimon to StarRocks data types
 
@@ -703,6 +703,8 @@ DROP Catalog paimon_catalog_fs;
 
 ## Paimon データベースとテーブルの作成・削除
 
+この機能は v4.2.1 以降でサポートされています。
+
 これらの操作は Paimon のネイティブオブジェクトを作成または削除します。例では、warehouse とストレージ認証情報を設定済みの `paimon_catalog_fs` catalog を使用します。
 
 ### CREATE DATABASE
@@ -792,7 +794,7 @@ PROPERTIES (
 
 - `DISTRIBUTED BY`、`ORDER BY`、`ROLLUP`、生成列、集約列、`AUTO_INCREMENT` はサポートされていません。
 - NULL 以外の列デフォルト値はサポートされていません。
-- `CREATE TABLE LIKE` および `UPDATE`、`DELETE` によるデータの書き込みはサポートされていません。
+- `CREATE TABLE LIKE` および `UPDATE` によるデータの書き込みはサポートされていません。
 
 ### CREATE TABLE AS SELECT
 
@@ -845,6 +847,8 @@ DROP DATABASE IF EXISTS paimon_catalog_fs.ddl_demo;
 
 ## Paimon へのデータ書き込み
 
+この機能は v4.2.1 以降でサポートされています。
+
 `INSERT INTO ... VALUES` または `INSERT INTO ... SELECT` を使用して、Paimon catalog のネイティブ file-store テーブルに書き込めます。Append-only テーブルは `bucket = -1` または正の固定バケット数をサポートします。主キーテーブルでは正の固定バケット数と `deduplicate` マージエンジンが必要です。既存の主キーへの書き込みは行全体の upsert になり、部分更新ではありません。
 
 ```sql
@@ -865,6 +869,15 @@ SELECT 2, 'two';
 明示的な列リストと `BY NAME` をサポートします。静的パーティションを指定する場合は入力からパーティション列を除外します。ネイティブ schema 内での列の位置は問いません。省略した NULL 許容列には NULL が入り、必須列には値の指定が必要です。Paimon ネイティブのデフォルト値を持つ列は、値を明示的に指定してください。列の省略と `DEFAULT` はサポートされていません。
 
 `INSERT OVERWRITE` はデフォルトでテーブル全体を上書きします。`PARTITION` を指定すると対象パーティションのみを上書きします。`dynamic_overwrite = true` でパーティションを指定しない場合は、入力に含まれるパーティションのみを上書きします。入力が空の場合、全体または静的パーティションの上書きでは対象を消去し、動的上書きではデータを変更しません。
+
+主キーテーブルでは `DELETE` もサポートされています。
+
+- `DELETE FROM <table_name> [WHERE <condition>]` は、主キーテーブルから条件に一致する行を削除します。`WHERE` 句を省略した場合、または `WHERE` 句が `AND` で結合された `partition_col = literal` の等価述語のみで構成されている場合（かつ `delete.force-produce-changelog` が有効でない場合）、StarRocks はメタデータレベルでテーブル全体または対象パーティションを切り詰めます。それ以外の場合は行レベルの削除レコードを書き込みます。`PARTITION (...)`、`USING`、`WITH` 句、および `ignore-delete = true` が設定されたテーブルはサポートされていません。また、主キーまたは `sequence.field` に精度 6 を超える `TIMESTAMP` や `TIMESTAMP_LTZ` が含まれる場合、行レベルの `DELETE` はサポートされていません（メタデータレベルのテーブル全体およびパーティション削除は影響を受けません）。
+
+```sql
+DELETE FROM paimon_catalog_fs.ddl_demo.pk_demo
+WHERE dt = DATE '2026-10-29' AND id = 2;
+```
 
 :::warning
 
@@ -928,6 +941,8 @@ Paimon テーブルのスキーマを表示するには、次のいずれかの�
 
 ### 計画されたスキャンサイズの確認
 
+この機能は v4.2.1 以降でサポートされています。
+
 `EXPLAIN VERBOSE` と `EXPLAIN COSTS` は、各 Paimon スキャンノードの候補ファイルのメトリクスを表示します。通常の `EXPLAIN` では、このブロックは表示されません。
 
 ```text
@@ -961,6 +976,8 @@ Paimon テーブルのスキーマを表示するには、次のいずれかの�
 スキャンサイズの目安であり、実測 I/O、出力サイズ、実行制限ではありません。そのため、小さな `LIMIT` でも大きなファイルが選択される場合があります。
 
 ### グローバルインデックスの適用状況の確認
+
+この機能は v4.2.1 以降でサポートされています。
 
 物理 `EXPLAIN` は、Paimon のデータスキャンごとにグローバルインデックスの設定モード、選択された経路、計画結果を表示します。
 分散インデックスを適用した場合は、`EXPLAIN VERBOSE` と `EXPLAIN COSTS` でインデックスの詳細も確認できます。

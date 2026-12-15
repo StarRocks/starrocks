@@ -104,6 +104,9 @@ public:
     METRIC_DEFINE_INT_COUNTER(lake_pk_index_cache_hit_total, MetricUnit::REQUESTS);
     METRIC_DEFINE_INT_COUNTER(lake_pk_index_load_total, MetricUnit::REQUESTS);
     METRIC_DEFINE_INT_COUNTER(lake_pk_index_load_duration_us, MetricUnit::MICROSECONDS);
+    // One per index compaction, or sstable part of a parallel compaction, that a publish attempt drops because none of
+    // its input sstable filesets is in the index. Counted because filesets lost to a bug are dropped the same way.
+    METRIC_DEFINE_INT_COUNTER(lake_pk_index_compaction_dropped_total, MetricUnit::OPERATIONS);
 
     METRIC_DEFINE_INT_COUNTER(readable_blocks_total, MetricUnit::BLOCKS);
     METRIC_DEFINE_INT_COUNTER(writable_blocks_total, MetricUnit::BLOCKS);

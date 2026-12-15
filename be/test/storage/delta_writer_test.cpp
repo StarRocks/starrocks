@@ -24,6 +24,7 @@
 #include "storage/storage_engine.h"
 #include "storage/tablet_manager.h"
 #include "storage/txn_manager.h"
+#include "testutil/exprs_test_helper.h"
 
 namespace starrocks {
 
@@ -151,7 +152,7 @@ public:
             TColumn column;
             column.column_name = kColumnNames[i];
             column.__set_is_key(i == 0);
-            column.column_type.type = TPrimitiveType::BIGINT;
+            column.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
             request.tablet_schema.columns.emplace_back(column);
         }
         auto st = StorageEngine::instance()->create_tablet(request);

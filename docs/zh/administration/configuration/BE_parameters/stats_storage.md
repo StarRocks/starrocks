@@ -130,7 +130,7 @@ SELECT * FROM information_schema.be_configs WHERE NAME LIKE "%<name_pattern>%"
 - 单位：-
 - 是否动态：是
 - 描述：存算分离表单个 schema change 任务（按 tablet 粒度）内部最大并行 segment 子任务数。当前仅对 ADD INDEX 快速路径生效，其它 schema change 路径（Linked / Direct / Sorted）以及 DROP INDEX 快速路径保持单线程，不受该参数影响。专用线程池容量自动推导为 `alter_tablet_worker_count * lake_schema_change_per_tablet_parallelism`，外层 alter 池与内层 segment 池物理隔离，不会相互死锁。
-- 引入版本：v4.0
+- 引入版本：v4.2.0
 
 ### automatic_partition_thread_pool_thread_num
 
@@ -1015,6 +1015,14 @@ SELECT * FROM information_schema.be_configs WHERE NAME LIKE "%<name_pattern>%"
 - 描述：存算分离集群中,主键索引 SSTable 文件的采样间隔大小。当 SSTable 文件大小超过该阈值时,系统会按照此间隔对 SSTable 中的键进行采样,用于优化 Compaction 任务的边界划分;对于小于该阈值的 SSTable,仅使用起始键作为边界键。默认为 16 MB。
 - 引入版本：-
 
+### enable_pk_index_sstable_index_block_prefix_compression
+
+- 默认值：false
+- 类型：Boolean
+- 单位：-
+- 是否动态：是
+- 描述：存算分离集群中，是否对新写入的主键索引 SSTable 的 index block 做前缀压缩。开启后，index block 中每个键只存储与前一个键不同的部分，每 16 个键保留一个完整键，常驻内存的 index block 随之变小；查找 SSTable 中不存在的键时开销略有增加。仅对新写入的 SSTable 生效。各版本都能读取两种方式写出的 SSTable，因此可以随时关闭。
+- 引入版本：-
 ### pk_index_target_file_size
 
 - 默认值：67108864
@@ -1022,6 +1030,15 @@ SELECT * FROM information_schema.be_configs WHERE NAME LIKE "%<name_pattern>%"
 - 单位：Bytes
 - 是否动态：是
 - 描述：存算分离集群中，主键索引的目标文件大小。
+- 引入版本：-
+
+### pk_index_large_sstable_bloom_filter_bits_per_key
+
+- 默认值：10
+- 类型：Int
+- 单位：-
+- 是否动态：是
+- 描述：存算分离集群中，主键索引大规模 Compaction 输出的 SST 文件里，Bloom Filter 每个 key 占用的 bit 数。合并 base 层的 Compaction，或者输入达到 tablet 索引文件总大小四分之一及以上的 Compaction，都算大规模 Compaction。这些文件存放了绝大多数 key，它们的 Bloom Filter 占了常驻索引内存的大头。其余 Compaction 的输出以及内存表刷盘生成的文件始终使用 10 bit。调小该值可以省内存，但误判率会升高：导入时如果要查找尚不存在的 key（例如写入新 key、删除不存在的 key），Publish 阶段会多读索引块。内部测试中，设为 `8` 时常驻 Bloom Filter 内存减少约 18%，对 Publish 延迟几乎没有影响；设为 `6` 时减少约 26%，但写入新 key 时读取的索引块增加到约 3 倍。修改后只对之后 Compaction 写出的 SST 文件生效，已有文件要等 Compaction 重写后才会用上新值。
 - 引入版本：-
 
 ### pk_index_eager_build_threshold_bytes
@@ -1040,7 +1057,7 @@ SELECT * FROM information_schema.be_configs WHERE NAME LIKE "%<name_pattern>%"
 - 单位：行
 - 是否动态：是
 - 描述：适用于存算分离集群的主键表。导入生成的删除文件行数达到该值时，系统会在导入阶段同时构建该文件的主键索引文件，发布导入时直接挂载该文件，而不是把每个被删除的主键逐一写入内存中的主键索引。该条件与 `pk_index_eager_build_threshold_bytes` 共同生效：删除文件满足其中任一条件即会构建索引文件。设为 `0` 或负数时关闭该条件。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 ### pk_vector_chunk_size
 
@@ -1049,7 +1066,7 @@ SELECT * FROM information_schema.be_configs WHERE NAME LIKE "%<name_pattern>%"
 - 单位：行
 - 是否动态：是
 - 描述：主键表在 apply 阶段（应用导入或 Compaction 的结果）从 Segment 读取数据时，每批读取的行数。存算一体和存算分离集群均适用，涵盖导入数据的主键、部分列更新需要读取的列，以及 Compaction 输出的主键。该参数独立于 `vector_chunk_size`，调整它不影响查询执行。调小可以减少每批数据占用的内存，调大可以减少读取次数。设为 `0` 或负数时按 `4096` 处理，大于 `65535` 时按 `65535` 处理。从 Segment 重建主键索引时不使用该参数。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 ### primary_key_limit_size
 
@@ -1202,7 +1219,7 @@ SELECT * FROM information_schema.be_configs WHERE NAME LIKE "%<name_pattern>%"
 - 单位：-
 - 是否动态：是
 - 描述：清理存储文件的线程数。`0` 表示当前节点的 CPU 核数的一半。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### storage_flood_stage_left_capacity_bytes
 
@@ -1367,7 +1384,7 @@ SELECT * FROM information_schema.be_configs WHERE NAME LIKE "%<name_pattern>%"
 - 单位：毫秒
 - 是否动态：是
 - 描述：存算一体集群中，从副本 BE 接收 segment 复制请求时的总等锁预算。小于或等于 `0` 表示使用 `be_exit_after_disk_write_hang_second` 换算成毫秒后的值；正值直接覆盖该预算。LoadChannel 互斥锁和 LocalTabletsChannel 读锁共用一个截止时间，在 BRPC 请求处理函数入口统一计算一次。任一锁等待超时，RPC 都会在提交本次 segment 写入前返回超时错误。此预算与 RPC 超时独立，不限制后续 segment flush 或 commit 的执行时间，仅作用于 segment 复制接收路径。writer 挂起退出的计时起点不同，因此不能保证等锁超时一定早于 BE 退出。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### tablet_writer_open_rpc_timeout_sec
 

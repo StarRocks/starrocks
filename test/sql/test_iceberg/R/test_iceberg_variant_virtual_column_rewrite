@@ -41,7 +41,7 @@ True
 set cbo_variant_path_rewrite = true;
 -- result:
 -- !result
-function: assert_explain_verbose_contains("select get_variant_int(data, '$.id') as id, get_variant_string(data, '$.profile.department') as dept from test_variant_virtual_column", "ColumnAccessPath: [/data/id(bigint(20)), /data/profile/department(varchar)]")
+function: assert_explain_verbose_contains("select get_variant_int(data, '$.id') as id, get_variant_string(data, '$.profile.department') as dept from test_variant_virtual_column", "ColumnAccessPath: [/data/id(bigint(20)), /data/profile/department(varchar(1048576))]")
 -- result:
 True
 -- !result
@@ -375,13 +375,13 @@ order by updated_at;
 2024-01-01 03:00:00
 2024-01-01 04:00:00
 -- !result
+drop table test_variant_virtual_column force;
+-- result:
+-- !result
 shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_variant_virtual_column_rewrite/${uuid0}/ > /dev/null
 -- result:
 0
 
--- !result
-drop table test_variant_virtual_column force;
--- result:
 -- !result
 set catalog default_catalog;
 -- result:

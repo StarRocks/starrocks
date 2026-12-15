@@ -21,6 +21,7 @@
 #include <memory>
 #include <thread>
 
+#include "base/testutil/sync_point.h"
 #include "base/time/time.h"
 #include "base/uid_util.h"
 #include "common/config_exec_flow_fwd.h"
@@ -254,25 +255,22 @@ void FragmentContext::report_exec_state_if_necessary() {
 }
 
 void FragmentContext::set_final_status(const Status& status) {
-    auto& final_status = _fragment_runtime_state._final_status;
-    auto& s_status = _fragment_runtime_state._s_status;
-    if (final_status.load() != nullptr) {
-        return;
-    }
-    Status* old_status = nullptr;
-    if (final_status.compare_exchange_strong(old_status, &s_status)) {
-        s_status = status;
+    const auto* final_status = _fragment_runtime_state.try_publish_final_status(status);
+    // Drivers may read the final status as soon as cancellation becomes visible.
+    _runtime_state->set_is_cancelled(true);
+    if (final_status != nullptr) {
+        TEST_SYNC_POINT("FragmentContext::set_final_status:after_publish");
 
         _driver_token.reset();
 
-        auto detailed_message = s_status.detailed_message();
+        auto detailed_message = final_status->detailed_message();
         bool is_timeout = detailed_message == "TimeOut";
         if (is_timeout) {
             hook_on_query_timeout(_query_id, _runtime_state->query_runtime_state()->get_query_expire_seconds());
         }
 
         const bool finished_cancel = detailed_message == "QueryFinished" || detailed_message == "LimitReach";
-        if (!s_status.ok() && !finished_cancel) {
+        if (!final_status->ok() && !finished_cancel) {
             const auto* executors =
                     workgroup() != nullptr
                             ? workgroup()->executors()
@@ -284,7 +282,7 @@ void FragmentContext::set_final_status(const Status& status) {
             }
         }
 
-        if (s_status.is_cancelled()) {
+        if (final_status->is_cancelled()) {
             std::string cancel_msg =
                     fmt::format("[Driver] Canceled, query_id={}, instance_id={}, reason={}", print_id(_query_id),
                                 print_id(fragment_instance_id()), detailed_message);
@@ -320,7 +318,7 @@ void FragmentContext::set_final_status(const Status& status) {
 
         for (const auto& attachment : _fragment_attachments) {
             if (attachment != nullptr) {
-                attachment->cancel(s_status);
+                attachment->cancel(*final_status);
             }
         }
     }
@@ -355,7 +353,6 @@ void FragmentContext::append_fragment_attachments(std::vector<std::unique_ptr<Fr
 
 // Note: this function should be thread safe
 void FragmentContext::cancel(const Status& status) {
-    _runtime_state->set_is_cancelled(true);
     set_final_status(status);
 
     const TQueryOptions& query_options = _runtime_state->query_options();
