@@ -196,27 +196,60 @@ S3ClientFactory::S3ClientPtr S3ClientFactory::new_client(const TCloudConfigurati
     ClientCacheKey client_cache_key{client_conf, aws_config};
     // Snapshot the runtime-mutable cache capacity once for this creation.
     const size_t max_items = std::max<int64_t>(1, config::object_storage_client_cache_size);
+    // Concurrent misses on one key build it once: the first thread builds, the others wait for its result.
+    // Without this, each scan thread that missed on a new credential built and inserted its own client, and
+    // each duplicate evicted a live client for another credential. Builds of different keys don't wait on
+    // each other, since building one can call STS or IMDS (the signer fetches credentials in its constructor).
+    std::shared_ptr<std::promise<S3ClientPtr>> build_promise;
+    std::shared_future<S3ClientPtr> in_flight;
     {
-        // Duplicate code for cache s3 client
         std::lock_guard l(_lock);
         for (size_t i = 0; i < _client_cache_keys.size(); i++) {
             if (_client_cache_keys[i] == client_cache_key) return _clients[i];
         }
+        for (const auto& [key, future] : _building) {
+            if (key == client_cache_key) {
+                in_flight = future;
+                break;
+            }
+        }
+        if (!in_flight.valid()) {
+            build_promise = std::make_shared<std::promise<S3ClientPtr>>();
+            _building.emplace_back(client_cache_key, build_promise->get_future().share());
+        }
     }
+    if (in_flight.valid()) return in_flight.get();
 
-    // Object storage fast retry is only for the clients that starlet creates for shared-data storage.
-    fs::ScopedPlainAwsHttpClient plain_http_client;
-    auto credential_provider = _get_aws_credentials_provider(aws_cloud_credential);
-
-    config.retryStrategy = std::make_shared<Aws::Client::SpecifiedRetryableErrorsRetryStrategy>(
-            retryable_errors, config::object_storage_max_retries, config::object_storage_retry_scale_factor);
-    S3ClientPtr client = std::make_shared<Aws::S3::S3Client>(
-            credential_provider, config, Aws::Client::AWSAuthV4Signer::PayloadSigningPolicy::Never, !path_style_access);
-
-    {
+    auto finish_build = [&](const S3ClientPtr& client) {
         std::lock_guard l(_lock);
-        _put_client(client_cache_key, client, max_items);
+        if (client) _put_client(client_cache_key, client, max_items);
+        for (size_t i = 0; i < _building.size(); i++) {
+            if (_building[i].first == client_cache_key) {
+                _building.erase(_building.begin() + i);
+                break;
+            }
+        }
+    };
+
+    S3ClientPtr client;
+    try {
+        // Object storage fast retry is only for the clients that starlet creates for shared-data storage.
+        fs::ScopedPlainAwsHttpClient plain_http_client;
+        auto credential_provider = _get_aws_credentials_provider(aws_cloud_credential);
+        config.retryStrategy = std::make_shared<Aws::Client::SpecifiedRetryableErrorsRetryStrategy>(
+                retryable_errors, config::object_storage_max_retries, config::object_storage_retry_scale_factor);
+        client = std::make_shared<Aws::S3::S3Client>(credential_provider, config,
+                                                     Aws::Client::AWSAuthV4Signer::PayloadSigningPolicy::Never,
+                                                     !path_style_access);
+    } catch (...) {
+        // Waiters must not block forever on a build that threw; they rethrow it.
+        finish_build(nullptr);
+        build_promise->set_exception(std::current_exception());
+        throw;
     }
+
+    finish_build(client);
+    build_promise->set_value(client);
     return client;
 }
 
