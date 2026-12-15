@@ -30,6 +30,7 @@
 #include "exprs/expr_context.h"
 #include "exprs/expr_executor.h"
 #include "runtime/bucket_aware_partition.h"
+#include "runtime/mem_tracker.h"
 
 namespace starrocks::pipeline {
 Status Partitioner::partition_chunk(const ChunkPtr& chunk, int32_t num_partitions,
@@ -362,6 +363,15 @@ Status KeyPartitionExchanger::prepare(RuntimeState* state) {
     if (state->query_options().__isset.exchange_hash_function_version) {
         _exchange_hash_function_version = state->query_options().exchange_hash_function_version;
     }
+    // Bound key-partition batching budget by the effective query memory limit so multi-driver
+    // exchanges cannot exhaust a tight query/resource-group budget before pressure triggers draining.
+    const auto& query_tracker = static_cast<const RuntimeState*>(state)->query_mem_tracker_ptr();
+    if (query_tracker != nullptr) {
+        const int64_t query_limit = query_tracker->lowest_limit();
+        if (query_limit > 0) {
+            _memory_manager->cap_max_memory_usage(std::max<size_t>(1, static_cast<size_t>(query_limit) / 2));
+        }
+    }
     return Status::OK();
 }
 
@@ -434,7 +444,7 @@ Status KeyPartitionExchanger::accept(const ChunkPtr& chunk, const int32_t sink_d
     const uint32_t hash_seed = (_exchange_hash_function_version == 1) ? HashUtil::XXH3_SEED_32 : HashUtil::FNV_SEED;
 
     auto notify_on_pressure = [&]() {
-        if (_memory_manager->is_half_full() || _memory_manager->is_full()) {
+        if (_source->is_memory_pressure_high()) {
             _source->notify_all_sources();
         }
     };

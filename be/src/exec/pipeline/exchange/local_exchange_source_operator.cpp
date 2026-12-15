@@ -18,6 +18,7 @@
 #include "column/chunk_extra_data.h"
 #include "common/constexpr.h"
 #include "exec/pipeline/exchange/local_exchange.h"
+#include "runtime/mem_tracker.h"
 #include "runtime/runtime_state.h"
 
 namespace starrocks::pipeline {
@@ -25,6 +26,26 @@ namespace starrocks::pipeline {
 size_t LocalExchangeSourceOperator::_target_chunk_size() const {
     return (_factory != nullptr && _factory->runtime_state() != nullptr) ? _factory->runtime_state()->chunk_size()
                                                                          : DEFAULT_CHUNK_SIZE;
+}
+
+bool LocalExchangeSourceOperator::_is_memory_pressure_high() const {
+    if (_factory != nullptr) {
+        return down_cast<LocalExchangeSourceOperatorFactory*>(_factory)->is_memory_pressure_high();
+    }
+    return _memory_manager->is_half_full() || _memory_manager->is_full();
+}
+
+bool LocalExchangeSourceOperatorFactory::is_memory_pressure_high() const {
+    if (_memory_manager->is_half_full() || _memory_manager->is_full()) {
+        return true;
+    }
+    if (const RuntimeState* state = runtime_state(); state != nullptr) {
+        const auto& query_tracker = state->query_mem_tracker_ptr();
+        if (query_tracker != nullptr && query_tracker->limit_exceeded_by_ratio(50)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Used for PassthroughExchanger.
@@ -98,7 +119,7 @@ Status LocalExchangeSourceOperator::add_chunk(const std::vector<std::optional<st
         _ready_key_partitions.push(&it->first);
         newly_ready = true;
     }
-    should_notify = newly_ready || _memory_manager->is_half_full() || _memory_manager->is_full();
+    should_notify = newly_ready || _is_memory_pressure_high();
     return Status::OK();
 }
 
@@ -117,8 +138,7 @@ bool LocalExchangeSourceOperator::has_output() const {
         ((_is_finished || _memory_manager->is_full()) && _partition_rows_num > 0)) {
         return true;
     }
-    return !_partition_key2partial_chunks.empty() &&
-           (_is_finished || _memory_manager->is_half_full() || _memory_manager->is_full());
+    return !_partition_key2partial_chunks.empty() && (_is_finished || _is_memory_pressure_high());
 }
 
 Status LocalExchangeSourceOperator::set_finished(RuntimeState* state) {

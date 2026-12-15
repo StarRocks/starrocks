@@ -103,6 +103,13 @@ public:
         _full_events_changed.store(true, std::memory_order_release);
     }
 
+    void cap_max_memory_usage(size_t cap) {
+        DCHECK(cap > 0);
+        size_t current = _max_memory_usage.load(std::memory_order_relaxed);
+        while (current > cap && !_max_memory_usage.compare_exchange_weak(current, cap, std::memory_order_relaxed)) {
+        }
+    }
+
     void clear() {
         _memory_usage = 0;
         _buffered_num_rows = 0;

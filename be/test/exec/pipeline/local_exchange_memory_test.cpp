@@ -1088,4 +1088,125 @@ TEST_F(LocalExchangeMemoryTest, key_partition_wakeup_skips_spurious_and_wakes_si
     source_factory.close(small_batch_state.get());
 }
 
+// Key-partition batching must respect tight query memory budgets:
+// 1) KeyPartitionExchanger::prepare() caps the shared exchange budget to query_limit / 2;
+// 2) Query-level memory pressure (> 50% of query_mem_tracker limit) marks partial partitions
+//    ready and wakes parked sibling sources even when the exchange buffer itself is still small.
+TEST_F(LocalExchangeMemoryTest, key_partition_batching_bounded_by_query_memory_budget) {
+    class CountingSourceObserver final : public PipelineObserver {
+    public:
+        void source_trigger() override { ++source_trigger_count; }
+        void sink_trigger() override {}
+        void cancel_trigger() override {}
+        void all_trigger() override { ++source_trigger_count; }
+        void runtime_filter_timeout_trigger() override {}
+        std::string debug_string() const override { return "CountingSourceObserver"; }
+        int source_trigger_count = 0;
+    };
+
+    constexpr int64_t kQueryLimit = 256LL * 1024 * 1024; // 256 MiB query budget
+    auto limited_query_ctx = std::make_shared<QueryContext>();
+    limited_query_ctx->set_query_execution_services(&_exec_env->query_execution_services());
+    limited_query_ctx->init_mem_tracker(kQueryLimit, RuntimeEnv::GetInstance()->process_mem_tracker());
+
+    TQueryOptions query_options;
+    query_options.batch_size = 8;
+    TQueryGlobals query_globals;
+    auto limited_state = std::make_shared<RuntimeState>(_fragment_id, query_options, query_globals,
+                                                        &_exec_env->query_execution_services(), _exec_env);
+    limited_query_ctx->attach_to_runtime_state(limited_state.get());
+    limited_state->init_mem_trackers(limited_query_ctx->mem_tracker());
+    limited_state->set_enable_event_scheduler(true);
+
+    // 8 upstream drivers * 128 MiB/driver = 1 GiB default exchange budget (> 256 MiB query limit).
+    constexpr size_t kDop = 2;
+    auto mem_mgr = std::make_shared<ChunkBufferMemoryManager>(8, 128LL * 1024 * 1024);
+    LocalExchangeSourceOperatorFactory source_factory(17, 1, mem_mgr);
+    source_factory.set_runtime_state(limited_state.get());
+    ASSERT_OK(source_factory.prepare(limited_state.get()));
+
+    std::vector<OperatorPtr> sources;
+    CountingSourceObserver obs0;
+    CountingSourceObserver obs1;
+    CountingSourceObserver* observers[kDop] = {&obs0, &obs1};
+    for (size_t i = 0; i < kDop; ++i) {
+        auto op = source_factory.create(kDop, i);
+        op->set_observer(observers[i]);
+        ASSERT_OK(op->prepare(limited_state.get()));
+        sources.emplace_back(std::move(op));
+    }
+    auto source_at = [&](size_t idx) { return down_cast<LocalExchangeSourceOperator*>(sources[idx].get()); };
+
+    ObjectPool pool;
+    std::vector<TExpr> t_exprs{
+            ExprsTestHelper::create_column_ref_t_expr<TYPE_INT>(/*slot_id=*/1, /*is_nullable=*/false)};
+    std::vector<ExprContext*> expr_ctxs;
+    ASSERT_OK(ExprFactory::create_expr_trees(&pool, t_exprs, &expr_ctxs, nullptr));
+
+    KeyPartitionExchanger exchanger(mem_mgr, &source_factory, expr_ctxs, 1, {});
+    exchanger.incr_sinker();
+    ASSERT_OK(exchanger.prepare(limited_state.get()));
+
+    // Verify prepare() capped exchange max_memory_usage to query_limit / 2 (128 MiB -> half-full at 64 MiB).
+    mem_mgr->update_memory_usage(64LL * 1024 * 1024, 0);
+    EXPECT_TRUE(mem_mgr->is_half_full());
+    mem_mgr->update_memory_usage(-64LL * 1024 * 1024, 0);
+    EXPECT_FALSE(mem_mgr->is_half_full());
+
+    int32_t key_ch0 = -1;
+    int32_t key_ch1 = -1;
+    for (int32_t k = 0; k < 100 && (key_ch0 < 0 || key_ch1 < 0); ++k) {
+        auto col = ColumnTestHelper::build_column<int32_t>({k});
+        uint32_t h = HashUtil::FNV_SEED;
+        col->fnv_hash(&h, 0, 1);
+        if (h % kDop == 0 && key_ch0 < 0) key_ch0 = k;
+        if (h % kDop == 1 && key_ch1 < 0) key_ch1 = k;
+    }
+    ASSERT_GE(key_ch0, 0);
+    ASSERT_GE(key_ch1, 0);
+
+    // Park channel 1 with 2 sub-batch rows while query memory usage is well below 50%.
+    {
+        auto c = std::make_shared<Chunk>();
+        c->append_column(ColumnTestHelper::build_column<int32_t>({key_ch1, key_ch1}), /*slot_id=*/1);
+        ASSERT_OK(exchanger.accept(c, 0));
+    }
+    EXPECT_FALSE(source_at(1)->has_output());
+    EXPECT_EQ(0, obs1.source_trigger_count);
+
+    // Simulate other operators pushing query memory consumption above 50% of 256 MiB (e.g. 140 MiB).
+    auto* query_tracker = limited_state->query_mem_tracker_ptr().get();
+    ASSERT_NE(nullptr, query_tracker);
+    const int64_t simulated_bytes = 140LL * 1024 * 1024;
+    query_tracker->consume(simulated_bytes);
+    DeferOp release_simulated([query_tracker, simulated_bytes]() { query_tracker->release(simulated_bytes); });
+
+    // Next accept() on channel 0 must observe query-level memory pressure and wake parked sibling channel 1.
+    {
+        auto c = std::make_shared<Chunk>();
+        c->append_column(ColumnTestHelper::build_column<int32_t>({key_ch0}), /*slot_id=*/1);
+        ASSERT_OK(exchanger.accept(c, 0));
+    }
+    EXPECT_FALSE(mem_mgr->is_half_full());
+    EXPECT_TRUE(source_at(0)->has_output());
+    EXPECT_TRUE(source_at(1)->has_output());
+    EXPECT_GT(obs0.source_trigger_count, 0);
+    EXPECT_GT(obs1.source_trigger_count, 0);
+
+    exchanger.finish(limited_state.get());
+    for (size_t ch = 0; ch < kDop; ++ch) {
+        while (source_at(ch)->has_output()) {
+            ASSIGN_OR_ABORT(auto pulled, source_at(ch)->pull_chunk(limited_state.get()));
+            ASSERT_NE(pulled, nullptr);
+        }
+        EXPECT_TRUE(source_at(ch)->is_finished());
+    }
+    EXPECT_EQ(0, mem_mgr->get_memory_usage());
+    exchanger.close(limited_state.get());
+    for (auto& op : sources) {
+        op->close(limited_state.get());
+    }
+    source_factory.close(limited_state.get());
+}
+
 } // namespace starrocks::pipeline

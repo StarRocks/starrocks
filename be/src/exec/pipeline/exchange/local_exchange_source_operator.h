@@ -120,6 +120,8 @@ public:
 private:
     size_t _target_chunk_size() const;
 
+    bool _is_memory_pressure_high() const;
+
     ChunkPtr _pull_passthrough_chunk(RuntimeState* state);
 
     ChunkPtr _pull_shuffle_chunk(RuntimeState* state);
@@ -174,6 +176,8 @@ public:
             auto notify = source->defer_notify();
         }
     }
+
+    bool is_memory_pressure_high() const;
 
 private:
     LocalExchanger* _exchanger = nullptr;
