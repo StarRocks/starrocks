@@ -27,6 +27,7 @@
 #include "gen_cpp/segment.pb.h"
 #include "roaring/roaring.hh"
 #include "runtime/mem_tracker.h"
+#include "storage/index/inverted/builtin/builtin_gin_wildcard.h"
 #include "storage/index/inverted/builtin/builtin_inverted_index_iterator.h"
 #include "storage/index/inverted/builtin/builtin_inverted_reader.h"
 #include "storage/index/inverted/builtin/builtin_inverted_writer.h"
@@ -423,6 +424,24 @@ TEST_F(BuiltinInvertedIndexTest, test_get_next_prefix) {
 
     // Empty prefix
     ASSERT_EQ("", get_next_prefix(Slice("")));
+}
+
+TEST(BuiltinGinWildcardPatternTest, single_char_matches) {
+    auto matches = [](const char* term, const char* pattern) {
+        return builtin_gin_single_char_match(Slice(term), Slice(pattern));
+    };
+    EXPECT_TRUE(matches("cache", "c_che"));
+    EXPECT_FALSE(matches("caache", "c_che"));
+    EXPECT_FALSE(matches("cche", "c_che"));
+    EXPECT_TRUE(matches("nocache", "%_ache"));
+    EXPECT_TRUE(matches("abac", "%a_c"));
+    EXPECT_FALSE(matches("cache", "c_ch"));
+    EXPECT_TRUE(matches("", "%"));
+    EXPECT_FALSE(matches("", "_"));
+    EXPECT_TRUE(matches("caf\xC3\xA9", "caf_"));
+    EXPECT_FALSE(matches("caf\xC3\xA9", "caf__"));
+    EXPECT_TRUE(matches("\xE6\x95\xB0\xE6\x8D\xAE", "__"));
+    EXPECT_TRUE(matches("\xF0\x9F\x98\x80", "_"));
 }
 
 // On an english index '_' in a wildcard pattern matches exactly one character; elsewhere it is itself.

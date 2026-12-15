@@ -28,6 +28,7 @@
 #include "exprs/function_context.h"
 #include "exprs/like_predicate.h"
 #include "storage/chunk_helper.h"
+#include "storage/index/inverted/builtin/builtin_gin_wildcard.h"
 #include "storage/index/inverted/inverted_index_option.h"
 
 namespace starrocks {
