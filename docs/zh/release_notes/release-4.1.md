@@ -4,7 +4,7 @@ description: "StarRocks 4.1 版本发布说明：多租户基于范围的 tablet
 products: [oss]
 ---
 
-# StarRocks 4.1 版本 \{#starrocks-version-41}
+# StarRocks 4.1 版本
 
 :::danger
 **容器镜像问题（v4.1.0）**
