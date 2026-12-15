@@ -52,7 +52,6 @@ import com.starrocks.scheduler.TaskRunBuilder;
 import com.starrocks.scheduler.TaskRunContext;
 import com.starrocks.scheduler.mv.BaseTableSnapshotInfo;
 import com.starrocks.scheduler.mv.MVRefreshExecutor;
-import com.starrocks.scheduler.mv.MVRefreshPinState;
 import com.starrocks.scheduler.mv.MVRefreshProcessor;
 import com.starrocks.scheduler.persist.MVTaskRunExtraMessage;
 import com.starrocks.server.GlobalStateMgr;
@@ -329,18 +328,16 @@ public final class MVIVMRefreshProcessor extends MVRefreshProcessor {
         // InsertLoadTxnCallbackFactory registers the TVR-persistence callback.
         boolean prevIvmEnabled = ctx.getSessionVariable().isEnableIVMRefresh();
         String prevTvrTargetMvId = ctx.getSessionVariable().getTvrTargetMvId();
+        String prevTvrStagingOwner = ctx.getTvrStagingOwner();
+        String owner = mvContext.getStatus().getStartTaskRunId();
         ctx.getSessionVariable().setEnableIVMRefresh(true);
         ctx.getSessionVariable().setTvrTargetMvid(GsonUtils.GSON.toJson(mv.getMvId()));
+        ctx.setTvrStagingOwner(owner);
         try {
             try (Timer ignored = Tracers.watchScope("MVRefreshMaterializedView")) {
                 logger.info("staged tvr delta map: {}", stagedTvrDeltaMap);
-<<<<<<< HEAD
-                String owner = mvContext.getStatus().getStartTaskRunId();
-                mvRefreshContext.replaceTempBaseTableInfoTvrDeltaMap(owner, stagedTvrDeltaMap);
-=======
-                MVRefreshPinState.updateTempTvrState(mv, mvRefreshContext ->
+                updateTempTvrState(mv, mvRefreshContext ->
                         mvRefreshContext.replaceTempBaseTableInfoTvrDeltaMap(owner, stagedTvrDeltaMap));
->>>>>>> 9d76568 ([BugFix] Stage the IVM change window under the MV write lock (#86651))
                 executor.executePlan(execPlan, insertStmt);
             }
 
@@ -356,6 +353,7 @@ public final class MVIVMRefreshProcessor extends MVRefreshProcessor {
         } finally {
             ctx.getSessionVariable().setEnableIVMRefresh(prevIvmEnabled);
             ctx.getSessionVariable().setTvrTargetMvid(prevTvrTargetMvId);
+            ctx.setTvrStagingOwner(prevTvrStagingOwner);
         }
     }
 

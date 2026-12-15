@@ -45,7 +45,6 @@ import com.starrocks.scheduler.TaskRunBuilder;
 import com.starrocks.scheduler.TaskRunContext;
 import com.starrocks.scheduler.mv.BaseTableSnapshotInfo;
 import com.starrocks.scheduler.mv.MVRefreshExecutor;
-import com.starrocks.scheduler.mv.MVRefreshPinState;
 import com.starrocks.scheduler.mv.MVRefreshProcessor;
 import com.starrocks.scheduler.mv.MVVersionManager;
 import com.starrocks.scheduler.persist.MVTaskRunExtraMessage;
@@ -80,7 +79,7 @@ public final class MVPCTRefreshProcessor extends MVRefreshProcessor {
 
     // One-shot callback invoked after syncAndCheckPCTPartitions and before plan building. Used by
     // Hybrid fallback to freeze TVR so the pinned state is visible to the plan builder and differ.
-    private Runnable afterSyncHook;
+    private AfterSyncHook afterSyncHook;
 
     // True when this is a subsequent pinned batch whose job no longer owns the pinning state: a newer
     // job overwrote the owner, or took over and released it when done. Run unpinned, the batch would
@@ -113,34 +112,13 @@ public final class MVPCTRefreshProcessor extends MVRefreshProcessor {
         super(db, mv, mvContext, mvEntity, refreshMode, MVPCTRefreshProcessor.class);
     }
 
-<<<<<<< HEAD
-    public void setAfterSyncHook(Runnable afterSyncHook) {
-        this.afterSyncHook = afterSyncHook;
-=======
     @FunctionalInterface
-    public interface PartitionAlignHook {
+    public interface AfterSyncHook {
         void run() throws LockTimeoutException;
     }
 
-    private PartitionAlignHook beforePartitionAlignHook;
-
-    public void setBeforePartitionAlignHook(PartitionAlignHook beforePartitionAlignHook) {
-        this.beforePartitionAlignHook = beforePartitionAlignHook;
-    }
-
-    /**
-     * Clear-before-run, so the sync loop's retries fire the hook exactly once and every retry reuses
-     * the same frozen snapshot.
-     */
-    @Override
-    public void freezeSnapshotBeforePartitionAlign() throws LockTimeoutException {
-        final PartitionAlignHook hook = this.beforePartitionAlignHook;
-        this.beforePartitionAlignHook = null;
-        if (hook != null) {
-            hook.run();
-        }
-        setupPinnedRangesIfNeeded();
->>>>>>> 9d76568 ([BugFix] Stage the IVM change window under the MV write lock (#86651))
+    public void setAfterSyncHook(AfterSyncHook afterSyncHook) {
+        this.afterSyncHook = afterSyncHook;
     }
 
     @Override
@@ -168,7 +146,7 @@ public final class MVPCTRefreshProcessor extends MVRefreshProcessor {
         mvPctRefreshSynchronizer.syncAndCheckPCTPartitions();
 
         // Clear-before-run: if the hook throws, the field is still nulled out on retry.
-        final Runnable hook = this.afterSyncHook;
+        final AfterSyncHook hook = this.afterSyncHook;
         this.afterSyncHook = null;
         if (hook != null) {
             hook.run();
@@ -501,7 +479,7 @@ public final class MVPCTRefreshProcessor extends MVRefreshProcessor {
         // getProcessExecPlan); otherwise a stale batch would wipe a newer job's pending state.
         if (isLastBatch) {
             try {
-                MVRefreshPinState.updateTempTvrState(mv, ctxAfter -> {
+                updateTempTvrState(mv, ctxAfter -> {
                     if (ownsPinningState(ctxAfter, startTaskRunId)) {
                         ctxAfter.clearTempBaseTableInfoTvrDeltaState();
                     } else {

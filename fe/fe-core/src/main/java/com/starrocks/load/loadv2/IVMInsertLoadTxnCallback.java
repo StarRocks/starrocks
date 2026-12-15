@@ -14,6 +14,7 @@
 
 package com.starrocks.load.loadv2;
 
+import com.google.common.base.Strings;
 import com.google.common.collect.Maps;
 import com.starrocks.catalog.BaseTableInfo;
 import com.starrocks.catalog.Database;
@@ -47,10 +48,17 @@ public class IVMInsertLoadTxnCallback implements InsertLoadTxnCallback {
     private final Map<BaseTableInfo, TvrVersionRange> baseTableInfoTvrDeltaMap = Maps.newConcurrentMap();
     // Owner captured in beforeCommitted; afterCommitted refuses to clear on mismatch.
     private String capturedOwner;
+    // The refresh that staged the window this insert commits; empty on replay.
+    private final String stagingOwner;
 
     public IVMInsertLoadTxnCallback(long dbId, long tableId) {
+        this(dbId, tableId, "");
+    }
+
+    public IVMInsertLoadTxnCallback(long dbId, long tableId, String stagingOwner) {
         this.dbId = dbId;
         this.tableId = tableId;
+        this.stagingOwner = stagingOwner;
     }
 
     @Override
@@ -74,8 +82,6 @@ public class IVMInsertLoadTxnCallback implements InsertLoadTxnCallback {
             return;
         }
         this.capturedOwner = asyncRefreshContext.getTempTvrOwnerStartTaskRunId();
-<<<<<<< HEAD
-=======
         // The window is read back from the MV at commit time. If another run has put its own there, that window ends
         // past what this insert read, and committing it would skip the changes in between for good. If none is there,
         // committing would apply the window without recording it, and the next refresh would read it again.
@@ -84,7 +90,6 @@ public class IVMInsertLoadTxnCallback implements InsertLoadTxnCallback {
                     + "the change window that task run %s staged is %s", mv.getName(), stagingOwner,
                     capturedOwner == null ? "gone" : "replaced by task run " + capturedOwner));
         }
->>>>>>> 9d76568 ([BugFix] Stage the IVM change window under the MV write lock (#86651))
 
         // apply the delta into baseTableInfoTvrDeltaMap
         Map<BaseTableInfo, TvrVersionRange> mvBaseTableInfoTvrDeltaMap =

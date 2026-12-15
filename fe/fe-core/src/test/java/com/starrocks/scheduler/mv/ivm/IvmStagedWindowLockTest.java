@@ -25,7 +25,7 @@ import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.load.loadv2.IVMInsertLoadTxnCallback;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.scheduler.MVTaskRunProcessor;
-import com.starrocks.scheduler.mv.MVRefreshPinState;
+import com.starrocks.scheduler.mv.MVRefreshProcessor;
 import com.starrocks.scheduler.persist.MVTaskRunExtraMessage;
 import com.starrocks.sql.ast.AlterMaterializedViewStmt;
 import com.starrocks.transaction.InsertTxnCommitAttachment;
@@ -180,7 +180,7 @@ public class IvmStagedWindowLockTest extends MVIVMIcebergTestBase {
         };
         AtomicBoolean updated = new AtomicBoolean();
         Assertions.assertThrows(LockTimeoutException.class,
-                () -> MVRefreshPinState.updateTempTvrState(mv, context -> updated.set(true)));
+                () -> MVRefreshProcessor.updateTempTvrState(mv, context -> updated.set(true)));
         Assertions.assertFalse(updated.get());
     }
 
