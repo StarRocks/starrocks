@@ -83,27 +83,14 @@
 
 namespace starrocks {
 
-<<<<<<< HEAD
-=======
 namespace {
 
 // The v2 write path checks the value slots of NULL rows, and zeroes them where needed, this many bytes at a time, in a
 // block on the stack.
 constexpr size_t kNullSlotBlockBytes = 4096;
 
-bool has_large_value(const Column& column) {
-    if (column.byte_size() <= TypeDescriptor::LARGE_VARCHAR_LENGTH_THRESHOLD) {
-        return false;
-    }
-
-    const Column* data_column = ColumnHelper::get_data_column(&column);
-    return data_column->max_one_element_serialize_size() >
-           TypeDescriptor::LARGE_VARCHAR_LENGTH_THRESHOLD + sizeof(uint32_t);
-}
-
 } // namespace
 
->>>>>>> e574c5c7b8a... [BugFix][RB-1320] Zero the value slots of NULL rows in v2 data pages (#68816)
 ColumnWriterOptions::ColumnWriterOptions()
         : data_page_size(config::data_page_size),
           // Declaration order, which -Wreorder enforces under the -Werror that non-test builds use:

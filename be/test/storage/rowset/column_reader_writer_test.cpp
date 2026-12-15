@@ -34,11 +34,8 @@
 
 #include <gtest/gtest.h>
 
-<<<<<<< HEAD
-=======
 #include <algorithm>
 #include <array>
->>>>>>> e574c5c7b8a... [BugFix][RB-1320] Zero the value slots of NULL rows in v2 data pages (#68816)
 #include <bit>
 #include <cmath>
 #include <cstdint>

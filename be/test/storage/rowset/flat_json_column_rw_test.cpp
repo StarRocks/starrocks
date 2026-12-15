@@ -3083,7 +3083,6 @@ TEST_F(FlatJsonColumnRWTest, testZstdCompressionOnFlatJson) {
     }
 }
 
-<<<<<<< HEAD
 // Regression for reading a JSON subfield whose INTERMEDIATE level is stored as a JSON sub-column.
 //
 // JsonPathDeriver::_dfs_finalize() stores a node as one JSON sub-column as soon as the node carries
@@ -3245,7 +3244,8 @@ TEST_F(FlatJsonColumnRWTest, testDeepFieldUnderJsonAncestorSubColumn) {
                     << fmt::format("field={} type={}", field_name, logical_type_to_string(field_type));
         }
     }
-=======
+}
+
 // flat_json.zero.null.slots travels in TFlatJsonConfig and FlatJsonConfigPB. A config that does not carry it -- from an
 // FE, a tablet meta or a tablet metadata written before the property existed -- means false.
 TEST(FlatJsonConfigZeroNullSlotsTest, round_trip_and_default) {
@@ -3308,7 +3308,6 @@ TEST(FlatJsonConfigZeroNullSlotsTest, round_trip_and_default) {
     by_default.to_pb(&reused);
     ASSERT_FALSE(reused.has_zero_null_slots());
     ASSERT_EQ(written_before.SerializeAsString(), reused.SerializeAsString());
->>>>>>> e574c5c7b8a... [BugFix][RB-1320] Zero the value slots of NULL rows in v2 data pages (#68816)
 }
 
 } // namespace starrocks
