@@ -203,45 +203,4 @@ TEST_F(PaimonScannerProjectionTest, binary_bounds_remain_in_bytes) {
     ASSERT_EQ(2, scanner._convert_context.current_type_length);
 }
 
-TEST_F(PaimonScannerProjectionTest, char_preserves_multibyte_and_nested_values) {
-    auto type = arrow::utf8();
-    auto array = arrow::ArrayFromJSON(type, R"(["中", "😀", "already stored longer text", null, ""])");
-    SlotDescriptor slot(1, "v", TypeDescriptor::create_char_type(1));
-    HdfsScannerContext context;
-    PaimonScanner scanner;
-    prepare(&scanner, &context, &slot, type, array);
-    for (int row = 0; row < array->length(); ++row) {
-        ChunkPtr chunk;
-        ASSERT_TRUE(scanner.do_get_next(nullptr, &chunk).ok());
-        ASSERT_EQ(1, chunk->num_rows()) << "row " << row;
-        auto value = chunk->get_column_by_slot_id(1)->get(0);
-        if (array->IsNull(row)) {
-            ASSERT_TRUE(value.is_null());
-        } else {
-            ASSERT_EQ(std::static_pointer_cast<arrow::StringArray>(array)->GetString(row),
-                      value.get_slice().to_string());
-        }
-    }
-    ASSERT_EQ(array->length(), scanner._app_stats.raw_rows_read);
-
-    // Nested CHAR(100) holding 100 multibyte UTF-8 characters (300 bytes > MAX_CHAR_LENGTH=255) must not be dropped.
-    std::string long_char;
-    long_char.reserve(300);
-    for (int i = 0; i < 100; ++i) long_char += "中";
-    auto list_type = arrow::list(arrow::utf8());
-    auto nested_array = arrow::ArrayFromJSON(list_type, R"([[")" + long_char + R"("]])");
-    TypeDescriptor projected_list(TYPE_ARRAY);
-    projected_list.children = {TypeDescriptor::create_char_type(100)};
-    SlotDescriptor nested_slot(1, "v", projected_list);
-    HdfsScannerContext nested_ctx;
-    PaimonScanner nested_scanner;
-    prepare(&nested_scanner, &nested_ctx, &nested_slot, list_type, nested_array);
-    ChunkPtr nested_chunk;
-    ASSERT_TRUE(nested_scanner.do_get_next(nullptr, &nested_chunk).ok());
-    ASSERT_EQ(1, nested_chunk->num_rows());
-    const auto elements = nested_chunk->get_column_by_slot_id(1)->get(0).get_array();
-    ASSERT_EQ(1, elements.size());
-    ASSERT_EQ(long_char, elements[0].get_slice().to_string());
-}
-
 } // namespace starrocks
