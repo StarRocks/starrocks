@@ -1229,7 +1229,9 @@ public class IcebergApiConverter {
 
     // True when the field's source is a top-level column of the schema. A source nested in a struct (identity(s.a))
     // is no column of its own in StarRocks, so a read ignores the field (no pruning on it, the scan reads the value
-    // from the data file) and a write rejects the spec (checkPartitionTransformsWritable).
+    // from the data file) and a write rejects the spec (checkPartitionTransformsWritable). The scan does not fill a
+    // nested identity source from partition metadata, as it does a top-level one: only an imported file (Hive
+    // migrate, add_files) leaves an identity source out, and those take their partition columns from the top level.
     public static boolean hasTopLevelPartitionSource(Schema schema, PartitionField field) {
         return schema.asStruct().field(field.sourceId()) != null;
     }
