@@ -3597,45 +3597,52 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
             }
         };
 
-        grantRevokeSqlAsRoot("grant SELECT on db1.tbl1 TO test");
+        boolean enableExperimentalMv = Config.enable_experimental_mv;
+        try {
+            grantRevokeSqlAsRoot("grant SELECT on db1.tbl1 TO test");
 
-        verifyGrantRevoke(
-                "select /*+ set_var(warehouse='aaa') */ * from db1.tbl1",
-                "grant USAGE on warehouse aaa to test",
-                "revoke USAGE on warehouse aaa from test",
-                "Access denied; you need (at least one of) the USAGE privilege(s) on WAREHOUSE aaa for this operation");
-
-        // the warehouse variable inside a SET statement needs the same USAGE as SET WAREHOUSE
-        for (String setSql : List.of("set @@session.warehouse = 'aaa'", "set warehouse = 'aaa', query_timeout = 60")) {
             verifyGrantRevoke(
-                    setSql,
+                    "select /*+ set_var(warehouse='aaa') */ * from db1.tbl1",
                     "grant USAGE on warehouse aaa to test",
                     "revoke USAGE on warehouse aaa from test",
-                    "Access denied; you need (at least one of) the USAGE privilege(s) on WAREHOUSE aaa " +
-                            "for this operation");
+                    "Access denied; you need (at least one of) the USAGE privilege(s) on WAREHOUSE aaa for this operation");
+
+            // the warehouse variable inside a SET statement needs the same USAGE as SET WAREHOUSE
+            for (String setSql : List.of("set @@session.warehouse = 'aaa'", "set warehouse = 'aaa', query_timeout = 60")) {
+                verifyGrantRevoke(
+                        setSql,
+                        "grant USAGE on warehouse aaa to test",
+                        "revoke USAGE on warehouse aaa from test",
+                        "Access denied; you need (at least one of) the USAGE privilege(s) on WAREHOUSE aaa " +
+                                "for this operation");
+            }
+            // switching back to the default warehouse needs no privilege
+            ctxToTestUser();
+            Authorizer.check(UtFrameUtils.parseStmtWithNewParser("set @@session.warehouse = 'default_warehouse'",
+                    starRocksAssert.getCtx()), starRocksAssert.getCtx());
+
+            // test set_var in "create materialized view" sql
+            Config.enable_experimental_mv = true;
+            grantRevokeSqlAsRoot("grant create materialized view on DATABASE db1 to test");
+
+            String createSql = "create materialized view db1.mv1 " +
+                    "distributed by hash(k2)" +
+                    "refresh async START('9999-12-31') EVERY(INTERVAL 3 SECOND) " +
+                    "PROPERTIES (\n" +
+                    "\"replication_num\" = \"1\"\n" +
+                    ") " +
+                    "as select /*+ set_var(warehouse='bbb') */ k1, db1.tbl1.k2 from db1.tbl1;";
+
+            verifyGrantRevoke(
+                    createSql,
+                    "grant USAGE on warehouse bbb to test",
+                    "revoke USAGE on warehouse bbb from test",
+                    "Access denied; you need (at least one of) the USAGE privilege(s) on WAREHOUSE bbb for this operation");
+        } finally {
+            Config.enable_experimental_mv = enableExperimentalMv;
+            grantRevokeSqlAsRoot("revoke create materialized view on DATABASE db1 from test");
+            grantRevokeSqlAsRoot("revoke SELECT on db1.tbl1 from test");
         }
-        // switching back to the default warehouse needs no privilege
-        ctxToTestUser();
-        Authorizer.check(UtFrameUtils.parseStmtWithNewParser("set @@session.warehouse = 'default_warehouse'",
-                starRocksAssert.getCtx()), starRocksAssert.getCtx());
-
-        // test set_var in "create materialized view" sql
-        Config.enable_experimental_mv = true;
-        grantRevokeSqlAsRoot("grant create materialized view on DATABASE db1 to test");
-
-        String createSql = "create materialized view db1.mv1 " +
-                "distributed by hash(k2)" +
-                "refresh async START('9999-12-31') EVERY(INTERVAL 3 SECOND) " +
-                "PROPERTIES (\n" +
-                "\"replication_num\" = \"1\"\n" +
-                ") " +
-                "as select /*+ set_var(warehouse='bbb') */ k1, db1.tbl1.k2 from db1.tbl1;";
-
-        verifyGrantRevoke(
-                createSql,
-                "grant USAGE on warehouse bbb to test",
-                "revoke USAGE on warehouse bbb from test",
-                "Access denied; you need (at least one of) the USAGE privilege(s) on WAREHOUSE bbb for this operation");
 
     }
 
