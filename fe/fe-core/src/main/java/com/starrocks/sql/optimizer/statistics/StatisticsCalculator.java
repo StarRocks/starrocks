@@ -992,44 +992,6 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         return visitOperator(node, context);
     }
 
-<<<<<<< HEAD
-=======
-    /**
-     * StarRocks external table: base statistics come from the connector's
-     * snapshot caches (Hive contract — predicate is passed as null and applied
-     * once by visitOperator afterwards). When the scan was partition-pruned,
-     * the selected partition keys narrow the statistics to the selected set.
-     */
-    private Void computeStarRocksScanNode(Operator node, ExpressionContext context, Table table,
-                                          Map<ColumnRefOperator, Column> colRefToColumnMetaMap) {
-        Preconditions.checkState(context.arity() == 0);
-        try {
-            ScanOperatorPredicates predicates;
-            if (node.isLogical()) {
-                predicates = ((LogicalScanOperator) node).getScanOperatorPredicates();
-            } else {
-                predicates = ((PhysicalScanOperator) node).getScanOperatorPredicates();
-            }
-            // Null keys: the connector counts every partition. A logical scan counts every partition and reports no
-            // conjunct as applied, so the optimizer estimates the whole predicate once; counting the partitions the
-            // scan keeps would include the pruned conjuncts in the row count without reporting them. A physical scan
-            // keeps its legacy estimate over the partitions it keeps.
-            List<PartitionKey> partitionKeys = !node.isLogical() && predicates.hasPrunedPartition()
-                    ? predicates.getSelectedPartitionKeys() : null;
-            Statistics statistics = GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
-                    optimizerContext, table.getCatalogName(), table, colRefToColumnMetaMap, partitionKeys, null);
-            if (node.isLogical() && !statistics.hasReportedAppliedConjuncts()) {
-                statistics = Statistics.buildFrom(statistics).setAppliedConjuncts(List.of()).build();
-            }
-            context.setStatistics(statistics);
-            return visitOperator(node, context);
-        } catch (AnalysisException e) {
-            LOG.warn("compute starrocks external table statistics failed : " + e);
-            throw new StarRocksPlannerException(e.getMessage(), ErrorType.INTERNAL_ERROR);
-        }
-    }
-
->>>>>>> 231e67f1537... [Enhancement][RB-1306] Count external partition-level sources with the conjuncts they accept (#73910)
     private long estimateBenchmarkRowCount(Table table) {
         Preconditions.checkState(table instanceof BenchmarkTable, "Not a benchmark table: %s", table.getType());
         BenchmarkTable benchmarkTable = (BenchmarkTable) table;

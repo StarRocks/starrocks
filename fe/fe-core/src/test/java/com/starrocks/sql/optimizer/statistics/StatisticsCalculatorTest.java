@@ -26,7 +26,6 @@ import com.starrocks.catalog.KuduTable;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PartitionKey;
-import com.starrocks.catalog.StarRocksExternalTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.tvr.TvrTableSnapshot;
@@ -68,7 +67,6 @@ import com.starrocks.sql.optimizer.operator.logical.LogicalJoinOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalKuduScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalProjectOperator;
-import com.starrocks.sql.optimizer.operator.logical.LogicalStarRocksScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalUnionOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalValuesOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalWindowOperator;
@@ -1234,44 +1232,6 @@ public class StatisticsCalculatorTest {
                 Assertions.assertEquals(300, expressionContext.getStatistics().getOutputRowCount(), 0.001);
             }
         }
-    }
-
-    @Test
-    public void testStarRocksExternalScanCountsEveryPartition() {
-        // A logical scan of a StarRocks external table counts every partition and reports no conjunct applied, so the
-        // partition conjunct is estimated once.
-        Column p = new Column("p", IntegerType.INT, true);
-        StarRocksExternalTable table = new StarRocksExternalTable(1, "remote", "db1", "tbl1", List.of(p), 1, 2,
-                List.of("p"), 300, () -> null);
-        ColumnRefOperator pRef = new ColumnRefOperator(1, IntegerType.INT, "p", true);
-        List<PartitionKey> keys = List.of(new PartitionKey(), new PartitionKey(), new PartitionKey());
-        List<List<PartitionKey>> requested = new ArrayList<>();
-        new MockUp<MetadataMgr>() {
-            @Mock
-            public Statistics getTableStatistics(OptimizerContext session, String catalogName, Table t,
-                                                 Map<ColumnRefOperator, Column> cols,
-                                                 List<PartitionKey> partitionKeys, ScalarOperator predicate) {
-                requested.add(partitionKeys);
-                return Statistics.builder().setOutputRowCount(partitionKeys == null ? 300 : 100 * partitionKeys.size())
-                        .addColumnStatistic(pRef, new ColumnStatistic(0, 100, 0.0, 4.0, 10)).build();
-            }
-        };
-        ScalarOperator predicate = new BinaryPredicateOperator(BinaryType.EQ, pRef, ConstantOperator.createInt(1));
-        LogicalStarRocksScanOperator scan = new LogicalStarRocksScanOperator(table, Map.of(pRef, p), Map.of(p, pRef),
-                -1, predicate, null);
-        ScanOperatorPredicates predicates = scan.getScanOperatorPredicates();
-        for (int i = 0; i < keys.size(); i++) {
-            predicates.getIdToPartitionKey().put((long) i, keys.get(i));
-        }
-        predicates.getPartitionConjuncts().add(predicate);
-        predicates.setSelectedPartitionIds(List.of(1L));
-        GroupExpression groupExpression = new GroupExpression(scan, Lists.newArrayList());
-        groupExpression.setGroup(new Group(0));
-        ExpressionContext expressionContext = new ExpressionContext(groupExpression);
-        new StatisticsCalculator(expressionContext, columnRefFactory, optimizerContext).estimatorStats();
-        Assertions.assertNull(requested.get(0));
-        // 300 rows over every partition, with the equality estimated once (NDV 10)
-        Assertions.assertEquals(30, expressionContext.getStatistics().getOutputRowCount(), 0.001);
     }
 
     private void estimateIcebergScan(Table icebergTable, Map<ColumnRefOperator, Column> refToColumn,

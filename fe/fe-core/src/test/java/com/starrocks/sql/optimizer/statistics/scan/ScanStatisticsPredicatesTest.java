@@ -16,7 +16,6 @@ package com.starrocks.sql.optimizer.statistics.scan;
 
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.PaimonTable;
-import com.starrocks.catalog.StarRocksExternalTable;
 import com.starrocks.connector.paimon.PaimonMetadata;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.ast.expression.BinaryType;
@@ -139,12 +138,6 @@ public class ScanStatisticsPredicatesTest {
                 strings(ScanStatisticsPredicates.estimated(paimonTable(), Utils.compoundAnd(yearEq, monthEq, idEq))));
         // nothing left
         Assertions.assertNull(ScanStatisticsPredicates.estimated(paimonTable(), yearEq));
-
-        // the same for a StarRocks external table, whose scan counts every partition and applies nothing
-        StarRocksExternalTable external = new StarRocksExternalTable(1, "remote", "db1", "tbl1",
-                List.of(new Column("id", IntegerType.INT, true)), 1, 2, List.of(), 0, () -> null);
-        Assertions.assertEquals(List.of("3: id = 1"),
-                strings(ScanStatisticsPredicates.estimated(external, Utils.compoundAnd(yearEq, idEq))));
     }
 
     @Test

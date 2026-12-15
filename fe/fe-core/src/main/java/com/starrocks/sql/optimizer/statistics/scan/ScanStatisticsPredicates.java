@@ -19,7 +19,6 @@ import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.HudiTable;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.PaimonTable;
-import com.starrocks.catalog.StarRocksExternalTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.connector.delta.DeltaLakePreimagePredicates;
 import com.starrocks.connector.iceberg.ScalarOperatorToIcebergExpr;
@@ -134,7 +133,7 @@ public final class ScanStatisticsPredicates {
     // Whether the statistics of a scan of `table` come from a source that reports the conjuncts it counted with.
     private static boolean excludesDerivedRanges(Table table) {
         return table instanceof IcebergTable || table instanceof DeltaLakeTable || table instanceof PaimonTable
-                || table instanceof HiveTable || table instanceof HudiTable || table instanceof StarRocksExternalTable;
+                || table instanceof HiveTable || table instanceof HudiTable;
     }
 
     // The preimages of conjuncts split into conjuncts, as the connector of `table` prunes with them; null for a table
