@@ -207,15 +207,6 @@ public class CatalogRecycleBin extends LeaderDaemon implements Writable, MemoryT
             LOG.error("table[{}-{}] already in recycle bin.", table.getId(), table.getName());
             return;
         }
-        // Lake temporary tables use the recycle bin only for asynchronous cleanup.
-        // Keep the original name available for RECOVER TABLE on a permanent table.
-        if (table.isCloudNativeTable() && table.isTemporaryTable()) {
-            String cleanupName = uniqueIllegalTableName(table.getName(), table.getId());
-            while (nameToTableInfo.contains(dbId, cleanupName)) {
-                cleanupName = uniqueIllegalTableName(cleanupName, table.getId());
-            }
-            table.setName(cleanupName);
-        }
         String tableName = table.getName();
         RecycleTableInfo newTableInfo = new RecycleTableInfo(dbId, table, recoverable);
         RecycleTableInfo oldTableInfo = nameToTableInfo.get(dbId, tableName);
