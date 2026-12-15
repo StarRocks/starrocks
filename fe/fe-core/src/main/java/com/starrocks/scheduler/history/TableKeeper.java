@@ -14,16 +14,13 @@
 
 package com.starrocks.scheduler.history;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Lists;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.PartitionInfo;
 import com.starrocks.common.Config;
 import com.starrocks.common.util.FrontendDaemon;
-<<<<<<< HEAD
-=======
 import com.starrocks.common.util.PropertyAnalyzer;
-import com.starrocks.extension.ExtensionManager;
->>>>>>> 0c43f6c368d... [BugFix][RB-2638] Keep flat JSON off on _statistics_.loads_history (#73678)
 import com.starrocks.load.loadv2.LoadsHistorySyncer;
 import com.starrocks.load.rejected.RejectedRecordsTable;
 import com.starrocks.qe.SimpleExecutor;
