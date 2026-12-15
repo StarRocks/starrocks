@@ -45,16 +45,34 @@ public class TypeCompatibilityMatrixTest {
         List<String> missing = new ArrayList<>();
         for (ScalarType t1 : types) {
             for (ScalarType t2 : types) {
-                for (boolean strict : new boolean[] {true, false}) {
-                    try {
-                        TypeManager.getAssignmentCompatibleType(t1, t2, strict);
-                    } catch (NullPointerException e) {
-                        missing.add(t1.getPrimitiveType() + "/" + t2.getPrimitiveType());
-                        break;
-                    }
+                try {
+                    // getAssignmentCompatibleType does not read strict
+                    TypeManager.getAssignmentCompatibleType(t1, t2, false);
+                } catch (NullPointerException e) {
+                    missing.add(t1.getPrimitiveType() + "/" + t2.getPrimitiveType());
                 }
             }
         }
         Assertions.assertEquals(List.of(), missing);
+    }
+
+    // The lookup sorts the two types by ordinal and reads only [smaller][larger], so a write to the lower triangle is
+    // never read. Two holes in the upper triangle (TIME/BITMAP and JSON/VARBINARY) came from writes that landed there
+    // instead; keeping the lower triangle empty makes every write visible.
+    @Test
+    public void testLowerTriangleIsEmpty() {
+        List<String> written = new ArrayList<>();
+        for (PrimitiveType larger : PrimitiveType.values()) {
+            for (PrimitiveType smaller : PrimitiveType.values()) {
+                if (larger.ordinal() <= smaller.ordinal()) {
+                    continue;
+                }
+                PrimitiveType value = TypeCompatibilityMatrix.getCompatibleType(larger, smaller);
+                if (value != null) {
+                    written.add("[" + larger + "][" + smaller + "]=" + value);
+                }
+            }
+        }
+        Assertions.assertEquals(List.of(), written);
     }
 }

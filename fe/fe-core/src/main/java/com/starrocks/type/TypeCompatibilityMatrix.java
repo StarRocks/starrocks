@@ -41,6 +41,9 @@ public class TypeCompatibilityMatrix {
     }
 
     private static void initializeMatrix() {
+        // Write only COMPATIBILITY_MATRIX[a][b] with a.ordinal() < b.ordinal() (plus the diagonal below): the lookup
+        // sorts the two types by ordinal first and reads only that cell, so a write to the lower triangle is never read.
+        // A pair belongs in the section of its smaller type. TypeCompatibilityMatrixTest checks the lower triangle.
         for (int i = 0; i < PrimitiveType.values().length; ++i) {
             COMPATIBILITY_MATRIX[i][i] = PrimitiveType.values()[i];
         }
@@ -61,7 +64,6 @@ public class TypeCompatibilityMatrix {
         COMPATIBILITY_MATRIX[BooleanType.BOOLEAN.ordinal()][DateType.TIME.ordinal()] = PrimitiveType.DOUBLE;
         COMPATIBILITY_MATRIX[BooleanType.BOOLEAN.ordinal()][BitmapType.BITMAP.ordinal()] = PrimitiveType.INVALID_TYPE;
         COMPATIBILITY_MATRIX[BooleanType.BOOLEAN.ordinal()][PercentileType.PERCENTILE.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[BooleanType.BOOLEAN.ordinal()][JsonType.JSON.ordinal()] = PrimitiveType.INVALID_TYPE;
         COMPATIBILITY_MATRIX[BooleanType.BOOLEAN.ordinal()][UnknownType.UNKNOWN_TYPE.ordinal()] = PrimitiveType.INVALID_TYPE;
 
         // TINYINT
@@ -84,7 +86,6 @@ public class TypeCompatibilityMatrix {
         COMPATIBILITY_MATRIX[IntegerType.TINYINT.ordinal()][DecimalType.DECIMAL64.ordinal()] = PrimitiveType.INVALID_TYPE;
         COMPATIBILITY_MATRIX[IntegerType.TINYINT.ordinal()][DecimalType.DECIMAL128.ordinal()] = PrimitiveType.INVALID_TYPE;
         COMPATIBILITY_MATRIX[IntegerType.TINYINT.ordinal()][DecimalType.DECIMAL256.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[IntegerType.TINYINT.ordinal()][JsonType.JSON.ordinal()] = PrimitiveType.INVALID_TYPE;
         COMPATIBILITY_MATRIX[IntegerType.TINYINT.ordinal()][UnknownType.UNKNOWN_TYPE.ordinal()] = PrimitiveType.INVALID_TYPE;
 
         // SMALLINT
@@ -106,7 +107,6 @@ public class TypeCompatibilityMatrix {
         COMPATIBILITY_MATRIX[IntegerType.SMALLINT.ordinal()][DecimalType.DECIMAL64.ordinal()] = PrimitiveType.INVALID_TYPE;
         COMPATIBILITY_MATRIX[IntegerType.SMALLINT.ordinal()][DecimalType.DECIMAL128.ordinal()] = PrimitiveType.INVALID_TYPE;
         COMPATIBILITY_MATRIX[IntegerType.SMALLINT.ordinal()][DecimalType.DECIMAL256.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[IntegerType.SMALLINT.ordinal()][JsonType.JSON.ordinal()] = PrimitiveType.INVALID_TYPE;
         COMPATIBILITY_MATRIX[IntegerType.SMALLINT.ordinal()][UnknownType.UNKNOWN_TYPE.ordinal()] = PrimitiveType.INVALID_TYPE;
 
         // INT
@@ -127,7 +127,6 @@ public class TypeCompatibilityMatrix {
         COMPATIBILITY_MATRIX[IntegerType.INT.ordinal()][DecimalType.DECIMAL64.ordinal()] = PrimitiveType.INVALID_TYPE;
         COMPATIBILITY_MATRIX[IntegerType.INT.ordinal()][DecimalType.DECIMAL128.ordinal()] = PrimitiveType.INVALID_TYPE;
         COMPATIBILITY_MATRIX[IntegerType.INT.ordinal()][DecimalType.DECIMAL256.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[IntegerType.INT.ordinal()][JsonType.JSON.ordinal()] = PrimitiveType.INVALID_TYPE;
         COMPATIBILITY_MATRIX[IntegerType.INT.ordinal()][UnknownType.UNKNOWN_TYPE.ordinal()] = PrimitiveType.INVALID_TYPE;
 
         // BIGINT
@@ -147,7 +146,6 @@ public class TypeCompatibilityMatrix {
         COMPATIBILITY_MATRIX[IntegerType.BIGINT.ordinal()][DecimalType.DECIMAL64.ordinal()] = PrimitiveType.INVALID_TYPE;
         COMPATIBILITY_MATRIX[IntegerType.BIGINT.ordinal()][DecimalType.DECIMAL128.ordinal()] = PrimitiveType.INVALID_TYPE;
         COMPATIBILITY_MATRIX[IntegerType.BIGINT.ordinal()][DecimalType.DECIMAL256.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[IntegerType.BIGINT.ordinal()][JsonType.JSON.ordinal()] = PrimitiveType.INVALID_TYPE;
         COMPATIBILITY_MATRIX[IntegerType.BIGINT.ordinal()][UnknownType.UNKNOWN_TYPE.ordinal()] = PrimitiveType.INVALID_TYPE;
 
         // LARGEINT
@@ -166,7 +164,6 @@ public class TypeCompatibilityMatrix {
         COMPATIBILITY_MATRIX[IntegerType.LARGEINT.ordinal()][DecimalType.DECIMAL64.ordinal()] = PrimitiveType.DECIMAL64;
         COMPATIBILITY_MATRIX[IntegerType.LARGEINT.ordinal()][DecimalType.DECIMAL128.ordinal()] = PrimitiveType.DECIMAL128;
         COMPATIBILITY_MATRIX[IntegerType.LARGEINT.ordinal()][DecimalType.DECIMAL256.ordinal()] = PrimitiveType.DECIMAL256;
-        COMPATIBILITY_MATRIX[IntegerType.LARGEINT.ordinal()][JsonType.JSON.ordinal()] = PrimitiveType.INVALID_TYPE;
         COMPATIBILITY_MATRIX[IntegerType.LARGEINT.ordinal()][UnknownType.UNKNOWN_TYPE.ordinal()] = PrimitiveType.INVALID_TYPE;
 
         // FLOAT
@@ -184,7 +181,6 @@ public class TypeCompatibilityMatrix {
         COMPATIBILITY_MATRIX[FloatType.FLOAT.ordinal()][DecimalType.DECIMAL64.ordinal()] = PrimitiveType.INVALID_TYPE;
         COMPATIBILITY_MATRIX[FloatType.FLOAT.ordinal()][DecimalType.DECIMAL128.ordinal()] = PrimitiveType.INVALID_TYPE;
         COMPATIBILITY_MATRIX[FloatType.FLOAT.ordinal()][DecimalType.DECIMAL256.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[FloatType.FLOAT.ordinal()][JsonType.JSON.ordinal()] = PrimitiveType.INVALID_TYPE;
         COMPATIBILITY_MATRIX[FloatType.FLOAT.ordinal()][UnknownType.UNKNOWN_TYPE.ordinal()] = PrimitiveType.INVALID_TYPE;
 
         // DOUBLE
@@ -267,11 +263,6 @@ public class TypeCompatibilityMatrix {
                 PrimitiveType.INVALID_TYPE;
 
         // DECIMAL32
-        COMPATIBILITY_MATRIX[DecimalType.DECIMAL32.ordinal()][HLLType.HLL.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[DecimalType.DECIMAL32.ordinal()][DateType.TIME.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[DecimalType.DECIMAL32.ordinal()][BitmapType.BITMAP.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[DecimalType.DECIMAL32.ordinal()][PercentileType.PERCENTILE.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[DecimalType.DECIMAL32.ordinal()][DecimalType.DECIMAL32.ordinal()] = PrimitiveType.DECIMAL32;
         COMPATIBILITY_MATRIX[DecimalType.DECIMAL32.ordinal()][DecimalType.DECIMAL64.ordinal()] = PrimitiveType.DECIMAL64;
         COMPATIBILITY_MATRIX[DecimalType.DECIMAL32.ordinal()][DecimalType.DECIMAL128.ordinal()] = PrimitiveType.DECIMAL128;
         COMPATIBILITY_MATRIX[DecimalType.DECIMAL32.ordinal()][DecimalType.DECIMAL256.ordinal()] =
@@ -280,12 +271,6 @@ public class TypeCompatibilityMatrix {
                 PrimitiveType.INVALID_TYPE;
 
         // DECIMAL64
-        COMPATIBILITY_MATRIX[DecimalType.DECIMAL64.ordinal()][HLLType.HLL.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[DecimalType.DECIMAL64.ordinal()][DateType.TIME.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[DecimalType.DECIMAL64.ordinal()][BitmapType.BITMAP.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[DecimalType.DECIMAL64.ordinal()][PercentileType.PERCENTILE.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[DecimalType.DECIMAL64.ordinal()][DecimalType.DECIMAL32.ordinal()] = PrimitiveType.DECIMAL32;
-        COMPATIBILITY_MATRIX[DecimalType.DECIMAL64.ordinal()][DecimalType.DECIMAL64.ordinal()] = PrimitiveType.DECIMAL64;
         COMPATIBILITY_MATRIX[DecimalType.DECIMAL64.ordinal()][DecimalType.DECIMAL128.ordinal()] =
                 PrimitiveType.DECIMAL128;
         COMPATIBILITY_MATRIX[DecimalType.DECIMAL64.ordinal()][DecimalType.DECIMAL256.ordinal()] =
@@ -294,24 +279,10 @@ public class TypeCompatibilityMatrix {
                 PrimitiveType.INVALID_TYPE;
 
         // DECIMAL128
-        COMPATIBILITY_MATRIX[DecimalType.DECIMAL128.ordinal()][HLLType.HLL.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[DecimalType.DECIMAL128.ordinal()][DateType.TIME.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[DecimalType.DECIMAL128.ordinal()][BitmapType.BITMAP.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[DecimalType.DECIMAL128.ordinal()][PercentileType.PERCENTILE.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[DecimalType.DECIMAL128.ordinal()][DecimalType.DECIMAL32.ordinal()] = PrimitiveType.DECIMAL32;
-        COMPATIBILITY_MATRIX[DecimalType.DECIMAL128.ordinal()][DecimalType.DECIMAL64.ordinal()] = PrimitiveType.DECIMAL64;
-        COMPATIBILITY_MATRIX[DecimalType.DECIMAL128.ordinal()][DecimalType.DECIMAL128.ordinal()] = PrimitiveType.DECIMAL128;
         COMPATIBILITY_MATRIX[DecimalType.DECIMAL128.ordinal()][UnknownType.UNKNOWN_TYPE.ordinal()] =
                 PrimitiveType.INVALID_TYPE;
 
         // DECIMAL256
-        COMPATIBILITY_MATRIX[DecimalType.DECIMAL256.ordinal()][HLLType.HLL.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[DecimalType.DECIMAL256.ordinal()][DateType.TIME.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[DecimalType.DECIMAL256.ordinal()][BitmapType.BITMAP.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[DecimalType.DECIMAL256.ordinal()][PercentileType.PERCENTILE.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[DecimalType.DECIMAL256.ordinal()][DecimalType.DECIMAL32.ordinal()] = PrimitiveType.DECIMAL32;
-        COMPATIBILITY_MATRIX[DecimalType.DECIMAL256.ordinal()][DecimalType.DECIMAL64.ordinal()] = PrimitiveType.DECIMAL64;
-        COMPATIBILITY_MATRIX[DecimalType.DECIMAL256.ordinal()][DecimalType.DECIMAL128.ordinal()] = PrimitiveType.DECIMAL128;
         COMPATIBILITY_MATRIX[DecimalType.DECIMAL256.ordinal()][UnknownType.UNKNOWN_TYPE.ordinal()] =
                 PrimitiveType.INVALID_TYPE;
 
@@ -322,59 +293,43 @@ public class TypeCompatibilityMatrix {
         COMPATIBILITY_MATRIX[HLLType.HLL.ordinal()][UnknownType.UNKNOWN_TYPE.ordinal()] = PrimitiveType.INVALID_TYPE;
 
         // BITMAP
-        COMPATIBILITY_MATRIX[BitmapType.BITMAP.ordinal()][DateType.TIME.ordinal()] = PrimitiveType.INVALID_TYPE;
         COMPATIBILITY_MATRIX[BitmapType.BITMAP.ordinal()][PercentileType.PERCENTILE.ordinal()] = PrimitiveType.INVALID_TYPE;
         COMPATIBILITY_MATRIX[BitmapType.BITMAP.ordinal()][UnknownType.UNKNOWN_TYPE.ordinal()] = PrimitiveType.INVALID_TYPE;
 
-        COMPATIBILITY_MATRIX[PercentileType.PERCENTILE.ordinal()][BitmapType.BITMAP.ordinal()] = PrimitiveType.INVALID_TYPE;
+        // PERCENTILE
         COMPATIBILITY_MATRIX[PercentileType.PERCENTILE.ordinal()][UnknownType.UNKNOWN_TYPE.ordinal()] =
                 PrimitiveType.INVALID_TYPE;
 
-        // JSON
+        // JSON as the larger type. A listed type larger than JSON would write the lower triangle: its pair with
+        // JSON is set below with JSON as the smaller type (FUNCTION pairs are never looked up).
         for (PrimitiveType type : PrimitiveType.JSON_COMPATIBLE_TYPE) {
+            if (type.ordinal() > JsonType.JSON.ordinal()) {
+                continue;
+            }
             ScalarType scalar = TypeFactory.createType(type);
             COMPATIBILITY_MATRIX[scalar.ordinal()][JsonType.JSON.ordinal()] = type;
         }
         for (PrimitiveType type : PrimitiveType.JSON_UNCOMPATIBLE_TYPE) {
+            if (type.ordinal() > JsonType.JSON.ordinal()) {
+                continue;
+            }
             ScalarType scalar = TypeFactory.createType(type);
             COMPATIBILITY_MATRIX[scalar.ordinal()][JsonType.JSON.ordinal()] = PrimitiveType.INVALID_TYPE;
         }
 
-        COMPATIBILITY_MATRIX[JsonType.JSON.ordinal()][DateType.DATE.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[JsonType.JSON.ordinal()][DateType.DATETIME.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[JsonType.JSON.ordinal()][DateType.TIME.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[JsonType.JSON.ordinal()][DateType.DATE.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[JsonType.JSON.ordinal()][DateType.DATETIME.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[JsonType.JSON.ordinal()][DecimalType.DECIMAL32.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[JsonType.JSON.ordinal()][DecimalType.DECIMAL64.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[JsonType.JSON.ordinal()][DecimalType.DECIMAL128.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[JsonType.JSON.ordinal()][DecimalType.DECIMAL256.ordinal()] = PrimitiveType.INVALID_TYPE;
-
-        // VARIANT
+        // VARIANT as the larger type. A listed type larger than VARIANT would write the lower triangle: its pair with
+        // VARIANT is set below with VARIANT as the smaller type (FUNCTION pairs are never looked up).
         for (PrimitiveType type : PrimitiveType.VARIANT_COMPATIBLE_TYPE) {
             ScalarType scalar = TypeFactory.createType(type);
             COMPATIBILITY_MATRIX[scalar.ordinal()][VariantType.VARIANT.ordinal()] = PrimitiveType.VARIANT;
         }
         for (PrimitiveType type : PrimitiveType.VARIANT_INCOMPATIBLE_TYPES) {
+            if (type.ordinal() > VariantType.VARIANT.ordinal()) {
+                continue;
+            }
             ScalarType scalar = TypeFactory.createType(type);
             COMPATIBILITY_MATRIX[scalar.ordinal()][VariantType.VARIANT.ordinal()] = PrimitiveType.INVALID_TYPE;
         }
-        COMPATIBILITY_MATRIX[VariantType.VARIANT.ordinal()][DateType.DATE.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[VariantType.VARIANT.ordinal()][DateType.DATETIME.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[VariantType.VARIANT.ordinal()][DateType.TIME.ordinal()] = PrimitiveType.INVALID_TYPE;
-
-        COMPATIBILITY_MATRIX[VariantType.VARIANT.ordinal()][DecimalType.DECIMALV2.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[VariantType.VARIANT.ordinal()][DecimalType.DECIMAL32.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[VariantType.VARIANT.ordinal()][DecimalType.DECIMAL64.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[VariantType.VARIANT.ordinal()][DecimalType.DECIMAL128.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[VariantType.VARIANT.ordinal()][DecimalType.DECIMAL256.ordinal()] = PrimitiveType.INVALID_TYPE;
-
-        COMPATIBILITY_MATRIX[VariantType.VARIANT.ordinal()][HLLType.HLL.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[VariantType.VARIANT.ordinal()][BitmapType.BITMAP.ordinal()] = PrimitiveType.INVALID_TYPE;
-        COMPATIBILITY_MATRIX[VariantType.VARIANT.ordinal()][PercentileType.PERCENTILE.ordinal()] = PrimitiveType.INVALID_TYPE;
-
-        COMPATIBILITY_MATRIX[VariantType.VARIANT.ordinal()][JsonType.JSON.ordinal()] = PrimitiveType.INVALID_TYPE;
-
         COMPATIBILITY_MATRIX[VariantType.VARIANT.ordinal()][VarbinaryType.VARBINARY.ordinal()] = PrimitiveType.INVALID_TYPE;
         COMPATIBILITY_MATRIX[VariantType.VARIANT.ordinal()][UnknownType.UNKNOWN_TYPE.ordinal()] = PrimitiveType.INVALID_TYPE;
 
