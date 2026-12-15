@@ -51,7 +51,8 @@ public class CachingDeltaLakeMetastore extends CachingMetastore implements IDelt
     public final IDeltaLakeMetastore delegate;
     private final Map<DatabaseTableName, Long> lastAccessTimeMap;
     private final boolean listNamesCacheEnabled;
-    private final boolean caseSensitiveTableNames;
+    // Filesystem metastore: names are case-sensitive paths, and a refresh can drop a deleted table by name.
+    private final boolean fileBasedMetastore;
     protected LoadingCache<DatabaseTableName, DeltaLakeSnapshot> tableSnapshotCache;
 
     public CachingDeltaLakeMetastore(IDeltaLakeMetastore metastore, Executor executor, long expireAfterWriteSec,
@@ -63,9 +64,9 @@ public class CachingDeltaLakeMetastore extends CachingMetastore implements IDelt
                                      long refreshIntervalSec, long maxSize, boolean listNamesCacheEnabled) {
         super(executor, expireAfterWriteSec, refreshIntervalSec, maxSize);
         this.delegate = metastore;
-        this.caseSensitiveTableNames = metastore instanceof FileBasedDeltaLakeMetastore
+        this.fileBasedMetastore = metastore instanceof FileBasedDeltaLakeMetastore
                 || (metastore instanceof CachingDeltaLakeMetastore
-                && ((CachingDeltaLakeMetastore) metastore).caseSensitiveTableNames);
+                && ((CachingDeltaLakeMetastore) metastore).fileBasedMetastore);
         this.lastAccessTimeMap = Maps.newConcurrentMap();
         this.listNamesCacheEnabled = listNamesCacheEnabled;
         // The base class never caches database and table names. Listing them is cheap on HMS but means
@@ -202,11 +203,14 @@ public class CachingDeltaLakeMetastore extends CachingMetastore implements IDelt
                 Throwable cause = e.getCause();
                 if (e instanceof DeltaLakeTableNotFoundException || (cause instanceof InvocationTargetException &&
                         ((InvocationTargetException) cause).getTargetException() instanceof NoSuchObjectException)) {
-                    LOG.error("Failed to refresh table {}.{}: table does not exist", dbName, tblName, e);
-                    invalidateTable(dbName, tblName);
-                    if (listNamesCacheEnabled) {
-                        tableNamesCache.invalidate(dbName);
+                    invalidateDeletedTable(dbName, tblName);
+                    if (fileBasedMetastore) {
+                        // Deleted from storage: dropping it from the cache is the refresh, so other FEs are
+                        // refreshed too.
+                        LOG.info("Refreshed table {}.{}: deleted from storage, invalidated cache", dbName, tblName);
+                        return;
                     }
+                    LOG.error("Failed to refresh table {}.{}: table does not exist", dbName, tblName, e);
                     throw new StarRocksConnectorException(e.getMessage() + ", invalidated cache.", e);
                 } else {
                     LOG.error("Failed to refresh table {}.{}", dbName, tblName, e);
@@ -215,6 +219,32 @@ public class CachingDeltaLakeMetastore extends CachingMetastore implements IDelt
             }
 
             tableSnapshotCache.put(databaseTableName, newSnapshot);
+        }
+    }
+
+    /**
+     * Refreshes a table of the filesystem metastore by name, without resolving it first: a table deleted from
+     * storage can no longer be resolved, yet this FE may still cache it. If the directory probe finds the table
+     * gone, drops it from the caches and returns true. Returns false if it still exists, or for other metastores.
+     * Storage errors propagate.
+     */
+    public boolean refreshDeletedTable(String dbName, String tblName) {
+        if (!fileBasedMetastore || delegate.tableExists(dbName, tblName)) {
+            return false;
+        }
+        DatabaseTableName databaseTableName = snapshotCacheKey(dbName, tblName);
+        tableNameLockMap.putIfAbsent(databaseTableName, dbName + "_" + tblName + "_lock");
+        synchronized (tableNameLockMap.get(databaseTableName)) {
+            invalidateDeletedTable(dbName, tblName);
+        }
+        LOG.info("Refreshed table {}.{}: deleted from storage, invalidated cache", dbName, tblName);
+        return true;
+    }
+
+    private void invalidateDeletedTable(String dbName, String tblName) {
+        invalidateTable(dbName, tblName);
+        if (listNamesCacheEnabled) {
+            tableNamesCache.invalidate(dbName);
         }
     }
 
@@ -273,7 +303,7 @@ public class CachingDeltaLakeMetastore extends CachingMetastore implements IDelt
     }
 
     private DatabaseTableName snapshotCacheKey(String dbName, String tableName) {
-        return caseSensitiveTableNames
+        return fileBasedMetastore
                 ? new CaseSensitiveTableName(dbName, tableName) : DatabaseTableName.of(dbName, tableName);
     }
 

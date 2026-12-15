@@ -325,6 +325,23 @@ public interface ConnectorMetadata {
     default void invalidateCachedTable(String dbName, String tableName) {
     }
 
+    /**
+     * Whether {@link #refreshTableByName} can refresh a table this FE can no longer resolve, so REFRESH EXTERNAL
+     * TABLE does not require the table to exist when the statement is analyzed.
+     */
+    default boolean supportsRefreshTableByName() {
+        return false;
+    }
+
+    /**
+     * Refreshes a table by name without resolving it first, for a table that may have been deleted from the data
+     * source. Returns true if the table is gone and what this FE cached about it was dropped: the refresh is then
+     * complete. Returns false if the table still exists, and the caller resolves and refreshes it as usual.
+     */
+    default boolean refreshTableByName(String dbName, String tableName) {
+        return false;
+    }
+
     default boolean dbExists(ConnectContext context, String dbName) {
         return listDbNames(context).contains(dbName.toLowerCase(Locale.ROOT));
     }

@@ -405,14 +405,17 @@ public class FileBasedDeltaLakeMetastoreTest {
         Assertions.assertTrue(cachingMetastore.isTablePresent(orders));
         Assertions.assertTrue(cachingMetastore.getAllTableNames("sales").contains("orders"));
 
-        try (Stream<Path> files = Files.walk(warehouse.resolve("sales/orders"))) {
-            files.sorted(Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
-        }
-        StarRocksConnectorException e = Assertions.assertThrows(StarRocksConnectorException.class,
-                () -> cachingMetastore.refreshTable("sales", "orders", true));
-        Assertions.assertTrue(e.getMessage().contains("invalidated cache"), e.getMessage());
+        deleteDirectory(warehouse.resolve("sales/orders"));
+        // Dropping the deleted table is the refresh, so it succeeds and the caller goes on to refresh other FEs.
+        cachingMetastore.refreshTable("sales", "orders", true);
         Assertions.assertFalse(cachingMetastore.isTablePresent(orders));
         Assertions.assertFalse(cachingMetastore.getAllTableNames("sales").contains("orders"));
+    }
+
+    private static void deleteDirectory(Path dir) throws IOException {
+        try (Stream<Path> files = Files.walk(dir)) {
+            files.sorted(Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
+        }
     }
 
     /**
@@ -422,6 +425,68 @@ public class FileBasedDeltaLakeMetastoreTest {
         return new DeltaLakeConnector(new ConnectorContext(catalogName, "deltalake", ImmutableMap.of(
                 "type", "deltalake", "hive.metastore.type", "filesystem",
                 DELTA_LAKE_CATALOG_WAREHOUSE, warehouse.toUri().toString())));
+    }
+
+    @Test
+    public void testRefreshByNameDropsDeletedTableOnEveryFe() throws IOException {
+        DeltaLakeConnector withSnapshot = newFileSystemConnector("fe_snapshot");
+        DeltaLakeConnector withNameList = newFileSystemConnector("fe_names");
+        DeltaLakeConnector withNothing = newFileSystemConnector("fe_cold");
+        try {
+            Assertions.assertTrue(withSnapshot.getMetadata().supportsRefreshTableByName());
+            Assertions.assertNotNull(withSnapshot.getMetadata().getTable(null, "sales", "orders"));
+            Assertions.assertTrue(withNameList.getMetadata().listTableNames(null, "sales").contains("orders"));
+
+            // A table that still exists is left to the usual refresh, and stays cached.
+            Assertions.assertFalse(withSnapshot.getMetadata().refreshTableByName("sales", "orders"));
+            Assertions.assertNotNull(withSnapshot.getMetadata().getTable(null, "sales", "orders"));
+
+            deleteDirectory(warehouse.resolve("sales/orders"));
+            // Until refreshed, both FEs keep serving what they cached.
+            Assertions.assertNotNull(withSnapshot.getMetadata().getTable(null, "sales", "orders"));
+            Assertions.assertTrue(withNameList.getMetadata().listTableNames(null, "sales").contains("orders"));
+
+            // The initiator with a stale snapshot, the receiver with only a stale name list, and an FE that cached
+            // nothing all complete the refresh instead of failing to resolve the table.
+            Assertions.assertTrue(withSnapshot.getMetadata().refreshTableByName("sales", "orders"));
+            Assertions.assertTrue(withNameList.getMetadata().refreshTableByName("sales", "orders"));
+            Assertions.assertTrue(withNothing.getMetadata().refreshTableByName("sales", "orders"));
+
+            Assertions.assertThrows(StarRocksConnectorException.class,
+                    () -> withSnapshot.getMetadata().getTable(null, "sales", "orders"));
+            Assertions.assertFalse(withNameList.getMetadata().listTableNames(null, "sales").contains("orders"));
+            Assertions.assertTrue(withNameList.getMetadata().listTableNames(null, "sales").contains("customers"));
+        } finally {
+            withSnapshot.shutdown();
+            withNameList.shutdown();
+            withNothing.shutdown();
+        }
+    }
+
+    @Test
+    public void testRefreshByNameReportsStorageErrors() {
+        Configuration conf = countingConfiguration(false);
+        CountingFileSystem.failStatus = true;
+        try {
+            CachingDeltaLakeMetastore cache = CachingDeltaLakeMetastore.createCatalogLevelInstance(
+                    new FileBasedDeltaLakeMetastore("delta0", countingWarehouse(), conf,
+                            new DeltaLakeCatalogProperties(new HashMap<>())), Runnable::run, 3600, 60, 100, true);
+            // An unreadable table is not a deleted table: the error surfaces and nothing is dropped.
+            StarRocksConnectorException e = Assertions.assertThrows(StarRocksConnectorException.class,
+                    () -> cache.refreshDeletedTable("sales", "orders"));
+            Assertions.assertTrue(e.getMessage().contains("injected"), e.getMessage());
+        } finally {
+            CountingFileSystem.failStatus = false;
+        }
+    }
+
+    @Test
+    public void testOtherMetastoresDoNotRefreshByName() {
+        IDeltaLakeMetastore hms = Mockito.mock(IDeltaLakeMetastore.class);
+        CachingDeltaLakeMetastore cache = CachingDeltaLakeMetastore.createCatalogLevelInstance(
+                hms, Runnable::run, 3600, 60, 100);
+        Assertions.assertFalse(cache.refreshDeletedTable("sales", "orders"));
+        Mockito.verify(hms, Mockito.never()).tableExists(Mockito.anyString(), Mockito.anyString());
     }
 
     @Test
