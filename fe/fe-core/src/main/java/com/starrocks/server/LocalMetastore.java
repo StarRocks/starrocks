@@ -2733,7 +2733,8 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
         } finally {
             locker.unLockDatabase(db.getId(), LockType.WRITE);
         }
-        if (table != null && isForceDrop) {
+        // A temporary table is deleted on every drop, forced or not, as on the leader (Database#dropTemporaryTable).
+        if (table != null && (isForceDrop || table.isTemporaryTable())) {
             table.delete(db.getId(), true);
         }
     }
