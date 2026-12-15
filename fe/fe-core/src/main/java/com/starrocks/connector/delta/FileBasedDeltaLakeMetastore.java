@@ -212,10 +212,7 @@ public class FileBasedDeltaLakeMetastore extends DeltaLakeMetastore {
                 throw new DeltaLakeTableNotFoundException(dbName, tableName);
             }
             try (FileSystemScope scope = openFileSystem()) {
-                FileSystem fs = scope.fileSystem();
-                Path deltaLog = new Path(tablePath, DELTA_LOG_DIR);
-                FileStatus deltaLogStatus = getFileStatusOrNull(fs, deltaLog);
-                if (deltaLogStatus == null || !deltaLogStatus.isDirectory()) {
+                if (!isTableInDatabase(scope.fileSystem(), tablePath)) {
                     throw new DeltaLakeTableNotFoundException(dbName, tableName);
                 }
                 // The snapshot supplies the authoritative creation time and identity from Delta metadata.
@@ -233,7 +230,7 @@ public class FileBasedDeltaLakeMetastore extends DeltaLakeMetastore {
                 return false;
             }
             try (FileSystemScope scope = openFileSystem()) {
-                return isDeltaTable(scope.fileSystem(), tablePath);
+                return isTableInDatabase(scope.fileSystem(), tablePath);
             } catch (IOException e) {
                 throw new StarRocksConnectorException(String.format("Failed to check table %s.%s at %s: %s",
                         dbName, tableName, tablePath, e.getMessage()), e);
@@ -322,6 +319,14 @@ public class FileBasedDeltaLakeMetastore extends DeltaLakeMetastore {
                     LOG.warn("Failed to close file system {}", fileSystem.getUri(), e);
                 }
             }
+        }
+
+        /**
+         * Same rule as discovery: a table is a Delta table whose parent is not itself a Delta table, since a
+         * directory holding {@code _delta_log} is a table rather than a database.
+         */
+        private static boolean isTableInDatabase(FileSystem fs, Path tablePath) throws IOException {
+            return !isDeltaTable(fs, tablePath.getParent()) && isDeltaTable(fs, tablePath);
         }
 
         private static List<Path> listVisibleDirectories(FileSystem fs, Path dir) throws IOException {

@@ -416,6 +416,38 @@ public class FileBasedDeltaLakeMetastoreTest {
     }
 
     /**
+     * Each connector stands for one FE: its catalog-level cache is what that FE keeps between statements.
+     */
+    private DeltaLakeConnector newFileSystemConnector(String catalogName) {
+        return new DeltaLakeConnector(new ConnectorContext(catalogName, "deltalake", ImmutableMap.of(
+                "type", "deltalake", "hive.metastore.type", "filesystem",
+                DELTA_LAKE_CATALOG_WAREHOUSE, warehouse.toUri().toString())));
+    }
+
+    @Test
+    public void testTableShapedDirectoryIsNotADatabaseOnLookup() throws IOException {
+        // root_table is itself a Delta table, so its child is not a table, even though it has a Delta log.
+        writeDeltaTable(warehouse.resolve("root_table/t2"));
+        writeDeltaTable(warehouse.resolve("sales/t2"));
+        Assertions.assertFalse(metastore.tableExists("root_table", "t2"));
+        Assertions.assertThrows(DeltaLakeTableNotFoundException.class,
+                () -> metastore.getMetastoreTable("root_table", "t2"));
+        Assertions.assertTrue(metastore.tableExists("sales", "t2"));
+        Assertions.assertNotNull(metastore.getMetastoreTable("sales", "t2"));
+
+        DeltaLakeConnector connector = newFileSystemConnector("delta_fs");
+        try {
+            // Direct table resolution, as SQL uses without going through getDb.
+            Assertions.assertThrows(StarRocksConnectorException.class,
+                    () -> connector.getMetadata().getTable(null, "root_table", "t2"));
+            Assertions.assertFalse(connector.getMetadata().tableExists(null, "root_table", "t2"));
+            Assertions.assertNotNull(connector.getMetadata().getTable(null, "sales", "t2"));
+        } finally {
+            connector.shutdown();
+        }
+    }
+
+    /**
      * A local file system under its own scheme that counts the clients created and closed, and can fail lookups.
      */
     public static class CountingFileSystem extends RawLocalFileSystem {
