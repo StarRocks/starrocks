@@ -56,6 +56,28 @@ import com.starrocks.sql.optimizer.transformer.ExpressionMapping;
 import com.starrocks.sql.optimizer.transformer.SqlToScalarOperatorTranslator;
 import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.sql.spm.SPMFunctions;
+<<<<<<< HEAD
+=======
+import com.starrocks.thrift.TFunctionBinaryType;
+import com.starrocks.type.ArrayType;
+import com.starrocks.type.BooleanType;
+import com.starrocks.type.DateType;
+import com.starrocks.type.FileType;
+import com.starrocks.type.FloatType;
+import com.starrocks.type.GeoType;
+import com.starrocks.type.GeoTypeDescriptor;
+import com.starrocks.type.IntegerType;
+import com.starrocks.type.MapType;
+import com.starrocks.type.NullType;
+import com.starrocks.type.PrimitiveType;
+import com.starrocks.type.ScalarType;
+import com.starrocks.type.StringType;
+import com.starrocks.type.StructField;
+import com.starrocks.type.StructType;
+import com.starrocks.type.Type;
+import com.starrocks.type.VarbinaryType;
+import com.starrocks.type.VarcharType;
+>>>>>>> 32ca848 ([BugFix] Fix DISTINCT execution for split and multi-call aggregates (backport #86958) (#87092))
 
 import java.math.BigInteger;
 import java.util.ArrayList;
@@ -197,6 +219,23 @@ public class FunctionAnalyzer {
         }
     }
 
+    private static boolean containsMetricType(Type type) {
+        if (type.isOnlyMetricType()) {
+            return true;
+        }
+        if (type.isArrayType()) {
+            return containsMetricType(((ArrayType) type).getItemType());
+        }
+        if (type.isMapType()) {
+            MapType mapType = (MapType) type;
+            return containsMetricType(mapType.getKeyType()) || containsMetricType(mapType.getValueType());
+        }
+        if (type.isStructType()) {
+            return ((StructType) type).getFields().stream().anyMatch(field -> containsMetricType(field.getType()));
+        }
+        return false;
+    }
+
     private static void analyzeBuiltinAggFunction(FunctionCallExpr functionCallExpr) {
         FunctionName fnName = functionCallExpr.getFnName();
         FunctionParams fnParams = functionCallExpr.getParams();
@@ -211,7 +250,42 @@ public class FunctionAnalyzer {
                     functionCallExpr.getPos());
         }
 
+<<<<<<< HEAD
         if (fnName.getFunction().equals(FunctionSet.COUNT)) {
+=======
+        Type resultType = functionCallExpr.getType();
+        if (fnParams.getOrderByElemNum() > 0 && (resultType.isGeoType() || resultType.hasNestedGeoType())) {
+            throw new SemanticException("ORDER BY aggregation is not supported for geo results: " + resultType.toSql(),
+                    functionCallExpr.getPos());
+        }
+
+        if (fnParams.isDistinct()) {
+            if (fnName.equals(FunctionSet.ARRAY_AGG) &&
+                    functionCallExpr.getFn().getBinaryType() == TFunctionBinaryType.BUILTIN) {
+                Type valueType = functionCallExpr.getChild(0).getType();
+                // ARRAY_AGG retains its input type. Metric columns lack native DISTINCT equality and cannot
+                // be deduplicated through grouping. COUNT's bitmap/HLL rewrites remain valid.
+                if (containsMetricType(valueType)) {
+                    throw new SemanticException("DISTINCT ARRAY_AGG is not supported for " +
+                            valueType.toSql().toUpperCase(Locale.ROOT) + " type: " + ExprToSql.toSql(functionCallExpr),
+                            functionCallExpr.getPos());
+                }
+            }
+            for (Expr child : functionCallExpr.getChildren()) {
+                Type type = child.getType();
+                // PERCENTILE has no distinct rewrite and would reach the BE's binary distinct path;
+                // GEO has no equality/hash (and the multi-argument COUNT DISTINCT rewrite would look up
+                // a missing IF overload).
+                if (type.isPercentile() || type.isGeoType() || type.hasNestedGeoType()) {
+                    throw new SemanticException("DISTINCT aggregation is not supported for " +
+                            type.toSql().toUpperCase(Locale.ROOT) + " type: " + ExprToSql.toSql(functionCallExpr),
+                            functionCallExpr.getPos());
+                }
+            }
+        }
+
+        if (fnName.equals(FunctionSet.COUNT)) {
+>>>>>>> 32ca848 ([BugFix] Fix DISTINCT execution for split and multi-call aggregates (backport #86958) (#87092))
             // for multiple exprs count must be qualified with distinct
             if (functionCallExpr.getChildren().size() > 1 && !fnParams.isDistinct()) {
                 throw new SemanticException(

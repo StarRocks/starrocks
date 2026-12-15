@@ -123,6 +123,10 @@ public class AggregateFunction extends Function {
 
     private boolean isDistinct = false;
 
+    public boolean isDistinct() {
+        return isDistinct;
+    }
+
     public void setIsDistinct(boolean isDistinct) {
         this.isDistinct = isDistinct;
     }

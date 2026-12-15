@@ -315,6 +315,7 @@ public class FunctionCallExpr extends Expr {
         return fnParams.isDistinct();
     }
 
+<<<<<<< HEAD:fe/fe-core/src/main/java/com/starrocks/analysis/FunctionCallExpr.java
     @Override
     protected void toThrift(TExprNode msg) {
         // TODO: we never serialize this to thrift if it's an aggregate function
@@ -333,6 +334,14 @@ public class FunctionCallExpr extends Expr {
 
     public void setMergeAggFnHasNullableChild(boolean value) {
         this.mergeAggFnHasNullableChild = value;
+=======
+    /**
+     * SQL and EXPLAIN must retain DISTINCT after execution lowering moves it to the backend function flag.
+     * Keep this separate from isDistinct(), which describes the logical requirement used by the optimizer.
+     */
+    public boolean shouldPrintDistinct() {
+        return isDistinct() || (fn instanceof AggregateFunction aggregateFunction && aggregateFunction.isDistinct());
+>>>>>>> 32ca848 ([BugFix] Fix DISTINCT execution for split and multi-call aggregates (backport #86958) (#87092)):fe/fe-core/src/main/java/com/starrocks/sql/ast/expression/FunctionCallExpr.java
     }
 
     public boolean hasNullableChild() {

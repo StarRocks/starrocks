@@ -15,6 +15,7 @@
 package com.starrocks.sql.optimizer.rule.transformation;
 
 import com.google.common.collect.Lists;
+<<<<<<< HEAD
 import com.starrocks.analysis.FunctionName;
 import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionSet;
@@ -22,6 +23,9 @@ import com.starrocks.catalog.ScalarType;
 import com.starrocks.catalog.Type;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.DecimalV3FunctionAnalyzer;
+=======
+import com.starrocks.catalog.FunctionSet;
+>>>>>>> 32ca848 ([BugFix] Fix DISTINCT execution for split and multi-call aggregates (backport #86958) (#87092))
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.operator.AggType;
@@ -31,22 +35,25 @@ import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.rewrite.AggregateDistinctUtils;
 import com.starrocks.sql.optimizer.rewrite.ReplaceColumnRefRewriter;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriter;
 import com.starrocks.sql.optimizer.rewrite.scalar.ImplicitCastRule;
+<<<<<<< HEAD
 import com.starrocks.sql.optimizer.rewrite.scalar.ScalarOperatorRewriteRule;
+=======
+import com.starrocks.type.ScalarType;
+import com.starrocks.type.TypeFactory;
+>>>>>>> 32ca848 ([BugFix] Fix DISTINCT execution for split and multi-call aggregates (backport #86958) (#87092))
 
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-import static com.starrocks.catalog.Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF;
+import static com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriter.DEFAULT_TYPE_CAST_RULE;
 
 public class MultiDistinctByMultiFuncRewriter {
 
-    private static final List<ScalarOperatorRewriteRule> DEFAULT_TYPE_CAST_RULE = Lists.newArrayList(
-            new ImplicitCastRule()
-    );
     private final ScalarOperatorRewriter scalarRewriter = new ScalarOperatorRewriter();
 
     public List<OptExpression> transformImpl(OptExpression input, OptimizerContext context) {
@@ -56,6 +63,7 @@ public class MultiDistinctByMultiFuncRewriter {
         for (Map.Entry<ColumnRefOperator, CallOperator> aggregation : aggregationOperator.getAggregations()
                 .entrySet()) {
             CallOperator oldFunctionCall = aggregation.getValue();
+<<<<<<< HEAD
             if (oldFunctionCall.isDistinct()) {
                 CallOperator newAggOperator;
 
@@ -76,7 +84,14 @@ public class MultiDistinctByMultiFuncRewriter {
                 newAggMap.put(aggregation.getKey(), newAggOperator);
             } else {
                 newAggMap.put(aggregation.getKey(), aggregation.getValue());
+=======
+            CallOperator rewritten = AggregateDistinctUtils.rewriteMultiFunctionAggregate(oldFunctionCall);
+            if (rewritten != oldFunctionCall) {
+                rewritten = (CallOperator) scalarRewriter.rewrite(rewritten, DEFAULT_TYPE_CAST_RULE);
+                changed = true;
+>>>>>>> 32ca848 ([BugFix] Fix DISTINCT execution for split and multi-call aggregates (backport #86958) (#87092))
             }
+            newAggMap.put(aggregation.getKey(), rewritten);
         }
 
         /*
@@ -163,6 +178,7 @@ public class MultiDistinctByMultiFuncRewriter {
     }
 
     private CallOperator buildMultiCountDistinct(CallOperator oldFunctionCall) {
+<<<<<<< HEAD
         Function searchDesc = new Function(new FunctionName(FunctionSet.MULTI_DISTINCT_COUNT),
                 oldFunctionCall.getFunction().getArgs(), Type.INVALID, false);
         Function fn = GlobalStateMgr.getCurrentState().getFunction(searchDesc, IS_NONSTRICT_SUPERTYPE_OF);
@@ -181,15 +197,15 @@ public class MultiDistinctByMultiFuncRewriter {
         return (CallOperator) scalarRewriter.rewrite(
                 new CallOperator(FunctionSet.ARRAY_AGG_DISTINCT, fn.getReturnType(), oldFunctionCall.getChildren(),
                         fn),
+=======
+        return (CallOperator) scalarRewriter.rewrite(
+                AggregateDistinctUtils.buildMultiCountDistinct(oldFunctionCall),
+>>>>>>> 32ca848 ([BugFix] Fix DISTINCT execution for split and multi-call aggregates (backport #86958) (#87092))
                 DEFAULT_TYPE_CAST_RULE);
     }
 
     private CallOperator buildMultiSumDistinct(CallOperator oldFunctionCall) {
-        Function multiDistinctSum = DecimalV3FunctionAnalyzer.convertSumToMultiDistinctSum(
-                oldFunctionCall.getFunction(), oldFunctionCall.getChild(0).getType());
         return (CallOperator) scalarRewriter.rewrite(
-                new CallOperator(
-                        FunctionSet.MULTI_DISTINCT_SUM, multiDistinctSum.getReturnType(),
-                        oldFunctionCall.getChildren(), multiDistinctSum), DEFAULT_TYPE_CAST_RULE);
+                AggregateDistinctUtils.buildMultiSumDistinct(oldFunctionCall), DEFAULT_TYPE_CAST_RULE);
     }
 }

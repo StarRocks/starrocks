@@ -16,11 +16,14 @@ package com.starrocks.sql.optimizer.rule.transformation;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+<<<<<<< HEAD
 import com.starrocks.analysis.Expr;
 import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.Type;
 import com.starrocks.sql.analyzer.DecimalV3FunctionAnalyzer;
+=======
+>>>>>>> 32ca848 ([BugFix] Fix DISTINCT execution for split and multi-call aggregates (backport #86958) (#87092))
 import com.starrocks.sql.common.ErrorType;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.optimizer.OptExpression;
@@ -31,13 +34,12 @@ import com.starrocks.sql.optimizer.operator.Operator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalAggregationOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.rewrite.AggregateDistinctUtils;
 import com.starrocks.sql.optimizer.rule.RuleType;
 
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-
-import static com.starrocks.catalog.Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF;
 
 public class SplitTwoPhaseAggRule extends SplitAggregateRule {
 
@@ -87,11 +89,19 @@ public class SplitTwoPhaseAggRule extends SplitAggregateRule {
         for (Map.Entry<ColumnRefOperator, CallOperator> entry : aggOp.getAggregations().entrySet()) {
             CallOperator aggregation = entry.getValue();
             if (aggregation.isDistinct()) {
+<<<<<<< HEAD
                 CallOperator call = rewriteDistinctAggFn(aggregation);
+=======
+                CallOperator call = AggregateDistinctUtils.rewriteTwoPhaseAggregate(aggregation);
+                if (call == null) {
+                    return List.of();
+                }
+>>>>>>> 32ca848 ([BugFix] Fix DISTINCT execution for split and multi-call aggregates (backport #86958) (#87092))
                 newAggMap.put(entry.getKey(), call);
             }
         }
 
+        AggregationStages stages = prepareAggregationStages(newAggMap);
         long localAggLimit = Operator.DEFAULT_LIMIT;
         boolean isOnlyGroupBy = aggOp.getAggregations().isEmpty();
         if (isOnlyGroupBy && aggOp.getLimit() < context.getSessionVariable().cboPushDownDistinctLimit()) {
@@ -100,7 +110,7 @@ public class SplitTwoPhaseAggRule extends SplitAggregateRule {
 
         LogicalAggregationOperator local = new LogicalAggregationOperator.Builder().withOperator(aggOp)
                 .setType(AggType.LOCAL)
-                .setAggregations(createNormalAgg(AggType.LOCAL, newAggMap))
+                .setAggregations(stages.updateAggregations())
                 .setSplit()
                 .setPredicate(null)
                 .setLocalLimit(localAggLimit)
@@ -111,13 +121,14 @@ public class SplitTwoPhaseAggRule extends SplitAggregateRule {
 
         LogicalAggregationOperator global = new LogicalAggregationOperator.Builder().withOperator(aggOp)
                 .setType(AggType.GLOBAL)
-                .setAggregations(createNormalAgg(AggType.GLOBAL, newAggMap))
+                .setAggregations(stages.mergeAggregations())
                 .setSplit()
                 .build();
         OptExpression globalOptExpression = OptExpression.create(global, localOptExpression);
 
         return Lists.newArrayList(globalOptExpression);
     }
+<<<<<<< HEAD
 
     private CallOperator rewriteDistinctAggFn(CallOperator fnCall) {
         final String functionName = fnCall.getFnName();
@@ -149,4 +160,6 @@ public class SplitTwoPhaseAggRule extends SplitAggregateRule {
         throw new StarRocksPlannerException(ErrorType.INTERNAL_ERROR, "unsupported distinct agg functions: %s in two phase agg",
                 fnCall);
     }
+=======
+>>>>>>> 32ca848 ([BugFix] Fix DISTINCT execution for split and multi-call aggregates (backport #86958) (#87092))
 }

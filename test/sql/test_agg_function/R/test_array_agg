@@ -1818,7 +1818,11 @@ select array_agg(map(2,3)) from ss;
 -- !result
 select array_agg(distinct map(2,3)) from ss;
 -- result:
+<<<<<<< HEAD
 E: (1064, 'Unknown error')
+=======
+[{2:3}]
+>>>>>>> 32ca848 ([BugFix] Fix DISTINCT execution for split and multi-call aggregates (backport #86958) (#87092))
 -- !result
 select array_agg(null);
 -- result:

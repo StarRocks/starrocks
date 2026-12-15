@@ -15,11 +15,15 @@
 package com.starrocks.sql.optimizer.rule.transformation;
 
 import com.google.common.collect.Lists;
+<<<<<<< HEAD
 import com.starrocks.analysis.Expr;
 import com.starrocks.catalog.AggregateFunction;
 import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.sql.analyzer.DecimalV3FunctionAnalyzer;
+=======
+import com.starrocks.catalog.FunctionSet;
+>>>>>>> 32ca848 ([BugFix] Fix DISTINCT execution for split and multi-call aggregates (backport #86958) (#87092))
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.operator.OperatorType;
@@ -30,6 +34,7 @@ import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperatorVisitor;
+import com.starrocks.sql.optimizer.rewrite.AggregateDistinctUtils;
 import com.starrocks.sql.optimizer.rule.RuleType;
 
 import java.util.HashMap;
@@ -158,23 +163,31 @@ public class ArrayDistinctAfterAggRule extends TransformationRule {
         for (Map.Entry<ColumnRefOperator, CallOperator> entry : aggregate.getAggregations().entrySet()) {
             if (entry.getValue().getFnName().equals(FunctionSet.ARRAY_AGG) &&
                     checkAllUseOfArrayAggResultHasDistinct(entry.getKey(), project, aggregate)) {
+<<<<<<< HEAD
                 Function oldFn = entry.getValue().getFunction();
                 Function newFn = Expr.getBuiltinFunction(FunctionSet.ARRAY_AGG_DISTINCT, oldFn.getArgs(),
                         Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF);
                 if (newFn == null) {
+=======
+                CallOperator newCall = AggregateDistinctUtils.tryRewriteArrayAggDistinct(entry.getValue());
+                if (newCall == null) {
+>>>>>>> 32ca848 ([BugFix] Fix DISTINCT execution for split and multi-call aggregates (backport #86958) (#87092))
                     // array_agg_distinct not support this args.
                     replaceMap.put(entry.getKey(), entry.getValue());
                     continue;
                 }
+<<<<<<< HEAD
                 if (oldFn.getArgs()[0].isDecimalOfAnyVersion()) {
                     newFn = DecimalV3FunctionAnalyzer.rectifyAggregationFunction(
                             (AggregateFunction) newFn, oldFn.getArgs()[0], oldFn.getReturnType());
                 }
                 CallOperator newCall = new CallOperator(newFn.getFunctionName().getFunction(), newFn.getReturnType(),
                         entry.getValue().getArguments(), newFn);
+=======
+>>>>>>> 32ca848 ([BugFix] Fix DISTINCT execution for split and multi-call aggregates (backport #86958) (#87092))
                 ColumnRefOperator oldCol = entry.getKey();
                 ColumnRefOperator newCol = new ColumnRefOperator(
-                        oldCol.getId(), oldCol.getType(), newFn.functionName(), oldCol.isNullable());
+                        oldCol.getId(), oldCol.getType(), newCall.getFnName(), oldCol.isNullable());
                 replaceMap.put(newCol, newCall);
                 rewriteProject(oldCol, newCol, project);
                 if (newPredicate != null) {
