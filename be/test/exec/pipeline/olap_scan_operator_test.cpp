@@ -37,11 +37,8 @@
 #include "runtime/runtime_state.h"
 #include "storage/query/olap_fixed_morsel_queue.h"
 #include "storage/tablet_schema_helper.h"
-<<<<<<< HEAD
-=======
 #include "storage_primitive/vector_search_option.h"
 #include "testutil/column_test_helper.h"
->>>>>>> 88053de ([BugFix] Keep a row carrier when a scan outputs only the ANN distance (#86697))
 
 namespace starrocks::pipeline {
 
@@ -254,8 +251,6 @@ TEST_F(OlapScanOperatorTest, sample_counters_report_their_own_statistic) {
     scan_node.close(&_runtime_state);
 }
 
-<<<<<<< HEAD
-=======
 namespace {
 
 // Stands in for a storage reader: it returns the queued chunks, which carry only physical slots.
@@ -405,5 +400,4 @@ TEST_F(OlapScanOperatorTest, distance_only_output_keeps_a_row_carrier) {
     scan_node.close(&_runtime_state);
 }
 
->>>>>>> 88053de ([BugFix] Keep a row carrier when a scan outputs only the ANN distance (#86697))
 } // namespace starrocks::pipeline
