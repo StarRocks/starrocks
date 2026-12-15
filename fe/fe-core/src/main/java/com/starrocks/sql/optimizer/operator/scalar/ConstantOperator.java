@@ -510,13 +510,33 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
         } else if (t.isDecimalOfAnyVersion()) {
             return getDecimal().compareTo(o.getDecimal());
         } else if (t == PrimitiveType.CHAR || t == PrimitiveType.VARCHAR) {
-            return getVarchar().compareTo(o.getVarchar());
+            return compareCodePoints(getVarchar(), o.getVarchar());
         } else if (t == PrimitiveType.BINARY || t == PrimitiveType.VARBINARY) {
             // unsigned bytewise, a prefix first, as the BE compares the Slices
             return Arrays.compareUnsigned(getBinary(), o.getBinary());
         }
 
         return -1;
+    }
+
+    // Compare two strings by Unicode code point, which is the unsigned UTF-8 byte order the BE compares strings in.
+    // String.compareTo compares UTF-16 code units, which puts U+E000..U+FFFF after every supplementary character
+    // (stored as surrogates 0xD800..0xDFFF): it would order '，' (U+FF0C) after '😀' (U+1F600).
+    private static int compareCodePoints(String a, String b) {
+        int n = Math.min(a.length(), b.length());
+        for (int i = 0; i < n; i++) {
+            char x = a.charAt(i);
+            char y = b.charAt(i);
+            if (x != y) {
+                boolean surrogate = Character.isSurrogate(x);
+                if (surrogate != Character.isSurrogate(y)) {
+                    // a surrogate starts a code point above U+FFFF, so it sorts after any other character
+                    return surrogate ? 1 : -1;
+                }
+                return x - y;
+            }
+        }
+        return a.length() - b.length();
     }
 
     // Compare two IEEE-754 values the way the BE does at runtime. Double.compare orders -0.0
