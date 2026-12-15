@@ -386,10 +386,8 @@ public class PlanFragmentBuilder {
         execPlan.getFragments().add(exchangeFragment);
     }
 
-    // Consistency guard for one_tablet_opt_max_tablet_rows: when a single scanned tablet is too large the
-    // logical one-tablet optimization is disabled at its source (Utils.isSelectedSingleTabletTooLarge in
-    // LogicalProperty), so the physical single-tablet gather output must be disabled too. Otherwise a now
-    // two-phase (shuffled, multi-instance) aggregation could be wrongly pinned to a single-tablet gather.
+    // The physical gather must respect the logical scan's size gate. Otherwise a two-phase
+    // aggregation could be pinned to a single instance, or a small range could regain an exchange.
     private static boolean hasOversizedSingleTablet(ExecPlan execPlan) {
         if (execPlan.getConnectContext() == null) {
             return false;
@@ -400,9 +398,10 @@ public class PlanFragmentBuilder {
         }
         for (ScanNode scanNode : execPlan.getScanNodes()) {
             if (scanNode instanceof OlapScanNode olapScanNode) {
-                if (Utils.isSelectedSingleTabletTooLarge(olapScanNode.getDesc().getTable(),
-                        olapScanNode.getSelectedIndexMetaId(), olapScanNode.getSelectedPartitionIds(),
-                        olapScanNode.getScanTabletIds(), maxTabletRows)) {
+                if (olapScanNode.getSingleTabletRangeTooLarge().orElseGet(() ->
+                        Utils.isSelectedSingleTabletTooLarge(olapScanNode.getDesc().getTable(),
+                                olapScanNode.getSelectedIndexMetaId(), olapScanNode.getSelectedPartitionIds(),
+                                olapScanNode.getScanTabletIds(), maxTabletRows))) {
                     return true;
                 }
             }
@@ -1111,6 +1110,13 @@ public class PlanFragmentBuilder {
 
             OlapScanNode scanNode = new OlapScanNode(context.getNextNodeId(), tupleDescriptor, "OlapScanNode",
                     node.getSelectedIndexMetaId(), context.getConnectContext().getCurrentComputeResource());
+            // Use the same decision for aggregation and direct output, even if
+            // histogram loading finishes or predicates are rewritten after optimization.
+            if (referenceTable.isRangeDistribution() && node.getSelectedTabletId() != null
+                    && node.getSelectedTabletId().size() == 1
+                    && optExpr.getLogicalProperty() != null && optExpr.getLogicalProperty().oneTabletProperty() != null) {
+                scanNode.setSingleTabletRangeTooLarge(!optExpr.getLogicalProperty().oneTabletProperty().supportOneTabletOpt);
+            }
             scanNode.setParallelRangeScan(node.isParallelRangeScan());
             scanNode.setGroupedRangeScan(node.isGroupedRangeScan());
             scanNode.setOrderedPhysicalCUniqueIds(node.getOrderedPhysicalCUniqueIds());
