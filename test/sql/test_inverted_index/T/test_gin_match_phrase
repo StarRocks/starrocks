@@ -21,6 +21,7 @@ SELECT id FROM docs WHERE en MATCH_PHRASE 'quick brown' AND en MATCH 'fox' ORDER
 SELECT id FROM docs WHERE NOT (en MATCH_PHRASE 'quick brown') ORDER BY id;
 SELECT id FROM docs WHERE en MATCH_PHRASE 'quick fox' OR id = 6 ORDER BY id;
 SELECT id FROM docs WHERE en MATCH_PHRASE '!!' ORDER BY id;
+SELECT id FROM (SELECT id, en FROM docs UNION ALL SELECT id + 100, en FROM docs) u WHERE en MATCH_PHRASE 'quick brown' ORDER BY id;
 SELECT id FROM docs WHERE zh MATCH_PHRASE '数据库' ORDER BY id;
 SELECT id FROM docs WHERE zh MATCH_PHRASE '数据库 查询' ORDER BY id;
 SELECT id, zh MATCH_PHRASE '查询 数据' FROM docs ORDER BY id;
