@@ -15,11 +15,7 @@
 package com.starrocks.sql.optimizer.rule.transformation;
 
 import com.google.common.collect.Lists;
-import com.starrocks.catalog.AggregateFunction;
-import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionSet;
-import com.starrocks.sql.analyzer.DecimalV3FunctionAnalyzer;
-import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.operator.OperatorType;
@@ -30,6 +26,7 @@ import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperatorVisitor;
+import com.starrocks.sql.optimizer.rewrite.AggregateDistinctUtils;
 import com.starrocks.sql.optimizer.rule.RuleType;
 
 import java.util.HashMap;
@@ -158,36 +155,15 @@ public class ArrayDistinctAfterAggRule extends TransformationRule {
         for (Map.Entry<ColumnRefOperator, CallOperator> entry : aggregate.getAggregations().entrySet()) {
             if (entry.getValue().getFnName().equals(FunctionSet.ARRAY_AGG) &&
                     checkAllUseOfArrayAggResultHasDistinct(entry.getKey(), project, aggregate)) {
-                Function oldFn = entry.getValue().getFunction();
-                Function newFn = ExprUtils.getBuiltinFunction(FunctionSet.ARRAY_AGG_DISTINCT, oldFn.getArgs(),
-                        Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF);
-                if (newFn == null) {
+                CallOperator newCall = AggregateDistinctUtils.tryRewriteArrayAggDistinct(entry.getValue());
+                if (newCall == null) {
                     // array_agg_distinct not support this args.
                     replaceMap.put(entry.getKey(), entry.getValue());
                     continue;
                 }
-                if (oldFn.getArgs()[0].isDecimalOfAnyVersion()) {
-                    newFn = DecimalV3FunctionAnalyzer.rectifyAggregationFunction(
-                            (AggregateFunction) newFn, oldFn.getArgs()[0], oldFn.getReturnType());
-                }
-                // The lookup above accepts a match reached through an implicit cast, so a non-null
-                // result does not mean array_agg_distinct actually supports this argument. JSON is
-                // implicitly castable to BOOLEAN, and BOOLEAN is the first entry of NUMERIC_TYPES, so a
-                // JSON argument resolves to array_agg_distinct(BOOLEAN) -> ARRAY<BOOLEAN>. Rewriting to
-                // that would leave the aggregation returning ARRAY<BOOLEAN> while the column ref it
-                // replaces still carries ARRAY<JSON>, which the plan validator rejects. Keep
-                // array_distinct(array_agg(x)) instead: it answers correctly for these types.
-                // Checked after the decimal rectification above, which is what aligns the return type
-                // for decimals.
-                if (!newFn.getReturnType().matchesType(oldFn.getReturnType())) {
-                    replaceMap.put(entry.getKey(), entry.getValue());
-                    continue;
-                }
-                CallOperator newCall = new CallOperator(newFn.getFunctionName().getFunction(), newFn.getReturnType(),
-                        entry.getValue().getArguments(), newFn);
                 ColumnRefOperator oldCol = entry.getKey();
                 ColumnRefOperator newCol = new ColumnRefOperator(
-                        oldCol.getId(), oldCol.getType(), newFn.functionName(), oldCol.isNullable());
+                        oldCol.getId(), oldCol.getType(), newCall.getFnName(), oldCol.isNullable());
                 replaceMap.put(newCol, newCall);
                 rewriteProject(oldCol, newCol, project);
                 if (newPredicate != null) {

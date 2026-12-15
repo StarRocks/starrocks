@@ -295,6 +295,14 @@ public class FunctionCallExpr extends Expr {
         return fnParams.isDistinct();
     }
 
+    /**
+     * SQL and EXPLAIN must retain DISTINCT after execution lowering moves it to the backend function flag.
+     * Keep this separate from isDistinct(), which describes the logical requirement used by the optimizer.
+     */
+    public boolean shouldPrintDistinct() {
+        return isDistinct() || (fn instanceof AggregateFunction aggregateFunction && aggregateFunction.isDistinct());
+    }
+
     public boolean hasNullableChild() {
         if (this.isMergeAggFn) {
             return true;
