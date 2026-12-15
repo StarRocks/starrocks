@@ -57,6 +57,7 @@ import com.starrocks.sql.optimizer.dump.QueryDumpInfo;
 import com.starrocks.sql.optimizer.operator.AggType;
 import com.starrocks.sql.optimizer.operator.Operator;
 import com.starrocks.sql.optimizer.operator.Projection;
+import com.starrocks.sql.optimizer.operator.ScanOperatorPredicates;
 import com.starrocks.sql.optimizer.operator.UKFKConstraints;
 import com.starrocks.sql.optimizer.operator.logical.LogicalAggregationOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalEsScanOperator;
@@ -1149,6 +1150,88 @@ public class StatisticsCalculatorTest {
         ExpressionContext expressionContext = new ExpressionContext(groupExpression);
         new StatisticsCalculator(expressionContext, columnRefFactory, optimizerContext).estimatorStats();
         Assertions.assertEquals(50, expressionContext.getStatistics().getOutputRowCount(), 0.001);
+    }
+
+    @Test
+    public void testHiveMetadataCountsKeptPartitionsOnlyWhenExactlyApplied() {
+        // The metadata statistics of a pruned Hive scan count the partitions whose keys they are given. They are given
+        // the kept partitions only when those are exactly the partitions of the conjuncts reported as applied; a
+        // conjunct that narrowed them only in part leaves them no keys, so they decline and the predicate is estimated.
+        // They are requested with the statistics predicate, without the ranges derived only to prune.
+        Table hiveTable = connectContext.getGlobalStateMgr().getMetadataMgr()
+                .getTable(connectContext, "hive0", "partitioned_db", "lineitem_par");
+        Map<ColumnRefOperator, Column> refToColumn = Maps.newHashMap();
+        Map<Column, ColumnRefOperator> columnToRef = Maps.newHashMap();
+        ColumnRefOperator shipDate = null;
+        List<Column> columns = hiveTable.getColumns();
+        for (int i = 0; i < columns.size(); i++) {
+            ColumnRefOperator ref = new ColumnRefOperator(i, columns.get(i).getType(), columns.get(i).getName(), true);
+            refToColumn.put(ref, columns.get(i));
+            columnToRef.put(columns.get(i), ref);
+            if (columns.get(i).getName().equals("l_shipdate")) {
+                shipDate = ref;
+            }
+        }
+        List<PartitionKey> allKeys = List.of(new PartitionKey(), new PartitionKey(), new PartitionKey());
+        List<List<PartitionKey>> requestedKeys = new ArrayList<>();
+        List<ScalarOperator> requestedPredicates = new ArrayList<>();
+        ColumnRefOperator finalShipDate = shipDate;
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public Statistics getTableStatistics(OptimizerContext session, String catalogName, Table table,
+                                                 Map<ColumnRefOperator, Column> cols,
+                                                 List<PartitionKey> partitionKeys, ScalarOperator predicate) {
+                requestedKeys.add(partitionKeys);
+                requestedPredicates.add(predicate);
+                double lo = Utils.getLongFromDateTime(LocalDateTime.of(1998, 1, 1, 0, 0));
+                double hi = Utils.getLongFromDateTime(LocalDateTime.of(1998, 1, 10, 0, 0));
+                // no keys: the connector declines and the policy plans with the default statistics
+                Statistics.Builder builder = Statistics.builder()
+                        .setOutputRowCount(partitionKeys == null ? 3000 : 100 * partitionKeys.size())
+                        .setStatsSource(partitionKeys == null ? Statistics.StatsSource.NONE
+                                : Statistics.StatsSource.TABLE_METADATA);
+                cols.keySet().forEach(col -> builder.addColumnStatistic(col, col.equals(finalShipDate)
+                        ? new ColumnStatistic(lo, hi, 0.0, 4.0, 10) : ColumnStatistic.unknown()));
+                return builder.build();
+            }
+        };
+
+        ScalarOperator equality = new BinaryPredicateOperator(BinaryType.EQ, shipDate,
+                ConstantOperator.createDate(LocalDateTime.of(1998, 1, 2, 0, 0)));
+        ScalarOperator derived = new InPredicateOperator(false, shipDate,
+                ConstantOperator.createDate(LocalDateTime.of(1998, 1, 2, 0, 0)),
+                ConstantOperator.createDate(LocalDateTime.of(1998, 1, 3, 0, 0)));
+        derived.setFromPredicateRangeDerive(true);
+        ScalarOperator predicate = Utils.compoundAnd(equality, derived);
+        for (boolean exact : List.of(true, false)) {
+            LogicalHiveScanOperator scan = new LogicalHiveScanOperator(hiveTable, refToColumn, columnToRef, -1,
+                    predicate);
+            ScanOperatorPredicates predicates = scan.getScanOperatorPredicates();
+            for (int i = 0; i < allKeys.size(); i++) {
+                predicates.getIdToPartitionKey().put((long) i, allKeys.get(i));
+            }
+            predicates.getPartitionConjuncts().add(equality);
+            if (!exact) {
+                predicates.getNoEvalPartitionConjuncts().add(equality);
+                predicates.getInexactPruningPartitionConjuncts().add(equality);
+            }
+            predicates.setSelectedPartitionIds(List.of(1L));
+            GroupExpression groupExpression = new GroupExpression(scan, Lists.newArrayList());
+            groupExpression.setGroup(new Group(0));
+            ExpressionContext expressionContext = new ExpressionContext(groupExpression);
+            new StatisticsCalculator(expressionContext, columnRefFactory, optimizerContext).estimatorStats();
+            Assertions.assertEquals(equality, requestedPredicates.get(requestedPredicates.size() - 1));
+            List<PartitionKey> keys = requestedKeys.get(requestedKeys.size() - 1);
+            if (exact) {
+                // the kept partition's rows, with the equality applied
+                Assertions.assertEquals(1, keys.size());
+                Assertions.assertEquals(100, expressionContext.getStatistics().getOutputRowCount(), 0.001);
+            } else {
+                // no keys; the default rows, with the equality estimated
+                Assertions.assertNull(keys);
+                Assertions.assertEquals(300, expressionContext.getStatistics().getOutputRowCount(), 0.001);
+            }
+        }
     }
 
     private void estimateIcebergScan(Table icebergTable, Map<ColumnRefOperator, Column> refToColumn,

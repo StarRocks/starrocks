@@ -18,6 +18,7 @@ import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.common.tvr.TvrTableSnapshot;
+import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.OptimizerFactory;
@@ -230,6 +231,19 @@ public class HybridScanStatsPolicyTest {
             }
         };
         assertEquals(null, plain.fileMetadata(request(true)));
+    }
+
+    @Test
+    public void testMetadataWithoutStatisticsFallsBackToDefault() {
+        // no ANALYZE statistics and a connector that declines: the default statistics, applying nothing
+        FakeSources sources = new FakeSources(null);
+        sources.hasAnalyze = false;
+        ScanStatsResult result = new AnalyzeScanStatsPolicy().estimate(request(false), sources, false);
+        assertEquals(1, sources.metadataCalls);
+        assertEquals(StatisticsUtils.buildDefaultStatistics(Set.of(C1)).getOutputRowCount(),
+                result.scanStatistics().getOutputRowCount(), 0.001);
+        assertEquals(Statistics.StatsSource.NONE, result.scanStatistics().getStatsSource());
+        assertTrue(result.decisions().contains("no table metadata: default statistics"), result.decisions().toString());
     }
 
     @Test
