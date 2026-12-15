@@ -628,7 +628,6 @@ public class QueryOptimizer extends Optimizer {
 
         scheduler.rewriteIterative(tree, rootTaskContext, new MergeTwoProjectRule());
         scheduler.rewriteOnce(tree, rootTaskContext, RuleSet.ELIMINATE_OP_WITH_CONSTANT_RULES);
-        scheduler.rewriteOnce(tree, rootTaskContext, new PushDownPredicateRankingWindowRule());
 
         scheduler.rewriteOnce(tree, rootTaskContext, new ConvertToEqualForNullRule());
         scheduler.rewriteOnce(tree, rootTaskContext, RuleSet.PRUNE_COLUMNS_RULES);
@@ -639,6 +638,9 @@ public class QueryOptimizer extends Optimizer {
         deriveLogicalProperty(tree);
 
         tree = convertDistinctAggOverWindowToNullSafeEqualJoin(tree, rootTaskContext);
+
+        // Resolve DISTINCT windows over raw values before rank pre-aggregation replaces them with states.
+        scheduler.rewriteOnce(tree, rootTaskContext, new PushDownPredicateRankingWindowRule());
 
         scheduler.rewriteOnce(tree, rootTaskContext, new PushDownJoinOnExpressionToChildProject());
         scheduler.rewriteOnce(tree, rootTaskContext, new PushDownAsofJoinTemporalExpressionToChildProject());

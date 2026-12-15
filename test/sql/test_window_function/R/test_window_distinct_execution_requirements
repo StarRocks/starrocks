@@ -1,0 +1,108 @@
+-- name: test_window_distinct_execution_requirements
+SET enable_distinct_agg_over_window = true;
+SET enable_push_down_pre_agg_with_rank = true;
+SET enable_constant_execute_in_fe = false;
+SET pipeline_dop = 4;
+CREATE TABLE t (id INT NOT NULL, g INT, x INT) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 3 PROPERTIES ('replication_num'='1');
+INSERT INTO t VALUES (1,1,1),(2,1,2),(3,1,2),(4,1,NULL),(5,NULL,3),(6,NULL,3),(7,2,NULL),(8,2,NULL);
+[ORDER]SELECT g, array_sort(a) FROM (SELECT g, row_number() OVER (PARTITION BY g ORDER BY id) rn, array_agg(DISTINCT x) OVER (PARTITION BY g) a FROM t) q WHERE rn <= 1 ORDER BY g;
+-- result:
+None	[3]
+1	[null,1,2]
+2	[null]
+-- !result
+[ORDER]SELECT g, array_sort(a), c, s, CAST(av AS DECIMAL(8,2)), ordinary FROM (SELECT g, row_number() OVER (PARTITION BY g ORDER BY id) rn, array_agg(DISTINCT x) OVER (PARTITION BY g) a, count(DISTINCT x) OVER (PARTITION BY g) c, sum(DISTINCT x) OVER (PARTITION BY g) s, avg(DISTINCT x) OVER (PARTITION BY g) av, count(*) OVER (PARTITION BY g) ordinary FROM t) q WHERE rn <= 1 ORDER BY g;
+-- result:
+None	[3]	1	3	3.00	2
+1	[null,1,2]	2	3	1.50	4
+2	[null]	0	None	None	2
+-- !result
+SELECT array_sort(a), c, s, CAST(av AS DECIMAL(8,2)), ordinary FROM (SELECT g, row_number() OVER (PARTITION BY g ORDER BY id) rn, array_agg(DISTINCT x) OVER (PARTITION BY g) a, count(DISTINCT x) OVER (PARTITION BY g) c, sum(DISTINCT x) OVER (PARTITION BY g) s, avg(DISTINCT x) OVER (PARTITION BY g) av, count(*) OVER (PARTITION BY g) ordinary FROM t WHERE g = 1) q ORDER BY rn LIMIT 1;
+-- result:
+[null,1,2]	2	3	1.50	4
+-- !result
+[ORDER]SELECT g, array_sort(a) FROM (SELECT g, rank() OVER (PARTITION BY g ORDER BY id) rn, array_agg(DISTINCT x) OVER (PARTITION BY g) a FROM t) q WHERE rn <= 1 ORDER BY g;
+-- result:
+None	[3]
+1	[null,1,2]
+2	[null]
+-- !result
+[ORDER]SELECT g, array_sort(a), c, s, CAST(av AS DECIMAL(8,2)), ordinary FROM (SELECT g, rank() OVER (PARTITION BY g ORDER BY id) rn, array_agg(DISTINCT x) OVER (PARTITION BY g) a, count(DISTINCT x) OVER (PARTITION BY g) c, sum(DISTINCT x) OVER (PARTITION BY g) s, avg(DISTINCT x) OVER (PARTITION BY g) av, count(*) OVER (PARTITION BY g) ordinary FROM t) q WHERE rn <= 1 ORDER BY g;
+-- result:
+None	[3]	1	3	3.00	2
+1	[null,1,2]	2	3	1.50	4
+2	[null]	0	None	None	2
+-- !result
+SELECT array_sort(a), c, s, CAST(av AS DECIMAL(8,2)), ordinary FROM (SELECT g, rank() OVER (PARTITION BY g ORDER BY id) rn, array_agg(DISTINCT x) OVER (PARTITION BY g) a, count(DISTINCT x) OVER (PARTITION BY g) c, sum(DISTINCT x) OVER (PARTITION BY g) s, avg(DISTINCT x) OVER (PARTITION BY g) av, count(*) OVER (PARTITION BY g) ordinary FROM t WHERE g = 1) q ORDER BY rn LIMIT 1;
+-- result:
+[null,1,2]	2	3	1.50	4
+-- !result
+SELECT COUNT(*), MIN(c), MAX(c), MIN(array_length(a)) FROM (SELECT rank() OVER (PARTITION BY g ORDER BY x DESC) rn, count(DISTINCT x) OVER (PARTITION BY g) c, array_agg(DISTINCT x) OVER (PARTITION BY g) a FROM t WHERE g = 1) q WHERE rn <= 1;
+-- result:
+2	2	2	3
+-- !result
+WITH v AS (SELECT CAST(IF(x IS NULL,NULL,IF(x=1,'2026-01-01','2026-01-02')) AS DATE) d, CAST(IF(x IS NULL,NULL,IF(x=1,'2026-01-01 00:00:00','2026-01-02 00:00:00')) AS DATETIME) ts, [x] a, map(1,x) m, row(x) s, parse_json(CAST(x AS VARCHAR)) j FROM t WHERE g=1) SELECT DISTINCT array_length(array_agg(DISTINCT d) OVER()), array_length(array_agg(DISTINCT ts) OVER()), array_length(array_agg(DISTINCT a) OVER()), array_length(array_agg(DISTINCT m) OVER()), array_length(array_agg(DISTINCT s) OVER()), array_length(array_agg(DISTINCT j) OVER()) FROM v;
+-- result:
+3	3	3	3	3	3
+-- !result
+SELECT DISTINCT array_sort(array_agg(DISTINCT CAST(x AS DECIMAL(18,2))) OVER()), array_sort(array_agg(DISTINCT CAST(x AS VARCHAR(12))) OVER()) FROM t WHERE g=1;
+-- result:
+[null,1.00,2.00]	[null,"1","2"]
+-- !result
+SELECT DISTINCT array_sort(array_map(v -> hex(v), array_agg(DISTINCT unhex(IF(x IS NULL,NULL,IF(x=1,'01','02')))) OVER())) FROM t WHERE g=1;
+-- result:
+[null,"01","02"]
+-- !result
+SELECT DISTINCT array_length(array_agg(DISTINCT CAST('2026-01-01' AS DATE)) OVER()) FROM t;
+-- result:
+1
+-- !result
+SELECT DISTINCT array_agg(DISTINCT x ORDER BY x DESC) OVER() FROM t WHERE g=1;
+-- result:
+[2,1,null]
+-- !result
+[ORDER]SELECT id, array_sort(array_agg(DISTINCT x) OVER (PARTITION BY g ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW)) FROM t WHERE g=1 ORDER BY id;
+-- result:
+1	[1]
+2	[1,2]
+3	[2]
+4	[null,2]
+-- !result
+[ORDER]SELECT g, ordinary FROM (SELECT g, row_number() OVER (PARTITION BY g ORDER BY id) rn, count(*) OVER (PARTITION BY g) ordinary FROM t) q WHERE rn<=1 ORDER BY g;
+-- result:
+None	2
+1	4
+2	2
+-- !result
+[ORDER]WITH q AS (SELECT g, row_number() OVER (PARTITION BY g ORDER BY id) rn, array_agg(DISTINCT x) OVER (PARTITION BY g) a FROM t) SELECT l.g, array_sort(l.a), array_sort(r.a) FROM q l JOIN q r ON l.g <=> r.g WHERE l.rn=1 AND r.rn=1 ORDER BY l.g;
+-- result:
+None	[3]	[3]
+1	[null,1,2]	[null,1,2]
+2	[null]	[null]
+-- !result
+SELECT array_sort(a) FROM (SELECT g, row_number() OVER (PARTITION BY g ORDER BY id) rn, array_agg(DISTINCT x) OVER (PARTITION BY g) a FROM t WHERE g=1) q ORDER BY rn LIMIT 1;
+-- result:
+[null,1,2]
+-- !result
+SELECT array_sort(a) FROM (SELECT g, rank() OVER (PARTITION BY g ORDER BY id) rn, array_agg(DISTINCT x) OVER (PARTITION BY g) a FROM t WHERE g=1) q ORDER BY rn LIMIT 1;
+-- result:
+[null,1,2]
+-- !result
+[ORDER]SELECT g, rn, c, s, y FROM (SELECT g, rn, c, s, x+1 y FROM (SELECT g, x, row_number() OVER (PARTITION BY g ORDER BY id) rn, count(x) OVER (PARTITION BY g) c, sum(x) OVER (PARTITION BY g) s FROM t) q) p WHERE rn<=2 ORDER BY g, rn;
+-- result:
+None	1	2	6	4
+None	2	2	6	4
+1	1	3	5	2
+1	2	3	5	3
+2	1	0	None	None
+2	2	0	None	None
+-- !result
+
+CLEANUP {
+DROP TABLE IF EXISTS t;
+SET enable_distinct_agg_over_window = true;
+SET enable_push_down_pre_agg_with_rank = true;
+SET enable_plan_validation = true;
+SET enable_constant_execute_in_fe = true;
+SET pipeline_dop = 0;
+} END CLEANUP

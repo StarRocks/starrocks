@@ -134,7 +134,6 @@ import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.service.FrontendOptions;
 import com.starrocks.sql.analyzer.AnalyzerUtils;
-import com.starrocks.sql.analyzer.DecimalV3FunctionAnalyzer;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.AssertNumRowsElement;
 import com.starrocks.sql.ast.BrokerDesc;
@@ -272,7 +271,6 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
-import static com.starrocks.catalog.Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF;
 import static com.starrocks.sql.common.ErrorType.INTERNAL_ERROR;
 import static com.starrocks.sql.common.UnsupportedException.unsupportedException;
 import static com.starrocks.sql.optimizer.operator.scalar.ScalarOperator.isColumnEqualConstant;
@@ -3991,23 +3989,6 @@ public class PlanFragmentBuilder {
                 FunctionCallExpr call = (FunctionCallExpr) analyticFunction;
                 if (node.isInputIsBinary()) {
                     call.setMergeAggFn();
-                }
-
-                // Only boolean/numeric/string type can be optimized via array_agg_distinct
-                if (call.isDistinct() && call.getFunctionName().equals(FunctionSet.ARRAY_AGG) &&
-                        call.getFnParams().exprs().size() == 1 && (
-                        call.getFn().getArgs()[0].isNumericType() || call.getFn().getArgs()[0].isStringType() ||
-                                call.getFn().getArgs()[0].isBoolean())) {
-                    FunctionCallExpr newCall = new FunctionCallExpr(FunctionSet.ARRAY_AGG_DISTINCT, call.getParams());
-                    AggregateFunction fn =
-                            (AggregateFunction) ExprUtils.getBuiltinFunction(FunctionSet.ARRAY_AGG_DISTINCT,
-                                    call.getFn().getArgs(), IS_NONSTRICT_SUPERTYPE_OF);
-                    fn = DecimalV3FunctionAnalyzer.rectifyAggregationFunction(
-                            fn, call.getFn().getArgs()[0], call.getFn().getReturnType());
-                    newCall.setFn(fn);
-                    newCall.getParams().setIsDistinct(false);
-                    newCall.setType(call.getType());
-                    analyticFunction = newCall;
                 }
 
                 analyticFnCalls.add(analyticFunction);

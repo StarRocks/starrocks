@@ -64,6 +64,124 @@ public class DistinctAggregationOverWindowTest extends PlanTestBase {
     }
 
     @Test
+    public void testOrderedRangeDistinctFrameCoverage() throws Exception {
+        int originalOption = connectContext.getSessionVariable().getOptimizeDistinctAggOverFramedWindow();
+        try {
+            for (int option : new int[] {-1, 0, 1}) {
+                connectContext.getSessionVariable().setOptimizeDistinctAggOverFramedWindow(option);
+                for (String frame : new String[] {"", " range between unbounded preceding and current row",
+                        " range between unbounded preceding and unbounded following"}) {
+                    String window = " over(partition by v1 order by v2" + frame + ")";
+                    String sql = "select count(distinct v3)" + window + ", sum(distinct v3)" + window +
+                            ", avg(distinct v3)" + window + " from t0";
+                    String plan = getFragmentPlan(sql);
+                    assertContains(plan, "fused_multi_distinct_count_sum_avg", "order by:",
+                            "window: RANGE BETWEEN UNBOUNDED PRECEDING AND " +
+                                    (frame.endsWith("following") ? "UNBOUNDED FOLLOWING" : "CURRENT ROW"));
+                    if (option == 1) {
+                        assertContains(plan, "HASH JOIN", "<=>");
+                    }
+                }
+            }
+        } finally {
+            connectContext.getSessionVariable().setOptimizeDistinctAggOverFramedWindow(originalOption);
+        }
+    }
+
+    @Test
+    public void testMixedFunctionsOverUnboundedOrderedRange() throws Exception {
+        int originalOption = connectContext.getSessionVariable().getOptimizeDistinctAggOverFramedWindow();
+        try {
+            String window = " over(partition by v1 order by v2" +
+                    " range between unbounded preceding and unbounded following)";
+            for (int option : new int[] {-1, 1}) {
+                connectContext.getSessionVariable().setOptimizeDistinctAggOverFramedWindow(option);
+                String plan = getFragmentPlan("select count(distinct v3)" + window +
+                        ", array_agg(distinct v3 order by v3 desc)" + window + ", count(v3)" + window +
+                        ", first_value(v3)" + window + ", last_value(v3)" + window + " from t0");
+                assertContains(plan, "fused_multi_distinct_count", "array_agg(DISTINCT", "count(",
+                        "first_value(", "last_value(",
+                        "window: RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING");
+            }
+        } finally {
+            connectContext.getSessionVariable().setOptimizeDistinctAggOverFramedWindow(originalOption);
+        }
+    }
+
+    @Test
+    public void testNonDistinctUnboundedOrderedRange() throws Exception {
+        int originalOption = connectContext.getSessionVariable().getOptimizeDistinctAggOverFramedWindow();
+        try {
+            String window = " over(partition by v1 order by v2" +
+                    " range between unbounded preceding and unbounded following)";
+            for (int option : new int[] {-1, 0, 1}) {
+                connectContext.getSessionVariable().setOptimizeDistinctAggOverFramedWindow(option);
+                String plan = getFragmentPlan("select count(v3)" + window + ", sum(v3)" + window +
+                        ", first_value(v3)" + window + ", last_value(v3)" + window + " from t0");
+                assertContains(plan, "count(", "sum(", "first_value(", "last_value(", "order by:",
+                        "window: RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING");
+                Assertions.assertFalse(plan.contains("fused_multi_distinct"));
+                Assertions.assertFalse(plan.contains("JOIN"));
+            }
+        } finally {
+            connectContext.getSessionVariable().setOptimizeDistinctAggOverFramedWindow(originalOption);
+        }
+    }
+
+    @Test
+    public void testOrderedRangeOverlappingGroupingColumns() throws Exception {
+        int originalOption = connectContext.getSessionVariable().getOptimizeDistinctAggOverFramedWindow();
+        try {
+            for (int option : new int[] {-1, 0, 1}) {
+                connectContext.getSessionVariable().setOptimizeDistinctAggOverFramedWindow(option);
+                for (String keys : new String[] {"order by v3", "partition by v1 order by v1, v3",
+                        "partition by v3 order by v2", "partition by v1, v3 order by v2"}) {
+                    for (String frame : new String[] {"", " range between 1 preceding and current row",
+                            " range between unbounded preceding and unbounded following"}) {
+                        // A RANGE offset requires exactly one ORDER BY expression.
+                        if (keys.equals("partition by v1 order by v1, v3") && frame.contains("1 preceding")) {
+                            continue;
+                        }
+                        String window = " over(" + keys + frame + ")";
+                        String plan = getFragmentPlan("select count(distinct v3)" + window +
+                                ", sum(distinct v3)" + window + " from t0");
+                        assertContains(plan, "fused_multi_distinct_count_sum");
+                        if (option == 1) {
+                            assertContains(plan, "JOIN");
+                        }
+                    }
+                }
+            }
+        } finally {
+            connectContext.getSessionVariable().setOptimizeDistinctAggOverFramedWindow(originalOption);
+        }
+    }
+
+    @Test
+    public void testOrderedRangePreservesMultipleDistinctResults() throws Exception {
+        int originalOption = connectContext.getSessionVariable().getOptimizeDistinctAggOverFramedWindow();
+        try {
+            for (int option : new int[] {-1, 0, 1}) {
+                connectContext.getSessionVariable().setOptimizeDistinctAggOverFramedWindow(option);
+                for (String frame : new String[] {"", " range between 1 preceding and current row",
+                        " range between unbounded preceding and unbounded following"}) {
+                    String window = " over(order by v2" + frame + ")";
+                    String plan = getFragmentPlan("select c1, c3, s3, ordinary from (select " +
+                            "count(distinct v1)" + window + " c1, count(distinct v3)" + window +
+                            " c3, sum(distinct v3)" + window + " s3, count(*)" + window +
+                            " ordinary from t0) q");
+                    assertContains(plan, "fused_multi_distinct_count", "fused_multi_distinct_count_sum", "count()");
+                    if (option == 1) {
+                        assertContains(plan, "JOIN");
+                    }
+                }
+            }
+        } finally {
+            connectContext.getSessionVariable().setOptimizeDistinctAggOverFramedWindow(originalOption);
+        }
+    }
+
+    @Test
     public void testCountDistinctWithPartition() throws Exception {
 
         String sql = "select v1,v2,v3,\n" +
