@@ -27,17 +27,32 @@ import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.sql.ast.spm.CreateBaselinePlanStmt;
 import com.starrocks.sql.ast.spm.ShowBaselinePlanStmt;
 import com.starrocks.sql.common.UnsupportedException;
+import com.starrocks.sql.optimizer.OptExpression;
+import com.starrocks.sql.optimizer.OptimizerContext;
+import com.starrocks.sql.optimizer.OptimizerFactory;
+import com.starrocks.sql.optimizer.OptimizerOptions;
+import com.starrocks.sql.optimizer.SPMOptimizer;
+import com.starrocks.sql.optimizer.Utils;
+import com.starrocks.sql.optimizer.base.ColumnRefFactory;
+import com.starrocks.sql.optimizer.base.ColumnRefSet;
+import com.starrocks.sql.optimizer.base.PhysicalPropertySet;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalHashAggregateOperator;
+import com.starrocks.sql.optimizer.transformer.LogicalPlan;
+import com.starrocks.sql.optimizer.transformer.RelationTransformer;
+import com.starrocks.sql.optimizer.transformer.TransformerContext;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.sql.plan.PlanTestBase;
 import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.statistic.StatsConstants;
 import com.starrocks.utframe.AIProviderTestUtil;
+import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import java.util.ArrayList;
 import java.util.List;
 
 public class SPMPlanBindTest extends PlanTestBase {
@@ -368,6 +383,51 @@ public class SPMPlanBindTest extends PlanTestBase {
         SPMPlanBuilder generator = new SPMPlanBuilder(connectContext, stmt);
         generator.analyze();
         Assertions.assertThrows(SemanticException.class, generator::parameterizedStmt);
+    }
+
+    @Test
+    public void testSPMOptimizationRetainsPendingDistinct() throws Exception {
+        try {
+            connectContext.getSessionVariable().setNewPlanerAggStage(1);
+            for (String aggregate : List.of("group_concat(distinct 'a')",
+                    "array_agg(distinct cast(1 as decimal(18,2)))")) {
+                QueryStatement statement = (QueryStatement) UtFrameUtils.parseStmtWithNewParser(
+                        "select " + aggregate + " from t0", connectContext);
+                ColumnRefFactory factory = new ColumnRefFactory();
+                LogicalPlan logical = new RelationTransformer(new TransformerContext(factory, connectContext, null))
+                        .transformWithSelectLimit(statement.getQueryRelation());
+                OptimizerContext context = OptimizerFactory.initContext(connectContext, factory);
+                context.setOptimizerOptions(new OptimizerOptions(OptimizerOptions.OptimizerStrategy.BASELINE_PLAN));
+                var optimizer = OptimizerFactory.create(context);
+                Assertions.assertInstanceOf(SPMOptimizer.class, optimizer);
+                OptExpression physical = optimizer.optimize(logical.getRoot(), new PhysicalPropertySet(),
+                        new ColumnRefSet(logical.getOutputColumn()));
+                List<PhysicalHashAggregateOperator> aggregates = new ArrayList<>();
+                Utils.extractOperator(physical, aggregates, op -> op instanceof PhysicalHashAggregateOperator);
+                Assertions.assertFalse(aggregates.isEmpty());
+                Assertions.assertTrue(aggregates.stream().flatMap(agg -> agg.getAggregations().values().stream())
+                        .anyMatch(call -> call.isDistinct()));
+            }
+        } finally {
+            connectContext.getSessionVariable().setNewPlanerAggStage(0);
+        }
+    }
+
+    @Test
+    public void testDistinctStateFunctionsSurviveBaselineReparse() throws Exception {
+        try {
+            connectContext.getSessionVariable().setNewPlanerAggStage(2);
+            for (String function : List.of("count", "sum")) {
+                SPMPlanBuilder builder = new SPMPlanBuilder(connectContext,
+                        createBaselinePlanStmt("select " + function + "(distinct v1) from t0"));
+                builder.execute();
+                String savedSql = builder.getPlanStmtSQL();
+                assertContains(savedSql.toLowerCase(), "multi_distinct_" + function + "(");
+                assertContains(getFragmentPlan(savedSql), "multi_distinct_" + function + "(");
+            }
+        } finally {
+            connectContext.getSessionVariable().setNewPlanerAggStage(0);
+        }
     }
 
     @Test

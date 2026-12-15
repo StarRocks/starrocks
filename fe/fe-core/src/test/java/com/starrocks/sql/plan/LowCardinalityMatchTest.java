@@ -46,7 +46,6 @@ public class LowCardinalityMatchTest extends PlanTestBase {
                 "SELECT ts, max(body) FROM match_log GROUP BY ts");
         FeConstants.USE_MOCK_DICT_MANAGER = true;
         connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
     }
 
     @AfterAll

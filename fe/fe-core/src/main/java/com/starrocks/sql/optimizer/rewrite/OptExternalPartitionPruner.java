@@ -573,6 +573,9 @@ public class OptExternalPartitionPruner {
             scanOperatorPredicates.getNoEvalPartitionConjuncts().addAll(partitionPruner.getNoEvalConjuncts());
             scanOperatorPredicates.getFullyAppliedPartitionConjuncts()
                     .addAll(partitionPruner.getFullyAppliedExpressionConjuncts());
+            scanOperatorPredicates.getInexactPruningPartitionConjuncts()
+                    .addAll(partitionPruner.getInexactPruningConjuncts());
+            scanOperatorPredicates.setPartitionsKeptByExactConjuncts(partitionPruner.isKeptByExactConjuncts());
         } else if (table instanceof PaimonTable) {
             List<String> fieldNames = operator.getColRefToColumnMetaMap().keySet().stream()
                     .map(ColumnRefOperator::getName)

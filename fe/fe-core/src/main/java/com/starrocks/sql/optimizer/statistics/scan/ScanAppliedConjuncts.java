@@ -50,8 +50,8 @@ import java.util.function.Predicate;
  *       the ones the row count includes as an estimate ({@link Statistics#getEstimatedConjuncts()}), whose
  *       selectivity is in the row count all the same. A source reports only a conjunct it counted with whole: one it
  *       used only in part (an OR missing a branch, an AND missing a side) or only to skip files by their min/max is
- *       not in its row count. The metadata statistics of a Hive or Hudi scan report through {@link #prunedPartitions};
- *       </li>
+ *       not in its row count. The metadata statistics of a Hive or Hudi scan report through {@link #prunedPartitions},
+ *       and count every partition when the partitions the scan keeps are not exactly those of what they accept;</li>
  *   <li>an OLAP list-partitioned table: the row count is the sum of the selected partitions, so every prunable
  *       partition conjunct;</li>
  *   <li>anything else (ANALYZE whole-table or default statistics, a source that does not report): none.</li>
@@ -95,18 +95,29 @@ public final class ScanAppliedConjuncts {
     }
 
     /**
-     * The conjuncts of {@code predicate} that the metadata statistics of a Hive or Hudi scan include: those statistics
-     * count the rows of the partitions the scan keeps, when they are given those partitions' keys. A partition
-     * conjunct the pruner evaluated on the partition values is then in the row count:
+     * The conjuncts of {@code predicate} that the metadata statistics of a Hive or Hudi scan accept when they count the
+     * rows of the partitions the scan keeps, or null when those partitions are not exactly the ones the accepted
+     * conjuncts keep: the statistics must then count every partition and accept none.
+     * <p>
+     * The pruner evaluates the partition conjuncts on the partition values. A conjunct it applied exactly keeps exactly
+     * the partitions whose rows satisfy it, so it is accepted:
      * <ul>
-     *   <li>a column-op-constant comparison on a partition column, unless the pruner could not evaluate it
-     *       (noEvalPartitionConjuncts);</li>
+     *   <li>a conjunct the pruner evaluated without leaving any part of it undecided (not in noEvalPartitionConjuncts,
+     *       nor an inexact one, see below): a comparison, IN, IS NULL on a partition column, or an AND / OR of them;</li>
      *   <li>a partition expression conjunct the pruner applied exactly (fullyAppliedPartitionConjuncts, e.g.
      *       {@code p * 2 IN (2, 4)}): the backend still evaluates it, but the kept partitions hold exactly its rows;
      *       </li>
-     *   <li>a function conjunct whose preimage the pruner applied exactly ({@link #appliedThroughPreimage}).</li>
+     *   <li>a function conjunct whose preimage the pruner applied exactly ({@link #appliedThroughPreimage});</li>
+     *   <li>the function conjuncts a preimage comes from together ({@code year(p) = 2024 AND month(p) = 3}), as a
+     *       group, when the pruner applied every piece of that preimage exactly.</li>
      * </ul>
-     * Empty when the scan was not partition-pruned: the statistics then count every partition.
+     * The kept partitions are those of the accepted conjuncts only when no other conjunct narrowed them: every
+     * conjunct the pruner applied exactly must be accepted (a piece of a preimage whose other piece it could not
+     * evaluate, or a conjunct the pruner deduced, is not), and one it applied only in part
+     * (inexactPruningPartitionConjuncts, e.g. an OR with a branch it could not evaluate) or a range the optimizer
+     * derived only to prune (never accepted, as it is not in the statistics predicate) must have removed no partition
+     * the exact ones keep (partitionsKeptByExactConjuncts). Empty when the scan was not partition-pruned: the statistics then
+     * count every partition.
      */
     public static List<ScalarOperator> prunedPartitions(LogicalScanOperator scan, ScalarOperator predicate) {
         if (predicate == null || !hasPreimagePieces(scan)) {
@@ -124,16 +135,51 @@ public final class ScanAppliedConjuncts {
         List<ScalarOperator> partitionConjuncts = predicates.getPartitionConjuncts();
         List<ScalarOperator> noEvalConjuncts = predicates.getNoEvalPartitionConjuncts();
         List<ScalarOperator> fullyApplied = predicates.getFullyAppliedPartitionConjuncts();
+        List<ScalarOperator> inexact = predicates.getInexactPruningPartitionConjuncts();
         Predicate<ScalarOperator> applied = conjunct -> partitionConjuncts.contains(conjunct)
+                && !inexact.contains(conjunct)
                 && (!noEvalConjuncts.contains(conjunct) || fullyApplied.contains(conjunct));
-        Set<String> partitionColumns = partitionColumnNames(scan);
-        return Utils.extractConjuncts(predicate).stream()
-                .filter(conjunct -> (fullyApplied.contains(conjunct)
-                        || ListPartitionPruner.canPruneWithConjunct(conjunct)
-                        && isPartitionColumn(conjunct.getChild(0), partitionColumns))
-                        && applied.test(conjunct)
-                        || appliedThroughPreimage(scan, conjunct, applied))
+        // a range derived only to prune is not in the statistics predicate (ScanStatisticsPredicates#estimated)
+        List<ScalarOperator> conjuncts = Utils.extractConjuncts(predicate).stream()
+                .filter(conjunct -> !conjunct.isFromPredicateRangeDerive())
                 .toList();
+        Set<ScalarOperator> acceptedSet = new HashSet<>();
+        Set<ScalarOperator> covered = new HashSet<>();
+        for (ScalarOperator conjunct : conjuncts) {
+            if (applied.test(conjunct) || appliedThroughPreimage(scan, conjunct, applied)) {
+                acceptedSet.add(conjunct);
+                covered.add(conjunct);
+                covered.addAll(preimagePieces(scan, conjunct));
+            }
+        }
+        // The conjuncts a preimage comes from together (year(p) = 2024 and month(p) = 3 give the March range) are
+        // accepted as a group when the pruner applied every piece of it exactly: the kept partitions are those of their
+        // conjunction. Accepting one of them alone would count the March partitions for year(p) = 2024.
+        for (ExternalScanPredicates.JointPreimage joint : jointPreimagePieces(scan, conjuncts)) {
+            if (conjuncts.containsAll(joint.inputs()) && joint.pieces().stream().allMatch(applied)) {
+                for (ScalarOperator input : joint.inputs()) {
+                    acceptedSet.add(input);
+                    covered.add(input);
+                    covered.addAll(preimagePieces(scan, input));
+                }
+                covered.addAll(joint.pieces());
+            }
+        }
+        List<ScalarOperator> accepted = conjuncts.stream().filter(acceptedSet::contains).toList();
+        // An exact conjunct must be accepted (or a piece of an accepted one's preimage). Another conjunct (an inexact
+        // one, or a range derived only to prune) blocks the kept partitions only if it removed some the exact ones keep.
+        boolean keptByExact = predicates.isPartitionsKeptByExactConjuncts();
+        boolean keptByAcceptedOnly = partitionConjuncts.stream().allMatch(conjunct -> {
+            if (covered.contains(conjunct)) {
+                // accepted, or a piece of an accepted preimage: the kept partitions are within it
+                return true;
+            }
+            if (applied.test(conjunct) && !conjunct.isFromPredicateRangeDerive()) {
+                return false;
+            }
+            return keptByExact || (!inexact.contains(conjunct) && !applied.test(conjunct));
+        });
+        return keptByAcceptedOnly ? accepted : null;
     }
 
     // A function conjunct of a Hive or Hudi scan (e.g. date_trunc('month', p) IN (...)) whose preimage the pruner
@@ -158,13 +204,7 @@ public final class ScanAppliedConjuncts {
             return List.of();
         }
         LogicalScanOperator scan = (LogicalScanOperator) operator;
-        Set<ColumnRefOperator> partitionColumns = new HashSet<>();
-        for (Column column : scan.getTable().getPartitionColumns()) {
-            ColumnRefOperator ref = scan.getColumnReference(column);
-            if (ref != null) {
-                partitionColumns.add(ref);
-            }
-        }
+        Set<ColumnRefOperator> partitionColumns = partitionColumnRefs(scan);
         if (partitionColumns.isEmpty()) {
             return List.of();
         }
@@ -174,6 +214,38 @@ public final class ScanAppliedConjuncts {
         // only preimages on partition columns prune partitions; one on a data column leaves the conjunct estimated
         return pieces.stream().allMatch(piece -> partitionColumns.containsAll(Utils.extractColumnRef(piece)))
                 ? pieces : List.of();
+    }
+
+    // The partition-pruning preimages of a Hive or Hudi scan that come from several of `conjuncts` together, with the
+    // conjuncts they come from, as the pruner classified them with the scan's conjuncts; only those on partition
+    // columns, which prune partitions.
+    static List<ExternalScanPredicates.JointPreimage> jointPreimagePieces(Operator operator,
+                                                                          List<ScalarOperator> conjuncts) {
+        if (!hasPreimagePieces(operator)) {
+            return List.of();
+        }
+        LogicalScanOperator scan = (LogicalScanOperator) operator;
+        Set<ColumnRefOperator> partitionColumns = partitionColumnRefs(scan);
+        if (partitionColumns.isEmpty()) {
+            return List.of();
+        }
+        return ExternalScanPredicates.jointForPartitionPruning(ExternalScanPredicates.Connector.HIVE, conjuncts,
+                        ExternalScanPredicates.scanTemporalColumns(scan.getColRefToColumnMetaMap()), partitionColumns)
+                .stream()
+                .filter(joint -> joint.pieces().stream()
+                        .allMatch(piece -> partitionColumns.containsAll(Utils.extractColumnRef(piece))))
+                .toList();
+    }
+
+    private static Set<ColumnRefOperator> partitionColumnRefs(LogicalScanOperator scan) {
+        Set<ColumnRefOperator> partitionColumns = new HashSet<>();
+        for (Column column : scan.getTable().getPartitionColumns()) {
+            ColumnRefOperator ref = scan.getColumnReference(column);
+            if (ref != null) {
+                partitionColumns.add(ref);
+            }
+        }
+        return partitionColumns;
     }
 
     // Whether operator is a scan whose conjuncts may be applied through their preimages: a Hive or Hudi logical scan.

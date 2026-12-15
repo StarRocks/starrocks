@@ -58,6 +58,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -237,6 +238,107 @@ public class ListPartitionPrunerTest {
         ListPartitionPruner plainPruner = uncastablePruner(plain);
         Assertions.assertEquals(List.of(3L), plainPruner.prune());
         Assertions.assertTrue(plainPruner.getNoEvalConjuncts().isEmpty());
+    }
+
+    @Test
+    public void testInexactPruningConjuncts() throws AnalysisException {
+        // A conjunct that narrows the partitions but keeps some it could not decide is recorded as inexact: the kept
+        // partitions hold a superset of its rows, so statistics counting them do not hold its row count.
+        stringColumn = new ColumnRefOperator(3, VarcharType.VARCHAR, "s", true);
+        CastOperator castToInt = new CastOperator(IntegerType.INT, stringColumn);
+        ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, castToInt, ConstantOperator.createInt(1));
+        ScalarOperator plain = new BinaryPredicateOperator(BinaryType.EQ, stringColumn,
+                ConstantOperator.createVarchar("3"));
+        ScalarOperator or = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR, eq, plain);
+        for (ScalarOperator conjunct : List.of(eq, or)) {
+            ListPartitionPruner pruner = uncastablePruner(conjunct);
+            pruner.prune();
+            Assertions.assertEquals(List.of(conjunct), pruner.getInexactPruningConjuncts(), conjunct.toString());
+        }
+
+        // an OR of two exact branches is exact
+        ScalarOperator exactOr = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR, plain,
+                new BinaryPredicateOperator(BinaryType.EQ, stringColumn, ConstantOperator.createVarchar("1")));
+        ListPartitionPruner exactPruner = uncastablePruner(exactOr);
+        Assertions.assertEquals(Set.of(2L, 3L), new HashSet<>(exactPruner.prune()));
+        Assertions.assertTrue(exactPruner.getNoEvalConjuncts().isEmpty());
+        Assertions.assertTrue(exactPruner.getInexactPruningConjuncts().isEmpty());
+
+        // CAST(s AS INT) IS NOT NULL prunes only the NULL partitions, keeping 'hello' whose cast is NULL; it is not
+        // left for execution as it was before, but it is inexact
+        ScalarOperator castIsNotNull = new IsNullPredicateOperator(true, castToInt);
+        ListPartitionPruner notNullPruner = new ListPartitionPruner(
+                Map.of(stringColumn, uncastableValues()), Map.of(stringColumn, Set.of(4L)), List.of(castIsNotNull),
+                null);
+        Assertions.assertEquals(Set.of(1L, 2L, 3L), new HashSet<>(notNullPruner.prune()));
+        Assertions.assertEquals(List.of(castIsNotNull), notNullPruner.getInexactPruningConjuncts());
+
+        // a conjunct the pruner does not evaluate does not narrow the partitions
+        ScalarOperator not = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.NOT, plain);
+        ListPartitionPruner notPruner = uncastablePruner(not);
+        Assertions.assertNull(notPruner.prune());
+        Assertions.assertEquals(List.of(not), notPruner.getNoEvalConjuncts());
+        Assertions.assertTrue(notPruner.getInexactPruningConjuncts().isEmpty());
+    }
+
+    @Test
+    public void testKeptByExactConjuncts() throws AnalysisException {
+        // Whether the exact conjuncts alone keep the selected partitions: an inexact conjunct or a range derived only
+        // to prune blocks them only when it removed a partition they keep.
+        stringColumn = new ColumnRefOperator(3, VarcharType.VARCHAR, "s", true);
+        ScalarOperator castEq = new BinaryPredicateOperator(BinaryType.EQ,
+                new CastOperator(IntegerType.INT, stringColumn), ConstantOperator.createInt(1));
+        ScalarOperator eqOne = new BinaryPredicateOperator(BinaryType.EQ, stringColumn,
+                ConstantOperator.createVarchar("1"));
+        ScalarOperator eqThree = new BinaryPredicateOperator(BinaryType.EQ, stringColumn,
+                ConstantOperator.createVarchar("3"));
+        ScalarOperator exactOr = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR, eqOne,
+                eqThree);
+
+        // CAST(s AS INT) = 1 keeps 'hello' and '1'; with s = '1' it removes no partition s = '1' keeps
+        ListPartitionPruner redundant = stringPruner(List.of(castEq, eqOne));
+        Assertions.assertEquals(List.of(2L), redundant.prune());
+        Assertions.assertEquals(List.of(castEq), redundant.getInexactPruningConjuncts());
+        Assertions.assertTrue(redundant.isKeptByExactConjuncts());
+
+        // alone it removes '3'
+        ListPartitionPruner alone = stringPruner(List.of(castEq));
+        Assertions.assertEquals(Set.of(1L, 2L), new HashSet<>(alone.prune()));
+        Assertions.assertFalse(alone.isKeptByExactConjuncts());
+
+        // with the OR of '1' and '3' it removes '3', whichever comes first
+        for (List<ScalarOperator> conjuncts : List.of(List.of(castEq, exactOr), List.of(exactOr, castEq))) {
+            ListPartitionPruner narrowing = stringPruner(conjuncts);
+            Assertions.assertEquals(List.of(2L), narrowing.prune());
+            Assertions.assertFalse(narrowing.isKeptByExactConjuncts(), conjuncts.toString());
+        }
+
+        // a range derived from the OR removes nothing the OR keeps, but one narrower than it does
+        ScalarOperator derived = new InPredicateOperator(stringColumn, ConstantOperator.createVarchar("1"),
+                ConstantOperator.createVarchar("3"));
+        derived.setFromPredicateRangeDerive(true);
+        ListPartitionPruner derivedPruner = stringPruner(List.of(exactOr, derived));
+        Assertions.assertEquals(Set.of(2L, 3L), new HashSet<>(derivedPruner.prune()));
+        Assertions.assertTrue(derivedPruner.isKeptByExactConjuncts());
+
+        ScalarOperator narrower = new InPredicateOperator(stringColumn, ConstantOperator.createVarchar("1"));
+        narrower.setFromPredicateRangeDerive(true);
+        ListPartitionPruner narrowerPruner = stringPruner(List.of(exactOr, narrower));
+        Assertions.assertEquals(List.of(2L), narrowerPruner.prune());
+        Assertions.assertFalse(narrowerPruner.isKeptByExactConjuncts());
+    }
+
+    private ListPartitionPruner stringPruner(List<ScalarOperator> conjuncts) {
+        return new ListPartitionPruner(Map.of(stringColumn, uncastableValues()), Map.of(stringColumn, Set.of()),
+                new ArrayList<>(conjuncts), null);
+    }
+
+    private static ConcurrentNavigableMap<LiteralExpr, Set<Long>> uncastableValues() {
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> values = new ConcurrentSkipListMap<>();
+        values.put(new StringLiteral("hello"), Sets.newHashSet(1L));
+        values.put(new StringLiteral("1"), Sets.newHashSet(2L));
+        values.put(new StringLiteral("3"), Sets.newHashSet(3L));
+        return values;
     }
 
     private ListPartitionPruner uncastablePruner(ScalarOperator predicate) {

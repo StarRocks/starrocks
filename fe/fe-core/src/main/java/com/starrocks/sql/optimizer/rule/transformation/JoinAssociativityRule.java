@@ -43,6 +43,7 @@ import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.LikePredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.BaseScalarOperatorShuttle;
+import com.starrocks.sql.optimizer.rewrite.ReplaceColumnRefRewriter;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriter;
 import com.starrocks.sql.optimizer.rewrite.scalar.NormalizePredicateRule;
 import com.starrocks.sql.optimizer.rule.RuleType;
@@ -120,7 +121,17 @@ public class JoinAssociativityRule extends JoinAssociateBaseRule {
             // and add the add->tblB.col + tblC.col map to projectMap
             JoinOnConditionShuttle shuttle = new JoinOnConditionShuttle(newBotJoinOutputCols, columnRefFactory);
             newTopOnCondition = shuttle.rewriteOnCondition(newTopOnCondition);
-            splitter.getBotJoinCols().addAll(shuttle.getColumnEntries());
+            // The extracted expressions are evaluated by the new bottom join's projection, next to the
+            // columns that projection itself defines (botJoinCols, constCols). Those are its outputs, not its
+            // inputs, so an extracted expression must use their definitions rather than refer to them.
+            Map<ColumnRefOperator, ScalarOperator> projectedCols = Maps.newHashMap();
+            splitter.getBotJoinCols().forEach(e -> projectedCols.put(e.getColumnRef(), e.getScalarOp()));
+            splitter.getConstCols().forEach(e -> projectedCols.put(e.getColumnRef(), e.getScalarOp()));
+            ReplaceColumnRefRewriter inliner = new ReplaceColumnRefRewriter(projectedCols);
+            for (ColumnOutputInfo entry : shuttle.getColumnEntries()) {
+                splitter.getBotJoinCols().add(
+                        new ColumnOutputInfo(entry.getColumnRef(), inliner.rewrite(entry.getScalarOp())));
+            }
         }
         return newTopOnCondition;
     }

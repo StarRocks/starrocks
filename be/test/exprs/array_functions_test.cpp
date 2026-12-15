@@ -4274,6 +4274,64 @@ TEST_F(ArrayFunctionsTest, array_top_n_non_positive_count) {
     ASSERT_STREQ(dest_column->debug_string().c_str(), "[[], [], [7]]");
 }
 
+// Only n is nullable: the result has to be nullable although the array argument is not.
+TEST_F(ArrayFunctionsTest, array_top_n_only_count_nullable) {
+    auto src_column =
+            ColumnTestHelper::build_array_column<int32_t>(TYPE_ARRAY_INT_DESC, false, {{3, 1, 5}, {7, 8}, {2}});
+    auto count_column = ColumnTestHelper::build_nullable_column<int32_t>({2, 0, 1}, {0, 1, 0});
+
+    auto dest_column = ArrayFunctions::array_top_n(nullptr, {std::move(src_column), std::move(count_column)}).value();
+    ASSERT_EQ(3, dest_column->size());
+    ASSERT_TRUE(dest_column->is_nullable());
+    ASSERT_STREQ(dest_column->debug_string().c_str(), "[[5,3], NULL, [2]]");
+}
+
+// The results below must not share a column with their arguments: the caller may wrap a result in a NullableColumn
+// or filter it in place in a chunk that also holds the argument, and a shared column would then be compacted twice.
+TEST_F(ArrayFunctionsTest, array_sortby_null_key_does_not_share_array) {
+    ColumnPtr src_column = ColumnTestHelper::build_array_column<int32_t>(TYPE_ARRAY_INT_DESC, false, {{3, 1}, {2}});
+    ColumnPtr key_column = ColumnHelper::create_const_null_column(2);
+
+    auto dest_column = ArraySortBy<TYPE_INT>::process(nullptr, {src_column, key_column});
+    ASSERT_NE(src_column.get(), dest_column.get());
+    ASSERT_EQ("[[3,1], [2]]", dest_column->debug_string());
+}
+
+TEST_F(ArrayFunctionsTest, array_distinct_and_reverse_any_type_own_null_column) {
+    ColumnPtr src_column = ColumnTestHelper::build_array_column<Slice>(TYPE_ARRAY_VARCHAR_DESC, true,
+                                                                       {{"a", "a", "b"}, NullArrayRow{}, {"c"}});
+    const Column* src_nulls = down_cast<const NullableColumn*>(src_column.get())->null_column().get();
+
+    auto distinct_column = ArrayFunctions::array_distinct_any_type(nullptr, {src_column}).value();
+    ASSERT_TRUE(distinct_column->is_nullable());
+    ASSERT_NE(src_nulls, down_cast<const NullableColumn*>(distinct_column.get())->null_column().get());
+    ASSERT_EQ("[['a','b'], NULL, ['c']]", distinct_column->debug_string());
+
+    auto reverse_column = ArrayFunctions::array_reverse_any_types(nullptr, {src_column}).value();
+    ASSERT_TRUE(reverse_column->is_nullable());
+    ASSERT_NE(src_nulls, down_cast<const NullableColumn*>(reverse_column.get())->null_column().get());
+    ASSERT_EQ("[['b','a','a'], NULL, ['c']]", reverse_column->debug_string());
+}
+
+// The generic array_contains_all / arrays_overlap / array_contains_seq paths, with only one side nullable.
+TEST_F(ArrayFunctionsTest, array_contains_generic_owns_null_column) {
+    ColumnPtr nullable = ColumnTestHelper::build_array_column<ArrayRow<Slice>>(TYPE_ARRAY_ARRAY_VARCHAR_DESC, true,
+                                                                               {{{"a"}}, NullArrayRow{}});
+    ColumnPtr not_null = ColumnTestHelper::build_array_column<ArrayRow<Slice>>(TYPE_ARRAY_ARRAY_VARCHAR_DESC, false,
+                                                                               {{{"a"}}, {{"a"}}});
+    const Column* nulls = down_cast<const NullableColumn*>(nullable.get())->null_column().get();
+
+    for (const auto& args : {Columns{nullable, not_null}, Columns{not_null, nullable}}) {
+        for (auto* fn : {&ArrayFunctions::array_contains_all, &ArrayFunctions::array_contains_any,
+                         &ArrayFunctions::array_contains_seq}) {
+            auto result = fn(nullptr, args).value();
+            ASSERT_TRUE(result->is_nullable());
+            ASSERT_NE(nulls, down_cast<const NullableColumn*>(result.get())->null_column().get());
+            ASSERT_EQ("[1, NULL]", result->debug_string());
+        }
+    }
+}
+
 // A constant n is the shape the planner produces for `array_top_n(col, 3)`.
 TEST_F(ArrayFunctionsTest, array_top_n_const_count) {
     auto src_column = ColumnTestHelper::build_array_column<Slice>(TYPE_ARRAY_VARCHAR_DESC, false,

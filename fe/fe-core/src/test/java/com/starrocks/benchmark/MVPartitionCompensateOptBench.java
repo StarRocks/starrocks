@@ -15,25 +15,38 @@
 package com.starrocks.benchmark;
 
 import com.google.common.collect.ImmutableList;
+import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
-import com.starrocks.sql.common.QueryDebugOptions;
 import com.starrocks.sql.optimizer.rule.transformation.materialization.MVTestBase;
 import com.starrocks.sql.plan.PlanTestBase;
 import org.junit.jupiter.api.Assertions;
-import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Disabled;
-import org.junit.jupiter.api.Test;
+import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
+import org.openjdk.jmh.annotations.Level;
 import org.openjdk.jmh.annotations.Measurement;
 import org.openjdk.jmh.annotations.Mode;
 import org.openjdk.jmh.annotations.OutputTimeUnit;
+import org.openjdk.jmh.annotations.Param;
+import org.openjdk.jmh.annotations.Scope;
+import org.openjdk.jmh.annotations.Setup;
+import org.openjdk.jmh.annotations.State;
+import org.openjdk.jmh.annotations.TearDown;
 import org.openjdk.jmh.annotations.Warmup;
+import org.openjdk.jmh.runner.RunnerException;
 
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
-@Disabled
+/**
+ * JMH benchmark of MV partition compensation: a query over partitioned base tables with 100 partially refreshed
+ * candidate MVs, for each of the predicates in {@link #checkPartitionCompensate}. Run {@link #main} from the IDE with
+ * the fe-core test classpath.
+ *
+ * <p>This is not a unit test and must not get {@code @Test} methods: JMH generates subclasses of this class, and the
+ * FE UT run would execute every one of them. Each benchmark still asserts whether the query is rewritten by the MVs.
+ */
+@State(Scope.Benchmark)
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.MILLISECONDS)
 @Warmup(iterations = 3)
@@ -43,8 +56,17 @@ public class MVPartitionCompensateOptBench extends MVTestBase {
 
     private static final int MV_NUMS = 100;
 
-    @BeforeAll
-    public static void setup() throws Exception {
+    @Param({"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10"})
+    public int predicateIndex;
+
+    public static void main(String[] args) throws RunnerException {
+        MockedClusterBenchRunner.run(MVPartitionCompensateOptBench.class);
+    }
+
+    @Setup(Level.Trial)
+    public void setUpTrial() throws Exception {
+        // The FE's own async-profiler sampling would add to the measured time, and it can crash the forked JVM on macOS
+        Config.proc_profile_cpu_enable = false;
         MVTestBase.beforeClass();
         starRocksAssert.withTable(cluster, "table_with_day_partition");
         starRocksAssert.withTable(cluster, "table_with_day_partition1");
@@ -61,9 +83,6 @@ public class MVPartitionCompensateOptBench extends MVTestBase {
         );
 
         starRocksAssert.getCtx().setDumpInfo(null);
-        QueryDebugOptions debugOptions = new QueryDebugOptions();
-        debugOptions.setEnableQueryTraceLog(true);
-        connectContext.getSessionVariable().setQueryDebugOptions(debugOptions.toString());
 
         int i = 0;
         while (i < MV_NUMS) {
@@ -88,22 +107,44 @@ public class MVPartitionCompensateOptBench extends MVTestBase {
         }
     }
 
-    private void testMVPartitionCompensatePerf(int i) {
+    @TearDown(Level.Trial)
+    public void tearDownTrial() throws Exception {
+        MVTestBase.tearDown();
+    }
+
+    @Setup(Level.Iteration)
+    public void setUpIteration() throws Exception {
+        before();
+    }
+
+    @TearDown(Level.Iteration)
+    public void tearDownIteration() throws Exception {
+        after();
+    }
+
+    @Benchmark
+    public void partitionCompensate() {
+        checkPartitionCompensate(predicateIndex);
+    }
+
+    private void checkPartitionCompensate(int i) {
+        // A query whose predicate cannot be compensated on the MV partitions is still rewritten, with transparent
+        // compensation: the refreshed MV partitions UNION ALL the base table partitions that the MV lacks.
         List<Pair<String, Boolean>> expects = ImmutableList.of(
                 // no partition expressions
                 Pair.create("a.id_date='1991-03-30'", true),
-                Pair.create("a.id_date>='1991-03-30'", false),
-                Pair.create("a.id_date!='1991-03-30'", false),
+                Pair.create("a.id_date>='1991-03-30'", true),
+                Pair.create("a.id_date!='1991-03-30'", true),
                 // with partition expressions && partition expressions can be pruned
                 Pair.create("date_format(a.id_date, '%Y%m%d')='19910330'", true),
                 Pair.create("date_format(a.id_date, '%Y-%m-%d')='1991-03-30'", true),
                 Pair.create("date_trunc('day', a.id_date)='1991-03-30'", true),
-                Pair.create("date_trunc('day', a.id_date)>='1991-03-30'", false),
+                Pair.create("date_trunc('day', a.id_date)>='1991-03-30'", true),
                 Pair.create("subdate(a.id_date, interval 1 day)='1991-03-29'", true),
                 Pair.create("adddate(a.id_date, interval 1 day)='1991-03-31'", true),
                 // with partition expressions && partition expressions can be pruned
-                Pair.create("cast(a.id_date as string)='1991-03-30'", false),
-                Pair.create("cast(a.id_date as string) >='1991-03-30'", false)
+                Pair.create("cast(a.id_date as string)='1991-03-30'", true),
+                Pair.create("cast(a.id_date as string) >='1991-03-30'", true)
         );
         Pair<String, Boolean> expect = expects.get(i);
         String query = String.format("select a.t1a, a.id_date, sum(a.t1b), sum(b.t1b) \n" +
@@ -122,71 +163,5 @@ public class MVPartitionCompensateOptBench extends MVTestBase {
         } catch (Exception e) {
             Assertions.fail(e.getMessage());
         }
-    }
-
-    @Test
-    @Disabled("This benchmark should not be run as a test")
-    public void testMVPartitionCompensatePerf0() {
-        testMVPartitionCompensatePerf(0);
-    }
-
-    @Test
-    @Disabled("This benchmark should not be run as a test")
-    public void testMVPartitionCompensatePerf1() {
-        testMVPartitionCompensatePerf(1);
-    }
-
-    @Test
-    @Disabled("This benchmark should not be run as a test")
-    public void testMVPartitionCompensatePerf2() {
-        testMVPartitionCompensatePerf(2);
-    }
-
-    @Test
-    @Disabled("This benchmark should not be run as a test")
-    public void testMVPartitionCompensatePerf3() {
-        testMVPartitionCompensatePerf(3);
-    }
-
-    @Test
-    @Disabled("This benchmark should not be run as a test")
-    public void testMVPartitionCompensatePerf4() {
-        testMVPartitionCompensatePerf(4);
-    }
-
-    @Test
-    @Disabled("This benchmark should not be run as a test")
-    public void testMVPartitionCompensatePerf5() {
-        testMVPartitionCompensatePerf(5);
-    }
-
-    @Test
-    @Disabled("This benchmark should not be run as a test")
-    public void testMVPartitionCompensatePerf6() {
-        testMVPartitionCompensatePerf(6);
-    }
-
-    @Test
-    @Disabled("This benchmark should not be run as a test")
-    public void testMVPartitionCompensatePerf7() {
-        testMVPartitionCompensatePerf(7);
-    }
-
-    @Test
-    @Disabled("This benchmark should not be run as a test")
-    public void testMVPartitionCompensatePerf8() {
-        testMVPartitionCompensatePerf(8);
-    }
-
-    @Test
-    @Disabled("This benchmark should not be run as a test")
-    public void testMVPartitionCompensatePerf9() {
-        testMVPartitionCompensatePerf(9);
-    }
-
-    @Test
-    @Disabled("This benchmark should not be run as a test")
-    public void testMVPartitionCompensatePerf10() {
-        testMVPartitionCompensatePerf(10);
     }
 }

@@ -226,9 +226,36 @@ StatusOr<TPaimonOverwriteMode::type> resolve_overwrite_mode(const TPaimonTableSi
     return Status::InvalidArgument("Unknown Paimon overwrite mode");
 }
 
-StatusOr<TPaimonOverwriteMode::type> validate_contract(const TPaimonTableSink& sink) {
-    if (!sink.__isset.writer_protocol_version || sink.writer_protocol_version != 1) {
-        return Status::NotSupported("Paimon writer protocol must be 1; upgrade FE and BE together");
+StatusOr<TPaimonDmlType::type> resolve_dml_type(const TPaimonTableSink& sink) {
+    if (!sink.__isset.dml_type) {
+        return TPaimonDmlType::INSERT;
+    }
+    const auto& names = _TPaimonDmlType_VALUES_TO_NAMES;
+    if (names.find(sink.dml_type) == names.end()) {
+        return Status::InvalidArgument("Unknown Paimon DML type");
+    }
+    return sink.dml_type;
+}
+
+paimon::RecordBatch::RowKind to_native_row_kind(TPaimonDmlType::type dml_type) {
+    switch (dml_type) {
+    case TPaimonDmlType::INSERT:
+        return paimon::RecordBatch::RowKind::INSERT;
+    case TPaimonDmlType::DELETE:
+        return paimon::RecordBatch::RowKind::DELETE;
+    }
+    return paimon::RecordBatch::RowKind::INSERT;
+}
+
+struct ValidatedContract {
+    TPaimonOverwriteMode::type write_mode;
+    TPaimonDmlType::type dml_type;
+};
+
+StatusOr<ValidatedContract> validate_contract(const TPaimonTableSink& sink) {
+    if (!sink.__isset.writer_protocol_version ||
+        (sink.writer_protocol_version != 1 && sink.writer_protocol_version != 2)) {
+        return Status::NotSupported("Paimon writer protocol must be 1 or 2; upgrade FE and BE together");
     }
     if (!sink.__isset.location || sink.location.empty() || !sink.__isset.table_identity ||
         sink.table_identity.empty() || !sink.__isset.schema_id || sink.schema_id < 0 || !sink.__isset.schema_json ||
@@ -242,6 +269,24 @@ StatusOr<TPaimonOverwriteMode::type> validate_contract(const TPaimonTableSink& s
         return Status::InvalidArgument("Paimon sink is missing its operation/commit identity");
     }
     ASSIGN_OR_RETURN(auto write_mode, resolve_overwrite_mode(sink));
+    ASSIGN_OR_RETURN(auto dml_type, resolve_dml_type(sink));
+    if (sink.writer_protocol_version == 1 && dml_type != TPaimonDmlType::INSERT) {
+        return Status::NotSupported("Paimon DELETE requires writer protocol >= 2; upgrade FE and BE together");
+    }
+    if (sink.writer_protocol_version >= 2 && !sink.__isset.dml_type) {
+        return Status::InvalidArgument("Paimon writer protocol >= 2 requires explicit dml_type");
+    }
+    if (dml_type != TPaimonDmlType::INSERT) {
+        if (sink.primary_key_columns.empty()) {
+            return Status::NotSupported("Paimon DELETE requires a primary-key table");
+        }
+        if (write_mode != TPaimonOverwriteMode::APPEND) {
+            return Status::InvalidArgument("Paimon DELETE requires APPEND write mode");
+        }
+        if (sink.__isset.static_partition && !sink.static_partition.empty()) {
+            return Status::InvalidArgument("Paimon DELETE does not support static partition target");
+        }
+    }
     if (sink.bucket_count == 0 || sink.bucket_count < -1 ||
         (!sink.primary_key_columns.empty() && sink.bucket_count <= 0)) {
         return Status::NotSupported("Paimon writes require fixed PK buckets or fixed/unaware append buckets");
@@ -257,7 +302,7 @@ StatusOr<TPaimonOverwriteMode::type> validate_contract(const TPaimonTableSink& s
             return Status::NotSupported("Paimon cross-partition primary-key writes are not supported");
         }
     }
-    return write_mode;
+    return ValidatedContract{write_mode, dml_type};
 }
 
 // SDK Arrow erases CHAR/VARCHAR/BINARY length. Reattach those bounds from the already-validated
@@ -370,6 +415,17 @@ StatusOr<CheckedSchema> check_current_schema(const TPaimonTableSink& sink,
             return Status::NotSupported("Paimon native writes do not support file indexes");
         }
     }
+    if (sink.__isset.dml_type && sink.dml_type == TPaimonDmlType::DELETE) {
+        auto ignore_delete = native_options.find("ignore-delete");
+        if (ignore_delete != native_options.end()) {
+            std::string normalized = ignore_delete->second;
+            std::transform(normalized.begin(), normalized.end(), normalized.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (normalized == "true") {
+                return Status::NotSupported("Paimon DELETE is not supported when table option 'ignore-delete' is true");
+            }
+        }
+    }
     // GetJsonSchema() reserializes Arrow types and loses native string/binary lengths.
     // Compare the complete immutable native schema file instead; the ID comes from LatestSchema.
     std::string json;
@@ -411,6 +467,38 @@ StatusOr<CheckedSchema> check_current_schema(const TPaimonTableSink& sink,
     return CheckedSchema{std::move(native), std::move(expected)};
 }
 
+Status validate_row_level_delete_key_field(std::string_view role, std::string_view col_name,
+                                           const std::shared_ptr<arrow::Field>& field) {
+    if (field == nullptr || field->type() == nullptr) {
+        return Status::InvalidArgument(fmt::format("Missing Paimon {} field '{}'", role, col_name));
+    }
+    const auto& type = *field->type();
+    if (type.id() == arrow::Type::TIMESTAMP) {
+        const auto& ts = static_cast<const arrow::TimestampType&>(type);
+        if (!ts.timezone().empty()) {
+            return Status::NotSupported(fmt::format(
+                    "Paimon row-level DELETE does not support {} column '{}' of type TIMESTAMP_LTZ", role, col_name));
+        }
+        if (ts.unit() == arrow::TimeUnit::NANO) {
+            return Status::NotSupported(
+                    fmt::format("Paimon row-level DELETE does not support {} column '{}' with nanosecond precision",
+                                role, col_name));
+        }
+    } else if (type.id() == arrow::Type::LIST) {
+        const auto& list = static_cast<const arrow::ListType&>(type);
+        return validate_row_level_delete_key_field(role, col_name, list.value_field());
+    } else if (type.id() == arrow::Type::MAP) {
+        const auto& map = static_cast<const arrow::MapType&>(type);
+        RETURN_IF_ERROR(validate_row_level_delete_key_field(role, col_name, map.key_field()));
+        return validate_row_level_delete_key_field(role, col_name, map.item_field());
+    } else if (type.id() == arrow::Type::STRUCT) {
+        for (const auto& child : type.fields()) {
+            RETURN_IF_ERROR(validate_row_level_delete_key_field(role, col_name, child));
+        }
+    }
+    return Status::OK();
+}
+
 StatusOr<FrozenSchema> load_frozen_schema(const TPaimonTableSink& sink, const std::shared_ptr<paimon::FileSystem>& fs) {
     ASSIGN_OR_RETURN(auto checked, check_current_schema(sink, fs));
     const auto& expected = checked.json;
@@ -443,6 +531,31 @@ StatusOr<FrozenSchema> load_frozen_schema(const TPaimonTableSink& sink, const st
             break;
         default:
             return Status::NotSupported("Pinned Paimon SDK supports only boolean/integer/string/date partitions");
+        }
+    }
+    if (sink.__isset.dml_type && sink.dml_type == TPaimonDmlType::DELETE) {
+        for (const auto& pk : sink.primary_key_columns) {
+            RETURN_IF_ERROR(validate_row_level_delete_key_field("primary key", pk, result_schema->GetFieldByName(pk)));
+        }
+        const auto& native_options = checked.native->Options();
+        auto seq_it = native_options.find("sequence.field");
+        if (seq_it != native_options.end() && !seq_it->second.empty()) {
+            std::string_view remaining = seq_it->second;
+            while (!remaining.empty()) {
+                const auto comma = remaining.find(',');
+                auto token = comma == std::string_view::npos ? remaining : remaining.substr(0, comma);
+                remaining = comma == std::string_view::npos ? std::string_view{} : remaining.substr(comma + 1);
+                while (!token.empty() && std::isspace(static_cast<unsigned char>(token.front()))) {
+                    token.remove_prefix(1);
+                }
+                while (!token.empty() && std::isspace(static_cast<unsigned char>(token.back()))) {
+                    token.remove_suffix(1);
+                }
+                if (!token.empty()) {
+                    RETURN_IF_ERROR(validate_row_level_delete_key_field(
+                            "sequence.field", token, result_schema->GetFieldByName(std::string(token))));
+                }
+            }
         }
     }
     return FrozenSchema{std::move(checked.native), std::move(result_schema)};
@@ -839,7 +952,9 @@ public:
             return Status::InvalidArgument(
                     "Paimon sink requires runtime, bounded executor, profile and memory manager");
         }
-        ASSIGN_OR_RETURN(write_mode, validate_contract(context->sink));
+        ASSIGN_OR_RETURN(auto contract, validate_contract(context->sink));
+        write_mode = contract.write_mode;
+        dml_type = contract.dml_type;
         if (context->output_exprs.size() != context->sink.column_names.size()) {
             return Status::InvalidArgument("Paimon sink output must contain every native field in schema order");
         }
@@ -850,7 +965,9 @@ public:
                                 kExpectedPaimonCommitSerializerVersion, commit_version));
         }
         this->profile = profile;
-        profile->add_info_string("PaimonWriter", "native-cpp/protocol-1; FE publishes snapshots");
+        profile->add_info_string("PaimonWriter", fmt::format("native-cpp/protocol-{}; FE publishes snapshots",
+                                                             context->sink.writer_protocol_version));
+        profile->add_info_string("PaimonDmlType", _TPaimonDmlType_VALUES_TO_NAMES.at(dml_type));
         profile->add_info_string("PaimonWriteOnly", "true (operation-local; existing files are never compacted)");
         profile->add_info_string("PaimonCommitPhase", "WRITING");
         write_time = ADD_TIMER(profile, "WriteFileTime");
@@ -1025,6 +1142,10 @@ public:
             RETURN_IF_ERROR(arrow_status(arrow::ExportRecordBatch(*grouped_batch, &array)));
             paimon::RecordBatchBuilder builder(&array); // Takes ownership of the C export.
             builder.SetPartition(group.first).SetBucket(group.second);
+            if (dml_type != TPaimonDmlType::INSERT) {
+                std::vector<paimon::RecordBatch::RowKind> row_kinds(count, to_native_row_kind(dml_type));
+                builder.SetRowKinds(row_kinds);
+            }
             ASSIGN_OR_RETURN(auto native_batch, native_result(builder.Finish(), "build full-row batch"));
             RETURN_IF_ERROR(native_status(writer->Write(std::move(native_batch)), "write full-row batch"));
             COUNTER_UPDATE(batches_counter, 1);
@@ -1196,6 +1317,7 @@ public:
     std::shared_ptr<PaimonChunkSinkContext> context;
     int32_t driver_id;
     TPaimonOverwriteMode::type write_mode = TPaimonOverwriteMode::APPEND;
+    TPaimonDmlType::type dml_type = TPaimonDmlType::INSERT;
     ObjectPool expr_pool;
     std::vector<ExprContext*> exprs;
     std::shared_ptr<FileSystem> fs; // Own credential-configured SR filesystem for every borrowed SDK use.

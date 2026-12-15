@@ -46,6 +46,7 @@
 #include "storage/chunk_helper.h"
 #include "storage/compaction_utils.h"
 #include "storage/lake/filenames.h"
+#include "storage/lake/horizontal_compaction_task.h"
 #include "storage/lake/lake_delvec_loader.h"
 #include "storage/lake/metacache.h"
 #include "storage/lake/segment_pk_iterator.h"
@@ -2985,6 +2986,93 @@ TEST_F(LakeRowsetTest, test_segment_range_mode_segment_ids) {
     // The segment ID is stored in the segment's metadata
     EXPECT_EQ(1, segments[0]->id());
     EXPECT_EQ(2, segments[1]->id());
+}
+
+// A segment-range rowset (one subtask of a large rowset split) loads only its own segments, so the footprint its read
+// chunk is sized from is theirs, and the rows must be theirs too: the rowset's num_rows() counts every segment, and
+// made a row look as many times smaller as the rowset has more segments than the subtask reads -- the chunk that many
+// times larger than compaction_memory_limit_per_worker allows.
+TEST_F(LakeRowsetTest, test_segment_range_mode_chunk_size_counts_its_own_rows) {
+    // Four segments of different sizes. A subtask of the split gets at least two of them; this one reads [1, 3).
+    const std::vector<int> segment_rows{10, 20, 4, 26};
+    std::vector<std::vector<int>> keys(segment_rows.size());
+    int next_key = 0;
+    for (size_t i = 0; i < segment_rows.size(); ++i) {
+        for (int r = 0; r < segment_rows[i]; ++r) {
+            keys[i].push_back(next_key++);
+        }
+    }
+    add_rowset_with_segment_keys(keys, std::vector<bool>(segment_rows.size(), false));
+    const int index = _tablet_metadata->rowsets_size() - 1;
+    const int64_t total_rows = std::accumulate(segment_rows.begin(), segment_rows.end(), int64_t{0});
+    const int64_t slice_rows = segment_rows[1] + segment_rows[2];
+    // The rowset's num_rows() counts all four segments.
+    _tablet_metadata->mutable_rowsets(index)->set_num_rows(total_rows);
+    // Segments 1 and 2 as a rowset of their own, with their own rows; and the same with the rows of all four.
+    auto pair_metadata = std::make_shared<TabletMetadata>(*_tablet_metadata);
+    auto* pair_meta = pair_metadata->mutable_rowsets(index);
+    pair_meta->clear_segment_metas();
+    for (int i = 1; i < 3; ++i) {
+        pair_meta->add_segment_metas()->CopyFrom(_tablet_metadata->rowsets(index).segment_metas(i));
+    }
+    pair_meta->set_num_rows(slice_rows);
+    auto overcounted_metadata = std::make_shared<TabletMetadata>(*pair_metadata);
+    overcounted_metadata->mutable_rowsets(index)->set_num_rows(total_rows);
+
+    auto slice = std::make_shared<lake::Rowset>(_tablet_mgr.get(), _tablet_metadata, index, 1 /* segment_start */,
+                                                3 /* segment_end */);
+    auto pair_rowset =
+            std::make_shared<lake::Rowset>(_tablet_mgr.get(), pair_metadata, index, 0 /* compaction_segment_limit */);
+    auto overcounted_rowset = std::make_shared<lake::Rowset>(_tablet_mgr.get(), overcounted_metadata, index,
+                                                             0 /* compaction_segment_limit */);
+    // Two overlapping sources each: the subtask and the rowset of the same two segments merge them the same way.
+    ASSERT_EQ(2, slice->num_segments());
+    ASSERT_EQ(2, pair_rowset->num_segments());
+
+    const int64_t saved_mem_limit = config::compaction_memory_limit_per_worker;
+    DeferOp restore([&]() { config::compaction_memory_limit_per_worker = saved_mem_limit; });
+    // Small enough that every chunk below is sized from memory, under the lake_compaction_chunk_size cap.
+    config::compaction_memory_limit_per_worker = 16 * 1024;
+
+    auto vertical_chunk_size = [&](const TabletMetadataPtr& metadata, const RowsetPtr& rowset) -> int32_t {
+        CompactionTaskContext context(next_id(), metadata->id(), 456, false, false, nullptr);
+        VersionedTablet vt(nullptr, metadata);
+        VerticalCompactionTask task(vt, {rowset}, &context, _tablet_schema);
+        task._hold_input_segments = false;
+        // What execute() sets before the first pass.
+        task._total_num_rows = rowset->num_rows();
+        task._total_input_segs = rowset->is_overlapped() ? rowset->num_segments() : 1;
+        auto chunk_size = task.calculate_chunk_size_for_column_group({0, 1});
+        EXPECT_TRUE(chunk_size.ok()) << chunk_size.status();
+        return chunk_size.ok() ? chunk_size.value() : -1;
+    };
+    auto horizontal_chunk_size = [&](const TabletMetadataPtr& metadata, const RowsetPtr& rowset) -> int32_t {
+        CompactionTaskContext context(next_id(), metadata->id(), 456, false, false, nullptr);
+        VersionedTablet vt(nullptr, metadata);
+        HorizontalCompactionTask task(vt, {rowset}, &context, _tablet_schema);
+        task._hold_input_segments = false;
+        auto chunk_size = task.calculate_chunk_size();
+        EXPECT_TRUE(chunk_size.ok()) << chunk_size.status();
+        return chunk_size.ok() ? chunk_size.value() : -1;
+    };
+
+    const int32_t vertical = vertical_chunk_size(pair_metadata, pair_rowset);
+    // Sized from memory, and from the rows: more rows over the same bytes give a larger chunk.
+    EXPECT_LT(vertical, config::lake_compaction_chunk_size);
+    EXPECT_GT(vertical_chunk_size(overcounted_metadata, overcounted_rowset), vertical);
+    // The subtask reads the same two segments, so it gets the same chunk, not the one its rowset's rows would give.
+    EXPECT_EQ(vertical, vertical_chunk_size(_tablet_metadata, slice));
+
+    const int32_t horizontal = horizontal_chunk_size(pair_metadata, pair_rowset);
+    EXPECT_LT(horizontal, config::lake_compaction_chunk_size);
+    EXPECT_GT(horizontal_chunk_size(overcounted_metadata, overcounted_rowset), horizontal);
+    EXPECT_EQ(horizontal, horizontal_chunk_size(_tablet_metadata, slice));
+
+    // The rows themselves: the subtask counts both of its segments, a rowset read whole keeps counting num_rows().
+    ASSIGN_OR_ABORT(auto slice_segments, slice->segments(false));
+    EXPECT_EQ(slice_rows, CompactionTask::num_rows_for_chunk_size(*slice, slice_segments));
+    ASSIGN_OR_ABORT(auto overcounted_segments, overcounted_rowset->segments(false));
+    EXPECT_EQ(total_rows, CompactionTask::num_rows_for_chunk_size(*overcounted_rowset, overcounted_segments));
 }
 
 // Regression test for the segment-range "shared() flag" mis-index bug.

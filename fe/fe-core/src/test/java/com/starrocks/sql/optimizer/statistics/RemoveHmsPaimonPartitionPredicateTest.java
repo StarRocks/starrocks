@@ -35,9 +35,11 @@ import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.scan.ScanAppliedConjuncts;
 import com.starrocks.sql.optimizer.statistics.scan.ScanPredicateStatistics;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatisticsPredicates;
 import com.starrocks.type.DateType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.StringType;
@@ -114,10 +116,12 @@ public class RemoveHmsPaimonPartitionPredicateTest {
                 .setAppliedConjuncts(ScanAppliedConjuncts.prunedPartitions(scan, predicate)).build();
     }
 
-    // The statistics of the Paimon splits planned with the predicate, as the connector reports them.
+    // The statistics of the Paimon splits counted with the conjuncts the connector accepts, which it reports (the
+    // predicates here have no function predicate: their estimated predicate is themselves).
     private static Statistics paimonCounted(org.apache.paimon.table.Table nativeTable, ScalarOperator predicate) {
         return Statistics.builder().setStatsSource(Statistics.StatsSource.TABLE_METADATA)
-                .setAppliedConjuncts(PaimonMetadata.appliedConjuncts(nativeTable, predicate)).build();
+                .setAppliedConjuncts(PaimonMetadata.acceptedConjuncts(nativeTable, Utils.extractConjuncts(predicate)))
+                .build();
     }
 
     private Statistics paimonCounted(ScalarOperator predicate) {
@@ -172,6 +176,79 @@ public class RemoveHmsPaimonPartitionPredicateTest {
         prune(pruned, List.of(dtRange, castRange), List.of());
         Assertions.assertEquals(predicate, calculator.removePartitionPredicate(predicate, pruned, ANALYZE));
         Assertions.assertEquals(predicate, calculator.removePartitionPredicate(predicate, pruned, NONE));
+    }
+
+    @Test
+    public void testHiveExactOrIsApplied() {
+        StatisticsCalculator calculator = new StatisticsCalculator();
+        // an OR whose branches the pruner both evaluated exactly keeps exactly its partitions
+        ScalarOperator or = Utils.compoundOr(eq(dt, ConstantOperator.createVarchar("2026-11-01")),
+                eq(dt, ConstantOperator.createVarchar("2026-11-02")));
+        ScalarOperator idEq = eq(id, ConstantOperator.createInt(1));
+        ScalarOperator predicate = Utils.compoundAnd(or, idEq);
+        LogicalHiveScanOperator scan = hiveScan(predicate);
+        prune(scan, List.of(or), List.of());
+        Assertions.assertEquals(List.of(or), ScanAppliedConjuncts.prunedPartitions(scan, predicate));
+        Assertions.assertEquals(idEq, calculator.removePartitionPredicate(predicate, scan, hiveCounted(scan, predicate)));
+    }
+
+    @Test
+    public void testHiveInexactPruningCountsEveryPartition() {
+        StatisticsCalculator calculator = new StatisticsCalculator();
+        ScalarOperator dtRange = ge(dt, ConstantOperator.createVarchar("2026-11-01"));
+        ScalarOperator castRange = ge(new CastOperator(DateType.DATE, dt),
+                ConstantOperator.createDate(LocalDateTime.of(2026, 11, 1, 0, 0)));
+        ScalarOperator predicate = Utils.compoundAnd(dtRange, castRange);
+
+        // the cast conjunct narrowed the kept partitions but kept some whose value does not convert: they are not the
+        // partitions of the exactly applied range alone, so the statistics count every partition and accept none
+        LogicalHiveScanOperator scan = hiveScan(predicate);
+        prune(scan, List.of(dtRange, castRange), List.of(castRange));
+        scan.getScanOperatorPredicates().getInexactPruningPartitionConjuncts().add(castRange);
+        Assertions.assertNull(ScanAppliedConjuncts.prunedPartitions(scan, predicate));
+        Assertions.assertEquals(predicate,
+                calculator.removePartitionPredicate(predicate, scan, hiveCounted(scan, predicate)));
+
+        // when it removed no partition the exact range keeps, the kept partitions are those of the range
+        LogicalHiveScanOperator redundant = hiveScan(predicate);
+        prune(redundant, List.of(dtRange, castRange), List.of(castRange));
+        redundant.getScanOperatorPredicates().getInexactPruningPartitionConjuncts().add(castRange);
+        redundant.getScanOperatorPredicates().setPartitionsKeptByExactConjuncts(true);
+        Assertions.assertEquals(List.of(dtRange), ScanAppliedConjuncts.prunedPartitions(redundant, predicate));
+        Assertions.assertEquals(castRange,
+                calculator.removePartitionPredicate(predicate, redundant, hiveCounted(redundant, predicate)));
+
+        // the same for an exactly applied partition conjunct that is not in the predicate (deduced by the pruner)
+        ScalarOperator deduced = eq(dt, ConstantOperator.createVarchar("2026-11-02"));
+        LogicalHiveScanOperator deducedScan = hiveScan(dtRange);
+        prune(deducedScan, List.of(dtRange, deduced), List.of());
+        Assertions.assertNull(ScanAppliedConjuncts.prunedPartitions(deducedScan, dtRange));
+    }
+
+    @Test
+    public void testHiveDerivedRangeIsNotApplied() {
+        // a range derived only to prune is not accepted; when it narrowed the kept partitions they are not the
+        // partitions of what is accepted, so the statistics count every partition
+        ScalarOperator derived = new InPredicateOperator(false, dt, ConstantOperator.createVarchar("2026-11-01"),
+                ConstantOperator.createVarchar("2026-11-02"));
+        derived.setFromPredicateRangeDerive(true);
+        ScalarOperator idEq = eq(id, ConstantOperator.createInt(1));
+        ScalarOperator predicate = Utils.compoundAnd(derived, idEq);
+        LogicalHiveScanOperator scan = hiveScan(predicate);
+        prune(scan, List.of(derived), List.of());
+        Assertions.assertNull(ScanAppliedConjuncts.prunedPartitions(scan, predicate));
+        // nor is it in the predicate the statistics estimate
+        Assertions.assertEquals(idEq, ScanStatisticsPredicates.estimated(scan.getTable(), predicate));
+
+        // derived from an exact OR, it removed no partition the OR keeps: the kept partitions are those of the OR
+        ScalarOperator or = Utils.compoundOr(eq(dt, ConstantOperator.createVarchar("2026-11-01")),
+                eq(dt, ConstantOperator.createVarchar("2026-11-02")));
+        ScalarOperator withOr = Utils.compoundAnd(or, derived, idEq);
+        LogicalHiveScanOperator orScan = hiveScan(withOr);
+        prune(orScan, List.of(or, derived), List.of());
+        Assertions.assertNull(ScanAppliedConjuncts.prunedPartitions(orScan, withOr));
+        orScan.getScanOperatorPredicates().setPartitionsKeptByExactConjuncts(true);
+        Assertions.assertEquals(List.of(or), ScanAppliedConjuncts.prunedPartitions(orScan, withOr));
     }
 
     @Test
@@ -312,8 +389,8 @@ public class RemoveHmsPaimonPartitionPredicateTest {
 
     @Test
     public void testPaimonColumnStatisticsMissingRemovesPrunedConjuncts() {
-        // column statistics asked for but missing in the table: the row count is planned from the splits the scan
-        // predicate pruned, so its partition conjuncts are not applied again
+        // column statistics asked for but missing in the table: the row count is counted from the splits the accepted
+        // partition conjuncts keep, so they are not applied again
         ScalarOperator dtRange = ge(dt, ConstantOperator.createVarchar("2026-10-01"));
         ScalarOperator idEq = eq(id, ConstantOperator.createInt(1));
         ScalarOperator predicate = Utils.compoundAnd(dtRange, idEq);
@@ -335,8 +412,8 @@ public class RemoveHmsPaimonPartitionPredicateTest {
         ScalarOperator idOr = CompoundPredicateOperator.or(eq(id, ConstantOperator.createInt(1)),
                 eq(id, ConstantOperator.createInt(2)));
         ScalarOperator predicate = Utils.compoundAnd(either, partial, idOr);
-        Assertions.assertEquals(List.of(either), PaimonMetadata.appliedConjuncts(
-                ((PaimonTable) paimonScan(predicate).getTable()).getNativeTable(), predicate));
+        Assertions.assertEquals(List.of(either), PaimonMetadata.acceptedConjuncts(
+                ((PaimonTable) paimonScan(predicate).getTable()).getNativeTable(), Utils.extractConjuncts(predicate)));
         Assertions.assertEquals(Utils.compoundAnd(partial, idOr),
                 calculator(false).removePartitionPredicate(predicate, paimonScan(predicate), paimonCounted(predicate)));
     }

@@ -59,6 +59,7 @@ import com.starrocks.transaction.TransactionStmtExecutor;
 import com.starrocks.type.DateType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.StringType;
+import com.starrocks.type.Type;
 import mockit.Expectations;
 import mockit.Mock;
 import mockit.MockUp;
@@ -73,6 +74,8 @@ import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -498,6 +501,32 @@ public class InsertPlanTest extends PlanTestBase {
         for (int i = 1; i <= 5; i++) {
             Assertions.assertTrue(row.get(i).isConstantNull(), columns.get(i).getName());
             Assertions.assertEquals(columns.get(i).getType(), row.get(i).getType());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testInsertMixedArrayDefault(boolean defaultFirst) throws Exception {
+        starRocksAssert.withTable("""
+                CREATE TABLE insert_mixed_array_default (
+                    id INT NOT NULL, v ARRAY<INT> NULL DEFAULT NULL
+                ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+                PROPERTIES ("replication_num" = "1")
+                """);
+        try {
+            String sql = "INSERT INTO insert_mixed_array_default VALUES " +
+                    (defaultFirst ? "(1, DEFAULT), (2, [7, 8])" : "(2, [7, 8]), (1, DEFAULT)");
+            InsertStmt stmt = (InsertStmt) SqlParser.parse(sql, connectContext.getSessionVariable().getSqlMode()).get(0);
+            ExecPlan plan = getInsertExecPlanObject(stmt, sql);
+            PhysicalValuesOperator values =
+                    Assertions.assertInstanceOf(PhysicalValuesOperator.class, plan.getPhysicalPlan().getOp());
+            Type targetType = stmt.getTargetTable().getBaseSchema().get(1).getType();
+            Assertions.assertEquals(targetType, values.getRows().get(0).get(1).getType());
+            Assertions.assertEquals(targetType, values.getRows().get(1).get(1).getType());
+            Assertions.assertTrue(values.getRows().get(defaultFirst ? 0 : 1).get(1).isConstantNull());
+            assertContains(plan.getExplainString(TExplainLevel.NORMAL), "2 | [7,8]");
+        } finally {
+            starRocksAssert.dropTable("insert_mixed_array_default");
         }
     }
 

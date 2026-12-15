@@ -21,8 +21,13 @@ import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
+import com.starrocks.common.util.concurrent.lock.AutoCloseableLock;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
+import com.starrocks.load.EtlStatus;
+import com.starrocks.load.loadv2.JobState;
+import com.starrocks.load.loadv2.LoadJobFinalOperation;
+import com.starrocks.metric.TableMetricsEntity;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.DmlType;
 import com.starrocks.server.GlobalStateMgr;
@@ -36,6 +41,7 @@ import com.starrocks.transaction.TableCommitInfo;
 import com.starrocks.transaction.TransactionState;
 import mockit.Mock;
 import mockit.MockUp;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
@@ -49,6 +55,7 @@ import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -131,6 +138,87 @@ public class StatisticsCollectionTriggerTest extends PlanTestBase {
                             DmlType.INSERT_INTO);
             Assertions.assertEquals(StatsConstants.AnalyzeType.SAMPLE, trigger.getAnalyzeType());
         }
+    }
+
+    private TransactionState preSplitLoadTransaction(Table table, PhysicalPartition partition) {
+        TransactionState txn = new TransactionState();
+        TableCommitInfo tableCommit = new TableCommitInfo(table.getId());
+        // Pre-split consumed version 2 without writing data.
+        PartitionCommitInfo commit = new PartitionCommitInfo(partition.getId(), 3, 1);
+        commit.setDataVersion(2);
+        tableCommit.addPartitionCommitInfo(commit);
+        txn.putIdToTableCommitInfo(table.getId(), tableCommit);
+        return txn;
+    }
+
+    @Test
+    public void triggerOnFirstLoadAfterPreSplit() throws Exception {
+        final String dbName = "test_statistics";
+        final String tableName = "t_first_load_after_pre_split";
+        starRocksAssert.withDatabase(dbName).useDatabase(dbName);
+        createPartitionedTable(tableName, "");
+
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(dbName);
+        OlapTable table = (OlapTable) db.getTable(tableName);
+        PhysicalPartition partition = table.getPartition("p1").getDefaultPhysicalPartition();
+        // A later load may already be visible when the first load's callback runs.
+        partition.updateVisibleVersion(4);
+        partition.setDataVersion(3);
+
+        // INSERT from a table and from FILES() share the same attachment.
+        TransactionState txn = preSplitLoadTransaction(table, partition);
+        txn.setTxnCommitAttachment(new InsertTxnCommitAttachment(Config.statistic_sample_collect_rows + 1));
+        StatisticsCollectionTrigger trigger = StatisticsCollectionTrigger.triggerOnFirstLoad(
+                txn, db, table, true, true, DmlType.INSERT_INTO);
+        Assertions.assertEquals(StatsConstants.AnalyzeType.SAMPLE, trigger.getAnalyzeType());
+
+        // Version 3 without a pre-split is a second load, even if FE row counts are still zero.
+        txn.getTableCommitInfo(table.getId()).getPartitionCommitInfo(partition.getId()).setDataVersion(3);
+        trigger = StatisticsCollectionTrigger.triggerOnFirstLoad(txn, db, table, true, true, DmlType.INSERT_INTO);
+        Assertions.assertNull(trigger.getAnalyzeType());
+    }
+
+    @Test
+    public void brokerLoadCollectsAfterPreSplitDataBecomesVisible() throws Exception {
+        final String dbName = "test_statistics";
+        final String tableName = "t_broker_load_after_pre_split";
+        starRocksAssert.withDatabase(dbName).useDatabase(dbName);
+        createPartitionedTable(tableName, "");
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(dbName);
+        OlapTable table = (OlapTable) db.getTable(tableName);
+        PhysicalPartition partition = table.getPartition("p1").getDefaultPhysicalPartition();
+        partition.updateVisibleVersion(2);
+        TransactionState txn = preSplitLoadTransaction(table, partition);
+        EtlStatus loadingStatus = new EtlStatus();
+        loadingStatus.increaseTableCounter(table.getId(), TableMetricsEntity.TABLE_LOAD_ROWS,
+                Config.statistic_sample_collect_rows + 1);
+        txn.setTxnCommitAttachment(new LoadJobFinalOperation(1, loadingStatus, 100, 0, 1, JobState.FINISHED, null));
+
+        CompletableFuture<Long> sampledVersion = new CompletableFuture<>();
+        AtomicBoolean collectionCanWrite = new AtomicBoolean();
+        new MockUp<StatisticExecutor>() {
+            @Mock
+            public AnalyzeStatus collectStatistics(ConnectContext context, StatisticsCollectJob job,
+                                                    AnalyzeStatus status, boolean refreshAsync, boolean resetWarehouse) {
+                long dataVersion = partition.getDataVersion();
+                collectionCanWrite.set(tryTableWriteLock(db, table));
+                sampledVersion.complete(dataVersion);
+                return status;
+            }
+        };
+        // Broker Load's afterVisible callback runs under the publisher's WRITE lock, before catalog apply.
+        try (AutoCloseableLock ignored = new AutoCloseableLock(db.getId(), table.getId(), LockType.WRITE)) {
+            StatisticsCollectionTrigger trigger = StatisticsCollectionTrigger.triggerOnFirstLoad(
+                    txn, db, table, false, false, DmlType.INSERT_INTO);
+            Assertions.assertEquals(StatsConstants.AnalyzeType.SAMPLE, trigger.getAnalyzeType());
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> sampledVersion.isDone() ||
+                    GlobalStateMgr.getCurrentState().getLockManager().dumpLockManager().stream()
+                            .anyMatch(info -> info.getRid() == table.getId() && !info.getWaiters().isEmpty()));
+            partition.updateVisibleVersion(3);
+            partition.setDataVersion(2);
+        }
+        Assertions.assertEquals(2L, sampledVersion.get(5, TimeUnit.SECONDS));
+        Assertions.assertTrue(collectionCanWrite.get(), "collection must run outside the table lock");
     }
 
     @Test

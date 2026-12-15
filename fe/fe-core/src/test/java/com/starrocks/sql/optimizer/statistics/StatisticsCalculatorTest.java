@@ -30,7 +30,7 @@ import com.starrocks.catalog.Table;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.tvr.TvrVersionRange;
-import com.starrocks.connector.iceberg.IcebergMetadata;
+import com.starrocks.connector.iceberg.IcebergManifestConjuncts;
 import com.starrocks.connector.statistics.ConnectorPartitionSummary;
 import com.starrocks.connector.statistics.ConnectorTableColumnStats;
 import com.starrocks.qe.ConnectContext;
@@ -57,6 +57,7 @@ import com.starrocks.sql.optimizer.dump.QueryDumpInfo;
 import com.starrocks.sql.optimizer.operator.AggType;
 import com.starrocks.sql.optimizer.operator.Operator;
 import com.starrocks.sql.optimizer.operator.Projection;
+import com.starrocks.sql.optimizer.operator.ScanOperatorPredicates;
 import com.starrocks.sql.optimizer.operator.UKFKConstraints;
 import com.starrocks.sql.optimizer.operator.logical.LogicalAggregationOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalEsScanOperator;
@@ -922,16 +923,20 @@ public class StatisticsCalculatorTest {
     public void testRemoveIcebergPartitionPredicateOnlyForPrunedConjuncts() {
         StatisticsCalculator calculator = new StatisticsCalculator();
 
-        // a string-to-temporal cast on the identity string partition column is not converted, but the connector
-        // prunes manifests / files with it against the partition values, so the row count already reflects it
+        // an equality on the identity string partition column is counted by the manifests, so it is removed
         LogicalIcebergScanOperator identity = icebergScan("partitioned_db", "t1");
+        ScalarOperator dateEq = new BinaryPredicateOperator(BinaryType.EQ, icebergColumn(identity, "date"),
+                ConstantOperator.createVarchar("2020-01-01"));
+        Assertions.assertEquals(ConstantOperator.TRUE,
+                calculator.removePartitionPredicate(dateEq, identity, icebergCounted(identity, dateEq)));
+        // ... but not with statistics that do not come from the planned files
+        Assertions.assertEquals(dateEq, calculator.removePartitionPredicate(dateEq, identity, null));
+        // a string-to-temporal cast of it is not accepted by the manifest count, so it stays
         ScalarOperator castEq = new BinaryPredicateOperator(BinaryType.EQ,
                 new CastOperator(DateType.DATETIME, icebergColumn(identity, "date")),
                 ConstantOperator.createDatetime(LocalDateTime.of(2020, 1, 1, 0, 0)));
-        Assertions.assertEquals(ConstantOperator.TRUE,
+        Assertions.assertEquals(castEq,
                 calculator.removePartitionPredicate(castEq, identity, icebergCounted(identity, castEq)));
-        // ... but not with statistics that do not come from the planned files
-        Assertions.assertEquals(castEq, calculator.removePartitionPredicate(castEq, identity, null));
         // shapes the manifest range check cannot prune with (a DATE cast, !=) keep every manifest, so they stay
         ScalarOperator castDateEq = new BinaryPredicateOperator(BinaryType.EQ,
                 new CastOperator(DateType.DATE, icebergColumn(identity, "date")),
@@ -959,13 +964,11 @@ public class StatisticsCalculatorTest {
             Assertions.assertEquals(ge, calculator.removePartitionPredicate(ge, scan, icebergCounted(scan, ge)), t[0]);
         }
 
-        // a comparison on the source column of a time transform is extrapolated into each manifest's row count
+        // a comparison on the source column of a time transform is not accepted by the manifest count, so it stays
         LogicalIcebergScanOperator day = icebergScan("partitioned_transforms_db", "t0_day");
         ScalarOperator dayGe = new BinaryPredicateOperator(BinaryType.GE, icebergColumn(day, "ts"),
                 ConstantOperator.createDatetime(LocalDateTime.of(2024, 1, 1, 0, 0)));
-        Assertions.assertEquals(ConstantOperator.TRUE,
-                calculator.removePartitionPredicate(dayGe, day, icebergCounted(day, dayGe)));
-        Assertions.assertEquals(dayGe, calculator.removePartitionPredicate(dayGe, day, null));
+        Assertions.assertEquals(dayGe, calculator.removePartitionPredicate(dayGe, day, icebergCounted(day, dayGe)));
         // with a known column statistic of ts the range still narrows rows inside the kept days, so it stays
         Statistics dayWithColumnStats = Statistics.builder().setStatsSource(Statistics.StatsSource.TABLE_METADATA)
                 .addColumnStatistic(icebergColumn(day, "ts"),
@@ -998,29 +1001,21 @@ public class StatisticsCalculatorTest {
                 ConstantOperator.createDatetime(LocalDateTime.of(2024, 1, 1, 0, 0)));
         Assertions.assertEquals(tsGe, calculator.removePartitionPredicate(tsGe, evolved, icebergCounted(evolved, tsGe)));
 
-        // after a partition transform evolution the file partition values are not read, so the cast residual keeps
-        // every file and the cast stays
-        new MockUp<IcebergTable>() {
-            @Mock
-            public boolean hasPartitionTransformedEvolution() {
-                return true;
-            }
-        };
-        Assertions.assertEquals(castEq, calculator.removePartitionPredicate(castEq, identity, icebergCounted(identity, castEq)));
     }
 
     private static final Statistics ICEBERG_TABLE_METADATA =
             Statistics.builder().setStatsSource(Statistics.StatsSource.TABLE_METADATA).build();
 
-    // The manifest statistics of the scan as the connector reports them: the conjuncts their row count includes.
+    // The manifest statistics of the scan as the connector reports them: the conjuncts it accepts (when every
+    // manifest's summary decides them; the count declines otherwise).
     private static Statistics icebergCounted(LogicalIcebergScanOperator scan, ScalarOperator predicate) {
         return icebergCounted(scan, predicate, ICEBERG_TABLE_METADATA);
     }
 
     private static Statistics icebergCounted(LogicalIcebergScanOperator scan, ScalarOperator predicate,
                                              Statistics counted) {
-        return Statistics.buildFrom(counted).setAppliedConjuncts(IcebergMetadata.manifestAppliedConjuncts(
-                (IcebergTable) scan.getTable(), predicate, counted, Set.of())).build();
+        return Statistics.buildFrom(counted).setAppliedConjuncts(IcebergManifestConjuncts.accepted(
+                (IcebergTable) scan.getTable(), Utils.extractConjuncts(predicate))).build();
     }
 
     private LogicalIcebergScanOperator icebergScan(String db, String tableName) {
@@ -1155,6 +1150,88 @@ public class StatisticsCalculatorTest {
         ExpressionContext expressionContext = new ExpressionContext(groupExpression);
         new StatisticsCalculator(expressionContext, columnRefFactory, optimizerContext).estimatorStats();
         Assertions.assertEquals(50, expressionContext.getStatistics().getOutputRowCount(), 0.001);
+    }
+
+    @Test
+    public void testHiveMetadataCountsKeptPartitionsOnlyWhenExactlyApplied() {
+        // The metadata statistics of a pruned Hive scan count the partitions whose keys they are given. They are given
+        // the kept partitions only when those are exactly the partitions of the conjuncts reported as applied; a
+        // conjunct that narrowed them only in part leaves them no keys, so they decline and the predicate is estimated.
+        // They are requested with the statistics predicate, without the ranges derived only to prune.
+        Table hiveTable = connectContext.getGlobalStateMgr().getMetadataMgr()
+                .getTable(connectContext, "hive0", "partitioned_db", "lineitem_par");
+        Map<ColumnRefOperator, Column> refToColumn = Maps.newHashMap();
+        Map<Column, ColumnRefOperator> columnToRef = Maps.newHashMap();
+        ColumnRefOperator shipDate = null;
+        List<Column> columns = hiveTable.getColumns();
+        for (int i = 0; i < columns.size(); i++) {
+            ColumnRefOperator ref = new ColumnRefOperator(i, columns.get(i).getType(), columns.get(i).getName(), true);
+            refToColumn.put(ref, columns.get(i));
+            columnToRef.put(columns.get(i), ref);
+            if (columns.get(i).getName().equals("l_shipdate")) {
+                shipDate = ref;
+            }
+        }
+        List<PartitionKey> allKeys = List.of(new PartitionKey(), new PartitionKey(), new PartitionKey());
+        List<List<PartitionKey>> requestedKeys = new ArrayList<>();
+        List<ScalarOperator> requestedPredicates = new ArrayList<>();
+        ColumnRefOperator finalShipDate = shipDate;
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public Statistics getTableStatistics(OptimizerContext session, String catalogName, Table table,
+                                                 Map<ColumnRefOperator, Column> cols,
+                                                 List<PartitionKey> partitionKeys, ScalarOperator predicate) {
+                requestedKeys.add(partitionKeys);
+                requestedPredicates.add(predicate);
+                double lo = Utils.getLongFromDateTime(LocalDateTime.of(1998, 1, 1, 0, 0));
+                double hi = Utils.getLongFromDateTime(LocalDateTime.of(1998, 1, 10, 0, 0));
+                // no keys: the connector declines and the policy plans with the default statistics
+                Statistics.Builder builder = Statistics.builder()
+                        .setOutputRowCount(partitionKeys == null ? 3000 : 100 * partitionKeys.size())
+                        .setStatsSource(partitionKeys == null ? Statistics.StatsSource.NONE
+                                : Statistics.StatsSource.TABLE_METADATA);
+                cols.keySet().forEach(col -> builder.addColumnStatistic(col, col.equals(finalShipDate)
+                        ? new ColumnStatistic(lo, hi, 0.0, 4.0, 10) : ColumnStatistic.unknown()));
+                return builder.build();
+            }
+        };
+
+        ScalarOperator equality = new BinaryPredicateOperator(BinaryType.EQ, shipDate,
+                ConstantOperator.createDate(LocalDateTime.of(1998, 1, 2, 0, 0)));
+        ScalarOperator derived = new InPredicateOperator(false, shipDate,
+                ConstantOperator.createDate(LocalDateTime.of(1998, 1, 2, 0, 0)),
+                ConstantOperator.createDate(LocalDateTime.of(1998, 1, 3, 0, 0)));
+        derived.setFromPredicateRangeDerive(true);
+        ScalarOperator predicate = Utils.compoundAnd(equality, derived);
+        for (boolean exact : List.of(true, false)) {
+            LogicalHiveScanOperator scan = new LogicalHiveScanOperator(hiveTable, refToColumn, columnToRef, -1,
+                    predicate);
+            ScanOperatorPredicates predicates = scan.getScanOperatorPredicates();
+            for (int i = 0; i < allKeys.size(); i++) {
+                predicates.getIdToPartitionKey().put((long) i, allKeys.get(i));
+            }
+            predicates.getPartitionConjuncts().add(equality);
+            if (!exact) {
+                predicates.getNoEvalPartitionConjuncts().add(equality);
+                predicates.getInexactPruningPartitionConjuncts().add(equality);
+            }
+            predicates.setSelectedPartitionIds(List.of(1L));
+            GroupExpression groupExpression = new GroupExpression(scan, Lists.newArrayList());
+            groupExpression.setGroup(new Group(0));
+            ExpressionContext expressionContext = new ExpressionContext(groupExpression);
+            new StatisticsCalculator(expressionContext, columnRefFactory, optimizerContext).estimatorStats();
+            Assertions.assertEquals(equality, requestedPredicates.get(requestedPredicates.size() - 1));
+            List<PartitionKey> keys = requestedKeys.get(requestedKeys.size() - 1);
+            if (exact) {
+                // the kept partition's rows, with the equality applied
+                Assertions.assertEquals(1, keys.size());
+                Assertions.assertEquals(100, expressionContext.getStatistics().getOutputRowCount(), 0.001);
+            } else {
+                // no keys; the default rows, with the equality estimated
+                Assertions.assertNull(keys);
+                Assertions.assertEquals(300, expressionContext.getStatistics().getOutputRowCount(), 0.001);
+            }
+        }
     }
 
     private void estimateIcebergScan(Table icebergTable, Map<ColumnRefOperator, Column> refToColumn,

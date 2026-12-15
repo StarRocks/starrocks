@@ -1279,6 +1279,17 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
     }
 
     @Test
+    public void testAddColumnIfNotExistsRequiresAlterPrivilege() throws Exception {
+        for (String clause : List.of("k4 int", "new_column int", "(k4 int)", "(k4 int, new_column int)")) {
+            verifyGrantRevoke(
+                    "alter table db1.tbl1 add column if not exists " + clause,
+                    "grant ALTER on db1.tbl1 to test",
+                    "revoke ALTER on db1.tbl1 from test",
+                    "Access denied; you need (at least one of) the ALTER privilege(s) on TABLE tbl1 for this operation");
+        }
+    }
+
+    @Test
     public void testShowDynamicPartitionTables() throws Exception {
         ConnectContext ctx = starRocksAssert.getCtx();
         StatementBase statement = UtFrameUtils.parseStmtWithNewParser("SHOW DYNAMIC PARTITION TABLES from db1", ctx);
