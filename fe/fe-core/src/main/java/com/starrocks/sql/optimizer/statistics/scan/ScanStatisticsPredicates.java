@@ -31,7 +31,9 @@ import com.starrocks.sql.optimizer.rewrite.FunctionPreimage;
 import io.delta.kernel.internal.actions.Metadata;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Function;
 
 /**
@@ -79,23 +81,31 @@ public final class ScanStatisticsPredicates {
                 }
             }
         }
-        Function<List<ScalarOperator>, List<ScalarOperator>> preimage = preimages(table);
-        if (preimage == null) {
+        Preimages preimages = preimages(table);
+        if (preimages == null) {
             return predicate;
         }
         // every preimage the source derives from the conjuncts, those of several conjuncts together included
-        List<ScalarOperator> derived = preimage.apply(conjuncts);
-        if (derived.isEmpty()) {
+        if (preimages.own(conjuncts).isEmpty()) {
             return predicate;
         }
         // A conjunct the statistics estimate specially, one not to be estimated, is kept as it is: a preimage of it
         // would be estimated as a new predicate.
         List<ScalarOperator> plain = conjuncts.stream().filter(conjunct -> !conjunct.isNotEvalEstimate()).toList();
-        List<ScalarOperator> derivedFromPlain = plain.size() == conjuncts.size() ? derived : preimage.apply(plain);
+        // The conjuncts a preimage comes from together (year(c) = 2024 and month(c) = 3) are replaced by it as a group
+        // (the March range): it is exactly their conjunction, so their own preimages (the year range) would only
+        // estimate part of the group a second time.
+        Map<ScalarOperator, ExternalScanPredicates.JointPreimage> groups = new HashMap<>();
+        for (ExternalScanPredicates.JointPreimage joint : preimages.joint(plain)) {
+            if (!joint.pieces().isEmpty() && joint.inputs().stream().noneMatch(groups::containsKey)) {
+                joint.inputs().forEach(input -> groups.put(input, joint));
+            }
+        }
         List<ScalarOperator> estimated = new ArrayList<>();
         for (ScalarOperator conjunct : conjuncts) {
-            List<ScalarOperator> pieces = plain.contains(conjunct)
-                    ? replacement(preimage, plain, conjunct, derivedFromPlain) : List.of();
+            ExternalScanPredicates.JointPreimage joint = groups.get(conjunct);
+            List<ScalarOperator> pieces = joint != null ? joint.pieces()
+                    : plain.contains(conjunct) ? own(preimages, conjunct) : List.of();
             if (pieces.isEmpty()) {
                 addIfAbsent(estimated, conjunct);
             } else {
@@ -105,23 +115,12 @@ public final class ScanStatisticsPredicates {
         return Utils.compoundAnd(estimated);
     }
 
-    // What `conjunct` is estimated as: its own preimage, or, for one that has none alone (month(c) = 3), the preimage
-    // it derives together with others (year(c) = 2024: the March range, which is exactly the two of them); empty to
-    // keep it as it is.
-    private static List<ScalarOperator> replacement(Function<List<ScalarOperator>, List<ScalarOperator>> preimage,
-                                                    List<ScalarOperator> conjuncts, ScalarOperator conjunct,
-                                                    List<ScalarOperator> derived) {
+    // What a conjunct not in a group is estimated as: its own preimage; empty to keep it as it is (month(c) = 3 alone).
+    private static List<ScalarOperator> own(Preimages preimages, ScalarOperator conjunct) {
         if (conjunct.getChildren().isEmpty() || !(conjunct.getChild(0) instanceof CallOperator)) {
             return List.of();
         }
-        List<ScalarOperator> own = preimage.apply(List.of(conjunct));
-        if (!own.isEmpty()) {
-            return own;
-        }
-        List<ScalarOperator> others = new ArrayList<>(conjuncts);
-        others.remove(conjunct);
-        List<ScalarOperator> withoutIt = preimage.apply(others);
-        return derived.stream().filter(piece -> !withoutIt.contains(piece)).toList();
+        return preimages.own(List.of(conjunct));
     }
 
     private static void addIfAbsent(List<ScalarOperator> conjuncts, ScalarOperator conjunct) {
@@ -136,9 +135,32 @@ public final class ScanStatisticsPredicates {
                 || table instanceof HiveTable || table instanceof HudiTable;
     }
 
-    // The preimages of conjuncts split into conjuncts, as the connector of `table` prunes with them; null for a table
-    // whose statistics take the predicate as it is.
-    private static Function<List<ScalarOperator>, List<ScalarOperator>> preimages(Table table) {
+    // The preimages a connector prunes with: all those of some conjuncts split into conjuncts, and those that come from
+    // several conjuncts together with the conjuncts they come from.
+    private interface Preimages {
+        List<ScalarOperator> own(List<ScalarOperator> conjuncts);
+
+        List<ExternalScanPredicates.JointPreimage> joint(List<ScalarOperator> conjuncts);
+    }
+
+    private static Preimages preimages(Function<List<ScalarOperator>, List<ScalarOperator>> own,
+                                       Function<List<ScalarOperator>, List<ExternalScanPredicates.JointPreimage>> joint) {
+        return new Preimages() {
+            @Override
+            public List<ScalarOperator> own(List<ScalarOperator> conjuncts) {
+                return own.apply(conjuncts);
+            }
+
+            @Override
+            public List<ExternalScanPredicates.JointPreimage> joint(List<ScalarOperator> conjuncts) {
+                return joint.apply(conjuncts);
+            }
+        };
+    }
+
+    // The preimages of the connector of `table`, as it prunes with them; null for a table whose statistics take the
+    // predicate as it is.
+    private static Preimages preimages(Table table) {
         try {
             if (table instanceof IcebergTable icebergTable) {
                 org.apache.iceberg.Table nativeTable = icebergTable.getNativeTable();
@@ -147,22 +169,28 @@ public final class ScanStatisticsPredicates {
                 }
                 FunctionPreimage.ColumnResolver resolver =
                         ScalarOperatorToIcebergExpr.preimageResolver(nativeTable.schema().asStruct());
-                return conjuncts -> ExternalScanPredicates.forFileSkipping(ExternalScanPredicates.Connector.ICEBERG,
-                        conjuncts, resolver);
+                return preimages(
+                        conjuncts -> ExternalScanPredicates.forFileSkipping(ExternalScanPredicates.Connector.ICEBERG,
+                                conjuncts, resolver),
+                        conjuncts -> ExternalScanPredicates.jointForFileSkipping(
+                                ExternalScanPredicates.Connector.ICEBERG, conjuncts, resolver));
             }
             if (table instanceof DeltaLakeTable deltaLakeTable) {
                 Metadata metadata = deltaLakeTable.getDeltaMetadata();
                 if (metadata == null) {
                     return null;
                 }
-                return conjuncts -> DeltaLakePreimagePredicates.forFileSkipping(conjuncts, metadata.getSchema());
+                return preimages(
+                        conjuncts -> DeltaLakePreimagePredicates.forFileSkipping(conjuncts, metadata.getSchema()),
+                        conjuncts -> DeltaLakePreimagePredicates.jointForFileSkipping(conjuncts, metadata.getSchema()));
             }
             if (table instanceof PaimonTable paimonTable) {
                 org.apache.paimon.table.Table nativeTable = paimonTable.getNativeTable();
                 if (nativeTable == null) {
                     return null;
                 }
-                return conjuncts -> PaimonPartitionPredicates.preimages(nativeTable, conjuncts);
+                return preimages(conjuncts -> PaimonPartitionPredicates.preimages(nativeTable, conjuncts),
+                        conjuncts -> PaimonPartitionPredicates.jointPreimages(nativeTable, conjuncts));
             }
         } catch (RuntimeException e) {
             // the table's schema could not be read: the statistics take the predicate as it is

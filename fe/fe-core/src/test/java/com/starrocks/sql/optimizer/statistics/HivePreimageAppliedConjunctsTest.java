@@ -30,6 +30,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates;
 import com.starrocks.sql.optimizer.rewrite.FunctionPreimage;
 import com.starrocks.sql.optimizer.statistics.scan.ScanAppliedConjuncts;
 import com.starrocks.sql.optimizer.statistics.scan.ScanPredicateStatistics;
@@ -45,6 +46,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 // A function conjunct on a Hive partition column whose preimage the pruner applied exactly (e.g.
@@ -226,6 +228,74 @@ public class HivePreimageAppliedConjunctsTest {
         Assertions.assertTrue(ScanAppliedConjuncts.preimagePieces(scan, monthEq).isEmpty());
         prune(scan, List.of(monthEq), List.of(monthEq));
         Assertions.assertEquals(predicate, calculator.removePartitionPredicate(predicate, scan, counted(scan, predicate)));
+    }
+
+    @Test
+    public void testJointPreimageAcceptsItsConjunctsAsAGroup() {
+        StatisticsCalculator calculator = new StatisticsCalculator();
+        // year(dt) = 1992 and month(dt) = 3 prune by the March range together; month(dt) = 3 has no preimage alone
+        ScalarOperator yearEq = yearEq(dt);
+        ScalarOperator monthEq = new BinaryPredicateOperator(BinaryType.EQ,
+                new CallOperator("month", IntegerType.TINYINT, List.of(dt)), ConstantOperator.createInt(3));
+        ScalarOperator predicate = Utils.compoundAnd(yearEq, monthEq, idEq);
+        LogicalHiveScanOperator scan = hiveScan(predicate);
+        // what OptExternalPartitionPruner#conjunctsToClassify adds: the preimages of all the conjuncts together, the
+        // year range and the March range
+        List<ScalarOperator> pieces = ExternalScanPredicates.forPartitionPruning(ExternalScanPredicates.Connector.HIVE,
+                List.of(yearEq, monthEq, idEq), ExternalScanPredicates.scanTemporalColumns(
+                        scan.getColRefToColumnMetaMap()), Set.of(dt));
+        Assertions.assertEquals(List.of("3: dt >= 1992-01-01", "3: dt < 1993-01-01", "3: dt >= 1992-03-01",
+                "3: dt < 1992-04-01"), pieces.stream().map(ScalarOperator::toString).collect(Collectors.toList()));
+        List<ScalarOperator> partitionConjuncts = new ArrayList<>(List.of(yearEq, monthEq));
+        partitionConjuncts.addAll(pieces);
+        prune(scan, partitionConjuncts, List.of(yearEq, monthEq));
+        // the kept partitions are the March ones: both conjuncts are accepted, neither alone
+        Assertions.assertEquals(List.of(yearEq, monthEq), ScanAppliedConjuncts.prunedPartitions(scan, predicate));
+        Assertions.assertEquals(idEq, calculator.removePartitionPredicate(predicate, scan, counted(scan, predicate)));
+
+        // the pruner could not evaluate the March range's upper bound (e.g. on a NULL partition value) while its lower
+        // bound narrowed the kept partitions: the group is not accepted, and year(dt) = 1992 alone does not hold the
+        // kept partitions, so the statistics count every partition
+        LogicalHiveScanOperator half = hiveScan(predicate);
+        prune(half, partitionConjuncts, List.of(yearEq, monthEq, pieces.get(3)));
+        Assertions.assertNull(ScanAppliedConjuncts.prunedPartitions(half, predicate));
+        Assertions.assertEquals(predicate, calculator.removePartitionPredicate(predicate, half, counted(half, predicate)));
+
+        // without the year, month(dt) = 3 is not pruned by a range and is not accepted
+        ScalarOperator monthPredicate = Utils.compoundAnd(monthEq, idEq);
+        LogicalHiveScanOperator monthOnly = hiveScan(monthPredicate);
+        prune(monthOnly, List.of(monthEq), List.of(monthEq));
+        Assertions.assertEquals(List.of(), ScanAppliedConjuncts.prunedPartitions(monthOnly, monthPredicate));
+    }
+
+    @Test
+    public void testJointPreimageRefinesItsColumnAsAGroup() {
+        List<ScalarOperator> estimated = new ArrayList<>();
+        ScanPredicateStatistics statistics = new ScanPredicateStatistics((conjuncts, stats) -> {
+            estimated.addAll(conjuncts);
+            return stats;
+        }, null);
+        // year(dt) = 1992 and quarter(dt) = 1, accepted as a group: dt is refined by the first quarter's range alone,
+        // neither by the year range nor by quarter(dt) = 1, whose default selectivity would cap the NDV of dt again
+        ScalarOperator yearEq = yearEq(dt);
+        ScalarOperator quarterEq = new BinaryPredicateOperator(BinaryType.EQ,
+                new CallOperator("quarter", IntegerType.INT, List.of(dt)), ConstantOperator.createInt(1));
+        ScalarOperator predicate = Utils.compoundAnd(yearEq, quarterEq, idEq);
+        LogicalHiveScanOperator scan = hiveScan(predicate);
+        List<ScalarOperator> pieces = ExternalScanPredicates.forPartitionPruning(ExternalScanPredicates.Connector.HIVE,
+                List.of(yearEq, quarterEq, idEq), ExternalScanPredicates.scanTemporalColumns(
+                        scan.getColRefToColumnMetaMap()), Set.of(dt));
+        List<ScalarOperator> partitionConjuncts = new ArrayList<>(List.of(yearEq, quarterEq));
+        partitionConjuncts.addAll(pieces);
+        prune(scan, partitionConjuncts, List.of(yearEq, quarterEq));
+        Assertions.assertEquals(List.of(yearEq, quarterEq), ScanAppliedConjuncts.prunedPartitions(scan, predicate));
+
+        statistics.estimate(predicate, scan, counted(scan, predicate));
+        Assertions.assertEquals(2, estimated.size(), estimated.toString());
+        Assertions.assertEquals(idEq, estimated.get(0));
+        Assertions.assertEquals(List.of("3: dt >= 1992-01-01", "3: dt < 1992-04-01", "1: id = 1"),
+                Utils.extractConjuncts(estimated.get(1)).stream().map(ScalarOperator::toString)
+                        .collect(Collectors.toList()));
     }
 
     @Test

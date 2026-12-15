@@ -15,7 +15,14 @@
 package com.starrocks.sql.optimizer.statistics.scan;
 
 import com.starrocks.catalog.Column;
+import com.starrocks.catalog.DeltaLakeTable;
+import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.PaimonTable;
+<<<<<<< HEAD
+=======
+import com.starrocks.catalog.StarRocksExternalTable;
+import com.starrocks.catalog.Table;
+>>>>>>> 28d3df1a0e9... [Enhancement][RB-1306] Replace or accept the conjuncts of a joint preimage as a group in scan statistics (#73962)
 import com.starrocks.connector.paimon.PaimonMetadata;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.ast.expression.BinaryType;
@@ -29,6 +36,11 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.FunctionPreimage;
 import com.starrocks.type.DateType;
 import com.starrocks.type.IntegerType;
+import io.delta.kernel.internal.actions.Metadata;
+import io.delta.kernel.types.StructType;
+import io.delta.kernel.types.TimestampNTZType;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.types.Types;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
@@ -102,15 +114,75 @@ public class ScanStatisticsPredicatesTest {
         Assertions.assertTrue(FunctionPreimage.isDisjunction(estimated.get(0)), estimated.toString());
     }
 
+    // a table of each connector whose statistics take preimages, with the columns dt DATE, ts9 and id INT
+    private static List<Table> tables() {
+        org.apache.iceberg.Table icebergNative = Mockito.mock(org.apache.iceberg.Table.class);
+        Mockito.when(icebergNative.schema()).thenReturn(new Schema(
+                Types.NestedField.optional(1, "dt", Types.DateType.get()),
+                Types.NestedField.optional(2, "ts9", Types.TimestampType.withoutZone()),
+                Types.NestedField.optional(3, "id", Types.IntegerType.get())));
+        IcebergTable iceberg = Mockito.mock(IcebergTable.class);
+        Mockito.when(iceberg.getNativeTable()).thenReturn(icebergNative);
+
+        Metadata deltaMetadata = Mockito.mock(Metadata.class);
+        Mockito.when(deltaMetadata.getSchema()).thenReturn(new StructType()
+                .add("dt", io.delta.kernel.types.DateType.DATE)
+                .add("ts9", TimestampNTZType.TIMESTAMP_NTZ)
+                .add("id", io.delta.kernel.types.IntegerType.INTEGER));
+        DeltaLakeTable delta = Mockito.mock(DeltaLakeTable.class);
+        Mockito.when(delta.getDeltaMetadata()).thenReturn(deltaMetadata);
+        return List.of(iceberg, delta, paimonTable());
+    }
+
     @Test
     public void testYearAndMonthAreEstimatedByTheirJointPreimage() {
-        // month(dt) = 3 alone has no preimage; with year(dt) = 2024 the two derive the March range, which is exactly
-        // the two of them: month(dt) = 3 is taken as that range
+        // with year(dt) = 2024, month(dt) = 3 derives the March range, which is exactly the two of them: the two are
+        // replaced by it as a group, and the year range is not estimated a second time next to it
         ScalarOperator yearEq = eq(call("year", dt), 2024);
         ScalarOperator monthEq = eq(call("month", dt), 3);
-        Assertions.assertEquals(List.of("1: dt >= 2024-01-01", "1: dt < 2025-01-01", "1: dt >= 2024-03-01",
-                        "1: dt < 2024-04-01"),
-                strings(ScanStatisticsPredicates.estimated(paimonTable(), Utils.compoundAnd(yearEq, monthEq))));
+        for (Table table : tables()) {
+            String name = table.getClass().getSimpleName();
+            Assertions.assertEquals(List.of("1: dt >= 2024-03-01", "1: dt < 2024-04-01", "3: id = 1"),
+                    strings(ScanStatisticsPredicates.estimated(table, Utils.compoundAnd(yearEq, monthEq, idEq))),
+                    name);
+            // in either order, and with the conjuncts apart
+            Assertions.assertEquals(List.of("3: id = 1", "1: dt >= 2024-03-01", "1: dt < 2024-04-01"),
+                    strings(ScanStatisticsPredicates.estimated(table, Utils.compoundAnd(idEq, monthEq, yearEq))),
+                    name);
+            // January: the March range's lower bound is the year range's, and the year's upper bound is still dropped
+            Assertions.assertEquals(List.of("1: dt >= 2024-01-01", "1: dt < 2024-02-01"),
+                    strings(ScanStatisticsPredicates.estimated(table,
+                            Utils.compoundAnd(yearEq, eq(call("month", dt), 1)))), name);
+            // year(dt) = 2024 alone is the year range; month(dt) = 3 alone has no preimage and is kept
+            Assertions.assertEquals(List.of("1: dt >= 2024-01-01", "1: dt < 2025-01-01"),
+                    strings(ScanStatisticsPredicates.estimated(table, yearEq)), name);
+            Assertions.assertSame(monthEq, ScanStatisticsPredicates.estimated(table, monthEq), name);
+        }
+    }
+
+    @Test
+    public void testYearOutsideTheGroupKeepsItsOwnPreimage() {
+        // the March range comes from year(dt) = 2025 (the last year on the column) and month(dt) = 3; year(dt) = 2024
+        // is not in that group and is estimated as its own range
+        ScalarOperator year2024 = eq(call("year", dt), 2024);
+        ScalarOperator year2025 = eq(call("year", dt), 2025);
+        ScalarOperator monthEq = eq(call("month", dt), 3);
+        Assertions.assertEquals(List.of("1: dt >= 2024-01-01", "1: dt < 2025-01-01", "1: dt >= 2025-03-01",
+                        "1: dt < 2025-04-01"),
+                strings(ScanStatisticsPredicates.estimated(paimonTable(),
+                        Utils.compoundAnd(year2024, year2025, monthEq))));
+    }
+
+    @Test
+    public void testQuarterInListIsEstimatedByItsJointPreimage() {
+        // quarter(dt) IN (1, 3) with year(dt) = 2024: one OR of the two quarter ranges
+        ScalarOperator yearEq = eq(call("year", dt), 2024);
+        ScalarOperator quarterIn = new InPredicateOperator(false, call("quarter", dt), ConstantOperator.createInt(1),
+                ConstantOperator.createInt(3));
+        List<ScalarOperator> estimated = Utils.extractConjuncts(
+                ScanStatisticsPredicates.estimated(paimonTable(), Utils.compoundAnd(yearEq, quarterIn)));
+        Assertions.assertEquals(1, estimated.size(), estimated.toString());
+        Assertions.assertTrue(FunctionPreimage.isDisjunction(estimated.get(0)), estimated.toString());
     }
 
     @Test
