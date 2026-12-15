@@ -465,15 +465,6 @@ products: [oss, enterprise, cloud, anywhere]
 - 标签：`fstype`（`cachefs`）
 - 描述：存算分离集群读取云原生表文件时 Data Cache 的累计未命中次数。每次读取最多涉及一个缓存块。按字节统计的指标参见 `default_cache_miss_bytes`。
 
-<<<<<<< HEAD
-=======
-## `gtid_timestamp_ahead_of_clock_ms`
-
-- 单位: 毫秒
-- 类型: 瞬时
-- 标签: `is_leader`
-- 描述: Leader FE 上 gtid 发号器最近一条时间戳相对本机墙上时钟快多少（`max(0, lastTimestamp - now)`）。正值表示发号器快于本机时钟。切主后通常不超过 `gtid_batch_window_ms`，墙上时钟追上后回到 `0`。若长期远大于该窗口，说明曾经发出的时间戳已远快于本机时钟并已写入元数据。仅 Leader FE 上报（`is_leader="true"`）。尚未发过号，或墙上时钟已经追上时，均为 `0`。
-
 ## `heap_actual_size_bytes`
 
 - 单位：字节
@@ -494,7 +485,6 @@ products: [oss, enterprise, cloud, anywhere]
   - 该值不包含 Java 堆以外的内存，例如 direct buffer 和 Metaspace。
   - FE 启动后老年代还没有被回收过时，该值为 `0`；JVM 不提供计算所需的数据时，该值为 `-1`。
 
->>>>>>> a079c01 ([Enhancement] Add FE metrics for the heap after GC and for the memory of the process (#86895))
 ## `hive_write_bytes`
 
 - 单位: 字节
