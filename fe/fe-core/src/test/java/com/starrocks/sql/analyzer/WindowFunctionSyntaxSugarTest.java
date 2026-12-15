@@ -14,9 +14,9 @@
 
 package com.starrocks.sql.analyzer;
 
+import com.starrocks.analysis.AnalyticExpr;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.SelectRelation;
-import com.starrocks.sql.ast.expression.AnalyticExpr;
 import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
@@ -38,7 +38,7 @@ public class WindowFunctionSyntaxSugarTest {
     public void testBoolOrAggWithOver() {
         QueryStatement stmt = (QueryStatement) analyzeSuccess("select v1, boolor_agg(v2 > 1) over () from t0");
         AnalyticExpr analyticExpr = (AnalyticExpr) ((SelectRelation) stmt.getQueryRelation()).getOutputExpression().get(1);
-        Assertions.assertEquals("bool_or", analyticExpr.getFnCall().getFunctionName());
+        Assertions.assertEquals("bool_or", analyticExpr.getFnCall().getFnName().getFunction());
 
         analyzeSuccess("select v1, boolor_agg(v2 > 1) over (partition by v3) from t0");
         analyzeSuccess("select v1, boolor_agg(v2 > 1) over (partition by v3 order by v1) from t0");
