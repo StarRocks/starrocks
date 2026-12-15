@@ -14,9 +14,12 @@
 
 #include "storage_primitive/tablet_info.h"
 
+#include <cstring>
+
 #include "base/string/string_parser.hpp"
 #include "column/binary_column.h"
 #include "column/chunk.h"
+#include "column/nullable_column.h"
 #include "exprs/expr.h"
 #include "exprs/expr_context.h"
 #include "exprs/expr_executor.h"
@@ -610,17 +613,67 @@ Status OlapTablePartitionParam::remove_partitions(const std::vector<int64_t>& pa
     return Status::OK();
 }
 
+namespace {
+
+// A CHAR value ends at its first NUL in storage: BE pads it with NULs and cuts it at the first NUL wherever it reads
+// one. Returns the CHAR column with each value cut that way; an empty slice may have no buffer, so it never reaches
+// strnlen.
+MutableColumnPtr cut_char_column_at_nul(Column* column) {
+    const auto* data = down_cast<const BinaryColumn*>(ColumnHelper::get_data_column(column));
+    auto cut = BinaryColumn::create();
+    cut->reserve(data->size());
+    for (size_t i = 0; i < data->size(); ++i) {
+        Slice value = data->get_slice(i);
+        value.size = value.size > 0 ? strnlen(value.data, value.size) : 0;
+        cut->append(value);
+    }
+    if (column->is_nullable()) {
+        return NullableColumn::create(std::move(cut), down_cast<NullableColumn*>(column)->null_column());
+    }
+    return cut;
+}
+
+} // namespace
+
 Status OlapTablePartitionParam::_find_tablets_with_list_partition(
         Chunk* chunk, const MutableColumns& partition_columns, const std::vector<uint32_t>& hashes,
         std::vector<OlapTablePartition*>* partitions, std::vector<uint8_t>* selection,
         std::vector<int>* invalid_row_indexs, std::vector<std::vector<std::string>>* partition_not_exist_row_values) {
     size_t num_rows = chunk->num_rows();
-    ChunkRow row(&partition_columns, 0);
 
+    // OlapTableSink routes a row before it pads the row's CHAR slots, so a CHAR row value can still carry a NUL and
+    // the bytes after it. FE cuts a CHAR LIST partition value at its first NUL (PartitionValue.getNativeValue), as BE
+    // reads a CHAR value, so look the row up by its value cut the same way: 'a' and 'a\0b' are both the CHAR value
+    // 'a' and both go to the partition VALUES IN ('a'), which VALUES IN ('a\0b') also is.
+    MutableColumns cut_columns;
+    const MutableColumns* lookup_columns = &partition_columns;
+    bool has_char_column = false;
+    for (auto* slot_desc : _partition_slot_descs) {
+        has_char_column |= slot_desc->type().type == TYPE_CHAR;
+    }
+    if (has_char_column) {
+        cut_columns.reserve(partition_columns.size());
+        for (size_t j = 0; j < partition_columns.size(); ++j) {
+            if (_partition_slot_descs[j]->type().type == TYPE_CHAR) {
+                cut_columns.emplace_back(cut_char_column_at_nul(partition_columns[j].get()));
+            } else {
+                cut_columns.emplace_back(partition_columns[j]->as_mutable_ptr());
+            }
+        }
+        lookup_columns = &cut_columns;
+    }
+    ChunkRow row(lookup_columns, 0);
+
+    // A row no partition takes asks FE for a partition with its own value, uncut: FE cuts a CHAR value itself, and
+    // tells the uncut NULL partition marker from a value that only starts with it. Rows that cut to the same value
+    // ask once.
     std::vector<const Column*> partition_data_columns;
+    std::vector<const Column*> lookup_data_columns;
     partition_data_columns.reserve(partition_columns.size());
-    for (auto& column : *(row.columns)) {
-        partition_data_columns.emplace_back(ColumnHelper::get_data_column(column.get()));
+    lookup_data_columns.reserve(partition_columns.size());
+    for (size_t j = 0; j < partition_columns.size(); ++j) {
+        partition_data_columns.emplace_back(ColumnHelper::get_data_column(partition_columns[j].get()));
+        lookup_data_columns.emplace_back(ColumnHelper::get_data_column((*lookup_columns)[j].get()));
     }
 
     int partition_column_size = partition_columns.size();
@@ -638,18 +691,20 @@ Status OlapTablePartitionParam::_find_tablets_with_list_partition(
             (*partitions)[i] = part;
         } else {
             if (partition_not_exist_row_values) {
-                auto partition_value_items = std::make_unique<std::vector<std::string>>();
+                std::vector<std::string> lookup_value_items;
+                std::vector<std::string> partition_value_items;
                 for (int j = 0; j < partition_column_size; ++j) {
-                    auto& raw_column = (*(row.columns))[j];
-                    if (raw_column->is_null(i)) {
-                        partition_value_items->emplace_back(STARROCKS_DEFAULT_PARTITION_VALUE);
+                    if (partition_columns[j]->is_null(i)) {
+                        lookup_value_items.emplace_back(STARROCKS_DEFAULT_PARTITION_VALUE);
+                        partition_value_items.emplace_back(STARROCKS_DEFAULT_PARTITION_VALUE);
                     } else {
-                        partition_value_items->emplace_back(partition_data_columns[j]->raw_item_value(i));
+                        lookup_value_items.emplace_back(lookup_data_columns[j]->raw_item_value(i));
+                        partition_value_items.emplace_back(partition_data_columns[j]->raw_item_value(i));
                     }
                 }
-                auto r = partition_columns_set.insert(*partition_value_items);
+                auto r = partition_columns_set.insert(std::move(lookup_value_items));
                 if (r.second) {
-                    (*partition_not_exist_row_values).emplace_back(*partition_value_items);
+                    (*partition_not_exist_row_values).emplace_back(std::move(partition_value_items));
                 }
             } else {
                 VLOG(3) << "partition not exist chunk row:" << chunk->debug_row(i) << " partition row "
