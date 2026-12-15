@@ -240,6 +240,7 @@ import com.starrocks.sql.optimizer.rewrite.ReplaceColumnRefRewriter;
 import com.starrocks.sql.optimizer.rule.tree.prunesubfield.SubfieldAccessPathNormalizer;
 import com.starrocks.sql.optimizer.rule.tree.prunesubfield.SubfieldExpressionCollector;
 import com.starrocks.sql.optimizer.statistics.Statistics;
+import com.starrocks.sql.optimizer.transformer.MatchGinProperties;
 import com.starrocks.thrift.TBrokerFileStatus;
 import com.starrocks.thrift.TExpr;
 import com.starrocks.thrift.TFileScanType;
@@ -1194,6 +1195,7 @@ public class PlanFragmentBuilder {
 
             partitionCols = Sets.newHashSet();
             for (ScalarOperator predicate : predicates) {
+                predicate = MatchGinProperties.bindToScan(predicate, referenceTable, node.getColRefToColumnMetaMap());
                 Expr p = ScalarOperatorToExpr.buildExecExpression(predicate, formatterContext);
                 scanNode.getConjuncts().add(p);
 

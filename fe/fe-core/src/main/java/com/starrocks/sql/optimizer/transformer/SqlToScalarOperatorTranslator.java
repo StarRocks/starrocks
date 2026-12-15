@@ -20,17 +20,13 @@ import com.google.common.collect.Maps;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionSet;
-import com.starrocks.catalog.Index;
-import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.SqlFunction;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
-import com.starrocks.common.InvertedIndexParams;
 import com.starrocks.common.Pair;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.ExpressionAnalyzer;
-import com.starrocks.sql.analyzer.IndexAnalyzer;
 import com.starrocks.sql.analyzer.IntervalSeconds;
 import com.starrocks.sql.analyzer.RelationFields;
 import com.starrocks.sql.analyzer.RelationId;
@@ -38,7 +34,6 @@ import com.starrocks.sql.analyzer.ResolvedField;
 import com.starrocks.sql.analyzer.Scope;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.AstVisitorExtendInterface;
-import com.starrocks.sql.ast.IndexDef;
 import com.starrocks.sql.ast.ParseNode;
 import com.starrocks.sql.ast.QueryRelation;
 import com.starrocks.sql.ast.QueryStatement;
@@ -812,11 +807,9 @@ public final class SqlToScalarOperatorTranslator {
         }
 
         /**
-         * Returns the properties of the GIN index on the base column a MATCH reads, so the BE can evaluate
-         * the MATCH row by row (with the index's tokenizer) wherever the scan cannot answer it from the
-         * index. Returns null when the operand is not a scanned base column (e.g. a CTE output), leaving
-         * the MATCH to be answered by the index as before. A base column without a GIN index can never
-         * answer a MATCH, so that is rejected here instead of failing on the BE.
+         * Returns the properties of the GIN index on the base column a MATCH reads (MatchGinProperties.resolve).
+         * Returns null when the operand is not traced to a base column (e.g. a CTE or UNION output); a MATCH
+         * pushed down to a scan gets them there (MatchGinProperties.bindToScan).
          */
         private Map<String, String> resolveMatchGinProperties(MatchExpr.MatchOperator matchOperator,
                                                               ScalarOperator left) {
@@ -827,35 +820,7 @@ public final class SqlToScalarOperatorTranslator {
             if (tableAndColumn == null || tableAndColumn.first == null || tableAndColumn.second == null) {
                 return null;
             }
-            Column column = tableAndColumn.second;
-            if (tableAndColumn.first instanceof OlapTable) {
-                List<Index> indexes = ((OlapTable) tableAndColumn.first).getIndexes();
-                if (indexes != null) {
-                    for (Index index : indexes) {
-                        if (index.getIndexType() == IndexDef.IndexType.GIN && index.getColumns().stream()
-                                .anyMatch(id -> id.equalsIgnoreCase(column.getColumnId()))) {
-                            Map<String, String> properties =
-                                    index.getProperties() == null ? Map.of() : Map.copyOf(index.getProperties());
-                            if (matchOperator == MatchExpr.MatchOperator.MATCH_PHRASE && isUntokenized(properties)) {
-                                // The index keeps each value as one term, so it holds no phrase to match.
-                                throw new SemanticException("MATCH_PHRASE requires a GIN index with a parser on column '"
-                                        + column.getName() + "'");
-                            }
-                            return properties;
-                        }
-                    }
-                }
-            }
-            throw new SemanticException("MATCH requires a GIN index on column '" + column.getName() + "'");
-        }
-
-        private boolean isUntokenized(Map<String, String> ginProperties) {
-            for (Map.Entry<String, String> entry : ginProperties.entrySet()) {
-                if (entry.getKey().equalsIgnoreCase(InvertedIndexParams.IndexParamsKey.PARSER.name())) {
-                    return entry.getValue().equalsIgnoreCase(IndexAnalyzer.INVERTED_INDEX_PARSER_NONE);
-                }
-            }
-            return true;
+            return MatchGinProperties.resolve(matchOperator, tableAndColumn.first, tableAndColumn.second);
         }
 
         @Override
