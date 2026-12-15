@@ -28,6 +28,7 @@
 #include "exprs/function_context.h"
 #include "exprs/like_predicate.h"
 #include "storage/chunk_helper.h"
+#include "storage/index/inverted/builtin/builtin_gin_wildcard.h"
 #include "storage/index/inverted/inverted_index_option.h"
 
 namespace starrocks {
@@ -128,9 +129,104 @@ Status BuiltinInvertedIndexIterator::_equal_query(const Slice* search_query, roa
     return Status::OK();
 }
 
+StatusOr<rowid_t> BuiltinInvertedIndexIterator::_seek_dict_ordinal(const Slice& bound, rowid_t end) {
+    bool exact_match = false;
+    auto st = _bitmap_itr->seek_dictionary(&bound, &exact_match);
+    if (st.is_not_found()) {
+        return end;
+    }
+    RETURN_IF_ERROR(st);
+    return _bitmap_itr->current_ordinal();
+}
+
+Status BuiltinInvertedIndexIterator::_single_char_wildcard_query(const Slice* search_query, roaring::Roaring* bitmap) {
+    const rowid_t num_dicts = _bitmap_itr->num_dictionaries();
+    _stats->gin_dict_count = num_dicts;
+    _stats->gin_ngram_dict_count = _bitmap_itr->ngram_bitmap_nums();
+    size_t prefix_size = 0;
+    while (prefix_size < search_query->size && (*search_query)[prefix_size] != '%' &&
+           (*search_query)[prefix_size] != '_') {
+        ++prefix_size;
+    }
+    roaring::Roaring candidates;
+    if (prefix_size > 0) {
+        // The terms that can match lie in the dictionary range of the literal prefix.
+        SCOPED_RAW_TIMER(&_stats->gin_prefix_filter_ns);
+        Slice prefix(search_query->data, prefix_size);
+        ASSIGN_OR_RETURN(rowid_t lower, _seek_dict_ordinal(prefix, num_dicts));
+        rowid_t upper = num_dicts;
+        if (std::string next_prefix = get_next_prefix(prefix); !next_prefix.empty()) {
+            ASSIGN_OR_RETURN(upper, _seek_dict_ordinal(Slice(next_prefix), num_dicts));
+        }
+        if (lower < upper) {
+            candidates.addRange(lower, upper);
+        }
+    } else {
+        candidates.addRange(0, num_dicts);
+    }
+    if (!candidates.isEmpty() && _bitmap_itr->ngram_bitmap_nums() > 0) {
+        // The ngrams of every literal fragment narrow the terms before each is matched. The fragments of the many
+        // patterns of one query repeat (the patterns of an edit-distance ball share most of the word), so the terms
+        // of a fragment are looked up once per iterator.
+        SCOPED_RAW_TIMER(&_stats->gin_ngram_filter_dict_ns);
+        for (size_t i = prefix_size; i < search_query->size && !candidates.isEmpty();) {
+            while (i < search_query->size && ((*search_query)[i] == '%' || (*search_query)[i] == '_')) {
+                ++i;
+            }
+            size_t j = i;
+            while (j < search_query->size && (*search_query)[j] != '%' && (*search_query)[j] != '_') {
+                ++j;
+            }
+            if (j > i) {
+                std::string fragment(search_query->data + i, j - i);
+                auto it = _ngram_terms_cache.find(fragment);
+                if (it == _ngram_terms_cache.end()) {
+                    roaring::Roaring terms;
+                    Slice fragment_slice(fragment);
+                    auto st = _bitmap_itr->seek_dict_by_ngram(&fragment_slice, &terms);
+                    if (st.is_not_found()) {
+                        // An ngram past the end of the ngram dictionary: no term holds all of them.
+                        terms.clear();
+                    } else if (!st.ok()) {
+                        return st;
+                    }
+                    it = _ngram_terms_cache.emplace(std::move(fragment), std::move(terms)).first;
+                }
+                candidates &= it->second;
+            }
+            i = j;
+        }
+    }
+    _stats->gin_ngram_dict_filtered = num_dicts - candidates.cardinality();
+    if (candidates.isEmpty()) {
+        // Also covers a dictionary without terms, which filter_dict_by_predicate may not seek.
+        return Status::OK();
+    }
+    Buffer<rowid_t> hit_rowids;
+    {
+        SCOPED_RAW_TIMER(&_stats->gin_predicate_filter_dict_ns);
+        ASSIGN_OR_RETURN(hit_rowids,
+                         _bitmap_itr->filter_dict_by_predicate(&candidates, [search_query](const Slice* term) {
+                             return builtin_gin_single_char_match(*term, *search_query);
+                         }));
+        _stats->gin_predicate_dict_filtered = candidates.cardinality() - hit_rowids.size();
+    }
+    return _bitmap_itr->read_union_bitmap(hit_rowids, bitmap);
+}
+
 Status BuiltinInvertedIndexIterator::_wildcard_query(const Slice* search_query, roaring::Roaring* bitmap) {
     if (_stats == nullptr) {
         return Status::InternalError("stats is null for builtin inverted index");
+    }
+    if (search_query->find('_') != -1) {
+        // An english index keeps only letters and digits in its tokens, so a '_' in a pattern can only mean one
+        // character. The other parsers may keep '_' in a token: there it stays itself.
+        if (_analyser_type == InvertedIndexParserType::PARSER_ENGLISH) {
+            return _single_char_wildcard_query(search_query, bitmap);
+        }
+        if (search_query->find('%') == -1) {
+            return _equal_query(search_query, bitmap);
+        }
     }
 
     int64_t wildcard_pos = search_query->find('%');
