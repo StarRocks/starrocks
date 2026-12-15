@@ -15,8 +15,11 @@
 package com.starrocks.sql.optimizer.statistics.scan;
 
 import com.starrocks.catalog.DeltaLakeTable;
+import com.starrocks.catalog.HiveTable;
+import com.starrocks.catalog.HudiTable;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.PaimonTable;
+import com.starrocks.catalog.StarRocksExternalTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.connector.delta.DeltaLakePreimagePredicates;
 import com.starrocks.connector.iceberg.ScalarOperatorToIcebergExpr;
@@ -53,22 +56,42 @@ public final class ScanStatisticsPredicates {
     /**
      * The statistics predicate of {@code predicate} for a scan of {@code table}; the predicate itself for another
      * table, with no function predicate whose preimage the connector derives, or with function predicate pruning off.
+     * <p>
+     * For a scan whose source reports the conjuncts it counted with (Iceberg, Delta Lake, Paimon, Hive, Hudi, and a
+     * StarRocks external table, which reports none), a range
+     * the optimizer derived from another predicate only to prune ({@link ScalarOperator#isFromPredicateRangeDerive},
+     * e.g. {@code p IN ('a', 'b')} from {@code (p = 'a' AND c = 1) OR (p = 'b' AND c = 2)}) is left out: the predicate
+     * it comes from is estimated, at the scan or at the join it comes from, so the range would apply its selectivity
+     * a second time, whether a source counted with it or the optimizer estimated it. Null when nothing is left.
      */
     public static ScalarOperator estimated(Table table, ScalarOperator predicate) {
-        Function<List<ScalarOperator>, List<ScalarOperator>> preimage = predicate == null ? null : preimages(table);
+        if (predicate == null) {
+            return null;
+        }
+        List<ScalarOperator> conjuncts = Utils.extractConjuncts(predicate);
+        if (excludesDerivedRanges(table)) {
+            List<ScalarOperator> withoutDerived = conjuncts.stream()
+                    .filter(conjunct -> !conjunct.isFromPredicateRangeDerive()).toList();
+            if (withoutDerived.size() != conjuncts.size()) {
+                conjuncts = withoutDerived;
+                predicate = Utils.compoundAnd(withoutDerived);
+                if (predicate == null) {
+                    return null;
+                }
+            }
+        }
+        Function<List<ScalarOperator>, List<ScalarOperator>> preimage = preimages(table);
         if (preimage == null) {
             return predicate;
         }
-        List<ScalarOperator> conjuncts = Utils.extractConjuncts(predicate);
         // every preimage the source derives from the conjuncts, those of several conjuncts together included
         List<ScalarOperator> derived = preimage.apply(conjuncts);
         if (derived.isEmpty()) {
             return predicate;
         }
-        // A conjunct the statistics estimate specially, a range derived from another predicate (a join's OR) or one not
-        // to be estimated, is kept as it is: a preimage of it would be estimated as a new predicate.
-        List<ScalarOperator> plain = conjuncts.stream()
-                .filter(conjunct -> !conjunct.isNotEvalEstimate() && !conjunct.isFromPredicateRangeDerive()).toList();
+        // A conjunct the statistics estimate specially, one not to be estimated, is kept as it is: a preimage of it
+        // would be estimated as a new predicate.
+        List<ScalarOperator> plain = conjuncts.stream().filter(conjunct -> !conjunct.isNotEvalEstimate()).toList();
         List<ScalarOperator> derivedFromPlain = plain.size() == conjuncts.size() ? derived : preimage.apply(plain);
         List<ScalarOperator> estimated = new ArrayList<>();
         for (ScalarOperator conjunct : conjuncts) {
@@ -106,6 +129,12 @@ public final class ScanStatisticsPredicates {
         if (!conjuncts.contains(conjunct)) {
             conjuncts.add(conjunct);
         }
+    }
+
+    // Whether the statistics of a scan of `table` come from a source that reports the conjuncts it counted with.
+    private static boolean excludesDerivedRanges(Table table) {
+        return table instanceof IcebergTable || table instanceof DeltaLakeTable || table instanceof PaimonTable
+                || table instanceof HiveTable || table instanceof HudiTable || table instanceof StarRocksExternalTable;
     }
 
     // The preimages of conjuncts split into conjuncts, as the connector of `table` prunes with them; null for a table

@@ -16,6 +16,7 @@ package com.starrocks.sql.optimizer.statistics.scan;
 
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.PaimonTable;
+import com.starrocks.catalog.StarRocksExternalTable;
 import com.starrocks.connector.paimon.PaimonMetadata;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.ast.expression.BinaryType;
@@ -114,23 +115,36 @@ public class ScanStatisticsPredicatesTest {
     }
 
     @Test
-    public void testAnnotatedConjunctIsNotReplaced() {
-        // a range derived from a join's OR (or one not to be estimated) is estimated specially: its preimage would be
-        // estimated as a new predicate, so it is kept as it is
-        for (boolean derived : List.of(true, false)) {
-            ScalarOperator yearEq = eq(call("year", dt), 2024);
-            if (derived) {
-                yearEq.setFromPredicateRangeDerive(true);
-            } else {
-                yearEq.setNotEvalEstimate(true);
-            }
-            ScalarOperator monthEq = eq(call("month", dt), 3);
-            ScalarOperator predicate = Utils.compoundAnd(yearEq, monthEq, idEq);
-            ScalarOperator estimated = ScanStatisticsPredicates.estimated(paimonTable(), predicate);
-            Assertions.assertSame(yearEq, Utils.extractConjuncts(estimated).get(0));
-            // nor does it derive, with month(dt) = 3, a range
-            Assertions.assertEquals(List.of(yearEq.toString(), monthEq.toString(), "3: id = 1"), strings(estimated));
-        }
+    public void testNotEvalEstimateConjunctIsNotReplaced() {
+        // a conjunct not to be estimated is estimated specially: its preimage would be estimated as a new predicate,
+        // so it is kept as it is
+        ScalarOperator yearEq = eq(call("year", dt), 2024);
+        yearEq.setNotEvalEstimate(true);
+        ScalarOperator monthEq = eq(call("month", dt), 3);
+        ScalarOperator predicate = Utils.compoundAnd(yearEq, monthEq, idEq);
+        ScalarOperator estimated = ScanStatisticsPredicates.estimated(paimonTable(), predicate);
+        Assertions.assertSame(yearEq, Utils.extractConjuncts(estimated).get(0));
+        // nor does it derive, with month(dt) = 3, a range
+        Assertions.assertEquals(List.of(yearEq.toString(), monthEq.toString(), "3: id = 1"), strings(estimated));
+    }
+
+    @Test
+    public void testDerivedRangeIsLeftOut() {
+        // a range derived from another predicate only to prune is not in the statistics predicate: the predicate it
+        // comes from is estimated, so neither a source nor the optimizer applies it again
+        ScalarOperator yearEq = eq(call("year", dt), 2024);
+        yearEq.setFromPredicateRangeDerive(true);
+        ScalarOperator monthEq = eq(call("month", dt), 3);
+        Assertions.assertEquals(List.of(monthEq.toString(), "3: id = 1"),
+                strings(ScanStatisticsPredicates.estimated(paimonTable(), Utils.compoundAnd(yearEq, monthEq, idEq))));
+        // nothing left
+        Assertions.assertNull(ScanStatisticsPredicates.estimated(paimonTable(), yearEq));
+
+        // the same for a StarRocks external table, whose scan counts every partition and applies nothing
+        StarRocksExternalTable external = new StarRocksExternalTable(1, "remote", "db1", "tbl1",
+                List.of(new Column("id", IntegerType.INT, true)), 1, 2, List.of(), 0, () -> null);
+        Assertions.assertEquals(List.of("3: id = 1"),
+                strings(ScanStatisticsPredicates.estimated(external, Utils.compoundAnd(yearEq, idEq))));
     }
 
     @Test

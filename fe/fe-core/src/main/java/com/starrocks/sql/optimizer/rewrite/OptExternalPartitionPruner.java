@@ -573,6 +573,15 @@ public class OptExternalPartitionPruner {
             scanOperatorPredicates.getNoEvalPartitionConjuncts().addAll(partitionPruner.getNoEvalConjuncts());
             scanOperatorPredicates.getFullyAppliedPartitionConjuncts()
                     .addAll(partitionPruner.getFullyAppliedExpressionConjuncts());
+<<<<<<< HEAD
+=======
+            scanOperatorPredicates.getInexactPruningPartitionConjuncts()
+                    .addAll(partitionPruner.getInexactPruningConjuncts());
+            scanOperatorPredicates.setPartitionsKeptByExactConjuncts(partitionPruner.isKeptByExactConjuncts());
+        } else if (table instanceof StarRocksExternalTable) {
+            computeStarRocksPartitionInfo(operator, (StarRocksExternalTable) table,
+                    columnToPartitionValuesMap, columnToNullPartitions);
+>>>>>>> 231e67f1537... [Enhancement][RB-1306] Count external partition-level sources with the conjuncts they accept (#73910)
         } else if (table instanceof PaimonTable) {
             List<String> fieldNames = operator.getColRefToColumnMetaMap().keySet().stream()
                     .map(ColumnRefOperator::getName)

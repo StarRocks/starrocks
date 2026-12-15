@@ -925,24 +925,35 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
             } else {
                 predicates = ((PhysicalScanOperator) node).getScanOperatorPredicates();
             }
-            // If partition pruned, we should use the selected partition keys to estimate the statistics,
-            // otherwise, we should use all partition keys to estimate the statistics.
-            List<PartitionKey> partitionKeys = predicates.hasPrunedPartition() ? predicates.getSelectedPartitionKeys() :
-                    PartitionUtil.getPartitionKeys(table);
+            // The metadata statistics count the rows of the partitions whose keys they are given. A logical scan gives
+            // them the partitions it keeps only when those are exactly the ones of the conjuncts it reports as applied
+            // (ScanAppliedConjuncts#prunedPartitions). Otherwise it gives them no keys and they decline: counting every
+            // partition instead could list and read the whole table while planning. The default statistics then apply
+            // nothing, and the optimizer estimates the predicate. A physical scan keeps its legacy estimate over the
+            // partitions it keeps.
+            List<ScalarOperator> keptByApplied = node.isLogical() && predicates.hasPrunedPartition()
+                    ? ScanAppliedConjuncts.prunedPartitions((LogicalScanOperator) node, node.getPredicate()) : List.of();
+            boolean countKept = predicates.hasPrunedPartition() && keptByApplied != null;
+            List<PartitionKey> partitionKeys = countKept ? predicates.getSelectedPartitionKeys()
+                    : keptByApplied == null ? null : PartitionUtil.getPartitionKeys(table);
+            // A logical scan requests its statistics with the predicate the optimizer estimates (with the ranges
+            // derived only to prune left out), so a source does not count with a conjunct the optimizer estimates
+            // again (ScanStatisticsPredicates#estimated).
+            ScalarOperator statisticsPredicate = node.isLogical()
+                    ? ScanStatisticsPredicates.estimated(table, node.getPredicate()) : node.getPredicate();
 
             String catalogName = (table).getCatalogName();
             // The predicate is applied by visitOperator below. The metadata statistics count the selected partitions
             // and ignore it; ANALYZE statistics apply its partition conjuncts from the per-partition rows when they
             // can, and leave them out of that selectivity (ScanAppliedConjuncts).
             Statistics statistics = GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
-                    optimizerContext, catalogName, table, colRefToColumnMetaMap, partitionKeys, node.getPredicate());
+                    optimizerContext, catalogName, table, colRefToColumnMetaMap, partitionKeys, statisticsPredicate);
             // The metadata statistics count the rows of the partitions whose keys they were given: report the
             // conjuncts the pruner kept those partitions by, which their row count therefore includes.
             if (node.isLogical() && statistics.getStatsSource() == Statistics.StatsSource.TABLE_METADATA
                     && !statistics.hasReportedAppliedConjuncts()) {
-                statistics = Statistics.buildFrom(statistics).setAppliedConjuncts(
-                        ScanAppliedConjuncts.prunedPartitions((LogicalScanOperator) node, node.getPredicate()))
-                        .build();
+                statistics = Statistics.buildFrom(statistics)
+                        .setAppliedConjuncts(countKept ? keptByApplied : List.of()).build();
             }
             context.setStatistics(statistics);
 
@@ -981,6 +992,44 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         return visitOperator(node, context);
     }
 
+<<<<<<< HEAD
+=======
+    /**
+     * StarRocks external table: base statistics come from the connector's
+     * snapshot caches (Hive contract — predicate is passed as null and applied
+     * once by visitOperator afterwards). When the scan was partition-pruned,
+     * the selected partition keys narrow the statistics to the selected set.
+     */
+    private Void computeStarRocksScanNode(Operator node, ExpressionContext context, Table table,
+                                          Map<ColumnRefOperator, Column> colRefToColumnMetaMap) {
+        Preconditions.checkState(context.arity() == 0);
+        try {
+            ScanOperatorPredicates predicates;
+            if (node.isLogical()) {
+                predicates = ((LogicalScanOperator) node).getScanOperatorPredicates();
+            } else {
+                predicates = ((PhysicalScanOperator) node).getScanOperatorPredicates();
+            }
+            // Null keys: the connector counts every partition. A logical scan counts every partition and reports no
+            // conjunct as applied, so the optimizer estimates the whole predicate once; counting the partitions the
+            // scan keeps would include the pruned conjuncts in the row count without reporting them. A physical scan
+            // keeps its legacy estimate over the partitions it keeps.
+            List<PartitionKey> partitionKeys = !node.isLogical() && predicates.hasPrunedPartition()
+                    ? predicates.getSelectedPartitionKeys() : null;
+            Statistics statistics = GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
+                    optimizerContext, table.getCatalogName(), table, colRefToColumnMetaMap, partitionKeys, null);
+            if (node.isLogical() && !statistics.hasReportedAppliedConjuncts()) {
+                statistics = Statistics.buildFrom(statistics).setAppliedConjuncts(List.of()).build();
+            }
+            context.setStatistics(statistics);
+            return visitOperator(node, context);
+        } catch (AnalysisException e) {
+            LOG.warn("compute starrocks external table statistics failed : " + e);
+            throw new StarRocksPlannerException(e.getMessage(), ErrorType.INTERNAL_ERROR);
+        }
+    }
+
+>>>>>>> 231e67f1537... [Enhancement][RB-1306] Count external partition-level sources with the conjuncts they accept (#73910)
     private long estimateBenchmarkRowCount(Table table) {
         Preconditions.checkState(table instanceof BenchmarkTable, "Not a benchmark table: %s", table.getType());
         BenchmarkTable benchmarkTable = (BenchmarkTable) table;

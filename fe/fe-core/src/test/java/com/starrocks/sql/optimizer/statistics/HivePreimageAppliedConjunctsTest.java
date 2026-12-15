@@ -180,6 +180,17 @@ public class HivePreimageAppliedConjunctsTest {
         prune(scan, concat(truncIn, pieces), concat(truncIn, pieces));
         Assertions.assertEquals(predicate, calculator.removePartitionPredicate(predicate, scan, counted(scan, predicate)));
 
+        // the pruner evaluated one piece of the preimage but not the other: the piece narrowed the kept partitions
+        // though the function conjunct is not accepted, so the statistics count every partition
+        ScalarOperator yearEq = yearEq(dt);
+        ScalarOperator yearPredicate = Utils.compoundAnd(yearEq, idEq);
+        LogicalHiveScanOperator half = hiveScan(yearPredicate);
+        List<ScalarOperator> yearPieces = ScanAppliedConjuncts.preimagePieces(half, yearEq);
+        prune(half, concat(yearEq, yearPieces), List.of(yearEq, yearPieces.get(1)));
+        Assertions.assertNull(ScanAppliedConjuncts.prunedPartitions(half, yearPredicate));
+        Assertions.assertEquals(yearPredicate,
+                calculator.removePartitionPredicate(yearPredicate, half, counted(half, yearPredicate)));
+
         // the preimage was not classified (pruning by function predicates off when the scan was pruned)
         LogicalHiveScanOperator unclassified = hiveScan(predicate);
         prune(unclassified, List.of(truncIn), List.of(truncIn));
