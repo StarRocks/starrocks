@@ -417,6 +417,7 @@ public class DecimalV3FunctionAnalyzer {
         }
 
         // modify search argument types
+        final Type[] originArgumentTypes = argumentTypes;
         argumentTypes = normalizeDecimalArgTypes(argumentTypes, fnName);
         Function fn = Expr.getBuiltinFunction(fnName, argumentTypes, Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF);
 
@@ -425,9 +426,11 @@ public class DecimalV3FunctionAnalyzer {
         }
 
         if (fn == null) {
+            // Report the types the user wrote: when the arguments have no common type, the normalized ones are all
+            // the INVALID_TYPE placeholder.
             String msg = String.format("No matching function with signature: %s(%s).", fnName,
                     (params != null && params.isStar()) ? "*" : Joiner.on(", ")
-                            .join(Arrays.stream(argumentTypes).map(Type::toSql).collect(Collectors.toList())));
+                            .join(Arrays.stream(originArgumentTypes).map(Type::toSql).collect(Collectors.toList())));
             throw new SemanticException(msg, pos);
         }
 
