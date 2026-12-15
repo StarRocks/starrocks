@@ -91,12 +91,14 @@ public class PartitionValue implements ParseNode {
      * NUL wherever it reads or routes one (the page decoder, datum_from_string, the partition router), so
      * 'a\0b' is the CHAR value 'a' in a native table, and only a partition value cut the same way ever gets a
      * row. External partition values name files and directories, so they keep their text and use getValue.
+     * Only the uncut value is checked against the NULL partition marker: a CHAR value that merely starts with it,
+     * such as '__STARROCKS_DEFAULT_PARTITION__\0b', is a non-null value and is cut to the marker's text.
      */
     public LiteralExpr getNativeValue(Type type) throws AnalysisException {
-        if (type.isChar() && !isMax() && value != null) {
+        if (type.isChar() && !isMax() && value != null && !value.equalsIgnoreCase(STARROCKS_DEFAULT_PARTITION_VALUE)) {
             int nul = value.indexOf('\0');
             if (nul >= 0) {
-                return new PartitionValue(value.substring(0, nul)).getValue(type);
+                return LiteralExprFactory.create(value.substring(0, nul), type);
             }
         }
         return getValue(type);

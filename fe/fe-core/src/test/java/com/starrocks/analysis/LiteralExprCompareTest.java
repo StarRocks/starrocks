@@ -29,6 +29,7 @@ import com.starrocks.sql.ast.expression.LargeIntLiteral;
 import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.LiteralExprFactory;
 import com.starrocks.sql.ast.expression.MaxLiteral;
+import com.starrocks.sql.ast.expression.NullLiteral;
 import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.type.DateType;
 import com.starrocks.type.FloatType;
@@ -393,5 +394,14 @@ public class LiteralExprCompareTest {
                 .getStringValue());
         Assertions.assertEquals("a\0b", new PartitionValue("a\0b").getNativeValue(TypeFactory.createVarcharType(5))
                 .getStringValue());
+
+        // Only the uncut value is the NULL partition marker: a CHAR value that merely starts with it is a non-null
+        // value cut to the marker's text.
+        String marker = PartitionValue.STARROCKS_DEFAULT_PARTITION_VALUE;
+        LiteralExpr markerNulB = new PartitionValue(marker + "\0b").getNativeValue(TypeFactory.createCharType(64));
+        Assertions.assertFalse(markerNulB instanceof NullLiteral);
+        Assertions.assertEquals(marker, markerNulB.getStringValue());
+        Assertions.assertTrue(new PartitionValue(marker).getNativeValue(TypeFactory.createCharType(64))
+                instanceof NullLiteral);
     }
 }

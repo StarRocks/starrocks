@@ -36,6 +36,11 @@
 
 #include <gtest/gtest.h>
 
+#include "base/testutil/assert.h"
+#include "column/binary_column.h"
+#include "column/chunk.h"
+#include "column/fixed_length_column.h"
+#include "column/nullable_column.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/runtime_state.h"
 #include "testutil/exprs_test_helper.h"
@@ -351,6 +356,130 @@ TEST_F(OlapTablePartitionParamTest, removePartition) {
     ASSERT_TRUE(part.test_add_partitions(&partition2).ok());
     ASSERT_TRUE(part.test_add_partitions(&partition3).ok());
     ASSERT_TRUE(part.remove_partitions({11, 12}).ok());
+}
+
+
+namespace {
+
+// A LIST partitioned table (c1 INT, c2 CHAR(5)) partitioned by c2, with the partitions 10 VALUES IN ('a') and
+// 11 VALUES IN ('b'). FE sends a CHAR partition value cut at its first NUL, so 'a' also stands for VALUES IN ('a\0b').
+struct CharListPartitionTable {
+    TDescriptorTable t_desc_tbl;
+    std::shared_ptr<OlapTableSchemaParam> schema;
+    std::unique_ptr<OlapTablePartitionParam> param;
+    SlotId c1_slot = 0;
+    SlotId c2_slot = 0;
+
+    explicit CharListPartitionTable(bool nullable) {
+        TOlapTableSchemaParam t_schema;
+        t_schema.db_id = 1;
+        t_schema.table_id = 2;
+        t_schema.version = 0;
+        TDescriptorTableBuilder dtb;
+        TTupleDescriptorBuilder tuple_builder;
+        tuple_builder.add_slot(
+                TSlotDescriptorBuilder().type(TYPE_INT).nullable(false).column_name("c1").column_pos(1).build());
+        tuple_builder.add_slot(TSlotDescriptorBuilder()
+                                       .type(TYPE_CHAR)
+                                       .length(5)
+                                       .nullable(nullable)
+                                       .column_name("c2")
+                                       .column_pos(2)
+                                       .build());
+        tuple_builder.build(&dtb);
+        t_desc_tbl = dtb.desc_tbl();
+        t_schema.slot_descs = t_desc_tbl.slotDescriptors;
+        t_schema.tuple_desc = t_desc_tbl.tupleDescriptors[0];
+        t_schema.indexes.resize(1);
+        t_schema.indexes[0].id = 4;
+        t_schema.indexes[0].columns = {"c1", "c2"};
+        schema = std::make_shared<OlapTableSchemaParam>();
+        CHECK(schema->init(t_schema).ok());
+        for (auto* slot : schema->tuple_desc()->slots()) {
+            (slot->col_name() == "c1" ? c1_slot : c2_slot) = slot->id();
+        }
+
+        TOlapTablePartitionParam t_param;
+        t_param.db_id = 1;
+        t_param.table_id = 2;
+        t_param.version = 0;
+        t_param.__set_partition_columns({"c2"});
+        t_param.partitions.resize(2);
+        const std::vector<std::string> values = {"a", "b"};
+        for (int i = 0; i < 2; ++i) {
+            auto& part = t_param.partitions[i];
+            part.id = 10 + i;
+            part.indexes.resize(1);
+            part.indexes[0].index_id = 4;
+            part.indexes[0].tablet_ids = {21 + i};
+            TExprNode key;
+            key.node_type = TExprNodeType::STRING_LITERAL;
+            key.type = TypeDescriptor(TYPE_VARCHAR).to_thrift();
+            key.num_children = 0;
+            key.__set_string_literal(TStringLiteral());
+            key.string_literal.value = values[i];
+            part.__set_in_keys({{key}});
+        }
+        param = std::make_unique<OlapTablePartitionParam>(schema, t_param);
+        CHECK(param->init(nullptr).ok());
+    }
+
+    // The rows as OlapTableSink routes them: CHAR values not padded yet.
+    ChunkPtr chunk(const std::vector<std::string>& values, bool nullable) const {
+        auto c1 = Int32Column::create();
+        auto c2 = BinaryColumn::create();
+        for (size_t i = 0; i < values.size(); ++i) {
+            c1->append(static_cast<int32_t>(i));
+            c2->append(Slice(values[i]));
+        }
+        auto chunk = std::make_shared<Chunk>();
+        chunk->append_column(std::move(c1), c1_slot);
+        if (nullable) {
+            chunk->append_column(NullableColumn::create(std::move(c2), NullColumn::create(values.size(), 0)), c2_slot);
+        } else {
+            chunk->append_column(std::move(c2), c2_slot);
+        }
+        return chunk;
+    }
+};
+
+} // namespace
+
+// OlapTableSink routes a row before it pads the row's CHAR slots, so the row value 'a\0b' must be cut at its first
+// NUL to find VALUES IN ('a'), the partition FE sends for VALUES IN ('a') and VALUES IN ('a\0b') alike.
+TEST_F(OlapTablePartitionParamTest, list_partition_cuts_char_row_at_nul) {
+    for (bool nullable : {false, true}) {
+        CharListPartitionTable table(nullable);
+        auto chunk = table.chunk({"a", std::string("a\0b", 3), std::string("b\0", 2), "c", std::string("\0a", 2)},
+                                 nullable);
+        std::vector<OlapTablePartition*> partitions;
+        std::vector<uint32_t> hashes;
+        std::vector<uint8_t> selection(chunk->num_rows(), 1);
+        std::vector<int> invalid_row_indexs;
+        ASSERT_OK(table.param->find_tablets(chunk.get(), &partitions, &hashes, &selection, &invalid_row_indexs, 0,
+                                            nullptr));
+        ASSERT_EQ(10, partitions[0]->id) << nullable;
+        ASSERT_EQ(10, partitions[1]->id) << nullable;
+        ASSERT_EQ(11, partitions[2]->id) << nullable;
+        ASSERT_EQ((std::vector<int>{3, 4}), invalid_row_indexs) << nullable;
+        ASSERT_EQ((std::vector<uint8_t>{1, 1, 1, 0, 0}), selection) << nullable;
+    }
+}
+
+// A row no partition takes asks FE for a partition with its own, uncut value, once per cut value: FE cuts a CHAR
+// value itself and tells the NULL partition marker from a value that only starts with it.
+TEST_F(OlapTablePartitionParamTest, list_partition_missing_char_rows_ask_once_per_cut_value) {
+    CharListPartitionTable table(false);
+    auto chunk = table.chunk({std::string("x\0y", 3), "x", std::string("x\0z", 3), "a", "z"}, false);
+    std::vector<OlapTablePartition*> partitions;
+    std::vector<uint32_t> hashes;
+    std::vector<uint8_t> selection(chunk->num_rows(), 1);
+    std::vector<std::vector<std::string>> missing;
+    ASSERT_OK(table.param->find_tablets(chunk.get(), &partitions, &hashes, &selection, nullptr, 0, &missing));
+    ASSERT_EQ(2, missing.size());
+    ASSERT_EQ((std::vector<std::string>{std::string("x\0y", 3)}), missing[0]);
+    ASSERT_EQ((std::vector<std::string>{"z"}), missing[1]);
+    ASSERT_EQ(10, partitions[3]->id);
 }
 
 } // namespace starrocks
