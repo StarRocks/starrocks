@@ -990,6 +990,8 @@
         "lake_enable_del_file_crc_check",
         "lake_clear_corrupted_cache_meta",
         "lake_enable_protobuf_file_checksum",
+        "lake_drop_garbage_file_cache_on_publish",
+        "lake_skip_local_cache_for_combined_txn_log",
         "lake_enable_txn_vlog_group",
         "experimental_enable_lake_capture_tablet_and_rowsets",
         "lake_vacuum_min_batch_delete_size",

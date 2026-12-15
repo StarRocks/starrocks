@@ -24,6 +24,7 @@
 #include <set>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "base/container/raw_container.h"
 #include "base/testutil/sync_point.h"
@@ -300,6 +301,41 @@ void delete_files_async(std::vector<std::string> files_to_delete) {
     LOG_IF(ERROR, !st.ok()) << st;
 }
 
+static bvar::Adder<int64_t> g_garbage_cache_drop_files("lake_garbage_cache_drop_files");
+static bvar::Adder<int64_t> g_garbage_cache_drop_failed("lake_garbage_cache_drop_failed");
+static bvar::Adder<int64_t> g_garbage_cache_drop_rejected("lake_garbage_cache_drop_rejected");
+static bvar::Adder<int64_t> g_garbage_cache_drop_skipped_shared("lake_garbage_cache_drop_skipped_shared");
+static bvar::Adder<int64_t> g_garbage_cache_drop_skipped_live("lake_garbage_cache_drop_skipped_live");
+
+void drop_local_cache_async(std::vector<std::string> paths) {
+    if (paths.empty()) {
+        return;
+    }
+    const auto count = paths.size();
+    auto task = [paths = std::move(paths)]() mutable {
+        for (auto& path : paths) {
+            auto fs = FileSystemFactory::CreateSharedFromString(path);
+            TEST_SYNC_POINT_CALLBACK("drop_local_cache_async:drop_local_cache", &path);
+            auto st = fs.ok() ? (*fs)->drop_local_cache(path) : fs.status();
+            TEST_SYNC_POINT_CALLBACK("drop_local_cache_async:result", &st);
+            if (st.ok()) {
+                g_garbage_cache_drop_files << 1;
+            } else if (!st.is_not_found()) {
+                g_garbage_cache_drop_failed << 1;
+            }
+        }
+    };
+    auto* executor = storage_cleanup_executor();
+    Status st = executor ? Status::OK() : Status::ServiceUnavailable("storage cleanup executor unavailable");
+    TEST_SYNC_POINT_CALLBACK("drop_local_cache_async:submit", &st);
+    if (st.ok()) {
+        st = executor->submit(std::move(task));
+    }
+    if (!st.ok()) {
+        g_garbage_cache_drop_rejected << count;
+    }
+}
+
 std::future<Status> delete_files_callable(std::vector<std::string> files_to_delete) {
     if (UNLIKELY(files_to_delete.empty())) {
         return completed_future(Status::OK());
@@ -322,6 +358,94 @@ static StatusOr<TabletMetadataPtr> get_tablet_metadata_for_vacuum(TabletManager*
                                                                   bool fill_data_cache) {
     CacheOptions cache_opts{.fill_meta_cache = false, .fill_data_cache = fill_data_cache};
     return tablet_mgr->get_tablet_metadata_via_anchor(tablet_id, version, anchor_tablet_id, cache_opts);
+}
+
+void drop_garbage_file_cache(TabletManager* tablet_mgr, const TabletMetadataPB& base_metadata,
+                             const TabletMetadataPB& new_metadata) {
+    std::unordered_set<std::string> live;
+    std::unordered_set<std::string> shared;
+    std::unordered_set<std::string> candidates;
+    auto record_rowset = [&](const RowsetMetadataPB& rowset, std::unordered_set<std::string>* names) {
+        for (int i = 0; i < rowset.segment_metas_size(); ++i) {
+            const auto& name = rowset.segment_metas(i).filename();
+            if (names != nullptr) {
+                names->insert(name);
+            }
+            if (is_shared_segment(rowset, i)) {
+                shared.insert(name);
+            }
+        }
+        for (const auto& file : rowset.del_files()) {
+            if (names != nullptr) {
+                names->insert(file.name());
+            }
+            if (file.shared()) {
+                shared.insert(file.name());
+            }
+        }
+    };
+    // Keep shared provenance even when another garbage record for the same name lacks it.
+    for (const auto& rowset : base_metadata.rowsets()) {
+        record_rowset(rowset, nullptr);
+    }
+    for (const auto& rowset : new_metadata.rowsets()) {
+        record_rowset(rowset, &live);
+    }
+    for (const auto& [_, file] : new_metadata.delvec_meta().version_to_file()) {
+        live.insert(file.name());
+    }
+    for (const auto& file : new_metadata.sstable_meta().sstables()) {
+        live.insert(file.filename());
+    }
+    for (const auto& [_, dcg] : new_metadata.dcg_meta().dcgs()) {
+        live.insert(dcg.column_files().begin(), dcg.column_files().end());
+    }
+    for (const auto& file : new_metadata.orphan_files()) {
+        candidates.insert(file.name());
+        if (file.shared()) {
+            shared.insert(file.name());
+        }
+    }
+    for (const auto& rowset : new_metadata.compaction_inputs()) {
+        record_rowset(rowset, &candidates);
+    }
+    for (const auto& [_, file] : base_metadata.delvec_meta().version_to_file()) {
+        if (!live.contains(file.name())) {
+            candidates.insert(file.name());
+        }
+        if (file.shared()) {
+            shared.insert(file.name());
+        }
+    }
+    for (const auto& file : base_metadata.sstable_meta().sstables()) {
+        if (!live.contains(file.filename())) {
+            candidates.insert(file.filename());
+        }
+        if (file.shared()) {
+            shared.insert(file.filename());
+        }
+    }
+    for (const auto& [_, dcg] : base_metadata.dcg_meta().dcgs()) {
+        for (int i = 0; i < std::min(dcg.column_files_size(), dcg.shared_files_size()); ++i) {
+            if (dcg.shared_files(i)) {
+                shared.insert(dcg.column_files(i));
+            }
+        }
+    }
+
+    std::vector<std::string> paths;
+    for (const auto& name : candidates) {
+        if (live.contains(name)) {
+            // Defensive invariant: producers should never mark a live file as garbage.
+            g_garbage_cache_drop_skipped_live << 1;
+        } else if (shared.contains(name)) {
+            g_garbage_cache_drop_skipped_shared << 1;
+        } else {
+            // All lake data files (including del/delvec/SST/DCG/lcrm) share this directory.
+            paths.emplace_back(tablet_mgr->segment_location(new_metadata.id(), name));
+        }
+    }
+    drop_local_cache_async(std::move(paths));
 }
 
 static Status collect_garbage_files(const TabletMetadataPB& metadata, const std::string& base_dir,

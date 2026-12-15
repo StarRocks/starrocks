@@ -24,6 +24,7 @@ namespace starrocks {
 class Status;
 class FileSystem;
 class DirEntry;
+class TabletMetadataPB;
 } // namespace starrocks
 
 namespace starrocks::lake {
@@ -49,6 +50,13 @@ Status delete_files(const std::vector<std::string>& paths);
 
 // An Async wrapper for delete_files that queues the request into a thread executor.
 void delete_files_async(std::vector<std::string> files_to_delete);
+
+// Best effort, non-blocking local-cache eviction. Never deletes remote objects.
+void drop_local_cache_async(std::vector<std::string> paths);
+
+// Collect only private garbage not referenced by the newly published metadata.
+void drop_garbage_file_cache(TabletManager* tablet_mgr, const TabletMetadataPB& base_metadata,
+                             const TabletMetadataPB& new_metadata);
 
 // A Callable wrapper for delete_files that returns a future to the operation so that
 // it can be executed in parallel to other requests
