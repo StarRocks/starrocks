@@ -4039,7 +4039,6 @@ TEST_F(VectorizedCastExprTest, variant_nan_cast_to_json_follows_double_cast) {
     EXPECT_TRUE(null_result->is_null(0));
 }
 
-<<<<<<< HEAD
 // A constant JSON source is unpacked by ColumnViewer, so every JSON -> nested type cast only builds
 // a single physical row and has to re-wrap the result in a ConstColumn; CastJsonToMap did not, and
 // handed a one-row non-constant column into a chunk of many rows (BE SIGSEGV in MapElementExpr).
@@ -4192,7 +4191,8 @@ TEST_F(VectorizedCastExprTest, variant_array_to_wide_struct_uses_bounded_resolut
     for (size_t field_idx = 2; field_idx < kFields; field_idx++) {
         EXPECT_TRUE(elements->field_column_raw_ptr(field_idx)->is_null(0));
     }
-=======
+}
+
 // A float-to-integer cast compiled by JIT compared with the integer max rounded to floating point (2^n), so
 // exactly 2^n was not marked NULL and wrapped to the integer min. The JIT and interpreted casts must agree: NULL for
 // 2^n and for NaN, the value itself below 2^n.
@@ -4226,7 +4226,6 @@ TEST_F(VectorizedCastExprTest, floatToIntegerOverflowBoundWithJit) {
     check(TPrimitiveType::DOUBLE, TPrimitiveType::BIGINT, 9223372036854774784.0, false);
     check(TPrimitiveType::DOUBLE, TPrimitiveType::BIGINT, -9223372036854775808.0, false);
     check(TPrimitiveType::DOUBLE, TPrimitiveType::INT, 2147483647.0, false);
->>>>>>> b6a263fde85... [BugFix][RB-1061] Use the interpreted cast's bounds in the JIT float-to-integer overflow check (#72695)
 }
 
 } // namespace starrocks
