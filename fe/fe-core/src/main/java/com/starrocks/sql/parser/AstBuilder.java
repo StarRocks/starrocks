@@ -3998,13 +3998,12 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
     public ParseNode visitShowProfilelistStatement(
             com.starrocks.sql.parser.StarRocksParser.ShowProfilelistStatementContext context) {
         StarRocksParser.ShowPredicateClausesContext showPredicateClauses = context.showPredicateClauses();
-        int limit = -1;
-        if (showPredicateClauses != null && showPredicateClauses.limitElement() != null) {
-            LimitElement limitElement = (LimitElement) visit(showPredicateClauses.limitElement());
-            limit = (int) limitElement.getLimit();
-        }
-        ShowProfilelistStmt showProfilelistStmt = new ShowProfilelistStmt(limit, createPos(context));
+        ShowProfilelistStmt showProfilelistStmt = new ShowProfilelistStmt(-1, createPos(context));
         showProfilelistStmt.markSelfPredicateOrderLimit(false, false, true);
+        // The LIMIT may be a user variable (LIMIT @v), whose value the analyzer fills in, so it is read at execution
+        if (showPredicateClauses != null && showPredicateClauses.limitElement() != null) {
+            showProfilelistStmt.setLimitElement((LimitElement) visit(showPredicateClauses.limitElement()));
+        }
         visitShowPredicateClauses(showPredicateClauses, showProfilelistStmt);
         return showProfilelistStmt;
     }
@@ -4013,13 +4012,12 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
     public ParseNode visitShowRunningQueriesStatement(
             com.starrocks.sql.parser.StarRocksParser.ShowRunningQueriesStatementContext context) {
         StarRocksParser.ShowPredicateClausesContext showPredicateClauses = context.showPredicateClauses();
-        int limit = -1;
-        if (showPredicateClauses != null && showPredicateClauses.limitElement() != null) {
-            LimitElement limitElement = (LimitElement) visit(showPredicateClauses.limitElement());
-            limit = (int) limitElement.getLimit();
-        }
-        ShowRunningQueriesStmt showRunningQueriesStmt = new ShowRunningQueriesStmt(limit, createPos(context));
+        ShowRunningQueriesStmt showRunningQueriesStmt = new ShowRunningQueriesStmt(-1, createPos(context));
         showRunningQueriesStmt.markSelfPredicateOrderLimit(false, false, true);
+        // The LIMIT may be a user variable (LIMIT @v), whose value the analyzer fills in, so it is read at execution
+        if (showPredicateClauses != null && showPredicateClauses.limitElement() != null) {
+            showRunningQueriesStmt.setLimitElement((LimitElement) visit(showPredicateClauses.limitElement()));
+        }
         visitShowPredicateClauses(showPredicateClauses, showRunningQueriesStmt);
         return showRunningQueriesStmt;
     }
