@@ -53,7 +53,6 @@ class FakeCase(test_sql_cases.TestSQLCases):
         self.case_info = CASE
         self.case_cleanup = []
         self.db, self.resource = [], []
-        self.other_fe_skipped = False
         self.keep_alive = False
         self.connection_pool = None
         self.execute_sql = mock.Mock(name="execute_sql")
