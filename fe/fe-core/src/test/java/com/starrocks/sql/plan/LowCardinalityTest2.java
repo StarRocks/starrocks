@@ -1496,23 +1496,25 @@ public class LowCardinalityTest2 extends PlanTestBase {
 
         sql = "SELECT S_ADDRESS, MAX(S_SUPPKEY) over(partition by concat(S_COMMENT, 'a') order by S_NAME) FROM supplier_nullable";
         plan = getCostExplain(sql);
+        assertContains(plan, "  5:Decode\n" +
+                "  |  <dict id 22> : <string id 11>");
         assertContains(plan, "  3:ANALYTIC\n" +
                 "  |  functions: [, max[([9: S_SUPPKEY, INT, false]); " +
                 "args: INT; result: INT; args nullable: false; result nullable: true], ]\n" +
-                "  |  partition by: [20: concat, INT, true]\n" +
+                "  |  partition by: [21: concat, INT, true]\n" +
                 "  |  order by: [2: S_NAME, VARCHAR, false] ASC\n" +
                 "  |  window: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW");
         assertContains(plan, "  2:SORT\n" +
-                "  |  order by: [20, INT, true] ASC, [2, VARCHAR, false] ASC\n" +
-                "  |  analytic partition by: [20: concat, INT, true]");
+                "  |  order by: [21, INT, true] ASC, [2, VARCHAR, false] ASC\n" +
+                "  |  analytic partition by: [21: concat, INT, true]");
 
         assertContains(plan, "  1:Project\n" +
                 "  |  output columns:\n" +
                 "  |  2 <-> [2: S_NAME, CHAR, false]\n" +
                 "  |  9 <-> [1: S_SUPPKEY, INT, false]\n" +
-                "  |  11 <-> [3: S_ADDRESS, VARCHAR, true]\n" +
-                "  |  20 <-> DictDefine([19: S_COMMENT, INT, false], [concat[(<place-holder>, 'a'); " +
-                "args: VARCHAR; result: VARCHAR; args nullable: false; result nullable: true]])\n");
+                "  |  21 <-> DictDefine([20: S_COMMENT, INT, false], [concat[(<place-holder>, 'a'); " +
+                "args: VARCHAR; result: VARCHAR; args nullable: false; result nullable: true]])\n" +
+                "  |  22 <-> DictDefine([19: S_ADDRESS, INT, true], [<place-holder>])\n");
 
         // partition column is not dict column
         sql = "SELECT S_ADDRESS, MAX(S_SUPPKEY) over(partition by S_NAME order by S_COMMENT) FROM supplier_nullable";
@@ -3111,8 +3113,10 @@ public class LowCardinalityTest2 extends PlanTestBase {
                 "  |  output exprs:\n" +
                 "  |      [21, VARCHAR(50), true]\n" +
                 "  |  child exprs:\n" +
-                "  |      [9: cast, VARCHAR, false]\n" +
+                "  |      [9: cast, VARCHAR(50), true]\n" +
                 "  |      [11: c_user, VARCHAR(50), true]", plan);
+        assertContains(plan, "  4:Decode\n" +
+                "  |  <dict id 24> : <string id 9>");
     }
 
     @Test
@@ -3284,13 +3288,13 @@ public class LowCardinalityTest2 extends PlanTestBase {
                 "  |  child exprs:\n" +
                 "  |      [12: cast, VARCHAR, true]\n" +
                 "  |      [14: expr, VARCHAR, true]");
-        assertContains(plan, "  9:Project\n" +
+        assertContains(plan, "  10:Project\n" +
                 "  |  output columns:\n" +
                 "  |  14 <-> [14: expr, VARCHAR, true]\n" +
                 "  |  hasNullableGenerateChild: true\n" +
                 "  |  cardinality: 1\n" +
                 "  |  \n" +
-                "  8:NESTLOOP JOIN\n" +
+                "  9:NESTLOOP JOIN\n" +
                 "  |  join op: LEFT OUTER JOIN");
     }
 
