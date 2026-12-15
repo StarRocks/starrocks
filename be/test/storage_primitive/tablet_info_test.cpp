@@ -357,7 +357,6 @@ TEST_F(OlapTablePartitionParamTest, removePartition) {
     ASSERT_TRUE(part.remove_partitions({11, 12}).ok());
 }
 
-
 // LIST partition keys of a CHAR(5) partition column, sent as string literals of the given type: FE sends VARCHAR, and
 // a CHAR literal is accepted the same way.
 static void check_char_list_partition_keys(LogicalType key_type) {
