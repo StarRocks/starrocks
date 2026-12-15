@@ -185,7 +185,6 @@ drop temporary table `t`;
 
 select TABLE_CATALOG,TABLE_NAME,TABLE_TYPE,ENGINE,TABLE_ROWS,AVG_ROW_LENGTH,DATA_LENGTH,MAX_DATA_LENGTH,INDEX_LENGTH,DATA_FREE,AUTO_INCREMENT,TABLE_COMMENT from information_schema.temp_tables where `session`=(select session_id());
 
-<<<<<<< HEAD
 
 -- name: test_create_analyze
 create temporary table `t` (
@@ -232,22 +231,3 @@ create temporary table `t1` like `t`;
 show temporary tables;
 drop temporary table `t1`;
 show temporary tables;
-=======
--- name: test_dropped_temporary_table_leaves_other_fe_recycle_bin @cloud @multi_fe
--- A temporary table can never be recovered: a frontend that drops one, or replays its drop, puts it into its
--- recycle bin as unrecoverable, and the leader's erase of it, journaled, takes it out of every recycle bin. Before,
--- the other frontends kept a temporary table dropped with FORCE, as the end of a session drops them, in their
--- recycle bins and in every image they wrote.
-create temporary table `tmp_${uuid0}` (
-    `c1` int,
-    `c2` int
-) engine=OLAP duplicate key(`c1`) distributed by hash(`c1`) buckets 1 properties("replication_num" = "1");
-drop temporary table `tmp_${uuid0}` force;
--- Once the other frontend has replayed the drop, the table has been in its recycle bin; wait for the erase.
-other_fe: sync;
-LOOP {
-  PROPERTY: {"timeout": 300, "interval": 5, "desc": "wait for the other frontend to erase the dropped temporary table"}
-  other_fe: result=select count(*) from information_schema.recyclebin_catalogs where TYPE = 'Table' and NAME like 'tmp_${uuid0}%';
-  CHECK: int(${result}) == 0
-} END LOOP
->>>>>>> b3cd643 ([BugFix] Delete dropped temporary tables on the leader so they stop piling up in recycle bins (#87074))

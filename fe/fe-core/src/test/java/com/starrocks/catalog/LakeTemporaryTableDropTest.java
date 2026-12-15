@@ -16,7 +16,6 @@ package com.starrocks.catalog;
 
 import com.starrocks.ha.FrontendNodeType;
 import com.starrocks.persist.DropInfo;
-import com.starrocks.persist.EditLogException;
 import com.starrocks.persist.MultiEraseTableInfo;
 import com.starrocks.persist.OperationType;
 import com.starrocks.proto.DropTableRequest;
@@ -148,7 +147,7 @@ public class LakeTemporaryTableDropTest {
         new MockUp<LocalMetastore>() {
             @Mock
             public void removeAutoIncrementIdByTableId(Long tableId) {
-                throw new EditLogException("the journal is closed");
+                throw new IllegalStateException("Current node is not leader, but FOLLOWER, submit log is not allowed");
             }
         };
 
