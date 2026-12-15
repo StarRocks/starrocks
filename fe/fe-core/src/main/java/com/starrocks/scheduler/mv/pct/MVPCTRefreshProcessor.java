@@ -79,7 +79,7 @@ public final class MVPCTRefreshProcessor extends MVRefreshProcessor {
 
     // One-shot callback invoked after syncAndCheckPCTPartitions and before plan building. Used by
     // Hybrid fallback to freeze TVR so the pinned state is visible to the plan builder and differ.
-    private Runnable afterSyncHook;
+    private AfterSyncHook afterSyncHook;
 
     // True when this is a subsequent pinned batch whose job no longer owns the pinning state: a newer
     // job overwrote the owner, or took over and released it when done. Run unpinned, the batch would
@@ -112,7 +112,12 @@ public final class MVPCTRefreshProcessor extends MVRefreshProcessor {
         super(db, mv, mvContext, mvEntity, refreshMode, MVPCTRefreshProcessor.class);
     }
 
-    public void setAfterSyncHook(Runnable afterSyncHook) {
+    @FunctionalInterface
+    public interface AfterSyncHook {
+        void run() throws LockTimeoutException;
+    }
+
+    public void setAfterSyncHook(AfterSyncHook afterSyncHook) {
         this.afterSyncHook = afterSyncHook;
     }
 
@@ -141,7 +146,7 @@ public final class MVPCTRefreshProcessor extends MVRefreshProcessor {
         mvPctRefreshSynchronizer.syncAndCheckPCTPartitions();
 
         // Clear-before-run: if the hook throws, the field is still nulled out on retry.
-        final Runnable hook = this.afterSyncHook;
+        final AfterSyncHook hook = this.afterSyncHook;
         this.afterSyncHook = null;
         if (hook != null) {
             hook.run();
@@ -473,12 +478,18 @@ public final class MVPCTRefreshProcessor extends MVRefreshProcessor {
         // Clear only if we still own it (defence-in-depth behind the early-SKIP in
         // getProcessExecPlan); otherwise a stale batch would wipe a newer job's pending state.
         if (isLastBatch) {
-            MaterializedView.AsyncRefreshContext ctxAfter = mv.getRefreshScheme().getAsyncRefreshContext();
-            if (ownsPinningState(ctxAfter, startTaskRunId)) {
-                ctxAfter.clearTempBaseTableInfoTvrDeltaState();
-            } else {
-                logger.warn("Skip clearTempBaseTableInfoTvrDeltaState: pinning owner={}, startTaskRunId={}",
-                        ctxAfter.getTempTvrOwnerStartTaskRunId(), startTaskRunId);
+            try {
+                updateTempTvrState(mv, ctxAfter -> {
+                    if (ownsPinningState(ctxAfter, startTaskRunId)) {
+                        ctxAfter.clearTempBaseTableInfoTvrDeltaState();
+                    } else {
+                        logger.warn("Skip clearTempBaseTableInfoTvrDeltaState: pinning owner={}, startTaskRunId={}",
+                                ctxAfter.getTempTvrOwnerStartTaskRunId(), startTaskRunId);
+                    }
+                });
+            } catch (LockTimeoutException e) {
+                // The write is committed; a slot left owned is what a run that fails after its write leaves too.
+                logger.warn("Skip clearTempBaseTableInfoTvrDeltaState: {}", e.getMessage());
             }
         }
     }
