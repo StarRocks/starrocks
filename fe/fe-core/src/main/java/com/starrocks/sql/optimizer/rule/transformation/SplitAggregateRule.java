@@ -120,7 +120,11 @@ public abstract class SplitAggregateRule extends TransformationRule {
     // We should pass '20191111' to update and merge phase aggregator in BE both.
     protected static void appendConstantColumns(List<ScalarOperator> arguments, CallOperator aggregation) {
         if (aggregation.getChildren().size() > 1) {
-            aggregation.getChildren().stream().filter(ScalarOperator::isConstant).forEach(arguments::add);
+            // ARRAY_AGG and GROUP_CONCAT replace their value with the intermediate column. Only their
+            // remaining parameters belong in the merge call, including folded ORDER BY expressions.
+            int from = FunctionSet.ARRAY_AGG.equalsIgnoreCase(aggregation.getFnName()) ||
+                    FunctionSet.GROUP_CONCAT.equalsIgnoreCase(aggregation.getFnName()) ? 1 : 0;
+            aggregation.getChildren().stream().skip(from).filter(ScalarOperator::isConstant).forEach(arguments::add);
         }
     }
 

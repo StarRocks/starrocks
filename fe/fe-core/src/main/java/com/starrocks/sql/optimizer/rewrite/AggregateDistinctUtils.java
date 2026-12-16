@@ -15,18 +15,21 @@
 package com.starrocks.sql.optimizer.rewrite;
 
 import com.google.common.base.Preconditions;
+import com.starrocks.analysis.Expr;
 import com.starrocks.catalog.AggregateFunction;
 import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionSet;
+import com.starrocks.catalog.Type;
 import com.starrocks.sql.analyzer.DecimalV3FunctionAnalyzer;
-import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.common.ErrorType;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalHashAggregateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.thrift.TFunctionBinaryType;
-import com.starrocks.type.Type;
 
+import java.util.List;
 import java.util.Locale;
 
 import static com.starrocks.catalog.Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF;
@@ -41,6 +44,9 @@ public final class AggregateDistinctUtils {
     }
 
     public static boolean canRewriteByMultiFunctions(CallOperator call) {
+        if (hasNonliteralCountTuple(call)) {
+            return false;
+        }
         Type type = call.getChild(0).getType();
         return !type.isComplexType() && !type.isJsonType() &&
                 !FunctionSet.GROUP_CONCAT.equalsIgnoreCase(call.getFnName()) &&
@@ -48,6 +54,9 @@ public final class AggregateDistinctUtils {
     }
 
     public static boolean canRewriteInTwoPhases(CallOperator call) {
+        if (hasNonliteralCountTuple(call)) {
+            return false;
+        }
         if (FunctionSet.GROUP_CONCAT.equalsIgnoreCase(call.getFnName()) ||
                 FunctionSet.AVG.equalsIgnoreCase(call.getFnName())) {
             return false;
@@ -58,6 +67,11 @@ public final class AggregateDistinctUtils {
                     !call.getChild(0).getType().isDecimalOfAnyVersion();
         }
         return true;
+    }
+
+    private static boolean hasNonliteralCountTuple(CallOperator call) {
+        return FunctionSet.COUNT.equalsIgnoreCase(call.getFnName()) && call.getChildren().size() > 1 &&
+                !call.getChildren().stream().allMatch(ConstantOperator.class::isInstance);
     }
 
     public static CallOperator rewriteTwoPhaseAggregate(CallOperator call) {
@@ -117,11 +131,18 @@ public final class AggregateDistinctUtils {
     }
 
     public static CallOperator buildMultiCountDistinct(CallOperator source) {
-        Preconditions.checkArgument(source.getChildren().size() == 1, "DISTINCT state needs one input: %s", source);
-        Function function = ExprUtils.getBuiltinFunction(FunctionSet.MULTI_DISTINCT_COUNT,
+        List<ScalarOperator> arguments = source.getChildren();
+        if (arguments.size() > 1 && arguments.stream().allMatch(ConstantOperator.class::isInstance)) {
+            // 3.5 retains literal COUNT DISTINCT tuples. A tuple of literals has one possible value,
+            // and a NULL in any position excludes it, so normalize it to one input for the dedicated state.
+            boolean hasNull = arguments.stream().anyMatch(argument -> ((ConstantOperator) argument).isNull());
+            arguments = List.of(hasNull ? ConstantOperator.createNull(arguments.get(0).getType()) : arguments.get(0));
+        }
+        Preconditions.checkArgument(arguments.size() == 1, "DISTINCT state needs one input: %s", source);
+        Function function = Expr.getBuiltinFunction(FunctionSet.MULTI_DISTINCT_COUNT,
                 new Type[] {source.getChild(0).getType()}, IS_NONSTRICT_SUPERTYPE_OF);
         return function == null ? null : new CallOperator(FunctionSet.MULTI_DISTINCT_COUNT,
-                function.getReturnType(), source.getChildren(), function);
+                function.getReturnType(), arguments, function);
     }
 
     public static CallOperator buildMultiSumDistinct(CallOperator source) {
@@ -150,7 +171,8 @@ public final class AggregateDistinctUtils {
             return null;
         }
         Type argument = source.getChild(0).getType();
-        AggregateFunction function = (AggregateFunction) ExprUtils.getArrayAggDistinctFunction(new Type[] {argument});
+        AggregateFunction function = (AggregateFunction) Expr.getBuiltinFunction(FunctionSet.ARRAY_AGG_DISTINCT,
+                new Type[] {argument}, IS_NONSTRICT_SUPERTYPE_OF);
         if (function == null) {
             return null;
         }

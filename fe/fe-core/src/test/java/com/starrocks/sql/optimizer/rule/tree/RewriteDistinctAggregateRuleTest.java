@@ -15,7 +15,12 @@
 package com.starrocks.sql.optimizer.rule.tree;
 
 import com.starrocks.catalog.AggregateFunction;
+import com.starrocks.catalog.ArrayType;
 import com.starrocks.catalog.FunctionSet;
+import com.starrocks.catalog.MapType;
+import com.starrocks.catalog.ScalarType;
+import com.starrocks.catalog.StructType;
+import com.starrocks.catalog.Type;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.operator.AggType;
@@ -25,16 +30,6 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.rewrite.AggregateDistinctUtils;
 import com.starrocks.thrift.TFunctionBinaryType;
-import com.starrocks.type.ArrayType;
-import com.starrocks.type.BitmapType;
-import com.starrocks.type.IntegerType;
-import com.starrocks.type.JsonType;
-import com.starrocks.type.MapType;
-import com.starrocks.type.StructType;
-import com.starrocks.type.Type;
-import com.starrocks.type.TypeFactory;
-import com.starrocks.type.VarbinaryType;
-import com.starrocks.type.VariantType;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
@@ -50,7 +45,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class RewriteDistinctAggregateRuleTest {
-    private final Type decimal = TypeFactory.createDecimalV3NarrowestType(18, 2);
+    private final Type decimal = ScalarType.createDecimalV3NarrowestType(18, 2);
     private final Type resultType = new ArrayType(decimal);
     private final Type intermediateType = new StructType(List.of(resultType));
     private final ColumnRefOperator output = new ColumnRefOperator(10, resultType, "array", true);
@@ -63,6 +58,23 @@ public class RewriteDistinctAggregateRuleTest {
     private PhysicalHashAggregateOperator owner(AggType type, boolean split, CallOperator call) {
         return new PhysicalHashAggregateOperator(type, List.of(), List.of(), Map.of(output, call),
                 split, -1, null, null);
+    }
+
+    @Test
+    public void testLiteralCountTupleKeepsNullExclusionWithOneStateInput() {
+        AggregateFunction function = AggregateFunction.createBuiltin(FunctionSet.COUNT, List.of(Type.BIGINT),
+                Type.BIGINT, Type.BIGINT, false, true, false);
+        for (boolean hasNull : new boolean[] {false, true}) {
+            CallOperator tuple = new CallOperator(FunctionSet.COUNT, Type.BIGINT,
+                    List.of(ConstantOperator.createBigint(1), hasNull ? ConstantOperator.createNull(Type.BIGINT) :
+                            ConstantOperator.createBigint(2)), function, true);
+            CallOperator lowered = AggregateDistinctUtils.buildMultiCountDistinct(tuple);
+            assertEquals(FunctionSet.MULTI_DISTINCT_COUNT, lowered.getFnName());
+            assertEquals(1, lowered.getChildren().size());
+            assertEquals(hasNull, ((ConstantOperator) lowered.getChild(0)).isNull());
+            assertFalse(lowered.isDistinct());
+            assertEquals(2, tuple.getChildren().size());
+        }
     }
 
     @Test
@@ -140,9 +152,9 @@ public class RewriteDistinctAggregateRuleTest {
     @Test
     public void testCannotChangeAnAlreadySplitCountState() {
         AggregateFunction function = AggregateFunction.createBuiltin(FunctionSet.COUNT, List.of(decimal),
-                IntegerType.BIGINT, IntegerType.BIGINT, false, true, false);
-        CallOperator call = new CallOperator(FunctionSet.COUNT, IntegerType.BIGINT,
-                List.of(new ColumnRefOperator(1, IntegerType.BIGINT, "count state", false)), function, true);
+                Type.BIGINT, Type.BIGINT, false, true, false);
+        CallOperator call = new CallOperator(FunctionSet.COUNT, Type.BIGINT,
+                List.of(new ColumnRefOperator(1, Type.BIGINT, "count state", false)), function, true);
         StarRocksPlannerException error = assertThrows(StarRocksPlannerException.class,
                 () -> AggregateDistinctUtils.rewriteForExecution(call, owner(AggType.GLOBAL, true, call)));
         assertTrue(error.getMessage().contains("Unresolved DISTINCT aggregate"));
@@ -163,9 +175,9 @@ public class RewriteDistinctAggregateRuleTest {
 
     @Test
     public void testNativeFallbackPreservesEachSupportedBinding() {
-        for (Type input : List.of(JsonType.JSON, VarbinaryType.VARBINARY, new ArrayType(IntegerType.INT),
-                new MapType(IntegerType.INT, VarbinaryType.VARBINARY),
-                new StructType(List.of(new ArrayType(JsonType.JSON))))) {
+        for (Type input : List.of(Type.JSON, Type.VARBINARY, new ArrayType(Type.INT),
+                new MapType(Type.INT, Type.VARBINARY),
+                new StructType(List.of(new ArrayType(Type.JSON))))) {
             Type result = new ArrayType(input);
             Type state = new StructType(List.of(result));
             AggregateFunction function = AggregateFunction.createBuiltin(FunctionSet.ARRAY_AGG, List.of(input),
@@ -194,9 +206,9 @@ public class RewriteDistinctAggregateRuleTest {
 
     @Test
     public void testNativeFallbackPreservesExistingTypeAcceptance() {
-        for (Type input : List.of(BitmapType.BITMAP, VariantType.VARIANT, new ArrayType(BitmapType.BITMAP),
-                new MapType(IntegerType.INT, new ArrayType(VariantType.VARIANT)),
-                new StructType(List.of(new ArrayType(BitmapType.BITMAP))))) {
+        for (Type input : List.of(Type.BITMAP, Type.VARBINARY, new ArrayType(Type.BITMAP),
+                new MapType(Type.INT, new ArrayType(Type.VARBINARY)),
+                new StructType(List.of(new ArrayType(Type.BITMAP))))) {
             Type result = new ArrayType(input);
             AggregateFunction function = AggregateFunction.createBuiltin(FunctionSet.ARRAY_AGG, List.of(input),
                     result, new StructType(List.of(result)), false, true, false);
@@ -216,7 +228,7 @@ public class RewriteDistinctAggregateRuleTest {
     @Test
     public void testOptionalDedicatedArrayBindingDeclinesOrderedInput() {
         AggregateFunction function = arrayFunction();
-        function.setArgsType(new Type[] {decimal, IntegerType.INT});
+        function.setArgsType(new Type[] {decimal, Type.INT});
         function.setIsAscOrder(List.of(true));
         CallOperator call = new CallOperator(FunctionSet.ARRAY_AGG, resultType,
                 List.of(new ColumnRefOperator(1, decimal, "x", true), ConstantOperator.createInt(1)), function, true);

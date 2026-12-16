@@ -12,18 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package com.starrocks.sql.ast.expression;
+package com.starrocks.analysis;
 
 import com.starrocks.catalog.AggregateFunction;
+import com.starrocks.catalog.ArrayType;
 import com.starrocks.catalog.FunctionSet;
+import com.starrocks.catalog.Type;
 import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.sql.analyzer.AstToSQLBuilder;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.SelectRelation;
 import com.starrocks.sql.parser.SqlParser;
-import com.starrocks.type.ArrayType;
-import com.starrocks.type.Type;
-import com.starrocks.type.VarcharType;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -47,9 +46,9 @@ class ExprToSqlDistinctTest {
         boolean groupConcat = FunctionSet.GROUP_CONCAT.equals(name);
         List<Expr> arguments = groupConcat ? List.of(new StringLiteral("x"), new StringLiteral(",")) :
                 List.of(new StringLiteral("x"));
-        List<Type> argumentTypes = groupConcat ? List.of(VarcharType.VARCHAR, VarcharType.VARCHAR) :
-                List.of(VarcharType.VARCHAR);
-        Type result = groupConcat ? VarcharType.VARCHAR : new ArrayType(VarcharType.VARCHAR);
+        List<Type> argumentTypes = groupConcat ? List.of(Type.VARCHAR, Type.VARCHAR) :
+                List.of(Type.VARCHAR);
+        Type result = groupConcat ? Type.VARCHAR : new ArrayType(Type.VARCHAR);
         AggregateFunction function = AggregateFunction.createBuiltin(name, argumentTypes, result, result,
                 false, true, false);
         function.setIsDistinct(nativeDistinct);
@@ -71,14 +70,15 @@ class ExprToSqlDistinctTest {
     void retainDistinctInSqlAndExplain(String name, boolean logicalDistinct, boolean nativeDistinct) {
         FunctionCallExpr call = call(name, logicalDistinct, nativeDistinct);
         String distinct = logicalDistinct || nativeDistinct ? "DISTINCT " : "";
+        String explainDistinct = logicalDistinct || nativeDistinct ? "distinct " : "";
         String arguments = FunctionSet.GROUP_CONCAT.equals(name) ? "'x', ','" : "'x'";
-        assertEquals(name + "(" + distinct + arguments + ")", ExprToSql.toSql(call));
-        assertTrue(ExprToSql.explain(call).startsWith(name + "[(" + distinct + arguments));
+        assertEquals(name + "(" + distinct + arguments + ")", call.toSql());
+        assertTrue(call.explain().startsWith(name + "[(" + explainDistinct + arguments));
 
-        for (String sql : List.of(ExprToSql.toSql(call), AstToSQLBuilder.toSQL(call))) {
+        for (String sql : List.of(call.toSql(), AstToSQLBuilder.toSQL(call))) {
             FunctionCallExpr reparsed = reparse(sql);
             assertEquals(logicalDistinct || nativeDistinct, reparsed.isDistinct(), sql);
-            assertEquals(name, reparsed.getFunctionName());
+            assertEquals(name, reparsed.getFnName().getFunction());
         }
         // Rendering must not restore optimizer requirements or mutate the backend function.
         assertEquals(logicalDistinct, call.isDistinct());
@@ -88,15 +88,15 @@ class ExprToSqlDistinctTest {
     @Test
     void dedicatedFunctionKeepsItsNameWithoutDistinctAnnotation() {
         FunctionCallExpr call = call(FunctionSet.ARRAY_AGG_DISTINCT, false, false);
-        assertEquals("array_agg_distinct('x')", ExprToSql.toSql(call));
+        assertEquals("array_agg_distinct('x')", call.toSql());
         assertEquals("array_agg_distinct('x')", AstToSQLBuilder.toSQL(call));
-        assertFalse(ExprToSql.explain(call).contains("DISTINCT "));
+        assertFalse(call.explain().contains("DISTINCT "));
     }
 
     @Test
     void unresolvedFunctionRetainsLogicalDistinct() {
         FunctionCallExpr call = reparse("count(DISTINCT 'x')");
-        assertEquals("count(DISTINCT 'x')", ExprToSql.toSql(call));
+        assertEquals("count(DISTINCT 'x')", call.toSql());
         assertEquals("count(DISTINCT 'x')", AstToSQLBuilder.toSQL(call));
     }
 }

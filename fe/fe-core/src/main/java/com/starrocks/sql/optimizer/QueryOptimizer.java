@@ -115,14 +115,8 @@ import com.starrocks.sql.optimizer.rule.tree.PruneShuffleColumnRule;
 import com.starrocks.sql.optimizer.rule.tree.PruneSubfieldsForComplexType;
 import com.starrocks.sql.optimizer.rule.tree.PushDownAggregateRule;
 import com.starrocks.sql.optimizer.rule.tree.PushDownDistinctAggregateRule;
-<<<<<<< HEAD
-import com.starrocks.sql.optimizer.rule.tree.ScalarOperatorsReuseRule;
-=======
-import com.starrocks.sql.optimizer.rule.tree.PushDownNonGroupedAggregateBelowUnion;
-import com.starrocks.sql.optimizer.rule.tree.RemoveUselessScanOutputPropertyRule;
 import com.starrocks.sql.optimizer.rule.tree.RewriteDistinctAggregateRule;
-import com.starrocks.sql.optimizer.rule.tree.SemiJoinDeduplicateRule;
->>>>>>> 32ca848 ([BugFix] Fix DISTINCT execution for split and multi-call aggregates (backport #86958) (#87092))
+import com.starrocks.sql.optimizer.rule.tree.ScalarOperatorsReuseRule;
 import com.starrocks.sql.optimizer.rule.tree.SimplifyCaseWhenPredicateRule;
 import com.starrocks.sql.optimizer.rule.tree.SkewShuffleJoinEliminationRule;
 import com.starrocks.sql.optimizer.rule.tree.SubfieldExprNoCopyRule;

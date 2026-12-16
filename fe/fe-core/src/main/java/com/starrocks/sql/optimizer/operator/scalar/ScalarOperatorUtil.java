@@ -35,15 +35,8 @@ import static com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriter.DEFAULT
 
 public class ScalarOperatorUtil {
     public static CallOperator buildMultiCountDistinct(CallOperator oldFunctionCall) {
-<<<<<<< HEAD
-        Function searchDesc = new Function(new FunctionName(FunctionSet.MULTI_DISTINCT_COUNT),
-                oldFunctionCall.getFunction().getArgs(), Type.INVALID, false);
-        Function fn = GlobalStateMgr.getCurrentState().getFunction(searchDesc, IS_NONSTRICT_SUPERTYPE_OF);
-        if (fn == null) {
-=======
         CallOperator distinct = AggregateDistinctUtils.buildMultiCountDistinct(oldFunctionCall);
         if (distinct == null) {
->>>>>>> 32ca848 ([BugFix] Fix DISTINCT execution for split and multi-call aggregates (backport #86958) (#87092))
             return null;
         }
 

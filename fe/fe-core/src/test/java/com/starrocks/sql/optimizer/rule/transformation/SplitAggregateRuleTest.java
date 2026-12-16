@@ -15,14 +15,14 @@
 package com.starrocks.sql.optimizer.rule.transformation;
 
 import com.starrocks.catalog.AggregateFunction;
+import com.starrocks.catalog.ArrayType;
 import com.starrocks.catalog.FunctionSet;
+import com.starrocks.catalog.ScalarType;
+import com.starrocks.catalog.StructType;
+import com.starrocks.catalog.Type;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
-import com.starrocks.type.ArrayType;
-import com.starrocks.type.StructType;
-import com.starrocks.type.Type;
-import com.starrocks.type.TypeFactory;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
@@ -35,7 +35,7 @@ import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class SplitAggregateRuleTest {
-    private final Type decimal = TypeFactory.createDecimalV3NarrowestType(18, 2);
+    private final Type decimal = ScalarType.createDecimalV3NarrowestType(18, 2);
     private final Type resultType = new ArrayType(decimal);
     private final Type intermediateType = new StructType(List.of(resultType));
     private final ColumnRefOperator output = new ColumnRefOperator(10, resultType, "array", true);

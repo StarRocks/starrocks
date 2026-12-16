@@ -50,8 +50,6 @@ public class ArrayDistinctAfterAggTest extends PlanTestBase {
         sqlPlan = getFragmentPlan(sql);
         assertNotContains(sqlPlan, "array_agg_distinct");
     }
-<<<<<<< HEAD
-=======
 
     /**
      * array_agg_distinct has a limited set of catalog overloads -- see
@@ -124,5 +122,4 @@ public class ArrayDistinctAfterAggTest extends PlanTestBase {
         }
     }
 
->>>>>>> 32ca848 ([BugFix] Fix DISTINCT execution for split and multi-call aggregates (backport #86958) (#87092))
 }

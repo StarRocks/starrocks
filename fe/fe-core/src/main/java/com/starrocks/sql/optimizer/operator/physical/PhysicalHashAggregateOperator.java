@@ -51,7 +51,7 @@ public class PhysicalHashAggregateOperator extends PhysicalOperator {
     // For normal aggregate function, partitionByColumns are same with groupingKeys
     // but for single distinct function, partitionByColumns are not same with groupingKeys
     private final List<ColumnRefOperator> partitionByColumns;
-    private final Map<ColumnRefOperator, CallOperator> aggregations;
+    private Map<ColumnRefOperator, CallOperator> aggregations;
 
     // The flag for this aggregate operator has split to
     // two stage aggregate or three stage aggregate
@@ -124,6 +124,10 @@ public class PhysicalHashAggregateOperator extends PhysicalOperator {
 
     public Map<ColumnRefOperator, CallOperator> getAggregations() {
         return aggregations;
+    }
+
+    public void setAggregations(Map<ColumnRefOperator, CallOperator> aggregations) {
+        this.aggregations = aggregations;
     }
 
     public AggType getType() {

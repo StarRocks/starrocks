@@ -128,7 +128,6 @@ import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.LocalMetastore;
 import com.starrocks.service.FrontendOptions;
 import com.starrocks.sql.analyzer.AnalyzerUtils;
-import com.starrocks.sql.analyzer.DecimalV3FunctionAnalyzer;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.AssertNumRowsElement;
 import com.starrocks.sql.ast.CreateMaterializedViewStatement;
@@ -238,7 +237,6 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
-import static com.starrocks.catalog.Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF;
 import static com.starrocks.sql.common.ErrorType.INTERNAL_ERROR;
 import static com.starrocks.sql.common.UnsupportedException.unsupportedException;
 import static com.starrocks.sql.optimizer.operator.scalar.ScalarOperator.isColumnEqualConstant;
@@ -2447,52 +2445,6 @@ public class PlanFragmentBuilder {
             return hasOlapScanChild;
         }
 
-<<<<<<< HEAD
-        public void rewriteAggDistinctFirstStageFunction(List<FunctionCallExpr> aggregateExprList) {
-            int singleDistinctCount = 0;
-            int singleDistinctIndex = 0;
-            FunctionCallExpr functionCallExpr = null;
-            for (int i = 0; i < aggregateExprList.size(); ++i) {
-                FunctionCallExpr callExpr = aggregateExprList.get(i);
-                if (callExpr.isDistinct()) {
-                    ++singleDistinctCount;
-                    functionCallExpr = callExpr;
-                    singleDistinctIndex = i;
-                }
-            }
-            if (singleDistinctCount == 1) {
-                FunctionCallExpr replaceExpr = null;
-                final String functionName = functionCallExpr.getFnName().getFunction();
-                if (functionName.equalsIgnoreCase(FunctionSet.COUNT)) {
-                    replaceExpr = new FunctionCallExpr(FunctionSet.MULTI_DISTINCT_COUNT, functionCallExpr.getParams());
-                    replaceExpr.setFn(Expr.getBuiltinFunction(FunctionSet.MULTI_DISTINCT_COUNT,
-                            functionCallExpr.getFn().getArgs(),
-                            IS_NONSTRICT_SUPERTYPE_OF));
-                    replaceExpr.getParams().setIsDistinct(false);
-                    replaceExpr.setType(functionCallExpr.getType());
-                } else if (functionName.equalsIgnoreCase(FunctionSet.SUM)) {
-                    replaceExpr = new FunctionCallExpr(FunctionSet.MULTI_DISTINCT_SUM, functionCallExpr.getParams());
-                    Function multiDistinctSum = DecimalV3FunctionAnalyzer.convertSumToMultiDistinctSum(
-                            functionCallExpr.getFn(), functionCallExpr.getChild(0).getType());
-                    replaceExpr.setFn(multiDistinctSum);
-                    replaceExpr.getParams().setIsDistinct(false);
-                    replaceExpr.setType(functionCallExpr.getType());
-                } else if (functionName.equals(FunctionSet.ARRAY_AGG)) {
-                    replaceExpr = new FunctionCallExpr(FunctionSet.ARRAY_AGG_DISTINCT, functionCallExpr.getParams());
-                    replaceExpr.setFn(Expr.getBuiltinFunction(FunctionSet.ARRAY_AGG_DISTINCT,
-                            functionCallExpr.getFn().getArgs(),
-                            IS_NONSTRICT_SUPERTYPE_OF));
-                    replaceExpr.getParams().setIsDistinct(false);
-                    replaceExpr.setType(functionCallExpr.getType());
-                }
-
-                Preconditions.checkState(replaceExpr != null, functionName + " does not support distinct");
-                aggregateExprList.set(singleDistinctIndex, replaceExpr);
-            }
-        }
-
-=======
->>>>>>> 32ca848 ([BugFix] Fix DISTINCT execution for split and multi-call aggregates (backport #86958) (#87092))
         // For SQL: select count(id_int) as a, sum(DISTINCT id_bigint) as b from test_basic group by id_int;
         // sum function is update function, but count is merge function
         private void setMergeAggFn(List<FunctionCallExpr> aggregateExprList, List<Boolean> removeDistinctFlags) {

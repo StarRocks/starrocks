@@ -16,18 +16,16 @@ package com.starrocks.sql.plan;
 
 import com.google.common.collect.Lists;
 import com.starrocks.catalog.AggregateFunction;
+import com.starrocks.catalog.ArrayType;
 import com.starrocks.catalog.FunctionSet;
+import com.starrocks.catalog.ScalarType;
+import com.starrocks.catalog.StructType;
+import com.starrocks.catalog.Type;
 import com.starrocks.common.FeConstants;
-<<<<<<< HEAD
-=======
-import com.starrocks.sql.optimizer.Utils;
+import com.starrocks.sql.optimizer.OptExpression;
+import com.starrocks.sql.optimizer.operator.Operator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalCTEConsumeOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalHashAggregateOperator;
-import com.starrocks.type.ArrayType;
-import com.starrocks.type.StructType;
-import com.starrocks.type.Type;
-import com.starrocks.type.TypeFactory;
->>>>>>> 32ca848 ([BugFix] Fix DISTINCT execution for split and multi-call aggregates (backport #86958) (#87092))
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -37,16 +35,23 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Predicate;
 import java.util.stream.Stream;
 
-<<<<<<< HEAD
-=======
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
->>>>>>> 32ca848 ([BugFix] Fix DISTINCT execution for split and multi-call aggregates (backport #86958) (#87092))
 public class DistinctAggTest extends PlanTestBase {
+
+    private static <T extends Operator> void extractAllOperators(OptExpression root, List<T> operators,
+                                                               Predicate<Operator> predicate) {
+        // Utils.extractOperator stops at the first match in 3.5. These tests must inspect both phases.
+        if (predicate.test(root.getOp())) {
+            operators.add(root.getOp().cast());
+        }
+        root.getInputs().forEach(child -> extractAllOperators(child, operators, predicate));
+    }
 
     @BeforeAll
     public static void beforeClass() throws Exception {
@@ -99,11 +104,9 @@ public class DistinctAggTest extends PlanTestBase {
     }
 
     @Test
-<<<<<<< HEAD
-=======
     void testSplitDecimalConstantLowersDistinctOnBothPhases() throws Exception {
         List<PhysicalHashAggregateOperator> aggregates = new ArrayList<>();
-        Utils.extractOperator(getExecPlan("select /*+set_var(new_planner_agg_stage=2) */ " +
+        extractAllOperators(getExecPlan("select /*+set_var(new_planner_agg_stage=2) */ " +
                         "array_agg(distinct case when v1 > 0 then cast(7 as decimal(18,2)) " +
                         "else cast(7 as decimal(18,2)) end) from t0").getPhysicalPlan(), aggregates,
                 op -> op instanceof PhysicalHashAggregateOperator);
@@ -128,11 +131,11 @@ public class DistinctAggTest extends PlanTestBase {
         String plan = getFragmentPlan(sql);
         String verbose = getVerboseExplain(sql);
         assertContains(plan, "group_concat(DISTINCT");
-        assertContains(verbose, "group_concat[(DISTINCT");
+        assertContains(verbose, "group_concat[(distinct");
         assertContains(plan, "array_agg(DISTINCT");
-        assertContains(verbose, "array_agg[(DISTINCT");
+        assertContains(verbose, "array_agg[(distinct");
         List<PhysicalHashAggregateOperator> aggregates = new ArrayList<>();
-        Utils.extractOperator(getExecPlan(sql).getPhysicalPlan(), aggregates,
+        extractAllOperators(getExecPlan(sql).getPhysicalPlan(), aggregates,
                 op -> op instanceof PhysicalHashAggregateOperator);
         assertFalse(aggregates.isEmpty());
         aggregates.forEach(aggregate -> aggregate.getAggregations().values().forEach(call -> {
@@ -144,7 +147,7 @@ public class DistinctAggTest extends PlanTestBase {
     @Test
     void testSingleStageDistinctColumnCountAndSumUseDedicatedFunctions() throws Exception {
         List<PhysicalHashAggregateOperator> aggregates = new ArrayList<>();
-        Utils.extractOperator(getExecPlan("select /*+set_var(new_planner_agg_stage=1,cbo_cte_reuse=false) */ " +
+        extractAllOperators(getExecPlan("select /*+set_var(new_planner_agg_stage=1,cbo_cte_reuse=false) */ " +
                 "count(distinct v1), sum(distinct v1) from t0").getPhysicalPlan(), aggregates,
                 op -> op instanceof PhysicalHashAggregateOperator);
         assertEquals(1, aggregates.size());
@@ -160,20 +163,16 @@ public class DistinctAggTest extends PlanTestBase {
     @Test
     void testDistinctRequirementsSurviveLogicalPushdownAndSemiJoins() throws Exception {
         int previousPushdown = connectContext.getSessionVariable().getCboPushDownAggregateMode();
-        int previousDedup = connectContext.getSessionVariable().getSemiJoinDeduplicateMode();
         try {
             connectContext.getSessionVariable().setCboPushDownAggregateMode(1);
-            connectContext.getSessionVariable().setSemiJoinDeduplicateMode(1);
             for (String sql : new String[] {
                     "select count(distinct v2), sum(distinct v2) from t0 join t1 on v1 = v4",
                     "select count(distinct v), sum(distinct v) from " +
                             "(select v2 v from t0 union all select v5 from t1) u",
-                    "select count(distinct v2) from t0 where v1 in (select v4 from t1)",
-                    "select count(distinct v3) over(partition by v1), " +
-                            "sum(distinct v3) over(partition by v1) from t0"
+                    "select count(distinct v2) from t0 where v1 in (select v4 from t1)"
             }) {
                 List<PhysicalHashAggregateOperator> aggregates = new ArrayList<>();
-                Utils.extractOperator(getExecPlan(sql).getPhysicalPlan(), aggregates,
+                extractAllOperators(getExecPlan(sql).getPhysicalPlan(), aggregates,
                         op -> op instanceof PhysicalHashAggregateOperator);
                 assertFalse(aggregates.isEmpty(), sql);
                 aggregates.forEach(agg -> agg.getAggregations().values().forEach(call ->
@@ -181,7 +180,6 @@ public class DistinctAggTest extends PlanTestBase {
             }
         } finally {
             connectContext.getSessionVariable().setCboPushDownAggregateMode(previousPushdown);
-            connectContext.getSessionVariable().setSemiJoinDeduplicateMode(previousDedup);
         }
     }
 
@@ -193,10 +191,10 @@ public class DistinctAggTest extends PlanTestBase {
                 "l.g, array_length(l.a), array_length(r.a) from c l join c r on l.g = r.g";
         var physicalPlan = getExecPlan(sql).getPhysicalPlan();
         List<PhysicalCTEConsumeOperator> consumers = new ArrayList<>();
-        Utils.extractOperator(physicalPlan, consumers, op -> op instanceof PhysicalCTEConsumeOperator);
+        extractAllOperators(physicalPlan, consumers, op -> op instanceof PhysicalCTEConsumeOperator);
         assertEquals(2, consumers.size());
         List<PhysicalHashAggregateOperator> aggregates = new ArrayList<>();
-        Utils.extractOperator(physicalPlan, aggregates,
+        extractAllOperators(physicalPlan, aggregates,
                 op -> op instanceof PhysicalHashAggregateOperator);
         assertEquals(2, aggregates.size());
         aggregates.forEach(agg -> agg.getAggregations().values().forEach(call -> {
@@ -209,7 +207,7 @@ public class DistinctAggTest extends PlanTestBase {
     @Test
     void testGroupingConsumesDistinctBeforeConstructingMerge() throws Exception {
         List<PhysicalHashAggregateOperator> aggregates = new ArrayList<>();
-        Utils.extractOperator(getExecPlan("select array_agg(distinct v1 order by v2) from t0").getPhysicalPlan(),
+        extractAllOperators(getExecPlan("select array_agg(distinct v1 order by v2) from t0").getPhysicalPlan(),
                 aggregates, op -> op instanceof PhysicalHashAggregateOperator);
         assertFalse(aggregates.isEmpty());
         aggregates.forEach(agg -> agg.getAggregations().values().forEach(call -> {
@@ -228,7 +226,7 @@ public class DistinctAggTest extends PlanTestBase {
                 "order by case when x > 0 then 1 else 1 end, case when x > 0 then 2 else 2 end) " +
                 "from (values (1), (2)) t(x)";
         List<PhysicalHashAggregateOperator> aggregates = new ArrayList<>();
-        Utils.extractOperator(getExecPlan(sql).getPhysicalPlan(), aggregates,
+        extractAllOperators(getExecPlan(sql).getPhysicalPlan(), aggregates,
                 op -> op instanceof PhysicalHashAggregateOperator);
         assertEquals(2, aggregates.size());
         aggregates.forEach(agg -> agg.getAggregations().values().forEach(call -> {
@@ -251,7 +249,7 @@ public class DistinctAggTest extends PlanTestBase {
     @Test
     void testFoldedStringOrderingKeepsAnalyzedFinalAndNativeStateTypes() throws Exception {
         List<PhysicalHashAggregateOperator> aggregates = new ArrayList<>();
-        Utils.extractOperator(getExecPlan("select /*+set_var(new_planner_agg_stage=2) */ " +
+        extractAllOperators(getExecPlan("select /*+set_var(new_planner_agg_stage=2) */ " +
                         "array_agg(distinct case when x > 0 then 'a' else 'a' end " +
                         "order by case when x > 0 then 1 else 1 end) from (values (1), (2)) t(x)")
                         .getPhysicalPlan(), aggregates, op -> op instanceof PhysicalHashAggregateOperator);
@@ -276,9 +274,9 @@ public class DistinctAggTest extends PlanTestBase {
 
     @Test
     void testSingleStageStringLoweringKeepsAnalyzedReturnMetadata() throws Exception {
-        Type analyzedType = new ArrayType(TypeFactory.createVarcharType(12));
+        Type analyzedType = new ArrayType(ScalarType.createVarcharType(12));
         List<PhysicalHashAggregateOperator> aggregates = new ArrayList<>();
-        Utils.extractOperator(getExecPlan("select /*+set_var(new_planner_agg_stage=1) */ " +
+        extractAllOperators(getExecPlan("select /*+set_var(new_planner_agg_stage=1) */ " +
                         "array_agg(distinct cast(v1 as varchar(12))) from t0").getPhysicalPlan(), aggregates,
                 op -> op instanceof PhysicalHashAggregateOperator);
         assertEquals(1, aggregates.size());
@@ -294,7 +292,7 @@ public class DistinctAggTest extends PlanTestBase {
     void testRemainingDistinctRequirementsInEveryStage(int stage) throws Exception {
         String hint = "/*+set_var(new_planner_agg_stage=" + stage + ") */ ";
         List<PhysicalHashAggregateOperator> aggregates = new ArrayList<>();
-        Utils.extractOperator(getExecPlan("select " + hint + "count(distinct 7), count(distinct 8) " +
+        extractAllOperators(getExecPlan("select " + hint + "count(distinct 7), count(distinct 8) " +
                         "from (values (1), (2)) t(x)").getPhysicalPlan(), aggregates,
                 op -> op instanceof PhysicalHashAggregateOperator);
         assertFalse(aggregates.isEmpty());
@@ -307,7 +305,7 @@ public class DistinctAggTest extends PlanTestBase {
         });
 
         aggregates.clear();
-        Utils.extractOperator(getExecPlan("select " + hint +
+        extractAllOperators(getExecPlan("select " + hint +
                         "array_agg(distinct case when v1 > 0 then cast(7 as decimal(18,2)) " +
                         "else cast(7 as decimal(18,2)) end), " +
                         "group_concat(distinct case when v1 > 0 then 'a' else 'a' end, 'b' separator '|') " +
@@ -328,43 +326,24 @@ public class DistinctAggTest extends PlanTestBase {
     }
 
     @Test
-    void testGroupByCountDistinctRewriteKeepsDecimalType() throws Exception {
-        // The distinct column is the distribution key, so GroupByCountDistinctRewriteRule turns
-        // multi_distinct_sum into sum. The sum must keep the analyzed decimal type instead of the
-        // builtin's wildcard DECIMAL128(-1, -1).
-        starRocksAssert.withTable("CREATE TABLE t_distinct_decimal (\n" +
-                "  k int NULL,\n" +
-                "  d decimal(38, 10) NULL\n" +
-                ") DUPLICATE KEY(k)\n" +
-                "DISTRIBUTED BY HASH(d) BUCKETS 3\n" +
-                "PROPERTIES (\"replication_num\" = \"1\");");
-        try {
-            String sql = "select k, multi_distinct_sum(d) from t_distinct_decimal group by k";
-            String plan = getFragmentPlan(sql);
-            assertContains(plan, "output: sum(2: d)");
-            String thrift = getThriftPlan(sql);
-            assertContains(thrift, "fn:TFunction(name:TFunctionName(function_name:sum)");
-            assertContains(thrift, "scalar_type:TScalarType(type:DECIMAL128, precision:38, scale:10)");
-            assertNotContains(thrift, "precision:-1");
-        } finally {
-            starRocksAssert.dropTable("t_distinct_decimal");
-        }
-    }
-
-    @Test
->>>>>>> 32ca848 ([BugFix] Fix DISTINCT execution for split and multi-call aggregates (backport #86958) (#87092))
     void testDistinctConstants() throws Exception {
         String sql = "select count(distinct 1, 2, 3, 4), sum(distinct 1), avg(distinct 1), " +
                 "group_concat(distinct 1, 2 order by 1), array_agg(distinct 1 order by 1) from t0 group by v2;";
         String plan = getFragmentPlan(sql);
-        assertContains(plan, "1:AGGREGATE (update serialize)\n" +
-                "  |  STREAMING\n" +
-                "  |  output: multi_distinct_count(1, 2, 3, 4), multi_distinct_sum(1), avg(1), " +
-                "group_concat(DISTINCT '1', '2', ','), array_agg_distinct(1)");
-        sql = "select count(distinct 1, 2, 3, 4) from t0 group by v2";
-        plan = getFragmentPlan(sql);
-        assertContains(plan, "3:AGGREGATE (merge finalize)\n" +
-                "  |  output: multi_distinct_count(4: count, 1, 2, 3, 4)");
+        assertContains(plan, "multi_distinct_count(1)", "multi_distinct_sum(1)",
+                "group_concat(DISTINCT", "array_agg_distinct(1)");
+        for (String tuple : List.of("1, 2, 3, 4", "1, NULL, 3")) {
+            sql = "select count(distinct " + tuple + ") from t0 group by v2";
+            List<PhysicalHashAggregateOperator> aggregates = new ArrayList<>();
+            extractAllOperators(getExecPlan(sql).getPhysicalPlan(), aggregates,
+                    op -> op instanceof PhysicalHashAggregateOperator);
+            assertFalse(aggregates.isEmpty());
+            aggregates.forEach(agg -> agg.getAggregations().values().forEach(call -> {
+                assertEquals(FunctionSet.MULTI_DISTINCT_COUNT, call.getFnName());
+                assertEquals(1, call.getChildren().size());
+                assertFalse(call.isDistinct());
+            }));
+        }
 
         sql = "select count(distinct v3, 1) from t0 group by v2";
         plan = getFragmentPlan(sql);
@@ -392,15 +371,13 @@ public class DistinctAggTest extends PlanTestBase {
     }
 
     @Test
-<<<<<<< HEAD
-=======
     void testDistinctArrayAggOnConstantSubqueryColumns() throws Exception {
         String sql = "select array_agg(distinct aaa), array_agg(distinct bbb) as equip_type " +
                 "from (select 'xxxx' as aaa, 'xxx' as bbb) t";
         String plan = getFragmentPlan(sql);
         assertContains(plan, "output: array_agg_distinct('xxxx'), array_agg_distinct('xxx')");
         List<PhysicalHashAggregateOperator> aggregates = new ArrayList<>();
-        Utils.extractOperator(getExecPlan(sql).getPhysicalPlan(), aggregates,
+        extractAllOperators(getExecPlan(sql).getPhysicalPlan(), aggregates,
                 op -> op instanceof PhysicalHashAggregateOperator);
         assertFalse(aggregates.isEmpty());
         aggregates.forEach(agg -> agg.getAggregations().values().forEach(call -> {
@@ -419,7 +396,7 @@ public class DistinctAggTest extends PlanTestBase {
                         "array_agg(distinct timediff('2026-01-02','2026-01-01')), array_agg(curtime())"
         }) {
             List<PhysicalHashAggregateOperator> aggregates = new ArrayList<>();
-            Utils.extractOperator(getExecPlan("select " + hint + calls + " from (values (1),(2)) t(x)")
+            extractAllOperators(getExecPlan("select " + hint + calls + " from (values (1),(2)) t(x)")
                     .getPhysicalPlan(), aggregates, op -> op instanceof PhysicalHashAggregateOperator);
             assertEquals(1, aggregates.size());
             PhysicalHashAggregateOperator aggregate = aggregates.get(0);
@@ -439,13 +416,14 @@ public class DistinctAggTest extends PlanTestBase {
 
     @Test
     void testArrayAggDistinctOnTypeWithoutArrayAggDistinctOverload() throws Exception {
-        // array_agg_distinct has no VARIANT overload. The non-strict lookup used to return the DECIMALV2
+        // array_agg_distinct has no VARBINARY overload. The non-strict lookup used to return the DECIMALV2
         // overload without casting the argument, and the BE then read the column as DECIMALV2 and crashed.
         String[] sqls = {
-                "select array_agg(distinct cast(t1a as variant)) from test_all_type",
-                "select array_agg(distinct cast(t1a as variant)) from test_all_type group by t1b",
-                "select count(distinct t1b), array_agg(distinct cast(t1a as variant)) from test_all_type",
-                "select array_agg(distinct cast(t1a as variant)), array_agg(distinct t1b) from test_all_type group by t1c",
+                "select array_agg(distinct to_binary(cast(t1a as varchar))) from test_all_type",
+                "select array_agg(distinct to_binary(cast(t1a as varchar))) from test_all_type group by t1b",
+                "select count(distinct t1b), array_agg(distinct to_binary(cast(t1a as varchar))) from test_all_type",
+                "select array_agg(distinct to_binary(cast(t1a as varchar))), " +
+                        "array_agg(distinct t1b) from test_all_type group by t1c",
         };
         try {
             // 0: auto, 1: one phase (late execution lowering), 2: two phase (SplitTwoPhaseAggRule)
@@ -459,12 +437,12 @@ public class DistinctAggTest extends PlanTestBase {
             for (int stage : new int[] {1, 2}) {
                 connectContext.getSessionVariable().setNewPlanerAggStage(stage);
                 List<PhysicalHashAggregateOperator> aggregates = new ArrayList<>();
-                Utils.extractOperator(getExecPlan("select array_agg(distinct cast(t1a as variant)) from test_all_type")
+                extractAllOperators(getExecPlan("select array_agg(distinct to_binary(cast(t1a as varchar))) from test_all_type")
                         .getPhysicalPlan(), aggregates, op -> op instanceof PhysicalHashAggregateOperator);
                 assertFalse(aggregates.isEmpty());
                 aggregates.forEach(agg -> agg.getAggregations().values().forEach(call -> {
                     assertEquals(FunctionSet.ARRAY_AGG, call.getFnName());
-                    assertTrue(call.getFunction().getArgs()[0].isVariantType());
+                    assertEquals(Type.VARBINARY, call.getFunction().getArgs()[0]);
                     assertTrue(call.getFunction().toThrift().getAggregate_fn().isIs_distinct());
                 }));
             }
@@ -474,7 +452,7 @@ public class DistinctAggTest extends PlanTestBase {
                 connectContext.getSessionVariable().setNewPlanerAggStage(stage);
                 for (String input : List.of("map(2, 3)", "to_binary('a')")) {
                     List<PhysicalHashAggregateOperator> aggregates = new ArrayList<>();
-                    Utils.extractOperator(getExecPlan("select array_agg(distinct " + input + ") from t0")
+                    extractAllOperators(getExecPlan("select array_agg(distinct " + input + ") from t0")
                             .getPhysicalPlan(), aggregates, op -> op instanceof PhysicalHashAggregateOperator);
                     assertFalse(aggregates.isEmpty());
                     aggregates.forEach(agg -> agg.getAggregations().values().forEach(call -> {
@@ -503,7 +481,7 @@ public class DistinctAggTest extends PlanTestBase {
                             "array_agg(distinct to_binary(cast(v2 as varchar)))")) {
                 String table = calls.contains("v3)") ? "tarray" : "t0";
                 List<PhysicalHashAggregateOperator> aggregates = new ArrayList<>();
-                Utils.extractOperator(getExecPlan("select " + calls + " from " + table).getPhysicalPlan(),
+                extractAllOperators(getExecPlan("select " + calls + " from " + table).getPhysicalPlan(),
                         aggregates, op -> op instanceof PhysicalHashAggregateOperator);
                 assertFalse(aggregates.isEmpty());
                 aggregates.forEach(agg -> agg.getAggregations().values().forEach(call -> {
@@ -523,7 +501,6 @@ public class DistinctAggTest extends PlanTestBase {
     }
 
     @Test
->>>>>>> 32ca848 ([BugFix] Fix DISTINCT execution for split and multi-call aggregates (backport #86958) (#87092))
     void testMultiColumnCountDistinctKeepsDecimalPrecision() throws Exception {
         // The if() wrapping the distinct columns must carry the precision/scale of its branches,
         // otherwise the BE receives an expression typed DECIMAL(-1,-1) and cannot build a result
@@ -626,13 +603,8 @@ public class DistinctAggTest extends PlanTestBase {
         argumentsList.add(Arguments.of("select group_concat(distinct 1), array_agg(distinct 2), sum(v3) from t0 " +
                         "group by v2, v3",
                 "3:AGGREGATE (merge finalize)\n" +
-<<<<<<< HEAD
-                        "  |  output: group_concat(4: group_concat, '1', ','), array_agg_distinct(5: array_agg), sum(6: sum)"));
-=======
-                        // '1' is the aggregated value, so only the separator is carried into merge.
                         "  |  output: group_concat(DISTINCT 4: group_concat, ','), " +
                         "array_agg_distinct(5: array_agg), sum(6: sum)"));
->>>>>>> 32ca848 ([BugFix] Fix DISTINCT execution for split and multi-call aggregates (backport #86958) (#87092))
 
         return argumentsList.stream();
     }

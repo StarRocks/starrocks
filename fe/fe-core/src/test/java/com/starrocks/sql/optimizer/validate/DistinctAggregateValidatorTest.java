@@ -15,7 +15,10 @@
 package com.starrocks.sql.optimizer.validate;
 
 import com.starrocks.catalog.AggregateFunction;
+import com.starrocks.catalog.ArrayType;
 import com.starrocks.catalog.FunctionSet;
+import com.starrocks.catalog.StructType;
+import com.starrocks.catalog.Type;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.optimizer.OptExpression;
@@ -25,12 +28,6 @@ import com.starrocks.sql.optimizer.operator.physical.PhysicalWindowOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.thrift.TFunctionBinaryType;
-import com.starrocks.type.ArrayType;
-import com.starrocks.type.IntegerType;
-import com.starrocks.type.StructType;
-import com.starrocks.type.Type;
-import com.starrocks.type.VarcharType;
-import com.starrocks.type.VariantType;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -46,9 +43,9 @@ class DistinctAggregateValidatorTest {
     }
 
     private CallOperator call(String name, boolean optimizerDistinct, boolean backendDistinct) {
-        Type input = FunctionSet.GROUP_CONCAT.equals(name) ? VarcharType.VARCHAR : IntegerType.INT;
+        Type input = FunctionSet.GROUP_CONCAT.equals(name) ? Type.VARCHAR : Type.INT;
         Type result = name.startsWith(FunctionSet.ARRAY_AGG) ? new ArrayType(input) :
-                FunctionSet.GROUP_CONCAT.equals(name) ? VarcharType.VARCHAR : IntegerType.BIGINT;
+                FunctionSet.GROUP_CONCAT.equals(name) ? Type.VARCHAR : Type.BIGINT;
         Type state = FunctionSet.ARRAY_AGG.equals(name) || FunctionSet.GROUP_CONCAT.equals(name) ?
                 new StructType(List.of(new ArrayType(input))) : result;
         AggregateFunction function = AggregateFunction.createBuiltin(name, List.of(input), result, state,
@@ -98,7 +95,7 @@ class DistinctAggregateValidatorTest {
 
     @Test
     void acceptNativeArrayWithoutAddingInputTypeRestrictions() {
-        Type input = new ArrayType(VariantType.VARIANT);
+        Type input = new ArrayType(Type.VARBINARY);
         Type result = new ArrayType(input);
         AggregateFunction function = AggregateFunction.createBuiltin(FunctionSet.ARRAY_AGG, List.of(input),
                 result, new StructType(List.of(result)), false, true, false);
@@ -112,14 +109,14 @@ class DistinctAggregateValidatorTest {
 
     @Test
     void acceptNativeUpdateAndMergeUsingOriginalArgumentType() {
-        Type result = new ArrayType(IntegerType.INT);
+        Type result = new ArrayType(Type.INT);
         Type state = new StructType(List.of(result));
-        AggregateFunction function = AggregateFunction.createBuiltin(FunctionSet.ARRAY_AGG, List.of(IntegerType.INT),
+        AggregateFunction function = AggregateFunction.createBuiltin(FunctionSet.ARRAY_AGG, List.of(Type.INT),
                 result, state, false, true, false);
         function.setIsDistinct(true);
         ColumnRefOperator output = new ColumnRefOperator(10, result, "result", true);
         CallOperator update = new CallOperator(FunctionSet.ARRAY_AGG, state,
-                List.of(new ColumnRefOperator(1, IntegerType.INT, "x", true)), function);
+                List.of(new ColumnRefOperator(1, Type.INT, "x", true)), function);
         CallOperator merge = new CallOperator(FunctionSet.ARRAY_AGG, result,
                 List.of(new ColumnRefOperator(10, state, "state", true)), function);
         PhysicalHashAggregateOperator local = new PhysicalHashAggregateOperator(AggType.LOCAL,
