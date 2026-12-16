@@ -179,7 +179,7 @@ public class LiteralExprTest {
         Assertions.assertEquals(VarcharType.VARCHAR, new StringLiteral("ab").getType());
         Assertions.assertThrows(IllegalArgumentException.class, () -> new StringLiteral("1", IntegerType.INT));
         Assertions.assertThrows(IllegalArgumentException.class, () -> new StringLiteral("x", HLLType.HLL));
-        Assertions.assertThrows(IllegalArgumentException.class, () -> new StringLiteral("x", null));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new StringLiteral("x", (Type) null));
     }
 
 }
