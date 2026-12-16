@@ -90,13 +90,10 @@ import com.starrocks.thrift.TAlterTabletReqV2;
 import com.starrocks.thrift.TCreateTabletReq;
 import com.starrocks.thrift.TTabletSchema;
 import com.starrocks.thrift.TTaskType;
+import com.starrocks.transaction.GlobalTransactionMgr;
 import com.starrocks.transaction.TransactionState;
-<<<<<<< HEAD
-=======
-import com.starrocks.transaction.TransactionStateBatch;
 import com.starrocks.transaction.TransactionStatus;
 import com.starrocks.transaction.VisibleStateWaiter;
->>>>>>> 179b616 ([BugFix] Make lake alter jobs wait for explicit transactions begun before the watershed (#87132))
 import com.starrocks.type.IntegerType;
 import com.starrocks.utframe.MockedWarehouseManager;
 import com.starrocks.utframe.StarRocksAssert;
@@ -125,12 +122,8 @@ import java.util.Map;
 import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-<<<<<<< HEAD
-=======
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
->>>>>>> 179b616 ([BugFix] Make lake alter jobs wait for explicit transactions begun before the watershed (#87132))
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
