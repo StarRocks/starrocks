@@ -33,6 +33,9 @@ import com.starrocks.sql.optimizer.statistics.IMinMaxStatsMgr;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -47,6 +50,11 @@ public class MemoryUsageTracker extends FrontendDaemon {
             new ConcurrentSkipListMap<>(String.CASE_INSENSITIVE_ORDER);
 
     public static final Map<String, Map<String, MemoryStat>> MEMORY_USAGE = Maps.newConcurrentMap();
+
+    public record ObjectCount(String moduleName, String className, String objectName, long count) {
+    }
+
+    private static volatile List<ObjectCount> objectCounts = List.of();
 
     private static final long COLLECT_INTERVAL_MS = 10_000;
 
@@ -115,26 +123,22 @@ public class MemoryUsageTracker extends FrontendDaemon {
 
     // Periodic call - only collects counts, no estimateSize()
     public static void trackMemory() {
-        trackCount(REFERENCE);
-        trackCount(ImmutableMap.of("Connector",
-                GlobalStateMgr.getCurrentState().getConnectorMgr().getMemTrackers()));
+        Map<String, Map<String, MemoryTrackable>> trackers = new LinkedHashMap<>(REFERENCE);
+        trackers.put("Connector", GlobalStateMgr.getCurrentState().getConnectorMgr().getMemTrackers());
+        trackCount(trackers);
 
         LOG.info("jvm: {}", getJVMMemory());
+    }
+
+    public static List<ObjectCount> getObjectCounts() {
+        return objectCounts;
     }
 
     /**
      * Return the memory stats, refreshing them first if the snapshot has expired.
      *
-     * MEMORY_USAGE has three readers and two of them come through here: the /api/memory_usage
-     * endpoint and sys.fe_memory_usage. The periodic task deliberately does not call
-     * estimateSize(), so neither of those can read the map and expect to find anything in it.
-     *
-     * The third, MetricRepo#updateMemoryUsageMetrics, still reads the map directly, and still
-     * finds it empty except when one of the two above has just filled it. Its gauges are therefore
-     * not refreshed on any schedule of their own, whatever memory_tracker_enable suggests. That is
-     * a second consumer of the same regression and is left for its own change, along with the
-     * count-equality guard in that method, which returns early once the gauge list and the map
-     * agree on size and so pins the gauges to the values of the first collection.
+     * Only /api/memory_usage and sys.fe_memory_usage request full estimates. MetricRepo reads
+     * cached bytes from MEMORY_USAGE and gets counts from the periodic snapshot separately.
      *
      * A collection runs synchronously on the calling thread -- a query waits for it -- and what it
      * costs is decided by the registered trackers, not here. Each one implements estimateSize() as
@@ -216,6 +220,7 @@ public class MemoryUsageTracker extends FrontendDaemon {
     }
 
     private static void trackCount(Map<String, Map<String, MemoryTrackable>> trackers) {
+        List<ObjectCount> counts = new ArrayList<>();
         for (Map.Entry<String, Map<String, MemoryTrackable>> entry : trackers.entrySet()) {
             String moduleName = entry.getKey();
             Map<String, MemoryTrackable> statMap = entry.getValue();
@@ -227,12 +232,15 @@ public class MemoryUsageTracker extends FrontendDaemon {
 
                 StringBuilder sb = new StringBuilder();
                 for (Map.Entry<String, Long> subEntry : counterMap.entrySet()) {
+                    counts.add(new ObjectCount(moduleName, className, subEntry.getKey(), subEntry.getValue()));
                     sb.append(subEntry.getKey()).append(" with ").append(subEntry.getValue())
                             .append(" object(s). ");
                 }
                 LOG.info("Module {} - {}. Contains {}", moduleName, className, sb.toString());
             }
         }
+        // Publish a complete pass, dropping counters that disappeared since the previous pass.
+        objectCounts = List.copyOf(counts);
     }
 
     private static void collectFullMemory(Map<String, Map<String, MemoryTrackable>> trackers) {
