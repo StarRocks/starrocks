@@ -23,6 +23,7 @@ import com.starrocks.common.DdlException;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ShowExecutor;
 import com.starrocks.server.RunMode;
+import com.starrocks.sql.ast.CreateTableStmt;
 import com.starrocks.sql.ast.ShowStmt;
 import com.starrocks.type.GeoType;
 import com.starrocks.type.GeoTypeDescriptor;
@@ -36,6 +37,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.List;
 
@@ -61,6 +63,7 @@ class CreateTableGeoColumnTest {
     private static ConnectContext context;
     private static StarRocksAssert sql;
     private boolean previousGate;
+    private String previousMode;
 
     @BeforeAll
     static void createDatabase() throws Exception {
@@ -72,12 +75,14 @@ class CreateTableGeoColumnTest {
     @BeforeEach
     void openGate() {
         previousGate = Config.enable_experimental_geo_table;
+        previousMode = Config.run_mode;
         Config.enable_experimental_geo_table = true;
     }
 
     @AfterEach
     void restoreGate() {
         Config.enable_experimental_geo_table = previousGate;
+        setRunMode(previousMode);
     }
 
     @Test
@@ -128,10 +133,15 @@ class CreateTableGeoColumnTest {
                 Column.fromProto(column.toProto()).getType()).getGeoDescriptor());
     }
 
-    @Test
-    void rejectsWhenGateIsClosed() {
+    @ParameterizedTest
+    @ValueSource(strings = {"shared_nothing", "shared_data"})
+    void rejectsWhenGateIsClosed(String mode) {
+        setRunMode(mode);
         Config.enable_experimental_geo_table = false;
-        rejectCreate(AnalysisException.class, CREATE.formatted("rejected"), "Unsupported data type: GEOGRAPHY");
+        for (String type : List.of("GEOGRAPHY", "GEOMETRY('EPSG:03857')")) {
+            rejectCreate(AnalysisException.class, "CREATE TABLE rejected (id BIGINT NOT NULL, g " + type + ")"
+                    + DUPLICATE + REPLICATION, "Unsupported data type: " + type);
+        }
     }
 
     @ParameterizedTest
@@ -139,6 +149,8 @@ class CreateTableGeoColumnTest {
             "(id BIGINT NOT NULL, g GEOGRAPHY) PRIMARY KEY(id) DISTRIBUTED BY HASH(id) | require a DUPLICATE KEY",
             "(id BIGINT NOT NULL, g GEOGRAPHY) UNIQUE KEY(id) DISTRIBUTED BY HASH(id) | require a DUPLICATE KEY",
             "(id BIGINT NOT NULL, g GEOGRAPHY REPLACE) AGGREGATE KEY(id) DISTRIBUTED BY HASH(id) | require a DUPLICATE KEY",
+            "(id BIGINT NOT NULL, g GEOGRAPHY REPLACE_IF_NOT_NULL) AGGREGATE KEY(id) "
+                    + "DISTRIBUTED BY HASH(id) | require a DUPLICATE KEY",
             "(g GEOGRAPHY NOT NULL, id BIGINT) DUPLICATE KEY(g) DISTRIBUTED BY HASH(id) | Invalid data type of key column 'g'",
             "(id BIGINT, g GEOGRAPHY) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) ORDER BY(g) | Sort key column[g]",
             "(id BIGINT, g GEOGRAPHY) DUPLICATE KEY(id) PARTITION BY (g) DISTRIBUTED BY HASH(id) | Invalid partition column 'g'",
@@ -152,7 +164,10 @@ class CreateTableGeoColumnTest {
             "(id BIGINT, g STRUCT<f GEOGRAPHY>) DUPLICATE KEY(id) | Nested GEO columns"
     })
     void rejectsUnsupportedDefinitions(String definition, String message) {
-        rejectCreate(AnalysisException.class, "CREATE TABLE rejected " + definition + REPLICATION, message);
+        for (String mode : List.of("shared_nothing", "shared_data")) {
+            setRunMode(mode);
+            rejectCreate(AnalysisException.class, "CREATE TABLE rejected " + definition + REPLICATION, message);
+        }
     }
 
     @Test
@@ -174,17 +189,30 @@ class CreateTableGeoColumnTest {
                 + " PROPERTIES('replication_num'='1','bloom_filter_columns'='g')", "Invalid bloom filter column 'g'");
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"shared_nothing", "shared_data"})
+    void rejectsTemporaryNativeGeoTables(String mode) {
+        setRunMode(mode);
+        rejectAnalysis(CREATE.formatted("temporary_geo").replaceFirst("^CREATE TABLE", "CREATE TEMPORARY TABLE"),
+                "Native GEO columns require a permanent internal OLAP table");
+    }
+
     @Test
-    void rejectsSharedData() {
-        String previousMode = Config.run_mode;
-        try {
-            Config.run_mode = "shared_data";
-            RunMode.detectRunMode();
-            rejectCreate(AnalysisException.class, CREATE.formatted("rejected"), "require a permanent shared-nothing OLAP table");
-        } finally {
-            Config.run_mode = previousMode;
-            RunMode.detectRunMode();
-        }
+    void analyzesNativeGeoColumnsInSharedData() throws Exception {
+        setRunMode("shared_data");
+        CreateTableStmt statement = (CreateTableStmt) UtFrameUtils.parseStmtWithNewParser(
+                CREATE.formatted("lake_locations"), context);
+        List<Column> columns = statement.getColumns();
+        assertEquals(List.of("id", "location", "shape", "custom_shape"),
+                columns.stream().map(Column::getName).toList());
+        checkColumn(columns.get(1), new GeoTypeDescriptor(GEOGRAPHY, SPHERICAL, "OGC:CRS84", 4326));
+        checkColumn(columns.get(2), new GeoTypeDescriptor(GEOMETRY, PLANAR, "EPSG:03857", 3857));
+        checkColumn(columns.get(3), new GeoTypeDescriptor(GEOMETRY, PLANAR, "LOCAL:CITY", null));
+    }
+
+    private static void setRunMode(String mode) {
+        Config.run_mode = mode;
+        RunMode.detectRunMode();
     }
 
     @ParameterizedTest

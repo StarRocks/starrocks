@@ -4303,7 +4303,7 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true)
     public static boolean enable_experimental_rowstore = false;
 
-    @ConfField(comment = "Allow CREATE TABLE with native GEO columns on isolated shared-nothing test clusters.")
+    @ConfField(comment = "Allow CREATE TABLE with native GEO columns on isolated test clusters.")
     public static boolean enable_experimental_geo_table = false;
 
     /**

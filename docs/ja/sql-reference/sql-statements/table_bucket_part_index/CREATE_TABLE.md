@@ -205,7 +205,7 @@ col_name col_type [agg_type] [NULL | NOT NULL] [DEFAULT "default_value"] [AUTO_I
 
 #### 実験的なネイティブ GEO 列
 
-分離された shared-nothing OLAP テストクラスターで、FE の起動前に `fe.conf` の [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table) を `true` に設定します。互換性のある FE と BE のビルドを使用してください。この実験機能の対象はテーブル作成です。データの取り込み、ストレージのライフサイクル、混在バージョンでの運用は対象外です。
+分離された shared-nothing または shared-data の OLAP テストクラスターで、FE の起動前に `fe.conf` の [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table) を `true` に設定します。互換性のある FE と BE または CN のビルドを使用してください。この実験機能の対象はテーブル作成です。データの取り込み、ストレージのライフサイクル、混在バージョンでの運用は対象外です。
 
 DUPLICATE KEY テーブルの NULL 許容スカラー値列をサポートします。`DEFAULT NULL` を指定するか、デフォルト値を省略してください。`GEOGRAPHY` は球面の辺と `OGC:CRS84` を使用し、`GEOMETRY('<CRS>')` は平面の辺を使用し、明示した CRS 識別子を ASCII の大文字で保存します。GEO 列をキー列、ソート列、パーティション列、分散列、インデックス列（ブルームフィルターを含む）、生成列には使用できません。CTAS、CREATE TABLE LIKE、ALTER ADD/MODIFY COLUMN、およびネストされた GEO 列は対象外です。
 

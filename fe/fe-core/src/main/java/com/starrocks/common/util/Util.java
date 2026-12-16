@@ -255,9 +255,6 @@ public class Util {
     }
 
     private static String columnHashString(Type type) {
-        if (type instanceof GeoType) {
-            return type.toSql();
-        }
         if (type.isScalarType()) {
             PrimitiveType primitiveType = type.getPrimitiveType();
             switch (primitiveType) {
@@ -274,6 +271,9 @@ public class Util {
                             TYPE_STRING_MAP.get(primitiveType), 
                             ((ScalarType) type).getScalarPrecision(),
                             ((ScalarType) type).getScalarScale());
+                case GEOMETRY:
+                case GEOGRAPHY:
+                    return type.toSql();
                 default:
                     return TYPE_STRING_MAP.get(primitiveType);
             }

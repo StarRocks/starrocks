@@ -326,7 +326,7 @@ This topic introduces the following types of FE configurations:
 - Type: Boolean
 - Unit: -
 - Is mutable: No
-- Description: Allows experimental native GEO table creation on isolated shared-nothing test clusters. Set the parameter in `fe.conf` before starting each FE. Disabling it prevents new GEO table creation and allows existing GEO metadata to be recovered on restart. GEOMETRY CRS identifiers are stored in ASCII uppercase (for example, `EpSg:03857` becomes `EPSG:03857` and `Local:City` becomes `LOCAL:CITY`). Mixed-version operation and downgrade compatibility have not been established.
+- Description: Allows experimental native GEO table creation on isolated shared-nothing and shared-data test clusters. Set the parameter in `fe.conf` before starting each FE. Disabling it prevents new GEO table creation and allows existing GEO metadata to be recovered on restart. GEOMETRY CRS identifiers are stored in ASCII uppercase (for example, `EpSg:03857` becomes `EPSG:03857` and `Local:City` becomes `LOCAL:CITY`). Mixed-version operation and downgrade compatibility have not been established.
 
 ### `enable_fast_schema_evolution`
 
