@@ -23,10 +23,13 @@
 #include <unordered_set>
 
 #include "base/testutil/assert.h"
+#include "base/utility/defer_op.h"
 #include "column/chunk_factory.h"
 #include "column/datum_tuple.h"
 #include "common/config_exec_fwd.h"
+#include "common/flexible_partial_update.h"
 #include "fs/fs_util.h"
+#include "gen_cpp/Types_types.h"
 #include "gutil/strings/split.h"
 #include "runtime/chunk_helper.h"
 #include "runtime/descriptor_helper.h"
@@ -34,7 +37,9 @@
 #include "runtime/mem_tracker.h"
 #include "runtime/runtime_state.h"
 #include "storage/chunk_helper.h"
+#include "storage/flexible_row_merger.h"
 #include "storage/memtable_rowset_writer_sink.h"
+#include "storage/memtable_sink.h"
 #include "storage/olap_common.h"
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_options.h"
@@ -571,6 +576,119 @@ TEST_F(MemTableTest, testPrepareRejectsSlotsThatMissAWriteSchemaColumn) {
     Schema primary_key_schema = MemTable::convert_schema(primary_key, slots_with_op);
     MemTable with_op(1, &primary_key_schema, slots_with_op, nullptr, &mem_tracker);
     ASSERT_OK(with_op.prepare(PrimaryKeyEncodingType::PK_ENCODING_TYPE_V1));
+}
+
+// Records what a memtable flushes.
+class RecordingMemTableSink : public MemTableSink {
+public:
+    Status flush_chunk(const Chunk& chunk, SegmentPB* seg_info, bool eos, int64_t* flush_data_size,
+                       int64_t slot_idx) override {
+        ++num_flushes;
+        flushed_rows = chunk.num_rows();
+        flushed_columns = chunk.num_columns();
+        return Status::OK();
+    }
+    Status flush_chunk_with_deletes(const Chunk& upserts, const Column& deletes, SegmentPB* seg_info, bool eos,
+                                    int64_t* flush_data_size, int64_t slot_idx) override {
+        return flush_chunk(upserts, seg_info, eos, flush_data_size, slot_idx);
+    }
+    Status set_segment_schema(std::shared_ptr<const TabletSchema> schema) override {
+        segment_schema = std::move(schema);
+        return Status::OK();
+    }
+    int64_t txn_id() override { return 0; }
+    int64_t tablet_id() override { return 1; }
+
+    int num_flushes = 0;
+    size_t flushed_rows = 0;
+    size_t flushed_columns = 0;
+    std::shared_ptr<const TabletSchema> segment_schema;
+};
+
+// Flexible partial update: a memtable owns the columns it holds, and its writer keeps only those of its latest
+// memtable. widen() frees the columns the memtable held, and the memtable keeps the columns it holds through its
+// flush, when nothing else holds them, until it is destroyed.
+TEST_F(MemTableTest, testFlexibleMemTableOwnsItsColumns) {
+    constexpr int64_t kTxnId = 7340001;
+    MemTracker mem_tracker(-1, "root");
+    // The write schema of a flexible load ends with "__cset__", and the memtable schema adds "__op".
+    auto tablet_schema =
+            create_tablet_schema("pk int,v1 int null,v2 int null,__cset__ smallint", 1, KeysType::PRIMARY_KEYS);
+    const std::vector<SlotDescriptor*>* slots = create_tuple_desc_slots(
+            &_runtime_state, "pk int,v1 int null,v2 int null,__cset__ smallint,__op tinyint", _obj_pool);
+    Schema memtable_schema = MemTable::convert_schema(tablet_schema, slots);
+    ASSERT_EQ(5, memtable_schema.num_fields());
+    auto dict = FlexiblePartialUpdateRegistry::instance()->retain(kTxnId);
+    DeferOp release([&]() { FlexiblePartialUpdateRegistry::instance()->release(kTxnId); });
+    FlexibleRowMerger merger(kTxnId, memtable_schema, 3, 4);
+
+    // The columns for `fields` of the memtable schema, as the writer makes them.
+    auto make_columns = [&](const std::vector<uint32_t>& fields) {
+        auto columns = std::make_shared<MemTable::FlexibleColumns>();
+        columns->fields = fields;
+        columns->schema = std::make_unique<Schema>(&memtable_schema, fields);
+        std::vector<int32_t> segment_columns;
+        for (uint32_t f : fields) {
+            columns->slots.push_back((*slots)[f]);
+            if (f < tablet_schema->num_columns()) {
+                segment_columns.push_back(static_cast<int32_t>(f));
+            }
+        }
+        columns->segment_schema = TabletSchema::create(tablet_schema, segment_columns);
+        return columns;
+    };
+    // A load chunk with every slot: a row per key, which declares v1 or no value column.
+    auto load_chunk = [&](const std::vector<int32_t>& keys, bool declares_v1) {
+        std::vector<std::string> names{"pk"};
+        if (declares_v1) {
+            names.emplace_back("v1");
+        }
+        const auto set_id = static_cast<int16_t>(dict->intern(names));
+        ChunkPtr chunk = RuntimeChunkHelper::new_chunk(*slots, keys.size());
+        for (int32_t key : keys) {
+            chunk->get_column_raw_ptr_by_index(0)->append_datum(Datum(key));
+            if (declares_v1) {
+                chunk->get_column_raw_ptr_by_index(1)->append_datum(Datum(key * 10));
+            } else {
+                chunk->get_column_raw_ptr_by_index(1)->append_nulls(1);
+            }
+            chunk->get_column_raw_ptr_by_index(2)->append_nulls(1);
+            chunk->get_column_raw_ptr_by_index(3)->append_datum(Datum(set_id));
+            chunk->get_column_raw_ptr_by_index(4)->append_datum(Datum(static_cast<int8_t>(TOpType::UPSERT)));
+        }
+        return chunk;
+    };
+    const std::vector<uint32_t> indexes{0, 1};
+
+    // pk, "__cset__" and "__op".
+    auto narrow = make_columns({0, 3, 4});
+    std::weak_ptr<const MemTable::FlexibleColumns> narrow_alive = narrow;
+    RecordingMemTableSink sink;
+    auto mem_table = std::make_unique<MemTable>(1, narrow->schema.get(), &narrow->slots, &sink, &mem_tracker);
+    mem_table->set_flexible_row_merger(&merger, std::move(narrow));
+    ASSERT_OK(mem_table->prepare(PrimaryKeyEncodingType::PK_ENCODING_TYPE_V1));
+    ASSERT_OK(mem_table->insert(*load_chunk({1, 2}, false), indexes.data(), 0, 2).status());
+    EXPECT_FALSE(narrow_alive.expired());
+
+    // A row declares v1: the memtable widens, and the columns it held go.
+    auto wider = make_columns({0, 1, 3, 4});
+    std::weak_ptr<const MemTable::FlexibleColumns> wider_alive = wider;
+    ASSERT_OK(mem_table->widen(std::move(wider)));
+    EXPECT_TRUE(narrow_alive.expired());
+    ASSERT_OK(mem_table->insert(*load_chunk({2, 3}, true), indexes.data(), 0, 2).status());
+
+    // Only the memtable holds its columns, as when its writer has moved on to wider ones.
+    ASSERT_OK(mem_table->finalize());
+    ASSERT_OK(mem_table->flush());
+    EXPECT_FALSE(wider_alive.expired());
+    // Keys 1, 2 and 3, with pk, v1 and "__cset__".
+    EXPECT_EQ(1, sink.num_flushes);
+    EXPECT_EQ(3, sink.flushed_rows);
+    EXPECT_EQ(3, sink.flushed_columns);
+    ASSERT_NE(nullptr, sink.segment_schema);
+    EXPECT_EQ(3, sink.segment_schema->num_columns());
+    mem_table.reset();
+    EXPECT_TRUE(wider_alive.expired());
 }
 
 TEST_F(MemTableTest, test_metrics) {

@@ -17,6 +17,7 @@
 #include <streamvbyte.h>
 
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "column/chunk.h"
@@ -115,5 +116,12 @@ private:
 };
 
 StatusOr<ProtobufChunkMeta> build_protobuf_chunk_meta(const RecordDescriptor& record_desc, const ChunkPB& chunk_pb);
+
+// Like the function above, for chunks that each hold their own subset of the slots: the meta is read from
+// this chunk's slot_id_map and is_nulls, and the type of each of its slots from `slot_types`, which holds every
+// slot a chunk may carry. Fails when the chunk lists a slot `slot_types` lacks, or does not map its columns
+// one to one.
+StatusOr<ProtobufChunkMeta> build_protobuf_chunk_meta(const std::unordered_map<SlotId, TypeDescriptor>& slot_types,
+                                                      const ChunkPB& chunk_pb);
 
 } // namespace starrocks::serde
