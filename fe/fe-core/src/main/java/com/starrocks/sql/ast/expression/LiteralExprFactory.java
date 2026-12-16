@@ -64,8 +64,7 @@ public final class LiteralExprFactory {
                     break;
                 case CHAR:
                     // Typed CHAR so that it compares with CHAR semantics (StringLiteral.compareLiteral).
-                    literalExpr = new StringLiteral(value);
-                    literalExpr.setType(type);
+                    literalExpr = new StringLiteral(value, type);
                     break;
                 case VARCHAR:
                 case BINARY:

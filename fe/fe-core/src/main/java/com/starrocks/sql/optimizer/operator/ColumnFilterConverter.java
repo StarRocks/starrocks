@@ -928,11 +928,10 @@ public class ColumnFilterConverter {
             case VARCHAR:
             case HLL:
                 boolean isConvertToDate = PartitionUtil.isConvertToDate(definedType, operator.getType());
-                literalExpr = new StringLiteral(operator.getVarchar());
-                if (definedType.isChar()) {
-                    // A value for a CHAR column compares with CHAR semantics (StringLiteral.compareLiteral).
-                    literalExpr.setType(definedType);
-                }
+                // A value for a CHAR column compares with CHAR semantics (StringLiteral.compareLiteral).
+                literalExpr = definedType.isChar()
+                        ? new StringLiteral(operator.getVarchar(), definedType)
+                        : new StringLiteral(operator.getVarchar());
                 if (isConvertToDate) {
                     literalExpr = PartitionUtil.convertToDateLiteral(literalExpr);
                 }
