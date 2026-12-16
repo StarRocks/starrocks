@@ -26,6 +26,7 @@
 #include "exprs/builtin_functions.h"
 #include "exprs/mock_vectorized_expr.h"
 #include "testutil/assert.h"
+#include "testutil/column_test_helper.h"
 #include "types/constexpr.h"
 
 namespace starrocks {
@@ -5352,6 +5353,76 @@ TEST_F(ArrayFunctionsTest, array_distinct_any_type_only_null) {
         auto dest_column = ArrayFunctions::array_distinct_any_type(nullptr, {src_column}).value();
         ASSERT_EQ(dest_column->size(), 1);
         ASSERT_STREQ(dest_column->debug_string().c_str(), "[['5','33','666']]");
+    }
+}
+
+// Only n is nullable: the result has to be nullable although the array argument is not.
+TEST_F(ArrayFunctionsTest, array_top_n_only_count_nullable) {
+    auto src_column = ColumnHelper::create_column(TYPE_ARRAY_INT, false);
+    src_column->append_datum(DatumArray{(int32_t)3, (int32_t)1, (int32_t)5});
+    src_column->append_datum(DatumArray{(int32_t)7, (int32_t)8});
+    src_column->append_datum(DatumArray{(int32_t)2});
+    auto count_column = ColumnTestHelper::build_nullable_column<int32_t>({2, 0, 1}, {0, 1, 0});
+
+    auto dest_column = ArrayFunctions::array_top_n(nullptr, {std::move(src_column), std::move(count_column)}).value();
+    ASSERT_EQ(3, dest_column->size());
+    ASSERT_TRUE(dest_column->is_nullable());
+    ASSERT_STREQ(dest_column->debug_string().c_str(), "[[5,3], NULL, [2]]");
+}
+
+// The results below must not share a column with their arguments: the caller may wrap a result in a NullableColumn
+// or filter it in place in a chunk that also holds the argument, and a shared column would then be compacted twice.
+TEST_F(ArrayFunctionsTest, array_sortby_null_key_does_not_share_array) {
+    auto src_data = ColumnHelper::create_column(TYPE_ARRAY_INT, false);
+    src_data->append_datum(DatumArray{(int32_t)3, (int32_t)1});
+    src_data->append_datum(DatumArray{(int32_t)2});
+    ColumnPtr src_column = std::move(src_data);
+    ColumnPtr key_column = ColumnHelper::create_const_null_column(2);
+
+    auto dest_column = ArraySortBy<TYPE_INT>::process(nullptr, {src_column, key_column});
+    ASSERT_NE(src_column.get(), dest_column.get());
+    ASSERT_EQ("[[3,1], [2]]", dest_column->debug_string());
+}
+
+TEST_F(ArrayFunctionsTest, array_distinct_and_reverse_any_type_own_null_column) {
+    auto src_data = ColumnHelper::create_column(TYPE_ARRAY_VARCHAR, true);
+    src_data->append_datum(DatumArray{Slice("a"), Slice("a"), Slice("b")});
+    src_data->append_nulls(1);
+    src_data->append_datum(DatumArray{Slice("c")});
+    ColumnPtr src_column = std::move(src_data);
+    const Column* src_nulls = down_cast<const NullableColumn*>(src_column.get())->null_column().get();
+
+    auto distinct_column = ArrayFunctions::array_distinct_any_type(nullptr, {src_column}).value();
+    ASSERT_TRUE(distinct_column->is_nullable());
+    ASSERT_NE(src_nulls, down_cast<const NullableColumn*>(distinct_column.get())->null_column().get());
+    ASSERT_EQ("[['a','b'], NULL, ['c']]", distinct_column->debug_string());
+
+    auto reverse_column = ArrayFunctions::array_reverse_any_types(nullptr, {src_column}).value();
+    ASSERT_TRUE(reverse_column->is_nullable());
+    ASSERT_NE(src_nulls, down_cast<const NullableColumn*>(reverse_column.get())->null_column().get());
+    ASSERT_EQ("[['b','a','a'], NULL, ['c']]", reverse_column->debug_string());
+}
+
+// The generic array_contains_all / arrays_overlap / array_contains_seq paths, with only one side nullable.
+TEST_F(ArrayFunctionsTest, array_contains_generic_owns_null_column) {
+    auto nullable_data = ColumnHelper::create_column(TYPE_ARRAY_ARRAY_VARCHAR, true);
+    nullable_data->append_datum(DatumArray{DatumArray{Slice("a")}});
+    nullable_data->append_nulls(1);
+    ColumnPtr nullable = std::move(nullable_data);
+    auto not_null_data = ColumnHelper::create_column(TYPE_ARRAY_ARRAY_VARCHAR, false);
+    not_null_data->append_datum(DatumArray{DatumArray{Slice("a")}});
+    not_null_data->append_datum(DatumArray{DatumArray{Slice("a")}});
+    ColumnPtr not_null = std::move(not_null_data);
+    const Column* nulls = down_cast<const NullableColumn*>(nullable.get())->null_column().get();
+
+    for (const auto& args : {Columns{nullable, not_null}, Columns{not_null, nullable}}) {
+        for (auto* fn : {&ArrayFunctions::array_contains_all, &ArrayFunctions::array_contains_any,
+                         &ArrayFunctions::array_contains_seq}) {
+            auto result = fn(nullptr, args).value();
+            ASSERT_TRUE(result->is_nullable());
+            ASSERT_NE(nulls, down_cast<const NullableColumn*>(result.get())->null_column().get());
+            ASSERT_EQ("[1, NULL]", result->debug_string());
+        }
     }
 }
 
