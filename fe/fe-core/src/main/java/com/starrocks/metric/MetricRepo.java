@@ -548,8 +548,8 @@ public final class MetricRepo {
 
     public static List<LeaderAwareGaugeMetric<Long>> GAUGE_ROUTINE_LOAD_LAGS;
 
-    public static List<GaugeMetricImpl<Long>> GAUGE_MEMORY_USAGE_STATS;
-    public static List<GaugeMetricImpl<Long>> GAUGE_OBJECT_COUNT_STATS;
+    public static volatile List<GaugeMetricImpl<Long>> GAUGE_MEMORY_USAGE_STATS;
+    public static volatile List<GaugeMetricImpl<Long>> GAUGE_OBJECT_COUNT_STATS;
 
     public static Histogram HISTO_CACHE_MISS_RATIO;
     public static GaugeMetricImpl<Float> GAUGE_CACHE_MISS_RATIO_AVERAGE;
@@ -1789,13 +1789,8 @@ public final class MetricRepo {
     }
 
     public static void updateMemoryUsageMetrics() {
-        if (GAUGE_MEMORY_USAGE_STATS.size() ==
-                MemoryUsageTracker.MEMORY_USAGE.values().stream().mapToInt(Map::size).sum()) {
-            return;
-        }
-
+        // Use only previously sampled values. A full memory collection can take database locks.
         List<GaugeMetricImpl<Long>> memoryUsageGauges = new ArrayList<>();
-        List<GaugeMetricImpl<Long>> objectCountGauges = new ArrayList<>();
         MemoryUsageTracker.MEMORY_USAGE.forEach((moduleName, module) -> {
             if (module != null) {
                 module.forEach((className, memoryState) -> {
@@ -1806,22 +1801,19 @@ public final class MetricRepo {
                     metricBytes.addLabel(new MetricLabel("className", className));
                     metricBytes.setValue(memoryState.getCurrentConsumption());
                     memoryUsageGauges.add(metricBytes);
-
-                    Map<String, Long> counterMap = memoryState.getCounterMap();
-                    counterMap.forEach((name, value) -> {
-                        GaugeMetricImpl<Long> metricCount =
-                                new GaugeMetricImpl<>("object_count", MetricUnit.NOUNIT,
-                                        "The count of object");
-                        metricCount.addLabel(new MetricLabel("module", moduleName));
-                        metricCount.addLabel(new MetricLabel("className", className));
-                        metricCount.addLabel(new MetricLabel("objectName", name));
-                        metricCount.setValue(value);
-                        objectCountGauges.add(metricCount);
-                    });
                 });
-
             }
         });
+
+        List<GaugeMetricImpl<Long>> objectCountGauges = new ArrayList<>();
+        for (MemoryUsageTracker.ObjectCount sample : MemoryUsageTracker.getObjectCounts()) {
+            GaugeMetricImpl<Long> metricCount = new GaugeMetricImpl<>("object_count", MetricUnit.NOUNIT,
+                    "The count of object", sample.count());
+            metricCount.addLabel(new MetricLabel("module", sample.moduleName()));
+            metricCount.addLabel(new MetricLabel("className", sample.className()));
+            metricCount.addLabel(new MetricLabel("objectName", sample.objectName()));
+            objectCountGauges.add(metricCount);
+        }
 
         GAUGE_MEMORY_USAGE_STATS = memoryUsageGauges;
         GAUGE_OBJECT_COUNT_STATS = objectCountGauges;
