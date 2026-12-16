@@ -295,6 +295,12 @@ public class LakeTableSchemaChangeJob extends LakeTableSchemaChangeJobBase {
         this.indexes = indexes;
     }
 
+    // The indexes the table has once this job finishes, or null when the job does not change them. The shadow tablets
+    // carry them from the start, while the table gets them only when the job finishes.
+    public List<Index> getIndexesAfterChange() {
+        return indexChange ? indexes : null;
+    }
+
     void setStartTime(long startTime) {
         this.startTime = startTime;
     }

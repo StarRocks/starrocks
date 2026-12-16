@@ -257,10 +257,12 @@ StatusOr<std::unique_ptr<TabletWriter>> HorizontalGeneralTabletWriter::clone() c
 
 Status HorizontalGeneralTabletWriter::reset_segment_writer(bool eos) {
     DCHECK(_schema != nullptr);
+    // The writer's schema, or the narrower one set for the segments of a flexible partial update.
+    const TabletSchemaCSPtr& schema = segment_schema();
     auto name = gen_segment_filename(_txn_id);
     SegmentWriterOptions opts;
     opts.is_compaction = _is_compaction;
-    opts.vector_index_build_threshold = get_vector_index_build_threshold(_schema);
+    opts.vector_index_build_threshold = get_vector_index_build_threshold(schema);
 
     // The table's flat_json.* settings come from whoever created this writer and knows them
     // authoritatively (see TabletWriter::set_flat_json_config): a load carries them in its open
@@ -278,7 +280,7 @@ Status HorizontalGeneralTabletWriter::reset_segment_writer(bool eos) {
 
     // Shadow-tablet schema-change conversion forces inline .vi (so async-mode ADD indexes
     // existing data during the rewrite); other write paths honor index_build_mode.
-    opts.defer_vector_index_build = has_async_vector_index(_schema) && !_force_build_vector_index_inline;
+    opts.defer_vector_index_build = has_async_vector_index(schema) && !_force_build_vector_index_inline;
 
     WritableFileOptions wopts;
     if (config::enable_transparent_data_encryption) {
@@ -304,7 +306,7 @@ Status HorizontalGeneralTabletWriter::reset_segment_writer(bool eos) {
         // path must derive from the shared bundle filename (what metadata records) -- not the
         // independent `name`. gen_vector_index_filename adds this tablet's id so tablets sharing
         // the bundle get distinct .vi files instead of overwriting each other.
-        RETURN_IF_ERROR(fill_vector_index_file_paths(_schema, _tablet_id, basename(_bundle_file_context->filename()),
+        RETURN_IF_ERROR(fill_vector_index_file_paths(schema, _tablet_id, basename(_bundle_file_context->filename()),
                                                      _tablet_mgr, _location_provider.get(), _fs.get(), opts));
         // Async mode defers the build to the lake build task (no inline write into the bundle
         // path); sync mode builds the .vi inline now, which the unambiguous naming makes safe.
@@ -313,11 +315,11 @@ Status HorizontalGeneralTabletWriter::reset_segment_writer(bool eos) {
         }
     } else {
         ASSIGN_OR_RETURN(of, create_file_fn());
-        RETURN_IF_ERROR(fill_vector_index_file_paths(_schema, _tablet_id, name, _tablet_mgr, _location_provider.get(),
+        RETURN_IF_ERROR(fill_vector_index_file_paths(schema, _tablet_id, name, _tablet_mgr, _location_provider.get(),
                                                      _fs.get(), opts));
     }
 
-    auto w = std::make_unique<SegmentWriter>(std::move(of), _seg_id++, _schema, opts);
+    auto w = std::make_unique<SegmentWriter>(std::move(of), _seg_id++, schema, opts);
     RETURN_IF_ERROR(w->init());
     _seg_writer = std::move(w);
     return Status::OK();
