@@ -130,6 +130,7 @@ import com.starrocks.lake.LakeTable;
 import com.starrocks.lake.LakeTablet;
 import com.starrocks.lake.StorageInfo;
 import com.starrocks.listener.LoadJobMVListener;
+import com.starrocks.load.PartitionUtils;
 import com.starrocks.load.pipe.PipeManager;
 import com.starrocks.memory.MemoryTrackable;
 import com.starrocks.memory.estimate.Estimator;
@@ -1569,6 +1570,7 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
             return;
         }
 
+<<<<<<< HEAD
         // check committed txns
         for (String partitionName : existPartitions) {
             if (!isTempPartition) {
@@ -1583,6 +1585,34 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
                                             "] cannot be dropped. If you want to forcibly drop(cannot be recovered)," +
                                             " please use \"DROP PARTITION <partition> FORCE\".");
                         }
+=======
+        if (!isTempPartition && !clause.isForceDrop()) {
+            List<Partition> partitions = new ArrayList<>(existPartitions.size());
+            for (String partitionName : existPartitions) {
+                partitions.add(olapTable.getPartition(partitionName));
+            }
+            // A partition dropped without FORCE can be recovered. A committed load has already taken a version of the
+            // partition, and its publish may skip the partition while the partition is dropped. The recovered partition
+            // would then miss that version, or have it visible without the data of the load.
+            Set<Long> partitionIdsWithCommittedTxn =
+                    PartitionUtils.getPartitionsWithCommittedNotVisibleTxn(dbId, tableId, partitions);
+            for (Partition partition : partitions) {
+                if (partitionIdsWithCommittedTxn.contains(partition.getId())) {
+                    throw new DdlException(
+                            "There are still some transactions in the COMMITTED state waiting to be completed." +
+                                    " The partition [" + partition.getName() +
+                                    "] cannot be dropped. If you want to forcibly drop(cannot be recovered)," +
+                                    " please use \"DROP PARTITION <partition> FORCE\".");
+                }
+                // A tablet split or merge reserves its publish version without registering a transaction,
+                // so the check above cannot see it, and a recovered partition would sit below that version.
+                for (PhysicalPartition physicalPartition : partition.getSubPartitions()) {
+                    if (stateMgr.getTabletReshardJobMgr()
+                            .isPhysicalPartitionReshardingLocked(olapTable, physicalPartition.getId())) {
+                        throw new DdlException("A tablet split or merge is in progress on the partition [" +
+                                partition.getName() + "]. Wait until it completes, or use " +
+                                "\"DROP PARTITION <partition> FORCE\" to drop it forcibly (cannot be recovered).");
+>>>>>>> 22b8388 ([BugFix] Refuse DROP PARTITION without FORCE while a committed load is not published (#87158))
                     }
                 }
             }
