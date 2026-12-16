@@ -717,6 +717,21 @@ public class MetadataMgr {
         return ImmutableList.copyOf(partitionNames.build());
     }
 
+    public Optional<List<String>> listPartitionNamesByFilter(String catalogName, String dbName, String tableName,
+                                                             String filter) {
+        Optional<ConnectorMetadata> connectorMetadata = getOptionalMetadata(catalogName);
+        if (connectorMetadata.isEmpty()) {
+            return Optional.empty();
+        }
+        try {
+            return connectorMetadata.get().listPartitionNamesByFilter(dbName, tableName, filter);
+        } catch (Exception e) {
+            LOG.warn("Failed to listPartitionNamesByFilter on [{}.{}.{}] with filter [{}], " +
+                    "falling back to listPartitionNames", catalogName, dbName, tableName, filter, e);
+            return Optional.empty();
+        }
+    }
+
     public Statistics getTableStatisticsFromInternalStatistics(Table table, Map<ColumnRefOperator, Column> columns,
                                                                boolean queryTriggerAnalyzeEnabled) {
         Statistics.Builder statistics = Statistics.builder();

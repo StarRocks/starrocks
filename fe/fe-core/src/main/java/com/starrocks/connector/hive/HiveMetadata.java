@@ -378,6 +378,18 @@ public class HiveMetadata implements ConnectorMetadata {
         return hmsOps.getPartitionKeysByValue(dbName, tblName, partitionValues);
     }
 
+    @Override
+    public Optional<List<String>> listPartitionNamesByFilter(String dbName, String tblName, String filter) {
+        if (!properties.enableHmsPartitionFilterPushdown()) {
+            return Optional.empty();
+        }
+        int maxPartitions = properties.getHmsPartitionFilterPushdownMaxPartitions();
+        if (maxPartitions == 0) {
+            return Optional.empty();
+        }
+        return hmsOps.getPartitionKeysByFilter(dbName, tblName, filter, maxPartitions);
+    }
+
     private List<Partition> buildGetRemoteFilesPartitions(Table table, GetRemoteFilesParams params) {
         ImmutableList.Builder<Partition> partitions = ImmutableList.builder();
         if (table.isUnPartitioned()) {
