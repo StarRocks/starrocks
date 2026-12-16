@@ -603,6 +603,8 @@ public class IcebergExprVisitorTest {
                 ConstantOperator.createNull(BooleanType.BOOLEAN)));
         predicates.add(new InPredicateOperator(true, K1, ConstantOperator.createInt(1),
                 ConstantOperator.createNull(IntegerType.INT)));
+        predicates.add(new InPredicateOperator(true, K6, ConstantOperator.createVarchar("a"),
+                ConstantOperator.createNull(StringType.STRING)));
 
         for (ScalarOperator predicate : predicates) {
             Assertions.assertNull(converter.convertStrict(Lists.newArrayList(predicate), context), predicate.toString());
