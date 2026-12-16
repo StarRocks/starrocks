@@ -30,6 +30,8 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
@@ -40,13 +42,22 @@ public class HivePartitionFilterConverterTest {
     private final ColumnRefOperator nonPartStrRef = new ColumnRefOperator(4, VarcharType.VARCHAR, "u_id", true);
     private final ColumnRefOperator realDateRef = new ColumnRefOperator(5, DateType.DATE, "d_date", true);
     private final ColumnRefOperator badIdentRef = new ColumnRefOperator(6, VarcharType.VARCHAR, "bad-name", true);
+    private final ColumnRefOperator leadingUnderscoreRef = new ColumnRefOperator(7, VarcharType.VARCHAR, "_dt", true);
+    private final ColumnRefOperator keywordAndRef = new ColumnRefOperator(8, VarcharType.VARCHAR, "and", true);
+    private final ColumnRefOperator keywordUpperOrRef = new ColumnRefOperator(9, VarcharType.VARCHAR, "OR", true);
+    private final ColumnRefOperator keywordStructRef = new ColumnRefOperator(10, VarcharType.VARCHAR, "Struct", true);
 
-    private final Map<ColumnRefOperator, Column> partitionColumns = ImmutableMap.of(
-            dateStrRef, new Column("s_date", VarcharType.VARCHAR),
-            pidIntRef, new Column("u_pid", IntegerType.INT),
-            eventStrRef, new Column("b_event", VarcharType.VARCHAR),
-            realDateRef, new Column("d_date", DateType.DATE),
-            badIdentRef, new Column("bad-name", VarcharType.VARCHAR));
+    private final Map<ColumnRefOperator, Column> partitionColumns = ImmutableMap.<ColumnRefOperator, Column>builder()
+            .put(dateStrRef, new Column("s_date", VarcharType.VARCHAR))
+            .put(pidIntRef, new Column("u_pid", IntegerType.INT))
+            .put(eventStrRef, new Column("b_event", VarcharType.VARCHAR))
+            .put(realDateRef, new Column("d_date", DateType.DATE))
+            .put(badIdentRef, new Column("bad-name", VarcharType.VARCHAR))
+            .put(leadingUnderscoreRef, new Column("_dt", VarcharType.VARCHAR))
+            .put(keywordAndRef, new Column("and", VarcharType.VARCHAR))
+            .put(keywordUpperOrRef, new Column("OR", VarcharType.VARCHAR))
+            .put(keywordStructRef, new Column("Struct", VarcharType.VARCHAR))
+            .build();
 
     @Test
     public void testConvertStringEqualityAndIn() {
@@ -119,6 +130,19 @@ public class HivePartitionFilterConverterTest {
                 partitionColumns).isEmpty());
         Assertions.assertTrue(HivePartitionFilterConverter.convert(
                 BinaryPredicateOperator.eq(badIdentRef, ConstantOperator.createVarchar("v")),
+                partitionColumns).isEmpty());
+        // Leading underscore and Hive Filter.g reserved keywords (case-insensitive) are excluded
+        Assertions.assertTrue(HivePartitionFilterConverter.convert(
+                BinaryPredicateOperator.eq(leadingUnderscoreRef, ConstantOperator.createVarchar("2026-05-25")),
+                partitionColumns).isEmpty());
+        Assertions.assertTrue(HivePartitionFilterConverter.convert(
+                BinaryPredicateOperator.eq(keywordAndRef, ConstantOperator.createVarchar("v")),
+                partitionColumns).isEmpty());
+        Assertions.assertTrue(HivePartitionFilterConverter.convert(
+                BinaryPredicateOperator.eq(keywordUpperOrRef, ConstantOperator.createVarchar("v")),
+                partitionColumns).isEmpty());
+        Assertions.assertTrue(HivePartitionFilterConverter.convert(
+                BinaryPredicateOperator.eq(keywordStructRef, ConstantOperator.createVarchar("v")),
                 partitionColumns).isEmpty());
     }
 
@@ -205,6 +229,88 @@ public class HivePartitionFilterConverterTest {
                         partitionColumns));
         Assertions.assertTrue(HivePartitionFilterConverter.convert(
                 new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR, safeEq, backslashEq),
+                partitionColumns).isEmpty());
+    }
+
+    @Test
+    public void testInDeduplicationAndPredicateCountCap() {
+        // Duplicate IN values are deduplicated and single-distinct IN simplifies to equality
+        Assertions.assertEquals(
+                Optional.of("b_event = \"app_create\""),
+                HivePartitionFilterConverter.convert(
+                        new InPredicateOperator(false, eventStrRef,
+                                ConstantOperator.createVarchar("app_create"),
+                                ConstantOperator.createVarchar("app_create")),
+                        partitionColumns));
+        Assertions.assertEquals(
+                Optional.of("(b_event = \"app_create\" or b_event = \"app_timer\")"),
+                HivePartitionFilterConverter.convert(
+                        new InPredicateOperator(false, eventStrRef,
+                                ConstantOperator.createVarchar("app_create"),
+                                ConstantOperator.createVarchar("app_timer"),
+                                ConstantOperator.createVarchar("app_create")),
+                        partitionColumns));
+
+        int cap = HivePartitionFilterConverter.MAX_FILTER_PREDICATES;
+        // Exact cap of distinct IN values (plus duplicates) succeeds
+        List<ScalarOperator> atCapChildren = new ArrayList<>();
+        atCapChildren.add(eventStrRef);
+        for (int i = 0; i < cap; i++) {
+            atCapChildren.add(ConstantOperator.createVarchar("v" + i));
+        }
+        atCapChildren.add(ConstantOperator.createVarchar("v0"));
+        InPredicateOperator atCapIn = new InPredicateOperator(false, atCapChildren);
+        Assertions.assertTrue(HivePartitionFilterConverter.convert(atCapIn, partitionColumns).isPresent());
+
+        // Exceeding cap returns Optional.empty()
+        List<ScalarOperator> overCapChildren = new ArrayList<>(atCapChildren);
+        overCapChildren.add(ConstantOperator.createVarchar("v" + cap));
+        InPredicateOperator overCapIn = new InPredicateOperator(false, overCapChildren);
+        Assertions.assertTrue(HivePartitionFilterConverter.convert(overCapIn, partitionColumns).isEmpty());
+
+        // Partial AND keeps smaller predicate when sibling IN exceeds cap
+        ScalarOperator safeEq = BinaryPredicateOperator.eq(dateStrRef, ConstantOperator.createVarchar("2026-05-25"));
+        Assertions.assertEquals(
+                Optional.of("s_date = \"2026-05-25\""),
+                HivePartitionFilterConverter.convert(
+                        new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.AND, overCapIn, safeEq),
+                        partitionColumns));
+
+        // Partial AND stops adding conjuncts once total predicate budget is exhausted
+        Assertions.assertEquals(
+                HivePartitionFilterConverter.convert(atCapIn, partitionColumns),
+                HivePartitionFilterConverter.convert(
+                        new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.AND, atCapIn, safeEq),
+                        partitionColumns));
+
+        // OR rejects the entire predicate when combined branches exceed the total predicate budget
+        Assertions.assertTrue(HivePartitionFilterConverter.convert(
+                new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR, atCapIn, safeEq),
+                partitionColumns).isEmpty());
+
+        // AND of two INs whose sum exceeds cap keeps the first bounded conjunct
+        List<ScalarOperator> halfPlusChildren = new ArrayList<>();
+        halfPlusChildren.add(dateStrRef);
+        for (int i = 0; i < cap / 2 + 1; i++) {
+            halfPlusChildren.add(ConstantOperator.createVarchar("d" + i));
+        }
+        InPredicateOperator halfPlusDateIn = new InPredicateOperator(false, halfPlusChildren);
+        List<ScalarOperator> halfPlusEventChildren = new ArrayList<>();
+        halfPlusEventChildren.add(eventStrRef);
+        for (int i = 0; i < cap / 2 + 1; i++) {
+            halfPlusEventChildren.add(ConstantOperator.createVarchar("e" + i));
+        }
+        InPredicateOperator halfPlusEventIn = new InPredicateOperator(false, halfPlusEventChildren);
+
+        Assertions.assertEquals(
+                HivePartitionFilterConverter.convert(halfPlusDateIn, partitionColumns),
+                HivePartitionFilterConverter.convert(
+                        new CompoundPredicateOperator(
+                                CompoundPredicateOperator.CompoundType.AND, halfPlusDateIn, halfPlusEventIn),
+                        partitionColumns));
+        Assertions.assertTrue(HivePartitionFilterConverter.convert(
+                new CompoundPredicateOperator(
+                        CompoundPredicateOperator.CompoundType.OR, halfPlusDateIn, halfPlusEventIn),
                 partitionColumns).isEmpty());
     }
 }
