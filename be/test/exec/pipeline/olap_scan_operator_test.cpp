@@ -213,10 +213,26 @@ private:
 
 // The storage layer cannot see heavy-expression slots, so a runtime IN filter on one must be kept out of
 // it and applied by ChunkSource right after the heavy expressions are materialized.
+// A heavy expression as the planner sends one: a call (always holding a regexp function) that builds its own
+// result column. It never hands back a column of the chunk, so this one copies the slot it reads.
+class CopySlotExpr final : public Expr {
+public:
+    explicit CopySlotExpr(SlotId slot) : Expr(TYPE_INT_DESC), _slot(slot) {}
+
+    Expr* clone(ObjectPool* pool) const override { return pool->add(new CopySlotExpr(*this)); }
+
+    StatusOr<ColumnPtr> evaluate_checked(ExprContext*, Chunk* chunk) override {
+        return chunk->get_column_by_slot_id(_slot)->clone();
+    }
+
+private:
+    const SlotId _slot;
+};
+
 TEST_F(OlapScanOperatorTest, heavy_runtime_in_filter_is_applied_after_materialization) {
     OlapScanNode scan_node(&_object_pool, _tnode, *_tbl);
     // Heavy slot 2 is materialized from physical slot 1.
-    auto* heavy_expr = _object_pool.add(new ExprContext(_object_pool.add(new ColumnRef(TYPE_INT_DESC, 1))));
+    auto* heavy_expr = _object_pool.add(new ExprContext(_object_pool.add(new CopySlotExpr(1))));
     ASSERT_TRUE(heavy_expr->prepare(&_runtime_state).ok());
     ASSERT_TRUE(heavy_expr->open(&_runtime_state).ok());
     scan_node.set_heavy_expr_slot_ids({2});
