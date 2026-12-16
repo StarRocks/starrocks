@@ -1344,7 +1344,7 @@ public class QueryAnalyzer {
                 // aggregates them or computes a window over them here, so neither can be evaluated.
                 AnalyzerUtils.verifyNoWindowFunctions(expression, "ORDER BY");
                 List<Expr> aggregations = Lists.newArrayList();
-                expression.collectAll(e -> ExprUtils.isAggregate(e), aggregations);
+                expression.collectAll(Expr.isAggregatePredicate(), aggregations);
                 if (!aggregations.isEmpty()) {
                     throw new SemanticException("ORDER BY clause cannot contain aggregations", expression.getPos());
                 }
