@@ -793,6 +793,18 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
             return false;
         }
 
+        // A submitted rewrite may still be queued. Cancel by the assigned task id, never by a name
+        // that may have collided during registration. Replay only applies the recorded state changes.
+        List<Long> taskIds = rewriteTasks.stream()
+                .filter(task -> task.getOptimizeTaskState() == Constants.TaskRunState.RUNNING)
+                .map(OptimizeTask::getId)
+                .collect(Collectors.toList());
+        if (!taskIds.isEmpty() && !GlobalStateMgr.getCurrentState().getTaskManager()
+                .cancelTaskRuns(taskIds, "Cancelled by OPTIMIZE job " + jobId)) {
+            LOG.warn("Could not acquire the task run lock to cancel rewrites for optimize job {}", jobId);
+            return false;
+        }
+
         this.errMsg = errMsg;
         this.finishedTimeMs = System.currentTimeMillis();
         persistStateChange(this, JobState.CANCELLED, this::cancelInternal);
