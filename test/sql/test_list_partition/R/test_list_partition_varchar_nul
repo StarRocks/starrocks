@@ -43,6 +43,6 @@ SELECT k FROM t_bucket WHERE v >= 'a' AND v <= 'a\0b' ORDER BY k;
 2
 3
 -- !result
-DROP DATABASE db_list_vc_nul_${uuid0} FORCE;
--- result:
--- !result
+CLEANUP {
+drop database if exists db_list_vc_nul_${uuid0} force;
+} END CLEANUP
