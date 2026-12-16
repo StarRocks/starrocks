@@ -6,10 +6,10 @@ PRIMARY KEY(pk) DISTRIBUTED BY HASH(pk) BUCKETS 1 PROPERTIES("replication_num" =
 shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "column_separator:," -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_base.csv ${url}/api/test_flex_pu_off_${uuid0}/t/_stream_load
 sync;
 -- enable_flexible_partial_update is off on the BE and the FE: the token is refused instead of being ignored
-shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update.json ${url}/api/test_flex_pu_off_${uuid0}/t/_stream_load
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update.json ${url}/api/test_flex_pu_off_${uuid0}/t/_stream_load
 -- on the BE only: the FE refuses to plan it
 update information_schema.be_configs set value = "true" where name = "enable_flexible_partial_update";
-shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update.json ${url}/api/test_flex_pu_off_${uuid0}/t/_stream_load
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update.json ${url}/api/test_flex_pu_off_${uuid0}/t/_stream_load
 update information_schema.be_configs set value = "false" where name = "enable_flexible_partial_update";
 -- the other partial update modes are unaffected
 shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "column_separator:," -H "partial_update:true" -H "partial_update_mode:column" -H "columns:pk,c1" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.csv ${url}/api/test_flex_pu_off_${uuid0}/t/_stream_load
@@ -28,11 +28,11 @@ shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "colu
 sync;
 -- each row updates only the columns present in it: pk=1 sets c1; pk=2 sets c2 and an explicit NULL c3; pk=3 sets
 -- c1 and c3; pk=4 is deleted; pk=6 and pk=7 are new keys whose omitted columns take the column defaults
-shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update.json ${url}/api/test_flex_pu_${uuid0}/t_row/_stream_load
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update.json ${url}/api/test_flex_pu_${uuid0}/t_row/_stream_load
 sync;
 select * from t_row order by pk;
 -- a second load on top of the first one
-shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_second.json ${url}/api/test_flex_pu_${uuid0}/t_row/_stream_load
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_second.json ${url}/api/test_flex_pu_${uuid0}/t_row/_stream_load
 sync;
 select * from t_row order by pk;
 admin set frontend config ("enable_flexible_partial_update" = "false");
@@ -49,15 +49,15 @@ PRIMARY KEY(pk) DISTRIBUTED BY HASH(pk) BUCKETS 1 PROPERTIES("replication_num" =
 CREATE TABLE t_ai (pk BIGINT NOT NULL, ai BIGINT NOT NULL AUTO_INCREMENT, c1 BIGINT, c2 BIGINT)
 PRIMARY KEY(pk) DISTRIBUTED BY HASH(pk) BUCKETS 1 PROPERTIES("replication_num" = "1");
 -- no flexible-aware conditional update
-shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "merge_condition:c1" -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_reject_${uuid0}/t/_stream_load
--- a column computed from others is in no row's column set
-shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2=c1+1" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_reject_${uuid0}/t/_stream_load
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "merge_condition:c1" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_reject_${uuid0}/t/_stream_load
+-- a where filter would see the NULL placeholder of a column a row omits and drop the row's update
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "where:c2 > 0" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_reject_${uuid0}/t/_stream_load
 -- a row can omit a column only in JSON
-shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "column_separator:," -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.csv ${url}/api/test_flex_pu_reject_${uuid0}/t/_stream_load
-shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_reject_${uuid0}/t/_stream_load
-shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_reject_${uuid0}/t_ai/_stream_load
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "column_separator:," -H "partial_update:true" -H "partial_update_mode:flexible_row" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.csv ${url}/api/test_flex_pu_reject_${uuid0}/t/_stream_load
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update_mode:flexible_row" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_reject_${uuid0}/t/_stream_load
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_reject_${uuid0}/t_ai/_stream_load
 -- the column-mode apply (partial_update_mode=flexible) is not supported yet
-shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible" -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_reject_${uuid0}/t/_stream_load
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_reject_${uuid0}/t/_stream_load
 select count(*) from t;
 select count(*) from t_ai;
 admin set frontend config ("enable_flexible_partial_update" = "false");
@@ -79,11 +79,11 @@ ALTER TABLE t RENAME COLUMN c1 TO c_tmp;
 ALTER TABLE t RENAME COLUMN c2 TO c1;
 ALTER TABLE t RENAME COLUMN c_tmp TO c2;
 -- pk=1 sets c1 and leaves c2, the column created as c1, alone
-shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_rename_${uuid0}/t/_stream_load
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_rename_${uuid0}/t/_stream_load
 sync;
 select pk, c1, c2, c3 from t order by pk;
 -- pk=1 sets c2; pk=6 is a new key whose omitted columns take the column defaults
-shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_second.json ${url}/api/test_flex_pu_rename_${uuid0}/t/_stream_load
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_second.json ${url}/api/test_flex_pu_rename_${uuid0}/t/_stream_load
 sync;
 select pk, c1, c2, c3 from t order by pk;
 admin set frontend config ("enable_flexible_partial_update" = "false");
@@ -101,11 +101,11 @@ shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "colu
 sync;
 -- a row may omit a NOT NULL column: pk=1 and pk=2 leave c1 or c2 alone, pk=4 is deleted by a row carrying only
 -- the key, and the new key pk=6 takes the default of c2 and, for c1 which has none, the type's zero value
-shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_not_null.json ${url}/api/test_flex_pu_not_null_${uuid0}/t/_stream_load
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_not_null.json ${url}/api/test_flex_pu_not_null_${uuid0}/t/_stream_load
 sync;
 select * from t order by pk;
 -- an explicit NULL into a NOT NULL column is still filtered: pk=3 is left alone, pk=5 sets c2
-shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "max_filter_ratio:0.5" -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_not_null_explicit.json ${url}/api/test_flex_pu_not_null_${uuid0}/t/_stream_load
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "max_filter_ratio:0.5" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_not_null_explicit.json ${url}/api/test_flex_pu_not_null_${uuid0}/t/_stream_load
 sync;
 select * from t order by pk;
 admin set frontend config ("enable_flexible_partial_update" = "false");
@@ -124,7 +124,7 @@ shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "colu
 sync;
 -- pk=1 sets c1; pk=2 sets c2 and an explicit NULL c3; pk=3 is deleted; pk=4 sets c3; pk=5 is a new key whose
 -- omitted columns take the column defaults
-shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,pk2,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_sort_key.json ${url}/api/test_flex_pu_sort_key_${uuid0}/t/_stream_load
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_sort_key.json ${url}/api/test_flex_pu_sort_key_${uuid0}/t/_stream_load
 sync;
 select * from t order by pk;
 select pk, c2 from t where pk2 = 5;
@@ -132,6 +132,66 @@ CLEANUP {
 admin set frontend config ("enable_flexible_partial_update" = "false");
 update information_schema.be_configs set value = "false" where name = "enable_flexible_partial_update";
 drop database if exists test_flex_pu_sort_key_${uuid0} force;
+} END CLEANUP
+
+-- name: test_flexible_partial_update_columns_from_json @cloud @sequential
+create database test_flex_pu_json_cols_${uuid0};
+use test_flex_pu_json_cols_${uuid0};
+admin set frontend config ("enable_flexible_partial_update" = "true");
+update information_schema.be_configs set value = "true" where name = "enable_flexible_partial_update";
+CREATE TABLE t (pk BIGINT NOT NULL, c1 BIGINT, c2 BIGINT, c3 BIGINT DEFAULT "7")
+PRIMARY KEY(pk) DISTRIBUTED BY HASH(pk) BUCKETS 1 PROPERTIES("replication_num" = "1");
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "column_separator:," -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_base.csv ${url}/api/test_flex_pu_json_cols_${uuid0}/t/_stream_load
+sync;
+-- a column added to the table is written by the next load with no change on the client: pk=1 sets the new column
+-- c4, pk=2 sets c1, and the other rows keep the default of c4
+ALTER TABLE t ADD COLUMN c4 BIGINT DEFAULT "4";
+function: wait_alter_table_finish()
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_added_column.json ${url}/api/test_flex_pu_json_cols_${uuid0}/t/_stream_load
+sync;
+select * from t order by pk;
+-- a key is matched to a column name exactly: "C1" is not c1 and is ignored, so pk=3 sets only c2
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_key_case.json ${url}/api/test_flex_pu_json_cols_${uuid0}/t/_stream_load
+sync;
+select * from t order by pk;
+-- a table with columns a JSON key cannot write: rows that leave them alone load and keep their values
+CREATE TABLE t_obj (pk BIGINT NOT NULL, c1 BIGINT, h HLL, b BITMAP)
+PRIMARY KEY(pk) DISTRIBUTED BY HASH(pk) BUCKETS 1 PROPERTIES("replication_num" = "1");
+insert into t_obj values (1, 10, hll_hash('a'), to_bitmap(1)), (2, 20, hll_hash('b'), to_bitmap(2));
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_json_cols_${uuid0}/t_obj/_stream_load
+sync;
+select pk, c1, hll_cardinality(h), bitmap_to_string(b) from t_obj order by pk;
+-- a row with a key for such a column is an error row, so the load fails rather than report the key as written
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_unwritable.json ${url}/api/test_flex_pu_json_cols_${uuid0}/t_obj/_stream_load
+sync;
+select pk, c1, hll_cardinality(h), bitmap_to_string(b) from t_obj order by pk;
+-- with max_filter_ratio the error row is dropped and the other row loads
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "max_filter_ratio:0.5" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_unwritable.json ${url}/api/test_flex_pu_json_cols_${uuid0}/t_obj/_stream_load
+sync;
+select pk, c1, hll_cardinality(h), bitmap_to_string(b) from t_obj order by pk;
+-- a PERCENTILE inside a STRUCT cannot be written either, and does not keep the other columns from loading
+CREATE TABLE t_nested (pk BIGINT NOT NULL, c1 BIGINT, p STRUCT<s PERCENTILE>)
+PRIMARY KEY(pk) DISTRIBUTED BY HASH(pk) BUCKETS 1 PROPERTIES("replication_num" = "1");
+insert into t_nested (pk, c1) values (1, 10);
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_json_cols_${uuid0}/t_nested/_stream_load
+sync;
+select pk, c1 from t_nested order by pk;
+-- a vector index column: pk=1 keeps its vector, the new key pk=2 takes the default vector
+CREATE TABLE t_vec (pk BIGINT NOT NULL, c1 BIGINT, e ARRAY<FLOAT> NOT NULL DEFAULT [0.6, 0.8],
+INDEX idx_e (e) USING VECTOR ("index_type" = "hnsw", "metric_type" = "l2_distance", "is_vector_normed" = "false", "M" = "16", "dim" = "2"))
+PRIMARY KEY(pk) DISTRIBUTED BY HASH(pk) BUCKETS 1 PROPERTIES("replication_num" = "1");
+insert into t_vec values (1, 10, [1, 0]);
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_vector.json ${url}/api/test_flex_pu_json_cols_${uuid0}/t_vec/_stream_load
+sync;
+select pk, c1, e from t_vec order by pk;
+-- a row with a key for the vector column is an error row
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_vector_key.json ${url}/api/test_flex_pu_json_cols_${uuid0}/t_vec/_stream_load
+sync;
+select pk, c1, e from t_vec order by pk;
+CLEANUP {
+admin set frontend config ("enable_flexible_partial_update" = "false");
+update information_schema.be_configs set value = "false" where name = "enable_flexible_partial_update";
+drop database if exists test_flex_pu_json_cols_${uuid0} force;
 } END CLEANUP
 
 -- name: test_flexible_partial_update_value_sort_key @cloud @sequential
@@ -148,7 +208,7 @@ sync;
 -- pk=1 sets c1 and keeps s; pk=2 moves to s=55 and sets an explicit NULL c2; pk=3 is deleted by a row carrying
 -- only the key; pk=4 sets an explicit NULL s; pk=5 has two rows, the last one moving it to s=15; pk=7 and pk=8
 -- are new keys whose omitted columns take the column defaults
-shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,s,c1,c2,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_value_sort_key.json ${url}/api/test_flex_pu_value_sort_key_${uuid0}/t/_stream_load
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_value_sort_key.json ${url}/api/test_flex_pu_value_sort_key_${uuid0}/t/_stream_load
 sync;
 select * from t order by pk;
 -- a filter on the sort key seeks through the short key index of every segment: a row moved by a new s is found
@@ -160,13 +220,12 @@ select pk, s from t where s > 30 order by pk;
 select pk, s from t where s < 20 order by pk;
 select pk, s from t where s in (5, 50, 55) order by pk;
 select pk from t where s is null;
--- a row that is not a delete and omits s fails the whole load, and so does a columns header without s
-shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,s,c1,c2" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_value_sort_key_missing.json ${url}/api/test_flex_pu_value_sort_key_${uuid0}/t/_stream_load 2>/dev/null | grep -oE '"Status": *"Fail"|a row omits sort key column .s.'
-shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_value_sort_key_${uuid0}/t/_stream_load 2>/dev/null | grep -oE '"Status": *"Fail"|partial update on table with sort key must provide all sort key columns'
+-- a row that is not a delete and omits s fails the whole load
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_value_sort_key_missing.json ${url}/api/test_flex_pu_value_sort_key_${uuid0}/t/_stream_load 2>/dev/null | grep -oE '"Status": *"Fail"|a row omits sort key column .s.'
 sync;
 select * from t order by pk;
 -- deletes that omit s, one of them carrying a value column; pk=1 moves to s=12
-shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,s,c1,c2,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_value_sort_key_delete.json ${url}/api/test_flex_pu_value_sort_key_${uuid0}/t/_stream_load
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_value_sort_key_delete.json ${url}/api/test_flex_pu_value_sort_key_${uuid0}/t/_stream_load
 sync;
 select * from t order by pk;
 select pk, s from t where s between 0 and 100 order by pk;
@@ -188,26 +247,26 @@ shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "colu
 sync;
 -- a rolled back transaction changes nothing
 shell: curl -s --location-trusted -u root: -H "label:flex_txn_rollback_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -XPOST ${url}/api/transaction/begin | jq -r '.Status'
-shell: curl -s --location-trusted -u root: -H "label:flex_txn_rollback_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update.json -XPUT ${url}/api/transaction/load | jq -r '.Status'
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_rollback_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update.json -XPUT ${url}/api/transaction/load | jq -r '.Status'
 shell: curl -s --location-trusted -u root: -H "label:flex_txn_rollback_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -XPOST ${url}/api/transaction/rollback | jq -r '.Status'
 select * from t order by pk;
 -- a later load call cannot change the mode of the transaction, which is aborted
 shell: curl -s --location-trusted -u root: -H "label:flex_txn_mode_change_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -XPOST ${url}/api/transaction/begin | jq -r '.Status'
-shell: curl -s --location-trusted -u root: -H "label:flex_txn_mode_change_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json -XPUT ${url}/api/transaction/load | jq -r '.Status'
-shell: curl -s --location-trusted -u root: -H "label:flex_txn_mode_change_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json -XPUT ${url}/api/transaction/load | jq -r '.Status'
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_mode_change_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json -XPUT ${url}/api/transaction/load | jq -r '.Status'
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_mode_change_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:row" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json -XPUT ${url}/api/transaction/load | jq -r '.Status'
 shell: curl -s --location-trusted -u root: "${url}/api/test_flex_pu_txn_${uuid0}/get_load_state?label=flex_txn_mode_change_${uuid0}" | jq -r '.state'
 select * from t order by pk;
 -- the transactions the FE plans itself refuse the mode: with channels, and multi-table
 shell: curl -s --location-trusted -u root: -H "label:flex_txn_channel_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "channel_id:0" -H "channel_num:1" -XPOST ${url}/api/transaction/begin | jq -r '.Status'
-shell: curl -s --location-trusted -u root: -H "label:flex_txn_channel_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "channel_id:0" -H "channel_num:1" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json -XPUT ${url}/api/transaction/load | jq -r '.Status'
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_channel_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "channel_id:0" -H "channel_num:1" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json -XPUT ${url}/api/transaction/load | jq -r '.Status'
 shell: curl -s --location-trusted -u root: -H "label:flex_txn_multi_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "transaction_type:multi" -XPOST ${url}/api/transaction/begin | jq -r '.Status'
-shell: curl -s --location-trusted -u root: -H "label:flex_txn_multi_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "transaction_type:multi" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json -XPUT ${url}/api/transaction/load | jq -r '.Status'
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_multi_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "transaction_type:multi" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json -XPUT ${url}/api/transaction/load | jq -r '.Status'
 select * from t order by pk;
 -- the load calls of one transaction carry different column sets, and a key may be split across them:
 -- pk=1 and pk=6 take c1 and c2 from different calls. Nothing is visible until the commit
 shell: curl -s --location-trusted -u root: -H "label:flex_txn_commit_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -XPOST ${url}/api/transaction/begin | jq -r '.Status'
-shell: curl -s --location-trusted -u root: -H "label:flex_txn_commit_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update.json -XPUT ${url}/api/transaction/load | jq -r '.Status'
-shell: curl -s --location-trusted -u root: -H "label:flex_txn_commit_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_second.json -XPUT ${url}/api/transaction/load | jq -r '.Status'
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_commit_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update.json -XPUT ${url}/api/transaction/load | jq -r '.Status'
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_commit_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_second.json -XPUT ${url}/api/transaction/load | jq -r '.Status'
 shell: curl -s --location-trusted -u root: -H "label:flex_txn_commit_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -XPOST ${url}/api/transaction/prepare | jq -r '.Status'
 select * from t order by pk;
 shell: curl -s --location-trusted -u root: -H "label:flex_txn_commit_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -XPOST ${url}/api/transaction/commit | jq -r '.Status'
@@ -217,4 +276,90 @@ CLEANUP {
 admin set frontend config ("enable_flexible_partial_update" = "false");
 update information_schema.be_configs set value = "false" where name = "enable_flexible_partial_update";
 drop database if exists test_flex_pu_txn_${uuid0} force;
+} END CLEANUP
+
+-- name: test_flexible_partial_update_columns_mapping @cloud @sequential
+create database test_flex_pu_mapping_${uuid0};
+use test_flex_pu_mapping_${uuid0};
+admin set frontend config ("enable_flexible_partial_update" = "true");
+update information_schema.be_configs set value = "true" where name = "enable_flexible_partial_update";
+CREATE TABLE t (pk BIGINT NOT NULL, c1 BIGINT, c2 BIGINT, c3 BIGINT DEFAULT "7")
+PRIMARY KEY(pk) DISTRIBUTED BY HASH(pk) BUCKETS 1 PROPERTIES("replication_num" = "1");
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "column_separator:," -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_base.csv ${url}/api/test_flex_pu_mapping_${uuid0}/t/_stream_load
+sync;
+-- a mapping computes c2 from c1, so a row updates c2 only when it carries c1: pk=1 and the new key pk=6 set c1
+-- and c2, the key c2 of pk=2 is not read, and pk=3 sets c3, which the columns header does not name
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2=c1+100" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_mapping.json ${url}/api/test_flex_pu_mapping_${uuid0}/t/_stream_load
+sync;
+select * from t order by pk;
+-- a mapping that reads two source fields: pk=1 carries both and sets c3, pk=2 carries one and leaves c3 alone,
+-- and pk=4 sets c1 from its key
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:src_a,src_b,c3=src_a+src_b" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_mapping_sources.json ${url}/api/test_flex_pu_mapping_${uuid0}/t/_stream_load
+sync;
+select * from t order by pk;
+-- a columns header that lists the columns of the table loads as without it
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_mapping_${uuid0}/t/_stream_load
+sync;
+select * from t order by pk;
+-- a constant __op applies to every row: pk=5 is deleted
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:__op='delete'" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_mapping_delete.json ${url}/api/test_flex_pu_mapping_${uuid0}/t/_stream_load
+sync;
+select * from t order by pk;
+-- a field may have the name of a virtual column: pk=2 sets c3 from its key _tablet_id_, and pk=3, which
+-- lacks the key, sets c1 and leaves c3 alone
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:_tablet_id_,c3=_tablet_id_" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_mapping_virtual.json ${url}/api/test_flex_pu_mapping_${uuid0}/t/_stream_load
+sync;
+select * from t order by pk;
+-- a lambda parameter named like a column is refused. A lambda of its own parameter computes a constant, which
+-- every row takes: pk=4 sets c1 and c3, pk=6 sets c2 and c3
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:c3=array_sum(array_map(c1 -> c1 + 1, [1,2]))" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_mapping_lambda.json ${url}/api/test_flex_pu_mapping_${uuid0}/t/_stream_load
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:c3=array_sum(array_map(x -> x * 3, [1,2]))" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_mapping_lambda.json ${url}/api/test_flex_pu_mapping_${uuid0}/t/_stream_load
+sync;
+select * from t order by pk;
+-- a field named like a virtual column that no mapping reads is not read: pk=2 sets c1 from its row
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:_tablet_id_" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_mapping_virtual_unread.json ${url}/api/test_flex_pu_mapping_${uuid0}/t/_stream_load
+-- a mapping cannot read the hidden column-set column __cset__
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:c3=__cset__" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_mapping_lambda.json ${url}/api/test_flex_pu_mapping_${uuid0}/t/_stream_load
+-- replace_value reads the column it computes: pk=3 sets c2 to 9 for its null, pk=4 sets c2, and pk=6, which
+-- lacks the key c2, sets c1 and leaves c2 alone
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:c2=replace_value(null,9)" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_mapping_replace.json ${url}/api/test_flex_pu_mapping_${uuid0}/t/_stream_load
+sync;
+select * from t order by pk;
+-- a field keeps the name the columns header declares it with, also when a mapping spells it in another case:
+-- pk=1 sets c3 from its key tmp, pk=2 sets c1 and c3
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:tmp,c3=TMP+1" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_mapping_tmp.json ${url}/api/test_flex_pu_mapping_${uuid0}/t/_stream_load
+sync;
+select * from t order by pk;
+-- a field that the analysis simplifies away is not read: the rows that carry tmp load, and c3 takes the
+-- constant
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:tmp,c3=if(false,cast(tmp as bigint),7)" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_mapping_tmp.json ${url}/api/test_flex_pu_mapping_${uuid0}/t/_stream_load
+sync;
+select * from t order by pk;
+-- a column a mapping computes reads its own key only when the analyzed expression reads it: pk=3 carries c3,
+-- sets c1, and c3 takes the constant
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:c3=if(false,cast(c3 as bigint),7)" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_mapping_self.json ${url}/api/test_flex_pu_mapping_${uuid0}/t/_stream_load
+sync;
+select * from t order by pk;
+-- a mapping computes a column of the table: the virtual column _tablet_id_ is refused
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:tmp,_tablet_id_=tmp" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_mapping_tmp.json ${url}/api/test_flex_pu_mapping_${uuid0}/t/_stream_load
+-- a column that only a folded branch reads is read as its JSON type: j keeps the JSON string "[1]"
+CREATE TABLE t_json (pk BIGINT NOT NULL, j JSON, c3 BIGINT)
+PRIMARY KEY(pk) DISTRIBUTED BY HASH(pk) BUCKETS 1 PROPERTIES("replication_num" = "1");
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:c3=if(false,length(j),7)" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_mapping_json.json ${url}/api/test_flex_pu_mapping_${uuid0}/t_json/_stream_load
+sync;
+select * from t_json order by pk;
+-- HLL and BITMAP columns take a value through a mapping of a source field that the header declares, in the
+-- rows that carry it: pk=1 sets b, pk=2 sets h (from the empty HLL) and c1
+CREATE TABLE t_obj (pk BIGINT NOT NULL, c1 BIGINT, h HLL, b BITMAP)
+PRIMARY KEY(pk) DISTRIBUTED BY HASH(pk) BUCKETS 1 PROPERTIES("replication_num" = "1");
+insert into t_obj values (1, 10, hll_empty(), to_bitmap(1)), (2, 20, hll_empty(), to_bitmap(2));
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:hk,bk,h=hll_hash(hk),b=to_bitmap(bk)" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_mapping_object.json ${url}/api/test_flex_pu_mapping_${uuid0}/t_obj/_stream_load
+sync;
+select pk, c1, hll_cardinality(h), bitmap_to_string(b) from t_obj order by pk;
+-- a mapping cannot read a column that a flexible row cannot write: h, which no mapping computes here
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:c1=hll_cardinality(h)" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_mapping_object.json ${url}/api/test_flex_pu_mapping_${uuid0}/t_obj/_stream_load
+CLEANUP {
+admin set frontend config ("enable_flexible_partial_update" = "false");
+update information_schema.be_configs set value = "false" where name = "enable_flexible_partial_update";
+drop database if exists test_flex_pu_mapping_${uuid0} force;
 } END CLEANUP

@@ -99,6 +99,7 @@ public class DeltaUtilsTest {
         Assertions.assertEquals("catalog0", deltaLakeTable.getCatalogName());
         Assertions.assertEquals("db0", deltaLakeTable.getCatalogDBName());
         Assertions.assertEquals("table0", deltaLakeTable.getCatalogTableName());
+        Assertions.assertEquals("catalog0.db0.table0.123", deltaLakeTable.getUUID());
     }
 
     @Test
