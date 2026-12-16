@@ -56,11 +56,7 @@ class LocalExchangeSourceOperator final : public SourceOperator {
     };
 
     struct PartialChunks {
-<<<<<<< HEAD
-        std::queue<std::unique_ptr<Chunk>> queue;
-=======
         std::queue<KeyPartitionChunk> queue;
->>>>>>> 4cefb22 ([BugFix] Fix unexpected memory overuse in local exchange (#72262))
         int64_t num_rows{0};
         std::vector<std::pair<TypeDescriptor, ColumnPtr>> partition_key_datum;
     };
@@ -173,6 +169,12 @@ public:
     LocalExchanger* exchanger() { return _exchanger; }
 
     ChunkBufferMemoryManager* memory_manager() { return _memory_manager.get(); }
+
+    void notify_all_sources() {
+        for (auto* source : _sources) {
+            auto notify = source->defer_notify();
+        }
+    }
 
     std::vector<LocalExchangeSourceOperator*>& get_sources() { return _sources; }
 

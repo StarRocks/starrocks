@@ -17,7 +17,6 @@
 #include <memory>
 #include <numeric>
 
-#include "base/testutil/assert.h"
 #include "column/chunk.h"
 #include "column/column_helper.h"
 #include "column/const_column.h"
@@ -27,8 +26,11 @@
 #include "exec/pipeline/query_context.h"
 #include "gutil/casts.h"
 #include "runtime/exec_env.h"
+#include "runtime/types.h"
+#include "testutil/assert.h"
+#include "testutil/sync_point.h"
 #include "types/logical_type.h"
-#include "types/type_descriptor.h"
+#include "util/defer_op.h"
 
 namespace starrocks::pipeline {
 
@@ -38,14 +40,13 @@ public:
         _exec_env = ExecEnv::GetInstance();
 
         _query_context = std::make_shared<QueryContext>();
-        _query_context->set_query_execution_services(&_exec_env->query_execution_services());
+        _query_context->set_exec_env(_exec_env);
         _query_context->init_mem_tracker(-1, GlobalEnv::GetInstance()->process_mem_tracker());
 
         TQueryOptions query_options;
         query_options.batch_size = 4096;
         TQueryGlobals query_globals;
-        _runtime_state = std::make_shared<RuntimeState>(_fragment_id, query_options, query_globals,
-                                                        &_exec_env->query_execution_services(), _exec_env);
+        _runtime_state = std::make_shared<RuntimeState>(_fragment_id, query_options, query_globals, _exec_env);
         _runtime_state->set_query_ctx(_query_context.get());
         _runtime_state->init_instance_mem_tracker();
 
@@ -57,6 +58,7 @@ public:
         }
         // Wire up an exchanger so pull_chunk / set_finished have a valid factory exchanger.
         _exchanger = std::make_unique<PassthroughExchanger>(_memory_manager, _source_op_factory.get());
+        _source_op_factory->set_exchanger(_exchanger.get());
     }
 
 protected:
@@ -392,6 +394,100 @@ TEST_F(LocalExchangeMemoryTest, send_after_all_sources_finished_refunds_immediat
     ASSERT_OK(partitioner->send_chunk(chunk, partition_row_indexes));
 
     EXPECT_EQ(0, _memory_manager->get_memory_usage());
+}
+
+// All partition shards are consumed before Partitioner::send_chunk() returns, so the last reference to the
+// shared memory entry is dropped on the sink thread. That refund unblocks the buffer, and send_chunk() must
+// notify sinks: LocalExchanger::notify_sink() consumes the full -> not-full event when it wakes them, so an
+// event still pending after send_chunk() returns means no sink was woken.
+TEST_F(LocalExchangeMemoryTest, sink_notified_when_last_refund_happens_in_send_chunk) {
+    auto chunk = _make_int_chunk(_dop * 4);
+    _memory_manager->update_max_memory_usage(chunk->memory_usage());
+    // consume the event recorded by changing the limit, so only the refund in send_chunk() can set it
+    (void)_memory_manager->full_events_changed();
+
+    bool injected = false;
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp defer([]() {
+        SyncPoint::GetInstance()->ClearCallBack("Partitioner::send_chunk::after_add_chunks");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+    SyncPoint::GetInstance()->SetCallBack("Partitioner::send_chunk::after_add_chunks", [&](void*) {
+        injected = true;
+        ASSERT_TRUE(_memory_manager->is_full());
+        for (size_t i = 0; i < _dop; ++i) {
+            auto pulled = _source(i)->pull_chunk(_runtime_state.get());
+            ASSERT_OK(pulled);
+            ASSERT_TRUE(pulled.value() != nullptr);
+        }
+        // the sink still holds the entry, so the buffer stays full and no event is recorded yet
+        ASSERT_TRUE(_memory_manager->is_full());
+        ASSERT_FALSE(_memory_manager->full_events_changed());
+    });
+
+    auto partitioner = std::make_unique<RandomPartitioner>(_source_op_factory.get());
+    auto partition_row_indexes = std::make_shared<std::vector<uint32_t>>(chunk->num_rows());
+    ASSERT_OK(partitioner->partition_chunk(chunk, _dop, *partition_row_indexes));
+    ASSERT_OK(partitioner->send_chunk(chunk, partition_row_indexes));
+
+    ASSERT_TRUE(injected);
+    EXPECT_EQ(0, _memory_manager->get_memory_usage());
+    EXPECT_FALSE(_memory_manager->is_full());
+    EXPECT_FALSE(_memory_manager->full_events_changed());
+}
+
+// Memory and rows are updated by separate fetch_add()s, so is_full() over both counters has no consistent snapshot.
+// A full -> not-full transition completed by interleaved updates must still be recorded.
+TEST_F(LocalExchangeMemoryTest, full_transition_recorded_across_two_counters) {
+    // memory limit 10, rows limit 10
+    ChunkBufferMemoryManager manager(1, 10, 10);
+    manager.update_memory_usage(11, 12);
+    ASSERT_TRUE(manager.is_full());
+    (void)manager.full_events_changed();
+
+    bool injected = false;
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp defer([]() {
+        SyncPoint::GetInstance()->ClearCallBack("ChunkBufferMemoryManager::update_memory_usage::between_counters");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+    SyncPoint::GetInstance()->SetCallBack("ChunkBufferMemoryManager::update_memory_usage::between_counters",
+                                          [&](void* arg) {
+                                              if (injected || *static_cast<int64_t*>(arg) >= 0) {
+                                                  return;
+                                              }
+                                              injected = true;
+                                              // runs between the outer update's memory and rows fetch_add()
+                                              manager.update_memory_usage(-1, -1);
+                                          });
+
+    manager.update_memory_usage(-1, -1);
+    ASSERT_TRUE(injected);
+    // memory 9 < 10 and rows 10 <= 10
+    ASSERT_FALSE(manager.is_full());
+    EXPECT_TRUE(manager.full_events_changed());
+}
+
+// A source holding fewer than chunk_size partition rows has output once the shared buffer is full, even though it
+// receives no more data: release mode relies on this after lowering the shared limit for every sibling source.
+TEST_F(LocalExchangeMemoryTest, parked_source_has_output_when_shared_buffer_full) {
+    auto partitioner = std::make_unique<RandomPartitioner>(_source_op_factory.get());
+    for (int n = 0; n < 2; ++n) {
+        auto chunk = _make_int_chunk(_dop * 100);
+        auto indexes = std::make_shared<std::vector<uint32_t>>(chunk->num_rows());
+        ASSERT_OK(partitioner->partition_chunk(chunk, _dop, *indexes));
+        ASSERT_OK(partitioner->send_chunk(chunk, indexes));
+    }
+    ASSERT_FALSE(_memory_manager->is_full());
+    for (size_t i = 0; i < _dop; ++i) {
+        ASSERT_FALSE(_source(i)->has_output()) << i;
+    }
+
+    _memory_manager->update_max_memory_usage(1);
+    ASSERT_TRUE(_memory_manager->is_full());
+    for (size_t i = 0; i < _dop; ++i) {
+        EXPECT_TRUE(_source(i)->has_output()) << i;
+    }
 }
 
 } // namespace starrocks::pipeline

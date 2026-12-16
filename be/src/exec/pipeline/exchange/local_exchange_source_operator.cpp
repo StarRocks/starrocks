@@ -50,14 +50,7 @@ Status LocalExchangeSourceOperator::add_chunk(ChunkPtr chunk, const std::shared_
         return Status::OK();
     }
 
-<<<<<<< HEAD
-    // unpack chunk's const column, since Chunk#append_selective cannot be const column
-    chunk->unpack_and_duplicate_const_columns();
-
-    _partition_chunk_queue.emplace(std::move(chunk), std::move(indexes), from, size, memory_usage);
-=======
     _partition_chunk_queue.emplace(std::move(chunk), indexes, from, size, std::move(memory_entry));
->>>>>>> 4cefb22 ([BugFix] Fix unexpected memory overuse in local exchange (#72262))
     _partition_rows_num += size;
 
     return Status::OK();
@@ -78,20 +71,10 @@ Status LocalExchangeSourceOperator::add_chunk(const std::vector<std::optional<st
     auto memory_entry =
             std::make_shared<ChunkBufferMemoryEntry>(_memory_manager.get(), chunk->memory_usage(), num_rows);
 
-<<<<<<< HEAD
-    _partition_key2partial_chunks[partition_key].queue.push(std::move(chunk));
-    _partition_key2partial_chunks[partition_key].num_rows += num_rows;
-    _partition_key2partial_chunks[partition_key].memory_usage += memory_usage;
-    _partition_key2partial_chunks[partition_key].partition_key_datum = std::move(partition_datum);
-
-    _local_memory_usage += memory_usage;
-    _memory_manager->update_memory_usage(memory_usage, num_rows);
-=======
     auto& partial = _partition_key2partial_chunks[partition_key];
     partial.queue.push(KeyPartitionChunk{std::move(chunk), std::move(memory_entry)});
     partial.num_rows += num_rows;
     partial.partition_key_datum = partition_datum;
->>>>>>> 4cefb22 ([BugFix] Fix unexpected memory overuse in local exchange (#72262))
     return Status::OK();
 }
 
@@ -149,8 +132,13 @@ const size_t min_local_memory_limit = 1LL * 1024 * 1024;
 void LocalExchangeSourceOperator::enter_release_memory_mode() {
     // Lowering the limit records a full event (see update_max_memory_usage()); consume it here instead of waiting
     // for the next pull, which may never come once the buffer is drained.
-    auto* exchanger = down_cast<LocalExchangeSourceOperatorFactory*>(_factory)->exchanger();
+    auto* source_factory = down_cast<LocalExchangeSourceOperatorFactory*>(_factory);
+    auto* exchanger = source_factory->exchanger();
     auto notify = exchanger->defer_notify_sink();
+    // has_output() of a source holding fewer than chunk_size partition rows depends on the shared is_full(), so
+    // lowering the shared limit can flip it from false to true for a parked sibling that receives no more data.
+    // Wake all sibling source observers after updating.
+    DeferOp notify_sources([source_factory]() { source_factory->notify_all_sources(); });
     // limit the memory limit to a very small value so that the upstream will not write new data until all the data has been pushed to the downstream operators
     size_t max_memory_usage = min_local_memory_limit * _memory_manager->get_max_input_dop();
     _memory_manager->update_max_memory_usage(max_memory_usage);
