@@ -88,6 +88,10 @@ public class StringLiteral extends LiteralExpr {
         // One value is a prefix of the other. BE stores a CHAR value padded with NULs and cuts it at the first NUL when
         // it reads it, so a CHAR value that goes on with a NUL equals its prefix. A NUL is an ordinary byte in a
         // VARCHAR: 'a' and 'a\0b' are two values, and 'a' sorts first.
+        // TODO: this is not all of the CHAR semantics. BE sees a CHAR value only up to its first NUL, so 'a\0b' and
+        // 'a\0c' are both 'a' there and equal, but they differ at the byte after the NUL and compare unequal above.
+        // Cutting the CHAR side at its first NUL before comparing would fix that; it waits for BE to cut CHAR values
+        // at the first NUL on write as well, and for a plan for existing CHAR partition values that would then clash.
         if (getType().isChar() || expr.getType().isChar()) {
             byte next = thisBytes.length > otherBytes.length ? thisBytes[i] : otherBytes[i];
             if (next == 0x00) {
