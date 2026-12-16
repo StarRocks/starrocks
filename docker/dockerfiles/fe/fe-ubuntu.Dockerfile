@@ -42,9 +42,15 @@ ARG GROUP=starrocks
 ARG MINIMAL
 
 # TODO: switch to `openjdk-##-jre` when the starrocks core is ready.
+<<<<<<< HEAD
 RUN OPTIONAL_PKGS="" && if [ "x$MINIMAL" = "xfalse" ] ; then OPTIONAL_PKGS="openjdk-21-jdk curl vim tree net-tools less pigz rclone" ; fi && \
+=======
+# rclone, which upstream installs here, is left out on purpose, as in the MINIMAL image: nothing in the
+# FE image uses it and its Go runtime is flagged by image scanners. Keep it out when syncing from upstream.
+RUN OPTIONAL_PKGS="" && if [ "x$MINIMAL" = "xfalse" ] ; then OPTIONAL_PKGS="openjdk-21-jdk-headless curl vim tree net-tools less pigz" ; fi && \
+>>>>>>> 088b7a13e05... [Tool][RB-2656] Install the headless JDK in the Ubuntu runtime images (#73758)
         apt-get update -y && apt-get install -y --no-install-recommends \
-        openjdk-21-jdk mysql-client tzdata locales netcat-traditional tini libssl-dev $OPTIONAL_PKGS && \
+        openjdk-21-jdk-headless mysql-client tzdata locales netcat-traditional tini libssl-dev $OPTIONAL_PKGS && \
         ln -fs /usr/share/zoneinfo/UTC /etc/localtime && \
         dpkg-reconfigure -f noninteractive tzdata && \
         locale-gen en_US.UTF-8 && \
