@@ -4174,6 +4174,11 @@ public class StmtExecutor {
                 } else {
                     attachment = new InsertTxnCommitAttachment(loadedRows);
                 }
+                // A rewrite can be cancelled after the coordinator reported success but before commit.
+                // Let the normal INSERT failure path abort its transaction in that case too.
+                if (context.isOptimizeRewrite() && isCancelled()) {
+                    throw new StarRocksException("OPTIMIZE rewrite cancelled before commit");
+                }
                 VisibleStateWaiter visibleWaiter = transactionMgr.retryCommitOnRateLimitExceeded(
                         database,
                         transactionId,

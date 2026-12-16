@@ -483,6 +483,39 @@ public class TaskManager implements MemoryTrackable {
         return true;
     }
 
+    // Keep the task definitions registered. Serialize cancellation with dispatch so that a run
+    // cannot move from pending to running between the two checks.
+    public boolean cancelTaskRuns(List<Long> taskIds, String reason) {
+        if (!taskRunManager.tryTaskRunLock()) {
+            return false;
+        }
+        try {
+            for (long taskId : taskIds) {
+                Set<TaskRun> pending = taskRunScheduler.getPendingTaskRunsByTaskId(taskId);
+                if (CollectionUtils.isNotEmpty(pending)) {
+                    for (TaskRun run : List.copyOf(pending)) {
+                        TaskRunStatusChange change = new TaskRunStatusChange(taskId, run.getStatus(),
+                                Constants.TaskRunState.PENDING, Constants.TaskRunState.FAILED);
+                        LOG.info("cancel pending task run, taskId:{}, queryId:{}, reason:{}",
+                                taskId, change.getQueryId(), reason);
+                        change.setErrorCode(-1);
+                        change.setErrorMessage(reason);
+                        change.setFinishTime(System.currentTimeMillis());
+                        GlobalStateMgr.getCurrentState().getEditLog().logUpdateTaskRun(change,
+                                wal -> replayUpdateTaskRun((TaskRunStatusChange) wal));
+                    }
+                }
+                TaskRun running = taskRunScheduler.getRunningTaskRun(taskId);
+                if (running != null && !running.getStatus().getState().isFinishState()) {
+                    taskRunManager.killRunningTaskRun(running, true, reason);
+                }
+            }
+            return true;
+        } finally {
+            taskRunManager.taskRunUnlock();
+        }
+    }
+
     public SubmitResult executeTask(String taskName) {
         Task task = getTask(taskName);
         if (task == null) {
@@ -1416,6 +1449,7 @@ public class TaskManager implements MemoryTrackable {
             } else if (toStatus.isFinishState()) {
                 status.setErrorMessage(statusChange.getErrorMessage());
                 status.setErrorCode(statusChange.getErrorCode());
+                status.setFinishTime(statusChange.getFinishTime());
                 status.setState(toStatus);
                 taskRunManager.getTaskRunHistory().addHistory(status);
             } else {
