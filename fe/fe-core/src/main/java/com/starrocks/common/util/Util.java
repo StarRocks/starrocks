@@ -38,6 +38,7 @@ import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
 import com.starrocks.catalog.Column;
 import com.starrocks.common.AnalysisException;
+import com.starrocks.common.Config;
 import com.starrocks.common.TimeoutException;
 import com.starrocks.http.WebUtils;
 import com.starrocks.qe.ConnectContext;
@@ -254,6 +255,9 @@ public class Util {
     }
 
     private static String columnHashString(Type type) {
+        if (type instanceof GeoType) {
+            return type.toSql();
+        }
         if (type.isScalarType()) {
             PrimitiveType primitiveType = type.getPrimitiveType();
             switch (primitiveType) {
@@ -279,11 +283,6 @@ public class Util {
     }
 
     public static int schemaHash(int schemaVersion, List<Column> columns, Set<String> bfColumns, double bfFpp) {
-        return schemaHash(schemaVersion, columns, bfColumns, bfFpp, false);
-    }
-
-    public static int schemaHash(int schemaVersion, List<Column> columns, Set<String> bfColumns, double bfFpp,
-                                 boolean allowNativeGeo) {
         Adler32 adler32 = new Adler32();
         adler32.update(schemaVersion);
         List<String> indexColumnNames = Lists.newArrayList();
@@ -291,8 +290,7 @@ public class Util {
         // columns
         for (Column column : columns) {
             adler32.update(column.getName().getBytes(StandardCharsets.UTF_8));
-            Type type = column.getType();
-            String typeString = allowNativeGeo && type instanceof GeoType ? type.toSql() : columnHashString(type);
+            String typeString = columnHashString(column.getType());
             if (typeString == null) {
                 throw new SemanticException("Type:%s of column:%s does not support",
                         column.getType().toString(), column.getName());
@@ -354,10 +352,10 @@ public class Util {
         return true;
     }
 
-    public static boolean checkColumnSupported(List<Column> columns, boolean allowNativeGeo) {
+    public static boolean checkColumnSupported(List<Column> columns) {
         for (Column column : columns) {
             Type type = column.getType();
-            if (!(allowNativeGeo && type instanceof GeoType) && !checkTypeSupported(type)) {
+            if (!(Config.enable_experimental_geo_table && type instanceof GeoType) && !checkTypeSupported(type)) {
                 throw new SemanticException("Type:%s of column:%s does not support",
                         column.getType().toString(), column.getName());
             }

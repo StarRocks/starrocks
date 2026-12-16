@@ -736,9 +736,8 @@ public class OlapTableFactory implements AbstractTableFactory {
             } catch (AnalysisException e) {
                 throw new DdlException(e.getMessage());
             }
-            boolean allowNativeGeo = Config.enable_experimental_geo_table;
-            Util.checkColumnSupported(baseSchema, allowNativeGeo);
-            int schemaHash = Util.schemaHash(schemaVersion, baseSchema, bfColumns, bfFpp, allowNativeGeo);
+            Util.checkColumnSupported(baseSchema);
+            int schemaHash = Util.schemaHash(schemaVersion, baseSchema, bfColumns, bfFpp);
 
             if (stmt.getOrderByElements() != null) {
                 table.setIndexMeta(baseIndexMetaId, tableName, baseSchema, schemaVersion, schemaHash,

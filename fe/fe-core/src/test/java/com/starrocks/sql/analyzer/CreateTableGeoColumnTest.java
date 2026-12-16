@@ -15,6 +15,7 @@
 package com.starrocks.sql.analyzer;
 
 import com.starrocks.catalog.Column;
+import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
@@ -184,6 +185,29 @@ class CreateTableGeoColumnTest {
             Config.run_mode = previousMode;
             RunMode.detectRunMode();
         }
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {"rollup_geog | GEOGRAPHY", "rollup_geom | GEOMETRY('EPSG:03857')"})
+    void rejectsNativeGeoRollupColumns(String source, String type) throws Exception {
+        String schema = " (id BIGINT NOT NULL, g " + type + " NULL)" + DUPLICATE;
+        String message = "Native GEO columns are not supported in rollups";
+        rejectCreate(DdlException.class, "CREATE TABLE rejected" + schema + " ROLLUP (geo_rollup (id,g))" + REPLICATION,
+                message);
+
+        sql.withTable("CREATE TABLE " + source + schema + REPLICATION);
+        RuntimeException failure = assertThrows(RuntimeException.class,
+                () -> sql.alterTable("ALTER TABLE " + source + " ADD ROLLUP geo_rollup (id,g)"));
+        DdlException exception = assertInstanceOf(DdlException.class, failure.getCause());
+        assertTrue(exception.getMessage().contains(message), exception::getMessage);
+        assertFalse(((OlapTable) table(source)).hasMaterializedIndex("geo_rollup"));
+    }
+
+    @Test
+    void allowsRollupWithoutGeoColumns() throws Exception {
+        sql.withTable("CREATE TABLE plain_rollup_source (id BIGINT NOT NULL, v INT NULL, g GEOGRAPHY NULL)"
+                + DUPLICATE + " ROLLUP (plain_rollup (id,v))" + REPLICATION);
+        assertTrue(((OlapTable) table("plain_rollup_source")).hasMaterializedIndex("plain_rollup"));
     }
 
     @Test
