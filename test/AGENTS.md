@@ -188,10 +188,7 @@ Keep the one-FE checks in ordinary cases even when you add a `@multi_fe` case. T
 The final teardown of a case (every drop of an object it created, and the removal of files it wrote) goes in the case's `CLEANUP { ... } END CLEANUP` block, never at the end of the case body. CLEANUP runs in tearDown whether the case passes or fails, so it still runs after a failed statement; its results are not checked. A drop that is itself a step of the test, such as dropping a table to re-create it under the same name, stays in the body; CLEANUP then drops whatever is left. Details: `test/README.md`, "CLEANUP".
 
 - Put `drop table` / `drop database` / `drop catalog` in CLEANUP with `if exists`, and `force` where the statement takes it (tables, databases). Do not drop them at the end of the body.
-<<<<<<< HEAD
   - On an external catalog, `force` on a table or database is recommended but optional: Hive and Iceberg take it, another connector may not. Check that the statement succeeds (CLEANUP does not check results) before relying on it.
-=======
->>>>>>> b8a3103639d... [Tool] Add sql-test storage and CLEANUP rules for agents, ls to storage-cli, and convert the remaining cases (#73690)
 - Use fully qualified names (`catalog.db.table`) in CLEANUP. It runs on the case's connection as the case left it, so after a failure the current catalog and database can be anything.
 - Drop in reverse dependency order: tables, then databases, then catalogs. Write `set catalog default_catalog;` before dropping an external catalog you switched into.
 - Remove the case's object-store prefix last: `shell: ${storage_cli} rm -rf ${storage_root}/<case_name>/${uuid0}/ > /dev/null`.
@@ -221,11 +218,7 @@ select * from t1_${uuid0} order by c1;
 
 CLEANUP {
 drop table if exists ice_cat_${uuid0}.ice_db_${uuid0}.t1_${uuid0} force;
-<<<<<<< HEAD
 drop database if exists ice_cat_${uuid0}.ice_db_${uuid0} force;
-=======
-drop database if exists ice_cat_${uuid0}.ice_db_${uuid0};
->>>>>>> b8a3103639d... [Tool] Add sql-test storage and CLEANUP rules for agents, ls to storage-cli, and convert the remaining cases (#73690)
 set catalog default_catalog;
 drop catalog if exists ice_cat_${uuid0};
 shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_my_feature/${uuid0}/ > /dev/null

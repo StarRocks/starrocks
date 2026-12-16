@@ -52,29 +52,6 @@ drop catalog if exists ice_cat_${uuid0};
 trino: DROP TABLE if exists iceberg.trino_branch_schema_${uuid0}.t;
 trino: DROP SCHEMA if exists iceberg.trino_branch_schema_${uuid0};
 } END CLEANUP
-<<<<<<< HEAD
-=======
-
--- name: test_iceberg_trino_branch_delete_v3
--- On a v3 table a DELETE and an UPDATE on a branch write deletion vectors to the branch only.
-trino: CREATE SCHEMA iceberg.trino_branch_v3_${uuid0} WITH (location = '${storage_root}/trino_branch_v3_${uuid0}.db');
-trino: CREATE TABLE iceberg.trino_branch_v3_${uuid0}.t (id integer, v varchar) WITH (format = 'PARQUET', format_version = 3);
-trino: INSERT INTO iceberg.trino_branch_v3_${uuid0}.t VALUES (1, 'a'), (2, 'b'), (3, 'c');
-trino: DELETE FROM iceberg.trino_branch_v3_${uuid0}.t WHERE id = 3;
-function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
-alter table ice_cat_${uuid0}.trino_branch_v3_${uuid0}.t create branch b1;
-delete from ice_cat_${uuid0}.trino_branch_v3_${uuid0}.t for version as of b1 where id = 1;
-update ice_cat_${uuid0}.trino_branch_v3_${uuid0}.t for version as of b1 set v = 'x' where id = 2;
-select * from ice_cat_${uuid0}.trino_branch_v3_${uuid0}.t for version as of 'b1' order by id;
-select * from ice_cat_${uuid0}.trino_branch_v3_${uuid0}.t order by id;
-trino: SELECT * FROM iceberg.trino_branch_v3_${uuid0}.t FOR VERSION AS OF 'b1' ORDER BY id;
-trino: SELECT * FROM iceberg.trino_branch_v3_${uuid0}.t ORDER BY id;
-CLEANUP {
-drop catalog if exists ice_cat_${uuid0};
-trino: DROP TABLE if exists iceberg.trino_branch_v3_${uuid0}.t;
-trino: DROP SCHEMA if exists iceberg.trino_branch_v3_${uuid0};
-} END CLEANUP
->>>>>>> b8a3103639d... [Tool] Add sql-test storage and CLEANUP rules for agents, ls to storage-cli, and convert the remaining cases (#73690)
 
 -- name: test_iceberg_trino_branch_dml_after_partition_evolution
 -- The table is partitioned after the branch head, so the branch holds only unpartitioned files. DML on the branch

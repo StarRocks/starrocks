@@ -8,45 +8,7 @@ create database iceberg_rw_del_${uuid0}.db_${uuid0};
 set catalog iceberg_rw_del_${uuid0};
 use db_${uuid0};
 
-<<<<<<< HEAD
 -- 1. format-version 2: deletes are file-scoped position delete files
-=======
--- 1. format-version 3: one data file of 10 rows per partition, deletes are deletion vectors
-create table v3_t(
-    id int,
-    p int
-) partition by(p) properties ("format-version" = "3", "location" = "${storage_root}/rw_del_${uuid0}/v3_t");
-
-insert into v3_t select x, x % 3 from table(generate_series(1, 30)) s(x);
--- p=0 loses 4 of 10 rows, p=1 loses 1 of 10 rows, p=2 has no delete
-delete from v3_t where id in (3, 6, 9, 12);
-delete from v3_t where id = 1;
-
--- expected: data files 10 10 10, DVs 1 4
-select content, record_count from v3_t$files order by content, record_count;
--- expected: 25 434
-select count(*), sum(id) from v3_t;
-
--- every data file is above 1 byte; only p=0 reaches the default ratio 0.3
-[UC]alter table v3_t execute rewrite_data_files(min_file_size_bytes = 1);
-
--- expected: data files 6 10 10, the DV of p=1 is left
-select content, record_count from v3_t$files order by content, record_count;
--- expected: 0 6, 1 9, 2 10
-select p, count(*) from v3_t group by p order by p;
--- expected: 25 434
-select count(*), sum(id) from v3_t;
-
--- ratio 0 picks every data file with a file-scoped delete
-[UC]alter table v3_t execute rewrite_data_files(min_file_size_bytes = 1, delete_ratio_threshold = 0);
-
--- expected: data files 6 9 10, no delete file
-select content, record_count from v3_t$files order by content, record_count;
--- expected: 25 434
-select count(*), sum(id) from v3_t;
-
--- 2. format-version 2: deletes are file-scoped position delete files
->>>>>>> b8a3103639d... [Tool] Add sql-test storage and CLEANUP rules for agents, ls to storage-cli, and convert the remaining cases (#73690)
 create table v2_t(
     id int,
     p int
