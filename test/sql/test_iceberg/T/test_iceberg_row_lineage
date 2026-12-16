@@ -279,3 +279,87 @@ drop database if exists iceberg_rl_compact_${uuid0}.iceberg_rl_compact_db_${uuid
 drop catalog if exists iceberg_rl_compact_${uuid0};
 shell: ${storage_cli} rm -rf ${storage_root}/test_catalog/test_iceberg_row_lineage_compact/${uuid0} >/dev/null || echo "exit 0" >/dev/null
 } END CLEANUP
+<<<<<<< HEAD
+=======
+
+
+-- name: test_iceberg_v3_row_lineage_dml
+-- UPDATE / MERGE INTO must keep each surviving row's _row_id and move only the
+-- changed rows to a newer _last_updated_sequence_number.
+
+shell: ${storage_cli} mkdir ${storage_root}/test_catalog/test_iceberg_row_lineage_dml/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+
+function: create_catalog("iceberg_rl_dml_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_catalog/test_iceberg_row_lineage_dml/${uuid0}"})
+
+create database iceberg_rl_dml_${uuid0}.iceberg_rl_dml_db_${uuid0};
+
+create table iceberg_rl_dml_${uuid0}.iceberg_rl_dml_db_${uuid0}.t_dml (
+    id int,
+    v string
+) properties (
+    "format-version" = "3"
+);
+
+-- Two batches -> two data files, so the DML below touches rows of both files
+insert into iceberg_rl_dml_${uuid0}.iceberg_rl_dml_db_${uuid0}.t_dml values (1, 'a1'), (2, 'a2'), (3, 'a3');
+insert into iceberg_rl_dml_${uuid0}.iceberg_rl_dml_db_${uuid0}.t_dml values (4, 'b1'), (5, 'b2');
+
+select _row_id, _last_updated_sequence_number, id, v from iceberg_rl_dml_${uuid0}.iceberg_rl_dml_db_${uuid0}.t_dml order by _row_id;
+
+-- Save pre-DML lineage
+create table iceberg_rl_dml_${uuid0}.iceberg_rl_dml_db_${uuid0}.t_before (
+    id int,
+    row_id_before bigint,
+    seq_before bigint
+) properties (
+    "format-version" = "3"
+);
+insert into iceberg_rl_dml_${uuid0}.iceberg_rl_dml_db_${uuid0}.t_before
+    select id, _row_id, _last_updated_sequence_number
+    from iceberg_rl_dml_${uuid0}.iceberg_rl_dml_db_${uuid0}.t_dml;
+
+-- Update one row of each file
+update iceberg_rl_dml_${uuid0}.iceberg_rl_dml_db_${uuid0}.t_dml set v = concat(v, '_u') where id in (2, 4);
+
+-- Core check: no row changed its _row_id (expect empty)
+select s.id, s.row_id_before, t._row_id as row_id_after
+    from iceberg_rl_dml_${uuid0}.iceberg_rl_dml_db_${uuid0}.t_before s
+    join iceberg_rl_dml_${uuid0}.iceberg_rl_dml_db_${uuid0}.t_dml t on s.id = t.id
+    where s.row_id_before != t._row_id
+    order by s.id;
+
+-- Exactly the updated rows moved to a newer sequence number
+select s.id, t._last_updated_sequence_number > s.seq_before as seq_advanced
+    from iceberg_rl_dml_${uuid0}.iceberg_rl_dml_db_${uuid0}.t_before s
+    join iceberg_rl_dml_${uuid0}.iceberg_rl_dml_db_${uuid0}.t_dml t on s.id = t.id
+    order by s.id;
+
+select id, v from iceberg_rl_dml_${uuid0}.iceberg_rl_dml_db_${uuid0}.t_dml order by id;
+
+-- MERGE: update a third row, insert a new one
+merge into iceberg_rl_dml_${uuid0}.iceberg_rl_dml_db_${uuid0}.t_dml t
+    using (select 3 as id, 'm3' as v union all select 6, 'm6') s
+    on t.id = s.id
+    when matched then update set v = s.v
+    when not matched then insert values (s.id, s.v);
+
+-- Core check: the surviving rows still keep their _row_id (expect empty)
+select s.id, s.row_id_before, t._row_id as row_id_after
+    from iceberg_rl_dml_${uuid0}.iceberg_rl_dml_db_${uuid0}.t_before s
+    join iceberg_rl_dml_${uuid0}.iceberg_rl_dml_db_${uuid0}.t_dml t on s.id = t.id
+    where s.row_id_before != t._row_id
+    order by s.id;
+
+-- The inserted row got a fresh _row_id: still one distinct _row_id per row
+select count(*) as total_rows, count(distinct _row_id) as unique_row_ids from iceberg_rl_dml_${uuid0}.iceberg_rl_dml_db_${uuid0}.t_dml;
+
+select id, v from iceberg_rl_dml_${uuid0}.iceberg_rl_dml_db_${uuid0}.t_dml order by id;
+
+CLEANUP {
+drop table if exists iceberg_rl_dml_${uuid0}.iceberg_rl_dml_db_${uuid0}.t_before;
+drop table if exists iceberg_rl_dml_${uuid0}.iceberg_rl_dml_db_${uuid0}.t_dml;
+drop database if exists iceberg_rl_dml_${uuid0}.iceberg_rl_dml_db_${uuid0};
+drop catalog if exists iceberg_rl_dml_${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_catalog/test_iceberg_row_lineage_dml/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+} END CLEANUP
+>>>>>>> b8a3103639d... [Tool] Add sql-test storage and CLEANUP rules for agents, ls to storage-cli, and convert the remaining cases (#73690)
