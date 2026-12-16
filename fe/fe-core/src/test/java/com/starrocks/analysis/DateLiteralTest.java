@@ -19,6 +19,8 @@ package com.starrocks.analysis;
 
 import com.starrocks.catalog.Type;
 import com.starrocks.common.AnalysisException;
+import com.starrocks.common.util.DateUtils;
+import com.starrocks.sql.parser.ParsingException;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -106,5 +108,86 @@ public class DateLiteralTest {
             hasException = true;
         }
         Assertions.assertFalse(hasException);
+    }
+
+    @Test
+    public void testCompareLiteralMicro() throws ParsingException {
+        DateLiteral thisEqual = createDateLiteral("2026-10-08 08:30:18.282585", Type.DATETIME);
+        DateLiteral otherEqual = createDateLiteral("2026-10-08 08:30:18.282585", Type.DATETIME);
+        Assertions.assertEquals(0, thisEqual.compareLiteral(otherEqual));
+
+        DateLiteral thisLess = createDateLiteral("2026-10-08 08:30:18.282585", Type.DATETIME);
+        DateLiteral otherLess = createDateLiteral("2026-10-08 08:30:18.282586", Type.DATETIME);
+        Assertions.assertEquals(-1, thisLess.compareLiteral(otherLess));
+
+        DateLiteral thisGreater = createDateLiteral("2026-10-08 08:30:18.282586", Type.DATETIME);
+        DateLiteral otherGreater = createDateLiteral("2026-10-08 08:30:18.282585", Type.DATETIME);
+        Assertions.assertEquals(1, thisGreater.compareLiteral(otherGreater));
+
+        DateLiteral thisLessSec = createDateLiteral("2026-10-08 08:30:17.282585", Type.DATETIME);
+        DateLiteral otherLessSec = createDateLiteral("2026-10-08 08:30:18.282585", Type.DATETIME);
+        Assertions.assertEquals(-1, thisLessSec.compareLiteral(otherLessSec));
+
+        DateLiteral thisGreaterSec = createDateLiteral("2026-10-08 08:30:18.282586", Type.DATETIME);
+        DateLiteral otherGreaterSec = createDateLiteral("2026-10-08 08:30:17.282585", Type.DATETIME);
+        Assertions.assertEquals(1, thisGreaterSec.compareLiteral(otherGreaterSec));
+    }
+
+    @Test
+    public void testCompareLiteralMili() throws ParsingException {
+        DateLiteral thisEqual = createDateLiteral("2026-10-08 08:30:18.000282", Type.DATETIME);
+        DateLiteral otherEqual = createDateLiteral("2026-10-08 08:30:18.000282", Type.DATETIME);
+        Assertions.assertEquals(0, thisEqual.compareLiteral(otherEqual));
+
+        DateLiteral thisLess = createDateLiteral("2026-10-08 08:30:18.000282", Type.DATETIME);
+        DateLiteral otherLess = createDateLiteral("2026-10-08 08:30:18.000283", Type.DATETIME);
+        Assertions.assertEquals(-1, thisLess.compareLiteral(otherLess));
+
+        DateLiteral thisGreater = createDateLiteral("2026-10-08 08:30:18.000283", Type.DATETIME);
+        DateLiteral otherGreater = createDateLiteral("2026-10-08 08:30:18.000282", Type.DATETIME);
+        Assertions.assertEquals(1, thisGreater.compareLiteral(otherGreater));
+    }
+
+    @Test
+    public void testCompareLiteralLongOnly() throws ParsingException {
+        DateLiteral thisEqual = createDateLiteral("2026-10-08 08:30:18", Type.DATETIME);
+        DateLiteral otherEqual = createDateLiteral("2026-10-08 08:30:18", Type.DATETIME);
+        Assertions.assertEquals(0, thisEqual.compareLiteral(otherEqual));
+
+        DateLiteral thisLess = createDateLiteral("2026-10-08 08:30:18", Type.DATETIME);
+        DateLiteral otherLess = createDateLiteral("2026-10-08 08:30:19", Type.DATETIME);
+        Assertions.assertEquals(-1, thisLess.compareLiteral(otherLess));
+
+        DateLiteral thisGreater = createDateLiteral("2026-10-08 08:30:19", Type.DATETIME);
+        DateLiteral otherGreater = createDateLiteral("2026-10-08 08:30:18", Type.DATETIME);
+        Assertions.assertEquals(1, thisGreater.compareLiteral(otherGreater));
+    }
+
+    @Test
+    public void testCompareLiteralNonDate() throws AnalysisException {
+        DateLiteral thisEqual = new DateLiteral(0, 0, 0, 0, 0, 0, 0);
+        LiteralExpr otherEqual = new IntLiteral(0);
+        Assertions.assertEquals(0, thisEqual.compareLiteral(otherEqual));
+
+        DateLiteral thisLess = new DateLiteral(0, 0, 0, 0, 0, 3, 0);
+        LiteralExpr otherLess = new IntLiteral(5);
+        Assertions.assertEquals(-1, thisLess.compareLiteral(otherLess));
+
+        DateLiteral thisGreater = new DateLiteral(0, 0, 0, 0, 0, 10, 0);
+        LiteralExpr otherGreater = new IntLiteral(5);
+        Assertions.assertEquals(1, thisGreater.compareLiteral(otherGreater));
+
+        LiteralExpr otherFloat = new FloatLiteral(0.5, Type.DOUBLE);
+        Assertions.assertEquals(thisEqual.getLongValue(), otherFloat.getLongValue());
+        Assertions.assertNotEquals(thisEqual.getDoubleValue(), otherFloat.getDoubleValue(), 0.0);
+        Assertions.assertEquals(-1, thisEqual.compareLiteral(otherFloat));
+    }
+
+    private DateLiteral createDateLiteral(String value, Type type) throws ParsingException {
+        try {
+            return new DateLiteral(DateUtils.parseStrictDateTime(value), type);
+        } catch (Exception e) {
+            throw new ParsingException("Invalid date literal: " + value, e);
+        }
     }
 }
