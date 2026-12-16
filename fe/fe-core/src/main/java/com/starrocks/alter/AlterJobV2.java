@@ -291,13 +291,22 @@ public abstract class AlterJobV2 implements Writable {
         boolean expired = true;
         try {
             GlobalTransactionMgr txnMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+            // Throws once the database is erased, which removes its transaction manager
+            // (LocalMetastore#onEraseDatabase): no transaction can be bound to the history schema after that, not
+            // even an explicit one that belongs to no database yet, which the check below would still wait for.
+            // A dropped database keeps its manager until it is erased, as it may still be recovered, and is checked
+            // like a live one.
+            txnMgr.getDatabaseTransactionMgr(dbId);
             // isPreviousTransactionsFinished scans only DatabaseTransactionMgr.idToRunningTransactionState.
             // A multi-statement Stream Load is missing from it while its first sub-task runs, yet that
             // sub-task's sink is already bound to a schema id -- releasing the payload here would strand its
             // publish exactly like StarRocksTest#12167. Hold the snapshot until it is registered too.
-            expired = txnMgr.isPreviousTransactionsFinished(historySchema.getHistoryTxnIdThreshold(), dbId,
-                            Lists.newArrayList(tableId))
-                    && !txnMgr.hasRunningExplicitTransactionBefore(historySchema.getHistoryTxnIdThreshold(), dbId);
+            // The explicit transactions are checked first: one that is gone from them has ended its statements
+            // and its table list is complete, so the second scan still sees it while it is COMMITTED. The other
+            // order misses a transaction that attaches the table after the first scan and COMMITs before the second.
+            expired = !txnMgr.hasRunningExplicitTransactionBefore(historySchema.getHistoryTxnIdThreshold(), dbId)
+                    && txnMgr.isPreviousTransactionsFinished(historySchema.getHistoryTxnIdThreshold(), dbId,
+                            Lists.newArrayList(tableId));
         } catch (Exception e) {
             // As isPreviousTransactionsFinished said, exception happens only when db does not exist,
             // so could clean the history schema safely
