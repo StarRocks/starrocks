@@ -17,7 +17,9 @@
 #include <fmt/format.h>
 
 #include <boost/algorithm/string/predicate.hpp>
+#include <iterator>
 
+#include "base/testutil/sync_point.h"
 #include "column/chunk.h"
 #include "column/column_helper.h"
 #include "column/fixed_length_column.h"
@@ -38,6 +40,11 @@ FlexibleRowMerger::FlexibleRowMerger(int64_t txn_id, const Schema& schema, int c
     DCHECK_GE(_cset_column, static_cast<int>(_num_key_fields));
     DCHECK_LT(_cset_column, static_cast<int>(_field_names.size()));
     DCHECK(_op_column < 0 || _op_column < static_cast<int>(_field_names.size()));
+    for (auto field : schema.sort_key_idxes()) {
+        if (field >= _num_key_fields) {
+            _sort_key_value_fields.push_back(field);
+        }
+    }
 }
 
 std::vector<std::vector<uint32_t>> FlexibleRowMerger::column_sets() const {
@@ -73,21 +80,27 @@ StatusOr<ColumnSetId> FlexibleRowMerger::_intern(const Members& members) {
 
 Status FlexibleRowMerger::_refresh_load_sets(size_t min_size) {
     // The dictionary is interned by the load's json scanner and, when this writer runs on another node,
-    // shipped here with the chunks that use it (LakeTabletsChannel::add_chunk).
+    // shipped here with the chunks that use it (LakeTabletsChannel::add_chunk). It only grows and a set id is a
+    // position in it, so only the sets past the ones this writer holds are copied: the write path comes here for
+    // every chunk with a new set, and copying the whole dictionary each time would hold its lock for longer and
+    // longer.
     auto dict = FlexiblePartialUpdateRegistry::instance()->get(_txn_id);
-    auto sets = dict != nullptr ? dict->snapshot() : std::vector<std::vector<std::string>>();
-    if (sets.size() < min_size) {
+    auto new_sets = dict != nullptr ? dict->snapshot(_load_sets.size()) : std::vector<std::vector<std::string>>();
+    TEST_SYNC_POINT_CALLBACK("FlexibleRowMerger::_refresh_load_sets:new_sets", &new_sets);
+    if (_load_sets.size() + new_sets.size() < min_size) {
         return Status::InternalError(
                 fmt::format("flexible partial update: set-id {} of txn {} is not in the column-set dictionary on "
                             "this node",
                             min_size - 1, _txn_id));
     }
-    _load_sets = std::move(sets);
+    _load_sets.insert(_load_sets.end(), std::make_move_iterator(new_sets.begin()),
+                      std::make_move_iterator(new_sets.end()));
     _local_of_load.resize(_load_sets.size(), kUnresolved);
     return Status::OK();
 }
 
-StatusOr<ColumnSetId> FlexibleRowMerger::_resolve(size_t load_id) {
+FlexibleRowMerger::Members FlexibleRowMerger::_members_of_load_set(size_t load_id) const {
+    TEST_SYNC_POINT("FlexibleRowMerger::_members_of_load_set");
     Members members(_field_names.size(), 0);
     for (const auto& name : _load_sets[load_id]) {
         // The dictionary holds the names of the destination slots the load writes, i.e. the columns' FE
@@ -113,7 +126,35 @@ StatusOr<ColumnSetId> FlexibleRowMerger::_resolve(size_t load_id) {
             members[field] = 1;
         }
     }
-    return _intern(members);
+    return members;
+}
+
+StatusOr<ColumnSetId> FlexibleRowMerger::_resolve(size_t load_id) {
+    return _intern(_members_of_load_set(load_id));
+}
+
+StatusOr<int> FlexibleRowMerger::first_omitted_sort_key_column(int16_t load_set_id) {
+    if (UNLIKELY(load_set_id < 0)) {
+        return Status::InternalError(fmt::format("flexible partial update: invalid set-id {}", load_set_id));
+    }
+    const auto load_id = static_cast<size_t>(load_set_id);
+    std::lock_guard<std::mutex> l(_mu);
+    if (UNLIKELY(load_id >= _load_sets.size())) {
+        RETURN_IF_ERROR(_refresh_load_sets(load_id + 1));
+    }
+    // A row checked here goes into the memtable next or fails the load, so its set can enter this writer's
+    // dictionary now: merge() then finds the set resolved instead of decoding it again.
+    if (_local_of_load[load_id] == kUnresolved) {
+        ASSIGN_OR_RETURN(auto local_id, _resolve(load_id));
+        _local_of_load[load_id] = local_id;
+    }
+    const Members& members = _sets[_local_of_load[load_id]];
+    for (auto field : _sort_key_value_fields) {
+        if (!members[field]) {
+            return static_cast<int>(field);
+        }
+    }
+    return -1;
 }
 
 Status FlexibleRowMerger::_to_local_ids(const int16_t* ids, size_t n, std::vector<ColumnSetId>* local_ids) {
