@@ -30,6 +30,7 @@ import com.starrocks.catalog.Type;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.util.DebugUtil;
+import com.starrocks.common.util.SqlUtils;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.OriginStatement;
@@ -206,10 +207,11 @@ public class FullStatisticsCollectJob extends StatisticsCollectJob {
                 continue;
             }
             String partitionName = StringEscapeUtils.escapeSql(partition.getName());
+            String storedColumnName = StatisticUtils.toStoredColumnName(data.getColumnName());
 
             params.add(String.valueOf(table.getId()));
             params.add(String.valueOf(data.getPartitionId()));
-            params.add("'" + StringEscapeUtils.escapeSql(data.getColumnName()) + "'");
+            params.add("'" + SqlUtils.escapeSqlString(storedColumnName) + "'");
             params.add(String.valueOf(db.getId()));
             params.add("'" + tableName + "'");
             params.add("'" + partitionName + "'");
@@ -224,184 +226,5 @@ public class FullStatisticsCollectJob extends StatisticsCollectJob {
             // int
             row.add(new IntLiteral(table.getId(), Type.BIGINT)); // table id, 8 byte
             row.add(new IntLiteral(data.getPartitionId(), Type.BIGINT)); // partition id, 8 byte
-            row.add(new StringLiteral(data.getColumnName())); // column name, 20 byte
+            row.add(new StringLiteral(storedColumnName)); // column name, 20 byte
             row.add(new IntLiteral(db.getId(), Type.BIGINT)); // db id, 8 byte
-            row.add(new StringLiteral(tableName)); // table name, 50 byte
-            row.add(new StringLiteral(partitionName)); // partition name, 10 byte
-            row.add(new IntLiteral(data.getRowCount(), Type.BIGINT)); // row count, 8 byte
-            row.add(new IntLiteral((long) data.getDataSize(), Type.BIGINT)); // data size, 8 byte
-            row.add(hllDeserialize(data.getHll())); // hll, 32 kB
-            row.add(new IntLiteral(data.getNullCount(), Type.BIGINT)); // null count, 8 byte
-            row.add(new StringLiteral(data.getMax())); // max, 200 byte
-            row.add(new StringLiteral(data.getMin())); // min, 200 byte
-            row.add(nowFn()); // update time, 8 byte
-            row.add(new IntLiteral(data.getCollectionSize() <= 0 ? -1 : data.getCollectionSize())); // collection size, 8 byte
-
-            rowsBuffer.add(row);
-            sqlBuffer.add("(" + String.join(", ", params) + ")");
-        }
-        flushInsertStatisticsData(context, false);
-    }
-
-    private void flushInsertStatisticsData(ConnectContext context, boolean force) throws Exception {
-        // hll serialize to hex, about 32kb
-        long bufferSize = 33L * 1024 * rowsBuffer.size();
-        if (bufferSize < Config.statistic_full_collect_buffer && !force) {
-            return;
-        }
-        if (rowsBuffer.isEmpty()) {
-            return;
-        }
-
-        int count = 0;
-        int maxRetryTimes = 5;
-        StatementBase insertStmt = createInsertStmt();
-        do {
-            LOG.debug("statistics insert sql size:" + rowsBuffer.size());
-            StmtExecutor executor = StmtExecutor.newInternalExecutor(context, insertStmt);
-            context.setExecutor(executor);
-            context.setQueryId(UUIDUtil.genUUID());
-            context.setStartTime();
-            executor.execute();
-
-            if (context.getState().getStateType() == QueryState.MysqlStateType.ERR) {
-                LOG.warn("Statistics collect fail | {} | Error Message [{}]", DebugUtil.printId(context.getQueryId()),
-                        context.getState().getErrorMessage());
-                if (StringUtils.contains(context.getState().getErrorMessage(), "Too many versions")) {
-                    Thread.sleep(Config.statistic_collect_too_many_version_sleep);
-                    count++;
-                } else {
-                    throw new DdlException(context.getState().getErrorMessage());
-                }
-            } else {
-                sqlBuffer.clear();
-                rowsBuffer.clear();
-                return;
-            }
-        } while (count < maxRetryTimes);
-
-        throw new DdlException(context.getState().getErrorMessage());
-    }
-
-    private StatementBase createInsertStmt() {
-        List<String> targetColumnNames = StatisticUtils.buildStatsColumnDef(FULL_STATISTICS_TABLE_NAME).stream()
-                .map(ColumnDef::getName)
-                .collect(Collectors.toList());
-
-        String sql = "INSERT INTO _statistics_.column_statistics(" + String.join(", ", targetColumnNames) +
-                ") values " + String.join(", ", sqlBuffer) + ";";
-        QueryStatement qs = new QueryStatement(new ValuesRelation(rowsBuffer, targetColumnNames));
-        InsertStmt insert = new InsertStmt(new TableName("_statistics_", "column_statistics"), qs);
-        insert.setTargetColumnNames(targetColumnNames);
-        insert.setOrigStmt(new OriginStatement(sql, 0));
-        return insert;
-    }
-
-    /*
-     * Split tasks at the partition and column levels,
-     * and the number of rows to scan is the number of rows in the partition
-     * where the column is located.
-     * The number of rows is accumulated in turn until the maximum number of rows is accumulated.
-     * Use UNION ALL connection between multiple tasks and collect them in one query
-     */
-    protected List<List<String>> buildCollectSQLList(int parallelism) {
-        List<String> totalQuerySQL = new ArrayList<>();
-        for (Long partitionId : partitionIdList) {
-            Partition partition = table.getPartition(partitionId);
-            if (partition == null) {
-                // statistics job doesn't lock DB, partition may be dropped, skip it
-                continue;
-            }
-            for (int i = 0; i < columnNames.size(); i++) {
-                totalQuerySQL.add(buildBatchCollectFullStatisticSQL(table, partition, columnNames.get(i),
-                        columnTypes.get(i)));
-            }
-        }
-
-        return Lists.partition(totalQuerySQL, parallelism);
-    }
-
-    private String buildBatchCollectFullStatisticSQL(Table table, Partition partition, String columnName,
-                                                     Type columnType) {
-        StringBuilder builder = new StringBuilder();
-        VelocityContext context = new VelocityContext();
-
-        String columnNameStr = StringEscapeUtils.escapeSql(columnName);
-        String quoteColumnName = StatisticUtils.quoting(table, columnName);
-        String quoteColumnKey = "`column_key`";
-
-        context.put("version", StatsConstants.STATISTIC_BATCH_VERSION_V5);
-        context.put("partitionId", partition.getId());
-        context.put("columnNameStr", columnNameStr);
-        context.put("dataSize", fullAnalyzeGetDataSize(quoteColumnKey, columnType));
-        context.put("partitionName", partition.getName());
-        context.put("dbName", db.getOriginName());
-        context.put("tableName", table.getName());
-        context.put("quoteColumnName", quoteColumnName);
-
-        if (!columnType.canStatistic()) {
-            context.put("hllFunction", "hex(hll_serialize(hll_empty()))");
-            context.put("countNullFunction", "0");
-            context.put("maxFunction", "''");
-            context.put("minFunction", "''");
-            context.put("collectionSizeFunction", "-1");
-        } else if (columnType.isCollectionType()) {
-            String collectionSizeFunction = "IFNULL(AVG(" + (columnType.isArrayType() ? "ARRAY_LENGTH" : "MAP_SIZE") +
-                    "(" + quoteColumnKey + ")), -1) ";
-            long elementTypeSize = columnType.isArrayType() ? ((ArrayType) columnType).getItemType().getTypeSize() :
-                    ((MapType) columnType).getKeyType().getTypeSize() + ((MapType) columnType).getValueType().getTypeSize();
-            String dataSizeFunction =
-                    "COUNT(*) * " + elementTypeSize + " * GREATEST(0, " + collectionSizeFunction.trim() + ")";
-            context.put("hllFunction", "'00'");
-            context.put("countNullFunction", "0");
-            context.put("maxFunction", "''");
-            context.put("minFunction", "''");
-            context.put("collectionSizeFunction", collectionSizeFunction);
-            context.put("dataSize", dataSizeFunction);
-        } else {
-            context.put("hllFunction", "hex(hll_serialize(IFNULL(hll_raw(" + quoteColumnKey + "), hll_empty())))");
-            context.put("countNullFunction", "COUNT(1) - COUNT(" + quoteColumnKey + ")");
-            context.put("maxFunction", getMinMaxFunction(columnType, quoteColumnKey, true));
-            context.put("minFunction", getMinMaxFunction(columnType, quoteColumnKey, false));
-            context.put("collectionSizeFunction", "-1");
-        }
-
-        builder.append(build(context, BATCH_FULL_STATISTIC_TEMPLATE));
-        return builder.toString();
-    }
-
-    public static List<String> buildOverwritePartitionSQL(long tableId, long sourcePartitionId,
-                                                          long targetPartitionId) {
-        List<String> result = Lists.newArrayList();
-
-        VelocityContext context = new VelocityContext();
-        context.put("tableId", tableId);
-        context.put("targetPartitionId", targetPartitionId);
-        context.put("sourcePartitionId", sourcePartitionId);
-        {
-            StringWriter sw = new StringWriter();
-            DEFAULT_VELOCITY_ENGINE.evaluate(context, sw, "", OVERWRITE_PARTITION_TEMPLATE);
-            result.add(sw.toString());
-        }
-        return result;
-    }
-
-    @Override
-    public String toString() {
-        final StringBuilder sb = new StringBuilder("FullStatisticsCollectJob{");
-        sb.append("type=").append(analyzeType);
-        sb.append(", scheduleType=").append(scheduleType);
-        sb.append(", db=").append(db);
-        sb.append(", table=").append(table);
-        sb.append(", partitionIdList=").append(partitionIdList);
-        sb.append(", columnNames=").append(columnNames);
-        sb.append(", properties=").append(properties);
-        sb.append('}');
-        return sb.toString();
-    }
-
-    @Override
-    public String getName() {
-        return "Full";
-    }
-}
