@@ -287,7 +287,7 @@ public class HybridScanStatsPolicyTest {
         FakeSources sources = new FakeSources(metadata(true));
         ScanStatsResult result = estimate(request(true), sources);
         assertEquals(5000, result.scanStatistics().getOutputRowCount(), 0.001);
-        assertEquals(Statistics.StatsSource.TABLE_METADATA, result.scanStatistics().getStatsSource());
+        assertEquals(Statistics.StatsSource.TABLE_METADATA_WITH_ANALYZE, result.scanStatistics().getStatsSource());
         assertEquals(10, result.scanStatistics().getColumnStatistic(C1).getDistinctValuesCount(), 0.001);
     }
 
@@ -297,7 +297,7 @@ public class HybridScanStatsPolicyTest {
         FakeSources sources = new FakeSources(metadata(false));
         ScanStatsResult result = estimate(request(true), sources);
         assertEquals(5000, result.scanStatistics().getOutputRowCount(), 0.001);
-        assertEquals(Statistics.StatsSource.TABLE_METADATA, result.scanStatistics().getStatsSource());
+        assertEquals(Statistics.StatsSource.TABLE_METADATA_WITH_ANALYZE, result.scanStatistics().getStatsSource());
         assertEquals(10, result.scanStatistics().getColumnStatistic(C1).getDistinctValuesCount(), 0.001);
         // with one, whole manifests cannot tell the partitions apart: the ANALYZE rows estimate it
         ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(1));
@@ -367,7 +367,7 @@ public class HybridScanStatsPolicyTest {
         sources.partitionPlan = plan;
         result = estimate(request(true, tsGe, false), sources);
         assertEquals(5000, result.scanStatistics().getOutputRowCount(), 0.001);
-        assertEquals(Statistics.StatsSource.TABLE_METADATA, result.scanStatistics().getStatsSource());
+        assertEquals(Statistics.StatsSource.TABLE_METADATA_WITH_ANALYZE, result.scanStatistics().getStatsSource());
         assertEquals(1, calls[0]);
 
         // a count that is exact anyway stands either way

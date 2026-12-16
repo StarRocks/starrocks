@@ -54,7 +54,7 @@ public final class ScanStatsCombiner {
         });
         return Statistics.builder().addColumnStatistics(combined)
                 .setOutputRowCount(metadata.getOutputRowCount())
-                .setStatsSource(Statistics.StatsSource.TABLE_METADATA)
+                .setStatsSource(Statistics.StatsSource.TABLE_METADATA_WITH_ANALYZE)
                 .setAppliedConjuncts(metadata.getAppliedConjuncts())
                 .setEstimatedConjuncts(metadata.getEstimatedConjuncts()).build();
     }
@@ -108,7 +108,7 @@ public final class ScanStatsCombiner {
             merged.setDistinctValuesCount(Math.max(1, Math.min(fromAnalyze.getDistinctValuesCount(), rows)));
             builder.addColumnStatistic(entry.getKey(), merged.build());
         }
-        return builder.setStatsSource(Statistics.StatsSource.TABLE_METADATA).build();
+        return builder.setStatsSource(Statistics.StatsSource.TABLE_METADATA_WITH_ANALYZE).build();
     }
 
     /**
