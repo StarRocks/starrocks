@@ -147,7 +147,7 @@ ColumnReader::~ColumnReader() {
 
 Status ColumnReader::_init(ColumnMetaPB* meta, const TabletColumn* column) {
     _column_type = static_cast<LogicalType>(meta->type());
-    if (_column_type == TYPE_GEOGRAPHY || _column_type == TYPE_GEOMETRY) {
+    if (is_geo_type(_column_type)) {
         const auto* descriptor = column == nullptr ? nullptr : column->geo_descriptor();
         if (descriptor == nullptr) {
             return Status::InvalidArgument("Missing GEO descriptor in the storage schema");
