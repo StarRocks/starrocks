@@ -1,0 +1,87 @@
+-- name: test_grouping_sets_union_all_having
+DROP TABLE IF EXISTS t_gs_having;
+-- result:
+-- !result
+CREATE TABLE t_gs_having (a INT, b INT, c INT)
+DUPLICATE KEY(a) DISTRIBUTED BY HASH(a) BUCKETS 3 PROPERTIES('replication_num'='1');
+-- result:
+-- !result
+INSERT INTO t_gs_having VALUES (1, 1, 10), (1, 2, 20), (2, 2, 30), (2, 3, 40), (3, NULL, 50), (NULL, 1, 60);
+-- result:
+-- !result
+set enable_rewrite_groupingsets_to_union_all=true;
+-- result:
+-- !result
+SELECT a, b, count(*), sum(c) FROM t_gs_having GROUP BY ROLLUP(a, b) HAVING b > 1 ORDER BY 1, 2, 3, 4;
+-- result:
+1	2	1	20
+2	2	1	30
+2	3	1	40
+-- !result
+SELECT a, b, count(*), sum(c) FROM t_gs_having GROUP BY ROLLUP(a, b) HAVING b IS NULL ORDER BY 1, 2, 3, 4;
+-- result:
+None	None	1	60
+None	None	6	210
+1	None	2	30
+2	None	2	70
+3	None	1	50
+3	None	1	50
+-- !result
+SELECT a, b, count(*), sum(c) FROM t_gs_having GROUP BY CUBE(a, b) HAVING a = 2 AND sum(c) > 30 ORDER BY 1, 2, 3, 4;
+-- result:
+2	None	2	70
+2	3	1	40
+-- !result
+SELECT a, b, sum(c) FROM t_gs_having GROUP BY GROUPING SETS((a), (b), ()) HAVING a IS NOT NULL OR b = 2 ORDER BY 1, 2, 3;
+-- result:
+None	2	50
+1	None	30
+2	None	70
+3	None	50
+-- !result
+SELECT * FROM (SELECT a, b, grouping(b) g, sum(c) s FROM t_gs_having GROUP BY ROLLUP(a, b)) t WHERE g = 1 ORDER BY 1, 2, 3, 4;
+-- result:
+None	None	1	60
+None	None	1	210
+1	None	1	30
+2	None	1	70
+3	None	1	50
+-- !result
+set enable_rewrite_groupingsets_to_union_all=false;
+-- result:
+-- !result
+SELECT a, b, count(*), sum(c) FROM t_gs_having GROUP BY ROLLUP(a, b) HAVING b > 1 ORDER BY 1, 2, 3, 4;
+-- result:
+1	2	1	20
+2	2	1	30
+2	3	1	40
+-- !result
+SELECT a, b, count(*), sum(c) FROM t_gs_having GROUP BY ROLLUP(a, b) HAVING b IS NULL ORDER BY 1, 2, 3, 4;
+-- result:
+None	None	1	60
+None	None	6	210
+1	None	2	30
+2	None	2	70
+3	None	1	50
+3	None	1	50
+-- !result
+SELECT a, b, count(*), sum(c) FROM t_gs_having GROUP BY CUBE(a, b) HAVING a = 2 AND sum(c) > 30 ORDER BY 1, 2, 3, 4;
+-- result:
+2	None	2	70
+2	3	1	40
+-- !result
+SELECT a, b, sum(c) FROM t_gs_having GROUP BY GROUPING SETS((a), (b), ()) HAVING a IS NOT NULL OR b = 2 ORDER BY 1, 2, 3;
+-- result:
+None	2	50
+1	None	30
+2	None	70
+3	None	50
+-- !result
+SELECT * FROM (SELECT a, b, grouping(b) g, sum(c) s FROM t_gs_having GROUP BY ROLLUP(a, b)) t WHERE g = 1 ORDER BY 1, 2, 3, 4;
+-- result:
+None	None	1	60
+None	None	1	210
+1	None	1	30
+2	None	1	70
+3	None	1	50
+-- !result
