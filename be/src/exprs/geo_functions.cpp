@@ -2145,7 +2145,7 @@ StatusOr<ColumnPtr> GeoFunctions::st_geometry_intersects(FunctionContext* contex
 Status GeoFunctions::native_geo_unary_prepare(FunctionContext* context, FunctionContext::FunctionStateScope scope) {
     if (scope != FunctionContext::FRAGMENT_LOCAL || !context->is_constant_column(0)) return Status::OK();
     const auto* argument_type = context->get_arg_type(0);
-    if (argument_type == nullptr || (argument_type->type != TYPE_GEOGRAPHY && argument_type->type != TYPE_GEOMETRY)) {
+    if (argument_type == nullptr || !is_geo_type(argument_type->type)) {
         return Status::InvalidArgument("Native GEO unary function requires GEOGRAPHY or GEOMETRY");
     }
     auto state = std::make_unique<NativeGeoUnaryState>();
