@@ -49,7 +49,8 @@ public class StringLiteral extends LiteralExpr {
      */
     public StringLiteral(String value, Type type) {
         this(value, NodePosition.ZERO);
-        Preconditions.checkArgument(type.isStringType(), "not a string type: %s", type);
+        Preconditions.checkArgument(type != null && (type.isChar() || type.isVarchar()),
+                "not a CHAR or VARCHAR type: %s", type);
         this.type = type;
     }
 

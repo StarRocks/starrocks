@@ -33,6 +33,7 @@ import com.starrocks.type.CharType;
 import com.starrocks.type.DateType;
 import com.starrocks.type.DecimalType;
 import com.starrocks.type.FloatType;
+import com.starrocks.type.HLLType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.NullType;
 import com.starrocks.type.PrimitiveType;
@@ -177,6 +178,8 @@ public class LiteralExprTest {
         Assertions.assertEquals(varchar10, new StringLiteral("ab", varchar10).getType());
         Assertions.assertEquals(VarcharType.VARCHAR, new StringLiteral("ab").getType());
         Assertions.assertThrows(IllegalArgumentException.class, () -> new StringLiteral("1", IntegerType.INT));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new StringLiteral("x", HLLType.HLL));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new StringLiteral("x", null));
     }
 
 }
