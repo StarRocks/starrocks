@@ -309,6 +309,17 @@ private:
     //   If ALL `WHEN` is null, return NULL
     //   If `CASE` equals `WHEN`, return `THEN`
     //   If `CASE` can't match ANY `WHEN`, return NULL
+    // An ARRAY / MAP / STRUCT value matches a WHEN the way v = w is true, as in CASE WHEN v = w: a NULL element
+    // makes the comparison NULL, which does not match, so the result does not depend on how many WHENs there
+    // are (a single WHEN is planned as if(v = w, ...)). Other row-wise types keep the null-safe comparison.
+    static bool _when_matches(const Column& when_column, const Column& case_data, size_t row) {
+        if constexpr (lt_is_collection<WhenType>) {
+            return when_column.equals(row, case_data, row, false) == Column::EQUALS_TRUE;
+        } else {
+            return when_column.equals(row, case_data, row);
+        }
+    }
+
     StatusOr<ColumnPtr> evaluate_case(ExprContext* context, Chunk* chunk) {
         ColumnPtr else_column = nullptr;
         if (!_has_else_expr) {
@@ -381,7 +392,7 @@ private:
             for (auto row = 0; row < size; ++row) {
                 int i = 0;
                 while ((i < when_num) && ((case_nulls != nullptr && case_nulls->immutable_data()[row]) ||
-                                          !when_columns[i]->equals(row, *case_data, row))) {
+                                          !_when_matches(*when_columns[i], *case_data, row))) {
                     ++i;
                 }
                 if (then_columns[i]->is_null(row)) {
@@ -882,7 +893,10 @@ private:
 
 Expr* VectorizedCaseExprFactory::from_thrift(const starrocks::TExprNode& node) {
     LogicalType resultType = TypeDescriptor::from_thrift(node.type).type;
-    LogicalType whenType = thrift_to_type(node.child_type);
+    // child_type has no value for an ARRAY / MAP / STRUCT case value, whose type comes in child_type_desc.
+    // An FE that does not send child_type_desc leaves child_type INVALID_TYPE, which is rejected below.
+    LogicalType whenType = node.__isset.child_type_desc ? TypeDescriptor::from_thrift(node.child_type_desc).type
+                                                        : thrift_to_type(node.child_type);
 
     if (resultType == TYPE_NULL) {
         resultType = TYPE_BOOLEAN;
