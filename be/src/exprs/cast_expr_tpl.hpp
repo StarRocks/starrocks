@@ -1369,12 +1369,28 @@ public:
                         RETURN_IF(!l->getType()->isFloatingPointTy(),
                                   Status::JitCompileError("Check overflow failed, data type is not float point"));
 
-                        auto* max = llvm::ConstantFP::get(l->getType(),
-                                                          static_cast<double>(std::numeric_limits<ToCppType>::max()));
-                        auto* min = llvm::ConstantFP::get(
-                                l->getType(), static_cast<double>(std::numeric_limits<ToCppType>::lowest()));
-                        max_overflow = b.CreateFCmpOGT(l, max);
-                        min_overflow = b.CreateFCmpOLT(l, min);
+                        if constexpr (std::is_integral_v<ToCppType>) {
+                            // The bounds of check_signed_number_overflow, which the interpreted cast uses: the integer
+                            // max 2^n - 1 rounds up to 2^n in floating point, so "value > max" let 2^n through and the
+                            // conversion wrapped (CAST(CAST(BIGINT_MAX AS DOUBLE) AS BIGINT) gave INT64_MIN). The
+                            // value must lie in [lowest, 2^n); the ordered comparisons also put NaN out of range.
+                            auto* lower = llvm::ConstantFP::get(
+                                    l->getType(),
+                                    static_cast<double>(floating_to_integral_lower_bound<FromCppType, ToCppType>));
+                            auto* upper = llvm::ConstantFP::get(
+                                    l->getType(),
+                                    static_cast<double>(floating_to_integral_upper_bound<FromCppType, ToCppType>));
+                            auto* in_range = b.CreateAnd(b.CreateFCmpOGE(l, lower), b.CreateFCmpOLT(l, upper));
+                            max_overflow = b.CreateNot(in_range);
+                            min_overflow = b.getFalse();
+                        } else {
+                            auto* max = llvm::ConstantFP::get(
+                                    l->getType(), static_cast<double>(std::numeric_limits<ToCppType>::max()));
+                            auto* min = llvm::ConstantFP::get(
+                                    l->getType(), static_cast<double>(std::numeric_limits<ToCppType>::lowest()));
+                            max_overflow = b.CreateFCmpOGT(l, max);
+                            min_overflow = b.CreateFCmpOLT(l, min);
+                        }
                     }
 
                     auto* is_overflow = b.CreateOr(max_overflow, min_overflow);
