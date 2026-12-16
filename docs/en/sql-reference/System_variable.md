@@ -1734,7 +1734,7 @@ Used for MySQL client compatibility. No practical usage.
 
 ### one_tablet_opt_max_tablet_rows
 
-* **Description**: Controls the single-tablet optimization by tablet size. When a query is pruned to a single tablet, StarRocks can run the aggregation in a single phase and gather the result on a single node, skipping the shuffle. This is efficient for a small tablet, but will serialize the whole query on one node when the tablet is large. If the row count of the selected single tablet exceeds this threshold, the optimization is disabled and a normal distributed (shuffled) plan is used instead. Set it to `-1` to disable this gate and always apply the single-tablet optimization regardless of tablet size.
+* **Description**: When a query scans one tablet, StarRocks can run a single aggregation phase and return results without a shuffle. If the tablet exceeds this row limit, StarRocks normally uses a distributed plan. For a range-distributed table, the optimization can still apply when the first range key column is also the first sort key column. The histogram on that column must indicate that the estimated row count for the selected range is at most 1,048,576 and does not exceed this limit. Without a usable histogram, StarRocks uses the tablet row count. Set this variable to `-1` to disable the size check.
 * **Default**: 10000000
 * **Data type**: Long
 * **Introduced in**: v4.2
