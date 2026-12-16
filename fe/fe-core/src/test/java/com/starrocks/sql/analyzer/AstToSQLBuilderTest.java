@@ -543,4 +543,20 @@ public class AstToSQLBuilderTest {
                         "AS SELECT `v1`\nFROM `t0`",
                 AstToSQLBuilder.toSQL(stmt));
     }
+
+    @Test
+    public void testNestedJoinInRightOperandKeepsItsParentheses() {
+        String nested = deparseAnalyzed("select t0.v1 from t0 join (t1 join t2 on t1.v4 = t2.v7) on t0.v1 = t1.v4");
+        Assertions.assertTrue(nested.contains("INNER JOIN (`test`.`t1` INNER JOIN `test`.`t2`"), nested);
+        assertReanalyzable("select t0.v1 from t0 join (t1 join t2 on t1.v4 = t2.v7) on t0.v1 = t1.v4");
+        assertReanalyzable("select t0.v1 from t0 left join (t1 join t2 on t1.v4 = t2.v7) on t0.v1 = t1.v4");
+
+        // The left operand stays flat: joins are left-associative, and existing plan tests expect it.
+        String left = deparseAnalyzed("select t0.v1 from (t0 join t1 on t0.v1 = t1.v4) join t2 on t0.v1 = t2.v7");
+        Assertions.assertFalse(left.contains("FROM ("), left);
+        Assertions.assertEquals(left, deparseAnalyzed(left));
+
+        String chain = deparseAnalyzed("select t0.v1 from t0 join t1 on t0.v1 = t1.v4 join t2 on t1.v4 = t2.v7");
+        Assertions.assertFalse(chain.contains("JOIN ("), chain);
+    }
 }

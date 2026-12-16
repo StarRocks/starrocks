@@ -709,7 +709,7 @@ public class AST2StringVisitor implements AstVisitorExtendInterface<String, Void
         if (relation.isLateral()) {
             sqlBuilder.append("LATERAL ");
         }
-        sqlBuilder.append(visit(relation.getRight())).append(" ");
+        sqlBuilder.append(printRightOperand(relation.getRight())).append(" ");
 
         // Prioritize USING clause over ON predicate
         // Even if onPredicate is set (by analyzeJoinUsing), output USING clause if it exists
@@ -723,6 +723,14 @@ public class AST2StringVisitor implements AstVisitorExtendInterface<String, Void
             sqlBuilder.append("ON ").append(visit(relation.getOnPredicate()));
         }
         return sqlBuilder.toString();
+    }
+
+    // Only the right side needs parentheses: joins are left-associative, so a flat left side parses back the same.
+    private String printRightOperand(Relation right) {
+        if (right instanceof JoinRelation) {
+            return "(" + visit(right) + ")";
+        }
+        return visit(right);
     }
 
     @Override
