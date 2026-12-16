@@ -145,7 +145,7 @@ class DistinctAggregateValidatorTest {
         CallOperator windowCall = call(FunctionSet.ARRAY_AGG, true, false);
         ColumnRefOperator output = new ColumnRefOperator(20, windowCall.getType(), "window", true);
         PhysicalWindowOperator window = new PhysicalWindowOperator(Map.of(output, windowCall), List.of(), List.of(),
-                null, List.of(), false, false, null, List.of(), false, false, -1, null, null);
+                null, List.of(), false, false, false, -1, null, null);
         OptExpression child = aggregate(call(FunctionSet.SUM, false, true));
         OptExpression root = OptExpression.create(window, aggregate(call(FunctionSet.COUNT, false, false), child));
         assertThrows(StarRocksPlannerException.class, () -> validate(root));

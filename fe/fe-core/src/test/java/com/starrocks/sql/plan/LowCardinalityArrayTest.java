@@ -37,9 +37,9 @@ import java.util.stream.IntStream;
 public class LowCardinalityArrayTest extends PlanTestBase {
 
     @Test
-    public void testDistinctLoweringAfterDictionaryEncoding() throws Exception {
+    public void testDistinctArrayLoweringKeepsStringInput() throws Exception {
         String sql = "select /*+set_var(new_planner_agg_stage=1) */ array_agg(distinct S_COMMENT) from supplier_nullable";
-        assertContains(getFragmentPlan(sql), "Decode");
+        assertContains(getFragmentPlan(sql), "array_agg_distinct");
         List<PhysicalHashAggregateOperator> aggregates = new ArrayList<>();
         Utils.extractOperator(getExecPlan(sql).getPhysicalPlan(), aggregates,
                 op -> op instanceof PhysicalHashAggregateOperator);
@@ -48,8 +48,8 @@ public class LowCardinalityArrayTest extends PlanTestBase {
         Assertions.assertFalse(distinctArrays.isEmpty());
         distinctArrays.forEach(call -> {
             Assertions.assertFalse(call.isDistinct());
-            Assertions.assertTrue(call.getChild(0).getType().isInt());
-            Assertions.assertTrue(call.getFunction().getArgs()[0].isInt());
+            Assertions.assertTrue(call.getChild(0).getType().isStringType());
+            Assertions.assertTrue(call.getFunction().getArgs()[0].isStringType());
             Assertions.assertEquals(call.getFunction().getReturnType(), call.getType());
         });
     }
