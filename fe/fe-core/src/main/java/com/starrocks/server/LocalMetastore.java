@@ -1570,22 +1570,6 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
             return;
         }
 
-<<<<<<< HEAD
-        // check committed txns
-        for (String partitionName : existPartitions) {
-            if (!isTempPartition) {
-                Partition partition = olapTable.getPartition(partitionName);
-                if (!clause.isForceDrop()) {
-                    if (partition != null) {
-                        if (stateMgr.getGlobalTransactionMgr()
-                                .existCommittedTxns(db.getId(), olapTable.getId(), partition.getId())) {
-                            throw new DdlException(
-                                    "There are still some transactions in the COMMITTED state waiting to be completed." +
-                                            " The partition [" + partitionName +
-                                            "] cannot be dropped. If you want to forcibly drop(cannot be recovered)," +
-                                            " please use \"DROP PARTITION <partition> FORCE\".");
-                        }
-=======
         if (!isTempPartition && !clause.isForceDrop()) {
             List<Partition> partitions = new ArrayList<>(existPartitions.size());
             for (String partitionName : existPartitions) {
@@ -1603,17 +1587,6 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
                                     " The partition [" + partition.getName() +
                                     "] cannot be dropped. If you want to forcibly drop(cannot be recovered)," +
                                     " please use \"DROP PARTITION <partition> FORCE\".");
-                }
-                // A tablet split or merge reserves its publish version without registering a transaction,
-                // so the check above cannot see it, and a recovered partition would sit below that version.
-                for (PhysicalPartition physicalPartition : partition.getSubPartitions()) {
-                    if (stateMgr.getTabletReshardJobMgr()
-                            .isPhysicalPartitionReshardingLocked(olapTable, physicalPartition.getId())) {
-                        throw new DdlException("A tablet split or merge is in progress on the partition [" +
-                                partition.getName() + "]. Wait until it completes, or use " +
-                                "\"DROP PARTITION <partition> FORCE\" to drop it forcibly (cannot be recovered).");
->>>>>>> 22b8388 ([BugFix] Refuse DROP PARTITION without FORCE while a committed load is not published (#87158))
-                    }
                 }
             }
         }
