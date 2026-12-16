@@ -34,6 +34,7 @@
 
 package com.starrocks.planner;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -92,6 +93,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.TreeSet;
 
 import static com.starrocks.catalog.DefaultExpr.isValidDefaultFunction;
 
@@ -354,9 +356,34 @@ public class StreamLoadScanNode extends LoadScanNode {
         }
     }
 
+    // The source slots of the scan (srcSlotIds) that an expression of this load reads, in id order. A lambda argument is
+    // a slot of the expression itself: it has no descriptor, or one that is not a source slot of the scan. An argument
+    // named like a source field would be given that field's slot, so a flexible partial update refuses such a mapping
+    // (Load.checkFlexiblePartialUpdate).
+    @VisibleForTesting
+    static List<Integer> sourceSlotIdsOf(Expr expr, Set<Integer> srcSlotIds) {
+        List<SlotRef> slotRefs = Lists.newArrayList();
+        expr.collect(SlotRef.class, slotRefs);
+        Set<Integer> slotIds = new TreeSet<>();
+        for (SlotRef slotRef : slotRefs) {
+            if (slotRef.isFromLambda() || slotRef.getDesc() == null) {
+                continue;
+            }
+            int slotId = slotRef.getSlotId().asInt();
+            if (srcSlotIds.contains(slotId)) {
+                slotIds.add(slotId);
+            }
+        }
+        return Lists.newArrayList(slotIds);
+    }
+
     private void finalizeParams() throws StarRocksException {
         boolean negative = streamLoadInfo.getNegative();
         Map<Integer, Integer> destSidToSrcSidWithoutTrans = Maps.newHashMap();
+        Map<Integer, List<Integer>> flexibleDestSidToSrcSids = Maps.newHashMap();
+        // Only the mappings of a flexible partial update look up the source slots they read.
+        Set<Integer> srcSlotIds = streamLoadInfo.isFlexiblePartialUpdate() && paramCreateContext.params.isSetSrc_slot_ids()
+                ? new HashSet<>(paramCreateContext.params.getSrc_slot_ids()) : Collections.emptySet();
         for (SlotDescriptor dstSlotDesc : desc.getSlots()) {
             if (!dstSlotDesc.isMaterialized()) {
                 continue;
@@ -364,6 +391,12 @@ public class StreamLoadScanNode extends LoadScanNode {
             Expr expr = null;
             if (exprsByName != null) {
                 expr = exprsByName.get(dstSlotDesc.getColumn().getName());
+            }
+            // A column of a flexible partial update that a columns mapping computes: a row updates it only when it
+            // carries every source field the expression reads. "__op" is listed too, so that the json scanner knows
+            // its source fields are read, but it is never a column of a row's set.
+            if (expr != null && streamLoadInfo.isFlexiblePartialUpdate()) {
+                flexibleDestSidToSrcSids.put(dstSlotDesc.getId().asInt(), sourceSlotIdsOf(expr, srcSlotIds));
             }
             if (expr == null) {
                 SlotDescriptor srcSlotDesc = slotDescByName.get(dstSlotDesc.getColumn().getName());
@@ -434,6 +467,9 @@ public class StreamLoadScanNode extends LoadScanNode {
             // Tells the BE json scanner that the plan carries the hidden per-row column-set slot and that it
             // must fill it; the scanner never infers it from the slot names.
             paramCreateContext.params.setFlexible_partial_update(true);
+            if (!flexibleDestSidToSrcSids.isEmpty()) {
+                paramCreateContext.params.setFlexible_dest_sid_to_src_sids(flexibleDestSidToSrcSids);
+            }
         }
         if (needAssignBE) {
             paramCreateContext.params.setTxn_id(txnId);

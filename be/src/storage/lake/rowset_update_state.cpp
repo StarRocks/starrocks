@@ -611,15 +611,26 @@ Status RowsetUpdateState::_rewrite_flexible_segment(uint32_t segment_id, const R
     for (const auto& set_pb : txn_meta.distinct_column_sets()) {
         column_sets.emplace_back(set_pb.column_unique_ids().begin(), set_pb.column_unique_ids().end());
     }
+    std::vector<uint8_t> set_used(column_sets.size(), 0);
     for (int16_t set_id : set_ids) {
         if (set_id < 0 || static_cast<size_t>(set_id) >= column_sets.size()) {
             return Status::InternalError(fmt::format("flexible partial update: column-set id {} out of range ({} sets)",
                                                      set_id, column_sets.size()));
         }
+        set_used[set_id] = 1;
+    }
+    // The columns that some row of this segment declares. Every other column of the load carries only
+    // placeholders, or is not in the segment at all: the writer writes in a segment only the value columns its
+    // rows declare (MemTable::FlexibleColumns).
+    std::unordered_set<ColumnUID> declared_uids;
+    for (size_t s = 0; s < column_sets.size(); ++s) {
+        if (set_used[s]) {
+            declared_uids.insert(column_sets[s].begin(), column_sets[s].end());
+        }
     }
 
     // The value columns the update file holds (partial_update_column_unique_ids also lists the key, which
-    // every row carries), in schema order, read by the tablet schema's column ids.
+    // every row carries) and some row declares, in schema order, read by the tablet schema's column ids.
     std::unordered_map<ColumnUID, size_t> uid_to_write_pos;
     for (size_t p = 0; p < value_column_ids.size(); ++p) {
         uid_to_write_pos.emplace(params.tablet_schema->column(value_column_ids[p]).unique_id(), p);
@@ -628,7 +639,8 @@ Status RowsetUpdateState::_rewrite_flexible_segment(uint32_t segment_id, const R
                                                txn_meta.partial_update_column_unique_ids().end());
     std::vector<ColumnId> upt_column_ids;
     for (ColumnId cid : value_column_ids) {
-        if (written_uids.count(params.tablet_schema->column(cid).unique_id()) > 0) {
+        const ColumnUID uid = params.tablet_schema->column(cid).unique_id();
+        if (written_uids.count(uid) > 0 && declared_uids.count(uid) > 0) {
             upt_column_ids.push_back(cid);
         }
     }
