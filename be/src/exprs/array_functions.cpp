@@ -1420,12 +1420,7 @@ StatusOr<ColumnPtr> ArrayFunctions::array_distinct_any_type(FunctionContext* ctx
         result_offsets->append(result_elements->size());
     }
 
-<<<<<<< HEAD
-=======
-    result_elements->append_selective(*elements, kept);
-
     // array_null may be the NULL column of the argument; the result must own its NULL flags.
->>>>>>> 41c230c ([BugFix] Keep array function results from sharing columns with their arguments (#86989))
     return NullableColumn::create(ArrayColumn::create(std::move(result_elements), std::move(result_offsets)),
                                   NullColumn::static_pointer_cast(Column::mutate(std::move(array_null))));
 }
