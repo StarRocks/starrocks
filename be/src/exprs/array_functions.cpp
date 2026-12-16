@@ -996,11 +996,13 @@ private:
     }
 
     static const NullColumnPtr merge_nullcolum(const NullableColumn* a, const NullableColumn* b) {
+        // The result must own its NULL flags: if it shared an argument's, a chunk holding both columns would
+        // filter that one NULL column twice.
         if (a && b == nullptr) {
-            return a->null_column();
+            return NullColumn::static_pointer_cast(a->null_column()->clone());
         }
         if (b && a == nullptr) {
-            return b->null_column();
+            return NullColumn::static_pointer_cast(b->null_column()->clone());
         }
         DCHECK_EQ(a->size(), b->size());
         return FunctionHelper::union_null_column(a->null_column(), b->null_column());
@@ -1393,8 +1395,9 @@ StatusOr<ColumnPtr> ArrayFunctions::array_distinct_any_type(FunctionContext* ctx
         result_offsets->append(result_elements->size());
     }
 
+    // array_null may be the NULL column of the argument; the result must own its NULL flags.
     return NullableColumn::create(ArrayColumn::create(std::move(result_elements), std::move(result_offsets)),
-                                  std::move(array_null));
+                                  NullColumn::static_pointer_cast(Column::mutate(std::move(array_null))));
 }
 
 StatusOr<ColumnPtr> ArrayFunctions::array_reverse_any_types(FunctionContext* ctx, const Columns& columns) {
@@ -1424,8 +1427,9 @@ StatusOr<ColumnPtr> ArrayFunctions::array_reverse_any_types(FunctionContext* ctx
         result_offsets->append(result_elements->size());
     }
 
+    // array_null may be the NULL column of the argument; the result must own its NULL flags.
     return NullableColumn::create(ArrayColumn::create(std::move(result_elements), std::move(result_offsets)),
-                                  std::move(array_null));
+                                  NullColumn::static_pointer_cast(Column::mutate(std::move(array_null))));
 }
 
 inline static void nestloop_intersect(uint8_t* hits, const Column* base, size_t base_start, size_t base_end,
