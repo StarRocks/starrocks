@@ -4193,4 +4193,39 @@ TEST_F(VectorizedCastExprTest, variant_array_to_wide_struct_uses_bounded_resolut
     }
 }
 
+// A float-to-integer cast compiled by JIT compared with the integer max rounded to floating point (2^n), so
+// exactly 2^n was not marked NULL and wrapped to the integer min. The JIT and interpreted casts must agree: NULL for
+// 2^n and for NaN, the value itself below 2^n.
+TEST_F(VectorizedCastExprTest, floatToIntegerOverflowBoundWithJit) {
+    auto check = [&](TPrimitiveType::type from, TPrimitiveType::type to, auto input, bool expect_null) {
+        expr_node.child_type = from;
+        expr_node.type = gen_type_desc(to);
+        // as the FE marks it: an overflowing cast is NULL, and JIT only keeps the null flag of a nullable expression
+        expr_node.__set_is_nullable(true);
+        std::unique_ptr<Expr> expr(VectorizedCastExprFactory::from_thrift(expr_node));
+        expr_node.__set_is_nullable(false);
+        expr_node.type = gen_type_desc(expr_node.child_type);
+        constexpr LogicalType FromType = std::is_same_v<decltype(input), float> ? TYPE_FLOAT : TYPE_DOUBLE;
+        MockVectorizedExpr<FromType> col(expr_node, 4, input);
+        expr->_children.push_back(&col);
+        ColumnPtr ptr = expr->evaluate(nullptr, nullptr);
+        ExprsTestHelper::verify_with_jit(ptr, expr.get(), &runtime_state, [&](ColumnPtr const& ptr) {
+            ASSERT_EQ(4, ptr->size());
+            for (size_t i = 0; i < ptr->size(); ++i) {
+                ASSERT_EQ(expect_null, ptr->is_null(i)) << "from " << from << " to " << to << " row " << i;
+            }
+        });
+    };
+
+    // 2^63 = (double) BIGINT max, 2^31 = (double) INT max: both out of range
+    check(TPrimitiveType::DOUBLE, TPrimitiveType::BIGINT, 9223372036854775808.0, true);
+    check(TPrimitiveType::DOUBLE, TPrimitiveType::INT, 2147483648.0, true);
+    check(TPrimitiveType::FLOAT, TPrimitiveType::INT, 2147483648.0f, true);
+    check(TPrimitiveType::DOUBLE, TPrimitiveType::BIGINT, std::numeric_limits<double>::quiet_NaN(), true);
+    // the largest values below the bound and the lower bound itself fit
+    check(TPrimitiveType::DOUBLE, TPrimitiveType::BIGINT, 9223372036854774784.0, false);
+    check(TPrimitiveType::DOUBLE, TPrimitiveType::BIGINT, -9223372036854775808.0, false);
+    check(TPrimitiveType::DOUBLE, TPrimitiveType::INT, 2147483647.0, false);
+}
+
 } // namespace starrocks
