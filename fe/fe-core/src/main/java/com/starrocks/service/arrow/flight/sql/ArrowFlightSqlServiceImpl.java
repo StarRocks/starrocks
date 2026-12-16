@@ -51,6 +51,8 @@ import org.apache.arrow.flight.FlightConstants;
 import org.apache.arrow.flight.FlightDescriptor;
 import org.apache.arrow.flight.FlightEndpoint;
 import org.apache.arrow.flight.FlightInfo;
+import org.apache.arrow.flight.FlightRuntimeException;
+import org.apache.arrow.flight.FlightStatusCode;
 import org.apache.arrow.flight.FlightStream;
 import org.apache.arrow.flight.Location;
 import org.apache.arrow.flight.NoOpSessionOptionValueVisitor;
@@ -68,7 +70,6 @@ import org.apache.arrow.flight.sql.SqlInfoBuilder;
 import org.apache.arrow.flight.sql.impl.FlightSql;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
-import org.apache.arrow.util.AutoCloseables;
 import org.apache.arrow.util.VisibleForTesting;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.WriteChannel;
@@ -96,22 +97,14 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
     private final ArrowFlightSqlSessionManager sessionManager;
     private final ArrowFlightSqlTicketManager ticketManager;
     private final SqlInfoBuilder sqlInfoBuilder;
-    private final Cache<String, FlightClient> clientCache = CacheBuilder.newBuilder()
+    private final Object clientLifecycle = new Object();
+    private int openClients;
+    private volatile boolean closed;
+    private final Cache<String, CachedFlightClient> clientCache = CacheBuilder.newBuilder()
             .maximumSize(256)
             .expireAfterAccess(10, TimeUnit.MINUTES)
-            .removalListener((RemovalNotification<String, FlightClient> notification) -> {
-                FlightClient client = notification.getValue();
-                if (client != null) {
-                    try {
-                        client.close();
-                    } catch (InterruptedException e) {
-                        LOG.warn("[ARROW] Interrupted while closing client", e);
-                        Thread.currentThread().interrupt();
-                    } catch (Exception e) {
-                        LOG.warn("[ARROW] Error closing client", e);
-                    }
-                }
-            })
+            .removalListener((RemovalNotification<String, CachedFlightClient> notification) ->
+                    notification.getValue().retire())
             .build();
 
     private static final ExecutorService EXECUTOR = ThreadPoolManager
@@ -138,8 +131,16 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
 
     @Override
     public void close() throws Exception {
+        synchronized (clientLifecycle) {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            if (openClients == 0) {
+                rootAllocator.close();
+            }
+        }
         clientCache.invalidateAll();
-        AutoCloseables.close(rootAllocator);
     }
 
     /**
@@ -588,17 +589,28 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
                                                 String bearerToken,
                                                 String targetType,
                                                 ServerStreamListener listener) {
+        CachedFlightClient connection = null;
         FlightStream stream = null;
         String nodeKey = host + ":" + port;
 
         try {
-            FlightClient client = getOrCreateClient(nodeKey, host, port);
+            connection = acquireClient(nodeKey, host, port);
             FlightSql.TicketStatementQuery ticketStatement = FlightSql.TicketStatementQuery.newBuilder()
                     .setStatementHandle(ticketHandle)
                     .build();
             Ticket ticket = new Ticket(Any.pack(ticketStatement).toByteArray());
 
-            stream = getStreamWithRetry(client, ticket, nodeKey, host, port, bearerToken);
+            try {
+                stream = getRemoteStream(connection.client, ticket, bearerToken);
+            } catch (Exception e) {
+                LOG.warn("[ARROW] Failed to get stream from {}:{}, retrying with new client", host, port, e);
+                try (CachedFlightClient failed = connection) {
+                    connection = null;
+                    clientCache.asMap().remove(nodeKey, failed);
+                }
+                connection = acquireClient(nodeKey, host, port);
+                stream = getRemoteStream(connection.client, ticket, bearerToken);
+            }
             final FlightStream streamToCancel = stream;
 
             listener.setOnCancelHandler(() -> {
@@ -624,6 +636,11 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
                 } catch (Exception cancelStreamEx) {
                     LOG.warn("[ARROW] Error cancelling {} stream", targetType, cancelStreamEx);
                 }
+                // A transport failure may surface after getStream returns, or after rows were sent.
+                if (e instanceof FlightRuntimeException flightError &&
+                        flightError.status().code() == FlightStatusCode.UNAVAILABLE) {
+                    clientCache.asMap().remove(nodeKey, connection);
+                }
             }
 
             listener.error(CallStatus.INTERNAL
@@ -636,37 +653,113 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
                 }
             } catch (Exception e) {
                 LOG.warn("[ARROW] Error closing {} stream", targetType, e);
+            } finally {
+                if (connection != null) {
+                    connection.close();
+                }
             }
         }
     }
 
-    private FlightClient getOrCreateClient(String key, String host, int port) throws Exception {
-        return clientCache.get(key, () -> {
-            Location location = Location.forGrpcInsecure(host, port);
-            return FlightClient.builder().allocator(rootAllocator).location(location).build();
-        });
+    private CachedFlightClient acquireClient(String key, String host, int port) throws Exception {
+        while (!closed) {
+            CachedFlightClient connection = clientCache.get(key, () -> {
+                registerClient();
+                try {
+                    return new CachedFlightClient(createFlightClient(host, port));
+                } catch (Exception | Error e) {
+                    clientClosed();
+                    throw e;
+                }
+            });
+            if (closed) {
+                // A connection may have been created while close() was invalidating the cache.
+                clientCache.asMap().remove(key, connection);
+            } else if (connection.retain()) {
+                return connection;
+            }
+        }
+        throw new IllegalStateException("Arrow Flight SQL service is closed");
     }
 
-    private FlightStream getStreamWithRetry(FlightClient client, Ticket ticket,
-                                            String key, String host, int port,
-                                            String bearerToken) throws Exception {
-        try {
-            if (bearerToken != null) {
-                CredentialCallOption authOption = new CredentialCallOption(new BearerCredentialWriter(bearerToken));
-                return client.getStream(ticket, authOption);
-            }
-            return client.getStream(ticket);
-        } catch (Exception e) {
-            LOG.warn("[ARROW] Failed to get stream from {}:{}, retrying with new client", host, port, e);
+    @VisibleForTesting
+    protected FlightClient createFlightClient(String host, int port) throws Exception {
+        Location location = Location.forGrpcInsecure(host, port);
+        return FlightClient.builder().allocator(rootAllocator).location(location).build();
+    }
 
-            clientCache.invalidate(key);
-            FlightClient freshClient = getOrCreateClient(key, host, port);
-            if (bearerToken != null) {
-                CredentialCallOption authOption = new CredentialCallOption(new BearerCredentialWriter(bearerToken));
-                return freshClient.getStream(ticket, authOption);
+    private void registerClient() {
+        synchronized (clientLifecycle) {
+            if (closed) {
+                throw new IllegalStateException("Arrow Flight SQL service is closed");
             }
-            return freshClient.getStream(ticket);
+            openClients++;
         }
+    }
+
+    private void clientClosed() {
+        synchronized (clientLifecycle) {
+            if (--openClients == 0 && closed) {
+                try {
+                    rootAllocator.close();
+                } catch (RuntimeException e) {
+                    LOG.warn("[ARROW] Error closing client allocator", e);
+                }
+            }
+        }
+    }
+
+    private final class CachedFlightClient implements AutoCloseable {
+        private final FlightClient client;
+        // The cache owns one reference, and each in-flight RPC owns another.
+        private int references = 1;
+        private boolean retired;
+
+        private CachedFlightClient(FlightClient client) {
+            this.client = client;
+        }
+
+        private synchronized boolean retain() {
+            if (retired) {
+                return false;
+            }
+            references++;
+            return true;
+        }
+
+        private void retire() {
+            synchronized (this) {
+                retired = true;
+            }
+            close();
+        }
+
+        @Override
+        public void close() {
+            synchronized (this) {
+                if (--references != 0) {
+                    return;
+                }
+            }
+            try {
+                client.close();
+            } catch (InterruptedException e) {
+                LOG.warn("[ARROW] Interrupted while closing client", e);
+                Thread.currentThread().interrupt();
+            } catch (Exception e) {
+                LOG.warn("[ARROW] Error closing client", e);
+            } finally {
+                clientClosed();
+            }
+        }
+    }
+
+    private FlightStream getRemoteStream(FlightClient client, Ticket ticket, String bearerToken) {
+        if (bearerToken != null) {
+            CredentialCallOption authOption = new CredentialCallOption(new BearerCredentialWriter(bearerToken));
+            return client.getStream(ticket, authOption);
+        }
+        return client.getStream(ticket);
     }
 
     private void getStreamResultFromFE(String token, String queryId, ServerStreamListener listener) {
@@ -702,12 +795,11 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
         int fePort = Config.arrow_flight_port;
         String nodeKey = feHost + ":" + fePort;
 
-        try {
-            FlightClient client = getOrCreateClient(nodeKey, feHost, fePort);
+        try (CachedFlightClient connection = acquireClient(nodeKey, feHost, fePort)) {
             FlightDescriptor descriptor = FlightDescriptor.command(Any.pack(command).toByteArray());
             CredentialCallOption authOption = new CredentialCallOption(new BearerCredentialWriter(token));
 
-            FlightInfo remoteInfo = client.getInfo(descriptor, authOption);
+            FlightInfo remoteInfo = connection.client.getInfo(descriptor, authOption);
             LOG.info("[ARROW] Forwarded getFlightInfo to remote FE {}:{}", feHost, fePort);
             return remoteInfo;
 
@@ -745,13 +837,12 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
         int fePort = Config.arrow_flight_port;
         String nodeKey = feHost + ":" + fePort;
 
-        try {
-            FlightClient client = getOrCreateClient(nodeKey, feHost, fePort);
+        try (CachedFlightClient connection = acquireClient(nodeKey, feHost, fePort)) {
             CredentialCallOption authOption = new CredentialCallOption(new BearerCredentialWriter(token));
 
             Action action = new Action(actionType, Any.pack(request).toByteArray());
 
-            Iterator<Result> results = client.doAction(action, authOption);
+            Iterator<Result> results = connection.client.doAction(action, authOption);
             while (results.hasNext()) {
                 listener.onNext(results.next());
             }
@@ -784,11 +875,10 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
         int fePort = Config.arrow_flight_port;
         String nodeKey = feHost + ":" + fePort;
 
-        try {
-            FlightClient client = getOrCreateClient(nodeKey, feHost, fePort);
+        try (CachedFlightClient connection = acquireClient(nodeKey, feHost, fePort)) {
             CredentialCallOption authOption = new CredentialCallOption(new BearerCredentialWriter(token));
 
-            SetSessionOptionsResult result = client.setSessionOptions(request, authOption);
+            SetSessionOptionsResult result = connection.client.setSessionOptions(request, authOption);
             listener.onNext(result);
             listener.onCompleted();
 
@@ -818,11 +908,10 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
         int fePort = Config.arrow_flight_port;
         String nodeKey = feHost + ":" + fePort;
 
-        try {
-            FlightClient client = getOrCreateClient(nodeKey, feHost, fePort);
+        try (CachedFlightClient connection = acquireClient(nodeKey, feHost, fePort)) {
             CredentialCallOption authOption = new CredentialCallOption(new BearerCredentialWriter(token));
 
-            CloseSessionResult result = client.closeSession(new CloseSessionRequest(), authOption);
+            CloseSessionResult result = connection.client.closeSession(new CloseSessionRequest(), authOption);
             listener.onNext(result);
             listener.onCompleted();
 
@@ -990,12 +1079,14 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
 
     @VisibleForTesting
     protected void addToCacheForTesting(String key, FlightClient client) {
-        this.clientCache.put(key, client);
+        registerClient();
+        clientCache.put(key, new CachedFlightClient(client));
     }
 
     @VisibleForTesting
     protected FlightClient getClientFromCacheForTesting(String key) {
-        return this.clientCache.getIfPresent(key);
+        CachedFlightClient connection = clientCache.getIfPresent(key);
+        return connection == null ? null : connection.client;
     }
 
     /**
