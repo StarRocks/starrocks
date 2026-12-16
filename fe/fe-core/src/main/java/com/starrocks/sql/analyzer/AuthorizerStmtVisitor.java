@@ -2409,6 +2409,14 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
                 }
             } else if (setVar instanceof SystemVariable) {
                 SetType type = ((SystemVariable) setVar).getType();
+                if (type != SetType.GLOBAL
+                        && SessionVariable.WAREHOUSE_NAME.equalsIgnoreCase(((SystemVariable) setVar).getVariable())) {
+                    // switching back to the default warehouse needs no privilege, as for SET WAREHOUSE
+                    String warehouseName = ((SystemVariable) setVar).getResolvedExpression().getStringValue();
+                    if (!warehouseName.equalsIgnoreCase(WarehouseManager.DEFAULT_WAREHOUSE_NAME)) {
+                        checkWarehouseUsagePrivilege(warehouseName, context);
+                    }
+                }
                 if (type != null && type.equals(SetType.GLOBAL)) {
                     try {
                         Authorizer.checkSystemAction(context,
@@ -3199,6 +3207,10 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
     }
 
     public Void visitSetWarehouseStatement(SetWarehouseStmt statement, ConnectContext context) {
+        // switching back to the default warehouse needs no privilege, as for the SET_VAR hint
+        if (statement.getWarehouseName().equalsIgnoreCase(WarehouseManager.DEFAULT_WAREHOUSE_NAME)) {
+            return null;
+        }
         try {
             Authorizer.checkWarehouseAction(context, statement.getWarehouseName(), PrivilegeType.USAGE);
         } catch (AccessDeniedException e) {
