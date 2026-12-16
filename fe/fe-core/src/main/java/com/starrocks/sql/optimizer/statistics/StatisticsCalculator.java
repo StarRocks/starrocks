@@ -950,7 +950,7 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
                     optimizerContext, catalogName, table, colRefToColumnMetaMap, partitionKeys, statisticsPredicate);
             // The metadata statistics count the rows of the partitions whose keys they were given: report the
             // conjuncts the pruner kept those partitions by, which their row count therefore includes.
-            if (node.isLogical() && statistics.getStatsSource() == Statistics.StatsSource.TABLE_METADATA
+            if (node.isLogical() && statistics.getStatsSource().isTableMetadataRowCount()
                     && !statistics.hasReportedAppliedConjuncts()) {
                 statistics = Statistics.buildFrom(statistics)
                         .setAppliedConjuncts(countKept ? keptByApplied : List.of()).build();

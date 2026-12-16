@@ -1172,6 +1172,8 @@ public class StatisticsCalculatorTest {
         List<List<PartitionKey>> requestedKeys = new ArrayList<>();
         List<ScalarOperator> requestedPredicates = new ArrayList<>();
         ColumnRefOperator finalShipDate = shipDate;
+        // TABLE_METADATA_WITH_ANALYZE (ANALYZE histograms over the metadata) counts the kept partitions the same way
+        Statistics.StatsSource[] metadataSource = {Statistics.StatsSource.TABLE_METADATA};
         new MockUp<MetadataMgr>() {
             @Mock
             public Statistics getTableStatistics(OptimizerContext session, String catalogName, Table table,
@@ -1184,8 +1186,7 @@ public class StatisticsCalculatorTest {
                 // no keys: the connector declines and the policy plans with the default statistics
                 Statistics.Builder builder = Statistics.builder()
                         .setOutputRowCount(partitionKeys == null ? 3000 : 100 * partitionKeys.size())
-                        .setStatsSource(partitionKeys == null ? Statistics.StatsSource.NONE
-                                : Statistics.StatsSource.TABLE_METADATA);
+                        .setStatsSource(partitionKeys == null ? Statistics.StatsSource.NONE : metadataSource[0]);
                 cols.keySet().forEach(col -> builder.addColumnStatistic(col, col.equals(finalShipDate)
                         ? new ColumnStatistic(lo, hi, 0.0, 4.0, 10) : ColumnStatistic.unknown()));
                 return builder.build();
@@ -1199,33 +1200,37 @@ public class StatisticsCalculatorTest {
                 ConstantOperator.createDate(LocalDateTime.of(1998, 1, 3, 0, 0)));
         derived.setFromPredicateRangeDerive(true);
         ScalarOperator predicate = Utils.compoundAnd(equality, derived);
-        for (boolean exact : List.of(true, false)) {
-            LogicalHiveScanOperator scan = new LogicalHiveScanOperator(hiveTable, refToColumn, columnToRef, -1,
-                    predicate);
-            ScanOperatorPredicates predicates = scan.getScanOperatorPredicates();
-            for (int i = 0; i < allKeys.size(); i++) {
-                predicates.getIdToPartitionKey().put((long) i, allKeys.get(i));
-            }
-            predicates.getPartitionConjuncts().add(equality);
-            if (!exact) {
-                predicates.getNoEvalPartitionConjuncts().add(equality);
-                predicates.getInexactPruningPartitionConjuncts().add(equality);
-            }
-            predicates.setSelectedPartitionIds(List.of(1L));
-            GroupExpression groupExpression = new GroupExpression(scan, Lists.newArrayList());
-            groupExpression.setGroup(new Group(0));
-            ExpressionContext expressionContext = new ExpressionContext(groupExpression);
-            new StatisticsCalculator(expressionContext, columnRefFactory, optimizerContext).estimatorStats();
-            Assertions.assertEquals(equality, requestedPredicates.get(requestedPredicates.size() - 1));
-            List<PartitionKey> keys = requestedKeys.get(requestedKeys.size() - 1);
-            if (exact) {
-                // the kept partition's rows, with the equality applied
-                Assertions.assertEquals(1, keys.size());
-                Assertions.assertEquals(100, expressionContext.getStatistics().getOutputRowCount(), 0.001);
-            } else {
-                // no keys; the default rows, with the equality estimated
-                Assertions.assertNull(keys);
-                Assertions.assertEquals(300, expressionContext.getStatistics().getOutputRowCount(), 0.001);
+        for (Statistics.StatsSource source : List.of(Statistics.StatsSource.TABLE_METADATA,
+                Statistics.StatsSource.TABLE_METADATA_WITH_ANALYZE)) {
+            metadataSource[0] = source;
+            for (boolean exact : List.of(true, false)) {
+                LogicalHiveScanOperator scan = new LogicalHiveScanOperator(hiveTable, refToColumn, columnToRef, -1,
+                        predicate);
+                ScanOperatorPredicates predicates = scan.getScanOperatorPredicates();
+                for (int i = 0; i < allKeys.size(); i++) {
+                    predicates.getIdToPartitionKey().put((long) i, allKeys.get(i));
+                }
+                predicates.getPartitionConjuncts().add(equality);
+                if (!exact) {
+                    predicates.getNoEvalPartitionConjuncts().add(equality);
+                    predicates.getInexactPruningPartitionConjuncts().add(equality);
+                }
+                predicates.setSelectedPartitionIds(List.of(1L));
+                GroupExpression groupExpression = new GroupExpression(scan, Lists.newArrayList());
+                groupExpression.setGroup(new Group(0));
+                ExpressionContext expressionContext = new ExpressionContext(groupExpression);
+                new StatisticsCalculator(expressionContext, columnRefFactory, optimizerContext).estimatorStats();
+                Assertions.assertEquals(equality, requestedPredicates.get(requestedPredicates.size() - 1));
+                List<PartitionKey> keys = requestedKeys.get(requestedKeys.size() - 1);
+                if (exact) {
+                    // the kept partition's rows, with the equality applied
+                    Assertions.assertEquals(1, keys.size());
+                    Assertions.assertEquals(100, expressionContext.getStatistics().getOutputRowCount(), 0.001);
+                } else {
+                    // no keys; the default rows, with the equality estimated
+                    Assertions.assertNull(keys);
+                    Assertions.assertEquals(300, expressionContext.getStatistics().getOutputRowCount(), 0.001);
+                }
             }
         }
     }
