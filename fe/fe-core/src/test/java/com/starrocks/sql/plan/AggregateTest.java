@@ -44,6 +44,26 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 public class AggregateTest extends PlanTestBase {
 
     @Test
+    public void testMaxMinByStructSortKey() throws Exception {
+        String plan = getVerboseExplain("select max_by(v1, row(v2, v3)), min_by(v1, row(v2, v3)) from t0");
+        assertContains(plan, "max_by[([1: v1, BIGINT, true], [4: case, VARCHAR, true]); args: BIGINT,VARCHAR;");
+        assertContains(plan, "min_by[([1: v1, BIGINT, true], [4: case, VARCHAR, true]); args: BIGINT,VARCHAR;");
+        assertContains(plan, "IS NOT NULL, from_binary[(encode_sort_key[");
+        assertContains(plan, "args: BIGINT,BIGINT; result: VARBINARY;");
+
+        // A STRUCT key that can be NULL, here from the outer side of a join.
+        plan = getVerboseExplain("select min_by(t0.v1, x.s) from t0 left join "
+                + "(select v4, row(v5, v6) s from t1) x on t0.v1 = x.v4");
+        assertContains(plan, "args: BIGINT,VARCHAR; result: BIGINT");
+        assertContains(plan, "IS NOT NULL, from_binary[(encode_sort_key[");
+
+        // A DOUBLE field maps -0.0 to +0.0, which compare equal, before it is encoded.
+        plan = getVerboseExplain("select min_by(v1, row(cast(v2 as double), v3)) from t0");
+        assertContains(plan, " = 0.0, 0.0, ");
+        assertContains(plan, "args: BOOLEAN,DOUBLE,DOUBLE; result: DOUBLE;");
+    }
+
+    @Test
     public void testHaving() throws Exception {
         String sql = "select v2 from t0 group by v2 having v2 > 0";
         String plan = getFragmentPlan(sql);
