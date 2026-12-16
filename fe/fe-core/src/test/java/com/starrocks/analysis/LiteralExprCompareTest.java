@@ -31,6 +31,7 @@ import com.starrocks.sql.ast.expression.MaxLiteral;
 import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.type.DateType;
 import com.starrocks.type.FloatType;
+import com.starrocks.type.HLLType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.ScalarType;
@@ -352,6 +353,23 @@ public class LiteralExprCompareTest {
         Assertions.assertEquals(-1, shanghai.compareLiteral(beijing));
         Assertions.assertEquals(1, beijing.compareLiteral(shanghai));
         Assertions.assertEquals(0, shanghai.compareLiteral(new StringLiteral("上海")));
+    }
+
+    @Test
+    public void stringLiteralForColumnTypeTest() {
+        // A CHAR column keeps its type, so the literal compares with CHAR semantics.
+        StringLiteral forChar = StringLiteral.forColumnType("a\0b", TypeFactory.createCharType(5));
+        Assertions.assertEquals(TypeFactory.createCharType(5), forChar.getType());
+        Assertions.assertEquals("a\0b", forChar.getValue());
+        Assertions.assertEquals(0, forChar.compareLiteral(new StringLiteral("a")));
+
+        // Any other column gives a VARCHAR literal.
+        Assertions.assertTrue(StringLiteral.forColumnType("a", TypeFactory.createVarcharType(5)).getType().isVarchar());
+        Assertions.assertTrue(StringLiteral.forColumnType("a", HLLType.HLL).getType().isVarchar());
+        Assertions.assertTrue(StringLiteral.forColumnType("2024-01-01", DateType.DATE).getType().isVarchar());
+        Assertions.assertTrue(StringLiteral.forColumnType("a", null).getType().isVarchar());
+        Assertions.assertEquals(-1, StringLiteral.forColumnType("a", TypeFactory.createVarcharType(5))
+                .compareLiteral(new StringLiteral("a\0b")));
     }
 
     @Test

@@ -140,6 +140,16 @@ public class StringLiteral extends LiteralExpr {
         return Objects.hashCode(value);
     }
 
+    /**
+     * A literal for a value of a column of the given type: typed CHAR for a CHAR column, so that it compares with CHAR
+     * semantics (see {@link #compareLiteral}), VARCHAR for any other column.
+     */
+    public static StringLiteral forColumnType(String value, Type columnType) {
+        return columnType != null && columnType.isChar()
+                ? new StringLiteral(value, columnType)
+                : new StringLiteral(value);
+    }
+
     public static StringLiteral create(String value) {
         if (value.length() > LargeStringLiteral.LEN_LIMIT) {
             return new LargeStringLiteral(value, NodePosition.ZERO);
