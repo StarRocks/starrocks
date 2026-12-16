@@ -219,8 +219,6 @@ This topic introduces the following types of BE configurations:
   - The default value of this item has been changed from `true` to `false` since StarRocks v2.4.
 - Introduced in: -
 
-<<<<<<< StarRocks
-=======
 ### enable_distinct_agg_output_new_keys
 
 - Default: true
@@ -230,25 +228,6 @@ This topic introduces the following types of BE configurations:
 - Description: Whether the final phase of a DISTINCT aggregation outputs each key as soon as it is first inserted into the hash set, instead of outputting the whole hash set after all input has arrived. It applies only when the aggregation has no LIMIT or HAVING predicate and does not use spill, query cache, or per-bucket processing. A running query keeps the value it read when it started. When it takes effect, the query profile of the aggregation shows `OutputNewKeys: true`.
 - Introduced in: -
 
-### enable_glm_lookup_http_fallback
-
-- Default: true
-- Type: Boolean
-- Unit: -
-- Is mutable: Yes
-- Description: Whether to enable the HTTP fallback RPC for GLM lookup responses. Keep this disabled during rolling upgrades or downgrades until all BE and CN nodes support `lookup_via_http`. When disabled, GLM lookup fetches use the regular `lookup` RPC.
-- Introduced in: -
-
-### enable_segment_replication_http_fallback
-
-- Default: true
-- Type: Boolean
-- Unit: -
-- Is mutable: Yes
-- Description: Whether to enable the HTTP fallback RPC for segment replication. Keep this disabled during rolling upgrades or downgrades until all participating BE nodes support `tablet_writer_add_segment_via_http`. When disabled, segment replication uses the regular `tablet_writer_add_segment` RPC.
-- Introduced in: -
-
->>>>>>> celerdata-enterprise
 ### enable_bitmap_index_memory_page_cache
 
 - Default: true 
