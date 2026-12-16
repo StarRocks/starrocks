@@ -33,11 +33,13 @@ import com.starrocks.type.CharType;
 import com.starrocks.type.DateType;
 import com.starrocks.type.DecimalType;
 import com.starrocks.type.FloatType;
+import com.starrocks.type.HLLType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.NullType;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.ScalarType;
 import com.starrocks.type.Type;
+import com.starrocks.type.TypeFactory;
 import com.starrocks.type.VarcharType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
@@ -165,6 +167,19 @@ public class LiteralExprTest {
         b.setType(new ScalarType(PrimitiveType.BINARY));
         Assertions.assertEquals(a, b);
         Assertions.assertEquals(a.hashCode(), b.hashCode());
+    }
+
+    @Test
+    public void testStringLiteralWithType() {
+        StringLiteral charLiteral = new StringLiteral("ab", CharType.CHAR);
+        Assertions.assertEquals(CharType.CHAR, charLiteral.getType());
+        Assertions.assertEquals("ab", charLiteral.getValue());
+        Type varchar10 = TypeFactory.createVarcharType(10);
+        Assertions.assertEquals(varchar10, new StringLiteral("ab", varchar10).getType());
+        Assertions.assertEquals(VarcharType.VARCHAR, new StringLiteral("ab").getType());
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new StringLiteral("1", IntegerType.INT));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new StringLiteral("x", HLLType.HLL));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new StringLiteral("x", (Type) null));
     }
 
 }
