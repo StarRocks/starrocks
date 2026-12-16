@@ -28,6 +28,7 @@ import com.starrocks.task.AgentBatchTask;
 import com.starrocks.task.AgentTaskExecutor;
 import com.starrocks.task.AgentTaskQueue;
 import com.starrocks.transaction.GlobalTransactionMgr;
+import com.starrocks.transaction.TransactionState;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -108,10 +109,39 @@ public abstract class LakeTableSchemaChangeJobBase extends AlterJobV2 {
         return (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(dbId, tableId);
     }
 
-    // Check whether transactions of the given database which txnId is less than 'watershedTxnId' are finished.
+    /**
+     * Whether every transaction with an id at or below {@code txnId} (the watershed) that writes the table has
+     * finished, so that the version the job rewrites holds all of them, and every later version comes from a
+     * transaction above the watershed, which writes the shadow index too.
+     *
+     * <p>An explicit transaction draws its id at BEGIN, but adds a table to its table list only when one of its
+     * statements writes that table. One that began before the watershed can therefore write the table after the
+     * table-list check below has passed: its rows would land in a version above the one the job rewrites, while the
+     * publish leaves the shadow index out for a transaction below the watershed, and the job's final publish would
+     * wait forever for a log the shadow tablets never got (RB-1928). The write takes priority over the job, so the job
+     * first waits for every such explicit transaction that may still write the table, whatever tables it has
+     * written so far. Checked first: once an explicit transaction is no longer found, its table list is complete, and
+     * the table-list check sees it if it wrote the table.
+     *
+     * <p>Nothing writes a dropped table any more. While such a transaction holds the job back, this therefore checks
+     * that the table and its database still exist and, if not, throws the error the job is cancelled with (the one
+     * getTableOrThrow gives once nothing holds the job back).
+     */
     @VisibleForTesting
     public boolean isPreviousLoadFinished(long dbId, long tableId, long txnId) throws AnalysisException {
         GlobalTransactionMgr globalTxnMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+        TransactionState explicitTxn = globalTxnMgr.getOldestExplicitTransactionBefore(txnId, dbId);
+        if (explicitTxn != null) {
+            try (AutoCloseableLock ignore = new AutoCloseableLock(dbId, List.of(tableId), LockType.READ)) {
+                getTableOrThrow();
+            } catch (AlterCancelException e) {
+                throw new AnalysisException(e.getMessage());
+            }
+            LOG.info("{} job {} on table {} waits for explicit transaction {} (label {}), which began before watershed"
+                            + " {} and may still write the table", type, jobId, tableName,
+                    explicitTxn.getTransactionId(), explicitTxn.getLabel(), txnId);
+            return false;
+        }
         return globalTxnMgr.isPreviousTransactionsFinished(txnId, dbId, Lists.newArrayList(tableId));
     }
 
