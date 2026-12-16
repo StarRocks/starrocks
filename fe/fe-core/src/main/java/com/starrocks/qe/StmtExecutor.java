@@ -1765,6 +1765,7 @@ public class StmtExecutor {
         TUniqueId executionId = context.getExecutionId();
         QueryDetail queryDetail = context.getQueryDetail();
         boolean needMerge = context.needMergeProfile();
+        long profileLogLatencyThresholdMs = context.getSessionVariable().getProfileLogLatencyThresholdMs();
 
         // DO NOT use context int the async task, because the context is shared among consecutive queries.
         // profile of query1 maybe executed when query2 is under execution.
@@ -1799,8 +1800,8 @@ public class StmtExecutor {
             QeProcessorImpl.INSTANCE.unregisterQuery(executionId);
             if (Config.enable_collect_query_detail_info && Config.enable_profile_log) {
                 long latencyThresholdMs = Config.profile_log_latency_threshold_ms;
-                if (context.getSessionVariable().getProfileLogLatencyThresholdMs() >= 0) {
-                    latencyThresholdMs = context.getSessionVariable().getProfileLogLatencyThresholdMs();
+                if (profileLogLatencyThresholdMs >= 0) {
+                    latencyThresholdMs = profileLogLatencyThresholdMs;
                 }
                 if (totalTimeMs >= latencyThresholdMs) {
                     String jsonString = GSON.toJson(queryDetail);

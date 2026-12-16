@@ -112,8 +112,11 @@ public class ExecuteSqlAction extends RestBaseAction {
         response.setContentType("application/x-ndjson; charset=utf-8");
 
         HttpConnectContext context = request.getConnectContext();
-        // The context outlives a request, but this flag describes only the current response.
+        // The context outlives a request, but these flags describe only the current response.
         context.setSendDate(false);
+        context.setOnlyOutputResultRaw(false);
+        // The request's sessionVariables apply to a copy, so they don't stick to the connection.
+        SessionVariable connectionVariables = context.getSessionVariable();
 
         String catalogName = request.getSingleParameter(CATALOG_KEY);
         String databaseName = request.getSingleParameter(DB_KEY);
@@ -126,6 +129,7 @@ public class ExecuteSqlAction extends RestBaseAction {
         try {
             changeCatalogAndDB(catalogName, databaseName, context);
             try {
+                context.setSessionVariable(connectionVariables.clone());
                 SqlRequest requestBody = validatePostBody(request.getContent(), context);
                 // set result format as json,
                 context.setResultSinkFormatType(TResultSinkFormatType.JSON);
@@ -154,6 +158,7 @@ public class ExecuteSqlAction extends RestBaseAction {
                 // just for safe. most Exception is handled in execute(), and set error code in context
                 throw new StarRocksHttpException(INTERNAL_SERVER_ERROR, e.getMessage());
             } finally {
+                context.setSessionVariable(connectionVariables);
                 ConnectContext.remove();
             }
 
