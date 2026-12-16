@@ -1,0 +1,224 @@
+-- name: test_gin_match_row_fallback_builtin
+CREATE DATABASE db_${uuid0};
+-- result:
+-- !result
+USE db_${uuid0};
+-- result:
+-- !result
+CREATE TABLE docs (
+  id INT NOT NULL,
+  cat INT NOT NULL,
+  content VARCHAR(1000) NULL,
+  plain VARCHAR(1000) NULL,
+  INDEX idx_content (content) USING GIN ("imp_lib" = "builtin", "parser" = "english")
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+CREATE TABLE tags (id INT NOT NULL, tag INT NOT NULL) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO docs VALUES (1, 1, 'the Quick brown fox', 'the Quick brown fox'), (2, 2, 'the lazy dog', 'the lazy dog'), (3, 1, 'quick quick FOX', 'quick quick FOX'), (4, 3, 'a slow green turtle', 'a slow green turtle'), (5, 3, NULL, NULL), (6, 2, '', '');
+-- result:
+-- !result
+INSERT INTO tags VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50), (6, 60);
+-- result:
+-- !result
+SELECT id, content MATCH 'fox', content MATCH_ANY 'Dog turtle', content MATCH_ALL 'quick fox', content MATCH 'qu%' FROM docs ORDER BY id;
+-- result:
+1	1	0	1	1
+2	0	1	0	0
+3	1	0	1	1
+4	0	1	0	0
+5	None	None	None	None
+6	0	0	0	0
+-- !result
+SELECT id, NOT (content MATCH 'fox') FROM docs ORDER BY id;
+-- result:
+1	0
+2	1
+3	0
+4	1
+5	None
+6	1
+-- !result
+SELECT id, CASE WHEN content MATCH 'fox' THEN 'fox' WHEN content MATCH_ANY 'dog' THEN 'dog' ELSE 'other' END FROM docs ORDER BY id;
+-- result:
+1	fox
+2	dog
+3	fox
+4	other
+5	other
+6	other
+-- !result
+SELECT count(if(content MATCH 'fox', 1, NULL)), sum(if(content MATCH_ANY 'dog turtle', 1, 0)) FROM docs;
+-- result:
+2	2
+-- !result
+SELECT d.id FROM docs d JOIN tags t ON d.id = t.id WHERE d.content MATCH 'fox' OR t.tag = 20 ORDER BY d.id;
+-- result:
+1
+2
+3
+-- !result
+SELECT d.id, t.tag FROM docs d LEFT JOIN tags t ON d.id = t.id AND d.content MATCH_ANY 'fox turtle' ORDER BY d.id;
+-- result:
+1	10
+2	None
+3	30
+4	40
+5	None
+6	None
+-- !result
+SELECT id FROM docs WHERE content MATCH 'fox' ORDER BY id;
+-- result:
+1
+3
+-- !result
+SELECT id FROM docs WHERE content MATCH_ALL 'quick fox' OR cat = 3 ORDER BY id;
+-- result:
+1
+3
+4
+5
+-- !result
+SET enable_gin_filter = false;
+-- result:
+-- !result
+SELECT id FROM docs WHERE content MATCH 'fox' ORDER BY id;
+-- result:
+1
+3
+-- !result
+SELECT id FROM docs WHERE content MATCH_ALL 'quick fox' OR cat = 3 ORDER BY id;
+-- result:
+1
+3
+4
+5
+-- !result
+SET enable_gin_filter = true;
+-- result:
+-- !result
+SELECT id FROM docs WHERE plain MATCH 'fox';
+-- result:
+E: (1064, "Getting analyzing error. Detail message: MATCH requires a GIN index on column 'plain'.")
+-- !result
+SELECT id, plain MATCH_ANY 'fox' FROM docs;
+-- result:
+E: (1064, "Getting analyzing error. Detail message: MATCH requires a GIN index on column 'plain'.")
+-- !result
+DROP DATABASE db_${uuid0};
+-- result:
+-- !result
+-- name: test_gin_match_row_fallback_clucene @native
+CREATE DATABASE db_${uuid0};
+-- result:
+-- !result
+USE db_${uuid0};
+-- result:
+-- !result
+CREATE TABLE docs (
+  id INT NOT NULL,
+  cat INT NOT NULL,
+  content VARCHAR(1000) NULL,
+  plain VARCHAR(1000) NULL,
+  INDEX idx_content (content) USING GIN ("imp_lib" = "clucene", "parser" = "english")
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+CREATE TABLE tags (id INT NOT NULL, tag INT NOT NULL) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO docs VALUES (1, 1, 'the Quick brown fox', 'the Quick brown fox'), (2, 2, 'the lazy dog', 'the lazy dog'), (3, 1, 'quick quick FOX', 'quick quick FOX'), (4, 3, 'a slow green turtle', 'a slow green turtle'), (5, 3, NULL, NULL), (6, 2, '', '');
+-- result:
+-- !result
+INSERT INTO tags VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50), (6, 60);
+-- result:
+-- !result
+SELECT id, content MATCH 'fox', content MATCH_ANY 'Dog turtle', content MATCH_ALL 'quick fox', content MATCH 'qu%' FROM docs ORDER BY id;
+-- result:
+1	1	0	1	1
+2	0	1	0	0
+3	1	0	1	1
+4	0	1	0	0
+5	None	None	None	None
+6	0	0	0	0
+-- !result
+SELECT id, NOT (content MATCH 'fox') FROM docs ORDER BY id;
+-- result:
+1	0
+2	1
+3	0
+4	1
+5	None
+6	1
+-- !result
+SELECT id, CASE WHEN content MATCH 'fox' THEN 'fox' WHEN content MATCH_ANY 'dog' THEN 'dog' ELSE 'other' END FROM docs ORDER BY id;
+-- result:
+1	fox
+2	dog
+3	fox
+4	other
+5	other
+6	other
+-- !result
+SELECT count(if(content MATCH 'fox', 1, NULL)), sum(if(content MATCH_ANY 'dog turtle', 1, 0)) FROM docs;
+-- result:
+2	2
+-- !result
+SELECT d.id FROM docs d JOIN tags t ON d.id = t.id WHERE d.content MATCH 'fox' OR t.tag = 20 ORDER BY d.id;
+-- result:
+1
+2
+3
+-- !result
+SELECT d.id, t.tag FROM docs d LEFT JOIN tags t ON d.id = t.id AND d.content MATCH_ANY 'fox turtle' ORDER BY d.id;
+-- result:
+1	10
+2	None
+3	30
+4	40
+5	None
+6	None
+-- !result
+SELECT id FROM docs WHERE content MATCH 'fox' ORDER BY id;
+-- result:
+1
+3
+-- !result
+SELECT id FROM docs WHERE content MATCH_ALL 'quick fox' OR cat = 3 ORDER BY id;
+-- result:
+1
+3
+4
+5
+-- !result
+SET enable_gin_filter = false;
+-- result:
+-- !result
+SELECT id FROM docs WHERE content MATCH 'fox' ORDER BY id;
+-- result:
+1
+3
+-- !result
+SELECT id FROM docs WHERE content MATCH_ALL 'quick fox' OR cat = 3 ORDER BY id;
+-- result:
+1
+3
+4
+5
+-- !result
+SET enable_gin_filter = true;
+-- result:
+-- !result
+SELECT id FROM docs WHERE plain MATCH 'fox';
+-- result:
+E: (1064, "Getting analyzing error. Detail message: MATCH requires a GIN index on column 'plain'.")
+-- !result
+SELECT id, plain MATCH_ANY 'fox' FROM docs;
+-- result:
+E: (1064, "Getting analyzing error. Detail message: MATCH requires a GIN index on column 'plain'.")
+-- !result
+DROP DATABASE db_${uuid0};
+-- result:
+-- !result

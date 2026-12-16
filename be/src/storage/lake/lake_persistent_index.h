@@ -238,7 +238,12 @@ public:
     static Status parallel_major_compact(LakePersistentIndexParallelCompactMgr* compact_mgr, TabletManager* tablet_mgr,
                                          const TabletMetadataPtr& metadata, TxnLogPB* txn_log, bool unshare = false);
 
-    Status apply_opcompaction(const TabletMetadataPtr& metadata, const TxnLogPB_OpCompaction& op_compaction);
+    // Replaces the input sstable filesets of |op_compaction| with its output sstables. If none of the input filesets
+    // is in the index (a full replication or an index rebuild replaced them), leaves the index unchanged: sets
+    // |*applied| to false and returns OK when |applied| is given, else returns InternalError. Otherwise |*applied|
+    // is set to true.
+    Status apply_opcompaction(const TabletMetadataPtr& metadata, const TxnLogPB_OpCompaction& op_compaction,
+                              bool* applied = nullptr);
 
     // Write the sstables into |builder|'s metadata. |wait_inflight_flushes|: wait for the async flushes
     // still running and persist them too; the publish passes true when its load rebuilt rows from

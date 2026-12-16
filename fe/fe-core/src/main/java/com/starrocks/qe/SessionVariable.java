@@ -736,6 +736,8 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String ENABLE_DELTA_LAKE_FUNCTION_PREDICATE_PRUNING =
             "enable_delta_lake_function_predicate_pruning";
     public static final String ENABLE_HIVE_FUNCTION_PREDICATE_PRUNING = "enable_hive_function_predicate_pruning";
+    public static final String ENABLE_FLUSS_FUNCTION_PREDICATE_PRUNING = "enable_fluss_function_predicate_pruning";
+    public static final String ENABLE_PAIMON_FUNCTION_PREDICATE_PRUNING = "enable_paimon_function_predicate_pruning";
 
     public static final String DISABLE_TABLE_STATS_FROM_METADATA_FOR_SINGLE_TABLE =
             "disable_table_stats_from_metadata_for_single_table";
@@ -2116,7 +2118,9 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VariableMgr.VarAttr(name = ENABLE_LOW_CARDINALITY_OPTIMIZE_FOR_UNION_ALL)
     private boolean enableLowCardinalityOptimizeForUnionAll = true;
 
-    @VariableMgr.VarAttr(name = LOW_CARDINALITY_OPTIMIZE_V2)
+    // Deprecated: the v1 global dict rewrite was removed and v2 is always used.
+    // Kept as a no-op so existing SET statements and query dumps still work.
+    @VariableMgr.VarAttr(name = LOW_CARDINALITY_OPTIMIZE_V2, flag = VariableMgr.INVISIBLE)
     private boolean useLowCardinalityOptimizeV2 = true;
 
     // Deprecated: global dict on lake was removed. Kept as a no-op so existing SET statements still work.
@@ -3430,11 +3434,10 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = SCAN_OR_TO_UNION_THRESHOLD, flag = VariableMgr.INVISIBLE)
     private long scanOrToUnionThreshold = 50000000;
 
-    // Disable the one-tablet optimization (one-phase aggregation / single-tablet gather output) when the
-    // single selected tablet's fuzzy row count exceeds this value; such a large tablet would otherwise be
-    // scanned and aggregated serially on one node. Default 10000000 (10M rows) enables the gate for
-    // genuinely large tablets while sparing small/medium ones; set to -1 to disable the gate entirely and
-    // keep the pre-existing one-tablet behavior regardless of tablet size.
+    // Gate one-phase aggregation and direct output by the selected tablet's fuzzy row count.
+    // On an oversized range tablet, a histogram on the leading key can still establish that
+    // the selected range is small (StatisticsCalcUtils.isSmallSingleTabletRange).
+    // Set to -1 to disable the gate entirely.
     @VarAttr(name = ONE_TABLET_OPT_MAX_TABLET_ROWS)
     private long oneTabletOptMaxTabletRows = 10000000;
 
@@ -3539,10 +3542,12 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = CROSS_JOIN_COST_PENALTY, flag = VariableMgr.INVISIBLE)
     private long crossJoinCostPenalty = 1000000;
 
-    @VarAttr(name = CBO_PREPARE_METADATA_THREAD_POOL_SIZE)
+    // Deprecated: parallel metadata preparation was removed. Kept as no-ops so existing SET statements and
+    // SET_VAR hints still work.
+    @VarAttr(name = CBO_PREPARE_METADATA_THREAD_POOL_SIZE, flag = VariableMgr.INVISIBLE)
     private int prepareMetadataPoolSize = 16;
 
-    @VarAttr(name = CBO_ENABLE_PARALLEL_PREPARE_METADATA)
+    @VarAttr(name = CBO_ENABLE_PARALLEL_PREPARE_METADATA, flag = VariableMgr.INVISIBLE)
     private boolean enableParallelPrepareMetadata = false;
 
     // The percentage of rows that need to be contained in MCVs so that MCV propagation through operators is enabled
@@ -3574,22 +3579,6 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnableVectorIndexRefine(boolean enableVectorIndexRefine) {
         this.enableVectorIndexRefine = enableVectorIndexRefine;
-    }
-
-    public int getPrepareMetadataPoolSize() {
-        return prepareMetadataPoolSize;
-    }
-
-    public void setPrepareMetadataPoolSize(int prepareMetadataPoolSize) {
-        this.prepareMetadataPoolSize = prepareMetadataPoolSize;
-    }
-
-    public boolean enableParallelPrepareMetadata() {
-        return enableParallelPrepareMetadata;
-    }
-
-    public void setEnableParallelPrepareMetadata(boolean enableParallelPrepareMetadata) {
-        this.enableParallelPrepareMetadata = enableParallelPrepareMetadata;
     }
 
     public void setAnnParams(String annParams) {
@@ -3654,9 +3643,20 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = ENABLE_DELTA_LAKE_FUNCTION_PREDICATE_PRUNING)
     private boolean enableDeltaLakeFunctionPredicatePruning = true;
 
-    // Prune Hive partitions and row groups on the column preimage of predicates on functions of it (year(), ...).
+    // Prune Hive and Hudi partitions and row groups on the column preimage of predicates on functions of it
+    // (year(), ...), and prune their partitions by any expression over partition columns.
     @VarAttr(name = ENABLE_HIVE_FUNCTION_PREDICATE_PRUNING)
     private boolean enableHiveFunctionPredicatePruning = true;
+
+    // Prune Fluss partitions on the column preimage of predicates on functions of it (year(), ...) and by any
+    // expression over partition columns.
+    @VarAttr(name = ENABLE_FLUSS_FUNCTION_PREDICATE_PRUNING)
+    private boolean enableFlussFunctionPredicatePruning = true;
+
+    // Prune Paimon files on the column preimage of predicates on functions of it (year(), ...), and Paimon splits
+    // by any expression over partition columns.
+    @VarAttr(name = ENABLE_PAIMON_FUNCTION_PREDICATE_PRUNING)
+    private boolean enablePaimonFunctionPredicatePruning = true;
 
     @VarAttr(name = ENABLE_DELTA_LAKE_COLUMN_STATISTICS)
     private boolean enableDeltaLakeColumnStatistics = false;
@@ -3862,6 +3862,22 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnableHiveFunctionPredicatePruning(boolean enableHiveFunctionPredicatePruning) {
         this.enableHiveFunctionPredicatePruning = enableHiveFunctionPredicatePruning;
+    }
+
+    public boolean isEnableFlussFunctionPredicatePruning() {
+        return enableFlussFunctionPredicatePruning;
+    }
+
+    public void setEnableFlussFunctionPredicatePruning(boolean enableFlussFunctionPredicatePruning) {
+        this.enableFlussFunctionPredicatePruning = enableFlussFunctionPredicatePruning;
+    }
+
+    public boolean isEnablePaimonFunctionPredicatePruning() {
+        return enablePaimonFunctionPredicatePruning;
+    }
+
+    public void setEnablePaimonFunctionPredicatePruning(boolean enablePaimonFunctionPredicatePruning) {
+        this.enablePaimonFunctionPredicatePruning = enablePaimonFunctionPredicatePruning;
     }
 
     public boolean enablePaimonColumnStatistics() {
@@ -5607,14 +5623,6 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnableLowCardinalityOptimizeForUnionAll(boolean enableLowCardinalityOptimizeForUnionAll) {
         this.enableLowCardinalityOptimizeForUnionAll = enableLowCardinalityOptimizeForUnionAll;
-    }
-
-    public boolean isUseLowCardinalityOptimizeV2() {
-        return useLowCardinalityOptimizeV2;
-    }
-
-    public void setUseLowCardinalityOptimizeV2(boolean useLowCardinalityOptimizeV2) {
-        this.useLowCardinalityOptimizeV2 = useLowCardinalityOptimizeV2;
     }
 
     public boolean isEnableRewriteGroupingsetsToUnionAll() {

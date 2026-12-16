@@ -14,10 +14,7 @@
 
 package com.starrocks.sql.optimizer.operator.physical;
 
-import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
-import com.google.common.collect.Sets;
-import com.starrocks.catalog.FunctionSet;
 import com.starrocks.common.Pair;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariableConstants;
@@ -41,12 +38,8 @@ import org.apache.commons.collections4.CollectionUtils;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 
 public class PhysicalHashAggregateOperator extends PhysicalOperator {
-    public static final Set<String> COULD_APPLY_LOW_CARD_AGGREGATE_FUNCTION = Sets.newHashSet(
-            FunctionSet.COUNT, FunctionSet.MULTI_DISTINCT_COUNT, FunctionSet.MAX, FunctionSet.MIN
-    );
 
     private final AggType type;
     private final List<ColumnRefOperator> groupBys;
@@ -328,67 +321,4 @@ public class PhysicalHashAggregateOperator extends PhysicalOperator {
         aggregations.values().forEach(d -> set.union(d.getUsedColumns()));
         return set;
     }
-
-    @Override
-    public boolean couldApplyStringDict(Set<Integer> childDictColumns) {
-        Preconditions.checkState(!childDictColumns.isEmpty());
-        ColumnRefSet dictSet = ColumnRefSet.createByIds(childDictColumns);
-
-        for (CallOperator operator : aggregations.values()) {
-            if (couldApplyStringDict(operator, dictSet)) {
-                return true;
-            }
-        }
-
-        for (ColumnRefOperator groupBy : groupBys) {
-            if (childDictColumns.contains(groupBy.getId())) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private boolean couldApplyStringDict(CallOperator operator, ColumnRefSet dictSet) {
-        for (ScalarOperator child : operator.getChildren()) {
-            if (!(child instanceof ColumnRefOperator)) {
-                return false;
-            }
-        }
-        ColumnRefSet usedColumns = operator.getUsedColumns();
-        if (usedColumns.isIntersect(dictSet)) {
-            return COULD_APPLY_LOW_CARD_AGGREGATE_FUNCTION.contains(operator.getFnName());
-        }
-        return true;
-    }
-
-    public void fillDisableDictOptimizeColumns(ColumnRefSet resultSet, Set<Integer> dictColIds) {
-        ColumnRefSet dictSet = new ColumnRefSet();
-        dictColIds.forEach(dictSet::union);
-        final ScalarOperator predicate = getPredicate();
-        getAggregations().forEach((k, v) -> {
-            if (resultSet.contains(k.getId())) {
-                resultSet.union(v.getUsedColumns());
-            } else {
-                if (!couldApplyStringDict(v, dictSet)) {
-                    resultSet.union(v.getUsedColumns());
-                }
-
-                // disable DictOptimize when having predicate couldn't push down
-                if (predicate != null && predicate.getUsedColumns().isIntersect(k.getUsedColumns())) {
-                    resultSet.union(v.getUsedColumns());
-                }
-            }
-        });
-        // Now we disable DictOptimize when group by predicate couldn't push down
-        if (predicate != null) {
-            final ColumnRefSet predicateUsedColumns = predicate.getUsedColumns();
-            for (Integer dictColId : dictColIds) {
-                if (predicateUsedColumns.contains(dictColId)) {
-                    resultSet.union(dictColId);
-                }
-            }
-        }
-    }
-
 }

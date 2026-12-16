@@ -549,6 +549,7 @@ public class CompactionScheduler extends Daemon {
             request.encryptionMeta = GlobalStateMgr.getCurrentState().getKeyMgr().getCurrentKEKAsEncryptionMeta();
             request.forceBaseCompaction = manualCompaction;
             request.allowBaseCompaction = allowBaseCompaction;
+            request.enableTabletWriteLog = table.enableTabletWriteLog();
             request.unshareSegments = priority == PartitionStatistics.CompactionPriority.UNSHARE;
 
             // Set parallel compaction configuration if enabled via table property
@@ -612,6 +613,7 @@ public class CompactionScheduler extends Daemon {
             request.encryptionMeta = GlobalStateMgr.getCurrentState().getKeyMgr().getCurrentKEKAsEncryptionMeta();
             request.forceBaseCompaction = manualCompaction;
             request.allowBaseCompaction = allowBaseCompaction(table, manualCompaction);
+            request.enableTabletWriteLog = table.enableTabletWriteLog();
             request.skipWriteTxnlog = true;
             request.unshareSegments = priority == PartitionStatistics.CompactionPriority.UNSHARE;
 

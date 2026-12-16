@@ -29,6 +29,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.regex.Pattern;
 
 public class MetricsTest extends StarRocksTestBase {
 
@@ -140,6 +141,71 @@ public class MetricsTest extends StarRocksTestBase {
         Assertions.assertEquals(m.getLabels().size(), 2);
         Assertions.assertEquals(m.getLabels().get(0).getValue(), "v1");
         Assertions.assertEquals(m.getLabels().get(1).getValue(), "v2");
+    }
+
+    private static Metric onlyMetric(String name, Metric.MetricUnit unit) {
+        List<Metric> metrics = MetricRepo.getMetricsByName(name);
+        Assertions.assertEquals(1, metrics.size(), name);
+        Assertions.assertEquals(name, metrics.get(0).getName());
+        Assertions.assertEquals(unit, metrics.get(0).getUnit());
+        return metrics.get(0);
+    }
+
+    @Test
+    public void testMemoryMetrics() {
+        Metric heapActualSize = onlyMetric(MetricRepo.HEAP_ACTUAL_SIZE_BYTES, Metric.MetricUnit.BYTES);
+        Metric heapMemoryRatio = onlyMetric(MetricRepo.HEAP_MEMORY_RATIO, Metric.MetricUnit.PERCENT);
+        Metric processMemoryBytes = onlyMetric(MetricRepo.PROCESS_MEMORY_BYTES, Metric.MetricUnit.BYTES);
+        Metric processMemoryRatio = onlyMetric(MetricRepo.PROCESS_MEMORY_RATIO, Metric.MetricUnit.PERCENT);
+        Assertions.assertEquals("heap_actual_size_bytes", heapActualSize.getName());
+        Assertions.assertEquals("heap_memory_ratio", heapMemoryRatio.getName());
+        Assertions.assertEquals("process_memory_bytes", processMemoryBytes.getName());
+        Assertions.assertEquals("process_memory_ratio", processMemoryRatio.getName());
+
+        // what the old generation held after its last collection, by itself and over the maximum heap size
+        Assertions.assertTrue((Long) heapActualSize.getValue() >= 0);
+        double heapPercent = (Double) heapMemoryRatio.getValue();
+        Assertions.assertTrue(heapPercent >= 0 && heapPercent <= 100, "percent: " + heapPercent);
+
+        // the resident set size of the process, by itself and over its memory limit. Whether this JVM can
+        // read them depends on where the test runs (no /proc outside Linux, a JVM that does not tell the
+        // limit), so -1 is accepted; ProcessMemoryStatsTest checks the values with fixtures.
+        long rssBytes = (Long) processMemoryBytes.getValue();
+        double processPercent = (Double) processMemoryRatio.getValue();
+        Assertions.assertTrue(rssBytes > 0 || rssBytes == -1L, "rss: " + rssBytes);
+        Assertions.assertTrue(processPercent > 0 || processPercent == -1.0, "percent: " + processPercent);
+        if (rssBytes == -1L) {
+            Assertions.assertEquals(-1.0, processPercent, 0);
+        }
+
+        PrometheusMetricVisitor prometheusVisitor = new PrometheusMetricVisitor("starrocks_fe");
+        JsonMetricVisitor jsonVisitor = new JsonMetricVisitor("starrocks_fe");
+        SimpleCoreMetricVisitor coreVisitor = new SimpleCoreMetricVisitor("starrocks_fe");
+        for (Metric metric : Arrays.asList(heapActualSize, heapMemoryRatio, processMemoryBytes, processMemoryRatio)) {
+            prometheusVisitor.visit(metric);
+            jsonVisitor.visit(metric);
+            coreVisitor.visit(metric);
+        }
+        String prometheus = prometheusVisitor.build();
+        String json = jsonVisitor.build();
+        logSysInfo(prometheus);
+        logSysInfo(json);
+
+        // bytes are whole numbers, percentages have at most two decimals; -1 stands for "can not be read"
+        assertExported(prometheus, json, "heap_actual_size_bytes", "bytes", "\\d+");
+        assertExported(prometheus, json, "heap_memory_ratio", "percent", "\\d+\\.\\d{1,2}");
+        assertExported(prometheus, json, "process_memory_bytes", "bytes", "(-1|\\d+)");
+        assertExported(prometheus, json, "process_memory_ratio", "percent", "(-1\\.0|\\d+\\.\\d{1,2})");
+
+        // the core visitor prints only the metrics on its own list, and these four are not on it
+        Assertions.assertEquals("", coreVisitor.build());
+    }
+
+    private static void assertExported(String prometheus, String json, String name, String unit, String value) {
+        Assertions.assertTrue(Pattern.compile("# TYPE starrocks_fe_" + name + " gauge\\n"
+                + "starrocks_fe_" + name + " " + value + "\\n").matcher(prometheus).find(), prometheus);
+        Assertions.assertTrue(Pattern.compile("\\{\"tags\":\\{\"metric\":\"" + name + "\"},"
+                + "\"unit\":\"" + unit + "\",\"value\":" + value + "}").matcher(json).find(), json);
     }
 
     @Test

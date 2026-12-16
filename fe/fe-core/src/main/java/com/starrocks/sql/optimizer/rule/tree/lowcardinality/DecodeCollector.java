@@ -241,12 +241,17 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
         initContext(context);
     }
 
+    // A MATCH reads its column as a string in the storage layer, so the rewrite must not hand it dict codes. A column
+    // the scan reads with a global dict stays a string for the MATCH (initContext skips it); a column no dict column
+    // defines is never encoded. Only a column defined on a dict column elsewhere, such as through a view's
+    // projection, cannot be kept a string: then the rewrite is skipped altogether.
     public boolean isValidMatchChildren() {
-        if (matchChildren.isEmpty()) {
-            return true;
+        for (int cid : matchChildren.getColumnIds()) {
+            if (!scanColumnRefSet.contains(cid) && stringRefToDefineExprMap.containsKey(cid)) {
+                return false;
+            }
         }
-
-        return scanColumnRefSet.containsAll(matchChildren);
+        return true;
     }
 
     private void fillDisableStringColumns() {
@@ -1497,8 +1502,11 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
                 }
 
                 // whole expression support dictionary, define new dict column
-                // only support varchar/array<varchar> column
-                if (exprs.contains(value) && supportLowCardinality(value.getType())) {
+                // only support varchar/array<varchar> column. The output column has to be one too: the JSON path
+                // rewrite assigns the VARCHAR sub-column to the CHAR output of CAST(j->'$.k' AS CHAR), and
+                // DecodeContext does not handle a CHAR dict column
+                if (exprs.contains(value) && supportLowCardinality(value.getType())
+                        && supportLowCardinality(key.getType())) {
                     setDefineExpr(key, value, 0);
                     info.outputStringColumns.union(key.getId());
                 }
@@ -1704,6 +1712,13 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
                     if (!newChild.isConstant()) {
                         if (newChild.isColumnRef()) {
                             int idx = FunctionSet.NAMED_STRUCT.equals(call.getFnName()) ? i / 2 : i;
+                            // the field has to support low cardinality too, like a projection output: the JSON path
+                            // rewrite passes the VARCHAR sub-column to the CHAR field of
+                            // named_struct('k', CAST(j->'$.k' AS CHAR)), and a CHAR field cannot hold the codes.
+                            // Decode the arguments instead of encoding the struct
+                            if (!supportLowCardinality(structType.getField(idx).getType())) {
+                                return forbidden(newChildren, call);
+                            }
                             fieldMap.put(structType.getField(idx).getName(), (ColumnRefOperator) newChild);
                         }
                     }

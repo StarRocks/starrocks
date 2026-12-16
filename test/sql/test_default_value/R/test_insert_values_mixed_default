@@ -1,0 +1,83 @@
+-- name: test_insert_values_mixed_default
+CREATE DATABASE mixed_default_${uuid0};
+-- result:
+-- !result
+USE mixed_default_${uuid0};
+-- result:
+-- !result
+CREATE TABLE mixed_defaults_${uuid0} (
+    id INT NOT NULL, a ARRAY<INT> NULL DEFAULT NULL, m MAP<INT,INT> NULL,
+    s STRUCT<x INT,y INT> NULL, n INT NOT NULL DEFAULT '17'
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+-- result:
+-- !result
+INSERT INTO mixed_defaults_${uuid0} VALUES
+    (1, DEFAULT, MAP<INT,INT>{1:2}, DEFAULT, DEFAULT),
+    (2, DEFAULT, DEFAULT, DEFAULT, DEFAULT),
+    (3, [7,8], DEFAULT, named_struct('x',1,'y',2), 25),
+    (4, DEFAULT, NULL, named_struct('x',3,'y',4), DEFAULT),
+    (5, NULL, DEFAULT, NULL, DEFAULT);
+-- result:
+-- !result
+INSERT INTO mixed_defaults_${uuid0} (a,id) VALUES ([9],6),(DEFAULT,7);
+-- result:
+-- !result
+INSERT INTO mixed_defaults_${uuid0} VALUES (8,DEFAULT,DEFAULT,DEFAULT,DEFAULT),(9,[10],NULL,NULL,DEFAULT);
+-- result:
+-- !result
+INSERT INTO mixed_defaults_${uuid0} VALUES (10,DEFAULT,DEFAULT,DEFAULT,DEFAULT),(11,[1],NULL,NULL,1),(12,2,NULL,NULL,1);
+-- result:
+E: (1064, "Getting analyzing error. Detail message: Incompatible return types 'ARRAY<TINYINT>' and 'TINYINT'.")
+-- !result
+[ORDER]SELECT id,a,m,s,n FROM mixed_defaults_${uuid0} ORDER BY id;
+-- result:
+1	None	{1:2}	None	17
+2	None	None	None	17
+3	[7,8]	None	{"x":1,"y":2}	25
+4	None	None	{"x":3,"y":4}	17
+5	None	None	None	17
+6	[9]	None	None	17
+7	None	None	None	17
+8	None	None	None	17
+9	[10]	None	None	17
+-- !result
+CREATE TABLE mixed_auto_${uuid0} (
+    id BIGINT NOT NULL, seq BIGINT NOT NULL AUTO_INCREMENT,
+    a ARRAY<INT> NULL, n INT NOT NULL DEFAULT '17'
+) PRIMARY KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ('replication_num'='1', 'replicated_storage'='true');
+-- result:
+-- !result
+INSERT INTO mixed_auto_${uuid0} VALUES (1,DEFAULT,[1],1),(2,100,[2],2);
+-- result:
+-- !result
+INSERT INTO mixed_auto_${uuid0} VALUES (3,200,[3],3),(4,DEFAULT,[4],4);
+-- result:
+-- !result
+INSERT INTO mixed_auto_${uuid0} VALUES (5,DEFAULT,[5],5),(6,NULL,[6],6);
+-- result:
+E: (1064, 'Getting analyzing error. Detail message:  `NULL` value is not supported for an AUTO_INCREMENT column: seq You can use `default` for an AUTO INCREMENT column.')
+-- !result
+SET enable_insert_partial_update = true;
+-- result:
+-- !result
+INSERT INTO mixed_auto_${uuid0} (id,n) VALUES (1,DEFAULT),(2,80);
+-- result:
+-- !result
+INSERT INTO mixed_auto_${uuid0} (id,a) VALUES (1,DEFAULT),(2,[9]);
+-- result:
+-- !result
+SET enable_insert_partial_update = default;
+-- result:
+-- !result
+[ORDER]SELECT id, CASE id WHEN 2 THEN seq=100 WHEN 3 THEN seq=200 ELSE seq>0 END AS seq_ok, a, n
+FROM mixed_auto_${uuid0} ORDER BY id;
+-- result:
+1	1	None	17
+2	1	[9]	80
+3	1	[3]	3
+4	1	[4]	4
+-- !result
+CLEANUP {
+DROP DATABASE IF EXISTS default_catalog.mixed_default_${uuid0} FORCE;
+} END CLEANUP

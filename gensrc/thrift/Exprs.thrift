@@ -266,6 +266,11 @@ struct TExprNode {
 
   // Only explicit CAST(x AS CHAR(N)) truncates. Absent/false preserves assignment cast semantics.
   61: optional bool cast_char_truncate
+
+  // For MATCH_EXPR: the properties of the GIN index on the matched column, so a MATCH that the scan cannot
+  // answer from the index (e.g. one above a join or in a projection) is evaluated row by row with the
+  // same tokenizer. Absent when the matched column could not be traced to an indexed base column.
+  62: optional map<string, string> match_gin_properties
 }
 
 struct TPartitionLiteral {

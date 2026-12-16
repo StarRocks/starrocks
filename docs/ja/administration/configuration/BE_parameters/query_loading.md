@@ -220,6 +220,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
   - この項目のデフォルト値は、StarRocks v2.4以降、`true`から`false`に変更されました。
 - 導入バージョン: -
 
+### enable_distinct_agg_output_new_keys
+
+- デフォルト: true
+- タイプ: ブール
+- 単位: -
+- 変更可能: はい
+- 説明: DISTINCT 集計の最終フェーズで、すべての入力が届いた後にハッシュセット全体を出力する代わりに、キーがハッシュセットに初めて挿入された時点でそのキーを出力するかどうか。集計に LIMIT や HAVING 述語がなく、Spill、Query Cache、バケット単位の処理を使用しない場合にのみ適用されます。実行中のクエリは開始時に読み取った値を使用します。有効な場合、その集計のクエリプロファイルに `OutputNewKeys: true` が表示されます。
+- 導入バージョン: -
+
 ### enable_bitmap_index_memory_page_cache
 
 - デフォルト: true
@@ -752,15 +761,6 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 説明: GCが期限切れのデータをクリーンアップする時間間隔。
 - 導入バージョン: -
 
-### pipeline_analytic_enable_ignore_nulls_streaming
-
-- デフォルト: true
-- タイプ: Boolean
-- 単位: -
-- 変更可能: はい
-- 説明: `IGNORE NULLS` を指定したウィンドウ関数をストリーミング方式で計算するかどうか。有効にすると、不要になった行は計算の進行に合わせて入力バッファから解放され、パーティション全体をメモリに保持しません。`false` に設定すると、パーティション全体をマテリアライズする従来の方式に戻ります。
-- 導入バージョン: v4.2.0
-
 ### pipeline_connector_scan_thread_num_per_cpu
 
 - デフォルト: 8
@@ -1257,6 +1257,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 変更可能: はい
 - 説明: スピルするソートオペレーターを、ポーリングスピンの代わりにパイプラインイベントスケジューラーで駆動します。
 - 導入バージョン: v4.2.0
+
+### enable_simd_csv
+
+- デフォルト: true
+- 型: Boolean
+- 単位: -
+- 変更可能: はい
+- 説明: CSV リーダーが CSV データの行をフィールドに分割する際に SIMD 命令を使用するかどうかを指定します。この項目は CSV データの解析速度にのみ影響し、どちらの値でも解析結果の行は同じです。変更は、変更後に開かれるデータファイルと Stream Load ジョブに適用されます。
+- 導入バージョン: -
 
 ### enable_stream_load_verbose_log
 

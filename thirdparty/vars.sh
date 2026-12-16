@@ -516,10 +516,10 @@ BENCHGEN_MD5SUM="fd97eb82eb4c629d7916b6d012c7e81d"
 # paimon-cpp
 # NOTE: all its third-party deps are BUNDLED and downloaded by its own cmake
 # at build time (network required when building this package)
-PAIMON_CPP_DOWNLOAD="https://github.com/apache/paimon-cpp/releases/download/v0.3.0/apache-paimon-cpp-0.3.0-src.tgz"
-PAIMON_CPP_NAME="apache-paimon-cpp-0.3.0-src.tgz"
-PAIMON_CPP_SOURCE="paimon-cpp-0.3.0"
-PAIMON_CPP_MD5SUM="e82940588fa423926cb47b2617cf21dc"
+PAIMON_CPP_DOWNLOAD="https://archive.apache.org/dist/paimon/paimon-cpp-0.4.0/apache-paimon-cpp-0.4.0-src.tgz"
+PAIMON_CPP_NAME="apache-paimon-cpp-0.4.0-src.tgz"
+PAIMON_CPP_SOURCE="paimon-cpp-0.4.0"
+PAIMON_CPP_MD5SUM="f62b384ccb9ad325acf5f248c2fe7877"
 
 # nsjail, the sandbox a deployment can launch Python UDF workers under (see the
 # PyWorkerManager launch hook in be/src/exprs/udf/python/env.h)
@@ -577,6 +577,17 @@ TP_ARCHIVES="CLUCENE LIBEVENT OPENSSL THRIFT PROTOBUF GFLAGS GLOG GTEST RAPIDJSO
             BENCHMARK FAST_FLOAT STARCACHE STREAMVBYTE JANSSON AVRO SERDES GCS_CONNECTOR LZO2 DATASKETCHES \
             FIU LIBDEFLATE LLVM ABSL CARES GRPC SIMDUTF TENANN POCO ICU XSIMD LIBXML2 AZURE LIBDIVIDE PPROF FLAMEGRAPH XXHASH \
             BLAKE3 BENCHGEN PAIMON_CPP LIBNL KAFEL NSJAIL PROMETHEUS_CPP CRC32C NLOHMANN_JSON GOOGLE_CLOUD_CPP"
+
+# Prebuilt Lance packages use the CentOS7 glibc floor for newer Linux distributions too.
+LANCE_SUPPORTED=0
+if [[ "$(uname -s)" == "Linux" ]]; then
+    lance_glibc_version="$(getconf GNU_LIBC_VERSION 2>/dev/null || true)"
+    if [[ "${lance_glibc_version}" =~ ^glibc\ ([0-9]+)\.([0-9]+) ]] && \
+            (( BASH_REMATCH[1] > 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 17) )); then
+        LANCE_SUPPORTED=1
+        TP_ARCHIVES="${TP_ARCHIVES} LANCE"
+    fi
+fi
 
 if [[ -n "${STARROCKS_TP_VARS_OVERRIDE:-}" ]]; then
     . "${STARROCKS_TP_VARS_OVERRIDE}"

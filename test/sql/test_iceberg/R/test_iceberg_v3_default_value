@@ -1,16 +1,12 @@
 -- name: testIcebergV3DefaultValueCreateTable
-shell: ossutil64 mkdir oss://${oss_bucket}/test_iceberg_v3_default_value/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_v3_default_value/${uuid0} > /dev/null
 -- result:
 0
 
 -- !result
-create external catalog `ice_def_hadoop${uuid0}`
-properties (
-"type"  =  "iceberg",
-"iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="oss://${oss_bucket}/test_iceberg_v3_default_value/${uuid0}"
-);
+function: create_catalog("ice_def_hadoop${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_v3_default_value/${uuid0}"})
 -- result:
+None
 -- !result
 create database ice_def_hadoop${uuid0}.ice_def_db${uuid0};
 -- result:
@@ -33,27 +29,19 @@ name	VARCHAR(1073741824)	Yes	false	None		None
 age	INT	Yes	false	18		None
 score	DOUBLE	Yes	false	100.0		None
 -- !result
-drop catalog ice_def_hadoop${uuid0};
--- result:
--- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_v3_default_value/${uuid0} >/dev/null || echo "exit 0" >/dev/null
--- result:
-0
-
--- !result
+CLEANUP {
+drop catalog if exists ice_def_hadoop${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_v3_default_value/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+} END CLEANUP
 -- name: testIcebergV3DefaultValueInsertAndRead
-shell: ossutil64 mkdir oss://${oss_bucket}/test_iceberg_v3_default_value_insert/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_v3_default_value_insert/${uuid0} > /dev/null
 -- result:
 0
 
 -- !result
-create external catalog `ice_def_insert${uuid0}`
-properties (
-"type"  =  "iceberg",
-"iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="oss://${oss_bucket}/test_iceberg_v3_default_value_insert/${uuid0}"
-);
+function: create_catalog("ice_def_insert${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_v3_default_value_insert/${uuid0}"})
 -- result:
+None
 -- !result
 create database ice_def_insert${uuid0}.ice_def_db${uuid0};
 -- result:
@@ -94,27 +82,19 @@ select * from ice_def_insert${uuid0}.ice_def_db${uuid0}.insert_test order by id;
 3	charlie	20
 4	david	25
 -- !result
-drop catalog ice_def_insert${uuid0};
--- result:
--- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_v3_default_value_insert/${uuid0} >/dev/null || echo "exit 0" >/dev/null
--- result:
-0
-
--- !result
+CLEANUP {
+drop catalog if exists ice_def_insert${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_v3_default_value_insert/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+} END CLEANUP
 -- name: testIcebergV3DefaultValueAlterColumn
-shell: ossutil64 mkdir oss://${oss_bucket}/test_iceberg_v3_default_value_alter/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_v3_default_value_alter/${uuid0} > /dev/null
 -- result:
 0
 
 -- !result
-create external catalog `ice_def_alter${uuid0}`
-properties (
-"type"  =  "iceberg",
-"iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="oss://${oss_bucket}/test_iceberg_v3_default_value_alter/${uuid0}"
-);
+function: create_catalog("ice_def_alter${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_v3_default_value_alter/${uuid0}"})
 -- result:
+None
 -- !result
 create database ice_def_alter${uuid0}.ice_def_db${uuid0};
 -- result:
@@ -147,27 +127,19 @@ select * from ice_def_alter${uuid0}.ice_def_db${uuid0}.alter_test order by id;
 1	item1	active
 2	item2	inactive
 -- !result
-drop catalog ice_def_alter${uuid0};
--- result:
--- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_v3_default_value_alter/${uuid0} >/dev/null || echo "exit 0" >/dev/null
--- result:
-0
-
--- !result
+CLEANUP {
+drop catalog if exists ice_def_alter${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_v3_default_value_alter/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+} END CLEANUP
 -- name: testIcebergV3DefaultValueMultipleTypes
-shell: ossutil64 mkdir oss://${oss_bucket}/test_iceberg_v3_default_value_types/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_v3_default_value_types/${uuid0} > /dev/null
 -- result:
 0
 
 -- !result
-create external catalog `ice_def_types${uuid0}`
-properties (
-"type"  =  "iceberg",
-"iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="oss://${oss_bucket}/test_iceberg_v3_default_value_types/${uuid0}"
-);
+function: create_catalog("ice_def_types${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_v3_default_value_types/${uuid0}"})
 -- result:
+None
 -- !result
 create database ice_def_types${uuid0}.ice_def_db${uuid0};
 -- result:
@@ -198,27 +170,19 @@ select * from ice_def_types${uuid0}.ice_def_db${uuid0}.types_test order by id;
 1	100	1000000	1.5	3.14159	default_string	1
 2	200	1000000	1.5	3.14159	custom_string	1
 -- !result
-drop catalog ice_def_types${uuid0};
--- result:
--- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_v3_default_value_types/${uuid0} >/dev/null || echo "exit 0" >/dev/null
--- result:
-0
-
--- !result
+CLEANUP {
+drop catalog if exists ice_def_types${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_v3_default_value_types/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+} END CLEANUP
 -- name: testIcebergV3DefaultValueSchemaEvolution
-shell: ossutil64 mkdir oss://${oss_bucket}/test_iceberg_v3_default_value_schema/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_v3_default_value_schema/${uuid0} > /dev/null
 -- result:
 0
 
 -- !result
-create external catalog `ice_def_schema${uuid0}`
-properties (
-"type"  =  "iceberg",
-"iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="oss://${oss_bucket}/test_iceberg_v3_default_value_schema/${uuid0}"
-);
+function: create_catalog("ice_def_schema${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_v3_default_value_schema/${uuid0}"})
 -- result:
+None
 -- !result
 create database ice_def_schema${uuid0}.ice_def_db${uuid0};
 -- result:
@@ -273,27 +237,19 @@ select * from ice_def_schema${uuid0}.ice_def_db${uuid0}.schema_test order by id;
 3	300	50.5	normal
 4	400	99.9	normal
 -- !result
-drop catalog ice_def_schema${uuid0};
--- result:
--- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_v3_default_value_schema/${uuid0} >/dev/null || echo "exit 0" >/dev/null
--- result:
-0
-
--- !result
+CLEANUP {
+drop catalog if exists ice_def_schema${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_v3_default_value_schema/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+} END CLEANUP
 -- name: testIcebergV3RequiredColumnWithDefault
-shell: ossutil64 mkdir oss://${oss_bucket}/test_iceberg_v3_default_value_required/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_v3_default_value_required/${uuid0} > /dev/null
 -- result:
 0
 
 -- !result
-create external catalog `ice_def_req${uuid0}`
-properties (
-"type"  =  "iceberg",
-"iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="oss://${oss_bucket}/test_iceberg_v3_default_value_required/${uuid0}"
-);
+function: create_catalog("ice_def_req${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_v3_default_value_required/${uuid0}"})
 -- result:
+None
 -- !result
 create database ice_def_req${uuid0}.ice_def_db${uuid0};
 -- result:
@@ -363,11 +319,7 @@ alter table ice_def_req${uuid0}.ice_def_db${uuid0}.required_v2 add column age in
 -- result:
 E: (1064, 'column in iceberg table must be nullable, unless it has a default value on a v3 table.')
 -- !result
-drop catalog ice_def_req${uuid0};
--- result:
--- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_v3_default_value_required/${uuid0} >/dev/null || echo "exit 0" >/dev/null
--- result:
-0
-
--- !result
+CLEANUP {
+drop catalog if exists ice_def_req${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_v3_default_value_required/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+} END CLEANUP

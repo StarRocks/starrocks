@@ -493,8 +493,9 @@ void TxnManager::flush_dirs(std::unordered_set<DataDir*>& affected_dirs) {
         i++;
     }
 
-    // wait for all the flush task complete
-    token->wait();
+    // wait for all the flush task complete. A flush that a pool shutdown dropped keeps the OK its entry starts
+    // with, so log the drop itself.
+    WARN_IF_ERROR(token->wait(), "failed to flush tablet meta of some dirs");
     for (const auto& pair : pair_vec) {
         if (!pair.first.ok()) {
             LOG(WARNING) << "failed to flush tablet meta, dir:" << pair.second << " res:" << pair.first;

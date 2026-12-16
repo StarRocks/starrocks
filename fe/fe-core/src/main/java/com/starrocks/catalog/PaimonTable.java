@@ -16,6 +16,7 @@ package com.starrocks.catalog;
 
 import com.google.common.base.Joiner;
 import com.google.common.base.Strings;
+import com.google.common.collect.Sets;
 import com.starrocks.common.util.TimeUtils;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.paimon.PaimonUtils;
@@ -34,8 +35,10 @@ import org.apache.paimon.utils.JsonSerdeUtil;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import static com.starrocks.connector.ConnectorTableId.CONNECTOR_ID_GENERATOR;
@@ -121,6 +124,10 @@ public class PaimonTable extends Table {
         return nativeIdentity;
     }
 
+    public boolean hasNativeWriteIdentity() {
+        return nativeIdentity != null;
+    }
+
     public String getNativeWriteIdentity() {
         String identity = nativeIdentity;
         if (identity == null) {
@@ -133,6 +140,12 @@ public class PaimonTable extends Table {
     public boolean supportInsert() {
         // A cheap type gate only. Every write still passes PaimonWriteCapabilities in analysis and sink construction.
         return paimonNativeTable instanceof FileStoreTable;
+    }
+
+    @Override
+    public Set<TableOperation> getSupportedOperations() {
+        return Sets.newHashSet(TableOperation.READ, TableOperation.CREATE, TableOperation.INSERT,
+                TableOperation.DELETE, TableOperation.DROP, TableOperation.ALTER);
     }
 
     @Override
@@ -169,6 +182,16 @@ public class PaimonTable extends Table {
     @Override
     public List<String> getPartitionColumnNames() {
         return partColumnNames;
+    }
+
+    // Paimon partitions are identity partitions: a partition holds one value of every partition column.
+    @Override
+    public Map<String, Double> getPartitionColumnGranules() {
+        Map<String, Double> granules = new HashMap<>();
+        for (String name : getPartitionColumnNames()) {
+            granules.put(name.toLowerCase(Locale.ROOT), 0.0);
+        }
+        return granules;
     }
 
     @Override

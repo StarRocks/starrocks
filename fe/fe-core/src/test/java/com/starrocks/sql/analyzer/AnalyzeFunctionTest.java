@@ -114,7 +114,7 @@ public class AnalyzeFunctionTest {
     @Test
     public void testScalarGeoOperations() {
         for (String constructor : List.of("ST_GeogFromText(%s)", "ST_GeomFromText(%s, 'EPSG:3857')")) {
-            String type = constructor.contains("Geog") ? "GEOGRAPHY" : "GEOMETRY";
+            String type = constructor.contains("Geog") ? "GEOGRAPHY" : "GEOMETRY('EPSG:3857')";
             for (String wkt : List.of("'POINT (1 2)'", "'POINT EMPTY'", "NULL", "if(v1 IS NULL, NULL, 'POINT (1 2)')")) {
                 String source = " from (select " + String.format(constructor, wkt) + " g, v1 id from t0) t";
                 for (String operator : List.of("=", "<=>", "<", "!=", ">", "<=", ">=")) {

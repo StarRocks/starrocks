@@ -219,6 +219,15 @@ This topic introduces the following types of BE configurations:
   - The default value of this item has been changed from `true` to `false` since StarRocks v2.4.
 - Introduced in: -
 
+### enable_distinct_agg_output_new_keys
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether the final phase of a DISTINCT aggregation outputs each key as soon as it is first inserted into the hash set, instead of outputting the whole hash set after all input has arrived. It applies only when the aggregation has no LIMIT or HAVING predicate and does not use spill, query cache, or per-bucket processing. A running query keeps the value it read when it started. When it takes effect, the query profile of the aggregation shows `OutputNewKeys: true`.
+- Introduced in: -
+
 ### enable_bitmap_index_memory_page_cache
 
 - Default: true 
@@ -778,15 +787,6 @@ This topic introduces the following types of BE configurations:
 - Description: The time interval at which GC cleans expired data.
 - Introduced in: -
 
-### pipeline_analytic_enable_ignore_nulls_streaming
-
-- Default: true
-- Type: Boolean
-- Unit: -
-- Is mutable: Yes
-- Description: Whether to evaluate window functions with `IGNORE NULLS` in streaming mode. When it is enabled, rows that are no longer needed are released from the input buffer as the computation progresses, instead of keeping the whole partition in memory. Set it to `false` to fall back to materializing the whole partition.
-- Introduced in: v4.2.0
-
 ### pipeline_connector_scan_thread_num_per_cpu
 
 - Default: 8
@@ -1282,6 +1282,15 @@ This topic introduces the following types of BE configurations:
 - Is mutable: Yes
 - Description: Controls whether to allow object-storage LIST fallback when lake metadata cache misses during random bucketing size checks. `true` means fallback to LIST metadata files to compute base size (historical behavior, more accurate size estimation). `false` means skip LIST and use `base_size = 0`, which reduces LIST object requests but may delay immutable marking due to less accurate size estimation.
 - Introduced in: 4.1.0, 4.0.7, 3.5.15
+
+### enable_simd_csv
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether the CSV reader uses SIMD instructions when it splits rows of CSV data into fields. This item affects only the parsing speed of CSV data; the parsed rows are the same with either value. A change takes effect for data files and Stream Load jobs that are opened after the change.
+- Introduced in: -
 
 ### enable_stream_load_verbose_log
 

@@ -68,7 +68,9 @@ Status LoadSpillPipelineMergeContext::merge_task_results() {
     // all tasks complete, so no new tasks should be added anyway.
     std::lock_guard<std::mutex> lg(_merge_tasks_mutex);
     if (_token != nullptr) {
-        _token->wait();
+        // A merge task that a pool shutdown dropped never produced its segments; merging the others would lose
+        // its rows.
+        RETURN_IF_ERROR(_token->wait());
     }
 
     // Consolidate in flush (slot) order. Tasks are registered via add_merge_task() from concurrent eager

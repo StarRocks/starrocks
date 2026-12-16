@@ -771,7 +771,16 @@ Status ConnectorScanOperator::append_morsels(std::vector<MorselPtr>&& morsels) {
 
 Status ConnectorScanOperator::mark_split_source_morsel_finished() {
     auto* factory = down_cast<ConnectorScanOperatorFactory*>(_factory);
-    return factory->mark_split_source_morsel_finished();
+    const bool had_more_from_split = _morsel_queue->has_more_from_split();
+    RETURN_IF_ERROR(factory->mark_split_source_morsel_finished());
+    // The last report clears has_more_from_split of every queue, which finishes the scan of a sibling driver that
+    // only waited for it. When LIMIT finishes this driver, set_finishing() detaches its split sources and sends its
+    // wake-up before they report on close or at the end of a running IO task, so nothing else wakes a sibling that
+    // is parked in the event scheduler.
+    if (had_more_from_split && !_morsel_queue->has_more_from_split() && !_destroying) {
+        _source_factory()->observes().notify_source_observers();
+    }
+    return Status::OK();
 }
 
 int64_t ConnectorScanOperator::get_scan_table_id() const {
@@ -806,7 +815,12 @@ ConnectorChunkSource::ConnectorChunkSource(ScanOperator* op, RuntimeProfile* run
           _runtime_bloom_filters(op->get_factory()->get_runtime_bloom_filters()),
           _enable_adaptive_io_tasks(enable_adaptive_io_tasks) {
     _conjunct_ctxs = scan_node->conjunct_ctxs();
-    _conjunct_ctxs.insert(_conjunct_ctxs.end(), _runtime_in_filters.begin(), _runtime_in_filters.end());
+    for (auto* filter : _runtime_in_filters) {
+        // Filters on heavy-expression slots run in ChunkSource once those slots are materialized.
+        if (!scan_node->uses_heavy_expr_slot(filter)) {
+            _conjunct_ctxs.push_back(filter);
+        }
+    }
     auto* scan_morsel = (ScanMorsel*)_morsel.get();
     TScanRange* scan_range = scan_morsel->get_scan_range();
     ScanSplitContext* split_context = scan_morsel->get_split_context();

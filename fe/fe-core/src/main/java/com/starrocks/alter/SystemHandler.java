@@ -174,6 +174,9 @@ public class SystemHandler extends AlterHandler {
                     throw new DdlException("ALTER SYSTEM TRANSFER LEADER is not supported in shared-data mode; "
                             + "to transfer leadership, restart the current leader FE to trigger an election");
                 }
+                if (!Config.enable_graceful_leader_transfer) {
+                    throw new DdlException("ALTER SYSTEM TRANSFER LEADER is disabled by enable_graceful_leader_transfer=false");
+                }
                 // Re-check leadership NOW, after this statement got through process()'s monitor: a
                 // concurrent TRANSFER LEADER may have completed while this one queued on the lock, and
                 // this FE may already be a follower. Unlike other DDL (whose journal write the WAL gate

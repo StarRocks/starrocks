@@ -1,0 +1,48 @@
+-- name: test_full_join_using_complex_type
+CREATE DATABASE test_full_join_using_complex_type_${uuid0};
+-- result:
+-- !result
+USE test_full_join_using_complex_type_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t1 (k_id INT NOT NULL, a_int ARRAY<INT>, m_str_int MAP<VARCHAR(20),INT>, s_flat STRUCT<s_int INT, s_str VARCHAR(20)>) DUPLICATE KEY(k_id) DISTRIBUTED BY HASH(k_id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+CREATE TABLE t2 (k_id INT NOT NULL, a_int ARRAY<INT>, m_str_int MAP<VARCHAR(20),INT>, s_flat STRUCT<s_int INT, s_str VARCHAR(20)>) DUPLICATE KEY(k_id) DISTRIBUTED BY HASH(k_id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t1 VALUES (1, [1,2], map{'a':1}, row(1,'a')), (2, [3], map{'b':2}, row(2,'b'));
+-- result:
+-- !result
+INSERT INTO t2 VALUES (1, [1,2], map{'a':1}, row(1,'a')), (3, [4], map{'c':3}, row(3,'c'));
+-- result:
+-- !result
+SELECT count(*) FROM t1 FULL OUTER JOIN t2 USING (s_flat);
+-- result:
+3
+-- !result
+SELECT count(*) FROM t1 FULL OUTER JOIN t2 USING (m_str_int);
+-- result:
+3
+-- !result
+SELECT count(*) FROM t1 FULL JOIN t2 USING (s_flat);
+-- result:
+3
+-- !result
+SELECT m_str_int, t1.k_id, t2.k_id FROM t1 FULL OUTER JOIN t2 USING (m_str_int) ORDER BY t1.k_id, t2.k_id;
+-- result:
+{"c":3}	None	3
+{"a":1}	1	1
+{"b":2}	2	None
+-- !result
+SELECT count(*) FROM t1 FULL OUTER JOIN t2 ON t1.s_flat = t2.s_flat;
+-- result:
+3
+-- !result
+SELECT count(*) FROM t1 FULL OUTER JOIN t2 USING (a_int);
+-- result:
+3
+-- !result
+DROP DATABASE test_full_join_using_complex_type_${uuid0} FORCE;
+-- result:
+-- !result

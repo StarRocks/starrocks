@@ -458,6 +458,11 @@ public class BinaryPredicateStatisticCalculator {
         if (hasOnlyNonFiniteBuckets(leftHistogram) || hasOnlyNonFiniteBuckets(rightHistogram)) {
             return Optional.empty();
         }
+        // The estimate multiplies a count of one side by a count of the other (both at most the side's total rows):
+        // past Long.MAX_VALUE the product wraps negative, so large inputs fall back to the NDV estimate.
+        if (leftHistogram.getTotalRows() > Long.MAX_VALUE / rightHistogram.getTotalRows()) {
+            return Optional.empty();
+        }
 
         double leftColumnDistinctCount = min(leftHistogram.getTotalRows(), leftColumnStatistic.getDistinctValuesCount());
         double rightColumnDistinctCount = min(rightHistogram.getTotalRows(), rightColumnStatistic.getDistinctValuesCount());

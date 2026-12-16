@@ -380,7 +380,7 @@ public class FoldConstantsRuleTest {
     @Test
     public void applyLikeFolding() {
         // Values below are what the FE Parser produces after the first layer of string-literal
-        // escaping (AstBuilder.escapeBackSlash). Java string mapping:
+        // escaping (AstBuilderUtils.decodeStringLiteral). Java string mapping:
         //   SQL 'a\\b'   → Java "a\\b"  (3 chars: a, \, b)
         //   SQL 'a\\\\b' → Java "a\\\\b" (4 chars: a, \, \, b)
         //   SQL '100\\%' → Java "100\\%" (5 chars: 1,0,0,\,%) — Parser keeps \% intact

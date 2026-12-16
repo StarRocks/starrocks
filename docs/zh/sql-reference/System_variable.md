@@ -686,6 +686,12 @@ FROM test;
 * 默认值：true
 * 引入版本：v4.2.0
 
+### enable_fluss_function_predicate_pruning
+
+* 描述：Fluss 表分区列上不是简单比较的谓词，是否用于裁剪分区。对日期或日期时间分区列取函数后的谓词，会转换为该列本身的条件，例如把 `year(dt) = 2024` 转换为 `dt >= '2024-01-01' AND dt < '2025-01-01'`。其他只引用分区列的确定性谓词，例如 `substr(category, 1, 1) = 'p'` 或 `concat(y, m, d) = '20260901'`，会代入每个分区的值求值，只有确定不满足时才跳过该分区。原谓词仍会对数据行求值。设置为 `false` 时按原方式规划这类查询，例如用于对比结果。
+* 默认值：true
+* 引入版本：v26.3
+
 ### enable_force_rule_based_mv_rewrite
 
 * 描述：在优化器的 RBO（rule-based optimization）阶段是否针对多表查询启用查询改写。启用此功能将提高查询改写的鲁棒性。但如果查询未命中物化视图，则会增加优化耗时。
@@ -743,7 +749,7 @@ FROM test;
 
 ### enable_hive_function_predicate_pruning
 
-* 描述：对 Hive 表日期或日期时间列取函数后的谓词，是否用于裁剪分区。StarRocks 会把这类谓词转换为该列本身的条件，例如把 `year(dt) = 2024` 转换为 `dt >= '2024-01-01' AND dt < '2025-01-01'`，从而在分区列上裁剪分区，并通过 row group 的列统计信息跳过 row group。适用于 `enable_iceberg_function_predicate_pruning` 中列出的日期和时间函数。原谓词仍会对数据行求值。设置为 `false` 时按原方式规划这类查询，例如用于对比结果。
+* 描述：对 Hive 或 Hudi 表日期或日期时间列取函数后的谓词，是否用于裁剪分区。StarRocks 会把这类谓词转换为该列本身的条件，例如把 `year(dt) = 2024` 转换为 `dt >= '2024-01-01' AND dt < '2025-01-01'`，从而在分区列上裁剪分区，并通过 row group 的列统计信息跳过 row group。适用于 `enable_iceberg_function_predicate_pruning` 中列出的日期和时间函数。其他只引用分区列的确定性谓词，例如 `concat(y, m, d) = '20260901'` 或 `p % 2 = 0`，会代入每个分区的值求值，只有确定不满足时才跳过该分区。原谓词仍会对数据行求值。设置为 `false` 时按原方式规划这类查询，例如用于对比结果。
 * 默认值：true
 * 引入版本：v4.2.1
 
@@ -913,6 +919,12 @@ FROM test;
 * **默认值**: `false`
 * **数据类型**: boolean
 * **引入版本**: v3.2.0
+
+### enable_paimon_function_predicate_pruning
+
+* 描述：对 Paimon 表列取函数后的谓词，是否用于裁剪数据。对日期或日期时间列取函数、或对字符串列取前缀函数后的谓词，会转换为该列本身的条件，例如把 `year(dt) = 2024` 转换为 `dt >= '2024-01-01' AND dt < '2025-01-01'`，由 Paimon 据此跳过分区和文件。适用于 `enable_iceberg_function_predicate_pruning` 中列出的字符串函数及日期或日期时间列上的函数。其他只引用字符串、整数或日期类型分区列的确定性谓词，例如 `concat(y, m, d) = '20260901'`，会代入每个分区的值求值，只有确定不满足时才跳过该分区的 split。原谓词仍会对数据行求值。设置为 `false` 时按原方式规划这类查询，例如用于对比结果。
+* 默认值：true
+* 引入版本：v26.3
 
 ### enable_parallel_merge
 
@@ -1369,7 +1381,7 @@ FROM test;
 ### low_cardinality_optimize_v2
 
 * **作用域**: Session
-* **描述**: 会话级变量，用于选择优化器应用哪种低基数（low-cardinality）优化重写。为 `true` 时，优化器将尝试由 `LowCardinalityRewriteRule` 实现的新版 Skew Join V2 重写（使用 `DecodeCollector` / `DecodeRewriter` 对低基数 VARCHAR 列进行编码/解码）。为 `false` 时，优化器回退到由 `AddDecodeNodeForDictStringRule` 实现的旧版重写。执行任一重写还需要 `enableLowCardinalityOptimize` 被启用；如果 `enableLowCardinalityOptimize` 被禁用，则不执行任何低基数重写。该变量在优化器的树重写路径中被检查以选择合适的转换。
+* **描述**: 已废弃，设置后不生效。旧版低基数重写（`AddDecodeNodeForDictStringRule`）已删除，开启 `cbo_enable_low_cardinality_optimize` 时优化器始终使用 `LowCardinalityRewriteRule`。保留该变量仅为了让已有的 `SET` 语句仍能执行成功。
 * **默认值**: `true`
 * **数据类型**: boolean
 * **引入版本**: v3.3.0, v3.4.0, v3.5.0
@@ -1481,7 +1493,7 @@ FROM test;
 
 ### one_tablet_opt_max_tablet_rows
 
-* 描述：按 Tablet 大小控制单 Tablet 优化。当查询被裁剪到单个 Tablet 时，StarRocks 可将聚合合并为一阶段并在单个节点上汇聚结果，从而跳过 Shuffle。这对小 Tablet 很高效，但当 Tablet 很大时会把整个查询串行化到单个节点上。如果所选单个 Tablet 的行数超过该阈值，则禁用该优化，改用常规的分布式（Shuffle）计划。设置为 `-1` 可禁用该门控，无论 Tablet 大小都始终应用单 Tablet 优化。
+* 描述：当查询只扫描一个 Tablet 时，StarRocks 可以执行一阶段聚合并直接返回结果，省去 Shuffle。如果该 Tablet 的行数超过此阈值，StarRocks 通常使用分布式计划。对于按范围分布的表，如果范围键和排序键的首列相同，StarRocks 会根据该列的直方图估算所选范围的行数。估算行数不超过 1,048,576 行且不超过此阈值时，仍可采用单 Tablet 优化。没有可用的直方图时，StarRocks 使用整个 Tablet 的行数进行判断。设为 `-1` 可关闭行数检查。
 * 默认值：10000000
 * 类型：Long
 * 引入版本：v4.2

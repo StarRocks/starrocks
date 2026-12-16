@@ -525,36 +525,6 @@ private:
     SharedBufferedInputStream* _shared_buffered_stream = nullptr;
 };
 
-class PaimonBasicFileStatus final : public paimon::BasicFileStatus {
-public:
-    PaimonBasicFileStatus(std::string path, bool is_directory) : _path(std::move(path)), _is_directory(is_directory) {}
-    bool IsDir() const override { return _is_directory; }
-    std::string GetPath() const override { return _path; }
-
-private:
-    std::string _path;
-    bool _is_directory;
-};
-
-class PaimonFileStatus final : public paimon::FileStatus {
-public:
-    PaimonFileStatus(std::string path, int64_t length, int64_t modification_time, bool is_directory)
-            : _path(std::move(path)),
-              _length(length),
-              _modification_time(modification_time),
-              _is_directory(is_directory) {}
-    int64_t GetLen() const override { return _length; }
-    bool IsDir() const override { return _is_directory; }
-    std::string GetPath() const override { return _path; }
-    int64_t GetModificationTime() const override { return _modification_time; }
-
-private:
-    std::string _path;
-    int64_t _length;
-    int64_t _modification_time;
-    bool _is_directory;
-};
-
 } // namespace
 
 paimon::Result<std::unique_ptr<paimon::InputStream>> PaimonFileSystem::Open(const std::string& path) const {
@@ -791,7 +761,7 @@ paimon::Status PaimonFileSystem::AtomicStore(const std::string&, const std::stri
     return paimon::Status::NotImplemented("Paimon data-file adapter does not provide atomic metadata publication");
 }
 
-paimon::Result<std::unique_ptr<paimon::FileStatus>> PaimonFileSystem::GetFileStatus(const std::string& path) const {
+paimon::Result<paimon::FileStatus> PaimonFileSystem::GetFileStatus(const std::string& path) const {
     auto exists = Exists(path);
     if (!exists.ok()) {
         return exists.status();
@@ -826,12 +796,11 @@ paimon::Result<std::unique_ptr<paimon::FileStatus>> PaimonFileSystem::GetFileSta
                                                    modification_time_result.status().detailed_message()));
     }
     // StarRocks file systems report modification time in seconds, paimon::FileStatus wants ms.
-    return std::make_unique<PaimonFileStatus>(path, size, modification_time_result.value() * 1000,
-                                              directory_result.value());
+    return paimon::FileStatus(path, size, directory_result.value(), modification_time_result.value() * 1000);
 }
 
-paimon::Status PaimonFileSystem::ListDir(
-        const std::string& directory, std::vector<std::unique_ptr<paimon::BasicFileStatus>>* file_status_list) const {
+paimon::Status PaimonFileSystem::ListDir(const std::string& directory,
+                                         std::vector<paimon::BasicFileStatus>* file_status_list) const {
     if (directory.empty()) {
         return paimon::Status::IOError("dir is empty.");
     }
@@ -842,6 +811,11 @@ paimon::Status PaimonFileSystem::ListDir(
     auto directory_result = _file_system->is_directory(directory);
     PAIMON_RETURN_NOT_OK(query_status(_query_state_check));
     if (!directory_result.ok()) {
+        // 0.4.0 SchemaManager/SnapshotManager call ListDir without an upfront Exists() check and
+        // expect OK + empty list for missing directories (matching LocalFileSystem::ListDir).
+        if (directory_result.status().is_not_found()) {
+            return paimon::Status::OK();
+        }
         return paimon::Status::IOError(fmt::format("Failed to check {} is directory or not from list dir, reason: {}",
                                                    directory, directory_result.status().detailed_message()));
     }
@@ -869,21 +843,24 @@ paimon::Status PaimonFileSystem::ListDir(
             }
             is_dir = is_dir_result.value();
         }
-        file_status_list->emplace_back(std::make_unique<PaimonBasicFileStatus>(std::move(full_path), is_dir));
+        file_status_list->emplace_back(std::move(full_path), is_dir);
         return true;
     });
     if (!entry_status.ok()) {
         return entry_status;
     }
     if (!status.ok()) {
+        if (status.is_not_found()) {
+            return paimon::Status::OK();
+        }
         return paimon::Status::IOError(
                 fmt::format("Failed to get status for {}, reason: {}", directory, status.detailed_message()));
     }
     return paimon::Status::OK();
 }
 
-paimon::Status PaimonFileSystem::ListFileStatus(
-        const std::string& path, std::vector<std::unique_ptr<paimon::FileStatus>>* file_status_list) const {
+paimon::Status PaimonFileSystem::ListFileStatus(const std::string& path,
+                                                std::vector<paimon::FileStatus>* file_status_list) const {
     if (path.empty()) {
         return paimon::Status::IOError("path is empty.");
     }
@@ -895,6 +872,10 @@ paimon::Status PaimonFileSystem::ListFileStatus(
     auto directory_result = _file_system->is_directory(path);
     PAIMON_RETURN_NOT_OK(query_status(_query_state_check));
     if (!directory_result.ok()) {
+        // Match 0.4.0 LocalFileSystem::ListFileStatus contract: missing paths yield OK + empty list.
+        if (directory_result.status().is_not_found()) {
+            return paimon::Status::OK();
+        }
         return paimon::Status::IOError(
                 fmt::format("Failed to check {} is directory or not from list status, reason: {}", path,
                             directory_result.status().detailed_message()));
@@ -917,8 +898,8 @@ paimon::Status PaimonFileSystem::ListFileStatus(
         std::string full_path = join_path(path, entry.name);
         if (entry.size.has_value() && entry.mtime.has_value() && entry.is_dir.has_value()) {
             // DirEntry.mtime is in seconds, paimon::FileStatus wants ms.
-            file_status_list->emplace_back(std::make_unique<PaimonFileStatus>(
-                    std::move(full_path), entry.size.value(), entry.mtime.value() * 1000, entry.is_dir.value()));
+            file_status_list->emplace_back(std::move(full_path), entry.size.value(), entry.is_dir.value(),
+                                           entry.mtime.value() * 1000);
             return true;
         }
         // Not every filesystem fills all DirEntry fields; fall back to a full status lookup.
@@ -934,6 +915,9 @@ paimon::Status PaimonFileSystem::ListFileStatus(
         return entry_status;
     }
     if (!status.ok()) {
+        if (status.is_not_found()) {
+            return paimon::Status::OK();
+        }
         return paimon::Status::IOError(
                 fmt::format("Failed to list file status for {}, reason: {}", path, status.detailed_message()));
     }

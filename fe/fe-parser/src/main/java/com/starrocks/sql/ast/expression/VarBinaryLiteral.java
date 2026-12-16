@@ -23,7 +23,6 @@ import com.starrocks.type.VarbinaryType;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
-import java.util.Objects;
 import javax.validation.constraints.NotNull;
 
 import static com.starrocks.sql.parser.ErrorMsgProxy.PARSER_ERROR_MSG;
@@ -154,7 +153,8 @@ public class VarBinaryLiteral extends LiteralExpr {
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), value);
+        // equals() compares only the bytes (Expr.equals ignores the type), so hash only the bytes
+        return Arrays.hashCode(value);
     }
 
     @Override

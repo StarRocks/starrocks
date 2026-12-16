@@ -86,6 +86,12 @@ function: assert_equal_result("select id from vt where cat = 0 or cat = 5 order 
 function: assert_explain_contains("select id from vt where cat + tag > 50 order by approx_l2_distance(vec, [0,0,0,0,0]) limit 10", "VECTORINDEX: ON")
 function: assert_equal_result("select id from vt where cat + tag > 50 order by approx_l2_distance(vec, [0,0,0,0,0]) limit 10", "select id from vt where cat + tag > 50 order by l2_distance(vec, [0,0,0,0,0]) limit 10")
 
+-- D4. sparse OR of MATCHes: the inverted index answers the whole OR and leaves no residual predicate,
+--     so the PRE gates must still run on the index-narrowed range (20 candidates; the second query asks
+--     for more rows than exist).
+function: assert_explain_contains("select id from vt where doc match 'rare' or doc match 'absent' order by approx_l2_distance(vec, [0,0,0,0,0]) limit 10", "VECTORINDEX: ON")
+function: assert_equal_result("select id from vt where doc match 'rare' or doc match 'absent' order by approx_l2_distance(vec, [0,0,0,0,0]) limit 10", "select id from vt where doc match 'rare' or doc match 'absent' order by l2_distance(vec, [0,0,0,0,0]) limit 10")
+function: assert_equal_result("select id from vt where doc match 'rare' or doc match 'absent' order by approx_l2_distance(vec, [0,0,0,0,0]) limit 30", "select id from vt where doc match 'rare' or doc match 'absent' order by l2_distance(vec, [0,0,0,0,0]) limit 30")
 DROP TABLE vt;
 
 -- ===========================================================================

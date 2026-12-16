@@ -236,6 +236,7 @@ Status LakePersistentIndexParallelCompactTask::do_run() {
     auto merger = std::make_unique<KeyValueMerger>(merging_iter->key().to_string(), merging_iter->max_rss_rowid(),
                                                    _merge_base_level, _tablet_mgr, _metadata->id(),
                                                    true /* generate multi outputs*/);
+    merger->set_bloom_filter_bits_per_key(_bloom_filter_bits_per_key);
     while (merging_iter->Valid()) {
         const Slice cur_key = merging_iter->key();
         if (!_seek_range.stop_key.empty() && options.comparator->Compare(cur_key, Slice(_seek_range.stop_key)) >= 0) {
@@ -328,10 +329,15 @@ StatusOr<bool> AsyncCompactCB::wait_for(int timeout_ms) {
         return true;
     }
     bool succ = true;
+    // Aborted when a shutdown dropped tasks. The status their cancellation sets and the counts below already catch
+    // those tasks with more precise messages, so this only takes effect if they do not.
+    Status dropped;
     if (timeout_ms < 0) {
-        _thread_pool_token->wait();
+        dropped = _thread_pool_token->wait();
     } else {
-        succ = _thread_pool_token->wait_for(MonoDelta::FromMilliseconds(timeout_ms));
+        auto waited = _thread_pool_token->wait_for(MonoDelta::FromMilliseconds(timeout_ms));
+        succ = waited.idle;
+        dropped = std::move(waited.status);
     }
     if (succ) {
         ADOPT_TRACE(_trace_guard.get());
@@ -351,6 +357,7 @@ StatusOr<bool> AsyncCompactCB::wait_for(int timeout_ms) {
                                             "down",
                                             _num_submitted - _num_done, _num_submitted)));
             }
+            _status.update(dropped);
             status = _status;
         }
         RETURN_IF_ERROR(status);
@@ -419,11 +426,38 @@ int32_t LakePersistentIndexParallelCompactMgr::calc_max_threads() const {
     return std::max(1, max_threads);
 }
 
+int LakePersistentIndexParallelCompactMgr::output_bloom_filter_bits_per_key(
+        const std::vector<std::vector<PersistentIndexSstablePB>>& candidates, const TabletMetadataPB& metadata,
+        bool merge_base_level) {
+    const int large_bits = config::pk_index_large_sstable_bloom_filter_bits_per_key;
+    if (large_bits <= 0 || large_bits == kDefaultBloomFilterBitsPerKey) {
+        return kDefaultBloomFilterBitsPerKey;
+    }
+    if (merge_base_level) {
+        return large_bits;
+    }
+    uint64_t input_bytes = 0;
+    for (const auto& fileset : candidates) {
+        for (const auto& sst : fileset) {
+            input_bytes += sst.filesize();
+        }
+    }
+    uint64_t index_bytes = 0;
+    for (const auto& sst : metadata.sstable_meta().sstables()) {
+        index_bytes += sst.filesize();
+    }
+    return input_bytes * 4 >= index_bytes ? large_bits : kDefaultBloomFilterBitsPerKey;
+}
+
 StatusOr<AsyncCompactCBPtr> LakePersistentIndexParallelCompactMgr::async_compact(
         const std::vector<std::vector<PersistentIndexSstablePB>>& candidates, const TabletMetadataPtr& metadata,
         bool merge_base_level, const std::function<Status(const std::vector<PersistentIndexSstablePB>&)>& callback) {
     std::vector<std::shared_ptr<LakePersistentIndexParallelCompactTask>> tasks;
     generate_compaction_tasks(candidates, metadata, merge_base_level, &tasks);
+    const int bits_per_key = output_bloom_filter_bits_per_key(candidates, *metadata, merge_base_level);
+    for (auto& task : tasks) {
+        task->set_bloom_filter_bits_per_key(bits_per_key);
+    }
     AsyncCompactCBPtr cb;
     if (tasks.empty()) {
         // do nothing

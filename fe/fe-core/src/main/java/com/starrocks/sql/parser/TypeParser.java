@@ -24,6 +24,7 @@ import com.starrocks.type.DateType;
 import com.starrocks.type.DecimalType;
 import com.starrocks.type.FloatType;
 import com.starrocks.type.FunctionType;
+import com.starrocks.type.GeoType;
 import com.starrocks.type.HLLType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.JsonType;
@@ -46,6 +47,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static com.starrocks.sql.parser.AstBuilderUtils.createPos;
+import static com.starrocks.sql.parser.AstBuilderUtils.decodeStringLiteral;
 import static com.starrocks.sql.parser.AstBuilderUtils.getIdentifier;
 import static com.starrocks.sql.parser.ErrorMsgProxy.PARSER_ERROR_MSG;
 
@@ -82,6 +84,14 @@ public class TypeParser {
             return HLLType.HLL;
         } else if (context.BINARY() != null || context.VARBINARY() != null) {
             return TypeFactory.createVarbinary(length);
+        } else if (context.GEOGRAPHY() != null) {
+            return GeoType.createGeographyType("OGC:CRS84");
+        } else if (context.GEOMETRY() != null) {
+            String crs = decodeStringLiteral(context.SINGLE_QUOTED_TEXT().getText());
+            if (crs.isEmpty()) {
+                throw new ParsingException("GEOMETRY requires a non-empty CRS", createPos(context));
+            }
+            return GeoType.createGeometryType(crs);
         } else {
             String typeStr = context.getChild(0).getText();
             return getTypeByName(typeStr);

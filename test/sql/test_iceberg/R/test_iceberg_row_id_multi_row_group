@@ -1,13 +1,9 @@
 -- name: test_iceberg_row_id_multi_row_group
-create external catalog iceberg_rowid_${uuid0}
-PROPERTIES (
-    "type"="iceberg",
-    "iceberg.catalog.type"="hadoop",
-    "iceberg.catalog.warehouse"="oss://${oss_bucket}/test_iceberg_row_id_multi_row_group/${uuid0}/warehouse/"
-);
+function: create_catalog("iceberg_rowid_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_row_id_multi_row_group/${uuid0}/warehouse/"})
 -- result:
+None
 -- !result
-shell: ossutil64 mkdir oss://${oss_bucket}/test_iceberg_row_id_multi_row_group/${uuid0}/warehouse/rowid_db > /dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_row_id_multi_row_group/${uuid0}/warehouse/rowid_db > /dev/null
 -- result:
 0
 
@@ -23,20 +19,20 @@ CREATE TABLE rowid_multi_rg (
 );
 -- result:
 -- !result
-shell: ossutil64 cp ./sql/test_iceberg/data/row_id_multi_rg/row_id_multi_rg_file1.parquet oss://${oss_bucket}/test_iceberg_row_id_multi_row_group/${uuid0}/data/row_id_multi_rg_file1.parquet > /dev/null
+shell: ${storage_cli} cp ./sql/test_iceberg/data/row_id_multi_rg/row_id_multi_rg_file1.parquet ${storage_root}/test_iceberg_row_id_multi_row_group/${uuid0}/data/row_id_multi_rg_file1.parquet > /dev/null
 -- result:
 0
 
 -- !result
-shell: ossutil64 cp ./sql/test_iceberg/data/row_id_multi_rg/row_id_multi_rg_file2.parquet oss://${oss_bucket}/test_iceberg_row_id_multi_row_group/${uuid0}/data/row_id_multi_rg_file2.parquet > /dev/null
+shell: ${storage_cli} cp ./sql/test_iceberg/data/row_id_multi_rg/row_id_multi_rg_file2.parquet ${storage_root}/test_iceberg_row_id_multi_row_group/${uuid0}/data/row_id_multi_rg_file2.parquet > /dev/null
 -- result:
 0
 
 -- !result
-alter table rowid_multi_rg execute add_files(location='oss://${oss_bucket}/test_iceberg_row_id_multi_row_group/${uuid0}/data/row_id_multi_rg_file1.parquet', file_format='parquet');
+alter table rowid_multi_rg execute add_files(location='${storage_root}/test_iceberg_row_id_multi_row_group/${uuid0}/data/row_id_multi_rg_file1.parquet', file_format='parquet');
 -- result:
 -- !result
-alter table rowid_multi_rg execute add_files(location='oss://${oss_bucket}/test_iceberg_row_id_multi_row_group/${uuid0}/data/row_id_multi_rg_file2.parquet', file_format='parquet');
+alter table rowid_multi_rg execute add_files(location='${storage_root}/test_iceberg_row_id_multi_row_group/${uuid0}/data/row_id_multi_rg_file2.parquet', file_format='parquet');
 -- result:
 -- !result
 set new_planner_optimize_timeout = 30000;
@@ -61,7 +57,7 @@ select id, _row_id from rowid_multi_rg where id in (0, 99, 100, 101, 1499, 1500,
 drop table rowid_multi_rg force;
 -- result:
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_row_id_multi_row_group/${uuid0}/ > /dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_row_id_multi_row_group/${uuid0}/ > /dev/null
 -- result:
 0
 

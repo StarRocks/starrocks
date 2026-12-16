@@ -17,12 +17,16 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <random>
 #include <string>
 #include <vector>
 
+#include "column/column_helper.h"
+#include "column/variant_column.h"
+#include "column/variant_encoder.h"
 #include "common/config_exec_fwd.h"
 #include "exprs/agg/base_aggregate_test.h"
 #include "testutil/column_test_helper.h"
@@ -528,6 +532,69 @@ TEST_F(AggregateTest, test_min_by) {
 
 TEST_F(AggregateTest, test_min_by_v2) {
     test_min_by_helper(ctx, "min_by_v2");
+}
+
+// max_by / min_by with a VARIANT value: the value is kept serialized, so it must round-trip through
+// update, serialize / merge and finalize.
+static void test_max_min_by_variant_helper(FunctionContext* ctx, const char* name, int expected_row) {
+    for (bool window : {false, true}) {
+        const AggregateFunction* f = window ? get_window_function(name, TYPE_INT, TYPE_VARIANT, false)
+                                            : get_aggregate_function(name, TYPE_INT, TYPE_VARIANT, false);
+        ASSERT_NE(nullptr, f) << name << " window=" << window;
+    }
+    const AggregateFunction* func = get_aggregate_function(name, TYPE_INT, TYPE_VARIANT, false);
+
+    std::vector<std::string> jsons{R"({"a": 1, "b": "x"})", R"("text")", R"([1, 2, null])"};
+    std::vector<VariantRowValue> rows;
+    for (const auto& json : jsons) {
+        auto row = VariantEncoder::encode_json_text_to_variant(json);
+        ASSERT_TRUE(row.ok());
+        rows.emplace_back(std::move(row.value()));
+    }
+    auto value_column = VariantColumn::create();
+    for (auto& row : rows) {
+        value_column->append_datum(Datum(&row));
+    }
+    auto key_column = Int32Column::create();
+    for (int key : {2, 5, 1}) {
+        key_column->append(key);
+    }
+    std::vector<const Column*> raw_columns{value_column.get(), key_column.get()};
+
+    auto expected_json = rows[expected_row].to_json();
+    ASSERT_TRUE(expected_json.ok());
+    auto check = [&](const VariantColumn* result) {
+        ASSERT_EQ(1, result->size());
+        VariantRowValue buffer;
+        const VariantRowValue* value = result->get_row_value(0, &buffer);
+        ASSERT_NE(nullptr, value);
+        auto json = value->to_json();
+        ASSERT_TRUE(json.ok());
+        ASSERT_EQ(expected_json.value(), json.value());
+    };
+
+    auto state = ManagedAggrState::create(ctx, func);
+    func->update_batch_single_state(ctx, key_column->size(), raw_columns.data(), state->state());
+    auto result = VariantColumn::create();
+    func->finalize_to_column(ctx, state->state(), result.get());
+    check(result.get());
+
+    // two-phase: serialize the state and merge it into another one
+    auto serialized = BinaryColumn::create();
+    func->serialize_to_column(ctx, state->state(), serialized.get());
+    auto merged_state = ManagedAggrState::create(ctx, func);
+    func->merge(ctx, serialized.get(), merged_state->state(), 0);
+    auto merged_result = VariantColumn::create();
+    func->finalize_to_column(ctx, merged_state->state(), merged_result.get());
+    check(merged_result.get());
+}
+
+TEST_F(AggregateTest, test_max_min_by_variant) {
+    // keys 2, 5, 1: max_by picks row 1, min_by row 2
+    test_max_min_by_variant_helper(ctx, "max_by", 1);
+    test_max_min_by_variant_helper(ctx, "max_by_v2", 1);
+    test_max_min_by_variant_helper(ctx, "min_by", 2);
+    test_max_min_by_variant_helper(ctx, "min_by_v2", 2);
 }
 
 void test_max_by_with_nullable_aggregator_helper(FunctionContext* ctx, const char* max_by_name) {
@@ -3380,6 +3447,98 @@ TEST_F(AggregateTest, test_approx_top_k_convert_to_serialize_format_nullable) {
     const std::vector<std::string> expected = {"NULL:585", "36:185", "35:180", "34:175", "33:170"};
     ASSERT_EQ(expected, approx_top_k_bigint_result(*updated_result));
     ASSERT_EQ(expected, approx_top_k_bigint_result(*merged_result));
+}
+
+// The batch updates of the nullable wrapper leave the states as update() called row by row does, over NULLs spread
+// over the chunk, a run of NULLs longer than a SIMD window, a group that only gets NULLs, and a chunk of NULLs only.
+TEST_F(AggregateTest, test_nullable_batch_updates_match_row_updates) {
+    constexpr size_t kRows = 1000;
+    constexpr size_t kGroups = 7;
+    Filter selection(kRows);
+    for (size_t i = 0; i < kRows; ++i) {
+        selection[i] = i % 5 == 1;
+    }
+    const std::vector<std::function<bool(size_t)>> null_patterns = {
+            [](size_t i) { return i % 3 == 0 || i % kGroups == kGroups - 1 || (i >= 200 && i < 264); },
+            [](size_t) { return true; },
+    };
+
+    auto check = [&](const std::string& name, LogicalType arg_type, LogicalType result_type,
+                     const std::function<void(Column*, size_t)>& append_value) {
+        std::unique_ptr<FunctionContext> local_ctx(FunctionContext::create_test_context(
+                {TypeDescriptor::from_logical_type(arg_type)}, TypeDescriptor::from_logical_type(result_type)));
+        FunctionContext* fctx = local_ctx.get();
+        const AggregateFunction* func = get_aggregate_function(name, arg_type, result_type, true);
+        ASSERT_NE(nullptr, func) << name;
+
+        for (const auto& is_null_row : null_patterns) {
+            auto data = ColumnHelper::create_column(TypeDescriptor::from_logical_type(arg_type), false);
+            auto nulls = NullColumn::create();
+            for (size_t i = 0; i < kRows; ++i) {
+                append_value(data.get(), i);
+                nulls->append(is_null_row(i));
+            }
+            ColumnPtr input = NullableColumn::create(std::move(data), std::move(nulls));
+            const Column* columns[1] = {input.get()};
+
+            // Updates num_groups states, row i going to state i % num_groups, and returns their results.
+            auto run = [&](size_t num_groups, const std::function<void(std::vector<AggDataPtr>&)>& update) {
+                std::vector<std::unique_ptr<ManagedAggrState>> groups;
+                std::vector<AggDataPtr> states(kRows);
+                for (size_t g = 0; g < num_groups; ++g) {
+                    groups.emplace_back(ManagedAggrState::create(fctx, func));
+                }
+                for (size_t i = 0; i < kRows; ++i) {
+                    states[i] = groups[i % num_groups]->state();
+                }
+                update(states);
+                auto result = ColumnHelper::create_column(TypeDescriptor::from_logical_type(result_type), true);
+                std::vector<std::string> values;
+                for (auto& group : groups) {
+                    func->finalize_to_column(fctx, group->state(), result.get());
+                    values.emplace_back(result->debug_item(result->size() - 1));
+                }
+                return values;
+            };
+            auto row_by_row = [&](size_t num_groups, const Filter* filter) {
+                return run(num_groups, [&](std::vector<AggDataPtr>& states) {
+                    for (size_t i = 0; i < kRows; ++i) {
+                        if (filter == nullptr || (*filter)[i] == 0) {
+                            func->update(fctx, columns, states[i], i);
+                        }
+                    }
+                });
+            };
+
+            auto grouped = run(kGroups, [&](std::vector<AggDataPtr>& states) {
+                func->update_batch(fctx, kRows, 0, columns, states.data());
+            });
+            ASSERT_EQ(row_by_row(kGroups, nullptr), grouped) << name;
+
+            auto selected = run(kGroups, [&](std::vector<AggDataPtr>& states) {
+                func->update_batch_selectively(fctx, kRows, 0, columns, states.data(), selection);
+            });
+            ASSERT_EQ(row_by_row(kGroups, &selection), selected) << name;
+
+            auto single = run(1, [&](std::vector<AggDataPtr>& states) {
+                func->update_batch_single_state(fctx, kRows, columns, states[0]);
+            });
+            ASSERT_EQ(row_by_row(1, nullptr), single) << name;
+        }
+    };
+
+    auto append_string = [](Column* column, size_t i) {
+        down_cast<BinaryColumn*>(column)->append("s" + std::to_string(i * 7919 % 1009));
+    };
+    auto append_int = [](Column* column, size_t i) {
+        down_cast<Int32Column*>(column)->append(static_cast<int32_t>(i * 31 % 101));
+    };
+    check("max", TYPE_VARCHAR, TYPE_VARCHAR, append_string);
+    check("min", TYPE_VARCHAR, TYPE_VARCHAR, append_string);
+    check("ndv", TYPE_VARCHAR, TYPE_BIGINT, append_string);
+    check("ndv", TYPE_INT, TYPE_BIGINT, append_int);
+    check("max", TYPE_INT, TYPE_INT, append_int);
+    check("sum", TYPE_INT, TYPE_BIGINT, append_int);
 }
 
 } // namespace starrocks
