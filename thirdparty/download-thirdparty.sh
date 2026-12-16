@@ -419,6 +419,7 @@ if [ ! -f $PATCHED_MARK ] && [ $MARIADB_SOURCE = "mariadb-connector-c-3.1.14" ];
 fi
 
 # patch aws-sdk-cpp
+<<<<<<< HEAD
 cd $TP_SOURCE_DIR/$AWS_SDK_CPP_SOURCE
 if [ $AWS_SDK_CPP_SOURCE = "aws-sdk-cpp-1.11.267" ]; then
     if [ ! -f prefetch_crt_dep_ok ]; then
@@ -430,6 +431,27 @@ if [ $AWS_SDK_CPP_SOURCE = "aws-sdk-cpp-1.11.267" ]; then
     if [ ! -f $PATCHED_MARK ]; then
         patch -p1  < $TP_PATCH_DIR/aws-cpp-sdk-1.11.267-disable-chunked-upload.patch
         touch $PATCHED_MARK
+=======
+if [[ -d $TP_SOURCE_DIR/$AWS_SDK_CPP_SOURCE ]] ; then
+    cd $TP_SOURCE_DIR/$AWS_SDK_CPP_SOURCE
+    if [ $AWS_SDK_CPP_SOURCE = "aws-sdk-cpp-1.11.267" ]; then
+        if [ ! -f prefetch_crt_dep_ok ]; then
+            # make prefetch_crt_dependency.sh less chatty, cosmetic only, so this
+            # one stays optional instead of going through apply_patch
+            patch -p1 < $TP_PATCH_DIR/aws-cpp-sdk-1.11.267-quiet-unzip-dependencies.patch || true
+            if [[ -n "${STARROCKS_AWS_CRT_ARCHIVES_DIR:-}" ]]; then
+                preseed_aws_crt_dependency "${STARROCKS_AWS_CRT_ARCHIVES_DIR}"
+            else
+                bash ./prefetch_crt_dependency.sh
+            fi
+            touch prefetch_crt_dep_ok
+        fi
+        if [ ! -f $PATCHED_MARK ]; then
+            apply_patch -p1 $TP_PATCH_DIR/aws-cpp-sdk-1.11.267-disable-chunked-upload.patch
+            apply_patch -p1 $TP_PATCH_DIR/aws-cpp-sdk-1.11.267-sts-web-identity-fips.patch
+            touch $PATCHED_MARK
+        fi
+>>>>>>> 2705d9b ([BugFix] Use the STS FIPS endpoint for BE web identity credentials (#83101))
     fi
 fi
 cd -
