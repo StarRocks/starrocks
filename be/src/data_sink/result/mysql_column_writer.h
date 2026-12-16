@@ -75,12 +75,15 @@ struct MysqlColumnSerializer {
         } else if constexpr (ltype == TYPE_DATETIME) {
             buf->push_timestamp(typed_viewer.value(idx), is_binary_protocol);
         } else if constexpr (ltype == TYPE_DECIMALV2) {
-            buf->push_decimal(typed_viewer.value(idx).to_string());
+            char str[64];
+            const int len = typed_viewer.value(idx).to_string(str);
+            buf->push_decimal(Slice(str, len));
         } else if constexpr (lt_is_decimal<ltype>) {
             using CppType = RunTimeCppType<ltype>;
-            auto decimal_str =
-                    DecimalV3Cast::to_string<CppType>(typed_viewer.value(idx), type_desc.precision, type_desc.scale);
-            buf->push_decimal(decimal_str);
+            char str[DecimalV3Cast::to_string_max_len<CppType>];
+            const size_t len = DecimalV3Cast::to_string<CppType>(typed_viewer.value(idx), type_desc.precision,
+                                                                 type_desc.scale, str);
+            buf->push_decimal(Slice(str, len));
         } else if constexpr (lt_is_string<ltype>) {
             auto slice = typed_viewer.value(idx);
             buf->push_string(slice.data, slice.size);

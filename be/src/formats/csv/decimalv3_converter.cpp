@@ -25,9 +25,9 @@ Status DecimalV3Converter<T>::write_string(formats::FormattedOutputStream* os, c
                                            const Options& options) const {
     auto decimalv3_column = down_cast<const DecimalV3Column<T>*>(&column);
     const auto immutable_data = decimalv3_column->immutable_data();
-    // TODO(zhuming): avoid this string construction
-    auto s = DecimalV3Cast::to_string<T>(immutable_data[row_num], _precision, _scale);
-    return os->write(Slice(s));
+    char str[DecimalV3Cast::to_string_max_len<T>];
+    const size_t len = DecimalV3Cast::to_string<T>(immutable_data[row_num], _precision, _scale, str);
+    return os->write(Slice(str, len));
 }
 
 template <typename T>
