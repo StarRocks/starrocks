@@ -1300,6 +1300,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 控制在构建 `information_schema.tables` 时，是否为外部 Catalog（如 Hive、Iceberg、JDBC）中的表加载完整元数据。当该项为 `false`（默认）时不会访问远端 metastore，因此外部表在 `information_schema.tables` 中的 `TABLE_COMMENT` 等字段可能为空，但查询开销较小且不会对外部服务产生额外请求。当该项为 `true` 时，FE 会访问对应的外部元数据服务，填充 `TABLE_COMMENT` 等字段，但代价是每张外部表都会产生额外的远端调用和一定延迟。
 - 引入版本: -
 
+### `enable_hms_partition_filter_pushdown`
+
+- 默认值: true
+- 类型: Boolean
+- 单位: -
+- 是否可变: Yes
+- 描述: 是否将支持的 Hive `STRING` 分区谓词（`=`、`IN`、部分 `AND` 以及所有分支均可转换的 `OR`）通过 `get_partitions_by_filter` 下推至原生 Hive Metastore（HMS）。仅对使用原生 HMS 且尚未缓存全量分区名的 Hive Catalog 生效。若 Hive Catalog 在 `PROPERTIES` 中显式设置了 `"enable_hms_partition_filter_pushdown"`，则优先使用 Catalog 级配置。若 HMS 返回异常或匹配分区数超过 `hms_partition_filter_pushdown_max_partitions`，FE 会自动回退到 `listPartitionNames`。
+- 引入版本: -
+
 ### `enable_materialized_view_concurrent_prepare`
 
 - 默认值: true
@@ -1443,6 +1452,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 是否可变: Yes
 - 描述: 分区列统计信息请求中的某一批因传输错误（例如读超时）失败后，将其对半拆分并重试的最大次数。只重试失败的那一批。如果仍然失败，StarRocks 不再获取该请求剩余的批次，未获取到的分区没有列统计信息；后台刷新时会保留这些分区已缓存的列统计信息。按分区名获取分区（分区元数据）的请求也按同样方式拆分重试，但由于必须返回所有分区，至少会拆分到单个分区。设置为 `0` 表示两类请求都不重试。
 - 引入版本: v4.2.1
+
+### `hms_partition_filter_pushdown_max_partitions`
+
+- 默认值: 1000
+- 类型: Int
+- 单位: -
+- 是否可变: Yes
+- 描述: 通过 HMS `get_partitions_by_filter` 单次允许拉取的最大分区数，超出后将回退到 `listPartitionNames`。正整数 `N`（上限钳制为 `32766`）会请求最多 `N + 1` 个分区，当匹配分区数超过 `N` 时自动回退到 `listPartitionNames`，避免宽过滤条件一次性拉回大量完整 `Partition` Thrift 对象。设置为 `0` 表示禁用 HMS 分区过滤下推；设置为 `-1` 表示不限制返回分区数（`max_parts = -1`）。如果 HMS 启用了会在 `max_parts` 截断之后按分区粒度过滤结果的自定义服务端 `MetaStoreFilterHook`，请将该项设为 `-1`（或关闭 `enable_hms_partition_filter_pushdown`）。若 Hive Catalog 在 `PROPERTIES` 中显式设置了 `"hms_partition_filter_pushdown_max_partitions"`，则优先使用 Catalog 级配置。
+- 引入版本: -
 
 ### `jdbc_connection_idle_timeout_ms`
 
