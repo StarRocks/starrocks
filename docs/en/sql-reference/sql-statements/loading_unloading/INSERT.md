@@ -129,6 +129,19 @@ SELECT * FROM source_wiki_edit;
 
 ## Example
 
+### Insert into native GEO columns (experimental)
+
+For [experimental native GEO tables](../table_bucket_part_index/CREATE_TABLE.md), use explicit WKT or WKB constructors. A `GEOMETRY` value must match the target CRS ignoring ASCII case. Leading zeros remain significant. Implicit casts from strings or binary values and between the two GEO types are unsupported.
+
+This example assumes nullable `location GEOGRAPHY` and `shape GEOMETRY('EPSG:03857')` columns. `DEFAULT` writes SQL `NULL` with or without an explicit `DEFAULT NULL`.
+
+```sql
+INSERT INTO locations (id, location, shape)
+VALUES (1, ST_GeogFromText('POINT (1 2)'),
+           ST_GeomFromText('POINT (1000 2000)', 'EpSg:03857'));
+INSERT INTO locations (id, location, shape) VALUES (2, DEFAULT, DEFAULT);
+```
+
 ### Example 1: General usage
 
 The following examples are based on table `test`, which contains two columns `c1` and `c2`. The `c2` column has a default value of DEFAULT.
