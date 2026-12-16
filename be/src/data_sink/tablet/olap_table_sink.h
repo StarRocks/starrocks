@@ -139,6 +139,7 @@ private:
                            std::vector<uint8_t>* validate_selection);
     // This method will change _validate_selection
     void _validate_data(RuntimeState* state, Chunk* chunk);
+    Status _validate_geo_data(const Chunk& chunk) const;
 
     Status _init_node_channels(RuntimeState* state, IndexIdToTabletBEMap& index_id_to_tablet_be_map);
 
@@ -257,6 +258,8 @@ private:
     // this is tuple descriptor of destination OLAP table
     TupleDescriptor* _output_tuple_desc = nullptr;
     std::vector<ExprContext*> _output_expr_ctxs;
+    std::vector<size_t> _geo_slot_indexes;
+    std::vector<bool> _geo_const_slots;
 
     // number of senders used to insert into OlapTable, if we only support single node insert,
     // all data from select should collectted and then send to OlapTable.
