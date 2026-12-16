@@ -16,6 +16,8 @@ package com.starrocks.connector.iceberg;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.starrocks.connector.RemoteFileInfo;
+import com.starrocks.connector.RemoteFileInfoSource;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
@@ -29,6 +31,7 @@ import com.starrocks.type.Type;
 import com.starrocks.type.VarcharType;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.Metrics;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
@@ -40,13 +43,17 @@ import org.apache.iceberg.variants.VariantMetadata;
 import org.apache.iceberg.variants.VariantValue;
 import org.apache.iceberg.variants.Variants;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import java.nio.ByteBuffer;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class VariantBoundsPrunerTest {
@@ -252,5 +259,62 @@ public class VariantBoundsPrunerTest {
         assertFalse(mayMatch(file, matches, excludes));
         assertEquals(List.of("v"), VariantBoundsPruner.variantColumnNames(
                 VariantBoundsPruner.extract(ImmutableList.of(matches, excludes), SCHEMA), SCHEMA));
+    }
+
+    private static RemoteFileInfo icebergFile(DataFile file) {
+        FileScanTask task = Mockito.mock(FileScanTask.class);
+        Mockito.when(task.file()).thenReturn(file);
+        return new IcebergRemoteFileInfo(task);
+    }
+
+    // A source over a list of files, which records that it was closed.
+    private static final class ListSource implements RemoteFileInfoSource {
+        private final Iterator<RemoteFileInfo> files;
+        private boolean closed;
+
+        ListSource(List<RemoteFileInfo> files) {
+            this.files = files.iterator();
+        }
+
+        @Override
+        public RemoteFileInfo getOutput() {
+            return files.next();
+        }
+
+        @Override
+        public boolean hasMoreOutput() {
+            return files.hasNext();
+        }
+
+        @Override
+        public void close() {
+            closed = true;
+        }
+    }
+
+    // The streaming source of the planning drops the files whose bounds exclude a comparison of a variant path, keeps
+    // the others in their order, passes through what is not an Iceberg file, and closes the source that it wraps.
+    @Test
+    public void testStreamingSourceDropsTheFilesOutsideTheBounds() throws Exception {
+        RemoteFileInfo low = icebergFile(file(ImmutableMap.of("$['a']", Variants.of(10)),
+                ImmutableMap.of("$['a']", Variants.of(20))));
+        RemoteFileInfo high = icebergFile(file(ImmutableMap.of("$['a']", Variants.of(30)),
+                ImmutableMap.of("$['a']", Variants.of(40))));
+        RemoteFileInfo other = new RemoteFileInfo();
+        ListSource base = new ListSource(List.of(low, other, high, low));
+        List<VariantBoundsPruner.PathPredicate> predicates = VariantBoundsPruner.extract(ImmutableList.of(
+                compare(BinaryType.GT, pathRef("v.a", IntegerType.BIGINT), ConstantOperator.createBigint(25))), SCHEMA);
+
+        RemoteFileInfoSource source = IcebergMetadata.filterByVariantBounds(base, predicates);
+        // asking whether there is more output does not consume a file
+        assertTrue(source.hasMoreOutput());
+        assertTrue(source.hasMoreOutput());
+        assertSame(other, source.getOutput());
+        assertSame(high, source.getOutput());
+        // the last file is below the bound: nothing is left
+        assertFalse(source.hasMoreOutput());
+        assertNull(source.getOutput());
+        source.close();
+        assertTrue(base.closed);
     }
 }

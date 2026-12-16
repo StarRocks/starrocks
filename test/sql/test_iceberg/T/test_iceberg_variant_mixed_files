@@ -136,6 +136,25 @@ set cbo_variant_path_rewrite = false;
 -- Rows of all files in one chunk, read in an order that interleaves the files.
 function: assert_equal_result("select id, cast(v as string) from evo order by id % 7, id", "select id, cast(v as string) from evo_plain order by id % 7, id")
 function: assert_equal_result("select * from (select id, v from evo union all select id, v from evo_plain) t order by id, cast(v as string)", "select * from (select id, v from evo_plain union all select id, v from evo_plain) t order by id, cast(v as string)")
+-- A time travel after a schema change. A query on a tag binds its paths to the schema of the tag's snapshot, and the
+-- bounds of the files are looked up by field id: after `v` is renamed to `w` and a new, empty variant column takes the
+-- name `v`, a query on the tag still reads, and skips by, the bounds of the renamed field, and a query on the current
+-- snapshot finds them under `w`. evo_e1_int holds a = 0 .. 99 for the ids 1000 .. 1099, so 20 .. 30 is 11 rows.
+alter table evo create tag tag_before_rename;
+alter table evo_plain create tag tag_before_rename;
+alter table evo rename column v to w;
+alter table evo_plain rename column v to w;
+alter table evo add column v variant;
+alter table evo_plain add column v variant;
+set cbo_variant_path_rewrite = true;
+select count(*), min(id), max(id) from evo for version as of 'tag_before_rename' where get_variant_int(v, '$.a') between 20 and 30;
+select count(*), min(id), max(id) from evo where get_variant_int(w, '$.a') between 20 and 30;
+select count(*) from evo where get_variant_int(v, '$.a') between 20 and 30;
+function: assert_equal_result("select id from evo for version as of 'tag_before_rename' where get_variant_int(v, '$.a') between 20 and 30 order by id", "select id from evo_plain for version as of 'tag_before_rename' where get_variant_int(v, '$.a') between 20 and 30 order by id")
+function: assert_equal_result("select id from evo for version as of 'tag_before_rename' where get_variant_string(v, '$.a') > 'a5050' order by id", "select id from evo_plain for version as of 'tag_before_rename' where get_variant_string(v, '$.a') > 'a5050' order by id")
+function: assert_equal_result("select id from evo where get_variant_int(w, '$.a') > 100000 order by id", "select id from evo_plain where get_variant_int(w, '$.a') > 100000 order by id")
+function: assert_equal_result("select id from evo where get_variant_string(w, '$.a') in ('a5001', 'a7001') order by id", "select id from evo_plain where get_variant_string(w, '$.a') in ('a5001', 'a7001') order by id")
+set cbo_variant_path_rewrite = false;
 
 drop table evo force;
 drop table evo_plain force;

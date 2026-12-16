@@ -1884,8 +1884,9 @@ public class IcebergMetadata implements ConnectorMetadata {
     }
 
     // Wraps a streaming source, dropping files whose bounds of a variant path exclude a comparison of that path.
-    private RemoteFileInfoSource filterByVariantBounds(RemoteFileInfoSource base,
-                                                       List<VariantBoundsPruner.PathPredicate> predicates) {
+    @VisibleForTesting
+    static RemoteFileInfoSource filterByVariantBounds(RemoteFileInfoSource base,
+                                                      List<VariantBoundsPruner.PathPredicate> predicates) {
         return new RemoteFileInfoSource() {
             private RemoteFileInfo next;
 
