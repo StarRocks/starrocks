@@ -84,11 +84,10 @@ class CreateTableGeoColumnTest {
         sql.withTable(CREATE.formatted("locations"));
         checkGeoColumns(table("locations"));
 
-        List<List<String>> desc = show("DESC locations");
-        assertEquals("bigint", desc.get(0).get(1));
-        assertEquals("GEOGRAPHY", desc.get(1).get(1));
-        assertEquals("GEOMETRY('EPSG:03857')", desc.get(2).get(1));
-        assertEquals("GEOMETRY('LOCAL:CITY')", desc.get(3).get(1));
+        List<String> types = List.of("bigint", "geography", "geometry('epsg:03857')", "geometry('local:city')");
+        assertEquals(types, show("DESC locations").stream().map(row -> row.get(1)).toList());
+        assertEquals(types, show("DESC locations ALL").stream().map(row -> row.get(3)).toList());
+
         String ddl = show("SHOW CREATE TABLE locations").get(0).get(1);
         assertTrue(ddl.contains("`location` GEOGRAPHY"), ddl);
         assertTrue(ddl.contains("`shape` GEOMETRY('EPSG:03857')"), ddl);
