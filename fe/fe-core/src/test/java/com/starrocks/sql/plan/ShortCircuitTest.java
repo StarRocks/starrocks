@@ -159,6 +159,35 @@ public class ShortCircuitTest extends PlanTestBase {
         }
     }
 
+    @Test
+    public void testShortCircuitKeepsVarcharKeysThatDifferAfterNul() throws Exception {
+        // 'a', 'a\0' and 'a\0b' are three distinct VARCHAR keys. StringLiteral.compareLiteral compares
+        // VARCHAR byte for byte, NUL included, so the dedup keeps all of them; merging them would drop
+        // a key tuple and silently lose a row.
+        starRocksAssert.withTable("CREATE TABLE `tprimary_vc` (\n" +
+                "  `pk1` varchar(20) NOT NULL COMMENT \"\",\n" +
+                "  `v1` int NOT NULL\n" +
+                ") ENGINE=OLAP\n" +
+                "PRIMARY KEY(`pk1`)\n" +
+                "DISTRIBUTED BY HASH(`pk1`) BUCKETS 1\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+        boolean oldShortCircuit = connectContext.getSessionVariable().isEnableShortCircuit();
+        boolean oldUnitTest = FeConstants.runningUnitTest;
+        connectContext.getSessionVariable().setEnableShortCircuit(true);
+        FeConstants.runningUnitTest = true;
+        try {
+            assertKeyTupleCount("select * from tprimary_vc where pk1 in ('a', 'a\\0b')", 2);
+            assertKeyTupleCount("select * from tprimary_vc where pk1 in ('a', 'a\\0')", 2);
+            assertKeyTupleCount("select * from tprimary_vc where pk1 in ('a\\0b', 'a\\0c')", 2);
+            // the same value written twice is still one key
+            assertKeyTupleCount("select * from tprimary_vc where pk1 in ('a\\0b', 'a\\0b')", 1);
+        } finally {
+            connectContext.getSessionVariable().setEnableShortCircuit(oldShortCircuit);
+            FeConstants.runningUnitTest = oldUnitTest;
+            starRocksAssert.dropTable("tprimary_vc");
+        }
+    }
+
     private void assertKeyTupleCount(String sql, int expected) throws Exception {
         ExecPlan plan = getExecPlan(sql);
         OlapScanNode scan = (OlapScanNode) plan.getScanNodes().stream()

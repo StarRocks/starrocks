@@ -85,8 +85,10 @@ public class RowStoreUtils {
                 // lookups carry a handful of keys.
                 //
                 // equals() goes through LiteralExpr.equalsWithoutChild -> compareLiteral, which is
-                // exact for every type that can be a key column; DATETIME compares the seconds and
-                // then the microseconds, so values a microsecond apart stay two keys.
+                // exact for every type that can be a key column: DATETIME compares the seconds and
+                // then the microseconds, so values a microsecond apart stay two keys, and VARCHAR
+                // compares byte for byte, NUL included, so 'a' and 'a\0b' stay two keys. CHAR keeps
+                // a looser NUL rule, but a CHAR column cannot be a primary key.
                 List<LiteralExpr> literalExprs = new ArrayList<>();
                 for (Expr literal : expr.getChildren().subList(1, expr.getChildren().size())) {
                     if (!(literal instanceof LiteralExpr)) {
