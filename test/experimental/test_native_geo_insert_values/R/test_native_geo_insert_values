@@ -1,4 +1,10 @@
 -- name: test_native_geo_insert_values
+CREATE DATABASE native_geo_insert_values_${uuid0};
+-- result:
+-- !result
+USE native_geo_insert_values_${uuid0};
+-- result:
+-- !result
 CREATE TABLE locations_${uuid0} (
     id BIGINT NOT NULL, location GEOGRAPHY NULL DEFAULT NULL, shape GEOMETRY('EPSG:03857') NULL,
     location_implicit GEOGRAPHY NULL, shape_default GEOMETRY('EPSG:03857') NULL DEFAULT NULL
@@ -126,6 +132,5 @@ INSERT INTO geo_crs_${uuid0} VALUES
 2	POINT (1000 2000)	POINT (1000 2000)	POINT (3 4)	01010000000000000000408F400000000000409F40	01010000000000000000408F400000000000409F40	010100000000000000000008400000000000001040	3857	3857	None
 -- !result
 CLEANUP {
-    DROP TABLE IF EXISTS locations_${uuid0};
-    DROP TABLE IF EXISTS geo_crs_${uuid0};
+    DROP DATABASE IF EXISTS default_catalog.native_geo_insert_values_${uuid0} FORCE;
 } END CLEANUP
