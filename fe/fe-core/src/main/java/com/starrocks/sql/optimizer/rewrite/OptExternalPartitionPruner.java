@@ -335,9 +335,10 @@ public class OptExternalPartitionPruner {
             if (!table.isUnPartitioned()) {
                 checkPartitionFilterRequired(operator, context, table, partitionColumns);
 
-                // get partition names
-                List<String> partitionNames;
-                // check if the partition predicate could be used for filter partition names
+                // get partition names:
+                // cached full names -> existing STRING equality -> get_partitions_by_filter -> listPartitionNames
+                List<String> partitionNames = null;
+                boolean partitionNamesFiltered = false;
                 List<Optional<ScalarOperator>> effectivePartitionPredicate =
                         getEffectivePartitionPredicate(operator, partitionColumns, operator.getPredicate());
                 if (effectivePartitionPredicate.stream().anyMatch(Optional::isPresent)) {
@@ -345,7 +346,27 @@ public class OptExternalPartitionPruner {
                     partitionNames = GlobalStateMgr.getCurrentState().getMetadataMgr()
                             .listPartitionNamesByValue(table.getCatalogName(), table.getCatalogDBName(),
                                     table.getCatalogTableName(), partitionValues);
+                    partitionNamesFiltered = true;
                 } else {
+                    Optional<String> metastoreFilter =
+                            HivePartitionFilterConverter.convert(operator, partitionColumns, operator.getPredicate());
+                    if (metastoreFilter.isPresent()) {
+                        Optional<List<String>> filteredPartitionNames =
+                                GlobalStateMgr.getCurrentState().getMetadataMgr()
+                                        .listPartitionNamesByFilter(
+                                                table.getCatalogName(), table.getCatalogDBName(),
+                                                table.getCatalogTableName(), metastoreFilter.get());
+                        if (filteredPartitionNames.isPresent()) {
+                            partitionNames = filteredPartitionNames.get();
+                            partitionNamesFiltered = true;
+                            LOG.debug("Use HMS partition filter [{}] for table {}.{}.{}",
+                                    metastoreFilter.get(), table.getCatalogName(),
+                                    table.getCatalogDBName(), table.getCatalogTableName());
+                        }
+                    }
+                }
+
+                if (partitionNames == null) {
                     partitionNames = GlobalStateMgr.getCurrentState().getMetadataMgr()
                             .listPartitionNames(table.getCatalogName(), table.getCatalogDBName(),
                                     table.getCatalogTableName(), ConnectorMetadataRequestContext.DEFAULT);
@@ -355,12 +376,11 @@ public class OptExternalPartitionPruner {
                 // reproduce the true denominator in partitions=X/Y. The list used for pruning above may
                 // already be value-filtered, which would collapse the denominator to the pruned count.
                 if (context.getDumpInfo() != null) {
-                    List<String> allPartitionNames =
-                            effectivePartitionPredicate.stream().anyMatch(Optional::isPresent)
-                                    ? GlobalStateMgr.getCurrentState().getMetadataMgr().listPartitionNames(
-                                            table.getCatalogName(), table.getCatalogDBName(),
-                                            table.getCatalogTableName(), ConnectorMetadataRequestContext.DEFAULT)
-                                    : partitionNames;
+                    List<String> allPartitionNames = partitionNamesFiltered
+                            ? GlobalStateMgr.getCurrentState().getMetadataMgr().listPartitionNames(
+                                    table.getCatalogName(), table.getCatalogDBName(),
+                                    table.getCatalogTableName(), ConnectorMetadataRequestContext.DEFAULT)
+                            : partitionNames;
                     context.getDumpInfo().getHMSTable(table.getResourceName(), table.getCatalogDBName(),
                             table.getCatalogTableName()).setPartitionNames(allPartitionNames);
                 }

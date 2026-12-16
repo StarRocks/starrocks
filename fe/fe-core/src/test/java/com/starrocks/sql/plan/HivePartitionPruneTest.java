@@ -17,8 +17,12 @@ package com.starrocks.sql.plan;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.PartitionKey;
 import com.starrocks.common.DdlException;
+import com.starrocks.connector.ConnectorMetadata;
+import com.starrocks.connector.MockedMetadataMgr;
+import com.starrocks.connector.hive.MockedHiveMetadata;
 import com.starrocks.planner.HdfsScanNode;
 import com.starrocks.planner.ScanNode;
+import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.MetadataMgr;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
@@ -37,6 +41,8 @@ import org.junit.jupiter.api.Test;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class HivePartitionPruneTest extends ConnectorPlanTestBase {
     @BeforeEach
@@ -200,6 +206,99 @@ public class HivePartitionPruneTest extends ConnectorPlanTestBase {
                 "     NON-PARTITION PREDICATES: 1: c1 = 2\n" +
                 "     MIN/MAX PREDICATES: 1: c1 <= 2, 1: c1 >= 2\n" +
                 "     partitions=1/3");
+    }
+
+    @Test
+    public void testHivePartitionFilterPushdownSafeSubsetAndFallback() throws Exception {
+        AtomicReference<String> pushedFilter = new AtomicReference<>();
+        boolean[] throwOnFilter = new boolean[] {false};
+        MockedMetadataMgr metadataMgr = (MockedMetadataMgr) GlobalStateMgr.getCurrentState().getMetadataMgr();
+        ConnectorMetadata originalMetadata =
+                metadataMgr.getOptionalMetadata(MockedHiveMetadata.MOCKED_HIVE_CATALOG_NAME).orElseThrow();
+        metadataMgr.registerMockedMetadata(MockedHiveMetadata.MOCKED_HIVE_CATALOG_NAME, new MockedHiveMetadata() {
+            @Override
+            public Optional<List<String>> listPartitionNamesByFilter(
+                    String dbName, String tableName, String filter) {
+                pushedFilter.set(filter);
+                if (throwOnFilter[0]) {
+                    throw new RuntimeException("HMS filter RPC not supported");
+                }
+                if ("lineitem_mul_par3".equals(tableName)) {
+                    return Optional.of(List.of(
+                            "l_shipdate=1998-01-01/l_orderkey=1",
+                            "l_shipdate=1998-01-01/l_orderkey=2",
+                            "l_shipdate=1998-01-01/l_orderkey=3",
+                            "l_shipdate=1998-01-02/l_orderkey=2",
+                            "l_shipdate=1998-01-02/l_orderkey=10"));
+                }
+                return Optional.empty();
+            }
+        });
+
+        try {
+            // 1. Single STRING equality uses existing listPartitionNamesByValue fast path, not get_partitions_by_filter
+            pushedFilter.set(null);
+            String eqPlan = getFragmentPlan("select * from lineitem_mul_par3 where l_shipdate = '1998-01-01'");
+            Assertions.assertNull(pushedFilter.get());
+            assertContains(eqPlan, "partitions=3/3");
+
+            // 2. STRING IN pushes down to get_partitions_by_filter
+            pushedFilter.set(null);
+            String strInPlan = getFragmentPlan(
+                    "select * from lineitem_mul_par3 where l_shipdate in ('1998-01-01', '1998-01-02')");
+            Assertions.assertEquals("(l_shipdate = \"1998-01-01\" or l_shipdate = \"1998-01-02\")",
+                    pushedFilter.get());
+            assertContains(strInPlan, "partitions=5/5");
+
+            // 3. Partial AND: pushes STRING IN to HMS, while INT equality is pruned locally by FE ListPartitionPruner
+            pushedFilter.set(null);
+            String partialAndPlan = getFragmentPlan(
+                    "select * from lineitem_mul_par3 " +
+                            "where l_shipdate in ('1998-01-01', '1998-01-02') and l_orderkey = 2");
+            Assertions.assertEquals("(l_shipdate = \"1998-01-01\" or l_shipdate = \"1998-01-02\")",
+                    pushedFilter.get());
+            assertContains(partialAndPlan, "partitions=2/5");
+
+            // 4. OR with an unsupported (INT) branch is not pushed down; falls back to listPartitionNames
+            pushedFilter.set(null);
+            String mixedOrPlan = getFragmentPlan(
+                    "select * from lineitem_mul_par3 where l_shipdate = '1998-01-03' or l_orderkey = 5");
+            Assertions.assertNull(pushedFilter.get());
+            assertContains(mixedOrPlan, "partitions=2/8");
+
+            // 5. STRING range, STRING !=, INT predicates, and DATE predicates are not pushed down
+            pushedFilter.set(null);
+            String strRangePlan = getFragmentPlan(
+                    "select * from lineitem_mul_par3 where l_shipdate >= '1998-01-01' and l_shipdate <= '1998-01-02'");
+            Assertions.assertNull(pushedFilter.get());
+            assertContains(strRangePlan, "partitions=5/8");
+
+            pushedFilter.set(null);
+            String strNePlan = getFragmentPlan("select * from lineitem_mul_par3 where l_shipdate != '1998-01-01'");
+            Assertions.assertNull(pushedFilter.get());
+            assertContains(strNePlan, "partitions=5/8");
+
+            pushedFilter.set(null);
+            String intInPlan = getFragmentPlan("select * from t1 where par_col in (1, 2)");
+            Assertions.assertNull(pushedFilter.get());
+            assertContains(intInPlan, "partitions=2/3");
+
+            pushedFilter.set(null);
+            String dateBetweenPlan = getFragmentPlan(
+                    "select * from part_tbl1 where par_date between '2020-01-01' and '2020-01-03'");
+            Assertions.assertNull(pushedFilter.get());
+            assertContains(dateBetweenPlan, "partitions=3/4");
+
+            // 6. Exception during connector listPartitionNamesByFilter is caught by MetadataMgr and falls back cleanly
+            pushedFilter.set(null);
+            throwOnFilter[0] = true;
+            String fallbackPlan = getFragmentPlan(
+                    "select * from lineitem_mul_par3 where l_shipdate in ('1998-01-01', '1998-01-02')");
+            Assertions.assertNotNull(pushedFilter.get());
+            assertContains(fallbackPlan, "partitions=5/8");
+        } finally {
+            metadataMgr.registerMockedMetadata(MockedHiveMetadata.MOCKED_HIVE_CATALOG_NAME, originalMetadata);
+        }
     }
 
     @Test
