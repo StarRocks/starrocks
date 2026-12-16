@@ -138,6 +138,7 @@ public class HiveMetastoreTest {
         Assertions.assertEquals(2, partitions.get().size());
         Assertions.assertTrue(partitions.get().containsKey("col1=1"));
         Assertions.assertTrue(partitions.get().containsKey("col1=2"));
+        Assertions.assertEquals(1700000000L, partitions.get().get("col1=1").getCreateTime());
 
         // Exceeds limit (N = 1 -> requests N + 1 = 2, receives 2 > 1 -> falls back via Optional.empty())
         Optional<Map<String, com.starrocks.connector.hive.Partition>> exceeded =
@@ -653,6 +654,7 @@ public class HiveMetastoreTest {
                 Partition partition = new Partition();
                 partition.setSd(sd);
                 partition.setParameters(ImmutableMap.of(TOTAL_SIZE, "100", ROW_COUNT, "50"));
+                partition.setCreateTime(1700000000);
                 partition.setValues(Lists.newArrayList(PartitionUtil.toPartitionValues(partitionName)));
                 res.add(partition);
             }

@@ -1264,6 +1264,15 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Description: Controls whether `information_schema.tables` is allowed to access external metadata services when resolving tables in external catalogs (such as Hive, Iceberg, JDBC). When set to `false` (default), columns like `TABLE_COMMENT` may be empty for external tables but the query is fast and avoids remote calls. When set to `true`, the FE contacts the corresponding external metadata service and can populate fields like `TABLE_COMMENT` at the cost of additional latency and remote calls per table.
 - Introduced in: -
 
+### `enable_hms_partition_filter_pushdown`
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether to push down supported Hive `STRING` partition predicates (`=`, `IN`, partial `AND`, and `OR` when every branch can be converted) to native Hive Metastore (HMS) via `get_partitions_by_filter`. Only effective for native HMS-backed Hive catalogs when full partition names are not already cached. A Hive catalog that sets `"enable_hms_partition_filter_pushdown"` in `PROPERTIES` overrides this global setting. If HMS returns an error or the matched partition count exceeds `hms_partition_filter_pushdown_max_partitions`, FE falls back to `listPartitionNames`.
+- Introduced in: -
+
 ### `enable_materialized_view_concurrent_prepare`
 
 - Default: true
@@ -1407,6 +1416,15 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Is mutable: Yes
 - Description: The number of times a batch of the partition column statistics request is split in half and retried after it fails with a transport error, such as a read timeout. Only the failed batch is retried. If the batch still fails, StarRocks stops fetching the remaining batches of the request, and the partitions that were not fetched have no column statistics; a background refresh keeps their cached column statistics. A request that fetches partitions by names (partition metadata) is split and retried the same way, but always at least down to single partitions, because it must return every partition. `0` disables the retry for both requests.
 - Introduced in: v4.2.1
+
+### `hms_partition_filter_pushdown_max_partitions`
+
+- Default: 1000
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: Maximum number of partitions allowed to be fetched via HMS `get_partitions_by_filter` before falling back to `listPartitionNames`. A positive value `N` (clamped to `32766`) requests up to `N + 1` partitions and falls back to `listPartitionNames` when more than `N` partitions match, preventing large full `Partition` Thrift payloads on wide filters. `0` disables HMS partition filter pushdown. `-1` requests unlimited matching partitions (`max_parts = -1`); set `-1` (or disable `enable_hms_partition_filter_pushdown`) if HMS uses a custom server-side `MetaStoreFilterHook` that filters out individual partitions after `max_parts` is applied. A Hive catalog that sets `"hms_partition_filter_pushdown_max_partitions"` in `PROPERTIES` overrides this global setting.
+- Introduced in: -
 
 ### `jdbc_connection_idle_timeout_ms`
 

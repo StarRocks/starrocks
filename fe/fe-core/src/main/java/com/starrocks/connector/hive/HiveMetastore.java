@@ -181,7 +181,7 @@ public class HiveMetastore implements IHiveMetastore {
             String partitionName = PartitionUtil.toHivePartitionName(
                     partitionColumnNames, hivePartition.getValues());
             result.put(partitionName, HiveMetastoreApiConverter.toPartition(
-                    hivePartition.getSd(), hivePartition.getParameters()));
+                    hivePartition.getSd(), hivePartition.getParameters(), hivePartition.getCreateTime()));
         }
         return Optional.of(ImmutableMap.copyOf(result));
     }
