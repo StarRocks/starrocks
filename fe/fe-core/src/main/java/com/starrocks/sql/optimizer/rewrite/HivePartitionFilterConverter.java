@@ -14,6 +14,7 @@
 
 package com.starrocks.sql.optimizer.rewrite;
 
+import com.google.common.collect.ImmutableSet;
 import com.starrocks.catalog.Column;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.operator.logical.LogicalScanOperator;
@@ -27,9 +28,12 @@ import com.starrocks.type.Type;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -44,7 +48,25 @@ import java.util.stream.Collectors;
  * StarRocks FE {@code ListPartitionPruner}.
  */
 public final class HivePartitionFilterConverter {
-    private static final Pattern HIVE_IDENTIFIER = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
+    // Hive Filter.g Identifier requires a leading letter or digit; require a leading ASCII letter so
+    // identifiers starting with '_' or digits are never rejected by HMS lexing.
+    private static final Pattern HIVE_IDENTIFIER = Pattern.compile("[A-Za-z][A-Za-z0-9_]*");
+    // Case-insensitive keyword tokens in Hive Metastore Filter.g that cannot be used as unquoted identifiers.
+    private static final Set<String> HIVE_FILTER_RESERVED_KEYWORDS = ImmutableSet.of(
+            "and", "or", "not", "like", "in", "between", "const", "struct");
+    // Cap total atomic equality predicates emitted into a single HMS filter string (including expanded IN items)
+    // to avoid excessive Filter.g parser/stack overhead on HMS.
+    static final int MAX_FILTER_PREDICATES = 256;
+
+    private static final class ConvertedFilter {
+        private final String expression;
+        private final int predicateCount;
+
+        private ConvertedFilter(String expression, int predicateCount) {
+            this.expression = expression;
+            this.predicateCount = predicateCount;
+        }
+    }
 
     private HivePartitionFilterConverter() {
     }
@@ -68,22 +90,29 @@ public final class HivePartitionFilterConverter {
     }
 
     static Optional<String> convert(ScalarOperator predicate, Map<ColumnRefOperator, Column> partitionColumnMap) {
-        if (predicate == null || partitionColumnMap.isEmpty()) {
+        return convert(predicate, partitionColumnMap, MAX_FILTER_PREDICATES)
+                .map(filter -> filter.expression);
+    }
+
+    private static Optional<ConvertedFilter> convert(ScalarOperator predicate,
+                                                     Map<ColumnRefOperator, Column> partitionColumnMap,
+                                                     int maxPredicates) {
+        if (predicate == null || partitionColumnMap.isEmpty() || maxPredicates <= 0) {
             return Optional.empty();
         }
         if (predicate instanceof BinaryPredicateOperator) {
             return convertBinaryPredicate((BinaryPredicateOperator) predicate, partitionColumnMap);
         }
         if (predicate instanceof InPredicateOperator) {
-            return convertInPredicate((InPredicateOperator) predicate, partitionColumnMap);
+            return convertInPredicate((InPredicateOperator) predicate, partitionColumnMap, maxPredicates);
         }
         if (predicate instanceof CompoundPredicateOperator) {
-            return convertCompoundPredicate((CompoundPredicateOperator) predicate, partitionColumnMap);
+            return convertCompoundPredicate((CompoundPredicateOperator) predicate, partitionColumnMap, maxPredicates);
         }
         return Optional.empty();
     }
 
-    private static Optional<String> convertBinaryPredicate(
+    private static Optional<ConvertedFilter> convertBinaryPredicate(
             BinaryPredicateOperator predicate, Map<ColumnRefOperator, Column> partitionColumnMap) {
         if (predicate.getBinaryType() != BinaryType.EQ) {
             return Optional.empty();
@@ -109,11 +138,11 @@ public final class HivePartitionFilterConverter {
         }
 
         return formatStringLiteral(column.getType(), constant)
-                .map(literal -> column.getName() + " = " + literal);
+                .map(literal -> new ConvertedFilter(column.getName() + " = " + literal, 1));
     }
 
-    private static Optional<String> convertInPredicate(
-            InPredicateOperator predicate, Map<ColumnRefOperator, Column> partitionColumnMap) {
+    private static Optional<ConvertedFilter> convertInPredicate(
+            InPredicateOperator predicate, Map<ColumnRefOperator, Column> partitionColumnMap, int maxPredicates) {
         if (predicate.isNotIn() || !(predicate.getChild(0) instanceof ColumnRefOperator)) {
             return Optional.empty();
         }
@@ -123,7 +152,7 @@ public final class HivePartitionFilterConverter {
             return Optional.empty();
         }
 
-        List<String> literals = new ArrayList<>();
+        Set<String> literals = new LinkedHashSet<>();
         for (ScalarOperator child : predicate.getListChildren()) {
             if (!(child instanceof ConstantOperator) || ((ConstantOperator) child).isNull()) {
                 return Optional.empty();
@@ -132,31 +161,45 @@ public final class HivePartitionFilterConverter {
             if (literal.isEmpty()) {
                 return Optional.empty();
             }
-            literals.add(literal.get());
+            if (literals.add(literal.get()) && literals.size() > maxPredicates) {
+                return Optional.empty();
+            }
         }
         if (literals.isEmpty()) {
             return Optional.empty();
         }
         if (literals.size() == 1) {
-            return Optional.of(column.getName() + " = " + literals.get(0));
+            String singleLiteral = literals.iterator().next();
+            return Optional.of(new ConvertedFilter(column.getName() + " = " + singleLiteral, 1));
         }
 
-        return Optional.of(literals.stream()
+        String expression = literals.stream()
                 .map(literal -> column.getName() + " = " + literal)
-                .collect(Collectors.joining(" or ", "(", ")")));
+                .collect(Collectors.joining(" or ", "(", ")"));
+        return Optional.of(new ConvertedFilter(expression, literals.size()));
     }
 
-    private static Optional<String> convertCompoundPredicate(
-            CompoundPredicateOperator predicate, Map<ColumnRefOperator, Column> partitionColumnMap) {
+    private static Optional<ConvertedFilter> convertCompoundPredicate(
+            CompoundPredicateOperator predicate, Map<ColumnRefOperator, Column> partitionColumnMap, int maxPredicates) {
         if (predicate.isNot()) {
             return Optional.empty();
         }
 
         List<String> convertedChildren = new ArrayList<>();
+        int remaining = maxPredicates;
+        int totalPredicates = 0;
         for (ScalarOperator child : predicate.getChildren()) {
-            Optional<String> converted = convert(child, partitionColumnMap);
+            if (remaining <= 0) {
+                if (predicate.isOr()) {
+                    return Optional.empty();
+                }
+                break;
+            }
+            Optional<ConvertedFilter> converted = convert(child, partitionColumnMap, remaining);
             if (converted.isPresent()) {
-                convertedChildren.add(converted.get());
+                convertedChildren.add(converted.get().expression);
+                totalPredicates += converted.get().predicateCount;
+                remaining -= converted.get().predicateCount;
             } else if (predicate.isOr()) {
                 return Optional.empty();
             }
@@ -166,18 +209,22 @@ public final class HivePartitionFilterConverter {
             return Optional.empty();
         }
         if (convertedChildren.size() == 1) {
-            return Optional.of(convertedChildren.get(0));
+            return Optional.of(new ConvertedFilter(convertedChildren.get(0), totalPredicates));
         }
 
         String separator = predicate.isAnd() ? " and " : " or ";
-        return Optional.of(convertedChildren.stream()
-                .collect(Collectors.joining(separator, "(", ")")));
+        String expression = convertedChildren.stream()
+                .collect(Collectors.joining(separator, "(", ")"));
+        return Optional.of(new ConvertedFilter(expression, totalPredicates));
     }
 
     private static boolean isSupportedPartitionColumn(Column column) {
-        return column != null
-                && column.getType().isStringType()
-                && HIVE_IDENTIFIER.matcher(column.getName()).matches();
+        if (column == null || !column.getType().isStringType()) {
+            return false;
+        }
+        String name = column.getName();
+        return HIVE_IDENTIFIER.matcher(name).matches()
+                && !HIVE_FILTER_RESERVED_KEYWORDS.contains(name.toLowerCase(Locale.ROOT));
     }
 
     private static Optional<String> formatStringLiteral(Type partitionType, ConstantOperator constant) {
