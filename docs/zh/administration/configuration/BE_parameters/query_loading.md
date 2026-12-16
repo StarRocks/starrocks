@@ -216,6 +216,36 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
   - 自 2.4 版本起，该参数默认值由 `true` 变更为 `false`。自 3.1 版本起，该参数由静态变为动态。
 - 引入版本：-
 
+<<<<<<< StarRocks
+=======
+### enable_distinct_agg_output_new_keys
+
+- 默认值：true
+- 类型：Boolean
+- 单位：-
+- 是否动态：是
+- 描述：DISTINCT 聚合的最终阶段是否在 key 首次插入哈希集合时就立即输出该 key，而不是等全部输入到达后再输出整个哈希集合。仅在聚合没有 LIMIT 和 HAVING 谓词、且不使用 Spill、Query Cache 和按 bucket 处理时生效。正在运行的查询使用其启动时读取到的值。生效时，该聚合的 Query Profile 中会显示 `OutputNewKeys: true`。
+- 引入版本：-
+
+### enable_glm_lookup_http_fallback
+
+- 默认值：true
+- 类型：Boolean
+- 单位：-
+- 是否动态：是
+- 描述：是否为 GLM lookup 响应启用 HTTP fallback RPC。滚动升级或降级期间，在所有 BE 和 CN 节点都支持 `lookup_via_http` 前，应保持关闭。关闭时，GLM lookup fetch 使用普通 `lookup` RPC。
+- 引入版本：-
+
+### enable_segment_replication_http_fallback
+
+- 默认值：true
+- 类型：Boolean
+- 单位：-
+- 是否动态：是
+- 描述：是否为 Segment Replication 启用 HTTP fallback RPC。滚动升级或降级期间，在所有参与的 BE 节点都支持 `tablet_writer_add_segment_via_http` 前，应保持关闭。关闭时，Segment Replication 使用普通 `tablet_writer_add_segment` RPC。
+- 引入版本：-
+
+>>>>>>> celerdata-enterprise
 ### enable_bitmap_index_memory_page_cache
 
 - 默认值：true

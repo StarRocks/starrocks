@@ -59,6 +59,11 @@ set(EXEC_FILES
         ./exec/sink/connector_sink_operator_test.cpp
         ./exec/sink/sink_io_buffer_test.cpp
         ./exec/agg_hash_map_test.cpp
+<<<<<<< HEAD
+=======
+        ./exec/agg_hash_set_new_keys_test.cpp
+        ./exec/aggregator_hash_variant_test.cpp
+>>>>>>> 156042979a3... [Enhancement][RB-2645] Output new keys from the global DISTINCT phase while it consumes input (#74059)
         ./exec/compress_serializer_test.cpp
         ./exec/aggregator_hash_variant_test.cpp
         ./exec/hash_variant_test.cpp
