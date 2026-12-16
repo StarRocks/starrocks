@@ -98,6 +98,28 @@ Status JsonScanner::open() {
                     "flexible partial update is set on the scan range but the plan carries no "
                     "dest_sid_to_src_sid_without_trans slot map");
         }
+        // A column a `columns` mapping computes is in a row's set when the row carries the source columns its
+        // expression reads, which the readers find by slot id: a slot the plan does not have would leave the
+        // column out of every set, or in every set.
+        if (_scan_range.params.__isset.flexible_dest_sid_to_src_sids) {
+            const auto& dest_slots = _dest_tuple_desc->slots();
+            for (const auto& [dest_slot_id, src_slot_ids] : _scan_range.params.flexible_dest_sid_to_src_sids) {
+                if (std::none_of(dest_slots.begin(), dest_slots.end(),
+                                 [&](const SlotDescriptor* s) { return s->id() == dest_slot_id; })) {
+                    return Status::InternalError(strings::Substitute(
+                            "flexible partial update maps an unknown destination slot $0", dest_slot_id));
+                }
+                for (const TSlotId src_slot_id : src_slot_ids) {
+                    if (std::none_of(_src_slot_descriptors.begin(), _src_slot_descriptors.end(),
+                                     [&](const SlotDescriptor* s) { return s != nullptr && s->id() == src_slot_id; })) {
+                        return Status::InternalError(strings::Substitute(
+                                "flexible partial update maps destination slot $0 from source slot $1, which the "
+                                "scan does not read",
+                                dest_slot_id, src_slot_id));
+                    }
+                }
+            }
+        }
     }
 
     if (range.__isset.jsonpaths) {
@@ -369,24 +391,30 @@ JsonReader::JsonReader(RuntimeState* state, ScannerCounter* counter, JsonScanner
     // which carries the column's FE ColumnId, its name in the tablet schema. The source slot carries the
     // column's name as the load spells it, which RENAME COLUMN changes while the ColumnId stays; a set
     // naming it would match no column of the writer, or the wrong one after a swap, and the row would
-    // silently not update it. A flexible plan has no mapping expressions, so every written column is a
-    // plain copy listed in dest_sid_to_src_sid_without_trans (required by JsonScanner::open()); a source
-    // column no destination copies is not written and stays out of every set.
+    // silently not update it. A column written as is from a source column is a plain copy listed in
+    // dest_sid_to_src_sid_without_trans (required by JsonScanner::open()); a column a `columns` mapping
+    // computes is listed with the source columns it reads in flexible_dest_sid_to_src_sids. A source column
+    // neither kind of destination reads is one the load cannot write (see FE Load.getFlexibleUnwritableColumns):
+    // it stays out of every set, and a row that names it is rejected.
     if (_flexible_partial_update) {
         std::unordered_map<SlotId, std::string> dest_col_name_of_src_slot;
+        std::unordered_map<SlotId, std::string> dest_col_name_of_dest_slot;
         const auto& dest_of_src = _scanner->_params.dest_sid_to_src_sid_without_trans;
         for (const SlotDescriptor* dest : _scanner->_dest_tuple_desc->slots()) {
+            dest_col_name_of_dest_slot.emplace(dest->id(), dest->col_name());
             if (auto it = dest_of_src.find(dest->id()); it != dest_of_src.end()) {
                 dest_col_name_of_src_slot.emplace(it->second, dest->col_name());
             }
         }
         _cset_mask_col_names.assign(index, std::string());
+        std::unordered_map<SlotId, int> index_of_src_slot;
         int idx = 0;
         for (size_t i = 0; i < _slot_descs.size(); ++i) {
             const auto& desc = _slot_descs[i];
             if (desc == nullptr) {
                 continue;
             }
+            index_of_src_slot.emplace(desc->id(), idx);
             if (idx != _op_col_index && idx != _cset_col_index) {
                 if (auto it = dest_col_name_of_src_slot.find(desc->id()); it != dest_col_name_of_src_slot.end()) {
                     _cset_mask_col_names[idx] = it->second;
@@ -394,11 +422,44 @@ JsonReader::JsonReader(RuntimeState* state, ScannerCounter* counter, JsonScanner
             }
             idx++;
         }
+        // JsonScanner::open() has checked that every slot of the map is one of the plan's.
+        _cset_read_by_mapping.assign(index, 0);
+        if (_scanner->_params.__isset.flexible_dest_sid_to_src_sids) {
+            for (const auto& [dest_slot_id, src_slot_ids] : _scanner->_params.flexible_dest_sid_to_src_sids) {
+                auto dest_it = dest_col_name_of_dest_slot.find(dest_slot_id);
+                if (dest_it == dest_col_name_of_dest_slot.end()) {
+                    continue;
+                }
+                FlexibleMappedColumn mapped{dest_it->second, {}};
+                for (const TSlotId src_slot_id : src_slot_ids) {
+                    if (auto src_it = index_of_src_slot.find(src_slot_id); src_it != index_of_src_slot.end()) {
+                        mapped.source_indices.push_back(src_it->second);
+                        _cset_read_by_mapping[src_it->second] = 1;
+                    }
+                }
+                // The mapping of "__op" gives the operation of a row, and "__op" is never a column of its set.
+                if (mapped.name != "__op") {
+                    _cset_mapped_cols.push_back(std::move(mapped));
+                }
+            }
+        }
         // Hold a reference for as long as this reader interns into the dictionary; the sink of this plan
         // holds its own (OlapTableSink::prepare .. close_wait), so the entry survives the readers and is
         // released once every holder is done. Balanced in the destructor.
         _cset_txn_id = _scanner->_params.txn_id;
         _cset_dict = FlexiblePartialUpdateRegistry::instance()->retain(_cset_txn_id);
+
+        // JsonScanner::open() refuses jsonpaths with a flexible partial update, so every row is built by
+        // _construct_row_without_jsonpath().
+        _lazy_null_fill = _scanner->_json_paths.empty();
+        for (int i = 0; i < index; ++i) {
+            if (i == _cset_col_index) {
+                continue;
+            }
+            if (i == _op_col_index || _meta_col_by_index.count(i) > 0) {
+                _per_row_fill_cols.push_back(i);
+            }
+        }
     }
 }
 
@@ -440,12 +501,39 @@ Status JsonReader::close() {
 }
 
 Status JsonReader::read_chunk(Chunk* chunk, int32_t rows_to_read) {
+    if (_lazy_null_fill) {
+        _num_rows = chunk->num_rows();
+    }
+    Status st;
     try {
-        return _read_chunk_with_except(chunk, rows_to_read);
+        st = _read_chunk_with_except(chunk, rows_to_read);
     } catch (simdjson::simdjson_error& e) {
         auto err_msg = fmt::format("Unrecognized json format, error: {}", simdjson::error_message(e.error()));
         _append_error_msg("", err_msg);
-        return status_from_json_parse_error(err_msg);
+        st = status_from_json_parse_error(err_msg);
+    }
+    if (_lazy_null_fill) {
+        _pad_columns(chunk);
+    }
+    return st;
+}
+
+void JsonReader::_pad_columns(Chunk* chunk) {
+    for (size_t i = 0; i < chunk->num_columns(); ++i) {
+        Column* column = chunk->get_column_raw_ptr_by_index(i);
+        DCHECK_LE(column->size(), _num_rows);
+        if (column->size() < _num_rows) {
+            column->append_nulls(_num_rows - column->size());
+        }
+    }
+}
+
+void JsonReader::_truncate_columns(Chunk* chunk, size_t num_rows) {
+    for (size_t i = 0; i < chunk->num_columns(); ++i) {
+        Column* column = chunk->get_column_raw_ptr_by_index(i);
+        if (column->size() > num_rows) {
+            column->resize(num_rows);
+        }
     }
 }
 
@@ -564,14 +652,16 @@ Status JsonReader::_read_rows(Chunk* chunk, int32_t rows_to_read, int32_t* rows_
             _append_error_msg(parser->left_bytes_string(MAX_ERROR_LOG_LENGTH), st.to_string());
             return st;
         }
-        size_t chunk_row_num = chunk->num_rows();
+        size_t chunk_row_num = _lazy_null_fill ? _num_rows : chunk->num_rows();
         // For Debezium CDC format, capture the op type before constructing the row,
         // so that _construct_row can use it for the __op column.
         if (UNLIKELY(_envelope_type == TEnvelopeType::DEBEZIUM)) {
             _cdc_op = down_cast<DebeziumJsonDocumentStreamParser*>(_parser.get())->current_op();
         }
         st = _construct_row(&row, chunk);
-        if (!st.ok()) {
+        if (st.ok() && _lazy_null_fill) {
+            ++_num_rows;
+        } else if (!st.ok()) {
             if (_counter->num_rows_filtered++ < MAX_ERROR_LINES_IN_FILE) {
                 // We would continue to construct row even if error is returned,
                 // hence the number of error appended to the file should be limited.
@@ -586,8 +676,13 @@ Status JsonReader::_read_rows(Chunk* chunk, int32_t rows_to_read, int32_t* rows_
                 LoadPathStateHelper::append_rejected_record_to_file(_state, std::string(sv.data(), sv.size()),
                                                                     st.to_string(), _file->filename());
             }
-            // Before continuing to process other rows, we need to first clean the fail parsed row.
-            chunk->set_num_rows(chunk_row_num);
+            // Before continuing to process other rows, we need to first clean the fail parsed row. Columns that the
+            // lazy fill has not padded yet hold fewer rows, which set_num_rows() would pad with non-NULL defaults.
+            if (_lazy_null_fill) {
+                _truncate_columns(chunk, chunk_row_num);
+            } else {
+                chunk->set_num_rows(chunk_row_num);
+            }
         }
         ++(*rows_read);
 
@@ -605,7 +700,15 @@ Status JsonReader::_read_rows(Chunk* chunk, int32_t rows_to_read, int32_t* rows_
 }
 
 Status JsonReader::_construct_row_without_jsonpath(simdjson::ondemand::object* row, Chunk* chunk) {
-    _parsed_columns.assign(chunk->num_columns(), false);
+    if (_lazy_null_fill && _parsed_columns.size() == chunk->num_columns()) {
+        // Clears only the keys of the row before, not one flag per column.
+        for (const int index : _row_parsed_indices) {
+            _parsed_columns[index] = false;
+        }
+    } else {
+        _parsed_columns.assign(chunk->num_columns(), false);
+    }
+    _row_parsed_indices.clear();
 
     // Hidden source-metadata columns are filled from the buffer's Kafka/Pulsar metadata (routine load),
     // never from the payload. If a payload field uses the same name as a metadata alias, the by-name
@@ -706,8 +809,15 @@ Status JsonReader::_construct_row_without_jsonpath(simdjson::ondemand::object* r
                 continue;
             } else {
                 _parsed_columns[column_index] = true;
+                if (_lazy_null_fill) {
+                    _row_parsed_indices.push_back(column_index);
+                }
             }
             auto* column = chunk->get_column_raw_ptr_by_index(column_index);
+            if (_lazy_null_fill && column->size() < _num_rows) {
+                // The placeholders of the rows before this one that have no key for the column.
+                column->append_nulls(_num_rows - column->size());
+            }
             simdjson::ondemand::value val = field.value();
 
             // construct column with value.
@@ -731,14 +841,64 @@ Status JsonReader::_construct_row_without_jsonpath(simdjson::ondemand::object* r
     // placeholder (which the storage layer never applies because presence gates it). In a
     // NOT NULL value column, OlapTableSink::_validate_data lets that placeholder through
     // because the row's set leaves the column out, and still rejects an explicit null; an
-    // omitted key fails the row there.
+    // omitted key fails the row there. A column a `columns` mapping computes is in the set when the row carries
+    // every source column its expression reads (always, for a constant); otherwise its value, computed from the
+    // NULL placeholders, is likewise left out.
     ColumnSetId set_id = kInvalidColumnSetId;
     if (_flexible_partial_update && _cset_col_index >= 0) {
         _row_present_cols.clear();
-        for (int i = 0; i < chunk->num_columns(); i++) {
-            if (_parsed_columns[i] && i != _op_col_index && i != _cset_col_index &&
-                i < static_cast<int>(_cset_mask_col_names.size()) && !_cset_mask_col_names[i].empty()) {
-                _row_present_cols.push_back(_cset_mask_col_names[i]);
+        // The lowest index among the columns the row names that this load cannot write, or -1.
+        int unwritable_index = -1;
+        const auto add_present_column = [&](int i) {
+            if (i == _op_col_index || i == _cset_col_index) {
+                return;
+            }
+            const bool copied = i < static_cast<int>(_cset_mask_col_names.size()) && !_cset_mask_col_names[i].empty();
+            if (!copied && i < static_cast<int>(_cset_read_by_mapping.size()) && _cset_read_by_mapping[i]) {
+                // Read only by a mapping, added below with the column it computes.
+                return;
+            }
+            if (UNLIKELY(!copied)) {
+                if (unwritable_index < 0 || i < unwritable_index) {
+                    unwritable_index = i;
+                }
+                return;
+            }
+            _row_present_cols.push_back(_cset_mask_col_names[i]);
+        };
+        if (_lazy_null_fill) {
+            // In key order: the dictionary sorts the names of a set itself.
+            for (const int i : _row_parsed_indices) {
+                add_present_column(i);
+            }
+        } else {
+            for (int i = 0; i < chunk->num_columns(); i++) {
+                if (_parsed_columns[i]) {
+                    add_present_column(i);
+                }
+            }
+        }
+        // The row names a column this load cannot write. Ignoring the key would report success with the column
+        // unchanged, so the row is rejected like any other row the load cannot apply. The error names the column of
+        // the lowest index whatever the order of the keys.
+        if (UNLIKELY(unwritable_index >= 0)) {
+            std::string_view column_name;
+            for (const SlotDescriptor* desc : _slot_descs) {
+                if (desc != nullptr && static_cast<int>(chunk->get_index_by_slot_id(desc->id())) == unwritable_index) {
+                    column_name = desc->col_name();
+                    break;
+                }
+            }
+            return Status::DataQualityError(
+                    fmt::format("flexible partial update cannot write column '{}' from a JSON key: a column "
+                                "that holds HLL, BITMAP or PERCENTILE values takes a value only through a "
+                                "columns mapping, and a column with a vector index cannot be written",
+                                column_name));
+        }
+        for (const FlexibleMappedColumn& mapped : _cset_mapped_cols) {
+            if (std::all_of(mapped.source_indices.begin(), mapped.source_indices.end(),
+                            [this](int index) { return _parsed_columns[index] != 0; })) {
+                _row_present_cols.push_back(mapped.name);
             }
         }
         set_id = _cset_dict->intern(_row_present_cols);
@@ -752,6 +912,37 @@ Status JsonReader::_construct_row_without_jsonpath(simdjson::ondemand::object* r
     }
 
     // append null (or synthetic metadata) to the columns without data.
+    const auto fill_absent_column = [&](int i) -> Status {
+        auto* column = chunk->get_column_raw_ptr_by_index(i);
+        if (UNLIKELY(i == _op_col_index)) {
+            // special treatment for __op column, fill default value rather than null.
+            // For Debezium CDC format, use the op from the CDC envelope (0=upsert, 1=delete).
+            DCHECK(_envelope_type != TEnvelopeType::DEBEZIUM || _cdc_op != 0xFF);
+            uint8_t op_val = _envelope_type != TEnvelopeType::NONE ? _cdc_op : 0;
+            if (column->is_binary()) {
+                (void)column->append_strings(&kCdcOpSlices[op_val], 1);
+            } else {
+                column->append_datum(Datum(op_val));
+            }
+        } else if (auto it = _meta_col_by_index.find(i); it != _meta_col_by_index.end()) {
+            // Fill from meta (NULL when the buffer carries none).
+            RETURN_IF_ERROR(fill_stream_source_meta_column(it->second.kind, meta, column));
+        } else {
+            column->append_nulls(1);
+        }
+        return Status::OK();
+    };
+    if (_lazy_null_fill) {
+        // The other columns the row has no key for get their NULL in a run, when they next take a value or the
+        // chunk is done (see _pad_columns()).
+        chunk->get_column_raw_ptr_by_index(_cset_col_index)->append_datum(Datum(static_cast<int16_t>(set_id)));
+        for (const int i : _per_row_fill_cols) {
+            if (!_parsed_columns[i]) {
+                RETURN_IF_ERROR(fill_absent_column(i));
+            }
+        }
+        return Status::OK();
+    }
     for (int i = 0; i < chunk->num_columns(); i++) {
         if (UNLIKELY(i == _cset_col_index)) {
             // The __cset__ set-id column is always materialized here, regardless of
@@ -762,23 +953,7 @@ Status JsonReader::_construct_row_without_jsonpath(simdjson::ondemand::object* r
             continue;
         }
         if (!_parsed_columns[i]) {
-            auto* column = chunk->get_column_raw_ptr_by_index(i);
-            if (UNLIKELY(i == _op_col_index)) {
-                // special treatment for __op column, fill default value rather than null.
-                // For Debezium CDC format, use the op from the CDC envelope (0=upsert, 1=delete).
-                DCHECK(_envelope_type != TEnvelopeType::DEBEZIUM || _cdc_op != 0xFF);
-                uint8_t op_val = _envelope_type != TEnvelopeType::NONE ? _cdc_op : 0;
-                if (column->is_binary()) {
-                    (void)column->append_strings(&kCdcOpSlices[op_val], 1);
-                } else {
-                    column->append_datum(Datum(op_val));
-                }
-            } else if (auto it = _meta_col_by_index.find(i); it != _meta_col_by_index.end()) {
-                // Fill from meta (NULL when the buffer carries none).
-                RETURN_IF_ERROR(fill_stream_source_meta_column(it->second.kind, meta, column));
-            } else {
-                column->append_nulls(1);
-            }
+            RETURN_IF_ERROR(fill_absent_column(i));
         }
     }
     return Status::OK();
