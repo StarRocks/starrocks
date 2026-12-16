@@ -370,19 +370,6 @@ public class HybridScanStatsPolicyTest {
         assertEquals(Statistics.StatsSource.TABLE_METADATA_WITH_ANALYZE, result.scanStatistics().getStatsSource());
         assertEquals(1, calls[0]);
 
-<<<<<<< HEAD
-=======
-        // rows that apply only some of the partition conjuncts cannot estimate the partly kept partitions: the
-        // interpolated count is absorbed
-        sources = new FakeSources(metadata(false));
-        sources.partitionRows = 25;
-        sources.partitionApplied = List.of();
-        sources.partitionPlan = plan;
-        result = estimate(request(true, tsGe, false), sources);
-        assertEquals(5000, result.scanStatistics().getOutputRowCount(), 0.001);
-        assertEquals(Statistics.StatsSource.TABLE_METADATA_WITH_ANALYZE, result.scanStatistics().getStatsSource());
-
->>>>>>> 7bb9d40 ([Enhancement] Report table metadata combined with ANALYZE as its own stats source (#87178))
         // a count that is exact anyway stands either way
         sources = new FakeSources(metadata(false));
         sources.partitionRows = 25;
