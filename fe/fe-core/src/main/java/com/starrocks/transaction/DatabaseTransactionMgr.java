@@ -153,6 +153,10 @@ public class DatabaseTransactionMgr {
     private final Map<Long, TransactionState> idToRunningTransactionState = Maps.newHashMap();
     private final Map<Long, TransactionState> idToFinalStatusTransactionState = Maps.newHashMap();
     private final ArrayDeque<TransactionState> finalStatusTransactionStateDeque = new ArrayDeque<>();
+    // Size of idToFinalStatusTransactionState, refreshed under the write lock whenever the map changes, so
+    // that the historical_object_num metric can read it without taking the lock. It follows the map and not the
+    // deque: a transaction that failed to be cleaned has left the deque but is still held by the map.
+    private volatile int finalStatusTxnNum = 0;
 
     // store committed transactions' dependency relationships
     private final TransactionGraph transactionGraph = new TransactionGraph();
@@ -812,6 +816,7 @@ public class DatabaseTransactionMgr {
                             finalStatusTransactionStateDeque.getFirst().getTransactionId()) {
                 finalStatusTransactionStateDeque.pop();
                 clearTransactionState(transactionState);
+                finalStatusTxnNum = idToFinalStatusTransactionState.size();
             }
         } finally {
             writeUnlock();
@@ -874,6 +879,12 @@ public class DatabaseTransactionMgr {
     @VisibleForTesting
     protected int getFinishedTxnNums() {
         return finalStatusTransactionStateDeque.size();
+    }
+
+    // Number of final status transactions this database still retains. Does not take the lock, so the value
+    // may lag a cleanup round that is in progress.
+    public int getFinalStatusTxnNum() {
+        return finalStatusTxnNum;
     }
 
     public List<List<String>> getTxnStateInfoList(boolean running, int limit) {
@@ -1985,10 +1996,11 @@ public class DatabaseTransactionMgr {
             transactionGraph.remove(transactionState.getTransactionId());
             // A transaction may reach a final status more than once (a duplicated finish, a replayed edit
             // log, an image load). The deque is what removeExpiredTxns walks and it must hold every
-            // transaction exactly once: a second entry is popped after its label mapping was already
-            // removed and aborts the whole cleanup round.
+            // transaction exactly once: a second entry would count twice against label_keep_max_num and
+            // be cleaned a second time after its label mapping was already removed.
             if (idToFinalStatusTransactionState.put(transactionState.getTransactionId(), transactionState) == null) {
                 finalStatusTransactionStateDeque.add(transactionState);
+                finalStatusTxnNum = idToFinalStatusTransactionState.size();
             }
         }
         updateTxnLabels(transactionState);
@@ -2039,6 +2051,7 @@ public class DatabaseTransactionMgr {
             // See unprotectUpsertTransactionState(): enqueue a transaction at most once.
             if (idToFinalStatusTransactionState.put(transactionState.getTransactionId(), transactionState) == null) {
                 finalStatusTransactionStateDeque.add(transactionState);
+                finalStatusTxnNum = idToFinalStatusTransactionState.size();
             }
             updateTxnLabels(transactionState);
         }
@@ -2372,17 +2385,53 @@ public class DatabaseTransactionMgr {
             StringBuilder expiredTxnMsgs = new StringBuilder(1024);
             String prefix = "";
             int numJobsToRemove = getTransactionNum() - Config.label_keep_max_num;
+<<<<<<< HEAD
             while (!finalStatusTransactionStateDeque.isEmpty()) {
                 TransactionState transactionState = finalStatusTransactionStateDeque.getFirst();
                 if (transactionState.isExpired(currentMillis) || numJobsToRemove > 0) {
                     finalStatusTransactionStateDeque.pop();
                     clearTransactionState(transactionState);
                     --numJobsToRemove;
+=======
+            int countEvicted = 0;
+            long youngestCountEvictedAgeMs = Long.MAX_VALUE;
+            int countFailed = 0;
+            long firstFailedTxnId = -1;
+            Exception firstFailure = null;
+            while (!finalStatusTransactionStateDeque.isEmpty()) {
+                TransactionState transactionState = finalStatusTransactionStateDeque.getFirst();
+                boolean ageExpired = transactionState.isExpired(currentMillis);
+                if (ageExpired || numJobsToRemove > 0) {
+                    finalStatusTransactionStateDeque.pop();
+                    // The transaction has left the deque whether or not the cleanup below succeeds, so it
+                    // always counts against the quota. Counting only the successes would evict one more
+                    // unexpired transaction for every failure.
+                    --numJobsToRemove;
+                    try {
+                        clearTransactionState(transactionState);
+                    } catch (Exception e) {
+                        // One transaction that cannot be cleaned must not end the round for the ones behind it.
+                        if (countFailed++ == 0) {
+                            firstFailedTxnId = transactionState.getTransactionId();
+                            firstFailure = e;
+                        }
+                        continue;
+                    }
+                    if (!ageExpired) {
+                        // Removed purely because the finished-txn count exceeds label_keep_max_num, even
+                        // though it has not yet reached label_keep_max_second. This is the eviction that
+                        // can make a connector re-commit after a savepoint/resume see the txn as missing.
+                        // A transaction that failed to be cleaned is not counted: it has not gone missing.
+                        ++countEvicted;
+                        youngestCountEvictedAgeMs =
+                                Math.min(youngestCountEvictedAgeMs, currentMillis - transactionState.getFinishTime());
+                    }
+>>>>>>> fdd0953cc28... [Enhancement] Keep cleaning finished transactions when one of them fails (#72523)
                     expiredTxnMsgs.append(prefix);
                     prefix = ", ";
                     expiredTxnMsgs.append(transactionState.getTransactionId());
                     if (expiredTxnMsgs.length() > 4096) {
-                        LOG.info("transaction list [{}] are expired, remove them from transaction manager",
+                        LOG.debug("transaction list [{}] are expired, remove them from transaction manager",
                                 expiredTxnMsgs);
                         expiredTxnMsgs = new StringBuilder(1024);
                     }
@@ -2391,20 +2440,68 @@ public class DatabaseTransactionMgr {
                 }
             }
             if (expiredTxnMsgs.length() > 0) {
-                LOG.info("transaction list [{}] are expired, remove them from transaction manager",
+                LOG.debug("transaction list [{}] are expired, remove them from transaction manager",
                         expiredTxnMsgs);
             }
+<<<<<<< HEAD
+=======
+            if (countFailed > 0) {
+                // One line per round however many failed, so a failure that repeats cannot flood the log.
+                LOG.warn("db[{}] failed to clean {} finished transaction(s) while removing expired ones, the first "
+                                + "one is txn {}. They can still be queried, and stay in memory until this FE restarts.",
+                        dbId, countFailed, firstFailedTxnId, firstFailure);
+                // Not counted on the checkpoint copy, for the same reason as the eviction metric below.
+                if (!GlobalStateMgr.isCheckpointThread() && MetricRepo.hasInit) {
+                    MetricRepo.COUNTER_TXN_CLEANUP_FAILED.increase((long) countFailed);
+                }
+            }
+            // The checkpoint worker runs this on a throwaway copy of the state, so evictions it performs
+            // are not user-visible eviction pressure: the serving manager still holds those transactions
+            // and reports them itself when its own cleaner removes them. Counting the copy as well would
+            // double the metric and repeat the warning.
+            if (countEvicted > 0 && !GlobalStateMgr.isCheckpointThread()) {
+                if (MetricRepo.hasInit) {
+                    MetricRepo.COUNTER_TXN_COUNT_EVICTION.increase((long) countEvicted);
+                }
+                LOG.warn("db[{}] evicted {} finished transaction(s) by count (label_keep_max_num={}) before reaching "
+                                + "label_keep_max_second={}s; youngest evicted was {}s old. If connectors re-commit "
+                                + "after long pauses, raise label_keep_max_num or transaction_terminal_state_cache_num.",
+                        dbId, countEvicted, Config.label_keep_max_num, Config.label_keep_max_second,
+                        youngestCountEvictedAgeMs / 1000);
+            }
+            // Proactively release age-expired cache entries every cleanup cycle, so an idle database
+            // does not hold them until the next read or checkpoint. This cleanup runs on every FE node.
+            terminalStateCache.evictExpired();
+            // Drained on every FE, including the checkpoint copy, but only the serving state reports it,
+            // for the same reason as the count-eviction metric above.
+            long cacheCapEvicted = terminalStateCache.drainCapacityEvictedLive();
+            if (cacheCapEvicted > 0 && !GlobalStateMgr.isCheckpointThread() && MetricRepo.hasInit) {
+                MetricRepo.COUNTER_TXN_TERMINAL_CACHE_CAPACITY_EVICTION.increase(cacheCapEvicted);
+            }
+>>>>>>> fdd0953cc28... [Enhancement] Keep cleaning finished transactions when one of them fails (#72523)
         } finally {
+            finalStatusTxnNum = idToFinalStatusTransactionState.size();
             writeUnlock();
         }
     }
 
     private void clearTransactionState(TransactionState transactionState) {
+<<<<<<< HEAD
+=======
+        // Remember the terminal outcome before the full state is dropped, so a later re-commit of
+        // this (now evicted) transaction can be answered definitively instead of "not found".
+        // If this throws, the full state below is deliberately left in place: without a cached outcome
+        // it is the only thing that can still answer such a re-commit.
+        terminalStateCache.put(transactionState);
+>>>>>>> fdd0953cc28... [Enhancement] Keep cleaning finished transactions when one of them fails (#72523)
         idToFinalStatusTransactionState.remove(transactionState.getTransactionId());
         Set<Long> txnIds = unprotectedGetTxnIdsByLabel(transactionState.getLabel());
-        txnIds.remove(transactionState.getTransactionId());
-        if (txnIds.isEmpty()) {
-            labelToTxnIds.remove(transactionState.getLabel());
+        // No mapping means the label has been released already, so there is nothing left to remove.
+        if (txnIds != null) {
+            txnIds.remove(transactionState.getTransactionId());
+            if (txnIds.isEmpty()) {
+                labelToTxnIds.remove(transactionState.getLabel());
+            }
         }
     }
 
