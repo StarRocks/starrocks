@@ -2426,7 +2426,114 @@ public class ExpressionStatisticsCalculatorTest {
         Assertions.assertEquals(2, inStat.getDistinctValuesCount(), 0.001);
         Assertions.assertEquals(0, inStat.getMinValue(), 0.001);
         Assertions.assertEquals(1, inStat.getMaxValue(), 0.001);
+        Assertions.assertEquals(0, inStat.getNullsFraction(), 0.001);
         Assertions.assertTrue(inStat.getHistogram() == null);
+    }
+
+    // The following tests cover the early returns of visitInPredicate. None of them may leave the nullsFraction at
+    // the builder default (NaN): consumers take it as a real value, e.g. IS NULL selectivity would become NaN.
+    // If the IN list contains NULL, the NULL fraction can't be estimated on these paths, so unknown() is returned.
+
+    @Test
+    public void testInPredicateWithUnknownInputHasFiniteNullsFraction() {
+        // GIVEN: input column without statistics
+        final var col = new ColumnRefOperator(0, IntegerType.INT, "col", true);
+        final var stats = singleColumnStats(col, ColumnStatistic.unknown());
+
+        // WHEN
+        final var in = ExpressionStatisticCalculator.calculate(inFive(false, col), stats);
+        final var notIn = ExpressionStatisticCalculator.calculate(inFive(true, col), stats);
+        final var inWithNull = ExpressionStatisticCalculator.calculate(inFiveOrNull(false, col), stats);
+        final var notInWithNull = ExpressionStatisticCalculator.calculate(inFiveOrNull(true, col), stats);
+
+        // THEN: without NULL in the IN list, the result is never NULL
+        Assertions.assertFalse(in.isUnknown());
+        Assertions.assertEquals(0, in.getNullsFraction(), 0.001);
+        Assertions.assertFalse(notIn.isUnknown());
+        Assertions.assertEquals(0, notIn.getNullsFraction(), 0.001);
+        // THEN: with NULL in the IN list, the result is unknown
+        Assertions.assertTrue(inWithNull.isUnknown());
+        Assertions.assertTrue(Double.isFinite(inWithNull.getNullsFraction()));
+        Assertions.assertTrue(notInWithNull.isUnknown());
+        Assertions.assertTrue(Double.isFinite(notInWithNull.getNullsFraction()));
+    }
+
+    @Test
+    public void testInPredicateWithoutHistogramHasFiniteNullsFraction() {
+        // GIVEN: input column with 10% NULLs and no histogram
+        final var col = new ColumnRefOperator(0, IntegerType.INT, "col", true);
+        final var stats = singleColumnStats(col, ColumnStatistic.builder()
+                .setMinValue(0).setMaxValue(10).setNullsFraction(0.1)
+                .setAverageRowSize(4).setDistinctValuesCount(10)
+                .build());
+
+        // WHEN
+        final var in = ExpressionStatisticCalculator.calculate(inFive(false, col), stats);
+        final var notIn = ExpressionStatisticCalculator.calculate(inFive(true, col), stats);
+        final var inWithNull = ExpressionStatisticCalculator.calculate(inFiveOrNull(false, col), stats);
+        final var notInWithNull = ExpressionStatisticCalculator.calculate(inFiveOrNull(true, col), stats);
+
+        // THEN: without NULL in the IN list, the input nulls fraction is propagated
+        Assertions.assertFalse(in.isUnknown());
+        Assertions.assertEquals(0.1, in.getNullsFraction(), 0.001);
+        Assertions.assertFalse(notIn.isUnknown());
+        Assertions.assertEquals(0.1, notIn.getNullsFraction(), 0.001);
+        // THEN: with NULL in the IN list, the result is unknown
+        Assertions.assertTrue(inWithNull.isUnknown());
+        Assertions.assertTrue(Double.isFinite(inWithNull.getNullsFraction()));
+        Assertions.assertTrue(notInWithNull.isUnknown());
+        Assertions.assertTrue(Double.isFinite(notInWithNull.getNullsFraction()));
+    }
+
+    @Test
+    public void testInPredicateWithoutEstimationHasFiniteNullsFraction() {
+        // GIVEN: input column with 10% NULLs, a histogram without MCVs and an unknown NDV,
+        // so the rows matched by the non-MCV value 5 can't be estimated
+        final var col = new ColumnRefOperator(0, IntegerType.INT, "col", true);
+        final var colStat = ColumnStatistic.builder()
+                .setMinValue(0).setMaxValue(10).setNullsFraction(0.1)
+                .setAverageRowSize(4)
+                .setHistogram(new Histogram(List.of(new Bucket(0, 10, 900L, 0L)), Map.of()))
+                .build();
+        Assertions.assertTrue(Double.isNaN(colStat.getDistinctValuesCount()));
+        final var stats = singleColumnStats(col, colStat);
+
+        // WHEN
+        final var in = ExpressionStatisticCalculator.calculate(inFive(false, col), stats);
+        final var notIn = ExpressionStatisticCalculator.calculate(inFive(true, col), stats);
+        final var inWithNull = ExpressionStatisticCalculator.calculate(inFiveOrNull(false, col), stats);
+        final var notInWithNull = ExpressionStatisticCalculator.calculate(inFiveOrNull(true, col), stats);
+
+        // THEN: without NULL in the IN list, the input nulls fraction is propagated, but no histogram
+        Assertions.assertFalse(in.isUnknown());
+        Assertions.assertEquals(0.1, in.getNullsFraction(), 0.001);
+        Assertions.assertNull(in.getHistogram());
+        Assertions.assertFalse(notIn.isUnknown());
+        Assertions.assertEquals(0.1, notIn.getNullsFraction(), 0.001);
+        Assertions.assertNull(notIn.getHistogram());
+        // THEN: with NULL in the IN list, the result is unknown
+        Assertions.assertTrue(inWithNull.isUnknown());
+        Assertions.assertTrue(Double.isFinite(inWithNull.getNullsFraction()));
+        Assertions.assertTrue(notInWithNull.isUnknown());
+        Assertions.assertTrue(Double.isFinite(notInWithNull.getNullsFraction()));
+    }
+
+    private static Statistics singleColumnStats(ColumnRefOperator col, ColumnStatistic colStat) {
+        return Statistics.builder()
+                .setOutputRowCount(1_000)
+                .addColumnStatistic(col, colStat)
+                .build();
+    }
+
+    /** col [NOT] IN (5) */
+    private static InPredicateOperator inFive(boolean isNotIn, ColumnRefOperator col) {
+        return new InPredicateOperator(isNotIn, col, new ConstantOperator(5, IntegerType.INT));
+    }
+
+    /** col [NOT] IN (5, NULL) */
+    private static InPredicateOperator inFiveOrNull(boolean isNotIn, ColumnRefOperator col) {
+        return new InPredicateOperator(isNotIn, col, new ConstantOperator(5, IntegerType.INT),
+                ConstantOperator.createNull(IntegerType.INT));
     }
 
     @Test

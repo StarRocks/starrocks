@@ -524,9 +524,8 @@ public class ExpressionStatisticCalculator {
         public ColumnStatistic visitInPredicate(InPredicateOperator operator, Void context) {
             final var inputColumnStatistics = operator.getChild(0).accept(this, context);
             final var matchList = operator
-                    .getChildren()
+                    .getListChildren()
                     .stream()
-                    .skip(1)
                     .map(this::getChildForCastOperator)
                     .distinct()
                     .toList();
@@ -565,21 +564,22 @@ public class ExpressionStatisticCalculator {
             }
 
             if (inputColumnStatistics.isUnknown()) {
-                return resultBuilder.build();
+                return matchListContainsNull ? ColumnStatistic.unknown() : resultBuilder.setNullsFraction(0).build();
             }
 
             final var inputNullsFraction = inputColumnStatistics.getNullsFraction();
             if (!matchListContainsNull) {
                 resultBuilder.setNullsFraction(inputNullsFraction);
             }
+
             if (inputColumnStatistics.getHistogram() == null) {
-                return resultBuilder.build();
+                return matchListContainsNull ? ColumnStatistic.unknown() : resultBuilder.build();
             }
 
             final var maybeEstimations = InPredicateEstimation.estimate(constantOperatorMatchList,
                     matchListContainsNull, inputColumnStatistics, inputNullsFraction, rowCount);
             if (maybeEstimations.isEmpty()) {
-                return resultBuilder.build();
+                return matchListContainsNull ? ColumnStatistic.unknown() : resultBuilder.build();
             }
             final var estimations = maybeEstimations.get();
             final var mcvs = operator.isNotIn()
@@ -589,7 +589,6 @@ public class ExpressionStatisticCalculator {
             if (!mcvs.isEmpty()) {
                 resultBuilder.setHistogram(new Histogram(Collections.emptyList(), mcvs));
             }
-
             return resultBuilder.build();
         }
 
