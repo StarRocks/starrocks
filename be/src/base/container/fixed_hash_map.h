@@ -193,12 +193,16 @@ public:
 
     iterator end() { return iterator(_hash_table, hash_table_size); }
 
-    void emplace(KeyType key) {
-        _size += _hash_table[static_cast<search_key_type>(key)] == 0;
-        _hash_table[static_cast<search_key_type>(key)] = 1;
+    // Returns whether the key was not present before, like std::unordered_set::emplace.
+    std::pair<iterator, bool> emplace(KeyType key) {
+        const auto slot = static_cast<search_key_type>(key);
+        const bool inserted = _hash_table[slot] == 0;
+        _size += inserted;
+        _hash_table[slot] = 1;
+        return {iterator(_hash_table, slot), inserted};
     }
 
-    void insert(KeyType key) { emplace(key); }
+    std::pair<iterator, bool> insert(KeyType key) { return emplace(key); }
 
     bool contains(KeyType key) { return _hash_table[static_cast<search_key_type>(key)]; }
 
