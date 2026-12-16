@@ -17,7 +17,6 @@ package com.starrocks.scheduler.history;
 import com.starrocks.catalog.FlatJsonConfig;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.load.loadv2.LoadsHistorySyncer;
-import com.starrocks.load.rejected.RejectedRecordsTable;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SimpleExecutor;
 import com.starrocks.server.GlobalStateMgr;
@@ -89,9 +88,8 @@ public class TableKeeperFlatJsonTest {
         new TableKeeper(DB, keeper.getTableName(), keeper.getCreateTableSql(), null, true).disableFlatJson();
         Assertions.assertEquals(List.of(), ddl);
 
-        // The other history tables, which are read by path, keep following be.conf.
+        // Task run history, which is read by path, keeps following be.conf.
         Assertions.assertFalse(TaskRunHistoryTable.createKeeper().keepsFlatJsonOff());
-        Assertions.assertFalse(RejectedRecordsTable.createKeeper().keepsFlatJsonOff());
     }
 
     @Test
