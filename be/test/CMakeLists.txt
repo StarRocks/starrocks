@@ -59,6 +59,7 @@ set(EXEC_FILES
         ./exec/sink/connector_sink_operator_test.cpp
         ./exec/sink/sink_io_buffer_test.cpp
         ./exec/agg_hash_map_test.cpp
+        ./exec/agg_hash_set_new_keys_test.cpp
         ./exec/compress_serializer_test.cpp
         ./exec/aggregator_hash_variant_test.cpp
         ./exec/hash_variant_test.cpp
@@ -440,6 +441,7 @@ SET(DW_TEST_FILES
     ./storage/size_tiered_compaction_policy_test.cpp
     ./storage/snapshot_manager_test.cpp
     ./storage/snapshot_meta_test.cpp
+    ./storage/seek_tuple_test.cpp
     ./storage/sort_key_bounds_test.cpp
     ./storage/sort_key_sampler_test.cpp
     ./storage/sstable/concatenating_iterator_test.cpp

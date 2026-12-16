@@ -108,6 +108,12 @@ public class ListPartitionPruner implements PartitionPruner {
     // Partition expression conjuncts (also in noEvalConjuncts) that fold to a definite result on every candidate
     // partition, so the selected partitions hold exactly the rows that satisfy them.
     private final List<ScalarOperator> fullyAppliedExpressionConjuncts = Lists.newArrayList();
+    // Partition conjuncts that narrowed the selected partitions only in part: they removed some partitions but kept
+    // others whose rows may not satisfy them, so the selected partitions are a superset of theirs.
+    private final List<ScalarOperator> inexactPruningConjuncts = Lists.newArrayList();
+    // Whether the conjuncts the pruner applied exactly alone keep the selected partitions: the others (inexact ones
+    // and ranges derived only to prune) removed none they keep.
+    private boolean keptByExactConjuncts = true;
 
     private final Set<Long> allPartitions;
     private final List<ColumnRefOperator> partitionColumnRefs;
@@ -177,6 +183,27 @@ public class ListPartitionPruner implements PartitionPruner {
     }
 
     /**
+     * The partition conjuncts that narrowed the selected partitions without applying exactly: each one was evaluated
+     * on the partition values and removed partitions, but kept some it could not decide (an OR with a branch it could
+     * not evaluate, a value a CAST does not convert, an expression that does not fold on every partition, or
+     * {@code CAST(col AS t) IS NOT NULL}, which keeps a partition whose value the cast turns into NULL). The selected
+     * partitions then hold a superset of their rows, which is not the rows of any conjunct of the predicate.
+     */
+    public List<ScalarOperator> getInexactPruningConjuncts() {
+        return inexactPruningConjuncts;
+    }
+
+    /**
+     * Whether the partition conjuncts the pruner applied exactly, other than ranges the optimizer derived only to prune
+     * ({@link ScalarOperator#isFromPredicateRangeDerive()}), alone keep the selected partitions: every other conjunct
+     * (an inexact one, see {@link #getInexactPruningConjuncts()}, or a derived range) removed no partition they keep.
+     * The selected partitions are then those of the exact conjuncts, whatever the others are.
+     */
+    public boolean isKeptByExactConjuncts() {
+        return keptByExactConjuncts;
+    }
+
+    /**
      * Return a list of partitions left after applying the conjuncts on partition columns.
      * Null is returned if all partitions.
      * An empty set is returned if no match partitions.
@@ -201,6 +228,9 @@ public class ListPartitionPruner implements PartitionPruner {
         }
 
         Set<Long> matches = null;
+        // the partitions the exact conjuncts alone keep (null: all); tracked only once another conjunct pruned
+        Set<Long> exactMatches = null;
+        boolean exactDiverged = false;
         List<ScalarOperator> expressionConjuncts = new ArrayList<>();
         for (ScalarOperator operator : partitionConjuncts) {
             List<ColumnRefOperator> columnRefOperatorList = Utils.extractColumnRef(operator);
@@ -214,6 +244,18 @@ public class ListPartitionPruner implements PartitionPruner {
             Boolean existNoEvalConjuncts = matchesPair.second;
             LOG.debug("prune by expr: {}, partitions: {}", operator.toString(), conjunctMatches);
             if (conjunctMatches != null) {
+                boolean inexact = existNoEvalConjuncts || containsCastIsNotNull(operator);
+                boolean exact = !inexact && !operator.isFromPredicateRangeDerive();
+                if (!exact && !exactDiverged) {
+                    exactDiverged = true;
+                    exactMatches = matches == null ? null : Sets.newHashSet(matches);
+                } else if (exact && exactDiverged) {
+                    if (exactMatches == null) {
+                        exactMatches = Sets.newHashSet(conjunctMatches);
+                    } else {
+                        exactMatches.retainAll(conjunctMatches);
+                    }
+                }
                 if (matches == null) {
                     matches = Sets.newHashSet(conjunctMatches);
                 } else {
@@ -222,6 +264,9 @@ public class ListPartitionPruner implements PartitionPruner {
                 if (existNoEvalConjuncts) {
                     noEvalConjuncts.add(operator);
                 }
+                if (inexact) {
+                    inexactPruningConjuncts.add(operator);
+                }
             } else {
                 if (partitionExpressionPruning) {
                     expressionConjuncts.add(operator);
@@ -229,14 +274,27 @@ public class ListPartitionPruner implements PartitionPruner {
                 noEvalConjuncts.add(operator);
             }
         }
+        if (exactDiverged) {
+            keptByExactConjuncts = (exactMatches == null ? allPartitions : exactMatches)
+                    .equals(matches == null ? allPartitions : matches);
+        }
         // Fold the expression conjuncts only over the partitions the value maps kept.
         for (ScalarOperator operator : expressionConjuncts) {
             if (matches != null && matches.isEmpty()) {
                 break;
             }
-            Set<Long> expressionMatches = evalPartitionExpression(operator, matches == null ? allPartitions : matches);
+            Collection<Long> candidates = matches == null ? allPartitions : matches;
+            int candidateCount = candidates.size();
+            Set<Long> expressionMatches = evalPartitionExpression(operator, candidates);
             if (expressionMatches != null) {
                 matches = expressionMatches;
+                boolean exact = fullyAppliedExpressionConjuncts.contains(operator);
+                if (!exact) {
+                    inexactPruningConjuncts.add(operator);
+                }
+                if ((!exact || operator.isFromPredicateRangeDerive()) && expressionMatches.size() < candidateCount) {
+                    keptByExactConjuncts = false;
+                }
             }
         }
         // Null represents the full set. If a partition is specified,
@@ -659,6 +717,16 @@ public class ListPartitionPruner implements PartitionPruner {
             LOG.debug("partition value {} does not bind as {}", literal, type, e);
             return null;
         }
+    }
+
+    // CAST(col AS t) IS NOT NULL prunes only the NULL partitions (see evalIsNullPredicate), keeping those whose value
+    // the cast turns into NULL.
+    private static boolean containsCastIsNotNull(ScalarOperator operator) {
+        if (operator instanceof IsNullPredicateOperator isNull && isNull.isNotNull()
+                && !isNull.getChild(0).isColumnRef()) {
+            return true;
+        }
+        return operator.getChildren().stream().anyMatch(ListPartitionPruner::containsCastIsNotNull);
     }
 
     private static boolean containsTruncatingCharCast(ScalarOperator operator) {

@@ -1269,13 +1269,13 @@ Status TabletReader::open(const TabletReaderParams& read_params) {
             count_metadata_filtered_segments(*opened_state, prune_tree);
         }
 
-    } else {
+    } else if (read_params.refine_initial_coarse_split_and_append_refined_tasks) {
         TabletReaderParams effective_params = read_params;
-        if (effective_params.refine_initial_coarse_split_and_append_refined_tasks) {
-            RETURN_IF_ERROR(refine_initial_coarse_split_and_append_refined_tasks(effective_params,
-                                                                                 &effective_params.rowid_range_option));
-        }
+        RETURN_IF_ERROR(refine_initial_coarse_split_and_append_refined_tasks(effective_params,
+                                                                             &effective_params.rowid_range_option));
         return init_collector(effective_params);
+    } else {
+        return init_collector(read_params);
     }
 
     return Status::OK();

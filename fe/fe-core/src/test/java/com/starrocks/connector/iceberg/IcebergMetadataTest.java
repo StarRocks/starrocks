@@ -145,6 +145,7 @@ import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatisticsPredicates;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsDeadline;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
@@ -279,6 +280,8 @@ import static com.starrocks.type.BooleanType.BOOLEAN;
 import static com.starrocks.type.DateType.DATE;
 import static com.starrocks.type.DateType.DATETIME;
 import static com.starrocks.type.IntegerType.INT;
+import static com.starrocks.type.IntegerType.SMALLINT;
+import static com.starrocks.type.IntegerType.TINYINT;
 import static com.starrocks.type.StringType.STRING;
 import static com.starrocks.type.VarcharType.VARCHAR;
 import static org.apache.iceberg.types.Types.NestedField.optional;
@@ -3440,6 +3443,11 @@ public class IcebergMetadataTest extends TableTestBase {
                 .getOutputRowCount();
     }
 
+    private ScalarOperator k2Eq(String value) {
+        return new BinaryPredicateOperator(BinaryType.EQ, new ColumnRefOperator(3, VARCHAR, "k2", true),
+                ConstantOperator.createVarchar(value));
+    }
+
     private ScalarOperator k2EqDate(int year, int month, int day) {
         return new BinaryPredicateOperator(BinaryType.EQ,
                 new CastOperator(DATETIME, new ColumnRefOperator(3, VARCHAR, "k2", true)),
@@ -3487,10 +3495,8 @@ public class IcebergMetadataTest extends TableTestBase {
 
     @Test
     public void testGetManifestPrunedRowCountSinglePartitionManifests() throws Exception {
-        // STRING partition column, CAST(k2 AS DATETIME) = <ts>. Two commits => two single-partition manifests.
-        // The residual is evaluated against each manifest's partition range in the DATETIME domain: the
-        // 2020-06-15 manifest is pruned, the 2020-06-14 one is kept -> rowCount=3 (NOT the string-pruned 1, and
-        // tighter than the whole-table 7).
+        // STRING identity partition column, two commits => two single-partition manifests. The summary of each
+        // manifest holds one value, so k2 = '2020-06-14' keeps the first whole and drops the second.
         IcebergMetadata metadata = newStatsMetadata();
         PartitionSpec spec = PartitionSpec.builderFor(SCHEMA_J).identity("k2").build();
         TestTables.TestTable table = create(SCHEMA_J, spec, "tbManifestSinglePart", 1);
@@ -3506,16 +3512,18 @@ public class IcebergMetadataTest extends TableTestBase {
         IcebergTable icebergTable = new IcebergTable(1, "srTableName", CATALOG_NAME, "resource_name", "iceberg_db",
                 "iceberg_table", "", columns, table, Maps.newHashMap());
 
-        Assertions.assertEquals(3.0, manifestPrunedRowCount(metadata, icebergTable, table, k2EqDate(2020, 6, 14)), 0.001);
-        // A date outside every partition -> both manifests pruned -> floor of 1.
-        Assertions.assertEquals(1.0, manifestPrunedRowCount(metadata, icebergTable, table, k2EqDate(2019, 1, 1)), 0.001);
+        Assertions.assertEquals(3.0, manifestPrunedRowCount(metadata, icebergTable, table, k2Eq("2020-06-14")), 0.001);
+        // A value outside every partition -> both manifests pruned -> floor of 1.
+        Assertions.assertEquals(1.0, manifestPrunedRowCount(metadata, icebergTable, table, k2Eq("2019-01-01")), 0.001);
+        // A cast of the string partition column is not accepted: the count is the whole table.
+        Assertions.assertEquals(7.0, manifestPrunedRowCount(metadata, icebergTable, table, k2EqDate(2020, 6, 14)), 0.001);
     }
 
     @Test
     public void testGetManifestPrunedRowCountMultiPartitionManifest() throws Exception {
-        // A single commit => ONE manifest spanning two partitions [2020-06-14, 2020-06-15]. A kept manifest is
-        // counted in full, so a match inside the range over-estimates (3+4=7); a const outside the whole range is
-        // still pruned (floor of 1).
+        // A single commit => ONE manifest spanning two partitions [2020-06-14, 2020-06-15]. An equality inside the
+        // range splits it, so the count declines and the table is counted whole (7); a const outside the whole
+        // range drops it (floor of 1).
         IcebergMetadata metadata = newStatsMetadata();
         PartitionSpec spec = PartitionSpec.builderFor(SCHEMA_J).identity("k2").build();
         TestTables.TestTable table = create(SCHEMA_J, spec, "tbManifestMultiPart", 1);
@@ -3531,10 +3539,8 @@ public class IcebergMetadataTest extends TableTestBase {
         IcebergTable icebergTable = new IcebergTable(1, "srTableName", CATALOG_NAME, "resource_name", "iceberg_db",
                 "iceberg_table", "", columns, table, Maps.newHashMap());
 
-        // Const inside the manifest's [2020-06-14, 2020-06-15] range -> kept whole -> over-estimate 7.
-        Assertions.assertEquals(7.0, manifestPrunedRowCount(metadata, icebergTable, table, k2EqDate(2020, 6, 14)), 0.001);
-        // Const outside the whole range -> pruned -> floor of 1.
-        Assertions.assertEquals(1.0, manifestPrunedRowCount(metadata, icebergTable, table, k2EqDate(2019, 1, 1)), 0.001);
+        Assertions.assertEquals(7.0, manifestPrunedRowCount(metadata, icebergTable, table, k2Eq("2020-06-14")), 0.001);
+        Assertions.assertEquals(1.0, manifestPrunedRowCount(metadata, icebergTable, table, k2Eq("2019-01-01")), 0.001);
     }
 
     // Two data files (k2=2020-06-14: 10 rows, k2=2020-06-15: 6 rows) committed separately, so each partition
@@ -3586,8 +3592,8 @@ public class IcebergMetadataTest extends TableTestBase {
         // manifest, so it is an upper bound (the file-level source subtracts them).
         Assertions.assertEquals(16.0, manifestPrunedRowCount(metadata, icebergTable, table, null), 0.001);
         // A pruned manifest: the 2020-06-15 manifest alone, 6 rows, and the 2020-06-14 one, 10 rows.
-        Assertions.assertEquals(6.0, manifestPrunedRowCount(metadata, icebergTable, table, k2EqDate(2020, 6, 15)), 0.001);
-        Assertions.assertEquals(10.0, manifestPrunedRowCount(metadata, icebergTable, table, k2EqDate(2020, 6, 14)), 0.001);
+        Assertions.assertEquals(6.0, manifestPrunedRowCount(metadata, icebergTable, table, k2Eq("2020-06-15")), 0.001);
+        Assertions.assertEquals(10.0, manifestPrunedRowCount(metadata, icebergTable, table, k2Eq("2020-06-14")), 0.001);
     }
 
     @Test
@@ -3989,6 +3995,82 @@ public class IcebergMetadataTest extends TableTestBase {
     }
 
     @Test
+    public void testManifestListStatisticsDoNotAcceptAnOr() {
+        // one manifest per partition value: an OR is not accepted yet, so the table is counted whole
+        mockedNativeTableB.newFastAppend().appendFile(FILE_B_1).commit();
+        mockedNativeTableB.newFastAppend().appendFile(FILE_B_2).commit();
+        mockedNativeTableB.refresh();
+        List<Column> columns = Lists.newArrayList(new Column("k1", INT), new Column("k2", INT));
+        IcebergTable icebergTable = new IcebergTable(1, "srTableName", CATALOG_NAME, "resource_name", "db_name",
+                "table_name", "", columns, mockedNativeTableB, Maps.newHashMap());
+        ColumnRefOperator k1 = new ColumnRefOperator(1, INT, "k1", true);
+        ColumnRefOperator k2 = new ColumnRefOperator(2, INT, "k2", true);
+        Map<ColumnRefOperator, Column> colMap = new HashMap<>();
+        colMap.put(k1, new Column("k1", INT));
+        colMap.put(k2, new Column("k2", INT));
+        OptimizerContext context = OptimizerFactory.mockContext(new ColumnRefFactory());
+        TvrVersionRange versionRange = TvrTableSnapshot.of(Optional.of(mockedNativeTableB.currentSnapshot().snapshotId()));
+        ScalarOperator k2Is2 = new BinaryPredicateOperator(BinaryType.EQ, k2, ConstantOperator.createInt(2));
+        ScalarOperator k2Is5 = new BinaryPredicateOperator(BinaryType.EQ, k2, ConstantOperator.createInt(5));
+        ScalarOperator k1Is1 = new BinaryPredicateOperator(BinaryType.EQ, k1, ConstantOperator.createInt(1));
+
+        ScalarOperator either = CompoundPredicateOperator.or(k2Is2, k2Is5);
+        Statistics statistics = newStatsMetadata().getTableStatistics(context, icebergTable, colMap, null, either, -1,
+                versionRange);
+        Assertions.assertEquals(Statistics.RowCountGranularity.MANIFEST, statistics.getRowCountGranularity());
+        Assertions.assertEquals(7.0, statistics.getOutputRowCount(), 0.001);
+        Assertions.assertEquals(List.of(), statistics.getAppliedConjuncts());
+
+        for (ScalarOperator withData : List.of(CompoundPredicateOperator.or(k2Is2, k1Is1),
+                CompoundPredicateOperator.or(k2Is2, CompoundPredicateOperator.and(k2Is5, k1Is1)))) {
+            Assertions.assertEquals(List.of(), newStatsMetadata().getTableStatistics(context, icebergTable, colMap,
+                    null, withData, -1, versionRange).getAppliedConjuncts(), withData.toString());
+        }
+    }
+
+    @Test
+    public void testManifestListStatisticsCountYearAndMonthTogether() {
+        // one manifest per day partition of d: the statistics count with the March range year(d) = 2024 AND
+        // month(d) = 3 derive together, so the manifests keep the March days
+        Schema schema = new Schema(required(1, "id", Types.IntegerType.get()), optional(2, "d", Types.DateType.get()));
+        PartitionSpec spec = PartitionSpec.builderFor(schema).identity("d").build();
+        TestTables.TestTable table = create(schema, spec, "tbYearMonth", 2);
+        Map<String, Long> days = Map.of("2024-01-15", 5L, "2024-03-10", 3L, "2024-03-20", 4L, "2025-03-01", 7L);
+        days.forEach((day, rows) -> table.newFastAppend().appendFile(DataFiles.builder(spec)
+                .withPath("/path/to/" + day + ".parquet").withFileSizeInBytes(10).withPartitionPath("d=" + day)
+                .withRecordCount(rows).build()).commit());
+        table.refresh();
+        IcebergTable icebergTable = new IcebergTable(1, "srTableName", CATALOG_NAME, "resource_name", "db_name",
+                "table_name", "", Lists.newArrayList(new Column("id", INT), new Column("d", DATE)), table,
+                Maps.newHashMap());
+        ColumnRefOperator d = new ColumnRefOperator(2, DATE, "d", true);
+        Map<ColumnRefOperator, Column> colMap = new HashMap<>();
+        colMap.put(d, new Column("d", DATE));
+        new ConnectContext().setThreadLocalInfo();
+        OptimizerContext context = OptimizerFactory.mockContext(new ColumnRefFactory());
+        TvrVersionRange versionRange = TvrTableSnapshot.of(Optional.of(table.currentSnapshot().snapshotId()));
+        ScalarOperator yearEq = new BinaryPredicateOperator(BinaryType.EQ,
+                new CallOperator("year", SMALLINT, List.of(d)), ConstantOperator.createInt(2024));
+        ScalarOperator monthEq = new BinaryPredicateOperator(BinaryType.EQ,
+                new CallOperator("month", TINYINT, List.of(d)), ConstantOperator.createInt(3));
+        ScalarOperator predicate =
+                ScanStatisticsPredicates.estimated(icebergTable, Utils.compoundAnd(yearEq, monthEq));
+
+        // the source counts with the statistics predicate the estimate uses
+        Statistics statistics = newStatsMetadata().getTableStatistics(context, icebergTable, colMap, null,
+                predicate, -1, versionRange);
+        Assertions.assertEquals(7.0, statistics.getOutputRowCount(), 0.001);
+        // year(d) = 2024 and month(d) = 3 are estimated as the March range they derive together, without the year
+        // range next to it, and the range is in the count: nothing is left to estimate on them
+        List<ScalarOperator> estimated = Utils.extractConjuncts(predicate);
+        Assertions.assertEquals(List.of("2: d >= 2024-03-01", "2: d < 2024-04-01"),
+                estimated.stream().map(ScalarOperator::toString).toList());
+        Assertions.assertFalse(estimated.contains(monthEq) || estimated.contains(yearEq), estimated.toString());
+        Assertions.assertEquals(estimated, statistics.getAppliedConjuncts());
+        ConnectContext.remove();
+    }
+
+    @Test
     public void testManifestListStatisticsDoNotApplyAnIdentityConjunctOverAMixedManifest() {
         // one manifest holds k2 = 2 and k2 = 3: the k2 = 2 equality keeps all of it, so its selectivity is still due
         mockedNativeTableB.newFastAppend().appendFile(FILE_B_1).appendFile(FILE_B_2).commit();
@@ -4043,22 +4125,68 @@ public class IcebergMetadataTest extends TableTestBase {
         Assertions.assertEquals(List.of(k2IsNull), statistics.getAppliedConjuncts());
     }
 
+    // The manifest-list count accepts an identity conjunct only when every manifest's summary decides it: a manifest
+    // holding several values of the column decides a range both its ends satisfy, not an equality. An undecided
+    // manifest declines the count, and every manifest is counted, accepting nothing.
     @Test
-    public void testMultiValuedIdentityColumnsOfAManifest() {
+    public void testManifestCountDecidesEachManifestBySummary() {
         mockedNativeTableB.newFastAppend().appendFile(FILE_B_1).commit();
         mockedNativeTableB.newFastAppend().appendFile(FILE_B_1).appendFile(FILE_B_2).commit();
         mockedNativeTableB.refresh();
         IcebergTable icebergTable = new IcebergTable(1, "srTableName", CATALOG_NAME, "resource_name", "db_name",
                 "table_name", "", Lists.newArrayList(new Column("k1", INT), new Column("k2", INT)),
                 mockedNativeTableB, Maps.newHashMap());
-        List<ManifestFile> manifests = mockedNativeTableB.currentSnapshot().dataManifests(mockedNativeTableB.io());
-        Assertions.assertEquals(2, manifests.size());
-        for (ManifestFile manifest : manifests) {
-            Set<String> multiValued = new HashSet<>();
-            IcebergMetadata.addMultiValuedIdentityColumns(manifest, icebergTable, multiValued);
-            boolean mixed = manifest.addedFilesCount() == 2;
-            Assertions.assertEquals(mixed ? Set.of("k2") : Set.of(), multiValued);
-        }
+        ColumnRefOperator k2 = new ColumnRefOperator(2, INT, "k2", true);
+        Map<ColumnRefOperator, Column> colMap = new HashMap<>();
+        colMap.put(k2, new Column("k2", INT));
+        OptimizerContext context = OptimizerFactory.mockContext(new ColumnRefFactory());
+        TvrVersionRange versionRange = TvrTableSnapshot.of(
+                Optional.of(mockedNativeTableB.currentSnapshot().snapshotId()));
+
+        // the first manifest holds k2 = 2, the second k2 in [2, 3]: both ends of the range keep k2 >= 2
+        ScalarOperator ge2 = new BinaryPredicateOperator(BinaryType.GE, k2, ConstantOperator.createInt(2));
+        Statistics statistics = newStatsMetadata().getTableStatistics(context, icebergTable, colMap, null, ge2,
+                -1, versionRange);
+        Assertions.assertEquals(Statistics.RowCountGranularity.MANIFEST, statistics.getRowCountGranularity());
+        Assertions.assertEquals(10.0, statistics.getOutputRowCount(), 0.001);
+        Assertions.assertEquals(List.of(ge2), statistics.getAppliedConjuncts());
+
+        // k2 = 3 drops the first manifest but splits the second: counted whole, nothing accepted
+        ScalarOperator eq3 = new BinaryPredicateOperator(BinaryType.EQ, k2, ConstantOperator.createInt(3));
+        statistics = newStatsMetadata().getTableStatistics(context, icebergTable, colMap, null, eq3, -1,
+                versionRange);
+        Assertions.assertEquals(10.0, statistics.getOutputRowCount(), 0.001);
+        Assertions.assertEquals(List.of(), statistics.getAppliedConjuncts());
+
+        // an OR is left to the optimizer, and does not prune the manifests counted
+        ScalarOperator either = CompoundPredicateOperator.or(eq3,
+                new BinaryPredicateOperator(BinaryType.EQ, k2, ConstantOperator.createInt(4)));
+        statistics = newStatsMetadata().getTableStatistics(context, icebergTable, colMap, null, either, -1,
+                versionRange);
+        Assertions.assertEquals(10.0, statistics.getOutputRowCount(), 0.001);
+        Assertions.assertEquals(List.of(), statistics.getAppliedConjuncts());
+    }
+
+    @Test
+    public void testManifestCountDoesNotKeepNullsForAComparison() throws Exception {
+        // one manifest holding k2 = '2020-06-14' (3 rows) and NULL (4 rows): a comparison keeps the value, not the
+        // NULLs, so the manifest is not decided and the count declines to the whole table
+        IcebergMetadata metadata = newStatsMetadata();
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA_J).identity("k2").build();
+        TestTables.TestTable table = create(SCHEMA_J, spec, "tbManifestNullAndValue", 2);
+        table.newFastAppend()
+                .appendFile(DataFiles.builder(spec).withPath("/path/to/data-0614.parquet").withFileSizeInBytes(20)
+                        .withPartitionPath("k2=2020-06-14").withRecordCount(3).build())
+                .appendFile(DataFiles.builder(spec).withPath("/path/to/data-null.parquet").withFileSizeInBytes(20)
+                        .withPartitionPath("k2=null").withRecordCount(4).build())
+                .commit();
+        table.refresh();
+        IcebergTable icebergTable = icebergTableJ(table);
+        ScalarOperator le = new BinaryPredicateOperator(BinaryType.LE, new ColumnRefOperator(3, VARCHAR, "k2", true),
+                ConstantOperator.createVarchar("2020-06-20"));
+        Assertions.assertEquals(7.0, manifestPrunedRowCount(metadata, icebergTable, table, le), 0.001);
+        ScalarOperator notNull = new IsNullPredicateOperator(true, new ColumnRefOperator(3, VARCHAR, "k2", true));
+        Assertions.assertEquals(7.0, manifestPrunedRowCount(metadata, icebergTable, table, notNull), 0.001);
     }
 
     private static Snapshot commitAfter(TestTables.TestTable table, Snapshot previous, Runnable commit) {

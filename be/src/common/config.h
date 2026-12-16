@@ -715,6 +715,17 @@ CONF_mBool(chaos_test_enable_random_compaction_strategy, "false");
 
 CONF_Bool(enable_check_string_lengths, "true");
 
+// Whether the CSV reader uses SIMD compares to split rows into fields: to find the column delimiters of a row when the
+// column delimiter is one character, and, when an enclose or escape character is set, to skip the bytes of a field that
+// are none of the delimiter, enclose and escape characters. When false it uses one memchr per field, or looks at one
+// byte at a time when an enclose or escape character is set. Rows of long fields, 256 bytes a field and more, are split
+// with one memchr per field whatever the value: that is the faster way for them. Only the speed differs: the parsed
+// rows are the same either way. This covers CSV data in loading and in queries on files, and Hive text files that set
+// neither an enclose nor an escape character (with one set, Hive text files are split by other code, which this does
+// not change). A change applies to readers created after it, that is, to files and Stream Load pipes opened from then
+// on.
+CONF_mBool(enable_simd_csv, "true");
+
 // Max row source mask memory bytes, default is 200M.
 // Should be smaller than compaction_mem_limit.
 // When the row source mask buffer exceeds this, it will be persisted to a temporary file on the disk.
@@ -2521,6 +2532,9 @@ CONF_Int64(local_exchange_buffer_mem_limit_per_driver, "134217728"); // 128MB
 CONF_mBool(local_exchange_buffer_mem_limit_by_consumer_dop, "true");
 // only used for test. default: 128M
 CONF_mInt64(streaming_agg_limited_memory_size, "134217728");
+// Whether the final phase of a DISTINCT aggregation outputs each key as soon as it is first inserted, instead of
+// outputting the whole hash set after all input arrived. Only without LIMIT, HAVING, spill and query cache.
+CONF_mBool(enable_distinct_agg_output_new_keys, "true");
 // mem limit for partition hash join probe side buffer
 CONF_mInt64(partition_hash_join_probe_limit_size, "134217728");
 // pipeline streaming aggregate chunk buffer size

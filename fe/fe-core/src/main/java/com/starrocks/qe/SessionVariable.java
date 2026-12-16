@@ -2118,7 +2118,9 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VariableMgr.VarAttr(name = ENABLE_LOW_CARDINALITY_OPTIMIZE_FOR_UNION_ALL)
     private boolean enableLowCardinalityOptimizeForUnionAll = true;
 
-    @VariableMgr.VarAttr(name = LOW_CARDINALITY_OPTIMIZE_V2)
+    // Deprecated: the v1 global dict rewrite was removed and v2 is always used.
+    // Kept as a no-op so existing SET statements and query dumps still work.
+    @VariableMgr.VarAttr(name = LOW_CARDINALITY_OPTIMIZE_V2, flag = VariableMgr.INVISIBLE)
     private boolean useLowCardinalityOptimizeV2 = true;
 
     // Deprecated: global dict on lake was removed. Kept as a no-op so existing SET statements still work.
@@ -3432,11 +3434,10 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = SCAN_OR_TO_UNION_THRESHOLD, flag = VariableMgr.INVISIBLE)
     private long scanOrToUnionThreshold = 50000000;
 
-    // Disable the one-tablet optimization (one-phase aggregation / single-tablet gather output) when the
-    // single selected tablet's fuzzy row count exceeds this value; such a large tablet would otherwise be
-    // scanned and aggregated serially on one node. Default 10000000 (10M rows) enables the gate for
-    // genuinely large tablets while sparing small/medium ones; set to -1 to disable the gate entirely and
-    // keep the pre-existing one-tablet behavior regardless of tablet size.
+    // Gate one-phase aggregation and direct output by the selected tablet's fuzzy row count.
+    // On an oversized range tablet, a histogram on the leading key can still establish that
+    // the selected range is small (StatisticsCalcUtils.isSmallSingleTabletRange).
+    // Set to -1 to disable the gate entirely.
     @VarAttr(name = ONE_TABLET_OPT_MAX_TABLET_ROWS)
     private long oneTabletOptMaxTabletRows = 10000000;
 
@@ -5622,14 +5623,6 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnableLowCardinalityOptimizeForUnionAll(boolean enableLowCardinalityOptimizeForUnionAll) {
         this.enableLowCardinalityOptimizeForUnionAll = enableLowCardinalityOptimizeForUnionAll;
-    }
-
-    public boolean isUseLowCardinalityOptimizeV2() {
-        return useLowCardinalityOptimizeV2;
-    }
-
-    public void setUseLowCardinalityOptimizeV2(boolean useLowCardinalityOptimizeV2) {
-        this.useLowCardinalityOptimizeV2 = useLowCardinalityOptimizeV2;
     }
 
     public boolean isEnableRewriteGroupingsetsToUnionAll() {

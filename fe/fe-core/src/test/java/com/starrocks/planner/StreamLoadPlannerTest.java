@@ -199,7 +199,6 @@ public class StreamLoadPlannerTest {
         request.setPartial_update(true);
         request.setPartial_update_mode(TPartialUpdateMode.ROW_MODE);
         request.setFlexible_partial_update(true);
-        request.setColumns("c1,c2");
         return request;
     }
 
@@ -279,6 +278,64 @@ public class StreamLoadPlannerTest {
         try {
             ExceptionChecker.expectThrowsWithMsg(DdlException.class, "enable_flexible_partial_update",
                     () -> planner.plan(streamLoadInfo.getId()));
+        } finally {
+            Config.enable_flexible_partial_update = saved;
+        }
+    }
+
+    // A flexible request may carry a columns list, which adds source fields and mappings to the columns a row takes
+    // from its JSON keys, but no filter.
+    @Test
+    public void testFlexiblePartialUpdateTakesColumnsRejectsWhere() throws StarRocksException {
+        List<Column> columns = Lists.newArrayList();
+        columns.add(new Column("c1", IntegerType.BIGINT, false));
+        columns.add(new Column("c2", IntegerType.BIGINT, true));
+        new Expectations() {
+            {
+                destTable.isCloudNativeTableOrMaterializedView();
+                minTimes = 0;
+                result = true;
+                destTable.getKeysType();
+                minTimes = 0;
+                result = KeysType.PRIMARY_KEYS;
+                destTable.getBaseSchema();
+                minTimes = 0;
+                result = columns;
+                destTable.getPartitions();
+                minTimes = 0;
+                result = Arrays.asList(partition);
+                scanNode.getChildren();
+                minTimes = 0;
+                result = Lists.newArrayList();
+                scanNode.getId();
+                minTimes = 0;
+                result = new PlanNodeId(5);
+                partition.getId();
+                minTimes = 0;
+                result = 0;
+            }
+        };
+        boolean saved = Config.enable_flexible_partial_update;
+        Config.enable_flexible_partial_update = true;
+        try {
+            TStreamLoadPutRequest withColumns = flexibleRequest();
+            withColumns.setColumns("c1,c2");
+            StreamLoadInfo columnsInfo = StreamLoadInfo.fromTStreamLoadPutRequest(withColumns, db);
+            StreamLoadPlanner columnsPlanner = new StreamLoadPlanner(new ConnectContext(), db, destTable, columnsInfo);
+            columnsPlanner.plan(columnsInfo.getId());
+            new Verifications() {
+                {
+                    sink.setFlexiblePartialUpdate(true);
+                    times = 1;
+                }
+            };
+
+            TStreamLoadPutRequest withWhere = flexibleRequest();
+            withWhere.setWhere("c2 > 1");
+            StreamLoadInfo whereInfo = StreamLoadInfo.fromTStreamLoadPutRequest(withWhere, db);
+            StreamLoadPlanner wherePlanner = new StreamLoadPlanner(new ConnectContext(), db, destTable, whereInfo);
+            ExceptionChecker.expectThrowsWithMsg(DdlException.class, "where parameter",
+                    () -> wherePlanner.plan(whereInfo.getId()));
         } finally {
             Config.enable_flexible_partial_update = saved;
         }

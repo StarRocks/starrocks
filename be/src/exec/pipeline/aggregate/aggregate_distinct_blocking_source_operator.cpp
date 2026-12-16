@@ -18,12 +18,13 @@
 
 namespace starrocks::pipeline {
 
+// The chunk buffer is only filled when the sink outputs new keys while consuming input; otherwise it stays empty.
 bool AggregateDistinctBlockingSourceOperator::has_output() const {
-    return _aggregator->is_sink_complete() && !_aggregator->is_ht_eos();
+    return !_aggregator->is_chunk_buffer_empty() || (_aggregator->is_sink_complete() && !_aggregator->is_ht_eos());
 }
 
 bool AggregateDistinctBlockingSourceOperator::is_finished() const {
-    return _aggregator->is_sink_complete() && _aggregator->is_ht_eos();
+    return _aggregator->is_sink_complete() && _aggregator->is_ht_eos() && _aggregator->is_chunk_buffer_empty();
 }
 
 Status AggregateDistinctBlockingSourceOperator::set_finished(RuntimeState* state) {
@@ -46,15 +47,27 @@ StatusOr<ChunkPtr> AggregateDistinctBlockingSourceOperator::pull_chunk(RuntimeSt
     RETURN_IF_CANCELLED(state);
 
     const auto chunk_size = state->chunk_size();
-    ChunkPtr chunk = std::make_shared<Chunk>();
-    _aggregator->convert_hash_set_to_chunk(chunk_size, &chunk);
+    ChunkPtr chunk;
+    // Chunks from the buffer were output by the sink while it consumed input and are counted here once they pass the
+    // filters; the hash set drain is counted by convert_hash_set_to_chunk() and corrected for filtered rows.
+    const bool from_buffer = !_aggregator->is_chunk_buffer_empty();
+    if (from_buffer) {
+        chunk = _aggregator->poll_chunk_buffer();
+    } else {
+        chunk = std::make_shared<Chunk>();
+        _aggregator->convert_hash_set_to_chunk(chunk_size, &chunk);
+    }
 
     const int64_t old_size = chunk->num_rows();
     eval_runtime_bloom_filters(chunk.get());
 
     // For having
     RETURN_IF_ERROR(eval_conjuncts_and_in_filters(_aggregator->conjunct_ctxs(), chunk.get()));
-    _aggregator->update_num_rows_returned(-(old_size - static_cast<int64_t>(chunk->num_rows())));
+    if (from_buffer) {
+        _aggregator->update_num_rows_returned(static_cast<int64_t>(chunk->num_rows()));
+    } else {
+        _aggregator->update_num_rows_returned(-(old_size - static_cast<int64_t>(chunk->num_rows())));
+    }
 
     DCHECK_CHUNK(chunk);
     return std::move(chunk);

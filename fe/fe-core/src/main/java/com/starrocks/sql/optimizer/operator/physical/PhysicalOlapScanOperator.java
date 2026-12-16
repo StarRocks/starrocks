@@ -42,7 +42,6 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 
 public class PhysicalOlapScanOperator extends PhysicalScanOperator {
     private DistributionSpec distributionSpec;
@@ -320,11 +319,6 @@ public class PhysicalOlapScanOperator extends PhysicalScanOperator {
                     HashDistributionDesc.SourceType.LOCAL);
             return DistributionSpec.createHashDistributionSpec(leftHashDesc);
         }
-    }
-
-    @Override
-    public boolean couldApplyStringDict(Set<Integer> childDictColumns) {
-        return true;
     }
 
     public static Builder builder() {

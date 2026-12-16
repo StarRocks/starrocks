@@ -57,8 +57,14 @@ public class ScanStatsCombinerTest {
                 .setDistinctValuesCount(15).setAverageRowSize(4).setHistogram(histogram()).build();
         ColumnStatistic fromMetadata = ColumnStatistic.builder().setMinValue(0).setMaxValue(20).setNullsFraction(0)
                 .setDistinctValuesCount(10000).setAverageRowSize(4).build();
-        ColumnStatistic merged = ScanStatsCombiner.metadataWithAnalyzedDistribution(metadata(10000, fromMetadata),
-                analyzed(fromAnalyze), COLUMNS, Map.of()).getColumnStatistic(C1);
+        Statistics combined = ScanStatsCombiner.metadataWithAnalyzedDistribution(metadata(10000, fromMetadata),
+                analyzed(fromAnalyze), COLUMNS, Map.of());
+        // the source names both: the row count from metadata, the distribution from ANALYZE
+        assertEquals(Statistics.StatsSource.TABLE_METADATA_WITH_ANALYZE, combined.getStatsSource());
+        assertEquals(Statistics.StatsSource.TABLE_METADATA_WITH_ANALYZE,
+                ScanStatsCombiner.withAnalyzedHistograms(metadata(10000, fromMetadata), analyzed(fromAnalyze))
+                        .getStatsSource());
+        ColumnStatistic merged = combined.getColumnStatistic(C1);
         Histogram scaled = merged.getHistogram();
         assertEquals(10000, scaled.getTotalRows());
         assertEquals(5000L, scaled.getMCV().get("7"));

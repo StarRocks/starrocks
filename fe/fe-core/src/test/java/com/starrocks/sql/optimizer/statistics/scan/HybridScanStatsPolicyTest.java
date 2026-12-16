@@ -18,6 +18,7 @@ import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.common.tvr.TvrTableSnapshot;
+import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.OptimizerFactory;
@@ -233,6 +234,19 @@ public class HybridScanStatsPolicyTest {
     }
 
     @Test
+    public void testMetadataWithoutStatisticsFallsBackToDefault() {
+        // no ANALYZE statistics and a connector that declines: the default statistics, applying nothing
+        FakeSources sources = new FakeSources(null);
+        sources.hasAnalyze = false;
+        ScanStatsResult result = new AnalyzeScanStatsPolicy().estimate(request(false), sources, false);
+        assertEquals(1, sources.metadataCalls);
+        assertEquals(StatisticsUtils.buildDefaultStatistics(Set.of(C1)).getOutputRowCount(),
+                result.scanStatistics().getOutputRowCount(), 0.001);
+        assertEquals(Statistics.StatsSource.NONE, result.scanStatistics().getStatsSource());
+        assertTrue(result.decisions().contains("no table metadata: default statistics"), result.decisions().toString());
+    }
+
+    @Test
     public void testPartitionPredicateOnlyPrunedByMetadataIsLeftToThePartitionRows() {
         // day(ts) partitions; ts IN (t1, t2) inside one day: the files kept already hold only those two values (200
         // rows), and the predicate is not absorbed exactly. The per-partition ANALYZE rows estimate it (200), not the
@@ -282,7 +296,7 @@ public class HybridScanStatsPolicyTest {
         FakeSources sources = new FakeSources(metadata(true));
         ScanStatsResult result = estimate(request(true), sources);
         assertEquals(5000, result.scanStatistics().getOutputRowCount(), 0.001);
-        assertEquals(Statistics.StatsSource.TABLE_METADATA, result.scanStatistics().getStatsSource());
+        assertEquals(Statistics.StatsSource.TABLE_METADATA_WITH_ANALYZE, result.scanStatistics().getStatsSource());
         assertEquals(10, result.scanStatistics().getColumnStatistic(C1).getDistinctValuesCount(), 0.001);
     }
 
@@ -292,7 +306,7 @@ public class HybridScanStatsPolicyTest {
         FakeSources sources = new FakeSources(metadata(false));
         ScanStatsResult result = estimate(request(true), sources);
         assertEquals(5000, result.scanStatistics().getOutputRowCount(), 0.001);
-        assertEquals(Statistics.StatsSource.TABLE_METADATA, result.scanStatistics().getStatsSource());
+        assertEquals(Statistics.StatsSource.TABLE_METADATA_WITH_ANALYZE, result.scanStatistics().getStatsSource());
         assertEquals(10, result.scanStatistics().getColumnStatistic(C1).getDistinctValuesCount(), 0.001);
         // with one, whole manifests cannot tell the partitions apart: the ANALYZE rows estimate it
         ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(1));
@@ -387,7 +401,7 @@ public class HybridScanStatsPolicyTest {
         sources.partitionPlan = plan;
         result = estimate(request(true, tsGe, false), sources);
         assertEquals(5000, result.scanStatistics().getOutputRowCount(), 0.001);
-        assertEquals(Statistics.StatsSource.TABLE_METADATA, result.scanStatistics().getStatsSource());
+        assertEquals(Statistics.StatsSource.TABLE_METADATA_WITH_ANALYZE, result.scanStatistics().getStatsSource());
         assertEquals(1, calls[0]);
 
         // rows that apply only some of the partition conjuncts cannot estimate the partly kept partitions: the
@@ -398,7 +412,7 @@ public class HybridScanStatsPolicyTest {
         sources.partitionPlan = plan;
         result = estimate(request(true, tsGe, false), sources);
         assertEquals(5000, result.scanStatistics().getOutputRowCount(), 0.001);
-        assertEquals(Statistics.StatsSource.TABLE_METADATA, result.scanStatistics().getStatsSource());
+        assertEquals(Statistics.StatsSource.TABLE_METADATA_WITH_ANALYZE, result.scanStatistics().getStatsSource());
 
         // a count that is exact anyway stands either way
         sources = new FakeSources(metadata(false));

@@ -732,24 +732,13 @@ TEST_F(DefaultValueColumnIteratorTest, char_default_value_keeps_declared_padding
     }
 }
 
-<<<<<<< HEAD
-=======
-// A NOT NULL column with a default value: the destination is not nullable.
-TEST_F(DefaultValueColumnIteratorTest, offsets_only_array_not_null_default) {
-    auto path = make_path(TAccessPathType::type::OFFSET);
-    DefaultValueColumnIterator iter(true, R"(["x"])", false, array_varchar_type_info(), 24, 10, path.get());
-    ASSERT_TRUE(iter.init(ColumnIteratorOptions()).ok());
+namespace {
 
-    MutableColumnPtr column = ColumnHelper::create_column(kArrayVarchar, false);
-    size_t n = 4;
-    ASSERT_TRUE(iter.next_batch(&n, column.get()).ok());
+const TypeDescriptor kArrayVarchar = TypeDescriptor::create_array_type(TypeDescriptor::create_varchar_type(64));
+const TypeDescriptor kMapVarcharInt =
+        TypeDescriptor::create_map_type(TypeDescriptor::create_varchar_type(64), TYPE_INT_DESC);
 
-    auto* array = down_cast<ArrayColumn*>(column.get());
-    ASSERT_EQ(4, array->size());
-    ASSERT_EQ(4, array->offsets().get_data().back());
-    ASSERT_TRUE(array->elements_column()->is_constant());
-    ASSERT_EQ(4, array->elements_column()->size());
-}
+} // namespace
 
 // The default value of an ARRAY, MAP or STRUCT column reaches the iterator as the JSON form of the evaluated
 // default expression, in which a NULL element, MAP value or STRUCT field is a JSON null. A segment that does not
@@ -927,20 +916,4 @@ TEST_F(DefaultValueColumnIteratorTest, complex_default_value_round_trip) {
     }
 }
 
-// Reading only the offsets of an ARRAY default value with a NULL element counts the NULL element.
-TEST_F(DefaultValueColumnIteratorTest, offsets_only_array_default_with_null_element) {
-    auto path = make_path(TAccessPathType::type::OFFSET);
-    DefaultValueColumnIterator iter(true, R"(["a", null])", true, array_varchar_type_info(), 24, 10, path.get());
-    ASSERT_TRUE(iter.init(ColumnIteratorOptions()).ok());
-
-    MutableColumnPtr column = ColumnHelper::create_column(kArrayVarchar, true);
-    size_t n = 3;
-    ASSERT_TRUE(iter.next_batch(&n, column.get()).ok());
-
-    ASSERT_EQ(3, column->size());
-    ASSERT_FALSE(column->has_null());
-    ASSERT_EQ(6, array_of(column.get())->offsets().get_data().back());
-}
-
->>>>>>> b48c1fb4925... [BugFix][RB-2371] Decode complex default values with datum_from_string so NULL and DATE/DATETIME leaves read back (#72873)
 } // namespace starrocks

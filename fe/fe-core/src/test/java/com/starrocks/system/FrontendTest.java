@@ -16,6 +16,7 @@
 package com.starrocks.system;
 
 import com.starrocks.ha.FrontendNodeType;
+import com.starrocks.memory.ProcessMemoryStats;
 import com.starrocks.persist.HbPackage;
 import com.starrocks.persist.gson.GsonUtils;
 import org.junit.jupiter.api.Assertions;
@@ -68,6 +69,43 @@ public class FrontendTest {
         Frontend fe = new Frontend(FrontendNodeType.FOLLOWER, "name", "testHost", 1110);
         fe.handleHbResponse((FrontendHbResponse) replayed.getHbResults().get(0), true);
         Assertions.assertTrue(fe.rebuildsLakeIndexPayload());
+    }
+
+    @Test
+    public void testHbResponseReportsHeapMemoryRatio() {
+        Frontend fe = new Frontend(FrontendNodeType.FOLLOWER, "name", "testHost", 1110);
+        // Unknown until a heartbeat reports it.
+        Assertions.assertEquals((double) ProcessMemoryStats.UNKNOWN, fe.getHeapMemoryRatio());
+
+        FrontendHbResponse hbResponse = okHbResponse(true);
+        hbResponse.setHeapMemoryRatio(37.5);
+        fe.handleHbResponse(hbResponse, true);
+        Assertions.assertEquals(37.5, fe.getHeapMemoryRatio());
+
+        // A failed heartbeat reports nothing, the value of the last successful one stays.
+        fe.handleHbResponse(new FrontendHbResponse("name", "connect timed out"), true);
+        Assertions.assertEquals(37.5, fe.getHeapMemoryRatio());
+
+        // An FE from before the value does not report it.
+        fe.handleHbResponse(okHbResponse(true), true);
+        Assertions.assertEquals((double) ProcessMemoryStats.UNKNOWN, fe.getHeapMemoryRatio());
+    }
+
+    @Test
+    public void testJournaledHbResponseDoesNotKeepHeapMemoryRatio() {
+        // The value is not journaled: only the leader, which gets it with its own heartbeats, shows it.
+        FrontendHbResponse hbResponse = okHbResponse(true);
+        hbResponse.setHeapMemoryRatio(37.5);
+        HbPackage hbPackage = new HbPackage();
+        hbPackage.addHbResponse(hbResponse);
+        String journaled = GsonUtils.GSON.toJson(hbPackage);
+        Assertions.assertFalse(journaled.contains("heapMemoryRatio"), journaled);
+
+        HbPackage replayed = GsonUtils.GSON.fromJson(journaled, HbPackage.class);
+        Frontend fe = new Frontend(FrontendNodeType.FOLLOWER, "name", "testHost", 1110);
+        fe.handleHbResponse((FrontendHbResponse) replayed.getHbResults().get(0), true);
+        Assertions.assertTrue(fe.isAlive());
+        Assertions.assertEquals((double) ProcessMemoryStats.UNKNOWN, fe.getHeapMemoryRatio());
     }
 
     private static FrontendHbResponse okHbResponse(boolean rebuildsLakeIndexPayload) {

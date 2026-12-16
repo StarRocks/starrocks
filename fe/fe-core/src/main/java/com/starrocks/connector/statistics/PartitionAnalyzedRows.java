@@ -289,6 +289,13 @@ public final class PartitionAnalyzedRows {
         }
         constraints = constraints.stream().filter(constraint -> summaries.containsKey(constraint.column))
                 .collect(Collectors.toList());
+        // A partition with non-NULL values but no min / max (not collected, or not parsed) cannot be told to match or
+        // not; counting it whole would count rows the conjuncts may remove.
+        for (Constraint constraint : constraints) {
+            if (missesBounds(constraint, summaries.get(constraint.column))) {
+                return PartitionRowsEstimate.declined(DeclineReason.NO_PARTITION_SUMMARY);
+            }
+        }
         ConnectorPartitionSummary reference = summaries.get(constraints.get(0).column);
         Set<String> covered = new TreeSet<>(summaries.keySet());
         // the conjuncts themselves, in predicate order: only those on the columns used are in the row count
@@ -513,6 +520,21 @@ public final class PartitionAnalyzedRows {
             }
         }
         return merged;
+    }
+
+    private static boolean missesBounds(Constraint constraint, ConnectorPartitionSummary summary) {
+        for (int i = 0; i < summary.size(); i++) {
+            if (summary.rowCount(i) <= summary.nullCount(i)) {
+                continue;
+            }
+            boolean missing = constraint.isString
+                    ? summary.stringMin(i) == null || summary.stringMax(i) == null
+                    : Double.isNaN(summary.min(i)) || Double.isNaN(summary.max(i));
+            if (missing) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // The share of partition i's non-null rows that satisfy the constraint.

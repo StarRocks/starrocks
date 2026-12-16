@@ -42,12 +42,8 @@
 #include "column/column.h"
 #include "column/column_access_path.h"
 #include "column/datum_convert.h"
-<<<<<<< HEAD
-#include "column/json_converter.h"
-=======
 #include "column/map_column.h"
 #include "column/nullable_column.h"
->>>>>>> b48c1fb4925... [BugFix][RB-2371] Decode complex default values with datum_from_string so NULL and DATE/DATETIME leaves read back (#72873)
 #include "common/config_rowset_fwd.h"
 #include "runtime/type_info_allocator_adapter.h"
 #include "storage/types.h"
