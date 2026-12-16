@@ -34,6 +34,7 @@
 
 #include "http/action/update_config_action.h"
 
+#include <gflags/gflags_declare.h>
 #include <rapidjson/document.h>
 #include <rapidjson/prettywriter.h>
 #include <rapidjson/stringbuffer.h>
@@ -77,6 +78,12 @@
 #include "common/gflags_utils.h"
 #include "service/staros_worker.h"
 #endif // USE_STAROS
+
+namespace brpc {
+
+DECLARE_int32(max_connection_pool_size);
+
+} // namespace brpc
 
 namespace starrocks {
 
@@ -385,6 +392,13 @@ Status UpdateConfigAction::update_config(const std::string& name, const std::str
             if (batch_write_mgr) {
                 batch_write_mgr->txn_state_cache()->set_capacity(config::merge_commit_txn_state_cache_capacity);
             }
+            return Status::OK();
+        });
+        // brpc reads FLAGS_max_connection_pool_size on every pooled get/return, so lowering it only stops
+        // further connections from being cached; connections already in flight are left untouched.
+        _config_callback.emplace("brpc_max_connection_pool_size", []() -> Status {
+            LOG(INFO) << "set brpc max_connection_pool_size:" << config::brpc_max_connection_pool_size;
+            brpc::FLAGS_max_connection_pool_size = config::brpc_max_connection_pool_size;
             return Status::OK();
         });
 
