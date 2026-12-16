@@ -39,6 +39,8 @@ public class TableFunctionTableSink extends DataSink {
     public String getExplainString(String prefix, TExplainLevel explainLevel) {
         return prefix + "TABLE FUNCTION TABLE SINK\n" +
                 prefix + "  PATH: " + table.getPath() + "\n" +
+                (table.getFileNamePrefix() == null ? "" :
+                        prefix + "  FILE NAME PREFIX: " + table.getFileNamePrefix() + "\n") +
                 prefix + "  FORMAT: " + table.getFormat() + "\n" +
                 prefix + "  PARTITION BY: " + table.getPartitionColumnNames() + "\n" +
                 prefix + "  SINGLE: " + table.isWriteSingleFile() + "\n" +

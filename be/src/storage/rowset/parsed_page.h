@@ -37,6 +37,7 @@
 #include <memory>
 
 #include "cache/mem_cache/page_handle_fwd.h"
+#include "common/statusor.h"
 #include "storage/rowset/page_decoder.h"
 #include "storage/rowset/page_pointer.h"
 #include "storage_primitive/range.h"
@@ -116,7 +117,7 @@ public:
 
     virtual Status read_dict_codes(Column* column, const SparseRange<>& range) = 0;
 
-    virtual size_t read_null_count() { return 0; }
+    virtual StatusOr<size_t> read_null_count() { return 0; }
 
     virtual Status read_dict_codes_by_rowids(Column* column, const rowid_t* rowids, size_t* count) = 0;
 

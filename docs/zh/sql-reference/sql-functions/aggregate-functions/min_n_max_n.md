@@ -20,7 +20,7 @@ MAX_N(<expr>, <n>)
 ## 参数说明
 
 - `expr`: 任何可排序类型的表达式（STRING、BOOLEAN、DATE、DATETIME 或数值类型）。
-- `n`: 大于 0 的 INTEGER 字面量。最大值为 `10000`。
+- `n`: 大于 0 的 INTEGER 字面量。最大值由 FE 配置项 [`minmax_n_max_size`](../../../administration/configuration/FE_parameters/user_query_loading.md#minmax_n_max_size) 设置，默认为 `10000`。
 
 ## 返回值说明
 

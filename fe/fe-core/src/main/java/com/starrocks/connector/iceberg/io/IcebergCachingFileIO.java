@@ -51,7 +51,6 @@ package com.starrocks.connector.iceberg.io;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.Weigher;
-import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.google.common.hash.Hasher;
 import com.google.common.hash.Hashing;
@@ -281,21 +280,59 @@ public class IcebergCachingFileIO implements FileIO, HadoopConfigurable {
 
     public Configuration buildConfFromProperties(Map<String, String> properties, String path) throws StarRocksException {
         // build Hadoop configuration from properties for HadoopFileIO
-        Configuration copied = new Configuration(conf.get());
-        applyVendedCredentials(copied, properties, path);
-        keyFileSystemCacheOnCredentials(copied, path);
-        return copied;
+        PathConf pathConf = new PathConf(conf.get());
+        applyVendedCredentials(pathConf, properties, path);
+        keyFileSystemCacheOnCredentials(pathConf, path);
+        return pathConf.result();
     }
 
-    private static void applyVendedCredentials(Configuration copied, Map<String, String> properties, String path)
+    // The configuration of one path: the base until something is written, then a copy of the base. Every write
+    // goes through write(), so a path that needs no change (s3, oss, hdfs, ... without a vended Azure/GCS token)
+    // gets the base itself, the one setConf already gave the wrapped IO, and a change can never reach the base.
+    // Every manifest open comes through here, and copying a Configuration synchronizes on the source, so copying
+    // unconditionally queued the planning threads of every query on the catalog on that one monitor.
+    private static final class PathConf {
+        private final Configuration base;
+        private Configuration copy;
+
+        private PathConf(Configuration base) {
+            this.base = base;
+        }
+
+        private Configuration read() {
+            return copy != null ? copy : base;
+        }
+
+        private Configuration write() {
+            if (copy == null) {
+                copy = new Configuration(base);
+            }
+            return copy;
+        }
+
+        private Configuration result() {
+            return read();
+        }
+    }
+
+    private static boolean isCredentialKeyedScheme(Configuration conf, String path) {
+        String scheme = new Path(path).toUri().getScheme();
+        if (scheme == null) {
+            // FileSystem.get() resolves a scheme-less path through fs.defaultFS.
+            scheme = FileSystem.getDefaultUri(conf).getScheme();
+        }
+        return scheme != null && CREDENTIAL_KEYED_SCHEMES.contains(scheme);
+    }
+
+    private static void applyVendedCredentials(PathConf pathConf, Map<String, String> properties, String path)
             throws StarRocksException {
         for (Map.Entry<String, String> entry : properties.entrySet()) {
             if (entry.getKey().startsWith(ADLS_SAS_TOKEN) && entry.getKey().endsWith(ADLS_ENDPOINT)) {
                 // Handle Azure ADLS SAS token
                 String endpoint = entry.getKey().substring(ADLS_SAS_TOKEN.length());
-                copied.set(String.format("fs.azure.account.auth.type.%s", endpoint),
+                pathConf.write().set(String.format("fs.azure.account.auth.type.%s", endpoint),
                         "SAS");
-                copied.set(String.format("fs.azure.sas.fixed.token.%s", endpoint),
+                pathConf.write().set(String.format("fs.azure.sas.fixed.token.%s", endpoint),
                         entry.getValue());
                 return;
             } else if (entry.getKey().startsWith(ADLS_SAS_TOKEN) && (entry.getKey().endsWith(BLOB_ENDPOINT))) {
@@ -303,21 +340,21 @@ public class IcebergCachingFileIO implements FileIO, HadoopConfigurable {
                 AzBlobURI uri = AzBlobURI.parse(path);
                 String key =
                         String.format("fs.azure.sas.%s.%s.blob.core.windows.net", uri.getContainer(), uri.getAccount());
-                copied.set(key, entry.getValue());
+                pathConf.write().set(key, entry.getValue());
                 return;
             } else if (entry.getKey().equals(GCPCloudConfigurationProvider.GCS_ACCESS_TOKEN)) {
                 // Handle GCS access token
-                copied.set(GCPCloudConfigurationProvider.AUTH_TYPE_KEY,
+                pathConf.write().set(GCPCloudConfigurationProvider.AUTH_TYPE_KEY,
                         GCPCloudConfigurationProvider.AUTH_TYPE_ACCESS_TOKEN_PROVIDER);
-                copied.set(GCPCloudConfigurationProvider.ACCESS_TOKEN_PROVIDER_KEY,
+                pathConf.write().set(GCPCloudConfigurationProvider.ACCESS_TOKEN_PROVIDER_KEY,
                         GCPCloudConfigurationProvider.ACCESS_TOKEN_PROVIDER_IMPL);
-                copied.set(GCPCloudConfigurationProvider.LEGACY_ACCESS_TOKEN_PROVIDER_IMPL_KEY,
+                pathConf.write().set(GCPCloudConfigurationProvider.LEGACY_ACCESS_TOKEN_PROVIDER_IMPL_KEY,
                         GCPCloudConfigurationProvider.ACCESS_TOKEN_PROVIDER_IMPL);
                 // The base conf may carry catalog-level impersonation, which gcs-connector would apply
                 // on top of the vended token; vended tokens typically lack IAM impersonation permission.
-                copied.unset(GCPCloudConfigurationProvider.IMPERSONATION_SERVICE_ACCOUNT_KEY);
-                copied.set(GCPCloudConfigurationProvider.ACCESS_TOKEN_KEY, entry.getValue());
-                copied.set(GCPCloudConfigurationProvider.TOKEN_EXPIRATION_KEY,
+                pathConf.write().unset(GCPCloudConfigurationProvider.IMPERSONATION_SERVICE_ACCOUNT_KEY);
+                pathConf.write().set(GCPCloudConfigurationProvider.ACCESS_TOKEN_KEY, entry.getValue());
+                pathConf.write().set(GCPCloudConfigurationProvider.TOKEN_EXPIRATION_KEY,
                         properties.getOrDefault(GCPCloudConfigurationProvider.GCS_ACCESS_TOKEN_EXPIRES_AT,
                                 String.valueOf(Long.MAX_VALUE)));
                 return;
@@ -343,17 +380,12 @@ public class IcebergCachingFileIO implements FileIO, HadoopConfigurable {
             "gs", List.of("fs.gs.", "google.cloud.", "hadoop.security.credential."),
             "azure", List.of("fs.azure.", "fs.adl.", "dfs.adls.", "hadoop.security.credential."));
 
-    @VisibleForTesting
-    static void keyFileSystemCacheOnCredentials(Configuration conf, String path) {
-        String scheme = new Path(path).toUri().getScheme();
-        if (scheme == null) {
-            // FileSystem.get() resolves a scheme-less path through fs.defaultFS.
-            scheme = FileSystem.getDefaultUri(conf).getScheme();
-        }
-        if (scheme == null || !CREDENTIAL_KEYED_SCHEMES.contains(scheme)) {
+    private static void keyFileSystemCacheOnCredentials(PathConf pathConf, String path) {
+        if (!isCredentialKeyedScheme(pathConf.read(), path)) {
             return;
         }
         for (Map.Entry<String, List<String>> family : CREDENTIAL_FINGERPRINT_PREFIXES.entrySet()) {
+            Configuration conf = pathConf.read();
             Map<String, String> entries = new TreeMap<>();
             for (Map.Entry<String, String> entry : conf) {
                 for (String prefix : family.getValue()) {
@@ -368,7 +400,7 @@ public class IcebergCachingFileIO implements FileIO, HadoopConfigurable {
                 hasher.putString(entry.getKey(), StandardCharsets.UTF_8).putByte((byte) 0);
                 hasher.putString(Strings.nullToEmpty(entry.getValue()), StandardCharsets.UTF_8).putByte((byte) 0);
             }
-            conf.set(HadoopExt.HADOOP_DYNAMIC_CREDENTIAL_PREFIX + family.getKey(), hasher.hash().toString());
+            pathConf.write().set(HadoopExt.HADOOP_DYNAMIC_CREDENTIAL_PREFIX + family.getKey(), hasher.hash().toString());
         }
     }
 

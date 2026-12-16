@@ -80,6 +80,11 @@ public:
     // itself. The parallel compaction manager consults this to decide how to deliver the merged log.
     bool skip_write_txnlog() const;
 
+    // The table's enable_tablet_write_log property carried by the originating FE request. Taken from the
+    // request when it arrives, so that the parallel subtasks, which hold this callback but not the request,
+    // can ask for it.
+    bool enable_tablet_write_log() const { return _enable_tablet_write_log; }
+
     void set_last_check_time(int64_t now) {
         std::lock_guard l(_txn_valid_check_mutex);
         _last_check_time = now;
@@ -107,6 +112,7 @@ private:
     ::google::protobuf::Closure* _done;
     Status _status;
     int64_t _timeout_deadline_ms;
+    bool _enable_tablet_write_log = false;
     // compaction's last check time in second, initialized when first put into task queue,
     // used to help check whether it's valid periodically, task's in queue time is considered
     int64_t _last_check_time{INT64_MAX};
@@ -161,6 +167,9 @@ class CompactionScheduler {
         void return_token();
 
         int16_t concurrency() const;
+        // The number of tokens acquire() could hand out right now. A snapshot: another holder can take or
+        // return a token as soon as this has returned.
+        int32_t free_tokens() const;
 
         void adapt_to_task_queue_size(int16_t new_val);
 
@@ -337,6 +346,12 @@ inline void CompactionScheduler::Limiter::return_token() {
 inline int16_t CompactionScheduler::Limiter::concurrency() const {
     std::lock_guard l(_mtx);
     return _total - _reserved;
+}
+
+inline int32_t CompactionScheduler::Limiter::free_tokens() const {
+    std::lock_guard l(_mtx);
+    // _free is negative while the tasks in flight exceed a concurrency that was just lowered.
+    return static_cast<int32_t>(std::max<int64_t>(0, _free));
 }
 
 inline void CompactionScheduler::Limiter::adapt_to_task_queue_size(int16_t new_val) {

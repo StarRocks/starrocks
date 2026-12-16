@@ -402,11 +402,13 @@ INSERT INTO details (event_time, event_type, user_id, device_code, channel) VALU
 >
 > バケット数のみを修正する場合でも、バケッティング方法をコマンド内で指定する必要があります。例えば、`HASH(user_id)` です。
 
-- すべてのパーティションのバケット数を StarRocks によって自動的に設定されるものから 10 に変更します。
+- 既存のハッシュバケッティング列を同じ順序で指定し、テーブル全体のバケット数を 10 に変更します。ジョブは既存のパーティションを 10 バケットで書き換えます。ジョブが `FINISHED` になると、テーブルのデフォルトのバケット数が 10 に設定されます。ジョブ完了後に作成が始まり、テーブルのデフォルトの分散設定を使うパーティションには、10 バケットが適用されます。
 
   ```SQL
   ALTER TABLE details DISTRIBUTED BY HASH(user_id) BUCKETS 10;
   ```
+
+  オフラインでバケット数を変更するジョブは、一部のパーティションを書き換え、他のパーティションをスキップして完了することがあります。同時ロードがあると、ジョブがパーティションをスキップする場合があります。`SHOW ALTER TABLE OPTIMIZE` ではジョブの状態が `FINISHED` になります。テーブルに対していずれかの権限を持つユーザーは、`Msg` でスキップされた各パーティションとその理由を確認できます。スキップされたパーティションは元のデータとバケット数を保持します。置き換えられるパーティションがない場合、ジョブの状態は `CANCELLED` になり、テーブルは元のデフォルトのバケット数を保持します。
 
 - テーブルのデフォルトのバケット数を、**既存パーティションのバケット数を変更せずに**、StarRocksによる自動設定から 10 に変更します（v3.5.8 および v4.0.1 以降でサポート）。
 
@@ -419,7 +421,7 @@ INSERT INTO details (event_time, event_type, user_id, device_code, channel) VALU
   > `partition_names` と `DEFAULT` を同時に指定することはできません。
 
 
-- 指定されたパーティションのバケット数を StarRocks によって自動的に設定されるものから 15 に変更します。
+- `PARTITIONS` を指定すると、指定したパーティションのバケット数だけが 15 に変更されます。新しいパーティションには引き続きテーブルの既存のデフォルトのバケット数が適用されます。
 
   ```SQL
   ALTER TABLE details PARTITIONS (p20231127, p20231128) DISTRIBUTED BY HASH(user_id) BUCKETS 15 ;
@@ -506,9 +508,9 @@ SPLIT は影響を受けません。また `ORDER BY` が主キーと同じ主�
 
 :::
 
-共有データクラスターのレンジ分散テーブルでは、対象の物理パーティションが重ならなければ、同じテーブルの分割ジョブと結合ジョブを並行して実行できます。同じ物理パーティションを対象とするジョブは、異なるマテリアライズドインデックスを操作する場合でも競合します。異なるパーティションへの並行ロードで起動する事前分割ジョブにも、このルールが適用されます。
+v4.2.1 以降、共有データクラスターのレンジ分散テーブルでは、対象の物理パーティションが重ならなければ、同じテーブルの分割ジョブと結合ジョブを並行して実行できます。同じ物理パーティションを対象とするジョブは、異なるマテリアライズドインデックスを操作する場合でも競合します。異なるパーティションへの並行ロードで起動する事前分割ジョブにも、このルールが適用されます。
 
-ジョブが完了または中止されると、その対象の物理パーティションで新しい分割や結合を実行できます。実行中の分割ジョブまたは結合ジョブがある間、テーブルは `TABLET_RESHARD` 状態を維持します。この状態でも、パーティション（一時パーティションを含む）の追加、削除、置換、パーティションの TRUNCATE、パーティションプロパティの変更、テーブル・パーティション・ロールアップ・列の名前変更、テーブルコメントの変更、および他のテーブルとの SWAP は実行できます。分割中または結合中のパーティション（一時パーティションを除く）は `DROP PARTITION ... FORCE` でのみ削除でき、削除後は復元できません。スキーマ変更などその他の ALTER TABLE ステートメントは、ジョブが終了するまで拒否されます。ジョブの状態は `information_schema.tablet_reshard_jobs` で確認できます。実行中のすべての分割ジョブと結合ジョブが完了または中止されると、テーブルは `NORMAL` 状態に戻ります。
+ジョブが完了または中止されると、その対象の物理パーティションで新しい分割や結合を実行できます。実行中の分割ジョブまたは結合ジョブがある間、テーブルは `TABLET_RESHARD` 状態を維持します。v4.2.1 以降、この状態でも、パーティション（一時パーティションを含む）の追加、削除、置換、パーティションの TRUNCATE、パーティションプロパティの変更、テーブル・パーティション・ロールアップ・列の名前変更、テーブルコメントの変更、および他のテーブルとの SWAP は実行できます。分割中または結合中のパーティション（一時パーティションを除く）は `DROP PARTITION ... FORCE` でのみ削除でき、削除後は復元できません。スキーマ変更などその他の ALTER TABLE ステートメントは、ジョブが終了するまで拒否されます。ジョブの状態は `information_schema.tablet_reshard_jobs` で確認できます。実行中のすべての分割ジョブと結合ジョブが完了または中止されると、テーブルは `NORMAL` 状態に戻ります。
 
 処理に参加するすべての FE が、この並行実行ポリシーをサポートしている必要があります。古い FE バージョンへロールバックする前に、すべての分割ジョブと結合ジョブが完了または中止されるまで待ってください。
 
@@ -522,7 +524,7 @@ SPLIT は影響を受けません。また `ORDER BY` が主キーと同じ主�
 
 ```sql
 ALTER TABLE [<db_name>.]<tbl_name>
-ADD COLUMN column_name column_type [KEY | agg_type] [DEFAULT "default_value"]
+ADD COLUMN [IF NOT EXISTS] column_name column_type [KEY | agg_type] [DEFAULT "default_value"]
 [AFTER column_name|FIRST]
 [TO rollup_index_name]
 [PROPERTIES ("key"="value", ...)]
@@ -535,6 +537,19 @@ ADD COLUMN column_name column_type [KEY | agg_type] [DEFAULT "default_value"]
 3. 基本インデックスに既に存在する列をロールアップに追加することはできません。（必要に応じてロールアップを再作成できます。）
 4. 共有データクラスタの Range 分散テーブルでは、Range ソートキーに加わるキー列の追加が、重複キー（Duplicate Key）テーブル、集計（Aggregate）テーブル、およびユニークキー（Unique Key）テーブルで v4.2 以降サポートされます。この操作はオンラインの書き換えをトリガーし、追加するキー列には定数の `DEFAULT` 値を指定する必要があります。主キー（Primary Key）テーブル、またはロールアップや同期マテリアライズドビューを持つテーブルではサポートされません。
 
+`IF NOT EXISTS` を指定すると、StarRocks は大文字と小文字を区別せずに列名を比較し、対象インデックスに既に存在する列をスキップします。既存の列の型、デフォルト値、位置は変更されません。この句を指定しない場合、基本インデックスに既に存在する列を追加すると、従来どおりエラーになります。
+
+括弧内の列リストでは、各列を個別に確認し、既存の列をスキップして存在しない列を追加します。同じ ALTER TABLE 文内で先に追加された列にも適用されます。各 ADD COLUMN 句に `IF NOT EXISTS` を個別に指定する必要があります。文のすべての列がスキップされ、文に他の句がない場合、その文は何も変更しません。`PROPERTIES` は適用されず、スキーマ変更タスクも作成されません。
+
+文は通常の構文、列定義、対象インデックス、権限のチェックを引き続き満たす必要があり、`AFTER` で指定する列も存在する必要があります。スキップされた列は現在の位置のままです。`FIRST` や `AFTER` によって移動されることはなく、テーブルのキー列と値列の順序もチェックされません。たとえば重複キーテーブルでは、`v1` が存在しない場合、値列をキー列より前に配置できないため `ADD COLUMN IF NOT EXISTS v1 INT FIRST` はエラーになりますが、`v1` が既に存在する場合は何も変更せずに成功します。`IF NOT EXISTS` を指定しても、同じテーブルでスキーマ変更を同時に実行することはできません。進行中の変更が完了してから再実行してください。
+
+`IF NOT EXISTS` は StarRocks ネイティブテーブルでのみサポートされます。
+
+```sql
+ALTER TABLE site_access ADD COLUMN IF NOT EXISTS new_col INT DEFAULT "0";
+ALTER TABLE site_access ADD COLUMN IF NOT EXISTS (new_col INT DEFAULT "0", another_col INT DEFAULT "1");
+```
+
 #### 指定されたインデックスに複数の列を追加する
 
 構文:
@@ -543,7 +558,7 @@ ADD COLUMN column_name column_type [KEY | agg_type] [DEFAULT "default_value"]
 
   ```sql
   ALTER TABLE [<db_name>.]<tbl_name>
-  ADD COLUMN (column_name1 column_type [KEY | agg_type] DEFAULT "default_value", ...)
+  ADD COLUMN [IF NOT EXISTS] (column_name1 column_type [KEY | agg_type] DEFAULT "default_value", ...)
   [TO rollup_index_name]
   [PROPERTIES ("key"="value", ...)]
   ```
@@ -552,8 +567,8 @@ ADD COLUMN column_name column_type [KEY | agg_type] [DEFAULT "default_value"]
 
   ```sql
   ALTER TABLE [<db_name>.]<tbl_name>
-  ADD COLUMN column_name1 column_type [KEY | agg_type] DEFAULT "default_value" AFTER column_name,
-  ADD COLUMN column_name2 column_type [KEY | agg_type] DEFAULT "default_value" AFTER column_name
+  ADD COLUMN [IF NOT EXISTS] column_name1 column_type [KEY | agg_type] DEFAULT "default_value" AFTER column_name,
+  ADD COLUMN [IF NOT EXISTS] column_name2 column_type [KEY | agg_type] DEFAULT "default_value" AFTER column_name
   [, ...]
   [TO rollup_index_name]
   [PROPERTIES ("key"="value", ...)]
@@ -575,7 +590,7 @@ ADD COLUMN column_name column_type [KEY | agg_type] [DEFAULT "default_value"]
 
 ```sql
 ALTER TABLE [<db_name>.]<tbl_name>
-ADD COLUMN col_name data_type [NULL] AS generation_expr [COMMENT 'string']
+ADD COLUMN [IF NOT EXISTS] col_name data_type [NULL] AS generation_expr [COMMENT 'string']
 ```
 
 生成列を追加し、その式を指定できます。[生成列](../generated_columns.md) は、式の結果を事前に計算して保存するために使用でき、同じ複雑な式を持つクエリを大幅に高速化します。v3.1 以降、StarRocks は生成列をサポートしています。
@@ -774,7 +789,7 @@ PROPERTIES: タイムアウト時間を設定することをサポートして�
 `ORDER BY`: ベーステーブルのソートキーとは異なる、ロールアップ独自のソートキーを定義します。共有データクラスタの Range 分散テーブルでのみサポートされます（v4.2 以降）。ロールアップの先頭ソートキー列でフィルタまたは集計を行うクエリがロールアップで処理されるようになります。以下の制限があります。
 
 - テーブルは重複キー（Duplicate Key）テーブル、集計（Aggregate）テーブル、またはユニークキー（Unique Key）テーブルである必要があります。主キー（Primary Key）テーブルはサポートされません。
-- `colocate_with` を設定したテーブルでは、ロールアップの `ORDER BY` は、コロケーション対象の列を同じ順序・同じ型のまま先頭に含む必要があります。
+- v4.2.1 以降、`colocate_with` を設定したテーブルでロールアップを作成できます。このようなテーブルでは、ロールアップの `ORDER BY` は、コロケーション対象の列を同じ順序・同じ型のまま先頭に含む必要があります。
 - ロールアップのソートキーに含まれる列は削除できず、その型も変更できません。許可される変更は、高速スキーマ進化（Fast Schema Evolution）で適用される、VARCHAR 列の長さだけを増やす変更（列の位置やその他の属性を同時に変更しないもの）に限られます。この種のロールアップでは `ORDER BY ... FROM <rollup>` はサポートされません。
 - この種のロールアップは複数追加できます。各 `ALTER TABLE` 文で 1 つのロールアップを追加します（複数追加するには文を分けて実行してください）。ロールアップは常にベースインデックスから作成され、`FROM <別のロールアップ>` はサポートされません。
 
@@ -897,7 +912,7 @@ SET ("key" = "value")
 - `bucket_size` (v3.2 以降でサポート)
 - `base_compaction_forbidden_time_ranges` (v3.2.13 以降でサポート)
 - `enable_statistic_auto_collect`
-- `tablet_reshard_target_size` (Range 分散テーブルのみ。`""` に設定すると削除されます)。[Tablet サイズの調整](#tablet-サイズの調整) を参照してください。
+- `tablet_reshard_target_size` (Range 分散テーブルのみ。`""` に設定すると削除されます)。[Tablet サイズの調整](#tablet-サイズの調整) を参照してください。v4.2.1 以降でサポートされています。
 
 :::note
 
@@ -935,9 +950,11 @@ v3.1 以降、StarRocks はユーザーが SQL コマンドを実行して手動
 
 共有データクラスタは v3.3.0 以降でこの機能をサポートしています。
 
+共有データの主キーテーブルに対する Base Compaction は v4.1.4 からサポートされています。`ALTER TABLE ... COMPACT` で手動 Compaction を要求でき、`BASE` キーワードの追加は不要です。v4.1.7 以降の `lake_pk_compaction_base_enable_delete_trigger` は自動トリガーだけを制御し、`false` にしても手動要求には影響しません。手動要求は 2 つの削除しきい値も回避します。削除行がないタブレットは通常の Compaction 選択にフォールバックします。要求は非同期で、1 回でタブレット全体がマージされるとは限りません。[主キーテーブルの Base Compaction](../../../administration/management/compaction.md#primary-key-base-compaction)を参照してください。
+
 > **注意**
 >
-> v3.2.13 以降、プロパティ [`base_compaction_forbidden_time_ranges`](./CREATE_TABLE.md#forbid-base-compaction) を使用して、特定の時間範囲内でベースコンパクションを禁止することができます。
+> [`base_compaction_forbidden_time_ranges`](./CREATE_TABLE.md#ベースコンパクションの禁止) の v3.2.13 での対応は、共有なしの非主キーテーブルが対象です。4.1 系列では、共有データテーブルにこのプロパティを設定できません。共有データの自動 Base Compaction の時間帯と最小間隔の制限は v4.2 からサポートされています。手動の `ALTER TABLE ... COMPACT` はこれらの制限を回避します。
 
 構文:
 
@@ -964,7 +981,7 @@ ALTER TABLE <tbl_name> CUMULATIVE COMPACT (<partition1_name>[,<partition2_name>,
 ALTER TABLE <tbl_name> BASE COMPACT (<partition1_name>[,<partition2_name>,...])
 ```
 
-`information_schema` データベースの `be_compactions` テーブルはコンパクション結果を記録します。コンパクション後のデータバージョンをクエリするには、`SELECT * FROM information_schema.be_compactions;` を実行できます。
+共有なしクラスタでは、`information_schema.be_compactions` で Compaction の結果を確認できます。共有データクラスタでは、`SHOW PROC '/compactions'` でタスク状態、`information_schema.be_cloud_native_compactions` でタブレットの実行詳細を確認します。[Compaction タスクの表示](../../../administration/management/compaction.md#compaction-タスクの表示)を参照してください。
 
 ### 主キー永続性インデックスの削除 (v3.3.9 以降)
 

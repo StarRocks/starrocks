@@ -572,7 +572,6 @@ import org.apache.commons.collections4.ListUtils;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.lang3.StringUtils;
 
-import java.io.StringWriter;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.text.ParseException;
@@ -1096,10 +1095,12 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
             String functionName = functionCallExpr.getFunctionName().toLowerCase();
             List<Expr> paramsExpr = functionCallExpr.getParams().exprs();
             if (PARTITION_FUNCTIONS.contains(functionName)) {
-                // A partition function with no arguments (e.g. RANGE(substr(k)) parsed with an
-                // empty arg list) must surface a clean "unsupported expression" error instead of
-                // a raw IndexOutOfBoundsException from paramsExpr.get(0) below.
-                if (paramsExpr.isEmpty()) {
+                // A partition function with no arguments, or substr / substring without the 2 or 3
+                // arguments it takes (e.g. RANGE(substr(k))), must surface a clean "unsupported
+                // expression" error instead of a raw IndexOutOfBoundsException from paramsExpr.get(0)
+                // below or from PartitionExprAnalyzer.
+                boolean isSubstr = functionName.equals(FunctionSet.SUBSTR) || functionName.equals(FunctionSet.SUBSTRING);
+                if (paramsExpr.isEmpty() || (isSubstr && paramsExpr.size() != 2 && paramsExpr.size() != 3)) {
                     throw new ParsingException(
                             PARSER_ERROR_MSG.unsupportedExprWithInfo(ExprToSql.toSql(expr), "PARTITION BY"), pos);
                 }
@@ -1687,6 +1688,7 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
     public ParseNode visitRefreshTableStatement(com.starrocks.sql.parser.StarRocksParser.RefreshTableStatementContext context) {
         QualifiedName qualifiedName = getQualifiedName(context.qualifiedName());
         NodePosition tablePos = createPos(context.qualifiedName().start, context.qualifiedName().stop);
+        checkTableNameParts(qualifiedName, tablePos);
         TableRef tableRef = new TableRef(normalizeName(qualifiedName), null, tablePos);
         List<String> partitionNames = null;
         if (context.string() != null) {
@@ -3996,13 +3998,12 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
     public ParseNode visitShowProfilelistStatement(
             com.starrocks.sql.parser.StarRocksParser.ShowProfilelistStatementContext context) {
         StarRocksParser.ShowPredicateClausesContext showPredicateClauses = context.showPredicateClauses();
-        int limit = -1;
-        if (showPredicateClauses != null && showPredicateClauses.limitElement() != null) {
-            LimitElement limitElement = (LimitElement) visit(showPredicateClauses.limitElement());
-            limit = (int) limitElement.getLimit();
-        }
-        ShowProfilelistStmt showProfilelistStmt = new ShowProfilelistStmt(limit, createPos(context));
+        ShowProfilelistStmt showProfilelistStmt = new ShowProfilelistStmt(-1, createPos(context));
         showProfilelistStmt.markSelfPredicateOrderLimit(false, false, true);
+        // The LIMIT may be a user variable (LIMIT @v), whose value the analyzer fills in, so it is read at execution
+        if (showPredicateClauses != null && showPredicateClauses.limitElement() != null) {
+            showProfilelistStmt.setLimitElement((LimitElement) visit(showPredicateClauses.limitElement()));
+        }
         visitShowPredicateClauses(showPredicateClauses, showProfilelistStmt);
         return showProfilelistStmt;
     }
@@ -4011,13 +4012,12 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
     public ParseNode visitShowRunningQueriesStatement(
             com.starrocks.sql.parser.StarRocksParser.ShowRunningQueriesStatementContext context) {
         StarRocksParser.ShowPredicateClausesContext showPredicateClauses = context.showPredicateClauses();
-        int limit = -1;
-        if (showPredicateClauses != null && showPredicateClauses.limitElement() != null) {
-            LimitElement limitElement = (LimitElement) visit(showPredicateClauses.limitElement());
-            limit = (int) limitElement.getLimit();
-        }
-        ShowRunningQueriesStmt showRunningQueriesStmt = new ShowRunningQueriesStmt(limit, createPos(context));
+        ShowRunningQueriesStmt showRunningQueriesStmt = new ShowRunningQueriesStmt(-1, createPos(context));
         showRunningQueriesStmt.markSelfPredicateOrderLimit(false, false, true);
+        // The LIMIT may be a user variable (LIMIT @v), whose value the analyzer fills in, so it is read at execution
+        if (showPredicateClauses != null && showPredicateClauses.limitElement() != null) {
+            showRunningQueriesStmt.setLimitElement((LimitElement) visit(showPredicateClauses.limitElement()));
+        }
         visitShowPredicateClauses(showPredicateClauses, showRunningQueriesStmt);
         return showRunningQueriesStmt;
     }
@@ -5528,7 +5528,8 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
             }
         }
 
-        return new AddColumnClause(columnDef, columnPosition, rollupName, properties, createPos(context));
+        return new AddColumnClause(columnDef, columnPosition, rollupName, properties,
+                context.ifNotExists().IF() != null, createPos(context));
     }
 
     @Override
@@ -5580,7 +5581,8 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
                 }
             }
         }
-        return new AddColumnsClause(columnDefs, rollupName, getCaseSensitiveProperties(context.properties()), createPos(context));
+        return new AddColumnsClause(columnDefs, rollupName, properties,
+                context.ifNotExists().IF() != null, createPos(context));
     }
 
     @Override
@@ -6382,15 +6384,19 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
         Relation from = null;
         List<SelectListItem> selectItems = visit(context.selectItem(), SelectListItem.class);
 
-        if (context.fromClause() instanceof com.starrocks.sql.parser.StarRocksParser.DualContext) {
+        com.starrocks.sql.parser.StarRocksParser.FromContext fromContext =
+                context.fromClause() instanceof com.starrocks.sql.parser.StarRocksParser.FromContext
+                        ? (com.starrocks.sql.parser.StarRocksParser.FromContext) context.fromClause() : null;
+        // SELECT * reads the columns of a FROM clause: without one (FROM DUAL or no FROM at all) it would
+        // expand to the hidden column of the single dual row and return a made-up NULL
+        if (fromContext == null || fromContext.relations() == null) {
             for (SelectListItem item : selectItems) {
                 if (item.isStar()) {
                     throw new ParsingException(PARSER_ERROR_MSG.noTableUsed(), item.getPos());
                 }
             }
-        } else {
-            com.starrocks.sql.parser.StarRocksParser.FromContext fromContext =
-                    (com.starrocks.sql.parser.StarRocksParser.FromContext) context.fromClause();
+        }
+        if (fromContext != null) {
             if (fromContext.relations() != null) {
                 List<Relation> relations = visit(fromContext.relations().relation(), Relation.class);
                 Iterator<Relation> iterator = relations.iterator();
@@ -6525,12 +6531,22 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
 
     @Override
     public ParseNode visitRollup(com.starrocks.sql.parser.StarRocksParser.RollupContext context) {
+        if (context.expressionList() == null) {
+            // the grammar accepts an empty list, but ROLLUP needs at least one grouping column
+            throw new ParsingException("ROLLUP () needs at least one expression",
+                    createPos(context));
+        }
         List<Expr> groupingExprs = visit(context.expressionList().expression(), Expr.class);
         return new GroupByClause(new ArrayList<>(groupingExprs), GroupByClause.GroupingType.ROLLUP, createPos(context));
     }
 
     @Override
     public ParseNode visitCube(com.starrocks.sql.parser.StarRocksParser.CubeContext context) {
+        if (context.expressionList() == null) {
+            // the grammar accepts an empty list, but CUBE needs at least one grouping column
+            throw new ParsingException("CUBE () needs at least one expression",
+                    createPos(context));
+        }
         List<Expr> groupingExprs = visit(context.expressionList().expression(), Expr.class);
         return new GroupByClause(new ArrayList<>(groupingExprs), GroupByClause.GroupingType.CUBE, createPos(context));
     }
@@ -8263,8 +8279,8 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
     @Override
     public ParseNode visitOdbcFunctionCallExpression(
             com.starrocks.sql.parser.StarRocksParser.OdbcFunctionCallExpressionContext context) {
-        FunctionCallExpr functionCallExpr = (FunctionCallExpr) visit(context.functionCall());
-        OdbcScalarFunctionCall odbcScalarFunctionCall = new OdbcScalarFunctionCall(functionCallExpr);
+        Expr function = (Expr) visit(context.functionCall());
+        OdbcScalarFunctionCall odbcScalarFunctionCall = new OdbcScalarFunctionCall(function);
         return odbcScalarFunctionCall.mappingFunction();
     }
 
@@ -8428,12 +8444,14 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
         }
 
         if (ArithmeticExpr.isArithmeticExpr(functionName)) {
-            if (context.expression().size() < 1) {
+            // Every function here is a binary operator: with any other number of arguments the extra ones would be
+            // dropped, or the missing operand left null.
+            if (context.expression().size() != 2) {
                 throw new ParsingException(PARSER_ERROR_MSG.wrongNumOfArgs(functionName), pos);
             }
 
             Expr e1 = (Expr) visit(context.expression(0));
-            Expr e2 = context.expression().size() > 1 ? (Expr) visit(context.expression(1)) : null;
+            Expr e2 = (Expr) visit(context.expression(1));
             return new ArithmeticExpr(ArithmeticExpr.getArithmeticOperator(functionName), e1, e2, pos);
         }
 
@@ -8503,6 +8521,9 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
                 exprs.add(e1);
                 addArgumentUseTypeInt(e2, exprs);
                 addArgumentUseTypeInt(e3, exprs);
+            } else {
+                // keep the arguments, so that function lookup reports the signature the user wrote
+                exprs = visit(context.expression(), Expr.class);
             }
             return new FunctionCallExpr(fullFunctionName, exprs, pos);
         }
@@ -8524,10 +8545,12 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
 
         FunctionCallExpr functionCallExpr = new FunctionCallExpr(fullFunctionName,
                 new FunctionParams(false, visit(context.expression(), Expr.class)), pos);
+        // Rewrite the syntax sugars (e.g. boolor_agg -> bool_or) before the OVER clause, as an aggregate call does.
+        functionCallExpr = SyntaxSugars.parse(functionCallExpr);
         if (context.over() != null) {
             return buildOverClause(functionCallExpr, context.over(), pos);
         }
-        return SyntaxSugars.parse(functionCallExpr);
+        return functionCallExpr;
     }
 
     @Override
@@ -8655,6 +8678,16 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
                     isStar ? FunctionParams.createStarParam() : new FunctionParams(isDistinct, exprs, orderByElements),
                     pos);
 
+        } else if (isGroupConcat) {
+            // There is no group_concat_if. group_concat drops a row when any of its value arguments is NULL, so
+            // group_concat(x, y) FILTER (WHERE c) is group_concat(if(c, x, NULL), y). Only the first value is
+            // wrapped, so the predicate is evaluated once per row even when it is non-deterministic; the other
+            // values, the separator and the ORDER BY items are kept as they are (RB-1116)
+            Expr booleanExpr = (Expr) visit(context.filter().expression());
+            exprs.set(0, new FunctionCallExpr(FunctionSet.IF,
+                    Lists.newArrayList(booleanExpr, exprs.get(0), new NullLiteral()), pos));
+            functionCallExpr = new FunctionCallExpr(functionName,
+                    new FunctionParams(isDistinct, exprs, orderByElements), pos);
         } else {
             // convert agg filter to agg_if
             boolean isCountFunc = functionName.equalsIgnoreCase(FunctionSet.COUNT);
@@ -8986,20 +9019,7 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
 
     @Override
     public ParseNode visitString(com.starrocks.sql.parser.StarRocksParser.StringContext context) {
-        String quotedString;
-        NodePosition pos = createPos(context);
-        if (context.SINGLE_QUOTED_TEXT() != null) {
-            quotedString = context.SINGLE_QUOTED_TEXT().getText();
-            // For support mysql embedded quotation
-            // In a single-quoted string, two single-quotes are combined into one single-quote
-            quotedString = quotedString.substring(1, quotedString.length() - 1).replace("''", "'");
-        } else {
-            quotedString = context.DOUBLE_QUOTED_TEXT().getText();
-            // For support mysql embedded quotation
-            // In a double-quoted string, two double-quotes are combined into one double-quote
-            quotedString = quotedString.substring(1, quotedString.length() - 1).replace("\"\"", "\"");
-        }
-        return new StringLiteral(escapeBackSlash(quotedString), pos);
+        return new StringLiteral(AstBuilderUtils.decodeStringLiteral(context.getStart().getText()), createPos(context));
     }
 
     @Override
@@ -9011,48 +9031,6 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
             quotedText = context.BINARY_DOUBLE_QUOTED_TEXT().getText();
         }
         return new VarBinaryLiteral(quotedText.substring(2, quotedText.length() - 1), createPos(context));
-    }
-
-    private static String escapeBackSlash(String str) {
-        StringWriter writer = new StringWriter();
-        int strLen = str.length();
-        for (int i = 0; i < strLen; ++i) {
-            char c = str.charAt(i);
-            if (c == '\\' && (i + 1) < strLen) {
-                switch (str.charAt(i + 1)) {
-                    case 'n':
-                        writer.append('\n');
-                        break;
-                    case 't':
-                        writer.append('\t');
-                        break;
-                    case 'r':
-                        writer.append('\r');
-                        break;
-                    case 'b':
-                        writer.append('\b');
-                        break;
-                    case '0':
-                        writer.append('\0'); // Ascii null
-                        break;
-                    case 'Z': // ^Z must be escaped on Win32
-                        writer.append('\032');
-                        break;
-                    case '_':
-                    case '%':
-                        writer.append('\\'); // remember prefix for wildcard
-                        /* Fall through */
-                    default:
-                        writer.append(str.charAt(i + 1));
-                        break;
-                }
-                i++;
-            } else {
-                writer.append(c);
-            }
-        }
-
-        return writer.toString();
     }
 
     @Override
@@ -9236,6 +9214,10 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
                         "expressions, but there are " + exprs.size());
             }
             expr = new MapExpr(AnyMapType.ANY_MAP, exprs); // key expr, value expr.
+        }
+        if (expr == null) {
+            // the grammar accepts an empty lambda body, as in (x) -> ()
+            throw new ParsingException("The body of a lambda function cannot be empty", createPos(context));
         }
         arguments.add(expr); // put lambda body to the first argument
         for (int i = 0; i < names.size(); ++i) {
@@ -9634,8 +9616,8 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
         } else if (context.IMMEDIATE() != null) {
             refreshMoment = RefreshSchemeClause.RefreshMoment.IMMEDIATE;
         }
-        // SCHEDULE is the preferred keyword; ASYNC is kept as a synonym for compatibility.
-        if (context.ASYNC() != null || context.SCHEDULE() != null) {
+        // SCHEDULE / ON_CHANGE are the preferred keywords; ASYNC is the legacy synonym for both.
+        if (context.ASYNC() != null || context.SCHEDULE() != null || context.ON_CHANGE() != null) {
             boolean defineStartTime = false;
             if (context.START() != null) {
                 NodePosition timePos = createPos(context.string());
@@ -10001,6 +9983,15 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
         } else {
             throw new ParsingException(PARSER_ERROR_MSG.invalidTaskFormat(qualifiedName.toString()),
                     qualifiedName.getPos());
+        }
+    }
+
+    // Hierarchy: catalog.database.table. TableRef only keeps the first part as catalog and the
+    // last two parts as database and table, so a longer name would silently drop the middle parts.
+    private static void checkTableNameParts(QualifiedName qualifiedName, NodePosition pos) {
+        int size = qualifiedName.getParts().size();
+        if (size < 1 || size > 3) {
+            throw new ParsingException(PARSER_ERROR_MSG.invalidTableFormat(qualifiedName.toString()), pos);
         }
     }
 

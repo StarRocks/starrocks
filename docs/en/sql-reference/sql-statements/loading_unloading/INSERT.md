@@ -46,7 +46,7 @@ You can submit an asynchronous INSERT task using [SUBMIT TASK](ETL/SUBMIT_TASK.m
 | BY NAME       | To match the source and destination columns by their names. **You cannot specify both `column_name` and `BY NAME`.** If it is not specified, the destination columns are mapped one on one in sequence to the source columns, regardless of what the destination column names are.  |
 | PROPERTIES    | Properties of the INSERT job. Each property must be a key-value pair. For supported properties, see [PROPERTIES](#properties). |
 | expression    | Expression that assigns values to the column.                |
-| DEFAULT       | Assigns default value to the column.                         |
+| DEFAULT       | Assigns default value to the column. In `INSERT ... VALUES` into a native StarRocks table, `DEFAULT` inserts SQL `NULL` for a nullable column whose default is `NULL` or unspecified. |
 | query         | Query statement whose result will be loaded into the destination table. It can be any SQL statement supported by StarRocks. |
 | FILES()       | Table function [FILES()](../../sql-functions/table-functions/files.md). You can use this function to unload data into remote storage. |
 
@@ -97,7 +97,7 @@ The behavior of the new Dynamic Overwrite semantic is much different:
 
 When overwriting a partitioned table as a whole, new data records will replace the data in their corresponding partitions. If there are partitions that are not involved, they will be left alone, instead of being truncated or deleted. And if there are new data records correspond to a non-existent partition, the system will create the partition.
 
-The Dynamic Overwrite semantic is disabled by default. To enable it, you need to set the system variable `dynamic_overwrite` to `true`. This variable applies only to StarRocks native tables. INSERT OVERWRITE into an Iceberg table always overwrites only the partitions that receive new data, regardless of this variable.
+Dynamic Overwrite is disabled by default. Set `dynamic_overwrite` to `true` to enable it for StarRocks native tables and, from v4.2.1 onwards, for `INSERT OVERWRITE` on partitioned Paimon tables when you omit the `PARTITION` clause. `INSERT OVERWRITE` into an Iceberg table always overwrites only the partitions that receive new data, regardless of this variable.
 
 Enable Dynamic Overwrite in the current session:
 

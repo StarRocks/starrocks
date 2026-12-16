@@ -509,8 +509,12 @@ TEST_F(IcebergDeleteBuilderTest, TestDeletionVectorBuilderReadsBlobRange) {
     delete_file.__set_content_offset(4 + first_blob.size());
     delete_file.__set_content_size_in_bytes(second_blob.size());
     RuntimeProfile runtime_profile("IcebergDeleteBuilderTest");
+    FormatScannerStats scan_stats;
+    FormatScanContext scan_context;
+    scan_context.stats = &scan_stats;
     {
-        IcebergDeleteBuilder builder(IcebergDeleteBuilderContext{.fs = &_fs, .runtime_profile = &runtime_profile});
+        IcebergDeleteBuilder builder(IcebergDeleteBuilderContext{
+                .scan_context = &scan_context, .fs = &_fs, .runtime_profile = &runtime_profile});
         ASSERT_OK(builder.build_deletion_vector(delete_file));
         const auto bitmap = builder.deletion_bitmap();
         ASSERT_EQ(2, bitmap->get_cardinality());
@@ -521,6 +525,8 @@ TEST_F(IcebergDeleteBuilderTest, TestDeletionVectorBuilderReadsBlobRange) {
     }
     ASSERT_NE(nullptr, runtime_profile.get_counter("MOR_AppIOBytesRead"));
     EXPECT_GT(runtime_profile.get_counter("MOR_AppIOBytesRead")->value(), 0);
+    EXPECT_EQ(second_blob.size(), scan_stats.delete_file_remote_bytes);
+    EXPECT_EQ(0, scan_stats.delete_file_cache_bytes);
 }
 
 TEST_F(IcebergDeleteBuilderTest, TestDeletionVectorBuilderReadsDeltaBin) {

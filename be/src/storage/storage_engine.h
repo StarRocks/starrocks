@@ -160,8 +160,6 @@ public:
     DataDir* get_store(const std::string& path);
     DataDir* get_store(int64_t path_hash);
 
-    DataDir* get_persistent_index_store(int64_t tablet_id);
-
     uint32_t available_storage_medium_type_count() { return _available_storage_medium_type_count; }
 
     virtual Status set_cluster_id(int32_t cluster_id);
@@ -378,11 +376,6 @@ private:
 
     void* _pk_dump_thread_callback(void* arg);
 
-#ifdef USE_STAROS
-    // local pk index of SHARED_DATA gc/evict function
-    void* _local_pk_index_shared_data_gc_evict_thread_callback(void* arg);
-#endif
-
     bool _check_and_run_manual_compaction_task();
 
     // garbage sweep thread process function. clear snapshot and trash folder
@@ -454,8 +447,6 @@ private:
     std::thread _pk_index_major_compaction_thread;
     // thread to generate pk dump
     std::thread _pk_dump_thread;
-    // thread to gc/evict local pk index in sharded_data
-    std::thread _local_pk_index_shared_data_gc_evict_thread;
 
     // threads to clean all file descriptor not actively in use
     std::thread _fd_cache_clean_thread;

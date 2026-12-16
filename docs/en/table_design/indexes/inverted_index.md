@@ -30,7 +30,7 @@ During full-text searches, StarRocks can locate index entries containing the sea
 
 ### Create full-text inverted index
 
-Before creating a full-text inverted index, you need to enable FE configuration item `enable_experimental_gin`.
+In v4.2.0, you must enable the FE configuration item `enable_experimental_gin` before you create a full-text inverted index. From v4.2.1 onwards, this configuration item is removed and this step is not needed.
 
 ```sql
 ADMIN SET FRONTEND CONFIG ("enable_experimental_gin" = "true");
@@ -176,6 +176,8 @@ For a nullable indexed column, rows whose value is `NULL` are not returned by `N
     MySQL [example_db]> SELECT * FROM t WHERE t.value MATCH "starrocks ";
     Empty set (0.02 sec)
     ```
+
+- For a built-in inverted index (`imp_lib` = `builtin`) with `parser` = `english`, `_` in a `MATCH` keyword matches exactly one character. The English parser keeps only letters and digits in a word, so a word never contains `_`. For example, `MATCH "c_che"` matches the words `cache` and `c4che`. With the other parsers, `_` matches only the character `_` itself.
 
 - If English or multilingual tokenization is used to construct the full-text inverted index, uppercase English words are converted to lowercase when the full-text inverted index is actually stored. Therefore, during queries, keywords need to be lowercase instead of uppercase to utilize the full-text inverted index to locate data rows.
 

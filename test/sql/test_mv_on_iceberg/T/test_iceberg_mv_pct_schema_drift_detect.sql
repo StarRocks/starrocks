@@ -1,12 +1,6 @@
 -- name: test_iceberg_mv_pct_schema_drift_detect
 
-create external catalog mv_iceberg_${uuid0}
-properties
-(
-    "type" = "iceberg",
-    "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}"
-);
+function: create_catalog("mv_iceberg_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 
 set catalog default_catalog;
 create database db_${uuid0};
@@ -168,7 +162,7 @@ AS SELECT k, v FROM mv_iceberg_${uuid0}.c5_db_${uuid0}.c5_base;
 
 set catalog mv_iceberg_${uuid0};
 use c5_db_${uuid0};
-DROP TABLE c5_base;
+DROP TABLE c5_base FORCE;
 
 set catalog default_catalog;
 use db_${uuid0};
@@ -196,3 +190,19 @@ drop database c3_db_${uuid0} force;
 drop database c4_db_${uuid0} force;
 drop database c5_db_${uuid0} force;
 drop catalog mv_iceberg_${uuid0};
+
+CLEANUP {
+drop database if exists default_catalog.db_${uuid0} force;
+drop table if exists mv_iceberg_${uuid0}.c1_db_${uuid0}.c1_base force;
+drop table if exists mv_iceberg_${uuid0}.c2_db_${uuid0}.c2_base force;
+drop table if exists mv_iceberg_${uuid0}.c3_db_${uuid0}.c3_base force;
+drop table if exists mv_iceberg_${uuid0}.c4_db_${uuid0}.c4_base force;
+drop table if exists mv_iceberg_${uuid0}.c5_db_${uuid0}.c5_base force;
+drop database if exists mv_iceberg_${uuid0}.c1_db_${uuid0};
+drop database if exists mv_iceberg_${uuid0}.c2_db_${uuid0};
+drop database if exists mv_iceberg_${uuid0}.c3_db_${uuid0};
+drop database if exists mv_iceberg_${uuid0}.c4_db_${uuid0};
+drop database if exists mv_iceberg_${uuid0}.c5_db_${uuid0};
+set catalog default_catalog;
+drop catalog if exists mv_iceberg_${uuid0};
+} END CLEANUP

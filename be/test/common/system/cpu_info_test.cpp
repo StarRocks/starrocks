@@ -14,7 +14,15 @@
 
 #include "common/system/cpu_info.h"
 
+#if defined(__linux__)
+#include <unistd.h>
+#endif
+
 #include <algorithm>
+#if defined(__linux__)
+#include <filesystem>
+#include <fstream>
+#endif
 #include <iostream>
 #include <sstream>
 
@@ -429,6 +437,176 @@ TEST(ArmCpuInfoDarwin, SysctlProbing) {
     EXPECT_EQ(int64_t(CpuInfo::ARM_NEON), flags_neon_only);
     EXPECT_FALSE(flags_neon_only & CpuInfo::ARM_CRC32);
     EXPECT_FALSE(flags_neon_only & CpuInfo::ARM_AES);
+}
+#endif
+
+#if defined(__linux__)
+namespace {
+
+class ScopedTempDir {
+public:
+    explicit ScopedTempDir(const std::string& prefix) {
+        _path = std::filesystem::temp_directory_path() / (prefix + "_" + std::to_string(getpid()));
+        std::error_code ec;
+        std::filesystem::remove_all(_path, ec);
+        std::filesystem::create_directories(_path);
+    }
+
+    ~ScopedTempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(_path, ec);
+    }
+
+    const std::filesystem::path& path() const { return _path; }
+
+    void write_cache_index(int index, const std::string& level, const std::string& type, const std::string& size,
+                           const std::string& line_size) const {
+        write_cache_dir("index" + std::to_string(index), level, type, size, line_size);
+    }
+
+    void write_cache_dir(const std::string& subdir, const std::string& level, const std::string& type,
+                         const std::string& size, const std::string& line_size) const {
+        auto dir = _path / subdir;
+        std::filesystem::create_directories(dir);
+        auto write_file = [&](const std::string& name, const std::string& content) {
+            std::ofstream ofs(dir / name);
+            ofs << content;
+        };
+        if (!level.empty()) write_file("level", level);
+        if (!type.empty()) write_file("type", type);
+        if (!size.empty()) write_file("size", size);
+        if (!line_size.empty()) write_file("coherency_line_size", line_size);
+    }
+
+private:
+    std::filesystem::path _path;
+};
+
+} // namespace
+
+TEST(CpuInfoSysfsCacheTest, ParsesNeoverseV2Topology) {
+    ScopedTempDir tmp("cpuinfo_neoverse_v2");
+    tmp.write_cache_index(0, "1\n", "Data\n", "64K\n", "64\n");
+    tmp.write_cache_index(1, "1\n", "Instruction\n", "128K\n", "128\n");
+    tmp.write_cache_index(2, "2\n", "Unified\n", "2048K\n", "64\n");
+    tmp.write_cache_index(3, "3\n", "Unified\n", "81920K\n", "64\n");
+
+    long sizes[CpuInfo::NUM_CACHE_LEVELS] = {0, 0, 0};
+    long line_sizes[CpuInfo::NUM_CACHE_LEVELS] = {0, 0, 0};
+    CpuInfo::TEST_parse_sysfs_cache_info(tmp.path().string(), sizes, line_sizes);
+
+    EXPECT_EQ(64L * 1024, sizes[CpuInfo::L1_CACHE]);
+    EXPECT_EQ(2048L * 1024, sizes[CpuInfo::L2_CACHE]);
+    EXPECT_EQ(81920L * 1024, sizes[CpuInfo::L3_CACHE]);
+    EXPECT_EQ(64L, line_sizes[CpuInfo::L1_CACHE]);
+    EXPECT_EQ(64L, line_sizes[CpuInfo::L2_CACHE]);
+    EXPECT_EQ(64L, line_sizes[CpuInfo::L3_CACHE]);
+}
+
+TEST(CpuInfoSysfsCacheTest, ParsesUnitsAndCaseInsensitiveSuffixes) {
+    ScopedTempDir tmp("cpuinfo_units");
+    tmp.write_cache_index(0, "1\n", "Data\n", "32768\n", "64\n");
+    tmp.write_cache_index(1, "2\n", "Unified\n", "2m\n", "64\n");
+    tmp.write_cache_index(2, "3\n", "Unified\n", "1G\n", "128\n");
+
+    long sizes[CpuInfo::NUM_CACHE_LEVELS] = {-1, 0, -1};
+    long line_sizes[CpuInfo::NUM_CACHE_LEVELS] = {0, -1, 0};
+    CpuInfo::TEST_parse_sysfs_cache_info(tmp.path().string(), sizes, line_sizes);
+
+    EXPECT_EQ(32768L, sizes[CpuInfo::L1_CACHE]);
+    EXPECT_EQ(2L * 1024 * 1024, sizes[CpuInfo::L2_CACHE]);
+    EXPECT_EQ(1L * 1024 * 1024 * 1024, sizes[CpuInfo::L3_CACHE]);
+    EXPECT_EQ(64L, line_sizes[CpuInfo::L1_CACHE]);
+    EXPECT_EQ(64L, line_sizes[CpuInfo::L2_CACHE]);
+    EXPECT_EQ(128L, line_sizes[CpuInfo::L3_CACHE]);
+}
+
+TEST(CpuInfoSysfsCacheTest, PreservesExistingPositiveSysconfValues) {
+    ScopedTempDir tmp("cpuinfo_preserve");
+    tmp.write_cache_index(0, "1\n", "Data\n", "64K\n", "64\n");
+    tmp.write_cache_index(1, "2\n", "Unified\n", "2048K\n", "64\n");
+    tmp.write_cache_index(2, "3\n", "Unified\n", "32M\n", "64\n");
+
+    long sizes[CpuInfo::NUM_CACHE_LEVELS] = {32768, 0, -1};
+    long line_sizes[CpuInfo::NUM_CACHE_LEVELS] = {0, 128, 0};
+    CpuInfo::TEST_parse_sysfs_cache_info(tmp.path().string(), sizes, line_sizes);
+
+    EXPECT_EQ(32768L, sizes[CpuInfo::L1_CACHE]);
+    EXPECT_EQ(2048L * 1024, sizes[CpuInfo::L2_CACHE]);
+    EXPECT_EQ(32L * 1024 * 1024, sizes[CpuInfo::L3_CACHE]);
+    EXPECT_EQ(64L, line_sizes[CpuInfo::L1_CACHE]);
+    EXPECT_EQ(128L, line_sizes[CpuInfo::L2_CACHE]);
+    EXPECT_EQ(64L, line_sizes[CpuInfo::L3_CACHE]);
+}
+
+TEST(CpuInfoSysfsCacheTest, HandlesMissingDirectoryAndMalformedEntries) {
+    long sizes[CpuInfo::NUM_CACHE_LEVELS] = {0, 0, 0};
+    long line_sizes[CpuInfo::NUM_CACHE_LEVELS] = {0, 0, 0};
+    CpuInfo::TEST_parse_sysfs_cache_info("/nonexistent/sysfs/cache/path", sizes, line_sizes);
+    EXPECT_EQ(0L, sizes[CpuInfo::L1_CACHE]);
+    EXPECT_EQ(0L, sizes[CpuInfo::L2_CACHE]);
+    EXPECT_EQ(0L, sizes[CpuInfo::L3_CACHE]);
+
+    ScopedTempDir tmp("cpuinfo_malformed");
+    tmp.write_cache_index(0, "1\n", "Data\n", "notanumber\n", "bad\n");
+    tmp.write_cache_index(1, "4\n", "Unified\n", "64M\n", "64\n");
+    tmp.write_cache_index(2, "2\n", "Unified\n", "0K\n", "-8\n");
+    tmp.write_cache_index(3, "3\n", "Unified\n", "16Z\n", "64\n");
+    tmp.write_cache_index(4, "0\n", "Data\n", "64K\n", "64\n");
+    tmp.write_cache_index(5, "-1\n", "Data\n", "64K\n", "64\n");
+    tmp.write_cache_index(6, "1abc\n", "Data\n", "64K\n", "64\n");
+    tmp.write_cache_index(7, "1\n", "Trace\n", "64K\n", "64\n");
+    CpuInfo::TEST_parse_sysfs_cache_info(tmp.path().string(), sizes, line_sizes);
+
+    EXPECT_EQ(0L, sizes[CpuInfo::L1_CACHE]);
+    EXPECT_EQ(0L, sizes[CpuInfo::L2_CACHE]);
+    EXPECT_EQ(0L, sizes[CpuInfo::L3_CACHE]);
+    EXPECT_EQ(0L, line_sizes[CpuInfo::L1_CACHE]);
+    EXPECT_EQ(0L, line_sizes[CpuInfo::L2_CACHE]);
+    EXPECT_EQ(64L, line_sizes[CpuInfo::L3_CACHE]);
+}
+
+TEST(CpuInfoSysfsCacheTest, IgnoresNonIndexEntriesSuffixedLineSizeAndPartialAttributes) {
+    ScopedTempDir tmp("cpuinfo_strict_guards");
+    // Non-index directory and regular file in cache root must be ignored.
+    tmp.write_cache_dir("other", "1\n", "Data\n", "64K\n", "64\n");
+    {
+        std::ofstream ofs(tmp.path() / "uevent");
+        ofs << "foo=bar\n";
+    }
+    long sizes[CpuInfo::NUM_CACHE_LEVELS] = {0, 0, 0};
+    long line_sizes[CpuInfo::NUM_CACHE_LEVELS] = {0, 0, 0};
+    CpuInfo::TEST_parse_sysfs_cache_info(tmp.path().string(), sizes, line_sizes);
+    EXPECT_EQ(0L, sizes[CpuInfo::L1_CACHE]);
+    EXPECT_EQ(0L, line_sizes[CpuInfo::L1_CACHE]);
+
+    // Suffixed/fractional coherency_line_size must be rejected while valid size succeeds,
+    // and partial attributes (size omitted) must still populate coherency_line_size.
+    tmp.write_cache_index(0, "1\n", "Data\n", "64K\n", "64K\n");
+    tmp.write_cache_index(1, "2\n", "Unified\n", "2048K\n", "64.5\n");
+    tmp.write_cache_index(2, "3\n", "Unified\n", "", "128\n");
+    CpuInfo::TEST_parse_sysfs_cache_info(tmp.path().string(), sizes, line_sizes);
+
+    EXPECT_EQ(64L * 1024, sizes[CpuInfo::L1_CACHE]);
+    EXPECT_EQ(2048L * 1024, sizes[CpuInfo::L2_CACHE]);
+    EXPECT_EQ(0L, sizes[CpuInfo::L3_CACHE]);
+    EXPECT_EQ(0L, line_sizes[CpuInfo::L1_CACHE]);
+    EXPECT_EQ(0L, line_sizes[CpuInfo::L2_CACHE]);
+    EXPECT_EQ(128L, line_sizes[CpuInfo::L3_CACHE]);
+}
+
+TEST_F(CpuInfoTest, LinuxCacheInfoDetected) {
+    if (!std::filesystem::exists("/sys/devices/system/cpu/cpu0/cache")) {
+        GTEST_SKIP() << "sysfs CPU cache topology unavailable in this environment";
+    }
+    const auto& sizes = CpuInfo::get_cache_sizes();
+    const auto& line_sizes = CpuInfo::get_cache_line_sizes();
+    ASSERT_EQ(static_cast<size_t>(CpuInfo::NUM_CACHE_LEVELS), sizes.size());
+    ASSERT_EQ(static_cast<size_t>(CpuInfo::NUM_CACHE_LEVELS), line_sizes.size());
+    EXPECT_GT(sizes[CpuInfo::L1_CACHE], 0);
+    EXPECT_GT(sizes[CpuInfo::L2_CACHE], 0);
+    EXPECT_GT(line_sizes[CpuInfo::L1_CACHE], 0);
+    EXPECT_GT(line_sizes[CpuInfo::L2_CACHE], 0);
 }
 #endif
 

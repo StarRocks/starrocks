@@ -80,6 +80,7 @@ SELECT select_expr[, select_expr ...]
   > - v3.1以降、同期マテリアライズドビューはSELECTおよび集計関数の複雑な式をサポートします。例: `select b, sum(a + 1) as sum_a1, min(cast (a as bigint)) as min_a from table group by b`や`select abs(b) as col1, a + 1 as col2, cast(a as bigint) as col3 from table`のようなクエリステートメント。同期マテリアライズドビューで使用される複雑な式には次の制限があります:
   >   - 各複雑な式にはエイリアスが必要で、ベーステーブルのすべての同期マテリアライズドビュー間で異なる複雑な式には異なるエイリアスを割り当てる必要があります。例: `select b, sum(a + 1) as sum_a from table group by b`と`select b, sum(a) as sum_a from table group by b`のようなクエリステートメントは、同じベーステーブルに対して同期マテリアライズドビューを作成するために使用できません。複雑な式に異なるエイリアスを設定できます。
   >   - 複雑な式で作成された同期マテリアライズドビューによってクエリが書き換えられているかどうかを確認するには、`EXPLAIN <sql_statement>`を実行します。詳細については、[クエリ分析](../../../best_practices/query_tuning/query_planning.md)を参照してください。
+  > - 同期マテリアライズドビューでは、コンテナにネストされた値も含め、式の中で `GEOGRAPHY` および `GEOMETRY` の値を使用できます。同期マテリアライズドビューの各出力列には、`GEOGRAPHY` と `GEOMETRY` のどちらでもなく、いずれも含まない型を使用する必要があります。たとえば、`length(ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1]))` を使用できます。
 
 - WHERE (オプション)
 
@@ -126,7 +127,7 @@ GROUP BY store_id;
 
 既存の単一テーブル、式、ベーステーブルモデルの制限は引き続き適用されます。レンジ同期ビューは、共有なしクラスターまたは主キーベーステーブルをサポートしません。ベーステーブルに `AUTO_INCREMENT` 列がある場合、ビューの列をその列から計算することはできません。その列自体を選択すること、または `WHERE` 句でその列を条件にフィルタリングすることは可能です。作成時には、各論理パーティションがちょうど 1 つの物理パーティションに対応する必要があります。複数の論理パーティションはサポートされます。作成前に、すべての FE を協調してアップグレードしてください。古い FE は、これらのレンジビューのメタデータを安全に復元できません。これらのビューのタブレットを分割またはマージする前に、すべての CN もアップグレードしてください。
 
-`colocate_with` を設定したベーステーブルでは、ビューのソートキーは、コロケーション対象の列を同じ順序・同じ型のまま先頭に含む必要があります。同期マテリアライズドビューのソートキーは、`SELECT` リストの先頭にある集計されていない列で、順序は `SELECT` での順序に従います。`GROUP BY`、集計、`DISTINCT` のいずれも含まないビューでは、ソートキーは `SELECT` リストのプレフィックス（最大 3 列かつ 36 バイト以内。VARCHAR 列があればその列まで、キーにできない型（FLOAT、DOUBLE など）の列があればその直前まで）となり、`ORDER BY` では変更できません。このようなビューのソートキーを指定するには、代わりに `ALTER TABLE ... ADD ROLLUP ... ORDER BY (...)` を使用してください。
+v4.2.1 以降、`colocate_with` を設定したベーステーブルで同期ビューを作成できます。`colocate_with` を設定したベーステーブルでは、ビューのソートキーは、コロケーション対象の列を同じ順序・同じ型のまま先頭に含む必要があります。同期マテリアライズドビューのソートキーは、`SELECT` リストの先頭にある集計されていない列で、順序は `SELECT` での順序に従います。`GROUP BY`、集計、`DISTINCT` のいずれも含まないビューでは、ソートキーは `SELECT` リストのプレフィックス（最大 3 列かつ 36 バイト以内。VARCHAR 列があればその列まで、キーにできない型（FLOAT、DOUBLE など）の列があればその直前まで）となり、`ORDER BY` では変更できません。このようなビューのソートキーを指定するには、代わりに `ALTER TABLE ... ADD ROLLUP ... ORDER BY (...)` を使用してください。
 
 レンジ同期ビューでは、式から生成される MV 列名が実際のベーステーブル列名と競合する場合、その式は使用できません。たとえば、ベーステーブルに `mv_sum_v` が存在する場合、`SUM(v)` は使用できません。競合するベーステーブル列をリネームするか、エイリアスを指定できる式では別のエイリアスを使用してください。名前が `mv_` で始まる実際のベーステーブル列を直接選択することは可能です。
 
@@ -200,7 +201,9 @@ CREATE MATERIALIZED VIEW [IF NOT EXISTS] [database.]<mv_name>
 -- refresh_moment
     [IMMEDIATE | DEFERRED]
 -- refresh_scheme
-    [ASYNC | SCHEDULE [START (<start_time>)] EVERY (INTERVAL <refresh_interval>) | MANUAL]
+    [ON_CHANGE
+     | {ASYNC | SCHEDULE} [START (<start_time>)] EVERY (INTERVAL <refresh_interval>)
+     | MANUAL]
 ]
 -- partition_expression
 [PARTITION BY 
@@ -285,7 +288,7 @@ AS
 
 非同期マテリアライズドビューのリフレッシュ戦略。有効な値:
 
-- `ASYNC`: 自動リフレッシュモード。ベーステーブルデータが変更されるたびに、マテリアライズドビューが自動的にリフレッシュされます。このモードは、すべてのベーステーブルが StarRocks の内部テーブルまたはマテリアライズドビューであるマテリアライズドビューにのみ適用されます。外部テーブル上にリフレッシュ間隔を指定せずに `ASYNC` マテリアライズドビューを作成すると失敗します。
+- `ON_CHANGE`: ベーステーブル変更トリガーモード。ベーステーブルデータが変更されるたびに、マテリアライズドビューが自動的にリフレッシュされます。このモードは、すべてのベーステーブルが StarRocks の内部テーブルまたはマテリアライズドビューであるマテリアライズドビューにのみ適用されます。外部テーブル上に `ON_CHANGE` マテリアライズドビューを作成すると失敗します。互換性のため `ASYNC`（`EVERY` なし）も引き続き受け付けますが、`SHOW CREATE MATERIALIZED VIEW` の出力は常に `ON_CHANGE` で表示されます。
 - `SCHEDULE [START (<start_time>)] EVERY(INTERVAL <interval>)`: 定期リフレッシュモード。定義された間隔でマテリアライズドビューが定期的にリフレッシュされます。間隔は`EVERY (interval n day/hour/minute/second)`として指定できます。使用可能な単位は`DAY`、`HOUR`、`MINUTE`、`SECOND`です。デフォルト値は`10 MINUTE`です。リフレッシュ開始時間を`START('yyyy-MM-dd hh:mm:ss')`としてさらに指定できます。開始時間が指定されていない場合、現在の時間が使用されます。例: `SCHEDULE START ('2023-09-12 16:30:25') EVERY (INTERVAL 5 MINUTE)`。互換性のため `ASYNC [START (...)] EVERY (...)` も引き続き受け付けますが、`SHOW CREATE MATERIALIZED VIEW` の出力は常に `SCHEDULE` で表示されます。
 - `MANUAL`: 手動リフレッシュモード。リフレッシュタスクを手動でトリガーしない限り、マテリアライズドビューはリフレッシュされません。
 
@@ -418,7 +421,7 @@ ALTER MATERIALIZED VIEW <mv_name> SET ("bloom_filter_columns" = "");
     共通パーティション式TTLと`force_mv`セマンティクスの詳細なガイダンスについては、[例6](#例)を参照してください。
 
 - `storage_volume`: 共有データクラスタを使用している場合、作成する非同期マテリアライズドビューを保存するために使用されるストレージボリュームの名前。このプロパティはv3.1以降でサポートされています。このプロパティが指定されていない場合、データベースのストレージボリュームが使用されます。データベースにストレージボリュームが設定されていない場合は、デフォルトのストレージボリュームが使用されます。例: `"storage_volume" = "def_volume"`。
-- `file_bundling`: 非同期マテリアライズドビューのファイルバンドリング最適化を有効にするかどうか。このプロパティは共有データクラスタでのみ使用でき、v26.2以降でサポートされています。このプロパティが指定されていない場合、FE 構成 `enable_file_bundling`（デフォルト: `true`）に従います。既存のマテリアライズドビューは、アップグレード後もファイルバンドリングが無効のままです。このプロパティは [ALTER MATERIALIZED VIEW](ALTER_MATERIALIZED_VIEW.md) で変更できます。ファイルバンドリングの効果と変更時の制限については、[CREATE TABLE](../table_bucket_part_index/CREATE_TABLE.md) の `file_bundling` プロパティを参照してください。
+- `file_bundling`: 非同期マテリアライズドビューのファイルバンドリング最適化を有効にするかどうか。このプロパティは共有データクラスタでのみ使用でき、v4.2.1以降でサポートされています。このプロパティが指定されていない場合、FE 構成 `enable_file_bundling`（デフォルト: `true`）に従います。既存のマテリアライズドビューは、アップグレード後もファイルバンドリングが無効のままです。このプロパティは [ALTER MATERIALIZED VIEW](ALTER_MATERIALIZED_VIEW.md) で変更できます。ファイルバンドリングの効果と変更時の制限については、[CREATE TABLE](../table_bucket_part_index/CREATE_TABLE.md) の `file_bundling` プロパティを参照してください。
 - `force_external_table_query_rewrite`: 外部カタログベースのマテリアライズドビューのクエリの書き換えを有効にするかどうか。このプロパティはv3.2からサポートされています。有効な値:
   - `true`(v3.2以降のデフォルト値): 外部カタログベースのマテリアライズドビューのクエリの書き換えを有効にします。
   - `false`: 外部カタログベースのマテリアライズドビューのクエリの書き換えを無効にします。
@@ -912,7 +915,7 @@ PROPERTIES (
 CREATE MATERIALIZED VIEW lo_mv1
 DISTRIBUTED BY HASH(`lo_orderkey`)
 ORDER BY (`lo_custkey`)
-REFRESH ASYNC
+REFRESH ON_CHANGE
 AS
 select
     lo_orderkey, 
@@ -932,7 +935,7 @@ CREATE MATERIALIZED VIEW lo_mv2
 PARTITION BY `lo_orderdate`
 DISTRIBUTED BY HASH(`lo_orderkey`)
 ORDER BY (`lo_custkey`)
-REFRESH ASYNC START('2023-07-01 10:00:00') EVERY (interval 1 day)
+REFRESH SCHEDULE START('2023-07-01 10:00:00') EVERY (interval 1 day)
 AS
 select
     lo_orderkey,
@@ -949,7 +952,7 @@ group by lo_orderkey, lo_orderdate, lo_custkey;
 CREATE MATERIALIZED VIEW order_mv1
 PARTITION BY date_trunc('month', `dt`)
 DISTRIBUTED BY HASH(`order_id`)
-REFRESH ASYNC START('2023-07-01 10:00:00') EVERY (interval 1 day)
+REFRESH SCHEDULE START('2023-07-01 10:00:00') EVERY (interval 1 day)
 AS
 select
     dt,
@@ -1122,7 +1125,7 @@ CREATE MATERIALIZED VIEW lo_mv2
 PARTITION BY `lo_orderdate`
 DISTRIBUTED BY HASH(`lo_orderkey`)
 ORDER BY (`lo_custkey`)
-REFRESH ASYNC START('2023-07-01 10:00:00') EVERY (interval 1 day)
+REFRESH SCHEDULE START('2023-07-01 10:00:00') EVERY (interval 1 day)
 AS
 select
     lo_orderkey,

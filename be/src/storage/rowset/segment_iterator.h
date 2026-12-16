@@ -46,6 +46,9 @@ StatusOr<ChunkIteratorPtr> new_reusable_segment_iterator(const std::shared_ptr<S
                                                          const Schema& iterator_schema, const Schema& output_schema,
                                                          const SegmentReadOptions& options,
                                                          ChunkIteratorPtr* reusable_slot);
+// Adds to its stats what a segment iterator (a reusable slot) has read since the last flush; a no-op for any
+// other iterator.
+void flush_segment_iterator_io_stats(ChunkIterator* iter);
 StatusOr<SparseRange<>> get_prepared_pruned_row_ranges(const std::shared_ptr<Segment>& segment, const Schema& schema,
                                                        const SegmentReadOptions& options);
 
@@ -109,5 +112,11 @@ StatusOr<roaring::Roaring> evaluate_pred_tree_to_bitmap(
 StatusOr<roaring::Roaring> evaluate_delete_survivors_to_bitmap(
         const DisjunctivePredicates& delete_predicates, const Schema& schema,
         const std::vector<std::unique_ptr<ColumnIterator>>& column_iterators_by_cid, const roaring::Roaring& candidate);
+
+// Sorting key of a predicate column when predicate late materialization reorders the columns: the evaluate time
+// per filtered-out row, evaluate_ns / (1 - selectivity). Lower goes first. A cheap predicate that filters a bit less
+// thus goes before an expensive one that filters a bit more, since the first column is evaluated on every row.
+// A predicate that filters nothing goes last.
+double predicate_column_order_score(double evaluate_ns, double selectivity);
 
 } // namespace starrocks

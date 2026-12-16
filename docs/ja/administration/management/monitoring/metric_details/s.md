@@ -670,7 +670,7 @@ products: [oss, enterprise, cloud, anywhere]
 - 単位: カウント
 - タイプ: 累積
 - ラベル: `reason`。スキップの理由で、値は下の表のとおりです。表中のサンプリング対象列とは、ターゲットテーブルのパーティション列とソートキー列を指します。
-- 説明: FE 側の eligibility ゲートがサンプラーを起動する前にサンプリングベースのタブレット事前分割を拒否した回数を、理由別に集計した累計値。運用者はこのカウンタを参照することで「事前分割が実行されていない」原因を、どの eligibility 分岐に起因するか一目で判別できます。マルチパーティション経路では、grouper とパーティション単位の再解決から出るパーティション単位のスキップ理由も同じカウンタで記録します。導出ティアのスキップも `tablet_pre_split_sampler_failed` ではなく本カウンタに記録されます：導出ティアはデータを一切読まないためサンプラーが起動することはなく、`derivation_failed` も同様です。
+- 説明: サンプリングベースのタブレット事前分割が、サンプラーの失敗以外の理由でスキップされた回数を、理由別に集計した累計値。ほとんどの理由はサンプラーの起動前に記録されますが、パーティション単位の理由と `input_too_small` はサンプリング後にも記録されることがあります。運用者はこのカウンタを参照することで「事前分割が実行されていない」原因を、どの eligibility 分岐に起因するか一目で判別できます。マルチパーティション経路では、grouper とパーティション単位の再解決から出るパーティション単位のスキップ理由も同じカウンタで記録します。導出ティアのスキップも `tablet_pre_split_sampler_failed` ではなく本カウンタに記録されます：導出ティアはデータを一切読まないためサンプラーが起動することはなく、`derivation_failed` も同様です。サンプラーが起動した後で読み取れないと判明した Broker Load のソースも、`unsupported_load_source` として本カウンタに記録されます。
 
 どの取り込みでも記録されうる値：
 
@@ -685,9 +685,13 @@ products: [oss, enterprise, cloud, anywhere]
 | `metadata_not_resolved` | パーティションまたはそのベースインデックスが見つからない。通常は取り込み中に ALTER が実行されたため。 |
 | `multiple_base_index_tablets` | パーティションのベースインデックスに既に複数のタブレットがある。同じパーティションへの再取り込みでよく起きる。 |
 | `partition_not_empty` | パーティションに既にデータがある。 |
-| `source_missing_sampled_column` | サンプリング対象列に対応するソース列またはリテラルが取り込みにない（`FILES()` のファイルにその列がない、INSERT のターゲット列リストが省略しているなど）。 |
-| `unsupported_sampled_projection` | サンプリング対象列が、サンプラーで再現できない式（`from_unixtime(ts)` や NULL など）、または型のプッシュダウンで別の列の型として読み取られる `FILES()` の列から供給される。 |
+| `source_missing_sampled_column` | サンプリング対象列に対応するソース列またはリテラルが取り込みにない（`FILES()` のファイルにその列がない、INSERT のターゲット列リストが省略している、Broker Load がデフォルト値のない NOT NULL 列を取り込まないなど）。 |
+| `unsupported_sampled_projection` | サンプリング対象列が、サンプラーで再現できない式（`from_unixtime(ts)` や NULL など）、型のプッシュダウンで別の列の型として読み取られる `FILES()` の列、または名前にバッククォートを含むソース列から供給される。Broker Load では次の場合にも記録される：サンプリング対象列を `SET` 式が計算する、または読み取る、あるサンプリング対象列をある `data_desc` は取り込み、別の `data_desc` はデフォルト値で埋める、サンプリング対象列を取り込まず、かつ取り込みが部分更新である、またはその列が自動インクリメント列である、`now()` などの式をデフォルト値に持つ、デフォルト値のない NULL 許容のパーティション列である。 |
 | `unsupported_generated_column` | サンプリング対象列が、サンプラーで値を計算できない生成列。列名と具体的な理由は FE ログに記録される。 |
+| `unsupported_source_shape` | INSERT の事前分割が有効（セッション変数 `enable_tablet_pre_split` が有効で、FE パラメータ `enable_tablet_pre_split_for_insert_from_files` と `enable_tablet_pre_split_for_insert_from_table` の少なくとも一方が有効）でターゲットテーブルも条件を満たすが、サンプラーが INSERT のクエリを読み取れない。非パーティションテーブルまたは手動 Range パーティションのテーブルへの通常の INSERT では、書き込み先となり得るパーティションのうち少なくとも 1 つにデータがなく、タブレットが 1 つであることも条件となる。非パーティションテーブルへの INSERT OVERWRITE では、その一時パーティションがこの条件を満たす必要がある。満たさない場合は、ここではなく該当するパーティションの理由（`partition_not_empty` など）として記録される。事前分割がもともと対象としない文は記録されない：手動 List パーティションのテーブルや、式に対して手動で Range パーティションを作成したテーブルへの INSERT、非パーティションテーブルでパーティションを指定した通常の INSERT、ターゲット列リストが生成列ではないソートキー列を省略している INSERT。サンプラーが読み取れるのは `FILES()` または 1 つのテーブルを直接読む単純な単一の SELECT だけで、UNION、JOIN、CTE、FROM 句のサブクエリ、DISTINCT、GROUP BY、HAVING、ORDER BY、LIMIT などを含むクエリや、全体を括弧で囲んだクエリはここに記録される。マテリアライズドビューのリフレッシュで実行される INSERT OVERWRITE も同じ規則で記録される（増分マテリアライズドビューを除く）。`INSERT ... VALUES`、FROM のない SELECT、およびこれらだけで構成されたサブクエリや集合演算（UNION ALL など）は記録されない。FROM 句で CTE を読むクエリは、CTE の行がすべてこうした行であっても記録される。 |
+| `unsupported_load_filter` | Broker Load の `WHERE` 句を、サンプリング時に取り込みと同じように評価できない（`SET` で計算される列やデフォルト値で埋められる列を参照している、`SET` 式も読み取る列を参照している、DATE・DATETIME・バイナリのリテラル（`DATE '2026-01-01'` など）を含む、サンプリング時に別の型として読み戻される型（DECIMALV2 など）への `CAST` を含む、`enable_large_in_predicate` が有効なとき `IN` リストの値の数が、取り込みを投入したセッションまたは内部のサンプリングクエリの `large_in_predicate_threshold` に達する（サンプリングクエリはグローバル値を使い、warehouse または `root` ユーザーに別の設定があればそれに従う）、いずれかの `data_desc` の `WHERE` 句が BOOLEAN 式ではない、結果が現在時刻やセッション設定に依存する（`current_date()` や `upper()` の呼び出し、TIME 値の日付への変換、`=`、`!=`、`IN` による文字列と数値の比較、文字列と DECIMAL または浮動小数点値の比較、DECIMAL 値の算術演算、STRUCT 値の読み取り）など）。 |
+| `unsupported_load_source` | サンプラーが Broker Load のソースを取り込みと同じように読み取れない。サンプリング開始前に記録されるケース：同じテーブルにパーティションを指定しない `data_desc` と指定する `data_desc` が混在する。`data_tier` がサンプリングクエリを準備するときに記録されるケース：Broker 経由でファイルを読み取る、`data_desc` に `FORMAT AS` がない、形式が Parquet・ORC・CSV 以外である、ファイルの拡張子により宣言と異なる形式で読み取られる、各 `data_desc` の形式・`COLUMNS FROM PATH`・CSV オプションが一致しない、またはサンプリングで読み取る Parquet・ORC 列の大文字・小文字の表記が `data_desc` ごとに異なる、`COLUMNS FROM PATH` の列名にカンマが含まれる、または先頭か末尾に空白がある、ファイルパスを `FILES()` にそのまま渡せない（カンマ、`*`、`?` を含むなど）、`WITH BROKER` のプロパティに、`FILES()` が読み取るファイル・行・列を決めるために使うオプションと同じ名前（大文字・小文字を問わない。`path`、`format`、`list_files_only` など）のものがある、または大文字・小文字だけが異なる名前のプロパティが二つある、ソートキー列または生成列のソートキーが参照する列をファイルパスから取り、かつ一部のファイルだけをサンプリングする（各パーティションが値を 1 つだけ列挙するリストパーティション化されたテーブルのパーティション列は除く）、あるサンプリングクエリが読み取るソートキー列とパーティション列がすべてファイルパスから取る値かデフォルト値で、ファイルから読み取る列が一つもない（`WHERE` 句だけが読み取る列は数えない）、取り込みがファイルから読み取る列の名前にバッククォートが含まれる、サンプリングで使う列の型（DECIMALV2 など）が SQL の表記から読み戻すと別の型になる。`data_tier` は、`meta_tier` が Parquet・ORC の row-group 統計からサンプリングできない取り込み（`WHERE` 句がある、Broker 経由で読み取る、ソートキー列をファイルパスまたはデフォルト値から取るなど）にのみ使われ、`meta_tier` でサンプリングされる取り込みではこれらの理由は記録されない。 |
+| `input_too_small` | 推定データ量がしきい値を下回る。しきい値は `tablet_reshard_min_split_size` と事前分割の目標タブレットサイズ（`tablet_pre_split_target_size` を参照）のうち小さい方の 2 倍。この場合は事前分割を行わず、取り込みはそのまま続行される。まずサンプリング前に、取り込み全体の推定データ量で判定する。非パーティションテーブルでは、data tier がサンプリングした後にベースインデックスの推定データ量でもう一度判定する。パーティションテーブルでは対象パーティションごとの推定データ量で判定し（文でパーティションを明示した場合も同様）、しきい値を下回るパーティションだけ事前分割を行わない。推定データ量 0 はサイズ不明を意味し、しきい値を下回るとは判定しない。`INSERT INTO ... SELECT` が内部テーブルを読み取る場合、そのテーブルのサイズ統計に最新の取り込みがまだ反映されていなければ、しきい値による判定は行わない。分割点を導出するマテリアライズドビューのリフレッシュは判定の対象外。 |
 
 1 回の取り込みで複数のパーティションに書き込む場合に、パーティション単位で記録される値：
 
@@ -723,7 +727,7 @@ products: [oss, enterprise, cloud, anywhere]
 - 単位: カウント
 - タイプ: 累積
 - ラベル: `reason` — eligibility 通過後の失敗カテゴリ（小文字化された `SkipReason`）。`sample_failed`（サンプラー実行が例外）、`timeout_pre_submit`（サンプリング + プランニング + 構築フェーズが `tablet_pre_split_pre_submit_timeout_seconds` を超過）、`submit_failed`（`TabletReshardJobMgr` が受理を拒否 — サンプリングティアのみ。導出ティアでの同じ拒否は、サンプラーが起動していないため `tablet_pre_split_eligibility_skipped` に記録されます）、`pre_create_failed`（マルチパーティション経路：ターゲットパーティションの事前作成中に `LocalMetastore.addPartitions` が例外を送出 — その 1 パーティションは結合提出から外され、BE ランタイムの自動パーティション作成にフォールバックします。同じ取り込みの他のパーティションは継続し、`tablet_pre_split_sampler_failed{reason=pre_create_failed}` にも同時に記録されます）のいずれか。
-- 説明: サンプラーが起動したものの、受理された reshard ジョブを生成できなかった回数を、理由別に集計した累計値。`tablet_pre_split_eligibility_skipped`（サンプラーが起動しなかった）や `tablet_pre_split_tier_used`（成功したティアを記録）とは別物です。meta-tier → data-tier のフォールバック自体は失敗ではなく、`tablet_pre_split_tier_used{tier=data_tier}` で追跡されます。
+- 説明: サンプラーが起動したものの、受理された reshard ジョブを生成できなかった回数を、理由別に集計した累計値。`tablet_pre_split_eligibility_skipped`（サンプラーの失敗以外の理由によるスキップ。サンプリング前、サンプリング後、導出ティアのいずれでも記録される）や `tablet_pre_split_tier_used`（成功したティアを記録）とは別物です。meta-tier → data-tier のフォールバック自体は失敗ではなく、`tablet_pre_split_tier_used{tier=data_tier}` で追跡されます。
 
 ## `starrocks_fe_tablet_pre_split_tier_used`
 
@@ -767,15 +771,15 @@ products: [oss, enterprise, cloud, anywhere]
 
 - 単位: ミリ秒
 - タイプ: ヒストグラム
-- 説明: 受理されたサンプリングベースのタブレット事前分割 reshard ジョブの `FINISHED` をコーディネーターが待機した壁時計時間。すべての本番取り込み種別で更新されます — INSERT-from-FILES と INSERT-from-table（いずれも `InsertPreSplitHook` 経由、`StmtExecutor` で `StatementPlanner.plan` が取り込みトランザクションを開く前に呼ばれる）、Broker Load（`BrokerLoadPreSplitHook` 経由、`BrokerLoadJob.createLoadingTask` で `beginTxn` が `T_load` を開く前に呼ばれる）、および Range 分散の増分マテリアライズドビューのリフレッシュ（`InsertPreSplitHook` 経由、上書きの置き換えパーティションに対して）で、いずれも共有の `PreSplitFlow` を通じて同期待機します。テスト用の `runPreSplit` 同期待機ラッパーでも更新されます。いずれの経路でも、トリガーとなった取り込み自身が分割後のタブレットレイアウトに対してプランされます。
+- 説明: 受理されたサンプリングベースのタブレット事前分割 reshard ジョブをコーディネーターが待機した壁時計時間で、待機の結果を問わず記録されます。Broker Load と動的上書きとして実行される `INSERT OVERWRITE` はジョブの新しいタブレットレイアウトが導入されるまでのみ待機し、その他の取り込みは `FINISHED` まで待機します。すべての本番取り込み種別で更新されます — INSERT-from-FILES と INSERT-from-table（いずれも `InsertPreSplitHook` 経由、`StmtExecutor` で `StatementPlanner.plan` が取り込みトランザクションを開く前に呼ばれる）、Broker Load（`BrokerLoadPreSplitHook` 経由、`BrokerLoadJob.createLoadingTask` で `beginTxn` が `T_load` を開く前に呼ばれる）、および Range 分散の増分マテリアライズドビューのリフレッシュ（`InsertPreSplitHook` 経由、上書きの置き換えパーティションに対して）で、いずれも共有の `PreSplitFlow` を通じて同期待機します。テスト用の `runPreSplit` 同期待機ラッパーでも更新されます。待機が成功した場合、トリガーとなった取り込み自身が分割後のタブレットレイアウトに対してプランされます。
 
 ## `starrocks_fe_tablet_pre_split_post_submit_hard_cap`
 
 - 単位: カウント
 - タイプ: 累積
-- 説明: サンプリングベースのタブレット事前分割で post-submit ハードキャップが発火した累計回数。受理された reshard ジョブが `tablet_pre_split_post_submit_wait_seconds` 以内に `FINISHED` に到達しなかったときにインクリメントされます。すべての本番取り込み種別でタイムアウト時に発火します — INSERT-from-FILES、INSERT-from-table、Broker Load、および Range 分散の増分マテリアライズドビューのリフレッシュ（いずれも共有の `PreSplitFlow` を通じて同期待機）。テスト用の `runPreSplit` 同期待機ラッパーでも発火します。取り込みはこのとき**中止せずに継続実行**し、その時点で可視のタブレットレイアウトに対してプランされます（デーモンがまだ遷移していなければ元の単一タブレットレイアウト、待機放棄後にデーモンがレースで完了した場合は部分的／完全に分割後のレイアウト）。取り込み自体は中止されないため、`tablet_pre_split_load_abort` はインクリメントされません。
+- 説明: サンプリングベースのタブレット事前分割で post-submit ハードキャップが発火した累計回数。受理された reshard ジョブが `tablet_pre_split_post_submit_wait_seconds` 以内に取り込みの待機対象（`FINISHED`、Broker Load と動的上書きとして実行される `INSERT OVERWRITE` では新しいタブレットレイアウトの導入）に到達しなかったときにインクリメントされます。すべての本番取り込み種別でタイムアウト時に発火します — INSERT-from-FILES、INSERT-from-table、Broker Load、および Range 分散の増分マテリアライズドビューのリフレッシュ（いずれも共有の `PreSplitFlow` を通じて同期待機）。テスト用の `runPreSplit` 同期待機ラッパーでも発火します。取り込みはこのとき**中止せずに継続実行**し、その時点で可視のタブレットレイアウトに対してプランされます（デーモンがまだ遷移していなければ元の単一タブレットレイアウト、待機放棄後にデーモンがレースで完了した場合は部分的／完全に分割後のレイアウト）。取り込み自体は中止されないため、`tablet_pre_split_load_abort` はインクリメントされません。
 
-  ただしパーティションの置き換えで完了する 2 つの経路 — INSERT OVERWRITE と増分マテリアライズドビューのリフレッシュ — では、継続実行は成功とは限りません。これらはテーブルが `NORMAL` 状態のときにのみパーティションを置き換えるため、コミット前に reshard ジョブの完了を待ち、ステートメントの残り時間内に完了しなければそのステートメントは失敗します。したがってこれらの経路でこのカウンタが増え続ける場合は、無視せず調査する価値があります。
+  この待機がタイムアウトすると、取り込みはその時点で可視のタブレットレイアウトを使用するため、書き込みの並列度が下がることがあります。置き換え用のデータが可視になると、`INSERT OVERWRITE` と増分マテリアライズドビューのリフレッシュは、reshard ジョブの進行中にパーティションを置き換えられます。
 
 ## `starrocks_fe_tablet_pre_split_load_abort`
 

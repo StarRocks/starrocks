@@ -23,35 +23,44 @@ import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.RangeDistributionInfo;
 import com.starrocks.catalog.Tablet;
+import com.starrocks.catalog.TabletInvertedIndex;
+import com.starrocks.catalog.TabletMeta;
 import com.starrocks.common.Config;
 import com.starrocks.common.NoAliveBackendException;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.util.DnsCache;
+import com.starrocks.proto.AbortTxnRequest;
 import com.starrocks.proto.AggregatePublishVersionRequest;
 import com.starrocks.proto.PublishVersionRequest;
 import com.starrocks.proto.PublishVersionResponse;
 import com.starrocks.proto.StatusPB;
 import com.starrocks.proto.TxnInfoPB;
+import com.starrocks.proto.TxnTypePB;
 import com.starrocks.rpc.BrpcProxy;
 import com.starrocks.rpc.LakeService;
 import com.starrocks.rpc.LakeServiceWithMetrics;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.LocalMetastore;
 import com.starrocks.server.NodeMgr;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.system.Backend;
 import com.starrocks.system.ComputeNode;
 import com.starrocks.system.NodeSelector;
 import com.starrocks.system.SystemInfoService;
+import com.starrocks.thrift.TStorageMedium;
 import com.starrocks.warehouse.cngroup.ComputeResource;
 import mockit.Mock;
 import mockit.MockUp;
 import mockit.Mocked;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.mockito.Mockito;
 
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -216,6 +225,80 @@ public class UtilsTest {
         // The node id must still be the real id: FE matches PBs back to ComputeNode objects by id
         // when choosing an aggregator.
         Assertions.assertEquals(1001L, (long) request.getComputeNodes().get(0).getId());
+    }
+
+    // One abort request per node. A tablet goes to the node the caller already knows while that node is alive; the
+    // rest are looked up in one call, never one call per tablet. A tablet left without an alive node, or left out of
+    // the reply, is skipped, and an RPC that fails does not keep the other nodes from getting theirs.
+    @Test
+    public void testAbortTxnWithCleanupSendsOneRequestPerNode() {
+        ComputeNode node1 = new ComputeNode(1L, "cn-1", 9040);
+        node1.setBrpcPort(8060);
+        node1.setAlive(true);
+        ComputeNode node2 = new ComputeNode(2L, "cn-2", 9040);
+        node2.setBrpcPort(8060);
+        node2.setAlive(true);
+        ComputeNode deadNode = new ComputeNode(3L, "cn-3", 9040);
+        deadNode.setBrpcPort(8060);
+        deadNode.setAlive(false);
+        SystemInfoService clusterInfo = Mockito.mock(SystemInfoService.class);
+        Mockito.when(clusterInfo.getBackendOrComputeNode(1L)).thenReturn(node1);
+        Mockito.when(clusterInfo.getBackendOrComputeNode(2L)).thenReturn(node2);
+        Mockito.when(clusterInfo.getBackendOrComputeNode(3L)).thenReturn(deadNode);
+        ComputeResource resource = WarehouseManager.DEFAULT_RESOURCE;
+        WarehouseManager warehouseManager = Mockito.mock(WarehouseManager.class);
+        // 102 was handled by the dead node and moves to an alive one; 104 has only the dead node; 105 is missing
+        // from the reply.
+        Map<Long, List<Long>> assigned = new HashMap<>();
+        assigned.put(102L, List.of(3L, 1L));
+        assigned.put(104L, List.of(3L));
+        Mockito.when(warehouseManager.getAllComputeNodeIdsAssignToTablets(resource, List.of(102L, 104L, 105L)))
+                .thenReturn(assigned);
+        LakeService service1 = Mockito.mock(LakeService.class);
+        LakeService service2 = Mockito.mock(LakeService.class);
+        Mockito.when(service1.abortTxn(Mockito.any())).thenThrow(new RuntimeException("rpc failed"));
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public NodeMgr getNodeMgr() {
+                return nodeMgr;
+            }
+
+            @Mock
+            public WarehouseManager getWarehouseMgr() {
+                return warehouseManager;
+            }
+        };
+        new MockUp<NodeMgr>() {
+            @Mock
+            public SystemInfoService getClusterInfo() {
+                return clusterInfo;
+            }
+        };
+        new MockUp<BrpcProxy>() {
+            @Mock
+            public LakeService getLakeService(String host, int port) {
+                return "cn-1".equals(host) ? service1 : service2;
+            }
+        };
+        TxnInfoPB txnInfo = TxnInfoHelper.forJobPublish(7L, TxnTypePB.TXN_NORMAL, 0L, 0L);
+
+        Utils.abortTxnWithCleanup(List.of(101L, 102L, 103L, 104L, 105L), Map.of(101L, 1L, 102L, 3L, 103L, 2L),
+                txnInfo, resource);
+
+        Mockito.verify(warehouseManager, Mockito.times(1)).getAllComputeNodeIdsAssignToTablets(Mockito.any(),
+                Mockito.any());
+        Mockito.verify(warehouseManager, Mockito.never()).getComputeNodeAssignedToTablet(Mockito.any(),
+                Mockito.anyLong());
+        ArgumentCaptor<AbortTxnRequest> request1 = ArgumentCaptor.forClass(AbortTxnRequest.class);
+        Mockito.verify(service1, Mockito.times(1)).abortTxn(request1.capture());
+        Assertions.assertEquals(List.of(101L, 102L), request1.getValue().tabletIds);
+        Assertions.assertEquals(List.of(txnInfo), request1.getValue().txnInfos);
+        Assertions.assertFalse(request1.getValue().skipCleanup);
+        ArgumentCaptor<AbortTxnRequest> request2 = ArgumentCaptor.forClass(AbortTxnRequest.class);
+        Mockito.verify(service2, Mockito.times(1)).abortTxn(request2.capture());
+        Assertions.assertEquals(List.of(103L), request2.getValue().tabletIds);
+        Assertions.assertEquals(List.of(txnInfo), request2.getValue().txnInfos);
+        Assertions.assertFalse(request2.getValue().skipCleanup);
     }
 
     // ---- prefer_shared_initial_metadata predicate ----------------------------------------
@@ -401,6 +484,110 @@ public class UtilsTest {
         Assertions.assertEquals(1, sentRequests.get(0).getPublishReqs().size());
         Assertions.assertEquals(23456L, (long) sentRequests.get(0).getPublishReqs().get(0).getTimeoutMs());
         Assertions.assertEquals(23456L, talkTimeoutAtSend.get());
+    }
+
+    // A publish carries the enable_tablet_write_log property of the table its tablets belong to, on the direct path and
+    // on every sub-request of an aggregate publish, so that the CN records the primary key index sstables the publish
+    // flushes whatever its own config says. A tablet whose table cannot be found sends false.
+    @Test
+    public void testPublishCarriesEnableTabletWriteLogOfTable() throws Exception {
+        ComputeNode node = new ComputeNode(1004L, "127.0.0.1", 9040);
+        node.setBrpcPort(9050);
+        PublishTabletsInfo tabletsInfo = new PublishTabletsInfo();
+        tabletsInfo.addTabletId(101L);
+
+        // Tablet 101 belongs to a table that set the property; tablet 102 is not in the inverted index.
+        TabletInvertedIndex invertedIndex = new TabletInvertedIndex();
+        invertedIndex.addTablet(101L, new TabletMeta(10L, 20L, 30L, 40L, TStorageMedium.HDD, true));
+        OlapTable table = Mockito.mock(OlapTable.class);
+        Mockito.when(table.enableTabletWriteLog()).thenReturn(true);
+        LocalMetastore localMetastore = Mockito.mock(LocalMetastore.class);
+        Mockito.when(localMetastore.getTable(10L, 20L)).thenReturn(table);
+
+        new MockUp<DnsCache>() {
+            @Mock
+            public String tryLookup(String hostname) {
+                return hostname;
+            }
+        };
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public WarehouseManager getWarehouseMgr() {
+                return new WarehouseManager();
+            }
+
+            @Mock
+            public TabletInvertedIndex getTabletInvertedIndex() {
+                return invertedIndex;
+            }
+
+            @Mock
+            public LocalMetastore getLocalMetastore() {
+                return localMetastore;
+            }
+        };
+        new MockUp<WarehouseManager>() {
+            @Mock
+            public boolean isResourceAvailable(ComputeResource computeResource) {
+                return true;
+            }
+        };
+        new MockUp<Utils>() {
+            @Mock
+            public Map<ComputeNode, PublishTabletsInfo> processTablets(List<Tablet> tablets,
+                                                                      ComputeResource computeResource,
+                                                                      WarehouseManager warehouseManager,
+                                                                      List<Long> rebuildPindexTabletIds,
+                                                                      long baseVersion, long newVersion) {
+                return Collections.singletonMap(node, tabletsInfo);
+            }
+        };
+        new MockUp<BrpcProxy>() {
+            @Mock
+            public LakeService getLakeService(String host, int port) {
+                return new LakeServiceWithMetrics(null);
+            }
+        };
+        new MockUp<LakeAggregator>() {
+            @Mock
+            public ComputeNode chooseAggregatorNode(ComputeResource computeResource,
+                                                    Collection<ComputeNode> candidateNodes) {
+                return node;
+            }
+        };
+        List<PublishVersionRequest> requests = new ArrayList<>();
+        new MockUp<LakeServiceWithMetrics>() {
+            @Mock
+            public Future<PublishVersionResponse> publishVersion(PublishVersionRequest request) {
+                requests.add(request);
+                return response();
+            }
+
+            @Mock
+            public Future<PublishVersionResponse> aggregatePublishVersion(AggregatePublishVersionRequest request) {
+                requests.addAll(request.getPublishReqs());
+                return response();
+            }
+
+            private Future<PublishVersionResponse> response() {
+                PublishVersionResponse response = new PublishVersionResponse();
+                response.status = new StatusPB();
+                response.status.statusCode = 0;
+                return CompletableFuture.completedFuture(response);
+            }
+        };
+
+        for (boolean aggregate : List.of(false, true)) {
+            Utils.publishVersion(Lists.<Tablet>newArrayList(new LakeTablet(101L)), new TxnInfoPB(), 1L, 2L,
+                    WarehouseManager.DEFAULT_RESOURCE, aggregate, false);
+            Utils.publishVersion(Lists.<Tablet>newArrayList(new LakeTablet(102L)), new TxnInfoPB(), 1L, 2L,
+                    WarehouseManager.DEFAULT_RESOURCE, aggregate, false);
+        }
+        Assertions.assertEquals(4, requests.size());
+        Assertions.assertEquals(Boolean.TRUE, requests.get(0).enableTabletWriteLog);
+        Assertions.assertEquals(Boolean.FALSE, requests.get(1).enableTabletWriteLog);
+        Assertions.assertEquals(Boolean.TRUE, requests.get(2).enableTabletWriteLog);
+        Assertions.assertEquals(Boolean.FALSE, requests.get(3).enableTabletWriteLog);
     }
 
     private void mockSingleNodePublish(ComputeNode node, PublishTabletsInfo tabletsInfo) {

@@ -1412,7 +1412,8 @@ public class GlobalLateMaterializationRewriter {
             context.rowIds = rowIds;
             optExpression = OptExpression.builder().with(optExpression).setInputs(inputs).build();
 
-            optExpression.setLogicalProperty(new LogicalProperty());
+            // This projection may be folded back into a scan. Keep its one-tablet decision.
+            optExpression.setLogicalProperty(new LogicalProperty(optExpression.getLogicalProperty()));
             optExpression.getLogicalProperty().setOutputColumns(new ColumnRefSet(columnRefMap.keySet()));
 
             optExpression = introduceFetch(requiredColumns, optExpression, context);

@@ -1,0 +1,22 @@
+-- name: test_trino_try_url_decode
+create database test_try_url_decode_${uuid0};
+use test_try_url_decode_${uuid0};
+create table encoded_names (id int, encoded varchar(128))
+duplicate key(id) distributed by hash(id) buckets 1
+properties ("replication_num"="1");
+insert into encoded_names values
+    (1, 'ok%2f'), (2, 'bad% P'), (3, 'bad%_n'), (4, 'abc%'), (5, 'abc%2'),
+    (6, 'a+b%20c'), (7, ''), (8, NULL), (9, '%3A'), (10, 'none');
+set sql_dialect='trino';
+select try(url_decode('bad% P')), try(url_decode('bad%_n')), try(url_decode('%')), try(url_decode('%2'));
+select try(url_decode('ok%2f%2F')), try(url_decode('a+b%20c')), try(url_decode('')), try(url_decode(cast(null as varchar)));
+[ORDER]select id, concat('[', try(url_decode(encoded)), ']') from encoded_names order by id;
+select count(*) from encoded_names where try(url_decode(encoded)) is null;
+[ORDER]select id, coalesce(try(url_decode(case when lower(encoded) in ('', 'none', 'n/a', 'na', 'unknown')
+    then null else encoded end)), case when lower(encoded) in ('', 'none', 'n/a', 'na', 'unknown')
+    then null else encoded end) as file_name from encoded_names order by id;
+select url_decode(encoded) from encoded_names where id = 2;
+select url_decode('abc%');
+set sql_dialect='starrocks';
+select url_decode('bad%_n');
+drop database test_try_url_decode_${uuid0};

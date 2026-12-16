@@ -21,6 +21,7 @@ import org.apache.iceberg.util.BinaryUtil;
 import org.apache.iceberg.util.UnicodeUtil;
 
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.util.AbstractMap;
@@ -606,8 +607,17 @@ public final class ManifestColumnStats {
     }
 
     private static long encode(ByteBuffer buffer) {
-        long value = 0;
         int pos = buffer.position();
+        // Keep the raw bytes in little-endian order without changing the caller's buffer.
+        if (buffer.remaining() == Long.BYTES) {
+            long value = buffer.getLong(pos);
+            return buffer.order() == ByteOrder.LITTLE_ENDIAN ? value : Long.reverseBytes(value);
+        }
+        if (buffer.remaining() == Integer.BYTES) {
+            int value = buffer.getInt(pos);
+            return Integer.toUnsignedLong(buffer.order() == ByteOrder.LITTLE_ENDIAN ? value : Integer.reverseBytes(value));
+        }
+        long value = 0;
         for (int i = 0; i < buffer.remaining(); i++) {
             value |= (buffer.get(pos + i) & 0xFFL) << (8 * i);
         }

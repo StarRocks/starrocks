@@ -33,6 +33,7 @@ import org.openjdk.jol.info.GraphLayout;
 
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -335,6 +336,77 @@ public class ManifestColumnStatsTest {
         Assertions.assertEquals(files.get(1).lowerBounds().get(5), stats.lowerBounds(1).get(5));
         long actual = GraphLayout.parseInstance(stats).totalSize();
         Assertions.assertEquals(actual, stats.retainedBytes(), actual * 0.1);
+    }
+
+    @Test
+    public void testBoundsPreserveRawBytesAndBufferState() {
+        for (int width : new int[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16}) {
+            for (ByteOrder order : List.of(ByteOrder.BIG_ENDIAN, ByteOrder.LITTLE_ENDIAN)) {
+                for (boolean direct : List.of(false, true)) {
+                    for (boolean sliced : List.of(false, true)) {
+                        for (boolean readOnly : List.of(false, true)) {
+                            assertBoundBuffers(width, order, direct, sliced, readOnly);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static void assertBoundBuffers(int width, ByteOrder order, boolean direct,
+                                          boolean sliced, boolean readOnly) {
+        ManifestColumnStats.Builder builder = ManifestColumnStats.builder(Set.of(), null, 2);
+        List<ByteBuffer> varying = new ArrayList<>();
+        List<ByteBuffer> constant = new ArrayList<>();
+        for (int value : new int[] {0, 0x80, 0xFF}) {
+            byte[] bytes = new byte[width];
+            for (int i = 0; i < bytes.length; i++) {
+                bytes[i] = (byte) (value == 0 ? 0 : value + 31 * i);
+            }
+            ByteBuffer lower = boundBuffer(bytes, order, direct, sliced, readOnly);
+            Arrays.fill(bytes, (byte) 0xFF);
+            ByteBuffer upper = boundBuffer(bytes, order, direct, sliced, readOnly);
+            varying.add(lower);
+            constant.add(upper);
+            // Exercise both varying and constant encodings with high-bit values and zero bounds.
+            builder.add(dataFile(Map.of(), Map.of(), Map.of(1, lower, 2, upper), Map.of(1, upper, 2, upper)));
+        }
+        ManifestColumnStats stats = builder.build();
+        for (int file = 0; file < varying.size(); file++) {
+            ByteBuffer lower = varying.get(file);
+            ByteBuffer upper = constant.get(file);
+            Assertions.assertEquals(lower, stats.lowerBounds(file).get(1));
+            Assertions.assertEquals(upper, stats.upperBounds(file).get(1));
+            Assertions.assertEquals(upper, stats.lowerBounds(file).get(2));
+            Assertions.assertEquals(upper, stats.upperBounds(file).get(2));
+            for (ByteBuffer source : List.of(lower, upper)) {
+                Assertions.assertEquals(2, source.position());
+                Assertions.assertEquals(2 + width, source.limit());
+                Assertions.assertEquals(order, source.order());
+                // A relative read or a buffer reconfiguration would discard or move the mark.
+                source.reset();
+                Assertions.assertEquals(2, source.position());
+            }
+        }
+    }
+
+    private static ByteBuffer boundBuffer(byte[] bytes, ByteOrder order, boolean direct,
+                                        boolean sliced, boolean readOnly) {
+        ByteBuffer buffer = direct ? ByteBuffer.allocateDirect(bytes.length + 9) : ByteBuffer.allocate(bytes.length + 9);
+        if (sliced) {
+            buffer.position(3);
+            buffer = buffer.slice();
+        }
+        buffer.position(2);
+        buffer.put(bytes);
+        buffer.limit(2 + bytes.length);
+        buffer.position(2);
+        if (readOnly) {
+            buffer = buffer.asReadOnlyBuffer();
+        }
+        buffer.order(order);
+        buffer.mark();
+        return buffer;
     }
 
     @Test

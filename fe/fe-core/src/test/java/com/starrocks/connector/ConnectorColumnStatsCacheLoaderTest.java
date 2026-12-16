@@ -19,6 +19,11 @@ import com.github.benmanes.caffeine.cache.Caffeine;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.starrocks.catalog.Catalog;
+import com.starrocks.catalog.Column;
+import com.starrocks.catalog.Database;
+import com.starrocks.catalog.ExternalCatalog;
+import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
@@ -29,17 +34,28 @@ import com.starrocks.connector.statistics.ConnectorTableColumnKey;
 import com.starrocks.connector.statistics.ConnectorTableColumnStats;
 import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Histogram;
 import com.starrocks.sql.plan.ConnectorPlanTestBase;
+import com.starrocks.statistic.StatisticExecutor;
 import com.starrocks.thrift.TStatisticData;
+import com.starrocks.type.IntegerType;
 import com.starrocks.utframe.UtFrameUtils;
+import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
+import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableOperations;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.Mockito;
 
 import java.util.List;
 import java.util.Map;
@@ -65,6 +81,101 @@ public class ConnectorColumnStatsCacheLoaderTest {
 
         connectContext = UtFrameUtils.createDefaultCtx();
         ConnectorPlanTestBase.mockHiveCatalog(connectContext);
+    }
+
+    @Test
+    public void testResolveExistingHiveTableUUID() {
+        Table table = GlobalStateMgr.getCurrentState().getMetadataMgr()
+                .getTable(connectContext, "hive0", "tpch", "region");
+        List<String> expectedName = List.of("hive0", "tpch", "region");
+        Assertions.assertEquals(expectedName, StatisticsUtils.getTableNameByUUID(table.getUUID()));
+        Assertions.assertEquals(expectedName, StatisticsUtils.getTableNameByUUID("hive0.tpch.region"));
+        Assertions.assertSame(table, StatisticsUtils.getTableByUUID(connectContext, table.getUUID()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"plain", "general.zia.smca"})
+    public void testLoadIcebergColumnStats(String namespace) throws Exception {
+        String catalog = "iceberg_stats";
+        String tableName = "events";
+        String column = "r_regionkey";
+        String uuid = "175b1600-517f-4295-9365-804a916efe76";
+        String persistedTableUUID = String.join(".", catalog, namespace, tableName, uuid);
+
+        TableMetadata tableMetadata = Mockito.mock(TableMetadata.class);
+        Mockito.when(tableMetadata.uuid()).thenReturn(uuid);
+        TableOperations operations = Mockito.mock(TableOperations.class);
+        Mockito.when(operations.current()).thenReturn(tableMetadata);
+        BaseTable nativeTable = Mockito.mock(BaseTable.class);
+        Mockito.when(nativeTable.operations()).thenReturn(operations);
+        IcebergTable table = IcebergTable.builder().setId(1).setSrTableName(tableName)
+                .setCatalogName(catalog).setCatalogDBName(namespace).setCatalogTableName(tableName)
+                .setFullSchema(List.of(new Column(column, IntegerType.INT))).setNativeTable(nativeTable).build();
+        Database database = new Database(1, namespace);
+        MockedMetadataMgr metadataMgr = (MockedMetadataMgr) GlobalStateMgr.getCurrentState().getMetadataMgr();
+        metadataMgr.registerMockedMetadata(catalog, new ConnectorMetadata() {
+            @Override
+            public Database getDb(ConnectContext context, String dbName) {
+                return namespace.equals(dbName) ? database : null;
+            }
+
+            @Override
+            public Table getTable(ConnectContext context, String dbName, String name) {
+                return namespace.equals(dbName) && tableName.equals(name) ? table : null;
+            }
+        });
+
+        try {
+            Catalog icebergCatalog = new ExternalCatalog(1, catalog, "", Map.of("type", "iceberg"));
+            new MockUp<CatalogMgr>() {
+                @Mock
+                public Catalog getCatalogByName(Invocation invocation, String name) {
+                    return catalog.equals(name) ? icebergCatalog : invocation.proceed(name);
+                }
+            };
+            mockReady(true);
+            new MockUp<StatisticExecutor>() {
+                @Mock
+                public List<TStatisticData> queryStatisticSync(ConnectContext context, String tableUUID,
+                                                               Table resolvedTable, List<String> columns) {
+                    Assertions.assertEquals(persistedTableUUID, tableUUID);
+                    Assertions.assertSame(table, resolvedTable);
+                    Assertions.assertEquals(List.of(column), columns);
+                    return List.of(regionKeyStats());
+                }
+            };
+
+            Assertions.assertEquals(persistedTableUUID, table.getUUID());
+            List<String> expectedName = List.of(catalog, namespace, tableName);
+            Assertions.assertEquals(expectedName, StatisticsUtils.getTableNameByUUID(persistedTableUUID));
+            Assertions.assertSame(table, StatisticsUtils.getTableByUUID(connectContext, persistedTableUUID));
+            var tableTriple = StatisticsUtils.getTableTripleByUUID(connectContext, persistedTableUUID);
+            Assertions.assertEquals(catalog, tableTriple.getLeft());
+            Assertions.assertSame(database, tableTriple.getMiddle());
+            Assertions.assertSame(table, tableTriple.getRight());
+
+            ConnectorTableColumnKey key = new ConnectorTableColumnKey(persistedTableUUID, column);
+            var loaded = new ConnectorColumnStatsCacheLoader().asyncLoadAll(List.of(key), Runnable::run).get();
+            ConnectorTableColumnStats stats = loaded.get(key).orElseThrow();
+            Assertions.assertEquals(5, stats.getRowCount());
+            Assertions.assertEquals(0, stats.getColumnStatistic().getMinValue(), 0.0001);
+            Assertions.assertEquals(4, stats.getColumnStatistic().getMaxValue(), 0.0001);
+            Assertions.assertEquals(5, stats.getColumnStatistic().getDistinctValuesCount(), 0.0001);
+
+            String staleTableUUID = String.join(".", catalog, namespace, tableName,
+                    "175b1600-517f-4295-9365-804a916efe77");
+            Assertions.assertThrows(SemanticException.class,
+                    () -> StatisticsUtils.getTableByUUID(connectContext, staleTableUUID));
+            if (namespace.contains(".")) {
+                Assertions.assertThrows(SemanticException.class,
+                        () -> StatisticsUtils.getTableNameByUUID(staleTableUUID));
+                String tableUUIDWithEmptySuffix = String.join(".", catalog, namespace, tableName, "");
+                Assertions.assertThrows(IllegalStateException.class,
+                        () -> StatisticsUtils.getTableNameByUUID(tableUUIDWithEmptySuffix));
+            }
+        } finally {
+            metadataMgr.unregisterMockedMetadata(catalog);
+        }
     }
 
     @Test

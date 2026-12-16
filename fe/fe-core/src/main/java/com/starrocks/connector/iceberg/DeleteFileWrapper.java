@@ -53,14 +53,19 @@ public class DeleteFileWrapper implements DeleteFile {
 
         DeleteFileWrapper that = (DeleteFileWrapper) o;
 
-        // DVs can share a Puffin path; contentOffset (null for non-DV deletes) makes them distinct.
+        // pos() is the entry's row in its manifest: a manifest can list the same delete file twice (committed twice
+        // and then merged into one manifest), and Iceberg indexes it once per entry. Keeping both entries keeps the
+        // cached set in step with the manifest's live entry count, which the read side checks.
+        // contentOffset also distinguishes DVs sharing a Puffin path when pos() is unavailable.
         return deleteFile.path().toString().equals(that.deleteFile.path().toString())
+                && Objects.equals(deleteFile.pos(), that.deleteFile.pos())
                 && Objects.equals(deleteFile.contentOffset(), that.deleteFile.contentOffset());
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(deleteFile.path().toString(), deleteFile.contentOffset());
+        // path() is a CharSequence; hash its string form so it stays consistent with equals().
+        return Objects.hash(deleteFile.path().toString(), deleteFile.pos(), deleteFile.contentOffset());
     }
 
     @Override

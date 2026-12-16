@@ -379,6 +379,14 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
         } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_ENABLE_STATISTIC_AUTO_COLLECT)) {
             PropertyAnalyzer.parseBooleanStrictly(PropertyAnalyzer.PROPERTIES_ENABLE_STATISTIC_AUTO_COLLECT,
                     properties.get(PropertyAnalyzer.PROPERTIES_ENABLE_STATISTIC_AUTO_COLLECT));
+        } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG)) {
+            if (!table.isCloudNativeTable()) {
+                ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
+                        "Property " + PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG +
+                                " can only be set for cloud native tables");
+            }
+            PropertyAnalyzer.parseBooleanStrictly(PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG,
+                    properties.get(PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG));
         } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_BASE_COMPACTION_FORBIDDEN_TIME_RANGES)) {
             if (table instanceof OlapTable) {
                 OlapTable olapTable = (OlapTable) table;
@@ -766,8 +774,17 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
         return null;
     }
 
+    // Only SchemaChangeHandler skips the columns that already exist. A connector runs the ADD as written, so a rerun
+    // would fail there; reject IF NOT EXISTS on tables other than native tables.
+    private void checkAddColumnIfNotExistsSupported(boolean ifNotExists, AlterClause clause) {
+        if (ifNotExists && !table.isOlapOrCloudNativeTable()) {
+            throw new SemanticException("ADD COLUMN IF NOT EXISTS is only supported for native tables", clause.getPos());
+        }
+    }
+
     @Override
     public Void visitAddColumnClause(AddColumnClause clause, ConnectContext context) {
+        checkAddColumnIfNotExistsSupported(clause.isIfNotExists(), clause);
         ColumnDef columnDef = clause.getColumnDef();
         if (columnDef == null) {
             throw new SemanticException("No column definition in add column clause.");
@@ -799,7 +816,6 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
                     new RelationFields(table.getBaseSchema().stream().map(col -> new Field(col.getName(), col.getType(),
                                     tableName, null))
                             .collect(Collectors.toList()))), context);
-            SavedSqlGeoValidator.validate(expr);
             AIFunctionUsageAnalyzer.verifyNoAIFunctions(
                     expr, AIFunctionUsageAnalyzer.PlacementContext.GENERATED_COLUMN_EXPRESSION);
 
@@ -873,6 +889,7 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
 
     @Override
     public Void visitAddColumnsClause(AddColumnsClause clause, ConnectContext context) {
+        checkAddColumnIfNotExistsSupported(clause.isIfNotExists(), clause);
         List<ColumnDef> columnDefs = clause.getColumnDefs();
         if (columnDefs == null || columnDefs.isEmpty()) {
             throw new SemanticException("Columns is empty in add columns clause.");
@@ -902,7 +919,6 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
                         new RelationFields(table.getBaseSchema().stream().map(col -> new Field(col.getName(), col.getType(),
                                         tableName, null))
                                 .collect(Collectors.toList()))), context);
-                SavedSqlGeoValidator.validate(expr);
                 AIFunctionUsageAnalyzer.verifyNoAIFunctions(
                         expr, AIFunctionUsageAnalyzer.PlacementContext.GENERATED_COLUMN_EXPRESSION);
 
@@ -1099,7 +1115,6 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
                     new RelationFields(table.getBaseSchema().stream().map(col -> new Field(col.getName(), col.getType(),
                                     tableName, null))
                             .collect(Collectors.toList()))), context);
-            SavedSqlGeoValidator.validate(expr);
             AIFunctionUsageAnalyzer.verifyNoAIFunctions(
                     expr, AIFunctionUsageAnalyzer.PlacementContext.GENERATED_COLUMN_EXPRESSION);
 
@@ -1668,9 +1683,8 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
                         rangePartitionInfo.getPartitionColumnsSize(), cloneProperties);
                 if (!existPartitionNameSet.contains(singleRangePartitionDesc.getPartitionName())) {
                     if (singleRangePartitionDesc.isSystem()) {
-                        long enclosingId = rangePartitionInfo.getEnclosingPartitionId(
-                                table.getIdToColumn(), singleRangePartitionDesc,
-                                addPartitionClause.isTempPartition());
+                        long enclosingId = getEnclosingPartitionId(olapTable, rangePartitionInfo,
+                                singleRangePartitionDesc, addPartitionClause.isTempPartition());
                         if (enclosingId >= 0) {
                             Partition enclosingPartition = olapTable.getPartition(enclosingId);
                             if (enclosingPartition != null && rangePartitionNames != null) {
@@ -1718,6 +1732,34 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
             rangePartitionNames.clear();
             rangePartitionNames.addAll(deduped);
         }
+    }
+
+    /**
+     * The partition that takes a system desc's place because its range encloses the desc's, or -1: a formal
+     * partition, or a temporary partition of the same INSERT OVERWRITE (txn&lt;txn_id&gt;_&lt;name&gt;).
+     *
+     * <p>Another job's temporary partition is private to it, which loads it and swaps it in when it commits: handing
+     * it to this request would let a concurrent INSERT OVERWRITE of the same partition write into it and swap it in
+     * while its owner is still loading. Such an overwrite gets a temporary partition of its own instead, which
+     * checkAndCreateRange lets share the range. One overwrite keeps one temporary partition per range, though. A desc
+     * takes the name of the formal partition that holds its range, so once a REPLACE PARTITION with
+     * use_temp_partition_name renames that partition, the overwrite's next request for the range brings another name,
+     * and both temporary partitions would be swapped in at commit. A request that runs at the same time as the rename
+     * can still add a second one, which OlapTable.checkReplaceMatchPartitions then refuses to swap in.
+     */
+    private static long getEnclosingPartitionId(OlapTable olapTable, RangePartitionInfo rangePartitionInfo,
+                                                SingleRangePartitionDesc desc, boolean isTemp) throws DdlException {
+        if (!isTemp) {
+            return rangePartitionInfo.getEnclosingPartitionId(olapTable.getIdToColumn(), desc, false);
+        }
+        String txnPrefix = CatalogUtils.extractTxnPrefix(desc.getPartitionName());
+        if (txnPrefix == null) {
+            return -1;
+        }
+        return rangePartitionInfo.getEnclosingPartitionId(olapTable.getIdToColumn(), desc, true, partitionId -> {
+            Partition partition = olapTable.getPartition(partitionId);
+            return partition != null && partition.getName().startsWith(txnPrefix);
+        });
     }
 
     private List<SingleRangePartitionDesc> convertMultiRangePartitionDescToSingleRangePartitionDescs(

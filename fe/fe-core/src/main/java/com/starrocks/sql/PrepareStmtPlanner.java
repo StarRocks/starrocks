@@ -20,6 +20,7 @@ import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.PrepareStmtContext;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.analyzer.AnalyzerUtils;
 import com.starrocks.sql.analyzer.Authorizer;
 import com.starrocks.sql.analyzer.ResolvedAIFunctionDetector;
 import com.starrocks.sql.ast.ExecuteStmt;
@@ -83,6 +84,11 @@ public class PrepareStmtPlanner {
             // get_query_profile() is authorized at analysis time against the literal query id; a cached plan would
             // let a later EXECUTE rebind that parameter without the check (Authorizer#checkGetQueryProfileAccess).
             if (Authorizer.containsGetQueryProfile(queryStmt)) {
+                return StatementPlanner.plan(stmt, session);
+            }
+            // GET_PRESIGNED_URL / GET_PRESIGNED_FILE check the storage volume privilege and snapshot its credentials
+            // at analysis time; a cached plan would skip the check and keep signing with stale credentials.
+            if (AnalyzerUtils.containsPresignedFunction(queryStmt)) {
                 return StatementPlanner.plan(stmt, session);
             }
 
@@ -150,6 +156,9 @@ public class PrepareStmtPlanner {
             prepareStmtContext.reset();
             return execPlan;
         }
+        // A hit rebuilds the scan ranges off this copy and reads the live versions, as it always has; the versions the
+        // first EXECUTE recorded would pin every later hit to them.
+        plannedTable.forgetPlanningVisibleVersions();
 
         prepareStmtContext.setExecPlan(execPlan);
         prepareStmtContext.updateLastSchemaUpdateTime(queryStmt, session);
@@ -351,14 +360,23 @@ public class PrepareStmtPlanner {
         logicalOlapScanOperator
                 .buildColumnFilters(predicate);
 
-        // update optimized plan partitionIds and tabletIds with predicates
-        optimizedPlan.getOp().setPredicate(predicate);
-        PhysicalOlapScanOperator physicalOlapScanOperator = (PhysicalOlapScanOperator) optimizedPlan.getOp();
-        physicalOlapScanOperator.setSelectedPartitionId(logicalOlapScanOperator.getSelectedPartitionId());
         List<Long> pruneTabletIds = OptDistributionPruner.pruneTabletIds(logicalOlapScanOperator,
                 logicalOlapScanOperator.getSelectedPartitionId());
+        rebindScan(optimizedPlan, logicalOlapScanOperator, predicate, pruneTabletIds);
+    }
 
-        physicalOlapScanOperator.setSelectedTabletId(pruneTabletIds);
+    static void rebindScan(OptExpression scanExpr, LogicalOlapScanOperator pruned, ScalarOperator predicate,
+                           List<Long> tabletIds) {
+        PhysicalOlapScanOperator scan = (PhysicalOlapScanOperator) scanExpr.getOp();
+        // Fragment translation reuses the range scan's size decision. Even when the tablet ID
+        // stays the same, the next EXECUTE can switch between a small tenant and a hot one.
+        if (scan.getTable() instanceof OlapTable table && table.isRangeDistribution()
+                && scanExpr.getLogicalProperty() != null) {
+            scanExpr.setLogicalProperty(scanExpr.getLogicalProperty().withReboundScan(pruned, tabletIds));
+        }
+        scan.setPredicate(predicate);
+        scan.setSelectedPartitionId(pruned.getSelectedPartitionId());
+        scan.setSelectedTabletId(tabletIds);
     }
 
 }

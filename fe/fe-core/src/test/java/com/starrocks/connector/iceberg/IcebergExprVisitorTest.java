@@ -214,8 +214,8 @@ public class IcebergExprVisitorTest {
         // notIn
         convertedExpr = converter.convert(Lists.newArrayList(new InPredicateOperator(true, inOp)), context);
         expectedExpr = Expressions.notIn("k6", inList);
-        Assertions.assertEquals(expectedExpr.toString(), convertedExpr.toString(),
-                "Generated notIn expression should be correct");
+        Assertions.assertTrue(convertedExpr.toString().contains(expectedExpr.toString()),
+                "Generated notIn expression must retain the native predicate");
 
         // like
         value = ConstantOperator.createVarchar("a%");
@@ -608,6 +608,33 @@ public class IcebergExprVisitorTest {
     }
 
     @Test
+    public void testNullConstantNotPushedDown() {
+        ScalarOperatorToIcebergExpr.IcebergContext context = new ScalarOperatorToIcebergExpr.IcebergContext(SCHEMA.asStruct());
+        ScalarOperatorToIcebergExpr converter = new ScalarOperatorToIcebergExpr();
+        ConstantOperator nullDatetime = ConstantOperator.createNull(DateType.DATETIME);
+        ConstantOperator datetime = ConstantOperator.createDatetime(LocalDateTime.of(2023, 1, 1, 0, 0, 0));
+
+        List<ScalarOperator> predicates = Lists.newArrayList();
+        // k4 is timestamp, k10.k13 is timestamptz
+        for (ScalarOperator column : List.of(K4, K13)) {
+            predicates.add(new BinaryPredicateOperator(BinaryType.EQ_FOR_NULL, column, nullDatetime));
+            predicates.add(new BinaryPredicateOperator(BinaryType.EQ, column, nullDatetime));
+            predicates.add(new InPredicateOperator(false, column, datetime, nullDatetime));
+            predicates.add(new InPredicateOperator(true, column, datetime, nullDatetime));
+        }
+        predicates.add(new InPredicateOperator(false, K5, ConstantOperator.createBoolean(true),
+                ConstantOperator.createNull(BooleanType.BOOLEAN)));
+        predicates.add(new InPredicateOperator(true, K1, ConstantOperator.createInt(1),
+                ConstantOperator.createNull(IntegerType.INT)));
+
+        for (ScalarOperator predicate : predicates) {
+            Assertions.assertNull(converter.convertStrict(Lists.newArrayList(predicate), context), predicate.toString());
+            Assertions.assertEquals(Expression.Operation.TRUE,
+                    converter.convert(Lists.newArrayList(predicate), context).op(), predicate.toString());
+        }
+    }
+
+    @Test
     public void testLikePrefixPushdownRejectsWildcardsAndEscapes() {
         ScalarOperatorToIcebergExpr.IcebergContext context = new ScalarOperatorToIcebergExpr.IcebergContext(SCHEMA.asStruct());
         ScalarOperatorToIcebergExpr converter = new ScalarOperatorToIcebergExpr();
@@ -619,9 +646,9 @@ public class IcebergExprVisitorTest {
         // 'a_c%' also matches abc1 and axc2, so pushing startsWith("a_c") prunes the data files whose bounds
         // only hold those two and the rows in them go missing
         Assertions.assertEquals(Expression.Operation.TRUE, convertLike(converter, context, K6, "a_c%").op(),
-                "A single-character wildcard has no prefix form");
+                "Without a session, approximate prefix pruning remains disabled");
         Assertions.assertEquals(Expression.Operation.TRUE, convertLike(converter, context, K15, "a_c%").op(),
-                "The same holds for a nested column");
+                "Approximate prefix pruning remains disabled for nested columns");
 
         // '\' escapes the character behind it, so the prefix as written is not what the pattern matches
         Assertions.assertEquals(Expression.Operation.TRUE, convertLike(converter, context, K6, "a\\_c%").op(),

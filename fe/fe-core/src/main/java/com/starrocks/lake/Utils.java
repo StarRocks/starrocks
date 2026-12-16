@@ -25,13 +25,16 @@ import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PhysicalPartition;
+import com.starrocks.catalog.Table;
 import com.starrocks.catalog.Tablet;
+import com.starrocks.catalog.TabletMeta;
 import com.starrocks.catalog.TabletRange;
 import com.starrocks.common.Config;
 import com.starrocks.common.NoAliveBackendException;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.util.concurrent.lock.BlockingCallValidator;
 import com.starrocks.lake.vector.VectorIndexBuildScheduler;
+import com.starrocks.proto.AbortTxnRequest;
 import com.starrocks.proto.AggregatePublishVersionRequest;
 import com.starrocks.proto.ComputeNodePB;
 import com.starrocks.proto.ParentTabletPublishInfoPB;
@@ -63,6 +66,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Future;
@@ -193,6 +197,88 @@ public class Utils {
         }
     }
 
+    /**
+     * Aborts the transaction {@code txnInfo} on {@code tabletIds} with cleanup: for each tablet, BE deletes the
+     * tablet's txn log of that transaction and the data files the log references. Only for a transaction that will
+     * never be published, since what it deletes is exactly what a publish would install.
+     *
+     * <p>Best effort: one request per node, responses not awaited. A tablet goes to its node in {@code nodeOfTablet}
+     * while that node is alive, which costs no lookup. The other tablets are looked up once, together, in batches
+     * ({@link WarehouseManager#getAllComputeNodeIdsAssignToTablets}). A tablet left without an alive node keeps its
+     * files, and so do the tablets of a batch that fails and of the batches after it: a cancel runs this on the alter
+     * scheduler thread under the job's lock, so it waits for one StarMgr timeout at most.
+     */
+    public static void abortTxnWithCleanup(Collection<Long> tabletIds, Map<Long, Long> nodeOfTablet,
+                                           TxnInfoPB txnInfo, ComputeResource computeResource) {
+        SystemInfoService clusterInfo = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
+        Map<ComputeNode, List<Long>> tabletsByNode = new HashMap<>();
+        List<Long> unplaced = new ArrayList<>();
+        for (Long tabletId : tabletIds) {
+            ComputeNode node = aliveNode(clusterInfo, nodeOfTablet.get(tabletId));
+            if (node != null) {
+                tabletsByNode.computeIfAbsent(node, k -> new ArrayList<>()).add(tabletId);
+            } else {
+                unplaced.add(tabletId);
+            }
+        }
+        int skipped = 0;
+        if (!unplaced.isEmpty()) {
+            Map<Long, List<Long>> assigned = null;
+            try {
+                assigned = GlobalStateMgr.getCurrentState().getWarehouseMgr()
+                        .getAllComputeNodeIdsAssignToTablets(computeResource, unplaced);
+            } catch (RuntimeException e) {
+                LOG.debug("fail to look up the nodes to abort txn {} on {} tablet(s)", txnInfo.txnId,
+                        unplaced.size(), e);
+            }
+            for (Long tabletId : unplaced) {
+                List<Long> nodeIds = assigned == null ? null : assigned.get(tabletId);
+                ComputeNode node = nodeIds == null ? null : nodeIds.stream()
+                        .map(nodeId -> aliveNode(clusterInfo, nodeId))
+                        .filter(Objects::nonNull)
+                        .findFirst()
+                        .orElse(null);
+                if (node == null) {
+                    skipped++;
+                } else {
+                    tabletsByNode.computeIfAbsent(node, k -> new ArrayList<>()).add(tabletId);
+                }
+            }
+        }
+        if (skipped > 0) {
+            LOG.warn("skip aborting txn {} on {} of {} tablet(s): no alive compute node is assigned to them",
+                    txnInfo.txnId, skipped, tabletIds.size());
+        }
+        for (Map.Entry<ComputeNode, List<Long>> entry : tabletsByNode.entrySet()) {
+            sendAbortTxnWithCleanup(entry.getKey(), entry.getValue(), txnInfo);
+        }
+    }
+
+    /**
+     * Sends {@code node} one request to abort {@code txnInfo} on {@code tabletIds} with cleanup; the response is not
+     * awaited. See {@link #abortTxnWithCleanup}.
+     */
+    public static void sendAbortTxnWithCleanup(ComputeNode node, List<Long> tabletIds, TxnInfoPB txnInfo) {
+        AbortTxnRequest request = new AbortTxnRequest();
+        request.tabletIds = tabletIds;
+        request.txnInfos = Lists.newArrayList(txnInfo);
+        request.skipCleanup = false;
+        try {
+            BrpcProxy.getLakeService(node.getHost(), node.getBrpcPort()).abortTxn(request);
+        } catch (Throwable e) {
+            LOG.warn("fail to send abort of txn {} for {} tablet(s) to node {}: {}", txnInfo.txnId,
+                    tabletIds.size(), node.getId(), e.getMessage());
+        }
+    }
+
+    private static ComputeNode aliveNode(SystemInfoService clusterInfo, Long nodeId) {
+        if (nodeId == null) {
+            return null;
+        }
+        ComputeNode node = clusterInfo.getBackendOrComputeNode(nodeId);
+        return node != null && node.isAlive() ? node : null;
+    }
+
     public static void publishVersionBatch(@NotNull List<Tablet> tablets, List<TxnInfoPB> txnInfos,
                                            long baseVersion, long newVersion,
                                            Map<Long, Double> compactionScores,
@@ -250,6 +336,7 @@ public class Utils {
 
         // Pre-compute once per batch so per-node requests can slice cheaply.
         Map<Long, Long> batchBuiltVersions = buildTabletBuiltVersionsFromTablets(tablets);
+        boolean enableTabletWriteLog = tabletWriteLogEnabled(tablets);
 
         List<Future<PublishVersionResponse>> responseList = Lists.newArrayListWithCapacity(nodeToPublishTabletsInfo.size());
         List<ComputeNode> nodeList = Lists.newArrayListWithCapacity(nodeToPublishTabletsInfo.size());
@@ -272,6 +359,7 @@ public class Utils {
             request.reshardingTabletInfos = publishTabletInfo.getReshardingTablets();
             request.tabletBuiltVersions = sliceTabletBuiltVersions(batchBuiltVersions,
                     publishTabletInfo.getTabletIds());
+            request.enableTabletWriteLog = enableTabletWriteLog;
 
             LakeService lakeService = BrpcProxy.getLakeService(node.getHost(), node.getBrpcPort());
             // @ProtobufRPC can only carry a compile-time constant, so the configured timeout is applied
@@ -547,6 +635,7 @@ public class Utils {
 
         // Pre-compute once per batch so per-node requests can slice cheaply.
         Map<Long, Long> batchBuiltVersions = buildTabletBuiltVersionsFromTablets(tablets);
+        boolean enableTabletWriteLog = tabletWriteLogEnabled(tablets);
 
         List<ComputeNodePB> computeNodes = new ArrayList<>();
         List<PublishVersionRequest> publishReqs = new ArrayList<>();
@@ -571,15 +660,16 @@ public class Utils {
             singleReq.setReshardingTabletInfos(publishTabletInfo.getReshardingTablets());
             singleReq.setTabletBuiltVersions(sliceTabletBuiltVersions(batchBuiltVersions,
                     publishTabletInfo.getTabletIds()));
+            singleReq.setEnableTabletWriteLog(enableTabletWriteLog);
 
             ComputeNodePB computeNodePB = new ComputeNodePB();
             // Send the resolved IP, not the hostname: the aggregator turns each entry into a brpc
             // stub via LakeServiceBrpcStubCache::get_stub(), whose cache key is the resolved
             // EndPoint, so a hostname there costs one getaddrinfo per sub-request per publish with
-            // no caching on the BE side. FE resolves through the JVM DNS cache instead. Same
-            // convention as the query/load path (see ExecutionDAG#getBrpcIpAddress, PR #32062).
-            // getIP() falls back to the hostname when resolution fails, so this only ever degrades
-            // to the previous behavior.
+            // no caching on the BE side. FE serves the IP from DnsCache instead. Same convention as
+            // the query/load path (see ExecutionDAG#getBrpcIpAddress, PR #32062). getIP() returns the
+            // hostname only for a node it has not resolved yet, which degrades to the previous
+            // behavior.
             computeNodePB.setHost(entry.getKey().getIP());
             computeNodePB.setBrpcPort(entry.getKey().getBrpcPort());
             // Record the node id so that the aggregator-selection step later can prefer
@@ -895,6 +985,23 @@ public class Utils {
         }
 
         return Optional.of(node.getWarehouseId());
+    }
+
+    // Whether the table of |tablets| set enable_tablet_write_log. Every tablet of one publish belongs to one table, so
+    // the first tablet answers for the batch: one lookup per publish, not one per tablet. A tablet the inverted index
+    // no longer knows, or a table dropped in between, reads as false and leaves the decision to the CN's config.
+    private static boolean tabletWriteLogEnabled(List<Tablet> tablets) {
+        if (tablets.isEmpty()) {
+            return false;
+        }
+        TabletMeta tabletMeta =
+                GlobalStateMgr.getCurrentState().getTabletInvertedIndex().getTabletMeta(tablets.get(0).getId());
+        if (tabletMeta == null) {
+            return false;
+        }
+        Table table = GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable(tabletMeta.getDbId(), tabletMeta.getTableId());
+        return table instanceof OlapTable olapTable && olapTable.enableTabletWriteLog();
     }
 
     // Build a per-batch map of tabletId -> vectorIndexBuiltVersion from the Tablet objects

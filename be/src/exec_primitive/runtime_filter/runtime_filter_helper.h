@@ -25,6 +25,8 @@ class Chunk;
 class Expr;
 class ExprContext;
 class RuntimeFilter;
+class RuntimeFilterProbeDescriptor;
+class TScanRuntimeFilterSummary;
 
 class RuntimeFilterHelper {
 public:
@@ -34,6 +36,14 @@ public:
     // create min/max predicate from filter.
     static void create_min_max_value_predicate(ObjectPool* pool, SlotId slot_id, LogicalType slot_type,
                                                const RuntimeFilter* filter, Expr** min_max_predicate);
+
+    // Summarizes, for the FE that plans the scan ranges, the filter that has arrived at a scan: its min/max in the
+    // encoding of an INT_LITERAL TExprMinMaxValue, or the bytes for a VARCHAR slot. Only a filter holding every build
+    // key is summarized (the filter of a broadcast or replicated join), probed on a slot of an integer, DATE,
+    // DATETIME or VARCHAR type (a VARCHAR filter only with bounds of at most 256 bytes). Returns false when there is
+    // nothing to report.
+    static bool summarize_scan_runtime_filter(const RuntimeFilterProbeDescriptor& desc,
+                                              TScanRuntimeFilterSummary* summary);
 };
 
 } // namespace starrocks

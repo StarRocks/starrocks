@@ -132,7 +132,7 @@ This topic introduces the following types of BE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Maximum number of segment-level sub-tasks executed in parallel within a single lake schema-change task (per tablet). Currently only the ADD INDEX fast path submits sub-tasks to the dedicated `lake_schema_change` thread pool; other schema-change paths (Linked / Direct / Sorted) and the DROP INDEX fast path remain single-threaded and are unaffected. The dedicated thread pool capacity is auto-derived as `alter_tablet_worker_count * lake_schema_change_per_tablet_parallelism`, which keeps the outer alter pool and inner segment pool physically isolated and deadlock-free.
-- Introduced in: v4.0
+- Introduced in: v4.2.0
 
 ### automatic_partition_thread_pool_thread_num
 
@@ -169,6 +169,8 @@ This topic introduces the following types of BE configurations:
 - Is mutable: Yes
 - Description: The time interval since the last Base Compaction. For shared-nothing tables, this is one of the conditions that trigger Base Compaction. For shared-data Primary Key tables and non-Primary Key tables using the Base and Cumulative policy, automatic Base Compaction waits at least this many seconds after the previous successful Base Compaction finished on the same tablet. For non-Primary Key tables using the Size Tiered policy, this interval only disables the delete-version threshold that forces Base Compaction; normal level selection remains unchanged. Manual compaction bypasses the wait.
 - Introduced in: -
+
+This parameter predates v4.1; its existence does not imply support for shared-data interval controls in those releases. The 4.1 series does not use it to restrict shared-data Base Compaction. The shared-data interval control described above is supported from v4.2. It is a minimum interval for automatic Base Compaction, not a daily schedule, and manual requests bypass it. See [Version support](../../management/compaction.md#primary-key-base-compaction-versions) and [Time controls](../../management/compaction.md#base-compaction-time-controls).
 
 ### base_compaction_num_threads_per_disk
 
@@ -878,15 +880,6 @@ This topic introduces the following types of BE configurations:
 - Description: early sst compaction threshold for primary key index in a shared-data cluster.
 - Introduced in: -
 
-### pk_index_map_shard_size
-
-- Default: 4096
-- Type: Int
-- Unit: -
-- Is mutable: No
-- Description: Number of shards used by the Primary Key index shard map in the lake UpdateManager. UpdateManager allocates a vector of `PkIndexShard` of this size and maps a tablet ID to a shard via a bitmask. Increasing this value reduces lock contention among tablets that would otherwise share the same shard, at the cost of more mutex objects and slightly higher memory usage. The value must be a power of two because the code relies on bitmask indexing. For sizing guidance see `tablet_map_shard_size` heuristic: `total_num_of_tablets_in_BE / 512`.
-- Introduced in: v3.2.0
-
 ### pk_index_memtable_flush_threadpool_max_threads
 
 - Default: 0
@@ -1031,6 +1024,14 @@ This topic introduces the following types of BE configurations:
 - Description: The sampling interval size for SSTable files in a shared-data cluster. When the size of an SSTable file exceeds this threshold, the system samples keys from the SSTable at this interval to optimize the boundary partitioning of Compaction tasks. For SSTables smaller than this threshold, only the start key is used as the boundary key. The default is 16 MB.
 - Introduced in: -
 
+### enable_pk_index_sstable_index_block_prefix_compression
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether to prefix-compress the index block of the Primary Key index SSTables that a shared-data cluster writes. When enabled, each key in the index block is stored as a delta against the previous key, with a full key every 16 entries, which shrinks the index block that stays in memory. A lookup of a key that is not in the SSTable costs slightly more. The setting applies only to newly written SSTables. Every version can read SSTables written with either setting, so you can turn it off at any time.
+- Introduced in: -
 ### pk_index_target_file_size
 
 - Default: 67108864
@@ -1038,6 +1039,15 @@ This topic introduces the following types of BE configurations:
 - Unit: Bytes
 - Is mutable: Yes
 - Description: The target file size for Primary Key index in a shared-data cluster.
+- Introduced in: -
+
+### pk_index_large_sstable_bloom_filter_bits_per_key
+
+- Default: 10
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The bloom filter bits per key of the SST files that a large Primary Key index compaction writes in a shared-data cluster. A compaction is large when it merges the base level, or when its input is at least a quarter of the tablet's index files. These files hold most of the keys, so their bloom filters take up most of the resident index memory. Output of smaller compactions and memtable flushes always uses 10 bits per key. A lower value saves memory but raises the false positive rate, so loads that look up keys that do not exist yet, such as inserts of new keys and deletes of missing keys, read more index blocks when they publish. In internal tests, `8` reduced the resident bloom filter memory by about 18% with little effect on publish latency, while `6` reduced it by about 26% but tripled the index block reads of inserts of new keys. A new value applies to SST files that later compactions write. Existing files keep their bloom filters until a compaction rewrites them.
 - Introduced in: -
 
 ### pk_index_eager_build_threshold_bytes
@@ -1056,7 +1066,7 @@ This topic introduces the following types of BE configurations:
 - Unit: Rows
 - Is mutable: Yes
 - Description: For primary key tables in shared-data clusters. When a delete file generated by a load holds at least this many rows, the system also builds its primary key index file at load time, so that publishing the load ingests the file instead of inserting every deleted key into the in-memory primary key index. This trigger works together with `pk_index_eager_build_threshold_bytes`: a delete file that meets either of them gets the index file. A value of `0` or less disables this trigger.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### pk_vector_chunk_size
 
@@ -1065,7 +1075,7 @@ This topic introduces the following types of BE configurations:
 - Unit: Rows
 - Is mutable: Yes
 - Description: The number of rows per batch that a Primary Key table reads from segments in the apply phase, that is, when it applies a load or a compaction. Applies to both shared-nothing and shared-data clusters. It covers reading the primary keys of the loaded data, the columns that partial updates read, and the primary keys of the compaction output. This item is independent of `vector_chunk_size`, so you can tune it without affecting query execution. A smaller value reduces the memory that each batch holds, and a larger value reduces the number of reads. A value of `0` or less is treated as `4096`, and a value greater than `65535` is treated as `65535`. Rebuilding the primary key index from segments does not use this item.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### primary_key_limit_size
 
@@ -1227,7 +1237,7 @@ This topic introduces the following types of BE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: The number of threads used to clean up storage files. `0` indicates half of the CPU cores in the node.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### storage_flood_stage_left_capacity_bytes
 
@@ -1392,7 +1402,7 @@ This topic introduces the following types of BE configurations:
 - Unit: Milliseconds
 - Is mutable: Yes
 - Description: Total lock-wait budget on a secondary BE for receiving replicated segments in shared-nothing clusters. A value less than or equal to `0` uses `be_exit_after_disk_write_hang_second` converted to milliseconds; a positive value overrides that budget. The LoadChannel mutex and LocalTabletsChannel shared lock use one deadline, calculated once at the start of the BRPC request handler. If either lock times out, the RPC returns a timeout error before submitting the segment for writing. This budget is independent of the RPC timeout and does not limit subsequent segment flush or commit work. It applies only to segment replication reception. The writer hang exit timer has a separate starting point, so this budget does not guarantee that lock timeout precedes a BE exit.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### tablet_writer_open_rpc_timeout_sec
 

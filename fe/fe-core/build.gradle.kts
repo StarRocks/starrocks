@@ -92,6 +92,8 @@ dependencies {
     implementation("com.fasterxml.uuid:java-uuid-generator")
     implementation("com.github.ben-manes.caffeine:caffeine")
     testImplementation("com.github.hazendaz.jmockit:jmockit")
+    // Must precede paimon-bundle which embeds unrelocated com.github.luben.zstd classes
+    implementation("com.github.luben:zstd-jni")
     implementation("com.github.oshi:oshi-core")
     implementation("com.github.seancfoley:ipaddress")
     implementation("com.google.cloud.bigdataoss:gcs-connector")
@@ -122,6 +124,7 @@ dependencies {
         exclude(group = "org.checkerframework", module = "checker-qual")
     }
     implementation("com.sun.activation:javax.activation")
+    testImplementation("com.unboundid:unboundid-ldapsdk")
     implementation("com.zaxxer:HikariCP:${project.ext["hikaricp.version"]}")
     implementation("commons-cli:commons-cli")
     implementation("commons-codec:commons-codec")
@@ -169,6 +172,11 @@ dependencies {
     testImplementation("org.apache.commons:commons-dbcp2")
     implementation("org.apache.commons:commons-lang3")
     implementation("org.apache.commons:commons-pool2")
+    implementation("org.apache.flink:flink-core")
+    implementation("org.apache.fluss:fluss-client")
+    implementation("org.apache.fluss:fluss-common")
+    implementation("org.apache.fluss:fluss-flink-common")
+    implementation("org.apache.fluss:fluss-lake-paimon")
     implementation("org.apache.groovy:groovy-groovysh")
     implementation("org.apache.hadoop:hadoop-aliyun") {
         exclude(group = "org.jdom", module = "jdom2")
@@ -216,6 +224,8 @@ dependencies {
     implementation("org.apache.iceberg:iceberg-common")
     implementation("org.apache.iceberg:iceberg-core")
     implementation("org.apache.iceberg:iceberg-hive-metastore")
+    // Registers Parquet with Iceberg's InternalData: format-version 4 manifests are Parquet files.
+    implementation("org.apache.iceberg:iceberg-parquet")
     implementation("org.apache.ivy:ivy")
     implementation("org.apache.kudu:kudu-client") {
         exclude(group = "io.netty", module = "netty-handler")
@@ -296,10 +306,12 @@ dependencies {
     // for HangingTestWatchdog, a TestExecutionListener
     testImplementation("org.junit.platform:junit-platform-launcher")
     implementation("org.mariadb.jdbc:mariadb-java-client")
-    testImplementation("org.mockito:mockito-inline:4.11.0")
-    // Force ByteBuddy 1.14.9+ for Java 21 class file format support
-    testImplementation("net.bytebuddy:byte-buddy:1.14.9")
-    testImplementation("net.bytebuddy:byte-buddy-agent:1.14.9")
+    // Keep in step with mockito.version and bytebuddy.version in fe/pom.xml. Mockito 5 makes the inline mock maker
+    // the default, so mockito-inline is no longer needed, and its jar can be loaded as a -javaagent (see jvmArgs below).
+    testImplementation("org.mockito:mockito-core:5.23.0")
+    // Mockito 5's Byte Buddy reads Java 21 class files; pin both artifacts to the version mockito-core declares
+    testImplementation("net.bytebuddy:byte-buddy:1.17.7")
+    testImplementation("net.bytebuddy:byte-buddy-agent:1.17.7")
     testImplementation("org.openjdk.jmh:jmh-core:1.37")
     testImplementation("org.openjdk.jmh:jmh-generator-annprocess:1.37")
     implementation("org.owasp.encoder:encoder")
@@ -326,7 +338,6 @@ dependencies {
     implementation("tools.profiler:async-profiler")
     implementation("com.github.vertical-blank:sql-formatter:2.0.4")
     implementation("at.yawk.lz4:lz4-java")
-    implementation("com.github.luben:zstd-jni")
     // dependency sync end
 
     // extra dependencies pom.xml does not have
@@ -575,14 +586,16 @@ tasks.test {
         showCauses = false // Show underlying causes for exceptions
     }
 
-    // HangingTestWatchdog prints the thread stacks of a hung test JVM to stderr. The test output streams are not
-    // shown above, and the report is written only when a test class finishes, which a hung one never does, so
-    // forward the watchdog's lines (each starts with this prefix) to the build log as they come.
+    // HangingTestWatchdog prints the thread stacks of a hung test JVM to stderr, and ExitTraceHook prints them when
+    // a test JVM is killed by System.exit. The test output streams are not shown above, and the report is written
+    // only when a test class finishes, which a hung or killed one never does, so forward their lines (each starts
+    // with one of these prefixes) to the build log as they come.
     addTestOutputListener(object : TestOutputListener {
         override fun onOutput(testDescriptor: TestDescriptor, outputEvent: TestOutputEvent) {
+            val message = outputEvent.message
             if (outputEvent.destination == TestOutputEvent.Destination.StdErr &&
-                    outputEvent.message.contains("[HangingTestWatchdog]")) {
-                logger.lifecycle(outputEvent.message.trimEnd())
+                    (message.contains("[HangingTestWatchdog]") || message.contains("[ExitTraceHook]"))) {
+                logger.lifecycle(message.trimEnd())
             }
         }
     })
@@ -595,13 +608,20 @@ tasks.test {
         .orElse(providers.gradleProperty("starrocks.ut.hang.dump.seconds"))
         .orNull
         ?.let { systemProperty("starrocks.ut.hang.dump.seconds", it) }
+    // the same for the directory ExitTraceHook writes its dump to, e.g. -Dstarrocks.ut.exit.dump.dir=/tmp/dumps
+    providers.systemProperty("starrocks.ut.exit.dump.dir")
+        .orElse(providers.gradleProperty("starrocks.ut.exit.dump.dir"))
+        .orNull
+        ?.let { systemProperty("starrocks.ut.exit.dump.dir", it) }
 
-    // Add JMockit Java agent to JVM arguments
+    // Add the JMockit and Mockito Java agents to JVM arguments, as the Maven surefire argLine does
     val jmockitPath = configurations.testCompileClasspath.get().find { it.name.contains("jmockit") }?.absolutePath
+    val mockitoPath = configurations.testCompileClasspath.get().find { it.name.startsWith("mockito-core") }?.absolutePath
     jvmArgs(
         "-Djdk.attach.allowAttachSelf",
         "-Duser.timezone=Asia/Shanghai",
         "-javaagent:${jmockitPath}",
+        "-javaagent:${mockitoPath}",
         // JIT tuning to match Maven surefire config
         "-XX:TieredStopAtLevel=1",
         "-XX:CICompilerCount=1",

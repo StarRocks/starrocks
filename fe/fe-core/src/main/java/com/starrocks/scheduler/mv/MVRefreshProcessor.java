@@ -44,6 +44,7 @@ import com.starrocks.common.util.concurrent.lock.LockTimeoutException;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.connector.PartitionUtil;
+import com.starrocks.connector.partitiontraits.DeltaLakePartitionTraits;
 import com.starrocks.metric.IMaterializedViewMetricsEntity;
 import com.starrocks.mv.refresh.pct.MVPCTRefreshPlanner;
 import com.starrocks.mv.refresh.pct.MVPCTRefreshSynchronizer;
@@ -354,7 +355,7 @@ public abstract class MVRefreshProcessor {
      * hydrating it here unconditionally would let a failed IVM attempt's staged delta be retried as
      * a pin.
      */
-    public void freezeSnapshotBeforePartitionAlign() {
+    public void freezeSnapshotBeforePartitionAlign() throws LockTimeoutException {
     }
 
     // Hydrate pinnedTvrMap and each PCTTableSnapshotInfo.pinnedRange from the run's frozen TVR map.
@@ -466,6 +467,12 @@ public abstract class MVRefreshProcessor {
                 mvSessionVariable.setEnableMaterializedViewRewrite(Config.enable_mv_refresh_query_rewrite);
                 mvSessionVariable.setEnableMaterializedViewRewriteForInsert(Config.enable_mv_refresh_query_rewrite);
             }
+        }
+        // Another MV holds the base tables as of its own refresh, not the snapshot this refresh is pinned to.
+        if (!refreshRuntimeState.getPinnedTvrMap().isEmpty()
+                && mvSessionVariable.isEnableMaterializedViewRewriteForInsert()) {
+            logger.info("Disable materialized view rewrite for the refresh reading pinned base table snapshots");
+            mvSessionVariable.setEnableMaterializedViewRewriteForInsert(false);
         }
         // set nested_mv_rewrite_max_level by default, only rewrite one level
         if (!isMVPropertyContains(SessionVariable.NESTED_MV_REWRITE_MAX_LEVEL)) {
@@ -906,6 +913,10 @@ public abstract class MVRefreshProcessor {
             return Lists.newArrayList(((OlapTable) table).getVisiblePartitionNames());
         } else if (MVPCTRefreshPartitioner.isPartitionRefreshSupported(table)) {
             return Lists.newArrayList(PartitionUtil.getPartitionNames(table));
+        } else if (mv.getPartitionInfo().isUnPartitioned() && DeltaLakePartitionTraits.isTableVersionTracked(table)) {
+            // TODO: a partitioned mv never fully refreshes on a Delta change (needsRefreshBasedOnNonRefTables skips
+            //  non-PCT tables), so recording the version could mark partitions built from an older version as fresh.
+            return DeltaLakePartitionTraits.versionTrackingPartitionNames(table);
         } else {
             return Lists.newArrayList();
         }
@@ -973,6 +984,9 @@ public abstract class MVRefreshProcessor {
             locker.unLockTableWithIntensiveDbLock(db.getId(), this.mv.getId(), LockType.WRITE);
         }
 
+        if (execPlan == null) {
+            return;
+        }
         // update mv status message
         updateTaskRunStatus(status -> {
             try {

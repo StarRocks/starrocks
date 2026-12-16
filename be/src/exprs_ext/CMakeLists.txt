@@ -40,6 +40,15 @@ ADD_BE_LIB(ExprTableFunction ${EXPR_TABLE_FUNCTION_FILES})
 target_link_libraries(ExprTableFunction PUBLIC Expr Runtime)
 target_link_libraries(ExprTableFunction PRIVATE Storage)
 
+set(EXPR_GIN_FILES
+  gin/expr_factory_gin_exprs_extension.cpp
+  gin/gin_match_expr.cpp
+)
+
+ADD_BE_LIB(ExprGin ${EXPR_GIN_FILES})
+target_link_libraries(ExprGin PUBLIC Expr Runtime)
+target_link_libraries(ExprGin PRIVATE Storage StoragePrimitive)
+
 set(EXPR_UTILITY_FILES
   utility/utility_functions.cpp
 )

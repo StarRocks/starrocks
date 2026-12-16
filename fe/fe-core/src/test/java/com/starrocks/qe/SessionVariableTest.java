@@ -351,4 +351,32 @@ public class SessionVariableTest {
         Assertions.assertFalse(variables.isGroupedRangeScan());
     }
 
+    @Test
+    public void testRuntimeAdaptiveDopIsOffWithSpill() {
+        SessionVariable variables = new SessionVariable();
+        variables.setEnableRuntimeAdaptiveDop(true);
+        Assertions.assertTrue(variables.isEnableRuntimeAdaptiveDop());
+
+        variables.setEnableSpill(true);
+        Assertions.assertFalse(variables.isEnableRuntimeAdaptiveDop());
+
+        variables.setEnableSpill(false);
+        Assertions.assertTrue(variables.isEnableRuntimeAdaptiveDop());
+    }
+
+    @Test
+    public void testUnionChildSubfieldPushdownState() throws Exception {
+        SessionVariable variables = new SessionVariable();
+        Assertions.assertTrue(variables.isEnableUnionChildSubfieldPushdown());
+        variables.replayFromJson("{}");
+        Assertions.assertTrue(variables.isEnableUnionChildSubfieldPushdown());
+        variables.setEnableUnionChildSubfieldPushdown(false);
+        Assertions.assertEquals(false, variables.getNonDefaultVariables()
+                .get(SessionVariable.ENABLE_UNION_CHILD_SUBFIELD_PUSHDOWN).actualValue);
+        SessionVariable restored = new SessionVariable();
+        restored.replayFromJson(variables.getJsonString());
+        Assertions.assertFalse(restored.isEnableUnionChildSubfieldPushdown());
+        Assertions.assertFalse(variables.clone().isEnableUnionChildSubfieldPushdown());
+    }
+
 }

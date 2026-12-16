@@ -183,6 +183,7 @@ public class ExpressionAnalyzer {
                     ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.ARRAY_FILTER) ||
                     ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.ANY_MATCH) ||
                     ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.ALL_MATCH) ||
+                    ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.NONE_MATCH) ||
                     ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.ARRAY_SORTBY) ||
                     ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.ARRAY_SORT) ||
                     ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.ARRAY_SORT_LAMBDA)) {
@@ -232,7 +233,8 @@ public class ExpressionAnalyzer {
                 break;
             }
             case FunctionSet.ALL_MATCH:
-            case FunctionSet.ANY_MATCH: {
+            case FunctionSet.ANY_MATCH:
+            case FunctionSet.NONE_MATCH: {
                 // func(lambda_func_expr, arr1...) -> func(array_map(lambda_func_expr, arr1...))
                 FunctionCallExpr arrayMap = new FunctionCallExpr(FunctionSet.ARRAY_MAP,
                         Lists.newArrayList(functionCallExpr.getChildren()));
@@ -492,6 +494,11 @@ public class ExpressionAnalyzer {
             List<String> rightNames = Lists.newArrayList();
             Type tmpType = child.getType();
             for (String fieldName : fieldNames) {
+                if (!tmpType.isStructType()) {
+                    // a field in the middle of the chain, e.g. `a` in named_struct('a', 1).a.b, is not a struct
+                    throw new SemanticException(String.format("Cannot resolve subfield '%s' of type %s, " +
+                            "it is not a struct type", fieldName, tmpType.toSql()), node.getPos());
+                }
                 StructType structType = (StructType) tmpType;
                 StructField structField = structType.getField(fieldName);
                 if (structField == null) {
@@ -561,7 +568,9 @@ public class ExpressionAnalyzer {
                 } catch (AnalysisException e) {
                     throw new SemanticException(e.getMessage());
                 }
-            } else {
+            } else if (node.getType() == null) {
+                // An untyped [] takes its element type from the context: NULL can be cast to any type.
+                // A typed ARRAY<T>[] keeps the type the parser set.
                 node.setType(ArrayType.ARRAY_NULL);
             }
             return null;
@@ -600,7 +609,9 @@ public class ExpressionAnalyzer {
                 } catch (AnalysisException e) {
                     throw new SemanticException(e.getMessage());
                 }
-            } else {
+            } else if (node.getType() == null || !node.getType().isMapType()) {
+                // An untyped map{} or map() only carries the ANY_MAP placeholder and takes its types from the
+                // context. A typed MAP<K, V>{} keeps the type the parser set.
                 node.setType(new MapType(NullType.NULL, NullType.NULL));
             }
             return null;
@@ -1185,7 +1196,7 @@ public class ExpressionAnalyzer {
                 FunctionAnalyzer.analyze(node);
                 verifyNoAIInConditionalFunction(node);
                 checkGetQueryProfileAccess(node);
-                Authorizer.checkAIFunctionUsage(session, node);
+                AIFunctionAnalyzer.checkUsage(session, node);
                 return null;
             }
 
@@ -1212,7 +1223,7 @@ public class ExpressionAnalyzer {
                     FunctionAnalyzer.analyze(node);
                     verifyNoAIInConditionalFunction(node);
                     checkGetQueryProfileAccess(node);
-                    Authorizer.checkAIFunctionUsage(session, node);
+                    AIFunctionAnalyzer.checkUsage(session, node);
                     return null;
                 }
                 // Try to provide a more user-friendly error message for positional calls
@@ -1229,7 +1240,7 @@ public class ExpressionAnalyzer {
             FunctionAnalyzer.analyze(node);
             verifyNoAIInConditionalFunction(node);
             checkGetQueryProfileAccess(node);
-            Authorizer.checkAIFunctionUsage(session, node);
+            AIFunctionAnalyzer.checkUsage(session, node);
             return null;
         }
 
@@ -1347,6 +1358,7 @@ public class ExpressionAnalyzer {
                     break;
                 case FunctionSet.ALL_MATCH:
                 case FunctionSet.ANY_MATCH:
+                case FunctionSet.NONE_MATCH:
                     if (node.getChildren().size() != 1) {
                         throw new SemanticException(fnName + " should have a input array", node.getPos());
                     }
@@ -1716,6 +1728,12 @@ public class ExpressionAnalyzer {
             node.getPartitionExprs().forEach(e -> visit(e, context));
             node.getOrderByElements().stream().map(OrderByElement::getExpr).forEach(e -> visit(e, context));
             if (node.getSkewColumn() != null) {
+                // Same rule as the join skew hint: the skew column is not a child of the AnalyticExpr, so an
+                // expression here would only have its top node visited and reach the planner half-analyzed.
+                if (!(node.getSkewColumn() instanceof SlotRef)) {
+                    throw new SemanticException("Window skew column must be a column reference",
+                            node.getSkewColumn().getPos());
+                }
                 visit(node.getSkewColumn(), context);
             }
             verifyAnalyticExpression(node);
@@ -2133,6 +2151,10 @@ public class ExpressionAnalyzer {
                 Preconditions.checkArgument(typeTriple != null);
                 Type[] args = {typeTriple.lhsTargetType, typeTriple.rhsTargetType};
                 Function fn = ExprUtils.getBuiltinFunction(op.getName(), args, Function.CompareMode.IS_IDENTICAL);
+                if (fn == null) {
+                    throw new SemanticException(String.format("No matching function with signature: %s(%s, %s)",
+                            op.getName(), args[0].toSql(), args[1].toSql()), node.getPos());
+                }
                 // In resolved function instance, it's argTypes and resultType are wildcard decimal type
                 // (both precision and and scale are -1, only used in function instance resolution), it's
                 // illegal for a function and expression to has a wildcard decimal type as its type in BE,

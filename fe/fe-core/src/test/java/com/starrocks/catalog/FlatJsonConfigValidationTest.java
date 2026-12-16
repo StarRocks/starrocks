@@ -17,6 +17,7 @@ package com.starrocks.catalog;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
 import com.starrocks.common.util.PropertyAnalyzer;
+import com.starrocks.persist.gson.GsonUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -65,10 +66,11 @@ public class FlatJsonConfigValidationTest {
         FlatJsonConfig config2 = tableProperty2.getFlatJsonConfig();
         Assertions.assertNotNull(config2);
         Assertions.assertFalse(config2.getFlatJsonEnable());
-        // Should use default values, ignoring the residual properties (flat_json is disabled)
-        Assertions.assertEquals(Config.flat_json_null_factor, config2.getFlatJsonNullFactor(), 0.001);
-        Assertions.assertEquals(Config.flat_json_sparsity_factory, config2.getFlatJsonSparsityFactor(), 0.001);
-        Assertions.assertEquals(Config.flat_json_column_max, config2.getFlatJsonColumnMax());
+        // The factors the user configured are kept even while disabled, so re-enabling restores them
+        // instead of silently falling back to the Config defaults.
+        Assertions.assertEquals(0.1, config2.getFlatJsonNullFactor(), 0.001);
+        Assertions.assertEquals(0.8, config2.getFlatJsonSparsityFactor(), 0.001);
+        Assertions.assertEquals(50, config2.getFlatJsonColumnMax());
 
         // Test 3: flat_json.enable = true with other properties (should work)
         Map<String, String> properties3 = new HashMap<>();
@@ -167,6 +169,112 @@ public class FlatJsonConfigValidationTest {
         Assertions.assertEquals(Config.flat_json_null_factor, config.getFlatJsonNullFactor(), 0.001);
         Assertions.assertEquals(Config.flat_json_sparsity_factory, config.getFlatJsonSparsityFactor(), 0.001);
         Assertions.assertEquals(Config.flat_json_column_max, config.getFlatJsonColumnMax());
+    }
+
+    @Test
+    public void testBuildFlatJsonConfigToleratesNullValueOnImageLoad() {
+        // A null value under a flat_json factor key is a different failure mode from a malformed one:
+        // Double.parseDouble(null) throws NullPointerException, not NumberFormatException. The map is
+        // gson-deserialized from the image, and gson maps a JSON null to a null map value, so a
+        // containsKey() guard does not imply the value is non-null. buildFlatJsonConfig() runs in
+        // gsonPostProcess, so an escaping NPE fails the image load and the FE never comes up.
+        Map<String, String> properties = new HashMap<>();
+        properties.put(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ENABLE, "false");
+        properties.put(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR, null);
+
+        TableProperty tableProperty = new TableProperty(properties);
+        Assertions.assertDoesNotThrow(tableProperty::buildFlatJsonConfig);
+
+        FlatJsonConfig config = tableProperty.getFlatJsonConfig();
+        Assertions.assertNotNull(config);
+        Assertions.assertFalse(config.getFlatJsonEnable());
+        Assertions.assertEquals(Config.flat_json_null_factor, config.getFlatJsonNullFactor(), 0.001);
+    }
+
+    @Test
+    public void testBuildFlatJsonConfigToleratesNullValueForEveryFactor() {
+        // Same for every key the builder parses, whatever flat_json.enable says.
+        for (String key : new String[] {
+                PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR,
+                PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR,
+                PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX,
+                PropertyAnalyzer.PROPERTIES_FLAT_JSON_VERSION}) {
+            for (String enabled : new String[] {"true", "false"}) {
+                Map<String, String> properties = new HashMap<>();
+                properties.put(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ENABLE, enabled);
+                properties.put(key, null);
+
+                TableProperty tableProperty = new TableProperty(properties);
+                Assertions.assertDoesNotThrow(tableProperty::buildFlatJsonConfig,
+                        "null value under " + key + " with flat_json.enable=" + enabled);
+
+                FlatJsonConfig config = tableProperty.getFlatJsonConfig();
+                Assertions.assertNotNull(config);
+                Assertions.assertEquals(Config.flat_json_null_factor, config.getFlatJsonNullFactor(), 0.001);
+                Assertions.assertEquals(Config.flat_json_sparsity_factory, config.getFlatJsonSparsityFactor(), 0.001);
+                Assertions.assertEquals(Config.flat_json_column_max, config.getFlatJsonColumnMax());
+            }
+        }
+    }
+
+    @Test
+    public void testBuildFlatJsonConfigToleratesMalformedValueForEveryFactor() {
+        // The malformed-string case must stay tolerated too, for both values of flat_json.enable:
+        // #62617 made the builder read the factors unconditionally, so a disabled table now reaches
+        // the same parses an enabled one always did.
+        for (String key : new String[] {
+                PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR,
+                PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR,
+                PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX,
+                PropertyAnalyzer.PROPERTIES_FLAT_JSON_VERSION}) {
+            for (String enabled : new String[] {"true", "false"}) {
+                Map<String, String> properties = new HashMap<>();
+                properties.put(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ENABLE, enabled);
+                properties.put(key, "abc");
+
+                TableProperty tableProperty = new TableProperty(properties);
+                Assertions.assertDoesNotThrow(tableProperty::buildFlatJsonConfig,
+                        "malformed value under " + key + " with flat_json.enable=" + enabled);
+
+                FlatJsonConfig config = tableProperty.getFlatJsonConfig();
+                Assertions.assertNotNull(config);
+                Assertions.assertEquals(Config.flat_json_null_factor, config.getFlatJsonNullFactor(), 0.001);
+                Assertions.assertEquals(Config.flat_json_sparsity_factory, config.getFlatJsonSparsityFactor(), 0.001);
+                Assertions.assertEquals(Config.flat_json_column_max, config.getFlatJsonColumnMax());
+            }
+        }
+    }
+
+    @Test
+    public void testGsonMapsJsonNullToANullPropertyValue() {
+        // Evidence for the guard above: this is the deserializer the FE image uses, and it is what
+        // turns a JSON null into a null map value. fromJson() also runs gsonPostProcess(), so this is
+        // an image load in miniature -- it must not throw.
+        String json = "{\"properties\":{\"flat_json.enable\":\"false\",\"flat_json.null.factor\":null,"
+                + "\"flat_json.sparsity.factor\":null}}";
+
+        TableProperty tableProperty =
+                Assertions.assertDoesNotThrow(() -> GsonUtils.GSON.fromJson(json, TableProperty.class));
+
+        Assertions.assertTrue(tableProperty.getProperties()
+                .containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR));
+        Assertions.assertNull(tableProperty.getProperties()
+                .get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR));
+
+        FlatJsonConfig config = tableProperty.getFlatJsonConfig();
+        Assertions.assertNotNull(config);
+        Assertions.assertFalse(config.getFlatJsonEnable());
+        Assertions.assertEquals(Config.flat_json_null_factor, config.getFlatJsonNullFactor(), 0.001);
+        Assertions.assertEquals(Config.flat_json_sparsity_factory, config.getFlatJsonSparsityFactor(), 0.001);
+
+        // The serializer, by contrast, drops a null value instead of writing a JSON null (the image
+        // builder does not set serializeNulls). So the FE cannot write such an image itself -- the
+        // guard is there for an image or a replayed log that came from somewhere else.
+        Map<String, String> withNull = new HashMap<>();
+        withNull.put(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ENABLE, "false");
+        withNull.put(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR, null);
+        String written = GsonUtils.GSON.toJson(new TableProperty(withNull));
+        Assertions.assertFalse(written.contains(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR), written);
     }
 
     @Test
@@ -352,10 +460,10 @@ public class FlatJsonConfigValidationTest {
         FlatJsonConfig configWithResidual = propertyWithResidual.getFlatJsonConfig();
         Assertions.assertNotNull(configWithResidual);
         Assertions.assertFalse(configWithResidual.getFlatJsonEnable());
-        // Should use default values, ignoring residual properties
-        Assertions.assertEquals(Config.flat_json_null_factor, configWithResidual.getFlatJsonNullFactor(), 0.001);
-        Assertions.assertEquals(Config.flat_json_sparsity_factory, configWithResidual.getFlatJsonSparsityFactor(), 0.001);
-        Assertions.assertEquals(Config.flat_json_column_max, configWithResidual.getFlatJsonColumnMax());
+        // The residual factors are the user's configured values, so they are kept rather than reset.
+        Assertions.assertEquals(0.1, configWithResidual.getFlatJsonNullFactor(), 0.001);
+        Assertions.assertEquals(0.8, configWithResidual.getFlatJsonSparsityFactor(), 0.001);
+        Assertions.assertEquals(50, configWithResidual.getFlatJsonColumnMax());
         
         // Step 4: Test TableProperty.copy()
         // This simulates what happens during SELECT query when table is copied
@@ -366,8 +474,71 @@ public class FlatJsonConfigValidationTest {
         FlatJsonConfig copiedConfig = copiedProperty.getFlatJsonConfig();
         Assertions.assertNotNull(copiedConfig);
         Assertions.assertFalse(copiedConfig.getFlatJsonEnable());
-        Assertions.assertEquals(Config.flat_json_null_factor, copiedConfig.getFlatJsonNullFactor(), 0.001);
-        Assertions.assertEquals(Config.flat_json_sparsity_factory, copiedConfig.getFlatJsonSparsityFactor(), 0.001);
-        Assertions.assertEquals(Config.flat_json_column_max, copiedConfig.getFlatJsonColumnMax());
+        Assertions.assertEquals(0.1, copiedConfig.getFlatJsonNullFactor(), 0.001);
+        Assertions.assertEquals(0.8, copiedConfig.getFlatJsonSparsityFactor(), 0.001);
+        Assertions.assertEquals(50, copiedConfig.getFlatJsonColumnMax());
+    }
+
+    @Test
+    public void testDisabledFlatJsonFactorsSurviveImageReload() {
+        // Regression test for the disabled-config durability bug.
+        //
+        // Disabling flat JSON must not throw away the factors the user configured: they stay in the
+        // serialized properties map (FlatJsonConfig.toProperties() omits them while disabled, and
+        // modifyTableProperties() only putAll()s, so the old keys survive), and re-enabling restores
+        // them -- as long as the FE never reloads in between. buildFlatJsonConfig() runs on every
+        // image load and every editlog replay, and it used to skip reading the factors whenever
+        // flat_json.enable was false, resetting the in-memory config to the Config defaults. The next
+        // ALTER ... SET ("flat_json.enable" = "true") then wrote those defaults back over the user's
+        // values, so the same pair of statements produced a different table depending on whether an
+        // FE restart or a failover happened between them.
+        Map<String, String> tableProperties = new HashMap<>();
+        tableProperties.put(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ENABLE, "true");
+        tableProperties.put(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR, "0.4242");
+        tableProperties.put(PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR, "0.7373");
+        tableProperties.put(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX, "77");
+        tableProperties.put(PropertyAnalyzer.PROPERTIES_FLAT_JSON_VERSION, "1");
+
+        TableProperty tableProperty = new TableProperty(tableProperties);
+        tableProperty.buildFlatJsonConfig();
+        Assertions.assertEquals(0.4242, tableProperty.getFlatJsonConfig().getFlatJsonNullFactor(), 0.0001);
+
+        // ALTER TABLE ... SET ("flat_json.enable" = "false"), as OlapTable.setFlatJsonConfig() applies it.
+        FlatJsonConfig disabled = new FlatJsonConfig(tableProperty.getFlatJsonConfig());
+        disabled.setFlatJsonEnable(false);
+        disabled.incVersion();
+        tableProperty.modifyTableProperties(disabled.toProperties());
+        tableProperty.setFlatJsonConfig(disabled);
+
+        // The factors are still persisted; only the rendering hides them while disabled.
+        Assertions.assertEquals("0.4242",
+                tableProperty.getProperties().get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR));
+        Assertions.assertEquals("0.7373",
+                tableProperty.getProperties().get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR));
+        Assertions.assertEquals("77",
+                tableProperty.getProperties().get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX));
+
+        // FE restart / editlog replay: gsonPostProcess() rebuilds the config from that same map.
+        TableProperty reloaded = new TableProperty(tableProperty.getProperties());
+        Assertions.assertDoesNotThrow(reloaded::gsonPostProcess);
+
+        FlatJsonConfig reloadedConfig = reloaded.getFlatJsonConfig();
+        Assertions.assertNotNull(reloadedConfig);
+        Assertions.assertFalse(reloadedConfig.getFlatJsonEnable());
+        Assertions.assertEquals(0.4242, reloadedConfig.getFlatJsonNullFactor(), 0.0001);
+        Assertions.assertEquals(0.7373, reloadedConfig.getFlatJsonSparsityFactor(), 0.0001);
+        Assertions.assertEquals(77, reloadedConfig.getFlatJsonColumnMax());
+
+        // ALTER TABLE ... SET ("flat_json.enable" = "true") after the reload must restore the user's
+        // factors, not overwrite the persisted values with the Config defaults.
+        FlatJsonConfig reEnabled = new FlatJsonConfig(reloadedConfig);
+        reEnabled.setFlatJsonEnable(true);
+        Map<String, String> reEnabledProperties = reEnabled.toProperties();
+        Assertions.assertEquals("0.4242",
+                reEnabledProperties.get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR));
+        Assertions.assertEquals("0.7373",
+                reEnabledProperties.get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR));
+        Assertions.assertEquals("77",
+                reEnabledProperties.get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX));
     }
 }

@@ -14,6 +14,7 @@
 
 package com.starrocks.connector.iceberg;
 
+import com.starrocks.catalog.IcebergTable;
 import com.starrocks.common.Pair;
 import com.starrocks.sql.optimizer.Utils;
 import org.apache.iceberg.ManifestFile;
@@ -32,9 +33,11 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 // The value range each partition source column covers in a snapshot, read from the partition summaries of the
 // manifest list only (no manifest file is opened). Values are in the optimizer's statistics domain (DATE/DATETIME
@@ -50,6 +53,58 @@ public final class IcebergPartitionSourceRanges {
     private static final LocalDate EPOCH = LocalDate.ofEpochDay(0);
 
     private IcebergPartitionSourceRanges() {
+    }
+
+    // Per partition source column (lower-cased), the width in seconds of its finest partition in any spec: hour 3600,
+    // day 86400, month 28 days, year 365 days (the shortest each can be); 0 for an identity or truncate field, whose
+    // partition values are exact. Empty when any spec still read has a bucket field. With more than one column (several
+    // fields in a spec, or specs on different columns) the per-column ranges cannot see a partition added inside every
+    // column's analyzed values: PartitionAnalyzedRows then answers only for a version without rows added since ANALYZE.
+    public static Map<String, Double> granules(IcebergTable icebergTable) {
+        try {
+            if (icebergTable.isUnPartitioned()) {
+                return Map.of();
+            }
+            org.apache.iceberg.Table nativeTable = icebergTable.getNativeTable();
+            Schema schema = nativeTable.schema();
+            Map<String, Double> granules = new HashMap<>();
+            Set<String> bucketed = new HashSet<>();
+            for (PartitionSpec spec : nativeTable.specs().values()) {
+                for (PartitionField field : spec.fields()) {
+                    String name = schema.findColumnName(field.sourceId());
+                    if (name == null || name.contains(".") || field.transform().isVoid()) {
+                        continue;
+                    }
+                    if (field.transform().toString().startsWith("bucket")) {
+                        bucketed.add(name.toLowerCase(Locale.ROOT));
+                    } else {
+                        granules.merge(name.toLowerCase(Locale.ROOT), granuleSeconds(field, schema), Math::min);
+                    }
+                }
+            }
+            // A bucket in any spec still being read holds values from the whole source range: its min / max cannot
+            // tell partitions apart.
+            return bucketed.isEmpty() ? granules : Map.of();
+        } catch (Exception e) {
+            LOG.debug("failed to read the partition columns of {}", icebergTable.getName(), e);
+            return Map.of();
+        }
+    }
+
+    private static double granuleSeconds(PartitionField field, Schema schema) {
+        switch (field.transform().toString()) {
+            case "hour":
+                return 3600;
+            case "day":
+                // a DATE partitioned by day is one exact date: the next day starts right after the last analyzed one
+                return schema.findType(field.sourceId()).typeId() == Type.TypeID.DATE ? 0 : 86400;
+            case "month":
+                return 28 * 86400;
+            case "year":
+                return 365 * 86400;
+            default:
+                return 0;
+        }
     }
 
     // Key: lower-cased source column name.

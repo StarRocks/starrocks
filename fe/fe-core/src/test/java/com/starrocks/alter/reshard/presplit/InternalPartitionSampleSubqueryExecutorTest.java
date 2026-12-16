@@ -17,13 +17,20 @@ package com.starrocks.alter.reshard.presplit;
 import com.google.common.collect.Lists;
 import com.starrocks.catalog.Column;
 import com.starrocks.common.StarRocksException;
+import com.starrocks.qe.SqlModeHelper;
+import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.TypeFactory;
 import com.starrocks.warehouse.cngroup.ComputeResource;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.mockito.Mockito;
 
 import java.util.List;
+import java.util.stream.Stream;
 
 import static com.starrocks.alter.reshard.presplit.PresplitTestSupport.bigintColumn;
 import static com.starrocks.alter.reshard.presplit.PresplitTestSupport.jsonResultBatch;
@@ -132,6 +139,49 @@ class InternalPartitionSampleSubqueryExecutorTest {
                 "must produce a SELECT even with zero partition size: " + capturedSql);
         Assertions.assertTrue(capturedSql.toString().contains("LIMIT"),
                 "SELECT must include LIMIT: " + capturedSql);
+    }
+
+    static Stream<Arguments> verbatimStringProjections() {
+        return Stream.of(
+                // A terminal alias stays outside the wrapper.
+                Arguments.of("CAST(`origin` AS varchar(32)) AS `k`",
+                        "hex(CAST(CAST(`origin` AS varchar(32)) AS VARCHAR)) AS `k`"),
+                // The alias is the whole quoted identifier at the end, even when it holds " AS " and a backtick.
+                Arguments.of("CAST(`origin` AS varchar(32)) AS `a AS ``b`",
+                        "hex(CAST(CAST(`origin` AS varchar(32)) AS VARCHAR)) AS `a AS ``b`"),
+                // " AS " inside a string literal is not an alias.
+                Arguments.of("CAST('x AS y' AS varchar(8))",
+                        "hex(CAST(CAST('x AS y' AS varchar(8)) AS VARCHAR))"),
+                // A nested CAST without an alias is wrapped whole.
+                Arguments.of("CAST(CAST(`origin` AS varchar(8)) AS varchar(32))",
+                        "hex(CAST(CAST(CAST(`origin` AS varchar(8)) AS varchar(32)) AS VARCHAR))"),
+                // A projection that ends in a backtick without a terminal alias is wrapped whole.
+                Arguments.of("`t`.`c`", "hex(CAST(`t`.`c` AS VARCHAR))"),
+                Arguments.of("`a` + `b`", "hex(CAST(`a` + `b` AS VARCHAR))"),
+                Arguments.of("2 * `k`", "hex(CAST(2 * `k` AS VARCHAR))"));
+    }
+
+    @ParameterizedTest
+    @MethodSource("verbatimStringProjections")
+    void verbatimStringProjectionIsWrappedInHexWithItsAliasOutside(String projection, String expected)
+            throws Exception {
+        StringBuilder capturedSql = new StringBuilder();
+        InternalPartitionSampleSubqueryExecutor executor = new InternalPartitionSampleSubqueryExecutor(
+                (sql, computeResource, ignoredTimeout) -> {
+                    capturedSql.append(sql);
+                    return List.of();
+                });
+
+        executor.execute(new SampleRequest(
+                new InternalPartitionScanContext("db", "tbl", "p1", List.of(projection), List.of(), 0L,
+                        Mockito.mock(ComputeResource.class), /*sortKeyProjectionIsVerbatim=*/ true),
+                List.of(new Column("k", TypeFactory.createVarcharType(32))),
+                /*sampleByteLimit=*/ Long.MAX_VALUE, /*seed=*/ 0L));
+
+        String sql = capturedSql.toString();
+        Assertions.assertEquals("SELECT " + expected + " FROM `db`.`tbl` PARTITION (`p1`)"
+                + " WHERE rand(0) < 1.0 ORDER BY rand(6510615555426900570) LIMIT 200000", sql);
+        Assertions.assertEquals(1, SqlParser.parse(sql, SqlModeHelper.MODE_DEFAULT).size(), sql);
     }
 
     // ---------------------------------------------------------------------------

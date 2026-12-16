@@ -1,7 +1,4 @@
 -- name: test_vector_filter_strategy @sequential @native
-ADMIN SET FRONTEND CONFIG ("enable_experimental_gin" = "true");
--- result:
--- !result
 function: update_be_config("enable_vector_index_topk_underfill_fallback", "true")
 -- result:
 None
@@ -100,6 +97,18 @@ function: assert_equal_result("select id from vt where cat + tag > 50 order by a
 -- result:
 None
 -- !result
+function: assert_explain_contains("select id from vt where doc match 'rare' or doc match 'absent' order by approx_l2_distance(vec, [0,0,0,0,0]) limit 10", "VECTORINDEX: ON")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from vt where doc match 'rare' or doc match 'absent' order by approx_l2_distance(vec, [0,0,0,0,0]) limit 10", "select id from vt where doc match 'rare' or doc match 'absent' order by l2_distance(vec, [0,0,0,0,0]) limit 10")
+-- result:
+None
+-- !result
+function: assert_equal_result("select id from vt where doc match 'rare' or doc match 'absent' order by approx_l2_distance(vec, [0,0,0,0,0]) limit 30", "select id from vt where doc match 'rare' or doc match 'absent' order by l2_distance(vec, [0,0,0,0,0]) limit 30")
+-- result:
+None
+-- !result
 DROP TABLE vt;
 -- result:
 -- !result
@@ -142,7 +151,4 @@ DROP TABLE vt_pk;
 function: update_be_config("enable_vector_index_topk_underfill_fallback", "false")
 -- result:
 None
--- !result
-ADMIN SET FRONTEND CONFIG ("enable_experimental_gin" = "false");
--- result:
 -- !result

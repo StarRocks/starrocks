@@ -255,6 +255,9 @@ public:
     // rebuild char/varchar encoding when _page_builder is empty
     Status set_encoding(const EncodingTypePB& encoding);
 
+    // Reserve the dictionary page for |bytes|, the size estimate of the dictionary of the values about to be added.
+    void reserve_dictionary(size_t bytes);
+
     Status finish_current_page() override;
 
     uint64_t estimate_buffer_size() override;

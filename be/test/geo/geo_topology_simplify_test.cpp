@@ -41,10 +41,9 @@ StatusOr<std::string> encoded(std::string_view wkt) {
     RETURN_IF_ERROR(WkbCodec::to_wkb(geometry, &wkb, kCartesian));
     return wkb;
 }
-StatusOr<std::unique_ptr<PreparedGeoTopologySimplify>> prepared(std::string_view wkt,
-                                                                size_t work = kGeoTopologySimplifyMaxWork) {
+StatusOr<std::unique_ptr<PreparedGeoTopologySimplify>> prepared(std::string_view wkt) {
     ASSIGN_OR_RETURN(auto wkb, encoded(wkt));
-    return PreparedGeoTopologySimplify::prepare(Slice(wkb), work);
+    return PreparedGeoTopologySimplify::prepare(Slice(wkb));
 }
 StatusOr<WkbGeometry> simplified(std::string_view wkt, double tolerance) {
     ASSIGN_OR_RETURN(auto input, prepared(wkt));
@@ -363,7 +362,7 @@ TEST(GeoTopologySimplifyTest, MalformedAndDimensionalWkbAreRejected) {
     EXPECT_FALSE(PreparedGeoTopologySimplify::prepare(Slice(std::string(300 * 1024, 'x'))).ok());
 }
 
-TEST(GeoTopologySimplifyTest, CoordinateComponentAndWorkLimitsAreControlled) {
+TEST(GeoTopologySimplifyTest, CoordinateAndComponentLimitsAreControlled) {
     WkbGeometry line;
     line.type = WkbGeometryType::LINESTRING;
     for (size_t i = 0; i <= kGeoTopologySimplifyMaxCoordinates; ++i) line.coordinates.push_back({double(i), 0});
@@ -375,30 +374,6 @@ TEST(GeoTopologySimplifyTest, CoordinateComponentAndWorkLimitsAreControlled) {
     empty.empty = true;
     collection.children.assign(kGeoTopologySimplifyMaxComponents, empty);
     EXPECT_FALSE(from_tree(collection).ok());
-    EXPECT_FALSE(prepared(kSquare, 1).ok());
-    auto limited = prepared(kSquare, 350);
-    ASSERT_TRUE(limited.ok()) << limited.status();
-    EXPECT_FALSE(limited.value()->simplify(0.01).ok());
-}
-
-TEST(GeoTopologySimplifyTest, IncrementalWorkLimitsRetainShortLineSuccess) {
-    const struct {
-        const char* input;
-        size_t work;
-        const char* expected;
-    } cases[] = {{"LINESTRING (0 0,1 0,2 0)", 81, "LINESTRING (0 0,2 0)"},
-                 {"LINESTRING (0 0,1 0,2 0,3 0)", 118, "LINESTRING (0 0,3 0)"},
-                 {"LINESTRING (0 0,1 0,2 0,3 0,4 0)", 160, "LINESTRING (0 0,4 0)"}};
-    for (const auto& item : cases) {
-        SCOPED_TRACE(item.input);
-        auto input = prepared(item.input, item.work);
-        ASSERT_TRUE(input.ok()) << input.status();
-        auto result = input.value()->simplify(0.01);
-        ASSERT_TRUE(result.ok()) << result.status();
-        auto expected = encoded(item.expected);
-        ASSERT_TRUE(expected.ok()) << expected.status();
-        EXPECT_EQ(*expected, *result);
-    }
 }
 
 TEST(GeoTopologySimplifyTest, LowerReaderLimitKeepsDefaultBehaviorAndBoundsDeclaredChildren) {

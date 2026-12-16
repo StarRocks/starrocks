@@ -1,11 +1,5 @@
 -- name: test_iceberg_write_metrics_config
-create external catalog ice_cat_${uuid0}
-properties
-(
-    "type" = "iceberg",
-    "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}"
-);
+function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 create database ice_cat_${uuid0}.ice_db_${uuid0};
 use ice_cat_${uuid0}.ice_db_${uuid0};
 

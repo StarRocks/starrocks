@@ -20,6 +20,7 @@
 #include <typeindex>
 
 #include "base/hash/hash_util.hpp"
+#include "base/hash/xxh3.h"
 #include "column/adaptive_nullable_column.h"
 #include "column/array_column.h"
 #include "column/column_visitor_adapter.h"
@@ -64,8 +65,13 @@ struct MurmurHash3Hash {
 };
 
 struct XXHash3 {
+    // Call the header-inlined XXH3 directly instead of HashUtil::xx_hash3_64, which is an out-of-line
+    // function. For fixed-length columns `bytes` is a compile-time constant here, so the compiler drops
+    // XXH3's length dispatch and inlines the 4-8 byte (or 16 byte) path into the row loop. The result
+    // is bit-identical to HashUtil::xx_hash3_64, so exchange routing and partitioned runtime filters
+    // stay consistent across BE versions.
     [[always_inline]] static uint32_t hash(const void* data, int32_t bytes, uint32_t seed) {
-        return HashUtil::xx_hash3_64(data, bytes, seed);
+        return static_cast<uint32_t>(XXH3_64bits_withSeed(data, static_cast<size_t>(bytes), seed));
     }
 };
 

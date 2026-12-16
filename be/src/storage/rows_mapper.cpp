@@ -255,17 +255,23 @@ Status RowsMapperIterator::_maybe_submit_next() {
 
     _in_flight.push_back(std::move(chunk));
 
-    auto* pool = RuntimeEnv::GetInstance()->pk_index_execution_thread_pool();
+    auto* pool = _read_pool != nullptr ? _read_pool : RuntimeEnv::GetInstance()->pk_index_execution_thread_pool();
     if (pool == nullptr) {
         // Pool unavailable — execute inline so the promise is always satisfied.
         promise->set_value(rf_raw->read_at_fully(off, data_raw, bytes));
         return Status::OK();
     }
-    auto submit_st = pool->submit_func([promise, rf_raw, data_raw, off, bytes]() {
-        promise->set_value(rf_raw->read_at_fully(off, data_raw, bytes));
-    });
+    // ThreadPool::shutdown() drops queued tasks and calls cancel() on them instead of run(). The
+    // canceller resolves the future with an error; otherwise the promise would be destroyed unset
+    // and future.get() would throw std::future_error (broken promise).
+    auto task = std::make_shared<CancellableRunnable>(
+            [promise, rf_raw, data_raw, off, bytes]() {
+                promise->set_value(rf_raw->read_at_fully(off, data_raw, bytes));
+            },
+            [promise]() { promise->set_value(Status::Aborted("rows mapper read dropped by thread pool shutdown")); });
+    auto submit_st = pool->submit(std::move(task));
     if (!submit_st.ok()) {
-        // submit_func failed — execute inline so the promise still resolves
+        // submit failed — execute inline so the promise still resolves
         // (otherwise `next_values` would block forever waiting on it).
         promise->set_value(rf_raw->read_at_fully(off, data_raw, bytes));
     }

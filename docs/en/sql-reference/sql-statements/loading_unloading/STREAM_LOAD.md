@@ -81,7 +81,7 @@ Describes the data file that you want to load. The `data_desc` descriptor can in
 
 ```Bash
 -T <file_path>
--H "format: CSV | JSON"
+-H "format: CSV | JSON | ARROW"
 -H "column_separator: <column_separator>"
 -H "row_delimiter: <row_delimiter>"
 -H "columns: <column1_name>[, <column2_name>, ... ]"
@@ -102,7 +102,7 @@ The parameters in the `data_desc` descriptor can be divided into three types: co
 | Parameter  | Required | Description                                                  |
 | ---------- | -------- | ------------------------------------------------------------ |
 | file_path  | Yes      | The save path of the data file. You can optionally include the extension of the file name. |
-| format     | No       | The format of the data file. Valid values: `CSV` and `JSON`. Default value: `CSV`. |
+| format     | No       | The format of the data file. Valid values: `CSV`, `JSON`, and `ARROW`. `ARROW` indicates the Arrow IPC streaming format. The Arrow IPC file format is not supported. Default value: `CSV`. |
 | partitions | No       | The partitions into which you want to load the data file. By default, if you do not specify this parameter, the system loads the data file into all partitions of the table. |
 | temporary_partitions|  No       | The name of the [temporary partition](../../../table_design/data_distribution/Temporary_partition.md) into which you want to load data file. You can specify multiple temporary partitions, which must be separated by commas (,).|
 | columns    | No       | The column mapping between the data file and the table.<br/>If the fields in the data file can be mapped in sequence onto the columns in the table, you do not need to specify this parameter. Instead, you can use this parameter to implement data conversions. For example, if you load a CSV data file and the file consists of two columns that can be mapped in sequence onto the two columns, `id` and `city`, of the table, you can specify `"columns: city,tmp_id, id = tmp_id * 100"`. For more information, see the "[Column mapping](#column-mapping)" section in this topic. |
@@ -142,7 +142,10 @@ Description: Specifies the character that is used to wrap the field values in th
 
 Required: No
 
-Description: Specifies the character that is used to escape various special characters, such as row separators, column separators, escape characters, and `enclose`-specified characters, which are then considered to be common characters and are parsed as part of the field values in which they reside. Type: single-byte character. Default value: `NONE`. The most prevalent character is slash (`\`), which must be written as double slashes (`\\`) in SQL statements.<br />**NOTE**<br />The character specified by `escape` is applied to both inside and outside of each pair of `enclose`-specified characters.<br />Two examples are as follows:<ul><li>When you set `enclose` to `"` and `escape` to `\`, the system parses `"say \"Hello world\""` into `say "Hello world"`.</li><li>Assume that the column separator is comma (`,`). When you set `escape` to `\`, the system parses `a, b\, c` into two separate field values: `a` and `b, c`.</li></ul>
+Description: Specifies the character that is used to escape various special characters, such as row separators, column separators, escape characters, and `enclose`-specified characters, which are then considered to be common characters and are parsed as part of the field values in which they reside. Type: single-byte character. Default value: `NONE`. The most prevalent character is slash (`\`), which must be written as double slashes (`\\`) in SQL statements.<br />**NOTE**<br />The character specified by `escape` is applied to both inside and outside of each pair of `enclose`-specified characters.<br />Two examples are as follows:
+
+- When you set `enclose` to `"` and `escape` to `\`, the system parses `"say \"Hello world\""` into `say "Hello world"`.
+- Assume that the column separator is comma (`,`). When you set `escape` to `\`, the system parses `a, b\, c` into two separate field values: `a` and `b, c`.
 
 :::note
 - For CSV data, you can use a UTF-8 string, such as a comma (,), tab, or pipe (|), whose length does not exceed 50 bytes as a text delimiter.
@@ -184,6 +187,7 @@ Note that the Merge Commit optimization is suitable for the scenario with **conc
 
 - Merge Commit only supports merging **homogeneous** loading requests into a single database and table. "Homogeneous" indicates that the Stream Load parameters are identical, including: common parameters, JSON format parameters, CSV format parameters, `opt_properties`, and Merge Commit parameters.
 - For loading CSV-formatted data, you must ensure that each row ends with a line separator. `skip_header` is not supported.
+- The Arrow format is not supported. From v4.2.1 onwards, a request in this format that enables Merge Commit is rejected.
 - The server automatically generates labels for transactions. They will be ignored if specified.
 - Merge Commit merges multiple loading requests into a single transaction. If one request contains data quality issues, all requests in the transaction will fail.
 

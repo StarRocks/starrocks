@@ -51,6 +51,7 @@ import com.starrocks.sql.ast.CreateSyncMVStmt;
 import com.starrocks.sql.ast.CreateTableStmt;
 import com.starrocks.sql.ast.KeysType;
 import com.starrocks.sql.ast.OriginStatement;
+import com.starrocks.sql.ast.expression.ExprToSql;
 import com.starrocks.system.ComputeNode;
 import com.starrocks.task.AgentBatchTask;
 import com.starrocks.task.AgentTask;
@@ -62,12 +63,15 @@ import com.starrocks.transaction.TransactionState;
 import com.starrocks.type.IntegerType;
 import com.starrocks.utframe.UtFrameUtils;
 import com.starrocks.warehouse.cngroup.ComputeResource;
+import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -124,14 +128,101 @@ public class LakeRangeRollupJobTest {
     }
 
     private LakeRangeRollupJob createSyncJob(String query) throws Exception {
+        return createSyncJob(table, query);
+    }
+
+    private LakeRangeRollupJob createSyncJob(OlapTable baseTable, String query) throws Exception {
         MaterializedViewHandler handler = GlobalStateMgr.getCurrentState().getRollupHandler();
         CreateSyncMVStmt stmt = (CreateSyncMVStmt) UtFrameUtils.parseStmtWithNewParser(
                 "create materialized view mv_range as " + query, connectContext);
-        handler.processCreateMaterializedView(stmt, db, table);
+        handler.processCreateMaterializedView(stmt, db, baseTable);
         LakeRangeRollupJob job = assertInstanceOf(LakeRangeRollupJob.class,
                 handler.getAlterJobsV2().values().iterator().next());
         handler.clearJobs();
         return job;
+    }
+
+    /**
+     * A load planned right after the job enters WAITING_TXN must get a schema param and a partition param that
+     * list the same indexes, or the compute node rejects it.
+     */
+    @Test
+    public void testLoadPlannedRightAfterPendingMatchesSinkIndexes() throws Exception {
+        new MockUp<WarehouseManager>(GlobalStateMgr.getCurrentState().getWarehouseMgr().getClass()) {
+            @Mock
+            public ComputeNode getComputeNodeAssignedToTablet(ComputeResource computeResource, long tabletId) {
+                ComputeNode cn = new ComputeNode(1000L, "127.0.0.1", 9050);
+                cn.setAlive(true);
+                return cn;
+            }
+        };
+        new MockUp<LakeRollupJob>() {
+            @Mock
+            public static void sendAgentTaskAndWait(AgentBatchTask batchTask,
+                    MarkedCountDownLatch<Long, Long> countDownLatch, long timeoutSeconds) {
+            }
+        };
+        LakeRangeRollupJob job = createSyncJob("select k2, count(v1) from t_rollup where k1 > 0 group by k2");
+        job.setSampler(stubSamplerReturning(List.of()));
+        ConcurrentLoad.assertSinkIndexesMatch(db, table);
+
+        job.runPendingJob();
+
+        assertEquals(AlterJobV2.JobState.WAITING_TXN, job.getJobState());
+        ConcurrentLoad.assertSinkIndexesMatch(db, table);
+    }
+
+    /**
+     * date_trunc accepts only a string literal unit and time_slice only an integer literal interval. truncate
+     * returns a DECIMAL only for an integer literal scale, and DOUBLE otherwise. The leader analyzes the stored
+     * definition again before it builds the shadow index, and cancels the job or builds the index with another
+     * type unless those literals stayed bare.
+     */
+    @ParameterizedTest
+    @CsvSource(value = {
+            "date_trunc('day', dt); date_trunc('day'",
+            "time_slice(dt, interval 5 minute); INTERVAL 5 minute",
+            "truncate(dec, 2); truncate(`dec`, 2)"
+    }, delimiter = ';')
+    public void testSyncLiteralOnlyArgumentSurvivesShadowBuild(String projection, String expectedProjection)
+            throws Exception {
+        new MockUp<WarehouseManager>(GlobalStateMgr.getCurrentState().getWarehouseMgr().getClass()) {
+            @Mock
+            public ComputeNode getComputeNodeAssignedToTablet(ComputeResource computeResource, long tabletId) {
+                ComputeNode cn = new ComputeNode(1000L, "127.0.0.1", 9050);
+                cn.setAlive(true);
+                return cn;
+            }
+        };
+        new MockUp<LakeRollupJob>() {
+            @Mock
+            public static void sendAgentTaskAndWait(AgentBatchTask batchTask,
+                    MarkedCountDownLatch<Long, Long> countDownLatch, long timeoutSeconds) {
+            }
+        };
+        CreateTableStmt createTableStmt = (CreateTableStmt) UtFrameUtils.parseStmtWithNewParser(
+                "create table t_literal (k1 int, dt datetime, dec decimal(18,4)) order by(k1) "
+                        + "properties('replication_num' = '1')",
+                connectContext);
+        GlobalStateMgr.getCurrentState().getLocalMetastore().createTable(createTableStmt);
+        OlapTable literalTable = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable(db.getFullName(), "t_literal");
+        LakeRangeRollupJob job = createSyncJob(literalTable, "select k1, " + projection + " as v "
+                + "from t_literal where date_trunc('month', dt) = '2022-02-01'");
+        job.setSampler(stubSamplerReturning(List.of()));
+
+        job.runPendingJob();
+
+        assertEquals(AlterJobV2.JobState.WAITING_TXN, job.getJobState());
+        MaterializedIndexMeta meta = literalTable.getIndexMetaByMetaId(job.getShadowIndexMetaId());
+        Column value = meta.getSchema().get(1);
+        assertEquals(value.getType(), value.getDefineExpr().getType());
+        String restored = ExprToSql.toSqlWithoutTbl(value.getDefineExpr());
+        assertTrue(restored.contains(expectedProjection), restored);
+        MaterializedIndexMeta image = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(meta), MaterializedIndexMeta.class);
+        literalTable.analyzeRollupIndexMeta(image);
+        assertEquals(restored, ExprToSql.toSqlWithoutTbl(image.getSchema().get(1).getDefineExpr()));
+        assertEquals(ExprToSql.toSqlWithoutTbl(meta.getWhereClause()), ExprToSql.toSqlWithoutTbl(image.getWhereClause()));
     }
 
     @Test
@@ -863,6 +954,31 @@ public class LakeRangeRollupJobTest {
         // Guard flipped: rollup is now NORMAL, no longer SHADOW.
         assertFalse(job.flipNotYetApplied(table), "flipNotYetApplied must return false after the flip");
         assertEquals(OlapTable.OlapTableState.NORMAL, table.getState(), "table state must be NORMAL after flip");
+    }
+
+    @Test
+    public void testVisualiseShadowIndexInvalidatesPlansBeforeExposingTheRollup() {
+        List<Column> baseSchema = table.getSchemaByIndexMetaId(baseIndexMetaId);
+        LakeRangeRollupJob job = newConfiguredRollupJobWithReservedCommit(List.of(baseSchema.get(1), baseSchema.get(0)));
+
+        // A lock-free plan reads the versions its table copy recorded and the layout later: the invalidation has to be
+        // in place when each rollup index is exposed, not only once the flip is done.
+        long beforeFlip = table.lastSchemaUpdateTime.get();
+        List<Long> invalidationAtExposure = new ArrayList<>();
+        new MockUp<PhysicalPartition>() {
+            @Mock
+            public boolean visualiseShadowIndex(Invocation invocation, long shadowIndexId, boolean isBaseIndex) {
+                invalidationAtExposure.add(table.lastSchemaUpdateTime.get());
+                return invocation.proceed(shadowIndexId, isBaseIndex);
+            }
+        };
+
+        job.visualiseShadowIndex(table);
+
+        assertFalse(invalidationAtExposure.isEmpty(), "the flip exposed no rollup index");
+        assertTrue(invalidationAtExposure.stream().allMatch(time -> time > beforeFlip),
+                "plans must be invalidated before the rollup index is exposed (before=" + beforeFlip
+                        + ", at exposure=" + invalidationAtExposure + ")");
     }
 
     // ---- AGG rewrite projection test (Task 10 Step 1) ----------------------

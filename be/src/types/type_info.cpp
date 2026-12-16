@@ -42,6 +42,7 @@
 #include <ctime>
 #include <limits>
 #include <sstream>
+#include <stdexcept>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -60,6 +61,7 @@
 #include "types/datetime_value.h"
 #include "types/datum.h"
 #include "types/decimalv2_value.h"
+#include "types/geo_type_info.h"
 #include "types/storage_type_traits.h"
 #include "types/time_types.h"
 #include "types/type_descriptor.h"
@@ -114,6 +116,66 @@ inline uint32_t type_info_string_max_length() {
     return config::olap_string_max_length;
 }
 
+namespace {
+
+// Descriptor for column materialization. A GEO field has no ordered storage-row representation.
+class GeoTypeInfo final : public TypeInfo {
+public:
+    explicit GeoTypeInfo(const GeoTypeDescriptor& descriptor) : _descriptor(descriptor) {}
+
+    LogicalType type() const override {
+        return _descriptor.logical_type == GEO_LOGICAL_TYPE_GEOGRAPHY ? TYPE_GEOGRAPHY : TYPE_GEOMETRY;
+    }
+    const GeoTypeDescriptor& descriptor() const { return _descriptor; }
+
+    Status from_string(void*, const std::string&) const override {
+        return Status::NotSupported("Native GEO does not support row string conversion");
+    }
+    // A GEO value's storage slot is a Slice of WKB bytes (StorageTypeTraits<TYPE_GEOGRAPHY/GEOMETRY>), so its
+    // width is known, as for BITMAP or VARBINARY. Exposing it lets ARRAY<GEO> build its type info; every
+    // operation that reads, copies, orders or bounds a slot is still rejected below.
+    size_t size() const override { return sizeof(Slice); }
+    void deep_copy(void*, const void*, const TypeInfoAllocator*) const override { unsupported(); }
+    void direct_copy(void*, const void*) const override { unsupported(); }
+    std::string to_string(const void*) const override { unsupported(); }
+    void set_to_min(void*) const override { unsupported(); }
+    void set_to_max(void*) const override { unsupported(); }
+
+protected:
+    int _datum_cmp_impl(const Datum&, const Datum&) const override { unsupported(); }
+
+private:
+    // As with GeoColumn, these legacy interfaces have no Status channel. Callers
+    // reject GEO before using row operations, including ordering and bounds.
+    [[noreturn]] static void unsupported() { throw std::runtime_error("Native GEO does not support row operations"); }
+
+    const GeoTypeDescriptor _descriptor;
+};
+
+} // namespace
+
+StatusOr<TypeInfoPtr> get_geo_type_info(const TypeDescriptor& type) {
+    if (!type.geo_type) {
+        return Status::InvalidArgument("Missing GEO field descriptor");
+    }
+    const auto kind = type.geo_type->logical_type;
+    if (!((type.type == TYPE_GEOGRAPHY && kind == GEO_LOGICAL_TYPE_GEOGRAPHY) ||
+          (type.type == TYPE_GEOMETRY && kind == GEO_LOGICAL_TYPE_GEOMETRY))) {
+        return Status::InvalidArgument("GEO field descriptor kind does not match the logical type");
+    }
+    return TypeInfoPtr(std::make_shared<GeoTypeInfo>(*type.geo_type));
+}
+
+const GeoTypeDescriptor* get_geo_type_descriptor(const TypeInfo* type_info) {
+    if (type_info != nullptr) {
+        const auto type = type_info->type();
+        if (type == TYPE_GEOGRAPHY || type == TYPE_GEOMETRY) {
+            return &down_cast<const GeoTypeInfo*>(type_info)->descriptor();
+        }
+    }
+    return nullptr;
+}
+
 int TypeInfo::cmp(const Datum& left, const Datum& right) const {
     if (left.is_null() || right.is_null()) {
         return right.is_null() - left.is_null();
@@ -124,8 +186,6 @@ int TypeInfo::cmp(const Datum& left, const Datum& right) const {
 class ScalarTypeInfo final : public TypeInfo {
 public:
     ~ScalarTypeInfo() override = default;
-
-    void shallow_copy(void* dest, const void* src) const override { _shallow_copy(dest, src); }
 
     void deep_copy(void* dest, const void* src, const TypeInfoAllocator* allocator) const override {
         _deep_copy(dest, src, allocator);
@@ -148,7 +208,6 @@ protected:
     int _datum_cmp_impl(const Datum& left, const Datum& right) const override { return _datum_cmp(left, right); }
 
 private:
-    void (*_shallow_copy)(void* dest, const void* src);
     void (*_deep_copy)(void* dest, const void* src, const TypeInfoAllocator* allocator);
     void (*_direct_copy)(void* dest, const void* src);
 
@@ -194,10 +253,6 @@ struct ScalarTypeInfoImplBase {
         } else {
             return 0;
         }
-    }
-
-    static void shallow_copy(void* dest, const void* src) {
-        unaligned_store<CppType>(dest, unaligned_load<CppType>(src));
     }
 
     static void deep_copy(void* dest, const void* src, const TypeInfoAllocator* allocator __attribute__((unused))) {
@@ -279,8 +334,7 @@ private:
 
 template <typename TypeInfoImpl>
 ScalarTypeInfo::ScalarTypeInfo([[maybe_unused]] TypeInfoImpl t)
-        : _shallow_copy(TypeInfoImpl::shallow_copy),
-          _deep_copy(TypeInfoImpl::deep_copy),
+        : _deep_copy(TypeInfoImpl::deep_copy),
           _direct_copy(TypeInfoImpl::direct_copy),
           _from_string(TypeInfoImpl::from_string),
           _to_string(TypeInfoImpl::to_string),
@@ -335,10 +389,6 @@ TypeInfoPtr get_type_info(LogicalType field_type, [[maybe_unused]] int precision
     } else {
         return nullptr;
     }
-}
-
-TypeInfoPtr get_type_info(const TypeInfo* type_info) {
-    return get_type_info(type_info->type(), type_info->precision(), type_info->scale());
 }
 
 const TypeInfo* get_scalar_type_info(LogicalType type) {
@@ -483,9 +533,6 @@ struct ScalarTypeInfoImpl<TYPE_LARGEINT> : public ScalarTypeInfoImplBase<TYPE_LA
 
     // GCC7.3 will generate movaps instruction, which will lead to SEGV when buf is
     // not aligned to 16 byte
-    static void shallow_copy(void* dest, const void* src) {
-        unaligned_store<int128_t>(dest, unaligned_load<int128_t>(src));
-    }
     static void deep_copy(void* dest, const void* src, const TypeInfoAllocator* allocator __attribute__((unused))) {
         unaligned_store<int128_t>(dest, unaligned_load<int128_t>(src));
     }
@@ -520,10 +567,6 @@ struct ScalarTypeInfoImpl<TYPE_INT256> : public ScalarTypeInfoImplBase<TYPE_INT2
     static std::string to_string(const void* src) {
         auto value = unaligned_load<int256_t>(src);
         return value.to_string();
-    }
-
-    static void shallow_copy(void* dest, const void* src) {
-        unaligned_store<int256_t>(dest, unaligned_load<int256_t>(src));
     }
 
     static void deep_copy(void* dest, const void* src, const TypeInfoAllocator* allocator __attribute__((unused))) {
@@ -622,7 +665,6 @@ struct ScalarTypeInfoImpl<TYPE_DECIMALV2> : public ScalarTypeInfoImplBase<TYPE_D
     }
     // GCC7.3 will generate movaps instruction, which will lead to SEGV when buf is
     // not aligned to 16 byte
-    static void shallow_copy(void* dest, const void* src) { memcpy(dest, src, sizeof(CppType)); }
     static void deep_copy(void* dest, const void* src, const TypeInfoAllocator* allocator __attribute__((unused))) {
         memcpy(dest, src, sizeof(CppType));
     }

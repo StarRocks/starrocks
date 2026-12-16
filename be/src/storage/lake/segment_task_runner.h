@@ -66,7 +66,8 @@ public:
     Status submit(std::function<Status()> task);
 
     // Block until all submitted tasks complete (success or failure). Returns
-    // the first task error, or OK if all succeeded. Safe to call once.
+    // the first task error, Aborted if a pool shutdown dropped a task before
+    // it ran, or OK if all succeeded. Safe to call once.
     Status wait();
 
 private:

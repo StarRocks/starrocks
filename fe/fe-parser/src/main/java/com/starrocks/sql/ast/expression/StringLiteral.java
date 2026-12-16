@@ -60,19 +60,17 @@ public class StringLiteral extends LiteralExpr {
         if (expr == MaxLiteral.MAX_VALUE) {
             return -1;
         }
-        // compare string with utf-8 byte array, same with DM,BE,StorageEngine
-        byte[] thisBytes = null;
-        byte[] otherBytes = null;
-        thisBytes = value.getBytes(StandardCharsets.UTF_8);
-        otherBytes = expr.getStringValue().getBytes(StandardCharsets.UTF_8);
+        // Compare the UTF-8 bytes as unsigned values, the way BE and the storage engine compare strings
+        // (memcmp). Java bytes are signed, so a plain byte compare puts every non-ASCII value before 'A'.
+        byte[] thisBytes = value.getBytes(StandardCharsets.UTF_8);
+        byte[] otherBytes = expr.getStringValue().getBytes(StandardCharsets.UTF_8);
 
         int minLength = Math.min(thisBytes.length, otherBytes.length);
         int i;
         for (i = 0; i < minLength; i++) {
-            if (thisBytes[i] < otherBytes[i]) {
-                return -1;
-            } else if (thisBytes[i] > otherBytes[i]) {
-                return 1;
+            int cmp = Integer.compare(Byte.toUnsignedInt(thisBytes[i]), Byte.toUnsignedInt(otherBytes[i]));
+            if (cmp != 0) {
+                return cmp < 0 ? -1 : 1;
             }
         }
         if (thisBytes.length > otherBytes.length) {

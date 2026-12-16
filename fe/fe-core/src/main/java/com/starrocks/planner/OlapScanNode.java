@@ -177,6 +177,7 @@ public class OlapScanNode extends AbstractOlapTableScanNode {
     private List<Long> scanTabletIds = Lists.newArrayList();
     private List<Long> hintsReplicaIds = Lists.newArrayList();
     private boolean isFinalized = false;
+    private Optional<Boolean> singleTabletRangeTooLarge = Optional.empty();
     private boolean parallelRangeScan;
     private boolean groupedRangeScan;
     private List<Integer> orderedPhysicalCUniqueIds = List.of();
@@ -265,6 +266,14 @@ public class OlapScanNode extends AbstractOlapTableScanNode {
 
     public List<Long> getScanTabletIds() {
         return scanTabletIds;
+    }
+
+    public Optional<Boolean> getSingleTabletRangeTooLarge() {
+        return singleTabletRangeTooLarge;
+    }
+
+    public void setSingleTabletRangeTooLarge(boolean tooLarge) {
+        singleTabletRangeTooLarge = Optional.of(tooLarge);
     }
 
     public boolean isPreAggregation() {
@@ -670,8 +679,8 @@ public class OlapScanNode extends AbstractOlapTableScanNode {
         int schemaHash = olapTable.getSchemaHashByIndexMetaId(index.getMetaId());
         String schemaHashStr = String.valueOf(schemaHash);
         ConnectContext ctx = ConnectContext.get();
-        long visibleVersion = chooseScanVersion(physicalPartition.getVisibleVersion(), physicalPartition.getId(),
-                ctx == null ? null : ctx.getScanVersionOverride());
+        long visibleVersion = chooseScanVersion(olapTable.getVisibleVersionForQuery(physicalPartition),
+                physicalPartition.getId(), ctx == null ? null : ctx.getScanVersionOverride());
         scanPartitionVersions.put(physicalPartition.getId(), visibleVersion);
         String visibleVersionStr = String.valueOf(visibleVersion);
         boolean fillDataCache = olapTable.isEnableFillDataCache(partition);
@@ -1331,6 +1340,7 @@ public class OlapScanNode extends AbstractOlapTableScanNode {
 
             if (!groupedRangeScan) {
                 msg.lake_scan_node.setOutput_asc_hint(sortKeyAscHint);
+                partitionKeyAscHint.ifPresent(aBoolean -> msg.lake_scan_node.setPartition_order_hint(aBoolean));
             }
             msg.lake_scan_node.setSchema_key(getSchemaKey());
 
@@ -1482,7 +1492,7 @@ public class OlapScanNode extends AbstractOlapTableScanNode {
             if (olapTable.getPartitionInfo().getReplicationNum(partition.getParentId()) < backendSize) {
                 return false;
             }
-            long visibleVersion = partition.getVisibleVersion();
+            long visibleVersion = olapTable.getVisibleVersionForQuery(partition);
             MaterializedIndex materializedIndex = partition.getQueryableIndex(selectedIndexMetaId);
             for (Long id : entry.getValue()) {
                 LocalTablet tablet = (LocalTablet) materializedIndex.getTablet(id);

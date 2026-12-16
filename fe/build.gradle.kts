@@ -52,6 +52,7 @@ subprojects {
         set("dlf-metastore-client.version", "0.2.14")
         set("dnsjava.version", "3.6.3")
         set("fastutil.version", "8.5.15")
+        set("fluss.version", "1.0.0")
         set("gcs.connector.version", "hadoop3-2.2.26")
         set("grpc.version", "1.76.0")
         set("hadoop.version", "3.4.3")
@@ -63,7 +64,8 @@ subprojects {
         set("hudi.version", "1.0.2")
         set("iceberg.version", "1.12.0")
         set("io.netty.version", "4.1.137.Final")
-        set("jackson.version", "2.21.7")
+        set("netty-tcnative.version", "2.0.84.Final")
+        set("jackson.version", "2.21.8")
         set("jackson-annotations.version", "2.21")
         set("jetty.version", "9.4.58.v20250814")
         set("jprotobuf-starrocks.version", "1.0.0")
@@ -71,20 +73,21 @@ subprojects {
         set("kafka-clients.version", "3.9.1")
         set("kudu.version", "1.17.1")
         set("log4j.version", "2.19.0")
-        set("luben.zstd.jni.version", "1.5.7-15")
+        set("luben.zstd.jni.version", "1.6.0-1")
         set("nimbusds.version", "9.37.2")
         set("odps.version", "0.48.7-public")
         set("paimon.version", "2.0.0")
         set("parquet.version", "1.18.1")
         set("ranger.version", "2.9.0")
-        set("zookeeper.version", "3.9.6")
+        set("zookeeper.version", "3.9.7")
         set("orc.version", "1.9.1")
         set("protobuf-java.version", "3.25.9")
         set("puppycrawl.version", "10.21.1")
         set("spark.version", "3.5.7")
-        set("staros.version", "4.3-rc2")
+        set("staros.version", "4.3-rc3")
         set("thrift.version", "0.24.0")
         set("tomcat.version", "8.5.70")
+        set("unboundid.ldapsdk.version", "7.0.5")
         set("lz4-java.version", "1.11.4")
         // var sync end
     }
@@ -132,6 +135,7 @@ subprojects {
             implementation("com.microsoft.sqlserver:mssql-jdbc:12.4.2.jre11")
             implementation("com.mockrunner:mockrunner-jdbc:1.0.1")
             implementation("com.nimbusds:nimbus-jose-jwt:${project.ext["nimbusds.version"]}")
+            implementation("com.ning:compress-lzf:1.2.0")
             implementation("com.opencsv:opencsv:5.7.1")
             implementation("com.oracle.database.jdbc:ojdbc10:19.18.0.0")
             implementation("com.oracle.database.nls:orai18n:19.18.0.0")
@@ -146,6 +150,7 @@ subprojects {
             // tencentcloud-sdk below 3.1.1471 drags in EOL okhttp 2.7.5 (via hadoop-cos)
             implementation("com.tencentcloudapi:tencentcloud-sdk-java-common:3.1.1471")
             implementation("com.tencentcloudapi:tencentcloud-sdk-java-kms:3.1.1471")
+            implementation("com.unboundid:unboundid-ldapsdk:${project.ext["unboundid.ldapsdk.version"]}")
             implementation("com.starrocks:fe-testing:${project.version}")
             implementation("com.starrocks:hive-udf:${project.version}")
             implementation("com.starrocks:jprotobuf-rpc-core:1.0.0")
@@ -172,6 +177,9 @@ subprojects {
             implementation("io.delta:delta-kernel-defaults:${project.ext["delta-kernel.version"]}")
             implementation("io.netty:netty-all:${project.ext["io.netty.version"]}")
             implementation("io.netty:netty-handler:${project.ext["io.netty.version"]}")
+            // A Gradle constraint covers every classifier jar of netty-tcnative-boringssl-static
+            implementation("io.netty:netty-tcnative-boringssl-static:${project.ext["netty-tcnative.version"]}")
+            implementation("io.netty:netty-tcnative-classes:${project.ext["netty-tcnative.version"]}")
             implementation("io.trino.hive:hive-apache:${project.ext["hive-apache.version"]}")
             implementation("it.unimi.dsi:fastutil:${project.ext["fastutil.version"]}")
             implementation("javax.annotation:javax.annotation-api:1.3.2")
@@ -190,6 +198,12 @@ subprojects {
             // 3.18.0 fixes CVE-2025-48924
             implementation("org.apache.commons:commons-lang3:3.18.0")
             implementation("org.apache.commons:commons-pool2:2.3")
+            // Required by fluss-flink-common, which declares flink-core with provided scope.
+            implementation("org.apache.flink:flink-core:1.20.1")
+            implementation("org.apache.fluss:fluss-client:${project.ext["fluss.version"]}")
+            implementation("org.apache.fluss:fluss-common:${project.ext["fluss.version"]}")
+            implementation("org.apache.fluss:fluss-flink-common:${project.ext["fluss.version"]}")
+            implementation("org.apache.fluss:fluss-lake-paimon:${project.ext["fluss.version"]}")
             implementation("org.apache.groovy:groovy-groovysh:4.0.9")
             implementation("org.apache.hadoop:hadoop-aliyun:${project.ext["hadoop.version"]}")
             implementation("org.apache.hadoop:hadoop-aws:${project.ext["hadoop.version"]}")
@@ -215,6 +229,7 @@ subprojects {
             implementation("org.apache.iceberg:iceberg-common:${project.ext["iceberg.version"]}")
             implementation("org.apache.iceberg:iceberg-core:${project.ext["iceberg.version"]}")
             implementation("org.apache.iceberg:iceberg-hive-metastore:${project.ext["iceberg.version"]}")
+            implementation("org.apache.iceberg:iceberg-parquet:${project.ext["iceberg.version"]}")
             implementation("org.apache.ivy:ivy:2.5.2")
             implementation("org.apache.kafka:kafka-clients:${project.ext["kafka-clients.version"]}")
             implementation("org.apache.kudu:kudu-client:${project.ext["kudu.version"]}")
@@ -261,7 +276,7 @@ subprojects {
             implementation("org.junit.jupiter:junit-jupiter:${project.ext["junit.version"]}")
             implementation("org.mariadb.jdbc:mariadb-java-client:3.3.2")
             implementation("org.owasp.encoder:encoder:1.3.1")
-            implementation("org.postgresql:postgresql:42.7.12")
+            implementation("org.postgresql:postgresql:42.7.15")
             implementation("org.roaringbitmap:RoaringBitmap:0.8.13")
             implementation("org.scala-lang:scala-library:2.12.10")
             implementation("org.slf4j:slf4j-api:1.7.30")
@@ -317,6 +332,15 @@ subprojects {
             substitute(module("org.lz4:lz4-pure-java")).using(module("at.yawk.lz4:lz4-java:${project.ext["lz4-java.version"]}"))
                 .because("Replace org.lz4:lz4-pure-java with at.yawk.lz4:lz4-java")
         }
+
+        // Maven's <dependencyManagement> pins a version for every transitive; Gradle's
+        // constraints only state a preference and lose to any higher transitive request. The
+        // log4j coordinates the root pom manages must therefore be forced, or delta-storage ->
+        // unitycatalog-client (log4j-api 2.25.3) and spark (log4j-core 2.20.0) drag api and core
+        // apart and every test dies inside LogManager.getLogger with
+        // "NoSuchMethodError: ServiceLoaderUtil.loadServices".
+        listOf("log4j-api", "log4j-core", "log4j-slf4j-impl", "log4j-layout-template-json", "log4j-1.2-api")
+            .forEach { resolutionStrategy.force("org.apache.logging.log4j:$it:${project.ext["log4j.version"]}") }
     }
 
     tasks.withType<JavaCompile> {

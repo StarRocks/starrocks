@@ -99,6 +99,9 @@ struct CompactionTaskStats {
     int64_t column_iterator_init_ns = 0;
     int64_t io_count_local_disk = 0;
     int64_t io_count_remote = 0;
+    int64_t remote_prefetch_ranges = 0;
+    int64_t remote_prefetch_blocks = 0;
+    int64_t remote_prefetch_rejected_blocks = 0;
     int64_t in_queue_time_sec = 0;
     int64_t input_rowset_count = 0;
     int64_t input_row_count = 0;
@@ -185,6 +188,9 @@ struct CompactionTaskContext : public butil::LinkNode<CompactionTaskContext> {
     // CompactionPolicy::runs_as_unshare.
     bool is_unshare;
     bool allow_base_compaction = true;
+    // The table's enable_tablet_write_log property from CompactRequest: the task records its compaction in
+    // be_tablet_write_log even when config::enable_tablet_write_log is off.
+    bool enable_tablet_write_log = false;
     bool is_base_compaction = false;
     std::atomic<int64_t> start_time{0};
     std::atomic<int64_t> finish_time{0};

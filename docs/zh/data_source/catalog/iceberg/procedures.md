@@ -41,6 +41,8 @@ EXECUTE rollback_to_snapshot(98765);
 
 ### 回滚到时间点
 
+该 Procedure 自 v4.2.1 起支持。
+
 将表回滚到指定时间点之前提交的最新快照。时间点按当前会话的时区解析。
 
 #### `rollback_to_timestamp` 语法
@@ -64,6 +66,8 @@ EXECUTE rollback_to_timestamp('2025-01-01 00:00:00');
 ```
 
 ### 设置当前快照
+
+该 Procedure 自 v4.2.1 起支持。
 
 将表的当前快照设置为指定的快照 ID。与 `rollback_to_snapshot` 不同，该快照不需要是当前快照的祖先，因此可以用于将表重新前移到已被回滚掉的快照。
 
@@ -189,6 +193,7 @@ EXECUTE rewrite_data_files
 - 单位：-
 - 类型：Double
 - 默认值：0.3
+- 引入版本：v4.2.1
 
 ###### `delete_file_threshold`
 
@@ -196,6 +201,7 @@ EXECUTE rewrite_data_files
 - 单位：-
 - 类型：Int
 - 默认值：无限制
+- 引入版本：v4.2.1
 
 ##### `WHERE` clause
 

@@ -19,6 +19,7 @@ import com.google.common.collect.Lists;
 import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.planner.TupleId;
+import com.starrocks.sql.Explain;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.ast.expression.CastExpr;
@@ -62,6 +63,62 @@ public class ExpressionTest extends PlanTestBase {
         Assertions.assertTrue(planFragment.contains("  |  common expressions:\n"
                 + "  |  <slot 7> : 1: v1 + 2: v2\n"
                 + "  |  <slot 8> : 7: add + 3: v3\n"));
+    }
+
+    // Different select-list items that translate to equal scalar operators share one output column
+    // (QueryTransformer.getOrCreateColumnRefOperator). Repeats of one Expr are already merged by ExpressionMapping,
+    // so they do not test it.
+    @Test
+    public void testIntegerToBooleanCastIsKept() throws Exception {
+        // x -> boolean maps every non-zero value to 1, so the boolean cast must not be removed (RB-1115, RB-1524)
+        String plan = getFragmentPlan("select v1 from t0 where cast(v2 as boolean) = 1");
+        assertContains(plan, "CAST(CAST(2: v2 AS BOOLEAN) AS TINYINT) = 1");
+
+        plan = getFragmentPlan("select cast(cast(v2 as boolean) as int) from t0");
+        assertContains(plan, "CAST(CAST(2: v2 AS BOOLEAN) AS INT)");
+
+        plan = getFragmentPlan("select cast(cast(2 as boolean) as int), cast(cast(-128 as boolean) as int)");
+        assertContains(plan, "CAST(CAST(2 AS BOOLEAN) AS INT)");
+        assertContains(plan, "CAST(CAST(-128 AS BOOLEAN) AS INT)");
+    }
+
+    @Test
+    public void testEqualSelectExpressionsShareOneColumn() throws Exception {
+        // project(): one pattern is a CHAR(4) constant, the other a VARCHAR one; they are equal through matchesType()
+        assertContains(getFragmentPlan("select t1a like cast('abc%' as char(4)), t1a like 'abc%' from test_all_type"),
+                "OUTPUT EXPRS:11: expr | 11: expr");
+        // project(): AND is compared without regard to grouping
+        assertContains(getFragmentPlan("select (v1 > 1 and v2 > 2) and v3 > 3, v1 > 1 and (v2 > 2 and v3 > 3) from t0"),
+                "OUTPUT EXPRS:4: expr | 4: expr");
+        // projectForOrder(), without and with aggregation
+        assertContains(getFragmentPlan("select t1a like cast('abc%' as char(4)), t1a like 'abc%' from test_all_type " +
+                "order by t1b"), "OUTPUT EXPRS:11: expr | 11: expr");
+        assertContains(getFragmentPlan("select (v1 > 1 and v2 > 2) and v3 > 3, v1 > 1 and (v2 > 2 and v3 > 3) from t0 " +
+                "order by v1"), "OUTPUT EXPRS:4: expr | 4: expr");
+        assertContains(getFragmentPlan("select (sum(v1) > 1 and v2 > 2) and v2 < 9, sum(v1) > 1 and (v2 > 2 and v2 < 9) " +
+                "from t0 group by v2 order by v2"), "OUTPUT EXPRS:5: expr | 5: expr");
+    }
+
+    // A CHAR constant equals a VARCHAR one with the same value, so rules that keep constants in hash sets and maps
+    // treat the two alike: each query plans like its twin with only VARCHAR constants.
+    @Test
+    public void testCharConstantsPlanLikeEqualVarcharConstants() throws Exception {
+        String[][] twins = {
+                // InvertedCaseWhen: the CHAR branch also yields 'a'
+                {"select * from test_all_type where case when t1d = 1 then 'a' when t1d = 2 then cast('a' as char(1)) " +
+                        "else 'b' end = 'a'",
+                        "select * from test_all_type where case when t1d = 1 then 'a' when t1d = 2 then 'a' else 'b' end = 'a'"},
+                // InvertedCaseWhen: the second WHEN repeats the first, so it never matches
+                {"select * from test_all_type where case t1a when 'a' then 1 when cast('a' as char(1)) then 2 " +
+                        "else 3 end = 2",
+                        "select * from test_all_type where case t1a when 'a' then 1 when 'a' then 2 else 3 end = 2"},
+                // RangeExtractor: the two value sets intersect in 'a'
+                {"select * from test_all_type where t1a = 'a' and t1a in (cast('a' as char(1)), 'b')",
+                        "select * from test_all_type where t1a = 'a' and t1a in ('a', 'b')"},
+        };
+        for (String[] twin : twins) {
+            Assertions.assertEquals(getFragmentPlan(twin[1]), getFragmentPlan(twin[0]), twin[0]);
+        }
     }
 
     @Test
@@ -1147,6 +1204,20 @@ public class ExpressionTest extends PlanTestBase {
                 planFragment.contains("PREDICATES: 1: v1 <= 2, 2: v2 IS NOT NULL, NOT (if(3: v3 > 2, FALSE, TRUE))"));
     }
 
+    /** <=> has no opposite operator, so inside a negated AND/OR it must stay as NOT (a <=> b). */
+    @Test
+    public void testNotOverNullSafeEqualInCompound() throws Exception {
+        String plan = getFragmentPlan("select v1 from t0 where not (v1 <=> 1 and v2 = 2)");
+        assertContains(plan, "PREDICATES: (NOT (1: v1 <=> 1)) OR (2: v2 != 2)");
+
+        plan = getFragmentPlan("select v1 from t0 where not (v1 <=> v2 or v3 > 2)");
+        assertContains(plan, "NOT (1: v1 <=> 2: v2), 3: v3 <= 2");
+
+        plan = getFragmentPlan("select v1, count(*) from t0 group by v1 having not (v1 <=> 1 or count(*) = 2)");
+        assertContains(plan, "NOT (1: v1 <=> 1)");
+        assertContains(plan, "4: count != 2");
+    }
+
     @Test
     public void testCaseWhenType2() throws Exception {
         String sql =
@@ -2203,5 +2274,67 @@ public class ExpressionTest extends PlanTestBase {
             starRocksAssert.dropTable("rc_t");
             starRocksAssert.dropTable("rc_t2");
         }
+    }
+
+    @Test
+    public void testFoldVarbinaryComparison() throws Exception {
+        // Comparisons of two VARBINARY constants folded as if the left side were smaller
+        String plan = getFragmentPlan("select X'01' = X'01', X'01' != X'01', X'01' < X'01', X'02' > X'01', " +
+                "X'01' <=> X'01', X'01' in (X'01'), cast('a' as varbinary) = cast('a' as varbinary)");
+        assertContains(plan, "<slot 2> : TRUE", "<slot 3> : FALSE", "<slot 4> : FALSE", "<slot 5> : TRUE",
+                "<slot 6> : TRUE", "<slot 7> : TRUE", "<slot 8> : TRUE");
+        // folded to TRUE: the same plan as WHERE 1 = 1, not an EMPTYSET
+        plan = getFragmentPlan("select count(*) from t0 where X'01' = X'01'");
+        assertNotContains(plan, "EMPTYSET");
+        Assertions.assertEquals(getFragmentPlan("select count(*) from t0 where 1 = 1"), plan);
+    }
+
+    private static final String VB_EQ_TABLE = "create table vb_eq_t (k int, c1 int, c2 int, c3 int, vb varbinary) " +
+            "duplicate key(k) distributed by hash(k) buckets 1 properties('replication_num'='1')";
+
+    private static String scanPredicates(String plan) {
+        return plan.lines().map(String::trim).filter(line -> line.startsWith("PREDICATES:")).findFirst().orElse("");
+    }
+
+    @Test
+    public void testGroupByVarbinaryExpressionReusedInSelect() {
+        starRocksAssert.withTable(VB_EQ_TABLE, () -> {
+            // The X'AB' in SELECT and the one in GROUP BY are separate literals. With four grouping keys the
+            // expression mapping is large enough to be looked up by hash.
+            assertContains(getFragmentPlan("select vb = X'AB', count(*) from vb_eq_t group by vb = X'AB'"),
+                    "AGGREGATE");
+            assertContains(getFragmentPlan(
+                    "select vb = X'AB', count(*) from vb_eq_t group by vb = X'AB', c1, c2, c3"), "AGGREGATE");
+        });
+    }
+
+    @Test
+    public void testVarbinaryEqualityAndInListKeepMatchingRows() {
+        starRocksAssert.withTable(VB_EQ_TABLE, () -> {
+            // Intersecting the equality with the IN list must keep X'AB' instead of turning into a NULL predicate
+            String plan = getFragmentPlan("select * from vb_eq_t where vb = X'AB' and vb in (X'AB', X'CD')");
+            Assertions.assertEquals("PREDICATES: 5: vb = 'AB'", scanPredicates(plan), plan);
+        });
+    }
+
+    @Test
+    public void testDuplicateVarbinaryPredicatesAreMerged() {
+        starRocksAssert.withTable(VB_EQ_TABLE, () -> {
+            String plan = getFragmentPlan("select * from vb_eq_t where vb = X'01' or vb = X'01'");
+            Assertions.assertEquals("PREDICATES: 5: vb = '01'", scanPredicates(plan), plan);
+        });
+    }
+
+    // EXPLAIN LOGICAL groups every nested arithmetic operand, as MySQL does; the outermost operation is not.
+    @Test
+    public void testExplainLogicalKeepsArithmeticGrouping() throws Exception {
+        ExecPlan execPlan = getExecPlan(
+                "select (v1 + 1) * 2, v1 * 2 + 1, v1 - (v2 - v3), v1 - v2 - v3, v1 + (v2 + v3) from t0");
+        String plan = Explain.toString(execPlan.getPhysicalPlan(), execPlan.getOutputColumns());
+        assertContains(plan, "4:expr := (1:v1 + 1) * 2");
+        assertContains(plan, "5:expr := (1:v1 * 2) + 1");
+        assertContains(plan, "6:expr := 1:v1 - (2:v2 - 3:v3)");
+        assertContains(plan, "7:expr := (1:v1 - 2:v2) - 3:v3");
+        assertContains(plan, "8:expr := 1:v1 + (2:v2 + 3:v3)");
     }
 }

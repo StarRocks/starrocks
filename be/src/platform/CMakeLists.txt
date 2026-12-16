@@ -19,6 +19,8 @@ set(EXECUTABLE_OUTPUT_PATH "${BUILD_DIR}/src/platform")
 
 set(PLATFORM_FILES
   aws/aws_sdk_guard.cpp
+  aws/object_storage_fast_retry.cpp
+  aws/object_storage_shared_dns.cpp
   aws/poco_common.cpp
   aws/poco_http_client.cpp
   aws/poco_http_client_factory.cpp
@@ -49,7 +51,8 @@ set(PLATFORM_FILES
   llm/ai_runtime.cpp
   llm/ai_task_dispatcher.cpp
   llm/openai_compatible_provider.cpp
-  llm/dashscope_multimodal_provider.cpp
+  llm/dashscope_provider.cpp
+  object_storage_presigner.cpp
   platform_env.cpp
   platform_metrics.cpp
   path_rw.cpp

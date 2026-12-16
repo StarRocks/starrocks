@@ -19,7 +19,6 @@ import com.google.common.collect.Sets;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
-import com.starrocks.common.ThreadPoolManager;
 import com.starrocks.common.util.DateUtils;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.rpc.ThriftConnectionPool;
@@ -27,7 +26,6 @@ import com.starrocks.rpc.ThriftRPCRequestExecutor;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.statistic.ColumnStatsMeta;
 import com.starrocks.statistic.ExternalBasicStatsMeta;
-import com.starrocks.statistic.StatisticExecutor;
 import com.starrocks.thrift.TStatus;
 import com.starrocks.thrift.TStatusCode;
 import com.starrocks.thrift.TTriggerExternalAnalyzeRequest;
@@ -46,9 +44,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
-import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -57,7 +53,6 @@ public class ConnectorTableTriggerAnalyzeMgr {
     private static final Logger LOG = LogManager.getLogger(ConnectorTableTriggerAnalyzeMgr.class);
 
     private final ConnectorAnalyzeTaskQueue connectorAnalyzeTaskQueue = new ConnectorAnalyzeTaskQueue();
-    private final Map<ConnectorTableColumnKey, Optional<String>> keyToFileForGlobalDict = new ConcurrentHashMap<>();
     private final ScheduledExecutorService dispatchScheduler = Executors.newScheduledThreadPool(1);
     private final AtomicBoolean isStart = new AtomicBoolean(false);
 
@@ -79,7 +74,7 @@ public class ConnectorTableTriggerAnalyzeMgr {
     }
 
     // Any exception escaping from here would silently cancel the periodic schedule of scheduleAtFixedRate,
-    // which stops both query triggered analyze and global dict update until FE restarts.
+    // which stops query triggered analyze until FE restarts.
     @VisibleForTesting
     void schedulePendingTask() {
         try {
@@ -91,29 +86,6 @@ public class ConnectorTableTriggerAnalyzeMgr {
             }
         } catch (Throwable e) {
             LOG.warn("[ExternalStats] schedule pending task failed", e);
-        }
-
-        try {
-            scheduleDictUpdate();
-        } catch (Throwable e) {
-            LOG.warn("[ExternalStats] schedule dict update failed", e);
-        }
-    }
-
-    private void scheduleDictUpdate() {
-        for (Map.Entry<ConnectorTableColumnKey, Optional<String>> entry : keyToFileForGlobalDict.entrySet()) {
-            Optional<String> value = keyToFileForGlobalDict.remove(entry.getKey());
-            String tableUUID = entry.getKey().tableUUID;
-            String columnName = entry.getKey().column;
-            Runnable task = () -> {
-                StatisticExecutor.updateDictSync(tableUUID, columnName, value);
-            };
-            try {
-                ThreadPoolManager.getStatsCacheThreadPoolForLake().submit(task);
-            } catch (RejectedExecutionException e) {
-                keyToFileForGlobalDict.put(entry.getKey(), value);
-                break;
-            }
         }
     }
 
@@ -307,13 +279,5 @@ public class ConnectorTableTriggerAnalyzeMgr {
     @VisibleForTesting
     public ConnectorAnalyzeTaskQueue getConnectorAnalyzeTaskQueue() {
         return connectorAnalyzeTaskQueue;
-    }
-
-    public void addDictUpdateTask(ConnectorTableColumnKey key, Optional<String> fileName) {
-        // the subsequent file will invalid previous ones
-        Optional<String> old = keyToFileForGlobalDict.get(key);
-        if (old == null || old.isPresent()) {
-            keyToFileForGlobalDict.put(key, fileName);
-        }
     }
 }

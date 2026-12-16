@@ -435,6 +435,31 @@ Status OlapChunkSource::_init_reader_params(const std::vector<std::unique_ptr<Ol
 
 Status OlapChunkSource::_init_scanner_columns(std::vector<uint32_t>& scanner_columns,
                                               std::vector<uint32_t>& reader_columns) {
+    // The ANN distance slot is filled in after the storage read, so it cannot carry rows. An FE that marks every
+    // real column unused when only the distance is output would leave the storage schema empty; keep one real
+    // column then.
+    auto is_synthetic = [this](const SlotDescriptor* slot) {
+        return _use_vector_index && !_refine_distance && slot->id() == _vector_slot_id;
+    };
+    if (std::any_of(_slots->begin(), _slots->end(), is_synthetic)) {
+        int32_t carrier = -1;
+        bool has_real_output = false;
+        for (auto slot : *_slots) {
+            const int32_t index = is_synthetic(slot) ? -1 : _tablet_schema->field_index(slot->col_name());
+            if (index < 0) {
+                continue;
+            }
+            if (!_unused_output_column_ids.count(index)) {
+                has_real_output = true;
+                break;
+            }
+            carrier = carrier < 0 ? index : std::min(carrier, index);
+        }
+        if (!has_real_output && carrier >= 0) {
+            _unused_output_column_ids.erase(carrier);
+        }
+    }
+
     for (auto slot : *_slots) {
         DCHECK(slot->is_materialized());
         int32_t index;
@@ -635,7 +660,7 @@ Status OlapChunkSource::_init_olap_reader(RuntimeState* runtime_state) {
                 LOG(WARNING) << "Failed to preprocess default_expr in olap_chunk_source: "
                              << preprocess_status.to_string();
             }
-            _tablet_schema = TabletSchema::copy(*_tablet->tablet_schema(), columns_desc_copy);
+            ASSIGN_OR_RETURN(_tablet_schema, TabletSchema::copy(*_tablet->tablet_schema(), columns_desc_copy));
         } else {
             _tablet_schema = _tablet->tablet_schema();
         }
@@ -812,6 +837,12 @@ void OlapChunkSource::_update_realtime_counter(Chunk* chunk) {
     _num_rows_read += num_rows;
     _scan_rows_num = stats.raw_rows_read;
     _scan_bytes = stats.bytes_read;
+    // A local tablet reads its pages from local disk: the bytes of the page reads that missed the page cache. There
+    // is no datacache.
+    _scan_audit_counters.mask = ScanAuditCounters::ROWS_AND_BYTES;
+    _scan_audit_counters.physical_rows = stats.raw_rows_read;
+    _scan_audit_counters.logical_rows = stats.raw_rows_read - stats.rows_del_filtered_after_read;
+    _scan_audit_counters.remote_bytes = stats.compressed_bytes_read_request;
     _cpu_time_spent_ns = stats.decompress_ns + stats.vec_cond_ns + stats.del_filter_ns;
 
     const TQueryOptions& query_options = _runtime_state->query_options();

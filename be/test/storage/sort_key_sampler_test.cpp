@@ -29,12 +29,14 @@
 #include "column/schema.h"
 #include "common/config_rowset_fwd.h"
 #include "fs/fs_memory.h"
+#include "gen_cpp/lake_types.pb.h"
 #include "gutil/strings/substitute.h"
 #include "storage/chunk_helper.h"
 #include "storage/rowset/column_reader.h"
 #include "storage/rowset/segment.h"
 #include "storage/rowset/segment_writer.h"
 #include "storage/seek_tuple.h"
+#include "storage/sort_key_bounds.h"
 #include "storage/tablet_schema.h"
 #include "storage/tablet_schema_helper.h"
 #include "storage_primitive/key_coder.h"
@@ -675,8 +677,13 @@ protected:
         auto chunk_schema = ChunkHelper::convert_schema(schema);
         auto chunk = ChunkFactory::new_chunk(chunk_schema, num_rows);
         auto cols = chunk->columns();
+        // Stored padded with NULs to char_len, as the load sink and compaction write CHAR values.
+        std::vector<std::string> padded(values);
+        for (auto& v : padded) {
+            v.resize(char_len, '\0');
+        }
         for (int64_t i = 0; i < num_rows; ++i) {
-            cols[0]->as_mutable_ptr()->append_datum(Datum(Slice(values[i])));
+            cols[0]->as_mutable_ptr()->append_datum(Datum(Slice(padded[i])));
         }
         CHECK(writer->append_chunk(*chunk).ok());
         uint64_t file_size = 0;
@@ -684,19 +691,62 @@ protected:
         uint64_t footer_position = 0;
         CHECK(writer->finalize(&file_size, &index_size, &footer_position).ok());
 
-        // Zero-pad to char_len: in production these bounds come from SegmentWriter's sort_key_min/
-        // sort_key_max, built from an ALREADY-PADDED chunk (ChunkHelper::padding_char_columns,
-        // OlapTableSink::_padding_char_column; SegmentWriter::append_chunk). Padding preserves
-        // lexicographic order so the test would pass either way, but leaving these raw would never
-        // exercise the reason the padding exists.
+        // Unpadded, the form the sampler is handed in production: the segment's sort key bounds are
+        // decoded from its metadata with CHAR values cut at the first NUL.
         _first_written_key_bytes = values.front();
-        _first_written_key_bytes.resize(char_len, '\0');
         _last_written_key_bytes = values.back();
-        _last_written_key_bytes.resize(char_len, '\0');
         _first_written_key.clear();
         _first_written_key.emplace(get_type_info(TYPE_CHAR), Datum(Slice(_first_written_key_bytes)));
         _last_written_key.clear();
         _last_written_key.emplace(get_type_info(TYPE_CHAR), Datum(Slice(_last_written_key_bytes)));
+
+        auto segment_or = Segment::open(_fs, FileInfo{writer->segment_path()}, 0, schema);
+        CHECK(segment_or.ok()) << segment_or.status().to_string();
+        return std::move(segment_or.value());
+    }
+
+    // |num_columns| BIGINT key columns (unique_ids 1..num_columns), all of them in the short key, every one holding i in
+    // row i. Sets _tablet_schema.
+    std::shared_ptr<Segment> write_bigint_key_segment(int num_columns, int64_t num_rows, uint32_t rows_per_block) {
+        std::vector<ColumnPB> columns;
+        for (int id = 1; id <= num_columns; ++id) {
+            ColumnPB column;
+            column.set_unique_id(id);
+            column.set_name(std::to_string(id));
+            column.set_type("BIGINT");
+            column.set_is_key(true);
+            column.set_is_nullable(false);
+            column.set_length(8);
+            column.set_index_length(8);
+            columns.push_back(column);
+        }
+        std::shared_ptr<TabletSchema> schema(TabletSchemaHelper::create_tablet_schema(columns, num_columns));
+        _tablet_schema = schema;
+
+        _fs = std::make_shared<MemoryFileSystem>();
+        const std::string dir = "/sort_key_sampler_test";
+        CHECK(_fs->create_dir(dir).ok());
+        SegmentWriterOptions opts;
+        opts.num_rows_per_block = rows_per_block;
+        std::string filename = strings::Substitute("$0/seg.dat", dir);
+        auto wfile_or = _fs->new_writable_file(filename);
+        CHECK(wfile_or.ok());
+        auto writer = std::make_unique<SegmentWriter>(std::move(wfile_or.value()), /*segment_id=*/0, schema, opts);
+        CHECK(writer->init(true).ok());
+
+        auto chunk_schema = ChunkHelper::convert_schema(schema);
+        auto chunk = ChunkFactory::new_chunk(chunk_schema, num_rows);
+        auto cols = chunk->columns();
+        for (int64_t i = 0; i < num_rows; ++i) {
+            for (auto& col : cols) {
+                col->as_mutable_ptr()->append_datum(Datum(i));
+            }
+        }
+        CHECK(writer->append_chunk(*chunk).ok());
+        uint64_t file_size = 0;
+        uint64_t index_size = 0;
+        uint64_t footer_position = 0;
+        CHECK(writer->finalize(&file_size, &index_size, &footer_position).ok());
 
         auto segment_or = Segment::open(_fs, FileInfo{writer->segment_path()}, 0, schema);
         CHECK(segment_or.ok()) << segment_or.status().to_string();
@@ -874,6 +924,52 @@ TEST_F(SortKeySamplerSegmentTest, path_a_zero_target_yields_no_samples) {
             << "target <= 0 must return before the latency timer even starts";
 }
 
+// Five BIGINT sort key columns, all in the short key: 40 bytes of values, over the stored bound budget, so the stored
+// minimum keeps only the first four columns. The short key index still encodes the whole sort key, but its entry-0 ==
+// minimum check, which guards the index's integrity, rejects the truncated minimum and path A yields no samples. Path
+// B still samples the segment, so truncation only costs this segment the free path.
+TEST_F(SortKeySamplerSegmentTest, TruncatedMinUsesDataPagePath) {
+    constexpr int64_t kNumRows = 8192;
+    auto segment = write_bigint_key_segment(/*num_columns=*/5, kNumRows, /*rows_per_block=*/1024);
+    ASSERT_TRUE(segment->load_index().ok());
+    const Schema schema = ChunkHelper::convert_schema(_tablet_schema);
+    const std::vector<uint32_t> sort_key_idxes{0, 1, 2, 3, 4};
+    ASSERT_TRUE(short_key_index_encodes_full_sort_key(schema, sort_key_idxes, _tablet_schema->num_short_key_columns()));
+
+    VariantTuple true_min;
+    VariantTuple true_max;
+    for (size_t i = 0; i < sort_key_idxes.size(); ++i) {
+        true_min.emplace(get_type_info(TYPE_BIGINT), Datum(int64_t{0}));
+        true_max.emplace(get_type_info(TYPE_BIGINT), Datum(kNumRows - 1));
+    }
+    SegmentMetadataPB meta;
+    set_segment_sort_key_bounds(true_min, true_max, &meta);
+    VariantTuple stored_min;
+    VariantTuple stored_max;
+    SortKeyBoundsExactness exactness;
+    ASSERT_OK(decode_segment_sort_key_bounds(meta, &stored_min, &stored_max, &exactness));
+    ASSERT_TRUE(exactness.min_truncated);
+    ASSERT_EQ(4u, stored_min.size());
+
+    // The index itself is usable: given the true minimum, path A samples it.
+    ASSIGN_OR_ABORT(auto with_true_min, sample_sort_key_from_short_key_index(*segment, schema, sort_key_idxes, true_min,
+                                                                             stored_max, kNumRows, /*target=*/3));
+    EXPECT_FALSE(with_true_min.samples.empty());
+
+    ASSIGN_OR_ABORT(auto from_index, sample_sort_key_from_short_key_index(*segment, schema, sort_key_idxes, stored_min,
+                                                                          stored_max, kNumRows, /*target=*/3));
+    EXPECT_TRUE(from_index.samples.empty()) << "entry 0 must equal the stored minimum in full";
+
+    ASSIGN_OR_ABORT(auto from_data,
+                    sample_sort_key_from_segment_data(*segment, _tablet_schema, sort_key_idxes, kNumRows, stored_min,
+                                                      stored_max, /*target=*/3, /*fill_data_cache=*/false));
+    ASSERT_FALSE(from_data.samples.empty());
+    for (const auto& sample : from_data.samples) {
+        EXPECT_LE(stored_min.compare(sample), 0);
+        EXPECT_LT(sample.compare(stored_max), 0);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Path B: sampling from segment data pages at a uniform row stride, used when the short key index
 // does not encode the whole sort key (e.g. a VARCHAR/CHAR column is part of it).
@@ -918,23 +1014,25 @@ TEST_F(SortKeySamplerSegmentTest, path_b_handles_a_nullable_sort_key_column) {
     }
 }
 
-// A CHAR sort key must be zero-padded to the schema width after reading, or its encoded order
-// disagrees with sort_key_min/max, which came from an already-padded writer chunk.
+// A CHAR sample keeps the value the plain or dictionary data-page decoder returns: the stored value
+// cut at its first NUL. Segment sort key bounds and tablet range bounds are read back in that same
+// form, so a sample padded to the schema width would sort after the bound it equals and could become
+// a split boundary that collapses once it is read back.
 //
 // min_key/max_key come from the FIRST and LAST ROW THE FIXTURE ACTUALLY WROTE, never from index
 // arithmetic: CHAR compares lexicographically (KeyCoderTraits<TYPE_CHAR> appends raw bytes), so
-// over "0".."499" the maximum is "99", not "499". Passing a
-// numerically-derived max would make later samples fail the in-bounds check and empty the result --
-// again failing the test for a correct reason.
-TEST_F(SortKeySamplerSegmentTest, path_b_pads_char_columns_to_schema_width) {
+// over "0".."499" the maximum is "99", not "499".
+TEST_F(SortKeySamplerSegmentTest, path_b_returns_char_samples_without_padding) {
     auto segment = write_char_key_segment(/*num_rows=*/500, /*char_len=*/16);
     ASSIGN_OR_ABORT(auto result, sample_sort_key_from_segment_data(*segment, _tablet_schema, {0}, /*num_rows=*/500,
                                                                    _first_written_key, _last_written_key,
                                                                    /*target=*/4, /*fill_data_cache=*/false));
-    ASSERT_FALSE(result.samples.empty());
-    for (const auto& s : result.samples) {
-        ASSERT_EQ(1u, s.size());
-        EXPECT_EQ(16u, s[0].value().get_slice().size) << "CHAR sample was not padded to schema width";
+    // Ordinals 100, 200, 300 and 400 of "0".."499" in lexicographic order.
+    const std::vector<std::string> expected{"189", "279", "369", "459"};
+    ASSERT_EQ(expected.size(), result.samples.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        ASSERT_EQ(1u, result.samples[i].size());
+        EXPECT_EQ(expected[i], result.samples[i][0].value().get_slice().to_string()) << "sample " << i;
     }
 }
 

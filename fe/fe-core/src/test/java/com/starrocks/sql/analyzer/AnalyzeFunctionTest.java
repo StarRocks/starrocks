@@ -24,6 +24,7 @@ import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.type.ArrayType;
+import com.starrocks.type.GeoType;
 import com.starrocks.type.GeoTypeDescriptor;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.ScalarType;
@@ -43,10 +44,7 @@ import static com.starrocks.sql.analyzer.AnalyzeTestUtil.analyzeWithoutTestView;
 import static com.starrocks.sql.analyzer.AnalyzeTestUtil.getConnectContext;
 
 public class AnalyzeFunctionTest {
-    private static final ScalarType CRS84_GEOGRAPHY = ScalarType.createGeoType(PrimitiveType.GEOGRAPHY,
-            new GeoTypeDescriptor(GeoTypeDescriptor.LogicalType.GEOGRAPHY,
-                    GeoTypeDescriptor.CoordinateSystem.SPHERICAL, GeoTypeDescriptor.EdgeAlgorithm.SPHERICAL,
-                    "OGC:CRS84", 4326));
+    private static final ScalarType CRS84_GEOGRAPHY = GeoType.createGeographyType("OGC:CRS84");
 
     @BeforeAll
     public static void beforeClass() throws Exception {
@@ -116,7 +114,7 @@ public class AnalyzeFunctionTest {
     @Test
     public void testScalarGeoOperations() {
         for (String constructor : List.of("ST_GeogFromText(%s)", "ST_GeomFromText(%s, 'EPSG:3857')")) {
-            String type = constructor.contains("Geog") ? "GEOGRAPHY" : "GEOMETRY";
+            String type = constructor.contains("Geog") ? "GEOGRAPHY" : "GEOMETRY('EPSG:3857')";
             for (String wkt : List.of("'POINT (1 2)'", "'POINT EMPTY'", "NULL", "if(v1 IS NULL, NULL, 'POINT (1 2)')")) {
                 String source = " from (select " + String.format(constructor, wkt) + " g, v1 id from t0) t";
                 for (String operator : List.of("=", "<=>", "<", "!=", ">", "<=", ">=")) {
@@ -587,7 +585,7 @@ public class AnalyzeFunctionTest {
         ScalarType type = (ScalarType) call.getType();
         Assertions.assertEquals(PrimitiveType.GEOGRAPHY, type.getPrimitiveType());
         Assertions.assertEquals(new GeoTypeDescriptor(GeoTypeDescriptor.LogicalType.GEOGRAPHY,
-                GeoTypeDescriptor.CoordinateSystem.SPHERICAL, GeoTypeDescriptor.EdgeAlgorithm.SPHERICAL,
+                GeoTypeDescriptor.EdgeAlgorithm.SPHERICAL,
                 "OGC:CRS84", 4326), type.getGeoDescriptor());
         analyzeFail("select H3_FromGeo(ST_GeomFromText('POINT (0 0)', 'EPSG:4326'), 3)",
                 "No matching function with signature: h3_fromgeo");

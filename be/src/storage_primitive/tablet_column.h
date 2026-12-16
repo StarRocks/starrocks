@@ -23,11 +23,13 @@
 #include <utility>
 #include <vector>
 
+#include "base/status.h"
 #include "base/string/c_string.h"
 #include "column/column_access_path.h"
 #include "gen_cpp/olap_file.pb.h"
 #include "storage_primitive/aggregate_type.h"
 #include "types/agg_state_desc.h"
+#include "types/geo_type_descriptor.h"
 #include "types/logical_type.h"
 
 namespace starrocks {
@@ -48,6 +50,7 @@ class TabletColumn {
     struct ExtraFields {
         std::string default_value;
         std::vector<TabletColumn> sub_columns;
+        std::shared_ptr<const GeoTypeDescriptor> geo_descriptor;
         bool has_default_value = false;
         bool is_virtual_column = false;
     };
@@ -64,7 +67,6 @@ public:
 
     TabletColumn();
     TabletColumn(const ColumnPB& column);
-    TabletColumn(const TColumn& column);
     TabletColumn(StorageAggregateType agg, LogicalType type);
     TabletColumn(StorageAggregateType agg, LogicalType type, bool is_nullable);
     TabletColumn(StorageAggregateType agg, LogicalType type, bool is_nullable, int32_t unique_id, size_t length);
@@ -80,7 +82,7 @@ public:
     void swap(TabletColumn* rhs);
 
     void init_from_pb(const ColumnPB& column);
-    void init_from_thrift(const TColumn& column);
+    Status init_from_thrift(const TColumn& column);
     void to_schema_pb(ColumnPB* column) const;
 
     ColumnUID unique_id() const { return _unique_id; }
@@ -91,6 +93,14 @@ public:
 
     LogicalType type() const { return _type; }
     void set_type(LogicalType type) { _type = type; }
+
+    // Descriptor for scalar GEO columns, persisted in ColumnPB.geo.
+    void set_geo_descriptor(GeoTypeDescriptor descriptor) {
+        _get_or_alloc_extra_fields()->geo_descriptor = std::make_shared<const GeoTypeDescriptor>(std::move(descriptor));
+    }
+    const GeoTypeDescriptor* geo_descriptor() const {
+        return _extra_fields ? _extra_fields->geo_descriptor.get() : nullptr;
+    }
 
     bool is_key() const { return _check_flag(kIsKeyShift); }
     void set_is_key(bool value) { _set_flag(kIsKeyShift, value); }

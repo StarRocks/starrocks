@@ -13,6 +13,8 @@ import Experimental from '../../../_assets/commonMarkdown/_experimental.mdx'
 
 Constructs a temporary FILE using the same fields, types, and validation rules as [to_file](to_file.md). Only rows with invalid field values become NULL; other rows are unaffected.
 
+This function is supported from v4.2.1 onwards.
+
 ## Syntax
 
 ```sql

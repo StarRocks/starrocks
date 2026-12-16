@@ -305,6 +305,9 @@ public class TableProperty implements Writable, GsonPostProcessable {
 
     private boolean enableLoadProfile = false;
 
+    // Not serialized: rebuilt from the raw map, see gsonPostProcess().
+    private boolean enableTabletWriteLog = false;
+
     // Per-table override for OlapTableSink.getOpenPartitions().
     // INVALID (default) means use the partition-type aware default plus global Config fallback.
     // 0 opens all partitions; positive N opens the latest N partitions.
@@ -355,9 +358,9 @@ public class TableProperty implements Writable, GsonPostProcessable {
 
     // Maximum number of parallel compaction subtasks per tablet
     // 0 means disable parallel compaction, positive value enables it
-    // Default: 3
+    // Default: 5, the same as Config.lake_compaction_max_parallel_default
     @SerializedName(value = "lakeCompactionMaxParallel")
-    private int lakeCompactionMaxParallel = 3;
+    private int lakeCompactionMaxParallel = 5;
 
     @SerializedName(value = "enableStatisticCollectOnFirstLoad")
     private boolean enableStatisticCollectOnFirstLoad = true;
@@ -450,6 +453,7 @@ public class TableProperty implements Writable, GsonPostProcessable {
         this.enableStatisticCollectOnFirstLoad = other.enableStatisticCollectOnFirstLoad;
         this.enableStatisticCollectOnFirstLoadSet = other.enableStatisticCollectOnFirstLoadSet;
         this.enableStatisticAutoCollect = other.enableStatisticAutoCollect;
+        this.enableTabletWriteLog = other.enableTabletWriteLog;
         this.tableQueryTimeout = other.tableQueryTimeout;
         this.cloudNativeFastSchemaEvolutionV2 = other.cloudNativeFastSchemaEvolutionV2;
     }
@@ -544,6 +548,7 @@ public class TableProperty implements Writable, GsonPostProcessable {
                 buildDataCacheEnable();
                 buildLoadInitialOpenPartitionNumber();
                 buildTabletReshardTargetSize();
+                buildEnableTabletWriteLog();
                 break;
             case OperationType.OP_MODIFY_TABLE_CONSTRAINT_PROPERTY:
                 buildConstraint();
@@ -604,31 +609,43 @@ public class TableProperty implements Writable, GsonPostProcessable {
             // runs on every image load (gsonPostProcess), so the factors would be lost on the next
             // checkpoint. On a malformed value, warn and keep defaults instead of failing the image
             // load, matching buildLakeCompactionMaxParallel().
+            //
+            // Read the factors whatever flat_json.enable says. Disabling flat JSON keeps the factors in
+            // the properties map (FlatJsonConfig.toProperties() omits them while disabled and
+            // modifyTableProperties() only putAll()s, so the earlier keys survive), and re-enabling
+            // restores them from the in-memory config. Skipping the read here reset that config to the
+            // Config defaults on every reload, and the next re-enable persisted those defaults over the
+            // user's values -- the same two ALTERs produced a different table depending on whether an FE
+            // restart or a failover happened in between.
             try {
                 double flatJsonNullFactor = Config.flat_json_null_factor;
                 double flatJsonSparsityFactory = Config.flat_json_sparsity_factory;
                 int flatJsonColumnMax = Config.flat_json_column_max;
-                if (enableFlatJson) {
-                    if (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR)) {
-                        flatJsonNullFactor = Double.parseDouble(
-                                properties.get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR));
-                    }
-                    if (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR)) {
-                        flatJsonSparsityFactory = Double.parseDouble(
-                                properties.get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR));
-                    }
-                    if (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX)) {
-                        flatJsonColumnMax = Integer.parseInt(
-                                properties.get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX));
-                    }
+                // Guard on the value, not on containsKey(): gson turns a JSON null into a present key
+                // with a null value, and Double.parseDouble(null) throws NullPointerException rather
+                // than NumberFormatException. That is also what buildLakeCompactionMaxParallel() does.
+                String nullFactor = properties.get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR);
+                if (nullFactor != null) {
+                    flatJsonNullFactor = Double.parseDouble(nullFactor);
+                }
+                String sparsityFactor = properties.get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR);
+                if (sparsityFactor != null) {
+                    flatJsonSparsityFactory = Double.parseDouble(sparsityFactor);
+                }
+                String columnMax = properties.get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX);
+                if (columnMax != null) {
+                    flatJsonColumnMax = Integer.parseInt(columnMax);
                 }
                 flatJsonConfig = new FlatJsonConfig(enableFlatJson, flatJsonNullFactor,
                         flatJsonSparsityFactory, flatJsonColumnMax);
-                if (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_VERSION)) {
-                    flatJsonConfig.setVersion(Long.parseLong(properties.get(
-                            PropertyAnalyzer.PROPERTIES_FLAT_JSON_VERSION)));
+                String version = properties.get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_VERSION);
+                if (version != null) {
+                    flatJsonConfig.setVersion(Long.parseLong(version));
                 }
-            } catch (NumberFormatException e) {
+                // Catch RuntimeException, not just NumberFormatException: nothing this block computes
+                // is worth failing an image load over, and the only calls it makes are the parses above
+                // and a field-assigning constructor, so widening cannot swallow a bug from elsewhere.
+            } catch (RuntimeException e) {
                 LOG.warn("Invalid flat_json property value, using defaults: {}", e.getMessage());
                 flatJsonConfig = new FlatJsonConfig(enableFlatJson, Config.flat_json_null_factor,
                         Config.flat_json_sparsity_factory, Config.flat_json_column_max);
@@ -1332,6 +1349,10 @@ public class TableProperty implements Writable, GsonPostProcessable {
         return enableStatisticAutoCollect;
     }
 
+    public boolean enableTabletWriteLog() {
+        return enableTabletWriteLog;
+    }
+
     public boolean isSetEnableStatisticCollectOnFirstLoad() {
         // Older versions persisted "false" only when the user explicitly disabled this table property,
         // but also wrote the default "true" on table creation. Preserve explicit false while avoiding
@@ -1497,6 +1518,12 @@ public class TableProperty implements Writable, GsonPostProcessable {
         return this;
     }
 
+    public TableProperty buildEnableTabletWriteLog() {
+        enableTabletWriteLog = Boolean.parseBoolean(
+                properties.getOrDefault(PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG, "false"));
+        return this;
+    }
+
     public TableProperty buildEnableStatisticAutoCollect() {
         enableStatisticAutoCollect = Boolean.parseBoolean(
                 properties.getOrDefault(PropertyAnalyzer.PROPERTIES_ENABLE_STATISTIC_AUTO_COLLECT, "true"));
@@ -1593,6 +1620,9 @@ public class TableProperty implements Writable, GsonPostProcessable {
         // map entry but drops unknown fields, so a serialized value would be lost on roll-forward while the map
         // still lists the property. Rebuilding also drops the empty value an older FE stores when it replays a clear.
         buildTabletReshardTargetSize();
+        // Rebuilt from the raw map rather than serialized, for the reason buildEnableStatisticAutoCollect() is: an
+        // older FE that checkpoints after a rollback keeps the map entry but drops unknown fields.
+        buildEnableTabletWriteLog();
         // NOTE: new properties should not be built here, just add SerializedName to the field.
     }
 }

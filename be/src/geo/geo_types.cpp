@@ -400,8 +400,13 @@ static bool has_valid_loop_vertices(const std::vector<S2Point>& points) {
 
 static bool has_no_crossings_direct(const std::vector<S2Point>& points) {
     const size_t n = points.size();
-    // FindCrossingError for one chain rejects interior crossings and repeated end vertices.
+    // Brute-force equivalent of s2shapeutil::FindSelfIntersection on one closed chain. For every
+    // non-adjacent edge pair (a, b), FindCrossingError in S2 v0.9.0
+    // (s2shapeutil_visit_crossing_edge_pairs.cc) reports an error on exactly two conditions:
+    //   1. is_interior: CrossingSign(a, b) > 0, a proper crossing of the two edges;
+    //   2. a.v1() == b.v1(): two edges share an end vertex, i.e. the ring repeats a vertex.
     // Adjacent edges share an endpoint, so their CrossingSign is zero; their ends differ.
+    // The first edge skips the last one because they are adjacent through the closing vertex.
     for (size_t i = 0; i + 2 < n; ++i) {
         S2EdgeCrosser crosser(&points[i], &points[i + 1], &points[i + 2]);
         const size_t end = i == 0 ? n - 1 : n;
@@ -423,8 +428,12 @@ bool GeoPolygon::is_valid_ring(const GeoCoordinateList& coordinates) {
 }
 
 bool GeoPolygon::is_valid_ring_direct(const GeoCoordinateList& coordinates) {
-    // A paired sweep over 4..512 vertices favored direct checks at every tested size.
-    // Raw size bounds the converted size; retain the old path without converting twice.
+    // Same verdict as is_valid_ring: identical to_s2loop_points preparation and vertex checks,
+    // then the O(V^2) pair scan above instead of building a MutableS2ShapeIndex.
+    // kMaxDirectVertices (512) is conservative: a paired sweep over 4..512 vertices found the
+    // direct scan faster at every tested size, and nothing above that range was measured, so
+    // larger rings keep the indexed path. The raw size bounds the converted size (closing
+    // duplicates only shrink it), so the fallback does not convert twice.
     if (coordinates.list.size() > kMaxDirectVertices + 1) return is_valid_ring(coordinates);
     std::vector<S2Point> points;
     return to_s2loop_points(coordinates, &points) == GEO_PARSE_OK && has_valid_loop_vertices(points) &&

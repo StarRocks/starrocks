@@ -27,6 +27,7 @@
 #include "storage/lake/tablet.h"
 #include "storage/lake/tablet_reshard_helper.h"
 #include "storage/lake/tablet_writer.h"
+#include "storage/rowset/segment.h"
 
 namespace starrocks::lake {
 
@@ -40,6 +41,35 @@ CompactionTask::CompactionTask(VersionedTablet tablet, std::vector<std::shared_p
                                                     RuntimeEnv::GetInstance()->compaction_mem_tracker())),
           _context(context),
           _tablet_schema(std::move(tablet_schema)) {}
+
+int32_t CompactionTask::prefetch_blocks_per_segment() const {
+#ifdef USE_STAROS
+    int64_t blocks = config::lake_compaction_prefetch_window_blocks;
+    if (blocks <= 0 || config::starlet_star_cache_block_size_bytes <= 0) {
+        return 0;
+    }
+    // Leave headroom for the read buffers, merge and writer. Count every physical input
+    // segment, including non-overlapping segments that may be consumed one at a time.
+    const int64_t limit = config::compaction_memory_limit_per_worker;
+    if (limit > 0) {
+        blocks = std::min(blocks, limit / 8 / config::starlet_star_cache_block_size_bytes);
+    }
+    int64_t segments = 0;
+    for (const auto& rowset : _input_rowsets) {
+        segments += rowset->num_segments();
+    }
+    if (blocks <= 0 || segments <= 0) {
+        return 0;
+    }
+    // Keep at least one block ahead per segment: an input of many small segments would otherwise
+    // round its share down to zero and read every block on demand. The budget is then a target: with
+    // more segments than blocks the task requests one block per segment, above the budget and the
+    // memory cap; the remote I/O scheduler's in-flight limit and retain budget bound what it holds.
+    return static_cast<int32_t>(std::max<int64_t>(1, blocks / segments));
+#else
+    return 0;
+#endif
+}
 
 int64_t CompactionTask::stream_buffer_size(int64_t num_streams) {
     const int64_t configured = config::lake_compaction_stream_buffer_size_bytes;
@@ -115,6 +145,20 @@ int32_t CompactionTask::chunk_size_with_held_segments(int64_t held_segments_byte
     return chunk_size_for_resident_segments(retained_segments_bytes);
 }
 
+int64_t CompactionTask::num_rows_for_chunk_size(const Rowset& rowset, const std::vector<SegmentPtr>& segments) {
+    if (!rowset.is_segment_range_mode()) {
+        return rowset.num_rows();
+    }
+    int64_t num_rows = 0;
+    for (const auto& segment : segments) {
+        // A lost segment (experimental_lake_ignore_lost_segment) is a null slot, which adds no footprint either.
+        if (segment != nullptr) {
+            num_rows += segment->num_rows();
+        }
+    }
+    return num_rows;
+}
+
 Status CompactionTask::execute_index_major_compaction(TxnLogPB* txn_log) {
     if (_tablet.get_schema()->keys_type() == KeysType::PRIMARY_KEYS) {
         SCOPED_RAW_TIMER(&_context->stats->pk_sst_merge_ns);
@@ -125,6 +169,8 @@ Status CompactionTask::execute_index_major_compaction(TxnLogPB* txn_log) {
         if (_context->subtask_id >= 0) {
             return Status::OK();
         }
+        // The index sstables are read here and by the merge tasks this starts, on their own pool: as this compaction.
+        ScopedRemoteReadContext remote_read_scope(remote_read_context());
         RETURN_IF_ERROR(_tablet.tablet_manager()->primary_key_mgr()->execute_index_major_compaction(
                 _tablet.metadata(), txn_log, _context->is_unshare));
         if (txn_log->has_op_compaction() && !txn_log->op_compaction().input_sstables().empty()) {

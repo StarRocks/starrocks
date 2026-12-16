@@ -1,5 +1,5 @@
 -- name: test_mv_iceberg_dropped_partition
-function: create_iceberg_catalog("mv_icedrop_${uuid0}", "${iceberg_sql_test_catalog_type}")
+function: create_catalog("mv_icedrop_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 -- result:
 None
 -- !result
@@ -70,3 +70,10 @@ SELECT id, dt, val FROM mv_ice_month ORDER BY dt, id;
 DROP MATERIALIZED VIEW mv_ice_month;
 -- result:
 -- !result
+CLEANUP {
+drop materialized view if exists default_catalog.db_${uuid0}.mv_ice_month;
+drop table if exists mv_icedrop_${uuid0}.ice_drop_db_${uuid0}.fact_i force;
+drop database if exists mv_icedrop_${uuid0}.ice_drop_db_${uuid0};
+set catalog default_catalog;
+drop catalog if exists mv_icedrop_${uuid0};
+} END CLEANUP

@@ -78,6 +78,7 @@ SELECT select_expr[, select_expr ...]
   > - 从 v3.1 开始，同步物化视图支持 SELECT 和聚合函数的复杂表达式，即形如 `select b, sum(a + 1) as sum_a1, min(cast (a as bigint)) as min_a from table group by b` 或 `select abs(b) as col1, a + 1 as col2, cast(a as bigint) as col3 from table` 的查询语句。同步物化视图的复杂表达式有以下限制：
   >   - 每个复杂表达式必须有一个列名，并且基表所有同步物化视图中的不同复杂表达式的别名必须不同。例如，查询语句 `select b, sum(a + 1) as sum_a from table group by b` 和`select b, sum(a) as sum_a from table group by b` 不能同时用于为相同的基表创建同步物化视图，你可以为同一复杂表达式设置多个不同别名。
   >   - 您可以通过执行 `EXPLAIN <sql_statement>` 来查看您的查询是否被使用复杂表达式创建的同步物化视图改写。更多信息请参见[查询分析](../../../best_practices/query_tuning/query_planning.md)。
+  > - 同步物化视图可以在表达式中使用 `GEOGRAPHY` 和 `GEOMETRY` 值，包括嵌套在容器中的值。同步物化视图的每个输出列的类型既不能是 `GEOGRAPHY` 或 `GEOMETRY`，也不能包含这两种类型中的任何一种。例如，可以使用 `length(ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1]))`。
 
 - WHERE （选填）
 
@@ -125,7 +126,7 @@ GROUP BY store_id;
 
 现有的单表、表达式和基表模型限制仍然适用。Range 同步物化视图不支持存算一体集群或主键基表。基表包含 `AUTO_INCREMENT` 列时，视图列不能由该列计算得出，但可以直接选择该列，或在 `WHERE` 子句中按该列过滤。创建时，每个逻辑分区必须恰好对应一个物理分区，支持多个逻辑分区。创建前，请完成所有 FE 的协调升级：旧版本 FE 无法安全地恢复此类 Range 视图的元数据。对此类视图执行 tablet 切分或合并前，还需升级所有 CN。
 
-基表设置了 `colocate_with` 时，视图的排序键必须以 Colocated Column 开头，列的顺序和类型均须与之一致。同步物化视图的排序键是 `SELECT` 列表开头的非聚合列，顺序与 `SELECT` 中一致；如果视图不含 `GROUP BY`、聚合函数或 `DISTINCT`，排序键取 `SELECT` 列表的前缀（最多三列、不超过 36 字节；遇到 VARCHAR 列时取到该列为止，遇到不能作为键的类型（如 FLOAT、DOUBLE）时在该列之前截止），`ORDER BY` 对它不起作用。如需为这类视图自行指定排序键，请改用 `ALTER TABLE ... ADD ROLLUP ... ORDER BY (...)`。
+自 v4.2.1 起支持在设置了 `colocate_with` 的基表上创建同步物化视图。基表设置了 `colocate_with` 时，视图的排序键必须以 Colocated Column 开头，列的顺序和类型均须与之一致。同步物化视图的排序键是 `SELECT` 列表开头的非聚合列，顺序与 `SELECT` 中一致；如果视图不含 `GROUP BY`、聚合函数或 `DISTINCT`，排序键取 `SELECT` 列表的前缀（最多三列、不超过 36 字节；遇到 VARCHAR 列时取到该列为止，遇到不能作为键的类型（如 FLOAT、DOUBLE）时在该列之前截止），`ORDER BY` 对它不起作用。如需为这类视图自行指定排序键，请改用 `ALTER TABLE ... ADD ROLLUP ... ORDER BY (...)`。
 
 Range 同步物化视图不支持表达式生成的 MV 列名与真实基表列重名。例如，基表已包含 `mv_sum_v` 时，不能使用 `SUM(v)`。请重命名冲突的基表列，或在支持别名的表达式中使用其他别名。直接选择名称以 `mv_` 开头的真实基表列仍受支持。
 
@@ -198,7 +199,9 @@ CREATE MATERIALIZED VIEW [IF NOT EXISTS] [database.]<mv_name>
 -- refresh_moment
     [IMMEDIATE | DEFERRED]
 -- refresh_scheme
-    [ASYNC | SCHEDULE [START (<start_time>)] EVERY (INTERVAL <refresh_interval>) | MANUAL]
+    [ON_CHANGE
+     | {ASYNC | SCHEDULE} [START (<start_time>)] EVERY (INTERVAL <refresh_interval>)
+     | MANUAL]
 ]
 -- partition_expression
 [PARTITION BY 
@@ -281,7 +284,7 @@ AS
 
 物化视图的刷新方式。该参数支持如下值：
 
-- `ASYNC`: 自动刷新模式。每当基表数据发生变化时，物化视图会自动刷新。该模式仅适用于基表全部为 StarRocks 内表或物化视图的物化视图。基于外表创建未指定刷新间隔的 `ASYNC` 物化视图会失败。
+- `ON_CHANGE`: 基表变更触发模式。每当基表数据发生变化时，物化视图会自动刷新。该模式仅适用于基表全部为 StarRocks 内表或物化视图的物化视图。基于外表创建 `ON_CHANGE` 物化视图会失败。为兼容旧版本，`ASYNC`（不带 `EVERY`）仍然被接受，但 `SHOW CREATE MATERIALIZED VIEW` 输出该模式时始终使用 `ON_CHANGE`。
 - `SCHEDULE [START (<start_time>)] EVERY(INTERVAL <interval>)`: 定时刷新模式。物化视图将按照定义的间隔定时刷新。您可以使用 `DAY`（天）、`HOUR`（小时）、`MINUTE`（分钟）和 `SECOND`（秒）作为单位指定间隔，格式为 `EVERY (interval n day/hour/minute/second)`。默认值为 `10 MINUTE`（10 分钟）。您还可以进一步指定刷新起始时间，格式为 `START('yyyy-MM-dd hh:mm:ss')`。如未指定起始时间，默认使用当前时间。示例：`SCHEDULE START ('2023-09-12 16:30:25') EVERY (INTERVAL 5 MINUTE)`。为兼容旧版本，`ASYNC [START (...)] EVERY (...)` 仍然被接受，但 `SHOW CREATE MATERIALIZED VIEW` 输出的定时刷新部分始终使用 `SCHEDULE`。
 - `MANUAL`: 手动刷新模式。除非手动触发刷新任务，否则物化视图不会刷新。
 
@@ -412,7 +415,7 @@ ALTER MATERIALIZED VIEW <mv_name> SET ("bloom_filter_columns" = "");
     有关通用分区表达式 TTL 和 `force_mv` 语义的详细指导，参考 [示例六](#示例)。
 
 - `storage_volume`：如果您使用存算分离集群，则需要指定创建物化视图的 Storage Volume 名称。该属性自 v3.1 版本起支持。如果未指定该属性，则使用数据库的 Storage Volume；如果数据库未设置 Storage Volume，则使用默认 Storage Volume。示例：`"storage_volume" = "def_volume"`。
-- `file_bundling`：是否为异步物化视图启用 File Bundling 优化。该属性仅适用于存算分离集群，自 v26.2 版本起支持。如果未指定该属性，则由 FE 配置项 `enable_file_bundling`（默认值：`true`）决定。已有的物化视图在升级后仍不启用 File Bundling，可以通过 [ALTER MATERIALIZED VIEW](ALTER_MATERIALIZED_VIEW.md) 修改该属性。File Bundling 的作用以及修改该属性的限制，参见 [CREATE TABLE](../table_bucket_part_index/CREATE_TABLE.md) 中的 `file_bundling` 属性。
+- `file_bundling`：是否为异步物化视图启用 File Bundling 优化。该属性仅适用于存算分离集群，自 v4.2.1 版本起支持。如果未指定该属性，则由 FE 配置项 `enable_file_bundling`（默认值：`true`）决定。已有的物化视图在升级后仍不启用 File Bundling，可以通过 [ALTER MATERIALIZED VIEW](ALTER_MATERIALIZED_VIEW.md) 修改该属性。File Bundling 的作用以及修改该属性的限制，参见 [CREATE TABLE](../table_bucket_part_index/CREATE_TABLE.md) 中的 `file_bundling` 属性。
 - `force_external_table_query_rewrite`: 是否启用基于 External Catalog 的物化视图的查询改写。该属性自 v3.2 起支持。有效值：
   - `true`（自 v3.2 变为默认值）：启用基于 External Catalog 的物化视图的查询改写。
   - `false`：禁用基于 External Catalog 的物化视图的查询改写。
@@ -898,7 +901,7 @@ PROPERTIES (
 CREATE MATERIALIZED VIEW lo_mv1
 DISTRIBUTED BY HASH(`lo_orderkey`)
 ORDER BY (`lo_custkey`)
-REFRESH ASYNC
+REFRESH ON_CHANGE
 AS
 select
     lo_orderkey, 
@@ -918,7 +921,7 @@ CREATE MATERIALIZED VIEW lo_mv2
 PARTITION BY `lo_orderdate`
 DISTRIBUTED BY HASH(`lo_orderkey`)
 ORDER BY (`lo_custkey`)
-REFRESH ASYNC START('2023-07-01 10:00:00') EVERY (interval 1 day)
+REFRESH SCHEDULE START('2023-07-01 10:00:00') EVERY (interval 1 day)
 AS
 select
     lo_orderkey,
@@ -936,7 +939,7 @@ group by lo_orderkey, lo_orderdate, lo_custkey;
 CREATE MATERIALIZED VIEW order_mv1
 PARTITION BY date_trunc('month', `dt`)
 DISTRIBUTED BY HASH(`order_id`)
-REFRESH ASYNC START('2023-07-01 10:00:00') EVERY (interval 1 day)
+REFRESH SCHEDULE START('2023-07-01 10:00:00') EVERY (interval 1 day)
 AS
 select
     dt,
@@ -1108,7 +1111,7 @@ CREATE MATERIALIZED VIEW lo_mv2
 PARTITION BY `lo_orderdate`
 DISTRIBUTED BY HASH(`lo_orderkey`)
 ORDER BY (`lo_custkey`)
-REFRESH ASYNC START('2023-07-01 10:00:00') EVERY (interval 1 day)
+REFRESH SCHEDULE START('2023-07-01 10:00:00') EVERY (interval 1 day)
 AS
 select
     lo_orderkey,

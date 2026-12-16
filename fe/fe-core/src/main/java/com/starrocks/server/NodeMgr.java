@@ -57,11 +57,18 @@ import com.starrocks.persist.Storage;
 import com.starrocks.persist.StorageInfo;
 import com.starrocks.persist.UpdateFrontendInfo;
 import com.starrocks.persist.gson.GsonUtils;
+import com.starrocks.persist.image.ImageWriterV3;
+import com.starrocks.persist.image.SectionId;
+import com.starrocks.persist.image.SectionLoader;
+import com.starrocks.persist.image.SectionReader;
+import com.starrocks.persist.image.SectionWriter;
 import com.starrocks.persist.metablock.SRMetaBlockEOFException;
 import com.starrocks.persist.metablock.SRMetaBlockException;
 import com.starrocks.persist.metablock.SRMetaBlockID;
 import com.starrocks.persist.metablock.SRMetaBlockReader;
 import com.starrocks.persist.metablock.SRMetaBlockWriter;
+import com.starrocks.persist.proto.FrontendPB;
+import com.starrocks.persist.proto.NodeMgrPB;
 import com.starrocks.qe.QueryStatisticsInfo;
 import com.starrocks.rpc.ThriftConnectionPool;
 import com.starrocks.rpc.ThriftRPCRequestExecutor;
@@ -726,7 +733,8 @@ public class NodeMgr {
             LOG.info("start to download image.{} version:{}, from {}", remoteImageJournalId,
                     remoteStorageInfo.getImageFormatVersion(), url);
             MetaHelper.downloadImageFile(url, HTTP_TIMEOUT_SECOND * 1000,
-                    Long.toString(remoteImageJournalId), new File(imageFileDir));
+                    Long.toString(remoteImageJournalId), new File(imageFileDir),
+                    remoteStorageInfo.getImageFormatVersion(), null, false);
         } else {
             LOG.info("skip download image for {}, current version {} >= version {} from {}",
                     imageFileDir, localImageJournalId, remoteImageJournalId, helperNode);
@@ -998,6 +1006,9 @@ public class NodeMgr {
     }
 
     protected boolean checkFeExistByIpOrFqdn(String ipOrFqdn) throws UnknownHostException {
+        if (getFeWithHost(ipOrFqdn) != null) {
+            return true;
+        }
         Pair<String, String> targetIpAndFqdn = NetUtils.getIpAndFqdnByHost(ipOrFqdn);
 
         for (Frontend fe : frontends.values()) {
@@ -1027,6 +1038,13 @@ public class NodeMgr {
     }
 
     public Frontend getFeByHost(String ipOrFqdn) {
+        // The FE added with exactly this host is the one meant. Comparing IPs first could return another FE whose
+        // resolved IP is out of date and now belongs to this one, and ALTER SYSTEM MODIFY FRONTEND HOST would then
+        // change that other FE.
+        Frontend exactMatch = getFeWithHost(ipOrFqdn);
+        if (exactMatch != null) {
+            return exactMatch;
+        }
         // This host could be Ip, or fqdn
         Pair<String, String> targetPair;
         try {
@@ -1049,6 +1067,15 @@ public class NodeMgr {
             }
             // target, cur has same fqdn and both of them are not equal ""
             if (targetPair.second.equals(curPair.second) && !curPair.second.equals("")) {
+                return fe;
+            }
+        }
+        return null;
+    }
+
+    private Frontend getFeWithHost(String host) {
+        for (Frontend fe : frontends.values()) {
+            if (fe.getHost().equals(host)) {
                 return fe;
             }
         }
@@ -1209,8 +1236,10 @@ public class NodeMgr {
     }
 
     public void load(SRMetaBlockReader reader) throws IOException, SRMetaBlockException, SRMetaBlockEOFException {
-        NodeMgr nodeMgr = reader.readJson(NodeMgr.class);
+        finishLoad(reader.readJson(NodeMgr.class));
+    }
 
+    private void finishLoad(NodeMgr nodeMgr) {
         leaderRpcPort = nodeMgr.leaderRpcPort;
         leaderHttpPort = nodeMgr.leaderHttpPort;
         leaderIp = nodeMgr.leaderIp;
@@ -1238,6 +1267,71 @@ public class NodeMgr {
             }
             frontendIds.put(fe.getFid(), fe);
         }
+    }
+
+    /** Image format v3: the whole manager is one message, see persist/node_mgr.proto. */
+    public void save(ImageWriterV3 imageWriter) throws IOException {
+        try (SectionWriter writer = imageWriter.beginSection(SectionId.NODE_MGR)) {
+            writer.writeManager(toProto());
+        }
+    }
+
+    public List<Pair<SectionId, SectionLoader>> getImageV3Loaders() {
+        return List.of(Pair.create(SectionId.NODE_MGR, this::load));
+    }
+
+    public void load(SectionReader reader) throws IOException {
+        NodeMgrPB pb = reader.readManager(NodeMgrPB.parser());
+        NodeMgr loaded = new NodeMgr();
+        if (pb.hasLeaderRpcPort()) {
+            loaded.leaderRpcPort = pb.getLeaderRpcPort();
+        }
+        if (pb.hasLeaderHttpPort()) {
+            loaded.leaderHttpPort = pb.getLeaderHttpPort();
+        }
+        if (pb.hasLeaderIp()) {
+            loaded.leaderIp = pb.getLeaderIp();
+        }
+        for (FrontendPB fePb : pb.getFrontendsList()) {
+            Frontend fe = Frontend.fromProto(fePb);
+            loaded.frontends.put(fe.getNodeName(), fe);
+        }
+        loaded.removedFrontends.addAll(pb.getRemovedFrontendsList());
+        if (pb.hasSystemInfo()) {
+            loaded.systemInfo = SystemInfoService.fromProto(pb.getSystemInfo());
+        } else {
+            LOG.warn("Missing system info in node manager image");
+        }
+        if (pb.hasBrokerMgr()) {
+            loaded.brokerMgr = BrokerMgr.fromProto(pb.getBrokerMgr());
+        } else {
+            LOG.warn("Missing broker manager in node manager image");
+        }
+        finishLoad(loaded);
+    }
+
+    public NodeMgrPB toProto() {
+        NodeMgrPB.Builder builder = NodeMgrPB.newBuilder()
+                .setLeaderRpcPort(leaderRpcPort)
+                .setLeaderHttpPort(leaderHttpPort);
+        if (systemInfo != null) {
+            builder.setSystemInfo(systemInfo.toProto());
+        }
+        if (brokerMgr != null) {
+            builder.setBrokerMgr(brokerMgr.toProto());
+        }
+        if (removedFrontends != null) {
+            builder.addAllRemovedFrontends(removedFrontends);
+        }
+        if (leaderIp != null) {
+            builder.setLeaderIp(leaderIp);
+        }
+        if (frontends != null) {
+            for (Frontend fe : frontends.values()) {
+                builder.addFrontends(fe.toProto());
+            }
+        }
+        return builder.build();
     }
 
     public void setLeaderInfo() {

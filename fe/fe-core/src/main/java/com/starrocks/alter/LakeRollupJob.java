@@ -44,6 +44,7 @@ import com.starrocks.lake.TxnInfoHelper;
 import com.starrocks.lake.Utils;
 import com.starrocks.lake.vector.VectorIndexBuildScheduler;
 import com.starrocks.persist.OriginStatementInfo;
+import com.starrocks.persist.gson.GsonPostProcessable;
 import com.starrocks.proto.AggregatePublishVersionRequest;
 import com.starrocks.proto.TxnInfoPB;
 import com.starrocks.proto.TxnTypePB;
@@ -78,7 +79,7 @@ import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import javax.validation.constraints.NotNull;
 
-public class LakeRollupJob extends LakeTableSchemaChangeJobBase {
+public class LakeRollupJob extends LakeTableSchemaChangeJobBase implements GsonPostProcessable {
     private static final Logger LOG = LogManager.getLogger(LakeRollupJob.class);
 
     @SerializedName(value = "commitVersionMap")
@@ -141,9 +142,7 @@ public class LakeRollupJob extends LakeTableSchemaChangeJobBase {
         // appends directly to the field (double-add hazard). No AgentTaskQueue cleanup needed:
         // the demotion drain (abandonInFlightAgentTasks) already emptied the queue.
         rollupBatchTask = new AgentBatchTask();
-        // whereClause deliberately KEPT: this class has no gsonPostProcess restore, so a real
-        // reload silently loses the sync-MV filter (pre-existing reload bug); keep the
-        // strictly-better in-memory value.
+        // Keep the existing in-memory predicate; completed jobs do not need their definition restored.
     }
 
     public LakeRollupJob(long jobId, long dbId, long tableId, String tableName, long timeoutMs,
@@ -364,6 +363,7 @@ public class LakeRollupJob extends LakeTableSchemaChangeJobBase {
         try {
             if (!isPreviousLoadFinished(dbId, tableId, watershedTxnId)) {
                 LOG.info("wait transactions before {} to be finished, rollup job: {}", watershedTxnId, jobId);
+                LakeAlterWaitGuard.cancelIfCommitsRejected(this, watershedTxnId);
                 return;
             }
         } catch (AnalysisException e) {
@@ -418,7 +418,7 @@ public class LakeRollupJob extends LakeTableSchemaChangeJobBase {
                             baseTabletId, visibleVersion, jobId, rollupJobV2Params, baseTabletReadSchema, watershedTxnId);
                     rollupBatchTask.addTask(rollupTask);
                 }
-                partition.setMinRetainVersion(visibleVersion);
+                pinVersionForRewrite(partition, visibleVersion);
             }
         }
 
@@ -461,7 +461,7 @@ public class LakeRollupJob extends LakeTableSchemaChangeJobBase {
             for (long physicalPartitionId : physicalPartitionIdToRollupIndex.keySet()) {
                 PhysicalPartition physicalPartition = table.getPhysicalPartition(physicalPartitionId);
                 Preconditions.checkNotNull(physicalPartition, physicalPartitionId);
-                physicalPartition.setMinRetainVersion(0);
+                releaseRewriteVersionPin(physicalPartition);
                 long commitVersion = physicalPartition.getNextVersion();
                 commitVersionMap.put(physicalPartitionId, commitVersion);
                 LOG.debug("commit version of partition {} is {}. jobId={}", physicalPartitionId, commitVersion, jobId);
@@ -573,6 +573,17 @@ public class LakeRollupJob extends LakeTableSchemaChangeJobBase {
     }
 
     @Override
+    public void gsonPostProcess() {
+        if (origStmt != null && (jobState == JobState.PENDING || jobState == JobState.WAITING_TXN)) {
+            try {
+                whereClause = RollupJobV2.restoreDefineExpressions(origStmt, rollupSchema);
+            } catch (Exception e) {
+                LOG.warn("Restore lake rollup definition failed, job: {}, index: {}", jobId, rollupIndexMetaId, e);
+            }
+        }
+    }
+
+    @Override
     public void replay(AlterJobV2 lakeRollupJob) {
         LakeRollupJob other = (LakeRollupJob) lakeRollupJob;
 
@@ -619,9 +630,16 @@ public class LakeRollupJob extends LakeTableSchemaChangeJobBase {
 
             if (jobState == JobState.PENDING) {
                 addTabletToInvertedIndex(table);
+                // A replayed PENDING job may be resumed by the leader before WAITING_TXN is replayed.
+                MaterializedIndexMeta indexMeta = new MaterializedIndexMeta(rollupIndexMetaId, rollupSchema,
+                        rollupSchemaVersion, rollupSchemaHash, rollupShortKeyColumnCount,
+                        TStorageType.COLUMN, rollupKeysType, origStmt);
+                indexMeta.setWhereClause(whereClause);
+                table.analyzeRollupIndexMetaBestEffort(indexMeta);
                 table.setState(OlapTable.OlapTableState.ROLLUP);
             } else if (jobState == JobState.WAITING_TXN) {
                 addRollupIndexToCatalog(table);
+                table.analyzeRollupIndexMetaBestEffort(table.getIndexMetaByMetaId(rollupIndexMetaId));
             } else if (jobState == JobState.RUNNING) {
                     // do nothing
             } else if (jobState == JobState.FINISHED_REWRITING) {
@@ -820,12 +838,15 @@ public class LakeRollupJob extends LakeTableSchemaChangeJobBase {
             }
             PhysicalPartition partition = table.getPhysicalPartition(partitionId);
             partition.deleteMaterializedIndexByMetaId(rollupIndexMetaId);
-            partition.setMinRetainVersion(0);
+            releaseRewriteVersionPin(partition);
         }
         table.deleteIndexInfo(rollupIndexName);
     }
 
     public void visualiseRollupIndex(OlapTable table) {
+        // Invalidate lock-free plans first: they read the versions their copies recorded and resolve the layout later,
+        // so a plan that finds the new index has to fail validation and be planned again.
+        table.lastSchemaUpdateTime.set(System.nanoTime());
         for (Partition partition : table.getPartitions()) {
             for (PhysicalPartition physicalPartition : partition.getSubPartitions()) {
                 Preconditions.checkState(commitVersionMap.containsKey(physicalPartition.getId()));
@@ -844,7 +865,6 @@ public class LakeRollupJob extends LakeTableSchemaChangeJobBase {
             }
         }
         table.rebuildFullSchema();
-        table.lastSchemaUpdateTime.set(System.nanoTime());
     }
 
     private void addTabletToInvertedIndex(OlapTable tbl) {
@@ -882,6 +902,7 @@ public class LakeRollupJob extends LakeTableSchemaChangeJobBase {
      */
     @Override
     public void pruneMeta() {
+        super.pruneMeta();
         physicalPartitionIdToRollupIndex = Maps.newHashMap();
         physicalPartitionIdToBaseRollupTabletIdMap = Maps.newHashMap();
         rollupBatchTask = new AgentBatchTask();

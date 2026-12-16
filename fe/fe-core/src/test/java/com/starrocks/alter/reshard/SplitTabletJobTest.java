@@ -32,13 +32,20 @@ import com.starrocks.common.Range;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.lock.LockTestUtils;
 import com.starrocks.common.util.PropertyAnalyzer;
+import com.starrocks.common.util.concurrent.lock.AutoCloseableLock;
 import com.starrocks.common.util.concurrent.lock.LockHoldDepth;
+import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.lake.LakeTable;
 import com.starrocks.lake.LakeTablet;
 import com.starrocks.lake.StarOSAgent;
 import com.starrocks.lake.Utils;
 import com.starrocks.lake.compaction.CompactionMgr;
+import com.starrocks.lake.compaction.PartitionIdentifier;
+import com.starrocks.lake.compaction.PartitionStatistics;
+import com.starrocks.load.InsertOverwriteJob;
 import com.starrocks.persist.EditLog;
+import com.starrocks.persist.WALApplier;
+import com.starrocks.planner.RangeDistributionPrunerTest;
 import com.starrocks.proto.AggregatePublishVersionRequest;
 import com.starrocks.proto.PublishVersionRequest;
 import com.starrocks.proto.PublishVersionResponse;
@@ -53,11 +60,14 @@ import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.ast.SplitTabletClause;
 import com.starrocks.sql.ast.TabletList;
+import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.thrift.TStatusCode;
 import com.starrocks.transaction.GlobalTransactionMgr;
+import com.starrocks.transaction.TabletCommitInfo;
 import com.starrocks.transaction.TransactionState;
 import com.starrocks.transaction.TransactionStatus;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.VarcharType;
 import com.starrocks.utframe.MockedBackend.MockLakeService;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
@@ -70,6 +80,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -78,6 +89,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Future;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -303,6 +315,94 @@ public class SplitTabletJobTest {
         Assertions.assertEquals(TabletReshardJob.JobState.FINISHED, job.getJobState());
     }
 
+    /**
+     * A load committed right above the split's version finishes as soon as the split makes its version visible, so the
+     * split's CLEANING record, which makes that version visible on replay, has to be journaled first. Otherwise every FE
+     * replaying the journal fails on the load's VISIBLE record.
+     */
+    @Test
+    public void testCleaningJournaledBeforeNextLoadIsVisible() throws Exception {
+        installLakeServiceMock(this::addDataDrivenRanges);
+        starRocksAssert.withTable("create table cleaning_order_split_table (key1 int, key2 varchar(10)) "
+                + "order by(key1) properties('replication_num' = '1')");
+        OlapTable cleaningTable = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable(db.getFullName(), "cleaning_order_split_table");
+        TabletReshardJob job = createTabletReshardJob(cleaningTable,
+                cleaningTable.getAllPhysicalPartitions().iterator().next());
+
+        ReshardJournalReplay.checkCleaningJournaledBeforeNextLoadIsVisible(db, cleaningTable, job);
+    }
+
+    @Test
+    public void testFailedCleaningJournalLeavesLayoutUnchanged() throws Exception {
+        checkFailedCleaningJournalLeavesLayoutUnchanged("failed_cleaning_split_table", this::addDataDrivenRanges);
+    }
+
+    /** The same after the split fell back to an identical tablet, which drops new tablets in the RUNNING step. */
+    @Test
+    public void testFailedCleaningJournalLeavesLayoutUnchangedAfterIdenticalFallback() throws Exception {
+        checkFailedCleaningJournalLeavesLayoutUnchanged("failed_cleaning_fallback_table",
+                this::addFallbackToIdenticalRanges);
+    }
+
+    private void checkFailedCleaningJournalLeavesLayoutUnchanged(
+            String tableName, BiConsumer<ReshardingTabletInfoPB, Map<Long, TabletRangePB>> rangeBuilder)
+            throws Exception {
+        installLakeServiceMock(rangeBuilder);
+        starRocksAssert.withTable("create table " + tableName + " (key1 int, key2 varchar(10)) order by(key1) "
+                + "properties('replication_num' = '1')");
+        OlapTable target = (OlapTable) db.getTable(tableName);
+        PhysicalPartition physicalPartition = target.getAllPhysicalPartitions().iterator().next();
+        ReshardJournalReplay.checkFailedCleaningJournalLeavesLayoutUnchanged(
+                createTabletReshardJob(target, physicalPartition), physicalPartition);
+    }
+
+    /**
+     * Whether the new layout can be installed is checked for every partition before the CLEANING record is journaled.
+     * A partition that cannot take it stops the job before anything is journaled or installed in any partition, the
+     * partitions checked before it included.
+     */
+    @Test
+    public void testUninstallableLayoutJournalsNothing() throws Exception {
+        installLakeServiceMock(this::addDataDrivenRanges);
+        starRocksAssert.withTable("create table uninstallable_split_table (p int, k int, v int) partition by range(p) "
+                + "(partition p1 values [('0'), ('10')), partition p2 values [('10'), ('20'))) "
+                + "order by(k) properties('replication_num' = '1')");
+        OlapTable target = (OlapTable) db.getTable("uninstallable_split_table");
+        List<Long> tabletIds = target.getAllPhysicalPartitions().stream()
+                .map(partition -> partition.getLatestBaseIndex().getTablets().get(0).getId())
+                .collect(Collectors.toList());
+        SplitTabletClause clause = new SplitTabletClause(null, new TabletList(tabletIds),
+                Map.of(PropertyAnalyzer.PROPERTIES_TABLET_RESHARD_TARGET_SIZE, "-2"));
+        clause.setTabletReshardTargetSize(-2);
+        SplitTabletJob job = (SplitTabletJob) new SplitTabletJobFactory(db, target, clause).createTabletReshardJob();
+        List<ReshardingPhysicalPartition> reshardingPartitions =
+                new ArrayList<>(job.getReshardingPhysicalPartitions().values());
+        Assertions.assertEquals(2, reshardingPartitions.size());
+        AtomicInteger cleaningRecords = ReshardJournalReplay.countCleaningRecords(false);
+        job.init();
+        job.run();
+        Assertions.assertEquals(TabletReshardJob.JobState.RUNNING, job.getJobState());
+
+        PhysicalPartition first = target.getPhysicalPartition(reshardingPartitions.get(0).getPhysicalPartitionId());
+        MaterializedIndex firstOldIndex = first.getLatestBaseIndex();
+        long firstVisibleVersion = first.getVisibleVersion();
+        // The partition the install reaches last cannot take its new index, which is already there. An install
+        // that checked each partition only when it reached it would have changed the first one before failing.
+        ReshardingPhysicalPartition last = reshardingPartitions.get(1);
+        MaterializedIndex lastNewIndex = last.getReshardingIndexes().values().iterator().next().getMaterializedIndex();
+        try (LockedObject<OlapTable> lockedTable = job.getLockedTable(LockType.WRITE)) {
+            lockedTable.get().getPhysicalPartition(last.getPhysicalPartitionId())
+                    .addMaterializedIndex(lastNewIndex, true);
+        }
+
+        job.run();
+        Assertions.assertEquals(TabletReshardJob.JobState.RUNNING, job.getJobState());
+        Assertions.assertEquals(0, cleaningRecords.get());
+        Assertions.assertEquals(firstVisibleVersion, first.getVisibleVersion());
+        Assertions.assertSame(firstOldIndex, first.getLatestBaseIndex());
+    }
+
 
     /**
      * Records the transactions and the version of each reshard publish, and answers it the way a BE splits the
@@ -355,6 +455,407 @@ public class SplitTabletJobTest {
         Assertions.assertTrue(splittingTablet.getNewTabletIds().size() > 1);
     }
 
+    /**
+     * The pre-split that INSERT OVERWRITE runs on its new, empty temporary partition leaves the ORDER BY != PK
+     * children nothing inherited from the parent, so CLEANING does not wait for an UNSHARE compaction. The parent
+     * stays queryable until the FINISHED record is durable, and only then is it unpinned and recycled.
+     */
+    @Test
+    public void testEmptyTemporaryPartitionSplitFinishesWithoutUnshare() throws Exception {
+        installLakeServiceMock(this::addDataDrivenRanges);
+        OlapTable pkTable = createSeparateSortKeyTable("split_empty_partition_pk_sort");
+        PhysicalPartition partition = temporaryPartition(pkTable, "tp1");
+        InsertOverwriteJob overwrite = registerOverwriteJob(pkTable, partition);
+        long baseMetaId = pkTable.getBaseIndexMetaId();
+        long oldIndexId = partition.getLatestBaseIndex().getId();
+        Assertions.assertEquals(PhysicalPartition.PARTITION_INIT_VERSION, partition.getVisibleVersion());
+        Map<Long, Integer> unshareTriggers = countUnshareTriggers();
+        SplitTabletJob job = (SplitTabletJob) createTabletReshardJob(pkTable, partition);
+
+        AtomicBoolean unsharingAtFinish = new AtomicBoolean();
+        AtomicBoolean recycledAtFinish = new AtomicBoolean(true);
+        AtomicLong schemaUpdateTimeAtFinish = new AtomicLong();
+        AtomicInteger parentInfosAtFinish = new AtomicInteger(-1);
+        new MockUp<EditLog>() {
+            @Mock
+            public void logUpdateTabletReshardJob(Invocation invocation, TabletReshardJob record, WALApplier applier) {
+                if (record.getJobState() == TabletReshardJob.JobState.FINISHED) {
+                    unsharingAtFinish.set(partition.isUnsharing());
+                    recycledAtFinish.set(GlobalStateMgr.getCurrentState().getRecycleBin()
+                            .isMaterializedIndexRecycled(oldIndexId));
+                    schemaUpdateTimeAtFinish.set(pkTable.lastSchemaUpdateTime.get());
+                    parentInfosAtFinish.set(job.collectParentPublishInfos(
+                            Set.copyOf(partition.getLatestBaseIndex().getTabletIdsInOrder())).size());
+                }
+                invocation.proceed();
+            }
+        };
+
+        job.init();
+        job.run();
+        Assertions.assertEquals(TabletReshardJob.JobState.RUNNING, job.getJobState());
+        job.run();
+        Assertions.assertEquals(TabletReshardJob.JobState.FINISHED, job.getJobState());
+        Assertions.assertTrue(unshareTriggers.isEmpty(), "no UNSHARE was needed: " + unshareTriggers);
+
+        MaterializedIndex newIndex = partition.getLatestBaseIndex();
+        Assertions.assertNotEquals(oldIndexId, newIndex.getId());
+        Assertions.assertFalse(partition.isUnsharing());
+        Assertions.assertEquals(newIndex.getId(), partition.getQueryableIndex(baseMetaId).getId());
+        Assertions.assertTrue(GlobalStateMgr.getCurrentState().getRecycleBin().isMaterializedIndexRecycled(oldIndexId));
+
+        // Until the FINISHED record was durable the parent stayed queryable, with its metadata pages still produced
+        // for every publish, and was not recycled yet.
+        Assertions.assertTrue(unsharingAtFinish.get());
+        Assertions.assertFalse(recycledAtFinish.get());
+        Assertions.assertTrue(parentInfosAtFinish.get() > 0);
+        // The cutover after it invalidated optimistic plans, and no publish produces parent pages any more.
+        Assertions.assertTrue(pkTable.lastSchemaUpdateTime.get() > schemaUpdateTimeAtFinish.get());
+        Assertions.assertTrue(job.collectParentPublishInfos(Set.copyOf(newIndex.getTabletIdsInOrder())).isEmpty());
+        deregisterOverwriteJob(overwrite);
+    }
+
+    /**
+     * An empty partition that is not temporary can still be written by a writer that resolved the old layout before
+     * the split but takes its transaction id after it, as a bypass write or a replication job can; such a commit after
+     * the resharding tablets are unregistered would publish the parent only, and the file bundle of that version would
+     * lack the children. So it keeps waiting for UNSHARE.
+     */
+    @Test
+    public void testEmptyFormalPartitionSplitStillWaitsForUnshare() throws Exception {
+        installLakeServiceMock(this::addDataDrivenRanges);
+        OlapTable pkTable = createSeparateSortKeyTable("split_empty_formal_partition_pk_sort");
+        PhysicalPartition partition = pkTable.getPartition("p1").getDefaultPhysicalPartition();
+        Assertions.assertEquals(PhysicalPartition.PARTITION_INIT_VERSION, partition.getVisibleVersion());
+        Map<Long, Integer> unshareTriggers = countUnshareTriggers();
+        TabletReshardJob job = createTabletReshardJob(pkTable, partition);
+
+        job.init();
+        job.run();
+        Assertions.assertEquals(TabletReshardJob.JobState.RUNNING, job.getJobState());
+        job.run();
+        Assertions.assertEquals(TabletReshardJob.JobState.CLEANING, job.getJobState());
+        Assertions.assertTrue(partition.isUnsharing());
+        Assertions.assertTrue(unshareTriggers.getOrDefault(partition.getId(), 0) >= 1);
+
+        Assertions.assertTrue(partition.finishUnshare());
+        job.run();
+        Assertions.assertEquals(TabletReshardJob.JobState.FINISHED, job.getJobState());
+    }
+
+    /**
+     * A temporary partition that a user added, rather than one an INSERT OVERWRITE created for its own write, is
+     * listed to clients and can be written by a bypass write, so its empty split keeps waiting for UNSHARE too.
+     */
+    @Test
+    public void testEmptyUserTemporaryPartitionSplitStillWaitsForUnshare() throws Exception {
+        installLakeServiceMock(this::addDataDrivenRanges);
+        OlapTable pkTable = createSeparateSortKeyTable("split_empty_user_temp_partition_pk_sort");
+        PhysicalPartition partition = temporaryPartition(pkTable, "tp1");
+        Map<Long, Integer> unshareTriggers = countUnshareTriggers();
+        TabletReshardJob job = createTabletReshardJob(pkTable, partition);
+
+        job.init();
+        job.run();
+        Assertions.assertEquals(TabletReshardJob.JobState.RUNNING, job.getJobState());
+        job.run();
+        Assertions.assertEquals(TabletReshardJob.JobState.CLEANING, job.getJobState());
+        Assertions.assertTrue(partition.isUnsharing());
+        Assertions.assertTrue(unshareTriggers.getOrDefault(partition.getId(), 0) >= 1);
+
+        Assertions.assertTrue(partition.finishUnshare());
+        job.run();
+        Assertions.assertEquals(TabletReshardJob.JobState.FINISHED, job.getJobState());
+    }
+
+    /**
+     * A FINISHED record that cannot be journaled -- the FE is giving up leadership -- leaves the parent pinned and not
+     * recycled, and the job in CLEANING, so the leader that runs the job next finishes it.
+     */
+    @Test
+    public void testFailedFinishedJournalKeepsThePin() throws Exception {
+        installLakeServiceMock(this::addDataDrivenRanges);
+        OlapTable pkTable = createSeparateSortKeyTable("split_empty_partition_failed_finish");
+        PhysicalPartition partition = temporaryPartition(pkTable, "tp1");
+        InsertOverwriteJob overwrite = registerOverwriteJob(pkTable, partition);
+        long oldIndexId = partition.getLatestBaseIndex().getId();
+        TabletReshardJob job = createTabletReshardJob(pkTable, partition);
+
+        EditLog editLog = GlobalStateMgr.getCurrentState().getEditLog();
+        AtomicBoolean closeBeforeFinished = new AtomicBoolean(true);
+        new MockUp<EditLog>() {
+            @Mock
+            public void logUpdateTabletReshardJob(Invocation invocation, TabletReshardJob record, WALApplier applier) {
+                if (record.getJobState() == TabletReshardJob.JobState.FINISHED && closeBeforeFinished.getAndSet(false)) {
+                    editLog.closeWalGate();
+                }
+                invocation.proceed();
+            }
+        };
+
+        job.init();
+        job.run();
+        Assertions.assertEquals(TabletReshardJob.JobState.RUNNING, job.getJobState());
+        try {
+            job.run();
+        } finally {
+            editLog.openWalGate();
+        }
+        Assertions.assertEquals(TabletReshardJob.JobState.CLEANING, job.getJobState());
+        Assertions.assertTrue(partition.isUnsharing());
+        Assertions.assertFalse(GlobalStateMgr.getCurrentState().getRecycleBin().isMaterializedIndexRecycled(oldIndexId));
+
+        runUntilDone(job);
+        Assertions.assertEquals(TabletReshardJob.JobState.FINISHED, job.getJobState());
+        Assertions.assertFalse(partition.isUnsharing());
+        Assertions.assertTrue(GlobalStateMgr.getCurrentState().getRecycleBin().isMaterializedIndexRecycled(oldIndexId));
+        deregisterOverwriteJob(overwrite);
+    }
+
+    /**
+     * A partition that held data when it was split has children sharing the parent's rowsets: CLEANING still waits for
+     * the UNSHARE that rewrites them, and the FINISHED record that follows that UNSHARE has no pin left to release.
+     */
+    @Test
+    public void testNonEmptyPartitionSplitStillWaitsForUnshare() throws Exception {
+        installLakeServiceMock(this::addDataDrivenRanges);
+        OlapTable pkTable = createSeparateSortKeyTable("split_loaded_partition_pk_sort");
+        PhysicalPartition partition = temporaryPartition(pkTable, "tp1");
+        InsertOverwriteJob overwrite = registerOverwriteJob(pkTable, partition);
+        // As if one load had been published.
+        partition.setVisibleVersion(PhysicalPartition.PARTITION_INIT_VERSION + 1, System.currentTimeMillis());
+        partition.setNextVersion(PhysicalPartition.PARTITION_INIT_VERSION + 2);
+        Map<Long, Integer> unshareTriggers = countUnshareTriggers();
+        TabletReshardJob job = createTabletReshardJob(pkTable, partition);
+
+        job.init();
+        job.run();
+        Assertions.assertEquals(TabletReshardJob.JobState.RUNNING, job.getJobState());
+        job.run();
+        Assertions.assertEquals(TabletReshardJob.JobState.CLEANING, job.getJobState());
+        Assertions.assertTrue(partition.isUnsharing());
+        Assertions.assertTrue(unshareTriggers.getOrDefault(partition.getId(), 0) >= 1);
+
+        // The UNSHARE becomes visible and cuts the queries over.
+        Assertions.assertTrue(partition.finishUnshare());
+        long schemaUpdateTime = pkTable.lastSchemaUpdateTime.get();
+        job.run();
+        Assertions.assertEquals(TabletReshardJob.JobState.FINISHED, job.getJobState());
+        Assertions.assertEquals(schemaUpdateTime, pkTable.lastSchemaUpdateTime.get());
+        deregisterOverwriteJob(overwrite);
+    }
+
+    /**
+     * A load that wrote the old layout of an empty partition and commits above the split's version is cross-published
+     * into every child as shared rowsets. CLEANING waits for it, and once it is visible the partition is no longer the
+     * split's output, so it waits for the UNSHARE as before.
+     */
+    @Test
+    public void testEmptyPartitionSplitStillWaitsForUnshareAfterAnOldLayoutLoad() throws Exception {
+        installLakeServiceMock(this::addDataDrivenRanges);
+        ConcurrentLoad.holdPublishDaemon();
+        OlapTable pkTable = createSeparateSortKeyTable("split_empty_partition_old_layout_load");
+        PhysicalPartition partition = temporaryPartition(pkTable, "tp1");
+        InsertOverwriteJob overwrite = registerOverwriteJob(pkTable, partition);
+        long commitVersion = partition.getVisibleVersion() + 1;
+        Map<Long, Integer> unshareTriggers = countUnshareTriggers();
+        long loadId = ConcurrentLoad.begin(db, pkTable);
+        TabletReshardJob job = createTabletReshardJob(pkTable, partition);
+
+        job.init();
+        job.run();
+        Assertions.assertEquals(TabletReshardJob.JobState.RUNNING, job.getJobState());
+        TransactionState load = ConcurrentLoad.commit(db, pkTable, loadId);
+        Assertions.assertEquals(commitVersion + 1, ConcurrentLoad.versionIn(load, pkTable, partition.getId()));
+
+        // Installed, but CLEANING waits for the committed load before it looks at UNSHARE at all.
+        job.run();
+        Assertions.assertEquals(TabletReshardJob.JobState.CLEANING, job.getJobState());
+        Assertions.assertTrue(partition.isUnsharing());
+        Assertions.assertTrue(unshareTriggers.isEmpty());
+
+        ConcurrentLoad.makeVisible(db, load);
+        Assertions.assertEquals(commitVersion + 1, partition.getVisibleVersion());
+        job.run();
+        Assertions.assertEquals(TabletReshardJob.JobState.CLEANING, job.getJobState());
+        Assertions.assertTrue(partition.isUnsharing());
+        Assertions.assertTrue(unshareTriggers.getOrDefault(partition.getId(), 0) >= 1);
+
+        Assertions.assertTrue(partition.finishUnshare());
+        job.run();
+        Assertions.assertEquals(TabletReshardJob.JobState.FINISHED, job.getJobState());
+        deregisterOverwriteJob(overwrite);
+    }
+
+    /**
+     * A writer that resolved the old layout before the split installed the new one but took its transaction id
+     * afterwards -- a bypass write registers the index of the tablets it wrote -- is not waited on by CLEANING. Once
+     * it has committed above the split's version, its publish is cross-published into every child even though the
+     * partition's visible version is still the split's, so the partition keeps waiting for UNSHARE and the resharding
+     * tablets stay registered for that publish.
+     */
+    @Test
+    public void testEmptyPartitionSplitStillWaitsForUnshareAfterACommitAboveTheWatermark() throws Exception {
+        installLakeServiceMock(this::addDataDrivenRanges);
+        ConcurrentLoad.holdPublishDaemon();
+        OlapTable pkTable = createSeparateSortKeyTable("split_empty_partition_late_writer");
+        PhysicalPartition partition = temporaryPartition(pkTable, "tp1");
+        InsertOverwriteJob overwrite = registerOverwriteJob(pkTable, partition);
+        long commitVersion = partition.getVisibleVersion() + 1;
+        MaterializedIndex oldIndex = partition.getLatestBaseIndex();
+        Map<Long, Integer> unshareTriggers = countUnshareTriggers();
+        // Keeps CLEANING in its wait for earlier transactions until the late writer has committed.
+        long blockerId = ConcurrentLoad.begin(db, pkTable);
+        SplitTabletJob job = (SplitTabletJob) createTabletReshardJob(pkTable, partition);
+
+        job.init();
+        job.run();
+        Assertions.assertEquals(TabletReshardJob.JobState.RUNNING, job.getJobState());
+        job.run();
+        Assertions.assertEquals(TabletReshardJob.JobState.CLEANING, job.getJobState());
+
+        // CLEANING waits for transactions up to and including the end transaction id; take one above it.
+        GlobalTransactionMgr txnMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+        long lateId = ConcurrentLoad.begin(db, pkTable);
+        while (lateId <= job.endTransactionId) {
+            txnMgr.abortTransaction(db.getId(), lateId, "below the end transaction id");
+            lateId = ConcurrentLoad.begin(db, pkTable);
+        }
+        txnMgr.getTransactionState(db.getId(), lateId)
+                .addPartitionLoadedIndexes(pkTable.getId(), partition.getId(), List.of(oldIndex.getId()));
+        long backendId = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo().getBackendIds().get(0);
+        List<TabletCommitInfo> oldTablets = oldIndex.getTablets().stream()
+                .map(tablet -> new TabletCommitInfo(tablet.getId(), backendId)).collect(Collectors.toList());
+        try (AutoCloseableLock ignored = new AutoCloseableLock(db.getId(), pkTable.getId(), LockType.WRITE)) {
+            txnMgr.commitTransaction(db.getId(), lateId, oldTablets, new ArrayList<>(), null);
+        }
+        TransactionState late = txnMgr.getTransactionState(db.getId(), lateId);
+        Assertions.assertEquals(commitVersion + 1, ConcurrentLoad.versionIn(late, pkTable, partition.getId()));
+        Assertions.assertEquals(commitVersion, partition.getVisibleVersion());
+        txnMgr.abortTransaction(db.getId(), blockerId, "unblock cleaning");
+
+        job.run();
+        Assertions.assertEquals(TabletReshardJob.JobState.CLEANING, job.getJobState());
+        Assertions.assertTrue(partition.isUnsharing());
+        Assertions.assertTrue(unshareTriggers.getOrDefault(partition.getId(), 0) >= 1);
+        Assertions.assertNotNull(GlobalStateMgr.getCurrentState().getTabletReshardJobMgr()
+                .getReshardingTablet(oldIndex.getTablets().get(0).getId(), commitVersion + 1));
+
+        ConcurrentLoad.makeVisible(db, late);
+        Assertions.assertTrue(partition.finishUnshare());
+        job.run();
+        Assertions.assertEquals(TabletReshardJob.JobState.FINISHED, job.getJobState());
+        deregisterOverwriteJob(overwrite);
+    }
+
+    /**
+     * One pre-split job over an empty partition and a loaded one: only the loaded one is sent to UNSHARE. The empty
+     * one keeps serving queries from its parent until the job finishes, and is unpinned with the FINISHED record.
+     */
+    @Test
+    public void testMixedPartitionsReleaseTheEmptyOneOnlyAtFinish() throws Exception {
+        installLakeServiceMock(this::addEchoedRanges);
+        OlapTable pkTable = createSeparateSortKeyTable("split_mixed_partitions_pk_sort");
+        long baseMetaId = pkTable.getBaseIndexMetaId();
+        PhysicalPartition empty = temporaryPartition(pkTable, "tp1");
+        PhysicalPartition loaded = temporaryPartition(pkTable, "tp2");
+        InsertOverwriteJob overwrite = registerOverwriteJob(pkTable, empty, loaded);
+        loaded.setVisibleVersion(PhysicalPartition.PARTITION_INIT_VERSION + 1, System.currentTimeMillis());
+        loaded.setNextVersion(PhysicalPartition.PARTITION_INIT_VERSION + 2);
+        Map<Long, Integer> unshareTriggers = countUnshareTriggers();
+
+        // Two children per old tablet, split at pk1 = 50, as a sample-based pre-split asks for.
+        Map<Long, List<TabletRange>> boundaries = new HashMap<>();
+        for (PhysicalPartition partition : List.of(empty, loaded)) {
+            Tablet oldTablet = partition.getLatestBaseIndex().getTablets().get(0);
+            oldTablet.setRange(new TabletRange());
+            Tuple boundary = new Tuple(List.of(Variant.of(IntegerType.INT, "50")));
+            boundaries.put(oldTablet.getId(),
+                    List.of(new TabletRange(Range.lt(boundary)), new TabletRange(Range.ge(boundary))));
+        }
+        SplitTabletJob job = (SplitTabletJob) SplitTabletJobFactory.forExternalBoundaries(db, pkTable, boundaries);
+        Assertions.assertEquals(Set.of(empty.getId(), loaded.getId()), job.getReshardingPhysicalPartitions().keySet());
+
+        job.init();
+        job.run();
+        Assertions.assertEquals(TabletReshardJob.JobState.RUNNING, job.getJobState());
+        job.run();
+        Assertions.assertEquals(TabletReshardJob.JobState.CLEANING, job.getJobState());
+        Assertions.assertEquals(Set.of(loaded.getId()), unshareTriggers.keySet());
+        Assertions.assertTrue(empty.isUnsharing());
+        Assertions.assertFalse(
+                job.collectParentPublishInfos(Set.copyOf(empty.getLatestBaseIndex().getTabletIdsInOrder())).isEmpty());
+
+        Assertions.assertTrue(loaded.finishUnshare());
+        job.run();
+        Assertions.assertEquals(TabletReshardJob.JobState.FINISHED, job.getJobState());
+        Assertions.assertFalse(empty.isUnsharing());
+        Assertions.assertEquals(empty.getLatestBaseIndex().getId(), empty.getQueryableIndex(baseMetaId).getId());
+        Assertions.assertEquals(Set.of(loaded.getId()), unshareTriggers.keySet());
+        deregisterOverwriteJob(overwrite);
+    }
+
+    @Test
+    public void testEmptyTemporaryPartitionSplitReleasesPinOnReplay() throws Exception {
+        installLakeServiceMock(this::addDataDrivenRanges);
+        OlapTable pkTable = createSeparateSortKeyTable("split_empty_partition_replay");
+        PhysicalPartition partition = temporaryPartition(pkTable, "tp1");
+        InsertOverwriteJob overwrite = registerOverwriteJob(pkTable, partition);
+        TabletReshardJob job = createTabletReshardJob(pkTable, partition);
+
+        ReshardJournalReplay.checkFinishedRecordReleasesQueryPin(db, pkTable, partition, job);
+        deregisterOverwriteJob(overwrite);
+    }
+
+    // An ORDER BY != PK table with partitions p1 [, 100) and p2 [100, 200), and empty temporary partitions tp1 and tp2
+    // over the same ranges, as INSERT OVERWRITE adds them.
+    private OlapTable createSeparateSortKeyTable(String tableName) throws Exception {
+        starRocksAssert.withTable("CREATE TABLE " + tableName + " (pk1 int not null, sort_col int not null, v int) "
+                + "PRIMARY KEY(pk1) PARTITION BY RANGE(pk1) (PARTITION p1 VALUES LESS THAN (\"100\"), "
+                + "PARTITION p2 VALUES LESS THAN (\"200\")) ORDER BY(sort_col) "
+                + "PROPERTIES('replication_num' = '1', 'file_bundling' = 'true')");
+        starRocksAssert.alterTable("ALTER TABLE " + tableName
+                + " ADD TEMPORARY PARTITION tp1 VALUES LESS THAN (\"100\")");
+        starRocksAssert.alterTable("ALTER TABLE " + tableName
+                + " ADD TEMPORARY PARTITION tp2 VALUES [(\"100\"), (\"200\"))");
+        OlapTable pkTable = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable(db.getFullName(), tableName);
+        Assertions.assertTrue(MetaUtils.hasSeparateSortKey(pkTable, pkTable.getBaseIndexMetaId()));
+        return pkTable;
+    }
+
+    private static PhysicalPartition temporaryPartition(OlapTable table, String name) {
+        return table.getPartition(name, true).getDefaultPhysicalPartition();
+    }
+
+    // A running static INSERT OVERWRITE job on the table that owns the given temporary partitions, as the overwrite
+    // that creates and pre-splits them does. The caller deregisters it.
+    private static InsertOverwriteJob registerOverwriteJob(OlapTable table, PhysicalPartition... temporaryPartitions) {
+        InsertOverwriteJob job = new InsertOverwriteJob(GlobalStateMgr.getCurrentState().getNextId(), db.getId(),
+                table.getId(), List.of(), false);
+        job.setTmpPartitionIds(Arrays.stream(temporaryPartitions).map(PhysicalPartition::getParentId)
+                .collect(Collectors.toList()));
+        Assertions.assertTrue(GlobalStateMgr.getCurrentState().getInsertOverwriteJobMgr().registerOverwriteJob(job));
+        return job;
+    }
+
+    private static void deregisterOverwriteJob(InsertOverwriteJob job) {
+        GlobalStateMgr.getCurrentState().getInsertOverwriteJobMgr().deregisterOverwriteJob(job.getJobId());
+    }
+
+    // UNSHARE requests by physical partition id, from now on.
+    private static Map<Long, Integer> countUnshareTriggers() {
+        Map<Long, Integer> triggers = new ConcurrentHashMap<>();
+        new MockUp<CompactionMgr>() {
+            @Mock
+            public PartitionStatistics triggerUnshareCompaction(Invocation invocation, PartitionIdentifier partition) {
+                triggers.merge(partition.getPartitionId(), 1, Integer::sum);
+                return invocation.proceed();
+            }
+        };
+        return triggers;
+    }
+
     @Test
     public void testRunBumpsOptimisticVersion() throws Exception {
         installLakeServiceMock(this::addDataDrivenRanges);
@@ -367,6 +868,18 @@ public class SplitTabletJobTest {
         tabletReshardJob.run();
         Assertions.assertEquals(TabletReshardJob.JobState.RUNNING, tabletReshardJob.getJobState());
 
+        // The plan invalidation has to be in place when the split children are installed, not only once the
+        // job is done: a lock-free plan reads the visible version its table copy recorded and the layout later.
+        long beforeInstall = table.lastSchemaUpdateTime.get();
+        List<Long> invalidationAtInstall = new ArrayList<>();
+        new MockUp<PhysicalPartition>() {
+            @Mock
+            public void addMaterializedIndex(Invocation invocation, MaterializedIndex index, boolean isBaseIndex) {
+                invalidationAtInstall.add(table.lastSchemaUpdateTime.get());
+                invocation.proceed(index, isBaseIndex);
+            }
+        };
+
         // runRunningJob() -> addNewMaterializedIndexes() installs the split-child indexes and changes
         // the partition tablet layout. It must bump lastSchemaUpdateTime so a query planned concurrently
         // is re-planned by StatementPlanner's retry loop against the new layout, instead of failing with
@@ -377,11 +890,25 @@ public class SplitTabletJobTest {
         long afterSplit = table.lastSchemaUpdateTime.get();
         Assertions.assertTrue(afterSplit > beforeSplit,
                 "split must bump lastSchemaUpdateTime (before=" + beforeSplit + ", after=" + afterSplit + ")");
+        Assertions.assertFalse(invalidationAtInstall.isEmpty(), "the split installed no index");
+        Assertions.assertTrue(invalidationAtInstall.stream().allMatch(time -> time > beforeInstall),
+                "plans must be invalidated before the split children are installed (before=" + beforeInstall
+                        + ", at install=" + invalidationAtInstall + ")");
     }
 
     @Test
     public void testFallbackToIdenticalTablet() throws Exception {
         installLakeServiceMock(this::addFallbackToIdenticalRanges);
+        // Nothing was split, so cleaning must not abort the partition's compactions.
+        AtomicReference<Set<Long>> abortPartitionIdsArg = new AtomicReference<>();
+        new MockUp<CompactionMgr>() {
+            @Mock
+            public Set<Long> cancelPreviousCompactions(Invocation invocation, long endTransactionId, long dbId,
+                    long tableId, Set<Long> includePartitionIds, Set<Long> abortPartitionIds) {
+                abortPartitionIdsArg.set(Set.copyOf(abortPartitionIds));
+                return invocation.proceed();
+            }
+        };
 
         PhysicalPartition physicalPartition = table.getAllPhysicalPartitions().iterator().next();
         MaterializedIndex materializedIndex = physicalPartition.getLatestBaseIndex();
@@ -404,6 +931,7 @@ public class SplitTabletJobTest {
         tabletReshardJob.run();
         Assertions.assertEquals(TabletReshardJob.JobState.FINISHED, tabletReshardJob.getJobState());
         Assertions.assertEquals(OlapTable.OlapTableState.NORMAL, table.getState());
+        Assertions.assertEquals(Set.of(), abortPartitionIdsArg.get());
 
         long newVersion = physicalPartition.getVisibleVersion();
         Assertions.assertTrue(newVersion == oldVersion + 1);
@@ -965,8 +1493,10 @@ public class SplitTabletJobTest {
                 && !oldRange.lowerBound.values.isEmpty();
         boolean hasUpper = oldRange.upperBound != null && oldRange.upperBound.values != null
                 && !oldRange.upperBound.values.isEmpty();
-        int upperIfBounded = hasUpper ? Integer.parseInt(oldRange.upperBound.values.get(0).value) : 0;
-        int lowerValue = hasLower ? Integer.parseInt(oldRange.lowerBound.values.get(0).value)
+        int upperIfBounded = hasUpper
+                ? Integer.parseInt(new String(oldRange.upperBound.values.get(0).value, StandardCharsets.UTF_8)) : 0;
+        int lowerValue = hasLower
+                ? Integer.parseInt(new String(oldRange.lowerBound.values.get(0).value, StandardCharsets.UTF_8))
                 : (hasUpper ? upperIfBounded - step * count : 0);
         int upperValue = hasUpper ? upperIfBounded : lowerValue + step * count;
         int width = Math.max(1, (upperValue - lowerValue) / count);
@@ -994,12 +1524,14 @@ public class SplitTabletJobTest {
         Set<Long> ignoredCompactionTxnIds = Set.of(7L, 8L);
         splitJob.addCleanupExcludedTransactionId(42L);
         AtomicReference<Set<Long>> includePartitionIdsArg = new AtomicReference<>();
+        AtomicReference<Set<Long>> abortPartitionIdsArg = new AtomicReference<>();
         AtomicReference<Set<Long>> excludeTxnIdsArg = new AtomicReference<>();
         new MockUp<CompactionMgr>() {
             @Mock
             public Set<Long> cancelPreviousCompactions(long endTransactionId, long dbId, long tableId,
-                    Set<Long> includePartitionIds) {
+                    Set<Long> includePartitionIds, Set<Long> abortPartitionIds) {
                 includePartitionIdsArg.set(includePartitionIds);
+                abortPartitionIdsArg.set(abortPartitionIds);
                 return ignoredCompactionTxnIds;
             }
         };
@@ -1017,6 +1549,8 @@ public class SplitTabletJobTest {
         // the returned ignored txn ids to the wait; while the wait is unsatisfied the job stays CLEANING.
         splitJob.runCleaningJob();
         Assertions.assertEquals(splitJob.getReshardingPhysicalPartitions().keySet(), includePartitionIdsArg.get());
+        // Every tablet of this job is really split, so every resharded partition's compactions may be aborted.
+        Assertions.assertEquals(includePartitionIdsArg.get(), abortPartitionIdsArg.get());
         Assertions.assertEquals(Set.of(7L, 8L, 42L), excludeTxnIdsArg.get());
         Assertions.assertEquals(TabletReshardJob.JobState.CLEANING, splitJob.getJobState());
 
@@ -1026,6 +1560,104 @@ public class SplitTabletJobTest {
         splitJob.runCleaningJob();
         Assertions.assertEquals(ignoredCompactionTxnIds, excludeTxnIdsArg.get());
         Assertions.assertEquals(TabletReshardJob.JobState.CLEANING, splitJob.getJobState());
+    }
+
+    // A split the compute node refused fell back to an identical tablet. The partition's in-flight compaction stays
+    // valid on the identical tablet, so cleaning waits for it instead of aborting it: a retried split would
+    // otherwise keep aborting the compaction that could make the tablet splittable.
+    @Test
+    public void testRunCleaningKeepsCompactionsOfPartitionsWithoutRealSplit() throws Exception {
+        PhysicalPartition physicalPartition = table.getAllPhysicalPartitions().iterator().next();
+        SplitTabletJob splitJob = (SplitTabletJob) createTabletReshardJob(table, physicalPartition);
+        splitJob.setJobState(TabletReshardJob.JobState.CLEANING);
+        splitJob.endTransactionId = 5000L;
+        fallBackToIdenticalTablet(splitJob, physicalPartition.getLatestBaseIndex().getTablets().get(0).getId());
+
+        AtomicReference<Set<Long>> includePartitionIdsArg = new AtomicReference<>();
+        AtomicReference<Set<Long>> abortPartitionIdsArg = new AtomicReference<>();
+        captureCompactionCancellation(includePartitionIdsArg, abortPartitionIdsArg);
+
+        splitJob.runCleaningJob();
+        Assertions.assertEquals(Set.of(physicalPartition.getId()), includePartitionIdsArg.get());
+        Assertions.assertEquals(Set.of(), abortPartitionIdsArg.get());
+        Assertions.assertEquals(TabletReshardJob.JobState.CLEANING, splitJob.getJobState());
+    }
+
+    // One job over two partitions: the split in p1 fell back to an identical tablet, the one in p2 really split.
+    // Only p2's compactions may be aborted; p1's are waited on.
+    @Test
+    public void testRunCleaningAbortsCompactionsOnlyOfPartitionsWithRealSplit() throws Exception {
+        starRocksAssert.withTable("create table split_partial_fallback (p int, k int, v int) partition by range(p) "
+                + "(partition p1 values [('0'), ('10')), partition p2 values [('10'), ('20'))) "
+                + "order by(k) properties('replication_num' = '1')");
+        OlapTable target = (OlapTable) db.getTable("split_partial_fallback");
+        long fallbackPartitionId = target.getPartition("p1").getDefaultPhysicalPartition().getId();
+        long splitPartitionId = target.getPartition("p2").getDefaultPhysicalPartition().getId();
+        List<Long> tabletIds = new ArrayList<>();
+        for (long physicalPartitionId : List.of(fallbackPartitionId, splitPartitionId)) {
+            tabletIds.add(target.getPhysicalPartition(physicalPartitionId).getLatestBaseIndex().getTablets().get(0).getId());
+        }
+        SplitTabletClause clause = new SplitTabletClause(null, new TabletList(tabletIds),
+                Map.of(PropertyAnalyzer.PROPERTIES_TABLET_RESHARD_TARGET_SIZE, "-2"));
+        clause.setTabletReshardTargetSize(-2);
+        SplitTabletJob splitJob = (SplitTabletJob) new SplitTabletJobFactory(db, target, clause).createTabletReshardJob();
+        Assertions.assertEquals(Set.of(fallbackPartitionId, splitPartitionId),
+                splitJob.getReshardingPhysicalPartitions().keySet());
+        splitJob.setJobState(TabletReshardJob.JobState.CLEANING);
+        splitJob.endTransactionId = 5000L;
+        fallBackToIdenticalTablet(splitJob, tabletIds.get(0));
+
+        AtomicReference<Set<Long>> includePartitionIdsArg = new AtomicReference<>();
+        AtomicReference<Set<Long>> abortPartitionIdsArg = new AtomicReference<>();
+        captureCompactionCancellation(includePartitionIdsArg, abortPartitionIdsArg);
+
+        splitJob.runCleaningJob();
+        Assertions.assertEquals(Set.of(fallbackPartitionId, splitPartitionId), includePartitionIdsArg.get());
+        Assertions.assertEquals(Set.of(splitPartitionId), abortPartitionIdsArg.get());
+        Assertions.assertEquals(TabletReshardJob.JobState.CLEANING, splitJob.getJobState());
+    }
+
+    // Falls the split of |oldTabletId| back to an identical tablet the way runRunningJob does when the compute node
+    // refuses it: the new index keeps only the first new tablet, and the split keeps only its id.
+    private static void fallBackToIdenticalTablet(SplitTabletJob job, long oldTabletId) {
+        for (ReshardingPhysicalPartition partition : job.getReshardingPhysicalPartitions().values()) {
+            for (ReshardingMaterializedIndex index : partition.getReshardingIndexes().values()) {
+                for (ReshardingTablet tablet : index.getReshardingTablets()) {
+                    SplittingTablet splittingTablet = tablet.getSplittingTablet();
+                    if (splittingTablet != null && splittingTablet.getOldTabletId() == oldTabletId) {
+                        List<Long> newTabletIds = splittingTablet.getNewTabletIds();
+                        for (long newTabletId : newTabletIds.subList(1, newTabletIds.size())) {
+                            index.getMaterializedIndex().removeTablet(newTabletId);
+                        }
+                        splittingTablet.fallbackToIdenticalTablet();
+                        return;
+                    }
+                }
+            }
+        }
+        throw new AssertionError("SplittingTablet for old tablet " + oldTabletId + " not found");
+    }
+
+    // Captures the partitions cleaning passes to cancelPreviousCompactions, and keeps the previous-transactions wait
+    // unsatisfied so the job stays CLEANING.
+    private static void captureCompactionCancellation(AtomicReference<Set<Long>> includePartitionIdsArg,
+            AtomicReference<Set<Long>> abortPartitionIdsArg) {
+        new MockUp<CompactionMgr>() {
+            @Mock
+            public Set<Long> cancelPreviousCompactions(long endTransactionId, long dbId, long tableId,
+                    Set<Long> includePartitionIds, Set<Long> abortPartitionIds) {
+                includePartitionIdsArg.set(Set.copyOf(includePartitionIds));
+                abortPartitionIdsArg.set(Set.copyOf(abortPartitionIds));
+                return Set.of();
+            }
+        };
+        new MockUp<GlobalTransactionMgr>() {
+            @Mock
+            public boolean isPreviousTransactionsFinishedForReshard(long endTransactionId, long dbId,
+                    List<Long> tableIds, Set<Long> excludeTransactionIds) {
+                return false;
+            }
+        };
     }
 
     @Test
@@ -1039,7 +1671,7 @@ public class SplitTabletJobTest {
             new MockUp<CompactionMgr>() {
                 @Mock
                 public Set<Long> cancelPreviousCompactions(long endTransactionId, long dbId, long tableId,
-                        Set<Long> includePartitionIds) {
+                        Set<Long> includePartitionIds, Set<Long> abortPartitionIds) {
                     return Set.of();
                 }
             };
@@ -1104,7 +1736,7 @@ public class SplitTabletJobTest {
             new MockUp<CompactionMgr>() {
                 @Mock
                 public Set<Long> cancelPreviousCompactions(long endTransactionId, long dbId, long tableId,
-                        Set<Long> includePartitionIds) {
+                        Set<Long> includePartitionIds, Set<Long> abortPartitionIds) {
                     return Set.of();
                 }
             };
@@ -1434,6 +2066,95 @@ public class SplitTabletJobTest {
                 List.of(new SplitTabletJob.ExpectedSplit(1L, List.of(11L, 12L, 13L), tabletRange(100, 300)));
         assertRejected(expected, Map.of(12L, tabletRange(100, 300)), "returned");
         assertRejected(expected, Map.of(11L, tabletRange(100, 200), 12L, tabletRange(200, 300)), "returned");
+    }
+
+    // A boundary that is not valid UTF-8: 'p' x 10, then the two bytes of U+00E9 followed by a stray 0xFF.
+    private static byte[] nonUtf8Boundary() {
+        byte[] prefix = "pppppppppp".getBytes(StandardCharsets.UTF_8);
+        byte[] bytes = Arrays.copyOf(prefix, prefix.length + 3);
+        bytes[prefix.length] = (byte) 0xC3;
+        bytes[prefix.length + 1] = (byte) 0xA9;
+        bytes[prefix.length + 2] = (byte) 0xFF;
+        return bytes;
+    }
+
+    private static Tuple varcharTuple(byte[] value) {
+        return new Tuple(List.of(Variant.of(VarcharType.VARCHAR, value)));
+    }
+
+    @Test
+    public void testSplitResultWithNonUtf8BoundaryIsInstalled() throws Exception {
+        starRocksAssert.withTable("create table split_non_utf8_boundary (k varchar(100), v int)\n"
+                + "order by(k)\n"
+                + "properties('replication_num' = '1', 'file_bundling' = 'true');");
+        OlapTable varcharTable = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable(db.getFullName(), "split_non_utf8_boundary");
+        PhysicalPartition physicalPartition = varcharTable.getAllPhysicalPartitions().iterator().next();
+        MaterializedIndex oldIndex = physicalPartition.getLatestBaseIndex();
+        Tablet oldTablet = oldIndex.getTablets().get(0);
+
+        byte[] boundary = nonUtf8Boundary();
+        // The compute node reports the children's shared boundary as raw bytes: (-inf, B) and [B, +inf).
+        installLakeServiceMock((info, out) -> {
+            if (info.splittingTabletInfo != null) {
+                List<Long> newTabletIds = info.splittingTabletInfo.newTabletIds;
+                Assertions.assertEquals(2, newTabletIds.size());
+                out.put(newTabletIds.get(0), new TabletRange(Range.lt(varcharTuple(boundary))).toProto());
+                out.put(newTabletIds.get(1), new TabletRange(Range.ge(varcharTuple(boundary))).toProto());
+            }
+        });
+
+        SplitTabletClause clause = new SplitTabletClause(null, new TabletList(List.of(oldTablet.getId())),
+                Map.of(PropertyAnalyzer.PROPERTIES_TABLET_RESHARD_TARGET_SIZE, "-2"));
+        clause.setTabletReshardTargetSize(-2);
+        SplitTabletJob splitJob = (SplitTabletJob) new SplitTabletJobFactory(db, varcharTable, clause)
+                .createTabletReshardJob();
+        splitJob.init();
+        for (int i = 0; i < 10 && !splitJob.isDone(); i++) {
+            splitJob.run();
+        }
+
+        Assertions.assertEquals(TabletReshardJob.JobState.FINISHED, splitJob.getJobState());
+        Assertions.assertEquals("", splitJob.getInfo().getError_message());
+        MaterializedIndex newIndex = physicalPartition.getLatestBaseIndex();
+        Assertions.assertNotSame(oldIndex, newIndex);
+        Assertions.assertEquals(2, newIndex.getTablets().size());
+        TabletRange first = newIndex.getTablets().get(0).getRange();
+        TabletRange second = newIndex.getTablets().get(1).getRange();
+        Assertions.assertArrayEquals(boundary,
+                first.getRange().getUpperBound().getValues().get(0).getBytesValue());
+        Assertions.assertArrayEquals(boundary,
+                second.getRange().getLowerBound().getValues().get(0).getBytesValue());
+    }
+
+    // Two cuts that differ only in a byte that is not valid UTF-8 decode to the same text under lossy decoding,
+    // which made the middle child look empty and the split result be rejected.
+    @Test
+    public void testCheckSplitTabletRangesAcceptsCutsThatAreNotValidUtf8() throws Exception {
+        byte[] cut1 = {'a', (byte) 0xC3};
+        byte[] cut2 = {'a', (byte) 0xFF};
+        Assertions.assertEquals(new String(cut1, StandardCharsets.UTF_8), new String(cut2, StandardCharsets.UTF_8));
+        TabletRange first = rangeFromWire(null, cut1);
+        TabletRange middle = rangeFromWire(cut1, cut2);
+        TabletRange last = rangeFromWire(cut2, null);
+        SplitTabletJob.checkSplitTabletRanges(
+                List.of(new SplitTabletJob.ExpectedSplit(1L, List.of(11L, 12L, 13L), allRange())),
+                Map.of(11L, first, 12L, middle, 13L, last));
+    }
+
+    // Builds a range [lower, upper) the way a compute node's publish response reaches FE: the boundary bytes are
+    // written into the wire message and decoded by the protobuf codec, never passing through a String.
+    private static TabletRange rangeFromWire(byte[] lower, byte[] upper) throws Exception {
+        TabletRangePB pb = new TabletRangePB();
+        if (lower != null) {
+            pb.lowerBound = RangeDistributionPrunerTest.tuplePBFromWire(lower);
+            pb.lowerBoundIncluded = true;
+        }
+        if (upper != null) {
+            pb.upperBound = RangeDistributionPrunerTest.tuplePBFromWire(upper);
+            pb.upperBoundIncluded = false;
+        }
+        return TabletRange.fromProto(pb);
     }
 
     /**

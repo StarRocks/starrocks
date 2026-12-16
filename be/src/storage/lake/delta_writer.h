@@ -279,6 +279,14 @@ public:
         return *this;
     }
 
+    // Flexible partial update: the explicit PTabletWriterOpenRequest.flexible_partial_update flag (set by
+    // the sink from TOlapTableSink.flexible_partial_update). The writer never infers it from the slot
+    // names.
+    DeltaWriterBuilder& set_flexible_partial_update(bool flexible_partial_update) {
+        _flexible_partial_update = flexible_partial_update;
+        return *this;
+    }
+
     DeltaWriterBuilder& set_column_to_expr_value(const std::map<std::string, std::string>* column_to_expr_value) {
         _column_to_expr_value = column_to_expr_value;
         return *this;
@@ -333,6 +341,13 @@ public:
         return *this;
     }
 
+    // The destination table's enable_tablet_write_log property carried by the load request. When set,
+    // the writer records its write in be_tablet_write_log whatever config::enable_tablet_write_log says.
+    DeltaWriterBuilder& set_enable_tablet_write_log(bool enable_tablet_write_log) {
+        _enable_tablet_write_log = enable_tablet_write_log;
+        return *this;
+    }
+
     StatusOr<DeltaWriterPtr> build();
 
 private:
@@ -350,6 +365,7 @@ private:
     int64_t _max_buffer_size{0};
     bool _miss_auto_increment_column{false};
     PartialUpdateMode _partial_update_mode{PartialUpdateMode::ROW_MODE};
+    bool _flexible_partial_update{false};
     const std::map<std::string, std::string>* _column_to_expr_value{nullptr};
     PUniqueId _load_id;
     RuntimeProfile* _profile{nullptr};
@@ -360,6 +376,7 @@ private:
     std::shared_ptr<const TabletSchema> _tablet_schema;
     bool _force_build_vector_index_inline = false;
     std::shared_ptr<FlatJsonConfig> _flat_json_config;
+    bool _enable_tablet_write_log = false;
 };
 
 } // namespace starrocks::lake

@@ -347,7 +347,7 @@ public class HiveMetastoreApiConverter {
         try {
             hudiSchema = HoodieAvroUtils.createHoodieWriteSchema(schemaUtil.getTableAvroSchema());
         } catch (Exception e) {
-            throw new StarRocksConnectorException("Cannot get hudi table schema.");
+            throw new StarRocksConnectorException("Cannot get hudi table schema: " + e.getMessage(), e);
         }
 
         List<String> partitionColumnNames = toPartitionColumnNamesForHudiTable(table, hudiTableConfig);
@@ -371,6 +371,11 @@ public class HiveMetastoreApiConverter {
     }
 
     public static Partition toPartition(StorageDescriptor sd, Map<String, String> params) {
+        return toPartition(sd, params, 0);
+    }
+
+    // createTime: epoch seconds the metastore created the partition at, 0 when not known
+    public static Partition toPartition(StorageDescriptor sd, Map<String, String> params, long createTime) {
         requireNonNull(sd, "StorageDescriptor is null");
         Map<String, String> textFileParameters = Maps.newHashMap();
         textFileParameters.putAll(sd.getSerdeInfo().getParameters());
@@ -381,7 +386,8 @@ public class HiveMetastoreApiConverter {
                 .setFullPath(sd.getLocation())
                 .setInputFormat(toRemoteFileInputFormat(sd.getInputFormat()))
                 .setTextFileFormatDesc(toTextFileFormatDesc(textFileParameters, sd.getSerdeInfo().getSerializationLib()))
-                .setSplittable(RemoteFileInputFormat.isSplittable(sd.getInputFormat()));
+                .setSplittable(RemoteFileInputFormat.isSplittable(sd.getInputFormat()))
+                .setCreateTime(createTime);
 
         return partitionBuilder.build();
     }

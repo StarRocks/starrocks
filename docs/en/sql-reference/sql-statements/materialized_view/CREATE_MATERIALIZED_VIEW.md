@@ -78,6 +78,7 @@ SELECT select_expr[, select_expr ...]
   > - From v3.1 onwards, synchronous materialized views support complex expressions for SELECT and aggregate functions, for example, query statements such as `select b, sum(a + 1) as sum_a1, min(cast (a as bigint)) as min_a from table group by b` or `select abs(b) as col1, a + 1 as col2, cast(a as bigint) as col3 from table`. The following restrictions are imposed on the complex expression used for synchronous materialized views:
   >   - Each complex expression must have an alias and different aliases must be assigned to different complex expressions among all the synchronous materialized views of a base table. For example, query statements `select b, sum(a + 1) as sum_a from table group by b` and `select b, sum(a) as sum_a from table group by b` cannot be used to create synchronous materialized views for a same base table. You can set different aliases for a complex expression.
   >   - You can check whether your queries are rewritten by the synchronous materialized views created with complex expressions by executing `EXPLAIN <sql_statement>`. For more information, see [Query analysis](../../../best_practices/query_tuning/query_planning.md).
+  > - A synchronous materialized view can use `GEOGRAPHY` and `GEOMETRY` values inside expressions, including values nested in containers. Each output column of the synchronous materialized view must have a type that neither is nor contains `GEOGRAPHY` or `GEOMETRY`. For example, the view can use `length(ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1]))`.
 
 - WHERE (optional)
 
@@ -124,7 +125,7 @@ The view owns its range tablet layout and sort keys. For an aggregate view, all 
 
 The existing single-table, expression and base-table model restrictions still apply. Range synchronous views do not support shared-nothing clusters or Primary Key base tables. On a base table with an `AUTO_INCREMENT` column, a view column cannot be computed from that column; selecting the column itself or filtering on it in `WHERE` is supported. Each logical partition must have exactly one physical partition during creation; multiple logical partitions are supported. Complete a coordinated upgrade of all FEs before creating these views: older FEs cannot safely reconstruct their range-view metadata. Upgrade all CNs before splitting or merging tablets of these views.
 
-On a base table with `colocate_with`, the view's sort key must start with the colocated columns, in the same order and with the same types. The sort key of a synchronous materialized view is its leading non-aggregated columns, in `SELECT` order. For a view without `GROUP BY`, aggregation, or `DISTINCT`, the sort key is a prefix of the `SELECT` list (at most three columns and 36 bytes; it ends with the first VARCHAR column, or before the first column whose type cannot be a key, such as FLOAT or DOUBLE), and `ORDER BY` does not change it. To choose the sort key of such a projection, use `ALTER TABLE ... ADD ROLLUP ... ORDER BY (...)` instead.
+Synchronous views on base tables with `colocate_with` are supported from v4.2.1 onwards. On a base table with `colocate_with`, the view's sort key must start with the colocated columns, in the same order and with the same types. The sort key of a synchronous materialized view is its leading non-aggregated columns, in `SELECT` order. For a view without `GROUP BY`, aggregation, or `DISTINCT`, the sort key is a prefix of the `SELECT` list (at most three columns and 36 bytes; it ends with the first VARCHAR column, or before the first column whose type cannot be a key, such as FLOAT or DOUBLE), and `ORDER BY` does not change it. To choose the sort key of such a projection, use `ALTER TABLE ... ADD ROLLUP ... ORDER BY (...)` instead.
 
 Range synchronous views reject expressions whose generated MV column name conflicts with a real base-table column. For example, `SUM(v)` cannot be used if the base table already contains `mv_sum_v`. Rename the conflicting base column or use a different expression alias where applicable. Directly selecting a real base-table column whose name starts with `mv_` is supported.
 
@@ -198,7 +199,9 @@ CREATE MATERIALIZED VIEW [IF NOT EXISTS] [database.]<mv_name>
 -- refresh_moment
     [IMMEDIATE | DEFERRED]
 -- refresh_scheme
-    [ASYNC | SCHEDULE [START (<start_time>)] EVERY (INTERVAL <refresh_interval>) | MANUAL]
+    [ON_CHANGE
+     | {ASYNC | SCHEDULE} [START (<start_time>)] EVERY (INTERVAL <refresh_interval>)
+     | MANUAL]
 ]
 -- partition_expression
 [PARTITION BY 
@@ -283,7 +286,7 @@ The refresh moment of the materialized view. Default value: `IMMEDIATE`. Valid v
 
 The refresh strategy of the asynchronous materialized view. Valid values:
 
-- `ASYNC`: Automatic refresh mode. Each time the base table data changes, the materialized view is automatically refreshed. This mode applies only to materialized views whose base tables are all StarRocks internal tables or materialized views. Creating an `ASYNC` materialized view on external tables without a refresh interval fails.
+- `ON_CHANGE`: Base-table-change-triggered refresh mode. Each time the base table data changes, the materialized view is automatically refreshed. This mode applies only to materialized views whose base tables are all StarRocks internal tables or materialized views. Creating an `ON_CHANGE` materialized view on external tables fails. The legacy form `ASYNC` (without `EVERY`) is still accepted for backward compatibility but `SHOW CREATE MATERIALIZED VIEW` always renders this mode with `ON_CHANGE`.
 - `SCHEDULE [START (<start_time>)] EVERY(INTERVAL <interval>)`: Regular refresh mode. The materialized view is refreshed regularly at the interval defined. You can specify the interval as `EVERY (interval n day/hour/minute/second)` using the following units: `DAY`, `HOUR`, `MINUTE`, and `SECOND`. The default value is `10 MINUTE`. You can further specify the refresh start time as `START('yyyy-MM-dd hh:mm:ss')`. If the start time is not specified, the current time is used. Example: `SCHEDULE START ('2023-09-12 16:30:25') EVERY (INTERVAL 5 MINUTE)`. The legacy form `ASYNC [START (...)] EVERY (...)` is still accepted for backward compatibility but `SHOW CREATE MATERIALIZED VIEW` always renders the scheduled form with `SCHEDULE`.
 - `MANUAL`: Manual refresh mode. The materialized view will not be refreshed unless you trigger a refresh task manually.
 
@@ -415,7 +418,7 @@ Properties of the asynchronous materialized view. You can modify the properties 
     See [Example 6](#examples) for detailed instructions on the `force_mv` semantic and `partition_retention_condition`.
 
 - `storage_volume`: The name of the storage volume used to store the asynchronous materialized view you want to create if you are using a shared-data cluster. This property is supported from v3.1 onwards. If this property is not specified, the storage volume of the database is used; if the database has no storage volume, the default storage volume is used. Example: `"storage_volume" = "def_volume"`.
-- `file_bundling`: Whether to enable the File Bundling optimization for the asynchronous materialized view. This property is supported only for shared-data clusters, from v26.2 onwards. If this property is not specified, the FE configuration `enable_file_bundling` (Default: `true`) decides. Existing materialized views keep File Bundling disabled after the upgrade. You can change this property with [ALTER MATERIALIZED VIEW](ALTER_MATERIALIZED_VIEW.md). For what File Bundling does and the restrictions on changing it, see the `file_bundling` property in [CREATE TABLE](../table_bucket_part_index/CREATE_TABLE.md).
+- `file_bundling`: Whether to enable the File Bundling optimization for the asynchronous materialized view. This property is supported only for shared-data clusters, from v4.2.1 onwards. If this property is not specified, the FE configuration `enable_file_bundling` (Default: `true`) decides. Existing materialized views keep File Bundling disabled after the upgrade. You can change this property with [ALTER MATERIALIZED VIEW](ALTER_MATERIALIZED_VIEW.md). For what File Bundling does and the restrictions on changing it, see the `file_bundling` property in [CREATE TABLE](../table_bucket_part_index/CREATE_TABLE.md).
 - `force_external_table_query_rewrite`: Whether to enable query rewrite for external catalog-based materialized views. This property is supported from v3.2. Valid values:
   - `true`(Default value since v3.2): Enable query rewrite for external catalog-based materialized views.
   - `false`: Disable query rewrite for external catalog-based materialized views.
@@ -909,7 +912,7 @@ Example 1: Create a non-partitioned materialized view.
 CREATE MATERIALIZED VIEW lo_mv1
 DISTRIBUTED BY HASH(`lo_orderkey`)
 ORDER BY (`lo_custkey`)
-REFRESH ASYNC
+REFRESH ON_CHANGE
 AS
 select
     lo_orderkey, 
@@ -929,7 +932,7 @@ CREATE MATERIALIZED VIEW lo_mv2
 PARTITION BY `lo_orderdate`
 DISTRIBUTED BY HASH(`lo_orderkey`)
 ORDER BY (`lo_custkey`)
-REFRESH ASYNC START('2023-07-01 10:00:00') EVERY (interval 1 day)
+REFRESH SCHEDULE START('2023-07-01 10:00:00') EVERY (interval 1 day)
 AS
 select
     lo_orderkey,
@@ -945,7 +948,7 @@ group by lo_orderkey, lo_orderdate, lo_custkey;
 CREATE MATERIALIZED VIEW order_mv1
 PARTITION BY date_trunc('month', `dt`)
 DISTRIBUTED BY HASH(`order_id`)
-REFRESH ASYNC START('2023-07-01 10:00:00') EVERY (interval 1 day)
+REFRESH SCHEDULE START('2023-07-01 10:00:00') EVERY (interval 1 day)
 AS
 select
     dt,
@@ -1118,7 +1121,7 @@ CREATE MATERIALIZED VIEW lo_mv2
 PARTITION BY `lo_orderdate`
 DISTRIBUTED BY HASH(`lo_orderkey`)
 ORDER BY (`lo_custkey`)
-REFRESH ASYNC START('2023-07-01 10:00:00') EVERY (interval 1 day)
+REFRESH SCHEDULE START('2023-07-01 10:00:00') EVERY (interval 1 day)
 AS
 select
     lo_orderkey,

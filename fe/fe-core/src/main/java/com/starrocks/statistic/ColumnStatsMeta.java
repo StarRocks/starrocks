@@ -18,6 +18,7 @@ import com.google.gson.annotations.SerializedName;
 
 import java.time.LocalDateTime;
 import java.util.HashSet;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
 
@@ -56,6 +57,24 @@ public class ColumnStatsMeta {
     // and nothing else about them needs to be understood to tell a partial collection from a whole one.
     @SerializedName("requestedPartitionCount")
     private int requestedPartitionCount;
+
+    // Whole-table distinct count estimated at collection time, for a column whose rows come from a scan the
+    // bounded-cost budget truncated inside an unpartitioned table (see
+    // ExternalFullStatisticsCollectJob#estimateSampleNdv). The stored HLL only counts the sampled rows and
+    // cannot be scaled, and with one partition there is nothing for the read-time partition extrapolation
+    // to work with, so the estimate is recorded here and used in place of the sketch's count. 0 = none,
+    // which is also what entries written before this existed read as.
+    @SerializedName("sampleNdvEstimate")
+    private double sampleNdvEstimate;
+
+    // Whole-table row and null counts estimated by strata when the sample was collected (see
+    // ExternalSampleStatisticsCollectJob#estimateStrata); 0 when none was made, and then the read path
+    // extrapolates from the sampled partitions as before.
+    @SerializedName("sampleRowCountEstimate")
+    private double sampleRowCountEstimate;
+
+    @SerializedName("sampleNullCountEstimate")
+    private double sampleNullCountEstimate;
 
     public ColumnStatsMeta(String columnName, StatsConstants.AnalyzeType type, LocalDateTime updateTime) {
         this(columnName, type, updateTime, new HashSet<>(), -1);
@@ -113,6 +132,30 @@ public class ColumnStatsMeta {
         return requestedPartitionCount;
     }
 
+    public double getSampleNdvEstimate() {
+        return sampleNdvEstimate;
+    }
+
+    public void setSampleNdvEstimate(double sampleNdvEstimate) {
+        this.sampleNdvEstimate = sampleNdvEstimate;
+    }
+
+    public double getSampleRowCountEstimate() {
+        return sampleRowCountEstimate;
+    }
+
+    public void setSampleRowCountEstimate(double sampleRowCountEstimate) {
+        this.sampleRowCountEstimate = sampleRowCountEstimate;
+    }
+
+    public double getSampleNullCountEstimate() {
+        return sampleNullCountEstimate;
+    }
+
+    public void setSampleNullCountEstimate(double sampleNullCountEstimate) {
+        this.sampleNullCountEstimate = sampleNullCountEstimate;
+    }
+
     /**
      * Whether the collection that wrote this entry left partitions of its own request uncollected, so the
      * column should be collected again even if nothing about the table has changed since.
@@ -152,6 +195,11 @@ public class ColumnStatsMeta {
                     ? String.format(",incomplete_of=%d", requestedPartitionCount) : "";
             return String.format("(%s,%s,sampled_partition_size=%d,all_partition_size=%d%s)", columnName, type,
                     sampledPartitionsHashValue.size(), allPartitionSize, incomplete);
+        } else if (isExternalTable && sampleRowCountEstimate > 0) {
+            return String.format(Locale.ROOT, "(%s,%s,sample_rows_estimate=%.0f,sample_ndv_estimate=%.0f)", columnName,
+                    type, sampleRowCountEstimate, sampleNdvEstimate);
+        } else if (isExternalTable && sampleNdvEstimate > 0) {
+            return String.format(Locale.ROOT, "(%s,%s,sample_ndv_estimate=%.0f)", columnName, type, sampleNdvEstimate);
         } else {
             return String.format("(%s,%s)", columnName, type.toString());
         }

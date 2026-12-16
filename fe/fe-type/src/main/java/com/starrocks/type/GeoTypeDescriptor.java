@@ -14,33 +14,70 @@
 
 package com.starrocks.type;
 
+import com.google.common.base.Ascii;
+import com.google.gson.annotations.SerializedName;
+
 import java.util.Objects;
 
-/** Immutable semantic type metadata; column representation belongs to the column/transport layer. */
-public record GeoTypeDescriptor(LogicalType logicalType, CoordinateSystem coordinateSystem,
-                                EdgeAlgorithm edgeAlgorithm, String crs, Integer srid) {
+/**
+ * Immutable semantic type metadata; column representation belongs to the column/transport layer.
+ * <p>
+ * A plain class rather than a record: FE's GSON version cannot read a record back from FE metadata.
+ */
+public final class GeoTypeDescriptor {
+    @SerializedName(value = "logicalType")
+    private final LogicalType logicalType;
+    @SerializedName(value = "edgeAlgorithm")
+    private final EdgeAlgorithm edgeAlgorithm;
+    @SerializedName(value = "crs")
+    private final String crs;
+    @SerializedName(value = "srid")
+    private final Integer srid;
+
     public enum LogicalType {
         UNKNOWN, GEOGRAPHY, GEOMETRY
-    }
-
-    public enum CoordinateSystem {
-        UNKNOWN, SPHERICAL, CARTESIAN
     }
 
     public enum EdgeAlgorithm {
         UNKNOWN, SPHERICAL, VINCENTY, THOMAS, ANDOYER, KARNEY, PLANAR
     }
 
-    public GeoTypeDescriptor {
-        Objects.requireNonNull(logicalType);
-        Objects.requireNonNull(coordinateSystem);
-        Objects.requireNonNull(edgeAlgorithm);
-        Objects.requireNonNull(crs);
+    /** Creates a descriptor by canonicalizing the CRS and preserving the supplied optional SRID. */
+    public GeoTypeDescriptor(LogicalType logicalType, EdgeAlgorithm edgeAlgorithm, String crs, Integer srid) {
+        this.logicalType = Objects.requireNonNull(logicalType);
+        this.edgeAlgorithm = Objects.requireNonNull(edgeAlgorithm);
+        this.crs = Ascii.toUpperCase(Objects.requireNonNull(crs));
+        this.srid = srid;
+    }
+
+    public LogicalType logicalType() {
+        return logicalType;
+    }
+
+    public EdgeAlgorithm edgeAlgorithm() {
+        return edgeAlgorithm;
+    }
+
+    public String crs() {
+        return crs;
+    }
+
+    public Integer srid() {
+        return srid;
+    }
+
+    public static GeoTypeDescriptor geography(String crs) {
+        return createWithDerivedSrid(LogicalType.GEOGRAPHY, EdgeAlgorithm.SPHERICAL, crs);
     }
 
     public static GeoTypeDescriptor geometry(String crs) {
-        return new GeoTypeDescriptor(LogicalType.GEOMETRY, CoordinateSystem.CARTESIAN,
-                EdgeAlgorithm.PLANAR, crs, deriveSrid(crs));
+        return createWithDerivedSrid(LogicalType.GEOMETRY, EdgeAlgorithm.PLANAR, crs);
+    }
+
+    private static GeoTypeDescriptor createWithDerivedSrid(
+            LogicalType logicalType, EdgeAlgorithm edgeAlgorithm, String crs) {
+        String canonicalCrs = Ascii.toUpperCase(crs);
+        return new GeoTypeDescriptor(logicalType, edgeAlgorithm, canonicalCrs, deriveSrid(canonicalCrs));
     }
 
     public void validate(PrimitiveType primitive) {
@@ -55,7 +92,6 @@ public record GeoTypeDescriptor(LogicalType logicalType, CoordinateSystem coordi
         boolean sphericalEdge = edgeAlgorithm != EdgeAlgorithm.UNKNOWN && edgeAlgorithm != EdgeAlgorithm.PLANAR;
         if ((primitive != PrimitiveType.GEOGRAPHY && primitive != PrimitiveType.GEOMETRY)
                 || logicalType != (geography ? LogicalType.GEOGRAPHY : LogicalType.GEOMETRY)
-                || coordinateSystem != (geography ? CoordinateSystem.SPHERICAL : CoordinateSystem.CARTESIAN)
                 || (geography ? !sphericalEdge : edgeAlgorithm != EdgeAlgorithm.PLANAR)) {
             throw new IllegalArgumentException("Native geo primitive conflicts with its semantic descriptor");
         }
@@ -63,8 +99,31 @@ public record GeoTypeDescriptor(LogicalType logicalType, CoordinateSystem coordi
 
     public boolean isSemanticallyCompatible(GeoTypeDescriptor other) {
         return other != null && !crs.isEmpty() && logicalType == other.logicalType
-                && coordinateSystem == other.coordinateSystem && edgeAlgorithm == other.edgeAlgorithm
-                && crs.equals(other.crs);
+                && edgeAlgorithm == other.edgeAlgorithm && crs.equals(other.crs);
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) {
+            return true;
+        }
+        if (!(o instanceof GeoTypeDescriptor)) {
+            return false;
+        }
+        GeoTypeDescriptor other = (GeoTypeDescriptor) o;
+        return logicalType == other.logicalType && edgeAlgorithm == other.edgeAlgorithm
+                && Objects.equals(crs, other.crs) && Objects.equals(srid, other.srid);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(logicalType, edgeAlgorithm, crs, srid);
+    }
+
+    @Override
+    public String toString() {
+        return "GeoTypeDescriptor[logicalType=" + logicalType + ", edgeAlgorithm=" + edgeAlgorithm + ", crs=" + crs
+                + ", srid=" + srid + "]";
     }
 
     private static Integer deriveSrid(String crs) {

@@ -71,6 +71,12 @@ public:
 
     faststring* finish() override;
 
+    // Asks the builder of the page finish() returned: a bitshuffle page of dictionary codes, or a plain page once the
+    // dictionary is full.
+    bool shrinking_saves_a_size_class(const faststring& page) const override {
+        return _data_page_builder->shrinking_saves_a_size_class(page);
+    }
+
     void reset() override;
 
     uint32_t count() const override;
@@ -78,6 +84,8 @@ public:
     uint64_t size() const override;
 
     faststring* get_dictionary_page() override;
+
+    void reserve_dictionary(size_t bytes) override;
 
     Status get_first_value(void* value) const override;
 

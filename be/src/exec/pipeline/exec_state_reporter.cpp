@@ -19,6 +19,7 @@
 
 #include <memory>
 #include <sstream>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -35,11 +36,13 @@
 #include "common/util/thrift_client_cache.h"
 #include "exec/pipeline/fragment_context.h"
 #include "exec/pipeline/query_context.h"
+#include "exec/runtime/pipeline.h"
 #include "exec/runtime_compat/runtime_state_helper.h"
 #include "exec_primitive/pipeline/primitives/pipeline_metrics.h"
 #include "gen_cpp/FrontendService.h"
 #include "platform/thrift_rpc_helper.h"
 #include "runtime/current_thread.h"
+#include "runtime/kafka_scan_range_report.h"
 #include "runtime/mem_tracker.h"
 #include "runtime/runtime_env.h"
 
@@ -50,11 +53,20 @@ DEFINE_FAIL_POINT(report_exec_state_failed_status);
 namespace {
 
 RuntimeProfile* build_merged_instance_profile(QueryRuntimeState* query_runtime_state, FragmentContext* fragment_ctx,
-                                              ObjectPool* obj_pool) {
+                                              ObjectPool* obj_pool, bool done) {
     auto* instance_profile = fragment_ctx->runtime_state()->runtime_profile();
 
     if (query_runtime_state->profile_level() >= TPipelineProfileLevel::type::DETAIL) {
         return instance_profile;
+    }
+
+    std::unordered_set<const RuntimeProfile*> unprepared_pipeline_profiles;
+    if (!done) {
+        fragment_ctx->iterate_pipeline([&unprepared_pipeline_profiles](Pipeline* pipeline) {
+            if (!pipeline->is_drivers_prepared()) {
+                unprepared_pipeline_profiles.insert(pipeline->runtime_profile());
+            }
+        });
     }
 
     RuntimeProfile* new_instance_profile = nullptr;
@@ -72,6 +84,9 @@ RuntimeProfile* build_merged_instance_profile(QueryRuntimeState* query_runtime_s
 
     std::vector<RuntimeProfile*> merged_driver_profiles;
     for (auto* pipeline_profile : pipeline_profiles) {
+        if (!unprepared_pipeline_profiles.empty() && unprepared_pipeline_profiles.contains(pipeline_profile)) {
+            continue;
+        }
         std::vector<RuntimeProfile*> driver_profiles;
         pipeline_profile->get_children(&driver_profiles);
 
@@ -176,8 +191,9 @@ std::unique_ptr<TReportExecStatusParams> ExecStateReporter::create_report_exec_s
                 params.delta_urls.push_back(to_http_path(master_token, it));
             }
         }
+        // An instance that only reads a stream load pipe and sends its rows on still reports the bytes it received.
         if (runtime_state->num_rows_load_sink() > 0 || runtime_state->num_rows_load_filtered() > 0 ||
-            runtime_state->num_rows_load_unselected() > 0) {
+            runtime_state->num_rows_load_unselected() > 0 || runtime_state->num_bytes_received_from_stream() > 0) {
             params.__isset.load_counters = true;
             static std::string s_dpp_normal_all = "dpp.norm.ALL";
             static std::string s_dpp_abnormal_all = "dpp.abnorm.ALL";
@@ -188,6 +204,11 @@ std::unique_ptr<TReportExecStatusParams> ExecStateReporter::create_report_exec_s
             params.load_counters.emplace(s_dpp_abnormal_all, std::to_string(runtime_state->num_rows_load_filtered()));
             params.load_counters.emplace(s_unselected_rows, std::to_string(runtime_state->num_rows_load_unselected()));
             params.load_counters.emplace(s_loaded_bytes, std::to_string(runtime_state->num_bytes_load_sink()));
+            if (runtime_state->num_bytes_received_from_stream() > 0) {
+                static std::string s_received_bytes = "received.bytes";
+                params.load_counters.emplace(s_received_bytes,
+                                             std::to_string(runtime_state->num_bytes_received_from_stream()));
+            }
         }
         if (!runtime_state->get_error_log_file_path().empty()) {
             params.__set_tracking_url(to_load_error_http_path(runtime_state->get_error_log_file_path()));
@@ -220,6 +241,13 @@ std::unique_ptr<TReportExecStatusParams> ExecStateReporter::create_report_exec_s
             for (auto& info : runtime_state->sink_commit_infos()) {
                 params.sink_commit_infos.push_back(info);
             }
+        }
+        // A Kafka scan range merges what it consumed before its scanner can reach the end of its pipe, so the final
+        // report, built after every driver has finished, covers all the scan ranges of the instance.
+        const auto& kafka_scan_range_report = runtime_state->kafka_scan_range_report();
+        if (done && kafka_scan_range_report != nullptr) {
+            kafka_scan_range_report->to_thrift(&params.kafka_scan_range_report);
+            params.__isset.kafka_scan_range_report = true;
         }
     }
 
@@ -255,7 +283,7 @@ void ExecStateReporter::report_exec_state(QueryContext* query_ctx, FragmentConte
     DCHECK(query_runtime_state != nullptr);
     ObjectPool obj_pool;
     if (query_runtime_state->enable_profile()) {
-        profile = build_merged_instance_profile(query_runtime_state, fragment_ctx, &obj_pool);
+        profile = build_merged_instance_profile(query_runtime_state, fragment_ctx, &obj_pool, done);
 
         // Add counters for query level memory and cpu usage, these two metrics will be specially handled at the frontend
         auto* query_peak_memory = profile->add_counter(

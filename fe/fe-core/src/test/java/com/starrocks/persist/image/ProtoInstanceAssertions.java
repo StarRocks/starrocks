@@ -1,0 +1,74 @@
+// Copyright 2021-present StarRocks, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package com.starrocks.persist.image;
+
+import com.google.protobuf.Descriptors;
+import com.google.protobuf.Message;
+
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/** Checks actual writer output, including polymorphic objects nested in other messages. */
+public final class ProtoInstanceAssertions {
+    // Each list follows the stable nonzero Kind numbers, starting at 1; empty names mean no subtype fields.
+    static final Map<String, List<String>> INSTANCES_BY_KIND = Map.ofEntries(
+            Map.entry("ComputeResourcePB", List.of(
+                    "warehouse")),
+            Map.entry("FunctionPB", List.of(
+                    "scalar", "aggregate", "table", "sql")),
+            Map.entry("ResourcePB", List.of(
+                    "spark_resource", "hive_resource", "iceberg_resource", "hudi_resource", "odbc_catalog_resource",
+                    "jdbc_resource")),
+            Map.entry("TypePB", List.of(
+                    "scalar", "array", "map", "struct", "", "", "")));
+
+    private ProtoInstanceAssertions() {
+    }
+
+    public static <P extends Message> P assertInstances(P message) {
+        Descriptors.Descriptor descriptor = message.getDescriptorForType();
+        List<String> expected = INSTANCES_BY_KIND.get(descriptor.getName());
+        Descriptors.OneofDescriptor oneof = descriptor.getRealOneofs().stream()
+                .filter(value -> value.getName().equals("instance")).findFirst().orElse(null);
+        if (oneof != null) {
+            assertNotNull(expected, descriptor.getFullName());
+        }
+        if (expected != null) {
+            Descriptors.EnumValueDescriptor kind =
+                    (Descriptors.EnumValueDescriptor) message.getField(descriptor.findFieldByName("kind"));
+            String context = descriptor.getName() + "." + kind.getName();
+            int number = kind.getNumber();
+            assertTrue(number > 0 && number <= expected.size(), context);
+            Descriptors.FieldDescriptor instance = oneof == null ? null : message.getOneofFieldDescriptor(oneof);
+            assertEquals(expected.get(number - 1), instance == null ? "" : instance.getName(), context);
+        }
+        for (Map.Entry<Descriptors.FieldDescriptor, Object> field : message.getAllFields().entrySet()) {
+            if (field.getKey().getJavaType() == Descriptors.FieldDescriptor.JavaType.MESSAGE) {
+                if (field.getKey().isRepeated()) {
+                    for (Object child : (List<?>) field.getValue()) {
+                        assertInstances((Message) child);
+                    }
+                } else {
+                    assertInstances((Message) field.getValue());
+                }
+            }
+        }
+        return message;
+    }
+}

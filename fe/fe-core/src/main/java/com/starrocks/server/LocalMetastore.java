@@ -2928,7 +2928,8 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
         } finally {
             locker.unLockDatabase(db.getId(), LockType.WRITE);
         }
-        if (table != null && isForceDrop) {
+        // A temporary table is deleted on every drop, forced or not, as on the leader (Database#dropTemporaryTable).
+        if (table != null && (isForceDrop || table.isTemporaryTable())) {
             table.delete(db.getId(), true);
         }
     }
@@ -3200,18 +3201,21 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
     }
 
     /**
-     * Get Table descriptor and materialized index for the materialized view index specific by `dbName`.`tblName`
+     * Get the tables and materialized indexes of every visible rollup or synchronous materialized view named
+     * `dbName`.`indexName`. The base index of a table is left out.
      *
-     * @param dbName  - the string represents the database name
-     * @param tblName - the string represents the table name
-     * @return a Table instance
+     * @param dbName    - the string represents the database name
+     * @param indexName - the string represents the rollup or synchronous materialized view name
+     * @param sessionId - the session reading it: the temporary tables of other sessions are left out
+     * @return each matching index with its table; empty when there is none or the database does not exist
      */
-    public Pair<Table, MaterializedIndexMeta> getMaterializedViewIndex(String dbName, String tblName) {
+    public List<Pair<Table, MaterializedIndexMeta>> getMaterializedViewIndexes(String dbName, String indexName,
+                                                                               UUID sessionId) {
         Database database = getDb(dbName);
         if (database == null) {
-            return null;
+            return List.of();
         }
-        return database.getMaterializedViewIndex(tblName);
+        return database.getMaterializedViewIndexes(indexName, sessionId);
     }
 
     public Table getTableIncludeRecycleBin(Database db, long tableId) {
@@ -4565,6 +4569,18 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
         appliers.add(() -> table.setEnableStatisticAutoCollect(enable));
     }
 
+    private void alterEnableTabletWriteLog(OlapTable table,
+                                           Map<String, String> properties,
+                                           List<Runnable> appliers) throws DdlException {
+        if (!table.isCloudNativeTable()) {
+            throw new DdlException("Property " + PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG +
+                    " can only be set for cloud native tables");
+        }
+        boolean enable = PropertyAnalyzer.analyzeBooleanPropStrictly(properties,
+                PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG, false);
+        appliers.add(() -> table.setEnableTabletWriteLog(enable));
+    }
+
     private void alterCloudNativeFastSchemaEvolutionV2(OlapTable table,
                                                        Map<String, String> properties,
                                                        List<Runnable> appliers) {
@@ -4769,6 +4785,9 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
         }
         if (propertiesToPersist.containsKey(PropertyAnalyzer.PROPERTIES_ENABLE_STATISTIC_AUTO_COLLECT)) {
             alterEnableStatisticAutoCollect(table, properties, appliers);
+        }
+        if (propertiesToPersist.containsKey(PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG)) {
+            alterEnableTabletWriteLog(table, properties, appliers);
         }
         if (propertiesToPersist.containsKey(PropertyAnalyzer.PROPERTIES_CLOUD_NATIVE_FAST_SCHEMA_EVOLUTION_V2)) {
             alterCloudNativeFastSchemaEvolutionV2(table, properties, appliers);

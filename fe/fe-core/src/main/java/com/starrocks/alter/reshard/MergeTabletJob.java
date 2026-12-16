@@ -14,6 +14,7 @@
 
 package com.starrocks.alter.reshard;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.gson.annotations.SerializedName;
 import com.staros.proto.FileCacheInfo;
@@ -46,6 +47,7 @@ import com.starrocks.proto.TxnInfoPB;
 import com.starrocks.proto.TxnTypePB;
 import com.starrocks.proto.VectorIndexBuildInfoPB;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.LeaderLease;
 import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.thrift.TStorageMedium;
 import com.starrocks.thrift.TTabletReshardJobsItem;
@@ -191,8 +193,8 @@ public class MergeTabletJob extends TabletReshardJob {
 
     /*
      * The table was already moved to TABLET_RESHARD by init() at admission time.
-     * 1. Begin transaction (allocate transaction id)
-     * 2. Create new shards on StarOS
+     * 1. Create new shards on StarOS
+     * 2. Begin transaction (allocate transaction id)
      * 3. Commit transaction (update next version)
      * 4. Add new tablets to inverted index
      * 5. Register resharding tablets
@@ -201,18 +203,23 @@ public class MergeTabletJob extends TabletReshardJob {
      */
     @Override
     protected void runPendingJob() {
-        // 1. Begin transaction (allocate transaction id)
-        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
-        transactionId = globalStateMgr.getGlobalTransactionMgr().getTransactionIDGenerator().getNextTransactionId();
-
-        // 2. Create new shards on StarOS — the last "abortable" step before the no-abort
-        //    boundary below. TABLET_RESHARD does not block every DDL: partitions can be added,
+        // 1. Create new shards on StarOS — the last "abortable" step before the no-abort
+        //    boundary below. The request runs on the lake alter publish pool, so the job stays
+        //    PENDING and comes back here on the next rounds until the shards exist.
+        //    TABLET_RESHARD does not block every DDL: partitions can be added,
         //    dropped or replaced and the table renamed or swapped meanwhile, so the table and the
         //    job's partitions are resolved under the table READ lock; the StarOS RPCs then run
-        //    without it. If this throws, run() catches, abort() fires (state still PENDING),
-        //    runAbortingJob unwinds the FE-side mutations, and any orphan staros shards from a
-        //    partial RPC are reaped by StarMgrMetaSyncer's diff-and-purge cycle.
-        createShardsOnStarOS();
+        //    without it. If the creation fails, the round that finds it throws, run() catches,
+        //    abort() fires (state still PENDING), runAbortingJob unwinds the FE-side mutations,
+        //    and any orphan staros shards from a partial RPC are reaped by StarMgrMetaSyncer's
+        //    diff-and-purge cycle.
+        if (!pollShardCreation(this::createShardsOnStarOS)) {
+            return;
+        }
+
+        // 2. Begin transaction (allocate transaction id)
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        transactionId = globalStateMgr.getGlobalTransactionMgr().getTransactionIDGenerator().getNextTransactionId();
 
         // 3. Commit transaction (update next version)
         // NOTE: After updateNextVersions(), the table's next version is advanced.
@@ -268,9 +275,9 @@ public class MergeTabletJob extends TabletReshardJob {
     /*
      * 1. Publish the merge transaction, update new tablet ranges
      * 2. Re-arm the colocate checker if any new tablet crosses a ColocateRange boundary
-     * 3. Add the new versions of materialized index to catalog
-     * 4. Get end transaction id
-     * 5. Set job state to CLEANING
+     * 3. Get end transaction id
+     * 4. Set job state to CLEANING
+     * 5. Add the new versions of materialized index to catalog
      */
     @Override
     protected void runRunningJob() {
@@ -384,19 +391,26 @@ public class MergeTabletJob extends TabletReshardJob {
         //    pre-existing spanning tablet through as an identical replacement).
         applyColocateRangeMergeResult();
 
-        // 3. Add the new versions of materialized index to catalog
-        addNewMaterializedIndexes();
+        // 3-5. Under one table WRITE lock, journaling CLEANING before the new indexes make the commit version visible
+        // (see journalCleaningThenInstall for why the order matters).
+        MergeTabletJob cleaningRecord = (MergeTabletJob) newCleaningRecord();
+        try (LockedObject<OlapTable> lockedTable = getLockedTable(LockType.WRITE)) {
+            OlapTable olapTable = lockedTable.get();
+            checkNewIndexesInstallable(olapTable, reshardingPhysicalPartitions);
+            // Taken under this lock, before the install: a writer gets its transaction id before it resolves the
+            // tablets to write under the table READ lock, so a writer whose id is at or above this one sees the new
+            // layout.
+            cleaningRecord.endTransactionId = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
+                    .getTransactionIDGenerator().peekNextTransactionId();
+            journalCleaningThenInstall(cleaningRecord, () -> {
+                endTransactionId = cleaningRecord.endTransactionId;
+                addNewMaterializedIndexes(olapTable);
+            });
+        }
 
-        // 3b. Now that the merged tablets are visible, proactively enqueue them for async
+        // Now that the merged tablets are visible, proactively enqueue them for async
         // vector-index build (leader-only path; no-op for non-async-vector-index tables).
         VectorIndexBuildScheduler.onReshardComplete(dbId, tableId, reshardingPhysicalPartitions.keySet());
-
-        // 4. Get end transaction id
-        endTransactionId = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getTransactionIDGenerator()
-                .peekNextTransactionId();
-
-        // 5. Set job state to CLEANING
-        setJobState(JobState.CLEANING);
     }
 
     /*
@@ -737,43 +751,47 @@ public class MergeTabletJob extends TabletReshardJob {
         }
     }
 
+    // Replays the install of a CLEANING record. Checks everything first, so a layout that cannot be installed is not
+    // installed halfway.
     private void addNewMaterializedIndexes() {
         try (LockedObject<OlapTable> lockedTable = getLockedTable(LockType.WRITE)) {
             OlapTable olapTable = lockedTable.get();
-            for (ReshardingPhysicalPartition reshardingPhysicalPartition : reshardingPhysicalPartitions.values()) {
-                PhysicalPartition physicalPartition = olapTable
-                        .getPhysicalPartition(reshardingPhysicalPartition.getPhysicalPartitionId());
-                if (physicalPartition == null) {
-                    continue;
-                }
+            checkNewIndexesInstallable(olapTable, reshardingPhysicalPartitions);
+            addNewMaterializedIndexes(olapTable);
+        }
+    }
 
-                long commitVersion = reshardingPhysicalPartition.getCommitVersion();
-                Preconditions.checkState(commitVersion == physicalPartition.getVisibleVersion() + 1,
-                        "commit version: " + commitVersion + ", visible version: "
-                                + physicalPartition.getVisibleVersion());
-
-                physicalPartition.setVisibleVersion(commitVersion, stateStartedTimeMs);
-
-                for (ReshardingMaterializedIndex reshardingIndex : reshardingPhysicalPartition
-                        .getReshardingIndexes().values()) {
-                    MaterializedIndex newIndex = reshardingIndex.getMaterializedIndex();
-                    newIndex.setTakeoverVersion(commitVersion);
-                    physicalPartition.addMaterializedIndex(newIndex,
-                            newIndex.getMetaId() == olapTable.getBaseIndexMetaId());
-                }
+    // The caller holds the table WRITE lock and has run checkNewIndexesInstallable under it.
+    private void addNewMaterializedIndexes(OlapTable olapTable) {
+        // Installing the new materialized indexes changes both the writable and queryable tablet
+        // layouts. A query that captured the old layout during planning (OlapScanNode fills
+        // scanTabletIds from getQueryableIndex(), then mapTabletsToPartitions() re-reads it) would
+        // otherwise hard-fail
+        // at plan build ("Invalid tablet id ... may have been dropped") or hand a CN a stale
+        // tablet/version whose metadata object no longer exists. Bump the table's optimistic
+        // version so StatementPlanner's retry loop (OptimisticVersion.validateTableUpdate) detects
+        // the change and re-plans against the new layout. Mirrors SplitTabletJob's bump at the
+        // same commit point. This runs on both the leader (runRunningJob) and the replay path
+        // (replayCleaningJob), so followers re-plan too. Before the install: a lock-free plan resolves the
+        // layout after it recorded the versions, and must not pair the merged tablets with an older one.
+        olapTable.lastSchemaUpdateTime.set(System.nanoTime());
+        for (ReshardingPhysicalPartition reshardingPhysicalPartition : reshardingPhysicalPartitions.values()) {
+            PhysicalPartition physicalPartition = olapTable
+                    .getPhysicalPartition(reshardingPhysicalPartition.getPhysicalPartitionId());
+            if (physicalPartition == null) {
+                continue;
             }
 
-            // Installing the new materialized indexes changes both the writable and queryable tablet
-            // layouts. A query that captured the old layout during planning (OlapScanNode fills
-            // scanTabletIds from getQueryableIndex(), then mapTabletsToPartitions() re-reads it) would
-            // otherwise hard-fail
-            // at plan build ("Invalid tablet id ... may have been dropped") or hand a CN a stale
-            // tablet/version whose metadata object no longer exists. Bump the table's optimistic
-            // version so StatementPlanner's retry loop (OptimisticVersion.validateTableUpdate) detects
-            // the change and re-plans against the new layout. Mirrors SplitTabletJob's bump at the
-            // same commit point. This runs on both the leader (runRunningJob) and the replay path
-            // (replayCleaningJob), so followers re-plan too.
-            olapTable.lastSchemaUpdateTime.set(System.nanoTime());
+            long commitVersion = reshardingPhysicalPartition.getCommitVersion();
+            physicalPartition.setVisibleVersion(commitVersion, stateStartedTimeMs);
+
+            for (ReshardingMaterializedIndex reshardingIndex : reshardingPhysicalPartition
+                    .getReshardingIndexes().values()) {
+                MaterializedIndex newIndex = reshardingIndex.getMaterializedIndex();
+                newIndex.setTakeoverVersion(commitVersion);
+                physicalPartition.addMaterializedIndex(newIndex,
+                        newIndex.getMetaId() == olapTable.getBaseIndexMetaId());
+            }
         }
     }
 
@@ -783,7 +801,8 @@ public class MergeTabletJob extends TabletReshardJob {
         }
     }
 
-    private void addTabletsToInvertedIndex() {
+    @Override
+    protected void addTabletsToInvertedIndex() {
         TabletInvertedIndex invertedIndex = GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
         for (ReshardingPhysicalPartition reshardingPhysicalPartition : reshardingPhysicalPartitions.values()) {
             for (ReshardingMaterializedIndex reshardingIndex : reshardingPhysicalPartition
@@ -872,20 +891,30 @@ public class MergeTabletJob extends TabletReshardJob {
     }
 
     /**
-     * Create StarOS shards for this merge job.
+     * Create StarOS shards for this merge job and return the number of shards sent to StarOS.
      *
-     * <p>Called from {@link #runPendingJob} as the last "abortable" step, immediately
-     * before {@code updateNextVersions} (the no-abort boundary). A failure surfaces as
-     * a {@link TabletReshardException} that {@code run()} catches and abort()s on;
+     * <p>Runs on the lake alter publish pool: {@link #runPendingJob} submits it through
+     * {@link #pollShardCreation} as the last "abortable" step, before {@code updateNextVersions}
+     * (the no-abort boundary), and polls it on later rounds while the job stays PENDING. A
+     * failure surfaces as a {@link TabletReshardException} that the poll finding it rethrows on
+     * the scheduler thread, where {@code run()} catches it and abort()s;
      * {@link #runAbortingJob} unwinds the FE-side mutations and any orphan staros
      * shards from a partial RPC are reaped by {@code StarMgrMetaSyncer}'s
      * diff-and-purge cycle.
+     *
+     * <p>The lease is checked before each (partition, index) batch starts. Once the leader session
+     * of {@code lease} ends, no further batch is started: the call throws
+     * {@link ShardCreationSessionEndedException}, which does not abort the job. A batch already
+     * started may finish, including StarOSAgent's transport retry of the same request.
      */
-    void createShardsOnStarOS() {
+    int createShardsOnStarOS(LeaderLease lease) {
         OlapTable table;
         // Present partitions only, with the cache settings read while the lock is held.
         Map<Long, FileCacheInfo> cacheInfos = new HashMap<>();
-        try (LockedObject<OlapTable> lockedTable = getLockedTable(LockType.READ)) {
+        // This runs on a pool thread and may run after this FE lost and regained leadership and after the job
+        // left PENDING, so a missing table must not take getOlapTable()'s path that journals ABORTING.
+        try (LockedObject<OlapTable> lockedTable =
+                new LockedObject<>(dbId, List.of(tableId), LockType.READ, this::findOlapTable)) {
             table = lockedTable.get();
             for (long physicalPartitionId : reshardingPhysicalPartitions.keySet()) {
                 if (table.getPhysicalPartition(physicalPartitionId) != null) {
@@ -906,6 +935,7 @@ public class MergeTabletJob extends TabletReshardJob {
                 : colocateTableIndex.getColocateRanges(colocateGroupId.grpId);
         int colocateColumnCount = colocateRanges == null ? 0
                 : colocateTableIndex.getGroupSchema(colocateGroupId).getColocateColumnCount();
+        int shardCount = 0;
         try {
             for (ReshardingPhysicalPartition reshardingPhysicalPartition : reshardingPhysicalPartitions.values()) {
                 long physicalPartitionId = reshardingPhysicalPartition.getPhysicalPartitionId();
@@ -914,6 +944,7 @@ public class MergeTabletJob extends TabletReshardJob {
                 }
                 for (ReshardingMaterializedIndex reshardingIndex : reshardingPhysicalPartition
                         .getReshardingIndexes().values()) {
+                    checkShardCreationLease(lease);
                     MaterializedIndex newIndex = reshardingIndex.getMaterializedIndex();
                     // LinkedHashMap so the CreateShardInfo list within each (partition, index)
                     // RPC payload follows the ReshardingTablet iteration order; the same batch
@@ -940,12 +971,19 @@ public class MergeTabletJob extends TabletReshardJob {
                             table.getPartitionFilePathInfo(physicalPartitionId),
                             cacheInfos.get(physicalPartitionId),
                             properties, resolveComputeResource(tableId));
+                    shardCount += newToOldTabletIds.size();
                 }
             }
         } catch (StarRocksException e) {
             throw new TabletReshardException(
                     "Failed to create new shards on StarOS: " + e.getMessage(), e);
         }
+        return shardCount;
+    }
+
+    @VisibleForTesting
+    int createShardsOnStarOS() {
+        return createShardsOnStarOS(GlobalStateMgr.getCurrentState().captureLeaderLease());
     }
 
     /**

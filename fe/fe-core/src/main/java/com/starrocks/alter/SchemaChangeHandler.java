@@ -165,6 +165,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.function.IntSupplier;
@@ -353,6 +354,73 @@ public class SchemaChangeHandler extends AlterHandler {
             hasBucketCountChange |= hashDistributionDesc.getBuckets() != hashDistributionInfo.getBucketNum();
         }
         return hasBucketCountChange;
+    }
+
+    // Called while holding the table WRITE lock. Use the pending schema so an earlier clause in the
+    // same ALTER is visible, and recheck here rather than relying on the analyzer's metadata snapshot.
+    private AlterClause skipExistingAddColumns(AlterClause clause, OlapTable table,
+                                               Map<Long, LinkedList<Column>> indexMetaIdToSchema) throws DdlException {
+        boolean ifNotExists;
+        String rollupName;
+        ColumnPosition columnPos;
+        List<ColumnDef> columnDefs;
+        if (clause instanceof AddColumnClause) {
+            AddColumnClause add = (AddColumnClause) clause;
+            ifNotExists = add.isIfNotExists();
+            rollupName = add.getRollupName();
+            columnPos = add.getColPos();
+            columnDefs = List.of(add.getColumnDef());
+        } else if (clause instanceof AddColumnsClause) {
+            AddColumnsClause add = (AddColumnsClause) clause;
+            ifNotExists = add.isIfNotExists();
+            rollupName = add.getRollupName();
+            columnPos = add.getGeneratedColumnPos();
+            columnDefs = add.getColumnDefs();
+        } else {
+            return clause;
+        }
+        if (!ifNotExists) {
+            return clause;
+        }
+
+        // IF NOT EXISTS only suppresses a duplicate column, not an invalid target or position.
+        checkIndexExists(table, rollupName);
+        checkAssignedTargetIndexName(table.getName(), rollupName);
+        long targetIndexMetaId = rollupName == null ? table.getBaseIndexMetaId() : table.getIndexMetaIdByName(rollupName);
+        List<Column> targetSchema = indexMetaIdToSchema.get(targetIndexMetaId);
+        if (columnPos != null && !columnPos.isFirst()) {
+            Column positionColumn = targetSchema.stream()
+                    .filter(column -> column.getName().equalsIgnoreCase(columnPos.getLastCol())).findFirst().orElse(null);
+            if (positionColumn == null) {
+                throw new DdlException("Column[" + columnPos.getLastCol() + "] does not found");
+            }
+            if (positionColumn.isGeneratedColumn()) {
+                throw new DdlException("Can not add column after Generated Column");
+            }
+        }
+
+        Set<String> columnNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        targetSchema.forEach(column -> columnNames.add(column.getName()));
+        List<ColumnDef> columnsToAdd = new ArrayList<>();
+        for (ColumnDef columnDef : columnDefs) {
+            if (columnNames.add(columnDef.getName())) {
+                columnsToAdd.add(columnDef);
+            } else {
+                Column column = buildColumnForAdd(columnDef, table);
+                prepareAddColumnDefinition(table, column, rollupName == null ? -1L : targetIndexMetaId);
+                checkAddColumnType(table, column);
+            }
+        }
+        if (columnsToAdd.isEmpty()) {
+            return null;
+        }
+        if (columnsToAdd.size() == columnDefs.size()) {
+            return clause;
+        }
+        AddColumnsClause add = (AddColumnsClause) clause;
+        AddColumnsClause filtered = new AddColumnsClause(columnsToAdd, rollupName, add.getProperties(), add.getPos());
+        filtered.setGeneratedColumnPos(add.getGeneratedColumnPos());
+        return filtered;
     }
 
     private Column buildColumnForAdd(ColumnDef columnDef, OlapTable table) throws DdlException {
@@ -1265,6 +1333,15 @@ public class SchemaChangeHandler extends AlterHandler {
             }
         }
 
+        // JSON has no zonemap, so canReuseZonemapIndex() below trivially returns true for it and would let
+        // JSON -> CHAR/VARCHAR take the fast path. That conversion must not skip the rewrite: the stored JSON
+        // text can be longer than the target string length, and only the rewrite path validates it. Taking the
+        // fast path leaves oversized values behind an undersized schema, which later breaks compaction with
+        // "string length(N) > limit(M)" forever. Fall back to the rewrite path so the length check can run.
+        if (oriColumn.getType().isJsonType() && modColumn.getType().getPrimitiveType().isCharFamily()) {
+            return false;
+        }
+
         // Not need for widen varchar length
         if (!SchemaChangeTypeCompatibility.canReuseZonemapIndex(oriColumn.getType(), modColumn.getType())) {
             return false;
@@ -1491,26 +1568,10 @@ public class SchemaChangeHandler extends AlterHandler {
         }
     }
 
-    /**
-     * @param olapTable
-     * @param newColumn      Add 'newColumn' to specified index.
-     * @param columnPos
-     * @param targetIndexMetaId
-     * @param baseIndexMetaId
-     * @param indexMetaIdToSchema Modified schema will be saved in 'indexSchemaMap'
-     * @param newColNameSet
-     * @param isRoutedRangeRewrite whether {@link #needsRangeRewriteSchemaChange} has already decided to
-     *                             route this add to the range-rewrite job; when true, the range-specific
-     *                             key-add reject below is skipped (mirrors the DROP/MODIFY keyness-flip
-     *                             routing gates elsewhere in this class)
-     * @return true: can light schema change, false: cannot
-     * @throws DdlException
-     */
-    private boolean addColumnInternal(OlapTable olapTable, Column newColumn, ColumnPosition columnPos,
-                                      long targetIndexMetaId, long baseIndexMetaId,
-                                      Map<Long, LinkedList<Column>> indexMetaIdToSchema,
-                                      Set<String> newColNameSet, boolean isRoutedRangeRewrite) throws DdlException {
-
+    // Validate the definition on a fresh Column before deciding whether its name may be skipped.
+    // These checks also apply to IF NOT EXISTS; only checks requiring an actual schema change belong below.
+    private boolean prepareAddColumnDefinition(OlapTable olapTable, Column newColumn, long targetIndexMetaId)
+            throws DdlException {
         Column.DefaultValueType defaultValueType = newColumn.getDefaultValueType();
         if (defaultValueType != Column.DefaultValueType.CONST && defaultValueType != Column.DefaultValueType.NULL) {
             throw new DdlException("unsupported default expr:" + newColumn.getDefaultExpr().getExpr());
@@ -1615,15 +1676,11 @@ public class SchemaChangeHandler extends AlterHandler {
             }
         }
 
-        // Range-distribution guard runs AFTER the keys-type block above,
-        // which may promote a no-aggregate column to KEY on AGG tables
-        // (line ~1276). Checking newColumn.isKey() here sees the final
-        // post-promotion value. Skipped when needsRangeRewriteSchemaChange has already decided to
-        // route this add to the range-rewrite job instead of rejecting it.
-        if (!isRoutedRangeRewrite) {
-            rejectAddingKeyColumnOnRangeDistribution(olapTable, ImmutableList.of(newColumn));
-        }
+        return fastSchemaEvolution;
+    }
 
+    private void checkAddColumnType(OlapTable olapTable, Column newColumn) throws DdlException {
+        String newColName = newColumn.getName();
         // hll must be used in agg_keys
         if (newColumn.getType().isHllType() && KeysType.AGG_KEYS != olapTable.getKeysType()) {
             throw new DdlException("HLL type column can only be in Aggregation data model table: " + newColName);
@@ -1636,6 +1693,41 @@ public class SchemaChangeHandler extends AlterHandler {
         if (newColumn.getAggregationType() == AggregateType.PERCENTILE_UNION && KeysType.AGG_KEYS != olapTable.getKeysType()) {
             throw new DdlException("PERCENTILE_UNION must be used in AGG_KEYS");
         }
+    }
+
+    /**
+     * @param olapTable
+     * @param newColumn      Add 'newColumn' to specified index.
+     * @param columnPos
+     * @param targetIndexMetaId
+     * @param baseIndexMetaId
+     * @param indexMetaIdToSchema Modified schema will be saved in 'indexSchemaMap'
+     * @param newColNameSet
+     * @param isRoutedRangeRewrite whether {@link #needsRangeRewriteSchemaChange} has already decided to
+     *                             route this add to the range-rewrite job; when true, the range-specific
+     *                             key-add reject below is skipped (mirrors the DROP/MODIFY keyness-flip
+     *                             routing gates elsewhere in this class)
+     * @return true: can light schema change, false: cannot
+     * @throws DdlException
+     */
+    private boolean addColumnInternal(OlapTable olapTable, Column newColumn, ColumnPosition columnPos,
+                                      long targetIndexMetaId, long baseIndexMetaId,
+                                      Map<Long, LinkedList<Column>> indexMetaIdToSchema,
+                                      Set<String> newColNameSet, boolean isRoutedRangeRewrite) throws DdlException {
+
+        boolean fastSchemaEvolution = prepareAddColumnDefinition(olapTable, newColumn, targetIndexMetaId);
+        String newColName = newColumn.getName();
+
+        // Range-distribution guard runs AFTER the keys-type block above,
+        // which may promote a no-aggregate column to KEY on AGG tables
+        // (line ~1276). Checking newColumn.isKey() here sees the final
+        // post-promotion value. Skipped when needsRangeRewriteSchemaChange has already decided to
+        // route this add to the range-rewrite job instead of rejecting it.
+        if (!isRoutedRangeRewrite) {
+            rejectAddingKeyColumnOnRangeDistribution(olapTable, ImmutableList.of(newColumn));
+        }
+
+        checkAddColumnType(olapTable, newColumn);
 
         // check if the new column already exist in base schema.
         // do not support adding new column which already exist in base schema.
@@ -3029,26 +3121,36 @@ public class SchemaChangeHandler extends AlterHandler {
         // reach here after this table already entered SCHEMA_CHANGE. Skipping
         // the fast path here lets the legacy path raise its canonical error
         // instead of admitting a second live job on the same table.
+        //
+        // The builders below must not change the table state. process() moves
+        // the table to SCHEMA_CHANGE in the WAL applier, together with
+        // registering the job, so a journal write that fails leaves the table
+        // as it was. Concurrent alters are already kept out by the table WRITE
+        // lock that AlterJobExecutor holds across analysis and the journal write.
         boolean fastPathAdmissible = isLakeIndexFastPathAdmissible(olapTable);
         if (!fastPathAdmissible) {
             LOG.info("lake index fast path not admissible for table {} (state={}); "
                     + "falling through to regular path", olapTable.getName(), olapTable.getState());
         } else if (SchemaChangeIndexFastPathClassifier.shouldUseAddIndexFastPath(olapTable, alterClauses)) {
-            AlterJobV2 fastPathJob = tryBuildLakeAddIndexJob(db, olapTable, alterClauses);
-            if (fastPathJob != null) {
-                LOG.info("ADD INDEX fast path selected for table {}", olapTable.getName());
-                return fastPathJob;
+            if (everyNodeHandlesLakeIndexFastPath(olapTable)) {
+                AlterJobV2 fastPathJob = tryBuildLakeAddIndexJob(db, olapTable, alterClauses);
+                if (fastPathJob != null) {
+                    LOG.info("ADD INDEX fast path selected for table {}", olapTable.getName());
+                    return fastPathJob;
+                }
+                LOG.info("ADD INDEX fast path eligible but build failed; falling through to regular path "
+                        + "for table {}", olapTable.getName());
             }
-            LOG.info("ADD INDEX fast path eligible but build failed; falling through to regular path "
-                    + "for table {}", olapTable.getName());
         } else if (SchemaChangeIndexFastPathClassifier.shouldUseDropIndexFastPath(olapTable, alterClauses)) {
-            AlterJobV2 fastPathJob = tryBuildLakeDropIndexJob(db, olapTable, alterClauses);
-            if (fastPathJob != null) {
-                LOG.info("DROP INDEX fast path selected for table {}", olapTable.getName());
-                return fastPathJob;
+            if (everyNodeHandlesLakeIndexFastPath(olapTable)) {
+                AlterJobV2 fastPathJob = tryBuildLakeDropIndexJob(db, olapTable, alterClauses);
+                if (fastPathJob != null) {
+                    LOG.info("DROP INDEX fast path selected for table {}", olapTable.getName());
+                    return fastPathJob;
+                }
+                LOG.info("DROP INDEX fast path eligible but build failed; falling through to regular path "
+                        + "for table {}", olapTable.getName());
             }
-            LOG.info("DROP INDEX fast path eligible but build failed; falling through to regular path "
-                    + "for table {}", olapTable.getName());
         } else {
             // Plain bloom filter fast path — triggered by ALTER TABLE SET
             // ("bloom_filter_columns" = ...). Only pure-add and pure-drop
@@ -3056,7 +3158,7 @@ public class SchemaChangeHandler extends AlterHandler {
             // the legacy segment-rewrite SchemaChangeJobV2.
             SchemaChangeIndexFastPathClassifier.BloomFilterDelta bfDelta =
                     SchemaChangeIndexFastPathClassifier.classifyBloomFilterChange(olapTable, alterClauses);
-            if (bfDelta != null) {
+            if (bfDelta != null && everyNodeHandlesLakeIndexFastPath(olapTable)) {
                 AlterJobV2 fastPathJob = null;
                 if (bfDelta.isPureAdd()) {
                     // A column may carry at most one of {plain bloom filter, ngram
@@ -3119,6 +3221,7 @@ public class SchemaChangeHandler extends AlterHandler {
         // compatibility / partition-column / short-key validation); the dispatch tail then builds the
         // K-tablet rewrite job with the widened schema and the preserved sort key.
         boolean rangeKeyWidenPending = false;
+        List<AlterClause> effectiveAlterClauses = new ArrayList<>();
         // NOTE: be very careful with the order of processing alter clauses and early return!!!
         // It is in a for-loop!
         for (AlterClause alterClause : alterClauses) {
@@ -3143,6 +3246,12 @@ public class SchemaChangeHandler extends AlterHandler {
             if (olapTable.existTempPartitions()) {
                 throw new DdlException("Can not alter table when there are temp partitions in table");
             }
+
+            alterClause = skipExistingAddColumns(alterClause, olapTable, indexMetaIdToSchema);
+            if (alterClause == null) {
+                continue;
+            }
+            effectiveAlterClauses.add(alterClause);
 
             if (alterClause instanceof AddColumnClause) {
                 // add column
@@ -3425,6 +3534,13 @@ public class SchemaChangeHandler extends AlterHandler {
             }
         } // end for alter clauses
 
+        if (effectiveAlterClauses.isEmpty()) {
+            // Every clause was an ADD COLUMN IF NOT EXISTS whose columns all exist. PROPERTIES belong to the
+            // whole statement, so a statement that adds nothing applies none of them: it creates no job, and
+            // a rerun does not fail with "Bloom filter index has no change".
+            propertyMap.clear();
+        }
+
         if (propertyMap.containsKey(PropertyAnalyzer.PROPERTIES_ZSTD_COMPRESSION_COLUMNS)) {
             // A column clause may carry table properties ("ADD COLUMN c STRING PROPERTIES (...)"),
             // and those keep the fast-schema-evolution path eligible. Both fast jobs finish by
@@ -3472,13 +3588,13 @@ public class SchemaChangeHandler extends AlterHandler {
             // metadata-only route only applies to a single-clause ADD -- a multi-clause batch (e.g. ADD
             // + MODIFY) must fall through to buildRoutedAddKeyColumnJob, which rejects it precisely,
             // rather than shipping the other clause's change under the new schema with no data rewrite.
-            if (alterClauses.size() == 1) {
+            if (effectiveAlterClauses.size() == 1) {
                 AlterJobV2 metadataOnlyJob = tryCreateMetadataOnlyTrailingKeyAddJob(olapTable, schemaChangeData);
                 if (metadataOnlyJob != null) {
                     return metadataOnlyJob;
                 }
             }
-            return buildRoutedAddKeyColumnJob(db, olapTable, indexMetaIdToSchema, alterClauses);
+            return buildRoutedAddKeyColumnJob(db, olapTable, indexMetaIdToSchema, effectiveAlterClauses);
         }
 
         if (rangeKeyWidenPending) {
@@ -3486,7 +3602,7 @@ public class SchemaChangeHandler extends AlterHandler {
             // rewrite all data into the wider type via a freshly sampled K-tablet shadow index, keeping
             // the existing sort key. Single-clause only (mirrors the keyness-flip / ADD routing): a batch
             // must not ship another clause's change under the rewritten schema.
-            if (alterClauses.size() > 1) {
+            if (effectiveAlterClauses.size() > 1) {
                 throw new DdlException("MODIFY COLUMN that widens a range sort-key column on a "
                         + "range-distribution table can not be combined with other alter operations");
             }
@@ -4555,11 +4671,14 @@ public class SchemaChangeHandler extends AlterHandler {
                 ? schemaChangeJobV2.cancel(reason, true)
                 : schemaChangeJobV2.cancel(reason);
         if (!cancelled) {
-            // A FORCE cancel of an unfinished job fails only when its no-op publish fails. The job then no longer
-            // publishes on its own and waits for the FORCE cancel to be retried.
+            // A FORCE cancel of an unfinished job fails when loads committed before its commit version are not
+            // visible yet (nothing is sent and the job goes on as before), or when its no-op publish fails (the job
+            // then no longer publishes on its own and waits for the FORCE cancel to be retried).
             throw new DdlException("Job can not be cancelled. State: " + schemaChangeJobV2.getJobState()
-                    + (force ? " (the no-op publish failed; retry CANCEL ALTER TABLE ... FORCE)"
-                            : " (consider retrying with CANCEL ALTER TABLE ... FORCE if the publish is stuck)"));
+                    + (force
+                    ? " (loads committed before the alter's commit version are not visible yet, or "
+                            + "the no-op publish failed; retry CANCEL ALTER TABLE ... FORCE after checking fe.log)"
+                    : " (consider retrying with CANCEL ALTER TABLE ... FORCE if the publish is stuck)"));
         }
     }
 
@@ -4586,29 +4705,45 @@ public class SchemaChangeHandler extends AlterHandler {
     }
 
     /**
+     * Whether every node that may serve the fast-path job reports it handles
+     * the fast path. A node that does not would take the request for a regular
+     * schema change of the tablet into itself and duplicate its rows, so the
+     * alter must use the regular path instead. Checks every CN group of the
+     * warehouse the builders below assign to the job.
+     */
+    private static boolean everyNodeHandlesLakeIndexFastPath(OlapTable olapTable) {
+        List<Long> unsupported = LakeTableIndexFastPathJobBase.computeNodesWithoutFastPath(
+                WarehouseManager.DEFAULT_RESOURCE.getWarehouseId());
+        if (unsupported.isEmpty()) {
+            return true;
+        }
+        LOG.info("lake index fast path not taken for table {}: compute nodes {} do not report support for it; "
+                + "falling through to regular path", olapTable.getName(), unsupported);
+        return false;
+    }
+
+    /**
      * Build a {@link LakeTableAddIndexJob} from a CreateIndexClause-only alter.
      * Returns null on any unexpected failure so the caller can fall back to the
      * regular schema-change path (safer than throwing).
      */
     private AlterJobV2 tryBuildLakeAddIndexJob(Database db, OlapTable olapTable, List<AlterClause> alterClauses) {
-        boolean stateSet = false;
         try {
             List<Index> newIndexes = new ArrayList<>(olapTable.getIndexes());
-            List<com.starrocks.thrift.TOlapTableIndex> thriftIndexes = new ArrayList<>();
             for (AlterClause clause : alterClauses) {
                 CreateIndexClause c = (CreateIndexClause) clause;
                 // Reuse the existing processAddIndex to validate and
                 // append to newIndexes list. This also assigns an
                 // index_id on OlapTable so BE can key IDG entries.
                 processAddIndex(c, olapTable, newIndexes);
-                // The newly added Index is the last element.
-                Index added = newIndexes.get(newIndexes.size() - 1);
-                thriftIndexes.add(toThriftIndex(added, olapTable));
             }
             long jobId = GlobalStateMgr.getCurrentState().getNextId();
             long timeoutMs = TimeUnit.SECONDS.toMillis(Config.alter_table_timeout_second);
             LakeTableAddIndexJob job = new LakeTableAddIndexJob(jobId, db.getId(), olapTable.getId(),
-                    olapTable.getName(), timeoutMs, newIndexes, thriftIndexes);
+                    olapTable.getName(), timeoutMs, newIndexes);
+            // The payload every dispatch rebuilds, so the metas allocated a new
+            // schema id below are exactly the ones its tasks build an index on.
+            List<com.starrocks.thrift.TOlapTableIndex> thriftIndexes = job.buildIndexesToAdd(olapTable);
             // Allocate a fresh schema id/version per affected index meta (base +
             // any rollup / sync-MV index) so subsequent loads and compaction on
             // each index pick up its indexed schema (the fast path reuses the
@@ -4627,14 +4762,8 @@ public class SchemaChangeHandler extends AlterHandler {
                         affectedMeta.getSchemaVersion() + 1);
             }
             job.setComputeResource(WarehouseManager.DEFAULT_RESOURCE);
-            // Move table to SCHEMA_CHANGE so concurrent alters are blocked.
-            olapTable.setState(OlapTable.OlapTableState.SCHEMA_CHANGE);
-            stateSet = true;
             return job;
         } catch (Exception e) {
-            if (stateSet) {
-                olapTable.setState(OlapTable.OlapTableState.NORMAL);
-            }
             LOG.warn("failed to build LakeTableAddIndexJob for table {}: {}", olapTable.getName(), e.getMessage(), e);
             return null;
         }
@@ -4645,11 +4774,9 @@ public class SchemaChangeHandler extends AlterHandler {
      * Returns null on any unexpected failure so the caller can fall back.
      */
     private AlterJobV2 tryBuildLakeDropIndexJob(Database db, OlapTable olapTable, List<AlterClause> alterClauses) {
-        boolean stateSet = false;
         try {
             List<Long> dropIds = new ArrayList<>();
             List<String> dropNames = new ArrayList<>();
-            List<com.starrocks.thrift.TDropIndexInfo> drops = new ArrayList<>();
             for (AlterClause clause : alterClauses) {
                 DropIndexClause d = (DropIndexClause) clause;
                 // Locate the index by name (analyzer guarantees existence).
@@ -4667,36 +4794,16 @@ public class SchemaChangeHandler extends AlterHandler {
                 }
                 dropIds.add(target.getIndexId());
                 dropNames.add(target.getIndexName());
-                // Emit one TDropIndexInfo per (index_id, col_unique_id,
-                // index_type). Multi-column indexes produce multiple
-                // tombstones so BE's IDG tombstone projection matches per
-                // (col_uid, type).
-                if (target.getColumns() != null) {
-                    for (com.starrocks.catalog.ColumnId colId : target.getColumns()) {
-                        com.starrocks.catalog.Column col = olapTable.getColumn(colId);
-                        if (col == null) {
-                            continue;
-                        }
-                        com.starrocks.thrift.TDropIndexInfo info = new com.starrocks.thrift.TDropIndexInfo();
-                        info.setIndex_id(target.getIndexId());
-                        info.setCol_unique_id(col.getUniqueId());
-                        info.setIndex_type(toThriftIndexType(target.getIndexType()));
-                        drops.add(info);
-                    }
-                }
             }
             long jobId = GlobalStateMgr.getCurrentState().getNextId();
             long timeoutMs = TimeUnit.SECONDS.toMillis(Config.alter_table_timeout_second);
+            // The job derives the BE tombstones from the names at dispatch
+            // (LakeTableDropIndexJob.buildDropInfos).
             LakeTableDropIndexJob job = new LakeTableDropIndexJob(jobId, db.getId(), olapTable.getId(),
-                    olapTable.getName(), timeoutMs, dropIds, dropNames, drops);
+                    olapTable.getName(), timeoutMs, dropIds, dropNames);
             job.setComputeResource(WarehouseManager.DEFAULT_RESOURCE);
-            olapTable.setState(OlapTable.OlapTableState.SCHEMA_CHANGE);
-            stateSet = true;
             return job;
         } catch (Exception e) {
-            if (stateSet) {
-                olapTable.setState(OlapTable.OlapTableState.NORMAL);
-            }
             LOG.warn("failed to build LakeTableDropIndexJob for table {}: {}",
                     olapTable.getName(), e.getMessage(), e);
             return null;
@@ -4716,9 +4823,7 @@ public class SchemaChangeHandler extends AlterHandler {
      * is appended because plain BF is not an index entry.
      */
     private AlterJobV2 tryBuildLakeAddBloomFilterJob(Database db, OlapTable olapTable, Set<String> addedColumns) {
-        boolean stateSet = false;
         try {
-            List<com.starrocks.thrift.TOlapTableIndex> thriftIndexes = new ArrayList<>();
             List<String> addBfColumnNames = new ArrayList<>();
             for (String name : addedColumns) {
                 Column col = olapTable.getColumn(name);
@@ -4727,27 +4832,15 @@ public class SchemaChangeHandler extends AlterHandler {
                             name, olapTable.getName());
                     return null;
                 }
-                com.starrocks.thrift.TOlapTableIndex t = new com.starrocks.thrift.TOlapTableIndex();
-                t.setIndex_id(-1);
-                t.setIndex_name("");
-                t.setIndex_type(com.starrocks.thrift.TIndexType.BLOOM_FILTER);
-                t.setColumns(com.google.common.collect.Lists.newArrayList(col.getName()));
-                // Carry the fpp through index_properties so BE's
-                // BloomFilterOptions picks up the right false-positive rate.
-                java.util.Map<String, String> props = new java.util.HashMap<>();
-                double fpp = olapTable.getBfFpp();
-                if (fpp <= 0) {
-                    fpp = com.starrocks.common.FeConstants.DEFAULT_BLOOM_FILTER_FPP;
-                }
-                props.put("bloom_filter_fpp", Double.toString(fpp));
-                t.setIndex_properties(props);
-                thriftIndexes.add(t);
                 addBfColumnNames.add(col.getName());
             }
             long jobId = GlobalStateMgr.getCurrentState().getNextId();
             long timeoutMs = TimeUnit.SECONDS.toMillis(Config.alter_table_timeout_second);
             LakeTableAddIndexJob job = new LakeTableAddIndexJob(jobId, db.getId(), olapTable.getId(),
-                    olapTable.getName(), timeoutMs, new ArrayList<>(), thriftIndexes, addBfColumnNames);
+                    olapTable.getName(), timeoutMs, new ArrayList<>(), addBfColumnNames);
+            // One synthetic BLOOM_FILTER index per column, rebuilt the same way
+            // at every dispatch (LakeTableAddIndexJob.buildIndexesToAdd).
+            List<com.starrocks.thrift.TOlapTableIndex> thriftIndexes = job.buildIndexesToAdd(olapTable);
             // Allocate a fresh schema id/version per affected index meta so
             // subsequent loads and compaction pick up the schema with the new
             // bloom-filter column (see above). Per-index keeps FE/BE aligned across
@@ -4762,13 +4855,8 @@ public class SchemaChangeHandler extends AlterHandler {
                         affectedMeta.getSchemaVersion() + 1);
             }
             job.setComputeResource(WarehouseManager.DEFAULT_RESOURCE);
-            olapTable.setState(OlapTable.OlapTableState.SCHEMA_CHANGE);
-            stateSet = true;
             return job;
         } catch (Exception e) {
-            if (stateSet) {
-                olapTable.setState(OlapTable.OlapTableState.NORMAL);
-            }
             LOG.warn("failed to build LakeTableAddIndexJob (BF) for table {}: {}",
                     olapTable.getName(), e.getMessage(), e);
             return null;
@@ -4784,9 +4872,7 @@ public class SchemaChangeHandler extends AlterHandler {
      * into IDG and the physical .idx payloads are reclaimed by compaction.
      */
     private AlterJobV2 tryBuildLakeDropBloomFilterJob(Database db, OlapTable olapTable, Set<String> droppedColumns) {
-        boolean stateSet = false;
         try {
-            List<com.starrocks.thrift.TDropIndexInfo> drops = new ArrayList<>();
             List<String> dropBfColumnNames = new ArrayList<>();
             for (String name : droppedColumns) {
                 Column col = olapTable.getColumn(name);
@@ -4795,75 +4881,23 @@ public class SchemaChangeHandler extends AlterHandler {
                             name, olapTable.getName());
                     return null;
                 }
-                com.starrocks.thrift.TDropIndexInfo info = new com.starrocks.thrift.TDropIndexInfo();
-                // No per-column index_id exists for plain BF; use -1 as a
-                // "no Index object" sentinel. BE's apply_drop_index keys on
-                // (col_unique_id, index_type) for BF flavors so this is OK.
-                info.setIndex_id(-1);
-                info.setCol_unique_id(col.getUniqueId());
-                info.setIndex_type(com.starrocks.thrift.TIndexType.BLOOM_FILTER);
-                drops.add(info);
                 dropBfColumnNames.add(col.getName());
             }
             long jobId = GlobalStateMgr.getCurrentState().getNextId();
             long timeoutMs = TimeUnit.SECONDS.toMillis(Config.alter_table_timeout_second);
-            // 4-list canonical constructor: ids, names, infos, bfColumns.
             // Plain bloom-filter drop has no per-column Index object, so the
-            // names list stays empty; applyCatalogMutation falls through to
-            // the dropBfColumns path which keys on column-id, not index-id.
+            // ids and names lists stay empty; applyCatalogMutation falls through
+            // to the dropBfColumns path which keys on column-id, not index-id,
+            // and the job derives one BLOOM_FILTER tombstone per column at
+            // dispatch (LakeTableDropIndexJob.buildDropInfos).
             LakeTableDropIndexJob job = new LakeTableDropIndexJob(jobId, db.getId(), olapTable.getId(),
-                    olapTable.getName(), timeoutMs, new ArrayList<>(), new ArrayList<>(), drops,
-                    dropBfColumnNames);
+                    olapTable.getName(), timeoutMs, new ArrayList<>(), new ArrayList<>(), dropBfColumnNames);
             job.setComputeResource(WarehouseManager.DEFAULT_RESOURCE);
-            olapTable.setState(OlapTable.OlapTableState.SCHEMA_CHANGE);
-            stateSet = true;
             return job;
         } catch (Exception e) {
-            if (stateSet) {
-                olapTable.setState(OlapTable.OlapTableState.NORMAL);
-            }
             LOG.warn("failed to build LakeTableDropIndexJob (BF) for table {}: {}",
                     olapTable.getName(), e.getMessage(), e);
             return null;
-        }
-    }
-
-    /**
-     * Build the persisted fast-path index definition. Keep column display names
-     * for compatibility with existing journaled jobs; LakeTableAddIndexJob
-     * converts a copy to stable ColumnIds before sending it to BE.
-     */
-    private static com.starrocks.thrift.TOlapTableIndex toThriftIndex(Index ix, OlapTable table) {
-        com.starrocks.thrift.TOlapTableIndex t = new com.starrocks.thrift.TOlapTableIndex();
-        t.setIndex_name(ix.getIndexName());
-        t.setIndex_id(ix.getIndexId());
-        t.setIndex_type(toThriftIndexType(ix.getIndexType()));
-        if (ix.getColumns() != null) {
-            List<String> names = new ArrayList<>();
-            for (com.starrocks.catalog.ColumnId colId : ix.getColumns()) {
-                com.starrocks.catalog.Column col = table.getColumn(colId);
-                names.add(col == null ? colId.getId() : col.getName());
-            }
-            t.setColumns(names);
-        }
-        if (ix.getProperties() != null) {
-            t.setIndex_properties(new java.util.HashMap<>(ix.getProperties()));
-        }
-        return t;
-    }
-
-    private static com.starrocks.thrift.TIndexType toThriftIndexType(IndexDef.IndexType t) {
-        switch (t) {
-            case BITMAP:
-                return com.starrocks.thrift.TIndexType.BITMAP;
-            case GIN:
-                return com.starrocks.thrift.TIndexType.GIN;
-            case NGRAMBF:
-                return com.starrocks.thrift.TIndexType.NGRAMBF;
-            case VECTOR:
-                return com.starrocks.thrift.TIndexType.VECTOR;
-            default:
-                throw new IllegalArgumentException("unsupported index type: " + t);
         }
     }
 

@@ -15,8 +15,10 @@
 package com.starrocks.alter.reshard;
 
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 import com.starrocks.alter.reshard.RangeDistributionMigrationService.RangeSpec;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
@@ -44,8 +46,10 @@ import com.starrocks.persist.WALApplier;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.sql.ast.KeysType;
+import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.thrift.TStorageMedium;
 import com.starrocks.thrift.TStorageType;
+import com.starrocks.type.VarbinaryType;
 import com.starrocks.type.VarcharType;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
@@ -59,8 +63,11 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Base64;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -137,6 +144,7 @@ class RangeDistributionMigrationServiceTest {
         JsonObject topology = JsonParser.parseString(firstJson).getAsJsonObject();
         Assertions.assertEquals(database.getFullName(), topology.get("databaseName").getAsString());
         Assertions.assertEquals(table.getName(), topology.get("tableName").getAsString());
+        Assertions.assertEquals(new JsonPrimitive(true), topology.get("exactRangeValues"));
         JsonArray partitions = topology.getAsJsonArray("partitions");
         Assertions.assertEquals(2, partitions.size());
         JsonObject physical = partitions.get(0).getAsJsonObject();
@@ -161,6 +169,7 @@ class RangeDistributionMigrationServiceTest {
         JsonObject firstRange = tablets.get(0).getAsJsonObject().getAsJsonObject("range");
         Assertions.assertTrue(firstRange.get("lowerBound").isJsonNull());
         Assertions.assertFalse(firstRange.get("lowerIncluded").getAsBoolean());
+        Assertions.assertTrue(firstRange.getAsJsonArray("upperBound").get(0).getAsJsonPrimitive().isString());
         Assertions.assertEquals("1", firstRange.getAsJsonArray("upperBound").get(0).getAsString());
         Assertions.assertTrue(firstRange.getAsJsonArray("upperBound").get(1).isJsonNull());
         Assertions.assertTrue(firstRange.get("upperIncluded").getAsBoolean());
@@ -225,6 +234,39 @@ class RangeDistributionMigrationServiceTest {
         Assertions.assertEquals(0, captured.factoryCalls);
         Assertions.assertEquals(0, captured.managerCalls);
         Assertions.assertEquals(OlapTable.OlapTableState.NORMAL, table.getState());
+    }
+
+    @Test
+    void topologyExportsNonUtf8BinaryCellsAsBase64ObjectsAndUtf8CellsAsStrings() throws Exception {
+        OlapTable binaryTable = createBinaryKeyTable();
+
+        byte[] binaryBytes = new byte[] {(byte) 0xFF, 0x00, (byte) 0x80};
+        Tuple m = new Tuple(List.of(Variant.of(VarbinaryType.VARBINARY, "m\u00e9"))); // "mé"
+        Tuple b = new Tuple(List.of(Variant.of(VarbinaryType.VARBINARY, binaryBytes)));
+        PhysicalPartition physicalPartition = binaryTable.getPhysicalPartitions().iterator().next();
+        MaterializedIndex index = physicalPartition.getLatestBaseIndex();
+        Assertions.assertEquals(1, index.getTablets().size());
+        index.getTablets().get(0).setRange(new TabletRange(Range.of(null, m, false, false)));
+        for (TabletRange range : List.of(new TabletRange(Range.of(m, b, true, false)),
+                new TabletRange(Range.of(b, null, true, false)))) {
+            long tabletId = GlobalStateMgr.getCurrentState().getNextId();
+            index.addTablet(new LakeTablet(tabletId, range),
+                    new TabletMeta(database.getId(), binaryTable.getId(), physicalPartition.getId(),
+                            index.getId(), TStorageMedium.HDD, true), true);
+        }
+
+        JsonObject topology = JsonParser.parseString(
+                service().getTopology(database.getFullName(), binaryTable.getName())).getAsJsonObject();
+        Assertions.assertEquals(new JsonPrimitive(true), topology.get("exactRangeValues"));
+        JsonObject indexJson = findIndex(topology.getAsJsonArray("partitions").get(0).getAsJsonObject(),
+                binaryTable.getBaseIndexMetaId());
+        JsonArray tablets = indexJson.getAsJsonArray("tablets");
+        Assertions.assertEquals(3, tablets.size());
+        JsonObject middle = tablets.get(1).getAsJsonObject().getAsJsonObject("range");
+        Assertions.assertEquals(new JsonPrimitive("m\u00e9"), middle.getAsJsonArray("lowerBound").get(0)); // "mé"
+        JsonObject exactBytes = new JsonObject();
+        exactBytes.addProperty("bytes", Base64.getEncoder().encodeToString(binaryBytes));
+        Assertions.assertEquals(exactBytes, middle.getAsJsonArray("upperBound").get(0));
     }
 
     @Test
@@ -342,7 +384,8 @@ class RangeDistributionMigrationServiceTest {
         Assertions.assertEquals("NULL", spec.lowerBound().get(0));
         Assertions.assertNull(spec.lowerBound().get(1));
         Assertions.assertEquals(escaped, spec.lowerBound().get(2));
-        Assertions.assertThrows(UnsupportedOperationException.class, () -> spec.lowerBound().set(0, "changed"));
+        Assertions.assertThrows(UnsupportedOperationException.class,
+                () -> spec.lowerBound().add(null));
 
         List<Column> stringColumns = List.of(
                 new Column("string_key_1", VarcharType.VARCHAR),
@@ -686,6 +729,138 @@ class RangeDistributionMigrationServiceTest {
         Assertions.assertEquals(0, captured.managerCalls);
     }
 
+    @Test
+    void submitAcceptsExactByteCellsForBinaryKey() throws Exception {
+        OlapTable binaryTable = createBinaryKeyTable();
+        long parentId = firstBaseTablet(binaryTable).getId();
+        byte[] bytes = new byte[] {(byte) 0xFF, 0x00, (byte) 0x80};
+
+        service().submitSplit(database.getFullName(), binaryTable.getName(), Map.of(parentId, List.of(
+                new RangeSpec(null, false, cells(bytes), false),
+                new RangeSpec(cells(bytes), true, null, false))));
+
+        Assertions.assertEquals(1, captured.factoryCalls);
+        List<TabletRange> children = captured.ranges.get(parentId);
+        for (Tuple boundary : List.of(children.get(0).getRange().getUpperBound(),
+                children.get(1).getRange().getLowerBound())) {
+            Assertions.assertEquals(binaryTable.getColumn("k").getType(), boundary.getValues().get(0).getType());
+            Assertions.assertArrayEquals(bytes, boundary.getValues().get(0).getBytesValue());
+        }
+    }
+
+    @Test
+    void exportedNonUtf8BoundsRoundTripThroughSubmit() throws Exception {
+        OlapTable binaryTable = createBinaryKeyTable();
+        byte[] lowerBytes = new byte[] {(byte) 0x80};
+        byte[] upperBytes = new byte[] {(byte) 0xFF, (byte) 0xFE};
+        Tuple parentLower = new Tuple(List.of(Variant.of(VarbinaryType.VARBINARY, lowerBytes)));
+        Tuple parentUpper = new Tuple(List.of(Variant.of(VarbinaryType.VARBINARY, upperBytes)));
+        Tablet parent = firstBaseTablet(binaryTable);
+        parent.setRange(new TabletRange(Range.of(parentLower, parentUpper, true, false)));
+
+        JsonObject topology = JsonParser.parseString(
+                service().getTopology(database.getFullName(), binaryTable.getName())).getAsJsonObject();
+        JsonObject range = findIndex(topology.getAsJsonArray("partitions").get(0).getAsJsonObject(),
+                binaryTable.getBaseIndexMetaId()).getAsJsonArray("tablets").get(0).getAsJsonObject()
+                .getAsJsonObject("range");
+        Object exportedLower = importCell(range.getAsJsonArray("lowerBound").get(0));
+        Object exportedUpper = importCell(range.getAsJsonArray("upperBound").get(0));
+        String middle = "\uFFFD\u0001"; // U+FFFD followed by U+0001
+
+        service().submitSplit(database.getFullName(), binaryTable.getName(), Map.of(parent.getId(), List.of(
+                new RangeSpec(cells(exportedLower), true, cells(middle), false),
+                new RangeSpec(cells(middle), true, cells(exportedUpper), false))));
+
+        Assertions.assertEquals(1, captured.factoryCalls);
+        List<TabletRange> children = captured.ranges.get(parent.getId());
+        Tuple childLower = children.get(0).getRange().getLowerBound();
+        Tuple childUpper = children.get(1).getRange().getUpperBound();
+        Assertions.assertEquals(binaryTable.getColumn("k").getType(), childLower.getValues().get(0).getType());
+        Assertions.assertEquals(binaryTable.getColumn("k").getType(), childUpper.getValues().get(0).getType());
+        Assertions.assertArrayEquals(lowerBytes, childLower.getValues().get(0).getBytesValue());
+        Assertions.assertArrayEquals(upperBytes, childUpper.getValues().get(0).getBytesValue());
+        Assertions.assertEquals(parentLower, childLower);
+        Assertions.assertEquals(parentUpper, childUpper);
+        Assertions.assertArrayEquals(middle.getBytes(StandardCharsets.UTF_8),
+                children.get(0).getRange().getUpperBound().getValues().get(0).getBytesValue());
+        Assertions.assertEquals(children.get(0).getRange().getUpperBound(),
+                children.get(1).getRange().getLowerBound());
+    }
+
+    @Test
+    void submitRejectsByteCellsForNonStringTypesOrThatTheTypeCannotHoldExactly() throws Exception {
+        long parentId = onlyTablet().getId();
+        IllegalArgumentException asciiAsInt = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> service().submitSplit(database.getFullName(), table.getName(),
+                        Map.of(parentId, splitAt(cells(new byte[] {'0', '0', '5'}, "2")))));
+        Assertions.assertTrue(asciiAsInt.getMessage().startsWith("Invalid upper endpoint of child range 0"));
+        assertCauseStartsWith(asciiAsInt, "Bytes are not accepted for type");
+
+        starRocksAssert.withTable("create table char_" + table.getName()
+                + " (c char(8) not null, id bigint) duplicate key(c) properties('replication_num'='1')");
+        OlapTable charTable = (OlapTable) database.getTable("char_" + table.getName());
+        long charParentId = firstBaseTablet(charTable).getId();
+        IllegalArgumentException nulInChar = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> service().submitSplit(database.getFullName(), charTable.getName(),
+                        Map.of(charParentId, splitAt(cells(new byte[] {'a', 0, 'b'})))));
+        Assertions.assertTrue(nulInChar.getMessage().startsWith("Invalid upper endpoint of child range 0"));
+        assertCauseStartsWith(nulInChar, "Bytes cannot be held exactly by type");
+        Assertions.assertEquals(0, captured.factoryCalls);
+    }
+
+    @Test
+    void submitRejectsDistinctByteCutsThatDecodeToTheSameText() throws Exception {
+        // 0x81 and 0x82 both decode to U+FFFD, so comparing decoded text would see the two cuts as one boundary.
+        OlapTable binaryTable = createBinaryKeyTable();
+        Tablet parent = firstBaseTablet(binaryTable);
+        parent.setRange(new TabletRange());
+        IllegalArgumentException exception = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> service().submitSplit(database.getFullName(), binaryTable.getName(), Map.of(parent.getId(), List.of(
+                        new RangeSpec(null, false, cells(new byte[] {(byte) 0x81}), false),
+                        new RangeSpec(cells(new byte[] {(byte) 0x82}), true, null, false)))));
+        Assertions.assertTrue(exception.getMessage().contains("have a gap, overlap, or duplicate at position 1"),
+                exception.getMessage());
+        Assertions.assertEquals(0, captured.factoryCalls);
+    }
+
+    @Test
+    void submitRejectsUnsupportedCellTypes() throws Exception {
+        long parentId = onlyTablet().getId();
+        IllegalArgumentException exception = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> service().submitSplit(database.getFullName(), table.getName(),
+                        Map.of(parentId, splitAt(cells(Integer.valueOf(5), "2")))));
+        Assertions.assertTrue(exception.getMessage().startsWith("Invalid upper endpoint of child range 0"));
+        Assertions.assertEquals(0, captured.factoryCalls);
+    }
+
+    private static void assertCauseStartsWith(IllegalArgumentException wrapped, String prefix) {
+        Assertions.assertInstanceOf(IllegalArgumentException.class, wrapped.getCause());
+        Assertions.assertTrue(wrapped.getCause().getMessage().startsWith(prefix), wrapped.getCause().getMessage());
+    }
+
+    private OlapTable createBinaryKeyTable() throws Exception {
+        String name = "binary_" + table.getName();
+        starRocksAssert.withTable("create table " + name
+                + " (k varbinary(32) not null, id bigint) duplicate key(k) properties('replication_num'='1')");
+        OlapTable binaryTable = (OlapTable) database.getTable(name);
+        Assertions.assertTrue(binaryTable.isRangeDistribution());
+        List<Column> rangeColumns = MetaUtils.getRangeDistributionColumns(binaryTable, binaryTable.getBaseIndexMetaId());
+        Assertions.assertEquals(1, rangeColumns.size());
+        Assertions.assertEquals("k", rangeColumns.get(0).getName());
+        Assertions.assertTrue(rangeColumns.get(0).getType().isBinaryType());
+        return binaryTable;
+    }
+
+    private static Object importCell(JsonElement cell) {
+        return cell.isJsonObject()
+                ? Base64.getDecoder().decode(cell.getAsJsonObject().get("bytes").getAsString())
+                : cell.getAsString();
+    }
+
+    private static List<Object> cells(Object... values) {
+        return Arrays.asList(values);
+    }
+
     private RangeDistributionMigrationService service() {
         return new RangeDistributionMigrationService() {
             @Override
@@ -771,6 +946,10 @@ class RangeDistributionMigrationServiceTest {
         return firstPhysical().getLatestBaseIndex();
     }
 
+    private static Tablet firstBaseTablet(OlapTable olapTable) {
+        return olapTable.getPhysicalPartitions().iterator().next().getLatestBaseIndex().getTablets().get(0);
+    }
+
     private Tablet onlyTablet() {
         Assertions.assertEquals(1, latestIndex().getTablets().size());
         Tablet tablet = latestIndex().getTablets().get(0);
@@ -824,11 +1003,11 @@ class RangeDistributionMigrationServiceTest {
         throw new AssertionError("index meta id not found: " + metaId);
     }
 
-    private static List<RangeSpec> splitAt(List<String> boundary) {
+    private static List<RangeSpec> splitAt(List<?> boundary) {
         return List.of(spec(null, boundary), spec(boundary, null));
     }
 
-    private static RangeSpec spec(List<String> lower, List<String> upper) {
+    private static RangeSpec spec(List<?> lower, List<?> upper) {
         return new RangeSpec(lower, lower != null, upper, false);
     }
 
@@ -840,12 +1019,12 @@ class RangeDistributionMigrationServiceTest {
                         : Variant.of(table.getColumn("k2").getType(), second.toString())));
     }
 
-    private static Tuple stringTuple(List<String> values) {
+    private static Tuple stringTuple(List<?> values) {
         List<Variant> variants = new ArrayList<>(values.size());
-        for (String value : values) {
+        for (Object value : values) {
             variants.add(value == null
                     ? Variant.nullVariant(VarcharType.VARCHAR)
-                    : Variant.of(VarcharType.VARCHAR, value));
+                    : Variant.of(VarcharType.VARCHAR, (String) value));
         }
         return new Tuple(List.copyOf(variants));
     }
