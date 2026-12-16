@@ -21,6 +21,7 @@
 #include <limits>
 
 #include "base/string/slice.h"
+#include "base/types/int128.h"
 #include "butil/time.h"
 #include "column/array_column.h"
 #include "column/chunk.h"
@@ -43,6 +44,7 @@
 #include "gen_cpp/Types_types.h"
 #include "runtime/runtime_state.h"
 #include "testutil/column_test_helper.h"
+#include "types/constexpr.h"
 #include "types/date_value.h"
 #include "types/datetime_value.h"
 #include "types/datum.h"
@@ -709,9 +711,16 @@ static void check_int_cast_to_string(const std::vector<RunTimeCppType<LT>>& valu
     const auto* binary = down_cast<const BinaryColumn*>(result.value().get());
     ASSERT_EQ(values.size(), binary->size());
     for (size_t i = 0; i < values.size(); ++i) {
-        // std::to_string promotes int8_t/uint8_t to int, so it prints them as numbers.
-        ASSERT_EQ(std::to_string(values[i]), binary->get_slice(i).to_string()) << "row " << i;
+        if constexpr (LT == TYPE_LARGEINT) {
+            ASSERT_EQ(int128_to_string(values[i]), binary->get_slice(i).to_string()) << "row " << i;
+        } else {
+            // std::to_string promotes int8_t/uint8_t to int, so it prints them as numbers.
+            ASSERT_EQ(std::to_string(values[i]), binary->get_slice(i).to_string()) << "row " << i;
+        }
     }
+    // The bytes reserved for the longest values are given back when the values are short.
+    const auto& bytes = const_cast<BinaryColumn*>(binary)->get_bytes();
+    ASSERT_LE(bytes.capacity(), bytes.size() + bytes.size() / 2);
 }
 
 template <LogicalType LT>
@@ -723,6 +732,8 @@ static void check_int_cast_to_string_extremes() {
     check_int_cast_to_string<LT>({lo, 0, hi, static_cast<T>(-1), static_cast<T>(7), lo, hi});
     // Every row at the longest length fills the bytes reserved for the column exactly.
     check_int_cast_to_string<LT>(std::vector<T>(4096, lo));
+    // Every row far shorter than the longest length.
+    check_int_cast_to_string<LT>(std::vector<T>(4096, 0));
     check_int_cast_to_string<LT>({});
 }
 
@@ -732,6 +743,31 @@ TEST_F(VectorizedCastExprTest, intCastStringExtremes) {
     check_int_cast_to_string_extremes<TYPE_SMALLINT>();
     check_int_cast_to_string_extremes<TYPE_INT>();
     check_int_cast_to_string_extremes<TYPE_BIGINT>();
+    check_int_cast_to_string_extremes<TYPE_LARGEINT>();
+
+    // LARGEINT formats values in the int64 range and wider ones differently: check both sides of
+    // that boundary, against literals as well as int128_to_string.
+    constexpr int128_t i64_min = std::numeric_limits<int64_t>::min();
+    constexpr int128_t i64_max = std::numeric_limits<int64_t>::max();
+    check_int_cast_to_string<TYPE_LARGEINT>({i64_min - 1, i64_min, i64_min + 1, i64_max - 1, i64_max, i64_max + 1});
+
+    ObjectPool pool;
+    TypeDescriptor from(TYPE_LARGEINT);
+    auto* ref = pool.add(new ColumnRef(from, 0));
+    Expr* expr = VectorizedCastExprFactory::from_type(from, TypeDescriptor::create_varchar_type(65533), ref, &pool);
+    ASSERT_NE(nullptr, expr);
+    auto input = Int128Column::create();
+    input->append(MIN_INT128);
+    input->append(MAX_INT128);
+    input->append(i64_max + 1);
+    Chunk chunk;
+    chunk.append_column(std::move(input), 0);
+    auto result = expr->evaluate_checked(nullptr, &chunk);
+    ASSERT_TRUE(result.ok()) << result.status();
+    const auto* binary = down_cast<const BinaryColumn*>(result.value().get());
+    ASSERT_EQ("-170141183460469231731687303715884105728", binary->get_slice(0).to_string());
+    ASSERT_EQ("170141183460469231731687303715884105727", binary->get_slice(1).to_string());
+    ASSERT_EQ("9223372036854775808", binary->get_slice(2).to_string());
 }
 
 TEST_F(VectorizedCastExprTest, bigintCastCharTruncate) {

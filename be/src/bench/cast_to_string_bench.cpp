@@ -13,10 +13,10 @@
 // limitations under the License.
 
 // CAST(<integer / floating point / temporal> AS VARCHAR), whose result column is built row by row.
+// used_B/row and cap_B/row are the size and the capacity of the result bytes, per row.
 
 #include <benchmark/benchmark.h>
 
-#include <limits>
 #include <memory>
 #include <random>
 
@@ -37,7 +37,8 @@ constexpr size_t kRows = 4096;
 
 enum ValueShape {
     SMALL = 0, // ids / counters: up to 6 digits
-    FULL = 1,  // uniformly random over the type's range
+    FULL = 1,  // uniformly random over the type's range (64-bit range for LARGEINT)
+    WIDE = 2,  // LARGEINT only: values beyond the int64 range
 };
 
 template <LogicalType LT>
@@ -51,6 +52,14 @@ ColumnPtr make_numeric(ValueShape shape) {
             v = shape == SMALL ? static_cast<T>(rng() % 100000) / 100 : static_cast<T>(rng()) / 3.7e7;
         } else if constexpr (LT == TYPE_BOOLEAN) {
             v = rng() & 1;
+        } else if constexpr (LT == TYPE_LARGEINT) {
+            if (shape == SMALL) {
+                v = rng() % 1000000;
+            } else if (shape == FULL) {
+                v = static_cast<int64_t>(rng());
+            } else {
+                v = (static_cast<int128_t>(static_cast<int64_t>(rng())) << 64) | rng();
+            }
         } else {
             v = shape == SMALL ? static_cast<T>(rng() % 1000000 % std::numeric_limits<T>::max())
                                : static_cast<T>(rng());
@@ -82,12 +91,19 @@ void run_cast(benchmark::State& state, LogicalType from, ColumnPtr input) {
     chunk.append_column(std::move(input), 0);
 
     size_t bytes = 0;
+    size_t used = 0;
+    size_t capacity = 0;
     for (auto _ : state) {
         auto result = expr->evaluate_checked(nullptr, &chunk);
         CHECK(result.ok());
         bytes += result.value()->byte_size();
         benchmark::DoNotOptimize(bytes);
+        auto* bin = down_cast<BinaryColumn*>(const_cast<Column*>(result.value().get()));
+        used = bin->get_bytes().size();
+        capacity = bin->get_bytes().capacity();
     }
+    state.counters["used_B/row"] = static_cast<double>(used) / kRows;
+    state.counters["cap_B/row"] = static_cast<double>(capacity) / kRows;
     state.SetItemsProcessed(static_cast<int64_t>(state.iterations()) * kRows);
 }
 
@@ -102,6 +118,9 @@ static void BM_CastToString_Int(benchmark::State& state) {
 static void BM_CastToString_BigInt(benchmark::State& state) {
     run_cast(state, TYPE_BIGINT, make_numeric<TYPE_BIGINT>(static_cast<ValueShape>(state.range(0))));
 }
+static void BM_CastToString_LargeInt(benchmark::State& state) {
+    run_cast(state, TYPE_LARGEINT, make_numeric<TYPE_LARGEINT>(static_cast<ValueShape>(state.range(0))));
+}
 static void BM_CastToString_Double(benchmark::State& state) {
     run_cast(state, TYPE_DOUBLE, make_numeric<TYPE_DOUBLE>(static_cast<ValueShape>(state.range(0))));
 }
@@ -112,6 +131,7 @@ static void BM_CastToString_Datetime(benchmark::State& state) {
 BENCHMARK(BM_CastToString_TinyInt)->Arg(SMALL)->Arg(FULL)->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_CastToString_Int)->Arg(SMALL)->Arg(FULL)->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_CastToString_BigInt)->Arg(SMALL)->Arg(FULL)->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_CastToString_LargeInt)->Arg(SMALL)->Arg(FULL)->Arg(WIDE)->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_CastToString_Double)->Arg(SMALL)->Arg(FULL)->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_CastToString_Datetime)->Unit(benchmark::kMicrosecond);
 
