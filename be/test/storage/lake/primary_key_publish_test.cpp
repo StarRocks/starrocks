@@ -5099,6 +5099,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_cold_index_reload_keeps_deletes_across_co
 }
 
 TEST_P(LakePrimaryKeyPublishTest, test_pk_index_rebuild_request_runs_once_per_base_version) {
+    ConfigResetGuard<bool> rebuild_guard(&config::lake_pk_index_auto_rebuild_on_missing_rssid, true);
     const int64_t tablet_id = next_id();
     EXPECT_FALSE(_primary_key_mgr->take_pk_index_rebuild_request(tablet_id, 5));
     // A request for another base version is dropped.
@@ -5113,35 +5114,82 @@ TEST_P(LakePrimaryKeyPublishTest, test_pk_index_rebuild_request_runs_once_per_ba
     const int64_t rebuilds_before = StorageMetrics::instance()->primary_key_index_auto_rebuild_total.value();
     const Status missing_rssid = Status::Cancelled("tablet id 1 version 5 rowset_segment_id 3 no exist");
     ASSERT_TRUE(PrimaryKeyManager::is_missing_rssid_error(missing_rssid));
-    _primary_key_mgr->end_pk_index_rebuild(tablet_id, 5, missing_rssid);
+    _primary_key_mgr->end_pk_index_rebuild(tablet_id, 5, true /* rebuilt */, missing_rssid);
     EXPECT_EQ(rebuilds_before + 1, StorageMetrics::instance()->primary_key_index_auto_rebuild_total.value());
     EXPECT_FALSE(_primary_key_mgr->request_pk_index_rebuild(tablet_id, 5));
     EXPECT_FALSE(_primary_key_mgr->take_pk_index_rebuild_request(tablet_id, 5));
     // A later base version may rebuild again.
     EXPECT_TRUE(_primary_key_mgr->request_pk_index_rebuild(tablet_id, 6));
     EXPECT_TRUE(_primary_key_mgr->take_pk_index_rebuild_request(tablet_id, 6));
-    _primary_key_mgr->end_pk_index_rebuild(tablet_id, 6, Status::OK());
+    _primary_key_mgr->end_pk_index_rebuild(tablet_id, 6, true /* rebuilt */, Status::OK());
     EXPECT_EQ(rebuilds_before + 2, StorageMetrics::instance()->primary_key_index_auto_rebuild_total.value());
+    // A committed rebuild leaves no guard behind: in an aggregate publish the bundled metadata can still fail
+    // to persist, and the retry from the same base version must be able to rebuild again.
+    EXPECT_EQ(0, _primary_key_mgr->_pk_index_auto_rebuilt.count(tablet_id));
+    EXPECT_TRUE(_primary_key_mgr->request_pk_index_rebuild(tablet_id, 6));
 }
 
 // A publish that took the rebuild request and failed for an unrelated reason did not show whether the
 // rebuild helps, so the next publish from the same base version rebuilds again.
 TEST_P(LakePrimaryKeyPublishTest, test_pk_index_rebuild_request_restored_after_failed_publish) {
+    ConfigResetGuard<bool> rebuild_guard(&config::lake_pk_index_auto_rebuild_on_missing_rssid, true);
     const int64_t tablet_id = next_id();
     const int64_t rebuilds_before = StorageMetrics::instance()->primary_key_index_auto_rebuild_total.value();
     EXPECT_TRUE(_primary_key_mgr->request_pk_index_rebuild(tablet_id, 5));
     EXPECT_TRUE(_primary_key_mgr->take_pk_index_rebuild_request(tablet_id, 5));
-    _primary_key_mgr->end_pk_index_rebuild(tablet_id, 5, Status::IOError("injected object storage error"));
+    _primary_key_mgr->end_pk_index_rebuild(tablet_id, 5, true /* rebuilt */,
+                                           Status::IOError("injected object storage error"));
     EXPECT_EQ(rebuilds_before, StorageMetrics::instance()->primary_key_index_auto_rebuild_total.value());
     // The retry takes the restored request without a new missing rssid error.
     EXPECT_TRUE(_primary_key_mgr->take_pk_index_rebuild_request(tablet_id, 5));
     const Status missing_rssid = Status::Cancelled("tablet id 1 version 5 rowset_segment_id 3 no exist");
     ASSERT_TRUE(PrimaryKeyManager::is_missing_rssid_error(missing_rssid));
-    _primary_key_mgr->end_pk_index_rebuild(tablet_id, 5, missing_rssid);
+    _primary_key_mgr->end_pk_index_rebuild(tablet_id, 5, true /* rebuilt */, missing_rssid);
     EXPECT_EQ(rebuilds_before + 1, StorageMetrics::instance()->primary_key_index_auto_rebuild_total.value());
     // That rebuild completed and still read a missing segment: no more rebuilds from base version 5.
     EXPECT_FALSE(_primary_key_mgr->request_pk_index_rebuild(tablet_id, 5));
     EXPECT_FALSE(_primary_key_mgr->take_pk_index_rebuild_request(tablet_id, 5));
+}
+
+// A publish that took the request but never reached the rebuild, such as a retry that finds the new version
+// already written, does not count: the metric stays, and a failed one restores the request.
+TEST_P(LakePrimaryKeyPublishTest, test_pk_index_rebuild_not_counted_when_it_did_not_run) {
+    ConfigResetGuard<bool> rebuild_guard(&config::lake_pk_index_auto_rebuild_on_missing_rssid, true);
+    const int64_t tablet_id = next_id();
+    const int64_t rebuilds_before = StorageMetrics::instance()->primary_key_index_auto_rebuild_total.value();
+    EXPECT_TRUE(_primary_key_mgr->request_pk_index_rebuild(tablet_id, 5));
+    EXPECT_TRUE(_primary_key_mgr->take_pk_index_rebuild_request(tablet_id, 5));
+    _primary_key_mgr->end_pk_index_rebuild(tablet_id, 5, false /* rebuilt */, Status::OK());
+    EXPECT_EQ(rebuilds_before, StorageMetrics::instance()->primary_key_index_auto_rebuild_total.value());
+    EXPECT_EQ(0, _primary_key_mgr->_pk_index_auto_rebuilt.count(tablet_id));
+    EXPECT_FALSE(_primary_key_mgr->take_pk_index_rebuild_request(tablet_id, 5));
+
+    EXPECT_TRUE(_primary_key_mgr->request_pk_index_rebuild(tablet_id, 6));
+    EXPECT_TRUE(_primary_key_mgr->take_pk_index_rebuild_request(tablet_id, 6));
+    _primary_key_mgr->end_pk_index_rebuild(tablet_id, 6, false /* rebuilt */,
+                                           Status::Cancelled("tablet id 1 version 6 rowset_segment_id 3 no exist"));
+    EXPECT_EQ(rebuilds_before, StorageMetrics::instance()->primary_key_index_auto_rebuild_total.value());
+    EXPECT_TRUE(_primary_key_mgr->take_pk_index_rebuild_request(tablet_id, 6));
+}
+
+// Turning the switch off at runtime also stops a rebuild that was already requested.
+TEST_P(LakePrimaryKeyPublishTest, test_pk_index_rebuild_request_dropped_when_switched_off) {
+    ConfigResetGuard<bool> rebuild_guard(&config::lake_pk_index_auto_rebuild_on_missing_rssid, true);
+    const int64_t tablet_id = next_id();
+    EXPECT_TRUE(_primary_key_mgr->request_pk_index_rebuild(tablet_id, 5));
+    config::lake_pk_index_auto_rebuild_on_missing_rssid = false;
+    EXPECT_FALSE(_primary_key_mgr->take_pk_index_rebuild_request(tablet_id, 5));
+    config::lake_pk_index_auto_rebuild_on_missing_rssid = true;
+    EXPECT_FALSE(_primary_key_mgr->take_pk_index_rebuild_request(tablet_id, 5));
+
+    // A failed publish does not restore the request once the switch is off.
+    EXPECT_TRUE(_primary_key_mgr->request_pk_index_rebuild(tablet_id, 6));
+    EXPECT_TRUE(_primary_key_mgr->take_pk_index_rebuild_request(tablet_id, 6));
+    config::lake_pk_index_auto_rebuild_on_missing_rssid = false;
+    _primary_key_mgr->end_pk_index_rebuild(tablet_id, 6, true /* rebuilt */,
+                                           Status::IOError("injected object storage error"));
+    config::lake_pk_index_auto_rebuild_on_missing_rssid = true;
+    EXPECT_FALSE(_primary_key_mgr->take_pk_index_rebuild_request(tablet_id, 6));
 }
 
 INSTANTIATE_TEST_SUITE_P(LakePrimaryKeyPublishTest, LakePrimaryKeyPublishTest,

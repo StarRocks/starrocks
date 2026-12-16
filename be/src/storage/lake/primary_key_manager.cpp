@@ -387,24 +387,21 @@ bool PrimaryKeyManager::is_missing_rssid_error(const Status& st) {
            st.message().find(kMissingRssidMessage) != std::string_view::npos;
 }
 
-void PrimaryKeyManager::log_keys_at_missing_rssid(const Status& st, const RowsetUpdateStateParams& params,
-                                                  const Column& pk_column, const std::vector<uint64_t>& rss_rowids) {
-    if (!is_missing_rssid_error(st)) {
-        return;
-    }
+// Key values are user data and are never logged; the rssid/rowid pair identifies the stale index entry.
+static void log_index_entries_at_missing_segments(const RowsetUpdateStateParams& params,
+                                                  const std::map<uint32_t, std::vector<uint32_t>>& rowids_by_rssid) {
     constexpr size_t kMaxLoggedEntries = 10;
     const auto& rssid_to_file = params.container.rssid_to_file();
     std::stringstream entries;
     size_t stale_keys = 0;
-    for (size_t i = 0; i < rss_rowids.size() && i < pk_column.size(); i++) {
-        const uint64_t rss_rowid = rss_rowids[i];
-        const auto rssid = static_cast<uint32_t>(rss_rowid >> 32);
-        if (rss_rowid == static_cast<uint64_t>(-1) || rssid_to_file.count(rssid) > 0) {
+    for (const auto& [rssid, rowids] : rowids_by_rssid) {
+        if (rssid_to_file.count(rssid) > 0) {
             continue;
         }
-        // Key values are user data and are never logged; the rssid/rowid pair identifies the index entry.
-        if (++stale_keys <= kMaxLoggedEntries) {
-            entries << " rssid=" << rssid << " rowid=" << static_cast<uint32_t>(rss_rowid & 0xffffffff);
+        for (uint32_t rowid : rowids) {
+            if (++stale_keys <= kMaxLoggedEntries) {
+                entries << " rssid=" << rssid << " rowid=" << rowid;
+            }
         }
     }
     LOG(WARNING) << "PK index of tablet " << params.metadata->id() << " version " << params.metadata->version()
@@ -434,9 +431,10 @@ bool PrimaryKeyManager::take_pk_index_rebuild_request(int64_t tablet_id, int64_t
         return false;
     }
     const bool match = it->second == base_version;
-    // A request for another base version is stale: that version was published or abandoned.
+    // A request for another base version is stale: that version was published or abandoned. Turning the
+    // switch off also cancels a rebuild already requested.
     _pk_index_rebuild_requests.erase(it);
-    if (!match) {
+    if (!match || !config::lake_pk_index_auto_rebuild_on_missing_rssid) {
         return false;
     }
     _pk_index_auto_rebuilt[tablet_id] = base_version;
@@ -445,21 +443,33 @@ bool PrimaryKeyManager::take_pk_index_rebuild_request(int64_t tablet_id, int64_t
     return true;
 }
 
-void PrimaryKeyManager::end_pk_index_rebuild(int64_t tablet_id, int64_t base_version, const Status& publish_st) {
-    // Only a publish that commits, or that rebuilt the index and still read a missing segment, tells whether
-    // the rebuild helped. Any other failure leaves the stale index in storage, so the retry rebuilds again.
-    if (!publish_st.ok() && !is_missing_rssid_error(publish_st)) {
-        std::lock_guard<std::mutex> lg(_pk_index_rebuild_mutex);
-        auto it = _pk_index_auto_rebuilt.find(tablet_id);
-        if (it != _pk_index_auto_rebuilt.end() && it->second == base_version) {
-            _pk_index_auto_rebuilt.erase(it);
-        }
-        _pk_index_rebuild_requests.insert_or_assign(tablet_id, base_version);
-        LOG(WARNING) << "Publish that rebuilt the PK index of tablet " << tablet_id << " from base version "
-                     << base_version << " failed: " << publish_st << ", the next publish rebuilds it again";
+void PrimaryKeyManager::end_pk_index_rebuild(int64_t tablet_id, int64_t base_version, bool rebuilt,
+                                             const Status& publish_st) {
+    std::lock_guard<std::mutex> lg(_pk_index_rebuild_mutex);
+    // A rebuild that ran and still read a missing segment keeps the guard: rebuilding again would not help.
+    if (rebuilt && is_missing_rssid_error(publish_st)) {
+        StorageMetrics::instance()->primary_key_index_auto_rebuild_total.increment(1);
         return;
     }
-    StorageMetrics::instance()->primary_key_index_auto_rebuild_total.increment(1);
+    // In every other case the guard goes. After a committed publish it would only block a retry whose
+    // bundled metadata failed to persist, and it would keep an entry for every tablet that ever recovered.
+    auto it = _pk_index_auto_rebuilt.find(tablet_id);
+    if (it != _pk_index_auto_rebuilt.end() && it->second == base_version) {
+        _pk_index_auto_rebuilt.erase(it);
+    }
+    if (publish_st.ok()) {
+        if (rebuilt) {
+            StorageMetrics::instance()->primary_key_index_auto_rebuild_total.increment(1);
+        }
+        return;
+    }
+    // The publish failed before the rebuild ran or for another reason, so the stale index is still in storage.
+    if (!config::lake_pk_index_auto_rebuild_on_missing_rssid) {
+        return;
+    }
+    _pk_index_rebuild_requests.insert_or_assign(tablet_id, base_version);
+    LOG(WARNING) << "Publish that was to rebuild the PK index of tablet " << tablet_id << " from base version "
+                 << base_version << " failed: " << publish_st << ", the next publish rebuilds it";
 }
 
 // Plan for interleaving del files with segments during a primary-key publish. Per del file:
@@ -1433,9 +1443,7 @@ Status PrimaryKeyManager::_process_single_chunk_update_with_condition(
                 ChunkFactory::column_from_field_type(tablet_column.type(), tablet_column.is_nullable());
         old_columns[0] = old_unordered_column->clone_empty();
         // Batch read condition values from all old row locations
-        auto st = get_column_values(params, read_column_ids, num_default > 0, old_rowids_by_rssid, &old_columns);
-        log_keys_at_missing_rssid(st, params, *pk_column, old_rowids);
-        RETURN_IF_ERROR(st);
+        RETURN_IF_ERROR(get_column_values(params, read_column_ids, num_default > 0, old_rowids_by_rssid, &old_columns));
         // Reorder values to match the order of PKs in current chunk (idxes provides mapping)
         auto old_column = ChunkFactory::column_from_field_type(tablet_column.type(), tablet_column.is_nullable());
         old_column->append_selective(*old_columns[0], idxes.data(), 0, idxes.size());
@@ -1601,9 +1609,8 @@ static Status process_single_chunk_update_with_condition_no_sst(
     MutableColumns old_columns(1);
     auto old_unordered_column = ChunkFactory::column_from_field_type(tablet_column.type(), tablet_column.is_nullable());
     old_columns[0] = old_unordered_column->clone_empty();
-    auto st = mgr->get_column_values(params, read_column_ids, num_default > 0, old_rowids_by_rssid, &old_columns);
-    PrimaryKeyManager::log_keys_at_missing_rssid(st, params, *result->pk_column, old_rowids);
-    RETURN_IF_ERROR(st);
+    RETURN_IF_ERROR(
+            mgr->get_column_values(params, read_column_ids, num_default > 0, old_rowids_by_rssid, &old_columns));
     auto old_column = ChunkFactory::column_from_field_type(tablet_column.type(), tablet_column.is_nullable());
     old_column->append_selective(*old_columns[0], idxes.data(), 0, idxes.size());
 
@@ -2187,6 +2194,7 @@ Status PrimaryKeyManager::get_column_values(const RowsetUpdateStateParams& param
 
         if (params.container.rssid_to_file().count(rssid) == 0) {
             // It may happen when partial update state was loaded with old tablet meta
+            log_index_entries_at_missing_segments(params, rowids_by_rssid);
             return Status::Cancelled(fmt::format("tablet id {} version {} rowset_segment_id {} {}",
                                                  params.metadata->id(), params.metadata->version(), rssid,
                                                  kMissingRssidMessage));

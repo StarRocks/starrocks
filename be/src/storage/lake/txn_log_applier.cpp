@@ -491,9 +491,12 @@ public:
                              _tablet.primary_key_mgr()->rebuild_primary_index(_metadata, &_builder, _base_version,
                                                                               _new_version, _guard, _base_metadata));
             _rebuild_pindex = false;
+            _rebuilt_pindex = true;
         }
         return Status::OK();
     }
+
+    bool rebuilt_pk_index() const override { return _rebuilt_pindex; }
 
     Status apply(const TxnLogPB& log) override {
         if (log.has_op_replication()) {
@@ -1106,6 +1109,7 @@ private:
     // True when finalize meta file success.
     bool _has_finalized = false;
     bool _rebuild_pindex = false;
+    bool _rebuilt_pindex = false;
     // True when the transaction is a lake replication type (has tablet_metadata in op_replication).
     bool _is_lake_replication = false;
     // Timestamp when prepare_primary_index was first called (for publish SST logging)

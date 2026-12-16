@@ -48,6 +48,9 @@ public:
 
     virtual Status finish() = 0;
 
+    // True once this publish has rebuilt the primary key index from segments.
+    virtual bool rebuilt_pk_index() const { return false; }
+
     // Mark this publish iteration as carrying a "no-op apply" — i.e. a txn that
     // produces no rowset changes against the metadata. Used by:
     //   (1) compaction whose txnlog is missing + force_publish=true (legacy

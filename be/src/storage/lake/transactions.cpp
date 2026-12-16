@@ -422,7 +422,8 @@ static StatusOr<TabletMetadataPtr> do_publish_version(TabletManager* tablet_mgr,
                                                       int64_t base_version, int64_t new_version,
                                                       std::span<const TxnInfoPB> txns, bool skip_write_tablet_metadata,
                                                       int64_t fe_built_version, InitialMetadataOrder base_version_order,
-                                                      bool is_retry_publish, int64_t* auto_rebuild_base_version) {
+                                                      bool is_retry_publish, int64_t* auto_rebuild_base_version,
+                                                      bool* auto_rebuild_ran) {
     if (txns.size() == 1 && (txns[0].txn_id() == EMPTY_TXNLOG_TXNID || txns[0].txn_type() == TXN_TABLET_RESHARD)) {
         LOG(INFO) << "publish version tablet_info: " << tablet_info << ", txn: " << txns[0].DebugString()
                   << ", base_version: " << base_version << ", new_version: " << new_version;
@@ -522,6 +523,9 @@ static StatusOr<TabletMetadataPtr> do_publish_version(TabletManager* tablet_mgr,
 
     auto base_metadata = std::move(base_metadata_or).value();
     std::unique_ptr<TxnLogApplier> log_applier;
+    // Read on every return, since a publish can fail after the applier rebuilt the index, or succeed
+    // without reaching the rebuild (an already-written new version, or ignored txn logs).
+    DeferOp report_auto_rebuild([&] { *auto_rebuild_ran = log_applier != nullptr && log_applier->rebuilt_pk_index(); });
     std::shared_ptr<TabletMetadataPB> new_metadata;
     std::vector<std::string> files_to_delete;
     auto commit_time = txns.back().commit_time();
@@ -865,11 +869,13 @@ StatusOr<TabletMetadataPtr> publish_version(TabletManager* tablet_mgr, const Pub
     // its first transaction, except in the steps of one transaction (see do_publish_version).
     ScopedRemoteReadContext remote_read_scope(RemoteReadContext::for_load(txns.empty() ? 0 : txns[0].txn_id()));
     int64_t auto_rebuild_base_version = -1;
+    bool auto_rebuild_ran = false;
     auto res = do_publish_version(tablet_mgr, tablet_info, base_version, new_version, txns, skip_write_tablet_metadata,
-                                  fe_built_version, base_version_order, is_retry_publish, &auto_rebuild_base_version);
+                                  fe_built_version, base_version_order, is_retry_publish, &auto_rebuild_base_version,
+                                  &auto_rebuild_ran);
     if (auto_rebuild_base_version >= 0) {
         tablet_mgr->primary_key_mgr()->end_pk_index_rebuild(tablet_info.get_tablet_id_in_metadata(),
-                                                            auto_rebuild_base_version, res.status());
+                                                            auto_rebuild_base_version, auto_rebuild_ran, res.status());
     }
     // A primary key publish fails with MemoryLimitExceeded when it runs past the update memory limit. Its failed
     // applier has already dropped this tablet's index from the cache; shrink the indexes other tablets keep so
