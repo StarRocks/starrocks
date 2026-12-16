@@ -429,6 +429,7 @@ if [ $AWS_SDK_CPP_SOURCE = "aws-sdk-cpp-1.11.267" ]; then
     fi
     if [ ! -f $PATCHED_MARK ]; then
         patch -p1  < $TP_PATCH_DIR/aws-cpp-sdk-1.11.267-disable-chunked-upload.patch
+        patch -p1 < $TP_PATCH_DIR/aws-cpp-sdk-1.11.267-sts-web-identity-fips.patch
         touch $PATCHED_MARK
     fi
 fi
