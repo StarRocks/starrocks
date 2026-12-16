@@ -236,7 +236,8 @@ public class StatisticsCollectionTrigger {
                         job.setPartitionTabletRowCounts(partitionTabletRowCounts);
                     }
 
-                    if (dmlType == DmlType.INSERT_OVERWRITE || dmlType == DmlType.INSERT_INTO) {
+                    if (dmlType == DmlType.INSERT_OVERWRITE || dmlType == DmlType.INSERT_INTO
+                            || dmlType == DmlType.UPDATE) {
                         job.markFirstLoadRowCountScope();
                     }
                     statisticExecutor.collectStatistics(statsConnectCtx, job, analyzeStatus, false,

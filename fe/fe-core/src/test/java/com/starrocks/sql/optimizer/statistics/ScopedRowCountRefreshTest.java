@@ -20,7 +20,6 @@ import com.starrocks.catalog.Partition;
 import com.starrocks.common.Config;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
-import com.starrocks.sql.plan.ConnectorPlanTestBase;
 import com.starrocks.statistic.StatisticExecutor;
 import com.starrocks.thrift.TStatisticData;
 import com.starrocks.utframe.StarRocksAssert;
@@ -32,6 +31,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
@@ -44,7 +44,6 @@ public class ScopedRowCountRefreshTest {
         UtFrameUtils.createMinStarRocksCluster();
         connectContext = UtFrameUtils.createDefaultCtx();
         StarRocksAssert starRocksAssert = new StarRocksAssert(connectContext);
-        ConnectorPlanTestBase.mockHiveCatalog(connectContext);
         starRocksAssert.withDatabase("scoped_stats_test").useDatabase("scoped_stats_test");
         starRocksAssert.withTable("CREATE TABLE t (k BIGINT) ENGINE=OLAP " +
                 "DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 " +
@@ -100,23 +99,28 @@ public class ScopedRowCountRefreshTest {
             Assertions.assertEquals(Optional.of(123L), storage.tableStatsCache.synchronous().getIfPresent(unchanged));
 
             storage.refreshTableStatistic(table,
-                    List.of(temporary.getId(), 999999L), true);
+                    Arrays.asList(null, temporary.getId(), 999999L), true);
             storage.refreshTableStatistic(table, Collections.emptyList(), true);
-            Assertions.assertEquals(1, requests.size(), "temp, missing, and empty scopes must not query");
+            Assertions.assertEquals(1, requests.size(), "null, temp, missing, and empty scopes must not query");
 
-            // A refresh without a scope still reloads all formal partitions.
+            // A refresh without a scope (or with a null scope) still reloads all formal partitions.
             storage.refreshTableStatistic(table, true);
             Assertions.assertEquals(2, requests.size());
             Assertions.assertEquals(partitions.size(), requests.get(1).size());
             Assertions.assertFalse(requests.get(1).contains(temporary.getId()));
+
+            storage.refreshTableStatistic(table, null, true);
+            Assertions.assertEquals(3, requests.size());
+            Assertions.assertEquals(partitions.size(), requests.get(2).size());
+            Assertions.assertFalse(requests.get(2).contains(temporary.getId()));
 
             // Configured batching flushes as soon as the threshold is reached. The exact-boundary
             // case must not issue a second query with an empty ID list (which is an unbounded predicate).
             Config.expr_children_limit = 2;
             storage.refreshTableStatistic(table,
                     List.of(partitions.get(0).getId(), partitions.get(1).getId()), true);
-            Assertions.assertEquals(3, requests.size());
-            Assertions.assertEquals(List.of(partitions.get(0).getId(), partitions.get(1).getId()), requests.get(2));
+            Assertions.assertEquals(4, requests.size());
+            Assertions.assertEquals(List.of(partitions.get(0).getId(), partitions.get(1).getId()), requests.get(3));
         } finally {
             Config.expr_children_limit = originalLimit;
         }

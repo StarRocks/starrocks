@@ -22,6 +22,7 @@ import com.starrocks.persist.EditLogDeserializer;
 import com.starrocks.persist.OperationType;
 import com.starrocks.persist.gson.GsonUtils;
 import com.starrocks.server.GlobalStateMgr;
+import mockit.Delegate;
 import mockit.Expectations;
 import mockit.Mocked;
 import mockit.Verifications;
@@ -34,6 +35,7 @@ import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.LongStream;
 
@@ -77,18 +79,30 @@ class FirstLoadRowCountEventTest {
         List<Long> large = LongStream.rangeClosed(1, 65).boxed().toList();
         Assertions.assertEquals(64, roundTrip(live, large.subList(0, 64)).takeRowCountRefreshPartitions().size());
         Assertions.assertNull(roundTrip(live, large).takeRowCountRefreshPartitions());
+
+        BasicStatsMeta unconsumed = roundTrip(live, List.of(101L));
+        Assertions.assertFalse(unconsumed.toRowCountRefreshJournal(List.of(-1L)).has("rowCountRefreshPartitionIds"));
     }
 
     @Test
     void followerConsumesEventBeforePublishingMetadata(@Mocked GlobalStateMgr state, @Mocked AnalyzeMgr analyze)
             throws Exception {
         BasicStatsMeta event = roundTrip(meta(), List.of(101L));
+        AtomicBoolean scopeStrippedBeforeReplay = new AtomicBoolean(false);
         new Expectations() {
             {
                 state.getAnalyzeMgr();
                 result = analyze;
                 GlobalStateMgr.isCheckpointThread();
                 result = false;
+                analyze.replayAddBasicStatsMeta(event);
+                result = new Delegate<Void>() {
+                    @SuppressWarnings("unused")
+                    public void replayAddBasicStatsMeta(BasicStatsMeta replayed) {
+                        scopeStrippedBeforeReplay.set(
+                                !GsonUtils.GSON.toJson(replayed).contains("rowCountRefreshPartitionIds"));
+                    }
+                };
             }
         };
         new EditLog(new ArrayBlockingQueue<>(1)).loadJournal(state,
@@ -101,6 +115,7 @@ class FirstLoadRowCountEventTest {
                 times = 1;
             }
         };
+        Assertions.assertTrue(scopeStrippedBeforeReplay.get());
         Assertions.assertNull(event.takeRowCountRefreshPartitions());
     }
 

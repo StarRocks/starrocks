@@ -170,7 +170,7 @@ public abstract class StatisticsCollectJob {
         DEFAULT_VELOCITY_ENGINE.setProperty(VelocityEngine.RUNTIME_LOG_REFERENCE_LOG_INVALID, false);
     }
 
-    // Only first-load INSERT and OVERWRITE set this after the factory has resolved the logical partitions.
+    // Only triggered INSERT, OVERWRITE, and UPDATE jobs set this after the factory has resolved the logical partitions.
     private List<Long> firstLoadRowCountPartitions;
 
     void markFirstLoadRowCountScope() {

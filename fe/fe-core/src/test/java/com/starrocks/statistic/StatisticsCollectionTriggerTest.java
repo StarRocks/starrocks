@@ -54,6 +54,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class StatisticsCollectionTriggerTest extends PlanTestBase {
 
@@ -115,22 +116,65 @@ public class StatisticsCollectionTriggerTest extends PlanTestBase {
                             DmlType.INSERT_INTO);
             Assertions.assertNull(trigger.getAnalyzeType());
         }
+        AtomicReference<CompletableFuture<List<Long>>> capturedScope = new AtomicReference<>();
+        new MockUp<StatisticExecutor>() {
+            @Mock
+            public AnalyzeStatus collectStatistics(ConnectContext ctx, StatisticsCollectJob job,
+                                                   AnalyzeStatus status, boolean refreshAsync, boolean resetWarehouse) {
+                CompletableFuture<List<Long>> future = capturedScope.get();
+                if (future != null) {
+                    future.complete(job.getFirstLoadRowCountPartitions());
+                }
+                return status;
+            }
+        };
+
         {
+            CompletableFuture<List<Long>> scope = new CompletableFuture<>();
+            capturedScope.set(scope);
             InsertTxnCommitAttachment attachment = new InsertTxnCommitAttachment(1000, 5);
             transactionState.setTxnCommitAttachment(attachment);
             StatisticsCollectionTrigger trigger =
                     StatisticsCollectionTrigger.triggerOnFirstLoad(transactionState, db, table, true, true,
                             DmlType.INSERT_INTO);
             Assertions.assertEquals(StatsConstants.AnalyzeType.FULL, trigger.getAnalyzeType());
+            Assertions.assertEquals(List.of(partition.getId()), scope.get(5, TimeUnit.SECONDS));
         }
 
         {
-            InsertTxnCommitAttachment attachment = new InsertTxnCommitAttachment(1000000, 5);
-            transactionState.setTxnCommitAttachment(attachment);
-            StatisticsCollectionTrigger trigger =
-                    StatisticsCollectionTrigger.triggerOnFirstLoad(transactionState, db, table, true, true,
-                            DmlType.INSERT_INTO);
-            Assertions.assertEquals(StatsConstants.AnalyzeType.SAMPLE, trigger.getAnalyzeType());
+            CompletableFuture<List<Long>> scope = new CompletableFuture<>();
+            capturedScope.set(scope);
+            boolean originalUseMeta = Config.statistic_use_meta_statistics;
+            try {
+                Config.statistic_use_meta_statistics = true;
+                InsertTxnCommitAttachment attachment = new InsertTxnCommitAttachment(1000000, 5);
+                transactionState.setTxnCommitAttachment(attachment);
+                StatisticsCollectionTrigger trigger =
+                        StatisticsCollectionTrigger.triggerOnFirstLoad(transactionState, db, table, true, true,
+                                DmlType.INSERT_INTO);
+                Assertions.assertEquals(StatsConstants.AnalyzeType.SAMPLE, trigger.getAnalyzeType());
+                Assertions.assertEquals(List.of(partition.getId()), scope.get(5, TimeUnit.SECONDS));
+            } finally {
+                Config.statistic_use_meta_statistics = originalUseMeta;
+            }
+        }
+
+        {
+            CompletableFuture<List<Long>> scope = new CompletableFuture<>();
+            capturedScope.set(scope);
+            boolean originalUseMeta = Config.statistic_use_meta_statistics;
+            try {
+                Config.statistic_use_meta_statistics = false;
+                InsertTxnCommitAttachment attachment = new InsertTxnCommitAttachment(1000000, 5);
+                transactionState.setTxnCommitAttachment(attachment);
+                StatisticsCollectionTrigger trigger =
+                        StatisticsCollectionTrigger.triggerOnFirstLoad(transactionState, db, table, true, true,
+                                DmlType.INSERT_INTO);
+                Assertions.assertEquals(StatsConstants.AnalyzeType.SAMPLE, trigger.getAnalyzeType());
+                Assertions.assertNull(scope.get(5, TimeUnit.SECONDS));
+            } finally {
+                Config.statistic_use_meta_statistics = originalUseMeta;
+            }
         }
     }
 
@@ -614,15 +658,53 @@ public class StatisticsCollectionTriggerTest extends PlanTestBase {
                         DmlType.UPDATE);
         Assertions.assertNull(trigger.getAnalyzeType());
 
+        AtomicReference<CompletableFuture<List<Long>>> updateScope = new AtomicReference<>();
+        new MockUp<StatisticExecutor>() {
+            @Mock
+            public AnalyzeStatus collectStatistics(ConnectContext ctx, StatisticsCollectJob job,
+                                                   AnalyzeStatus status, boolean refreshAsync, boolean resetWarehouse) {
+                CompletableFuture<List<Long>> future = updateScope.get();
+                if (future != null) {
+                    future.complete(job.getFirstLoadRowCountPartitions());
+                }
+                return status;
+            }
+        };
+
+        CompletableFuture<List<Long>> updateFullScope = new CompletableFuture<>();
+        updateScope.set(updateFullScope);
         transactionState.setTxnCommitAttachment(new InsertTxnCommitAttachment(500));
         trigger = StatisticsCollectionTrigger.triggerOnFirstLoad(transactionState, db, table, true, true,
                 DmlType.UPDATE);
         Assertions.assertEquals(StatsConstants.AnalyzeType.FULL, trigger.getAnalyzeType());
+        Assertions.assertEquals(List.of(partition.getId()), updateFullScope.get(5, TimeUnit.SECONDS));
 
-        transactionState.setTxnCommitAttachment(new InsertTxnCommitAttachment(500000));
-        trigger = StatisticsCollectionTrigger.triggerOnFirstLoad(transactionState, db, table, true, true,
-                DmlType.UPDATE);
-        Assertions.assertEquals(StatsConstants.AnalyzeType.SAMPLE, trigger.getAnalyzeType());
+        CompletableFuture<List<Long>> updateSampleScope = new CompletableFuture<>();
+        updateScope.set(updateSampleScope);
+        boolean originalUseMeta = Config.statistic_use_meta_statistics;
+        try {
+            Config.statistic_use_meta_statistics = true;
+            transactionState.setTxnCommitAttachment(new InsertTxnCommitAttachment(500000));
+            trigger = StatisticsCollectionTrigger.triggerOnFirstLoad(transactionState, db, table, true, true,
+                    DmlType.UPDATE);
+            Assertions.assertEquals(StatsConstants.AnalyzeType.SAMPLE, trigger.getAnalyzeType());
+            Assertions.assertEquals(List.of(partition.getId()), updateSampleScope.get(5, TimeUnit.SECONDS));
+        } finally {
+            Config.statistic_use_meta_statistics = originalUseMeta;
+        }
+
+        CompletableFuture<List<Long>> updateLegacySampleScope = new CompletableFuture<>();
+        updateScope.set(updateLegacySampleScope);
+        try {
+            Config.statistic_use_meta_statistics = false;
+            transactionState.setTxnCommitAttachment(new InsertTxnCommitAttachment(500000));
+            trigger = StatisticsCollectionTrigger.triggerOnFirstLoad(transactionState, db, table, true, true,
+                    DmlType.UPDATE);
+            Assertions.assertEquals(StatsConstants.AnalyzeType.SAMPLE, trigger.getAnalyzeType());
+            Assertions.assertNull(updateLegacySampleScope.get(5, TimeUnit.SECONDS));
+        } finally {
+            Config.statistic_use_meta_statistics = originalUseMeta;
+        }
     }
 
     @Test

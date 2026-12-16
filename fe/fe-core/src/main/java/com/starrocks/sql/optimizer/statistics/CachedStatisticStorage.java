@@ -177,9 +177,14 @@ public class CachedStatisticStorage implements StatisticStorage, MemoryTrackable
 
     @Override
     public void refreshTableStatistic(Table table, List<Long> partitions, boolean isSync) {
+        if (partitions == null) {
+            refreshTableStatistic(table, isSync);
+            return;
+        }
         List<TableStatsCacheKey> keys = new ArrayList<>(partitions.size());
-        for (long id : partitions) {
-            if (table.getPartition(id) != null && !(table instanceof OlapTable olap && olap.isTempPartition(id))) {
+        for (Long id : partitions) {
+            if (id != null && table.getPartition(id) != null &&
+                    !(table instanceof OlapTable olap && olap.isTempPartition(id))) {
                 keys.add(new TableStatsCacheKey(table.getId(), id));
             }
         }

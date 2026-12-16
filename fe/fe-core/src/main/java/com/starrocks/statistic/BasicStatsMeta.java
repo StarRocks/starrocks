@@ -69,6 +69,8 @@ public class BasicStatsMeta implements Writable {
         List<Long> scope = boundedRefreshPartitions(ids);
         if (scope != null) {
             result.add(ROW_COUNT_SCOPE, GsonUtils.GSON.toJsonTree(scope));
+        } else {
+            result.remove(ROW_COUNT_SCOPE);
         }
         return result;
     }
