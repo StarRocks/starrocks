@@ -36,6 +36,7 @@ package com.starrocks.analysis;
 
 import com.google.common.base.Objects;
 import com.google.common.base.Preconditions;
+import com.starrocks.catalog.Type;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.AstVisitor;
 import com.starrocks.sql.parser.NodePosition;
@@ -158,7 +159,13 @@ public class CaseExpr extends Expr {
     protected void toThrift(TExprNode msg) {
         msg.node_type = TExprNodeType.CASE_EXPR;
         msg.case_expr = new TCaseExpr(hasCaseExpr, hasElseExpr);
-        msg.setChild_type(getChild(0).getType().getPrimitiveType().toThrift());
+        Type childType = getChild(0).getType();
+        msg.setChild_type(childType.getPrimitiveType().toThrift());
+        if (hasCaseExpr && childType.isComplexType()) {
+            // child_type cannot name an ARRAY / MAP / STRUCT case value, so send its full type too. A BE that
+            // does not read child_type_desc still sees INVALID_TYPE and rejects the CASE as it always did.
+            msg.setChild_type_desc(childType.toThrift());
+        }
     }
 
     @Override
