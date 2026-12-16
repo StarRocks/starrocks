@@ -105,6 +105,7 @@ import com.starrocks.sql.ast.expression.BoolLiteral;
 import com.starrocks.sql.ast.expression.CaseExpr;
 import com.starrocks.sql.ast.expression.CaseWhenClause;
 import com.starrocks.sql.ast.expression.CompoundPredicate;
+import com.starrocks.sql.ast.expression.DefaultValueExpr;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.ExprToSql;
 import com.starrocks.sql.ast.expression.ExprUtils;
@@ -1308,7 +1309,9 @@ public class QueryAnalyzer {
                             throw new SemanticException(Type.NOT_SUPPORT_JOIN_ERROR_MSG);
                         }
                         
-                        Type compatibleType = TypeManager.getCompatibleTypeForBinary(true, leftType, rightType);
+                        // USING is an equi-join, so ask for the equality compatible type, as the merged output
+                        // column does below; the range one has no common type for MAP or STRUCT.
+                        Type compatibleType = TypeManager.getCompatibleTypeForBinary(false, leftType, rightType);
                         if (!canCastTo(leftType, compatibleType) || !canCastTo(rightType, compatibleType)) {
                             throw new SemanticException(
                                     "USING column '%s' has incompatible types: %s and %s",
@@ -1915,7 +1918,13 @@ public class QueryAnalyzer {
 
                 List<Expr> firstRow = node.getRow(0);
                 firstRow.forEach(e -> analyzeExpression(e, analyzeState, scope));
-                outputTypes = firstRow.stream().map(Expr::getType).toArray(Type[]::new);
+                outputTypes = new Type[firstRow.size()];
+                for (int fieldIdx = 0; fieldIdx < firstRow.size(); ++fieldIdx) {
+                    Expr value = firstRow.get(fieldIdx);
+                    if (!(value instanceof DefaultValueExpr)) {
+                        outputTypes[fieldIdx] = value.getType();
+                    }
+                }
                 nullableColumns = new boolean[outputTypes.length];
                 for (List<Expr> row : rows) {
                     if (row.size() != firstRow.size()) {
@@ -1924,21 +1933,30 @@ public class QueryAnalyzer {
                     for (int fieldIdx = 0; fieldIdx < row.size(); ++fieldIdx) {
                         Expr value = row.get(fieldIdx);
                         analyzeExpression(value, analyzeState, scope);
-                        Type commonType = TypeManager.getCommonSuperType(outputTypes[fieldIdx], value.getType());
+                        nullableColumns[fieldIdx] |= value.isNullable();
+                        if (value instanceof DefaultValueExpr) {
+                            continue;
+                        }
+                        Type valueType = value.getType();
+                        Type previousType = outputTypes[fieldIdx];
+                        Type commonType = previousType == null ? valueType
+                                : TypeManager.getCommonSuperType(previousType, valueType);
                         if (!commonType.isValid()) {
                             throw new SemanticException(String.format("Incompatible return types '%s' and '%s'",
                                     outputTypes[fieldIdx], value.getType()));
                         }
                         outputTypes[fieldIdx] = commonType;
-                        nullableColumns[fieldIdx] |= value.isNullable();
                     }
                 }
             }
 
             List<Field> fields = new ArrayList<>();
             for (int fieldIdx = 0; fieldIdx < outputTypes.length; ++fieldIdx) {
-                fields.add(new Field(node.getColumnOutputNames().get(fieldIdx), outputTypes[fieldIdx],
-                        node.getResolveTableName(), rows.isEmpty() ? null : rows.get(0).get(fieldIdx),
+                Expr firstValue = rows.isEmpty() ? null : rows.get(0).get(fieldIdx);
+                // A column containing only DEFAULT keeps the placeholder's analyzed type until INSERT planning.
+                Type outputType = outputTypes[fieldIdx] == null ? firstValue.getType() : outputTypes[fieldIdx];
+                fields.add(new Field(node.getColumnOutputNames().get(fieldIdx), outputType,
+                        node.getResolveTableName(), firstValue,
                         true, nullableColumns[fieldIdx]));
             }
 

@@ -2,18 +2,28 @@
 
 #include "segment_rewriter.h"
 
+#include <algorithm>
+
 #include "base/container/raw_container.h"
 #include "base/path/filesystem_util.h"
+#include "base/simd/simd.h"
 #include "base/string/slice.h"
 #include "base/testutil/sync_point.h"
+#include "column/binary_column.h"
 #include "column/chunk.h"
 #include "column/chunk_factory.h"
+#include "column/chunk_schema_helper.h"
 #include "column/column.h"
+#include "column/column_helper.h"
+#include "column/nullable_column.h"
 #include "column/schema.h"
 #include "fs/fs.h"
 #include "fs/fs_factory.h"
 #include "gen_cpp/segment.pb.h"
+#include "gutil/casts.h"
+#include "gutil/strings/fastmem.h"
 #include "platform/key_cache.h"
+#include "runtime/current_thread.h"
 #include "storage/chunk_helper.h"
 #include "storage/lake/types_fwd.h"
 #include "storage/pk_vector_chunk_size.h"
@@ -564,6 +574,64 @@ Status SegmentRewriter::rewrite_auto_increment_lake(
     return Status::OK();
 }
 
+// Zero-pads every non-NULL value of the CHAR column |column| to the column's length and leaves every NULL cell
+// empty. ChunkHelper::padding_char_column() gives a NULL cell the full length too, which no reader needs: the
+// indexes skip a NULL row, and a scan returns NULL whatever bytes the row holds. The merged columns of a segment of
+// new keys hold the NULL cells of a column the load omits in no bytes, so padding them would take length x rows
+// bytes per CHAR column; rewrite_partial_update() writes such cells empty as well.
+static void pad_non_null_char_values(const TabletSchemaCSPtr& tschema, const Field& field, Column* column) {
+    const size_t num_rows = column->size();
+    auto* binary = down_cast<BinaryColumn*>(ColumnHelper::get_data_column(column));
+    const uint8_t* null_data = nullptr;
+    size_t num_nulls = 0;
+    if (field.is_nullable() && column->has_null()) {
+        null_data = down_cast<NullableColumn*>(column)->null_column()->get_data().data();
+        num_nulls = SIMD::count_nonzero(null_data, num_rows);
+    }
+    // Looked up by name, as ChunkHelper::padding_char_column() does.
+    const uint64_t len = tschema->column(tschema->field_index(field.name())).length();
+    const uint64_t final_offset = len * (num_rows - num_nulls);
+
+    auto new_binary = BinaryColumn::create();
+    auto& new_offset = new_binary->get_offset();
+    auto& new_bytes = new_binary->get_bytes();
+    new_offset.resize_uninitialized(num_rows + 1, final_offset);
+    new_bytes.assign(final_offset, 0);
+
+    const auto& bytes = binary->get_bytes();
+    binary->get_offset().visit_storage([&](const auto& offsets) {
+        uint64_t to = 0;
+        for (size_t i = 0; i < num_rows; ++i) {
+            if (null_data != nullptr && null_data[i] != 0) {
+                continue;
+            }
+            const size_t size = std::min<uint64_t>(len, offsets[i + 1] - offsets[i]);
+            strings::memcpy_inlined(new_bytes.data() + to, bytes.data() + offsets[i], size);
+            to += len;
+        }
+    });
+    new_offset.visit_storage([&](auto& offsets) {
+        using OffsetValue = typename std::decay_t<decltype(offsets)>::value_type;
+        uint64_t end = 0;
+        offsets[0] = 0;
+        for (size_t i = 0; i < num_rows; ++i) {
+            if (null_data == nullptr || null_data[i] == 0) {
+                end += len;
+            }
+            offsets[i + 1] = static_cast<OffsetValue>(end);
+        }
+    });
+
+    if (field.is_nullable()) {
+        auto* nullable_column = down_cast<NullableColumn*>(column);
+        auto null_column = NullColumn::static_pointer_cast(std::move(*nullable_column->null_column()).mutate());
+        auto new_column = NullableColumn::create(std::move(new_binary), std::move(null_column));
+        new_column->swap_column(*column);
+    } else {
+        new_binary->swap_column(*column);
+    }
+}
+
 // FLEXIBLE-on-ROW masked full-row rewrite. See the header for the contract. Assembles a COMPLETE
 // chunk = KEY columns (read from the |src| .upt segment) + the caller-merged value columns, and
 // writes a fresh full segment through column writers over the whole schema.
@@ -651,6 +719,16 @@ Status SegmentRewriter::rewrite_full_row_lake(const FileInfo& src, FileInfo* des
             ++key_column_index;
         }
     }
+
+    // A CHAR column is stored zero-padded to its length, and a predicate probes the column's bloom filter and
+    // bitmap index with the padded value. The values this load wrote were read back from its .upt segment, whose
+    // decoder strips the padding, so restore it before the column writers build the pages and the indexes. It is
+    // done in place, one column at a time, and only for non-NULL values: see pad_non_null_char_values().
+    for (auto index : ChunkSchemaHelper::get_char_field_indexes(*schema)) {
+        TRY_CATCH_BAD_ALLOC(
+                pad_non_null_char_values(tschema, *schema->field(index), chunk->get_column_raw_ptr_by_index(index)));
+    }
+    TEST_SYNC_POINT_CALLBACK("SegmentRewriter::rewrite_full_row_lake:padded", chunk.get());
 
     // Write a complete segment file. All columns go through column writers here, so (like
     // rewrite_auto_increment_lake) the inline (sync) vector index build covers the whole schema, and a

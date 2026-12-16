@@ -48,29 +48,18 @@ CREATE TABLE t (pk BIGINT NOT NULL, c1 BIGINT, c2 BIGINT, c3 BIGINT)
 PRIMARY KEY(pk) DISTRIBUTED BY HASH(pk) BUCKETS 1 PROPERTIES("replication_num" = "1");
 CREATE TABLE t_ai (pk BIGINT NOT NULL, ai BIGINT NOT NULL AUTO_INCREMENT, c1 BIGINT, c2 BIGINT)
 PRIMARY KEY(pk) DISTRIBUTED BY HASH(pk) BUCKETS 1 PROPERTIES("replication_num" = "1");
-CREATE TABLE t_sk (pk BIGINT NOT NULL, c1 BIGINT, c2 BIGINT, c3 BIGINT)
-PRIMARY KEY(pk) DISTRIBUTED BY HASH(pk) BUCKETS 1 ORDER BY (c1) PROPERTIES("replication_num" = "1");
 -- no flexible-aware conditional update
 shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "merge_condition:c1" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_reject_${uuid0}/t/_stream_load
 -- a where filter would see the NULL placeholder of a column a row omits and drop the row's update
 shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "where:c2 > 0" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_reject_${uuid0}/t/_stream_load
 -- a row can omit a column only in JSON
-<<<<<<< HEAD
-shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "column_separator:," -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.csv ${url}/api/test_flex_pu_reject_${uuid0}/t/_stream_load
-shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_reject_${uuid0}/t/_stream_load
-shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_reject_${uuid0}/t_ai/_stream_load
--- a row that omits a sort key column would be placed by its NULL placeholder
-shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_reject_${uuid0}/t_sk/_stream_load
-=======
 shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "column_separator:," -H "partial_update:true" -H "partial_update_mode:flexible_row" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.csv ${url}/api/test_flex_pu_reject_${uuid0}/t/_stream_load
 shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update_mode:flexible_row" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_reject_${uuid0}/t/_stream_load
 shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_reject_${uuid0}/t_ai/_stream_load
->>>>>>> 29bfcb2 ([Enhancement] Take flexible partial update columns from the JSON keys, keep columns for mappings and refuse where (#87130))
 -- the column-mode apply (partial_update_mode=flexible) is not supported yet
 shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_reject_${uuid0}/t/_stream_load
 select count(*) from t;
 select count(*) from t_ai;
-select count(*) from t_sk;
 admin set frontend config ("enable_flexible_partial_update" = "false");
 update information_schema.be_configs set value = "false" where name = "enable_flexible_partial_update";
 drop database test_flex_pu_reject_${uuid0} force;
@@ -145,8 +134,6 @@ update information_schema.be_configs set value = "false" where name = "enable_fl
 drop database if exists test_flex_pu_sort_key_${uuid0} force;
 } END CLEANUP
 
-<<<<<<< HEAD
-=======
 -- name: test_flexible_partial_update_columns_from_json @cloud @sequential
 create database test_flex_pu_json_cols_${uuid0};
 use test_flex_pu_json_cols_${uuid0};
@@ -249,7 +236,6 @@ update information_schema.be_configs set value = "false" where name = "enable_fl
 drop database if exists test_flex_pu_value_sort_key_${uuid0} force;
 } END CLEANUP
 
->>>>>>> 29bfcb2 ([Enhancement] Take flexible partial update columns from the JSON keys, keep columns for mappings and refuse where (#87130))
 -- name: test_flexible_partial_update_transaction @cloud @sequential
 create database test_flex_pu_txn_${uuid0};
 use test_flex_pu_txn_${uuid0};

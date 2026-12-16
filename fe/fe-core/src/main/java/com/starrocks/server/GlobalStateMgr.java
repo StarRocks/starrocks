@@ -68,6 +68,7 @@ import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.GlobalFunctionMgr;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.MetaReplayState;
+import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.PartitionAccessTimeMgr;
 import com.starrocks.catalog.PartitionAccessTimePersister;
 import com.starrocks.catalog.RefreshDictionaryCacheTaskDaemon;
@@ -105,7 +106,6 @@ import com.starrocks.common.util.LeaderDaemon;
 import com.starrocks.common.util.LogUtil;
 import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.common.util.SmallFileMgr;
-import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.common.util.Util;
 import com.starrocks.common.util.concurrent.QueryableReentrantLock;
 import com.starrocks.common.util.concurrent.lock.LockManager;
@@ -2293,7 +2293,6 @@ public class GlobalStateMgr {
      * Call Table::onReload after load all tables, some properties like FK may depend on other databases/catalogs
      */
     private void onReloadTables() {
-        TemporaryTableMgr temporaryTableMgr = GlobalStateMgr.getCurrentState().getTemporaryTableMgr();
         for (Database db : localMetastore.getIdToDb().values()) {
             for (Table table : db.getTables()) {
                 try {
@@ -2305,8 +2304,11 @@ public class GlobalStateMgr {
                     table.onReload();
 
                     if (table.isTemporaryTable()) {
-                        temporaryTableMgr.addTemporaryTable(UUIDUtil.genUUID(), db.getId(), table.getName(),
-                                table.getId());
+                        // Under the session that created it, which can still be alive on another FE: once this FE
+                        // is the leader, the statements that session forwards here must find the table, and the
+                        // cleaner must leave it until the session is gone.
+                        temporaryTableMgr.addLoadedTemporaryTable(((OlapTable) table).getSessionId(), db.getId(),
+                                table.getName(), table.getId());
                     }
                 } catch (Throwable e) {
                     LOG.error("reload table failed: {}", table, e);

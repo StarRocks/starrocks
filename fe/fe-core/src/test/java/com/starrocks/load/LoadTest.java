@@ -21,7 +21,9 @@ import com.starrocks.alter.AlterJobV2;
 import com.starrocks.alter.LakeTableSchemaChangeJob;
 import com.starrocks.alter.SchemaChangeHandler;
 import com.starrocks.catalog.Column;
+import com.starrocks.catalog.ColumnId;
 import com.starrocks.catalog.FunctionSet;
+import com.starrocks.catalog.Index;
 import com.starrocks.catalog.MaterializedIndexMeta;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.RandomDistributionInfo;
@@ -43,6 +45,7 @@ import com.starrocks.sql.ast.ColumnDef;
 import com.starrocks.sql.ast.ImportColumnDesc;
 import com.starrocks.sql.ast.ImportColumnsStmt;
 import com.starrocks.sql.ast.ImportMetadataStmt;
+import com.starrocks.sql.ast.IndexDef;
 import com.starrocks.sql.ast.KeysType;
 import com.starrocks.sql.ast.expression.ArithmeticExpr;
 import com.starrocks.sql.ast.expression.ArrayExpr;
@@ -50,9 +53,11 @@ import com.starrocks.sql.ast.expression.CastExpr;
 import com.starrocks.sql.ast.expression.CompoundPredicate;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.ExprToSql;
+import com.starrocks.sql.ast.expression.FloatLiteral;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.sql.ast.expression.SlotRef;
+import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.thrift.PlanNodesConstants;
@@ -65,11 +70,8 @@ import com.starrocks.thrift.TStreamSourceMetaKind;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.BitmapType;
 import com.starrocks.type.DateType;
-<<<<<<< HEAD
-=======
 import com.starrocks.type.FloatType;
 import com.starrocks.type.HLLType;
->>>>>>> 29bfcb2 ([Enhancement] Take flexible partial update columns from the JSON keys, keep columns for mappings and refuse where (#87130))
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.JsonType;
 import com.starrocks.type.MapType;
@@ -1537,18 +1539,10 @@ public class LoadTest {
         ExceptionChecker.expectThrowsWithMsg(DdlException.class, "auto-increment",
                 () -> Load.checkFlexiblePartialUpdate(cnAi, null, null, null));
         ExceptionChecker.expectThrowsWithMsg(DdlException.class, Load.LOAD_CSET_COLUMN,
-<<<<<<< HEAD
-                () -> Load.checkFlexiblePartialUpdate(cnCset, null, plain));
-        // A row that omits a value column of the sort key would be placed by its NULL placeholder.
-        ExceptionChecker.expectThrowsWithMsg(DdlException.class, "sort key",
-                () -> Load.checkFlexiblePartialUpdate(cnSortKey, null, plain));
-        ExceptionChecker.expectThrowsNoException(() -> Load.checkFlexiblePartialUpdate(cnPkSortKey, null, plain));
-=======
                 () -> Load.checkFlexiblePartialUpdate(cnCset, null, null, null));
         // A sort key that holds a value column is accepted: the BE checks each upsert row for the sort key columns.
         ExceptionChecker.expectThrowsNoException(() -> Load.checkFlexiblePartialUpdate(cnSortKey, null, null, null));
         ExceptionChecker.expectThrowsNoException(() -> Load.checkFlexiblePartialUpdate(cnPkSortKey, null, null, null));
->>>>>>> 29bfcb2 ([Enhancement] Take flexible partial update columns from the JSON keys, keep columns for mappings and refuse where (#87130))
     }
 
     // A schema change that rewrites a column installs a shadow column, which a load fills through a mapping, so no
@@ -1581,18 +1575,13 @@ public class LoadTest {
                 () -> Load.checkFlexiblePartialUpdate(cnShadow, null, null, null));
     }
 
-<<<<<<< HEAD
-=======
-    // A flexible row may omit any value column, so a vector index column with no valid default vector is rejected: a
-    // new key omitting it would get an empty vector, which the vector index rejects at publish. A default that is a
-    // valid vector for the index (dim elements) passes.
+    // No flexible row writes a vector index column, so a mapping that writes or reads it is refused, even with a valid
+    // default vector. Naming it in the columns parameter only declares the source field, like the key of a row.
     @Test
-    public void testCheckFlexiblePartialUpdateVectorIndex(@Mocked OlapTable cnNoDefault,
-                                                          @Mocked OlapTable cnValidDefault) {
+    public void testCheckFlexiblePartialUpdateVectorIndex(@Mocked OlapTable cnValidDefault) {
         Column pk = new Column("pk", IntegerType.BIGINT, true, null, false, null, "");
         Column v = new Column("v", IntegerType.INT, false, null, true, null, "");
         ArrayType vectorType = new ArrayType(FloatType.FLOAT);
-        Column emb = new Column("emb", vectorType, false, null, false, null, "");
         Column embWithDefault = new Column("emb", vectorType, false, null, false,
                 new ColumnDef.DefaultValueDef(true, new ArrayExpr(vectorType, Lists.newArrayList(
                         new FloatLiteral(0.6, FloatType.FLOAT), new FloatLiteral(0.8, FloatType.FLOAT)))), "");
@@ -1601,25 +1590,6 @@ public class LoadTest {
 
         new Expectations() {
             {
-                cnNoDefault.isCloudNativeTableOrMaterializedView();
-                result = true;
-                minTimes = 0;
-                cnNoDefault.getKeysType();
-                result = KeysType.PRIMARY_KEYS;
-                minTimes = 0;
-                cnNoDefault.getName();
-                result = "t_vec";
-                minTimes = 0;
-                cnNoDefault.getBaseSchema();
-                result = Lists.newArrayList(pk, emb);
-                minTimes = 0;
-                cnNoDefault.getIndexes();
-                result = Lists.newArrayList(vectorIndex);
-                minTimes = 0;
-                cnNoDefault.getIdToColumn();
-                result = Map.of(ColumnId.create("pk"), pk, ColumnId.create("emb"), emb);
-                minTimes = 0;
-
                 cnValidDefault.isCloudNativeTableOrMaterializedView();
                 result = true;
                 minTimes = 0;
@@ -1641,21 +1611,9 @@ public class LoadTest {
             }
         };
 
-        String rejected = "Flexible partial update is not supported on a table with a vector index column";
-        ExceptionChecker.expectThrowsWithMsg(DdlException.class, rejected,
-                () -> Load.checkFlexiblePartialUpdate(cnNoDefault, null, null, null));
         ExceptionChecker.expectThrowsNoException(
                 () -> Load.checkFlexiblePartialUpdate(cnValidDefault, null, null, null));
 
-        // A load whose __op is the constant delete writes no rows, so it skips this check, as a plain partial update
-        // does.
-        List<ImportColumnDesc> deleteByValue = Lists.newArrayList(new ImportColumnDesc("pk"),
-                new ImportColumnDesc(Load.LOAD_OP_COLUMN, new IntLiteral(TOpType.DELETE.getValue())));
-        ExceptionChecker.expectThrowsNoException(
-                () -> Load.checkFlexiblePartialUpdate(cnNoDefault, null, deleteByValue, null));
-
-        // No flexible row writes the vector column, so a mapping to it is refused, even with a valid default vector.
-        // Naming it in the columns parameter only declares the source field, like the key of a row.
         List<ImportColumnDesc> mapsVector = Lists.newArrayList(new ImportColumnDesc("pk"), new ImportColumnDesc("src"),
                 new ImportColumnDesc("emb", new SlotRef(null, "src")));
         ExceptionChecker.expectThrowsWithMsg(DdlException.class, "cannot write column 'emb' through a columns mapping",
@@ -1710,7 +1668,6 @@ public class LoadTest {
         ExceptionChecker.expectThrowsNoException(() -> Load.checkNoVectorIndexBeingAdded(tbl, Lists.newArrayList()));
     }
 
->>>>>>> 29bfcb2 ([Enhancement] Take flexible partial update columns from the JSON keys, keep columns for mappings and refuse where (#87130))
     // resolveFlexiblePartialUpdate either plans the flexible bit or fails the load; it never drops the bit.
     @Test
     public void testResolveFlexiblePartialUpdate(@Mocked OlapTable localTbl, @Mocked OlapTable cnValid)
