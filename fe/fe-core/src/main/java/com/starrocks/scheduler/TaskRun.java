@@ -240,11 +240,11 @@ public class TaskRun implements Comparable<TaskRun> {
         return taskRunId;
     }
 
-    public void kill() {
+    public synchronized void kill() {
         isKilled = true;
     }
 
-    public boolean isKilled() {
+    public synchronized boolean isKilled() {
         return isKilled;
     }
 

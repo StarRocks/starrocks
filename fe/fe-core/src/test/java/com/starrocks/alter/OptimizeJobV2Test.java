@@ -34,6 +34,7 @@ import com.starrocks.catalog.Replica;
 import com.starrocks.catalog.Tablet;
 import com.starrocks.catalog.TabletInvertedIndex;
 import com.starrocks.common.Config;
+import com.starrocks.common.Status;
 import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.proc.OptimizeProcDir;
 import com.starrocks.common.util.ThreadUtil;
@@ -45,10 +46,16 @@ import com.starrocks.persist.ReplacePartitionOperationLog;
 import com.starrocks.persist.gson.GsonUtils;
 import com.starrocks.persist.metablock.SRMetaBlockReader;
 import com.starrocks.persist.metablock.SRMetaBlockReaderV2;
+import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.DefaultCoordinator;
+import com.starrocks.qe.SessionVariable;
+import com.starrocks.qe.scheduler.QueryRuntimeProfile;
 import com.starrocks.scheduler.Constants;
 import com.starrocks.scheduler.Task;
 import com.starrocks.scheduler.TaskBuilder;
 import com.starrocks.scheduler.TaskManager;
+import com.starrocks.scheduler.TaskRun;
+import com.starrocks.scheduler.TaskRunBuilder;
 import com.starrocks.scheduler.TaskRunManager;
 import com.starrocks.scheduler.TaskRunScheduler;
 import com.starrocks.scheduler.persist.TaskRunStatus;
@@ -57,7 +64,9 @@ import com.starrocks.server.LocalMetastore;
 import com.starrocks.sql.analyzer.DDLTestBase;
 import com.starrocks.sql.ast.AddPartitionClause;
 import com.starrocks.sql.ast.AlterTableStmt;
+import com.starrocks.sql.ast.InsertStmt;
 import com.starrocks.sql.common.MetaUtils;
+import com.starrocks.task.LoadEtlTask;
 import com.starrocks.transaction.GlobalTransactionMgr;
 import com.starrocks.transaction.PublishVersionDaemon;
 import com.starrocks.transaction.TabletCommitInfo;
@@ -71,6 +80,8 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -1134,6 +1145,80 @@ public class OptimizeJobV2Test extends DDLTestBase {
         Assertions.assertEquals(new HashSet<>(finishedEntry.getTmpPartitionIds()), partitionIds(table.getPartitions()));
         Assertions.assertEquals(2, table.getDefaultDistributionInfo().getBucketNum());
         assertShowAlterUnchangedByPrune(finishedEntry);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testCancelStopsPendingAndRunningRewrites(boolean afterExecution) throws Exception {
+        OlapTable table = createPartitionedTable("t_optimize_cancel_rewrites");
+        OptimizeJobV2 job = submitOptimize(table);
+        TaskManager manager = GlobalStateMgr.getCurrentState().getTaskManager();
+        TaskRunScheduler scheduler = manager.getTaskRunScheduler();
+        ConnectContext previous = ConnectContext.get();
+        // Keep dispatch out while we advance just one of the two submitted runs.
+        Assertions.assertTrue(manager.getTaskRunManager().tryTaskRunLock());
+        try {
+            runToRunning(job);
+            OptimizeTask first = job.getOptimizeTasks().get(0);
+            TaskRunStatus queued = scheduler.getRunnableTaskRun(first.getId()).getStatus();
+            scheduler.removePendingTask(first);
+            // Publish is stopped in this suite. Bound the visibility wait if a regression lets the INSERT commit.
+            TaskRun running = TaskRunBuilder.newBuilder(first)
+                    .properties(Map.of(SessionVariable.INSERT_TIMEOUT, "5")).build();
+            running.initStatus(queued.getQueryId(), queued.getCreateTime()).setState(Constants.TaskRunState.RUNNING);
+            scheduler.addRunningTaskRun(running);
+            TaskRun pending = scheduler.getRunnableTaskRun(job.getOptimizeTasks().get(1).getId());
+
+            // Plan the real rewrite and open its transaction. Cancel at dispatch or after the
+            // coordinator has reported success, before the INSERT commits.
+            DefaultCoordinator coordinator = Mockito.mock(DefaultCoordinator.class);
+            Mockito.when(coordinator.getQueryRuntimeProfile()).thenReturn(Mockito.mock(QueryRuntimeProfile.class));
+            Mockito.when(coordinator.isDone()).thenReturn(true);
+            Mockito.when(coordinator.getExecStatus()).thenAnswer(invocation ->
+                    running.getRunCtx().getExecutor().isCancelled() ? Status.CANCELLED : Status.OK);
+            if (afterExecution) {
+                Mockito.when(coordinator.getDeltaUrls()).thenAnswer(invocation -> {
+                    job.cancel("user cancelled");
+                    return List.of();
+                });
+                Mockito.when(coordinator.getLoadCounters()).thenReturn(Map.of(LoadEtlTask.DPP_NORMAL_ALL, "1"));
+            } else {
+                Mockito.doAnswer(invocation -> {
+                    job.cancel("user cancelled");
+                    return null;
+                }).when(coordinator).exec();
+            }
+            Constants.TaskRunState result;
+            try (var ignored = Mockito.mockConstruction(DefaultCoordinator.Factory.class, (factory, context) ->
+                    Mockito.when(factory.createInsertScheduler(Mockito.any(), Mockito.any(), Mockito.any(),
+                            Mockito.any(), Mockito.any())).thenReturn(coordinator))) {
+                result = running.executeTaskRun();
+            }
+            long txnId = ((InsertStmt) running.getRunCtx().getExecutor().getParsedStmt()).getTxnId();
+            testTxnIdToDbId.put(txnId, job.getDbId());
+            Assertions.assertEquals(Constants.TaskRunState.FAILED, result);
+            Mockito.verify(coordinator).cancel("kill TaskRun");
+            Assertions.assertTrue(running.getFuture().isCompletedExceptionally());
+            TransactionState txn = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
+                    .getTransactionState(job.getDbId(), txnId);
+            Assertions.assertEquals(TransactionStatus.ABORTED, txn.getTransactionStatus());
+            if (afterExecution) {
+                Assertions.assertTrue(txn.getReason().contains("cancelled before commit"), txn.getReason());
+            }
+            Assertions.assertEquals(JobState.CANCELLED, job.getJobState());
+            Assertions.assertTrue(table.getTempPartitions().isEmpty());
+            Assertions.assertTrue(pending.getFuture().isCancelled());
+            for (TaskRun run : List.of(pending, running)) {
+                Assertions.assertNull(scheduler.getRunnableTaskRun(run.getTaskId()));
+                TaskRunStatus archived = manager.getTaskRunHistory().getTask(run.getStatus().getQueryId());
+                Assertions.assertEquals(Constants.TaskRunState.FAILED, archived.getState());
+                Assertions.assertTrue(archived.getFinishTime() > 0);
+                Assertions.assertTrue(archived.getErrorMessage().contains(String.valueOf(job.getJobId())));
+            }
+        } finally {
+            ConnectContext.set(previous);
+            manager.getTaskRunManager().taskRunUnlock();
+        }
     }
 
     @Test
