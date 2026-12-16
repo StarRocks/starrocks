@@ -3690,6 +3690,10 @@ public class GlobalStateMgr {
         String catalogName = tableName.getCatalog();
         String dbName = tableName.getDb();
         String tblName = tableName.getTbl();
+        // Before resolving: a table deleted from the data source cannot be resolved, but must leave the caches.
+        if (CatalogMgr.isExternalCatalog(catalogName) && metadataMgr.refreshTableByName(catalogName, dbName, tblName)) {
+            return;
+        }
         Database db = metadataMgr.getDb(context, catalogName, tableName.getDb());
         if (db == null) {
             throw new StarRocksConnectorException("db: " + tableName.getDb() + " not exists");

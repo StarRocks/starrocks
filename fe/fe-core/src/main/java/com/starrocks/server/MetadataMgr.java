@@ -936,6 +936,21 @@ public class MetadataMgr {
         connectorMetadata.ifPresent(metadata -> metadata.invalidateCachedTable(dbName, tableName));
     }
 
+    /**
+     * See {@link ConnectorMetadata#supportsRefreshTableByName}.
+     */
+    public boolean supportsRefreshTableByName(String catalogName) {
+        return getOptionalMetadata(catalogName).map(ConnectorMetadata::supportsRefreshTableByName).orElse(false);
+    }
+
+    /**
+     * See {@link ConnectorMetadata#refreshTableByName}.
+     */
+    public boolean refreshTableByName(String catalogName, String dbName, String tableName) {
+        return getOptionalMetadata(catalogName)
+                .map(metadata -> metadata.refreshTableByName(dbName, tableName)).orElse(false);
+    }
+
     public void finishSink(String catalogName, String dbName, String tableName,
                            List<TSinkCommitInfo> sinkCommitInfos, String branch) {
         Optional<ConnectorMetadata> connectorMetadata = getOptionalMetadata(catalogName);

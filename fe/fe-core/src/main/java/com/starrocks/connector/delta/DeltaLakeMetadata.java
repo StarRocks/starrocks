@@ -705,6 +705,23 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         }
     }
 
+    @Override
+    public boolean supportsRefreshTableByName() {
+        return getMetastoreType() == MetastoreType.FILESYSTEM;
+    }
+
+    @Override
+    public boolean refreshTableByName(String dbName, String tableName) {
+        if (!supportsRefreshTableByName()) {
+            return false;
+        }
+        if (cacheUpdateProcessor != null) {
+            return cacheUpdateProcessor.refreshDeletedTable(dbName, tableName);
+        }
+        // Without the catalog-level cache nothing outlives a statement, so a deleted table has nothing to drop.
+        return !deltaOps.tableExists(dbName, tableName);
+    }
+
     /**
      * Drops this table's snapshot from both cache levels instead of reloading it, with no remote I/O and without the
      * catalog's per-table refresh lock: the planner's next getTable then loads the latest snapshot. A refresh would
