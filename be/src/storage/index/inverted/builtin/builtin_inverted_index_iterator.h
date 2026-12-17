@@ -52,6 +52,9 @@ private:
     // The ordinal of the first dictionary term at or after |bound|, or |end| if there is none.
     StatusOr<rowid_t> _seek_dict_ordinal(const Slice& bound, rowid_t end);
 
+    // Adds the rows of the dictionary entries `entries` (sorted ordinals) to `bit_map`.
+    Status _read_rows_of_entries(const Buffer<rowid_t>& entries, roaring::Roaring* bit_map);
+
     // Reused tokenizer for MATCH_ANY / MATCH_ALL queries, the one the writer splits values with.
     BuiltinGinTokenizer _query_tokenizer;
     std::unique_ptr<SegmentBitmapIndexIterator> _bitmap_itr;

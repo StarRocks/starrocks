@@ -41,6 +41,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "base/string/utf8.h"
 #include "base/testutil/assert.h"
@@ -651,6 +652,94 @@ TEST_F(BitmapIndexTest, test_add_value_with_current_rowid) {
 
     delete reader;
     delete iter;
+}
+
+// Unions of many posting lists (more than one batch of BitmapUnion, which reads and merges 4096 at a time) give the
+// same result as reading and merging them one by one.
+TEST_F(BitmapIndexTest, test_read_union_many_bitmaps) {
+    // 20000 distinct values: value v is on row v, and even values also on row 20000 + v / 2; then 37 NULL rows.
+    const int num_values = 20000;
+    std::vector<int> vals(num_values);
+    std::iota(vals.begin(), vals.end(), 0);
+    std::vector<int> second_half;
+    for (int i = 0; i < num_values; i += 2) {
+        second_half.push_back(i);
+    }
+    std::string file_name = kTestDir + "/union_many";
+    ColumnIndexMetaPB meta;
+    {
+        ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(file_name));
+        std::unique_ptr<BitmapIndexWriter> writer;
+        ASSERT_OK(BitmapIndexWriter::create(get_type_info(TYPE_INT), &writer));
+        writer->add_values(vals.data(), vals.size());
+        writer->add_values(second_half.data(), second_half.size());
+        writer->add_nulls(37);
+        ASSERT_OK(writer->finish(wfile.get(), &meta));
+        ASSERT_OK(wfile->close());
+    }
+    BitmapIndexReader* reader = nullptr;
+    SegmentBitmapIndexIterator* iter = nullptr;
+    ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(file_name));
+    get_bitmap_reader_iter(rfile.get(), meta, &reader, &iter);
+    std::unique_ptr<BitmapIndexReader> reader_guard(reader);
+    std::unique_ptr<SegmentBitmapIndexIterator> iter_guard(iter);
+    ASSERT_EQ(static_cast<rowid_t>(num_values + 1), iter->bitmap_nums()); // + the NULL bitmap
+
+    auto expected_of = [&](const std::vector<rowid_t>& ordinals) {
+        Roaring expected;
+        for (rowid_t ordinal : ordinals) {
+            Roaring bitmap;
+            CHECK(iter->read_bitmap(ordinal, &bitmap).ok());
+            expected |= bitmap;
+        }
+        return expected;
+    };
+    std::vector<std::vector<rowid_t>> cases;
+    cases.emplace_back();           // nothing
+    cases.push_back({0});           // one
+    cases.emplace_back(num_values); // every value
+    std::iota(cases.back().begin(), cases.back().end(), 0);
+    cases.emplace_back(num_values + 1); // every value and the NULL bitmap
+    std::iota(cases.back().begin(), cases.back().end(), 0);
+    cases.emplace_back(); // every third value
+    for (rowid_t o = 0; o < static_cast<rowid_t>(num_values); o += 3) {
+        cases.back().push_back(o);
+    }
+    cases.emplace_back(); // runs crossing batch boundaries
+    for (rowid_t o = 4000; o < 4200; ++o) {
+        cases.back().push_back(o);
+    }
+    for (rowid_t o = 8100; o < 12300; ++o) {
+        cases.back().push_back(o);
+    }
+    cases.back().push_back(num_values - 1);
+
+    for (const auto& ordinals : cases) {
+        const Roaring expected = expected_of(ordinals);
+        {
+            Buffer<rowid_t> rowids(ordinals.begin(), ordinals.end());
+            Roaring result;
+            result.add(1u << 30); // the union adds to what result already holds
+            ASSERT_OK(iter->read_union_bitmap(rowids, &result));
+            ASSERT_TRUE(result.contains(1u << 30));
+            result.remove(1u << 30);
+            ASSERT_EQ(expected, result) << ordinals.size();
+        }
+        {
+            SparseRange<> range;
+            for (rowid_t o : ordinals) {
+                range.add(Range<>(o, o + 1));
+            }
+            Roaring result;
+            ASSERT_OK(iter->read_union_bitmap(range, &result));
+            ASSERT_EQ(expected, result) << ordinals.size();
+        }
+        if (!ordinals.empty() && ordinals.back() - ordinals.front() + 1 == ordinals.size()) {
+            Roaring result;
+            ASSERT_OK(iter->read_union_bitmap(ordinals.front(), ordinals.back() + 1, &result));
+            ASSERT_EQ(expected, result) << ordinals.size();
+        }
+    }
 }
 
 TEST_F(BitmapIndexTest, test_read_union_variants) {
