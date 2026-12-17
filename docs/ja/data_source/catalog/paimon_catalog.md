@@ -872,7 +872,7 @@ SELECT 2, 'two';
 
 主キーテーブルでは `UPDATE` と `DELETE` もサポートされています。
 
-- `UPDATE <table_name> SET <col> = <expr> [, ...] WHERE <condition>` は、主キーテーブルで条件に一致する行を更新します。`WHERE` 句が必須であり、主キー列、パーティション列、バケットキー列、および `sequence.field` 列は更新できません。`FROM` 句、`WITH` 句、Unified Catalog 対象、`deletion-vectors.enabled = true` または `rowkind.field` が設定されたテーブル、および精度 6 を超える `TIMESTAMP` や `TIMESTAMP_LTZ` 列を含むテーブルはサポートされていません。
+- `UPDATE <table_name> SET <col> = <expr> [, ...] WHERE <condition>` は、主キーテーブルで条件に一致する行を更新します（`WITH` CTE をサポート）。`WHERE` 句が必須であり、主キー列、パーティション列、バケットキー列、および `sequence.field` 列は更新できません。`FROM` 句、Unified Catalog 対象、`deletion-vectors.enabled = true` または `rowkind.field` が設定されたテーブル、および精度 6 を超える `TIMESTAMP` や `TIMESTAMP_LTZ` 列を含むテーブルはサポートされていません。
 - `DELETE FROM <table_name> [WHERE <condition>]` は、主キーテーブルから条件に一致する行を削除します。`WHERE` 句を省略した場合、または `WHERE` 句が `AND` で結合された `partition_col = literal` の等価述語のみで構成されている場合（かつ `delete.force-produce-changelog` が有効でない場合）、StarRocks はメタデータレベルでテーブル全体または対象パーティションを切り詰めます。それ以外の場合は行レベルの削除レコードを書き込みます。`PARTITION (...)`、`USING`、`WITH` 句、および `ignore-delete = true` が設定されたテーブルはサポートされていません。また、主キーまたは `sequence.field` に精度 6 を超える `TIMESTAMP` や `TIMESTAMP_LTZ` が含まれる場合、行レベルの `DELETE` はサポートされていません（メタデータレベルのテーブル全体およびパーティション削除は影響を受けません）。
 
 ```sql

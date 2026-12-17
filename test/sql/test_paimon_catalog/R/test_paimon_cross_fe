@@ -229,18 +229,6 @@ other_fe: [ORDER]select id, p, value from t order by id;
 2	a	two
 3	b	three_v2
 -- !result
-drop table t;
--- result:
--- !result
-set catalog default_catalog;
--- result:
--- !result
-drop database paimon_xfe_upd_${uuid0}.db_${uuid0};
--- result:
--- !result
-drop catalog paimon_xfe_upd_${uuid0};
--- result:
--- !result
 CLEANUP {
   set catalog default_catalog;
   drop table if exists paimon_xfe_upd_${paimon_ddl_warehouse_id}.db_${paimon_ddl_warehouse_id}.t;

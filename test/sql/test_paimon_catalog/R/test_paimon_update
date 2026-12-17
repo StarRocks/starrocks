@@ -30,6 +30,9 @@ update paimon_upd_${uuid0}.writer_db.pk_rows set value = default where p = 'b' a
 update paimon_upd_${uuid0}.writer_db.pk_rows set value = 'subq' where id in (select id from paimon_upd_${uuid0}.writer_db.pk_rows where p = 'c');
 -- result:
 -- !result
+with target_ids as (select id from paimon_upd_${uuid0}.writer_db.pk_rows where p = 'c') update paimon_upd_${uuid0}.writer_db.pk_rows set value = 'cte' where id in (select id from target_ids);
+-- result:
+-- !result
 update paimon_upd_${uuid0}.writer_db.pk_rows set value = 'no_match' where id = 999;
 -- result:
 -- !result
@@ -38,7 +41,7 @@ update paimon_upd_${uuid0}.writer_db.pk_rows set value = 'no_match' where id = 9
 1	a	one_v2	15	100
 2	a	two	200	20
 3	b	None	30	300
-4	c	subq	40	400
+4	c	cte	40	400
 -- !result
 function: create_paimon_ddl_catalog("paimon_upd_reader_${uuid0}", "${uuid0}")
 -- result:
@@ -52,7 +55,7 @@ set paimon_reader_mode = 'jni';
 1	a	one_v2	15	100
 2	a	two	200	20
 3	b	None	30	300
-4	c	subq	40	400
+4	c	cte	40	400
 -- !result
 set paimon_reader_mode = 'native';
 -- result:

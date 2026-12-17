@@ -307,6 +307,8 @@ public class PaimonUpdatePlanTest extends PlanTestBase {
     public void testUpdateSupportsSubqueriesSwapDefaultIgnoreDeleteAndSequenceFieldNonSeqColumn() {
         for (String sql : List.of(
                 "update " + target("pk_part") + " set value = default where id in (select v1 from t0)",
+                "with cte as (select v1 from t0) update " + target("pk_part")
+                        + " set value = 'cte' where id in (select v1 from cte)",
                 "update " + target("pk_part")
                         + " set value = null where exists (select 1 from t0 where t0.v1 = pk_part.id)",
                 "update " + target("pk_unpart") + " set a = b, b = a where id > 0",
@@ -343,9 +345,6 @@ public class PaimonUpdatePlanTest extends PlanTestBase {
                 "must specify where clause");
         assertAnalysisError("update " + target("pk_part") + " set value = 'x' from t0 where pk_part.id = t0.v1",
                 "does not support `from` clause");
-        assertAnalysisError("with cte as (select 1 as c) update " + target("pk_part")
-                        + " set value = 'x' where id = 1",
-                "does not support `with` clause");
         assertAnalysisError("update " + target("pk_part") + " set value = 'a', value = 'b' where id = 1",
                 "Duplicate assignment");
         assertAnalysisError("update " + target("pk_part") + " set missing_col = 'x' where id = 1",

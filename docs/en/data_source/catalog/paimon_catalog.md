@@ -872,7 +872,7 @@ An explicit column list and `BY NAME` are supported. For a static partition, omi
 
 Primary-key tables also support `UPDATE` and `DELETE`:
 
-- `UPDATE <table_name> SET <col> = <expr> [, ...] WHERE <condition>` updates matching rows in a primary-key table. A `WHERE` clause is required, and primary-key, partition, bucket-key, and `sequence.field` columns cannot be updated. `FROM`, `WITH`, Unified Catalog targets, tables with `deletion-vectors.enabled = true` or `rowkind.field`, and tables containing any `TIMESTAMP(p > 6)` or `TIMESTAMP_LTZ` column are not supported.
+- `UPDATE <table_name> SET <col> = <expr> [, ...] WHERE <condition>` updates matching rows in a primary-key table (`WITH` CTEs are supported). A `WHERE` clause is required, and primary-key, partition, bucket-key, and `sequence.field` columns cannot be updated. `FROM`, Unified Catalog targets, tables with `deletion-vectors.enabled = true` or `rowkind.field`, and tables containing any `TIMESTAMP(p > 6)` or `TIMESTAMP_LTZ` column are not supported.
 - `DELETE FROM <table_name> [WHERE <condition>]` deletes matching rows from a primary-key table. When `WHERE` is omitted, or when `WHERE` consists only of `AND`-connected `partition_col = literal` equality predicates (and `delete.force-produce-changelog` is not enabled), StarRocks truncates the table or matching partitions at the metadata level; otherwise it writes row-level delete records. `PARTITION (...)`, `USING`, `WITH`, and tables with `ignore-delete = true` are not supported. Row-level `DELETE` is also not supported when a primary-key or `sequence.field` column uses `TIMESTAMP(p > 6)` or `TIMESTAMP_LTZ` (metadata-level whole-table and partition deletes remain supported).
 
 ```sql

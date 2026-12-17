@@ -97,10 +97,6 @@ other_fe: [ORDER]select id, p, value from t order by id;
 other_fe: update t set value = 'three_v2' where p = 'b' and id = 3;
 [ORDER]select id, p, value from t order by id;
 other_fe: [ORDER]select id, p, value from t order by id;
-drop table t;
-set catalog default_catalog;
-drop database paimon_xfe_upd_${uuid0}.db_${uuid0};
-drop catalog paimon_xfe_upd_${uuid0};
 CLEANUP {
   set catalog default_catalog;
   drop table if exists paimon_xfe_upd_${paimon_ddl_warehouse_id}.db_${paimon_ddl_warehouse_id}.t;
