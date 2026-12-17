@@ -229,11 +229,7 @@ Empty set (0.04 sec)
 
 #### shared-data ストレージボリュームを作成する {/* #create-a-shared-data-storage-volume */}
 
-<<<<<<< HEAD
-以前に MinIO に `my-starrocks-volume` という名前のバケットを作成し、MinIO に `AAAAAAAAAAAAAAAAAAAA` というアクセスキーがあることを確認しました。次の SQL は、アクセスキーとシークレットを使用して MionIO バケットにストレージボリュームを作成します。
-=======
 以前、MinIO に `my-starrocks-volume` という名前のバケットを作成し、MinIO に `AAAAAAAAAAAAAAAAAAAA` という名前のアクセスキーがあることを確認しました。次の SQL は、そのアクセスキーとシークレットを使用して MinIO バケットにストレージボリュームを作成します。
->>>>>>> ebcdf40 ([Doc] Revise Python commands for data generation (#87246))
 
 ```sql
 CREATE STORAGE VOLUME s3_volume
@@ -749,11 +745,7 @@ Kafka のブローカー接続情報です。形式は `<kafka_broker_name_or_ip
 
 このチュートリアルでは次のことを行いました：
 
-<<<<<<< HEAD
-- Docker で StarRocks、Reedpanda、Minio をデプロイしました
-=======
 - Docker で StarRocks、Redpanda、MinIO をデプロイしました
->>>>>>> ebcdf40 ([Doc] Revise Python commands for data generation (#87246))
 - Kafka トピックからデータを消費する Routine Load ジョブを作成しました
 - MinIO を使用する StarRocks Storage Volume を構成する方法を学びました
 
