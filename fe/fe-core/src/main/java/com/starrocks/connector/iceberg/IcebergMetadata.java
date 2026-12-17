@@ -2867,7 +2867,7 @@ public class IcebergMetadata implements ConnectorMetadata {
         //    Cost: O(manifests), ZERO data or delete manifest opens, ZERO DataFile enumeration.
         //    A matching manifest missing row-count metadata (v1 manifest list or pre-0.10 Iceberg) gives
         //    the default statistics: counting its files would plan them without a bound.
-        return getStatisticsFromManifest(icebergTable, columns, predicate, limit, version);
+        return getStatisticsFromManifest(session, icebergTable, columns, predicate, limit, version);
     }
 
     // -------------------------------------------------------------------------
@@ -2881,7 +2881,8 @@ public class IcebergMetadata implements ConnectorMetadata {
     // If any matching manifest has files but is missing both addedRowsCount and existingRowsCount
     // (e.g. older or upgraded Iceberg metadata with v1 manifest list), the manifest-pruned count
     // would be incomplete: the default statistics are returned instead.
-    private Statistics getStatisticsFromManifest(IcebergTable icebergTable,
+    private Statistics getStatisticsFromManifest(OptimizerContext session,
+                                                  IcebergTable icebergTable,
                                                   Map<ColumnRefOperator, Column> columns,
                                                   ScalarOperator predicate,
                                                   long limit,
@@ -2905,9 +2906,16 @@ public class IcebergMetadata implements ConnectorMetadata {
                 Tracers.record(EXTERNAL, "ICEBERG.manifestStats", "manifest row counts missing");
                 return StatisticsUtils.buildDefaultStatistics(columns.keySet());
             }
+            // The Puffin NDVs of the snapshot need only the table metadata: reported apart from the (unknown) column
+            // statistics, for a policy that pairs this row count with an ANALYZE distribution.
+            Map<Integer, IcebergStatisticProvider.PuffinNdv> puffinNdv = IcebergStatisticProvider.readFreshPuffinNdvs(
+                    icebergTable, columns, session, version);
             return Statistics.buildFrom(statisticProvider.buildRowCountStatistics(columns, rowCount))
                     .setRowCountGranularity(Statistics.RowCountGranularity.MANIFEST)
-                    .setAppliedConjuncts(accepted).build();
+                    .setAppliedConjuncts(accepted)
+                    .setVersionDistinctValues(IcebergStatisticProvider.versionDistinctValues(icebergTable, columns,
+                            puffinNdv, Map.of(), rowCount))
+                    .build();
         }
     }
 

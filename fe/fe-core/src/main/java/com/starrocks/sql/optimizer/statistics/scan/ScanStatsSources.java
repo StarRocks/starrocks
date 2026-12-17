@@ -15,6 +15,7 @@
 package com.starrocks.sql.optimizer.statistics.scan;
 
 import com.starrocks.common.Pair;
+import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 
 import java.util.Map;
@@ -32,6 +33,14 @@ public interface ScanStatsSources {
      * when the statistics storage is not available.
      */
     Statistics analyzed(ScanStatsRequest request);
+
+    /**
+     * When the whole-table ANALYZE statistics of each requested column were collected (epoch millis), from the same
+     * cached statistics {@link #analyzed} reads; a column whose time is not known is left out.
+     */
+    default Map<ColumnRefOperator, Long> analyzedAtMillis(ScanStatsRequest request) {
+        return Map.of();
+    }
 
     /**
      * Statistics the table format computes from its own metadata for the scan (files, manifests, partitions,

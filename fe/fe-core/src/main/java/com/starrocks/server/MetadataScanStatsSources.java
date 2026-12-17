@@ -29,6 +29,7 @@ import com.starrocks.connector.statistics.ConnectorTableColumnStats;
 import com.starrocks.connector.statistics.PartitionAnalyzedRows;
 import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.sql.optimizer.Utils;
+import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.optimizer.statistics.scan.DeclineReason;
@@ -70,6 +71,33 @@ class MetadataScanStatsSources implements ScanStatsSources {
         return FeConstants.runningUnitTest ? null :
                 metadataMgr.getTableStatisticsFromInternalStatistics(request.table(), request.columns(),
                         request.isQueryTriggerAnalyzeEnabled());
+    }
+
+    @Override
+    public Map<ColumnRefOperator, Long> analyzedAtMillis(ScanStatsRequest request) {
+        if (FeConstants.runningUnitTest) {
+            return Map.of();
+        }
+        try {
+            List<ColumnRefOperator> refs = List.copyOf(request.columns().keySet());
+            List<String> names = refs.stream().map(ref -> request.columns().get(ref).getName()).toList();
+            List<ConnectorTableColumnStats> stats = GlobalStateMgr.getCurrentState().getStatisticStorage()
+                    .getConnectorTableStatistics(request.table(), names, request.isQueryTriggerAnalyzeEnabled());
+            ZoneId zone = statisticsTimeZone();
+            Map<ColumnRefOperator, Long> times = new HashMap<>();
+            for (int i = 0; i < refs.size() && i < stats.size(); i++) {
+                ConnectorTableColumnStats column = stats.get(i);
+                LocalDateTime written = column == null || column.isUnknown() ? null
+                        : parseUpdateTime(column.getUpdateTime());
+                if (written != null) {
+                    times.put(refs.get(i), written.atZone(zone).toInstant().toEpochMilli());
+                }
+            }
+            return times;
+        } catch (Exception e) {
+            LOG.warn("Failed to read the ANALYZE times of {}.{}", request.catalogName(), request.table().getName(), e);
+            return Map.of();
+        }
     }
 
     @Override
