@@ -33,7 +33,10 @@ public class CTETransformerContext {
     // When the node count of cte is 0, disable the force reuse optimization.
     // cte id -> node count
     private final Map<Integer, Integer> cteIdToNodeCount;
-    
+
+    // cte id -> reference count from the CTE declaration
+    private final Map<Integer, Integer> cteIdToReferenceCount;
+
     private final AtomicInteger uniqueId;
 
     private final int cteMaxLimit;
@@ -45,6 +48,7 @@ public class CTETransformerContext {
         this.cteExpressions = new HashMap<>();
         this.cteRefIdMapping = new HashMap<>();
         this.cteIdToNodeCount = new HashMap<>();
+        this.cteIdToReferenceCount = new HashMap<>();
         this.uniqueId = new AtomicInteger();
         this.cteMaxLimit = cteMaxLimit;
         this.forceCTEList = Lists.newArrayList();
@@ -101,6 +105,14 @@ public class CTETransformerContext {
 
     public Integer getCteNodeCount(int cteId) {
         return cteIdToNodeCount.get(cteId);
+    }
+
+    public void recordCteReferenceCount(int cteId, int referenceCount) {
+        cteIdToReferenceCount.put(cteId, referenceCount);
+    }
+
+    public Integer getCteReferenceCount(int cteId) {
+        return cteIdToReferenceCount.get(cteId);
     }
 
     public boolean hasRegisteredCte(int cteMouldId) {
