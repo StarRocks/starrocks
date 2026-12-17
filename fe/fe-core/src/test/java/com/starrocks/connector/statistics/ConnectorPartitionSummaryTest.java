@@ -16,6 +16,7 @@ package com.starrocks.connector.statistics;
 
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Table;
+import com.starrocks.common.Config;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SimpleExecutor;
 import com.starrocks.sql.optimizer.Utils;
@@ -55,6 +56,104 @@ public class ConnectorPartitionSummaryTest {
         assertTrue(ConnectorColumnStatsCacheLoader.isWithinPartitionLimit(stats(0), 100000));
         // 0 turns the per-partition estimate off
         assertFalse(ConnectorColumnStatsCacheLoader.isWithinPartitionLimit(stats(10), 0));
+    }
+
+    // a column whose NDV is well over the limit is not merged per value: the groups would not fit
+    @Test
+    public void testGroupedNdvGate() {
+        ConnectorTableColumnStats wide = new ConnectorTableColumnStats(
+                ColumnStatistic.builder().setDistinctValuesCount(1_000_000).build(), 100, "", 300000, 0);
+        ConnectorTableColumnStats narrow = new ConnectorTableColumnStats(
+                ColumnStatistic.builder().setDistinctValuesCount(20_500).build(), 100, "", 300000, 0);
+        assertFalse(ConnectorColumnStatsCacheLoader.mayFitWhenGrouped(wide, 20000));
+        // an HLL estimate a little over the limit is still tried
+        assertTrue(ConnectorColumnStatsCacheLoader.mayFitWhenGrouped(narrow, 20000));
+        // unknown NDV: tried
+        assertTrue(ConnectorColumnStatsCacheLoader.mayFitWhenGrouped(stats(300000), 20000));
+    }
+
+    // a merged string entry keeps its value once, and is weighed once
+    @Test
+    public void testGroupedStringKeptOnce() {
+        String value = "x".repeat(120);
+        List<ConnectorPartitionSummaryLoader.Row> rows = List.of(
+                new ConnectorPartitionSummaryLoader.Row(value, "t", 10, 0, 1, value, new String(value)),
+                new ConnectorPartitionSummaryLoader.Row("", "t", 10, 0, 1, "", ""),
+                new ConnectorPartitionSummaryLoader.Row("\u0000", "t", 5, 5, 0, null, null));
+        ConnectorPartitionSummary grouped = ConnectorPartitionSummaryLoader.buildColumn(VarcharType.VARCHAR, rows, "t");
+        ConnectorPartitionSummary perPartition = ConnectorPartitionSummaryLoader.buildColumn(VarcharType.VARCHAR, rows);
+        assertTrue(grouped.stringMin(0) == grouped.stringMax(0));
+        assertEquals("", grouped.stringMax(1));
+        assertNull(grouped.stringMax(2));
+        // 16 + 3 entries * 24 + 3 * 80 + the 120 chars once (2 bytes each)
+        assertEquals(16 + 3 * 24 + 3 * 80 + 240, grouped.estimatedBytes());
+        // one partition per row, the min and max are each kept (and the partition name hashes)
+        assertEquals(16 + 3 * 32 + 3 * 80 + 2 * 240, perPartition.estimatedBytes());
+    }
+
+    private static Table mergeableTable(Column column) {
+        return new Table(1, "t", Table.TableType.ICEBERG, List.of(column)) {
+            @Override
+            public java.util.Set<String> getPartitionSummaryMergeableColumnNames() {
+                return java.util.Set.of(column.getName());
+            }
+        };
+    }
+
+    // Merged columns share one read budget: the one with the fewest values goes first
+    @Test
+    public void testFewestValuesMergedFirst() {
+        Map<String, ConnectorTableColumnStats> stats = new HashMap<>();
+        for (Map.Entry<String, Integer> entry : Map.of("a_wide", 19_999, "b_wide", 19_999, "z_tenant", 10).entrySet()) {
+            stats.put(entry.getKey(), new ConnectorTableColumnStats(
+                    ColumnStatistic.builder().setDistinctValuesCount(entry.getValue()).build(), 100, "", 300000, 0));
+        }
+        stats.put("unknown", stats(300000));
+        assertEquals(List.of("z_tenant", "a_wide", "b_wide", "unknown"), ConnectorColumnStatsCacheLoader
+                .fewestValuesFirst(List.of("unknown", "b_wide", "a_wide", "z_tenant"), stats));
+    }
+
+    // A column whose partition count the backend did not report was loaded as if under the limit: when no summary
+    // came back it is retried merged, like a column known to be over the limit
+    @Test
+    public void testUnreportedCountRetriedMerged() {
+        Map<String, ConnectorTableColumnStats> stats = Map.of("unreported", stats(0), "reported", stats(10),
+                "loaded", stats(0));
+        ConnectorPartitionSummary summary = ConnectorPartitionSummaryLoader.buildColumn(IntegerType.INT,
+                List.of(new ConnectorPartitionSummaryLoader.Row("p1", "loaded", 1, 0, 1, "1", "1")));
+        assertEquals(List.of("unreported"), ConnectorColumnStatsCacheLoader.unreportedOverLimit(
+                List.of("unreported", "reported", "loaded"), stats, Map.of("loaded", summary)));
+    }
+
+    // A table that can merge a partition column per value takes the lower limit; one that cannot keeps the higher
+    @Test
+    public void testPartitionLimitFollowsMergeability() {
+        Table mergeable = mergeableTable(new Column("tenant", IntegerType.BIGINT));
+        // a column no summary is built for does not stand in for the partitions over the limit
+        Table wideDecimal = mergeableTable(new Column("tenant", com.starrocks.type.TypeFactory.createDecimalV3Type(
+                com.starrocks.type.PrimitiveType.DECIMAL128, 20, 2)));
+        // nor does a type ANALYZE keeps no bounds for
+        Table binary = mergeableTable(new Column("tenant", com.starrocks.type.VarbinaryType.VARBINARY));
+        Table plain = new Table(Table.TableType.HIVE);
+        long savedMax = Config.connector_partition_summary_max_partitions;
+        long savedMergeable = Config.connector_partition_summary_mergeable_max_partitions;
+        try {
+            assertEquals(200_000, ConnectorPartitionSummaryLoader.maxPartitions(plain));
+            assertEquals(20_000, ConnectorPartitionSummaryLoader.maxPartitions(mergeable));
+            assertEquals(200_000, ConnectorPartitionSummaryLoader.maxPartitions(wideDecimal));
+            assertEquals(200_000, ConnectorPartitionSummaryLoader.maxPartitions(binary));
+            Config.connector_partition_summary_max_partitions = 9;
+            Config.connector_partition_summary_mergeable_max_partitions = 7;
+            assertEquals(9, ConnectorPartitionSummaryLoader.maxPartitions(plain));
+            assertEquals(18, ConnectorPartitionSummaryLoader.maxRowsPerLoad(plain));
+            assertEquals(7, ConnectorPartitionSummaryLoader.maxPartitions(mergeable));
+            assertEquals(14, ConnectorPartitionSummaryLoader.maxRowsPerLoad(mergeable));
+            // nothing to merge by default
+            assertTrue(new Table(Table.TableType.ICEBERG).getPartitionSummaryMergeableColumnNames().isEmpty());
+        } finally {
+            Config.connector_partition_summary_max_partitions = savedMax;
+            Config.connector_partition_summary_mergeable_max_partitions = savedMergeable;
+        }
     }
 
     @Test
@@ -109,8 +208,8 @@ public class ConnectorPartitionSummaryTest {
                 return result;
             }
         };
-        long saved = ConnectorPartitionSummaryLoader.maxPartitions;
-        ConnectorPartitionSummaryLoader.maxPartitions = 7;
+        long saved = Config.connector_partition_summary_max_partitions;
+        Config.connector_partition_summary_max_partitions = 7;
         try {
             Map<String, ConnectorPartitionSummary> result = ConnectorPartitionSummaryLoader.load(null,
                     new Table(Table.TableType.ICEBERG), "uuid", List.of("bad", "good"));
@@ -119,7 +218,7 @@ public class ConnectorPartitionSummaryTest {
             assertTrue(queries.get(1).endsWith("LIMIT 8"), queries.get(1));
             assertNull(result.get("bad"));
         } finally {
-            ConnectorPartitionSummaryLoader.maxPartitions = saved;
+            Config.connector_partition_summary_max_partitions = saved;
         }
     }
 
@@ -151,8 +250,8 @@ public class ConnectorPartitionSummaryTest {
                 return Map.of();
             }
         };
-        long saved = ConnectorPartitionSummaryLoader.maxPartitions;
-        ConnectorPartitionSummaryLoader.maxPartitions = 7;
+        long saved = Config.connector_partition_summary_max_partitions;
+        Config.connector_partition_summary_max_partitions = 7;
         try {
             ConnectorPartitionSummaryLoader.load(null, new Table(Table.TableType.ICEBERG), "uuid",
                     List.of("a", "b", "c"), 10);
@@ -162,7 +261,98 @@ public class ConnectorPartitionSummaryTest {
             assertTrue(queries.get(1).endsWith("LIMIT 5"), queries.get(1));
             assertEquals(List.of(7L, 4L), limits);
         } finally {
-            ConnectorPartitionSummaryLoader.maxPartitions = saved;
+            Config.connector_partition_summary_max_partitions = saved;
+        }
+    }
+
+    // Over the partition limit an identity column is read merged per its own value: one query per column, no other
+    // column joined in, all-NULL partitions a group of their own, and no partition name hashes kept. Two columns
+    // carrying the same values in the same order do not line up.
+    @Test
+    public void testLoadGroupedMergesPerOwnValue() {
+        List<String> queries = new ArrayList<>();
+        new MockUp<SimpleExecutor>() {
+            @Mock
+            public List<TResultBatch> executeDQL(String sql, ConnectContext context) {
+                queries.add(sql);
+                String column = sql.contains("'a'") ? "a" : "b";
+                List<java.nio.ByteBuffer> rows = new ArrayList<>();
+                rows.add(java.nio.ByteBuffer.wrap(("{\"data\": [null, \"" + column + "\", 5, 5, 0, null, null]}")
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+                for (String key : new String[] {"1", "2"}) {
+                    rows.add(java.nio.ByteBuffer.wrap(("{\"data\": [\"" + key + "\", \"" + column + "\", 100, 0, 1, \""
+                            + key + "\", \"" + key + "\"]}").getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+                }
+                TResultBatch batch = new TResultBatch();
+                batch.setRows(rows);
+                return List.of(batch);
+            }
+        };
+        new MockUp<com.starrocks.statistic.StatisticUtils>() {
+            @Mock
+            public com.starrocks.type.Type resolveQueryStatisticsColumnType(Table table, String column) {
+                return com.starrocks.type.IntegerType.INT;
+            }
+        };
+        long saved = Config.connector_partition_summary_max_partitions;
+        Config.connector_partition_summary_max_partitions = 7;
+        try {
+            Map<String, ConnectorPartitionSummary> result = ConnectorPartitionSummaryLoader.loadGrouped(null,
+                    new Table(Table.TableType.ICEBERG), "uuid", List.of("a", "b"));
+            assertEquals(2, queries.size());
+            for (String sql : queries) {
+                assertTrue(sql.contains("if(row_count > null_count, min, NULL) AS v"), sql);
+                assertTrue(sql.contains("GROUP BY v, column_name"), sql);
+                assertFalse(sql.contains("JOIN"), sql);
+                assertTrue(sql.endsWith("LIMIT 8"), sql);
+                // a partition analyzed with no rows is no group
+                assertTrue(sql.contains("WHERE rn = 1 and row_count > 0"), sql);
+                // the value comes back once
+                assertTrue(sql.startsWith("SELECT v, column_name, sum(row_count), sum(null_count), "
+                        + "cast(hll_union_agg(ndv) as bigint) FROM"), sql);
+            }
+            ConnectorPartitionSummary a = result.get("a");
+            ConnectorPartitionSummary b = result.get("b");
+            assertEquals(3, a.size());
+            assertNull(a.getPartitionNameHashes());
+            assertEquals(5, a.nullCount(0));
+            assertEquals(2.0, a.min(2), 0);
+            assertEquals(205, a.totalRowCount());
+            assertTrue(a.getFingerprint() != b.getFingerprint());
+        } finally {
+            Config.connector_partition_summary_max_partitions = saved;
+        }
+    }
+
+    // More values than the limit: no summary rather than part of one
+    @Test
+    public void testLoadGroupedOverTheLimit() {
+        new MockUp<SimpleExecutor>() {
+            @Mock
+            public List<TResultBatch> executeDQL(String sql, ConnectContext context) {
+                List<java.nio.ByteBuffer> rows = new ArrayList<>();
+                for (int i = 0; i < 3; i++) {
+                    rows.add(java.nio.ByteBuffer.wrap(("{\"data\": [\"" + i + "\", \"k\", 1, 0, 1, \"" + i
+                            + "\", \"" + i + "\"]}").getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+                }
+                TResultBatch batch = new TResultBatch();
+                batch.setRows(rows);
+                return List.of(batch);
+            }
+        };
+        new MockUp<com.starrocks.statistic.StatisticUtils>() {
+            @Mock
+            public com.starrocks.type.Type resolveQueryStatisticsColumnType(Table table, String column) {
+                return com.starrocks.type.IntegerType.INT;
+            }
+        };
+        long saved = Config.connector_partition_summary_max_partitions;
+        Config.connector_partition_summary_max_partitions = 2;
+        try {
+            assertTrue(ConnectorPartitionSummaryLoader.loadGrouped(null, new Table(Table.TableType.ICEBERG), "uuid",
+                    List.of("k")).isEmpty());
+        } finally {
+            Config.connector_partition_summary_max_partitions = saved;
         }
     }
 
