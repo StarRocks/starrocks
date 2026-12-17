@@ -227,6 +227,24 @@ public class SkewJoinOptimizeRule extends TransformationRule {
                 }
             }
 
+            // Check how many rows on the other side would be affected by salting, as this can lead to a
+            // cardinality blow up. We only check for MCVs since for NULLs this is not an issue as NULL does not join.
+            final var skewInfoMcvs = skewInfo.getMcvs();
+            if (skewInfo.type() == DataSkew.SkewType.SKEWED_MCV && skewInfoMcvs.isPresent()) {
+                final var rightChildStats = input.inputAt(1).getStatistics();
+                if (rightChildStats != null && rightChildStats.getColumnStatistics().containsKey(skewPredicate.otherColumn)) {
+                    final var otherColumnStats = rightChildStats.getColumnStatistic(skewPredicate.otherColumn);
+                    if (otherColumnStats != null && otherColumnStats.getHistogram() != null) {
+                        final var maxOverlapRowCount = context.getSessionVariable().getSkewJoinMaxOtherSideOverlapRowCount();
+                        final var overlapRows = DataSkew.getOverlappingMcvRowCount(otherColumnStats.getHistogram().getMCV(),
+                                skewInfoMcvs.get());
+                        if (overlapRows > maxOverlapRowCount) {
+                            continue;
+                        }
+                    }
+                }
+            }
+
             joinOperator.setSkewColumn(skewJoinColumn);
             joinOperator.setSkewValues(skewValues);
             return true;

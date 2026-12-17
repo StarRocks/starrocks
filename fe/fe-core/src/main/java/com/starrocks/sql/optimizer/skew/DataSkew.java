@@ -68,6 +68,15 @@ public class DataSkew {
         public boolean isSkewed() {
             return type != SkewType.NOT_SKEWED;
         }
+<<<<<<< HEAD
+=======
+
+        public Optional<Map<String, Long>> getMcvs() {
+            return maybeMcvs.map(mcvs -> mcvs.stream() //
+                    .collect(Collectors.toMap(pair -> pair.first, pair -> pair.second)));
+        }
+    }
+>>>>>>> e5c84ce ([Enhancement] Add guard to avoid row explosion in skew join rewrite (#72918))
 
         public boolean hasNullSkew() {
             return type == SkewType.SKEWED_NULL || type == SkewType.SKEWED_MCV_AND_NULL;
@@ -175,7 +184,11 @@ public class DataSkew {
     public static SkewInfo getColumnSkewInfo(@NotNull Statistics statistics, @NotNull ColumnStatistic columnStatistic,
                                              Thresholds thresholds) {
         final var rowCount = statistics.getOutputRowCount();
+<<<<<<< HEAD
         if (rowCount < 1 || (statistics.isTableRowCountMayInaccurate() && shouldEnforceRowCountAccuracy())) {
+=======
+        if (statistics.isTableRowCountMayInaccurate() || rowCount < 1) {
+>>>>>>> e5c84ce ([Enhancement] Add guard to avoid row explosion in skew join rewrite (#72918))
             // Without sufficient information we can not make a decision.
             return new SkewInfo(SkewType.NOT_SKEWED, AdditionalInfo.INACCURATE_ROW_COUNT);
         }
@@ -213,7 +226,11 @@ public class DataSkew {
     }
 
     public static long getOverlappingMcvRowCount(Map<String, Long> mcvs, Map<String, Long> otherMcvs) {
+<<<<<<< HEAD
         if (mcvs.isEmpty() || otherMcvs.isEmpty()) {
+=======
+        if (mcvs == null || mcvs.isEmpty() || otherMcvs == null || otherMcvs.isEmpty()) {
+>>>>>>> e5c84ce ([Enhancement] Add guard to avoid row explosion in skew join rewrite (#72918))
             return 0;
         }
 
