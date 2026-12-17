@@ -34,7 +34,6 @@ import static com.starrocks.statistic.HistogramStatisticsUtils.buildBaseContext;
 import static com.starrocks.statistic.HistogramStatisticsUtils.buildBucketsLiteral;
 import static com.starrocks.statistic.HistogramStatisticsUtils.buildBucketsSql;
 import static com.starrocks.statistic.HistogramStatisticsUtils.buildDefaultBucketSql;
-import static com.starrocks.statistic.HistogramStatisticsUtils.putMcvExclude;
 import static com.starrocks.statistic.HistogramStatisticsUtils.quoteSqlString;
 import static com.starrocks.statistic.StatsConstants.EXTERNAL_HISTOGRAM_STATISTICS_TABLE_NAME;
 
@@ -49,8 +48,10 @@ final class ExternalHistogramTraits extends HistogramCollectTraits {
     private static final Logger LOG = LogManager.getLogger(ExternalHistogramTraits.class);
 
     /**
-     * The MCV and default-bucket queries scan the whole table - unlike the histogram query they
-     * carry no sample clause - so their counts are already full-table counts and must not be scaled.
+     * The MCV and default-bucket queries carry no sample clause - unlike the histogram query - so their counts
+     * are those of the rows scanned and are not scaled here. Under a scan cap (see
+     * {@link ExternalHistogramStatisticsCollectJob#collect}) that is a part of the table: the read side uses only
+     * the shares of the stored counts.
      */
     private static final double UNSAMPLED_RATIO = 1.0;
 
@@ -64,19 +65,23 @@ final class ExternalHistogramTraits extends HistogramCollectTraits {
                     "group by $columnName " +
                     "order by column_value desc limit $topN ) t";
 
+    // On Iceberg the MCVs are nulled in the projection, not excluded in the scan predicate: see
+    // HistogramStatisticsUtils#mcvNulledColumn. Other tables (Hive) keep the predicate ($MCVExclude), which prunes
+    // the partitions holding only MCVs.
     private static final String QUERY_HISTOGRAM_STATISTIC_TEMPLATE =
             "SELECT cast(" + StatsConstants.STATISTIC_EXTERNAL_HISTOGRAM_VERSION + " as INT)," +
                     " '$columnNameStr'," +
                     " histogram(`column_key`, cast($bucketNum as int), cast($sampleRatio as double))" +
-                    " FROM (SELECT $columnName as column_key FROM `$catalogName`.`$dbName`.`$tableName`" +
-                    " where rand() <= $sampleRatio" +
-                    " and $columnName is not null $MCVExclude" +
-                    " ORDER BY $columnName LIMIT $totalRows) t";
+                    " FROM (SELECT column_key FROM (SELECT $columnKey as column_key" +
+                    " FROM `$catalogName`.`$dbName`.`$tableName`" +
+                    " where rand() <= $sampleRatio and $columnName is not null$MCVExclude) s" +
+                    " where column_key is not null" +
+                    " ORDER BY column_key LIMIT $totalRows) t";
 
     private static final String QUERY_DEFAULT_BUCKET_STATISTIC_TEMPLATE =
             "SELECT cast(" + StatsConstants.STATISTIC_EXTERNAL_HISTOGRAM_VERSION + " as INT)," +
                     " '$columnNameStr', $bucketExpr" +
-                    " FROM `$catalogName`.`$dbName`.`$tableName`";
+                    " FROM `$catalogName`.`$dbName`.`$tableName` where $columnName is not null";
 
     ExternalHistogramTraits(StatisticsCollectJob job, HistogramCollectParams params) {
         super(job, params);
@@ -184,7 +189,15 @@ final class ExternalHistogramTraits extends HistogramCollectTraits {
     String buildHistogramQuery(double sampleRatio, Long bucketNum, Map<String, String> mostCommonValues,
                                String columnName, Type columnType) {
         VelocityContext context = buildBaseContext(db, table, catalogName, columnName);
-        putMcvExclude(context, mostCommonValues, StatisticUtils.quoting(table, columnName), columnType);
+        String quotedColumnName = StatisticUtils.quoting(table, columnName);
+        if (table.isIcebergTable()) {
+            context.put("columnKey", HistogramStatisticsUtils.mcvNulledColumn(mostCommonValues, quotedColumnName,
+                    columnType));
+            context.put("MCVExclude", "");
+        } else {
+            context.put("columnKey", quotedColumnName);
+            HistogramStatisticsUtils.putMcvExclude(context, mostCommonValues, quotedColumnName, columnType);
+        }
 
         context.put("bucketNum", bucketNum);
         context.put("sampleRatio", sampleRatio);

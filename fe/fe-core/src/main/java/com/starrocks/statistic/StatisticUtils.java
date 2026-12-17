@@ -610,7 +610,8 @@ public class StatisticUtils {
         try {
             switch (type.getPrimitiveType()) {
                 case BOOLEAN:
-                    if (statistic.equalsIgnoreCase("TRUE")) {
+                    // a value cast to VARCHAR (the most common values of a histogram) reads "1" / "0"
+                    if (statistic.equalsIgnoreCase("TRUE") || statistic.trim().equals("1")) {
                         return Optional.of(1D);
                     } else {
                         return Optional.of(0D);
@@ -676,7 +677,9 @@ public class StatisticUtils {
     }
 
     public static boolean isUnsupportedHistogramColumnType(Type type) {
-        return type.isComplexType() || type.isJsonType() || type.isOnlyMetricType() || type.isBinaryType();
+        // the most common values are collected with a GROUP BY on the column (VARIANT, for one, cannot be grouped)
+        return type.isComplexType() || type.isJsonType() || type.isOnlyMetricType() || type.isBinaryType()
+                || !type.canGroupBy();
     }
 
     public static double multiplyRowCount(double left, double right) {

@@ -23,6 +23,7 @@ import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.util.SqlUtils;
+import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.ColumnDef;
 import com.starrocks.sql.ast.InsertStmt;
 import com.starrocks.sql.ast.OriginStatement;
@@ -138,13 +139,43 @@ public final class HistogramStatisticsUtils {
             context.put("MCVExclude", "");
             return;
         }
+        context.put("MCVExclude", " and " + quotedColumnName + " not in " + mcvList(mostCommonValues, columnType));
+    }
 
+    /**
+     * The column itself, or NULL for its most common values: the histogram query of an external table filters on
+     * this projection instead of "column not in (MCVs)", which the connector would push down to prune partitions and
+     * files, so the bucket query reads the same files as the MCV query and their counts stay comparable.
+     */
+    static String mcvNulledColumn(Map<String, String> mostCommonValues, String quotedColumnName, Type columnType) {
+        if (mostCommonValues.isEmpty()) {
+            return quotedColumnName;
+        }
+        return "if(" + quotedColumnName + " in " + mcvList(mostCommonValues, columnType) + ", NULL, "
+                + quotedColumnName + ")";
+    }
+
+    private static String mcvList(Map<String, String> mostCommonValues, Type columnType) {
+        if (columnType.isFloatingPointType()) {
+            // NaN and the infinities have no SQL literal: the bucket query could not exclude them
+            for (String value : mostCommonValues.keySet()) {
+                if (!isFiniteNumber(value)) {
+                    throw new SemanticException("Can't create histogram statistics on a floating-point column whose " +
+                            "most common values include " + value);
+                }
+            }
+        }
         if (columnType.getPrimitiveType().isDateType() || columnType.getPrimitiveType().isCharFamily()) {
-            context.put("MCVExclude", " and " + quotedColumnName + " not in (\"" +
-                    Joiner.on("\",\"").join(mostCommonValues.keySet()) + "\")");
-        } else {
-            context.put("MCVExclude", " and " + quotedColumnName + " not in (" +
-                    Joiner.on(",").join(mostCommonValues.keySet()) + ")");
+            return "(\"" + Joiner.on("\",\"").join(mostCommonValues.keySet()) + "\")";
+        }
+        return "(" + Joiner.on(",").join(mostCommonValues.keySet()) + ")";
+    }
+
+    private static boolean isFiniteNumber(String value) {
+        try {
+            return Double.isFinite(Double.parseDouble(value));
+        } catch (NumberFormatException e) {
+            return false;
         }
     }
 

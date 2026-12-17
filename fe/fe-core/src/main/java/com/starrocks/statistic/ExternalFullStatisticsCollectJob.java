@@ -680,7 +680,7 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
         return resolveScanCap(properties, propertyKey, configDefault, jobId);
     }
 
-    static long resolveScanCap(Map<String, String> properties, String propertyKey, long configDefault, long jobId) {
+    public static long resolveScanCap(Map<String, String> properties, String propertyKey, long configDefault, long jobId) {
         if (properties != null && properties.containsKey(propertyKey)) {
             String raw = properties.get(propertyKey);
             try {
