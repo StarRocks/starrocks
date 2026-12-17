@@ -760,6 +760,8 @@ public class MetadataMgr {
                 }
             }
         }
+        // Histograms keep the counts of the rows the collection read: the scan statistics policy scales them once, to
+        // the row count it chooses for the scan.
         return statistics.setStatsSource(Statistics.StatsSource.ANALYZE).build();
     }
 
