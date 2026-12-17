@@ -97,7 +97,11 @@ public class GroupByCountDistinctDataSkewEliminateRule extends TransformationRul
         groupKeys.add(distinctColRef);
         final var partitionBys = aggOp.getGroupingKeys();
 
+<<<<<<< HEAD
         return !SplitMultiPhaseAggRule.isThreeStageMoreEfficient(input, groupKeys, partitionBys);
+=======
+        return !SplitMultiPhaseAggRule.isThreeStageMoreEfficient(context.getConnectContext(), input, groupKeys, partitionBys);
+>>>>>>> ccaa6d6 ([Enhancement] Avoid group by skew optimization when high distinct NDV (#74167))
     }
 
     // compute the type of bucket column, since bucket column introduce extra cost, so we
