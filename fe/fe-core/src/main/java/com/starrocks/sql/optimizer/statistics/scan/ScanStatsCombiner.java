@@ -66,8 +66,10 @@ public final class ScanStatsCombiner {
      *   <li>row count and applied conjuncts: metadata, which describes the version read and the scan predicate;</li>
      *   <li>bounds: metadata when it reports both ends; otherwise ANALYZE min/max widened to the range the version's
      *       partitions cover (data written after ANALYZE);</li>
-     *   <li>null fraction, NDV and average size: ANALYZE (a format reports null counts only for files that keep them,
-     *       and only estimates NDV), NDV capped at the row count;</li>
+     *   <li>null fraction and average size: ANALYZE (a format reports null counts only for files that keep them);</li>
+     *   <li>NDV: whichever of ANALYZE's and the one the metadata read for the version scanned (a Puffin sketch, the
+     *       identity partition values of the counted files) was computed later; ANALYZE's when either time is not
+     *       known. The identity count, exact for the scan, always wins. Capped at the row count;</li>
      *   <li>histogram: ANALYZE, its counts scaled to the metadata row count, dropped when the bounds differ from
      *       ANALYZE's (narrowed or widened), since it describes ANALYZE's value range.</li>
      * </ul>
@@ -76,6 +78,17 @@ public final class ScanStatsCombiner {
     public static Statistics metadataWithAnalyzedDistribution(Statistics metadata, Statistics analyzed,
                                                               Map<ColumnRefOperator, Column> columns,
                                                               Map<String, Pair<Double, Double>> ranges) {
+        return metadataWithAnalyzedDistribution(metadata, analyzed, columns, ranges, Map.of());
+    }
+
+    /**
+     * {@link #metadataWithAnalyzedDistribution(Statistics, Statistics, Map, Map)}, with when the ANALYZE statistics
+     * of each column were collected (epoch millis; a column left out has no known time).
+     */
+    public static Statistics metadataWithAnalyzedDistribution(Statistics metadata, Statistics analyzed,
+                                                              Map<ColumnRefOperator, Column> columns,
+                                                              Map<String, Pair<Double, Double>> ranges,
+                                                              Map<ColumnRefOperator, Long> analyzedAtMillis) {
         double rows = metadata.getOutputRowCount();
         Statistics.Builder builder = Statistics.buildFrom(metadata);
         for (Map.Entry<ColumnRefOperator, ColumnStatistic> entry : metadata.getColumnStatistics().entrySet()) {
@@ -105,10 +118,19 @@ public final class ScanStatsCombiner {
             ColumnStatistic.Builder merged = ColumnStatistic.buildFrom(fromAnalyze).setMinValue(min).setMaxValue(max)
                     .setHistogram(histogram == null ? null
                             : scaleHistogram(histogram, rows * (1 - fromAnalyze.getNullsFraction())));
-            merged.setDistinctValuesCount(Math.max(1, Math.min(fromAnalyze.getDistinctValuesCount(), rows)));
+            Statistics.VersionNdv versionNdv = metadata.getVersionDistinctValues().get(entry.getKey());
+            double ndv = isNewer(versionNdv, analyzedAtMillis.get(entry.getKey())) ? versionNdv.ndv()
+                    : fromAnalyze.getDistinctValuesCount();
+            merged.setDistinctValuesCount(Math.max(1, Math.min(ndv, rows)));
             builder.addColumnStatistic(entry.getKey(), merged.build());
         }
         return builder.setStatsSource(Statistics.StatsSource.TABLE_METADATA_WITH_ANALYZE).build();
+    }
+
+    // Whether the NDV read for the version scanned was computed after ANALYZE collected its statistics.
+    private static boolean isNewer(Statistics.VersionNdv versionNdv, Long analyzedAtMillis) {
+        return versionNdv != null && (versionNdv.computedAtMillis() == Statistics.VersionNdv.EXACT
+                || analyzedAtMillis != null && versionNdv.computedAtMillis() > analyzedAtMillis);
     }
 
     /**
