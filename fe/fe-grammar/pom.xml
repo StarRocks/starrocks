@@ -50,6 +50,21 @@
                             </arguments>
                         </configuration>
                     </execution>
+                    <execution>
+                        <id>antlr-druid</id>
+                        <phase>generate-sources</phase>
+                        <goals>
+                            <goal>antlr4</goal>
+                        </goals>
+                        <configuration>
+                            <sourceDirectory>src/main/antlr/com/starrocks/druid</sourceDirectory>
+                            <visitor>true</visitor>
+                            <arguments>
+                                <argument>-package</argument>
+                                <argument>com.starrocks.connector.parser.druid</argument>
+                            </arguments>
+                        </configuration>
+                    </execution>
                 </executions>
             </plugin>
         </plugins>
