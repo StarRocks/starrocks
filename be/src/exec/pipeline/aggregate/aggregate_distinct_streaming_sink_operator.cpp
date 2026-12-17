@@ -96,13 +96,15 @@ Status AggregateDistinctStreamingSinkOperator::push_chunk(RuntimeState* state, c
 
     _aggregator->update_num_input_rows(chunk_size);
     COUNTER_SET(_aggregator->input_row_count(), _aggregator->num_input_rows());
-    bool limit_with_no_agg = _aggregator->limit() != -1;
-    if (limit_with_no_agg) {
-        auto size = _aggregator->hash_set_variant().size();
-        if (size >= _aggregator->limit()) {
-            (void)set_finishing(state);
-            return Status::OK();
-        }
+    // Without aggregate functions a key is final once it is in the hash set, so when the set holds as many keys
+    // as the LIMIT needs, no later input can change the result.
+    const bool limit_with_no_agg = _aggregator->limit() != -1;
+    auto reached_limit = [&]() {
+        return limit_with_no_agg && _aggregator->hash_set_variant().size() >= _aggregator->limit();
+    };
+    if (reached_limit()) {
+        (void)set_finishing(state);
+        return Status::OK();
     }
     RETURN_IF_ERROR(_aggregator->evaluate_groupby_exprs(chunk.get()));
 
@@ -116,6 +118,12 @@ Status AggregateDistinctStreamingSinkOperator::push_chunk(RuntimeState* state, c
         RETURN_IF_ERROR(_push_chunk_by_auto(chunk, chunk->num_rows()));
     }
 
+    // Finish as soon as this chunk fills the LIMIT, not when the next one arrives. With a selective filter the
+    // next non-empty chunk may never come, and the operator would then wait for the scan to read every remaining
+    // file before emitting keys it already has.
+    if (reached_limit()) {
+        return set_finishing(state);
+    }
     return Status::OK();
 }
 
