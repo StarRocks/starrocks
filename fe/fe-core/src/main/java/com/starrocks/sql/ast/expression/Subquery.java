@@ -72,6 +72,14 @@ public class Subquery extends Expr {
         this.queryStatement = queryStatement;
     }
 
+    // Keeps the analyzed state (type, ...) of the subquery and shares its statement. Expr.hashCode includes the
+    // type, so a clone that loses it is not found in an expression mapping keyed by the analyzed original.
+    private Subquery(Subquery other) {
+        super(other);
+        this.queryStatement = other.queryStatement;
+        this.useSemiAnti = other.useSemiAnti;
+    }
+
     public QueryStatement getQueryStatement() {
         return queryStatement;
     }
@@ -101,7 +109,11 @@ public class Subquery extends Expr {
 
     @Override
     public Subquery clone() {
+<<<<<<< HEAD
         Subquery ret = new Subquery(queryStatement);
+=======
+        Subquery ret = new Subquery(this);
+>>>>>>> 2999b446a48... [BugFix][RB-1174][RB-1424] Keep the analyzed state when cloning a subquery (#73404)
         LOG.debug("SUBQUERY clone old={} new={}",
                 System.identityHashCode(this),
                 System.identityHashCode(ret));
