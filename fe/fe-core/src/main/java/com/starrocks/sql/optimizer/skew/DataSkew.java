@@ -199,6 +199,48 @@ public class DataSkew {
         return new SkewInfo(SkewType.NOT_SKEWED, mcvSkewInfo.additionalInfo);
     }
 
+<<<<<<< HEAD
+=======
+    public static SkewCandidates getSkewCandidates(@NotNull Statistics statistics,
+                                                   @NotNull ColumnStatistic columnStatistic,
+                                                   Thresholds thresholds,
+                                                   double singleMcvThreshold) {
+        if (statistics.getOutputRowCount() < 1 ||
+                (statistics.isTableRowCountMayInaccurate() && shouldEnforceRowCountAccuracy())) {
+            return new SkewCandidates(false, List.of(), Optional.empty(), Optional.empty(), Optional.empty());
+        }
+
+        final var rowCount = statistics.getOutputRowCount();
+        final var nullSkewInfo = getNullSkewInfo(columnStatistic, thresholds);
+        final var mcvSkewInfo = getMcvSkewInfo(statistics, columnStatistic, thresholds);
+
+        boolean includeNull = nullSkewInfo.skewed;
+
+        List<Pair<String, Long>> mcvCandidates = List.of();
+        Optional<Double> maxMcvRatio = Optional.empty();
+        if (mcvSkewInfo.skewed && mcvSkewInfo.mcvs.isPresent()) {
+            List<Pair<String, Long>> topK = mcvSkewInfo.mcvs.get();
+            // Filter candidates by per-value threshold if needed.
+            if (singleMcvThreshold > 0) {
+                topK = topK.stream()
+                        .filter(p -> (p.second / rowCount) >= singleMcvThreshold)
+                        .toList();
+            }
+            mcvCandidates = topK;
+
+            maxMcvRatio = mcvCandidates.stream()
+                    .mapToDouble(p -> p.second / rowCount)
+                    .max()
+                    .stream()
+                    .boxed()
+                    .findFirst();
+        }
+
+        return new SkewCandidates(includeNull, mcvCandidates,
+                nullSkewInfo.nullSkewFactor, mcvSkewInfo.mcvSkewFactor, maxMcvRatio);
+    }
+
+>>>>>>> 59efaac ([Enhancement] Allow data skew detection when table row count may be inaccurate (#73998))
     /**
      * Utility method to check if a certain column is skewed based on statistics.
      */
