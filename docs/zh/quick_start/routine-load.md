@@ -229,11 +229,7 @@ Empty set (0.04 sec)
 
 #### 创建存算分离存储卷 {/* #create-a-shared-data-storage-volume */}
 
-<<<<<<< HEAD
-早些时候，您在 MinIO 中创建了一个名为 `my-starrocks-volume` 的 bucket，并验证了 MinIO 有一个名为 `AAAAAAAAAAAAAAAAAAAA` 的访问密钥。以下 SQL 将使用访问密钥和密钥在 MionIO bucket 中创建一个存储卷。
-=======
 之前您已在 MinIO 中创建了一个名为 `my-starrocks-volume` 的 bucket，并验证了 MinIO 有一个名为 `AAAAAAAAAAAAAAAAAAAA` 的访问密钥。以下 SQL 将使用该访问密钥和 secret 在 MinIO bucket 中创建一个存储卷。
->>>>>>> ebcdf40 ([Doc] Revise Python commands for data generation (#87246))
 
 ```sql
 CREATE STORAGE VOLUME s3_volume
@@ -749,13 +745,8 @@ Kafka 的 broker 连接信息，格式为 `<kafka_broker_name_or_ip>:<broker_ po
 
 在本教程中，您完成了以下操作：
 
-<<<<<<< HEAD
-- 在 Docker 中部署了 StarRocks、Reedpanda 和 Minio
-- 创建了一个 Routine Load 作业以从 Kafka 主题消费数据
-=======
 - 在 Docker 中部署了 StarRocks、Redpanda 和 MinIO
 - 创建了一个 Routine Load 作业，用于从 Kafka 主题中消费数据
->>>>>>> ebcdf40 ([Doc] Revise Python commands for data generation (#87246))
 - 学习了如何配置使用 MinIO 的 StarRocks 存储卷
 
 ## 更多信息 {/* #more-information */}
