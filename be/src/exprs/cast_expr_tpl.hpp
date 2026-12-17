@@ -1504,9 +1504,10 @@ inline ColumnPtr cast_to_string_in_place(const ColumnPtr& v1) {
     using FromCppType = RunTimeCppType<FromType>;
     // digits10 + 1 digits, plus a sign; LARGEINT spells out its 39 digits, and DECIMALV2 adds a
     // decimal point to them.
-    constexpr size_t kMaxLen = FromType == TYPE_LARGEINT    ? 40
-                               : FromType == TYPE_DECIMALV2 ? 41
-                                                            : std::numeric_limits<FromCppType>::digits10 + 2;
+    constexpr size_t kMaxLen =
+            FromType == TYPE_LARGEINT
+                    ? 40
+                    : FromType == TYPE_DECIMALV2 ? 41 : std::numeric_limits<FromCppType>::digits10 + 2;
     const auto& r1 = ColumnHelper::cast_to_raw<FromType>(v1)->get_data();
     auto result = RunTimeColumnType<TYPE_VARCHAR>::create();
     const size_t size = v1->size();
