@@ -18,11 +18,14 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.thrift.TStatisticData;
+import com.starrocks.type.FloatType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.VarcharType;
 import mockit.Mock;
@@ -30,6 +33,7 @@ import mockit.MockUp;
 import org.apache.velocity.VelocityContext;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -39,6 +43,40 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 public class ExternalHistogramStatisticsCollectJobTest extends HistogramStatisticsCollectJobTestBase {
+    @Test
+    public void testIcebergHistogramNullsTheMostCommonValuesInTheProjection() {
+        ExternalHistogramTraits traits = icebergTraits();
+        String sql = traits.buildHistogramQuery(0.1, 64L, Map.of("1", "10"), "c1", IntegerType.BIGINT);
+        // nulled in the projection, so the scan predicate cannot prune the files holding the MCVs
+        Assertions.assertTrue(sql.contains("SELECT if(`c1` in (1), NULL, `c1`) as column_key"), sql);
+        Assertions.assertFalse(sql.contains("not in"), sql);
+    }
+
+    @Test
+    public void testHistogramRejectsNonFiniteMostCommonValues() {
+        ExternalHistogramTraits traits = icebergTraits();
+        // NaN and the infinities have no SQL literal to exclude them with
+        Assertions.assertThrows(SemanticException.class, () -> traits.buildHistogramQuery(
+                0.1, 64L, Map.of("Infinity", "10"), "c1", FloatType.DOUBLE));
+        Assertions.assertTrue(traits.buildHistogramQuery(0.1, 64L, Map.of("1.5", "10"), "c1", FloatType.DOUBLE)
+                .contains("in (1.5)"));
+    }
+
+    private static ExternalHistogramTraits icebergTraits() {
+        Table table = Mockito.mock(Table.class);
+        Mockito.when(table.isIcebergTable()).thenReturn(true);
+        Mockito.when(table.getName()).thenReturn("t1");
+        Mockito.when(table.getUUID()).thenReturn("iceberg0.db1.t1");
+        ExternalHistogramStatisticsCollectJob job = new ExternalHistogramStatisticsCollectJob("iceberg0",
+                new Database(1, "db1"), table, List.of("c1"), List.of(IntegerType.BIGINT),
+                StatsConstants.AnalyzeType.HISTOGRAM, StatsConstants.ScheduleType.ONCE, Maps.newHashMap());
+        return new ExternalHistogramTraits(job, new HistogramCollectParams(Map.of(
+                StatsConstants.HISTOGRAM_SAMPLE_RATIO, "0.1",
+                StatsConstants.HISTOGRAM_BUCKET_NUM, "64",
+                StatsConstants.HISTOGRAM_MCV_SIZE, "100",
+                StatsConstants.HISTOGRAM_COLLECT_BUCKET_NDV_MODE, "none")));
+    }
+
     @Test
     public void testColumnNameSqlEscaping() {
         String columnName = "a\\b'c";
@@ -111,10 +149,13 @@ public class ExternalHistogramStatisticsCollectJobTest extends HistogramStatisti
                     SELECT cast(7 as INT), 'v2',
                     histogram(`column_key`, cast(64 as int), cast(0.1 as double))
                     FROM (
-                        SELECT `v2` as column_key
-                        FROM `hive0`.`test`.`t0_stats`
-                        where rand() <= 0.1 and `v2` is not null and `v2` not in (1)
-                        ORDER BY `v2` LIMIT 10000000
+                        SELECT column_key FROM (
+                            SELECT `v2` as column_key
+                            FROM `hive0`.`test`.`t0_stats`
+                            where rand() <= 0.1 and `v2` is not null and `v2` not in (1)
+                        ) s
+                        where column_key is not null
+                        ORDER BY column_key LIMIT 10000000
                     ) t
                     """;
             String expectedV7McvSql = """
@@ -131,12 +172,33 @@ public class ExternalHistogramStatisticsCollectJobTest extends HistogramStatisti
                     concat('[["Infinity","Infinity",',
                         cast(cast(greatest(0, count(`v7`) - 10) as bigint) as varchar),
                         ',0]]')
-                    FROM `hive0`.`test`.`t0_stats`
+                    FROM `hive0`.`test`.`t0_stats` where `v7` is not null
                     """;
             assertSqlStatements(
                     Lists.newArrayList(
                             expectedV2McvSql, expectedV2HistogramSql, expectedV7McvSql, expectedV7HistogramSql),
                     fixture.statisticsQueries());
+        }
+    }
+
+    @Test
+    public void testStatisticsQueriesRunUnderTheScanCaps() throws Exception {
+        long originalRowsCap = Config.connector_table_analyze_scan_rows_cap;
+        long sessionRowsCap = connectContext.getSessionVariable().getExternalStatsScanRowsCap();
+        Config.connector_table_analyze_scan_rows_cap = 12345;
+        try (ExternalHistogramBatchFixture fixture = new ExternalHistogramBatchFixture(connectContext)) {
+            fixture.setBufferSize(20L * 1024 * 1024);
+
+            fixture.collect();
+
+            // the MCV and histogram queries of both columns read at most the capped rows
+            Assertions.assertEquals(4, fixture.scanRowsCaps().size());
+            Assertions.assertTrue(fixture.scanRowsCaps().stream().allMatch(cap -> cap == 12345),
+                    fixture.scanRowsCaps().toString());
+            // and the session is left as it was
+            Assertions.assertEquals(sessionRowsCap, connectContext.getSessionVariable().getExternalStatsScanRowsCap());
+        } finally {
+            Config.connector_table_analyze_scan_rows_cap = originalRowsCap;
         }
     }
 
@@ -290,6 +352,7 @@ public class ExternalHistogramStatisticsCollectJobTest extends HistogramStatisti
         private boolean emptyV2Histogram;
         private boolean noSecondColumnHistogramResults;
         private final List<String> statisticsQueries = new ArrayList<>();
+        private final List<Long> scanRowsCaps = new ArrayList<>();
         private final List<StatementBase> batchInsertStatements = new ArrayList<>();
         private final List<StatementBase> retryBatchInsertStatements = new ArrayList<>();
         private final List<String> batchInsertSql = new ArrayList<>();
@@ -317,6 +380,7 @@ public class ExternalHistogramStatisticsCollectJobTest extends HistogramStatisti
                 @Mock
                 public List<TStatisticData> executeStatisticDQL(ConnectContext ctx, String sql) {
                     statisticsQueries.add(sql);
+                    scanRowsCaps.add(ctx.getSessionVariable().getExternalStatsScanRowsCap());
                     if (failuresLeft.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
                         throw new RuntimeException(failureMessage);
                     }
@@ -403,6 +467,10 @@ public class ExternalHistogramStatisticsCollectJobTest extends HistogramStatisti
 
         private AnalyzeStatus analyzeStatus() {
             return analyzeStatus;
+        }
+
+        private List<Long> scanRowsCaps() {
+            return scanRowsCaps;
         }
 
         private List<String> collectedColumns() {

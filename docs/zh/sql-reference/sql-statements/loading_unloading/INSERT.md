@@ -117,6 +117,19 @@ SELECT * FROM source_wiki_edit;
 
 ## 示例
 
+### 写入原生 GEO 列（实验性）
+
+向[实验性原生 GEO 表](../table_bucket_part_index/CREATE_TABLE.md)写入数据时，请使用显式 WKT 或 WKB 构造函数。`GEOMETRY` 值的 CRS 必须与目标列匹配，比较时忽略 ASCII 字母大小写，但保留前导零的区别。不支持从字符串或二进制值隐式转换为 GEO 类型，也不支持两种 GEO 类型之间的隐式转换。
+
+此示例中的 `location GEOGRAPHY` 和 `shape GEOMETRY('EPSG:03857')` 列均可为空。无论是否显式声明 `DEFAULT NULL`，`DEFAULT` 都写入 SQL `NULL`。
+
+```sql
+INSERT INTO locations (id, location, shape)
+VALUES (1, ST_GeogFromText('POINT (1 2)'),
+           ST_GeomFromText('POINT (1000 2000)', 'EpSg:03857'));
+INSERT INTO locations (id, location, shape) VALUES (2, DEFAULT, DEFAULT);
+```
+
 ### 示例一：一般用法
 
 以下示例基于表 `test`，其中包含两个列 `c1` 和 `c2`。`c2` 列有默认值 DEFAULT。

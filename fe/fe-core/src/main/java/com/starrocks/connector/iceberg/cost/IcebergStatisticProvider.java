@@ -14,7 +14,6 @@
 
 package com.starrocks.connector.iceberg.cost;
 
-import com.google.common.annotations.VisibleForTesting;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.common.tvr.TvrVersionRange;
@@ -48,6 +47,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Predicate;
+import java.util.function.ToLongFunction;
 import java.util.stream.Collectors;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
@@ -93,6 +93,18 @@ public class IcebergStatisticProvider {
     public Map<ColumnRefOperator, ColumnStatistic> buildFileLevelColumnStatistics(
             IcebergTable icebergTable, Map<ColumnRefOperator, Column> colRefToColumnMetaMap, OptimizerContext session,
             TvrVersionRange version, IcebergFileStats icebergFileStats, Map<Integer, Long> identityPartitionNdv) {
+        return buildFileLevelColumnStatistics(icebergTable, colRefToColumnMetaMap, session, version, icebergFileStats,
+                identityPartitionNdv, null);
+    }
+
+    /**
+     * @param puffinNdv the fresh Puffin NDVs of the version, by column id, when the caller has already read them; null
+     *                  to read them here
+     */
+    public Map<ColumnRefOperator, ColumnStatistic> buildFileLevelColumnStatistics(
+            IcebergTable icebergTable, Map<ColumnRefOperator, Column> colRefToColumnMetaMap, OptimizerContext session,
+            TvrVersionRange version, IcebergFileStats icebergFileStats, Map<Integer, Long> identityPartitionNdv,
+            Map<Integer, PuffinNdv> puffinNdv) {
         if (icebergFileStats == null) {
             return buildUnknownColumnStatistics(colRefToColumnMetaMap.keySet());
         }
@@ -100,13 +112,69 @@ public class IcebergStatisticProvider {
         Schema readSchema = icebergTable.getReadSchema();
         Map<Integer, Long> colIdToNdvs = new HashMap<>();
         if (session != null && session.getSessionVariable().enableReadIcebergPuffinNdv()) {
-            Set<Integer> primitiveColumnsFieldIds = readSchema.columns().stream()
-                    .filter(column -> column.type().isPrimitiveType())
-                    .map(Types.NestedField::fieldId).collect(Collectors.toSet());
-            colIdToNdvs = readFreshNumDistinctValues(icebergTable.getNativeTable(), primitiveColumnsFieldIds, version);
+            if (puffinNdv != null) {
+                for (Map.Entry<Integer, PuffinNdv> entry : puffinNdv.entrySet()) {
+                    colIdToNdvs.put(entry.getKey(), entry.getValue().ndv());
+                }
+            } else {
+                Set<Integer> primitiveColumnsFieldIds = readSchema.columns().stream()
+                        .filter(column -> column.type().isPrimitiveType())
+                        .map(Types.NestedField::fieldId).collect(Collectors.toSet());
+                colIdToNdvs = readFreshNumDistinctValues(icebergTable.getNativeTable(), primitiveColumnsFieldIds,
+                        version);
+            }
             colIdToNdvs.putAll(identityPartitionNdv);
         }
         return buildColumnStatistics(readSchema, colRefToColumnMetaMap, icebergFileStats, colIdToNdvs);
+    }
+
+    /**
+     * The NDVs read for the version scanned, by column, whether or not the columns' statistics carry them (see
+     * {@link Statistics#getVersionDistinctValues}): the identity partition values of the counted files, exact for the
+     * scan, else the Puffin NDV of the snapshot with the time it was computed at. Capped at {@code rows}.
+     */
+    public static Map<ColumnRefOperator, Statistics.VersionNdv> versionDistinctValues(
+            IcebergTable table, Map<ColumnRefOperator, Column> columns, Map<Integer, PuffinNdv> puffinNdv,
+            Map<Integer, Long> identityNdv, long rows) {
+        if (puffinNdv.isEmpty() && identityNdv.isEmpty()) {
+            return Map.of();
+        }
+        Schema readSchema = table.getReadSchema() == null ? table.getNativeTable().schema() : table.getReadSchema();
+        Map<ColumnRefOperator, Statistics.VersionNdv> ndvs = new HashMap<>();
+        columns.forEach((ref, column) -> {
+            Types.NestedField field = readSchema.findField(column.getName());
+            if (field == null) {
+                return;
+            }
+            Long identity = identityNdv.get(field.fieldId());
+            PuffinNdv puffin = puffinNdv.get(field.fieldId());
+            if (identity != null) {
+                ndvs.put(ref, Statistics.VersionNdv.exact(Math.max(Math.min(identity, rows), 1)));
+            } else if (puffin != null) {
+                ndvs.put(ref, new Statistics.VersionNdv(Math.max(Math.min(puffin.ndv(), rows), 1),
+                        puffin.computedAtMillis()));
+            }
+        });
+        return ndvs;
+    }
+
+    /**
+     * The fresh Puffin NDVs (see {@link #readFreshNumDistinctValues}) of the primitive columns among {@code columns},
+     * by column id; empty when the session does not read them.
+     */
+    public static Map<Integer, PuffinNdv> readFreshPuffinNdvs(IcebergTable table,
+                                                             Map<ColumnRefOperator, Column> columns,
+                                                             OptimizerContext session, TvrVersionRange version) {
+        if (columns.isEmpty() || session == null || !session.getSessionVariable().enableReadIcebergPuffinNdv()) {
+            return Map.of();
+        }
+        Schema readSchema = table.getReadSchema() == null ? table.getNativeTable().schema() : table.getReadSchema();
+        Set<Integer> fieldIds = columns.values().stream()
+                .map(column -> readSchema.findField(column.getName()))
+                .filter(field -> field != null && field.type().isPrimitiveType())
+                .map(Types.NestedField::fieldId)
+                .collect(Collectors.toSet());
+        return readFreshPuffinNdvs(table.getNativeTable(), fieldIds, version);
     }
 
     public Map<ColumnRefOperator, ColumnStatistic> buildUnknownColumnStatistics(Set<ColumnRefOperator> columns) {
@@ -395,8 +463,23 @@ public class IcebergStatisticProvider {
     // makes older NDVs stale. A blob a writer carried over to a newer statistics file (e.g. Trino keeps the blobs of
     // unchanged columns across OPTIMIZE) is judged by its own source snapshot; if that snapshot has expired, the
     // statistics file's snapshot stands in for it.
-    @VisibleForTesting
-    static Map<Integer, Long> readFreshNumDistinctValues(Table table, Set<Integer> columnIds, TvrVersionRange version) {
+    public static Map<Integer, Long> readFreshNumDistinctValues(Table table, Set<Integer> columnIds, TvrVersionRange version) {
+        Map<Integer, Long> ndvs = new HashMap<>();
+        readFreshPuffinNdvs(table, columnIds, version).forEach((id, puffin) -> ndvs.put(id, puffin.ndv()));
+        return ndvs;
+    }
+
+    /**
+     * A Puffin NDV, with the commit time of the snapshot it was computed on (the blob's source snapshot), or
+     * {@link #UNKNOWN_TIME} when that snapshot is no longer in the metadata: never newer than an ANALYZE.
+     */
+    public record PuffinNdv(long ndv, long computedAtMillis) {
+        public static final long UNKNOWN_TIME = Long.MIN_VALUE;
+    }
+
+    /** {@link #readFreshNumDistinctValues}, with the time each NDV was computed at. */
+    public static Map<Integer, PuffinNdv> readFreshPuffinNdvs(Table table, Set<Integer> columnIds,
+                                                             TvrVersionRange version) {
         if (version == null || version.isEmpty() || table.statisticsFiles().isEmpty()) {
             return new HashMap<>();
         }
@@ -422,17 +505,24 @@ public class IcebergStatisticProvider {
         for (Long snapshotId : freshSnapshotIds) {
             StatisticsFile statisticsFile = snapshotIdToStatsFile.get(snapshotId);
             if (statisticsFile != null) {
+                // A blob whose source snapshot is gone (expired, or by a concurrent refresh) has no known time:
+                // the statistics file's snapshot does not tell when the sketch was computed.
                 return readNumDistinctValues(statisticsFile, columnIds,
                         blob -> freshSnapshotIds.contains(blob.sourceSnapshotId())
-                                || table.snapshot(blob.sourceSnapshotId()) == null);
+                                || table.snapshot(blob.sourceSnapshotId()) == null,
+                        blob -> {
+                            Snapshot source = table.snapshot(blob.sourceSnapshotId());
+                            return source != null ? source.timestampMillis() : PuffinNdv.UNKNOWN_TIME;
+                        });
             }
         }
         return new HashMap<>();
     }
 
-    private static Map<Integer, Long> readNumDistinctValues(StatisticsFile statisticsFile, Set<Integer> columnIds,
-                                                            Predicate<BlobMetadata> blobFilter) {
-        Map<Integer, Long> colIdToNdv = new HashMap<>();
+    private static Map<Integer, PuffinNdv> readNumDistinctValues(StatisticsFile statisticsFile, Set<Integer> columnIds,
+                                                                 Predicate<BlobMetadata> blobFilter,
+                                                                 ToLongFunction<BlobMetadata> computedAtMillis) {
+        Map<Integer, PuffinNdv> colIdToNdv = new HashMap<>();
         for (BlobMetadata blobMetadata : statisticsFile.blobMetadata()) {
             if (!blobMetadata.type().equals(StandardBlobTypes.APACHE_DATASKETCHES_THETA_V1)
                     || blobMetadata.fields().size() != 1
@@ -445,7 +535,8 @@ public class IcebergStatisticProvider {
                 continue;
             }
             try {
-                colIdToNdv.put(getOnlyElement(blobMetadata.fields()), Long.parseLong(ndv));
+                colIdToNdv.put(getOnlyElement(blobMetadata.fields()),
+                        new PuffinNdv(Long.parseLong(ndv), computedAtMillis.applyAsLong(blobMetadata)));
             } catch (NumberFormatException e) {
                 // a malformed property must not fail the query; the column falls back to the estimate
                 LOG.warn("Ignore malformed puffin ndv {} of field {} in {}", ndv, blobMetadata.fields(),
