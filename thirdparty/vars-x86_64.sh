@@ -52,7 +52,18 @@ STARCACHE_SOURCE="starcache"
 STARCACHE_MD5SUM="c871742b1aa4e0d0fe3c8a06a3f20632"
 
 # pprof
-PPROF_DOWNLOAD="https://github.com/StarRocks/pprof/releases/download/release%2F20261120/pprof-linux-amd64"
+PPROF_DOWNLOAD="https://github.com/StarRocks/pprof/releases/download/release%2F20261217/pprof-linux-amd64"
 PPROF_NAME="pprof"
 PPROF_SOURCE="pprof"
+<<<<<<< HEAD
 PPROF_MD5SUM="3a5d99f3efe82a2a1e83824701888ed4"
+=======
+PPROF_MD5SUM="35064a4d48c2b248a542e0cb860df0ae"
+
+# Lance native SDK (independently built and tested).
+LANCE_DOWNLOAD="https://github.com/StarRocks/starrocks-thirdparties/releases/download/lance-ffi-0.1.2/lance-ffi-0.1.2-centos7-x86_64.tar.gz"
+LANCE_NAME="lance-ffi-0.1.2-centos7-x86_64.tar.gz"
+LANCE_SOURCE="lance-ffi-0.1.2-centos7-x86_64"
+LANCE_MD5SUM="1a5a5123cefd0730378481c5e57d7cc1"
+LANCE_SHA256="381a217c5252a15ab47bef503e6a709618f4e2ce2340bfa1f23ebed5084d1692"
+>>>>>>> 12fc9e5 ([Tool] Update pprof to release/20261217 (#87266))
