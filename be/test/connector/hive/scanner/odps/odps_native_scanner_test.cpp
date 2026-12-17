@@ -189,7 +189,8 @@ TEST_F(OdpsNativeScannerInMemoryTest, CountsSharedBuffersOncePerBatchAcrossChunk
     for (int i = 0; i < 5; ++i) {
         Chunk chunk;
         init_chunk(chunk, slots);
-        auto status = read(**scanner, 2, [] { return false; }, next, &chunk);
+        auto status = read(
+                **scanner, 2, [] { return false; }, next, &chunk);
         if (i == 4) {
             EXPECT_TRUE(status.is_end_of_file());
         } else {
@@ -216,12 +217,14 @@ TEST_F(OdpsNativeScannerInMemoryTest, ReleasesBatchAsSoonAsLastChunkIsMaterializ
     Chunk last;
     init_chunk(first, slots);
     init_chunk(last, slots);
-    auto status = read(**scanner, 2, [] { return false; }, next, &first);
+    auto status = read(
+            **scanner, 2, [] { return false; }, next, &first);
     ASSERT_TRUE(status.ok()) << status;
     ASSERT_EQ(2, first.num_rows());
     ASSERT_GT(pool.bytes_allocated(), 0);
 
-    status = read(**scanner, 2, [] { return false; }, next, &last);
+    status = read(
+            **scanner, 2, [] { return false; }, next, &last);
     ASSERT_TRUE(status.ok()) << status;
     ASSERT_EQ(1, last.num_rows());
     ASSERT_EQ(1, calls);
@@ -265,7 +268,8 @@ TEST_F(OdpsNativeScannerInMemoryTest, SlicesLargeIpcBatchesAndReleasesArrowBuffe
         for (;;) {
             Chunk chunk;
             init_chunk(chunk, slots);
-            auto status = read(**scanner, 4093, [] { return false; }, next, &chunk);
+            auto status = read(
+                    **scanner, 4093, [] { return false; }, next, &chunk);
             if (status.is_end_of_file()) {
                 EXPECT_EQ(0, chunk.num_rows());
                 break;
@@ -318,7 +322,8 @@ TEST_F(OdpsNativeScannerInMemoryTest, KeepsConcurrentSplitOffsetsAndSchemaBindin
             for (;;) {
                 Chunk chunk;
                 init_chunk(chunk, slots);
-                auto status = read(**scanner, chunk_size, [] { return false; }, next, &chunk);
+                auto status = read(
+                        **scanner, chunk_size, [] { return false; }, next, &chunk);
                 if (status.is_end_of_file()) {
                     break;
                 }
@@ -343,7 +348,8 @@ TEST_F(OdpsNativeScannerInMemoryTest, ReportsAllocationFailureWhileFetchingBatch
     Chunk chunk;
     init_chunk(chunk, {&slot});
     const auto next = []() -> StatusOr<Batch> { throw std::bad_alloc(); };
-    auto status = read(**scanner, 1, [] { return false; }, next, &chunk);
+    auto status = read(
+            **scanner, 1, [] { return false; }, next, &chunk);
     EXPECT_TRUE(status.is_mem_limit_exceeded()) << status;
     EXPECT_EQ(0, chunk.num_rows());
     EXPECT_EQ(0, (*scanner)->raw_rows_read());
@@ -377,7 +383,8 @@ TEST_F(OdpsNativeScannerInMemoryTest, RollsBackPartialChunkOnColumnAllocationFai
     } allocator(chunk);
     auto status = [&] {
         ThreadLocalColumnAllocatorSetter scope(&allocator);
-        return read(**scanner, rows, [] { return false; }, next, &chunk);
+        return read(
+                **scanner, rows, [] { return false; }, next, &chunk);
     }();
     ASSERT_TRUE(status.is_mem_limit_exceeded()) << status;
     ASSERT_EQ(rows, allocator.rows_written);
@@ -389,7 +396,8 @@ TEST_F(OdpsNativeScannerInMemoryTest, RollsBackPartialChunkOnColumnAllocationFai
     ASSERT_GT(pool.bytes_allocated(), 0);
 
     // The buffered slice and the reset chunk must still be usable without refetching the batch.
-    status = read(**scanner, rows, [] { return false; }, next, &chunk);
+    status = read(
+            **scanner, rows, [] { return false; }, next, &chunk);
     ASSERT_TRUE(status.ok()) << status;
     ASSERT_EQ(rows, chunk.num_rows());
     EXPECT_EQ(rows, (*scanner)->raw_rows_read());
@@ -439,7 +447,8 @@ TEST_F(OdpsNativeScannerInMemoryTest, RollsBackPrunedMapAtEachColumnAllocation) 
         allocator.remaining = n;
         auto status = [&] {
             ThreadLocalColumnAllocatorSetter scope(&allocator);
-            return read(**scanner, 1, [] { return false; }, {}, &chunk);
+            return read(
+                    **scanner, 1, [] { return false; }, {}, &chunk);
         }();
         if (status.ok()) {
             EXPECT_GT(n, 0);
@@ -448,7 +457,9 @@ TEST_F(OdpsNativeScannerInMemoryTest, RollsBackPrunedMapAtEachColumnAllocation) 
         ASSERT_TRUE(status.is_mem_limit_exceeded()) << status;
         ASSERT_EQ(0, chunk.num_rows());
         EXPECT_EQ(0, (*scanner)->raw_rows_read());
-        ASSERT_TRUE(read(**scanner, 1, [] { return false; }, {}, &chunk).ok());
+        ASSERT_TRUE(read(
+                            **scanner, 1, [] { return false; }, {}, &chunk)
+                            .ok());
         const auto& map = down_cast<const MapColumn&>(*ColumnHelper::get_data_column(chunk.get_column_by_slot_id(0)));
         ASSERT_EQ(4, map.values().size());
         EXPECT_EQ("new", map.values().get(0).get_slice().to_string());
@@ -471,7 +482,8 @@ TEST_F(OdpsNativeScannerInMemoryTest, RejectsAChunkCancelledDuringMaterializatio
         };
         Chunk before;
         init_chunk(before, slots);
-        auto first = read(**scanner, 4096, [] { return false; }, next, &before);
+        auto first = read(
+                **scanner, 4096, [] { return false; }, next, &before);
         ASSERT_TRUE(first.ok()) << first;
         ASSERT_EQ(4096, before.num_rows());
         ASSERT_NO_FATAL_FAILURE(verify_rows(before, 0));
@@ -557,7 +569,8 @@ TEST_F(OdpsNativeScannerInMemoryTest, CancelsWhileAnInMemorySourceHasTheNextBatc
             continue_read.wait();
             return from_ipc(std::move(batch));
         };
-        auto result = read(**scanner, 4096, [&] { return cancelled.load(); }, next, &chunk);
+        auto result = read(
+                **scanner, 4096, [&] { return cancelled.load(); }, next, &chunk);
         EXPECT_TRUE(result.is_cancelled()) << result;
     });
     fetched.wait();
