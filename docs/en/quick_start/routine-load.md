@@ -230,7 +230,7 @@ Empty set (0.04 sec)
 
 #### Create a shared-data storage volume
 
-Earlier you created a bucket in MinIO named `my-starrocks-volume`, and you verified that MinIO has an access key named `AAAAAAAAAAAAAAAAAAAA`. The following SQL will create a storage volume in the MionIO bucket using the access key and secret.
+Earlier you created a bucket in MinIO named `my-starrocks-volume`, and you verified that MinIO has an access key named `AAAAAAAAAAAAAAAAAAAA`. The following SQL will create a storage volume in the MinIO bucket using the access key and secret.
 
 ```sql
 CREATE STORAGE VOLUME s3_volume
