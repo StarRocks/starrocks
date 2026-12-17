@@ -191,6 +191,24 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：外部テーブルの統計情報収集クエリの SQL 形式です。`agg` はすべての列の統計情報を 1 回の集計で計算し、その結果を列ごとの行に変換するため、BE の CPU 使用量が少なくなります。`cte` はデータを 1 回スキャンし、共有したスキャン上で列ごとに集計を実行します。有効な値：`agg` と `cte`。
 - 導入時期：-
 
+### `connector_table_analyze_columns_per_branch`
+
+- デフォルト：0
+- タイプ：Int
+- 単位：-
+- 変更可能：Yes
+- 説明：`agg` SQL 形式で 1 つのパーティションを収集し、`statistic_collect_parallel` が 1 より大きい場合に、1 つのスキャン分岐に含める最小列数です。これはすべてのスキャン上限が無効な Iceberg テーブルに適用されます。`agg` 形式では、列は独立したスキャン分岐に分割され、1 本のクエリ内で `UNION ALL` によって結合されます。分岐の列幅は `max(この値, ceil(列数 / statistic_collect_parallel))` です。`0` 以下の場合は `ceil(列数 / statistic_collect_parallel)` を使用します。したがって分岐数は最大で `statistic_collect_parallel` です。いずれかのスキャン上限が正の場合、または connector が Iceberg でない場合、クエリは単一スキャンの形式を維持します。
+- 導入時期：-
+
+### `connector_table_analyze_branch_pipeline_dop_limit`
+
+- デフォルト：4
+- タイプ：Int
+- 単位：-
+- 変更可能：Yes
+- 説明：独立した列スキャン分岐に分割された外部テーブルの統計情報収集クエリに割り当てる `pipeline_dop` の上限です。分割タスクの並列度は `min(この値, max(1, statistic_collect_parallel / branch_count))` です。単一スキャンのクエリは設定された並列度をそのまま使用します。この上限により、分岐数が少ない場合に各分岐へ過大な `pipeline_dop` が割り当てられるのを防ぎつつ、分岐が少ないときの並列度を適切に引き上げます。`1` 未満の値は `1` として扱われます。
+- 導入時期：-
+
 ### `connector_table_analyze_sample_enumeration_ratio`
 
 - デフォルト：100

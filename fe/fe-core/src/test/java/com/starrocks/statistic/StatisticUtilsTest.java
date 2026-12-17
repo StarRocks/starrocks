@@ -132,6 +132,22 @@ class StatisticUtilsTest extends PlanTestBase {
     }
 
     @Test
+    void buildConnectContextPreservesGlobalCollectParallelism() throws Exception {
+        SessionVariable globalDefault = com.starrocks.server.GlobalStateMgr.getCurrentState()
+                .getVariableMgr().getDefaultSessionVariable();
+        int savedParallelism = globalDefault.getStatisticCollectParallelism();
+        try {
+            globalDefault.setStatisticCollectParallelism(8);
+
+            ConnectContext ctx = StatisticUtils.buildConnectContext();
+            Assertions.assertEquals(8, ctx.getSessionVariable().getStatisticCollectParallelism(),
+                    "background statistics contexts must keep the effective configured parallelism");
+        } finally {
+            globalDefault.setStatisticCollectParallelism(savedParallelism);
+        }
+    }
+
+    @Test
     void hashTableUuidForPkStorageIsDeterministicAndFixedLength() {
         String tableUuid = "iceberg.udp_abx_etl_db1_datawarehouse.tenant.account_buying_group." +
                 "d6cfa1ed-0000-0000-0000-000000000000";
