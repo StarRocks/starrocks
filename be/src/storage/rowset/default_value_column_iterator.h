@@ -35,6 +35,7 @@
 #pragma once
 
 #include "column/datum.h"
+#include "common/object_pool.h"
 #include "runtime/mem_pool.h"
 #include "runtime/mem_tracker.h"
 #include "storage/rowset/column_iterator.h"
@@ -128,6 +129,8 @@ private:
     size_t _type_size{0};
     void* _mem_value = nullptr;
     MemPool _pool;
+    // Owns the JsonValues that the Datum of a complex default value points at.
+    ObjectPool _json_values;
 
     // current rowid
     ordinal_t _current_rowid = 0;
