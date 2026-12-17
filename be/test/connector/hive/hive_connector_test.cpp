@@ -143,4 +143,58 @@ TEST_F(HiveConnectorTest, test_reject_query_global_dicts) {
     EXPECT_EQ(std::string::npos, status.message().find("SlotId:"));
 }
 
+TEST_F(HiveConnectorTest, test_can_count_non_nulls_from_metadata) {
+    RuntimeState runtime_state;
+    ObjectPool pool;
+    TDescriptorTableBuilder table_desc_builder;
+    TTupleDescriptorBuilder tuple_desc_builder;
+    TSlotDescriptorBuilder slot_desc_builder;
+    tuple_desc_builder.add_slot(slot_desc_builder.column_name("c1").type(TYPE_INT).id(1).nullable(true).build());
+    tuple_desc_builder.add_slot(
+            slot_desc_builder.column_name("___count___c1").type(TYPE_BIGINT).id(2).nullable(true).build());
+    tuple_desc_builder.add_slot(
+            slot_desc_builder.column_name("___count___").type(TYPE_BIGINT).id(3).nullable(true).build());
+    tuple_desc_builder.add_slot(slot_desc_builder.column_name("c2").type(TYPE_INT).id(4).nullable(false).build());
+    tuple_desc_builder.add_slot(
+            slot_desc_builder.column_name("___count___c2").type(TYPE_BIGINT).id(5).nullable(true).build());
+    tuple_desc_builder.add_slot(slot_desc_builder.column_name("c3").type(TYPE_INT).id(6).nullable(true).build());
+    tuple_desc_builder.build(&table_desc_builder);
+    DescriptorTbl* tbl = nullptr;
+    ASSERT_OK(DescriptorTbl::create(&runtime_state, &pool, table_desc_builder.desc_tbl(), &tbl, 4096));
+    auto slots = [tbl](std::initializer_list<SlotId> ids) {
+        std::vector<SlotDescriptor*> result;
+        for (SlotId id : ids) {
+            result.push_back(tbl->get_slot_descriptor(id));
+        }
+        return result;
+    };
+    const std::map<SlotId, SlotId> count_c1 = {{2, 1}};
+
+    THdfsScanRange scan_range;
+    scan_range.__set_record_count(10);
+    scan_range.__set_null_value_counts({{1, 3}});
+    EXPECT_TRUE(HiveDataSource::can_count_non_nulls_from_metadata(count_c1, scan_range, slots({1, 2, 3})));
+    EXPECT_TRUE(HiveDataSource::can_count_non_nulls_from_metadata(count_c1, scan_range, slots({1, 2})));
+
+    // the counted column is not read, or another column is
+    EXPECT_FALSE(HiveDataSource::can_count_non_nulls_from_metadata(count_c1, scan_range, slots({2, 3})));
+    EXPECT_FALSE(HiveDataSource::can_count_non_nulls_from_metadata(count_c1, scan_range, slots({1, 2, 3, 6})));
+
+    // a NOT NULL counted column would be left NULL
+    scan_range.__set_null_value_counts({{1, 3}, {4, 0}});
+    EXPECT_FALSE(HiveDataSource::can_count_non_nulls_from_metadata({{5, 4}}, scan_range, slots({4, 5, 3})));
+
+    // the file has no null count for the counted column
+    EXPECT_FALSE(
+            HiveDataSource::can_count_non_nulls_from_metadata({{2, 1}, {5, 6}}, scan_range, slots({1, 2, 6, 5, 3})));
+
+    // the file has delete files, or no record count
+    THdfsScanRange with_deletes = scan_range;
+    with_deletes.__set_delete_files({TIcebergDeleteFile()});
+    EXPECT_FALSE(HiveDataSource::can_count_non_nulls_from_metadata(count_c1, with_deletes, slots({1, 2, 3})));
+    THdfsScanRange without_record_count = scan_range;
+    without_record_count.__isset.record_count = false;
+    EXPECT_FALSE(HiveDataSource::can_count_non_nulls_from_metadata(count_c1, without_record_count, slots({1, 2, 3})));
+}
+
 } // namespace starrocks::connector

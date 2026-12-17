@@ -630,6 +630,10 @@ struct THdfsScanRange {
 
     // Paimon Global Index shard evaluation request.
     47: optional TPaimonGlobalIndexScanRange paimon_global_index_scan_range
+
+    // null counts of the columns counted by a rewritten COUNT(col), keyed by the counted column's slot id.
+    // a column without an entry has no null count for this file, which is then read to count it.
+    48: optional map<Types.TSlotId, i64> null_value_counts
 }
 
 struct TBinlogScanRange {
@@ -1597,6 +1601,10 @@ struct THdfsScanNode {
     // while some BE/CN runs another build.
     30: optional string iceberg_metadata_payload
     31: optional string iceberg_predicate_json
+
+    // COUNT(col) placeholder slot id -> slot id of the column it counts. A file whose scan range carries a null
+    // count for every counted column fills each placeholder with its non-null count instead of being read.
+    32: optional map<Types.TSlotId, Types.TSlotId> non_null_count_slots
 }
 
 struct TProjectNode {
