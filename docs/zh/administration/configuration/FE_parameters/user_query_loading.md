@@ -147,41 +147,13 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 单条外部表统计信息收集查询允许运行的最长时间。统计收集会按 (分区, 列组) 拆分成多条查询，每条只读取一个分区、受上述扫描预算限制并产出固定大小的 sketch，正常情况下远小于一秒即可返回。若没有该上限，每条查询都会继承 `statistic_collect_query_timeout` 的剩余时间——而后者是整个收集任务的预算，因此一条被过载 BE 卡住的查询就可能耗尽全部预算，导致其后的所有分区都来不及采集。对于冷存储或远端对象存储，受限扫描确实可能更慢，可调大该值。取值 `0` 或更小表示不设置独立上限，查询可再次使用任务的全部剩余预算。实际生效的超时始终取该值与任务剩余预算中的较小者。
 - 引入版本: v4.1
 
-<<<<<<< HEAD
-=======
-### `connector_table_analyze_min_column_coverage_ratio`
-
-- 默认值: 0.5
-- 类型: Double
-- 是否可变: Yes
-- 描述: 一列的统计信息被记录下来所需的最低覆盖率——即本次外部表统计收集请求的分区中，实际采集成功的比例下限。被中断的收集（部分查询被容忍跳过，或任务中途失败）仍会把已读取分区的行写入并记录请求了多少个分区，读路径据此正确放大。但覆盖率低到一定程度就不值得了：行数可以按采集到的分区外推，NDV 不能，而 NDV 恰恰是 join 基数估算最敏感的输入。一列只采到二十分之一的分区，就会给优化器一个偏低约 20 倍、却被当作事实的 NDV。低于该比例的列不写元数据，优化器退回 connector 自身的表元数据：行数准确、没有 NDV，用默认选择率总好过一个自信的错误值。该比例以本次收集"请求了多少分区"为分母，而不是整表分区数，因此采样不会仅仅因为是采样就被判为覆盖不足。取值 `0` 或更小表示采到多少就记多少。
-- 引入版本: v4.2.0
-
-### `connector_table_analyze_partitions_per_query`
-
-- 默认值: 16
-- 类型: Int
-- 单位: -
-- 是否可变: Yes
-- 描述: 一条外部表（Iceberg）统计信息收集查询最多收集的分区数。只要若干小分区在元数据中的行数、文件数和数据大小合计不超过扫描上限（`connector_table_analyze_scan_rows_cap`、`connector_table_analyze_scan_files_cap`、`connector_table_analyze_scan_bytes_cap`），就会在一条查询中按分区分组一起收集，从而减少分区多且小的表的收集查询数量。取值 `1` 表示每个分区一条查询。
-- 引入版本: -
-
-### `connector_table_analyze_collect_sql_shape`
-
-- 默认值: agg
-- 类型: String
-- 单位: -
-- 是否可变: Yes
-- 描述: 外部表统计信息收集查询的 SQL 形式。`agg` 在一次聚合中计算所有列的统计信息，再把结果转换为每列一行，BE CPU 开销更低；`cte` 扫描一次数据，在共享的扫描上为每列各执行一次聚合。有效值：`agg` 和 `cte`。
-- 引入版本: -
-
 ### `connector_table_analyze_columns_per_branch`
 
 - 默认值: 0
 - 类型: Int
 - 单位: -
 - 是否可变: Yes
-- 描述: 当使用 `agg` SQL 形式、`statistic_collect_parallel` 大于 1，且对关闭了所有扫描上限的 Iceberg 表收集单个分区时，每个扫描分支包含的最小列数。使用 `agg` 形式时，列会被拆分为多个独立的扫描分支，并在一条查询中通过 `UNION ALL` 合并。分支列宽为 `max(该值, ceil(列数 / statistic_collect_parallel))`；取值 `0` 或更小时使用 `ceil(列数 / statistic_collect_parallel)`。因此分支数最多为 `statistic_collect_parallel`。当任一扫描上限为正，或 connector 不是 Iceberg 时，查询保持单扫描形态。
+- 描述: 当使用 `statistic_collect_parallel` 大于 1、且对关闭了所有扫描上限的 Iceberg 表收集单个分区时，每个扫描分支包含的最小列数。列会被拆分为多个独立的 CTE 扫描分支（每个分支只投影自己的列），并在一条查询中通过 `UNION ALL` 合并。分支列宽为 `max(该值, ceil(列数 / statistic_collect_parallel))`；取值 `0` 或更小时使用 `ceil(列数 / statistic_collect_parallel)`。因此分支数最多为 `statistic_collect_parallel`。当任一扫描上限为正，或 connector 不是 Iceberg 时，查询保持单扫描形态。
 - 引入版本: -
 
 ### `connector_table_analyze_branch_pipeline_dop_limit`
@@ -193,61 +165,6 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 外部表统计信息收集查询被拆成独立列扫描分支时，单条分支查询允许的最大 `pipeline_dop`。拆分 task 的分支管道并行度为 `min(该值, max(1, statistic_collect_parallel / branch_count))`；单扫描查询仍使用原配置的并行度。该上限避免分支数较少时每个分支拿到过大的 `pipeline_dop`，同时在分支较少时仍能适当提高并行。取值小于 `1` 时按 `1` 处理。
 - 引入版本: -
 
-### `connector_table_analyze_sample_enumeration_ratio`
-
-- 默认值: 100
-- 类型: Long
-- 单位: -
-- 是否可变: Yes
-- 描述: 外部表（Iceberg）统计信息扫描被扫描上限（`connector_table_analyze_scan_rows_cap`、`connector_table_analyze_scan_files_cap`、`connector_table_analyze_scan_bytes_cap`）截断时，最多列举的文件数，以 `connector_table_analyze_scan_files_cap` 的倍数表示。这类扫描按文件路径的哈希从范围内的全部文件中挑选要读的文件，因此需要列举所有文件。列举的文件数达到文件数上限的该倍数后，FE 停止列举，从已列举的文件中挑选，使文件数很多的表的 FE 规划开销保持有界。由于该上限随文件数上限变化，调整文件数上限不会改变已列举文件中被读取的比例。值为 `0` 或更小，或未设置文件数上限时，表示不限制。
-- 引入版本: -
-
-### `connector_table_analyze_sample_outlier_budget_ratio`
-
-- 默认值: 0.05
-- 类型: Double
-- 单位: -
-- 是否可变: Yes
-- 描述: 外部表 ANALYZE SAMPLE 为读取明显大于其他分区的分区而允许额外增加的读取量占采样读取量的比例。这些分区与包含分区列 NULL 值的分区单独作为一层。包含 NULL 值的分区总是会被读取，每个分区的读取量受单条查询扫描上限的约束，表的行数、NULL 数和 NDV 根据 Connector 元数据中的分区大小按层估计。取值 `0` 表示关闭分层采样。
-- 引入版本: -
-
-### `connector_table_analyze_dropped_partition_stats_cleanup_interval_second`
-
-- 默认值: 3600
-- 类型: Long
-- 单位: 秒
-- 是否可变: Yes
-- 描述: Leader FE 定期清理外部表已删除分区列统计信息的间隔，与统计信息收集无关。收集结束时的清理会漏掉在表最后一次收集之后才删除的分区，以及当时仍处于 `connector_table_analyze_dropped_partition_stats_grace_second` 保留期内的分区；定期清理对每轮有限数量的表应用相同规则。定期清理只处理最近一次以 FULL 方式收集的列，采样列由其下一次收集负责清理。有待执行或正在执行的收集任务的表会被跳过。取值 `0` 或更小表示关闭定期清理。当 `connector_table_analyze_dropped_partition_stats_grace_second` 为 `0` 或更小时，定期清理同样关闭。
-- 引入版本: v4.2.1
-
-### `connector_table_analyze_dropped_partition_stats_grace_second`
-
-- 默认值: 86400
-- 类型: Long
-- 单位: 秒
-- 是否可变: Yes
-- 描述: 外部表中已不存在的分区，其列统计信息的保留时长。每次统计信息收集成功结束时，对于不在表当前分区列表中的分区，若其统计行最近一次写入已超过该时长，则删除这些统计信息。若不清理，已删除分区（例如 Iceberg 中过期或被删除的分区）的统计信息会持续计入表的行数、NDV 和 min/max。保留时长用于保护并发收集任务刚写入、但当前收集任务的分区列表中尚未包含的分区。取值 `0` 或更小表示关闭该清理。
-- 引入版本: v4.2.1
-
-### `connector_table_analyze_memory_backoff_budget_second`
-
-- 默认值: 300
-- 类型: Long
-- 单位: 秒
-- 是否可变: Yes
-- 描述: 单个外部表统计信息收集任务用于等待 BE 释放内存的总时长上限。当 BE 因为整个进程内存超限而拒绝一条收集查询时，该查询会在等待一段时间后重试，而不是被计入失败分区——因为内存是被其他负载占用的，过一会就会恢复。但这只对短暂的内存尖峰成立：在持续的内存紧张下每条查询都会被拒绝，若没有该上限，任务会把 `statistic_collect_query_timeout` 的整个预算都花在 sleep 上，同时一直占用 `connector_table_query_trigger_analyze_max_running_task_num` 个并发槽之一——既没采到统计，也让其他表无法被采集。预算用尽后任务不再等待，其失败按 `statistic_full_statistics_failure_tolerance_ratio` 正常计数（即退回引入重试之前的行为），任务也能尽早结束，等集群恢复后重新触发。取值 `0` 或更小表示不限制等待时长，仅受 `statistic_collect_query_timeout` 约束。
-- 引入版本: v4.2.0
-
-### `connector_table_query_trigger_analyze_failure_backoff_max_second`
-
-- 默认值: 1800
-- 类型: Long
-- 单位: 秒
-- 是否可变: Yes
-- 描述: 查询触发的 analyze 持续失败时，该表在被再次尝试之前最多被跳过多久。失败的收集不会提交任何元数据，因此它要采的统计仍然缺失，下一条查询会再次请求采集，调度器在下一个 tick（即每 `connector_table_query_trigger_task_schedule_interval` 秒）就会再跑一遍同样的任务，只要失败一直存在就会一直循环。上面的 interval 配置拦不住它，因为那些判据比较的是失败任务从未写入的元数据。每连续失败一次，跳过时长翻倍，从 1 分钟起，上限为该值；一次成功的收集即清零。手工 `ANALYZE` 不受影响。取值 `0` 或更小表示关闭退避，恢复成每个调度 tick 都重试。
-- 引入版本: v4.2.0
-
->>>>>>> e8c5909 ([BugFix] Split external ANALYZE columns into parallel scan branches (#87300))
 ### `connector_table_query_trigger_analyze_large_table_interval`
 
 - 默认值: 12 * 3600

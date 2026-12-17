@@ -3006,52 +3006,6 @@ public class Config extends ConfigBase {
             "<= 0 means unlimited. Auxiliary soft budget only (row counts are estimated).")
     public static long connector_table_analyze_scan_rows_cap = 10000000; // 10M
 
-<<<<<<< HEAD
-=======
-    // A statistics scan cut by the caps above picks its files by hash over every file it could read, which means
-    // listing them all; this bounds that listing to this many times the files cap, so FE planning work stays
-    // bounded on a table with very many files. Past it the sample is picked among the files listed so far. A
-    // ratio rather than a count keeps the share of listed files that is read the same when the files cap moves.
-    @ConfField(mutable = true, comment = "A capped external-table statistics scan lists at most this many times " +
-            "connector_table_analyze_scan_files_cap files to pick its sample from; past that the sample is picked " +
-            "among the files listed so far. <= 0, or no files cap, means unlimited.")
-    public static long connector_table_analyze_sample_enumeration_ratio = 100;
-
-    // Small partitions are collected several to one query (grouped by partition) instead of one query each,
-    // as long as their metadata row counts fit the rows cap together. Iceberg only; 1 turns it off.
-    @ConfField(mutable = true, comment = "Max partitions collected by one external-table analyze query; " +
-            "1 means one query per partition.")
-    public static int connector_table_analyze_partitions_per_query = 16;
-
-    // "cte": one scan shared by one aggregation per column; "agg": one aggregation for all columns, unpivoted.
-    @ConfField(mutable = true, comment = "SQL shape of external-table analyze collection queries: cte or agg.")
-    public static String connector_table_analyze_collect_sql_shape = "agg";
-
-    // With the agg SQL shape on a single unbounded Iceberg partition (all scan caps disabled),
-    // statistic_collect_parallel may split the columns into parallel UNION ALL scan branches instead of
-    // scanning all columns in one aggregation. 0 derives the branch width from the parallelism
-    // (ceil(columns / statistic_collect_parallel)); a positive value is a lower bound on the number of columns
-    // per branch, capping the number of parallel branches.
-    @ConfField(mutable = true, comment = "Minimum number of columns per aggregation branch for external-table " +
-            "analyze with the agg SQL shape; 0 derives the width from statistic_collect_parallel.")
-    public static int connector_table_analyze_columns_per_branch = 0;
-
-    // Upper bound for pipeline_dop on a statistics query split into independent column scan branches. Split
-    // tasks get min(this, max(1, statistic_collect_parallel / branchCount)); single-scan tasks keep the
-    // configured parallelism. Values below 1 are treated as 1.
-    @ConfField(mutable = true, comment = "Maximum pipeline_dop for an external-table analyze query split into " +
-            "column scan branches; the effective value is min(this, max(1, statistic_collect_parallel / branches)).")
-    public static int connector_table_analyze_branch_pipeline_dop_limit = 4;
-
-    // ANALYZE SAMPLE reads partitions holding a partition column's null value, and those much larger than the
-    // rest, as a stratum of their own. The null-value ones are always read; the large ones add at most this share
-    // to what the sample reads. 0 turns stratification off.
-    @ConfField(mutable = true, comment = "Share of the sampled read that ANALYZE SAMPLE may add to read partitions " +
-            "much larger than the rest as their own stratum (null-value partitions are always read); " +
-            "0 disables stratified sampling.")
-    public static double connector_table_analyze_sample_outlier_budget_ratio = 0.05;
-
->>>>>>> e8c5909 ([BugFix] Split external ANALYZE columns into parallel scan branches (#87300))
     // A collection query reads one partition under the scan caps above into constant-size sketches and in
     // practice returns in well under a second. Without a ceiling of its own each one inherits whatever is
     // left of statistic_collect_query_timeout - the budget for the entire job - so a single stuck query can
@@ -3062,6 +3016,22 @@ public class Config extends ConfigBase {
             "<= 0 means no separate ceiling and a query may use the job's whole remaining budget. Always " +
             "additionally bounded by statistic_collect_query_timeout.")
     public static long connector_table_analyze_query_timeout = 360; // unit: second, default 6min
+
+    // On a single unbounded Iceberg partition (all scan caps disabled), statistic_collect_parallel may split the
+    // columns into parallel UNION ALL CTE scan branches instead of scanning all columns in one scan and sharing it
+    // via a single base CTE. 0 derives the branch width from the parallelism (ceil(columns /
+    // statistic_collect_parallel)); a positive value is a lower bound on the number of columns per branch,
+    // capping the number of parallel branches.
+    @ConfField(mutable = true, comment = "Minimum number of columns per scan branch for external-table analyze " +
+            "of a single unbounded Iceberg partition; 0 derives the width from statistic_collect_parallel.")
+    public static int connector_table_analyze_columns_per_branch = 0;
+
+    // Upper bound for pipeline_dop on a statistics query split into independent column scan branches. Split
+    // tasks get min(this, max(1, statistic_collect_parallel / branchCount)); single-scan tasks keep the
+    // configured parallelism. Values below 1 are treated as 1.
+    @ConfField(mutable = true, comment = "Maximum pipeline_dop for an external-table analyze query split into " +
+            "column scan branches; the effective value is min(this, max(1, statistic_collect_parallel / branches)).")
+    public static int connector_table_analyze_branch_pipeline_dop_limit = 4;
 
     /**
      * If set to true, Planner will try to select replica of tablet on same host as this Frontend.
