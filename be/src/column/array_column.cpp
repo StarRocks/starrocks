@@ -65,7 +65,7 @@ size_t ArrayColumn::byte_size(size_t from, size_t size) const {
 
 size_t ArrayColumn::byte_size(size_t idx) const {
     const auto offsets = _offsets->immutable_data();
-    return _elements->byte_size(offsets[idx], offsets[idx + 1]) + sizeof(offsets[idx]);
+    return _elements->byte_size(offsets[idx], offsets[idx + 1] - offsets[idx]) + sizeof(offsets[idx]);
 }
 
 void ArrayColumn::reserve(size_t n) {
