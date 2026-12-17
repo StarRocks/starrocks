@@ -81,9 +81,13 @@ import com.starrocks.qe.scheduler.slot.BaseSlotManager;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.service.ExecuteEnv;
+<<<<<<< HEAD
 import com.starrocks.sql.optimizer.statistics.CacheDictManager;
 import com.starrocks.sql.optimizer.statistics.CachedStatisticStorage;
 import com.starrocks.sql.optimizer.statistics.IDictManager;
+=======
+import com.starrocks.sql.optimizer.statistics.CachedStatisticStorage;
+>>>>>>> afd8d66 ([Enhancement] Expose statistics cache stats via metrics (if enabled) (#76044))
 import com.starrocks.staros.StarMgrServer;
 import com.starrocks.system.Backend;
 import com.starrocks.system.SystemInfoService;
@@ -100,6 +104,10 @@ import java.util.Set;
 import java.util.SortedMap;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+<<<<<<< HEAD
+=======
+import java.util.concurrent.atomic.AtomicLong;
+>>>>>>> afd8d66 ([Enhancement] Expose statistics cache stats via metrics (if enabled) (#76044))
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import javax.management.Attribute;
