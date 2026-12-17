@@ -103,6 +103,7 @@ set(BASE_TEST_FILES
     time/monotime_test.cpp
     time/timezone_utils_test.cpp
     time/tz_offset_cache_test.cpp
+    time/zone_key_test.cpp
     types/numeric_types_test.cpp
     utility/enum_set_test.cpp
     utility/integer_util_test.cpp
