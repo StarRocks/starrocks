@@ -51,6 +51,41 @@ public class ScanStatsCombinerTest {
     }
 
     @Test
+    public void testNewerNdvWinsBetweenAnalyzeAndVersion() {
+        ColumnStatistic fromAnalyze = ColumnStatistic.builder().setMinValue(0).setMaxValue(20).setNullsFraction(0.1)
+                .setDistinctValuesCount(15).setAverageRowSize(4).setHistogram(histogram()).build();
+        // the column statistics carry no NDV of their own (no bounds aggregated): the version NDV stands apart
+        Statistics puffinAt2000 = Statistics.buildFrom(metadata(10000, ColumnStatistic.unknown()))
+                .setVersionDistinctValues(Map.of(C1, new Statistics.VersionNdv(800, 2000))).build();
+
+        // computed after ANALYZE: it corrects ANALYZE's NDV, the distribution stays ANALYZE's
+        ColumnStatistic merged = ScanStatsCombiner.metadataWithAnalyzedDistribution(puffinAt2000,
+                analyzed(fromAnalyze), COLUMNS, Map.of(), Map.of(C1, 1000L)).getColumnStatistic(C1);
+        assertEquals(800, merged.getDistinctValuesCount(), 0.001);
+        assertEquals(0.1, merged.getNullsFraction(), 0.001);
+        assertEquals(0, merged.getMinValue(), 0.001);
+        assertEquals(20, merged.getMaxValue(), 0.001);
+        assertEquals(9000, merged.getHistogram().getTotalRows());
+
+        // ANALYZE collected later: ANALYZE's
+        assertEquals(15, ScanStatsCombiner.metadataWithAnalyzedDistribution(puffinAt2000, analyzed(fromAnalyze),
+                COLUMNS, Map.of(), Map.of(C1, 3000L)).getColumnStatistic(C1).getDistinctValuesCount(), 0.001);
+        // ANALYZE time not known: ANALYZE's
+        assertEquals(15, ScanStatsCombiner.metadataWithAnalyzedDistribution(puffinAt2000, analyzed(fromAnalyze),
+                COLUMNS, Map.of()).getColumnStatistic(C1).getDistinctValuesCount(), 0.001);
+        // no version NDV: ANALYZE's
+        assertEquals(15, ScanStatsCombiner.metadataWithAnalyzedDistribution(metadata(10000, ColumnStatistic.unknown()),
+                analyzed(fromAnalyze), COLUMNS, Map.of(), Map.of(C1, 1000L)).getColumnStatistic(C1)
+                .getDistinctValuesCount(), 0.001);
+
+        // an exact count of the rows scanned always wins, capped at those rows
+        Statistics exact = Statistics.buildFrom(metadata(300, ColumnStatistic.unknown()))
+                .setVersionDistinctValues(Map.of(C1, Statistics.VersionNdv.exact(800))).build();
+        assertEquals(300, ScanStatsCombiner.metadataWithAnalyzedDistribution(exact, analyzed(fromAnalyze),
+                COLUMNS, Map.of()).getColumnStatistic(C1).getDistinctValuesCount(), 0.001);
+    }
+
+    @Test
     public void testHistogramCountsFollowTheMetadataRowCount() {
         // the table grew 100x with the same distribution and value range
         ColumnStatistic fromAnalyze = ColumnStatistic.builder().setMinValue(0).setMaxValue(20).setNullsFraction(0)

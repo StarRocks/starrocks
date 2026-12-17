@@ -103,8 +103,10 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
                 ? "table metadata row count with the ANALYZE value distribution"
                 : "table metadata row count, partly kept partitions interpolated, with the ANALYZE value distribution");
         Map<String, Pair<Double, Double>> columnRanges = ranges.get();
+        // the ANALYZE times are read only when the metadata has NDVs of its own to weigh against ANALYZE's
         Statistics merged = ScanStatsCombiner.metadataWithAnalyzedDistribution(metadata, analyzed, request.columns(),
-                columnRanges == null ? Map.of() : columnRanges);
+                columnRanges == null ? Map.of() : columnRanges,
+                metadata.getVersionDistinctValues().isEmpty() ? Map.of() : sources.analyzedAtMillis(request));
         // Like other metadata statistics, the dump records them as planned: replay serves them back as they are.
         return new ScanStatsResult(merged, merged, false, decisions);
     }
