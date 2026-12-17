@@ -763,6 +763,8 @@ public final class MetricRepo {
 
         STARROCKS_METRIC_REGISTER.addMetric(SYNC_STATS_LOAD_BUDGET_EXHAUSTED_TOTAL);
 
+        STARROCKS_METRIC_REGISTER.addMetric(SYNC_STATS_LOAD_BUDGET_EXHAUSTED_TOTAL);
+
         // init system metrics
         initSystemMetrics();
 
