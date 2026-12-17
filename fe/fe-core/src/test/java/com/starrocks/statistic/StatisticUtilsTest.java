@@ -30,6 +30,7 @@ import com.starrocks.type.StructType;
 import com.starrocks.type.Type;
 import com.starrocks.type.VarbinaryType;
 import com.starrocks.type.VarcharType;
+import com.starrocks.type.VariantType;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Mock;
 import mockit.MockUp;
@@ -56,6 +57,13 @@ class StatisticUtilsTest extends PlanTestBase {
         }
         UtFrameUtils.addMockBackend(123);
         UtFrameUtils.addMockBackend(124);
+    }
+
+    @Test
+    public void testHistogramNeedsAGroupableColumn() {
+        // the most common values are grouped by the column
+        Assertions.assertTrue(StatisticUtils.isUnsupportedHistogramColumnType(VariantType.VARIANT));
+        Assertions.assertFalse(StatisticUtils.isUnsupportedHistogramColumnType(IntegerType.BIGINT));
     }
 
     @Test
@@ -326,6 +334,14 @@ class StatisticUtilsTest extends PlanTestBase {
 
         Assertions.assertThrows(SemanticException.class,
                 () -> StatisticUtils.getQueryStatisticsColumnType(table, "nonexistent"));
+    }
+
+    @Test
+    void testBooleanStatisticCastToVarchar() {
+        // the most common values of a histogram are cast to VARCHAR: "1" / "0"
+        Assertions.assertEquals(1D, StatisticUtils.convertStatisticsToDouble(BooleanType.BOOLEAN, "1").get());
+        Assertions.assertEquals(0D, StatisticUtils.convertStatisticsToDouble(BooleanType.BOOLEAN, "0").get());
+        Assertions.assertEquals(1D, StatisticUtils.convertStatisticsToDouble(BooleanType.BOOLEAN, "true").get());
     }
 
     @Test

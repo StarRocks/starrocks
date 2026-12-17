@@ -20,7 +20,6 @@ import com.starrocks.connector.statistics.PartitionAnalyzedRows;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
-import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 
 import java.util.ArrayList;
@@ -65,7 +64,7 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
             return fallback.estimate(request, sources, switches);
         }
         Statistics analyzed = sources.analyzed(request);
-        if (analyzed == null || analyzed.getColumnStatistics().values().stream().allMatch(ColumnStatistic::isUnknown)) {
+        if (AnalyzeScanStatsPolicy.lacksAnalyzeStatistics(analyzed)) {
             return fallback.estimate(request, sources, switches);
         }
         PartitionSourceRanges ranges = new PartitionSourceRanges(request, sources);
