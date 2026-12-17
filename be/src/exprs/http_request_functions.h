@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <map>
 #include <regex>
 #include <string>
 #include <vector>
@@ -69,6 +70,9 @@ Status validate_host_security(const std::string& url, const HttpRequestFunctionS
 // Validate HTTP method string (exposed for testing)
 // Returns StatusOr<bool> - OK with true if valid, error status if invalid
 StatusOr<bool> validate_http_method(const std::string& method);
+
+// Reject header names and values containing CR, LF or NUL (and ':' in names) to prevent header injection
+Status validate_http_headers(const std::map<std::string, std::string>& headers);
 
 // Internal helpers exposed for testing
 bool is_valid_utf8(const std::string& s);

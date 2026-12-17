@@ -22,6 +22,7 @@
 #include <map>
 #include <optional>
 #include <sstream>
+#include <string_view>
 
 #include "base/network/network_util.h"
 #include "column/column_helper.h"
@@ -205,6 +206,27 @@ static StatusOr<std::map<std::string, std::string>> parse_headers_json(const std
     }
 
     return headers;
+}
+
+// Helper function: Reject header names and values that would change the structure of the request.
+// Headers are written to the request as "name: value" lines, so a CR, LF or NUL in either part lets
+// the caller append arbitrary header lines (header injection). The value is not echoed in the error
+// message because it may hold a credential.
+Status validate_http_headers(const std::map<std::string, std::string>& headers) {
+    static constexpr std::string_view kForbidden("\r\n\0", 3);
+    for (const auto& [name, value] : headers) {
+        if (name.empty()) {
+            return Status::InvalidArgument("Invalid header: header name must not be empty");
+        }
+        if (name.find_first_of(kForbidden) != std::string::npos || name.find(':') != std::string::npos) {
+            return Status::InvalidArgument("Invalid header name: must not contain ':', CR, LF or NUL characters");
+        }
+        if (value.find_first_of(kForbidden) != std::string::npos) {
+            return Status::InvalidArgument(
+                    fmt::format("Invalid value for header '{}': must not contain CR, LF or NUL characters", name));
+        }
+    }
+    return Status::OK();
 }
 
 // Helper function: Check if string is valid JSON using simdjson
@@ -735,6 +757,11 @@ StatusOr<ColumnPtr> HttpRequestFunctions::http_request(FunctionContext* context,
             auto headers_result = parse_headers_json(headers_json);
             if (!headers_result.ok()) {
                 result.append(Slice(build_json_error_response("Invalid headers JSON format")));
+                continue;
+            }
+            Status header_status = validate_http_headers(headers_result.value());
+            if (!header_status.ok()) {
+                result.append(Slice(build_json_error_response(std::string(header_status.message()))));
                 continue;
             }
             config.headers = headers_result.value();
