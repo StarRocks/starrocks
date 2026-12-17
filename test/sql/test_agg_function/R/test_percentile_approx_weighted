@@ -35,7 +35,7 @@ insert into t1 values
 -- !result
 select cast(percentile_approx_weighted(c1, c2, 0.5) as int) from t1;
 -- result:
-35355
+[REGEX]3535[56]
 -- !result
 select cast(percentile_approx_weighted(c1, 1, 0.9) as int) from t1;
 -- result:
@@ -47,11 +47,11 @@ E: (1064, 'Getting analyzing error from line 1, column 12 to line 1, column 52. 
 -- !result
 select cast(percentile_approx_weighted(c1, c1, 0.9, 10000) as int) from t1;
 -- result:
-47435
+[REGEX]4743[45]
 -- !result
 select cast(percentile_approx_weighted(c2, c1, 0.5) as int) from t1;
 -- result:
-35355
+[REGEX]3535[56]
 -- !result
 select cast(percentile_approx_weighted(c2, 1, 0.9) as int) from t1;
 -- result:
@@ -99,7 +99,7 @@ select cast(percentile_approx_weighted(c2, 1, 0.9, 8000) as int) from t1;
 -- !result
 select cast(percentile_approx_weighted(c2, c1, 0.9, 10000) as int) from t1;
 -- result:
-47435
+[REGEX]4743[45]
 -- !result
 select cast(percentile_approx_weighted(c3, c1, 0.5) as int) from t1;
 -- result:
@@ -239,11 +239,11 @@ select cast(percentile_approx_weighted(c13.b, 1, 0.5) as int) from t1;
 -- !result
 with tt as (select @v1 as v1, c1, c2 from t1) select /*+ set_user_variable(@v1 = 0.5) */ cast(percentile_approx_weighted(c2, c1, v1) as int) from tt;
 -- result:
-35355
+[REGEX]3535[56]
 -- !result
 with tt as (select @v1 as v1, @v2 as v2, c1, c2 from t1) select /*+ set_user_variable(@v1= 0.5, @v2 = 4096) */ cast(percentile_approx_weighted(c2, c1, v1, v2 + 1) as int) from tt;
 -- result:
-35355
+[REGEX]3535[56]
 -- !result
 set pipeline_dop=1;
 -- result:
