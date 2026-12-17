@@ -47,10 +47,14 @@ public class AnalyzeScanStatsPolicy implements ScanStatsPolicy {
         Statistics analyzed = sources.analyzed(request);
         boolean usedAnalyze = false;
         Statistics table;
-        if (analyzed == null || analyzed.getColumnStatistics().values().stream().allMatch(ColumnStatistic::isUnknown)) {
+        if (lacksAnalyzeStatistics(analyzed)) {
             if (switches.metadataBlocked()) {
                 decisions.add("metadata statistics blocked: ANALYZE only");
-                table = analyzed;
+                // Their row count is unknown (NaN), and a NaN cost makes the optimizer keep a one-phase top-n below
+                // the gather, which loses the order a histogram query depends on.
+                table = analyzed == null || Double.isNaN(analyzed.getOutputRowCount())
+                        ? StatisticsUtils.buildDefaultStatistics(request.columns().keySet())
+                        : analyzed;
             } else if (switches.singleTableDefault()) {
                 decisions.add("single-table query: default statistics");
                 table = StatisticsUtils.buildDefaultStatistics(request.columns().keySet());
@@ -82,12 +86,21 @@ public class AnalyzeScanStatsPolicy implements ScanStatsPolicy {
             usedAnalyze = true;
             decisions.add("ANALYZE, widened to the version's partition ranges");
             Map<String, Pair<Double, Double>> widenTo = ranges.get();
-            table = widenTo == null ? analyzed
-                    : ScanStatsCombiner.widenColumnRanges(analyzed, request.columns(), widenTo);
+            // the histograms keep the counts of the rows their collection read: scale them to the ANALYZE row count
+            Statistics scaled = ScanStatsCombiner.withHistogramsScaledToRowCount(analyzed);
+            table = widenTo == null ? scaled
+                    : ScanStatsCombiner.widenColumnRanges(scaled, request.columns(), widenTo);
         }
         return new ScanStatsResult(table,
                 refineWithAnalyzedPartitionRows(request, sources, switches, table, ranges, decisions),
                 usedAnalyze, decisions);
+    }
+
+    // No ANALYZE statistics to plan with: none, every column unknown, or only histograms (UPDATE HISTOGRAM without a
+    // column ANALYZE), which carry no row count.
+    static boolean lacksAnalyzeStatistics(Statistics analyzed) {
+        return analyzed == null || Double.isNaN(analyzed.getOutputRowCount())
+                || analyzed.getColumnStatistics().values().stream().allMatch(ColumnStatistic::isUnknown);
     }
 
     // With ANALYZE statistics the row count and min / max are those of the whole table, so a predicate on a partition
