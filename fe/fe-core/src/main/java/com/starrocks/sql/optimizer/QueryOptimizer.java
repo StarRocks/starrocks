@@ -165,6 +165,7 @@ import static com.starrocks.sql.optimizer.operator.OpRuleBit.OP_MV_TRANSPARENT_R
 import static com.starrocks.sql.optimizer.operator.OpRuleBit.OP_MV_UNION_REWRITE;
 import static com.starrocks.sql.optimizer.operator.OpRuleBit.OP_PARTITION_PRUNED;
 import static com.starrocks.sql.optimizer.rule.RuleType.TF_MATERIALIZED_VIEW;
+
 /**
  * QueryOptimizer's entrance class
  */
@@ -208,16 +209,39 @@ public class QueryOptimizer extends Optimizer {
             prepare(logicOperatorTree);
 
             // prepare for mv rewrite
-            prepareMvRewrite(context.getConnectContext(), logicOperatorTree, context.getColumnRefFactory(),
-                    requiredColumns);
+            // Register related MVs before text matching; preparation needs both query representations.
+            OptExpression originalQueryPlan = logicOperatorTree;
+            MvRewritePreprocessor mvRewritePreprocessor = createMvRewritePreprocessor(context.getConnectContext(),
+                    originalQueryPlan, context.getColumnRefFactory(), requiredColumns);
+            if (mvRewritePreprocessor != null) {
+                var relatedMVs = mvRewritePreprocessor.registerRelatedMVs(originalQueryPlan);
+                mvRewritePreprocessor.prepareCandidates(originalQueryPlan, relatedMVs);
+            }
             try (Timer ignored = Tracers.watchScope("MVTextRewrite")) {
                 logicOperatorTree = new TextMatchBasedRewriteRule(context.getConnectContext(), context.getStatement(),
                         context.getMvTransformerContext()).transform(logicOperatorTree, context).get(0);
-                // NOTE: PruneColum rules will not care projection required columns, so separate project after text match based
-                // rewrite to avoid pruning columns
-                if (context.getQueryMaterializationContext().hasRewrittenSuccess()) {
-                    logicOperatorTree = new SeparateProjectRule().rewrite(logicOperatorTree, context.getTaskContext());
+            }
+            if (mvRewritePreprocessor != null) {
+                // prepare related mvs if needed and initialize mv rewrite strategy
+                mvRewritePreprocessor.prepareViewPlan(logicOperatorTree);
+                // TODO(stephen): enable agg push down when query exists related mvs.
+                if (context.getQueryMaterializationContext() != null &&
+                        context.getQueryMaterializationContext().getValidCandidateMVs().stream().anyMatch(
+                                MaterializationContext::hasMultiTables)) {
+                    context.getSessionVariable().setCboPushDownAggregateMode(-1);
+                    context.getSessionVariable().setSemiJoinDeduplicateMode(-1);
+                    context.getSessionVariable().setEnableInnerJoinToSemi(false);
                 }
+                // initialize mv rewrite strategy finally
+                mvRewriteStrategy = MvRewriteStrategy.prepareRewriteStrategy(context, context.getConnectContext(),
+                        originalQueryPlan);
+                OptimizerTraceUtil.logMVPrepare("MV rewrite strategy: {}", mvRewriteStrategy);
+            }
+            // Capture view fallbacks before project separation changes their output mappings.
+            // NOTE: PruneColum rules will not care projection required columns, so separate project after text match based
+            // rewrite to avoid pruning columns
+            if (context.getQueryMaterializationContext().hasRewrittenSuccess()) {
+                logicOperatorTree = new SeparateProjectRule().rewrite(logicOperatorTree, context.getTaskContext());
             }
 
             OptExpression result = optimizerOptions.isRuleBased() ?
@@ -352,13 +376,14 @@ public class QueryOptimizer extends Optimizer {
         }
     }
 
-    private void prepareMvRewrite(ConnectContext connectContext, OptExpression logicOperatorTree,
-                                  ColumnRefFactory columnRefFactory, ColumnRefSet requiredColumns) {
+    private MvRewritePreprocessor createMvRewritePreprocessor(ConnectContext connectContext,
+                                                              OptExpression logicOperatorTree,
+                                                              ColumnRefFactory columnRefFactory, ColumnRefSet requiredColumns) {
         SessionVariable sessionVariable = connectContext.getSessionVariable();
         // MV Rewrite will be used when cbo is enabled.
         if (context.getOptimizerOptions().isRuleBased() || sessionVariable.isDisableMaterializedViewRewrite() ||
                 !sessionVariable.isEnableMaterializedViewRewrite()) {
-            return;
+            return null;
         }
         // A materialized view holds the base table's state as of its last refresh, so it cannot answer a read
         // pinned to an explicit snapshot, tag or branch: the targeted snapshot is not the one materialized, and
@@ -368,31 +393,16 @@ public class QueryOptimizer extends Optimizer {
         if (MvUtils.containsTimeTravelScan(logicOperatorTree)) {
             OptimizerTraceUtil.logMVPrepare(connectContext,
                     "Skip mv rewrite because the query reads a table at an explicit time-travel version");
-            return;
+            return null;
         }
         // MV rewrite would change the plan of an ANN search (approx_* vector function): the search needs the scanned
         // table's vector index, which a union with an MV, or an MV without that index, does not offer.
         if (MvUtils.containsApproxVectorFunction(logicOperatorTree)) {
             OptimizerTraceUtil.logMVPrepare(connectContext,
                     "Skip mv rewrite because the query runs an ANN search (approx_* vector function)");
-            return;
+            return null;
         }
-        // prepare related mvs if needed and initialize mv rewrite strategy
-        new MvRewritePreprocessor(connectContext, columnRefFactory, context, requiredColumns)
-                .prepare(logicOperatorTree);
-
-        // initialize mv rewrite strategy finally
-        mvRewriteStrategy = MvRewriteStrategy.prepareRewriteStrategy(context, connectContext, logicOperatorTree);
-        OptimizerTraceUtil.logMVPrepare("MV rewrite strategy: {}", mvRewriteStrategy);
-
-        // TODO(stephen): enable agg push down when query exists related mvs.
-        if (context.getQueryMaterializationContext() != null &&
-                context.getQueryMaterializationContext().getValidCandidateMVs().stream().anyMatch(
-                        MaterializationContext::hasMultiTables)) {
-            context.getSessionVariable().setCboPushDownAggregateMode(-1);
-            context.getSessionVariable().setSemiJoinDeduplicateMode(-1);
-            context.getSessionVariable().setEnableInnerJoinToSemi(false);
-        }
+        return new MvRewritePreprocessor(connectContext, columnRefFactory, context, requiredColumns);
     }
 
     private void rewriteDistinctInnerJoinToDistinctSemi(TaskScheduler scheduler, OptExpression tree,
@@ -473,7 +483,9 @@ public class QueryOptimizer extends Optimizer {
         context.getQueryMaterializationContext().setCurrentRewriteStage(MvRewriteStrategy.MVRewriteStage.PHASE2);
 
         // do rule based mv rewrite if needed
-        if (context.getQueryMaterializationContext().isNeedsFurtherMVRewrite()) {
+        // A text rewrite can leave named views that still benefit from the first view-based rewrite.
+        boolean needsViewRewrite = mvRewriteStrategy.enableViewBasedRewrite && !mvRewriteStrategy.mvStrategy.isMultiStages();
+        if (context.getQueryMaterializationContext().isNeedsFurtherMVRewrite() || needsViewRewrite) {
             doRuleBasedMaterializedViewRewrite(tree, rootTaskContext);
         }
 
@@ -868,15 +880,18 @@ public class QueryOptimizer extends Optimizer {
             List<LogicalViewScanOperator> origQueryViewScanOperators =
                     queryMaterializationContext.getQueryViewScanOps();
             if (leftViewScanOperators.size() < origQueryViewScanOperators.size()) {
-                // replace original tree plan
-                tree.setChild(0, treeWithView.inputAt(0));
-                deriveLogicalProperty(tree);
-
+                OptExpression rewrittenPlan = treeWithView.inputAt(0);
+                // Expand unresolved views before replacing the current plan, preserving it if fallback fails.
                 // if there are view scan operator left, we should replace it back to original plans
-                isRewrittenSuccess = leftViewScanOperators.isEmpty();
-                if (!isRewrittenSuccess) {
-                    MvUtils.replaceLogicalViewScanOperator(tree);
+                if (!leftViewScanOperators.isEmpty()) {
+                    rewrittenPlan = MvUtils.replaceLogicalViewScanOperator(rewrittenPlan);
                 }
+                Preconditions.checkNotNull(rewrittenPlan, "Cannot expand remaining view scans");
+                deriveLogicalProperty(rewrittenPlan);
+                // replace original tree plan
+                tree.setChild(0, rewrittenPlan);
+                deriveLogicalProperty(tree);
+                isRewrittenSuccess = leftViewScanOperators.isEmpty();
             }
             OptimizerTraceUtil.logMVRewriteRule("VIEW_BASED_MV_REWRITE", "original view scans size: {}, " +
                     "left view scans size: {}", origQueryViewScanOperators.size(), leftViewScanOperators.size());

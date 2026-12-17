@@ -53,6 +53,7 @@ import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalProjectOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalTopNOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalViewScanOperator;
 import com.starrocks.sql.optimizer.operator.pattern.Pattern;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
@@ -295,6 +296,7 @@ public class TextMatchBasedRewriteRule extends Rule {
                 OptExpression rewritten = doTextMatchBasedRewrite(context, mvPlanContext, mvPlan,
                         mvScanOutputColumns, mvCompensatePlan, input);
                 if (rewritten != null) {
+                    attachViewMetadata(input, rewritten);
                     IMaterializedViewMetricsEntity mvEntity =
                             MaterializedViewMetricsRegistry.getInstance().getMetricsEntity(mv.getMvId());
                     mvEntity.increaseQueryTextBasedMatchedCount(1L);
@@ -308,6 +310,16 @@ public class TextMatchBasedRewriteRule extends Rule {
             return null;
         }
         return null;
+    }
+
+    private void attachViewMetadata(OptExpression input, OptExpression rewritten) {
+        // Keep the named view available for structural rewrite. Its fallback is captured after text matching,
+        // so a partial view rewrite retains this substitution in usages that it cannot rewrite.
+        if (input.getOp().getEquivalentOp() instanceof LogicalViewScanOperator) {
+            LogicalViewScanOperator viewScan = input.getOp().getEquivalentOp().cast();
+            rewritten.getOp().setEquivalentOp(new LogicalViewScanOperator.Builder()
+                    .withOperator(viewScan).build());
+        }
     }
 
     public Pair<Boolean, String> isValidForTextBasedRewrite(OptimizerContext context,
