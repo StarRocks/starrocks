@@ -724,6 +724,16 @@ fi
 if [ ${FE_MODULES}x != ""x ]; then
     echo "Build Frontend Modules: $FE_MODULES"
     cd ${STARROCKS_HOME}/fe
+    # TEMPORARY, for testing only: install the vendored StarOS artifacts into the local maven repository.
+    STAROS_VENDOR_DIR=${STARROCKS_HOME}/fe/staros-vendor
+    STAROS_VENDOR_VERSION=4.3-rc4-cndecomm
+    ${MVN_CMD} install:install-file -Dfile=${STAROS_VENDOR_DIR}/staros-${STAROS_VENDOR_VERSION}.pom \
+        -DpomFile=${STAROS_VENDOR_DIR}/staros-${STAROS_VENDOR_VERSION}.pom -Dpackaging=pom
+    for staros_artifact in starcommon starclient starmanager; do
+        ${MVN_CMD} install:install-file -Dfile=${STAROS_VENDOR_DIR}/${staros_artifact}-${STAROS_VENDOR_VERSION}.jar \
+            -DpomFile=${STAROS_VENDOR_DIR}/${staros_artifact}-${STAROS_VENDOR_VERSION}.pom
+    done
+    cd ${STARROCKS_HOME}/fe
     if [ ${CLEAN} -eq 1 ]; then
         ${MVN_CMD} clean
     fi
