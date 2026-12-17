@@ -1206,12 +1206,8 @@ public class AnalyzeStmtTest {
         new MockUp<StmtExecutor>() {
             @Mock
             private void executeAnalyze(AnalyzeStmt analyzeStmt, AnalyzeStatus analyzeStatus,
-<<<<<<< HEAD
-                                        Database db, Table table) throws InterruptedException {
-=======
                                         Database db, Table table, long warehouseId, String warehouseName,
                                         int statisticCollectParallelism) throws InterruptedException {
->>>>>>> 3f6c2a70cb4... [BugFix][RB-2283] Split external ANALYZE columns into parallel scan branches (#74263)
                 Thread.sleep(100000);
             }
         };

@@ -2464,12 +2464,8 @@ public class StmtExecutor {
         int queryTimeout = context.getSessionVariable().getQueryTimeoutS();
         int insertTimeout = context.getSessionVariable().getInsertTimeoutS();
         try {
-<<<<<<< HEAD
-            Runnable originalTask = () -> executeAnalyze(analyzeStmt, analyzeStatus, db, table);
-=======
             Runnable originalTask = () -> executeAnalyze(analyzeStmt, analyzeStatus, db, table,
                     currentWarehouseId, currentWarehouseName, statisticCollectParallelism);
->>>>>>> 3f6c2a70cb4... [BugFix][RB-2283] Split external ANALYZE columns into parallel scan branches (#74263)
             CancelableAnalyzeTask cancelableTask = new CancelableAnalyzeTask(originalTask, analyzeStatus);
             GlobalStateMgr.getCurrentState().getAnalyzeMgr().getAnalyzeTaskThreadPool().execute(cancelableTask);
 
@@ -2532,15 +2528,10 @@ public class StmtExecutor {
                 planNodeIds, context.getSessionVariable().getColorExplainOutput()));
     }
 
-<<<<<<< HEAD
-    protected void executeAnalyze(AnalyzeStmt analyzeStmt, AnalyzeStatus analyzeStatus, Database db, Table table) {
-        ConnectContext statsConnectCtx = StatisticUtils.buildConnectContext();
-=======
     protected void executeAnalyze(AnalyzeStmt analyzeStmt, AnalyzeStatus analyzeStatus, Database db,
                                 Table table, long warehouseId, String warehouseName,
                                 int statisticCollectParallelism) {
         ConnectContext statsConnectCtx = StatisticUtils.buildConnectContextWithWarehouse(warehouseId);
->>>>>>> 3f6c2a70cb4... [BugFix][RB-2283] Split external ANALYZE columns into parallel scan branches (#74263)
         if (table.isTemporaryTable()) {
             statsConnectCtx.setSessionId(context.getSessionId());
         }
