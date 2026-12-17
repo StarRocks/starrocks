@@ -226,7 +226,7 @@ public class FunctionCallExpr extends Expr {
         if (fnParams.isStar()) {
             sb.append("*");
         }
-        if (fnParams.isDistinct()) {
+        if (shouldPrintDistinct()) {
             sb.append("DISTINCT ");
         }
         sb.append(Joiner.on(", ").join(firstNChildrenToSql(children.size() - fnParams.getOrderByElemNum())));
@@ -247,7 +247,7 @@ public class FunctionCallExpr extends Expr {
         if (fnParams.isStar()) {
             sb.append("*");
         }
-        if (fnParams.isDistinct()) {
+        if (shouldPrintDistinct()) {
             sb.append("distinct ");
         }
         if (fnParams.getOrderByElements() == null) {
@@ -333,6 +333,14 @@ public class FunctionCallExpr extends Expr {
 
     public void setMergeAggFnHasNullableChild(boolean value) {
         this.mergeAggFnHasNullableChild = value;
+    }
+
+    /**
+     * SQL and EXPLAIN must retain DISTINCT after execution lowering moves it to the backend function flag.
+     * Keep this separate from isDistinct(), which describes the logical requirement used by the optimizer.
+     */
+    public boolean shouldPrintDistinct() {
+        return isDistinct() || (fn instanceof AggregateFunction aggregateFunction && aggregateFunction.isDistinct());
     }
 
     public boolean hasNullableChild() {

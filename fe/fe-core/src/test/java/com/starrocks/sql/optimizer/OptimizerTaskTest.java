@@ -99,19 +99,10 @@ public class OptimizerTaskTest {
         ctx.getSessionVariable().setJoinImplementationMode("auto");
         ctx.getSessionVariable().setCboPushDownAggregateMode(-1);
         ctx.setDumpInfo(new MockDumpInfo());
-        call = new CallOperator(FunctionSet.SUM, Type.BIGINT, Lists.newArrayList(ConstantOperator.createBigint(1)));
-        new Expectations(call) {
-            {
-                call.getUsedColumns();
-                result = new ColumnRefSet();
-                minTimes = 0;
-
-                call.getFunction();
-                minTimes = 0;
-                result = AggregateFunction.createBuiltin(FunctionSet.SUM,
-                        Lists.<Type>newArrayList(Type.INT), Type.BIGINT, Type.BIGINT, false, true, false);
-            }
-        };
+        call = new CallOperator(FunctionSet.SUM, Type.BIGINT,
+                Lists.newArrayList(ConstantOperator.createBigint(1)),
+                AggregateFunction.createBuiltin(FunctionSet.SUM, List.of(Type.BIGINT), Type.BIGINT,
+                        Type.BIGINT, false, true, false));
 
         columnRefFactory = new ColumnRefFactory();
         column1 = columnRefFactory.create("t1", ScalarType.INT, true);
@@ -859,16 +850,11 @@ public class OptimizerTaskTest {
             }
         };
 
-        CallOperator call =
-                new CallOperator(FunctionSet.SUM, Type.BIGINT, Lists.newArrayList(ConstantOperator.createBigint(1)));
-        new Expectations(call) {
-            {
-                call.getFunction();
-                minTimes = 0;
-                result = AggregateFunction.createBuiltin(FunctionSet.SUM,
-                        Lists.<Type>newArrayList(Type.INT), Type.BIGINT, Type.BIGINT, false, true, false);
-            }
-        };
+        // Splitting clones the call, so its resolved function must be part of the actual fixture.
+        CallOperator call = new CallOperator(FunctionSet.SUM, Type.BIGINT,
+                Lists.newArrayList(ConstantOperator.createBigint(1)),
+                AggregateFunction.createBuiltin(FunctionSet.SUM, List.of(Type.BIGINT), Type.BIGINT,
+                        Type.BIGINT, false, true, false));
 
         Map<ColumnRefOperator, ScalarOperator> projectColumnMap = Maps.newHashMap();
         projectColumnMap.put(column2, column2);
