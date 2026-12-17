@@ -134,6 +134,10 @@ PARTITION (par_col1=<value> [, par_col2=<value>...])
 
 对于 Parquet 数据文件，Iceberg 表属性 `write.parquet.page-version` 支持 `v1` 或 `v2`（不区分大小写）。未设置时，StarRocks 写入 DataPage V1。无效值会导致写入失败。如果数据文件的列中包含 BOOLEAN 类型（包括嵌套在数组、映射或结构中的 BOOLEAN），DataPage V2 写入会被拒绝，因为 StarRocks 读取器目前无法解码其 RLE 编码的值。此属性不用于配置位置删除文件。Parquet 数据页版本与 Iceberg 表格式版本不同。
 
+### Parquet 数据页行数限制
+
+对于 Parquet 数据文件，Iceberg 表属性 `write.parquet.page-row-limit` 接受正整数。数据页会在达到该行数或 `write.parquet.page-size-bytes` 时关闭，以先到者为准。无效值会导致写入失败。未设置时，StarRocks 使用写入器默认值 20,000 行。此属性不用于配置位置删除文件。
+
 ## DELETE
 
 您可以使用 DELETE 语句根据指定条件从 Iceberg 表中删除数据。此功能在 StarRocks v4.1 及更高版本中受支持。`WITH` 子句、`USING` 子句和 `FOR VERSION AS OF` 自 v4.2 起支持。必须指定 WHERE 子句，且不支持 PARTITION 子句。
