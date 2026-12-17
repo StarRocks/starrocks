@@ -130,6 +130,13 @@ PROPERTIES (
 
 您的 LDAP 服务的管理员 DN。
 
+##### `ldap_auth`
+
+可选。连接 LDAP 服务时使用的认证方式。取值：
+
+- `simple`（默认）：使用 `ldap_bind_root_dn` 和 `ldap_bind_root_pwd` 进行简单认证，此模式下必须配置 `ldap_bind_root_pwd`。
+- `none`：匿名绑定，不发送密码，无需配置 `ldap_bind_root_pwd`。
+
 ##### `ldap_bind_root_pwd`
 
 您的 LDAP 服务的管理员密码。
