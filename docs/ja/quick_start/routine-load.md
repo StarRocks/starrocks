@@ -1,103 +1,104 @@
 ---
-sidebar_position: 60
-description: Kafka ルーチン ロード with 共有データ storage
 displayed_sidebar: docs
+sidebar_position: 60
+toc_max_heading_level: 2
+description: "Routine Load を使用して共有データストレージで StarRocks に Kafka からストリーミングデータをロードするためのクイックスタートガイド。"
 products: [oss]
 ---
 
-# Kafka routine load StarRocks using shared-data storage
+# Kafka routine load StarRocks（共有データストレージを使用）
 
 import Clients from '../_assets/quick-start/_clientsCompose.mdx'
 import SQL from '../_assets/quick-start/_SQL.mdx'
 import AIStorLicense from '../_assets/commonMarkdown/aistor_license.mdx'
 
-## About Routine Load
+## Routine Load について {/* #about-routine-load */}
 
-Routine Load は、Apache Kafka またはこのラボでは Redpanda を使用して、データを継続的に StarRocks にストリームする方法です。データは Kafka トピックにストリームされ、Routine Load ジョブがそのデータを StarRocks に取り込みます。Routine Load の詳細はラボの最後に提供されています。
+routine load は Apache Kafka（このラボでは Redpanda）を使用して、StarRocks にデータを継続的にストリーミングする方法です。データは Kafka トピックにストリーミングされ、Routine Load ジョブがそのデータを消費して StarRocks に取り込みます。Routine Load の詳細については、このラボの最後に記載しています。
 
-## About shared-data
+## 共有データについて {/* #about-shared-data */}
 
-ストレージとコンピュートを分離するシステムでは、データは Amazon S3、Google Cloud Storage、Azure Blob Storage、MinIO などの S3 互換ストレージといった低コストで信頼性の高いリモートストレージシステムに保存されます。ホットデータはローカルにキャッシュされ、キャッシュがヒットすると、クエリパフォーマンスはストレージとコンピュートが結合されたアーキテクチャと同等になります。コンピュートノード (CN) は数秒でオンデマンドで追加または削除できます。このアーキテクチャはストレージコストを削減し、より良いリソース分離を保証し、弾力性とスケーラビリティを提供します。
+ストレージとコンピュートを分離したシステムでは、データは Amazon S3、Google Cloud Storage、Azure Blob Storage、MinIO のような他の S3 互換ストレージなど、低コストで信頼性の高いリモートストレージシステムに保存されます。ホットデータはローカルにキャッシュされ、キャッシュがヒットした場合、クエリパフォーマンスはストレージとコンピュートが結合されたアーキテクチャに匹敵します。コンピュートノード（CN）は、必要に応じて数秒で追加または削除できます。このアーキテクチャにより、ストレージコストが削減され、より優れたリソース分離が保証され、弾力性とスケーラビリティが提供されます。
 
-このチュートリアルでは以下をカバーします：
+このチュートリアルでは以下を取り上げます：
 
-- Docker Compose を使用して StarRocks、Redpanda、MinIO を実行する
-- MinIO を StarRocks のストレージレイヤーとして使用する
-- StarRocks を共有データ用に設定する
+- Docker Compose で StarRocks、Redpanda、MinIO を実行する
+- MinIO を StarRocks のストレージ層として使用する
+- 共有データ用に StarRocks を設定する
 - Redpanda からデータを消費する Routine Load ジョブを追加する
 
 使用されるデータは合成データです。
 
-このドキュメントには多くの情報が含まれており、最初にステップバイステップの内容が提示され、技術的な詳細は最後に示されています。これは以下の目的を順に果たすためです：
+このドキュメントには多くの情報が含まれており、最初はステップバイステップの内容、最後に技術的な詳細が提示されています。これは、以下の目的をこの順序で満たすために行われています：
 
 1. Routine Load を設定する。
 2. 読者が共有データデプロイメントでデータをロードし、そのデータを分析できるようにする。
-3. 共有データデプロイメントの設定詳細を提供する。
+3. 共有データデプロイメントの設定の詳細を提供する。
 
----
+***
 
-## Prerequisites
+## 前提条件 {/* #prerequisites */}
 
-### Docker
+### Docker {/* #docker */}
 
 - [Docker](https://docs.docker.com/engine/install/)
 - Docker に割り当てられた 4 GB の RAM
-- Docker に割り当てられた 20 GB の空きディスクスペース
+- Docker に割り当てられた 20 GB の空きディスク容量
 
-### SQL client
+### SQL クライアント {/* #sql-client */}
 
-Docker 環境で提供される SQL クライアントを使用するか、システム上のクライアントを使用できます。多くの MySQL 互換クライアントが動作し、このガイドでは DBeaver と MySQL Workbench の設定をカバーしています。
+Docker 環境で提供されている SQL クライアントを使用するか、お使いのシステム上のものを使用できます。多くの MySQL 互換クライアントが動作し、このガイドでは DBeaver と MySQL Workbench の設定について説明します。
 
-### curl
+### curl {/* #curl */}
 
-`curl` は Compose ファイルとデータを生成するスクリプトをダウンロードするために使用されます。OS のプロンプトで `curl` または `curl.exe` を実行してインストールされているか確認してください。curl がインストールされていない場合は、[こちらから curl を取得してください](https://curl.se/).
+`curl` は Compose ファイルとデータ生成用のスクリプトをダウンロードするために使用されます。OS のプロンプトで `curl` または `curl.exe` を実行して、インストールされているかどうかを確認してください。curl がインストールされていない場合は、[こちらから curl を入手してください](https://curl.se/)。
 
-### MinIO AIStor ライセンス
+### MinIO AIStor ライセンス {/* #minio-aistor-license */}
 
-このガイドでは、オブジェクトストレージとして MinIO AIStor を使用します。MinIO AIStor にはライセンスが必要です。Free Tier ライセンスで十分です。ライセンスの取得手順は、このガイドの後半で説明します。
+このガイドではオブジェクトストレージに MinIO AIStor を使用しており、ライセンスが必要です。無料ティアのライセンスで十分です。ライセンスの取得方法については、このガイドの後半で説明します。
 
-### Python
+### Python {/* #python */}
 
-Python 3 と Apache Kafka 用の Python クライアント `kafka-python` が必要です。
+Python 3 および Apache Kafka 用の Python クライアントである `kafka-python` が必要です。
 
 - [Python](https://www.python.org/)
 - [`kafka-python`](https://pypi.org/project/kafka-python/)
 
----
+***
 
-## Terminology
+## 用語 {/* #terminology */}
 
-### FE
+### FE {/* #fe */}
 
-フロントエンドノードは、メタデータ管理、クライアント接続管理、クエリプランニング、クエリスケジューリングを担当します。各 FE はメモリ内にメタデータの完全なコピーを保存および維持し、FEs 間での無差別なサービスを保証します。
+フロントエンドノードは、メタデータ管理、クライアント接続管理、クエリプランニング、およびクエリスケジューリングを担当します。各 FE はメモリ内にメタデータの完全なコピーを保存・維持しており、これにより FE 間での無差別なサービス提供が保証されます。
 
-### CN
+### CN {/* #cn */}
 
-コンピュートノードは、共有データデプロイメントにおけるクエリプランの実行を担当します。
+コンピュートノードは、共有データデプロイメントにおいてクエリプランを実行する役割を担います。
 
-### BE
+### BE {/* #be */}
 
-バックエンドノードは、共有なしデプロイメントにおけるデータストレージとクエリプランの実行の両方を担当します。
+バックエンドノードは、共有なしデプロイメントにおいてデータストレージとクエリプランの実行の両方を担当します。
 
 :::note
-このガイドでは BEs を使用しませんが、BEs と CNs の違いを理解するためにこの情報を含めています。
+このガイドでは BE を使用しませんが、BE と CN の違いを理解していただくためにこの情報を記載しています。
 :::
 
----
+***
 
-## Launch StarRocks
+## StarRocks を起動する {/* #launch-starrocks */}
 
-Object Storage を使用して shared-data で StarRocks を実行するには、以下が必要です：
+オブジェクトストレージを使用して共有データで StarRocks を実行するには、以下が必要です：
 
-- フロントエンドエンジン (FE)
-- コンピュートノード (CN)
-- Object Storage
+- フロントエンドエンジン（FE）
+- コンピュートノード（CN）
+- オブジェクトストレージ
 
-このガイドでは、S3 互換の Object Storage である MinIO AIStor を使用します。MinIO AIStor にはライセンスが必要です。
+このガイドでは、S3 互換のオブジェクトストレージである MinIO AIStor を使用します。MinIO AIStor にはライセンスが必要です。
 
-### Download the lab files
+### ラボファイルをダウンロードする {/* #download-the-lab-files */}
 
-#### `docker-compose.yml`
+#### `docker-compose.yml` {/* #docker-composeyml */}
 
 ```bash
 mkdir routineload
@@ -105,27 +106,27 @@ cd routineload
 curl -O https://raw.githubusercontent.com/StarRocks/demo/master/documentation-samples/routine-load-shared-data/docker-compose.yml
 ```
 
-#### `gen.py`
+#### `gen.py` {/* #genpy */}
 
-`gen.py` は、Apache Kafka 用の Python クライアントを使用してデータを Kafka トピックに公開（生成）するスクリプトです。このスクリプトは Redpanda コンテナのアドレスとポートで書かれています。
+`gen.py` は、Apache Kafka 用の Python クライアントを使用して Kafka トピックにデータをパブリッシュ（プロデュース）するスクリプトです。このスクリプトには Redpanda コンテナのアドレスとポートが記述されています。
 
 ```bash
 curl -O https://raw.githubusercontent.com/StarRocks/demo/master/documentation-samples/routine-load-shared-data/gen.py
 ```
 
-### MinIO AIStor ライセンスの取得
+### MinIO AIStor のライセンスを取得する {/* #acquire-a-minio-aistor-license */}
 
 <AIStorLicense />
 
-## Start StarRocks, MinIO, and Redpanda
+## StarRocks、MinIO、Redpanda を起動する {/* #start-starrocks-minio-and-redpanda */}
 
 ```bash
 docker compose up --detach --wait --wait-timeout 120
 ```
 
-サービスの進行状況を確認します。コンテナが正常になるまで 30 秒以上かかる場合があります。`routineload-minio_mc-1` コンテナは健康状態のインジケータを表示せず、StarRocks が使用するアクセスキーで MinIO を設定し終えると終了します。`routineload-minio_mc-1` が `0` コードで終了し、他のサービスが `Healthy` になるのを待ちます。
+サービスの進行状況を確認します。コンテナが healthy になるまで 30 秒以上かかる場合があります。`routineload-minio_mc-1` コンテナにはヘルスインジケーターが表示されず、StarRocks が使用する MinIO のアクセスキーの設定が完了すると終了します。`routineload-minio_mc-1` が `0` コードで終了し、残りのサービスが `Healthy` になるまで待ちます。
 
-サービスが正常になるまで `docker compose ps` を実行します：
+サービスが healthy になるまで `docker compose ps` を実行します：
 
 ```bash
 docker compose ps
@@ -144,67 +145,67 @@ WARN[0000] /Users/droscign/routineload/docker-compose.yml: `version` is obsolete
 container routineload-minio_mc-1 exited (0)
 ```
 
----
+***
 
-## Examine MinIO credentials
+## MinIO の認証情報を確認する {/* #examine-minio-credentials */}
 
-StarRocks で Object Storage として MinIO を使用するには、StarRocks に MinIO のアクセスキーが必要です。アクセスキーは Docker サービスの起動時に生成されました。StarRocks が MinIO に接続する方法をよりよく理解するために、キーが存在することを確認してください。
+StarRocks で MinIO をオブジェクトストレージとして使用するには、StarRocks に MinIO のアクセスキーが必要です。このアクセスキーは、Docker サービスの起動時に生成されました。StarRocks が MinIO に接続する仕組みをよりよく理解するために、このキーが存在することを確認してください。
 
-### Open the MinIO web UI
+### MinIO の Web UI を開く {/* #open-the-minio-web-ui */}
 
-http://localhost:9001/console/identity にアクセスします。ユーザー名とパスワードは Docker compose ファイルに指定されており、`miniouser` と `miniopassword` です。1 つのアクセスキーがあることが確認できます。キーは `AAAAAAAAAAAAAAAAAAAA` で、MinIO コンソールではシークレットは表示されませんが、Docker compose ファイルには `BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB` と記載されています。
+http://localhost:9001/console/identity にアクセスします。ユーザー名とパスワードは Docker の compose ファイルに指定されており、それぞれ `miniouser` と `miniopassword` です。アクセスキーが 1 つ存在することが確認できるはずです。キーは `AAAAAAAAAAAAAAAAAAAA` です。MinIO Console ではシークレットを確認できませんが、Docker の compose ファイルに記載されており、`BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB` です：
 
-![View the MinIO access key](../_assets/quick-start/MinIO-view-key.png)
+![MinIO アクセスキーを表示する](../_assets/quick-start/MinIO-view-key.png)
 
----
+***
 
-### Create a bucket for your data
+### データ用のバケットを作成する {/* #create-a-bucket-for-your-data */}
 
-StarRocks でストレージボリュームを作成する際に、データの `LOCATION` を指定します：
+StarRocks でストレージボリュームを作成する際には、データ用に `LOCATION` を指定します：
 
 ```sh
     LOCATIONS = ("s3://my-starrocks-bucket/")
 ```
 
-[http://localhost:9001/console/buckets](http://localhost:9001/console/buckets) を開き、ストレージボリューム用のバケットを追加します。バケット名は `my-starrocks-bucket` にします。3 つのリストされたオプションのデフォルトを受け入れます。
+開く [http://localhost:9001/console/buckets](http://localhost:9001/console/buckets) し、ストレージボリューム用のバケットを追加します。バケットの名前を `my-starrocks-bucket` にします。リストされている 3 つのオプションはデフォルトのまま受け入れます。
 
----
+***
 
-## SQL Clients
+## SQL クライアント {/* #sql-clients */}
 
 <Clients />
 
----
+***
 
-## StarRocks configuration for shared-data
+## shared-data 向けの StarRocks 設定 {/* #starrocks-configuration-for-shared-data */}
 
-この時点で StarRocks が実行されており、MinIO も実行されています。MinIO アクセスキーは StarRocks と MinIO を接続するために使用されます。
+ここまでで StarRocks と MinIO が実行中になっています。MinIO のアクセスキーは、StarRocks と MinIO を接続するために使用されます。
 
-これは StarRocks デプロイメントが共有データを使用することを指定する `FE` 設定の一部です。これは Docker Compose がデプロイメントを作成したときにファイル `fe.conf` に追加されました。
+これは、StarRocks のデプロイメントが shared data を使用することを指定する `FE` 設定の一部です。これは、Docker Compose がデプロイメントを作成した際にファイル `fe.conf` に追加されました。
 
 ```sh
-# enable the shared data run mode
+# 共有データ実行モードを有効にする
 run_mode = shared_data
 cloud_native_storage_type = S3
 ```
 
 :::info
-これらの設定を確認するには、`quickstart` ディレクトリからこのコマンドを実行し、ファイルの最後を確認してください：
+これらの設定は、`quickstart` ディレクトリから次のコマンドを実行し、ファイルの末尾を確認することで検証できます：
 :::
 
 ```sh
 docker compose exec starrocks-fe \
   cat /opt/starrocks/fe/conf/fe.conf
 ```
+
 :::
 
-### Connect to StarRocks with a SQL client
+### SQL クライアントで StarRocks に接続する {/* #connect-to-starrocks-with-a-sql-client */}
 
 :::tip
-
 `docker-compose.yml` ファイルを含むディレクトリからこのコマンドを実行します。
 
-mysql CLI 以外のクライアントを使用している場合は、今すぐ開いてください。
+mysql CLI 以外のクライアントを使用している場合は、今すぐそれを開いてください。
 :::
 
 ```sql
@@ -212,24 +213,23 @@ docker compose exec starrocks-fe \
 mysql -P9030 -h127.0.0.1 -uroot --prompt="StarRocks > "
 ```
 
-#### Examine the storage volumes
-
+#### ストレージボリュームを確認する {/* #examine-the-storage-volumes */}
 
 ```sql
 SHOW STORAGE VOLUMES;
 ```
 
 :::tip
-ストレージボリュームは存在しないはずです。次に作成します。
+ストレージボリュームはまだ存在しないはずです。次に作成します。
 :::
 
 ```sh
 Empty set (0.04 sec)
 ```
 
-#### Create a shared-data storage volume
+#### shared-data ストレージボリュームを作成する {/* #create-a-shared-data-storage-volume */}
 
-以前に MinIO に `my-starrocks-volume` という名前のバケットを作成し、MinIO に `AAAAAAAAAAAAAAAAAAAA` というアクセスキーがあることを確認しました。次の SQL は、アクセスキーとシークレットを使用して MionIO バケットにストレージボリュームを作成します。
+以前、MinIO に `my-starrocks-volume` という名前のバケットを作成し、MinIO に `AAAAAAAAAAAAAAAAAAAA` という名前のアクセスキーがあることを確認しました。次の SQL は、そのアクセスキーとシークレットを使用して MinIO バケットにストレージボリュームを作成します。
 
 ```sql
 CREATE STORAGE VOLUME s3_volume
@@ -246,7 +246,7 @@ CREATE STORAGE VOLUME s3_volume
      );
 ```
 
-今度はストレージボリュームがリストされているはずです。以前は空のセットでした：
+これで、ストレージボリュームが一覧表示されるはずです。以前は空のセットでした：
 
 ```
 SHOW STORAGE VOLUMES;
@@ -261,16 +261,16 @@ SHOW STORAGE VOLUMES;
 1 row in set (0.02 sec)
 ```
 
-ストレージボリュームの詳細を表示し、これがまだデフォルトボリュームではないこと、およびバケットを使用するように設定されていることを確認します：
+ストレージボリュームの詳細を表示し、これがまだデフォルトのボリュームではないこと、またバケットを使用するよう設定されていることを確認します：
 
 ```
 DESC STORAGE VOLUME s3_volume\G
 ```
 
 :::tip
-このドキュメントの一部の SQL および StarRocks ドキュメントの多くの他のドキュメントは、セミコロンの代わりに `\G` で終わります。`\G` は mysql CLI にクエリ結果を縦に表示させます。
+このドキュメント内の一部の SQL、および StarRocks ドキュメント内の他の多くのドキュメントでは、セミコロンの代わりに `\G` を使用しています。`\G` を使用すると、mysql CLI はクエリ結果を縦方向にレンダリングします。
 
-多くの SQL クライアントは縦のフォーマット出力を解釈しないため、`\G` を `;` に置き換える必要があります。
+多くの SQL クライアントは縦方向のフォーマット出力を解釈できないため、`\G` を `;` に置き換える必要があります。
 :::
 
 ```sh
@@ -287,7 +287,7 @@ IsDefault: false
 1 row in set (0.02 sec)
 ```
 
-## Set the default storage volume
+## デフォルトのストレージボリュームを設定する {/* #set-the-default-storage-volume */}
 
 ```
 SET s3_volume AS DEFAULT STORAGE VOLUME;
@@ -310,11 +310,11 @@ IsDefault: true
 1 row in set (0.02 sec)
 ```
 
----
+***
 
-## Create a table
+## テーブルを作成する {/* #create-a-table */}
 
-これらの SQL コマンドは、SQL クライアントで実行されます。
+これらの SQL コマンドは、お使いの SQL クライアントで実行します。
 
 ```SQL
 CREATE DATABASE IF NOT EXISTS quickstart;
@@ -348,37 +348,39 @@ DISTRIBUTED BY HASH(`uid`)
 PROPERTIES("replication_num"="1");
 ```
 
----
+***
 
-### Open the Redpanda Console
+### Redpanda Console を開く {/* #open-the-redpanda-console */}
 
-まだトピックはありませんが、次のステップでトピックが作成されます。
+まだトピックは存在しません。次のステップでトピックが作成されます。
 
 http://localhost:8080/overview
 
-### Publish data to a Redpanda topic
+### Redpanda トピックにデータをパブリッシュする {/* #publish-data-to-a-redpanda-topic */}
 
-`routineload/` フォルダ内のコマンドシェルからこのコマンドを実行してデータを生成します：
+`routineload/` フォルダ内のコマンドシェルから、次のコマンドを実行してデータを生成します：
 
 ```python
-python gen.py 5
+python3 -m venv ./.venv
+source ./.venv/bin/activate
+python3 -m pip install kafka-python
+python3 gen.py 5
 ```
 
 :::tip
+お使いのシステムによっては、コマンド内の `python3` の代わりに `python` を使用する必要がある場合があります。
 
-システムによっては、コマンドで `python` の代わりに `python3` を使用する必要があるかもしれません。
-
-`kafka-python` が不足している場合は、次を試してください：
-
-```
-pip install kafka-python
-```
- または
+`kafka-python` が見つからない場合は、次を試してください：
 
 ```
-pip3 install kafka-python
+python3 -m pip install kafka-python
 ```
 
+または
+
+```
+python -m pip install kafka-python
+```
 :::
 
 ```plaintext
@@ -389,22 +391,22 @@ b'{ "uid": 7273, "site": "https://docs.starrocks.io/", "vtime": 1718034794 } '
 b'{ "uid": 4666, "site": "https://www.starrocks.io/", "vtime": 1718034794 } '
 ```
 
-### Verify in the Redpanda Console
+### Redpanda Console で確認する {/* #verify-in-the-redpanda-console */}
 
-Redpanda コンソールで http://localhost:8080/topics に移動すると、`test2` という名前のトピックが 1 つ表示されます。そのトピックを選択し、**Messages** タブを選択すると、`gen.py` の出力に一致する 5 つのメッセージが表示されます。
+Redpanda Console の http://localhost:8080/topics に移動すると、`test2` という名前のトピックが 1 つ表示されます。そのトピックを選択し、**Messages** タブを開くと、`gen.py` の出力と一致する 5 件のメッセージが表示されます。
 
-## Consume the messages
+## メッセージを消費する {/* #consume-the-messages */}
 
-StarRocks では、Routine Load ジョブを作成して以下を行います：
+StarRocks では、次の処理を行う Routine Load ジョブを作成します：
 
 1. Redpanda トピック `test2` からメッセージを消費する
-2. そのメッセージをテーブル `site_clicks` にロードする
+2. それらのメッセージをテーブル `site_clicks` にロードする
 
-StarRocks は MinIO をストレージとして使用するように構成されているため、`site_clicks` テーブルに挿入されたデータは MinIO に保存されます。
+StarRocks はストレージに MinIO を使用するように設定されているため、`site_clicks` テーブルに挿入されたデータは MinIO に保存されます。
 
-### Create a Routine Load job
+### Routine Load ジョブを作成する {/* #create-a-routine-load-job */}
 
-SQL クライアントでこのコマンドを実行して Routine Load ジョブを作成します。このコマンドはラボの最後で詳しく説明されます。
+Routine Load ジョブを作成するには、SQL クライアントで次のコマンドを実行します。このコマンドの詳細はラボの最後で説明します。
 
 ```SQL
 CREATE ROUTINE LOAD quickstart.clicks ON site_clicks
@@ -422,17 +424,17 @@ FROM KAFKA
 );
 ```
 
-### Verify the Routine Load job
+### Routine Load ジョブを確認する {/* #verify-the-routine-load-job */}
 
 ```SQL
 SHOW ROUTINE LOAD\G
 ```
 
-3 つのハイライトされた行を確認します：
+ハイライトされた 3 行を確認します：
 
-1. 状態は `RUNNING` であるべきです
-2. トピックは `test2` で、ブローカーは `redpanda:2092` であるべきです
-3. 統計は、`SHOW ROUTINE LOAD` コマンドを実行したタイミングによって、0 または 5 のロードされた行を示すべきです。0 のロードされた行がある場合は、再度実行してください。
+1. 状態は `RUNNING` であるはずです
+2. トピックは `test2` で、ブローカーは `redpanda:2092` であるはずです
+3. 統計には、`SHOW ROUTINE LOAD` コマンドを実行してからの経過時間によって、0 行または 5 行のロード済み行数が表示されます。ロード済み行数が 0 の場合は、再度実行してください。
 
 ```SQL
 *************************** 1. row ***************************
@@ -495,15 +497,15 @@ LatestSourcePosition: {"0":"5"}
 1 row in set (0.00 sec)
 ```
 
----
+***
 
-## Verify that data is stored in MinIO
+## データが MinIO に保存されていることを確認する {/* #verify-that-data-is-stored-in-minio */}
 
-MinIO を開き、[http://localhost:9001/console/browser/](http://localhost:9001/console/browser/) で `my-starrocks-bucket` の下にオブジェクトが保存されていることを確認します。
+MinIO を開き [http://localhost:9001/console/browser/](http://localhost:9001/console/browser/)、`my-starrocks-bucket` の下にオブジェクトが保存されていることを確認します。
 
----
+***
 
-## Query the data from StarRocks
+## StarRocks からデータをクエリする {/* #query-the-data-from-starrocks */}
 
 ```SQL
 USE quickstart;
@@ -523,21 +525,21 @@ SELECT * FROM site_clicks;
 5 rows in set (0.07 sec)
 ```
 
-## Publish additional data
+## 追加データをパブリッシュする {/* #publish-additional-data */}
 
-`gen.py` を再度実行すると、Redpanda にさらに 5 レコードが公開されます。
+`gen.py` を再度実行すると、さらに 5 件のレコードが Redpanda にパブリッシュされます。
 
 ```bash
-python gen.py 5
+python3 gen.py 5
 ```
 
-### Verify that data is added
+### データが追加されたことを確認する {/* #verify-that-data-is-added */}
 
-Routine Load ジョブはスケジュールに従って実行されるため（デフォルトでは 10 秒ごと）、データは数秒以内にロードされます。
+Routine Load ジョブはスケジュールに従って実行される（デフォルトでは 10 秒ごと）ため、データは数秒以内にロードされます。
 
 ```SQL
 SELECT * FROM site_clicks;
-````
+```
 
 ```
 +------+--------------------------------------------+------------+
@@ -557,20 +559,20 @@ SELECT * FROM site_clicks;
 10 rows in set (0.02 sec)
 ```
 
----
+***
 
-## Configuration details
+## 設定の詳細 {/* #configuration-details */}
 
-StarRocks を shared-data で使用する経験をした今、設定を理解することが重要です。
+StarRocks を共有データで使用する体験をしたところで、設定内容を理解しておくことが重要です。
 
-### CN configuration
+### CN の設定 {/* #cn-configuration */}
 
-ここで使用されている CN 設定はデフォルトであり、CN は shared-data 用に設計されています。デフォルトの設定は以下の通りです。変更を加える必要はありません。
+ここで使用されている CN の設定はデフォルトのもので、CN は共有データでの使用を想定して設計されています。デフォルトの設定は以下のとおりです。変更を加える必要はありません。
 
 ```bash
 sys_log_level = INFO
 
-# ports for admin, web, heartbeat service
+# 管理、Web、ハートビートサービス用のポート
 be_port = 9060
 be_http_port = 8040
 heartbeat_service_port = 9050
@@ -578,11 +580,11 @@ brpc_port = 8060
 starlet_port = 9070
 ```
 
-### FE configuration
+### FE の設定 {/* #fe-configuration */}
 
-FE 設定は、デフォルトとは若干異なり、FE はデータが BE ノードのローカルディスクではなく Object Storage に保存されることを期待するように設定されている必要があります。
+FE はデータが BE ノードのローカルディスクではなくオブジェクトストレージに保存されることを想定して設定する必要があるため、FE の設定はデフォルトとは少し異なります。
 
-`docker-compose.yml` ファイルは `command` で FE 設定を生成します。
+`docker-compose.yml` ファイルは、`command` 内で FE の設定を生成します。
 
 ```plaintext
 # enable shared data, set storage type, set endpoint
@@ -591,24 +593,24 @@ cloud_native_storage_type = S3
 ```
 
 :::note
-この設定ファイルには FE のデフォルトエントリは含まれておらず、shared-data 設定のみが示されています。
+この設定ファイルには FE のデフォルトのエントリは含まれておらず、共有データの設定のみが示されています。
 :::
 
-デフォルトではない FE 設定：
+デフォルトから変更されている FE の設定項目：
 
 :::note
-多くの設定パラメータは `s3_` で始まります。このプレフィックスは、すべての Amazon S3 互換ストレージタイプ（例：S3、GCS、MinIO）に使用されます。Azure Blob Storage を使用する場合、プレフィックスは `azure_` です。
+多くの構成パラメータには `s3_` という接頭辞が付いています。この接頭辞は all Amazon S3 互換ストレージタイプ（例：S3、GCS、MinIO）に使用されます。Azure Blob Storage を使用する場合、接頭辞は `azure_` になります。
 :::
 
-#### `run_mode=shared_data`
+#### `run_mode=shared_data` {/* #run_modeshared_data */}
 
-これは shared-data の使用を有効にします。
+これにより共有データの使用が有効になります。
 
-#### `cloud_native_storage_type=S3`
+#### `cloud_native_storage_type=S3` {/* #cloud_native_storage_types3 */}
 
-これは S3 互換ストレージまたは Azure Blob Storage が使用されるかどうかを指定します。MinIO の場合、常に S3 です。
+これは S3 互換ストレージまたは Azure Blob Storage のどちらを使用するかを指定します。MinIO の場合は常に S3 です。
 
-### Details of `CREATE storage volume`
+### `CREATE storage volume` の詳細 {/* #details-of-create-storage-volume */}
 
 ```sql
 CREATE STORAGE VOLUME s3_volume
@@ -625,35 +627,35 @@ CREATE STORAGE VOLUME s3_volume
      );
 ```
 
-#### `aws_s3_endpoint=minio:9000`
+#### `aws_s3_endpoint=minio:9000` {/* #aws_s3_endpointminio9000 */}
 
-ポート番号を含む MinIO エンドポイント。
+MinIO のエンドポイント（ポート番号を含む）。
 
-#### `aws_s3_path=starrocks`
+#### `aws_s3_path=starrocks` {/* #aws_s3_pathstarrocks */}
 
 バケット名。
 
-#### `aws_s3_access_key=AAAAAAAAAAAAAAAAAAAA`
+#### `aws_s3_access_key=AAAAAAAAAAAAAAAAAAAA` {/* #aws_s3_access_keyaaaaaaaaaaaaaaaaaaaa */}
 
-MinIO アクセスキー。
+MinIO のアクセスキー。
 
-#### `aws_s3_secret_key=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB`
+#### `aws_s3_secret_key=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB` {/* #aws_s3_secret_keybbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb */}
 
-MinIO アクセスキーシークレット。
+MinIO のアクセスキーシークレット。
 
-#### `aws_s3_use_instance_profile=false`
+#### `aws_s3_use_instance_profile=false` {/* #aws_s3_use_instance_profilefalse */}
 
 MinIO を使用する場合、アクセスキーが使用されるため、インスタンスプロファイルは MinIO では使用されません。
 
-#### `aws_s3_use_aws_sdk_default_behavior=false`
+#### `aws_s3_use_aws_sdk_default_behavior=false` {/* #aws_s3_use_aws_sdk_default_behaviorfalse */}
 
 MinIO を使用する場合、このパラメータは常に false に設定されます。
 
----
+***
 
-## Notes on the Routine Load command
+## Routine Load コマンドに関する注意事項 {/* #notes-on-the-routine-load-command */}
 
-StarRocks Routine Load は多くの引数を取ります。このチュートリアルで使用されているものだけがここで説明され、残りは詳細情報セクションでリンクされます。
+StarRocks Routine Load には多くの引数があります。ここではこのチュートリアルで使用されるもののみを説明し、残りは詳細情報セクションでリンクします。
 
 ```SQL
 CREATE ROUTINE LOAD quickstart.clicks ON site_clicks
@@ -671,85 +673,86 @@ FROM KAFKA
 );
 ```
 
-### Parameters
+### パラメータ {/* #parameters */}
 
 ```
 CREATE ROUTINE LOAD quickstart.clicks ON site_clicks
 ```
 
-`CREATE ROUTINE LOAD ON` のパラメータは：
+`CREATE ROUTINE LOAD ON` のパラメータは以下の通りです：
+
 - database_name.job_name
 - table_name
 
-`database_name` はオプションです。このラボでは `quickstart` で指定されています。
+`database_name` は任意です。このラボでは `quickstart` が指定されています。
 
-`job_name` は必須で、`clicks` です。
+`job_name` は必須で、`clicks` です
 
-`table_name` は必須で、`site_clicks` です。
+`table_name` は必須で、`site_clicks` です
 
-### Job properties
+### ジョブプロパティ {/* #job-properties */}
 
-#### Property `format`
+#### プロパティ `format` {/* #property-format */}
 
 ```
 "format" = "JSON",
 ```
 
-この場合、データは JSON 形式であるため、プロパティは `JSON` に設定されます。他の有効な形式は：`CSV`、`JSON`、`Avro` です。デフォルトは `CSV` です。
+このケースでは、データは JSON 形式であるため、プロパティは `JSON` に設定されています。その他の有効な形式は `CSV`、`JSON`、`Avro` です。`CSV` がデフォルトです。
 
-#### Property `jsonpaths`
+#### プロパティ `jsonpaths` {/* #property-jsonpaths */}
 
 ```
 "jsonpaths" ="[\"$.uid\",\"$.site\",\"$.vtime\"]"
 ```
 
-JSON 形式のデータからロードしたいフィールドの名前。このパラメータの値は有効な JsonPath 式です。詳細情報はこのページの最後で提供されています。
+JSON 形式のデータからロードしたいフィールドの名前です。このパラメータの値は有効な JsonPath 式です。詳細はこのページの最後に記載されています。
 
-### Data source properties
+### データソースのプロパティ {/* #data-source-properties */}
 
-#### `kafka_broker_list`
+#### `kafka_broker_list` {/* #kafka_broker_list */}
 
 ```
 "kafka_broker_list" = "redpanda:29092",
 ```
 
-Kafka のブローカー接続情報。形式は `<kafka_broker_name_or_ip>:<broker_ port>` です。複数のブローカーはカンマで区切ります。
+Kafka のブローカー接続情報です。形式は `<kafka_broker_name_or_ip>:<broker_ port>` です。複数のブローカーはカンマで区切ります。
 
-#### `kafka_topic`
+#### `kafka_topic` {/* #kafka_topic */}
 
 ```
 "kafka_topic" = "test2",
 ```
 
-消費する Kafka トピック。
+消費対象の Kafka トピック。
 
-#### `kafka_partitions` and `kafka_offsets`
+#### `kafka_partitions` と `kafka_offsets` {/* #kafka_partitions-and-kafka_offsets */}
 
 ```
 "kafka_partitions" = "0",
 "kafka_offsets" = "OFFSET_BEGINNING"
 ```
 
-これらのプロパティは一緒に提示されます。`kafka_partitions` の各エントリに対して 1 つの `kafka_offset` が必要です。
+これらのプロパティは、`kafka_partitions` のエントリごとに 1 つの `kafka_offset` が必要であるため、まとめて記載されています。
 
-`kafka_partitions` は消費する 1 つ以上のパーティションのリストです。このプロパティが設定されていない場合、すべてのパーティションが消費されます。
+`kafka_partitions` は消費対象の 1 つ以上のパーティションのリストです。このプロパティが設定されていない場合、all のパーティションが消費されます。
 
-`kafka_offsets` は `kafka_partitions` にリストされた各パーティションのオフセットのリストです。この場合、値は `OFFSET_BEGINNING` で、すべてのデータが消費されます。デフォルトは新しいデータのみを消費することです。
+`kafka_offsets` は、`kafka_partitions` にリストされた各パーティションに対応するオフセットのリストです。この場合、値は `OFFSET_BEGINNING` であり、これにより all のデータが消費されます。デフォルトでは新しいデータのみが消費されます。
 
----
+***
 
-## Summary
+## まとめ {/* #summary */}
 
-このチュートリアルでは：
+このチュートリアルでは次のことを行いました：
 
-- Docker で StarRocks、Reedpanda、Minio をデプロイしました
+- Docker で StarRocks、Redpanda、MinIO をデプロイしました
 - Kafka トピックからデータを消費する Routine Load ジョブを作成しました
-- MinIO を使用する StarRocks ストレージボリュームの設定方法を学びました
+- MinIO を使用する StarRocks Storage Volume を構成する方法を学びました
 
-## More information
+## 詳細情報 {/* #more-information */}
 
-[StarRocks Architecture](../introduction/Architecture.md)
+[StarRocks アーキテクチャ](../introduction/Architecture.md)
 
-このラボで使用されたサンプルは非常にシンプルです。Routine Load には多くのオプションと機能があります。[詳細はこちら](../loading/kafka/RoutineLoad.md).
+このラボで使用したサンプルは非常にシンプルです。Routine Load にはさらに多くのオプションと機能があります。[詳細はこちら](../loading/kafka/RoutineLoad.md)。
 
 [JSONPath](https://goessner.net/articles/JsonPath/)
