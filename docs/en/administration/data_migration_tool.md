@@ -151,8 +151,8 @@ These storage volumes are used **only during migration** to give target CNs read
        "aws.s3.use_instance_profile" = "false",
        "aws.s3.access_key" = "<access_key>",
        "aws.s3.secret_key" = "<secret_key>",
-       "aws.s3.enable_partitioned_prefix" = "<same_as_source>",
-       "aws.s3.num_partitioned_prefix" = "<same_as_source>"
+       "aws.s3.enable_partitioned_prefix" = { "true" | "false" }
+       [, "aws.s3.num_partitioned_prefix" = "<same_as_source>"]
    );
    ```
 
