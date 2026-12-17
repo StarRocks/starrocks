@@ -14,6 +14,7 @@
 
 #include "http/action/update_config_action.h"
 
+#include <gflags/gflags_declare.h>
 #include <gtest/gtest.h>
 
 #include "agent/agent_server.h"
@@ -27,6 +28,12 @@
 #include "testutil/assert.h"
 #include "testutil/scoped_updater.h"
 #include "testutil/sync_point.h"
+
+namespace brpc {
+
+DECLARE_int32(max_connection_pool_size);
+
+} // namespace brpc
 
 namespace starrocks {
 
@@ -81,6 +88,30 @@ TEST_F(UpdateConfigActionTest, test_update_pindex_load_thread_pool_num_max) {
 
     auto* load_pool = StorageEngine::instance()->update_manager()->get_pindex_load_executor()->TEST_get_load_pool();
     ASSERT_EQ(16, load_pool->max_threads());
+}
+
+TEST_F(UpdateConfigActionTest, test_update_brpc_max_connection_pool_size) {
+    UpdateConfigAction action(ExecEnv::GetInstance());
+
+    const int32_t orig_config = config::brpc_max_connection_pool_size;
+    const int32_t orig_flag = brpc::FLAGS_max_connection_pool_size;
+
+    // The gflag assertion is the load-bearing one: update_config() still reports OK and still sets the
+    // StarRocks config when no callback is registered under the given name, so only the gflag reveals a
+    // callback registered under a misspelled key or one that never reached brpc.
+    auto st = action.update_config("brpc_max_connection_pool_size", "37");
+    CHECK_OK(st);
+    ASSERT_EQ(37, config::brpc_max_connection_pool_size);
+    ASSERT_EQ(37, brpc::FLAGS_max_connection_pool_size);
+
+    // Update a second time to prove the callback runs on every change, not just the first one.
+    st = action.update_config("brpc_max_connection_pool_size", "512");
+    CHECK_OK(st);
+    ASSERT_EQ(512, config::brpc_max_connection_pool_size);
+    ASSERT_EQ(512, brpc::FLAGS_max_connection_pool_size);
+
+    CHECK_OK(action.update_config("brpc_max_connection_pool_size", std::to_string(orig_config)));
+    brpc::FLAGS_max_connection_pool_size = orig_flag;
 }
 
 TEST_F(UpdateConfigActionTest, test_update_tablet_meta_info_worker_count) {
