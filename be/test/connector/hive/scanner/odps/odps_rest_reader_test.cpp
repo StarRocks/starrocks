@@ -511,8 +511,8 @@ TEST_F(OdpsRestReaderTest, RetainsReturnedBatchUntilConsumerReleasesItAfterFailu
         SCOPED_TRACE(cancel);
         bool stopped = false;
         auto stats = std::make_shared<OdpsRestReader::Stats>();
-        auto reader =
-                OdpsRestReader::open(tunnel.v1_split(), "test-ak", "test-sk", [&] { return stopped; }, stats, &pool);
+        auto reader = OdpsRestReader::open(
+                tunnel.v1_split(), "test-ak", "test-sk", [&] { return stopped; }, stats, &pool);
         ASSERT_TRUE(reader.ok()) << reader.status();
         auto first = (*reader)->next();
         ASSERT_TRUE(first.ok()) << first.status();
