@@ -225,7 +225,11 @@ public class ExpressionStatisticsCalculatorTest {
         Assertions.assertEquals(columnStatistic.getMaxValue(), 12, 0.001);
         Assertions.assertEquals(columnStatistic.getMinValue(), 1, 0.001);
         // test monthname function
+<<<<<<< HEAD
         callOperator = new CallOperator(FunctionSet.MONTHNAME, Type.VARCHAR, Lists.newArrayList(columnRefOperator));
+=======
+        callOperator = new CallOperator(FunctionSet.MONTHNAME, VarcharType.VARCHAR, Lists.newArrayList(columnRefOperator));
+>>>>>>> 977bcb4 ([Enhancement] Adding ColumnStatisitics to date and time related functions (#75547))
         columnStatistic = ExpressionStatisticCalculator.calculate(callOperator, statistics);
         Assertions.assertEquals(columnStatistic.getDistinctValuesCount(), 12);
         Assertions.assertEquals(columnStatistic.getMaxValue(), Double.POSITIVE_INFINITY, 0.001);
@@ -281,11 +285,19 @@ public class ExpressionStatisticsCalculatorTest {
         Assertions.assertEquals(columnStatistic.getMaxValue(), 59, 0.001);
         Assertions.assertEquals(columnStatistic.getMinValue(), 0, 0.001);
         // test from_unix function
+<<<<<<< HEAD
         callOperator = new CallOperator(FunctionSet.FROM_UNIXTIME, Type.VARCHAR, Lists.newArrayList(columnRefOperator));
         columnStatistic = ExpressionStatisticCalculator.calculate(callOperator, builder.build());
         Assertions.assertEquals(Double.NEGATIVE_INFINITY, columnStatistic.getMinValue(), 0.001);
         Assertions.assertEquals(Double.POSITIVE_INFINITY, columnStatistic.getMaxValue(), 0.001);
         Assertions.assertEquals(100, columnStatistic.getDistinctValuesCount(), 0.001);
+=======
+        callOperator = new CallOperator(FunctionSet.FROM_UNIXTIME, VarcharType.VARCHAR, Lists.newArrayList(columnRefOperator));
+        columnStatistic = ExpressionStatisticCalculator.calculate(callOperator, builder.build());
+        Assertions.assertEquals(Double.NEGATIVE_INFINITY, columnStatistic.getMinValue(), 0.001);
+        Assertions.assertEquals(Double.POSITIVE_INFINITY, columnStatistic.getMaxValue(), 0.001);
+        Assertions.assertEquals(columnStatistic.getDistinctValuesCount(), columnStatistic.getDistinctValuesCount(), 0.001);
+>>>>>>> 977bcb4 ([Enhancement] Adding ColumnStatisitics to date and time related functions (#75547))
         // test to_date function - columnStatistics for a date column are calculated.
         // Input provided as date+time. Function strips the time part.
         List<LocalDateTime> toDateValues = Lists.newArrayList(
@@ -294,14 +306,22 @@ public class ExpressionStatisticsCalculatorTest {
         LocalDateTime toDateMinInput = Collections.min(toDateValues);
         LocalDateTime toDateMaxInput = Collections.max(toDateValues);
         double toDateDistinctValues = 5;
+<<<<<<< HEAD
         ColumnRefOperator toDateColumn = new ColumnRefOperator(1, Type.DOUBLE, "to_date_col", true);
+=======
+        ColumnRefOperator toDateColumn = new ColumnRefOperator(1, DateType.DATETIME, "to_date_col", true);
+>>>>>>> 977bcb4 ([Enhancement] Adding ColumnStatisitics to date and time related functions (#75547))
         Statistics toDateStatistics = builder.addColumnStatistic(toDateColumn,
                         ColumnStatistic.builder().setMinValue(getLongFromDateTime(toDateMinInput))
                                 .setMaxValue(getLongFromDateTime(toDateMaxInput))
                                 .setDistinctValuesCount(toDateDistinctValues)
                                 .setNullsFraction(0).setAverageRowSize(10).build())
                 .build();
+<<<<<<< HEAD
         callOperator = new CallOperator(FunctionSet.TO_DATE, Type.DOUBLE, Lists.newArrayList(toDateColumn));
+=======
+        callOperator = new CallOperator(FunctionSet.TO_DATE, DateType.DATE, Lists.newArrayList(toDateColumn));
+>>>>>>> 977bcb4 ([Enhancement] Adding ColumnStatisitics to date and time related functions (#75547))
         columnStatistic = ExpressionStatisticCalculator.calculate(callOperator, toDateStatistics);
         Assertions.assertEquals(columnStatistic.getMinValue(),
                 toDateMinInput.toLocalDate().atStartOfDay(ZoneId.systemDefault()).toEpochSecond(), 0.001);
@@ -316,14 +336,22 @@ public class ExpressionStatisticsCalculatorTest {
         LocalDateTime dateMinInput = Collections.min(dateValues);
         LocalDateTime dateMaxInput = Collections.max(dateValues);
         double dateDistinctValues = 5;
+<<<<<<< HEAD
         ColumnRefOperator dateColumn = new ColumnRefOperator(1, Type.DOUBLE, "to_date_col", true);
+=======
+        ColumnRefOperator dateColumn = new ColumnRefOperator(1, DateType.DATETIME, "to_date_col", true);
+>>>>>>> 977bcb4 ([Enhancement] Adding ColumnStatisitics to date and time related functions (#75547))
         Statistics dateStatistics = builder.addColumnStatistic(dateColumn,
                         ColumnStatistic.builder().setMinValue(getLongFromDateTime(dateMinInput))
                                 .setMaxValue(getLongFromDateTime(dateMaxInput))
                                 .setDistinctValuesCount(dateDistinctValues)
                                 .setNullsFraction(0).setAverageRowSize(10).build())
                 .build();
+<<<<<<< HEAD
         callOperator = new CallOperator(FunctionSet.DATE, Type.DOUBLE, Lists.newArrayList(dateColumn));
+=======
+        callOperator = new CallOperator(FunctionSet.DATE, DateType.DATE, Lists.newArrayList(dateColumn));
+>>>>>>> 977bcb4 ([Enhancement] Adding ColumnStatisitics to date and time related functions (#75547))
         columnStatistic = ExpressionStatisticCalculator.calculate(callOperator, dateStatistics);
         Assertions.assertEquals(columnStatistic.getMinValue(),
                 dateMinInput.toLocalDate().atStartOfDay(ZoneId.systemDefault()).toEpochSecond(), 0.001);
@@ -331,7 +359,11 @@ public class ExpressionStatisticsCalculatorTest {
                 dateMaxInput.toLocalDate().atStartOfDay(ZoneId.systemDefault()).toEpochSecond(), 0.001);
         Assertions.assertEquals(5, columnStatistic.getDistinctValuesCount(), 0.001);
         // test DAYNAME function
+<<<<<<< HEAD
         callOperator = new CallOperator(FunctionSet.DAYNAME, Type.VARCHAR, Lists.newArrayList(columnRefOperator));
+=======
+        callOperator = new CallOperator(FunctionSet.DAYNAME, VarcharType.VARCHAR, Lists.newArrayList(columnRefOperator));
+>>>>>>> 977bcb4 ([Enhancement] Adding ColumnStatisitics to date and time related functions (#75547))
         columnStatistic = ExpressionStatisticCalculator.calculate(callOperator, statistics);
         Assertions.assertEquals(columnStatistic.getMaxValue(), Double.POSITIVE_INFINITY, 0.001);
         Assertions.assertEquals(columnStatistic.getMinValue(), Double.NEGATIVE_INFINITY, 0.001);
@@ -354,7 +386,11 @@ public class ExpressionStatisticsCalculatorTest {
         Assertions.assertEquals(columnStatistic.getMaxValue(), max, 0.001);
         Assertions.assertEquals(columnStatistic.getMinValue(), min, 0.001);
         // test time_to_sec function
+<<<<<<< HEAD
         callOperator = new CallOperator(FunctionSet.TIME_TO_SEC, Type.BIGINT, Lists.newArrayList(columnRefOperator));
+=======
+        callOperator = new CallOperator(FunctionSet.TIME_TO_SEC, IntegerType.BIGINT, Lists.newArrayList(columnRefOperator));
+>>>>>>> 977bcb4 ([Enhancement] Adding ColumnStatisitics to date and time related functions (#75547))
         columnStatistic = ExpressionStatisticCalculator.calculate(callOperator, statistics);
         Assertions.assertEquals(Double.POSITIVE_INFINITY, columnStatistic.getMaxValue(), 0.001);
         Assertions.assertEquals(Double.NEGATIVE_INFINITY, columnStatistic.getMinValue(), 0.001);
@@ -654,7 +690,11 @@ public class ExpressionStatisticsCalculatorTest {
         Assertions.assertEquals(-300, columnStatistic.getMinValue(), 0.001);
         Assertions.assertEquals(0, columnStatistic.getMaxValue(), 0.001);
         // test from_unix function
+<<<<<<< HEAD
         callOperator = new CallOperator(FunctionSet.FROM_UNIXTIME, Type.VARCHAR, Lists.newArrayList(left, right));
+=======
+        callOperator = new CallOperator(FunctionSet.FROM_UNIXTIME, VarcharType.VARCHAR, Lists.newArrayList(left, right));
+>>>>>>> 977bcb4 ([Enhancement] Adding ColumnStatisitics to date and time related functions (#75547))
         columnStatistic = ExpressionStatisticCalculator.calculate(callOperator, builder.build());
         Assertions.assertEquals(Double.NEGATIVE_INFINITY, columnStatistic.getMinValue(), 0.001);
         Assertions.assertEquals(Double.POSITIVE_INFINITY, columnStatistic.getMaxValue(), 0.001);
@@ -752,7 +792,12 @@ public class ExpressionStatisticsCalculatorTest {
         columnStatistic = ExpressionStatisticCalculator.calculate(callOperator, builder.build());
         Assertions.assertEquals(-1, columnStatistic.getMinValue(), 0.001);
         Assertions.assertEquals(1, columnStatistic.getMaxValue(), 0.001);
+<<<<<<< HEAD
         callOperator = new CallOperator(FunctionSet.LIKE, Type.BOOLEAN, Lists.newArrayList(left, right));
+=======
+
+        callOperator = new CallOperator(FunctionSet.LIKE, BooleanType.BOOLEAN, Lists.newArrayList(left, right));
+>>>>>>> 977bcb4 ([Enhancement] Adding ColumnStatisitics to date and time related functions (#75547))
         columnStatistic = ExpressionStatisticCalculator.calculate(callOperator, builder.build());
         Assertions.assertEquals(0, columnStatistic.getMinValue(), 0.001);
         Assertions.assertEquals(1, columnStatistic.getMaxValue(), 0.001);
@@ -1600,7 +1645,11 @@ public class ExpressionStatisticsCalculatorTest {
                         .build())
                 .build();
 
+<<<<<<< HEAD
         final var arrayMap = new CallOperator(FunctionSet.ARRAY_MAP, Type.ARRAY_INT,
+=======
+        final var arrayMap = new CallOperator(FunctionSet.ARRAY_MAP, ArrayType.ARRAY_INT,
+>>>>>>> 977bcb4 ([Enhancement] Adding ColumnStatisitics to date and time related functions (#75547))
                 Lists.newArrayList(lambda, arrayCol));
         // WHEN
         ColumnStatistic exprStats = ExpressionStatisticCalculator.calculate(arrayMap, stats);
@@ -3055,8 +3104,13 @@ public class ExpressionStatisticsCalculatorTest {
         // leak through because the visitor is not implemented for that predicate type), the compound predicate
         // calculator should NOT use those MCVs as boolean probabilities. It should fall back to using
         // PredicateStatisticsCalculator selectivity instead.
+<<<<<<< HEAD
         ColumnRefOperator col1 = new ColumnRefOperator(0, Type.INT, "col1", true);
         ColumnRefOperator col2 = new ColumnRefOperator(1, Type.INT, "col2", true);
+=======
+        ColumnRefOperator col1 = new ColumnRefOperator(0, IntegerType.INT, "col1", true);
+        ColumnRefOperator col2 = new ColumnRefOperator(1, IntegerType.INT, "col2", true);
+>>>>>>> 977bcb4 ([Enhancement] Adding ColumnStatisitics to date and time related functions (#75547))
 
         Map<String, Long> integerMcvs = Map.of("1", 200L, "20", 300L, "30", 500L);
         Histogram intHistogram = new Histogram(Collections.emptyList(), integerMcvs);
