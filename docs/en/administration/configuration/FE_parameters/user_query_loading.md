@@ -200,6 +200,24 @@ This topic introduces the following types of FE configurations:
 - Description: The SQL shape of external-table statistics collection queries. `agg` computes the statistics of all columns in one aggregation and then turns the result into one row per column, which uses less backend CPU. `cte` scans the data once and runs one aggregation per column over the shared scan. Valid values: `agg` and `cte`.
 - Introduced in: -
 
+### `connector_table_analyze_columns_per_branch`
+
+- Default: 0
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The minimum number of columns in one scan branch when a single partition is collected with the `agg` SQL shape and `statistic_collect_parallel` is greater than 1 on an Iceberg table with all scan caps disabled. With the `agg` shape, the columns are split into independent scan branches combined with `UNION ALL` in one query. The branch width is `max(this value, ceil(column_count / statistic_collect_parallel))`; a value of `0` or less uses `ceil(column_count / statistic_collect_parallel)`. The number of branches is therefore at most `statistic_collect_parallel`. When any scan cap is positive or the connector is not Iceberg, the query keeps the single-scan shape.
+- Introduced in: -
+
+### `connector_table_analyze_branch_pipeline_dop_limit`
+
+- Default: 4
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum `pipeline_dop` assigned to an external-table statistics collection query split into independent column scan branches. A split task gets `min(this value, max(1, statistic_collect_parallel / branch_count))`; single-scan queries keep the configured parallelism. The cap prevents a small number of branches from receiving an overly large per-branch pipeline DOP while still raising parallelism when branches are few. Values less than `1` are treated as `1`.
+- Introduced in: -
+
 ### `connector_table_analyze_sample_enumeration_ratio`
 
 - Default: 100

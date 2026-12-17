@@ -1230,7 +1230,8 @@ public class AnalyzeStmtTest {
         new MockUp<StmtExecutor>() {
             @Mock
             private void executeAnalyze(AnalyzeStmt analyzeStmt, AnalyzeStatus analyzeStatus,
-                                        Database db, Table table) throws InterruptedException {
+                                        Database db, Table table, long warehouseId, String warehouseName,
+                                        int statisticCollectParallelism) throws InterruptedException {
                 Thread.sleep(100000);
             }
         };
