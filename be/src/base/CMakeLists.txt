@@ -70,10 +70,12 @@ ADD_BE_LIB(Base
   stats/ndv_estimator.cpp
   metrics.cpp
   string/base85.cpp
+  string/byte_set.cpp
   string/parse_util.cpp
   string/faststring.cc
   string/string_util.cpp
   string/string_parser.cpp
+  string/trim.cpp
   string/url_parser.cpp
   string/slice.cpp
   string/utf8.cpp
