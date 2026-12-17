@@ -21,6 +21,9 @@ import com.starrocks.catalog.Database;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.connector.ConnectorPartitionTraits;
+import com.starrocks.connector.PartitionInfo;
+import com.starrocks.connector.hive.Partition;
+import com.starrocks.connector.partitiontraits.HivePartitionTraits;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.service.FrontendServiceImpl;
@@ -49,6 +52,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -339,6 +343,67 @@ public class ConnectorAnalyzeTaskTest {
         meta.addColumnStatsMeta(new ColumnStatsMeta(column, StatsConstants.AnalyzeType.SAMPLE, LocalDateTime.now(),
                 collectedPartitions, requested, requested));
         GlobalStateMgr.getCurrentState().getAnalyzeMgr().replayAddExternalBasicStatsMeta(meta);
+    }
+
+    // Statistics analyzed after the last partition that carries transient_lastDdlTime, but before a newer partition
+    // that was added without it (only its create time is known). That partition is a table update: the triggered
+    // analyze must collect it rather than skip the columns as up to date.
+    @Test
+    public void testPartitionWithoutLastDdlTimeTriggersAnalyze() {
+        Table table = GlobalStateMgr.getCurrentState().getMetadataMgr().getTable(ctx, "hive0",
+                "partitioned_db", "orders");
+        String tableUUID = table.getUUID();
+
+        LocalDateTime now = LocalDateTime.now();
+        long oldPartitionTime = now.minusDays(2).atZone(ZoneId.systemDefault()).toEpochSecond();
+        long newPartitionCreateTime = now.minusHours(1).atZone(ZoneId.systemDefault()).toEpochSecond();
+        LocalDateTime analyzedTime = now.minusDays(1);
+
+        PartitionInfo oldPartition = Partition.builder()
+                .setParams(Map.of(Partition.TRANSIENT_LAST_DDL_TIME, String.valueOf(oldPartitionTime)))
+                .setCreateTime(oldPartitionTime).build();
+        PartitionInfo newPartition = Partition.builder()
+                .setParams(Map.of())
+                .setCreateTime(newPartitionCreateTime).build();
+        new MockUp<HivePartitionTraits>() {
+            @Mock
+            public Map<String, PartitionInfo> getPartitionNameWithPartitionInfo() {
+                return Map.of("p_old", oldPartition, "p_new", newPartition);
+            }
+        };
+        new MockUp<ExternalFullStatisticsCollectJob>() {
+            @Mock
+            public void collect(ConnectContext context, AnalyzeStatus analyzeStatus) throws Exception {
+                // do nothing
+            }
+        };
+        new MockUp<ExternalSampleStatisticsCollectJob>() {
+            @Mock
+            public void collect(ConnectContext context, AnalyzeStatus analyzeStatus) throws Exception {
+                // do nothing
+            }
+        };
+
+        ExternalBasicStatsMeta statsMeta = new ExternalBasicStatsMeta("hive0", "partitioned_db", "orders",
+                List.of("o_orderkey", "o_custkey"), StatsConstants.AnalyzeType.FULL, analyzedTime, Maps.newHashMap());
+        statsMeta.addColumnStatsMeta(new ColumnStatsMeta("o_orderkey", StatsConstants.AnalyzeType.FULL, analyzedTime));
+        statsMeta.addColumnStatsMeta(new ColumnStatsMeta("o_custkey", StatsConstants.AnalyzeType.FULL, analyzedTime));
+        GlobalStateMgr.getCurrentState().getAnalyzeMgr().addExternalBasicStatsMeta(statsMeta);
+
+        // the new partition's create time, not the old partition's transient_lastDdlTime, is the last update
+        LocalDateTime tableUpdateTime = StatisticUtils.getTableLastUpdateTime(table);
+        Assertions.assertEquals(LocalDateTime.ofInstant(Instant.ofEpochSecond(newPartitionCreateTime + 60),
+                ZoneId.systemDefault()), tableUpdateTime);
+        Assertions.assertEquals(Set.of("p_new"), StatisticUtils.getUpdatedPartitionNames(table, analyzedTime));
+
+        Triple<String, Database, Table> tableTriple = StatisticsUtils.getTableTripleByUUID(ctx, tableUUID);
+        ConnectorAnalyzeTask task = new ConnectorAnalyzeTask(tableTriple, Sets.newHashSet("o_orderkey", "o_custkey"));
+        Assertions.assertFalse(task.isColumnUpToDate("o_orderkey", tableUpdateTime));
+
+        Optional<AnalyzeStatus> result = task.run();
+        Assertions.assertTrue(result.isPresent());
+        Assertions.assertEquals(Set.of("o_orderkey", "o_custkey"),
+                new HashSet<>(((ExternalAnalyzeStatus) result.get()).getColumns()));
     }
 
     @Test
