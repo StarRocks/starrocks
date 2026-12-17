@@ -200,6 +200,46 @@ ON t.id = s.id
 WHEN MATCHED THEN UPDATE SET name = s.name;
 
 drop table default_catalog.olap_merge_db_${uuid0}.t_olap force;
+-- Exercise mixed MERGE with a globally dictionary-encoded source column.
+create table iceberg_merge_unp_${uuid0}.iceberg_merge_db_${uuid0}.t_dict_merge (
+    id INT, name VARCHAR(255), kind VARCHAR(64)
+) PROPERTIES ("format-version" = "2");
+
+create table default_catalog.olap_merge_db_${uuid0}.dict_merge_src (
+    id INT NOT NULL, name VARCHAR(255), kind VARCHAR(64)
+) PRIMARY KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+
+INSERT INTO iceberg_merge_unp_${uuid0}.iceberg_merge_db_${uuid0}.t_dict_merge VALUES (10, 'carol', 'drone');
+
+INSERT INTO default_catalog.olap_merge_db_${uuid0}.dict_merge_src VALUES (10, 'carol-r1', 'drone'), (100, 'new-r1', 'drone');
+
+ANALYZE FULL TABLE default_catalog.olap_merge_db_${uuid0}.dict_merge_src WITH SYNC MODE;
+
+MERGE INTO iceberg_merge_unp_${uuid0}.iceberg_merge_db_${uuid0}.t_dict_merge AS t
+USING default_catalog.olap_merge_db_${uuid0}.dict_merge_src AS s ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET name = s.name, kind = s.kind
+WHEN NOT MATCHED THEN INSERT (id, name, kind) VALUES (s.id, s.name, s.kind);
+
+SELECT id, name, kind FROM iceberg_merge_unp_${uuid0}.iceberg_merge_db_${uuid0}.t_dict_merge ORDER BY id;
+
+TRUNCATE TABLE default_catalog.olap_merge_db_${uuid0}.dict_merge_src;
+
+INSERT INTO default_catalog.olap_merge_db_${uuid0}.dict_merge_src VALUES (10, 'carol-r2', 'drone'), (101, 'new-r2', 'drone');
+
+ANALYZE FULL TABLE default_catalog.olap_merge_db_${uuid0}.dict_merge_src WITH SYNC MODE;
+
+MERGE INTO iceberg_merge_unp_${uuid0}.iceberg_merge_db_${uuid0}.t_dict_merge AS t
+USING default_catalog.olap_merge_db_${uuid0}.dict_merge_src AS s ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET name = s.name, kind = s.kind
+WHEN NOT MATCHED THEN INSERT (id, name, kind) VALUES (s.id, s.name, s.kind);
+
+SELECT id, name, kind FROM iceberg_merge_unp_${uuid0}.iceberg_merge_db_${uuid0}.t_dict_merge ORDER BY id;
+
+drop table default_catalog.olap_merge_db_${uuid0}.dict_merge_src force;
+
+drop table iceberg_merge_unp_${uuid0}.iceberg_merge_db_${uuid0}.t_dict_merge force;
+
 drop database default_catalog.olap_merge_db_${uuid0};
 
 -- Test E3: UPDATE non-existent column should fail
