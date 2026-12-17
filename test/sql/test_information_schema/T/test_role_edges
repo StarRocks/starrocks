@@ -9,8 +9,8 @@ create role test_role_a;
 create role test_role_b;
 
 -- Grant roles to users
-grant role test_role_a to test_role_user1;
-grant role test_role_b to test_role_user2;
+grant test_role_a to test_role_user1;
+grant test_role_b to test_role_user2;
 
 -- Query role_edges to see the initial state (IS_DEFAULT = 'NO')
 select from_role, to_role, to_user, is_default from sys.role_edges
@@ -24,33 +24,35 @@ select from_role, to_role, to_user, is_default from sys.role_edges
 where from_role in ('test_role_a', 'test_role_b') order by from_role, to_user;
 
 -- Filter by IS_DEFAULT = 'YES'
-select from_role, to_role, to_user, is_default from sys.role_edges where is_default = 'YES' order by from_role, to_user;
+select from_role, to_role, to_user, is_default from sys.role_edges
+where from_role in ('test_role_a', 'test_role_b') and is_default = 'YES' order by from_role, to_user;
 
 -- Filter by IS_DEFAULT = 'NO'
-select from_role, to_role, to_user, is_default from sys.role_edges where is_default = 'NO' order by from_role, to_user;
+select from_role, to_role, to_user, is_default from sys.role_edges
+where from_role in ('test_role_a', 'test_role_b') and is_default = 'NO' order by from_role, to_user;
 
 -- Grant test_role_a to test_role_user2 (not a default role)
-grant role test_role_a to test_role_user2;
+grant test_role_a to test_role_user2;
 
 -- Query again - test_role_a should appear twice: once with IS_DEFAULT='YES' for test_role_user1, once with 'NO' for test_role_user2
 select from_role, to_role, to_user, is_default from sys.role_edges
 where from_role in ('test_role_a', 'test_role_b') order by from_role, to_user;
 
 -- Grant test_role_b to test_role_a (role-to-role grant)
-grant role test_role_b to test_role_a;
+grant test_role_b to role test_role_a;
 
 -- Role-to-role grants should have IS_DEFAULT = 'NO'
 select from_role, to_role, to_user, is_default from sys.role_edges
 where from_role in ('test_role_a', 'test_role_b') order by from_role, to_role, to_user;
 
--- Cleanup
-revoke role test_role_b from test_role_a;
-revoke role test_role_a from test_role_user1;
-revoke role test_role_a from test_role_user2;
-revoke role test_role_b from test_role_user2;
-drop user test_role_user1;
-drop user test_role_user2;
-drop role test_role_a;
-drop role test_role_b;
-
-drop database db_${uuid0};
+CLEANUP {
+    revoke test_role_b from role test_role_a;
+    revoke test_role_a from test_role_user1;
+    revoke test_role_a from test_role_user2;
+    revoke test_role_b from test_role_user2;
+    drop user if exists test_role_user1;
+    drop user if exists test_role_user2;
+    drop role if exists test_role_a;
+    drop role if exists test_role_b;
+    drop database if exists db_${uuid0} force;
+} END CLEANUP

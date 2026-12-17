@@ -28,6 +28,7 @@
 #include "schema_scanner/schema_events_scanner.h"
 #include "schema_scanner/schema_statistics_scanner.h"
 #include "schema_scanner/schema_triggers_scanner.h"
+#include "schema_scanner/starrocks_role_edges_scanner.h"
 #include "types/logical_type.h"
 
 namespace starrocks {
@@ -52,6 +53,38 @@ std::vector<SlotDescriptor*> init_scanner(Scanner* scanner, ObjectPool* pool) {
 }
 
 } // namespace
+
+TEST(SchemaScannersTest, RoleEdgesScannerPreservesOptionalDefaultFlag) {
+    ObjectPool pool;
+    StarrocksRoleEdgesScanner scanner;
+    auto chunk = create_chunk(init_scanner(&scanner, &pool));
+
+    TGetRoleEdgesItem user_edge;
+    user_edge.__set_from_role("reader");
+    user_edge.__set_to_user("alice");
+    user_edge.__set_is_default("YES");
+    TGetRoleEdgesItem role_edge;
+    role_edge.__set_from_role("reader");
+    role_edge.__set_to_role("analyst");
+    role_edge.__set_is_default("NO");
+    TGetRoleEdgesItem legacy_edge;
+    legacy_edge.__set_from_role("writer");
+    legacy_edge.__set_to_user("bob");
+    scanner._role_edges_result.__set_role_edges({user_edge, role_edge, legacy_edge});
+
+    bool eos = false;
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(scanner.get_next(&chunk, &eos).ok());
+        ASSERT_FALSE(eos);
+    }
+    const auto& flags = chunk->get_column_by_slot_id(4);
+    ASSERT_EQ(3, flags->size());
+    ASSERT_FALSE(flags->is_null(0));
+    ASSERT_FALSE(flags->is_null(1));
+    EXPECT_EQ("YES", flags->get(0).get_slice().to_string());
+    EXPECT_EQ("NO", flags->get(1).get_slice().to_string());
+    EXPECT_TRUE(flags->is_null(2));
+}
 
 TEST(SchemaScannersTest, DummyScannerAlwaysReturnsEos) {
     SchemaDummyScanner scanner;

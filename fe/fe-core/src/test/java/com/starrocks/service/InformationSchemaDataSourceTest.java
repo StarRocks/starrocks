@@ -26,6 +26,7 @@ import com.starrocks.catalog.UserIdentity;
 import com.starrocks.catalog.system.information.InfoSchemaDb;
 import com.starrocks.catalog.system.information.TablesSystemTable;
 import com.starrocks.catalog.system.information.ViewsSystemTable;
+import com.starrocks.catalog.system.sys.RoleEdges;
 import com.starrocks.common.Config;
 import com.starrocks.common.util.DateUtils;
 import com.starrocks.common.util.UUIDUtil;
@@ -59,6 +60,8 @@ import com.starrocks.thrift.TGetKeywordsRequest;
 import com.starrocks.thrift.TGetKeywordsResponse;
 import com.starrocks.thrift.TGetPartitionsMetaRequest;
 import com.starrocks.thrift.TGetPartitionsMetaResponse;
+import com.starrocks.thrift.TGetRoleEdgesItem;
+import com.starrocks.thrift.TGetRoleEdgesRequest;
 import com.starrocks.thrift.TGetTablesConfigRequest;
 import com.starrocks.thrift.TGetTablesConfigResponse;
 import com.starrocks.thrift.TGetTablesInfoRequest;
@@ -647,6 +650,24 @@ public class InformationSchemaDataSourceTest extends StarRocksTestBase {
         Assertions.assertNotNull(roleB2, "test_default_role_b should be present");
         Assertions.assertEquals("YES", roleA2.getIs_default(), "test_default_role_a IS_DEFAULT=YES after SET DEFAULT ROLE");
         Assertions.assertEquals("NO", roleB2.getIs_default(), "test_default_role_b should have IS_DEFAULT=NO (not default)");
+
+        starRocksAssert.ddl("GRANT test_default_role_a TO ROLE test_default_role_b");
+        try {
+            List<TGetRoleEdgesItem> edges = RoleEdges.getRoleEdges(new TGetRoleEdgesRequest()).getRole_edges();
+            String user = new UserIdentity("test_default_user1", "%").toString();
+            Assertions.assertEquals("YES", edges.stream()
+                    .filter(e -> "test_default_role_a".equals(e.getFrom_role()) && user.equals(e.getTo_user()))
+                    .findFirst().orElseThrow().getIs_default());
+            Assertions.assertEquals("NO", edges.stream()
+                    .filter(e -> "test_default_role_b".equals(e.getFrom_role()) && user.equals(e.getTo_user()))
+                    .findFirst().orElseThrow().getIs_default());
+            Assertions.assertEquals("NO", edges.stream()
+                    .filter(e -> "test_default_role_a".equals(e.getFrom_role())
+                            && "test_default_role_b".equals(e.getTo_role()))
+                    .findFirst().orElseThrow().getIs_default());
+        } finally {
+            starRocksAssert.ddl("REVOKE test_default_role_a FROM ROLE test_default_role_b");
+        }
 
         // Test SET DEFAULT ROLE ALL - both roles should have IS_DEFAULT=YES
         setDefaultRoleStmt = (SetDefaultRoleStmt) UtFrameUtils.parseStmtWithNewParser(
