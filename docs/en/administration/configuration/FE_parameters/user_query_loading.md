@@ -147,6 +147,107 @@ This topic introduces the following types of FE configurations:
 - Description: The maximum time a single external-table statistics collection query may run. Statistics collection issues one query per (partition, column group); each of them reads one partition under the scan caps above into fixed-size sketches and normally returns in well under a second. Without this ceiling every such query inherits whatever is left of `statistic_collect_query_timeout`, which is the budget for the whole collection job, so one query stuck behind an overloaded backend can consume the entire budget and leave every remaining partition uncollected. Raise this for cold or distant object storage where a capped scan can legitimately take longer. A value of `0` or less removes the separate ceiling, so a query may again use the job's whole remaining budget. The effective timeout is always the smaller of this value and the job's remaining budget.
 - Introduced in: v4.1
 
+<<<<<<< HEAD
+=======
+### `connector_table_analyze_min_column_coverage_ratio`
+
+- Default: 0.5
+- Type: Double
+- Is mutable: Yes
+- Description: The least fraction of the partitions an external-table statistics collection asked for that must actually be collected before a column's statistics are recorded. A collection that is cut short - some queries tolerated away, or the job failing partway - still writes rows for the partitions it read and records how many that was, so the read path scales them correctly. Below some coverage that stops being worthwhile: row counts extrapolate from the partitions collected, but NDV does not, and NDV is what join cardinality estimates are most sensitive to. A column collected from a twentieth of its partitions would hand the optimizer an NDV roughly twenty times too small, presented as fact. A column below this ratio is left without metadata instead, so the optimizer falls back to the connector's own table metadata: an accurate row count and no NDV, which gives a default selectivity rather than a confidently wrong one. Measured against what the collection asked for, not against the table, so a sample is not treated as sparse merely for being a sample. A value of `0` or less records whatever was collected.
+- Introduced in: v4.2.0
+
+### `connector_table_analyze_partitions_per_query`
+
+- Default: 16
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum number of partitions that one external-table (Iceberg) statistics collection query collects. Small partitions are collected several to one query, grouped by partition, as long as their metadata row counts, file counts, and data sizes fit the scan caps (`connector_table_analyze_scan_rows_cap`, `connector_table_analyze_scan_files_cap`, `connector_table_analyze_scan_bytes_cap`) together. This cuts the number of collection queries for tables with many small partitions. A value of `1` collects one partition per query.
+- Introduced in: -
+
+### `connector_table_analyze_collect_sql_shape`
+
+- Default: agg
+- Type: String
+- Unit: -
+- Is mutable: Yes
+- Description: The SQL shape of external-table statistics collection queries. `agg` computes the statistics of all columns in one aggregation and then turns the result into one row per column, which uses less backend CPU. `cte` scans the data once and runs one aggregation per column over the shared scan. Valid values: `agg` and `cte`.
+- Introduced in: -
+
+### `connector_table_analyze_columns_per_branch`
+
+- Default: 0
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The minimum number of columns in one scan branch when a single partition is collected with the `agg` SQL shape and `statistic_collect_parallel` is greater than 1 on an Iceberg table with all scan caps disabled. With the `agg` shape, the columns are split into independent scan branches combined with `UNION ALL` in one query. The branch width is `max(this value, ceil(column_count / statistic_collect_parallel))`; a value of `0` or less uses `ceil(column_count / statistic_collect_parallel)`. The number of branches is therefore at most `statistic_collect_parallel`. When any scan cap is positive or the connector is not Iceberg, the query keeps the single-scan shape.
+- Introduced in: -
+
+### `connector_table_analyze_branch_pipeline_dop_limit`
+
+- Default: 4
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum `pipeline_dop` assigned to an external-table statistics collection query split into independent column scan branches. A split task gets `min(this value, max(1, statistic_collect_parallel / branch_count))`; single-scan queries keep the configured parallelism. The cap prevents a small number of branches from receiving an overly large per-branch pipeline DOP while still raising parallelism when branches are few. Values less than `1` are treated as `1`.
+- Introduced in: -
+
+### `connector_table_analyze_sample_enumeration_ratio`
+
+- Default: 100
+- Type: Long
+- Unit: -
+- Is mutable: Yes
+- Description: Bounds how many files an external-table (Iceberg) statistics scan lists when it is cut by the scan caps (`connector_table_analyze_scan_rows_cap`, `connector_table_analyze_scan_files_cap`, `connector_table_analyze_scan_bytes_cap`), as a multiple of `connector_table_analyze_scan_files_cap`. Such a scan picks the files it reads by file-path hash over every file in its scope, which means listing them all. After listing this many times the files cap, FE stops listing and picks the files among those listed so far, which keeps FE planning work bounded on tables with very many files. Because the limit follows the files cap, changing the files cap does not change the share of listed files that is read. A value of `0` or less, or no files cap, means no limit.
+- Introduced in: -
+
+### `connector_table_analyze_sample_outlier_budget_ratio`
+
+- Default: 0.05
+- Type: Double
+- Unit: -
+- Is mutable: Yes
+- Description: The share of the sampled read that ANALYZE SAMPLE on an external table may add to read partitions much larger than the others. These partitions, and the partitions holding the null value of a partition column, form their own stratum. Null-value partitions are always read, each within the per-query scan caps, and the row count, null count, and NDV of the table are estimated by stratum from the partition sizes in the connector's metadata. A value of `0` disables stratified sampling.
+- Introduced in: -
+
+### `connector_table_analyze_dropped_partition_stats_cleanup_interval_second`
+
+- Default: 3600
+- Type: Long
+- Unit: Seconds
+- Is mutable: Yes
+- Description: Interval at which the Leader FE periodically deletes the column statistics of dropped partitions of external tables, independent of statistics collections. The cleanup at the end of a collection misses partitions dropped after the table's last collection, or still within `connector_table_analyze_dropped_partition_stats_grace_second` at that time; the periodic cleanup applies the same rule to a bounded number of tables per round. It only cleans columns whose statistics were last collected by a FULL collection; sampled columns are cleaned by their own next collection. Tables with a pending or running collection are skipped. A value of `0` or less disables the periodic cleanup. The periodic cleanup is also disabled when `connector_table_analyze_dropped_partition_stats_grace_second` is `0` or less.
+- Introduced in: v4.2.1
+
+### `connector_table_analyze_dropped_partition_stats_grace_second`
+
+- Default: 86400
+- Type: Long
+- Unit: Seconds
+- Is mutable: Yes
+- Description: How long the column statistics of an external-table partition that no longer exists are kept. At the end of each successful statistics collection, the statistics of partitions missing from the table's current partition list are deleted once none of their rows has been written for longer than this value. Without the cleanup, the statistics of dropped partitions (for example, partitions expired or deleted in Iceberg) keep contributing to the table's row count, NDV, and min/max values. The grace period protects partitions that a concurrent collection has just written but that the current collection's partition list does not include yet. A value of `0` or less disables the cleanup.
+- Introduced in: v4.2.1
+
+### `connector_table_analyze_memory_backoff_budget_second`
+
+- Default: 300
+- Type: Long
+- Unit: Seconds
+- Is mutable: Yes
+- Description: The total time one external-table statistics collection job may spend waiting for a backend to free memory. A collection query that a backend rejects because the backend as a whole is out of memory is retried after a pause rather than counted as a failed partition, because the shortage is caused by other work and passes on its own. That is only true of a short spike: under a sustained shortage every query is rejected, and without this ceiling the job would sleep away its entire `statistic_collect_query_timeout` budget while holding one of the `connector_table_query_trigger_analyze_max_running_task_num` slots, collecting nothing and preventing any other table from being collected. Once the budget is used up the job stops waiting; its failures then count against `statistic_full_statistics_failure_tolerance_ratio` as they did before retries existed, and the job ends early enough to be triggered again after the cluster recovers. A value of `0` or less means unlimited waiting, bounded only by `statistic_collect_query_timeout`.
+- Introduced in: v4.2.0
+
+### `connector_table_query_trigger_analyze_failure_backoff_max_second`
+
+- Default: 1800
+- Type: Long
+- Unit: Seconds
+- Is mutable: Yes
+- Description: The longest a table whose query-triggered analyze keeps failing is left alone before being tried again. A failed collection commits no metadata, so the statistics it was collecting are still missing and the next query asks for them again; the scheduler then runs the same job one tick later, every `connector_table_query_trigger_task_schedule_interval` seconds, for as long as the failure lasts. The interval settings above cannot prevent this, because they are measured against metadata a failed job never wrote. After each consecutive failure the table is left alone for twice as long, starting at one minute and stopping at this ceiling; one successful collection resets it. Manual `ANALYZE` is never held back. A value of `0` or less disables the backoff, restoring a retry on every schedule tick.
+- Introduced in: v4.2.0
+
+>>>>>>> e8c5909 ([BugFix] Split external ANALYZE columns into parallel scan branches (#87300))
 ### `connector_table_query_trigger_analyze_large_table_interval`
 
 - Default: 12 * 3600

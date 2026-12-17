@@ -96,29 +96,16 @@ public class StatisticUtils {
             .add("starrocks_monitor")
             .add("information_schema").build();
 
-    public static ConnectContext buildConnectContext() {
-        return buildConnectContext(TResultSinkType.MYSQL_PROTOCAL);
+    public static ConnectContext buildConnectContextWithWarehouse(long warehouseId) {
+        ConnectContext context = buildConnectContext();
+        context.setCurrentWarehouseId(warehouseId);
+        applyStatsSessionOverrides(context);
+        return context;
     }
 
-    public static ConnectContext buildConnectContext(TResultSinkType connectType) {
-        ConnectContext context;
-        switch (connectType) {
-            case MYSQL_PROTOCAL:
-                context = ConnectContext.buildInner();
-                break;
-            case HTTP_PROTOCAL:
-                context = new HttpConnectContext();
-                break;
-            default:
-                throw new IllegalStateException("Unexpected value: " + connectType);
-        }
-        // Set warehouse FIRST: ConnectContext.setCurrentWarehouse() replaces sessionVariable
-        // with a fresh clone of defaultSessionVariable, which would discard every override
-        // applied below (enable_profile, queryTimeoutS, parallelism, pipeline, CTE reuse, etc.).
-        WarehouseManager manager = GlobalStateMgr.getCurrentState().getWarehouseMgr();
-        Warehouse warehouse = manager.getBackgroundWarehouse();
-        context.setCurrentWarehouse(warehouse.getName());
-
+    // Re-apply the statistics session overrides after a warehouse switch: ConnectContext.setCurrentWarehouse()
+    // replaces sessionVariable with a fresh clone of defaultSessionVariable, discarding everything below.
+    public static void applyStatsSessionOverrides(ConnectContext context) {
         // Note: statistics query does not register query id to QeProcessorImpl::coordinatorMap,
         // but QeProcessorImpl::reportExecStatus will check query id,
         // So we must disable report query status from BE to FE
@@ -143,6 +130,31 @@ public class StatisticUtils {
         context.getSessionVariable().setEnableSPMRewrite(false);
         context.getSessionVariable().setSingleNodeExecPlan(false);
         context.getSessionVariable().setEnablePredicateColLateMaterialize(false);
+    }
+
+    public static ConnectContext buildConnectContext() {
+        return buildConnectContext(TResultSinkType.MYSQL_PROTOCAL);
+    }
+
+    public static ConnectContext buildConnectContext(TResultSinkType connectType) {
+        ConnectContext context;
+        switch (connectType) {
+            case MYSQL_PROTOCAL:
+                context = ConnectContext.buildInner();
+                break;
+            case HTTP_PROTOCAL:
+                context = new HttpConnectContext();
+                break;
+            default:
+                throw new IllegalStateException("Unexpected value: " + connectType);
+        }
+        // Set warehouse FIRST: ConnectContext.setCurrentWarehouse() replaces sessionVariable
+        // with a fresh clone of defaultSessionVariable, which would discard every override
+        // applied below (enable_profile, queryTimeoutS, parallelism, pipeline, CTE reuse, etc.).
+        WarehouseManager manager = GlobalStateMgr.getCurrentState().getWarehouseMgr();
+        Warehouse warehouse = manager.getBackgroundWarehouse();
+        context.setCurrentWarehouse(warehouse.getName());
+        applyStatsSessionOverrides(context);
 
         context.setStatisticsContext(true);
         context.setOnlyReadIcebergCache(true);
