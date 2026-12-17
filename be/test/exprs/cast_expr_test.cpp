@@ -28,6 +28,7 @@
 #include "column/type_traits.h"
 #include "column/variant_column.h"
 #include "column/vectorized_fwd.h"
+#include "exprs/expr_context.h"
 #include "exprs/exprs_test_helper.h"
 #include "exprs/mock_vectorized_expr.h"
 #include "gen_cpp/Exprs_types.h"
@@ -3343,6 +3344,80 @@ TEST_F(VectorizedCastExprTest, floatToIntegerOverflowBoundWithJit) {
     check(TPrimitiveType::DOUBLE, TPrimitiveType::BIGINT, 9223372036854774784.0, false);
     check(TPrimitiveType::DOUBLE, TPrimitiveType::BIGINT, -9223372036854775808.0, false);
     check(TPrimitiveType::DOUBLE, TPrimitiveType::INT, 2147483647.0, false);
+}
+
+// A VARIANT TIMESTAMP_TZ is rendered and converted in the session time zone of the query, not the BE process one.
+static ColumnPtr cast_variant_in_session_zone(const TTypeDesc& to_type_desc, const ColumnPtr& column,
+                                              const std::string& time_zone) {
+    TExprNode cast_expr;
+    cast_expr.opcode = TExprOpcode::CAST;
+    cast_expr.node_type = TExprNodeType::CAST_EXPR;
+    cast_expr.num_children = 1;
+    cast_expr.__isset.opcode = true;
+    cast_expr.__isset.child_type = true;
+    cast_expr.child_type = to_thrift(TYPE_VARIANT);
+    cast_expr.type = to_type_desc;
+    cast_expr.__set_child_type_desc(TypeDescriptor(TYPE_VARIANT).to_thrift());
+
+    ObjectPool pool;
+    Expr* expr = VectorizedCastExprFactory::from_thrift(&pool, cast_expr);
+    CHECK(expr != nullptr);
+    TExprNode child_node;
+    child_node.node_type = TExprNodeType::SLOT_REF;
+    child_node.type = gen_type_desc(TPrimitiveType::VARIANT);
+    child_node.child_type = TPrimitiveType::VARIANT;
+    child_node.num_children = 0;
+    child_node.__isset.child_type = true;
+    auto* child = pool.add(new MockExpr(child_node, column));
+    expr->_children.push_back(child);
+
+    RuntimeState state;
+    CHECK(state.set_timezone(time_zone));
+    ExprContext ctx(expr);
+    CHECK(ctx.prepare(&state).ok());
+    auto result = expr->evaluate(&ctx, nullptr);
+    ctx.close(&state);
+    return result;
+}
+
+TEST_F(VectorizedCastExprTest, variant_timestamp_tz_uses_session_time_zone) {
+    // 2024-01-02 03:04:05.123456 UTC as a VARIANT TIMESTAMP_TZ (microseconds since the epoch).
+    const int64_t micros = 1704164645123456L;
+    std::string value(1 + sizeof(int64_t), '\0');
+    value[0] = static_cast<char>(static_cast<uint8_t>(VariantType::TIMESTAMP_TZ) << VariantValue::kValueHeaderBitShift);
+    memcpy(value.data() + 1, &micros, sizeof(micros)); // little-endian host
+    auto make_column = [&]() {
+        auto column = VariantColumn::create();
+        column->append(VariantRowValue(VariantMetadata::kEmptyMetadata, value));
+        return ColumnPtr(std::move(column));
+    };
+
+    const auto as_string = [&](const std::string& tz) {
+        auto result = cast_variant_in_session_zone(gen_type_desc(TPrimitiveType::VARCHAR), make_column(), tz);
+        EXPECT_EQ(1, result->size());
+        EXPECT_FALSE(result->is_null(0));
+        return ColumnViewer<TYPE_VARCHAR>(result).value(0).to_string();
+    };
+    EXPECT_EQ(R"("2024-01-02 03:04:05.123456+00:00")", as_string("UTC"));
+    EXPECT_EQ(R"("2024-01-02 11:04:05.123456+08:00")", as_string("Asia/Shanghai"));
+
+    const auto as_json = [&](const std::string& tz) {
+        auto result = cast_variant_in_session_zone(gen_type_desc(TPrimitiveType::JSON), make_column(), tz);
+        EXPECT_EQ(1, result->size());
+        EXPECT_FALSE(result->is_null(0));
+        return ColumnViewer<TYPE_JSON>(result).value(0)->to_string().value_or("");
+    };
+    EXPECT_EQ(R"("2024-01-02 03:04:05.123456+00:00")", as_json("UTC"));
+    EXPECT_EQ(R"("2024-01-02 11:04:05.123456+08:00")", as_json("Asia/Shanghai"));
+
+    const auto as_datetime = [&](const std::string& tz) {
+        auto result = cast_variant_in_session_zone(gen_type_desc(TPrimitiveType::DATETIME), make_column(), tz);
+        EXPECT_EQ(1, result->size());
+        EXPECT_FALSE(result->is_null(0));
+        return ColumnViewer<TYPE_DATETIME>(result).value(0).to_string();
+    };
+    EXPECT_EQ("2024-01-02 03:04:05.123456", as_datetime("UTC"));
+    EXPECT_EQ("2024-01-02 11:04:05.123456", as_datetime("Asia/Shanghai"));
 }
 
 } // namespace starrocks
