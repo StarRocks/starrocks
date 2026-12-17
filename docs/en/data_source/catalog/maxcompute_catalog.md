@@ -191,6 +191,23 @@ You can use one of the following syntaxes to view the schema of a MaxCompute tab
    SELECT count(*) FROM <table_name> LIMIT 10;
    ```
 
+### Use the native MaxCompute reader
+
+StarRocks uses the JNI reader by default. After you upgrade all FEs, BEs, and CNs, you can enable the native reader for the current session. The FE still plans splits with the MaxCompute Java SDK. The BE or CN reads ZSTD-compressed Arrow data directly from Tunnel. Both `size` and `row_offset` split policies are supported.
+
+```SQL
+SET enable_odps_native_reader = true;
+EXPLAIN SELECT * FROM <table_name>;
+```
+
+Look for `ODPS READER: NATIVE` in the scan node. The native reader does not support dictionary-encoded Arrow columns. If a projected column uses this encoding, the query fails. Run `SET enable_odps_native_reader = false;` and retry with the JNI reader.
+
+#### Data type considerations
+
+- To read columns mapped to StarRocks `DECIMAL`, the native reader requires [Fast DECIMAL](../../sql-reference/data-types/numeric/DECIMAL.md) (`enable_decimal_v3 = true`, the default).
+- When converting MaxCompute `DATETIME` and `TIMESTAMP` values, the native reader uses the local time zone of the BE or CN process. The JNI reader uses the default time zone of its JVM. Set both to the same time zone on all nodes before switching readers. Changing the SQL session time zone alone does not align these settings.
+- The order of entries in a `MAP` can differ between readers. For repeated keys, the native reader keeps the last value. If two distinct timestamp keys convert to the same StarRocks `DATETIME` value, the query fails. This can happen when the keys differ only below microsecond precision.
+
 ## Load data from MaxCompute
 
 Suppose that there is an OLAP table named `olap_tbl` in your StarRock cluster and there is a table named `mc_table` in your MaxCompute cluster. You can transform and load the data from the MaxCompute table `mc_table` into the StarRocks table `olap_tbl` like below:

@@ -191,6 +191,23 @@ DROP CATALOG odps_catalog;
    SELECT count(*) FROM <table_name> LIMIT 10;
    ```
 
+### 使用 MaxCompute 原生读取器
+
+StarRocks 默认使用 JNI 读取器。升级所有 FE、BE 和 CN 后，可在当前会话开启原生读取器。FE 仍使用 MaxCompute Java SDK 划分数据分片，BE 或 CN 直接从 Tunnel 读取经过 ZSTD 压缩的 Arrow 数据。原生读取器支持 `size` 和 `row_offset` 两种分片策略。
+
+```SQL
+SET enable_odps_native_reader = true;
+EXPLAIN SELECT * FROM <table_name>;
+```
+
+扫描节点显示 `ODPS READER: NATIVE` 表示已选择原生读取器。原生读取器暂不支持采用字典编码的 Arrow 列。如果查询需要读取这类列，查询会报错。执行 `SET enable_odps_native_reader = false;` 后可使用 JNI 读取器重试。
+
+#### 数据类型注意事项
+
+- 读取映射为 StarRocks `DECIMAL` 的列时，原生读取器要求启用 [Fast DECIMAL](../../sql-reference/data-types/numeric/DECIMAL.md)（默认值为 `enable_decimal_v3 = true`）。
+- 转换 MaxCompute 的 `DATETIME` 和 `TIMESTAMP` 值时，原生读取器使用 BE 或 CN 进程的本地时区，JNI 读取器使用 JVM 的默认时区。切换读取器前，请确保所有节点上的这两种时区设置一致。仅修改 SQL 会话时区无法消除该差异。
+- 两种读取器返回的 `MAP` 元素顺序可能不同。对于重复的键，原生读取器保留最后一个值。如果两个不同的时间戳键转换为相同的 StarRocks `DATETIME` 值，查询会失败。例如，两个键可能仅在微秒以下的精度上有差异。
+
 ## 从 MaxCompute 导入数据
 
 假设您的 StarRocks 集群中有一个名为 `olap_tbl` 的 OLAP 表，并且您的 MaxCompute 集群中有一个名为 `mc_table` 的表。您可以将 MaxCompute 表 `mc_table` 中的数据转换并导入到 StarRocks 表 `olap_tbl` 中，如下所示：

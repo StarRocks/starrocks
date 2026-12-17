@@ -16,7 +16,9 @@
 
 #include <functional>
 #include <memory>
+#include <stop_token>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/runtime_profile.h"
@@ -87,6 +89,8 @@ public:
     }
     void set_predicates(const std::vector<ExprContext*>& predicates) { _conjunct_ctxs = predicates; }
     void set_runtime_filters(RuntimeFilterProbeCollector* runtime_filters) { _runtime_filters = runtime_filters; }
+    // A driver can finish (e.g. LIMIT) while the query continues and a source is blocked on I/O.
+    void set_scan_stop_token(std::stop_token token) { _scan_stop = std::move(token); }
     void set_read_limit(const uint64_t limit) { _read_limit = limit; }
     void set_split_context(pipeline::ScanSplitContext* split_context) { _split_context = split_context; }
     virtual Status parse_runtime_filters(RuntimeState* state);
@@ -106,6 +110,7 @@ public:
     }
 
 protected:
+    std::stop_token _scan_stop;
     int64_t _read_limit = -1; // no limit
     bool _has_any_predicate = false;
     std::vector<ExprContext*> _conjunct_ctxs;

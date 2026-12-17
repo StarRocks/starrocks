@@ -38,6 +38,7 @@
 #include "connector/hive/scanner/hdfs_scanner_partition.h"
 #include "connector/hive/scanner/hdfs_scanner_text.h"
 #include "connector/hive/scanner/jni_scanner.h"
+#include "connector/hive/scanner/odps/odps_native_scanner.h"
 #include "exprs/chunk_predicate_evaluator.h"
 #include "exprs/column_access_path_resolver.h"
 #include "exprs/expr.h"
@@ -1053,6 +1054,10 @@ Status HiveDataSource::_init_scanner(RuntimeState* state) {
         scanner = create_hudi_jni_scanner(jni_scanner_create_options).release();
     } else if (use_odps_jni_reader) {
         scanner = create_odps_jni_scanner(jni_scanner_create_options).release();
+    } else if (scan_range.__isset.odps_split_infos && scan_range.__isset.use_odps_jni_reader) {
+        ASSIGN_OR_RETURN(auto native, OdpsNativeScanner::create(scan_range.odps_split_infos,
+                                                                fsOptions.cloud_configuration, _scan_stop));
+        scanner = native.release();
     } else if (use_iceberg_jni_metadata_reader) {
         scanner = create_iceberg_metadata_jni_scanner(jni_scanner_create_options).release();
     } else if (use_kudu_jni_reader) {

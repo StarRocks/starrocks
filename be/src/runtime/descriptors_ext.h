@@ -225,6 +225,7 @@ public:
     OdpsTableDescriptor(const TTableDescriptor& tdesc, ObjectPool* pool,
                         std::pmr::memory_resource* mr = std::pmr::get_default_resource());
     ~OdpsTableDescriptor() override = default;
+    const std::vector<TColumn>& columns() const { return _columns; }
     bool has_partition() const override { return false; }
     std::string_view get_database_name() const;
     std::string_view get_table_name() const;

@@ -380,13 +380,18 @@ void ConnectorScanOperator::do_close(RuntimeState* state) {
     }
 }
 
+Status ConnectorScanOperator::set_finishing(RuntimeState* state) {
+    _scan_stop.request_stop();
+    return ScanOperator::set_finishing(state);
+}
+
 ChunkSourcePtr ConnectorScanOperator::create_chunk_source(MorselPtr morsel, int32_t chunk_source_index) {
     auto* scan_node = down_cast<ConnectorScanNode*>(_scan_node);
     auto* factory = down_cast<ConnectorScanOperatorFactory*>(_factory);
 
     return std::make_shared<ConnectorChunkSource>(this, _chunk_source_profiles[chunk_source_index].get(),
                                                   std::move(morsel), scan_node, factory->get_chunk_buffer(),
-                                                  _enable_adaptive_io_tasks);
+                                                  _enable_adaptive_io_tasks, _scan_stop.get_token());
 }
 
 bool ConnectorScanOperator::_can_reuse_chunk_source_for(Morsel& morsel) const {
@@ -807,7 +812,7 @@ int64_t ConnectorScanOperator::get_scan_table_id() const {
 // ==================== ConnectorChunkSource ====================
 ConnectorChunkSource::ConnectorChunkSource(ScanOperator* op, RuntimeProfile* runtime_profile, MorselPtr&& morsel,
                                            ConnectorScanNode* scan_node, BalancedChunkBuffer& chunk_buffer,
-                                           bool enable_adaptive_io_tasks)
+                                           bool enable_adaptive_io_tasks, std::stop_token scan_stop)
         : ChunkSource(op, runtime_profile, std::move(morsel), chunk_buffer),
           _scan_node(scan_node),
           _limit(scan_node->limit()),
@@ -830,6 +835,7 @@ ConnectorChunkSource::ConnectorChunkSource(ScanOperator* op, RuntimeProfile* run
     _is_split_source_morsel = can_generate_split_tasks(scan_morsel, op->morsel_queue());
 
     _data_source = scan_node->data_source_provider()->create_data_source(*scan_range);
+    _data_source->set_scan_stop_token(std::move(scan_stop));
     _data_source->set_driver_sequence(op->get_driver_sequence());
     _data_source->set_split_context(split_context);
 

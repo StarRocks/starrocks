@@ -42,13 +42,15 @@ public class OdpsSplitsInfo {
     private final Map<String, String> properties;
     private final TableBatchReadSession session;
     private final SplitPolicy splitPolicy;
+    private final boolean useNativeReader;
 
     public OdpsSplitsInfo(List<InputSplit> splits, TableBatchReadSession session, SplitPolicy splitPolicy,
-                          Map<String, String> properties) {
+                          Map<String, String> properties, boolean useNativeReader) {
         this.splits = splits;
         this.session = session;
         this.splitPolicy = splitPolicy;
-        this.properties = properties;
+        this.properties = properties == null ? Map.of() : Map.copyOf(properties);
+        this.useNativeReader = useNativeReader;
     }
 
     public boolean isEmpty() {
@@ -69,6 +71,10 @@ public class OdpsSplitsInfo {
 
     public Map<String, String> getProperties() {
         return properties;
+    }
+
+    public boolean useNativeReader() {
+        return useNativeReader;
     }
 
     public String getSerializeSession() {
