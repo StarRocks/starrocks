@@ -16,6 +16,8 @@
 
 #include <gtest/gtest.h>
 
+#include <string_view>
+
 #include "base/testutil/parallel_test.h"
 #include "column/binary_column.h"
 #include "column/chunk_extra_data.h"
@@ -24,6 +26,8 @@
 #include "column/datum_tuple.h"
 #include "column/field.h"
 #include "column/fixed_length_column.h"
+#include "column/geo_column.h"
+#include "column/nullable_column.h"
 #include "column/vectorized_fwd.h"
 #include "testutil/column_test_helper.h"
 
@@ -106,6 +110,62 @@ public:
         return columns;
     }
 };
+
+TEST_F(ChunkTest, NativeGeoRowDiagnostics) {
+    const Slice empty_linestring("\x01\x02\0\0\0\0\0\0\0", 9);                   // Little-endian LINESTRING EMPTY.
+    const Slice point("\x01\x01\0\0\0\0\0\0\0\0\0\xf0\x3f\0\0\0\0\0\0\x40", 21); // POINT (1 2).
+
+    GeoColumnDescriptor geography_desc;
+    geography_desc.type.logical_type = GEO_LOGICAL_TYPE_GEOGRAPHY;
+    geography_desc.type.crs = "OGC:CRS84";
+    geography_desc.type.edge_algorithm = GEO_EDGE_ALGORITHM_SPHERICAL;
+    auto geography = GeoColumn::create(geography_desc);
+    geography->append_wkb(point);
+    geography->append_wkb(empty_linestring);
+    geography->append_default();
+
+    GeoColumnDescriptor geometry_desc;
+    geometry_desc.type.logical_type = GEO_LOGICAL_TYPE_GEOMETRY;
+    geometry_desc.type.crs = "EPSG:3857";
+    geometry_desc.type.edge_algorithm = GEO_EDGE_ALGORITHM_PLANAR;
+    auto geometry = GeoColumn::create(geometry_desc);
+    geometry->append_wkb(point);
+
+    const auto* geography_data = geography.get();
+    const auto* geometry_data = geometry.get();
+    auto nulls = NullColumn::create();
+    nulls->append(0);
+    nulls->append(0);
+    nulls->append(1);
+    auto names = BinaryColumn::create();
+    names->append(Slice("row", 3));
+    MutableChunk mutable_chunk;
+    mutable_chunk.append_column(make_mutable_column(1, 3), 0);
+    mutable_chunk.append_column(NullableColumn::create(std::move(geography), std::move(nulls)), 1);
+    mutable_chunk.append_column(ConstColumn::create(std::move(names), 3), 2);
+    auto null_geometry = NullableColumn::create(GeoColumn::create(geometry_desc), NullColumn::create());
+    ASSERT_TRUE(null_geometry->append_nulls(1));
+    mutable_chunk.append_column(ConstColumn::create(std::move(null_geometry), 3), 3);
+    mutable_chunk.append_column(ConstColumn::create(std::move(geometry), 3), 4);
+
+    const auto check = [](const auto& chunk) {
+        EXPECT_EQ("[1, <GEO omitted>, CONST: 'row', CONST: NULL, <GEO omitted>]", chunk.debug_row(0));
+        EXPECT_EQ("[2, <GEO omitted>, CONST: 'row', CONST: NULL, <GEO omitted>]", chunk.debug_row(1));
+        EXPECT_EQ("[3, NULL, CONST: 'row', CONST: NULL, <GEO omitted>]", chunk.debug_row(2));
+        EXPECT_EQ("1|<GEO omitted>|CONST: 'row'|CONST: NULL|<GEO omitted>", chunk.rebuild_csv_row(0, "|"));
+        EXPECT_EQ("2,<GEO omitted>,CONST: 'row',CONST: NULL,<GEO omitted>", chunk.rebuild_csv_row(1, ","));
+        EXPECT_EQ("3,NULL,CONST: 'row',CONST: NULL,<GEO omitted>", chunk.rebuild_csv_row(2, ","));
+    };
+    check(mutable_chunk);
+    Chunk chunk(std::move(mutable_chunk));
+    check(chunk);
+    EXPECT_EQ(static_cast<std::string_view>(point), static_cast<std::string_view>(geography_data->get_wkb(0)));
+    EXPECT_EQ(static_cast<std::string_view>(empty_linestring),
+              static_cast<std::string_view>(geography_data->get_wkb(1)));
+    EXPECT_EQ(static_cast<std::string_view>(point), static_cast<std::string_view>(geometry_data->get_wkb(0)));
+    EXPECT_EQ(geography_desc, geography_data->descriptor());
+    EXPECT_EQ(geometry_desc, geometry_data->descriptor());
+}
 
 // NOLINTNEXTLINE
 TEST_F(ChunkTest, test_remove_column_by_slot_id) {

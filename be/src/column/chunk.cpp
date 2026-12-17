@@ -435,25 +435,35 @@ void Chunk::check_or_die() {
 }
 #endif
 
+static void append_row_debug_item(std::ostream& out, const Column* column, size_t row) {
+    // This placeholder is for row diagnostics only. Generic GEO rendering remains unsupported.
+    if (ColumnHelper::get_data_column(column)->is_geo() && !column->is_null(row)) {
+        out << "<GEO omitted>";
+        return;
+    }
+    out << column->debug_item(row);
+}
+
 std::string Chunk::debug_row(size_t index) const {
     std::stringstream os;
     os << "[";
     for (size_t col = 0; col < _columns.size() - 1; ++col) {
-        os << _columns[col]->debug_item(index);
+        append_row_debug_item(os, _columns[col].get(), index);
         os << ", ";
     }
-    os << _columns[_columns.size() - 1]->debug_item(index) << "]";
+    append_row_debug_item(os, _columns.back().get(), index);
+    os << "]";
     return os.str();
 }
 
 std::string Chunk::rebuild_csv_row(size_t index, const std::string& delimiter) const {
     std::stringstream os;
     for (size_t col = 0; col < _columns.size() - 1; ++col) {
-        os << _columns[col]->debug_item(index);
+        append_row_debug_item(os, _columns[col].get(), index);
         os << delimiter;
     }
     if (_columns.size() > 0) {
-        os << _columns[_columns.size() - 1]->debug_item(index);
+        append_row_debug_item(os, _columns.back().get(), index);
     }
     return os.str();
 }
@@ -1018,21 +1028,22 @@ std::string MutableChunk::debug_row(size_t index) const {
     std::stringstream os;
     os << "[";
     for (size_t col = 0; col < _columns.size() - 1; ++col) {
-        os << _columns[col]->debug_item(index);
+        append_row_debug_item(os, _columns[col].get(), index);
         os << ", ";
     }
-    os << _columns[_columns.size() - 1]->debug_item(index) << "]";
+    append_row_debug_item(os, _columns.back().get(), index);
+    os << "]";
     return os.str();
 }
 
 std::string MutableChunk::rebuild_csv_row(size_t index, const std::string& delimiter) const {
     std::stringstream os;
     for (size_t col = 0; col < _columns.size() - 1; ++col) {
-        os << _columns[col]->debug_item(index);
+        append_row_debug_item(os, _columns[col].get(), index);
         os << delimiter;
     }
     if (_columns.size() > 0) {
-        os << _columns[_columns.size() - 1]->debug_item(index);
+        append_row_debug_item(os, _columns.back().get(), index);
     }
     return os.str();
 }
