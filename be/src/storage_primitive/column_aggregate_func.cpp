@@ -18,6 +18,7 @@
 
 #include "base/bit/bit_util.h"
 #include "column/array_column.h"
+#include "column/geo_column.h"
 #include "column/map_column.h"
 #include "column/struct_column.h"
 #include "column/vectorized_fwd.h"
@@ -397,6 +398,8 @@ ValueColumnAggregatorPtr create_value_aggregator(LogicalType type, StorageAggreg
             CASE_REPLACE(TYPE_OBJECT, BitmapColumn, BitmapValue)
             CASE_REPLACE(TYPE_PERCENTILE, PercentileColumn, PercentileValue)
             CASE_REPLACE(TYPE_JSON, JsonColumn, ColumnRefState)
+            CASE_REPLACE(TYPE_GEOGRAPHY, GeoColumn, ColumnRefState)
+            CASE_REPLACE(TYPE_GEOMETRY, GeoColumn, ColumnRefState)
             CASE_DEFAULT_WARNING(type)
         }
     }
