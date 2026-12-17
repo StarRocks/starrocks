@@ -158,8 +158,15 @@ DEFINE_UNARY_FN_WITH_IMPL(TimeToNumber, value) {
     return timestamp::time_to_literal(value);
 }
 
+// The session time zone of the query evaluating `context`, or the process zone outside a query.
+static inline cctz::time_zone session_zone(const ExprContext* context) {
+    return (context != nullptr && context->runtime_state() != nullptr) ? context->runtime_state()->timezone_obj()
+                                                                       : cctz::local_time_zone();
+}
+
+// `zone` renders VARIANT timestamps with time zone; callers that have a query pass its session time zone.
 template <LogicalType FromType, LogicalType ToType, bool AllowThrowException>
-static ColumnPtr cast_to_json_fn(ColumnPtr& column) {
+static ColumnPtr cast_to_json_fn(ColumnPtr& column, const cctz::time_zone& zone) {
     ColumnViewer<FromType> viewer(column);
     ColumnBuilder<TYPE_JSON> builder(viewer.size());
 
@@ -208,7 +215,7 @@ static ColumnPtr cast_to_json_fn(ColumnPtr& column) {
             std::string str = CastToString::apply<RunTimeCppType<FromType>, std::string>(v);
             value = JsonValue::from_string(str);
         } else if constexpr (lt_is_variant<FromType>) {
-            auto json_str = static_cast<VariantRowValue*>(viewer.value(row))->to_json(cctz::local_time_zone());
+            auto json_str = static_cast<VariantRowValue*>(viewer.value(row))->to_json(zone);
             if (!json_str.ok()) {
                 overflow = true;
             } else {
@@ -243,6 +250,11 @@ static ColumnPtr cast_to_json_fn(ColumnPtr& column) {
 }
 
 template <LogicalType FromType, LogicalType ToType, bool AllowThrowException>
+static ColumnPtr cast_to_json_fn(ColumnPtr& column) {
+    return cast_to_json_fn<FromType, ToType, AllowThrowException>(column, cctz::local_time_zone());
+}
+
+template <LogicalType FromType, LogicalType ToType, bool AllowThrowException>
 static ColumnPtr cast_from_json_fn(ColumnPtr& column) {
     ColumnViewer<TYPE_JSON> viewer(column);
     ColumnBuilder<ToType> builder(viewer.size());
@@ -266,8 +278,9 @@ static ColumnPtr cast_from_json_fn(ColumnPtr& column) {
     return builder.build(column->is_constant());
 }
 
+// `zone` renders and converts VARIANT timestamps with time zone; callers that have a query pass its session time zone.
 template <LogicalType FromType, LogicalType ToType, bool AllowThrowException>
-static ColumnPtr cast_from_variant_fn(ColumnPtr& column) {
+static ColumnPtr cast_from_variant_fn(ColumnPtr& column, const cctz::time_zone& zone) {
     ColumnViewer<TYPE_VARIANT> viewer(column);
     ColumnBuilder<ToType> builder(viewer.size());
 
@@ -283,7 +296,7 @@ static ColumnPtr cast_from_variant_fn(ColumnPtr& column) {
             continue;
         }
 
-        auto status = cast_variant_value_to<ToType, AllowThrowException>(*variant, cctz::local_time_zone(), builder);
+        auto status = cast_variant_value_to<ToType, AllowThrowException>(*variant, zone, builder);
         if (!status.ok()) {
             if constexpr (AllowThrowException) {
                 THROW_RUNTIME_ERROR_WITH_TYPES_AND_VALUE(FromType, ToType, variant->to_string());
@@ -293,6 +306,11 @@ static ColumnPtr cast_from_variant_fn(ColumnPtr& column) {
     }
 
     return builder.build(column->is_constant());
+}
+
+template <LogicalType FromType, LogicalType ToType, bool AllowThrowException>
+static ColumnPtr cast_from_variant_fn(ColumnPtr& column) {
+    return cast_from_variant_fn<FromType, ToType, AllowThrowException>(column, cctz::local_time_zone());
 }
 
 template <LogicalType FromType, LogicalType ToType, bool AllowThrowException>
@@ -1196,6 +1214,8 @@ public:
                             FromType, TYPE_DOUBLE>(column);
                 }
                 result_column = CastFn<TYPE_DOUBLE, TYPE_JSON, AllowThrowException>::cast_fn(std::move(double_column));
+            } else if constexpr (FromType == TYPE_VARIANT) {
+                result_column = cast_to_json_fn<FromType, ToType, AllowThrowException>(column, session_zone(context));
             } else {
                 result_column = CastFn<FromType, ToType, AllowThrowException>::cast_fn(std::move(column));
             }
@@ -1208,6 +1228,10 @@ public:
                     return VectorizedUnaryFunction<DecimalFrom<OverflowMode::OUTPUT_NULL>>::evaluate<FromType, ToType>(
                             column, to_type.precision, to_type.scale);
                 }
+            } else if constexpr (FromType == TYPE_VARIANT) {
+                result_column =
+                        cast_from_variant_fn<FromType, ToType, AllowThrowException>(column, session_zone(context))
+                                ->as_mutable_ptr();
             } else {
                 result_column =
                         CastFn<FromType, ToType, AllowThrowException>::cast_fn(std::move(column))->as_mutable_ptr();
@@ -1568,7 +1592,7 @@ public:
         }
 
         if constexpr (Type == TYPE_VARIANT) {
-            return cast_from_variant_fn<TYPE_VARIANT, TYPE_VARCHAR, AllowThrowException>(column);
+            return cast_from_variant_fn<TYPE_VARIANT, TYPE_VARCHAR, AllowThrowException>(column, session_zone(context));
         }
 
         return _evaluate_string(context, std::move(column));
