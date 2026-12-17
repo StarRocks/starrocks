@@ -97,7 +97,10 @@ public class SplitTwoPhaseAggRule extends SplitAggregateRule {
 
         long localAggLimit = Operator.DEFAULT_LIMIT;
         boolean isOnlyGroupBy = aggOp.getAggregations().isEmpty();
-        if (isOnlyGroupBy && aggOp.getLimit() < context.getSessionVariable().cboPushDownDistinctLimit()) {
+        // A HAVING predicate stays on the global aggregation, so the first groups a local aggregation emits may all
+        // be filtered out there: stopping the local aggregation after LIMIT groups would lose the groups that pass
+        if (isOnlyGroupBy && aggOp.getPredicate() == null &&
+                aggOp.getLimit() < context.getSessionVariable().cboPushDownDistinctLimit()) {
             localAggLimit = aggOp.getLimit();
         }
 
