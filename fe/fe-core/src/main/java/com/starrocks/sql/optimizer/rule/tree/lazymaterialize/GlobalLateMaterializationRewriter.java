@@ -52,6 +52,7 @@ import com.starrocks.sql.optimizer.operator.physical.PhysicalScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalTableFunctionOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalTopNOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CloneOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnDict;
@@ -601,8 +602,10 @@ public class GlobalLateMaterializationRewriter {
             }
             context.needLookupSources.add(identifyOperator);
 
-            final ColumnRefSet predicateUsedColumns = handler.predicateUsedColumns(scanOperator);
-            recordMaterializedBefore(predicateUsedColumns, scanOperator, context);
+            final ColumnRefSet scanReadColumns = new ColumnRefSet();
+            scanReadColumns.union(handler.predicateUsedColumns(scanOperator));
+            scanReadColumns.union(handler.nonFetchableColumns(scanOperator));
+            recordMaterializedBefore(scanReadColumns, scanOperator, context);
 
             return null;
         }
@@ -1373,7 +1376,10 @@ public class GlobalLateMaterializationRewriter {
                     final ColumnRefOperator mapped =
                             columnRefFactory.create(column, column.getType(), column.isNullable());
                     newRowIdColumns.add(mapped);
-                    columnRefMap.put(mapped, column);
+                    // The locator can be a column the query reads itself (the scan re-uses the query's own
+                    // _tablet_id_ ref), so the projection may already pass it through. Copy it then: two outputs
+                    // must not share one input column (see CloneDuplicateColRefRule, which already ran).
+                    columnRefMap.put(mapped, columnRefMap.containsValue(column) ? new CloneOperator(column) : column);
                     context.resolver.addProjection(mapped, column);
                 }
 
