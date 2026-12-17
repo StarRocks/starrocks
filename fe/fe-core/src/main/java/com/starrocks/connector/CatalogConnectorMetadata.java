@@ -132,6 +132,11 @@ public class CatalogConnectorMetadata implements ConnectorMetadata, DelegatingCo
     }
 
     @Override
+    public boolean hasSelfInfoSchema() {
+        return normal.hasSelfInfoSchema();
+    }
+
+    @Override
     public List<String> listDbNames(ConnectContext context) {
         return ImmutableList.<String>builder()
                 .addAll(this.normal.listDbNames(context))
