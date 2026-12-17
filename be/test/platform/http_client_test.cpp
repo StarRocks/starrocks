@@ -27,6 +27,7 @@
 #include "platform/http/http_auth.h"
 #include "platform/http/http_channel.h"
 #include "platform/http/http_handler.h"
+#include "platform/http/http_method.h"
 #include "platform/http/http_request.h"
 
 namespace starrocks {
@@ -71,6 +72,14 @@ public:
     }
 };
 
+// Replies with "<method received>:<body received>"
+class HttpClientTestMethodEchoHandler : public HttpHandler {
+public:
+    void handle(HttpRequest* req) override {
+        HttpChannel::send_reply(req, to_method_desc(req->method()) + ":" + req->get_request_body());
+    }
+};
+
 class HttpClientTestNotFoundHandler : public HttpHandler {
 public:
     void handle(HttpRequest* req) override { HttpChannel::send_reply(req, HttpStatus::NOT_FOUND, "Not Found"); }
@@ -108,6 +117,7 @@ static HttpClientTestSimplePostHandler s_simple_post_handler = HttpClientTestSim
 static HttpClientTestNotFoundHandler s_not_found_handler = HttpClientTestNotFoundHandler();
 static HttpClientTestHeaderHandler s_header_handler = HttpClientTestHeaderHandler();
 static HttpClientTestMultiHeaderHandler s_multi_header_handler = HttpClientTestMultiHeaderHandler();
+static HttpClientTestMethodEchoHandler s_method_echo_handler = HttpClientTestMethodEchoHandler();
 
 static EvHttpServer* s_server = nullptr;
 static int real_port = 0;
@@ -127,6 +137,8 @@ public:
         s_server->register_handler(POST, "/simple_post_failed", &s_not_found_handler);
         s_server->register_handler(GET, "/header_test", &s_header_handler);
         s_server->register_handler(GET, "/multi_header_test", &s_multi_header_handler);
+        s_server->register_handler(PUT, "/method_echo", &s_method_echo_handler);
+        s_server->register_handler(POST, "/method_echo", &s_method_echo_handler);
         ASSERT_OK(s_server->start());
         real_port = s_server->get_real_port();
         ASSERT_NE(0, real_port);
@@ -287,6 +299,38 @@ TEST_F(HttpClientTest, post_normal) {
     ASSERT_TRUE(st.ok());
     ASSERT_EQ(response.length(), request_body.length());
     ASSERT_STREQ(response.c_str(), request_body.c_str());
+}
+
+// set_method(PUT) + set_payload() must be sent as PUT, in either call order
+TEST_F(HttpClientTest, put_with_payload) {
+    {
+        HttpClient client;
+        ASSERT_OK(client.init(hostname + "/method_echo"));
+        client.set_method(PUT);
+        client.set_payload("put body");
+        std::string response;
+        ASSERT_OK(client.execute(&response));
+        ASSERT_EQ("PUT:put body", response);
+    }
+    {
+        HttpClient client;
+        ASSERT_OK(client.init(hostname + "/method_echo"));
+        client.set_payload("put body");
+        client.set_method(PUT);
+        std::string response;
+        ASSERT_OK(client.execute(&response));
+        ASSERT_EQ("PUT:put body", response);
+    }
+}
+
+// set_payload() alone is still a POST
+TEST_F(HttpClientTest, payload_without_method_is_post) {
+    HttpClient client;
+    ASSERT_OK(client.init(hostname + "/method_echo"));
+    client.set_payload("post body");
+    std::string response;
+    ASSERT_OK(client.execute(&response));
+    ASSERT_EQ("POST:post body", response);
 }
 
 TEST_F(HttpClientTest, post_failed) {

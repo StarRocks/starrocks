@@ -28,6 +28,7 @@
 #include "platform/http/ev_http_server.h"
 #include "platform/http/http_channel.h"
 #include "platform/http/http_handler.h"
+#include "platform/http/http_method.h"
 #include "platform/http/http_request.h"
 #include "runtime/runtime_state.h"
 #include "testutil/column_test_helper.h"
@@ -1370,6 +1371,19 @@ public:
     }
 };
 
+// Echoes the method the server actually received together with the request body and the
+// Content-Length and Transfer-Encoding headers that framed it
+class HttpRequestTestMethodEchoHandler : public HttpHandler {
+public:
+    void handle(HttpRequest* req) override {
+        std::string resp = "{\"method\":\"" + to_method_desc(req->method()) + "\",\"body\":\"" +
+                           req->get_request_body() + "\",\"content_length\":\"" + req->header("Content-Length") +
+                           "\",\"transfer_encoding\":\"" + req->header("Transfer-Encoding") + "\"}";
+        req->add_output_header("Content-Type", "application/json");
+        HttpChannel::send_reply(req, resp);
+    }
+};
+
 class HttpRequestTestErrorHandler : public HttpHandler {
 public:
     void handle(HttpRequest* req) override { HttpChannel::send_error(req, HttpStatus::INTERNAL_SERVER_ERROR); }
@@ -1380,6 +1394,7 @@ static HttpRequestTestTextHandler s_integ_text_handler;
 static HttpRequestTestEchoHandler s_integ_echo_handler;
 static HttpRequestTestHeaderEchoHandler s_integ_header_echo_handler;
 static HttpRequestTestErrorHandler s_integ_error_handler;
+static HttpRequestTestMethodEchoHandler s_integ_method_echo_handler;
 static EvHttpServer* s_integ_server = nullptr;
 static int s_integ_port = 0;
 static std::string s_integ_base_url;
@@ -1393,6 +1408,8 @@ protected:
         s_integ_server->register_handler(POST, "/echo", &s_integ_echo_handler);
         s_integ_server->register_handler(GET, "/headers", &s_integ_header_echo_handler);
         s_integ_server->register_handler(GET, "/error500", &s_integ_error_handler);
+        s_integ_server->register_handler(PUT, "/method_echo", &s_integ_method_echo_handler);
+        s_integ_server->register_handler(POST, "/method_echo", &s_integ_method_echo_handler);
         ASSERT_OK(s_integ_server->start());
         s_integ_port = s_integ_server->get_real_port();
         ASSERT_NE(0, s_integ_port);
@@ -1528,6 +1545,48 @@ TEST_F(HttpRequestIntegrationTest, PostEchoBody) {
     // Echo handler returns the body we sent
     EXPECT_TRUE(response.find("\"key\"") != std::string::npos);
     EXPECT_TRUE(response.find("\"value\"") != std::string::npos);
+}
+
+// PUT with a body must reach the server as PUT (it used to be sent as POST because
+// CURLOPT_POSTFIELDS overrode CURLOPT_UPLOAD)
+TEST_F(HttpRequestIntegrationTest, PutWithBodyKeepsMethod) {
+    auto columns = make_columns(s_integ_base_url + "/method_echo", "PUT", "putdata");
+    auto result = HttpRequestFunctions::http_request(_ctx.get(), columns);
+    ASSERT_TRUE(result.ok());
+    ASSERT_FALSE(result.value()->is_null(0));
+
+    std::string response = get_response(result.value());
+    EXPECT_TRUE(response.find("\"status\": 200") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("\"method\":\"PUT\"") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("\"body\":\"putdata\"") != std::string::npos) << response;
+}
+
+// PUT without a body is still a PUT and carries an empty body, sent as Content-Length: 0 rather than
+// as a chunked upload read from stdin
+TEST_F(HttpRequestIntegrationTest, PutWithoutBody) {
+    auto columns = make_columns(s_integ_base_url + "/method_echo", "PUT");
+    auto result = HttpRequestFunctions::http_request(_ctx.get(), columns);
+    ASSERT_TRUE(result.ok());
+    ASSERT_FALSE(result.value()->is_null(0));
+
+    std::string response = get_response(result.value());
+    EXPECT_TRUE(response.find("\"status\": 200") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("\"method\":\"PUT\"") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("\"body\":\"\"") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("\"content_length\":\"0\"") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("\"transfer_encoding\":\"\"") != std::string::npos) << response;
+}
+
+// POST with a body is unaffected by the PUT handling
+TEST_F(HttpRequestIntegrationTest, PostWithBodyKeepsMethod) {
+    auto columns = make_columns(s_integ_base_url + "/method_echo", "POST", "postdata");
+    auto result = HttpRequestFunctions::http_request(_ctx.get(), columns);
+    ASSERT_TRUE(result.ok());
+    ASSERT_FALSE(result.value()->is_null(0));
+
+    std::string response = get_response(result.value());
+    EXPECT_TRUE(response.find("\"method\":\"POST\"") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("\"body\":\"postdata\"") != std::string::npos) << response;
 }
 
 // Custom headers - covers parse_headers_json success path, set_header loop

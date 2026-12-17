@@ -128,7 +128,12 @@ void HttpClient::set_method(HttpMethod method) {
         curl_easy_setopt(_curl, CURLOPT_HTTPGET, 1L);
         return;
     case PUT:
-        curl_easy_setopt(_curl, CURLOPT_UPLOAD, 1L);
+        // Only override the method string. CURLOPT_UPLOAD must not be used here: it makes libcurl read
+        // the body from a read callback, which this client never installs (the default reads stdin), and
+        // it is overridden by CURLOPT_POSTFIELDS, so set_method(PUT) followed by set_payload() was sent
+        // as POST. With CURLOPT_CUSTOMREQUEST the body set by set_payload() is sent with a PUT request,
+        // regardless of the order of the two calls.
+        curl_easy_setopt(_curl, CURLOPT_CUSTOMREQUEST, "PUT");
         return;
     case POST:
         curl_easy_setopt(_curl, CURLOPT_POST, 1L);

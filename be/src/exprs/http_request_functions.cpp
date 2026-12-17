@@ -570,9 +570,9 @@ static StatusOr<std::string> execute_http_request_with_config(HttpClient& client
         client.set_header(key, value);
     }
 
-    // Apply body
-    if (!config.body.empty() &&
-        (method == HttpMethod::POST || method == HttpMethod::PUT || method == HttpMethod::DELETE)) {
+    // Apply body. A PUT always carries a body, so an empty one is sent as "Content-Length: 0".
+    if (method == HttpMethod::PUT ||
+        (!config.body.empty() && (method == HttpMethod::POST || method == HttpMethod::DELETE))) {
         client.set_payload(config.body);
     }
 
