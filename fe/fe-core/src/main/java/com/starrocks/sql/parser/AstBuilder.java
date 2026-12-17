@@ -578,6 +578,7 @@ import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -609,9 +610,9 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
 
     private final IdentityHashMap<ParserRuleContext, List<HintNode>> hintMap;
 
-    private int placeHolderSlotId = 0;
-
     private List<Parameter> parameters;
+
+    private Map<StarRocksParser.ParameterContext, Parameter> parametersByContext = Collections.emptyMap();
 
     private static final BigInteger LONG_MAX = new BigInteger("9223372036854775807"); // 2^63 - 1
 
@@ -686,8 +687,14 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
         return parameters;
     }
 
+    private void resetParameters() {
+        parameters = null;
+        parametersByContext = Collections.emptyMap();
+    }
+
     @Override
     public ParseNode visitSingleStatement(com.starrocks.sql.parser.StarRocksParser.SingleStatementContext context) {
+        resetParameters();
         if (context.statement() != null) {
             StatementBase stmt = (StatementBase) visit(context.statement());
             if (MapUtils.isNotEmpty(hintMap)) {
@@ -7901,6 +7908,7 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
 
     @Override
     public ParseNode visitExpressionSingleton(com.starrocks.sql.parser.StarRocksParser.ExpressionSingletonContext context) {
+        resetParameters();
         return visit(context.expression());
     }
 
@@ -9858,12 +9866,39 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
 
     @Override
     public ParseNode visitParameter(com.starrocks.sql.parser.StarRocksParser.ParameterContext ctx) {
-        if (parameters == null) {
-            parameters = new ArrayList<>();
+        // Walking to the root for every placeholder is quadratic for a long chain of AND or OR.
+        Parameter parameter = parametersByContext.get(ctx);
+        if (parameter != null) {
+            return parameter;
         }
-        Parameter parameter = new Parameter(placeHolderSlotId++);
-        parameters.add(parameter);
-        return parameter;
+
+        ParseTree root = ctx;
+        while (!(root instanceof StarRocksParser.SingleStatementContext) && root.getParent() != null) {
+            root = root.getParent();
+        }
+        initializeParameters(root);
+        return parametersByContext.get(ctx);
+    }
+
+    private void initializeParameters(ParseTree root) {
+        parameters = new ArrayList<>();
+        parametersByContext = new IdentityHashMap<>();
+        // Parse-tree children follow source order, unlike clause visits in the AST builder.
+        // Initialize only when a placeholder is encountered so ordinary SQL needs no extra traversal.
+        Deque<ParseTree> pending = new ArrayDeque<>();
+        pending.push(root);
+        while (!pending.isEmpty()) {
+            ParseTree node = pending.pop();
+            if (node instanceof StarRocksParser.ParameterContext parameterContext) {
+                Parameter parameter = new Parameter(parameters.size(), null, createPos(parameterContext));
+                parameters.add(parameter);
+                parametersByContext.put(parameterContext, parameter);
+            } else {
+                for (int i = node.getChildCount() - 1; i >= 0; i--) {
+                    pending.push(node.getChild(i));
+                }
+            }
+        }
     }
 
     @Override
