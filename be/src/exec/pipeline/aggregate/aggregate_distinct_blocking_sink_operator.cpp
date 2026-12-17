@@ -75,7 +75,10 @@ Status AggregateDistinctBlockingSinkOperator::push_chunk(RuntimeState* state, co
     DCHECK_LE(chunk->num_rows(), state->chunk_size());
     {
         SCOPED_TIMER(_aggregator->agg_compute_timer());
-        bool limit_with_no_agg = _aggregator->limit() != -1;
+        // A HAVING predicate (the aggregator's conjuncts) is only evaluated when the result is read, so the keys
+        // collected first may all be filtered out there: stopping after LIMIT keys is only right without one,
+        // as AggregateBlockingSinkOperator already checks
+        bool limit_with_no_agg = _aggregator->limit() != -1 && _aggregator->conjunct_ctxs().empty();
         auto size = _aggregator->hash_set_variant().size();
         if (limit_with_no_agg) {
             if (size >= _aggregator->limit() || (_aggregator->params()->enable_pipeline_share_limit &&
