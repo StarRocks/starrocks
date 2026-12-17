@@ -567,17 +567,11 @@ TEST_F(VariantRowValueTest, CopyAssignment) {
     EXPECT_NE(&source.get_metadata().raw()[0], &dest.get_metadata().raw()[0]);
 }
 
-<<<<<<< HEAD
-TEST_F(VariantRowValueTest, MoveAssignment) {
-    // Create source variant
-    auto [metadata1, value1] = load_variant_data("object_primitive.metadata", "object_primitive.value");
-    VariantRowValue source{std::string_view(metadata1), std::string_view(value1)};
-=======
-TEST(VariantRowValueTest, ToJsonTime) {
+TEST_F(VariantRowValueTest, ToJsonTime) {
     const auto to_json = [](int64_t micros) -> StatusOr<std::string> {
         std::string bytes(1 + sizeof(int64_t), '\0');
         bytes[0] = static_cast<char>(static_cast<uint8_t>(VariantType::TIME_NTZ) << 2);
-        micros = arrow::bit_util::ToLittleEndian(micros);
+        // variant values are little-endian, the same as the hosts BE runs on
         memcpy(bytes.data() + 1, &micros, sizeof(micros));
         VariantRowValue row(VariantMetadata::kEmptyMetadata, bytes);
         return row.to_json(cctz::utc_time_zone());
@@ -591,16 +585,10 @@ TEST(VariantRowValueTest, ToJsonTime) {
     EXPECT_FALSE(to_json(24 * kHour).ok());
 }
 
-TEST(VariantRowValueTest, CompareFallbackToRawWhenToJsonFails) {
-    // Valid metadata + unsupported variant type tag in value: to_json should fail
-    // and compare should fallback to deterministic raw ordering.
-    std::string value1;
-    std::string value2;
-    value1.push_back(static_cast<char>((63u << VariantValue::kValueHeaderBitShift)));
-    value1.push_back(static_cast<char>(1));
-    value2.push_back(static_cast<char>((63u << VariantValue::kValueHeaderBitShift)));
-    value2.push_back(static_cast<char>(2));
->>>>>>> 900ee14 ([BugFix] Print a TIME value of a VARIANT in its JSON text (#85037))
+TEST_F(VariantRowValueTest, MoveAssignment) {
+    // Create source variant
+    auto [metadata1, value1] = load_variant_data("object_primitive.metadata", "object_primitive.value");
+    VariantRowValue source{std::string_view(metadata1), std::string_view(value1)};
 
     auto expected_json = source.to_json();
     ASSERT_TRUE(expected_json.ok());
