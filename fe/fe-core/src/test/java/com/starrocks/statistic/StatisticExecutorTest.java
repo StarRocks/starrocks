@@ -29,6 +29,7 @@ import com.starrocks.qe.StmtExecutor;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.StatementBase;
+import com.starrocks.sql.optimizer.rule.transformation.RewriteToVectorPlanRule;
 import com.starrocks.sql.plan.PlanTestBase;
 import com.starrocks.thrift.TStatisticData;
 import org.junit.jupiter.api.Assertions;
@@ -160,5 +161,57 @@ public class StatisticExecutorTest extends PlanTestBase {
         Assertions.assertNotNull(result);
         Assertions.assertTrue(result.second.ok(), "expected dict_merge query on a special-char column to " +
                 "parse and execute successfully, got status: " + result.second);
+    }
+
+    /**
+     * A vector top-k query's scan outputs a synthetic distance column the vector index computes at runtime. The
+     * optimizer asks for the statistics of every scan column, and the loader fetches the columns of one table in one
+     * query: without the skip, the synthetic column fails that query and no column of the batch gets statistics.
+     */
+    @Test
+    public void testSyntheticVectorDistanceColumnDoesNotFailTheBatch() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE stats_ann (id bigint NOT NULL, v array<float> NOT NULL, "
+                + "INDEX idx_v (v) USING VECTOR ('metric_type' = 'l2_distance', 'is_vector_normed' = 'false', "
+                + "'M' = '16', 'index_type' = 'hnsw', 'dim' = '4')) DUPLICATE KEY(id) "
+                + "DISTRIBUTED BY HASH(id) BUCKETS 3 PROPERTIES ('replication_num' = '1')");
+        String synthetic = RewriteToVectorPlanRule.SYNTHETIC_DISTANCE_COLUMN_PREFIX + "approx_l2_distance";
+        String plan = getVerboseExplain("select id from stats_ann order by approx_l2_distance([1,2,3,4], v) limit 5");
+        Assertions.assertTrue(plan.contains(synthetic), plan);
+
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
+        OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore().getTable("test", "stats_ann");
+        Assertions.assertDoesNotThrow(() -> new StatisticExecutor().queryStatisticSync(
+                connectContext, db.getId(), table.getId(), List.of("id", synthetic)));
+    }
+
+    /** Only the synthetic column is skipped: a column the table really lacks, such as one just dropped, still fails. */
+    @Test
+    public void testUnknownColumnStillFails() throws Exception {
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
+        OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore().getTable("test", "t0");
+        SemanticException failure = Assertions.assertThrows(SemanticException.class,
+                () -> new StatisticExecutor().queryStatisticSync(connectContext, db.getId(), table.getId(),
+                        List.of("v1", "no_such_column")));
+        Assertions.assertTrue(failure.getMessage().contains("Unknown column"), failure.getMessage());
+    }
+
+    /**
+     * __vector_ is not a reserved prefix: a real column may carry it, and so does a subfield path of a STRUCT column
+     * named with it. Only a prefixed name the table cannot resolve is the synthetic distance column.
+     */
+    @Test
+    public void testOnlyAnUnresolvablePrefixedNameIsSynthetic() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE stats_prefixed (id bigint NOT NULL, "
+                + "__vector_payload struct<city varchar(16)>, __vector_plain int) DUPLICATE KEY(id) "
+                + "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable("test", "stats_prefixed");
+        String prefix = RewriteToVectorPlanRule.SYNTHETIC_DISTANCE_COLUMN_PREFIX;
+        Assertions.assertTrue(StatisticExecutor.isSyntheticVectorColumn(table, prefix + "approx_l2_distance"));
+        Assertions.assertFalse(StatisticExecutor.isSyntheticVectorColumn(table, "__vector_payload.city"));
+        Assertions.assertFalse(StatisticExecutor.isSyntheticVectorColumn(table, "__vector_payload"));
+        Assertions.assertFalse(StatisticExecutor.isSyntheticVectorColumn(table, "__vector_plain"));
+        Assertions.assertFalse(StatisticExecutor.isSyntheticVectorColumn(table, "id"));
+        Assertions.assertFalse(StatisticExecutor.isSyntheticVectorColumn(table, "no_such_column"));
     }
 }
