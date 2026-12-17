@@ -25,7 +25,11 @@
 #include "base/testutil/assert.h"
 #include "base/utility/defer_op.h"
 #include "column/chunk_factory.h"
+#include "column/column_helper.h"
+#include "column/const_column.h"
 #include "column/datum_tuple.h"
+#include "column/geo_column.h"
+#include "column/nullable_column.h"
 #include "common/config_exec_fwd.h"
 #include "common/flexible_partial_update.h"
 #include "fs/fs_util.h"
@@ -45,6 +49,7 @@
 #include "storage/rowset/rowset_options.h"
 #include "storage/rowset/rowset_writer.h"
 #include "storage/rowset/rowset_writer_context.h"
+#include "storage/rowset/segment.h"
 #include "storage/storage_metrics.h"
 
 namespace starrocks {
@@ -214,12 +219,17 @@ static shared_ptr<Chunk> gen_chunk(const std::vector<SlotDescriptor*>& slots, si
 class MemTableTest : public ::testing::Test {
 public:
     void MySetUp(const shared_ptr<TabletSchema>& schema, const string& slot_desc, const string& root) {
+        MySetUp(schema, create_tuple_desc_slots(&_runtime_state, slot_desc, _obj_pool), root);
+    }
+
+    void MySetUp(const shared_ptr<TabletSchema>& schema, const std::vector<SlotDescriptor*>* slots,
+                 const string& root) {
         _root_path = root;
         fs::remove_all(_root_path);
         fs::create_directories(_root_path);
         _mem_tracker = std::make_unique<MemTracker>(-1, "root");
         _schema = schema;
-        _slots = create_tuple_desc_slots(&_runtime_state, slot_desc, _obj_pool);
+        _slots = slots;
         RowsetWriterContext writer_context;
         RowsetId rowset_id;
         rowset_id.init(rand() % 1000000000);
@@ -256,6 +266,118 @@ public:
     Schema _vectorized_schema;
     unique_ptr<MemTableRowsetWriterSink> _mem_table_sink;
 };
+
+TEST_F(MemTableTest, native_geo_insert_flush_read) {
+    const GeoTypeDescriptor geography{GEO_LOGICAL_TYPE_GEOGRAPHY, GEO_EDGE_ALGORITHM_SPHERICAL, "OGC:CRS84", 4326};
+    const GeoTypeDescriptor geometry{GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "EPSG:03857", 3857};
+    const auto geog_type = TypeDescriptor::create_geo_type(TYPE_GEOGRAPHY, geography);
+    const auto geom_type = TypeDescriptor::create_geo_type(TYPE_GEOMETRY, geometry);
+    auto tablet = std::make_shared<TabletSchema>();
+    TabletColumn key(STORAGE_AGGREGATE_NONE, TYPE_INT, false, 0, sizeof(int32_t));
+    key.set_name("id");
+    key.set_is_key(true);
+    tablet->append_column(key);
+    tablet->set_sort_key_idxes({0});
+    tablet->set_num_short_key_columns(1);
+
+    TDescriptorTableBuilder table_builder;
+    TTupleDescriptorBuilder tuple_builder;
+    tuple_builder.add_slot(TSlotDescriptorBuilder().column_name("id").type(TYPE_INT).build());
+    const char* names[] = {"location", "shape"};
+    const TypeDescriptor types[] = {geog_type, geom_type};
+    for (int i = 0; i < 2; ++i) {
+        TabletColumn value(STORAGE_AGGREGATE_NONE, types[i].type, true, i + 1, 0);
+        value.set_name(names[i]);
+        value.set_geo_descriptor(*types[i].geo_type);
+        tablet->append_column(value);
+        tuple_builder.add_slot(TSlotDescriptorBuilder().column_name(names[i]).type(types[i]).nullable(true).build());
+    }
+    tuple_builder.build(&table_builder);
+    DescriptorTbl* descriptors = nullptr;
+    ASSERT_OK(DescriptorTbl::create(&_runtime_state, &_obj_pool, table_builder.desc_tbl(), &descriptors,
+                                    config::vector_chunk_size));
+    ASSERT_NO_FATAL_FAILURE(MySetUp(tablet, &descriptors->get_tuple_descriptor(0)->slots(), "./MemTableTestGeo"));
+
+    constexpr size_t rows = 3;
+    std::string point(21, '\0'); // Big-endian POINT (1 0).
+    point[4] = 1;
+    point[5] = 0x3f;
+    point[6] = static_cast<char>(0xf0);
+    const std::string empty_line("\x01\x02\0\0\0\0\0\0\0", 9); // Little-endian LINESTRING EMPTY.
+    auto input = RuntimeChunkHelper::new_chunk(*_slots, rows);
+    for (int32_t id : {1, 2, 3}) {
+        input->get_column_raw_ptr_by_index(0)->append_datum(Datum(id));
+    }
+    auto* geog = input->get_column_raw_ptr_by_index(1);
+    geog->append_datum(Datum(Slice(point)));
+    ASSERT_TRUE(geog->append_nulls(1));
+    geog->append_datum(Datum(Slice(empty_line)));
+    auto constant_value = ColumnHelper::create_column(geom_type, true);
+    constant_value->append_datum(Datum(Slice(empty_line)));
+    input->update_column(
+            ColumnHelper::move_column(geom_type, true, ConstColumn::create(std::move(constant_value), rows), rows),
+            (*_slots)[2]->id());
+
+    const uint32_t indexes[] = {2, 0, 1};
+    ASSERT_OK(_mem_table->insert(*input, indexes, 0, rows));
+    ASSERT_OK(_mem_table->finalize());
+    ASSERT_OK(_mem_table->flush());
+    ASSIGN_OR_ABORT(auto rowset, _writer->build());
+    ASSERT_EQ(1, rowset->num_segments());
+    ASSIGN_OR_ABORT(auto file, FileSystem::Default()->new_random_access_file(
+                                       Rowset::segment_file_path(_root_path, rowset->rowset_id(), 0)));
+    SegmentFooterPB footer;
+    ASSERT_OK(Segment::parse_segment_footer(file.get(), &footer, nullptr, nullptr));
+    for (int i = 0; i < 2; ++i) {
+        EXPECT_EQ(PLAIN_ENCODING, footer.columns(i + 1).encoding());
+    }
+
+    OlapReaderStatistics stats;
+    RowsetReadOptions options;
+    options.stats = &stats;
+    options.use_page_cache = false;
+    options.chunk_size = 2;
+    options.tablet_schema = rowset->rowset_meta()->tablet_schema();
+    ASSERT_NE(nullptr, options.tablet_schema);
+    const auto schema = ChunkHelper::convert_schema(options.tablet_schema);
+    ASSIGN_OR_ABORT(auto scan, rowset->new_iterator(schema, options));
+    auto result = ChunkFactory::new_chunk(schema, options.chunk_size);
+    size_t rows_read = 0;
+    while (true) {
+        const Status st = scan->get_next(result.get());
+        if (st.is_end_of_file()) {
+            EXPECT_EQ(0, result->num_rows());
+            break;
+        }
+        ASSERT_OK(st);
+        const size_t chunk_rows = result->num_rows();
+        ASSERT_GT(chunk_rows, 0);
+        ASSERT_LE(chunk_rows, options.chunk_size);
+        ASSERT_LE(chunk_rows, rows - rows_read);
+        const auto* keys = result->get_column_raw_ptr_by_index(0);
+        for (size_t row = 0; row < chunk_rows; ++row) {
+            EXPECT_EQ(static_cast<int32_t>(rows_read + row + 1), keys->get(row).get_int32());
+        }
+        for (int i = 0; i < 2; ++i) {
+            const auto* column = result->get_column_raw_ptr_by_index(i + 1);
+            ASSERT_TRUE(column->is_nullable());
+            const auto* nullable = down_cast<const NullableColumn*>(column);
+            const auto* geo = down_cast<const GeoColumn*>(nullable->data_column_raw_ptr());
+            EXPECT_EQ(*types[i].geo_type, geo->descriptor().type);
+            for (size_t row = 0; row < chunk_rows; ++row) {
+                const size_t ordinal = rows_read + row;
+                const bool is_null = i == 0 && ordinal == 1;
+                EXPECT_EQ(is_null, nullable->is_null(row));
+                if (!is_null) {
+                    EXPECT_EQ(Slice(i == 0 && ordinal == 0 ? point : empty_line), geo->get_wkb(row));
+                }
+            }
+        }
+        rows_read += chunk_rows;
+        result->reset();
+    }
+    ASSERT_EQ(rows, rows_read);
+}
 
 TEST_F(MemTableTest, testDupKeysInsertFlushRead) {
     const string path = "./MemTableTest_testDupKeysInsertFlushRead";
