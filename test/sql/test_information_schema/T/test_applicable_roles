@@ -17,11 +17,26 @@ SELECT * FROM information_schema.applicable_roles WHERE ROLE_NAME LIKE 'r%' ORDE
 SELECT * FROM information_schema.applicable_roles WHERE ROLE_NAME = 'NON_EXISTENT_ROLE';
 
 DROP USER IF EXISTS test_user;
-CREATE USER test_user;
+CREATE USER test_user IDENTIFIED BY 'password';
 
 GRANT SELECT ON information_schema.applicable_roles TO test_user;
 
-SELECT * FROM information_schema.applicable_roles;
+EXECUTE AS test_user WITH NO REVERT;
+SELECT * FROM information_schema.applicable_roles WHERE IS_DEFAULT = 'NO';
+
+GRANT ROLE root TO test_user;
+
+EXECUTE AS test_user WITH NO REVERT;
+SELECT * FROM information_schema.applicable_roles WHERE ROLE_NAME = 'root' AND IS_DEFAULT = 'NO';
+
+SET DEFAULT ROLE root TO test_user;
+
+EXECUTE AS test_user WITH NO REVERT;
+SELECT * FROM information_schema.applicable_roles WHERE ROLE_NAME = 'root' AND IS_DEFAULT = 'YES';
+
+SELECT * FROM information_schema.applicable_roles WHERE IS_DEFAULT = 'YES';
+
+SELECT * FROM information_schema.applicable_roles WHERE IS_DEFAULT = 'NO';
 
 DROP USER test_user;
 

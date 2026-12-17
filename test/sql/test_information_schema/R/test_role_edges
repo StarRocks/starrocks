@@ -1,0 +1,122 @@
+-- name: test_role_edges
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+
+-- Create users and roles
+create user test_role_user1 identified by 'password';
+-- result:
+-- !result
+create user test_role_user2 identified by 'password';
+-- result:
+-- !result
+create role test_role_a;
+-- result:
+-- !result
+create role test_role_b;
+-- result:
+-- !result
+
+-- Grant roles to users
+grant role test_role_a to test_role_user1;
+-- result:
+-- !result
+grant role test_role_b to test_role_user2;
+-- result:
+-- !result
+
+-- Query role_edges to see the initial state (IS_DEFAULT = 'NO')
+select from_role, to_role, to_user, is_default from sys.role_edges
+where from_role in ('test_role_a', 'test_role_b') order by from_role, to_user;
+-- result:
+test_role_a		NULL	test_role_user1@'%'	NO
+test_role_b		NULL	test_role_user2@'%'	NO
+-- !result
+
+-- Set test_role_a as default for test_role_user1
+set default role test_role_a to test_role_user1;
+-- result:
+-- !result
+
+-- Query again - test_role_a should now have IS_DEFAULT = 'YES' for test_role_user1
+select from_role, to_role, to_user, is_default from sys.role_edges
+where from_role in ('test_role_a', 'test_role_b') order by from_role, to_user;
+-- result:
+test_role_a		NULL	test_role_user1@'%'	YES
+test_role_b		NULL	test_role_user2@'%'	NO
+-- !result
+
+-- Filter by IS_DEFAULT = 'YES'
+select from_role, to_role, to_user, is_default from sys.role_edges where is_default = 'YES' order by from_role, to_user;
+-- result:
+test_role_a		NULL	test_role_user1@'%'	YES
+-- !result
+
+-- Filter by IS_DEFAULT = 'NO'
+select from_role, to_role, to_user, is_default from sys.role_edges where is_default = 'NO' order by from_role, to_user;
+-- result:
+test_role_a		NULL	test_role_user2@'%'	NO
+test_role_b		NULL	test_role_user2@'%'	NO
+-- !result
+
+-- Grant test_role_a to test_role_user2 (not a default role)
+grant role test_role_a to test_role_user2;
+-- result:
+-- !result
+
+-- Query again - test_role_a should appear twice: once with IS_DEFAULT='YES' for test_role_user1, once with 'NO' for test_role_user2
+select from_role, to_role, to_user, is_default from sys.role_edges
+where from_role in ('test_role_a', 'test_role_b') order by from_role, to_user;
+-- result:
+test_role_a		NULL	test_role_user1@'%'	YES
+test_role_a		NULL	test_role_user2@'%'	NO
+test_role_b		NULL	test_role_user2@'%'	NO
+-- !result
+
+-- Grant test_role_b to test_role_a (role-to-role grant)
+grant role test_role_b to test_role_a;
+-- result:
+-- !result
+
+-- Role-to-role grants should have IS_DEFAULT = 'NO'
+select from_role, to_role, to_user, is_default from sys.role_edges
+where from_role in ('test_role_a', 'test_role_b') order by from_role, to_role, to_user;
+-- result:
+test_role_a		test_role_b	NULL	NO
+test_role_a		NULL	test_role_user1@'%'	YES
+test_role_a		NULL	test_role_user2@'%'	NO
+test_role_b		NULL	test_role_user2@'%'	NO
+-- !result
+
+-- Cleanup
+revoke role test_role_b from test_role_a;
+-- result:
+-- !result
+revoke role test_role_a from test_role_user1;
+-- result:
+-- !result
+revoke role test_role_a from test_role_user2;
+-- result:
+-- !result
+revoke role test_role_b from test_role_user2;
+-- result:
+-- !result
+drop user test_role_user1;
+-- result:
+-- !result
+drop user test_role_user2;
+-- result:
+-- !result
+drop role test_role_a;
+-- result:
+-- !result
+drop role test_role_b;
+-- result:
+-- !result
+
+drop database db_${uuid0};
+-- result:
+-- !result

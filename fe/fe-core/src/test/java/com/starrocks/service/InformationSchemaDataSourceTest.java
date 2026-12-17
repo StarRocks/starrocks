@@ -34,6 +34,7 @@ import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.connector.jdbc.MockedJDBCMetadata;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.SetDefaultRoleExecutor;
 import com.starrocks.qe.scheduler.slot.BaseSlotManager;
 import com.starrocks.qe.scheduler.slot.BaseSlotTracker;
 import com.starrocks.qe.scheduler.slot.LogicalSlot;
@@ -48,6 +49,7 @@ import com.starrocks.scheduler.persist.TaskRunStatus;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.MetadataMgr;
 import com.starrocks.server.WarehouseManager;
+import com.starrocks.sql.ast.SetDefaultRoleStmt;
 import com.starrocks.sql.plan.ConnectorPlanTestBase;
 import com.starrocks.thrift.TApplicableRolesInfo;
 import com.starrocks.thrift.TAuthInfo;
@@ -514,7 +516,8 @@ public class InformationSchemaDataSourceTest extends StarRocksTestBase {
         Assertions.assertEquals("root", adminRole.getUser(), "User should be root");
         Assertions.assertEquals("%", adminRole.getHost(), "Host should be %");
         Assertions.assertEquals("NO", adminRole.getIs_grantable(), "isGrantable should be NO");
-        Assertions.assertEquals("NO", adminRole.getIs_default(), "isDefault should be NO");
+        // root user has root role as default role by default
+        Assertions.assertEquals("YES", adminRole.getIs_default(), "isDefault should be YES for root role");
         Assertions.assertEquals("NO", adminRole.getIs_mandatory(), "isMandatory should be NO");
     }
 
@@ -584,6 +587,115 @@ public class InformationSchemaDataSourceTest extends StarRocksTestBase {
         TUserIdentity caller = applicableRolesCaller(new UserIdentity("ar_native", "%"),
                 List.of("ar_db_role", "ar_other_role"), List.of("ar_group"));
         Assertions.assertEquals(Set.of("ar_db_role", "ar_group_role"), applicableRolesWithoutSession(caller));
+    }
+
+    @Test
+    public void testSetDefaultRoleSetsIsDefault() throws Exception {
+        starRocksAssert.withEnableMV();
+        FrontendServiceImpl impl = new FrontendServiceImpl(exeEnv);
+
+        // Create a user and grant roles
+        starRocksAssert.ddl("CREATE USER test_default_user1 IDENTIFIED BY 'password'");
+        starRocksAssert.ddl("CREATE ROLE test_default_role_a");
+        starRocksAssert.ddl("CREATE ROLE test_default_role_b");
+        starRocksAssert.ddl("GRANT test_default_role_a, test_default_role_b TO test_default_user1");
+
+        // Initially, no default roles - IS_DEFAULT should be NO for both
+        TGetApplicableRolesRequest req1 = new TGetApplicableRolesRequest();
+        TAuthInfo authInfo1 = new TAuthInfo();
+        authInfo1.setPattern("%");
+        authInfo1.setUser("test_default_user1");
+        authInfo1.setUser_ip("%");
+        req1.setAuth_info(authInfo1);
+
+        TGetApplicableRolesResponse response1 = impl.getApplicableRoles(req1);
+        Assertions.assertNotNull(response1.getRoles());
+
+        TApplicableRolesInfo roleA1 = response1.getRoles().stream()
+                .filter(r -> r.getRole_name().equals("test_default_role_a"))
+                .findFirst()
+                .orElse(null);
+        TApplicableRolesInfo roleB1 = response1.getRoles().stream()
+                .filter(r -> r.getRole_name().equals("test_default_role_b"))
+                .findFirst()
+                .orElse(null);
+
+        Assertions.assertNotNull(roleA1, "test_default_role_a should be present");
+        Assertions.assertNotNull(roleB1, "test_default_role_b should be present");
+        Assertions.assertEquals("NO", roleA1.getIs_default(), "test_default_role_a should have IS_DEFAULT=NO initially");
+        Assertions.assertEquals("NO", roleB1.getIs_default(), "test_default_role_b should have IS_DEFAULT=NO initially");
+
+        // Set one role as default using SetDefaultRoleExecutor directly
+        SetDefaultRoleStmt setDefaultRoleStmt = (SetDefaultRoleStmt) UtFrameUtils.parseStmtWithNewParser(
+                "SET DEFAULT ROLE test_default_role_a TO test_default_user1", connectContext);
+        SetDefaultRoleExecutor.execute(setDefaultRoleStmt, connectContext);
+
+        // Now IS_DEFAULT should be YES for test_default_role_a, NO for test_default_role_b
+        TGetApplicableRolesResponse response2 = impl.getApplicableRoles(req1);
+        Assertions.assertNotNull(response2.getRoles());
+
+        TApplicableRolesInfo roleA2 = response2.getRoles().stream()
+                .filter(r -> r.getRole_name().equals("test_default_role_a"))
+                .findFirst()
+                .orElse(null);
+        TApplicableRolesInfo roleB2 = response2.getRoles().stream()
+                .filter(r -> r.getRole_name().equals("test_default_role_b"))
+                .findFirst()
+                .orElse(null);
+
+        Assertions.assertNotNull(roleA2, "test_default_role_a should be present");
+        Assertions.assertNotNull(roleB2, "test_default_role_b should be present");
+        Assertions.assertEquals("YES", roleA2.getIs_default(), "test_default_role_a IS_DEFAULT=YES after SET DEFAULT ROLE");
+        Assertions.assertEquals("NO", roleB2.getIs_default(), "test_default_role_b should have IS_DEFAULT=NO (not default)");
+
+        // Test SET DEFAULT ROLE ALL - both roles should have IS_DEFAULT=YES
+        setDefaultRoleStmt = (SetDefaultRoleStmt) UtFrameUtils.parseStmtWithNewParser(
+                "SET DEFAULT ROLE ALL TO test_default_user1", connectContext);
+        SetDefaultRoleExecutor.execute(setDefaultRoleStmt, connectContext);
+
+        TGetApplicableRolesResponse response3 = impl.getApplicableRoles(req1);
+        Assertions.assertNotNull(response3.getRoles());
+
+        TApplicableRolesInfo roleA3 = response3.getRoles().stream()
+                .filter(r -> r.getRole_name().equals("test_default_role_a"))
+                .findFirst()
+                .orElse(null);
+        TApplicableRolesInfo roleB3 = response3.getRoles().stream()
+                .filter(r -> r.getRole_name().equals("test_default_role_b"))
+                .findFirst()
+                .orElse(null);
+
+        Assertions.assertNotNull(roleA3, "test_default_role_a should be present");
+        Assertions.assertNotNull(roleB3, "test_default_role_b should be present");
+        Assertions.assertEquals("YES", roleA3.getIs_default(), "test_default_role_a IS_DEFAULT=YES after SET DEFAULT ROLE ALL");
+        Assertions.assertEquals("YES", roleB3.getIs_default(), "test_default_role_b IS_DEFAULT=YES after SET DEFAULT ROLE ALL");
+
+        // Test SET DEFAULT ROLE NONE - both should have IS_DEFAULT=NO
+        setDefaultRoleStmt = (SetDefaultRoleStmt) UtFrameUtils.parseStmtWithNewParser(
+                "SET DEFAULT ROLE NONE TO test_default_user1", connectContext);
+        SetDefaultRoleExecutor.execute(setDefaultRoleStmt, connectContext);
+
+        TGetApplicableRolesResponse response4 = impl.getApplicableRoles(req1);
+        Assertions.assertNotNull(response4.getRoles());
+
+        TApplicableRolesInfo roleA4 = response4.getRoles().stream()
+                .filter(r -> r.getRole_name().equals("test_default_role_a"))
+                .findFirst()
+                .orElse(null);
+        TApplicableRolesInfo roleB4 = response4.getRoles().stream()
+                .filter(r -> r.getRole_name().equals("test_default_role_b"))
+                .findFirst()
+                .orElse(null);
+
+        Assertions.assertNotNull(roleA4, "test_default_role_a should be present");
+        Assertions.assertNotNull(roleB4, "test_default_role_b should be present");
+        Assertions.assertEquals("NO", roleA4.getIs_default(), "test_default_role_a IS_DEFAULT=NO after SET DEFAULT ROLE NONE");
+        Assertions.assertEquals("NO", roleB4.getIs_default(), "test_default_role_b IS_DEFAULT=NO after SET DEFAULT ROLE NONE");
+
+        // Cleanup
+        starRocksAssert.ddl("DROP USER test_default_user1");
+        starRocksAssert.ddl("DROP ROLE test_default_role_a");
+        starRocksAssert.ddl("DROP ROLE test_default_role_b");
     }
 
     @Test

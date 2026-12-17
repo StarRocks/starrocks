@@ -1655,6 +1655,11 @@ public class AuthorizationMgr {
     public Set<Long> getDefaultRoleIdsByUser(UserIdentity user) throws PrivilegeException {
         userReadLock();
         try {
+            // Ephemeral users (LDAP/SSO) have no persisted privilege collection,
+            // so they cannot have default roles configured
+            if (user.isEphemeral()) {
+                return new HashSet<>();
+            }
             Set<Long> ret = new HashSet<>();
             roleReadLock();
             try {

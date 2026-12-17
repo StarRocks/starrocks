@@ -1988,6 +1988,7 @@ struct TGetRoleEdgesItem {
     1: optional string from_role
     2: optional string to_role
     3: optional string to_user
+    4: optional string is_default
 }
 struct TGetRoleEdgesResponse {
     1: optional list<TGetRoleEdgesItem> role_edges
