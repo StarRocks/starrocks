@@ -1415,6 +1415,72 @@ public class StatisticsCollectJobTest extends PlanTestNoneDBBase {
     }
 
     @Test
+    public void testExternalFullStatisticsCTEScanBranches() {
+        int savedColumnsPerBranch = Config.connector_table_analyze_columns_per_branch;
+        Config.connector_table_analyze_columns_per_branch = 0;
+        try {
+            Database database = connectContext.getGlobalStateMgr().getMetadataMgr()
+                    .getDb(connectContext, "iceberg0", "partitioned_transforms_db");
+            Table table = connectContext.getGlobalStateMgr().getMetadataMgr()
+                    .getTable(connectContext, "iceberg0", "partitioned_transforms_db", "t0_year");
+            ExternalFullStatisticsCollectJob collectJob = (ExternalFullStatisticsCollectJob)
+                    StatisticsCollectJobFactory.buildExternalStatisticsCollectJob("iceberg0", database, table, null,
+                            Lists.newArrayList("id", "data", "ts"),
+                            StatsConstants.AnalyzeType.FULL, StatsConstants.ScheduleType.ONCE, Maps.newHashMap());
+            int partitions = collectJob.getPartitionNames().size();
+            Assertions.assertTrue(partitions > 0);
+
+            // parallelism 1 keeps the existing per-column-group CTE queries without scan branches.
+            List<ExternalFullStatisticsCollectJob.CollectTask> tasks = collectJob.buildCollectSQLList(1);
+            Assertions.assertEquals(partitions * 2, tasks.size());
+            for (ExternalFullStatisticsCollectJob.CollectTask task : tasks) {
+                assertContains(task.getSql(), "WITH base_cte_table AS (SELECT ", "FROM base_cte_table");
+                Assertions.assertFalse(task.hasScanBranches());
+            }
+
+            // parallelism 2 -> width ceil(3/2)=2 -> 2 independent CTE scan branches in one query per partition.
+            List<ExternalFullStatisticsCollectJob.CollectTask> branchedTasks = collectJob.buildCollectSQLList(2);
+            Assertions.assertEquals(partitions, branchedTasks.size());
+            for (ExternalFullStatisticsCollectJob.CollectTask task : branchedTasks) {
+                assertContains(task.getSql(), "WITH base_cte_table_0 AS (SELECT ",
+                        "base_cte_table_1 AS (SELECT ", "FROM base_cte_table_0", "FROM base_cte_table_1");
+                Assertions.assertFalse(task.getSql().contains("WITH base_cte_table AS ("));
+                Assertions.assertTrue(task.hasScanBranches());
+                Assertions.assertEquals(2, task.getScanBranchCount());
+            }
+
+            // A configured minimum column width caps branches: width 3 covers all 3 columns -> one branch.
+            Config.connector_table_analyze_columns_per_branch = 3;
+            for (ExternalFullStatisticsCollectJob.CollectTask task : collectJob.buildCollectSQLList(4)) {
+                assertContains(task.getSql(), "WITH base_cte_table AS (SELECT ");
+                Assertions.assertFalse(task.hasScanBranches());
+            }
+
+            // A positive scan cap keeps the existing single-scan shape.
+            Config.connector_table_analyze_columns_per_branch = 0;
+            Deencapsulation.setField(collectJob, "resolvedScanRowsCap", 10L);
+            for (ExternalFullStatisticsCollectJob.CollectTask task : collectJob.buildCollectSQLList(2)) {
+                assertContains(task.getSql(), "WITH base_cte_table AS (SELECT ");
+                Assertions.assertFalse(task.hasScanBranches());
+            }
+            Deencapsulation.setField(collectJob, "resolvedScanRowsCap", 0L);
+
+            // 3 columns with parallelism 8 -> width 1 -> 3 branches, dop = min(4, 8/3) = 2.
+            List<ExternalFullStatisticsCollectJob.CollectTask> wideTasks = collectJob.buildCollectSQLList(8);
+            Assertions.assertEquals(partitions, wideTasks.size());
+            for (ExternalFullStatisticsCollectJob.CollectTask task : wideTasks) {
+                Assertions.assertEquals(3, task.getScanBranchCount());
+                assertContains(task.getSql(), "WITH base_cte_table_0 AS (SELECT ",
+                        "base_cte_table_2 AS (SELECT ");
+                Assertions.assertEquals(2, ExternalFullStatisticsCollectJob.pipelineDopForTask(
+                        task.getScanBranchCount(), 8, 4));
+            }
+        } finally {
+            Config.connector_table_analyze_columns_per_branch = savedColumnsPerBranch;
+        }
+    }
+
+    @Test
     public void testExternalFullStatisticsCollectJobExtendedInfo() throws Exception {
         Database database = connectContext.getGlobalStateMgr().getMetadataMgr().getDb(connectContext, "hive0", "tpch");
         Table table = connectContext.getGlobalStateMgr().getMetadataMgr().getTable(connectContext, "hive0", "tpch", "region");
