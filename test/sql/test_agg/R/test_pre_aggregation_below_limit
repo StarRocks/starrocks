@@ -1,0 +1,93 @@
+-- name: test_pre_aggregation_below_limit
+CREATE TABLE t (
+    k varchar(16),
+    v bigint SUM
+)
+AGGREGATE KEY(k)
+DISTRIBUTED BY HASH(k) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+CREATE TABLE tu (
+    k varchar(16),
+    v bigint
+)
+UNIQUE KEY(k)
+DISTRIBUTED BY HASH(k) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t VALUES ('k1', 10), ('k2', 20);
+-- result:
+-- !result
+INSERT INTO t VALUES ('k1', 1), ('k2', 2), ('k3', 3), ('k4', 4);
+-- result:
+-- !result
+INSERT INTO tu VALUES ('k1', 10), ('k2', 20);
+-- result:
+-- !result
+INSERT INTO tu VALUES ('k1', 1), ('k2', 2), ('k3', 3), ('k4', 4);
+-- result:
+-- !result
+SELECT k, v FROM t ORDER BY k;
+-- result:
+k1	11
+k2	22
+k3	3
+k4	4
+-- !result
+SELECT k, v FROM tu ORDER BY k;
+-- result:
+k1	1
+k2	2
+k3	3
+k4	4
+-- !result
+function: assert_explain_contains("SELECT ndv(k) FROM (SELECT k FROM t LIMIT 4) s", "PREAGGREGATION: OFF")
+-- result:
+None
+-- !result
+SELECT ndv(k), approx_count_distinct(k), max(k) FROM (SELECT k FROM t LIMIT 4) s;
+-- result:
+4	4	k4
+-- !result
+SELECT ndv(k), approx_count_distinct(k), max(k) FROM (SELECT k FROM tu LIMIT 4) s;
+-- result:
+4	4	k4
+-- !result
+SELECT sum(v) FROM (SELECT v FROM t LIMIT 5) s;
+-- result:
+40
+-- !result
+SELECT ndv(k), max(k) FROM (SELECT k FROM t ORDER BY k LIMIT 2) s;
+-- result:
+2	k2
+-- !result
+SELECT ndv(k), max(k) FROM (SELECT k FROM tu ORDER BY k LIMIT 2) s;
+-- result:
+2	k2
+-- !result
+SELECT sum(v) FROM (SELECT k, v FROM t ORDER BY k LIMIT 2) s;
+-- result:
+33
+-- !result
+SELECT ndv(k) FROM (SELECT k, count(*) OVER (PARTITION BY k) c FROM t) s WHERE c = 1;
+-- result:
+4
+-- !result
+SELECT ndv(k) FROM (SELECT k, count(*) OVER (PARTITION BY k) c FROM tu) s WHERE c = 1;
+-- result:
+4
+-- !result
+function: assert_explain_contains("SELECT ndv(k), max(k), sum(v) FROM t", "PREAGGREGATION: ON")
+-- result:
+None
+-- !result
+SELECT ndv(k), approx_count_distinct(k), max(k), sum(v) FROM t;
+-- result:
+4	4	k4	40
+-- !result
+SELECT ndv(k), approx_count_distinct(k), max(k) FROM tu;
+-- result:
+4	4	k4
+-- !result
