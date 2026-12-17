@@ -10,6 +10,7 @@ products: [oss]
 
 import Clients from '../_assets/quick-start/_clientsCompose.mdx'
 import SQL from '../_assets/quick-start/_SQL.mdx'
+import AIStorLicense from '../_assets/commonMarkdown/aistor_license.mdx'
 
 ## Routine Load について {/* #about-routine-load */}
 
@@ -52,15 +53,11 @@ Docker 環境で提供されている SQL クライアントを使用するか�
 
 `curl` は Compose ファイルとデータ生成用のスクリプトをダウンロードするために使用されます。OS のプロンプトで `curl` または `curl.exe` を実行して、インストールされているかどうかを確認してください。curl がインストールされていない場合は、[こちらから curl を入手してください](https://curl.se/)。
 
-<<<<<<< HEAD
-### Python
-=======
 ### MinIO AIStor ライセンス {/* #minio-aistor-license */}
 
 このガイドではオブジェクトストレージに MinIO AIStor を使用しており、ライセンスが必要です。無料ティアのライセンスで十分です。ライセンスの取得方法については、このガイドの後半で説明します。
 
 ### Python {/* #python */}
->>>>>>> ebcdf40 ([Doc] Revise Python commands for data generation (#87246))
 
 Python 3 および Apache Kafka 用の Python クライアントである `kafka-python` が必要です。
 
@@ -97,11 +94,7 @@ Python 3 および Apache Kafka 用の Python クライアントである `kafka
 - コンピュートノード（CN）
 - オブジェクトストレージ
 
-<<<<<<< HEAD
-このガイドでは、S3 互換の Object Storage プロバイダーである MinIO を使用します。MinIO は GNU Affero General Public License の下で提供されています。
-=======
 このガイドでは、S3 互換のオブジェクトストレージである MinIO AIStor を使用します。MinIO AIStor にはライセンスが必要です。
->>>>>>> ebcdf40 ([Doc] Revise Python commands for data generation (#87246))
 
 ### ラボファイルをダウンロードする {/* #download-the-lab-files */}
 
@@ -121,15 +114,11 @@ curl -O https://raw.githubusercontent.com/StarRocks/demo/master/documentation-sa
 curl -O https://raw.githubusercontent.com/StarRocks/demo/master/documentation-samples/routine-load-shared-data/gen.py
 ```
 
-<<<<<<< HEAD
-## Start StarRocks, MinIO, and Redpanda
-=======
 ### MinIO AIStor のライセンスを取得する {/* #acquire-a-minio-aistor-license */}
 
 <AIStorLicense />
 
 ## StarRocks、MinIO、Redpanda を起動する {/* #start-starrocks-minio-and-redpanda */}
->>>>>>> ebcdf40 ([Doc] Revise Python commands for data generation (#87246))
 
 ```bash
 docker compose up --detach --wait --wait-timeout 120
@@ -240,11 +229,7 @@ Empty set (0.04 sec)
 
 #### shared-data ストレージボリュームを作成する {/* #create-a-shared-data-storage-volume */}
 
-<<<<<<< HEAD
-以前に MinIO に `my-starrocks-volume` という名前のバケットを作成し、MinIO に `AAAAAAAAAAAAAAAAAAAA` というアクセスキーがあることを確認しました。次の SQL は、アクセスキーとシークレットを使用して MionIO バケットにストレージボリュームを作成します。
-=======
 以前、MinIO に `my-starrocks-volume` という名前のバケットを作成し、MinIO に `AAAAAAAAAAAAAAAAAAAA` という名前のアクセスキーがあることを確認しました。次の SQL は、そのアクセスキーとシークレットを使用して MinIO バケットにストレージボリュームを作成します。
->>>>>>> ebcdf40 ([Doc] Revise Python commands for data generation (#87246))
 
 ```sql
 CREATE STORAGE VOLUME s3_volume
@@ -760,11 +745,7 @@ Kafka のブローカー接続情報です。形式は `<kafka_broker_name_or_ip
 
 このチュートリアルでは次のことを行いました：
 
-<<<<<<< HEAD
-- Docker で StarRocks、Reedpanda、Minio をデプロイしました
-=======
 - Docker で StarRocks、Redpanda、MinIO をデプロイしました
->>>>>>> ebcdf40 ([Doc] Revise Python commands for data generation (#87246))
 - Kafka トピックからデータを消費する Routine Load ジョブを作成しました
 - MinIO を使用する StarRocks Storage Volume を構成する方法を学びました
 

@@ -1,8 +1,4 @@
 ---
-<<<<<<< HEAD
-description: Kafka Routine Load 使用共享数据存储
-=======
->>>>>>> ebcdf40 ([Doc] Revise Python commands for data generation (#87246))
 displayed_sidebar: docs
 sidebar_position: 60
 toc_max_heading_level: 2
@@ -14,6 +10,7 @@ products: [oss]
 
 import Clients from '../_assets/quick-start/_clientsCompose.mdx'
 import SQL from '../_assets/quick-start/_SQL.mdx'
+import AIStorLicense from '../_assets/commonMarkdown/aistor_license.mdx'
 
 ## 关于 Routine Load {/* #about-routine-load */}
 
@@ -56,15 +53,11 @@ Routine Load 是一种使用 Apache Kafka（在本实验中为 Redpanda）将数
 
 `curl` 用于下载 Compose 文件以及生成数据的脚本。请在你的操作系统提示符下运行 `curl` 或 `curl.exe`，检查是否已安装该工具。如果未安装 curl，请[在此获取 curl](https://curl.se/)。
 
-<<<<<<< HEAD
-### Python
-=======
 ### MinIO AIStor 许可证 {/* #minio-aistor-license */}
 
 本指南使用 MinIO AIStor 作为对象存储，这需要一个许可证。免费套餐的许可证即可满足需求。获取许可证的说明将在本指南后面提供。
 
 ### Python {/* #python */}
->>>>>>> ebcdf40 ([Doc] Revise Python commands for data generation (#87246))
 
 需要 Python 3 以及 Apache Kafka 的 Python 客户端 `kafka-python`。
 
@@ -101,11 +94,7 @@ Backend 节点负责在存算一体部署中同时承担数据存储和执行查
 - 一个计算节点（CN）
 - 对象存储
 
-<<<<<<< HEAD
-本指南使用 MinIO，它是兼容 S3 的对象存储提供商。MinIO 根据 GNU Affero 通用公共许可证提供。
-=======
 本指南使用兼容 S3 的对象存储 MinIO AIStor。MinIO AIStor 需要许可证。
->>>>>>> ebcdf40 ([Doc] Revise Python commands for data generation (#87246))
 
 ### 下载实验文件 {/* #download-the-lab-files */}
 
@@ -125,15 +114,11 @@ curl -O https://raw.githubusercontent.com/StarRocks/demo/master/documentation-sa
 curl -O https://raw.githubusercontent.com/StarRocks/demo/master/documentation-samples/routine-load-shared-data/gen.py
 ```
 
-<<<<<<< HEAD
-## 启动 StarRocks、MinIO 和 Redpanda
-=======
 ### 获取 MinIO AIStor 许可证 {/* #acquire-a-minio-aistor-license */}
 
 <AIStorLicense />
 
 ## 启动 StarRocks、MinIO 和 Redpanda {/* #start-starrocks-minio-and-redpanda */}
->>>>>>> ebcdf40 ([Doc] Revise Python commands for data generation (#87246))
 
 ```bash
 docker compose up --detach --wait --wait-timeout 120
@@ -244,11 +229,7 @@ Empty set (0.04 sec)
 
 #### 创建存算分离存储卷 {/* #create-a-shared-data-storage-volume */}
 
-<<<<<<< HEAD
-早些时候，您在 MinIO 中创建了一个名为 `my-starrocks-volume` 的 bucket，并验证了 MinIO 有一个名为 `AAAAAAAAAAAAAAAAAAAA` 的访问密钥。以下 SQL 将使用访问密钥和密钥在 MionIO bucket 中创建一个存储卷。
-=======
 之前您已在 MinIO 中创建了一个名为 `my-starrocks-volume` 的 bucket，并验证了 MinIO 有一个名为 `AAAAAAAAAAAAAAAAAAAA` 的访问密钥。以下 SQL 将使用该访问密钥和 secret 在 MinIO bucket 中创建一个存储卷。
->>>>>>> ebcdf40 ([Doc] Revise Python commands for data generation (#87246))
 
 ```sql
 CREATE STORAGE VOLUME s3_volume
@@ -764,13 +745,8 @@ Kafka 的 broker 连接信息，格式为 `<kafka_broker_name_or_ip>:<broker_ po
 
 在本教程中，您完成了以下操作：
 
-<<<<<<< HEAD
-- 在 Docker 中部署了 StarRocks、Reedpanda 和 Minio
-- 创建了一个 Routine Load 作业以从 Kafka 主题消费数据
-=======
 - 在 Docker 中部署了 StarRocks、Redpanda 和 MinIO
 - 创建了一个 Routine Load 作业，用于从 Kafka 主题中消费数据
->>>>>>> ebcdf40 ([Doc] Revise Python commands for data generation (#87246))
 - 学习了如何配置使用 MinIO 的 StarRocks 存储卷
 
 ## 更多信息 {/* #more-information */}
