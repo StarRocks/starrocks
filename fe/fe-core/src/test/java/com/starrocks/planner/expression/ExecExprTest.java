@@ -1268,6 +1268,9 @@ public class ExecExprTest {
         assertEquals(TExprOpcode.MATCH_ALL,
                 ExprOpcodeRegistry.getMatchOpcode(
                         com.starrocks.sql.ast.expression.MatchExpr.MatchOperator.MATCH_ALL));
+        assertEquals(TExprOpcode.MATCH_PHRASE,
+                ExprOpcodeRegistry.getMatchOpcode(
+                        com.starrocks.sql.ast.expression.MatchExpr.MatchOperator.MATCH_PHRASE));
     }
 
     // ======================================================================
@@ -1707,6 +1710,19 @@ public class ExecExprTest {
         TExprNode node = new TExprNode();
         expr.toThrift(node);
         assertEquals(TExprOpcode.MATCH_ALL, node.opcode);
+    }
+
+    @Test
+    public void testExecMatchExprToThriftMatchPhrase() {
+        ExecSlotRef col = makeSlotRef(1, 0, VarcharType.VARCHAR, false);
+        ExecLiteral pattern = makeVarcharLiteral("quick fox");
+        ExecMatchExpr expr = new ExecMatchExpr(MatchExpr.MatchOperator.MATCH_PHRASE,
+                new ArrayList<>(List.of(col, pattern)));
+
+        TExprNode node = new TExprNode();
+        expr.toThrift(node);
+        assertEquals(TExprOpcode.MATCH_PHRASE, node.opcode);
+        assertTrue(ExecExprExplain.explain(expr).contains("MATCH_PHRASE 'quick fox'"), ExecExprExplain.explain(expr));
     }
 
     @Test
@@ -4115,6 +4131,8 @@ public class ExecExprTest {
         assertEquals(TExprOpcode.MATCH, ExprOpcodeRegistry.getMatchOpcode(MatchExpr.MatchOperator.MATCH));
         assertEquals(TExprOpcode.MATCH_ANY, ExprOpcodeRegistry.getMatchOpcode(MatchExpr.MatchOperator.MATCH_ANY));
         assertEquals(TExprOpcode.MATCH_ALL, ExprOpcodeRegistry.getMatchOpcode(MatchExpr.MatchOperator.MATCH_ALL));
+        assertEquals(TExprOpcode.MATCH_PHRASE,
+                ExprOpcodeRegistry.getMatchOpcode(MatchExpr.MatchOperator.MATCH_PHRASE));
     }
 
     // ======================================================================

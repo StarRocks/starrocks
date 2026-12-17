@@ -20,8 +20,6 @@ import com.google.common.collect.Maps;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionSet;
-import com.starrocks.catalog.Index;
-import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.SqlFunction;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
@@ -36,7 +34,6 @@ import com.starrocks.sql.analyzer.ResolvedField;
 import com.starrocks.sql.analyzer.Scope;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.AstVisitorExtendInterface;
-import com.starrocks.sql.ast.IndexDef;
 import com.starrocks.sql.ast.ParseNode;
 import com.starrocks.sql.ast.QueryRelation;
 import com.starrocks.sql.ast.QueryStatement;
@@ -805,17 +802,17 @@ public final class SqlToScalarOperatorTranslator {
                     .map(child -> visit(child, context.clone(node)))
                     .toArray(ScalarOperator[]::new);
             MatchExpr.MatchOperator matchOperator = node.getMatchOperator();
-            return new MatchExprOperator(matchOperator, resolveMatchGinProperties(children[0]), children);
+            return new MatchExprOperator(matchOperator, resolveMatchGinProperties(matchOperator, children[0]),
+                    children);
         }
 
         /**
-         * Returns the properties of the GIN index on the base column a MATCH reads, so the BE can evaluate
-         * the MATCH row by row (with the index's tokenizer) wherever the scan cannot answer it from the
-         * index. Returns null when the operand is not a scanned base column (e.g. a CTE output), leaving
-         * the MATCH to be answered by the index as before. A base column without a GIN index can never
-         * answer a MATCH, so that is rejected here instead of failing on the BE.
+         * Returns the properties of the GIN index on the base column a MATCH reads (MatchGinProperties.resolve).
+         * Returns null when the operand is not traced to a base column (e.g. a CTE or UNION output); a MATCH
+         * pushed down to a scan gets them there (MatchGinProperties.bindToScan).
          */
-        private Map<String, String> resolveMatchGinProperties(ScalarOperator left) {
+        private Map<String, String> resolveMatchGinProperties(MatchExpr.MatchOperator matchOperator,
+                                                              ScalarOperator left) {
             if (!(left instanceof ColumnRefOperator) || columnRefFactory == null) {
                 return null;
             }
@@ -823,19 +820,7 @@ public final class SqlToScalarOperatorTranslator {
             if (tableAndColumn == null || tableAndColumn.first == null || tableAndColumn.second == null) {
                 return null;
             }
-            Column column = tableAndColumn.second;
-            if (tableAndColumn.first instanceof OlapTable) {
-                List<Index> indexes = ((OlapTable) tableAndColumn.first).getIndexes();
-                if (indexes != null) {
-                    for (Index index : indexes) {
-                        if (index.getIndexType() == IndexDef.IndexType.GIN && index.getColumns().stream()
-                                .anyMatch(id -> id.equalsIgnoreCase(column.getColumnId()))) {
-                            return index.getProperties() == null ? Map.of() : Map.copyOf(index.getProperties());
-                        }
-                    }
-                }
-            }
-            throw new SemanticException("MATCH requires a GIN index on column '" + column.getName() + "'");
+            return MatchGinProperties.resolve(matchOperator, tableAndColumn.first, tableAndColumn.second);
         }
 
         @Override

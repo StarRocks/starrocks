@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstring>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -28,6 +29,7 @@
 #include "fs/fs_memory.h"
 #include "gen_cpp/segment.pb.h"
 #include "roaring/roaring.hh"
+#include "storage/index/inverted/builtin/builtin_gin_tokenizer.h"
 #include "storage/index/inverted/builtin/builtin_gin_wildcard.h"
 #include "storage/index/inverted/builtin/builtin_inverted_reader.h"
 #include "storage/index/inverted/builtin/builtin_inverted_writer.h"
@@ -37,6 +39,7 @@
 #include "storage/index/inverted/clucene/clucene_inverted_writer.h"
 #include "storage/index/inverted/inverted_index_common.h"
 #include "storage/index/inverted/inverted_index_iterator.h"
+#include "storage/index/inverted/inverted_index_option.h"
 #include "storage/olap_common.h"
 #include "storage/rowset/bitmap_index_reader.h"
 #include "storage/rowset/options.h"
@@ -52,7 +55,7 @@ namespace {
 // words, an empty value, CJK text and whitespace runs, plus values whose terms are not plain substrings of the
 // text (full-width forms, acronyms, possessives, KELVIN SIGN, a word split by a non-ASCII character), which the
 // row matchers must not reject before tokenizing, a value starting with a literal '*' and one with an embedded
-// NUL.
+// NUL, and phrases split by a stop word, punctuation or a CJK run meeting ASCII.
 const std::vector<std::string> kCorpus = {
         "the Quick brown fox",
         "quick quick FOX",
@@ -83,6 +86,13 @@ const std::vector<std::string> kCorpus = {
         "QUICKFOX",
         "*fox",
         std::string("fox\0suffix", 10),
+        "the quick brown fox jumps",
+        "brown quick fox",
+        "quick the fox",
+        "fox, quick brown",
+        "数据库查询引擎",
+        "大数据库fox 查询",
+        "数据库 fox",
 };
 
 const std::vector<std::string> kQueries = {
@@ -130,9 +140,21 @@ const std::vector<std::string> kQueries = {
         "*%",
         "%x",
         "suffix",
+        "quick brown",
+        "brown quick",
+        "quick fox",
+        "the quick",
+        "brown fox jumps",
+        "数据库 查询",
+        "数据库查询",
+        "据库fox",
+        "数据库fox",
+        "数据库, fox",
+        "!!",
 };
 
-const std::vector<TExprOpcode::type> kOps = {TExprOpcode::MATCH, TExprOpcode::MATCH_ANY, TExprOpcode::MATCH_ALL};
+const std::vector<TExprOpcode::type> kOps = {TExprOpcode::MATCH, TExprOpcode::MATCH_ANY, TExprOpcode::MATCH_ALL,
+                                             TExprOpcode::MATCH_PHRASE};
 
 std::vector<Slice> to_slices(const std::vector<std::string>& values) {
     std::vector<Slice> slices;
@@ -149,9 +171,35 @@ const char* op_name(TExprOpcode::type op) {
         return "MATCH";
     case TExprOpcode::MATCH_ANY:
         return "MATCH_ANY";
+    case TExprOpcode::MATCH_PHRASE:
+        return "MATCH_PHRASE";
     default:
         return "MATCH_ALL";
     }
+}
+
+// Whether `phrase` occurs in `terms` as consecutive terms, written independently of the matcher's std::search.
+template <typename Term>
+bool has_phrase(const std::vector<Term>& terms, const std::vector<Term>& phrase) {
+    if (phrase.empty()) {
+        return false;
+    }
+    for (size_t start = 0; start + phrase.size() <= terms.size(); ++start) {
+        size_t i = 0;
+        while (i < phrase.size() && terms[start + i] == phrase[i]) {
+            ++i;
+        }
+        if (i == phrase.size()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// A phrase over an untokenized value is rejected rather than answered.
+void expect_phrase_rejected(const std::map<std::string, std::string>& props) {
+    EXPECT_TRUE(
+            GinRowMatcher::create(props, TExprOpcode::MATCH_PHRASE, Slice("quick fox")).status().is_not_supported());
 }
 
 // The rows of kCorpus the row-by-row matcher accepts.
@@ -228,12 +276,38 @@ protected:
         ASSERT_OK(reader->new_iterator(tablet_index_sp, &raw_iter, opts));
         std::unique_ptr<InvertedIndexIterator> iter(raw_iter);
 
+        BuiltinGinTokenizer tokenizer(get_inverted_index_parser_type_from_string(parser), lower_case.value_or(true));
         for (auto op : kOps) {
+            if (op == TExprOpcode::MATCH_PHRASE && parser == INVERTED_INDEX_PARSER_NONE) {
+                expect_phrase_rejected(props);
+                continue;
+            }
             for (const auto& query : kQueries) {
                 auto type = choose_inverted_index_query_type(false, true, op, query);
                 ASSERT_TRUE(type.has_value());
                 roaring::Roaring by_index;
                 Slice q(query);
+                if (op == TExprOpcode::MATCH_PHRASE) {
+                    // Without positions the scan reads the rows holding every term (read_inverted_index) and keeps
+                    // those with the terms in a row.
+                    ASSERT_OK(iter->read_from_inverted_index("c0", &q, InvertedIndexQueryType::MATCH_ALL_QUERY,
+                                                             &by_index));
+                    by_index.remove(kCorpus.size());
+                    std::vector<std::string> phrase;
+                    ASSERT_OK(tokenizer.tokenize(q, &phrase));
+                    roaring::Roaring expected;
+                    for (uint32_t row : by_index) {
+                        std::vector<std::string> terms;
+                        ASSERT_OK(tokenizer.tokenize(Slice(kCorpus[row]), &terms));
+                        if (has_phrase(terms, phrase)) {
+                            expected.add(row);
+                        }
+                    }
+                    EXPECT_EQ(expected, rows_by_matcher(props, op, query))
+                            << "builtin parser=" << parser << " lower_case=" << lower_case.value_or(true)
+                            << " MATCH_PHRASE '" << query << "'";
+                    continue;
+                }
                 ASSERT_OK(iter->read_from_inverted_index("c0", &q, *type, &by_index));
                 by_index.remove(kCorpus.size()); // the NULL row; the row-by-row MATCH returns NULL for it
                 EXPECT_EQ(by_index, rows_by_matcher(props, op, query))
@@ -265,11 +339,36 @@ protected:
         ASSERT_OK(CLuceneInvertedReader::create(dir, tablet_index_sp, TYPE_VARCHAR, &reader));
 
         for (auto op : kOps) {
+            if (op == TExprOpcode::MATCH_PHRASE && parser == INVERTED_INDEX_PARSER_NONE) {
+                expect_phrase_rejected(props);
+                continue;
+            }
             for (const auto& query : kQueries) {
                 auto type = choose_inverted_index_query_type(false, true, op, query);
                 ASSERT_TRUE(type.has_value());
                 roaring::Roaring by_index;
                 Slice q(query);
+                if (op == TExprOpcode::MATCH_PHRASE) {
+                    // The CLucene writer keeps no positions either: as for a builtin index, the rows holding every
+                    // term, of which those with the terms in a row.
+                    ASSERT_OK(reader->query(&_stats, "c0", &q, InvertedIndexQueryType::MATCH_ALL_QUERY, &by_index));
+                    by_index.remove(kCorpus.size());
+                    std::vector<std::wstring> phrase;
+                    ASSERT_OK(tokenize_text(get_inverted_index_parser_type_from_string(parser),
+                                            std::string(query.data(), strnlen(query.data(), query.size())), phrase));
+                    roaring::Roaring expected;
+                    for (uint32_t row : by_index) {
+                        std::vector<std::wstring> terms;
+                        ASSERT_OK(
+                                tokenize_text(get_inverted_index_parser_type_from_string(parser), kCorpus[row], terms));
+                        if (has_phrase(terms, phrase)) {
+                            expected.add(row);
+                        }
+                    }
+                    EXPECT_EQ(expected, rows_by_matcher(props, op, query))
+                            << "clucene parser=" << parser << " MATCH_PHRASE '" << query << "'";
+                    continue;
+                }
                 ASSERT_OK(reader->query(&_stats, "c0", &q, *type, &by_index));
                 by_index.remove(kCorpus.size());
                 EXPECT_EQ(by_index, rows_by_matcher(props, op, query))
@@ -390,6 +489,33 @@ TEST(GinMayProduceTest, analyzers) {
     // The standard analyzer turns "I.B.M." into "ibm": not checked.
     EXPECT_TRUE(clucene(InvertedIndexParserType::PARSER_STANDARD, "I.B.M.", "ibm"));
     EXPECT_TRUE(clucene(InvertedIndexParserType::PARSER_NONE, "abc", "x"));
+}
+
+TEST_F(GinRowMatcherTest, phrase_semantics) {
+    auto phrase = [](const std::string& imp_lib, const std::string& parser, const std::string& query,
+                     const std::string& value) {
+        auto matcher = GinRowMatcher::create({{"imp_lib", imp_lib}, {"parser", parser}}, TExprOpcode::MATCH_PHRASE,
+                                             Slice(query));
+        EXPECT_TRUE(matcher.ok()) << matcher.status();
+        auto matched = matcher.value()->matches(Slice(value));
+        EXPECT_TRUE(matched.ok()) << matched.status();
+        return matched.value();
+    };
+    for (const std::string imp_lib : {"builtin", "clucene"}) {
+        // The query's terms, in order and next to each other; punctuation and case do not matter.
+        EXPECT_TRUE(phrase(imp_lib, "english", "quick brown", "The Quick Brown fox"));
+        EXPECT_TRUE(phrase(imp_lib, "english", "Brown, FOX!", "The Quick Brown fox"));
+        EXPECT_FALSE(phrase(imp_lib, "english", "brown quick", "The Quick Brown fox"));
+        EXPECT_FALSE(phrase(imp_lib, "english", "quick fox", "The Quick Brown fox"));
+        EXPECT_FALSE(phrase(imp_lib, "english", "!!", "The Quick Brown fox"));
+        // A phrase of CJK bigrams, followed by more CJK text or not.
+        EXPECT_TRUE(phrase(imp_lib, "chinese", "数据库", "大数据库"));
+        EXPECT_TRUE(phrase(imp_lib, "chinese", "数据库", "数据库查询"));
+        EXPECT_TRUE(phrase(imp_lib, "chinese", "数据库 查询", "数据库 查询 引擎"));
+        EXPECT_FALSE(phrase(imp_lib, "chinese", "查询 数据库", "数据库 查询 引擎"));
+    }
+    // The standard analyzer drops stop words without leaving a gap.
+    EXPECT_TRUE(phrase("clucene", "standard", "quick fox", "quick the fox"));
 }
 
 TEST_F(GinRowMatcherTest, create_rejects_unknown_index) {
