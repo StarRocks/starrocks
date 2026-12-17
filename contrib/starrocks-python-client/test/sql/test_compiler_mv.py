@@ -166,6 +166,12 @@ class AlterMaterializedViewCompileTest(fixtures.TestBase, AssertsCompiledSQL):
             'ALTER MATERIALIZED VIEW my_mv SET ("replication_num" = "2")',
         )
 
+    def test_alter_mv_bool_properties(self):
+        self.assert_compile(
+            AlterMaterializedView("my_mv", properties={"flag": True, "other": False}),
+            'ALTER MATERIALIZED VIEW my_mv SET ("flag" = "true", "other" = "false")',
+        )
+
     def test_alter_mv_refresh_and_properties_are_separate_statements(self):
         self.assert_compile(
             AlterMaterializedView("my_mv", schema="test_db", refresh="MANUAL", properties={"replication_num": "3"}),
