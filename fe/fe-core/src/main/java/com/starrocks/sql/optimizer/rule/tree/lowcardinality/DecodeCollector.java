@@ -46,7 +46,11 @@ import com.starrocks.sql.optimizer.base.EquivalentDescriptor;
 import com.starrocks.sql.optimizer.base.HashDistributionSpec;
 import com.starrocks.sql.optimizer.base.Ordering;
 import com.starrocks.sql.optimizer.operator.Operator;
+<<<<<<< HEAD
 import com.starrocks.sql.optimizer.operator.ScanOperatorPredicates;
+=======
+import com.starrocks.sql.optimizer.operator.OperatorType;
+>>>>>>> 71e9b33 ([Enhancement] Implemneting suport for dictification for CTEConsume and CTEProduce operators (#71169))
 import com.starrocks.sql.optimizer.operator.physical.PhysicalCTEConsumeOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalCTEProduceOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalHashAggregateOperator;
@@ -528,11 +532,16 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
         if (context.outputStringColumns.isEmpty()) {
             return DecodeInfo.empty();
         }
+<<<<<<< HEAD
         DecodeInfo info = DecodeInfo.create();
+=======
+        DecodeInfo info = DecodeInfo.empty();
+>>>>>>> 71e9b33 ([Enhancement] Implemneting suport for dictification for CTEConsume and CTEProduce operators (#71169))
         info.inputStringColumns.union(context.outputStringColumns);
         // Map producer columns to consumer columns (like a projection)
         for (var entry : consume.getCteOutputColumnRefMap().entrySet()) {
             ColumnRefOperator consumerCol = entry.getKey();
+<<<<<<< HEAD
             ScalarOperator producerCol = entry.getValue();
 
             if (producerCol.isColumnRef()
@@ -540,6 +549,14 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
                 setDefineExpr(consumerCol, producerCol, 1);
                 info.outputStringColumns.union(consumerCol);
                 info.usedStringColumns.union((ColumnRefOperator) producerCol);
+=======
+            ColumnRefOperator producerCol = entry.getValue();
+
+            if (info.inputStringColumns.contains(producerCol.getId())) {
+                setDefineExpr(consumerCol, producerCol, 1);
+                info.outputStringColumns.union(consumerCol);
+                info.usedStringColumns.union(producerCol);
+>>>>>>> 71e9b33 ([Enhancement] Implemneting suport for dictification for CTEConsume and CTEProduce operators (#71169))
             }
         }
         return info;
