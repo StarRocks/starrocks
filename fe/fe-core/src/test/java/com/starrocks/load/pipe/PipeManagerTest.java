@@ -1365,6 +1365,13 @@ public class PipeManagerTest {
                         "{\"loadedFiles\":0,\"loadedBytes\":0,\"loadingFiles\":0}", null),
                 resultShowByNameEqual.getResultRows().get(0).subList(2, resultShowByNameEqual.numColumns() - 1));
 
+        // order by a column that is NULL for both pipes
+        for (String order : List.of("", " desc")) {
+            ShowPipeStmt orderByNull = (ShowPipeStmt) UtFrameUtils.parseStmtWithNewParser(
+                    "show pipes where name like 'show%' order by last_error" + order, ctx);
+            Assertions.assertEquals(2, ShowExecutor.execute(orderByNull, ctx).getResultRows().size());
+        }
+
         // desc
         sql = "desc pipe show_1";
         DescPipeStmt descPipeStmt = (DescPipeStmt) UtFrameUtils.parseStmtWithNewParser(sql, ctx);
