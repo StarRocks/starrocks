@@ -151,10 +151,9 @@ private:
             const std::vector<std::string>& file_column_names, const std::vector<TypeDescriptor>& type_descs,
             const std::vector<FileColumnId>& file_column_ids, const std::vector<bool>& nullable);
 
-    static FileStatistics _statistics(const ::parquet::FileMetaData* meta_data, bool has_field_id);
+    static FileColumnStatistics _column_statistics(const ::parquet::FileMetaData* meta_data, int col_idx);
 
-    static std::map<std::string, FileColumnStatistics> _statistics_by_column_name(
-            const ::parquet::FileMetaData* meta_data);
+    static FileStatistics _statistics(const ::parquet::FileMetaData* meta_data, bool has_field_id, bool by_name);
 
     Status _flush_row_group();
 

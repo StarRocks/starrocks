@@ -867,37 +867,109 @@ TEST_F(ParquetFileWriterTest, TestColumnStatisticsByName) {
     _writer_options->rowgroup_size = 1;
     ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs, {}, {"id", "name"}));
 
-    auto chunk = std::make_shared<Chunk>();
-    {
-        auto id = ColumnTestHelper::build_nullable_column<int32_t>({5, 0, -3, 7}, {0, 1, 0, 0});
-        auto name = ColumnTestHelper::build_nullable_column<Slice>({"b", "zz", "", "a"}, {0, 0, 1, 0});
-        chunk->append_column(std::move(id), 0);
-        chunk->append_column(std::move(name), 1);
-    }
-    ASSERT_OK(writer->write(chunk.get()));
-    ASSERT_OK(writer->write(chunk.get()));
+    auto make_chunk = [](const std::vector<int32_t>& ids, const std::vector<Slice>& names,
+                         const std::vector<uint8_t>& id_nulls, const std::vector<uint8_t>& name_nulls) {
+        auto chunk = std::make_shared<Chunk>();
+        chunk->append_column(ColumnTestHelper::build_nullable_column<int32_t>(ids, id_nulls), 0);
+        chunk->append_column(ColumnTestHelper::build_nullable_column<Slice>(names, name_nulls), 1);
+        return chunk;
+    };
+    ASSERT_OK(writer->write(make_chunk({5, 0, -3, 7}, {"b", "zz", "", "a"}, {0, 1, 0, 0}, {0, 0, 1, 0}).get()));
+    ASSERT_OK(writer->write(make_chunk({10, 20}, {"c", "d"}, {0, 0}, {0, 0}).get()));
     auto result = writer->close();
 
     ASSERT_OK(result.io_status);
-    ASSERT_EQ(result.file_statistics.record_count, 8);
+    ASSERT_EQ(result.file_statistics.record_count, 6);
     // No field ids, so the field-id keyed statistics stay unset.
-    ASSERT_FALSE(result.file_statistics.value_counts.has_value());
+    ASSERT_FALSE(result.file_statistics.column_statistics_by_id.has_value());
     ASSERT_TRUE(result.file_statistics.column_statistics_by_name.has_value());
     const auto& stats = result.file_statistics.column_statistics_by_name.value();
     ASSERT_EQ(stats.size(), 2);
 
     auto plain_int32 = [](int32_t v) { return std::string(reinterpret_cast<const char*>(&v), sizeof(v)); };
     const auto& id = stats.at("id");
-    EXPECT_EQ(id.value_count, 8);
-    EXPECT_EQ(id.null_count, 2);
+    EXPECT_EQ(id.value_count, 6);
+    EXPECT_EQ(id.null_count, 1);
     EXPECT_EQ(id.min_value, plain_int32(-3));
-    EXPECT_EQ(id.max_value, plain_int32(7));
+    EXPECT_EQ(id.max_value, plain_int32(20));
 
     const auto& name = stats.at("name");
-    EXPECT_EQ(name.value_count, 8);
-    EXPECT_EQ(name.null_count, 2);
+    EXPECT_EQ(name.value_count, 6);
+    EXPECT_EQ(name.null_count, 1);
     EXPECT_EQ(name.min_value, std::string("a"));
     EXPECT_EQ(name.max_value, std::string("zz"));
+}
+
+TEST_F(ParquetFileWriterTest, TestColumnStatisticsByNameAllNullRowGroup) {
+    std::vector type_descs{TYPE_INT_DESC};
+    _writer_options->collect_column_statistics_by_name = true;
+    _writer_options->rowgroup_size = 1;
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs, {}, {"id"}));
+
+    auto all_null = std::make_shared<Chunk>();
+    all_null->append_column(ColumnTestHelper::build_nullable_column<int32_t>({0, 0}, {1, 1}), 0);
+    auto some = std::make_shared<Chunk>();
+    some->append_column(ColumnTestHelper::build_nullable_column<int32_t>({4, 9}, {0, 0}), 0);
+    ASSERT_OK(writer->write(all_null.get()));
+    ASSERT_OK(writer->write(some.get()));
+    auto result = writer->close();
+
+    ASSERT_OK(result.io_status);
+    const auto& id = result.file_statistics.column_statistics_by_name.value().at("id");
+    EXPECT_EQ(id.value_count, 4);
+    EXPECT_EQ(id.null_count, 2);
+    // The all-null row group has no bounds, which does not void those of the other one.
+    EXPECT_TRUE(id.min_value.has_value());
+    EXPECT_TRUE(id.max_value.has_value());
+}
+
+TEST_F(ParquetFileWriterTest, TestColumnStatisticsByNameOversizedValue) {
+    std::vector type_descs{TYPE_VARCHAR_DESC};
+    _writer_options->collect_column_statistics_by_name = true;
+    _writer_options->rowgroup_size = 1;
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs, {}, {"name"}));
+
+    // Parquet drops the bounds of a row group whose value exceeds the statistics size limit.
+    std::string oversized(100000, 'x');
+    auto small = std::make_shared<Chunk>();
+    small->append_column(ColumnTestHelper::build_nullable_column<Slice>({"a", "b"}, {0, 0}), 0);
+    auto large = std::make_shared<Chunk>();
+    large->append_column(ColumnTestHelper::build_nullable_column<Slice>({Slice(oversized)}, {0}), 0);
+    ASSERT_OK(writer->write(small.get()));
+    ASSERT_OK(writer->write(large.get()));
+    auto result = writer->close();
+
+    ASSERT_OK(result.io_status);
+    const auto& name = result.file_statistics.column_statistics_by_name.value().at("name");
+    EXPECT_EQ(name.value_count, 3);
+    EXPECT_EQ(name.null_count, 0);
+    EXPECT_FALSE(name.min_value.has_value());
+    EXPECT_FALSE(name.max_value.has_value());
+}
+
+TEST_F(ParquetFileWriterTest, TestColumnStatisticsByNameInt96) {
+    std::vector type_descs{TYPE_DATETIME_DESC};
+    _writer_options->collect_column_statistics_by_name = true;
+    _writer_options->use_int96_timestamp_encoding = true;
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs, {}, {"ts"}));
+
+    auto data_column = TimestampColumn::create();
+    Datum datum;
+    datum.set_timestamp(TimestampValue::create(1999, 9, 9, 0, 0, 0));
+    data_column->append_datum(datum);
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(NullableColumn::create(std::move(data_column), ColumnTestHelper::build_column<uint8_t>({0})),
+                         0);
+    ASSERT_OK(writer->write(chunk.get()));
+    auto result = writer->close();
+
+    // Arrow has no INT96 statistics to merge, so the column has no bounds. It must not fail the close.
+    ASSERT_OK(result.io_status);
+    const auto& stats = result.file_statistics.column_statistics_by_name.value();
+    if (auto it = stats.find("ts"); it != stats.end()) {
+        EXPECT_FALSE(it->second.min_value.has_value());
+        EXPECT_FALSE(it->second.max_value.has_value());
+    }
 }
 
 TEST_F(ParquetFileWriterTest, TestColumnStatisticsByNameAllNull) {
@@ -1901,11 +1973,12 @@ TEST_F(ParquetFileWriterTest, TestWriteTimestamptzAdjustedToUtc) {
     constexpr int64_t kExpectedUtcMicros = 1772301600123456LL;
     constexpr int64_t kExpectedWallMicros = 1772330400123456LL;
 
-    ASSERT_TRUE(result.file_statistics.lower_bounds.has_value());
+    ASSERT_TRUE(result.file_statistics.column_statistics_by_id.has_value());
+    const auto& stats_by_id = result.file_statistics.column_statistics_by_id.value();
     int64_t tz_min = 0;
     int64_t ntz_min = 0;
-    memcpy(&tz_min, result.file_statistics.lower_bounds->at(1).data(), sizeof(int64_t));
-    memcpy(&ntz_min, result.file_statistics.lower_bounds->at(2).data(), sizeof(int64_t));
+    memcpy(&tz_min, stats_by_id.at(1).min_value->data(), sizeof(int64_t));
+    memcpy(&ntz_min, stats_by_id.at(2).min_value->data(), sizeof(int64_t));
     EXPECT_EQ(kExpectedUtcMicros, tz_min);
     EXPECT_EQ(kExpectedWallMicros, ntz_min);
 
