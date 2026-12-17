@@ -109,6 +109,12 @@ public:
 
     const TUniqueId& fragment_id() const { return _fragment_id; }
 
+    // True if a client still has something to fetch from this block: it holds result batches, or the query
+    // finished successfully and no fetch has been told so yet. False once the block is cancelled or the query
+    // failed, because a fetch then gets the error and no data. A block that is open and empty is not counted
+    // either: its query is still running and is accounted for as a running query.
+    bool has_unfetched_result() const;
+
     // _query_statistics is read under _lock by get_batch / close / cancel on RPC and timer threads, so it is
     // replaced under the same lock. The previous statistics are released after unlocking.
     void set_query_statistics(std::shared_ptr<QueryStatistics> statistics) {
@@ -172,6 +178,8 @@ private:
     std::condition_variable _data_removal;
 
     std::deque<GetResultBatchCtx*> _waiting_rpc;
+    // Set once a fetch has been answered with the end of the result, after which nothing is left to fetch.
+    bool _end_fetched = false;
 
     // It is shared with PlanFragmentExecutor and will be called in two different
     // threads. But their calls are all at different time, there is no problem of

@@ -16,9 +16,11 @@ package com.starrocks.load.routineload;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
+import com.google.common.collect.Maps;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
+import com.starrocks.common.MetaNotFoundException;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.util.PulsarUtil;
@@ -31,12 +33,15 @@ import com.starrocks.rpc.BackendServiceClient;
 import com.starrocks.rpc.RpcException;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.LocalMetastore;
+import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.ast.CreateRoutineLoadStmt;
+import com.starrocks.system.ComputeNode;
 import com.starrocks.system.SystemInfoService;
 import com.starrocks.thrift.TNetworkAddress;
 import com.starrocks.warehouse.cngroup.CRAcquireContext;
 import com.starrocks.warehouse.cngroup.ComputeResource;
+import mockit.Delegate;
 import mockit.Expectations;
 import mockit.Mock;
 import mockit.MockUp;
@@ -285,5 +290,65 @@ public class PulsarRoutineLoadJobTest {
         Assertions.assertThrows(StarRocksException.class, () -> {
             PulsarRoutineLoadJob.fromCreateStmt(stmt);
         });
+    }
+
+    // In shared-data the concurrency of a job follows the nodes that can take a new task: a decommissioning node
+    // is alive, but is not one of them.
+    @Test
+    public void testConcurrentTaskNumSkipsDecommissionedNodes(@Mocked GlobalStateMgr globalStateMgr,
+                                                              @Mocked WarehouseManager warehouseManager)
+            throws MetaNotFoundException {
+        Map<Long, ComputeNode> nodes = Maps.newHashMap();
+        for (long id = 1; id <= 4; id++) {
+            ComputeNode node = new ComputeNode(id, "127.0.0." + id, 9050);
+            node.setAlive(true);
+            nodes.put(id, node);
+        }
+        new Expectations() {
+            {
+                GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
+                minTimes = 0;
+                result = systemInfoService;
+                GlobalStateMgr.getCurrentState().getWarehouseMgr();
+                minTimes = 0;
+                result = warehouseManager;
+                // node 5 is listed by the warehouse but not known to the cluster
+                warehouseManager.getAllComputeNodeIds((ComputeResource) any);
+                minTimes = 0;
+                result = Lists.newArrayList(1L, 2L, 3L, 4L, 5L);
+                systemInfoService.getBackendOrComputeNode(anyLong);
+                minTimes = 0;
+                result = new Delegate<ComputeNode>() {
+                    ComputeNode getBackendOrComputeNode(long nodeId) {
+                        return nodes.get(nodeId);
+                    }
+                };
+            }
+        };
+
+        // 7 partitions, 4 alive nodes
+        RoutineLoadJob routineLoadJob = new PulsarRoutineLoadJob(1L, "routine_load", 1L, 1L,
+                "127.0.0.1:9020", "topic1", "");
+        Deencapsulation.setField(routineLoadJob, "currentPulsarPartitions",
+                Lists.newArrayList("p1", "p2", "p3", "p4", "p5", "p6", "p7"));
+        new MockUp<RunMode>() {
+            @Mock
+            public RunMode getCurrentRunMode() {
+                return RunMode.SHARED_DATA;
+            }
+        };
+
+        Assertions.assertEquals(4, routineLoadJob.calculateCurrentConcurrentTaskNum());
+
+        nodes.get(2L).setDecommissioned(true);
+        Assertions.assertTrue(nodes.get(2L).isAlive());
+        Assertions.assertEquals(3, routineLoadJob.calculateCurrentConcurrentTaskNum());
+
+        nodes.get(3L).setAlive(false);
+        Assertions.assertEquals(2, routineLoadJob.calculateCurrentConcurrentTaskNum());
+
+        // cancel
+        nodes.get(2L).setDecommissioned(false);
+        Assertions.assertEquals(3, routineLoadJob.calculateCurrentConcurrentTaskNum());
     }
 }

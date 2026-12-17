@@ -19,8 +19,10 @@ products: [oss, enterprise, cloud, anywhere]
 構文:
 
 ```sql
-CANCEL DECOMMISSION BACKEND "<host>:<heartbeat_port>"[,"<host>:<heartbeat_port>"...]
+CANCEL DECOMMISSION { BACKEND | COMPUTE NODE } "<host>:<heartbeat_port>"[,"<host>:<heartbeat_port>"...]
 ```
+
+`CANCEL DECOMMISSION COMPUTE NODE` は共有データクラスタでのみサポートされます。CN のデコミッションを取り消すと、そのタブレットの他の CN への引き継ぎが停止し、CN は通常の CN に戻ります。
 
 ## 例
 
@@ -28,4 +30,10 @@ CANCEL DECOMMISSION BACKEND "<host>:<heartbeat_port>"[,"<host>:<heartbeat_port>"
 
     ```sql
     CANCEL DECOMMISSION BACKEND "host1:port", "host2:port";
+    ```
+
+2. CN ノードのデコミッションを取り消します。
+
+    ```sql
+    CANCEL DECOMMISSION COMPUTE NODE "host1:port";
     ```

@@ -17,8 +17,10 @@ products: [oss, enterprise, cloud, anywhere]
 ## 语法
 
 ```sql
-CANCEL DECOMMISSION BACKEND "host:heartbeat_port"[,"host:heartbeat_port"...]
+CANCEL DECOMMISSION { BACKEND | COMPUTE NODE } "host:heartbeat_port"[,"host:heartbeat_port"...]
 ```
+
+仅存算分离集群支持 `CANCEL DECOMMISSION COMPUTE NODE`。撤销 CN 的下线之后，该 CN 的 Tablet 不再交接给其他 CN，该 CN 恢复为普通 CN。
 
 ## 示例
 
@@ -26,4 +28,10 @@ CANCEL DECOMMISSION BACKEND "host:heartbeat_port"[,"host:heartbeat_port"...]
 
 ```sql
 CANCEL DECOMMISSION BACKEND "host1:port", "host2:port";
+```
+
+取消一个 CN 的下线操作:
+
+```sql
+CANCEL DECOMMISSION COMPUTE NODE "host1:port";
 ```

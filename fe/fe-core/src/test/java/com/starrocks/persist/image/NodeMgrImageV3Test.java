@@ -82,6 +82,7 @@ public class NodeMgrImageV3Test {
         backend1.setLocation(ImmutableMap.of("rack", "r1", "zone", "z1"));
         Backend backend2 = new Backend(10002, "10.0.0.12", 9050);
         backend2.setDecommissioned(true);
+        backend2.setDecommissionStartTimeMs(1_700_000_000_123L);
         backend2.setWarehouseId(7);
         systemInfo.addBackend(backend1);
         systemInfo.addBackend(backend2);
@@ -154,6 +155,10 @@ public class NodeMgrImageV3Test {
             Assertions.assertTrue(restored.getClusterInfo().getBackend(10001).isSupportLakeIndexFastPath());
             Assertions.assertFalse(restored.getClusterInfo().getBackend(10002).isSupportLakeIndexFastPath());
             Assertions.assertTrue(restored.getClusterInfo().getComputeNode(20001).isSupportLakeIndexFastPath());
+            Assertions.assertEquals(1_700_000_000_123L,
+                    restored.getClusterInfo().getBackend(10002).getDecommissionStartTimeMs());
+            Assertions.assertEquals(0, restored.getClusterInfo().getBackend(10001).getDecommissionStartTimeMs());
+            Assertions.assertEquals(0, restored.getClusterInfo().getComputeNode(20001).getDecommissionStartTimeMs());
         }
 
         // the post-load steps ran the same way on both paths (leader ip/ports are covered by the GSON

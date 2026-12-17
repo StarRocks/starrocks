@@ -334,7 +334,7 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
             final List<Long> computeIds = warehouseManager.getAllComputeNodeIds(computeResource);
             for (long nodeId : computeIds) {
                 ComputeNode node = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo().getBackendOrComputeNode(nodeId);
-                if (node != null && node.isAlive()) {
+                if (node != null && node.isAvailable()) {
                     ++aliveNodeNum;
                 }
             }

@@ -44,6 +44,7 @@ import com.staros.proto.UpdateMetaGroupInfo;
 import com.staros.proto.UpdateShardGroupInfo;
 import com.staros.proto.UpdateShardInfo;
 import com.staros.proto.WarmupLevel;
+import com.staros.proto.WorkerDrainStatus;
 import com.staros.proto.WorkerGroupDetailInfo;
 import com.staros.proto.WorkerGroupSpec;
 import com.staros.proto.WorkerInfo;
@@ -452,6 +453,83 @@ public class StarOSAgent {
         removeWorkerFromMap(workerId, workerIpPort);
     }
 
+    /**
+     * Sets or clears the draining mark of a worker. StarMgr hands the replicas of a draining worker over to other
+     * workers of its group in the background, and keeps returning the draining worker as a location of a shard, so
+     * the worker serves a shard until another worker is ready for it. Setting the value the worker already has
+     * changes nothing.
+     */
+    public void setWorkerDraining(String workerIpPort, long workerGroupId, boolean draining) throws DdlException {
+        prepare();
+
+        long workerId = getExistingWorker(workerIpPort);
+        try {
+            client.updateWorkerDraining(serviceId, workerId, workerGroupId, draining);
+        } catch (StarClientException e) {
+            throw new DdlException("Failed to set worker draining. error: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Sets the draining mark of a worker together with the workers its replicas may be handed over to.
+     * A non-empty targetWorkerIpPorts makes them the only workers that receive the replicas; the workers in
+     * excludeWorkerIpPorts never receive them. Both lists replace the ones StarMgr stored for the worker before,
+     * and StarMgr drops them when the draining mark is cleared.
+     */
+    public void setWorkerDraining(String workerIpPort, long workerGroupId, List<String> targetWorkerIpPorts,
+                                  List<String> excludeWorkerIpPorts) throws DdlException {
+        prepare();
+
+        long workerId = getExistingWorker(workerIpPort);
+        List<Long> targetWorkerIds = new ArrayList<>();
+        for (String target : targetWorkerIpPorts) {
+            targetWorkerIds.add(getExistingWorker(target));
+        }
+        List<Long> excludeWorkerIds = new ArrayList<>();
+        for (String exclude : excludeWorkerIpPorts) {
+            excludeWorkerIds.add(getExistingWorker(exclude));
+        }
+        try {
+            updateDrainingWorker(workerId, workerGroupId, targetWorkerIds, excludeWorkerIds);
+        } catch (StarClientException e) {
+            throw new DdlException("Failed to set worker draining. error: " + e.getMessage());
+        }
+    }
+
+    // The only call of the client method that sets the draining mark of a worker with its handover lists.
+    private void updateDrainingWorker(long workerId, long workerGroupId, List<Long> targetWorkerIds,
+                                      List<Long> excludeWorkerIds) throws StarClientException {
+        client.updateWorker(serviceId, workerId, workerGroupId, true, targetWorkerIds, excludeWorkerIds);
+    }
+
+    private long getExistingWorker(String workerIpPort) throws DdlException {
+        long workerId = getWorker(workerIpPort);
+        if (workerId < 0) {
+            throw new DdlException("worker " + workerIpPort + " does not exist");
+        }
+        return workerId;
+    }
+
+    /**
+     * @return whether the worker carries the draining mark, or null if the worker does not exist
+     */
+    public Boolean isWorkerDraining(String workerIpPort) throws DdlException {
+        WorkerInfo workerInfo = getWorkerInfoIfExists(workerIpPort);
+        return workerInfo == null ? null : workerInfo.getDraining();
+    }
+
+    private WorkerInfo getWorkerInfoIfExists(String workerIpPort) throws DdlException {
+        prepare();
+        try {
+            return client.getWorkerInfo(serviceId, workerIpPort);
+        } catch (StarClientException e) {
+            if (e.getCode() == StatusCode.NOT_EXIST) {
+                return null;
+            }
+            throw new DdlException("Failed to get worker info from starMgr. error: " + e.getMessage());
+        }
+    }
+
     public void removeWorkerFromMap(long workerId, String workerIpPort) {
         try (LockCloseable lock = new LockCloseable(rwLock.writeLock())) {
             workerToNode.remove(workerId);
@@ -492,6 +570,29 @@ public class StarOSAgent {
             }
         }
         return workerId;
+    }
+
+    /**
+     * Gets how far StarMgr is with handing the shards of a draining worker over to other workers.
+     *
+     * @return null if the progress is unknown: the worker does not exist, is not draining, or StarMgr has not
+     * computed its progress yet. Null never means that the handover is complete.
+     */
+    public WorkerDrainStatus getWorkerDrainStatus(String workerIpPort) throws DdlException {
+        prepare();
+
+        long workerId = getWorker(workerIpPort);
+        if (workerId < 0) {
+            return null;
+        }
+        try {
+            return client.getWorkerDrainStatus(serviceId, workerId);
+        } catch (StarClientException e) {
+            if (e.getCode() == StatusCode.NOT_EXIST) {
+                return null;
+            }
+            throw new DdlException("Failed to get worker drain status from starMgr. error: " + e.getMessage());
+        }
     }
 
     public long createShardGroup(long dbId, long tableId, long partitionId, long indexId) throws DdlException {

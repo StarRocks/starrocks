@@ -1459,7 +1459,7 @@ public class OlapTableSink extends DataSink {
     // the create-partition path -- a load long enough to create a partition can outlive the node list it
     // was planned against.
     public static List<Long> resolveWriterCandidates(WarehouseManager warehouseManager, ComputeResource computeResource) {
-        List<Long> candidates = warehouseManager.getAliveComputeNodes(computeResource).stream()
+        List<Long> candidates = warehouseManager.getAssignableComputeNodes(computeResource).stream()
                 .map(ComputeNode::getId).sorted().collect(Collectors.toList());
         return candidates.size() < 2 ? Collections.emptyList() : candidates;
     }
@@ -1672,7 +1672,8 @@ public class OlapTableSink extends DataSink {
                     Map<Long, Long> replacePair = new HashMap<>();
                     List<Long> nodeIds = location.getNode_ids();
                     for (long id : nodeIds) {
-                        if (!workerProvider.isDataNodeAvailable(id)) {
+                        // A decommissioning node keeps taking the writes of a tablet that StarMgr still locates on it.
+                        if (!workerProvider.isDataNodeAvailable(id) && !workerProvider.isUsableDecommissioningNode(id)) {
                             // The tablet is the affinity key, the same key the scan uses, so both agree on the backup.
                             long backupId = workerProvider.selectBackupWorker(id, location.getTablet_id());
                             if (backupId == -1) {

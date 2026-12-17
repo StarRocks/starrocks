@@ -40,6 +40,7 @@ import com.staros.proto.StatusCode;
 import com.staros.proto.UpdateShardGroupInfo;
 import com.staros.proto.UpdateShardInfo;
 import com.staros.proto.WarmupLevel;
+import com.staros.proto.WorkerDrainStatus;
 import com.staros.proto.WorkerGroupDetailInfo;
 import com.staros.proto.WorkerGroupSpec;
 import com.staros.proto.WorkerInfo;
@@ -1715,4 +1716,202 @@ public class StarOSAgentTest {
         ExceptionChecker.expectThrowsNoException(() -> starosAgent.updateShardGroup(partitions, true));
     }
 
+    // ==================== draining mark of a worker ====================
+
+    @Test
+    public void testSetWorkerDraining() throws Exception {
+        WorkerInfo workerInfo = WorkerInfo.newBuilder().setWorkerId(10L).build();
+        new Expectations(client) {
+            {
+                client.getWorkerInfo("1", "127.0.0.1:8090");
+                result = workerInfo;
+                client.updateWorkerDraining("1", 10L, 5L, true);
+                result = workerInfo;
+                times = 1;
+                client.updateWorkerDraining("1", 10L, 5L, false);
+                result = workerInfo;
+                times = 1;
+            }
+        };
+
+        Deencapsulation.setField(starosAgent, "serviceId", "1");
+        starosAgent.setWorkerDraining("127.0.0.1:8090", 5L, true);
+        starosAgent.setWorkerDraining("127.0.0.1:8090", 5L, false);
+    }
+
+    /** Records the arguments of StarClient.updateWorker and resolves the worker 127.0.0.1:(8080 + id) to id. */
+    private static List<List<Object>> mockUpdateWorker() {
+        List<List<Object>> calls = new ArrayList<>();
+        new MockUp<StarClient>() {
+            @Mock
+            public WorkerInfo getWorkerInfo(String serviceId, String ipPort) throws StarClientException {
+                long workerId = Long.parseLong(ipPort.substring(ipPort.indexOf(':') + 1)) - 8080;
+                if (workerId >= 100) {
+                    throw new StarClientException(StatusCode.NOT_EXIST, "worker not exist");
+                }
+                return WorkerInfo.newBuilder().setWorkerId(workerId).build();
+            }
+
+            @Mock
+            public WorkerInfo updateWorker(String serviceId, long workerId, long workerGroupId, Boolean draining,
+                                           List<Long> drainTargetWorkerIds, List<Long> drainExcludeWorkerIds) {
+                calls.add(Arrays.asList(serviceId, workerId, workerGroupId, draining, drainTargetWorkerIds,
+                        drainExcludeWorkerIds));
+                return WorkerInfo.newBuilder().setWorkerId(workerId).build();
+            }
+        };
+        return calls;
+    }
+
+    @Test
+    public void testSetWorkerDrainingWithTargetsAndExcludes() throws Exception {
+        List<List<Object>> calls = mockUpdateWorker();
+        Deencapsulation.setField(starosAgent, "serviceId", "1");
+
+        // The addresses are translated to worker ids.
+        starosAgent.setWorkerDraining("127.0.0.1:8090", 5L,
+                Lists.newArrayList("127.0.0.1:8091", "127.0.0.1:8092"), Lists.newArrayList("127.0.0.1:8093"));
+        // An empty list is sent as such, so that it replaces the list StarMgr has.
+        starosAgent.setWorkerDraining("127.0.0.1:8090", 5L, Lists.newArrayList(), Lists.newArrayList("127.0.0.1:8093"));
+
+        Assertions.assertEquals(2, calls.size());
+        Assertions.assertEquals(
+                Arrays.asList("1", 10L, 5L, true, Lists.newArrayList(11L, 12L), Lists.newArrayList(13L)),
+                calls.get(0));
+        Assertions.assertEquals(
+                Arrays.asList("1", 10L, 5L, true, Lists.newArrayList(), Lists.newArrayList(13L)),
+                calls.get(1));
+
+        // A node of a list that has no worker fails the call before StarMgr is asked to change anything.
+        ExceptionChecker.expectThrowsWithMsg(DdlException.class, "worker 127.0.0.1:8190 does not exist",
+                () -> starosAgent.setWorkerDraining("127.0.0.1:8090", 5L, Lists.newArrayList("127.0.0.1:8190"),
+                        Lists.newArrayList()));
+        ExceptionChecker.expectThrowsWithMsg(DdlException.class, "worker 127.0.0.1:8191 does not exist",
+                () -> starosAgent.setWorkerDraining("127.0.0.1:8090", 5L, Lists.newArrayList(),
+                        Lists.newArrayList("127.0.0.1:8191")));
+        Assertions.assertEquals(2, calls.size());
+    }
+
+    @Test
+    public void testSetWorkerDrainingException() throws Exception {
+        Deencapsulation.setField(starosAgent, "serviceId", "1");
+
+        // the worker does not exist
+        new Expectations(client) {
+            {
+                client.getWorkerInfo("1", "127.0.0.1:8090");
+                result = new StarClientException(StatusCode.NOT_EXIST, "worker not exist");
+            }
+        };
+        ExceptionChecker.expectThrowsWithMsg(DdlException.class,
+                "worker 127.0.0.1:8090 does not exist",
+                () -> starosAgent.setWorkerDraining("127.0.0.1:8090", 5L, true));
+
+        // StarMgr cannot be reached to find the worker
+        new Expectations(client) {
+            {
+                client.getWorkerInfo("1", "127.0.0.1:8090");
+                result = new StarClientException(StatusCode.GRPC, "network error");
+            }
+        };
+        ExceptionChecker.expectThrowsWithMsg(DdlException.class,
+                "Failed to get worker id from starMgr.",
+                () -> starosAgent.setWorkerDraining("127.0.0.1:8090", 5L, true));
+
+        // StarMgr fails to set the mark
+        WorkerInfo workerInfo = WorkerInfo.newBuilder().setWorkerId(10L).build();
+        new Expectations(client) {
+            {
+                client.getWorkerInfo("1", "127.0.0.1:8090");
+                result = workerInfo;
+                client.updateWorkerDraining("1", 10L, 5L, false);
+                result = new StarClientException(StatusCode.GRPC, "network error");
+                client.updateWorker("1", 10L, 5L, (Boolean) any, (List<Long>) any, (List<Long>) any);
+                result = new StarClientException(StatusCode.GRPC, "network error");
+            }
+        };
+        ExceptionChecker.expectThrowsWithMsg(DdlException.class,
+                "Failed to set worker draining. error:",
+                () -> starosAgent.setWorkerDraining("127.0.0.1:8090", 5L, false));
+        ExceptionChecker.expectThrowsWithMsg(DdlException.class,
+                "Failed to set worker draining. error:",
+                () -> starosAgent.setWorkerDraining("127.0.0.1:8090", 5L, Lists.newArrayList(), Lists.newArrayList()));
+    }
+
+    @Test
+    public void testIsWorkerDraining() throws Exception {
+        Deencapsulation.setField(starosAgent, "serviceId", "1");
+        new Expectations(client) {
+            {
+                client.getWorkerInfo("1", "127.0.0.1:8090");
+                result = WorkerInfo.newBuilder().setWorkerId(10L).setDraining(true).build();
+                client.getWorkerInfo("1", "127.0.0.1:8091");
+                result = WorkerInfo.newBuilder().setWorkerId(11L).build();
+                client.getWorkerInfo("1", "127.0.0.1:8092");
+                result = new StarClientException(StatusCode.NOT_EXIST, "worker not exist");
+                client.getWorkerInfo("1", "127.0.0.1:8093");
+                result = new StarClientException(StatusCode.GRPC, "network error");
+            }
+        };
+
+        Assertions.assertEquals(Boolean.TRUE, starosAgent.isWorkerDraining("127.0.0.1:8090"));
+        Assertions.assertEquals(Boolean.FALSE, starosAgent.isWorkerDraining("127.0.0.1:8091"));
+        // no worker: neither marked nor unmarked
+        Assertions.assertNull(starosAgent.isWorkerDraining("127.0.0.1:8092"));
+        ExceptionChecker.expectThrowsWithMsg(DdlException.class,
+                "Failed to get worker info from starMgr.",
+                () -> starosAgent.isWorkerDraining("127.0.0.1:8093"));
+    }
+
+    // ==================== handover progress of a draining worker ====================
+
+    @Test
+    public void testGetWorkerDrainStatus() throws Exception {
+        Deencapsulation.setField(starosAgent, "serviceId", "1");
+        WorkerDrainStatus status = WorkerDrainStatus.newBuilder().setPendingShards(7).setWarmingReplicas(3)
+                .setRemainingReplicas(20).setBlockedReason("no other worker").build();
+        new Expectations(client) {
+            {
+                client.getWorkerInfo("1", "127.0.0.1:8090");
+                result = WorkerInfo.newBuilder().setWorkerId(10L).build();
+                client.getWorkerDrainStatus("1", 10L);
+                result = status;
+
+                // not draining, or the progress is not computed yet
+                client.getWorkerInfo("1", "127.0.0.1:8091");
+                result = WorkerInfo.newBuilder().setWorkerId(11L).build();
+                client.getWorkerDrainStatus("1", 11L);
+                result = null;
+
+                // the worker does not exist
+                client.getWorkerInfo("1", "127.0.0.1:8092");
+                result = new StarClientException(StatusCode.NOT_EXIST, "worker not exist");
+
+                // the worker is removed between the two calls
+                client.getWorkerInfo("1", "127.0.0.1:8093");
+                result = WorkerInfo.newBuilder().setWorkerId(13L).build();
+                client.getWorkerDrainStatus("1", 13L);
+                result = new StarClientException(StatusCode.NOT_EXIST, "worker not exist");
+
+                client.getWorkerInfo("1", "127.0.0.1:8094");
+                result = WorkerInfo.newBuilder().setWorkerId(14L).build();
+                client.getWorkerDrainStatus("1", 14L);
+                result = new StarClientException(StatusCode.GRPC, "network error");
+
+                client.getWorkerInfo("1", "127.0.0.1:8095");
+                result = new StarClientException(StatusCode.GRPC, "network error");
+            }
+        };
+
+        Assertions.assertSame(status, starosAgent.getWorkerDrainStatus("127.0.0.1:8090"));
+        Assertions.assertNull(starosAgent.getWorkerDrainStatus("127.0.0.1:8091"));
+        Assertions.assertNull(starosAgent.getWorkerDrainStatus("127.0.0.1:8092"));
+        Assertions.assertNull(starosAgent.getWorkerDrainStatus("127.0.0.1:8093"));
+        ExceptionChecker.expectThrowsWithMsg(DdlException.class,
+                "Failed to get worker drain status from starMgr. error:",
+                () -> starosAgent.getWorkerDrainStatus("127.0.0.1:8094"));
+        ExceptionChecker.expectThrowsWithMsg(DdlException.class,
+                "Failed to get worker id from starMgr.",
+                () -> starosAgent.getWorkerDrainStatus("127.0.0.1:8095"));
+    }
 }

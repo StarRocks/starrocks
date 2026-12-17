@@ -230,6 +230,11 @@ products: [oss, enterprise, cloud, anywhere]
 - Unit: Bytes
 - Description: Total number of bytes for rowset metadata.
 
+## `running_background_task_count`
+
+- Unit: Count
+- Description: Number of background tasks sent by FE that the node has not finished, such as compaction, publish, schema change, and vacuum. FE uses this value to tell whether a decommissioning CN has work left.
+
 ## `running_base_compaction_task_num`
 
 - Unit: Count
@@ -240,8 +245,12 @@ products: [oss, enterprise, cloud, anywhere]
 - Unit: Count
 - Description: Total number of running cumulative compactions.
 
+## `running_load_count`
+
+- Unit: Count
+- Description: Number of loads in progress on the node: open load channels, Stream Load requests being handled, unfinished Stream Load transactions, and Routine Load tasks. FE uses this value to tell whether a decommissioning CN has work left. `-1` before the node has finished starting.
+
 ## `running_update_compaction_task_num`
 
 - Unit: Count
 - Description: Total number of currently running Primary Key table compaction tasks.
-

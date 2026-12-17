@@ -19,13 +19,17 @@ import com.starrocks.common.Config;
 import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.util.DnsCache;
 import com.starrocks.persist.gson.GsonUtils;
+import com.starrocks.persist.proto.ComputeNodePB;
 import com.starrocks.qe.CoordinatorMonitor;
 import com.starrocks.qe.scheduler.slot.ResourceUsageMonitor;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.LeaderLease;
+import com.starrocks.server.RunMode;
 import com.starrocks.system.HeartbeatResponse.HbStatus;
 import com.starrocks.thrift.TStatusCode;
 import mockit.Expectations;
+import mockit.Mock;
+import mockit.MockUp;
 import org.json.JSONObject;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -33,6 +37,7 @@ import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 public class ComputeNodeTest {
@@ -771,5 +776,666 @@ public class ComputeNodeTest {
 
     static int getRetryHeartbeatTimes(ComputeNode node) {
         return Deencapsulation.getField(node, "heartbeatRetryTimes");
+    }
+
+    // ==================== [Part B] drained state of a decommissioning node ====================
+
+    private static void mockRunMode(RunMode runMode) {
+        new MockUp<RunMode>() {
+            @Mock
+            public RunMode getCurrentRunMode() {
+                return runMode;
+            }
+        };
+    }
+
+    private static void reportIdle(ComputeNode node) {
+        node.updateResourceUsage(0, 100, 10);
+        node.updateRemainingWork(0, 0, 0);
+    }
+
+    @Test
+    public void testDecommissionStatusOfNodeThatIsNotDecommissioned() {
+        mockRunMode(RunMode.SHARED_DATA);
+        ComputeNode node = new ComputeNode(1, "127.0.0.1", 9050);
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.NOT_DECOMMISSIONED, node.getDecommissionStatus());
+        // nothing reported yet
+        Assertions.assertEquals(-1, node.getNumRunningLoads());
+        Assertions.assertEquals(-1, node.getNumRunningBackgroundTasks());
+        Assertions.assertEquals(-1, node.getNumUnfetchedQueryResults());
+
+        for (int i = 0; i < 5; i++) {
+            reportIdle(node);
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.NOT_DECOMMISSIONED, node.getDecommissionStatus());
+        }
+        node.updateRemainingWork(3, 2, 1);
+        Assertions.assertEquals(3, node.getNumRunningLoads());
+        Assertions.assertEquals(2, node.getNumRunningBackgroundTasks());
+        Assertions.assertEquals(1, node.getNumUnfetchedQueryResults());
+    }
+
+    @Test
+    public void testDecommissionStatusInSharedNothing() {
+        mockRunMode(RunMode.SHARED_NOTHING);
+        Backend backend = new Backend(1, "127.0.0.1", 9050);
+        backend.setDecommissioned(true);
+        for (int i = 0; i < 5; i++) {
+            reportIdle(backend);
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.NOT_DECOMMISSIONED, backend.getDecommissionStatus());
+        }
+    }
+
+    @Test
+    public void testDrainedAfterTwoIdleReportsSinceTheMark() {
+        mockRunMode(RunMode.SHARED_DATA);
+        for (ComputeNode node : ImmutableList.of(new ComputeNode(1, "127.0.0.1", 9050),
+                new Backend(2, "127.0.0.2", 9050))) {
+            // Reports received before the mark do not count, however many and however idle.
+            for (int i = 0; i < 5; i++) {
+                reportIdle(node);
+            }
+            Assertions.assertTrue(node.setDecommissioned(true));
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, node.getDecommissionStatus());
+
+            // One idle report is not enough: a request planned before the mark may still be on its way.
+            reportIdle(node);
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, node.getDecommissionStatus());
+            reportIdle(node);
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINED, node.getDecommissionStatus());
+            for (int i = 0; i < 5; i++) {
+                reportIdle(node);
+                Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINED, node.getDecommissionStatus());
+            }
+
+            // Setting the mark the node already has, as the replay of a second log does, keeps what was counted.
+            Assertions.assertFalse(node.setDecommissioned(true));
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINED, node.getDecommissionStatus());
+        }
+    }
+
+    @Test
+    public void testNonIdleReportRestartsTheCount() {
+        mockRunMode(RunMode.SHARED_DATA);
+        // {running queries, running loads, running background tasks, unfetched query results}
+        long[][] busyReports = {
+                {1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}, {4, 3, 2, 1}
+        };
+        for (long[] busy : busyReports) {
+            ComputeNode node = new ComputeNode(1, "127.0.0.1", 9050);
+            node.setDecommissioned(true);
+
+            reportIdle(node);
+            node.updateResourceUsage((int) busy[0], 100, 10);
+            node.updateRemainingWork(busy[1], busy[2], busy[3]);
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, node.getDecommissionStatus());
+            Assertions.assertEquals(busy[1], node.getNumRunningLoads());
+            Assertions.assertEquals(busy[2], node.getNumRunningBackgroundTasks());
+            Assertions.assertEquals(busy[3], node.getNumUnfetchedQueryResults());
+            // the idle report before the busy one is forgotten
+            reportIdle(node);
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, node.getDecommissionStatus(),
+                    Arrays.toString(busy));
+            reportIdle(node);
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINED, node.getDecommissionStatus());
+
+            // a drained node that reports work again is draining again
+            node.updateResourceUsage((int) busy[0], 100, 10);
+            node.updateRemainingWork(busy[1], busy[2], busy[3]);
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, node.getDecommissionStatus(),
+                    Arrays.toString(busy));
+            reportIdle(node);
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, node.getDecommissionStatus());
+            reportIdle(node);
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINED, node.getDecommissionStatus());
+        }
+    }
+
+    // A node of a version that does not report the three numbers is never taken as drained.
+    @Test
+    public void testReportWithUnsetFieldsIsNotIdle() {
+        mockRunMode(RunMode.SHARED_DATA);
+        long[][] unsetReports = {
+                {-1, -1, -1}, {-1, 0, 0}, {0, -1, 0}, {0, 0, -1}
+        };
+        for (long[] unset : unsetReports) {
+            ComputeNode node = new ComputeNode(1, "127.0.0.1", 9050);
+            node.setDecommissioned(true);
+            for (int i = 0; i < 5; i++) {
+                node.updateResourceUsage(0, 100, 10);
+                node.updateRemainingWork(unset[0], unset[1], unset[2]);
+                Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, node.getDecommissionStatus(),
+                        Arrays.toString(unset));
+            }
+
+            // and such a report restarts the count like a busy one
+            reportIdle(node);
+            node.updateRemainingWork(unset[0], unset[1], unset[2]);
+            reportIdle(node);
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, node.getDecommissionStatus());
+            reportIdle(node);
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINED, node.getDecommissionStatus());
+        }
+    }
+
+    @Test
+    public void testCancelAndMarkAgainStartsFromDraining() {
+        mockRunMode(RunMode.SHARED_DATA);
+        ComputeNode node = new ComputeNode(1, "127.0.0.1", 9050);
+        node.setDecommissioned(true);
+        reportIdle(node);
+        reportIdle(node);
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINED, node.getDecommissionStatus());
+
+        node.setDecommissioned(false);
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.NOT_DECOMMISSIONED, node.getDecommissionStatus());
+        reportIdle(node);
+        reportIdle(node);
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.NOT_DECOMMISSIONED, node.getDecommissionStatus());
+
+        node.setDecommissioned(true);
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, node.getDecommissionStatus());
+        reportIdle(node);
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, node.getDecommissionStatus());
+        reportIdle(node);
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINED, node.getDecommissionStatus());
+
+        // cancelled after one idle report: that report is not carried over to the next decommission
+        node.setDecommissioned(false);
+        node.setDecommissioned(true);
+        reportIdle(node);
+        node.setDecommissioned(false);
+        node.setDecommissioned(true);
+        reportIdle(node);
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, node.getDecommissionStatus());
+    }
+
+    // The drained state is derived from the reports: after a restart or a leader change it is counted again.
+    @Test
+    public void testDrainedStateIsNotPersisted() {
+        mockRunMode(RunMode.SHARED_DATA);
+        ComputeNode node = new ComputeNode(1, "127.0.0.1", 9050);
+        node.setDecommissioned(true);
+        node.updateRemainingWork(0, 0, 0);
+        node.updateRemainingWork(0, 0, 0);
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINED, node.getDecommissionStatus());
+
+        String json = GsonUtils.GSON.toJson(node);
+        ComputeNode loaded = GsonUtils.GSON.fromJson(json, ComputeNode.class);
+        Assertions.assertTrue(loaded.isDecommissioned());
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, loaded.getDecommissionStatus());
+        Assertions.assertEquals(-1, loaded.getNumRunningLoads());
+        Assertions.assertEquals(-1, loaded.getNumRunningBackgroundTasks());
+        Assertions.assertEquals(-1, loaded.getNumUnfetchedQueryResults());
+
+        loaded.updateRemainingWork(0, 0, 0);
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, loaded.getDecommissionStatus());
+        loaded.updateRemainingWork(0, 0, 0);
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINED, loaded.getDecommissionStatus());
+    }
+
+    // ==================== handover of the tablets of a decommissioning node ====================
+
+    private static ComputeNode newDecommissionedNodeWithWorker() {
+        ComputeNode node = new ComputeNode(1, "127.0.0.1", 9050);
+        node.setStarletPort(9070);
+        node.setDecommissioned(true);
+        return node;
+    }
+
+    private static void setHandoverProgress(ComputeNode node, long pendingShards) {
+        node.updateHandoverProgress(node.beginHandoverRefresh(System.currentTimeMillis(), 0), pendingShards, 0, "");
+    }
+
+    @Test
+    public void testNeedsHandover() {
+        mockRunMode(RunMode.SHARED_DATA);
+        ComputeNode node = new ComputeNode(1, "127.0.0.1", 9050);
+        Assertions.assertFalse(node.needsHandover());
+        node.setDecommissioned(true);
+        // no StarMgr worker before the starlet port is reported
+        Assertions.assertFalse(node.needsHandover());
+        Assertions.assertEquals(-1, node.beginHandoverRefresh(1000, 0));
+        node.setStarletPort(9070);
+        Assertions.assertTrue(node.needsHandover());
+        node.setDecommissioned(false);
+        Assertions.assertFalse(node.needsHandover());
+        Assertions.assertEquals(-1, node.beginHandoverRefresh(1000, 0));
+
+        mockRunMode(RunMode.SHARED_NOTHING);
+        Backend backend = new Backend(2, "127.0.0.2", 9050);
+        backend.setStarletPort(9070);
+        backend.setDecommissioned(true);
+        Assertions.assertFalse(backend.needsHandover());
+        Assertions.assertEquals(-1, backend.beginHandoverRefresh(1000, 0));
+    }
+
+    @Test
+    public void testUnknownHandoverProgressIsNotDrained() {
+        mockRunMode(RunMode.SHARED_DATA);
+        ComputeNode node = newDecommissionedNodeWithWorker();
+        Assertions.assertEquals(-1, node.getPendingShards());
+        Assertions.assertEquals(-1, node.getWarmingReplicas());
+        Assertions.assertEquals("", node.getDrainBlockedReason());
+
+        // StarMgr was not asked yet
+        for (int i = 0; i < 5; i++) {
+            reportIdle(node);
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, node.getDecommissionStatus());
+        }
+        // StarMgr was asked and does not know
+        node.updateHandoverProgress(node.beginHandoverRefresh(1000, 0), -1, -1, null);
+        Assertions.assertEquals("", node.getDrainBlockedReason());
+        for (int i = 0; i < 5; i++) {
+            reportIdle(node);
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, node.getDecommissionStatus());
+        }
+    }
+
+    @Test
+    public void testPendingShardsAreNotDrained() {
+        mockRunMode(RunMode.SHARED_DATA);
+        ComputeNode node = newDecommissionedNodeWithWorker();
+        node.updateHandoverProgress(node.beginHandoverRefresh(1000, 0), 12, 3, "no worker has enough space");
+        Assertions.assertEquals(12, node.getPendingShards());
+        Assertions.assertEquals(3, node.getWarmingReplicas());
+        Assertions.assertEquals("no worker has enough space", node.getDrainBlockedReason());
+        for (int i = 0; i < 5; i++) {
+            reportIdle(node);
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, node.getDecommissionStatus());
+        }
+    }
+
+    @Test
+    public void testDrainedAfterTwoIdleReportsSinceTheHandover() {
+        mockRunMode(RunMode.SHARED_DATA);
+        ComputeNode node = newDecommissionedNodeWithWorker();
+        // Idle reports received before the handover is complete do not count, however many.
+        for (int i = 0; i < 5; i++) {
+            reportIdle(node);
+        }
+        setHandoverProgress(node, 1);
+        for (int i = 0; i < 5; i++) {
+            reportIdle(node);
+        }
+        setHandoverProgress(node, 0);
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, node.getDecommissionStatus());
+
+        reportIdle(node);
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, node.getDecommissionStatus());
+        reportIdle(node);
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINED, node.getDecommissionStatus());
+
+        // the same answer again keeps what was counted
+        setHandoverProgress(node, 0);
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINED, node.getDecommissionStatus());
+
+        // a busy report restarts the count, the handover stays complete
+        node.updateResourceUsage(1, 100, 10);
+        node.updateRemainingWork(0, 0, 0);
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, node.getDecommissionStatus());
+        reportIdle(node);
+        reportIdle(node);
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINED, node.getDecommissionStatus());
+    }
+
+    @Test
+    public void testHandoverNoLongerCompleteRestartsTheCount() {
+        mockRunMode(RunMode.SHARED_DATA);
+        // pending shards again, and unknown
+        for (long pendingShards : new long[] {4, -1}) {
+            ComputeNode node = newDecommissionedNodeWithWorker();
+            setHandoverProgress(node, 0);
+            reportIdle(node);
+            reportIdle(node);
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINED, node.getDecommissionStatus());
+
+            setHandoverProgress(node, pendingShards);
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, node.getDecommissionStatus());
+            reportIdle(node);
+            reportIdle(node);
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, node.getDecommissionStatus());
+
+            // complete again: the idle reports counted before are forgotten
+            setHandoverProgress(node, 0);
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, node.getDecommissionStatus());
+            reportIdle(node);
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, node.getDecommissionStatus());
+            reportIdle(node);
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINED, node.getDecommissionStatus());
+        }
+    }
+
+    @Test
+    public void testChangingTheMarkResetsTheHandoverProgress() {
+        mockRunMode(RunMode.SHARED_DATA);
+        ComputeNode node = newDecommissionedNodeWithWorker();
+        node.updateHandoverProgress(node.beginHandoverRefresh(1000, 0), 0, 2, "blocked");
+        reportIdle(node);
+        reportIdle(node);
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINED, node.getDecommissionStatus());
+
+        node.setDecommissioned(false);
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.NOT_DECOMMISSIONED, node.getDecommissionStatus());
+        Assertions.assertEquals(-1, node.getPendingShards());
+        Assertions.assertEquals(-1, node.getWarmingReplicas());
+        Assertions.assertEquals("", node.getDrainBlockedReason());
+
+        // the progress of the earlier decommission is not carried over to the next one
+        node.setDecommissioned(true);
+        Assertions.assertEquals(-1, node.getPendingShards());
+        reportIdle(node);
+        reportIdle(node);
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, node.getDecommissionStatus());
+    }
+
+    @Test
+    public void testHandoverRefreshIsThrottled() {
+        mockRunMode(RunMode.SHARED_DATA);
+        ComputeNode node = newDecommissionedNodeWithWorker();
+        // the first one is never held back
+        Assertions.assertTrue(node.beginHandoverRefresh(1000, 5000) >= 0);
+        Assertions.assertEquals(-1, node.beginHandoverRefresh(1001, 5000));
+        Assertions.assertEquals(-1, node.beginHandoverRefresh(5999, 5000));
+        Assertions.assertTrue(node.beginHandoverRefresh(6000, 5000) >= 0);
+        Assertions.assertEquals(-1, node.beginHandoverRefresh(6001, 5000));
+
+        // a new mark is fetched for at once
+        node.setDecommissioned(false);
+        node.setDecommissioned(true);
+        Assertions.assertTrue(node.beginHandoverRefresh(6002, 5000) >= 0);
+    }
+
+    // An answer StarMgr gave before the mark changed says nothing about the decommission that followed.
+    @Test
+    public void testHandoverProgressOfAnEarlierMarkIsDropped() {
+        mockRunMode(RunMode.SHARED_DATA);
+        ComputeNode node = newDecommissionedNodeWithWorker();
+        long epoch = node.beginHandoverRefresh(1000, 5000);
+        node.setDecommissioned(false);
+        node.updateHandoverProgress(epoch, 0, 0, "");
+        Assertions.assertEquals(-1, node.getPendingShards());
+
+        node.setDecommissioned(true);
+        node.updateHandoverProgress(epoch, 0, 0, "");
+        Assertions.assertEquals(-1, node.getPendingShards());
+        reportIdle(node);
+        reportIdle(node);
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, node.getDecommissionStatus());
+    }
+
+    @Test
+    public void testHandoverProgressIsNotPersisted() {
+        mockRunMode(RunMode.SHARED_DATA);
+        ComputeNode node = newDecommissionedNodeWithWorker();
+        node.updateHandoverProgress(node.beginHandoverRefresh(1000, 0), 0, 2, "blocked");
+        reportIdle(node);
+        reportIdle(node);
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINED, node.getDecommissionStatus());
+
+        ComputeNode loaded = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(node), ComputeNode.class);
+        Assertions.assertTrue(loaded.needsHandover());
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, loaded.getDecommissionStatus());
+        Assertions.assertEquals(-1, loaded.getPendingShards());
+        Assertions.assertEquals(-1, loaded.getWarmingReplicas());
+        Assertions.assertEquals("", loaded.getDrainBlockedReason());
+    }
+
+    // ==================== drain time limit of a decommissioning node ====================
+
+    private static final long START_MS = 1_700_000_000_000L;
+
+    private static void withMaxDrainTimeSec(long seconds, Runnable test) {
+        long saved = Config.decommission_max_drain_time_sec;
+        Config.decommission_max_drain_time_sec = seconds;
+        try {
+            test.run();
+        } finally {
+            Config.decommission_max_drain_time_sec = saved;
+        }
+    }
+
+    private static ComputeNode newNodeDecommissionedAt(long startMs) {
+        ComputeNode node = new ComputeNode(1, "127.0.0.1", 9050);
+        node.setStarletPort(9070);
+        node.setDecommissioned(true);
+        node.setDecommissionStartTimeMs(startMs);
+        return node;
+    }
+
+    @Test
+    public void testDrainTimeout() {
+        mockRunMode(RunMode.SHARED_DATA);
+        ComputeNode node = newNodeDecommissionedAt(START_MS);
+        Assertions.assertEquals(START_MS, node.getDecommissionStartTimeMs());
+        Assertions.assertEquals(START_MS, node.getDrainStartTimeMs());
+
+        withMaxDrainTimeSec(100, () -> {
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, node.getDecommissionStatus(START_MS));
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING,
+                    node.getDecommissionStatus(START_MS + 99_999));
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAIN_TIMEOUT,
+                    node.getDecommissionStatus(START_MS + 100_000));
+            // asked again: still timed out
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAIN_TIMEOUT,
+                    node.getDecommissionStatus(START_MS + 100_001));
+            // the status without a time uses the clock, which is far past the start
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAIN_TIMEOUT, node.getDecommissionStatus());
+        });
+    }
+
+    @Test
+    public void testNoDrainTimeoutWithoutLimit() {
+        mockRunMode(RunMode.SHARED_DATA);
+        ComputeNode node = newNodeDecommissionedAt(START_MS);
+        // the default
+        Assertions.assertEquals(0, Config.decommission_max_drain_time_sec);
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING,
+                node.getDecommissionStatus(START_MS + 365L * 86400 * 1000));
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, node.getDecommissionStatus());
+        withMaxDrainTimeSec(-1, () -> Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING,
+                node.getDecommissionStatus(START_MS + 365L * 86400 * 1000)));
+    }
+
+    @Test
+    public void testDrainTimeoutFollowsTheConfig() {
+        mockRunMode(RunMode.SHARED_DATA);
+        ComputeNode node = newNodeDecommissionedAt(START_MS);
+        long nowMs = START_MS + 150_000;
+
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, node.getDecommissionStatus(nowMs));
+        withMaxDrainTimeSec(100, () ->
+                Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAIN_TIMEOUT, node.getDecommissionStatus(nowMs)));
+        // a longer limit
+        withMaxDrainTimeSec(200, () ->
+                Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, node.getDecommissionStatus(nowMs)));
+        withMaxDrainTimeSec(150, () ->
+                Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAIN_TIMEOUT, node.getDecommissionStatus(nowMs)));
+        // no limit again
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, node.getDecommissionStatus(nowMs));
+    }
+
+    @Test
+    public void testDrainedWinsOverDrainTimeout() {
+        mockRunMode(RunMode.SHARED_DATA);
+        withMaxDrainTimeSec(100, () -> {
+            // drained before the limit: stays drained after it
+            ComputeNode node = newNodeDecommissionedAt(START_MS);
+            setHandoverProgress(node, 0);
+            reportIdle(node);
+            reportIdle(node);
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINED, node.getDecommissionStatus(START_MS + 1000));
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINED,
+                    node.getDecommissionStatus(START_MS + 500_000));
+
+            // work again after the limit
+            node.updateResourceUsage(1, 100, 10);
+            node.updateRemainingWork(0, 0, 0);
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAIN_TIMEOUT,
+                    node.getDecommissionStatus(START_MS + 500_000));
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING,
+                    node.getDecommissionStatus(START_MS + 1000));
+
+            // drained after the limit
+            reportIdle(node);
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAIN_TIMEOUT,
+                    node.getDecommissionStatus(START_MS + 500_000));
+            reportIdle(node);
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINED,
+                    node.getDecommissionStatus(START_MS + 500_000));
+        });
+    }
+
+    // The timeout only changes the status: the handover progress and the counters are still kept up to date.
+    @Test
+    public void testDrainTimeoutKeepsTheProgress() {
+        mockRunMode(RunMode.SHARED_DATA);
+        withMaxDrainTimeSec(100, () -> {
+            ComputeNode node = newNodeDecommissionedAt(START_MS);
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAIN_TIMEOUT,
+                    node.getDecommissionStatus(START_MS + 500_000));
+            Assertions.assertTrue(node.needsHandover());
+            Assertions.assertTrue(node.beginHandoverRefresh(START_MS + 500_000, 5000) >= 0);
+            setHandoverProgress(node, 7);
+            node.updateRemainingWork(3, 2, 1);
+            Assertions.assertEquals(7, node.getPendingShards());
+            Assertions.assertEquals(3, node.getNumRunningLoads());
+            Assertions.assertEquals(2, node.getNumRunningBackgroundTasks());
+            Assertions.assertEquals(1, node.getNumUnfetchedQueryResults());
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAIN_TIMEOUT,
+                    node.getDecommissionStatus(START_MS + 500_000));
+        });
+    }
+
+    @Test
+    public void testCancelClearsTheDecommissionStartTime() {
+        mockRunMode(RunMode.SHARED_DATA);
+        withMaxDrainTimeSec(100, () -> {
+            ComputeNode node = newNodeDecommissionedAt(START_MS);
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAIN_TIMEOUT,
+                    node.getDecommissionStatus(START_MS + 500_000));
+
+            node.setDecommissioned(false);
+            Assertions.assertEquals(0, node.getDecommissionStartTimeMs());
+            Assertions.assertEquals(0, node.getDrainStartTimeMs());
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.NOT_DECOMMISSIONED,
+                    node.getDecommissionStatus(START_MS + 500_000));
+
+            // a later decommission starts the clock again
+            node.setDecommissioned(true);
+            node.setDecommissionStartTimeMs(START_MS + 500_000);
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING,
+                    node.getDecommissionStatus(START_MS + 500_000));
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING,
+                    node.getDecommissionStatus(START_MS + 599_999));
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAIN_TIMEOUT,
+                    node.getDecommissionStatus(START_MS + 600_000));
+
+            // setting the mark the node already has keeps the start time
+            Assertions.assertFalse(node.setDecommissioned(true));
+            Assertions.assertEquals(START_MS + 500_000, node.getDecommissionStartTimeMs());
+        });
+    }
+
+    // A node that was marked by a version that did not record the start time does not time out at once: the limit
+    // is counted from the first time its drain is looked at.
+    @Test
+    public void testDrainTimeoutOfNodeWithoutStartTime() {
+        mockRunMode(RunMode.SHARED_DATA);
+        withMaxDrainTimeSec(100, () -> {
+            ComputeNode node = new ComputeNode(1, "127.0.0.1", 9050);
+            node.setDecommissioned(true);
+            ComputeNode loaded = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(node), ComputeNode.class);
+            Assertions.assertTrue(loaded.isDecommissioned());
+            Assertions.assertEquals(0, loaded.getDecommissionStartTimeMs());
+
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, loaded.getDecommissionStatus(START_MS));
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING,
+                    loaded.getDecommissionStatus(START_MS + 99_999));
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAIN_TIMEOUT,
+                    loaded.getDecommissionStatus(START_MS + 100_000));
+            // nothing is made up for the persisted value
+            Assertions.assertEquals(0, loaded.getDecommissionStartTimeMs());
+            Assertions.assertEquals(START_MS, loaded.getDrainStartTimeMs());
+
+            // a start time that arrives later is the one that counts
+            loaded.setDecommissionStartTimeMs(START_MS + 50_000);
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING,
+                    loaded.getDecommissionStatus(START_MS + 100_000));
+        });
+    }
+
+    @Test
+    public void testNoDrainTimeoutInSharedNothing() {
+        mockRunMode(RunMode.SHARED_NOTHING);
+        withMaxDrainTimeSec(100, () -> {
+            Backend backend = new Backend(1, "127.0.0.1", 9050);
+            backend.setDecommissioned(true);
+            Assertions.assertEquals(0, backend.getDecommissionStartTimeMs());
+            Assertions.assertEquals(0, backend.getDrainStartTimeMs());
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.NOT_DECOMMISSIONED,
+                    backend.getDecommissionStatus(START_MS + 500_000));
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.NOT_DECOMMISSIONED, backend.getDecommissionStatus());
+        });
+    }
+
+    @Test
+    public void testNotDecommissionedNodeDoesNotTimeOut() {
+        mockRunMode(RunMode.SHARED_DATA);
+        withMaxDrainTimeSec(100, () -> {
+            ComputeNode node = new ComputeNode(1, "127.0.0.1", 9050);
+            reportIdle(node);
+            Assertions.assertEquals(ComputeNode.DecommissionStatus.NOT_DECOMMISSIONED, node.getDecommissionStatus());
+            Assertions.assertEquals(0, node.getDrainStartTimeMs());
+        });
+    }
+
+    // The start time is kept by both image formats, and a node of an image written before it existed has none.
+    @Test
+    public void testDecommissionStartTimeIsPersisted() {
+        mockRunMode(RunMode.SHARED_DATA);
+        for (ComputeNode node : ImmutableList.of(new ComputeNode(1, "127.0.0.1", 9050),
+                new Backend(2, "127.0.0.2", 9050))) {
+            Assertions.assertEquals(0, node.getDecommissionStartTimeMs());
+            node.setDecommissioned(true);
+            node.setDecommissionStartTimeMs(START_MS);
+
+            ComputeNode fromJson = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(node), node.getClass());
+            Assertions.assertTrue(fromJson.isDecommissioned());
+            Assertions.assertEquals(START_MS, fromJson.getDecommissionStartTimeMs());
+            ComputeNode fromProto = node instanceof Backend
+                    ? Backend.fromProto(((Backend) node).toBackendProto())
+                    : ComputeNode.fromProto(node.toComputeNodeProto());
+            Assertions.assertTrue(fromProto.isDecommissioned());
+            Assertions.assertEquals(START_MS, fromProto.getDecommissionStartTimeMs());
+            withMaxDrainTimeSec(100, () -> {
+                for (ComputeNode loaded : ImmutableList.of(fromJson, fromProto)) {
+                    Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING,
+                            loaded.getDecommissionStatus(START_MS + 99_999));
+                    Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAIN_TIMEOUT,
+                            loaded.getDecommissionStatus(START_MS + 100_000));
+                }
+            });
+        }
+
+        ComputeNode node = newNodeDecommissionedAt(START_MS);
+        JSONObject json = new JSONObject(GsonUtils.GSON.toJson(node));
+        Assertions.assertEquals(START_MS, json.getLong("decommissionStartTimeMs"));
+        json.remove("decommissionStartTimeMs");
+        ComputeNode oldJsonNode = GsonUtils.GSON.fromJson(json.toString(), ComputeNode.class);
+        Assertions.assertTrue(oldJsonNode.isDecommissioned());
+        Assertions.assertEquals(0, oldJsonNode.getDecommissionStartTimeMs());
+
+        ComputeNodePB proto = node.toComputeNodeProto();
+        Assertions.assertTrue(proto.getCore().hasDecommissionStartTimeMs());
+        ComputeNodePB oldProto = ComputeNodePB.newBuilder()
+                .setCore(proto.getCore().toBuilder().clearDecommissionStartTimeMs()).build();
+        ComputeNode oldProtoNode = ComputeNode.fromProto(oldProto);
+        Assertions.assertTrue(oldProtoNode.isDecommissioned());
+        Assertions.assertEquals(0, oldProtoNode.getDecommissionStartTimeMs());
+
+        // a node that is not decommissioned writes an explicit 0
+        ComputeNodePB idle = new ComputeNode(3, "127.0.0.3", 9050).toComputeNodeProto();
+        Assertions.assertTrue(idle.getCore().hasDecommissionStartTimeMs());
+        Assertions.assertEquals(0, ComputeNode.fromProto(idle).getDecommissionStartTimeMs());
     }
 }

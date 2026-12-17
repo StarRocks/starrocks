@@ -80,6 +80,12 @@ public:
     METRIC_DEFINE_INT_COUNTER(publish_task_request_total, MetricUnit::REQUESTS);
     METRIC_DEFINE_INT_COUNTER(publish_task_failed_total, MetricUnit::REQUESTS);
 
+    // The counts of NodeWorkload, which the node also reports to FE with its resource usage. Refreshed when the
+    // metrics are collected. -1 means that the count is not available.
+    METRIC_DEFINE_INT_GAUGE(running_load_count, MetricUnit::NOUNIT);
+    METRIC_DEFINE_INT_GAUGE(running_background_task_count, MetricUnit::NOUNIT);
+    METRIC_DEFINE_INT_GAUGE(unfetched_query_result_count, MetricUnit::NOUNIT);
+
     METRICS_DEFINE_THREAD_POOL(publish_version);
     METRICS_DEFINE_THREAD_POOL(drop);
     METRICS_DEFINE_THREAD_POOL(create_tablet);

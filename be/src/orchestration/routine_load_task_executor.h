@@ -134,6 +134,9 @@ public:
     Status get_pulsar_partition_backlog(const PPulsarBacklogProxyRequest& request, std::vector<int64_t>* backlog_num,
                                         std::vector<std::shared_ptr<DataConsumer>>* evicted_consumers);
 
+    // Number of routine load tasks submitted by FE that are queued or running, Kafka scan ranges included.
+    size_t num_running_tasks() const;
+
 private:
     // execute the task
     void exec_task(StreamLoadContext* ctx, DataConsumerPool* pool, const ExecFinishCallback& cb);
@@ -148,7 +151,7 @@ private:
     std::unique_ptr<ThreadPool> _thread_pool;
     DataConsumerPool _data_consumer_pool;
 
-    std::mutex _lock;
+    mutable std::mutex _lock;
     // task id -> load context
     std::unordered_map<UniqueId, StreamLoadContext*> _task_map;
     // A queued or running Kafka scan range is a routine load task too. Shared with its submitted closure so cleanup

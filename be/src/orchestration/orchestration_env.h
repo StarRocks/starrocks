@@ -50,6 +50,8 @@ public:
     const RoutineLoadTaskExecutor* routine_load_task_executor() const { return _routine_load_task_executor.get(); }
     StreamLoadOrchestrator* stream_load_orchestrator() { return _stream_load_orchestrator.get(); }
     const StreamLoadOrchestrator* stream_load_orchestrator() const { return _stream_load_orchestrator.get(); }
+    ExternalScanContextMgr* external_scan_context_mgr() { return _external_scan_context_mgr.get(); }
+    const ExternalScanContextMgr* external_scan_context_mgr() const { return _external_scan_context_mgr.get(); }
     ExternalScanOrchestrator* external_scan_orchestrator() { return _external_scan_orchestrator.get(); }
     const ExternalScanOrchestrator* external_scan_orchestrator() const { return _external_scan_orchestrator.get(); }
     RuntimeFilterWorker* runtime_filter_worker() { return _runtime_filter_worker.get(); }

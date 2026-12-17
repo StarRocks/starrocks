@@ -297,7 +297,8 @@ public class RoutineLoadMgr implements Writable, MemoryTrackable {
                     for (long nodeId : allComputeNodeIds) {
                         ComputeNode node =
                                 GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo().getBackendOrComputeNode(nodeId);
-                        if (node != null && node.isAlive()) {
+                        // isAvailable: a decommissioning node gets no new task
+                        if (node != null && node.isAvailable()) {
                             aliveNodeIds.add(nodeId);
                         }
                     }

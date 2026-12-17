@@ -666,4 +666,45 @@ public class WarehouseManagerTest {
             return isAvailable;
         }
     }
+
+    // The nodes that new work can be given to: alive, and not being decommissioned.
+    @Test
+    public void testGetAssignableComputeNodes() {
+        ComputeNode normal = new ComputeNode(10001L, "127.0.0.1", 9050);
+        normal.setAlive(true);
+        ComputeNode decommissioned = new ComputeNode(10002L, "127.0.0.2", 9050);
+        decommissioned.setAlive(true);
+        decommissioned.setDecommissioned(true);
+        Backend decommissionedBackend = new Backend(10003L, "127.0.0.3", 9050);
+        decommissionedBackend.setAlive(true);
+        decommissionedBackend.setDecommissioned(true);
+        Backend normalBackend = new Backend(10004L, "127.0.0.4", 9050);
+        normalBackend.setAlive(true);
+
+        List<ComputeNode> alive = new ArrayList<>(Arrays.asList(normal, decommissioned, decommissionedBackend,
+                normalBackend));
+        new MockUp<WarehouseManager>() {
+            @Mock
+            public List<ComputeNode> getAliveComputeNodes(ComputeResource computeResource) {
+                return computeResource.getWarehouseId() == WarehouseManager.DEFAULT_WAREHOUSE_ID
+                        ? alive : Lists.newArrayList();
+            }
+        };
+
+        WarehouseManager mgr = new WarehouseManager();
+        Assertions.assertEquals(Arrays.asList(normal, normalBackend),
+                mgr.getAssignableComputeNodes(WarehouseManager.DEFAULT_RESOURCE));
+        // the alive nodes are not changed by it
+        Assertions.assertEquals(4, mgr.getAliveComputeNodes(WarehouseManager.DEFAULT_RESOURCE).size());
+        Assertions.assertTrue(mgr.getAssignableComputeNodes(WarehouseComputeResource.of(12345L)).isEmpty());
+
+        // cancel
+        decommissioned.setDecommissioned(false);
+        Assertions.assertEquals(Arrays.asList(normal, decommissioned, normalBackend),
+                mgr.getAssignableComputeNodes(WarehouseManager.DEFAULT_RESOURCE));
+
+        // every node is being decommissioned
+        alive.forEach(node -> node.setDecommissioned(true));
+        Assertions.assertTrue(mgr.getAssignableComputeNodes(WarehouseManager.DEFAULT_RESOURCE).isEmpty());
+    }
 }

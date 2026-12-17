@@ -235,10 +235,12 @@ TEST_F(LoadChannelMgrTest, test_aborted_load_channel) {
     PTabletWriterOpenResult result;
 
     // 1. Open successfully
+    ASSERT_EQ(0U, _load_channel_mgr->num_load_channels());
     _load_channel_mgr->open(&cntl, request, &result, &closure);
     closure.wait();
     ASSERT_TRUE(closure.has_run());
     ASSERT_EQ(TStatusCode::OK, result.status().status_code());
+    ASSERT_EQ(1U, _load_channel_mgr->num_load_channels());
 
     // 2. Cancel (Abort)
     PTabletWriterCancelRequest cancel_request;
@@ -251,6 +253,8 @@ TEST_F(LoadChannelMgrTest, test_aborted_load_channel) {
     _load_channel_mgr->cancel(&cntl, cancel_request, &cancel_result, &cancel_closure);
     cancel_closure.wait();
     ASSERT_TRUE(cancel_closure.has_run());
+    // A cancelled load no longer counts as an open channel.
+    ASSERT_EQ(0U, _load_channel_mgr->num_load_channels());
 
     // 3. Try to Open again - should be ABORTED
     MockCountDownClosure closure2;

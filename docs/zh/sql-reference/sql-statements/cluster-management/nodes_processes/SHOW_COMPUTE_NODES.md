@@ -55,6 +55,13 @@ SHOW COMPUTE NODES
 | WarehouseName        | CN 所属的 Warehouse 名。该值恒为 `default_warehouse`。               |
 | TabletNum            | CN 上 Tablet 的数量（仅针对 Cache 中的数据）。                         |
 | StatusCode           | CN 节点状态码。有效值：<ul><li>`CONNECTING`：CN 节点正在被首次加入集群。</li><li>`OK`：CN 节点正在运行。</li><li>`SHUTDOWN`：CN 节点正在优雅退出。</li><li>`DISCONNECTED`：CN 节点已断链。</li></ul> |
+| DecommissionStatus   | CN 的下线状态。仅存算分离集群返回。有效值：<ul><li>`NOT_DECOMMISSIONED`：CN 没有在下线。</li><li>`DRAINING`：CN 正在下线，不再接收新的工作。其 Tablet 正在交接给其他 CN，或者正在完成已有的工作。</li><li>`DRAINED`：CN 正在下线，其 Tablet 已全部交接给其他 CN，并且已经没有任何工作，可以停止或删除。</li><li>`DRAIN_TIMEOUT`：CN 的下线时间已超过 FE 配置项 `decommission_max_drain_time_sec`，但仍未排空。可以不指定 `FORCE` 直接删除，删除时仍在其上运行的工作会失败。在被删除之前，其 Tablet 的交接和其上的工作会继续进行。</li></ul> |
+| NumRunningLoads      | CN 上进行中的导入数量。仅存算分离集群返回。CN 没有上报时为 `N/A`。 |
+| NumRunningBackgroundTasks | CN 上未完成的后台任务数量，例如 Compaction 和 Publish。仅存算分离集群返回。CN 没有上报时为 `N/A`。 |
+| NumUnfetchedQueryResults | CN 上客户端尚未取走的查询结果数量。仅存算分离集群返回。CN 没有上报时为 `N/A`。 |
+| NumPendingTablets    | CN 上尚未交接给其他 CN 的 Tablet 数量，即在其他 CN 上还没有就绪副本的 Tablet。仅存算分离集群返回。CN 没有在下线或交接进度未知时为 `N/A`。 |
+| DrainBlockedReason   | CN 的 Tablet 交接无法继续推进的原因。交接没有受阻时为空。仅存算分离集群返回。 |
+| DecommissionStartTime | CN 开始下线的时间，`decommission_max_drain_time_sec` 从该时间开始计算。仅存算分离集群返回。CN 没有在下线时为 `N/A`。 |
 
 ## 示例
 
@@ -85,5 +92,12 @@ ClusterDecommissioned: false
              WorkerId: 1
         WarehouseName: default_warehouse
             TabletNum: 58
+   DecommissionStatus: NOT_DECOMMISSIONED
+      NumRunningLoads: 0
+NumRunningBackgroundTasks: 0
+NumUnfetchedQueryResults: 0
+    NumPendingTablets: N/A
+   DrainBlockedReason:
+DecommissionStartTime: N/A
 1 row in set (0.00 sec)
 ```

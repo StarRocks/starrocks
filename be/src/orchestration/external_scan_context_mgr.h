@@ -79,6 +79,9 @@ public:
 
     Status clear_scan_context(const std::string& context_id);
 
+    // Number of scan contexts that a connector opened and that are neither closed nor expired yet.
+    size_t num_active_contexts() const;
+
 private:
     // Cancel the pipeline fragment of the scan context and clear its result queue. Shared by
     // close_scanner (clear_scan_context) and the keep-alive reaper (gc_expired_context); the caller
@@ -90,7 +93,7 @@ private:
     void gc_expired_context();
     std::unique_ptr<std::thread> _keep_alive_reaper;
 
-    std::mutex _lock;
+    mutable std::mutex _lock;
     std::condition_variable _cv;
     bool _closing = false;
 };

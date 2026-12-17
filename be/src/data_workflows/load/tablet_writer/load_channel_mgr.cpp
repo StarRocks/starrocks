@@ -97,11 +97,13 @@ LoadChannelMgr::LoadChannelMgr(lake::TabletManager* lake_tablet_manager, Diagnos
           _metrics(metrics),
           _table_metrics_mgr(table_metrics_mgr) {
     if (_metrics != nullptr) {
-        REGISTER_GAUGE_RUNTIME_METRIC(_metrics, load_channel_count, [this]() {
-            std::lock_guard l(_lock);
-            return _load_channels.size();
-        });
+        REGISTER_GAUGE_RUNTIME_METRIC(_metrics, load_channel_count, [this]() { return num_load_channels(); });
     }
+}
+
+size_t LoadChannelMgr::num_load_channels() const {
+    std::lock_guard l(_lock);
+    return _load_channels.size();
 }
 
 LoadChannelMgr::~LoadChannelMgr() {

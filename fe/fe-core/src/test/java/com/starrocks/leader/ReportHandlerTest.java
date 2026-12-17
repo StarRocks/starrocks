@@ -41,6 +41,7 @@ import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.scheduler.slot.ResourceUsageMonitor;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.RunMode;
 import com.starrocks.sql.ast.AlterTableStmt;
 import com.starrocks.system.Backend;
 import com.starrocks.system.Backend.BackendStatus;
@@ -326,6 +327,73 @@ public class ReportHandlerTest {
         }
 
         handler.setStop();
+    }
+
+    // [Part B] The report carries what the node still has to finish, which decides when a decommissioning node of a
+    // shared-data cluster is drained.
+    @Test
+    public void testResourceUsageReportCarriesRemainingWork() {
+        ComputeNode computeNode = new ComputeNode(2, "127.0.0.1", 88);
+        computeNode.setBePort(99);
+        new MockUp<SystemInfoService>() {
+            @Mock
+            public ComputeNode getBackendOrComputeNode(long id) {
+                return id == computeNode.getId() ? computeNode : null;
+            }
+        };
+        new MockUp<RunMode>() {
+            @Mock
+            public RunMode getCurrentRunMode() {
+                return RunMode.SHARED_DATA;
+            }
+        };
+
+        // a node of a version that does not report the three numbers
+        ReportHandler.testHandleResourceUsageReport(computeNode.getId(), genResourceUsage(1, 3, 2, 300));
+        Assertions.assertEquals(1, computeNode.getNumRunningQueries());
+        Assertions.assertEquals(-1, computeNode.getNumRunningLoads());
+        Assertions.assertEquals(-1, computeNode.getNumRunningBackgroundTasks());
+        Assertions.assertEquals(-1, computeNode.getNumUnfetchedQueryResults());
+
+        TResourceUsage busy = genResourceUsage(1, 3, 2, 300);
+        busy.setNum_running_loads(4);
+        busy.setNum_running_background_tasks(5);
+        busy.setNum_unfetched_query_results(6);
+        ReportHandler.testHandleResourceUsageReport(computeNode.getId(), busy);
+        Assertions.assertEquals(4, computeNode.getNumRunningLoads());
+        Assertions.assertEquals(5, computeNode.getNumRunningBackgroundTasks());
+        Assertions.assertEquals(6, computeNode.getNumUnfetchedQueryResults());
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.NOT_DECOMMISSIONED, computeNode.getDecommissionStatus());
+
+        computeNode.setDecommissioned(true);
+        ReportHandler.testHandleResourceUsageReport(computeNode.getId(), busy);
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, computeNode.getDecommissionStatus());
+
+        TResourceUsage idle = genResourceUsage(0, 3, 2, 300);
+        idle.setNum_running_loads(0);
+        idle.setNum_running_background_tasks(0);
+        idle.setNum_unfetched_query_results(0);
+        ReportHandler.testHandleResourceUsageReport(computeNode.getId(), idle);
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, computeNode.getDecommissionStatus());
+        ReportHandler.testHandleResourceUsageReport(computeNode.getId(), idle);
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINED, computeNode.getDecommissionStatus());
+
+        // The number of running queries of the report is applied before the report is counted: a report with no
+        // load, task or result left but a running query is not an idle one.
+        TResourceUsage queryOnly = genResourceUsage(1, 3, 2, 300);
+        queryOnly.setNum_running_loads(0);
+        queryOnly.setNum_running_background_tasks(0);
+        queryOnly.setNum_unfetched_query_results(0);
+        ReportHandler.testHandleResourceUsageReport(computeNode.getId(), queryOnly);
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, computeNode.getDecommissionStatus());
+        // and the report in which that query is gone is the first idle one
+        ReportHandler.testHandleResourceUsageReport(computeNode.getId(), idle);
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINING, computeNode.getDecommissionStatus());
+        ReportHandler.testHandleResourceUsageReport(computeNode.getId(), idle);
+        Assertions.assertEquals(ComputeNode.DecommissionStatus.DRAINED, computeNode.getDecommissionStatus());
+
+        // a node the FE does not know
+        Assertions.assertDoesNotThrow(() -> ReportHandler.testHandleResourceUsageReport(12345L, idle));
     }
 
     private TReportRequest genRequest(TResourceUsage resourceUsage, ComputeNode worker) {

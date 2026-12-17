@@ -124,6 +124,9 @@ public:
 
     ThreadPool* async_rpc_pool() { return _async_rpc_pool.get(); }
 
+    // Number of load channels that are open: opened by a load and neither closed, cancelled nor timed out yet.
+    size_t num_load_channels() const;
+
     std::shared_ptr<LoadChannel> TEST_get_load_channel(UniqueId load_id) {
         std::lock_guard l(_lock);
         auto it = _load_channels.find(load_id);

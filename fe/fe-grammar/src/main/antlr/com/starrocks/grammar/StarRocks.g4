@@ -863,7 +863,7 @@ alterSystemStatement
     ;
 
 cancelAlterSystemStatement
-    : CANCEL DECOMMISSION BACKEND string (',' string)*
+    : CANCEL DECOMMISSION (BACKEND | COMPUTE NODE) string (',' string)*
     ;
 
 showComputeNodesStatement
@@ -998,6 +998,7 @@ alterClause
     | modifyBackendClause
     | addComputeNodeClause
     | dropComputeNodeClause
+    | decommissionComputeNodeClause
     | modifyBrokerClause
     | alterLoadErrorUrlClause
     | createImageClause
@@ -1091,7 +1092,12 @@ addComputeNodeClause
    ;
 
 dropComputeNodeClause
-   : DROP COMPUTE NODE string (',' string)* (FROM WAREHOUSE warehouseName=identifierOrString (CNGROUP cngroupName=identifierOrString)?)?
+   : DROP COMPUTE NODE string (',' string)* (FROM WAREHOUSE warehouseName=identifierOrString (CNGROUP cngroupName=identifierOrString)?)? FORCE?
+   ;
+
+decommissionComputeNodeClause
+   : DECOMMISSION COMPUTE NODE nodes+=string (',' nodes+=string)*
+        (TO targets+=string (',' targets+=string)*)? (EXCLUDE excludes+=string (',' excludes+=string)*)?
    ;
 
 modifyBrokerClause

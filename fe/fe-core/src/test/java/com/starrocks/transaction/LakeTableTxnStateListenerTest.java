@@ -35,7 +35,9 @@ import com.starrocks.persist.gson.GsonUtils;
 import com.starrocks.proto.AbortTxnRequest;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.KeysType;
+import com.starrocks.system.Backend;
 import com.starrocks.system.ComputeNode;
+import com.starrocks.system.SystemInfoService;
 import com.starrocks.thrift.TStorageMedium;
 import com.starrocks.thrift.TStorageType;
 import com.starrocks.type.IntegerType;
@@ -50,6 +52,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -240,6 +243,68 @@ public class LakeTableTxnStateListenerTest extends LakeTableTestHelper {
 
         LakeTableTxnStateListener commitListener = new LakeTableTxnStateListener(databaseTransactionMgr, table);
         commitListener.preCommit(txnState);
+    }
+
+    private static ComputeNode newNode(ComputeNode node, boolean alive, boolean decommissioned) {
+        node.setAlive(alive);
+        node.setDecommissioned(decommissioned);
+        return node;
+    }
+
+    // A decommissioning node is alive but not available. It still runs the loads it had, so the abort of a
+    // transaction has to reach it; a node that is not alive is left out.
+    @Test
+    public void testAbortReachesDecommissionedNodes() {
+        ComputeNode normalCn = newNode(new ComputeNode(101, "127.0.0.1", 9050), true, false);
+        ComputeNode decommissionedCn = newNode(new ComputeNode(102, "127.0.0.2", 9050), true, true);
+        ComputeNode deadCn = newNode(new ComputeNode(103, "127.0.0.3", 9050), false, false);
+        ComputeNode decommissionedBe = newNode(new Backend(104, "127.0.0.4", 9050), true, true);
+        ComputeNode deadDecommissionedBe = newNode(new Backend(105, "127.0.0.5", 9050), false, true);
+        Assertions.assertFalse(decommissionedCn.isAvailable());
+        Assertions.assertFalse(decommissionedBe.isAvailable());
+
+        new MockUp<SystemInfoService>() {
+            @Mock
+            public Stream<ComputeNode> backendAndComputeNodeStream() {
+                return Stream.of(decommissionedBe, deadDecommissionedBe, normalCn, decommissionedCn, deadCn);
+            }
+
+            @Mock
+            public ComputeNode getBackendOrComputeNode(long nodeId) {
+                return nodeId == 101 ? normalCn : null;
+            }
+        };
+
+        Assertions.assertEquals(List.of(104L, 101L, 102L), LakeTableTxnStateListener.getAllAliveNodes().stream()
+                .map(ComputeNode::getId).collect(Collectors.toList()));
+
+        Map<Long, Boolean> nodeToSkipCleanup = new HashMap<>();
+        new MockUp<LakeTableTxnStateListener>() {
+            @Mock
+            void sendAbortTxnRequestIgnoreResponse(AbortTxnRequest request, ComputeNode node) {
+                Assertions.assertNull(nodeToSkipCleanup.put(node.getId(), request.skipCleanup));
+            }
+        };
+
+        LakeTable table = buildLakeTable();
+        DatabaseTransactionMgr databaseTransactionMgr = addDatabaseTransactionMgr();
+        LakeTableTxnStateListener listener = new LakeTableTxnStateListener(databaseTransactionMgr, table);
+
+        // nothing written yet: every alive node is told to forget the transaction
+        TransactionState txnState = newTransactionState();
+        txnState.setTransactionStatus(TransactionStatus.ABORTED);
+        txnState.setReason("timed out");
+        listener.postAbort(txnState, Collections.emptyList(), Collections.emptyList());
+        Assertions.assertEquals(Map.of(101L, true, 102L, true, 104L, true), nodeToSkipCleanup);
+
+        // tablets written through node 101: it cleans up, the other alive nodes are still told
+        nodeToSkipCleanup.clear();
+        txnState = newTransactionState();
+        txnState.setTransactionStatus(TransactionStatus.ABORTED);
+        txnState.setReason("timed out");
+        listener.postAbort(txnState, Collections.singletonList(new TabletCommitInfo(tabletId[0], 101)),
+                Collections.emptyList());
+        Assertions.assertEquals(Map.of(101L, false, 102L, true, 104L, true), nodeToSkipCleanup);
     }
 
     @ParameterizedTest

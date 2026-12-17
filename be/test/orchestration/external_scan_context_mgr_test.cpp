@@ -192,6 +192,26 @@ TEST_F(ExternalScanContextMgrTest, clear_context) {
     ASSERT_TRUE(result == nullptr);
 }
 
+TEST_F(ExternalScanContextMgrTest, num_active_contexts_counts_the_contexts_not_closed_yet) {
+    ExternalScanContextMgr context_mgr(&_exec_env, nullptr);
+    EXPECT_EQ(0U, context_mgr.num_active_contexts());
+
+    std::shared_ptr<ScanContext> context1;
+    std::shared_ptr<ScanContext> context2;
+    ASSERT_TRUE(context_mgr.create_scan_context(&context1).ok());
+    ASSERT_TRUE(context_mgr.create_scan_context(&context2).ok());
+    EXPECT_EQ(2U, context_mgr.num_active_contexts());
+
+    ASSERT_TRUE(context_mgr.clear_scan_context(context1->context_id).ok());
+    EXPECT_EQ(1U, context_mgr.num_active_contexts());
+    // Closing a context that is not open changes nothing.
+    (void)context_mgr.clear_scan_context(context1->context_id);
+    EXPECT_EQ(1U, context_mgr.num_active_contexts());
+
+    ASSERT_TRUE(context_mgr.clear_scan_context(context2->context_id).ok());
+    EXPECT_EQ(0U, context_mgr.num_active_contexts());
+}
+
 TEST_F(ExternalScanContextMgrTest, clear_scan_context_cancels_pipeline_fragment) {
     TUniqueId query_id;
     query_id.__set_hi(2026);

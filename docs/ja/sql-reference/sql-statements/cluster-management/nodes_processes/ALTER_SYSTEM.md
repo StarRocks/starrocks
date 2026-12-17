@@ -92,6 +92,8 @@ products: [oss, enterprise, cloud, anywhere]
 
   BE ノードを削除するのとは異なり、退役は安全に削除することを意味します。これは非同期操作です。BE が退役されると、BE 上のデータはまず他の BE に移行され、その後クラスタから削除されます。データ移行中にデータロードやクエリは影響を受けません。操作が成功したかどうかは [SHOW BACKENDS](SHOW_BACKENDS.md) を使用して確認できます。操作が成功した場合、退役された BE は返されません。操作が失敗した場合、BE はまだオンラインのままです。[CANCEL DECOMMISSION](CANCEL_DECOMMISSION.md) を使用して手動で操作をキャンセルできます。
 
+  共有データクラスタでは、BE の退役は CN の退役と同じ動作になります。詳細は CN のセクションを参照してください。データは移行されず、BE がクラスタから自動的に削除されることもありません。
+
 | **パラメータ**          | **必須** | **説明**                                                                            |
 | ---------------------- | ------------ | ------------------------------------------------------------------------------------------ |
 | be_host                | はい          | BE インスタンスのホスト名または IP アドレス。インスタンスに複数の IP アドレスがある場合は、設定項目 `priority_networks` の値を使用します。|
@@ -110,12 +112,48 @@ products: [oss, enterprise, cloud, anywhere]
 - CN ノードを削除します。
 
   ```SQL
-  ALTER SYSTEM DROP COMPUTE NODE "<cn_host>:<heartbeat_service_port>"[, ...]
+  ALTER SYSTEM DROP COMPUTE NODE "<cn_host>:<heartbeat_service_port>"[, ...] [FORCE]
   ```
 
-> **注意**
->
-> `ALTER SYSTEM DECOMMISSION` コマンドを使用して CN ノードを退役させることはできません。
+  共有データクラスタでは、退役中の CN のタブレットがまだすべて他の CN に引き継がれていない場合、または完了していない処理が残っている場合、その CN を削除しようとするとエラーが返されます。エラーには、まだ引き継がれていないタブレットの数と CN に残っている処理が表示されます。[SHOW COMPUTE NODES](SHOW_COMPUTE_NODES.md) の出力の `DecommissionStatus` が `DRAINED` になってから CN を削除してください。`DecommissionStatus` が `DRAIN_TIMEOUT` の CN、つまり FE 設定項目 `decommission_max_drain_time_sec` より長く退役中の CN も、`FORCE` なしで削除できます。その CN でまだ実行中のクエリとロードは失敗し、まだ引き継がれていないタブレットは、引き継ぐ CN にキャッシュデータがありません。`FORCE` を指定すると、CN はステータスにかかわらず直ちに削除され、同じ結果になります。
+
+- CN ノードを退役させます。この操作は共有データクラスタでのみサポートされます。
+
+  ```SQL
+  ALTER SYSTEM DECOMMISSION COMPUTE NODE "<cn_host>:<heartbeat_service_port>"[, ...]
+  [TO "<cn_host>:<heartbeat_service_port>"[, ...]]
+  [EXCLUDE "<cn_host>:<heartbeat_service_port>"[, ...]]
+  ```
+
+  退役中の CN のタブレットは、バックグラウンドで数回に分けて同じウェアハウス内の他の CN に引き継がれます。他の CN の準備ができるまでは退役中の CN がそのタブレットを担当し続けるため、これらのタブレットに対するクエリとロードは中断されません。外部テーブルへのクエリなど、タブレットに結び付かない処理は、その CN に送られなくなります。
+
+  - `TO`：タブレットをこれらの CN にのみ引き継ぎます。これらの CN は稼働中で、退役中でない必要があります。退役中の CN が削除されるか、その退役がキャンセルされるまで、`TO` の CN には、退役中の CN から引き継ぐタブレット以外の新しいタブレットは割り当てられません。
+  - `EXCLUDE`：タブレットをこれらの CN には引き継ぎません。
+
+  `TO` と `EXCLUDE` の CN は、退役させる CN と同じウェアハウス内にある必要があり、退役させる CN 自身は指定できず、両方のリストに同時に指定することもできません。すでに退役中の CN に対して `TO` または `EXCLUDE` を指定してステートメントを実行すると、その CN のリストが置き換えられます。
+
+  `TO` を指定しない場合、この操作には、同じウェアハウス内に、稼働中で、退役中でなく、`EXCLUDE` に含まれていない CN が他に少なくとも 1 つ必要です。そうでない場合はエラーが返されます。`TO` を指定した場合は `TO` の CN が引き継ぐため、他の CN は必要ありません。
+
+  CN は自動的には削除されず、その CN 上のキャッシュデータも保持されます。進行状況は [SHOW COMPUTE NODES](SHOW_COMPUTE_NODES.md) で確認できます。CN のタブレットが他の CN に引き継がれている間、または CN に完了していない処理が残っている間は `DecommissionStatus` が `DRAINING` で、すべてのタブレットが引き継がれ、処理がなくなると `DRAINED` になります。`DRAINED` になってから CN を停止または削除してください。デフォルトでは、システムは CN のドレインを時間制限なしで待ちます。FE 設定項目 `decommission_max_drain_time_sec` が `0` より大きい値に設定されていて、退役の開始からその秒数が経過しても CN がドレインされていない場合、`DecommissionStatus` は `DRAIN_TIMEOUT` になり、CN を `FORCE` なしで削除できます。その場合でも、システムが CN を自動的に削除すること、CN 上の処理をキャンセルすること、タブレットの引き継ぎを停止することはありません。SHOW COMPUTE NODES の `NumPendingTablets` などの列で、その時点で CN を削除すると何が失われるかを確認できます。[CANCEL DECOMMISSION](CANCEL_DECOMMISSION.md) を使用して操作をキャンセルでき、キャンセル後は引き継ぎが停止し、CN は通常の CN に戻ります。
+
+  ウェアハウス内の CN を 1 つずつ置き換え、新しい CN それぞれに古い CN ちょうど 1 つ分のタブレットを引き継がせるには、古い CN ごとに次の手順を繰り返します。
+
+  ```SQL
+  -- 新しい CN を追加します。
+  ALTER SYSTEM ADD COMPUTE NODE "n1:9050";
+  -- 新しい CN が稼働状態になったら、古い CN をその CN に退役させます。
+  ALTER SYSTEM DECOMMISSION COMPUTE NODE "cn1:9050" TO "n1:9050";
+  -- SHOW COMPUTE NODES で cn1 の DecommissionStatus が DRAINED になったら、古い CN を削除します。
+  ALTER SYSTEM DROP COMPUTE NODE "cn1:9050";
+  ```
+
+  ウェアハウスをスケールインするには、削除するすべての CN を 1 つのステートメントで退役させ、タブレットが残る CN にのみ引き継がれるようにしてから、ドレインされた CN を順に削除します。
+
+  ```SQL
+  ALTER SYSTEM DECOMMISSION COMPUTE NODE "cn5:9050", "cn6:9050", "cn7:9050", "cn8:9050";
+  -- SHOW COMPUTE NODES で CN の DecommissionStatus が DRAINED になったら、その CN を削除します。
+  ALTER SYSTEM DROP COMPUTE NODE "cn5:9050";
+  ```
 
 | **パラメータ**          | **必須** | **説明**                                                                            |
 | ---------------------- | ------------ | ------------------------------------------------------------------------------------------ |

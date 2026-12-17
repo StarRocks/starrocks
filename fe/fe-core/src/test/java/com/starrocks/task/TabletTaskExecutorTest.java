@@ -634,4 +634,40 @@ public class TabletTaskExecutorTest {
         Assertions.assertTrue(System.currentTimeMillis() - startMs < 5000,
                 "waitForFinished should not wait for tablet creation timeout if admission is already closed");
     }
+
+    // The fallback gives the tablet to a node that can take new work: not to a decommissioning one.
+    @Test
+    public void testGetNodeIdForTabletFallbackSkipsDecommissionedNode(@Mocked GlobalStateMgr globalStateMgr) {
+        Config.lake_create_tablet_max_retries = 1;
+        ComputeNode aliveNode = new ComputeNode(ALIVE_NODE_ID, "127.0.0.1", 9050);
+        aliveNode.setAlive(true);
+        ComputeNode decommissionedNode = new ComputeNode(ALIVE_NODE_ID + 100, "127.0.0.2", 9050);
+        decommissionedNode.setAlive(true);
+        decommissionedNode.setDecommissioned(true);
+        List<ComputeNode> aliveNodes = new ArrayList<>(Arrays.asList(decommissionedNode, aliveNode));
+
+        WarehouseManager warehouseManager = new WarehouseManager();
+        new MockUp<WarehouseManager>() {
+            @Mock
+            public ComputeNode getComputeNodeAssignedToTablet(ComputeResource computeResource, long tid) {
+                throw new RuntimeException("no assigned node");
+            }
+            @Mock
+            public List<ComputeNode> getAliveComputeNodes(ComputeResource computeResource) {
+                return aliveNodes;
+            }
+        };
+
+        ComputeResource computeResource = WarehouseComputeResource.of(WarehouseManager.DEFAULT_WAREHOUSE_ID);
+        for (int i = 0; i < 50; i++) {
+            Assertions.assertEquals(ALIVE_NODE_ID,
+                    TabletTaskExecutor.getNodeIdForTablet(warehouseManager, computeResource, 20001L + i));
+        }
+
+        // only the decommissioning node is left: there is no node to fall back to
+        aliveNodes.remove(aliveNode);
+        RuntimeException e = Assertions.assertThrows(RuntimeException.class,
+                () -> TabletTaskExecutor.getNodeIdForTablet(warehouseManager, computeResource, 20001L));
+        Assertions.assertEquals("no assigned node", e.getMessage());
+    }
 }

@@ -647,12 +647,16 @@ TEST_F(RoutineLoadKafkaScanRangeTest, task_count_covers_queued_and_successful_co
     ThreadPoolBlocker blocker;
     ASSERT_OK(blocker.block(_executor->_thread_pool.get()));
     EXPECT_EQ("0", task_count());
+    EXPECT_EQ(0U, _executor->num_running_tasks());
 
     ASSERT_OK(_executor->start_kafka_scan_range(ctx.get(), std::make_shared<KafkaScanRangeReport>(), nullptr));
     EXPECT_EQ("1", task_count());
+    // The live count needs no metrics collection.
+    EXPECT_EQ(1U, _executor->num_running_tasks());
     blocker.release();
     _executor->_thread_pool->wait();
     EXPECT_TRUE(load_stream_mgr()->get(make_load_id(20))->finished());
+    EXPECT_EQ(0U, _executor->num_running_tasks());
     EXPECT_EQ("0", task_count());
 }
 

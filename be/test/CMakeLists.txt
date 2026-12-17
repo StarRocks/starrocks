@@ -5,6 +5,7 @@ set(EXEC_FILES
         ./agent/agent_metrics_test.cpp
         ./agent/agent_task_test.cpp
         ./agent/heartbeat_server_test.cpp
+        ./agent/node_workload_test.cpp
         ./agent/resource_group_usage_recorder_test.cpp
         ./common/uri_test.cpp
         ./common/flexible_partial_update_test.cpp
@@ -174,6 +175,7 @@ set(EXEC_FILES
         ./base/auth/auth_info_test.cpp
         ./service/service_be/http_auth_response_test.cpp
         ./service/service_be/internal_service_test.cpp
+        ./service/service_be/node_workload_sources_test.cpp
         )
 
 if (NOT APPLE)

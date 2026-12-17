@@ -437,17 +437,21 @@ void AgentServer::Impl::submit_task_batch(TTaskType::type task_type,
         auto signature = task->signature;
         std::pair<bool, size_t> register_pair = register_task_info(task_type, signature);
         if (register_pair.first) {
-            if (log_count++ < MAX_LOGGED_TASK_SIGNATURES) {
-                submit_log.append(std::to_string(signature));
-                submit_log.push_back(',');
-            }
-            queue_len = register_pair.second;
             *submit_status = pool->submit_func(
                     std::bind(task_func, std::make_shared<AgentTaskRequest>(*task, task->*request, time(nullptr)),
                               task_func_args...));
             if (!submit_status->ok()) {
                 LOG(WARNING) << "fail to submit task. reason: " << submit_status->message() << ", task: " << task;
+                // The task will never run, so nothing else would release its signature: it would be reported as
+                // unfinished work for as long as the process lives, and FE could not submit the task again.
+                remove_task_info(task_type, signature);
+                continue;
             }
+            if (log_count++ < MAX_LOGGED_TASK_SIGNATURES) {
+                submit_log.append(std::to_string(signature));
+                submit_log.push_back(',');
+            }
+            queue_len = register_pair.second;
         } else {
             LOG(INFO) << "Submit task failed, already exists type=" << task_type << ", signature=" << signature;
         }

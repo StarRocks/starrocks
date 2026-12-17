@@ -23,7 +23,9 @@
 #include <thread>
 #include <vector>
 
+#include "compute_env/result/result_buffer_mgr.h"
 #include "gen_cpp/InternalService_types.h"
+#include "gen_cpp/internal_service.pb.h"
 #include "runtime/query_statistics.h"
 
 namespace starrocks {
@@ -285,6 +287,196 @@ TEST_F(BufferControlBlockTest, get_arrow_batch_simple) {
     auto int_array = std::static_pointer_cast<arrow::Int32Array>(result->column(0));
     ASSERT_EQ(int_array->Value(0), 100);
     ASSERT_EQ(int_array->Value(1), 200);
+}
+
+namespace {
+
+std::unique_ptr<TFetchDataResult> make_result_batch() {
+    auto result = std::make_unique<TFetchDataResult>();
+    result->result_batch.rows.emplace_back("hello test");
+    return result;
+}
+
+std::shared_ptr<arrow::RecordBatch> make_arrow_batch() {
+    arrow::Int32Builder builder;
+    EXPECT_TRUE(builder.Append(100).ok());
+    std::shared_ptr<arrow::Array> array;
+    EXPECT_TRUE(builder.Finish(&array).ok());
+    auto schema = arrow::schema({arrow::field("int_col", arrow::int32())});
+    return arrow::RecordBatch::Make(schema, 1, {array});
+}
+
+class CountingClosure : public google::protobuf::Closure {
+public:
+    void Run() override { ++num_runs; }
+    int num_runs = 0;
+};
+
+TUniqueId make_query_id(int64_t lo) {
+    TUniqueId id;
+    id.__set_hi(20261210);
+    id.__set_lo(lo);
+    return id;
+}
+
+} // namespace
+
+TEST_F(BufferControlBlockTest, unfetched_result_is_a_queued_batch_or_an_end_nobody_fetched) {
+    BufferControlBlock control_block(TUniqueId(), 1024);
+    // Open and empty: the query is still running, there is nothing to fetch yet.
+    EXPECT_FALSE(control_block.has_unfetched_result());
+
+    auto batch = make_result_batch();
+    ASSERT_TRUE(control_block.add_batch(batch).ok());
+    EXPECT_TRUE(control_block.has_unfetched_result());
+
+    TFetchDataResult fetched;
+    ASSERT_TRUE(control_block.get_batch(&fetched).ok());
+    ASSERT_FALSE(fetched.eos);
+    EXPECT_FALSE(control_block.has_unfetched_result());
+
+    // The query finished, but the client has not been told yet: it still has to come back for the end.
+    ASSERT_TRUE(control_block.close(Status::OK()).ok());
+    EXPECT_TRUE(control_block.has_unfetched_result());
+
+    TFetchDataResult end;
+    ASSERT_TRUE(control_block.get_batch(&end).ok());
+    ASSERT_TRUE(end.eos);
+    EXPECT_FALSE(control_block.has_unfetched_result());
+}
+
+TEST_F(BufferControlBlockTest, unfetched_result_stays_until_the_last_batch_and_the_end_are_fetched) {
+    BufferControlBlock control_block(TUniqueId(), 1024);
+    auto batch = make_result_batch();
+    ASSERT_TRUE(control_block.add_batch(batch).ok());
+    ASSERT_TRUE(control_block.close(Status::OK()).ok());
+    EXPECT_TRUE(control_block.has_unfetched_result());
+
+    TFetchDataResult fetched;
+    ASSERT_TRUE(control_block.get_batch(&fetched).ok());
+    ASSERT_FALSE(fetched.eos);
+    EXPECT_TRUE(control_block.has_unfetched_result());
+
+    TFetchDataResult end;
+    ASSERT_TRUE(control_block.get_batch(&end).ok());
+    ASSERT_TRUE(end.eos);
+    EXPECT_FALSE(control_block.has_unfetched_result());
+}
+
+TEST_F(BufferControlBlockTest, cancelled_block_has_no_unfetched_result) {
+    BufferControlBlock control_block(TUniqueId(), 1024);
+    auto batch = make_result_batch();
+    ASSERT_TRUE(control_block.add_batch(batch).ok());
+    ASSERT_TRUE(control_block.has_unfetched_result());
+
+    control_block.cancel();
+    EXPECT_FALSE(control_block.has_unfetched_result());
+}
+
+TEST_F(BufferControlBlockTest, failed_query_has_no_unfetched_result) {
+    BufferControlBlock control_block(TUniqueId(), 1024);
+    auto batch = make_result_batch();
+    ASSERT_TRUE(control_block.add_batch(batch).ok());
+    ASSERT_TRUE(control_block.close(Status::InternalError("query failed")).ok());
+    // A fetch now gets the error and none of the queued batches.
+    EXPECT_FALSE(control_block.has_unfetched_result());
+}
+
+TEST_F(BufferControlBlockTest, dropped_batches_are_not_an_unfetched_result) {
+    BufferControlBlock control_block(TUniqueId(), 1024);
+    auto batch = make_result_batch();
+    ASSERT_TRUE(control_block.add_batch(batch).ok());
+    ASSERT_TRUE(control_block.has_unfetched_result());
+
+    control_block.cancel_pending_rpc();
+    EXPECT_FALSE(control_block.has_unfetched_result());
+}
+
+TEST_F(BufferControlBlockTest, unfetched_result_covers_the_arrow_queue) {
+    BufferControlBlock control_block(TUniqueId(), 1024);
+    auto batch = make_arrow_batch();
+    ASSERT_TRUE(control_block.add_arrow_batch(batch).ok());
+    EXPECT_TRUE(control_block.has_unfetched_result());
+
+    std::shared_ptr<arrow::RecordBatch> fetched;
+    ASSERT_TRUE(control_block.get_arrow_batch(&fetched).ok());
+    ASSERT_TRUE(fetched != nullptr);
+    EXPECT_FALSE(control_block.has_unfetched_result());
+
+    ASSERT_TRUE(control_block.close(Status::OK()).ok());
+    EXPECT_TRUE(control_block.has_unfetched_result());
+    ASSERT_TRUE(control_block.get_arrow_batch(&fetched).ok());
+    ASSERT_TRUE(fetched == nullptr);
+    EXPECT_FALSE(control_block.has_unfetched_result());
+}
+
+TEST_F(BufferControlBlockTest, fetch_rpc_that_gets_the_end_leaves_no_unfetched_result) {
+    // The fetch arrives after the query finished.
+    {
+        BufferControlBlock control_block(TUniqueId(), 1024);
+        ASSERT_TRUE(control_block.close(Status::OK()).ok());
+        ASSERT_TRUE(control_block.has_unfetched_result());
+
+        PFetchDataResult result;
+        CountingClosure done;
+        control_block.get_batch(new GetResultBatchCtx(nullptr, &result, &done));
+        ASSERT_EQ(1, done.num_runs);
+        ASSERT_TRUE(result.eos());
+        EXPECT_FALSE(control_block.has_unfetched_result());
+    }
+    // The fetch is already waiting when the query finishes.
+    {
+        BufferControlBlock control_block(TUniqueId(), 1024);
+        PFetchDataResult result;
+        CountingClosure done;
+        control_block.get_batch(new GetResultBatchCtx(nullptr, &result, &done));
+        ASSERT_EQ(0, done.num_runs);
+        EXPECT_FALSE(control_block.has_unfetched_result());
+
+        ASSERT_TRUE(control_block.close(Status::OK()).ok());
+        ASSERT_EQ(1, done.num_runs);
+        ASSERT_TRUE(result.eos());
+        EXPECT_FALSE(control_block.has_unfetched_result());
+    }
+}
+
+TEST_F(BufferControlBlockTest, result_buffer_mgr_counts_only_the_results_left_to_fetch) {
+    ResultBufferMgr mgr;
+    EXPECT_EQ(0U, mgr.num_unfetched_results());
+
+    std::shared_ptr<BufferControlBlock> running;
+    std::shared_ptr<BufferControlBlock> with_data;
+    std::shared_ptr<BufferControlBlock> drained;
+    std::shared_ptr<BufferControlBlock> cancelled;
+    ASSERT_TRUE(mgr.create_sender(make_query_id(1), 1024, &running).ok());
+    ASSERT_TRUE(mgr.create_sender(make_query_id(2), 1024, &with_data).ok());
+    ASSERT_TRUE(mgr.create_sender(make_query_id(3), 1024, &drained).ok());
+    ASSERT_TRUE(mgr.create_sender(make_query_id(4), 1024, &cancelled).ok());
+    // Four blocks are registered, none of them has anything to fetch.
+    EXPECT_EQ(0U, mgr.num_unfetched_results());
+
+    for (auto* block : {with_data.get(), drained.get(), cancelled.get()}) {
+        auto batch = make_result_batch();
+        ASSERT_TRUE(block->add_batch(batch).ok());
+        ASSERT_TRUE(block->close(Status::OK()).ok());
+    }
+    EXPECT_EQ(3U, mgr.num_unfetched_results());
+
+    // Fetched to the end: the block stays registered, as it does until its cancel time, but no longer counts.
+    TFetchDataResult fetched;
+    ASSERT_TRUE(mgr.fetch_data(make_query_id(3), &fetched).ok());
+    ASSERT_FALSE(fetched.eos);
+    EXPECT_EQ(3U, mgr.num_unfetched_results());
+    TFetchDataResult end;
+    ASSERT_TRUE(mgr.fetch_data(make_query_id(3), &end).ok());
+    ASSERT_TRUE(end.eos);
+    EXPECT_EQ(2U, mgr.num_unfetched_results());
+
+    ASSERT_TRUE(mgr.cancel(make_query_id(4)).ok());
+    EXPECT_EQ(1U, mgr.num_unfetched_results());
+
+    ASSERT_TRUE(mgr.cancel(make_query_id(2)).ok());
+    EXPECT_EQ(0U, mgr.num_unfetched_results());
 }
 
 } // namespace starrocks

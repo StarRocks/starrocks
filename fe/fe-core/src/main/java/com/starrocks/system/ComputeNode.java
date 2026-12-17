@@ -16,6 +16,7 @@ package com.starrocks.system;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Objects;
+import com.google.common.base.Strings;
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.alter.DecommissionType;
 import com.starrocks.catalog.ResourceGroup;
@@ -137,6 +138,12 @@ public class ComputeNode implements IComputable, Writable, GsonPostProcessable {
     @SerializedName("supportLakeIndexFastPath")
     private volatile boolean supportLakeIndexFastPath = false;
 
+    // When the node was marked as decommissioning, 0 when it is not being decommissioned. Persisted, so that a
+    // restart or a leader change does not restart the time that decommission_max_drain_time_sec is counted from.
+    // Only set for the nodes of a shared-data cluster.
+    @SerializedName("decommissionStartTimeMs")
+    private volatile long decommissionStartTimeMs = 0;
+
     // Only a live heartbeat can certify the capability in a leader session. Images and replayed heartbeat
     // timestamps belong to another FE's wall clock and must never certify the current leader's session.
     // A failed heartbeat withdraws it: the node may come back on another binary, and only its next successful
@@ -150,6 +157,62 @@ public class ComputeNode implements IComputable, Writable, GsonPostProcessable {
     private volatile DataCacheMetrics dataCacheMetrics = null;
 
     private volatile int numRunningQueries = 0;
+
+    /**
+     * What the node reports it still has to finish, next to numRunningQueries: loads in progress, background tasks
+     * sent by FE, and query results a client has not fetched yet. -1 until the node reports them; a node of a
+     * version that does not report them never does.
+     */
+    private volatile long numRunningLoads = -1;
+    private volatile long numRunningBackgroundTasks = -1;
+    private volatile long numUnfetchedQueryResults = -1;
+
+    /**
+     * How far StarMgr is with handing the tablets of the decommissioning node over to other nodes, as last fetched
+     * from StarMgr. pendingShards is the number of tablets that have no ready replica on another node yet and
+     * warmingReplicas the number of replicas being prepared on other nodes; both are -1 when unknown: the node is
+     * not being decommissioned, StarMgr has not been asked yet, has not computed the progress yet, or could not be
+     * reached. drainBlockedReason is not empty when the handover cannot make progress.
+     * Not persisted: after a restart or a leader change they are fetched again.
+     */
+    private long pendingShards = -1;
+    private long warmingReplicas = -1;
+    private String drainBlockedReason = "";
+    // Changes each time the decommission mark does, so that an answer StarMgr gave for an earlier mark is dropped.
+    private long drainEpoch = 0;
+    private long lastHandoverRefreshMs = 0;
+
+    /**
+     * Number of reports in a row, since the node was marked as decommissioning and its tablets were handed over, in
+     * which the node had nothing left to do. The node is drained once it reaches DRAINED_AFTER_IDLE_REPORTS. One
+     * idle report is not enough: a request planned before the mark may still be on its way to the node.
+     * Derived from the reports, so not persisted: after a restart or a leader change it is counted again.
+     */
+    private int idleReportsSinceDecommission = 0;
+    private static final int DRAINED_AFTER_IDLE_REPORTS = 2;
+
+    // Stands in for decommissionStartTimeMs for a decommissioning node that has none, which is a node marked by a
+    // version that did not record it: the time this FE first looked at the drain of the node. Such a node would
+    // otherwise pass decommission_max_drain_time_sec at once. Not persisted, so it starts again after a restart or
+    // a leader change.
+    private long observedDecommissionStartMs = 0;
+    // Whether passing decommission_max_drain_time_sec was already logged, so that it is logged once.
+    private boolean drainTimeoutLogged = false;
+
+    public enum DecommissionStatus {
+        // The node is not being decommissioned.
+        NOT_DECOMMISSIONED,
+        // The node gets no new work; its tablets are being handed over to other nodes, or it is finishing what it
+        // has. Dropping it now fails what is still running and leaves tablets without a ready replica.
+        DRAINING,
+        // The node gets no new work, its tablets are handed over and it has nothing left to do. It can be stopped
+        // or dropped.
+        DRAINED,
+        // The node is as in DRAINING, but for longer than decommission_max_drain_time_sec. It can be dropped
+        // without FORCE, which fails what is still running and leaves the tablets not handed over yet without a
+        // ready replica. Nothing drops it or stops its drain automatically.
+        DRAIN_TIMEOUT
+    }
     private volatile long memUsedBytes = 0;
     private volatile int cpuUsedPermille = 0;
     private volatile long lastUpdateResourceUsageMs = 0;
@@ -365,6 +428,10 @@ public class ComputeNode implements IComputable, Writable, GsonPostProcessable {
 
     public boolean setDecommissioned(boolean isDecommissioned) {
         if (this.isDecommissioned.compareAndSet(!isDecommissioned, isDecommissioned)) {
+            // The caller sets the start time of a new decommission after the mark.
+            decommissionStartTimeMs = 0;
+            // Only reports that arrive after the mark count, and a cancelled decommission is not drained.
+            resetDrainProgress();
             LOG.warn("{} set decommission: {}", this.toString(), isDecommissioned);
             return true;
         }
@@ -464,6 +531,29 @@ public class ComputeNode implements IComputable, Writable, GsonPostProcessable {
         return this.status == Status.OK && !this.isDecommissioned.get();
     }
 
+    /**
+     * Whether the node is a decommissioning node of a shared-data cluster. Such a node finishes what it runs and is
+     * given nothing new, so it does not count towards the capacity that new queries are admitted against.
+     * A decommissioned backend of a shared-nothing cluster keeps serving queries until its tablets have moved.
+     */
+    public boolean isExcludedFromNewWork() {
+        return RunMode.isSharedDataMode() && this.isDecommissioned.get();
+    }
+
+    /** Publishes the cores and memory limit of the node to BackendResourceStat, or withdraws them. */
+    public void syncBackendResourceStat() {
+        // BackendResourceStat is a global state, checkpoint should not modify it.
+        if (GlobalStateMgr.isCheckpointThread()) {
+            return;
+        }
+        if (isExcludedFromNewWork()) {
+            BackendResourceStat.getInstance().removeBe(warehouseId, id);
+        } else {
+            BackendResourceStat.getInstance().setNumCoresOfBe(warehouseId, id, cpuCores);
+            BackendResourceStat.getInstance().setMemLimitBytesOfBe(warehouseId, id, memLimitBytes);
+        }
+    }
+
     public int getNumRunningQueries() {
         return numRunningQueries;
     }
@@ -485,6 +575,169 @@ public class ComputeNode implements IComputable, Writable, GsonPostProcessable {
 
     public int getCpuUsedPermille() {
         return cpuUsedPermille;
+    }
+
+    private synchronized void resetDrainProgress() {
+        idleReportsSinceDecommission = 0;
+        pendingShards = -1;
+        warmingReplicas = -1;
+        drainBlockedReason = "";
+        drainEpoch++;
+        lastHandoverRefreshMs = 0;
+        observedDecommissionStartMs = 0;
+        drainTimeoutLogged = false;
+    }
+
+    public long getDecommissionStartTimeMs() {
+        return decommissionStartTimeMs;
+    }
+
+    public void setDecommissionStartTimeMs(long decommissionStartTimeMs) {
+        this.decommissionStartTimeMs = decommissionStartTimeMs;
+    }
+
+    // Must be called for a decommissioning node, with the lock of the node held.
+    private long drainStartTimeMs(long nowMs) {
+        if (decommissionStartTimeMs > 0) {
+            return decommissionStartTimeMs;
+        }
+        if (observedDecommissionStartMs == 0) {
+            observedDecommissionStartMs = nowMs;
+        }
+        return observedDecommissionStartMs;
+    }
+
+    /**
+     * @return the time that decommission_max_drain_time_sec is counted from for the node, or 0 if the node is not a
+     * decommissioning node of a shared-data cluster
+     */
+    public synchronized long getDrainStartTimeMs() {
+        return isExcludedFromNewWork() ? drainStartTimeMs(System.currentTimeMillis()) : 0;
+    }
+
+    /**
+     * Whether StarMgr has tablets of the node to hand over before the node is drained: the node has a StarMgr
+     * worker, which it gets once it has reported its starlet port.
+     */
+    public boolean needsHandover() {
+        return isExcludedFromNewWork() && starletPort != 0;
+    }
+
+    private boolean isHandoverDone() {
+        return !needsHandover() || pendingShards == 0;
+    }
+
+    /**
+     * Claims the next fetch of the handover progress from StarMgr, at most one per minIntervalMs.
+     *
+     * @return the value to pass to updateHandoverProgress with the answer, or -1 if the progress is not to be
+     * fetched now
+     */
+    public synchronized long beginHandoverRefresh(long nowMs, long minIntervalMs) {
+        if (!needsHandover() || (lastHandoverRefreshMs != 0 && nowMs - lastHandoverRefreshMs < minIntervalMs)) {
+            return -1;
+        }
+        lastHandoverRefreshMs = nowMs;
+        return drainEpoch;
+    }
+
+    /**
+     * Records the handover progress fetched from StarMgr; -1 for both numbers when it is unknown. Reports only
+     * count towards the drained state while no tablet is pending, so anything else starts the count again.
+     *
+     * @param epoch what beginHandoverRefresh returned before StarMgr was asked
+     */
+    public synchronized void updateHandoverProgress(long epoch, long pendingShards, long warmingReplicas,
+                                                    String blockedReason) {
+        if (epoch != drainEpoch) {
+            return;
+        }
+        this.pendingShards = pendingShards;
+        this.warmingReplicas = warmingReplicas;
+        this.drainBlockedReason = Strings.nullToEmpty(blockedReason);
+        if (!isHandoverDone()) {
+            idleReportsSinceDecommission = 0;
+        }
+    }
+
+    public synchronized long getPendingShards() {
+        return pendingShards;
+    }
+
+    public synchronized long getWarmingReplicas() {
+        return warmingReplicas;
+    }
+
+    public synchronized String getDrainBlockedReason() {
+        return drainBlockedReason;
+    }
+
+    /**
+     * Records the work the node reports it still has, and counts the report towards the drained state.
+     * A value the node did not report is passed as -1; such a node is never taken as drained.
+     */
+    public synchronized void updateRemainingWork(long numRunningLoads, long numRunningBackgroundTasks,
+                                                 long numUnfetchedQueryResults) {
+        this.numRunningLoads = numRunningLoads;
+        this.numRunningBackgroundTasks = numRunningBackgroundTasks;
+        this.numUnfetchedQueryResults = numUnfetchedQueryResults;
+        boolean idle = numRunningQueries == 0 && numRunningLoads == 0 && numRunningBackgroundTasks == 0
+                && numUnfetchedQueryResults == 0;
+        if (isExcludedFromNewWork() && isHandoverDone() && idle) {
+            if (idleReportsSinceDecommission < DRAINED_AFTER_IDLE_REPORTS) {
+                idleReportsSinceDecommission++;
+            }
+        } else {
+            idleReportsSinceDecommission = 0;
+        }
+        // Evaluated with each report, so that passing decommission_max_drain_time_sec is logged when it happens
+        // and not when the status is next asked for.
+        getDecommissionStatus(System.currentTimeMillis());
+    }
+
+    public long getNumRunningLoads() {
+        return numRunningLoads;
+    }
+
+    public long getNumRunningBackgroundTasks() {
+        return numRunningBackgroundTasks;
+    }
+
+    public long getNumUnfetchedQueryResults() {
+        return numUnfetchedQueryResults;
+    }
+
+    public DecommissionStatus getDecommissionStatus() {
+        return getDecommissionStatus(System.currentTimeMillis());
+    }
+
+    /**
+     * The limit is read from the config each time, so a change of it applies at once: a node that passed the old
+     * limit is DRAINING again under a longer one or under none.
+     */
+    public synchronized DecommissionStatus getDecommissionStatus(long nowMs) {
+        if (!isExcludedFromNewWork()) {
+            return DecommissionStatus.NOT_DECOMMISSIONED;
+        }
+        long startMs = drainStartTimeMs(nowMs);
+        if (isHandoverDone() && idleReportsSinceDecommission >= DRAINED_AFTER_IDLE_REPORTS) {
+            return DecommissionStatus.DRAINED;
+        }
+        long maxDrainTimeSec = Config.decommission_max_drain_time_sec;
+        if (maxDrainTimeSec <= 0 || nowMs - startMs < maxDrainTimeSec * 1000) {
+            drainTimeoutLogged = false;
+            return DecommissionStatus.DRAINING;
+        }
+        if (!drainTimeoutLogged) {
+            drainTimeoutLogged = true;
+            LOG.warn("decommissioning node {} is not drained after {} seconds, the limit set by " +
+                            "decommission_max_drain_time_sec: tablets not handed over {}, running queries {}, " +
+                            "running loads {}, running background tasks {}, unfetched query results {}. " +
+                            "It can now be dropped without FORCE",
+                    this, maxDrainTimeSec, pendingShards, numRunningQueries, numRunningLoads,
+                    numRunningBackgroundTasks, numUnfetchedQueryResults);
+        }
+        return DecommissionStatus.DRAIN_TIMEOUT;
     }
 
     public void updateResourceUsage(int numRunningQueries, long memUsedBytes, int cpuUsedPermille) {
@@ -672,7 +925,7 @@ public class ComputeNode implements IComputable, Writable, GsonPostProcessable {
                 this.cpuCores = hbResponse.getCpuCores();
 
                 // BackendCoreStat is a global state, checkpoint should not modify it.
-                if (!GlobalStateMgr.isCheckpointThread()) {
+                if (!GlobalStateMgr.isCheckpointThread() && !isExcludedFromNewWork()) {
                     BackendResourceStat.getInstance()
                             .setNumCoresOfBe(warehouseId, hbResponse.getBeId(), hbResponse.getCpuCores());
                 }
@@ -683,7 +936,7 @@ public class ComputeNode implements IComputable, Writable, GsonPostProcessable {
                 this.memLimitBytes = hbResponse.getMemLimitBytes();
 
                 // BackendCoreStat is a global state, checkpoint should not modify it.
-                if (!GlobalStateMgr.isCheckpointThread()) {
+                if (!GlobalStateMgr.isCheckpointThread() && !isExcludedFromNewWork()) {
                     BackendResourceStat.getInstance()
                             .setMemLimitBytesOfBe(warehouseId, hbResponse.getBeId(), hbResponse.getMemLimitBytes());
                 }
@@ -992,7 +1245,8 @@ public class ComputeNode implements IComputable, Writable, GsonPostProcessable {
                 .setWorkerGroupId(workerGroupId)
                 .setWarehouseId(warehouseId)
                 .setIsSetStoragePath(isSetStoragePath)
-                .setSupportLakeIndexFastPath(supportLakeIndexFastPath);
+                .setSupportLakeIndexFastPath(supportLakeIndexFastPath)
+                .setDecommissionStartTimeMs(decommissionStartTimeMs);
         if (isAlive != null) {
             builder.setIsAlive(isAlive.get());
         }
@@ -1102,6 +1356,9 @@ public class ComputeNode implements IComputable, Writable, GsonPostProcessable {
         }
         if (pb.hasSupportLakeIndexFastPath()) {
             supportLakeIndexFastPath = pb.getSupportLakeIndexFastPath();
+        }
+        if (pb.hasDecommissionStartTimeMs()) {
+            decommissionStartTimeMs = pb.getDecommissionStartTimeMs();
         }
         if (pb.hasStatus()) {
             status = ProtoEnums.fromProto(pb.getStatus(), pb.getStatusValue(), Status.class, status);

@@ -212,4 +212,64 @@ public class MemoryAdmissionGateTest {
         assertThat(MemoryAdmissionGate.evaluate(300L, slotManager).getState())
                 .isEqualTo(MemoryAdmissionGate.State.ALLOW);
     }
+
+    // A decommissioning node of a shared-data cluster gets no new query: its memory does not hold queries back, and it
+    // does not count as a node of the warehouse.
+    @Test
+    public void testDecommissionedNodeIsSkippedInSharedData() {
+        new MockUp<RunMode>() {
+            @Mock
+            public RunMode getCurrentRunMode() {
+                return RunMode.SHARED_DATA;
+            }
+        };
+        ComputeNode hot = reportedNode(2, 60 * GB, 64 * GB);
+        List<ComputeNode> nodes = List.of(reportedNode(1, 40 * GB, 64 * GB), hot, reportedNode(3, 50 * GB, 64 * GB));
+        assertThat(MemoryAdmissionGate.evaluate(0.8, nodes).getState()).isEqualTo(MemoryAdmissionGate.State.BLOCK);
+
+        hot.setDecommissioned(true);
+        assertThat(hot.isAlive()).isTrue();
+        MemoryAdmissionGate.Status status = MemoryAdmissionGate.evaluate(0.8, nodes);
+        assertThat(status.getState()).isEqualTo(MemoryAdmissionGate.State.ALLOW);
+        assertThat(status.getNumNodes()).isEqualTo(2);
+        assertThat(status.getHottestNodeId()).isEqualTo(3);
+
+        // a decommissioning node whose report is stale does not count as a stale node either
+        ComputeNode stale = new ComputeNode(4, "127.0.0.1", 9054);
+        stale.setAlive(true);
+        stale.setMemLimitBytes(64 * GB);
+        stale.setDecommissioned(true);
+        status = MemoryAdmissionGate.evaluate(0.8, List.of(nodes.get(0), stale));
+        assertThat(status.getNumNodes()).isEqualTo(1);
+        assertThat(status.getNumStaleNodes()).isZero();
+
+        // cancel: the node counts again
+        hot.setDecommissioned(false);
+        status = MemoryAdmissionGate.evaluate(0.8, nodes);
+        assertThat(status.getState()).isEqualTo(MemoryAdmissionGate.State.BLOCK);
+        assertThat(status.getHottestNodeId()).isEqualTo(2);
+        assertThat(status.getNumNodes()).isEqualTo(3);
+    }
+
+    // In shared-nothing the change does not apply: a decommissioned backend is still a node of the cluster. Its usage
+    // is not used, as before, because the report of a node that is not available is never taken as fresh.
+    @Test
+    public void testDecommissionedNodeInSharedNothing() {
+        new MockUp<RunMode>() {
+            @Mock
+            public RunMode getCurrentRunMode() {
+                return RunMode.SHARED_NOTHING;
+            }
+        };
+        ComputeNode hot = reportedNode(2, 60 * GB, 64 * GB);
+        hot.setDecommissioned(true);
+        assertThat(hot.isResourceUsageFresh()).isFalse();
+        List<ComputeNode> nodes = List.of(reportedNode(1, 40 * GB, 64 * GB), hot);
+
+        MemoryAdmissionGate.Status status = MemoryAdmissionGate.evaluate(0.8, nodes);
+        assertThat(status.getState()).isEqualTo(MemoryAdmissionGate.State.ALLOW);
+        assertThat(status.getHottestNodeId()).isEqualTo(1);
+        assertThat(status.getNumNodes()).isEqualTo(2);
+        assertThat(status.getNumStaleNodes()).isEqualTo(1);
+    }
 }

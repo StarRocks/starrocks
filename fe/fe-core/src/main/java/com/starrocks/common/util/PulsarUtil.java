@@ -173,7 +173,13 @@ public class PulsarUtil {
                         computeResource = computeResourceProvider.ofComputeResource(
                                 req.pulsarInfo.warehouseId, req.pulsarInfo.workgroupId);
                     }
-                    nodeIds = warehouseManager.getAllComputeNodeIds(computeResource);
+                    for (long nodeId : warehouseManager.getAllComputeNodeIds(computeResource)) {
+                        ComputeNode node = GlobalStateMgr.getCurrentState().getNodeMgr()
+                                .getClusterInfo().getBackendOrComputeNode(nodeId);
+                        if (node != null && node.isAvailable()) {
+                            nodeIds.add(nodeId);
+                        }
+                    }
                     if (nodeIds.isEmpty()) {
                         throw new LoadException("Failed to send proxy request. No alive backends or computeNodes");
                     }

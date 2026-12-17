@@ -262,6 +262,7 @@ Status BufferControlBlock::get_batch(TFetchDataResult* result) {
         if (_batch_queue.empty()) {
             if (_is_close) {
                 // no result, normal end
+                _end_fetched = true;
                 result->eos = true;
                 result->__set_packet_num(_packet_num);
                 _packet_num++;
@@ -315,6 +316,7 @@ void BufferControlBlock::get_batch(GetResultBatchCtx* ctx) {
         return;
     }
     if (_is_close) {
+        _end_fetched = true;
         ctx->on_close(_packet_num, _query_statistics.get());
         return;
     }
@@ -353,6 +355,7 @@ Status BufferControlBlock::get_arrow_batch(std::shared_ptr<arrow::RecordBatch>* 
     }
 
     if (_is_close) {
+        _end_fetched = true;
         *result = nullptr;
         return _status;
     }
@@ -370,6 +373,7 @@ Status BufferControlBlock::close(Status exec_status) {
     // notify blocked get thread
     _data_arriaval.notify_all();
     if (!_waiting_rpc.empty()) {
+        _end_fetched = true;
         QueryStatistics* stats = _query_statistics.get();
         if (_status.ok()) {
             for (auto& ctx : _waiting_rpc) {
@@ -383,6 +387,17 @@ Status BufferControlBlock::close(Status exec_status) {
         _waiting_rpc.clear();
     }
     return Status::OK();
+}
+
+bool BufferControlBlock::has_unfetched_result() const {
+    std::unique_lock<std::mutex> l(_lock);
+    if (_is_cancelled || !_status.ok()) {
+        return false;
+    }
+    if (!_batch_queue.empty() || !_arrow_batch_queue.empty()) {
+        return true;
+    }
+    return _is_close && !_end_fetched;
 }
 
 void BufferControlBlock::cancel() {

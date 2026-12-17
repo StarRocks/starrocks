@@ -55,6 +55,13 @@ The following table describes the parameters returned by this statement.
 | WarehouseName        | The name of the warehouse to which the CN node belongs. The value is always `default_warehouse`. |
 | TabletNum            | The number of tablets (of cached data) on the CN node.            |
 | StatusCode           | CN status code. Valid values: <ul><li>`CONNECTING`: The CN node is being added to the cluster for the first time.</li><li>`OK`: The CN node is running.</li><li>`SHUTDOWN`: The CN node is being shut down gracefully.</li><li>`DISCONNECTED`: The CN node is disconnected.</li></ul> |
+| DecommissionStatus   | The decommission status of the CN node. Returned only in shared-data clusters. Valid values: <ul><li>`NOT_DECOMMISSIONED`: The CN node is not being decommissioned.</li><li>`DRAINING`: The CN node is being decommissioned. It receives no new work. Its tablets are being handed over to other CN nodes, or it is finishing the work it has.</li><li>`DRAINED`: The CN node is being decommissioned, all its tablets are handed over to other CN nodes, and it has no work left. It can be stopped or dropped.</li><li>`DRAIN_TIMEOUT`: The CN node has been decommissioning for longer than the FE configuration item `decommission_max_drain_time_sec` and is still not drained. It can be dropped without `FORCE`; the work still running on it then fails. The handover of its tablets and the work on it continue until it is dropped.</li></ul> |
+| NumRunningLoads      | The number of loads in progress on the CN node. Returned only in shared-data clusters. `N/A` if the CN node does not report it. |
+| NumRunningBackgroundTasks | The number of unfinished background tasks, such as compaction and publish, on the CN node. Returned only in shared-data clusters. `N/A` if the CN node does not report it. |
+| NumUnfetchedQueryResults | The number of query results on the CN node that clients have not fetched yet. Returned only in shared-data clusters. `N/A` if the CN node does not report it. |
+| NumPendingTablets    | The number of tablets of the CN node that are not handed over to other CN nodes yet, that is, tablets that have no ready replica on another CN node. Returned only in shared-data clusters. `N/A` if the CN node is not being decommissioned or the handover progress is unknown. |
+| DrainBlockedReason   | The reason why the handover of the tablets of the CN node cannot make progress. Empty if the handover is not blocked. Returned only in shared-data clusters. |
+| DecommissionStartTime | The time when the decommission of the CN node started, from which `decommission_max_drain_time_sec` is counted. Returned only in shared-data clusters. `N/A` if the CN node is not being decommissioned. |
 
 ## Example
 
@@ -85,5 +92,12 @@ ClusterDecommissioned: false
              WorkerId: 1
         WarehouseName: default_warehouse
             TabletNum: 58
+   DecommissionStatus: NOT_DECOMMISSIONED
+      NumRunningLoads: 0
+NumRunningBackgroundTasks: 0
+NumUnfetchedQueryResults: 0
+    NumPendingTablets: N/A
+   DrainBlockedReason:
+DecommissionStartTime: N/A
 1 row in set (0.00 sec)
 ```

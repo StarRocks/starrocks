@@ -830,4 +830,53 @@ public class KafkaUtilTest {
             }
         };
     }
+
+    // A decommissioning node is alive, but is not picked to answer a new request about a Kafka topic.
+    @Test
+    public void testDecommissionedNodeIsNotPicked() throws StarRocksException, RpcException {
+        Backend decommissioned = new Backend(1L, "127.0.0.1", 9050);
+        decommissioned.setBeRpcPort(8060);
+        decommissioned.setBrpcPort(8060);
+        decommissioned.setAlive(true);
+        decommissioned.setDecommissioned(true);
+
+        Backend normal = new Backend(2L, "127.0.0.2", 9050);
+        normal.setBeRpcPort(8060);
+        normal.setBrpcPort(8060);
+        normal.setAlive(true);
+
+        List<String> hosts = new ArrayList<>();
+        new Expectations() {
+            {
+                service.getBackendOrComputeNode(1L);
+                minTimes = 0;
+                result = decommissioned;
+                service.getBackendOrComputeNode(2L);
+                minTimes = 0;
+                result = normal;
+                client.getInfo((TNetworkAddress) any, (PProxyRequest) any);
+                minTimes = 0;
+                result = new Delegate<Future<PProxyResult>>() {
+                    Future<PProxyResult> getInfo(TNetworkAddress address, PProxyRequest request) {
+                        hosts.add(address.getHostname());
+                        return createSuccessProxyResultFuture();
+                    }
+                };
+            }
+        };
+
+        KafkaUtil.ProxyAPI api = new KafkaUtil.ProxyAPI();
+        for (int i = 0; i < 20; i++) {
+            Assertions.assertEquals(1, api.getBatchOffsets(null).size());
+        }
+        Assertions.assertEquals(20, hosts.size());
+        Assertions.assertTrue(hosts.stream().allMatch("127.0.0.2"::equals), hosts.toString());
+
+        // every alive node is being decommissioned
+        normal.setDecommissioned(true);
+        LoadException e = Assertions.assertThrows(LoadException.class, () -> api.getBatchOffsets(null));
+        Assertions.assertEquals(
+                "Failed to send get kafka partition info request. err: No alive backends or compute nodes",
+                e.getMessage());
+    }
 }

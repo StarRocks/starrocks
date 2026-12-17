@@ -15,10 +15,13 @@
 package com.starrocks.sql.ast;
 
 import com.starrocks.qe.SqlModeHelper;
+import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.sql.parser.ParsingException;
 import com.starrocks.sql.parser.SqlParser;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+
+import java.util.List;
 
 public class DropComputeNodeClauseTest {
 
@@ -63,5 +66,42 @@ public class DropComputeNodeClauseTest {
             Assertions.assertThrows(ParsingException.class,
                     () -> SqlParser.parseSingleStatement(sqlText, SqlModeHelper.MODE_DEFAULT));
         }
+    }
+
+    // [Part B] FORCE drops a decommissioning node that still has work to finish.
+    @Test
+    public void testDropComputeNodeForce() {
+        String[] notForced = {
+                "ALTER SYSTEM DROP COMPUTE NODE 'backend01:9010'",
+                "ALTER SYSTEM DROP COMPUTE NODE 'backend01:9010', 'backend02:9010'",
+                "ALTER SYSTEM DROP COMPUTE NODE 'backend01:9010' FROM WAREHOUSE warehouse1",
+                "ALTER SYSTEM DROP COMPUTE NODE 'backend01:9010' FROM WAREHOUSE warehouse1 CNGROUP cngroup1",
+        };
+        for (String sqlText : notForced) {
+            AlterSystemStmt stmt =
+                    (AlterSystemStmt) SqlParser.parseSingleStatement(sqlText, SqlModeHelper.MODE_DEFAULT);
+            DropComputeNodeClause plain = (DropComputeNodeClause) stmt.getAlterClause();
+            Assertions.assertFalse(plain.isForce(), sqlText);
+
+            stmt = (AlterSystemStmt) SqlParser.parseSingleStatement(sqlText + " FORCE", SqlModeHelper.MODE_DEFAULT);
+            DropComputeNodeClause forced = (DropComputeNodeClause) stmt.getAlterClause();
+            Assertions.assertTrue(forced.isForce(), sqlText);
+            // FORCE changes nothing else
+            Assertions.assertEquals(plain.getHostPorts(), forced.getHostPorts());
+            Assertions.assertEquals(plain.getWarehouse(), forced.getWarehouse());
+            Assertions.assertEquals(plain.getCNGroupName(), forced.getCNGroupName());
+        }
+
+        // the constructors that take no FORCE
+        Assertions.assertFalse(new DropComputeNodeClause(List.of("backend01:9010"), "warehouse1").isForce());
+        Assertions.assertFalse(
+                new DropComputeNodeClause(List.of("backend01:9010"), "warehouse1", "", NodePosition.ZERO).isForce());
+        Assertions.assertTrue(
+                new DropComputeNodeClause(List.of("backend01:9010"), "warehouse1", "", true, NodePosition.ZERO).isForce());
+
+        // FORCE comes last
+        Assertions.assertThrows(ParsingException.class, () -> SqlParser.parseSingleStatement(
+                "ALTER SYSTEM DROP COMPUTE NODE 'backend01:9010' FORCE FROM WAREHOUSE warehouse1",
+                SqlModeHelper.MODE_DEFAULT));
     }
 }

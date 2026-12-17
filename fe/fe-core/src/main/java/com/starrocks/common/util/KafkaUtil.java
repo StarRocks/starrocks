@@ -302,7 +302,7 @@ public class KafkaUtil {
                 for (long nodeId : computeNodeIds) {
                     ComputeNode node = GlobalStateMgr.getCurrentState().getNodeMgr()
                             .getClusterInfo().getBackendOrComputeNode(nodeId);
-                    if (node != null && node.isAlive()) {
+                    if (node != null && node.isAvailable()) {
                         nodeIds.add(nodeId);
                     }
                 }

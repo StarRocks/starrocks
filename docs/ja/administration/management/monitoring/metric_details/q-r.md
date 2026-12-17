@@ -188,6 +188,11 @@ products: [oss, enterprise, cloud, anywhere]
 - 単位: バイト
 - 説明: rowsetメタデータの総バイト数。
 
+## `running_background_task_count`
+
+- 単位: カウント
+- 説明: FE から送信され、ノードでまだ完了していないバックグラウンドタスク（Compaction、Publish、Schema Change、Vacuum など）の数。FE はこの値を使用して、退役中の CN に処理が残っているかどうかを判断します。
+
 ## `running_base_compaction_task_num`
 
 - 単位: カウント
@@ -198,8 +203,12 @@ products: [oss, enterprise, cloud, anywhere]
 - 単位: カウント
 - 説明: 実行中の累積コンパクションの総数。
 
+## `running_load_count`
+
+- 単位: カウント
+- 説明: ノードで進行中のロードの数。開いているロードチャネル、処理中の Stream Load リクエスト、完了していない Stream Load トランザクション、Routine Load タスクを含みます。FE はこの値を使用して、退役中の CN に処理が残っているかどうかを判断します。ノードの起動が完了するまでは `-1` です。
+
 ## `running_update_compaction_task_num`
 
 - 単位: カウント
 - 説明: 現在実行中のプライマリキーテーブルコンパクションタスクの総数。
-

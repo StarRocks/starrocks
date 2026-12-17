@@ -44,6 +44,7 @@
 #include "agent/agent_metrics.h"
 #include "agent/agent_server.h"
 #include "agent/finish_task.h"
+#include "agent/node_workload.h"
 #include "agent/publish_version.h"
 #include "agent/publish_version_manager.h"
 #include "agent/report_task.h"
@@ -803,6 +804,16 @@ void* ReportResourceUsageTaskWorkerPool::_worker_thread_callback(void* arg_this)
         resource_usage.__set_mem_limit_bytes(RuntimeEnv::GetInstance()->process_mem_tracker()->limit());
         worker_pool_this->_cpu_usage_recorder.update_interval();
         resource_usage.__set_cpu_used_permille(worker_pool_this->_cpu_usage_recorder.cpu_used_permille());
+
+        // A count that is not available is left unset, which FE reads as unknown and never as zero.
+        auto* workload = NodeWorkload::instance();
+        if (auto num_running_loads = workload->num_running_loads(); num_running_loads.has_value()) {
+            resource_usage.__set_num_running_loads(*num_running_loads);
+        }
+        resource_usage.__set_num_running_background_tasks(workload->num_running_background_tasks());
+        if (auto num_unfetched = workload->num_unfetched_query_results(); num_unfetched.has_value()) {
+            resource_usage.__set_num_unfetched_query_results(*num_unfetched);
+        }
 
         resource_usage.__set_group_usages(group_usage_recorder.get_resource_group_usages());
 

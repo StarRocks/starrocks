@@ -1055,6 +1055,7 @@ public class ReportHandler extends LeaderDaemon implements MemoryTrackable {
         GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo().updateResourceUsage(
                 backendId, usage.getNum_running_queries(), usage.getMem_used_bytes(),
                 usage.getCpu_used_permille(), usage.isSetGroup_usages() ? usage.getGroup_usages() : null);
+        GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo().updateRemainingWork(backendId, usage);
         LOG.debug("finished to handle resource usage report from backend {}, cost: {} ms",
                 backendId, (System.currentTimeMillis() - start));
     }

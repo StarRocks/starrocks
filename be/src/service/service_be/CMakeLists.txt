@@ -23,6 +23,7 @@ set(SERVICE_BE_FILES
     http_auth_response.cpp
     http_service.cpp
     internal_service.cpp
+    node_workload_sources.cpp
     starrocks_be.cpp
     arrow_flight_sql_service.cpp
     arrow_flight_auth_server_middleware.cpp

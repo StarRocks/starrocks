@@ -145,6 +145,11 @@ products: [oss, enterprise, cloud, anywhere]
 - Unit: Bytes
 - Description: Bytes used by the UINT8 column pool.
 
+## `unfetched_query_result_count`
+
+- Unit: Count
+- Description: Number of query results on the node that clients have not fetched yet, including result buffers that still hold data and scans opened by connectors that are not closed. FE uses this value to tell whether a decommissioning CN has work left. `-1` before the node has finished starting.
+
 ## `unused_rowsets_count`
 
 - Unit: Count

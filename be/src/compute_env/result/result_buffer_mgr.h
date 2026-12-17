@@ -64,6 +64,10 @@ public:
 
     std::shared_ptr<arrow::Schema> get_arrow_schema(const TUniqueId& query_id);
 
+    // Number of results a client still has to fetch, see BufferControlBlock::has_unfetched_result(). Not the
+    // number of blocks: a block stays registered for a while after its query ends, fetched or not.
+    size_t num_unfetched_results();
+
 private:
     typedef std::unordered_map<TUniqueId, std::shared_ptr<BufferControlBlock>> BufferMap;
     typedef std::map<time_t, std::vector<TUniqueId>> TimeoutMap;

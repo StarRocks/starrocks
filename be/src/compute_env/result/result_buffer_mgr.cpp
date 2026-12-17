@@ -135,6 +135,25 @@ std::shared_ptr<arrow::Schema> ResultBufferMgr::get_arrow_schema(const TUniqueId
     return nullptr;
 }
 
+size_t ResultBufferMgr::num_unfetched_results() {
+    // Copy the blocks out so that no block lock is taken under the manager lock.
+    std::vector<std::shared_ptr<BufferControlBlock>> blocks;
+    {
+        std::lock_guard<std::mutex> l(_lock);
+        blocks.reserve(_buffer_map.size());
+        for (const auto& [_, block] : _buffer_map) {
+            blocks.push_back(block);
+        }
+    }
+    size_t count = 0;
+    for (const auto& block : blocks) {
+        if (block->has_unfetched_result()) {
+            count++;
+        }
+    }
+    return count;
+}
+
 Status ResultBufferMgr::cancel(const TUniqueId& query_id) {
     std::lock_guard<std::mutex> l(_lock);
 

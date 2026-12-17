@@ -1616,6 +1616,15 @@ This topic introduces the following types of FE configurations:
 - Description: The interval at which the database used data quota is updated. StarRocks periodically updates the used data quota for all databases to track storage consumption. This value is used for quota enforcement and metrics collection. The minimum allowed interval is 30 seconds to prevent excessive system load. A value less than 30 will be rejected.
 - Introduced in: -
 
+### `decommission_max_drain_time_sec`
+
+- Default: 0
+- Type: Long
+- Unit: Seconds
+- Is mutable: Yes
+- Description: The maximum time that a decommissioning CN (or BE) in a shared-data cluster is expected to take to drain, counted from the time when it was decommissioned. A node that is still not drained after this time is shown as `DRAIN_TIMEOUT` in `DecommissionStatus` of SHOW COMPUTE NODES and can be dropped without `FORCE`. The system does not drop the node automatically, and does not stop the handover of its tablets or the work on it. `0` or a negative value indicates no time limit. A change of this item takes effect immediately, including for nodes that are already being decommissioned.
+- Introduced in: -
+
 ### `drop_backend_after_decommission`
 
 - Default: true

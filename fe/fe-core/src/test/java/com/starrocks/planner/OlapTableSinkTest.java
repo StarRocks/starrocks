@@ -96,6 +96,7 @@ import com.starrocks.type.TypeFactory;
 import com.starrocks.type.VarcharType;
 import com.starrocks.utframe.MockedWarehouseManager;
 import com.starrocks.utframe.UtFrameUtils;
+import com.starrocks.warehouse.cngroup.ComputeResource;
 import mockit.Expectations;
 import mockit.Injectable;
 import mockit.Mock;
@@ -1773,6 +1774,14 @@ public class OlapTableSinkTest {
         Set<Long> circularBackups = new HashSet<>();
         createLocationNodeIds(table, partitionParam, circularSession).values().forEach(circularBackups::addAll);
         Assertions.assertEquals(Set.of(10002L), circularBackups);
+
+        // An owner that is alive and decommissioning keeps the writes of its tablets: no backup replaces it.
+        owner.updateOnce(1, 2, 3);
+        owner.setDecommissioned(true);
+        Map<Long, List<Long>> decommissioningNodes = createLocationNodeIds(table, partitionParam, null);
+        Assertions.assertEquals(numTablets, decommissioningNodes.size());
+        decommissioningNodes.values().forEach(
+                nodeIds -> Assertions.assertEquals(Lists.newArrayList(owner.getId()), nodeIds));
     }
 
     /**
@@ -2801,4 +2810,35 @@ public class OlapTableSinkTest {
                 "a flexible partial update must stay on one node per tablet whatever the mode says");
     }
 
+    // A load that writes a tablet through several nodes only picks nodes that can take new work.
+    @Test
+    public void testResolveWriterCandidatesSkipsDecommissionedNodes() {
+        List<ComputeNode> alive = new ArrayList<>();
+        for (long id = 10005; id >= 10001; id--) {
+            ComputeNode node = new ComputeNode(id, "127.0.0." + (id - 10000), 9050);
+            node.setAlive(true);
+            alive.add(node);
+        }
+        new MockUp<WarehouseManager>() {
+            @Mock
+            public List<ComputeNode> getAliveComputeNodes(ComputeResource computeResource) {
+                return alive;
+            }
+        };
+        WarehouseManager warehouseManager = new WarehouseManager();
+
+        Assertions.assertEquals(List.of(10001L, 10002L, 10003L, 10004L, 10005L),
+                OlapTableSink.resolveWriterCandidates(warehouseManager, WarehouseManager.DEFAULT_RESOURCE));
+
+        alive.get(0).setDecommissioned(true);
+        alive.get(2).setDecommissioned(true);
+        Assertions.assertEquals(List.of(10001L, 10002L, 10004L),
+                OlapTableSink.resolveWriterCandidates(warehouseManager, WarehouseManager.DEFAULT_RESOURCE));
+
+        // fewer than two nodes that can take new work: no candidate list at all, as with a single alive node
+        alive.get(1).setDecommissioned(true);
+        alive.get(3).setDecommissioned(true);
+        Assertions.assertTrue(
+                OlapTableSink.resolveWriterCandidates(warehouseManager, WarehouseManager.DEFAULT_RESOURCE).isEmpty());
+    }
 }

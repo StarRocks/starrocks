@@ -218,7 +218,7 @@ public final class MemoryAdmissionGate {
         int numNodes = 0;
         int numStaleNodes = 0;
         for (ComputeNode node : nodes) {
-            if (node == null || !node.isAlive()) {
+            if (node == null || !node.isAlive() || node.isExcludedFromNewWork()) {
                 continue;
             }
             numNodes++;

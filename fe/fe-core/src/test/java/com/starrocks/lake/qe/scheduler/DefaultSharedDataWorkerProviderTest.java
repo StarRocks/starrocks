@@ -24,10 +24,12 @@ import com.google.common.collect.Sets;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.HashDistributionInfo;
 import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.system.SystemTable;
 import com.starrocks.common.ExceptionChecker;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.planner.OlapScanNode;
 import com.starrocks.planner.PlanNodeId;
+import com.starrocks.planner.SchemaScanNode;
 import com.starrocks.planner.TupleDescriptor;
 import com.starrocks.planner.TupleId;
 import com.starrocks.qe.ColocatedBackendSelector;
@@ -50,6 +52,7 @@ import com.starrocks.thrift.TInternalScanRange;
 import com.starrocks.thrift.TScanRange;
 import com.starrocks.thrift.TScanRangeLocation;
 import com.starrocks.thrift.TScanRangeLocations;
+import com.starrocks.thrift.TScanRangeParams;
 import com.starrocks.thrift.TStorageType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.warehouse.cngroup.ComputeResource;
@@ -1203,5 +1206,243 @@ public class DefaultSharedDataWorkerProviderTest {
                 .isInstanceOf(NonRecoverableException.class)
                 .hasMessageContaining("Compute node not found. Check if any compute node is down. " +
                         "nodeId: 9999 compute node: , compute resource: {warehouseId=0");
+    }
+
+    // A decommissioning node is alive, but the factory keeps it out of the nodes that new work is given to.
+    @Test
+    public void testDecommissionedWorkerExcludedFromNewWork() throws StarRocksException {
+        long decommissionedBEId = 2L;
+        long decommissionedCNId = 12L;
+        id2Backend.get(decommissionedBEId).setDecommissioned(true);
+        id2ComputeNode.get(decommissionedCNId).setDecommissioned(true);
+        Set<Long> decommissioned = ImmutableSet.of(decommissionedBEId, decommissionedCNId);
+
+        WorkerProvider provider = newWorkerProvider();
+
+        // getAllWorkers / getAllAvailableNodes / isDataNodeAvailable
+        Assertions.assertEquals(id2AllNodes.size() - 2, provider.getAllWorkers().size());
+        for (long id : id2AllNodes.keySet()) {
+            Assertions.assertEquals(!decommissioned.contains(id), provider.isDataNodeAvailable(id));
+            Assertions.assertEquals(!decommissioned.contains(id), provider.getAllAvailableNodes().contains(id));
+        }
+
+        // selectNextWorker never returns a decommissioned node
+        Set<Long> selected = new HashSet<>();
+        for (int i = 0; i < id2AllNodes.size() * 3; i++) {
+            selected.add(provider.selectNextWorker());
+        }
+        Assertions.assertEquals(Sets.difference(id2AllNodes.keySet(), decommissioned), selected);
+
+        // selectAllComputeNodes does not return it either
+        WorkerProvider provider2 = newWorkerProvider();
+        List<Long> all = provider2.selectAllComputeNodes();
+        Assertions.assertEquals(id2AllNodes.size() - 2, all.size());
+        for (long id : decommissioned) {
+            Assertions.assertFalse(all.contains(id));
+            Assertions.assertFalse(provider2.isWorkerSelected(id));
+        }
+    }
+
+    // A scan range located on a decommissioning node can still select the node by id, as long as the node is alive
+    // and not in the block list.
+    @Test
+    public void testUsableDecommissioningNode() throws StarRocksException {
+        long decommissionedId = 12L;
+        long decommissionedDeadId = 13L;
+        long decommissionedBlockedId = 14L;
+        long deadId = 15L;
+        id2ComputeNode.get(decommissionedId).setDecommissioned(true);
+        id2ComputeNode.get(decommissionedDeadId).setDecommissioned(true);
+        id2ComputeNode.get(decommissionedDeadId).setAlive(false);
+        id2ComputeNode.get(decommissionedBlockedId).setDecommissioned(true);
+        SimpleScheduler.getHostBlacklist().add(decommissionedBlockedId);
+        id2ComputeNode.get(deadId).setAlive(false);
+
+        WorkerProvider provider = newWorkerProvider();
+
+        // alive + decommissioned: not available, but usable by the scan ranges located on it
+        Assertions.assertFalse(provider.isDataNodeAvailable(decommissionedId));
+        Assertions.assertTrue(provider.isUsableDecommissioningNode(decommissionedId));
+        Assertions.assertSame(id2ComputeNode.get(decommissionedId), provider.getWorkerById(decommissionedId));
+        provider.selectWorker(decommissionedId);
+        testUsingWorkerHelper(provider, decommissionedId);
+
+        // a normal node is available, and not a decommissioning node
+        Assertions.assertTrue(provider.isDataNodeAvailable(11L));
+        Assertions.assertFalse(provider.isUsableDecommissioningNode(11L));
+
+        // dead, or in the block list: not usable at all
+        for (long id : ImmutableList.of(decommissionedDeadId, decommissionedBlockedId, deadId, 9999L)) {
+            Assertions.assertFalse(provider.isDataNodeAvailable(id));
+            Assertions.assertFalse(provider.isUsableDecommissioningNode(id), "node " + id);
+            Assertions.assertNull(provider.getWorkerById(id));
+            Assertions.assertThrows(NonRecoverableException.class, () -> provider.selectWorker(id));
+        }
+    }
+
+    // A decommissioning node is never chosen as the backup of another node, with any routing policy.
+    @Test
+    public void testDecommissionedWorkerNotSelectedAsBackup() {
+        long downId = 11L;
+        id2ComputeNode.get(downId).setAlive(false);
+        Set<Long> decommissioned = ImmutableSet.of(12L, 13L);
+        decommissioned.forEach(id -> id2ComputeNode.get(id).setDecommissioned(true));
+
+        for (BlacklistBackupRoutingPolicy policy : BlacklistBackupRoutingPolicy.values()) {
+            WorkerProvider provider = newWorkerProvider(policy);
+            for (long tabletId = 0; tabletId < 200; tabletId++) {
+                long backup = provider.selectBackupWorker(downId, tabletId);
+                Assertions.assertTrue(backup > 0, policy.name());
+                Assertions.assertFalse(decommissioned.contains(backup), policy + " chose " + backup);
+                long backup2 = provider.selectBackupWorker(downId);
+                Assertions.assertFalse(decommissioned.contains(backup2), policy + " chose " + backup2);
+                // the backup of the decommissioning node itself is another, not decommissioned node
+                long backup3 = provider.selectBackupWorker(12L, tabletId);
+                Assertions.assertTrue(backup3 > 0 && !decommissioned.contains(backup3) && backup3 != downId,
+                        policy + " chose " + backup3);
+            }
+        }
+    }
+
+    // When every alive node of the warehouse is decommissioning there is nothing to run a query on.
+    @Test
+    public void testAllWorkersDecommissioned() {
+        id2AllNodes.values().forEach(node -> node.setDecommissioned(true));
+        Assertions.assertThrows(RuntimeException.class, this::newWorkerProvider);
+    }
+
+    private static TScanRangeLocations newScanRangeLocationsOn(long tabletId, ComputeNode... nodes) {
+        TInternalScanRange internalRange = new TInternalScanRange();
+        internalRange.setTablet_id(tabletId);
+        TScanRangeLocations locations = new TScanRangeLocations();
+        locations.setScan_range(new TScanRange().setInternal_scan_range(internalRange));
+        for (ComputeNode node : nodes) {
+            locations.addToLocations(new TScanRangeLocation(node.getAddress()).setBackend_id(node.getId()));
+        }
+        return locations;
+    }
+
+    private static Map<Long, Long> tabletToNode(FragmentScanRangeAssignment assignment, int scanId) {
+        Map<Long, Long> tabletToNode = new HashMap<>();
+        for (Map.Entry<Long, Map<Integer, List<TScanRangeParams>>> entry : assignment.entrySet()) {
+            for (TScanRangeParams params : entry.getValue().get(scanId)) {
+                tabletToNode.put(params.getScan_range().getInternal_scan_range().getTablet_id(), entry.getKey());
+            }
+        }
+        return tabletToNode;
+    }
+
+    // Among the locations of a tablet an available node comes first, then a decommissioning node that is alive and
+    // not in the block list, and a backup node is only used when there is neither.
+    @Test
+    public void testNormalBackendSelectorWithDecommissionedNode() throws StarRocksException {
+        long normalId = 11L;
+        long decommissionedId = 12L;
+        long deadDecommissionedId = 13L;
+        ComputeNode normalNode = id2ComputeNode.get(normalId);
+        ComputeNode decommissionedNode = id2ComputeNode.get(decommissionedId);
+        ComputeNode deadDecommissionedNode = id2ComputeNode.get(deadDecommissionedId);
+        decommissionedNode.setDecommissioned(true);
+        deadDecommissionedNode.setDecommissioned(true);
+        deadDecommissionedNode.setAlive(false);
+
+        List<TScanRangeLocations> scanLocations = new ArrayList<>();
+        // not handed over yet: only on the decommissioning node
+        for (long tabletId = 0; tabletId < 20; tabletId++) {
+            scanLocations.add(newScanRangeLocationsOn(tabletId, decommissionedNode));
+        }
+        // handed over: on another node and on the decommissioning node, in any order
+        for (long tabletId = 100; tabletId < 110; tabletId++) {
+            scanLocations.add(newScanRangeLocationsOn(tabletId, normalNode, decommissionedNode));
+            scanLocations.add(newScanRangeLocationsOn(tabletId + 10, decommissionedNode, normalNode));
+        }
+        // a dead node and the decommissioning node
+        scanLocations.add(newScanRangeLocationsOn(200, deadDecommissionedNode, decommissionedNode));
+        // only on a decommissioning node that is dead
+        for (long tabletId = 300; tabletId < 310; tabletId++) {
+            scanLocations.add(newScanRangeLocationsOn(tabletId, deadDecommissionedNode));
+        }
+
+        { // SchemaScanNode: the scan range of a be_* system table stays on the decommissioning node it reads
+            TupleDescriptor desc = new TupleDescriptor(new TupleId(0));
+            desc.setTable(new SystemTable(0, "be_tablets", null, null, null));
+            SchemaScanNode schemaScanNode =
+                    new SchemaScanNode(new PlanNodeId(7), desc, WarehouseManager.DEFAULT_RESOURCE);
+            WorkerProvider provider = newWorkerProvider();
+            FragmentScanRangeAssignment assignment = new FragmentScanRangeAssignment();
+            List<TScanRangeLocations> pinned = new ArrayList<>(scanLocations.subList(0, 20));
+            pinned.add(newScanRangeLocationsOn(400, normalNode));
+            new NormalBackendSelector(schemaScanNode, pinned, assignment, provider, false)
+                    .computeScanRangeAssignment();
+            Assertions.assertEquals(ImmutableSet.of(decommissionedId, normalId), assignment.keySet());
+            Assertions.assertEquals(20, assignment.get(decommissionedId).get(7).size());
+            Assertions.assertEquals(1, assignment.get(normalId).get(7).size());
+            Assertions.assertTrue(provider.isWorkerSelected(decommissionedId));
+        }
+
+        { // OlapScanNode
+            OlapScanNode olapScanNode = newOlapScanNode(8, 1);
+            WorkerProvider provider = newWorkerProvider();
+            FragmentScanRangeAssignment assignment = new FragmentScanRangeAssignment();
+            new NormalBackendSelector(olapScanNode, new ArrayList<>(scanLocations), assignment, provider, false)
+                    .computeScanRangeAssignment();
+            Map<Long, Long> tabletToNode = tabletToNode(assignment, 8);
+            Assertions.assertEquals(scanLocations.size(), tabletToNode.size());
+            for (long tabletId = 0; tabletId < 20; tabletId++) {
+                Assertions.assertEquals(decommissionedId, tabletToNode.get(tabletId), "tablet " + tabletId);
+            }
+            for (long tabletId = 100; tabletId < 120; tabletId++) {
+                Assertions.assertEquals(normalId, tabletToNode.get(tabletId), "tablet " + tabletId);
+            }
+            Assertions.assertEquals(decommissionedId, tabletToNode.get(200L));
+            for (long tabletId = 300; tabletId < 310; tabletId++) {
+                long backupId = tabletToNode.get(tabletId);
+                Assertions.assertTrue(provider.isDataNodeAvailable(backupId), "tablet " + tabletId + " on " + backupId);
+            }
+            Assertions.assertTrue(provider.isWorkerSelected(decommissionedId));
+            Assertions.assertFalse(provider.isWorkerSelected(deadDecommissionedId));
+        }
+    }
+
+    // The same rule for the locations of a bucket.
+    @Test
+    public void testColocatedBackendSelectorWithDecommissionedNode() throws StarRocksException {
+        long normalId = 11L;
+        long decommissionedId = 12L;
+        long deadDecommissionedId = 13L;
+        id2ComputeNode.get(decommissionedId).setDecommissioned(true);
+        id2ComputeNode.get(deadDecommissionedId).setDecommissioned(true);
+        id2ComputeNode.get(deadDecommissionedId).setAlive(false);
+
+        OlapScanNode scanNode = newOlapScanNode(9, 5);
+        Map<Integer, List<Long>> bucketSeqToBackends = ImmutableMap.of(
+                // not handed over yet
+                0, ImmutableList.of(decommissionedId),
+                // handed over, in any order
+                1, ImmutableList.of(normalId, decommissionedId),
+                2, ImmutableList.of(decommissionedId, normalId),
+                // a dead node and the decommissioning node
+                3, ImmutableList.of(deadDecommissionedId, decommissionedId),
+                // only on a decommissioning node that is dead
+                4, ImmutableList.of(deadDecommissionedId)
+        );
+        scanNode.getBucketSeqToLocations().putAll(genBucketSeq2Locations(bucketSeqToBackends, 3));
+
+        WorkerProvider provider = newWorkerProvider();
+        FragmentScanRangeAssignment assignment = new FragmentScanRangeAssignment();
+        ColocatedBackendSelector.Assignment colAssignment = new ColocatedBackendSelector.Assignment(
+                scanNode.getBucketNums(), 1, Optional.empty());
+        new ColocatedBackendSelector(scanNode, assignment, colAssignment, false, provider, 1)
+                .computeScanRangeAssignment();
+
+        Map<Integer, Long> seqToWorkerId = colAssignment.getSeqToWorkerId();
+        Assertions.assertEquals(decommissionedId, seqToWorkerId.get(0));
+        Assertions.assertEquals(normalId, seqToWorkerId.get(1));
+        Assertions.assertEquals(normalId, seqToWorkerId.get(2));
+        Assertions.assertEquals(decommissionedId, seqToWorkerId.get(3));
+        long backupId = seqToWorkerId.get(4);
+        Assertions.assertTrue(provider.isDataNodeAvailable(backupId), "bucket 4 on " + backupId);
+        Assertions.assertTrue(provider.isWorkerSelected(decommissionedId));
+        Assertions.assertFalse(provider.isWorkerSelected(deadDecommissionedId));
     }
 }

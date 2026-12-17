@@ -77,12 +77,24 @@ public class NormalBackendSelector implements BackendSelector {
             // assign this scan range to the host w/ the fewest assigned row count
             Long minRowCount = Long.MAX_VALUE;
             TScanRangeLocation minLocation = null;
+            // [Shared-Data Only] The same among the locations on decommissioning nodes, used when no location is
+            // available: such a node serves the tablet until StarMgr has handed it over to another node.
+            Long minDecommissioningRowCount = Long.MAX_VALUE;
+            TScanRangeLocation minDecommissioningLocation = null;
 
             List<Long> unavailableDataNodeIds = new ArrayList<>();
             for (final TScanRangeLocation location : scanRangeLocations.getLocations()) {
                 // Each location is corresponding to a replica of the tablet.
                 if (!workerProvider.isDataNodeAvailable(location.getBackend_id())) {
-                    unavailableDataNodeIds.add(location.getBackend_id());
+                    if (workerProvider.isUsableDecommissioningNode(location.getBackend_id())) {
+                        Long assignedBytes = assignedRowCountPerHost.getOrDefault(location.server, 0L);
+                        if (assignedBytes < minDecommissioningRowCount) {
+                            minDecommissioningRowCount = assignedBytes;
+                            minDecommissioningLocation = location;
+                        }
+                    } else {
+                        unavailableDataNodeIds.add(location.getBackend_id());
+                    }
                     continue;
                 }
                 Long assignedBytes = assignedRowCountPerHost.getOrDefault(location.server, 0L);
@@ -90,6 +102,10 @@ public class NormalBackendSelector implements BackendSelector {
                     minRowCount = assignedBytes;
                     minLocation = location;
                 }
+            }
+            if (minLocation == null && minDecommissioningLocation != null) {
+                minRowCount = minDecommissioningRowCount;
+                minLocation = minDecommissioningLocation;
             }
 
             // [Shared-Data Only] If all replicas are in unavailable nodes, a backup node can be selected on behalf of starmgr.

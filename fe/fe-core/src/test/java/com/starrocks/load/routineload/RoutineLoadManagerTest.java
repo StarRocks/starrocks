@@ -36,6 +36,7 @@ package com.starrocks.load.routineload;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.RandomDistributionInfo;
@@ -57,6 +58,7 @@ import com.starrocks.persist.metablock.SRMetaBlockReader;
 import com.starrocks.persist.metablock.SRMetaBlockReaderV2;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.ast.ColumnSeparator;
 import com.starrocks.sql.ast.CreateRoutineLoadStmt;
@@ -67,6 +69,7 @@ import com.starrocks.sql.ast.ParseNode;
 import com.starrocks.sql.ast.PauseRoutineLoadStmt;
 import com.starrocks.sql.ast.ResumeRoutineLoadStmt;
 import com.starrocks.sql.ast.StopRoutineLoadStmt;
+import com.starrocks.system.ComputeNode;
 import com.starrocks.system.SystemInfoService;
 import com.starrocks.thrift.TKafkaRLTaskProgress;
 import com.starrocks.thrift.TLoadSourceType;
@@ -76,6 +79,9 @@ import com.starrocks.thrift.TUniqueId;
 import com.starrocks.transaction.InsertTxnCommitAttachment;
 import com.starrocks.transaction.TxnCommitAttachment;
 import com.starrocks.utframe.UtFrameUtils;
+import com.starrocks.warehouse.DefaultWarehouse;
+import com.starrocks.warehouse.Warehouse;
+import mockit.Delegate;
 import mockit.Expectations;
 import mockit.Injectable;
 import mockit.Mock;
@@ -1044,5 +1050,71 @@ public class RoutineLoadManagerTest {
         Assertions.assertEquals(2, result.size());
         Assertions.assertEquals(Long.valueOf(1), result.get(1L));
         Assertions.assertEquals(Long.valueOf(1), result.get(2L));
+    }
+
+    // A decommissioning node of a shared-data cluster is alive, but gets no new routine load task.
+    @Test
+    public void testDecommissionedNodeHasNoTaskSlotInSharedData() {
+        Map<Long, ComputeNode> nodes = Maps.newHashMap();
+        for (long id = 1; id <= 3; id++) {
+            ComputeNode node = new ComputeNode(id, "127.0.0." + id, 9050);
+            node.setAlive(true);
+            nodes.put(id, node);
+        }
+        new MockUp<RunMode>() {
+            @Mock
+            public RunMode getCurrentRunMode() {
+                return RunMode.SHARED_DATA;
+            }
+        };
+        new MockUp<WarehouseManager>() {
+            @Mock
+            public List<Warehouse> getAllWarehouses() {
+                return Lists.newArrayList(new DefaultWarehouse(WarehouseManager.DEFAULT_WAREHOUSE_ID,
+                        WarehouseManager.DEFAULT_WAREHOUSE_NAME));
+            }
+
+            @Mock
+            public List<Long> getAllComputeNodeIds(long warehouseId) {
+                // node 4 is listed by the warehouse but not known to the cluster
+                return Lists.newArrayList(1L, 2L, 3L, 4L);
+            }
+        };
+        new Expectations() {
+            {
+                systemInfoService.getBackendOrComputeNode(anyLong);
+                minTimes = 0;
+                result = new Delegate<ComputeNode>() {
+                    ComputeNode getBackendOrComputeNode(long nodeId) {
+                        return nodes.get(nodeId);
+                    }
+                };
+            }
+        };
+        long warehouseId = WarehouseManager.DEFAULT_WAREHOUSE_ID;
+        int slotsPerNode = Config.max_routine_load_task_num_per_be;
+
+        RoutineLoadMgr routineLoadManager = new RoutineLoadMgr();
+        routineLoadManager.updateBeTaskSlot();
+        Assertions.assertEquals(Sets.newHashSet(1L, 2L, 3L), routineLoadManager.getNodeToJobs(warehouseId).keySet());
+        Assertions.assertEquals(3 * slotsPerNode, routineLoadManager.getClusterIdleSlotNum());
+
+        nodes.get(2L).setDecommissioned(true);
+        Assertions.assertTrue(nodes.get(2L).isAlive());
+        routineLoadManager.updateBeTaskSlot();
+        Assertions.assertEquals(Sets.newHashSet(1L, 3L), routineLoadManager.getNodeToJobs(warehouseId).keySet());
+        Assertions.assertEquals(2 * slotsPerNode, routineLoadManager.getClusterIdleSlotNum());
+        for (long jobId = 1; jobId <= 2L * slotsPerNode; jobId++) {
+            long nodeId = routineLoadManager.takeBeTaskSlot(warehouseId, jobId);
+            Assertions.assertTrue(nodeId == 1L || nodeId == 3L, "task given to node " + nodeId);
+        }
+        // every slot of the two other nodes is taken: the decommissioning node is still not used
+        Assertions.assertEquals(-1L, routineLoadManager.takeBeTaskSlot(warehouseId, 1000L));
+
+        // cancel: the node has slots again
+        nodes.get(2L).setDecommissioned(false);
+        routineLoadManager.updateBeTaskSlot();
+        Assertions.assertEquals(Sets.newHashSet(1L, 2L, 3L), routineLoadManager.getNodeToJobs(warehouseId).keySet());
+        Assertions.assertEquals(2L, routineLoadManager.takeBeTaskSlot(warehouseId, 1000L));
     }
 }

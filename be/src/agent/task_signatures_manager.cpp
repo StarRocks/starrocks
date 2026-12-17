@@ -63,4 +63,13 @@ std::map<TTaskType::type, std::set<int64_t>> count_all_tasks() {
     return tasks;
 }
 
+size_t count_registered_tasks() {
+    size_t count = 0;
+    for (int i = 0; i < TTaskType::type::NUM_TASK_TYPE; i++) {
+        std::lock_guard task_signatures_lock(g_task_signatures_locks[i]);
+        count += g_task_signatures[i].size();
+    }
+    return count;
+}
+
 } // namespace starrocks

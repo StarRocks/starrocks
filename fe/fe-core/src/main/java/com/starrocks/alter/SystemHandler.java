@@ -50,6 +50,7 @@ import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.util.NetUtils;
 import com.starrocks.ha.FrontendNodeType;
+import com.starrocks.lake.StarOSAgent;
 import com.starrocks.qe.ShowResultSet;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
@@ -64,6 +65,7 @@ import com.starrocks.sql.ast.CancelStmt;
 import com.starrocks.sql.ast.CleanTabletSchedQClause;
 import com.starrocks.sql.ast.CreateImageClause;
 import com.starrocks.sql.ast.DecommissionBackendClause;
+import com.starrocks.sql.ast.DecommissionComputeNodeClause;
 import com.starrocks.sql.ast.DropBackendClause;
 import com.starrocks.sql.ast.DropComputeNodeClause;
 import com.starrocks.sql.ast.DropFollowerClause;
@@ -75,6 +77,7 @@ import com.starrocks.sql.ast.ModifyFrontendAddressClause;
 import com.starrocks.sql.ast.TransferLeaderClause;
 import com.starrocks.staros.StarMgrServer;
 import com.starrocks.system.Backend;
+import com.starrocks.system.ComputeNode;
 import com.starrocks.system.Frontend;
 import com.starrocks.system.SystemInfoService;
 import org.apache.commons.lang.NotImplementedException;
@@ -288,6 +291,14 @@ public class SystemHandler extends AlterHandler {
         }
 
         @Override
+        public Void visitDecommissionComputeNodeClause(DecommissionComputeNodeClause clause, Void context) {
+            ErrorReport.wrapWithRuntimeException(() -> {
+                GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo().decommissionComputeNodes(clause);
+            });
+            return null;
+        }
+
+        @Override
         public Void visitCreateImageClause(CreateImageClause clause, Void context) {
             ErrorReport.wrapWithRuntimeException(() -> {
                 GlobalStateMgr.getCurrentState().triggerNewImage();
@@ -310,6 +321,13 @@ public class SystemHandler extends AlterHandler {
     @Override
     protected void runAfterLeaseValid() {
         super.runAfterLeaseValid();
+
+        if (RunMode.isSharedDataMode()) {
+            // A decommissioned node of a shared-data cluster is never dropped here: it may still be running loads
+            // and background tasks, and only the operator knows when it can go.
+            syncWorkerDecommission();
+            return;
+        }
 
         // check all decommissioned backends, if there is no tablet on that backend, drop it.
         SystemInfoService systemInfoService = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
@@ -340,6 +358,39 @@ public class SystemHandler extends AlterHandler {
                 LOG.info("backend {} lefts {} replicas to decommission(show up to 20): {}", beId,
                         backendTabletIds.size(),
                         backendTabletIds.stream().limit(20).collect(Collectors.toList()));
+            }
+        }
+    }
+
+    /**
+     * Sets the draining mark on the StarMgr worker of every decommissioned node that does not carry it: the call
+     * made by the statement failed, the node had no worker yet, or its worker was replaced since.
+     *
+     * The FE does not keep the TO and EXCLUDE nodes of DECOMMISSION COMPUTE NODE, so a worker marked here is drained
+     * to any node of its group. A statement that gives them does not rely on this round: it fails if it cannot set
+     * them on the worker.
+     *
+     * Synchronized like process() and cancel(): CANCEL DECOMMISSION clears the worker mark before the node's, and a
+     * round that ran between the two would set the worker mark again on a node that is then no longer decommissioned.
+     */
+    protected synchronized void syncWorkerDecommission() {
+        SystemInfoService systemInfoService = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
+        StarOSAgent starOSAgent = GlobalStateMgr.getCurrentState().getStarOSAgent();
+        List<ComputeNode> marked = systemInfoService.backendAndComputeNodeStream()
+                .filter(node -> node.isDecommissioned() && node.getStarletPort() != 0)
+                .collect(Collectors.toList());
+        for (ComputeNode node : marked) {
+            String workerAddr = NetUtils.getHostPortInAccessibleFormat(node.getHost(), node.getStarletPort());
+            try {
+                Boolean draining = starOSAgent.isWorkerDraining(workerAddr);
+                if (draining != null && !draining) {
+                    systemInfoService.syncWorkerDecommission(node);
+                    LOG.info("marked the worker {} of decommissioned node {} as draining", workerAddr, node.getId());
+                }
+            } catch (Exception e) {
+                // Any failure, so that one node does not keep the round from reaching the others.
+                LOG.warn("failed to mark the worker {} of decommissioned node {} as draining: {}", workerAddr,
+                        node.getId(), e.getMessage());
             }
         }
     }

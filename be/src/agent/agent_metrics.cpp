@@ -14,10 +14,15 @@
 
 #include "agent/agent_metrics.h"
 
+#include "agent/node_workload.h"
 #include "common/thread/threadpool.h"
 #include "gutil/macros.h"
 
 namespace starrocks {
+
+namespace {
+const char* const kNodeWorkloadHookName = "node_workload";
+} // namespace
 
 void AgentIntGaugeMetricsMap::set_metric(const std::string& key, int64_t val) {
     auto metric = _metrics.find(key);
@@ -80,6 +85,16 @@ void AgentMetrics::install(MetricRegistry* registry) {
                               &clone_task_inter_node_copy_duration_ms);
     registry->register_metric("clone_task_copy_duration_ms", MetricLabels().add("type", "INTRA_NODE"),
                               &clone_task_intra_node_copy_duration_ms);
+
+    registry->register_metric("running_load_count", &running_load_count);
+    registry->register_metric("running_background_task_count", &running_background_task_count);
+    registry->register_metric("unfetched_query_result_count", &unfetched_query_result_count);
+    registry->register_hook(kNodeWorkloadHookName, [this]() {
+        auto* workload = NodeWorkload::instance();
+        running_load_count.set_value(workload->num_running_loads().value_or(-1));
+        running_background_task_count.set_value(workload->num_running_background_tasks());
+        unfetched_query_result_count.set_value(workload->num_unfetched_query_results().value_or(-1));
+    });
 
     for (const auto& pending : _pending_thread_pool_metrics) {
         _register_thread_pool_metrics(pending.name, pending.metric_group, pending.threadpool);

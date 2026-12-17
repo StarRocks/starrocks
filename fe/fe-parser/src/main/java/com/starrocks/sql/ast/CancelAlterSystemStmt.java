@@ -24,15 +24,26 @@ public class CancelAlterSystemStmt extends CancelStmt {
 
     protected List<String> hostPorts;
     private final List<HostPort> hostPortPairs;
+    // True for CANCEL DECOMMISSION COMPUTE NODE, false for CANCEL DECOMMISSION BACKEND.
+    private final boolean computeNode;
 
     public CancelAlterSystemStmt(List<String> hostPorts) {
         this(hostPorts, NodePosition.ZERO);
     }
 
     public CancelAlterSystemStmt(List<String> hostPorts, NodePosition pos) {
+        this(hostPorts, false, pos);
+    }
+
+    public CancelAlterSystemStmt(List<String> hostPorts, boolean computeNode, NodePosition pos) {
         super(pos);
         this.hostPorts = hostPorts;
         this.hostPortPairs = new LinkedList<>();
+        this.computeNode = computeNode;
+    }
+
+    public boolean isComputeNode() {
+        return computeNode;
     }
 
     public List<String> getHostPorts() {

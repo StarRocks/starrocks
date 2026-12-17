@@ -126,6 +126,15 @@ public class DefaultSharedDataWorkerProvider implements WorkerProvider {
     protected final ImmutableMap<Long, ComputeNode> availableID2ComputeNode;
 
     /**
+     * The decommissioning nodes that are alive and not in the block list. They are left out of
+     * {@link #availableID2ComputeNode}, so nothing that is free to pick its node picks them. Two kinds of scan still
+     * go to them: the scan of a tablet none of whose other locations is available, as a decommissioning node serves
+     * a tablet until StarMgr has handed it over, and a scan that reads the state of one given node, such as a scan
+     * of a be_* system table.
+     */
+    private final ImmutableMap<Long, ComputeNode> decommissioningID2ComputeNode;
+
+    /**
      * List of the compute node ids, used to select buddy node in case some of the nodes are not available.
      */
     protected ImmutableList<Long> allComputeNodeIds;
@@ -150,6 +159,14 @@ public class DefaultSharedDataWorkerProvider implements WorkerProvider {
                                            BlacklistBackupRoutingPolicy blacklistBackupRoutingPolicy) {
         this.id2ComputeNode = id2ComputeNode;
         this.availableID2ComputeNode = availableID2ComputeNode;
+        ImmutableMap.Builder<Long, ComputeNode> decommissioning = ImmutableMap.builder();
+        id2ComputeNode.forEach((id, node) -> {
+            if (node != null && node.isAlive() && node.isDecommissioned() && !availableID2ComputeNode.containsKey(id)
+                    && !SimpleScheduler.isInBlocklist(id)) {
+                decommissioning.put(id, node);
+            }
+        });
+        this.decommissioningID2ComputeNode = decommissioning.build();
         this.selectedWorkerIds = Sets.newConcurrentHashSet();
         this.allComputeNodeIds = null;
         this.computeResource = computeResource;
@@ -195,13 +212,20 @@ public class DefaultSharedDataWorkerProvider implements WorkerProvider {
 
     @Override
     public ComputeNode getWorkerById(long workerId) {
-        return availableID2ComputeNode.get(workerId);
+        ComputeNode worker = availableID2ComputeNode.get(workerId);
+        // A decommissioning node is only selected by the scans described at decommissioningID2ComputeNode.
+        return worker != null ? worker : decommissioningID2ComputeNode.get(workerId);
     }
 
     @Override
     public boolean isDataNodeAvailable(long dataNodeId) {
         // DataNode and ComputeNode is exchangeable in SHARED_DATA mode
         return availableID2ComputeNode.containsKey(dataNodeId);
+    }
+
+    @Override
+    public boolean isUsableDecommissioningNode(long nodeId) {
+        return decommissioningID2ComputeNode.containsKey(nodeId);
     }
 
     @Override
@@ -401,7 +425,9 @@ public class DefaultSharedDataWorkerProvider implements WorkerProvider {
     private static ImmutableMap<Long, ComputeNode> filterAvailableWorkers(ImmutableMap<Long, ComputeNode> workers) {
         ImmutableMap.Builder<Long, ComputeNode> builder = new ImmutableMap.Builder<>();
         for (Map.Entry<Long, ComputeNode> entry : workers.entrySet()) {
-            if (entry.getValue().isAlive() && !SimpleScheduler.isInBlocklist(entry.getKey())) {
+            // A decommissioning node is not a node to pick freely, see decommissioningID2ComputeNode.
+            if (entry.getValue().isAlive() && !entry.getValue().isDecommissioned()
+                    && !SimpleScheduler.isInBlocklist(entry.getKey())) {
                 builder.put(entry);
             }
         }

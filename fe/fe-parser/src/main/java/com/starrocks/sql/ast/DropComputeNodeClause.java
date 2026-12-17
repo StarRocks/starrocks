@@ -21,15 +21,27 @@ import java.util.List;
 public class DropComputeNodeClause extends ComputeNodeClause {
     public String warehouse;
     public String cngroupName;
+    // Drop a decommissioning node even if it still has work to finish.
+    private final boolean force;
 
     public DropComputeNodeClause(List<String> hostPorts, String warehouse) {
         this(hostPorts, warehouse, "", NodePosition.ZERO);
     }
 
     public DropComputeNodeClause(List<String> hostPorts, String warehouse, String cnGroupName, NodePosition pos) {
+        this(hostPorts, warehouse, cnGroupName, false, pos);
+    }
+
+    public DropComputeNodeClause(List<String> hostPorts, String warehouse, String cnGroupName, boolean force,
+                                 NodePosition pos) {
         super(hostPorts, pos);
         this.warehouse = warehouse;
         this.cngroupName = cnGroupName;
+        this.force = force;
+    }
+
+    public boolean isForce() {
+        return force;
     }
 
     public String getWarehouse() {

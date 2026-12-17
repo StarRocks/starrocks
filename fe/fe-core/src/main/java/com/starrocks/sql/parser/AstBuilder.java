@@ -170,6 +170,7 @@ import com.starrocks.sql.ast.DataCacheSelectStatement;
 import com.starrocks.sql.ast.DataDescription;
 import com.starrocks.sql.ast.DeallocateStmt;
 import com.starrocks.sql.ast.DecommissionBackendClause;
+import com.starrocks.sql.ast.DecommissionComputeNodeClause;
 import com.starrocks.sql.ast.DelBackendBlackListStmt;
 import com.starrocks.sql.ast.DelComputeNodeBlackListStmt;
 import com.starrocks.sql.ast.DelSqlBlackListStmt;
@@ -3227,7 +3228,8 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
     public ParseNode visitCancelAlterSystemStatement(
             com.starrocks.sql.parser.StarRocksParser.CancelAlterSystemStatementContext context) {
         return new CancelAlterSystemStmt(visit(context.string(), StringLiteral.class)
-                .stream().map(StringLiteral::getValue).collect(toList()), createPos(context));
+                .stream().map(StringLiteral::getValue).collect(toList()), context.COMPUTE() != null,
+                createPos(context));
     }
 
     @Override
@@ -5322,7 +5324,19 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
 
         List<String> hostPorts =
                 context.string().stream().map(c -> ((StringLiteral) visit(c)).getStringValue()).collect(toList());
-        return new DropComputeNodeClause(hostPorts, whName, cngroupName, createPos(context));
+        return new DropComputeNodeClause(hostPorts, whName, cngroupName, context.FORCE() != null, createPos(context));
+    }
+
+    @Override
+    public ParseNode visitDecommissionComputeNodeClause(
+            com.starrocks.sql.parser.StarRocksParser.DecommissionComputeNodeClauseContext context) {
+        List<String> hostPorts =
+                context.nodes.stream().map(c -> ((StringLiteral) visit(c)).getStringValue()).collect(toList());
+        List<String> targets =
+                context.targets.stream().map(c -> ((StringLiteral) visit(c)).getStringValue()).collect(toList());
+        List<String> excludes =
+                context.excludes.stream().map(c -> ((StringLiteral) visit(c)).getStringValue()).collect(toList());
+        return new DecommissionComputeNodeClause(hostPorts, targets, excludes, createPos(context));
     }
 
     @Override

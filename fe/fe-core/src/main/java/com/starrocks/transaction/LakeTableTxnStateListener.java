@@ -436,8 +436,10 @@ public class LakeTableTxnStateListener implements TransactionStateListener {
 
     static List<ComputeNode> getAllAliveNodes() {
         List<ComputeNode> nodes = new ArrayList<>();
-        nodes.addAll(GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo().getAvailableComputeNodes());
-        nodes.addAll(GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo().getAvailableBackends());
+        // Alive, not available: a decommissioning node still runs the loads it had, and has to learn of the abort.
+        GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo().backendAndComputeNodeStream()
+                .filter(ComputeNode::isAlive)
+                .forEach(nodes::add);
         return nodes;
     }
 

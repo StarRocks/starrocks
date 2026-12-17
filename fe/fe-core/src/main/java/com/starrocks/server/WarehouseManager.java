@@ -306,6 +306,17 @@ public class WarehouseManager implements Writable {
         return computeResourceProvider.getAliveComputeNodes(computeResource);
     }
 
+    /**
+     * Get the compute nodes that new work can be given to: alive and not being decommissioned.
+     * @param computeResource: the compute resource to get the compute nodes from
+     * @return: a list of compute nodes, empty if the compute resource is not available
+     */
+    public List<ComputeNode> getAssignableComputeNodes(ComputeResource computeResource) {
+        return getAliveComputeNodes(computeResource).stream()
+                .filter(node -> !node.isDecommissioned())
+                .collect(Collectors.toList());
+    }
+
     public Long getComputeNodeId(ComputeResource computeResource, long tabletId) {
         // check warehouse exists
         if (!warehouseExists(computeResource.getWarehouseId())) {

@@ -25,7 +25,10 @@ import com.starrocks.qe.ShowExecutor;
 import com.starrocks.qe.ShowResultSet;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.NodeMgr;
+import com.starrocks.sql.ast.AlterSystemStmt;
 import com.starrocks.sql.ast.CancelAlterSystemStmt;
+import com.starrocks.sql.ast.DecommissionComputeNodeClause;
+import com.starrocks.sql.ast.DropComputeNodeClause;
 import com.starrocks.sql.ast.ModifyBackendClause;
 import com.starrocks.sql.ast.ModifyFrontendAddressClause;
 import com.starrocks.sql.ast.ShowBackendsStmt;
@@ -43,6 +46,7 @@ import org.mockito.Mockito;
 import java.net.InetAddress;
 import java.util.List;
 
+import static com.starrocks.sql.analyzer.AnalyzeTestUtil.analyzeFail;
 import static com.starrocks.sql.analyzer.AnalyzeTestUtil.analyzeSuccess;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -106,6 +110,56 @@ public class AlterSystemStmtAnalyzerTest extends StarRocksTestBase {
         CancelAlterSystemStmt cancelAlterSystemStmt = (CancelAlterSystemStmt) analyzeSuccess(
                 "CANCEL DECOMMISSION BACKEND \"127.0.0.1:8080\", \"127.0.0.2:8080\"");
         Assertions.assertEquals("[127.0.0.1:8080, 127.0.0.2:8080]", cancelAlterSystemStmt.getHostPortPairs().toString());
+    }
+
+    @Test
+    public void testAnalyzeCancelDecommissionComputeNode() {
+        CancelAlterSystemStmt stmt = (CancelAlterSystemStmt) analyzeSuccess(
+                "CANCEL DECOMMISSION COMPUTE NODE \"127.0.0.1:8080\", \"127.0.0.2:8080\"");
+        Assertions.assertTrue(stmt.isComputeNode());
+        Assertions.assertEquals("[127.0.0.1:8080, 127.0.0.2:8080]", stmt.getHostPortPairs().toString());
+
+        CancelAlterSystemStmt backendStmt = (CancelAlterSystemStmt) analyzeSuccess(
+                "CANCEL DECOMMISSION BACKEND \"127.0.0.1:8080\"");
+        Assertions.assertFalse(backendStmt.isComputeNode());
+
+        analyzeFail("CANCEL DECOMMISSION COMPUTE NODE \"127.0.0.1\"");
+        analyzeFail("CANCEL DECOMMISSION COMPUTE NODE \"127.0.0.1:99999\"");
+    }
+
+    @Test
+    public void testAnalyzeDecommissionComputeNode() {
+        AlterSystemStmt stmt = (AlterSystemStmt) analyzeSuccess(
+                "ALTER SYSTEM DECOMMISSION COMPUTE NODE \"127.0.0.1:8080\", \"127.0.0.2:8081\"");
+        DecommissionComputeNodeClause clause = (DecommissionComputeNodeClause) stmt.getAlterClause();
+        Assertions.assertEquals("[127.0.0.1:8080, 127.0.0.2:8081]", clause.getHostPortPairs().toString());
+
+        Assertions.assertTrue(clause.getTargetHostPortPairs().isEmpty());
+        Assertions.assertTrue(clause.getExcludeHostPortPairs().isEmpty());
+
+        stmt = (AlterSystemStmt) analyzeSuccess("ALTER SYSTEM DECOMMISSION COMPUTE NODE \"127.0.0.1:8080\" "
+                + "TO \"127.0.0.2:8081\", \"127.0.0.3:8081\" EXCLUDE \"127.0.0.4:8081\"");
+        clause = (DecommissionComputeNodeClause) stmt.getAlterClause();
+        Assertions.assertEquals("[127.0.0.1:8080]", clause.getHostPortPairs().toString());
+        Assertions.assertEquals("[127.0.0.2:8081, 127.0.0.3:8081]", clause.getTargetHostPortPairs().toString());
+        Assertions.assertEquals("[127.0.0.4:8081]", clause.getExcludeHostPortPairs().toString());
+
+        analyzeFail("ALTER SYSTEM DECOMMISSION COMPUTE NODE \"127.0.0.1\"");
+        analyzeFail("ALTER SYSTEM DECOMMISSION COMPUTE NODE \"127.0.0.1:99999\"");
+        analyzeFail("ALTER SYSTEM DECOMMISSION COMPUTE NODE \"127.0.0.1:8080\" TO \"127.0.0.2\"");
+        analyzeFail("ALTER SYSTEM DECOMMISSION COMPUTE NODE \"127.0.0.1:8080\" EXCLUDE \"127.0.0.2:99999\"");
+    }
+
+    @Test
+    public void testAnalyzeDropComputeNodeForce() {
+        AlterSystemStmt stmt = (AlterSystemStmt) analyzeSuccess(
+                "ALTER SYSTEM DROP COMPUTE NODE \"127.0.0.1:8080\" FORCE");
+        DropComputeNodeClause clause = (DropComputeNodeClause) stmt.getAlterClause();
+        Assertions.assertTrue(clause.isForce());
+        Assertions.assertEquals("[127.0.0.1:8080]", clause.getHostPortPairs().toString());
+
+        stmt = (AlterSystemStmt) analyzeSuccess("ALTER SYSTEM DROP COMPUTE NODE \"127.0.0.1:8080\"");
+        Assertions.assertFalse(((DropComputeNodeClause) stmt.getAlterClause()).isForce());
     }
 
     @Test

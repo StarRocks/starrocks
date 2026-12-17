@@ -32,6 +32,7 @@ import com.starrocks.sql.ast.CleanTabletSchedQClause;
 import com.starrocks.sql.ast.ComputeNodeClause;
 import com.starrocks.sql.ast.CreateImageClause;
 import com.starrocks.sql.ast.DdlStmt;
+import com.starrocks.sql.ast.DecommissionComputeNodeClause;
 import com.starrocks.sql.ast.FrontendClause;
 import com.starrocks.sql.ast.HostPort;
 import com.starrocks.sql.ast.ModifyBackendClause;
@@ -77,6 +78,20 @@ public class AlterSystemStmtAnalyzer implements AstVisitorExtendInterface<Void, 
             computeNodeClause.getHostPortPairs().add(new HostPort(pair.first, pair.second));
         }
         Preconditions.checkState(!computeNodeClause.getHostPortPairs().isEmpty());
+        return null;
+    }
+
+    @Override
+    public Void visitDecommissionComputeNodeClause(DecommissionComputeNodeClause clause, ConnectContext context) {
+        visitComputeNodeClause(clause, context);
+        for (String hostPort : clause.getTargetHostPorts()) {
+            Pair<String, Integer> pair = SystemInfoService.validateHostAndPort(hostPort, false);
+            clause.getTargetHostPortPairs().add(new HostPort(pair.first, pair.second));
+        }
+        for (String hostPort : clause.getExcludeHostPorts()) {
+            Pair<String, Integer> pair = SystemInfoService.validateHostAndPort(hostPort, false);
+            clause.getExcludeHostPortPairs().add(new HostPort(pair.first, pair.second));
+        }
         return null;
     }
 

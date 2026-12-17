@@ -84,7 +84,7 @@ public class SkipBlacklistSharedDataWorkerProvider extends DefaultSharedDataWork
             ImmutableMap.Builder<Long, ComputeNode> builder = new ImmutableMap.Builder<>();
             for (Map.Entry<Long, ComputeNode> entry : workers.entrySet()) {
                 // Only check if worker is alive, skip blacklist verification
-                if (entry.getValue().isAlive()) {
+                if (entry.getValue().isAlive() && !entry.getValue().isDecommissioned()) {
                     builder.put(entry);
                 }
             }

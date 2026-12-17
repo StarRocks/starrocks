@@ -1615,6 +1615,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 数据库已用数据配额更新的间隔。StarRocks 会定期更新所有数据库的已用数据配额，以跟踪存储消耗。此值用于配额强制执行和指标收集。允许的最小间隔为 30 秒，以防止过高的系统负载。小于 30 的值将被拒绝。
 - 引入版本: -
 
+### `decommission_max_drain_time_sec`
+
+- 默认值: 0
+- 类型: Long
+- 单位: 秒
+- 是否可变: Yes
+- 描述: 存算分离集群中，正在下线的 CN（或 BE）排空所允许的最长时间，从节点开始下线时算起。超过该时间仍未排空的节点，在 SHOW COMPUTE NODES 的 `DecommissionStatus` 中显示为 `DRAIN_TIMEOUT`，可以不指定 `FORCE` 直接删除。系统不会自动删除该节点，也不会停止其 Tablet 的交接或其上的工作。`0` 或负值表示没有时间限制。修改该配置项立即生效，对已经在下线的节点同样生效。
+- 引入版本: -
+
 ### `drop_backend_after_decommission`
 
 - 默认值: true

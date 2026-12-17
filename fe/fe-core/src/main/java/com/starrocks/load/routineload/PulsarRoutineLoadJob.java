@@ -239,7 +239,7 @@ public class PulsarRoutineLoadJob extends RoutineLoadJob {
             final List<Long> computeNodeIds = warehouseManager.getAllComputeNodeIds(computeResource);
             for (long nodeId : computeNodeIds) {
                 ComputeNode node = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo().getBackendOrComputeNode(nodeId);
-                if (node != null && node.isAlive()) {
+                if (node != null && node.isAvailable()) {
                     ++aliveNodeNum;
                 }
             }

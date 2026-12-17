@@ -314,7 +314,7 @@ public class CompactionScheduler extends Daemon {
             return Config.lake_compaction_max_tasks;
         }
         List<ComputeNode> aliveComputeNodes =
-                GlobalStateMgr.getCurrentState().getWarehouseMgr().getAliveComputeNodes(computeResource);
+                GlobalStateMgr.getCurrentState().getWarehouseMgr().getAssignableComputeNodes(computeResource);
         return aliveComputeNodes.size() * 16;
     }
 

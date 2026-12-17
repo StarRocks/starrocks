@@ -102,10 +102,7 @@ Status RoutineLoadTaskExecutor::init(MetricRegistry* metrics) {
     DCHECK(_stream_load_executor != nullptr);
 
     if (metrics != nullptr) {
-        REGISTER_GAUGE_RUNTIME_METRIC(metrics, routine_load_task_count, [this]() {
-            std::lock_guard<std::mutex> l(_lock);
-            return _task_map.size() + _kafka_scan_range_task_count->load(std::memory_order_relaxed);
-        })
+        REGISTER_GAUGE_RUNTIME_METRIC(metrics, routine_load_task_count, [this]() { return num_running_tasks(); })
     }
 
     auto st = ThreadPoolBuilder("routine_load")
@@ -117,6 +114,11 @@ Status RoutineLoadTaskExecutor::init(MetricRegistry* metrics) {
 
     _data_consumer_pool.start_bg_worker();
     return Status::OK();
+}
+
+size_t RoutineLoadTaskExecutor::num_running_tasks() const {
+    std::lock_guard<std::mutex> l(_lock);
+    return _task_map.size() + _kafka_scan_range_task_count->load(std::memory_order_relaxed);
 }
 
 void RoutineLoadTaskExecutor::stop() {

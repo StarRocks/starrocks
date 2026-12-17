@@ -605,6 +605,10 @@ public interface AstVisitor<R, C> {
         return visitComputeNodeClause(clause, context);
     }
 
+    default R visitDecommissionComputeNodeClause(DecommissionComputeNodeClause clause, C context) {
+        return visitComputeNodeClause(clause, context);
+    }
+
     // ------------------------------------------- Basic Node Types ----------------------------------------------------
 
     default R visitIdentifier(Identifier identifier, C context) {

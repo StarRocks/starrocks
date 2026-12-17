@@ -127,10 +127,22 @@ public class ColocatedBackendSelector implements BackendSelector {
         Map<Long, Integer> buckendIdToBucketCountMap = colocatedAssignment.backendIdToBucketCount;
         int minBucketNum = Integer.MAX_VALUE;
         long minBackendId = Long.MAX_VALUE;
+        // [Shared-Data Only] The same among the locations on decommissioning nodes, used when no location is
+        // available: such a node serves the bucket until StarMgr has handed it over to another node.
+        int minDecommissioningBucketNum = Integer.MAX_VALUE;
+        long minDecommissioningBackendId = Long.MAX_VALUE;
         List<Long> unavailableDataNodeIds = new ArrayList<>();
         for (TScanRangeLocation location : seqLocation.locations) {
             if (!workerProvider.isDataNodeAvailable(location.getBackend_id())) {
-                unavailableDataNodeIds.add(location.getBackend_id());
+                if (workerProvider.isUsableDecommissioningNode(location.getBackend_id())) {
+                    Integer bucketNum = buckendIdToBucketCountMap.getOrDefault(location.backend_id, 0);
+                    if (bucketNum < minDecommissioningBucketNum) {
+                        minDecommissioningBucketNum = bucketNum;
+                        minDecommissioningBackendId = location.backend_id;
+                    }
+                } else {
+                    unavailableDataNodeIds.add(location.getBackend_id());
+                }
                 continue;
             }
 
@@ -139,6 +151,10 @@ public class ColocatedBackendSelector implements BackendSelector {
                 minBucketNum = bucketNum;
                 minBackendId = location.backend_id;
             }
+        }
+        if (minBackendId == Long.MAX_VALUE && minDecommissioningBackendId != Long.MAX_VALUE) {
+            minBucketNum = minDecommissioningBucketNum;
+            minBackendId = minDecommissioningBackendId;
         }
         if (minBackendId == Long.MAX_VALUE && workerProvider.allowUsingBackupNode() &&
                 !unavailableDataNodeIds.isEmpty()) {

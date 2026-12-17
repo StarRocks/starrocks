@@ -99,6 +99,7 @@ message ComputeNodeCorePB {
   optional bool is_set_storage_path = 25;
   optional Status status = 26;
   optional bool support_lake_index_fast_path = 27;
+  optional int64 decommission_start_time_ms = 28;
 }
 
 message ComputeNodePB {

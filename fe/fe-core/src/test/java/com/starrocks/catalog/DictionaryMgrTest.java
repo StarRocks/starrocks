@@ -26,6 +26,7 @@ import com.starrocks.system.Backend;
 import com.starrocks.system.ComputeNode;
 import com.starrocks.system.SystemInfoService;
 import com.starrocks.thrift.TNetworkAddress;
+import mockit.Delegate;
 import mockit.Expectations;
 import mockit.Mock;
 import mockit.MockUp;
@@ -38,6 +39,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Stream;
 
 public class DictionaryMgrTest {
     @Mocked
@@ -57,6 +59,9 @@ public class DictionaryMgrTest {
     private List<ComputeNode> computeNodes = Arrays.asList(availableComputeNode, unavailableComputeNode);
     private List<Backend> availableBackends = Arrays.asList(availableBackend);
     private List<ComputeNode> availableComputeNodes = Arrays.asList(availableComputeNode);
+    // alive, but decommissioned: not available, and still running the queries they had
+    private Backend decommissionedBackend = new Backend(5, "127.0.0.5", 1234);
+    private ComputeNode decommissionedComputeNode = new ComputeNode(6, "127.0.0.6", 1235);
 
     private DictionaryMgr dictionaryMgr = new DictionaryMgr();
 
@@ -74,6 +79,15 @@ public class DictionaryMgrTest {
         Map<TNetworkAddress, PProcessDictionaryCacheResult> resultMap = new HashMap<>();
         resultMap.put(new TNetworkAddress("1", 2), new PProcessDictionaryCacheResult());
         resultMap.put(new TNetworkAddress("2", 3), null);
+
+        availableBackend.setAlive(true);
+        availableComputeNode.setAlive(true);
+        unavailableBackend.setAlive(false);
+        unavailableComputeNode.setAlive(false);
+        decommissionedBackend.setAlive(true);
+        decommissionedBackend.setDecommissioned(true);
+        decommissionedComputeNode.setAlive(true);
+        decommissionedComputeNode.setDecommissioned(true);
 
         new Expectations(globalStateMgr) {
             {
@@ -116,6 +130,15 @@ public class DictionaryMgrTest {
                 systemInfoService.getAvailableComputeNodes();
                 minTimes = 0;
                 result = availableComputeNodes;
+
+                systemInfoService.backendAndComputeNodeStream();
+                minTimes = 0;
+                result = new Delegate<Stream<ComputeNode>>() {
+                    Stream<ComputeNode> delegate() {
+                        return Stream.of(availableBackend, unavailableBackend, decommissionedBackend,
+                                availableComputeNode, unavailableComputeNode, decommissionedComputeNode);
+                    }
+                };
             }
         };
 
@@ -132,9 +155,8 @@ public class DictionaryMgrTest {
         };
     }
 
-    // Regression: fillBackendsOrComputeNodes must use the available (live) node set. backends/computeNodes
-    // carry an extra unavailable node absent from the available set, so reverting to getBackends/
-    // getComputeNodes would pull it in here and fail this test.
+    // fillBackendsOrComputeNodes must use the alive nodes: a node that is not alive is left out, so reverting to
+    // getBackends/getComputeNodes would pull it in here and fail this test.
     @Test
     public void testGetBeOrCn() throws Exception {
         List<TNetworkAddress> nodes = Lists.newArrayList();
@@ -144,6 +166,22 @@ public class DictionaryMgrTest {
         Assertions.assertTrue(nodes.contains(availableComputeNode.getBrpcAddress()));
         Assertions.assertFalse(nodes.contains(unavailableBackend.getBrpcAddress()));
         Assertions.assertFalse(nodes.contains(unavailableComputeNode.getBrpcAddress()));
+    }
+
+    // A decommissioning node is alive and still runs queries that read the dictionary cache, so it is told of
+    // every change of the cache as well. Reverting to getAvailableBackends/getAvailableComputeNodes would leave
+    // it out here and fail this test.
+    @Test
+    public void testGetBeOrCnIncludesDecommissionedNodes() throws Exception {
+        Assertions.assertFalse(decommissionedBackend.isAvailable());
+        Assertions.assertFalse(decommissionedComputeNode.isAvailable());
+
+        List<TNetworkAddress> nodes = Lists.newArrayList();
+        dictionaryMgr.fillBackendsOrComputeNodes(nodes);
+
+        Assertions.assertTrue(nodes.contains(decommissionedBackend.getBrpcAddress()));
+        Assertions.assertTrue(nodes.contains(decommissionedComputeNode.getBrpcAddress()));
+        Assertions.assertEquals(4, nodes.size());
     }
 
     @Test

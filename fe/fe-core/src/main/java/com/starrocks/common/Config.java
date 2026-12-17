@@ -1444,6 +1444,16 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true)
     public static boolean drop_backend_after_decommission = true;
 
+    /**
+     * The longest time, in seconds, that a decommissioning node of a shared-data cluster is expected to take to
+     * drain, counted from when it was marked as decommissioning. A node that is not drained by then is reported as
+     * DRAIN_TIMEOUT and can be dropped without FORCE. The node is not dropped automatically, and neither the
+     * handover of its tablets nor the work on it is stopped.
+     * 0 or a negative value means no limit.
+     */
+    @ConfField(mutable = true)
+    public static long decommission_max_drain_time_sec = 0;
+
     // Configurations for load, clone, create table, alter table etc. We will rarely change them
     /**
      * Maximal waiting time for creating a single replica.

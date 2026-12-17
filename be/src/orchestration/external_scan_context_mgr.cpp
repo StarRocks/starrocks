@@ -59,11 +59,13 @@ ExternalScanContextMgr::ExternalScanContextMgr(ExecEnv* exec_env, MetricRegistry
             std::bind<void>(std::mem_fn(&ExternalScanContextMgr::gc_expired_context), this));
     Thread::set_thread_name(_keep_alive_reaper.get()->native_handle(), "kepalive_reaper");
     if (metrics != nullptr) {
-        REGISTER_GAUGE_RUNTIME_METRIC(metrics, active_scan_context_count, [this]() {
-            std::lock_guard<std::mutex> l(_lock);
-            return _active_contexts.size();
-        });
+        REGISTER_GAUGE_RUNTIME_METRIC(metrics, active_scan_context_count, [this]() { return num_active_contexts(); });
     }
+}
+
+size_t ExternalScanContextMgr::num_active_contexts() const {
+    std::lock_guard<std::mutex> l(_lock);
+    return _active_contexts.size();
 }
 
 ExternalScanContextMgr::~ExternalScanContextMgr() {

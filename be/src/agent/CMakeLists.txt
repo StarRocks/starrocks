@@ -21,6 +21,7 @@ ADD_BE_LIB(AgentServer
         agent_metrics.cpp
         agent_server.cpp
         heartbeat_server.cpp
+        node_workload.cpp
         task_worker_pool.cpp
         utils.cpp
         publish_version.cpp

@@ -263,4 +263,58 @@ public class SkipBlacklistSharedDataWorkerProviderTest {
         }
         Assertions.assertEquals(skipEligible, skipSelected);
     }
+
+    // skip_black_list skips the block list only: a decommissioning node still gets no new work.
+    @Test
+    public void testDecommissionedWorkerExcludedFromNewWork() throws Exception {
+        ImmutableMap<Long, ComputeNode> id2ComputeNode = genWorkers(10, 15, ComputeNode::new, false);
+        long decommissionedId = 11L;
+        long inBlacklistCNId = 12L;
+        id2ComputeNode.get(decommissionedId).setDecommissioned(true);
+
+        new MockUp<SimpleScheduler>() {
+            @Mock
+            public boolean isInBlocklist(long backendId) {
+                return backendId == inBlacklistCNId;
+            }
+        };
+        new MockUp<WarehouseManager>() {
+            @Mock
+            public List<Long> getAllComputeNodeIds(ComputeResource computeResource) {
+                return Arrays.asList(10L, 11L, 12L, 13L, 14L);
+            }
+        };
+        new MockUp<SystemInfoService>() {
+            @Mock
+            public ComputeNode getBackendOrComputeNode(long nodeId) {
+                return id2ComputeNode.get(nodeId);
+            }
+        };
+
+        for (BlacklistBackupRoutingPolicy policy : BlacklistBackupRoutingPolicy.values()) {
+            SkipBlacklistSharedDataWorkerProvider provider =
+                    new SkipBlacklistSharedDataWorkerProvider.Factory(policy).captureAvailableWorkers(
+                            null, false, -1, ComputationFragmentSchedulingPolicy.ALL_NODES,
+                            WarehouseManager.DEFAULT_RESOURCE);
+
+            Assertions.assertFalse(provider.isDataNodeAvailable(decommissionedId));
+            Assertions.assertTrue(provider.isDataNodeAvailable(inBlacklistCNId));
+            Assertions.assertEquals(new HashSet<>(Arrays.asList(10L, 12L, 13L, 14L)),
+                    new HashSet<>(provider.getAllAvailableNodes()));
+            Assertions.assertFalse(provider.selectAllComputeNodes().contains(decommissionedId));
+            for (int i = 0; i < 20; i++) {
+                Assertions.assertNotEquals(decommissionedId, provider.selectNextWorker());
+            }
+            for (long tabletId = 0; tabletId < 100; tabletId++) {
+                Assertions.assertNotEquals(decommissionedId, provider.selectBackupWorker(10L, tabletId), policy.name());
+                Assertions.assertNotEquals(decommissionedId, provider.selectBackupWorker(10L), policy.name());
+            }
+
+            // a scan range located on the node still reaches it
+            Assertions.assertTrue(provider.isUsableDecommissioningNode(decommissionedId));
+            Assertions.assertSame(id2ComputeNode.get(decommissionedId), provider.getWorkerById(decommissionedId));
+            provider.selectWorker(decommissionedId);
+            Assertions.assertTrue(provider.isWorkerSelected(decommissionedId));
+        }
+    }
 }

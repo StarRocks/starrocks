@@ -31,6 +31,7 @@
 #include <utility>
 #include <vector>
 
+#include "agent/node_workload.h"
 #include "base/bthreads/util.h"
 #include "base/concurrency/await.h"
 #include "base/concurrency/countdown_latch.h"
@@ -120,7 +121,16 @@ public:
 
     void SetUp() override { create_tablet(); }
 
-    void TearDown() override {}
+    // Whatever the test did with the service, every RPC that is counted as background work must have left the
+    // count again. A response closure runs before its RPC is taken out of the count, so a test can get here an
+    // instant before that happens: wait for the count instead of reading it once.
+    static bool wait_for_no_background_rpc() {
+        return Awaitility().timeout(30 * 1000 * 1000).until([] {
+            return NodeWorkload::instance()->num_running_background_rpcs() == 0;
+        });
+    }
+
+    void TearDown() override { EXPECT_TRUE(wait_for_no_background_rpc()); }
 
 protected:
     // Return the new generated segment file name
@@ -2451,6 +2461,149 @@ TEST_F(LakeServiceTest, test_abort) {
 
         AbortTxnResponse response;
         _lake_service.abort_txn(nullptr, &request, &response, nullptr);
+    }
+}
+
+namespace {
+// Records how many background RPCs are counted at the moment the response closure of an RPC runs.
+class BackgroundRpcCountClosure : public ::google::protobuf::Closure {
+public:
+    void Run() override {
+        count_when_run = NodeWorkload::instance()->num_running_background_rpcs();
+        num_runs++;
+        _latch.count_down();
+    }
+
+    void wait() { _latch.wait(); }
+
+    std::atomic<int64_t> count_when_run{-1};
+    std::atomic<int> num_runs{0};
+
+private:
+    CountDownLatch _latch{1};
+};
+} // namespace
+
+TEST_F(LakeServiceTest, test_background_rpc_counted_until_response_on_success) {
+    ASSERT_TRUE(wait_for_no_background_rpc());
+    // A handler that answers in its own body.
+    {
+        brpc::Controller cntl;
+        DeleteTabletRequest request;
+        DeleteTabletResponse response;
+        BackgroundRpcCountClosure done;
+        request.add_tablet_ids(_tablet_id);
+        _lake_service.delete_tablet(&cntl, &request, &response, &done);
+        ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+        ASSERT_EQ(1, done.num_runs);
+        // Still counted while the response was being sent, not counted once it has been.
+        EXPECT_EQ(1, done.count_when_run);
+        EXPECT_EQ(0, NodeWorkload::instance()->num_running_background_rpcs());
+    }
+    // A handler that hands its closure over and returns: the compaction scheduler answers from its own thread.
+    {
+        brpc::Controller cntl;
+        CompactRequest request;
+        CompactResponse response;
+        BackgroundRpcCountClosure done;
+        request.add_tablet_ids(_tablet_id + 1); // no such tablet: the task fails, the RPC itself succeeds
+        request.set_txn_id(next_id());
+        request.set_version(1);
+        _lake_service.compact(&cntl, &request, &response, &done);
+        done.wait();
+        ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+        ASSERT_EQ(1, response.failed_tablets_size());
+        EXPECT_EQ(1, done.count_when_run);
+        ASSERT_TRUE(wait_for_no_background_rpc());
+        EXPECT_EQ(1, done.num_runs);
+    }
+}
+
+TEST_F(LakeServiceTest, test_background_rpc_counted_until_response_on_early_error) {
+    ASSERT_TRUE(wait_for_no_background_rpc());
+    {
+        brpc::Controller cntl;
+        PublishVersionRequest request;
+        PublishVersionResponse response;
+        BackgroundRpcCountClosure done;
+        request.set_base_version(1);
+        request.set_new_version(2);
+        request.add_txn_ids(next_id());
+        _lake_service.publish_version(&cntl, &request, &response, &done);
+        ASSERT_TRUE(cntl.Failed());
+        ASSERT_EQ(1, done.num_runs);
+        EXPECT_EQ(1, done.count_when_run);
+        EXPECT_EQ(0, NodeWorkload::instance()->num_running_background_rpcs());
+    }
+    {
+        brpc::Controller cntl;
+        CompactRequest request;
+        CompactResponse response;
+        BackgroundRpcCountClosure done;
+        request.set_txn_id(next_id());
+        request.set_version(1);
+        _lake_service.compact(&cntl, &request, &response, &done);
+        ASSERT_TRUE(cntl.Failed());
+        ASSERT_EQ("missing tablet_ids", cntl.ErrorText());
+        ASSERT_EQ(1, done.num_runs);
+        EXPECT_EQ(1, done.count_when_run);
+        EXPECT_EQ(0, NodeWorkload::instance()->num_running_background_rpcs());
+    }
+    {
+        brpc::Controller cntl;
+        AggregateCompactRequest request;
+        CompactResponse response;
+        BackgroundRpcCountClosure done;
+        _lake_service.aggregate_compact(&cntl, &request, &response, &done);
+        ASSERT_TRUE(cntl.Failed());
+        ASSERT_EQ("empty requests", cntl.ErrorText());
+        ASSERT_EQ(1, done.num_runs);
+        EXPECT_EQ(1, done.count_when_run);
+        EXPECT_EQ(0, NodeWorkload::instance()->num_running_background_rpcs());
+    }
+    {
+        SyncPoint::GetInstance()->SetCallBack("AgentServer::Impl::get_thread_pool:1",
+                                              [](void* arg) { *(ThreadPool**)arg = nullptr; });
+        SyncPoint::GetInstance()->EnableProcessing();
+        DeferOp defer([]() {
+            SyncPoint::GetInstance()->ClearCallBack("AgentServer::Impl::get_thread_pool:1");
+            SyncPoint::GetInstance()->DisableProcessing();
+        });
+        brpc::Controller cntl;
+        VacuumRequest request;
+        VacuumResponse response;
+        BackgroundRpcCountClosure done;
+        request.add_tablet_ids(_tablet_id);
+        request.set_partition_id(next_id());
+        _lake_service.vacuum(&cntl, &request, &response, &done);
+        ASSERT_EQ("vacuum thread pool is null", cntl.ErrorText());
+        ASSERT_EQ(1, done.num_runs);
+        EXPECT_EQ(1, done.count_when_run);
+        EXPECT_EQ(0, NodeWorkload::instance()->num_running_background_rpcs());
+    }
+}
+
+TEST_F(LakeServiceTest, test_read_only_rpc_is_not_counted_as_background_work) {
+    ASSERT_TRUE(wait_for_no_background_rpc());
+    {
+        brpc::Controller cntl;
+        TabletStatRequest request;
+        TabletStatResponse response;
+        BackgroundRpcCountClosure done;
+        _lake_service.get_tablet_stats(&cntl, &request, &response, &done);
+        ASSERT_TRUE(cntl.Failed());
+        ASSERT_EQ(1, done.num_runs);
+        EXPECT_EQ(0, done.count_when_run);
+    }
+    {
+        brpc::Controller cntl;
+        AbortCompactionRequest request;
+        AbortCompactionResponse response;
+        BackgroundRpcCountClosure done;
+        _lake_service.abort_compaction(&cntl, &request, &response, &done);
+        ASSERT_TRUE(cntl.Failed());
+        ASSERT_EQ(1, done.num_runs);
+        EXPECT_EQ(0, done.count_when_run);
     }
 }
 

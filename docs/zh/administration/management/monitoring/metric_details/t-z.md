@@ -145,6 +145,11 @@ products: [oss, enterprise, cloud, anywhere]
 - 单位: 字节
 - 描述: UINT8列池使用的字节数。
 
+## `unfetched_query_result_count`
+
+- 单位：计数
+- 描述：节点上客户端尚未取走的查询结果数量，包括仍有数据的结果缓冲和 Connector 打开后尚未关闭的扫描。FE 根据该值判断下线中的 CN 是否还有未完成的工作。节点启动完成之前为 `-1`。
+
 ## `unused_rowsets_count`
 
 - 单位: 计数

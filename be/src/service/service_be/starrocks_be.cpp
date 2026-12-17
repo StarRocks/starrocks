@@ -23,6 +23,7 @@
 
 #include "agent/agent_server.h"
 #include "agent/heartbeat_server.h"
+#include "agent/node_workload.h"
 #include "backend_service.h"
 #include "base/brpc/brpc.h"
 #include "cache/datacache.h"
@@ -57,6 +58,7 @@
 #include "service/service_be/arrow_flight_sql_service.h"
 #include "service/service_be/http_service.h"
 #include "service/service_be/internal_service.h"
+#include "service/service_be/node_workload_sources.h"
 #include "storage/lake/metacache.h"
 #include "storage/storage_env.h"
 #ifndef __APPLE__
@@ -262,6 +264,10 @@ void start_be(const std::vector<StorePath>& paths, bool as_cn) {
     EXIT_IF_ERROR(orchestration_env->init(exec_env, process_metrics_registry->root_registry(),
                                           data_workflows_env->stream_load_executor()));
     LOG(INFO) << process_name << " start step " << start_step++ << ": orchestration env init successfully";
+
+    // Before the agent server starts: its resource usage report sends these counts to FE.
+    NodeWorkload::instance()->set_sources(
+            make_node_workload_sources(exec_env, data_workflows_env.get(), orchestration_env.get()));
 
     auto agent_server = std::make_unique<AgentServer>(exec_env, false);
     // AgentServer::start() starts workers that can read ExecEnv::agent_server()
@@ -482,6 +488,9 @@ void start_be(const std::vector<StorePath>& paths, bool as_cn) {
     // storage cleanup work, and StorageEngine::stop() drains the cleanup executor.
     agent_server->stop();
     LOG(INFO) << process_name << " exit step " << exit_step++ << ": agent server stop successfully";
+
+    // The sources read the environments that are stopped and destroyed below.
+    NodeWorkload::instance()->clear_sources();
 
     orchestration_env->stop();
     LOG(INFO) << process_name << " exit step " << exit_step++ << ": orchestration env stop successfully";

@@ -49,7 +49,8 @@ public class LakeAggregator {
                                                    Collection<ComputeNode> candidateNodes) {
         try {
             WarehouseManager warehouseManager = GlobalStateMgr.getCurrentState().getWarehouseMgr();
-            List<ComputeNode> aliveNodes = warehouseManager.getAliveComputeNodes(computeResource);
+            // A decommissioning node is alive, but must not be given the aggregation of a new publish.
+            List<ComputeNode> aliveNodes = warehouseManager.getAssignableComputeNodes(computeResource);
             if (aliveNodes != null && !aliveNodes.isEmpty()
                     && candidateNodes != null && !candidateNodes.isEmpty()) {
                 Set<Long> aliveIds = aliveNodes.stream().map(ComputeNode::getId).collect(Collectors.toSet());

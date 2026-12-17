@@ -23,6 +23,7 @@
 #include <set>
 
 #include "agent/agent_server.h"
+#include "agent/node_workload.h"
 #include "base/brpc/brpc.h"
 #include "base/concurrency/countdown_latch.h"
 #include "base/debug/trace.h"
@@ -760,6 +761,7 @@ void LakeServiceImpl::publish_version(::google::protobuf::RpcController* control
                                       const ::starrocks::PublishVersionRequest* request,
                                       ::starrocks::PublishVersionResponse* response,
                                       ::google::protobuf::Closure* done) {
+    done = NodeWorkload::instance()->track_background_rpc(done);
     brpc::ClosureGuard guard(done);
     auto cntl = static_cast<brpc::Controller*>(controller);
     if (!has_no_op_publish(*request)) {
@@ -1075,6 +1077,7 @@ static void aggregate_publish_cb(brpc::Controller* cntl, PublishVersionResponse*
 void LakeServiceImpl::aggregate_publish_version(::google::protobuf::RpcController* controller,
                                                 const AggregatePublishVersionRequest* request,
                                                 PublishVersionResponse* response, ::google::protobuf::Closure* done) {
+    done = NodeWorkload::instance()->track_background_rpc(done);
     brpc::ClosureGuard done_guard(done);
     AggregatePublishContext ctx;
     ctx.response = response;
@@ -1182,6 +1185,7 @@ void LakeServiceImpl::publish_log_version(::google::protobuf::RpcController* con
                                           const ::starrocks::PublishLogVersionRequest* request,
                                           ::starrocks::PublishLogVersionResponse* response,
                                           ::google::protobuf::Closure* done) {
+    done = NodeWorkload::instance()->track_background_rpc(done);
     brpc::ClosureGuard guard(done);
     auto cntl = static_cast<brpc::Controller*>(controller);
 
@@ -1218,6 +1222,7 @@ void LakeServiceImpl::publish_log_version_batch(::google::protobuf::RpcControlle
                                                 const ::starrocks::PublishLogVersionBatchRequest* request,
                                                 ::starrocks::PublishLogVersionResponse* response,
                                                 ::google::protobuf::Closure* done) {
+    done = NodeWorkload::instance()->track_background_rpc(done);
     brpc::ClosureGuard guard(done);
     auto cntl = static_cast<brpc::Controller*>(controller);
 
@@ -1256,6 +1261,7 @@ void LakeServiceImpl::publish_log_version_batch(::google::protobuf::RpcControlle
 void LakeServiceImpl::abort_txn(::google::protobuf::RpcController* controller,
                                 const ::starrocks::AbortTxnRequest* request, ::starrocks::AbortTxnResponse* response,
                                 ::google::protobuf::Closure* done) {
+    done = NodeWorkload::instance()->track_background_rpc(done);
     brpc::ClosureGuard guard(done);
     (void)controller;
 
@@ -1315,6 +1321,7 @@ void LakeServiceImpl::abort_txn(::google::protobuf::RpcController* controller,
 void LakeServiceImpl::delete_tablet(::google::protobuf::RpcController* controller,
                                     const ::starrocks::DeleteTabletRequest* request,
                                     ::starrocks::DeleteTabletResponse* response, ::google::protobuf::Closure* done) {
+    done = NodeWorkload::instance()->track_background_rpc(done);
     brpc::ClosureGuard guard(done);
     auto cntl = static_cast<brpc::Controller*>(controller);
 
@@ -1358,6 +1365,7 @@ void LakeServiceImpl::delete_tablet(::google::protobuf::RpcController* controlle
 void LakeServiceImpl::delete_txn_log(::google::protobuf::RpcController* controller,
                                      const ::starrocks::DeleteTxnLogRequest* request,
                                      ::starrocks::DeleteTxnLogResponse* response, ::google::protobuf::Closure* done) {
+    done = NodeWorkload::instance()->track_background_rpc(done);
     brpc::ClosureGuard guard(done);
     auto cntl = static_cast<brpc::Controller*>(controller);
 
@@ -1425,6 +1433,7 @@ void remove_path(const std::string& path) {
 void LakeServiceImpl::drop_table(::google::protobuf::RpcController* controller,
                                  const ::starrocks::DropTableRequest* request, ::starrocks::DropTableResponse* response,
                                  ::google::protobuf::Closure* done) {
+    done = NodeWorkload::instance()->track_background_rpc(done);
     brpc::ClosureGuard guard(done);
     auto cntl = static_cast<brpc::Controller*>(controller);
 
@@ -1493,6 +1502,7 @@ void LakeServiceImpl::drop_table(::google::protobuf::RpcController* controller,
 void LakeServiceImpl::delete_data(::google::protobuf::RpcController* controller,
                                   const ::starrocks::DeleteDataRequest* request,
                                   ::starrocks::DeleteDataResponse* response, ::google::protobuf::Closure* done) {
+    done = NodeWorkload::instance()->track_background_rpc(done);
     brpc::ClosureGuard guard(done);
     auto cntl = static_cast<brpc::Controller*>(controller);
 
@@ -1701,6 +1711,7 @@ void LakeServiceImpl::upload_snapshots(::google::protobuf::RpcController* contro
                                        const ::starrocks::UploadSnapshotsRequest* request,
                                        ::starrocks::UploadSnapshotsResponse* response,
                                        ::google::protobuf::Closure* done) {
+    done = NodeWorkload::instance()->track_background_rpc(done);
     brpc::ClosureGuard guard(done);
     auto cntl = static_cast<brpc::Controller*>(controller);
     // TODO: Support fs upload directly
@@ -1739,6 +1750,7 @@ void LakeServiceImpl::restore_snapshots(::google::protobuf::RpcController* contr
                                         const ::starrocks::RestoreSnapshotsRequest* request,
                                         ::starrocks::RestoreSnapshotsResponse* response,
                                         ::google::protobuf::Closure* done) {
+    done = NodeWorkload::instance()->track_background_rpc(done);
     brpc::ClosureGuard guard(done);
     auto cntl = static_cast<brpc::Controller*>(controller);
     // TODO: Support fs download and restore directly
@@ -1775,6 +1787,7 @@ void LakeServiceImpl::restore_snapshots(::google::protobuf::RpcController* contr
 
 void LakeServiceImpl::compact(::google::protobuf::RpcController* controller, const ::starrocks::CompactRequest* request,
                               ::starrocks::CompactResponse* response, ::google::protobuf::Closure* done) {
+    done = NodeWorkload::instance()->track_background_rpc(done);
     brpc::ClosureGuard guard(done);
     auto cntl = static_cast<brpc::Controller*>(controller);
 
@@ -1999,6 +2012,7 @@ static void aggregate_compact_cb(brpc::Controller* cntl, CompactResponse* respon
 void LakeServiceImpl::aggregate_compact(::google::protobuf::RpcController* controller,
                                         const ::starrocks::AggregateCompactRequest* request,
                                         ::starrocks::CompactResponse* response, ::google::protobuf::Closure* done) {
+    done = NodeWorkload::instance()->track_background_rpc(done);
     brpc::ClosureGuard guard(done);
     auto cntl = static_cast<brpc::Controller*>(controller);
 
@@ -2173,6 +2187,7 @@ void LakeServiceImpl::vacuum(::google::protobuf::RpcController* controller, cons
     static bthread::Mutex s_mtx;
     static std::unordered_set<int64_t> s_vacuuming_partitions;
 
+    done = NodeWorkload::instance()->track_background_rpc(done);
     brpc::ClosureGuard guard(done);
     auto cntl = static_cast<brpc::Controller*>(controller);
     auto thread_pool = vacuum_thread_pool(_env);
@@ -2236,6 +2251,7 @@ void LakeServiceImpl::vacuum(::google::protobuf::RpcController* controller, cons
 void LakeServiceImpl::vacuum_full(::google::protobuf::RpcController* controller,
                                   const ::starrocks::VacuumFullRequest* request,
                                   ::starrocks::VacuumFullResponse* response, ::google::protobuf::Closure* done) {
+    done = NodeWorkload::instance()->track_background_rpc(done);
     brpc::ClosureGuard guard(done);
     auto cntl = static_cast<brpc::Controller*>(controller);
     auto thread_pool = vacuum_thread_pool(_env);
@@ -2506,6 +2522,7 @@ void LakeServiceImpl::repair_tablet_metadata(::google::protobuf::RpcController* 
                                              const ::starrocks::RepairTabletMetadataRequest* request,
                                              ::starrocks::RepairTabletMetadataResponse* response,
                                              ::google::protobuf::Closure* done) {
+    done = NodeWorkload::instance()->track_background_rpc(done);
     brpc::ClosureGuard guard(done);
     Status::OK().to_protobuf(response->mutable_status());
 
@@ -2665,6 +2682,7 @@ void LakeServiceImpl::build_vector_index(::google::protobuf::RpcController* cont
                                          const ::starrocks::BuildVectorIndexRequest* request,
                                          ::starrocks::BuildVectorIndexResponse* response,
                                          ::google::protobuf::Closure* done) {
+    done = NodeWorkload::instance()->track_background_rpc(done);
     brpc::ClosureGuard guard(done);
     auto cntl = static_cast<brpc::Controller*>(controller);
 

@@ -57,6 +57,13 @@ SHOW COMPUTE NODES
 | WarehouseName        | CN ノードが属するウェアハウスの名前。値は常に `default_warehouse` です。 |
 | TabletNum            | CN ノード上のタブレット（キャッシュされたデータ）の数。             |
 | StatusCode           | CN ステータスコード。有効な値:<ul><li>`CONNECTING`: CN ノードが初めてクラスタに追加されています。</li><li>`OK`: CN ノードは稼働中です。</li><li>`SHUTDOWN`: CN ノードは正常にシャットダウンされています。</li><li>`DISCONNECTED`: CN ノードは切断されています。</li></ul> |
+| DecommissionStatus   | CN ノードの退役ステータス。共有データクラスタでのみ返されます。有効な値:<ul><li>`NOT_DECOMMISSIONED`: CN ノードは退役中ではありません。</li><li>`DRAINING`: CN ノードは退役中です。新しい処理は受け取りません。タブレットを他の CN ノードに引き継いでいるか、実行中の処理を完了させています。</li><li>`DRAINED`: CN ノードは退役中で、すべてのタブレットが他の CN ノードに引き継がれ、残っている処理はありません。停止または削除できます。</li><li>`DRAIN_TIMEOUT`: CN ノードは FE 設定項目 `decommission_max_drain_time_sec` より長く退役中で、まだドレインされていません。`FORCE` なしで削除できますが、その場合、まだ実行中の処理は失敗します。削除されるまで、タブレットの引き継ぎと CN ノード上の処理は継続します。</li></ul> |
+| NumRunningLoads      | CN ノードで進行中のロードの数。共有データクラスタでのみ返されます。CN ノードが報告しない場合は `N/A`。 |
+| NumRunningBackgroundTasks | CN ノードで完了していないバックグラウンドタスク（Compaction や Publish など）の数。共有データクラスタでのみ返されます。CN ノードが報告しない場合は `N/A`。 |
+| NumUnfetchedQueryResults | CN ノード上で、クライアントがまだ取得していないクエリ結果の数。共有データクラスタでのみ返されます。CN ノードが報告しない場合は `N/A`。 |
+| NumPendingTablets    | CN ノードのタブレットのうち、まだ他の CN ノードに引き継がれていないもの（他の CN ノードに準備済みのレプリカがないタブレット）の数。共有データクラスタでのみ返されます。CN ノードが退役中でない場合、または引き継ぎの進捗が不明な場合は `N/A`。 |
+| DrainBlockedReason   | CN ノードのタブレットの引き継ぎが進められない理由。引き継ぎがブロックされていない場合は空です。共有データクラスタでのみ返されます。 |
+| DecommissionStartTime | CN ノードの退役が開始された時刻。`decommission_max_drain_time_sec` はこの時刻から数えられます。共有データクラスタでのみ返されます。CN ノードが退役中でない場合は `N/A`。 |
 
 ## 例
 
@@ -87,5 +94,12 @@ ClusterDecommissioned: false
              WorkerId: 1
         WarehouseName: default_warehouse
             TabletNum: 58
+   DecommissionStatus: NOT_DECOMMISSIONED
+      NumRunningLoads: 0
+NumRunningBackgroundTasks: 0
+NumUnfetchedQueryResults: 0
+    NumPendingTablets: N/A
+   DrainBlockedReason:
+DecommissionStartTime: N/A
 1 row in set (0.00 sec)
 ```

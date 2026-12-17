@@ -58,7 +58,14 @@ public class ComputeNodeProcDir implements ProcDirInterface {
                 .add("StarletPort")
                 .add("WorkerId")
                 .add("WarehouseName")
-                .add("TabletNum");
+                .add("TabletNum")
+                .add("DecommissionStatus")
+                .add("NumRunningLoads")
+                .add("NumRunningBackgroundTasks")
+                .add("NumUnfetchedQueryResults")
+                .add("NumPendingTablets")
+                .add("DrainBlockedReason")
+                .add("DecommissionStartTime");
         TITLE_NAMES_SHARED_DATA = builder.build();
     }
 
@@ -89,6 +96,10 @@ public class ComputeNodeProcDir implements ProcDirInterface {
             result.addRow(oneInfo);
         }
         return result;
+    }
+
+    private static String remainingWorkToString(long value) {
+        return value < 0 ? "N/A" : String.valueOf(value);
     }
 
     /**
@@ -179,6 +190,18 @@ public class ComputeNodeProcDir implements ProcDirInterface {
                 String workerAddr = computeNode.getHost() + ":" + computeNode.getStarletPort();
                 long tabletNum = GlobalStateMgr.getCurrentState().getStarOSAgent().getWorkerTabletNum(workerAddr);
                 computeNodeInfo.add(tabletNum);
+
+                // With NumRunningQueries, the three numbers are what a DRAINING node still has to finish.
+                computeNodeInfo.add(computeNode.getDecommissionStatus().name());
+                computeNodeInfo.add(remainingWorkToString(computeNode.getNumRunningLoads()));
+                computeNodeInfo.add(remainingWorkToString(computeNode.getNumRunningBackgroundTasks()));
+                computeNodeInfo.add(remainingWorkToString(computeNode.getNumUnfetchedQueryResults()));
+                // The tablets of a DRAINING node that have no ready replica on another node yet.
+                computeNodeInfo.add(remainingWorkToString(computeNode.getPendingShards()));
+                computeNodeInfo.add(computeNode.getDrainBlockedReason());
+                // What decommission_max_drain_time_sec is counted from.
+                long drainStartTimeMs = computeNode.getDrainStartTimeMs();
+                computeNodeInfo.add(drainStartTimeMs > 0 ? TimeUtils.longToTimeString(drainStartTimeMs) : "N/A");
             }
 
             comparableComputeNodeInfos.add(computeNodeInfo);

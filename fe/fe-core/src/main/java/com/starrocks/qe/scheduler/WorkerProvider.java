@@ -76,6 +76,17 @@ public interface WorkerProvider {
 
     boolean isDataNodeAvailable(long dataNodeId);
 
+    /**
+     * [Shared-Data Only] Whether the node is a decommissioning node that is alive and not in the block list.
+     * {@link #isDataNodeAvailable} is false for such a node, and nothing that is free to pick its node picks it.
+     * It still serves the tablets StarMgr has not handed over to another node yet, so when choosing among the
+     * locations of a scan range, the node is used if no location is available, before any backup node. That also
+     * covers a scan range that reads the state of the node itself, such as one of a be_* system table.
+     */
+    default boolean isUsableDecommissioningNode(long nodeId) {
+        return false;
+    }
+
     void reportDataNodeNotFoundException() throws NonRecoverableException;
 
     void reportWorkerNotFoundException(String errorMessagePrefix) throws NonRecoverableException;

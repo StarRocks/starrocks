@@ -62,6 +62,8 @@ public class LakeAggregatorTest {
 
         originalManager = GlobalStateMgr.getCurrentState().getWarehouseMgr();
         mockManager = mock(WarehouseManager.class);
+        // chooseAggregatorNode asks for the assignable nodes, which are the alive nodes that are not decommissioned
+        when(mockManager.getAssignableComputeNodes(any())).thenCallRealMethod();
         Field warehouseMgrField = GlobalStateMgr.class.getDeclaredField("warehouseMgr");
         warehouseMgrField.setAccessible(true);
         warehouseMgrField.set(GlobalStateMgr.getCurrentState(), mockManager);
@@ -147,6 +149,33 @@ public class LakeAggregatorTest {
             Assertions.assertNotEquals(nodeDead.getId(), picked.getId());
             // nodeC must never be chosen since it is not in the candidate list.
             Assertions.assertEquals(nodeB.getId(), picked.getId());
+        }
+    }
+
+    // A decommissioning node is alive, but must not be given the aggregation of a new publish: neither as a
+    // candidate nor as the fallback.
+    @Test
+    public void testDecommissionedNodeIsNotPicked() {
+        nodeA.setDecommissioned(true);
+        when(mockManager.getAliveComputeNodes(any())).thenReturn(Lists.newArrayList(nodeA, nodeB, nodeC));
+
+        for (int i = 0; i < 20; i++) {
+            // nodeA and nodeB are candidates, only nodeB is assignable
+            ComputeNode picked = LakeAggregator.chooseAggregatorNode(WarehouseComputeResource.of(0L),
+                    Lists.newArrayList(nodeA, nodeB));
+            Assertions.assertNotNull(picked);
+            Assertions.assertEquals(nodeB.getId(), picked.getId());
+
+            // the only candidate is decommissioning: fall back to another assignable node, not to it
+            ComputeNode fallback = LakeAggregator.chooseAggregatorNode(WarehouseComputeResource.of(0L),
+                    Lists.newArrayList(nodeA));
+            Assertions.assertNotNull(fallback);
+            Assertions.assertNotEquals(nodeA.getId(), fallback.getId());
+
+            // no candidate at all
+            ComputeNode random = LakeAggregator.chooseAggregatorNode(WarehouseComputeResource.of(0L), null);
+            Assertions.assertNotNull(random);
+            Assertions.assertNotEquals(nodeA.getId(), random.getId());
         }
     }
 }

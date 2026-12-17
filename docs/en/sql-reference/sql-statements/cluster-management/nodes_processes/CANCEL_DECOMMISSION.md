@@ -17,8 +17,10 @@ Only the `cluster_admin` role has the privilege to perform this operation. You c
 Syntax:
 
 ```sql
-CANCEL DECOMMISSION BACKEND "<host>:<heartbeat_port>"[,"<host>:<heartbeat_port>"...]
+CANCEL DECOMMISSION { BACKEND | COMPUTE NODE } "<host>:<heartbeat_port>"[,"<host>:<heartbeat_port>"...]
 ```
+
+`CANCEL DECOMMISSION COMPUTE NODE` is supported only in shared-data clusters. After the decommission of a CN is canceled, the handover of its tablets to other CNs stops, and the CN is used as a normal CN again.
 
 ## Examples
 
@@ -26,4 +28,10 @@ CANCEL DECOMMISSION BACKEND "<host>:<heartbeat_port>"[,"<host>:<heartbeat_port>"
 
     ```sql
     CANCEL DECOMMISSION BACKEND "host1:port", "host2:port";
+    ```
+
+2. Cancel decommission of a CN node.
+
+    ```sql
+    CANCEL DECOMMISSION COMPUTE NODE "host1:port";
     ```

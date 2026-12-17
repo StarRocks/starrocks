@@ -22,9 +22,12 @@ import com.starrocks.catalog.DiskInfo;
 import com.starrocks.catalog.FakeEditLog;
 import com.starrocks.catalog.FakeGlobalStateMgr;
 import com.starrocks.catalog.GlobalStateMgrTestUtil;
+import com.starrocks.common.Config;
+import com.starrocks.common.DdlException;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ExceptionChecker;
 import com.starrocks.common.StarRocksException;
+import com.starrocks.lake.StarOSAgent;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
@@ -34,7 +37,9 @@ import com.starrocks.sql.ast.AddBackendClause;
 import com.starrocks.sql.ast.AddComputeNodeClause;
 import com.starrocks.sql.ast.AlterClause;
 import com.starrocks.sql.ast.AlterSystemStmt;
+import com.starrocks.sql.ast.CancelAlterSystemStmt;
 import com.starrocks.sql.ast.DecommissionBackendClause;
+import com.starrocks.sql.ast.DecommissionComputeNodeClause;
 import com.starrocks.sql.ast.DropBackendClause;
 import com.starrocks.sql.ast.DropComputeNodeClause;
 import com.starrocks.sql.ast.ModifyBackendClause;
@@ -51,6 +56,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -360,6 +366,218 @@ public class SystemHandlerTest {
             ComputeNode node = sysInfo.getComputeNode(nodeId);
             // The node is still there not removed
             Assertions.assertNotNull(node);
+        }
+    }
+
+    // ==================== CN decommission in shared-data ====================
+
+    private void mockSharedDataMode() {
+        new MockUp<RunMode>() {
+            @Mock
+            public RunMode getCurrentRunMode() {
+                return RunMode.SHARED_DATA;
+            }
+        };
+    }
+
+    private StarOSAgent mockStarOSAgent() {
+        StarOSAgent starOSAgent = Mockito.mock(StarOSAgent.class);
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public StarOSAgent getStarOSAgent() {
+                return starOSAgent;
+            }
+        };
+        return starOSAgent;
+    }
+
+    private static ComputeNode newAliveComputeNode(long id, String host, int starletPort) {
+        ComputeNode node = new ComputeNode(id, host, 9050);
+        node.setStarletPort(starletPort);
+        node.setAlive(true);
+        return node;
+    }
+
+    @Test
+    public void testDecommissionComputeNodeInSharedNothing() {
+        SystemInfoService sysInfo = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
+        ComputeNode cn1 = newAliveComputeNode(20001, "192.168.9.1", 9070);
+        sysInfo.addComputeNode(cn1);
+        sysInfo.addComputeNode(newAliveComputeNode(20002, "192.168.9.2", 9070));
+
+        DecommissionComputeNodeClause clause =
+                new DecommissionComputeNodeClause(Lists.newArrayList("192.168.9.1:9050"));
+        Analyzer.analyze(new AlterSystemStmt(clause), new ConnectContext());
+        RuntimeException e = assertThrows(RuntimeException.class,
+                () -> systemHandler.process(Lists.newArrayList(clause), null, null));
+        assertThat(e.getMessage(), containsString("only supported in shared-data mode"));
+        Assertions.assertFalse(cn1.isDecommissioned());
+    }
+
+    @Test
+    public void testDecommissionAndCancelComputeNode() throws Exception {
+        mockSharedDataMode();
+        StarOSAgent starOSAgent = mockStarOSAgent();
+        SystemInfoService sysInfo = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
+        ComputeNode cn1 = newAliveComputeNode(20001, "192.168.9.1", 9070);
+        ComputeNode cn2 = newAliveComputeNode(20002, "192.168.9.2", 9070);
+        sysInfo.addComputeNode(cn1);
+        sysInfo.addComputeNode(cn2);
+
+        // unknown node
+        DecommissionComputeNodeClause unknown =
+                new DecommissionComputeNodeClause(Lists.newArrayList("192.168.9.9:9050"));
+        Analyzer.analyze(new AlterSystemStmt(unknown), new ConnectContext());
+        RuntimeException e = assertThrows(RuntimeException.class,
+                () -> systemHandler.process(Lists.newArrayList(unknown), null, null));
+        assertThat(e.getMessage(), containsString("compute node does not exists"));
+
+        // ALTER SYSTEM DECOMMISSION COMPUTE NODE
+        DecommissionComputeNodeClause clause =
+                new DecommissionComputeNodeClause(Lists.newArrayList("192.168.9.1:9050"));
+        Analyzer.analyze(new AlterSystemStmt(clause), new ConnectContext());
+        systemHandler.process(Lists.newArrayList(clause), null, null);
+        Assertions.assertTrue(cn1.isDecommissioned());
+        Assertions.assertFalse(cn2.isDecommissioned());
+        Mockito.verify(starOSAgent).setWorkerDraining("192.168.9.1:9070", 0L, true);
+
+        // CANCEL DECOMMISSION COMPUTE NODE
+        CancelAlterSystemStmt cancel =
+                new CancelAlterSystemStmt(Lists.newArrayList("192.168.9.1:9050"), true, NodePosition.ZERO);
+        Analyzer.analyze(cancel, new ConnectContext());
+        systemHandler.cancel(cancel);
+        Assertions.assertFalse(cn1.isDecommissioned());
+        Mockito.verify(starOSAgent).setWorkerDraining("192.168.9.1:9070", 0L, false);
+    }
+
+    // In shared-data nothing drops a decommissioned node but the operator, even with
+    // drop_backend_after_decommission set.
+    @Test
+    public void testDecommissionedNodeIsNotDroppedInSharedData() throws Exception {
+        boolean oldValue = Config.drop_backend_after_decommission;
+        Config.drop_backend_after_decommission = true;
+        try {
+            SystemInfoService sysInfo = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
+            Backend backend = sysInfo.getBackendWithHeartbeatPort("host1", 123);
+            Assertions.assertNotNull(backend);
+            long backendId = backend.getId();
+            backend.setDecommissioned(true);
+            ComputeNode cn1 = newAliveComputeNode(20001, "192.168.9.1", 9070);
+            cn1.setDecommissioned(true);
+            sysInfo.addComputeNode(cn1);
+
+            new MockUp<RunMode>() {
+                @Mock
+                public RunMode getCurrentRunMode() {
+                    return sharedData ? RunMode.SHARED_DATA : RunMode.SHARED_NOTHING;
+                }
+            };
+            StarOSAgent starOSAgent = mockStarOSAgent();
+            Mockito.when(starOSAgent.isWorkerDraining(Mockito.anyString())).thenReturn(true);
+
+            sharedData = true;
+            for (int i = 0; i < 3; i++) {
+                systemHandler.runAfterLeaseValid();
+            }
+            Assertions.assertSame(backend, sysInfo.getBackend(backendId));
+            Assertions.assertSame(cn1, sysInfo.getComputeNode(20001));
+            Assertions.assertTrue(backend.isDecommissioned());
+            Mockito.verify(starOSAgent, Mockito.never()).removeWorker(Mockito.anyString(), Mockito.anyLong());
+        } finally {
+            Config.drop_backend_after_decommission = oldValue;
+        }
+    }
+
+    private boolean sharedData = true;
+
+    @Test
+    public void testSyncWorkerDecommission() throws Exception {
+        mockSharedDataMode();
+        StarOSAgent starOSAgent = mockStarOSAgent();
+        SystemInfoService sysInfo = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
+
+        // the worker has no mark: the call of the statement failed, or the worker was replaced
+        ComputeNode unmarked = newAliveComputeNode(20001, "192.168.9.1", 9070);
+        // the worker already has the mark
+        ComputeNode marked = newAliveComputeNode(20002, "192.168.9.2", 9070);
+        // no worker
+        ComputeNode noWorker = newAliveComputeNode(20003, "192.168.9.3", 9070);
+        // the node has not reported its starlet port
+        ComputeNode noStarletPort = newAliveComputeNode(20004, "192.168.9.4", 0);
+        // not decommissioned
+        ComputeNode normal = newAliveComputeNode(20005, "192.168.9.5", 9070);
+        // StarMgr fails to answer for this one
+        ComputeNode getFails = newAliveComputeNode(20006, "192.168.9.6", 9070);
+        // StarMgr fails to set the mark of this one
+        ComputeNode setFails = newAliveComputeNode(20007, "192.168.9.7", 9070);
+        // a backend of a shared-data cluster is handled like a compute node
+        Backend unmarkedBackend = new Backend(20008, "192.168.9.8", 9050);
+        unmarkedBackend.setStarletPort(9070);
+        unmarkedBackend.setAlive(true);
+        // a dead node keeps its mark in step too
+        ComputeNode dead = newAliveComputeNode(20009, "192.168.9.9", 9070);
+        dead.setAlive(false);
+
+        for (ComputeNode node : Lists.newArrayList(unmarked, marked, noWorker, noStarletPort, normal, getFails,
+                setFails, dead)) {
+            sysInfo.addComputeNode(node);
+            node.setDecommissioned(node != normal);
+        }
+        sysInfo.addBackend(unmarkedBackend);
+        unmarkedBackend.setDecommissioned(true);
+
+        Mockito.when(starOSAgent.isWorkerDraining(Mockito.anyString())).thenReturn(false);
+        Mockito.when(starOSAgent.isWorkerDraining("192.168.9.2:9070")).thenReturn(true);
+        Mockito.when(starOSAgent.isWorkerDraining("192.168.9.3:9070")).thenReturn(null);
+        Mockito.when(starOSAgent.isWorkerDraining("192.168.9.6:9070"))
+                .thenThrow(new DdlException("starmgr is down"));
+        Mockito.doThrow(new DdlException("starmgr is down"))
+                .when(starOSAgent).setWorkerDraining("192.168.9.7:9070", 0L, true);
+
+        systemHandler.runAfterLeaseValid();
+
+        Mockito.verify(starOSAgent).setWorkerDraining("192.168.9.1:9070", 0L, true);
+        Mockito.verify(starOSAgent).setWorkerDraining("192.168.9.7:9070", 0L, true);
+        Mockito.verify(starOSAgent).setWorkerDraining("192.168.9.8:9070", 0L, true);
+        Mockito.verify(starOSAgent).setWorkerDraining("192.168.9.9:9070", 0L, true);
+        // nothing else is set, and the mark is never cleared here
+        Mockito.verify(starOSAgent, Mockito.times(4))
+                .setWorkerDraining(Mockito.anyString(), Mockito.anyLong(), Mockito.anyBoolean());
+        // the round never sends the TO and EXCLUDE nodes, which the FE does not keep
+        Mockito.verify(starOSAgent, Mockito.never())
+                .setWorkerDraining(Mockito.anyString(), Mockito.anyLong(), Mockito.anyList(), Mockito.anyList());
+        Mockito.verify(starOSAgent, Mockito.never()).isWorkerDraining("192.168.9.4:0");
+        Mockito.verify(starOSAgent, Mockito.never()).isWorkerDraining("192.168.9.5:9070");
+
+        // nothing changed on the FE side
+        Assertions.assertTrue(unmarked.isDecommissioned());
+        Assertions.assertFalse(normal.isDecommissioned());
+
+        // next round: the workers now carry the mark, so nothing is set again
+        Mockito.clearInvocations(starOSAgent);
+        Mockito.when(starOSAgent.isWorkerDraining(Mockito.anyString())).thenReturn(true);
+        systemHandler.runAfterLeaseValid();
+        Mockito.verify(starOSAgent, Mockito.never())
+                .setWorkerDraining(Mockito.anyString(), Mockito.anyLong(), Mockito.anyBoolean());
+    }
+
+    // The reconcile is a shared-data thing: StarMgr is not asked anything in shared-nothing.
+    @Test
+    public void testNoWorkerSyncInSharedNothing() throws Exception {
+        boolean oldValue = Config.drop_backend_after_decommission;
+        Config.drop_backend_after_decommission = false;
+        try {
+            StarOSAgent starOSAgent = mockStarOSAgent();
+            SystemInfoService sysInfo = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
+            Backend backend = sysInfo.getBackendWithHeartbeatPort("host1", 123);
+            backend.setStarletPort(9070);
+            backend.setDecommissioned(true);
+
+            systemHandler.runAfterLeaseValid();
+
+            Mockito.verifyNoInteractions(starOSAgent);
+        } finally {
+            Config.drop_backend_after_decommission = oldValue;
         }
     }
 }

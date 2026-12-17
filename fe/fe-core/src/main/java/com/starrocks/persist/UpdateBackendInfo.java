@@ -29,6 +29,10 @@ public class UpdateBackendInfo implements Writable {
     @SerializedName("isDecommissioned")
     private Boolean isDecommissioned;
 
+    // Set together with isDecommissioned = true: when the node was marked as decommissioning.
+    @SerializedName("decommissionStartTimeMs")
+    private Long decommissionStartTimeMs;
+
     @SerializedName("loc")
     private Map<String, String> location;
 
@@ -57,6 +61,14 @@ public class UpdateBackendInfo implements Writable {
 
     public void setDecommissioned(Boolean decommissioned) {
         isDecommissioned = decommissioned;
+    }
+
+    public Long getDecommissionStartTimeMs() {
+        return decommissionStartTimeMs;
+    }
+
+    public void setDecommissionStartTimeMs(Long decommissionStartTimeMs) {
+        this.decommissionStartTimeMs = decommissionStartTimeMs;
     }
 
     public Map<String, String> getLocation() {

@@ -230,6 +230,11 @@ products: [oss, enterprise, cloud, anywhere]
 - 单位：字节
 - 描述：rowset元数据的总字节数。
 
+## `running_background_task_count`
+
+- 单位：计数
+- 描述：节点上尚未完成的、由 FE 下发的后台任务数量，例如 Compaction、Publish、Schema Change 和 Vacuum。FE 根据该值判断下线中的 CN 是否还有未完成的工作。
+
 ## `running_base_compaction_task_num`
 
 - 单位：计数
@@ -240,8 +245,12 @@ products: [oss, enterprise, cloud, anywhere]
 - 单位：计数
 - 描述：正在运行的cumulative compaction任务总数。
 
+## `running_load_count`
+
+- 单位：计数
+- 描述：节点上进行中的导入数量，包括打开的导入通道、正在处理的 Stream Load 请求、未结束的 Stream Load 事务以及 Routine Load 任务。FE 根据该值判断下线中的 CN 是否还有未完成的工作。节点启动完成之前为 `-1`。
+
 ## `running_update_compaction_task_num`
 
 - 单位：计数
 - 描述：当前正在运行的Primary Key表compaction任务总数。
-
