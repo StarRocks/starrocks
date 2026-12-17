@@ -1598,6 +1598,13 @@ build_streamvbyte() {
     check_if_source_exist $STREAMVBYTE_SOURCE
 
     cd $TP_SOURCE_DIR/$STREAMVBYTE_SOURCE/
+    # v3.2.1 unconditionally includes cmake/CPM.cmake (which downloads CPM from GitHub)
+    # even when STREAMVBYTE_ENABLE_TESTS=OFF; truncate it for offline builds.
+    : > cmake/CPM.cmake
+    # Upstream CMakeLists.txt forces C99, which disables C11 <stdatomic.h> in
+    # streamvbyte_detect_supported_architectures() and causes a data race on x86_64.
+    sed -i 's/set(CMAKE_C_STANDARD 99)/set(CMAKE_C_STANDARD 11)/' CMakeLists.txt
+    grep -q 'set(CMAKE_C_STANDARD 11)' CMakeLists.txt
 
     mkdir -p $BUILD_DIR
     cd $BUILD_DIR
@@ -1605,10 +1612,18 @@ build_streamvbyte() {
 
     # Pick the generator on the command line: assigning CMAKE_GENERATOR and
     # BUILD_SYSTEM here would leak make to every package built after this one.
-    $CMAKE_CMD .. -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX:PATH=$TP_INSTALL_DIR/
+    $CMAKE_CMD .. -G "Unix Makefiles" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX:PATH=$TP_INSTALL_DIR/ \
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DSTREAMVBYTE_ENABLE_TESTS=OFF \
+        -DSTREAMVBYTE_ENABLE_EXAMPLES=OFF
 
     make -j$PARALLEL
+    rm -f $TP_INSTALL_DIR/lib/libstreamvbyte.so*
     make install
+    ln -sf libstreamvbyte.a $TP_INSTALL_DIR/lib/libstreamvbyte_static.a
 }
 
 # jansson
